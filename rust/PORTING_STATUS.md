@@ -7,7 +7,9 @@
   (GarageBand song reader, XML/binary property lists, EXS instrument files), the model boundary
   (`ProjectSink` / `ProjectSource` traits + the complete in-memory `MemoryProject`), `BandImport`,
   `ModuleImport` for the MOD and XM families, `FlpImport` / `FlpExport` (the .flp project mapping to and from
-  the boundary), and `FlmImport` / `FlmExport` (the .flm mapping on top of `FlmFormat`).
+  the boundary), `FlmImport` / `FlmExport` (the .flm mapping on top of `FlmFormat`), and `AlsImport` /
+  `AlsExport` (the Ableton Live Set XML, with the `AlsDevices` families kept as named device kinds and every
+  parameter Live saved).
 - **model boundary** (`src/model.rs`): song info (with metadata), markers (with FL's full action set), tracks
   (with kind, mute and arrangement), track mixer values, samples, instruments (a named kind plus every parameter,
   zones with key/velocity ranges, tune, pan, volume / panning envelopes), channels (mute/solo/volume/pan/kind),
@@ -23,13 +25,16 @@
   - `BandImport`: the track mapping (instrument / drum kit / user Sampler / audio), regions → patterns or audio
     clips, notes with drum-key routing, fader/pan/mute, markers, signature changes and the Sections lane, the
     missing-file report, and the package reader (`import_band_package`).
+  - `AlsImport` / `AlsExport`: the Live set XML (gzip), track and return ordering, device chains as named kinds
+    with all their parameters, MIDI / audio arrangement clips, automation envelopes linked by `PointeeId`,
+    locators and the loop brace.
 - **boundaries**: the C++ importers drive engine objects that are not in this crate. For `ModuleImport` the C++
   drives libxmp-lite's *player*, so tick effects (arpeggio, vibrato, pitch/volume slides, retrigger, envelopes,
   ...) are parsed and counted in the summary exactly as the C++ report classifies them, not applied; S3M / IT
   are refused with an error naming the missing libxmp player. For `BandImport` the built-in synth is a named
   preset (`InstrumentInfo::preset`) rather than engine parameter data, and the instrument/effect plugins are
   reported as not converted, as the C++ report does.
-- **tested**: `cargo test -p lynx-formats` → 46 passing unit tests:
+- **tested**: `cargo test -p lynx-formats` → 53 passing unit tests:
   - gzip CRC/round trip and a corrupted-byte rejection; XML DOM (entities, CDATA, BOM, UTF-8 values, errors);
     ZIP write→read round trip, the deflated foreign-writer fixture, CRC detection and truncation.
   - FLP: write→parse round trip, trial-save scrambling byte-for-byte against an independent implementation,
@@ -50,9 +55,12 @@
   - FlmImport: channels/racks as mixer inserts, generator and effect modules as named kinds with parameters,
     kit samples as zones, and note/drum/audio/automation lanes.
   - FlmExport: the inverse mapping and a write→parse→import round trip.
-- **remaining**: `AlsImport` / `AlsExport` / the `AlsDevices` families, `BlxImport`, `LmmsImport`, `DawProject`,
-  and the S3M / IT decoders of `ModuleImport`. ALS alone is about 200 KB of C++ across the import, export and five
-  device files; each remaining importer is a batch of its own.
+  - ALS: Live's time-signature code, its 70-colour table and VST3 id layout; a full set import (tracks, returns,
+    master, devices as named kinds with every parameter and their automation target ids, MIDI and audio clips,
+    automation envelopes, locators and the loop brace); and an export→parse→import round trip.
+- **remaining**: `BlxImport`, `LmmsImport`, `DawProject`, and the S3M / IT decoders of `ModuleImport`; the
+  device-specific DSP conversions of the ALS device families (every device is kept as its named kind with all
+  its saved parameters, but only the structural/parameter mapping is done). Each is a batch of its own.
 
 ## lynx-core
 
@@ -104,7 +112,7 @@ Working notes: `rust/parity/song-port-notes.md`.
 
 ## lynx-engine
 
-Ported and tested (`cargo test -p lynx-engine`: 57 tests, all green):
+Ported and tested (`cargo test -p lynx-engine`: 69 tests, all green):
 
 - `core/OverloadGuard.h` + `OverloadGuard.cpp` -> `overload_guard.rs`
 - `core/StretchDefer.h` + `StretchDefer.cpp` -> `stretch_defer.rs`
@@ -120,11 +128,21 @@ Ported and tested (`cargo test -p lynx-engine`: 57 tests, all green):
   (the C++ has no WSOLA path).
 - `core/AudioToMidi.h` + `AudioToMidi.cpp`, the model-independent half -> `audio_to_midi.rs` (window stitching,
   model-rate resampling, Basic Pitch note creation, melody decoder, options, pitch bends, drum detector).
+- `core/TimeStretch.h` + `TimeStretch.cpp` (LYNX's wrapper) -> the second half of `time_stretch.rs`: presets,
+  attack splicing, Beats (Classic and Measured laws), Texture and Complex Pro, warp maps and their helpers,
+  `timeStretch` / `timeStretchMapped` / `timeStretchSpan`, option keys, cancellation, and `VoicePitchShifter`.
+  Boundary: a minimal documented `SampleData` / `SamplerSettings` / `WarpModeSettings` / `WarpPoint` view (only the
+  fields these functions touch); lynx-core's real types replace them when Song lands.
+
+Parity note (measured): on a 440 Hz sine stretched 1.5x with the general preset, the strongest bin of the port's
+output is 440.0 Hz (0.0 cents off) at the test's 0.5 Hz DFT resolution; the C++ tests allow 3-6 Hz. The port's
+stretch is a semantic port of the Signalsmith core, not its SIMD/template implementation.
 
 ### Remaining
 
-- `TimeStretch.cpp` (LYNX's own wrapper: presets, warp maps, beats, texture, the voice pitch shifter) - the
-  signalsmith core is in, the wrapper needs `SamplerSettings`/`SampleData` from lynx-core.
+- `ShifterStock` / `shifterstock` (the rack's pooled voice shifters and its registry) - the `VoicePitchShifter` it
+  stocks is ported.
+- The `Song`-facing parts of the wrapper (`copySpanInfo` carriers beyond the local view).
 - `AudioToMidi.cpp`'s Song-writing half (`clipFrames`, `canPlayNotes`, `addPattern`, `addClipPattern`) - needs
   `Song`, `Pattern`, `ChannelDef`, `Clip`.
 - `Recorder.cpp`, `TakeRecording.cpp`, `Comping.cpp`, `ClipLauncher.cpp`, `Performance.cpp`, `RenderAhead.cpp`,

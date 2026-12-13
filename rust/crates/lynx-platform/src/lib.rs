@@ -18,6 +18,7 @@ pub mod modmap;
 pub mod paths;
 pub mod pearch;
 pub mod piano_roll_tools;
+pub mod platform_sys;
 pub mod plugin_catalog;
 pub use lynx_core::preferences;
 pub mod ruler_gestures;

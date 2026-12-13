@@ -4,6 +4,7 @@
 pub mod automation;
 pub mod channel;
 pub mod clip;
+pub mod fade_defaults;
 pub mod marker;
 pub mod meter;
 pub mod links;
@@ -15,6 +16,7 @@ pub mod project;
 pub mod song;
 pub mod values;
 pub mod video;
+pub mod tempomap;
 
 pub use automation::*;
 pub use channel::*;

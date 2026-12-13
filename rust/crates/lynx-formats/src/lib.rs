@@ -1,6 +1,7 @@
 //! Port of the LYNX SHARE project/file format modules. See ../PORTING.md.
 
 pub mod als;
+pub mod als_export;
 pub mod als_import;
 pub mod band_format;
 pub mod band_import;

@@ -397,9 +397,18 @@ impl PartialEq<&str> for CowString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    // the shared-copy counters are process-wide: serialize the tests that assert on them
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn a_copy_outside_a_share_scope_is_deep() {
+        let _serial = serial();
         let a: CowVector<i32> = vec![1, 2, 3].into();
         let mut b = a.clone();
         assert!(!a.shares_with(&b));
@@ -410,6 +419,7 @@ mod tests {
 
     #[test]
     fn a_history_copy_shares_and_the_first_change_copies() {
+        let _serial = serial();
         let mut song: CowVector<i32> = vec![1, 2, 3].into();
         let history;
         {
@@ -427,6 +437,7 @@ mod tests {
 
     #[test]
     fn clearing_a_shared_vector_leaves_the_history_alone() {
+        let _serial = serial();
         let mut song: CowVector<i32> = vec![1, 2, 3].into();
         let history = {
             let _share = ShareCopies::new();
@@ -439,6 +450,7 @@ mod tests {
 
     #[test]
     fn nested_containers_stay_shared_when_the_outer_one_is_copied() {
+        let _serial = serial();
         let inner: CowVector<i32> = vec![1, 2].into();
         let mut outer: CowVector<CowVector<i32>> = vec![inner.clone()].into();
         let history = {
@@ -453,6 +465,7 @@ mod tests {
 
     #[test]
     fn cow_reads_lets_a_non_const_view_read_without_copying() {
+        let _serial = serial();
         let data: CowVector<i32> = vec![1, 2, 3].into();
         let history = {
             let _share = ShareCopies::new();
@@ -467,6 +480,7 @@ mod tests {
 
     #[test]
     fn cow_string_shares_like_cow_vector() {
+        let _serial = serial();
         let mut a: CowString = "hello".into();
         let history = {
             let _share = ShareCopies::new();

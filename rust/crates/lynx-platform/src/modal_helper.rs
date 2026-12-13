@@ -837,6 +837,574 @@ pub fn context_chords(notes: &[Note], channel: i32, from: i64, count: usize, exc
     chords
 }
 
+// --- panel 1: the related keys --------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    /// the same tonic, another mode
+    Parallel,
+    /// the same key signature, another tonic
+    Relative,
+    /// the key a fifth above
+    Dominant,
+    /// the key a fifth below
+    Subdominant,
+    DominantRelative,
+    SubdominantRelative,
+}
+
+pub fn relation_name(r: Relation, home: Mode, mode: Mode) -> &'static str {
+    match r {
+        Relation::Parallel => {
+            if major_type(home) && mode == Mode::Aeolian {
+                return "Parallel minor";
+            }
+            if !major_type(home) && mode == Mode::Ionian {
+                return "Parallel major";
+            }
+            "Parallel mode"
+        }
+        Relation::Relative => {
+            if major_type(home) {
+                "Relative minor"
+            } else {
+                "Relative major"
+            }
+        }
+        Relation::Dominant => "Dominant key",
+        Relation::Subdominant => "Subdominant key",
+        Relation::DominantRelative | Relation::SubdominantRelative => "Closely related key",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelatedKey {
+    pub scale: Scale,
+    pub relation: Relation,
+    /// 1 = the most common source of borrowed chords
+    pub rank: i32,
+}
+
+impl Default for Relation {
+    fn default() -> Self {
+        Relation::Parallel
+    }
+}
+
+/// The parallel modes to borrow from, the most common first, for each home mode.
+pub fn parallel_order(home: Mode) -> Vec<Mode> {
+    use Mode::*;
+    match home {
+        Ionian => vec![Aeolian, Mixolydian, Dorian, Phrygian, Lydian, HarmonicMinor, Locrian],
+        Lydian => vec![Ionian, Mixolydian, Aeolian, Dorian, Phrygian, HarmonicMinor, Locrian],
+        Mixolydian => vec![Ionian, Dorian, Aeolian, Lydian, Phrygian, HarmonicMinor, Locrian],
+        Aeolian => vec![Ionian, HarmonicMinor, Dorian, Phrygian, Mixolydian, Lydian, Locrian],
+        Dorian => vec![Aeolian, Ionian, Mixolydian, HarmonicMinor, Phrygian, Lydian, Locrian],
+        Phrygian => vec![Aeolian, Locrian, Dorian, HarmonicMinor, Ionian, Mixolydian, Lydian],
+        Locrian => vec![Phrygian, Aeolian, Dorian, HarmonicMinor, Ionian, Mixolydian, Lydian],
+        HarmonicMinor => vec![Ionian, Aeolian, Dorian, Phrygian, Mixolydian, Lydian, Locrian],
+    }
+}
+
+/// Panel 1: the parallel modes (the three most common first), then the closely related keys, then the rarer modes; a
+/// key with nothing to borrow is left out.
+pub fn related_keys(a: &Analysis) -> Vec<RelatedKey> {
+    let mut out: Vec<RelatedKey> = Vec::new();
+    if !a.valid {
+        return out;
+    }
+    let home = a.key;
+    let order = parallel_order(home.mode);
+    let add = |out: &mut Vec<RelatedKey>, s: Scale, r: Relation| {
+        if out.iter().any(|k| k.scale == s) {
+            return;
+        }
+        let mut k = RelatedKey { scale: s, relation: r, rank: 0 };
+        if !has_borrowed_chords(a, &k) {
+            return;
+        }
+        k.rank = out.len() as i32 + 1;
+        out.push(k);
+    };
+    for mode in order.iter().take(3) {
+        add(&mut out, Scale { tonic: home.tonic, mode: *mode }, Relation::Parallel);
+    }
+    // the closely related keys (one accidental away at most)
+    let major = pc(home.tonic - relative_major_offset(home.mode));
+    let home_is_minor = !major_type(home.mode);
+    let mut close = vec![
+        Scale { tonic: major, mode: Mode::Ionian },
+        Scale { tonic: pc(major + 9), mode: Mode::HarmonicMinor },
+        Scale { tonic: pc(major + 7), mode: Mode::Ionian },
+        Scale { tonic: pc(major + 4), mode: Mode::HarmonicMinor },
+        Scale { tonic: pc(major + 5), mode: Mode::Ionian },
+        Scale { tonic: pc(major + 2), mode: Mode::HarmonicMinor },
+    ];
+    let relation_of = |s: &Scale| {
+        if s.tonic == pc(home.tonic + 7) && major_type(s.mode) != home_is_minor {
+            return Relation::Dominant;
+        }
+        if s.tonic == pc(home.tonic + 5) && major_type(s.mode) != home_is_minor {
+            return Relation::Subdominant;
+        }
+        let same_mode = if s.mode == Mode::HarmonicMinor { Mode::Aeolian } else { s.mode };
+        let equivalent = Scale { tonic: s.tonic, mode: same_mode };
+        if equivalent.same_notes(&home) && major_type(s.mode) == home_is_minor {
+            return Relation::Relative;
+        }
+        if major_type(s.mode) { Relation::DominantRelative } else { Relation::SubdominantRelative }
+    };
+    // order: relative, dominant, subdominant, then the other three
+    close.sort_by_key(|s| relation_of(s) as i32);
+    for s in close {
+        if s.tonic != home.tonic {
+            add(&mut out, s, relation_of(&s));
+        }
+    }
+    for mode in order.iter().skip(3) {
+        add(&mut out, Scale { tonic: home.tonic, mode: *mode }, Relation::Parallel);
+    }
+    out
+}
+
+// --- panel 2: the borrowed chords -----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Extension {
+    #[default]
+    Triad,
+    Seventh,
+    Ninth,
+    Sus2,
+    Sus4,
+    Add9,
+}
+
+pub fn extension_name(e: Extension) -> &'static str {
+    match e {
+        Extension::Triad => "Triad",
+        Extension::Seventh => "7th",
+        Extension::Ninth => "9th",
+        Extension::Sus2 => "sus2",
+        Extension::Sus4 => "sus4",
+        Extension::Add9 => "add9",
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Borrowed {
+    /// root + intervals (the triad, or with the extension)
+    pub chord: Chord,
+    /// spelled in the source scale
+    pub root: Spelled,
+    /// in the source scale
+    pub degree: i32,
+    pub quality: Quality,
+    /// against the home key ("iv", "♭VII")
+    pub numeral: String,
+    /// from the selected chord's root
+    pub movement: Movement,
+    /// pitch classes shared with the selected chord
+    pub common_tones: i32,
+    /// pitch classes outside the home key
+    pub foreign_tones: i32,
+    /// lower = more common
+    pub score: f64,
+    pub rank: i32,
+    /// words, two or three
+    pub mood: Vec<&'static str>,
+    /// the V of a related key (V/V, V/vi…)
+    pub secondary_dominant: bool,
+    /// and the chord it leads to ("V/ii": "Dm")
+    pub target: String,
+}
+
+pub mod detail2 {
+    use super::*;
+
+    /// The diatonic chord on `degree` of a scale: the triad, with its 7th or 9th, or sus2 / sus4 / add9 on the
+    /// triad's root.
+    pub fn stack_on(s: &Scale, degree: i32, e: Extension) -> Vec<i32> {
+        let st = steps(s.mode);
+        let note = |k: i32| {
+            let d = degree + k;
+            st[(d % 7) as usize] + 12 * (d / 7) - st[degree as usize]
+        };
+        let mut iv = vec![0, note(2), note(4)];
+        match e {
+            Extension::Seventh => iv.push(note(6)),
+            Extension::Ninth => {
+                iv.push(note(6));
+                iv.push(note(8));
+            }
+            Extension::Sus2 => iv[1] = note(1),
+            Extension::Sus4 => iv[1] = note(3),
+            Extension::Add9 => iv.push(note(8)),
+            Extension::Triad => {}
+        }
+        iv
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Entry {
+        pub interval: i32,
+        pub quality: Quality,
+        pub rank: f64,
+        pub mood: [Option<&'static str>; 3],
+    }
+
+    const fn mood3(a: &'static str, b: &'static str, c: &'static str) -> [Option<&'static str>; 3] {
+        [Some(a), Some(b), Some(c)]
+    }
+    const fn mood2(a: &'static str, b: &'static str) -> [Option<&'static str>; 3] {
+        [Some(a), Some(b), None]
+    }
+
+    /// LYNX's tables: how common a borrowed chord is and what it tends to sound like.
+    pub fn table(major_home: bool) -> &'static [Entry] {
+        use Quality::*;
+        static MAJOR: &[Entry] = &[
+            Entry { interval: 5, quality: Minor, rank: 1.0, mood: mood3("bittersweet", "nostalgic", "soft melancholy") },
+            Entry { interval: 10, quality: Major, rank: 2.0, mood: mood3("open", "rock-driven", "anthemic") },
+            Entry { interval: 8, quality: Major, rank: 3.0, mood: mood3("warm", "cinematic", "wistful") },
+            Entry { interval: 3, quality: Major, rank: 4.0, mood: mood3("noble", "heroic", "bright but darkened") },
+            Entry { interval: 0, quality: Minor, rank: 5.0, mood: mood3("sudden shadow", "dramatic", "stark") },
+            Entry { interval: 7, quality: Minor, rank: 6.0, mood: mood2("melancholic", "yearning") },
+            Entry { interval: 7, quality: Major, rank: 6.5, mood: mood2("strong pull home", "resolving") },
+            Entry { interval: 5, quality: Major, rank: 6.6, mood: mood2("warm", "grounded") },
+            Entry { interval: 2, quality: Diminished, rank: 7.0, mood: mood2("tense", "uneasy") },
+            Entry { interval: 1, quality: Major, rank: 8.0, mood: mood2("dark", "exotic") },
+            Entry { interval: 2, quality: Major, rank: 9.0, mood: mood3("bright", "lifting", "dreamy") },
+            Entry { interval: 11, quality: Diminished, rank: 9.5, mood: mood2("tense", "leading") },
+            Entry { interval: 4, quality: Minor, rank: 9.6, mood: mood2("gentle", "tender") },
+            Entry { interval: 3, quality: Augmented, rank: 9.8, mood: mood2("suspenseful", "mysterious") },
+            Entry { interval: 10, quality: Minor, rank: 10.0, mood: mood2("brooding", "dark") },
+            Entry { interval: 11, quality: Minor, rank: 11.0, mood: mood2("airy", "floating") },
+            Entry { interval: 6, quality: Diminished, rank: 12.0, mood: mood2("restless", "suspended") },
+            Entry { interval: 3, quality: Minor, rank: 13.0, mood: mood2("gloomy", "mysterious") },
+            Entry { interval: 8, quality: Minor, rank: 14.0, mood: mood2("dark", "mournful") },
+            Entry { interval: 6, quality: Major, rank: 15.0, mood: mood2("strange", "otherworldly") },
+            Entry { interval: 4, quality: Diminished, rank: 15.5, mood: [Some("unstable"), None, None] },
+            Entry { interval: 9, quality: Diminished, rank: 16.0, mood: mood2("tense", "restless") },
+            Entry { interval: 7, quality: Diminished, rank: 17.0, mood: mood2("unstable", "eerie") },
+            Entry { interval: 0, quality: Diminished, rank: 18.0, mood: mood2("unstable", "eerie") },
+        ];
+        static MINOR: &[Entry] = &[
+            Entry { interval: 7, quality: Major, rank: 1.0, mood: mood2("strong pull home", "dramatic") },
+            Entry { interval: 5, quality: Major, rank: 2.0, mood: mood2("hopeful", "soulful") },
+            Entry { interval: 0, quality: Major, rank: 3.0, mood: mood2("bright surprise", "radiant") },
+            Entry { interval: 1, quality: Major, rank: 4.0, mood: mood3("dark", "Spanish", "exotic") },
+            Entry { interval: 11, quality: Diminished, rank: 5.0, mood: mood2("tense", "urgent") },
+            Entry { interval: 2, quality: Minor, rank: 6.0, mood: mood2("smooth", "jazzy") },
+            Entry { interval: 8, quality: Major, rank: 6.5, mood: mood3("warm", "cinematic", "wistful") },
+            Entry { interval: 5, quality: Minor, rank: 6.6, mood: mood2("bittersweet", "nostalgic") },
+            Entry { interval: 9, quality: Minor, rank: 7.0, mood: mood2("hopeful", "gentle") },
+            Entry { interval: 4, quality: Minor, rank: 8.0, mood: mood2("bittersweet", "tender") },
+            Entry { interval: 2, quality: Major, rank: 9.0, mood: mood2("bright", "lifting") },
+            Entry { interval: 10, quality: Major, rank: 9.2, mood: mood2("open", "anthemic") },
+            Entry { interval: 3, quality: Major, rank: 9.3, mood: mood2("noble", "heroic") },
+            Entry { interval: 7, quality: Minor, rank: 9.4, mood: mood2("melancholic", "yearning") },
+            Entry { interval: 2, quality: Diminished, rank: 9.5, mood: mood2("tense", "uneasy") },
+            Entry { interval: 0, quality: Minor, rank: 9.6, mood: mood2("sudden shadow", "dramatic") },
+            Entry { interval: 9, quality: Diminished, rank: 10.0, mood: [Some("restless"), None, None] },
+            Entry { interval: 10, quality: Minor, rank: 11.0, mood: [Some("brooding"), None, None] },
+            Entry { interval: 3, quality: Augmented, rank: 12.0, mood: mood2("suspenseful", "mysterious") },
+            Entry { interval: 6, quality: Major, rank: 13.0, mood: mood2("strange", "otherworldly") },
+            Entry { interval: 6, quality: Diminished, rank: 13.5, mood: mood2("restless", "suspended") },
+            Entry { interval: 4, quality: Major, rank: 14.0, mood: mood2("surprising", "bright") },
+            Entry { interval: 7, quality: Diminished, rank: 15.0, mood: mood2("unstable", "eerie") },
+            Entry { interval: 4, quality: Diminished, rank: 16.0, mood: [Some("unstable"), None, None] },
+        ];
+        if major_home { MAJOR } else { MINOR }
+    }
+
+    pub fn lookup(major_home: bool, interval: i32, q: Quality) -> Option<&'static Entry> {
+        table(major_home).iter().find(|e| e.interval == interval && e.quality == q)
+    }
+
+    pub fn fallback_mood(q: Quality) -> Vec<&'static str> {
+        match q {
+            Quality::Major => vec!["brightening"],
+            Quality::Minor => vec!["darkening"],
+            Quality::Diminished => vec!["tense"],
+            Quality::Augmented => vec!["suspenseful"],
+            _ => vec!["open"],
+        }
+    }
+}
+
+fn mood_push(list: &mut Vec<&'static str>, m: [Option<&'static str>; 3]) {
+    let mut i = 0;
+    while i < 3 {
+        if let Some(w) = m[i] {
+            list.push(w);
+        }
+        i += 1;
+    }
+}
+
+/// Panel 2: the chords of `source` that are not in the home key, the most common first.
+pub fn borrowed_chords_ext(a: &Analysis, source: &RelatedKey, ext: Extension) -> Vec<Borrowed> {
+    let mut out = Vec::new();
+    if !a.valid {
+        return out;
+    }
+    let home = a.key;
+    let major_home = major_type(home.mode);
+    let selected_pcs = pitch_classes(&a.chord);
+    let selected_quality = a.quality;
+    for d in 0..7 {
+        let triad = detail2::stack_on(&source.scale, d, Extension::Triad);
+        let root = pc(source.scale.tonic + steps(source.scale.mode)[d as usize]);
+        let mut foreign = 0;
+        for i in &triad {
+            if !home.contains(root + i) {
+                foreign += 1;
+            }
+        }
+        if foreign == 0 {
+            continue;
+        }
+        let q = quality_of(&triad);
+        if root == a.chord.root && q == selected_quality {
+            continue;
+        }
+        let mut b = Borrowed {
+            degree: d,
+            quality: q,
+            chord: Chord { root, intervals: detail2::stack_on(&source.scale, d, ext), bass: -1 },
+            root: spell_degree(&source.scale, d),
+            numeral: numeral(&home, root, q),
+            movement: movement(a.chord.root, root),
+            foreign_tones: foreign,
+            ..Borrowed::default()
+        };
+        for p in pitch_classes(&b.chord) {
+            if selected_pcs.contains(&p) {
+                b.common_tones += 1;
+            }
+        }
+        let interval = pc(root - home.tonic);
+        if source.relation == Relation::Parallel {
+            if let Some(e) = detail2::lookup(major_home, interval, q) {
+                b.score = e.rank;
+                mood_push(&mut b.mood, e.mood);
+            } else {
+                b.score = 30.0 + foreign as f64 + 0.1 * d as f64;
+                b.mood = detail2::fallback_mood(q);
+            }
+        } else {
+            // a related key: its V leads into its tonic (V/V, V/vi…), its vii° leans there too
+            let target = Scale { tonic: source.scale.tonic, mode: source.scale.mode };
+            if d == 4 && q == Quality::Major {
+                b.secondary_dominant = true;
+                b.score = 1.0;
+                b.mood = vec!["driving", "expectant"];
+            } else if d == 6 && q == Quality::Diminished {
+                b.score = 2.0;
+                b.mood = vec!["tense", "leaning"];
+            } else {
+                b.score = 10.0 + foreign as f64 + 0.1 * d as f64;
+                if let Some(e) = detail2::lookup(major_home, interval, q) {
+                    mood_push(&mut b.mood, e.mood);
+                } else {
+                    b.mood = detail2::fallback_mood(q);
+                }
+            }
+            let tonic_name = spelled_name(&spell_degree(&target, 0), current_style());
+            b.target = tonic_name + if major_type(target.mode) { "" } else { "m" };
+            let target_quality = if major_type(target.mode) { Quality::Major } else { Quality::Minor };
+            if b.secondary_dominant {
+                b.numeral = format!("V/{}", numeral(&home, target.tonic, target_quality));
+            } else if d == 6 && q == Quality::Diminished {
+                b.numeral = format!("vii\u{B0}/{}", numeral(&home, target.tonic, target_quality));
+            }
+        }
+        out.push(b);
+    }
+    out.sort_by(|x, y| x.score.partial_cmp(&y.score).unwrap_or(std::cmp::Ordering::Equal));
+    for (i, b) in out.iter_mut().enumerate() {
+        b.rank = i as i32 + 1;
+    }
+    out
+}
+
+pub fn borrowed_chords(a: &Analysis, source: &RelatedKey) -> Vec<Borrowed> {
+    borrowed_chords_ext(a, source, Extension::Triad)
+}
+
+pub fn has_borrowed_chords(a: &Analysis, source: &RelatedKey) -> bool {
+    !borrowed_chords(a, source).is_empty()
+}
+
+// --- voicing --------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Inversion {
+    /// the inversion and octave closest to the selected chord
+    #[default]
+    VoiceLed,
+    Root,
+    First,
+    Second,
+    Third,
+}
+
+pub fn inversion_name(i: Inversion) -> &'static str {
+    match i {
+        Inversion::VoiceLed => "Voice-led",
+        Inversion::Root => "Root position",
+        Inversion::First => "1st inversion",
+        Inversion::Second => "2nd inversion",
+        Inversion::Third => "3rd inversion",
+    }
+}
+
+pub mod detail3 {
+    use super::*;
+
+    /// The chord's notes from inversion `inv` up, close, its lowest note `low` (a key).
+    pub fn close_voicing(c: &Chord, inv: i32, low: i32) -> Vec<i32> {
+        let mut iv = c.intervals.clone();
+        iv.sort_unstable();
+        let n = iv.len() as i32;
+        if n == 0 {
+            return Vec::new();
+        }
+        let inv = ((inv % n) + n) % n;
+        let mut keys = Vec::new();
+        let mut last = -1000;
+        for k in 0..n {
+            let i = iv[((inv + k) % n) as usize];
+            let mut key = low + pc(c.root + i - low);
+            if k == 0 {
+                key = low;
+            }
+            // ninths keep their octave above the root's when they sit at the top; otherwise every note above the last
+            while key <= last {
+                key += 12;
+            }
+            keys.push(key);
+            last = key;
+        }
+        keys
+    }
+
+    pub fn cost(to: &[i32], from: &[i32]) -> f64 {
+        if from.is_empty() {
+            return 0.0;
+        }
+        let mut moves = 0.0;
+        for k in to {
+            let mut nearest = 1000;
+            for f in from {
+                nearest = nearest.min((k - f).abs());
+            }
+            moves += nearest as f64;
+        }
+        let a: i32 = to.iter().sum();
+        let b: i32 = from.iter().sum();
+        moves + 0.5 * (a as f64 / to.len() as f64 - b as f64 / from.len() as f64).abs()
+    }
+}
+
+/// The keys of `chord` after the selected chord's `previous` keys: voice-led or in a fixed inversion.
+pub fn voice(chord: &Chord, previous: &[i32], inversion: Inversion) -> Vec<i32> {
+    let n = chord.intervals.len() as i32;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut prev = previous.to_vec();
+    prev.sort_unstable();
+    let anchor = prev.first().copied().unwrap_or(60);
+    let low_for = |inv: i32| {
+        let mut iv = chord.intervals.clone();
+        iv.sort_unstable();
+        let bottom = pc(chord.root + iv[(inv % iv.len() as i32) as usize]);
+        let mut low = anchor + pc(bottom - anchor);
+        if low - anchor > 6 {
+            low -= 12;
+        }
+        low
+    };
+    let clamp_keys = |mut k: Vec<i32>| {
+        while k.last().is_some_and(|v| *v > 127) {
+            for v in &mut k {
+                *v -= 12;
+            }
+        }
+        while k.first().is_some_and(|v| *v < 0) {
+            for v in &mut k {
+                *v += 12;
+            }
+        }
+        k
+    };
+    if inversion != Inversion::VoiceLed || prev.is_empty() {
+        let inv = if inversion == Inversion::VoiceLed { 0 } else { (n - 1).min(inversion as i32 - Inversion::Root as i32) };
+        return clamp_keys(detail3::close_voicing(chord, inv, low_for(inv)));
+    }
+    let mut best = Vec::new();
+    let mut best_cost = 1.0e18;
+    for inv in 0..n {
+        for shift in [0, -12, 12] {
+            let keys = clamp_keys(detail3::close_voicing(chord, inv, low_for(inv) + shift));
+            let c = detail3::cost(&keys, &prev);
+            if c < best_cost - 1.0e-9 {
+                best_cost = c;
+                best = keys;
+            }
+        }
+    }
+    best
+}
+
+// --- favourites -----------------------------------------------------------------------------------------------------
+
+pub fn home_family(home: Mode) -> &'static str {
+    if major_type(home) { "maj" } else { "min" }
+}
+
+pub fn favourite_id_key(home: &Scale, k: &RelatedKey) -> String {
+    format!("K:{}:{}:{}", home_family(home.mode), pc(k.scale.tonic - home.tonic), k.scale.mode as i32)
+}
+
+pub fn favourite_id_chord(home: &Scale, b: &Borrowed) -> String {
+    format!("C:{}:{}:{}", home_family(home.mode), pc(b.chord.root - home.tonic), b.quality as i32)
+}
+
+/// The pinned ones first, each group in its own (ranked) order. Returns how many are pinned.
+pub fn pinned_first<T, F: Fn(&T) -> bool>(list: &mut Vec<T>, is_pinned: F) -> usize {
+    let mut pinned = Vec::new();
+    let mut others = Vec::new();
+    for item in list.drain(..) {
+        if is_pinned(&item) {
+            pinned.push(item);
+        } else {
+            others.push(item);
+        }
+    }
+    let n = pinned.len();
+    pinned.extend(others);
+    *list = pinned;
+    n
+}
+
+/// The favourites as one line of text ("id;id;..."; ids hold no ';') and back.
+pub fn favourites_text(ids: &[String]) -> String {
+    ids.join(";")
+}
+
+pub fn favourites_from(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in text.split(';') {
+        if !id.is_empty() && !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,5 +1617,102 @@ mod tests {
         assert!(dorian.key.mode == Mode::Dorian && dorian.key.tonic == 2 && dorian.forced_mode);
         let hm = analyse(&dom7(64), &[mnr(57), mnr(62)], None, None, Some(Mode::HarmonicMinor));
         assert!(hm.key.tonic == 9 && hm.key.mode == Mode::HarmonicMinor);
+    }
+
+    // tests/Modal190mcTests.inc
+    fn borrowed_name(b: &Borrowed) -> String {
+        spelled_name(&b.root, Style::English) + &chord_suffix(&b.chord.intervals)
+    }
+    fn find_key(keys: &[RelatedKey], tonic: i32, mode: Mode) -> Option<&RelatedKey> {
+        keys.iter().find(|k| k.scale.tonic == tonic && k.scale.mode == mode)
+    }
+
+    #[test]
+    fn related_keys_and_borrowed_chords() {
+        let a = analyse(&[60, 64, 67], &[vec![57, 60, 64], vec![53, 57, 60], vec![55, 59, 62]], None, None, None);
+        let keys = related_keys(&a);
+        assert!(!keys.is_empty());
+        assert!(keys[0].scale.tonic == 0 && keys[0].scale.mode == Mode::Aeolian && keys[0].rank == 1);
+        assert_eq!(relation_name(keys[0].relation, a.key.mode, keys[0].scale.mode), "Parallel minor");
+        assert!(keys[1].scale.mode == Mode::Mixolydian && keys[2].scale.mode == Mode::Dorian);
+        let g = find_key(&keys, 7, Mode::Ionian);
+        let f = find_key(&keys, 5, Mode::Ionian);
+        let am = find_key(&keys, 9, Mode::HarmonicMinor);
+        assert!(g.is_some_and(|g| g.relation == Relation::Dominant));
+        assert!(f.is_some_and(|f| f.relation == Relation::Subdominant));
+        assert!(am.is_some_and(|am| am.relation == Relation::Relative && am.rank < g.unwrap().rank));
+        assert_eq!(keys.last().unwrap().scale.mode, Mode::Locrian);
+        assert!(find_key(&keys, 0, Mode::Ionian).is_none());
+
+        let chords = borrowed_chords(&a, &keys[0]);
+        assert_eq!(chords.len(), 7);
+        assert_eq!(borrowed_name(&chords[0]), "Fm");
+        assert_eq!(borrowed_name(&chords[1]), "B\u{266D}");
+        assert_eq!(borrowed_name(&chords[2]), "A\u{266D}");
+        assert_eq!(borrowed_name(&chords[3]), "E\u{266D}");
+        assert_eq!(borrowed_name(&chords[4]), "Cm");
+        assert_eq!(borrowed_name(&chords[5]), "Gm");
+        assert_eq!(borrowed_name(&chords[6]), "D\u{B0}");
+        assert!(chords[0].movement.up == 5 && chords[0].movement.down == 7 && chords[0].movement.up_first);
+        assert!(interval_name(chords[0].movement.up) == "Perfect 4th" && interval_name(chords[0].movement.down) == "Perfect 5th");
+        assert!(chords[0].numeral == "iv" && chords[0].common_tones == 1 && chords[0].mood[0] == "bittersweet");
+        assert!(!chords[1].movement.up_first && interval_name(chords[1].movement.down) == "Major 2nd");
+        assert!(chords[4].movement.up == 0 && chords[4].common_tones == 2);
+        for c in &chords {
+            assert!(c.rank >= 1 && !c.mood.is_empty());
+        }
+        let g = g.unwrap();
+        let from_g = borrowed_chords(&a, g);
+        assert!(!from_g.is_empty() && borrowed_name(&from_g[0]) == "D" && from_g[0].secondary_dominant && from_g[0].numeral == "V/V");
+        assert!(from_g.len() > 1 && borrowed_name(&from_g[1]) == "F\u{266F}\u{B0}");
+        let am = am.unwrap();
+        let from_am = borrowed_chords(&a, am);
+        assert!(!from_am.is_empty() && borrowed_name(&from_am[0]) == "E" && from_am[0].numeral == "V/vi");
+
+        let m = analyse(&[57, 60, 64], &[], None, None, None);
+        let mk = related_keys(&m);
+        assert!(!mk.is_empty() && mk[0].scale.tonic == 9 && mk[0].scale.mode == Mode::Ionian);
+        assert_eq!(relation_name(mk[0].relation, m.key.mode, mk[0].scale.mode), "Parallel major");
+        let mc = borrowed_chords(&m, &mk[0]);
+        assert!(mc.len() >= 3 && borrowed_name(&mc[0]) == "E" && borrowed_name(&mc[1]) == "D" && borrowed_name(&mc[2]) == "A");
+
+        let sevenths = borrowed_chords_ext(&a, &keys[0], Extension::Seventh);
+        assert!(!sevenths.is_empty() && borrowed_name(&sevenths[0]) == "Fm7" && borrowed_name(&sevenths[1]) == "B\u{266D}7");
+        assert_eq!(borrowed_name(&borrowed_chords_ext(&a, &keys[0], Extension::Ninth)[0]), "Fm9");
+        assert_eq!(borrowed_name(&borrowed_chords_ext(&a, &keys[0], Extension::Sus4)[1]), "B\u{266D}sus4");
+        assert_eq!(borrowed_chords(&a, &keys[1]).len(), borrowed_chords(&a, &keys[1]).len());
+    }
+
+    #[test]
+    fn voicing() {
+        let fm = Chord { root: 5, intervals: vec![0, 3, 7], bass: -1 };
+        assert_eq!(voice(&fm, &[60, 64, 67], Inversion::VoiceLed), vec![60, 65, 68]);
+        assert_eq!(voice(&fm, &[60, 64, 67], Inversion::Root), vec![65, 68, 72]);
+        assert_eq!(voice(&fm, &[60, 64, 67], Inversion::First), vec![56, 60, 65]);
+        assert_eq!(voice(&fm, &[60, 64, 67], Inversion::Second), vec![60, 65, 68]);
+        assert_eq!(voice(&fm, &[], Inversion::VoiceLed), vec![65, 68, 72]);
+        let g7 = Chord { root: 7, intervals: vec![0, 4, 7, 10], bass: -1 };
+        let third = voice(&g7, &[60, 64, 67], Inversion::Third);
+        assert!(third.len() == 4 && third[0] % 12 == 5);
+        let e = Chord { root: 4, intervals: vec![0, 4, 7], bass: -1 };
+        assert_eq!(voice(&e, &[57, 60, 64], Inversion::VoiceLed), vec![56, 59, 64]);
+        for k in voice(&e, &[124, 126, 127], Inversion::VoiceLed) {
+            assert!((0..=127).contains(&k));
+        }
+    }
+
+    #[test]
+    fn favourites_ids_and_text() {
+        let home = Scale { tonic: 0, mode: Mode::Ionian };
+        let key = RelatedKey { scale: Scale { tonic: 9, mode: Mode::Aeolian }, relation: Relation::Parallel, rank: 1 };
+        assert_eq!(favourite_id_key(&home, &key), "K:maj:9:5");
+        let chord = Borrowed { chord: Chord { root: 5, intervals: vec![0, 3, 7], bass: -1 }, quality: Quality::Minor, ..Borrowed::default() };
+        assert_eq!(favourite_id_chord(&home, &chord), "C:maj:5:1");
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(favourites_text(&ids), "a;b");
+        assert_eq!(favourites_from("a;b;a;;c"), vec!["a", "b", "c"]);
+        let mut list = vec![1, 2, 3, 4];
+        assert_eq!(pinned_first(&mut list, |v| v % 2 == 0), 2);
+        assert_eq!(list, vec![2, 4, 1, 3]);
     }
 }

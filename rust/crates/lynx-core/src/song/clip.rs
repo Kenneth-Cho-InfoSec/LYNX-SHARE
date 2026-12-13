@@ -161,6 +161,54 @@ pub fn cut_fade_ticks(bpm: f64) -> i64 {
     (ticks.round() as i64).max(1)
 }
 
+// Splits a clip at `tick` (absolute): the original keeps the start and the return value is the rest.
+// `tick` must be inside the clip. `cut_fade` is the fade each side of the cut gets.
+pub fn split_clip(clip: &mut Clip, tick: i64, cut_fade: i64) -> Clip {
+    let mut rest = clip.clone();
+    let head = (tick - clip.start).clamp(1, (clip.length - 1).max(1));
+    clip.length = head;
+    rest.start = clip.start + head;
+    rest.offset = clip.offset + head;
+    rest.length -= head;
+    if clip.kind == ClipKind::Audio {
+        // the fade-in stays on the left piece, the fade-out on the right one; the cut's sides lose
+        // their fade, tension, shape and manual bit and get FL's declicker choice "Automatic,
+        // joined seamlessly" (1), which FL's Slice tool writes there: the pieces play as the uncut
+        // clip did
+        clip.fade_out = 0;
+        clip.fade_out_tension = 0.0;
+        clip.linear_fades &= !2u8;
+        clip.fade_curve &= !2u8;
+        clip.fl_fade_flags = (clip.fl_fade_flags & !(2u32 | (7u32 << 14) | (3u32 << 12))) | (1u32 << 14);
+        rest.fade_in = 0;
+        rest.fade_in_tension = 0.0;
+        rest.linear_fades &= !1u8;
+        rest.fade_curve &= !1u8;
+        rest.fl_fade_flags = (rest.fl_fade_flags & !(1u32 | (7u32 << 2) | (3u32 << 8))) | (1u32 << 2);
+        clip.fade_in = clip.fade_in.min(clip.length);
+        rest.fade_out = rest.fade_out.min(rest.length);
+        clip.crossfade_in = clip.crossfade_in.min(clip.length);
+        clip.crossfade_out = 0;
+        rest.crossfade_in = 0;
+        rest.crossfade_out = rest.crossfade_out.min(rest.length);
+        if cut_fade > 0 {
+            // (a fade the user can see and move: FL keeps a fade only on a side marked manual)
+            clip.fade_out = (cut_fade.min(clip.length - clip.fade_in)).max(0);
+            rest.fade_in = (cut_fade.min(rest.length - rest.fade_out)).max(0);
+            if clip.fade_out > 0 {
+                clip.fl_fade_flags |= 2;
+            }
+            if rest.fade_in > 0 {
+                rest.fl_fade_flags |= 1;
+            }
+        // the user's split fades / crossfade, only inside a Playlist cut gesture
+        } else if let Some(fades) = super::fade_defaults::active_split() {
+            super::fade_defaults::apply_split(clip, &mut rest, &fades);
+        }
+    }
+    rest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

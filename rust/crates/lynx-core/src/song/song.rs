@@ -8,11 +8,12 @@ use super::channel::*;
 use super::clip::{Clip, ClipKind};
 use super::links::*;
 use super::marker::Marker;
-use super::meter::{Meter, MAX_MIXER_TRACKS, TICKS_PER_STEP, UNITY_FADER};
+use super::meter::{Meter, MAX_MIXER_TRACKS, PPQ, TICKS_PER_STEP, UNITY_FADER};
 use super::mixer::*;
 use super::pattern::Pattern;
 use super::playlist::PlaylistTrack;
 use super::project::*;
+use super::tempomap;
 use super::values::*;
 use super::video::{VideoSettings, VideoTrack};
 use crate::midigen;
@@ -631,6 +632,70 @@ impl Song {
             .retain(|m| !(m.action == RemoteAction::Parameter && m.target.kind == AutomationTargetKind::None));
     }
 
+    // ---- automation values and time ----
+
+    // The value of `target` at `tick` from the automation clips (the rule playback uses); NaN without clips.
+    pub fn target_value_at(&self, target: &AutomationTarget, tick: f64) -> f32 {
+        let mut playing: Option<&Clip> = None;
+        let mut ended: Option<&Clip> = None;
+        for c in self.playlist.iter() {
+            if c.kind != ClipKind::Automation
+                || c.automation < 0
+                || (c.automation as usize) >= self.automations.size()
+                || c.length <= 0
+                || c.muted
+                || self.is_track_muted(c.track)
+                || &self.automations[c.automation as usize].target != target
+                || tick < c.start as f64
+            {
+                continue;
+            }
+            if tick < c.end() as f64 {
+                if playing.is_none()
+                    || c.start > playing.unwrap().start
+                    || (c.start == playing.unwrap().start && c.automation < playing.unwrap().automation)
+                {
+                    playing = Some(c);
+                }
+            } else if ended.is_none()
+                || c.end() > ended.unwrap().end()
+                || (c.end() == ended.unwrap().end() && c.start > ended.unwrap().start)
+            {
+                ended = Some(c);
+            }
+        }
+        if let Some(c) = playing {
+            return self.automations[c.automation as usize].play_at(tick - c.start as f64 + c.offset as f64, tick);
+        }
+        if let Some(c) = ended {
+            return self.automations[c.automation as usize]
+                .play_at((c.length + c.offset) as f64, c.end() as f64);
+        }
+        f32::NAN
+    }
+
+    // The tempo (BPM) at `tick`, with tempo automation and pattern Tempo events.
+    pub fn tempo_at(&self, tick: f64) -> f64 {
+        tempomap::tempo_at(self, tick)
+    }
+
+    // The duration in seconds of the first `ticks` of the song, integrating the tempo.
+    pub fn seconds_for_ticks(&self, ticks: i64) -> f64 {
+        if !tempomap::active(self) {
+            return ticks as f64 * 60.0 / (self.bpm.max(1.0) * PPQ as f64);
+        }
+        let mut seconds = 0.0;
+        let step = TICKS_PER_STEP;
+        let clips = tempomap::tempo_clips(self);
+        let mut t = 0;
+        while t < ticks {
+            let n = step.min(ticks - t);
+            seconds += n as f64 * 60.0 / (tempomap::tempo_at_in(self, &clips, t as f64).max(1.0) * PPQ as f64);
+            t += step;
+        }
+        seconds
+    }
+
     pub fn default_mixer(inserts: i32) -> Vec<MixerTrack> {
         let mut mixer = vec![MixerTrack::default(); (inserts + 1).clamp(1, MAX_MIXER_TRACKS) as usize];
         mixer[0].name = "Master".to_string();
@@ -770,7 +835,6 @@ pub fn swing_delay(start: i64, swing: f32, channel_mix: f32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::song::meter::PPQ;
     use crate::song::note::Note;
     use crate::song::pattern::ChannelLoop;
     #[test]
@@ -953,6 +1017,27 @@ mod tests {
         s.remove_channel(-1);
         s.remove_channel(9);
         assert_eq!(s.channels.size(), 2);
+    }
+
+    #[test]
+    fn seconds_follow_the_tempo() {
+        let s = Song::default();
+        assert!((s.seconds_for_ticks(960) - 60.0 / 130.0).abs() < 1e-9);
+        assert_eq!(s.tempo_at(0.0), 130.0);
+        assert_eq!(s.target_value_at(&AutomationTarget::default(), 0.0).is_nan(), true);
+
+        let mut s = Song::default();
+        s.mode = PlayMode::Song;
+        s.automations.push(Automation {
+            target: AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() },
+            points: CowVector::from_vec(vec![AutomationPoint { tick: 0, value: 1.0, ..Default::default() }]),
+            ..Default::default()
+        });
+        s.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: 9600, ..Default::default() });
+        assert!((s.tempo_at(100.0) - 522.0).abs() < 1e-6);
+        // at 522 BPM a bar is faster than at 130
+        assert!(s.seconds_for_ticks(960) < 60.0 / 130.0);
+        assert_eq!(s.target_value_at(&s.automations[0].target, 100.0), 1.0);
     }
 
     #[test]

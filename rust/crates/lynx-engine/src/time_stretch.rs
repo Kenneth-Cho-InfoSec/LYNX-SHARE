@@ -493,6 +493,7 @@ pub fn stretch_channels(channels: &[Vec<f32>], sample_rate: f64, out_frames: i64
 // lands. The algorithms are the C++ ones, unchanged.
 
 use crate::warp_engines as warpengine;
+pub use lynx_core::song::{SamplerSettings, StretchMethod, WarpModeSettings, WarpPoint};
 
 pub const RESAMPLE_TOLERANCE: f64 = 0.001;
 
@@ -523,73 +524,6 @@ impl SampleData {
     pub fn right_data(&self) -> &[f32] {
         &self.right
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StretchMethod {
-    General,
-    Mono,
-    Transients,
-    Beats,
-    Tones,
-    Texture,
-    Complex,
-}
-
-/// A warp marker: sample seconds <-> content beats.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WarpPoint {
-    pub seconds: f64,
-    pub beats: f64,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct WarpModeSettings {
-    pub beats_preserve: u8,
-    pub beats_loop: u8,
-    pub beats_envelope: f32,
-    pub tones_grain: f32,
-    pub texture_grain: f32,
-    pub texture_flux: f32,
-    pub pro_formants: f32,
-    pub pro_envelope: f32,
-    pub complex_pro: bool,
-    pub beats_law: u8,
-    pub warp_law: u8,
-}
-impl Default for WarpModeSettings {
-    fn default() -> Self {
-        Self {
-            beats_preserve: Self::PRESERVE_TRANSIENTS,
-            beats_loop: 2,
-            beats_envelope: 100.0,
-            tones_grain: Self::DEFAULT_TONES_GRAIN,
-            texture_grain: Self::DEFAULT_TEXTURE_GRAIN,
-            texture_flux: 25.0,
-            pro_formants: 100.0,
-            pro_envelope: 128.0,
-            complex_pro: false,
-            beats_law: Self::BEATS_LAW_PITCH_AWARE,
-            warp_law: Self::WARP_LAW_MEASURED,
-        }
-    }
-}
-impl WarpModeSettings {
-    pub const PRESERVE_TRANSIENTS: u8 = 6;
-    pub const DEFAULT_TONES_GRAIN: f32 = 30.0;
-    pub const DEFAULT_TEXTURE_GRAIN: f32 = 65.0;
-    pub const BEATS_LAW_CLASSIC: u8 = 0;
-    pub const BEATS_LAW_MEASURED: u8 = 1;
-    pub const BEATS_LAW_PITCH_AWARE: u8 = 2;
-    pub const WARP_LAW_CLASSIC: u8 = 0;
-    pub const WARP_LAW_MEASURED: u8 = 1;
-}
-
-/// The part of a sampler's settings a stretch reads.
-#[derive(Clone, Default)]
-pub struct SamplerSettings {
-    pub warp_modes: WarpModeSettings,
-    pub stretch_beats: f32,
 }
 
 /// A warp mode's own settings for one stretch.
@@ -832,12 +766,12 @@ fn splice_attacks(out: &mut Planar, in_: &Planar, to_out: &dyn Fn(f64) -> f64, s
     }
 }
 
-fn preserve_division_beats(preserve: i32) -> f64 {
+pub fn preserve_division_beats(preserve: i32) -> f64 {
     const BEATS: [f64; 6] = [4.0, 2.0, 1.0, 0.5, 0.25, 0.125];
     if (0..6).contains(&preserve) { BEATS[preserve as usize] } else { 0.0 }
 }
 
-fn grid_cuts(frames: i64, out_frames: i64, source_beats: f64, division_beats: f64, to_source: &dyn Fn(f64) -> f64) -> Vec<i64> {
+pub fn grid_cuts(frames: i64, out_frames: i64, source_beats: f64, division_beats: f64, to_source: &dyn Fn(f64) -> f64) -> Vec<i64> {
     let mut cuts = Vec::new();
     if frames < 2 || out_frames < 2 || !(source_beats > 0.0) || !(division_beats > 0.0) {
         return cuts;
@@ -859,7 +793,7 @@ fn grid_cuts(frames: i64, out_frames: i64, source_beats: f64, division_beats: f6
     cuts
 }
 
-fn beats_envelope_gain_classic(envelope: f32, i: i64, span: i64) -> f32 {
+pub fn beats_envelope_gain_classic(envelope: f32, i: i64, span: i64) -> f32 {
     let e = (envelope as f64 / 100.0).clamp(0.0, 1.0);
     if e >= 1.0 || span <= 0 {
         return 1.0;
@@ -869,12 +803,12 @@ fn beats_envelope_gain_classic(envelope: f32, i: i64, span: i64) -> f32 {
     x.powf(k) as f32
 }
 
-fn beats_envelope_seconds(envelope: f32) -> f64 {
+pub fn beats_envelope_seconds(envelope: f32) -> f64 {
     let e = (envelope as f64).clamp(0.0, 100.0);
     0.0155 * (0.0980 / 0.0155f64).powf(e / 50.0)
 }
 
-fn beats_envelope_gain(envelope: f32, since_end: i64, sample_rate: f64) -> f32 {
+pub fn beats_envelope_gain(envelope: f32, since_end: i64, sample_rate: f64) -> f32 {
     let e = (envelope as f64).clamp(0.0, 100.0);
     if e >= 100.0 || since_end <= 0 || !(sample_rate > 0.0) {
         return 1.0;
@@ -885,19 +819,19 @@ fn beats_envelope_gain(envelope: f32, since_end: i64, sample_rate: f64) -> f32 {
 
 pub const BEATS_TURN_SECONDS: f64 = 0.020;
 
-fn texture_seed(frames: i64) -> u32 {
+pub fn texture_seed(frames: i64) -> u32 {
     0x190ac5u32 ^ ((frames as u64).wrapping_mul(2654435761) as u32)
 }
 
 #[derive(Clone, Copy)]
-struct Preset {
-    block_seconds: f64,
-    interval_seconds: f64,
-    attack_rise_db: f64,
-    hold_seconds: f64,
+pub struct Preset {
+    pub block_seconds: f64,
+    pub interval_seconds: f64,
+    pub attack_rise_db: f64,
+    pub hold_seconds: f64,
 }
 
-fn preset_for(method: StretchMethod) -> Preset {
+pub fn preset_for(method: StretchMethod) -> Preset {
     match method {
         StretchMethod::Transients => Preset { block_seconds: 0.06, interval_seconds: 0.01, attack_rise_db: 6.0, hold_seconds: 0.030 },
         StretchMethod::Mono => Preset { block_seconds: 0.06, interval_seconds: 0.01, attack_rise_db: 9.0, hold_seconds: 0.020 },
@@ -909,7 +843,7 @@ fn preset_for(method: StretchMethod) -> Preset {
     }
 }
 
-fn preset_for_modes(method: StretchMethod, modes: &WarpModeSettings) -> Preset {
+pub fn preset_for_modes(method: StretchMethod, modes: &WarpModeSettings) -> Preset {
     let mut preset = preset_for(method);
     let scaled = |preset: &mut Preset, size: f32, default_size: f32| {
         if size == default_size || !(size > 0.0) {
@@ -1675,7 +1609,7 @@ pub fn time_stretch_mapped(in_: &SampleData, map: &StretchMap, method: StretchMe
 
 pub fn stretch_options_of(sampler: &SamplerSettings) -> StretchOptions {
     StretchOptions {
-        modes: sampler.warp_modes,
+        modes: sampler.warp_modes.clone(),
         source_beats: sampler.stretch_beats as f64,
     }
 }

@@ -1,17 +1,24 @@
 // Port of tools/flpdump.cpp: dump a written project and check the formatted output.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lynx_formats::flp::Project;
 use lynx_formats::flp_write::{WriteOptions, write_project};
 
 fn write_sample() -> std::path::PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut p = Project::default();
     p.title = "rust-port".into();
     p.artist = "lynx".into();
     p.tempo = 123.456;
     let bytes = write_project(&p, &WriteOptions::default());
-    let path = std::env::temp_dir().join(format!("flpdump-{}.flp", std::process::id()));
+    // tests run in parallel: a per-call suffix keeps them from deleting each other's file
+    let path = std::env::temp_dir().join(format!(
+        "flpdump-{}-{}.flp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&path, bytes).unwrap();
     path
 }

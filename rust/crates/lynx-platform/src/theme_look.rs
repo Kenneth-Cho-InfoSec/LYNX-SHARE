@@ -175,6 +175,114 @@ pub fn split_key_column(text: &str, shortcut_key_description: &str) -> (String, 
     (label.to_owned(), keys)
 }
 
+// --- one colour system for clips ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipStyle {
+    FlTint,
+    LivePastel,
+    BandlabHue,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipLook {
+    /// the header band, a vertical gradient (one colour: no gradient)
+    pub header_top: u32,
+    pub header_bottom: u32,
+    /// 1 px rim of the header band
+    pub edge: u32,
+    /// the body, filled at `body_alpha` over the lane
+    pub body: u32,
+    pub body_alpha: f32,
+    /// waveform, automation curve, note marks
+    pub content: u32,
+    /// under an automation curve (transparent: none)
+    pub content_fill: u32,
+    /// FL: the waveform when the whole clip is one band
+    pub compact_content: u32,
+    /// the name and kind glyph on the header
+    pub ink: u32,
+}
+
+/// The theme tokens clipBody reads (the C++ global theme).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipLookContext {
+    pub soft: bool,
+    pub bg2: u32,
+    pub text_primary: u32,
+    /// FL's default channel / track colour
+    pub default_track: u32,
+}
+
+fn perceived_brightness(c: u32) -> f32 {
+    let (r, g, b) = (red(c) as f32, green(c) as f32, blue(c) as f32);
+    (0.299 * r * r + 0.587 * g * g + 0.114 * b * b).sqrt() / 255.0
+}
+
+fn brighter(c: u32, amount: f32) -> u32 {
+    with_brightness(c, (brightness(c) as f32 * (1.0 + amount)).min(1.0) as f64)
+}
+
+fn add_channels(c: u32, d: i32) -> u32 {
+    argb(0xff, red(c) + d, green(c) + d, blue(c) + d)
+}
+
+/// A clip's colours from its own colour and the colour of the track it sits on, in one layout's look.
+pub fn clip_body(clip_colour: u32, track_colour: u32, kind: lynx_core::song::ClipKind, style: ClipStyle, ctx: &ClipLookContext) -> ClipLook {
+    use lynx_core::song::ClipKind;
+    let fl_grey = ctx.default_track;
+    let mut clip_colour = clip_colour;
+    let mut track_colour = track_colour;
+    if alpha(clip_colour) == 0 {
+        clip_colour = fl_grey;
+    }
+    if alpha(track_colour) == 0 {
+        track_colour = if style == ClipStyle::FlTint { fl_grey } else { clip_colour };
+    }
+    let mut look = ClipLook::default();
+    match style {
+        ClipStyle::FlTint => {
+            let clip_colour = softened(clip_colour, ctx.soft);
+            let track_colour = softened(track_colour, ctx.soft);
+            look.header_top = add_channels(clip_colour, -13);
+            look.header_bottom = add_channels(clip_colour, -28);
+            look.edge = with_alpha(live_shade(clip_colour, 0.66), 1.0);
+            look.body = with_alpha(track_colour, 1.0);
+            look.body_alpha = 0.5;
+            look.content = add_channels(clip_colour, if kind == ClipKind::Automation { 84 } else { 72 });
+            look.content_fill = if kind == ClipKind::Automation { with_alpha(look.content, 0.13) } else { 0 };
+            look.compact_content = with_alpha(clip_colour, 1.0);
+            look.ink = add_channels(clip_colour, 124);
+            // a light theme: the body then is pale, so the content takes a dark shade
+            if perceived_brightness(ctx.bg2) > 0.6 {
+                look.content = with_alpha(live_shade(clip_colour, 0.45), 1.0);
+                look.content_fill = if kind == ClipKind::Automation { with_alpha(look.content, 0.13) } else { 0 };
+            }
+        }
+        ClipStyle::LivePastel => {
+            look.header_top = with_alpha(clip_colour, 1.0);
+            look.header_bottom = look.header_top;
+            look.body = look.header_top;
+            look.edge = with_alpha(live_shade(clip_colour, 0.66), 1.0);
+            look.content = live_mark_on(clip_colour, 0.15, 3.0, with_alpha(brighter(clip_colour, 0.9), 1.0));
+            look.compact_content = look.content;
+            look.content_fill = 0;
+            look.ink = live_mark_on(clip_colour, 0.24, 4.5, ctx.text_primary);
+        }
+        ClipStyle::BandlabHue => {
+            look.header_top = with_alpha(live_shade(track_colour, 0.45), 1.0);
+            look.header_bottom = look.header_top;
+            look.body = with_alpha(live_shade(track_colour, 0.57), 1.0);
+            look.edge = with_alpha(live_shade(track_colour, 0.35), 1.0);
+            look.content = with_alpha(track_colour, 1.0);
+            look.compact_content = look.content;
+            look.content_fill = 0;
+            look.ink = with_alpha(0xffffffff, 0.92);
+        }
+    }
+    look
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +358,41 @@ mod tests {
         assert_eq!(split_key_column("Open...\tCtrl+O", ""), ("Open...".into(), "Ctrl+O".into()));
         assert_eq!(split_key_column("Open...\tCtrl+O", "Cmd+O"), ("Open...".into(), "Cmd+O".into()));
         assert_eq!(split_key_column("Save  \t  Ctrl+S  ", ""), ("Save".into(), "Ctrl+S".into()));
+    }
+
+    #[test]
+    fn clip_looks() {
+        use lynx_core::song::ClipKind;
+        let ctx = ClipLookContext { soft: false, bg2: 0xff1b1d22, text_primary: 0xffeceef2, default_track: 0xff485156 };
+        let l = clip_body(0xff808080, 0xff204060, ClipKind::Audio, ClipStyle::FlTint, &ctx);
+        assert_eq!(l.header_top, 0xff737373); // clip - 13
+        assert_eq!(l.header_bottom, 0xff646464); // clip - 28
+        assert_eq!(l.body, 0xff204060); // the track's colour
+        assert_eq!(l.body_alpha, 0.5);
+        assert_eq!(l.edge & 0x00ffffff, live_shade(0xff808080, 0.66) & 0x00ffffff);
+        assert_eq!(l.ink, 0xfffcfcfc); // clip + 124 (clamped)
+        // automation content is 12 lighter than a clip's
+        let audio = clip_body(0xff404040, 0, ClipKind::Audio, ClipStyle::FlTint, &ctx);
+        let auto = clip_body(0xff404040, 0, ClipKind::Automation, ClipStyle::FlTint, &ctx);
+        assert_eq!(auto.content, add_channels(0xff404040, 84));
+        assert_eq!(audio.content, add_channels(0xff404040, 72));
+        assert_eq!(auto.content_fill, with_alpha(auto.content, 0.13));
+        assert_eq!(audio.content_fill, 0);
+        // no colour: FL's default track grey
+        let none = clip_body(0, 0, ClipKind::Audio, ClipStyle::FlTint, &ctx);
+        assert_eq!(none.body, ctx.default_track);
+        // Live pastel: one block in the colour, the body too
+        let live = clip_body(0xffcc8844, 0, ClipKind::Audio, ClipStyle::LivePastel, &ctx);
+        assert_eq!(live.header_top, 0xffcc8844);
+        assert_eq!(live.header_bottom, 0xffcc8844);
+        assert_eq!(live.body, 0xffcc8844);
+        // BandLab: shades of the track colour
+        let band = clip_body(0, 0xff204060, ClipKind::Audio, ClipStyle::BandlabHue, &ctx);
+        assert_eq!(band.header_top, with_alpha(live_shade(0xff204060, 0.45), 1.0));
+        assert_eq!(band.body, with_alpha(live_shade(0xff204060, 0.57), 1.0));
+        // a light theme darkens the FL content
+        let light = ClipLookContext { bg2: 0xfff0f0f0, ..ctx };
+        let on_light = clip_body(0xff808080, 0, ClipKind::Audio, ClipStyle::FlTint, &light);
+        assert_eq!(on_light.content, with_alpha(live_shade(0xff808080, 0.45), 1.0));
     }
 }

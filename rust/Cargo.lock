@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
 name = "lynx-core"
 version = "0.1.34"
 
@@ -13,6 +19,9 @@ version = "0.1.34"
 [[package]]
 name = "lynx-engine"
 version = "0.1.34"
+dependencies = [
+ "lynx-core",
+]
 
 [[package]]
 name = "lynx-formats"
@@ -22,6 +31,7 @@ version = "0.1.34"
 name = "lynx-platform"
 version = "0.1.34"
 dependencies = [
+ "libc",
  "lynx-core",
 ]
 

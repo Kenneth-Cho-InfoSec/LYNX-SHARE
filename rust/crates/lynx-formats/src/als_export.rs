@@ -1,0 +1,391 @@
+//! Port of src/core/AlsExport.cpp: a project (`ProjectSource`) as an Ableton Live set (XML, gzip-stored like
+//! Live's own files). The elements mirror what `AlsImport` reads: LiveSet/MainTrack, Tracks with their devices,
+//! mixer, MIDI / audio clips, automation envelopes, locators and the loop brace.
+
+use crate::als::{self, time_signature_code};
+use crate::gzip;
+use crate::model::{AutomationTarget, ClipKind, ParamValue, ProjectSource};
+use crate::xml::escape;
+
+fn param_xml(name: &str, value: &ParamValue) -> String {
+    let text = match value {
+        ParamValue::Float(v) => v.to_string(),
+        ParamValue::Int(v) => v.to_string(),
+        ParamValue::Bool(v) => v.to_string(),
+        ParamValue::Text(v) => v.clone(),
+        ParamValue::Bytes(v) => als::hex_encode(v, usize::MAX),
+    };
+    format!("<Param Name=\"{}\"><Manual Value=\"{}\"/></Param>", escape(name), escape(&text))
+}
+
+fn sample_ref_xml(song: &dyn ProjectSource, sample: usize) -> String {
+    let s = song.samples().get(sample);
+    let path = s.and_then(|s| s.path.clone()).unwrap_or_default();
+    let rate = s.map(|s| s.sample_rate).unwrap_or(0.0);
+    format!(
+        "<SampleRef><FileRef><Path Value=\"{}\"/><DefaultSampleRate Value=\"{}\"/></FileRef></SampleRef>",
+        escape(&path),
+        rate
+    )
+}
+
+fn instrument_tag(kind: &str) -> &str {
+    match kind {
+        "sampler" => "OriginalSimpler",
+        "drum_rack" => "DrumGroupDevice",
+        "instrument_rack" => "InstrumentGroupDevice",
+        "operator" => "Operator",
+        "analog" => "UltraAnalog",
+        "vector" => "InstrumentVector",
+        "drift" => "Drift",
+        "meld" => "InstrumentMeld",
+        "impulse" => "InstrumentImpulse",
+        _ => "",
+    }
+}
+
+fn effect_tag(kind: &str) -> &str {
+    match kind {
+        "audio_effect_rack" => "AudioEffectGroupDevice",
+        _ => "",
+    }
+}
+
+fn device_xml(
+    song: &dyn ProjectSource,
+    tag: &str,
+    name: &str,
+    params: &crate::model::Params,
+    plugin: Option<&str>,
+    sample: Option<usize>,
+    extra: &str,
+) -> String {
+    let mut out = format!("<{tag}><UserName Value=\"{}\"/>", escape(name));
+    for (k, v) in params {
+        out.push_str(&param_xml(k, v));
+    }
+    if let Some(plugin) = plugin {
+        out.push_str(&format!(
+            "<PluginDesc><Vst3PluginInfo><Name Value=\"{}\"/></Vst3PluginInfo></PluginDesc>",
+            escape(plugin)
+        ));
+    }
+    if let Some(sample) = sample {
+        out.push_str(&sample_ref_xml(song, sample));
+    }
+    out.push_str(extra);
+    out.push_str(&format!("</{tag}>"));
+    out
+}
+
+fn track_name_xml(name: &str) -> String {
+    format!("<Name><UserName Value=\"{}\"/><EffectiveName Value=\"{}\"/></Name>", escape(name), escape(name))
+}
+
+fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str) -> String {
+    let m = song.mixer_inserts().iter().find(|m| m.index == insert);
+    let volume = m.map(|m| m.volume).unwrap_or(1.0);
+    let pan = m.map(|m| m.pan).unwrap_or(0.0);
+    let muted = m.map(|m| m.muted).unwrap_or(false);
+    let solo = m.map(|m| m.solo).unwrap_or(false);
+    let sends: String = m
+        .map(|m| {
+            m.routes
+                .iter()
+                .map(|(_, level)| {
+                    format!("<TrackSendHolder><Send><Manual Value=\"{}\"/></Send><EnabledByUser Value=\"true\"/></TrackSendHolder>", level)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "<Mixer><Volume><Manual Value=\"{volume}\"/></Volume><Pan><Manual Value=\"{pan}\"/></Pan>\
+         <Speaker><Manual Value=\"{}\"/></Speaker><SoloSink Value=\"{}\"/><Sends>{sends}</Sends>{extra}</Mixer>",
+        if muted { "false" } else { "true" },
+        if solo { "true" } else { "false" }
+    )
+}
+
+/// The model as an ALS XML document.
+pub fn to_xml(song: &dyn ProjectSource) -> String {
+    let info = song.info();
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<Ableton MajorVersion=\"5\" MinorVersion=\"12\">\n<LiveSet>\n");
+    out.push_str(&track_name_xml(&info.title));
+
+    // Which track owns each channel (its mixer track's row).
+    let track_of_channel = |channel: usize| -> usize {
+        song.channels()
+            .get(channel)
+            .map(|c| (c.mixer_track.max(1) - 1) as usize)
+            .unwrap_or(0)
+    };
+    // Automation target ids, one per lane.
+    let auto_id = |i: usize| format!("auto_{i}");
+    // The extra parameter elements that carry an AutomationTarget for the envelope.
+    let mut auto_params: Vec<Vec<String>> = vec![Vec::new(); song.tracks().len().max(1)];
+    for (i, lane) in song.automations().iter().enumerate() {
+        let row = match lane.target {
+            AutomationTarget::ChannelParam { channel, .. } => track_of_channel(channel),
+            _ => 0,
+        };
+        let at = if row < auto_params.len() { row } else { 0 };
+        auto_params[at]
+            .push(format!("<Param Name=\"automation_{i}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>", auto_id(i)));
+    }
+
+    // Main track: tempo, meter, master mixer and its effects.
+    let main_mixer = format!(
+        "<Tempo><Manual Value=\"{}\"/></Tempo><TimeSignature><Manual Value=\"{}\"/></TimeSignature>\
+         <Volume><Manual Value=\"{}\"/></Volume><Pan><Manual Value=\"{}\"/></Pan>",
+        info.bpm,
+        time_signature_code(info.numerator, info.denominator),
+        song.mixer_inserts().iter().find(|m| m.index == 0).map(|m| m.volume).unwrap_or(1.0),
+        song.mixer_inserts().iter().find(|m| m.index == 0).map(|m| m.pan).unwrap_or(0.0),
+    );
+    let mut main_devices = String::new();
+    if let Some(master) = song.mixer_inserts().iter().find(|m| m.index == 0) {
+        for fx in &master.effects {
+            let tag = effect_tag(&fx.kind);
+            if tag.is_empty() && fx.name.is_empty() {
+                continue;
+            }
+            let tag = if tag.is_empty() { "PluginDevice" } else { tag };
+            main_devices.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
+        }
+    }
+    main_devices.push_str(&auto_params.first().map(|v| v.concat()).unwrap_or_default());
+    out.push_str(&format!(
+        "<MainTrack><DeviceChain><DeviceChain><Devices>{main_devices}</Devices></DeviceChain>{}</DeviceChain></MainTrack>\n",
+        mixer_xml(song, 0, &main_mixer)
+    ));
+
+    out.push_str("<Tracks>\n");
+    let track_count = song.tracks().len().max(1);
+    for row in 0..track_count {
+        let track = song.tracks().get(row);
+        let name = track.map(|t| t.name.clone()).unwrap_or_else(|| format!("Track {}", row + 1));
+        let is_audio = track.map(|t| t.audio).unwrap_or(false);
+        let tag = if is_audio { "AudioTrack" } else { "MidiTrack" };
+        out.push_str(&format!("<{tag} Id=\"{row}\">\n"));
+        out.push_str(&track_name_xml(&name));
+        let colour = track.map(|t| t.arrangement).unwrap_or(0);
+        let _ = colour;
+        if let Some(t) = track {
+            if let Some(ch) = t_colour(song, row) {
+                out.push_str(&format!("<Color Value=\"{}\"/>", als::colour_index(ch)));
+            }
+        }
+        out.push_str("<DeviceChain><DeviceChain><Devices>");
+        // The instrument on this row's channel, then its effects.
+        let channel = song
+            .channels()
+            .iter()
+            .enumerate()
+            .find(|(_, c)| (c.mixer_track.max(1) - 1) as usize == row);
+        let insert = channel.map(|(_, c)| c.mixer_track.max(1) as usize).unwrap_or(row + 1);
+        if let Some((_, ch)) = &channel {
+            if let Some(inst) = ch.instrument.and_then(|i| song.instruments().get(i)) {
+                let tag = instrument_tag(&inst.kind);
+                let plugin = inst.parameters.get("plugin_name").and_then(|v| match v {
+                    ParamValue::Text(t) => Some(t.as_str()),
+                    _ => None,
+                });
+                let sample = inst.zones.first().map(|z| z.sample);
+                let extra = auto_params.get(row).map(|v| v.concat()).unwrap_or_default();
+                if tag.is_empty() {
+                    out.push_str(&device_xml(song, "PluginDevice", &inst.name, &inst.parameters, plugin.or(Some(inst.name.as_str())), sample, &extra));
+                } else {
+                    out.push_str(&device_xml(song, tag, &inst.name, &inst.parameters, plugin, sample, &extra));
+                }
+            }
+        }
+        for fx in song.mixer_inserts().iter().find(|m| m.index == insert).map(|m| &m.effects).into_iter().flatten() {
+            let tag = effect_tag(&fx.kind);
+            let tag = if tag.is_empty() { "PluginDevice" } else { tag };
+            out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
+        }
+        out.push_str("</Devices></DeviceChain>");
+        out.push_str(&mixer_xml(song, insert, ""));
+        if is_audio {
+            out.push_str("<MainSequencer><Sample><ArrangerAutomation><Events>");
+            for clip in song.clips().iter().filter(|c| c.track == row && c.kind == ClipKind::Audio) {
+                out.push_str(&audio_clip_xml(song, clip));
+            }
+            out.push_str("</Events></ArrangerAutomation></Sample></MainSequencer>");
+        } else {
+            out.push_str("<MainSequencer><ClipTimeable><ArrangerAutomation><Events>");
+            for clip in song.clips().iter().filter(|c| c.track == row && c.kind == ClipKind::Pattern) {
+                out.push_str(&midi_clip_xml(song, clip));
+            }
+            out.push_str("</Events></ArrangerAutomation></ClipTimeable></MainSequencer>");
+        }
+        out.push_str("</DeviceChain>\n");
+
+        // Automation envelopes of the lanes that target this row's channel.
+        out.push_str("<AutomationEnvelopes><Envelopes>");
+        for (i, lane) in song.automations().iter().enumerate() {
+            let lane_row = match lane.target {
+                AutomationTarget::ChannelParam { channel, .. } => track_of_channel(channel),
+                _ => 0,
+            };
+            if lane_row != row {
+                continue;
+            }
+            out.push_str(&format!(
+                "<AutomationEnvelope><EnvelopeTarget><PointeeId Value=\"{}\"/></EnvelopeTarget><Automation><Events>",
+                auto_id(i)
+            ));
+            for (tick, value) in &lane.points {
+                out.push_str(&format!("<FloatEvent Time=\"{}\" Value=\"{}\"/>", *tick as f64 / als::PPQ as f64, value));
+            }
+            out.push_str("</Events></Automation></AutomationEnvelope>");
+        }
+        out.push_str("</Envelopes></AutomationEnvelopes>");
+        out.push_str(&format!("</{tag}>\n"));
+    }
+    out.push_str("</Tracks>\n");
+
+    out.push_str("<Locators><Locators>");
+    for m in song.markers() {
+        out.push_str(&format!(
+            "<Locator><Time Value=\"{}\"/><Name Value=\"{}\"/></Locator>",
+            m.tick as f64 / als::PPQ as f64,
+            escape(&m.name)
+        ));
+    }
+    out.push_str("</Locators></Locators>");
+    if let Some(loop_section) = song.sections().iter().find(|s| s.name == "Loop") {
+        out.push_str(&format!(
+            "<Transport><LoopStart Value=\"{}\"/><LoopLength Value=\"{}\"/><LoopOn Value=\"true\"/></Transport>",
+            loop_section.start as f64 / als::PPQ as f64,
+            loop_section.length as f64 / als::PPQ as f64
+        ));
+    }
+    out.push_str("\n</LiveSet>\n</Ableton>\n");
+    out
+}
+
+fn t_colour(song: &dyn ProjectSource, row: usize) -> Option<u32> {
+    let insert = row + 1;
+    let m = song.mixer_inserts().iter().find(|m| m.index == insert)?;
+    if m.colour == 0 {
+        None
+    } else {
+        Some(m.colour)
+    }
+}
+
+fn midi_clip_xml(song: &dyn ProjectSource, clip: &crate::model::ClipInfo) -> String {
+    let Some(pattern) = clip.pattern.and_then(|p| song.patterns().get(p)) else { return String::new() };
+    let start = clip.start as f64 / als::PPQ as f64;
+    let end = (clip.start + clip.length) as f64 / als::PPQ as f64;
+    let mut out = format!(
+        "<MidiClip><Name Value=\"{}\"/><CurrentStart Value=\"{}\"/><CurrentEnd Value=\"{}\"/>\
+         <Loop><LoopStart Value=\"0\"/><LoopEnd Value=\"{}\"/><LoopOn Value=\"false\"/><OutMarker Value=\"{}\"/></Loop>",
+        escape(&pattern.name),
+        start,
+        end,
+        end - start,
+        end - start
+    );
+    out.push_str("<Notes><KeyTracks>");
+    for n in &pattern.notes {
+        out.push_str(&format!(
+            "<KeyTrack><MidiKey Value=\"{}\"/><Notes><MidiNoteEvent Time=\"{}\" Duration=\"{}\" Velocity=\"{}\" OffVelocity=\"{}\"/></Notes></KeyTrack>",
+            n.key,
+            n.start as f64 / als::PPQ as f64,
+            n.length as f64 / als::PPQ as f64,
+            (n.velocity * 127.0).round() as i32,
+            (n.release * 127.0).round() as i32
+        ));
+    }
+    out.push_str("</KeyTracks></Notes></MidiClip>");
+    out
+}
+
+fn audio_clip_xml(song: &dyn ProjectSource, clip: &crate::model::ClipInfo) -> String {
+    let start = clip.start as f64 / als::PPQ as f64;
+    let end = (clip.start + clip.length) as f64 / als::PPQ as f64;
+    let sample = clip
+        .channel
+        .and_then(|c| song.channels().get(c))
+        .and_then(|c| c.instrument)
+        .and_then(|i| song.instruments().get(i))
+        .and_then(|i| i.zones.first())
+        .map(|z| z.sample);
+    let sample = sample.map(|s| sample_ref_xml(song, s)).unwrap_or_default();
+    format!(
+        "<AudioClip><CurrentStart Value=\"{start}\"/><CurrentEnd Value=\"{end}\"/>\
+         <SampleVolume Value=\"{}\"/><Fades><FadeInLength Value=\"{}\"/><FadeOutLength Value=\"{}\"/></Fades>{sample}</AudioClip>",
+        clip.gain,
+        clip.fade_in as f64 / als::PPQ as f64,
+        clip.fade_out as f64 / als::PPQ as f64
+    )
+}
+
+/// The model as a written ALS file (gzip-stored, like Live's own saves).
+pub fn export_als(song: &dyn ProjectSource) -> Vec<u8> {
+    gzip::compress_stored(to_xml(song).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::als_import::import_als;
+    use crate::model::*;
+
+    fn song() -> MemoryProject {
+        let mut s = MemoryProject::new();
+        s.set_info(SongInfo { title: "Set".into(), bpm: 126.0, numerator: 3, denominator: 4, ..Default::default() });
+        let sample = s.add_sample(SampleInfo { name: "vox".into(), path: Some("/v.wav".into()), ..Default::default() });
+        let inst = s.add_instrument(InstrumentInfo {
+            name: "Bass".into(),
+            kind: "operator".into(),
+            zones: vec![ZoneInfo { sample, ..Default::default() }],
+            parameters: [("Oscillator1_Frequency".to_string(), ParamValue::Float(0.5))].into(),
+            ..Default::default()
+        });
+        let ch = s.add_channel(ChannelInfo { name: "Bass".into(), instrument: Some(inst), mixer_track: 1, kind: "instrument".into(), ..Default::default() });
+        let pat = s.add_pattern(PatternInfo {
+            name: "P".into(),
+            notes: vec![
+                NoteInfo { start: 0, length: 960, key: 36, velocity: 1.0, channel: ch, ..Default::default() },
+                NoteInfo { start: 960, length: 480, key: 40, velocity: 0.5, channel: ch, ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        let track = s.add_track(TrackInfo { name: "Bass".into(), ..Default::default() });
+        s.add_clip(ClipInfo { kind: ClipKind::Pattern, track, pattern: Some(pat), length: 1920, ..Default::default() });
+        s.add_automation(AutomationLane {
+            channel: ch,
+            name: "Freq".into(),
+            target: AutomationTarget::ChannelParam { channel: ch, param: 0 },
+            points: vec![(0, 0.25), (1920, 0.75)],
+            ..Default::default()
+        });
+        s.add_marker(MarkerInfo { tick: 3840, name: "End".into(), ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "Bass".into(), volume: 0.8, pan: 0.5, colour: als::live_colour(8), ..Default::default() });
+        s
+    }
+
+    #[test]
+    fn export_parse_import_round_trip() {
+        let bytes = export_als(&song());
+        let (back, _) = import_als(&bytes).expect("export parses");
+        assert_eq!(back.info.title, "Set");
+        assert_eq!(back.info.bpm, 126.0);
+        assert_eq!(back.info.numerator, 3);
+        assert_eq!(back.info.denominator, 4);
+        assert!(back.channels.len() >= 1);
+        assert_eq!(back.instruments[0].kind, "operator");
+        assert_eq!(back.instruments[0].parameters["Oscillator1_Frequency"], ParamValue::Float(0.5));
+        assert_eq!(back.patterns[0].notes.len(), 2);
+        assert_eq!(back.patterns[0].notes[1].start, 960);
+        assert!(back.clips.iter().any(|c| c.kind == ClipKind::Pattern));
+        assert_eq!(back.automations[0].points, vec![(0, 0.25), (1920, 0.75)]);
+        assert_eq!(back.markers[0].name, "End");
+        assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 1).unwrap().volume, 0.8);
+    }
+}

@@ -2088,3 +2088,235 @@ mod audio_to_midi_tests {
         assert!(a2m::drum_hits(&[], rate, &a2m::DrumOptions::default()).is_empty());
     }
 }
+
+// ---------------------------------------------------------------- TimeStretch.cpp wrapper (tests/Warp190ikTests.inc,
+// Warp190cg, Stretch180d expectations)
+
+mod time_stretch_wrapper_tests {
+    use crate::time_stretch as ts;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn sine(hz: f64, seconds: f64, rate: f64) -> Vec<f32> {
+        (0..(seconds * rate) as i64)
+            .map(|i| (2.0 * std::f64::consts::PI * hz * i as f64 / rate).sin() as f32)
+            .collect()
+    }
+
+    fn sample(x: &[f32], rate: f64) -> ts::SampleData {
+        ts::SampleData {
+            sample_rate: rate,
+            left: x.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// The strongest frequency in [lo, hi] (Hann DFT, 0.5 Hz steps).
+    fn peak_freq(x: &[f32], rate: f64, lo: f64, hi: f64) -> f64 {
+        let from = x.len() / 4;
+        let to = 3 * x.len() / 4;
+        let n = to - from;
+        let mut best = lo;
+        let mut best_p = -1.0;
+        let mut f = lo;
+        while f <= hi {
+            let (mut re, mut im) = (0.0, 0.0);
+            for i in 0..n {
+                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+                let ph = 2.0 * std::f64::consts::PI * f * i as f64 / rate;
+                re += w * x[from + i] as f64 * ph.cos();
+                im += w * x[from + i] as f64 * ph.sin();
+            }
+            if re * re + im * im > best_p {
+                best_p = re * re + im * im;
+                best = f;
+            }
+            f += 0.5;
+        }
+        best
+    }
+
+    #[test]
+    fn warp_map_round_trip() {
+        let map: ts::StretchMap = vec![(0.0, 0.0), (100.0, 150.0), (200.0, 200.0)];
+        assert_eq!(ts::stretch_map_output(&map, 100.0), 150.0);
+        assert_eq!(ts::stretch_map_source(&map, 150.0), 100.0);
+        for x in [10.0, 50.0, 99.0, 150.0, 199.0] {
+            assert!((ts::stretch_map_source(&map, ts::stretch_map_output(&map, x)) - x).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn warp_stretch_map_of_markers() {
+        let warp = [
+            ts::WarpPoint { seconds: 1.0, beats: 1.0 },
+            ts::WarpPoint { seconds: 3.0, beats: 2.0 },
+            ts::WarpPoint { seconds: 5.0, beats: 4.0 },
+        ];
+        let map = ts::warp_stretch_map(&warp, 1000.0, 100.0, 2000.0);
+        assert!(map.len() >= 3, "{map:?}");
+        assert_eq!(map[0], (0.0, 0.0));
+        assert_eq!(*map.last().unwrap(), (1000.0, 2000.0));
+        for i in 1..map.len() {
+            assert!(map[i].0 > map[i - 1].0 && map[i].1 > map[i - 1].1);
+        }
+        // one tempo: no map
+        let even = [
+            ts::WarpPoint { seconds: 1.0, beats: 1.0 },
+            ts::WarpPoint { seconds: 2.0, beats: 2.0 },
+        ];
+        assert!(ts::warp_stretch_map(&even, 1000.0, 100.0, 2000.0).is_empty());
+    }
+
+    #[test]
+    fn time_stretch_keeps_length_and_pitch() {
+        let rate = 44100.0;
+        let x = sine(440.0, 0.5, rate);
+        let out = ts::time_stretch(&sample(&x, rate), 1.5, ts::StretchMethod::General, 0.0, &Default::default()).unwrap();
+        assert_eq!(out.frames(), (x.len() as f64 * 1.5).round() as i64);
+        let f = peak_freq(&out.left, rate, 300.0, 600.0);
+        assert!((f - 440.0).abs() < 5.0, "{f}");
+        // near unity takes the resampling path
+        let near = ts::time_stretch(&sample(&x, rate), 1.0005, ts::StretchMethod::General, 0.0, &Default::default()).unwrap();
+        assert_eq!(near.frames(), (x.len() as f64 * 1.0005).round() as i64);
+        assert!((peak_freq(&near.left, rate, 300.0, 600.0) - 440.0).abs() < 3.0);
+    }
+
+    #[test]
+    fn time_stretch_mapped_follows_the_map() {
+        let rate = 44100.0;
+        let x = sine(440.0, 0.5, rate);
+        let map: ts::StretchMap = vec![(0.0, 0.0), (11025.0, 12000.0), (22050.0, 26000.0)];
+        let out = ts::time_stretch_mapped(&sample(&x, rate), &map, ts::StretchMethod::General, 0.0, &Default::default()).unwrap();
+        assert_eq!(out.frames(), 26000);
+        assert!((peak_freq(&out.left, rate, 300.0, 600.0) - 440.0).abs() < 8.0);
+        // a map with an out-of-range segment falls back to the plain stretch
+        let bad: ts::StretchMap = vec![(0.0, 0.0), (11025.0, 11025.0), (22050.0, 220500.0)];
+        let plain = ts::time_stretch_mapped(&sample(&x, rate), &bad, ts::StretchMethod::General, 0.0, &Default::default()).unwrap();
+        assert_eq!(plain.frames(), (x.len() as f64 * bad.last().unwrap().1 / x.len() as f64).round() as i64);
+    }
+
+    #[test]
+    fn fl_mode_mapping() {
+        use ts::StretchMethod::*;
+        assert_eq!(ts::stretch_method_for_fl_mode(0), General);
+        assert_eq!(ts::stretch_method_for_fl_mode(1), General);
+        assert_eq!(ts::stretch_method_for_fl_mode(2), Mono);
+        assert_eq!(ts::stretch_method_for_fl_mode(8), Mono);
+        assert_eq!(ts::stretch_method_for_fl_mode(9), Mono);
+        assert_eq!(ts::stretch_method_for_fl_mode(3), Transients);
+        assert_eq!(ts::stretch_method_for_fl_mode(4), Transients);
+        assert_eq!(ts::stretch_method_for_fl_mode(7), Transients);
+        assert_eq!(ts::stretch_method_for_fl_mode(5), General);
+        assert_eq!(ts::stretch_method_for_fl_mode(6), General);
+        assert_eq!(ts::stretch_method_for_fl_mode(-1), General);
+    }
+
+    #[test]
+    fn which_modes_bake_the_pitch() {
+        use ts::{StretchMethod::*, WarpModeSettings};
+        let measured = WarpModeSettings::default();
+        assert!(ts::stretch_bakes_pitch(Beats, &measured));
+        assert!(ts::stretch_bakes_pitch(Texture, &measured));
+        let classic = WarpModeSettings { warp_law: WarpModeSettings::WARP_LAW_CLASSIC, ..measured.clone() };
+        assert!(!ts::stretch_bakes_pitch(Texture, &classic));
+        let mut pro = measured.clone();
+        pro.complex_pro = true;
+        assert!(ts::stretch_bakes_pitch(Complex, &pro));
+        pro.warp_law = WarpModeSettings::WARP_LAW_CLASSIC;
+        assert!(!ts::stretch_bakes_pitch(Complex, &pro));
+        assert!(!ts::stretch_bakes_pitch(General, &measured));
+    }
+
+    #[test]
+    fn preserve_grid_and_envelope_laws() {
+        assert_eq!(ts::preserve_division_beats(0), 4.0);
+        assert_eq!(ts::preserve_division_beats(3), 0.5);
+        assert_eq!(ts::preserve_division_beats(5), 0.125);
+        assert_eq!(ts::preserve_division_beats(6), 0.0);
+        let cuts = ts::grid_cuts(10000, 20000, 16.0, 1.0, &|y| y * 0.5);
+        assert!(!cuts.is_empty());
+        for i in 1..cuts.len() {
+            assert!(cuts[i] > cuts[i - 1] && cuts[i] < 10000);
+        }
+        assert!((ts::beats_envelope_seconds(0.0) - 0.0155).abs() < 1e-9);
+        assert!((ts::beats_envelope_seconds(50.0) - 0.0980).abs() < 1e-9);
+        assert_eq!(ts::beats_envelope_gain(100.0, 1000, 44100.0), 1.0);
+        assert!(ts::beats_envelope_gain(0.0, 1000, 44100.0) < 0.5);
+        assert_eq!(ts::beats_envelope_gain_classic(100.0, 10, 100), 1.0);
+        assert!(ts::beats_envelope_gain_classic(0.0, 10, 100) < 0.5);
+    }
+
+    #[test]
+    fn detect_attacks_finds_clicks() {
+        let rate = 44100.0;
+        let mut x = vec![0.0f32; rate as usize];
+        for at in [4410usize, 22050] {
+            for i in 0..2000 {
+                x[at + i] += 0.8 * (-(i as f32) / 300.0).exp() * (0.3 * i as f32).sin();
+            }
+        }
+        let found = ts::detect_attacks(&x, rate, 6.0);
+        assert!(found.iter().any(|&f| (f - 4410).abs() < 300));
+        assert!(found.iter().any(|&f| (f - 22050).abs() < 300));
+    }
+
+    #[test]
+    fn options_key_follows_the_settings() {
+        let d = ts::StretchOptions::default();
+        assert_eq!(ts::stretch_options_key(&d, ts::StretchMethod::General), "");
+        let classic = ts::StretchOptions { modes: ts::WarpModeSettings { beats_law: 0, ..Default::default() }, ..Default::default() };
+        assert_eq!(ts::stretch_options_key(&classic, ts::StretchMethod::Beats), "|classic");
+        let tones = ts::StretchOptions { modes: ts::WarpModeSettings { tones_grain: 50.0, ..Default::default() }, ..Default::default() };
+        assert!(ts::stretch_options_key(&tones, ts::StretchMethod::Tones).starts_with("|tg"));
+        let tex = ts::StretchOptions { modes: ts::WarpModeSettings { texture_grain: 40.0, texture_flux: 10.0, ..Default::default() }, ..Default::default() };
+        assert_eq!(ts::stretch_options_key(&tex, ts::StretchMethod::Texture), "|gx40f10");
+        let pro = ts::StretchOptions { modes: ts::WarpModeSettings { complex_pro: true, ..Default::default() }, ..Default::default() };
+        assert!(ts::stretch_options_key(&pro, ts::StretchMethod::Complex).starts_with("|pro"));
+    }
+
+    #[test]
+    fn cancel_scope_cancels_a_stretch() {
+        let rate = 44100.0;
+        let x = sine(440.0, 0.2, rate);
+        let flag = AtomicBool::new(false);
+        {
+            let _scope = ts::CancelScope::new(&flag);
+            assert!(ts::time_stretch(&sample(&x, rate), 1.2, ts::StretchMethod::General, 0.0, &Default::default()).is_some());
+            flag.store(true, Ordering::Relaxed);
+            assert!(ts::cancelled());
+            assert!(ts::time_stretch(&sample(&x, rate), 1.2, ts::StretchMethod::General, 0.0, &Default::default()).is_none());
+        }
+        assert!(!ts::cancelled());
+    }
+
+    #[test]
+    fn voice_pitch_shifter_latency() {
+        let mut v = ts::VoicePitchShifter::new();
+        assert!(!v.ready());
+        assert_eq!(v.prime_length(2.0), 0);
+        v.allocate(44100.0, ts::StretchMethod::General);
+        assert!(v.ready());
+        assert!(v.output_latency() >= 0);
+        let a = v.prime_length(1.0);
+        let b = v.prime_length(0.5);
+        assert!(a > 0 && b >= a);
+        assert_eq!(v.max_prime_length(), v.prime_length(ts::VoicePitchShifter::MIN_FACTOR));
+        // a silent prime and process run
+        let silence = vec![0.0f32; v.max_prime_length() as usize + 16];
+        v.start(&silence, &silence, v.max_prime_length());
+        let mut l = vec![0.0f32; 128];
+        let mut r = vec![0.0f32; 128];
+        v.process(&silence, &silence, 128, &mut l, &mut r, 128);
+    }
+
+    /// The parity measurement recorded in PORTING_STATUS.md: the pitch error of the port's stretch, in cents.
+    #[test]
+    fn stretch_parity_pitch_error() {
+        let rate = 44100.0;
+        let x = sine(440.0, 0.5, rate);
+        let out = ts::time_stretch(&sample(&x, rate), 1.5, ts::StretchMethod::General, 0.0, &Default::default()).unwrap();
+        let f = peak_freq(&out.left, rate, 300.0, 600.0);
+        let cents = 1200.0 * (f / 440.0).log2();
+        assert!(cents.abs() < 30.0, "{f} Hz = {cents} cents");
+    }
+}

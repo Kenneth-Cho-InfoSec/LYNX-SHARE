@@ -311,6 +311,42 @@ pub fn set_ffmpeg_location(exe: &Path) -> std::io::Result<()> {
     std::fs::write(settings_file("ffmpeg-location.txt"), exe.to_string_lossy().as_bytes())
 }
 
+/// A temp folder of this process alone, made the temp folder of the process. Returns the folder, or an empty path
+/// when it could not be made (the system temp folder stays).
+///
+/// `std::env::set_var` is unsafe in Rust 2024: it is called once at start-up, before any other thread reads the
+/// environment (the C++ does the same with `setenv`).
+pub fn use_own_temp_folder(prefix: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // (JUCE's temp folder there is ~/Library/Caches/<app>, not TMPDIR: it stays as it is)
+        let _ = prefix;
+        PathBuf::new()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let own = std::env::temp_dir().join(format!("{prefix}-{:x}{:x}", nanos, std::process::id()));
+        if std::fs::create_dir_all(&own).is_err() {
+            return PathBuf::new();
+        }
+        // SAFETY: set once, at start-up, before other threads read the environment; the value is a valid path.
+        unsafe {
+            #[cfg(windows)]
+            {
+                std::env::set_var("TMP", &own);
+                std::env::set_var("TEMP", &own);
+            }
+            #[cfg(not(windows))]
+            std::env::set_var("TMPDIR", &own);
+        }
+        own
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
