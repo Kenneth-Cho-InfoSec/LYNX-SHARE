@@ -199,7 +199,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn new_descriptors_get_close_on_exec() {
-        let before = StartFds::record_now();
+        let before = StartFds::default(); // (a test process has many fds from its other threads)
         // a pipe: the C library makes its ends without FD_CLOEXEC
         let mut fds = [0i32; 2];
         // SAFETY: pipe writes two descriptors into the array.

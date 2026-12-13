@@ -120,6 +120,29 @@ impl Mt19937 {
     }
 }
 
+// The Piano roll LFO curve the event editor writes its lane from (`prtools::lfoCurve` lives in
+// lynx-platform). `curve(length)` returns one 0..1 value per tick, at least `length` of them.
+pub trait Lfo {
+    fn curve(&self, length: i64) -> Vec<f32>;
+}
+
+// Writes the LFO curve over [from, to), one event per `step`.
+pub fn apply_lfo(lane: &mut PatternEvents, from: i64, to: i64, lfo: &dyn Lfo, step: i64) {
+    let step = step.max(1);
+    let from = from.max(0);
+    if to <= from {
+        return;
+    }
+    let curve = lfo.curve(to - from);
+    erase(lane, from, to);
+    let mut t = from;
+    while t < to {
+        lane.events.push(PatternEvent { tick: t, value: curve[(t - from) as usize] });
+        t += step;
+    }
+    sort_lane(lane);
+}
+
 // Moves each event in [from, to) by up to ±amount (seeded, deterministic).
 pub fn randomize(lane: &mut PatternEvents, from: i64, to: i64, amount: f32, seed: u32) {
     let mut random = Mt19937::new(seed);
@@ -233,6 +256,24 @@ mod tests {
         set_event(&mut bipolar, 0, 0.75);
         scale(&mut bipolar, 0, 10, 0.0, 0.0, true);
         assert_eq!(bipolar.events[0].value, 0.5);
+    }
+
+    #[test]
+    fn an_lfo_fills_the_lane() {
+        struct Ramp;
+        impl Lfo for Ramp {
+            fn curve(&self, length: i64) -> Vec<f32> {
+                (0..length).map(|t| t as f32 / length as f32).collect()
+            }
+        }
+        let mut lane = PatternEvents::default();
+        set_event(&mut lane, 15, 0.9); // (inside the range: replaced)
+        set_event(&mut lane, 50, 0.9); // (outside: kept)
+        apply_lfo(&mut lane, 10, 30, &Ramp, 10);
+        assert_eq!(lane.events.len(), 3);
+        assert_eq!(lane.events[0], PatternEvent { tick: 10, value: 0.0 });
+        assert_eq!(lane.events[1], PatternEvent { tick: 20, value: 0.5 });
+        assert_eq!(lane.events[2].tick, 50);
     }
 
     #[test]

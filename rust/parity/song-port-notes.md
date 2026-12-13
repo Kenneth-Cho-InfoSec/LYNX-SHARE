@@ -114,7 +114,13 @@ Rust: `crates/lynx-core/src/song/`.
   `keepProjectClock`.
 - `eventedit.rs` (`core/EventEdit.{h,cpp}`): `findLane` / `findLaneMut`, `laneFor`,
   `removeEmptyLanes`, `setEvent`, `erase`, `fill`, `line`, `scale`, `randomize` (std::mt19937 as
-  libstdc++ draws it), `toAutomationPoints` (`applyLfo` needs lynx-platform's Piano roll LFO).
+  libstdc++ draws it), `toAutomationPoints`, and `Lfo` + `applyLfo` (the documented boundary for
+  lynx-platform's Piano roll LFO curve).
+- `engineparams.rs` (`core/EngineParams.h`): `EngineParam` (its range / step / unit laws) and
+  `findEngineParam`.
+- `controlsurface.rs` (`core/ControlSurface.{h,cpp}`, the pure part): the output helpers,
+  `setValue` / `syncParams` / `add` / `remove` on a Control Surface slot, `starterControls`,
+  `midiValueOf`, `midiOf`, `MidiBytes`, `DashboardMidi` and `dashboardMidi`.
 - crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
   `typedvalue.rs` (`core/TypedValue.h`), `layoutstyle.rs` (`core/LayoutStyle.h`),
   `undonames.rs` (`core/UndoNames.h`), `controllerprofile.rs` (`core/ControllerProfile.h`: the
@@ -160,8 +166,8 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
   - automation: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
     controller, Soundfont, the FL engines of ModelParams); the Voltage Controller's is in.
   - save/load and metadata (`Song` fields are ready for it).
-- Modules still open: ModelParams, PlaylistOps, the rest of MixerOps /
-  RackOps / NoteEdit, EventEdit's `applyLfo`, Scheduler, Performance, ClipLauncher, SessionOps,
+- Modules still open: ModelParams (its per-engine tables), PlaylistOps, the rest of MixerOps /
+  RackOps / NoteEdit, Scheduler, Performance, ClipLauncher, SessionOps,
   TrackClips, TrackerGrid; Pdc's audio-thread `DelayLine`; the PatternBlocks tools that need
   RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform.
 - tests/*Tests.inc is the spec; the index is rust/parity/test-index.tsv.

@@ -455,6 +455,13 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
         master.volume = mixer.number("Volume/Manual", 1.0).clamp(0.0, 1.0) as f32;
         master.pan = mixer.number("Pan/Manual", 0.0).clamp(-1.0, 1.0) as f32;
         master.muted = !mixer.boolean("Speaker/Manual", true);
+        for (param, target) in [("Volume", AutomationTarget::MixerVolume { insert: 0 }), ("Pan", AutomationTarget::MixerPan { insert: 0 })] {
+            if let Some(id) = mixer.child(param).and_then(|e| e.child("AutomationTarget")).map(|e| e.attr("Id")) {
+                if !id.is_empty() {
+                    targets.insert(id, target);
+                }
+            }
+        }
     }
     let mut master_slot = 0usize;
     if let Some(main) = &main {
@@ -520,6 +527,14 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
                 if let Some(&target) = returns.get(k) {
                     let level = send.number("Send/Manual", 0.0);
                     insert_info.routes.push((target, level.clamp(0.0, 1.0) as f32));
+                }
+            }
+            // The mixer's own volume / pan automation targets.
+            for (param, target) in [("Volume", AutomationTarget::MixerVolume { insert }), ("Pan", AutomationTarget::MixerPan { insert })] {
+                if let Some(id) = m.child(param).and_then(|e| e.child("AutomationTarget")).map(|e| e.attr("Id")) {
+                    if !id.is_empty() {
+                        targets.insert(id, target);
+                    }
                 }
             }
         }

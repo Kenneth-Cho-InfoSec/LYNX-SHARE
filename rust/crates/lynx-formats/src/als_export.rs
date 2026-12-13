@@ -95,12 +95,22 @@ fn track_name_xml(name: &str) -> String {
     format!("<Name><UserName Value=\"{}\"/><EffectiveName Value=\"{}\"/></Name>", escape(name), escape(name))
 }
 
-fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str, returns: &[usize]) -> String {
+fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str, returns: &[usize], mixer_targets: &[(AutomationTarget, String)]) -> String {
     let m = song.mixer_inserts().iter().find(|m| m.index == insert);
     let volume = m.map(|m| m.volume).unwrap_or(1.0);
     let pan = m.map(|m| m.pan).unwrap_or(0.0);
     let muted = m.map(|m| m.muted).unwrap_or(false);
     let solo = m.map(|m| m.solo).unwrap_or(false);
+    let volume_target = mixer_targets
+        .iter()
+        .find(|(t, _)| matches!(t, AutomationTarget::MixerVolume { insert: i } if *i == insert))
+        .map(|(_, id)| format!("<AutomationTarget Id=\"{id}\"/>"))
+        .unwrap_or_default();
+    let pan_target = mixer_targets
+        .iter()
+        .find(|(t, _)| matches!(t, AutomationTarget::MixerPan { insert: i } if *i == insert))
+        .map(|(_, id)| format!("<AutomationTarget Id=\"{id}\"/>"))
+        .unwrap_or_default();
     // One send holder per return, in the returns' order: the importer numbers them that way.
     let sends: String = returns
         .iter()
@@ -114,7 +124,7 @@ fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str, returns: &[us
         })
         .collect();
     format!(
-        "<Mixer><Volume><Manual Value=\"{volume}\"/></Volume><Pan><Manual Value=\"{pan}\"/></Pan>\
+        "<Mixer><Volume><Manual Value=\"{volume}\"/>{volume_target}</Volume><Pan><Manual Value=\"{pan}\"/>{pan_target}</Pan>\
          <Speaker><Manual Value=\"{}\"/></Speaker><SoloSink Value=\"{}\"/><Sends>{sends}</Sends>{extra}</Mixer>",
         if muted { "false" } else { "true" },
         if solo { "true" } else { "false" }
@@ -136,18 +146,38 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             .map(|c| (c.mixer_track.max(1) - 1) as usize)
             .unwrap_or(0)
     };
+    // The inserts that are send destinations (Live's return tracks).
+    let returns = returns_of(song);
     // Automation target ids, one per lane.
     let auto_id = |i: usize| format!("auto_{i}");
     // The extra parameter elements that carry an AutomationTarget for the envelope.
     let mut auto_params: Vec<Vec<String>> = vec![Vec::new(); song.tracks().len().max(1)];
+    // Effect parameters of a return track's own devices go to that return track.
+    let mut return_params: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
+    // Mixer volume / pan targets ride on the Mixer's own Volume / Pan elements, not on a device parameter.
+    let mut mixer_targets: Vec<(AutomationTarget, String)> = Vec::new();
     for (i, lane) in song.automations().iter().enumerate() {
-        let row = match lane.target {
-            AutomationTarget::ChannelParam { channel, .. } => track_of_channel(channel),
-            _ => 0,
-        };
-        let at = if row < auto_params.len() { row } else { 0 };
-        auto_params[at]
-            .push(format!("<Param Name=\"automation_{i}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>", auto_id(i)));
+        match lane.target {
+            AutomationTarget::MixerVolume { .. } | AutomationTarget::MixerPan { .. } => {
+                mixer_targets.push((lane.target, auto_id(i)));
+            }
+            AutomationTarget::EffectParam { insert, .. } if returns.contains(&insert) => {
+                return_params.entry(insert).or_default().push(format!(
+                    "<Param Name=\"automation_{i}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>",
+                    auto_id(i)
+                ));
+            }
+            _ => {
+                let row = match lane.target {
+                    AutomationTarget::ChannelParam { channel, .. } => track_of_channel(channel),
+                    AutomationTarget::EffectParam { insert, .. } => insert.saturating_sub(1),
+                    _ => 0,
+                };
+                let at = if row < auto_params.len() { row } else { 0 };
+                auto_params[at]
+                    .push(format!("<Param Name=\"automation_{i}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>", auto_id(i)));
+            }
+        }
     }
 
     // Main track: tempo, meter, master mixer and its effects.
@@ -173,7 +203,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     main_devices.push_str(&auto_params.first().map(|v| v.concat()).unwrap_or_default());
     out.push_str(&format!(
         "<MainTrack><DeviceChain><DeviceChain><Devices>{main_devices}</Devices></DeviceChain>{}</DeviceChain></MainTrack>\n",
-        mixer_xml(song, 0, &main_mixer, &returns_of(song))
+        mixer_xml(song, 0, &main_mixer, &returns_of(song), &mixer_targets)
     ));
 
     let insert_of_row = |row: usize| -> usize {
@@ -251,7 +281,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
         }
         out.push_str("</Devices></DeviceChain>");
-        out.push_str(&mixer_xml(song, insert, "", &returns_of(song)));
+        out.push_str(&mixer_xml(song, insert, "", &returns_of(song), &mixer_targets));
         if is_group {
             // A group track has no arrangement sequencer of its own.
         } else if is_audio {
@@ -272,9 +302,23 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         // Automation envelopes of the lanes that target this row's channel.
         out.push_str("<AutomationEnvelopes><Envelopes>");
         for (i, lane) in song.automations().iter().enumerate() {
+            // A return track's lanes belong on the ReturnTrack element, not on a song track.
+            if let AutomationTarget::EffectParam { insert, .. }
+            | AutomationTarget::MixerVolume { insert }
+            | AutomationTarget::MixerPan { insert } = lane.target
+            {
+                if returns.contains(&insert) {
+                    continue;
+                }
+            }
             let lane_row = match lane.target {
                 AutomationTarget::ChannelParam { channel, .. } => track_of_channel(channel),
-                _ => 0,
+                AutomationTarget::EffectParam { insert, .. }
+                | AutomationTarget::MixerVolume { insert }
+                | AutomationTarget::MixerPan { insert } => insert
+                    .saturating_sub(1)
+                    .min(song.tracks().len().saturating_sub(1)),
+                AutomationTarget::Tempo => 0,
             };
             if lane_row != row {
                 continue;
@@ -292,7 +336,6 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         out.push_str(&format!("</{tag}>\n"));
     }
     // Return tracks: their effects and level, so the sends above have a destination.
-    let returns = returns_of(song);
     for (k, r) in returns.iter().enumerate() {
         let name = song.mixer_inserts().iter().find(|m| m.index == *r).map(|m| m.name.clone()).unwrap_or_default();
         out.push_str(&format!("<ReturnTrack Id=\"return{k}\">"));
@@ -305,9 +348,35 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
                 out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
             }
         }
+        if let Some(extra) = return_params.get(r) {
+            out.push_str(&extra.concat());
+        }
         out.push_str("</Devices></DeviceChain>");
-        out.push_str(&mixer_xml(song, *r, "", &[]));
-        out.push_str("</DeviceChain></ReturnTrack>\n");
+        out.push_str(&mixer_xml(song, *r, "", &[], &mixer_targets));
+        out.push_str("</DeviceChain>");
+        // The return's own automation envelopes.
+        out.push_str("<AutomationEnvelopes><Envelopes>");
+        for (i, lane) in song.automations().iter().enumerate() {
+            let own = match lane.target {
+                AutomationTarget::EffectParam { insert, .. }
+                | AutomationTarget::MixerVolume { insert }
+                | AutomationTarget::MixerPan { insert } => insert == *r,
+                _ => false,
+            };
+            if !own {
+                continue;
+            }
+            out.push_str(&format!(
+                "<AutomationEnvelope><EnvelopeTarget><PointeeId Value=\"{}\"/></EnvelopeTarget><Automation><Events>",
+                auto_id(i)
+            ));
+            for (tick, value) in &lane.points {
+                out.push_str(&format!("<FloatEvent Time=\"{}\" Value=\"{}\"/>", *tick as f64 / als::PPQ as f64, value));
+            }
+            out.push_str("</Events></Automation></AutomationEnvelope>");
+        }
+        out.push_str("</Envelopes></AutomationEnvelopes>");
+        out.push_str("</ReturnTrack>\n");
     }
     out.push_str("</Tracks>\n");
 
@@ -451,6 +520,62 @@ mod tests {
         assert_eq!(back.automations[0].points, vec![(0, 0.25), (1920, 0.75)]);
         assert_eq!(back.markers[0].name, "End");
         assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 1).unwrap().volume, 0.8);
+    }
+
+    #[test]
+    fn return_track_automation_round_trips() {
+        let mut s = MemoryProject::new();
+        s.add_track(TrackInfo { name: "T".into(), ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "T".into(), routes: vec![(2, 0.5)], ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 2, name: "Reverb".into(), ..Default::default() });
+        s.add_automation(AutomationLane {
+            channel: 0,
+            name: "Reverb Vol".into(),
+            target: AutomationTarget::MixerVolume { insert: 2 },
+            points: vec![(0, 0.2), (960, 0.9)],
+            ..Default::default()
+        });
+        let back = import_als(&export_als(&s)).unwrap().0;
+        let lane = back
+            .automations
+            .iter()
+            .find(|a| matches!(a.target, AutomationTarget::MixerVolume { insert: 2 }))
+            .expect("return lane");
+        assert_eq!(lane.points, vec![(0, 0.2), (960, 0.9)]);
+    }
+
+    #[test]
+    fn mixer_automation_round_trips() {
+        let mut s = MemoryProject::new();
+        s.add_track(TrackInfo { name: "T".into(), ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "T".into(), ..Default::default() });
+        s.add_automation(AutomationLane {
+            channel: 0,
+            name: "Vol".into(),
+            target: AutomationTarget::MixerVolume { insert: 1 },
+            points: vec![(0, 0.25), (960, 0.75)],
+            ..Default::default()
+        });
+        s.add_automation(AutomationLane {
+            channel: 0,
+            name: "Pan".into(),
+            target: AutomationTarget::MixerPan { insert: 1 },
+            points: vec![(0, -0.5), (960, 0.5)],
+            ..Default::default()
+        });
+        let back = import_als(&export_als(&s)).unwrap().0;
+        let vol = back
+            .automations
+            .iter()
+            .find(|a| matches!(a.target, AutomationTarget::MixerVolume { insert: 1 }))
+            .expect("volume lane");
+        assert_eq!(vol.points, vec![(0, 0.25), (960, 0.75)]);
+        let pan = back
+            .automations
+            .iter()
+            .find(|a| matches!(a.target, AutomationTarget::MixerPan { insert: 1 }))
+            .expect("pan lane");
+        assert_eq!(pan.points, vec![(0, -0.5), (960, 0.5)]);
     }
 
     #[test]

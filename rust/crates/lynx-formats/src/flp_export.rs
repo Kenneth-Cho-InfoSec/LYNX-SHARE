@@ -406,6 +406,13 @@ mod tests {
         s.add_clip(ClipInfo { kind: ClipKind::Pattern, track, pattern: Some(pat), length: 960, ..Default::default() });
         s.add_marker(MarkerInfo { tick: 0, action: MarkerAction::TimeSignature, numerator: 5, denominator: 4, ..Default::default() });
         s.set_mixer_insert(MixerInsertInfo { index: 2, name: "Insert".into(), effects: vec![EffectInfo { name: "Fruity Reverb 2".into(), kind: "fruity_reverb_2".into(), ..Default::default() }], ..Default::default() });
+        s.add_automation(AutomationLane {
+            channel: ch,
+            name: "Cutoff".into(),
+            target: AutomationTarget::ChannelParam { channel: ch, param: 2 },
+            points: vec![(0, 0.5), (960, 1.0)],
+            ..Default::default()
+        });
         s
     }
 
@@ -418,8 +425,8 @@ mod tests {
         assert_eq!(parsed.artist, "A");
         assert_eq!(parsed.tempo, 140.0);
         assert_eq!(parsed.beats_per_bar, 5);
-        assert_eq!(parsed.channels.len(), 1);
-        assert_eq!(parsed.channels[0].sample_path, "/k.wav");
+        assert_eq!(parsed.channels.len(), 2); // the sampler and the automation clip's channel
+        assert!(parsed.channels.iter().any(|c| c.sample_path == "/k.wav"));
         assert_eq!(parsed.patterns[0].notes.len(), 1);
         assert_eq!(parsed.arrangements[0].items.len(), 1);
         assert_eq!(parsed.mixer.iter().find(|m| m.index == 2).unwrap().slots[0].plugin, "Fruity Reverb 2");
@@ -430,5 +437,9 @@ mod tests {
         assert_eq!(back.channels.len(), 1);
         assert_eq!(back.patterns[0].notes[0].key, 36);
         assert_eq!(back.clips.len(), 1);
+        // the automation lane survives as an FL automation clip and its link
+        assert_eq!(back.automations.len(), 1);
+        assert_eq!(back.automations[0].points, vec![(0, 0.5), (960, 1.0)]);
+        assert!(matches!(back.automations[0].target, AutomationTarget::ChannelParam { .. }));
     }
 }

@@ -3628,6 +3628,16 @@ mod tests {
     }
 
     #[test]
+    fn quirk_stray_tone_portamento_does_nothing() {
+        // A tone portamento with no note and no direction has no target to slide to.
+        for tracker in [Tracker::Mod, Tracker::It] {
+            let effect = if tracker == Tracker::It { 0x07 } else { 0x03 };
+            let p = play(tracker, &[&[(-1, effect, 0x04)]], 6);
+            assert!(p.automations.iter().all(|a| a.name != "Pitch"), "{tracker:?}");
+        }
+    }
+
+    #[test]
     fn quirk_unified_slide_memory() {
         // IT: tone-portamento's parameter feeds the porta-up memory; XM keeps them apart.
         let it = play(Tracker::It, &[&[(60, 0x07, 0x10)], &[(72, 0x07, 0)], &[(-1, 0x06, 0)]], 6);

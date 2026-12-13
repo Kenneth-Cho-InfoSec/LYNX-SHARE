@@ -60,11 +60,12 @@
   are ported). For `BandImport` the built-in synth is a named
   preset (`InstrumentInfo::preset`) rather than engine parameter data, and the instrument/effect plugins are
   reported as not converted, as the C++ report does.
-- **tested**: `cargo test -p lynx-formats` → 78 passing unit tests:
+- **tested**: `cargo test -p lynx-formats` → 80 passing unit tests:
   - gzip CRC/round trip and a corrupted-byte rejection; XML DOM (entities, CDATA, BOM, UTF-8 values, errors);
     ZIP write→read round trip, the deflated foreign-writer fixture, CRC detection and truncation.
   - FLP: write→parse round trip, trial-save scrambling byte-for-byte against an independent implementation,
-    automation-clip/LFO round trip, mixer-preset detection, version/record-size/control-id/readSavedVersion.
+    automation-clip/LFO round trip, an automation lane surviving export→parse→import, mixer-preset detection,
+    version/record-size/control-id/readSavedVersion.
   - FLM: write→parse round trip of a full project, module registry, colour↔hue, racks-only mode.
   - GarageBand format: XML and binary plists, EXS zones, song header tempo/sample rate, `projectData`
     extraction (raw and plist-wrapped), metadata application, key names.
@@ -77,7 +78,8 @@
     volume curves, its 9xx offset memory and E9x retrigger lane, an XM whose instrument volume envelope shapes the
     volume curve, an S3M with arpeggio + volume slide and its J00 arpeggio memory, an IT with arpeggio), the
     per-tracker LFO tables, one test per quirk (IT unified slide memory, FT2's separate porta memory,
-    fine pitch / volume slides), and every prefix of a MOD / XM / S3M / IT cut without a panic (plus garbage
+    fine pitch / volume slides, stray tone-portamento), an ALS export→parse→import round trip of mixer volume / pan
+    automation, and every prefix of a MOD / XM / S3M / IT cut without a panic (plus garbage
     headers and impossible instrument counts); a fuzz-style pass of deterministic truncations and byte flips of
     MOD / XM / S3M / IT / FLP / ALS files, which must return an error rather than panic.
   - BandImport: preset/drum classification, the fader curve inverse, a full track/region/marker import, and the
@@ -102,12 +104,12 @@
     automation points, marker), and an export→parse→import round trip.
 - **remaining**: the deeper device-specific DSP conversions of the ALS / LMMS / DAWproject device families
   (every device is kept as its named kind with all its saved parameters; mappings the boundary can express are
-  done, the rest is reported). In the tracker player the least common quirk branches (e.g. stray tone-portamento
-  direction) are still approximated; the effect, memory, fine-slide, retrigger and envelope rules are ported.
+  done, the rest is reported). The tracker player's effect, memory, fine-slide, retrigger, envelope and stray
+  tone-portamento rules are ported; only the tracker-specific bug emulations that need sample-level state are not.
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 201 tests, all green.
+`cargo test -p lynx-core`: 207 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
@@ -123,7 +125,8 @@ EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `playlist.rs`, `
 plan), `markerplan.rs` (playback plan and marker commands), `voltage.rs` (the Voltage
 Controller's state), `arrangeops.rs`, `rangeedit.rs`, `chordlane.rs` (the model and time commands),
 `noteedit.rs` (the Playlist time commands and track folders), `mixerops.rs` (the insert
-allocation), `history.rs` (describeChange) and `eventedit.rs`, and `song.rs`: the complete `Song` struct with
+allocation), `history.rs` (describeChange), `eventedit.rs`, `engineparams.rs` (the EngineParam model) and
+`controlsurface.rs` (the panel controls, their published values and Dashboard MIDI), and `song.rs`: the complete `Song` struct with
 its defaults, arrangements (select / add / remove), markers / sections / chords, target and clip-list
 passes, performance zone, slot activity, initial values, channel and pattern removal, song length,
 bars, the mixer insert allocation, the routing group (routes / levels / pre / canRoute / setRoute /
@@ -134,8 +137,7 @@ and swingDelay are in too.
 
 Remaining: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
 controller, Soundfont, the FL engines of ModelParams), save/load and metadata, the audio-thread
-`DelayLine` of Pdc, EventEdit's `applyLfo` (needs the Piano roll LFO from lynx-platform), and the
-modules ModelParams, PlaylistOps, the rest of MixerOps / RackOps / NoteEdit,
+`DelayLine` of Pdc, and the modules ModelParams (its per-engine tables), PlaylistOps, the rest of MixerOps / RackOps / NoteEdit,
 Scheduler, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid, plus the PatternBlocks
 tools that need RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform;
 LayoutStyle and UndoNames are in (`layoutstyle.rs`, `undonames.rs`, `controllerprofile.rs`).
@@ -303,7 +305,7 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 ## lynx-platform
 
 Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic helpers they use.
-`cargo test -p lynx-platform` is green with 173 tests.
+`cargo test -p lynx-platform` is green with 238 tests.
 
 - **ported**:
   - UI/i18n/menus: `i18n` (`ui/I18n.cpp`; tables embedded from `resources/i18n`), `i18n_locale`, `keytext`,
@@ -350,21 +352,34 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     creation and lookup), `lynx_banks` (`core/LynxBanks.cpp`'s registry, preset paths and the
     with-preset / default-channel rules against `ChannelDef`), and `bridge` (the x87 control word,
     command-line tokenizing, `--scan-one`, and the plugin-host / scan state machine of
-    `bridge/Bridge32Main.cpp`).
+    `bridge/Bridge32Main.cpp`), and the UI helpers of this round: `shot_scale` (`core/ShotScale.h` +
+    the argument / suffix rules of `ui/ShotScale.h`), `text_cache` (TextCache's keys, hashing and eviction),
+    `window_places` (the place registry, keys and stored form of `ui/WindowPlaces.h`), `wide_meter_paint`
+    (`widemeter`'s scale / peak text and `ui/WideMeterPaint.h`'s layout and meter bands),
+    `drag_song_watch`, `history_panel`, `inline_type_in`, `delete_fade`, `cross_clipboard` (the
+    envelope and side-channel rules of `engine/CrossClipboard.cpp`), `midi_clipboard`, `mod_ring`,
+    `simple_look`, `picker_look`, `live_clip_look`, `sample_analysis` (the pure helpers of
+    `core/SampleAnalysis.cpp`: recent listings, XDG downloads, links, Internet Archive, file names,
+    audio signatures), `audio_clipboard`, `window_clipboard`, `recent_downloads`, `fruity_dance`
+    (`core/FruityDance.h`'s sheet names / layout / keys and `SheetAnimator`), `gamepad_map`
+    (`core/GamepadMap.h` in full), `gamepad_input` (the poller's slot / search state) and `key_focus`.
 - **deduplicated**: `preferences` is not implemented here. `lynx-core` ports `core/Preferences.cpp`, and this
   crate depends on `lynx-core` and re-exports it as `lynx_platform::preferences`. `notenames`
   (`core/NoteNames.h`) and `timecode` (`core/Timecode.h`) also live in `lynx-core`; `midi_sync` keeps its MTC
   quarter-frame / full-frame helpers because they are part of `MidiSync.cpp`, not `Timecode.h`.
-- **tested**: 173 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
+- **tested**: 238 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
   Bridge176a, Round190us, Theme162, Typeahead170b, Feat132, Rea153, G1menus190je, Polish190jp, Issues190qj,
-  Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx and the locale checks of tests.cpp, plus
+  Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx, ShotScale190bi,
+  Dance190ba, Gamepad184a, AnalyseSample190vj, PlaylistView190so and the locale checks of tests.cpp, plus
   edge cases (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON
   escapes, path case matching, desktop-entry quoting, key-press mapping, clip looks, voicing, favourites).
 - **remaining**:
-  - `src/ui`: JUCE widgets. Left pure-logic: `QuickPick.cpp` (its menus need `AudioEngine` /
-    `GeneratorCatalog` / `PluginHost`), the analysis worker behind `LoopInfo`, drag/drop maths, the cached
-    drawing helpers of `Theme.cpp` that need a `juce::Graphics`, and the Chord helper panel's widget
-    layer (`ModalHelper` itself is done).
+  - `src/ui`: the rest of its 426 files. Many are JUCE widgets or need the engine's live `Song` /
+    `AudioEngine`; `QuickPick.cpp` (its menus need `AudioEngine` / `GeneratorCatalog` / `PluginHost`),
+    the analysis worker behind `LoopInfo`, the Playlist's drag/edit methods, the cached drawing helpers
+    of `Theme.cpp` that need a `juce::Graphics`, and the Chord helper panel's widget layer
+    (`ModalHelper` itself is done) remain. This round ported every standalone pure-logic piece found in
+    the batch above.
   - `src/platform`: the remaining pieces are the toolkit glue and the parts only another OS can build. The
     X11 embed needs JUCE's live display and X lock (it is created in `NativeEmbed` but cannot be tested
     without a display); the clipboard prefers command-line tools where a host has no native binding;
