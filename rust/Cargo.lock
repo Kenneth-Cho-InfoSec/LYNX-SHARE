@@ -39,5 +39,6 @@ dependencies = [
 name = "lynx-tools"
 version = "0.1.34"
 dependencies = [
+ "lynx-engine",
  "lynx-formats",
 ]

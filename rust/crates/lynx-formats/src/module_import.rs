@@ -10,9 +10,9 @@
 //! list. XM / S3M / IT are recognised and refused with an error that names the missing libxmp player.
 
 use crate::model::{
-    ChannelInfo, ClipInfo, ClipKind, InstrumentInfo, MarkerAction, MarkerInfo, MemoryProject,
-    MixerValue, NoteInfo, ParamValue, PatternInfo, ProjectSink, SampleInfo, SongInfo, TrackInfo, ZoneInfo,
-    EnvelopeInfo,
+    AutomationLane, AutomationTarget, ChannelInfo, ClipInfo, ClipKind, InstrumentInfo, MarkerAction, MarkerInfo,
+    MemoryProject, MixerValue, NoteInfo, ParamValue, PatternInfo, ProjectSink, SampleInfo, SongInfo, TrackInfo,
+    ZoneInfo, EnvelopeInfo,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -226,6 +226,430 @@ struct WalkCell {
     param: u8,
 }
 
+// ---- the tick player --------------------------------------------------------------------------------------------
+//
+// The C++ importer links libxmp-lite's player and samples its pitch and volume on every frame, then writes them as
+// the note's pitch curve and the channel's volume automation. Here the effects that move a sounding note are
+// applied by this small port of the same laws (effects.c) and written to the boundary as automation lanes on
+// `PARAM_PITCH_CENTS` (cents from the note) and `PARAM_VOLUME` (0..1). Trimmed: the tracker-specific quirks, sample
+// offset (the boundary's notes have no sample start), retrigger (it needs note splitting) and the envelope
+// processing are still only counted in the summary.
+
+/// Automation target id of the player's pitch curve: the channel's pitch in cents from its note.
+pub const PARAM_PITCH_CENTS: u32 = 0x100;
+/// Automation target id of the player's volume curve: the channel's volume, 0..1.
+pub const PARAM_VOLUME: u32 = 0x101;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tracker {
+    Mod,
+    Xm,
+    S3m,
+    It,
+}
+
+/// One pattern cell as the player reads it: `key` is a MIDI key, -1 none, -2 note cut, -3 key off.
+#[derive(Clone, Copy)]
+struct PlayCell {
+    key: i16,
+    instrument: u8,
+    volume: i32,
+    vol_raw: u8,
+    effect: u8,
+    param: u8,
+}
+
+impl Default for PlayCell {
+    fn default() -> Self {
+        Self { key: -1, instrument: 0, volume: -1, vol_raw: 0, effect: 0, param: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cmd {
+    set_volume: Option<i32>,
+    vol_slide: i32,
+    porta_up: i32,
+    porta_down: i32,
+    tone_porta: i32,
+    vibrato: Option<(i32, i32)>,
+    tremolo: Option<(i32, i32)>,
+    arpeggio: Option<(i32, i32)>,
+    note_cut: Option<i32>,
+    note_delay: Option<i32>,
+    retrig: Option<i32>,
+    key_off: bool,
+}
+
+fn slide_of(param: u8) -> i32 {
+    let (hi, lo) = ((param >> 4) as i32, (param & 0x0f) as i32);
+    if hi != 0 { hi } else { -lo }
+}
+
+fn mod_cmd(effect: u8, param: u8) -> Cmd {
+    let mut c = Cmd::default();
+    let (hi, lo) = ((param >> 4) as i32, (param & 0x0f) as i32);
+    match effect {
+        0x00 => {
+            if param != 0 {
+                c.arpeggio = Some((hi, lo));
+            }
+        }
+        0x01 => c.porta_up = param as i32,
+        0x02 => c.porta_down = param as i32,
+        0x03 => c.tone_porta = param as i32,
+        0x04 => c.vibrato = Some((hi, lo)),
+        0x05 => {
+            c.tone_porta = param as i32;
+            c.vol_slide = slide_of(param);
+        }
+        0x06 => {
+            c.vibrato = Some((hi, lo));
+            c.vol_slide = slide_of(param);
+        }
+        0x07 => c.tremolo = Some((hi, lo)),
+        0x0A => c.vol_slide = slide_of(param),
+        0x0C => c.set_volume = Some(param as i32),
+        0x0E => match hi {
+            0x9 => c.retrig = Some(lo),
+            0xA => c.vol_slide = lo,
+            0xB => c.vol_slide = -lo,
+            0xC => c.note_cut = Some(lo),
+            0xD => c.note_delay = Some(lo),
+            _ => {}
+        },
+        0x14 => c.key_off = true, // XM Kxx
+        0x1B => c.retrig = Some(lo), // XM Rxy
+        _ => {}
+    }
+    c
+}
+
+fn s3m_cmd(effect: u8, param: u8) -> Cmd {
+    let mut c = Cmd::default();
+    let (hi, lo) = ((param >> 4) as i32, (param & 0x0f) as i32);
+    match effect {
+        0x04 => c.vol_slide = slide_of(param),
+        0x05 => c.porta_down = param as i32,
+        0x06 => c.porta_up = param as i32,
+        0x07 => c.tone_porta = param as i32,
+        0x08 => c.vibrato = Some((hi, lo)),
+        0x0A => c.arpeggio = Some((hi, lo)),
+        0x0B => {
+            c.vibrato = Some((hi, lo));
+            c.vol_slide = slide_of(param);
+        }
+        0x0C => {
+            c.tone_porta = param as i32;
+            c.vol_slide = slide_of(param);
+        }
+        0x11 => c.retrig = Some(lo),
+        0x12 => c.tremolo = Some((hi, lo)),
+        0x13 => match hi {
+            0xC => c.note_cut = Some(lo),
+            0xD => c.note_delay = Some(lo),
+            _ => {}
+        },
+        0x18 => {}
+        0x19 => {}
+        _ => {}
+    }
+    c
+}
+
+fn xm_volume_column(c: &mut Cmd, raw: u8) {
+    let v = raw as i32;
+    match raw {
+        0x60..=0x6F => c.vol_slide = -((v - 0x60).max(1)),
+        0x70..=0x7F => c.vol_slide = v - 0x70,
+        0x80..=0x8F => c.vol_slide = -(v - 0x80),
+        0x90..=0x9F => c.vol_slide = v - 0x90,
+        0xA0..=0xAF => c.porta_down = (v - 0xA0) << 2,
+        0xB0..=0xBF => c.porta_up = (v - 0xB0) << 2,
+        0xC0..=0xCF => {}
+        0xD0..=0xDF => c.tone_porta = (v - 0xD0) << 2,
+        0xE0..=0xEF => c.vibrato = Some((v - 0xE0, 0)),
+        0xF0..=0xFF => c.tone_porta = 1,
+        _ => {}
+    }
+}
+
+fn it_volume_column(c: &mut Cmd, raw: u8) {
+    let v = raw as i32;
+    match raw {
+        65..=74 => c.vol_slide = v - 65,
+        75..=84 => c.vol_slide = -(v - 75),
+        85..=94 => c.vol_slide = v - 85,
+        95..=104 => c.vol_slide = -(v - 95),
+        105..=114 => c.porta_down = (v - 105) << 2,
+        115..=124 => c.porta_up = (v - 115) << 2,
+        193..=202 => c.tone_porta = v - 193,
+        203..=212 => c.vibrato = Some((v - 203, 0)),
+        _ => {}
+    }
+}
+
+fn period_of_key(key: i32) -> f64 {
+    1712.0 * 2f64.powf(-(key as f64 - 36.0) / 12.0)
+}
+
+fn mod_play(period: u16, sample: u8, effect: u8, param: u8) -> PlayCell {
+    PlayCell {
+        key: key_of_period(period).map(|k| k as i16).unwrap_or(-1),
+        instrument: sample,
+        effect,
+        param,
+        ..Default::default()
+    }
+}
+
+fn xm_play(cell: &XmCell) -> PlayCell {
+    PlayCell {
+        key: match cell.note {
+            0 => -1,
+            97 => -3,
+            n => n as i16 + 11,
+        },
+        instrument: cell.instrument,
+        volume: if (0x10..=0x50).contains(&cell.volume) { (cell.volume - 0x10) as i32 } else { -1 },
+        vol_raw: cell.volume,
+        effect: cell.effect,
+        param: cell.param,
+    }
+}
+
+fn s3m_play(cell: &S3mCell) -> PlayCell {
+    PlayCell {
+        key: match cell.note {
+            -1 => -1,
+            254 => -2,
+            n => 12 + 12 * ((n as i32) >> 4) + ((n as i32) & 0x0f),
+        },
+        instrument: cell.instrument,
+        volume: if cell.volume > 0 { cell.volume as i32 } else { -1 },
+        effect: cell.effect,
+        param: cell.param,
+        ..Default::default()
+    }
+}
+
+fn it_play(cell: &ItCell) -> PlayCell {
+    PlayCell {
+        key: match cell.note {
+            0 => -1,
+            254 => -2,
+            255 => -3,
+            n => n + 11,
+        },
+        instrument: cell.instrument,
+        volume: if (1..=64).contains(&cell.volume) { cell.volume as i32 } else { -1 },
+        vol_raw: cell.volume,
+        effect: cell.effect,
+        param: cell.param,
+    }
+}
+
+struct Voice {
+    base: f64,
+    period: f64,
+    target: Option<f64>,
+    volume: f64,
+    vibrato_pos: i32,
+    vibrato_speed: i32,
+    vibrato_depth: i32,
+    tremolo_pos: i32,
+    tremolo_speed: i32,
+    tremolo_depth: i32,
+    instrument: usize,
+    active: bool,
+    pending: Option<i16>,
+    delay: i32,
+}
+
+impl Voice {
+    fn new() -> Self {
+        Self {
+            base: 1712.0,
+            period: 1712.0,
+            target: None,
+            volume: 64.0,
+            vibrato_pos: 0,
+            vibrato_speed: 0,
+            vibrato_depth: 0,
+            tremolo_pos: 0,
+            tremolo_speed: 0,
+            tremolo_depth: 0,
+            instrument: 0,
+            active: false,
+            pending: None,
+            delay: 0,
+        }
+    }
+}
+
+/// Applies the tracker effects to each sounding channel and collects its pitch / volume curve.
+struct Player {
+    tracker: Tracker,
+    voices: Vec<Voice>,
+    pitch: Vec<Vec<(i64, f32)>>,
+    volume: Vec<Vec<(i64, f32)>>,
+}
+
+impl Player {
+    fn new(tracker: Tracker, channels: usize) -> Self {
+        let channels = channels.max(1);
+        Self {
+            tracker,
+            voices: (0..channels).map(|_| Voice::new()).collect(),
+            pitch: vec![Vec::new(); channels],
+            volume: vec![Vec::new(); channels],
+        }
+    }
+
+    fn decode(&self, cell: &PlayCell) -> Cmd {
+        let mut c = match self.tracker {
+            Tracker::Mod | Tracker::Xm => mod_cmd(cell.effect, cell.param),
+            Tracker::S3m | Tracker::It => s3m_cmd(cell.effect, cell.param),
+        };
+        if cell.volume >= 0 {
+            c.set_volume = Some(cell.volume);
+        }
+        match self.tracker {
+            Tracker::Xm => xm_volume_column(&mut c, cell.vol_raw),
+            Tracker::It => it_volume_column(&mut c, cell.vol_raw),
+            _ => {}
+        }
+        c
+    }
+
+    fn row(&mut self, tick: i64, speed: i32, cell: &mut dyn FnMut(usize) -> PlayCell) {
+        let speed = speed.max(1);
+        let sub = 240.0 / speed as f64;
+        for ch in 0..self.voices.len() {
+            let c = cell(ch);
+            let cmd = self.decode(&c);
+            if c.instrument > 0 {
+                self.voices[ch].instrument = c.instrument as usize;
+            }
+            // A note with a tone-portamento effect slides the old note instead of starting a new one.
+            if c.key >= 0 && cmd.tone_porta > 0 && self.voices[ch].active {
+                let target = period_of_key(c.key as i32);
+                self.voices[ch].target = Some(target);
+            } else if c.key >= 0 {
+                let v = &mut self.voices[ch];
+                v.base = period_of_key(c.key as i32);
+                v.period = v.base;
+                v.target = None;
+                v.active = true;
+                v.delay = cmd.note_delay.unwrap_or(0);
+                v.pending = if v.delay > 0 { Some(c.key) } else { None };
+            } else if c.key == -3 {
+                self.voices[ch].active = false;
+            } else if c.key == -2 {
+                self.voices[ch].active = false;
+            }
+            {
+                let v = &mut self.voices[ch];
+                if let Some((sp, dep)) = cmd.vibrato {
+                    if sp != 0 { v.vibrato_speed = sp; }
+                    if dep != 0 { v.vibrato_depth = dep; }
+                }
+                if let Some((sp, dep)) = cmd.tremolo {
+                    if sp != 0 { v.tremolo_speed = sp; }
+                    if dep != 0 { v.tremolo_depth = dep; }
+                }
+            }
+            for t in 0..speed {
+                let at = tick + (t as f64 * sub).round() as i64;
+                if let Some(k) = self.voices[ch].pending {
+                    if t == self.voices[ch].delay {
+                        let v = &mut self.voices[ch];
+                        v.pending = None;
+                        v.base = period_of_key(k as i32);
+                        v.period = v.base;
+                        v.target = None;
+                        v.active = true;
+                    }
+                }
+                if cmd.note_cut == Some(t) {
+                    self.voices[ch].active = false;
+                }
+                if let Some(vol) = cmd.set_volume {
+                    self.voices[ch].volume = vol as f64;
+                }
+                if cmd.vol_slide != 0 {
+                    self.voices[ch].volume = (self.voices[ch].volume + cmd.vol_slide as f64).clamp(0.0, 64.0);
+                }
+                let mut period = self.voices[ch].period;
+                if cmd.porta_up > 0 {
+                    period -= cmd.porta_up as f64;
+                }
+                if cmd.porta_down > 0 {
+                    period += cmd.porta_down as f64;
+                }
+                if cmd.tone_porta > 0 {
+                    if let Some(target) = self.voices[ch].target {
+                        let step = cmd.tone_porta as f64;
+                        period = if period < target { (period + step).min(target) } else { (period - step).max(target) };
+                    }
+                }
+                period = period.clamp(50.0, 4000.0);
+                self.voices[ch].period = period;
+
+                let mut vibrato = 0.0;
+                {
+                    let v = &mut self.voices[ch];
+                    if v.vibrato_depth > 0 {
+                        v.vibrato_pos = (v.vibrato_pos + v.vibrato_speed) & 63;
+                        vibrato = (v.vibrato_pos as f64 / 64.0 * std::f64::consts::TAU).sin() * v.vibrato_depth as f64;
+                    }
+                }
+                let mut tremolo = 0.0;
+                {
+                    let v = &mut self.voices[ch];
+                    if v.tremolo_depth > 0 {
+                        v.tremolo_pos = (v.tremolo_pos + v.tremolo_speed) & 63;
+                        tremolo = (v.tremolo_pos as f64 / 64.0 * std::f64::consts::TAU).sin() * v.tremolo_depth as f64;
+                    }
+                }
+                let arp = cmd.arpeggio.map(|(x, y)| [0, x, y][(t as usize) % 3]).unwrap_or(0);
+                let effective = (period / 2f64.powf(arp as f64 / 12.0)) + vibrato;
+                let pitch = 1200.0 * (self.voices[ch].base / effective).log2();
+                let volume = if self.voices[ch].active { (self.voices[ch].volume + tremolo).clamp(0.0, 64.0) } else { 0.0 };
+                push_point(&mut self.pitch[ch], at, pitch as f32);
+                push_point(&mut self.volume[ch], at, (volume / 64.0) as f32);
+            }
+        }
+    }
+
+    /// Writes the curves that actually change as automation lanes on their channels.
+    fn into_lanes<S: ProjectSink>(self, mut channel_of: impl FnMut(usize) -> usize, sink: &mut S) {
+        for ch in 0..self.voices.len() {
+            let channel = channel_of(self.voices[ch].instrument);
+            for (param, name, points) in
+                [(PARAM_PITCH_CENTS, "Pitch", &self.pitch[ch]), (PARAM_VOLUME, "Volume", &self.volume[ch])]
+            {
+                if points.len() > 1 && points.windows(2).any(|w| (w[1].1 - w[0].1).abs() > 1e-3) {
+                    sink.add_automation(AutomationLane {
+                        channel,
+                        name: name.to_string(),
+                        target: AutomationTarget::ChannelParam { channel, param },
+                        muted: false,
+                        points: points.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn push_point(points: &mut Vec<(i64, f32)>, tick: i64, value: f32) {
+    match points.last_mut() {
+        Some(last) if last.0 == tick => last.1 = value,
+        _ => points.push((tick, value)),
+    }
+}
+
 struct WalkResult {
     /// (pattern, first row, rows, start tick)
     segments: Vec<(usize, usize, usize, i64)>,
@@ -254,6 +678,7 @@ fn walk_orders(
     initial_speed: i32,
     initial_tempo: i32,
     style: WalkStyle,
+    mut on_row: impl FnMut(usize, usize, i64, i32),
     cell_at: impl Fn(usize, usize, usize) -> WalkCell,
 ) -> WalkResult {
     let mut speed = initial_speed;
@@ -301,6 +726,7 @@ fn walk_orders(
         }
         new_segment = false;
 
+        on_row(pattern, row, tick, speed.max(1));
         let row_seconds = 2.5 * speed as f64 / tempo as f64;
         seconds += row_seconds;
         tick += ticks_per_row;
@@ -887,7 +1313,7 @@ fn import_xm(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: xm.title.clone(), bpm: xm.bpm as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&xm.orders, xm.pattern_count, xm.channels, rows, ticks_per_row, xm.tempo.max(1), xm.bpm.max(1), WalkStyle::Mod, |pat, row, ch| {
+    let walk = walk_orders(&xm.orders, xm.pattern_count, xm.channels, rows, ticks_per_row, xm.tempo.max(1), xm.bpm.max(1), WalkStyle::Mod, |_, _, _, _| {}, |pat, row, ch| {
         let cell = xm.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -1317,7 +1743,7 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: m.title.clone(), bpm: m.tempo as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::S3m, |pat, row, ch| {
+    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::S3m, |_, _, _, _| {}, |pat, row, ch| {
         let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -2052,7 +2478,7 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: m.title.clone(), bpm: m.tempo as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |pat, row, ch| {
+    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |_, _, _, _| {}, |pat, row, ch| {
         let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -2239,7 +2665,7 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
 
     // --- the order walk: jumps, breaks, pattern loops and delays, speed and tempo ---
     project.info = SongInfo { title: m.title.clone(), bpm: 125.0, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, 6, 125, WalkStyle::Mod, |pat, row, ch| {
+    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, 6, 125, WalkStyle::Mod, |_, _, _, _| {}, |pat, row, ch| {
         let o = m.data_start + (pat * ROWS_PER_PATTERN * m.channels + row * m.channels + ch) * 4;
         if o + 4 > bytes.len() {
             return WalkCell::default();

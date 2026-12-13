@@ -5,6 +5,7 @@ pub mod audio_capture;
 pub mod audio_edit;
 pub mod audio_to_midi;
 pub mod audio_edit_tools;
+pub mod clip_launcher;
 pub mod comping;
 pub mod performance;
 pub mod recorder;

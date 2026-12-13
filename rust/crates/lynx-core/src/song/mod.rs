@@ -19,6 +19,8 @@ pub mod samplerparam;
 pub mod sections;
 pub mod session_ids;
 pub mod song;
+pub mod songbytes;
+pub mod songfade;
 pub mod songstats;
 pub mod songwrap;
 pub mod synthparams;

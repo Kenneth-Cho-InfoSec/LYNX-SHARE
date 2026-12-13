@@ -3170,6 +3170,118 @@ mod take_song_tests {
     }
 }
 
+
+// ---------------------------------------------------------------- ClipLauncher.cpp, the model half (tests/ClipLauncher181aTests.inc)
+
+mod clip_launcher_tests {
+    use crate::clip_launcher as launcher;
+    use lynx_core::song::project::{FollowKind, LaunchQuant};
+    use lynx_core::song::{Clip, ClipKind, Meter, Song, PPQ};
+
+    const BAR: i64 = 4 * PPQ;
+
+    fn pattern_clip(pattern: i32) -> Clip {
+        Clip { kind: ClipKind::Pattern, pattern, length: BAR, ..Default::default() }
+    }
+
+    #[test]
+    fn model_slots_and_scenes() {
+        let mut s = Song::default();
+        assert!(s.clip_grid.is_none());
+        assert!(launcher::set_clip(&mut s, 1, 2, pattern_clip(1)) >= 0);
+        let grid = s.clip_grid.as_ref().unwrap();
+        assert_eq!(grid.scenes.len(), 3); // scenes appear as far as the clip's row
+        let c = launcher::clip_at(grid, 1, 2).expect("clip");
+        assert!(c.pattern == 1 && c.track == 1 && c.start == 0);
+        assert!(launcher::clip_at(grid, 1, 1).is_none());
+        assert!(s.playlist.is_empty()); // nothing lands in the Playlist
+
+        // replacing a slot keeps one clip there, its settings back to the defaults
+        launcher::settings_at(s.clip_grid.as_mut().unwrap(), 1, 2).unwrap().legato = true;
+        launcher::set_clip(&mut s, 1, 2, pattern_clip(2));
+        let grid = s.clip_grid.as_ref().unwrap();
+        assert_eq!(grid.clips.len(), 1);
+        assert_eq!(launcher::clip_at(grid, 1, 2).unwrap().pattern, 2);
+        assert!(!launcher::settings_at(s.clip_grid.as_mut().unwrap(), 1, 2).unwrap().legato);
+        assert_eq!(s.clip_grid.as_ref().unwrap().slots.len(), 1); // the freed id is used again
+
+        // only pattern and audio clips, only with a length
+        let automation = Clip { kind: ClipKind::Automation, length: BAR, ..Default::default() };
+        assert_eq!(launcher::set_clip(&mut s, 0, 0, automation), -1);
+        assert_eq!(launcher::set_clip(&mut s, 0, 0, Clip { length: 0, ..pattern_clip(0) }), -1);
+        assert_eq!(launcher::set_clip(&mut s, -1, 0, pattern_clip(0)), -1);
+        assert_eq!(launcher::set_clip(&mut s, 0, launcher::MAX_SCENES, pattern_clip(0)), -1);
+
+        // scenes move their clips; removing one takes its clips
+        launcher::set_clip(&mut s, 0, 0, pattern_clip(0));
+        assert_eq!(launcher::insert_scene(&mut s, 1), 1);
+        assert!(launcher::clip_at(s.clip_grid.as_ref().unwrap(), 0, 0).is_some());
+        assert!(launcher::clip_at(s.clip_grid.as_ref().unwrap(), 1, 3).is_some());
+        assert!(launcher::remove_scene(&mut s, 3));
+        assert!(launcher::clip_at(s.clip_grid.as_ref().unwrap(), 1, 3).is_none());
+        assert_eq!(s.clip_grid.as_ref().unwrap().clips.len(), 1);
+        while s.clip_grid.as_ref().unwrap().scenes.len() > 1 {
+            assert!(launcher::remove_scene(&mut s, 0));
+        }
+        assert!(!launcher::remove_scene(&mut s, 0)); // a grid keeps one scene
+        assert!(!launcher::clear_clip(&mut s, 0, 0) || s.clip_grid.as_ref().unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn quantisation_lengths() {
+        assert_eq!(launcher::quant_ticks(LaunchQuant::None, Meter::new(4, 4)), 0.0);
+        assert_eq!(launcher::quant_ticks(LaunchQuant::Bars8, Meter::new(4, 4)), 32.0 * PPQ as f64);
+        assert_eq!(launcher::quant_ticks(LaunchQuant::Bar, Meter::new(3, 4)), 3.0 * PPQ as f64); // a bar is the song's own
+        assert!((launcher::quant_ticks(LaunchQuant::EighthTriplet, Meter::new(4, 4)) * 3.0 - PPQ as f64).abs() < 1.0e-9);
+        assert_eq!(launcher::quant_ticks(LaunchQuant::ThirtySecond, Meter::new(4, 4)), PPQ as f64 / 8.0);
+    }
+
+    #[test]
+    fn follow_groups_and_targets() {
+        let mut s = Song::default();
+        for scene in [0, 1, 2, 4] {
+            launcher::set_clip(&mut s, 0, scene, pattern_clip(scene));
+        }
+        let g = s.clip_grid.as_ref().unwrap();
+        let mut rows = [0i32; 8];
+        assert!(launcher::follow_group(g, 0, 1, &mut rows) == 3 && rows[0] == 0 && rows[2] == 2);
+        assert!(launcher::follow_group(g, 0, 4, &mut rows) == 1 && rows[0] == 4);
+        assert_eq!(launcher::follow_group(g, 0, 3, &mut rows), 0);
+        assert_eq!(launcher::follow_target(g, 0, 1, FollowKind::Next, 0, 0).scene, 2);
+        assert_eq!(launcher::follow_target(g, 0, 2, FollowKind::Next, 0, 0).scene, 0);
+        assert_eq!(launcher::follow_target(g, 0, 0, FollowKind::Previous, 0, 0).scene, 2);
+        assert_eq!(launcher::follow_target(g, 0, 1, FollowKind::First, 0, 0).scene, 0);
+        assert_eq!(launcher::follow_target(g, 0, 1, FollowKind::Last, 0, 0).scene, 2);
+        assert_eq!(launcher::follow_target(g, 0, 1, FollowKind::PlayAgain, 0, 0).scene, 1);
+        assert!(launcher::follow_target(g, 0, 1, FollowKind::Stop, 0, 0).stops);
+        assert_eq!(launcher::follow_target(g, 0, 1, FollowKind::None, 0, 0).scene, -1);
+        assert_eq!(launcher::follow_target(g, 0, 0, FollowKind::Jump, 4, 0).scene, 4);
+        assert_eq!(launcher::follow_target(g, 0, 0, FollowKind::Jump, 3, 0).scene, -1);
+        for k in 0..16u32 {
+            assert_ne!(launcher::follow_target(g, 0, 1, FollowKind::Other, 0, k).scene, 1);
+            assert!(launcher::follow_target(g, 0, 1, FollowKind::Any, 0, k).scene >= 0);
+        }
+        assert_eq!(launcher::follow_target(g, 0, 4, FollowKind::Other, 0, 5).scene, 4); // alone in its group
+    }
+
+    #[test]
+    fn stop_buttons() {
+        let mut s = Song::default();
+        launcher::set_clip(&mut s, 0, 0, pattern_clip(0));
+        launcher::set_clip(&mut s, 1, 0, pattern_clip(1));
+        launcher::set_clip(&mut s, 2, 0, pattern_clip(2));
+        launcher::set_clip(&mut s, 0, 1, pattern_clip(3));
+        launcher::set_stop_button(&mut s, 1, 1, false); // the row leaves track 1 alone
+        assert!(!launcher::has_stop_button(s.clip_grid.as_ref().unwrap(), 1, 1));
+        assert!(launcher::has_stop_button(s.clip_grid.as_ref().unwrap(), 2, 1));
+        assert!(launcher::clip_at(s.clip_grid.as_ref().unwrap(), 1, 1).is_none()); // it is not a clip
+        launcher::set_stop_button(&mut s, 0, 0, false); // a filled slot has none to remove
+        assert!(launcher::has_stop_button(s.clip_grid.as_ref().unwrap(), 0, 0));
+        launcher::set_stop_button(&mut s, 1, 1, true);
+        assert!(launcher::has_stop_button(s.clip_grid.as_ref().unwrap(), 1, 1));
+    }
+}
+
 mod shifter_stock_tests {
     use crate::time_stretch::{shifterstock, ShifterStock};
 

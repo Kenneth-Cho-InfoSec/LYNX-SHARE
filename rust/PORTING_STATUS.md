@@ -148,7 +148,7 @@ Working notes: `rust/parity/song-port-notes.md`.
 
 ## lynx-engine
 
-Ported and tested (`cargo test -p lynx-engine`: 91 tests, all green):
+Ported and tested (`cargo test -p lynx-engine`: 106 tests, all green):
 
 - `core/OverloadGuard.h` + `OverloadGuard.cpp` -> `overload_guard.rs`
 - `core/StretchDefer.h` + `StretchDefer.cpp` -> `stretch_defer.rs`
@@ -171,16 +171,25 @@ Ported and tested (`cargo test -p lynx-engine`: 91 tests, all green):
   `ShifterStock`/`shifterstock` (pool + registry).
   Boundary: `SamplerSettings`, `WarpModeSettings`, `WarpPoint` and `StretchMethod` are lynx-core's real types now;
   only `SampleData` stays a local documented view (it lives in `core/Instruments.h`, which lynx-core does not have).
+- `core/ClipLauncher.h` + `ClipLauncher.cpp`, the model half -> `clip_launcher.rs` (slots and scenes, stop buttons,
+  follow groups / targets, launch-quantisation lengths, recorded passes, the slot index). The live launcher
+  (`Runtime`, `Player`, `playBlock`, `resumeAudio`) needs the Scheduler port.
 - `core/Comping.h` + `Comping.cpp` -> `comping.rs`, on lynx-core's real `Song`/`Clip`/`PlaylistTrack` (the two
   `noteedit::insertTrack`/`removeTrack` operations it calls are implemented locally, documented, until NoteEdit lands).
 - `core/Performance.h` + `Performance.cpp` -> `performance.rs` (zone clips, the command queue, the Player's launch /
   motion / sync state machine, the MIDI mapping, recorded passes / clips; `schedulePerformance` and
   `prepareForPerformance` stay with the Scheduler / NoteEdit ports).
-- `core/TakeRecording.h` + `TakeRecording.cpp`, the device-free half -> `take_recording.rs` (latency compensation and
+- `core/Recorder.h` + `Recorder.cpp` -> `recorder.rs`: take placement (punch ranges / parts, the Song-mode origin,
+  clip growth), note and automation commits, automation write modes / thinning / Touch glide, the MPE `NoteRecorder`
+  (curves, preview, song origin and reach), count-in catching and live clock timing, and Capture MIDI.
+  Boundaries: `scorelog::Entry` (`ScoreEntry`) and `layoutstyle::Style` (`LayoutStyle`) are documented views until
+  those core modules land; the `PlaylistOps.cpp` lane helpers are ported locally.
+- `core/TakeRecording.h` + `TakeRecording.cpp` -> `take_recording.rs`: the device-free half (latency compensation and
   setup keys, sample-accurate take placement / punch parts / loop passes, the latency ping, the crash-safe WAV writer
-  with repair and read-back, the journal and take names). The Song-facing half (`takeTrack`, `linkTakeTrack`,
-  `playbackInsert`, `armedRecordsNothing`, `placeTakeClips`, `compTrackOf`, `promoteTake`) needs `Recorder` / `Pdc`.
-  `TakeStream` (the audio/writer-thread ring with counted gaps) is ported too.
+  with repair and read-back, the journal and take names), `TakeStream` (the audio/writer-thread ring with counted
+  gaps), and the Song-facing half (`takeTrack`, `linkTakeTrack`, `playbackInsert`, `armedRecordsNothing`,
+  `placeTakeClips`, `compTrackOf`, `promoteTake`) on lynx-core's real model. `PdcPlan` is a documented boundary (only
+  its per-track input alignment is read); `autolink::pairedTakeTrack` is ported locally.
 
 Parity note (measured): on a 440 Hz sine stretched 1.5x with the general preset, the strongest bin of the port's
 output is 440.0 Hz (0.0 cents off) at the test's 0.5 Hz DFT resolution; the C++ tests allow 3-6 Hz. The port's
@@ -189,8 +198,9 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 ### Remaining
 
 - The `Song`-facing carriers of `copySpanInfo` beyond the local `SampleData` view.
-- `Recorder.cpp`, `TakeRecording.cpp`'s Song-facing half, `ClipLauncher.cpp`, `RenderAhead.cpp`,
-  `Scheduler.cpp`, `RackRenderer.cpp`, `Instruments.cpp` - need the rest of the `Song`/`Rack`/`Scheduler` model.
+- `ClipLauncher.cpp`'s live launcher, `RenderAhead.cpp`, `Scheduler.cpp`, `RackRenderer.cpp`, `Instruments.cpp` -
+  need the rest of the `Song`/`Rack`/`Scheduler` model; `Performance.cpp`'s `schedulePerformance` /
+  `prepareForPerformance` follow with them.
 - `src/engine` device/plugin/bridge code - JUCE / OS facing.
 
 ## lynx-dsp (round 3)
