@@ -39,6 +39,48 @@ pub fn simulated_family(value: Option<&str>) -> String {
     }
 }
 
+/// The package family name: the OS's package identity on Windows, else LYNX_SIMULATE_PACKAGE_FAMILY.
+pub fn package_family_name() -> Option<String> {
+    #[cfg(windows)]
+    if let Some(family) = windows_identity::query(b"GetCurrentPackageFamilyName\0") {
+        return Some(family);
+    }
+    let simulated = simulated_family(std::env::var("LYNX_SIMULATE_PACKAGE_FAMILY").ok().as_deref());
+    (!simulated.is_empty()).then_some(simulated)
+}
+
+/// The full package name (with version and architecture): the OS's, and none when simulated.
+pub fn package_full_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        return windows_identity::query(b"GetCurrentPackageFullName\0");
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// This process runs from an MSIX package (real or simulated).
+pub fn running_packaged() -> bool {
+    package_family_name().is_some()
+}
+
+/// Starts LYNX again (after a language change): through the package when packaged, else this executable. False when it
+/// could not be started.
+pub fn relaunch_app() -> bool {
+    #[cfg(windows)]
+    {
+        if running_packaged() && windows_identity::query(b"GetCurrentPackageFamilyName\0").is_some() {
+            return windows_identity::shell_execute(&crate::store_package::apps_folder_target(
+                &windows_identity::query(b"GetCurrentPackageFamilyName\0").unwrap_or_default(),
+            ));
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new(exe).spawn().is_ok()
+}
+
 /// The values `packageReport()` prints.
 #[derive(Clone, Debug, Default)]
 pub struct PackageReport<'a> {
@@ -93,6 +135,71 @@ pub fn package_report(r: &PackageReport) -> String {
     ok = ok && r.probe_written;
     lines.push(format!("result={}", if ok { "OK" } else { "FAILED" }));
     lines.join("\n") + "\n"
+}
+
+#[cfg(windows)]
+mod windows_identity {
+    use std::ffi::c_void;
+
+    type GetName = unsafe extern "system" fn(*mut u32, *mut u16) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// A package name from kernel32's GetCurrentPackage*Name (None when the process has no package identity).
+    pub fn query(function: &[u8]) -> Option<String> {
+        // SAFETY: kernel32 is loaded; the function pointer is the documented GetName shape and only writes the
+        // caller-provided buffer.
+        unsafe {
+            let kernel = GetModuleHandleW(wide("kernel32.dll").as_ptr());
+            if kernel.is_null() {
+                return None;
+            }
+            let get = GetProcAddress(kernel, function.as_ptr());
+            if get.is_null() {
+                return None;
+            }
+            let get: GetName = std::mem::transmute(get);
+            let mut length = 0u32;
+            if get(&mut length, std::ptr::null_mut()) != 122 || length == 0 || length > 1024 {
+                return None; // ERROR_INSUFFICIENT_BUFFER, else APPMODEL_ERROR_NO_PACKAGE
+            }
+            let mut name = vec![0u16; length as usize];
+            if get(&mut length, name.as_mut_ptr()) != 0 {
+                return None;
+            }
+            while name.last() == Some(&0) {
+                name.pop();
+            }
+            Some(String::from_utf16_lossy(&name))
+        }
+    }
+
+    pub fn shell_execute(target: &str) -> bool {
+        let op = wide("open");
+        let file = wide(target);
+        // SAFETY: ShellExecuteW reads NUL-terminated strings; the vectors live through the call.
+        unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) > 32 }
+    }
 }
 
 #[cfg(test)]

@@ -423,6 +423,7 @@ pub fn import_flp_into<S: ProjectSink>(
                 pan: ((n.pan as f32 - 64.0) / 64.0).clamp(-1.0, 1.0),
                 channel,
                 fine_pitch: (n.fine_pitch as f32 - 120.0).clamp(-120.0, 120.0),
+                sample_offset: 0,
                 release: (n.release as f32 / 128.0).clamp(0.0, 1.0),
                 mod_x: (n.mod_x as f32 / 256.0).clamp(0.0, 1.0),
                 mod_y: (n.mod_y as f32 / 256.0).clamp(0.0, 1.0),

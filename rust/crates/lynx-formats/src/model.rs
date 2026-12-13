@@ -322,6 +322,8 @@ pub struct NoteInfo {
     pub fine_pitch: f32,
     /// 0..1.
     pub release: f32,
+    /// Where the sample starts playing, in sample frames (0 = its start).
+    pub sample_offset: i64,
     /// 0..1.
     pub mod_x: f32,
     /// 0..1.

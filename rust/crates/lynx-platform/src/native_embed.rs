@@ -358,26 +358,9 @@ mod windows_embed {
 
     type Hwnd = *mut c_void;
     type Hinstance = *mut c_void;
-    type Hbrush = *mut c_void;
-    type Hicon = *mut c_void;
-    type Hcursor = *mut c_void;
     type Lpcwstr = *const u16;
     type Bool = i32;
     type Dword = u32;
-
-    #[repr(C)]
-    struct WndClassW {
-        style: u32,
-        lpfn_wnd_proc: Option<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
-        cb_cls_extra: i32,
-        cb_wnd_extra: i32,
-        h_instance: Hinstance,
-        h_icon: Hicon,
-        h_cursor: Hcursor,
-        hbr_background: Hbrush,
-        lpsz_menu_name: Lpcwstr,
-        lpsz_class_name: Lpcwstr,
-    }
 
     #[link(name = "user32")]
     unsafe extern "system" {

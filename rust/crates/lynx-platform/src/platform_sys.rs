@@ -6,6 +6,7 @@
 //! platforms it does nothing, exactly as the C++.
 
 use std::path::{Path, PathBuf};
+#[cfg(any(test, not(target_os = "linux")))]
 use std::time::UNIX_EPOCH;
 
 /// When `path` was created (its birth time), in seconds since 1970 UTC; 0 when the file system does not keep
@@ -75,8 +76,49 @@ pub fn allow_main_thread_stack(bytes: usize) -> bool {
 /// crash workaround). On the other platforms there is nothing to do: false, as the C++.
 ///
 /// The Windows branch is OS-only: it needs `GetShortPathNameW` / `CreateProcessW`, which this crate does not bind.
-pub fn relaunch_from_ascii_path(_exit_code: &mut i32) -> bool {
-    false
+pub fn relaunch_from_ascii_path(exit_code: &mut i32) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleFileNameW(module: *mut core::ffi::c_void, name: *mut u16, size: u32) -> u32;
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, size: u32) -> u32;
+        }
+        let ascii = |text: &[u16]| text.iter().take_while(|c| **c != 0).all(|c| *c <= 127);
+        let mut exe = [0u16; 32768];
+        // SAFETY: the buffer is large enough for the module path; the calls only write it.
+        let length = unsafe { GetModuleFileNameW(std::ptr::null_mut(), exe.as_mut_ptr(), exe.len() as u32) } as usize;
+        if length == 0 || length >= exe.len() || ascii(&exe) || std::env::var_os("LYNX_SHORT_PATH_RELAUNCH").is_some() {
+            return false;
+        }
+        // a package's WindowsApps path is ASCII anyway; and a packaged exe started by its path loses the identity
+        if crate::package::running_packaged() {
+            return false;
+        }
+        let mut short = [0u16; 32768];
+        // SAFETY: as above.
+        let short_length = unsafe { GetShortPathNameW(exe.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
+        if short_length == 0 || short_length >= short.len() || !ascii(&short) {
+            return false; // 8.3 names disabled on this volume: nothing to do
+        }
+        let path = std::ffi::OsString::from_wide(&short[..short_length]);
+        let mut child = std::process::Command::new(path);
+        child.args(std::env::args_os().skip(1)).env("LYNX_SHORT_PATH_RELAUNCH", "1");
+        match child.status() {
+            Ok(status) => {
+                *exit_code = status.code().unwrap_or(0);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exit_code;
+        false
+    }
 }
 
 /// The executable's folder (the C++ `currentExecutableFile.getParentDirectory()`).

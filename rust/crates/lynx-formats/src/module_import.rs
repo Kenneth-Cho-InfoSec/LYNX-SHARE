@@ -239,6 +239,10 @@ struct WalkCell {
 pub const PARAM_PITCH_CENTS: u32 = 0x100;
 /// Automation target id of the player's volume curve: the channel's volume, 0..1.
 pub const PARAM_VOLUME: u32 = 0x101;
+/// Automation target id of the player's pan curve: −1..1.
+pub const PARAM_PAN: u32 = 0x102;
+/// Automation target id of the player's retrigger marks: a point marks a tick where the note restarts.
+pub const PARAM_RETRIG: u32 = 0x103;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tracker {
@@ -253,6 +257,8 @@ enum Tracker {
 struct PlayCell {
     key: i16,
     instrument: u8,
+    /// Instrument index (0-based) whose envelopes the note plays, when the format has them.
+    env_index: usize,
     volume: i32,
     vol_raw: u8,
     effect: u8,
@@ -261,7 +267,7 @@ struct PlayCell {
 
 impl Default for PlayCell {
     fn default() -> Self {
-        Self { key: -1, instrument: 0, volume: -1, vol_raw: 0, effect: 0, param: 0 }
+        Self { key: -1, instrument: 0, env_index: 0, volume: -1, vol_raw: 0, effect: 0, param: 0 }
     }
 }
 
@@ -411,6 +417,7 @@ fn xm_play(cell: &XmCell) -> PlayCell {
             n => n as i16 + 11,
         },
         instrument: cell.instrument,
+        env_index: (cell.instrument as usize).saturating_sub(1),
         volume: if (0x10..=0x50).contains(&cell.volume) { (cell.volume - 0x10) as i32 } else { -1 },
         vol_raw: cell.volume,
         effect: cell.effect,
@@ -423,7 +430,7 @@ fn s3m_play(cell: &S3mCell) -> PlayCell {
         key: match cell.note {
             -1 => -1,
             254 => -2,
-            n => 12 + 12 * ((n as i32) >> 4) + ((n as i32) & 0x0f),
+            n => (12 + 12 * ((n as i32) >> 4) + ((n as i32) & 0x0f)) as i16,
         },
         instrument: cell.instrument,
         volume: if cell.volume > 0 { cell.volume as i32 } else { -1 },
@@ -442,6 +449,7 @@ fn it_play(cell: &ItCell) -> PlayCell {
             n => n + 11,
         },
         instrument: cell.instrument,
+        env_index: (cell.instrument as usize).saturating_sub(1),
         volume: if (1..=64).contains(&cell.volume) { cell.volume as i32 } else { -1 },
         vol_raw: cell.volume,
         effect: cell.effect,
@@ -461,6 +469,9 @@ struct Voice {
     tremolo_speed: i32,
     tremolo_depth: i32,
     instrument: usize,
+    env_index: usize,
+    elapsed: i64,
+    key_off: bool,
     active: bool,
     pending: Option<i16>,
     delay: i32,
@@ -480,11 +491,53 @@ impl Voice {
             tremolo_speed: 0,
             tremolo_depth: 0,
             instrument: 0,
+            env_index: 0,
+            elapsed: 0,
+            key_off: false,
             active: false,
             pending: None,
             delay: 0,
         }
     }
+}
+
+/// The value of a tracker envelope at `elapsed` ticks (sustain held until key-off, loop wrapped).
+fn envelope_value(env: &EnvelopeInfo, elapsed: i64, key_off: bool) -> i32 {
+    let points = &env.points;
+    if points.is_empty() {
+        return 64;
+    }
+    let mut e = elapsed.max(0);
+    if !key_off && env.sustain >= 0 && (env.sustain as usize) < points.len() {
+        let sustain = points[env.sustain as usize].0 as i64;
+        if e >= sustain {
+            return points[env.sustain as usize].1;
+        }
+    }
+    let loop_start = env.loop_start.max(0) as usize;
+    let loop_end = env.loop_end.max(0) as usize;
+    if !key_off && loop_end > loop_start && loop_end < points.len() {
+        let from = points[loop_start].0 as i64;
+        let to = points[loop_end].0 as i64;
+        if to > from && e > to {
+            e = from + (e - from) % (to - from);
+        }
+    }
+    if e <= points[0].0 as i64 {
+        return points[0].1;
+    }
+    for w in points.windows(2) {
+        let (t0, v0) = (w[0].0 as i64, w[0].1);
+        let (t1, v1) = (w[1].0 as i64, w[1].1);
+        if e < t1 {
+            if t1 == t0 {
+                return v1;
+            }
+            let f = (e - t0) as f64 / (t1 - t0) as f64;
+            return (v0 as f64 + (v1 - v0) as f64 * f).round() as i32;
+        }
+    }
+    points.last().unwrap().1
 }
 
 /// Applies the tracker effects to each sounding channel and collects its pitch / volume curve.
@@ -493,6 +546,10 @@ struct Player {
     voices: Vec<Voice>,
     pitch: Vec<Vec<(i64, f32)>>,
     volume: Vec<Vec<(i64, f32)>>,
+    pan: Vec<Vec<(i64, f32)>>,
+    retrig: Vec<Vec<(i64, f32)>>,
+    volume_envelopes: Vec<Option<EnvelopeInfo>>,
+    pan_envelopes: Vec<Option<EnvelopeInfo>>,
 }
 
 impl Player {
@@ -503,7 +560,17 @@ impl Player {
             voices: (0..channels).map(|_| Voice::new()).collect(),
             pitch: vec![Vec::new(); channels],
             volume: vec![Vec::new(); channels],
+            pan: vec![Vec::new(); channels],
+            retrig: vec![Vec::new(); channels],
+            volume_envelopes: Vec::new(),
+            pan_envelopes: Vec::new(),
         }
+    }
+
+    /// The instruments' envelopes, by instrument index (XM / IT).
+    fn set_envelopes(&mut self, volume: Vec<Option<EnvelopeInfo>>, pan: Vec<Option<EnvelopeInfo>>) {
+        self.volume_envelopes = volume;
+        self.pan_envelopes = pan;
     }
 
     fn decode(&self, cell: &PlayCell) -> Cmd {
@@ -530,6 +597,7 @@ impl Player {
             let cmd = self.decode(&c);
             if c.instrument > 0 {
                 self.voices[ch].instrument = c.instrument as usize;
+                self.voices[ch].env_index = c.env_index;
             }
             // A note with a tone-portamento effect slides the old note instead of starting a new one.
             if c.key >= 0 && cmd.tone_porta > 0 && self.voices[ch].active {
@@ -541,10 +609,16 @@ impl Player {
                 v.period = v.base;
                 v.target = None;
                 v.active = true;
+                v.elapsed = 0;
+                v.key_off = false;
                 v.delay = cmd.note_delay.unwrap_or(0);
                 v.pending = if v.delay > 0 { Some(c.key) } else { None };
             } else if c.key == -3 {
-                self.voices[ch].active = false;
+                let has_envelope = self.volume_envelopes.get(self.voices[ch].env_index).and_then(|e| e.as_ref()).map(|e| e.enabled).unwrap_or(false);
+                self.voices[ch].key_off = true;
+                if !has_envelope {
+                    self.voices[ch].active = false;
+                }
             } else if c.key == -2 {
                 self.voices[ch].active = false;
             }
@@ -569,10 +643,19 @@ impl Player {
                         v.period = v.base;
                         v.target = None;
                         v.active = true;
+                        v.elapsed = 0;
+                        v.key_off = false;
                     }
                 }
                 if cmd.note_cut == Some(t) {
                     self.voices[ch].active = false;
+                }
+                if let Some(r) = cmd.retrig {
+                    let r = r.max(1);
+                    if t > 0 && t % r == 0 {
+                        push_point(&mut self.retrig[ch], at, 1.0);
+                        self.voices[ch].elapsed = 0;
+                    }
                 }
                 if let Some(vol) = cmd.set_volume {
                     self.voices[ch].volume = vol as f64;
@@ -615,9 +698,31 @@ impl Player {
                 let arp = cmd.arpeggio.map(|(x, y)| [0, x, y][(t as usize) % 3]).unwrap_or(0);
                 let effective = (period / 2f64.powf(arp as f64 / 12.0)) + vibrato;
                 let pitch = 1200.0 * (self.voices[ch].base / effective).log2();
-                let volume = if self.voices[ch].active { (self.voices[ch].volume + tremolo).clamp(0.0, 64.0) } else { 0.0 };
+                let active = self.voices[ch].active;
+                let elapsed = self.voices[ch].elapsed;
+                let key_off = self.voices[ch].key_off;
+                let env_index = self.voices[ch].env_index;
+                let env_value = self
+                    .volume_envelopes
+                    .get(env_index)
+                    .and_then(|e| e.as_ref())
+                    .map(|e| if e.enabled { envelope_value(e, elapsed, key_off) } else { 64 })
+                    .unwrap_or(64);
+                let pan_value = self
+                    .pan_envelopes
+                    .get(env_index)
+                    .and_then(|e| e.as_ref())
+                    .filter(|e| e.enabled)
+                    .map(|e| envelope_value(e, elapsed, key_off));
+                let volume = if active { (self.voices[ch].volume + tremolo).clamp(0.0, 64.0) * env_value as f64 / 64.0 } else { 0.0 };
                 push_point(&mut self.pitch[ch], at, pitch as f32);
                 push_point(&mut self.volume[ch], at, (volume / 64.0) as f32);
+                if let Some(pv) = pan_value {
+                    push_point(&mut self.pan[ch], at, (pv as f32 / 64.0) * 2.0 - 1.0);
+                }
+                if active {
+                    self.voices[ch].elapsed += 1;
+                }
             }
         }
     }
@@ -626,10 +731,18 @@ impl Player {
     fn into_lanes<S: ProjectSink>(self, mut channel_of: impl FnMut(usize) -> usize, sink: &mut S) {
         for ch in 0..self.voices.len() {
             let channel = channel_of(self.voices[ch].instrument);
-            for (param, name, points) in
-                [(PARAM_PITCH_CENTS, "Pitch", &self.pitch[ch]), (PARAM_VOLUME, "Volume", &self.volume[ch])]
-            {
-                if points.len() > 1 && points.windows(2).any(|w| (w[1].1 - w[0].1).abs() > 1e-3) {
+            for (param, name, points) in [
+                (PARAM_PITCH_CENTS, "Pitch", &self.pitch[ch]),
+                (PARAM_VOLUME, "Volume", &self.volume[ch]),
+                (PARAM_PAN, "Pan", &self.pan[ch]),
+                (PARAM_RETRIG, "Retrigger", &self.retrig[ch]),
+            ] {
+                let keep = if param == PARAM_RETRIG {
+                    !points.is_empty()
+                } else {
+                    points.len() > 1 && points.windows(2).any(|w| (w[1].1 - w[0].1).abs() > 1e-3)
+                };
+                if keep {
                     sink.add_automation(AutomationLane {
                         channel,
                         name: name.to_string(),
@@ -1232,6 +1345,7 @@ fn import_xm(bytes: &[u8]) -> Result<ImportedModule, String> {
     let track = project.add_track(TrackInfo { name: if xm.title.is_empty() { "Module".into() } else { xm.title.clone() }, ..Default::default() });
 
     let mut last_instrument: Vec<usize> = vec![0; xm.channels];
+    let mut offset_memory: Vec<u32> = vec![0; xm.channels];
     let mut pattern_notes: Vec<Vec<(usize, usize, NoteInfo)>> = vec![Vec::new(); xm.patterns.len()];
     let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); xm.channels]; xm.patterns.len()];
 
@@ -1260,12 +1374,24 @@ fn import_xm(bytes: &[u8]) -> Result<ImportedModule, String> {
                 if cell.note == 97 || (cell.effect == 0x14) || (cell.effect == 0xE && cell.param >> 4 == 0xC) {
                     pattern_cuts[pat][ch].push(row);
                 }
+                if cell.effect == 0x09 && cell.param != 0 {
+                    offset_memory[ch] = cell.param as u32;
+                }
                 if (1..=96).contains(&cell.note) {
                     if let Some(channel) = channel {
                         pattern_notes[pat].push((
                             row,
                             ch,
-                            NoteInfo { start: row as i64 * ticks_per_row, length: ticks_per_row, key: cell.note as i32 + 11, velocity, pan, channel, ..Default::default() },
+                            NoteInfo {
+                                start: row as i64 * ticks_per_row,
+                                length: ticks_per_row,
+                                key: cell.note as i32 + 11,
+                                velocity,
+                                pan,
+                                sample_offset: offset_memory[ch] as i64 * 256,
+                                channel,
+                                ..Default::default()
+                            },
                         ));
                         summary.notes += 1;
                     }
@@ -1313,7 +1439,16 @@ fn import_xm(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: xm.title.clone(), bpm: xm.bpm as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&xm.orders, xm.pattern_count, xm.channels, rows, ticks_per_row, xm.tempo.max(1), xm.bpm.max(1), WalkStyle::Mod, |_, _, _, _| {}, |pat, row, ch| {
+    let mut player = Player::new(Tracker::Xm, xm.channels);
+    player.set_envelopes(
+        xm.instruments.iter().map(|i| i.volume_envelope.clone()).collect(),
+        xm.instruments.iter().map(|i| i.panning_envelope.clone()).collect(),
+    );
+    let walk = walk_orders(&xm.orders, xm.pattern_count, xm.channels, rows, ticks_per_row, xm.tempo.max(1), xm.bpm.max(1), WalkStyle::Mod, |pat, row, tick, speed| {
+        player.row(tick, speed, &mut |ch| {
+            xm.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).map(xm_play).unwrap_or_default()
+        });
+    }, |pat, row, ch| {
         let cell = xm.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -1346,6 +1481,7 @@ fn import_xm(bytes: &[u8]) -> Result<ImportedModule, String> {
         });
         summary.clips += 1;
     }
+    player.into_lanes(|inst| channel_of_instrument.get(inst.saturating_sub(1)).copied().unwrap_or(0), &mut project);
 
     Ok(ImportedModule { project, summary })
 }
@@ -1674,6 +1810,7 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
     let mut last_instrument = vec![0usize; m.channels];
     let mut channel_pan: Vec<i32> = m.channel_pan.iter().copied().take(m.channels).collect();
     channel_pan.resize(m.channels, 128);
+    let mut offset_memory: Vec<u32> = vec![0; m.channels];
     let mut pattern_notes: Vec<Vec<(usize, usize, NoteInfo)>> = vec![Vec::new(); m.pattern_count];
     let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); m.channels]; m.pattern_count];
 
@@ -1683,6 +1820,10 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
                 let cell = m.patterns[pat][row][ch];
                 if cell.instrument > 0 && (cell.instrument as usize) <= m.samples.len() {
                     last_instrument[ch] = cell.instrument as usize;
+                }
+                // Oxx: the sample start, in 256-frame units (memory when the parameter is 0).
+                if cell.effect == 0x0F && cell.param != 0 {
+                    offset_memory[ch] = cell.param as u32;
                 }
                 let key = match cell.note {
                     -1 | 254 => None,
@@ -1702,6 +1843,7 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
                                 key: key.clamp(0, 127),
                                 velocity: velocity.clamp(0.0, 1.0),
                                 pan: ((channel_pan[ch] - 128) as f32 / 128.0).clamp(-1.0, 1.0),
+                                sample_offset: offset_memory[ch] as i64 * 256,
                                 channel,
                                 ..Default::default()
                             },
@@ -1743,7 +1885,12 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: m.title.clone(), bpm: m.tempo as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::S3m, |_, _, _, _| {}, |pat, row, ch| {
+    let mut player = Player::new(Tracker::S3m, m.channels);
+    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::S3m, |pat, row, tick, speed| {
+        player.row(tick, speed, &mut |ch| {
+            m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).map(s3m_play).unwrap_or_default()
+        });
+    }, |pat, row, ch| {
         let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -1776,6 +1923,7 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
         });
         summary.clips += 1;
     }
+    player.into_lanes(|inst| channel_of_sample.get(inst.saturating_sub(1)).copied().unwrap_or(0), &mut project);
 
     Ok(ImportedModule { project, summary })
 }
@@ -1817,7 +1965,22 @@ struct ItFile {
     samples: Vec<ItSample>,
     /// instrument → (note, sample number 1-based) of its keyboard table
     keymaps: Vec<Vec<(u8, u8)>>,
+    volume_envelopes: Vec<Option<EnvelopeInfo>>,
+    panning_envelopes: Vec<Option<EnvelopeInfo>>,
     instrument_mode: bool,
+}
+
+/// An IT envelope (82 bytes: flags, point count, loop / sustain, then 25 (value, tick) nodes).
+fn it_envelope(bytes: &[u8], at: usize) -> Option<EnvelopeInfo> {
+    if at + 82 > bytes.len() {
+        return None;
+    }
+    let h = &bytes[at..at + 82];
+    let num = (h[1] as usize).min(25);
+    let points = (0..num)
+        .map(|k| (u16::from_le_bytes([h[7 + k * 3], h[8 + k * 3]]) as i32, h[6 + k * 3] as i8 as i32))
+        .collect();
+    Some(EnvelopeInfo { points, sustain: h[4] as i32, loop_start: h[2] as i32, loop_end: h[3] as i32, enabled: h[0] & 1 != 0 })
 }
 
 /// The bit reader of IT's sample decompressor (itsex.c).
@@ -2199,8 +2362,11 @@ fn parse_it(bytes: &[u8]) -> Result<ItFile, String> {
     }
 
     let mut keymaps = Vec::with_capacity(insnum);
+    let mut volume_envelopes = Vec::with_capacity(insnum);
+    let mut panning_envelopes = Vec::with_capacity(insnum);
     for off in ins_offsets {
         let mut map = Vec::new();
+        let (mut vol_env, mut pan_env) = (None, None);
         if off != 0 && off + 0x132 <= bytes.len() && &bytes[off..off + 4] == b"IMPI" {
             for k in 0..120 {
                 let note = bytes[off + 0x40 + k * 2];
@@ -2209,8 +2375,14 @@ fn parse_it(bytes: &[u8]) -> Result<ItFile, String> {
                     map.push((note, sample));
                 }
             }
+            if cmwt >= 0x200 {
+                vol_env = it_envelope(bytes, off + 0x130);
+                pan_env = it_envelope(bytes, off + 0x130 + 82);
+            }
         }
         keymaps.push(map);
+        volume_envelopes.push(vol_env);
+        panning_envelopes.push(pan_env);
     }
 
     let mut patterns = Vec::with_capacity(patnum);
@@ -2313,6 +2485,8 @@ fn parse_it(bytes: &[u8]) -> Result<ItFile, String> {
         patterns,
         samples,
         keymaps,
+        volume_envelopes,
+        panning_envelopes,
         instrument_mode,
     })
 }
@@ -2408,6 +2582,7 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     let track = project.add_track(TrackInfo { name: if m.title.is_empty() { "Module".into() } else { m.title.clone() }, ..Default::default() });
 
     let mut last_instrument = vec![0usize; channels];
+    let mut offset_memory = vec![0u32; channels];
     let mut pattern_notes: Vec<Vec<(usize, usize, NoteInfo)>> = vec![Vec::new(); m.pattern_count];
     let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); channels]; m.pattern_count];
 
@@ -2417,6 +2592,10 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
                 let cell = m.patterns[pat][row][ch];
                 if cell.instrument > 0 {
                     last_instrument[ch] = cell.instrument as usize;
+                }
+                // Oxx: the sample start, in 256-frame units (memory when the parameter is 0).
+                if cell.effect == 0x0F && cell.param != 0 {
+                    offset_memory[ch] = cell.param as u32;
                 }
                 let note = cell.note;
                 if note == 254 || note == 255 {
@@ -2450,6 +2629,7 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
                                 key: (note + 11).clamp(0, 127) as i32,
                                 velocity: velocity.clamp(0.0, 1.0),
                                 pan: pan.clamp(-1.0, 1.0),
+                                sample_offset: offset_memory[ch] as i64 * 256,
                                 channel,
                                 ..Default::default()
                             },
@@ -2478,7 +2658,26 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: m.title.clone(), bpm: m.tempo as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |_, _, _, _| {}, |pat, row, ch| {
+    // The player's lane goes to the sample's channel: in instrument mode an instrument's key map picks the sample.
+    let sample_of = |cell: &ItCell| -> u8 {
+        if ! m.instrument_mode {
+            return cell.instrument;
+        }
+        let note = (cell.note - 1).max(0) as u8;
+        m.keymaps
+            .get((cell.instrument as usize).saturating_sub(1))
+            .and_then(|map| map.iter().find(|(n, _)| *n == note).or_else(|| map.first()))
+            .map(|(_, s)| *s)
+            .unwrap_or(0)
+    };
+    let mut player = Player::new(Tracker::It, channels);
+    player.set_envelopes(m.volume_envelopes.clone(), m.panning_envelopes.clone());
+    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |pat, row, tick, speed| {
+        player.row(tick, speed, &mut |ch| {
+            let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
+            PlayCell { instrument: sample_of(&cell), ..it_play(&cell) }
+        });
+    }, |pat, row, ch| {
         let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -2511,6 +2710,7 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
         });
         summary.clips += 1;
     }
+    player.into_lanes(|inst| channel_of_sample.get(inst.saturating_sub(1)).copied().unwrap_or(0), &mut project);
 
     Ok(ImportedModule { project, summary })
 }
@@ -2582,6 +2782,7 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
     let mut last_sample: Vec<usize> = vec![0; m.channels];
     let mut channel_pan: Vec<i32> = vec![64; m.channels]; // 0..128
     let mut channel_volume: Vec<i32> = vec![64; m.channels];
+    let mut offset_memory: Vec<u32> = vec![0; m.channels];
     let mut pattern_notes: Vec<Vec<(usize, usize, NoteInfo)>> = vec![Vec::new(); m.pattern_count]; // (row, channel, note)
     let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); m.channels]; m.pattern_count]; // [pattern][channel] rows
 
@@ -2603,6 +2804,10 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
                 if sample > 0 && (sample as usize) <= m.samples.len() {
                     last_sample[ch] = sample as usize;
                 }
+                // 9xx: the sample start, in 256-frame units (memory when the parameter is 0).
+                if effect == 0x9 && param != 0 {
+                    offset_memory[ch] = param as u32;
+                }
                 if let Some(key) = key_of_period(period) {
                     let sample_index = last_sample[ch];
                     if sample_index == 0 {
@@ -2615,6 +2820,7 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
                         key,
                         velocity: (channel_volume[ch] as f32 / 64.0).clamp(0.0, 1.0),
                         pan: (channel_pan[ch] as f32 - 64.0) / 64.0,
+                        sample_offset: offset_memory[ch] as i64 * 256,
                         channel,
                         ..Default::default()
                     };
@@ -2665,7 +2871,17 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
 
     // --- the order walk: jumps, breaks, pattern loops and delays, speed and tempo ---
     project.info = SongInfo { title: m.title.clone(), bpm: 125.0, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, 6, 125, WalkStyle::Mod, |_, _, _, _| {}, |pat, row, ch| {
+    let mut player = Player::new(Tracker::Mod, m.channels);
+    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, 6, 125, WalkStyle::Mod, |pat, row, tick, speed| {
+        player.row(tick, speed, &mut |ch| {
+            let o = m.data_start + (pat * ROWS_PER_PATTERN * m.channels + row * m.channels + ch) * 4;
+            if o + 4 > bytes.len() {
+                return PlayCell::default();
+            }
+            let (b0, b1, b2, b3) = (bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+            mod_play((((b0 & 0x0F) as u16) << 8) | b1 as u16, (b0 & 0xF0) | (b2 >> 4), b2 & 0x0F, b3)
+        });
+    }, |pat, row, ch| {
         let o = m.data_start + (pat * ROWS_PER_PATTERN * m.channels + row * m.channels + ch) * 4;
         if o + 4 > bytes.len() {
             return WalkCell::default();
@@ -2704,8 +2920,8 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
         summary.clips += 1;
     }
 
-    // the volume automation is what the C++ importer derives from libxmp's per-frame volumes; without the
-    // player there is nothing to sample, so no lane is invented.
+    // The player's pitch / volume curves, as automation on the channels the notes play.
+    player.into_lanes(|inst| channel_of_sample.get(inst.saturating_sub(1)).copied().unwrap_or(0), &mut project);
 
     Ok(ImportedModule { project, summary })
 }
@@ -2855,11 +3071,14 @@ mod tests {
         h[4..8].copy_from_slice(b"Inst");
         h[27..29].copy_from_slice(&1u16.to_le_bytes()); // one sample
         h[29..33].copy_from_slice(&40u32.to_le_bytes()); // sample header size
-        h[225] = 1; // one volume envelope point
+        h[225] = 2; // two volume envelope points
         h[226] = 1; // one panning envelope point
+        h[227] = 1; // sustain at the second point
         h[233] = 1; // volume envelope on
         h[129..131].copy_from_slice(&0u16.to_le_bytes());
         h[131..133].copy_from_slice(&64u16.to_le_bytes());
+        h[133..135].copy_from_slice(&20u16.to_le_bytes());
+        h[135..137].copy_from_slice(&0u16.to_le_bytes());
         h[177..179].copy_from_slice(&0u16.to_le_bytes());
         h[179..181].copy_from_slice(&32u16.to_le_bytes());
         b.extend_from_slice(&h);
@@ -2893,7 +3112,7 @@ mod tests {
         assert_eq!(p.instruments[0].zones[0].high_key, 95);
         let env = p.instruments[0].volume_envelope.as_ref().unwrap();
         assert!(env.enabled);
-        assert_eq!(env.points, vec![(0, 64)]);
+        assert_eq!(env.points, vec![(0, 64), (20, 0)]);
         let pan = p.instruments[0].panning_envelope.as_ref().unwrap();
         assert!(!pan.enabled);
         assert_eq!(pan.points, vec![(0, 32)]);
@@ -2936,11 +3155,12 @@ mod tests {
         b[i + 32..i + 34].copy_from_slice(&8363u16.to_le_bytes());
         b[i + 48..i + 51].copy_from_slice(b"Kck");
         b[i + 76..i + 80].copy_from_slice(b"SCRS");
-        let mut pat = vec![0x20u8, 0x40, 1]; // row 0: C-4 on sample 1
-        pat.push(0);
-        pat.extend_from_slice(&[0x80, 0x01, 3]); // row 1: A03
-        pat.extend_from_slice(&[0x80, 0x14, 0x96]); // row 2: T96 = 150 BPM
-        for _ in 3..64 {
+        let mut pat = vec![0x20u8, 0x40, 1, 0]; // row 0: C-4 on sample 1
+        pat.extend_from_slice(&[0x80, 0x01, 3, 0]); // row 1: A03
+        pat.extend_from_slice(&[0x80, 0x14, 0x96, 0]); // row 2: T96 = 150 BPM
+        pat.extend_from_slice(&[0x80, 0x0A, 0x37, 0]); // row 3: J37 arpeggio 3 / 7
+        pat.extend_from_slice(&[0x80, 0x04, 0x02, 0]); // row 4: D02 volume slide down
+        for _ in 5..64 {
             pat.push(0);
         }
         b[0x200..0x202].copy_from_slice(&((pat.len() + 2) as u16).to_le_bytes());
@@ -2965,6 +3185,11 @@ mod tests {
         assert_eq!(p.patterns[0].notes[0].key, 60);
         assert!(p.markers.iter().any(|m| matches!(m.action, MarkerAction::Tempo(150_000))));
         assert!(!p.clips.is_empty());
+        // the S3M effects are applied by the player: arpeggio lifts the pitch, the volume slide lowers it
+        let pitch = p.automations.iter().find(|a| a.name == "Pitch").expect("pitch lane");
+        assert!(pitch.points.iter().any(|&(_, v)| v > 250.0));
+        let volume = p.automations.iter().find(|a| a.name == "Volume").expect("volume lane");
+        assert!(volume.points.last().unwrap().1 < volume.points[0].1);
     }
 
     // A one-pattern IT: one sample (sample mode), a note on it and a speed change.
@@ -2995,8 +3220,9 @@ mod tests {
         b[s + 72..s + 76].copy_from_slice(&0x300u32.to_le_bytes()); // sample data
         let mut pat = vec![0x81u8, 0x03, 60, 1]; // channel 0: note + instrument
         pat.push(0);
-        pat.extend_from_slice(&[0x81, 0x08, 0x01, 3]); // row 1: speed 3
-        for _ in 2..64 {
+        pat.extend_from_slice(&[0x81, 0x08, 0x01, 3, 0]); // row 1: speed 3
+        pat.extend_from_slice(&[0x81, 0x08, 0x0A, 0x37, 0]); // row 2: J37 arpeggio 3 / 7
+        for _ in 3..64 {
             pat.push(0);
         }
         b[0x180..0x182].copy_from_slice(&(pat.len() as u16).to_le_bytes());
@@ -3019,6 +3245,9 @@ mod tests {
         assert_eq!(p.patterns[0].notes[0].key, 72);
         assert_eq!(p.patterns[0].notes[0].channel, 0);
         assert!(!p.clips.is_empty());
+        // the IT arpeggio is applied by the player as a pitch curve
+        let pitch = p.automations.iter().find(|a| a.name == "Pitch").expect("pitch lane");
+        assert!(pitch.points.iter().any(|&(_, v)| v > 250.0));
     }
 
     /// Packs values as a LSB-first bit stream: the IT decompressor's own layout.
@@ -3064,5 +3293,70 @@ mod tests {
         for n in (0..it.len()).step_by(37) {
             let _ = import_module(&it[..n]);
         }
+    }
+
+    // A MOD that plays one note and then arpeggio, a volume slide, vibrato and a porta up on it.
+    fn build_mod_effects() -> Vec<u8> {
+        let mut b = vec![0u8; 1084];
+        b[0..2].copy_from_slice(b"Fx");
+        let sh = 20;
+        b[sh..sh + 4].copy_from_slice(b"Wave");
+        b[sh + 22..sh + 24].copy_from_slice(&2u16.to_be_bytes());
+        b[sh + 25] = 64;
+        b[950] = 1;
+        b[952] = 0;
+        b[1080..1084].copy_from_slice(b"M.K.");
+        let cell = |sample: u8, period: u16, effect: u8, param: u8| -> [u8; 4] {
+            [((sample & 0xF0) | ((period >> 8) as u8 & 0x0F)), (period & 0xFF) as u8, ((sample & 0x0F) << 4) | (effect & 0x0F), param]
+        };
+        let mut pattern = vec![0u8; 64 * 4 * 4];
+        let mut put = |row: usize, c: [u8; 4]| pattern[row * 16..row * 16 + 4].copy_from_slice(&c);
+        put(0, cell(1, 428, 0x0, 0x37)); // C-3, arpeggio 3 / 7
+        put(1, cell(0, 0, 0xA, 0x02)); // volume slide down 2
+        put(2, cell(0, 0, 0x4, 0x84)); // vibrato speed 8, depth 4
+        put(3, cell(0, 0, 0x1, 0x08)); // porta up 8
+        put(4, cell(0, 0, 0x9, 0x02)); // sample offset 2 (512 frames, remembered)
+        put(5, cell(1, 428, 0x0, 0x00)); // the note takes the remembered offset
+        put(6, cell(0, 0, 0xE, 0x93)); // retrigger every 3 ticks
+        b.extend_from_slice(&pattern);
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        b
+    }
+
+    #[test]
+    fn tick_effects_become_automation_curves() {
+        let out = import_module(&build_mod_effects()).unwrap();
+        let p = &out.project;
+        let pitch = p.automations.iter().find(|a| a.name == "Pitch").expect("pitch lane");
+        let volume = p.automations.iter().find(|a| a.name == "Volume").expect("volume lane");
+        assert!(matches!(pitch.target, AutomationTarget::ChannelParam { param: PARAM_PITCH_CENTS, .. }));
+        assert!(matches!(volume.target, AutomationTarget::ChannelParam { param: PARAM_VOLUME, .. }));
+        // arpeggio lifts by 3 and 7 semitones; vibrato swings below the note
+        assert!(pitch.points.iter().any(|&(_, v)| v > 250.0));
+        assert!(pitch.points.iter().any(|&(_, v)| v < -0.5));
+        // the volume slide falls over row 1 (ticks 240..480)
+        let row1: Vec<_> = volume.points.iter().filter(|p| (240..480).contains(&p.0)).collect();
+        assert!(row1.last().unwrap().1 < row1.first().unwrap().1);
+        // and the porta up (row 3, ticks 720..960) lifted the pitch over its row
+        let row3: Vec<_> = pitch.points.iter().filter(|p| (720..960).contains(&p.0)).collect();
+        assert!(row3.last().unwrap().1 > row3.first().unwrap().1);
+        // 9xx is remembered: the first note has no offset, the later one starts at 2 * 256 frames
+        assert_eq!(p.patterns[0].notes[0].sample_offset, 0);
+        assert!(p.patterns[0].notes.iter().any(|n| n.sample_offset == 512));
+        // E93 retriggers: the marks are their own lane
+        let retrig = p.automations.iter().find(|a| a.name == "Retrigger").expect("retrig lane");
+        assert!(matches!(retrig.target, AutomationTarget::ChannelParam { param: PARAM_RETRIG, .. }));
+        assert!(!retrig.points.is_empty());
+    }
+
+    #[test]
+    fn the_volume_envelope_shapes_the_volume_curve() {
+        let out = import_module(&build_xm()).unwrap();
+        let p = &out.project;
+        let volume = p.automations.iter().find(|a| a.name == "Volume").expect("volume lane");
+        // the envelope's second point is silent: the curve reaches 0
+        assert!(volume.points.iter().any(|&(_, v)| v < 1e-3));
+        // and it falls from the note's start
+        assert!(volume.points.last().unwrap().1 < volume.points[0].1);
     }
 }

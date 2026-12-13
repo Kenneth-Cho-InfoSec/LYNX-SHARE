@@ -1,8 +1,13 @@
-//! Port of the pure parts of `src/platform/OsClipboardFiles.cpp`: the CF_HDROP list of copied files and which clipboard
-//! a Ctrl+V takes. Reading the system clipboard (X11, NSPasteboard, OpenClipboard) is OS/JUCE code; the text forms are in
-//! [`crate::os_paste`].
+//! Port of `src/platform/OsClipboardFiles.cpp`: the CF_HDROP list of copied files, the system clipboard readers and
+//! which clipboard a Ctrl+V takes.
+//!
+//! The native clipboard APIs are JUCE's in the C++ (X11 selection, NSPasteboard, OpenClipboard). Here the Linux reader
+//! asks the usual command-line clipboard tools (`wl-paste`, `xclip`, `xsel`), the macOS reader `pbpaste` and the Windows
+//! reader PowerShell's `Get-Clipboard`; a host with no such tool reads nothing, as the C++ does when the clipboard is
+//! empty. The text forms are in [`crate::os_paste`].
 
 use crate::os_paste::{self, Source};
+use std::sync::{Mutex, OnceLock};
 
 /// DROPFILES: `pFiles` (u32), a POINT (two i32), `fNC` (i32) and `fWide` (i32) = 20 bytes.
 pub const DROPFILES_SIZE: usize = 20;
@@ -57,6 +62,147 @@ pub fn existing_only(files: &[String], exists: impl Fn(&str) -> bool) -> Vec<Str
         }
     }
     out
+}
+
+/// The system clipboard tools this platform is read with (program, arguments).
+pub fn clipboard_commands() -> &'static [(&'static str, &'static [&'static str])] {
+    #[cfg(windows)]
+    {
+        &[("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[("pbpaste", &[])]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        // Wayland first (a Wayland session), then X11; each also before the next in the same session
+        &[
+            ("wl-paste", &["--no-newline", "--type", "text/uri-list"]),
+            ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"]),
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-t", "text/uri-list", "-o"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    }
+}
+
+/// Runs one clipboard command; None when it is missing or fails.
+pub fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first of `outputs` that is a file list of existing files (a command's text, in order).
+pub fn read_system_files_from(outputs: impl IntoIterator<Item = String>, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    for text in outputs {
+        let paths = os_paste::paths_of_text(&text);
+        if paths.is_empty() {
+            continue;
+        }
+        let found = existing_only(&paths, &exists);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// The files on the system clipboard, read with the platform's clipboard tools (none when no tool is installed).
+pub fn read_system_files() -> Vec<String> {
+    read_system_files_from(
+        clipboard_commands().iter().filter_map(|(program, args)| command_output(program, args)),
+        |p| std::path::Path::new(p).exists(),
+    )
+}
+
+/// The clipboard's plain text, from the first tool that answers.
+pub fn clipboard_text() -> String {
+    clipboard_commands().iter().find_map(|(program, args)| command_output(program, args)).unwrap_or_default()
+}
+
+/// A value that changes with the clipboard: a hash of its files and text (the sequence number / change count of the
+/// native APIs in the C++).
+pub fn token_for(files: &[String], text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    files.hash(&mut h);
+    text.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+struct State {
+    allow_in_test_run: bool,
+    provider: Option<Box<dyn Fn() -> Vec<String> + Send>>,
+    token: Option<Box<dyn Fn() -> String + Send>>,
+    own: OwnCopy,
+}
+
+fn state() -> &'static Mutex<State> {
+    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(State { allow_in_test_run: false, provider: None, token: None, own: OwnCopy::default() }))
+}
+
+/// In a test run the clipboard belongs to the person at the computer: read the real one anyway.
+pub fn allow_in_test_run(allow: bool) {
+    state().lock().unwrap().allow_in_test_run = allow;
+}
+
+/// Checks: replace the system reader (and optionally its change token).
+pub fn set_provider_for_checks(provider: Option<Box<dyn Fn() -> Vec<String> + Send>>, token: Option<Box<dyn Fn() -> String + Send>>) {
+    let mut s = state().lock().unwrap();
+    s.provider = provider;
+    s.token = token;
+}
+
+fn may_read(allow_in_test_run: bool) -> bool {
+    !crate::paths::test_mode()
+        || std::env::var("LYNX_SYSTEM_CLIPBOARD").ok().as_deref() == Some("1")
+        || allow_in_test_run
+}
+
+/// The files on the system clipboard (the provider in a check), existing ones only.
+pub fn files() -> Vec<String> {
+    let s = state().lock().unwrap();
+    if let Some(provider) = &s.provider {
+        return existing_only(&provider(), |p| std::path::Path::new(p).exists());
+    }
+    if !may_read(s.allow_in_test_run) {
+        return Vec::new();
+    }
+    drop(s);
+    existing_only(&read_system_files(), |p| std::path::Path::new(p).exists())
+}
+
+/// A value that changes whenever the system clipboard changes.
+pub fn change_token() -> String {
+    let s = state().lock().unwrap();
+    if let Some(token) = &s.token {
+        return token();
+    }
+    if let Some(provider) = &s.provider {
+        return provider().join("\n");
+    }
+    drop(s);
+    token_for(&read_system_files(), &clipboard_text())
+}
+
+/// After LYNX's own copy: a later paste takes the system's files only if the clipboard changed since.
+pub fn note_own_copy() {
+    let token = change_token();
+    state().lock().unwrap().own.note(token);
+}
+
+/// The files a Ctrl+V takes now, reading the clipboard (see [`files_to_paste`]).
+pub fn files_to_paste_now(lynx_has_content: bool, accepts: impl Fn(&str) -> bool) -> Vec<String> {
+    let found = files();
+    let token = change_token();
+    let changed = state().lock().unwrap().own.changed_since(&token);
+    files_to_paste(lynx_has_content, changed, &found, accepts)
 }
 
 /// LYNX's own copy, remembered so that a later paste takes the system's files only if the clipboard changed since.
@@ -163,5 +309,39 @@ mod tests {
         assert_eq!(files_to_paste(true, true, &files, accepts), vec!["/tmp/a.wav"]);
         // nothing the view can place
         assert!(files_to_paste(false, true, &files, |_| false).is_empty());
+    }
+
+    #[test]
+    fn command_text_lists_are_read_in_order() {
+        let folder = std::env::temp_dir().join(format!("lynx-clipboard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let a = folder.join("a.wav");
+        let b = folder.join("b c.wav");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let uri = |p: &std::path::Path| format!("file://{}\n", p.display().to_string().replace(' ', "%20"));
+        let outputs = vec!["hello\n".to_owned(), format!("{}{}", uri(&a), uri(&b)), uri(&a)];
+        let found = read_system_files_from(outputs, |p| std::path::Path::new(p).exists());
+        assert_eq!(found, vec![a.to_string_lossy(), b.to_string_lossy()]);
+        // a list naming a missing file gives nothing from that output
+        assert!(read_system_files_from(vec![uri(&folder.join("no.wav"))], |p| std::path::Path::new(p).exists()).is_empty());
+        assert!(command_output("lynx-no-such-clipboard-tool-142", &[]).is_none());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn change_tokens_differ_and_the_provider_is_used() {
+        assert_eq!(token_for(&[], ""), token_for(&[], ""));
+        assert_ne!(token_for(&["/a".into()], ""), token_for(&[], ""));
+        assert_ne!(token_for(&[], "a"), token_for(&[], "b"));
+        let lock = state().lock().unwrap();
+        drop(lock);
+        set_provider_for_checks(Some(Box::new(|| vec!["/tmp/x".to_owned()])), Some(Box::new(|| "tok".to_owned())));
+        assert_eq!(change_token(), "tok");
+        note_own_copy();
+        assert!(!state().lock().unwrap().own.changed_since("tok"));
+        assert!(state().lock().unwrap().own.changed_since("other"));
+        set_provider_for_checks(None, None);
     }
 }

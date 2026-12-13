@@ -17,6 +17,7 @@ use super::project::*;
 use super::samplerparam;
 use super::synthparams as synthparam;
 use super::tempomap;
+use super::voltage;
 use super::values::*;
 use super::video::{videotrack, VideoSettings, VideoTrack};
 use crate::midigen;
@@ -1238,6 +1239,12 @@ impl Song {
                         return v;
                     }
                 }
+                // a Voltage Controller's offsets / scales
+                if c.instrument == InstrumentKind::Voltage && t.param >= 0 && t.param < voltage::PARAM_COUNT {
+                    if let Some(vs) = voltage::parse(c.plugin_state.vec()) {
+                        return voltage::param_value(&vs, t.param);
+                    }
+                }
                 // the Sampler's knobs
                 if c.instrument == InstrumentKind::Sampler && t.param >= 0 && t.param < samplerparam::COUNT {
                     return samplerparam::get(&c.sampler, t.param);
@@ -1417,6 +1424,18 @@ impl Song {
                 if valid_channel && self.channels[t.index as usize].instrument == InstrumentKind::Dashboard {
                     if let Some(value) = surface_output_value_mut(&mut self.channels.edit()[t.index as usize].patcher.surface, t.param) {
                         *value = v;
+                        return true;
+                    }
+                }
+                if valid_channel
+                    && self.channels[t.index as usize].instrument == InstrumentKind::Voltage
+                    && t.param >= 0
+                    && t.param < voltage::PARAM_COUNT
+                {
+                    let ch = &mut self.channels.edit()[t.index as usize];
+                    if let Some(mut vs) = voltage::parse(ch.plugin_state.vec()) {
+                        voltage::set_param_value(&mut vs, t.param, v);
+                        ch.plugin_state = CowVector::from_vec(voltage::write(&vs));
                         return true;
                     }
                 }

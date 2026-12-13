@@ -25,7 +25,11 @@
     (old and new) with keymaps and envelopes, IT pattern masks with their last-value reuse, IT214/IT215
     compressed samples (the `itsex` bit-stream decoder, 8- and 16-bit, mono and stereo), notes with their life
     (next note / note cut / key off), the shared order walk (position jumps, breaks, pattern loops and delays,
-    speed/tempo, each format's own effect numbering), pattern clips and the summary.
+    speed/tempo, each format's own effect numbering), a tick player that applies arpeggio, vibrato, tremolo,
+    volume slides, portamento up/down/tone-porta, note delay/cut, key-off, retrigger and the XM/IT instrument
+    envelopes to the sounding channels and writes its pitch / volume / pan / retrigger curves as automation
+    lanes (`PARAM_PITCH_CENTS` / `PARAM_VOLUME` / `PARAM_PAN` / `PARAM_RETRIG`), sample offsets on the notes
+    (`NoteInfo::sample_offset`), pattern clips and the summary.
   - `BandImport`: the track mapping (instrument / drum kit / user Sampler / audio), regions → patterns or audio
     clips, notes with drum-key routing, fader/pan/mute, markers, signature changes and the Sections lane, the
     missing-file report, and the package reader (`import_band_package`).
@@ -45,13 +49,15 @@
     named kinds, arrangement clips as patterns, audio clips and automation lanes, markers; and the export
     (project.xml + metadata.xml in a ZIP) with a parse→import round trip.
 - **boundaries**: the C++ importers drive engine objects that are not in this crate. For `ModuleImport` the C++
-  drives libxmp-lite's *player*, so tick effects (arpeggio, vibrato, pitch/volume slides, retrigger, envelopes,
-  ...) are parsed and counted in the summary exactly as the C++ report classifies them, not applied. S3M / IT
-  are decoded here too (their loaders and sample decompressor are ported); the player's tick effects are still
-  only counted, never applied. For `BandImport` the built-in synth is a named
+  drives libxmp-lite's *player* and samples its per-frame pitch and volume. This crate ports the effect laws that
+  move a sounding note (arpeggio, vibrato, tremolo, volume slides, porta up/down/tone-porta, note delay/cut,
+  key-off), retrigger (as a mark lane) and the XM/IT instrument envelopes, and writes them as pitch / volume /
+  pan / retrigger automation plus the note's sample offset; the tracker-specific quirks are still counted in the
+  summary as the C++ report classifies them. S3M / IT are decoded here too (their loaders and sample decompressor
+  are ported). For `BandImport` the built-in synth is a named
   preset (`InstrumentInfo::preset`) rather than engine parameter data, and the instrument/effect plugins are
   reported as not converted, as the C++ report does.
-- **tested**: `cargo test -p lynx-formats` → 68 passing unit tests:
+- **tested**: `cargo test -p lynx-formats` → 70 passing unit tests:
   - gzip CRC/round trip and a corrupted-byte rejection; XML DOM (entities, CDATA, BOM, UTF-8 values, errors);
     ZIP write→read round trip, the deflated foreign-writer fixture, CRC detection and truncation.
   - FLP: write→parse round trip, trial-save scrambling byte-for-byte against an independent implementation,
@@ -63,8 +69,11 @@
   - ModuleImport: a built MOD (sample data, instrument zone, channel, note with its cut-derived length, clip,
     tempo), order jump/break making two clips and detecting the loop, a built XM (delta-decoded sample,
     keymap range, envelope, note velocity, clip), built S3M and IT modules (packed patterns, sample data, note,
-    tempo change, clip), the IT bit-stream decompressor on a delta-coded block (and its truncation error), and
-    every prefix of the S3M / IT bytes cut without a panic.
+    tempo change, clip), the IT bit-stream decompressor on a delta-coded block (and its truncation error), the
+    tick player's applied effects (a MOD with arpeggio / volume slide / vibrato / porta up becoming pitch and
+    volume curves, its 9xx offset memory and E9x retrigger lane, an XM whose instrument volume envelope shapes the
+    volume curve, an S3M with arpeggio + volume slide, an IT with arpeggio), and every prefix of the S3M / IT
+    bytes cut without a panic.
   - BandImport: preset/drum classification, the fader curve inverse, a full track/region/marker import, and the
     package error path.
   - FlpImport: metadata, channels/samples/instruments (with FL's parameters), PPQ-rescaled patterns and notes,
@@ -87,12 +96,12 @@
     automation points, marker), and an export→parse→import round trip.
 - **remaining**: the deeper device-specific DSP conversions of the ALS / LMMS / DAWproject device families
   (every device is kept as its named kind with all its saved parameters; mappings the boundary can express are
-  done, the rest is reported). The tracker players' tick effects are still counted, not applied, as the C++
-  importer's report classifies them.
+  done, the rest is reported). In the tracker player, the tracker-specific quirks are still counted rather than
+  applied.
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 160 tests, all green.
+`cargo test -p lynx-core`: 172 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
@@ -104,22 +113,24 @@ methods), `project.rs` (incl. PlayMode), `links.rs` (incl. Modulator), `channel.
 EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `playlist.rs`, `video.rs`
 (VideoTrack / VideoSettings, their helpers and `ticksForSeconds`), `tempomap.rs`, `fade_defaults.rs`,
 `patternblocks.rs` (the model / Playlist tools), `sections.rs`, `session_ids.rs`, `songstats.rs`,
-`songwrap.rs`, `synthparams.rs`, `samplerparam.rs`, and `song.rs`: the complete `Song` struct with
+`songwrap.rs`, `synthparams.rs`, `samplerparam.rs`, `songbytes.rs`, `songfade.rs`, `pdc.rs` (the
+plan), `markerplan.rs` (playback plan and marker commands) and `voltage.rs` (the Voltage
+Controller's state), and `song.rs`: the complete `Song` struct with
 its defaults, arrangements (select / add / remove), markers / sections / chords, target and clip-list
 passes, performance zone, slot activity, initial values, channel and pattern removal, song length,
 bars, the mixer insert allocation, the routing group (routes / levels / pre / canRoute / setRoute /
 mixerOrder / soloAudible), effect-slot swap / remove and instance repair, Fruity Send and hosted
-Connections, automation target values (read / write / base / apply), tempo seconds, makeDefault,
-makeExportSong, makeBounceSong and applyBounce. TrackEq's conversion laws, cutFadeTicks, splitClip
+Connections, automation target values (read / write / base / apply; the Voltage Controller's
+parameters too), tempo seconds, makeDefault, makeExportSong, makeBounceSong and applyBounce. TrackEq's conversion laws, cutFadeTicks, splitClip
 and swingDelay are in too.
 
 Remaining: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
-controller, Voltage Controller, Soundfont, the FL engines of ModelParams), save/load and metadata,
-and the modules ModelParams, ControllerProfile, SongFade, SongBytes, RangeEdit, PlaylistOps,
-MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform), History, Pdc, Scheduler,
-MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid, NoteEdit, plus the
-PatternBlocks tools that need RackOps / PlaylistTrackOps and SectionOps (needs ArrangeOps).
-ValueMath is ported in lynx-platform.
+controller, Soundfont, the FL engines of ModelParams), save/load and metadata, the audio-thread
+`DelayLine` of Pdc, and the modules ModelParams, ControllerProfile, RangeEdit (needs ArrangeOps),
+PlaylistOps, MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform), History
+(needs UndoNames), Scheduler, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid,
+NoteEdit, plus the PatternBlocks tools that need RackOps / PlaylistTrackOps and SectionOps (needs
+ArrangeOps). ValueMath is ported in lynx-platform.
 
 Working notes: `rust/parity/song-port-notes.md`.
 
@@ -284,7 +295,7 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 ## lynx-platform
 
 Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic helpers they use.
-`cargo test -p lynx-platform` is green with 148 tests.
+`cargo test -p lynx-platform` is green with 173 tests.
 
 - **ported**:
   - UI/i18n/menus: `i18n` (`ui/I18n.cpp`; tables embedded from `resources/i18n`), `i18n_locale`, `keytext`,
@@ -311,16 +322,32 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     own temp folder from `platform/Paths.cpp`), `platform_sys` (statx birth time on Linux, main-thread
     stack limit), `loop_info` (the Browser row text and tempo/key text of `ui/LoopInfo.cpp` /
     `core/LoopAnalysis.cpp`, with the result cache and its text form), `native_embed` (the CLAP window
-    API and the editor-scaling marks of `platform/NativeEmbed.cpp`), `realtime` (the status text and
-    one-time hint of `platform/LinuxRealtime.cpp`), `child_hygiene` (the start descriptor set,
-    close-on-exec and the waitpid status rule of `platform/ChildHygiene.cpp`), `clipboard` (CF_HDROP
-    decoding and the system-file paste choice of `platform/OsClipboardFiles.cpp`), `package` (the
-    simulated package identity and the `--packageinfo` report of `platform/Package.cpp`).
+    API, the editor-scaling marks, a real X11 child window through a run-time libX11 shim, and the
+    `cfg(windows)` / `cfg(macos)` HWND / NSView and DPI-walk branches of `platform/NativeEmbed.cpp`),
+    `realtime` (the status text and one-time hint, plus real Linux promotion through sched /
+    RLIMIT_RTPRIO and `dbus-send` for RealtimeKit / the portal of `platform/LinuxRealtime.cpp`),
+    `child_hygiene` (the start descriptor set, close-on-exec and the real waitpid status rescue of
+    `platform/ChildHygiene.cpp`), `clipboard` (CF_HDROP decoding, the system-file paste choice and the
+    Linux / macOS / Windows clipboard readers through `wl-paste` / `xclip` / `xsel` / `pbpaste` /
+    PowerShell of `platform/OsClipboardFiles.cpp`), `package` (the simulated package identity, the
+    `--packageinfo` report, and the `cfg(windows)` package identity / ShellExecute relaunch of
+    `platform/Package.cpp`), `crash_handler` (the Unix signal handlers with a report writer and hang
+    watchdog, and the `cfg(windows)` unhandled-exception filter with a dbghelp minidump),
+    `export_catalog` (`plugin/ExportCatalog.h`, parsed from `plugin/plugins.def` into
+    `lynx-core`'s `EffectKind` / `InstrumentKind`), `export_processor` (the portable processor logic
+    of `plugin/ExportProcessor.cpp`: parameters, bus layouts, state matching, the side-chain track and
+    a new plugin's Song), `audio_host` (the generic `AudioProcessorHost` adapter: parameter layout,
+    prepare / release, audio / MIDI / side-chain routing, state save / load and bus layouts, with a
+    fake host), `link_anchor` (`plugin/LinkAnchor.cpp`'s link object: factory identity, process-wide
+    creation and lookup), `lynx_banks` (`core/LynxBanks.cpp`'s registry, preset paths and the
+    with-preset / default-channel rules against `ChannelDef`), and `bridge` (the x87 control word,
+    command-line tokenizing, `--scan-one`, and the plugin-host / scan state machine of
+    `bridge/Bridge32Main.cpp`).
 - **deduplicated**: `preferences` is not implemented here. `lynx-core` ports `core/Preferences.cpp`, and this
   crate depends on `lynx-core` and re-exports it as `lynx_platform::preferences`. `notenames`
   (`core/NoteNames.h`) and `timecode` (`core/Timecode.h`) also live in `lynx-core`; `midi_sync` keeps its MTC
   quarter-frame / full-frame helpers because they are part of `MidiSync.cpp`, not `Timecode.h`.
-- **tested**: 148 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
+- **tested**: 173 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
   Bridge176a, Round190us, Theme162, Typeahead170b, Feat132, Rea153, G1menus190je, Polish190jp, Issues190qj,
   Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx and the locale checks of tests.cpp, plus
   edge cases (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON
@@ -330,18 +357,25 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     `GeneratorCatalog` / `PluginHost`), the analysis worker behind `LoopInfo`, drag/drop maths, the cached
     drawing helpers of `Theme.cpp` that need a `juce::Graphics`, and the Chord helper panel's widget
     layer (`ModalHelper` itself is done).
-  - `src/platform`: `NativeEmbed`'s X11 / HWND / NSView embedding and its DPI-aware window walk, the real
-    clipboard readers (OpenClipboard / NSPasteboard / X11 selection), the crash handlers and hang watchdog,
-    the exported `waitpid` (a Rust binary cannot override libc's symbol) and realtime promotion (sched /
-    rlimit / libdbus) are OS calls; their portable state and rules are ported. `Package.cpp` needs the
-    Windows package identity (its pure rules are in `store_package`). `relaunchFromAsciiPath`'s Windows
-    branch needs `GetShortPathNameW` / `CreateProcessW` and is documented in `platform_sys`;
-    `Paths.cpp`'s `useOwnTempFolder` is ported with a documented unsafe `set_var`.
+  - `src/platform`: the remaining pieces are the toolkit glue and the parts only another OS can build. The
+    X11 embed needs JUCE's live display and X lock (it is created in `NativeEmbed` but cannot be tested
+    without a display); the clipboard prefers command-line tools where a host has no native binding;
+    the exported `waitpid` symbol needs a linker shim (the rescue itself is `waitpid_rescuing`);
+    realtime uses `dbus-send` rather than binding libdbus; and the Windows / macOS branches of
+    `NativeEmbed`, `Package`, `relaunchFromAsciiPath` and the crash filter are `cfg`-gated and are not
+    built on this Linux host (their unsafe OS calls are documented at each site). JUCE's own crash
+    handler and the app's hang-watch timer still own the process-level wiring; `crash_handler` has
+    the report format, signal handlers, watchdog and Windows minidump branch.
   - `src/plugin`: `plugin_host` ports the entries' shared identity, format flags and the
-    `makeProcessorAt` dispatch behind `AudioProcessorHost`. `ExportProcessor.cpp` (the JUCE
-    `AudioProcessor` wrapping the engine) and `LinkAnchor.cpp`'s link object still need a JUCE host.
-    `ExportCatalog.h` needs the engine's `EffectKind` / `InstrumentKind` / `LynxBanks`.
-  - `src/bridge`: `Bridge32Main.cpp` is a JUCE/Windows process entry; its pure helpers (`PeArch`,
-    `PluginCatalog::combinedBits`) are ported.
+    `makeProcessorAt` dispatch behind `AudioProcessorHost`; `export_catalog`, `export_processor`,
+    `audio_host` and `link_anchor` cover the catalog, the portable processor logic, the generic host
+    adapter and the link object. What remains is the JUCE `AudioProcessor` implementation itself (the
+    audio callback into the engine, the editor, host parameter gestures) and the bank factories:
+    `core/*Bank.cpp` and `LynxBanks.h`'s `Preset::apply` write engine parameter tables
+    (`ModelParams` / `SynthParams`) that live with the engines, not in `lynx-platform`; `lynx_banks`
+    keeps the registry and takes any factory at run time.
+  - `src/bridge`: `Bridge32Main.cpp`'s JUCE / Windows application entry (window, plugin formats,
+    process termination) remains; its portable helpers (`PeArch`, `PluginCatalog::combinedBits`, the
+    x87 control word, command-line parsing and the state machine) are ported.
   - `ControlSurface`, `RemoteMap` and `PluginLayout` live in `src/core` (the `lynx-core` crate) and need its
     `Song` / `PluginHost` model; they are not forked here.

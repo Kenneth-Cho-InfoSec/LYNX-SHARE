@@ -102,6 +102,31 @@ pub fn rescue_status(result: i64, errno: i32, pid: i32, status: &mut i32) -> boo
     }
 }
 
+#[cfg(unix)]
+static RESCUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The C++ executable's waitpid wrapper, as a function: waits for `pid`, and when the call fails with ECHILD (no
+/// such child, or reaped already) sets `status` to 0 as if the caller had zeroed it. Returns waitpid's result.
+///
+/// The C++ also *exports* this as the process's `waitpid` so plugins bind to it; a Rust binary cannot replace libc's
+/// symbol without a linker shim, so call this wrapper from LYNX's own code (the plugin-facing export stays a linker task).
+#[cfg(unix)]
+pub fn waitpid_rescuing(pid: i32, status: &mut i32, options: i32) -> i64 {
+    // SAFETY: waitpid only writes the status integer passed to it.
+    let result = unsafe { libc::waitpid(pid, status, options) } as i64;
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if rescue_status(result, errno, pid, status) {
+        RESCUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    result
+}
+
+/// waitpid calls whose status was rescued (only grows).
+#[cfg(unix)]
+pub fn rescued_waits() -> u64 {
+    RESCUED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Sets FD_CLOEXEC on `fd` (unless it is stdin/stdout/stderr). Returns whether it changed anything.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn set_cloexec(fd: i32) -> std::io::Result<bool> {
@@ -191,5 +216,26 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waitpid_rescues_a_reaped_child_status() {
+        // SAFETY: the child only calls _exit (async-signal-safe); the parent waits for it.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::_exit(3) };
+        }
+        assert!(pid > 0);
+        let mut status = -1;
+        let before = rescued_waits();
+        assert_eq!(waitpid_rescuing(pid, &mut status, 0), pid as i64);
+        assert_eq!(status & 0x7f, 0); // exited
+        assert_eq!((status >> 8) & 0xff, 3);
+        // the second wait has no such child: waitpid fails with ECHILD but the status is zeroed
+        let mut again = 0x1234;
+        assert_eq!(waitpid_rescuing(pid, &mut again, 0), -1);
+        assert_eq!(again, 0);
+        assert!(rescued_waits() > before);
     }
 }

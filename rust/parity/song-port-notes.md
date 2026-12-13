@@ -72,6 +72,25 @@ Rust: `crates/lynx-core/src/song/`.
 - `song.rs`: the `Song` struct with every field and its C++ defaults, ScaleHighlight, InitialValue,
   SlotSendTap, SlotConnections, MAX_PLUGIN_CONNECTIONS, the row-height / comp-fade constants,
   swingDelay, and the channel / fader / surface helpers.
+- `songbytes.rs` (`core/SongBytes.h`): `str`, `flat`, `Shared`, `plugin`, `patcher`, `effect`, `channel`,
+  `notes`, `pattern`, `song`, `collectShared` / `songAfter`.
+- `songfade.rs` (`core/SongFade.h`): the fade's name / track / seconds limits, `isFade`,
+  `findAutomation`, `findClip`, `present`, `ticksFor` / `secondsOf`, `musicEnd`, `seconds`, `trackFor`,
+  `points`, `Result`, `apply`, `remove`.
+- `pdc.rs` (`core/Pdc.{h,cpp}`, the plan): `PdcPlan` (+ `any`), `manualLatencySamples`,
+  `insertEffectsLatency`, `sideSources`, `computePdc`, `switchFadeSamples` (the audio-thread
+  `DelayLine` is not ported).
+- `markerplan.rs` (`core/MarkerPlan.{h,cpp}`): `MarkerJump` / `Kind`, `MarkerPlan` (+ `firstIn`),
+  `transportReached` / `transportSamplesUntil`, `MarkerStep`, `markerStep`, `makeMarkerPlan`,
+  and `markers`: the command flags, `MarkerCommand`, `parseCommand`, `rangeMarkerStart` /
+  `rangeMarkerEnd`, `commandText`, `quantizedJumpTick`, `setAction`, `addAuto`, `placeSongLoop`,
+  `signatureAt`, `addSignatureChange`, `addEvery`, `addPair`, `addJumpToNextBar`,
+  `canMoveContent` / `moveContent`, `deleteInSelection`, `changeToMarkerLoop`, `actionName`,
+  `actionTag`.
+- `voltage.rs` (`core/VoltageController.{h,cpp}`, the data half): `Source`, `Settings` (+ FL's
+  defaults), `parse` / `write`, `offsetOf` / `scaleOf`, `applyRange`, `pitchValue`, `paramName` /
+  `paramValue` / `setParamValue`, `sourceName`, `outputName` (the engine instrument is not in this
+  crate).
 - crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
   `typedvalue.rs` (`core/TypedValue.h`).
 
@@ -113,11 +132,12 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
 
 - Song.cpp groups still open:
   - automation: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
-    controller, Voltage Controller, Soundfont, the FL engines of ModelParams).
+    controller, Soundfont, the FL engines of ModelParams); the Voltage Controller's is in.
   - save/load and metadata (`Song` fields are ready for it).
-- Modules still open: ModelParams, ControllerProfile, SongFade, SongBytes, RangeEdit,
+- Modules still open: ModelParams, ControllerProfile, RangeEdit (needs ArrangeOps),
   PlaylistOps, MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform),
-  History, Pdc, Scheduler, MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips,
-  TrackerGrid, NoteEdit; the PatternBlocks tools that need RackOps / PlaylistTrackOps and
-  SectionOps (needs ArrangeOps). ValueMath is ported in lynx-platform.
+  History (needs UndoNames), Scheduler, Performance, ClipLauncher, SessionOps, TrackClips,
+  TrackerGrid, NoteEdit; Pdc's audio-thread `DelayLine`; the PatternBlocks tools that need
+  RackOps / PlaylistTrackOps and SectionOps (needs ArrangeOps). ValueMath is ported in
+  lynx-platform.
 - tests/*Tests.inc is the spec; the index is rust/parity/test-index.tsv.
