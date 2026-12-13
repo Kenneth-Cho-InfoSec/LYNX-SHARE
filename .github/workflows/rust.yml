@@ -2,9 +2,10 @@ name: Rust port
 
 on:
   push:
-    paths: ["rust/**"]
+    paths: ["rust/**", ".github/workflows/rust.yml"]
   pull_request:
-    paths: ["rust/**"]
+    paths: ["rust/**", ".github/workflows/rust.yml"]
+  workflow_dispatch:
 
 jobs:
   test:
