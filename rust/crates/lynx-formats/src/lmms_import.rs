@@ -273,7 +273,12 @@ pub fn import_lmms_into<S: ProjectSink>(
                 let mut effects = Vec::new();
                 if let Some(chain) = c.child("fxchain") {
                     for effect in chain.children("effect") {
-                        let tag = effect.children("").first().map(|e| e.name().to_string()).unwrap_or_else(|| "effect".into());
+                        let tag = effect
+                            .children("")
+                            .iter()
+                            .find(|e| !matches!(e.name(), "on" | "enabled"))
+                            .map(|e| e.name().to_string())
+                            .unwrap_or_else(|| "effect".into());
                         let mut p = Params::new();
                         let mut t = BTreeMap::new();
                         let mut counter = 0;
@@ -281,7 +286,7 @@ pub fn import_lmms_into<S: ProjectSink>(
                         for (id, target) in t {
                             targets.insert(id, target);
                         }
-                        effects.push(EffectInfo { name: tag.clone(), kind: kind_name(&tag), enabled: true, parameters: p, state: Vec::new() });
+                        effects.push(EffectInfo { name: tag.clone(), kind: kind_name(&tag), enabled: model(&effect, "on", 1.0) > 0.5, parameters: p, state: Vec::new() });
                     }
                 }
                 let sends: Vec<(usize, f32)> = c
@@ -670,7 +675,7 @@ mod tests {
   <mixer>
    <fxchannel num="0" name="Master" volume="0.9" muted="0"/>
    <fxchannel num="1" name="Insert 1" volume="0.5" muted="1">
-    <fxchain><effect><eq><band0 value="0.5" id="e1"/></eq></effect></fxchain>
+    <fxchain><effect><on value="0"/><eq><band0 value="0.5" id="e1"/></eq></effect></fxchain>
     <send channel="0" amount="0.25"/>
    </fxchannel>
   </mixer>
@@ -712,6 +717,7 @@ mod tests {
         assert_eq!(song.mixer_inserts[1].name, "Insert 1");
         assert!(song.mixer_inserts[1].muted);
         assert_eq!(song.mixer_inserts[1].effects[0].kind, "eq");
+        assert!(!song.mixer_inserts[1].effects[0].enabled); // its <on value="0"/>
         assert_eq!(song.mixer_inserts[1].routes, vec![(0, 0.25)]);
 
         assert_eq!(song.sections[0].name, "Loop");

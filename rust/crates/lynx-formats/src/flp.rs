@@ -2861,4 +2861,31 @@ mod tests {
         assert!(!looks_like_mixer_preset(&bytes));
         assert!(!looks_like_mixer_preset(b"garbage"));
     }
+
+    #[test]
+    fn mutated_flp_bytes_do_not_panic() {
+        // A small written project, then deterministic truncations and byte flips: always a Result, never a panic.
+        let mut source = Project::default();
+        source.channels.push(Channel::default());
+        source.patterns.push(Pattern::default());
+        let base = write_project(&source, &WriteOptions::default());
+        let mut rng = 0xfeed_face_dead_beefu64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 33
+        };
+        for _ in 0..300 {
+            let mut bytes = base.clone();
+            let cut = (next() as usize) % (bytes.len() + 1);
+            bytes.truncate(cut);
+            for _ in 0..4 {
+                if bytes.is_empty() {
+                    break;
+                }
+                let at = (next() as usize) % bytes.len();
+                bytes[at] ^= (next() as u8) | 1;
+            }
+            let _ = parse_project(&bytes, false);
+        }
+    }
 }

@@ -1036,4 +1036,28 @@ mod tests {
         assert!(matches!(a.target, AutomationTarget::ChannelParam { param: 0, .. }));
         assert_eq!(a.points, vec![(0, 0.25), (1920, 0.75)]);
     }
+
+    #[test]
+    fn mutated_als_bytes_do_not_panic() {
+        // Deterministic truncations and byte flips of a small set: an error or a partial import, never a panic.
+        let base = set_xml().into_bytes();
+        let mut rng = 0x0bad_c0de_f00d_1234u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng >> 33
+        };
+        for _ in 0..300 {
+            let mut bytes = base.clone();
+            let cut = (next() as usize) % (bytes.len() + 1);
+            bytes.truncate(cut);
+            for _ in 0..4 {
+                if bytes.is_empty() {
+                    break;
+                }
+                let at = (next() as usize) % bytes.len();
+                bytes[at] ^= (next() as u8) | 1;
+            }
+            let _ = import_als(&bytes);
+        }
+    }
 }

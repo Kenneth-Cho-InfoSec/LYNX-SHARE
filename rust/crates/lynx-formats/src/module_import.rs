@@ -244,12 +244,114 @@ pub const PARAM_PAN: u32 = 0x102;
 /// Automation target id of the player's retrigger marks: a point marks a tick where the note restarts.
 pub const PARAM_RETRIG: u32 = 0x103;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tracker {
     Mod,
     Xm,
     S3m,
     It,
+}
+
+/// The per-tracker behaviour flags of libxmp's `QUIRK_*` set that change the player's pitch / volume.
+#[derive(Clone, Copy)]
+struct Quirks {
+    /// ProTracker: 8xx does not set the pan, and vibrato does not run on the first frame.
+    protrack: bool,
+    /// E1x / E2x and S3M's DxF / DFx are fine slides.
+    fine_fx: bool,
+    /// Volume slides run on the first frame too.
+    vol_all: bool,
+    /// Arpeggio remembers its last parameter (S3M / IT).
+    arp_memory: bool,
+    /// FT2: porta up and down have separate memories, and offset memory only moves on a note.
+    ft2_bugs: bool,
+    /// Porta and tone-portamento share one memory (IT unless Gxx links).
+    unified_slide: bool,
+    /// A tone portamento with no note and no direction does nothing (IT).
+    ignore_stray_porta: bool,
+    /// Vibrato depth is halved, and its waveform is inverted (IT new effects).
+    vibrato_half: bool,
+    vibrato_inverse: bool,
+    /// Vibrato runs on the first frame too.
+    vibrato_all: bool,
+    /// A portamento resets the instrument envelope (IT Gxx link).
+    porta_resets_env: bool,
+    /// A retrigger count of 0 means none (S3M / IT).
+    s3m_retrig: bool,
+}
+
+impl Quirks {
+    fn of(tracker: Tracker) -> Self {
+        let mut q = Self {
+            protrack: false,
+            fine_fx: false,
+            vol_all: false,
+            arp_memory: false,
+            ft2_bugs: false,
+            unified_slide: false,
+            ignore_stray_porta: false,
+            vibrato_half: false,
+            vibrato_inverse: false,
+            vibrato_all: false,
+            porta_resets_env: false,
+            s3m_retrig: false,
+        };
+        match tracker {
+            Tracker::Mod => q.protrack = true,
+            Tracker::Xm => q.ft2_bugs = true,
+            Tracker::S3m => {
+                q.fine_fx = true;
+                q.arp_memory = true;
+                q.s3m_retrig = true;
+            }
+            Tracker::It => {
+                q.fine_fx = true;
+                q.arp_memory = true;
+                q.s3m_retrig = true;
+                q.unified_slide = true;
+                q.ignore_stray_porta = true;
+                q.vibrato_half = true;
+                q.vibrato_inverse = true;
+                q.vibrato_all = true;
+            }
+        }
+        q
+    }
+}
+
+/// libxmp's LFO (lfo.c): a 64-step table, the waveform selected by the tracker's own semantics.
+fn lfo_value(tracker: Tracker, waveform: i32, phase: i32, depth: i32) -> f64 {
+    const SINE: [i32; 64] = [
+        0, 24, 49, 74, 97, 120, 141, 161, 180, 197, 212, 224, 235, 244, 250, 253, 255, 253, 250, 244, 235, 224, 212, 197, 180,
+        161, 141, 120, 97, 74, 49, 24, 0, -24, -49, -74, -97, -120, -141, -161, -180, -197, -212, -224, -235, -244, -250, -253,
+        -255, -253, -250, -244, -235, -224, -212, -197, -180, -161, -141, -120, -97, -74, -49, -24,
+    ];
+    let phase = (phase & 63) as usize;
+    let value = match waveform & 3 {
+        0 => SINE[phase],
+        1 => {
+            // The ramp: FT2's is upside down (OpenMPT's VibratoWaveforms.xm).
+            let p = if tracker == Tracker::Xm { (phase + 32) & 63 } else { phase };
+            ((p as i32) << 3) - 255
+        }
+        2 => {
+            // S3M / IT use a unipolar square for vibrato; MOD / XM are bipolar.
+            if matches!(tracker, Tracker::S3m | Tracker::It) {
+                if phase < 32 { 255 } else { 0 }
+            } else if phase < 32 {
+                255
+            } else {
+                -255
+            }
+        }
+        _ => {
+            // random: a deterministic LCG (libxmp seeds its own RNG, so the exact value differs)
+            let mut x = (phase as u32).wrapping_mul(1103515245).wrapping_add(12345);
+            x ^= x >> 13;
+            (x & 511) as i32 - 256
+        }
+    };
+    (value * depth) as f64
 }
 
 /// One pattern cell as the player reads it: `key` is a MIDI key, -1 none, -2 note cut, -3 key off.
@@ -275,11 +377,17 @@ impl Default for PlayCell {
 struct Cmd {
     set_volume: Option<i32>,
     vol_slide: i32,
-    porta_up: i32,
-    porta_down: i32,
-    tone_porta: i32,
+    /// `Some(0)` is a command that reuses the slide memory; `None` means the row has no slide.
+    porta_up: Option<i32>,
+    porta_down: Option<i32>,
+    tone_porta: Option<i32>,
+    fine_porta_up: Option<i32>,
+    fine_porta_down: Option<i32>,
+    fine_vol: Option<i32>,
     vibrato: Option<(i32, i32)>,
     tremolo: Option<(i32, i32)>,
+    vibrato_waveform: Option<i32>,
+    tremolo_waveform: Option<i32>,
     arpeggio: Option<(i32, i32)>,
     note_cut: Option<i32>,
     note_delay: Option<i32>,
@@ -301,12 +409,12 @@ fn mod_cmd(effect: u8, param: u8) -> Cmd {
                 c.arpeggio = Some((hi, lo));
             }
         }
-        0x01 => c.porta_up = param as i32,
-        0x02 => c.porta_down = param as i32,
-        0x03 => c.tone_porta = param as i32,
+        0x01 => c.porta_up = Some(param as i32),
+        0x02 => c.porta_down = Some(param as i32),
+        0x03 => c.tone_porta = Some(param as i32),
         0x04 => c.vibrato = Some((hi, lo)),
         0x05 => {
-            c.tone_porta = param as i32;
+            c.tone_porta = Some(param as i32);
             c.vol_slide = slide_of(param);
         }
         0x06 => {
@@ -317,11 +425,15 @@ fn mod_cmd(effect: u8, param: u8) -> Cmd {
         0x0A => c.vol_slide = slide_of(param),
         0x0C => c.set_volume = Some(param as i32),
         0x0E => match hi {
+            0x1 => c.fine_porta_up = Some(lo),
+            0x2 => c.fine_porta_down = Some(lo),
             0x9 => c.retrig = Some(lo),
-            0xA => c.vol_slide = lo,
-            0xB => c.vol_slide = -lo,
+            0xA => c.fine_vol = Some(lo),
+            0xB => c.fine_vol = Some(-lo),
             0xC => c.note_cut = Some(lo),
             0xD => c.note_delay = Some(lo),
+            0x4 => c.vibrato_waveform = Some(lo),
+            0x7 => c.tremolo_waveform = Some(lo),
             _ => {}
         },
         0x14 => c.key_off = true, // XM Kxx
@@ -335,10 +447,19 @@ fn s3m_cmd(effect: u8, param: u8) -> Cmd {
     let mut c = Cmd::default();
     let (hi, lo) = ((param >> 4) as i32, (param & 0x0f) as i32);
     match effect {
-        0x04 => c.vol_slide = slide_of(param),
-        0x05 => c.porta_down = param as i32,
-        0x06 => c.porta_up = param as i32,
-        0x07 => c.tone_porta = param as i32,
+        0x04 => {
+            // Dxy; with the fine-slide quirk, DxF / DFx are one-shot fine slides.
+            if hi == 0x0F && lo != 0 {
+                c.fine_vol = Some(-lo);
+            } else if lo == 0x0F && hi != 0 {
+                c.fine_vol = Some(hi);
+            } else {
+                c.vol_slide = slide_of(param);
+            }
+        }
+        0x05 => c.porta_down = Some(param as i32),
+        0x06 => c.porta_up = Some(param as i32),
+        0x07 => c.tone_porta = Some(param as i32),
         0x08 => c.vibrato = Some((hi, lo)),
         0x0A => c.arpeggio = Some((hi, lo)),
         0x0B => {
@@ -346,12 +467,14 @@ fn s3m_cmd(effect: u8, param: u8) -> Cmd {
             c.vol_slide = slide_of(param);
         }
         0x0C => {
-            c.tone_porta = param as i32;
+            c.tone_porta = Some(param as i32);
             c.vol_slide = slide_of(param);
         }
         0x11 => c.retrig = Some(lo),
         0x12 => c.tremolo = Some((hi, lo)),
         0x13 => match hi {
+            0x3 => c.vibrato_waveform = Some(lo),
+            0x4 => c.tremolo_waveform = Some(lo),
             0xC => c.note_cut = Some(lo),
             0xD => c.note_delay = Some(lo),
             _ => {}
@@ -370,12 +493,12 @@ fn xm_volume_column(c: &mut Cmd, raw: u8) {
         0x70..=0x7F => c.vol_slide = v - 0x70,
         0x80..=0x8F => c.vol_slide = -(v - 0x80),
         0x90..=0x9F => c.vol_slide = v - 0x90,
-        0xA0..=0xAF => c.porta_down = (v - 0xA0) << 2,
-        0xB0..=0xBF => c.porta_up = (v - 0xB0) << 2,
+        0xA0..=0xAF => c.porta_down = Some((v - 0xA0) << 2),
+        0xB0..=0xBF => c.porta_up = Some((v - 0xB0) << 2),
         0xC0..=0xCF => {}
-        0xD0..=0xDF => c.tone_porta = (v - 0xD0) << 2,
+        0xD0..=0xDF => c.tone_porta = Some((v - 0xD0) << 2),
         0xE0..=0xEF => c.vibrato = Some((v - 0xE0, 0)),
-        0xF0..=0xFF => c.tone_porta = 1,
+        0xF0..=0xFF => c.tone_porta = Some(1),
         _ => {}
     }
 }
@@ -387,9 +510,9 @@ fn it_volume_column(c: &mut Cmd, raw: u8) {
         75..=84 => c.vol_slide = -(v - 75),
         85..=94 => c.vol_slide = v - 85,
         95..=104 => c.vol_slide = -(v - 95),
-        105..=114 => c.porta_down = (v - 105) << 2,
-        115..=124 => c.porta_up = (v - 115) << 2,
-        193..=202 => c.tone_porta = v - 193,
+        105..=114 => c.porta_down = Some((v - 105) << 2),
+        115..=124 => c.porta_up = Some((v - 115) << 2),
+        193..=202 => c.tone_porta = Some(v - 193),
         203..=212 => c.vibrato = Some((v - 203, 0)),
         _ => {}
     }
@@ -465,13 +588,21 @@ struct Voice {
     vibrato_pos: i32,
     vibrato_speed: i32,
     vibrato_depth: i32,
+    vibrato_waveform: i32,
     tremolo_pos: i32,
     tremolo_speed: i32,
     tremolo_depth: i32,
+    tremolo_waveform: i32,
+    arp_memory: Option<(i32, i32)>,
     instrument: usize,
     env_index: usize,
     elapsed: i64,
     key_off: bool,
+    /// Slide memories: the shared one, FT2's separate up/down, and tone-portamento's own.
+    slide_memory: i32,
+    porta_up_memory: i32,
+    porta_down_memory: i32,
+    tone_memory: i32,
     active: bool,
     pending: Option<i16>,
     delay: i32,
@@ -487,13 +618,20 @@ impl Voice {
             vibrato_pos: 0,
             vibrato_speed: 0,
             vibrato_depth: 0,
+            vibrato_waveform: 0,
             tremolo_pos: 0,
             tremolo_speed: 0,
             tremolo_depth: 0,
+            tremolo_waveform: 0,
+            arp_memory: None,
             instrument: 0,
             env_index: 0,
             elapsed: 0,
             key_off: false,
+            slide_memory: 0,
+            porta_up_memory: 0,
+            porta_down_memory: 0,
+            tone_memory: 0,
             active: false,
             pending: None,
             delay: 0,
@@ -543,6 +681,7 @@ fn envelope_value(env: &EnvelopeInfo, elapsed: i64, key_off: bool) -> i32 {
 /// Applies the tracker effects to each sounding channel and collects its pitch / volume curve.
 struct Player {
     tracker: Tracker,
+    quirks: Quirks,
     voices: Vec<Voice>,
     pitch: Vec<Vec<(i64, f32)>>,
     volume: Vec<Vec<(i64, f32)>>,
@@ -557,6 +696,7 @@ impl Player {
         let channels = channels.max(1);
         Self {
             tracker,
+            quirks: Quirks::of(tracker),
             voices: (0..channels).map(|_| Voice::new()).collect(),
             pitch: vec![Vec::new(); channels],
             volume: vec![Vec::new(); channels],
@@ -592,6 +732,8 @@ impl Player {
     fn row(&mut self, tick: i64, speed: i32, cell: &mut dyn FnMut(usize) -> PlayCell) {
         let speed = speed.max(1);
         let sub = 240.0 / speed as f64;
+        let quirks = self.quirks;
+        let tracker = self.tracker;
         for ch in 0..self.voices.len() {
             let c = cell(ch);
             let cmd = self.decode(&c);
@@ -600,9 +742,12 @@ impl Player {
                 self.voices[ch].env_index = c.env_index;
             }
             // A note with a tone-portamento effect slides the old note instead of starting a new one.
-            if c.key >= 0 && cmd.tone_porta > 0 && self.voices[ch].active {
+            if c.key >= 0 && cmd.tone_porta.is_some() && self.voices[ch].active {
                 let target = period_of_key(c.key as i32);
                 self.voices[ch].target = Some(target);
+                if quirks.porta_resets_env {
+                    self.voices[ch].elapsed = 0;
+                }
             } else if c.key >= 0 {
                 let v = &mut self.voices[ch];
                 v.base = period_of_key(c.key as i32);
@@ -632,6 +777,46 @@ impl Player {
                     if sp != 0 { v.tremolo_speed = sp; }
                     if dep != 0 { v.tremolo_depth = dep; }
                 }
+                if let Some(w) = cmd.vibrato_waveform {
+                    v.vibrato_waveform = w & 3;
+                }
+                if let Some(w) = cmd.tremolo_waveform {
+                    v.tremolo_waveform = w & 3;
+                }
+            }
+            // Slide memory: IT shares tone-portamento with up/down (unified), FT2 keeps up and down apart.
+            let mut slide_up = 0;
+            let mut slide_down = 0;
+            let mut slide_tone = 0;
+            {
+                let v = &mut self.voices[ch];
+                if let Some(p) = cmd.porta_up {
+                    if quirks.ft2_bugs {
+                        if p != 0 { v.porta_up_memory = p; }
+                        slide_up = if p != 0 { p } else { v.porta_up_memory };
+                    } else {
+                        if p != 0 { v.slide_memory = p; }
+                        slide_up = if p != 0 { p } else { v.slide_memory };
+                    }
+                }
+                if let Some(p) = cmd.porta_down {
+                    if quirks.ft2_bugs {
+                        if p != 0 { v.porta_down_memory = p; }
+                        slide_down = if p != 0 { p } else { v.porta_down_memory };
+                    } else {
+                        if p != 0 { v.slide_memory = p; }
+                        slide_down = if p != 0 { p } else { v.slide_memory };
+                    }
+                }
+                if let Some(p) = cmd.tone_porta {
+                    if quirks.unified_slide {
+                        if p != 0 { v.slide_memory = p; }
+                        slide_tone = if p != 0 { p } else { v.slide_memory };
+                    } else {
+                        if p != 0 { v.tone_memory = p; }
+                        slide_tone = if p != 0 { p } else { v.tone_memory };
+                    }
+                }
             }
             for t in 0..speed {
                 let at = tick + (t as f64 * sub).round() as i64;
@@ -651,28 +836,43 @@ impl Player {
                     self.voices[ch].active = false;
                 }
                 if let Some(r) = cmd.retrig {
-                    let r = r.max(1);
-                    if t > 0 && t % r == 0 {
-                        push_point(&mut self.retrig[ch], at, 1.0);
-                        self.voices[ch].elapsed = 0;
+                    if !(quirks.s3m_retrig && r == 0) {
+                        let r = r.max(1);
+                        if t > 0 && t % r == 0 {
+                            push_point(&mut self.retrig[ch], at, 1.0);
+                            self.voices[ch].elapsed = 0;
+                        }
                     }
                 }
                 if let Some(vol) = cmd.set_volume {
                     self.voices[ch].volume = vol as f64;
                 }
-                if cmd.vol_slide != 0 {
+                if cmd.vol_slide != 0 && (t > 0 || quirks.vol_all) {
                     self.voices[ch].volume = (self.voices[ch].volume + cmd.vol_slide as f64).clamp(0.0, 64.0);
                 }
+                if t == 0 {
+                    if let Some(f) = cmd.fine_vol {
+                        self.voices[ch].volume = (self.voices[ch].volume + f as f64).clamp(0.0, 64.0);
+                    }
+                }
                 let mut period = self.voices[ch].period;
-                if cmd.porta_up > 0 {
-                    period -= cmd.porta_up as f64;
+                if slide_up > 0 {
+                    period -= slide_up as f64;
                 }
-                if cmd.porta_down > 0 {
-                    period += cmd.porta_down as f64;
+                if slide_down > 0 {
+                    period += slide_down as f64;
                 }
-                if cmd.tone_porta > 0 {
+                if t == 0 {
+                    if let Some(f) = cmd.fine_porta_up {
+                        period -= f as f64;
+                    }
+                    if let Some(f) = cmd.fine_porta_down {
+                        period += f as f64;
+                    }
+                }
+                if slide_tone > 0 {
                     if let Some(target) = self.voices[ch].target {
-                        let step = cmd.tone_porta as f64;
+                        let step = slide_tone as f64;
                         period = if period < target { (period + step).min(target) } else { (period - step).max(target) };
                     }
                 }
@@ -683,19 +883,38 @@ impl Player {
                 {
                     let v = &mut self.voices[ch];
                     if v.vibrato_depth > 0 {
-                        v.vibrato_pos = (v.vibrato_pos + v.vibrato_speed) & 63;
-                        vibrato = (v.vibrato_pos as f64 / 64.0 * std::f64::consts::TAU).sin() * v.vibrato_depth as f64;
+                        let first = t == 0;
+                        if !first || !quirks.protrack {
+                            let shift = if quirks.vibrato_half { 10 } else { 9 };
+                            let vib = lfo_value(tracker, v.vibrato_waveform, v.vibrato_pos, v.vibrato_depth) / (1 << shift) as f64;
+                            if quirks.vibrato_inverse {
+                                vibrato -= vib;
+                            } else {
+                                vibrato += vib;
+                            }
+                        }
+                        if !first || quirks.vibrato_all {
+                            v.vibrato_pos = (v.vibrato_pos + v.vibrato_speed) & 63;
+                        }
                     }
                 }
                 let mut tremolo = 0.0;
                 {
                     let v = &mut self.voices[ch];
                     if v.tremolo_depth > 0 {
+                        tremolo = lfo_value(tracker, v.tremolo_waveform, v.tremolo_pos, v.tremolo_depth) / 64.0;
                         v.tremolo_pos = (v.tremolo_pos + v.tremolo_speed) & 63;
-                        tremolo = (v.tremolo_pos as f64 / 64.0 * std::f64::consts::TAU).sin() * v.tremolo_depth as f64;
                     }
                 }
-                let arp = cmd.arpeggio.map(|(x, y)| [0, x, y][(t as usize) % 3]).unwrap_or(0);
+                let arp = match cmd.arpeggio {
+                    Some((0, 0)) if quirks.arp_memory => self.voices[ch].arp_memory.unwrap_or((0, 0)),
+                    Some(p) => {
+                        self.voices[ch].arp_memory = Some(p);
+                        p
+                    }
+                    None => (0, 0),
+                };
+                let arp = if cmd.arpeggio.is_some() { [0, arp.0, arp.1][(t as usize) % 3] } else { 0 };
                 let effective = (period / 2f64.powf(arp as f64 / 12.0)) + vibrato;
                 let pitch = 1200.0 * (self.voices[ch].base / effective).log2();
                 let active = self.voices[ch].active;
@@ -737,11 +956,14 @@ impl Player {
                 (PARAM_PAN, "Pan", &self.pan[ch]),
                 (PARAM_RETRIG, "Retrigger", &self.retrig[ch]),
             ] {
-                let keep = if param == PARAM_RETRIG {
-                    !points.is_empty()
-                } else {
-                    points.len() > 1 && points.windows(2).any(|w| (w[1].1 - w[0].1).abs() > 1e-3)
+                let changed = points.windows(2).any(|w| (w[1].1 - w[0].1).abs() > 1e-3);
+                // A constant but non-default value (a fine slide at the note's start) is kept too.
+                let non_default = match param {
+                    PARAM_VOLUME => points.first().map(|p| (p.1 - 1.0).abs() > 1e-3).unwrap_or(false),
+                    PARAM_RETRIG => !points.is_empty(),
+                    _ => points.first().map(|p| p.1.abs() > 1e-3).unwrap_or(false),
                 };
+                let keep = changed || non_default;
                 if keep {
                     sink.add_automation(AutomationLane {
                         channel,
@@ -2583,6 +2805,8 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
 
     let mut last_instrument = vec![0usize; channels];
     let mut offset_memory = vec![0u32; channels];
+    let mut channel_pan: Vec<i32> = m.channel_pan.iter().copied().take(channels).collect();
+    channel_pan.resize(channels, 128);
     let mut pattern_notes: Vec<Vec<(usize, usize, NoteInfo)>> = vec![Vec::new(); m.pattern_count];
     let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); channels]; m.pattern_count];
 
@@ -2617,9 +2841,10 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
                     };
                     if sample >= 1 && sample <= channel_of_sample.len() {
                         let channel = channel_of_sample[sample - 1];
-                        let pan = m.channel_pan.get(ch).copied().unwrap_or(128);
+                        let pan = channel_pan.get(ch).copied().unwrap_or(128);
                         let pan = if pan >= 128 { 0.0 } else { (pan as f32 - 32.0) / 32.0 };
-                        let velocity = if cell.volume > 0 { cell.volume as f32 / 64.0 } else { 1.0 };
+                        // Only 1..64 in the volume column is a level; the rest are commands.
+                        let velocity = if (1..=64).contains(&cell.volume) { cell.volume as f32 / 64.0 } else { 1.0 };
                         pattern_notes[pat].push((
                             row,
                             ch,
@@ -2636,6 +2861,15 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
                         ));
                         summary.notes += 1;
                     }
+                }
+                // Pan state: Xxx, S8x and the volume column's pan reach later notes.
+                match cell.effect {
+                    0x18 => channel_pan[ch] = (cell.param as i32).min(64),
+                    0x13 if cell.param >> 4 == 0x8 => channel_pan[ch] = (((cell.param & 0x0f) as i32) * 4).min(64),
+                    _ => {}
+                }
+                if (128..=192).contains(&cell.volume) {
+                    channel_pan[ch] = (cell.volume as i32 - 128).min(64);
                 }
                 classify_it(&mut summary, cell.effect, cell.param);
                 classify_it_volume(&mut summary, cell.volume);
@@ -2723,7 +2957,7 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
     if bytes.starts_with(b"Extended Module: ") {
         return import_xm(bytes);
     }
-    if bytes.len() > 44 && &bytes[44..48] == b"SCRM" {
+    if bytes.len() >= 48 && &bytes[44..48] == b"SCRM" {
         return import_s3m(bytes);
     }
 
@@ -2819,7 +3053,7 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
                         length: ticks_per_row,
                         key,
                         velocity: (channel_volume[ch] as f32 / 64.0).clamp(0.0, 1.0),
-                        pan: (channel_pan[ch] as f32 - 64.0) / 64.0,
+                        pan: ((channel_pan[ch] as f32 - 64.0) / 64.0).clamp(-1.0, 1.0),
                         sample_offset: offset_memory[ch] as i64 * 256,
                         channel,
                         ..Default::default()
@@ -3160,7 +3394,8 @@ mod tests {
         pat.extend_from_slice(&[0x80, 0x14, 0x96, 0]); // row 2: T96 = 150 BPM
         pat.extend_from_slice(&[0x80, 0x0A, 0x37, 0]); // row 3: J37 arpeggio 3 / 7
         pat.extend_from_slice(&[0x80, 0x04, 0x02, 0]); // row 4: D02 volume slide down
-        for _ in 5..64 {
+        pat.extend_from_slice(&[0x80, 0x0A, 0x00, 0]); // row 5: J00 reuses the arpeggio (S3M memory)
+        for _ in 6..64 {
             pat.push(0);
         }
         b[0x200..0x202].copy_from_slice(&((pat.len() + 2) as u16).to_le_bytes());
@@ -3188,6 +3423,8 @@ mod tests {
         // the S3M effects are applied by the player: arpeggio lifts the pitch, the volume slide lowers it
         let pitch = p.automations.iter().find(|a| a.name == "Pitch").expect("pitch lane");
         assert!(pitch.points.iter().any(|&(_, v)| v > 250.0));
+        // J00 on row 5 keeps arpeggiating: the S3M arpeggio memory quirk.
+        assert!(pitch.points.iter().any(|&(t, v)| t >= 5 * 240 && v > 250.0));
         let volume = p.automations.iter().find(|a| a.name == "Volume").expect("volume lane");
         assert!(volume.points.last().unwrap().1 < volume.points[0].1);
     }
@@ -3222,7 +3459,9 @@ mod tests {
         pat.push(0);
         pat.extend_from_slice(&[0x81, 0x08, 0x01, 3, 0]); // row 1: speed 3
         pat.extend_from_slice(&[0x81, 0x08, 0x0A, 0x37, 0]); // row 2: J37 arpeggio 3 / 7
-        for _ in 3..64 {
+        pat.extend_from_slice(&[0x81, 0x08, 0x18, 0x40, 0]); // row 3: X40 pan right
+        pat.extend_from_slice(&[0x81, 0x03, 60, 1, 0]); // row 4: a note under that pan
+        for _ in 5..64 {
             pat.push(0);
         }
         b[0x180..0x182].copy_from_slice(&(pat.len() as u16).to_le_bytes());
@@ -3238,9 +3477,11 @@ mod tests {
         assert_eq!(out.summary.format, "Impulse Tracker");
         assert_eq!(out.summary.channels, 1);
         assert_eq!(out.summary.samples, 1);
-        assert_eq!(out.summary.notes, 1);
+        assert_eq!(out.summary.notes, 2);
         let p = &out.project;
         assert_eq!(p.info.title, "ItT");
+        // X40 moved the pan to the right for the second note.
+        assert_eq!(p.patterns[0].notes[1].pan, 1.0);
         assert_eq!(p.samples[0].data.as_deref(), Some(&[9, 8, 7, 6][..]));
         assert_eq!(p.patterns[0].notes[0].key, 72);
         assert_eq!(p.patterns[0].notes[0].channel, 0);
@@ -3285,14 +3526,25 @@ mod tests {
 
     #[test]
     fn truncated_module_bytes_do_not_panic() {
-        let s3m = build_s3m();
-        let it = build_it();
-        for n in (0..s3m.len()).step_by(37) {
-            let _ = import_module(&s3m[..n]);
+        // Every prefix of a small module of each family: parsed, never panicked.
+        for bytes in [build_mod(), build_xm(), build_s3m(), build_it()] {
+            for n in 0..bytes.len() {
+                let _ = import_module(&bytes[..n]);
+            }
         }
-        for n in (0..it.len()).step_by(37) {
-            let _ = import_module(&it[..n]);
+        // Degenerate inputs too: empty, garbage, a header with impossible counts.
+        for bytes in [&[][..], &[0u8; 3][..], &[0xffu8; 200][..], b"IMPM", b"Extended Module: ", b"PK\x03\x04"] {
+            let _ = import_module(bytes);
         }
+        let mut s3m = build_s3m();
+        s3m[34..36].copy_from_slice(&255u16.to_le_bytes()); // more instruments than the file holds
+        let _ = import_module(&s3m);
+        let mut it = build_it();
+        it[34..36].copy_from_slice(&255u16.to_le_bytes());
+        it[36..38].copy_from_slice(&255u16.to_le_bytes());
+        let _ = import_module(&it);
+        // A header shorter than the format's own minimum is an error, not a panic.
+        assert!(import_module(&vec![0u8; 100]).is_err());
     }
 
     // A MOD that plays one note and then arpeggio, a volume slide, vibrato and a porta up on it.
@@ -3347,6 +3599,117 @@ mod tests {
         let retrig = p.automations.iter().find(|a| a.name == "Retrigger").expect("retrig lane");
         assert!(matches!(retrig.target, AutomationTarget::ChannelParam { param: PARAM_RETRIG, .. }));
         assert!(!retrig.points.is_empty());
+    }
+
+    /// Runs the player over synthetic rows: each row is one (key, effect, param) per channel.
+    fn play(tracker: Tracker, rows: &[&[(i16, u8, u8)]], speed: i32) -> MemoryProject {
+        let channels = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+        let mut player = Player::new(tracker, channels);
+        for (i, row) in rows.iter().enumerate() {
+            let cells: Vec<PlayCell> = (0..channels)
+                .map(|ch| {
+                    let (key, effect, param) = row.get(ch).copied().unwrap_or((-1, 0, 0));
+                    PlayCell { key, instrument: (ch + 1) as u8, effect, param, ..Default::default() }
+                })
+                .collect();
+            player.row(i as i64 * 240, speed, &mut |ch| cells[ch]);
+        }
+        let mut project = MemoryProject::new();
+        player.into_lanes(|inst| inst.saturating_sub(1), &mut project);
+        project
+    }
+
+    fn lane_row(p: &MemoryProject, name: &str, row: i64) -> Vec<f32> {
+        p.automations
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.points.iter().filter(|q| q.0 >= row * 240 && q.0 < (row + 1) * 240).map(|q| q.1).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn quirk_unified_slide_memory() {
+        // IT: tone-portamento's parameter feeds the porta-up memory; XM keeps them apart.
+        let it = play(Tracker::It, &[&[(60, 0x07, 0x10)], &[(72, 0x07, 0)], &[(-1, 0x06, 0)]], 6);
+        let xm = play(Tracker::Xm, &[&[(60, 0x03, 0x10)], &[(72, 0x03, 0)], &[(-1, 0x01, 0)]], 6);
+        let it_row = lane_row(&it, "Pitch", 2);
+        assert!(it_row.last() > it_row.first(), "IT unified memory slides on: {it_row:?}");
+        let xm_row = lane_row(&xm, "Pitch", 2);
+        assert!((*xm_row.last().unwrap() - *xm_row.first().unwrap()).abs() < 0.01, "XM porta-up memory is empty: {xm_row:?}");
+    }
+
+    #[test]
+    fn quirk_ft2_separate_porta_memory() {
+        let xm = play(Tracker::Xm, &[&[(60, 0x01, 0x08)], &[(-1, 0x02, 0)]], 6);
+        let md = play(Tracker::Mod, &[&[(60, 0x01, 0x08)], &[(-1, 0x02, 0)]], 6);
+        let x = lane_row(&xm, "Pitch", 1);
+        assert!((*x.last().unwrap() - *x.first().unwrap()).abs() < 0.01, "FT2's down memory is separate: {x:?}");
+        let m = lane_row(&md, "Pitch", 1);
+        assert!(m.last() < m.first(), "MOD shares the memory, so porta down slides: {m:?}");
+    }
+
+    #[test]
+    fn quirk_fine_slides_are_one_shot() {
+        let fine = play(Tracker::Mod, &[&[(60, 0x0E, 0x14)]], 6); // E14: fine porta up 4
+        let regular = play(Tracker::Mod, &[&[(60, 0x01, 0x04)]], 6); // 104: porta up 4 each tick
+        let f = lane_row(&fine, "Pitch", 0);
+        assert!(f[0] > 0.0 && f.iter().all(|v| (*v - f[0]).abs() < 0.01), "fine slide applies once: {f:?}");
+        let r = lane_row(&regular, "Pitch", 0);
+        assert!(r.last() > r.first(), "a normal slide keeps moving: {r:?}");
+    }
+
+    #[test]
+    fn quirk_fine_volume_slides() {
+        // MOD EB4 and S3M DF4 are both fine volume down by 4: one step, then constant.
+        for (tracker, effect) in [(Tracker::Mod, 0x0Eu8), (Tracker::S3m, 0x04u8)] {
+            let param = if tracker == Tracker::Mod { 0xB4 } else { 0xF4 };
+            let p = play(tracker, &[&[(60, effect, param)]], 6);
+            let v = lane_row(&p, "Volume", 0);
+            assert!(v[0] < 1.0 && v.iter().all(|x| (*x - v[0]).abs() < 0.01), "{tracker:?}: {v:?}");
+        }
+    }
+
+    fn next_rand(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    #[test]
+    fn mutated_modules_do_not_panic() {
+        // Deterministic truncations and byte flips of a small file of each family: never a panic.
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for base in [build_mod(), build_xm(), build_s3m(), build_it()] {
+            for _ in 0..200 {
+                let mut bytes = base.clone();
+                let cut = (next_rand(&mut rng) as usize) % (bytes.len() + 1);
+                bytes.truncate(cut);
+                for _ in 0..4 {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let at = (next_rand(&mut rng) as usize) % bytes.len();
+                    bytes[at] ^= (next_rand(&mut rng) as u8) | 1;
+                }
+                let _ = import_module(&bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn tracker_quirk_tables_and_lfo_waveforms() {
+        // Each tracker's own flags.
+        assert!(Quirks::of(Tracker::Mod).protrack);
+        assert!(!Quirks::of(Tracker::Mod).arp_memory);
+        assert!(Quirks::of(Tracker::S3m).arp_memory);
+        assert!(Quirks::of(Tracker::It).vibrato_half && Quirks::of(Tracker::It).vibrato_inverse);
+        assert!(Quirks::of(Tracker::Xm).ft2_bugs);
+        // The LFO: sine peaks, the bipolar MOD square, S3M's unipolar square, and FT2's inverted ramp.
+        assert_eq!(lfo_value(Tracker::Mod, 0, 16, 1), 255.0);
+        assert_eq!(lfo_value(Tracker::Mod, 2, 8, 1), 255.0);
+        assert_eq!(lfo_value(Tracker::Mod, 2, 40, 1), -255.0);
+        assert_eq!(lfo_value(Tracker::S3m, 2, 40, 1), 0.0);
+        assert_eq!(lfo_value(Tracker::Xm, 1, 0, 1), 1.0); // FT2's ramp is upside down
+        assert_eq!(lfo_value(Tracker::Mod, 1, 0, 1), -255.0);
     }
 
     #[test]

@@ -146,7 +146,15 @@ impl<'a> Import<'a> {
                     .mixer_inserts_mut()
                     .iter_mut()
                     .find(|m| m.index == insert);
-                let effect = EffectInfo { name: name.clone(), kind, enabled: true, parameters: params, state: Vec::new() };
+                // Live-style "Enabled/On-Off": absent means on.
+                let enabled = device
+                    .child("Enabled")
+                    .map(|e| {
+                        let v = e.attr("value");
+                        v != "false" && v != "0"
+                    })
+                    .unwrap_or(true);
+                let effect = EffectInfo { name: name.clone(), kind, enabled, parameters: params, state: Vec::new() };
                 match m {
                     Some(m) => m.effects.push(effect),
                     None => sink.set_mixer_insert(MixerInsertInfo { index: insert, name: channel_name.into(), effects: vec![effect], ..Default::default() }),
@@ -627,7 +635,7 @@ mod tests {
   <Track id="t1" name="Synth" contentType="notes">
    <Channel id="c1" name="Synth" role="regular">
     <Volume value="0.5" unit="linear"/><Pan value="-0.25"/>
-    <Devices><Vst3Plugin deviceName="Serum" pluginName="Serum"/><Equalizer deviceName="Equalizer"/></Devices>
+    <Devices><Vst3Plugin deviceName="Serum" pluginName="Serum"/><Equalizer deviceName="Equalizer"><Enabled value="false"/></Equalizer></Devices>
    </Channel>
   </Track>
   <Track id="t2" name="Audio" contentType="audio">
@@ -697,6 +705,20 @@ mod tests {
         assert_eq!(song.automations[0].points, vec![(0, 0.25), (1920, 1.0)]);
         assert_eq!(song.markers[0].name, "End");
         assert!(song.mixer_inserts.iter().any(|m| m.index == 0));
+        // A device's Enabled/On-Off is its effect's enabled flag.
+        let equalizer = song
+            .mixer_inserts
+            .iter()
+            .flat_map(|m| &m.effects)
+            .find(|e| e.name == "Equalizer")
+            .expect("equalizer");
+        assert!(!equalizer.enabled);
+        let serum = song
+            .mixer_inserts
+            .iter()
+            .flat_map(|m| &m.effects)
+            .find(|e| e.name == "Serum");
+        assert!(serum.map(|e| e.enabled).unwrap_or(true));
     }
 
     #[test]

@@ -25,7 +25,10 @@
     (old and new) with keymaps and envelopes, IT pattern masks with their last-value reuse, IT214/IT215
     compressed samples (the `itsex` bit-stream decoder, 8- and 16-bit, mono and stereo), notes with their life
     (next note / note cut / key off), the shared order walk (position jumps, breaks, pattern loops and delays,
-    speed/tempo, each format's own effect numbering), a tick player that applies arpeggio, vibrato, tremolo,
+    speed/tempo, each format's own effect numbering), the per-tracker quirk set (ProTracker's first-frame
+    rules, FT2's ramp and separate porta memories, S3M's unipolar square and arpeggio memory, IT's half /
+    inverted vibrato and unified slide memory, fine slides, retrigger and envelope-reset rules), a tick player
+    that applies arpeggio, vibrato, tremolo,
     volume slides, portamento up/down/tone-porta, note delay/cut, key-off, retrigger and the XM/IT instrument
     envelopes to the sounding channels and writes its pitch / volume / pan / retrigger curves as automation
     lanes (`PARAM_PITCH_CENTS` / `PARAM_VOLUME` / `PARAM_PAN` / `PARAM_RETRIG`), sample offsets on the notes
@@ -52,12 +55,12 @@
   drives libxmp-lite's *player* and samples its per-frame pitch and volume. This crate ports the effect laws that
   move a sounding note (arpeggio, vibrato, tremolo, volume slides, porta up/down/tone-porta, note delay/cut,
   key-off), retrigger (as a mark lane) and the XM/IT instrument envelopes, and writes them as pitch / volume /
-  pan / retrigger automation plus the note's sample offset; the tracker-specific quirks are still counted in the
-  summary as the C++ report classifies them. S3M / IT are decoded here too (their loaders and sample decompressor
+  pan / retrigger automation plus the note's sample offset, with each tracker's own quirk rules in the LFO and
+  frame handling; the summary still carries the C++ report's classification of every effect. S3M / IT are decoded here too (their loaders and sample decompressor
   are ported). For `BandImport` the built-in synth is a named
   preset (`InstrumentInfo::preset`) rather than engine parameter data, and the instrument/effect plugins are
   reported as not converted, as the C++ report does.
-- **tested**: `cargo test -p lynx-formats` → 70 passing unit tests:
+- **tested**: `cargo test -p lynx-formats` → 78 passing unit tests:
   - gzip CRC/round trip and a corrupted-byte rejection; XML DOM (entities, CDATA, BOM, UTF-8 values, errors);
     ZIP write→read round trip, the deflated foreign-writer fixture, CRC detection and truncation.
   - FLP: write→parse round trip, trial-save scrambling byte-for-byte against an independent implementation,
@@ -72,8 +75,11 @@
     tempo change, clip), the IT bit-stream decompressor on a delta-coded block (and its truncation error), the
     tick player's applied effects (a MOD with arpeggio / volume slide / vibrato / porta up becoming pitch and
     volume curves, its 9xx offset memory and E9x retrigger lane, an XM whose instrument volume envelope shapes the
-    volume curve, an S3M with arpeggio + volume slide, an IT with arpeggio), and every prefix of the S3M / IT
-    bytes cut without a panic.
+    volume curve, an S3M with arpeggio + volume slide and its J00 arpeggio memory, an IT with arpeggio), the
+    per-tracker LFO tables, one test per quirk (IT unified slide memory, FT2's separate porta memory,
+    fine pitch / volume slides), and every prefix of a MOD / XM / S3M / IT cut without a panic (plus garbage
+    headers and impossible instrument counts); a fuzz-style pass of deterministic truncations and byte flips of
+    MOD / XM / S3M / IT / FLP / ALS files, which must return an error rather than panic.
   - BandImport: preset/drum classification, the fader curve inverse, a full track/region/marker import, and the
     package error path.
   - FlpImport: metadata, channels/samples/instruments (with FL's parameters), PPQ-rescaled patterns and notes,
@@ -96,12 +102,12 @@
     automation points, marker), and an export→parse→import round trip.
 - **remaining**: the deeper device-specific DSP conversions of the ALS / LMMS / DAWproject device families
   (every device is kept as its named kind with all its saved parameters; mappings the boundary can express are
-  done, the rest is reported). In the tracker player, the tracker-specific quirks are still counted rather than
-  applied.
+  done, the rest is reported). In the tracker player the least common quirk branches (e.g. stray tone-portamento
+  direction) are still approximated; the effect, memory, fine-slide, retrigger and envelope rules are ported.
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 172 tests, all green.
+`cargo test -p lynx-core`: 201 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
@@ -114,8 +120,10 @@ EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `playlist.rs`, `
 (VideoTrack / VideoSettings, their helpers and `ticksForSeconds`), `tempomap.rs`, `fade_defaults.rs`,
 `patternblocks.rs` (the model / Playlist tools), `sections.rs`, `session_ids.rs`, `songstats.rs`,
 `songwrap.rs`, `synthparams.rs`, `samplerparam.rs`, `songbytes.rs`, `songfade.rs`, `pdc.rs` (the
-plan), `markerplan.rs` (playback plan and marker commands) and `voltage.rs` (the Voltage
-Controller's state), and `song.rs`: the complete `Song` struct with
+plan), `markerplan.rs` (playback plan and marker commands), `voltage.rs` (the Voltage
+Controller's state), `arrangeops.rs`, `rangeedit.rs`, `chordlane.rs` (the model and time commands),
+`noteedit.rs` (the Playlist time commands and track folders), `mixerops.rs` (the insert
+allocation), `history.rs` (describeChange) and `eventedit.rs`, and `song.rs`: the complete `Song` struct with
 its defaults, arrangements (select / add / remove), markers / sections / chords, target and clip-list
 passes, performance zone, slot activity, initial values, channel and pattern removal, song length,
 bars, the mixer insert allocation, the routing group (routes / levels / pre / canRoute / setRoute /
@@ -126,11 +134,11 @@ and swingDelay are in too.
 
 Remaining: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
 controller, Soundfont, the FL engines of ModelParams), save/load and metadata, the audio-thread
-`DelayLine` of Pdc, and the modules ModelParams, ControllerProfile, RangeEdit (needs ArrangeOps),
-PlaylistOps, MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform), History
-(needs UndoNames), Scheduler, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid,
-NoteEdit, plus the PatternBlocks tools that need RackOps / PlaylistTrackOps and SectionOps (needs
-ArrangeOps). ValueMath is ported in lynx-platform.
+`DelayLine` of Pdc, EventEdit's `applyLfo` (needs the Piano roll LFO from lynx-platform), and the
+modules ModelParams, PlaylistOps, the rest of MixerOps / RackOps / NoteEdit,
+Scheduler, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid, plus the PatternBlocks
+tools that need RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform;
+LayoutStyle and UndoNames are in (`layoutstyle.rs`, `undonames.rs`, `controllerprofile.rs`).
 
 Working notes: `rust/parity/song-port-notes.md`.
 

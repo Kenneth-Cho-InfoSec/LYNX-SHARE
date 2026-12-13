@@ -91,8 +91,34 @@ Rust: `crates/lynx-core/src/song/`.
   defaults), `parse` / `write`, `offsetOf` / `scaleOf`, `applyRange`, `pitchValue`, `paramName` /
   `paramValue` / `setParamValue`, `sourceName`, `outputName` (the engine instrument is not in this
   crate).
+- `chordlane.rs` (`core/ChordLane.h`, the model and time commands): `wrap12`, `indexAt`,
+  `indexOfUid`, `newUid`, `normalize`, `clearRange`, `put`, `insertTime`, `deleteTime`, `piece`,
+  `pastePiece`.
+- `noteedit.rs` (`core/NoteEdit.{h,cpp}`, the Playlist half and folders): `trimStart`, `slip`,
+  `insertTime`, `sliceInsertTime`, `trimTime`, `deleteTime`, `folderDepth`, `folderParent`,
+  `folderEnd`, `folderChildren`, `isGroupHeader`, `groupHeaderOf`, `groupMembers`,
+  `isFoldedAway`, `normalizeFolders`.
+- `mixerops.rs` (`core/MixerOps.h`, the insert allocation): `roomForInserts`, `ensureInsert`,
+  `routeChannel`.
+- `arrangeops.rs` (`core/ArrangeOps.h`): `scaleLoop`, `setLoop`, `laneAutomations`, the `detail`
+  helpers, `insertLaneTime`, `deleteLaneTime`, `cropped`, `TimeClip` / `Lane`, `copyTime`,
+  `pasteTime`, `deleteTime`, `cutTime`, `duplicateTime`, `cropClips`, `isFolded`, `setFolded`,
+  `setAllFolded`, `carryLaneAutomation`, `Group`, `groupOf`, `insertOf`, `busMembers`,
+  `groupBus`, `makeGroupBus`, `leaveGroupBus`.
+- `rangeedit.rs` (`core/RangeEdit.h`): `fromCorners`, `laneAutomations`, `laneOwner`,
+  `RangeClip` / `Lane`, `inRange`, `copyRange`, `clearCurve`, `trackExists`, `clearRange`,
+  `cutRange`, `pastedRange`, `pasteRange`, `duplicateRange`, `splitAtRange`, `moveRange`,
+  `renderClips`, the Pattern layout flag.
+- `history.rs` (`core/History.{h,cpp}`): `ChangeLabel`, the `same*` comparators, `noteAction`,
+  `clipAction`, `deletedChannel`, `pointAction`, `describeChange`, `describeChangeText`,
+  `keepProjectClock`.
+- `eventedit.rs` (`core/EventEdit.{h,cpp}`): `findLane` / `findLaneMut`, `laneFor`,
+  `removeEmptyLanes`, `setEvent`, `erase`, `fill`, `line`, `scale`, `randomize` (std::mt19937 as
+  libstdc++ draws it), `toAutomationPoints` (`applyLfo` needs lynx-platform's Piano roll LFO).
 - crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
-  `typedvalue.rs` (`core/TypedValue.h`).
+  `typedvalue.rs` (`core/TypedValue.h`), `layoutstyle.rs` (`core/LayoutStyle.h`),
+  `undonames.rs` (`core/UndoNames.h`), `controllerprofile.rs` (`core/ControllerProfile.h`: the
+  whole profile model, the file parser, the Library and the embedded built-in profiles).
 
 ## Methods done
 
@@ -134,10 +160,8 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
   - automation: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
     controller, Soundfont, the FL engines of ModelParams); the Voltage Controller's is in.
   - save/load and metadata (`Song` fields are ready for it).
-- Modules still open: ModelParams, ControllerProfile, RangeEdit (needs ArrangeOps),
-  PlaylistOps, MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform),
-  History (needs UndoNames), Scheduler, Performance, ClipLauncher, SessionOps, TrackClips,
-  TrackerGrid, NoteEdit; Pdc's audio-thread `DelayLine`; the PatternBlocks tools that need
-  RackOps / PlaylistTrackOps and SectionOps (needs ArrangeOps). ValueMath is ported in
-  lynx-platform.
+- Modules still open: ModelParams, PlaylistOps, the rest of MixerOps /
+  RackOps / NoteEdit, EventEdit's `applyLfo`, Scheduler, Performance, ClipLauncher, SessionOps,
+  TrackClips, TrackerGrid; Pdc's audio-thread `DelayLine`; the PatternBlocks tools that need
+  RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform.
 - tests/*Tests.inc is the spec; the index is rust/parity/test-index.tsv.
