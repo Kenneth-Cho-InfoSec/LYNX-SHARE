@@ -5,6 +5,8 @@ pub mod audio_capture;
 pub mod audio_edit;
 pub mod audio_to_midi;
 pub mod audio_edit_tools;
+pub mod comping;
+pub mod performance;
 pub mod live_event_queue;
 pub mod overload_guard;
 pub mod stretch_defer;

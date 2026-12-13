@@ -1779,3 +1779,171 @@ impl VoicePitchShifter {
         self.engine.as_ref().map_or(0, |e| e.output_latency())
     }
 }
+
+// --- the rack's stock of fresh voice pitch shifters --------------------------------------------------------------
+
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// The rack's stock of fresh voice pitch shifters, by analysis-block kind.
+pub struct ShifterStock {
+    rate: f64,
+    makes_on_demand: bool,
+    slots: [Mutex<Vec<Option<VoicePitchShifter>>>; 2],
+    wanted: Mutex<[usize; 2]>,
+    fill: Mutex<()>,
+    misses: std::sync::atomic::AtomicI32,
+    taken: std::sync::atomic::AtomicI32,
+}
+
+impl ShifterStock {
+    pub const KINDS: usize = 2;
+    pub const CAPACITY: usize = 128;
+    pub const LIVE_RESERVE: usize = 4;
+
+    pub fn kind_of(method: StretchMethod) -> usize {
+        if method == StretchMethod::Transients || method == StretchMethod::Beats { 1 } else { 0 }
+    }
+
+    pub fn new(sample_rate: f64, offline: bool) -> Arc<Self> {
+        let stock = Arc::new(Self {
+            rate: sample_rate,
+            makes_on_demand: offline && !shifterstock::strict(),
+            slots: [Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+            wanted: Mutex::new([0, 0]),
+            fill: Mutex::new(()),
+            misses: std::sync::atomic::AtomicI32::new(0),
+            taken: std::sync::atomic::AtomicI32::new(0),
+        });
+        shifterstock::enlist(&stock);
+        stock
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.rate
+    }
+    pub fn offline(&self) -> bool {
+        self.makes_on_demand
+    }
+
+    /// A fresh shifter of that kind (not from the stock).
+    pub fn make(&self, kind: usize) -> VoicePitchShifter {
+        let mut s = VoicePitchShifter::new();
+        s.allocate(self.rate, if kind == 1 { StretchMethod::Transients } else { StretchMethod::General });
+        s
+    }
+
+    pub fn max_prime_length(&self, kind: usize) -> i32 {
+        self.make(kind).max_prime_length()
+    }
+    pub fn max_clip_prime_length(&self, kind: usize) -> i32 {
+        self.make(kind).max_clip_prime_length()
+    }
+
+    pub fn set_reserve(&self, kind: usize, count: usize) {
+        let _l = self.fill.lock().unwrap();
+        self.wanted.lock().unwrap()[kind.min(1)] = count.min(Self::CAPACITY);
+    }
+
+    pub fn top_up(&self) {
+        let _l = self.fill.lock().unwrap();
+        let wanted = *self.wanted.lock().unwrap();
+        for kind in 0..Self::KINDS {
+            let mut slots = self.slots[kind].lock().unwrap();
+            let mut missing = wanted[kind].saturating_sub(slots.iter().filter(|s| s.is_some()).count());
+            if missing == 0 {
+                continue;
+            }
+            for slot in slots.iter_mut() {
+                if missing == 0 {
+                    break;
+                }
+                if slot.is_none() {
+                    *slot = Some(self.make(kind));
+                    missing -= 1;
+                }
+            }
+            while missing > 0 && slots.len() < Self::CAPACITY {
+                slots.push(Some(self.make(kind)));
+                missing -= 1;
+            }
+        }
+    }
+
+    pub fn take(&self, kind: usize) -> Option<VoicePitchShifter> {
+        let kind = kind.min(1);
+        {
+            let mut slots = self.slots[kind].lock().unwrap();
+            for slot in slots.iter_mut() {
+                if let Some(s) = slot.take() {
+                    self.taken.fetch_add(1, Ordering::Relaxed);
+                    return Some(s);
+                }
+            }
+        }
+        if self.makes_on_demand {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+            return Some(self.make(kind));
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    pub fn ready(&self, kind: usize) -> usize {
+        self.slots[kind.min(1)].lock().unwrap().iter().filter(|s| s.is_some()).count()
+    }
+    pub fn missed(&self) -> i32 {
+        self.misses.load(Ordering::Relaxed)
+    }
+    pub fn handed_out(&self) -> i32 {
+        self.taken.load(Ordering::Relaxed)
+    }
+}
+
+pub mod shifterstock {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn registry() -> &'static Mutex<Vec<Weak<ShifterStock>>> {
+        static REGISTRY: OnceLock<Mutex<Vec<Weak<ShifterStock>>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// The stocks register themselves (weakly) for `topUpAll`.
+    pub fn enlist(stock: &Arc<ShifterStock>) {
+        let mut r = registry().lock().unwrap();
+        r.retain(|w| w.strong_count() > 0);
+        if r.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(stock))) {
+            return;
+        }
+        r.push(Arc::downgrade(stock));
+    }
+
+    /// Every live rack's stock refilled to its reserve.
+    pub fn top_up_all() {
+        let live: Vec<Arc<ShifterStock>> = {
+            let r = registry().lock().unwrap();
+            r.iter().filter_map(|w| w.upgrade()).collect()
+        };
+        for s in live {
+            s.top_up();
+        }
+    }
+
+    fn planned_flag() -> &'static AtomicBool {
+        static PLANNED: OnceLock<AtomicBool> = OnceLock::new();
+        PLANNED.get_or_init(|| {
+            let on = std::env::var("LYNX_SHIFTER_STOCK").map_or(true, |e| !e.starts_with('0'));
+            AtomicBool::new(on)
+        })
+    }
+    pub fn planned() -> bool {
+        planned_flag().load(Ordering::Relaxed)
+    }
+    pub fn set_planned(on: bool) {
+        planned_flag().store(on, Ordering::Relaxed);
+    }
+    pub fn strict() -> bool {
+        static STRICT: OnceLock<bool> = OnceLock::new();
+        *STRICT.get_or_init(|| std::env::var("LYNX_SHIFTER_STRICT").is_ok_and(|e| e.starts_with('1')))
+    }
+}

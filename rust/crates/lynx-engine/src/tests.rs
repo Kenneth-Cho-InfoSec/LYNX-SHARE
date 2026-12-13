@@ -2087,6 +2087,106 @@ mod audio_to_midi_tests {
         }
         assert!(a2m::drum_hits(&[], rate, &a2m::DrumOptions::default()).is_empty());
     }
+
+    // tests/AudioToMidi189bTests.inc: a2m189b_the_pattern_lands_under_the_clip
+    #[test]
+    fn the_pattern_lands_under_the_clip() {
+        use lynx_core::song::{
+            ChannelDef, Clip, ClipKind, InstrumentKind, PlaylistTrack, Song, PPQ, TICKS_PER_STEP,
+        };
+        let ppq = PPQ;
+        let mut song = Song::default();
+        song.channels.push(ChannelDef {
+            name: "loop".into(),
+            instrument: InstrumentKind::AudioClip,
+            sample_path: "/x/loop.wav".into(),
+            ..Default::default()
+        });
+        let clip = Clip {
+            kind: ClipKind::Audio,
+            channel: 0,
+            track: 2,
+            start: 4 * ppq,
+            length: 8 * ppq,
+            offset: ppq,
+            ..Default::default()
+        };
+        song.playlist.push(clip.clone());
+        song.playlist.push(Clip { track: 3, ..Default::default() });
+        song.playlist_tracks.resize(4, PlaylistTrack::default());
+
+        // 120 BPM, 44.1 kHz: one beat = 22050 frames
+        let timing = a2m::ClipTiming {
+            sample_rate: 44100.0,
+            zero_frame: 0.0,
+            frames_per_tick: 22050.0 / ppq as f64,
+            span_frames: 22050.0 * 16.0,
+            backwards: false,
+        };
+        let first = 22050;
+        let notes = [
+            a2m::Note { start: 0.0, end: 0.25, key: 60, velocity: 0.5, bends: vec![] },
+            a2m::Note { start: 1.0, end: 1.5, key: 64, velocity: 0.9, bends: vec![] },
+            a2m::Note { start: -0.6, end: -0.55, key: 70, velocity: 0.5, bends: vec![] },
+            a2m::Note { start: 3.9, end: 9.0, key: 67, velocity: 0.5, bends: vec![] },
+        ];
+        let names = a2m::Names {
+            pattern: "loop - Melody".into(),
+            channel: "loop - Melody".into(),
+            kick: "Kick".into(),
+            snare: "Snare".into(),
+            hat: "Hat".into(),
+        };
+        let place = a2m::Placement::default();
+        assert_eq!(
+            a2m::add_clip_pattern(&mut song, 0, "/x/other.wav", a2m::Mode::Melody, &notes, first, &timing, &names, &place),
+            -1
+        );
+        let pattern = a2m::add_clip_pattern(&mut song, 0, "/x/loop.wav", a2m::Mode::Melody, &notes, first, &timing, &names, &place);
+        assert_eq!(pattern, song.patterns.len() as i32 - 1);
+        let p = &song.patterns[pattern as usize];
+        assert_eq!(p.name, "loop - Melody");
+        assert_eq!(p.notes.size(), 3); // (the one before the clip is left out)
+        assert!(p.notes[0].start == 0 && p.notes[0].length == ppq / 2 && p.notes[0].key == 60);
+        assert!(p.notes[1].start == 2 * ppq && p.notes[1].length == ppq);
+        assert!(p.notes[2].start == (3.9 * 2.0 * ppq as f64).round() as i64);
+        assert_eq!(p.notes[2].start + p.notes[2].length, 8 * ppq); // cut at the clip's end
+        assert!(song.channels.size() == 2);
+        assert_eq!(song.channels[1].instrument, InstrumentKind::Synth);
+        assert_eq!(song.channels[1].name, "loop - Melody");
+        assert_eq!(p.notes[0].channel, 1);
+        // a new track right under the audio clip; the clips below move down
+        assert_eq!(song.playlist[1].track, 4);
+        let added = song.playlist[song.playlist.size() - 1].clone();
+        assert!(added.kind == ClipKind::Pattern && added.pattern == pattern && added.track == 3);
+        assert!(added.start == clip.start && added.length == clip.length);
+
+        // drums: Kick, Snare and Hat channels, one step-long note per hit on the step grid's key
+        let hits = [
+            a2m::Note { start: 0.0, end: 0.06, key: a2m::KICK_KEY, velocity: 1.0, bends: vec![] },
+            a2m::Note { start: 0.5, end: 0.56, key: a2m::SNARE_KEY, velocity: 0.8, bends: vec![] },
+            a2m::Note { start: 0.75, end: 0.81, key: a2m::HAT_KEY, velocity: 0.5, bends: vec![] },
+        ];
+        let drums = a2m::add_clip_pattern(&mut song, 0, "/x/loop.wav", a2m::Mode::Drums, &hits, first, &timing, &names, &place);
+        assert!(drums >= 0 && song.channels.size() == 5);
+        assert_eq!(song.channels[2].instrument, InstrumentKind::Kick);
+        assert_eq!(song.channels[3].instrument, InstrumentKind::Snare);
+        assert_eq!(song.channels[4].instrument, InstrumentKind::Hat);
+        let d = &song.patterns[drums as usize];
+        assert!(d.notes.size() == 3 && d.notes[0].channel == 2 && d.notes[1].channel == 3 && d.notes[2].channel == 4);
+        assert!(d.notes[1].key == 60 && d.notes[1].length == TICKS_PER_STEP && d.notes[1].start == ppq);
+
+        // a clip that plays backwards mirrors the times
+        let mut backwards = timing;
+        backwards.backwards = true;
+        let clip_first = a2m::clip_frames(&clip, &backwards, 22050 * 16);
+        assert_eq!(clip_first.first, 22050 * 16 - 9 * 22050);
+        assert_eq!(clip_first.count, 8 * 22050);
+
+        // an audio clip channel cannot play the notes
+        assert!(!a2m::can_play_notes(&song.channels[0]));
+        assert!(a2m::can_play_notes(&song.channels[1]));
+    }
 }
 
 // ---------------------------------------------------------------- TimeStretch.cpp wrapper (tests/Warp190ikTests.inc,
@@ -2318,5 +2418,482 @@ mod time_stretch_wrapper_tests {
         let f = peak_freq(&out.left, rate, 300.0, 600.0);
         let cents = 1200.0 * (f / 440.0).log2();
         assert!(cents.abs() < 30.0, "{f} Hz = {cents} cents");
+    }
+}
+
+// ---------------------------------------------------------------- ShifterStock (TimeStretch.cpp)
+
+// ---------------------------------------------------------------- Performance.cpp (tests/PerfMode165Tests.inc)
+
+mod performance_tests {
+    use crate::performance as perf;
+    use lynx_core::song::links::{Motion, Sync, TrackPerformance};
+    use lynx_core::song::pattern::Pattern;
+    use lynx_core::song::project::PlayMode;
+    use lynx_core::song::{ChannelDef, Clip, Marker, Note, PlaylistTrack, Song, PPQ};
+
+    fn zone_song() -> Song {
+        let mut s = Song::default();
+        s.bpm = 120.0;
+        s.channels.resize(1, ChannelDef::default());
+        for p in 0..3 {
+            let mut pattern = Pattern::default();
+            pattern.name = format!("P{p}");
+            let n = Note { key: 60 + 2 * p, length: PPQ / 2, ..Default::default() };
+            pattern.notes.push(n);
+            pattern.length_ticks = 4 * PPQ;
+            s.patterns.push(pattern);
+        }
+        for k in 0..3 {
+            s.playlist.push(Clip { pattern: k, track: 0, start: k as i64 * 4 * PPQ, length: 4 * PPQ, ..Default::default() });
+        }
+        s.playlist.push(Clip { pattern: 0, track: 1, start: 16 * PPQ, length: 4 * PPQ, ..Default::default() });
+        s.add_marker(Marker { tick: 16 * PPQ, action: Marker::SONG_START, ..Default::default() });
+        s.mode = PlayMode::Song;
+        s.performance_mode = true;
+        s.playlist_tracks.resize(2, PlaylistTrack::default());
+        s
+    }
+
+    struct Run {
+        song: Song,
+        zone: Vec<i32>,
+        live: perf::Live,
+        player: perf::Player,
+        clock: f64,
+    }
+    const BLOCK: f64 = 120.0;
+
+    impl Run {
+        fn new(song: Song) -> Self {
+            let zone = perf::zone_clips(&song);
+            Self { song, zone, live: perf::Live::default(), player: perf::Player::default(), clock: 0.0 }
+        }
+        fn command(&self, kind: perf::CommandType, track: i32, clip_start: i64) {
+            self.live.commands.push(perf::Command { kind, track, clip_start, ..Default::default() });
+        }
+        fn run_to(&mut self, until: f64) {
+            while self.clock < until - 1.0e-9 {
+                let clock = self.clock;
+                self.player.process(&self.song, &self.zone, Some(&mut self.live), clock, clock, BLOCK, true);
+                self.clock += BLOCK;
+            }
+        }
+        fn playing(&self, track: i32) -> i64 {
+            self.player.playing_on(track)
+        }
+    }
+
+    #[test]
+    fn zone_from_start_marker() {
+        let s = zone_song();
+        assert_eq!(s.performance_zone_end(), 16 * PPQ);
+        assert_eq!(perf::zone_clips(&s).len(), 3);
+    }
+
+    #[test]
+    fn trigger_sync_tolerant_and_queue() {
+        // FL defaults: 4 beats, tolerant. 600 ticks in: past the tolerance (1/8 of 4 beats = 480)
+        let mut r = Run::new(zone_song());
+        r.run_to(600.0);
+        r.command(perf::CommandType::Press, 0, 4 * PPQ);
+        r.run_to(720.0);
+        assert_eq!(r.playing(0), -1); // waits for the next 4-beat point
+        assert_eq!(r.live.tracks[0].pending.load(std::sync::atomic::Ordering::Relaxed), 4 * PPQ);
+        r.run_to(4.0 * PPQ as f64 + 120.0);
+        assert_eq!(r.playing(0), 4 * PPQ);
+
+        // a quarter beat late: tolerated, starts now, a quarter beat into the clip
+        let mut r = Run::new(zone_song());
+        r.run_to(4.0 * PPQ as f64 + 240.0);
+        r.command(perf::CommandType::Press, 0, 0);
+        r.run_to(4.0 * PPQ as f64 + 360.0);
+        assert_eq!(r.playing(0), 0);
+        assert!((r.live.tracks[0].progress() - 240.0 / (4 * PPQ) as f32).abs() < 0.01);
+
+        // not tolerant: the next grid point
+        let mut s = zone_song();
+        s.playlist_tracks[0].performance.tolerant = false;
+        let mut r = Run::new(s);
+        r.run_to(4.0 * PPQ as f64 + 240.0);
+        r.command(perf::CommandType::Press, 0, 0);
+        r.run_to(4.0 * PPQ as f64 + 360.0);
+        assert_eq!(r.playing(0), -1);
+        r.run_to(8.0 * PPQ as f64 + 120.0);
+        assert_eq!(r.playing(0), 0);
+
+        // queue: after the playing clip's pass
+        let mut s = zone_song();
+        s.playlist_tracks[0].performance.trigger_sync = Sync::Off;
+        s.playlist_tracks[0].performance.queue = true;
+        let mut r = Run::new(s);
+        r.command(perf::CommandType::Press, 0, 0);
+        r.run_to(240.0);
+        assert_eq!(r.playing(0), 0);
+        r.command(perf::CommandType::Press, 0, 8 * PPQ);
+        r.run_to(2.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 0);
+        r.run_to(4.0 * PPQ as f64 + 120.0);
+        assert_eq!(r.playing(0), 8 * PPQ);
+    }
+
+    #[test]
+    fn motions() {
+        fn with(motion: Motion) -> Song {
+            let mut s = zone_song();
+            s.playlist_tracks[0].performance.motion = motion;
+            s.playlist_tracks[0].performance.trigger_sync = Sync::Off;
+            s
+        }
+        let mut r = Run::new(with(Motion::Stay));
+        r.command(perf::CommandType::Press, 0, 0);
+        r.run_to(13.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 0); // loops on
+
+        let mut r = Run::new(with(Motion::OneShot));
+        r.command(perf::CommandType::Press, 0, 0);
+        r.run_to(2.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 0);
+        r.run_to(5.0 * PPQ as f64);
+        assert_eq!(r.playing(0), -1); // once
+
+        let mut r = Run::new(with(Motion::MarchWrap));
+        r.command(perf::CommandType::Press, 0, 0);
+        r.run_to(5.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 4 * PPQ);
+        r.run_to(9.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 8 * PPQ);
+        r.run_to(13.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 0); // wraps to the first
+
+        let mut r = Run::new(with(Motion::MarchStay));
+        r.command(perf::CommandType::Press, 0, 8 * PPQ);
+        r.run_to(9.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 8 * PPQ); // the last one stays
+
+        let mut r = Run::new(with(Motion::MarchStop));
+        r.command(perf::CommandType::Press, 0, 4 * PPQ);
+        r.run_to(5.0 * PPQ as f64);
+        assert_eq!(r.playing(0), 8 * PPQ);
+        r.run_to(9.0 * PPQ as f64);
+        assert_eq!(r.playing(0), -1); // stops after the last
+    }
+}
+
+mod shifter_stock_tests {
+    use crate::time_stretch::{shifterstock, ShifterStock};
+
+    #[test]
+    fn stock_reserves_takes_and_misses() {
+        let stock = ShifterStock::new(44100.0, false);
+        assert!(!stock.offline());
+        stock.set_reserve(0, 2);
+        stock.top_up();
+        assert_eq!(stock.ready(0), 2);
+        assert!(stock.take(0).is_some());
+        assert_eq!(stock.ready(0), 1);
+        assert!(stock.take(0).is_some());
+        assert_eq!(stock.ready(0), 0);
+        assert!(stock.take(0).is_none());
+        assert_eq!(stock.missed(), 1);
+        assert_eq!(stock.handed_out(), 2);
+        // the other kind was not reserved
+        assert_eq!(stock.ready(1), 0);
+        assert!(stock.max_prime_length(0) > 0);
+        assert!(stock.max_clip_prime_length(0) >= stock.max_prime_length(0));
+    }
+
+    #[test]
+    fn offline_stock_makes_on_demand() {
+        let stock = ShifterStock::new(44100.0, true);
+        assert!(stock.offline());
+        assert!(stock.take(1).is_some());
+        assert_eq!(stock.missed(), 0);
+        assert_eq!(ShifterStock::kind_of(crate::time_stretch::StretchMethod::Beats), 1);
+        assert_eq!(ShifterStock::kind_of(crate::time_stretch::StretchMethod::Tones), 0);
+    }
+
+    #[test]
+    fn top_up_all_refills_every_live_stock() {
+        let stock = ShifterStock::new(44100.0, false);
+        stock.set_reserve(1, 1);
+        shifterstock::top_up_all();
+        assert_eq!(stock.ready(1), 1);
+        assert!(shifterstock::planned());
+        shifterstock::set_planned(false);
+        assert!(!shifterstock::planned());
+        shifterstock::set_planned(true);
+    }
+}
+
+// ---------------------------------------------------------------- AudioToMidi, the Song-writing half
+// (tests/AudioToMidi189bTests.inc a2m189b_the_pattern_lands_under_the_clip)
+
+#[test]
+fn a2m_pattern_lands_under_the_clip() {
+    use crate::audio_to_midi as a2m;
+    use lynx_core::song::{ChannelDef, Clip, ClipKind, InstrumentKind, Song, PPQ};
+    let mut song = Song::default();
+    let audio_channel = ChannelDef {
+        name: "loop".to_string(),
+        instrument: InstrumentKind::AudioClip,
+        sample_path: "/x/loop.wav".to_string(),
+        ..ChannelDef::default()
+    };
+    song.channels.push(audio_channel);
+    let clip = Clip {
+        kind: ClipKind::Audio,
+        channel: 0,
+        track: 2,
+        start: 4 * PPQ,
+        length: 8 * PPQ,
+        offset: PPQ, // the clip starts one beat into the file
+        ..Clip::default()
+    };
+    song.playlist.push(clip.clone());
+    song.playlist.push(Clip { track: 3, ..Clip::default() });
+
+    // 120 BPM, 44.1 kHz: one beat = 22050 frames
+    let timing = a2m::ClipTiming {
+        sample_rate: 44100.0,
+        frames_per_tick: 22050.0 / PPQ as f64,
+        span_frames: 22050.0 * 16.0,
+        ..Default::default()
+    };
+    let first = 22050i64; // the analysed audio starts at the clip's first frame
+    let notes = vec![
+        a2m::Note { start: 0.0, end: 0.25, key: 60, velocity: 0.5, ..Default::default() },
+        a2m::Note { start: 1.0, end: 1.5, key: 64, velocity: 0.9, ..Default::default() },
+        a2m::Note { start: -0.6, end: -0.55, key: 70, velocity: 0.5, ..Default::default() },
+        a2m::Note { start: 3.9, end: 9.0, key: 67, velocity: 0.5, ..Default::default() },
+    ];
+    let names = a2m::Names {
+        pattern: "loop - Melody".to_string(),
+        channel: "loop - Melody".to_string(),
+        kick: "Kick".to_string(),
+        snare: "Snare".to_string(),
+        hat: "Hat".to_string(),
+    };
+    let place = a2m::Placement::default();
+    assert_eq!(a2m::add_clip_pattern(&mut song, 0, "/x/other.wav", a2m::Mode::Melody, &notes, first, &timing, &names, &place), -1);
+    let pattern = a2m::add_clip_pattern(&mut song, 0, "/x/loop.wav", a2m::Mode::Melody, &notes, first, &timing, &names, &place);
+    assert_eq!(pattern, song.patterns.len() as i32 - 1);
+    let p = &song.patterns[pattern as usize];
+    assert_eq!(p.name, "loop - Melody");
+    assert_eq!(p.notes.size(), 3); // (the one before the clip is left out)
+    assert_eq!(p.notes[0].start, 0);
+    assert_eq!(p.notes[0].length, PPQ / 2);
+    assert_eq!(p.notes[0].key, 60);
+    assert_eq!(p.notes[1].start, 2 * PPQ);
+    assert_eq!(p.notes[1].length, PPQ);
+    assert_eq!(p.notes[2].start, (3.9 * 2.0 * PPQ as f64).round() as i64);
+    assert_eq!(p.notes[2].start + p.notes[2].length, 8 * PPQ); // cut at the clip's end
+    assert_eq!(song.channels.size(), 2);
+    assert_eq!(song.channels[1].instrument, InstrumentKind::Synth);
+    assert_eq!(song.channels[1].name, "loop - Melody");
+    assert_eq!(p.notes[0].channel, 1);
+    // a new track right under the audio clip; the clips below move down
+    assert_eq!(song.playlist[1].track, 4);
+    let added = song.playlist.back().unwrap();
+    assert_eq!(added.kind, ClipKind::Pattern);
+    assert_eq!(added.pattern, pattern);
+    assert_eq!(added.track, 3);
+    assert_eq!(added.start, clip.start);
+    assert_eq!(added.length, clip.length);
+
+    // drums: Kick, Snare and Hat channels, one step-long note per hit on the step grid's key
+    let hits = vec![
+        a2m::Note { start: 0.0, end: 0.06, key: a2m::KICK_KEY, velocity: 1.0, ..Default::default() },
+        a2m::Note { start: 0.5, end: 0.56, key: a2m::SNARE_KEY, velocity: 0.8, ..Default::default() },
+        a2m::Note { start: 0.75, end: 0.81, key: a2m::HAT_KEY, velocity: 0.5, ..Default::default() },
+    ];
+    let drums = a2m::add_clip_pattern(&mut song, 0, "/x/loop.wav", a2m::Mode::Drums, &hits, first, &timing, &names, &place);
+    assert!(drums >= 0);
+    assert_eq!(song.channels.size(), 5);
+    assert_eq!(song.channels[2].instrument, InstrumentKind::Kick);
+    assert_eq!(song.channels[3].instrument, InstrumentKind::Snare);
+    assert_eq!(song.channels[4].instrument, InstrumentKind::Hat);
+    let d = &song.patterns[drums as usize];
+    assert_eq!(d.notes.size(), 3);
+    assert_eq!(d.notes[0].channel, 2);
+    assert_eq!(d.notes[1].channel, 3);
+    assert_eq!(d.notes[2].channel, 4);
+    assert_eq!(d.notes[1].key, 60);
+    assert_eq!(d.notes[1].length, lynx_core::song::TICKS_PER_STEP);
+    assert_eq!(d.notes[1].start, PPQ);
+
+    // a clip that plays backwards mirrors the times
+    let timing = a2m::ClipTiming { backwards: true, ..timing };
+    let clip_first = a2m::clip_frames(&clip, &timing, 22050 * 16);
+    assert_eq!(clip_first.first, 22050 * 16 - 9 * 22050);
+    assert_eq!(clip_first.count, 8 * 22050);
+}
+
+// ---------------------------------------------------------------- Comping (tests/Comp177Tests.inc, without takes)
+
+mod comping_tests {
+    use crate::comping as comp;
+    use lynx_core::song::{Clip, ClipKind, PlaylistTrack, Song};
+
+    fn audio_clip(track: i32, start: i64, length: i64, offset: i64) -> Clip {
+        Clip {
+            kind: ClipKind::Audio,
+            track,
+            start,
+            length,
+            offset,
+            channel: 0,
+            ..Clip::default()
+        }
+    }
+
+    /// A comp track 0 with lanes 1..3, all playing the same file region.
+    fn comp_song() -> Song {
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        song.playlist_tracks = vec![PlaylistTrack::default(); 4];
+        for t in 1..=3 {
+            song.playlist_tracks[t].grouped = true;
+        }
+        song.playlist.push(audio_clip(0, 1000, 900, 2000)); // comp plays take 3
+        song.playlist.push(audio_clip(1, 1000, 900, 0));
+        song.playlist.push(audio_clip(2, 1000, 900, 1000));
+        song.playlist.push(audio_clip(3, 1000, 900, 2000));
+        song
+    }
+
+    #[test]
+    fn groups_crossfade_ticks_and_used_ranges() {
+        let song = comp_song();
+        let g = comp::group_of(&song, 2);
+        assert!(g.valid());
+        assert_eq!((g.comp, g.first, g.last), (0, 1, 3));
+        assert_eq!(g.lanes(), 3);
+        assert!(comp::group_of(&song, 0).is_lane(3));
+        assert!(!comp::group_of(&song, 0).is_lane(0));
+        assert!(!comp::group_of(&song, 4).valid());
+        assert!(!comp::group_of(&song, -1).valid());
+        assert_eq!(comp::crossfade_ticks(&song), 10);
+        let used = comp::used_ranges(&song, &g);
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].lane, 3);
+        assert_eq!((used[0].from, used[0].to), (1000, 1900));
+    }
+
+    #[test]
+    fn swipe_makes_crossfaded_pieces_and_back() {
+        let mut song = comp_song();
+        assert!(comp::swipe(&mut song, 1, 1200, 1500));
+        let on_track: Vec<Clip> = {
+            let mut v: Vec<Clip> = song.playlist.iter().filter(|c| c.track == 0).cloned().collect();
+            v.sort_by_key(|c| c.start);
+            v
+        };
+        assert_eq!(on_track.len(), 3);
+        assert_eq!((on_track[0].start, on_track[0].end()), (1000, 1205));
+        assert_eq!(on_track[0].fade_out, 10);
+        assert_eq!(on_track[0].fade_curve, 2);
+        assert_eq!((on_track[1].start, on_track[1].end()), (1195, 1505));
+        assert_eq!((on_track[1].fade_in, on_track[1].fade_out), (10, 10));
+        assert_eq!(on_track[1].fade_curve, 3);
+        assert_eq!((on_track[2].start, on_track[2].end()), (1495, 1900));
+        assert_eq!(on_track[2].fade_curve, 1);
+        // the same swipe again changes nothing
+        assert!(!comp::swipe(&mut song, 1, 1200, 1500));
+        // another crossfade length re-applies to every switch; 0 = hard cuts
+        comp::apply_crossfades(&mut song, 0, 0);
+        let mut c: Vec<Clip> = song.playlist.iter().filter(|x| x.track == 0).cloned().collect();
+        c.sort_by_key(|x| x.start);
+        assert_eq!(c[0].end(), 1200);
+        assert_eq!(c[1].start, 1200);
+        assert_eq!(c[1].fade_in, 0);
+        comp::apply_crossfades(&mut song, 0, 40);
+        let mut c: Vec<Clip> = song.playlist.iter().filter(|x| x.track == 0).cloned().collect();
+        c.sort_by_key(|x| x.start);
+        assert_eq!(c[0].end(), 1220);
+        assert_eq!(c[1].start, 1180);
+        assert_eq!(c[1].fade_in, 40);
+        // the last take over the whole range: back to one piece
+        assert!(comp::swipe(&mut song, 3, 1000, 1900));
+        let c: Vec<Clip> = song.playlist.iter().filter(|x| x.track == 0).cloned().collect();
+        assert_eq!(c.len(), 1);
+        // invalid: the comp track itself, an empty range, a track outside any group
+        assert!(!comp::swipe(&mut song, 0, 1000, 1200));
+        assert!(!comp::swipe(&mut song, 3, 1500, 1500));
+        assert!(!comp::swipe(&mut song, 7, 1000, 1200));
+    }
+
+    #[test]
+    fn crossfade_limits_gaps_and_removal() {
+        let mut song = comp_song();
+        // a 4-tick piece gets at most a 2-tick crossfade on each side
+        assert!(comp::swipe(&mut song, 1, 1300, 1304));
+        let mut c: Vec<Clip> = song.playlist.iter().filter(|x| x.track == 0).cloned().collect();
+        c.sort_by_key(|x| x.start);
+        assert_eq!(c.len(), 3);
+        assert_eq!((c[1].fade_in, c[1].fade_out), (4, 4));
+        assert_eq!((c[1].start, c[1].end()), (1298, 1306));
+
+        // a lane with a gap: the comp is cleared where the lane has no take
+        let mut song = comp_song();
+        for clip in song.playlist.edit() {
+            if clip.track == 1 {
+                clip.length = 300; // take 1 = [1000, 1300)
+            }
+        }
+        assert!(comp::swipe(&mut song, 1, 1200, 1500));
+        let mut c: Vec<Clip> = song.playlist.iter().filter(|x| x.track == 0).cloned().collect();
+        c.sort_by_key(|x| x.start);
+        assert_eq!(c.len(), 3);
+        assert_eq!((c[1].start, c[1].end()), (1195, 1300));
+        assert_eq!(c[1].fade_out, 0);
+        assert_eq!(c[2].start, 1500);
+        assert_eq!(c[2].fade_in, 0);
+
+        // removeCrossfades puts the switches back at their centres
+        comp::remove_crossfades(&mut song, 0);
+        for clip in song.playlist.iter().filter(|x| x.track == 0) {
+            assert_eq!(clip.fade_curve & 3, 0);
+        }
+    }
+
+    #[test]
+    fn audition_check_and_flatten() {
+        let mut song = comp_song();
+        comp::set_audition(&mut song, 2);
+        let before = comp::auditioned_track(&song);
+        assert_eq!(before.lane, 2);
+        song.playlist_tracks[2].name = "renamed".to_string();
+        comp::check_audition(&mut song, &before);
+        assert_eq!(song.audition_lane, -1);
+        comp::set_audition(&mut song, 1);
+        assert_eq!(song.audition_comp, 0);
+        comp::set_audition(&mut song, -1);
+        assert_eq!(song.audition_lane, -1);
+
+        assert!(comp::can_comp(&song, 0));
+        assert!(!comp::is_comp(&song, 0));
+        assert!(comp::flatten(&mut song, 0));
+        assert_eq!(song.playlist_tracks.len(), 1);
+        assert!(song.playlist.iter().all(|c| c.track == 0));
+    }
+
+    #[test]
+    fn comp_takes_makes_a_comp_track() {
+        let mut song = comp_song();
+        let comp_track = comp::comp_takes(&mut song, 0);
+        assert_eq!(comp_track, 0);
+        assert!(song.playlist_tracks[0].comp_track);
+        assert_eq!(song.playlist_tracks[0].name, "Track 1 comp");
+        for k in 1..=3 {
+            assert!(
+                song.playlist_tracks.iter().any(|t| t.name == format!("Track 1 (take {k})")),
+                "take {k} named"
+            );
+        }
+        assert!(comp::is_take_lane(&song, 2));
+        assert!(comp::is_comp(&song, 0));
+        // the lanes are muted
+        assert!(song.playlist.iter().filter(|c| c.track > 0).all(|c| c.muted));
     }
 }

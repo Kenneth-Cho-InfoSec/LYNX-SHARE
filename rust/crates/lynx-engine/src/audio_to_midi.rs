@@ -1,13 +1,16 @@
-//! Port of `src/core/AudioToMidi.h` / `AudioToMidi.cpp`, the model-independent half: window stitching,
-//! resampling to the model rate, Basic Pitch's note creation, melody decoding, pitch bends and the drum detector.
-//!
-//! The Song-writing functions (`clipFrames`, `canPlayNotes`, `addPattern`, `addClipPattern`) are left out until
-//! lynx-core's `Song` is ready - absent, not stubbed.
+//! Port of `src/core/AudioToMidi.h` / `AudioToMidi.cpp`: window stitching, resampling to the model rate, Basic
+//! Pitch's note creation, melody decoding, pitch bends, the drum detector, and the Song-writing half
+//! (`clipFrames`, `canPlayNotes`, `addPattern`, `addClipPattern`).
 
 use std::collections::BinaryHeap;
 
 use crate::audio_edit::resample_channel_stop;
 use crate::fft::Fft;
+use lynx_core::notecurves::{NoteCurveLane, NoteCurvePoint, NoteCurves};
+use lynx_core::song::{
+    ChannelDef, Clip, ClipKind, InstrumentKind, Note as SongNote, PlaylistTrack, TICKS_PER_STEP,
+};
+use lynx_core::song::pattern::Pattern;
 
 pub const MODEL_RATE: f64 = 22050.0;
 pub const WINDOW_SAMPLES: i32 = 43844; // 2 s minus one hop: the graph's fixed input
@@ -952,4 +955,247 @@ pub fn drum_hits(mono: &[f32], rate: f64, options: &DrumOptions) -> Vec<Note> {
         }
     });
     hits
+}
+
+// --- into the song -------------------------------------------------------------------------------------------------
+
+/// Where an audio clip's notes go: the clip's file frames `[first_frame, first_frame + frames)` are analysed; frame
+/// f lands at clip tick `(f - zero_frame) / frames_per_tick - offset` (mirrored when it plays backwards).
+#[derive(Clone, Copy, Debug)]
+pub struct ClipTiming {
+    pub sample_rate: f64,    // of the file
+    pub zero_frame: f64,     // the file frame at the clip's tick 0 before its offset (its played span's start)
+    pub frames_per_tick: f64,
+    pub span_frames: f64,     // the played span's length (for reversed clips)
+    pub backwards: bool,
+}
+
+impl Default for ClipTiming {
+    fn default() -> Self {
+        Self { sample_rate: 44100.0, zero_frame: 0.0, frames_per_tick: 1.0, span_frames: 0.0, backwards: false }
+    }
+}
+
+/// The part of the file an audio clip shows, in file frames `[first, first + count)`, clamped to the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameRange {
+    pub first: i64,
+    pub count: i64,
+}
+
+pub fn clip_frames(clip: &Clip, timing: &ClipTiming, file_frames: i64) -> FrameRange {
+    let a = clip.offset as f64 * timing.frames_per_tick;
+    let b = (clip.offset + clip.length) as f64 * timing.frames_per_tick;
+    // forwards: zero + [a, b); backwards: the span read from its end
+    let (from, to) = if timing.backwards {
+        (timing.zero_frame + timing.span_frames - b, timing.zero_frame + timing.span_frames - a)
+    } else {
+        (timing.zero_frame + a, timing.zero_frame + b)
+    };
+    let first = (from.floor() as i64).clamp(0, file_frames);
+    let last = (to.ceil() as i64).clamp(first, file_frames);
+    FrameRange { first, count: last - first }
+}
+
+/// A channel the options dialog offers to play the notes: an instrument (no audio clip channel, no automation clip).
+pub fn can_play_notes(channel: &ChannelDef) -> bool {
+    !matches!(
+        channel.instrument,
+        InstrumentKind::AudioClip | InstrumentKind::Fruitydance | InstrumentKind::Videoplayer | InstrumentKind::Dashboard
+    )
+}
+
+/// The (translated) names of what is added.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    pub pattern: String,
+    pub channel: String, // melody / harmony: the Synth channel
+    pub kick: String,    // drums: the three channels
+    pub snare: String,
+    pub hat: String,
+}
+
+/// Round 190lj: which channel plays the notes and how they are quantized.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Placement {
+    pub channel: i32,        // -1: new channels as above
+    pub quantize_ticks: i64,  // 0: as found
+}
+
+fn insert_track(song: &mut lynx_core::song::Song, track: i32) {
+    // noteedit::insertTrack (NoteEdit.cpp); NoteEdit is not ported in lynx-core yet, so the two-line track shift
+    // lives here as the documented boundary.
+    let track = track.max(0);
+    song.for_each_clip_list(|clips| {
+        for c in clips {
+            if c.track >= track {
+                c.track += 1;
+            }
+        }
+    });
+    let at = track as usize;
+    if song.playlist_tracks.len() < at {
+        song.playlist_tracks.resize(at, PlaylistTrack::default());
+    }
+    song.playlist_tracks.insert(at, PlaylistTrack::default());
+}
+
+/// A new pattern holding `notes` (seconds), on new channels: melody and harmony one Synth channel, drums Kick,
+/// Snare and Hat channels. `tick_of` gives a time's pattern tick; notes outside `[0, length_ticks)` are cut or left
+/// out (`length_ticks` 0: no limit). Returns the new pattern's index, or -1 (song untouched) when no note is left.
+pub fn add_pattern(
+    song: &mut lynx_core::song::Song,
+    mode: Mode,
+    notes: &[Note],
+    tick_of: &dyn Fn(f64) -> f64,
+    length_ticks: i64,
+    names: &Names,
+    place: &Placement,
+) -> i32 {
+    let drums = mode == Mode::Drums;
+    // round 190lj: an existing channel plays them (melody / harmony), else new channels at the end of the rack
+    let existing = !drums
+        && place.channel >= 0
+        && (place.channel as usize) < song.channels.size()
+        && can_play_notes(&song.channels[place.channel as usize]);
+    let first_channel = if existing { place.channel } else { song.channels.size() as i32 };
+    let grid = if drums { 0 } else { place.quantize_ticks.max(0) };
+    let mut pattern = Pattern { name: names.pattern.clone(), ..Default::default() };
+    let limit = if length_ticks > 0 { length_ticks as f64 } else { f64::MAX };
+    for n in notes {
+        let (mut from, mut to) = (tick_of(n.start), tick_of(n.end));
+        if from > to {
+            std::mem::swap(&mut from, &mut to); // (a clip that plays backwards)
+        }
+        if to <= 0.0 || from >= limit {
+            continue;
+        }
+        let mut note = SongNote {
+            start: (0.0f64.max(from)).round() as i64,
+            channel: if drums {
+                first_channel + if n.key == KICK_KEY { 0 } else if n.key == SNARE_KEY { 1 } else { 2 }
+            } else {
+                first_channel
+            },
+            key: if drums { 60 } else { n.key },
+            length: if drums {
+                TICKS_PER_STEP
+            } else {
+                1.max((limit.min(to)).round() as i64 - (0.0f64.max(from)).round() as i64)
+            },
+            velocity: n.velocity.clamp(0.05, 1.0),
+            ..Default::default()
+        };
+        if grid > 0 {
+            // to the nearest grid line at both ends, one grid step at least, still inside the clip
+            let end = (limit.min(to) / grid as f64).round() as i64 * grid;
+            note.start = (0.0f64.max(from) / grid as f64).round() as i64 * grid;
+            if note.start as f64 >= limit {
+                note.start = 0.max((limit / grid as f64).ceil() as i64 * grid - grid);
+            }
+            note.length = grid.max(end - note.start);
+            if (note.start + note.length) as f64 > limit && limit < f64::MAX {
+                note.length = 1.max(limit.round() as i64 - note.start);
+            }
+        }
+        if !drums && !n.bends.is_empty() {
+            // the bends in the note's pitch curve, ticks from where it sounds (before any quantizing)
+            let mut curves = NoteCurves::default();
+            let origin = 0.0f64.max(from);
+            for b in &n.bends {
+                // (the song tick of the bend: in a reversed clip the note's last bends come first, sorted below)
+                let at = tick_of(n.start + b.seconds);
+                if at < 0.0 || at >= limit {
+                    continue;
+                }
+                curves
+                    .lane_mut(NoteCurveLane::Pitch)
+                    .push(NoteCurvePoint { tick: (0.0f64.max(at - origin)) as f32, value: b.cents });
+            }
+            let keep = {
+                curves.normalise();
+                let lane = curves.lane(NoteCurveLane::Pitch);
+                !lane.is_empty() && (lane.len() > 1 || lane[0].value != 0.0)
+            };
+            if keep {
+                note.curves.set(curves);
+            }
+        }
+        pattern.notes.push(note);
+    }
+    if pattern.notes.is_empty() {
+        return -1;
+    }
+    pattern.sort_notes();
+
+    let mut add_channel = |song: &mut lynx_core::song::Song, name: &str, kind: InstrumentKind| {
+        let channel = ChannelDef {
+            name: name.to_string(),
+            instrument: kind,
+            mixer_track: song.claim_free_insert(),
+            ..Default::default()
+        };
+        song.channels.push(channel);
+    };
+    if drums {
+        add_channel(song, &names.kick, InstrumentKind::Kick);
+        add_channel(song, &names.snare, InstrumentKind::Snare);
+        add_channel(song, &names.hat, InstrumentKind::Hat);
+    } else if !existing {
+        add_channel(song, &names.channel, InstrumentKind::Synth);
+    }
+    song.patterns.push(pattern);
+    song.patterns.len() as i32 - 1
+}
+
+/// The audio clip menu's conversion: the notes (seconds from file frame `analysed_first`) as a new pattern, played
+/// by a new pattern clip on a new track right under the audio clip, aligned with it and as long. Returns the new
+/// pattern's index, or -1 (song untouched) when `clip_index` is no longer an audio clip of `source_path` or no note
+/// falls inside the clip.
+pub fn add_clip_pattern(
+    song: &mut lynx_core::song::Song,
+    clip_index: i32,
+    source_path: &str,
+    mode: Mode,
+    notes: &[Note],
+    analysed_first: i64,
+    timing: &ClipTiming,
+    names: &Names,
+    place: &Placement,
+) -> i32 {
+    if clip_index < 0 || clip_index as usize >= song.playlist.size() || timing.frames_per_tick <= 0.0 {
+        return -1;
+    }
+    let source = song.playlist[clip_index as usize].clone();
+    if source.kind != ClipKind::Audio
+        || source.channel < 0
+        || source.channel as usize >= song.channels.size()
+        || song.channels[source.channel as usize].sample_path != source_path
+    {
+        return -1;
+    }
+
+    // clip ticks of a time in the analysed audio
+    let tick_of = |seconds: f64| {
+        let frame = analysed_first as f64 + seconds * timing.sample_rate;
+        let from_zero =
+            if timing.backwards { timing.span_frames - (frame - timing.zero_frame) } else { frame - timing.zero_frame };
+        from_zero / timing.frames_per_tick - source.offset as f64
+    };
+    let pattern_index = add_pattern(song, mode, notes, &tick_of, source.length, names, place);
+    if pattern_index < 0 {
+        return -1;
+    }
+
+    let track = source.track + 1;
+    insert_track(song, track);
+    song.playlist.push(Clip {
+        kind: ClipKind::Pattern,
+        pattern: pattern_index,
+        track,
+        start: source.start,
+        length: source.length,
+        ..Default::default()
+    });
+    pattern_index
 }

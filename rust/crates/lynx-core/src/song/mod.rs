@@ -11,6 +11,7 @@ pub mod links;
 pub mod mixer;
 pub mod note;
 pub mod pattern;
+pub mod patternblocks;
 pub mod playlist;
 pub mod project;
 pub mod song;

@@ -41,6 +41,13 @@ Rust: `crates/lynx-core/src/song/`.
 - `video.rs`: VideoClip, VideoTrack, VideoSettings and `videotrack::{Showing, showing,
   timecodeOf, songOf, addClip, moveClip, trimStart, trimEnd, splitClip, snapToFrame, videoEnd,
   isVideoPath}` (`TempoMap` / `ticksForSeconds` wait for the Song's tempo methods).
+- `tempomap.rs`: the tempo at a position with pattern Tempo events and tempo automation -
+  tempoLane, hasTempoEvents, tempoAutomation, active, Write, lastEvent, clipWrite, tempoClips,
+  tempoAt / tempoAtIn.
+- `fade_defaults.rs` (`core/FadeDefaults.h`, header only): Shape, SplitCrossfade, the ms limits,
+  Defaults (+ isDefault / anyOn / its text form), the user's current settings, the shape names,
+  msToTicks, setShape, fadeEdges, onImported / onRecorded, SplitFades, the active split, SplitScope
+  (a guard) and applySplit.
 - `song.rs`: the `Song` struct with every field and its C++ defaults, ScaleHighlight, InitialValue,
   SlotSendTap, SlotConnections, MAX_PLUGIN_CONNECTIONS, the row-height / comp-fade constants,
   swingDelay.
@@ -57,7 +64,8 @@ addMarker; Song::selectArrangement / addArrangement / removeArrangement;
 Song::performanceZoneEnd / inPerformanceZone; forEachTarget / forEachClipList /
 forEachStoredClipList / forEachBlockList; isTrackMuted; slotActive (slot and insert);
 findInitialValue / setInitialValue / removeInitialValue; removeChannel / removeDeadMidiLinks;
-defaultMixer / insertInUse / nextFreeInsert / claimFreeInsert.
+defaultMixer / insertInUse / nextFreeInsert / claimFreeInsert; Song::tempoAt / secondsForTicks /
+targetValueAt; splitClip; followPatternLengths; firstChannelWithNotes.
 
 Inline Song.h methods: Meter::beat/bar, fader rail helpers, SamplePrecompute::legacy/any,
 ArpSettings::enabled, SurfaceControl::outputs, PluginOutputRoute::isActive, patch pin helpers,
@@ -72,11 +80,10 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
 ## Next
 
 - Song.cpp groups still open:
-  - tracks/patterns/clips: `Pattern` done; `Song::songLength` (needs PatternBlocks::end and
-    videotrack::ticksForSeconds / TempoMap), `Song::removePattern` (needs
-    patternblocks::removePattern), `splitClip` (needs FadeDefaults), `patternLengths` free
-    function, `followPatternLengths`, `firstChannelWithNotes`, the `Song::makeDefault` /
-    `makeExportSong` / `makeBounceSong` / `applyBounce` group.
+  - tracks/patterns/clips: `Song::songLength` (needs PatternBlocks::end), `Song::removePattern`
+    (needs patternblocks::removePattern), the `Song::makeDefault` / `makeExportSong` /
+    `makeBounceSong` / `applyBounce` group; splitClip, followPatternLengths and
+    firstChannelWithNotes are in.
   - playlist: arrangement save/restore beyond select/add/remove, barsBetween / barAt, pattern
     blocks, PlaylistOps helpers.
   - mixer/rack: canRoute / setRoute / routes / routeLevel / setRouteLevel / sendPre / setSendPre /

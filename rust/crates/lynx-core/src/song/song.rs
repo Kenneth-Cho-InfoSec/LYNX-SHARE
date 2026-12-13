@@ -8,14 +8,15 @@ use super::channel::*;
 use super::clip::{Clip, ClipKind};
 use super::links::*;
 use super::marker::Marker;
-use super::meter::{Meter, MAX_MIXER_TRACKS, PPQ, TICKS_PER_STEP, UNITY_FADER};
+use super::meter::{Meter, MAX_FADER_GAIN, MAX_MIXER_TRACKS, PPQ, TICKS_PER_STEP, UNITY_FADER};
 use super::mixer::*;
 use super::pattern::Pattern;
+use super::patternblocks;
 use super::playlist::PlaylistTrack;
 use super::project::*;
 use super::tempomap;
 use super::values::*;
-use super::video::{VideoSettings, VideoTrack};
+use super::video::{videotrack, VideoSettings, VideoTrack};
 use crate::midigen;
 
 // One arrangement's scale highlighting.
@@ -268,6 +269,85 @@ impl Song {
         self.has_loop() && !self.loop_off
     }
 
+    // ---- bars ----
+
+    // The bars between two ticks, cut by time-signature markers.
+    pub fn bars_between(&self, from: i64, to: i64) -> Vec<Bar> {
+        fn bar_length(numerator: i32, denominator: i32) -> i64 {
+            (PPQ as i64 * 4 * numerator.max(1) as i64 / denominator.max(1) as i64).max(1)
+        }
+        let mut bars = Vec::new();
+        let mut bar = Bar { tick: 0, length: bar_length(self.beats_per_bar, self.beat_unit), number: 1 };
+        let list = self.markers_ref();
+        let mut next = 0usize;
+
+        while bar.tick < to {
+            // time signature changes falling at the start of this bar apply to it
+            while next < list.len() && (!list[next].is_signature() || list[next].tick <= bar.tick) {
+                if list[next].is_signature() {
+                    bar.length = bar_length(list[next].numerator, list[next].denominator);
+                }
+                next += 1;
+            }
+            // the next change cuts this bar short and starts a new one there
+            let end =
+                if next < list.len() { (bar.tick + bar.length).min(list[next].tick) } else { bar.tick + bar.length };
+            if end > from {
+                bars.push(Bar { tick: bar.tick, length: end - bar.tick, number: bar.number });
+            }
+            bar = Bar { tick: end, length: bar.length, number: bar.number + 1 };
+
+            // no changes ahead: the rest is arithmetic (avoids walking bar by bar up to `from`)
+            if bar.tick < from && next >= list.len() {
+                let skip = (from - bar.tick) / bar.length;
+                bar.tick += skip * bar.length;
+                bar.number += skip as i32;
+            }
+        }
+        bars
+    }
+
+    pub fn bar_at(&self, tick: i64) -> Bar {
+        let tick = tick.max(0);
+        self.bars_between(tick, tick + 1)
+            .into_iter()
+            .next()
+            .unwrap_or(Bar { tick: 0, length: self.bar_ticks(), number: 1 })
+    }
+
+    // ---- length ----
+
+    pub fn song_length(&self) -> i64 {
+        let bar = self.bar_ticks();
+        let mut end = 0i64;
+
+        for c in self.playlist.iter() {
+            end = end.max(c.end());
+        }
+        // Pattern Blocks play with the clips
+        let blocks_end = patternblocks::end(self);
+        end = end.max(blocks_end);
+        // a project with only its picture so far plays to the picture's end, not one bar
+        let mut video_end_ticks = 0i64;
+        let video_seconds = videotrack::video_end(&self.video_tracks);
+        if video_seconds > 0.0 {
+            video_end_ticks = (videotrack::ticks_for_seconds(self, video_seconds) - 1e-6).ceil() as i64;
+        }
+        end = end.max(video_end_ticks);
+        let arranged = !self.playlist.is_empty() || blocks_end > 0 || video_end_ticks > 0;
+
+        // an empty Playlist loops the current pattern's length, not one bar
+        if !arranged && self.current_pattern >= 0 && (self.current_pattern as usize) < self.patterns.len() {
+            end = self.patterns[self.current_pattern as usize].effective_length(self.meter());
+        }
+
+        // Song mode loops at the exact end of the last clip, not at the bar end
+        if arranged && end > 0 {
+            return end;
+        }
+        bar.max((end + bar - 1) / bar * bar)
+    }
+
     // ---- arrangements ----
 
     fn ensure_arrangement(&mut self) {
@@ -485,6 +565,412 @@ impl Song {
         track.effects_on && self.slot_active(slot)
     }
 
+    // ---- routing ----
+
+    pub fn routes(&self, from: i32, to: i32) -> bool {
+        if from <= 0 || from >= self.mixer.size() as i32 {
+            return false;
+        }
+        let t = &self.mixer[from as usize];
+        if to == 0 {
+            return t.to_master;
+        }
+        t.sends.iter().any(|s| s.target == to)
+    }
+
+    pub fn route_level(&self, from: i32, to: i32) -> f32 {
+        if !self.routes(from, to) {
+            return 0.0;
+        }
+        let t = &self.mixer[from as usize];
+        if to == 0 {
+            return t.master_level;
+        }
+        t.sends.iter().find(|s| s.target == to).map(|s| s.level).unwrap_or(0.0)
+    }
+
+    pub fn set_route_level(&mut self, from: i32, to: i32, level: f32) {
+        if !self.routes(from, to) {
+            return;
+        }
+        let v = level.clamp(0.0, MAX_FADER_GAIN);
+        let t = &mut self.mixer.edit()[from as usize];
+        if to == 0 {
+            t.master_level = v;
+        } else {
+            for s in t.sends.iter_mut() {
+                if s.target == to {
+                    s.level = v;
+                }
+            }
+        }
+    }
+
+    pub fn send_pre(&self, from: i32, to: i32) -> bool {
+        if to <= 0 || !self.routes(from, to) {
+            return false;
+        }
+        self.mixer[from as usize].sends.iter().find(|s| s.target == to).map(|s| s.pre).unwrap_or(false)
+    }
+
+    pub fn set_send_pre(&mut self, from: i32, to: i32, pre: bool) {
+        if to <= 0 || !self.routes(from, to) {
+            return;
+        }
+        for s in self.mixer.edit()[from as usize].sends.iter_mut() {
+            if s.target == to {
+                s.pre = pre;
+            }
+        }
+    }
+
+    // Whether a route from `from` to `to` would not close a cycle.
+    pub fn can_route(&self, from: i32, to: i32) -> bool {
+        let n = self.mixer.size() as i32;
+        if from <= 0 || from >= n || to < 0 || to >= n || from == to {
+            return false;
+        }
+        if to == 0 {
+            return true;
+        }
+        let mut stack = vec![to];
+        let mut seen = vec![false; n as usize];
+        while let Some(t) = stack.pop() {
+            if t == from {
+                return false;
+            }
+            if seen[t as usize] {
+                continue;
+            }
+            seen[t as usize] = true;
+            for s in &self.mixer[t as usize].sends {
+                if s.target > 0 && s.target < n {
+                    stack.push(s.target);
+                }
+            }
+            for fx in self.mixer[t as usize].effects.iter() {
+                for o in 0..MAX_SLOT_SENDS {
+                    let target = slot_send_target(fx, o);
+                    if target > 0 && target < n {
+                        stack.push(target);
+                    }
+                }
+            }
+            // an effect listening to `t` as its sidechain needs `t` first (mixerOrder's edge)
+            for u in 1..n {
+                if u != t && !seen[u as usize] {
+                    for fx in self.mixer[u as usize].effects.iter() {
+                        if fx.sidechain == t || fx.sidechain2 == t {
+                            stack.push(u);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn set_route(&mut self, from: i32, to: i32, enabled: bool, level: f32) {
+        if from <= 0 || from >= self.mixer.size() as i32 || to < 0 || to >= self.mixer.size() as i32 {
+            return;
+        }
+        if to == 0 {
+            self.mixer.edit()[from as usize].to_master = enabled;
+            return;
+        }
+        let at = self.mixer[from as usize].sends.iter().position(|s| s.target == to);
+        match at {
+            Some(i) if enabled => self.mixer.edit()[from as usize].sends[i].level = level.clamp(0.0, MAX_FADER_GAIN),
+            Some(i) => {
+                self.mixer.edit()[from as usize].sends.remove(i);
+            }
+            None if enabled && self.can_route(from, to) => {
+                self.mixer.edit()[from as usize].sends.push(MixerSend { target: to, level: level.clamp(0.0, MAX_FADER_GAIN), pre: false });
+            }
+            None => {}
+        }
+    }
+
+    // The inserts in processing order (sends and sidechains first).
+    pub fn mixer_order(&self) -> Vec<i32> {
+        let n = self.mixer.size() as i32;
+        let mut incoming = vec![0i32; n.max(0) as usize];
+        let mut next: Vec<Vec<i32>> = vec![Vec::new(); n.max(0) as usize];
+        for t in 1..n {
+            for s in &self.mixer[t as usize].sends {
+                if s.target > 0 && s.target < n {
+                    next[t as usize].push(s.target);
+                }
+            }
+            for fx in self.mixer[t as usize].effects.iter() {
+                for o in 0..MAX_SLOT_SENDS {
+                    let target = slot_send_target(fx, o);
+                    if target > 0 && target < n && target != t {
+                        next[t as usize].push(target);
+                    }
+                }
+            }
+            for fx in self.mixer[t as usize].effects.iter() {
+                for source in [fx.sidechain, fx.sidechain2] {
+                    if source > 0 && source < n && source != t {
+                        next[source as usize].push(t);
+                    }
+                }
+            }
+        }
+        for t in 1..n {
+            for k in 0..next[t as usize].len() {
+                let target = next[t as usize][k];
+                incoming[target as usize] += 1;
+            }
+        }
+
+        // Kahn: start with the tracks nothing feeds
+        let mut order = Vec::new();
+        let mut ready = Vec::new();
+        for t in (1..n).rev() {
+            if incoming[t as usize] == 0 {
+                ready.push(t);
+            }
+        }
+        while let Some(t) = ready.pop() {
+            order.push(t);
+            for k in 0..next[t as usize].len() {
+                let target = next[t as usize][k];
+                incoming[target as usize] -= 1;
+                if incoming[target as usize] == 0 {
+                    // keep numeric order among those that become ready together (ready is descending)
+                    let pos = ready.partition_point(|&x| x > target);
+                    ready.insert(pos, target);
+                }
+            }
+        }
+
+        // cycle (corrupt file): the leftovers go at the end
+        for t in 1..n {
+            if !order.contains(&t) {
+                order.push(t);
+            }
+        }
+        order
+    }
+
+    // Which inserts are audible: everything without a solo, or the soloed tracks and their signal paths.
+    pub fn solo_audible(&self) -> Vec<bool> {
+        let n = self.mixer.size();
+        let mut audible = vec![true; n];
+        let soloed: Vec<i32> = (1..n as i32).filter(|&t| self.mixer[t as usize].solo).collect();
+        if soloed.is_empty() {
+            return audible;
+        }
+        audible = vec![false; n];
+        if n > 0 {
+            audible[0] = true;
+        }
+
+        // downstream: the signal path from the soloed tracks to Master; a locked track's path stays too
+        let mut stack = soloed.clone();
+        for t in 1..n as i32 {
+            if self.mixer[t as usize].lock_state && !self.mixer[t as usize].solo {
+                stack.push(t);
+            }
+        }
+        while let Some(t) = stack.pop() {
+            if audible[t as usize] {
+                continue;
+            }
+            audible[t as usize] = true;
+            for s in &self.mixer[t as usize].sends {
+                if s.target > 0 && s.target < n as i32 {
+                    stack.push(s.target);
+                }
+            }
+            for fx in self.mixer[t as usize].effects.iter() {
+                for o in 0..MAX_SLOT_SENDS {
+                    let target = slot_send_target(fx, o);
+                    if target > 0 && target < n as i32 {
+                        stack.push(target);
+                    }
+                }
+            }
+        }
+
+        // upstream: whoever feeds the soloed tracks (those soloed with their sources)
+        let mut feeds = vec![false; n];
+        let mut stack: Vec<i32> = soloed.iter().copied().filter(|&t| self.mixer[t as usize].solo_sources).collect();
+        while let Some(t) = stack.pop() {
+            for src in 1..n as i32 {
+                if !feeds[src as usize]
+                    && (self.routes(src, t)
+                        || self.mixer[src as usize]
+                            .effects
+                            .iter()
+                            .any(|fx| slot_send_target(fx, 0) == t || slot_send_target(fx, 1) == t))
+                {
+                    feeds[src as usize] = true;
+                    audible[src as usize] = true;
+                    stack.push(src);
+                }
+            }
+        }
+        audible
+    }
+
+    // ---- effect slot edits and instances ----
+    // Gives every channel and effect slot its own instance id (a shared list may hold copies).
+    pub fn unique_instances(&mut self) {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        let mut clean = true;
+        for c in self.channels.iter() {
+            clean = clean && seen.insert(c.instance.id);
+        }
+        if !clean {
+            seen.clear();
+            for c in self.channels.edit() {
+                if !seen.insert(c.instance.id) {
+                    c.instance.renew();
+                    seen.insert(c.instance.id);
+                }
+            }
+        }
+        seen.clear();
+        clean = true;
+        for t in self.mixer.iter() {
+            for slot in t.effects.iter() {
+                clean = clean && seen.insert(slot.instance.id);
+            }
+        }
+        if !clean {
+            seen.clear();
+            for t in self.mixer.edit() {
+                for slot in t.effects.edit() {
+                    if !seen.insert(slot.instance.id) {
+                        slot.instance.renew();
+                        seen.insert(slot.instance.id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn swap_effect_slots(&mut self, track: i32, a: i32, b: i32) {
+        if track < 0 || track >= self.mixer.size() as i32 {
+            return;
+        }
+        let len = self.mixer[track as usize].effects.size() as i32;
+        if a < 0 || b < 0 || a >= len || b >= len {
+            return;
+        }
+        self.mixer.edit()[track as usize].effects.edit().swap(a as usize, b as usize);
+        for automation in self.automations.edit() {
+            if automation.source.track == track {
+                let slot = automation.source.slot;
+                automation.source.slot = if slot == a { b } else if slot == b { a } else { slot };
+            }
+        }
+        self.for_each_target(|t| {
+            if matches!(t.kind, AutomationTargetKind::EffectParam | AutomationTargetKind::EffectMix) && t.index == track {
+                t.slot = if t.slot == a { b } else if t.slot == b { a } else { t.slot };
+            }
+        });
+    }
+
+    pub fn remove_effect_slot(&mut self, track: i32, slot: i32) {
+        if track < 0
+            || track >= self.mixer.size() as i32
+            || slot < 0
+            || slot >= self.mixer[track as usize].effects.size() as i32
+        {
+            return;
+        }
+        self.mixer.edit()[track as usize].effects.erase(slot as usize);
+        for automation in self.automations.edit() {
+            if automation.source.track == track {
+                if automation.source.slot == slot {
+                    automation.source.track = -1;
+                    automation.target.kind = AutomationTargetKind::None; // the source is gone
+                } else if automation.source.slot > slot {
+                    automation.source.slot -= 1;
+                }
+            }
+        }
+        self.for_each_target(|t| {
+            if matches!(t.kind, AutomationTargetKind::EffectParam | AutomationTargetKind::EffectMix) && t.index == track {
+                if t.slot == slot {
+                    t.kind = AutomationTargetKind::None;
+                } else if t.slot > slot {
+                    t.slot -= 1;
+                }
+            }
+        });
+        self.remove_dead_midi_links();
+    }
+
+    pub fn remove_automation(&mut self, index: i32) {
+        if index < 0 || index >= self.automations.size() as i32 {
+            return;
+        }
+        self.automations.erase(index as usize);
+
+        // its steps / notes go, the later automations' follow
+        for p in &mut self.patterns {
+            if !p.auto_notes.is_empty() {
+                p.auto_notes.edit().retain(|n| n.channel != index);
+                for n in p.auto_notes.edit() {
+                    if n.channel > index {
+                        n.channel -= 1;
+                    }
+                }
+            }
+        }
+
+        // lanes follow the renumbering; the removed one's lane goes
+        for track in &mut self.playlist_tracks {
+            track.lanes.retain(|l| l.automation != index);
+            for l in &mut track.lanes {
+                if l.automation > index {
+                    l.automation -= 1;
+                }
+            }
+            for v in &mut track.versions {
+                v.lanes.retain(|l| l.automation != index);
+                for l in &mut v.lanes {
+                    if l.automation > index {
+                        l.automation -= 1;
+                    }
+                }
+            }
+        }
+
+        self.for_each_clip_list(|clips| {
+            clips.retain(|c| !(c.kind == ClipKind::Automation && c.automation == index));
+            for c in clips.iter_mut() {
+                if c.kind == ClipKind::Automation && c.automation > index {
+                    c.automation -= 1;
+                }
+            }
+        });
+    }
+
+    pub fn remove_modulator(&mut self, index: i32) {
+        if index < 0 || index >= self.modulators.len() as i32 {
+            return;
+        }
+        self.modulators.remove(index as usize);
+        self.for_each_target(|t| {
+            if t.kind != AutomationTargetKind::ModulatorMacro {
+                return;
+            }
+            if t.index == index {
+                *t = AutomationTarget::default();
+            } else if t.index > index {
+                t.index -= 1;
+            }
+        });
+    }
+
     // ---- initial values ----
 
     pub fn find_initial_value(&self, target: &AutomationTarget) -> i32 {
@@ -537,6 +1023,39 @@ impl Song {
     // The pattern lengths, for following a pattern's clips after an edit.
     pub fn pattern_lengths(&self) -> Vec<i64> {
         self.patterns.iter().map(|p| p.effective_length(self.meter())).collect()
+    }
+
+    // Removes a pattern: its clips, blocks, loop-starter links and automation references follow.
+    pub fn remove_pattern(&mut self, index: i32) {
+        if index < 0 || index >= self.patterns.len() as i32 {
+            return;
+        }
+        self.patterns.remove(index as usize);
+
+        self.for_each_clip_list(|clips| {
+            clips.retain(|c| !(c.kind == ClipKind::Pattern && c.pattern == index));
+            for c in clips.iter_mut() {
+                if c.kind == ClipKind::Pattern && c.pattern > index {
+                    c.pattern -= 1;
+                }
+            }
+        });
+
+        patternblocks::remove_pattern(self, index);
+
+        // Loop Starter channels follow their pattern
+        for c in self.channels.edit() {
+            if c.loop_starter_pattern == index {
+                c.loop_starter_pattern = -1;
+            } else if c.loop_starter_pattern > index {
+                c.loop_starter_pattern -= 1;
+            }
+        }
+
+        if self.current_pattern > index {
+            self.current_pattern -= 1;
+        }
+        self.keep_one_pattern(); // (the last one: an empty "Pattern 1" stays, as in FL)
     }
 
     // ---- channels ----
@@ -818,6 +1337,132 @@ impl Song {
     }
 }
 
+// ---- sends and hosted connections ----
+
+// Every insert a track's slots send to (Fruity Send / Transmitter / Patcher / a hosted effect's Connections).
+pub fn fruity_sends_of(song: &Song, track: i32) -> Vec<SlotSendTap> {
+    let mut out = Vec::new();
+    let n = song.mixer.size() as i32;
+    if track <= 0 || track >= n {
+        return out;
+    }
+    let slots = &song.mixer[track as usize].effects;
+    for s in 0..(slots.size() as i32).min(MAX_EFFECT_SLOTS as i32) {
+        let slot = &slots[s as usize];
+        if slot.kind == EffectKind::Plugin {
+            // a hosted effect's output pairs that its Connections send elsewhere, after its processing
+            let c = slot_connections(song, track, slot);
+            for o in 0..MAX_PLUGIN_CONNECTIONS as i32 {
+                if !c.routed {
+                    break;
+                }
+                let target = c.outputs[o as usize];
+                if target >= 0 && target < n && target != track {
+                    out.push(SlotSendTap { slot: s, target, output: o, after_slot: true });
+                }
+            }
+            continue;
+        }
+        for o in 0..MAX_SLOT_SENDS {
+            let target = slot_send_target(slot, o);
+            if target > 0 && target < n && target != track {
+                out.push(SlotSendTap {
+                    slot: s,
+                    target,
+                    output: o,
+                    after_slot: slot.kind == EffectKind::Transmitter || slot.kind == EffectKind::Equo,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn insert_input_list(song: &Song, track: i32) -> Vec<i32> {
+    let mut list = vec![track];
+    for from in 1..song.mixer.size() as i32 {
+        if from != track && song.routes(from, track) {
+            list.push(from);
+        }
+    }
+    list
+}
+
+pub fn insert_output_list(song: &Song, track: i32) -> Vec<i32> {
+    let mut list = vec![track];
+    if track <= 0 || track >= song.mixer.size() as i32 {
+        return list;
+    }
+    for to in 0..song.mixer.size() as i32 {
+        if to != track && song.routes(track, to) {
+            list.push(to);
+        }
+    }
+    list
+}
+
+fn connection_source(song: &Song, track: i32, k: i32, sources: &mut Vec<i32>) -> i32 {
+    if k <= 0 {
+        return -1;
+    }
+    if sources.is_empty() {
+        *sources = insert_input_list(song, track);
+    }
+    if (k as usize) < sources.len() {
+        sources[k as usize]
+    } else {
+        -1
+    }
+}
+
+// A hosted effect's Processing › Connections as the engine plays them.
+pub fn slot_connections(song: &Song, track: i32, slot: &EffectSlot) -> SlotConnections {
+    let mut c = SlotConnections::default();
+    let n = song.mixer.size() as i32;
+    let r = &slot.plugin;
+    if slot.kind != EffectKind::Plugin || track <= 0 || track >= n || (r.inputs.is_empty() && r.outputs.is_empty()) {
+        return c;
+    }
+    c.routed = true;
+    // an inactive input / output: silent, unless "Process inactive inputs and outputs" (on by default)
+    let on = |route: &PluginOutputRoute| route.is_active(true) || r.process_inactive;
+    let at = |list: &[PluginOutputRoute], k: usize| list.get(k).copied().unwrap_or_default();
+
+    // index k = entry k of the inputs list; 0 or past the list = the slot's own input
+    let mut sources = Vec::new();
+    let in1 = at(&r.inputs, 0);
+    let in2 = at(&r.inputs, 1);
+    c.main_source = if on(&in1) { connection_source(song, track, in1.offset, &mut sources) } else { -2 };
+    // input 2: the slot's side input source (the SC picker), else its index
+    if !on(&in2) {
+        c.side_source = -2;
+    } else if slot.sidechain > 0 && slot.sidechain != track && slot.sidechain < n {
+        c.side_source = slot.sidechain;
+    } else {
+        c.side_source = connection_source(song, track, in2.offset, &mut sources);
+    }
+
+    // outputs: index 0 = into the insert; k = entry k of the outputs list, past its end the last one
+    let mut targets = Vec::new();
+    for o in 0..MAX_PLUGIN_CONNECTIONS as i32 {
+        let route = r.output_route(o);
+        if !on(&route) {
+            c.outputs[o as usize] = -2;
+        } else if route.offset < 0 {
+            c.outputs[o as usize] = 0;
+        } else if route.offset > 0 {
+            if targets.is_empty() {
+                targets = insert_output_list(song, track);
+            }
+            if targets.len() > 1 {
+                let idx = (route.offset as usize).min(targets.len() - 1);
+                c.outputs[o as usize] = targets[idx];
+            }
+        }
+    }
+    c
+}
+
 // FL's swing: delays off-beat sixteenth notes.
 pub fn swing_delay(start: i64, swing: f32, channel_mix: f32) -> i64 {
     if swing <= 0.0 || channel_mix <= 0.0 {
@@ -830,6 +1475,49 @@ pub fn swing_delay(start: i64, swing: f32, channel_mix: f32) -> i64 {
     }
     let w = s - 2 * (start - k * s).abs();
     (w as f64 * swing.clamp(0.0, 1.0) as f64 * channel_mix.clamp(0.0, 1.0) as f64 * 0.5).round() as i64
+}
+
+// After a pattern edit, its clips follow its length: a clip that was auto-sized to the old
+// length (offset 0) takes the new one.
+pub fn follow_pattern_lengths(before: &[i64], song: &mut Song) {
+    if before.len() != song.patterns.len() {
+        return; // patterns added, removed or moved: their clips are handled by that edit
+    }
+    for (i, &old) in before.iter().enumerate() {
+        let now = song.patterns[i].effective_length(song.meter());
+        if now == old || old <= 0 {
+            continue;
+        }
+        // a draft length (a clip drawn to write into) never shrinks its clips
+        if song.patterns[i].draft_length && now < old {
+            continue;
+        }
+        let i = i as i32;
+        song.for_each_clip_list(|clips| {
+            for c in clips.iter_mut() {
+                if c.kind == ClipKind::Pattern && c.pattern == i && c.offset == 0 && c.length == old {
+                    c.length = now;
+                }
+            }
+        });
+    }
+}
+
+// The first channel (rack order) with notes in pattern `pattern`, or −1.
+pub fn first_channel_with_notes(song: &Song, pattern: i32) -> i32 {
+    if pattern < 0 || pattern >= song.patterns.len() as i32 {
+        return -1;
+    }
+    let mut first = -1;
+    for n in song.patterns[pattern as usize].notes.iter() {
+        if n.channel >= 0
+            && n.channel < song.channels.size() as i32
+            && (first < 0 || n.channel < first)
+        {
+            first = n.channel;
+        }
+    }
+    first
 }
 
 #[cfg(test)]
@@ -870,6 +1558,237 @@ mod tests {
         s.loop_off = true;
         assert!(s.has_loop());
         assert!(!s.loop_plays());
+    }
+
+    #[test]
+    fn bars_follow_the_meter_and_signature_changes() {
+        let mut s = Song::default();
+        s.beats_per_bar = 6;
+        s.beat_unit = 8;
+        let bars = s.bars_between(0, 9 * PPQ);
+        assert_eq!(bars.len(), 3);
+        assert_eq!(bars[0].length, 3 * PPQ);
+        assert_eq!(bars[1].tick, 3 * PPQ);
+        assert_eq!(bars[2].tick, 6 * PPQ);
+        assert_eq!(bars[2].number, 3);
+        assert_eq!(s.bar_at(7 * PPQ).number, 3);
+        assert_eq!(s.bar_at(7 * PPQ).tick, 6 * PPQ);
+
+        s.add_marker(Marker { tick: 6 * PPQ, numerator: 4, denominator: 4, ..Default::default() });
+        let mixed = s.bars_between(0, 14 * PPQ);
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(mixed[2].tick, 6 * PPQ);
+        assert_eq!(mixed[2].length, 4 * PPQ);
+        assert_eq!(mixed[3].tick, 10 * PPQ);
+    }
+
+    #[test]
+    fn song_length_follows_clips_blocks_and_the_pattern() {
+        let mut s = Song::default();
+        let bar = s.bar_ticks();
+        assert_eq!(s.song_length(), bar); // (empty: one bar)
+        s.patterns.push(Pattern::default());
+        s.patterns[0].notes.push(Note { start: 2 * bar, length: 10, ..Default::default() });
+        assert_eq!(s.song_length(), 3 * bar); // (the current pattern's length)
+        s.playlist.push(Clip { length: bar + 5, ..Default::default() });
+        assert_eq!(s.song_length(), bar + 5); // (a clip: its exact end)
+        s.pattern_blocks_on = true;
+        s.blocks.push(PatternBlock { pattern: 0, start: 5 * bar, muted: false });
+        assert_eq!(s.song_length(), 8 * bar); // (the block plays to 5 bars + 3)
+    }
+
+    #[test]
+    fn removing_a_pattern_moves_everything_after_it() {
+        let mut s = Song::default();
+        s.patterns.push(Pattern::default());
+        s.patterns.push(Pattern::default());
+        s.patterns.push(Pattern::default());
+        s.current_pattern = 2;
+        s.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 1, ..Default::default() });
+        s.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 2, ..Default::default() });
+        s.playlist.push(Clip { kind: ClipKind::Audio, pattern: 2, ..Default::default() });
+        s.blocks.push(PatternBlock { pattern: 2, start: 0, muted: false });
+        s.channels.push(ChannelDef { loop_starter_pattern: 2, ..Default::default() });
+        s.remove_pattern(1);
+        assert_eq!(s.patterns.len(), 2);
+        assert_eq!(s.current_pattern, 1);
+        assert_eq!(s.playlist.size(), 2);
+        assert_eq!(s.playlist[0].kind, ClipKind::Pattern);
+        assert_eq!(s.playlist[0].pattern, 1); // (the old pattern 2)
+        assert_eq!(s.playlist[1].kind, ClipKind::Audio);
+        assert_eq!(s.playlist[1].pattern, 2); // (an audio clip's pattern field is untouched)
+        assert_eq!(s.blocks[0].pattern, 1);
+        assert_eq!(s.channels[0].loop_starter_pattern, 1);
+    }
+
+    #[test]
+    fn routes_sends_and_levels() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(3));
+        assert!(s.routes(1, 0)); // (to Master by default)
+        assert!(!s.routes(0, 1)); // (Master has no sends)
+        assert_eq!(s.route_level(1, 0), 1.0);
+        s.set_route_level(1, 0, 0.5);
+        assert_eq!(s.route_level(1, 0), 0.5);
+        assert!(s.can_route(1, 2));
+        s.set_route(1, 2, true, 0.25);
+        assert!(s.routes(1, 2));
+        assert_eq!(s.route_level(1, 2), 0.25);
+        assert!(!s.send_pre(1, 2));
+        s.set_send_pre(1, 2, true);
+        assert!(s.send_pre(1, 2));
+        s.set_route_level(1, 2, 2.0);
+        assert_eq!(s.route_level(1, 2), MAX_FADER_GAIN);
+        s.set_route(1, 2, false, 0.0);
+        assert!(!s.routes(1, 2));
+        // a cycle is refused
+        s.set_route(2, 1, true, 1.0);
+        assert!(!s.can_route(1, 2));
+        s.set_route(1, 2, true, 1.0);
+        assert!(!s.routes(1, 2));
+    }
+
+    #[test]
+    fn hosted_connections_and_sends() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(3)); // tracks 0..3
+        s.set_route(2, 1, true, 1.0);
+        assert_eq!(insert_input_list(&s, 1), vec![1, 2]);
+        assert_eq!(insert_output_list(&s, 1), vec![1, 0]); // (Master by default)
+        assert_eq!(insert_input_list(&s, 0), vec![0, 1, 2, 3]); // (every insert reaches Master)
+
+        let mut slot = EffectSlot { kind: EffectKind::Plugin, ..Default::default() };
+        slot.plugin.id = "x".into();
+        slot.plugin.inputs = vec![PluginOutputRoute { offset: 1, active: 1 }, PluginOutputRoute::default()];
+        slot.plugin.outputs = vec![PluginOutputRoute { offset: 1, active: 1 }];
+        let c = slot_connections(&s, 1, &slot);
+        assert!(c.routed);
+        assert_eq!(c.main_source, 2); // (the second insert feeding track 1)
+        assert_eq!(c.side_source, -1); // (index 0: the slot's own input)
+        assert_eq!(c.outputs[0], 0); // (the second output target: Master)
+        assert_eq!(c.outputs[1], -1);
+        slot.sidechain = 3;
+        assert_eq!(slot_connections(&s, 1, &slot).side_source, 3);
+        slot.plugin.process_inactive = true;
+        slot.plugin.inputs[0].active = 0;
+        assert_eq!(slot_connections(&s, 1, &slot).main_source, 2);
+
+        let mut send = EffectSlot { kind: EffectKind::FruitySend, ..Default::default() };
+        send.params[3] = 2.0 / (MAX_MIXER_TRACKS - 1) as f32;
+        s.mixer.edit()[1].effects.push(send);
+        let taps = fruity_sends_of(&s, 1);
+        assert_eq!(taps, vec![SlotSendTap { slot: 0, target: 2, output: 0, after_slot: false }]);
+        s.mixer.edit()[1].effects.push(EffectSlot { kind: EffectKind::Transmitter, send_tracks: [3, 0], ..Default::default() });
+        let taps = fruity_sends_of(&s, 1);
+        assert!(taps.iter().any(|t| t.slot == 1 && t.target == 3 && t.after_slot));
+        assert!(fruity_sends_of(&s, 0).is_empty());
+    }
+
+    #[test]
+    fn mixer_order_follows_sends() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(3));
+        assert_eq!(s.mixer_order(), vec![1, 2, 3]);
+        s.set_route(1, 3, true, 1.0);
+        assert_eq!(s.mixer_order(), vec![1, 2, 3]);
+        // a cycle leaves the leftovers at the end, in numeric order
+        s.mixer.edit()[3].sends.push(MixerSend { target: 1, ..Default::default() });
+        let order = s.mixer_order();
+        assert_eq!(order.len(), 3);
+        assert!(order.contains(&1) && order.contains(&2) && order.contains(&3));
+    }
+
+    #[test]
+    fn solo_keeps_its_signal_path() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(3));
+        assert_eq!(s.solo_audible(), vec![true, true, true, true]);
+        s.mixer.edit()[2].solo = true;
+        assert_eq!(s.solo_audible(), vec![true, false, true, false]);
+        // its source plays when it is soloed with its sources
+        s.set_route(1, 2, true, 1.0);
+        assert_eq!(s.solo_audible(), vec![true, true, true, false]);
+        s.mixer.edit()[2].solo_sources = false;
+        assert_eq!(s.solo_audible(), vec![true, false, true, false]);
+        // a locked track is not silenced
+        s.mixer.edit()[3].lock_state = true;
+        assert_eq!(s.solo_audible(), vec![true, false, true, true]);
+    }
+
+    #[test]
+    fn effect_slots_swap_and_remove_with_their_automation() {
+        use crate::song::automation::AutomationLiveSource;
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(2));
+        s.mixer.edit()[1].effects.push(EffectSlot { title: "a".into(), ..Default::default() });
+        s.mixer.edit()[1].effects.push(EffectSlot { title: "b".into(), ..Default::default() });
+        s.automations.push(Automation {
+            target: AutomationTarget { kind: AutomationTargetKind::EffectParam, index: 1, slot: 0, ..Default::default() },
+            source: AutomationLiveSource { track: 1, slot: 0, ..Default::default() },
+            ..Default::default()
+        });
+        s.swap_effect_slots(1, 0, 1);
+        assert_eq!(s.mixer[1].effects[0].title, "b");
+        assert_eq!(s.automations[0].source.slot, 1);
+        assert_eq!(s.automations[0].target.slot, 1);
+        s.remove_effect_slot(1, 0);
+        assert_eq!(s.mixer[1].effects.size(), 1);
+        assert_eq!(s.automations[0].source.slot, 0);
+        assert_eq!(s.automations[0].target.slot, 0);
+        s.remove_effect_slot(1, 0);
+        assert!(s.mixer[1].effects.is_empty());
+        assert_eq!(s.automations[0].source.track, -1);
+        assert_eq!(s.automations[0].target.kind, AutomationTargetKind::None);
+    }
+
+    #[test]
+    fn shared_instances_get_their_own() {
+        use crate::song::values::InstanceTag;
+        let mut s = Song::default();
+        let shared = InstanceTag::default();
+        s.channels.push(ChannelDef { instance: shared.clone(), ..Default::default() });
+        s.channels.push(ChannelDef { instance: shared.clone(), ..Default::default() });
+        s.mixer = CowVector::from_vec(Song::default_mixer(1));
+        s.mixer.edit()[0].effects.push(EffectSlot { instance: shared.clone(), ..Default::default() });
+        s.mixer.edit()[0].effects.push(EffectSlot { instance: shared.clone(), ..Default::default() });
+        s.unique_instances();
+        assert_ne!(s.channels[0].instance.id, s.channels[1].instance.id);
+        assert_ne!(s.mixer[0].effects[0].instance.id, s.mixer[0].effects[1].instance.id);
+        // already unique: unchanged
+        let ids = (s.channels[0].instance.id, s.channels[1].instance.id);
+        s.unique_instances();
+        assert_eq!((s.channels[0].instance.id, s.channels[1].instance.id), ids);
+    }
+
+    #[test]
+    fn removing_an_automation_moves_its_followers() {
+        let mut s = Song::default();
+        s.automations.push(Automation::default());
+        s.automations.push(Automation::default());
+        s.automations.push(Automation::default());
+        s.patterns.push(Pattern::default());
+        s.patterns[0].auto_notes.push(Note { channel: 2, ..Default::default() });
+        s.playlist_tracks.push(PlaylistTrack { lanes: vec![AutomationLane { automation: 1, ..Default::default() }], ..Default::default() });
+        s.playlist.push(Clip { kind: ClipKind::Automation, automation: 2, ..Default::default() });
+        s.remove_automation(0);
+        assert_eq!(s.automations.size(), 2);
+        assert_eq!(s.patterns[0].auto_notes[0].channel, 1);
+        assert_eq!(s.playlist_tracks[0].lanes[0].automation, 0);
+        assert_eq!(s.playlist[0].automation, 1);
+    }
+
+    #[test]
+    fn removing_a_modulator_clears_its_targets() {
+        let mut s = Song::default();
+        s.modulators.push(Modulator::default());
+        s.modulators.push(Modulator::default());
+        s.midi_links.push(MidiLink {
+            target: AutomationTarget { kind: AutomationTargetKind::ModulatorMacro, index: 1, ..Default::default() },
+            ..Default::default()
+        });
+        s.remove_modulator(0);
+        assert_eq!(s.modulators.len(), 1);
+        assert_eq!(s.midi_links[0].target.index, 0);
     }
 
     #[test]
@@ -961,8 +1880,7 @@ mod tests {
     }
 
     #[test]
-    fn patterns_keep_one_and_clamp() {
-        let mut s = Song::default();
+    fn patterns_keep_one_and_clamp() {        let mut s = Song::default();
         assert!(s.patterns.is_empty());
         assert_eq!(s.active_pattern().name, "");
         assert!(s.keep_one_pattern());
@@ -1084,5 +2002,50 @@ mod tests {
         assert!(!s.insert_in_use(2));
         s.automations.edit()[0].source.track = 2;
         assert!(s.insert_in_use(2));
+    }
+
+    #[test]
+    fn pattern_clips_follow_their_pattern_length() {
+        let mut s = Song::default();
+        s.patterns.push(Pattern::default());
+        let before = s.pattern_lengths();
+        assert_eq!(before, vec![s.meter().bar()]);
+        s.playlist.push(Clip { pattern: 0, offset: 0, length: before[0], ..Default::default() });
+        s.playlist.push(Clip { pattern: 0, offset: 10, length: before[0], ..Default::default() });
+        s.playlist.push(Clip { pattern: 0, offset: 0, length: 123, ..Default::default() });
+        let bar = s.meter().bar();
+        s.patterns[0].notes.push(Note { start: 2 * bar, length: 10, ..Default::default() });
+        follow_pattern_lengths(&before, &mut s);
+        assert_eq!(s.playlist[0].length, 3 * bar);
+        assert_eq!(s.playlist[1].length, before[0]); // (not at the pattern's start)
+        assert_eq!(s.playlist[2].length, 123); // (resized by hand)
+        // a draft length does not shrink its clips
+        let mut d = Song::default();
+        d.patterns.push(Pattern { draft_length: true, length_ticks: 2 * d.meter().bar(), ..Default::default() });
+        let before = d.pattern_lengths();
+        d.playlist.push(Clip { pattern: 0, offset: 0, length: before[0], ..Default::default() });
+        d.patterns[0].notes.push(Note::default());
+        follow_pattern_lengths(&before, &mut d);
+        assert_eq!(d.playlist[0].length, before[0]);
+        // a different pattern count is left alone
+        follow_pattern_lengths(&[1], &mut d);
+        assert_eq!(d.playlist[0].length, before[0]);
+    }
+
+    #[test]
+    fn first_channel_with_notes_is_the_lowest() {
+        let mut s = Song::default();
+        s.channels.push(ChannelDef::default());
+        s.channels.push(ChannelDef::default());
+        s.patterns.push(Pattern::default());
+        assert_eq!(first_channel_with_notes(&s, 0), -1);
+        s.patterns[0].notes.push(Note { channel: 1, ..Default::default() });
+        s.patterns[0].notes.push(Note { channel: 0, ..Default::default() });
+        assert_eq!(first_channel_with_notes(&s, 0), 0);
+        assert_eq!(first_channel_with_notes(&s, 1), -1);
+        assert_eq!(first_channel_with_notes(&s, -1), -1);
+        // a note of a channel that no longer exists is skipped
+        s.patterns[0].notes.push(Note { channel: 9, ..Default::default() });
+        assert_eq!(first_channel_with_notes(&s, 0), 0);
     }
 }

@@ -290,6 +290,9 @@ impl PartialEq for PluginRef {
 // FL's audio clip channel template declick mode.
 pub const AUDIO_CLIP_DECLICK_MODE: i32 = 1;
 
+// The volume of a rendered audio clip channel (FL's AudioTrack.fst): the render plays at the level of what it replaces.
+pub const AUDIO_CLIP_UNITY_VOLUME: f32 = 10000.0 / 12800.0;
+
 // Channel sampler settings (FL's "Channel settings" window).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplerSettings {

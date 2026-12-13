@@ -216,6 +216,37 @@ pub mod videotrack {
         e
     }
 
+    // The song tick at a song time (seconds), integrating the tempo map.
+    pub fn ticks_for_seconds(song: &crate::song::Song, seconds: f64) -> f64 {
+        use crate::song::automation::AutomationTargetKind;
+        use crate::song::meter::{PPQ, TICKS_PER_STEP};
+        use crate::song::project::PlayMode;
+        use crate::song::tempomap;
+
+        if seconds <= 0.0 {
+            return 0.0;
+        }
+        let has_tempo = song.mode == PlayMode::Song
+            && song.automations.iter().any(|a| a.target.kind == AutomationTargetKind::Tempo);
+        if !has_tempo {
+            return seconds * song.bpm.max(1.0) * PPQ as f64 / 60.0;
+        }
+        // the same 1/16 steps as Song::seconds_for_ticks
+        let step = TICKS_PER_STEP;
+        let clips = tempomap::tempo_clips(song);
+        let mut at = 0.0;
+        let mut t = 0i64;
+        loop {
+            let per_tick = 60.0 / (tempomap::tempo_at_in(song, &clips, t as f64).max(1.0) * PPQ as f64);
+            let span = per_tick * step as f64;
+            if at + span >= seconds || t > 1 << 40 {
+                return t as f64 + (seconds - at) / per_tick;
+            }
+            at += span;
+            t += step;
+        }
+    }
+
     // Whether a path names a video file, by its extension.
     pub fn is_video_path(path: &str) -> bool {
         let slash = path.rfind(['/', '\\']);

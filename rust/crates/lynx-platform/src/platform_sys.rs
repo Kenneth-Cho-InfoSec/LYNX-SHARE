@@ -11,13 +11,33 @@ use std::time::UNIX_EPOCH;
 /// When `path` was created (its birth time), in seconds since 1970 UTC; 0 when the file system does not keep
 /// one or the file is missing.
 pub fn file_birth_seconds(path: &Path) -> f64 {
-    let Ok(meta) = std::fs::metadata(path) else { return 0.0 };
-    match meta.created() {
-        Ok(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_secs_f64(),
+    #[cfg(target_os = "linux")]
+    {
+        // the C++ reads statx's birth time (glibc 2.28+); std's Metadata::created has no Linux answer
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return 0.0 };
+        // SAFETY: statx only writes the struct passed to it; the path is a valid NUL-terminated string.
+        unsafe {
+            let mut info: libc::statx = std::mem::zeroed();
+            if libc::statx(libc::AT_FDCWD, c.as_ptr(), 0, libc::STATX_BTIME, &mut info) != 0
+                || info.stx_mask & libc::STATX_BTIME == 0
+                || info.stx_btime.tv_sec <= 0
+            {
+                return 0.0;
+            }
+            return info.stx_btime.tv_sec as f64 + info.stx_btime.tv_nsec as f64 / 1.0e9;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(meta) = std::fs::metadata(path) else { return 0.0 };
+        match meta.created() {
+            Ok(t) => match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_secs_f64(),
+                Err(_) => 0.0,
+            },
             Err(_) => 0.0,
-        },
-        Err(_) => 0.0,
+        }
     }
 }
 

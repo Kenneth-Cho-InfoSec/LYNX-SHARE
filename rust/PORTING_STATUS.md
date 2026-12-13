@@ -64,7 +64,7 @@
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 109 tests, all green.
+`cargo test -p lynx-core`: 120 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
@@ -78,12 +78,13 @@ complete `Song` struct with its defaults, arrangements, markers / sections / cho
 clip-list passes, performance zone, slot activity, initial values, channel removal and the mixer
 insert allocation. TrackEq's conversion laws, cutFadeTicks and swingDelay are in too.
 
-Remaining: the rest of Song.cpp (songLength, removePattern, splitClip, routing / mixer order,
+Remaining: the rest of Song.cpp (songLength, removePattern, routing / mixer order,
 effect-slot edits, automation target values, save/load and metadata, makeDefault and the export /
-bounce helpers), then TempoMap, Sections, PatternBlocks, SessionIds, FadeDefaults, ValueMath,
-TypedValue, ModelParams, SynthParams, ControllerProfile, SongFade, SongWrap, SongBytes, SongStats,
-RangeEdit, PlaylistOps, MixerOps, RackOps, EventEdit, AutoPointEdit, History, Pdc, Scheduler,
-MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid, NoteEdit.
+bounce helpers), then TempoMap-adjacent modules, Sections, PatternBlocks, SessionIds, ValueMath,
+TypedValue, ModelParams, SynthParams, ControllerProfile, SongFade, SongWrap,
+SongBytes, SongStats, RangeEdit, PlaylistOps, MixerOps, RackOps, EventEdit, AutoPointEdit,
+History, Pdc, Scheduler, MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips,
+TrackerGrid, NoteEdit.
 
 Working notes: `rust/parity/song-port-notes.md`.
 
@@ -112,7 +113,7 @@ Working notes: `rust/parity/song-port-notes.md`.
 
 ## lynx-engine
 
-Ported and tested (`cargo test -p lynx-engine`: 69 tests, all green):
+Ported and tested (`cargo test -p lynx-engine`: 82 tests, all green):
 
 - `core/OverloadGuard.h` + `OverloadGuard.cpp` -> `overload_guard.rs`
 - `core/StretchDefer.h` + `StretchDefer.cpp` -> `stretch_defer.rs`
@@ -126,13 +127,19 @@ Ported and tested (`cargo test -p lynx-engine`: 69 tests, all green):
   (`configure`, `process`, `exact`, latencies, `outputSeek*`, transposition with the tonality limit, formant
   factor/compensation, presets) on the port's own FFT. `audio_edit.rs` now uses it; the WSOLA fallback is gone
   (the C++ has no WSOLA path).
-- `core/AudioToMidi.h` + `AudioToMidi.cpp`, the model-independent half -> `audio_to_midi.rs` (window stitching,
-  model-rate resampling, Basic Pitch note creation, melody decoder, options, pitch bends, drum detector).
+- `core/AudioToMidi.h` + `AudioToMidi.cpp` -> `audio_to_midi.rs` (window stitching, model-rate resampling, Basic
+  Pitch note creation, melody decoder, options, pitch bends, drum detector, and the Song-writing half `clipFrames`,
+  `canPlayNotes`, `addPattern`, `addClipPattern` on lynx-core's real `Song`/`Pattern`/`ChannelDef`/`Clip`).
 - `core/TimeStretch.h` + `TimeStretch.cpp` (LYNX's wrapper) -> the second half of `time_stretch.rs`: presets,
   attack splicing, Beats (Classic and Measured laws), Texture and Complex Pro, warp maps and their helpers,
-  `timeStretch` / `timeStretchMapped` / `timeStretchSpan`, option keys, cancellation, and `VoicePitchShifter`.
-  Boundary: a minimal documented `SampleData` / `SamplerSettings` / `WarpModeSettings` / `WarpPoint` view (only the
-  fields these functions touch); lynx-core's real types replace them when Song lands.
+  `timeStretch` / `timeStretchMapped` / `timeStretchSpan`, option keys, cancellation, `VoicePitchShifter` and
+  `ShifterStock`/`shifterstock` (pool + registry).
+  Boundary: `SamplerSettings`, `WarpModeSettings`, `WarpPoint` and `StretchMethod` are lynx-core's real types now;
+  only `SampleData` stays a local documented view (it lives in `core/Instruments.h`, which lynx-core does not have).
+- `core/Comping.h` + `Comping.cpp` -> `comping.rs`, on lynx-core's real `Song`/`Clip`/`PlaylistTrack` (the two
+  `noteedit::insertTrack`/`removeTrack` operations it calls are implemented locally, documented, until NoteEdit lands).
+- `core/Performance.h` + `Performance.cpp` -> `performance.rs` (zone clips, the command queue, the Player's launch /
+  motion / sync state machine; `schedulePerformance` stays with the Scheduler port).
 
 Parity note (measured): on a 440 Hz sine stretched 1.5x with the general preset, the strongest bin of the port's
 output is 440.0 Hz (0.0 cents off) at the test's 0.5 Hz DFT resolution; the C++ tests allow 3-6 Hz. The port's
@@ -140,13 +147,9 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 
 ### Remaining
 
-- `ShifterStock` / `shifterstock` (the rack's pooled voice shifters and its registry) - the `VoicePitchShifter` it
-  stocks is ported.
-- The `Song`-facing parts of the wrapper (`copySpanInfo` carriers beyond the local view).
-- `AudioToMidi.cpp`'s Song-writing half (`clipFrames`, `canPlayNotes`, `addPattern`, `addClipPattern`) - needs
-  `Song`, `Pattern`, `ChannelDef`, `Clip`.
-- `Recorder.cpp`, `TakeRecording.cpp`, `Comping.cpp`, `ClipLauncher.cpp`, `Performance.cpp`, `RenderAhead.cpp`,
-  `Scheduler.cpp`, `RackRenderer.cpp`, `Instruments.cpp` - need the `Song`/`Rack`/`Scheduler` model.
+- The `Song`-facing carriers of `copySpanInfo` beyond the local `SampleData` view.
+- `Recorder.cpp`, `TakeRecording.cpp`, `ClipLauncher.cpp`, `RenderAhead.cpp`, `Scheduler.cpp`, `RackRenderer.cpp`,
+  `Instruments.cpp` - need the rest of the `Song`/`Rack`/`Scheduler` model.
 - `src/engine` device/plugin/bridge code - JUCE / OS facing.
 
 ## lynx-dsp (round 3)
@@ -183,10 +186,54 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
   `Timeprism`, `Harmonia`, `Diptych`), the rest of `Effects.{h,cpp}` (the `EffectKind` /
   `EffectSlot` factory paths of `Song.h`), and `ChorusFx`.
 
+## lynx-dsp (round 5: dependency engines)
+
+`cargo test -p lynx-dsp` is green (181 tests).
+
+- **ported / tested this round**:
+  - `ember_classic.rs` (+ `ember_classic_tables.rs`) (`EmberClassic.{h,cpp}`): the five style
+    models, their Punish and high-drive tables (round trial187b and 190ar), the control laws,
+    the x4 half-band oversampler, the pre / de-emphasis shelves, the measured 31-tap High cut
+    grid, the bias-following asymmetric curve, the servo coupling and the dry-path gain table.
+  - `ember_tape.rs` (`EmberTape.h`): the `Model` constants, the exact and tabulated Langevin
+    function, the Jiles-Atherton `Hysteresis` loop with its relax/creep, the fast `tanh`, the
+    first-order sections, the RBJ `Peak` and `small_signal_gain`.
+  - `vox_strip.rs` (`VoxStrip.{h,cpp}`): every control law and inverse, the 24 processing
+    orders, the notch / high-band Q tables, the magnitude-matched peaking design, the
+    de-esser / de-ploser detectors and splits, the EQ and the compander (expander,
+    compressor, make-up, drive), with the look-ahead delays and the meters.
+  - `platter.rs` (`Platter.h`): the record-wear engine - knob laws, tracing band and pinch
+    resonator, rectified tracing term, folded pinch curve, seeded crackle and its tail, and
+    the Drive-0 bit-exact pass-through.
+  - `harmonia.rs` (`Harmonia.h`): the spectral resonator engine - every knob and measured law,
+    the 2048-point Hann analysis on `spectral_core`, the 256-partial oscillator bank with its
+    target / amplitude ramps, the four modulation modes, unison copies, excitation band
+    energy, the limiter and the equal-power dry / wet.
+  - `timeprism.rs` (`Timeprism.h`): the spectral freezer and delay - the resolution frames,
+    the up-to-eight freezes with their fades and hold, onset / interval / manual triggering,
+    the per-bin delay times (Time, Tilt, Spray, Mask, Stereo), the feedback ring with its
+    frequency shift, the dry / wet crossfade and the fixed reported latency.
+  - `soundboard.rs` (`Soundboard.h`): the resonant body - the seven objects' mode ratios,
+    Tune / Decay / Material / Brightness / Inharmonics laws, Hit / Listening shapes, the
+    complex mode bank, Width, the input filter, bleed and the soft 0 dBFS limit, with the
+    5 ms structural fade.
+  - `diptych.rs` (`Diptych.h`): the stereo dimension chorus - the seven mode specs, every
+    knob law, the `Compander`, the two BBD lines (pre / de-emphasis, anti-alias and
+    reconstruction sections, ADAA charge limit with its half-band 2x path, Hermite read,
+    clock-dependent loss, seeded noise), the opposite triangle sweep, the cross-mix matrix,
+    the limiter, meters, `hold_lfo`, the tail length, the idle sleep and the denormal flush.
+- **remaining**: the five strip effects of `MixSuite.cpp` (Ridge Strip, Glow Leveler, Hush,
+  Aether, Ember) and the engines they still need (`DynamicsSuite`, `ParametricEqLinear` with
+  its `ParametricEqFl` base, `VoiceMatch`, `AnvilBus` with `FacetEq`), the rest of
+  `Effects.{h,cpp}`, `ChorusFx`, and the other engines not yet ported (`LovePhilter`,
+  `FruityDelayBank`, `FruityMultiband`, `MultibandDelayFx`, `Kepler`, `Slayer`, `Harmless`,
+  `Harmor`, `Morphine`, `SytrusEngine`, `LynxDrums`, `FlangusFastDist`, `physmod/LynxModel`,
+  `SpaceVerb`, `EmphasisEngine`, `MinPhaseBand`, `PitcherDsp`, `KiloheartsDsp`).
+
 ## lynx-platform
 
 Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic helpers they use.
-`cargo test -p lynx-platform` is green with 114 tests.
+`cargo test -p lynx-platform` is green with 148 tests.
 
 - **ported**:
   - UI/i18n/menus: `i18n` (`ui/I18n.cpp`; tables embedded from `resources/i18n`), `i18n_locale`, `keytext`,
@@ -194,39 +241,55 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     `menu_mnemonic`, `action_search` (`core/ActionSearch.h`), `action_search_ui` (the palette rows, English
     paths, recent list and footer parts of `ui/ActionSearch.cpp`), `font_preview`, `search_query`,
     `theme_palette` (`core/ThemePalette.cpp` in full: palette, contrast, buttons, menus, adjustments, dots,
-    tracks, lit steps), `theme_settings` (the `.lynxtheme` JSON), `theme_look` (the pure colour / menu
-    helpers of `ui/Theme.h`), `text_size`, `type_ahead`.
-  - Music/editing/maths: `modal_helper` (scales, spelling, signatures, chords, key analysis of
-    `core/ModalHelper.h`; the related-key and borrowed-chord panels remain), `piano_roll_tools` (chord
+    tracks, lit steps), `theme_settings` (the `.lynxtheme` JSON), `theme_look` (the pure colour / menu /
+    clip-look helpers of `ui/Theme.h`), `theme_text` (the text-measuring rules of `ui/Theme.cpp`),
+    `text_size`, `type_ahead`.
+  - Music/editing/maths: `modal_helper` (`core/ModalHelper.h` in full: scales, spelling, signatures,
+    chords, key analysis, related keys, borrowed chords, voicing, favourites), `piano_roll_tools` (chord
     progression parsing / naming / detection from `core/PianoRollTools.cpp`), `keys` (the chord part of
     `core/KeyMap`), `shortcut_manager` (the KeyPress mapping and shortcut set of `ui/ShortcutManager.cpp`),
-    `modmap`, `ruler_gestures`, `value_math`, `stacked_lanes`.
+    `tempo_tapper` (the remembered switch and mute beats of `ui/TempoTapper.cpp`), `modmap`, `ruler_gestures`,
+    `value_math`, `stacked_lanes`.
   - Sync/bridge/platform: `midi_sync` (`core/MidiSync.cpp`), `pearch`, `plugin_catalog` (`combinedBits`),
-    `desktop_entries` (`core/DesktopEntries.h`), `store_package` (`core/StorePackage.h`), `file_types`
-    (the pure desktop-entry text of `platform/FileTypes.cpp`), `paths` (settings / documents / caches /
-    plugin folders / case-insensitive resolution / ffmpeg from `platform/Paths.cpp`).
+    `plugin_host` (the entry metadata and the minimal `AudioProcessorHost` trait for
+    `Vst3Entry` / `Lv2Entry` / `ClapEntry` / `LinkAnchor`), `desktop_entries` (`core/DesktopEntries.h`),
+    `store_package` (`core/StorePackage.h`), `os_paste` (`core/OsPaste.h` + the text fallback of
+    `platform/OsClipboardFiles.cpp`), `crash_guard` (the report text helpers of
+    `platform/CrashGuard.cpp`), `file_types` (the pure desktop-entry text of `platform/FileTypes.cpp`),
+    `paths` (settings / documents / caches / plugin folders / case-insensitive resolution / ffmpeg /
+    own temp folder from `platform/Paths.cpp`), `platform_sys` (statx birth time on Linux, main-thread
+    stack limit), `loop_info` (the Browser row text and tempo/key text of `ui/LoopInfo.cpp` /
+    `core/LoopAnalysis.cpp`, with the result cache and its text form), `native_embed` (the CLAP window
+    API and the editor-scaling marks of `platform/NativeEmbed.cpp`), `realtime` (the status text and
+    one-time hint of `platform/LinuxRealtime.cpp`), `child_hygiene` (the start descriptor set,
+    close-on-exec and the waitpid status rule of `platform/ChildHygiene.cpp`), `clipboard` (CF_HDROP
+    decoding and the system-file paste choice of `platform/OsClipboardFiles.cpp`), `package` (the
+    simulated package identity and the `--packageinfo` report of `platform/Package.cpp`).
 - **deduplicated**: `preferences` is not implemented here. `lynx-core` ports `core/Preferences.cpp`, and this
   crate depends on `lynx-core` and re-exports it as `lynx_platform::preferences`. `notenames`
   (`core/NoteNames.h`) and `timecode` (`core/Timecode.h`) also live in `lynx-core`; `midi_sync` keeps its MTC
   quarter-frame / full-frame helpers because they are part of `MidiSync.cpp`, not `Timecode.h`.
-- **tested**: 114 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
+- **tested**: 148 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
   Bridge176a, Round190us, Theme162, Typeahead170b, Feat132, Rea153, G1menus190je, Polish190jp, Issues190qj,
-  Modal190mc, ChordKey190ty, Store165, Issues274_190qr and the locale checks of tests.cpp, plus edge cases
-  (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON escapes,
-  path case matching, desktop-entry quoting, key-press mapping).
+  Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx and the locale checks of tests.cpp, plus
+  edge cases (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON
+  escapes, path case matching, desktop-entry quoting, key-press mapping, clip looks, voicing, favourites).
 - **remaining**:
-  - `src/ui`: JUCE widgets. Left pure-logic: `Theme.cpp`'s clip-look and cached drawing helpers,
-    `QuickPick.cpp` (needs `AudioEngine` / `GeneratorCatalog`), `TempoTapper.cpp` (its tap maths is in
-    `value_math`), `LoopInfo.cpp` (needs `core/LoopAnalysis`), drag/drop maths, and the parts of
-    `ModalHelper` after the key analysis (related keys, borrowed chords, voicing).
-  - `src/platform`: `NativeEmbed`, clipboard, crash guard, child hygiene and realtime helpers are OS/JUCE
-    side effects; `Package.cpp` needs the Windows package identity (its pure rules are in `store_package`);
-    `FileTypes.cpp`'s registry / desktop-database writes are OS side effects (its text logic is ported);
-    `Paths.cpp`'s `useOwnTempFolder` needs `setenv` (unsafe in Rust 2024) and `relaunchFromAsciiPath` /
-    `allowMainThreadStack` / `fileBirthSeconds` are platform syscalls.
-  - `src/plugin`: `ExportProcessor.cpp`, `LinkAnchor.cpp` and the CLAP/LV2/VST3 entries need a JUCE
-    `AudioProcessor` host; the entries are build glue around that adapter. `ExportCatalog.h` needs the engine's
-    `EffectKind` / `InstrumentKind` / `LynxBanks`.
+  - `src/ui`: JUCE widgets. Left pure-logic: `QuickPick.cpp` (its menus need `AudioEngine` /
+    `GeneratorCatalog` / `PluginHost`), the analysis worker behind `LoopInfo`, drag/drop maths, the cached
+    drawing helpers of `Theme.cpp` that need a `juce::Graphics`, and the Chord helper panel's widget
+    layer (`ModalHelper` itself is done).
+  - `src/platform`: `NativeEmbed`'s X11 / HWND / NSView embedding and its DPI-aware window walk, the real
+    clipboard readers (OpenClipboard / NSPasteboard / X11 selection), the crash handlers and hang watchdog,
+    the exported `waitpid` (a Rust binary cannot override libc's symbol) and realtime promotion (sched /
+    rlimit / libdbus) are OS calls; their portable state and rules are ported. `Package.cpp` needs the
+    Windows package identity (its pure rules are in `store_package`). `relaunchFromAsciiPath`'s Windows
+    branch needs `GetShortPathNameW` / `CreateProcessW` and is documented in `platform_sys`;
+    `Paths.cpp`'s `useOwnTempFolder` is ported with a documented unsafe `set_var`.
+  - `src/plugin`: `plugin_host` ports the entries' shared identity, format flags and the
+    `makeProcessorAt` dispatch behind `AudioProcessorHost`. `ExportProcessor.cpp` (the JUCE
+    `AudioProcessor` wrapping the engine) and `LinkAnchor.cpp`'s link object still need a JUCE host.
+    `ExportCatalog.h` needs the engine's `EffectKind` / `InstrumentKind` / `LynxBanks`.
   - `src/bridge`: `Bridge32Main.cpp` is a JUCE/Windows process entry; its pure helpers (`PeArch`,
     `PluginCatalog::combinedBits`) are ported.
   - `ControlSurface`, `RemoteMap` and `PluginLayout` live in `src/core` (the `lynx-core` crate) and need its

@@ -252,4 +252,40 @@ mod tests {
         assert_eq!(cut_fade_ticks(0.0), 1); // (at least one tick)
         assert!(cut_fade_ticks(240.0) > cut_fade_ticks(120.0));
     }
+
+    #[test]
+    fn splitting_keeps_the_outer_fades() {
+        let mut c = Clip {
+            kind: ClipKind::Audio,
+            start: 100,
+            length: 400,
+            offset: 50,
+            fade_in: 20,
+            fade_out: 30,
+            ..Default::default()
+        };
+        let rest = split_clip(&mut c, 300, 0);
+        assert_eq!(c.length, 200);
+        assert_eq!(rest.start, 300);
+        assert_eq!(rest.offset, 250);
+        assert_eq!(rest.length, 200);
+        assert_eq!(c.fade_in, 20);
+        assert_eq!(c.fade_out, 0);
+        assert_eq!(rest.fade_in, 0);
+        assert_eq!(rest.fade_out, 30);
+
+        // a cut fade marks both sides manual
+        let mut c2 = Clip { kind: ClipKind::Audio, length: 400, ..Default::default() };
+        let r2 = split_clip(&mut c2, 200, 50);
+        assert_eq!(c2.fade_out, 50);
+        assert_eq!(r2.fade_in, 50);
+        assert_eq!(c2.fl_fade_flags & 2, 2);
+        assert_eq!(r2.fl_fade_flags & 1, 1);
+
+        // a pattern clip: only the length and position change
+        let mut p = Clip { start: 0, length: 100, ..Default::default() };
+        let pr = split_clip(&mut p, 40, 0);
+        assert_eq!((p.start, p.length), (0, 40));
+        assert_eq!((pr.start, pr.length), (40, 60));
+    }
 }
