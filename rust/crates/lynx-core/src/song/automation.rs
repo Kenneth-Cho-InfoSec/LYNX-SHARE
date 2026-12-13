@@ -459,6 +459,71 @@ impl AutomationLfo {
     }
 }
 
+// The mode of segment `point` (the point before it shapes it), or -1.
+pub fn automation_point_mode(points: &[AutomationPoint], point: i32) -> i32 {
+    if point < 1 || point >= points.len() as i32 {
+        return -1;
+    }
+    let m = points[(point - 1) as usize].mode;
+    if (m as i32) < flcurve::MODE_COUNT { m as i32 } else { -1 }
+}
+
+pub fn set_automation_point_mode(points: &mut [AutomationPoint], point: i32, mode: i32) {
+    if point < 1 || point >= points.len() as i32 || mode < 0 || mode >= flcurve::MODE_COUNT {
+        return;
+    }
+    points[(point - 1) as usize].mode = mode as u8;
+}
+
+// Inserts `p` at its tick; splitting a segment keeps its curve on the part after the new point.
+pub fn insert_automation_point(points: &mut Vec<AutomationPoint>, mut p: AutomationPoint, mode: i32, tension: f32) -> i32 {
+    let index = points.partition_point(|q| q.tick <= p.tick) as i32;
+    let m = mode.clamp(0, flcurve::MODE_COUNT - 1) as u8;
+    p.mode = 0;
+    p.tension = 0.0;
+    if index > 0 {
+        let len = points.len();
+        let before = &mut points[(index - 1) as usize];
+        if (index as usize) < len {
+            p.mode = before.mode;
+            p.tension = before.tension;
+        }
+        before.mode = m;
+        before.tension = tension.clamp(-1.0, 1.0);
+    }
+    points.insert(index as usize, p);
+    index
+}
+
+pub fn erase_automation_point(points: &mut Vec<AutomationPoint>, point: i32) {
+    if point < 0 || point >= points.len() as i32 {
+        return;
+    }
+    if point > 0 {
+        let last = point + 1 == points.len() as i32;
+        let (mode, tension) = if last {
+            (0, 0.0)
+        } else {
+            (points[point as usize].mode, points[point as usize].tension)
+        };
+        let before = &mut points[(point - 1) as usize];
+        before.mode = mode;
+        before.tension = tension;
+    }
+    points.remove(point as usize);
+}
+
+pub fn set_automation_segment_tension(points: &mut [AutomationPoint], segment: i32, tension: f32) {
+    if segment < 0 || segment >= points.len() as i32 {
+        return;
+    }
+    let p = &mut points[segment as usize];
+    p.tension = tension.clamp(-1.0, 1.0);
+    if p.mode == AutomationPoint::LEGACY_CURVE {
+        p.mode = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

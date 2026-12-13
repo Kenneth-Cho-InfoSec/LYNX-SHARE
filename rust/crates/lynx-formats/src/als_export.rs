@@ -78,26 +78,41 @@ fn device_xml(
     out
 }
 
+/// The inserts a track sends to, in insert order.
+fn returns_of(song: &dyn ProjectSource) -> Vec<usize> {
+    let mut returns: Vec<usize> = song
+        .mixer_inserts()
+        .iter()
+        .flat_map(|m| m.routes.iter().map(|(t, _)| *t))
+        .filter(|t| *t > 0)
+        .collect();
+    returns.sort_unstable();
+    returns.dedup();
+    returns
+}
+
 fn track_name_xml(name: &str) -> String {
     format!("<Name><UserName Value=\"{}\"/><EffectiveName Value=\"{}\"/></Name>", escape(name), escape(name))
 }
 
-fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str) -> String {
+fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str, returns: &[usize]) -> String {
     let m = song.mixer_inserts().iter().find(|m| m.index == insert);
     let volume = m.map(|m| m.volume).unwrap_or(1.0);
     let pan = m.map(|m| m.pan).unwrap_or(0.0);
     let muted = m.map(|m| m.muted).unwrap_or(false);
     let solo = m.map(|m| m.solo).unwrap_or(false);
-    let sends: String = m
-        .map(|m| {
-            m.routes
-                .iter()
-                .map(|(_, level)| {
-                    format!("<TrackSendHolder><Send><Manual Value=\"{}\"/></Send><EnabledByUser Value=\"true\"/></TrackSendHolder>", level)
-                })
-                .collect()
+    // One send holder per return, in the returns' order: the importer numbers them that way.
+    let sends: String = returns
+        .iter()
+        .map(|r| {
+            let level = m.and_then(|m| m.routes.iter().find(|(t, _)| t == r)).map(|(_, l)| *l);
+            format!(
+                "<TrackSendHolder><Send><Manual Value=\"{}\"/></Send><EnabledByUser Value=\"{}\"/></TrackSendHolder>",
+                level.unwrap_or(0.0),
+                if level.is_some() { "true" } else { "false" }
+            )
         })
-        .unwrap_or_default();
+        .collect();
     format!(
         "<Mixer><Volume><Manual Value=\"{volume}\"/></Volume><Pan><Manual Value=\"{pan}\"/></Pan>\
          <Speaker><Manual Value=\"{}\"/></Speaker><SoloSink Value=\"{}\"/><Sends>{sends}</Sends>{extra}</Mixer>",
@@ -158,8 +173,22 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     main_devices.push_str(&auto_params.first().map(|v| v.concat()).unwrap_or_default());
     out.push_str(&format!(
         "<MainTrack><DeviceChain><DeviceChain><Devices>{main_devices}</Devices></DeviceChain>{}</DeviceChain></MainTrack>\n",
-        mixer_xml(song, 0, &main_mixer)
+        mixer_xml(song, 0, &main_mixer, &returns_of(song))
     ));
+
+    let insert_of_row = |row: usize| -> usize {
+        song.channels()
+            .iter()
+            .find(|c| (c.mixer_track.max(1) - 1) as usize == row)
+            .map(|c| c.mixer_track.max(1) as usize)
+            .unwrap_or(row + 1)
+    };
+    let mut group_row_of_insert: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for (row, t) in song.tracks().iter().enumerate() {
+        if t.kind == crate::model::TrackKind::Group {
+            group_row_of_insert.insert(insert_of_row(row), row);
+        }
+    }
 
     out.push_str("<Tracks>\n");
     let track_count = song.tracks().len().max(1);
@@ -167,7 +196,8 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         let track = song.tracks().get(row);
         let name = track.map(|t| t.name.clone()).unwrap_or_else(|| format!("Track {}", row + 1));
         let is_audio = track.map(|t| t.audio).unwrap_or(false);
-        let tag = if is_audio { "AudioTrack" } else { "MidiTrack" };
+        let is_group = track.map(|t| t.kind == crate::model::TrackKind::Group).unwrap_or(false);
+        let tag = if is_group { "GroupTrack" } else if is_audio { "AudioTrack" } else { "MidiTrack" };
         out.push_str(&format!("<{tag} Id=\"{row}\">\n"));
         out.push_str(&track_name_xml(&name));
         let colour = track.map(|t| t.arrangement).unwrap_or(0);
@@ -177,14 +207,28 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
                 out.push_str(&format!("<Color Value=\"{}\"/>", als::colour_index(ch)));
             }
         }
-        out.push_str("<DeviceChain><DeviceChain><Devices>");
         // The instrument on this row's channel, then its effects.
         let channel = song
             .channels()
             .iter()
             .enumerate()
             .find(|(_, c)| (c.mixer_track.max(1) - 1) as usize == row);
-        let insert = channel.map(|(_, c)| c.mixer_track.max(1) as usize).unwrap_or(row + 1);
+        let insert = insert_of_row(row);
+        // Output routing: into a group track, nowhere, or the master.
+        let output = song.mixer_inserts().iter().find(|m| m.index == insert).map(|m| m.output).unwrap_or(0);
+        let group_row = if output > 0 { group_row_of_insert.get(&(output as usize)).copied() } else { None };
+        if let Some(group_row) = group_row {
+            out.push_str(&format!("<TrackGroupId Value=\"{group_row}\"/>"));
+        }
+        out.push_str("<DeviceChain>");
+        if group_row.is_some() {
+            out.push_str("<AudioOutputRouting><Target Value=\"AudioOut/GroupTrack\"/></AudioOutputRouting>");
+        } else if output < 0 {
+            out.push_str("<AudioOutputRouting><Target Value=\"AudioOut/None\"/></AudioOutputRouting>");
+        } else {
+            out.push_str("<AudioOutputRouting><Target Value=\"AudioOut/Main\"/></AudioOutputRouting>");
+        }
+        out.push_str("<DeviceChain><Devices>");
         if let Some((_, ch)) = &channel {
             if let Some(inst) = ch.instrument.and_then(|i| song.instruments().get(i)) {
                 let tag = instrument_tag(&inst.kind);
@@ -207,8 +251,10 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
         }
         out.push_str("</Devices></DeviceChain>");
-        out.push_str(&mixer_xml(song, insert, ""));
-        if is_audio {
+        out.push_str(&mixer_xml(song, insert, "", &returns_of(song)));
+        if is_group {
+            // A group track has no arrangement sequencer of its own.
+        } else if is_audio {
             out.push_str("<MainSequencer><Sample><ArrangerAutomation><Events>");
             for clip in song.clips().iter().filter(|c| c.track == row && c.kind == ClipKind::Audio) {
                 out.push_str(&audio_clip_xml(song, clip));
@@ -244,6 +290,24 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         }
         out.push_str("</Envelopes></AutomationEnvelopes>");
         out.push_str(&format!("</{tag}>\n"));
+    }
+    // Return tracks: their effects and level, so the sends above have a destination.
+    let returns = returns_of(song);
+    for (k, r) in returns.iter().enumerate() {
+        let name = song.mixer_inserts().iter().find(|m| m.index == *r).map(|m| m.name.clone()).unwrap_or_default();
+        out.push_str(&format!("<ReturnTrack Id=\"return{k}\">"));
+        out.push_str(&track_name_xml(&name));
+        out.push_str("<DeviceChain><DeviceChain><Devices>");
+        if let Some(insert) = song.mixer_inserts().iter().find(|m| m.index == *r) {
+            for fx in &insert.effects {
+                let tag = effect_tag(&fx.kind);
+                let tag = if tag.is_empty() { "PluginDevice" } else { tag };
+                out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
+            }
+        }
+        out.push_str("</Devices></DeviceChain>");
+        out.push_str(&mixer_xml(song, *r, "", &[]));
+        out.push_str("</DeviceChain></ReturnTrack>\n");
     }
     out.push_str("</Tracks>\n");
 
@@ -387,5 +451,27 @@ mod tests {
         assert_eq!(back.automations[0].points, vec![(0, 0.25), (1920, 0.75)]);
         assert_eq!(back.markers[0].name, "End");
         assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 1).unwrap().volume, 0.8);
+    }
+
+    #[test]
+    fn group_output_routing_round_trips() {
+        let mut s = MemoryProject::new();
+        s.add_track(TrackInfo { name: "Bus".into(), kind: TrackKind::Group, ..Default::default() });
+        s.add_track(TrackInfo { name: "Lead".into(), kind: TrackKind::Instrument, ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "Bus".into(), ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 2, name: "Lead".into(), output: 1, ..Default::default() });
+
+        let bytes = export_als(&s);
+        // The XML names the group and the member's routing into it.
+        let xml = String::from_utf8_lossy(&als::decode(&bytes).unwrap()).to_string();
+        assert!(xml.contains("<GroupTrack"), "{xml}");
+        assert!(xml.contains("<TrackGroupId Value=\"0\"/>"), "{xml}");
+        assert!(xml.contains("AudioOut/GroupTrack"), "{xml}");
+
+        let (back, _) = import_als(&bytes).unwrap();
+        assert_eq!(back.tracks[0].kind, TrackKind::Group);
+        assert_eq!(back.tracks[1].kind, TrackKind::Instrument);
+        assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 2).unwrap().output, 1);
+        assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 1).unwrap().output, 0);
     }
 }

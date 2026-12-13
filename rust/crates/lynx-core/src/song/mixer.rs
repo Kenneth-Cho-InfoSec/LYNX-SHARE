@@ -6,7 +6,8 @@ use crate::cowvector::CowVector;
 use super::channel::ChannelDef;
 use super::meter::MAX_MIXER_TRACKS;
 use super::project::{OutputMode, OUTPUT_DEFAULT};
-use super::values::{FlOrigin, InstanceTag, LostSend, MixerSend, SurfaceControl, TrackEq};
+use super::values::{FlOrigin, InstanceTag, LostSend, SurfaceControl, TrackEq};
+pub use super::values::MixerSend;
 
 // The built-in and hosted effects a mixer slot can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

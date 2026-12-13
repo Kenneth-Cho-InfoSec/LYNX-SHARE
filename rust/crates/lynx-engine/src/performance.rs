@@ -5,7 +5,7 @@
 //! them at the start of each block and hands the scheduler one "virtual clip" per playing pass. `schedulePerformance`
 //! itself is left to the Scheduler port (it needs its `EventBuffer` / `ScheduleIndex`).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
 use crate::live_event_queue::SpscQueue;
 use lynx_core::song::links::{Motion, Press, Sync, TrackPerformance};

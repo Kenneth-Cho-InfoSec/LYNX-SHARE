@@ -18,4 +18,5 @@ pub mod sortonce;
 pub mod song;
 pub mod timecode;
 pub mod typednumber;
+pub mod typedvalue;
 pub mod videotime;

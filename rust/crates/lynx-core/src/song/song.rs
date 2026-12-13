@@ -14,10 +14,13 @@ use super::pattern::Pattern;
 use super::patternblocks;
 use super::playlist::PlaylistTrack;
 use super::project::*;
+use super::samplerparam;
+use super::synthparams as synthparam;
 use super::tempomap;
 use super::values::*;
 use super::video::{videotrack, VideoSettings, VideoTrack};
 use crate::midigen;
+use crate::midiout;
 
 // One arrangement's scale highlighting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1153,6 +1156,313 @@ impl Song {
 
     // ---- automation values and time ----
 
+    // The current value of a target, 0..1, or −1 when it has none.
+    pub fn target_value(&self, t: &AutomationTarget) -> f32 {
+        let valid_channel = t.index >= 0 && (t.index as usize) < self.channels.size();
+        let valid_track = t.index >= 0 && (t.index as usize) < self.mixer.size();
+
+        match t.kind {
+            AutomationTargetKind::ChannelVolume => {
+                if valid_channel {
+                    self.channels[t.index as usize].volume
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::ChannelPan => {
+                if valid_channel {
+                    (self.channels[t.index as usize].pan + 1.0) * 0.5
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::ChannelAdjust => {
+                if !valid_channel || !leveladjust::valid(t.param) {
+                    return -1.0;
+                }
+                let l = self.channels[t.index as usize].misc.levels;
+                if t.param == leveladjust::VOLUME {
+                    l.volume * 0.5
+                } else {
+                    let x = if t.param == leveladjust::PAN {
+                        l.pan
+                    } else if t.param == leveladjust::MOD_X {
+                        l.mod_x
+                    } else {
+                        l.mod_y
+                    };
+                    (x + 1.0) * 0.5
+                }
+            }
+            AutomationTargetKind::MixerVolume => {
+                if valid_track {
+                    self.mixer[t.index as usize].volume
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::MixerPan => {
+                if valid_track {
+                    (self.mixer[t.index as usize].pan + 1.0) * 0.5
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::EffectParam => {
+                if valid_track
+                    && t.slot >= 0
+                    && (t.slot as usize) < self.mixer[t.index as usize].effects.size()
+                    && self.mixer[t.index as usize].effects[t.slot as usize].kind != EffectKind::Plugin
+                    && t.param >= 0
+                    && (t.param as usize) < MAX_EFFECT_PARAMS
+                {
+                    return self.mixer[t.index as usize].effects[t.slot as usize].params[t.param as usize];
+                }
+                if valid_track {
+                    0.5 // plugin parameter: the value lives in the plugin
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::ChannelParam => {
+                if valid_channel && t.param == CHANNEL_PITCH_PARAM {
+                    return channel_pitch_value(&self.channels[t.index as usize]);
+                }
+                if !valid_channel {
+                    return -1.0;
+                }
+                let c = &self.channels[t.index as usize];
+                // a Dashboard's output k (its control's value)
+                if c.instrument == InstrumentKind::Dashboard {
+                    if let Some(v) = surface_output_value(&c.patcher.surface, t.param) {
+                        return v;
+                    }
+                }
+                // the Sampler's knobs
+                if c.instrument == InstrumentKind::Sampler && t.param >= 0 && t.param < samplerparam::COUNT {
+                    return samplerparam::get(&c.sampler, t.param);
+                }
+                // LYNX Synth's knobs
+                if c.instrument == InstrumentKind::Synth && synthparam::valid(t.param) {
+                    return synthparam::get(&c.synth, synthparam::index_of(t.param));
+                }
+                // a MIDI Out's patch and knobs
+                if c.instrument == InstrumentKind::MidiOut && t.param >= 0 && t.param <= midiout::CONTROL_COUNT as i32 {
+                    return midiout::param_value(&midiout::state_of(c.plugin_state.vec()), t.param);
+                }
+                0.5
+            }
+            AutomationTargetKind::MixerSend => {
+                if valid_track && self.routes(t.index, t.slot) {
+                    fader_position(self.route_level(t.index, t.slot))
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::EffectMix => {
+                if valid_track && t.slot >= 0 && (t.slot as usize) < self.mixer[t.index as usize].effects.size() {
+                    self.mixer[t.index as usize].effects[t.slot as usize].mix
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::Tempo => value_from_tempo(self.bpm),
+            AutomationTargetKind::Crossfader => ((self.crossfader + 1.0) * 0.5).clamp(0.0, 1.0),
+            AutomationTargetKind::ModulatorMacro => {
+                if t.index >= 0
+                    && (t.index as usize) < self.modulators.len()
+                    && self.modulators[t.index as usize].kind == ModKind::Macro
+                {
+                    self.modulators[t.index as usize].macro_value
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::VcaLevel => {
+                if t.index >= 0 && (t.index as usize) < self.vcas.len() {
+                    self.vcas[t.index as usize].level
+                } else {
+                    -1.0
+                }
+            }
+            AutomationTargetKind::None => -1.0,
+        }
+    }
+
+    // The base a modulator moves: the target's value, with a legacy Soundfont read.
+    pub fn modulation_base(&self, t: &AutomationTarget) -> f32 {
+        if !self.soundfont_mod_base_real
+            && t.kind == AutomationTargetKind::ChannelParam
+            && t.index >= 0
+            && (t.index as usize) < self.channels.size()
+            && self.channels[t.index as usize].instrument == InstrumentKind::Soundfont
+        {
+            return 0.5; // (a project saved before round 190he: every Soundfont knob's value read 0.5 then)
+        }
+        self.target_value(t)
+    }
+
+    // Sets a target's value (0..1); false when the target has none here.
+    pub fn set_target_value(&mut self, t: &AutomationTarget, v: f32) -> bool {
+        let v = v.clamp(0.0, 1.0);
+        let valid_channel = t.index >= 0 && (t.index as usize) < self.channels.size();
+        let valid_track = t.index >= 0 && (t.index as usize) < self.mixer.size();
+
+        match t.kind {
+            AutomationTargetKind::ChannelVolume => {
+                if !valid_channel {
+                    return false;
+                }
+                self.channels.edit()[t.index as usize].volume = v;
+                true
+            }
+            AutomationTargetKind::ChannelPan => {
+                if !valid_channel {
+                    return false;
+                }
+                self.channels.edit()[t.index as usize].pan = v * 2.0 - 1.0;
+                true
+            }
+            AutomationTargetKind::ChannelAdjust => {
+                if !valid_channel || !leveladjust::valid(t.param) {
+                    return false;
+                }
+                let l = &mut self.channels.edit()[t.index as usize].misc.levels;
+                if t.param == leveladjust::VOLUME {
+                    l.volume = v;
+                } else {
+                    let x = v * 2.0 - 1.0;
+                    if t.param == leveladjust::PAN {
+                        l.pan = x;
+                    } else if t.param == leveladjust::MOD_X {
+                        l.mod_x = x;
+                    } else {
+                        l.mod_y = x;
+                    }
+                }
+                true
+            }
+            AutomationTargetKind::MixerVolume => {
+                if !valid_track {
+                    return false;
+                }
+                self.mixer.edit()[t.index as usize].volume = v;
+                true
+            }
+            AutomationTargetKind::MixerPan => {
+                if !valid_track {
+                    return false;
+                }
+                self.mixer.edit()[t.index as usize].pan = v * 2.0 - 1.0;
+                true
+            }
+            AutomationTargetKind::Tempo => {
+                self.bpm = tempo_from_value(v);
+                true
+            }
+            AutomationTargetKind::Crossfader => {
+                self.crossfader = v * 2.0 - 1.0;
+                true
+            }
+            AutomationTargetKind::ModulatorMacro => {
+                if t.index < 0
+                    || (t.index as usize) >= self.modulators.len()
+                    || self.modulators[t.index as usize].kind != ModKind::Macro
+                {
+                    return false;
+                }
+                self.modulators[t.index as usize].macro_value = v;
+                true
+            }
+            AutomationTargetKind::VcaLevel => {
+                if t.index < 0 || (t.index as usize) >= self.vcas.len() {
+                    return false;
+                }
+                self.vcas[t.index as usize].level = v;
+                true
+            }
+            AutomationTargetKind::MixerSend => {
+                if !valid_track || !self.routes(t.index, t.slot) {
+                    return false;
+                }
+                self.set_route_level(t.index, t.slot, fader_gain(v));
+                true
+            }
+            AutomationTargetKind::EffectMix => {
+                if !valid_track || t.slot < 0 || (t.slot as usize) >= self.mixer[t.index as usize].effects.size() {
+                    return false;
+                }
+                self.mixer.edit()[t.index as usize].effects.edit()[t.slot as usize].mix = v;
+                true
+            }
+            AutomationTargetKind::EffectParam => {
+                if valid_track
+                    && t.slot >= 0
+                    && (t.slot as usize) < self.mixer[t.index as usize].effects.size()
+                    && self.mixer[t.index as usize].effects[t.slot as usize].kind != EffectKind::Plugin
+                    && t.param >= 0
+                    && (t.param as usize) < MAX_EFFECT_PARAMS
+                {
+                    self.mixer.edit()[t.index as usize].effects.edit()[t.slot as usize].params[t.param as usize] = v;
+                    return true;
+                }
+                false
+            }
+            AutomationTargetKind::ChannelParam => {
+                if valid_channel && t.param == CHANNEL_PITCH_PARAM {
+                    let c = &mut self.channels.edit()[t.index as usize];
+                    c.sampler.pitch = channel_pitch_shift(c) + channel_pitch_semitones(v);
+                    return true;
+                }
+                if valid_channel && self.channels[t.index as usize].instrument == InstrumentKind::Dashboard {
+                    if let Some(value) = surface_output_value_mut(&mut self.channels.edit()[t.index as usize].patcher.surface, t.param) {
+                        *value = v;
+                        return true;
+                    }
+                }
+                if valid_channel
+                    && self.channels[t.index as usize].instrument == InstrumentKind::Sampler
+                    && t.param >= 0
+                    && t.param < samplerparam::COUNT
+                {
+                    samplerparam::set(&mut self.channels.edit()[t.index as usize].sampler, t.param, v);
+                    return true;
+                }
+                if valid_channel
+                    && self.channels[t.index as usize].instrument == InstrumentKind::Synth
+                    && synthparam::valid(t.param)
+                {
+                    synthparam::set(&mut self.channels.edit()[t.index as usize].synth, synthparam::index_of(t.param), v);
+                    return true;
+                }
+                if valid_channel
+                    && self.channels[t.index as usize].instrument == InstrumentKind::MidiOut
+                    && t.param >= 0
+                    && t.param <= midiout::CONTROL_COUNT as i32
+                {
+                    let ch = &mut self.channels.edit()[t.index as usize];
+                    let mut ms = midiout::state_of(ch.plugin_state.vec());
+                    midiout::set_param_value(&mut ms, t.param, v);
+                    ch.plugin_state = CowVector::from_vec(midiout::write(&ms));
+                    return true;
+                }
+                false
+            }
+            AutomationTargetKind::None => false,
+        }
+    }
+
+    // Writes every target's initial value; what cannot be set here goes to `plugin`.
+    pub fn apply_initial_values(&mut self, mut plugin: impl FnMut(&AutomationTarget, f32)) {
+        for i in 0..self.initial_values.len() {
+            let target = self.initial_values[i].target;
+            let value = self.initial_values[i].value;
+            if !self.set_target_value(&target, value) {
+                plugin(&target, value);
+            }
+        }
+    }
+
     // The value of `target` at `tick` from the automation clips (the rule playback uses); NaN without clips.
     pub fn target_value_at(&self, target: &AutomationTarget, tick: f64) -> f32 {
         let mut playing: Option<&Clip> = None;
@@ -1197,7 +1507,6 @@ impl Song {
     pub fn tempo_at(&self, tick: f64) -> f64 {
         tempomap::tempo_at(self, tick)
     }
-
     // The duration in seconds of the first `ticks` of the song, integrating the tempo.
     pub fn seconds_for_ticks(&self, ticks: i64) -> f64 {
         if !tempomap::active(self) {
@@ -1335,6 +1644,330 @@ impl Song {
         }
         0
     }
+
+    // ---- templates, export and bounce ----
+
+    // FL's template song: a few channels, a limiter on Master, a first pattern.
+    pub fn make_default() -> Song {
+        let mut song = Song::default();
+        song.mixer = CowVector::from_vec(Song::default_mixer(16));
+        let channel = |name: &str, kind: InstrumentKind, volume: f32, pan: f32| ChannelDef {
+            name: name.to_string(),
+            instrument: kind,
+            volume,
+            pan,
+            ..Default::default()
+        };
+        song.channels = CowVector::from_vec(vec![
+            channel("Kick", InstrumentKind::Kick, 0.9, 0.0),
+            channel("Clap", InstrumentKind::Clap, 0.8, 0.0),
+            channel("Hat", InstrumentKind::Hat, 0.7, 0.1),
+            channel("Snare", InstrumentKind::Snare, 0.8, 0.0),
+            channel("Synth", InstrumentKind::Synth, 0.78, 0.0),
+        ]);
+        for (i, c) in song.channels.edit().iter_mut().enumerate() {
+            c.mixer_track = i as i32 + 1;
+        }
+
+        // like FL's template: a limiter on Master (transparent up to -0.3 dB)
+        let mut limiter = EffectSlot { kind: EffectKind::Limiter, ..Default::default() };
+        limiter.params[0] = 11.7 / 12.0;
+        limiter.params[1] = 0.0;
+        limiter.params[2] = 0.5;
+        song.mixer.edit()[0].effects.push(limiter);
+
+        let mut p = Pattern { name: "Pattern 1".to_string(), ..Default::default() };
+        for step in [0, 4, 8, 12] {
+            p.toggle_step(0, step, false);
+        }
+        for step in [4, 12] {
+            p.toggle_step(1, step, false);
+        }
+        for step in [2, 6, 10, 14] {
+            p.toggle_step(2, step, false);
+        }
+        song.patterns.push(p);
+        song
+    }
+
+    // A copy to render: Pattern Blocks expanded, the current pattern as one clip (or the whole song),
+    // an optional tail. Returns the copy and the music's length.
+    pub fn make_export_song(song: &Song, whole_song: bool, tail_ticks: i64) -> (Song, i64) {
+        let mut out = song.clone();
+        patternblocks::expand_song(&mut out); // Pattern Blocks become clips
+
+        if out.patterns.is_empty() {
+            out.patterns.push(Pattern { name: "Pattern 1".to_string(), ..Default::default() });
+        }
+
+        let music_length;
+        if !whole_song || out.playlist.is_empty() {
+            let index = out.current_pattern.clamp(0, out.patterns.len() as i32 - 1);
+            let clip = Clip {
+                pattern: index,
+                length: out.patterns[index as usize].effective_length(out.meter()),
+                ..Default::default()
+            };
+            music_length = clip.length;
+            out.playlist = CowVector::from_vec(vec![clip]);
+        } else {
+            music_length = out.playlist.iter().map(|c| c.end()).max().unwrap_or(0);
+        }
+
+        // empty pattern in the tail: extends the song without playing anything. One extra bar of
+        // slack because the last rendered block goes slightly past the end and must not wrap.
+        if tail_ticks > 0 {
+            let tail_ticks = tail_ticks + out.bar_ticks();
+            out.patterns.push(Pattern { name: "(tail)".to_string(), ..Default::default() });
+            out.playlist.push(Clip {
+                pattern: out.patterns.len() as i32 - 1,
+                start: music_length,
+                length: tail_ticks,
+                ..Default::default()
+            });
+        }
+
+        out.mode = PlayMode::Song;
+        out.loop_start = 0; // export ignores the loop region
+        out.loop_end = 0;
+        (out, music_length)
+    }
+
+    // A copy that plays only `track` (and what it needs: sources, keys): a stem render.
+    pub fn make_bounce_song(song: &Song, track: i32) -> Song {
+        let mut out = song.clone();
+        if track <= 0 || track >= out.mixer.size() as i32 {
+            return out;
+        }
+
+        for t in out.mixer.edit() {
+            t.solo = false;
+        }
+        {
+            let insert = &mut out.mixer.edit()[track as usize];
+            insert.sends.clear();
+            insert.to_master = true;
+            insert.master_level = 1.0; // the insert's own output: its route level to Master is the route's
+            insert.muted = false;
+            insert.solo = true; // it and whatever feeds it are audible
+        }
+
+        // What the insert's effects listen to plays too, unheard, so the stems add up to the mix.
+        let n = out.mixer.size() as i32;
+        let heard = out.solo_audible();
+        let mut in_set = vec![false; n as usize];
+        let mut stack = Vec::new();
+        for u in 1..n {
+            if heard[u as usize] {
+                for k in bounce_keys_of(&out, u) {
+                    if !heard[k as usize] && !in_set[k as usize] {
+                        in_set[k as usize] = true;
+                        stack.push(k);
+                    }
+                }
+            }
+        }
+        while let Some(u) = stack.pop() {
+            let mut more = bounce_feeders_of(&out, u);
+            more.extend(bounce_keys_of(&out, u));
+            for src in more {
+                if !in_set[src as usize] && !heard[src as usize] {
+                    in_set[src as usize] = true;
+                    stack.push(src);
+                }
+            }
+        }
+        if in_set.iter().any(|&c| c) {
+            for u in 1..n {
+                if in_set[u as usize] {
+                    let m = &mut out.mixer.edit()[u as usize];
+                    m.solo = true;
+                    m.solo_sources = true;
+                }
+            }
+            // the newly heard inserts send nowhere outside the keys' set
+            for _pass in 0..4 {
+                let now = out.solo_audible();
+                let mut changed = false;
+                for u in 1..n {
+                    if !now[u as usize] || heard[u as usize] {
+                        continue;
+                    }
+                    let m = &mut out.mixer.edit()[u as usize];
+                    changed = changed || m.to_master;
+                    m.to_master = false;
+                    let before = m.sends.len();
+                    m.sends.retain(|s| s.target > 0 && s.target < n && in_set[s.target as usize]);
+                    changed = changed || m.sends.len() != before;
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        // the Master neutral: nothing of it may be in the file
+        {
+            let master = &mut out.mixer.edit()[0];
+            master.effects.clear();
+            master.volume = UNITY_FADER;
+            master.pan = 0.0;
+            master.muted = false;
+            master.stereo = 0.0;
+            master.invert_phase = false;
+            master.swap_channels = false;
+            master.eq = TrackEq::default();
+        }
+        let on_master = |t: &AutomationTarget| super::session_ids::refs::targets_insert(t) && t.index == 0;
+        for a in out.automations.edit() {
+            if on_master(&a.target) {
+                a.target = AutomationTarget::default();
+            }
+        }
+        for p in &mut out.patterns {
+            p.events.retain(|lane| !on_master(&lane.target));
+        }
+        out.initial_values.retain(|v| !on_master(&v.target));
+        out.mode = PlayMode::Song;
+        out
+    }
+
+    // Turns a bounce's audio into a new insert + audio clip channel; returns the new insert, or -1.
+    pub fn apply_bounce(song: &mut Song, track: i32, sample_path: &str, length: i64) -> i32 {
+        if track <= 0 || track >= song.mixer.size() as i32 || song.mixer.size() as i32 >= MAX_MIXER_TRACKS {
+            return -1;
+        }
+
+        let original = &song.mixer[track as usize];
+        let copy = MixerTrack {
+            name: format!("{} (audio)", original.name),
+            to_master: original.to_master,
+            master_level: original.master_level,
+            sends: original.sends.clone(),
+            ..Default::default()
+        };
+        song.mixer.edit()[track as usize].muted = true;
+        song.mixer.push(copy);
+        let new_track = song.mixer.size() as i32 - 1;
+
+        let c = ChannelDef {
+            name: song.mixer[new_track as usize].name.clone(),
+            instrument: InstrumentKind::AudioClip,
+            sampler: SamplerSettings { declick_mode: AUDIO_CLIP_DECLICK_MODE, ..Default::default() },
+            sample_path: sample_path.to_string(),
+            mixer_track: new_track,
+            volume: AUDIO_CLIP_UNITY_VOLUME,
+            ..Default::default()
+        };
+        song.channels.push(c);
+
+        let mut lane = 0;
+        for clip in song.playlist.iter() {
+            lane = lane.max(clip.track + 1);
+        }
+        song.playlist.push(Clip {
+            kind: ClipKind::Audio,
+            channel: song.channels.size() as i32 - 1,
+            track: lane,
+            length,
+            ..Default::default()
+        });
+        new_track
+    }
+}
+
+// The channel PITCH knob: the sampler's pitch as a 0..1 value around the channel's own shift.
+pub fn channel_pitch_shift(c: &ChannelDef) -> f32 {
+    (60 - c.misc.root_note) as f32 + if c.sampler.keep_pitch { c.sampler.fl_stretch_pitch as f32 / 100.0 } else { 0.0 }
+}
+pub fn channel_pitch_value(c: &ChannelDef) -> f32 {
+    (((c.sampler.pitch - channel_pitch_shift(c)) / 48.0 + 1.0) * 0.5).clamp(0.0, 1.0)
+}
+pub fn channel_pitch_semitones(v: f32) -> f32 {
+    (v.clamp(0.0, 1.0) * 2.0 - 1.0) * 48.0 // (the knob's range does not hold it)
+}
+
+// FL's fader law: position 0..1 ↔ gain.
+pub fn fader_gain(position: f32) -> f32 {
+    let v = position.clamp(0.0, 1.0) * 1.25;
+    (11.0f32.powf(v) - 1.0) / 10.0
+}
+pub fn fader_position(gain: f32) -> f32 {
+    if !(gain > 0.0) {
+        return 0.0;
+    }
+    ((10.0 * gain as f64 + 1.0).ln() / 11.0f64.ln() / 1.25) as f32
+}
+
+// The value field behind output k of a panel (a Dashboard's control, an XY pad's X then Y).
+fn surface_output_value(controls: &[SurfaceControl], mut k: i32) -> Option<f32> {
+    if k < 0 {
+        return None;
+    }
+    for c in controls {
+        if k < c.outputs() {
+            return Some(if k == 0 { c.value } else { c.value_y });
+        }
+        k -= c.outputs();
+    }
+    None
+}
+fn surface_output_value_mut(controls: &mut [SurfaceControl], mut k: i32) -> Option<&mut f32> {
+    if k < 0 {
+        return None;
+    }
+    for c in controls {
+        let n = c.outputs();
+        if k < n {
+            return Some(if k == 0 { &mut c.value } else { &mut c.value_y });
+        }
+        k -= n;
+    }
+    None
+}
+
+fn bounce_feeders_of(out: &Song, u: i32) -> Vec<i32> {
+    let n = out.mixer.size() as i32;
+    let mut f = Vec::new();
+    for src in 1..n {
+        if src == u {
+            continue;
+        }
+        let mut feeds = out.routes(src, u);
+        for fx in out.mixer[src as usize].effects.iter() {
+            for o in 0..MAX_SLOT_SENDS {
+                if !feeds {
+                    feeds = slot_send_target(fx, o) == u;
+                }
+            }
+        }
+        for tap in fruity_sends_of(out, src) {
+            feeds = feeds || tap.target == u;
+        }
+        if feeds {
+            f.push(src);
+        }
+    }
+    f
+}
+
+fn bounce_keys_of(out: &Song, u: i32) -> Vec<i32> {
+    let n = out.mixer.size() as i32;
+    let mut k = Vec::new();
+    for fx in out.mixer[u as usize].effects.iter() {
+        let c = slot_connections(out, u, fx);
+        for source in [
+            fx.sidechain,
+            fx.sidechain2,
+            if c.routed { c.main_source } else { -1 },
+            if c.routed { c.side_source } else { -1 },
+        ] {
+            if source > 0 && source < n && source != u {
+                k.push(source);
+            }
+        }
+    }
+    k
 }
 
 // ---- sends and hosted connections ----
@@ -1789,6 +2422,176 @@ mod tests {
         s.remove_modulator(0);
         assert_eq!(s.modulators.len(), 1);
         assert_eq!(s.midi_links[0].target.index, 0);
+    }
+
+    #[test]
+    fn default_song_has_a_template() {
+        let s = Song::make_default();
+        assert_eq!(s.mixer.size(), 17);
+        assert_eq!(s.channels.size(), 5);
+        assert_eq!(s.channels[0].name, "Kick");
+        assert_eq!(s.channels[0].mixer_track, 1);
+        assert_eq!(s.mixer[0].effects.size(), 1);
+        assert_eq!(s.mixer[0].effects[0].kind, EffectKind::Limiter);
+        assert_eq!(s.patterns.len(), 1);
+        assert_eq!(s.patterns[0].name, "Pattern 1");
+        assert!(s.patterns[0].has_step(0, 0));
+        assert!(s.patterns[0].has_step(2, 2));
+        assert!(!s.patterns[0].has_step(3, 0));
+    }
+
+    #[test]
+    fn export_copy_expands_blocks_and_adds_a_tail() {
+        let mut s = Song::default();
+        s.patterns.push(Pattern::default());
+        let (out, music) = Song::make_export_song(&s, false, 0);
+        assert_eq!(out.playlist.size(), 1);
+        assert_eq!(music, out.playlist[0].length);
+        assert_eq!(out.mode, PlayMode::Song);
+        // whole song: the clip end
+        s.playlist.push(Clip { start: 0, length: 3 * s.bar_ticks(), ..Default::default() });
+        let (out, music) = Song::make_export_song(&s, true, 0);
+        assert_eq!(music, 3 * s.bar_ticks());
+        assert_eq!(out.playlist.size(), 1);
+        // a tail extends it with an empty pattern
+        let (out, music) = Song::make_export_song(&s, true, 100);
+        assert_eq!(out.patterns.len(), 2);
+        assert_eq!(out.playlist.size(), 2);
+        assert_eq!(out.playlist[1].start, music);
+        assert_eq!(out.playlist[1].length, 100 + s.bar_ticks());
+        // pattern blocks become clips
+        s.pattern_blocks_on = true;
+        s.blocks.push(PatternBlock { pattern: 0, start: 0, muted: false });
+        let (out, _) = Song::make_export_song(&s, true, 0);
+        assert!(!out.pattern_blocks_on && out.blocks.is_empty());
+        assert!(out.playlist.iter().any(|c| c.track == patternblocks::BLOCK_TRACK));
+    }
+
+    #[test]
+    fn bounce_soloes_the_stem_and_neutralizes_master() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(3));
+        s.mixer.edit()[0].volume = 0.5;
+        s.mixer.edit()[0].effects.push(EffectSlot::default());
+        s.mixer.edit()[1].sends.push(MixerSend { target: 2, ..Default::default() });
+        let out = Song::make_bounce_song(&s, 1);
+        assert!(out.mixer[1].solo);
+        assert!(out.mixer[1].sends.is_empty());
+        assert!(out.mixer[1].to_master);
+        assert_eq!(out.mixer[0].volume, UNITY_FADER);
+        assert!(out.mixer[0].effects.is_empty());
+        assert_eq!(out.mode, PlayMode::Song);
+        // an invalid track: unchanged
+        let same = Song::make_bounce_song(&s, 0);
+        assert!(!same.mixer[1].solo);
+    }
+
+    #[test]
+    fn apply_bounce_makes_an_audio_insert_and_clip() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(2));
+        s.playlist.push(Clip { track: 4, ..Default::default() });
+        let insert = Song::apply_bounce(&mut s, 1, "/tmp/x.wav", 960);
+        assert_eq!(insert, 3);
+        assert!(s.mixer[1].muted);
+        assert_eq!(s.mixer[3].name, "Insert 1 (audio)");
+        assert_eq!(s.channels.size(), 1);
+        assert_eq!(s.channels[0].instrument, InstrumentKind::AudioClip);
+        assert_eq!(s.channels[0].sample_path, "/tmp/x.wav");
+        assert_eq!(s.channels[0].mixer_track, 3);
+        assert_eq!(s.channels[0].volume, AUDIO_CLIP_UNITY_VOLUME);
+        assert_eq!(s.playlist[1].kind, ClipKind::Audio);
+        assert_eq!(s.playlist[1].track, 5);
+        assert_eq!(s.playlist[1].length, 960);
+        assert_eq!(Song::apply_bounce(&mut s, 0, "", 0), -1);
+    }
+
+    #[test]
+    fn target_values_read_and_write_the_model() {
+        let mut s = Song::default();
+        s.channels.push(ChannelDef { volume: 0.4, pan: -0.5, ..Default::default() });
+        s.mixer = CowVector::from_vec(Song::default_mixer(2));
+        let vol = AutomationTarget { kind: AutomationTargetKind::ChannelVolume, index: 0, ..Default::default() };
+        assert_eq!(s.target_value(&vol), 0.4);
+        assert!(s.set_target_value(&vol, 0.75));
+        assert_eq!(s.channels[0].volume, 0.75);
+        let pan = AutomationTarget { kind: AutomationTargetKind::ChannelPan, index: 0, ..Default::default() };
+        assert_eq!(s.target_value(&pan), 0.25);
+        assert!(s.set_target_value(&pan, 0.0));
+        assert_eq!(s.channels[0].pan, -1.0);
+        let bad = AutomationTarget { kind: AutomationTargetKind::ChannelVolume, index: 9, ..Default::default() };
+        assert_eq!(s.target_value(&bad), -1.0);
+        assert!(!s.set_target_value(&bad, 0.5));
+
+        let tempo = AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() };
+        assert!(s.set_target_value(&tempo, 0.5));
+        assert!((s.target_value(&tempo) - 0.5).abs() < 1e-5);
+        let xf = AutomationTarget { kind: AutomationTargetKind::Crossfader, ..Default::default() };
+        assert!(s.set_target_value(&xf, 0.0));
+        assert_eq!(s.crossfader, -1.0);
+
+        s.set_route(1, 2, true, 1.0);
+        let send = AutomationTarget { kind: AutomationTargetKind::MixerSend, index: 1, slot: 2, ..Default::default() };
+        assert!(s.target_value(&send) >= 0.0);
+        assert!(s.set_target_value(&send, 0.5));
+        assert!((s.route_level(1, 2) - fader_gain(0.5)).abs() < 1e-6);
+
+        s.mixer.edit()[1].effects.push(EffectSlot { mix: 0.2, ..Default::default() });
+        s.mixer.edit()[1].effects.edit()[0].params[3] = 0.6;
+        let ep = AutomationTarget { kind: AutomationTargetKind::EffectParam, index: 1, slot: 0, param: 3, ..Default::default() };
+        assert_eq!(s.target_value(&ep), 0.6);
+        assert!(s.set_target_value(&ep, 0.9));
+        assert_eq!(s.mixer[1].effects[0].params[3], 0.9);
+        let em = AutomationTarget { kind: AutomationTargetKind::EffectMix, index: 1, slot: 0, ..Default::default() };
+        assert_eq!(s.target_value(&em), 0.2);
+
+        s.vcas.push(Vca::default());
+        let vca = AutomationTarget { kind: AutomationTargetKind::VcaLevel, index: 0, ..Default::default() };
+        assert!(s.set_target_value(&vca, 0.3));
+        assert_eq!(s.vcas[0].level, 0.3);
+    }
+
+    #[test]
+    fn channel_pitch_and_sampler_knobs_are_targets() {
+        let mut s = Song::default();
+        s.channels.push(ChannelDef { instrument: InstrumentKind::Sampler, ..Default::default() });
+        let pitch = AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 0, param: CHANNEL_PITCH_PARAM, ..Default::default() };
+        assert_eq!(s.target_value(&pitch), 0.5);
+        assert!(s.set_target_value(&pitch, 0.75));
+        assert!((s.channels[0].sampler.pitch - 24.0).abs() < 1e-5);
+        let attack = AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 0, param: samplerparam::ATTACK, ..Default::default() };
+        assert!(s.set_target_value(&attack, 0.5));
+        assert!((s.target_value(&attack) - 0.5).abs() < 1e-5);
+        // a synth's knobs
+        s.channels.edit()[0].instrument = InstrumentKind::Synth;
+        let cutoff = AutomationTarget {
+            kind: AutomationTargetKind::ChannelParam,
+            index: 0,
+            param: synthparam::target(synthparam::CUTOFF),
+            ..Default::default()
+        };
+        assert!(s.set_target_value(&cutoff, 0.5));
+        assert!((s.channels[0].synth.cutoff - 1000.0).abs() < 0.05);
+        assert!((s.target_value(&cutoff) - 0.5).abs() < 1e-4);
+        // a dashboard's output k
+        s.channels.edit()[0].instrument = InstrumentKind::Dashboard;
+        s.channels.edit()[0].patcher.surface.push(SurfaceControl { value: 0.3, ..Default::default() });
+        let out = AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 0, param: 0, ..Default::default() };
+        assert_eq!(s.target_value(&out), 0.3);
+        assert!(s.set_target_value(&out, 0.8));
+        assert_eq!(s.channels[0].patcher.surface[0].value, 0.8);
+    }
+
+    #[test]
+    fn initial_values_apply_or_go_to_the_plugin() {
+        let mut s = Song::default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(1));
+        s.set_initial_value(AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 1, ..Default::default() }, 0.25);
+        s.set_initial_value(AutomationTarget { kind: AutomationTargetKind::EffectMix, index: 9, ..Default::default() }, 0.5);
+        let mut sent = Vec::new();
+        s.apply_initial_values(|t, v| sent.push((t.kind, v)));
+        assert_eq!(s.mixer[1].volume, 0.25);
+        assert_eq!(sent, vec![(AutomationTargetKind::EffectMix, 0.5)]);
     }
 
     #[test]

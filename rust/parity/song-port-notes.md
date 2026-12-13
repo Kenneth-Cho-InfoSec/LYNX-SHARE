@@ -40,7 +40,7 @@ Rust: `crates/lynx-core/src/song/`.
 - `playlist.rs`: TrackVersion, PlaylistTrack.
 - `video.rs`: VideoClip, VideoTrack, VideoSettings and `videotrack::{Showing, showing,
   timecodeOf, songOf, addClip, moveClip, trimStart, trimEnd, splitClip, snapToFrame, videoEnd,
-  isVideoPath}` (`TempoMap` / `ticksForSeconds` wait for the Song's tempo methods).
+  ticksForSeconds, isVideoPath}`.
 - `tempomap.rs`: the tempo at a position with pattern Tempo events and tempo automation -
   tempoLane, hasTempoEvents, tempoAutomation, active, Write, lastEvent, clipWrite, tempoClips,
   tempoAt / tempoAtIn.
@@ -48,24 +48,56 @@ Rust: `crates/lynx-core/src/song/`.
   Defaults (+ isDefault / anyOn / its text form), the user's current settings, the shape names,
   msToTicks, setShape, fadeEdges, onImported / onRecorded, SplitFades, the active split, SplitScope
   (a guard) and applySplit.
+- `patternblocks.rs` (`core/PatternBlocks.{h,cpp}`, the model / Playlist tools): blockTrack,
+  lengthOf, active, normalize, playedEnd, blockAt, snapToBar, fits, place, paintRange, erase, move,
+  eraseRange, eraseAnyRow, anyInRange, grabOffset, dragTarget, blocksInRange, setMuted, inArea,
+  contains, indexOf, moveGroup, asClips, end, expandSong, removePattern, shiftPatterns,
+  swapPatterns (slice / toClips / toClipsInEveryArrangement need RackOps / PlaylistTrackOps).
+- `sections.rs` (`core/Sections.h`): defaultBars, the preset names and palette, colourOf, indexAt,
+  indexOfUid, newUid, normalize, nextName, barsAfter, nearestBar, add, addRange, insertTime,
+  deleteTime, isPlainMarker, markersWithSections and the Pattern lane flag (SectionOps needs
+  ArrangeOps).
+- `session_ids.rs` (`core/SessionIds.{h,cpp}`): the uid tag / mask / make / tagOf, next,
+  newProjectId, toHex / fromHex, normalize, and `refs`: targetsChannel / targetsInsert,
+  forEachChannelRef / forEachPatternRef / forEachAutomationRef / forEachInsertRef /
+  forEachRowRef.
+- `songstats.rs` (`core/SongStats.h`): notesAt, soundingNotes, automationClipsAt.
+- `songwrap.rs` (`core/SongWrap.h`): arranged, wrapLength, playsOnPastEnd.
+- `synthparams.rs` (`core/SynthParams.h`): base, the osc fields, the full knob table (count 30),
+  valid / target / indexOf / oscParam / oscOf / rangeOf, skewOf, toValue / toNatural, natural /
+  setNatural, get / set.
+- `samplerparam.rs` (`namespace samplerparam` in `Song.cpp`): the 8 knobs, their ranges, get / set.
+- `autopoints.rs` (`core/AutoPointEdit.{h,cpp}`): inBox, erase, Delta, clampMove, moved, Clipboard,
+  copy, paste, thin.
 - `song.rs`: the `Song` struct with every field and its C++ defaults, ScaleHighlight, InitialValue,
   SlotSendTap, SlotConnections, MAX_PLUGIN_CONNECTIONS, the row-height / comp-fade constants,
-  swingDelay.
+  swingDelay, and the channel / fader / surface helpers.
+- crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
+  `typedvalue.rs` (`core/TypedValue.h`).
 
 ## Methods done
 
 Song.cpp: Pattern::sortNotes / hasAutoStep / toggleAutoStep / effectiveLength / hasStep /
 toggleStep; TrackEq::peakQ / shelfSlope; cutFadeTicks; swingDelay; automationCurveAt /
-automationSegmentShape; PatternEvents::valueAt; Automation::length / mapLive / rerange /
+automationSegmentShape / automationPointMode / setAutomationPointMode /
+insertAutomationPoint / eraseAutomationPoint / setAutomationSegmentTension;
+PatternEvents::valueAt; Automation::length / mapLive / rerange /
 valueAt / playAt; Automation::Link::scaled; AutomationLfo::isDefault / cyclesPerBeat /
 speedForBeats / shape / output / apply; Song::keepOnePattern /
-activePattern (const and edit) / patternLengths; Song::markers / sections / chords (both),
+activePattern (const and edit) / patternLengths / removePattern; Song::barsBetween / barAt /
+songLength; Song::markers / sections / chords (both),
 addMarker; Song::selectArrangement / addArrangement / removeArrangement;
 Song::performanceZoneEnd / inPerformanceZone; forEachTarget / forEachClipList /
 forEachStoredClipList / forEachBlockList; isTrackMuted; slotActive (slot and insert);
 findInitialValue / setInitialValue / removeInitialValue; removeChannel / removeDeadMidiLinks;
-defaultMixer / insertInUse / nextFreeInsert / claimFreeInsert; Song::tempoAt / secondsForTicks /
-targetValueAt; splitClip; followPatternLengths; firstChannelWithNotes.
+defaultMixer / insertInUse / nextFreeInsert / claimFreeInsert;
+routes / routeLevel / setRouteLevel / sendPre / setSendPre / canRoute / setRoute /
+mixerOrder / soloAudible; uniqueInstances / swapEffectSlots / removeEffectSlot;
+fruitySendsOf / insertInputList / insertOutputList / slotConnections;
+targetValue / modulationBase / setTargetValue / targetValueAt / applyInitialValues;
+tempoAt / secondsForTicks; removeAutomation / removeModulator;
+makeDefault / makeExportSong / makeBounceSong / applyBounce; splitClip;
+followPatternLengths; firstChannelWithNotes.
 
 Inline Song.h methods: Meter::beat/bar, fader rail helpers, SamplePrecompute::legacy/any,
 ArpSettings::enabled, SurfaceControl::outputs, PluginOutputRoute::isActive, patch pin helpers,
@@ -80,23 +112,12 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
 ## Next
 
 - Song.cpp groups still open:
-  - tracks/patterns/clips: `Song::songLength` (needs PatternBlocks::end), `Song::removePattern`
-    (needs patternblocks::removePattern), the `Song::makeDefault` / `makeExportSong` /
-    `makeBounceSong` / `applyBounce` group; splitClip, followPatternLengths and
-    firstChannelWithNotes are in.
-  - playlist: arrangement save/restore beyond select/add/remove, barsBetween / barAt, pattern
-    blocks, PlaylistOps helpers.
-  - mixer/rack: canRoute / setRoute / routes / routeLevel / setRouteLevel / sendPre / setSendPre /
-    mixerOrder / soloAudible / swapEffectSlots / uniqueInstances / removeEffectSlot /
-    fruitySendsOf / insertInputList / insertOutputList / slotConnections.
-  - automation: targetValue / modulationBase / setTargetValue / targetValueAt / tempoAt /
-    secondsForTicks, applyInitialValues, removeAutomation, removeModulator; the curve and LFO
-    basics are done (automationCurveAt, segment shape, AutomationLfo shape / output / apply,
-    PatternEvents::valueAt, Link::scaled).
+  - automation: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
+    controller, Voltage Controller, Soundfont, the FL engines of ModelParams).
   - save/load and metadata (`Song` fields are ready for it).
-- Then Song-dependent modules: TempoMap, Sections, PatternBlocks, SessionIds, FadeDefaults,
-  ValueMath, TypedValue, ModelParams, SynthParams, ControllerProfile, SongFade, SongWrap,
-  SongBytes, SongStats, RangeEdit, PlaylistOps, MixerOps, RackOps, EventEdit, AutoPointEdit,
+- Modules still open: ModelParams, ControllerProfile, SongFade, SongBytes, RangeEdit,
+  PlaylistOps, MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform),
   History, Pdc, Scheduler, MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips,
-  TrackerGrid, NoteEdit.
+  TrackerGrid, NoteEdit; the PatternBlocks tools that need RackOps / PlaylistTrackOps and
+  SectionOps (needs ArrangeOps). ValueMath is ported in lynx-platform.
 - tests/*Tests.inc is the spec; the index is rust/parity/test-index.tsv.

@@ -8,7 +8,7 @@
 use crate::als::{self, time_signature, ticks_of};
 use crate::flp_import::{kind_name, FlpImportReport};
 use crate::model::{
-    AutomationLane, AutomationTarget, ChannelInfo, ClipInfo, ClipKind, EffectInfo, InstrumentInfo, MemoryProject,
+    AutomationLane, AutomationTarget, ChannelInfo, ClipInfo, ClipKind, EffectInfo, EnvelopeInfo, InstrumentInfo, MemoryProject,
     MixerInsertInfo, NoteInfo, ParamValue, Params, PatternInfo, ProjectSink, SampleInfo, SongInfo, TrackInfo, TrackKind,
     ZoneInfo,
 };
@@ -76,6 +76,145 @@ fn sample_info(e: &Element) -> Option<SampleInfo> {
         sample_rate: file.as_ref().map(|f| f.number("DefaultSampleRate", 0.0)).unwrap_or(0.0),
         ..Default::default()
     })
+}
+
+/// Every sample of a Live multisample device (Sampler / Simpler's sample map), with its key and velocity
+/// range, tuning and sustain loop.
+fn zones_of<S: ProjectSink>(sink: &mut S, device: &Element) -> Vec<ZoneInfo> {
+    let mut zones = Vec::new();
+    for part in device.path("Player/MultiSampleMap/SampleParts").map(|e| e.children("MultiSamplePart")).unwrap_or_default() {
+        let Some(mut sample) = sample_info(&part) else { continue };
+        if part.number("SustainLoop/Mode", 0.0) != 0.0 {
+            sample.loop_start = Some(part.number("SustainLoop/Start", 0.0) as u32);
+            sample.loop_end = Some(part.number("SustainLoop/End", 0.0) as u32);
+        }
+        let sample = sink.add_sample(sample);
+        zones.push(ZoneInfo {
+            sample,
+            root_key: part.number("RootKey", 60.0) as i32,
+            low_key: part.number("KeyRange/Min", 0.0) as i32,
+            high_key: part.number("KeyRange/Max", 127.0) as i32,
+            low_velocity: part.number("VelocityRange/Min", 1.0) as i32,
+            high_velocity: part.number("VelocityRange/Max", 127.0) as i32,
+            tune: (part.number("Detune", 0.0) / 100.0) as f32,
+            pan: 0.0,
+        });
+    }
+    zones
+}
+
+/// A Drum Rack's pads: each branch's receiving note is the pad's key, its sample the pad's sound.
+fn drum_zones<S: ProjectSink>(sink: &mut S, e: &Element, zones: &mut Vec<ZoneInfo>) {
+    for child in e.children("") {
+        if child.name() == "DrumBranch" || child.name() == "InstrumentBranch" {
+            let note = child.path("ReceivingNote").map(|n| n.attr("Value").parse::<i32>().unwrap_or(60)).unwrap_or(60);
+            if let Some(sample) = sample_info(&child) {
+                let sample = sink.add_sample(sample);
+                zones.push(ZoneInfo { sample, root_key: note, low_key: note, high_key: note, ..Default::default() });
+            }
+        }
+        drum_zones(sink, &child, zones);
+    }
+}
+
+/// A Live envelope element (`AttackTime`, `DecayTime`, `SustainLevel`, `ReleaseTime`, in ms / 0..1) as the
+/// model's envelope, in ticks.
+fn envelope_points(env: &Element, bpm: f64) -> EnvelopeInfo {
+    let ms = |name: &str, fallback: f64| env.number(&format!("{name}/Manual"), fallback) / 1000.0;
+    let to_ticks = |seconds: f64| (seconds.max(0.0) * bpm / 60.0 * 960.0).round() as i32;
+    let attack = to_ticks(ms("AttackTime", 100.0));
+    let decay = to_ticks(ms("DecayTime", 600.0));
+    let sustain = (env.number("SustainLevel/Manual", 1.0).clamp(0.0, 1.0) * 64.0).round() as i32;
+    let release = to_ticks(ms("ReleaseTime", 50.0));
+    let mut points = vec![(0, 0), (attack, 64)];
+    if decay > 0 {
+        points.push((attack + decay, sustain));
+    }
+    if release > 0 {
+        points.push((attack + decay + release, 0));
+    }
+    EnvelopeInfo { points, sustain, loop_start: -1, loop_end: -1, enabled: true }
+}
+
+fn envelope_text(e: &EnvelopeInfo) -> String {
+    e.points.iter().map(|(t, v)| format!("{t}:{v}")).collect::<Vec<_>>().join(",")
+}
+
+/// Simpler's volume envelope (Live saves milliseconds) as the model's envelope, in ticks.
+fn simpler_envelope(device: &Element, bpm: f64) -> Option<EnvelopeInfo> {
+    let env = device.path("VolumeAndPan/Envelope").or_else(|| device.child("Envelope"))?;
+    Some(envelope_points(&env, bpm))
+}
+
+/// The rest of Simpler that LYNX's sampler boundary has a named place for: playback mode, transpose, the
+/// filter (and its envelope), the pitch envelope and the LFO. Every value keeps Live's own unit.
+fn simpler_params(device: &Element, bpm: f64) -> Params {
+    let mut p = Params::new();
+    p.insert("playback_mode".into(), ParamValue::Float(device.number("Globals/PlaybackMode", 0.0)));
+    p.insert("transpose".into(), ParamValue::Float(device.number("Globals/Transpose", 0.0)));
+    if device.boolean("Filter/IsOn/Manual", false) {
+        if let Some(f) = device.path("Filter/Slot/Value/SimplerFilter") {
+            p.insert("filter_on".into(), ParamValue::Bool(true));
+            p.insert("filter_type".into(), ParamValue::Float(f.number("Type/Manual", 0.0)));
+            p.insert("filter_frequency".into(), ParamValue::Float(f.number("Freq/Manual", 0.0)));
+            p.insert("filter_resonance".into(), ParamValue::Float(f.number("Res/Manual", 0.0)));
+            if let Some(env) = f.child("Envelope") {
+                if env.boolean("IsOn/Manual", false) {
+                    p.insert("filter_envelope_amount".into(), ParamValue::Float(env.number("Amount/Manual", 0.0)));
+                    p.insert("filter_envelope".into(), ParamValue::Text(envelope_text(&envelope_points(&env, bpm))));
+                }
+            }
+        }
+    }
+    if device.boolean("Pitch/Envelope/IsOn/Manual", false) {
+        if let Some(env) = device.path("Pitch/Envelope/Slot/Value/SimplerPitchEnvelope") {
+            p.insert("pitch_envelope_amount".into(), ParamValue::Float(env.number("Amount/Manual", 0.0)));
+            p.insert("pitch_envelope".into(), ParamValue::Text(envelope_text(&envelope_points(&env, bpm))));
+        }
+    }
+    if device.boolean("Lfo/IsOn/Manual", false) {
+        if let Some(lfo) = device.path("Lfo/Slot/Value/SimplerLfo") {
+            p.insert("lfo_on".into(), ParamValue::Bool(true));
+            p.insert("lfo_rate".into(), ParamValue::Float(lfo.number("Rate/Manual", 0.0)));
+            p.insert("lfo_amount".into(), ParamValue::Float(lfo.number("Amount/Manual", 0.0)));
+            p.insert("lfo_waveform".into(), ParamValue::Float(lfo.number("Waveform/Manual", 0.0)));
+        }
+    }
+    p
+}
+
+/// Operator's four oscillators and its globals, as named parameters on top of the raw XML paths.
+fn operator_params(device: &Element) -> Params {
+    let mut p = Params::new();
+    let letters = ["a", "b", "c", "d"];
+    for (k, letter) in letters.iter().enumerate() {
+        let at = format!("Operator.{k}/");
+        let has = |field: &str| device.path(&format!("{at}{field}/Manual")).is_some();
+        p.insert(format!("oscillator_{letter}_on"), ParamValue::Bool(device.boolean(&format!("{at}IsOn/Manual"), k == 0)));
+        for (key, field) in [
+            ("volume", "Volume"),
+            ("waveform", "WaveForm"),
+            ("coarse", "Tune/Coarse"),
+            ("fine", "Tune/Fine"),
+            ("feedback", "Feedback"),
+        ] {
+            if has(field) {
+                p.insert(format!("oscillator_{letter}_{key}"), ParamValue::Float(device.number(&format!("{at}{field}/Manual"), 0.0)));
+            }
+        }
+        for stage in ["AttackTime", "DecayTime", "SustainLevel", "ReleaseTime"] {
+            let field = format!("Envelope/{stage}");
+            if has(&field) {
+                p.insert(format!("oscillator_{letter}_{}", stage.to_lowercase()), ParamValue::Float(device.number(&format!("{at}{field}/Manual"), 0.0)));
+            }
+        }
+    }
+    for (key, field) in [("algorithm", "Globals/Algorithm"), ("volume", "Globals/Volume"), ("pan", "Globals/Panorama")] {
+        if device.path(&format!("{field}/Manual")).is_some() {
+            p.insert(key.to_string(), ParamValue::Float(device.number(&format!("{field}/Manual"), 0.0)));
+        }
+    }
+    p
 }
 
 fn with_param(base: AutomationTarget, param: u32) -> AutomationTarget {
@@ -328,7 +467,7 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
             master.effects.push(EffectInfo {
                 name: label.clone(),
                 kind: effect_kind(device.name(), &plugin_name(&device)),
-                enabled: true,
+                enabled: device.boolean("On/Manual", true),
                 parameters: params,
                 state: Vec::new(),
             });
@@ -344,6 +483,16 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
     for (i, t) in tracks.iter().enumerate() {
         if t.name() == "ReturnTrack" {
             returns.push(i + 1);
+        }
+    }
+    // Group-track inserts, by Live's TrackGroupId (a member's output routing points at its group).
+    let mut group_insert: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        if t.name() == "GroupTrack" {
+            let id = t.attr("Id");
+            if !id.is_empty() {
+                group_insert.insert(id.to_string(), i + 1);
+            }
         }
     }
 
@@ -374,13 +523,32 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
                 }
             }
         }
+        // Output routing: a group member plays into its group (the model's `output`), none means no
+        // output, anything else goes to the master.
+        let output = t.value("DeviceChain/AudioOutputRouting/Target", "AudioOut/Main");
+        let group = t.value("TrackGroupId", "-1");
+        insert_info.output = if output == "AudioOut/GroupTrack" {
+            group_insert.get(&group).map(|&g| g as i32).unwrap_or(0)
+        } else if output == "AudioOut/None" {
+            -1
+        } else {
+            0
+        };
 
         if kind != "ReturnTrack" {
             let row = sink.add_track(TrackInfo {
                 name: name.clone(),
                 audio: kind == "AudioTrack",
                 muted: insert_info.muted,
-                kind: if kind == "MidiTrack" { TrackKind::Instrument } else if kind == "AudioTrack" { TrackKind::Audio } else { TrackKind::Generic },
+                kind: if kind == "MidiTrack" {
+                    TrackKind::Instrument
+                } else if kind == "AudioTrack" {
+                    TrackKind::Audio
+                } else if kind == "GroupTrack" {
+                    TrackKind::Group
+                } else {
+                    TrackKind::Generic
+                },
                 arrangement: 0,
             });
             row_of_track[i] = Some(row);
@@ -401,19 +569,29 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
                     // The channel does not exist yet: its parameter targets are fixed up afterwards.
                     let base = AutomationTarget::ChannelParam { channel: 0, param: 0 };
                     collect_params(device, "", &mut params, &mut targets, base, &mut counter);
+                    if tag == "OriginalSimpler" {
+                        params.extend(simpler_params(device, bpm));
+                    } else if tag == "Operator" {
+                        params.extend(operator_params(device));
+                    }
                     params.insert("live_device".into(), ParamValue::Text(tag.to_string()));
                     if !plugin.is_empty() {
                         params.insert("plugin_name".into(), ParamValue::Text(plugin.clone()));
                     }
-                    let mut zones = Vec::new();
-                    if let Some(sample) = sample_info(device) {
-                        let sample = sink.add_sample(sample);
-                        zones.push(ZoneInfo { sample, ..Default::default() });
+                    let mut zones = zones_of(sink, device);
+                    if zones.is_empty() {
+                        if let Some(sample) = sample_info(device) {
+                            let sample = sink.add_sample(sample);
+                            zones.push(ZoneInfo { sample, ..Default::default() });
+                        }
                     }
+                    drum_zones(sink, device, &mut zones);
+                    let volume_envelope = simpler_envelope(device, bpm);
                     let instrument = sink.add_instrument(InstrumentInfo {
                         name: label.clone(),
                         kind: instrument_kind(tag, &plugin),
                         zones,
+                        volume_envelope,
                         parameters: params,
                         ..Default::default()
                     });
@@ -455,7 +633,7 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
             insert_info.effects.push(EffectInfo {
                 name: label.clone(),
                 kind: effect_kind(device.name(), &plugin_name(device)),
-                enabled: true,
+                enabled: device.boolean("On/Manual", true),
                 parameters: params,
                 state: Vec::new(),
             });
@@ -753,6 +931,94 @@ mod tests {
         assert_eq!(song.mixer_inserts.len(), 3);
         assert_eq!(song.mixer_inserts[0].volume, 0.8);
         assert!(report.converted.contains_key("Bass"));
+    }
+
+    #[test]
+    fn simpler_zones_ranges_loop_and_envelope_are_mapped() {
+        let text = r#"<?xml version="1.0"?>
+<Ableton MajorVersion="5"><LiveSet><MainTrack><DeviceChain><Mixer><Tempo><Manual Value="120"/></Tempo><TimeSignature><Manual Value="201"/></TimeSignature></Mixer></DeviceChain></MainTrack>
+<Tracks><MidiTrack Id="1"><Name><UserName Value="Sampler"/></Name><DeviceChain><DeviceChain><Devices>
+<OriginalSimpler><UserName Value="Simpler"/>
+ <Player><MultiSampleMap><SampleParts>
+  <MultiSamplePart><SampleRef><FileRef><Path Value="/a.wav"/></FileRef></SampleRef>
+   <RootKey Value="62"/><KeyRange><Min Value="10"/><Max Value="50"/></KeyRange>
+   <VelocityRange><Min Value="5"/><Max Value="100"/></VelocityRange>
+   <Detune Value="50"/><SustainLoop><Mode Value="1"/><Start Value="10"/><End Value="20"/></SustainLoop></MultiSamplePart>
+ </SampleParts></MultiSampleMap></Player>
+ <VolumeAndPan><Envelope><AttackTime><Manual Value="100"/></AttackTime><DecayTime><Manual Value="200"/></DecayTime>
+  <SustainLevel><Manual Value="0.5"/></SustainLevel><ReleaseTime><Manual Value="50"/></ReleaseTime></Envelope></VolumeAndPan>
+</OriginalSimpler>
+</Devices></DeviceChain><Mixer/></DeviceChain></MidiTrack></Tracks></LiveSet></Ableton>"#;
+        let doc = parse(text);
+        let mut song = MemoryProject::new();
+        import_als_into(&doc, &mut song).unwrap();
+        let inst = &song.instruments[0];
+        assert_eq!(inst.zones.len(), 1);
+        let z = &inst.zones[0];
+        assert_eq!((z.root_key, z.low_key, z.high_key), (62, 10, 50));
+        assert_eq!((z.low_velocity, z.high_velocity), (5, 100));
+        assert_eq!(song.samples[z.sample].loop_start, Some(10));
+        assert_eq!(song.samples[z.sample].loop_end, Some(20));
+        let env = inst.volume_envelope.as_ref().expect("envelope");
+        // 120 BPM: 100 ms = 192 ticks, 200 ms = 384, 50 ms = 96
+        assert_eq!(env.points[1], (192, 64));
+        assert_eq!(env.points[2], (192 + 384, 32));
+        assert_eq!(env.points[3], (192 + 384 + 96, 0));
+    }
+
+    #[test]
+    fn operator_oscillators_simpler_extras_and_device_on_state_are_mapped() {
+        let text = r#"<?xml version="1.0"?>
+<Ableton MajorVersion="5"><LiveSet><MainTrack><DeviceChain><Mixer><Tempo><Manual Value="120"/></Tempo><TimeSignature><Manual Value="201"/></TimeSignature></Mixer></DeviceChain></MainTrack>
+<Tracks>
+<MidiTrack Id="1"><Name><UserName Value="Synth"/></Name><DeviceChain><DeviceChain><Devices>
+ <Operator><UserName Value="Op"/>
+  <Operator.0><IsOn><Manual Value="true"/></IsOn><Volume><Manual Value="0.8"/></Volume><WaveForm><Manual Value="3"/></WaveForm>
+   <Tune><Coarse><Manual Value="2"/></Coarse><Fine><Manual Value="10"/></Fine></Tune>
+   <Envelope><AttackTime><Manual Value="5"/></AttackTime></Envelope></Operator.0>
+  <Operator.1><IsOn><Manual Value="false"/></IsOn><Volume><Manual Value="0.2"/></Volume></Operator.1>
+  <Globals><Algorithm><Manual Value="7"/></Algorithm><Volume><Manual Value="0.9"/></Volume></Globals>
+ </Operator>
+ <Compressor><UserName Value="Comp"/><On><Manual Value="false"/></On></Compressor>
+</Devices></DeviceChain><Mixer/></DeviceChain></MidiTrack>
+<MidiTrack Id="2"><Name><UserName Value="Sampler"/></Name><DeviceChain><DeviceChain><Devices>
+ <OriginalSimpler><UserName Value="Simp"/>
+  <Player><MultiSampleMap><SampleParts><MultiSamplePart><SampleRef><FileRef><Path Value="/a.wav"/></FileRef></SampleRef></MultiSamplePart></SampleParts></MultiSampleMap></Player>
+  <Filter><IsOn><Manual Value="true"/></IsOn><Slot><Value><SimplerFilter><Type><Manual Value="1"/></Type><Freq><Manual Value="800"/></Freq><Res><Manual Value="0.3"/></Res>
+   <Envelope><IsOn><Manual Value="true"/></IsOn><Amount><Manual Value="0.5"/></Amount><AttackTime><Manual Value="10"/></AttackTime>
+    <DecayTime><Manual Value="20"/></DecayTime><SustainLevel><Manual Value="0.5"/></SustainLevel><ReleaseTime><Manual Value="30"/></ReleaseTime></Envelope>
+  </SimplerFilter></Value></Slot></Filter>
+  <Pitch><Envelope><IsOn><Manual Value="true"/></IsOn><Slot><Value><SimplerPitchEnvelope><Amount><Manual Value="0.4"/></Amount>
+   <AttackTime><Manual Value="1"/></AttackTime></SimplerPitchEnvelope></Value></Slot></Envelope></Pitch>
+  <Lfo><IsOn><Manual Value="true"/></IsOn><Slot><Value><SimplerLfo><Rate><Manual Value="2"/></Rate><Amount><Manual Value="0.6"/></Amount>
+   <Waveform><Manual Value="1"/></Waveform></SimplerLfo></Value></Slot></Lfo>
+ </OriginalSimpler>
+</Devices></DeviceChain><Mixer/></DeviceChain></MidiTrack>
+</Tracks></LiveSet></Ableton>"#;
+        let doc = parse(text);
+        let mut song = MemoryProject::new();
+        import_als_into(&doc, &mut song).unwrap();
+
+        let op = song.instruments.iter().find(|i| i.kind == "operator").expect("operator");
+        assert_eq!(op.parameters["oscillator_a_on"], ParamValue::Bool(true));
+        assert_eq!(op.parameters["oscillator_b_on"], ParamValue::Bool(false));
+        assert_eq!(op.parameters["oscillator_a_waveform"], ParamValue::Float(3.0));
+        assert_eq!(op.parameters["oscillator_a_coarse"], ParamValue::Float(2.0));
+        assert_eq!(op.parameters["oscillator_a_attacktime"], ParamValue::Float(5.0));
+        assert_eq!(op.parameters["algorithm"], ParamValue::Float(7.0));
+
+        let sp = song.instruments.iter().find(|i| i.kind == "sampler").expect("simpler");
+        assert_eq!(sp.parameters["filter_on"], ParamValue::Bool(true));
+        assert_eq!(sp.parameters["filter_frequency"], ParamValue::Float(800.0));
+        assert_eq!(sp.parameters["filter_resonance"], ParamValue::Float(0.3));
+        assert!(matches!(sp.parameters["filter_envelope"], ParamValue::Text(_)));
+        assert_eq!(sp.parameters["pitch_envelope_amount"], ParamValue::Float(0.4));
+        assert_eq!(sp.parameters["lfo_on"], ParamValue::Bool(true));
+        assert_eq!(sp.parameters["lfo_amount"], ParamValue::Float(0.6));
+
+        let insert = song.mixer_inserts.iter().find(|m| m.index == 1).expect("insert");
+        let comp = insert.effects.iter().find(|e| e.name == "Comp").expect("compressor");
+        assert!(!comp.enabled);
     }
 
     #[test]

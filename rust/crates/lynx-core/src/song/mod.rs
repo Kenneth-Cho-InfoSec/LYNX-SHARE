@@ -2,6 +2,7 @@
 //! (the model is split over submodules by concern).
 
 pub mod automation;
+pub mod autopoints;
 pub mod channel;
 pub mod clip;
 pub mod fade_defaults;
@@ -14,7 +15,13 @@ pub mod pattern;
 pub mod patternblocks;
 pub mod playlist;
 pub mod project;
+pub mod samplerparam;
+pub mod sections;
+pub mod session_ids;
 pub mod song;
+pub mod songstats;
+pub mod songwrap;
+pub mod synthparams;
 pub mod values;
 pub mod video;
 pub mod tempomap;

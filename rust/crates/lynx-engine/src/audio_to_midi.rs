@@ -1128,7 +1128,7 @@ pub fn add_pattern(
     }
     pattern.sort_notes();
 
-    let mut add_channel = |song: &mut lynx_core::song::Song, name: &str, kind: InstrumentKind| {
+    let add_channel = |song: &mut lynx_core::song::Song, name: &str, kind: InstrumentKind| {
         let channel = ChannelDef {
             name: name.to_string(),
             instrument: kind,

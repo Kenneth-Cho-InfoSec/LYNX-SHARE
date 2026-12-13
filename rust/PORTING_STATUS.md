@@ -6,10 +6,11 @@
   project reader), `flp/FlpWrite` (its writer), `FlmFormat` (FL Studio Mobile reader + writer), `BandFormat`
   (GarageBand song reader, XML/binary property lists, EXS instrument files), the model boundary
   (`ProjectSink` / `ProjectSource` traits + the complete in-memory `MemoryProject`), `BandImport`,
-  `ModuleImport` for the MOD and XM families, `FlpImport` / `FlpExport` (the .flp project mapping to and from
+  `ModuleImport` for the MOD, XM, S3M and IT families, `FlpImport` / `FlpExport` (the .flp project mapping to and from
   the boundary), `FlmImport` / `FlmExport` (the .flm mapping on top of `FlmFormat`), and `AlsImport` /
   `AlsExport` (the Ableton Live Set XML, with the `AlsDevices` families kept as named device kinds and every
-  parameter Live saved).
+  parameter Live saved), `BlxImport` (BandLab JSON), `LmmsImport` (.mmp / .mmpz) and `DawProject` (the ZIP +
+  XML exchange format, import and export).
 - **model boundary** (`src/model.rs`): song info (with metadata), markers (with FL's full action set), tracks
   (with kind, mute and arrangement), track mixer values, samples, instruments (a named kind plus every parameter,
   zones with key/velocity ranges, tune, pan, volume / panning envelopes), channels (mute/solo/volume/pan/kind),
@@ -18,23 +19,39 @@
   automation clips (with fades, gain, stretch, mute), automation lanes with a typed target, and sections. Every
   sink operation is visible through the source side; the engine's `Song` adapter can implement the same traits.
 - **importers/exporters**:
-  - `ModuleImport` (MOD family: ProTracker / Soundtracker; XM: FastTracker 2): header and sample headers, packed
-    pattern cells, XM instrument/sample headers with delta-decoded sample data and envelopes, notes with their
-    life (next note / note cut / key off), the shared order walk (position jumps, breaks, pattern loops and
-    delays, speed/tempo), pattern clips and the summary.
+  - `ModuleImport` (MOD family: ProTracker / Soundtracker; XM: FastTracker 2; S3M: Scream Tracker 3; IT:
+    Impulse Tracker): header and sample headers, packed pattern cells, XM instrument/sample headers with
+    delta-decoded sample data and envelopes, S3M parapointers / packed patterns / default pans, IT instruments
+    (old and new) with keymaps and envelopes, IT pattern masks with their last-value reuse, IT214/IT215
+    compressed samples (the `itsex` bit-stream decoder, 8- and 16-bit, mono and stereo), notes with their life
+    (next note / note cut / key off), the shared order walk (position jumps, breaks, pattern loops and delays,
+    speed/tempo, each format's own effect numbering), pattern clips and the summary.
   - `BandImport`: the track mapping (instrument / drum kit / user Sampler / audio), regions → patterns or audio
     clips, notes with drum-key routing, fader/pan/mute, markers, signature changes and the Sections lane, the
     missing-file report, and the package reader (`import_band_package`).
   - `AlsImport` / `AlsExport`: the Live set XML (gzip), track and return ordering, device chains as named kinds
     with all their parameters, MIDI / audio arrangement clips, automation envelopes linked by `PointeeId`,
-    locators and the loop brace.
+    locators and the loop brace. Device conversions the boundary can express are done: multisample zones with
+    key / velocity ranges, tuning and sustain loops; Simpler's volume envelope, filter (with its envelope),
+    pitch envelope, LFO and playback mode; Operator's four oscillators and globals as named parameters; Drum
+    Rack pads as zones; effect / instrument kinds named from Live's device tags; a device's `On` state as its
+    enabled flag; and group tracks with their output routing (`AudioOutputRouting` / `TrackGroupId`) both ways.
+  - `BlxImport`: the revision JSON (its own small JSON reader), tracks and regions as audio clips or MIDI
+    patterns, effects as named kinds with their parameters, volume / pan automation lanes, key and meter.
+  - `LmmsImport`: .mmp XML and .mmpz (length + zlib), Song-Editor instrument / Beat+Bassline / sample /
+    automation tracks, clips as patterns, audio clips and automation lanes, the FX mixer as inserts, and each
+    instrument / effect as its named kind with its parameters.
+  - `DawProject`: ZIP + `project.xml` / `metadata.xml`, tracks and channels as tracks / inserts, devices as
+    named kinds, arrangement clips as patterns, audio clips and automation lanes, markers; and the export
+    (project.xml + metadata.xml in a ZIP) with a parse→import round trip.
 - **boundaries**: the C++ importers drive engine objects that are not in this crate. For `ModuleImport` the C++
   drives libxmp-lite's *player*, so tick effects (arpeggio, vibrato, pitch/volume slides, retrigger, envelopes,
-  ...) are parsed and counted in the summary exactly as the C++ report classifies them, not applied; S3M / IT
-  are refused with an error naming the missing libxmp player. For `BandImport` the built-in synth is a named
+  ...) are parsed and counted in the summary exactly as the C++ report classifies them, not applied. S3M / IT
+  are decoded here too (their loaders and sample decompressor are ported); the player's tick effects are still
+  only counted, never applied. For `BandImport` the built-in synth is a named
   preset (`InstrumentInfo::preset`) rather than engine parameter data, and the instrument/effect plugins are
   reported as not converted, as the C++ report does.
-- **tested**: `cargo test -p lynx-formats` → 53 passing unit tests:
+- **tested**: `cargo test -p lynx-formats` → 68 passing unit tests:
   - gzip CRC/round trip and a corrupted-byte rejection; XML DOM (entities, CDATA, BOM, UTF-8 values, errors);
     ZIP write→read round trip, the deflated foreign-writer fixture, CRC detection and truncation.
   - FLP: write→parse round trip, trial-save scrambling byte-for-byte against an independent implementation,
@@ -44,8 +61,10 @@
     extraction (raw and plist-wrapped), metadata application, key names.
   - Model: every `ProjectSink` operation is visible through `ProjectSource`.
   - ModuleImport: a built MOD (sample data, instrument zone, channel, note with its cut-derived length, clip,
-    tempo), order jump/break making two clips and detecting the loop, and a built XM (delta-decoded sample,
-    keymap range, envelope, note velocity, clip).
+    tempo), order jump/break making two clips and detecting the loop, a built XM (delta-decoded sample,
+    keymap range, envelope, note velocity, clip), built S3M and IT modules (packed patterns, sample data, note,
+    tempo change, clip), the IT bit-stream decompressor on a delta-coded block (and its truncation error), and
+    every prefix of the S3M / IT bytes cut without a panic.
   - BandImport: preset/drum classification, the fader curve inverse, a full track/region/marker import, and the
     package error path.
   - FlpImport: metadata, channels/samples/instruments (with FL's parameters), PPQ-rescaled patterns and notes,
@@ -57,34 +76,50 @@
   - FlmExport: the inverse mapping and a write→parse→import round trip.
   - ALS: Live's time-signature code, its 70-colour table and VST3 id layout; a full set import (tracks, returns,
     master, devices as named kinds with every parameter and their automation target ids, MIDI and audio clips,
-    automation envelopes, locators and the loop brace); and an export→parse→import round trip.
-- **remaining**: `BlxImport`, `LmmsImport`, `DawProject`, and the S3M / IT decoders of `ModuleImport`; the
-  device-specific DSP conversions of the ALS device families (every device is kept as its named kind with all
-  its saved parameters, but only the structural/parameter mapping is done). Each is a batch of its own.
+    automation envelopes, locators and the loop brace); Simpler's multisample ranges / loop / envelope;
+    Operator oscillator / Simpler filter-pitch-LFO / device on-state mapping; a group track's output routing
+    round trip; and an export→parse→import round trip.
+  - BLX: the JSON reader, a revision's tracks / samples / effects / automation, and a full import (audio region,
+    looped MIDI region from a real MIDI file, effect, automation).
+  - LMMS: a full project (instrument with its device parameters, pattern notes, step note, sample clip, automation
+    lane, FX mixer with an effect and a send, loop brace, notes text), the .mmpz zlib path, and the error path.
+  - DawProject: a full project (metadata, tempo/meter, tracks, devices, MIDI notes, audio file from the ZIP,
+    automation points, marker), and an export→parse→import round trip.
+- **remaining**: the deeper device-specific DSP conversions of the ALS / LMMS / DAWproject device families
+  (every device is kept as its named kind with all its saved parameters; mappings the boundary can express are
+  done, the rest is reported). The tracker players' tick effects are still counted, not applied, as the C++
+  importer's report classifies them.
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 120 tests, all green.
+`cargo test -p lynx-core`: 160 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
-LazyFloats, MidiGenerateOptions) and the Song.h model in `src/song/`: `meter.rs`, `values.rs`,
-`note.rs`, `marker.rs`, `clip.rs`, `automation.rs` (incl. AutomationLfo / Automation),
-`pattern.rs` (with its step and length methods), `project.rs` (incl. PlayMode), `links.rs`
-(incl. Modulator), `channel.rs` (InstrumentKind, PluginRef, sampler / synth settings, ChannelDef),
-`mixer.rs` (EffectKind, EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot),
-`playlist.rs`, `video.rs` (VideoTrack / VideoSettings and their helpers), and `song.rs`: the
-complete `Song` struct with its defaults, arrangements, markers / sections / chords, target and
-clip-list passes, performance zone, slot activity, initial values, channel removal and the mixer
-insert allocation. TrackEq's conversion laws, cutFadeTicks and swingDelay are in too.
+LazyFloats, MidiGenerateOptions, PianoKeys, SampleFiles, TypedValue) and the Song.h model in
+`src/song/`: `meter.rs`, `values.rs`, `note.rs`, `marker.rs`, `clip.rs`, `automation.rs` (incl.
+AutomationLfo / Automation and the automation-point edits), `pattern.rs` (with its step and length
+methods), `project.rs` (incl. PlayMode), `links.rs` (incl. Modulator), `channel.rs`
+(InstrumentKind, PluginRef, sampler / synth settings, ChannelDef), `mixer.rs` (EffectKind,
+EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `playlist.rs`, `video.rs`
+(VideoTrack / VideoSettings, their helpers and `ticksForSeconds`), `tempomap.rs`, `fade_defaults.rs`,
+`patternblocks.rs` (the model / Playlist tools), `sections.rs`, `session_ids.rs`, `songstats.rs`,
+`songwrap.rs`, `synthparams.rs`, `samplerparam.rs`, and `song.rs`: the complete `Song` struct with
+its defaults, arrangements (select / add / remove), markers / sections / chords, target and clip-list
+passes, performance zone, slot activity, initial values, channel and pattern removal, song length,
+bars, the mixer insert allocation, the routing group (routes / levels / pre / canRoute / setRoute /
+mixerOrder / soloAudible), effect-slot swap / remove and instance repair, Fruity Send and hosted
+Connections, automation target values (read / write / base / apply), tempo seconds, makeDefault,
+makeExportSong, makeBounceSong and applyBounce. TrackEq's conversion laws, cutFadeTicks, splitClip
+and swingDelay are in too.
 
-Remaining: the rest of Song.cpp (songLength, removePattern, routing / mixer order,
-effect-slot edits, automation target values, save/load and metadata, makeDefault and the export /
-bounce helpers), then TempoMap-adjacent modules, Sections, PatternBlocks, SessionIds, ValueMath,
-TypedValue, ModelParams, SynthParams, ControllerProfile, SongFade, SongWrap,
-SongBytes, SongStats, RangeEdit, PlaylistOps, MixerOps, RackOps, EventEdit, AutoPointEdit,
-History, Pdc, Scheduler, MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips,
-TrackerGrid, NoteEdit.
+Remaining: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
+controller, Voltage Controller, Soundfont, the FL engines of ModelParams), save/load and metadata,
+and the modules ModelParams, ControllerProfile, SongFade, SongBytes, RangeEdit, PlaylistOps,
+MixerOps, RackOps, EventEdit (needs the Piano roll LFO from lynx-platform), History, Pdc, Scheduler,
+MarkerPlan, Performance, ClipLauncher, SessionOps, TrackClips, TrackerGrid, NoteEdit, plus the
+PatternBlocks tools that need RackOps / PlaylistTrackOps and SectionOps (needs ArrangeOps).
+ValueMath is ported in lynx-platform.
 
 Working notes: `rust/parity/song-port-notes.md`.
 
@@ -113,7 +148,7 @@ Working notes: `rust/parity/song-port-notes.md`.
 
 ## lynx-engine
 
-Ported and tested (`cargo test -p lynx-engine`: 82 tests, all green):
+Ported and tested (`cargo test -p lynx-engine`: 91 tests, all green):
 
 - `core/OverloadGuard.h` + `OverloadGuard.cpp` -> `overload_guard.rs`
 - `core/StretchDefer.h` + `StretchDefer.cpp` -> `stretch_defer.rs`
@@ -139,7 +174,13 @@ Ported and tested (`cargo test -p lynx-engine`: 82 tests, all green):
 - `core/Comping.h` + `Comping.cpp` -> `comping.rs`, on lynx-core's real `Song`/`Clip`/`PlaylistTrack` (the two
   `noteedit::insertTrack`/`removeTrack` operations it calls are implemented locally, documented, until NoteEdit lands).
 - `core/Performance.h` + `Performance.cpp` -> `performance.rs` (zone clips, the command queue, the Player's launch /
-  motion / sync state machine; `schedulePerformance` stays with the Scheduler port).
+  motion / sync state machine, the MIDI mapping, recorded passes / clips; `schedulePerformance` and
+  `prepareForPerformance` stay with the Scheduler / NoteEdit ports).
+- `core/TakeRecording.h` + `TakeRecording.cpp`, the device-free half -> `take_recording.rs` (latency compensation and
+  setup keys, sample-accurate take placement / punch parts / loop passes, the latency ping, the crash-safe WAV writer
+  with repair and read-back, the journal and take names). The Song-facing half (`takeTrack`, `linkTakeTrack`,
+  `playbackInsert`, `armedRecordsNothing`, `placeTakeClips`, `compTrackOf`, `promoteTake`) needs `Recorder` / `Pdc`.
+  `TakeStream` (the audio/writer-thread ring with counted gaps) is ported too.
 
 Parity note (measured): on a 440 Hz sine stretched 1.5x with the general preset, the strongest bin of the port's
 output is 440.0 Hz (0.0 cents off) at the test's 0.5 Hz DFT resolution; the C++ tests allow 3-6 Hz. The port's
@@ -148,8 +189,8 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 ### Remaining
 
 - The `Song`-facing carriers of `copySpanInfo` beyond the local `SampleData` view.
-- `Recorder.cpp`, `TakeRecording.cpp`, `ClipLauncher.cpp`, `RenderAhead.cpp`, `Scheduler.cpp`, `RackRenderer.cpp`,
-  `Instruments.cpp` - need the rest of the `Song`/`Rack`/`Scheduler` model.
+- `Recorder.cpp`, `TakeRecording.cpp`'s Song-facing half, `ClipLauncher.cpp`, `RenderAhead.cpp`,
+  `Scheduler.cpp`, `RackRenderer.cpp`, `Instruments.cpp` - need the rest of the `Song`/`Rack`/`Scheduler` model.
 - `src/engine` device/plugin/bridge code - JUCE / OS facing.
 
 ## lynx-dsp (round 3)

@@ -2580,6 +2580,596 @@ mod performance_tests {
     }
 }
 
+
+// ---------------------------------------------------------------- TakeRecording.cpp (tests/Rec163Tests.inc)
+
+mod take_recording_tests {
+    use crate::take_recording as takes;
+
+    fn clip_audio_start(start: i64, offset: i64, fraction: f32) -> f64 {
+        start as f64 - (offset as f64 + fraction as f64)
+    }
+
+    fn temp_path(name: &str) -> String {
+        let mut p = std::env::temp_dir();
+        p.push(format!("lynx_rec163_{}_{}", std::process::id(), name));
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn latency_total() {
+        let mut l = takes::Latency { driver_input: 100, driver_output: 200, measured: -1, ..Default::default() };
+        assert!(l.round_trip() == 300 && l.total() == 300);
+        l.manual = -12;
+        l.pdc = 64;
+        assert_eq!(l.total(), 300 - 12 + 64);
+        l.measured = 517; // a measured round trip replaces the driver's figures
+        assert!(l.round_trip() == 517 && l.total() == 517 - 12 + 64);
+        assert_eq!(takes::setup_key("ASIO", "SSL 2", "SSL 2", 48000.0, 128), "ASIO|SSL 2|SSL 2|48000|128");
+    }
+
+    #[test]
+    fn placement_is_sample_accurate() {
+        // 120 bpm, 48 kHz: 960 ticks per 24000 samples
+        let tps = 960.0 / 24000.0;
+        let p = takes::place(1000.0, 100.0, tps, 240); // 240 samples = 9.6 ticks earlier
+        assert!((p.exact_start - 990.4).abs() < 1e-9);
+        assert!(p.start == 991 && p.offset == 1);
+        assert!((p.offset_fraction as f64 - (-0.4)).abs() < 1e-6);
+        assert!((clip_audio_start(p.start, p.offset, p.offset_fraction) - 990.4).abs() < 1e-6);
+        assert_eq!(p.length, 99); // ends at 1090.4: whole ticks only
+
+        // the take starts before the song: the clip starts at 0 and skips what came before
+        let early = takes::place(2.0, 500.0, tps, 480);
+        assert!(early.start == 0);
+        assert!((early.offset as f64 + early.offset_fraction as f64 - 17.2).abs() < 1e-5);
+
+        // no audio, no clip
+        assert!(!takes::place(10.0, 0.0, tps, 0).valid());
+
+        // any position, tempo and latency: the clip's audio lines up with the song to well under a sample
+        let mut worst = 0.0f64;
+        let mut seed = 163u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        for i in 0..2000 {
+            let rate = if i % 2 == 0 { 48000.0 } else { 44100.0 };
+            let t = (40.0 + next() * 200.0) * 960.0 / (60.0 * rate);
+            let q = takes::place(next() * 2.0e6, 1.0 + next() * 5.0e5, t, (next() * 20000.0) as i32);
+            if !q.valid() {
+                continue;
+            }
+            let audio = 0.0f64.max(q.exact_start);
+            worst = worst.max(
+                (clip_audio_start(q.start, q.offset, q.offset_fraction) - q.exact_start.min(audio)).abs() / t,
+            );
+            assert!(q.offset_fraction >= -0.5 && q.offset_fraction <= 0.5);
+            assert!((q.start + q.length) as f64 <= q.exact_start + q.ticks + 1e-6);
+        }
+        assert!(worst < 0.01); // in samples
+    }
+
+    #[test]
+    fn punch_parts_keep_alignment() {
+        let p = takes::place(1000.25, 4000.0, 0.04, 0);
+        let parts = takes::punch(&p, &[takes::PunchRange { start: 2000, end: 3000 }, takes::PunchRange { start: 4500, end: 9000 }]);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].start == 2000 && parts[0].length == 1000);
+        assert!(parts[1].start == 4500 && parts[1].length == 5000 - 4500);
+        for part in &parts {
+            assert!((clip_audio_start(part.start, part.offset, part.offset_fraction) - 1000.25).abs() < 1e-5);
+        }
+        assert_eq!(takes::punch(&p, &[]).len(), 1);
+        assert!(takes::punch(&p, &[takes::PunchRange { start: 0, end: 900 }]).is_empty());
+    }
+
+    #[test]
+    fn loop_passes() {
+        // loop [1000, 2000), recording from the loop start for 2.5 passes, no latency
+        let a = takes::loop_passes(&takes::place(1000.0, 2500.0, 0.04, 0), 1000, 2000, 0, vec![]);
+        assert_eq!(a.len(), 3);
+        assert!(a[0].start == 1000 && a[0].length == 1000 && a[0].offset == 0);
+        assert!(a[1].start == 1000 && a[1].length == 1000 && a[1].offset == 1000);
+        assert!(a[2].start == 1000 && a[2].length == 500 && a[2].offset == 2000);
+
+        // latency of 10 ticks (250 samples): every pass's audio is 10 ticks later in the file
+        let b = takes::loop_passes(&takes::place(1000.0, 2500.0, 0.04, 250), 1000, 2000, 0, vec![]);
+        assert_eq!(b.len(), 3);
+        assert!(b[0].start == 1000 && b[0].offset == 10 && b[0].length == 1000);
+        assert!(b[1].start == 1000 && b[1].offset == 1010 && b[1].length == 1000);
+        assert!(b[2].start == 1000 && b[2].offset == 2010 && b[2].length == 490);
+
+        // a pre-roll before the loop is not part of the first pass; a short last pass is dropped
+        let c = takes::loop_passes(&takes::place(500.0, 2520.0, 0.04, 0), 1000, 2000, 100, vec![]);
+        assert_eq!(c.len(), 2);
+        assert!(c[0].start == 1000 && c[0].offset == 500 && c[1].offset == 1500);
+
+        // the passes follow the transport's real wraps
+        let tps = 0.0371f64;
+        let samples_per_pass = (1000.0 / tps).ceil();
+        let wraps = vec![samples_per_pass * tps, 2.0 * samples_per_pass * tps];
+        let e = takes::loop_passes(&takes::place(1000.0, 2900.0, tps, 77), 1000, 2000, 0, wraps.clone());
+        assert_eq!(e.len(), 3);
+        for k in 1..e.len() {
+            assert!((e[k].offset as f64 + e[k].offset_fraction as f64 - (77.0 * tps + wraps[k - 1])).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn wav_round_trip_and_repair() {
+        let path = temp_path("take.wav");
+        let mut w = takes::WavTakeWriter::new();
+        assert!(w.open(&path, 48000.0, 2, takes::SampleFormat::Pcm24, 1.0, 5.0, 0.0));
+        let l: Vec<f32> = (0..6).map(|i| i as f32 / 8.0).collect();
+        let r: Vec<f32> = (0..6).map(|i| -(i as f32) / 8.0).collect();
+        assert!(w.write(&[&l, &r], 6));
+        assert_eq!(w.frames(), 6);
+        assert!(w.close());
+        let mut back = Vec::new();
+        let mut rate = 0.0;
+        assert!(takes::read_wav(&path, &mut back, Some(&mut rate)));
+        assert_eq!(rate, 48000.0);
+        assert!(back.len() == 2 && back[0].len() == 6);
+        for i in 0..6 {
+            assert!((back[0][i] - l[i]).abs() < 1e-6);
+            assert!((back[1][i] - r[i]).abs() < 1e-6);
+        }
+
+        // a crash leaves the header at its open length: repair reads the file's size
+        let path = temp_path("crash.wav");
+        let mut w = takes::WavTakeWriter::new();
+        assert!(w.open(&path, 44100.0, 2, takes::SampleFormat::Float32, 1.0, 5.0, 0.0));
+        let frames = 12000;
+        let l = vec![0.25f32; frames];
+        let r = vec![-0.25f32; frames];
+        assert!(w.write(&[&l, &r], frames));
+        w.abandon();
+        let mut got = 0;
+        let mut changed = false;
+        assert!(takes::repair_wav(&path, Some(&mut got), Some(&mut changed)));
+        assert!(changed && got == frames as i64);
+        let mut after = Vec::new();
+        assert!(takes::read_wav(&path, &mut after, None));
+        assert!(after.len() == 2 && after[0].len() == frames);
+        assert!((after[1][frames - 1] + 0.25).abs() < 1e-6);
+        let mut got = 0;
+        let mut changed = true;
+        assert!(takes::repair_wav(&path, Some(&mut got), Some(&mut changed)));
+        assert!(!changed); // a good file stays as it is
+        assert!(!takes::repair_wav(&temp_path("missing.wav"), None, None));
+    }
+
+    #[test]
+    fn journal_names_and_room() {
+        let j = takes::Journal {
+            wav: "/rec/a.wav".into(),
+            first_tick: 1234.5,
+            ticks_per_sample: 0.04,
+            sample_rate: 48000.0,
+            latency: 77,
+            insert: 3,
+            playlist_track: 5,
+            project: "/x.lynx".into(),
+        };
+        let mut k = takes::Journal::default();
+        assert!(takes::parse_journal(&takes::journal_text(&j), &mut k));
+        assert_eq!(k, j);
+        assert_eq!(takes::take_name("Bass DI", 3), "Bass DI_Take3");
+        assert_eq!(takes::take_name("", 1), "Audio_Take1");
+        assert_eq!(takes::take_name("Gtr: L/R?", 2), "Gtr_ L_R__Take2");
+        assert_eq!(takes::take_name("Vox. ", 0), "Vox_Take1");
+        assert!((takes::minutes_left(1_000_000_000, 48000.0, 2, takes::SampleFormat::Pcm24) - 57.87).abs() < 0.01);
+        assert_eq!(takes::minutes_left(-5, 48000.0, 2, takes::SampleFormat::Float32), 0.0);
+        assert_eq!(takes::bytes_per_sample(takes::SampleFormat::Pcm16), 2);
+    }
+}
+
+
+// ---------------------------------------------------------------- TakeStream (tests/Rec163Tests.inc)
+
+mod take_stream_tests {
+    use crate::take_recording::TakeStream;
+
+    #[test]
+    fn keeps_the_timeline() {
+        // a counter pushed in random block sizes and pulled in random chunks comes out exactly
+        let s = TakeStream::new(2, 1 << 16);
+        let mut seed = 1u64;
+        let mut next = |lo: usize, hi: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (((seed >> 33) as usize) % (hi - lo + 1))
+        };
+        let (mut l, mut r) = (vec![0f32; 1024], vec![0f32; 1024]);
+        let (mut ol, mut or) = (vec![0f32; 1024], vec![0f32; 1024]);
+        let (mut pushed, mut pulled) = (0i64, 0i64);
+        let mut exact = true;
+        while pushed < 400000 {
+            let n = next(1, 700);
+            for i in 0..n {
+                l[i] = ((pushed + i as i64) % 1000000) as f32;
+                r[i] = -l[i];
+            }
+            s.push(&[&l, &r], n);
+            pushed += n as i64;
+            let chunk = next(1, 900);
+            let got = s.pull(&mut [&mut ol, &mut or], chunk);
+            for i in 0..got {
+                exact = exact
+                    && ol[i] == ((pulled + i as i64) % 1000000) as f32
+                    && or[i] == -ol[i];
+            }
+            pulled += got as i64;
+        }
+        loop {
+            let got = s.pull(&mut [&mut ol, &mut or], 1024);
+            if got == 0 {
+                break;
+            }
+            for i in 0..got {
+                exact = exact && ol[i] == ((pulled + i as i64) % 1000000) as f32;
+            }
+            pulled += got as i64;
+        }
+        assert!(exact && pulled == pushed && s.lost_frames() == 0 && s.empty());
+    }
+
+    #[test]
+    fn a_stalled_writer_leaves_silence_in_place() {
+        let s = TakeStream::new(1, 1024);
+        let mut x = vec![0f32; 256];
+        let mut pushed = 0i64;
+        let mut push_block = |s: &TakeStream, x: &mut [f32], pushed: &mut i64| {
+            for i in 0..256 {
+                x[i] = (*pushed + i as i64 + 1) as f32;
+            }
+            s.push(&[x], 256);
+            *pushed += 256;
+        };
+        for _ in 0..10 {
+            // 2560 frames into 1024: 1536 lost
+            push_block(&s, &mut x, &mut pushed);
+        }
+        assert_eq!(s.lost_frames(), 1536);
+        let mut out = vec![0f32; 5000];
+        let mut got = s.pull(&mut [&mut out], 5000);
+        for _ in 0..4 {
+            // the writer is back
+            push_block(&s, &mut x, &mut pushed);
+        }
+        s.finish();
+        loop {
+            let g = s.pull(&mut [&mut out[got..]], 5000 - got);
+            if g == 0 {
+                break;
+            }
+            got += g;
+        }
+        assert_eq!(got as i64, pushed);
+        for i in 0..got {
+            let v = out[i];
+            let expected = (i + 1) as f32;
+            let in_gap = (1024..2560).contains(&i);
+            assert_eq!(v, if in_gap { 0.0 } else { expected }, "at {i}");
+        }
+    }
+
+    #[test]
+    fn frames_lost_at_the_end_count() {
+        let s = TakeStream::new(1, 1024);
+        let x = vec![1.0f32; 2048];
+        s.push(&[&x], 2048);
+        s.finish();
+        let mut out = vec![0f32; 4096];
+        let mut got = 0usize;
+        loop {
+            let g = s.pull(&mut [&mut out[got..]], 4096 - got);
+            if g == 0 {
+                break;
+            }
+            got += g;
+        }
+        assert_eq!(got, 2048);
+        assert_eq!(out[1023], 1.0);
+        assert_eq!(out[1024], 0.0);
+        assert!(s.empty());
+    }
+}
+
+
+// ---------------------------------------------------------------- Recorder.cpp (tests/Rec170d, Rec177d)
+
+mod recorder_tests {
+    use crate::recorder as rec;
+    use lynx_core::song::project::PlayMode;
+    use lynx_core::song::pattern::Pattern;
+    use lynx_core::song::{ChannelDef, Clip, ClipKind, Song, PPQ};
+
+    const BAR: f64 = 4.0 * PPQ as f64;
+
+    fn empty_song(mode: PlayMode) -> Song {
+        let mut s = Song::default();
+        s.bpm = 120.0;
+        s.mode = mode;
+        s.patterns.clear();
+        s.patterns.push(Pattern::default());
+        s.playlist.clear();
+        s.current_pattern = 0;
+        s.channels.push(ChannelDef::default());
+        s
+    }
+
+    fn find(p: &Pattern, key: i32) -> Option<&lynx_core::song::Note> {
+        p.notes.iter().find(|n| n.key == key)
+    }
+
+    #[test]
+    fn live_clock_uses_the_event_time_and_the_output_latency() {
+        // 120 bpm at 48 kHz: 1.92 ticks a millisecond
+        let c = rec::LiveClock { tick: 7680.0, time_ms: 10000.0, ticks_per_ms: 960.0 * 2.0 / 1000.0, running: true };
+        // an event stamped 5 ms after the block, 16 ms of output latency: heard 11 ms before the clock's position
+        assert!((rec::live_tick_at(&c, 10005.0, 16.0) - (7680.0 - 11.0 * 1.92)).abs() < 1e-9);
+        assert!((rec::live_tick_at(&c, 10005.0, 0.0) - (7680.0 + 5.0 * 1.92)).abs() < 1e-9);
+        assert!((rec::live_tick_at(&c, 9998.0, 0.0) - (7680.0 - 2.0 * 1.92)).abs() < 1e-9);
+        assert!((rec::live_tick_at(&c, 99999.0, 0.0) - (7680.0 + 250.0 * 1.92)).abs() < 1e-9);
+        let stopped = rec::LiveClock { running: false, ..c };
+        assert_eq!(rec::live_tick_at(&stopped, 10500.0, 16.0), 7680.0);
+    }
+
+    #[test]
+    fn count_in_catch_rules() {
+        let mut c = rec::CountInCatch { start: 7680, window: PPQ / 4, song_mode: true, ..Default::default() };
+        let mut on = rec::RecordedEvent { tick: 7600.0, key: 60, velocity: 0.8, on: true, ..Default::default() };
+        assert!(rec::catch_early_note(&mut on, &mut c) && on.tick == 7680.0); // a hair early: onto the start
+        let mut off = rec::RecordedEvent { tick: 7650.0, key: 60, on: false, ..Default::default() };
+        assert!(rec::catch_early_note(&mut off, &mut c) && off.tick == 7730.0); // released before the start: its played length
+        let mut held = rec::RecordedEvent { tick: 7590.0, key: 64, velocity: 0.8, on: true, ..Default::default() };
+        let mut held_off = rec::RecordedEvent { tick: 8000.0, key: 64, on: false, ..Default::default() };
+        assert!(rec::catch_early_note(&mut held, &mut c) && held.tick == 7680.0);
+        assert!(rec::catch_early_note(&mut held_off, &mut c) && held_off.tick == 8000.0); // released after the start
+        let mut early = rec::RecordedEvent { tick: 4800.0, key: 62, velocity: 0.8, on: true, ..Default::default() };
+        assert!(rec::catch_early_note(&mut early, &mut c) && early.tick == 4800.0);
+        let mut late = rec::RecordedEvent { tick: 9000.0, key: 65, velocity: 0.8, on: true, ..Default::default() };
+        assert!(rec::catch_early_note(&mut late, &mut c) && late.tick == 9000.0);
+
+        // the song start: nothing before it
+        let mut z = rec::CountInCatch { start: 0, window: PPQ / 4, ..Default::default() };
+        let mut before = rec::RecordedEvent { tick: -1000.0, key: 60, velocity: 0.8, on: true, ..Default::default() };
+        assert!(!rec::catch_early_note(&mut before, &mut z));
+        let mut hair = rec::RecordedEvent { tick: -100.0, key: 60, velocity: 0.8, on: true, ..Default::default() };
+        assert!(rec::catch_early_note(&mut hair, &mut z) && hair.tick == 0.0);
+
+        // pattern mode: the count-in is the loop's previous pass
+        let mut p = rec::CountInCatch { start: 0, window: PPQ / 4, song_mode: false, wrap: rec::count_in_wrap(3840, 3840), ..Default::default() };
+        assert!(p.wrap == 3840 && rec::count_in_wrap(7680, 3840) == 7680 && rec::count_in_wrap(3840, 7680) == 7680);
+        let mut beat4 = rec::RecordedEvent { tick: -960.0, key: 67, velocity: 0.8, on: true, ..Default::default() };
+        let mut beat4_off = rec::RecordedEvent { tick: -500.0, key: 67, on: false, ..Default::default() };
+        assert!(rec::catch_early_note(&mut beat4, &mut p) && beat4.tick == 2880.0);
+        assert!(rec::catch_early_note(&mut beat4_off, &mut p) && beat4_off.tick == 3340.0);
+        let mut over = rec::RecordedEvent { tick: -960.0, key: 69, velocity: 0.8, on: true, ..Default::default() };
+        let mut over_off = rec::RecordedEvent { tick: 500.0, key: 69, on: false, ..Default::default() };
+        assert!(rec::catch_early_note(&mut over, &mut p));
+        assert!(rec::catch_early_note(&mut over_off, &mut p) && over_off.tick == 3840.0);
+
+        // no count-in: nothing changes
+        let mut none = rec::CountInCatch::default();
+        let mut any = rec::RecordedEvent { tick: -5.0, key: 60, velocity: 0.8, on: true, ..Default::default() };
+        assert!(rec::catch_early_note(&mut any, &mut none) && any.tick == -5.0);
+    }
+
+    #[test]
+    fn preview_shows_held_notes_without_changing_the_take() {
+        let song = empty_song(PlayMode::Pattern);
+        let mut r = rec::NoteRecorder::default();
+        r.begin(song.patterns[0].effective_length(song.meter()));
+        assert!(r.preview(&song, 0.0).notes.is_empty());
+        r.add(&song, &rec::RecordedEvent { tick: 240.0, key: 60, velocity: 0.8, on: true, ..Default::default() });
+        r.add(&song, &rec::RecordedEvent { tick: 480.0, key: 64, velocity: 0.5, on: true, ..Default::default() });
+        let p = r.preview(&song, 960.0);
+        assert_eq!(p.notes.len(), 2);
+        for n in &p.notes {
+            if n.key == 60 {
+                assert!(n.start == 240 && n.length == 720 && (n.velocity - 0.8).abs() < 1e-6);
+            } else {
+                assert!(n.key == 64 && n.start == 480 && n.length == 480);
+            }
+        }
+        // nothing finished yet: the preview does not commit anything
+        assert!(r.take_finished().is_empty());
+        // released: the finished note is the one the preview showed
+        r.add(&song, &rec::RecordedEvent { tick: 960.0, key: 60, on: false, ..Default::default() });
+        let done = r.take_finished();
+        assert!(done.len() == 1 && done[0].start == 240 && done[0].length == 720);
+        let p = r.preview(&song, 1200.0);
+        assert!(p.notes.len() == 1 && p.notes[0].key == 64 && p.notes[0].length == 720);
+        // a note-on stamped a hair after the UI's "now": its minimum length, never negative
+        r.add(&song, &rec::RecordedEvent { tick: 1300.0, key: 67, velocity: 0.8, on: true, ..Default::default() });
+        for n in &r.preview(&song, 1250.0).notes {
+            assert!(n.length > 0);
+        }
+    }
+
+    #[test]
+    fn preview_song_mode_origin_and_reach() {
+        let song = empty_song(PlayMode::Song);
+        let mut r = rec::NoteRecorder::default();
+        r.begin(song.patterns[0].effective_length(song.meter()));
+        r.set_linear(true);
+        // the first note held in bar 3: the take's origin is that bar, no clip yet
+        r.add(&song, &rec::RecordedEvent { tick: 2.0 * BAR + 100.0, key: 60, velocity: 0.8, on: true, ..Default::default() });
+        let p = r.preview(&song, 3.0 * BAR + 100.0);
+        assert_eq!(p.origin, (2.0 * BAR) as i64);
+        assert!(!p.from_clip);
+        assert!(p.notes.len() == 1 && p.notes[0].start == 100 && p.notes[0].length == BAR as i64);
+        assert_eq!(p.reach, p.origin + 100);
+        assert_eq!(r.song_origin(), (2.0 * BAR) as i64);
+        assert_eq!(rec::pattern_clip_track(&song, p.origin), 0);
+    }
+
+    #[test]
+    fn place_pattern_clip_uses_the_shared_track_rule() {
+        let mut song = empty_song(PlayMode::Song);
+        song.playlist.push(Clip {
+            kind: ClipKind::Pattern,
+            pattern: 0,
+            track: 0,
+            start: 0,
+            length: BAR as i64,
+            ..Default::default()
+        });
+        // a clip ending right at bar 2 keeps Track 1 busy from there: the take goes to Track 2
+        assert_eq!(rec::pattern_clip_track(&song, BAR as i64), 1);
+        assert!(rec::place_pattern_clip_at(&mut song, 0, BAR as i64));
+        assert!(song.playlist[song.playlist.size() - 1].track == 1);
+        assert_eq!(song.playlist[song.playlist.size() - 1].start, BAR as i64);
+    }
+
+    #[test]
+    fn capture_midi_played_while_playing_lands_where_played() {
+        let mut s = empty_song(PlayMode::Song);
+        let mut log = Vec::new();
+        // an old phrase (stopped), then a phrase played while the song played (bars 5-6), not recorded
+        log.push(rec::ScoreEntry { start_ms: 1000.0, end_ms: 1200.0, key: 50, velocity: 0.7, start_tick: -1.0, ..Default::default() });
+        let bar_ms = 2000.0; // 120 bpm
+        for i in 0..4 {
+            let ms = 60000.0 + i as f64 * bar_ms / 2.0;
+            log.push(rec::ScoreEntry {
+                start_ms: ms,
+                end_ms: ms + 250.0,
+                key: 60 + i,
+                velocity: 0.8,
+                start_tick: 4.0 * BAR + i as f64 * 2.0 * PPQ as f64,
+                ..Default::default()
+            });
+        }
+        let o = rec::CaptureOptions { now_ms: 70000.0, gap_ms: 4000.0, ..Default::default() };
+        let r = rec::capture_midi(&mut s, &log, &o);
+        assert!(r.notes == 4 && r.played);
+        assert_eq!(r.newest_ms, 60000.0 + 3.0 * bar_ms / 2.0);
+        let p = &s.patterns[0];
+        assert_eq!(p.notes.size(), 4);
+        assert!(find(p, 50).is_none());
+        let clip = s.playlist.iter().find(|c| c.kind == ClipKind::Pattern && c.pattern == 0).cloned();
+        assert_eq!(clip.map(|c| c.start), Some((4.0 * BAR) as i64)); // a clip where they were played
+        for i in 0..4 {
+            let n = find(p, 60 + i).expect("note");
+            assert!(n.start == i as i64 * 2 * PPQ && n.length == PPQ / 2);
+        }
+        // captured once: the next capture finds nothing new
+        let o = rec::CaptureOptions { after_ms: r.newest_ms, ..o };
+        assert!(rec::capture_phrase(&s, &log, &o).is_empty());
+    }
+
+    #[test]
+    fn capture_midi_while_stopped_keeps_the_timing_from_the_start() {
+        let mut s = empty_song(PlayMode::Pattern);
+        let log = vec![
+            rec::ScoreEntry { start_ms: 1000.0, end_ms: 1100.0, key: 40, velocity: 0.5, start_tick: -1.0, ..Default::default() },
+            rec::ScoreEntry { start_ms: 20000.0, end_ms: 20250.0, key: 60, velocity: 0.8, start_tick: -1.0, ..Default::default() },
+            rec::ScoreEntry { start_ms: 20500.0, end_ms: 20750.0, key: 64, velocity: 0.8, start_tick: -1.0, ..Default::default() },
+            rec::ScoreEntry { start_ms: 22000.0, end_ms: -1.0, key: 67, velocity: 0.8, start_tick: -1.0, ..Default::default() },
+            rec::ScoreEntry { start_ms: 22100.0, end_ms: 22200.0, key: 72, velocity: 0.8, start_tick: -1.0, recorded: true, ..Default::default() },
+        ];
+        let o = rec::CaptureOptions { now_ms: 22500.0, gap_ms: 4000.0, ..Default::default() };
+        let r = rec::capture_midi(&mut s, &log, &o);
+        assert!(r.notes == 3 && !r.played);
+        let p = &s.patterns[0];
+        assert_eq!(p.notes.size(), 3);
+        let n = find(p, 60).expect("60");
+        assert!(n.start == 0 && n.length == PPQ / 2);
+        assert_eq!(find(p, 64).unwrap().start, PPQ);
+        let n = find(p, 67).expect("67");
+        assert!(n.start == BAR as i64 && n.length == PPQ); // held: to now (500 ms)
+        assert!(find(p, 40).is_none() && find(p, 72).is_none());
+
+        // Song mode, stopped with the playhead in bar 3: from bar 3, a clip placed there
+        let mut song = empty_song(PlayMode::Song);
+        let o = rec::CaptureOptions { playhead: (2.0 * BAR + 500.0) as i64, ..o };
+        let r2 = rec::capture_midi(&mut song, &log, &o);
+        assert_eq!(r2.notes, 3);
+        let clip = song.playlist.iter().find(|c| c.kind == ClipKind::Pattern && c.pattern == 0);
+        assert_eq!(clip.map(|c| c.start), Some((2.0 * BAR) as i64));
+        assert_eq!(find(&song.patterns[0], 64).unwrap().start, PPQ);
+
+        // nothing played: nothing captured, nothing changed
+        let mut quiet = empty_song(PlayMode::Pattern);
+        assert!(rec::capture_midi(&mut quiet, &[], &o).notes == 0 && quiet.patterns[0].notes.is_empty());
+    }
+}
+
+
+// ---------------------------------------------------------------- TakeRecording.cpp, Song-facing half (tests/InsRec190ub, Bugs190ir)
+
+mod take_song_tests {
+    use crate::take_recording as takes;
+    use lynx_core::song::mixer::{MixerTrack, RecordSource};
+    use lynx_core::song::values::MixerSend;
+    use lynx_core::song::{PlaylistTrack, Song};
+
+    #[test]
+    fn tap_latency_is_the_tracks_input_alignment() {
+        let plan = takes::PdcPlan { in_align: vec![300, 0, 72] };
+        assert_eq!(takes::tap_latency(&plan, 0, true), 300);
+        assert_eq!(takes::tap_latency(&plan, 1, true), 0);
+        assert_eq!(takes::tap_latency(&plan, 2, true), 72);
+        assert_eq!(takes::tap_latency(&plan, 2, false), 0); // Latency compensation off: not moved
+        assert_eq!(takes::tap_latency(&plan, 3, true), 0); // (no such insert)
+        assert_eq!(takes::tap_latency(&plan, -1, true), 0);
+    }
+
+    fn mixer(n: usize) -> Song {
+        let mut s = Song::default();
+        s.mixer.clear();
+        for _ in 0..n {
+            s.mixer.push(MixerTrack::default());
+        }
+        s
+    }
+
+    #[test]
+    fn playback_insert_follows_the_take() {
+        let mut s = mixer(4);
+        assert_eq!(takes::playback_insert(&s, 0, RecordSource::PostEq), 0); // Master takes are Master's
+        assert_eq!(takes::playback_insert(&s, 1, RecordSource::ExternalInput), 1);
+        s.mixer[1].to_master = true;
+        assert_eq!(takes::playback_insert(&s, 1, RecordSource::PostEq), 0);
+        s.mixer[1].to_master = false;
+        s.mixer[1].sends = vec![MixerSend { target: 3, ..Default::default() }, MixerSend { target: 2, ..Default::default() }];
+        assert_eq!(takes::playback_insert(&s, 1, RecordSource::PostEq), 2); // the lowest route
+        s.playlist_tracks.push(PlaylistTrack { mode: lynx_core::song::links::PlaylistTrackMode::Audio, mixer_track: 1, ..Default::default() });
+        assert_eq!(takes::playback_insert(&s, 1, RecordSource::PostEq), 1); // a linked audio track
+    }
+
+    #[test]
+    fn take_track_and_link() {
+        let mut s = mixer(4);
+        assert_eq!(takes::take_track(&s, 1, 0, 100), 0);
+        assert_eq!(takes::take_track(&s, 1, 0, 100), 0); // no clips yet: still free
+        takes::link_take_track(&mut s, 0, 1);
+        assert!(s.playlist_tracks[0].mode == lynx_core::song::links::PlaylistTrackMode::Audio);
+        assert_eq!(s.playlist_tracks[0].mixer_track, 1);
+        assert_eq!(s.playlist_tracks[0].name, "Insert 1");
+    }
+
+    #[test]
+    fn place_take_clips_makes_channels_and_clips() {
+        let mut s = mixer(4);
+        s.bpm = 120.0;
+        let files = vec![takes::TakeFile { path: "/rec/a.wav".into(), name: "a".into(), insert: 2, recorded_on: 2 }];
+        let parts = vec![takes::Part { start: 1000, length: 500, offset: 0, offset_fraction: 0.0 }];
+        takes::place_take_clips(&mut s, &files, &parts, takes::TakeOptions::default());
+        assert_eq!(s.channels.size(), 1);
+        assert_eq!(s.channels[0].instrument, lynx_core::song::InstrumentKind::AudioClip);
+        assert_eq!(s.channels[0].sample_path, "/rec/a.wav");
+        assert_eq!(s.channels[0].sampler.declick_mode, takes::AUDIO_CLIP_DECLICK_MODE);
+        assert_eq!(s.playlist.size(), 1);
+        let c = &s.playlist[0];
+        assert!(c.kind == lynx_core::song::ClipKind::Audio && c.channel == 0 && c.start == 1000 && c.length == 500);
+        // no linked insert for the take's track: it stays as it was (no track header made)
+    }
+}
+
 mod shifter_stock_tests {
     use crate::time_stretch::{shifterstock, ShifterStock};
 

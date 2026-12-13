@@ -1356,9 +1356,9 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
 
 // ---- IT (Impulse Tracker) ---------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ItCell {
-    /// -1 none, 0xfe cut, 0xff key off, else the raw note byte.
+    /// 0 none, 1..120 a note, 254 cut, 255 note off.
     note: i16,
     instrument: u8,
     volume: u8,
@@ -1366,48 +1366,17 @@ struct ItCell {
     param: u8,
 }
 
-impl Default for ItCell {
-    fn default() -> Self {
-        Self { note: -1, instrument: 0, volume: 0, effect: 0, param: 0 }
-    }
-}
-
+#[derive(Clone, Default)]
 struct ItSample {
     name: String,
     length: usize,
     loop_start: usize,
     loop_end: usize,
+    c5speed: u32,
+    volume: u8,
     flags: u8,
     convert: u8,
-    volume: u8,
-    c5spd: u32,
-    channels: u16,
-    bits: u16,
     data: Option<Vec<u8>>,
-    undecoded: bool,
-}
-
-struct ItInstrument {
-    name: String,
-    /// Per key (0..119): the sample number (1-based, 0 = none) and the note it plays.
-    sample_of_key: [u8; 120],
-    note_of_key: [u8; 120],
-    volume_envelope: Option<EnvelopeInfo>,
-    panning_envelope: Option<EnvelopeInfo>,
-    extra: BTreeMap<String, ParamValue>,
-}
-
-impl ItInstrument {
-    fn new() -> Self {
-        Self {
-            name: String::new(),
-            sample_of_key: [0; 120],
-            note_of_key: [0; 120],
-            volume_envelope: None,
-            panning_envelope: None,
-            extra: BTreeMap::new(),
-        }
-    }
 }
 
 struct ItFile {
@@ -1417,10 +1386,12 @@ struct ItFile {
     pattern_count: usize,
     speed: i32,
     tempo: i32,
+    channel_pan: Vec<i32>,
     patterns: Vec<Vec<Vec<ItCell>>>,
     samples: Vec<ItSample>,
-    instruments: Vec<ItInstrument>,
-    sample_mode: bool,
+    /// instrument → (note, sample number 1-based) of its keyboard table
+    keymaps: Vec<Vec<(u8, u8)>>,
+    instrument_mode: bool,
 }
 
 /// The bit reader of IT's sample decompressor (itsex.c).
@@ -1654,313 +1625,253 @@ fn itsex16(data: &[u8], len: usize, it215: bool) -> Result<(Vec<i16>, usize), St
     Ok((out, s.pos))
 }
 
-fn read_it_envelope(bytes: &[u8], at: usize) -> Option<EnvelopeInfo> {
-    if at + 82 > bytes.len() {
+fn it_sample_data(bytes: &[u8], off: usize, s: &ItSample, it215: bool) -> Option<Vec<u8>> {
+    if s.flags & 1 == 0 || s.length == 0 {
         return None;
     }
-    let h = &bytes[at..at + 82];
-    let num = (h[1] as usize).min(25);
-    let mut points = Vec::new();
-    for k in 0..num {
-        let value = h[6 + k * 3] as i8 as i32;
-        let tick = u16::from_le_bytes([h[7 + k * 3], h[8 + k * 3]]) as i32;
-        points.push((tick, value));
-    }
-    Some(EnvelopeInfo { points, sustain: h[4] as i32, loop_start: h[2] as i32, loop_end: h[3] as i32, enabled: h[0] & 1 != 0 })
-}
-
-fn read_old_it_envelope(bytes: &[u8], pp: usize, keys_at: usize) -> Option<EnvelopeInfo> {
-    if pp + 64 > bytes.len() {
+    // The sample pointer is an offset from the module's start, not from the sample header.
+    let start = le32(bytes, off + 0x48).ok()?;
+    if start >= bytes.len() {
         return None;
     }
-    let h = &bytes[pp..];
-    let flags = h[17];
-    let enode_at = keys_at + 240 + 200;
-    if enode_at + 50 > bytes.len() {
-        return None;
-    }
-    let enode = &bytes[enode_at..enode_at + 50];
-    let mut points = Vec::new();
-    for k in 0..25 {
-        let tick = enode[k * 2] as i32;
-        if tick == 0xff || enode[k * 2] as u8 == 0xff {
-            break;
-        }
-        points.push((tick, enode[k * 2 + 1] as i32));
-    }
-    Some(EnvelopeInfo { points, sustain: h[20] as i32, loop_start: h[18] as i32, loop_end: h[19] as i32, enabled: flags & 1 != 0 })
-}
+    let sixteen = s.flags & 2 != 0;
+    let channels = if s.flags & 4 != 0 { 2 } else { 1 };
+    let src = &bytes[start..];
 
-fn envelope_text(e: &EnvelopeInfo) -> String {
-    e.points.iter().map(|(t, v)| format!("{t}:{v}")).collect::<Vec<_>>().join(",")
-}
-
-fn read_it_instrument(bytes: &[u8], pp: usize, cmwt: usize) -> ItInstrument {
-    let mut inst = ItInstrument::new();
-    if pp == 0 || pp + 64 > bytes.len() || &bytes[pp..pp + 4] != b"IMPI" {
-        return inst;
-    }
-    let h = &bytes[pp..];
-    inst.name = field_text(&h[32..58]);
-    let keys_at = pp + 64;
-    if keys_at + 240 > bytes.len() {
-        return inst;
-    }
-    for j in 0..120 {
-        inst.note_of_key[j] = bytes[keys_at + j * 2];
-        inst.sample_of_key[j] = bytes[keys_at + j * 2 + 1];
-    }
-    if cmwt >= 0x200 {
-        let env_at = keys_at + 240;
-        inst.volume_envelope = read_it_envelope(bytes, env_at);
-        inst.panning_envelope = read_it_envelope(bytes, env_at + 82);
-        if let Some(pitch) = read_it_envelope(bytes, env_at + 164) {
-            inst.extra.insert("pitch_envelope".into(), ParamValue::Text(envelope_text(&pitch)));
-        }
-    } else {
-        inst.volume_envelope = read_old_it_envelope(bytes, pp, keys_at);
-    }
-    inst
-}
-
-fn read_it_sample(bytes: &[u8], pp: usize) -> ItSample {
-    let mut s = ItSample {
-        name: String::new(),
-        length: 0,
-        loop_start: 0,
-        loop_end: 0,
-        flags: 0,
-        convert: 0,
-        volume: 0,
-        c5spd: 0,
-        channels: 1,
-        bits: 8,
-        data: None,
-        undecoded: false,
-    };
-    if pp == 0 || pp + 80 > bytes.len() || &bytes[pp..pp + 4] != b"IMPS" {
-        return s;
-    }
-    let h = &bytes[pp..pp + 80];
-    s.name = field_text(&h[20..46]);
-    s.flags = h[18];
-    s.volume = h[19];
-    s.convert = h[46];
-    s.length = le32_at(h, 48) as usize;
-    s.loop_start = le32_at(h, 52) as usize;
-    s.loop_end = le32_at(h, 56) as usize;
-    s.c5spd = le32_at(h, 60);
-    let sample_ptr = le32_at(h, 72) as usize;
-    s.bits = if s.flags & 0x02 != 0 { 16 } else { 8 };
-    s.channels = if s.flags & 0x04 != 0 { 2 } else { 1 };
-    if s.length == 0 {
-        return s;
-    }
-    if sample_ptr == 0 || sample_ptr > bytes.len() {
-        s.undecoded = true;
-        return s;
-    }
-    if s.convert == 0xff {
-        // ModPlug ADPCM4: not the IT bit stream.
-        s.undecoded = true;
-        return s;
-    }
-    if s.convert & 0x04 == 0 {
-        let bytes_per = s.length * (s.bits as usize / 8) * s.channels as usize;
-        if sample_ptr + bytes_per <= bytes.len() {
-            s.data = Some(bytes[sample_ptr..sample_ptr + bytes_per].to_vec());
-        } else {
-            s.undecoded = true;
-        }
-        return s;
-    }
-    // Compressed: each channel is its own IT bit stream.
-    let src = &bytes[sample_ptr..];
-    let mut cursor = 0usize;
-    let mut channel_data: Vec<Vec<u8>> = Vec::new();
-    for _ in 0..s.channels {
-        if s.bits == 16 {
-            match itsex16(&src[cursor..], s.length, s.convert & 0x04 != 0) {
-                Ok((values, used)) => {
-                    cursor += used;
-                    let mut raw = Vec::with_capacity(values.len() * 2);
-                    for v in values {
-                        raw.extend_from_slice(&v.to_le_bytes());
+    if s.convert & 0x04 != 0 && s.convert != 0xff {
+        // IT214 / IT215 compression: one bit stream per channel, then interleave the frames.
+        let mut cursor = 0usize;
+        let mut channel_data: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..channels {
+            if sixteen {
+                match itsex16(&src[cursor..], s.length, s.convert & 0x04 != 0) {
+                    Ok((values, used)) => {
+                        cursor += used;
+                        let mut raw = Vec::with_capacity(values.len() * 2);
+                        for v in values {
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                        channel_data.push(raw);
                     }
-                    channel_data.push(raw);
+                    Err(_) => return None,
                 }
-                Err(_) => {
-                    s.undecoded = true;
-                    return s;
-                }
-            }
-        } else {
-            match itsex8(&src[cursor..], s.length, s.convert & 0x04 != 0) {
-                Ok((values, used)) => {
-                    cursor += used;
-                    channel_data.push(values);
-                }
-                Err(_) => {
-                    s.undecoded = true;
-                    return s;
+            } else {
+                match itsex8(&src[cursor..], s.length, s.convert & 0x04 != 0) {
+                    Ok((values, used)) => {
+                        cursor += used;
+                        channel_data.push(values);
+                    }
+                    Err(_) => return None,
                 }
             }
         }
-    }
-    if s.channels == 1 {
-        s.data = Some(channel_data.remove(0));
-    } else {
-        // Interleave the per-channel frames.
-        let bytes_per = s.bits as usize / 8;
-        let mut out = Vec::with_capacity(s.length * bytes_per * s.channels as usize);
+        if channels == 1 {
+            return channel_data.pop();
+        }
+        let bytes_per = if sixteen { 2 } else { 1 };
+        let mut out = Vec::with_capacity(s.length * bytes_per * channels);
         for frame in 0..s.length {
             for ch in &channel_data {
                 let at = frame * bytes_per;
                 out.extend_from_slice(&ch[at..at + bytes_per]);
             }
         }
-        s.data = Some(out);
+        return Some(out);
     }
-    s
+    if s.convert == 0xff {
+        return None; // ModPlug ADPCM4
+    }
+
+    let bits = if sixteen { 2 } else { 1 };
+    let byte_len = s.length.saturating_mul(bits).saturating_mul(channels);
+    let end = start.checked_add(byte_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let mut out = bytes[start..end].to_vec();
+    if sixteen {
+        if s.convert & 2 != 0 {
+            // big-endian saved samples
+            for c in out.chunks_exact_mut(2) {
+                c.swap(0, 1);
+            }
+        }
+        if s.convert & 1 == 0 {
+            for c in out.chunks_exact_mut(2) {
+                let v = i16::from_le_bytes([c[0], c[1]]) ^ i16::MIN;
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    } else if s.convert & 1 == 0 {
+        for b in &mut out {
+            *b ^= 0x80; // unsigned → signed
+        }
+    }
+    Some(out)
 }
 
 fn parse_it(bytes: &[u8]) -> Result<ItFile, String> {
-    if bytes.len() < 192 || &bytes[0..4] != b"IMPM" {
+    if bytes.len() < 0xC0 || &bytes[0..4] != b"IMPM" {
         return Err("not an IT module".into());
     }
-    let title = field_text(&bytes[4..30]);
-    let ordnum = le16(bytes, 32)?;
-    let insnum = le16(bytes, 34)?;
-    let smpnum = le16(bytes, 36)?;
-    let patnum = le16(bytes, 38)?;
-    let cmwt = le16(bytes, 42)?;
-    let flags = le16(bytes, 44)?;
-    let speed = (bytes[50] as i32).max(1);
-    let tempo = (bytes[51] as i32).max(32);
-    if insnum > 255 || smpnum > 255 || patnum > 255 {
-        return Err("invalid IT header".into());
+    let title = field_text(&bytes[4..0x1E]);
+    let ordnum = le16(bytes, 0x20)?;
+    let insnum = le16(bytes, 0x22)?;
+    let smpnum = le16(bytes, 0x24)?;
+    let patnum = le16(bytes, 0x26)?;
+    let cmwt = le16(bytes, 0x2A)?;
+    let flags = le16(bytes, 0x2C)?;
+    let speed = (*bytes.get(0x32).unwrap_or(&6)).max(1) as i32;
+    let tempo = (*bytes.get(0x33).unwrap_or(&125)).max(32) as i32;
+    let instrument_mode = cmwt >= 0x200 && flags & 0x04 != 0;
+
+    let mut channel_pan = Vec::with_capacity(64);
+    for k in 0..64 {
+        let p = *bytes.get(0x40 + k).unwrap_or(&128) as i32;
+        channel_pan.push(if p >= 128 { 128 } else if p == 100 { 0 } else { p.clamp(0, 64) });
     }
-    let kept_orders = ordnum.min(256);
-    if 192 + kept_orders > bytes.len() {
+    if 0xC0 + ordnum > bytes.len() {
         return Err("IT file truncated".into());
     }
-    let orders = bytes[192..192 + kept_orders].to_vec();
-    let mut pos = 192 + ordnum;
-    let mut ins_pp = Vec::with_capacity(insnum);
+    let orders = bytes[0xC0..0xC0 + ordnum].to_vec();
+    let mut at = 0xC0 + ordnum;
+    let mut ins_offsets = Vec::new();
     for _ in 0..insnum {
-        ins_pp.push(le32(bytes, pos)?);
-        pos += 4;
+        ins_offsets.push(le32(bytes, at)?);
+        at += 4;
     }
-    let mut smp_pp = Vec::with_capacity(smpnum);
+    let mut smp_offsets = Vec::new();
     for _ in 0..smpnum {
-        smp_pp.push(le32(bytes, pos)?);
-        pos += 4;
+        smp_offsets.push(le32(bytes, at)?);
+        at += 4;
     }
-    let mut pat_pp = Vec::with_capacity(patnum);
+    let mut pat_offsets = Vec::new();
     for _ in 0..patnum {
-        pat_pp.push(le32(bytes, pos)?);
-        pos += 4;
+        pat_offsets.push(le32(bytes, at)?);
+        at += 4;
     }
 
-    let sample_mode = flags & 0x04 == 0;
-    let samples: Vec<ItSample> = smp_pp.iter().map(|&pp| read_it_sample(bytes, pp)).collect();
-    let instruments: Vec<ItInstrument> = if sample_mode {
-        Vec::new()
-    } else {
-        ins_pp.iter().map(|&pp| read_it_instrument(bytes, pp, cmwt)).collect()
-    };
-
-    // Patterns: a 0 byte ends a row; 0x80 in a cell byte follows with a mask; the low nibble adds fields and the
-    // high nibble repeats the channel's last ones.
-    let mut patterns = Vec::with_capacity(patnum);
-    let mut max_channel = 0usize;
-    for &pp in &pat_pp {
-        if pp == 0 || pp + 8 > bytes.len() {
-            patterns.push(vec![vec![ItCell::default(); 64]; ROWS_PER_PATTERN]);
+    let mut samples = Vec::with_capacity(smpnum);
+    for off in smp_offsets {
+        if off == 0 || off + 0x50 > bytes.len() || &bytes[off..off + 4] != b"IMPS" {
+            samples.push(ItSample::default());
             continue;
         }
-        let pat_len = le16(bytes, pp)?;
-        let rows = le16(bytes, pp + 2)?.min(1024);
-        let data_at = pp + 8;
-        let end = (data_at + pat_len).min(bytes.len());
-        let data = &bytes[data_at..end];
-        let mut cells = vec![vec![ItCell::default(); 64]; rows];
-        let mut mask = [0u8; 64];
-        let mut last = [ItCell::default(); 64];
-        let mut last_fxp = [0u8; 64];
-        let mut row = 0usize;
-        let mut at = 0usize;
-        while row < rows && at < data.len() {
-            let b = data[at];
-            at += 1;
-            if b == 0 {
-                row += 1;
-                continue;
-            }
-            let c = ((b - 1) & 63) as usize;
-            max_channel = max_channel.max(c);
-            if b & 0x80 != 0 {
-                if at >= data.len() {
-                    break;
+        let mut s = ItSample {
+            name: field_text(&bytes[off + 0x14..off + 0x2E]),
+            length: le32(bytes, off + 0x30)?,
+            loop_start: le32(bytes, off + 0x34)?,
+            loop_end: le32(bytes, off + 0x38)?,
+            c5speed: le32_at(bytes, off + 0x3C),
+            volume: bytes[off + 0x13],
+            flags: bytes[off + 0x12],
+            convert: bytes[off + 0x2E],
+            data: None,
+        };
+        s.data = it_sample_data(bytes, off, &s, cmwt >= 0x215);
+        samples.push(s);
+    }
+
+    let mut keymaps = Vec::with_capacity(insnum);
+    for off in ins_offsets {
+        let mut map = Vec::new();
+        if off != 0 && off + 0x132 <= bytes.len() && &bytes[off..off + 4] == b"IMPI" {
+            for k in 0..120 {
+                let note = bytes[off + 0x40 + k * 2];
+                let sample = bytes[off + 0x40 + k * 2 + 1];
+                if sample != 0 {
+                    map.push((note, sample));
                 }
-                mask[c] = data[at] & 0x0f;
-                at += 1;
             }
-            let m = mask[c];
-            let mut cell = ItCell::default();
-            if m & 0x0f == 0 {
-                if m & 0x10 != 0 { cell.note = last[c].note; }
-                if m & 0x20 != 0 { cell.instrument = last[c].instrument; }
-                if m & 0x40 != 0 { cell.volume = last[c].volume; }
-                if m & 0x80 != 0 { cell.effect = last[c].effect; cell.param = last[c].param; }
-                cells[row][c] = cell;
-                continue;
-            }
-            if m & 0x01 != 0 {
-                if at >= data.len() { break; }
-                let n = data[at];
-                at += 1;
-                cell.note = match n {
-                    0xff => 255,
-                    0xfe => 254,
-                    _ => n as i16,
-                };
-                last[c].note = cell.note;
-            }
-            if m & 0x02 != 0 {
-                if at >= data.len() { break; }
-                cell.instrument = data[at];
-                at += 1;
-                last[c].instrument = cell.instrument;
-            }
-            if m & 0x04 != 0 {
-                if at >= data.len() { break; }
-                cell.volume = data[at];
-                at += 1;
-                last[c].volume = cell.volume;
-            }
-            if m & 0x08 != 0 {
-                if at + 1 >= data.len() { break; }
-                let effect = data[at];
-                let mut param = data[at + 1];
-                at += 2;
-                if effect == 0x13 {
-                    if param == 0 {
-                        param = last_fxp[c];
-                    } else {
-                        last_fxp[c] = param;
+        }
+        keymaps.push(map);
+    }
+
+    let mut patterns = Vec::with_capacity(patnum);
+    let mut max_channel = 0usize;
+    for off in pat_offsets {
+        let mut cells = vec![vec![ItCell::default(); 64]; ROWS_PER_PATTERN];
+        if off != 0 && off + 8 <= bytes.len() {
+            let packed = le16(bytes, off)?;
+            let rows = le16(bytes, off + 2)?;
+            let data_at = off + 8;
+            let end = (data_at + packed).min(bytes.len());
+            let mut q = data_at;
+            let mut mask = [0u8; 64];
+            let mut last = [ItCell::default(); 64];
+            let mut row_index = 0usize;
+            while row_index < rows.min(ROWS_PER_PATTERN) && q < end {
+                let b = bytes[q];
+                q += 1;
+                if b == 0 {
+                    row_index += 1;
+                    continue;
+                }
+                let ch = ((b - 1) & 0x3f) as usize;
+                max_channel = max_channel.max(ch);
+                if b & 0x80 != 0 {
+                    if q >= end {
+                        break;
                     }
+                    mask[ch] = bytes[q];
+                    q += 1;
                 }
-                cell.effect = effect;
-                cell.param = param;
-                last[c].effect = effect;
-                last[c].param = param;
+                let m = mask[ch];
+                let mut cell = ItCell::default();
+                if m & 0x01 != 0 {
+                    if q >= end {
+                        break;
+                    }
+                    cell.note = match bytes[q] {
+                        0xff => 255,
+                        0xfe => 254,
+                        n if n > 119 => 255,
+                        n => n as i16 + 1,
+                    };
+                    q += 1;
+                    last[ch].note = cell.note;
+                }
+                if m & 0x02 != 0 {
+                    if q >= end {
+                        break;
+                    }
+                    cell.instrument = bytes[q];
+                    q += 1;
+                    last[ch].instrument = cell.instrument;
+                }
+                if m & 0x04 != 0 {
+                    if q >= end {
+                        break;
+                    }
+                    cell.volume = bytes[q];
+                    q += 1;
+                    last[ch].volume = cell.volume;
+                }
+                if m & 0x08 != 0 {
+                    if q + 1 >= end {
+                        break;
+                    }
+                    cell.effect = bytes[q];
+                    cell.param = bytes[q + 1];
+                    q += 2;
+                    last[ch].effect = cell.effect;
+                    last[ch].param = cell.param;
+                }
+                if m & 0x10 != 0 {
+                    cell.note = last[ch].note;
+                }
+                if m & 0x20 != 0 {
+                    cell.instrument = last[ch].instrument;
+                }
+                if m & 0x40 != 0 {
+                    cell.volume = last[ch].volume;
+                }
+                if m & 0x80 != 0 {
+                    cell.effect = last[ch].effect;
+                    cell.param = last[ch].param;
+                }
+                cells[row_index][ch] = cell;
             }
-            if m & 0x10 != 0 { cell.note = last[c].note; }
-            if m & 0x20 != 0 { cell.instrument = last[c].instrument; }
-            if m & 0x40 != 0 { cell.volume = last[c].volume; }
-            if m & 0x80 != 0 { cell.effect = last[c].effect; cell.param = last[c].param; }
-            cells[row][c] = cell;
         }
         patterns.push(cells);
     }
@@ -1968,55 +1879,47 @@ fn parse_it(bytes: &[u8]) -> Result<ItFile, String> {
     Ok(ItFile {
         title,
         orders,
-        channels: max_channel + 1,
-        pattern_count: patnum,
+        channels: (max_channel + 1).max(1),
+        pattern_count: patterns.len(),
         speed,
         tempo,
+        channel_pan,
         patterns,
         samples,
-        instruments,
-        sample_mode,
+        keymaps,
+        instrument_mode,
     })
 }
 
 fn classify_it(summary: &mut ModuleImportSummary, effect: u8, param: u8) {
     match effect {
-        0x04 => skipped(summary, "volume slide (Axy)"),
-        0x05 => skipped(summary, "pitch slide down (2xx)"),
-        0x06 => skipped(summary, "pitch slide up (1xx)"),
-        0x07 => skipped(summary, "tone portamento (3xx): the sounding note slides on"),
-        0x08 => skipped(summary, "vibrato (4xy)"),
-        0x09 => skipped(summary, "tremor (Txy)"),
-        0x0A => skipped(summary, "arpeggio (0xy)"),
-        0x0B => skipped(summary, "vibrato of 6xy (its volume slide as volume automation)"),
-        0x0C => skipped(summary, "tone portamento of 5xy (its volume slide as volume automation)"),
-        0x0D => skipped(summary, "channel volume"),
-        0x0E => skipped(summary, "channel volume slide"),
-        0x0F => skipped(summary, "sample offset (9xx)"),
-        0x10 => skipped(summary, "panning slide"),
-        0x11 => skipped(summary, "retrigger (Rxy)"),
-        0x12 => skipped(summary, "tremolo (7xy)"),
-        0x13 => match param >> 4 {
-            0x01 => skipped(summary, "glissando (E3x)"),
-            0x05 => skipped(summary, "panbrello"),
-            0x07 => skipped(summary, "IT instrument functions (S7x: new note actions, envelopes)"),
-            0x09 => {
-                let l = param & 0x0f;
-                if l <= 1 {
-                    skipped(summary, "surround (S91)");
-                } else if l >= 0x0e {
-                    skipped(summary, "play backwards (S9F)");
-                }
-            }
-            0x0A => skipped(summary, "sample offset (9xx)"),
-            0x0F => skipped(summary, "IT filter / MIDI macros (Zxx, SFx)"),
-            _ => {}
+        0 => {}
+        4 => skipped(summary, "volume slide (Dxy)"),
+        5 => skipped(summary, "pitch slide down (Exy)"),
+        6 => skipped(summary, "pitch slide up (Fxy)"),
+        7 => skipped(summary, "tone portamento (Gxx)"),
+        8 => skipped(summary, "vibrato (Hxy)"),
+        9 => skipped(summary, "tremor (Ixy)"),
+        10 => skipped(summary, "arpeggio (Jxy)"),
+        11 => skipped(summary, "vibrato + volume slide (Kxy)"),
+        12 => skipped(summary, "tone portamento + volume slide (Lxy)"),
+        13 => skipped(summary, "set channel volume (Mxx)"),
+        14 => skipped(summary, "channel volume slide (Nxy)"),
+        15 => skipped(summary, "sample offset (Oxx)"),
+        16 => skipped(summary, "pan slide (Pxy)"),
+        17 => skipped(summary, "retrigger (Qxy)"),
+        18 => skipped(summary, "tremolo (Rxy)"),
+        19 => match param >> 4 {
+            0x8 => skipped(summary, "set pan (S8x)"),
+            0xC => {} // note cut handled by the walk
+            _ => skipped(summary, "special effect (Sxy)"),
         },
-        0x15 => skipped(summary, "vibrato (4xy)"),
-        0x16 => skipped(summary, "global volume"),
-        0x17 => skipped(summary, "global volume slide"),
-        0x19 => skipped(summary, "panbrello"),
-        0x1A => skipped(summary, "IT filter / MIDI macros (Zxx, SFx)"),
+        21 => skipped(summary, "fine vibrato (Uxy)"),
+        22 => skipped(summary, "global volume (Vxx)"),
+        23 => skipped(summary, "global volume slide (Wxy)"),
+        24 => skipped(summary, "set pan (Xxx)"),
+        25 => skipped(summary, "panbrello (Yxy)"),
+        26 => skipped(summary, "MIDI macro (Zxx)"),
         _ => {}
     }
 }
@@ -2037,6 +1940,7 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     let m = parse_it(bytes)?;
     let rows_per_beat = 4i32;
     let ticks_per_row = PPQ / rows_per_beat as i64;
+    let channels = 64usize;
     let mut summary = ModuleImportSummary {
         format: "Impulse Tracker".into(),
         channels: m.channels as i32,
@@ -2046,143 +1950,80 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     };
     let mut project = MemoryProject::new();
 
-    // Samples, with their C5 speed as the rate.
-    let mut sample_ids = Vec::with_capacity(m.samples.len());
-    let mut sample_notes = Vec::with_capacity(m.samples.len());
+    let mut channel_of_sample = Vec::with_capacity(m.samples.len());
     for s in &m.samples {
         let name = if s.name.is_empty() { "Sample".to_string() } else { s.name.clone() };
         let has_loop = s.flags & 0x10 != 0 && s.loop_end > s.loop_start;
         let sample_id = project.add_sample(SampleInfo {
-            name,
+            name: name.clone(),
             path: None,
             data: s.data.clone(),
             loop_start: if has_loop { Some(s.loop_start as u32) } else { None },
             loop_end: if has_loop { Some(s.loop_end as u32) } else { None },
-            sample_rate: if s.c5spd > 0 { s.c5spd as f64 } else { 8363.0 },
-            bits: s.bits,
-            channels: s.channels,
+            sample_rate: if s.c5speed > 0 { s.c5speed as f64 } else { 8363.0 },
+            bits: if s.flags & 2 != 0 { 16 } else { 8 },
+            channels: if s.flags & 4 != 0 { 2 } else { 1 },
         });
-        sample_ids.push(sample_id);
-        sample_notes.push(c2spd_to_note(s.c5spd as i32));
+        let instrument = project.add_instrument(InstrumentInfo {
+            name: name.clone(),
+            kind: "sampler".into(),
+            zones: vec![ZoneInfo { sample: sample_id, root_key: 60, ..Default::default() }],
+            ..Default::default()
+        });
+        let channel = project.add_channel(ChannelInfo { name, instrument: Some(instrument), ..Default::default() });
+        channel_of_sample.push(channel);
         if s.length > 0 {
-            summary.samples += 1;
-            if s.undecoded {
-                skipped(&mut summary, "IT sample (not decoded)");
-            }
-        }
-    }
-
-    // Instruments: in sample mode each sample is one; otherwise each instrument keymap becomes zones.
-    let mut channel_of_instrument: Vec<usize> = Vec::new();
-    if m.sample_mode {
-        for (i, &(xpo, fin)) in sample_notes.iter().enumerate() {
-            let name = if m.samples[i].name.is_empty() { format!("Sample {}", i + 1) } else { m.samples[i].name.clone() };
-            let instrument = project.add_instrument(InstrumentInfo {
-                name: name.clone(),
-                kind: "sampler".into(),
-                zones: vec![ZoneInfo {
-                    sample: sample_ids[i],
-                    root_key: (60 - xpo).clamp(0, 127),
-                    tune: fin as f32 * (100.0 / 128.0),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
-            let channel = project.add_channel(ChannelInfo { name, instrument: Some(instrument), ..Default::default() });
-            channel_of_instrument.push(channel);
-            if m.samples[i].length > 0 {
-                summary.instruments += 1;
-                project.set_mixer(MixerValue { channel, volume: m.samples[i].volume as f32 / 64.0, pan: 0.0 });
-            }
-        }
-    } else {
-        for inst in &m.instruments {
-            // Contiguous keys that share a sample and a note offset become one zone.
-            let mut runs: Vec<(u8, i32, i32, i32)> = Vec::new(); // (sample, xpo, low, high)
-            for key in 0..120usize {
-                let sample = inst.sample_of_key[key];
-                if sample == 0 {
-                    continue;
-                }
-                let xpo = inst.note_of_key[key] as i32 - key as i32;
-                if let Some(last) = runs.last_mut() {
-                    if last.0 == sample && last.1 == xpo && last.3 + 1 == key as i32 {
-                        last.3 = key as i32;
-                        continue;
-                    }
-                }
-                runs.push((sample, xpo, key as i32, key as i32));
-            }
-            let mut zones = Vec::new();
-            for (sample, xpo, low, high) in runs {
-                let si = sample as usize - 1;
-                if si >= sample_ids.len() {
-                    continue;
-                }
-                let (xpo_c, fin) = sample_notes[si];
-                zones.push(ZoneInfo {
-                    sample: sample_ids[si],
-                    root_key: (60 - xpo - xpo_c).clamp(0, 127),
-                    low_key: low,
-                    high_key: high,
-                    tune: fin as f32 * (100.0 / 128.0),
-                    ..Default::default()
-                });
-            }
-            let instrument = project.add_instrument(InstrumentInfo {
-                name: inst.name.clone(),
-                kind: "sampler".into(),
-                zones,
-                preset: None,
-                volume_envelope: inst.volume_envelope.clone(),
-                panning_envelope: inst.panning_envelope.clone(),
-                parameters: inst.extra.clone(),
-            });
-            let channel = project.add_channel(ChannelInfo { name: inst.name.clone(), instrument: Some(instrument), ..Default::default() });
-            channel_of_instrument.push(channel);
             summary.instruments += 1;
+            summary.samples += 1;
+            project.set_mixer(MixerValue { channel, volume: s.volume as f32 / 64.0, pan: 0.0 });
         }
     }
 
     let track = project.add_track(TrackInfo { name: if m.title.is_empty() { "Module".into() } else { m.title.clone() }, ..Default::default() });
 
-    let mut last_instrument = vec![0usize; m.channels];
-    let mut channel_pan = vec![128i32; m.channels];
+    let mut last_instrument = vec![0usize; channels];
     let mut pattern_notes: Vec<Vec<(usize, usize, NoteInfo)>> = vec![Vec::new(); m.pattern_count];
-    let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); m.channels]; m.pattern_count];
+    let mut pattern_cuts: Vec<Vec<Vec<usize>>> = vec![vec![Vec::new(); channels]; m.pattern_count];
 
-    for (pat, pattern) in m.patterns.iter().enumerate() {
-        for (row, cells) in pattern.iter().enumerate() {
-            for ch in 0..m.channels {
-                let cell = cells[ch];
+    for pat in 0..m.pattern_count {
+        for row in 0..ROWS_PER_PATTERN {
+            for ch in 0..channels {
+                let cell = m.patterns[pat][row][ch];
                 if cell.instrument > 0 {
                     last_instrument[ch] = cell.instrument as usize;
                 }
-                let key = match cell.note {
-                    -1 | 254 | 255 => None,
-                    n => Some(12 + n as i32),
-                };
-                if let Some(key) = key {
+                let note = cell.note;
+                if note == 254 || note == 255 {
+                    pattern_cuts[pat][ch].push(row);
+                } else if (1..=120).contains(&note) {
                     let instrument = last_instrument[ch];
-                    let channel = if instrument >= 1 && instrument <= channel_of_instrument.len() {
-                        Some(channel_of_instrument[instrument - 1])
+                    let sample = if m.instrument_mode {
+                        m.keymaps
+                            .get(instrument.saturating_sub(1))
+                            .and_then(|map| {
+                                map.iter()
+                                    .find(|(n, _)| *n as i16 == note - 1)
+                                    .or_else(|| map.first())
+                                    .map(|(_, s)| *s as usize)
+                            })
+                            .unwrap_or(0)
                     } else {
-                        None
+                        instrument
                     };
-                    if let Some(channel) = channel {
-                        let velocity = match cell.volume {
-                            0..=64 if cell.volume > 0 => cell.volume as f32 / 64.0,
-                            _ => 1.0,
-                        };
+                    if sample >= 1 && sample <= channel_of_sample.len() {
+                        let channel = channel_of_sample[sample - 1];
+                        let pan = m.channel_pan.get(ch).copied().unwrap_or(128);
+                        let pan = if pan >= 128 { 0.0 } else { (pan as f32 - 32.0) / 32.0 };
+                        let velocity = if cell.volume > 0 { cell.volume as f32 / 64.0 } else { 1.0 };
                         pattern_notes[pat].push((
                             row,
                             ch,
                             NoteInfo {
                                 start: row as i64 * ticks_per_row,
                                 length: ticks_per_row,
-                                key: key.clamp(0, 127),
+                                key: (note + 11).clamp(0, 127) as i32,
                                 velocity: velocity.clamp(0.0, 1.0),
-                                pan: ((channel_pan[ch] - 128) as f32 / 128.0).clamp(-1.0, 1.0),
+                                pan: pan.clamp(-1.0, 1.0),
                                 channel,
                                 ..Default::default()
                             },
@@ -2190,39 +2031,20 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
                         summary.notes += 1;
                     }
                 }
-                if cell.note == 254 {
-                    pattern_cuts[pat][ch].push(row);
-                }
-                // The volume column: pan and volume states, plus the effects that move a sounding note.
-                match cell.volume {
-                    128..=192 => channel_pan[ch] = if cell.volume == 192 { 255 } else { ((cell.volume - 128) as i32) << 2 },
-                    _ => classify_it_volume(&mut summary, cell.volume),
-                }
-                match cell.effect {
-                    0x13 => {
-                        let sub = cell.param >> 4;
-                        match sub {
-                            0x8 => channel_pan[ch] = (((cell.param & 0x0f) as i32) << 4).min(255),
-                            0xC => pattern_cuts[pat][ch].push(row),
-                            _ => classify_it(&mut summary, cell.effect, cell.param),
-                        }
-                    }
-                    0x18 => channel_pan[ch] = (cell.param as i32).min(255),
-                    _ => classify_it(&mut summary, cell.effect, cell.param),
-                }
+                classify_it(&mut summary, cell.effect, cell.param);
+                classify_it_volume(&mut summary, cell.volume);
             }
         }
     }
 
-    let rows = m.patterns.first().map(|p| p.len()).unwrap_or(ROWS_PER_PATTERN);
-    assign_note_lengths(&mut pattern_notes, &pattern_cuts, rows, ticks_per_row);
+    assign_note_lengths(&mut pattern_notes, &pattern_cuts, ROWS_PER_PATTERN, ticks_per_row);
 
     let mut pattern_ids = Vec::new();
     for notes in pattern_notes {
         let mut p = PatternInfo {
             name: String::new(),
             colour: None,
-            length_ticks: rows as i64 * ticks_per_row,
+            length_ticks: ROWS_PER_PATTERN as i64 * ticks_per_row,
             notes: notes.into_iter().map(|(_, _, n)| n).collect(),
         };
         p.sort_notes();
@@ -2230,7 +2052,7 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     }
 
     project.info = SongInfo { title: m.title.clone(), bpm: m.tempo as f64, numerator: 4, denominator: 4, ..Default::default() };
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, rows, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |pat, row, ch| {
+    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |pat, row, ch| {
         let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
         WalkCell { effect: cell.effect, param: cell.param }
     });
@@ -2249,14 +2071,14 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
     if walk.loop_tick >= 0 {
         project.add_marker(MarkerInfo { tick: walk.loop_tick, name: "Loop".into(), action: MarkerAction::Loop, ..Default::default() });
     }
-    for (pattern, first_row, rows_played, start) in &walk.segments {
+    for (pattern, first_row, rows, start) in &walk.segments {
         project.add_clip(ClipInfo {
             kind: ClipKind::Pattern,
             track,
             pattern: Some(pattern_ids[*pattern]),
             channel: None,
             start: *start,
-            length: (*rows_played as i64 * ticks_per_row).max(1),
+            length: (*rows as i64 * ticks_per_row).max(1),
             offset: *first_row as i64 * ticks_per_row,
             offset_fraction: 0.0,
             ..Default::default()
@@ -2554,7 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_other_formats_with_a_named_error() {
+    fn truncated_headers_name_the_format() {
         let mut xm = b"Extended Module: ".to_vec();
         xm.resize(80, 0);
         assert!(import_module(&xm).unwrap_err().contains("truncated"));
@@ -2657,5 +2479,164 @@ mod tests {
         assert_eq!(notes[0].length, 64 * 240);
         assert_eq!(p.clips.len(), 1);
         assert_eq!(p.clips[0].length, 64 * 240);
+    }
+
+    // A one-pattern S3M: one looped sample played by channel 0, then a speed and a tempo change.
+    fn build_s3m() -> Vec<u8> {
+        let mut b = vec![0u8; 0x304];
+        b[0..3].copy_from_slice(b"S3M");
+        b[28] = 0x1a;
+        b[29] = 0x10;
+        b[32..34].copy_from_slice(&1u16.to_le_bytes()); // orders
+        b[34..36].copy_from_slice(&1u16.to_le_bytes()); // instruments
+        b[36..38].copy_from_slice(&1u16.to_le_bytes()); // patterns
+        b[42..44].copy_from_slice(&2u16.to_le_bytes()); // ffi
+        b[44..48].copy_from_slice(b"SCRM");
+        b[49] = 6; // speed
+        b[50] = 125; // tempo
+        b[51] = 0x30;
+        b[64..96].fill(0xff);
+        b[64] = 0x00; // channel 0 on
+        b[96] = 0; // order 0
+        b[97..99].copy_from_slice(&16u16.to_le_bytes()); // instrument header at 0x100
+        b[99..101].copy_from_slice(&32u16.to_le_bytes()); // pattern at 0x200
+        let i = 0x100;
+        b[i] = 1;
+        b[i + 14..i + 16].copy_from_slice(&0x30u16.to_le_bytes()); // sample data at 0x300
+        b[i + 16..i + 20].copy_from_slice(&4u32.to_le_bytes());
+        b[i + 24..i + 28].copy_from_slice(&4u32.to_le_bytes());
+        b[i + 28] = 64;
+        b[i + 31] = 1; // loop
+        b[i + 32..i + 34].copy_from_slice(&8363u16.to_le_bytes());
+        b[i + 48..i + 51].copy_from_slice(b"Kck");
+        b[i + 76..i + 80].copy_from_slice(b"SCRS");
+        let mut pat = vec![0x20u8, 0x40, 1]; // row 0: C-4 on sample 1
+        pat.push(0);
+        pat.extend_from_slice(&[0x80, 0x01, 3]); // row 1: A03
+        pat.extend_from_slice(&[0x80, 0x14, 0x96]); // row 2: T96 = 150 BPM
+        for _ in 3..64 {
+            pat.push(0);
+        }
+        b[0x200..0x202].copy_from_slice(&((pat.len() + 2) as u16).to_le_bytes());
+        b[0x202..0x202 + pat.len()].copy_from_slice(&pat);
+        b[0x300..0x304].copy_from_slice(&[1, 2, 3, 4]);
+        b
+    }
+
+    #[test]
+    fn parses_an_s3m() {
+        let out = import_module(&build_s3m()).unwrap();
+        assert_eq!(out.summary.format, "Scream Tracker 3");
+        assert_eq!(out.summary.channels, 1);
+        assert_eq!(out.summary.samples, 1);
+        assert_eq!(out.summary.notes, 1);
+        assert_eq!(out.summary.tempo_changes, 1);
+        let p = &out.project;
+        assert_eq!(p.info.title, "S3M");
+        assert_eq!(p.info.bpm, 125.0);
+        assert_eq!(p.samples[0].data.as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(p.samples[0].loop_end, Some(4));
+        assert_eq!(p.patterns[0].notes[0].key, 60);
+        assert!(p.markers.iter().any(|m| matches!(m.action, MarkerAction::Tempo(150_000))));
+        assert!(!p.clips.is_empty());
+    }
+
+    // A one-pattern IT: one sample (sample mode), a note on it and a speed change.
+    fn build_it() -> Vec<u8> {
+        let mut b = vec![0u8; 0x304];
+        b[0..4].copy_from_slice(b"IMPM");
+        b[4..7].copy_from_slice(b"ItT");
+        b[32..34].copy_from_slice(&1u16.to_le_bytes()); // orders
+        b[36..38].copy_from_slice(&1u16.to_le_bytes()); // samples
+        b[38..40].copy_from_slice(&1u16.to_le_bytes()); // patterns
+        b[42..44].copy_from_slice(&0x0214u16.to_le_bytes()); // cmwt: new instrument format
+        b[44..46].copy_from_slice(&0u16.to_le_bytes()); // flags: sample mode
+        b[50] = 6;
+        b[51] = 125;
+        b[192] = 0; // order
+        b[193..197].copy_from_slice(&0x100u32.to_le_bytes()); // sample header
+        b[197..201].copy_from_slice(&0x180u32.to_le_bytes()); // pattern
+        let s = 0x100;
+        b[s..s + 4].copy_from_slice(b"IMPS");
+        b[s + 18] = 0x01; // sample flag
+        b[s + 19] = 64; // volume
+        b[s + 46] = 0x01; // convert: signed data
+        b[s + 20..s + 23].copy_from_slice(b"Hit");
+        b[s + 46] = 0x01; // convert: signed, uncompressed
+        b[s + 48..s + 52].copy_from_slice(&4u32.to_le_bytes()); // length
+        b[s + 56..s + 60].copy_from_slice(&4u32.to_le_bytes()); // loop end
+        b[s + 60..s + 64].copy_from_slice(&8363u32.to_le_bytes());
+        b[s + 72..s + 76].copy_from_slice(&0x300u32.to_le_bytes()); // sample data
+        let mut pat = vec![0x81u8, 0x03, 60, 1]; // channel 0: note + instrument
+        pat.push(0);
+        pat.extend_from_slice(&[0x81, 0x08, 0x01, 3]); // row 1: speed 3
+        for _ in 2..64 {
+            pat.push(0);
+        }
+        b[0x180..0x182].copy_from_slice(&(pat.len() as u16).to_le_bytes());
+        b[0x182..0x184].copy_from_slice(&64u16.to_le_bytes());
+        b[0x188..0x188 + pat.len()].copy_from_slice(&pat);
+        b[0x300..0x304].copy_from_slice(&[9, 8, 7, 6]);
+        b
+    }
+
+    #[test]
+    fn parses_an_it() {
+        let out = import_module(&build_it()).unwrap();
+        assert_eq!(out.summary.format, "Impulse Tracker");
+        assert_eq!(out.summary.channels, 1);
+        assert_eq!(out.summary.samples, 1);
+        assert_eq!(out.summary.notes, 1);
+        let p = &out.project;
+        assert_eq!(p.info.title, "ItT");
+        assert_eq!(p.samples[0].data.as_deref(), Some(&[9, 8, 7, 6][..]));
+        assert_eq!(p.patterns[0].notes[0].key, 72);
+        assert_eq!(p.patterns[0].notes[0].channel, 0);
+        assert!(!p.clips.is_empty());
+    }
+
+    /// Packs values as a LSB-first bit stream: the IT decompressor's own layout.
+    fn pack_bits(values: &[u32], width: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc: u64 = 0;
+        let mut bits = 0;
+        for &v in values {
+            acc |= ((v as u64) & ((1u64 << width) - 1)) << bits;
+            bits += width;
+            while bits >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                bits -= 8;
+            }
+        }
+        if bits > 0 {
+            out.push(acc as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_a_compressed_it_sample() {
+        // IT compression is delta-coded: the deltas of 10, 200, 5 are 10, 190, 61 (all 9 bits wide).
+        let packed = pack_bits(&[10, 190, 61], 9);
+        let mut block = (packed.len() as u16).to_le_bytes().to_vec();
+        block.extend_from_slice(&packed);
+        let (out, used) = itsex8(&block, 3, false).unwrap();
+        assert_eq!(out, vec![10, 200, 5]);
+        assert_eq!(used, block.len());
+        // A truncated stream is an error, not a panic.
+        assert!(itsex8(&block[..block.len() - 1], 3, false).is_err());
+    }
+
+    #[test]
+    fn truncated_module_bytes_do_not_panic() {
+        let s3m = build_s3m();
+        let it = build_it();
+        for n in (0..s3m.len()).step_by(37) {
+            let _ = import_module(&s3m[..n]);
+        }
+        for n in (0..it.len()).step_by(37) {
+            let _ = import_module(&it[..n]);
+        }
     }
 }

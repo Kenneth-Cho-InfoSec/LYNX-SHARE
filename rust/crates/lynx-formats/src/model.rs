@@ -149,6 +149,8 @@ pub enum TrackKind {
     Sampler,
     Drums,
     Audio,
+    /// A folder / group track (Live's GroupTrack, FL's filter group, ...): other tracks route into it.
+    Group,
 }
 
 #[derive(Clone, Debug)]
