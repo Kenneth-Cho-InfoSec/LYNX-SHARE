@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lynx-core",
+    "crates/lynx-dsp",
+    "crates/lynx-formats",
+    "crates/lynx-engine",
+    "crates/lynx-platform",
+    "crates/lynx-tools",
+]
+
+[workspace.package]
+version = "0.1.34"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace.dependencies]
+lynx-core = { path = "crates/lynx-core" }
+lynx-dsp = { path = "crates/lynx-dsp" }
+lynx-formats = { path = "crates/lynx-formats" }
+lynx-engine = { path = "crates/lynx-engine" }
+lynx-platform = { path = "crates/lynx-platform" }
+lynx-tools = { path = "crates/lynx-tools" }
+
+[profile.release]
+lto = "thin"

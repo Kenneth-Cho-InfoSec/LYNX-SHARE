@@ -1,0 +1,29 @@
+//! Song data model: the value types and the Song itself. Port of `src/core/Song.h`
+//! (the model is split over submodules by concern).
+
+pub mod automation;
+pub mod channel;
+pub mod clip;
+pub mod marker;
+pub mod meter;
+pub mod links;
+pub mod mixer;
+pub mod note;
+pub mod pattern;
+pub mod playlist;
+pub mod project;
+pub mod song;
+pub mod values;
+pub mod video;
+
+pub use automation::*;
+pub use channel::*;
+pub use clip::*;
+pub use marker::*;
+pub use meter::*;
+pub use mixer::*;
+pub use note::*;
+pub use playlist::*;
+pub use song::*;
+pub use values::*;
+pub use video::{VideoClip, VideoSettings, VideoTrack};

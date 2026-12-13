@@ -1,0 +1,2090 @@
+//! Unit tests derived from the C++ suite (`tests/*Tests.inc`) and the ported modules' edge cases.
+
+use crate::audio_capture::AudioCapture;
+use crate::overload_guard::OverloadGuard;
+use crate::stretch_defer::{self, Queue};
+use crate::worker_pool::WorkerPool;
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+
+// ---------------------------------------------------------------- StretchDefer (tests/StretchDefer190unTests.inc)
+
+fn render_of(value: i32) -> stretch_defer::Render {
+    Box::new(move |_: &AtomicBool| -> stretch_defer::Result {
+        Some(Arc::new(value) as Arc<dyn Any + Send + Sync>)
+    })
+}
+
+fn value_of(r: &stretch_defer::Result) -> i32 {
+    *r.as_ref().unwrap().downcast_ref::<i32>().unwrap()
+}
+
+#[test]
+fn stretchdefer_queue_debounces_a_drag() {
+    let mut q = Queue::new(150.0);
+    for k in 0..20 {
+        assert_eq!(
+            q.request(7, &format!("bpm{}", 122 + k), render_of(k), 50.0 * k as f64),
+            stretch_defer::Answer::Deferred
+        );
+    }
+    assert_eq!(q.waiting_count(), 1);
+    let mut due = 0.0;
+    assert!(q.next(950.0 + 149.0, Some(&mut due)).is_none());
+    assert!(due > 0.0 && due <= 1.0 + 1.0e-9);
+    let job = q.next(1100.0, None).expect("due");
+    assert_eq!(job.key, "bpm141");
+    assert_eq!(job.channel, 7);
+    assert_eq!(q.counts().started, 1);
+    assert!(q.is_running());
+    assert!(q.next(5000.0, None).is_none());
+    // the same request again while it renders: nothing new waits, it stays deferred
+    assert_eq!(q.request(7, "bpm141", render_of(0), 1200.0), stretch_defer::Answer::Deferred);
+    assert_eq!(q.waiting_count(), 0);
+    let result = (job.render)(&job.cancelled);
+    assert!(q.finished(&job, result));
+    assert!(q.idle() && q.has_results());
+    let serial = q.begin_publish();
+    assert_eq!(q.request(7, "bpm141", render_of(0), 1300.0), stretch_defer::Answer::Ready);
+    q.end_publish(serial);
+    assert!(!q.has_results());
+    assert_eq!(q.counts().ready_hits, 1);
+    assert_eq!(q.counts().kept, 1);
+    assert_eq!(q.counts().cancelled, 0);
+}
+
+#[test]
+fn stretchdefer_queue_cancels_a_superseded_render() {
+    let mut q = Queue::new(100.0);
+    q.request(1, "a", render_of(1), 0.0);
+    let first = q.next(100.0, None).expect("first");
+    assert_eq!(first.key, "a");
+    assert!(!first.cancelled.load(Ordering::Relaxed));
+    assert_eq!(q.request(1, "b", render_of(2), 150.0), stretch_defer::Answer::Deferred);
+    assert!(first.cancelled.load(Ordering::Relaxed));
+    assert!(!q.finished(&first, Some(Arc::new(1) as Arc<dyn Any + Send + Sync>)));
+    assert!(!q.has_results() && q.counts().cancelled == 1);
+    assert!(q.next(200.0, None).is_none());
+    let second = q.next(250.0, None).expect("second");
+    assert_eq!(second.key, "b");
+    assert!(q.finished(&second, Some(Arc::new(2) as Arc<dyn Any + Send + Sync>)));
+    assert_eq!(q.request(1, "c", render_of(3), 400.0), stretch_defer::Answer::Deferred);
+    assert!(!q.has_results());
+    let third = q.next(500.0, None).expect("third");
+    assert!(q.finished(&third, Some(Arc::new(3) as Arc<dyn Any + Send + Sync>)));
+    assert_eq!(q.request(2, "x", render_of(4), 510.0), stretch_defer::Answer::Deferred);
+    assert_eq!(q.request(1, "c", render_of(3), 520.0), stretch_defer::Answer::Ready);
+    let fourth = q.next(700.0, None).expect("fourth");
+    assert_eq!(fourth.channel, 2);
+    assert!(!q.finished(&fourth, None));
+    q.request(3, "y", render_of(5), 800.0);
+    let fifth = q.next(900.0, None).expect("fifth");
+    q.request(4, "z", render_of(6), 950.0);
+    q.clear();
+    assert!(fifth.cancelled.load(Ordering::Relaxed));
+    assert_eq!(q.waiting_count(), 0);
+    assert!(!q.has_results());
+}
+
+#[test]
+fn stretchdefer_queue_keeps_results_across_publishes() {
+    let mut q = Queue::new(0.0);
+    q.request(1, "a", render_of(1), 0.0);
+    q.request(2, "b", render_of(2), 0.0);
+    let a = q.next(1.0, None).expect("a");
+    assert!(q.finished(&a, Some(Arc::new(1) as Arc<dyn Any + Send + Sync>)));
+    let publish = q.begin_publish();
+    let b = q.next(2.0, None).expect("b");
+    assert!(q.finished(&b, Some(Arc::new(2) as Arc<dyn Any + Send + Sync>)));
+    q.end_publish(publish);
+    assert_eq!(q.request(1, "a", render_of(1), 3.0), stretch_defer::Answer::Deferred);
+    assert_eq!(q.request(2, "b", render_of(2), 3.0), stretch_defer::Answer::Ready);
+}
+
+#[test]
+fn stretchdefer_result_values_round_trip() {
+    let mut q = Queue::new(0.0);
+    q.request(1, "a", render_of(42), 0.0);
+    let job = q.next(0.0, None).expect("job");
+    let result = (job.render)(&job.cancelled);
+    assert_eq!(value_of(&result), 42);
+    assert!(q.finished(&job, result));
+}
+
+// ---------------------------------------------------------------- OverloadGuard (tests/Perf190osTests.inc)
+
+struct GuardRun {
+    g: OverloadGuard,
+    now: f64,
+    pulse: f64,
+}
+
+impl GuardRun {
+    const BUDGET: f64 = 64.0 / 48.0;
+    fn new() -> Self {
+        let r = Self {
+            g: OverloadGuard::new(),
+            now: 1000.0,
+            pulse: 1000.0,
+        };
+        r.g.ui_pulse(r.now);
+        r
+    }
+    /// Runs `ms` of callbacks; returns the time of the first callback after which the guard was off (-1: never).
+    fn run(&mut self, ms: f64, used: f64, playing: bool, ui_ok: bool) -> f64 {
+        let mut off_at = -1.0;
+        let end = self.now + ms;
+        while self.now < end {
+            if ui_ok && self.now - self.pulse >= 33.0 {
+                self.pulse = self.now;
+                self.g.ui_pulse(self.pulse);
+            }
+            let y = self.g.after_callback(self.now, used, Self::BUDGET, playing);
+            if off_at < 0.0 && !self.g.engaged() {
+                off_at = self.now;
+            }
+            self.now += Self::BUDGET.max(used) + y;
+        }
+        off_at
+    }
+}
+
+#[test]
+fn overload_guard_lets_go_at_once_when_the_transport_stops() {
+    use crate::overload_guard::Reason;
+    let mut r = GuardRun::new();
+    r.run(600.0, 2.0 * GuardRun::BUDGET, true, false);
+    assert!(r.g.engaged());
+    assert_eq!(r.g.times_engaged(), 1);
+    assert_eq!(r.g.state_tag(), 1);
+    let stop_at = r.now;
+    assert_eq!(r.g.after_callback(r.now, 2.0 * GuardRun::BUDGET, GuardRun::BUDGET, false), 0.0);
+    assert!(!r.g.engaged());
+    assert_eq!(r.g.last_release_reason(), Reason::ReleasedOnStop);
+    assert_eq!(r.g.last_release_at_ms(), stop_at);
+    assert_eq!(r.g.state_tag(), 0);
+    r.now += 2.0 * GuardRun::BUDGET;
+    let yielded_before = r.g.yielded_ms();
+    r.run(2500.0, 2.0 * GuardRun::BUDGET, false, false);
+    assert!(!r.g.engaged());
+    assert_eq!(r.g.times_engaged(), 1);
+    assert_eq!(r.g.yielded_ms(), yielded_before);
+    r.run(1000.0, 2.0 * GuardRun::BUDGET, false, false);
+    assert!(r.g.engaged());
+    assert_eq!(r.g.times_engaged(), 2);
+    r.run(300.0, 2.0 * GuardRun::BUDGET, true, false);
+    assert!(r.g.engaged());
+    r.g.after_callback(r.now, 2.0 * GuardRun::BUDGET, GuardRun::BUDGET, false);
+    assert!(!r.g.engaged());
+    assert_eq!(r.g.last_release_reason(), Reason::ReleasedOnStop);
+
+    let mut idle = GuardRun::new();
+    idle.run(600.0, 2.0 * GuardRun::BUDGET, false, false);
+    assert!(idle.g.engaged());
+}
+
+#[test]
+fn overload_guard_lets_go_within_1_s_of_the_overloads_end_while_playing() {
+    use crate::overload_guard::Reason;
+    for heavy in [2.0, 5.0, 12.0] {
+        let mut r = GuardRun::new();
+        r.run(2000.0, heavy * GuardRun::BUDGET, true, false);
+        assert!(r.g.engaged());
+        let clear_at = r.now;
+        let off_at = r.run(3000.0, 0.5 * GuardRun::BUDGET, true, false);
+        assert!(off_at > clear_at && off_at - clear_at < 1000.0);
+        assert_eq!(r.g.last_release_reason(), Reason::ReleasedOnLoad);
+        let lag = r.g.last_release_lag_ms();
+        assert!(lag > 0.0 && lag < 1000.0);
+        assert!((lag - (off_at - clear_at)).abs() < 2.0 * GuardRun::BUDGET);
+        assert!(!r.g.engaged() && r.g.times_engaged() == 1);
+    }
+    let mut deep = GuardRun::new();
+    deep.run(1000.0, 60.0, true, false);
+    assert!(deep.g.engaged());
+}
+
+#[test]
+fn overload_guard_parses_configuration_and_keeps_missing_keys() {
+    let mut g = OverloadGuard::new();
+    g.configure(Some("share=1,min=0.5,max=8,window=100,late=50,release=1500"));
+    assert_eq!(g.params().yield_share, 1.0);
+    assert_eq!(g.params().min_yield_ms, 0.5);
+    assert_eq!(g.params().max_yield_ms, 8.0);
+    assert_eq!(g.params().release_ms, 1500.0);
+    g.configure(Some("ui=0"));
+    assert!(!g.params().need_ui_late);
+    assert_eq!(g.params().release_ms, 1500.0);
+    g.configure(None);
+    assert_eq!(g.params().window_ms, 100.0);
+}
+
+#[test]
+fn overload_guard_does_not_yield_while_recording_audio() {
+    let mut g = OverloadGuard::new();
+    g.ui_pulse(1.0);
+    let mut now = 1.0;
+    while now < 700.0 {
+        g.after_callback(now, 4.0, 1.0, true);
+        now += 5.0;
+    }
+    assert!(g.engaged());
+    g.set_recording_audio(true);
+    assert_eq!(g.after_callback(now, 4.0, 1.0, true), 0.0);
+    assert!(!g.engaged());
+}
+
+// ---------------------------------------------------------------- AudioCapture
+
+#[test]
+fn audio_capture_pushes_only_the_chosen_source() {
+    let cap = AudioCapture::new();
+    cap.set_source(3);
+    let left = [0.25f32, 0.5, 0.75];
+    let right = [-0.25f32, -0.5, -0.75];
+    cap.push(2, &left, Some(&right), 3); // not the chosen source
+    cap.push(3, &left, Some(&right), 3);
+    let (mut l, mut r) = (Vec::new(), Vec::new());
+    assert_eq!(cap.pull(&mut l, &mut r), 3);
+    assert_eq!(l, left);
+    assert_eq!(r, right);
+    assert_eq!(cap.dropped_frames(), 0);
+    // mono: r may equal l
+    cap.push(3, &left, None, 3);
+    l.clear();
+    r.clear();
+    assert_eq!(cap.pull(&mut l, &mut r), 3);
+    assert_eq!(l, left);
+    assert_eq!(r, left);
+    // silence keeps the timing
+    cap.push_silence(3, 300);
+    l.clear();
+    r.clear();
+    assert_eq!(cap.pull(&mut l, &mut r), 300);
+    assert!(l.iter().all(|&v| v == 0.0) && r.iter().all(|&v| v == 0.0));
+}
+
+// ---------------------------------------------------------------- WorkerPool (tests/Spin190kbTests.inc)
+
+#[test]
+fn worker_pool_runs_every_index_once() {
+    let pool = WorkerPool::new(4, None);
+    let sum = Arc::new(AtomicI32::new(0));
+    for _ in 0..50 {
+        let s = sum.clone();
+        pool.parallel_for(64, move |i| {
+            s.fetch_add(i as i32 + 1, Ordering::Relaxed);
+        });
+        pool.park();
+        // (the C++ test): longer than any spin, so the workers sleep and wake - and count their spins
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
+    assert_eq!(sum.load(Ordering::Relaxed), 50 * (64 * 65 / 2));
+    let stats = pool.stats();
+    assert_eq!(stats.rounds, 50);
+    assert!(stats.spins > 0);
+}
+
+#[test]
+fn worker_pool_await_notify_task_graph_runs_each_position_once() {
+    // five chains of six tasks, a fan-in of four and a last task; each position waits for the task pushed into it.
+    const N: usize = 40;
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); N];
+    let mut indegree = vec![0usize; N];
+    for i in 5..35 {
+        next[i - 5].push(i);
+        indegree[i] += 1;
+    }
+    for i in 30..35 {
+        for j in 35..39 {
+            next[i].push(j);
+            indegree[j] += 1;
+        }
+    }
+    for j in 35..39 {
+        next[j].push(39);
+        indegree[39] += 1;
+    }
+    let pool = Arc::new(WorkerPool::new(4, None));
+    let slots: Arc<Vec<AtomicI32>> = Arc::new((0..N).map(|_| AtomicI32::new(0)).collect());
+    let pending: Arc<Vec<AtomicI32>> = Arc::new((0..N).map(|_| AtomicI32::new(0)).collect());
+    let ran: Arc<Vec<AtomicI32>> = Arc::new((0..N).map(|_| AtomicI32::new(0)).collect());
+    let pushed = Arc::new(AtomicI32::new(0));
+    let next = Arc::new(next);
+    let indegree = Arc::new(indegree);
+    for _ in 0..100 {
+        for i in 0..N {
+            pending[i].store(indegree[i] as i32, Ordering::Relaxed);
+            slots[i].store(0, Ordering::Relaxed);
+            ran[i].store(0, Ordering::Relaxed);
+        }
+        let mut roots = 0;
+        for i in 0..N {
+            if indegree[i] == 0 {
+                slots[roots].store(i as i32 + 1, Ordering::Relaxed);
+                roots += 1;
+            }
+        }
+        pushed.store(roots as i32, Ordering::Relaxed);
+        {
+            let inner_pool = pool.clone();
+            let slots = slots.clone();
+            let pending = pending.clone();
+            let ran = ran.clone();
+            let pushed = pushed.clone();
+            let next = next.clone();
+            pool.parallel_for(N as i32, move |position| {
+                let mut id = 0;
+                inner_pool.r#await(position as i32, || {
+                    id = slots[position].load(Ordering::Acquire);
+                    id != 0
+                });
+                let id = (id - 1) as usize;
+                ran[id].fetch_add(1, Ordering::Relaxed);
+                for &j in &next[id] {
+                    if pending[j].fetch_sub(1, Ordering::Relaxed) == 1 {
+                        let at = pushed.fetch_add(1, Ordering::Relaxed);
+                        slots[at as usize].store(j as i32 + 1, Ordering::Release);
+                        inner_pool.notify(at);
+                    }
+                }
+            });
+        }
+        pool.park();
+        for i in 0..N {
+            assert_eq!(ran[i].load(Ordering::Relaxed), 1, "position {i}");
+        }
+    }
+}
+
+#[test]
+fn worker_pool_tuning_parses_specs_and_keeps_missing_keys() {
+    let t = crate::worker_pool::tuning();
+    t.apply(Some("spin=20,dry=2,adaptive=0,wait=0,waitspin=5"));
+    assert_eq!(t.worker_spin_micros.load(Ordering::Relaxed), 20);
+    assert_eq!(t.dry_spin_micros.load(Ordering::Relaxed), 2);
+    assert!(!t.adaptive_spin.load(Ordering::Relaxed));
+    assert_eq!(t.wait_mode.load(Ordering::Relaxed), 0);
+    assert_eq!(t.wait_spin_micros.load(Ordering::Relaxed), 5);
+    t.apply(Some("wait=1"));
+    assert_eq!(t.wait_mode.load(Ordering::Relaxed), 1);
+    assert_eq!(t.worker_spin_micros.load(Ordering::Relaxed), 20);
+    t.apply(Some("wait=7,spin=-3,waitspin=99999"));
+    assert_eq!(t.wait_mode.load(Ordering::Relaxed), 2);
+    assert_eq!(t.worker_spin_micros.load(Ordering::Relaxed), 0);
+    assert_eq!(t.wait_spin_micros.load(Ordering::Relaxed), 10000);
+    t.apply(Some("nonsense,adaptive=1,,"));
+    assert!(t.adaptive_spin.load(Ordering::Relaxed));
+    t.apply(None);
+    assert!(t.adaptive_spin.load(Ordering::Relaxed));
+    // leave the process-wide tuning as the C++ default for the other tests
+    t.apply(Some("spin=60,dry=4,adaptive=1,wait=1,waitspin=30"));
+}
+
+// ---------------------------------------------------------------- WarpEngines (tests/Warp190ikTests.inc, the
+// parts that are the engine's own: the FFT, resampling, grains and the pitch detector)
+
+fn sine(hz: f64, seconds: f64, rate: f64, level: f64) -> Vec<f32> {
+    (0..(seconds * rate) as i64)
+        .map(|i| (level * (2.0 * std::f64::consts::PI * hz * i as f64 / rate).sin()) as f32)
+        .collect()
+}
+
+#[test]
+fn fft_round_trip_is_scaled_by_the_size() {
+    use crate::fft::{C, RealFft};
+    let n = 256;
+    let frame: Vec<f32> = (0..n).map(|i| (i as f32 * 0.1).sin()).collect();
+    let fft = RealFft::new(n);
+    let mut spectra = vec![C::default(); n / 2];
+    fft.fft(&frame, &mut spectra);
+    let mut back = vec![0.0f32; n];
+    fft.ifft(&spectra, &mut back);
+    for i in 0..n {
+        assert!((back[i] - frame[i] * n as f32).abs() < 1e-2, "at {i}: {} vs {}", back[i], frame[i] * n as f32);
+    }
+}
+
+#[test]
+fn warp_resample_keeps_the_length_and_the_tone() {
+    use crate::warp_engines::resample_to;
+    let input = vec![sine(440.0, 0.25, 44100.0, 0.5)];
+    let out = resample_to(&input, 11025);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].len(), 11025);
+    // zero crossings: the tone survives at the new rate (22050 -> 440 Hz is 220 crossings/s)
+    let x = &out[0];
+    let mut crossings = 0;
+    for i in 1..x.len() {
+        if x[i - 1] < 0.0 && x[i] >= 0.0 {
+            crossings += 1;
+        }
+    }
+    let hz = crossings as f64 / (x.len() as f64 / 44100.0);
+    assert!((hz - 440.0).abs() < 10.0, "got {hz}");
+}
+
+#[test]
+fn warp_texture_at_source_speed_reconstructs_the_tone() {
+    use crate::warp_engines::texture;
+    let rate = 44100.0;
+    let input = vec![sine(440.0, 0.5, rate, 0.5)];
+    let out = texture(&input, input[0].len() as i64, rate, &|t| t, 65.0, 0.0, 1, 1.0);
+    assert_eq!(out[0].len(), input[0].len());
+    // the two overlapping sine windows keep the power: the level is the source's times 1…sqrt(2)
+    let rms = |x: &[f32]| (x.iter().map(|&v| v * v as f32).sum::<f32>() / x.len() as f32).sqrt();
+    let ratio = rms(&out[0]) / rms(&input[0]);
+    assert!(ratio > 0.9 && ratio < 1.6, "ratio {ratio}");
+    // a fixed seed repeats
+    let again = texture(&input, input[0].len() as i64, rate, &|t| t, 65.0, 25.0, 7, 1.0);
+    let same = texture(&input, input[0].len() as i64, rate, &|t| t, 65.0, 25.0, 7, 1.0);
+    assert_eq!(again, same);
+}
+
+#[test]
+fn warp_pitch_track_finds_a_tone() {
+    use crate::warp_engines::pitch_track;
+    let rate = 44100.0;
+    let x = sine(440.0, 0.5, rate, 0.5);
+    let track = pitch_track(&x, x.len() as i64, rate);
+    assert_eq!(track.hop, (rate * 0.005).round() as i64);
+    let voiced: Vec<f32> = track.semitones.iter().copied().filter(|v| !v.is_nan()).collect();
+    assert!(!voiced.is_empty());
+    let middle = &voiced[voiced.len() / 4..3 * voiced.len() / 4];
+    let mean = middle.iter().sum::<f32>() / middle.len() as f32;
+    assert!((mean - 69.0).abs() < 0.5, "A4 = 69 semitones, got {mean}");
+}
+
+#[test]
+fn warp_pitch_aware_cuts_finds_a_legato_step() {
+    use crate::warp_engines::pitch_aware_cuts;
+    let rate = 44100.0;
+    let mut x = sine(220.0, 0.5, rate, 0.4);
+    x.extend(sine(330.0, 0.5, rate, 0.4));
+    let cuts = pitch_aware_cuts(&x, x.len() as i64, rate, &[]);
+    let boundary = (0.5 * rate) as i64;
+    assert!(cuts.iter().any(|&c| (c - boundary).abs() < 3000), "cuts {cuts:?} around {boundary}");
+    assert!(cuts.iter().all(|&c| c > 0 && c < x.len() as i64));
+}
+
+#[test]
+fn warp_formant_lifter_follows_the_envelope_setting() {
+    use crate::warp_engines::formant_lifter;
+    assert_eq!(formant_lifter(128.0, 44100.0), 32);
+    assert_eq!(formant_lifter(8.0, 44100.0), 2); // (the 2-sample floor)
+    assert_eq!(formant_lifter(256.0, 44100.0), 64);
+    assert_eq!(formant_lifter(128.0, 88200.0), 64);
+    assert_eq!(formant_lifter(1.0, 44100.0), 2); // clamped to 8 first
+}
+
+// ---------------------------------------------------------------- LiveEventQueue (core/LiveEventQueue.h)
+
+#[test]
+fn spsc_queue_fifo_full_and_wraparound() {
+    use crate::live_event_queue::SpscQueue;
+    let q: SpscQueue<i32, 4> = SpscQueue::new();
+    assert_eq!(q.pop(), None);
+    assert!(q.push(1) && q.push(2) && q.push(3));
+    assert!(!q.push(4)); // (one slot kept free: full)
+    assert_eq!(q.pop(), Some(1));
+    assert!(q.push(4));
+    assert_eq!((q.pop(), q.pop(), q.pop()), (Some(2), Some(3), Some(4)));
+    assert_eq!(q.pop(), None);
+    // wrap the indices several times
+    for round in 0..10 {
+        assert!(q.push(round));
+        assert_eq!(q.pop(), Some(round));
+    }
+}
+
+#[test]
+fn spsc_queue_producer_and_consumer_threads() {
+    use crate::live_event_queue::SpscQueue;
+    use std::sync::Arc;
+    let q: Arc<SpscQueue<u32, 64>> = Arc::new(SpscQueue::new());
+    let producer = {
+        let q = q.clone();
+        std::thread::spawn(move || {
+            for i in 0..1000u32 {
+                while !q.push(i) {
+                    std::hint::spin_loop();
+                }
+            }
+        })
+    };
+    let consumer = {
+        let q = q.clone();
+        std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while got.len() < 1000 {
+                if let Some(v) = q.pop() {
+                    got.push(v);
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            got
+        })
+    };
+    producer.join().unwrap();
+    let got = consumer.join().unwrap();
+    assert_eq!(got, (0..1000u32).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------- AudioEdit (tests/AudioEditTests.inc)
+
+mod audio_edit_tests {
+    use crate::audio_edit as ae;
+
+    /// Stereo ramp: left[i] = i, right[i] = -i.
+    fn ramp_doc(frames: i64, rate: f64) -> ae::Document {
+        let mut d = ae::Document::new();
+        d.audio.sample_rate = rate;
+        d.audio.channels = vec![
+            (0..frames).map(|i| i as f32).collect(),
+            (0..frames).map(|i| -(i as f32)).collect(),
+        ];
+        d
+    }
+
+    fn sine_doc(freq: f64, seconds: f64, rate: f64, amplitude: f32, channels: i32) -> ae::Document {
+        let mut d = ae::Document::new();
+        d.audio.sample_rate = rate;
+        let n = (seconds * rate).round() as usize;
+        d.audio.channels = (0..channels as usize)
+            .map(|_| {
+                (0..n)
+                    .map(|i| amplitude * (2.0 * std::f64::consts::PI * freq * i as f64 / rate).sin() as f32)
+                    .collect()
+            })
+            .collect();
+        d
+    }
+
+    /// Dominant frequency by zero crossings of channel 0 over [from, to).
+    fn zero_cross_freq(a: &ae::Audio, from: i64, to: i64) -> f64 {
+        let mut crossings = 0;
+        let x = &a.channels[0];
+        for i in from + 1..to {
+            if (x[i as usize - 1] < 0.0) != (x[i as usize] < 0.0) {
+                crossings += 1;
+            }
+        }
+        crossings as f64 * 0.5 / ((to - from) as f64 / a.sample_rate)
+    }
+
+    #[test]
+    fn copy_cut_erase_insert() {
+        let mut d = ramp_doc(100, 1000.0);
+        let c = ae::copy(&d.audio, ae::Range::new(10, 20));
+        assert_eq!(c.frames(), 10);
+        assert_eq!(c.num_channels(), 2);
+        assert_eq!(c.channels[0][0], 10.0);
+        assert_eq!(c.channels[1][9], -19.0);
+
+        let mut cut_doc = d.clone();
+        let clip = ae::cut(&mut cut_doc, ae::Range::new(10, 20));
+        assert_eq!(clip.frames(), 10);
+        assert_eq!(clip.channels[0][3], 13.0);
+        assert_eq!(cut_doc.audio.frames(), 90);
+        assert_eq!(cut_doc.audio.channels[0][10], 20.0);
+        assert_eq!(cut_doc.audio.channels[1][9], -9.0);
+
+        let mut erased = d.clone();
+        ae::erase(&mut erased, ae::Range::new(0, 50));
+        assert_eq!(erased.audio.frames(), 50);
+        assert_eq!(erased.audio.channels[0][0], 50.0);
+        ae::erase(&mut erased, ae::Range::new(40, 40));
+        assert_eq!(erased.audio.frames(), 50);
+        ae::erase(&mut erased, ae::Range::new(45, 999));
+        assert_eq!(erased.audio.frames(), 45);
+
+        ae::insert(&mut cut_doc, 10, &clip);
+        assert_eq!(cut_doc.audio.frames(), 100);
+        for i in 0..100 {
+            assert_eq!(cut_doc.audio.channels[0][i], i as f32);
+            assert_eq!(cut_doc.audio.channels[1][i], -(i as f32));
+        }
+
+        let mut empty = ae::Document::new();
+        ae::insert(&mut empty, 0, &clip);
+        assert_eq!(empty.audio.frames(), 10);
+        assert_eq!(empty.audio.sample_rate, 1000.0);
+    }
+
+    #[test]
+    fn paste_replace_mix_conform() {
+        let d = ramp_doc(100, 1000.0);
+        let mono = ae::Audio {
+            channels: vec![vec![1.0; 5]],
+            sample_rate: 1000.0,
+        };
+        let mut r = d.clone();
+        ae::paste_replace(&mut r, ae::Range::new(10, 30), &mono);
+        assert_eq!(r.audio.frames(), 85);
+        assert_eq!(r.audio.channels[0][10], 1.0);
+        assert_eq!(r.audio.channels[1][14], 1.0);
+        assert_eq!(r.audio.channels[0][15], 30.0);
+
+        let mut m = d.clone();
+        ae::paste_mix(&mut m, 98, &mono);
+        assert_eq!(m.audio.frames(), 103);
+        assert_eq!(m.audio.channels[0][98], 99.0);
+        assert_eq!(m.audio.channels[1][99], -98.0);
+        assert_eq!(m.audio.channels[0][102], 1.0);
+
+        let stereo = ae::Audio {
+            channels: vec![vec![0.8; 200], vec![0.2; 200]],
+            sample_rate: 2000.0,
+        };
+        let c = ae::conform(&stereo, 1, 1000.0);
+        assert_eq!(c.num_channels(), 1);
+        assert_eq!(c.frames(), 100);
+        assert_eq!(c.sample_rate, 1000.0);
+        assert!((c.channels[0][50] - 0.5).abs() < 1.0e-4);
+        assert!((c.channels[0][0] - 0.5).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn trim_clear_silence_after_loop() {
+        let mut d = ramp_doc(100, 1000.0);
+        ae::trim(&mut d, ae::Range::new(20, 30));
+        assert_eq!(d.audio.frames(), 10);
+        assert_eq!(d.audio.channels[0][0], 20.0);
+        assert_eq!(d.audio.channels[0][9], 29.0);
+
+        let mut c = ramp_doc(100, 1000.0);
+        ae::clear(&mut c, ae::Range::new(10, 20));
+        assert_eq!(c.audio.frames(), 100);
+        assert_eq!(c.audio.channels[0][10], 0.0);
+        assert_eq!(c.audio.channels[1][19], 0.0);
+        assert_eq!(c.audio.channels[0][20], 20.0);
+
+        let mut s = ramp_doc(100, 1000.0);
+        ae::insert_silence(&mut s, 50, 25);
+        assert_eq!(s.audio.frames(), 125);
+        assert_eq!(s.audio.channels[0][50], 0.0);
+        assert_eq!(s.audio.channels[0][74], 0.0);
+        assert_eq!(s.audio.channels[0][75], 50.0);
+
+        let mut l = ramp_doc(100, 1000.0);
+        ae::set_loop(&mut l, ae::Range::new(10, 60));
+        ae::delete_after_loop(&mut l);
+        assert_eq!(l.audio.frames(), 60);
+        assert_eq!(l.loop_start, 10);
+        assert_eq!(l.loop_end, 60);
+    }
+
+    #[test]
+    fn fades_and_curves() {
+        for c in [ae::Curve::Linear, ae::Curve::Smooth, ae::Curve::Exponential, ae::Curve::Logarithmic] {
+            assert_eq!(ae::curve_gain(c, 0.0), 0.0);
+            assert!((ae::curve_gain(c, 1.0) - 1.0).abs() < 1.0e-6);
+            let mut prev = -1.0f32;
+            let mut rising = true;
+            for i in 0..=20 {
+                let g = ae::curve_gain(c, i as f32 / 20.0);
+                rising = rising && g >= prev;
+                prev = g;
+            }
+            assert!(rising);
+        }
+        assert!(ae::curve_gain(ae::Curve::Exponential, 0.5) < 0.5);
+        assert!(ae::curve_gain(ae::Curve::Logarithmic, 0.5) > 0.5);
+        assert!((ae::curve_gain(ae::Curve::Smooth, 0.5) - 0.5).abs() < 1.0e-6);
+
+        let mut d = ae::Document::new();
+        d.audio.sample_rate = 1000.0;
+        d.audio.channels = vec![vec![1.0; 100]];
+        let mut in_ = d.clone();
+        ae::fade_in(&mut in_, ae::Range::new(0, 11), ae::Curve::Linear);
+        assert_eq!(in_.audio.channels[0][0], 0.0);
+        assert!((in_.audio.channels[0][5] - 0.5).abs() < 1.0e-6);
+        assert_eq!(in_.audio.channels[0][10], 1.0);
+        assert_eq!(in_.audio.channels[0][50], 1.0);
+        let mut out = d.clone();
+        ae::fade_out(&mut out, ae::Range::new(89, 100), ae::Curve::Smooth);
+        assert_eq!(out.audio.channels[0][88], 1.0);
+        assert_eq!(out.audio.channels[0][89], 1.0);
+        assert_eq!(out.audio.channels[0][99], 0.0);
+
+        let mut k = ae::Document::new();
+        k.audio.sample_rate = 10000.0;
+        k.audio.channels = vec![vec![1.0; 1000]];
+        ae::declick_in(&mut k, ae::Range::default());
+        ae::declick_out(&mut k, ae::Range::default());
+        assert_eq!(k.audio.channels[0][0], 0.0);
+        assert_eq!(k.audio.channels[0][40], 1.0);
+        assert_eq!(k.audio.channels[0][999], 0.0);
+        assert_eq!(k.audio.channels[0][959], 1.0);
+    }
+
+    #[test]
+    fn gain_normalize_polarity_dc() {
+        let mut d = sine_doc(100.0, 0.1, 8000.0, 0.25, 2);
+        let g = ae::normalize(&mut d, ae::Range::default(), 0.0);
+        assert!((g - 4.0).abs() < 0.01, "gain {g}");
+        assert!((ae::peak(&d.audio, ae::Range::new(0, d.audio.frames())) - 1.0).abs() < 1.0e-5);
+        ae::normalize(&mut d, ae::Range::default(), -6.0);
+        assert!((ae::peak(&d.audio, ae::Range::new(0, d.audio.frames())) - 0.501187).abs() < 1.0e-4);
+
+        let mut s = ae::Document::new();
+        s.audio = ae::silence(2, 44100.0, 100);
+        assert_eq!(ae::normalize(&mut s, ae::Range::default(), 0.0), 1.0);
+
+        let mut p = ramp_doc(10, 1000.0);
+        ae::amp(&mut p, ae::Range::default(), 0.5, 0.5);
+        assert!((p.audio.channels[0][4] - 4.0 * 0.25).abs() < 1.0e-6);
+        assert!((p.audio.channels[1][4] + 4.0 * 0.5).abs() < 1.0e-6);
+
+        let mut inv = ramp_doc(10, 1000.0);
+        ae::invert(&mut inv, ae::Range::new(2, 4));
+        assert_eq!(inv.audio.channels[0][2], -2.0);
+        assert_eq!(inv.audio.channels[1][3], 3.0);
+        assert_eq!(inv.audio.channels[0][4], 4.0);
+
+        let mut dc = sine_doc(50.0, 0.2, 1000.0, 0.5, 1);
+        for v in &mut dc.audio.channels[0] {
+            *v += 0.3;
+        }
+        ae::remove_dc(&mut dc, ae::Range::default());
+        let mean: f64 = dc.audio.channels[0].iter().map(|&v| v as f64).sum::<f64>() / dc.audio.frames() as f64;
+        assert!(mean.abs() < 1.0e-5);
+        let r = ae::rms(&dc.audio, ae::Range::new(0, dc.audio.frames()));
+        assert!(r > 0.34 && r < 0.36);
+    }
+
+    #[test]
+    fn reverse_channels() {
+        let mut d = ramp_doc(10, 1000.0);
+        ae::add_marker(&mut d, 2, "a");
+        ae::add_region(&mut d, ae::Range::new(1, 3), "r");
+        ae::reverse(&mut d, ae::Range::new(0, 10));
+        assert_eq!(d.audio.channels[0][0], 9.0);
+        assert_eq!(d.audio.channels[1][9], 0.0);
+        assert_eq!(d.markers.len(), 2);
+        assert_eq!(d.markers[0].start, 7);
+        assert_eq!(d.markers[0].end, 9);
+        assert_eq!(d.markers[1].start, 8);
+        assert_eq!(d.markers[1].name, "a");
+
+        let mut s = ramp_doc(4, 1000.0);
+        ae::swap_channels(&mut s);
+        assert_eq!(s.audio.channels[0][3], -3.0);
+        assert_eq!(s.audio.channels[1][3], 3.0);
+        let mut m = ramp_doc(4, 1000.0);
+        ae::to_mono(&mut m, ae::MonoSource::Merged);
+        assert_eq!(m.audio.num_channels(), 1);
+        assert_eq!(m.audio.channels[0][3], 0.0);
+        let mut r = ramp_doc(4, 1000.0);
+        ae::to_mono(&mut r, ae::MonoSource::Right);
+        assert_eq!(r.audio.channels[0][2], -2.0);
+        ae::to_stereo(&mut r);
+        assert_eq!(r.audio.num_channels(), 2);
+        assert_eq!(r.audio.channels[1][2], -2.0);
+    }
+
+    #[test]
+    fn resample_speed_stretch_pitch() {
+        let mut d = sine_doc(440.0, 0.5, 44100.0, 0.5, 2);
+        ae::resample(&mut d, 22050.0);
+        assert_eq!(d.audio.sample_rate, 22050.0);
+        assert_eq!(d.audio.frames(), 11025);
+        assert!((zero_cross_freq(&d.audio, 1000, 10000) - 440.0).abs() < 3.0);
+        assert!((ae::peak(&d.audio, ae::Range::new(1000, 10000)) - 0.5).abs() < 0.01);
+
+        let mut hi = sine_doc(15000.0, 0.2, 44100.0, 0.5, 2);
+        ae::resample(&mut hi, 22050.0);
+        assert!(ae::rms(&hi.audio, ae::Range::new(500, hi.audio.frames() - 500)) < 0.01);
+
+        let dc = vec![0.7f32; 100];
+        let up = ae::resample_channel(&dc, 333);
+        assert!(up.iter().all(|&v| (v - 0.7).abs() < 1.0e-4));
+        assert_eq!(up.len(), 333);
+
+        let mut s = sine_doc(440.0, 0.5, 44100.0, 0.5, 2);
+        ae::change_speed(&mut s, ae::Range::default(), 0.5);
+        assert_eq!(s.audio.frames(), 11025);
+        assert!((zero_cross_freq(&s.audio, 500, 10500) - 880.0).abs() < 6.0);
+
+        let mut t = sine_doc(440.0, 0.5, 44100.0, 0.5, 2);
+        ae::add_marker(&mut t, 11025, "mid");
+        ae::add_marker(&mut t, 22000, "end");
+        ae::time_stretch(&mut t, ae::Range::new(0, 11025), 2.0);
+        assert_eq!(t.audio.frames(), 22050 + 11025);
+        assert!((zero_cross_freq(&t.audio, 2000, 20000) - 440.0).abs() < 6.0, "stretch pitch {}", zero_cross_freq(&t.audio, 2000, 20000));
+        assert_eq!(t.markers.len(), 2);
+        assert_eq!(t.markers[0].start, 22050);
+        assert_eq!(t.markers[1].start, 22000 + 11025);
+
+        let mut p = sine_doc(440.0, 0.5, 44100.0, 0.5, 2);
+        ae::pitch_shift(&mut p, ae::Range::default(), 12.0);
+        assert_eq!(p.audio.frames(), 22050);
+        assert!((zero_cross_freq(&p.audio, 3000, 19000) - 880.0).abs() < 12.0, "shift pitch {}", zero_cross_freq(&p.audio, 3000, 19000));
+    }
+
+    #[test]
+    fn markers_follow_edits() {
+        let mut d = ramp_doc(100, 1000.0);
+        ae::add_marker(&mut d, 10, "a");
+        ae::add_marker(&mut d, 50, "b");
+        ae::add_region(&mut d, ae::Range::new(60, 80), "r");
+        ae::set_loop(&mut d, ae::Range::new(40, 90));
+        assert_eq!(d.markers.len(), 3);
+        assert!(d.markers[2].is_region());
+
+        let mut e = d.clone();
+        ae::erase(&mut e, ae::Range::new(45, 70));
+        assert_eq!(e.markers.len(), 2);
+        assert_eq!(e.markers[1].start, 45);
+        assert_eq!(e.markers[1].end, 55);
+        assert_eq!(e.loop_start, 40);
+        assert_eq!(e.loop_end, 65);
+
+        let mut i = d.clone();
+        ae::insert_silence(&mut i, 20, 5);
+        assert_eq!(i.markers[0].start, 10);
+        assert_eq!(i.markers[1].start, 55);
+        assert_eq!(i.markers[2].start, 65);
+        assert_eq!(i.loop_end, 95);
+
+        let mut t = d.clone();
+        ae::trim(&mut t, ae::Range::new(50, 100));
+        assert_eq!(t.markers.len(), 2);
+        assert_eq!(t.markers[0].start, 0);
+        assert_eq!(t.markers[1].start, 10);
+        assert_eq!(t.loop_start, 0);
+        assert_eq!(t.loop_end, 40);
+
+        let mut l = d.clone();
+        ae::erase(&mut l, ae::Range::new(30, 95));
+        assert!(!l.has_loop());
+
+        let mut r = d.clone();
+        assert_eq!(ae::remove_markers(&mut r, ae::Range::new(0, 61)), 3);
+        let mut r2 = d.clone();
+        assert_eq!(ae::remove_markers(&mut r2, ae::Range::new(50, 50)), 1);
+        assert_eq!(r2.markers.len(), 2);
+
+        let mut s = ramp_doc(100, 1000.0);
+        ae::add_marker(&mut s, 50, "");
+        ae::set_loop(&mut s, ae::Range::new(10, 20));
+        ae::resample(&mut s, 2000.0);
+        assert_eq!(s.markers[0].start, 100);
+        assert_eq!(s.loop_start, 20);
+        assert_eq!(s.loop_end, 40);
+        ae::set_loop(&mut s, ae::Range::default());
+        assert!(!s.has_loop());
+    }
+
+    #[test]
+    fn zero_crossing_and_onsets() {
+        let d = sine_doc(100.0, 0.1, 1000.0, 0.5, 1);
+        let z = ae::nearest_zero_crossing(&d.audio, 12, 10);
+        assert!(z == 10 || z == 11, "z {z}");
+        assert_eq!(ae::nearest_zero_crossing(&d.audio, 12, 0), 12);
+
+        let mut c = ae::Document::new();
+        c.audio = ae::silence(1, 44100.0, 44100);
+        let mut seed = 1u32;
+        for v in &mut c.audio.channels[0] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((seed >> 8) as f32 / 16777216.0 - 0.5) * 0.001;
+        }
+        for at in [4410i64, 15000, 30000] {
+            for i in 0..2000 {
+                c.audio.channels[0][(at + i) as usize] +=
+                    0.8 * (-(i as f32) / 300.0).exp() * (0.3 * i as f32).sin();
+            }
+        }
+        let onsets = ae::detect_onsets(&c.audio, 0.5);
+        assert_eq!(onsets.len(), 3, "onsets {onsets:?}");
+        assert!((onsets[0] - 4410).abs() < 300);
+        assert!((onsets[1] - 15000).abs() < 300);
+        assert!((onsets[2] - 30000).abs() < 300);
+    }
+
+    #[test]
+    fn history_undo_redo() {
+        let mut h = ae::History::new(1usize << 30);
+        let mut d = ramp_doc(100, 1000.0);
+        h.reset(&d, "Open");
+        assert!(!h.can_undo() && !h.can_redo() && h.size() == 1);
+
+        ae::erase(&mut d, ae::Range::new(0, 10));
+        h.commit(&d, "Delete");
+        ae::reverse(&mut d, ae::Range::default());
+        h.commit(&d, "Reverse");
+        assert_eq!(h.size(), 3);
+        assert_eq!(h.get_position(), 2);
+        assert_eq!(h.label(1), "Delete");
+
+        assert_eq!(h.undo().audio.frames(), 90);
+        assert_eq!(h.current().audio.channels[0][0], 10.0);
+        assert_eq!(h.undo().audio.frames(), 100);
+        assert!(!h.can_undo() && h.can_redo());
+        assert_eq!(h.redo().audio.frames(), 90);
+        assert_eq!(h.jump_to(2).audio.channels[0][0], 99.0);
+
+        h.jump_to(0);
+        let mut e = h.current().clone();
+        ae::clear(&mut e, ae::Range::default());
+        h.commit(&e, "Clear");
+        assert_eq!(h.size(), 2);
+        assert!(!h.can_redo());
+        assert_eq!(h.label(1), "Clear");
+
+        let mut small = ae::History::new(1000);
+        let s = ramp_doc(100, 1000.0); // 800 bytes per state
+        small.reset(&s, "Open");
+        small.commit(&s, "a");
+        small.commit(&s, "b");
+        assert_eq!(small.size(), 2);
+        assert_eq!(small.label(0), "a");
+        assert!(small.can_undo());
+    }
+
+    #[test]
+    fn spectrogram_of_a_tone() {
+        let d = sine_doc(1000.0, 0.5, 44100.0, 1.0, 2);
+        let s = ae::spectrogram(&d.audio, ae::Range::new(0, d.audio.frames()), 8, 2048);
+        assert_eq!(s.columns, 8);
+        assert_eq!(s.bins, 1024);
+        let mut best = 0;
+        for b in 1..s.bins {
+            if s.at(4, b) > s.at(4, best) {
+                best = b;
+            }
+        }
+        let hz = best as f64 * 44100.0 / 2048.0;
+        assert!((hz - 1000.0).abs() < 25.0, "peak {hz}");
+        assert!(s.at(4, best) > -3.0 && s.at(4, best) < 0.5, "level {}", s.at(4, best));
+        assert!(s.at(4, 600) < -60.0);
+        assert_eq!(ae::spectrogram(&d.audio, ae::Range::new(0, 100), 4, 1000).columns, 0);
+    }
+
+    #[test]
+    fn wav_roundtrip_with_markers() {
+        let mut d = sine_doc(440.0, 0.05, 48000.0, 0.5, 2);
+        ae::add_marker(&mut d, 100, "kick");
+        ae::add_region(&mut d, ae::Range::new(500, 900), "snare");
+        ae::add_marker(&mut d, 1200, "");
+        ae::set_loop(&mut d, ae::Range::new(200, 2000));
+
+        for format in [ae::WavFormat::Int16, ae::WavFormat::Int24, ae::WavFormat::Float32] {
+            let bytes = ae::encode_wav(&d, format);
+            let mut back = ae::Document::new();
+            assert!(ae::decode_wav(&bytes, &mut back));
+            assert_eq!(back.audio.sample_rate, 48000.0);
+            assert_eq!(back.audio.num_channels(), 2);
+            assert_eq!(back.audio.frames(), d.audio.frames());
+            let tolerance = match format {
+                ae::WavFormat::Int16 => 1.0e-4,
+                ae::WavFormat::Int24 => 1.0e-6,
+                ae::WavFormat::Float32 => 0.0,
+            };
+            let mut err = 0.0f32;
+            for i in 0..d.audio.frames() as usize {
+                err = err.max((back.audio.channels[1][i] - d.audio.channels[1][i]).abs());
+            }
+            assert!(err <= tolerance, "err {err} for {format:?}");
+            assert_eq!(back.markers.len(), 3);
+            assert_eq!(back.markers[0].start, 100);
+            assert_eq!(back.markers[0].name, "kick");
+            assert!(!back.markers[0].is_region());
+            assert_eq!(back.markers[1].start, 500);
+            assert_eq!(back.markers[1].end, 900);
+            assert_eq!(back.markers[1].name, "snare");
+            assert_eq!(back.markers[2].start, 1200);
+            assert!(back.markers[2].name.is_empty());
+            assert_eq!(back.loop_start, 200);
+            assert_eq!(back.loop_end, 2000);
+            let riff = bytes[4] as usize | (bytes[5] as usize) << 8 | (bytes[6] as usize) << 16 | (bytes[7] as usize) << 24;
+            assert_eq!(riff, bytes.len() - 8);
+        }
+
+        let bytes = ae::encode_wav(&d, ae::WavFormat::Int16);
+        let mut only = ae::Document::new();
+        only.audio = ae::silence(2, 48000.0, d.audio.frames());
+        assert!(ae::decode_wav_markers(&bytes, &mut only));
+        assert_eq!(only.markers.len(), 3);
+        assert_eq!(only.loop_end, 2000);
+
+        let mut mono = ae::Document::new();
+        mono.audio = ae::silence(1, 22050.0, 10);
+        let m = ae::encode_wav(&mono, ae::WavFormat::Int24);
+        let mut mb = ae::Document::new();
+        assert!(ae::decode_wav(&m, &mut mb));
+        assert_eq!(mb.audio.num_channels(), 1);
+        assert!(mb.markers.is_empty());
+        assert!(!mb.has_loop());
+        let junk = [b'R', b'I', b'F', b'X'];
+        assert!(!ae::decode_wav(&junk, &mut mb));
+    }
+
+    #[test]
+    fn wav_extras_markers_and_acid() {
+        let mut d = sine_doc(440.0, 0.05, 44100.0, 0.5, 2);
+        ae::add_region(&mut d, ae::Range::new(1500, 1900), "b");
+        ae::add_marker(&mut d, 300, "a");
+        ae::add_marker(&mut d, 2000, "");
+        let mut bytes = ae::encode_wav(&d, ae::WavFormat::Int16);
+        let acid: [u8; 32] = [
+            b'a', b'c', b'i', b'd', 24, 0, 0, 0, 2, 0, 0, 0, 60, 0, 0, 0x80, 0, 0, 0, 0, 8, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0xf0, 0x42,
+        ];
+        bytes.extend_from_slice(&acid);
+        let riff = (bytes.len() - 8) as u32;
+        for k in 0..4 {
+            bytes[4 + k] = (riff >> (8 * k)) as u8;
+        }
+        let x = ae::decode_wav_extras(&bytes, bytes.len(), d.audio.frames());
+        assert_eq!(x.marker_starts, vec![300, 1500, 2000]);
+        assert_eq!(x.acid_beats, 8.0);
+        let clamped = ae::decode_wav_extras(&bytes, bytes.len(), 1000);
+        assert_eq!(clamped.marker_starts, vec![300, 999, 999]);
+        let mut plain = sine_doc(440.0, 0.01, 44100.0, 0.5, 2);
+        let p = ae::encode_wav(&plain, ae::WavFormat::Int24);
+        let none = ae::decode_wav_extras(&p, p.len(), plain.audio.frames());
+        assert!(none.marker_starts.is_empty());
+        assert_eq!(none.acid_beats, 0.0);
+        let junk = [b'R', b'I', b'F', b'X'];
+        assert!(ae::decode_wav_extras(&junk, junk.len(), 10).marker_starts.is_empty());
+        let _ = &mut plain;
+    }
+
+    #[test]
+    fn envelopes_and_sample_props() {
+        let e = ae::Envelope::flat(0.5);
+        assert_eq!(e.at(0.0), 0.5);
+        assert_eq!(e.at(0.75), 0.5);
+        let mut e = ae::Envelope::default();
+        assert_eq!(e.at(0.3), 0.0);
+        e.insert(0.5, 1.0, 0.0);
+        e.insert(0.0, 0.0, 0.0);
+        e.insert(1.0, 0.0, 0.0);
+        assert!((e.at(0.5) - 1.0).abs() < 1e-9);
+        assert!((e.at(0.25) - 0.5).abs() < 1e-9);
+    }
+}
+
+// ---------------------------------------------------------------- AudioEditTools (tests/AudioEditToolsTests.inc)
+
+mod audio_edit_tools_tests {
+    use crate::audio_edit as ae;
+    use crate::audio_edit_tools as at;
+    use crate::audio_edit::EnvPoint;
+
+    fn rms_of(v: &[f32], a: i64, b: i64) -> f64 {
+        let mut e = 0.0;
+        for i in a..b {
+            e += v[i as usize] as f64 * v[i as usize] as f64;
+        }
+        if b > a { (e / (b - a) as f64).sqrt() } else { 0.0 }
+    }
+
+    /// The level of a sine at `hz` in x (a single-bin DFT over [a, b)).
+    fn tone_level(x: &[f32], a: i64, b: i64, hz: f64, sr: f64) -> f64 {
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for i in a..b {
+            let ph = 2.0 * std::f64::consts::PI * hz * i as f64 / sr;
+            re += x[i as usize] as f64 * ph.cos();
+            im += x[i as usize] as f64 * ph.sin();
+        }
+        2.0 * re.hypot(im) / (b - a) as f64
+    }
+
+    fn sine_doc(freq: f64, seconds: f64, rate: f64, amplitude: f32) -> ae::Document {
+        let mut d = ae::Document::new();
+        d.audio.sample_rate = rate;
+        let n = (seconds * rate).round() as usize;
+        d.audio.channels = (0..2)
+            .map(|_| {
+                (0..n)
+                    .map(|i| amplitude * (2.0 * std::f64::consts::PI * freq * i as f64 / rate).sin() as f32)
+                    .collect()
+            })
+            .collect();
+        d
+    }
+
+    fn ramp_doc(frames: i64) -> ae::Document {
+        let mut d = ae::Document::new();
+        d.audio.sample_rate = 1000.0;
+        d.audio.channels = vec![
+            (0..frames).map(|i| i as f32).collect(),
+            (0..frames).map(|i| -(i as f32)).collect(),
+        ];
+        d
+    }
+
+    fn noise_doc(seconds: f64, level: f32, rate: f64, seed: u32) -> ae::Document {
+        let mut d = ae::Document::new();
+        d.audio = ae::silence(2, rate, (seconds * rate) as i64);
+        at::generate_noise(&mut d, ae::Range::default(), level, seed, 0);
+        d
+    }
+
+    #[test]
+    fn envelope_eval_and_point_tools() {
+        let mut e = ae::Envelope {
+            points: vec![
+                EnvPoint { x: 0.0, y: 0.0, tension: 0.0 },
+                EnvPoint { x: 0.5, y: 1.0, tension: 0.0 },
+                EnvPoint { x: 1.0, y: 0.0, tension: 0.0 },
+            ],
+        };
+        assert!((e.at(0.25) - 0.5).abs() < 1e-9);
+        assert!((e.at(0.75) - 0.5).abs() < 1e-9);
+        e.points[1].tension = 0.5; // slow start on the rising segment
+        assert!(e.at(0.25) < 0.5);
+
+        let mut f = ae::Envelope::flat(0.5);
+        at::scale_levels(&mut f, 0.0, 2.0, 0.0, 0.0);
+        assert!((f.points[0].y - 1.0).abs() < 1e-9);
+        at::scale_levels(&mut f, 0.0, 1.0, -0.25, 0.0);
+        assert!((f.points[0].y - 0.75).abs() < 1e-9);
+        at::flip_levels(&mut f);
+        assert!((f.points[0].y - 0.25).abs() < 1e-9);
+
+        let mut g = ae::Envelope {
+            points: vec![
+                EnvPoint { x: 0.0, y: 0.2, tension: 0.0 },
+                EnvPoint { x: 0.5, y: 0.4, tension: 0.0 },
+                EnvPoint { x: 1.0, y: 0.6, tension: 0.0 },
+            ],
+        };
+        at::normalize_levels(&mut g);
+        assert!(g.points[0].y.abs() < 1e-9);
+        assert!((g.points[2].y - 1.0).abs() < 1e-9);
+
+        let mut h = ae::Envelope {
+            points: vec![
+                EnvPoint { x: 0.0, y: 0.0, tension: 0.0 },
+                EnvPoint { x: 0.25, y: 0.25, tension: 0.0 },
+                EnvPoint { x: 0.5, y: 0.5, tension: 0.0 },
+                EnvPoint { x: 0.75, y: 0.0, tension: 0.0 },
+                EnvPoint { x: 1.0, y: 0.0, tension: 0.0 },
+            ],
+        };
+        at::decimate_points(&mut h, 0.5);
+        assert_eq!(h.points.len(), 4);
+        assert!((h.points[1].x - 0.5).abs() < 1e-9);
+        at::decimate_points(&mut h, 0.0);
+        assert_eq!(h.points.len(), 4);
+    }
+
+    #[test]
+    fn smooth_filter_sequence() {
+        let step = ae::Envelope {
+            points: vec![
+                EnvPoint { x: 0.0, y: 0.0, tension: 0.0 },
+                EnvPoint { x: 0.5, y: 0.0, tension: 0.0 },
+                EnvPoint { x: 0.5, y: 1.0, tension: 0.0 },
+                EnvPoint { x: 1.0, y: 1.0, tension: 0.0 },
+            ],
+        };
+        let mut s = step.clone();
+        at::smooth_up(&mut s, 0.5, 0.5, 0.5, 0.5, 0.0, 0.2);
+        assert!(s.at(0.52) < 0.5);
+        assert!(s.at(0.99) > 0.9);
+        assert!(s.at(0.4) < 0.01);
+
+        let mut f = step.clone();
+        at::filter_envelope(&mut f, &ae::Envelope::default(), 0.3, 0.0, 0.1);
+        assert!(f.at(0.45) > 0.02 && f.at(0.55) < 0.98);
+        assert!(f.at(0.05) < 0.01 && f.at(0.95) > 0.99);
+
+        let mut q = at::SequenceSettings::new();
+        q.levels = vec![1.0, 0.5];
+        q.breaks = vec![false, true];
+        q.steps_per_unit = 2;
+        let seq = at::create_sequence(&q, 2.0); // 4 steps of 1/4
+        assert!(seq.at(0.125 * 0.3) > 0.5);
+        assert!(seq.at(0.25 + 0.05) < 1e-6);
+        assert!(seq.at(0.5 + 0.05) > 0.5);
+    }
+
+    #[test]
+    fn amp_mixdown_and_levels() {
+        let mut d = sine_doc(440.0, 0.2, 44100.0, 0.5);
+        let n = d.audio.frames();
+        let a = at::AmpSettings { pan: 1.0, ..Default::default() };
+        at::amp_tool(&mut d, ae::Range::default(), &a);
+        assert!(rms_of(&d.audio.channels[0], 0, n) < 1e-6);
+        assert!((rms_of(&d.audio.channels[1], 0, n) - 0.5 / 2.0f64.sqrt()).abs() < 1e-3);
+
+        let mut e = sine_doc(440.0, 0.2, 44100.0, 0.5);
+        let b = at::AmpSettings { pan: 0.5, circular_law: true, ..Default::default() };
+        at::amp_tool(&mut e, ae::Range::default(), &b);
+        let l = rms_of(&e.audio.channels[0], 0, n);
+        let r = rms_of(&e.audio.channels[1], 0, n);
+        assert!(r > l && r <= 0.5 / 2.0f64.sqrt() + 1e-6);
+
+        let mut m = ramp_doc(100);
+        let c = at::AmpSettings { stereo_separation: -1.0, ..Default::default() };
+        at::amp_tool(&mut m, ae::Range::default(), &c);
+        assert!(m.audio.channels[0][50].abs() < 1e-6);
+        assert!(m.audio.channels[1][50].abs() < 1e-6);
+
+        let mut v = sine_doc(100.0, 0.5, 44100.0, 0.5);
+        let vol = ae::Envelope {
+            points: vec![
+                EnvPoint { x: 0.0, y: 0.5, tension: 0.0 },
+                EnvPoint { x: 0.5, y: 0.5, tension: 0.0 },
+                EnvPoint { x: 1.0, y: 0.0, tension: 0.0 },
+            ],
+        };
+        at::mixdown_envelopes(&mut v, &vol, &ae::Envelope::default(), &ae::Envelope::default());
+        let vn = v.audio.frames();
+        assert!((rms_of(&v.audio.channels[0], 0, vn / 4) - 0.5 / 2.0f64.sqrt()).abs() < 0.01);
+        assert!(rms_of(&v.audio.channels[0], vn - vn / 50, vn) < 0.01);
+
+        let mut ln = noise_doc(0.5, 0.0, 44100.0, 3);
+        for i in (50..ln.audio.channels[0].len()).step_by(100) {
+            ln.audio.channels[0][i] = 0.9;
+        }
+        let mut plain = ln.clone();
+        ae::normalize(&mut plain, ae::Range::default(), 0.0);
+        assert!(at::lossy_normalize(&mut ln, ae::Range::default(), 30.0) > 1.5);
+        assert!(rms_of(&ln.audio.channels[0], 0, ln.audio.frames())
+            > 1.5 * rms_of(&plain.audio.channels[0], 0, plain.audio.frames()));
+        assert!(ae::peak(&ln.audio, ae::Range::new(0, ln.audio.frames())) <= 1.0);
+
+        let mut mono = sine_doc(440.0, 0.05, 44100.0, 0.5);
+        assert!(at::mono_if_mono(&mut mono, 1.0e-6) && mono.audio.num_channels() == 1);
+        let mut st = ramp_doc(10);
+        assert!(!at::mono_if_mono(&mut st, 1.0e-6));
+    }
+
+    #[test]
+    fn noise_gating_and_regions() {
+        let sr = 44100.0;
+        let mut d = sine_doc(300.0, 0.7, sr, 0.5);
+        let hiss = noise_doc(0.7, 0.001, sr, 3);
+        for c in 0..2 {
+            for i in (0.2 * sr) as i64..(0.5 * sr) as i64 {
+                d.audio.channels[c][i as usize] = hiss.audio.channels[c][i as usize];
+            }
+        }
+        let thr = at::acquire_noise_threshold(&d.audio, ae::Range::new((0.25 * sr) as i64, (0.45 * sr) as i64));
+        assert!(thr > 0.0005 && thr < 0.0015, "threshold {thr}");
+        let parts = at::quiet_parts(&d.audio, ae::Range::default(), thr * 1.1, 0.05);
+        assert_eq!(parts.len(), 1);
+
+        let mut g = d.clone();
+        assert_eq!(at::gate_noise(&mut g, ae::Range::default(), thr * 1.1), 1);
+        assert_eq!(rms_of(&g.audio.channels[0], (0.3 * sr) as i64, (0.4 * sr) as i64), 0.0);
+
+        let mut t = d.clone();
+        let n = at::trim_noise_and_slice(&mut t, ae::Range::default(), thr * 1.1);
+        assert_eq!(n, 2);
+        assert!((t.audio.seconds() - 0.41).abs() < 0.03);
+
+        let mut r = sine_doc(300.0, 1.0, sr, 0.1);
+        ae::add_region(&mut r, ae::Range::new(0, 10000), "a");
+        ae::add_region(&mut r, ae::Range::new(20000, 30000), "b");
+        assert_eq!(at::normalize_regions(&mut r), 2);
+        assert!((ae::peak(&r.audio, ae::Range::new(0, 10000)) - 1.0).abs() < 1e-3);
+        assert!(ae::peak(&r.audio, ae::Range::new(12000, 18000)) < 0.11);
+        assert_eq!(at::perfect_regions(&mut r), 2);
+        assert!(r.audio.channels[0][r.markers[0].start as usize].abs() < 0.05);
+    }
+
+    #[test]
+    fn eq_and_unharmonics() {
+        let sr = 44100.0;
+        let mut d = sine_doc(200.0, 1.0, sr, 0.25);
+        let hi = sine_doc(8000.0, 1.0, sr, 0.25);
+        for c in 0..2 {
+            for i in 0..d.audio.channels[0].len() {
+                d.audio.channels[c][i] += hi.audio.channels[c][i];
+            }
+        }
+        let mut eq = at::EqSettings::new();
+        eq.freq_scale = 1.0;
+        let split = at::curve_position(1000.0, 1.0, sr);
+        eq.gain.points = vec![
+            EnvPoint { x: 0.0, y: 0.5, tension: 0.0 },
+            EnvPoint { x: split, y: 0.5, tension: 0.0 },
+            EnvPoint { x: split + 0.01, y: 0.0, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 0.0, tension: 0.0 },
+        ];
+        at::equalize(&mut d, ae::Range::default(), &eq, None);
+        let n = d.audio.frames();
+        let (a, b) = (n / 4, 3 * n / 4);
+        assert!((tone_level(&d.audio.channels[0], a, b, 200.0, sr) - 0.25).abs() < 0.01);
+        assert!(tone_level(&d.audio.channels[0], a, b, 8000.0, sr) < 0.0025);
+
+        let mut t = sine_doc(1234.0, 0.5, sr, 0.3);
+        let before = t.audio.channels[0].clone();
+        let mut flat = at::EqSettings::new();
+        flat.gain = ae::Envelope::flat(0.5);
+        at::equalize(&mut t, ae::Range::default(), &flat, None);
+        let mut err = 0.0f64;
+        for i in 0..before.len() {
+            err = err.max((before[i] - t.audio.channels[0][i]).abs() as f64);
+        }
+        assert!(err < 1e-4, "flat eq err {err}");
+
+        assert!((at::curve_frequency(at::curve_position(440.0, 0.6, sr), 0.6, sr) - 440.0).abs() < 0.5);
+        let u = at::unharmonics_curve(100.0, 1, 1.0, sr);
+        assert!(u.at(at::curve_position(300.0, 1.0, sr)) > 0.45);
+        assert!(u.at(at::curve_position(350.0, 1.0, sr)) < 0.05);
+    }
+
+    #[test]
+    fn reverb_blur() {
+        let sr = 44100.0;
+        let mut d = ae::Document::new();
+        d.audio = ae::silence(2, sr, sr as i64);
+        d.audio.channels[0][1000] = 1.0;
+        d.audio.channels[1][1000] = 1.0;
+        let mut rv = at::ReverbSettings::default();
+        rv.length = 0.5;
+        rv.dry = 1.0;
+        rv.wet = 0.5;
+        rv.add_tail = true;
+        let before = d.audio.frames();
+        at::convolution_reverb(&mut d, ae::Range::new(0, before), &rv, None);
+        assert_eq!(d.audio.frames(), before + (0.5 * sr) as i64);
+        assert!((d.audio.channels[0][1000] - 1.0).abs() < 0.1);
+        assert!(rms_of(&d.audio.channels[0], 2000, 10000) > 1e-4);
+        assert!(rms_of(&d.audio.channels[0], 1000 + (0.6 * sr) as i64, before) < 1e-6);
+
+        let mut b = ae::Document::new();
+        b.audio = ae::silence(1, sr, sr as i64);
+        for i in 0..2000 {
+            b.audio.channels[0][10000 + i] = (i as f32 * 0.1).sin() * 0.5;
+        }
+        let mut bs = at::BlurSettings::default();
+        bs.amount = 0.1;
+        at::blur(&mut b, ae::Range::default(), &bs, None);
+        assert!(rms_of(&b.audio.channels[0], 14000, 18000) > 1e-3);
+    }
+
+    #[test]
+    fn denoise_declip_declick() {
+        let sr = 44100.0;
+        let noise = noise_doc(2.0, 0.02, sr, 9);
+        let tone = sine_doc(440.0, 2.0, sr, 0.3);
+        let mut d = tone.clone();
+        for c in 0..2 {
+            for i in 0..d.audio.channels[0].len() {
+                d.audio.channels[c][i] += noise.audio.channels[c][i];
+            }
+        }
+        // the first 0.5 s: noise only (the profile)
+        for ch in &mut d.audio.channels {
+            for i in 0..(0.5 * sr) as i64 {
+                ch[i as usize] = noise.audio.channels[0][i as usize];
+            }
+        }
+        let profile = at::acquire_noise_profile(&d.audio, ae::Range::new(0, (0.5 * sr) as i64), 4096);
+        assert!(profile.valid());
+        let mut s = at::DenoiseSettings::default();
+        s.amount = 1.0;
+        at::denoise(&mut d, ae::Range::default(), &profile, &s, None);
+        let (a, b) = (sr as i64, (1.8 * sr) as i64);
+        assert!((tone_level(&d.audio.channels[0], a, b, 440.0, sr) - 0.3).abs() < 0.03);
+        assert!(rms_of(&d.audio.channels[0], 2000, (0.45 * sr) as i64) < 0.02 * 0.2);
+        let mut resid = 0.0f64;
+        for i in a..b {
+            let e = d.audio.channels[0][i as usize] - tone.audio.channels[0][i as usize];
+            resid += e as f64 * e as f64;
+        }
+        assert!((resid / (b - a) as f64).sqrt() < 0.02 * 0.5);
+
+        // declipper: a clipped sine gets its peaks back
+        let mut c = sine_doc(100.0, 0.1, sr, 1.0);
+        for ch in &mut c.audio.channels {
+            for v in ch.iter_mut() {
+                *v = v.clamp(-0.7, 0.7);
+            }
+        }
+        assert!(at::declip(&mut c.audio, ae::Range::default(), 0.99, false, false) > 0);
+        assert!(ae::peak(&c.audio, ae::Range::new(0, c.audio.frames())) > 0.85);
+
+        let mut loud = sine_doc(100.0, 0.1, sr, 1.5);
+        for ch in &mut loud.audio.channels {
+            for v in ch.iter_mut() {
+                *v = v.clamp(-0.95, 0.95);
+            }
+        }
+        let mut vocal = loud.clone();
+        assert!(at::declip(&mut loud.audio, ae::Range::default(), 0.99, false, true) > 0);
+        let lp = ae::peak(&loud.audio, ae::Range::new(0, loud.audio.frames()));
+        assert!(lp <= 1.0 && lp > 0.96, "loud peak {lp}");
+        assert!(at::declip(&mut vocal.audio, ae::Range::default(), 0.99, true, false) > 0);
+        assert!(ae::peak(&vocal.audio, ae::Range::new(0, vocal.audio.frames())) <= 0.95 * 0.99 * 1.42);
+
+        // declicker: a single spike in a sine is removed
+        let mut k = sine_doc(200.0, 0.2, sr, 0.3);
+        k.audio.channels[0][4000] += 0.6;
+        assert!(at::declick(&mut k.audio, ae::Range::default(), 0.5) >= 1);
+        let expected = 0.3 * (2.0 * std::f64::consts::PI * 200.0 * 4000.0 / sr).sin() as f32;
+        assert!((k.audio.channels[0][4000] - expected).abs() < 0.05);
+    }
+
+    #[test]
+    fn vocal_denoise_and_match_spectrum() {
+        let sr = 44100.0;
+        let noise = noise_doc(2.0, 0.03, sr, 5);
+        let mut tone = sine_doc(300.0, 2.0, sr, 0.3);
+        // syllables: 150 ms on, 100 ms off
+        for ch in &mut tone.audio.channels {
+            for i in 0..ch.len() {
+                let t = (i as f64 / sr) % 0.25;
+                ch[i] *= if t < 0.15 { (std::f64::consts::PI * t / 0.15).sin() as f32 } else { 0.0 };
+            }
+        }
+        let mut d = tone.clone();
+        for c in 0..2 {
+            for i in 0..d.audio.channels[0].len() {
+                d.audio.channels[c][i] += noise.audio.channels[c][i];
+            }
+        }
+        let mut v = d.clone();
+        at::vocal_denoise(&mut v, ae::Range::default(), 1.0, None);
+        let (a, b) = ((0.8 * sr) as i64, (1.8 * sr) as i64);
+        let mut before = 0.0;
+        let mut after = 0.0;
+        for i in a..b {
+            let e0 = d.audio.channels[0][i as usize] - tone.audio.channels[0][i as usize];
+            let e1 = v.audio.channels[0][i as usize] - tone.audio.channels[0][i as usize];
+            before += e0 * e0;
+            after += e1 * e1;
+        }
+        assert!(after < before * 0.35, "after {after} before {before}");
+        let mut n = d.clone();
+        at::vocal_denoise(&mut n, ae::Range::default(), -1.0, None);
+        assert!(tone_level(&n.audio.channels[0], a, b, 300.0, sr) < 0.5 * tone_level(&d.audio.channels[0], a, b, 300.0, sr));
+
+        // match spectrum: white noise matched to a low-passed noise gets darker
+        let mut reference = noise_doc(1.0, 0.2, sr, 11);
+        let mut lp = at::EqSettings::new();
+        let split = at::curve_position(1000.0, 1.0, sr);
+        lp.gain.points = vec![
+            EnvPoint { x: 0.0, y: 0.5, tension: 0.0 },
+            EnvPoint { x: split, y: 0.5, tension: 0.0 },
+            EnvPoint { x: split + 0.05, y: 0.1, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 0.1, tension: 0.0 },
+        ];
+        at::equalize(&mut reference, ae::Range::default(), &lp, None);
+        let mut w = noise_doc(1.0, 0.2, sr, 13);
+        at::match_spectrum(&mut w, ae::Range::default(), &reference.audio, 1.0, 1.0 / 3.0, None);
+        let hp_ratio = |x: &[f32]| {
+            let mut e = 0.0;
+            let mut h = 0.0;
+            for i in 1..x.len() {
+                e += x[i] as f64 * x[i] as f64;
+                h += (x[i] - x[i - 1]) as f64 * (x[i] - x[i - 1]) as f64;
+            }
+            h / e.max(1e-12)
+        };
+        let white = noise_doc(1.0, 0.2, sr, 13);
+        assert!(hp_ratio(&w.audio.channels[0]) < 0.5 * hp_ratio(&white.audio.channels[0]));
+    }
+
+    #[test]
+    fn claw_drumloop_loop_tuner() {
+        let sr = 44100.0;
+        // claw: 120 bpm, period 1 beat, trash 4/4: a quarter of every beat goes
+        let mut d = sine_doc(220.0, 2.0, sr, 0.3);
+        let mut c = at::ClawSettings::default();
+        c.snap_to_markers = false;
+        at::claw_machine(&mut d, ae::Range::default(), &c, 120.0, None);
+        assert!((d.audio.seconds() - 1.5).abs() < 0.01);
+        let mut full = sine_doc(220.0, 2.0, sr, 0.3);
+        c.compensation = 1.0;
+        c.resample = true;
+        at::claw_machine(&mut full, ae::Range::default(), &c, 120.0, None);
+        assert!((full.audio.seconds() - 2.0).abs() < 0.01);
+
+        // drumloop stretch: 4 hits at 0, .25, .5, .75 s -> ratio 2 -> hits at 0, .5, 1, 1.5 s
+        let mut loop_doc = ae::Document::new();
+        loop_doc.audio = ae::silence(1, sr, sr as i64);
+        for h in 0..4 {
+            for i in 0..2000 {
+                loop_doc.audio.channels[0][(h * sr as usize / 4 + i)] = (i as f32 * 0.3).sin() * (-(i as f32) / 400.0).exp();
+            }
+        }
+        for h in 1..4 {
+            ae::add_marker(&mut loop_doc, h * sr as i64 / 4, "");
+        }
+        let mut ds = at::DrumStretchSettings::default();
+        ds.ratio = 2.0;
+        at::drumloop_stretch(&mut loop_doc, ae::Range::default(), &ds, None);
+        assert!((loop_doc.audio.seconds() - 2.0).abs() < 0.001);
+        for h in 0..4 {
+            let at = h * sr as i64 / 2;
+            let expected = (5.0f32 * 0.3).sin() * (-5.0f32 / 400.0).exp();
+            assert!((loop_doc.audio.channels[0][(at + 5) as usize] - expected).abs() < 0.05, "hit {h}");
+        }
+        assert_eq!(loop_doc.markers.len(), 3);
+        assert!((loop_doc.markers[0].start - sr as i64 / 2).abs() <= 1);
+
+        // loop tuner: a loop over a sine whose end does not match its start gets a smooth seam
+        let mut t = sine_doc(100.0, 1.0, sr, 0.5);
+        ae::set_loop(&mut t, ae::Range::new(20000, 30123));
+        let mut lt = at::LoopTuneSettings::default();
+        lt.blur_order = 1;
+        at::tune_loop(&mut t, ae::Range::default(), &lt, None);
+        assert!(t.has_loop());
+        let x = &t.audio.channels[0];
+        let jump = (x[(t.loop_end - 1) as usize] - x[(t.loop_start - 1) as usize]).abs();
+        assert!(jump < 0.02, "jump {jump}");
+    }
+
+    #[test]
+    fn paste_mix_envelope_and_spectral() {
+        let sr = 44100.0;
+        // envelope: e = 1 at the start (all clipboard), 0 at the end (all original)
+        let mut d = sine_doc(440.0, 1.0, sr, 0.5);
+        let clip = sine_doc(2000.0, 1.0, sr, 0.5).audio;
+        let mut mix = ae::Envelope::default();
+        mix.points = vec![
+            EnvPoint { x: 0.0, y: 1.0, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 0.0, tension: 0.0 },
+        ];
+        let r = at::paste_mix_envelope(&mut d, 0, &clip, &mix);
+        assert_eq!(r.start, 0);
+        assert_eq!(r.end, clip.frames());
+        let n = d.audio.frames();
+        let x = &d.audio.channels[0];
+        assert!(tone_level(x, 0, 2205, 2000.0, sr) > 0.4 && tone_level(x, 0, 2205, 440.0, sr) < 0.06);
+        assert!(tone_level(x, n - 2205, n, 440.0, sr) > 0.4 && tone_level(x, n - 2205, n, 2000.0, sr) < 0.06);
+
+        let mut short_doc = sine_doc(440.0, 0.5, sr, 0.5);
+        let half = short_doc.audio.frames() / 2;
+        at::paste_mix_envelope(&mut short_doc, half, &clip, &ae::Envelope::flat(0.5));
+        assert_eq!(short_doc.audio.frames(), (0.25 * sr) as i64 + clip.frames());
+
+        // spectral: the clipboard above ~1 kHz, the original below
+        let mut s = sine_doc(300.0, 1.0, sr, 0.5);
+        for i in 0..s.audio.channels[0].len() {
+            for ch in &mut s.audio.channels {
+                ch[i] += 0.5 * (2.0 * std::f64::consts::PI * 3000.0 * i as f64 / sr).sin() as f32;
+            }
+        }
+        let mut c2 = ae::Document::new();
+        c2.audio = ae::silence(s.audio.num_channels() as i32, sr, s.audio.frames());
+        for i in 0..c2.audio.channels[0].len() {
+            for ch in &mut c2.audio.channels {
+                ch[i] = 0.5 * (2.0 * std::f64::consts::PI * 5000.0 * i as f64 / sr).sin() as f32;
+            }
+        }
+        let k = at::curve_position(1000.0, 1.0, sr);
+        let mut band = ae::Envelope::default();
+        band.points = vec![
+            EnvPoint { x: 0.0, y: 0.0, tension: 0.0 },
+            EnvPoint { x: k - 0.02, y: 0.0, tension: 0.0 },
+            EnvPoint { x: k + 0.02, y: 1.0, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 1.0, tension: 0.0 },
+        ];
+        at::paste_mix_spectral(&mut s, 0, &c2.audio, &band, 1.0, None);
+        let y = &s.audio.channels[0];
+        let (a, b) = ((0.25 * sr) as i64, (0.75 * sr) as i64);
+        assert!(tone_level(y, a, b, 300.0, sr) > 0.4);
+        assert!(tone_level(y, a, b, 3000.0, sr) < 0.05);
+        assert!(tone_level(y, a, b, 5000.0, sr) > 0.4);
+    }
+
+    #[test]
+    fn scratch_envelope() {
+        let mut d = ramp_doc(1000);
+        let original = d.audio.channels[0].clone();
+        let mut forwards = ae::Envelope::default();
+        forwards.points = vec![
+            EnvPoint { x: 0.0, y: 0.0, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 1.0, tension: 0.0 },
+        ];
+        at::scratch(&mut d, &forwards, None);
+        let mut err = 0.0f64;
+        for i in 0..original.len() {
+            err = err.max((d.audio.channels[0][i] - original[i]).abs() as f64);
+        }
+        assert!(err < 0.01);
+        let mut backwards = ae::Envelope::default();
+        backwards.points = vec![
+            EnvPoint { x: 0.0, y: 1.0, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 0.0, tension: 0.0 },
+        ];
+        at::scratch(&mut d, &backwards, None);
+        assert!((d.audio.channels[0][0] - *original.last().unwrap()).abs() < 0.01);
+        assert!((*d.audio.channels[0].last().unwrap() - original[0]).abs() < 0.01);
+        // twice as fast: the average of each pair (no aliasing), then held at the end
+        let mut f = ramp_doc(1000);
+        let mut fast = ae::Envelope::default();
+        fast.points = vec![
+            EnvPoint { x: 0.0, y: 0.0, tension: 0.0 },
+            EnvPoint { x: 0.5, y: 1.0, tension: 0.0 },
+            EnvPoint { x: 1.0, y: 1.0, tension: 0.0 },
+        ];
+        at::scratch(&mut f, &fast, None);
+        assert!((f.audio.channels[0][900] - *original.last().unwrap()).abs() < 0.01);
+    }
+
+    #[test]
+    fn stretch_tool_and_formants() {
+        let sr = 44100.0;
+        let mut d = sine_doc(440.0, 1.0, sr, 0.5);
+        let mut s = at::StretchSettings::default();
+        s.length_ratio = 1.5;
+        at::stretch_tool(&mut d, ae::Range::default(), &s, None);
+        assert!((d.audio.seconds() - 1.5).abs() < 0.02, "seconds {}", d.audio.seconds());
+        let mut e = sine_doc(440.0, 1.0, sr, 0.5);
+        s.insert = false;
+        at::stretch_tool(&mut e, ae::Range::default(), &s, None);
+        assert_eq!(e.audio.frames(), sr as i64);
+        let mut f = sine_doc(440.0, 1.0, sr, 0.5);
+        let mut rs = at::StretchSettings::default();
+        rs.resample = true;
+        rs.semitones = 12.0;
+        at::stretch_tool(&mut f, ae::Range::default(), &rs, None);
+        assert!((f.audio.seconds() - 0.5).abs() < 0.01);
+
+        // formants: a buzz through a fixed resonance at 1.5 kHz, shifted up 5 st
+        let mut v = ae::Document::new();
+        v.audio = ae::silence(1, sr, sr as i64);
+        {
+            let mut y1 = 0.0f64;
+            let mut y2 = 0.0f64;
+            let w = 2.0 * std::f64::consts::PI * 1500.0 / sr;
+            let rr = 0.995;
+            for i in 0..v.audio.channels[0].len() {
+                let x = if i % 200 == 0 { 1.0 } else { 0.0 };
+                let y = x + 2.0 * rr * w.cos() * y1 - rr * rr * y2;
+                y2 = y1;
+                y1 = y;
+                v.audio.channels[0][i] = (y * 0.02) as f32;
+            }
+        }
+        let mut plain = v.clone();
+        let mut kept = v.clone();
+        let mut ps = at::StretchSettings::default();
+        ps.semitones = 5.0;
+        at::stretch_tool(&mut plain, ae::Range::default(), &ps, None);
+        ps.preserve_formants = true;
+        at::stretch_tool(&mut kept, ae::Range::default(), &ps, None);
+        let band = |doc: &ae::Document, lo: f64, hi: f64| {
+            let mut e2 = 0.0;
+            let mut hz = lo;
+            while hz <= hi {
+                e2 += tone_level(&doc.audio.channels[0], 8820, 35280, hz, sr).powi(2);
+                hz += 25.0;
+            }
+            e2
+        };
+        let shifted = 1500.0 * 2.0f64.powf(5.0 / 12.0);
+        let plain_ratio = band(&plain, 1300.0, 1700.0) / band(&plain, shifted - 200.0, shifted + 200.0).max(1e-12);
+        let kept_ratio = band(&kept, 1300.0, 1700.0) / band(&kept, shifted - 200.0, shifted + 200.0).max(1e-12);
+        assert!(kept_ratio > 2.0 * plain_ratio, "kept {kept_ratio} plain {plain_ratio}");
+    }
+
+    #[test]
+    fn eq_phases() {
+        // a flat +180 degree phase curve inverts the audio (magnitudes unchanged)
+        let mut d = sine_doc(1000.0, 0.5, 44100.0, 0.5);
+        let orig = d.audio.channels[0].clone();
+        let mut s = at::EqSettings::new();
+        s.gain = ae::Envelope::flat(0.5);
+        s.smooth = false;
+        s.phase = ae::Envelope::flat(1.0);
+        at::equalize(&mut d, ae::Range::default(), &s, None);
+        let mut err = 0.0f64;
+        for i in 4410..orig.len() - 4410 {
+            err = err.max((d.audio.channels[0][i] + orig[i]).abs() as f64);
+        }
+        assert!(err < 0.01, "phase err {err}");
+    }
+}
+
+// ---------------------------------------------------------------- TimeStretch (the Signalsmith core)
+
+mod time_stretch_tests {
+    use crate::time_stretch::{stretch_channels, SignalsmithStretch};
+
+    fn sine(hz: f64, seconds: f64, rate: f64) -> Vec<f32> {
+        (0..(seconds * rate) as i64)
+            .map(|i| (2.0 * std::f64::consts::PI * hz * i as f64 / rate).sin() as f32)
+            .collect()
+    }
+
+    /// The strongest frequency in [lo, hi] (Hann-windowed DFT, 0.5 Hz steps), as the C++ warp tests measure.
+    fn zero_cross_freq(x: &[f32], rate: f64, lo: f64, hi: f64) -> f64 {
+        let from = x.len() / 4;
+        let to = 3 * x.len() / 4;
+        let n = to - from;
+        let mut best = lo;
+        let mut best_p = -1.0;
+        let mut f = lo;
+        while f <= hi {
+            let (mut re, mut im) = (0.0, 0.0);
+            for i in 0..n {
+                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+                let ph = 2.0 * std::f64::consts::PI * f * i as f64 / rate;
+                re += w * x[from + i] as f64 * ph.cos();
+                im += w * x[from + i] as f64 * ph.sin();
+            }
+            if re * re + im * im > best_p {
+                best_p = re * re + im * im;
+                best = f;
+            }
+            f += 0.5;
+        }
+        best
+    }
+
+    #[test]
+    fn stretch_keeps_length_and_pitch() {
+        let rate = 44100.0;
+        let x = sine(440.0, 0.5, rate);
+        for ratio in [0.75, 1.0, 1.5, 2.0] {
+            let out = stretch_channels(&[x.clone()], rate, (x.len() as f64 * ratio).round() as i64);
+            assert_eq!(out[0].len(), (x.len() as f64 * ratio).round() as usize);
+            let f = zero_cross_freq(&out[0], rate, 300.0, 600.0);
+            assert!((f - 440.0).abs() < 5.0, "ratio {ratio}: {f} Hz");
+        }
+    }
+
+    #[test]
+    fn transpose_shifts_the_pitch_ratio() {
+        let rate = 44100.0;
+        let x = sine(440.0, 0.5, rate);
+        for semitones in [-12.0f32, 7.0, 12.0] {
+            let mut e = SignalsmithStretch::new(1);
+            e.configure(1, 4096, 1024);
+            e.set_transpose_semitones(semitones, 0.0);
+            let mut out = vec![0.0f32; x.len()];
+            {
+                let inputs = [x.as_slice()];
+                let mut outputs = [out.as_mut_slice()];
+                assert!(e.exact(&inputs, x.len() as i32, &mut outputs, x.len() as i32));
+            }
+            let want = 440.0 * 2.0f64.powf(semitones as f64 / 12.0);
+            let f = zero_cross_freq(&out, rate, want * 0.7, want * 1.3);
+            assert!((f - want).abs() < 10.0, "{semitones} st: {f} vs {want}");
+        }
+    }
+
+    #[test]
+    fn latency_accounting() {
+        let mut e = SignalsmithStretch::new(1);
+        e.configure(2, 2048, 512);
+        assert_eq!(e.block_samples(), 2048);
+        assert_eq!(e.interval_samples(), 512);
+        assert!(e.input_latency() >= 0 && e.output_latency() >= 0);
+        for rate in [0.5f32, 1.0, 2.0] {
+            let want = e.input_latency() + (rate * e.output_latency() as f32) as i32;
+            assert_eq!(e.output_seek_length(rate), want);
+        }
+    }
+
+    #[test]
+    fn formant_compensation_keeps_the_resonance() {
+        let rate = 44100.0;
+        // a buzz through a fixed resonance at 1.5 kHz
+        let n = rate as usize;
+        let mut v = vec![0.0f32; n];
+        let mut y1 = 0.0f64;
+        let mut y2 = 0.0f64;
+        let w = 2.0 * std::f64::consts::PI * 1500.0 / rate;
+        let rr = 0.995;
+        for (i, sample) in v.iter_mut().enumerate() {
+            let x = if i % 200 == 0 { 1.0 } else { 0.0 };
+            let y = x + 2.0 * rr * w.cos() * y1 - rr * rr * y2;
+            y2 = y1;
+            y1 = y;
+            *sample = (y * 0.02) as f32;
+        }
+        let band = |x: &[f32], lo: f64, hi: f64| {
+            let mut e = 0.0;
+            let mut hz = lo;
+            while hz <= hi {
+                let mut re = 0.0;
+                let mut im = 0.0;
+                for (i, &s) in x.iter().enumerate().skip(8820).take(26460) {
+                    let ph = 2.0 * std::f64::consts::PI * hz * i as f64 / rate;
+                    re += s as f64 * ph.cos();
+                    im += s as f64 * ph.sin();
+                }
+                e += re * re + im * im;
+                hz += 25.0;
+            }
+            e
+        };
+        let shifted = 1500.0 * 2.0f64.powf(5.0 / 12.0);
+        let render = |compensate: bool| {
+            let mut e = SignalsmithStretch::new(1);
+            e.configure(1, 4096, 1024);
+            e.set_transpose_semitones(5.0, 0.0);
+            e.set_formant_factor(1.0, compensate);
+            let mut out = vec![0.0f32; n];
+            {
+                let inputs = [v.as_slice()];
+                let mut outputs = [out.as_mut_slice()];
+                e.exact(&inputs, n as i32, &mut outputs, n as i32);
+            }
+            band(&out, 1300.0, 1700.0) / band(&out, shifted - 200.0, shifted + 200.0).max(1e-12)
+        };
+        let plain = render(false);
+        let kept = render(true);
+        assert!(kept > 1.2 * plain, "kept {kept} plain {plain}");
+    }
+
+    #[test]
+    fn tonality_limit_keeps_the_output_finite() {
+        let rate = 44100.0;
+        let x = sine(1000.0, 0.25, rate);
+        let mut e = SignalsmithStretch::new(1);
+        e.configure(1, 2048, 512);
+        e.set_transpose_factor(1.5, 0.1); // tonality limit at 0.1 x the rate
+        let mut out = vec![0.0f32; x.len()];
+        {
+            let inputs = [x.as_slice()];
+            let mut outputs = [out.as_mut_slice()];
+            e.exact(&inputs, x.len() as i32, &mut outputs, x.len() as i32);
+        }
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out.iter().any(|v| *v != 0.0));
+    }
+}
+
+// ---------------------------------------------------------------- AudioToMidi (tests/AudioToMidi189bTests.inc)
+
+mod audio_to_midi_tests {
+    use crate::audio_to_midi as a2m;
+
+    #[test]
+    fn windows_are_stitched_on_an_exact_time_grid() {
+        for samples in [1000i64, a2m::WINDOW_SAMPLES as i64, a2m::WINDOW_STRIDE as i64 * 3 + 517] {
+            let ramp: Vec<f32> = (0..samples).map(|i| i as f32).collect();
+            const PER_WINDOW: i32 = 172;
+            let mut calls = 0;
+            let last = std::cell::Cell::new(0.0);
+            let mut pg = a2m::Posteriorgram::default();
+            let ok = a2m::run_model(
+                &ramp,
+                PER_WINDOW,
+                |input, note, onset| {
+                    calls += 1;
+                    for f in 0..PER_WINDOW {
+                        for b in 0..a2m::KEYS {
+                            let at = (f * a2m::HOP).min(a2m::WINDOW_SAMPLES - 1);
+                            let v = input[at as usize];
+                            note[(f * a2m::KEYS + b) as usize] = if v == 0.0 && at < a2m::OVERLAP_SAMPLES / 2 { -1.0 } else { v };
+                            onset[(f * a2m::KEYS + b) as usize] = b as f32;
+                        }
+                    }
+                    true
+                },
+                Some(&|p| last.set(p)),
+                &mut pg,
+            );
+            assert!(ok);
+            assert_eq!(calls, a2m::num_windows(samples));
+            assert_eq!(last.get(), 1.0);
+            assert_eq!(pg.frames, ((samples + a2m::HOP as i64 - 1) / a2m::HOP as i64) as i32);
+            let mut worst = 0.0f64;
+            for k in 0..pg.frames {
+                let expected = (k as i64 * a2m::HOP as i64).min(samples - 1) as f64;
+                let got = pg.note[k as usize * a2m::KEYS as usize] as f64;
+                if (k as i64 * a2m::HOP as i64) < samples - a2m::HOP as i64 {
+                    worst = worst.max((got - expected).abs());
+                }
+                assert_eq!(pg.onset[k as usize * a2m::KEYS as usize + 7], 7.0);
+            }
+            assert!(worst <= a2m::HOP as f64 / 2.0);
+        }
+    }
+
+    #[test]
+    fn model_stop_ends_the_run() {
+        let audio = vec![0.1f32; a2m::WINDOW_STRIDE as usize * 5];
+        let mut calls = 0;
+        let mut pg = a2m::Posteriorgram::default();
+        let ok = a2m::run_model(
+            &audio,
+            172,
+            |_, _, _| {
+                calls += 1;
+                calls < 2
+            },
+            None,
+            &mut pg,
+        );
+        assert!(!ok);
+        assert_eq!(calls, 2);
+    }
+
+    fn empty_pg(frames: i32) -> a2m::Posteriorgram {
+        let mut pg = a2m::Posteriorgram {
+            frames,
+            ..Default::default()
+        };
+        pg.note = vec![0.0; frames as usize * a2m::KEYS as usize];
+        pg.onset = pg.note.clone();
+        pg
+    }
+
+    fn paint(pg: &mut a2m::Posteriorgram, key: i32, from: i32, to: i32, level: f32, onset: f32) {
+        let b = key - a2m::LOWEST_KEY;
+        for t in from..to {
+            pg.note[(t * a2m::KEYS + b) as usize] = level;
+        }
+        if onset > 0.0 {
+            pg.onset[(from * a2m::KEYS + b) as usize] = onset;
+        }
+    }
+
+    #[test]
+    fn basic_pitch_note_creation() {
+        let frame_seconds = a2m::HOP as f64 / a2m::MODEL_RATE;
+        let mut pg = empty_pg(400);
+        paint(&mut pg, 60, 20, 80, 0.8, 0.9); // a clear note with an onset
+        paint(&mut pg, 64, 100, 105, 0.8, 0.9); // too short (5 frames < 11)
+        paint(&mut pg, 67, 150, 220, 0.6, 0.0); // no onset: only the melodia trick finds it
+        paint(&mut pg, 48, 250, 300, 0.2, 0.9); // below the frame threshold: no note
+        let mut options = a2m::NoteOptions::default();
+        options.infer_onsets = false;
+        let notes = a2m::notes_from_posteriorgram(&pg, &options, 0.0);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].key, 60);
+        assert!((notes[0].start - 20.0 * frame_seconds).abs() < 1e-9);
+        assert!((notes[0].end - 80.0 * frame_seconds).abs() < 1e-9);
+        assert!((notes[0].velocity - 0.8).abs() < 1e-6);
+        assert_eq!(notes[1].key, 67);
+        assert!((notes[1].start - 150.0 * frame_seconds).abs() < 1e-9);
+
+        options.melodia_trick = false;
+        let notes = a2m::notes_from_posteriorgram(&pg, &options, 0.0);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].key, 60);
+
+        options.min_key = 61;
+        assert!(a2m::notes_from_posteriorgram(&pg, &options, 0.0).is_empty());
+        assert!(a2m::options_for(a2m::Mode::Melody).melodia_trick);
+        assert!(!a2m::options_for(a2m::Mode::Harmony).melodia_trick);
+        assert_eq!(a2m::options_for(a2m::Mode::Melody).onset_threshold, 0.7);
+        assert_eq!(a2m::options_for(a2m::Mode::Harmony).frame_threshold, 0.4);
+    }
+
+    #[test]
+    fn melody_keeps_one_note_at_a_time() {
+        let notes = vec![
+            a2m::Note { start: 0.00, end: 0.60, key: 40, velocity: 0.8, ..Default::default() },
+            a2m::Note { start: 0.01, end: 0.55, key: 52, velocity: 0.4, ..Default::default() },
+            a2m::Note { start: 0.50, end: 1.00, key: 43, velocity: 0.7, ..Default::default() },
+            a2m::Note { start: 0.70, end: 0.80, key: 55, velocity: 0.3, ..Default::default() },
+        ];
+        let mono = a2m::monophonic(notes, 0.05);
+        assert_eq!(mono.len(), 2);
+        assert_eq!(mono[0].key, 40);
+        assert!((mono[0].end - 0.50).abs() < 1e-9);
+        assert_eq!(mono[1].key, 43);
+        assert!((mono[1].end - 1.00).abs() < 1e-9);
+        for i in 1..mono.len() {
+            assert!(mono[i].start >= mono[i - 1].end);
+        }
+    }
+
+    /// std::mt19937, so the drum test uses the same noise as the C++.
+    struct Mt19937 {
+        mt: [u32; 624],
+        index: usize,
+    }
+    impl Mt19937 {
+        fn new(seed: u32) -> Self {
+            let mut mt = [0u32; 624];
+            mt[0] = seed;
+            for i in 1..624 {
+                mt[i] = 1812433253u32
+                    .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 30))
+                    .wrapping_add(i as u32);
+            }
+            Self { mt, index: 624 }
+        }
+        fn next_u32(&mut self) -> u32 {
+            if self.index >= 624 {
+                for i in 0..624 {
+                    let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i + 1) % 624] & 0x7fff_ffff);
+                    self.mt[i] = self.mt[(i + 397) % 624] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_b0df } else { 0 };
+                }
+                self.index = 0;
+            }
+            let mut y = self.mt[self.index];
+            self.index += 1;
+            y ^= y >> 11;
+            y ^= (y << 7) & 0x9d2c_5680;
+            y ^= (y << 15) & 0xefc6_0000;
+            y ^= y >> 18;
+            y
+        }
+        fn noise(&mut self) -> f32 {
+            (self.next_u32() as f64 / 4294967296.0 * 2.0 - 1.0) as f32
+        }
+    }
+
+    #[test]
+    fn drum_hits_are_found_and_told_apart() {
+        let rate = 44100.0;
+        let mut audio = vec![0.0f32; (rate * 8.0) as usize];
+        let mut rng = Mt19937::new(189);
+        let mut hits: Vec<(f64, i32)> = Vec::new();
+        let beat = 0.5;
+        for i in 0..16 {
+            let t = 0.25 + i as f64 * beat;
+            hits.push((t, if i % 2 == 0 { a2m::KICK_KEY } else { a2m::SNARE_KEY }));
+            hits.push((t + beat / 2.0, a2m::HAT_KEY));
+        }
+        for &(time, key) in &hits {
+            let start = (time * rate) as usize;
+            let mut dull = 0.0f32;
+            let mut duller = 0.0f32;
+            let mut dullest = 0.0f32;
+            for i in 0..(rate * 0.25) as usize {
+                if start + i >= audio.len() {
+                    break;
+                }
+                let s = i as f64 / rate;
+                let v: f32 = if key == a2m::KICK_KEY {
+                    ((2.0 * std::f64::consts::PI * 60.0 * s).sin() * (-s * 12.0).exp()) as f32
+                } else if key == a2m::SNARE_KEY {
+                    dull += 0.35 * (rng.noise() - dull);
+                    duller += 0.35 * (dull - duller);
+                    dullest += 0.35 * (duller - dullest);
+                    ((0.5 * (2.0 * std::f64::consts::PI * 200.0 * s).sin() + 2.0 * dullest as f64)
+                        * (-s * 18.0).exp()
+                        * 1.0f64.min(s / 0.002)) as f32
+                } else {
+                    (0.4 * (rng.noise() - rng.noise()) * (-s as f32 * 60.0).exp()) as f32
+                };
+                audio[start + i] += 0.5 * v as f32;
+            }
+        }
+        let found = a2m::drum_hits(&audio, rate, &a2m::DrumOptions::default());
+        for key in [a2m::KICK_KEY, a2m::SNARE_KEY, a2m::HAT_KEY] {
+            let mut expected = 0;
+            let mut matched = 0;
+            let mut got = 0;
+            for &(time, k) in &hits {
+                if k == key {
+                    expected += 1;
+                    if found.iter().any(|n| n.key == key && (n.start - time).abs() < 0.03) {
+                        matched += 1;
+                    }
+                }
+            }
+            for n in &found {
+                if n.key == key {
+                    got += 1;
+                }
+            }
+            assert!(matched >= expected - 1, "key {key}: recall {matched}/{expected}");
+            assert!(got <= expected + 2, "key {key}: precision {got}/{expected}");
+        }
+        assert!(a2m::drum_hits(&[], rate, &a2m::DrumOptions::default()).is_empty());
+    }
+}
