@@ -1,0 +1,1622 @@
+//! The sample library's cache and streaming. Port of the cache / disk-streaming / time-stretch parts
+//! of `src/engine/SampleLibrary.cpp`.
+//!
+//! - Decoded samples are shared by every library of the process (weak references by path, and by
+//!   content so a copy in another folder shares the first one's data), with one decode per path even
+//!   when several threads ask at once.
+//! - A sample longer than [`STREAM_ABOVE_SECONDS`] is kept in the disk cache (`*.L.pcm` / `*.R.pcm`,
+//!   memory-mapped and page-locked: `mlock` on Unix, `VirtualLock` + working-set raise on Windows)
+//!   instead of in RAM; the least recently written files are pruned. A stereo file whose channels
+//!   are the same keeps one channel (`.R.same`); different ones say so (`.R.diff`).
+//! - Cache files carry the XXH3 hashes of [`crate::cachecheck`], checked when they are read (inline or
+//!   in the background, with a damaged-cache handler), and the time-stretched copies are cached in
+//!   memory and on disk (`*.str`) with the real stretcher fingerprint in their key — and, for
+//!   Complex Pro, its own separate fingerprint (`proFingerprintKey`, [`pro_fingerprint_key`]).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+
+use lynx_core::song::StretchMethod;
+use lynx_engine::time_stretch::{self, SampleData, StretchMap, StretchOptions};
+
+use crate::audio::DecodedAudio;
+use crate::cachecheck::{self, Verdict};
+use crate::sample_io;
+
+/// Above this, decoded audio goes to the disk cache instead of staying in RAM.
+pub const STREAM_ABOVE_SECONDS: f64 = 30.0;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn fnv_samples(mut h: u64, samples: &[f32]) -> u64 {
+    for v in samples {
+        h = fnv(h, &v.to_bits().to_le_bytes());
+    }
+    h
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// --------------------------------------------------------------------------------------------- mmap
+
+#[cfg(windows)]
+#[path = "mmap_windows.rs"]
+mod mmap_windows;
+
+// Type-checked on every host with --features os-typecheck (cannot link or run elsewhere).
+#[cfg(all(test, feature = "os-typecheck", not(windows)))]
+#[path = "mmap_windows.rs"]
+mod mmap_windows_typecheck;
+
+#[cfg(unix)]
+struct MmapFile {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+impl MmapFile {
+    fn open(path: &Path) -> Option<Arc<Self>> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: a read-only shared mapping of a file kept open for the call; the pointer and
+        // length are what mmap returned and are only read until Drop unmaps them.
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0) };
+        if ptr as isize == -1 {
+            return None;
+        }
+        Some(Arc::new(Self { ptr: ptr as *mut u8, len }))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: the mapping is readable for `len` bytes and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MmapFile {
+    fn drop(&mut self) {
+        // SAFETY: the same pointer and length mmap returned.
+        unsafe {
+            munmap(self.ptr as *mut std::ffi::c_void, self.len);
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe impl Send for MmapFile {}
+#[cfg(unix)]
+unsafe impl Sync for MmapFile {}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+    fn mlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+    fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+}
+
+#[cfg(unix)]
+const PROT_READ: i32 = 1;
+#[cfg(unix)]
+const MAP_SHARED: i32 = 1;
+
+/// The bytes of the mapped (and locked) cache files.
+static LOCKED_BYTES: AtomicI64 = AtomicI64::new(0);
+
+/// The bytes of cache pages locked in RAM right now (0 when the system's limit refused the lock).
+pub fn locked_bytes() -> i64 {
+    LOCKED_BYTES.load(Ordering::Relaxed)
+}
+
+#[cfg(unix)]
+fn lock_pages(ptr: *const u8, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: the range is a live read-only mapping of at least `len` bytes.
+    if unsafe { mlock(ptr as *const std::ffi::c_void, len) } == 0 {
+        LOCKED_BYTES.fetch_add(len as i64, Ordering::Relaxed);
+        len
+    } else {
+        0 // the system's locked-memory limit: read it as before
+    }
+}
+
+#[cfg(unix)]
+fn unlock_pages(ptr: *const u8, len: usize) {
+    if len > 0 {
+        // SAFETY: the same range that mlock accepted.
+        unsafe {
+            munlock(ptr as *const std::ffi::c_void, len);
+        }
+        LOCKED_BYTES.fetch_sub(len as i64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn lock_pages(ptr: *const u8, len: usize) -> usize {
+    mmap_windows::lock_pages(ptr, len)
+}
+
+#[cfg(windows)]
+fn unlock_pages(ptr: *const u8, len: usize) {
+    mmap_windows::unlock_pages(ptr, len);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_pages(_ptr: *const u8, _len: usize) -> usize {
+    0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unlock_pages(_ptr: *const u8, _len: usize) {}
+
+#[cfg(unix)]
+type MappedFile = MmapFile;
+#[cfg(windows)]
+type MappedFile = mmap_windows::MmapFile;
+
+/// A whole cache file for verification.
+enum WholeFile {
+    #[cfg(any(unix, windows))]
+    Mapped(Arc<MappedFile>),
+    #[cfg(not(any(unix, windows)))]
+    Memory(Vec<u8>),
+}
+
+impl WholeFile {
+    fn open(path: &Path) -> Option<Self> {
+        #[cfg(any(unix, windows))]
+        {
+            MappedFile::open(path).map(WholeFile::Mapped)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            std::fs::read(path).ok().map(WholeFile::Memory)
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            #[cfg(any(unix, windows))]
+            WholeFile::Mapped(m) => m.as_slice(),
+            #[cfg(not(any(unix, windows)))]
+            WholeFile::Memory(v) => v,
+        }
+    }
+}
+
+/// A channel of a memory-mapped cache file (read into memory only where neither Unix nor Windows).
+pub struct Mapped {
+    #[cfg(any(unix, windows))]
+    file: Arc<MappedFile>,
+    #[cfg(any(unix, windows))]
+    offset: usize,
+    #[cfg(not(any(unix, windows)))]
+    data: Vec<f32>,
+    len: usize,
+    locked: usize,
+}
+
+impl Mapped {
+    fn from_file(path: &Path, offset: usize, len: usize) -> Option<Arc<Self>> {
+        #[cfg(any(unix, windows))]
+        {
+            let file = MappedFile::open(path)?;
+            if offset.checked_add(len.checked_mul(4)?)? > file.len {
+                return None;
+            }
+            // SAFETY: the range was bounds-checked against the mapping.
+            let locked = lock_pages(unsafe { file.ptr.add(offset) }, len * 4);
+            Some(Arc::new(Self { file, offset, len, locked }))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let bytes = std::fs::read(path).ok()?;
+            let slice = bytes.get(offset..offset.checked_add(len.checked_mul(4)?)?)?;
+            let data: Vec<f32> = slice.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            Some(Arc::new(Self { data, len, locked: 0 }))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        #[cfg(any(unix, windows))]
+        {
+            // SAFETY: the mapping is read-only and lives at least as long as `self`; the offset and
+            // length were bounds-checked when it was mapped.
+            unsafe { std::slice::from_raw_parts(self.file.ptr.add(self.offset) as *const f32, self.len) }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            &self.data
+        }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        #[cfg(any(unix, windows))]
+        if self.locked > 0 {
+            // SAFETY: the range that the platform lock (mlock / VirtualLock) accepted.
+            unlock_pages(unsafe { self.file.ptr.add(self.offset) }, self.locked);
+        }
+    }
+}
+
+/// One channel of a sample: in RAM or mapped from the disk cache.
+pub enum Channel {
+    Memory(Vec<f32>),
+    Mapped(Arc<Mapped>),
+}
+
+impl Channel {
+    pub fn as_slice(&self) -> &[f32] {
+        match self {
+            Channel::Memory(v) => v,
+            Channel::Mapped(m) => m.as_slice(),
+        }
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        matches!(self, Channel::Mapped(_))
+    }
+
+    pub fn bytes(&self) -> i64 {
+        (self.as_slice().len() * std::mem::size_of::<f32>()) as i64
+    }
+}
+
+/// One decoded sample held by the library.
+pub struct Sample {
+    pub sample_rate: f64,
+    pub bits_per_sample: u16,
+    pub uses_floating_point_data: bool,
+    pub left: Channel,
+    pub right: Option<Channel>,
+    pub loop_start: i64,
+    pub loop_end: i64,
+    pub acid_beats: f32,
+    pub marker_starts: Vec<i64>,
+    pub file_markers: Vec<lynx_engine::audio_edit::Cue>,
+    pub slice_markers: i32,
+}
+
+impl Sample {
+    pub fn frames(&self) -> usize {
+        self.left.as_slice().len()
+    }
+
+    pub fn is_stereo(&self) -> bool {
+        self.right.is_some()
+    }
+
+    pub fn left_data(&self) -> &[f32] {
+        self.left.as_slice()
+    }
+
+    pub fn right_data(&self) -> &[f32] {
+        self.right.as_ref().map_or(&[], Channel::as_slice)
+    }
+
+    pub fn from_decoded(audio: DecodedAudio) -> Self {
+        let mut channels = audio.channels.into_iter();
+        let left = channels.next().unwrap_or_default();
+        let right = channels.next();
+        Self {
+            sample_rate: audio.sample_rate,
+            bits_per_sample: audio.bits_per_sample,
+            uses_floating_point_data: audio.uses_floating_point_data,
+            left: Channel::Memory(left),
+            right: right.map(Channel::Memory),
+            loop_start: -1,
+            loop_end: -1,
+            acid_beats: 0.0,
+            marker_starts: Vec::new(),
+            file_markers: Vec::new(),
+            slice_markers: 0,
+        }
+    }
+
+    pub fn to_decoded(&self) -> DecodedAudio {
+        DecodedAudio {
+            sample_rate: self.sample_rate,
+            bits_per_sample: self.bits_per_sample,
+            uses_floating_point_data: self.uses_floating_point_data,
+            channels: std::iter::once(self.left_data().to_vec())
+                .chain(self.right.as_ref().map(|r| r.as_slice().to_vec()))
+                .collect(),
+        }
+    }
+}
+
+fn content_print(s: &Sample) -> u64 {
+    let mut h = fnv(FNV_OFFSET, &s.sample_rate.to_bits().to_le_bytes());
+    h = fnv(h, &s.bits_per_sample.to_le_bytes());
+    h = fnv(h, &[s.uses_floating_point_data as u8]);
+    h = fnv_samples(h, s.left_data());
+    if let Some(r) = s.right.as_ref() {
+        h = fnv_samples(h, r.as_slice());
+    }
+    h
+}
+
+fn same_content(a: &Sample, b: &Sample) -> bool {
+    a.sample_rate == b.sample_rate
+        && a.bits_per_sample == b.bits_per_sample
+        && a.uses_floating_point_data == b.uses_floating_point_data
+        && a.left_data().len() == b.left_data().len()
+        && a.left_data().iter().zip(b.left_data()).all(|(x, y)| x.to_bits() == y.to_bits())
+        && a.right_data().len() == b.right_data().len()
+        && a.right_data().iter().zip(b.right_data()).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+// ----------------------------------------------------------------------------------------- disk cache
+
+fn samples_as_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for v in samples {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn write_pcm_channel(path: &Path, rate: f64, data: &[f32]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut header = [0u8; cachecheck::pcm::HEADER_BYTES];
+    cachecheck::pcm::make_header_start(&mut header, rate, data.len() as i64);
+    let bytes = samples_as_bytes(data);
+    let mut h = cachecheck::Hasher::new();
+    h.add(&header[..cachecheck::pcm::HASH_OFFSET]);
+    h.add(&bytes);
+    header[cachecheck::pcm::HASH_OFFSET..].copy_from_slice(&h.value().to_le_bytes());
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(&header)?;
+    file.write_all(&bytes)?;
+    file.flush()
+}
+
+/// The rate and frames a PCM cache file's header promises.
+fn read_pcm_shape(path: &Path) -> Option<(f64, i64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; cachecheck::pcm::HEADER_BYTES];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..8] != cachecheck::pcm::MAGIC {
+        return None;
+    }
+    Some((
+        f64::from_le_bytes(header[8..16].try_into().ok()?),
+        i64::from_le_bytes(header[16..24].try_into().ok()?),
+    ))
+}
+
+/// Checks a disk-cache channel's full hash (the C++'s background check, done on demand).
+pub fn verify_pcm_channel(path: &Path) -> bool {
+    let (rate, frames) = match read_pcm_shape(path) {
+        Some(shape) => shape,
+        None => return false,
+    };
+    let file = match WholeFile::open(path) {
+        Some(f) => f,
+        None => return false,
+    };
+    cachecheck::pcm::verify(file.as_slice(), rate, frames, true) == Verdict::Ok
+}
+
+/// Checks a stretched-copy file's full hash.
+pub fn verify_stretch_cache(path: &Path) -> bool {
+    let file = match WholeFile::open(path) {
+        Some(f) => f,
+        None => return false,
+    };
+    let mut info = cachecheck::str::Info::default();
+    cachecheck::str::verify(file.as_slice(), &mut info) == Verdict::Ok
+}
+
+fn file_key(path: &Path, tag: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(format!("{}|{}|{}|{}", canon.to_string_lossy(), meta.len(), modified, tag))
+}
+
+fn key_hash(key: &str) -> u64 {
+    fnv(FNV_OFFSET, key.as_bytes())
+}
+
+fn default_cache_folder() -> PathBuf {
+    if let Ok(profile) = std::env::var("LYNX_PROFILE_DIR") {
+        return PathBuf::from(profile).join("cache").join("LYNX-cache");
+    }
+    std::env::temp_dir().join("LYNX-cache")
+}
+
+fn prune(folder: &Path, extension: &str, limit: u64) -> u64 {
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(extension) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total += meta.len();
+                    files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), path));
+                }
+            }
+        }
+    }
+    if total <= limit {
+        return total;
+    }
+    let target = limit / 4 * 3;
+    files.sort_by_key(|(time, _, _)| *time);
+    for (_, size, path) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+    total
+}
+
+// -------------------------------------------------------------------------------------------- stretches
+
+fn write_stretch_cache(path: &Path, sample: &Sample) -> std::io::Result<()> {
+    use std::io::Write;
+    let stereo = sample.is_stereo();
+    let same = stereo && sample.left_data() == sample.right_data();
+    let info = cachecheck::str::Info {
+        sample_rate: sample.sample_rate,
+        frames: sample.frames() as i64,
+        channels: if !stereo {
+            1
+        } else if same {
+            cachecheck::str::STEREO_SAME
+        } else {
+            2
+        },
+    };
+    let mut header = [0u8; cachecheck::str::HEADER_BYTES];
+    cachecheck::str::make_header(&mut header, &info, sample.left_data(), if same { None } else { sample.right.as_ref().map(|r| r.as_slice()) });
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(&header)?;
+    file.write_all(&samples_as_bytes(sample.left_data()))?;
+    if info.channels == 2 {
+        file.write_all(&samples_as_bytes(sample.right_data()))?;
+    }
+    file.flush()
+}
+
+fn read_stretch_cache(path: &Path) -> Option<Sample> {
+    let file = WholeFile::open(path)?;
+    let mut info = cachecheck::str::Info::default();
+    if cachecheck::str::verify(file.as_slice(), &mut info) != Verdict::Ok {
+        return None;
+    }
+    let frames = info.frames as usize;
+    let left = Mapped::from_file(path, cachecheck::str::HEADER_BYTES, frames)?;
+    let right = match info.channels {
+        cachecheck::str::STEREO_SAME => Some(Channel::Mapped(left.clone())),
+        2 => Some(Channel::Mapped(Mapped::from_file(
+            path,
+            cachecheck::str::HEADER_BYTES + frames * 4,
+            frames,
+        )?)),
+        _ => None,
+    };
+    Some(Sample {
+        sample_rate: info.sample_rate,
+        // the cache keeps the audio, not the source's depth: every cached sample is float data
+        bits_per_sample: 32,
+        uses_floating_point_data: true,
+        left: Channel::Mapped(left),
+        right,
+        loop_start: -1,
+        loop_end: -1,
+        acid_beats: 0.0,
+        marker_starts: Vec::new(),
+        file_markers: Vec::new(),
+        slice_markers: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------------------- fingerprints
+
+fn method_index(method: StretchMethod) -> usize {
+    match method {
+        StretchMethod::General => 0,
+        StretchMethod::Transients => 1,
+        StretchMethod::Mono => 2,
+        StretchMethod::Beats => 3,
+        StretchMethod::Tones => 4,
+        StretchMethod::Texture => 5,
+        StretchMethod::Complex => 6,
+    }
+}
+
+/// The stretcher's own fingerprint for this method: a fixed test signal stretched by this build, so a
+/// changed algorithm never reuses an old copy (the C++'s `stretchFingerprint`).
+pub fn stretch_fingerprint(method: StretchMethod) -> u64 {
+    static PRINTS: OnceLock<Mutex<[Option<u64>; 7]>> = OnceLock::new();
+    let prints = PRINTS.get_or_init(|| Mutex::new([None; 7]));
+    let index = method_index(method);
+    let mut guard = lock(prints);
+    if let Some(value) = guard[index] {
+        return value;
+    }
+    let value = compute_fingerprint(method);
+    guard[index] = Some(value);
+    value
+}
+
+fn compute_fingerprint(method: StretchMethod) -> u64 {
+    let rate = 44100.0;
+    let mut test = SampleData { sample_rate: rate, ..SampleData::default() };
+    let mut noise = 12345u32;
+    for i in 0..6000 {
+        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = (noise >> 8) as f32 / 16777216.0 - 0.5;
+        let t = i as f64 / rate;
+        test.left.push((0.5 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()) as f32 + 0.1 * n + if i % 1500 == 0 { 0.8 } else { 0.0 });
+        test.right.push((0.4 * (2.0 * std::f64::consts::PI * 331.0 * t).sin()) as f32 - 0.1 * n);
+    }
+    let options = StretchOptions::default();
+    let mut h = 0u64;
+    if let Some(out) = time_stretch::time_stretch(&test, 2.6, method, 0.0, &options) {
+        h = fnv_samples(fnv_samples(FNV_OFFSET, &out.left), &out.right);
+    }
+    if method == StretchMethod::Beats {
+        if let Some(up) = time_stretch::time_stretch(&test, 2.6, StretchMethod::Beats, 5.0, &options) {
+            h = fnv_samples(h, &up.left);
+        }
+    }
+    h
+}
+
+/// Complex Pro's own fingerprint (the C++ `proFingerprintKey`): a mono test signal transposed by
+/// Complex Pro (formants kept), hashed once per process. Keyed separately — only into Complex Pro
+/// copies, so plain Complex copies stay valid when only the Pro engine changes.
+pub fn pro_fingerprint() -> u64 {
+    static PRINT: OnceLock<u64> = OnceLock::new();
+    *PRINT.get_or_init(|| {
+        let rate = 44100.0;
+        let mut test = SampleData { sample_rate: rate, ..SampleData::default() };
+        for i in 0..6000 {
+            let t = i as f64 / rate;
+            test.left.push((0.3 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
+                + 0.2 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as f32);
+        }
+        let mut pro = StretchOptions::default();
+        pro.modes.complex_pro = true;
+        time_stretch::time_stretch(&test, 2.6, StretchMethod::Complex, 5.0, &pro)
+            .map_or(0, |out| fnv_samples(FNV_OFFSET, &out.left))
+    })
+}
+
+/// The `|pf…` part of a stretch cache key for Complex Pro (`""` otherwise: the C++ returns `{}` unless
+/// the method is Complex and the settings bake pitch, i.e. Complex Pro is actually running).
+pub fn pro_fingerprint_key(method: StretchMethod, options: &StretchOptions) -> String {
+    if method != StretchMethod::Complex || !time_stretch::stretch_bakes_pitch(method, &options.modes) {
+        return String::new();
+    }
+    format!("|pf{:016x}", pro_fingerprint())
+}
+
+// --------------------------------------------------------------------------------------------- shared
+
+#[derive(Default)]
+struct State {
+    samples: HashMap<PathBuf, Weak<Sample>>,
+    loading: HashSet<PathBuf>,
+    by_content: HashMap<u64, Weak<Sample>>,
+    stretched: HashMap<String, Arc<Sample>>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    done: Condvar,
+}
+
+fn shared() -> &'static Shared {
+    static SHARED: OnceLock<Shared> = OnceLock::new();
+    SHARED.get_or_init(|| Shared { state: Mutex::new(State::default()), done: Condvar::new() })
+}
+
+/// What the process's caches hold now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUse {
+    pub samples: usize,
+    pub mapped_samples: usize,
+    pub stretched: usize,
+    pub sample_bytes: i64,
+    pub mapped_bytes: i64,
+    pub stretched_bytes: i64,
+}
+
+// ------------------------------------------------------------------------------------ background checks
+
+/// What the app does with a sample whose decoded copy failed its check, once it is decoded again.
+/// Called on the checker thread.
+pub type DamagedHandler = dyn Fn(&Path, &Path, Verdict, Option<Arc<Sample>>) + Send + Sync;
+
+static DAMAGED: Mutex<Option<Box<DamagedHandler>>> = Mutex::new(None);
+static INLINE_CHECKS: AtomicBool = AtomicBool::new(false);
+
+/// Sets the damaged-cache handler (`None` clears it).
+pub fn set_damaged_handler(handler: Option<Box<DamagedHandler>>) {
+    *lock(&DAMAGED) = handler;
+}
+
+/// Checks inline (before `load` returns: `--export`, tests) instead of in the background.
+pub fn set_inline_cache_checks(check_inline: bool) {
+    INLINE_CHECKS.store(check_inline, Ordering::Relaxed);
+}
+
+struct CheckJob {
+    source: PathBuf,
+    files: Vec<PathBuf>,
+    rate: f64,
+    frames: i64,
+    library: SampleLibrary,
+}
+
+struct Checker {
+    jobs: Mutex<Vec<CheckJob>>,
+    pending: AtomicUsize,
+    ready: Condvar,
+}
+
+fn checker() -> &'static Arc<Checker> {
+    static CHECKER: OnceLock<Arc<Checker>> = OnceLock::new();
+    CHECKER.get_or_init(|| {
+        let checker = Arc::new(Checker {
+            jobs: Mutex::new(Vec::new()),
+            pending: AtomicUsize::new(0),
+            ready: Condvar::new(),
+        });
+        let worker = checker.clone();
+        std::thread::Builder::new()
+            .name("lynx-cache-check".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut jobs = lock(&worker.jobs);
+                    while jobs.is_empty() {
+                        jobs = worker.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                    jobs.pop()
+                };
+                match job {
+                    Some(job) => {
+                        if !job.library.check_files(&job.source, &job.files, job.rate, job.frames) {
+                            job.library
+                                .handle_damage(&job.source, &job.files, Verdict::Mismatch);
+                        }
+                        {
+                            let _guard = lock(&worker.jobs);
+                            worker.pending.fetch_sub(1, Ordering::Relaxed);
+                            worker.ready.notify_all();
+                        }
+                    }
+                    None => break,
+                }
+            })
+            .ok();
+        checker
+    })
+}
+
+fn check_pcm_later(job: CheckJob) {
+    let checker = checker();
+    lock(&checker.jobs).push(job);
+    checker.pending.fetch_add(1, Ordering::Relaxed);
+    checker.ready.notify_one();
+}
+
+/// Waits (at most `timeout_ms`) for the background checks; true when none is left.
+pub fn wait_for_cache_checks(timeout_ms: u64) -> bool {
+    let checker = checker();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut guard = lock(&checker.jobs);
+    while checker.pending.load(Ordering::Relaxed) > 0 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let (g, _) = checker.ready.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+        guard = g;
+    }
+    true
+}
+
+// -------------------------------------------------------------------------------------------- library
+
+/// Decodes sample files into [`Sample`]s, cached by path (one cache for the whole process).
+#[derive(Clone)]
+pub struct SampleLibrary {
+    cache_folder: PathBuf,
+    stream_above_seconds: f64,
+    share_content: bool,
+}
+
+impl Default for SampleLibrary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SampleLibrary {
+    pub fn new() -> Self {
+        Self {
+            cache_folder: default_cache_folder(),
+            stream_above_seconds: STREAM_ABOVE_SECONDS,
+            share_content: true,
+        }
+    }
+
+    pub fn with_cache_folder(folder: PathBuf) -> Self {
+        Self { cache_folder: folder, stream_above_seconds: STREAM_ABOVE_SECONDS, share_content: true }
+    }
+
+    /// Whether a decoded sample with the same audio as one already held reuses it.
+    pub fn with_content_sharing(mut self, share: bool) -> Self {
+        self.share_content = share;
+        self
+    }
+
+    pub fn with_stream_above_seconds(mut self, seconds: f64) -> Self {
+        self.stream_above_seconds = seconds;
+        self
+    }
+
+    pub fn cache_folder(&self) -> &Path {
+        &self.cache_folder
+    }
+
+    fn left_file(&self, disk: u64) -> PathBuf {
+        self.cache_folder.join(format!("{disk:016x}.L.pcm"))
+    }
+
+    fn right_file(&self, disk: u64) -> PathBuf {
+        self.cache_folder.join(format!("{disk:016x}.R.pcm"))
+    }
+
+    fn same_marker(&self, disk: u64) -> PathBuf {
+        self.cache_folder.join(format!("{disk:016x}.R.same"))
+    }
+
+    fn diff_marker(&self, disk: u64) -> PathBuf {
+        self.cache_folder.join(format!("{disk:016x}.R.diff"))
+    }
+
+    /// Loads a sample, decoding it once (the whole process shares the result).
+    pub fn load(&self, path: &Path) -> Option<Arc<Sample>> {
+        let canon = std::fs::canonicalize(path).ok()?;
+        let shared = shared();
+        {
+            let mut state = lock(&shared.state);
+            loop {
+                if let Some(sample) = state.samples.get(&canon).and_then(Weak::upgrade) {
+                    return Some(sample);
+                }
+                if !state.loading.contains(&canon) {
+                    state.loading.insert(canon.clone());
+                    break;
+                }
+                state = shared.done.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let loaded = self.load_uncached(&canon);
+        let mut state = lock(&shared.state);
+        state.loading.remove(&canon);
+        let result = loaded.map(|sample| {
+            let sample = if self.share_content {
+                let print = content_print(&sample);
+                match state.by_content.get(&print).and_then(Weak::upgrade) {
+                    Some(existing) if same_content(&existing, &sample) => existing,
+                    _ => {
+                        state.by_content.insert(print, Arc::downgrade(&sample));
+                        sample
+                    }
+                }
+            } else {
+                sample
+            };
+            state.samples.insert(canon.clone(), Arc::downgrade(&sample));
+            sample
+        });
+        shared.done.notify_all();
+        result
+    }
+
+    fn load_uncached(&self, path: &Path) -> Option<Arc<Sample>> {
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let key = file_key(path, extension)?;
+        let disk = key_hash(&key);
+        if let Some((sample, files, rate, frames)) = self.load_streamed(disk) {
+            let ok = if INLINE_CHECKS.load(Ordering::Relaxed) {
+                self.check_files(path, &files, rate, frames)
+            } else {
+                check_pcm_later(CheckJob {
+                    source: path.to_path_buf(),
+                    files: files.clone(),
+                    rate,
+                    frames,
+                    library: self.clone(),
+                });
+                true
+            };
+            if ok {
+                return Some(Arc::new(sample));
+            }
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let audio = sample_io::decode(&bytes, extension)?;
+        let mut sample = Sample::from_decoded(audio);
+        if extension.eq_ignore_ascii_case("wav") {
+            let frames = sample.frames() as i64;
+            if let Some((start, end)) = crate::wav::decode_smpl_loop(&bytes, frames) {
+                sample.loop_start = start;
+                sample.loop_end = end;
+            }
+            let x = sample_io::read_wav_extras(&bytes, frames);
+            sample.marker_starts = x.marker_starts;
+            sample.file_markers = x.cues;
+            sample.slice_markers = x.slice_markers;
+            sample.acid_beats = x.acid_beats;
+        }
+        if sample.sample_rate > 0.0 && sample.frames() as f64 / sample.sample_rate > self.stream_above_seconds {
+            if let Some(mut streamed) = self.store_streamed(disk, &sample) {
+                streamed.loop_start = sample.loop_start;
+                streamed.loop_end = sample.loop_end;
+                streamed.marker_starts = sample.marker_starts;
+                streamed.file_markers = sample.file_markers;
+                streamed.slice_markers = sample.slice_markers;
+                streamed.acid_beats = sample.acid_beats;
+                return Some(Arc::new(streamed));
+            }
+        }
+        Some(Arc::new(sample))
+    }
+
+    fn load_streamed(&self, disk: u64) -> Option<(Sample, Vec<PathBuf>, f64, i64)> {
+        let left_path = self.left_file(disk);
+        let (rate, frames) = read_pcm_shape(&left_path)?;
+        let left = Mapped::from_file(&left_path, cachecheck::pcm::HEADER_BYTES, frames as usize)?;
+        let same = self.same_marker(disk).exists();
+        let right_path = self.right_file(disk);
+        let right = if same {
+            Some(Channel::Mapped(left.clone()))
+        } else if right_path.exists() {
+            Some(Channel::Mapped(Mapped::from_file(&right_path, cachecheck::pcm::HEADER_BYTES, frames as usize)?))
+        } else {
+            None
+        };
+        let mut files = vec![left_path];
+        if !same && right.is_some() {
+            files.push(right_path);
+        }
+        Some((
+            Sample {
+                sample_rate: rate,
+                // the cache keeps the audio: every cached sample is float data
+                bits_per_sample: 32,
+                uses_floating_point_data: true,
+                left: Channel::Mapped(left),
+                right,
+                loop_start: -1,
+                loop_end: -1,
+                acid_beats: 0.0,
+                marker_starts: Vec::new(),
+                file_markers: Vec::new(),
+                slice_markers: 0,
+            },
+            files,
+            rate,
+            frames,
+        ))
+    }
+
+    fn store_streamed(&self, disk: u64, sample: &Sample) -> Option<Sample> {
+        std::fs::create_dir_all(&self.cache_folder).ok()?;
+        let left = self.left_file(disk);
+        write_pcm_channel(&left, sample.sample_rate, sample.left_data()).ok()?;
+        let right_path = self.right_file(disk);
+        let same = self.same_marker(disk);
+        let diff = self.diff_marker(disk);
+        match sample.right.as_ref() {
+            Some(right) if right.as_slice() == sample.left_data() => {
+                let _ = std::fs::remove_file(&right_path);
+                let _ = std::fs::File::create(&same);
+                let _ = std::fs::remove_file(&diff);
+            }
+            Some(right) => {
+                write_pcm_channel(&right_path, sample.sample_rate, right.as_slice()).ok()?;
+                let _ = std::fs::remove_file(&same);
+                let _ = std::fs::File::create(&diff);
+            }
+            None => {
+                let _ = std::fs::remove_file(&right_path);
+                let _ = std::fs::remove_file(&same);
+                let _ = std::fs::remove_file(&diff);
+            }
+        }
+        self.load_streamed(disk).map(|(sample, _, _, _)| sample)
+    }
+
+    /// Checks cache files in full; false when one failed.
+    fn check_files(&self, _source: &Path, files: &[PathBuf], rate: f64, frames: i64) -> bool {
+        for file in files {
+            let ok = if file.extension().and_then(|e| e.to_str()) == Some("str") {
+                verify_stretch_cache(file)
+            } else {
+                let file = match WholeFile::open(file) {
+                    Some(f) => f,
+                    None => return false,
+                };
+                cachecheck::pcm::verify(file.as_slice(), rate, frames, true) == Verdict::Ok
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A damaged cache: delete it, log it, decode again and hand the fresh sample to the handler.
+    fn handle_damage(&self, source: &Path, files: &[PathBuf], why: Verdict) -> Option<Arc<Sample>> {
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+        cachecheck::report_damaged(&source.to_string_lossy(), why, "decoded again");
+        Self::forget_shared(source);
+        let fresh = self.load(source);
+        if let Some(handler) = lock(&DAMAGED).as_ref() {
+            handler(source, files.first().map_or(Path::new(""), |f| f.as_path()), why, fresh.clone());
+        }
+        fresh
+    }
+
+    /// The sample when something already holds it loaded: never reads or decodes the file.
+    pub fn find_loaded(&self, path: &Path) -> Option<Arc<Sample>> {
+        let canon = std::fs::canonicalize(path).ok()?;
+        lock(&shared().state).samples.get(&canon).and_then(Weak::upgrade)
+    }
+
+    /// The file changed on disk: the next `load` reads it again.
+    pub fn forget(&self, path: &Path) {
+        Self::forget_shared(path);
+    }
+
+    pub fn forget_shared(path: &Path) {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            lock(&shared().state).samples.remove(&canon);
+        }
+    }
+
+    /// The first `seconds` mixed to mono, straight from the file (nothing cached).
+    pub fn read_mono(&self, path: &Path, seconds: f64) -> Option<(Vec<f32>, f64)> {
+        let bytes = std::fs::read(path).ok()?;
+        sample_io::read_mono(&bytes, sample_io::extension_of(&path.to_string_lossy()), seconds)
+    }
+
+    /// A time-stretched copy of `path`, cached by (file, ratio, method, semitones, options).
+    pub fn load_stretched(
+        &self,
+        path: &Path,
+        ratio: f64,
+        method: StretchMethod,
+        semitones: f64,
+        options: &StretchOptions,
+    ) -> Option<Arc<Sample>> {
+        let key = self.stretch_key(path, ratio, method, semitones, options, &[])?;
+        let source = self.load(path);
+        self.stretched(key, source, |s| {
+            time_stretch::time_stretch(&to_sample_data(s), ratio, method, semitones, options).map(|d| from_sample_data(d, s))
+        })
+    }
+
+    /// A time-stretched copy along a warp map.
+    pub fn load_stretched_mapped(
+        &self,
+        path: &Path,
+        map: &StretchMap,
+        method: StretchMethod,
+        semitones: f64,
+        options: &StretchOptions,
+    ) -> Option<Arc<Sample>> {
+        let key = self.stretch_key(path, 1.0, method, semitones, options, map)?;
+        let source = self.load(path);
+        self.stretched(key, source, |s| {
+            time_stretch::time_stretch_mapped(&to_sample_data(s), map, method, semitones, options).map(|d| from_sample_data(d, s))
+        })
+    }
+
+    /// A channel's precomputed span stretched by `ratio`, cached by the span's audio and `variant_key`.
+    pub fn load_stretched_span(
+        &self,
+        variant_key: &str,
+        span: &Sample,
+        ratio: f64,
+        method: StretchMethod,
+        semitones: f64,
+        options: &StretchOptions,
+    ) -> Option<Arc<Sample>> {
+        let mut h = fnv_samples(FNV_OFFSET, span.left_data());
+        if let Some(r) = span.right.as_ref() {
+            h = fnv_samples(h, r.as_slice());
+        }
+        let key = format!(
+            "span|{h:016x}|{}|{}|{}|{:016x}|{}|{:016x}|{:016x}|{}{}",
+            span.sample_rate.to_bits(),
+            span.frames(),
+            variant_key,
+            ratio.to_bits(),
+            method as i32,
+            semitones.to_bits(),
+            stretch_fingerprint(method),
+            time_stretch::stretch_options_key(options, method),
+            pro_fingerprint_key(method, options)
+        );
+        let source = Some(Arc::new(Sample {
+            sample_rate: span.sample_rate,
+            bits_per_sample: span.bits_per_sample,
+            uses_floating_point_data: span.uses_floating_point_data,
+            left: Channel::Memory(span.left_data().to_vec()),
+            right: span.right.as_ref().map(|r| Channel::Memory(r.as_slice().to_vec())),
+            loop_start: span.loop_start,
+            loop_end: span.loop_end,
+            acid_beats: span.acid_beats,
+            marker_starts: span.marker_starts.clone(),
+            file_markers: span.file_markers.clone(),
+            slice_markers: span.slice_markers,
+        }));
+        self.stretched(key, source, |s| {
+            time_stretch::time_stretch_span(&to_sample_data(s), ratio, method, semitones, options).map(|d| from_sample_data(d, s))
+        })
+    }
+
+    fn stretch_key(
+        &self,
+        path: &Path,
+        ratio: f64,
+        method: StretchMethod,
+        semitones: f64,
+        options: &StretchOptions,
+        map: &[(f64, f64)],
+    ) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut map_hash = FNV_OFFSET;
+        for (x, y) in map {
+            map_hash = fnv(map_hash, &x.to_bits().to_le_bytes());
+            map_hash = fnv(map_hash, &y.to_bits().to_le_bytes());
+        }
+        Some(format!(
+            "{}|{}|{}|{:016x}|{}|{:016x}|{:016x}|{}|{:016x}{}",
+            canon.to_string_lossy(),
+            meta.len(),
+            modified,
+            ratio.to_bits(),
+            method as i32,
+            semitones.to_bits(),
+            stretch_fingerprint(method),
+            time_stretch::stretch_options_key(options, method),
+            map_hash,
+            pro_fingerprint_key(method, options)
+        ))
+    }
+
+    fn stretched(
+        &self,
+        key: String,
+        source: Option<Arc<Sample>>,
+        compute: impl FnOnce(&Sample) -> Option<Sample>,
+    ) -> Option<Arc<Sample>> {
+        if let Some(s) = lock(&shared().state).stretched.get(&key) {
+            return Some(s.clone());
+        }
+        let file = self.cache_folder.join(format!("{:016x}.str", key_hash(&key)));
+        if let Some(sample) = read_stretch_cache(&file) {
+            let sample = Arc::new(sample);
+            lock(&shared().state).stretched.insert(key, sample.clone());
+            return Some(sample);
+        }
+        // a damaged copy is deleted and made again
+        if file.exists() && !verify_stretch_cache(&file) {
+            let _ = std::fs::remove_file(&file);
+        }
+        let source = source?;
+        let out = compute(&source)?;
+        let _ = std::fs::create_dir_all(&self.cache_folder);
+        let _ = write_stretch_cache(&file, &out);
+        let out = Arc::new(out);
+        lock(&shared().state).stretched.insert(key, out.clone());
+        Some(out)
+    }
+
+    /// What the process's caches hold now.
+    pub fn memory_use() -> MemoryUse {
+        let state = lock(&shared().state);
+        let mut use_ = MemoryUse::default();
+        for sample in state.samples.values().filter_map(Weak::upgrade) {
+            use_.samples += 1;
+            for channel in std::iter::once(&sample.left).chain(sample.right.as_ref()) {
+                if channel.is_mapped() {
+                    use_.mapped_bytes += channel.bytes();
+                } else {
+                    use_.sample_bytes += channel.bytes();
+                }
+            }
+            if sample.left.is_mapped() || sample.right.as_ref().is_some_and(Channel::is_mapped) {
+                use_.mapped_samples += 1;
+            }
+        }
+        for sample in state.stretched.values() {
+            use_.stretched += 1;
+            use_.stretched_bytes += sample.left.bytes() + sample.right.as_ref().map_or(0, Channel::bytes);
+        }
+        use_
+    }
+
+    /// Deletes the least recently written `*.pcm` cache files down to 3/4 of `limit`; returns the bytes left.
+    pub fn prune_pcm_cache(folder: &Path, limit: u64) -> u64 {
+        prune(folder, "pcm", limit)
+    }
+
+    /// The same for the stretched copies (`*.str`).
+    pub fn prune_stretch_cache(folder: &Path, limit: u64) -> u64 {
+        prune(folder, "str", limit)
+    }
+}
+
+fn to_sample_data(s: &Sample) -> SampleData {
+    SampleData {
+        sample_rate: s.sample_rate,
+        left: s.left_data().to_vec(),
+        right: s.right_data().to_vec(),
+        acid_beats: s.acid_beats,
+        loop_start: s.loop_start,
+        loop_end: s.loop_end,
+        ..SampleData::default()
+    }
+}
+
+fn from_sample_data(d: SampleData, like: &Sample) -> Sample {
+    Sample {
+        sample_rate: d.sample_rate,
+        bits_per_sample: like.bits_per_sample,
+        uses_floating_point_data: like.uses_floating_point_data,
+        left: Channel::Memory(d.left),
+        right: if d.right.is_empty() { None } else { Some(Channel::Memory(d.right)) },
+        loop_start: d.loop_start,
+        loop_end: d.loop_end,
+        acid_beats: d.acid_beats,
+        marker_starts: like.marker_starts.clone(),
+        file_markers: like.file_markers.clone(),
+        slice_markers: like.slice_markers,
+    }
+}
+
+fn touch_pages(data: &[f32], from: usize, to: usize) -> f32 {
+    if from >= to || to > data.len() {
+        return 0.0;
+    }
+    let step = 4096 / std::mem::size_of::<f32>();
+    let mut sum = 0.0f32;
+    let mut i = from;
+    while i < to {
+        // SAFETY: `i < to <= data.len()` is checked above.
+        sum += unsafe { std::ptr::read_volatile(&data[i]) };
+        i += step;
+    }
+    sum
+}
+
+/// Brings in from disk the range `[from_seconds, to_seconds)` of a mapped sample.
+/// Port of `lynx::prefetchSample` from `SampleLibrary.cpp`.
+pub fn prefetch_sample(sample: &Sample, from_seconds: f64, to_seconds: f64) {
+    let is_mapped = sample.left.is_mapped() || sample.right.as_ref().is_some_and(Channel::is_mapped);
+    if !is_mapped || sample.sample_rate <= 0.0 || sample.frames() == 0 {
+        return;
+    }
+    let frames = sample.frames() as f64;
+    let from = (from_seconds * sample.sample_rate).clamp(0.0, frames) as usize;
+    let to = (to_seconds * sample.sample_rate).clamp(0.0, frames) as usize;
+    let _ = touch_pages(sample.left_data(), from, to);
+    if sample.is_stereo() {
+        let _ = touch_pages(sample.right_data(), from, to);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct Temp {
+        dir: PathBuf,
+    }
+
+    impl Temp {
+        fn new() -> Self {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lynx-formats-d-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+        fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+        fn cache(&self) -> PathBuf {
+            self.dir.join("cache")
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const MP3: &[u8] = include_bytes!("../../lynx-codecs/tests/fixtures/cbr128_header.mp3");
+
+    #[test]
+    fn loads_once_and_streams_to_the_disk_cache() {
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        let first = library.load(&path).expect("loads");
+        assert!(first.frames() > 0 && first.is_stereo());
+        assert!(first.left.is_mapped());
+        assert!(first.right.as_ref().is_some_and(Channel::is_mapped));
+        assert!(library.find_loaded(&path).is_some());
+        let again = library.load(&path).expect("cached");
+        assert!(Arc::ptr_eq(&first, &again));
+
+        let disk = key_hash(&file_key(&path, "mp3").unwrap());
+        let left = temp.cache().join(format!("{disk:016x}.L.pcm"));
+        assert!(left.exists());
+        assert!(verify_pcm_channel(&left));
+        let other = SampleLibrary::with_cache_folder(temp.cache());
+        let read_back = other.load(&path).expect("from cache");
+        assert_eq!(read_back.frames(), first.frames());
+        assert_eq!(read_back.left_data(), first.left_data());
+        assert!(read_back.left.is_mapped());
+
+        library.forget(&path);
+        assert!(library.find_loaded(&path).is_none());
+        assert!(library.load(&path).is_some());
+    }
+
+    #[test]
+    fn a_stereo_file_with_equal_channels_keeps_one() {
+        let temp = Temp::new();
+        let path = temp.file("same.flac", include_bytes!("../tests/fixtures/same.flac"));
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        let sample = library.load(&path).expect("loads");
+        assert!(sample.is_stereo());
+        assert_eq!(sample.left_data(), sample.right_data());
+        let disk = key_hash(&file_key(&path, "flac").unwrap());
+        assert!(temp.cache().join(format!("{disk:016x}.R.same")).exists());
+        assert!(!temp.cache().join(format!("{disk:016x}.R.pcm")).exists());
+        // read back: the right channel is the left one
+        library.forget(&path);
+        let again = library.load(&path).expect("from cache");
+        assert!(again.is_stereo());
+        assert_eq!(again.left_data(), again.right_data());
+    }
+
+    #[test]
+    fn a_stereo_file_with_different_channels_keeps_both() {
+        let temp = Temp::new();
+        let path = temp.file("tone.wv", include_bytes!("../tests/fixtures/tone.wv"));
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        let sample = library.load(&path).expect("loads");
+        assert!(sample.is_stereo());
+        assert_ne!(sample.left_data(), sample.right_data());
+        let disk = key_hash(&file_key(&path, "wv").unwrap());
+        assert!(temp.cache().join(format!("{disk:016x}.R.diff")).exists());
+        assert!(temp.cache().join(format!("{disk:016x}.R.pcm")).exists());
+    }
+
+    #[test]
+    fn a_damaged_cache_is_decoded_again() {
+        set_inline_cache_checks(true);
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        let first = library.load(&path).expect("loads");
+        let disk = key_hash(&file_key(&path, "mp3").unwrap());
+        let left = temp.cache().join(format!("{disk:016x}.L.pcm"));
+        let bytes = std::fs::read(&left).unwrap();
+        std::fs::write(&left, &bytes[..bytes.len() - 8]).unwrap();
+        assert!(!verify_pcm_channel(&left));
+        library.forget(&path);
+        let again = library.load(&path).expect("decodes again");
+        assert_eq!(again.frames(), first.frames());
+        assert!(verify_pcm_channel(&left));
+    }
+
+    #[test]
+    fn content_is_shared_between_copies() {
+        let temp = Temp::new();
+        let a = temp.file("a.mp3", MP3);
+        let b = temp.file("b.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let sa = library.load(&a).expect("a");
+        let sb = library.load(&b).expect("b");
+        assert!(Arc::ptr_eq(&sa, &sb));
+    }
+
+    #[test]
+    fn stretches_and_caches_the_result() {
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let source = library.load(&path).expect("loads");
+        let options = StretchOptions::default();
+        let stretched = library
+            .load_stretched(&path, 2.0, StretchMethod::General, 0.0, &options)
+            .expect("stretches");
+        let expected = (source.frames() as f64 * 2.0).round() as usize;
+        assert!((stretched.frames() as i64 - expected as i64).abs() <= 2);
+        let again = library.load_stretched(&path, 2.0, StretchMethod::General, 0.0, &options).expect("cached");
+        assert!(Arc::ptr_eq(&stretched, &again));
+        let str_file = std::fs::read_dir(temp.cache())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("str"))
+            .expect("str file");
+        assert!(verify_stretch_cache(&str_file));
+        // a damaged copy is made again
+        let bytes = std::fs::read(&str_file).unwrap();
+        std::fs::write(&str_file, &bytes[..bytes.len() - 8]).unwrap();
+        assert!(!verify_stretch_cache(&str_file));
+        lock(&shared().state).stretched.clear();
+        let rebuilt = library
+            .load_stretched(&path, 2.0, StretchMethod::General, 0.0, &options)
+            .expect("rebuilt");
+        assert_eq!(rebuilt.frames(), stretched.frames());
+        assert!(verify_stretch_cache(&str_file));
+    }
+
+    #[test]
+    fn stretches_a_span() {
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let source = library.load(&path).expect("loads");
+        let options = StretchOptions::default();
+        let span = library
+            .load_stretched_span("v1", &source, 1.5, StretchMethod::General, 0.0, &options)
+            .expect("stretches");
+        assert!(span.frames() > source.frames());
+        let again = library
+            .load_stretched_span("v1", &source, 1.5, StretchMethod::General, 0.0, &options)
+            .expect("cached");
+        assert!(Arc::ptr_eq(&span, &again));
+    }
+
+    #[test]
+    fn the_stretch_fingerprint_is_per_method() {
+        let general = stretch_fingerprint(StretchMethod::General);
+        assert_eq!(general, stretch_fingerprint(StretchMethod::General)); // cached
+        assert_ne!(general, stretch_fingerprint(StretchMethod::Mono));
+    }
+
+    #[test]
+    fn complex_pro_has_its_own_separate_fingerprint() {
+        let plain = StretchOptions::default();
+        let mut pro = StretchOptions::default();
+        pro.modes.complex_pro = true;
+        // only Complex Pro gets the separate print; plain Complex and other methods get none
+        assert_eq!(pro_fingerprint_key(StretchMethod::Complex, &plain), "");
+        assert_eq!(pro_fingerprint_key(StretchMethod::General, &pro), "");
+        let key = pro_fingerprint_key(StretchMethod::Complex, &pro);
+        assert!(key.starts_with("|pf"), "{key}");
+        assert_eq!(key.len(), 3 + 16);
+        assert_eq!(key, pro_fingerprint_key(StretchMethod::Complex, &pro)); // printed once, cached
+        assert_ne!(pro_fingerprint(), 0);
+        assert_ne!(pro_fingerprint(), stretch_fingerprint(StretchMethod::Complex));
+        // and it is in the stretch cache key itself, separately from the options key
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let plain_key = library.stretch_key(&path, 1.5, StretchMethod::Complex, 0.0, &plain, &[]).unwrap();
+        let pro_key = library.stretch_key(&path, 1.5, StretchMethod::Complex, 0.0, &pro, &[]).unwrap();
+        assert!(!plain_key.contains("|pf"), "{plain_key}");
+        assert!(pro_key.contains(&key), "{pro_key}");
+        assert_ne!(plain_key, pro_key);
+    }
+
+    #[test]
+    fn a_large_file_streams_through_the_disk_cache() {
+        const FRAMES: usize = 1_500_000; // ~34 s at 44.1 kHz: above the default streaming threshold
+        fn sample(i: usize, c: usize) -> i16 {
+            ((((i * 31 + c * 997) % 4001) as i32 - 2000) * 12) as i16
+        }
+        fn u16be(v: &mut Vec<u8>, x: u16) {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        fn u32be(v: &mut Vec<u8>, x: u32) {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        fn chunk(v: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
+            v.extend_from_slice(id);
+            u32be(v, body.len() as u32);
+            v.extend_from_slice(body);
+            if body.len() & 1 != 0 {
+                v.push(0);
+            }
+        }
+        // a 44 100 Hz stereo 16-bit AIFF (the format sample_io decodes by content)
+        let mut comm = Vec::new();
+        u16be(&mut comm, 2);
+        u32be(&mut comm, FRAMES as u32);
+        u16be(&mut comm, 16);
+        comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]); // 44100 in extended80
+        let mut pcm = Vec::with_capacity(FRAMES * 4);
+        for i in 0..FRAMES {
+            for c in 0..2 {
+                u16be(&mut pcm, sample(i, c) as u16);
+            }
+        }
+        let mut ssnd = Vec::with_capacity(pcm.len() + 8);
+        u32be(&mut ssnd, 0);
+        u32be(&mut ssnd, 0);
+        ssnd.extend_from_slice(&pcm);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"AIFF");
+        chunk(&mut body, b"COMM", &comm);
+        chunk(&mut body, b"SSND", &ssnd);
+        let mut bytes = Vec::with_capacity(body.len() + 8);
+        bytes.extend_from_slice(b"FORM");
+        u32be(&mut bytes, body.len() as u32);
+        bytes.extend_from_slice(&body);
+
+        let check = |s: &Sample| {
+            assert_eq!(s.frames(), FRAMES);
+            assert_eq!(s.sample_rate, 44100.0);
+            for i in [0, 1, FRAMES / 2, FRAMES - 1] {
+                assert_eq!(s.left_data()[i], sample(i, 0) as f32 / 32768.0, "left {i}");
+                assert_eq!(s.right_data()[i], sample(i, 1) as f32 / 32768.0, "right {i}");
+            }
+        };
+
+        let temp = Temp::new();
+        let path = temp.file("big.aiff", &bytes);
+        let library = SampleLibrary::with_cache_folder(temp.cache()).with_content_sharing(false);
+        let first = library.load(&path).expect("large file loads");
+        check(&first);
+        assert!(first.left.is_mapped() && first.right.as_ref().is_some_and(Channel::is_mapped));
+        let disk = key_hash(&file_key(&path, "aiff").unwrap());
+        let left = temp.cache().join(format!("{disk:016x}.L.pcm"));
+        assert_eq!(std::fs::metadata(&left).unwrap().len() as usize, cachecheck::pcm::HEADER_BYTES + FRAMES * 4);
+        assert!(verify_pcm_channel(&left));
+        // read back from the disk cache alone: still mapped, still exact at both ends
+        library.forget(&path);
+        let again = library.load(&path).expect("large file from cache");
+        check(&again);
+        assert!(again.left.is_mapped());
+        assert_eq!(again.left_data(), first.left_data());
+    }
+
+    #[test]
+    fn prunes_the_caches_to_the_limit() {
+        let temp = Temp::new();
+        std::fs::create_dir_all(temp.cache()).unwrap();
+        for i in 0..4 {
+            std::fs::write(temp.cache().join(format!("{i}.pcm")), vec![0u8; 1000]).unwrap();
+        }
+        let left = SampleLibrary::prune_pcm_cache(&temp.cache(), 2000);
+        assert!(left <= 1500);
+        assert_eq!(std::fs::read_dir(temp.cache()).unwrap().count(), 1);
+        std::fs::write(temp.cache().join("x.str"), vec![0u8; 1000]).unwrap();
+        assert!(SampleLibrary::prune_stretch_cache(&temp.cache(), 500) <= 500);
+        assert!(!temp.cache().join("x.str").exists());
+    }
+
+    #[test]
+    fn memory_use_counts_mapped_and_memory_samples() {
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        let sample = library.load(&path).expect("loads");
+        let use_ = SampleLibrary::memory_use();
+        assert!(use_.samples >= 1);
+        assert!(use_.mapped_bytes >= sample.left.bytes() as i64);
+        prefetch_sample(&sample, 0.0, 0.5);
+    }
+
+    #[test]
+    fn wav_load_reads_smpl_loop_and_extras() {
+        let temp = Temp::new();
+        // Build a 100-frame mono 16-bit WAV with smpl + acid + cue chunks.
+        let mut body = b"WAVE".to_vec();
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&44100u32.to_le_bytes());
+        fmt.extend_from_slice(&88200u32.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        body.extend_from_slice(&fmt);
+
+        let data = vec![0u8; 200];
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+
+        let mut smpl = vec![0u8; 36 + 24];
+        smpl[28..32].copy_from_slice(&1u32.to_le_bytes());
+        smpl[36 + 8..36 + 12].copy_from_slice(&12u32.to_le_bytes());
+        smpl[36 + 12..36 + 16].copy_from_slice(&79u32.to_le_bytes());
+        body.extend_from_slice(b"smpl");
+        body.extend_from_slice(&(smpl.len() as u32).to_le_bytes());
+        body.extend_from_slice(&smpl);
+
+        let mut acid = vec![0u8; 24];
+        acid[12..16].copy_from_slice(&4u32.to_le_bytes());
+        acid[20..24].copy_from_slice(&120.0f32.to_le_bytes());
+        body.extend_from_slice(b"acid");
+        body.extend_from_slice(&(acid.len() as u32).to_le_bytes());
+        body.extend_from_slice(&acid);
+
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&body);
+
+        let path = temp.file("looped.wav", &wav);
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let sample = library.load(&path).expect("loads wav");
+        assert_eq!(sample.loop_start, 12);
+        assert_eq!(sample.loop_end, 80);
+        assert_eq!(sample.acid_beats, 4.0);
+    }
+}

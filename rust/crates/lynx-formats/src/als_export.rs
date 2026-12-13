@@ -51,6 +51,61 @@ fn effect_tag(kind: &str) -> &str {
     }
 }
 
+/// The multisample zones as the `Player/MultiSampleMap` the importer reads (key/velocity ranges,
+/// tuning, pan and the sample's sustain loop).
+fn zones_xml(song: &dyn ProjectSource, inst: &crate::model::InstrumentInfo) -> String {
+    if inst.zones.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<Player><MultiSampleMap><SampleParts>");
+    for z in &inst.zones {
+        let (loop_start, loop_end) = song
+            .samples()
+            .get(z.sample)
+            .map(|s| (s.loop_start.unwrap_or(0), s.loop_end.unwrap_or(0)))
+            .unwrap_or((0, 0));
+        out.push_str(&format!(
+            "<MultiSamplePart>{}<RootKey Value=\"{}\"/><KeyRange><Min Value=\"{}\"/><Max Value=\"{}\"/></KeyRange>\
+             <VelocityRange><Min Value=\"{}\"/><Max Value=\"{}\"/></VelocityRange><Detune Value=\"{}\"/><Pan Value=\"{}\"/>\
+             <SustainLoop><Mode Value=\"{}\"/><Start Value=\"{loop_start}\"/><End Value=\"{loop_end}\"/></SustainLoop></MultiSamplePart>",
+            sample_ref_xml(song, z.sample),
+            z.root_key,
+            z.low_key,
+            z.high_key,
+            z.low_velocity,
+            z.high_velocity,
+            z.tune * 100.0,
+            z.pan,
+            if loop_end > loop_start { 1 } else { 0 }
+        ));
+    }
+    out.push_str("</SampleParts></MultiSampleMap></Player>");
+    out
+}
+
+/// The volume envelope in Live's millisecond ADSR shape (attack / decay / sustain / release), the
+/// inverse of the importer's `envelope_points`.
+fn envelope_xml(env: &crate::model::EnvelopeInfo, bpm: f64) -> String {
+    let ms = |ticks: i32| ticks as f64 / als::PPQ as f64 * 60_000.0 / bpm.max(1.0);
+    let at = |i: usize| env.points.get(i).map(|p| p.0).unwrap_or(0);
+    let attack = at(1);
+    let (decay, sustain, release) = if env.points.len() >= 4 {
+        (at(2) - attack, env.points[2].1 as f64 / 64.0, at(3) - at(2))
+    } else if env.points.len() == 3 {
+        (at(2) - attack, env.points[2].1 as f64 / 64.0, 0)
+    } else {
+        (0, env.sustain as f64 / 64.0, 0)
+    };
+    format!(
+        "<VolumeAndPan><Envelope><AttackTime><Manual Value=\"{}\"/></AttackTime><DecayTime><Manual Value=\"{}\"/></DecayTime>\
+         <SustainLevel><Manual Value=\"{}\"/></SustainLevel><ReleaseTime><Manual Value=\"{}\"/></ReleaseTime></Envelope></VolumeAndPan>",
+        ms(attack),
+        ms(decay.max(0)),
+        sustain.clamp(0.0, 1.0),
+        ms(release.max(0))
+    )
+}
+
 fn device_xml(
     song: &dyn ProjectSource,
     tag: &str,
@@ -59,8 +114,12 @@ fn device_xml(
     plugin: Option<&str>,
     sample: Option<usize>,
     extra: &str,
+    enabled: Option<bool>,
 ) -> String {
     let mut out = format!("<{tag}><UserName Value=\"{}\"/>", escape(name));
+    if let Some(on) = enabled {
+        out.push_str(&format!("<On><Manual Value=\"{on}\"/></On>"));
+    }
     for (k, v) in params {
         out.push_str(&param_xml(k, v));
     }
@@ -107,7 +166,7 @@ fn track_kind_text(kind: TrackKind) -> &'static str {
     }
 }
 
-fn marker_action_text(action: &MarkerAction) -> String {
+pub(crate) fn marker_action_text(action: &MarkerAction) -> String {
     match action {
         MarkerAction::Normal => "normal".into(),
         MarkerAction::TimeSignature => "timesig".into(),
@@ -155,11 +214,27 @@ fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str, returns: &[us
         })
         .collect();
     format!(
-        "<Mixer><Volume><Manual Value=\"{volume}\"/>{volume_target}</Volume><Pan><Manual Value=\"{pan}\"/>{pan_target}</Pan>\
+        "<Mixer LynxInvertPhase=\"{}\" LynxSwapChannels=\"{}\" LynxEffectsOn=\"{}\"><Volume><Manual Value=\"{volume}\"/>{volume_target}</Volume><Pan><Manual Value=\"{pan}\"/>{pan_target}</Pan>\
          <Speaker><Manual Value=\"{}\"/></Speaker><SoloSink Value=\"{}\"/><Sends>{sends}</Sends>{extra}</Mixer>",
+        m.map(|m| m.invert_phase).unwrap_or(false),
+        m.map(|m| m.swap_channels).unwrap_or(false),
+        m.map(|m| m.effects_on).unwrap_or(false),
         if muted { "false" } else { "true" },
         if solo { "true" } else { "false" }
     )
+}
+
+fn automation_envelope_xml(i: usize, lane: &crate::model::AutomationLane) -> String {
+    let mut out = format!(
+        "<AutomationEnvelope LynxMuted=\"{}\"><EnvelopeTarget><PointeeId Value=\"auto_{i}\"/></EnvelopeTarget><LynxName Value=\"{}\"/><Automation><Events>",
+        lane.muted,
+        escape(&lane.name)
+    );
+    for (tick, value) in &lane.points {
+        out.push_str(&format!("<FloatEvent Time=\"{}\" Value=\"{}\"/>", *tick as f64 / als::PPQ as f64, value));
+    }
+    out.push_str("</Events></Automation></AutomationEnvelope>");
+    out
 }
 
 /// The model as an ALS XML document.
@@ -175,6 +250,13 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     if !info.comments.is_empty() {
         out.push_str(&format!("<Description Value=\"{}\"/>", escape(&info.comments)));
     }
+    out.push_str(&format!(
+        "<LynxSongInfo Genre=\"{}\" Url=\"{}\" KeyRoot=\"{}\" KeyMinor=\"{}\"/>",
+        escape(&info.genre),
+        escape(&info.url),
+        info.key_root,
+        info.key_minor
+    ));
 
     // Which track owns each channel (its mixer track's row).
     let track_of_channel = |channel: usize| -> usize {
@@ -187,35 +269,38 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     let returns = returns_of(song);
     // Automation target ids, one per lane.
     let auto_id = |i: usize| format!("auto_{i}");
-    // The extra parameter elements that carry an AutomationTarget for the envelope.
-    let mut auto_params: Vec<Vec<String>> = vec![Vec::new(); song.tracks().len().max(1)];
-    // Effect parameters of a return track's own devices go to that return track.
-    let mut return_params: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
+    // The extra parameter elements that carry an AutomationTarget for the envelope, attached to the
+    // device (channel instrument or insert effect slot) the lane drives, with its parameter index.
+    let mut channel_auto: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
+    let mut effect_auto: std::collections::BTreeMap<(usize, usize), Vec<String>> = std::collections::BTreeMap::new();
+    let mut loose_main: Vec<String> = Vec::new();
     // Mixer volume / pan targets ride on the Mixer's own Volume / Pan elements, not on a device parameter.
     let mut mixer_targets: Vec<(AutomationTarget, String)> = Vec::new();
     for (i, lane) in song.automations().iter().enumerate() {
+        let param_index = match lane.target {
+            AutomationTarget::ChannelParam { param, .. } | AutomationTarget::EffectParam { param, .. } => param,
+            _ => 0,
+        };
+        let xml = format!(
+            "<Param Name=\"automation_{i}\" LynxParamIndex=\"{param_index}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>",
+            auto_id(i)
+        );
         match lane.target {
             AutomationTarget::MixerVolume { .. } | AutomationTarget::MixerPan { .. } => {
                 mixer_targets.push((lane.target, auto_id(i)));
             }
-            AutomationTarget::EffectParam { insert, .. } if returns.contains(&insert) => {
-                return_params.entry(insert).or_default().push(format!(
-                    "<Param Name=\"automation_{i}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>",
-                    auto_id(i)
-                ));
+            AutomationTarget::EffectParam { insert, slot, .. } => {
+                effect_auto.entry((insert, slot as usize)).or_default().push(xml);
             }
-            _ => {
-                let row = match lane.target {
-                    AutomationTarget::ChannelParam { channel, .. } => track_of_channel(channel),
-                    AutomationTarget::EffectParam { insert, .. } => insert.saturating_sub(1),
-                    _ => 0,
-                };
-                let at = if row < auto_params.len() { row } else { 0 };
-                auto_params[at]
-                    .push(format!("<Param Name=\"automation_{i}\"><Manual Value=\"0\"/><AutomationTarget Id=\"{}\"/></Param>", auto_id(i)));
+            AutomationTarget::ChannelParam { channel, .. } => {
+                channel_auto.entry(channel).or_default().push(xml);
             }
+            AutomationTarget::Tempo => loose_main.push(xml),
         }
     }
+    let effect_auto_xml = |insert: usize, slot: usize| -> String {
+        effect_auto.get(&(insert, slot)).map(|v| v.concat()).unwrap_or_default()
+    };
 
     // Main track: tempo, meter, master mixer and its effects.
     let main_mixer = format!(
@@ -228,16 +313,17 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     );
     let mut main_devices = String::new();
     if let Some(master) = song.mixer_inserts().iter().find(|m| m.index == 0) {
-        for fx in &master.effects {
+        for (slot, fx) in master.effects.iter().enumerate() {
             let tag = effect_tag(&fx.kind);
             if tag.is_empty() && fx.name.is_empty() {
                 continue;
             }
             let tag = if tag.is_empty() { "PluginDevice" } else { tag };
-            main_devices.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
+            let extra = effect_auto_xml(0, slot);
+            main_devices.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, &extra, Some(fx.enabled)));
         }
     }
-    main_devices.push_str(&auto_params.first().map(|v| v.concat()).unwrap_or_default());
+    main_devices.push_str(&loose_main.concat());
     out.push_str(&format!(
         "<MainTrack><DeviceChain><DeviceChain><Devices>{main_devices}</Devices></DeviceChain>{}</DeviceChain></MainTrack>\n",
         mixer_xml(song, 0, &main_mixer, &returns_of(song), &mixer_targets)
@@ -276,7 +362,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         let colour = track.map(|t| t.arrangement).unwrap_or(0);
         let _ = colour;
         if let Some(t) = track {
-            if let Some(ch) = t_colour(song, row) {
+            if let Some(ch) = t_colour(song, insert) {
                 out.push_str(&format!("<Color Value=\"{}\"/>", als::colour_index(ch)));
             }
         }
@@ -298,26 +384,43 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             out.push_str("<AudioOutputRouting><Target Value=\"AudioOut/Main\"/></AudioOutputRouting>");
         }
         out.push_str("<DeviceChain><Devices>");
-        for (ci, (_, ch)) in row_channels.iter().enumerate() {
+        for &(global, ch) in row_channels.iter() {
             if let Some(inst) = ch.instrument.and_then(|i| song.instruments().get(i)) {
                 let tag = instrument_tag(&inst.kind);
                 let plugin = inst.parameters.get("plugin_name").and_then(|v| match v {
                     ParamValue::Text(t) => Some(t.as_str()),
                     _ => None,
                 });
-                let sample = inst.zones.first().map(|z| z.sample);
-                let extra = if ci == 0 { auto_params.get(row).map(|v| v.concat()).unwrap_or_default() } else { String::new() };
+                let use_zones = !inst.zones.is_empty() && (inst.zones.len() > 1 || tag == "OriginalSimpler" || tag == "DrumGroupDevice");
+                let sample = if use_zones { None } else { inst.zones.first().map(|z| z.sample) };
+                let mut extra = String::new();
+                if use_zones {
+                    extra.push_str(&zones_xml(song, inst));
+                }
+                if let Some(env) = &inst.volume_envelope {
+                    extra.push_str(&envelope_xml(env, info.bpm));
+                }
+                if let Some(v) = channel_auto.get(&global) {
+                    extra.push_str(&v.concat());
+                }
                 if tag.is_empty() {
-                    out.push_str(&device_xml(song, "PluginDevice", &inst.name, &inst.parameters, plugin.or(Some(inst.name.as_str())), sample, &extra));
+                    out.push_str(&device_xml(song, "PluginDevice", &inst.name, &inst.parameters, plugin.or(Some(inst.name.as_str())), sample, &extra, None));
                 } else {
-                    out.push_str(&device_xml(song, tag, &inst.name, &inst.parameters, plugin, sample, &extra));
+                    out.push_str(&device_xml(song, tag, &inst.name, &inst.parameters, plugin, sample, &extra, None));
                 }
             }
         }
-        for fx in song.mixer_inserts().iter().find(|m| m.index == insert).map(|m| &m.effects).into_iter().flatten() {
+        for (slot, fx) in song
+            .mixer_inserts()
+            .iter()
+            .find(|m| m.index == insert)
+            .map(|m| m.effects.iter().enumerate().collect::<Vec<_>>())
+            .unwrap_or_default()
+        {
             let tag = effect_tag(&fx.kind);
             let tag = if tag.is_empty() { "PluginDevice" } else { tag };
-            out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
+            let extra = effect_auto_xml(insert, slot);
+            out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, &extra, Some(fx.enabled)));
         }
         out.push_str("</Devices></DeviceChain>");
         out.push_str(&mixer_xml(song, insert, "", &returns_of(song), &mixer_targets));
@@ -362,14 +465,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             if lane_row != row {
                 continue;
             }
-            out.push_str(&format!(
-                "<AutomationEnvelope><EnvelopeTarget><PointeeId Value=\"{}\"/></EnvelopeTarget><Automation><Events>",
-                auto_id(i)
-            ));
-            for (tick, value) in &lane.points {
-                out.push_str(&format!("<FloatEvent Time=\"{}\" Value=\"{}\"/>", *tick as f64 / als::PPQ as f64, value));
-            }
-            out.push_str("</Events></Automation></AutomationEnvelope>");
+            out.push_str(&automation_envelope_xml(i, lane));
         }
         out.push_str("</Envelopes></AutomationEnvelopes>");
         out.push_str(&format!("</{tag}>\n"));
@@ -380,15 +476,19 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         out.push_str(&format!("<ReturnTrack Id=\"return{k}\" LynxInsert=\"{r}\">"));
         out.push_str(&track_name_xml(&name));
         out.push_str("<DeviceChain><DeviceChain><Devices>");
+        let effect_count = song.mixer_inserts().iter().find(|m| m.index == *r).map(|m| m.effects.len()).unwrap_or(0);
         if let Some(insert) = song.mixer_inserts().iter().find(|m| m.index == *r) {
-            for fx in &insert.effects {
+            for (slot, fx) in insert.effects.iter().enumerate() {
                 let tag = effect_tag(&fx.kind);
                 let tag = if tag.is_empty() { "PluginDevice" } else { tag };
-                out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, ""));
+                let extra = effect_auto_xml(*r, slot);
+                out.push_str(&device_xml(song, tag, &fx.name, &fx.parameters, Some(&fx.name), None, &extra, Some(fx.enabled)));
             }
         }
-        if let Some(extra) = return_params.get(r) {
-            out.push_str(&extra.concat());
+        // Lanes whose slot has no effect ride loose (the importer registers their target and skips them).
+        for ((lr, slot), xml) in effect_auto.iter().filter(|((lr, slot), _)| *lr == *r && *slot >= effect_count) {
+            let _ = (lr, slot);
+            out.push_str(&xml.concat());
         }
         out.push_str("</Devices></DeviceChain>");
         out.push_str(&mixer_xml(song, *r, "", &[], &mixer_targets));
@@ -405,14 +505,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             if !own {
                 continue;
             }
-            out.push_str(&format!(
-                "<AutomationEnvelope><EnvelopeTarget><PointeeId Value=\"{}\"/></EnvelopeTarget><Automation><Events>",
-                auto_id(i)
-            ));
-            for (tick, value) in &lane.points {
-                out.push_str(&format!("<FloatEvent Time=\"{}\" Value=\"{}\"/>", *tick as f64 / als::PPQ as f64, value));
-            }
-            out.push_str("</Events></Automation></AutomationEnvelope>");
+            out.push_str(&automation_envelope_xml(i, lane));
         }
         out.push_str("</Envelopes></AutomationEnvelopes>");
         out.push_str("</ReturnTrack>\n");
@@ -432,6 +525,19 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         ));
     }
     out.push_str("</Locators></Locators>");
+    let other_sections: Vec<_> = song.sections().iter().filter(|s| s.name != "Loop").collect();
+    if !other_sections.is_empty() {
+        out.push_str("<LynxSections>");
+        for s in &other_sections {
+            out.push_str(&format!(
+                "<LynxSection Start=\"{}\" Length=\"{}\" Name=\"{}\"/>",
+                s.start,
+                s.length,
+                escape(&s.name)
+            ));
+        }
+        out.push_str("</LynxSections>");
+    }
     if let Some(loop_section) = song.sections().iter().find(|s| s.name == "Loop") {
         out.push_str(&format!(
             "<Transport><LoopStart Value=\"{}\"/><LoopLength Value=\"{}\"/><LoopOn Value=\"true\"/></Transport>",
@@ -443,8 +549,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     out
 }
 
-fn t_colour(song: &dyn ProjectSource, row: usize) -> Option<u32> {
-    let insert = row + 1;
+fn t_colour(song: &dyn ProjectSource, insert: usize) -> Option<u32> {
     let m = song.mixer_inserts().iter().find(|m| m.index == insert)?;
     if m.colour == 0 {
         None
@@ -457,24 +562,42 @@ fn midi_clip_xml(song: &dyn ProjectSource, clip: &crate::model::ClipInfo) -> Str
     let Some(pattern) = clip.pattern.and_then(|p| song.patterns().get(p)) else { return String::new() };
     let start = clip.start as f64 / als::PPQ as f64;
     let end = (clip.start + clip.length) as f64 / als::PPQ as f64;
+    let colour = pattern
+        .colour
+        .filter(|c| *c != 0)
+        .map(|c| format!("<Color Value=\"{}\"/>", als::colour_index(c)))
+        .unwrap_or_default();
     let mut out = format!(
-        "<MidiClip><Name Value=\"{}\"/><CurrentStart Value=\"{}\"/><CurrentEnd Value=\"{}\"/>{}<Loop><LoopStart Value=\"0\"/><LoopEnd Value=\"{}\"/><LoopOn Value=\"false\"/><OutMarker Value=\"{}\"/></Loop>",
+        "<MidiClip><Name Value=\"{}\"/>{colour}<CurrentStart Value=\"{}\"/><CurrentEnd Value=\"{}\"/>{}<Loop><LoopStart Value=\"0\"/><LoopEnd Value=\"{}\"/><LoopOn Value=\"false\"/><OutMarker Value=\"{}\"/></Loop>\
+         <Fades><FadeInLength Value=\"{}\"/><FadeOutLength Value=\"{}\"/></Fades>",
         escape(&pattern.name),
         start,
         end,
         clip_extras(clip),
         end - start,
-        end - start
+        end - start,
+        clip.fade_in as f64 / als::PPQ as f64,
+        clip.fade_out as f64 / als::PPQ as f64
     );
     out.push_str("<Notes><KeyTracks>");
     for n in &pattern.notes {
         out.push_str(&format!(
-            "<KeyTrack><MidiKey Value=\"{}\"/><Notes><MidiNoteEvent Time=\"{}\" Duration=\"{}\" Velocity=\"{}\" OffVelocity=\"{}\"/></Notes></KeyTrack>",
+            "<KeyTrack><MidiKey Value=\"{}\"/><Notes><MidiNoteEvent Time=\"{}\" Duration=\"{}\" Velocity=\"{}\" OffVelocity=\"{}\" IsEnabled=\"{}\" LynxChannel=\"{}\" LynxPan=\"{}\" LynxFinePitch=\"{}\" LynxSampleOffset=\"{}\" LynxModX=\"{}\" LynxModY=\"{}\" LynxGroup=\"{}\" LynxSlide=\"{}\" LynxPorta=\"{}\"/></Notes></KeyTrack>",
             n.key,
             n.start as f64 / als::PPQ as f64,
             n.length as f64 / als::PPQ as f64,
             (n.velocity * 127.0).round() as i32,
-            (n.release * 127.0).round() as i32
+            (n.release * 127.0).round() as i32,
+            if n.muted { "false" } else { "true" },
+            n.channel,
+            n.pan,
+            n.fine_pitch,
+            n.sample_offset,
+            n.mod_x,
+            n.mod_y,
+            n.group,
+            n.slide,
+            n.porta
         ));
     }
     out.push_str("</KeyTracks></Notes></MidiClip>");

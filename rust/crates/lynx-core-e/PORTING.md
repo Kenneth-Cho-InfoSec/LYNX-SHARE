@@ -1,0 +1,81 @@
+# lynx-core-e porting notes
+
+Reference: `/home/kenneth/LYNX-SHARE/src/core` (C++), tests in `/home/kenneth/LYNX-SHARE/tests`.
+This crate depends on `lynx-core`, `lynx-core-d` and `lynx-plugin-d`.
+
+## Ported
+
+| Module | C++ source | Notes |
+|--------|------------|-------|
+| `racklayout.rs` | `RackLayout.h` | the "+ add channel" box and its hit test |
+| `rackgroup.rs` | `RackGroup.h` | the two selection switches, `acts`, `Group::follow` |
+| `rackfilter.rs` | `RackFilter.h` | built-in views, `shows`, `keepShown`, `shownName`, `clamp`, `groupForNewChannel` |
+| `rackauto.rs` | `RackAutomation.h` | gaps, clip flags, rows / rowsBefore / order, filter view, channel inserts, row moves and block passes; the trigger queries (`heldFor`, `hasTriggers`, `lastTrigger`, `triggeredAt`, `triggeredValue`) |
+| `rackselection.rs` | `RackSelection190ta.h` | gradient / all colours, mute, swing mix, mixer tracks of a selection |
+| `rackzip.rs` | `RackZip.h` | the zipped-channel strip layout, hit tests and bar shading |
+| `mixerops.rs` | `MixerOps.{h,cpp}` | fader law, VCA faders, `remapTrackReferences` (and the insert remap it needs), `swapTracks`, `moveTracks`, `insertTracks` / `insertTrack`, `deleteTrack`, `gradientColourStep` |
+| `patcher.rs` | `Patcher.{h,cpp}` (document half) | node ports, bus heads, structure comparison, layer children, aux output tracks, hardware-I/O check, node / cable / Surface / parameter-port editing, MIDI pins and routes |
+| `patcherize.rs` | `Patcherize.{h,cpp}` | channel and slot patcherize, `slotsForAll` |
+| `drum_split.rs` | `FlpImport.cpp` | `drumPadChannel` / `splitDrumChannel` (kit split, notes, loops, clips, layers, targets, rack rows) |
+| `plugin_db_folder.rs` | `PluginDbFolder.{h,cpp}` | `safeFileName`, `kindFolder`, `folderOnDisk`, entry text format / parse, and the tree: `refresh`, `apply`, `entryFile`, `groupFolder`, `Installed`, `database.index`, migration and the `FileSystem` trait (`StdFileSystem` + `MemoryFileSystem`) |
+| `foreign_state.rs` | `PluginSubstitutes.cpp` (state readers) | `xmlUnescape`, JUCE XML attributes, Waves `<PluginName>` / `<Parameters>` / RealWorld values |
+| `plugin_presets.rs` | `PluginPresets.{h,cpp}` | preset text file, folder names, VST2 `.fxp` / `.fxb` parse / write, audition rule |
+| `plugin_substitutes.rs` | `PluginSubstitutes.{h,cpp}` (model + table/matcher/translation) | entry / parameter-map / identity types, table parser, built-in table + global registry (`plugin_substitutes` / `register_plugin_substitutes` / `find_plugin_substitute`), `map_value`, `plugin_identity` (via `lynx-core-d`), matching by VST2/VST3/CLAP/Waves-shell name and by names, `make_substitute_slot` (VST2/XML/Waves param maps + replaced/default presets), substitute/restore, lossless `foreign_to_text`/`foreign_from_text`, `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `VocalScale` / `vocal_scale_mask`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext` / `substitute_context_of` / `substitute_effect_slot_with_context` |
+| `plugin_scan_policy.rs` | `PluginScanPolicy.h` | scan timeouts, `ChildWatch`, failed-row format, LV2 stamp |
+
+## Duplicates skipped (already in `lynx-core`)
+
+- `Song.h`'s mixer / Patcher / rack model: `song/mixer.rs` (EffectSlot, PatchNode,
+  PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `song/values.rs` (PatchWire,
+  PatchZone, PatchParam, SurfaceControl and the patch pin helpers).
+- `RackOps.{h,cpp}`: `song/rackops.rs`.
+- `MixerOps` insert allocation: `song/mixerops.rs`.
+- `VoltageController`: `song/voltage.rs`.
+- `MixerLayout.h` and `PluginCatalog` are in `lynx-platform`; `PluginLayout` / `RemoteMap` are in
+  `lynx-pluginmodel`.
+
+## Boundaries (documented in the code)
+
+- `patcher.rs`: VFX node ports need lynx-fx's state parser; `parseKeyboardController` is not
+  ported (a Controller node reports 8 outputs); `effectInfo(kind).name` is not in lynx-core (a
+  built-in node without a label is named by its `EffectKind` variant); the Hardware Insert round
+  trip and Atrium dense checks of `sameEffectSetup` are left out; `shownMidiOutputs` has no VFX
+  branch and `vfxHostPorts` is not ported.
+- `patcher.rs` graph runtime: the process loop, latency planning, wire delay and VFX note routing
+  need the `Effect` / `Instrument` traits of the dsp crates. `GRAPH_CAPACITY` and
+  `usesHardwareIo` are the model-only parts.
+- `mixerops.rs`: the FL-origin state rewrite (`flpexport::fingerprint`, `patchOriginTracks`) and
+  the Transporter send parameter are not ported (the origin model is in the formats crate, the
+  parameter index in the dsp crate).
+- `plugin_db_folder.rs`: the tree is built on `Folders` from `lynx-plugin-d::plugin_folders`
+  (the C++ header says `plugincatalog`; the Rust split put it there). All disk access goes through
+  the `FileSystem` trait (`StdFileSystem` for the real one, `MemoryFileSystem` for tests). The C++
+  `installedLater` writer thread is synchronous here: same final tree, no UI-thread offload.
+- `plugin_presets.rs`: the VST3 `.vstpreset` path goes through the host (UI).
+- `plugin_substitutes.rs`: the table parser needs `effectKindNamed(name)` and
+  `paramNamed(kind, name)` from `core/Effects.cpp` (the effect registry). No Rust crate has them
+  yet (`lynx-core-f::effect_names` only maps kind -> name). The WaveShell branch of the matcher
+  needs `wavesPluginName` (JUCE XML state), and the parameter translation needs the VST2 / XML /
+  Waves readers. `splitFlVst3State` comes from `lynx-core-d`.
+- `rackauto.rs` trigger queries are pure over `Song`; the renderer only reads them, so the tests
+  use a small `at()` helper standing in for its automation slot.
+
+## Tests
+
+Each test carries the name of the C++ case it comes from. `cargo test -p lynx-core-e`: 50 passed.
+
+Cases left out because their dependency is not in this crate:
+- `Patcher141Tests.inc` graph / render cases (the DSP is in the dsp crates).
+- `PerfMode165Tests.inc` patcherize render comparisons (the document checks are ported).
+- `RackAutomation190oo` `.flp` import (the drum-kit split is now ported in `drum_split.rs`).
+- `RackAutomation190ow` cases that need the renderer's automation-clip playback (the trigger
+  queries themselves are tested).
+- `PluginSubstitutes` cases: the table parser and matcher need the effect registry and the
+  foreign-plugin state parsers.
+
+## Remaining work
+
+- `PluginSubstitutes.{h,cpp}`: named state translators (`entry.translator`, FabFilter/Soundtoys/Waves special cases) are not run (no Rust translator registry); Soundtoys known-state/factory-fingerprint tables not ported. Pure readers & context ported: `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext`, `substitute_context_of`.
+- `Patcher` graph runtime and VFX routing: needs the dsp crates' `Effect` / `Instrument` traits
+  and lynx-fx's VFX state parsers (none exists yet).
+- Render / `.flp` import tests (engine / importer dev-dependencies).

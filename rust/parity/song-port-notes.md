@@ -91,9 +91,16 @@ Rust: `crates/lynx-core/src/song/`.
   defaults), `parse` / `write`, `offsetOf` / `scaleOf`, `applyRange`, `pitchValue`, `paramName` /
   `paramValue` / `setParamValue`, `sourceName`, `outputName` (the engine instrument is not in this
   crate).
-- `chordlane.rs` (`core/ChordLane.h`, the model and time commands): `wrap12`, `indexAt`,
+- `chordlane.rs` (`core/ChordLane.h`, the model, time commands and follow law): `wrap12`, `indexAt`,
   `indexOfUid`, `newUid`, `normalize`, `clearRange`, `put`, `insertTime`, `deleteTime`, `piece`,
-  `pastePiece`.
+  `pastePiece`, `qualityMask`, `pitchClasses`, `follow` and `playedKey` (the chord follow law).
+- `scheduler.rs` (`core/Scheduler.{h,cpp}` in full): `NoteEvent`, `EventBuffer` (FL's event
+  ordering), `ScheduledNotes` (voice ids, held step notes, channel move / forget / adopt, the
+  due-note safety net), `ticksPerSample`, `audioClipNote`, `schedulePatternLoop`, `PlaybackLoop`,
+  the host transport views, `ScheduleIndex` / `makeScheduleIndex` / `scheduleIndexLength`,
+  `patternClipStopsAt`, `playedTiming`, `maxChannelShift`, `scheduleSong`, `resumeAudioClipAt`,
+  `scheduleResumedAudio`, `scheduleSongAround` and `scheduleSingleClip`.
+- `groove.rs` now also reads groove files: `parseAgr` / `fromGrooveElement`, on lynx-formats' XML DOM.
 - `noteedit.rs` (`core/NoteEdit.{h,cpp}`, the Playlist half and folders): `trimStart`, `slip`,
   `insertTime`, `sliceInsertTime`, `trimTime`, `deleteTime`, `folderDepth`, `folderParent`,
   `folderEnd`, `folderChildren`, `isGroupHeader`, `groupHeaderOf`, `groupMembers`,
@@ -145,11 +152,11 @@ Rust: `crates/lynx-core/src/song/`.
 - `pdc.rs` now holds the audio-thread `DelayLine` too (the live move, adopt, crossfade, process and
   mixInto).
 - `noterepeat.rs`, `noteconditions.rs`, `notechance.rs`, `nolength.rs`, `stepslide.rs`, `groove.rs`,
-  `clipenv.rs` and `clipops.rs` (the core slice): the Scheduler's dependencies - FL's repeat
-  rates and strikes, note conditions / cycles / ratchets, the stateless chance draws and
-  probability groups, notes of no length, the groove pool and its maths, audio clip envelopes,
-  and clip joins / crossfades / fades / gain / mute tools. Groove's two XML readers and ClipOps'
-  sample-file tools are absent until the XML and SampleData views are in this crate.
+  `clipenv.rs` and `clipops.rs`: the Scheduler's dependencies - FL's repeat rates and strikes,
+  note conditions / cycles / ratchets, the stateless chance draws and probability groups, notes
+  of no length, the groove pool and its maths (and its XML readers), audio clip envelopes, and
+  clip joins / crossfades / fades / gain / mute tools, plus the sample-file tools (audio file
+  timing, pitch / reverse, make-unique, merge, normalize, Automate and Crossfade with).
 - crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
   `typedvalue.rs` (`core/TypedValue.h`), `layoutstyle.rs` (`core/LayoutStyle.h`),
   `undonames.rs` (`core/UndoNames.h`), `controllerprofile.rs` (`core/ControllerProfile.h`: the
@@ -196,6 +203,8 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
     controller, Soundfont, the FL engines of ModelParams); the Voltage Controller's is in.
   - save/load and metadata (`Song` fields are ready for it).
 - Modules still open: ModelParams (its per-engine tables),
-  Scheduler, Performance, ClipLauncher, SessionOps,
-  TrackerGrid; the PatternBlocks tools that need RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform.
+  Performance, ClipLauncher, SessionOps, TrackerGrid; the PatternBlocks tools that need RackOps /
+  PlaylistTrackOps and SectionOps; the SamplePrecompute-backed clip span of ClipOps; and the
+  independent MidiImport, WavPack, OggVorbis, Mp3Decoder, RemoteMap, PluginLayout, PianoRollTools
+  and Gms. ValueMath is ported in lynx-platform.
 - tests/*Tests.inc is the spec; the index is rust/parity/test-index.tsv.

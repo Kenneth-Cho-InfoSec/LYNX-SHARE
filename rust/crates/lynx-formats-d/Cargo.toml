@@ -1,0 +1,20 @@
+[package]
+name = "lynx-formats-d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-formats = { workspace = true }
+lynx-core = { workspace = true }
+lynx-codecs = { workspace = true }
+lynx-codecs-b = { workspace = true }
+lynx-codecs-c = { workspace = true }
+lynx-engine = { workspace = true }
+
+[features]
+# Type-checks the Windows / macOS AAC modules on any host (they cannot run elsewhere).
+os-typecheck = []
+
+[build-dependencies]
+cc = "1"

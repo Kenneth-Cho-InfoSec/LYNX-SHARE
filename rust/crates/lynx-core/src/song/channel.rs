@@ -235,6 +235,18 @@ impl Default for PluginRef {
     }
 }
 
+impl ForeignPlugin {
+    pub fn is_some(&self) -> bool {
+        self.format != ForeignPluginFormat::None
+            || self.vst2_id != 0
+            || self.has_class_id
+            || !self.clap_id.is_empty()
+            || !self.name.is_empty()
+            || !self.path.is_empty()
+            || !self.state.is_empty()
+    }
+}
+
 impl PluginRef {
     pub fn output_route(&self, index: i32) -> super::values::PluginOutputRoute {
         if index >= 0 && index < self.outputs.len() as i32 {
@@ -242,6 +254,12 @@ impl PluginRef {
         } else {
             super::values::PluginOutputRoute::default()
         }
+    }
+    pub fn has_state(&self) -> bool {
+        !self.state.is_empty()
+    }
+    pub fn is_foreign(&self) -> bool {
+        self.foreign.is_some()
     }
 }
 
@@ -766,6 +784,31 @@ impl ChannelDef {
             self.fl_wrapper_flags = if on { self.fl_wrapper_flags | 0x20 } else { self.fl_wrapper_flags & !0x20 };
         }
     }
+    pub fn has_plugin_state(&self) -> bool {
+        !self.plugin_state.is_empty()
+    }
+    pub fn plugin_state_bytes(&self) -> &[u8] {
+        self.plugin_state.as_slice()
+    }
+    pub fn set_plugin_state_bytes(&mut self, bytes: &[u8]) {
+        *self.plugin_state.edit() = bytes.to_vec();
+    }
+    pub fn clear_plugin_state(&mut self) {
+        if !self.plugin_state.is_empty() {
+            *self.plugin_state.edit() = Vec::new();
+        }
+    }
+    pub fn is_sampler(&self) -> bool {
+        self.instrument == InstrumentKind::Sampler || self.instrument == InstrumentKind::AudioClip
+    }
+    pub fn is_layer(&self) -> bool {
+        self.instrument == InstrumentKind::Layer
+    }
+    pub fn uses_plugin(&self) -> bool {
+        matches!(self.instrument, InstrumentKind::Plugin | InstrumentKind::Vfx | InstrumentKind::Patcher)
+            || !self.plugin.id.is_empty()
+            || self.plugin.foreign.format != ForeignPluginFormat::None
+    }
 }
 
 // FL's channel PITCH knob as an automation target.
@@ -836,5 +879,42 @@ mod tests {
         assert_eq!(s.osc[1].level, 0.0);
         assert_eq!(s.attack, 0.005);
         assert_eq!(s.band_gain, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn channel_plugin_state_and_kind_helpers() {
+        let mut c = ChannelDef::default();
+        assert!(!c.has_plugin_state());
+        assert_eq!(c.plugin_state_bytes(), &[] as &[u8]);
+        c.set_plugin_state_bytes(&[1, 2, 3]);
+        assert!(c.has_plugin_state());
+        assert_eq!(c.plugin_state_bytes(), &[1, 2, 3]);
+        c.clear_plugin_state();
+        assert!(!c.has_plugin_state());
+
+        assert!(!c.is_sampler());
+        assert!(!c.is_layer());
+        assert!(!c.uses_plugin());
+        c.instrument = InstrumentKind::Sampler;
+        assert!(c.is_sampler());
+        c.instrument = InstrumentKind::AudioClip;
+        assert!(c.is_sampler());
+        c.instrument = InstrumentKind::Layer;
+        assert!(c.is_layer());
+        c.instrument = InstrumentKind::Patcher;
+        assert!(c.uses_plugin());
+
+        let mut p = PluginRef::default();
+        assert!(!p.has_state());
+        assert!(!p.is_foreign());
+        p.state = "blob".into();
+        assert!(p.has_state());
+        let mut f = ForeignPlugin::default();
+        assert!(!f.is_some());
+        f.name = "X".into();
+        assert!(f.is_some());
+        let mut p2 = PluginRef::default();
+        p2.foreign.vst2_id = 123;
+        assert!(p2.is_foreign());
     }
 }

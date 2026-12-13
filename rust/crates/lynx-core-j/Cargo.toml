@@ -1,0 +1,9 @@
+[package]
+name = "lynx-core-j"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-instruments = { workspace = true }

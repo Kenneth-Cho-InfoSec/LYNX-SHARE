@@ -523,6 +523,499 @@ pub fn show_crossfade_selected(clips: &[Clip], clicked: i32, selection: &[i32]) 
     can_create_crossfade(clips, &targets, -1, selection)
 }
 
+// ---- audio file timing --------------------------------------------------------------
+
+pub fn frames_per_tick(sampler: &super::channel::SamplerSettings, file_frames: f64, file_rate: f64, bpm: f64) -> f64 {
+    if sampler.stretch_beats > 0.0 && file_frames > 0.0 {
+        return file_frames / (sampler.stretch_beats as f64 * super::meter::PPQ as f64);
+    }
+    60.0 / (bpm.max(1.0) * super::meter::PPQ as f64) * file_rate
+}
+
+pub fn file_ticks(sampler: &super::channel::SamplerSettings, file_frames: f64, file_rate: f64, bpm: f64) -> i64 {
+    let per_tick = frames_per_tick(sampler, file_frames, file_rate, bpm);
+    if per_tick > 0.0 { (file_frames / per_tick).round() as i64 } else { 0 }
+}
+
+// How much faster an audio clip's channel reads its file because of its pitch: 2^(semitones/12), or 1 with "keep pitch".
+pub fn clip_speed(channel: &super::channel::ChannelDef) -> f64 {
+    if channel.sampler.keep_pitch {
+        return 1.0;
+    }
+    let semitones = channel.sampler.pitch.clamp(-24.0, 24.0) as f64 + channel.misc.fine_tune as f64 / 100.0;
+    (semitones / 12.0).exp2()
+}
+
+pub fn frames_per_tick_channel(channel: &super::channel::ChannelDef, file_frames: f64, file_rate: f64, bpm: f64) -> f64 {
+    frames_per_tick(&channel.sampler, file_frames, file_rate, bpm) * clip_speed(channel)
+}
+
+pub fn file_ticks_channel(channel: &super::channel::ChannelDef, file_frames: f64, file_rate: f64, bpm: f64) -> i64 {
+    let per_tick = frames_per_tick_channel(channel, file_frames, file_rate, bpm);
+    if per_tick > 0.0 { (file_frames / per_tick).round() as i64 } else { 0 }
+}
+
+// An audio clip's speed with FL 2026's own clip pitch and clip stretch.
+pub fn clip_speed_clip(channel: &super::channel::ChannelDef, clip: &Clip) -> f64 {
+    clip_speed(channel) / clip.stretch.clamp(0.01, 100.0)
+}
+
+pub fn frames_per_tick_clip(channel: &super::channel::ChannelDef, clip: &Clip, file_frames: f64, file_rate: f64, bpm: f64) -> f64 {
+    frames_per_tick(&channel.sampler, file_frames, file_rate, bpm) * clip_speed_clip(channel, clip)
+}
+
+pub fn file_ticks_clip(channel: &super::channel::ChannelDef, clip: &Clip, file_frames: f64, file_rate: f64, bpm: f64) -> i64 {
+    let per_tick = frames_per_tick_clip(channel, clip, file_frames, file_rate, bpm);
+    if per_tick > 0.0 { (file_frames / per_tick).round() as i64 } else { 0 }
+}
+
+// The clip reads its file backwards: the channel's Reverse, flipped again by the clip's own reverse.
+pub fn plays_backwards(channel: &super::channel::ChannelDef, clip: &Clip) -> bool {
+    channel.sampler.reverse != clip.reversed
+}
+
+// ---- pitch / reverse of audio clips -------------------------------------------------
+
+// Keys 7 / 8: every selected audio clip's pitch moves one semitone, clamped to -12..+12.
+pub fn pitch_audio_clips(song: &mut Song, mut clips: Vec<i32>, semitones: i32, incremental: bool) -> bool {
+    if incremental {
+        clips.sort();
+        clips.dedup();
+    }
+    let mut any = false;
+    let mut step = semitones;
+    for i in clips {
+        if i >= 0 && (i as usize) < song.playlist.size() && song.playlist[i as usize].kind == ClipKind::Audio {
+            let c = &mut song.playlist.edit()[i as usize];
+            c.pitch = (c.pitch + step as f32).clamp(-12.0, 12.0);
+            if incremental {
+                step += if semitones < 0 { -1 } else { 1 };
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+// Key 9: toggles each selected audio clip's reverse; the part of the file it shows mirrors.
+pub fn reverse_audio_clips<F: FnMut(i32) -> i64>(song: &mut Song, clips: &[i32], mut whole_file_ticks: F) -> bool {
+    let mut any = false;
+    for &i in clips {
+        if i >= 0 && (i as usize) < song.playlist.size() && song.playlist[i as usize].kind == ClipKind::Audio {
+            let file = whole_file_ticks(i);
+            let c = &mut song.playlist.edit()[i as usize];
+            c.reversed = !c.reversed;
+            if file > 0 {
+                let played = c.length.min((file - c.offset).max(0));
+                c.offset = (file - (c.offset + played)).max(0);
+                c.offset_fraction = 0.0;
+            }
+            any = true;
+        }
+    }
+    any
+}
+
+// Scales every clip of audio channel `channel` after its file's length in ticks changed from `before` to `after`.
+pub fn rescale_clips_of(song: &mut Song, channel: i32, before: i64, after: i64) {
+    if before <= 0 || after <= 0 || before == after {
+        return;
+    }
+    let k = after as f64 / before as f64;
+    for c in song.playlist.edit() {
+        if c.kind == ClipKind::Audio && c.channel == channel {
+            let exact = (c.offset as f64 + c.offset_fraction as f64) * k;
+            c.offset = exact.round() as i64;
+            c.offset_fraction = (exact - c.offset as f64) as f32;
+            c.length = ((c.length as f64 * k).round() as i64).max(1);
+            c.fade_in = (c.fade_in as f64 * k).round() as i64;
+            c.fade_out = (c.fade_out as f64 * k).round() as i64;
+        }
+    }
+}
+
+// The "Pitch..." command on a sample channel or an audio clip's channel.
+pub fn set_channel_pitch(
+    song: &mut Song,
+    channel: i32,
+    semitones: f64,
+    cents: f64,
+    keep_length: bool,
+    file_frames: f64,
+    file_rate: f64,
+) {
+    if channel < 0 || channel as usize >= song.channels.size() {
+        return;
+    }
+    let audio = song.channels[channel as usize].instrument == super::channel::InstrumentKind::AudioClip;
+    let before = if audio && file_frames > 0.0 {
+        file_ticks_channel(&song.channels[channel as usize], file_frames, file_rate, song.bpm)
+    } else {
+        0
+    };
+    {
+        let ch = &mut song.channels.edit()[channel as usize];
+        ch.sampler.pitch = (semitones + cents / 100.0).clamp(-24.0, 24.0) as f32;
+        ch.sampler.keep_pitch = keep_length;
+    }
+    if audio && file_frames > 0.0 {
+        let after = file_ticks_channel(&song.channels[channel as usize], file_frames, file_rate, song.bpm);
+        rescale_clips_of(song, channel, before, after);
+    }
+}
+
+// ---- make unique / merge ------------------------------------------------------------
+
+// Audio "Make unique": the clips get their own copy of the audio channel. Returns the new channel, or -1.
+pub fn make_audio_unique(song: &mut Song, clips: &[i32]) -> i32 {
+    let mut source = -1;
+    for &i in clips {
+        if i >= 0 && (i as usize) < song.playlist.size() && song.playlist[i as usize].kind == ClipKind::Audio {
+            source = song.playlist[i as usize].channel;
+            break;
+        }
+    }
+    if source < 0 || source as usize >= song.channels.size() {
+        return -1;
+    }
+    let mut copy = song.channels[source as usize].clone();
+    copy.name = super::playlistops::unique_channel_name(song, &copy.name);
+    song.channels.push(copy);
+    let channel = song.channels.size() as i32 - 1;
+    for &i in clips {
+        if i >= 0
+            && (i as usize) < song.playlist.size()
+            && song.playlist[i as usize].kind == ClipKind::Audio
+            && song.playlist[i as usize].channel == source
+        {
+            song.playlist.edit()[i as usize].channel = channel;
+        }
+    }
+    channel
+}
+
+// Merge: clips of the same source on the same track that continue each other become one clip.
+pub fn can_merge(song: &Song, clips: &[i32]) -> bool {
+    if clips.len() < 2 {
+        return false;
+    }
+    let mut list = Vec::new();
+    for &i in clips {
+        if i < 0 || i as usize >= song.playlist.size() {
+            return false;
+        }
+        list.push(song.playlist[i as usize].clone());
+    }
+    list.sort_by_key(|c| c.start);
+    let f = &list[0];
+    if f.kind == ClipKind::Automation {
+        return false;
+    }
+    for i in 1..list.len() {
+        let (a, b) = (&list[i - 1], &list[i]);
+        if b.kind != f.kind
+            || b.track != f.track
+            || b.muted != f.muted
+            || (b.gain - f.gain).abs() > 1.0e-6
+            || (f.kind == ClipKind::Pattern && b.pattern != f.pattern)
+            || (f.kind == ClipKind::Audio && b.channel != f.channel)
+        {
+            return false;
+        }
+        if b.start != a.end() || b.offset != a.offset + a.length {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn merge_clips(song: &mut Song, mut clips: Vec<i32>) -> bool {
+    if !can_merge(song, &clips) {
+        return false;
+    }
+    clips.sort_by_key(|&i| song.playlist[i as usize].start);
+    let mut merged = song.playlist[clips[0] as usize].clone();
+    let last = song.playlist[*clips.last().unwrap() as usize].clone();
+    merged.length = last.end() - merged.start;
+    merged.fade_out = last.fade_out;
+
+    let mut doomed = clips.clone();
+    doomed.sort_by(|a, b| b.cmp(a));
+    for i in doomed {
+        song.playlist.erase(i as usize);
+    }
+    song.playlist.push(merged);
+    true
+}
+
+// FL's track menu "Merge clips": every run of clips that continue each other on `track` becomes one clip.
+pub fn merge_track_clips(song: &mut Song, track: i32) -> i32 {
+    let mut removed = 0;
+    let mut again = true;
+    while again {
+        again = false;
+        let mut on_track: Vec<i32> = (0..song.playlist.size() as i32)
+            .filter(|&i| song.playlist[i as usize].track == track)
+            .collect();
+        on_track.sort_by_key(|&i| song.playlist[i as usize].start);
+        let mut i = 0;
+        while i + 1 < on_track.len() && !again {
+            let mut run = vec![on_track[i]];
+            let mut j = i + 1;
+            while j < on_track.len() && can_merge(song, &[run[run.len() - 1], on_track[j]]) {
+                run.push(on_track[j]);
+                j += 1;
+            }
+            if run.len() > 1 && merge_clips(song, run.clone()) {
+                removed += run.len() as i32 - 1;
+                again = true;
+            }
+            i += 1;
+        }
+    }
+    removed
+}
+
+// FL's clip menu "Select source pattern / channel": the clips (of that kind) play another source.
+pub fn set_clip_source(song: &mut Song, clips: &[i32], kind: ClipKind, source: i32) {
+    for &i in clips {
+        if i < 0 || i as usize >= song.playlist.size() || song.playlist[i as usize].kind != kind {
+            continue;
+        }
+        let patterns = song.patterns.len() as i32;
+        let channels = song.channels.size() as i32;
+        let automations = song.automations.size() as i32;
+        let c = &mut song.playlist.edit()[i as usize];
+        match kind {
+            ClipKind::Pattern if source >= 0 && source < patterns => c.pattern = source,
+            ClipKind::Audio if source >= 0 && source < channels => c.channel = source,
+            ClipKind::Automation if source >= 0 && source < automations => c.automation = source,
+            _ => {}
+        }
+    }
+}
+
+// Reverse an audio clip: the channel plays its file backwards (all clips of that channel, as in FL).
+pub fn reverse_audio(song: &mut Song, clip: i32, whole_file_ticks: i64) {
+    if clip < 0 || clip as usize >= song.playlist.size() {
+        return;
+    }
+    let channel = song.playlist[clip as usize].channel;
+    if song.playlist[clip as usize].kind != ClipKind::Audio || channel < 0 || channel as usize >= song.channels.size() {
+        return;
+    }
+    song.channels.edit()[channel as usize].sampler.reverse = !song.channels[channel as usize].sampler.reverse;
+    if whole_file_ticks <= 0 {
+        return;
+    }
+    for c in song.playlist.edit() {
+        if c.kind == ClipKind::Audio && c.channel == channel {
+            let played = c.length.min((whole_file_ticks - c.offset).max(0));
+            c.offset = (whole_file_ticks - (c.offset + played)).max(0);
+        }
+    }
+}
+
+// Playlist › Edit › Shift left / right: the selected clips move by `delta` ticks, none starting before the song start.
+pub fn shift_clips_in_time(playlist: &mut [Clip], selection: &[i32], delta: i64) -> i64 {
+    let mut delta = delta;
+    for &i in selection {
+        if i >= 0 && (i as usize) < playlist.len() {
+            delta = delta.max(-playlist[i as usize].start);
+        }
+    }
+    for &i in selection {
+        if i >= 0 && (i as usize) < playlist.len() {
+            playlist[i as usize].start += delta;
+        }
+    }
+    delta
+}
+
+// FL's fine step: one pixel's worth of ticks at the current zoom, never less than one tick.
+pub fn pixel_step_ticks(pixels_per_tick: f64) -> i64 {
+    if pixels_per_tick > 0.0 { (1.0 / pixels_per_tick).round().max(1.0) as i64 } else { 1 }
+}
+
+// Playlist › Select › "Invert selection".
+pub fn inverted_selection(clip_count: i32, selection: &[i32]) -> Vec<i32> {
+    let mut chosen = vec![false; clip_count.max(0) as usize];
+    for &i in selection {
+        if i >= 0 && i < clip_count {
+            chosen[i as usize] = true;
+        }
+    }
+    (0..clip_count).filter(|&i| !chosen[i as usize]).collect()
+}
+
+// Make unique as sample: the clip now plays `channel`, a file holding what it played, from its start.
+pub fn reset_rendered_clip(c: &mut Clip, channel: i32) {
+    c.channel = channel;
+    c.offset = 0;
+    c.offset_fraction = 0.0;
+    c.pitch = 0.0;
+    c.stretch = 1.0;
+    c.reversed = false;
+}
+
+// ---- normalize ---------------------------------------------------------------------
+
+pub const NORMALIZE_GAIN_MIN: f32 = 1.5667499610572122e-05;
+pub const NORMALIZE_GAIN_MAX: f32 = 63.095699310302734;
+
+pub fn normalize_gain(peak: f32, current: f32) -> f32 {
+    if peak == 0.0 { current } else { (1.0 / peak).clamp(NORMALIZE_GAIN_MIN, NORMALIZE_GAIN_MAX) }
+}
+
+// "Normalize selection as a group": every selected audio clip gets 1 / the largest peak; all silent = no change.
+pub fn group_normalize_gain(peaks: &[f32]) -> f32 {
+    let top = peaks.iter().copied().fold(0.0f32, f32::max);
+    if top == 0.0 { 0.0 } else { 1.0 / top }
+}
+
+// ---- automate ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomateWhat {
+    Panning,
+    Volume,
+}
+
+pub fn automate_target(song: &Song, clip: i32, what: AutomateWhat) -> super::automation::AutomationTarget {
+    let mut t = super::automation::AutomationTarget::default();
+    if clip < 0 || clip as usize >= song.playlist.size() {
+        return t;
+    }
+    let c = &song.playlist[clip as usize];
+    if c.kind != ClipKind::Audio || c.channel < 0 || c.channel as usize >= song.channels.size() {
+        return t;
+    }
+    t.kind = super::automation::AutomationTargetKind::ChannelAdjust;
+    t.index = c.channel;
+    t.param = if what == AutomateWhat::Panning {
+        super::automation::leveladjust::PAN
+    } else {
+        super::automation::leveladjust::VOLUME
+    };
+    t
+}
+
+pub fn automate_name(song: &Song, target: &super::automation::AutomationTarget, base: &str) -> String {
+    let same = song
+        .automations
+        .iter()
+        .filter(|a| a.target == *target && !a.is_live())
+        .count();
+    if same == 0 { base.to_string() } else { format!("{base} #{}", same + 1) }
+}
+
+// Adds an automation clip of the audio clip's channel pan / volume, where the clip is. Returns the new automation index.
+pub fn automate_audio_clip(song: &mut Song, clip: i32, what: AutomateWhat, name: &str) -> i32 {
+    let target = automate_target(song, clip, what);
+    if target.kind == super::automation::AutomationTargetKind::None {
+        return -1;
+    }
+    let audio = song.playlist[clip as usize].clone();
+    let mut value = song.target_value(&target).clamp(0.0, 1.0);
+    if what == AutomateWhat::Volume {
+        value = value.min(0.5);
+    }
+    let length = audio.length.max(1);
+
+    let mut a = super::automation::Automation::default();
+    a.name = name.to_string();
+    a.target = target;
+    a.points = CowVector::from_vec(vec![
+        super::automation::AutomationPoint { tick: 0, value, tension: 0.0, ..Default::default() },
+        super::automation::AutomationPoint { tick: length, value, tension: 0.0, ..Default::default() },
+    ]);
+    song.automations.push(a);
+
+    let mut made = Clip::default();
+    made.kind = ClipKind::Automation;
+    made.automation = song.automations.size() as i32 - 1;
+    made.track = audio.track;
+    made.start = audio.start;
+    made.length = length;
+    song.playlist.push(made);
+    song.automations.size() as i32 - 1
+}
+
+// ---- crossfade with ----------------------------------------------------------------
+
+// The audio clips of OTHER channels that overlap `clip` in time (on any track), in Playlist order.
+pub fn crossfade_candidates(song: &Song, clip: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    if clip < 0 || clip as usize >= song.playlist.size() {
+        return out;
+    }
+    let a = &song.playlist[clip as usize];
+    if a.kind != ClipKind::Audio {
+        return out;
+    }
+    for i in 0..song.playlist.size() {
+        let b = &song.playlist[i];
+        if i as i32 != clip && b.kind == ClipKind::Audio && b.grid_slot < 0 && b.channel != a.channel && b.start < a.end() && a.start < b.end() {
+            out.push(i as i32);
+        }
+    }
+    out
+}
+
+pub const CROSSFADE_OUT_FORMULA: &str = "0.5*Tension(Input,10)";
+pub const CROSSFADE_IN_FORMULA: &str = "0.5-0.5*Tension(Input,-10)";
+
+// The clip FL makes: "<A> to <B> crossfade" on A's track over the time both play, a ramp from 1 down to 0.
+pub fn crossfade_with(song: &mut Song, clip: i32, other: i32) -> i32 {
+    let candidates = crossfade_candidates(song, clip);
+    if !candidates.contains(&other) {
+        return -1;
+    }
+    let a = song.playlist[clip as usize].clone();
+    let b = song.playlist[other as usize].clone();
+    if a.channel < 0 || a.channel as usize >= song.channels.size() || b.channel < 0 || b.channel as usize >= song.channels.size() {
+        return -1;
+    }
+    let from = a.start.max(b.start);
+    let to = a.end().min(b.end());
+    let mut automation = super::automation::Automation::default();
+    automation.name = format!(
+        "{} to {} crossfade",
+        song.channels[a.channel as usize].name, song.channels[b.channel as usize].name
+    );
+    let out_target = super::automation::AutomationTarget {
+        kind: super::automation::AutomationTargetKind::ChannelAdjust,
+        index: a.channel,
+        slot: 0,
+        param: super::automation::leveladjust::VOLUME,
+    };
+    let in_target = super::automation::AutomationTarget {
+        kind: super::automation::AutomationTargetKind::ChannelAdjust,
+        index: b.channel,
+        slot: 0,
+        param: super::automation::leveladjust::VOLUME,
+    };
+    automation.links = vec![
+        super::automation::AutomationLink { target: out_target, formula: CROSSFADE_OUT_FORMULA.to_string(), scale: Vec::new() },
+        super::automation::AutomationLink { target: in_target, formula: CROSSFADE_IN_FORMULA.to_string(), scale: Vec::new() },
+    ];
+    automation.target = automation.links[0].target;
+    automation.points = CowVector::from_vec(vec![
+        super::automation::AutomationPoint { tick: 0, value: 1.0, tension: 0.0, ..Default::default() },
+        super::automation::AutomationPoint { tick: to - from, value: 0.0, tension: 0.0, ..Default::default() },
+    ]);
+    song.automations.push(automation);
+
+    let mut made = Clip::default();
+    made.kind = ClipKind::Automation;
+    made.automation = song.automations.size() as i32 - 1;
+    made.track = a.track;
+    made.start = from;
+    made.length = (to - from).max(1);
+    song.playlist.push(made);
+    song.automations.size() as i32 - 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +1174,63 @@ mod tests {
         s.channels.edit()[0].sampler.stretch_beats = 4.0;
         follow_tempo(&mut s, 120.0);
         assert_eq!(s.playlist[0].length, 200);
+    }
+
+    #[test]
+    fn merge_track_clips_and_source() {
+        let mut s = Song::default();
+        s.patterns.resize(2, Default::default());
+        let mut clip = |track: i32, start: i64, length: i64, offset: i64, pattern: i32| {
+            s.playlist.push(Clip { track, start, length, offset, pattern, ..Default::default() });
+        };
+        clip(0, 0, 100, 0, 0);
+        clip(0, 100, 100, 100, 0);
+        clip(0, 200, 50, 200, 0);
+        clip(0, 400, 100, 0, 0);
+        clip(0, 500, 100, 100, 0);
+        clip(1, 0, 100, 0, 0);
+        assert_eq!(merge_track_clips(&mut s, 0), 3);
+        let on_track: Vec<&Clip> = s.playlist.iter().filter(|c| c.track == 0).collect();
+        assert_eq!(on_track.len(), 2);
+        assert_eq!(on_track.iter().map(|c| c.length).max(), Some(250));
+        assert_eq!(s.playlist.size(), 3);
+        assert_eq!(merge_track_clips(&mut s, 0), 0);
+        set_clip_source(&mut s, &[0, 1], ClipKind::Pattern, 1);
+        assert_eq!(s.playlist[0].pattern, 1);
+        assert_eq!(s.playlist[1].pattern, 1);
+        set_clip_source(&mut s, &[0], ClipKind::Pattern, 7);
+        assert_eq!(s.playlist[0].pattern, 1);
+    }
+
+    #[test]
+    fn audio_pitch_and_reverse_keep_the_played_audio() {
+        let mut s = Song::default();
+        s.channels.push(Default::default());
+        s.playlist.push(audio(0, 100));
+        assert!(pitch_audio_clips(&mut s, vec![0], 3, false));
+        assert_eq!(s.playlist[0].pitch, 3.0);
+        // incremental: 1, 2, 3...
+        assert!(pitch_audio_clips(&mut s, vec![0], 1, true));
+        // reverse: file 1000, offset 100, length 100 -> offset 1000 - 200 = 800
+        let mut c = audio(0, 100);
+        c.offset = 100;
+        s.playlist = crate::cowvector::CowVector::from_vec(vec![c]);
+        assert!(reverse_audio_clips(&mut s, &[0], |_| 1000));
+        assert_eq!(s.playlist[0].offset, 800);
+        assert!(s.playlist[0].reversed);
+        // a pattern clip is left alone
+        s.playlist.push(Clip::default());
+        assert!(!reverse_audio_clips(&mut s, &[1], |_| 1000));
+    }
+
+    #[test]
+    fn normalize_and_group_gain() {
+        assert!((normalize_gain(0.5, 1.0) - 2.0).abs() < 1e-6);
+        assert_eq!(normalize_gain(0.0, 0.7), 0.7);
+        assert_eq!(normalize_gain(1.0e-6, 1.0), NORMALIZE_GAIN_MAX);
+        assert_eq!(normalize_gain(1.0e6, 1.0), NORMALIZE_GAIN_MIN);
+        assert!((20.0 * NORMALIZE_GAIN_MAX.log10() - 36.0).abs() < 0.001);
+        assert!((group_normalize_gain(&[0.25, 0.5, 0.1]) - 2.0).abs() < 1e-6);
+        assert_eq!(group_normalize_gain(&[0.0, 0.0]), 0.0);
     }
 }

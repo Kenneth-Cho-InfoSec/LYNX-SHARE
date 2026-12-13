@@ -1,0 +1,346 @@
+//! Aligning a take to the guide: the job, the offline run and the 24-bit WAV it writes. Port of
+//! `AdrPanel::alignTake` / `writeWav` in `src/ui/AdrWindow.cpp` (the file and the worker thread
+//! are the host).
+//!
+//! The alignment itself (`core/DialogueAlign`) is `lynx-engine-i`'s; `adr_cycle::align_take`
+//! resamples and renders along its map.
+
+use lynx_core::adr::{self, AdrCue};
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+
+use crate::adr_cycle::{align_take, AlignResult};
+// A 24-bit mono WAV of `mono` at `rate` (what the C++'s WavAudioFormat writer makes).
+pub fn wav_24bit_mono(mono: &[f32], rate: f64) -> Vec<u8> {
+    fn put32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put16(out: &mut Vec<u8>, v: u16) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let data_len = mono.len() * 3;
+    let rate = rate.round().max(1.0) as u32;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    put32(&mut out, (36 + data_len) as u32);
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    put32(&mut out, 16);
+    put16(&mut out, 1); // PCM
+    put16(&mut out, 1); // mono
+    put32(&mut out, rate);
+    put32(&mut out, rate * 3); // byte rate (block align × rate)
+    put16(&mut out, 3); // block align
+    put16(&mut out, 24);
+    out.extend_from_slice(b"data");
+    put32(&mut out, data_len as u32);
+    for &v in mono {
+        let s = (v.clamp(-1.0, 1.0) as f64 * 8_388_607.0).round() as i32;
+        out.extend_from_slice(&s.to_le_bytes()[..3]);
+    }
+    out
+}
+
+// Reads a 24-bit mono WAV's samples back (for tests / the host).
+pub fn read_wav_24bit_mono(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" || &bytes[36..40] != b"data" {
+        return None;
+    }
+    let n = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize / 3;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = 44 + i * 3;
+        let v = (bytes[p] as i32) | ((bytes[p + 1] as i32) << 8) | ((bytes[p + 2] as i32) << 16);
+        let v = if v & 0x80_0000 != 0 { v | !0xff_ffff } else { v };
+        out.push(v as f32 / 8_388_607.0);
+    }
+    Some(out)
+}
+
+// One alignment to run: the audio already read from the guide and the take.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlignJob {
+    pub from: f64,
+    pub to: f64,
+    pub name: String,
+    pub path: String,
+    pub guide: Vec<f32>,
+    pub guide_rate: f64,
+    pub take: Vec<f32>,
+    pub take_rate: f64,
+    pub track: i32,
+    pub channel: i32,
+}
+
+// The aligned take's name for a cue.
+pub fn aligned_name(cue: &AdrCue) -> String {
+    adr::take_name(cue, adr::next_take_number(cue)) + "-aligned"
+}
+
+// The job for aligning take `number` of `cue`, given its audio and the guide's.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_align(
+    cue: &AdrCue,
+    guide: Vec<f32>,
+    guide_rate: f64,
+    take: Vec<f32>,
+    take_rate: f64,
+    from: f64,
+    to: f64,
+    path: String,
+    track: i32,
+    channel: i32,
+) -> Option<AlignJob> {
+    if guide.is_empty() || take.is_empty() {
+        return None;
+    }
+    Some(AlignJob { from, to, name: aligned_name(cue), path, guide, guide_rate, take, take_rate, track, channel })
+}
+
+// What the host does with a finished job.
+pub trait AlignHost {
+    fn write_file(&mut self, path: &str, data: &[u8]) -> bool;
+    // adds the new take (aligned) from the WAV, on `track`, like `channel`
+    fn install_take(&mut self, job: &AlignJob);
+}
+
+// Runs the job offline: align, warp, write the WAV, then install the take. False: no map or
+// no write (the C++'s "The alignment failed").
+pub fn run_align(job: &AlignJob, host: &mut dyn AlignHost) -> bool {
+    let Some(AlignResult { warped, rate, .. }) = align_take(&job.guide, job.guide_rate, &job.take, job.take_rate, job.from, job.to)
+    else {
+        return false;
+    };
+    let bytes = wav_24bit_mono(&warped, rate);
+    if !host.write_file(&job.path, &bytes) {
+        return false;
+    }
+    host.install_take(job);
+    true
+}
+
+// The beep WAV the ADR monitoring plays: 40 ms of the frequency at 48 kHz (adr::renderBeep),
+// written as the take WAV is.
+pub fn beep_wav(frequency: f64) -> Vec<u8> {
+    let tone = adr::render_beep(48000.0, frequency, adr::BEEP_LENGTH);
+    wav_24bit_mono(&tone, 48000.0)
+}
+
+// --- the worker thread ------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlignProgress {
+    Started,
+    Done { job: AlignJob, wav: Vec<u8> },
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlignError {
+    Cancelled,
+    Failed(String),
+}
+
+// The alignment on its own thread: it computes the WAV; the caller polls the progress, cancels, and
+// joins. The host's write and take installation happen on the caller's thread (with the WAV).
+pub struct AlignWorker {
+    handle: Option<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<AlignProgress>,
+    last: AlignProgress,
+}
+
+impl AlignWorker {
+    // The real alignment (lynx-engine-i's DialogueAlign through `align_take`).
+    pub fn spawn(job: AlignJob) -> Self {
+        Self::spawn_with(job, |job, cancel| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AlignError::Cancelled);
+            }
+            let Some(AlignResult { warped, rate, .. }) =
+                align_take(&job.guide, job.guide_rate, &job.take, job.take_rate, job.from, job.to)
+            else {
+                return Err(AlignError::Failed("no alignment".into()));
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(AlignError::Cancelled);
+            }
+            Ok(wav_24bit_mono(&warped, rate))
+        })
+    }
+
+    // A job whose work is `compute` (the fake in tests, or another algorithm).
+    pub fn spawn_with<F>(job: AlignJob, compute: F) -> Self
+    where
+        F: FnOnce(&AlignJob, &AtomicBool) -> Result<Vec<u8>, AlignError> + Send + 'static,
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(AlignProgress::Started);
+        let flag = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            let msg = match compute(&job, &flag) {
+                Ok(wav) => {
+                    if flag.load(Ordering::Relaxed) {
+                        AlignProgress::Cancelled
+                    } else {
+                        AlignProgress::Done { job, wav }
+                    }
+                }
+                Err(AlignError::Cancelled) => AlignProgress::Cancelled,
+                Err(AlignError::Failed(e)) => AlignProgress::Failed(e),
+            };
+            let _ = tx.send(msg);
+        });
+        Self { handle: Some(handle), cancel, rx, last: AlignProgress::Started }
+    }
+
+    // The next progress message, if one arrived.
+    pub fn poll(&mut self) -> Option<AlignProgress> {
+        match self.rx.try_recv() {
+            Ok(p) => {
+                self.last = p.clone();
+                Some(p)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn last(&self) -> &AlignProgress {
+        &self.last
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    // Waits for the thread and returns its last progress (Done, Failed or Cancelled).
+    pub fn join(mut self) -> AlignProgress {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        while let Ok(p) = self.rx.try_recv() {
+            self.last = p;
+        }
+        self.last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn the_wav_round_trips() {
+        let mono = [0.0f32, 0.5, -0.5, 1.0, -1.0, 2.0];
+        let w = wav_24bit_mono(&mono, 48000.0);
+        assert_eq!(&w[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()) as usize, w.len() - 8);
+        assert_eq!(u16::from_le_bytes(w[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 48000);
+        assert_eq!(u16::from_le_bytes(w[34..36].try_into().unwrap()), 24);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()) as usize, mono.len() * 3);
+        let back = read_wav_24bit_mono(&w).unwrap();
+        assert_eq!(back.len(), mono.len());
+        assert!((back[1] - 0.5).abs() < 1e-4);
+        assert!((back[2] + 0.5).abs() < 1e-4);
+        assert!((back[5] - 1.0).abs() < 1e-4); // clamped
+    }
+
+    #[test]
+    fn aligning_writes_and_installs() {
+        // half a second of a 220 Hz tone as both the guide and the take
+        let sr = 16000.0;
+        let tone: Vec<f32> = (0..(0.5 * sr) as usize)
+            .map(|i| (2.0 * PI * 220.0 * i as f64 / sr).sin() as f32 * 0.3)
+            .collect();
+        let cue = AdrCue { id: "A".into(), r#in: 0.0, out: 0.5, ..Default::default() };
+        let job = prepare_align(&cue, tone.clone(), sr, tone, sr, 0.0, 0.5, "/tmp/A_T1-aligned.wav".into(), 2, 7).unwrap();
+        assert_eq!(job.name, "A_T1-aligned");
+
+        #[derive(Default)]
+        struct Host {
+            written: Option<(String, Vec<u8>)>,
+            installed: Option<AlignJob>,
+        }
+        impl AlignHost for Host {
+            fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
+                self.written = Some((path.into(), data.to_vec()));
+                true
+            }
+            fn install_take(&mut self, job: &AlignJob) {
+                self.installed = Some(job.clone());
+            }
+        }
+        let mut host = Host::default();
+        assert!(run_align(&job, &mut host));
+        let (path, data) = host.written.unwrap();
+        assert_eq!(path, "/tmp/A_T1-aligned.wav");
+        let samples = read_wav_24bit_mono(&data).unwrap();
+        assert_eq!(samples.len(), (0.5 * sr) as usize);
+        assert!(samples.iter().any(|s| s.abs() > 0.1));
+        assert_eq!(host.installed.unwrap().channel, 7);
+
+        // no audio: no job
+        assert!(prepare_align(&cue, vec![], sr, vec![1.0], sr, 0.0, 0.5, "x".into(), 0, 0).is_none());
+    }
+
+    #[test]
+    fn the_beep_wav() {
+        let w = beep_wav(1000.0);
+        let samples = read_wav_24bit_mono(&w).unwrap();
+        assert_eq!(samples.len(), (adr::BEEP_LENGTH * 48000.0).round() as usize); // 1920
+        assert!(samples[0].abs() < 1e-6);
+        assert!(samples[480 + 12].abs() > 0.2);
+    }
+
+    #[test]
+    fn the_worker_finishes_and_cancels() {
+        let job = AlignJob {
+            from: 0.0,
+            to: 1.0,
+            name: "A_T1-aligned".into(),
+            path: "/tmp/a.wav".into(),
+            guide: vec![],
+            guide_rate: 16000.0,
+            take: vec![],
+            take_rate: 16000.0,
+            track: 0,
+            channel: 0,
+        };
+        // a fake job that returns a canned WAV
+        let w = AlignWorker::spawn_with(job.clone(), |_, _| Ok(vec![1, 2, 3]));
+        assert_eq!(w.last(), &AlignProgress::Started);
+        match w.join() {
+            AlignProgress::Done { wav, .. } => assert_eq!(wav, vec![1, 2, 3]),
+            other => panic!("{other:?}"),
+        }
+        // a fake job that runs until it is cancelled
+        let w = AlignWorker::spawn_with(job, |_, cancel| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(AlignError::Cancelled)
+        });
+        w.cancel();
+        assert_eq!(w.join(), AlignProgress::Cancelled);
+        // a failed job
+        let job = AlignJob {
+            from: 0.0,
+            to: 1.0,
+            name: String::new(),
+            path: String::new(),
+            guide: vec![],
+            guide_rate: 16000.0,
+            take: vec![],
+            take_rate: 16000.0,
+            track: 0,
+            channel: 0,
+        };
+        assert_eq!(AlignWorker::spawn_with(job, |_, _| Err(AlignError::Failed("no map".into()))).join(), AlignProgress::Failed("no map".into()));
+    }
+}

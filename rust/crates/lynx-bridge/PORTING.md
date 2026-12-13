@@ -1,0 +1,119 @@
+# lynx-bridge porting notes
+
+The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge32Main.cpp`,
+`src/engine/SandboxWorker.cpp`, `src/engine/SandboxShared.h`, the portable parts of
+`src/engine/PluginSandbox.cpp`, `src/platform/HelperDock` and the bridge's application entry.
+
+## Ported
+
+- `message.rs` — the sandbox's messages (`juce::ValueTree`): a type name, named properties and child
+  trees, with the four value types the protocol uses (bool, int, double, string). **The stream is
+  JUCE's own**: NUL-terminated strings, `writeCompressedInt`, and the `var` markers (int 1, bool 2/3,
+  double 4, string 5, int64 6), read back with the same bounds checks and the 256-level nesting limit
+  (`juce_ValueTree.cpp`, `juce_Variant.cpp`, `juce_OutputStream.cpp`). A Rust bridge and a C++ LYNX
+  can therefore exchange messages; property order is canonical (sorted) where JUCE keeps insertion
+  order, which its reader does not care about.
+- `shared.rs` — `engine/SandboxShared.h`: `SharedBlock`, `Midi`, `Param`, `Transport` (flag bits and
+  `write_transport` / `read_transport`), and the multi-producer `ParamQueue`. The layout matches the
+  C++: `transport` at 40, `Transport` 64 bytes, `midi` at 104, `Midi` / `Param` 8 bytes, the whole
+  block 555120 bytes (also on 32-bit x86).
+- `channel.rs` — the doorbell trait (`request` parent -> child, `response` child -> parent) and an
+  in-memory implementation for tests.
+- `os_channel.rs` (`cfg(unix | windows)`) — the real `SandboxChannel`:
+  - Linux / BSD: `/dev/shm` object + two process-shared semaphores (`shm_open`, `mmap`, `sem_init`,
+    `sem_post`, `sem_timedwait`), zeroing the 555 KB block in place;
+  - macOS: the same shared memory with named-FIFO doorbells (`mkfifo`, non-blocking `O_RDWR`,
+    `poll` / `read` / `write`);
+  - Windows: a named file mapping and two auto-reset events (`CreateFileMappingW`,
+    `MapViewOfFile`, `CreateEventW`, `SetEvent`, `WaitForSingleObject`).
+  Every `unsafe` OS call is documented at its site. Only the Linux branch is built and tested on this
+  host.
+- `child.rs` — `engine/SandboxWorker.cpp`'s message loop: `SandboxHost` (the `sandboxhost` hooks),
+  `Worker` with the `open` / `close` / `getState` / `setState` / `hang` / `showEditor` / `hideEditor` /
+  `crash` dispatch, the `opened` reply (channels, MIDI, editor, tail, latency, pid, state, the `params`
+  child tree), replies carrying the request's `seq`, an unopened slot still answering `getState` /
+  `setState`, `Control::Crash` / `::Quit`, and the 16..4096 block-size clamp.
+- `audio.rs` — `SandboxSlot::run` / `process`: `SandboxPlugin` (the plugin adapter), non-owning
+  `AudioBuffer` views, and `process_block` (mode / reset, parameter changes, MIDI in, timed parameters,
+  per-channel audio with channels beyond the parent's zeroed, the plugin, MIDI / parameter output back,
+  latency). `run_audio_loop` is the audio thread's wait / process / answer loop with the x87 call.
+- `parent.rs` — the portable parent side of `engine/PluginSandbox.cpp`: `SandboxProcess` (pipe,
+  sequence-matched ask / reply, one request at a time, timeout marks dead, connection loss wakes a
+  waiting request, death to every session, `watch_exit` and `read_messages` for the started process) and
+  `SandboxSession` (slot, doorbells, block handshake, `close` on drop). `ProcessLauncher`, `LaunchSpec`,
+  `Launched`, `ExitWatch` and `MessageLink` are the OS boundary.
+- `process.rs` — the real `ProcessLauncher` / `ExitWatch` over `std::process::Child`: length-prefixed
+  frames on stdin / stdout, a reader thread decoding the child's messages, `try_wait` / `wait` / `kill`
+  (the pid watch). The child is started as `--<worker-id>:stdio`.
+- `remote.rs` + `base64.rs` — the parent proxy: `RemoteParameter` (value, default, steps, discrete, id,
+  text), `RemotePlugin` (the opened reply, state ask / keep, set state, pending mode / reset, and
+  `process_block` marshalling both ways), `buses_for` / `ChannelSet` / `BusesProperties`, and the
+  stand-in editor's show / hide state (`RemoteEditorState`, `EditorCommand`, the editor messages).
+  Base64 is JUCE's `MemoryBlock` encoding.
+- `xml.rs` + `plugin.rs` — `juce::XmlElement` / `parseXML` for the plugin XML (tags, attributes,
+  entities, declaration, comments, CDATA, depth limit) and `PluginDescription` with JUCE's exact
+  attribute names (`createXml` / `loadFromXml`), plus the scan's `<PLUGINS>` result file.
+- `entry.rs` — the application entry's portable and OS parts: `apply_float_mode` (the x87 control word,
+  inline asm on 32-bit x86 only), `suppress_error_boxes` (`SetErrorMode`, Windows), `terminate_process`
+  (`TerminateProcess`, Windows; a normal exit elsewhere), and `execute`, which drives the state machine
+  against `BridgeServices` (the scan and the sandbox worker) and returns the exit code.
+- `sandbox.rs` — `PluginSandbox.cpp` pure-logic policy & state: `SandboxMode` (`sandbox.txt`),
+  `sandbox_group_for` (`perPlugin`, `perVendor` with folder fallback, `perPluginType`, `allTogether`),
+  `separate-process.txt` (`parse_separate_list`, `format_separate_list`, `plugin_always_separate`,
+  `set_plugin_always_separate`), `BitsCache` (`plugin-bits.txt`), and the 16-slot `DeathLog` /
+  `SandboxDeath` (`plugin_sandbox_death_count`, `plugin_sandbox_deaths`, `set_plugin_sandbox_alerts`).
+
+`ProcessLauncher` and `ExitWatch` (in `parent.rs`) are the only OS boundaries for the child process;
+`Doorbells` is the one for the shared-memory signalling. Everything else the protocol needs is
+portable.
+
+## Deduplicated
+
+- `src/bridge/Bridge32Main.cpp`'s portable helpers are already in `lynx-platform`'s `bridge` module
+  (x87 control word, command-line tokenizing, `--scan-one` arguments, `BridgeMachine` /
+  `BridgeMode` / `BridgeAction`). `lynx-bridge::bridge` re-exports them. The matching
+  `Bridge176aTests.inc` (PE machine, VST3 bundle folders, combined bits) is already covered by
+  `lynx-platform` (`pearch`, `plugin_catalog`).
+- `src/platform/HelperDock` is in `helper_dock` here (policy table, `for_args`, tokenizing, macOS
+  activation policy). The same portable policy is also in `lynx-platform-b`; it is kept here because
+  this crate must build on its own while that crate has an unrelated compile error.
+  `HelperDock190urTests.inc`'s policy checks run here.
+- `lynx-engine-host` has no sandbox / bridge module, so nothing there was skipped.
+
+## Tests
+
+`cargo test -p lynx-bridge` → 75 passing. They cover:
+
+- message: every value type, nested children, the exact JUCE bytes (bool / int / int64 / negative
+  compressed int), C++ getter conversions, malformed input, depth limit;
+- shared: C++ layout and size, transport round trip and flags, parameter queue order / bounds;
+- channel / os_channel: kept signals, a waiting side woken, timeout, a real `/dev/shm` channel shared by
+  parent and child handles (block contents and both doorbells), a missing channel;
+- child: open reply and parameters, failed open, get / set state, unopened slot answers, close, hang,
+  editor show / hide, crash / lost connection, command-line check;
+- audio: one block's parameters / MIDI / timed changes / audio / output / latency, mode and reset, frame
+  clamping, the audio loop;
+- parent (fake pipe): sequence matching (a stale reply is ignored), timeout marks the process dead,
+  connection loss wakes a request, `key` goes to the UI, block response / timeout, death propagation,
+  `close` on session drop, slot on requests, the launcher boundary, watching the child;
+- process (real child, `cat`): a message echoed through the pipe, the process watched to its exit, the
+  launcher's incoming side, the worker launch spec;
+- remote: the opened reply, parameter values / text, state ask / keep / set, a full block both ways,
+  a missed block, bus layouts, the stand-in editor;
+- base64: RFC 4648 vectors and every byte;
+- xml / plugin: element round trip, declaration / comments / CDATA, entities, hex / bool attributes,
+  malformed XML, the JUCE attribute names, empty strings, the scan result;
+- entry: scan, plugin host success / failure, an incomplete `--scan-one`, the float-mode call;
+- bridge: the re-exported state machine.
+
+## Remaining (adapters and other OS branches)
+
+- The JUCE plugin host adapter (`AudioPluginInstance` over `SandboxPlugin`, `PluginHost`'s format
+  manager, `Vst2Format` / `VST3PluginFormat`) and the real editor window / `RemoteEditor` widget.
+- The bridge's `JUCEApplication` entry and the plugin scan behind `BridgeServices::scan`; the
+  `--bridge32test` harness (`Bridge32Test.cpp`).
+- The Windows and macOS branches of `os_channel`, `entry` and the process launch are `cfg`-gated and
+  are not built on this Linux host; their OS calls are documented where they are.
+- Applying the x87 control word around every plugin call on 32-bit x86 hardware, and the pidfd /
+  kqueue / Windows process wait (here `ExitWatch` uses the child handle).
+- The death record / alert UI (`pluginSandboxDeaths`) and the plugin proxy's JUCE parameter listeners.

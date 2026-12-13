@@ -1,0 +1,16 @@
+[package]
+name = "lynx-bridge-b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-platform = { workspace = true }
+# the portable protocol (`child::Worker`, `plugin_host`, `editor`): `host` runs it over this
+# crate's pipe and wire format, so it is a real dependency now, not only a test one
+lynx-bridge = { workspace = true }
+libc = "0.2"
+
+[dev-dependencies]
+lynx-bridge = { workspace = true }

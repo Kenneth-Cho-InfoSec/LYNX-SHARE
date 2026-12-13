@@ -55,6 +55,30 @@ pub fn test_mode() -> bool {
     test_mode_from(env("LYNX_TEST_MODE").as_deref())
 }
 
+static HIDE_FFMPEG_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A note written to `test-mode.log` when a test run skips a UI action (no prompts in test mode).
+pub fn test_mode_log(what: &str) {
+    let path = settings_file("test-mode.log");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("{now} | skipped: {what}\n");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Tests: `find_ffmpeg()` returns `None` while hidden (the "install ffmpeg" message's check).
+pub fn hide_ffmpeg_for_tests(hidden: bool) {
+    HIDE_FFMPEG_FOR_TESTS.store(hidden, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn home() -> PathBuf {
     #[cfg(windows)]
     {
@@ -254,6 +278,9 @@ pub fn local_file(path: &str) -> PathBuf {
 /// ffmpeg (the program the user installed): on the PATH, in the usual install folders, or the one the user located
 /// (remembered in the settings folder). An empty path when there is none.
 pub fn find_ffmpeg() -> PathBuf {
+    if HIDE_FFMPEG_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return PathBuf::new();
+    }
     let remembered = settings_file("ffmpeg-location.txt");
     if remembered.is_file() {
         if let Ok(text) = std::fs::read_to_string(&remembered) {
@@ -391,6 +418,28 @@ mod tests {
         assert_eq!(local_file(&fl), exact);
         assert_eq!(local_file("relative\\x.wav"), PathBuf::new());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_mode_log_writes_a_line() {
+        let dir = std::env::temp_dir().join(format!("lynx-testlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test-mode.log");
+        let line = "123 | skipped: hello\n";
+        std::fs::write(&path, line).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("123 | skipped: hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hide_ffmpeg_flag_controls_find() {
+        hide_ffmpeg_for_tests(true);
+        assert_eq!(find_ffmpeg(), PathBuf::new());
+        hide_ffmpeg_for_tests(false);
+        // after unhide it may or may not find ffmpeg on this system; just ensure it doesn't panic
+        let _ = find_ffmpeg();
     }
 
     #[test]

@@ -1,9 +1,8 @@
 //! The groove pool: timing and accent templates. Port of `src/core/Groove.{h,cpp}`.
-//!
-//! The two XML readers (`parseAgr`, `fromGrooveElement`) are not ported: they need the XML element
-//! type of lynx-formats, which lynx-core does not have.
 
 use std::sync::OnceLock;
+
+use lynx_formats::xml;
 
 use super::clip::{Clip, ClipKind};
 use super::notechance;
@@ -598,6 +597,112 @@ pub fn factory_bank() -> &'static [BankEntry] {
     BANK.get_or_init(make_bank)
 }
 
+// ---- a groove file of the user's ---------------------------------------------------
+
+fn parse_attr_number(s: &str) -> f64 {
+    s.trim().parse::<f64>().unwrap_or(0.0)
+}
+
+fn groove_base_of(v: i32) -> GrooveBase {
+    match v {
+        0 => GrooveBase::Quarter,
+        1 => GrooveBase::Eighth,
+        2 => GrooveBase::EighthTriplet,
+        3 => GrooveBase::Sixteenth,
+        4 => GrooveBase::SixteenthTriplet,
+        _ => GrooveBase::ThirtySecond,
+    }
+}
+
+pub fn parse_agr(text: &str, out: &mut Groove, error: Option<&mut String>) -> bool {
+    let mut doc = xml::Document::default();
+    if let Err(e) = doc.parse(text.to_string()) {
+        if let Some(error) = error {
+            *error = format!("not XML: {e}");
+        }
+        return false;
+    }
+    let Some(root) = doc.root() else {
+        if let Some(error) = error {
+            *error = "not XML".to_string();
+        }
+        return false;
+    };
+    let node = if root.name() == "Groove" { Some(root) } else { root.find("Groove") };
+    let Some(node) = node else {
+        if let Some(error) = error {
+            *error = "no groove in the file".to_string();
+        }
+        return false;
+    };
+    from_groove_element(&node, out, error)
+}
+
+pub fn from_groove_element(node: &xml::Element, out: &mut Groove, error: Option<&mut String>) -> bool {
+    let mut fail = |why: &str, error: Option<&mut String>| {
+        if let Some(error) = error {
+            *error = why.to_string();
+        }
+        false
+    };
+    let Some(clip) = node.path("Clip/Value/MidiClip") else {
+        return fail("the groove has no template", error);
+    };
+
+    let mut g = Groove {
+        name: node.value("Name", ""),
+        base: groove_base_of((node.number("Grid", 3.0) as i32).clamp(0, GrooveBase::ThirtySecond as i32)),
+        quantize: (node.number("QuantizationAmount", 0.0) / 100.0) as f32,
+        timing: (node.number("TimingAmount", 100.0) / 100.0) as f32,
+        random: (node.number("RandomAmount", 0.0) / 100.0) as f32,
+        velocity: (node.number("VelocityAmount", 0.0) / 100.0) as f32,
+        ..Default::default()
+    };
+
+    let from = clip.number("Loop/LoopStart", 0.0);
+    let mut to = clip.number("Loop/LoopEnd", 0.0);
+    if to <= from {
+        to = from + 4.0;
+    }
+    g.length = 1i64.max(((to - from) * PPQ as f64).round() as i64);
+    for key_track in clip.path("Notes/KeyTracks").map(|e| e.children("KeyTrack")).unwrap_or_default() {
+        let Some(notes) = key_track.path("Notes") else { continue };
+        for n in notes.children("MidiNoteEvent") {
+            if n.has_attr("IsEnabled") && n.attr("IsEnabled") == "false" {
+                continue;
+            }
+            let time = parse_attr_number(&n.attr("Time")) - from;
+            let tick = (time * PPQ as f64).round() as i64;
+            if tick < 0 || tick >= g.length {
+                continue;
+            }
+            g.points.push(GroovePoint { tick, velocity: (parse_attr_number(&n.attr("Velocity")) / 127.0).clamp(0.0, 1.0) as f32 });
+        }
+    }
+    if g.points.is_empty() {
+        return fail("the groove's template has no notes", error);
+    }
+    tidy(&mut g);
+    // several notes in one Base slot (a chord in the template): the loudest speaks for the slot
+    let step = base_ticks(g.base);
+    let mut kept: Vec<GroovePoint> = Vec::new();
+    for p in &g.points {
+        let slot = (p.tick + step / 2) / step;
+        if let Some(last) = kept.last_mut() {
+            if (last.tick + step / 2) / step == slot {
+                if p.velocity > last.velocity {
+                    *last = *p;
+                }
+                continue;
+            }
+        }
+        kept.push(*p);
+    }
+    g.points = kept;
+    *out = g;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +781,59 @@ mod tests {
     fn random_bits_are_stateless() {
         assert_eq!(random_bits(1, 2, 3), random_bits(1, 2, 3));
         assert_ne!(random_bits(1, 2, 3), random_bits(1, 2, 4));
+    }
+
+    #[test]
+    fn a_groove_file_is_read() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Ableton MajorVersion="5">
+  <Groove>
+    <Name Value="My &amp; groove" />
+    <Clip><Value><MidiClip Id="0" Time="0">
+      <Loop><LoopStart Value="0" /><LoopEnd Value="2" /></Loop>
+      <Notes><KeyTracks>
+        <KeyTrack Id="0"><Notes>
+          <MidiNoteEvent Time="0" Duration="0.25" Velocity="127" IsEnabled="true" />
+          <MidiNoteEvent Time="0.3125" Duration="0.25" Velocity="64" IsEnabled="true" />
+          <MidiNoteEvent Time="1" Duration="0.25" Velocity="100" IsEnabled="true" />
+          <MidiNoteEvent Time="1.5" Duration="0.25" Velocity="90" IsEnabled="false" />
+          <MidiNoteEvent Time="2.5" Duration="0.25" Velocity="90" IsEnabled="true" />
+        </Notes></KeyTrack>
+        <KeyTrack Id="1"><Notes>
+          <MidiNoteEvent Time="1.01" Duration="0.25" Velocity="20" IsEnabled="true" />
+        </Notes></KeyTrack>
+      </KeyTracks></Notes>
+    </MidiClip></Value></Clip>
+    <Grid Value="3" />
+    <QuantizationAmount Value="25" />
+    <TimingAmount Value="80" />
+    <RandomAmount Value="10" />
+    <VelocityAmount Value="-50" />
+  </Groove>
+</Ableton>"#;
+        let mut read = Groove::default();
+        let mut error = String::new();
+        assert!(parse_agr(text, &mut read, Some(&mut error)));
+        assert_eq!(read.name, "My & groove");
+        assert_eq!(read.base, GrooveBase::Sixteenth);
+        assert_eq!(read.length, 2 * PPQ);
+        assert!((read.quantize - 0.25).abs() < 1e-6);
+        assert!((read.timing - 0.8).abs() < 1e-6);
+        assert!((read.random - 0.1).abs() < 1e-6);
+        assert!((read.velocity + 0.5).abs() < 1e-6);
+        assert_eq!(read.points.len(), 3); // the disabled, past-the-loop and quieter shared-slot notes are out
+        assert_eq!(read.points[0].tick, 0);
+        assert_eq!(read.points[0].velocity, 1.0);
+        assert_eq!(read.points[1].tick, 300);
+        assert!((read.points[1].velocity - 64.0 / 127.0).abs() < 1e-6);
+        assert_eq!(read.points[2].tick, 960);
+        assert!((read.points[2].velocity - 100.0 / 127.0).abs() < 1e-6);
+
+        let mut none = Groove::default();
+        assert!(!parse_agr("not xml at all <", &mut none, Some(&mut error)));
+        assert!(!parse_agr("<Ableton><LiveSet/></Ableton>", &mut none, Some(&mut error)));
+        assert!(!parse_agr("<Ableton><Groove><Name Value=\"x\"/></Groove></Ableton>", &mut none, Some(&mut error)));
+        assert!(!error.is_empty());
     }
 
     #[test]

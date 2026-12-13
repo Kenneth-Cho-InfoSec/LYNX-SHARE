@@ -1,0 +1,68 @@
+# lynx-engine-g port notes
+
+Scope: `Time*`, `Stretch*`, `Warp*`, `Scheduler*` from `src/core` and `src/engine`, checked against the rest of the
+Rust workspace first. Later batches added `ClipWarp`, `AutoWarp`, `TempoDetect`, `WaveAnalysis` and the ALS warp-mode
+extension.
+
+## Ported in this crate
+
+| C++ | Rust |
+| --- | --- |
+| `src/core/StretchGrip.h` | `src/stretch_grip.rs` |
+| `src/core/WarpEdit.h` | `src/warp_edit.rs` |
+| `src/core/WarpModes.h` | `src/warp_modes.rs` |
+| `src/core/WarpTools.h` | `src/warp_tools.rs` |
+| `src/core/WarpView.h` | `src/warp_view.rs` |
+| `src/core/ClipWarp.h` | `src/clip_warp.rs` |
+| `src/core/AutoWarp.h/.cpp` | `src/auto_warp.rs` |
+| `src/core/TempoDetect.h/.cpp` (onset curve and tempo detect) | `src/tempo_detect.rs` |
+| `src/core/WaveAnalysis.h/.cpp` | `src/wave_analysis.rs` |
+| ALS warp-mode fields (extension, see below) | `src/als_warp_modes.rs` |
+| `tests/OnsetBank190ik.h` + its detector gate | `src/onset_bank.rs` |
+
+`WarpModes.h`'s `copyname::next` (from `core/CopyName.h`, not ported anywhere) is implemented locally in
+`warp_modes.rs`. `ClipWarp.h`'s `ClipSample` warp switch is kept as the two helpers it needs
+(`is_warped`, `set_warp`) in `clip_warp.rs`. `TempoDetect`'s `fitBeatsOf` is a clip-op helper, not part of the
+tempo detector AutoWarp uses, and stays with `ClipOps`.
+
+### ALS warp-mode extension
+
+`lynx-formats` imports and exports ALS sessions but ignores Live's `WarpMode`, `GranularityTones`,
+`GranularityTexture`, `FluctuationTexture`, `TransientResolution`, `TransientLoopMode`, `TransientEnvelope`,
+`ComplexProFormants` and `ComplexProEnvelope`. `src/als_warp_modes.rs` reads those fields from the ALS XML into
+`WarpModeSettings` and writes them back into an exported XML, keyed by sample path. It is a documented stopgap: it
+belongs in `lynx-formats` once that crate carries the fields (only `lynx-engine-g` may be edited here).
+
+## Skipped: already ported elsewhere
+
+| C++ | Existing Rust |
+| --- | --- |
+| `src/core/Timecode.h` | `lynx-core/src/timecode.rs` |
+| `src/core/Timeprism.h` | `lynx-dsp/src/timeprism.rs` |
+| `src/core/TimeStretch.h/.cpp` | `lynx-engine/src/time_stretch.rs` |
+| `src/core/StretchDefer.h/.cpp` | `lynx-engine/src/stretch_defer.rs` |
+| `src/core/WarpEngines.h/.cpp` | `lynx-engine/src/warp_engines.rs` |
+| `src/core/Scheduler.h/.cpp` | `lynx-core/src/song/scheduler.rs`, re-exported by `lynx-engine/src/scheduler.rs` |
+
+## Tests
+
+`src/tests.rs` and `src/onset_bank.rs` hold the directly matching cases from `AudioEdit190stTests.inc`,
+`Warp190dbTests.inc`, `Warp190cgTests.inc`, `WarpModes190fmTests.inc`, `WaveAnalysisTests.inc`,
+`AlsImport175aTests.inc`, `Warp190ikTests.inc`, `WarpLive190gxTests.inc`, `LiveScr190drTests.inc`,
+`ClipEnv190giTests.inc` and `Als190ugTests.inc`.
+
+`cargo test -p lynx-engine-g`: 38 passed, 0 failed.
+
+The Texture pitch readouts use a phasor recurrence instead of a trigonometric DFT per sample, so the grain test runs
+in well under a second. The onset-bank gate runs the full four-variant bank (44.1 and 48 kHz, fixed seeds) and takes
+about a minute in a debug build; it is one test, so the rest of the suite runs alongside it.
+
+## Remaining work
+
+- `Warp190ikTests` not ported: the ALS/clip-view transposition tests (they need the warp-mode fields inside
+  `lynx-formats`), the render-ahead test (`RenderAhead`'s `RackRenderer` half is not ported: `lynx-engine` has only
+  the transport model) and the `issue187` tempo-ramp tests (`RackState` / `RackRenderer`, `tempofollow` and the song
+  renderer are not ported).
+- Render-ahead warp cases: not portable for the same reason (`render_ahead.rs` documents that the `RackRenderer` part
+  is left to that port).
+- `TempoDetect::fitBeatsOf` (a `ClipOps`/sample-length helper) is not in this crate.

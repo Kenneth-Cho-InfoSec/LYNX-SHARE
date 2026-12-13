@@ -1,0 +1,986 @@
+//! Port of `src/core/RenderAhead.h` / `RenderAhead.cpp`: the app-wide option, the live-target seqlock, the transport
+//! model and sub-block planning, the counters and the split CPU meter, the probe's verdict, and now the `Block`,
+//! the partition (`partitionOf` / `computePartition` over a `Song` + `MixerGraph`) and the `RenderAhead` ring class.
+//!
+//! Boundary: the render-ahead *thread* and snapshot exchange are the caller's (the ring is filled by `produce`
+//! from whatever thread the engine chooses); the two `RackCore`s and their split boundaries are `rack_render`'s.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+
+use lynx_core::song::markerplan::MarkerPlan;
+use lynx_core::song::scheduler::playback_loop;
+use lynx_core::song::PPQ;
+
+/// Options > Audio settings > "Render ahead (lower CPU at small buffers)": on by default (O22).
+pub fn render_ahead_option() -> &'static AtomicBool {
+    static ON: AtomicBool = AtomicBool::new(true);
+    &ON
+}
+
+pub mod renderahead {
+    use super::*;
+    use lynx_core::song::markerplan::{marker_step, transport_reached, transport_samples_until};
+
+    /// The live targets the engine knows (UI / MIDI threads write, the audio thread reads): a seqlock.
+    pub const MAX_CHANNELS: usize = 64;
+    pub const MAX_TRACKS: usize = 32;
+
+    #[derive(Debug)]
+    pub struct Targets {
+        version_counter: AtomicU32,
+        channel_list: [AtomicI32; MAX_CHANNELS],
+        track_list: [AtomicI32; MAX_TRACKS],
+        channel_total: AtomicI32,
+        track_total: AtomicI32,
+        tweaks: AtomicU32,
+    }
+
+    impl Default for Targets {
+        fn default() -> Self {
+            Self {
+                version_counter: AtomicU32::new(0),
+                channel_list: std::array::from_fn(|_| AtomicI32::new(0)),
+                track_list: std::array::from_fn(|_| AtomicI32::new(0)),
+                channel_total: AtomicI32::new(0),
+                track_total: AtomicI32::new(0),
+                tweaks: AtomicU32::new(0),
+            }
+        }
+    }
+
+    impl Targets {
+        pub fn publish(&self, channels: &[i32], tracks: &[i32]) {
+            let channel_count = channels.len().min(MAX_CHANNELS);
+            let track_count = tracks.len().min(MAX_TRACKS);
+            self.version_counter.fetch_add(1, Ordering::AcqRel); // odd: writing
+            for (i, &c) in channels.iter().take(channel_count).enumerate() {
+                self.channel_list[i].store(c, Ordering::Relaxed);
+            }
+            for (i, &t) in tracks.iter().take(track_count).enumerate() {
+                self.track_list[i].store(t, Ordering::Relaxed);
+            }
+            self.channel_total.store(channel_count as i32, Ordering::Relaxed);
+            self.track_total.store(track_count as i32, Ordering::Relaxed);
+            self.version_counter.fetch_add(1, Ordering::AcqRel); // even: ready
+        }
+
+        /// False: unchanged since `version` (or being written: try again next block).
+        pub fn read(
+            &self,
+            channels: &mut [i32; MAX_CHANNELS],
+            channel_count: &mut i32,
+            tracks: &mut [i32; MAX_TRACKS],
+            track_count: &mut i32,
+            version: &mut u32,
+        ) -> bool {
+            let before = self.version_counter.load(Ordering::Acquire);
+            if (before & 1) != 0 || before == *version {
+                return false;
+            }
+            let nc = self.channel_total.load(Ordering::Relaxed).clamp(0, MAX_CHANNELS as i32);
+            let nt = self.track_total.load(Ordering::Relaxed).clamp(0, MAX_TRACKS as i32);
+            let mut c = [0; MAX_CHANNELS];
+            let mut t = [0; MAX_TRACKS];
+            for i in 0..nc as usize {
+                c[i] = self.channel_list[i].load(Ordering::Relaxed);
+            }
+            for i in 0..nt as usize {
+                t[i] = self.track_list[i].load(Ordering::Relaxed);
+            }
+            if self.version_counter.load(Ordering::Acquire) != before {
+                return false; // written meanwhile: next block
+            }
+            *channels = c;
+            *tracks = t;
+            *channel_count = nc;
+            *track_count = nt;
+            *version = before;
+            true
+        }
+
+        /// An edit that may reach the part rendered ahead without a new snapshot.
+        pub fn tweaked(&self) {
+            self.tweaks.fetch_add(1, Ordering::Relaxed);
+        }
+        pub fn tweak_count(&self) -> u32 {
+            self.tweaks.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The device callback's transport, as it moves the song position block by block.
+    #[derive(Clone, Debug, Default)]
+    pub struct TransportModel {
+        pub sample_rate: f64,
+        pub device_block: i32,
+        pub offset: i32,
+        pub song_mode: bool,
+        pub loop_start: f64,
+        pub loop_end: f64,
+        pub song_end: f64,
+        pub song_start: f64,
+        pub linear: bool,
+        pub through_region: bool,
+        pub markers: Option<MarkerPlan>,
+        pub pending_at: f64, // the user's quantized jump waiting at this tick (< 0 = none)
+        pub predictable: bool,
+    }
+
+    impl TransportModel {
+        pub fn new() -> Self {
+            Self { sample_rate: 44100.0, predictable: true, pending_at: -1.0, ..Default::default() }
+        }
+    }
+
+    impl PartialEq for TransportModel {
+        fn eq(&self, o: &Self) -> bool {
+            // (offset is where the current sub-block starts: it moves every sub-block and changes no prediction)
+            self.sample_rate == o.sample_rate
+                && self.device_block == o.device_block
+                && self.song_mode == o.song_mode
+                && self.loop_start == o.loop_start
+                && self.loop_end == o.loop_end
+                && self.song_end == o.song_end
+                && self.song_start == o.song_start
+                && self.linear == o.linear
+                && self.through_region == o.through_region
+                && self.pending_at == o.pending_at
+                && self.predictable == o.predictable
+                && self.markers.is_some() == o.markers.is_some()
+                && match (&self.markers, &o.markers) {
+                    (None, _) => true,
+                    (Some(a), Some(b)) => {
+                        a.count == b.count
+                            && a.wrap_to == b.wrap_to
+                            && a.start == b.start
+                            && a.jumps[..a.count.min(a.jumps.len())]
+                                .iter()
+                                .zip(b.jumps.iter())
+                                .all(|(x, y)| x.at == y.at && x.to == y.to && x.kind == y.kind)
+                    }
+                    _ => false,
+                }
+        }
+    }
+
+    /// One sub-block of the device callback while playing.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct SubBlock {
+        pub start: f64, // the sub-block's first tick (after a wrap at the loop's end)
+        pub samples: i32,
+        pub next: f64, // the transport's position after it (wrapped at the loop's end)
+        pub last: bool, // a marker jump / pause is due after it: nothing after it can be foreseen
+    }
+
+    /// The transport's ticks per sample at `bpm`.
+    pub fn transport_tps(bpm: f64, sample_rate: f64) -> f64 {
+        bpm * PPQ as f64 / (60.0 * sample_rate)
+    }
+
+    /// `AudioEngine::audioDeviceIOCallbackWithContext`, one turn of its loop while playing.
+    pub fn plan_sub_block(m: &TransportModel, position: f64, done: i32, tps: f64) -> SubBlock {
+        let mut position = position;
+        let mut s = SubBlock::default();
+        let mut n = m.device_block - done;
+        let lp = playback_loop(
+            m.song_mode,
+            if m.through_region { 0.0 } else { m.loop_start },
+            if m.through_region { 0.0 } else { m.loop_end },
+            if m.linear { 0.0 } else { m.song_end },
+            m.song_start,
+        );
+        let looping = lp.active() && tps > 0.0;
+        let region_on = !m.through_region && m.loop_end > m.loop_start;
+        let wrap_to = m.markers.as_ref().map_or(0.0, |p| p.wrap_to as f64);
+        let song_wrap = if region_on { lp.start } else { wrap_to.clamp(lp.start, (lp.start).max(lp.end - 1.0)) };
+        if looping {
+            if transport_reached(position, lp.end) {
+                position = song_wrap;
+            }
+            n = transport_samples_until(position, lp.end, tps, n);
+        }
+        let mut jump = None;
+        let mut user_jump = false;
+        if tps > 0.0 && m.song_mode {
+            if let Some(markers) = &m.markers {
+                let step = marker_step(markers, position, n, tps, m.pending_at);
+                n = step.samples;
+                jump = step.jump;
+                user_jump = step.user_jump;
+            }
+        }
+        s.start = position;
+        s.samples = n;
+        let mut after = position + n as f64 * tps;
+        if user_jump && transport_reached(after, m.pending_at) {
+            s.last = true; // the user's quantized jump: the callback moves the position
+        } else if let Some(j) = jump {
+            if transport_reached(after, j.at as f64) {
+                s.last = true; // a marker jump / pause
+            }
+        } else if looping && transport_reached(after, lp.end) {
+            after = song_wrap;
+        }
+        s.next = after;
+        s
+    }
+
+    /// Counters for the tests, perfbench and the CPU panel.
+    #[derive(Debug, Default)]
+    pub struct Stats {
+        pub blocks: AtomicU64,
+        pub from_ring: AtomicU64,
+        pub waited: AtomicU64,
+        pub inline: AtomicU64,
+        pub flushes: AtomicU64,
+        pub drains: AtomicU64,
+        pub engagements: AtomicU64,
+        pub partition_changes: AtomicU64,
+        pub promoted: AtomicU64,
+        pub split_mismatches: AtomicU64,
+        pub states_swapped: AtomicU64,
+        pub backoffs: AtomicU64,
+        pub probes: AtomicU64,
+        pub kept_on: AtomicU64,
+        pub kept_off: AtomicU64,
+        pub kept_for_overruns: AtomicU64,
+        // the last probe: the rack's CPU (% of a core) and overruns per minute, render-ahead off and on
+        pub probe_cpu_off: AtomicU32,
+        pub probe_cpu_on: AtomicU32,
+        pub probe_over_off: AtomicU32,
+        pub probe_over_on: AtomicU32,
+        pub ahead_channels: AtomicI32,
+        pub ahead_tracks: AtomicI32,
+        pub boundary: AtomicI32,
+        pub window: AtomicI32,
+        pub engaged: AtomicBool,
+        // the split CPU meter: the callback's own time, the render-ahead thread's, and the audio, in ns
+        pub live_ns: AtomicU64,
+        pub ahead_ns: AtomicU64,
+        pub audio_ns: AtomicU64,
+    }
+
+    impl Stats {
+        pub fn probe_cpu_off(&self) -> f32 {
+            f32::from_bits(self.probe_cpu_off.load(Ordering::Relaxed))
+        }
+        pub fn probe_cpu_on(&self) -> f32 {
+            f32::from_bits(self.probe_cpu_on.load(Ordering::Relaxed))
+        }
+        pub fn probe_over_off(&self) -> f32 {
+            f32::from_bits(self.probe_over_off.load(Ordering::Relaxed))
+        }
+        pub fn probe_over_on(&self) -> f32 {
+            f32::from_bits(self.probe_over_on.load(Ordering::Relaxed))
+        }
+    }
+
+    /// The split CPU meter's figures between two readings: the live part and the part rendered ahead as shares of
+    /// real time (1 = one core for the whole time the audio lasts).
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct SplitLoad {
+        pub live: f64,
+        pub ahead: f64,
+        pub valid: bool, // false: no audio was rendered since the last reading
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct SplitLoadReader {
+        last_live: u64,
+        last_ahead: u64,
+        last_audio: u64,
+    }
+
+    impl SplitLoadReader {
+        pub fn take(&mut self, stats: &Stats) -> SplitLoad {
+            let live = stats.live_ns.load(Ordering::Relaxed);
+            let ahead = stats.ahead_ns.load(Ordering::Relaxed);
+            let audio = stats.audio_ns.load(Ordering::Relaxed);
+            let mut out = SplitLoad::default();
+            if audio > self.last_audio && live >= self.last_live && ahead >= self.last_ahead {
+                let span = (audio - self.last_audio) as f64;
+                out = SplitLoad {
+                    live: (live - self.last_live) as f64 / span,
+                    ahead: (ahead - self.last_ahead) as f64 / span,
+                    valid: true,
+                };
+            }
+            self.last_live = live;
+            self.last_ahead = ahead;
+            self.last_audio = audio;
+            out
+        }
+    }
+
+    // RenderAhead's probe constants (the class itself is not ported yet).
+    pub const PROBE_OVERRUN_GAIN: f64 = 0.8;
+    pub const PROBE_CPU_GAIN: f64 = 0.9;
+    pub const PROBE_CPU_MARGIN: f64 = 1.02;
+    pub const PROBE_MUCH_FEWER: f64 = 0.25;
+    pub const PROBE_CPU_MARGIN_MUCH_FEWER: f64 = 1.05;
+    pub const FAVOUR_FEWER_OVERRUNS: bool = true;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ProbeVerdict {
+        pub keep: bool,
+        pub for_overruns: bool,
+    }
+
+    /// The probe's verdict: from the rack's CPU share (of a core) and the overruns per second measured with
+    /// render-ahead off and on.
+    pub fn probe_verdict(cpu_share_off: f64, cpu_share_on: f64, over_rate_off: f64, over_rate_on: f64) -> ProbeVerdict {
+        let fewer_overruns = over_rate_on <= over_rate_off * PROBE_OVERRUN_GAIN && over_rate_off > 0.0;
+        let much_fewer = over_rate_on <= over_rate_off * PROBE_MUCH_FEWER && over_rate_off > 0.0;
+        let less_cpu = cpu_share_on <= cpu_share_off * PROBE_CPU_GAIN;
+        let cpu_win = less_cpu && over_rate_on <= over_rate_off;
+        let for_overruns = FAVOUR_FEWER_OVERRUNS
+            && ((fewer_overruns && cpu_share_on <= cpu_share_off * PROBE_CPU_MARGIN)
+                || (much_fewer && cpu_share_on <= cpu_share_off * PROBE_CPU_MARGIN_MUCH_FEWER));
+        let keep = cpu_win || for_overruns;
+        ProbeVerdict { keep, for_overruns: keep && !cpu_win }
+    }
+
+    // --- the callback's block and the partition (RenderAhead.h `Block`, `partitionOf`) ---------------------------
+
+    use crate::rack_render::{MixerGraph, Split, SplitKind, MAX_MIXER_TRACKS as RACK_TRACKS, MAX_RENDER_CHANNELS};
+    use lynx_core::song::{
+        AutomationTarget, AutomationTargetKind, InstrumentKind, Song,
+    };
+
+    /// What the callback renders now (`renderahead::Block`, ChannelRackProcessor::processBlock).
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Block {
+        pub playing: bool,
+        pub start_tick: f64,
+        pub samples: i32,
+        pub tps: f64,
+        pub tempo_override: f64, // an external MIDI clock's tempo (> 0: no render-ahead)
+        pub play_truncated: bool,
+        pub reset_plugins: bool,
+        pub user_jumps: u32,
+        pub metronome_track: i32, // the metronome's insert (live)
+        pub side_track: i32,      // the side-chain bus's insert (live)
+        pub capture_track: i32,   // an insert the audio editor records (live)
+        pub metering: bool,       // false: an export through the graph (no render-ahead)
+    }
+
+    impl Block {
+        pub fn new() -> Self {
+            Self { play_truncated: true, metering: true, metronome_track: 0, side_track: -1, capture_track: -1, ..Default::default() }
+        }
+    }
+
+    /// `RenderAhead::Partition`: the live/ahead splits and the ahead units of one state.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Partition {
+        pub live_split: Split,
+        pub ahead_split: Split,
+        pub ahead_channel: Vec<u8>,
+        pub ahead_track: Vec<u8>,
+        pub ahead_track_list: Vec<i16>,
+        pub ahead_automations: Vec<i32>,
+    }
+
+    impl Partition {
+        pub fn ahead_channel_count(&self) -> i32 {
+            self.ahead_channel.iter().filter(|&&v| v != 0).count() as i32
+        }
+        pub fn ahead_track_count(&self) -> i32 {
+            self.ahead_track_list.len() as i32
+        }
+        /// `Partition::sameUnits`.
+        pub fn same_units(&self, o: &Partition) -> bool {
+            self.ahead_channel == o.ahead_channel
+                && self.ahead_track == o.ahead_track
+                && self.live_split.slots == o.live_split.slots
+                && self.live_split.slot_kind[..self.live_split.slots.max(0) as usize]
+                    == o.live_split.slot_kind[..o.live_split.slots.max(0) as usize]
+                && self.live_split.slot_unit[..self.live_split.slots.max(0) as usize]
+                    == o.live_split.slot_unit[..o.live_split.slots.max(0) as usize]
+        }
+    }
+
+    fn target_units(t: &AutomationTarget, c_max: i32, t_max: i32, track: impl Fn(i32) -> i32, out: &mut [i32; 2]) -> i32 {
+        match t.kind {
+            AutomationTargetKind::ChannelVolume
+            | AutomationTargetKind::ChannelPan
+            | AutomationTargetKind::ChannelParam
+            | AutomationTargetKind::ChannelAdjust => {
+                if t.index >= 0 && t.index < c_max {
+                    out[0] = t.index;
+                    1
+                } else {
+                    0
+                }
+            }
+            AutomationTargetKind::MixerVolume
+            | AutomationTargetKind::MixerPan
+            | AutomationTargetKind::EffectParam
+            | AutomationTargetKind::EffectMix => {
+                if t.index >= 0 && t.index < t_max {
+                    out[0] = track(t.index);
+                    1
+                } else {
+                    0
+                }
+            }
+            AutomationTargetKind::MixerSend => {
+                let mut n = 0;
+                if t.index >= 0 && t.index < t_max {
+                    out[n] = track(t.index);
+                    n += 1;
+                }
+                if t.slot >= 0 && t.slot < t_max {
+                    out[n] = track(t.slot);
+                    n += 1;
+                }
+                n as i32
+            }
+            _ => 0,
+        }
+    }
+
+    /// `RenderAhead::partitionOf` / `computePartition` over a `Song` and its `MixerGraph`: which channels and
+    /// inserts stay live (rendered now) and which render ahead. `editor_live_track(t)` marks inserts an open
+    /// editor keeps in time with its pictures. None = nothing worth rendering ahead (or a live tempo controller).
+    pub fn partition_of(
+        song: &Song,
+        graph: &MixerGraph,
+        block: &Block,
+        live_channels: &[i32],
+        live_tracks: &[i32],
+        editor_live_track: impl Fn(i32) -> bool,
+    ) -> Option<Partition> {
+        // a controller driving the tempo: the positions depend on a unit's output, nothing can be foreseen
+        if song.automations.iter().any(|a| a.is_live() && a.target.kind == AutomationTargetKind::Tempo) {
+            return None;
+        }
+        let c_max = song.channels.size().min(MAX_RENDER_CHANNELS).max(0) as i32;
+        let t_max = (song.mixer.size() as i32).clamp(1, RACK_TRACKS as i32);
+        let n_nodes = (c_max + t_max) as usize;
+        let track = |t: i32| c_max + t;
+        let ok_channel = |c: i32| c >= 0 && c < c_max;
+        let ok_track = |t: i32| t >= 0 && t < t_max;
+        let mut parent: Vec<usize> = (0..n_nodes).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        let mut live = vec![false; n_nodes];
+        // --- live seeds
+        live[track(0) as usize] = true; // the Master: its effects, its captures, the device
+        for t in 1..t_max {
+            if song.mixer[t as usize].input_channel >= 0 {
+                live[track(t) as usize] = true;
+            }
+            if editor_live_track(t) {
+                live[track(t) as usize] = true;
+            }
+        }
+        for t in [block.metronome_track, block.side_track, block.capture_track] {
+            if ok_track(t) {
+                live[track(t) as usize] = true;
+            }
+        }
+        for &c in &graph.audio_thread_channels {
+            if ok_channel(c) {
+                live[c as usize] = true;
+            }
+        }
+        for layer in &graph.audio_thread_layers {
+            for &t in layer {
+                if ok_track(t) {
+                    live[track(t) as usize] = true;
+                }
+            }
+        }
+        for &c in live_channels.iter().take(64) {
+            if ok_channel(c) {
+                live[c as usize] = true;
+            }
+        }
+        for &t in live_tracks.iter().take(32) {
+            if ok_track(t) {
+                live[track(t) as usize] = true;
+            }
+        }
+        // --- units tied together: a Layer and its children; a live automation's source and what it drives
+        let mut unite = |parent: &mut Vec<usize>, a: i32, b: i32| {
+            if a < 0 || b < 0 {
+                return;
+            }
+            let (ra, rb) = (find(parent, a as usize), find(parent, b as usize));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        };
+        for (ci, ch) in song.channels.iter().enumerate() {
+            if ch.instrument == InstrumentKind::Layer {
+                for &child in &ch.layer.children {
+                    if ok_channel(child) {
+                        unite(&mut parent, ci as i32, child);
+                    }
+                }
+            }
+            // (a Patcher generator's rack children: the C++ rackOf() channel list has no counterpart in the
+            // Rust model yet — RackDoc holds chains, not channels — so that union is left with the patcher port)
+        }
+        let live_autos: Vec<i32> = song
+            .automations
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.is_live())
+            .map(|(i, _)| i as i32)
+            .collect();
+        for &a in &live_autos {
+            let automation = &song.automations[a as usize];
+            let src = &automation.source;
+            let source = if src.channel >= 0 {
+                if ok_channel(src.channel) { src.channel } else { -1 }
+            } else if ok_track(src.track) {
+                track(src.track)
+            } else {
+                -1
+            };
+            if source < 0 {
+                continue;
+            }
+            let mut units = [0i32; 2];
+            for k in 0..target_units(&automation.target, c_max, t_max, track, &mut units) {
+                unite(&mut parent, source, units[k as usize]);
+            }
+        }
+        // a modulator's host and what it drives stay on one side
+        for modu in &song.modulators {
+            let host = &modu.host;
+            let mut source = -1;
+            match host.kind {
+                AutomationTargetKind::ChannelVolume
+                | AutomationTargetKind::ChannelPan
+                | AutomationTargetKind::ChannelParam
+                | AutomationTargetKind::ChannelAdjust => {
+                    if ok_channel(host.index) {
+                        source = host.index;
+                    }
+                }
+                _ => {
+                    if ok_track(host.index) {
+                        source = track(host.index);
+                    }
+                }
+            }
+            if source < 0 {
+                continue;
+            }
+            for route in &modu.routes {
+                let mut units = [0i32; 2];
+                for k in 0..target_units(&route.target, c_max, t_max, track, &mut units) {
+                    unite(&mut parent, source, units[k as usize]);
+                }
+            }
+        }
+        // --- the closure: a group with a live member is live; whatever a live unit feeds is live
+        let mut group_live = vec![false; n_nodes];
+        loop {
+            let mut changed = false;
+            for i in 0..n_nodes {
+                if live[i] {
+                    let r = find(&mut parent, i);
+                    group_live[r] = true;
+                }
+            }
+            for i in 0..n_nodes {
+                if !live[i] && group_live[find(&mut parent, i)] {
+                    live[i] = true;
+                    changed = true;
+                }
+            }
+            for t in 1..t_max {
+                if live[track(t) as usize] {
+                    continue;
+                }
+                let mut feeds = false;
+                for c in 0..c_max {
+                    if song.channels[c as usize].mixer_track.clamp(0, t_max - 1) == t && live[c as usize] {
+                        feeds = true;
+                    }
+                }
+                if (t as usize) < graph.mixer_inputs.len() {
+                    for input in &graph.mixer_inputs[t as usize] {
+                        if ok_track(input.source) && live[track(input.source) as usize] {
+                            feeds = true;
+                        }
+                    }
+                }
+                let effects = &song.mixer[t as usize].effects;
+                let connections = graph.slot_connections.get(t as usize);
+                for (i, fx) in effects.iter().enumerate() {
+                    let side_main = connections.and_then(|c| c.get(i)).map_or(-1, |c| c.main_source);
+                    let side_side = connections.and_then(|c| c.get(i)).map_or(-1, |c| c.side_source);
+                    for source in [fx.sidechain, fx.sidechain2, side_main, side_side] {
+                        if ok_track(source) && source != t && live[track(source) as usize] {
+                            feeds = true;
+                        }
+                    }
+                }
+                if feeds {
+                    live[track(t) as usize] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // --- the two views and the boundary
+        let mut p = Partition {
+            live_split: Split::new(),
+            ahead_split: Split::new(),
+            ahead_channel: vec![0; MAX_RENDER_CHANNELS.min(song.channels.size()).max(0)],
+            ahead_track: vec![0; RACK_TRACKS.min((song.mixer.size()).max(1))],
+            ahead_track_list: Vec::new(),
+            ahead_automations: Vec::new(),
+        };
+        let mut ahead_channel_count = 0i32;
+        for c in 0..MAX_RENDER_CHANNELS as i32 {
+            let ahead = ok_channel(c) && !live[c as usize];
+            if (c as usize) < p.ahead_channel.len() {
+                p.ahead_channel[c as usize] = ahead as u8;
+            }
+            p.live_split.foreign_channel[c as usize] = ahead as u8;
+            p.ahead_split.foreign_channel[c as usize] = (!ahead) as u8;
+            if ahead {
+                ahead_channel_count += 1;
+            }
+        }
+        // the Master is never ahead (it is a live seed): foreign = the inverse, as computed above
+        for t in 0..RACK_TRACKS as i32 {
+            let ahead = ok_track(t) && !live[track(t) as usize];
+            if (t as usize) < p.ahead_track.len() {
+                p.ahead_track[t as usize] = ahead as u8;
+            }
+            p.live_split.foreign_track[t as usize] = ahead as u8;
+            p.ahead_split.foreign_track[t as usize] = (!ahead) as u8;
+            if ahead {
+                p.ahead_track_list.push(t as i16);
+            }
+        }
+        // (nothing worth it: no channel and no insert with effects to render ahead)
+        let mut ahead_work = ahead_channel_count > 0;
+        if !ahead_work {
+            for &t in &p.ahead_track_list {
+                if !song.mixer[t as usize].effects.is_empty() {
+                    ahead_work = true;
+                    break;
+                }
+            }
+        }
+        if !ahead_work {
+            return None;
+        }
+        let mut overflow = false;
+        for t in 0..t_max {
+            if !live[track(t) as usize] {
+                continue;
+            }
+            for c in 0..c_max {
+                if song.channels[c as usize].mixer_track.clamp(0, t_max - 1) == t && !live[c as usize] {
+                    overflow |= !p.live_split.add_slot(SplitKind::Channel, c);
+                }
+            }
+            if (t as usize) < graph.mixer_inputs.len() {
+                for input in graph.mixer_inputs[t as usize].clone() {
+                    if ok_track(input.source) && !live[track(input.source) as usize] {
+                        if input.tap >= 0 {
+                            overflow |= !p.live_split.add_slot(SplitKind::Tap, input.tap);
+                        } else {
+                            overflow |= !p.live_split.add_slot(SplitKind::Track, input.source);
+                        }
+                    }
+                }
+            }
+            let effects = &song.mixer[t as usize].effects;
+            let connections = graph.slot_connections.get(t as usize);
+            for (i, fx) in effects.iter().enumerate() {
+                let side_main = connections.and_then(|c| c.get(i)).map_or(-1, |c| c.main_source);
+                let side_side = connections.and_then(|c| c.get(i)).map_or(-1, |c| c.side_source);
+                for source in [fx.sidechain, fx.sidechain2, side_main, side_side] {
+                    if ok_track(source) && source != t && !live[track(source) as usize] {
+                        overflow |= !p.live_split.add_slot(SplitKind::Track, source);
+                    }
+                }
+            }
+        }
+        if overflow {
+            return None;
+        }
+        p.ahead_split.channel_slot = p.live_split.channel_slot.clone();
+        p.ahead_split.track_slot = p.live_split.track_slot.clone();
+        p.ahead_split.tap_slot = p.live_split.tap_slot.clone();
+        p.ahead_split.slot_kind = p.live_split.slot_kind.clone();
+        p.ahead_split.slot_unit = p.live_split.slot_unit.clone();
+        p.ahead_split.slots = p.live_split.slots;
+        p.ahead_split.exports = true;
+        p.live_split.exports = false;
+        for &a in &live_autos {
+            let src = &song.automations[a as usize].source;
+            let ahead_source = if src.channel >= 0 {
+                ok_channel(src.channel) && !live[src.channel as usize]
+            } else {
+                ok_track(src.track) && !live[track(src.track) as usize]
+            };
+            if ahead_source {
+                p.ahead_automations.push(a);
+            }
+        }
+        Some(p)
+    }
+}
+
+// --- the RenderAhead class (RenderAhead.cpp): the ring, engage/disengage, halt/resume -----------------------------
+
+use crate::rack_render::{Split, SplitBlock};
+
+/// Ring capacity (`RenderAhead.cpp` maxEntries).
+pub const MAX_ENTRIES: usize = 64;
+/// Samples per boundary slot and side for all the ring's entries (`poolSamples`).
+pub const POOL_SAMPLES: usize = 4096;
+
+/// One rendered-ahead block in the ring (`RenderAhead::Entry`): its boundary block, where it starts, and (in this
+/// port) the master audio it rendered, which the callback plays back.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub block: SplitBlock,
+    pub start: f64,
+    pub samples: i32,
+    pub playing: bool,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub ready: bool,
+}
+
+impl Entry {
+    fn new(stride: i32) -> Self {
+        Self { block: SplitBlock::new(stride), start: 0.0, samples: 0, playing: false, left: Vec::new(), right: Vec::new(), ready: false }
+    }
+}
+
+/// The render-ahead ring: the callback plays blocks from the ring (`process_block`); the ahead side fills it
+/// (`produce`). The thread itself is the engine's choice — this class is the synchronised ring and its counters.
+pub struct RenderAhead {
+    pub stats: renderahead::Stats,
+    entries: Vec<Entry>,
+    read_index: usize,
+    write_index: usize,
+    entry_count: usize,
+    target_fill: i32,
+    stride: i32,
+    window_samples: i32,
+    always_engage: bool,
+    halted: AtomicBool,
+    engaged: AtomicBool,
+    current: Option<renderahead::Partition>,
+    pinned: AtomicU32,
+}
+
+impl Default for RenderAhead {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for RenderAhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderAhead")
+            .field("engaged", &self.engaged.load(Ordering::Relaxed))
+            .field("entry_count", &self.entry_count)
+            .field("target_fill", &self.target_fill)
+            .field("stride", &self.stride)
+            .finish()
+    }
+}
+
+impl RenderAhead {
+    pub fn new() -> Self {
+        Self {
+            stats: renderahead::Stats::default(),
+            entries: (0..MAX_ENTRIES).map(|_| Entry::new(0)).collect(),
+            read_index: 0,
+            write_index: 0,
+            entry_count: 0,
+            target_fill: 0,
+            stride: 0,
+            window_samples: 1024,
+            always_engage: false,
+            halted: AtomicBool::new(false),
+            engaged: AtomicBool::new(false),
+            current: None,
+            pinned: AtomicU32::new(0),
+        }
+    }
+
+    /// The window in samples (default about 23 ms; tests use other values).
+    pub fn set_window_samples(&mut self, samples: i32) {
+        self.window_samples = samples;
+    }
+    pub fn set_always_engage(&mut self, always: bool) {
+        self.always_engage = always;
+    }
+    pub fn always_engage(&self) -> bool {
+        self.always_engage
+    }
+
+    /// The tempo the next sub-block moves with while render-ahead runs (> 0; set by the engine at engage time).
+    pub fn pinned_bpm(&self) -> f64 {
+        f32::from_bits(self.pinned.load(Ordering::Relaxed)) as f64
+    }
+    pub fn set_pinned_bpm(&self, bpm: f64) {
+        self.pinned.store((bpm as f32).to_bits(), Ordering::Relaxed);
+    }
+
+    /// The workers are the ahead side's while engaged (`ownsWorkers`).
+    pub fn owns_workers(&self) -> bool {
+        self.engaged.load(Ordering::Relaxed)
+    }
+    pub fn engaged(&self) -> bool {
+        self.engaged.load(Ordering::Relaxed)
+    }
+    pub fn current_partition(&self) -> Option<&renderahead::Partition> {
+        self.current.as_ref()
+    }
+    pub fn entries_ready(&self) -> usize {
+        self.entries[..self.entry_count].iter().filter(|e| e.ready).count()
+    }
+    pub fn target_fill(&self) -> i32 {
+        self.target_fill
+    }
+    pub fn stride(&self) -> i32 {
+        self.stride
+    }
+
+    /// `RenderAhead::engage`'s ring arithmetic: false = the stride cannot ring (too few entries, or over the max block).
+    pub fn engage(&mut self, partition: renderahead::Partition, stride: i32, max_block: i32) -> bool {
+        let rings = MAX_ENTRIES.min(POOL_SAMPLES / (stride.max(1) as usize));
+        if rings < 2 || stride > max_block {
+            return false;
+        }
+        self.stride = stride;
+        self.entry_count = rings;
+        self.target_fill = ((self.window_samples + stride - 1) / stride).clamp(1, rings as i32 - 1);
+        for e in self.entries.iter_mut().take(rings) {
+            *e = Entry::new(stride);
+        }
+        self.read_index = 0;
+        self.write_index = 0;
+        self.stats.ahead_channels.store(partition.ahead_channel_count(), Ordering::Relaxed);
+        self.stats.ahead_tracks.store(partition.ahead_track_count(), Ordering::Relaxed);
+        self.stats.boundary.store(partition.live_split.slots, Ordering::Relaxed);
+        self.stats.window.store(self.target_fill * stride, Ordering::Relaxed);
+        self.stats.engagements.fetch_add(1, Ordering::Relaxed);
+        self.stats.engaged.store(true, Ordering::Relaxed);
+        self.current = Some(partition);
+        self.engaged.store(true, Ordering::Release);
+        true
+    }
+
+    /// `RenderAhead::disengage`: drops the ring; `dropped` blocks that were ready count as flushes.
+    pub fn disengage(&mut self, dropped: bool) {
+        if !self.engaged.load(Ordering::Relaxed) {
+            return;
+        }
+        if dropped && self.entries_ready() > 0 {
+            self.stats.flushes.fetch_add(1, Ordering::Relaxed);
+        }
+        self.engaged.store(false, Ordering::Release);
+        self.stats.engaged.store(false, Ordering::Relaxed);
+        for e in self.entries.iter_mut() {
+            e.ready = false;
+        }
+        self.read_index = 0;
+        self.write_index = 0;
+    }
+
+    /// The render-ahead side renders one block into the ring (nothing when halted, disengaged or the ring is full).
+    /// `render` fills `left`/`right` (the master audio) and returns the block's boundary.
+    pub fn produce(
+        &mut self,
+        start_tick: f64,
+        samples: i32,
+        playing: bool,
+        render: &mut dyn FnMut(&mut [f32], &mut [f32]) -> SplitBlock,
+    ) -> bool {
+        if self.halted.load(Ordering::Relaxed) || !self.engaged.load(Ordering::Relaxed) || self.entry_count == 0 {
+            return false;
+        }
+        let at = self.write_index % self.entry_count;
+        if self.entries[at].ready {
+            return false; // the ring is full
+        }
+        let n = samples.max(0) as usize;
+        let (mut left, mut right) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let boundary = render(&mut left, &mut right);
+        let e = &mut self.entries[at];
+        e.block = boundary;
+        e.start = start_tick;
+        e.samples = samples;
+        e.playing = playing;
+        e.left = left;
+        e.right = right;
+        e.ready = true;
+        self.write_index += 1;
+        true
+    }
+
+    /// One callback sub-block (`processBlock`'s engaged path): from the ring when a block waits there, else
+    /// rendered here (`render_inline`), counted in the Stats either way.
+    pub fn process_block(
+        &mut self,
+        samples: i32,
+        left: &mut [f32],
+        right: &mut [f32],
+        render_inline: &mut dyn FnMut(&mut [f32], &mut [f32]),
+    ) {
+        let n = samples.max(0) as usize;
+        self.stats.blocks.fetch_add(1, Ordering::Relaxed);
+        if self.engaged.load(Ordering::Relaxed) && self.entry_count > 0 {
+            let at = self.read_index % self.entry_count;
+            if self.entries[at].ready {
+                let entry = self.entries[at].clone();
+                if entry.samples != samples {
+                    self.stats.split_mismatches.fetch_add(1, Ordering::Relaxed);
+                }
+                let avail = n.min(entry.left.len());
+                left[..avail].copy_from_slice(&entry.left[..avail]);
+                right[..avail].copy_from_slice(&entry.right[..avail]);
+                self.entries[at].ready = false;
+                self.read_index += 1;
+                self.stats.from_ring.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.stats.waited.fetch_add(1, Ordering::Relaxed); // the thread is rendering it: wait for it (here: render it)
+        }
+        render_inline(&mut left[..n], &mut right[..n]);
+        self.stats.inline.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The render-ahead thread renders nothing more (the engine is going away); `prepare`/`resume` lets it work again.
+    pub fn halt(&mut self) {
+        self.halted.store(true, Ordering::SeqCst);
+        if self.engaged.load(Ordering::Relaxed) {
+            self.disengage(self.entries_ready() > 0);
+        }
+    }
+    pub fn resume(&self) {
+        self.halted.store(false, Ordering::SeqCst);
+    }
+    pub fn halted(&self) -> bool {
+        self.halted.load(Ordering::Relaxed)
+    }
+}
+
+/// The live split a partition hands the live renderer (and the ahead split its exporter).
+pub fn splits_of(partition: &renderahead::Partition) -> (Split, Split) {
+    (partition.live_split.clone(), partition.ahead_split.clone())
+}

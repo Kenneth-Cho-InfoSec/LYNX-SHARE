@@ -39,7 +39,7 @@ fn track_colour(t: &Element) -> u32 {
     als::live_colour(t.number("Color", -1.0) as i32)
 }
 
-fn marker_action_from(text: &str) -> crate::model::MarkerAction {
+pub(crate) fn marker_action_from(text: &str) -> crate::model::MarkerAction {
     use crate::model::MarkerAction;
     match text {
         "timesig" => MarkerAction::TimeSignature,
@@ -117,7 +117,7 @@ fn zones_of<S: ProjectSink>(sink: &mut S, device: &Element) -> Vec<ZoneInfo> {
             low_velocity: part.number("VelocityRange/Min", 1.0) as i32,
             high_velocity: part.number("VelocityRange/Max", 127.0) as i32,
             tune: (part.number("Detune", 0.0) / 100.0) as f32,
-            pan: 0.0,
+            pan: part.number("Pan", 0.0) as f32,
         });
     }
     zones
@@ -273,8 +273,9 @@ fn collect_params(
                 let raw = manual.attr("Value");
                 let value = raw.parse::<f64>().map(ParamValue::Float).unwrap_or(ParamValue::Text(raw));
                 params.insert(key.clone(), value);
-                let index = *counter;
-                *counter += 1;
+                // Our exporter writes the lane's original parameter index on the Param element.
+                let index = child.attr("LynxParamIndex").parse::<u32>().unwrap_or(*counter);
+                *counter = index + 1;
                 if let Some(at) = child.child("AutomationTarget") {
                     let id = at.attr("Id");
                     if !id.is_empty() {
@@ -455,15 +456,20 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
             denominator = d;
         }
     }
+    // Fields Live has no element for, kept by our exporter on one element.
+    let lynx_info = set.child("LynxSongInfo");
+    let lynx_text = |k: &str| lynx_info.as_ref().map(|e| e.attr(k)).unwrap_or_default();
     sink.set_info(SongInfo {
         title: set.value("Name/UserName", ""),
         artist: set.value("Creator", ""),
+        genre: lynx_text("Genre"),
         comments: set.value("Description", ""),
+        url: lynx_text("Url"),
         bpm,
         numerator,
         denominator,
-        key_root: -1,
-        key_minor: false,
+        key_root: lynx_text("KeyRoot").parse().unwrap_or(-1),
+        key_minor: lynx_text("KeyMinor") == "true",
         ..Default::default()
     });
 
@@ -475,6 +481,9 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
         master.volume = mixer.number("Volume/Manual", 1.0).clamp(0.0, 1.0) as f32;
         master.pan = mixer.number("Pan/Manual", 0.0).clamp(-1.0, 1.0) as f32;
         master.muted = !mixer.boolean("Speaker/Manual", true);
+        master.invert_phase = mixer.attr("LynxInvertPhase") == "true";
+        master.swap_channels = mixer.attr("LynxSwapChannels") == "true";
+        master.effects_on = mixer.attr("LynxEffectsOn") != "false";
         for (param, target) in [("Volume", AutomationTarget::MixerVolume { insert: 0 }), ("Pan", AutomationTarget::MixerPan { insert: 0 })] {
             if let Some(id) = mixer.child(param).and_then(|e| e.child("AutomationTarget")).map(|e| e.attr("Id")) {
                 if !id.is_empty() {
@@ -486,6 +495,16 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
     let mut master_slot = 0usize;
     if let Some(main) = &main {
         for device in main.path("DeviceChain/DeviceChain/Devices").map(|d| d.children("")).unwrap_or_default() {
+            if device.name() == "Param" {
+                // The exporter's loose automation carrier on a device-less return: register its target, no effect.
+                if let Some(id) = device.child("AutomationTarget").map(|a| a.attr("Id")) {
+                    if !id.is_empty() {
+                        let param = device.attr("LynxParamIndex").parse().unwrap_or(0);
+                        targets.insert(id, AutomationTarget::EffectParam { insert: 0, slot: master_slot, param });
+                    }
+                }
+                continue;
+            }
             let label = device_label(&device);
             let base = AutomationTarget::EffectParam { insert: 0, slot: master_slot, param: 0 };
             let mut params = Params::new();
@@ -550,6 +569,9 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
             ..Default::default()
         };
         if let Some(m) = &mixer {
+            insert_info.invert_phase = m.attr("LynxInvertPhase") == "true";
+            insert_info.swap_channels = m.attr("LynxSwapChannels") == "true";
+            insert_info.effects_on = m.attr("LynxEffectsOn") != "false";
             for (k, send) in m.path("Sends").map(|x| x.children("TrackSendHolder")).unwrap_or_default().iter().enumerate() {
                 if let Some(&target) = returns.get(k) {
                     let level = send.number("Send/Manual", 0.0);
@@ -682,6 +704,15 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
         }
 
         for device in devices.iter().skip(effect_from) {
+            if device.name() == "Param" {
+                if let Some(id) = device.child("AutomationTarget").map(|a| a.attr("Id")) {
+                    if !id.is_empty() {
+                        let param = device.attr("LynxParamIndex").parse().unwrap_or(0);
+                        targets.insert(id, AutomationTarget::EffectParam { insert, slot, param });
+                    }
+                }
+                continue;
+            }
             let label = device_label(device);
             let base = AutomationTarget::EffectParam { insert, slot, param: 0 };
             let mut params = Params::new();
@@ -737,6 +768,15 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
             action: marker_action_from(&loc.attr("LynxAction")),
             arrangement: loc.attr("LynxArrangement").parse().unwrap_or(0),
         });
+    }
+    if let Some(sections) = set.child("LynxSections") {
+        for s in sections.children("LynxSection") {
+            sink.add_section(crate::model::SectionInfo {
+                start: s.attr("Start").parse().unwrap_or(0),
+                length: s.attr("Length").parse().unwrap_or(0),
+                name: s.attr("Name"),
+            });
+        }
     }
     if let Some(tr) = set.child("Transport") {
         if tr.number("LoopLength", 0.0) > 0.0 {
@@ -811,7 +851,15 @@ fn add_midi_clip<S: ProjectSink>(sink: &mut S, report: &mut FlpImportReport, cli
                     velocity: (num_attr(&n, "Velocity", 100.0) / 127.0).clamp(0.0, 1.0) as f32,
                     release: (num_attr(&n, "OffVelocity", 64.0) / 127.0).clamp(0.0, 1.0) as f32,
                     muted: n.has_attr("IsEnabled") && n.attr("IsEnabled") == "false",
-                    channel,
+                    channel: num_attr(&n, "LynxChannel", channel as f64) as usize,
+                    pan: num_attr(&n, "LynxPan", 0.0) as f32,
+                    fine_pitch: num_attr(&n, "LynxFinePitch", 0.0) as f32,
+                    sample_offset: num_attr(&n, "LynxSampleOffset", 0.0) as i64,
+                    mod_x: num_attr(&n, "LynxModX", 0.0) as f32,
+                    mod_y: num_attr(&n, "LynxModY", 0.0) as f32,
+                    group: num_attr(&n, "LynxGroup", 0.0) as u16,
+                    slide: n.attr("LynxSlide") == "true",
+                    porta: n.attr("LynxPorta") == "true",
                     ..Default::default()
                 });
             }
@@ -838,6 +886,8 @@ fn add_midi_clip<S: ProjectSink>(sink: &mut S, report: &mut FlpImportReport, cli
         reversed: extras.reversed,
         fade_in_tension: extras.fade_in_tension,
         fade_out_tension: extras.fade_out_tension,
+        fade_in: ticks_of(clip.number("Fades/FadeInLength", 0.0)),
+        fade_out: ticks_of(clip.number("Fades/FadeOutLength", 0.0)),
         ..Default::default()
     });
 }
@@ -922,11 +972,16 @@ fn add_envelope<S: ProjectSink>(
         AutomationTarget::ChannelParam { channel, .. } => channel,
         _ => 0,
     };
+    let exported_name = env.child("LynxName").map(|e| e.attr("Value")).unwrap_or_default();
     sink.add_automation(AutomationLane {
         channel,
-        name: format!("{owner}: {}", env.value("EnvelopeTarget/PointeeId", "")),
+        name: if exported_name.is_empty() {
+            format!("{owner}: {}", env.value("EnvelopeTarget/PointeeId", ""))
+        } else {
+            exported_name
+        },
         target,
-        muted: false,
+        muted: env.attr("LynxMuted") == "true",
         points,
     });
 }

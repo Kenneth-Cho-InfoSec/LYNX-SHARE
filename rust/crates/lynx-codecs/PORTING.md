@@ -1,0 +1,118 @@
+# lynx-codecs porting notes
+
+## MP3 (`core/Mp3Decoder.{h,cpp}` + `third_party/minimp3`) — ported
+
+| C++ / C | Rust |
+|---|---|
+| `core/Mp3Decoder.cpp` | `src/mp3decoder.rs` |
+| `third_party/minimp3/minimp3.h` | `src/minimp3/core.rs` |
+| `third_party/minimp3/minimp3_ex.h` (in-memory helpers) | `src/minimp3/ex.rs` |
+| numeric tables in `minimp3.h` | `src/minimp3/tables.rs` (transcribed mechanically from the C source) |
+
+What is covered: the layer III decoder (bit reservoir, Huffman tables and count1
+region, scalefactors, intensity/MS stereo, reorder, antialias, IMDCT 36/12,
+synthesis filterbank, free-format frame search), the Xing/Info + LAME/Lavc
+header check, ID3v2/ID3v1 skipping, and the wrapper's `looksLikeMp3`, `decode`
+(both `Timing::flStudio` and `Timing::gapless`) and `decodeReference`
+(`mp3dec_load_buf`, gapless).
+
+Bit-exactness: the Rust output was compared sample by sample against the C++
+wrapper built with the vendored minimp3 on x86-64. The C SIMD synthesis path
+associates `t[3][i] + t[3][i+1]` before adding `t[2][i]` in the DCT output stage,
+while the scalar path adds left to right; the Rust port follows the SIMD
+association because that is what the production x86-64 build does. Hash
+comparisons of the DCT, IMDCT and synthesis stages against the C build are in
+the unit tests.
+
+MPEG audio layers I and II (minimp3's `L12_*` path) are ported too:
+subband-allocation tables, bit allocation, layer I/II scalefactors, the
+granule dequantizer and the 384-sample scalefactor application, so
+`mp3dec_decode_frame` decodes them like the C decoder. Fixtures: MPEG-1 layer
+II stereo (192 kbps), layer II mono at 22.05 kHz, and a layer I frame
+(no layer I encoder is available here, so that fixture is a hand-built valid
+frame; its expected PCM hash is the C decoder's).
+
+Tests (`cargo test -p lynx-codecs`): fixture cases (CBR, VBR, mono, MPEG-2,
+MPEG-2.5, free format, with and without Xing/LAME header) assert the C
+decoder's PCM hashes for FL timing and gapless, the gapless/`decodeReference`
+bit-exact match, the header/delay/padding bookkeeping, ID3v2 + junk + APEv2 +
+ID3v1 wrapping, cut files, and garbage/other-format rejection. Fixtures live in
+`tests/fixtures/`.
+
+## FLAC (`dr_flac.h` is vendored under ysfx; no Rust FLAC crate) — ported
+
+`src/flac.rs` is a spec-compliant native FLAC decoder written from the format
+specification (no crate was available in the offline workspace):
+
+- metadata blocks and `STREAMINFO` (rate, channels, bits, total samples, MD5);
+- frame headers (blocking strategy, UTF-8 frame/sample number, block size /
+  sample rate / sample size codes, channel assignment), header CRC-8 and
+  frame CRC-16;
+- subframes: constant, verbatim, fixed predictor orders 0–4, LPC orders 1–32
+  (with negative shifts rejected as dr_flac does), wasted bits;
+- Rice and Rice2 residual partitions, partition-order validation, escape
+  partitions with raw residual bits;
+- stereo decorrelation (left/side, right/side, mid/side);
+- the STREAMINFO MD5 (implemented here, checked against RFC 1321 vectors).
+
+API: `Audio { sample_rate, channels, bits_per_sample, samples: Vec<Vec<i32>>, md5_verified }`
+from `decode`, and `decode_f32` normalized to −1..1.
+
+Tests: exact integer PCM hashes against the vendored C dr_flac decoder for
+16-bit stereo at compression levels 0/5/12, 16-bit mono and 24-bit mono; float
+normalization; MD5 mismatch rejection; truncation/corruption never panics.
+
+## Dispatch (`src/audio.rs`)
+
+`detect` picks FLAC / WavPack / Ogg Vorbis (plain or Ogg-in-WAV) / MP3 by
+signature, and `decode` returns a common `DecodedAudio { sample_rate, channels }`.
+The application-side dispatch (`lynx-engine-e`'s `decode_by_extension`) lives in
+another crate and still needs its FLAC branch added there.
+
+## WavPack (`core/WavPack.{h,cpp}`) — ported
+
+`src/wavpack.rs` ports the wrapper on top of `lynx-codecs-c` (the parallel pure
+Rust port of the vendored official WavPack decoder, added as a path
+dependency). The Rust module keeps the wrapper's semantics exactly:
+
+- `DecodedAudio { channels: Vec<Vec<f32>>, sample_rate: f64 }` (planar, −1..1);
+- `wvpk` magic and a minimum size required;
+- `OPEN_NORMALIZE | OPEN_2CH_MAX`, 1..=2 channels, positive sample count up to
+  2^31, sample rate ≥ 1000, 1..=32 bits;
+- integers scaled by `1/2^(bits-1)`, float data reinterpreted bit-for-bit,
+  non-finite samples replaced by zero, channels truncated to the decoded count.
+
+Tests: exact PCM against `wvunpack --raw` references for 16-bit stereo/mono,
+24-bit, 32-bit float and hybrid-lossy fixtures; invalid input; truncation and
+corruption never panic. Fixtures are in `tests/fixtures/`.
+
+## Ogg Vorbis (`core/OggVorbis.{h,cpp}`) — ported
+
+`src/oggvorbis.rs` ports the wrapper on top of `lynx-codecs-b` (the parallel
+pure Rust Vorbis decoder, path dependency). It keeps the C++ API and semantics:
+
+- `is_ogg_wav` scans RIFF chunks and accepts FL's Ogg Vorbis format tags
+  `0x674F`, `0x6750`, `0x6751` (bounded: a bogus chunk size cannot loop);
+- `is_ogg_stream` checks the `OggS` capture pattern;
+- `decode` returns `Decoded { sample_rate, channels, data }`, only mono/stereo,
+  and the underlying decoder implements the same full-file page scan, serial
+  selection, hole skipping, first-EOS end and chained-stream behaviour as the
+  C++ wrapper.
+
+Tests: metadata/length, PCM within the documented 1e-3 absolute tolerance of
+the C stb_vorbis reference (the Rust decoder uses the reference MDCT), Ogg-in-WAV
+extraction for all three FL tags with identical PCM to the plain stream,
+non-Ogg WAV tags, and malformed/truncated input never panics.
+
+## Workspace
+
+`crates/lynx-codecs` depends on `crates/lynx-codecs-b` (Vorbis) and
+`crates/lynx-codecs-c` (WavPack); no other crate's files are modified.
+
+## MP3 Encoder diagnostics (`core/Mp3Encoder.{h,cpp}`) — pure logic ported
+
+`src/mp3encoder.rs` ports the pure-logic parts of `core/Mp3Encoder.{h,cpp}`:
+`Mp3Scan`, `scan_mp3` (ID3v2 synch-safe tag skipping + MPEG-1 Layer III frame
+header scan for frame count, constant/mixed bitrate, sample rate, and
+channels), and `plain_ascii`. The `Mp3Encoder` class itself wraps `libmp3lame`
+(`third_party/lame`) and is not ported in this pure-Rust crate.

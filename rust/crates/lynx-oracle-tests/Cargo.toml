@@ -1,0 +1,16 @@
+[package]
+name = "lynx-oracle-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-formats = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-dsp = { workspace = true }
+lynx-platform = { workspace = true }
+lynx-engine-h = { workspace = true }
+lynx-dsp-f = { workspace = true }
+lynx-fx = { workspace = true }
+lynx-dsp-e = { workspace = true }

@@ -1,0 +1,146 @@
+# lynx-ui-h porting notes
+
+This crate owns the non-drawing logic of `src/ui/ChannelSettings.cpp` (8,586 lines with its header) and the
+`SamplerPage.h` laws that page applies. The JUCE widgets, the painting, the file dialogs and the sample
+playback stay with the host; the final draw calls are behind `render::RenderHost`.
+
+`cargo test -p lynx-ui-h` is green (113 tests).
+
+## Duplicates skipped
+
+- `src/ui/PatternBlocksView.cpp` / `.h`: already ported in `lynx-platform`
+  (`crates/lynx-platform/src/pattern_blocks_view.rs`, 855 lines with tests from
+  `tests/PatternBlocks170fTests.inc`). This crate re-exports it as `pattern_blocks_view` instead of porting it
+  again.
+- `src/ui/ChannelRackComponent.cpp` and `.h`: owned elsewhere. `lynx-ui-b` already ports the rack's
+  decisions in `channel_rack.rs` and `rack/*` (zip, filter, layout, selection, group, loops, automation), with
+  its own tests.
+
+## Ported
+
+### `src/core/SamplerPage.h` -> `sampler_page`
+The whole header: MUL's factor and text, TIME / MUL round trips, the Mode list (index and pick),
+PITCH release and turn, SMP START / LENGTH, loop START / END (clamping, Shift moving the whole loop),
+CROSSFADE switching loop points on, the Declicking modes and their release times, the Content flags
+(the .flp 0x8F word), the enable rules (Resample / Load regions / Load slice markers / Keep on disk), the
+bit-depth box, the waveform summary, FL's waveform menu (with the items LYNX does not have marked), the two
+global view switches, "Open in new ... channel" naming (via `copy_name`), Remove sample.
+
+### `src/core/CopyName.h` -> `copy_name`
+Copy numbers, the next free copy name, "Pattern n" default numbers.
+
+### `src/ui/ChannelSettings.cpp`
+- `ChannelRef` -> `channel_ref` (a Rack channel by index; a Patcher node's generator is the host's, index −1).
+- `ModEnvelopeEditor`, `LfoEditor`, `ModulationPanel` -> `modulation`: row heights, LFO titles / amount
+  ranges / suffixes / shapes, shape clamping, the beats-or-seconds unit, reading and writing rows (fields the
+  editor does not show are kept), applying to the synth or the sampler, the window title.
+- `PrecomputePanel` -> `precompute`: the toggle list with its labels and hints, the four quick-fade knobs and
+  FL's nine legacy-effect knobs (ranges and defaults), the Declicking modes, `load()` / `apply()` including
+  the "nothing changed" test, and the fade / trim texts.
+- `SettingsPanel` -> `settings_panel`: the design sizes, every control's mapping onto `SamplerSettings`
+  through `sampler_page` (loop knobs, crossfade, stretch pitch / MUL / TIME / mode, precomputed effects,
+  region start / length, ADSR, filter, gain, cut, porta), the follow-ups of an edit (baked pitch moved to the
+  knob, a hand-edited ADSR dropping FL's voice, the FL channel voice cleared by an envelope / filter edit,
+  `cut` following "Use loop points"), the changed parameters an automation clip follows, and the page's
+  texts.
+- `SynthPanel` -> `synth_panel`: the built-in LYNX Synth page's composition (3 osc rows, main/second knob
+  rows, wave and filter-type lists, FL-preset generator folder order, preset-box actions). Knob
+  ranges/skews/ids come from `lynx_core::song::synthparams`; the module maps the panel's wiring order and
+  suffixes onto them. The JUCE widgets and preset file I/O stay with the host.
+- `MiscPanel` and `RootKeyboard` -> `misc`: FL's time-knob scale and its steps:ticks text, Gate / Shift
+  laws, arpeggiator directions / chords / speeds and their combo ids, the sampler root-note pitch move, the
+  key-region ruler, which kinds can be mono, the Key / Vol tracking row, the echo time text.
+- `ChannelHeaderControls`, `EffectHeaderControls` -> `header`: the header's five knobs (ranges, PITCH
+  following RANGE, ±24 st clamp, Master / insert-name texts), FL's places from the right edge, the effect ON
+  LED and MIX LEVEL.
+- `ChannelFrame` -> `frame`: the tab kinds and titles, which tabs a channel gets (Sampler / audio clip sheet,
+  plugin sheet, Envelope / instrument or Plugin options, Misc; no Misc for a node), the instrument page
+  dispatch, the model-kind list, the node-editor list, the shown tab's size under the header (one size for a
+  Sampler window), page centring, the header strip layout and the preset bar's place, the title rename after
+  a preset loads.
+- `SettingsWindow` and the public functions -> `windows`: the open-window registry (one window per channel
+  and kind), open / close / close-all, `hasChannelSettings`' list of kinds, the window titles and the
+  "Align all channel editors" reference choice, following a channel that moved rows, the shot tab.
+
+### Render glue
+`render::RenderHost` is the trait a host implements for the final draw calls (rectangles, text, knobs,
+LEDs, waveforms, menus, a tab): every decision above is the crate's, the drawing is the host's.
+
+## Second batch
+
+### `lynx-pluginmodel` wired in
+`plugin_page` uses `lynx-pluginmodel`'s `pluginlayout` (the port of `core/PluginLayout.{h,cpp}` and
+`core/StateParams.cpp`):
+- The designed page of a generator (`instrument_layout`), its top, factor and item rectangles, the radio
+  option grid and the tab segments, the item a parameter is drawn by (knob / fader first), the conditional
+  show rule (`whenParam` / `when2Param` / `when3Param`), its page count, page-tab items and parameter lists.
+- State-backed controls of an effect: `state_controls` reads each state parameter's name, default 0…1 value
+  and raw value through `param_count` / `state_index` / `param_name` / `state_value01` / `state_raw`, and
+  `state_value01` / `state_raw` convert a slot state. Tested on Vocodex.
+
+`model_panel::plugin_layout` / `layout_knob_names` / `has_designed_page` expose the generator page from the
+same layout tables. The generator saved-state offset helpers (`harmorParamOffset`, `gmsParamOffset`,
+`sytrus::settingValue`, ...) are not part of `lynx-pluginmodel`; where another crate has a decoder
+(`lynx-dsp-b`'s Morphine / PoiZone, `lynx-dsp-f`'s BassDrum / Drumaxx) the host supplies it, and the knob
+name lists here stay the layout data.
+
+### `window_host`
+The window lifecycle behind `WindowHost`: the identity of an open window (channel, kind, instance id),
+its title, docking, header collapse, stored scale, position and front time. It also ports
+`core/EditorScale.h` (percent / stored / factor, the percentage of a dragged width), `ScaledContent`'s
+factor and implied scale, `PageAspectConstrainer::checkBounds` (edge drags keep the page's proportions
+between 40 % and 400 % and stay on screen), the preset arrows' "just brought to front" guard, the scaling
+menu's items, and `alignAllChannelEditors`' reference choice and move (modulation windows are never
+aligned). Tests use a recording host.
+
+### `sample_host`
+The sample and preview state behind `SampleSource` (loading a sample) and `PreviewSink` (the preview note
+and the channel's play position): the display preview (root note, a second click stops, the locator follows
+the voice, a note that never sounds ends after 60 polls), the File row's name / path / enabled buttons, the
+sample drop target (`pluginWindowTakesSample` + the sample extensions + setting the channel's sample path).
+
+### `wrapper_menu`
+The channel ▸ menu's items this window contributes, in the C++ order, as data (`WrapperSpec` ->
+`WrapperItem`): presets and "Save preset as...", "Browse presets", Help or the Sample submenu, Slicex's
+"Link all parameters..." / "Browse parameters", "Route to free mixer track", Scaling, Detached, the data-set
+switch, and the extra items the rack adds. Each item resolves to a `WrapperAction`; the `SavePresetDialog`
+state (default name, trimmed submit, empty-name error, a failed save) is here too.
+
+### Tests from the `.inc` files
+- `tests/Sampler190dhTests.inc`: its loop-knob, time-stretching, Mode-list, content-flags and SMP
+  START / LENGTH checks are ported in `sampler_page`'s tests.
+- `tests/GranDrop165Tests.inc`: its pure checks (the window's drop target, the sample extensions, the
+  channel's sample path) are in `sample_host`'s tests.
+- `tests/U190heLinkTests.inc` checks `core/SynthParams.h` and the Song's target values, already ported and
+  tested in `lynx-core`; `tests/Ui034_190vmTests.inc` and `tests/Rea167hTests.inc` render audio (engine,
+  not UI decisions). `tests/PatternBlocks170fTests.inc` is with `lynx-platform`'s pattern blocks view and
+  `tests/Patterns177dTests.inc` with the pattern operations.
+
+## Tests
+
+- `cargo test -p lynx-ui-h`: 113 passed.
+- The tests are unit tests next to each module, written from the C++ behaviour (FL's laws and the notes in the
+  source).
+- Matching `tests/*Tests.inc`: `PatternBlocks170fTests.inc` is already ported with `lynx-platform`'s
+  `pattern_blocks_view`. `Patterns177dTests.inc` covers pattern cleanup / sort / merge (other files, other
+  crates). `Issue311ChannelControlsTests.inc` renders audio to check the engine's voice; it checks no UI
+  decision and its controls live in `lynx-core` / the engine, not this crate. No `.inc` test is left
+  unaccounted for.
+
+## Remaining
+
+The host still owns everything visual or platform-bound:
+
+- The JUCE widget trees and their layout (`ModelPanel`'s knob grid and designed plugin pages, `SettingsPanel`'s
+  waveform / file row, `SynthPanel`'s widget layout and preset file I/O, the frame's
+  header, the window's title bar). The layout decisions the frame and page make are ported, `synth_panel` ports the SynthPanel control model, `misc` ports `RootKeyboard` geometry/hit-testing/interaction state, and `widgets::misc_page` ports `MiscPanel::resized()`.
+- Painting and the final widget calls, the platform menus and dialogs, and the real window objects: the
+  state behind them is in `window_host`, the calls are the host's.
+- The generator saved-state offset decoders (`harmorParamOffset`, `gmsParamOffset`, the Sytrus / Ogun / DX10 /
+  3x Osc / Granulizer / Slayer / ... helpers). They are not in `lynx-pluginmodel`; `ModelPanel`'s
+  model-parameter knobs (Sakura, Drumpad, BooBass, DrumSynth, Harmless) are ported, the others are declared
+  only as name lists. Where another crate has a decoder the host can supply it.
+- The sample library itself (decoding files, the sample history) and the audio engine's preview voice: the
+  page's state is in `sample_host` behind `SampleSource` / `PreviewSink`.
+- The preset bar's file-system work (listing, loading and saving `.fst` files) and the wrapper menu's real
+  callbacks; the ordering, stepping, grouping, hit-testing and the item data are ported.

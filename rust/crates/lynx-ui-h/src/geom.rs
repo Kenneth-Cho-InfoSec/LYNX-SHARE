@@ -1,0 +1,104 @@
+//! Small helpers over `lynx_platform::window_places::Rect` (the workspace's integer rectangle).
+
+use lynx_platform::window_places::Rect;
+
+pub fn contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Shrinks each edge by its amount, never below an empty rectangle.
+pub fn shrunk(r: Rect, left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    let w = (r.w - left - right).max(0);
+    let h = (r.h - top - bottom).max(0);
+    Rect::new(r.x + left, r.y + top, w, h)
+}
+
+/// Shrinks each edge by its amount, never below an empty rectangle.
+pub fn reduced(r: Rect, dx: i32, dy: i32) -> Rect {
+    shrunk(r, dx, dy, dx, dy)
+}
+
+/// The rectangle centred in `area`, of the given size (clipped to it).
+pub fn centred(area: Rect, w: i32, h: i32) -> Rect {
+    let w = w.min(area.w).max(0);
+    let h = h.min(area.h).max(0);
+    Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
+}
+
+/// A floating-point rectangle (JUCE's `Rectangle<float>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    pub fn centre(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+    pub fn to_int(&self) -> Rect {
+        Rect::new(self.x.round() as i32, self.y.round() as i32, self.w.round() as i32, self.h.round() as i32)
+    }
+}
+
+/// `area` cut from the left.
+pub fn cut_left(area: &mut Rect, w: i32) -> Rect {
+    let w = w.min(area.w).max(0);
+    let r = Rect::new(area.x, area.y, w, area.h);
+    area.x += w;
+    area.w -= w;
+    r
+}
+
+/// `area` cut from the right.
+pub fn cut_right(area: &mut Rect, w: i32) -> Rect {
+    let w = w.min(area.w).max(0);
+    let r = Rect::new(area.x + area.w - w, area.y, w, area.h);
+    area.w -= w;
+    r
+}
+
+/// `area` cut from the top.
+pub fn cut_top(area: &mut Rect, h: i32) -> Rect {
+    let h = h.min(area.h).max(0);
+    let r = Rect::new(area.x, area.y, area.w, h);
+    area.y += h;
+    area.h -= h;
+    r
+}
+
+/// `area` cut from the bottom.
+pub fn cut_bottom(area: &mut Rect, h: i32) -> Rect {
+    let h = h.min(area.h).max(0);
+    let r = Rect::new(area.x, area.y + area.h - h, area.w, h);
+    area.h -= h;
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_and_shrinks() {
+        let mut r = Rect::new(0, 0, 100, 50);
+        assert_eq!(cut_left(&mut r, 10), Rect::new(0, 0, 10, 50));
+        assert_eq!(r, Rect::new(10, 0, 90, 50));
+        assert_eq!(cut_right(&mut r, 20), Rect::new(80, 0, 20, 50));
+        assert_eq!(cut_top(&mut r, 5), Rect::new(10, 0, 70, 5));
+        assert_eq!(cut_bottom(&mut r, 10), Rect::new(10, 40, 70, 10));
+        assert_eq!(r, Rect::new(10, 5, 70, 35));
+        assert_eq!(shrunk(Rect::new(0, 0, 10, 10), 2, 3, 4, 5), Rect::new(2, 3, 4, 2));
+        assert_eq!(centred(Rect::new(0, 0, 100, 100), 10, 10), Rect::new(45, 45, 10, 10));
+        assert!(contains(Rect::new(0, 0, 10, 10), 9, 9));
+        assert!(!contains(Rect::new(0, 0, 10, 10), 10, 9));
+    }
+}

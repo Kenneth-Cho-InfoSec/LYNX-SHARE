@@ -1,0 +1,11 @@
+[package]
+name = "lynx-formats-e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-formats = { workspace = true }
+lynx-core = { workspace = true }
+lynx-core-d = { workspace = true }
+lynx-dsp = { workspace = true }

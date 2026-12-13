@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 lynx-formats = { workspace = true }
 lynx-engine = { workspace = true }
+lynx-codecs = { workspace = true }
+lynx-dsp-f = { workspace = true }
+lynx-xmp = { workspace = true }

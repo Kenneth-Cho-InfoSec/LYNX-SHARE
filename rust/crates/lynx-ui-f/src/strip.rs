@@ -1,0 +1,897 @@
+//! Port of the pure geometry and hit testing of `MixerStrips` (`src/ui/MixerComponent.h` / `.cpp`): the strip's rows,
+//! its control areas, what is under a point, the fader rail press, the folded group's tab, a VCA strip, the Current
+//! track's meter and the wheel's scroll point. The JUCE widgets, painting and the engine behind them stay the host.
+//!
+//! `MixerStrips`' selection and layout are `lynx-ui-b`'s (`mix/mixer.rs`); the layout widths are `lynx-platform`'s
+//! `mixer_layout`.
+
+use lynx_core::song::meter::{fader_rail_step_towards, fader_rail_steps_for_hold};
+use lynx_platform::mixer_layout::{Layout, Spec};
+use lynx_platform::strip_inserts;
+use lynx_platform::window_places::Rect;
+
+use crate::geom::{bottom, contains, expanded, intersection, right, trimmed_left, with_width, with_y};
+use crate::mixer_component::{fl_insert_list, ARROW_ROW_HEIGHT, HIDDEN_X, ICON_PITCH, ICON_ROWS};
+
+/// The routing lane under the strips: the send switch, the send knob and the wires.
+pub const SWITCH_HEIGHT: i32 = 16;
+pub const SEND_KNOB_HEIGHT: i32 = 26;
+pub const WIRES_HEIGHT: i32 = 14;
+pub const LANE_HEIGHT: i32 = SWITCH_HEIGHT + SEND_KNOB_HEIGHT + WIRES_HEIGHT + 4;
+/// The dB numbers beside the Master meter.
+pub const MASTER_SCALE_WIDTH: i32 = 17;
+
+/// What a strip shows, row by row, for its layout and height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rows {
+    pub number_y: i32,
+    pub icon_y: i32,
+    pub header: i32,
+    pub name_top: i32,
+    pub name_height: i32,
+    pub knobs_top: i32,
+    pub knobs_height: i32,
+    pub buttons_top: i32,
+    pub buttons_height: i32,
+    pub fader_top: i32,
+    pub fader_bottom: i32,
+    pub readout_height: i32,
+    pub arm_y: i32,
+    pub icons_top: i32,
+    pub clock_top: i32,
+    pub inserts_top: i32,
+    pub inserts_height: i32,
+    pub extras_top: i32,
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self {
+            number_y: 4,
+            icon_y: 19,
+            header: 38,
+            name_top: 0,
+            name_height: 0,
+            knobs_top: 0,
+            knobs_height: 0,
+            buttons_top: 0,
+            buttons_height: 0,
+            fader_top: 0,
+            fader_bottom: 0,
+            readout_height: 0,
+            arm_y: -1,
+            icons_top: -1,
+            clock_top: -1,
+            inserts_top: 0,
+            inserts_height: 0,
+            extras_top: 0,
+        }
+    }
+}
+
+/// What the rows depend on.
+#[derive(Clone, Copy, Debug)]
+pub struct RowsInput {
+    pub height: i32,
+    pub spec: Spec,
+    pub layout: Layout,
+    pub show_strip_inserts: bool,
+    /// `extras_height (showCorrelation, showPeakValues)`.
+    pub extras: i32,
+}
+
+/// The strip's rows, top to bottom (FL's Mixer layout).
+pub fn rows(input: &RowsInput) -> Rows {
+    let sp = input.spec;
+    let compact = input.layout.is_compact();
+    let mut r = Rows::default();
+    r.header = if sp.vertical_name { 38 } else { 54 };
+    // the vertical name column takes what the fader can spare (FL's runs the strip's upper part)
+    r.name_height = if sp.vertical_name { ((input.height - 300) / 2).clamp(40, 110) } else { 0 };
+    r.knobs_height = if !sp.stereo_knob {
+        sp.knob_size + 8
+    } else if sp.stacked_knobs {
+        sp.knob_size + (sp.knob_size - 6) + 10
+    } else {
+        32
+    };
+    r.buttons_height = if compact { 32 } else { 20 }; // compact: mute above solo
+    r.readout_height = if sp.db_readout { 16 } else { 0 };
+
+    let mut y = r.header;
+    if input.show_strip_inserts && strip_inserts::shown_in(input.layout) {
+        // issue #154 part 2: the effects list under the band
+        r.inserts_top = y + 2;
+        r.inserts_height = strip_inserts::height(strip_inserts::rows_for(input.height));
+        y += r.inserts_height + 2;
+    }
+    if sp.vertical_name && !sp.name_low {
+        r.name_top = y;
+        y += r.name_height;
+    }
+    r.knobs_top = y;
+    r.buttons_top = r.knobs_top + r.knobs_height;
+    r.fader_top = r.buttons_top + r.buttons_height + 6;
+
+    let lane_top = input.height - LANE_HEIGHT;
+    // FL's icon row above the route arrow, in every layout: "Enable effect slots / view editors", "Track latency",
+    // "Arm disk recording"
+    r.icons_top = lane_top - ARROW_ROW_HEIGHT - 2 - ICON_ROWS * ICON_PITCH;
+    r.clock_top = r.icons_top + ICON_PITCH;
+    r.arm_y = r.icons_top + 2 * ICON_PITCH + (ICON_PITCH - 13) / 2;
+    let mut low = r.icons_top - r.readout_height - 4;
+    if fl_insert_list(input.layout, input.show_strip_inserts) {
+        // FL's Extra large splits the icon row: the plug under the slots' names, above the route arrow
+        r.icons_top = lane_top - ARROW_ROW_HEIGHT - 2 - ICON_PITCH;
+        r.inserts_height = strip_inserts::height_of(strip_inserts::FL_EXTRA_LARGE, strip_inserts::rows_for(input.height));
+        r.inserts_top = r.icons_top - r.inserts_height;
+        r.clock_top = r.inserts_top - 2 * ICON_PITCH;
+        r.arm_y = r.clock_top + ICON_PITCH + (ICON_PITCH - 13) / 2;
+        low = r.clock_top - r.readout_height - 4;
+    }
+    // the correlation bar and the peak value box (LYNX extras) under the dB read-out
+    if input.extras > 0 {
+        low -= input.extras;
+        r.extras_top = low + r.readout_height + 2;
+    }
+    if sp.vertical_name && sp.name_low {
+        // the alt layouts: the name runs up from the strip's bottom; the dB read-out stays under the fader
+        r.name_top = low + r.readout_height - r.name_height;
+        low = r.name_top - 4 - r.readout_height;
+    }
+    r.fader_bottom = (r.fader_top + 40).max(low);
+    r
+}
+
+/// A strip's hit parts (the C++ `Part`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    None,
+    Pan,
+    Stereo,
+    Fader,
+    Meter,
+    Mute,
+    Solo,
+    Route,
+    Send,
+    Header,
+    Body,
+    Add,
+    Arm,
+    Input,
+    Fold,
+    Tab,
+    Inserts,
+    Invert,
+    Swap,
+    EffectSlots,
+    Latency,
+}
+
+/// One strip's geometry: where it is and what it shows.
+#[derive(Clone, Copy, Debug)]
+pub struct Strip {
+    pub x: i32,
+    pub track: i32,
+    /// `stripWidthOf (track)`: the Master's, the Current track's, a fold tab's or a strip's.
+    pub width: i32,
+    pub height: i32,
+    pub spec: Spec,
+    pub layout: Layout,
+    pub rows: Rows,
+}
+
+impl Strip {
+    pub fn new(x: i32, track: i32, width: i32, height: i32, spec: Spec, layout: Layout, rows: Rows) -> Self {
+        Self { x, track, width, height, spec, layout, rows }
+    }
+
+    fn w(&self) -> i32 {
+        self.width - self.spec.gap
+    }
+
+    fn compact(&self) -> bool {
+        self.layout.is_compact()
+    }
+
+    pub fn lane_top(&self) -> i32 {
+        self.height - LANE_HEIGHT
+    }
+
+    pub fn header_area(&self) -> Rect {
+        Rect::new(self.x, 0, self.w(), self.rows.header)
+    }
+
+    pub fn name_area(&self) -> Rect {
+        let w = self.w();
+        if self.rows.name_height <= 0 {
+            // Extra large: the name row of the header
+            return Rect::new(self.x + 3, 38, w - 6, 14);
+        }
+        // the name runs up the strip's left part; the right part shows the meters
+        let name_width = if self.compact() { w } else { (w - 2 * self.spec.meter_width - 8).max(14) };
+        Rect::new(self.x, self.rows.name_top, name_width, self.rows.name_height)
+    }
+
+    pub fn icon_area(&self) -> Rect {
+        let w = self.w();
+        let size = 16.min(w - 2);
+        Rect::new(self.x + (w - size) / 2, self.rows.icon_y, size, size)
+    }
+
+    pub fn arm_area(&self) -> Rect {
+        if self.rows.arm_y >= 0 {
+            Rect::new(self.x + (self.w() - 13) / 2, self.rows.arm_y, 13, 13)
+        } else {
+            Rect::new(self.x + 4, 4, 13, 13)
+        }
+    }
+
+    pub fn effect_slots_icon(&self) -> Rect {
+        let w = self.w();
+        Rect::new(self.x + (w - 14) / 2, self.rows.icons_top + (ICON_PITCH - 14) / 2, 14, 14)
+    }
+
+    pub fn latency_icon(&self) -> Rect {
+        with_y(self.effect_slots_icon(), self.rows.clock_top + (ICON_PITCH - 14) / 2)
+    }
+
+    /// A thin level bar under the header (inserts with an input source).
+    pub fn input_area(&self) -> Rect {
+        Rect::new(self.x + 3, self.rows.header - 3, self.w() - 6, 3)
+    }
+
+    pub fn pan_area(&self) -> Rect {
+        let r = &self.rows;
+        let sp = self.spec;
+        let w = self.w();
+        if !sp.stereo_knob {
+            return Rect::new(self.x, r.knobs_top, w, r.knobs_height);
+        }
+        if sp.stacked_knobs {
+            return Rect::new(self.x, r.knobs_top, w, sp.knob_size + 4);
+        }
+        Rect::new(self.x, r.knobs_top, w / 2, r.knobs_height)
+    }
+
+    pub fn stereo_area(&self) -> Rect {
+        let r = &self.rows;
+        let sp = self.spec;
+        let w = self.w();
+        if !sp.stereo_knob {
+            return Rect::new(0, 0, 0, 0);
+        }
+        if sp.stacked_knobs {
+            return Rect::new(self.x, r.knobs_top + sp.knob_size + 4, w, r.knobs_height - sp.knob_size - 4);
+        }
+        Rect::new(self.x + w / 2, r.knobs_top, w - w / 2, r.knobs_height)
+    }
+
+    /// "Reverse polarity" left of the stereo knob (empty where the strip has no room).
+    pub fn invert_icon(&self) -> Rect {
+        let a = self.stereo_area();
+        let sp = self.spec;
+        let knob = if sp.stacked_knobs { sp.knob_size - 6 } else { 22 };
+        let room = (a.w - knob) / 2;
+        if a.is_empty() || room < 9 || a.h < 22 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let w = 12.min(room - 1);
+        Rect::new(a.x + (room - w) / 2, a.y + a.h / 2 - 11, w, 10)
+    }
+
+    /// "Swap left and right", under the polarity icon.
+    pub fn swap_icon(&self) -> Rect {
+        let i = self.invert_icon();
+        if i.is_empty() {
+            return i;
+        }
+        Rect::new(i.x, i.y + 12, i.w, i.h)
+    }
+
+    pub fn mute_area(&self) -> Rect {
+        let r = &self.rows;
+        let w = self.w();
+        if self.compact() {
+            return Rect::new(self.x, r.buttons_top, w, 16);
+        }
+        if self.track == 0 {
+            return Rect::new(self.x + 4, r.buttons_top, 24, r.buttons_height);
+        }
+        Rect::new(self.x + 2, r.buttons_top, w / 2 - 2, r.buttons_height)
+    }
+
+    pub fn solo_area(&self) -> Rect {
+        let r = &self.rows;
+        let w = self.w();
+        if self.compact() {
+            return Rect::new(self.x + (w - 16) / 2, r.buttons_top + 16, 16, 16);
+        }
+        Rect::new(self.x + w - 24.min(w / 2), r.buttons_top, 24.min(w / 2), r.buttons_height)
+    }
+
+    pub fn fader_area(&self) -> Rect {
+        let r = &self.rows;
+        let inset = if self.compact() { 1 } else { 5 };
+        Rect::new(self.x + inset, r.fader_top, self.w() - 2 * inset, r.fader_bottom - r.fader_top)
+    }
+
+    pub fn meter_area(&self) -> Rect {
+        with_width(self.fader_area(), self.spec.meter_width * 2 + 2)
+    }
+
+    /// The correlation bar under the read-out (empty while off).
+    pub fn correlation_area(&self, show_correlation: bool) -> Rect {
+        if !show_correlation {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let fader = self.fader_area();
+        Rect::new(fader.x, self.rows.extras_top + 1, fader.w, crate::mixer_component::CORRELATION_ROW_HEIGHT - 2)
+    }
+
+    /// The peak value box under the read-out (empty while off).
+    pub fn peak_value_area(&self, show_peak_values: bool, show_correlation: bool) -> Rect {
+        if !show_peak_values {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let fader = self.fader_area();
+        Rect::new(
+            fader.x,
+            self.rows.extras_top + if show_correlation { crate::mixer_component::CORRELATION_ROW_HEIGHT } else { 0 },
+            fader.w,
+            crate::mixer_component::PEAK_ROW_HEIGHT - 1,
+        )
+    }
+
+    /// The gain-reduction meter in the gap between the meters and the fader.
+    pub fn gr_area(&self) -> Rect {
+        let meters = self.meter_area();
+        if self.compact() { trimmed_left(meters, meters.w - 2) } else { Rect::new(right(meters) + 1, meters.y, 3, meters.h) }
+    }
+
+    /// The fader without the meters (the rail a press steps along).
+    pub fn fader_rail(&self) -> Rect {
+        let left = self.spec.meter_width * 2 + if self.compact() { 3 } else { 6 } + if self.track == 0 { MASTER_SCALE_WIDTH } else { 0 };
+        trimmed_left(self.fader_area(), left)
+    }
+
+    pub fn route_area(&self) -> Rect {
+        let inset = if self.compact() { 1 } else { 5 };
+        Rect::new(self.x + inset, self.lane_top() + 2, self.w() - 2 * inset, SWITCH_HEIGHT)
+    }
+
+    /// FL's route arrow at the strip's foot.
+    pub fn arrow_area(&self) -> Rect {
+        Rect::new(self.x, self.lane_top() - ARROW_ROW_HEIGHT - 2, self.w(), ARROW_ROW_HEIGHT)
+    }
+
+    /// The strip's insert effects list (empty while the view is off or on a fold tab).
+    pub fn inserts_area(&self) -> Rect {
+        if self.rows.inserts_height <= 0 || self.track < 0 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        Rect::new(self.x + 2, self.rows.inserts_top, self.w() - 4, self.rows.inserts_height - 4)
+    }
+
+    /// The send level knob in the routing lane.
+    pub fn send_area(&self) -> Rect {
+        Rect::new(self.x, self.lane_top() + 2 + SWITCH_HEIGHT, self.w(), SEND_KNOB_HEIGHT)
+    }
+
+    /// The fader's cap where `value` puts it.
+    pub fn fader_cap(&self, value: f32) -> Rect {
+        let rail = self.fader_rail();
+        let cap_y = bottom(rail) - (value * rail.h as f32) as i32;
+        Rect::new(rail.x, cap_y - 6, rail.w, 12)
+    }
+
+    /// What is under a point (the C++ `partAt`).
+    pub fn part_at(&self, p: (i32, i32), ctx: &HitContext) -> Part {
+        if self.track == ctx.tracks {
+            return Part::Add;
+        }
+        if self.track < 0 || self.track > ctx.tracks {
+            return Part::None;
+        }
+        if ctx.fold_tab {
+            return Part::Tab;
+        }
+        if ctx.fold_head && contains(fold_area(self.x, &self.rows), p.0, p.1) {
+            return Part::Fold;
+        }
+        if contains(expanded(self.arm_area(), 1, 1), p.0, p.1) {
+            return Part::Arm;
+        }
+        if contains(expanded(self.effect_slots_icon(), 1, 1), p.0, p.1) {
+            return Part::EffectSlots;
+        }
+        if contains(expanded(self.latency_icon(), 1, 1), p.0, p.1) {
+            return Part::Latency;
+        }
+        if self.track > 0 && ctx.has_input_source && contains(expanded(self.input_area(), 0, 2), p.0, p.1) {
+            return Part::Input;
+        }
+        if contains(self.inserts_area(), p.0, p.1) {
+            return Part::Inserts;
+        }
+        if contains(self.header_area(), p.0, p.1) || contains(self.name_area(), p.0, p.1) {
+            return Part::Header;
+        }
+        // FL's route arrow: the Send switch from the selected track, as the "→ n" pill
+        if ctx.sending && contains(self.arrow_area(), p.0, p.1) && ctx.route {
+            return Part::Route;
+        }
+        if contains(self.pan_area(), p.0, p.1) {
+            return Part::Pan;
+        }
+        if contains(expanded(self.invert_icon(), 1, 1), p.0, p.1) {
+            return Part::Invert;
+        }
+        if contains(expanded(self.swap_icon(), 1, 1), p.0, p.1) {
+            return Part::Swap;
+        }
+        if contains(self.stereo_area(), p.0, p.1) {
+            return Part::Stereo;
+        }
+        if contains(self.mute_area(), p.0, p.1) {
+            return Part::Mute;
+        }
+        if self.track > 0 && contains(self.solo_area(), p.0, p.1) {
+            return Part::Solo;
+        }
+        if ctx.sending && contains(self.route_area(), p.0, p.1) && ctx.route {
+            return Part::Route;
+        }
+        if ctx.sending && contains(self.send_area(), p.0, p.1) && ctx.send_route {
+            return Part::Send;
+        }
+        if contains(self.meter_area(), p.0, p.1) {
+            return Part::Meter;
+        }
+        if contains(expanded(self.fader_rail(), 0, 6), p.0, p.1) {
+            return Part::Fader;
+        }
+        Part::Body
+    }
+
+    /// What is under a point of a VCA strip (it has no slots, pan, EQ or routing).
+    pub fn vca_part_at(&self, p: (i32, i32)) -> Part {
+        if contains(self.header_area(), p.0, p.1) || contains(self.name_area(), p.0, p.1) {
+            return Part::Header;
+        }
+        if contains(self.mute_area(), p.0, p.1) {
+            return Part::Mute;
+        }
+        if contains(self.solo_area(), p.0, p.1) {
+            return Part::Solo;
+        }
+        if contains(self.meter_area(), p.0, p.1) {
+            return Part::Meter;
+        }
+        if contains(expanded(self.fader_rail(), 0, 6), p.0, p.1) {
+            return Part::Fader;
+        }
+        Part::Body
+    }
+
+    /// Whether a point is on the Current track's strip.
+    pub fn on_current_strip(&self, p: (i32, i32), current_x: i32) -> bool {
+        current_x != HIDDEN_X
+            && p.0 >= self.x
+            && p.0 < self.x + self.width - self.spec.gap
+            && p.1 < self.lane_top()
+    }
+
+    /// The Current track's meter: a box centred in its strip, down to the Master's fader bottom.
+    pub fn current_meter(&self, current_x: i32, master_fader_area: Rect) -> Rect {
+        if current_x == HIDDEN_X {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let w = self.width - self.spec.gap;
+        let box_width = (w - 8).min(2 * self.spec.meter_width + 2 + 12);
+        let top = self.rows.header + 10;
+        let low = (top + 40).max(bottom(master_fader_area));
+        Rect::new(self.x + (w - box_width) / 2, top, box_width, low - top)
+    }
+}
+
+/// What `part_at` needs of the mixer around the strip.
+#[derive(Clone, Copy, Debug)]
+pub struct HitContext {
+    pub tracks: i32,
+    /// The selected insert > 0 and not this strip.
+    pub sending: bool,
+    pub fold_tab: bool,
+    pub fold_head: bool,
+    pub has_input_source: bool,
+    /// `routes (selected, t) || canRoute (selected, t)`.
+    pub route: bool,
+    /// `routes (selected, t)`.
+    pub send_route: bool,
+}
+
+impl HitContext {
+    pub fn new(tracks: i32, sending: bool) -> Self {
+        Self {
+            tracks,
+            sending,
+            fold_tab: false,
+            fold_head: false,
+            has_input_source: false,
+            route: false,
+            send_route: false,
+        }
+    }
+}
+
+/// The fold chevron of a group's first strip.
+pub fn fold_area(x: i32, rows: &Rows) -> Rect {
+    Rect::new(x + 1, rows.icon_y, 12, 16)
+}
+
+/// The loudest level of the members a folded tab stands for (`tab_of`: each member's tab, -1 none).
+pub fn tab_level(tab_of: &[i32], levels: &[f32], t: i32) -> f32 {
+    let mut level = 0.0f32;
+    for (m, &tab) in tab_of.iter().enumerate() {
+        if tab == t {
+            for ch in 0..2 {
+                if let Some(&v) = levels.get(m * 2 + ch) {
+                    level = level.max(v);
+                }
+            }
+        }
+    }
+    level
+}
+
+/// The fader position under `mouse_y` (clamped to the rail), what a rail press aims at.
+pub fn rail_target(rail: Rect, mouse_y: i32) -> f32 {
+    if rail.h <= 0 {
+        return 0.0;
+    }
+    (((rail.y + rail.h) - mouse_y) as f32 / rail.h as f32).clamp(0.0, 1.0)
+}
+
+/// A press on a fader's rail: FL steps towards the mouse at once, then one step every ~64 ms while held.
+#[derive(Clone, Copy, Debug)]
+pub struct RailPress {
+    pub strip: i32,
+    pub mouse_y: i32,
+    pub press_ms: f64,
+    pub steps: i32,
+    pub released: bool,
+}
+
+impl RailPress {
+    pub fn begin(strip: i32, mouse_y: i32, press_ms: f64) -> Self {
+        Self { strip, mouse_y, press_ms, steps: 0, released: false }
+    }
+
+    pub fn drag_to(&mut self, mouse_y: i32) {
+        self.mouse_y = mouse_y;
+    }
+
+    pub fn release(&mut self) {
+        self.released = true;
+    }
+
+    /// Where a press aims: the fader position under the mouse (clamped to the rail).
+    pub fn target(&self, rail: Rect) -> f32 {
+        rail_target(rail, self.mouse_y)
+    }
+
+    /// One step towards the mouse; nothing once the button is up.
+    pub fn step_once(&mut self, value: f32, rail: Rect) -> f32 {
+        if self.released {
+            return value;
+        }
+        self.steps += 1;
+        fader_rail_step_towards(value, self.target(rail))
+    }
+
+    /// Every step due `now_ms` after the press (at most 64 at once, as the C++ guard).
+    pub fn step_held(&mut self, now_ms: f64, mut value: f32, rail: Rect) -> f32 {
+        if self.released {
+            return value;
+        }
+        let due = fader_rail_steps_for_hold((now_ms - self.press_ms) as i32);
+        for _ in 0..64 {
+            if self.steps >= due {
+                break;
+            }
+            value = self.step_once(value, rail);
+        }
+        value
+    }
+}
+
+/// The point nearest `preferred` (same row first) where the wheel scrolls the strips, inside `within` and the strips'
+/// `bounds`; `preferred` itself when none is found. `scrolls` says whether a point is a strip's blank body.
+pub fn wheel_scroll_point(
+    preferred: (i32, i32),
+    within: Rect,
+    bounds: Rect,
+    height: i32,
+    mut scrolls: impl FnMut(i32, i32) -> bool,
+) -> (i32, i32) {
+    let within = intersection(within, bounds);
+    let mut dy = 0;
+    while dy < height {
+        for y in [preferred.1 + dy, preferred.1 - dy] {
+            let mut dx = 0;
+            while dx < 600 {
+                for x in [preferred.0 + dx, preferred.0 - dx] {
+                    if contains(within, x, y) && scrolls(x, y) {
+                        return (x, y);
+                    }
+                }
+                dx += 2;
+            }
+        }
+        dy += 4;
+    }
+    preferred
+}
+
+/// Whether a strip shows the send switch and the routing controls: an insert is selected, not this strip.
+pub fn is_sending(selected: i32, track: i32, tracks: i32) -> bool {
+    selected > 0 && track != selected && selected < tracks
+}
+
+/// A strip is silenced by its mute, a muted VCA, or a solo elsewhere that leaves it inaudible (the Master only by
+/// its own mute).
+pub fn is_silenced(muted: bool, master: bool, vca_muted: bool, any_solo: bool, audible: bool) -> bool {
+    if muted {
+        return true;
+    }
+    if master {
+        return false;
+    }
+    if vca_muted {
+        return true;
+    }
+    if !any_solo {
+        return false;
+    }
+    !audible
+}
+
+/// The gain-reduction meter's value: the loudest enabled LYNX dynamics effect's meter (0..1), -1 when none.
+/// `meters` is (enabled, reports gain reduction, the effect's meter) per slot.
+pub fn gain_reduction(meters: impl IntoIterator<Item = (bool, bool, f32)>) -> f32 {
+    meters
+        .into_iter()
+        .filter(|&(enabled, reports, _)| enabled && reports)
+        .fold(-1.0f32, |gr, (_, _, v)| gr.max(v.clamp(0.0, 1.0)))
+}
+
+/// FL's pointer on a strip: a pointing hand on the fader, the mute / solo switch and the small switches; the name,
+/// the knobs, the meter and the routing row keep the arrow.
+pub fn pointing_hand(part: Part) -> bool {
+    matches!(
+        part,
+        Part::Fader | Part::Mute | Part::Solo | Part::Invert | Part::Swap | Part::Arm | Part::Fold | Part::EffectSlots | Part::Latency
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mixer_component::extras_height;
+    use lynx_platform::mixer_layout;
+
+    fn spec() -> Spec {
+        mixer_layout::spec_of(Layout::Wide)
+    }
+
+    fn strip(track: i32, width: i32, height: i32) -> Strip {
+        let input = RowsInput { height, spec: spec(), layout: Layout::Wide, show_strip_inserts: false, extras: 0 };
+        Strip::new(0, track, width, height, spec(), Layout::Wide, rows(&input))
+    }
+
+    #[test]
+    fn the_rows_follow_the_layout_and_the_height() {
+        let s = spec();
+        let input = RowsInput { height: 700, spec: s, layout: Layout::Wide, show_strip_inserts: false, extras: 0 };
+        let r = rows(&input);
+        assert_eq!(r.header, 38);
+        assert_eq!(r.name_height, ((700 - 300) / 2).clamp(40, 110));
+        assert_eq!(r.knobs_top, r.header + r.name_height);
+        assert_eq!(r.buttons_top, r.knobs_top + r.knobs_height);
+        assert_eq!(r.fader_top, r.buttons_top + 20 + 6);
+        assert_eq!(r.icons_top, 700 - LANE_HEIGHT - ARROW_ROW_HEIGHT - 2 - 3 * ICON_PITCH);
+        assert_eq!(r.clock_top, r.icons_top + ICON_PITCH);
+        assert_eq!(r.arm_y, r.icons_top + 2 * ICON_PITCH + 2);
+        assert!(r.fader_bottom >= r.fader_top + 40);
+        // a short strip: the fader keeps its 40 px
+        let input = RowsInput { height: 260, ..input };
+        let r = rows(&input);
+        assert_eq!(r.fader_bottom, r.fader_top + 40);
+        // the extras shorten the fader
+        let input = RowsInput { height: 700, extras: extras_height(true, true), ..input };
+        let r = rows(&input);
+        assert_eq!(r.extras_top, r.icons_top - extras_height(true, true) - 2);
+    }
+
+    #[test]
+    fn fl_extra_large_splits_the_icon_row() {
+        let input = RowsInput { height: 700, spec: spec(), layout: Layout::ExtraLarge, show_strip_inserts: false, extras: 0 };
+        let r = rows(&input);
+        let lane_top = 700 - LANE_HEIGHT;
+        assert_eq!(r.icons_top, lane_top - ARROW_ROW_HEIGHT - 2 - ICON_PITCH);
+        assert_eq!(r.inserts_height, strip_inserts::height_of(strip_inserts::FL_EXTRA_LARGE, strip_inserts::rows_for(700)));
+        assert_eq!(r.inserts_top, r.icons_top - r.inserts_height);
+        assert_eq!(r.clock_top, r.inserts_top - 2 * ICON_PITCH);
+    }
+
+    #[test]
+    fn the_strip_areas() {
+        let st = strip(3, 44, 700);
+        let sp = spec();
+        let w = 44 - sp.gap;
+        assert_eq!(st.header_area(), Rect::new(0, 0, w, st.rows.header));
+        if sp.stacked_knobs {
+            assert_eq!(st.pan_area(), Rect::new(0, st.rows.knobs_top, w, sp.knob_size + 4));
+            assert_eq!(st.stereo_area(), Rect::new(0, st.rows.knobs_top + sp.knob_size + 4, w, st.rows.knobs_height - sp.knob_size - 4));
+        } else {
+            assert_eq!(st.pan_area(), Rect::new(0, st.rows.knobs_top, w / 2, st.rows.knobs_height));
+            assert_eq!(st.stereo_area(), Rect::new(w / 2, st.rows.knobs_top, w - w / 2, st.rows.knobs_height));
+        }
+        assert_eq!(st.fader_area(), Rect::new(5, st.rows.fader_top, w - 10, st.rows.fader_bottom - st.rows.fader_top));
+        assert_eq!(st.meter_area().w, sp.meter_width * 2 + 2);
+        assert_eq!(st.fader_rail().x, 5 + sp.meter_width * 2 + 6);
+        assert_eq!(st.route_area(), Rect::new(5, st.lane_top() + 2, w - 10, SWITCH_HEIGHT));
+        assert_eq!(st.send_area(), Rect::new(0, st.lane_top() + 2 + SWITCH_HEIGHT, w, SEND_KNOB_HEIGHT));
+        assert_eq!(st.arrow_area(), Rect::new(0, st.lane_top() - ARROW_ROW_HEIGHT - 2, w, ARROW_ROW_HEIGHT));
+        // the Master has the dB scale beside its meter
+        let master = strip(0, 72, 700);
+        assert_eq!(master.fader_rail().x, 5 + sp.meter_width * 2 + 6 + MASTER_SCALE_WIDTH);
+        // the cap follows the fader value
+        let rail = st.fader_rail();
+        let cap = st.fader_cap(0.8);
+        assert_eq!(cap.y, bottom(rail) - (0.8 * rail.h as f32) as i32 - 6);
+    }
+
+    #[test]
+    fn what_is_under_a_point() {
+        let st = strip(3, 44, 700);
+        let mut ctx = HitContext::new(5, false);
+        assert_eq!(st.part_at((10, 10), &ctx), Part::Header); // the header band
+        let fader = st.fader_area();
+        assert_eq!(st.part_at((fader.x + 2, st.rows.fader_top + 20), &ctx), Part::Meter); // the meter is the fader's left
+        let rail = st.fader_rail();
+        assert_eq!(st.part_at((rail.x + 2, rail.y + 20), &ctx), Part::Fader);
+        let mute = st.mute_area();
+        assert_eq!(st.part_at((mute.x + 2, mute.y + 2), &ctx), Part::Mute);
+        let solo = st.solo_area();
+        assert_eq!(st.part_at((solo.x + 2, solo.y + 2), &ctx), Part::Solo);
+        assert_eq!(st.part_at((10, st.lane_top() + 3), &ctx), Part::Body); // routing lane: not sending
+        // sending: the route switch and the arrow are the route
+        ctx.sending = true;
+        ctx.route = true;
+        assert_eq!(st.part_at((10, st.lane_top() + 3), &ctx), Part::Route);
+        assert_eq!(st.part_at((10, st.lane_top() - ARROW_ROW_HEIGHT), &ctx), Part::Route);
+        // the "+" button and a folded tab
+        let add = Strip::new(0, 5, 44, 700, spec(), Layout::Wide, st.rows);
+        assert_eq!(add.part_at((1, 1), &ctx), Part::Add);
+        let mut tab_ctx = HitContext::new(5, false);
+        tab_ctx.fold_tab = true;
+        assert_eq!(st.part_at((1, 1), &tab_ctx), Part::Tab);
+    }
+
+    #[test]
+    fn the_polarity_and_swap_icons_need_room() {
+        let wide = strip(3, 44, 700);
+        assert!(!wide.invert_icon().is_empty());
+        assert_eq!(wide.swap_icon().y, wide.invert_icon().y + 12);
+        let compact = {
+            let input = RowsInput { height: 700, spec: mixer_layout::spec_of(Layout::Compact), layout: Layout::Compact, show_strip_inserts: false, extras: 0 };
+            Strip::new(0, 3, 20, 700, input.spec, Layout::Compact, rows(&input))
+        };
+        assert!(compact.invert_icon().is_empty()); // no stereo knob
+    }
+
+    #[test]
+    fn the_rail_press_law() {
+        let rail = Rect::new(0, 0, 20, 300);
+        let mut press = RailPress::begin(1, rail.y + rail.h - 4, 0.0);
+        let v = press.step_once(0.8, rail);
+        assert!((v - (0.8 - 0.0056)).abs() < 1.0e-6);
+        press.drag_to(rail.y + 2);
+        let v = press.step_once(v, rail);
+        assert!((v - 0.8).abs() < 1.0e-6);
+        // held: the steps due by the time
+        let mut press = RailPress::begin(0, rail.y + 2, 0.0);
+        let v = press.step_held(0.0, 0.2, rail);
+        assert!((v - 0.2056).abs() < 1.0e-6); // one step at once
+        let v = press.step_held(130.0, v, rail);
+        assert_eq!(press.steps, 3); // 2 + (130 - 64) / 64 = 3 steps
+        assert!((v - (0.2056 + 2.0 * 0.0056)).abs() < 1.0e-6);
+        press.release();
+        assert_eq!(press.step_held(1000.0, v, rail), v);
+    }
+
+    #[test]
+    fn the_fold_tab_level_is_its_loudest_member() {
+        let tab_of = [-1, 2, 2, -1];
+        let levels = [0.1, 0.2, 0.5, 0.3, 0.9, 0.0];
+        assert_eq!(tab_level(&tab_of, &levels, 2), 0.9);
+        assert_eq!(tab_level(&tab_of, &levels, 1), 0.0);
+        assert_eq!(fold_area(10, &Rows::default()), Rect::new(11, 19, 12, 16));
+    }
+
+    #[test]
+    fn a_vca_strips_parts() {
+        let st = strip(-2, 44, 700);
+        assert_eq!(st.vca_part_at((10, 10)), Part::Header);
+        let mute = st.mute_area();
+        assert_eq!(st.vca_part_at((mute.x + 2, mute.y + 2)), Part::Mute);
+        let rail = st.fader_rail();
+        assert_eq!(st.vca_part_at((rail.x + 2, rail.y + 20)), Part::Fader);
+        assert_eq!(st.vca_part_at((10, st.lane_top() - ARROW_ROW_HEIGHT)), Part::Body);
+    }
+
+    #[test]
+    fn the_current_track_strip_and_meter() {
+        let current = strip(crate::mixer_component::CURRENT_STRIP, 72, 700);
+        assert!(current.on_current_strip((10, 10), 0));
+        assert!(!current.on_current_strip((10, 10), HIDDEN_X));
+        assert!(!current.on_current_strip((10, current.lane_top()), 0)); // the routing lane is not its
+        let meter = current.current_meter(0, strip(0, 72, 700).fader_area());
+        assert_eq!(meter.x, (72 - current.spec.gap - meter.w) / 2);
+        assert_eq!(meter.y, current.rows.header + 10);
+        assert!(meter.w <= 2 * current.spec.meter_width + 14);
+        assert!(current.current_meter(HIDDEN_X, Rect::new(0, 0, 10, 10)).is_empty());
+    }
+
+    #[test]
+    fn the_wheel_scroll_point_searches_outwards_then_down() {
+        let within = Rect::new(0, 0, 300, 700);
+        let bounds = Rect::new(0, 0, 300, 700);
+        // nothing scrolls at the preferred point, but a blank body is 6 px below
+        let p = wheel_scroll_point((100, 100), within, bounds, 700, |x, y| x == 100 && y == 104);
+        assert_eq!(p, (100, 104));
+        // nothing at all: the preferred point itself
+        let p = wheel_scroll_point((100, 100), within, bounds, 700, |_, _| false);
+        assert_eq!(p, (100, 100));
+        // the nearest row inside `within` when everything scrolls
+        let p = wheel_scroll_point((100, 100), Rect::new(0, 0, 300, 50), bounds, 700, |_, _| true);
+        assert_eq!(p, (100, 48));
+    }
+
+    #[test]
+    fn the_silenced_and_gain_reduction_predicates() {
+        assert!(is_silenced(true, false, false, false, true));
+        assert!(is_silenced(false, false, true, false, true));
+        assert!(!is_silenced(false, true, true, true, false)); // the Master only by its mute
+        assert!(!is_silenced(false, false, false, true, true));
+        assert!(is_silenced(false, false, false, true, false)); // a solo elsewhere leaves it inaudible
+        assert!(!is_silenced(false, false, false, false, false));
+
+        assert_eq!(gain_reduction(std::iter::empty()), -1.0);
+        assert_eq!(gain_reduction([(true, true, 0.4), (true, true, 0.9), (false, true, 1.0)]), 0.9);
+        assert_eq!(gain_reduction([(true, false, 1.0)]), -1.0); // not a LYNX dynamics effect
+        assert_eq!(gain_reduction([(true, true, 2.0)]), 1.0); // clamped
+    }
+
+    #[test]
+    fn the_pointing_hand_parts() {
+        for part in [Part::Fader, Part::Mute, Part::Solo, Part::Invert, Part::Swap, Part::Arm, Part::Fold, Part::EffectSlots, Part::Latency] {
+            assert!(pointing_hand(part), "{part:?}");
+        }
+        for part in [Part::None, Part::Header, Part::Body, Part::Meter, Part::Pan, Part::Route, Part::Send, Part::Inserts] {
+            assert!(!pointing_hand(part), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn sending_needs_a_selected_insert() {
+        assert!(is_sending(3, 2, 5));
+        assert!(!is_sending(0, 2, 5)); // the Master selected: no sends
+        assert!(!is_sending(2, 2, 5)); // itself
+        assert!(!is_sending(7, 2, 5)); // out of range
+    }
+
+}

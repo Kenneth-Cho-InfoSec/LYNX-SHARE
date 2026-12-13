@@ -1,0 +1,483 @@
+//! The Playlist's stretch / warp marker state from `src/ui/PlaylistStretch190st.inc`: which marker a point is on,
+//! where a double click on the flag strip lands in the file, snapping one marker to the grid, and the marker menu.
+//! The marker edits are pure state; the drawing and the popup are the host.
+
+use lynx_core::song::clip::Clip;
+use lynx_core::song::meter::PPQ;
+use lynx_core::song::{SamplerSettings, WarpPoint};
+/// The markers as the clip plays them (editable ones too); empty when the channel is not warped.
+// `warp_edit` / `warp_tools` / `stretch_grip` are ported in `lynx-engine-g`, but that crate does not build in this
+// workspace right now, so the laws the Playlist state needs are kept here (the same maths). Move them back once it
+// builds.
+pub const MIN_BEAT_GAP: f64 = 1.0 / 64.0;
+pub const MIN_SECOND_GAP: f64 = 0.001;
+
+/// The content beat at file time `seconds` (straight beyond the end markers).
+pub fn beat_at(w: &[WarpPoint], seconds: f64) -> f64 {
+    if w.len() < 2 {
+        return seconds;
+    }
+    let mut i = 1;
+    while i + 1 < w.len() && seconds > w[i].seconds {
+        i += 1;
+    }
+    let (a, b) = (w[i - 1], w[i]);
+    a.beats + (seconds - a.seconds) * (b.beats - a.beats) / (b.seconds - a.seconds).max(1.0e-12)
+}
+
+/// The file time played at content beat `beats` (the inverse of [`beat_at`]).
+pub fn seconds_at(w: &[WarpPoint], beats: f64) -> f64 {
+    if w.len() < 2 {
+        return beats;
+    }
+    let mut i = 1;
+    while i + 1 < w.len() && beats > w[i].beats {
+        i += 1;
+    }
+    let (a, b) = (w[i - 1], w[i]);
+    a.seconds + (beats - a.beats) * (b.seconds - a.seconds) / (b.beats - a.beats).max(1.0e-12)
+}
+
+/// The Playlist tick where content beat `beats` of `clip` plays (the clip's own stretch included).
+pub fn clip_tick_of_beat(clip: &Clip, beats: f64) -> f64 {
+    clip.start as f64 - (clip.offset as f64 + clip.offset_fraction as f64) + beats * PPQ as f64 * clip.stretch.clamp(0.01, 100.0)
+}
+
+/// The markers as the clip plays them (editable ones too); empty when the channel is not warped.
+pub fn clip_warp_markers(sampler: &SamplerSettings, file_seconds: f64) -> Vec<WarpPoint> {
+    if !sampler.keep_pitch || sampler.stretch_beats <= 0.0 || sampler.warp.len() < 2 || !(file_seconds > 0.0) {
+        return Vec::new();
+    }
+    let (b0, b1) = (beat_at(&sampler.warp, 0.0), beat_at(&sampler.warp, file_seconds));
+    if !(b1 > b0) {
+        return Vec::new();
+    }
+    let scale = sampler.stretch_beats as f64 / (b1 - b0);
+    sampler.warp.iter().map(|p| WarpPoint { seconds: p.seconds, beats: (p.beats - b0) * scale }).collect()
+}
+
+/// The stretch grip's band height under a clip's title.
+pub const GRIP_BAND_HEIGHT: i32 = 8;
+/// Shift (drag) / Alt (wheel, keys): a tenth.
+pub const GRIP_FINE_FACTOR: f64 = 0.1;
+pub const GRIP_MIN_STRETCH: f64 = 0.01;
+pub const GRIP_MAX_STRETCH: f64 = 100.0;
+
+/// The new length of a clip whose audio point `grab` ticks from its start is dropped `target` ticks from its start,
+/// within the clip stretch's range around `stretch`. 0: no change.
+pub fn grip_length(length: i64, grab: f64, target: f64, stretch: f64) -> i64 {
+    if length <= 0 || !(grab > 0.0) || !(target > 0.0) {
+        return 0;
+    }
+    let ratio = (target / grab).clamp(GRIP_MIN_STRETCH / stretch.max(1.0e-9), GRIP_MAX_STRETCH / stretch.max(1.0e-9));
+    ((length as f64 * ratio).round() as i64).max(1)
+}
+
+/// The target of a grip drag: `fine` is a tenth of the move.
+pub fn grip_target(grab_tick: f64, down_tick: f64, pointer_tick: f64, fine: bool) -> f64 {
+    if fine { grab_tick + (pointer_tick - down_tick) * GRIP_FINE_FACTOR } else { pointer_tick }
+}
+
+/// The new length for `notches` steps of `step` ticks at the point `grab` ticks from the start.
+pub fn grip_length_for_steps(length: i64, grab: f64, step: f64, notches: f64, stretch: f64) -> i64 {
+    grip_length(length, grab, grab + step * notches, stretch)
+}
+
+fn clamped_stretch(clip: &Clip) -> f64 {
+    clip.stretch.clamp(0.01, 100.0)
+}
+
+/// The marker of the flag strip at `x` (the title height `top`), or -1. The start marker (0) is never a hit.
+pub fn warp_marker_at(markers: &[WarpPoint], clip: &Clip, x: i32, y: i32, top: f32, tick_to_x: impl Fn(f64) -> f64) -> i32 {
+    if markers.len() < 3 {
+        return -1;
+    }
+    if (y as f32) < top - 1.0 || (y as f32) > top + 8.0 {
+        return -1;
+    }
+    let mut best = -1;
+    let mut best_dx = 5.0;
+    for k in 1..markers.len() {
+        let dx = (tick_to_x(clip_tick_of_beat(clip, markers[k].beats)) - x as f64).abs();
+        if dx <= best_dx {
+            best_dx = dx;
+            best = k as i32;
+        }
+    }
+    best
+}
+
+/// The marker whose line is within 5 px of `x`, anywhere on the clip's body (Alt+drag), or -1.
+#[allow(clippy::too_many_arguments)]
+pub fn warp_marker_near(markers: &[WarpPoint], clip: &Clip, x: i32, y: i32, top: i32, bottom: i32, tick_to_x: impl Fn(f64) -> f64) -> i32 {
+    if markers.len() < 2 {
+        return -1;
+    }
+    if y < top || y > bottom {
+        return -1;
+    }
+    let mut best = -1;
+    let mut best_dx = 5.0;
+    for k in 1..markers.len() {
+        let dx = (tick_to_x(clip_tick_of_beat(clip, markers[k].beats)) - x as f64).abs();
+        if dx <= best_dx {
+            best_dx = dx;
+            best = k as i32;
+        }
+    }
+    best
+}
+
+/// A double click on the flag strip: the file second there, or -1 (no markers, wrong strip, outside the file).
+pub fn warp_strip_seconds(markers: &[WarpPoint], clip: &Clip, x: i32, y: i32, top: f32, file_seconds: f64, x_to_tick: impl Fn(i32) -> f64) -> f64 {
+    if markers.len() < 2 {
+        return -1.0;
+    }
+    if (y as f32) < top - 1.0 || (y as f32) > top + 8.0 {
+        return -1.0;
+    }
+    let beats = (x_to_tick(x) - clip_tick_of_beat(clip, 0.0)) / (PPQ as f64 * clamped_stretch(clip));
+    let seconds = seconds_at(markers, beats);
+    if seconds > 0.0 && seconds < file_seconds { seconds } else { -1.0 }
+}
+
+/// The beat a marker takes when snapped: the tick of its line snapped to the grid, back in content beats.
+pub fn snapped_marker_beats(clip: &Clip, marker_beats: f64, snap_line: impl Fn(f64) -> i64) -> f64 {
+    let tick = snap_line(clip_tick_of_beat(clip, marker_beats)) as f64;
+    (tick - clip_tick_of_beat(clip, 0.0)) / (PPQ as f64 * clamped_stretch(clip))
+}
+
+/// The secant speed of each stretch between two markers, as REAPER's rate labels show it.
+pub fn stretch_speeds(markers: &[WarpPoint], bpm: f64, clip_stretch: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    for pair in markers.windows(2) {
+        let seconds = pair[1].seconds - pair[0].seconds;
+        let beats = pair[1].beats - pair[0].beats;
+        if seconds.abs() < 1.0e-12 || beats.abs() < 1.0e-12 {
+            out.push(1.0);
+            continue;
+        }
+        let file_bpm = 60.0 * beats / seconds;
+        out.push(if file_bpm > 0.0 { file_bpm / (bpm.max(1.0) * clip_stretch.max(0.01)) } else { 1.0 });
+    }
+    out
+}
+
+/// One row of a marker's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerCommand {
+    Remove,
+    SnapToGrid,
+    RemoveAll,
+}
+
+/// The marker menu's rows and what is enabled: the end marker can't be removed.
+pub fn marker_menu(marker: i32, marker_count: usize) -> Vec<(MarkerCommand, bool)> {
+    let last = marker + 1 >= marker_count as i32;
+    vec![(MarkerCommand::Remove, !last), (MarkerCommand::SnapToGrid, true), (MarkerCommand::RemoveAll, true)]
+}
+
+
+// ---- the marker commands -----------------------------------------------------------------------------------------
+// `warp_edit` / `warp_tools` are ported in `lynx-engine-g`, which does not build right now: these are the same laws,
+// kept here until it does. The host's sample analysis comes in through [`SampleAnalysis`].
+
+/// What the host's sample analysis gives the marker commands.
+pub trait SampleAnalysis {
+    /// Auto-warp markers for the file at the song tempo.
+    fn warp_markers(&self, file_seconds: f64, bpm: f64) -> Vec<WarpPoint>;
+    /// The file's attack times, in seconds (Quantize audio).
+    fn attacks(&self) -> Vec<f64>;
+}
+
+/// Markers to edit: the existing ones, or the start and the end of the file at the channel's tempo.
+pub fn ensure_markers(s: &mut SamplerSettings, file_seconds: f64, bpm: f64) -> bool {
+    if !(file_seconds > 0.0) {
+        return false;
+    }
+    if s.warp.len() >= 2 {
+        return true;
+    }
+    let beats = if s.stretch_beats > 0.0 { s.stretch_beats as f64 } else { file_seconds * bpm.max(1.0) / 60.0 };
+    s.warp = vec![WarpPoint { seconds: 0.0, beats: 0.0 }, WarpPoint { seconds: file_seconds, beats }];
+    s.stretch_beats = beats as f32;
+    s.keep_pitch = true;
+    true
+}
+
+/// `stretch_beats` follows the markers (the beat at the file's end).
+pub fn sync_length(s: &mut SamplerSettings, file_seconds: f64) {
+    if s.warp.len() >= 2 {
+        let beats = if file_seconds > 0.0 {
+            beat_at(&s.warp, file_seconds) - beat_at(&s.warp, 0.0)
+        } else {
+            s.warp.last().unwrap().beats
+        };
+        s.stretch_beats = beats.max(MIN_BEAT_GAP) as f32;
+    }
+}
+
+/// A marker at file time `seconds`, on the beat it plays on now. Returns its index, or -1.
+pub fn add_marker(s: &mut SamplerSettings, seconds: f64) -> i32 {
+    if s.warp.len() < 2 || seconds <= s.warp[0].seconds + MIN_SECOND_GAP || seconds >= s.warp.last().unwrap().seconds - MIN_SECOND_GAP {
+        return -1;
+    }
+    let at = s.warp.partition_point(|p| p.seconds < seconds);
+    if (s.warp[at].seconds - seconds).abs() < MIN_SECOND_GAP || (s.warp[at - 1].seconds - seconds).abs() < MIN_SECOND_GAP {
+        return -1;
+    }
+    let beats = beat_at(&s.warp, seconds);
+    s.warp.insert(at, WarpPoint { seconds, beats });
+    at as i32
+}
+
+/// Marker `index` moved to `beats`, between its neighbours; the start marker never moves.
+pub fn move_marker(s: &mut SamplerSettings, index: i32, beats: f64, file_seconds: f64) -> f64 {
+    let n = s.warp.len() as i32;
+    if index <= 0 || index >= n {
+        return if index == 0 && !s.warp.is_empty() { s.warp[0].beats } else { 0.0 };
+    }
+    let i = index as usize;
+    let lo = s.warp[i - 1].beats + MIN_BEAT_GAP;
+    let hi = if index + 1 < n { s.warp[i + 1].beats - MIN_BEAT_GAP } else { 1.0e6 };
+    let m = &mut s.warp[i];
+    m.beats = beats.clamp(lo, hi.max(lo));
+    let got = m.beats;
+    sync_length(s, file_seconds);
+    got
+}
+
+/// Marker `index` removed (not the start or the end).
+pub fn remove_marker(s: &mut SamplerSettings, index: i32, file_seconds: f64) -> bool {
+    if index <= 0 || index + 1 >= s.warp.len() as i32 {
+        return false;
+    }
+    s.warp.remove(index as usize);
+    sync_length(s, file_seconds);
+    true
+}
+
+/// All markers between the start and the end removed.
+pub fn clear_markers(s: &mut SamplerSettings, file_seconds: f64) {
+    if s.warp.len() > 2 {
+        s.warp = vec![s.warp[0], *s.warp.last().unwrap()];
+        sync_length(s, file_seconds);
+    }
+}
+
+/// "Edit stretch markers": the channel gets its start and end markers at its current timing.
+pub fn begin_edit(s: &mut SamplerSettings, file_seconds: f64, bpm: f64) -> bool {
+    ensure_markers(s, file_seconds, bpm)
+}
+
+/// Auto-warp: the analysis's markers become the channel's warp markers. Returns how many were placed.
+pub fn auto_warp(s: &mut SamplerSettings, analysis: &dyn SampleAnalysis, file_seconds: f64, bpm: f64) -> i32 {
+    if !(file_seconds > 0.0) {
+        return 0;
+    }
+    let markers = analysis.warp_markers(file_seconds, bpm);
+    if markers.len() < 2 {
+        return 0;
+    }
+    ensure_markers(s, file_seconds, bpm);
+    let count = markers.len() as i32;
+    s.warp = markers;
+    s.keep_pitch = true;
+    sync_length(s, file_seconds);
+    count
+}
+
+/// Quantize audio: each attack between 0 and the file's end gets a marker and moves towards the nearest grid line.
+pub fn quantize_attacks(s: &mut SamplerSettings, analysis: &dyn SampleAnalysis, file_seconds: f64, bpm: f64, grid_beats: f64, amount: f64) -> i32 {
+    if !(file_seconds > 0.0) {
+        return 0;
+    }
+    ensure_markers(s, file_seconds, bpm);
+    let placed = quantize(s, &analysis.attacks(), 0.0, file_seconds, grid_beats, amount);
+    sync_length(s, file_seconds);
+    placed
+}
+
+/// A marker at file time `seconds` (a double click on the flag strip). Returns its index, or -1.
+pub fn add_marker_at(s: &mut SamplerSettings, seconds: f64, file_seconds: f64, bpm: f64) -> i32 {
+    if !(file_seconds > 0.0) || seconds <= 0.0 || seconds >= file_seconds {
+        return -1;
+    }
+    let played = editable_markers(s, file_seconds);
+    if played.len() >= 2 {
+        s.warp = played;
+    }
+    ensure_markers(s, file_seconds, bpm);
+    let added = add_marker(s, seconds);
+    sync_length(s, file_seconds);
+    added
+}
+
+/// Every marker between the start and the end removed (the menu's "Remove all").
+pub fn remove_all(s: &mut SamplerSettings, file_seconds: f64) {
+    clear_markers(s, file_seconds);
+}
+
+/// The markers as the clip plays them, or (for a warped channel keeping one tempo) its own normalised markers.
+pub fn editable_markers(s: &SamplerSettings, file_seconds: f64) -> Vec<WarpPoint> {
+    if !s.keep_pitch || s.stretch_beats <= 0.0 || s.warp.len() < 2 || !(file_seconds > 0.0) {
+        return Vec::new();
+    }
+    let (b0, b1) = (beat_at(&s.warp, 0.0), beat_at(&s.warp, file_seconds));
+    if !(b1 > b0) {
+        return Vec::new();
+    }
+    let scale = s.stretch_beats as f64 / (b1 - b0);
+    s.warp.iter().map(|p| WarpPoint { seconds: p.seconds, beats: (p.beats - b0) * scale }).collect()
+}
+
+/// Each of `points` between `from` and `to` gets a marker and moves towards the nearest line of a grid of
+/// `grid_beats`, by `amount` (0…1).
+pub fn quantize(s: &mut SamplerSettings, points: &[f64], from: f64, to: f64, grid_beats: f64, amount: f64) -> i32 {
+    use std::collections::BTreeMap;
+    if s.warp.len() < 2 || !(grid_beats > 0.0) || !(to > from) {
+        return 0;
+    }
+    let amount = amount.clamp(0.0, 1.0);
+    let first = s.warp[0].seconds;
+    let last = s.warp.last().unwrap().seconds;
+    let mut times: Vec<f64> = points.iter().copied().filter(|&t| t >= from && t <= to && t > first + MIN_SECOND_GAP && t < last - MIN_SECOND_GAP).collect();
+    let mut kept: Vec<WarpPoint> = Vec::new();
+    for (k, m) in s.warp.iter().enumerate() {
+        let inside = k > 0 && k + 1 < s.warp.len() && m.seconds >= from && m.seconds <= to;
+        if !inside {
+            kept.push(*m);
+        } else if !times.iter().any(|t| (t - m.seconds).abs() < MIN_SECOND_GAP) {
+            times.push(m.seconds);
+        }
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    struct Pick {
+        seconds: f64,
+        beat: f64,
+        distance: f64,
+    }
+    let mut lines: BTreeMap<i64, Pick> = BTreeMap::new();
+    for t in times {
+        let beat = beat_at(&s.warp, t);
+        let line = (beat / grid_beats).round() as i64;
+        let distance = (beat - line as f64 * grid_beats).abs();
+        match lines.get(&line) {
+            Some(p) if distance >= p.distance => {}
+            _ => {
+                lines.insert(line, Pick { seconds: t, beat, distance });
+            }
+        }
+    }
+    let mut placed = 0;
+    for (line, pick) in lines {
+        let target = if amount >= 1.0 { line as f64 * grid_beats } else { pick.beat + amount * (line as f64 * grid_beats - pick.beat) };
+        let at = kept.partition_point(|p| p.seconds < pick.seconds);
+        if at == 0 || at == kept.len() {
+            continue;
+        }
+        if pick.seconds - kept[at - 1].seconds < MIN_SECOND_GAP
+            || kept[at].seconds - pick.seconds < MIN_SECOND_GAP
+            || target < kept[at - 1].beats + MIN_BEAT_GAP
+            || target > kept[at].beats - MIN_BEAT_GAP
+        {
+            continue;
+        }
+        kept.insert(at, WarpPoint { seconds: pick.seconds, beats: target });
+        placed += 1;
+    }
+    s.warp = kept;
+    placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip() -> Clip {
+        Clip { start: 1000, offset: 0, length: 1000, stretch: 1.0, ..Default::default() }
+    }
+    fn markers() -> Vec<WarpPoint> {
+        vec![WarpPoint { seconds: 0.0, beats: 0.0 }, WarpPoint { seconds: 1.0, beats: 1.0 }, WarpPoint { seconds: 2.0, beats: 2.0 }]
+    }
+    fn tick_to_x(t: f64) -> f64 {
+        1000.0 + t * PPQ as f64
+    }
+    fn x_to_tick(x: i32) -> f64 {
+        (x as f64 - 1000.0) / PPQ as f64
+    }
+
+    #[test]
+    fn marker_hit_testing() {
+        let c = clip();
+        let m = markers();
+        let x = tick_to_x(clip_tick_of_beat(&c, 1.0)) as i32;
+        assert_eq!(warp_marker_at(&m, &c, x, 11, 10.0, tick_to_x), 1);
+        assert_eq!(warp_marker_at(&m, &c, x, 20, 10.0, tick_to_x), -1); // below the strip
+        assert_eq!(warp_marker_at(&m[..2], &c, x, 11, 10.0, tick_to_x), -1); // no marker to edit
+        assert_eq!(warp_marker_at(&m, &c, x + 40, 11, 10.0, tick_to_x), -1); // too far
+        // the body-wide variant
+        assert_eq!(warp_marker_near(&m, &c, x, 20, 10, 200, tick_to_x), 1);
+        assert_eq!(warp_marker_near(&m, &c, x, 5, 10, 200, tick_to_x), -1);
+        // the flag strip's file second
+        let s = warp_strip_seconds(&m, &c, x, 11, 10.0, 2.0, x_to_tick);
+        assert!((s - 1.0).abs() < 1e-9);
+        assert_eq!(warp_strip_seconds(&m, &c, x, 11, 10.0, 0.5, x_to_tick), -1.0);
+    }
+
+    #[test]
+    fn snapping_and_speeds() {
+        let c = Clip { start: 0, length: 960, stretch: 1.0, ..Default::default() };
+        let snapped = snapped_marker_beats(&c, 0.9, |_| 2 * PPQ);
+        assert!((snapped - 2.0).abs() < 1e-9);
+        let m = vec![WarpPoint { seconds: 0.0, beats: 0.0 }, WarpPoint { seconds: 2.0, beats: 1.0 }];
+        let speeds = stretch_speeds(&m, 120.0, 1.0);
+        assert_eq!(speeds.len(), 1);
+        assert!((speeds[0] - 0.25).abs() < 1e-9); // the file's half beat per second against 2 beats per second
+    }
+
+    #[test]
+    fn the_marker_menu() {
+        assert_eq!(marker_menu(1, 3), vec![(MarkerCommand::Remove, true), (MarkerCommand::SnapToGrid, true), (MarkerCommand::RemoveAll, true)]);
+        assert!(!marker_menu(2, 3)[0].1);
+    }
+
+    struct FakeAnalysis;
+    impl SampleAnalysis for FakeAnalysis {
+        fn warp_markers(&self, _file_seconds: f64, _bpm: f64) -> Vec<WarpPoint> {
+            vec![WarpPoint { seconds: 0.0, beats: 0.0 }, WarpPoint { seconds: 1.0, beats: 1.0 }, WarpPoint { seconds: 2.0, beats: 2.0 }]
+        }
+        fn attacks(&self) -> Vec<f64> {
+            vec![0.5, 1.5]
+        }
+    }
+
+    #[test]
+    fn marker_commands() {
+        let mut s = SamplerSettings::default();
+        assert!(begin_edit(&mut s, 2.0, 120.0));
+        assert_eq!(s.warp.len(), 2);
+        assert!(s.keep_pitch);
+        assert!(!begin_edit(&mut s, 0.0, 120.0));
+        assert_eq!(add_marker(&mut s, 1.0), 1);
+        assert_eq!(add_marker(&mut s, 0.0), -1); // on the start
+        let got = move_marker(&mut s, 1, 0.5, 2.0);
+        assert!((got - 0.5).abs() < 1e-9);
+        assert_eq!(move_marker(&mut s, 0, 0.5, 2.0), 0.0); // the start never moves
+        assert!(remove_marker(&mut s, 1, 2.0));
+        assert!(!remove_marker(&mut s, 1, 2.0)); // the end stays
+        remove_all(&mut s, 2.0);
+        assert_eq!(s.warp.len(), 2);
+
+        let mut s = SamplerSettings::default();
+        assert_eq!(auto_warp(&mut s, &FakeAnalysis, 2.0, 120.0), 3);
+        assert_eq!(s.warp.len(), 3);
+        assert!(add_marker_at(&mut s, 0.5, 2.0, 120.0) >= 0);
+        assert_eq!(add_marker_at(&mut s, 3.0, 2.0, 120.0), -1);
+        assert_eq!(add_marker_at(&mut s, 0.0, 2.0, 120.0), -1);
+
+        let mut s = SamplerSettings::default();
+        assert_eq!(quantize_attacks(&mut s, &FakeAnalysis, 2.0, 120.0, 1.0, 1.0), 1);
+        assert_eq!(s.warp.len(), 3);
+    }
+}

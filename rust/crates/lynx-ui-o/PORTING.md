@@ -1,0 +1,119 @@
+# lynx-ui-o porting notes
+
+This crate owns the project, file, export and save windows of `src/ui`:
+
+| C++ | lines (with header) | here |
+| --- | --- | --- |
+| `ProjectLoading.cpp` / `.h` | 431 | `project_loading`, `load_trace` |
+| `ProjectPickerView.cpp` / `.h` | 1034 | `project_picker` |
+| `FileChoosers.h` | 230 | `file_chooser` |
+| `ExportDialog.cpp` / `.h` | 3333 | `export_naming`, `export_dialog` |
+| `SaveProjectDialog.cpp` / `.h` | 474 | `save_project`, `project_names` |
+| `MissingFiles.cpp` / `.h` | 475 | `missing_files` |
+| `SaveExtras.h` | 45 | `save_extras` |
+
+`Render*` has no file in `src/ui`. The JUCE component, its widgets, the child process of the file dialog, the worker
+threads, the plugin host and the engine calls stay with the host; the final `juce::Graphics` calls go through
+`render::RenderHost`.
+
+`cargo test -p lynx-ui-o` is green (36 tests).
+
+## Ported
+
+### Opening a project (`ProjectLoading.cpp`)
+- `project_loading`: the importer chosen for a project file's extension (FL Studio Mobile / BandLab / tracker modules
+  need no plugin scan, LMMS, Live, DAWproject, else FLP); the progress panel's box (480 px wide at most, 32 px in from
+  the sides, 104 / 158 px tall) and bar (clamped, only forward); the slow-plugin wait (8 s) and its two status lines;
+  the `load.log` text (the last 40000 bytes kept past 60000, the timestamp, the trace table and the memory line).
+- `load_trace` from `core/LoadTrace.h`: phase timing (`begin` / `end` / `add` / `Scope`), the forward-only progress bar
+  with its translated item template, the report lines and the slowest-first table, `pathRoot` and the once-per-root
+  `RootProbe`.
+
+### Project picker (`ProjectPickerView.cpp`)
+- `project_picker`: FL's row packing (`core/PickerView.h`: tiles at their picture's size + 2, 8 px gaps, rows spread
+  over the half, capped at 32 px in a single row, generators pushed right, rows stacked with at most 16 px and the
+  block centred), the tab strip's row and the three tab rectangles / hit test, name matching and the search jump,
+  the tiles a project makes (pattern tiles with their bar count and channels, the add tile, sample / generator
+  channel tiles with their widths from the sound's length or the picture, the sampler-first order), waveform peaks
+  (one per column, 64 samples at most), the shown-tab packing, tile hit test and Up / Down stepping.
+
+### File choosers (`FileChoosers.h`)
+- `file_chooser`: the forced `LYNX_FILE_DIALOG=builtin|native`, the Linux-only "a quick empty answer means the dialog
+  never showed" fallback (Windows and macOS always keep their dialogs), the native program choice (kdialog in a KDE
+  session or without zenity), the PATH search without `which`, the upper-case filter patterns, the save dialog's
+  `canSelectFiles`, and the quick-fail watch decision.
+
+### Export (`ExportDialog.cpp`)
+- `export_naming` is in `lynx-core-f` (`export_naming`, `export_options::stem_file_name`): this crate uses it instead of
+  keeping its own copy.
+- `export_dialog`: the offered formats (AAC only with an encoder), their names, and their clamp (`with_offered_formats`),
+  the bit depth box index and the `$bitdepth` text, the nearest tail length, the naming context as data (`NamingInputs` →
+  `export_naming::Context`, `$take` looked up in the export folder), the resolved file name, the export folder choice,
+  when Export writes without the file dialog, the folders a name with `/` makes under the export folder, the video's
+  origin, the window's control rules (`PanelState` → `PanelControls`: depth / bitrate boxes, stems, sections, loops,
+  range, dither, normalize, "also export" toggles, WAV-only marker options), preset state management (`PresetState`,
+  `PresetControls`: apply, modified detection, save, update, rename preserving current choices, delete), `fitted_options`,
+  `clip_render_options`, `export_audio_now_options`, and `same_as_last_target`.
+
+### Saving a project (`SaveProjectDialog.cpp`)
+- `project_names` from `core/Templates.cpp`: `legalProjectName` (with Windows' device names),
+  `newProjectPath`, `projectFolderSavePath`, `freeProjectName`.
+- `save_project`: `defaultProjectsFolder` (via `lynx-platform`'s `documents_folder`), `saveOpensWindow`, the window's
+  fields as `SaveProjectState` (folder fallback and absolute check, the name that follows the location until typed,
+  the location line, the greyed boxes), the commit decision (file where the folder goes → refuse; file exists →
+  replace?; project folder not empty → use it?; else go) and the `SaveProjectRequest` the buttons produce.
+
+### Missing files (`MissingFiles.cpp`)
+- `missing_files`: `listsFailure` (one plugin listed once), the path key (separators unified, case folded), the last
+  path component, one entry per path with its users, the relocation score (trailing folders in common), picking the
+  best candidate by name, the streaming folder search (visited set, entry bound, cancel, match told as found), the
+  search's re-placement, the relocation map and its key lookup, and the remembered folder list (parse / text / most
+  recent first).
+- The walk over a song (`findMissingSamples`, `applyRelocations`): every user sample of channels, zones, stand-ins,
+  frozen stems, the Video Player's video (read and written through `lynx-engine-i`'s `video_player`), mixer stand-ins
+  and effect slots (parallel branches and Patcher graphs at any depth), and video-track clips; each file is checked
+  once; relinking is case- and separator-insensitive.
+- `save_extras` from `SaveExtras.h`: the three process flags ("Always collect and save", "Export to the File name's
+  folder without asking", "Save as uses the Save as window").
+
+## UTF-8 audit
+Every byte slice in the crate is either at an ASCII delimiter or guarded:
+`project_names::project_folder_save_path` checks `is_char_boundary` before comparing the extension (the reported
+panic; regression test `non_ascii_project_paths_do_not_panic`), `project_loading::append_load_log` moves a cut inside
+a character to the next boundary, `missing_files` iterates characters for its path keys and trims separators by
+`str` methods, and `load_trace::path_root` only slices just after an ASCII separator (or at a char boundary from a
+`find` of an ASCII separator). `project_picker` and `file_chooser` do no string slicing. Non-ASCII regression tests:
+`project_names`, `missing_files::non_ascii_paths`, `load_trace`'s path roots and `project_loading`'s log text.
+
+## Reused, not duplicated
+From `lynx-core-f`: `export_naming`, `export_options` (the `Format` / `Stems` types, `extension`, `format_name`,
+`stem_file_name`), and the already-ported `export_bundle` (the bundle plan, README and its `QuickRender` boundary),
+`project_safety` (autosave, backups, versions, recovery), `project_contents`, `export_silence`.
+From `lynx-engine-i`: `video_player` (the Video Player state's read / write).
+From `lynx-engine` (not a dependency here): `render_ahead` (the render queue).
+From `lynx-engine-h`: `project_key` (the key text a naming context takes as data).
+From `lynx-platform`: `paths::documents_folder` (the default projects folder), `start_page` (the recent-projects list),
+plus `file_types`, `picker_look`, `export_catalog`, `export_processor`, `plugin_catalog`, `plugin_host`,
+`window_places`, `i18n`. No crate under `lynx-ui-b..n` ports any of these files. Other C++ files of these areas
+ported elsewhere: `engine/ProjectFile.*` in `lynx-app`, `engine/ProjectPackage.*` in `lynx-engine-d`,
+`core/FileMarkers.h` in `lynx-ui-i`, `engine/RemoteFileSecurity.h` in `lynx-engine-d`.
+
+## Tests from tests/*Tests.inc
+- `tests/LoadTraceTests112.inc`: the three `loadtrace` tests (progress through stages, phase accumulation and report,
+  path roots and the one-probe-per-root). The fourth test also imports an FLP, which belongs to another crate.
+- `tests/Q1b190rxTests.inc`: the file-dialog test's pure decisions (the platform gate, forced values, program choice,
+  PATH search, upper-case filters, save flags, quick-fail watch). Its source-text checks are for the C++ tree.
+- `tests/DialogsTests84.inc`: `legalProjectName`, `newProjectPath`, `freeProjectName`, `projectFolderSavePath`.
+- `tests/Issue159Tests.inc`: the streaming missing-file search, the re-placement from its hits and the cancel.
+- `tests/Q1c190rzTests.inc`: `listsFailure` lists a plugin once.
+- `tests/Q1a190rwTests.inc`: the missing-file half (the walk finds the Video Player's video and the video clip, and
+  relinks all three without touching the player's other state).
+
+## Remaining
+Still with the host: the JUCE windows and their widgets, the painting, the plugin scan / module start / rack build
+threads of the load panel, the file chooser child process and the built-in chooser, the export job / encoder / stems
+threads, the export presets and settings files, the sample loading and plugin pictures of the picker, and the save
+window's information panel and actual project writing. `ExportDialog`'s project key text comes from
+`lynx-engine-h`'s `project_key` (passed in as data); `ProjectPickerView`'s pattern colour comes from
+`PlaylistComponent::patternColour` (another crate). `ExportBundle` is not ported here because `lynx-core-f` already
+has it in full.

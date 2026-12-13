@@ -94,15 +94,21 @@ impl Default for TrackRange {
 }
 
 // A chord of the Chord lane.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SongChord {
     pub start: i64,
     pub length: i64,
     pub root: i32,
     pub quality: i32,
     pub extensions: Vec<i32>,
-    pub bass: i32,
+    pub bass: i32, // pitch class, -1 = the root
     pub uid: u64,
+}
+
+impl Default for SongChord {
+    fn default() -> Self {
+        Self { start: 0, length: 0, root: 0, quality: 0, extensions: Vec::new(), bass: -1, uid: 0 }
+    }
 }
 
 impl SongChord {
@@ -434,6 +440,12 @@ impl ProjectInfo {
             && self.created == 0.0
             && self.work_seconds == 0.0
     }
+    pub fn reset_work_time(&mut self, now_seconds: f64) {
+        reset_work_time(self, now_seconds);
+    }
+    pub fn clear_project_clock(&mut self) {
+        clear_project_clock(self);
+    }
 }
 
 // FL's Project info › "Reset working time".
@@ -538,6 +550,12 @@ pub struct MasterLookSettings {
 impl Default for MasterLookSettings {
     fn default() -> Self {
         Self { id: 0, intensity: 0.5, tone: [0.0; 3], input_db: 0.0 }
+    }
+}
+
+impl MasterLookSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -701,5 +719,21 @@ mod tests {
         assert_eq!(t.rows_per_beat, 4);
         assert!(t.show_delay && t.show_fx);
         assert!(!TrackerSettings { rows_per_beat: 8, ..Default::default() }.is_default());
+    }
+
+    #[test]
+    fn settings_and_info_helpers() {
+        let mut look = MasterLookSettings::default();
+        assert!(look.is_default());
+        look.intensity = 0.9;
+        assert!(!look.is_default());
+
+        let mut i = ProjectInfo { title: "song".into(), ..Default::default() };
+        assert!(!i.empty());
+        i.reset_work_time(123.0);
+        assert_eq!((i.created, i.work_seconds), (123.0, 0.0));
+        i.work_seconds = 5.0;
+        i.clear_project_clock();
+        assert!(i.created == 0.0 && i.work_seconds == 0.0);
     }
 }

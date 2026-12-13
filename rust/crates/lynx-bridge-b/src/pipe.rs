@@ -1,0 +1,835 @@
+//! The child-process pipe and its message thread (`juce::InterprocessConnection` /
+//! `juce::ChildProcessCoordinator` in the C++).
+//!
+//! JUCE frames every message with an 8-byte header: the magic number `0xf2b49e2c` and the payload size,
+//! both 32-bit little-endian (`InterprocessConnection::sendMessage` / `readNextMessage`). A Rust
+//! bridge that talks to a C++ LYNX writes exactly that; [`PipeChannel`] does, over a real OS transport:
+//! a `pipe(2)` pair on Unix (non-blocking, waited on with `poll`) and a named pipe on Windows
+//! (`CreateNamedPipe` / `CreateFile`, as JUCE's Windows `NamedPipe`). The framing is portable and the
+//! same tests run on every platform; only the transport differs.
+//!
+//! Every `unsafe` call is an OS call on an owned descriptor / handle, documented at the site. The Rust
+//! runtime ignores `SIGPIPE` on Unix, so a write to a pipe whose reader is gone returns `EPIPE`
+//! (`send_message` false) instead of ending the process; a host that restores the default disposition
+//! must ignore it itself.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use crate::worker::WorkerChannel;
+
+/// `InterprocessConnection`'s default message header magic.
+pub const MESSAGE_MAGIC: u32 = 0xf2b4_9e2c;
+/// The magic and the size, little-endian.
+pub const HEADER_BYTES: usize = 8;
+/// The largest payload accepted (a hostile or corrupt length is refused).
+pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// Frames one message the JUCE way: [`MESSAGE_MAGIC`], the payload size, the payload (both
+/// little-endian); `None` when the payload is over [`MAX_MESSAGE`].
+pub fn encode_frame(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > MAX_MESSAGE {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(HEADER_BYTES + data.len());
+    frame.extend_from_slice(&MESSAGE_MAGIC.to_le_bytes());
+    frame.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    frame.extend_from_slice(data);
+    Some(frame)
+}
+
+/// A corrupt frame header: JUCE's `readNextMessage` gives up on the connection the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    BadMagic(u32),
+    Oversized(u32),
+}
+
+/// The portable half of the pipe: bytes in, whole messages out. [`PipeChannel`] feeds it from the OS
+/// transport; the tests feed it directly, so the framing is exercised on every platform (the macOS
+/// and Windows transports included) without needing that platform's pipe.
+#[derive(Default)]
+pub struct FrameDecoder {
+    buffer: Vec<u8>,
+}
+
+impl FrameDecoder {
+    pub fn push(&mut self, data: &[u8]) {
+        self.buffer.extend_from_slice(data);
+    }
+
+    /// The next whole message; `Ok(None)` while a header or payload is still incomplete. Empty
+    /// messages are skipped, as JUCE only delivers non-empty ones.
+    pub fn next_message(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        loop {
+            if self.buffer.len() < HEADER_BYTES {
+                return Ok(None);
+            }
+            let magic = u32::from_le_bytes(self.buffer[0..4].try_into().unwrap());
+            let size = u32::from_le_bytes(self.buffer[4..8].try_into().unwrap());
+            if magic != MESSAGE_MAGIC {
+                return Err(FrameError::BadMagic(magic));
+            }
+            if size as usize > MAX_MESSAGE {
+                return Err(FrameError::Oversized(size));
+            }
+            let total = HEADER_BYTES + size as usize;
+            if self.buffer.len() < total {
+                return Ok(None);
+            }
+            let message: Vec<u8> = self.buffer.drain(..total).skip(HEADER_BYTES).collect();
+            if !message.is_empty() {
+                return Ok(Some(message));
+            }
+        }
+    }
+
+    /// Bytes buffered towards the next message.
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+/// One end of a message pipe.
+pub struct PipeChannel {
+    imp: imp::Transport,
+    decoder: FrameDecoder,
+}
+
+/// What one transport read returned.
+enum Read {
+    Data(usize),
+    Nothing,
+    End,
+}
+
+/// What one transport write returned.
+enum Write {
+    Written(usize),
+    Nothing,
+    End,
+}
+
+impl PipeChannel {
+    /// The two ends of a pipe pair.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (a, b) = imp::Transport::pair()?;
+        Ok((Self { imp: a, decoder: FrameDecoder::default() }, Self { imp: b, decoder: FrameDecoder::default() }))
+    }
+
+    /// The parent end of a named pipe: creates the pipe under `name` (`--<id>:<pipe>`'s pipe, JUCE's
+    /// `ChildProcessCoordinator` side). Unix: the two FIFOs in the temp folder; Windows:
+    /// `\\.\pipe\<name>`. Call it before launching the child; a leftover of a crashed parent is
+    /// replaced. The name must be a plain token (no path separators).
+    pub fn create_named(name: &str) -> io::Result<Self> {
+        check_pipe_name(name)?;
+        Ok(Self { imp: imp::Transport::create_named(name)?, decoder: FrameDecoder::default() })
+    }
+
+    /// The child end of the named pipe the parent created ([`PipeChannel::create_named`]): waits
+    /// briefly for the parent's pipe to appear, as JUCE's worker does.
+    pub fn open_named(name: &str) -> io::Result<Self> {
+        check_pipe_name(name)?;
+        Ok(Self { imp: imp::Transport::open_named(name)?, decoder: FrameDecoder::default() })
+    }
+
+    /// `InterprocessConnection::sendMessage`: the magic, the size, the payload; false when the pipe is
+    /// gone.
+    pub fn send_message(&mut self, data: &[u8]) -> bool {
+        match encode_frame(data) {
+            Some(frame) => self.write_all(&frame),
+            None => false,
+        }
+    }
+
+    /// The next message, waiting up to `timeout_ms` (-1: forever); `None` on a timeout, the end of the
+    /// pipe, or a corrupt header.
+    pub fn receive_timeout(&mut self, timeout_ms: i32) -> Option<Vec<u8>> {
+        let deadline = (timeout_ms >= 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
+        loop {
+            match self.decoder.next_message() {
+                Ok(Some(message)) => return Some(message),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            if !self.fill_more(deadline) {
+                return None;
+            }
+        }
+    }
+
+    /// The next message, blocking.
+    pub fn receive(&mut self) -> Option<Vec<u8>> {
+        self.receive_timeout(-1)
+    }
+
+    /// Closes the transport.
+    pub fn close(&mut self) {
+        self.imp.close();
+    }
+
+    /// Reads one chunk more into the decoder; false on a timeout or the end of the pipe.
+    fn fill_more(&mut self, deadline: Option<Instant>) -> bool {
+        if !self.imp.wait_readable(deadline) {
+            return false;
+        }
+        let mut chunk = [0u8; 8192];
+        match self.imp.read(&mut chunk) {
+            Read::Data(n) => {
+                self.decoder.push(&chunk[..n]);
+                true
+            }
+            Read::Nothing => true,
+            Read::End => false,
+        }
+    }
+
+
+    fn write_all(&mut self, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            if !self.imp.wait_writable(None) {
+                return false;
+            }
+            match self.imp.write(data) {
+                Write::Written(n) => data = &data[n..],
+                Write::Nothing => continue,
+                Write::End => return false, // the reader is gone
+            }
+        }
+        true
+    }
+}
+
+/// A pipe name is a plain token: the Unix FIFOs live under it in the temp folder, the Windows pipe
+/// under `\\.\pipe\`, so no separators (or a NUL) may slip a path in.
+fn check_pipe_name(name: &str) -> io::Result<()> {
+    if !name.is_empty() && !name.bytes().any(|b| matches!(b, b'/' | b'\\' | 0)) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "a pipe name is a plain token"))
+    }
+}
+
+impl WorkerChannel for PipeChannel {
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        self.receive()
+    }
+
+    fn send(&mut self, data: Vec<u8>) -> bool {
+        self.send_message(&data)
+    }
+}
+
+impl Drop for PipeChannel {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Unix: a pipe(2) pair, poll for the timeout.
+
+#[cfg(unix)]
+mod imp {
+    use super::{Read, Write};
+    use std::io;
+    use std::os::fd::RawFd;
+    use std::time::Instant;
+
+    pub struct Transport {
+        read: RawFd,
+        write: RawFd,
+        /// The FIFOs a `create_named` made: removed when this end closes (the parent's job, as with
+        /// the shared-memory names).
+        cleanup: Vec<std::path::PathBuf>,
+    }
+
+    impl Transport {
+        pub fn pair() -> io::Result<(Self, Self)> {
+            let (a_read, b_write) = make_pipe()?;
+            let (b_read, a_write) = match make_pipe() {
+                Ok(ends) => ends,
+                Err(error) => {
+                    // SAFETY: both descriptors are ours and open
+                    unsafe {
+                        libc::close(a_read);
+                        libc::close(b_write);
+                    }
+                    return Err(error);
+                }
+            };
+            let bare = |read, write| Self { read, write, cleanup: Vec::new() };
+            Ok((bare(a_read, a_write), bare(b_read, b_write)))
+        }
+
+        /// The two FIFOs of a named pipe: one per direction, in the temp folder (JUCE leaves the
+        /// naming to the OS on Windows; on Unix a pipe is a FIFO, and one FIFO cannot carry both
+        /// directions reliably).
+        fn fifo_paths(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+            let dir = std::env::temp_dir();
+            (dir.join(format!("{name}-to-worker")), dir.join(format!("{name}-from-worker")))
+        }
+
+        fn open_fifo(path: &std::path::Path) -> io::Result<RawFd> {
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: our path; O_RDWR so opening never waits for the other side (as the macOS
+            // doorbell FIFOs), O_NONBLOCK for poll, O_CLOEXEC so a child cannot inherit it
+            let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
+        }
+
+        pub fn create_named(name: &str) -> io::Result<Self> {
+            let (to_worker, from_worker) = Self::fifo_paths(name);
+            for fifo in [&to_worker, &from_worker] {
+                let _ = std::fs::remove_file(fifo); // a crashed parent's leftover
+                let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                // SAFETY: mkfifo of our path
+                if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let built = (|| {
+                // the parent reads the child's replies and writes its requests
+                Ok(Self { read: Self::open_fifo(&from_worker)?, write: Self::open_fifo(&to_worker)?, cleanup: vec![to_worker.clone(), from_worker.clone()] })
+            })();
+            match built {
+                Ok(transport) => Ok(transport),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&to_worker);
+                    let _ = std::fs::remove_file(&from_worker);
+                    Err(error)
+                }
+            }
+        }
+
+        pub fn open_named(name: &str) -> io::Result<Self> {
+            let (to_worker, from_worker) = Self::fifo_paths(name);
+            // the parent creates the FIFOs as it launches this process; wait briefly for them
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match (Self::open_fifo(&to_worker), Self::open_fifo(&from_worker)) {
+                    (Ok(read), Ok(write)) => return Ok(Self { read, write, cleanup: Vec::new() }),
+                    (read, write) => {
+                        // SAFETY: whichever descriptor opened is ours
+                        unsafe {
+                            if read.is_ok() {
+                                libc::close(read.unwrap());
+                            }
+                            if write.is_ok() {
+                                libc::close(write.unwrap());
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::last_os_error());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            }
+        }
+
+        pub fn wait_readable(&self, deadline: Option<Instant>) -> bool {
+            wait(self.read, libc::POLLIN, deadline)
+        }
+
+        pub fn wait_writable(&self, deadline: Option<Instant>) -> bool {
+            wait(self.write, libc::POLLOUT, deadline)
+        }
+
+        pub fn read(&mut self, out: &mut [u8]) -> Read {
+            // SAFETY: a read into our buffer from our descriptor
+            let n = unsafe { libc::read(self.read, out.as_mut_ptr() as *mut libc::c_void, out.len()) };
+            if n > 0 {
+                return Read::Data(n as usize);
+            }
+            if n == 0 {
+                return Read::End;
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) | Some(libc::EAGAIN) => Read::Nothing,
+                _ => Read::End,
+            }
+        }
+
+        pub fn write(&mut self, data: &[u8]) -> Write {
+            // SAFETY: a write of our bytes to our descriptor
+            let n = unsafe { libc::write(self.write, data.as_ptr() as *const libc::c_void, data.len()) };
+            if n > 0 {
+                return Write::Written(n as usize);
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) | Some(libc::EAGAIN) => Write::Nothing,
+                _ => Write::End, // EPIPE: the reader is gone
+            }
+        }
+
+        pub fn close(&mut self) {
+            for fd in [&mut self.read, &mut self.write] {
+                if *fd >= 0 {
+                    // SAFETY: the descriptor is ours and open
+                    unsafe { libc::close(*fd) };
+                    *fd = -1;
+                }
+            }
+            for fifo in std::mem::take(&mut self.cleanup) {
+                let _ = std::fs::remove_file(fifo);
+            }
+        }
+    }
+
+    fn make_pipe() -> io::Result<(RawFd, RawFd)> {
+        let mut fds = [0; 2];
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            // SAFETY: pipe2 fills two descriptors of ours
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        {
+            // SAFETY: pipe fills two descriptors of ours
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in fds {
+                // SAFETY: our descriptors; the flags are the ones pipe2 would set
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok((fds[0], fds[1]))
+    }
+
+    /// Waits for `events` on `fd` until `deadline` (`None`: forever); false on a timeout or an error.
+    fn wait(fd: RawFd, events: i16, deadline: Option<Instant>) -> bool {
+        loop {
+            let timeout = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    left.as_millis().min(i32::MAX as u128) as i32
+                }
+                None => -1,
+            };
+            let mut pollfd = libc::pollfd { fd, events, revents: 0 };
+            // SAFETY: one pollfd of ours
+            let n = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+            if n > 0 {
+                return true;
+            }
+            if n == 0 {
+                return false;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return false;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Windows: a named pipe, as JUCE's Windows NamedPipe (CreateNamedPipe / CreateFile).
+
+#[cfg(windows)]
+mod imp {
+    use super::{Read, Write};
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    pub type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const PIPE_BUFFER: u32 = 64 * 1024;
+
+    // kernel32, as juce_win32_NamedPipe.cpp calls them
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_buffer: u32,
+            in_buffer: u32,
+            timeout: u32,
+            security: *mut c_void,
+        ) -> Handle;
+        fn ConnectNamedPipe(pipe: Handle, overlapped: *mut c_void) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn ReadFile(file: Handle, buffer: *mut c_void, bytes: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+        fn WriteFile(file: Handle, buffer: *const c_void, bytes: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+        fn PeekNamedPipe(
+            pipe: Handle,
+            buffer: *mut c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+        fn WaitNamedPipeW(name: *const u16, milliseconds: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn Sleep(ms: u32);
+    }
+
+    pub struct Transport {
+        handle: Handle,
+        /// `create_named` only creates the pipe; the blocking `ConnectNamedPipe` runs here and is
+        /// joined on first use, so the parent can launch the child before anyone connects (shortcut:
+        /// a thread per connection, upgrade to an overlapped event wait if connections multiply).
+        connect: Option<std::thread::JoinHandle<()>>,
+    }
+
+    fn wide_pipe_name(name: &str) -> Vec<u16> {
+        // `name` was checked to be a plain token by PipeChannel::create_named / open_named
+        format!(r"\\.\pipe\{name}").encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    impl Transport {
+        fn server(name: &str) -> io::Result<Self> {
+            let wide = wide_pipe_name(name);
+            // SAFETY: a pipe of our name, our buffers
+            let server = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    PIPE_BUFFER,
+                    PIPE_BUFFER,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            if server == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // the handle as a plain integer for the thread (exactly one thread at a time owns it,
+            // and it is joined before any other use)
+            let raw = server as usize;
+            let connect = std::thread::spawn(move || {
+                // SAFETY: our handle; ERROR_PIPE_CONNECTED (already connected) is also success
+                unsafe { ConnectNamedPipe(raw as Handle, ptr::null_mut()) };
+            });
+            Ok(Self { handle: server, connect: Some(connect) })
+        }
+
+        fn client(name: &str) -> io::Result<Self> {
+            let wide = wide_pipe_name(name);
+            // the pipe appears as the parent launches us: wait for it, as JUCE's worker does
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                // SAFETY: opening our pipe by name
+                let client = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        ptr::null_mut(),
+                    )
+                };
+                if client != INVALID_HANDLE_VALUE {
+                    return Ok(Self { handle: client, connect: None });
+                }
+                let error = io::Error::last_os_error();
+                let retryable = matches!(error.raw_os_error(), Some(2) | Some(231)); // FILE_NOT_FOUND, PIPE_BUSY
+                if !retryable || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                // SAFETY: our pipe name
+                unsafe { WaitNamedPipeW(wide.as_ptr(), 100) };
+            }
+        }
+
+        fn ensure_connected(&mut self) {
+            if let Some(connect) = self.connect.take() {
+                let _ = connect.join();
+            }
+        }
+
+        pub fn pair() -> io::Result<(Self, Self)> {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let name = format!("lynx-bridge-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let mut server = Self::server(&name)?;
+            let client = match Self::client(&name) {
+                Ok(client) => client,
+                Err(error) => {
+                    server.close();
+                    return Err(error);
+                }
+            };
+            server.ensure_connected();
+            Ok((server, client))
+        }
+
+        pub fn create_named(name: &str) -> io::Result<Self> {
+            Self::server(name)
+        }
+
+        pub fn open_named(name: &str) -> io::Result<Self> {
+            Self::client(name)
+        }
+
+        pub fn wait_readable(&mut self, deadline: Option<Instant>) -> bool {
+            self.ensure_connected();
+            loop {
+                let mut available = 0u32;
+                // SAFETY: a peek on our handle
+                let ok = unsafe { PeekNamedPipe(self.handle, ptr::null_mut(), 0, ptr::null_mut(), &mut available, ptr::null_mut()) };
+                if ok == 0 {
+                    // broken or closed: let read() report the end
+                    return true;
+                }
+                if available > 0 {
+                    return true;
+                }
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                }
+                // shortcut: a 1 ms poll of the pipe, upgrade to an overlapped event wait if it costs CPU
+                // SAFETY: Sleep takes no handle
+                unsafe { Sleep(1) };
+            }
+        }
+
+        pub fn wait_writable(&mut self, _deadline: Option<Instant>) -> bool {
+            self.ensure_connected();
+            true // a blocking named pipe: WriteFile waits for room
+        }
+
+        pub fn read(&mut self, out: &mut [u8]) -> Read {
+            self.ensure_connected();
+            let mut available = 0u32;
+            // SAFETY: a peek on our handle
+            if unsafe { PeekNamedPipe(self.handle, ptr::null_mut(), 0, ptr::null_mut(), &mut available, ptr::null_mut()) } == 0 {
+                return Read::End;
+            }
+            if available == 0 {
+                return Read::Nothing;
+            }
+            let want = out.len().min(available as usize) as u32;
+            let mut got = 0u32;
+            // SAFETY: reading at most what is there into our buffer
+            if unsafe { ReadFile(self.handle, out.as_mut_ptr() as *mut c_void, want, &mut got, ptr::null_mut()) } == 0 {
+                return Read::End;
+            }
+            if got == 0 { Read::End } else { Read::Data(got as usize) }
+        }
+
+        pub fn write(&mut self, data: &[u8]) -> Write {
+            self.ensure_connected();
+            let mut written = 0u32;
+            let bytes = data.len().min(u32::MAX as usize) as u32;
+            // SAFETY: writing our bytes to our handle
+            if unsafe { WriteFile(self.handle, data.as_ptr() as *const c_void, bytes, &mut written, ptr::null_mut()) } == 0 {
+                return Write::End;
+            }
+            if written == 0 { Write::Nothing } else { Write::Written(written as usize) }
+        }
+
+        pub fn close(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                if self.connect.is_some() {
+                    // nobody connected and the connect thread still waits on this handle: closing
+                    // it under the thread is not safe, so leak both (this end is being dropped
+                    // because the process is going away anyway; the OS reclaims them)
+                    self.handle = ptr::null_mut();
+                    return;
+                }
+                // SAFETY: our handle
+                unsafe { CloseHandle(self.handle) };
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deadline(timeout_ms: i32) -> Option<Instant> {
+        (timeout_ms >= 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64))
+    }
+
+    impl PipeChannel {
+        /// Writes bytes without the JUCE frame (to test the framing's reader).
+        fn raw_write(&mut self, data: &[u8]) -> bool {
+            self.write_all(data)
+        }
+
+        /// Reads bytes without the JUCE frame (to test the framing's writer).
+        fn raw_read(&mut self, out: &mut [u8], timeout_ms: i32) -> usize {
+            let deadline = deadline(timeout_ms);
+            let mut got = 0;
+            while got < out.len() {
+                if !self.imp.wait_readable(deadline) {
+                    break;
+                }
+                match self.imp.read(&mut out[got..]) {
+                    Read::Data(n) => got += n,
+                    Read::Nothing => continue,
+                    Read::End => break,
+                }
+            }
+            got
+        }
+    }
+
+    #[test]
+    fn a_message_crosses_the_pipe() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.send_message(b"hello"));
+        assert_eq!(b.receive_timeout(1000), Some(b"hello".to_vec()));
+        assert_eq!(b.receive_timeout(5), None);
+    }
+
+    #[test]
+    fn messages_are_framed_apart() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.send_message(b"one"));
+        assert!(a.send_message(b"two"));
+        assert_eq!(b.receive_timeout(1000), Some(b"one".to_vec()));
+        assert_eq!(b.receive_timeout(1000), Some(b"two".to_vec()));
+    }
+
+    #[test]
+    fn the_header_is_juce_s() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.send_message(b"ab"));
+        let mut header = [0u8; 8];
+        assert_eq!(b.raw_read(&mut header, 1000), 8);
+        assert_eq!(u32::from_le_bytes(header[0..4].try_into().unwrap()), MESSAGE_MAGIC);
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 2);
+        let mut payload = [0u8; 2];
+        assert_eq!(b.raw_read(&mut payload, 1000), 2);
+        assert_eq!(&payload, b"ab");
+    }
+
+    #[test]
+    fn a_partial_message_waits_for_the_rest() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.raw_write(&MESSAGE_MAGIC.to_le_bytes()));
+        assert!(a.raw_write(&4u32.to_le_bytes()));
+        assert!(a.raw_write(b"ab"));
+        assert_eq!(b.receive_timeout(10), None); // two bytes still missing
+        assert!(a.raw_write(b"cd"));
+        assert_eq!(b.receive_timeout(1000), Some(b"abcd".to_vec()));
+    }
+
+    #[test]
+    fn a_closed_peer_is_the_end() {
+        let (a, mut b) = PipeChannel::pair().unwrap();
+        drop(a);
+        assert_eq!(b.receive_timeout(1000), None);
+    }
+
+    #[test]
+    fn a_bad_header_is_refused() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.raw_write(&0x1234_5678u32.to_le_bytes()));
+        assert!(a.raw_write(&1u32.to_le_bytes()));
+        assert!(a.raw_write(b"x"));
+        assert_eq!(b.receive_timeout(1000), None);
+    }
+
+    #[test]
+    fn an_oversized_length_is_refused() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.raw_write(&MESSAGE_MAGIC.to_le_bytes()));
+        assert!(a.raw_write(&((MAX_MESSAGE + 1) as u32).to_le_bytes()));
+        assert_eq!(b.receive_timeout(1000), None);
+    }
+
+    #[test]
+    fn a_send_to_a_closed_peer_fails() {
+        let (mut a, b) = PipeChannel::pair().unwrap();
+        drop(b);
+        // the Rust runtime ignores SIGPIPE, so this is EPIPE, not a signal
+        assert!(!a.send_message(b"gone"));
+    }
+
+    /// The framing alone, no OS pipe: these run on every platform, macOS and Windows included,
+    /// where the transport underneath differs but the JUCE frame does not.
+    #[test]
+    fn the_frame_decoder_is_portable() {
+        let mut decoder = FrameDecoder::default();
+        let frame = encode_frame(b"hello").unwrap();
+        for (at, byte) in frame.iter().enumerate() {
+            decoder.push(std::slice::from_ref(byte));
+            let expected = (at + 1 == frame.len()).then_some(b"hello".to_vec());
+            assert_eq!(decoder.next_message(), Ok(expected), "after {} bytes", at + 1);
+        }
+        // two frames in one chunk come apart; an empty frame between them is skipped (JUCE)
+        decoder.push(&encode_frame(b"one").unwrap());
+        decoder.push(&encode_frame(b"").unwrap());
+        decoder.push(&encode_frame(b"two").unwrap());
+        assert_eq!(decoder.next_message(), Ok(Some(b"one".to_vec())));
+        assert_eq!(decoder.next_message(), Ok(Some(b"two".to_vec())));
+        assert_eq!(decoder.next_message(), Ok(None));
+        assert_eq!(decoder.buffered(), 0);
+        // a bad magic and an oversized length are refused at the header, before any payload
+        let mut bad = FrameDecoder::default();
+        bad.push(&0x1234_5678u32.to_le_bytes());
+        bad.push(&1u32.to_le_bytes());
+        assert_eq!(bad.next_message(), Err(FrameError::BadMagic(0x1234_5678)));
+        let mut big = FrameDecoder::default();
+        big.push(&MESSAGE_MAGIC.to_le_bytes());
+        big.push(&((MAX_MESSAGE + 1) as u32).to_le_bytes());
+        assert_eq!(big.next_message(), Err(FrameError::Oversized((MAX_MESSAGE + 1) as u32)));
+        assert_eq!(encode_frame(&vec![0u8; MAX_MESSAGE + 1]), None);
+    }
+
+    fn unique_pipe_name() -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        format!("lynx-bridge-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The named ends a real parent/child pair uses (the name comes from `--<id>:<pipe>`): the same
+    /// calls on Unix FIFOs, macOS FIFOs and Windows named pipes.
+    #[test]
+    fn named_ends_exchange_messages() {
+        let name = unique_pipe_name();
+        let mut parent = PipeChannel::create_named(&name).unwrap();
+        let mut child = PipeChannel::open_named(&name).unwrap();
+        assert!(parent.send_message(b"down"));
+        assert_eq!(child.receive_timeout(1000), Some(b"down".to_vec()));
+        assert!(child.send_message(b"up"));
+        assert_eq!(parent.receive_timeout(1000), Some(b"up".to_vec()));
+        drop(child);
+        assert_eq!(parent.receive_timeout(1000), None); // the child end is gone
+    }
+
+    #[test]
+    fn a_pipe_name_is_a_plain_token() {
+        for bad in ["", "a/b", "a\\b", "../pipe"] {
+            assert!(matches!(PipeChannel::create_named(bad), Err(e) if e.kind() == io::ErrorKind::InvalidInput), "{bad:?}");
+            assert!(matches!(PipeChannel::open_named(bad), Err(e) if e.kind() == io::ErrorKind::InvalidInput), "{bad:?}");
+        }
+    }
+}

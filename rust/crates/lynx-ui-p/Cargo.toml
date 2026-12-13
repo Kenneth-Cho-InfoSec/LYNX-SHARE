@@ -1,0 +1,10 @@
+[package]
+name = "lynx-ui-p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-core-j = { workspace = true }
+lynx-engine-i = { workspace = true }

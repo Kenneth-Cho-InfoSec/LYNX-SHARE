@@ -1,0 +1,9 @@
+[package]
+name = "lynx-tools-d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-dsp-b = { workspace = true }
+lynx-xmp = { workspace = true }

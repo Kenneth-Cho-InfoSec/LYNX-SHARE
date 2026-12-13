@@ -1,0 +1,13 @@
+[package]
+name = "lynx-engine-e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-codecs = { workspace = true }
+lynx-codecs-b = { workspace = true }
+lynx-codecs-c = { workspace = true }
+lynx-formats-d = { workspace = true }

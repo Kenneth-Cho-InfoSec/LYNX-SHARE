@@ -1,0 +1,168 @@
+//! Port of `src/core/OggVorbis.{h,cpp}`: Ogg Vorbis decoding the way FL
+//! Studio's loader does it, using the pure-Rust Vorbis decoder in
+//! `lynx-codecs-b` (which ports the same page/packet loop semantics).
+
+/// Decoded audio: one vector per channel, all the same length.
+#[derive(Clone, Debug, Default)]
+pub struct Decoded {
+    pub sample_rate: i32,
+    pub channels: i32,
+    pub data: Vec<Vec<f32>>,
+}
+
+/// True when `bytes` is a RIFF/WAVE file whose format tag is one of FL's Ogg
+/// Vorbis tags (0x674F, 0x6750, 0x6751).
+pub fn is_ogg_wav(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let chunk = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
+
+        if &bytes[pos..pos + 4] == b"fmt " {
+            if pos + 10 > bytes.len() {
+                return false;
+            }
+            let tag = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+            return tag == 0x674F || tag == 0x6750 || tag == 0x6751;
+        }
+
+        // bounded, wrapping like the C++ size_t arithmetic but never looping
+        let Some(next) = pos.checked_add(8 + chunk as usize + (chunk & 1) as usize) else {
+            return false;
+        };
+        if next <= pos {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// True when `bytes` starts with an Ogg page ("OggS").
+pub fn is_ogg_stream(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == b"OggS"
+}
+
+/// Decodes an Ogg-in-WAV file or a plain Ogg Vorbis file (the whole file's
+/// bytes) as FL does. Only mono and stereo streams are accepted. `None` when
+/// no Vorbis stream could be decoded.
+pub fn decode(bytes: &[u8]) -> Option<Decoded> {
+    let d = lynx_codecs_b::decode(bytes)?;
+    Some(Decoded {
+        sample_rate: d.sample_rate as i32,
+        channels: d.channels as i32,
+        data: d.data,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OGG: &[u8] = include_bytes!("../tests/fixtures/tone.ogg");
+    const REF: &[u8] = include_bytes!("../tests/fixtures/tone_stb.f32");
+
+    fn reference() -> Vec<f32> {
+        REF.chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn detects_streams() {
+        assert!(is_ogg_stream(OGG));
+        assert!(!is_ogg_stream(b"RIFF"));
+        assert!(!is_ogg_stream(b""));
+    }
+
+    #[test]
+    fn decodes_metadata_and_length() {
+        let d = decode(OGG).expect("decodes");
+        assert_eq!(d.channels, 2);
+        assert_eq!(d.sample_rate, 22050);
+        assert_eq!(d.data.len(), 2);
+        assert_eq!(d.data[0].len(), d.data[1].len());
+        assert_eq!(d.data[0].len(), 11025); // 0.5 s at 22050 Hz
+    }
+
+    #[test]
+    fn pcm_matches_c_decoder_within_tolerance() {
+        let d = decode(OGG).expect("decodes");
+        let reference = reference();
+        assert_eq!(reference.len(), d.data[0].len() * 2);
+        let mut max_diff = 0.0f32;
+        for i in 0..d.data[0].len() {
+            for c in 0..2 {
+                max_diff = max_diff.max((d.data[c][i] - reference[i * 2 + c]).abs());
+            }
+        }
+        // Documented tolerance: absolute sample error below 1e-3 (≈ -60 dBFS).
+        // The Rust decoder uses the reference MDCT, stb_vorbis a hand-unrolled one.
+        assert!(max_diff < 1e-3, "max sample difference {max_diff}");
+    }
+
+    fn ogg_in_wav(tag: u16) -> Vec<u8> {
+        let mut data_chunk = Vec::new();
+        data_chunk.extend_from_slice(b"data");
+        data_chunk.extend_from_slice(&(OGG.len() as u32).to_le_bytes());
+        data_chunk.extend_from_slice(OGG);
+
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(b"fmt ");
+        fmt.extend_from_slice(&16u32.to_le_bytes());
+        fmt.extend_from_slice(&tag.to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&22050u32.to_le_bytes());
+        fmt.extend_from_slice(&88200u32.to_le_bytes());
+        fmt.extend_from_slice(&4u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&((4 + fmt.len() + data_chunk.len()) as u32).to_le_bytes());
+        riff.extend_from_slice(b"WAVE");
+        riff.extend_from_slice(&fmt);
+        riff.extend_from_slice(&data_chunk);
+        riff
+    }
+
+    #[test]
+    fn ogg_in_wav_extraction() {
+        let wav = ogg_in_wav(0x674F);
+        assert!(is_ogg_wav(&wav));
+        let a = decode(&wav).expect("decodes Ogg-in-WAV");
+        let b = decode(OGG).expect("decodes plain Ogg");
+        assert_eq!(a.channels, b.channels);
+        assert_eq!(a.sample_rate, b.sample_rate);
+        assert_eq!(a.data, b.data);
+
+        // other FL Ogg tags
+        assert!(is_ogg_wav(&ogg_in_wav(0x6750)));
+        assert!(is_ogg_wav(&ogg_in_wav(0x6751)));
+        // a PCM tag is not an Ogg WAV (decode still finds the Ogg pages)
+        assert!(!is_ogg_wav(&ogg_in_wav(1)));
+    }
+
+    #[test]
+    fn malformed_input_never_panics() {
+        for cut in (0..OGG.len()).step_by(37) {
+            let _ = decode(&OGG[..cut]);
+            let _ = is_ogg_wav(&OGG[..cut]);
+        }
+        for pos in (0..OGG.len()).step_by(101) {
+            let mut bad = OGG.to_vec();
+            bad[pos] ^= 0xff;
+            let _ = decode(&bad);
+            let _ = is_ogg_wav(&bad);
+        }
+        assert!(decode(&[]).is_none());
+        assert!(!is_ogg_wav(&[]));
+        // a RIFF with a huge chunk size must not loop forever
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        wav.extend_from_slice(b"junk");
+        wav.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!is_ogg_wav(&wav));
+    }
+}

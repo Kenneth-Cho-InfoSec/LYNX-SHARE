@@ -1,0 +1,17 @@
+[package]
+name = "lynx-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lynx"
+path = "src/main.rs"
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-formats = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-dsp = { workspace = true }
+lynx-platform = { workspace = true }
+lynx-engine-j = { workspace = true }

@@ -1,7 +1,9 @@
 //! The Chord lane: chords over the song as blocks, and the time edits that keep them in step.
 //! Port of `core/ChordLane.h` (the model and time commands).
 
+use super::channel::ChannelDef;
 use super::project::SongChord;
+use super::song::Song;
 
 pub fn wrap12(n: i32) -> i32 {
     n.rem_euclid(12)
@@ -145,6 +147,81 @@ pub fn paste_piece(list: &mut Vec<SongChord>, at: i64, part: &[SongChord]) {
     }
 }
 
+pub const FOLLOW_OFF: u8 = 0;
+pub const FOLLOW_CHORD_TONES: u8 = 1;
+pub const FOLLOW_BASS: u8 = 2;
+
+// The triad of a quality, above the root (core/ScaleKeys.h's qualityIntervals).
+pub fn quality_mask(quality: i32) -> i32 {
+    match quality {
+        1 => (1 << 0) | (1 << 3) | (1 << 7),
+        2 => (1 << 0) | (1 << 4) | (1 << 8),
+        3 => (1 << 0) | (1 << 3) | (1 << 6),
+        4 => (1 << 0) | (1 << 2) | (1 << 7),
+        5 => (1 << 0) | (1 << 5) | (1 << 7),
+        6 => (1 << 0) | (1 << 7),
+        _ => (1 << 0) | (1 << 4) | (1 << 7),
+    }
+}
+
+// The chord's pitch classes as a 12-bit mask (bit 0 = C); the bass note is one of them.
+pub fn pitch_classes(c: &SongChord) -> i32 {
+    let mut rel = quality_mask(c.quality);
+    for &e in &c.extensions {
+        if e > 0 {
+            rel |= 1 << (e % 12);
+        }
+    }
+    let mut mask = 0;
+    for i in 0..12 {
+        if rel & (1 << i) != 0 {
+            mask |= 1 << wrap12(c.root + i);
+        }
+    }
+    if c.bass >= 0 {
+        mask |= 1 << wrap12(c.bass);
+    }
+    mask
+}
+
+// `key` moved onto `chord` as `mode` asks (the octave it is in is kept as far as the nearest note allows).
+pub fn follow(key: i32, chord: &SongChord, mode: u8) -> i32 {
+    if mode == FOLLOW_OFF {
+        return key;
+    }
+    let mask = if mode == FOLLOW_BASS {
+        1 << wrap12(if chord.bass >= 0 { chord.bass } else { chord.root })
+    } else {
+        pitch_classes(chord)
+    };
+    if mask == 0 {
+        return key;
+    }
+    for d in 0..=6 {
+        if key - d >= 0 && mask & (1 << wrap12(key - d)) != 0 {
+            return key - d;
+        }
+        if key + d <= 127 && mask & (1 << wrap12(key + d)) != 0 {
+            return key + d;
+        }
+    }
+    key
+}
+
+// The key a note of `channel` plays at song tick `tick`: moved onto the chord there when the channel follows the lane.
+pub fn played_key(song: &Song, channel: Option<&ChannelDef>, key: i32, tick: i64) -> i32 {
+    let Some(channel) = channel else { return key };
+    if channel.follow_chords == FOLLOW_OFF {
+        return key;
+    }
+    let list = song.chords_ref();
+    let i = index_at(list, tick);
+    if i < 0 {
+        return key;
+    }
+    follow(key, &list[i as usize], channel.follow_chords).clamp(0, 127)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +248,23 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(list[1].end(), 100);
         assert_eq!(list[2].start, 110);
+    }
+
+    #[test]
+    fn following_the_chords_moves_notes_onto_them() {
+        let f = chord(0, 100, 5); // F major
+        assert_eq!(pitch_classes(&SongChord { quality: 0, extensions: vec![10], ..f.clone() }), (1 << 5) | (1 << 9) | (1 << 0) | (1 << 3));
+        // the nearest chord tone (a tie goes down)
+        assert_eq!(follow(64, &f, FOLLOW_CHORD_TONES), 65);
+        assert_eq!(follow(62, &f, FOLLOW_CHORD_TONES), 60);
+        assert_eq!(follow(67, &f, FOLLOW_CHORD_TONES), 65);
+        assert_eq!(follow(69, &f, FOLLOW_CHORD_TONES), 69);
+        // bass: the nearest bass note
+        assert_eq!(follow(64, &f, FOLLOW_BASS), 65);
+        assert_eq!(follow(59, &f, FOLLOW_BASS), 53);
+        assert_eq!(follow(64, &f, FOLLOW_OFF), 64);
+        let f_over_a = SongChord { bass: 9, ..f.clone() };
+        assert_eq!(follow(60, &f_over_a, FOLLOW_BASS), 57);
     }
 
     #[test]

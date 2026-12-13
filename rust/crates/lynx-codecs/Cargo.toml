@@ -1,0 +1,9 @@
+[package]
+name = "lynx-codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-codecs-b = { path = "../lynx-codecs-b" }
+lynx-codecs-c = { path = "../lynx-codecs-c" }

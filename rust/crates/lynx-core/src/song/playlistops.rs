@@ -2715,6 +2715,195 @@ pub mod autolink {
     }
 }
 
+/// Clone selected Playlist tracks. Port of the `pltracks` parts of `core/PlaylistTrackOps.{h,cpp}`
+/// (uniqueTrackName, tracksToClone, cloneTracks).
+pub mod pltracks {
+    use super::*;
+    use super::super::noteedit;
+    use super::super::rackops;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CloneOptions {
+        pub patterns: bool,
+        pub audio_clips: bool,
+        pub automations: bool,
+        pub effects: bool,
+        pub routing: bool,
+        pub grouped_tracks: bool,
+    }
+
+    impl Default for CloneOptions {
+        fn default() -> Self {
+            Self { patterns: true, audio_clips: true, automations: true, effects: true, routing: false, grouped_tracks: false }
+        }
+    }
+
+    /// FL's unique track name: `base`, else "base 2", "base 3"... the first no other track has.
+    pub fn unique_track_name(song: &Song, base: &str, except: i32) -> String {
+        let taken = |name: &str| {
+            song.playlist_tracks.iter().enumerate().any(|(t, tr)| t as i32 != except && tr.name == name)
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        for n in 2.. {
+            let name = format!("{base} {n}");
+            if !taken(&name) {
+                return name;
+            }
+        }
+        unreachable!()
+    }
+
+    /// The tracks to clone: `selected` grown by the members of the groups whose header is selected when grouped_tracks.
+    pub fn tracks_to_clone(song: &Song, mut selected: Vec<i32>, grouped_tracks: bool) -> Vec<i32> {
+        if grouped_tracks {
+            let chosen = selected.clone();
+            for t in chosen {
+                if noteedit::is_group_header(song, t) {
+                    selected.extend(noteedit::group_members(song, t));
+                }
+            }
+        }
+        selected.sort();
+        selected.dedup();
+        selected.retain(|t| *t >= 0);
+        selected
+    }
+
+    fn any_clip_on(song: &Song, track: i32) -> bool {
+        song.playlist.iter().any(|c| c.track == track)
+    }
+
+    /// Clones `tracks` (sorted) right under the last one (after its group); each clone keeps the colour, the locks,
+    /// the mute and the grouping, gets the name made unique and the clips of the ticked kinds. Audio tracks get a new
+    /// mixer track (its effects / sends copied when ticked), instrument tracks a clone of their channel.
+    /// Returns the first clone's index, or -1 when every track is empty ("Nothing to clone").
+    pub fn clone_tracks(song: &mut Song, tracks: &[i32], options: CloneOptions) -> i32 {
+        if tracks.is_empty() {
+            return -1;
+        }
+        let all_empty = tracks.iter().all(|&t| {
+            let info = if t >= 0 && (t as usize) < song.playlist_tracks.len() {
+                Some(&song.playlist_tracks[t as usize])
+            } else {
+                None
+            };
+            !any_clip_on(song, t)
+                && info.is_none_or(|i| i.name.is_empty() && i.colour == 0 && i.mode == PlaylistTrackMode::Unassigned)
+        });
+        if all_empty {
+            return -1;
+        }
+        let mut at = *tracks.last().unwrap() + 1;
+        while (at as usize) < song.playlist_tracks.len() && song.playlist_tracks[at as usize].grouped {
+            at += 1;
+        }
+        let first_clone = at;
+        for &from in tracks {
+            noteedit::insert_track(song, at);
+            let info = if from >= 0 && (from as usize) < song.playlist_tracks.len() {
+                song.playlist_tracks[from as usize].clone()
+            } else {
+                PlaylistTrack::default()
+            };
+            let mut clone = PlaylistTrack::default();
+            clone.colour = info.colour;
+            clone.locked_to_content = info.locked_to_content;
+            clone.icon = info.icon;
+            clone.locked_height = info.locked_height;
+            clone.height = info.height;
+            clone.muted = info.muted;
+            clone.performance = info.performance.clone();
+            clone.grouped = info.grouped && at > 0;
+            clone.nest = if clone.grouped { info.nest } else { 0 };
+            if (at as usize) < song.playlist_tracks.len() {
+                song.playlist_tracks[at as usize] = clone;
+            }
+            if !info.name.is_empty() && (at as usize) < song.playlist_tracks.len() {
+                let name = unique_track_name(song, &info.name.clone(), at);
+                song.playlist_tracks[at as usize].name = name;
+            }
+            let mut new_channel = -1;
+            if info.mode == PlaylistTrackMode::Audio && trackmodes::make_audio_track(song, at) {
+                let mixer = song.playlist_tracks[at as usize].mixer_track;
+                if mixer > 0 && info.mixer_track > 0 && (mixer as usize) < song.mixer.size() && (info.mixer_track as usize) < song.mixer.size() {
+                    // (the mixer is a CowVector; copy the chosen halves)
+                    let (effects, sends, to_master) = {
+                        let s = &song.mixer[info.mixer_track as usize];
+                        (s.effects.clone(), s.sends.clone(), s.to_master)
+                    };
+                    if options.effects {
+                        song.mixer.edit()[mixer as usize].effects = effects;
+                    }
+                    if options.routing {
+                        song.mixer.edit()[mixer as usize].sends = sends;
+                        song.mixer.edit()[mixer as usize].to_master = to_master;
+                    }
+                }
+            } else if info.mode == PlaylistTrackMode::Instrument && info.channel >= 0 && (info.channel as usize) < song.channels.size() {
+                new_channel = rackops::clone_channel(song, info.channel);
+                if new_channel >= 0 {
+                    trackmodes::make_instrument_track(song, at, new_channel);
+                }
+            }
+            let mut copies: Vec<Clip> = Vec::new();
+            let mut pattern_for: BTreeMap<i32, i32> = BTreeMap::new();
+            for c in song.playlist.iter() {
+                if c.track != from {
+                    continue;
+                }
+                if (c.kind == ClipKind::Pattern && !options.patterns)
+                    || (c.kind == ClipKind::Audio && !options.audio_clips)
+                    || (c.kind == ClipKind::Automation && !options.automations)
+                {
+                    continue;
+                }
+                let mut copy = c.clone();
+                copy.track = at;
+                copies.push(copy);
+            }
+            if new_channel >= 0 {
+                for c in copies.iter_mut() {
+                    if c.kind == ClipKind::Pattern && c.pattern >= 0 && (c.pattern as usize) < song.patterns.len() {
+                        let p = c.pattern;
+                        let mapped = *pattern_for.entry(p).or_insert_with(|| {
+                            let mut pat = song.patterns[p as usize].clone();
+                            for n in pat.notes.edit().iter_mut() {
+                                if n.channel == info.channel {
+                                    n.channel = new_channel;
+                                }
+                            }
+                            if (new_channel as usize) < song.channels.size() {
+                                pat.name = song.channels[new_channel as usize].name.clone();
+                            }
+                            song.patterns.push(pat);
+                            (song.patterns.len() - 1) as i32
+                        });
+                        c.pattern = mapped;
+                    }
+                }
+            }
+            let first_copy = song.playlist.size() as i32;
+            for copy in copies {
+                song.playlist.push(copy);
+            }
+            if info.mode == PlaylistTrackMode::Audio {
+                let touched: Vec<i32> = (first_copy..song.playlist.size() as i32)
+                    .filter(|&i| song.playlist[i as usize].kind == ClipKind::Audio)
+                    .collect();
+                if !touched.is_empty() {
+                    trackmodes::follow_audio_tracks(song, &touched, true);
+                }
+            }
+            at += 1;
+        }
+        noteedit::normalize_folders(song);
+        first_clone
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

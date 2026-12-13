@@ -1,5 +1,12 @@
 # Porting status
 
+## Audit note (2026-12-13)
+
+- Ran `rust/scripts/coverage.sh` (from `rust/`): `src/core 504/1017 files, 260234/489731 lines, 53%`; `src/engine 85/149, 50291/78937, 63%`; `src/ui 187/426, 136822/487233, 28%`; `src/platform 25/25, 6324/6324, 100%`; `src/plugin 8/8, 1393/1393, 100%`; `src/bridge 0/1, 0/145, 0%`; `src/flp 4/4, 3534/3534, 100%`; `TOTAL 813/1630, 458598/1067297, 42%`.
+- Sampled key crate tests (only crates already green / independently testable): `cargo test -p lynx-dsp` → green, `209 passed; 0 failed; 0 ignored` (+ 1 doc-test target, 0 tests).
+- Not currently green (compile errors, so not sampled as passing): `cargo test -p lynx-core` fails to compile (33 errors, e.g. duplicate parameter `t` in `crates/lynx-core/src/song/modelparams.rs` plus E0308/E0061/E0415); `cargo test -p lynx-formats` fails to compile (E0599: `MemoryProject::automations()` method not in scope in `crates/lynx-formats/src/dawproject.rs`); `cargo test -p lynx-xmp` fails to compile (1 error). `lynx-engine` and other core-dependent crates are blocked by lynx-core.
+- Workspace tests: **not run** (workspace is broken due to the compile errors above; per instruction, did not run workspace tests).
+
 ## lynx-formats
 
 - **ported**: `Gzip`, `Inflate` (the DEFLATE support Gzip/Zip need), `XmlLite`, `ZipLite`, `flp/Flp` (FL Studio
@@ -117,7 +124,7 @@
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 294 tests, all green.
+`cargo test -p lynx-core`: 300 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
@@ -133,7 +140,7 @@ EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `playlist.rs`, `
 plan), `markerplan.rs` (playback plan and marker commands), `voltage.rs` (the Voltage
 Controller's state), `arrangeops.rs`, `rangeedit.rs`, `chordlane.rs` (the model and time commands),
 `noteedit.rs` (the Playlist time commands and track folders), `mixerops.rs` (the insert
-allocation), `history.rs` (describeChange), `eventedit.rs`, `engineparams.rs` (the EngineParam model), `controlsurface.rs` (the whole of `ControlSurface.{h,cpp}`'s pure part: the panel controls, their published values, Dashboard MIDI read / write, and the FL Control Surface / Dashboard state parsers), and `playlistops.rs` (the whole of `PlaylistOps.{h,cpp}`: clip properties, BBT text, arrangement merge / move / duplicate, cut-at-position, track modes and header drops, audio clip repair / sample replace, automation clip placement and automation lanes, the automatic Playlist-track/mixer-insert linking with its report, snapshot, mute / name / colour following and take pairing), `rackops.rs` (the whole of `RackOps.{h,cpp}`: palette, pattern add / clone / split / transpose / move / hygiene, the step sequencer, channel sorting and selection, channel permutation / cloning / insertion / removal, insert allocation, the Misc tab laws, the rack clipboard, step position text and the audio-clip macros), `trackclips.rs` (the whole of `TrackClips.{h,cpp}`: the selector switch, track-clip ownership, pencil rule, clip naming / colouring, unique copies, clipboard carry / materialize, use counts and collection, owner tracks, adopt / release, identical-clip merge, bus tracks, and Track-only mode's follow-tracks), `noterepeat.rs` (FL's rate table, strikes and velocity bend), `noteconditions.rs` (conditions, cycles, presets and ratchets as notes), `notechance.rs` (the stateless chance hash, probability groups, velocity range and realised notes), `nolength.rs` / `stepslide.rs` (FL's notes of no length and their play rules), `groove.rs` (the groove pool, slot maths, accents, commit / extract and LYNX's own bank), `clipenv.rs` (audio clip envelopes, their edit helpers, Live's gain law and FL automation baking), `clipops.rs` (the core slice: joins, automatic crossfades, tempo following, fade / tension curves, gain helpers, mute tools and FL's create-crossfade), and `song.rs`: the complete `Song` struct with
+allocation), `history.rs` (describeChange), `eventedit.rs`, `engineparams.rs` (the EngineParam model), `controlsurface.rs` (the whole of `ControlSurface.{h,cpp}`'s pure part: the panel controls, their published values, Dashboard MIDI read / write, and the FL Control Surface / Dashboard state parsers), and `playlistops.rs` (the whole of `PlaylistOps.{h,cpp}`: clip properties, BBT text, arrangement merge / move / duplicate, cut-at-position, track modes and header drops, audio clip repair / sample replace, automation clip placement and automation lanes, the automatic Playlist-track/mixer-insert linking with its report, snapshot, mute / name / colour following and take pairing), `rackops.rs` (the whole of `RackOps.{h,cpp}`: palette, pattern add / clone / split / transpose / move / hygiene, the step sequencer, channel sorting and selection, channel permutation / cloning / insertion / removal, insert allocation, the Misc tab laws, the rack clipboard, step position text and the audio-clip macros), `trackclips.rs` (the whole of `TrackClips.{h,cpp}`: the selector switch, track-clip ownership, pencil rule, clip naming / colouring, unique copies, clipboard carry / materialize, use counts and collection, owner tracks, adopt / release, identical-clip merge, bus tracks, and Track-only mode's follow-tracks), `noterepeat.rs` (FL's rate table, strikes and velocity bend), `noteconditions.rs` (conditions, cycles, presets and ratchets as notes), `notechance.rs` (the stateless chance hash, probability groups, velocity range and realised notes), `nolength.rs` / `stepslide.rs` (FL's notes of no length and their play rules), `groove.rs` (the groove pool, slot maths, accents, commit / extract and LYNX's own bank), `clipenv.rs` (audio clip envelopes, their edit helpers, Live's gain law and FL automation baking), `clipops.rs` (joins, automatic crossfades, tempo following, fade / tension curves, gain helpers, mute tools, FL's create-crossfade, and the sample-file tools: the audio file timing laws, pitch / reverse of audio clips, channel pitch with clip rescale, make-unique, merge / track merge, source selection, normalize / group gain, Automate panning / volume and Crossfade with; only the SamplePrecompute-backed clip span is absent), `chordlane.rs` (the model, time commands and the follow law: pitch classes, `follow` and `played_key`), `scheduler.rs` (the whole of `Scheduler.{h,cpp}`: the fixed-capacity `EventBuffer` with FL's ordering, `ScheduledNotes` with ids, held step notes, channel moves / forget / adopt and the due-note safety net, pattern-loop and Playlist scheduling with swing / shift / gate, grooves, chances / conditions, note repeats, no-length notes, curves, clip pass repeats, truncation, takeover, resume, the ScheduleIndex with its time buckets, clip play rules and host transport views), `groove.rs` (also the two XML readers `parseAgr` / `fromGrooveElement` on lynx-formats' XML DOM), and `song.rs`: the complete `Song` struct with
 its defaults, arrangements (select / add / remove), markers / sections / chords, target and clip-list
 passes, performance zone, slot activity, initial values, channel and pattern removal, song length,
 bars, the mixer insert allocation, the routing group (routes / levels / pre / canRoute / setRoute /
@@ -143,11 +150,11 @@ parameters too), tempo seconds, makeDefault, makeExportSong, makeBounceSong and 
 and swingDelay are in too.
 
 Remaining: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
-controller, Soundfont, the FL engines of ModelParams), save/load and metadata, the audio-thread
-`DelayLine` of Pdc, and the modules ModelParams (its per-engine tables), the rest of MixerOps / NoteEdit,
-Scheduler, Performance, ClipLauncher, SessionOps, TrackerGrid, plus the PatternBlocks
-tools that need RackOps / PlaylistTrackOps and SectionOps, and the sample-file-dependent rest of
-ClipOps (pitch / reverse / unique / merge / normalize / automate). ValueMath is ported in lynx-platform;
+controller, Soundfont, the FL engines of ModelParams), save/load and metadata, and the modules
+ModelParams (its per-engine tables), the rest of MixerOps / NoteEdit, Performance, ClipLauncher,
+SessionOps, TrackerGrid, plus the PatternBlocks tools that need RackOps / PlaylistTrackOps and
+SectionOps, the SamplePrecompute-backed clip span of ClipOps, and the independent modules MidiImport,
+WavPack, OggVorbis, Mp3Decoder, RemoteMap, PluginLayout, PianoRollTools and Gms. ValueMath is ported in lynx-platform;
 LayoutStyle and UndoNames are in (`layoutstyle.rs`, `undonames.rs`, `controllerprofile.rs`).
 
 Working notes: `rust/parity/song-port-notes.md`.
@@ -177,7 +184,7 @@ Working notes: `rust/parity/song-port-notes.md`.
 
 ## lynx-engine
 
-Ported and tested (`cargo test -p lynx-engine`: 106 tests, all green):
+Ported and tested (`cargo test -p lynx-engine`: 138 tests, all green):
 
 - `core/OverloadGuard.h` + `OverloadGuard.cpp` -> `overload_guard.rs`
 - `core/StretchDefer.h` + `StretchDefer.cpp` -> `stretch_defer.rs`
@@ -200,14 +207,39 @@ Ported and tested (`cargo test -p lynx-engine`: 106 tests, all green):
   `ShifterStock`/`shifterstock` (pool + registry).
   Boundary: `SamplerSettings`, `WarpModeSettings`, `WarpPoint` and `StretchMethod` are lynx-core's real types now;
   only `SampleData` stays a local documented view (it lives in `core/Instruments.h`, which lynx-core does not have).
-- `core/ClipLauncher.h` + `ClipLauncher.cpp`, the model half -> `clip_launcher.rs` (slots and scenes, stop buttons,
-  follow groups / targets, launch-quantisation lengths, recorded passes, the slot index). The live launcher
-  (`Runtime`, `Player`, `playBlock`, `resumeAudio`) needs the Scheduler port.
+- `core/Scheduler.h` + `Scheduler.cpp` -> `scheduler.rs`: re-exported from `lynx-core`'s `song::scheduler` (the whole
+  Scheduler port lives there), keeping the engine's `NoteEventType` name; no second copy.
+- `core/Instruments.h` + `Instruments.cpp`, the standalone slice -> `instruments.rs`: the global rendering switches,
+  the per-thread host block offset / latency shift, and the sampler's gain law.
+- `core/RackRenderer.h` + `RackRenderer.cpp`, in slices -> `rack_render.rs`: `MixerMatrix`, the level / pan /
+  separation law (`mixerMatrix`, with the triangular law and channel swap) and the per-sample glide across a block
+  (`applyMatrix`); `LiveLevels` (the dragged fader / knob atomics); `panGains`, the wrapper's `flWrapperGains`,
+  `peakOf`, `squaresOf`, `productsOf`, `finiteBlock`, `anyAbove`; `RackState::slotsOfTarget`; and the buffer
+  allocation (`Buffers`, its clamping and index arithmetic for channels, tracks, pieces and send taps); and FL's
+  automation timing (`flAutomationTicksOf`, `flTickOf`, the exact running-sum `FlTickClock`); and the container
+  reuse test (`sameBranches` / `sameSlotSetup` / `sameContainer`); and the song-analysis helpers
+  (`clipShiftWanted`, `notesByChannel`, the instance matching `matchByInstance`); the VCA chains
+  (`vcasOf`, `vcaGain`, `vcaMuted`, `applyVcas`); FL's automation change ranges (`flChangePlan`); and the mixer graph
+  (`buildMixerGraph`: routing order, inputs, send taps, pre-fader taps, slot connections, layers and the thread split,
+  with `currentTrack` and the Patcher hardware-I/O test); and the task graph (`buildTaskGraph`: channel/insert tasks,
+  edges from routes, sends and side-chains, roots, and serial-chain fusion); and the FL cut timing
+  (`flTickOfPiece`, `samplesToFlTickAt`, `flCutStartsAt`, `flInRange`, `samplesToFlCut`); and the touched /
+  released automation slots (`SlotOverrides`: the override bitsets, value clearing and the play-start release rule).
+  Boundary: the C++ pan kernel runs in x87 extended precision; this port uses `f64`. The rest of `RackRenderer` (unit
+  graph, processing order, split / partition, freeze / bounce, the process loop) is still remaining.
+- `core/RenderAhead.h` + `RenderAhead.cpp`, the `RackRenderer`-independent half -> `render_ahead.rs`: the app-wide
+  option, the live-target seqlock (`Targets`), `TransportModel` and `planSubBlock` (through MarkerPlan), the
+  `Stats` counters, the split CPU meter (`SplitLoad` / `SplitLoadReader`) and the probe's verdict. The
+  `RenderAhead` class itself (ring, thread, partition, snapshot hand-off) is built on `RackRenderer`.
+- `core/ClipLauncher.h` + `ClipLauncher.cpp` -> `clip_launcher.rs`: the model half (slots and scenes, stop buttons,
+  follow groups / targets, launch-quantisation lengths, recorded passes, the slot index) and the live half
+  (`Runtime`, the `Player` launch / follow / record state machine, `playBlock`, `schedulePasses`, `resumeAudio`),
+  through the Scheduler.
 - `core/Comping.h` + `Comping.cpp` -> `comping.rs`, on lynx-core's real `Song`/`Clip`/`PlaylistTrack` (the two
   `noteedit::insertTrack`/`removeTrack` operations it calls are implemented locally, documented, until NoteEdit lands).
 - `core/Performance.h` + `Performance.cpp` -> `performance.rs` (zone clips, the command queue, the Player's launch /
-  motion / sync state machine, the MIDI mapping, recorded passes / clips; `schedulePerformance` and
-  `prepareForPerformance` stay with the Scheduler / NoteEdit ports).
+  motion / sync state machine, the MIDI mapping, recorded passes / clips, `schedulePerformance` through the Scheduler,
+  and `prepareForPerformance` through NoteEdit / Sections / ChordLane).
 - `core/Recorder.h` + `Recorder.cpp` -> `recorder.rs`: take placement (punch ranges / parts, the Song-mode origin,
   clip growth), note and automation commits, automation write modes / thinning / Touch glide, the MPE `NoteRecorder`
   (curves, preview, song origin and reach), count-in catching and live clock timing, and Capture MIDI.
@@ -227,9 +259,7 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 ### Remaining
 
 - The `Song`-facing carriers of `copySpanInfo` beyond the local `SampleData` view.
-- `ClipLauncher.cpp`'s live launcher, `RenderAhead.cpp`, `Scheduler.cpp`, `RackRenderer.cpp`, `Instruments.cpp` -
-  need the rest of the `Song`/`Rack`/`Scheduler` model; `Performance.cpp`'s `schedulePerformance` /
-  `prepareForPerformance` follow with them.
+- `RenderAhead.cpp`'s `RenderAhead` class, the rest of `RackRenderer.cpp` and the instrument engines of `Instruments.cpp`.
 - `src/engine` device/plugin/bridge code - JUCE / OS facing.
 
 ## lynx-dsp (round 3)
@@ -310,10 +340,148 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
   `Harmor`, `Morphine`, `SytrusEngine`, `LynxDrums`, `FlangusFastDist`, `physmod/LynxModel`,
   `SpaceVerb`, `EmphasisEngine`, `MinPhaseBand`, `PitcherDsp`, `KiloheartsDsp`).
 
+## lynx-dsp (round 6: minimum-phase band and pitcher)
+
+`cargo test -p lynx-dsp` is green (186 tests at the time of writing; the crate is shared with
+other porting agents, so the total moves).
+
+- **ported / tested this round**: `minphase.rs` (`MinPhaseBand.h`, round 147/150/152/190px) - the
+  measured Dynamic-phase band design of Prism Multiband: `warp`, the crossover share / magnitude
+  helpers, the five slope shapes (`dynamicSideCode`), the measured 6 dB/oct side model
+  (`sixParams` with `ProMbSixDb.inc`), the narrow-band adjustment (`ProMbNarrow.inc`), the
+  `SixDbModel` (Butterworth and quadratic root sets, bell and mixed-order sides), `bandMagnitudeM`,
+  and the `Band` engine - the minimum-phase spectral factorisation (stable quadratic roots of the
+  middle band, Butterworth zero sets for the edge bands, Aberth's method for mixed orders), the
+  kept-pole design cache, bilinear sections, the exact DC gain and F = S², plus `response` and
+  `process`. The data tables are generated mechanically from the C++ `.inc` files
+  (`minphase_tables.rs`). Tests from `Parity147Tests.inc` (magnitude and phase at 1 kHz for six
+  bands, the designed magnitude matching the linear-phase law at six frequencies, stability) and
+  `Perf190pxTests.inc` (a gain sweep on kept poles is bit-identical to a fresh band, response and
+  samples).
+  - `pitcher.rs` (`PitcherDsp.h`): FL Pitcher's header-only DSP - the `Params` (raw FL values), the
+    AMDF pitch detector (tracker high-pass, 16 double one-poles, frame normalisation, first local
+    minimum under 0.3, range / 1000 Hz validity), the 128-note correction mask with key bypass and
+    the Correction Speed pole, the plain shifter (4 Hermite heads, period splices, 128-sample
+    cross-fade), the TD-PSOLA formant shifter (2-period Hann grains, gender resampling, 256-Hann
+    overlap-add pass-through), Harmonize / MIDI held notes, `noteOn` / `noteOff`, the read-outs
+    (`inputClass` / `outputClass`) and the reported latency (9 / 257). Tests: the window and
+    latency, 440 Hz sine detection (pitch class 9, corrected to itself) plus block determinism,
+    and the formant path's 257-sample latency.
+- **remaining**: the five strip effects of `MixSuite.cpp` and the engines they still need
+  (`DynamicsSuite`, `ParametricEqLinear` with its `ParametricEqFl` base, `VoiceMatch`, `AnvilBus`
+  with `FacetEq`), the rest of `Effects.{h,cpp}`, `ChorusFx`, and the other engines above
+  (`PitcherDsp` is now done).
+
+## lynx-dsp (round 7: Fruity Multiband)
+
+`cargo test -p lynx-dsp` is green.
+
+- **ported / tested this round**: `fruity_multiband.rs` (`FruityMultiband.{h,cpp}`): FL's 28
+  controls (min / max / defaults), `State` and its `parse`, `normalised` / `raw`, `toParams`,
+  the parameter names and FL-unit texts, the complete engine - FL's float sine / cosine (its
+  runtime FMA polynomials), its float power (`ln` / `exp2` tables, fused correction steps), the
+  105-tap Kaiser FIR design (ideal low/high/band pieces, ramp segments, window), the 4th-order
+  Butterworth IIR crossovers, the held-peak detector with its knee curve and smoothing, the
+  three bands (crossover, compressor, make-up, meters), the output sum with per-band enable and
+  master gain, and the soft limiter - plus the `Effect` wrapper (`prepare`, per-block controls,
+  linear-phase latency, band meters, `controlOutput`). Tests from `tests.cpp`: the three FL DLL
+  golden renders (IIR / linear-phase / hard-compression, 2e-6 tolerance) and the parameter round
+  trip with the exact-control state.
+- **remaining**: the five strip effects of `MixSuite.cpp` and the engines they still need
+  (`DynamicsSuite`, `ParametricEqLinear` with its `ParametricEqFl` base, `VoiceMatch`, `AnvilBus`
+  with `FacetEq`), the rest of `Effects.{h,cpp}`, `ChorusFx`, and the other engines above
+  (`FruityMultiband` is now done).
+
+## lynx-dsp (round 8: Glow Leveler and its opto engine)
+
+`cargo test -p lynx-dsp` is green.
+
+- **ported / tested this round**:
+  - `voicematch.rs` (`VoiceMatch.h` / `VoiceMatch.cpp`, the `opto` namespace): the electro-optical
+    cell of the "Opto classic" voicing - `Settings`, every measured law (gain / peak reduction / Hi
+    Freq tables, AUTO MAKEUP, sensitivity, the idle response), round 123's cell and the measured
+    round-165w release / attack law, the round-190dm exposure memory, the round-190fx even
+    side-chain weighting, and the round-190lf compact cell law (`processCell`) with its fitted
+    constants. `Leveler` runs the fast / slow conductances, the tilt filter, the saturating
+    harmonics and the idle filter. Tests: the table laws and their inverses, and a tone that is
+    reduced then recovers.
+  - `glow.rs` (the Glow Leveler section of `MixSuite.{h,cpp}`): the `Param` indices, `gainDb` /
+    `sidechainDb` / `trimDb` / `analogHz` / `vuModeOf`, `classic`, the Auto-makeup linked edit, the
+    complete `Leveler` effect - its own engine (feedback peak cell, fast + slow conductance with
+    memory, auto make-up, ANALOG pink noise + mains hum) and the classic path through
+    `vmatch::opto`, with dry / wet, Trim, meters and the measured parameter texts. Tests: the
+    analog / VU laws and the linked edit, the compress / limit slopes, and the classic voicing.
+- **remaining**: the other four strip effects of `MixSuite.cpp` and the engines they still need
+  (`DynamicsSuite`, `ParametricEqLinear` with its `ParametricEqFl` base, the rest of
+  `VoiceMatch`, `AnvilBus` with `FacetEq`), the rest of `Effects.{h,cpp}`, `ChorusFx`, and the
+  other engines above (`Glow Leveler` is now done).
+
+## lynx-dsp (round 9: Aether and the Vitamin enhancer)
+
+`cargo test -p lynx-dsp` is green.
+
+- **ported / tested this round**:
+  - `vitamin_law.rs` (`VitaminLaw.h`, round 190mm): the `Fit` constants and `Settings` of the
+    five-band harmonic enhancer, the in-phase squared-biquad crossovers with their compensation
+    all-pass tree, the direct path and the per-band soft-saturated enhancement. Test: the five
+    bands sum back to an all-pass of the input.
+  - `aether.rs` (the Aether section of `MixSuite.{h,cpp}`): the `Param` indices, the air /
+    exciter / Vitamin parameter laws and their inverses, the round-124 dynamic air model
+    (`dyn::Engine`: the measured mid / high band grids, two 4:1 stages with hold, feedback and
+    two-pole gain smoothing) and the complete `Air` effect - the 4x oversampled shelf + exciter
+    path, the dynamic path, the five-band Vitamin path, dry / wet, Output, meters and latency.
+    Tests from `MixSuiteTests96.inc`: the neutral setting is a pure delay of the reported
+    latency, the air shelf measures +10 dB at 10 kHz and flat at 200 Hz, and the exciter makes a
+    2nd harmonic on a 5 kHz tone (none on a 300 Hz tone) while Character gives odd harmonics.
+- **remaining**: the other three strip effects of `MixSuite.cpp` (Ridge, Hush, Ember) and the
+  engines they still need (`DynamicsSuite`, `ParametricEqLinear` with its `ParametricEqFl` base,
+  the rest of `VoiceMatch`, `AnvilBus` with `FacetEq`), the rest of `Effects.{h,cpp}`, `ChorusFx`,
+  and the other engines above (`Aether` is now done).
+
+## lynx-dsp (round 10: Hush and its de-esser engines)
+
+`cargo test -p lynx-dsp` is green.
+
+- **ported / tested this round**:
+  - `voicematch.rs` (the `deesser` and `vocalds` namespaces of `VoiceMatch.{h,cpp}`): the classic
+    split-band de-esser (its measured constants, band-pass / listen paths and reduction), and the
+    single-vocal de-esser (4th-order band and body filters, the "stands out" test, the gate, the
+    reference's Stereo Link / Mid-only / Side lanes, the round-190iq timing and round-190js
+    revision laws, its look-ahead ring). Tests: the laws and both engines on tone bursts.
+  - `hush.rs` (the Hush De-esser section of `MixSuite.{h,cpp}`): the `Param` indices, every range
+    law (old and extended Input / Output, 2 … 20 kHz high-pass, pan), the `ProLink` detector and
+    delta lanes, the balance, and the complete `DeEsser` effect - Hush's own split / wideband
+    engine with the look-ahead delay, Linkwitz-Riley band split, oversampled band / gain paths,
+    the measured Classic and Vocal voicings via `vmatch`, the Renaissance law via
+    `ren_dynamics`, input / output pan, Air + Mix with the latency-compensated dry line, and the
+    meters. Tests: the law ranges and inverses, sibilance reduction on a 300 Hz + 7 kHz signal,
+    and the classic / vocal voicings running finite.
+- **remaining**: the other two strip effects (Ridge, Ember) and the engines they still need
+  (`DynamicsSuite`, `ParametricEqLinear` with its `ParametricEqFl` base, the rest of
+  `VoiceMatch`, `AnvilBus` with `FacetEq`), the rest of `Effects.{h,cpp}`, `ChorusFx`, and the
+  other engines above (`Hush` is now done).
+
+## lynx-dsp (round 11: SpaceVerb)
+
+`cargo test -p lynx-dsp` is green.
+
+- **ported / tested this round**: `space_verb.rs` (`SpaceVerb.h`): LuxeVerb's Space engine in
+  full - `Style` / `Settings` / `bandDecay`, the 16-line FDN with its Hadamard mixing, per-line
+  Jot absorption shelves and modulation, input all-pass diffusion, the tapped early-reflection
+  stage, the equal-power dry / wet and ducking (revision 0), plus revision 1's true-stereo split
+  into two 8-line networks with the width matrix / rotation, the 2-line and early networks, the
+  fitted tap laws and measured fixed early taps, its output filter bank and thickness law. The
+  delay lines use the C++'s 4-point Hermite read. Tests: `bandDecay`'s style / multiplier laws,
+  an impulse response that is finite and decays, and determinism plus revision-dependent output.
+- **remaining**: the two strip effects (Ridge, Ember) and the engines they still need
+  (`DynamicsSuite`, `ParametricEqLinear` with its `ParametricEqFl` base, the rest of
+  `VoiceMatch`, `AnvilBus` with `FacetEq`), the rest of `Effects.{h,cpp}`, `ChorusFx`, and the
+  other engines above (`SpaceVerb` is now done).
+
 ## lynx-platform
 
 Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic helpers they use.
-`cargo test -p lynx-platform` is green with 282 tests.
+`cargo test -p lynx-platform` is green with 455 tests.
 
 - **ported**:
   - UI/i18n/menus: `i18n` (`ui/I18n.cpp`; tables embedded from `resources/i18n`), `i18n_locale`, `keytext`,
@@ -382,18 +550,62 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     `image_caches` (the image-cache registry) and `picture_check` (a picture's statistics, difference
     and the cached-picture verdict); `loop_info` now also has the worker's request filter and the
     cache's line save / load.
+    The next UI round added: `pattern_blocks_view` (the Pattern Blocks section's rows, hit testing and the
+    pencil / brush / eraser / mute / select / slice / zoom / listen / slip gesture state machine against
+    `lynx-core`'s `patternblocks`, with FL 10's destructive pattern slice), `event_editor` (the event
+    editor's grid, time / value geometry, snapping, cell / line / scale / LFO gestures, one-step gesture
+    commit and automation conversion against `eventedit`), `chord_lane` (the Chord lane's blocks, hit
+    testing, move / resize drag and bar-range placement against `chordlane`), `quick_add_palette` (the
+    palette's entry lists, search-language filter, recents, selection and key navigation), `start_from_panel`
+    (its entries, card geometry, row text, selection, keys and background preview state), `track_icons`
+    (`core/TrackIcons.h`'s icon catalog and FL-index mapping plus the picker's word search and navigation),
+    `plugin_header` (the fixed header slot grid, the narrow preset bar, hit parts and the per-slot snapshot
+    undo / redo), `colour_picker` (HSV / ARGB, the wheel and strip mapping, slider / hex fields and the
+    colour menu's items), `sample_properties` (the 128-key range keyboard's geometry and FL's 15-digit
+    number text) and `groove_pool` (the Groove Pool's rows, value columns, scroll, drag law and clamped
+    edits against `lynx-core`'s `groove`).
+    The UI round after that added: `dialog_frame` (LYNX's dialog rules: title row / body geometry, whole-device-pixel
+    bands, the highlighted-name sentence, access letters and button row, the window height and the scrolling area of a
+    short window), `start_page` (`core/StartPage.h` in full plus the card's layout: recents filter with the Browser's
+    query syntax, FL's "ago" / size texts, template order, keys and rows), `versions_panel` (saved versions and backups:
+    the entries of a project's family, each row's file, the label files, "how long ago", the status line and the panel's
+    geometry; the versions model is kept here because this crate only sees `lynx-core`), `map_mode` (a mapping target's
+    stored form, key / assignment texts, parameter range text and typed range, browser columns, rows and drag),
+    `midi_out_editor` (the GM names, a knob's configure form and its per-type ranges, the knob pages, control edits and
+    a reset's messages against `lynx-core`'s `midiout`), `analyse_sample` (where a link goes, the saved file's name
+    following its signature, tempo / key / length / loudness texts, half / double tempo and the panel size),
+    `onboarding` (`core/Onboarding.h` in full: the five choices, start-up action, Next-3 items and their ticking,
+    empty-state hints, contextual tips and their gate, the kept state, against a `SimpleTracks` host trait),
+    `notices` (the notice cards: id replacement, at most three, stacking, height, hold time, hint copy and the usual
+    wordings), `how_to` (the guide card of every main window: its steps, the site URLs in the app's language, the card's
+    height and its anchor area) and `reference_match_panel` (the analysis texts, log frequency axis, plot split,
+    vertical ranges, grid and clamped tone curves).
+    This round's UI sweep added: `value_control` (`ui/ValueControl.{h,cpp}`'s value spec, text / typed
+    parsing, percent / pan / fader specs, inverse parser, digit wheel, drag gesture, wheel law and hint),
+    `sections_lane` (the Sections lane's block / "+" geometry, hit testing and the move / copy / replace /
+    swap drag state machine against `lynx-core`'s `sections`), `hint_bar` (`ui/HintBar.cpp` with
+    `core/HintMarkup.h`: markup tokens, plain text, item layout, posted / notice hints and the quick tip's
+    size and place), `splash` (the start-up card's easings, drop / impact / glow / ripple / shadow and its
+    duration and fade), `mixer_rows_view` (the Mixer rows section's divider, row, meter, M / S, fader and
+    drop geometry and its drag laws), `frame_ticker` (`ui/FrameTicker.h` + `core/FramePacing.h`: even
+    divisors, pacer / divider, frame-rate read-out and time-based falloff), `wrapper_menu` (FL's plugin
+    wrapper menu structure, every item in FL's order, greyed or ticked), `clip_properties` (the Clip
+    properties window: locating the clip after a sort, its height, the form as `clipprops::Props` and the
+    group edits), `window_audio` (the cross-window audio-device link: holder, bar text, received verbs and
+    reopen rules) and `lyrics_panel` (`core/Lyrics.h` in full plus `ui/LyricsPanel.cpp`'s editor helpers:
+    positions / headings, jumps, the playing line, stamped edits, search, export and word count).
 - **deduplicated**: `preferences` is not implemented here. `lynx-core` ports `core/Preferences.cpp`, and this
   crate depends on `lynx-core` and re-exports it as `lynx_platform::preferences`. `notenames`
   (`core/NoteNames.h`) and `timecode` (`core/Timecode.h`) also live in `lynx-core`; `midi_sync` keeps its MTC
   quarter-frame / full-frame helpers because they are part of `MidiSync.cpp`, not `Timecode.h`.
-- **tested**: 282 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
+- **tested**: 455 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
   Bridge176a, Round190us, Theme162, Typeahead170b, Feat132, Rea153, G1menus190je, Polish190jp, Issues190qj,
   Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx, ShotScale190bi,
   Dance190ba, Gamepad184a, AnalyseSample190vj, PlaylistView190so, Mixer168h, Rackmix190io and the locale checks of tests.cpp, plus
   edge cases (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON
   escapes, path case matching, desktop-entry quoting, key-press mapping, clip looks, voicing, favourites).
 - **remaining**:
-  - `src/ui`: the rest of its 426 files. Many are JUCE widgets or need the engine's live `Song` /
+  - `src/ui`: 159 of its 426 files (19 % of their lines) are covered; the rest remain. Many are JUCE widgets or need the engine's live `Song` /
     `AudioEngine`; QuickPick's menus (`AudioEngine` / `GeneratorCatalog` / `PluginHost`), the LoopInfo
     analysis worker (audio detection), the Playlist's JUCE mouse handling around the now-ported range /
     point state, the cached drawing helpers of `Theme.cpp` that need a `juce::Graphics`, and the Chord

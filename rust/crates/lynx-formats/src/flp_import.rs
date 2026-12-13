@@ -52,6 +52,9 @@ impl FlpImportReport {
     pub fn converted(&mut self, name: &str, n: i32) {
         Self::count(&mut self.converted, name, n);
     }
+    pub fn approximated(&mut self, name: &str, n: i32) {
+        Self::count(&mut self.approximated, name, n);
+    }
     pub fn not_reproduced(&mut self, name: &str, n: i32) {
         Self::count(&mut self.not_reproduced, name, n);
     }

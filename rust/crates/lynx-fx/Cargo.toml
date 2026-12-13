@@ -1,0 +1,9 @@
+[package]
+name = "lynx-fx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-dsp = { workspace = true }
+lynx-codecs = { path = "../lynx-codecs" }

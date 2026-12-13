@@ -1,0 +1,12 @@
+[package]
+name = "lynx-physmod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-core-d = { workspace = true }
+lynx-dsp = { workspace = true }
+lynx-dsp-b = { workspace = true }
+lynx-formats = { workspace = true }

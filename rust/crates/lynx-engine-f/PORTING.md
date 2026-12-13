@@ -1,0 +1,79 @@
+# lynx-engine-f: plugin hosting
+
+Port of the plugin-hosting files of `src/engine`. SDKs stay outside: the logic around them is ported, and
+each SDK call site is a documented host trait or a documented input.
+
+## Modules
+
+| C++ | Rust | What is ported |
+|-----|------|----------------|
+| `JsfxFormat.cpp`, `core/Jsfx.cpp` (its pure logic) | `jsfx` | identity (normalise, locate, unique id, source hash), header detection, roots, file policy, scanning, saved state, slider curves / text / steps, the `Instance` queue / read-back / state / latency, and the `--selftest` reference render (`test_input`, `hash_floats`, `compare_render`) |
+| `PluginSandbox.cpp` | `plugin_sandbox` | sandbox mode, process groups, the always-separate list, the 32-bit module cache, the PE architecture reader, the death log, the running group registry, the teardown-thread bookkeeping and process-death marking |
+| `PluginHost.cpp` | `plugin_host` | crash log, module identity, VST3 class-id hashes, `HostedParameterChanges`, `TimedParameterQueue`, FL's fixed block size and `FixedBlock`, the session-wide fixed-block setting (`setFixedPluginBlock` / `fixedPluginBlock`), the scan decision, `scan-empty.txt` / `scan-misses.txt` persistence, `other_build` / `build_for`, `played_elsewhere` / `is_installed`, `portable_identity` / `find_by_identity`, `apply_values` / `read_values`, `find_foreign`, and CLAP FL wrapper state conversion |
+| `PluginHost.cpp` (`PluginInstrument` / `PluginEffect`) | `plugin_instance` | note/pitch laws (`HostNotePitch.h`), MPE laws (`Mpe.h`), sent-key and note-tag bookkeeping, MPE member channels, the bounded MIDI queue and its recovery, pitch bend / slides, note expressions, MIDI / own-note / hardware output collection, effect tail and parameters |
+| `ClapFormat.cpp` | `clap_format` | descriptor identity (JUCE hash and description), the state-context scope, remote pages / voice info, the deferred teardown queue, preset file filtering |
+| `Vst2Format.cpp` | `vst2_format` | ABI constants and MIDI event, describing a plugin, pin names, file filtering and default folders, FL wrapper state capture / restore, preset chunk access |
+| `AraHost.cpp` | `ara_host` | ARA plugin list, channel grouping, pending archives, region diff, playback-region properties, sample clipping, cleanup, editor view selections and archive merging |
+
+## Reuse instead of a second port
+
+`lynx-plugin-d` is a dependency (the batch asked for it for `scan_policy`). It already holds complete ports
+of two of the batch's subjects, so they are reused, not duplicated:
+
+- `lynx_plugin_d::ara_host` (`AraHost` / `AraBackend`): the ARA document controller and binding lifecycle,
+  including archive restore on a fresh document. `ara_host` here keeps the pure model decisions around it
+  and has an integration test that drives the ported lifecycle with a recording backend.
+- `lynx_plugin_d::scan_policy` (`ChildWatch`, `timeout_ms`, `format_of_file`, `lv2_stamp`): the scan limits
+  and child watch. `plugin_host::scan_decision` is the decision LYNX makes with it.
+
+The sandbox child protocol (message tree, shared block, parent / child dispatch, process supervision) is
+already ported in `lynx-bridge` and `lynx-bridge-b`; `plugin_sandbox` here is the policy and bookkeeping
+around it, not a second protocol.
+
+Already ported elsewhere, not repeated:
+
+- `src/plugin/*Entry.cpp` (LYNX's own VST3 / CLAP / LV2 builds): `lynx-plugin-c` and
+  `lynx-platform::plugin_host`.
+- `core/AraRegions.h`: `lynx-plugin-c::ara_regions` (its `regionsOf` output is an input here).
+- The device / stream layer: `lynx-engine-host`.
+
+## The host boundary
+
+- `jsfx::JsfxRuntime`: one running ysfx instance (init, process, sliders, MIDI, state, PDC).
+- `plugin_sandbox::{SandboxFiles, ArchReader, TeardownSpawner}`: settings files and module dates, module
+  headers, and where a teardown thread comes from.
+- `plugin_host::HostedInstance` (in `plugin_instance`): the JUCE `AudioPluginInstance` calls the wrappers make.
+- `clap_format::Teardown`: deactivate / destroy of one CLAP instance on the message thread.
+- `vst2_format::{Vst2Effect, StateCodec}`: the `AEffect` function pointers, and FL's wrapper byte layout
+  (`lynx-core-d::flwrapper`).
+- ARA model objects come from `lynx-plugin-d::ara_host::AraBackend`; `ara_host` takes plain regions and
+  channel state and returns the host's decisions.
+
+## Tests
+
+`cargo test -p lynx-engine-f` -> 72 passing.
+
+- From `tests/Jsfx190pjTests.inc`: `jsfx190pj_paths_and_ids`, `jsfx190pj_headers_and_roles`,
+  `jsfx190pj_saved_state` (the bundled-pack and ysfx-runtime cases need the embedded pack / ysfx).
+- From `tests/Ara190kxTests.inc`: the region-set rules (diff, stretch flags, clipping, grouping), plus the
+  ported document lifecycle with a recording backend.
+- From `tests/Bridge176aTests.inc`: PE header architecture detection, non-PE rejection, and Steinberg VST3 bundle folder names.
+- Fake-host tests for every new piece: the JSFX slider curves and instance queue, the reference render, the
+  sandbox settings / bitness cache / group registry / teardown threads / death marking, the scan decision and
+  persistence, the VST2 wrapper state, the CLAP state context and teardown queue, and the plugin
+  instrument / effect MIDI state machine.
+
+## Remaining
+
+- The JUCE `AudioPluginFormat` / `AudioPluginInstance` adapters (JSFX, CLAP, VST2) and the sandbox child
+  protocol / proxy instance: SDK and OS objects (the protocol is in `lynx-bridge`).
+- `PluginHost`'s JUCE scan process, background scan, plugin list XML and blacklist calls: JUCE. The portable
+  policy and file formats are ported.
+- The `PluginInstrument` render graph (buffer routing, fixed blocks into the plugin, side inputs): JUCE and
+  `lynx-engine`'s audio code. The MIDI / note state machine is ported.
+- `--selftest` / `--jsfxbench` end to end: they need a real ysfx build. The reference-render flow and the
+  bench line are ported.
+- `JsfxPackData.h` / `JsfxReference.h`: generated data, not logic. The pack source (`resources/jsfx`) and
+  upstream ysfx headers are present, but making the data needs zlib deflate (`tools/make_jsfx_pack.py`) and a
+  built upstream ysfx renderer for the reference; this crate has neither, so the data is not generated.
+- `ClapTeardownTest.cpp` / `AraTest.cpp` end to end: their pure rules are covered; the rest needs real plugins.

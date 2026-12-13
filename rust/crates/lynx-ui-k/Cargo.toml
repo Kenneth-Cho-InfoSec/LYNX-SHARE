@@ -1,0 +1,12 @@
+[package]
+name = "lynx-ui-k"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-platform = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-engine-e = { workspace = true }
+lynx-codecs = { workspace = true }

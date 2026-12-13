@@ -1,0 +1,102 @@
+# lynx-instruments porting notes
+
+Source: `src/core/Instruments.h` and the framework parts of
+`src/core/Instruments.cpp`.
+
+## Ported here (engines)
+
+| C++ | Rust |
+| --- | --- |
+| `SamplerInstrument` (generic part) | `src/sampler.rs` (+ `src/voice.rs` helpers) |
+| `SynthInstrument` (generic part) | `src/synth.rs` |
+| `DrumInstrument` + `lynxdrums` | `src/drum.rs` |
+| `ControllerInstrument`, Envelope/Keyboard Controller data + eval | `src/controller.rs` |
+
+The exotic generator kinds (Sytrus, Harmor, …) still register through
+`registry`; `make_instrument` builds the built-ins above (plus Fruity Slicer
+via the sampler) and returns `None` for the rest. Drum coefficients follow
+`configure`/`set_parameter` immediately instead of the C++ atomic handoff to
+the audio thread; a registered factory still wins over the built-ins.
+
+## Ported here
+
+| C++ | Rust |
+| --- | --- |
+| `Instrument` (the full interface) | `src/instrument.rs` |
+| `VoiceShaper`, `vfx::Processor` interface, `ShifterStock` handle | `src/instrument.rs` |
+| `KeyOwners`, note identity (`NoteId`, wheel) | `src/instrument.rs` |
+| `MidiOutNote`, `HardwareMidi`, `OwnNote`, `PortEvent`, `Prop` | `src/instrument.rs` |
+| `SampleData`, `FileMarker`, `LoadedZone`, `samplerGain` | `src/sample.rs` |
+| `HostTimeline`, `HostBlockClock`, `HostedKeys`, host offset / latency, render flags | `src/host.rs` |
+| `Noise` | `src/noise.rs` |
+| `makeInstrument`, `makeZonedSampler`, the factory registry | `src/registry.rs` |
+
+## Reused, not duplicated
+
+- `lynx-core`: `ChannelDef`, `EngineParam`, `ModEnvelope`, `ChannelLfo`,
+  `ClipEnvelope`, `SampleZone`, `SamplerSettings`, the synth parameters
+  (`synthparams`, re-exported as `synth_params`).
+- `lynx-dsp`: `LiveInput`, `HardwareOutput`.
+- `lynx-dsp-b`: its `LiveChannelPitch` is the shape of the C++ `LiveChannelPitch`
+  used by instruments (not re-exported here, since the framework does not need
+  the type itself).
+
+## Boundaries
+
+The DSP engines are **not** in this crate. `Instrument` is the engine trait;
+`registry::register_instrument` lets an engine crate plug in a factory
+(`lynx-physmod`'s LYNX Model, the drum/synth/sampler engines of the engine
+crates). `make_instrument` returns `Option`: `None` means no engine is
+registered, not a silent stub. MIDI Out and Layer are built in because the C++
+ones are silent by nature. `make_zoned_sampler` is the same boundary for the
+multi-sample sampler.
+
+`vfx::Processor` is `NoteProcessor` (a trait), and `ShifterStock` is an opaque
+handle trait, because those implementations live in the VFX and time-stretch
+crates.
+
+## Rust shape notes
+
+- A trait cannot hold the C++ private fields, so `Instrument` requires
+  `note_identity()` / `note_identity_mut()`; the provided `pitch_bend`,
+  `wheel_cents`, note-id setters and `ends_voice` use them.
+- `HostTimeline`'s `atomic<double>` fields are `AtomicF64` (f64 bits in an
+  `AtomicU64`), since Rust has no `AtomicF64`.
+- `host_timeline()` returns an `Arc<HostTimeline>` (a thread-local override or
+  the process default) instead of a reference into thread-local storage.
+- `SampleData`'s memory-mapped pointers are `Arc<[f32]>` views; the `Arc` is the
+  owner of the mapping.
+- C++ raw-pointer returns (`auxOutputData`, ...) are `Option<&[f32]>`; the
+  `VoiceShaper` / `NoteProcessor` / hardware-IO arguments are trait-object
+  references.
+
+## Tests
+
+`tests/framework.rs`:
+
+- ported from `tests/Feat132Tests.inc`: `feat132_sampler_gain_factor`;
+- ported from `tests/Latency356teTests.inc`: `latency356te_tick_late`;
+- ported from `tests/Issue32cTests.inc`:
+  `issue32c_hosted_keys_release_each_held_key_once`;
+- ported from `tests/Issues190llTests.inc`: the `tickAt` wrap checks;
+- framework unit tests: the trait's default methods, note-id ownership,
+  `KeyOwners`, `HostBlockClock`, `SampleData` views, `Noise`, the render flags
+  and the registry.
+
+## Tests (engines)
+
+`tests/instruments.rs`: `LynxDrums190syTests.inc` (param tables/ranges/exact
+defaults, defaults render bit-identical across triggers, every parameter
+moves the sound, Level 0 silences, longer decay rings longer, live
+automation), `EnvController162Tests.inc` (velocity input, LFO rate/wave,
+maps and modes, ADSR knobs, LYEC v1/v2 round-trip), `Sampler162Tests.inc`
+(transpose/fine-tune by measured frequency, zones, gain), plus synth
+pitch/bend and the generator dispatch.
+
+## Remaining work
+
+The exotic generator engines (Sytrus, Harmor, GMS, Model, …) are still
+C++-side; they belong in engine crates that register through this framework.
+The sampler's FL-specific parts (precomputed effects, Slicer state,
+pitch shifter) and the synth's spectral oscillator / chorus remain engine
+boundaries, as documented in `src/sampler.rs` / `src/synth.rs`.

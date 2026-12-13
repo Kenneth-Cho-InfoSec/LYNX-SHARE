@@ -2578,6 +2578,28 @@ mod performance_tests {
         r.run_to(9.0 * PPQ as f64);
         assert_eq!(r.playing(0), -1); // stops after the last
     }
+
+    #[test]
+    fn prepare_for_performance_macro() {
+        // 16 one-bar columns before the song, the Start marker where it begins
+        let mut s = zone_song();
+        s.performance_mode = false;
+        for m in s.markers() {
+            m.action = 0; // (no Start yet)
+        }
+        let first_clip = s.playlist[0].start;
+        crate::performance::prepare_for_performance(&mut s, 16, 4 * PPQ);
+        assert!(s.performance_mode && s.mode == PlayMode::Song);
+        assert_eq!(s.performance_zone_end(), 64 * PPQ);
+        assert_eq!(s.playlist[0].start, first_clip + 64 * PPQ);
+        let columns = s
+            .markers_ref()
+            .iter()
+            .filter(|m| m.tick < 64 * PPQ && m.tick % (4 * PPQ) == 0 && m.action == 0)
+            .count();
+        assert_eq!(columns, 16);
+        assert!(crate::performance::zone_clips(&s).is_empty()); // the song's clips moved after the Start marker
+    }
 }
 
 
@@ -3282,6 +3304,1037 @@ mod clip_launcher_tests {
     }
 }
 
+
+// ---------------------------------------------------------------- Scheduler.cpp foundations (tests/Voices190ej, Round190us)
+
+mod scheduler_tests {
+    use crate::scheduler as sched;
+    use lynx_core::song::project::PlayMode;
+    use lynx_core::song::Song;
+
+    #[test]
+    fn each_scheduled_note_gets_its_own_id() {
+        let mut ledger = sched::ScheduledNotes::new();
+        let tps = 0.01; // 100 samples a tick
+        let mut ev = sched::EventBuffer::new();
+        fn add(ev: &mut sched::EventBuffer, r#type: sched::NoteEventType, offset: i32, length: f32) {
+            ev.add(sched::NoteEvent {
+                r#type,
+                channel: 0,
+                key: 60,
+                sample_offset: offset,
+                length_ticks: length,
+                ..Default::default()
+            });
+        }
+        // block 1: C at 0 (8 ticks), D at 10 (2 ticks): two ids
+        add(&mut ev, sched::NoteEventType::On, 0, 8.0);
+        add(&mut ev, sched::NoteEventType::On, 10, 2.0);
+        ledger.process(&mut ev, 100, tps);
+        assert_eq!(ev.size(), 2);
+        let c = ev.get(0).note_id;
+        let d = ev.get(1).note_id;
+        assert!(c != 0 && d != 0 && c != d);
+        // block 3 (ticks 2-3): D's off (at tick 2.1) carries D's id, though C started first
+        ev.clear();
+        ledger.process(&mut ev, 100, tps);
+        ev.clear();
+        add(&mut ev, sched::NoteEventType::Off, 10, 0.0);
+        ledger.process(&mut ev, 100, tps);
+        assert!(ev.size() == 1 && ev.get(0).note_id == d);
+        // ... and C's off, given by the ledger at its end (none came from the scheduler), C's
+        let mut seen = 0;
+        for _ in 0..8 {
+            if seen != 0 {
+                break;
+            }
+            ev.clear();
+            ledger.process(&mut ev, 100, tps);
+            for e in ev.as_slice() {
+                if e.r#type == sched::NoteEventType::Off {
+                    assert_eq!(e.note_id, c);
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 1);
+        // the numbers go on after a stop: an "off" sent late never matches a new note's voice
+        ledger.clear();
+        ev.clear();
+        add(&mut ev, sched::NoteEventType::On, 0, 1.0);
+        ledger.process(&mut ev, 100, tps);
+        assert!(ev.size() == 1 && ev.get(0).note_id != c && ev.get(0).note_id != d && ev.get(0).note_id != 0);
+    }
+
+    #[test]
+    fn plugins_see_the_transport_that_plays() {
+        let mut s = Song::default();
+        s.mode = PlayMode::Song;
+        let bar = s.bar_ticks();
+        let song_length = 2 * bar;
+        let tick = 5.0 * bar as f64; // past the song's end
+        // an export (no HostRun): as it always was
+        assert_eq!(sched::host_position_tick(&s, tick, song_length, sched::HostRun::default()), tick % song_length as f64);
+        assert_eq!(sched::host_position_wrap(&s, song_length, sched::HostRun::default()).at, song_length as f64);
+        let mut live = sched::HostRun { live: true, ..Default::default() };
+        assert_eq!(sched::host_position_tick(&s, tick, song_length, live), tick % song_length as f64);
+        live.runs_on = true;
+        assert_eq!(sched::host_position_tick(&s, tick, song_length, live), tick);
+        assert_eq!(sched::host_position_wrap(&s, song_length, live).at, 0.0);
+        assert!(!sched::host_looping(&s, live));
+        // a loop range with the switch off: live wraps at the song's end; an export keeps its old view
+        s.loop_start = 0;
+        s.loop_end = bar;
+        s.loop_off = true;
+        live.runs_on = false;
+        assert_eq!(sched::host_position_wrap(&s, song_length, live).at, song_length as f64);
+        assert!(!sched::host_looping(&s, live));
+        assert_eq!(sched::host_position_wrap(&s, song_length, sched::HostRun::default()).at, 0.0);
+        assert!(sched::host_looping(&s, sched::HostRun::default()));
+        // the region looping: its points, unless a recording / bounce plays through it
+        s.loop_off = false;
+        assert!(sched::host_position_wrap(&s, song_length, live).at == bar as f64 && sched::host_looping(&s, live));
+        live.no_loop_region = true;
+        live.runs_on = true;
+        assert!(sched::host_position_wrap(&s, song_length, live).at == 0.0 && !sched::host_looping(&s, live));
+        // Pattern mode: unchanged
+        s.mode = PlayMode::Pattern;
+        let pattern_run = sched::HostRun { live: true, ..Default::default() };
+        assert_eq!(
+            sched::host_position_wrap(&s, song_length, pattern_run).at,
+            sched::host_position_wrap(&s, song_length, sched::HostRun::default()).at
+        );
+    }
+
+    #[test]
+    fn playback_loop_is_the_loop_or_the_song() {
+        let bar = 3840.0;
+        assert_eq!(sched::playback_loop(true, 0.0, 0.0, 2.0 * bar, 0.0).end, 2.0 * bar);
+        let l = sched::playback_loop(true, bar, 2.0 * bar, 2.0 * bar, 0.0);
+        assert!(l.start == bar && l.end == 2.0 * bar);
+        let l = sched::playback_loop(true, 0.0, 0.0, 2.0 * bar, bar);
+        assert!(l.start == bar && l.end == 2.0 * bar); // Performance: from the Start marker
+        assert!(!sched::playback_loop(false, 0.0, 0.0, 2.0 * bar, 0.0).active());
+    }
+}
+
+
+// ---------------------------------------------------------------- ClipLauncher.cpp, the live half (tests/ClipLauncher181aTests.inc)
+
+mod clip_launcher_live_tests {
+    use crate::clip_launcher as launcher;
+    use crate::scheduler::NoteEventType;
+    use lynx_core::song::project::{LaunchQuant, PlayMode};
+    use lynx_core::song::scheduler::{
+        make_schedule_index, EventBuffer, NoteEvent, ScheduleIndex, ScheduledNotes,
+    };
+    use lynx_core::song::pattern::Pattern;
+    use lynx_core::song::{ChannelDef, Clip, Note, PlaylistTrack, Song, PPQ};
+    use std::sync::atomic::Ordering;
+
+    const BAR: i64 = 4 * PPQ;
+
+    fn pattern_song(note_length: i64) -> Song {
+        let mut s = Song::default();
+        s.bpm = 120.0;
+        s.channels.resize(2, ChannelDef::default());
+        s.mode = PlayMode::Song;
+        s.patterns.clear();
+        for p in 0..4 {
+            let mut pattern = Pattern::default();
+            pattern.notes.push(Note { key: 60 + p, length: note_length, ..Default::default() });
+            pattern.length_ticks = BAR;
+            s.patterns.push(pattern);
+        }
+        s.playlist_tracks.resize(3, PlaylistTrack::default());
+        s
+    }
+
+    fn pattern_clip(pattern: i32, length: i64) -> Clip {
+        Clip { pattern, length, ..Default::default() }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Event {
+        tick: f64,
+        e: NoteEvent,
+    }
+
+    struct Run {
+        song: Song,
+        runtime: launcher::Runtime,
+        index: launcher::GridIndex,
+        schedule: ScheduleIndex,
+        notes: ScheduledNotes,
+        buffer: EventBuffer,
+        events: Vec<Event>,
+        tick: f64,
+    }
+
+    impl Run {
+        const BLOCK: i32 = 256;
+        const TPS: f64 = 1.6; // whole ticks would hide rounding
+
+        fn new(mut song: Song) -> Self {
+            for p in &mut song.patterns {
+                p.notes.edit().sort_by_key(|n| n.start); // stable
+            }
+            let index = launcher::make_index(song.clip_grid.as_ref().unwrap());
+            let schedule = make_schedule_index(&song);
+            let mut runtime = launcher::Runtime::new();
+            runtime.clock = 0.0;
+            Self { song, runtime, index, schedule, notes: ScheduledNotes::new(), buffer: EventBuffer::new(), events: Vec::new(), tick: 0.0 }
+        }
+
+        fn command(&self, kind: launcher::CommandType, track: i32, scene: i32) {
+            self.runtime.commands.push(launcher::Command { kind, track, scene, ..Default::default() });
+        }
+        fn launch(&self, track: i32, scene: i32) {
+            self.command(launcher::CommandType::Launch, track, scene);
+        }
+
+        fn until(&mut self, end: f64) {
+            while self.tick < end {
+                self.buffer.clear();
+                let tick = self.tick;
+                launcher::play_block(
+                    &mut self.runtime,
+                    &self.song,
+                    self.song.clip_grid.as_ref().unwrap(),
+                    &self.index,
+                    tick,
+                    Self::BLOCK,
+                    Self::TPS,
+                    &mut self.buffer,
+                    false,
+                    Some(&self.schedule),
+                    true,
+                    false,
+                    &mut self.notes,
+                    false,
+                );
+                self.notes.process(&mut self.buffer, Self::BLOCK, Self::TPS);
+                for e in self.buffer.as_slice() {
+                    self.events.push(Event { tick: tick + e.sample_offset as f64 * Self::TPS, e: *e });
+                }
+                self.tick += Self::BLOCK as f64 * Self::TPS;
+            }
+        }
+
+        fn ons_of(&self, key: i32) -> Vec<f64> {
+            self.events
+                .iter()
+                .filter(|ev| ev.e.r#type == NoteEventType::On && ev.e.key == key)
+                .map(|ev| ev.tick)
+                .collect()
+        }
+        fn offs_of(&self, key: i32) -> Vec<f64> {
+            self.events
+                .iter()
+                .filter(|ev| ev.e.r#type == NoteEventType::Off && ev.e.key == key)
+                .map(|ev| ev.tick)
+                .collect()
+        }
+    }
+
+    fn close_to(a: f64, b: f64, tolerance: f64) -> bool {
+        (a - b).abs() <= tolerance
+    }
+
+    #[test]
+    fn launch_waits_for_the_quantisation() {
+        let mut s = pattern_song(PPQ / 2);
+        launcher::set_clip(&mut s, 0, 0, pattern_clip(0, BAR));
+        launcher::set_clip(&mut s, 1, 0, pattern_clip(1, BAR));
+        launcher::settings_at(s.clip_grid.as_mut().unwrap(), 1, 0).unwrap().quant = LaunchQuant::Quarter;
+        let mut r = Run::new(s);
+
+        r.until(BAR as f64 / 8.0); // an eighth into the first bar
+        r.launch(0, 0); // the global 1 bar
+        r.launch(1, 0); // its own 1/4
+        r.until(2.0 * BAR as f64 - 2.0 * Run::BLOCK as f64 * Run::TPS);
+        let first = r.ons_of(60);
+        let second = r.ons_of(61);
+        assert!(first.len() == 1 && close_to(first[0], BAR as f64, 2.0)); // not before the bar
+        assert!(!second.is_empty() && close_to(second[0], PPQ as f64, 2.0));
+        assert!(r.runtime.player.playing_on(0) >= 0);
+        assert_eq!(r.runtime.tracks[0].playing.load(Ordering::Relaxed), 0);
+        assert!(r.runtime.any_playing.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn no_quantisation_and_exact_grid_point() {
+        let mut s = pattern_song(PPQ / 2);
+        launcher::set_clip(&mut s, 0, 0, pattern_clip(0, BAR));
+        s.clip_grid.as_mut().unwrap().global_quant = LaunchQuant::None;
+        let mut r = Run::new(s);
+        r.until(100.0);
+        let at = r.tick;
+        r.launch(0, 0);
+        r.until(at + 200.0);
+        assert!(r.ons_of(60).len() == 1 && close_to(r.ons_of(60)[0], at, 2.0));
+
+        // launched exactly on a grid point, it starts there
+        let mut s2 = pattern_song(PPQ / 2);
+        launcher::set_clip(&mut s2, 0, 0, pattern_clip(2, BAR));
+        let mut r2 = Run::new(s2);
+        r2.launch(0, 0); // tick 0 is on the bar
+        r2.until(100.0);
+        assert!(r2.ons_of(62).len() == 1 && close_to(r2.ons_of(62)[0], 0.0, 2.0));
+    }
+
+    #[test]
+    fn legato_keeps_the_position() {
+        let mut s = pattern_song(PPQ / 2);
+        // a second note in the middle of each bar, to hear where the new clip starts
+        for p in &mut s.patterns {
+            let mut n = p.notes[0].clone();
+            n.start = BAR / 2;
+            n.key += 20;
+            p.notes.push(n);
+        }
+        launcher::set_clip(&mut s, 0, 0, pattern_clip(0, BAR));
+        launcher::set_clip(&mut s, 0, 1, pattern_clip(1, BAR));
+        launcher::settings_at(s.clip_grid.as_mut().unwrap(), 0, 1).unwrap().legato = true;
+        launcher::settings_at(s.clip_grid.as_mut().unwrap(), 0, 1).unwrap().quant = LaunchQuant::Quarter;
+        let mut r = Run::new(s);
+        r.launch(0, 0);
+        r.until(PPQ as f64 + PPQ as f64 / 2.0); // 1.5 beats into the first clip
+        r.launch(0, 1); // on beat 2 it takes over at position 2 beats
+        r.until(BAR as f64 - 2.0 * Run::BLOCK as f64 * Run::TPS);
+        assert!(r.ons_of(61).is_empty());
+        assert!(r.ons_of(81).len() == 1 && close_to(r.ons_of(81)[0], 2.0 * PPQ as f64, 2.0));
+        assert!(r.ons_of(80).is_empty()); // the first clip's own middle note never came
+    }
+
+    #[test]
+    fn one_pass_clip_and_stops() {
+        {
+            let mut s = pattern_song(PPQ / 2);
+            launcher::set_clip(&mut s, 0, 0, pattern_clip(0, BAR));
+            launcher::settings_at(s.clip_grid.as_mut().unwrap(), 0, 0).unwrap().r#loop = false;
+            let mut r = Run::new(s);
+            r.launch(0, 0);
+            r.until(3.0 * BAR as f64);
+            assert_eq!(r.ons_of(60).len(), 1);
+            assert_eq!(r.runtime.player.playing_on(0), -1);
+            assert_eq!(r.runtime.tracks[0].playing.load(Ordering::Relaxed), -1);
+            assert!(!r.runtime.any_playing.load(Ordering::Relaxed));
+        }
+        {
+            // a track's stop waits for the global quantisation; so does stop all
+            let mut s = pattern_song(PPQ / 2);
+            launcher::set_clip(&mut s, 0, 0, pattern_clip(0, BAR));
+            launcher::set_clip(&mut s, 1, 0, pattern_clip(1, BAR));
+            let mut r = Run::new(s);
+            r.launch(0, 0);
+            r.launch(1, 0);
+            r.until(BAR as f64 / 4.0);
+            r.command(launcher::CommandType::StopTrack, 0, 0);
+            r.until(BAR as f64 - 2.0 * Run::BLOCK as f64 * Run::TPS);
+            assert!(r.runtime.player.playing_on(0) >= 0); // not yet
+            r.until(BAR as f64 + BAR as f64 / 4.0);
+            assert_eq!(r.runtime.player.playing_on(0), -1);
+            assert_eq!(r.ons_of(60).len(), 1);
+            assert_eq!(r.ons_of(61).len(), 2);
+            r.command(launcher::CommandType::StopAll, 0, 0);
+            r.until(2.0 * BAR as f64 + BAR as f64 / 4.0);
+            assert_eq!(r.runtime.player.playing_on(1), -1);
+            assert_eq!(r.ons_of(61).len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_track_plays_one_clip_and_repeated_keys_survive() {
+        let mut s = pattern_song(2 * BAR); // notes longer than the clip's bar: only a cut ends them
+        s.patterns[0].length_ticks = BAR;
+        launcher::set_clip(&mut s, 0, 0, pattern_clip(0, BAR));
+        launcher::set_clip(&mut s, 0, 1, pattern_clip(1, BAR));
+        let mut r = Run::new(s);
+        r.launch(0, 0);
+        r.until(BAR as f64 + BAR as f64 / 2.0);
+        r.launch(0, 1);
+        r.until(2.0 * BAR as f64 + BAR as f64 / 2.0);
+        assert_eq!(r.runtime.tracks[0].playing.load(Ordering::Relaxed), 1);
+        assert!(r.ons_of(61).len() == 1 && close_to(r.ons_of(61)[0], 2.0 * BAR as f64, 2.0));
+        // the old clip's note ended at the switch, not at its own end
+        assert!(r.offs_of(60).iter().any(|&t| close_to(t, 2.0 * BAR as f64, 8.0)));
+        assert_eq!(r.notes.sounding(), 1); // only the new clip's note
+    }
+}
+
+
+// ---------------------------------------------------------------- RenderAhead.cpp pure half (tests/RenderAhead190gqTests.inc)
+
+mod render_ahead_tests {
+    use crate::render_ahead::renderahead as ra;
+    use lynx_core::song::markerplan::{JumpKind, MarkerJump, MarkerPlan};
+
+    #[test]
+    fn targets_are_a_seqlock() {
+        let t = ra::Targets::default();
+        let (mut ch, mut tr) = ([0i32; ra::MAX_CHANNELS], [0i32; ra::MAX_TRACKS]);
+        let (mut nc, mut nt, mut version) = (0, 0, u32::MAX);
+        t.publish(&[3, 5], &[7]);
+        assert!(t.read(&mut ch, &mut nc, &mut tr, &mut nt, &mut version));
+        assert_eq!((nc, nt), (2, 1));
+        assert!(ch[0] == 3 && ch[1] == 5 && tr[0] == 7);
+        // unchanged since the version read: nothing
+        assert!(!t.read(&mut ch, &mut nc, &mut tr, &mut nt, &mut version));
+        t.tweaked();
+        assert_eq!(t.tweak_count(), 1);
+    }
+
+    #[test]
+    fn plans_blocks_as_the_callback_does() {
+        let mut m = ra::TransportModel::new();
+        m.sample_rate = 44100.0;
+        m.device_block = 64;
+        m.song_mode = true;
+        m.loop_start = 960.0;
+        m.loop_end = 1920.0;
+        let tps = ra::transport_tps(120.0, 44100.0);
+        // inside the loop: one sub-block of the whole device block
+        let a = ra::plan_sub_block(&m, 1000.0, 0, tps);
+        assert!(a.start == 1000.0 && a.samples == 64 && a.next == 1000.0 + 64.0 * tps && !a.last);
+        // the loop's end inside the block: split there, the position back to the loop's start
+        let before = 1920.0 - 10.5 * tps;
+        let b = ra::plan_sub_block(&m, before, 0, tps);
+        assert_eq!(b.samples, 11);
+        assert_eq!(b.next, 960.0);
+        let c = ra::plan_sub_block(&m, b.next, b.samples, tps);
+        assert!(c.start == 960.0 && c.samples == 53);
+        // already past the end (a seek there): wrapped first
+        let d = ra::plan_sub_block(&m, 1925.0, 0, tps);
+        assert!(d.start == 960.0 && d.samples == 64);
+        // no loop region: the song's end
+        m.loop_start = 0.0;
+        m.loop_end = 0.0;
+        m.song_end = 3840.0;
+        let e = ra::plan_sub_block(&m, 3840.0 - 5.2 * tps, 0, tps);
+        assert!(e.samples == 6 && e.next == 0.0);
+        // Pattern mode: the position runs on
+        m.song_mode = false;
+        let f = ra::plan_sub_block(&m, 5000.0, 0, tps);
+        assert!(f.samples == 64 && f.next == 5000.0 + 64.0 * tps);
+        // a marker jump inside the block: nothing after it is foreseen
+        m.song_mode = true;
+        let mut plan = MarkerPlan::default();
+        plan.count = 1;
+        plan.jumps[0] = MarkerJump { at: 3000, kind: JumpKind::Jump, to: 100 };
+        m.markers = Some(plan);
+        m.song_end = 0.0;
+        let g = ra::plan_sub_block(&m, 3000.0 - 20.2 * tps, 0, tps);
+        assert!(g.samples == 21 && g.last);
+        // the user's quantized jump waiting: the same
+        if let Some(p) = &mut m.markers {
+            p.count = 0;
+        }
+        m.pending_at = 2000.0;
+        let h = ra::plan_sub_block(&m, 2000.0 - 3.5 * tps, 0, tps);
+        assert!(h.samples == 4 && h.last);
+    }
+
+    #[test]
+    fn probe_verdict_rules() {
+        // a CPU win with no more overruns
+        assert!(ra::probe_verdict(0.6, 0.5, 10.0, 10.0).keep);
+        // clearly fewer overruns at a little more CPU
+        let v = ra::probe_verdict(0.6, 0.61, 20.0, 3.0);
+        assert!(v.keep && v.for_overruns);
+        // neither
+        assert!(!ra::probe_verdict(0.6, 0.7, 20.0, 19.0).keep);
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp mixer matrix (tests/Fader171cTests.inc)
+
+mod rack_render_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::MixerTrack;
+
+    #[test]
+    fn the_mixer_matrix_laws() {
+        let mut t = MixerTrack::default();
+        // unity: the identity
+        let m = rr::mixer_matrix(&t, 0.8, 0.0, false);
+        assert!((m.ll - 1.0).abs() < 1e-6 && m.rr == m.ll && m.rl == 0.0 && m.lr == 0.0);
+        // invert phase flips both sides
+        t.invert_phase = true;
+        let m = rr::mixer_matrix(&t, 0.8, 0.0, false);
+        assert!((m.ll + 1.0).abs() < 1e-6 && m.rr == m.ll);
+        t.invert_phase = false;
+        // a silent fader is a zero matrix
+        let m = rr::mixer_matrix(&t, 0.0, 0.3, false);
+        assert!(m == rr::MixerMatrix { ll: 0.0, rl: 0.0, lr: 0.0, rr: 0.0 });
+        // hard right: the left side folds into the right
+        let m = rr::mixer_matrix(&t, 0.8, 1.0, false);
+        assert!(m.ll < 0.01 && m.lr > 0.0 && m.rr > m.ll);
+        // swap channels trades the outputs
+        let plain = rr::mixer_matrix(&t, 0.5, -0.4, false);
+        t.swap_channels = true;
+        let swapped = rr::mixer_matrix(&t, 0.5, -0.4, false);
+        assert!(swapped.ll == plain.lr && swapped.rr == plain.rl && swapped.lr == plain.ll && swapped.rl == plain.rr);
+    }
+
+    #[test]
+    fn the_matrix_glides_and_converges() {
+        let n = 512;
+        let in_l = vec![0.25f32; n];
+        let in_r = vec![-0.25f32; n];
+        let mut out_l = vec![0.0; n];
+        let mut out_r = vec![0.0; n];
+        let to = rr::MixerMatrix { ll: 0.5, rl: 0.0, lr: 0.0, rr: 0.5 };
+        let reached = rr::apply_matrix(&in_l, &in_r, &mut out_l, &mut out_r, n, rr::MixerMatrix::default(), &to);
+        assert!(reached == to);
+        assert!((out_l[n - 1] - 0.125).abs() < 1e-6);
+        assert!((out_r[n - 1] + 0.125).abs() < 1e-6);
+        // NaN: no previous matrix, starts at the target
+        let m = rr::apply_matrix(&in_l, &in_r, &mut out_l, &mut out_r, 4, rr::MixerMatrix { ll: f32::NAN, ..Default::default() }, &to);
+        assert!(m == to);
+        assert_eq!(out_l[0], 0.125);
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp level / block helpers (tests/Fader171c, Auto125)
+
+mod rack_level_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{
+        Automation, AutomationPoint, AutomationTarget, AutomationTargetKind, MixerTrack, PatternEvents, Song,
+    };
+
+    #[test]
+    fn live_levels_follow_the_song() {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(); 4]);
+        let live = rr::LiveLevels::new(&song);
+        assert!(live.matches(&song));
+        assert_eq!(live.mixer_volume.len(), song.mixer.size());
+        assert_eq!(live.mixer_volume[2].load(), song.mixer[2].volume);
+
+        song.mixer[2].volume = 0.3;
+        song.mixer[3].pan = -0.5;
+        song.mixer[1].stereo = 0.25;
+        live.store(&song);
+        assert!(live.mixer_volume[2].load() == 0.3 && live.mixer_pan[3].load() == -0.5 && live.mixer_stereo[1].load() == 0.25);
+
+        // another layout: not matched, nothing written
+        song.mixer.push(MixerTrack::default());
+        song.mixer[2].volume = 0.9;
+        assert!(!live.matches(&song));
+        live.store(&song);
+        assert_eq!(live.mixer_volume[2].load(), 0.3);
+    }
+
+    #[test]
+    fn slots_of_target_finds_clips_and_pattern_lanes() {
+        let mut song = Song::default();
+        let target = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 0, slot: 0, param: 0 };
+        song.automations.push(Automation { target, points: vec![AutomationPoint::default()].into(), ..Default::default() });
+        song.patterns.push(Default::default());
+        song.patterns[0].events.push(PatternEvents {
+            target,
+            events: vec![lynx_core::song::PatternEvent { tick: 0, value: 0.5 }],
+        });
+        let mut slots = Vec::new();
+        rr::slots_of_target(&song, &target, &mut slots);
+        assert_eq!(slots, vec![0, 1]);
+        // a target nothing plays: none
+        rr::slots_of_target(&song, &AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() }, &mut slots);
+        assert!(slots.is_empty());
+        // no target at all: none
+        rr::slots_of_target(&song, &AutomationTarget::default(), &mut slots);
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn block_helpers() {
+        let l = [0.1f32, -0.5, 0.25, 0.0];
+        let r = [0.1f32, 0.5, -0.25, 0.0];
+        assert_eq!(rr::peak_of(&l), 0.5);
+        assert!((rr::squares_of(&l) - (0.01 + 0.25 + 0.0625)).abs() < 1e-6);
+        assert!((rr::products_of(&l, &r) - (0.01 - 0.25 - 0.0625)).abs() < 1e-6);
+        assert!(rr::finite_block(&l, &r));
+        assert!(!rr::finite_block(&[f32::NAN, 0.0], &r[..2]));
+        assert!(!rr::finite_block(&[f32::INFINITY, 0.0], &r[..2]));
+        assert!(rr::any_above(&l, &r, 0.4));
+        assert!(!rr::any_above(&l, &r, 0.6));
+        // a NaN is never above a level
+        assert!(!rr::any_above(&[f32::NAN; 40], &[0.0; 40], 0.0));
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp buffers
+
+mod rack_buffers_tests {
+    use crate::rack_render as rr;
+
+    #[test]
+    fn buffers_are_clamped_and_indexed() {
+        // sizes are clamped to the renderer's limits
+        let b = rr::Buffers::new(0, 0, 0);
+        assert!(b.channels == 1 && b.tracks == 1 && b.frames == 1);
+        let b = rr::Buffers::new(10_000, 10_000, 10_000);
+        assert!(b.channels as usize == rr::MAX_RENDER_CHANNELS);
+        assert!(b.tracks as usize == rr::MAX_MIXER_TRACKS);
+        assert_eq!(b.frames as usize, rr::CHUNK_CAPACITY);
+
+        // the mix holds every track's two sides for `frames`
+        let mut b = rr::Buffers::new(2, 3, 128);
+        assert_eq!(b.mix.len(), 3 * 2 * 128);
+        assert_eq!(b.channel.len(), 2 * 2 * rr::CHUNK_CAPACITY);
+        assert_eq!(b.scratch.len(), 3 * 2 * rr::CHUNK_CAPACITY);
+        b.raw_track_mut(1, 0, 0).unwrap()[0] = 0.5;
+        assert_eq!(b.raw_track(1, 0, 0).unwrap()[0], 0.5);
+        // the piece offset starts inside that track's own frames
+        assert_eq!(b.raw_track(1, 0, 10).unwrap().len(), 118);
+        assert_eq!(b.raw_track(1, 0, 128), None);
+        assert_eq!(b.raw_track(3, 0, 0), None);
+        assert_eq!(b.raw_track(0, 2, 0), None);
+        assert_eq!(b.channel_buffer(1, 1).unwrap().len(), rr::CHUNK_CAPACITY);
+        assert_eq!(b.channel_buffer(2, 0), None);
+        assert_eq!(rr::Buffers::tap_offset(1, 1, 7), (1 * 2 + 1) * rr::CHUNK_CAPACITY + 7);
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp FL tick clock
+
+mod rack_tick_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::Song;
+
+    #[test]
+    fn the_fl_tick_clock_is_an_exact_running_sum() {
+        let mut c = rr::FlTickClock { spt: 2.3, origin: 10, ..Default::default() };
+        assert_eq!(c.start(0), 0);
+        let mut previous = 0;
+        for j in 1..=200 {
+            let at = c.start(j);
+            assert!(at >= previous, "tick {j} starts at {at}, before {previous}");
+            assert_eq!(c.tick_at(at), 10 + j); // the first sample of tick j is in tick j
+            previous = at;
+        }
+        // a sample inside tick 5 is still tick 5
+        let five = c.start(5);
+        assert_eq!(c.tick_at(five), 15);
+        if five > 0 {
+            assert_eq!(c.tick_at(five - 1), 14);
+        }
+        // the nearest-sample rule for a piece's FL tick
+        assert_eq!(rr::fl_tick_of(10.0, 0.5, 1.0), 10.0);
+        // a song with LYNX's own timing has no FL ticks
+        assert_eq!(rr::fl_automation_ticks_of(&Song::default()), 0.0);
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp slot setup equality
+
+mod rack_slot_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{EffectBranch, EffectLink, EffectSlot};
+
+    #[test]
+    fn a_container_is_reused_only_when_its_setup_is_unchanged() {
+        let a = EffectSlot::default();
+        assert!(rr::same_slot_setup(&a, &a.clone()));
+        assert!(rr::same_container(&a, &a.clone()));
+
+        let mut b = a.clone();
+        b.mix = 0.5;
+        assert!(!rr::same_slot_setup(&a, &b));
+        assert!(rr::same_container(&a, &b)); // the container only looks at its branches
+
+        let mut c = a.clone();
+        c.branches.push(EffectBranch { gain: 1.0, chain: vec![EffectSlot::default()] });
+        assert!(!rr::same_branches(&a, &c));
+        let mut d = a.clone();
+        d.branches = c.branches.clone();
+        assert!(rr::same_branches(&c, &d) && rr::same_container(&c, &d));
+
+        // a nested child's setup counts
+        d.branches[0].chain[0].enabled = false;
+        assert!(!rr::same_branches(&c, &d));
+
+        // a branch gain or a link's target counts
+        let mut e = c.clone();
+        e.branches[0].gain = 0.5;
+        assert!(!rr::same_branches(&c, &e));
+        let mut f = c.clone();
+        f.links.push(EffectLink { branch: 0, source: 1, target: 2, param: 3, curve: vec![0.5] });
+        assert!(!rr::same_branches(&c, &f));
+        let mut g = c.clone();
+        g.links = f.links.clone();
+        assert!(rr::same_branches(&f, &g));
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp song analysis helpers
+
+mod rack_analysis_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::pattern::Pattern;
+    use lynx_core::song::{ChannelDef, Clip, ClipKind, InstrumentKind, Note, Song};
+
+    #[test]
+    fn clip_shift_needs_a_pitched_audio_clip() {
+        let mut song = Song::default();
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, ..Default::default() });
+        song.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, pitch: 1.0, length: 10, ..Default::default() });
+        assert!(rr::clip_shift_wanted(&song, 0));
+        song.channels[0].sampler.keep_pitch = true;
+        assert!(!rr::clip_shift_wanted(&song, 0)); // keeps its pitch
+        song.channels[0].sampler.keep_pitch = false;
+        song.playlist[0].pitch = 0.0;
+        assert!(!rr::clip_shift_wanted(&song, 0)); // no pitched clip
+        song.playlist[0].pitch = 1.0;
+        song.playlist[0].kind = ClipKind::Pattern;
+        assert!(!rr::clip_shift_wanted(&song, 0));
+        assert!(!rr::clip_shift_wanted(&song, 1)); // no such channel
+    }
+
+    #[test]
+    fn notes_are_indexed_by_channel() {
+        let mut p = Pattern::default();
+        p.notes.push(Note { channel: 2, ..Default::default() });
+        p.notes.push(Note { channel: 1, ..Default::default() });
+        let index = rr::notes_by_channel(&[p]);
+        assert_eq!(index[0], vec![(1, 1), (2, 0)]);
+        // an ordered pattern keeps its own order
+        let mut q = Pattern::default();
+        q.notes.push(Note { channel: 0, ..Default::default() });
+        q.notes.push(Note { channel: 0, ..Default::default() });
+        assert_eq!(rr::notes_by_channel(&[q])[0], vec![(0, 0), (0, 1)]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Item {
+        instance: u64,
+    }
+
+    #[test]
+    fn instances_match_by_id_then_by_position() {
+        let id = |i: &Item| i.instance;
+        let now = [Item { instance: 5 }, Item { instance: 6 }, Item { instance: 7 }];
+        let before = [Item { instance: 6 }, Item { instance: 5 }];
+        assert_eq!(rr::match_by_instance(&now, Some(&before), 2, id), vec![1, 0, -1]);
+        // a new item at an old position keeps it
+        let now = [Item { instance: 5 }, Item { instance: 9 }];
+        let before = [Item { instance: 5 }, Item { instance: 8 }];
+        assert_eq!(rr::match_by_instance(&now, Some(&before), 2, id), vec![0, 1]);
+        // a duplicate id finds the old one once
+        let now = [Item { instance: 5 }, Item { instance: 5 }];
+        let before = [Item { instance: 5 }];
+        assert_eq!(rr::match_by_instance(&now, Some(&before), 1, id), vec![0, -1]);
+        // no old list: none
+        assert_eq!(rr::match_by_instance(&now, None, 0, id), vec![-1, -1]);
+    }
+}
+
+
+// ---------------------------------------------------------------- Instruments.cpp switches and gain
+
+mod instruments_tests {
+    use crate::instruments as inst;
+
+    #[test]
+    fn sampler_gain_law() {
+        assert_eq!(inst::sampler_gain(0.0), 1.0);
+        assert!((inst::sampler_gain(-6.0206) - 0.5).abs() < 1e-4);
+        assert!((inst::sampler_gain(6.0206) - 2.0).abs() < 1e-4);
+        // clamped to ±24 dB
+        assert_eq!(inst::sampler_gain(100.0), inst::sampler_gain(24.0));
+        assert_eq!(inst::sampler_gain(-100.0), inst::sampler_gain(-24.0));
+        // a non-finite value is unity
+        assert_eq!(inst::sampler_gain(f32::NAN), 1.0);
+        assert_eq!(inst::sampler_gain(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn the_rendering_switches_round_trip() {
+        let was = (inst::offline_rendering(), inst::render_in_progress(), inst::hq_for_all_plugins(), inst::sample_accurate_automation(), inst::synth_voice_lanes());
+        inst::set_offline_rendering(true);
+        inst::set_render_in_progress(true);
+        inst::set_hq_for_all_plugins(true);
+        inst::set_sample_accurate_automation(false);
+        inst::set_synth_voice_lanes(true);
+        assert!(inst::offline_rendering() && inst::render_in_progress() && inst::hq_for_all_plugins());
+        assert!(!inst::sample_accurate_automation() && inst::synth_voice_lanes());
+        inst::set_offline_rendering(was.0);
+        inst::set_render_in_progress(was.1);
+        inst::set_hq_for_all_plugins(was.2);
+        inst::set_sample_accurate_automation(was.3);
+        inst::set_synth_voice_lanes(was.4);
+    }
+
+    #[test]
+    fn host_offsets_are_per_thread() {
+        inst::set_host_block_offset(64);
+        inst::set_host_latency_shift(8);
+        assert_eq!(inst::host_block_offset(), 64);
+        assert_eq!(inst::host_latency_shift(), 8);
+        std::thread::spawn(|| {
+            // another thread starts at zero
+            assert_eq!(inst::host_block_offset(), 0);
+            assert_eq!(inst::host_latency_shift(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp VCA chains (tests/Mixer177a3Tests.inc)
+
+mod rack_vca_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{fader_gain, MixerTrack, Song, Vca};
+
+    #[test]
+    fn vca_chains_follow_members_and_parents() {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(); 7]);
+        assert_eq!(rr::vca_gain(&song, 2), 1.0);
+        assert!(!rr::vca_muted(&song, 2)); // no VCA: nothing
+
+        song.vcas.push(Vca { name: "Drums".into(), members: vec![2, 3], level: 0.4, ..Default::default() });
+        assert_eq!(rr::vca_gain(&song, 2), fader_gain(0.4));
+        assert_eq!(rr::vca_gain(&song, 4), 1.0);
+
+        // a parent VCA over the drums: the gains multiply
+        song.vcas.push(Vca { name: "All".into(), members: vec![], level: 0.6, ..Default::default() });
+        song.vcas[0].parent = 1;
+        assert!((rr::vca_gain(&song, 2) - fader_gain(0.4) * fader_gain(0.6)).abs() < 1e-6);
+
+        // mute: through the parent too
+        song.vcas[1].muted = true;
+        assert!(rr::vca_muted(&song, 2) && rr::vca_muted(&song, 3) && !rr::vca_muted(&song, 4));
+        let mut audible = vec![true; 7];
+        let chains = rr::apply_vcas(&song, &mut audible);
+        assert_eq!(chains[2], vec![0, 1]);
+        assert!(!audible[2] && audible[4]);
+
+        // a parent cycle does not hang
+        song.vcas[1].muted = false;
+        song.vcas[1].parent = 0;
+        assert_eq!(rr::vcas_of(&song, 2).len(), 2);
+        song.vcas[0].parent = -1;
+        song.vcas[1].parent = -1;
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp FL change ticks
+
+mod rack_fl_change_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{
+        Automation, AutomationPoint, AutomationTarget, AutomationTargetKind, Clip, ClipKind, Song,
+    };
+
+    #[test]
+    fn change_ranges_cover_clip_edges_and_moving_segments() {
+        let mut song = Song::default();
+        song.fl_automation_ppq = 240; // 4 LYNX ticks per FL tick
+        song.automations.push(Automation {
+            target: AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 0, ..Default::default() },
+            points: vec![
+                AutomationPoint { tick: 0, value: 0.0, tension: 0.0, mode: 0 },
+                AutomationPoint { tick: 960, value: 1.0, tension: 0.0, mode: 0 },
+            ]
+            .into(),
+            ..Default::default()
+        });
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: 1920, ..Default::default() });
+        let plan = rr::fl_change_plan(&song, 1, &[vec![0]], &[]);
+        assert_eq!(plan.fl_tick, 4.0);
+        assert_eq!(plan.fl_ppq, 240);
+        // the clip's edges (with one tick around each) and the moving segment, merged
+        assert_eq!(plan.ranges, vec![(-1, 241), (479, 481)]);
+
+        // a flat segment moves nothing
+        song.automations[0].points.edit()[1].value = 0.0;
+        let plan = rr::fl_change_plan(&song, 1, &[vec![0]], &[]);
+        assert_eq!(plan.ranges, vec![(-1, 1), (479, 481)]);
+
+        // a live source is left out
+        song.automations[0].source.track = 1;
+        let plan = rr::fl_change_plan(&song, 1, &[vec![0]], &[]);
+        assert!(plan.ranges.is_empty());
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp mixer graph
+
+mod rack_graph_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::values::MixerSend;
+    use lynx_core::song::{ChannelDef, MixerTrack, Song};
+
+    #[test]
+    fn the_mixer_graph_routes_and_layers() {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(); 4]);
+        song.channels.clear();
+        song.mixer[2].to_master = true;
+        song.mixer[2].master_level = 0.5;
+        song.mixer[2].sends = vec![MixerSend { target: 3, level: 0.25, pre: true }];
+        let g = rr::build_mixer_graph(&song, &[]);
+
+        // the Master takes track 2's output
+        assert!(g.mixer_inputs[0].iter().any(|i| i.source == 2 && i.level == 0.5));
+        // track 3 takes the send: its own delay line, pre-fader, through the pre tap
+        let to3 = g.mixer_inputs[3].iter().find(|i| i.source == 2).expect("send");
+        assert!(to3.delay == 1 && to3.level == 0.25 && to3.pre && to3.tap >= 0);
+        assert_eq!(g.pre_tap[2], to3.tap);
+        // the destination sits in a later layer
+        assert!(g.depth[3] > g.depth[2]);
+        // the Master is never a source in its own input list
+        assert!(!g.mixer_inputs[0].iter().any(|i| i.source == 0));
+        // a small song splits nothing across threads
+        assert!(!g.parallel);
+
+        // a send at 0 still routes when its level knob is automated
+        song.mixer[2].sends[0].level = 0.0;
+        let g = rr::build_mixer_graph(&song, &[rr::RouteAuto { from: 2, to: 3, slot: 7 }]);
+        let to3 = g.mixer_inputs[3].iter().find(|i| i.source == 2).expect("automated send");
+        assert_eq!(to3.automation, 7);
+
+        // a muted VCA silences its members
+        song.vcas.push(lynx_core::song::Vca { members: vec![2], muted: true, ..Default::default() });
+        let g = rr::build_mixer_graph(&song, &[]);
+        assert!(!g.mixer_audible[2]);
+    }
+
+    #[test]
+    fn the_task_graph_orders_sources_first() {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(); 3]);
+        song.channels.assign(vec![ChannelDef { mixer_track: 1, ..Default::default() }]);
+        song.mixer[1].sends = vec![MixerSend { target: 2, level: 1.0, pre: false }];
+        let g = rr::build_mixer_graph(&song, &[]);
+        let t = rr::build_task_graph(&song, &g);
+        assert!(t.graph_ok);
+        assert_eq!(t.graph_channels, 1);
+        assert_eq!(t.track_channels[1], vec![0]);
+        // the channel is a root, the inserts follow it
+        assert_eq!(t.graph_roots[0], 0);
+        // serial chain: insert 1's only successor, insert 2, is fed by nothing else
+        let insert1 = (t.graph_channels) as usize; // task of track 1 = channels + 1 - 1
+        assert_eq!(t.graph_fused[insert1], insert1 as i32 + 1);
+        assert_eq!(t.graph_fused_count, 1);
+
+        // a pinned channel keeps the layered path
+        song.channels[0].instrument = lynx_core::song::InstrumentKind::Plugin;
+        song.channels[0].plugin.threaded = false;
+        let g = rr::build_mixer_graph(&song, &[]);
+        let t = rr::build_task_graph(&song, &g);
+        assert!(!t.graph_ok);
+        assert!(t.graph_roots.is_empty());
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp FL cut timing
+
+mod rack_fl_cut_tests {
+    use crate::rack_render as rr;
+
+    #[test]
+    fn fl_cuts_follow_the_tick_grid() {
+        let mut clock = rr::FlTickClock::default(); // not exact: by song position
+        let (fl_tick, tps) = (1.0, 0.5);
+        assert_eq!(rr::fl_tick_of_piece(&mut clock, fl_tick, 10.0, -1, tps), 10);
+        // a new FL tick starts at tick 10, not at 10.5
+        assert!(rr::fl_cut_starts_at(&mut clock, fl_tick, &[], 10.0, -1, tps, 2));
+        assert!(!rr::fl_cut_starts_at(&mut clock, fl_tick, &[], 10.5, -1, tps, 2));
+        // samples from the piece's start to the first sample of tick 12
+        assert_eq!(rr::samples_to_fl_tick_at(&mut clock, fl_tick, 10.0, -1, tps, 12), 4);
+        // a change range
+        let changes = [(5i64, 12i64)];
+        assert!(rr::fl_in_range(&mut clock, fl_tick, &changes, 10.0, -1, tps));
+        assert!(!rr::fl_in_range(&mut clock, fl_tick, &changes, 2.0, -1, tps));
+        assert_eq!(rr::samples_to_fl_cut(&mut clock, fl_tick, &changes, 10.0, -1, tps, 1), 2);
+        assert_eq!(rr::samples_to_fl_cut(&mut clock, fl_tick, &changes, 10.0, -1, tps, 2), 2);
+        assert_eq!(rr::samples_to_fl_cut(&mut clock, fl_tick, &[], 10.0, -1, tps, 1), 1_000_000_000);
+
+        // the exact clock uses the running sum on the sample grid
+        let mut exact = rr::FlTickClock { exact: true, origin: 0, spt: 0.5, ..Default::default() };
+        assert_eq!(rr::fl_tick_of_piece(&mut exact, fl_tick, 2.5, 5, tps), 10);
+        assert!(rr::fl_cut_starts_at(&mut exact, fl_tick, &[], 2.5, 5, tps, 2));
+        assert_eq!(rr::samples_to_fl_tick_at(&mut exact, fl_tick, 2.5, 5, tps, 12), 1);
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp touched / released slots (tests/Issue125)
+
+mod rack_overrides_tests {
+    use crate::rack_render as rr;
+
+    #[test]
+    fn touched_slots_override_and_release_their_automation() {
+        let mut o = rr::SlotOverrides::new();
+        assert!(!o.is_slot_overridden(3));
+        o.set_overridden_slots(&[3, 5]);
+        assert!(o.is_slot_overridden(3) && o.is_slot_overridden(5));
+        o.set_value(3, 0.7);
+        o.set_value(5, 0.2);
+        o.clear_overridden_values();
+        assert!(o.value(3).is_nan() && o.value(5).is_nan());
+        o.set_overridden_slots(&[]);
+
+        // a moved control stays released until playback starts
+        o.set_released_slots(&[4]);
+        assert!(o.is_slot_overridden(4));
+        o.on_play(true);
+        assert!(!o.is_slot_overridden(4));
+
+        // Live's override keeps it released
+        o.on_play(false);
+        o.set_released_slots(&[4]);
+        o.set_keep_released_on_play(true);
+        o.on_play(true);
+        assert!(o.is_slot_overridden(4));
+        o.on_play(false);
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp process times
+
+mod rack_times_tests {
+    use crate::rack_render::ProcessTimes;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn calls_sum_keep_the_longest_and_count_spikes() {
+        let t = Box::new(ProcessTimes::new());
+        t.add_call(true, 3, 100, 1000); // 200 > 1000? no
+        t.add_call(true, 3, 400, 500); // 800 > 500: a spike
+        t.add_call(true, 3, 50, 0); // no audio: no spike
+        assert_eq!(t.channel_ns[3].load(Ordering::Relaxed), 550);
+        assert_eq!(t.channel_longest_ns[3].load(Ordering::Relaxed), 400);
+        assert_eq!(t.channel_spikes[3].load(Ordering::Relaxed), 1);
+        // out of range is ignored
+        t.add_call(true, ProcessTimes::CHANNELS, 1, 1);
+        t.add_call(false, ProcessTimes::CHANNELS, 1, 1);
+        t.add_call(false, 0, 10, 10);
+        assert_eq!(t.effect_ns[0].load(Ordering::Relaxed), 10);
+        assert_eq!(t.effect_longest_ns[0].load(Ordering::Relaxed), 10);
+        assert_eq!(t.effect_spikes[0].load(Ordering::Relaxed), 1); // 20 > 10: a spike
+        t.add_call(false, 0, 10, 10);
+        assert_eq!(t.effect_spikes[0].load(Ordering::Relaxed), 2);
+    }
+}
+
 mod shifter_stock_tests {
     use crate::time_stretch::{shifterstock, ShifterStock};
 
@@ -3597,5 +4650,93 @@ mod comping_tests {
         assert!(comp::is_comp(&song, 0));
         // the lanes are muted
         assert!(song.playlist.iter().filter(|c| c.track > 0).all(|c| c.muted));
+    }
+}
+
+mod rack_render_slices_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{ChannelDef, MixerTrack, Song};
+
+    fn two_track_song() -> Song {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(), MixerTrack::default()]);
+        let mut ch = ChannelDef::default();
+        ch.mixer_track = 1;
+        song.channels.assign(vec![ch]);
+        song
+    }
+
+    #[test]
+    fn render_channel_fills_buffer_and_marks_silent() {
+        let song = two_track_song();
+        let mut core = rr::RackCore::default();
+        core.buffers_for(&song, 16);
+        let mut called = 0;
+        core.render_channel(&song, 0, 16, 0, &mut |c, gl, gr, l, r| {
+            called += 1;
+            assert_eq!(c, 0);
+            assert!(gl > 0.0 && gr > 0.0);
+            for i in 0..l.len() { l[i] = 0.5; r[i] = -0.25; }
+            true
+        });
+        assert_eq!(called, 1);
+        assert_eq!(core.channel_silent[0], 0);
+        let l = core.buffers.channel_buffer(0, 0).unwrap();
+        let r = core.buffers.channel_buffer(0, 1).unwrap();
+        assert_eq!(l[0], 0.5);
+        assert_eq!(r[0], -0.25);
+
+        // a silent render marks the channel silent
+        core.render_channel(&song, 0, 8, 0, &mut |_c, _gl, _gr, _l, _r| false);
+        assert_eq!(core.channel_silent[0], 1);
+    }
+
+    #[test]
+    fn sum_channels_into_sums_routed_non_silent_channels() {
+        let song = two_track_song();
+        let mut core = rr::RackCore::default();
+        core.buffers_for(&song, 8);
+        // channel 0 -> track 1
+        core.channel_silent[0] = 0;
+        let base_l = 0 * 2 * rr::CHUNK_CAPACITY;
+        let base_r = (0 * 2 + 1) * rr::CHUNK_CAPACITY;
+        for i in 0..8 { core.buffers.channel[base_l + i] = 0.2; core.buffers.channel[base_r + i] = 0.1; }
+        core.sum_channels_into(&song, 1, 1, 8);
+        let tl = core.buffers.raw_track(1, 0, 0).unwrap();
+        let tr = core.buffers.raw_track(1, 1, 0).unwrap();
+        assert!((tl[0] - 0.2).abs() < 1e-6);
+        assert!((tr[0] - 0.1).abs() < 1e-6);
+        // silent channel contributes nothing
+        core.channel_silent[0] = 1;
+        core.buffers.mix.fill(0.0);
+        core.sum_channels_into(&song, 1, 1, 8);
+        let tl = core.buffers.raw_track(1, 0, 0).unwrap();
+        assert_eq!(tl[0], 0.0);
+    }
+
+    #[test]
+    fn pull_inputs_pulls_source_track_signal() {
+        let mut song = two_track_song();
+        // route track 1 -> master
+        song.mixer[1].master_level = 0.5;
+        let graph = rr::build_mixer_graph(&song, &[]);
+        let mut core = rr::RackCore::default();
+        core.buffers_for(&song, 8);
+        // put signal on track 1 mix
+        let frames = core.buffers.frames as usize;
+        let src = 1usize * 2 * frames;
+        for i in 0..8 { core.buffers.mix[src + i] = 1.0; core.buffers.mix[src + frames + i] = -1.0; }
+        core.track_active[1] = 1; // active
+        core.pull_inputs(&graph, 0, 8);
+        let ml = core.buffers.raw_track(0, 0, 0).unwrap();
+        let mr = core.buffers.raw_track(0, 1, 0).unwrap();
+        assert!((ml[0] - 0.5).abs() < 1e-6);
+        assert!((mr[0] + 0.5).abs() < 1e-6);
+        // inactive source contributes nothing
+        core.buffers.mix[0..2*frames].fill(0.0);
+        core.track_active[1] = 0;
+        core.pull_inputs(&graph, 0, 8);
+        let ml = core.buffers.raw_track(0, 0, 0).unwrap();
+        assert_eq!(ml[0], 0.0);
     }
 }

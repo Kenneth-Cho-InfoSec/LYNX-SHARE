@@ -1,0 +1,63 @@
+# lynx-ui-p
+
+The non-drawing logic of the `src/ui` files this crate owns: `Adr*`, `VideoTracks`,
+`VideoPlayerView` and `VideoMedia`.
+
+## Ported
+
+| C++ | Rust | What |
+| --- | --- | --- |
+| `ui/AdrWindow.cpp` (panel actions) | `adr_panel.rs` | add cue, set in/out, delete cue, CSV import merge, use / delete / add / collect takes, comp strip time ↔ x |
+| `ui/AdrWindow.cpp` (record cycle) | `adr_cycle.rs` | Rehearse / Record / Play decisions, stop/finish timer, guide + beeps plan, fresh take clips, take alignment (resample → `lynx-engine-i`'s `DialogueAlign::align` → `warp`) |
+| `ui/AdrWindow.cpp` (engine side) | `adr_engine.rs` | `EngineCycle` applies the cycle behind `CycleHost`; `AdrEngine` is the concrete implementation over `lynx-core`'s `Song` + `AdrSession` (transport, record options, insert arming, loop/mode, guide routing, beeps channel and clips, restore) |
+| `ui/AdrWindow.cpp` (align thread) | `adr_align.rs` | the align job, offline run, 24-bit mono WAV write/read, `beep_wav`, and `AlignWorker` (std::thread: spawn, progress channel, cancel flag, join) behind `AlignHost` |
+| `ui/VideoTracks.cpp` (`VideoLanesView`) | `video_lanes.rs` | `contentHeight`, `laneHeight`, `laneTop`, `secondsAt`, `xOf`, `hitAt`, `hasVideo`, `videoFileFor` |
+| `ui/VideoTracks.cpp` (lanes) | `video_lanes_edit.rs` | import placement and project rate, move/trim/divider drag, delete, mute, track name/colour, hints |
+| `ui/VideoTracks.cpp` (export) | `video_export.rs` | export clip, stream-copy / H.264 / MPEG-4 attempts, ffmpeg arguments, `run_mux` behind `MuxProcessHost` / `MuxProcess` |
+| `ui/VideoPlayerView.cpp` | `video_player_view.rs` | typed time and frame rate, seconds ↔ 100 ns, start/end type-in, video extensions |
+| `ui/VideoMedia.cpp` (`scaleBgra`) | `video_media.rs` | scaling decoded BGRA frames |
+| `ui/VideoMedia.cpp` (cache / frames) | `video_media_state.rs` | probe cache, sound-track cache and extraction, messages, `FrameDecoder` source/size/request state and decisions, behind `DecoderHost` |
+| `ui/VideoMedia.cpp` (ffmpeg) | `video_ffmpeg.rs` | command line, process state, frame queue, seek, late frames, teardown, behind `ProcessHost` / `Process` |
+| video UI decisions | `video_editor_ui.rs` | surface message, locate button, status line, picture fit and decoder size, seek ticks, overlay shapes, thumbnail strip layout/index/args, track/lane/player menus, file patterns |
+
+## Reused (not ported again)
+
+Checked every `lynx-*` crate first:
+
+- `lynx-core-j::tempo_map::TempoMap` and `lynx-core-j::video_player` (Video Player model and instrument).
+- `lynx-engine-i::dialogue_align` (`core/DialogueAlign`; `lynx-core-j` did not have it when checked).
+- `lynx-core::{adr, videotime, song::video}` (ADR and video-track value types).
+
+`lynx-core-j` gained overlapping modules while the earlier batches ran (concurrent work); this
+crate still uses only its public `tempo_map` and `video_player` API.
+
+## Host glue (not ported)
+
+JUCE drawing and windowing: widgets, layout, menus, cursors, the video surface and windows, the
+file choosers, thumbnails and overlay painting. Documented host traits: `DecoderHost` (system
+decoder, ffmpeg, WAV writers), `ProcessHost` / `Process` (spawning, stdout, kill), `MuxProcessHost`
+/ `MuxProcess` (ffmpeg mux, output file), `CycleHost` (engine transport and song edits),
+`AlignHost` (file write, installing the take), `TakeAudio` (the sample library). The engine's own
+transport, sample library, threads and JUCE objects stay in the host.
+
+## Tests
+
+`cargo test -p lynx-ui-p` (48 tests). From `tests/Video174dTests.inc`:
+`video174d_dialogue_alignment` (ADR align path, fake take-audio host) and
+`video174d_player_clock_follows_the_tempo` (`lynx-core-j` instrument, fake host song).
+`video174d_tempo_map`, and the `tests/VideoPlayer165Tests.inc` cases, are covered by
+`lynx-core-j`'s tests. The rest are edge-case tests of the ported UI logic: the media cache,
+frame decisions, the ffmpeg process with a fake process, the record cycle with a fake engine and
+with the concrete `AdrEngine`, the align worker (done / cancel / fail), the beep and take WAV
+round trips, export attempts and the mux process host, drags, imports, ranges, picture fit,
+overlay geometry, thumbnails and menus.
+
+## Remaining
+
+- The host's real decoders and ffmpeg processes (the state machines are here; the OS/process
+  I/O is the host's).
+- The JUCE editors, surface, menus, windows, thumbnails and overlay painting that consume
+  `video_editor_ui`'s data.
+- The AudioEngine wiring around `AdrEngine` (its transport and song edits are modelled on
+  `lynx-core`'s `Song`), and the UI side of the align worker (it polls and applies the WAV).
+- Video mux execution: the arguments and attempt order are here; the real ffmpeg is the host's.

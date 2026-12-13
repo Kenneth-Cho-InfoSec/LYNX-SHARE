@@ -1,0 +1,9 @@
+[package]
+name = "lynx-platform-d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-platform = { workspace = true }

@@ -2,11 +2,74 @@
 resolver = "3"
 members = [
     "crates/lynx-core",
+    "crates/lynx-effect-registry",
     "crates/lynx-dsp",
     "crates/lynx-formats",
     "crates/lynx-engine",
     "crates/lynx-platform",
     "crates/lynx-tools",
+    "crates/lynx-pluginmodel",
+    "crates/lynx-editors",
+    "crates/lynx-codecs",
+    "crates/lynx-midi",
+    "crates/lynx-engine-host",
+    "crates/lynx-ui-b",
+    "crates/lynx-parity",
+    "crates/lynx-codecs-b",
+    "crates/lynx-codecs-c",
+    "crates/lynx-dsp-b",
+    "crates/lynx-app",
+    "crates/lynx-physmod",
+    "crates/lynx-fx",
+    "crates/lynx-platform-b",
+    "crates/lynx-oracle-tests",
+    "crates/lynx-ui-c",
+    "crates/lynx-instruments",
+    "crates/lynx-ui-d",
+    "crates/lynx-ui-e",
+    "crates/lynx-ui-f",
+    "crates/lynx-ui-g",
+    "crates/lynx-plugin-c",
+    "crates/lynx-bridge",
+    "crates/lynx-core-d",
+    "crates/lynx-core-e",
+    "crates/lynx-engine-d",
+    "crates/lynx-engine-e",
+    "crates/lynx-ui-h",
+    "crates/lynx-ui-i",
+    "crates/lynx-ui-j",
+    "crates/lynx-ui-k",
+    "crates/lynx-ui-l",
+    "crates/lynx-ui-m",
+    "crates/lynx-ui-n",
+    "crates/lynx-ui-o",
+    "crates/lynx-core-f",
+    "crates/lynx-core-g",
+    "crates/lynx-core-h",
+    "crates/lynx-engine-f",
+    "crates/lynx-engine-g",
+    "crates/lynx-engine-h",
+    "crates/lynx-dsp-c",
+    "crates/lynx-dsp-d",
+    "crates/lynx-formats-d",
+    "crates/lynx-plugin-d",
+    "crates/lynx-platform-d",
+    "crates/lynx-tools-d",
+    "crates/lynx-ui-p",
+    "crates/lynx-ui-q",
+    "crates/lynx-ui-r",
+    "crates/lynx-core-i",
+    "crates/lynx-core-j",
+    "crates/lynx-engine-i",
+    "crates/lynx-engine-j",
+    "crates/lynx-dsp-e",
+    "crates/lynx-dsp-f",
+    "crates/lynx-formats-e",
+    "crates/lynx-platform-e",
+    "crates/lynx-plugin-e",
+    "crates/lynx-bridge-b",
+    "crates/lynx-tools-e",
+    "crates/lynx-xmp",
 ]
 
 [workspace.package]
@@ -21,6 +84,70 @@ lynx-formats = { path = "crates/lynx-formats" }
 lynx-engine = { path = "crates/lynx-engine" }
 lynx-platform = { path = "crates/lynx-platform" }
 lynx-tools = { path = "crates/lynx-tools" }
+lynx-pluginmodel = { path = "crates/lynx-pluginmodel" }
+lynx-editors = { path = "crates/lynx-editors" }
+lynx-codecs = { path = "crates/lynx-codecs" }
+lynx-midi = { path = "crates/lynx-midi" }
+lynx-engine-host = { path = "crates/lynx-engine-host" }
+lynx-ui-b = { path = "crates/lynx-ui-b" }
+lynx-parity = { path = "crates/lynx-parity" }
+lynx-codecs-b = { path = "crates/lynx-codecs-b" }
+lynx-codecs-c = { path = "crates/lynx-codecs-c" }
+lynx-dsp-b = { path = "crates/lynx-dsp-b" }
+lynx-app = { path = "crates/lynx-app" }
+lynx-downgrade = { path = "crates/lynx-downgrade" }
+lynx-effect-registry = { path = "crates/lynx-effect-registry" }
+lynx-instruments = { path = "crates/lynx-instruments" }
+lynx-physmod = { path = "crates/lynx-physmod" }
+lynx-fx = { path = "crates/lynx-fx" }
+lynx-platform-b = { path = "crates/lynx-platform-b" }
+lynx-oracle-tests = { path = "crates/lynx-oracle-tests" }
+lynx-ui-c = { path = "crates/lynx-ui-c" }
+lynx-ui-d = { path = "crates/lynx-ui-d" }
+lynx-ui-e = { path = "crates/lynx-ui-e" }
+lynx-ui-f = { path = "crates/lynx-ui-f" }
+lynx-ui-g = { path = "crates/lynx-ui-g" }
+lynx-plugin-c = { path = "crates/lynx-plugin-c" }
+lynx-bridge = { path = "crates/lynx-bridge" }
+lynx-core-d = { path = "crates/lynx-core-d" }
+lynx-core-e = { path = "crates/lynx-core-e" }
+lynx-engine-d = { path = "crates/lynx-engine-d" }
+lynx-engine-e = { path = "crates/lynx-engine-e" }
+lynx-ui-h = { path = "crates/lynx-ui-h" }
+lynx-ui-i = { path = "crates/lynx-ui-i" }
+lynx-ui-j = { path = "crates/lynx-ui-j" }
+lynx-ui-k = { path = "crates/lynx-ui-k" }
+lynx-ui-l = { path = "crates/lynx-ui-l" }
+lynx-ui-m = { path = "crates/lynx-ui-m" }
+lynx-ui-n = { path = "crates/lynx-ui-n" }
+lynx-ui-o = { path = "crates/lynx-ui-o" }
+lynx-core-f = { path = "crates/lynx-core-f" }
+lynx-core-g = { path = "crates/lynx-core-g" }
+lynx-core-h = { path = "crates/lynx-core-h" }
+lynx-engine-f = { path = "crates/lynx-engine-f" }
+lynx-engine-g = { path = "crates/lynx-engine-g" }
+lynx-engine-h = { path = "crates/lynx-engine-h" }
+lynx-dsp-c = { path = "crates/lynx-dsp-c" }
+lynx-dsp-d = { path = "crates/lynx-dsp-d" }
+lynx-formats-d = { path = "crates/lynx-formats-d" }
+lynx-plugin-d = { path = "crates/lynx-plugin-d" }
+lynx-platform-d = { path = "crates/lynx-platform-d" }
+lynx-tools-d = { path = "crates/lynx-tools-d" }
+lynx-ui-p = { path = "crates/lynx-ui-p" }
+lynx-ui-q = { path = "crates/lynx-ui-q" }
+lynx-ui-r = { path = "crates/lynx-ui-r" }
+lynx-core-i = { path = "crates/lynx-core-i" }
+lynx-core-j = { path = "crates/lynx-core-j" }
+lynx-engine-i = { path = "crates/lynx-engine-i" }
+lynx-engine-j = { path = "crates/lynx-engine-j" }
+lynx-dsp-e = { path = "crates/lynx-dsp-e" }
+lynx-dsp-f = { path = "crates/lynx-dsp-f" }
+lynx-formats-e = { path = "crates/lynx-formats-e" }
+lynx-platform-e = { path = "crates/lynx-platform-e" }
+lynx-plugin-e = { path = "crates/lynx-plugin-e" }
+lynx-bridge-b = { path = "crates/lynx-bridge-b" }
+lynx-tools-e = { path = "crates/lynx-tools-e" }
+lynx-xmp = { path = "crates/lynx-xmp" }
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,82 @@
+# lynx-oracle-tests porting notes
+
+Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapped with
+`parity/test-index.tsv`) into this crate's `tests/` directory.
+
+## Translated
+
+| Rust test file | C++ source | Cases translated |
+|---|---|---|
+| `stretch_defer.rs` | `StretchDefer190unTests.inc` | the queue's debounce, superseded-render cancel and result-across-publish rules |
+| `groove.rs` | `Groove190fmTests.inc` | `groove190fm_classic_swing_grooves_follow_the_published_steps`, and the commit/extract half of `groove190fm_commit_and_extract_on_playlist_clips` |
+| `note_chance.rs` | `NoteChance187cTests.inc` | velocity-range distribution, probability groups (play all / play one), reproducible seeded draws |
+| `lmms_import.rs` | `Lmms190txTests.inc` | the container/error checks of `lmms190tx_container_and_errors` |
+| `controller_profiles.rs` | `ControllerProfiles190awTests.inc` | the profile checks of `controller190aw_builtin_profiles_parse_and_match_their_files` |
+| `fixed_block.rs` | `FixedBlockTests118.inc` | whole-block calls and instrument mode / positions |
+| `clip_env.rs` | `ClipEnv190giTests.inc` | gain law, trim/split/own mapping, show/reset/save order, baking to automation |
+| `markers.rs` | `Markers165Tests.inc`, `Markers190svTests.inc` | the transport helper (skip/pause/loop/start/quantized jump), plan rules, marker commands, command markers |
+| `pattern_blocks.rs` | `PatternBlocks170fTests.inc` | place/paint/erase, played spans, signature bars, move/grab, expand into clips, undo labels |
+| `comping.rs` | `Comp177Tests.inc` | groups and loop takes, swipe crossfades and back |
+| `audio_edit_tools.rs` | `AudioEditToolsTests.inc` | envelope point tools, smooth/filter/sequence, event-edit points |
+| `session_ids.rs` | `Session168aTests.inc` | `session168a_uids_normalize` |
+| `undo_sp.rs` | `Undo190spTests.inc` | CowVector copies and sharing |
+| `range_edit.rs` | `AutoModes190paTests.inc` (RangeEdit cases) | delete on chosen tracks, copy/paste/duplicate, split/move/lane |
+| `flp_writer.rs` | `FlpExport171eTests.inc` | the writer reads back (channels, patterns, arrangement, mixer) |
+| `playlist.rs` | `Playlist189eTests.inc` | slice insert, trim, time shift |
+| `track_clips.rs` | `TrackClips190neTests.inc` | switch default per layout, new clip and the pattern selector |
+| `playlist_crossfade.rs` | `Playlist189nTests.inc` | crossfade neighbours, create crossfades, selection, Crossfade selected, Normalize gains |
+| `blx_import190jr.rs` | `Blx190jrTests.inc` | JSON/key parsing, MIDI reader, simple track import, missing/found sample files |
+
+## Not translated (needs something the Rust side does not expose)
+
+- `StretchDefer190unTests.inc`: `stretch190un_build_keeps_the_instrument_while_the_stretch_renders` needs
+  `RackState` internals; `stretch190un_request_key` uses `stretchRequestKey` / `stretchDeferrable`, which are
+  not part of the Rust API. `stretch190un_cancel_scope` is already covered by lynx-engine's unit tests.
+- `Groove190fmTests.inc`: the scheduler/ALS/clip-grid cases (`play`, `slots of a target`, Live set reading and
+  writing) need other modules; the scheduler comparison in the commit case is skipped.
+- `NoteChance187cTests.inc`: the .als round trips (ALS exporter/importer), the render case (`RackRenderer`) and
+  `nc187c_group_tools` (`notetools` is not ported).
+- `Lmms190txTests.inc`: the file-name helpers and `lmmsCreatorVersion` are not in the Rust API; the preset
+  rejection has no matching Rust check. The remaining cases assert engine-side mixer/channel fields that the
+  model boundary does not expose.
+- `ControllerProfiles190awTests.inc`: the embedded-text-vs-files check (the Rust build uses `include_str!`)
+  and the Mackie/hub interaction case (needs the hardware surface and hub).
+- `FixedBlockTests118.inc`: `underrun_count_prefers_the_driver` (`RtStats` is not ported).
+- `ClipEnv190giTests.inc`: the render cases (`RackRenderer`), the FLP/ALS round trips (other modules) and the
+  Shift+drag stretch (`PlaylistTrackOps` is not ported here).
+- `Markers165Tests.inc`: the `.flp` demo import (needs a file outside the repo) and the export case
+  (`exportopts::makeRenderSong` is not ported).
+- `PatternBlocks170fTests.inc`: the cases that render or schedule (`RackState`, `scheduleSong`), the export
+  options, the key map, and the pattern-list edits whose Song operations (`insertPattern`, `movePattern`,
+  `clonePattern`) are not part of this API.
+- `AutoModes190paTests.inc` (RangeEdit): the render-plan half (`quickrender` is not ported).
+- `FlpExport171eTests.inc`: the other cases drive the whole `Song -> .flp` conversion and `flpexport`
+  helpers that are not public in the Rust module.
+- `Playlist189eTests.inc`: the track-shift half (`clipops::shift_clips_track` is not ported), source
+  selection (`clips_of_source` is not ported) and the header-drop cases (a separate track-modes API).
+- `TrackClips190neTests.inc`: the cases that need the engine, ProjectFile or the ALS/FLP exporters.
+- `Playlist189nTests.inc`: the piano-roll paint mode and editor-slot cases (UI layer).
+- `Comp177Tests.inc`: the remaining cases need renders, the FLP/ALS importers or the app's undo labels.
+- `Markers190svTests.inc`: `markers190sv_export_range` (`exportopts` is not ported).
+- `AudioEditToolsTests.inc`: the rendering / spectral cases (sample documents and DSP fixtures beyond a simple setup).
+- `Session168aTests.inc`: the parts, stand-ins and SHA-256 streaming cases (`SessionParts` / `StandIns` are not
+  ported); the guest-copy check inside the translated case is skipped for the same reason.
+- `Undo190spTests.inc`: the history / byte-count cases need SongBytes' internals. The C++ writes through
+  `a[0] = 9`; the Rust `IndexMut` goes through the read-only `access` path, so the test uses `edit()`, the
+  documented write path (the sharing assertions are unchanged).
+- `Blx190jrTests.inc`: `blx190jr_region_loop` and the `regionloop::run_of` check need `core/RegionLoop.h`, which
+  is not ported yet; `BlxImportOptions.relocations` and `blxSampleFile` are not exposed on the Rust API.
+
+## Investigated, nothing new added
+
+- `Pdc188e` / `Pdc190hq`: the cases drive `RackState` / `RackRenderer`; `compute_pdc` and the delay line are
+  already covered by lynx-core's unit tests.
+- `DawProject190jf`: most helpers (`colourOf`, VST preset/state text) are private in the Rust module; the ZIP
+  cases are already covered by `zip.rs`'s unit tests.
+- `Rea153` (Piano roll chord tools): its chord-detection case is already translated in
+  `piano_roll_tools.rs`'s unit tests.
+- `FlmImport190bs`: the C++ fixtures are raw FLM bytes built with test-only helpers; the Rust importer takes
+  a parsed `FlmProject`, so each case would need a hand-built project rather than a translation.
+- `Tracker190nw` / `Tracker190ob` / `Tracker190om`: no tracker-grid module is ported.
+- `FlmGmsynth190ab` (Gms): the FLM GMSynth engine and its data files are not ported.
+- `PianoRollScript190`: `PianoRollScript` is not ported (only the UI crate's porting note mentions it).

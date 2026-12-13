@@ -7,7 +7,7 @@
 
 use crate::flp_import::{kind_name, FlpImportReport};
 use crate::model::{
-    AutomationLane, AutomationTarget, ChannelInfo, ClipInfo, ClipKind, EffectInfo, InstrumentInfo, MemoryProject,
+    AutomationLane, AutomationTarget, ChannelInfo, ClipInfo, ClipKind, EffectInfo, EnvelopeInfo, InstrumentInfo, MemoryProject,
     MixerInsertInfo, NoteInfo, ParamValue, Params, PatternInfo, ProjectSink, SampleInfo, SongInfo, TrackInfo, TrackKind,
     ZoneInfo,
 };
@@ -128,6 +128,34 @@ pub fn project_xml(bytes: &[u8]) -> Result<String, String> {
         return Err("not an LMMS project".into());
     }
     Ok(text)
+}
+
+pub fn is_lmms_file_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".mmp") || n.ends_with(".mmpz")
+}
+
+pub fn lmms_extensions() -> &'static str {
+    "mmp;mmpz"
+}
+
+pub fn lmms_wildcards() -> &'static str {
+    "*.mmp;*.mmpz"
+}
+
+/// The LMMS version that saved the project ("1.2.2"); "" when the bytes are not an LMMS project.
+pub fn creator_version(bytes: &[u8]) -> String {
+    let Ok(text) = project_xml(bytes) else { return String::new() };
+    for root in ["<lmms-project", "<multimedia-project"] {
+        let Some(at) = text.find(root) else { continue };
+        let end = text[at..].find('>').map(|i| at + i).unwrap_or(text.len());
+        let head = &text[at..end];
+        let Some(v) = head.find("creatorversion=\"") else { return "LMMS".to_string() };
+        let rest = &head[v + 16..];
+        let Some(close) = rest.find('"') else { return "LMMS".to_string() };
+        return rest[..close].to_string();
+    }
+    String::new()
 }
 
 /// A parameter walk: every element with an id + value under `e` becomes a named parameter and its automation id.
@@ -331,7 +359,7 @@ pub fn import_lmms_into<S: ProjectSink>(
                 continue;
             }
             let Some(it) = inner.child("instrumenttrack") else { continue };
-            channel = add_instrument_track(sink, &mut report, &inner, &it, &mut targets, highest as usize).0;
+            channel = add_instrument_track(sink, &mut report, &inner, &it, &mut targets, highest as usize, options, bpm).0;
             let mut clips = inner.children("pattern");
             if clips.is_empty() {
                 clips = inner.children("midiclip");
@@ -364,7 +392,7 @@ pub fn import_lmms_into<S: ProjectSink>(
             0 => {
                 if let Some(it) = t.child("instrumenttrack") {
                     summary.instrument_tracks += 1;
-                    let (channel, _insert) = add_instrument_track(sink, &mut report, t, &it, &mut targets, highest as usize);
+                    let (channel, _insert) = add_instrument_track(sink, &mut report, t, &it, &mut targets, highest as usize, options, bpm);
                     for clip in t.children("pattern").iter().chain(t.children("midiclip").iter()) {
                         let pos = num_attr(clip, "pos", 0.0);
                         if pos < 0.0 {
@@ -539,6 +567,97 @@ fn pattern_length<S: ProjectSink>(_sink: &S, pattern: usize) -> i64 {
     4 * 48 * TICK_SCALE
 }
 
+/// LMMS's envelope knob law (`lmms::envelopeSeconds`): 5·|k|·k seconds.
+fn envelope_seconds(knob: f64) -> f64 {
+    5.0 * knob.abs() * knob
+}
+
+/// LMMS's track shaping (the `eldata` volume / cutoff envelopes and filter) as the model's envelope
+/// and named filter parameters. The sustain level is squared, as LMMS plays it.
+fn shaping(it: &Element, bpm: f64, params: &mut Params) -> Option<EnvelopeInfo> {
+    let el = it.child("eldata")?;
+    let seconds_to_ticks = |s: f64| (s.max(0.0) * bpm / 60.0 * 960.0).round() as i32;
+    let sustain_of = |e: &Element| {
+        if e.has_attr("sustain") || e.child("sustain").is_some() {
+            model(e, "sustain", 0.5)
+        } else {
+            1.0 - model(e, "sus", 0.5) // before 0.4 the sustain knob was reversed
+        }
+    };
+    let env_of = |e: &Element, square_sustain: bool| -> EnvelopeInfo {
+        let sus = sustain_of(e);
+        let level = if square_sustain { sus * sus } else { sus };
+        let t = |n: &str, d: f64| seconds_to_ticks(envelope_seconds(model(e, n, d)));
+        let pdel = t("pdel", 0.0);
+        let att = t("att", 0.0);
+        let hold = t("hold", 0.5);
+        let dec = seconds_to_ticks(envelope_seconds(model(e, "dec", 0.5) * (1.0 - sus)));
+        let rel = t("rel", 0.1);
+        let sustain = (level.clamp(0.0, 1.0) * 64.0).round() as i32;
+        EnvelopeInfo {
+            points: vec![(0, 0), (pdel, 0), (pdel + att, 64), (pdel + att + hold, 64), (pdel + att + hold + dec, sustain), (pdel + att + hold + dec + rel, 0)],
+            sustain,
+            loop_start: -1,
+            loop_end: -1,
+            enabled: true,
+        }
+    };
+    let mut volume_envelope = None;
+    if let Some(v) = el.child("elvol") {
+        if (model(&v, "amt", 0.0) * 1000.0).floor() != 0.0 {
+            volume_envelope = Some(env_of(&v, true));
+        }
+        if model(&v, "lamt", 0.0).abs() > 1e-6 {
+            params.insert("envelope_lfo_amount".into(), ParamValue::Float(model(&v, "lamt", 0.0)));
+        }
+    }
+    if model(&el, "fwet", 0.0) > 0.5 {
+        // LMMS's filter types to FL's channel filter (1 low-pass, 2 band-pass, 3 high-pass, 4 band-stop).
+        let ftype = model(&el, "ftype", 0.0) as i32;
+        let mapped = match ftype {
+            0 | 6 | 7 | 8 | 11 | 15 | 16 | 21 => 1,
+            2 | 3 | 9 | 12 | 17 => 2,
+            1 | 10 | 13 | 18 => 3,
+            4 | 19 => 4,
+            _ => 0,
+        };
+        if mapped > 0 {
+            let fcut = model(&el, "fcut", 14000.0);
+            params.insert("filter_type".into(), ParamValue::Float(mapped as f64));
+            params.insert("filter_frequency".into(), ParamValue::Float(fcut));
+            params.insert("filter_resonance".into(), ParamValue::Float(model(&el, "fres", 0.5)));
+            if let Some(c) = el.child("elcut") {
+                if model(&c, "amt", 0.0).abs() > 1e-6 {
+                    let amt = model(&c, "amt", 0.0);
+                    let peak = (fcut + 6000.0 * amt * amt.abs()).clamp(20.0, 20000.0);
+                    params.insert("filter_envelope_amount".into(), ParamValue::Float((peak / fcut.clamp(20.0, 20000.0)).log2()));
+                    let env = env_of(&c, false);
+                    params.insert(
+                        "filter_envelope".into(),
+                        ParamValue::Text(env.points.iter().map(|(t, v)| format!("{t}:{v}")).collect::<Vec<_>>().join(",")),
+                    );
+                }
+            }
+        }
+    }
+    volume_envelope
+}
+
+/// The most-used raw LMMS key under `track`'s clips (for Kicker's "from note" frequencies).
+fn most_used_key(track: &Element) -> Option<i32> {
+    fn walk(e: &Element, counts: &mut BTreeMap<i32, i32>) {
+        if e.name() == "note" && e.has_attr("key") {
+            *counts.entry(num_attr(e, "key", 57.0) as i32).or_insert(0) += 1;
+        }
+        for c in e.children("") {
+            walk(&c, counts);
+        }
+    }
+    let mut counts = BTreeMap::new();
+    walk(track, &mut counts);
+    counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k)
+}
+
 fn add_instrument_track<S: ProjectSink>(
     sink: &mut S,
     report: &mut FlpImportReport,
@@ -546,13 +665,18 @@ fn add_instrument_track<S: ProjectSink>(
     it: &Element,
     targets: &mut BTreeMap<String, AutomationTarget>,
     _highest_insert: usize,
+    options: &LmmsImportOptions,
+    bpm: f64,
 ) -> (usize, i32) {
     let name = if track.attr("name").is_empty() { "Instrument".to_string() } else { track.attr("name") };
     let mix = model(it, if it.has_attr("mixch") || it.child("mixch").is_some() { "mixch" } else { "fxch" }, 0.0) as i32;
     let mut params: Params = Params::new();
     let mut local_targets: BTreeMap<String, AutomationTarget> = BTreeMap::new();
     let mut counter = 0u32;
-    let device_kind;
+    let mut device_kind: String;
+    let mut zones: Vec<ZoneInfo> = Vec::new();
+    let mut sample_path = String::new();
+    let mut volume_envelope = shaping(it, bpm, &mut params);
     if let Some(instrument) = it.child("instrument") {
         let device = instrument.children("").first().cloned();
         device_kind = device.as_ref().map(|d| kind_name(d.name())).unwrap_or_else(|| "synth".into());
@@ -565,22 +689,127 @@ fn add_instrument_track<S: ProjectSink>(
             }
             collect_params(d, "", &mut params, &mut local_targets, AutomationTarget::ChannelParam { channel: 0, param: 0 }, &mut counter);
             params.insert("lmms_device".into(), ParamValue::Text(d.name().to_string()));
+            let tag = d.name().to_ascii_lowercase();
+            // The device conversions the boundary can express (the C++ builds engine state for the rest).
+            match tag.as_str() {
+                "tripleoscillator" | "tripleosc" => {
+                    device_kind = "3x_osc".into();
+                    let osc = |names: &[String]| -> f64 {
+                        names.iter().find_map(|n| d.has_attr(n).then(|| number(&d.attr(n), 0.0))).unwrap_or(0.0)
+                    };
+                    const SHAPES: [i32; 8] = [0, 1, 3, 2, 3, 4, 5, 6];
+                    let letters = ["a", "b", "c"];
+                    for k in 0..3 {
+                        let vol = osc(&[format!("vol{k}"), format!("osc{}_vol", k + 1)]);
+                        let wave = osc(&[format!("wavetype{k}"), format!("osc{}_wave", k + 1)]).clamp(0.0, 7.0) as usize;
+                        let pre = format!("oscillator_{}", letters[k]);
+                        params.insert(format!("{pre}_volume"), ParamValue::Float(vol / 100.0));
+                        params.insert(format!("{pre}_waveform").clone(), ParamValue::Float(SHAPES[wave] as f64));
+                        params.insert(format!("{pre}_waveform_raw"), ParamValue::Float(wave as f64));
+                        params.insert(format!("{pre}_coarse"), ParamValue::Float(osc(&[format!("coarse{k}")]).round()));
+                        params.insert(format!("{pre}_fine_left"), ParamValue::Float(osc(&[format!("finel{k}")]).round()));
+                        params.insert(format!("{pre}_fine_right"), ParamValue::Float(osc(&[format!("finer{k}")]).round()));
+                        params.insert(format!("{pre}_pan"), ParamValue::Float(osc(&[format!("pan{k}")]) / 100.0));
+                        params.insert(format!("{pre}_stereo_phase"), ParamValue::Float(osc(&[format!("stphdetun{k}")])));
+                        if wave == 7 && sample_path.is_empty() {
+                            if let Some(p) = resolved_sample(options, &d.attr(&format!("userwavefile{k}"))) {
+                                sample_path = p;
+                            }
+                        }
+                    }
+                    params.insert("modulation_algorithm_1".into(), ParamValue::Float(osc(&["modalgo1".into()])));
+                    params.insert("modulation_algorithm_2".into(), ParamValue::Float(osc(&["modalgo2".into()])));
+                }
+                "audiofileprocessor" => {
+                    device_kind = "sampler".into();
+                    let src = d.attr("src");
+                    if src.to_ascii_lowercase().ends_with(".ds") {
+                        report.not_reproduced("LMMS AudioFileProcessor DrumSynth (.ds) patch (not rendered)", 1);
+                    } else if !src.is_empty() {
+                        let resolved = resolved_sample(options, &src);
+                        let path = resolved.clone().unwrap_or_else(|| src.clone());
+                        let sample = sink.add_sample(SampleInfo {
+                            name: file_name(&src).to_string(),
+                            path: Some(path.clone()),
+                            data: resolved.as_ref().and_then(|p| options.files.get(p).cloned()),
+                            ..Default::default()
+                        });
+                        // AFP plays at its own pitch on the track's base note: the sampler root is 9 semitones down.
+                        zones.push(ZoneInfo { sample, tune: -900.0, ..Default::default() });
+                        sample_path = path;
+                        let amp = model(d, "amp", 100.0).max(0.0) / 100.0;
+                        if amp > 0.0 {
+                            params.insert("gain_db".into(), ParamValue::Float((20.0 * amp.log10()).clamp(-24.0, 24.0)));
+                        }
+                        if model(d, "looped", 0.0) > 0.0 {
+                            report.not_reproduced("LMMS AudioFileProcessor loop (the sample's length is not known)", 1);
+                        }
+                        if model(d, "stutter", 0.0) > 0.5 {
+                            report.not_reproduced("LMMS AudioFileProcessor: continue the sample across notes (stutter)", 1);
+                        }
+                    }
+                }
+                "kicker" => {
+                    device_kind = "kick".into();
+                    let base = model(it, "basenote", 57.0);
+                    let note_hz = most_used_key(track).map(|k| 440.0 * 2f64.powf((k as f64 - base) / 12.0)).unwrap_or(440.0);
+                    let start = if model(d, "startnote", 0.0) > 0.5 { note_hz } else { model(d, "startfreq", 150.0) };
+                    let end = if model(d, "endnote", 0.0) > 0.5 { note_hz } else { model(d, "endfreq", 40.0) };
+                    let decay = model(d, "decay", 440.0);
+                    let env = model(d, "env", 0.163).max(0.01);
+                    let slope = model(d, "slope", 0.06).max(0.001);
+                    // LMMS's sweep/level fall 20 dB at decay·0.9^(1/slope|env); LYNX's Kick falls 60 dB in its decay.
+                    let sweep20 = decay * 0.9f64.powf(1.0 / slope);
+                    let amp20 = decay * 0.9f64.powf(1.0 / env);
+                    params.insert("max_freq".into(), ParamValue::Float(start.max(end)));
+                    params.insert("min_freq".into(), ParamValue::Float(start.min(end)));
+                    params.insert("pitch_decay".into(), ParamValue::Float((3.0 * sweep20).clamp(1.0, 5000.0)));
+                    params.insert("amp_decay".into(), ParamValue::Float((3.0 * amp20).min(decay).clamp(5.0, 5000.0)));
+                    params.insert("level".into(), ParamValue::Float(70.0));
+                    if model(d, "dist", 0.8) > 1.0 || model(d, "distend", 0.8) > 1.0 || model(d, "noise", 0.0) > 0.0 || model(d, "click", 0.4) > 0.0 {
+                        report.approximated("LMMS Kicker: distortion, noise and click (LYNX's Kick: a clean sweep)", 1);
+                    }
+                }
+                "sf2player" => {
+                    device_kind = "soundfont".into();
+                    if let Some(p) = resolved_sample(options, &d.attr("src")) {
+                        sample_path = p;
+                    }
+                }
+                "vestige" => {
+                    let plugin = d.attr("plugin");
+                    if !plugin.is_empty() {
+                        let stem = file_name(&plugin).rsplit('.').last().unwrap_or(&plugin).to_string();
+                        let stem = if plugin.contains('.') { file_name(&plugin).rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(stem) } else { stem };
+                        device_kind = kind_name(&stem);
+                        params.insert("plugin_name".into(), ParamValue::Text(stem));
+                    }
+                }
+                "zynaddsubfx" => {
+                    device_kind = "sampler".into();
+                    report.not_reproduced("LMMS ZynAddSubFX (no equivalent: an empty Sampler)", 1);
+                }
+                _ => {}
+            }
         }
     } else {
         device_kind = "synth".into();
     }
+    let _ = &mut volume_envelope;
     let volume = model(it, "vol", 100.0).max(0.0) / 100.0;
     let pan = (model(it, "pan", 0.0) / 100.0).clamp(-1.0, 1.0) as f32;
     let instrument = sink.add_instrument(InstrumentInfo {
         name: name.clone(),
         kind: device_kind.clone(),
-        zones: Vec::new(),
+        zones,
         parameters: params,
+        volume_envelope: volume_envelope.take(),
         ..Default::default()
     });
     let channel = sink.add_channel(ChannelInfo {
         name: name.clone(),
         instrument: Some(instrument),
+        sample_path,
         mixer_track: mix,
         volume: volume as f32,
         pan,
@@ -621,7 +850,11 @@ fn notes_of(clip: &Element, channel: usize, clip_len: i64, base_note: i32) -> Ve
             start,
             length,
             key: key.clamp(0, 127),
-            velocity: (num_attr(&n, "vol", 100.0).max(0.0) as f32 / 100.0).clamp(0.0, 1.0),
+            // FL's velocity law: (11^(1.28·v) − 1)/10 = the LMMS percentage gain
+            velocity: {
+                let g = num_attr(&n, "vol", 100.0).max(0.0) / 100.0;
+                if g <= 0.0 { 0.0 } else { ((10.0 * g + 1.0).ln() / (1.28 * 11f64.ln())).clamp(0.0, 1.0) as f32 }
+            },
             pan: (num_attr(&n, "pan", 0.0) as f32 / 100.0).clamp(-1.0, 1.0),
             channel,
             ..Default::default()
@@ -697,7 +930,7 @@ mod tests {
         assert_eq!(song.info.comments, "Hello world");
         assert_eq!(song.tracks.len(), 3);
         assert_eq!(song.channels.len(), 2);
-        assert_eq!(song.instruments[0].kind, "tripleosc");
+        assert_eq!(song.instruments[0].kind, "3x_osc");
         assert_eq!(song.instruments[0].parameters["osc1_vol"], ParamValue::Float(100.0));
         assert_eq!(song.instruments[0].parameters["osc2_vol"], ParamValue::Float(50.0));
 
@@ -735,9 +968,98 @@ mod tests {
         assert_eq!(song.tracks.len(), 3);
     }
 
+    // Translated from Lmms190txTests.inc (round 190tx): the device conversions and note laws.
+    fn project_with(track_body: &str, files: &[(&str, Vec<u8>)]) -> (MemoryProject, FlpImportReport) {
+        let xml = format!(
+            r#"<?xml version="1.0"?><lmms-project version="1.0" type="song" creatorversion="LMMS 1.2.2"><head bpm="120" mastervol="100"/><song><trackcontainer><track type="0" name="T" muted="0">{track_body}</track></trackcontainer><mixer><fxchannel num="0" name="Master" volume="1"/></mixer></song></lmms-project>"#
+        );
+        let mut o = LmmsImportOptions { folder: "/proj".into(), ..Default::default() };
+        for (k, v) in files {
+            o.files.insert(k.to_string(), v.clone());
+        }
+        let (song, report, _) = import_lmms(xml.as_bytes(), &o).unwrap();
+        (song, report)
+    }
+
+    #[test]
+    fn tripleoscillator_becomes_3x_osc_params_and_shaping_envelope() {
+        let body = r#"<instrumenttrack vol="100" pan="0" fxch="0" basenote="57">
+          <instrument name="tripleoscillator"><tripleoscillator vol0="50" vol1="25" vol2="25" pan0="0" pan1="0" pan2="-100" coarse0="0" coarse1="-12" coarse2="12" finel0="0" finer0="10" finel1="0" finer1="0" finel2="0" finer2="0" stphdetun0="90" stphdetun1="0" stphdetun2="0" wavetype0="2" wavetype1="3" wavetype2="0" modalgo1="2" modalgo2="2"/></instrument>
+          <eldata fres="2" ftype="1" fcut="1500" fwet="1"><elvol pdel="0" att="0.2" hold="0.1" dec="0.4" sustain="0.6" rel="0.3" amt="1"/><elcut amt="0"/><elres amt="0"/></eldata>
+         </instrumenttrack>
+         <pattern pos="0" len="192"><note pos="0" len="48" key="57" vol="100" pan="0"/></pattern>"#;
+        let (song, _) = project_with(body, &[]);
+        let inst = &song.instruments[0];
+        assert_eq!(inst.kind, "3x_osc");
+        assert_eq!(inst.parameters["oscillator_a_waveform"], ParamValue::Float(3.0)); // LMMS saw -> 3
+        assert_eq!(inst.parameters["oscillator_b_waveform"], ParamValue::Float(2.0)); // LMMS square -> 2
+        assert_eq!(inst.parameters["oscillator_c_waveform"], ParamValue::Float(0.0));
+        assert_eq!(inst.parameters["oscillator_b_coarse"], ParamValue::Float(-12.0));
+        assert_eq!(inst.parameters["oscillator_a_fine_right"], ParamValue::Float(10.0));
+        assert_eq!(inst.parameters["oscillator_c_pan"], ParamValue::Float(-1.0));
+        assert_eq!(inst.parameters["oscillator_a_stereo_phase"], ParamValue::Float(90.0));
+        assert_eq!(inst.parameters["filter_type"], ParamValue::Float(3.0)); // LMMS HiPass -> FL high-pass
+        assert_eq!(inst.parameters["filter_frequency"], ParamValue::Float(1500.0));
+        let env = inst.volume_envelope.as_ref().expect("volume envelope");
+        // 120 BPM: attack 5·0.2²=0.2 s = 384 ticks; sustain 0.6² → 23 of 64
+        assert_eq!(env.points[2], (384, 64));
+        assert_eq!(env.sustain, 23);
+    }
+
+    #[test]
+    fn audiofileprocessor_and_kicker_conversions() {
+        let afp = r#"<instrumenttrack vol="100" pan="0" fxch="0"><instrument name="audiofileprocessor"><audiofileprocessor src="loops/a.wav" sframe="0.25" eframe="0.75" lframe="0.5" looped="1" amp="400" reversed="1" stutter="0"/></instrument></instrumenttrack>"#;
+        let (song, report) = project_with(afp, &[("loops/a.wav", vec![1, 2, 3])]);
+        let inst = &song.instruments[0];
+        assert_eq!(inst.kind, "sampler");
+        assert_eq!(inst.zones.len(), 1);
+        assert_eq!(song.samples[inst.zones[0].sample].path.as_deref(), Some("loops/a.wav"));
+        assert_eq!(inst.zones[0].tune, -900.0);
+        let gain_db = inst.parameters["gain_db"].as_f64().unwrap();
+        assert!((gain_db - 12.0412).abs() < 1e-3, "{gain_db}");
+        assert!(report.not_reproduced.keys().any(|k| k.contains("loop")), "{:?}", report.not_reproduced);
+
+        let kick = r#"<instrumenttrack vol="100" pan="0" fxch="0"><instrument name="kicker"><kicker startfreq="200" endfreq="50" decay="300" dist="0.8" distend="0.8" env="0.2" noise="0" click="0" slope="0.1" startnote="0" endnote="0"/></instrument></instrumenttrack>"#;
+        let (song, _) = project_with(kick, &[]);
+        let inst = &song.instruments[0];
+        assert_eq!(inst.kind, "kick");
+        assert_eq!(inst.parameters["max_freq"], ParamValue::Float(200.0));
+        assert_eq!(inst.parameters["min_freq"], ParamValue::Float(50.0));
+        assert!(inst.parameters["amp_decay"].as_f64().unwrap() <= 300.0);
+        assert_eq!(inst.parameters["level"], ParamValue::Float(70.0));
+    }
+
+    #[test]
+    fn note_velocity_uses_the_fl_law() {
+        let body = r#"<instrumenttrack vol="100" pan="0" fxch="0"><instrument name="tripleoscillator"><tripleoscillator vol0="50"/></instrument></instrumenttrack>
+         <pattern pos="0" len="192"><note pos="0" len="48" key="57" vol="100" pan="0"/><note pos="48" len="48" key="69" vol="200" pan="-50"/></pattern>"#;
+        let (song, _) = project_with(body, &[]);
+        let notes = &song.patterns[0].notes;
+        assert!((notes[0].velocity - 0.78125).abs() < 1e-4, "{}", notes[0].velocity);
+        let v = notes[1].velocity as f64;
+        assert!(((11f64.powf(1.28 * v) - 1.0) / 10.0 - 2.0).abs() < 1e-4);
+        assert!((notes[1].pan + 0.5).abs() < 1e-6);
+    }
+
     #[test]
     fn rejects_a_non_project() {
         assert!(import_lmms(b"<html/>", &options()).is_err());
         assert!(import_lmms(b"short", &options()).is_err());
+    }
+
+    #[test]
+    fn file_name_helpers_and_creator_version() {
+        assert!(is_lmms_file_name("song.mmp"));
+        assert!(is_lmms_file_name("SONG.MMPZ"));
+        assert!(!is_lmms_file_name("song.flp"));
+        assert_eq!(lmms_extensions(), "mmp;mmpz");
+        assert_eq!(lmms_wildcards(), "*.mmp;*.mmpz");
+
+        assert_eq!(creator_version(MMP.as_bytes()), "LMMS 1.2.2");
+        assert_eq!(creator_version(b"not a project"), "");
+
+        let mut z = (MMP.len() as u32).to_be_bytes().to_vec();
+        z.extend_from_slice(&crate::inflate::zlib_stored(MMP.as_bytes()));
+        assert_eq!(creator_version(&z), "LMMS 1.2.2");
     }
 }

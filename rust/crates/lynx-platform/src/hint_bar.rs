@@ -2,7 +2,7 @@
 //! two lines, and the posted / notice hint state. Port of the JUCE-free logic of `src/ui/HintBar.cpp` (plus the
 //! header-only `src/core/HintMarkup.h` it reads); the bar's paint and its JUCE tooltip window are host glue.
 
-use crate::value_control::{Hint, HintMark};
+use crate::value_control::Hint;
 use crate::window_places::Rect;
 
 // --- markup (core/HintMarkup.h) ------------------------------------------------------------------
@@ -337,6 +337,7 @@ pub fn quick_tip_bounds(tip: &str, target: Rect, area: Rect, measure: impl Fn(&s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value_control::HintMark;
 
     fn measure(text: &str, key: bool) -> f32 {
         text.chars().count() as f32 * if key { 8.0 } else { 7.0 }

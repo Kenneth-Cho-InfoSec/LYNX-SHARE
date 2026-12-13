@@ -1,0 +1,20 @@
+[package]
+name = "lynx-tools-e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-effect-registry = { workspace = true }
+lynx-formats = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-dsp = { workspace = true }
+lynx-dsp-b = { workspace = true }
+lynx-dsp-c = { workspace = true }
+lynx-dsp-e = { workspace = true }
+lynx-dsp-f = { workspace = true }
+lynx-fx = { workspace = true }
+lynx-physmod = { workspace = true }
+lynx-pluginmodel = { workspace = true }
+lynx-core-d = { workspace = true }

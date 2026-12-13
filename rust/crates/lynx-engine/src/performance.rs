@@ -842,3 +842,62 @@ pub fn recorded_clip(song: &Song, pass: &RecordedPass, out: &mut Clip) -> bool {
     out.offset = clip.offset + pass.offset.round() as i64;
     true
 }
+
+/// Schedules the Player's passes of this block (after the song), one clip played once where it is.
+pub fn schedule_performance(
+    song: &Song,
+    player: &Player,
+    clock: f64,
+    num_samples: i32,
+    tps: f64,
+    out: &mut lynx_core::song::scheduler::EventBuffer,
+    index: Option<&lynx_core::song::scheduler::ScheduleIndex>,
+    fill: bool,
+) {
+    if player.virtual_count() == 0 {
+        return;
+    }
+    for i in 0..player.virtual_count() {
+        let v = player.virtual_clip(i);
+        lynx_core::song::scheduler::schedule_single_clip(
+            song,
+            &v.clip,
+            v.playlist_index,
+            clock,
+            num_samples,
+            tps,
+            out,
+            index,
+            v.pass,
+            fill,
+        );
+    }
+    out.sort_by_offset();
+}
+
+/// FL's Tools > Macros > Prepare for performance mode: makes room for a launch grid before the song.
+pub fn prepare_for_performance(song: &mut Song, count: i32, spacing: i64) {
+    use lynx_core::song::chordlane;
+    use lynx_core::song::noteedit;
+    use lynx_core::song::project::PlayMode;
+    use lynx_core::song::sections;
+    use lynx_core::song::Marker;
+
+    let count = count.clamp(1, 256);
+    let spacing = spacing.max(1);
+    let zone = count as i64 * spacing;
+    // noteedit::insertTime (clips and markers), then the Sections and Chord lanes
+    {
+        let mut markers = std::mem::take(song.markers());
+        noteedit::insert_time(song.playlist.edit(), &mut markers, 0, zone);
+        *song.markers() = markers;
+    }
+    sections::insert_time(song.sections(), 0, zone);
+    chordlane::insert_time(song.chords(), 0, zone);
+    for k in 0..count {
+        song.add_marker(Marker { tick: k as i64 * spacing, name: (k + 1).to_string(), ..Default::default() });
+    }
+    song.add_marker(Marker { tick: zone, name: "Start".into(), action: Marker::SONG_START, ..Default::default() });
+    song.performance_mode = true;
+    song.mode = PlayMode::Song;
+}

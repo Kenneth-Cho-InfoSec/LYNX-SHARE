@@ -40,19 +40,264 @@ fn elem_value(e: &Element, fallback: f64) -> f64 {
     }
 }
 
-fn colour_of(text: &str) -> u32 {
-    // DAWproject colours are #RRGGBB / #AARRGGBB.
+/// DAWproject colour (#RRGGBB / #AARRGGBB) as 0xAARRGGBB (0 = none / invalid).
+pub fn colour_of(text: &str) -> u32 {
     let t = text.trim().trim_start_matches('#');
+    if !t.bytes().all(|b| b.is_ascii_hexdigit()) || (t.len() != 6 && t.len() != 8) {
+        return 0;
+    }
     u32::from_str_radix(t, 16).map(|v| if t.len() <= 6 { 0xFF00_0000 | v } else { v }).unwrap_or(0)
 }
 
+/// 0xAARRGGBB as a DAWproject #RRGGBB colour.
+pub fn colour_text(argb: u32) -> String {
+    format!("#{:06x}", argb & 0x00FF_FFFF)
+}
+
 /// A volume in DAWproject's unit as a linear gain.
-pub fn gain_of_volume(value: f64, unit: &str, max: f64) -> f64 {
+pub fn gain_of_volume(value: f64, unit: &str, _max: f64) -> f64 {
     match unit {
-        "decibel" => 10f64.powf(value / 20.0),
-        "normalized" => value * max,
-        _ => value,
+        "decibel" => {
+            if value <= -200.0 {
+                0.0
+            } else {
+                10f64.powf(value / 20.0)
+            }
+        }
+        "percent" => value / 100.0,
+        _ => value.max(0.0), // linear (and normalized read as linear gain)
     }
+}
+
+/// A DAWproject pan value as -1..1.
+pub fn pan_of_value(value: f64, unit: &str, min: f64, max: f64) -> f64 {
+    let p = match unit {
+        "percent" => {
+            if min < 0.0 {
+                value / 100.0
+            } else {
+                value / 50.0 - 1.0
+            }
+        }
+        "normalized" => {
+            if max > min && !(min == 0.0 && max == 1.0) {
+                2.0 * (value - min) / (max - min) - 1.0
+            } else {
+                value * 2.0 - 1.0
+            }
+        }
+        "" if min >= 0.0 => {
+            if max > min && !(min == 0.0 && max == 1.0) {
+                2.0 * (value - min) / (max - min) - 1.0
+            } else {
+                value * 2.0 - 1.0
+            }
+        }
+        _ => value,
+    };
+    p.clamp(-1.0, 1.0)
+}
+
+/// A 16-byte COM VST3 class id as 32 uppercase hex digits (FUID order).
+pub fn vst3_class_id_text(class_id: [u8; 16]) -> String {
+    let f = crate::als::vst3_fields(class_id);
+    format!("{:08X}{:08X}{:08X}{:08X}", f[0] as u32, f[1] as u32, f[2] as u32, f[3] as u32)
+}
+
+/// Parses a 32-hex-digit (braces/dashes allowed) VST3 class id into 16 COM bytes.
+pub fn vst3_class_id_from_text(text: &str) -> Option<[u8; 16]> {
+    let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut f = [0i32; 4];
+    for k in 0..4 {
+        let v = u32::from_str_radix(&hex[k * 8..(k + 1) * 8], 16).ok()?;
+        f[k] = v as i32;
+    }
+    Some(crate::als::vst3_class_id(f))
+}
+
+/// Writes a Steinberg `.vstpreset` container (header + Comp + Cont + List).
+pub fn write_vst_preset(class_id: [u8; 16], component: &[u8], controller: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48 + component.len() + controller.len() + 8 + 40);
+    out.extend_from_slice(b"VST3");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(vst3_class_id_text(class_id).as_bytes());
+    let list_at = (48 + component.len() + controller.len()) as u64;
+    out.extend_from_slice(&list_at.to_le_bytes());
+    out.extend_from_slice(component);
+    out.extend_from_slice(controller);
+    out.extend_from_slice(b"List");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(b"Comp");
+    out.extend_from_slice(&48u64.to_le_bytes());
+    out.extend_from_slice(&(component.len() as u64).to_le_bytes());
+    out.extend_from_slice(b"Cont");
+    out.extend_from_slice(&((48 + component.len()) as u64).to_le_bytes());
+    out.extend_from_slice(&(controller.len() as u64).to_le_bytes());
+    out
+}
+
+/// Reads a Steinberg `.vstpreset` container into `(class_id, component, controller)`.
+pub fn read_vst_preset(f: &[u8]) -> Option<([u8; 16], Vec<u8>, Vec<u8>)> {
+    if f.len() < 48 || &f[0..4] != b"VST3" {
+        return None;
+    }
+    let class_id = std::str::from_utf8(&f[8..40]).ok().and_then(vst3_class_id_from_text).unwrap_or([0u8; 16]);
+    let list_at = u64::from_le_bytes(f[40..48].try_into().ok()?) as usize;
+    if list_at > f.len() || f.len() - list_at < 8 || &f[list_at..list_at + 4] != b"List" {
+        return None;
+    }
+    let count = u32::from_le_bytes(f[list_at + 4..list_at + 8].try_into().ok()?);
+    let mut component = Vec::new();
+    let mut controller = Vec::new();
+    let mut at = list_at + 8;
+    for _ in 0..count {
+        if at + 20 > f.len() {
+            break;
+        }
+        let offset = u64::from_le_bytes(f[at + 4..at + 12].try_into().ok()?) as usize;
+        let size = u64::from_le_bytes(f[at + 12..at + 20].try_into().ok()?) as usize;
+        if offset > f.len() || size > f.len() - offset {
+            return None;
+        }
+        let slice = &f[offset..offset + size];
+        if &f[at..at + 4] == b"Comp" {
+            component = slice.to_vec();
+        } else if &f[at..at + 4] == b"Cont" {
+            controller = slice.to_vec();
+        }
+        at += 20;
+    }
+    Some((class_id, component, controller))
+}
+
+/// Builds FL's VST3 wrapper state record (version 1 + 64-byte head + Comp + Cont).
+pub fn fl_vst3_state(component: &[u8], controller: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let push_record = |out: &mut Vec<u8>, id: u32, bytes: &[u8]| {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    let mut head = [0u8; 64];
+    head[0] = 1;
+    push_record(&mut out, 1, &head);
+    push_record(&mut out, 3, component);
+    push_record(&mut out, 2, controller);
+    out
+}
+
+/// A clip's pass over its content (`at`: clip-relative start, `[from, to)` in content beats).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pass {
+    pub at: f64,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// Unrolls a clip's loop passes over `[play_start, ...)` for `duration` beats.
+pub fn passes_of(duration: f64, play_start: f64, loop_enabled: bool, loop_start: f64, loop_end: f64) -> Vec<Pass> {
+    let mut out = Vec::new();
+    if !(duration > 1e-12) {
+        return out;
+    }
+    if !loop_enabled || loop_end <= loop_start + 1e-9 || play_start >= loop_end - 1e-12 {
+        out.push(Pass { at: 0.0, from: play_start, to: play_start + duration });
+        return out;
+    }
+    let mut at = 0.0;
+    let mut from = play_start;
+    while at < duration - 1e-9 && out.len() < 4096 {
+        let to = loop_end.min(from + (duration - at));
+        out.push(Pass { at, from, to });
+        at += to - from;
+        from = loop_start;
+    }
+    out
+}
+
+/// Format of a foreign plugin referenced in a DAWproject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignPluginFormat {
+    Vst2,
+    Vst3,
+    Clap,
+}
+
+/// A foreign plugin entry extracted from a DAWproject XML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignPluginUse {
+    pub format: ForeignPluginFormat,
+    pub name: String,
+    pub has_class_id: bool,
+    pub class_id: [u8; 16],
+    pub vst2_id: u32,
+    pub clap_id: String,
+    pub instrument: bool,
+}
+
+fn collect_foreign_plugins(e: &Element, out: &mut Vec<ForeignPluginUse>) {
+    for c in e.children("") {
+        let n = c.name();
+        if n == "Vst2Plugin" || n == "Vst3Plugin" || n == "ClapPlugin" {
+            let name = c.attr("deviceName");
+            let id = c.attr("deviceID");
+            let instrument = c.attr("deviceRole") == "instrument";
+            let entry = match n {
+                "Vst3Plugin" => {
+                    let parsed = vst3_class_id_from_text(&id);
+                    ForeignPluginUse {
+                        format: ForeignPluginFormat::Vst3,
+                        name,
+                        has_class_id: parsed.is_some(),
+                        class_id: parsed.unwrap_or([0u8; 16]),
+                        vst2_id: 0,
+                        clap_id: String::new(),
+                        instrument,
+                    }
+                }
+                "Vst2Plugin" => ForeignPluginUse {
+                    format: ForeignPluginFormat::Vst2,
+                    name,
+                    has_class_id: false,
+                    class_id: [0u8; 16],
+                    vst2_id: id.parse::<i64>().unwrap_or(0) as u32,
+                    clap_id: String::new(),
+                    instrument,
+                },
+                _ => ForeignPluginUse {
+                    format: ForeignPluginFormat::Clap,
+                    name,
+                    has_class_id: false,
+                    class_id: [0u8; 16],
+                    vst2_id: 0,
+                    clap_id: id,
+                    instrument,
+                },
+            };
+            out.push(entry);
+            continue;
+        }
+        collect_foreign_plugins(&c, out);
+    }
+}
+
+/// Lists every VST2 / VST3 / CLAP plugin referenced by a DAWproject archive.
+pub fn daw_project_foreign_plugins(bytes: &[u8]) -> Vec<ForeignPluginUse> {
+    let mut out = Vec::new();
+    let Ok(reader) = zip::Reader::open(bytes) else { return out };
+    let Ok(project) = reader.extract_name("project.xml", 512 << 20) else { return out };
+    let Ok(text) = String::from_utf8(project) else { return out };
+    let mut doc = Document::default();
+    if doc.parse(text).is_ok() {
+        if let Some(root) = doc.root() {
+            collect_foreign_plugins(&root, &mut out);
+        }
+    }
+    out
 }
 
 struct Import<'a> {
@@ -124,7 +369,7 @@ impl<'a> Import<'a> {
         let mut instrument = None;
         let mut slot = 0usize;
         for device in devices.children("") {
-            if matches!(device.name(), "Devices" | "Device") {
+            if device.name() == "Devices" {
                 continue;
             }
             let name = if device.has_attr("deviceName") {
@@ -135,10 +380,32 @@ impl<'a> Import<'a> {
                 device.name().to_string()
             };
             let mut params = Params::new();
-            self.device_params(&device, "", &mut params);
+            if let Some(lp) = device.child("LynxParams") {
+                // Our exporter's exact parameter spelling.
+                for p in lp.children("Param") {
+                    let raw = p.attr("value");
+                    let value = match p.attr("type").as_str() {
+                        "int" => ParamValue::Int(raw.parse().unwrap_or(0)),
+                        "bool" => ParamValue::Bool(raw == "true"),
+                        "bytes" => ParamValue::Bytes(crate::als::hex_decode(&raw)),
+                        "text" => ParamValue::Text(raw),
+                        _ => raw.parse::<f64>().map(ParamValue::Float).unwrap_or(ParamValue::Text(raw)),
+                    };
+                    params.insert(p.attr("name"), value);
+                }
+            } else {
+                self.device_params(&device, "", &mut params);
+            }
             params.insert("daw_device".into(), ParamValue::Text(device.name().to_string()));
-            let kind = kind_name(&name);
-            if notes && instrument.is_none() {
+            let kind = if device.has_attr("LynxKind") && !device.attr("LynxKind").is_empty() {
+                device.attr("LynxKind")
+            } else {
+                kind_name(&name)
+            };
+            // A device's role says what it is; without one, a notes channel's first device is its instrument.
+            let role = device.attr("deviceRole");
+            let as_instrument = role == "instrument" || (notes && role != "audioFX" && instrument.is_none());
+            if as_instrument && instrument.is_none() {
                 let id = sink.add_instrument(InstrumentInfo { name: name.clone(), kind: kind.clone(), parameters: params, ..Default::default() });
                 instrument = Some(id);
             } else {
@@ -192,10 +459,18 @@ impl<'a> Import<'a> {
 
         let notes = content.contains("notes");
         let audio = content.contains("audio");
+        let track_muted = channel
+            .as_ref()
+            .and_then(|ch| ch.child("Mute"))
+            .map(|v| v.has_attr("value") && v.attr("value") == "true")
+            .unwrap_or(false);
         let row = sink.add_track(TrackInfo {
             name: name.clone(),
             audio,
-            kind: if notes {
+            muted: track_muted,
+            kind: if folder {
+                TrackKind::Group
+            } else if notes {
                 TrackKind::Instrument
             } else if audio {
                 TrackKind::Audio
@@ -290,6 +565,7 @@ impl<'a> Import<'a> {
                     let saved_length: i64 = e.attr("patLength").parse().unwrap_or(0);
                     let mut pattern = PatternInfo {
                         name: if e.attr("name").is_empty() { "Notes".into() } else { e.attr("name") },
+                        colour: e.has_attr("colour").then(|| colour_of(&e.attr("colour"))).filter(|c| *c != 0),
                         length_ticks: if saved_length > 0 { saved_length } else { (duration * 960.0).round() as i64 },
                         ..Default::default()
                     };
@@ -316,16 +592,28 @@ impl<'a> Import<'a> {
                         }
                         pattern.sort_notes();
                         let pid = sink.add_pattern(pattern);
-                        let mut clip = ClipInfo {
-                            kind: ClipKind::Pattern,
-                            track: row,
-                            pattern: Some(pid),
-                            start: (time * 960.0).round() as i64,
-                            length: (duration * 960.0).round() as i64,
-                            ..Default::default()
-                        };
-                        clip_extra(&mut clip);
-                        sink.add_clip(clip);
+                        let play_start = num_attr(e, "playStart", 0.0);
+                        let has_loop = e.has_attr("loopStart") && e.has_attr("loopEnd");
+                        let passes = passes_of(
+                            duration,
+                            play_start,
+                            has_loop,
+                            num_attr(e, "loopStart", 0.0),
+                            num_attr(e, "loopEnd", 0.0),
+                        );
+                        for pass in passes {
+                            let mut clip = ClipInfo {
+                                kind: ClipKind::Pattern,
+                                track: row,
+                                pattern: Some(pid),
+                                start: ((time + pass.at) * 960.0).round() as i64,
+                                length: ((pass.to - pass.from) * 960.0).round() as i64,
+                                ..Default::default()
+                            };
+                            clip_extra(&mut clip);
+                            clip.offset = (pass.from * 960.0).round() as i64;
+                            sink.add_clip(clip);
+                        }
                     } else {
                         report.not_reproduced("Notes on a track without an instrument", 1);
                     }
@@ -384,7 +672,10 @@ impl<'a> Import<'a> {
                         sink.add_marker(crate::model::MarkerInfo {
                             tick: (num_attr(&m, "time", 0.0) * 960.0).round() as i64,
                             name: m.attr("name"),
-                            ..Default::default()
+                            action: crate::als_import::marker_action_from(&m.attr("LynxAction")),
+                            numerator: m.attr("LynxNumerator").parse().unwrap_or(0),
+                            denominator: m.attr("LynxDenominator").parse().unwrap_or(0),
+                            arrangement: m.attr("LynxArrangement").parse().unwrap_or(0),
                         });
                     }
                 }
@@ -399,7 +690,10 @@ impl<'a> Import<'a> {
                 sink.add_marker(crate::model::MarkerInfo {
                     tick: (num_attr(&m, "time", 0.0) * 960.0).round() as i64,
                     name: m.attr("name"),
-                    ..Default::default()
+                    action: crate::als_import::marker_action_from(&m.attr("LynxAction")),
+                    numerator: m.attr("LynxNumerator").parse().unwrap_or(0),
+                    denominator: m.attr("LynxDenominator").parse().unwrap_or(0),
+                    arrangement: m.attr("LynxArrangement").parse().unwrap_or(0),
                 });
             }
         }
@@ -458,6 +752,10 @@ pub fn import_daw_project_into<S: ProjectSink>(
         info.numerator = num_attr(&ts, "numerator", 4.0) as i32;
         info.denominator = num_attr(&ts, "denominator", 4.0) as i32;
     }
+    if let Some(t) = transport.as_ref() {
+        info.key_root = t.attr("LynxKeyRoot").parse().unwrap_or(-1);
+        info.key_minor = t.attr("LynxKeyMinor") == "true";
+    }
     sink.set_info(info);
 
     // The MemoryProject-only helpers of the importer (effects on inserts) need the concrete sink; the
@@ -497,6 +795,15 @@ pub fn import_daw_project_into<S: ProjectSink>(
         }
         if let Some(markers) = arrangement.child("Markers") {
             imp.read_timeline(&mut memory, &mut report, &markers, "");
+        }
+        if let Some(sections) = arrangement.child("Sections") {
+            for s in sections.children("Section") {
+                memory.sections.push(crate::model::SectionInfo {
+                    start: s.attr("start").parse().unwrap_or(0),
+                    length: s.attr("length").parse().unwrap_or(0),
+                    name: s.attr("name"),
+                });
+            }
         }
     }
     // Hand everything the MemoryProject collected to the caller's sink.
@@ -547,21 +854,84 @@ fn xml_escape(s: &str) -> String {
     crate::xml::escape(s)
 }
 
+/// One device in the `<Devices>` list, in the shape the C++ exporter writes (`<Device>` with a
+/// `deviceRole` and an `Enabled` child); the parameters ride on `LynxParams` so their names and
+/// types survive a round trip through this crate's reader.
+fn device_element(name: &str, kind: &str, instrument: bool, enabled: Option<bool>, params: &Params) -> String {
+    let mut out = format!(
+        "<Device name=\"{}\" deviceName=\"{}\" deviceRole=\"{}\" LynxKind=\"{}\"><Enabled value=\"{}\"/><LynxParams>",
+        xml_escape(name),
+        xml_escape(name),
+        if instrument { "instrument" } else { "audioFX" },
+        xml_escape(kind),
+        enabled.unwrap_or(true)
+    );
+    for (k, v) in params {
+        let (ty, raw) = match v {
+            ParamValue::Float(x) => ("float", x.to_string()),
+            ParamValue::Int(x) => ("int", x.to_string()),
+            ParamValue::Bool(x) => ("bool", x.to_string()),
+            ParamValue::Text(x) => ("text", x.clone()),
+            ParamValue::Bytes(x) => ("bytes", crate::als::hex_encode(x, usize::MAX)),
+        };
+        out.push_str(&format!("<Param name=\"{}\" type=\"{ty}\" value=\"{}\"/>", xml_escape(k), xml_escape(&raw)));
+    }
+    out.push_str("</LynxParams></Device>\n");
+    out
+}
+
 /// The model as DAWproject `project.xml` + `metadata.xml`.
 pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
     let info = song.info();
     let mut p = String::new();
     p.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Project version=\"1.0\">\n");
     p.push_str(&format!(
-        "<Transport><Tempo value=\"{}\"/><TimeSignature numerator=\"{}\" denominator=\"{}\"/></Transport>\n",
-        info.bpm, info.numerator, info.denominator
+        "<Transport LynxKeyRoot=\"{}\" LynxKeyMinor=\"{}\"><Tempo value=\"{}\"/><TimeSignature numerator=\"{}\" denominator=\"{}\"/></Transport>\n",
+        info.key_root, info.key_minor, info.bpm, info.numerator, info.denominator
     ));
     p.push_str("<Structure>\n");
     for (i, track) in song.tracks().iter().enumerate() {
-        let content = if track.audio { "audio" } else { "notes" };
-        p.push_str(&format!("<Track id=\"t{i}\" name=\"{}\" contentType=\"{}\">\n", xml_escape(&track.name), content));
+        let content = if track.kind == crate::model::TrackKind::Group {
+            "tracks"
+        } else if track.audio {
+            "audio"
+        } else {
+            "notes"
+        };
+        // The track's channels (by mixer track, as the ALS exporter finds them) and its insert.
+        let row_channels: Vec<usize> = song
+            .channels()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| (c.mixer_track.max(1) - 1) as usize == i)
+            .map(|(ci, _)| ci)
+            .collect();
+        let insert_index = row_channels
+            .first()
+            .and_then(|&ci| song.channels().get(ci))
+            .map(|c| c.mixer_track.max(0) as usize)
+            .unwrap_or(i + 1);
+        let insert = song.mixer_inserts().iter().find(|m| m.index == insert_index);
+        let colour = insert.map(|m| m.colour).filter(|c| *c != 0).map(|c| format!(" color=\"#{:06x}\"", c & 0xFF_FFFF)).unwrap_or_default();
+        p.push_str(&format!("<Track id=\"t{i}\" name=\"{}\" contentType=\"{}\"{colour}>\n", xml_escape(&track.name), content));
         p.push_str(&format!("<Channel id=\"c{i}\" name=\"{}\" role=\"regular\">\n", xml_escape(&track.name)));
+        p.push_str(&format!(
+            "<Volume value=\"{}\"/><Pan value=\"{}\"/><Mute value=\"{}\"/>\n",
+            insert.map(|m| m.volume).unwrap_or(1.0),
+            insert.map(|m| m.pan).unwrap_or(0.0),
+            insert.map(|m| m.muted).unwrap_or(false)
+        ));
         p.push_str("<Devices>\n");
+        for &ci in &row_channels {
+            if let Some(inst) = song.channels()[ci].instrument.and_then(|id| song.instruments().get(id)) {
+                p.push_str(&device_element(&inst.name, &inst.kind, true, None, &inst.parameters));
+            }
+        }
+        if let Some(insert) = insert {
+            for fx in &insert.effects {
+                p.push_str(&device_element(&fx.name, &fx.kind, false, Some(fx.enabled), &fx.parameters));
+            }
+        }
         p.push_str("</Devices>\n</Channel>\n</Track>\n");
     }
     p.push_str("</Structure>\n");
@@ -572,12 +942,18 @@ pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
             let source_pattern = clip.pattern.and_then(|id| song.patterns().get(id));
             let clip_name = source_pattern.map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Clip".into());
             let pat_length = source_pattern.map(|p| p.length_ticks).unwrap_or(0);
+            let pat_colour = source_pattern
+                .and_then(|p| p.colour)
+                .filter(|c| *c != 0)
+                .map(|c| format!(" colour=\"#{:06x}\"", c & 0xFF_FFFF))
+                .unwrap_or_default();
             p.push_str(&format!(
-                "<Clip time=\"{}\" duration=\"{}\" name=\"{}\" patLength=\"{}\" playStart=\"{}\" enable=\"{}\" gain=\"{}\" fadeInTime=\"{}\" fadeOutTime=\"{}\" pitch=\"{}\" stretch=\"{}\" reversed=\"{}\" offFrac=\"{}\" fadeInTension=\"{}\" fadeOutTension=\"{}\">\n",
+                "<Clip time=\"{}\" duration=\"{}\" name=\"{}\" patLength=\"{}\"{} playStart=\"{}\" enable=\"{}\" gain=\"{}\" fadeInTime=\"{}\" fadeOutTime=\"{}\" pitch=\"{}\" stretch=\"{}\" reversed=\"{}\" offFrac=\"{}\" fadeInTension=\"{}\" fadeOutTension=\"{}\">\n",
                 clip.start as f64 / 960.0,
                 clip.length as f64 / 960.0,
                 xml_escape(&clip_name),
                 pat_length,
+                pat_colour,
                 clip.offset as f64 / 960.0,
                 if clip.muted { "false" } else { "true" },
                 clip.gain,
@@ -629,7 +1005,8 @@ pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
                         };
                         p.push_str(&format!("<Points><Target parameter=\"{}\"/>\n", parameter));
                         for (tick, value) in &lane.points {
-                            p.push_str(&format!("<RealPoint time=\"{}\" value=\"{}\"/>\n", *tick as f64 / 960.0, value));
+                            // The reader adds the clip's start to each point, so write clip-relative times.
+                            p.push_str(&format!("<RealPoint time=\"{}\" value=\"{}\"/>\n", (*tick - clip.start) as f64 / 960.0, value));
                         }
                         p.push_str("</Points>\n");
                     }
@@ -642,9 +1019,25 @@ pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
     p.push_str("</Lanes>\n");
     p.push_str("<Markers>\n");
     for m in song.markers() {
-        p.push_str(&format!("<Marker time=\"{}\" name=\"{}\"/>\n", m.tick as f64 / 960.0, xml_escape(&m.name)));
+        p.push_str(&format!(
+            "<Marker time=\"{}\" name=\"{}\" LynxAction=\"{}\" LynxNumerator=\"{}\" LynxDenominator=\"{}\" LynxArrangement=\"{}\"/>\n",
+            m.tick as f64 / 960.0,
+            xml_escape(&m.name),
+            crate::als_export::marker_action_text(&m.action),
+            m.numerator,
+            m.denominator,
+            m.arrangement
+        ));
     }
-    p.push_str("</Markers>\n</Arrangement>\n</Project>\n");
+    p.push_str("</Markers>\n");
+    if !song.sections().is_empty() {
+        p.push_str("<Sections>\n");
+        for s in song.sections() {
+            p.push_str(&format!("<Section start=\"{}\" length=\"{}\" name=\"{}\"/>\n", s.start, s.length, xml_escape(&s.name)));
+        }
+        p.push_str("</Sections>\n");
+    }
+    p.push_str("</Arrangement>\n</Project>\n");
 
     let meta = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MetaData><Title>{}</Title><Artist>{}</Artist><Genre>{}</Genre><Website>{}</Website><Comment>{}</Comment></MetaData>\n",
@@ -770,6 +1163,21 @@ mod tests {
     }
 
     #[test]
+    fn colour_and_pan_helpers() {
+        assert_eq!(colour_of("#ff8040"), 0xFFFF8040);
+        assert_eq!(colour_of("#80FF8040"), 0x80FF8040);
+        assert_eq!(colour_of("bad"), 0);
+        assert_eq!(colour_text(0x80FF8040), "#ff8040");
+
+        assert!((gain_of_volume(-6.0, "decibel", 1.0) - 0.501187).abs() < 1e-4);
+        assert_eq!(gain_of_volume(50.0, "percent", 1.0), 0.5);
+        assert_eq!(gain_of_volume(0.5, "normalized", 2.0), 0.5);
+        assert!((pan_of_value(0.25, "linear", -1.0, 1.0) - 0.25).abs() < 1e-9);
+        assert!((pan_of_value(75.0, "percent", 0.0, 100.0) - 0.5).abs() < 1e-9);
+        assert!((pan_of_value(0.0, "normalized", 0.0, 1.0) + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn export_parse_import_round_trip() {
         let mut song = MemoryProject::new();
         song.set_info(SongInfo { title: "T".into(), artist: "A".into(), bpm: 120.0, ..Default::default() });
@@ -851,5 +1259,167 @@ mod tests {
         assert_eq!(clip.fade_in_tension, 0.25);
         assert_eq!(clip.fade_out_tension, -0.25);
         assert_eq!(back.markers[0].name, "M");
+    }
+
+    #[test]
+    fn devices_mixer_automation_and_markers_round_trip() {
+        use crate::model::{AutomationLane, AutomationTarget, EffectInfo, MixerInsertInfo, ParamValue, SectionInfo, TrackKind};
+        let mut song = MemoryProject::new();
+        song.set_info(SongInfo { bpm: 120.0, key_root: 6, key_minor: true, ..Default::default() });
+        let mut inst_params = crate::model::Params::new();
+        inst_params.insert("cutoff".into(), ParamValue::Float(800.0));
+        let inst = song.add_instrument(InstrumentInfo { name: "Keys".into(), kind: "synth".into(), parameters: inst_params, ..Default::default() });
+        let ch = song.add_channel(ChannelInfo { name: "Keys".into(), instrument: Some(inst), mixer_track: 1, kind: "instrument".into(), ..Default::default() });
+        let track = song.add_track(TrackInfo { name: "Keys".into(), kind: TrackKind::Instrument, ..Default::default() });
+        let mut fx_params = crate::model::Params::new();
+        fx_params.insert("threshold".into(), ParamValue::Float(-12.0));
+        song.set_mixer_insert(MixerInsertInfo {
+            index: 1,
+            name: "Keys".into(),
+            volume: 0.6,
+            pan: -0.25,
+            muted: true,
+            effects: vec![EffectInfo { name: "Comp".into(), kind: "compressor".into(), enabled: false, parameters: fx_params, ..Default::default() }],
+            ..Default::default()
+        });
+        song.add_automation(AutomationLane {
+            channel: ch,
+            name: "volume".into(),
+            target: AutomationTarget::MixerVolume { insert: 1 },
+            points: vec![(960, 0.25), (2880, 1.0)],
+            ..Default::default()
+        });
+        let lane = song.automations.len() - 1;
+        song.add_clip(ClipInfo { kind: ClipKind::Automation, track, automation: Some(lane), start: 960, length: 1920, ..Default::default() });
+        song.add_marker(MarkerInfo {
+            tick: 1920,
+            name: "Sig".into(),
+            action: crate::model::MarkerAction::TimeSignature,
+            numerator: 7,
+            denominator: 8,
+            arrangement: 1,
+        });
+        song.add_section(SectionInfo { start: 0, length: 3840, name: "Intro".into() });
+
+        let (back, _) = import_daw_project(&export_daw_project(&song)).unwrap();
+        assert_eq!((back.info.key_root, back.info.key_minor), (6, true));
+        assert_eq!(back.instruments[0].kind, "synth");
+        assert_eq!(back.instruments[0].parameters["cutoff"], ParamValue::Float(800.0));
+        let insert = back.mixer_inserts.iter().find(|m| m.index == 1).expect("insert 1");
+        assert_eq!(insert.volume, 0.6f32);
+        assert_eq!(insert.pan, -0.25f32);
+        assert!(insert.muted);
+        assert!(back.tracks[0].muted);
+        let fx = &insert.effects[0];
+        assert_eq!((fx.name.as_str(), fx.kind.as_str()), ("Comp", "compressor"));
+        assert!(!fx.enabled);
+        assert_eq!(fx.parameters["threshold"], ParamValue::Float(-12.0));
+        // Automation points are clip-relative on disk, absolute again after import.
+        let lane = back.automations.iter().find(|a| matches!(a.target, AutomationTarget::MixerVolume { insert: 1 })).expect("volume lane");
+        assert_eq!(lane.points, vec![(960, 0.25), (2880, 1.0)]);
+        assert_eq!(back.markers[0].action, crate::model::MarkerAction::TimeSignature);
+        assert_eq!((back.markers[0].numerator, back.markers[0].denominator, back.markers[0].arrangement), (7, 8, 1));
+        assert_eq!(back.sections[0].name, "Intro");
+        assert_eq!((back.sections[0].start, back.sections[0].length), (0, 3840));
+    }
+
+    #[test]
+    fn foreign_device_elements_import_by_role() {
+        // The shape the C++ exporter writes: <Device deviceRole="instrument"> with RealParameters.
+        let xml = project_xml().replace(
+            r#"<Vst3Plugin deviceName="Serum" pluginName="Serum"/>"#,
+            r#"<Device deviceName="Serum" deviceRole="instrument"><Parameters><RealParameter parameterID="7" value="0.5"/></Parameters></Device>"#,
+        );
+        let bytes = zip::write(&[
+            zip::NewEntry { name: "project.xml".into(), data: xml.into_bytes() },
+            zip::NewEntry { name: "metadata.xml".into(), data: "<MetaData/>".into() },
+        ])
+        .unwrap();
+        let (song, _) = import_daw_project(&bytes).unwrap();
+        assert_eq!(song.instruments[0].kind, "serum");
+        assert_eq!(song.instruments[0].parameters["Device_Parameters_RealParameter_parameterID"], ParamValue::Float(7.0));
+    }
+
+    #[test]
+    fn vst_preset_and_fl_vst3_state_round_trip() {
+        let cls = crate::als::vst3_class_id([0x12345678, 0x9ABCDEF0u32 as i32, 0x0F1E2D3C, 0x4B5A6978]);
+        assert_eq!(vst3_class_id_text(cls), "123456789ABCDEF00F1E2D3C4B5A6978");
+        assert_eq!(vst3_class_id_from_text("{12345678-9ABC-DEF0-0F1E-2D3C4B5A6978}"), Some(cls));
+        assert_eq!(vst3_class_id_from_text("1234"), None);
+
+        let comp = [1u8, 2, 3, 4, 5];
+        let cont = [6u8, 7];
+        let preset = write_vst_preset(cls, &comp, &cont);
+        assert_eq!(preset.len(), 48 + 5 + 2 + 8 + 2 * 20);
+        assert_eq!(&preset[0..4], b"VST3");
+        let (read_cls, c2, k2) = read_vst_preset(&preset).expect("valid vstpreset");
+        assert_eq!(read_cls, cls);
+        assert_eq!(c2, comp);
+        assert_eq!(k2, cont);
+        assert!(read_vst_preset(b"VST").is_none());
+
+        let fl = fl_vst3_state(&comp, &cont);
+        assert_eq!(u32::from_le_bytes(fl[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(fl[4..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(fl[8..16].try_into().unwrap()), 64);
+        assert_eq!(fl[16], 1);
+        let rec3 = 4 + 12 + 64;
+        assert_eq!(u32::from_le_bytes(fl[rec3..rec3 + 4].try_into().unwrap()), 3);
+        assert_eq!(&fl[rec3 + 12..rec3 + 12 + comp.len()], &comp);
+        let rec2 = rec3 + 12 + comp.len();
+        assert_eq!(u32::from_le_bytes(fl[rec2..rec2 + 4].try_into().unwrap()), 2);
+        assert_eq!(&fl[rec2 + 12..rec2 + 12 + cont.len()], &cont);
+    }
+
+    #[test]
+    fn passes_of_and_looped_clips_unroll() {
+        assert!(passes_of(0.0, 0.0, false, 0.0, 4.0).is_empty());
+        assert_eq!(
+            passes_of(4.0, 1.0, false, 0.0, 2.0),
+            vec![Pass { at: 0.0, from: 1.0, to: 5.0 }]
+        );
+        assert_eq!(
+            passes_of(5.0, 1.0, true, 0.0, 2.0),
+            vec![
+                Pass { at: 0.0, from: 1.0, to: 2.0 },
+                Pass { at: 1.0, from: 0.0, to: 2.0 },
+                Pass { at: 3.0, from: 0.0, to: 2.0 },
+            ]
+        );
+
+        let xml = project_xml().replace(
+            r#"<Clip time="0" duration="4" name="Clip">"#,
+            r#"<Clip time="0" duration="6" playStart="1" loopStart="0" loopEnd="2" name="LoopClip">"#,
+        );
+        let bytes = zip::write(&[
+            zip::NewEntry { name: "project.xml".into(), data: xml.into_bytes() },
+            zip::NewEntry { name: "metadata.xml".into(), data: "<MetaData/>".into() },
+        ])
+        .unwrap();
+        let (song, _) = import_daw_project(&bytes).unwrap();
+        let pat_clips: Vec<_> = song.clips.iter().filter(|c| c.kind == ClipKind::Pattern).collect();
+        assert_eq!(pat_clips.len(), 4);
+        assert_eq!((pat_clips[0].start, pat_clips[0].length, pat_clips[0].offset), (0, 960, 960));
+        assert_eq!((pat_clips[1].start, pat_clips[1].length, pat_clips[1].offset), (960, 1920, 0));
+        assert_eq!((pat_clips[2].start, pat_clips[2].length, pat_clips[2].offset), (2880, 1920, 0));
+        assert_eq!((pat_clips[3].start, pat_clips[3].length, pat_clips[3].offset), (4800, 960, 0));
+    }
+
+    #[test]
+    fn foreign_plugins_are_collected() {
+        let xml = project_xml().replace(
+            r#"<Vst3Plugin deviceName="Serum" pluginName="Serum"/>"#,
+            r#"<Vst3Plugin deviceName="Serum" deviceRole="instrument" deviceID="123456789ABCDEF00F1E2D3C4B5A6978"/><Vst2Plugin deviceName="OTT" deviceRole="audioFX" deviceID="1330926624"/><ClapPlugin deviceName="Surge XT" deviceRole="instrument" deviceID="org.surge-synth-team.surge-xt"/>"#,
+        );
+        let bytes = zip::write(&[
+            zip::NewEntry { name: "project.xml".into(), data: xml.into_bytes() },
+            zip::NewEntry { name: "metadata.xml".into(), data: "<MetaData/>".into() },
+        ])
+        .unwrap();
+        let plugins = daw_project_foreign_plugins(&bytes);
+        assert_eq!(plugins.len(), 3);
+        assert_eq!((plugins[0].format, plugins[0].name.as_str(), plugins[0].has_class_id, plugins[0].instrument), (ForeignPluginFormat::Vst3, "Serum", true, true));
+        assert_eq!((plugins[1].format, plugins[1].name.as_str(), plugins[1].vst2_id, plugins[1].instrument), (ForeignPluginFormat::Vst2, "OTT", 1330926624, false));
+        assert_eq!((plugins[2].format, plugins[2].name.as_str(), plugins[2].clap_id.as_str(), plugins[2].instrument), (ForeignPluginFormat::Clap, "Surge XT", "org.surge-synth-team.surge-xt", true));
     }
 }

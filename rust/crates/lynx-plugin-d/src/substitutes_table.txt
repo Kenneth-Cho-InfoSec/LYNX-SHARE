@@ -1,0 +1,1366 @@
+# ---------------------------------------------------------------- reverbs -> LYNX's reverbs (round 100)
+# Valhalla DSP: the saved state is a JUCE XML block whose attributes are the plugin's normalised (0..1) VST3 values
+# [DATA, round 98]. Round 100 measured each parameter's value -> unit law and enumeration breakpoints on the official
+# demos (black-box, REA_rodada100 §0-§6) [EXEC]; LYNX's own reverbs use the same laws, so most maps are identities;
+# enumerations use "steps", and Atrium's decay (LYNX's own law) a "curve". The Mix controls are equal-power
+# dry / wet inside the effect (measured), so the slot mix stays at 100 %.
+[valhalla-vintageverb]
+product = ValhallaVintageVerb
+vendor = Valhalla DSP
+lynx = Epoch Verb
+# [DATA] class ID from FL wrapper records of real projects
+vst3 = 7654535665657633616c68616c6c6176
+names = ValhallaVintageVerb
+# round 190mb: the reference's own level change away from 48 kHz (Epoch's hidden rateLaw, #21). Only a translated
+# VintageVerb runs it
+replaced = #21=1
+map = xml:Mix -> Mix
+map = xml:PreDelay -> Predelay
+map = xml:Decay -> Decay
+map = xml:Size -> Size
+map = xml:Attack -> Attack
+map = xml:BassMult -> Bass mult
+map = xml:BassXover -> Bass xover
+map = xml:HighShelf -> High shelf
+map = xml:HighFreq -> High freq
+map = xml:EarlyDiffusion -> Early diffusion
+map = xml:LateDiffusion -> Late diffusion
+map = xml:ModRate -> Mod rate
+map = xml:ModDepth -> Mod depth
+map = xml:HighCut -> High cut
+map = xml:LowCut -> Low cut
+map = xml:ColorMode -> Color | steps 0:0 0.6662:0.5 0.9995:1
+map = xml:ReverbMode -> Mode | steps 0:0 0.0828:0.0476 0.1245:0.0952 0.1662:0.1429 0.2078:0.1905 0.2495:0.2381 0.2912:0.2857 0.3328:0.3333 0.3745:0.381 0.4162:0.4286 0.4578:0.4762 0.4995:0.5238 0.5412:0.5714 0.5828:0.619 0.6245:0.6667 0.6662:0.7143 0.7078:0.7619 0.7495:0.8095 0.7912:0.8571 0.8328:0.9048 0.8745:0.9524 0.9162:1 0.9578:0
+
+[valhalla-room]
+product = ValhallaRoom
+vendor = Valhalla DSP
+lynx = Atrium
+names = ValhallaRoom
+# round 190ly: a translated ValhallaRoom runs Atrium's dense 32-line late tank (hidden reaLaw, #24; round 190ls). The owner's
+# perf rule: new Atriums keep the light 8-line tank (+48 % CPU for +0.18 of score is only worth it in the ValhallaRoom role)
+replaced = #24=1
+map = xml:mix -> Mix
+map = xml:predelay -> Predelay
+map = xml:HiCut -> High cut
+map = xml:earlyLateMix -> Early/late
+map = xml:lateSize -> Late size
+map = xml:lateCross -> Late cross
+map = xml:lateModRate -> Late mod rate
+map = xml:lateModDepth -> Late mod depth
+map = xml:RTBassMultiply -> Bass mult
+map = xml:RTXover -> Bass xover
+map = xml:RTHighMultiply -> High mult
+map = xml:RTHighXover -> High xover
+map = xml:earlySize -> Early size
+map = xml:earlyCross -> Early cross
+map = xml:earlyModRate -> Early mod rate
+map = xml:earlyModDepth -> Early mod depth
+map = xml:earlySend -> Early send
+map = xml:diffusion -> Diffusion
+map = xml:space -> Space
+map = xml:LoCut -> Low cut
+map = xml:decay -> Decay | curve 0:0 0.0002:0.2254 0.0005:0.2646 0.001:0.2987 0.002:0.3372 0.004:0.3807 0.008:0.4297 0.012:0.4613 0.019:0.4999 0.03:0.5415 0.05:0.5921 0.08:0.6429 0.13:0.6999 0.2:0.7546 0.3:0.8101 0.45:0.8696 0.65:0.9274 1:1
+map = xml:type -> Type | steps 0:0 0.1662:0.0909 0.2495:0.1818 0.3328:0.2727 0.4162:0.3636 0.4995:0.4545 0.5828:0.5455 0.6662:0.6364 0.7495:0.7273 0.8328:0.8182 0.9162:0.9091 0.9995:1
+
+[valhalla-plate]
+product = ValhallaPlate
+vendor = Valhalla DSP
+lynx = Foil Plate
+names = ValhallaPlate
+map = xml:Mix -> Mix
+map = xml:PreDelay -> Predelay
+map = xml:Decay -> Decay
+map = xml:Size -> Size
+map = xml:Width -> Width
+map = xml:ModRate -> Mod rate
+map = xml:ModDepth -> Mod depth
+map = xml:LowEQFreq -> Low EQ freq
+map = xml:LowEQGain -> Low EQ gain
+map = xml:HighEQFreq -> High EQ freq
+map = xml:HighEQGain -> High EQ gain
+map = xml:Type -> Type | steps 0:0 0.0828:0.0909 0.1245:0.1818 0.1662:0.2727 0.2078:0.3636 0.2495:0.4545 0.2912:0.5455 0.3328:0.6364 0.3745:0.7273 0.4162:0.8182 0.4578:0.9091 0.4995:1 0.5412:0
+
+[valhalla-supermassive]
+product = Valhalla Supermassive
+vendor = Valhalla DSP
+lynx = Nebula
+names = ValhallaSupermassive
+# round 190mb: the classic networks' per-mode tone and level (Nebula's hidden toneLaw, #15). Only a translated
+# Supermassive runs it
+replaced = #15=1
+map = xml:Mix -> Mix
+map = xml:Delay_Ms -> Delay
+map = xml:DelayWarp -> Warp
+map = xml:Feedback -> Feedback
+map = xml:Density -> Density
+map = xml:Width -> Width
+map = xml:LowCut -> Low cut
+map = xml:HighCut -> High cut
+map = xml:ModRate -> Mod rate
+map = xml:ModDepth -> Mod depth
+map = xml:DelaySync -> Sync | steps 0:0 0.4995:0.3333 0.7495:0.6667 0.9995:1
+map = xml:DelayNote -> Note | steps 0:0 0.1453:0.1667 0.287:0.3333 0.4287:0.5 0.5745:0.6667 0.7162:0.8333 0.8578:1
+map = xml:Mode -> Mode | steps 0:0 0.0828:0.0476 0.1245:0.0952 0.1662:0.1429 0.2078:0.1905 0.2495:0.2381 0.2912:0.2857 0.3328:0.3333 0.3745:0.381 0.4162:0.4286 0.4578:0.4762 0.4995:0.5238 0.5412:0.5714 0.5828:0.619 0.6245:0.6667 0.6662:0.7143 0.7078:0.7619 0.7495:0.8095 0.7912:0.8571 0.8328:0.9048 0.8745:0.9524 0.9162:1 0.9578:0
+
+[valhalla-shimmer]
+product = ValhallaShimmer
+vendor = Valhalla DSP
+lynx = Halo
+names = ValhallaShimmer
+# the reference saves bare parameterN attributes (0..1); the order is its VST3 parameter list [EXEC]
+map = xml:parameter0 -> Mix
+map = xml:parameter1 -> Shift
+map = xml:parameter2 -> Feedback
+map = xml:parameter3 -> Diffusion
+map = xml:parameter4 -> Size
+map = xml:parameter5 -> Low cut
+map = xml:parameter6 -> High cut
+map = xml:parameter7 -> Mod rate
+map = xml:parameter8 -> Mod depth
+# round 135: its four reverb modes (Mono / three stereo sizes, steps at 0.25 / 0.5 / 0.75 [EXEC]) -> Halo's same four
+map = xml:parameter9 -> Reverb mode | steps 0:0.125 0.25:0.25 0.5:0.375 0.75:0.625
+map = xml:parameter10 -> Shift mode | steps 0:0 0.25:0.25 0.45:0.5 0.65:0.75 0.85:1
+# round 190it: its colour turns Dark between 0.479 and 0.521 (refcap030's colour sweep), so at 0.5
+map = xml:parameter11 -> Color | steps 0:0 0.5:1
+
+[valhalla-futureverb]
+product = ValhallaFutureVerb
+vendor = Valhalla DSP
+lynx = Horizon
+names = ValhallaFutureVerb
+map = xml:Mix -> Mix
+map = xml:Width -> Width
+map = xml:Echo_Ms -> Echo time
+map = xml:EchoFeedback -> Echo feedback
+map = xml:EchoSpread -> Echo spread
+map = xml:EchoDrive -> Echo drive
+map = xml:EchoDetune -> Echo detune
+map = xml:EchoLevel -> Echo level
+map = xml:ReverbDecay -> Decay
+map = xml:ReverbSize -> Size
+map = xml:ReverbAttack -> Attack
+map = xml:ReverbEarlyLate -> Early/late
+map = xml:ReverbDensity -> Density
+map = xml:ReverbLevel -> Reverb level
+map = xml:ModRate -> Mod rate
+map = xml:ModDepth -> Mod depth
+map = xml:LowEQFreq -> Low EQ freq
+map = xml:HighEQFreq -> High EQ freq
+map = xml:EchoSync -> Echo sync | steps 0:0 0.4995:0.3333 0.7495:0.6667 0.9995:1
+map = xml:EchoNote -> Echo note | steps 0:0 0.1662:0.2 0.3328:0.4 0.4995:0.6 0.6662:0.8 0.8328:1
+map = xml:Routing -> Routing | steps 0:0 0.4995:1
+# round 183b: its modes sit at (k + 1) / 24 (its factory presets) and switch at those exact points (measured: 0.0833
+# plays Room, 0.08333 Chamber; 0.3333 Frozen, 0.33333 Nonlin)
+map = xml:EchoMode -> Echo mode | steps 0:0 0.083333:0.0909 0.125:0.1818 0.166667:0.2727 0.208333:0.3636 0.25:0.4545 0.291667:0.5455 0.333333:0.6364 0.375:0.7273 0.416667:0.8182 0.458333:0.9091 0.5:1 0.541667:0
+map = xml:ReverbMode -> Reverb mode | steps 0:0 0.083333:0.1429 0.125:0.2857 0.166667:0.4286 0.208333:0.5714 0.25:0.7143 0.291667:0.8571 0.333333:1 0.375:0
+map = xml:Color -> Color | steps 0:0 0.1662:0.3333 0.2495:0.6667 0.3328:1
+
+# ---------------------------------------------------------------- other reverbs -> Reeverb 2 / LuxeVerb
+[fabfilter-pro-r]
+product = FabFilter Pro-R
+vendor = FabFilter
+lynx = LuxeVerb
+names = FabFilter Pro-R; FabFilter Pro-R 2; Pro-R; Pro-R 2
+mix = 1
+# round tp172b: a Pro-R 2 state opens LuxeVerb's Space engine at its settings (core/SpaceVerb.h)
+translate = pro-r2
+
+[soundtoys-littleplate]
+product = Little Plate
+vendor = Soundtoys
+lynx = Foil Plate
+names = LittlePlate; Little Plate
+# round 129 (docs/PARITY.md): LYNX's plate reverb plays a plate's role (was Reeverb 2); its state is encoded: a
+# 2 s plate, 100 % wet, at the slot's dry / wet 25 % as before. Round 150: in the measured plate voicing (the
+# trial's onset and decay per band, REA_rodada150a §7). Round 152: the editor opens in the one-knob Plate view
+preset = Decay=0.3; Mix=1; Voicing=1; View=1
+mix = 0.25
+
+[waves-reverbs]
+product = Waves reverb (RVerb / H-Reverb / TrueVerb)
+vendor = Waves
+lynx = Reeverb 2
+waves = RVerb; H-Reverb; TrueVerb
+# round 190js: their states are translated (decay, pre-delay, the wet level by the decay, each reverb's measured tone,
+# H-Reverb's ducking, TrueVerb's direct path and levels; docs/PARITY.md "Round 190js"), the slot at 100 %. Without a
+# readable state: Reeverb 2 wet at the slot's dry / wet 25 % as before
+translate = waves-reverb
+preset = Dry=0; Wet=0.8
+mix = 0.25
+
+# ---------------------------------------------------------------- delays -> Fruity Delay 3 (FL's "Default" preset)
+[waves-h-delay]
+product = H-Delay
+vendor = Waves
+lynx = Echoform
+# [DATA] class ID (stereo component) and <PluginName> from real projects. Round 119: LYNX's echo (was Fruity Delay 3
+# at FL's default); the RealWorld list is translated (sync host / BPM / ms, note, time, feedback, ping-pong or
+# stereo, mix, output, filters), measured on the official trial (docs/analise/REA_rodada119.md §2). Without a
+# readable state: a clean quarter-note ping-pong at 30 % feedback
+vst3 = 48545356444268532d64656c61792073
+waves = H-Delay
+translate = waves-h-delay
+preset = Mix=1; Style=0.9; Sync L=0.625; Note L=0.45; Sync R=0.625; Note R=0.45; Feedback=0.0465; Mode=0.5417; Age=0; Mod depth=0; Width=1; Pairs=1; Output=0.4611
+
+[waves-supertap]
+product = SuperTap
+vendor = Waves
+# round 190jh: LYNX's multi-mode echo (was Fruity Delay 3 at FL's default, which added echoes to a SuperTap whose taps are
+# off): the state's taps, feedback, tap filter and direct level are translated onto Echoform's clean two-line echo,
+# measured on refcap182's SuperTap programme captures (docs/PARITY.md "Round 190jh"). Without a readable state: the
+# dry signal (SuperTap's default: the direct path on, every tap off)
+lynx = Echoform
+waves = SuperTap
+translate = waves-supertap
+preset = Mix=0
+
+[soundtoys-echoboy]
+product = EchoBoy
+vendor = Soundtoys
+# round 129 (docs/PARITY.md): LYNX's multi-mode echo plays EchoBoy's role. Round 136: her states play Echoform's Tape
+# voicing (the loop structures measured on the official trial, REA_rodada136 §4), recognised by the hash of the encoded
+# preset (not decoded here); any other state: round 129's tape echo, 1/4 note at the project tempo, 25 % feedback, 25 % mix
+# (round 147: in the Studio reel voicing — EchoBoy's default style, measured black-box, REA_rodada147a)
+lynx = Echoform
+preset = Mode=0.0415; Sync L=0.6248; Note L=0.4498; Feedback=0.125; Mix=0.25; Echo voicing=0.064516
+# [DATA] VST2 unique ID from real projects
+vst2 = StEB
+names = EchoBoy
+translate = soundtoys-echoboy
+
+[soundtoys-echoboy-jr]
+product = EchoBoy Jr
+vendor = Soundtoys
+# round 190is: its own entry (it shared EchoBoy's): EchoBoy's fallback in the voicings' revision 0 (#108). Revision 1's echo
+# lag is EchoBoy's (8 samples at 48 kHz), EchoBoy Jr's ~3, and on its steady tones the lag moved the echo's phase against
+# the dry (refcap030: 5 mode / sr96 files a step lower). Its own measured default (Studio Tape, Wide, 100 ms, feedback
+# 0.30, mix 40 %) was tried as the fallback and kept out: its blocks (mostly mix 25 … 30 %) scored lower
+lynx = Echoform
+preset = Mode=0.0415; Sync L=0.6248; Note L=0.4498; Feedback=0.125; Mix=0.25; Echo voicing=0.064516; #108=0
+names = EchoBoyJr; EchoBoy Jr
+translate = soundtoys-echoboy
+
+[soundtoys-primaltap]
+product = PrimalTap
+vendor = Soundtoys
+# round 129: Echoform (as EchoBoy), a darker lo-fi tape echo. Round 190is: Little PrimalTap has its own entry now; the state
+# stays encoded (not decoded: a change of one control rewrites the payload from that point to its end). PrimalTap's own
+# measured default (two taps at 0.5 beat, no feedback, mix 50 %, band-limited) was tried as the fallback and kept out:
+# refcap030's mode / pairs blocks (95 / 120 ms, mix 30 %) scored lower with it (3.67 -> 3.04, 3.37 -> 3.00)
+lynx = Echoform
+preset = Mode=0.125; Sync L=0.6248; Note L=0.4498; Feedback=0.125; Mix=0.25
+names = PrimalTap
+# round 190kv: its factory presets (recognised by the payload's fingerprint) play their own settings on Echoform
+translate = soundtoys-factory
+
+[soundtoys-little-primaltap]
+product = Little PrimalTap
+vendor = Soundtoys
+# round 190is: its own entry (it shared PrimalTap's). Any state plays Little PrimalTap's default as measured on refcap030:
+# 113 ms (the echo 6 samples later), no feedback, mix 50 % on a linear law (dry and echo −6 dB: Echoform's equal-power Mix
+# at 2/3 with the Output at −4.8 dB), a steep low-pass at 12.3 kHz (Age) and its droop (High cut), no LFO
+lynx = Echoform
+preset = Mix=0.666667; Output=0.367466; Time L=0.113125; Mode=0.541667; Mod depth=0; Age=0.221; High cut=0.45; Feedback=0
+names = Little PrimalTap; LittlePrimalTap
+# round 190kv: its factory presets (recognised by the payload's fingerprint) play their own settings
+translate = soundtoys-factory
+
+# Valhalla delay / modulation plugins -> LYNX's delay / modulation suite (round 101). Their saved state is a JUCE
+# XML block holding every parameter as its normalised value [DATA, EXEC]; the LYNX effects use the same value laws,
+# measured black-box on the official demos (docs/analise/REA_rodada101.md §2-§6), so most settings map one to one.
+# [derived] VST3 class IDs: Steinberg's VST2-compatible UID ("VST" + the VST2 ID found in the state's FBCh header +
+# the first 9 letters of the lower-case name), in FL's byte order; the same rule reproduces ValhallaVintageVerb's ID
+# read from real projects.
+[valhalla-delay]
+product = ValhallaDelay
+vendor = Valhalla DSP
+lynx = Echoform
+vst3 = 64545356614c7679616c68616c6c6164
+names = ValhallaDelay
+mix = 1
+# round 190ly: the ValhallaDelay role's loop laws (Echoform's hidden valhallaLaw, #115 since the 0.1.30 rollup step 10): diffusion inside the echo time,
+# the measured loop gain over Feedback. Only a translated ValhallaDelay runs them
+replaced = #115=1
+map = xml:Mix -> Mix
+# styles: Single, Dual, Ratio, PingPong, Quad onto Echoform's order (Single, Ratio, Quad, Dual, Ping-pong)
+map = xml:DelayStyle -> Style | steps 0:0.1 0.19:0.7 0.39:0.3 0.59:0.9 0.79:0.5
+map = xml:DelayLSync -> Sync L
+map = xml:DelayLNote -> Note L
+map = xml:DelayL_Ms -> Time L
+map = xml:DelayRSync -> Sync R
+map = xml:DelayRNote -> Note R
+map = xml:DelayR_Ms -> Time R
+map = xml:DelaySpread -> Spread
+map = xml:DelaySpacing -> Spacing
+map = xml:DelayRatio -> Ratio
+# round 137: the quad taps and Repeat / Swell (Echoform has them since round 135w; the same on / off values)
+map = xml:TapA -> Tap A
+map = xml:TapB -> Tap B
+map = xml:TapC -> Tap C
+map = xml:TapD -> Tap D
+map = xml:RepeatSwell -> Swell
+map = xml:Feedback -> Feedback
+map = xml:Width -> Width
+map = xml:DriveIn -> Drive
+map = xml:Age -> Age
+map = xml:Diffusion -> Diffusion
+map = xml:DiffSize -> Diffusion size
+map = xml:LowCut -> Low cut
+map = xml:HighCut -> High cut
+map = xml:ModRate -> Mod rate
+map = xml:ModDepth -> Mod depth
+map = xml:Wow -> Wow
+map = xml:Flutter -> Flutter
+map = xml:FreqShift -> Shift
+map = xml:FreqDetune -> Shift detune
+map = xml:PitchShift -> Pitch
+map = xml:PitchDetune -> Pitch detune
+map = xml:Ducking -> Ducking
+# round 137: Era (Past below 2/3, Present, Future at the top; measured on the demo's own value texts)
+map = xml:Era -> Era | steps 0:0 0.6662:0.5 0.9995:1
+# the 17 modes (index floor (24 v)) onto Echoform's 12 characters: Tape, HiFi, BBD, Digital, Ghost (shifter), Pitch,
+# RevPitch (reverse), BBDuck (bucket), Clarity (clean), DuckTape (tape), PitchDuck (pitch), LoFi, Quartz (clean),
+# PhaserDDL (phaser), RichPitch (detune), ChromeTape (tape), Analog; the "duck" variants' built-in ducking is not kept
+map = xml:Mode -> Mode | steps 0:0.041667 0.0828:0.208333 0.1245:0.291667 0.1662:0.458333 0.2078:0.708333 0.2495:0.791667 0.2912:0.875 0.3328:0.291667 0.3745:0.541667 0.4162:0.041667 0.4578:0.791667 0.4995:0.125 0.5412:0.541667 0.5828:0.625 0.6245:0.958333 0.6662:0.041667 0.7078:0.375 0.7495:0.041667
+# round 190ca measured the Tape mode's echoes of drums, music and a vocal 2.1 / 1.2 / 1.8 dB louder than the reference's
+# while a single impulse came out 0.9 dB quieter (the level laws differ with the signal) and set Output -1.67 dB. Round
+# 190dl: Echoform's measured tape stage (Law = Measured, every new instance) has that level law itself (a record gain
+# with memory, fitted on the same renders), so the translation leaves Output at 0 dB again
+
+[valhalla-freqecho]
+product = ValhallaFreqEcho
+vendor = Valhalla DSP
+lynx = Spiral Echo
+vst3 = 4654535645717668616c68616c6c6166
+names = ValhallaFreqEcho
+mix = 1
+map = xml:wetDryMix -> Mix
+map = xml:shift -> Shift
+map = xml:delay -> Delay
+map = xml:sync -> Sync
+map = xml:feedback -> Feedback
+map = xml:lowCut -> Low cut
+map = xml:highCut -> High cut
+map = xml:stereo -> Stereo
+
+[valhalla-spacemodulator]
+product = ValhallaSpaceModulator
+vendor = Valhalla DSP
+lynx = Orbit
+vst3 = 535453564d707664616c68616c6c6173
+names = ValhallaSpaceModulator
+mix = 1
+# round 190mb: the reference's wet level per mode on Orbit's voices (Orbit's hidden smLaw, #7). Only a translated
+# SpaceModulator runs it. (Its mode order, read back from the plug-in, is Orbit's: the Mode map stays direct)
+# round 190mj: and the reference's own voices per mode (Orbit's hidden voiceLaw, #8), measured on click-train probes
+replaced = #7=1; #8=1
+map = xml:wetDry -> Mix
+map = xml:rate -> Rate
+map = xml:depth -> Depth
+map = xml:feedback -> Feedback
+map = xml:manual -> Manual
+map = xml:Mode -> Mode
+
+[valhalla-ubermod]
+product = ValhallaUberMod
+vendor = Valhalla DSP
+lynx = Lattice Mod
+vst3 = 7554535665627672616c68616c6c6175
+names = ValhallaUberMod
+mix = 1
+map = xml:Mix -> Mix
+map = xml:Depth -> Depth
+map = xml:StereoWidth -> Width
+map = xml:Delay -> Delay
+map = xml:Feedback -> Feedback
+map = xml:Spread -> Spread
+map = xml:Slope -> Slope
+map = xml:Skew -> Skew
+map = xml:Random -> Random
+map = xml:TapGain -> Tap gain
+map = xml:Diffusion -> Diffusion
+map = xml:DiffSize -> Diffusion size
+map = xml:DiffModRate -> Diffusion rate
+map = xml:DiffModDepth -> Diffusion depth
+map = xml:LowCut -> Low cut
+map = xml:HighCut -> High cut
+map = xml:SpatialXover -> Crossover
+map = xml:DetuneRate -> Detune rate
+map = xml:DetuneDepth -> Detune depth
+map = xml:VibratoRate -> Vibrato rate
+map = xml:VibratoDepth -> Vibrato depth
+map = xml:OverMod -> Over-mod
+map = xml:DriveInGain -> Drive in
+map = xml:DriveOutGain -> Drive out
+map = xml:DriveNoiseGain -> Noise
+map = xml:FeedbackRotate -> Rotate
+map = xml:SmoothingTime -> Smoothing
+map = xml:ColorMode -> Colour
+map = xml:type -> Taps
+map = xml:DiffEnable -> Diffusion on
+map = xml:Drive -> Drive on
+map = xml:DrivePrePost -> Drive post
+map = xml:Speed -> Half speed
+# round 137: InputPan (0-8, the same value law; its routes measured black-box, REA_rodada137 §4)
+map = xml:InputPan -> Input pan
+# round 144: DelaySync (floor (17 v): free, straight, dotted, triplet groups — measured, REA_rodada144a §1), the same value law
+map = xml:DelaySync -> Delay sync
+
+[fabfilter-timeless]
+product = FabFilter Timeless
+vendor = FabFilter
+# round 190kw: LYNX's multi-mode echo (was Fruity Delay 3 at FL's default, 2.37 / 10 on refcap030's Timeless 3 bank): a
+# Timeless 3 state (component state "FFBS", 1007 values) is translated onto Echoform's Clean mode with the line law
+# measured on the reference (hidden #109: its dry / wet law, read filter and wide limit): delay time / sync / time pan,
+# feedback (ping pong, pan, cross mix), mix, stereo width, wet level / pan, the filters in use, drive, diffuse, freeze
+# (docs/PARITY.md "Round 190kw"). Without a readable state (Timeless 2): the reference's default, a single 350 ms echo
+# without feedback at Mix 50 % (the dry at unity)
+lynx = Echoform
+names = FabFilter Timeless 2; FabFilter Timeless 3; Timeless 2; Timeless 3
+translate = timeless3
+preset = Mode=0.541667; Style=0.1; Sync L=0; Sync R=0; Time L=0.35; Time R=0.35; Feedback=0; Mix=0.5; Width=1; Low cut=0.002764; High cut=1; Age=0; Mod depth=0; Wow=0; Flutter=0; Drive=0; #109=1
+
+# ---------------------------------------------------------------- limiters -> Limiter (ceiling -0.3 dB)
+[waves-l-series]
+product = Waves L1 / L2 / L3
+vendor = Waves
+lynx = Limiter
+waves = L1; L2; L3; L3-16; L3-LL Multi; L4
+# round 190jh: an L2 state's RealWorld list is translated (threshold = the input gain, out ceiling, release; ARC = the
+# Limiter's shortest release), measured on refcap182's L2 programme captures (docs/PARITY.md "Round 190jh")
+translate = waves-l2
+
+[fabfilter-pro-l]
+product = FabFilter Pro-L
+vendor = FabFilter
+lynx = Apex Limiter
+names = FabFilter Pro-L; FabFilter Pro-L 2; Pro-L; Pro-L 2
+# round tp172b: a Pro-L 2 state (component "FabF", 32 values, measured black-box) is translated: gain, style, look-ahead,
+# attack, release, channel links, oversampling, true peak, dither, noise shaping, DC filter, side chain, output level
+translate = pro-l2
+
+# ---------------------------------------------------------------- compressors -> Compressor
+[waves-rcomp]
+product = Renaissance Compressor
+vendor = Waves
+lynx = Compressor
+# [DATA] class ID (stereo component) and <PluginName> from real projects
+vst3 = 5554535643527253636f6d7072657373
+waves = RComp
+# round 113: its RealWorld list is translated (threshold, ratio, attack, release, gain; measured on the official
+# trial, docs/analise/REA_rodada113.md §3c). Without a readable state: a gentle default (2:1 above -15 dBFS, auto gain)
+translate = waves-rcomp
+preset = Threshold=0.75; Ratio=0.0526; Auto gain=1
+
+[waves-cla-2a]
+product = CLA-2A
+vendor = Waves
+lynx = Glow Leveler
+# [DATA] class ID (stereo component) and <PluginName> from real projects
+vst3 = 4c545356324163536c612d3261207374
+waves = CLA-2A
+# LYNX's optical leveler (round 96). Round 113: gain, peak reduction and comp / limit are translated from the
+# RealWorld list (measured on the official trial, REA_rodada113 §3c); without a readable state light leveling
+preset = Peak reduction=0.30; Gain=0.067
+translate = waves-cla-2a
+
+[waves-cla-76]
+product = CLA-76
+vendor = Waves
+lynx = Crest Compressor
+waves = CLA-76
+# round 190ky: Crest's FET law (a feedback limiter, LYNX's own model of the structure REA showed in the reference's DSP,
+# fitted on our demo-mode probes: docs/PARITY.md "Round 190ky", docs/analise/REA_rodada190ky.md); the RealWorld list is
+# translated (Input / Output by their measured gains, attack, release, ratio, revision, comp off, mix, trim). Was the Bus
+# style fitted around one factory state (rounds 127 / 148 / 190jh). Without a readable state: a light 4:1 at Waves' defaults
+translate = waves-cla-76
+preset = Style=0.9; Threshold=0.6; Ratio=0.546; Knee=0.13; Range=0.53; Auto gain=1
+
+# round 190kt: the console bus compressor on Crest's Bus style with its console law (a feedback compressor, LYNX's own
+# model of the structure REA showed in the reference's DSP, fitted on our demo-mode probes: docs/PARITY.md "Round 190kt",
+# docs/analise/REA_rodada190kt.md). Was Compressor's classic voicing (round 190jh). Without a readable state: Crest's
+# Bus style at its top threshold (the reference's default, +15, reduces nothing on programme)
+[waves-sslcomp]
+product = SSLComp
+vendor = Waves
+lynx = Crest Compressor
+waves = SSLComp
+translate = waves-sslcomp-bus
+preset = Style=0.9; Threshold=1
+
+[waves-compressors]
+product = Waves compressor (CLA-3A / C1)
+vendor = Waves
+lynx = Compressor
+waves = CLA-3A; C1 comp; C1comp
+preset = Threshold=0.75; Ratio=0.0526; Auto gain=1
+# round 190jh: an SSLComp state's RealWorld list is translated (threshold, ratio, attack, release, make-up, mix),
+# measured on refcap182's SSLComp programme captures; the others keep the preset
+translate = waves-sslcomp
+
+[fabfilter-pro-c]
+product = FabFilter Pro-C
+vendor = FabFilter
+lynx = Crest Compressor
+names = FabFilter Pro-C 2; FabFilter Pro-C 3; Pro-C 2; Pro-C 3
+# LYNX's style compressor (round 108), fitted to our black-box measurements (MEASURE_fabfilter §2); a Pro-C 3 state
+# (component state "FFBS", 100 values) is translated: style, threshold, ratio, knee, range, attack, release, hold,
+# look-ahead, character, side-chain EQ (3 bands), levels, mix, oversampling. Pro-C 2 states keep the defaults.
+translate = pro-c3
+# auto gain on by default (round 107): keeps the level when the state is not readable
+preset = Auto gain=1
+
+[fabfilter-pro-mb]
+product = FabFilter Pro-MB
+vendor = FabFilter
+lynx = Prism Multiband
+names = FabFilter Pro-MB; Pro-MB
+# LYNX's 4-band dynamics (round 108, MEASURE_fabfilter §6 / §12.4): the enabled bands are laid out low → high on
+# Prism's four bands (gaps become bypassed bands), with threshold, ratio, range, mode, knee, attack / release %,
+# level, solo, look-ahead, mix and levels. Without a readable state the bands start at a gentle -12 dB range.
+translate = pro-mb
+
+[fabfilter-pro-g]
+product = FabFilter Pro-G
+vendor = FabFilter
+lynx = Sentry Gate
+names = FabFilter Pro-G; Pro-G
+# LYNX's gate / expander (round 108, MEASURE_fabfilter §7): every setting of the state is translated (style,
+# thresholds, ratios, range, attack, release, hold, knee, look-ahead, side-chain filters, wet / dry, output)
+translate = pro-g
+
+# ---------------------------------------------------------------- EQs and channel strips -> Parametric EQ (flat)
+[waves-ssl-channel]
+product = SSL E-Channel
+vendor = Waves
+lynx = Ridge Strip
+# [DATA] class ID (stereo component) and <PluginName> from real projects. Round 123: Ridge Strip's "E" voicing is the
+# console measured black-box on the official trial (every EQ band / filter from impulse responses, the feedback
+# compressor from stairs, bursts and her takes), so the RealWorld list maps one to one (REA_rodada123.md)
+vst3 = 5354535648437353736c6368616e6e65
+waves = SSLChannel
+translate = waves-ssl-channel
+
+# round 190mm: the G-series channel (no entry before: such projects lost the plug-in). Its RealWorld list has the E
+# channel's layout (55 = LMF ÷3, 56 = HMF ×3; LF / HF are shelves only), translated onto Ridge Strip's measured E
+# console like the SSL E-Channel; scored on our demo-mode captures (docs/analise/REA_rodada190mm.md §4)
+[waves-ssl-g-channel]
+product = SSL G-Channel
+vendor = Waves
+lynx = Ridge Strip
+waves = SSLGChannel
+translate = waves-ssl-g-channel
+
+[ssl-native-channel]
+product = SSL Native Channel Strip / 4K E
+vendor = Solid State Logic
+lynx = Ridge Strip
+names = SSL Native Channel Strip 2; SSL Native Channel Strip; SSL 4K E; SSL 4K B; SSL 4K G; Vocalstrip 2; SSL Native Vocalstrip 2
+# round tp172c: a Channel Strip 2 state (the same XML form) to Ridge's Modern voicing, measured black-box on its trial
+# (E / G EQ, filters, compressor, gate); 4K G (Black) and 4K B (Brown; its stepped compressor, slice 4) to the 4K voicing
+# round 145: a Vocalstrip 2 state (XML, the original's own units) is translated to Ridge's Vocal strip voicing, measured
+# black-box on the official trial (de-esser, de-ploser, EQ, compander, order; REA_rodada145 §2); round 148: a 4K E state
+# (the same XML form) to Ridge's 4K voicing, measured on the 4K E trial (REA_rodada148 §2); the other strips' states are
+# not read (Ridge at its defaults)
+translate = ssl-vocalstrip-2
+
+# round 145: the rest of Complete Access (Slate Digital, Solid State Logic, LiquidSonics, sonible, Harrison; official
+# trials on this PC) by role only — their states are not read (not in her corpus, not measured): LYNX's effect for
+# the same job at its defaults, so a project that used them still plays a sensible chain
+[complete-access-strips]
+product = channel strips (Slate Virtual Mix Rack)
+vendor = Complete Access (role)
+lynx = Ridge Strip
+names = Virtual Mix Rack; VBC Rack
+
+# round tp172c6: SSL Native Drumstrip -> Ridge's gate and trims; tp172c8: onto Shell Channel, LYNX's drum channel strip
+# (gate, transient shaper, low / high enhancers, listen-mic compressor, process order, dry / wet)
+[ssl-drumstrip]
+product = Drumstrip (drum channel strip)
+vendor = Solid State Logic (Complete Access)
+lynx = Shell Channel
+names = SSL Native Drumstrip v6; SSL Native Drumstrip; Drumstrip
+translate = ssl-drumstrip
+
+# round tp172c6: SSL Guitarstrip -> Ridge's own engine (EQ, filters, compressor) with the DRIVE section on the Guitar amp /
+# Bass amp models, measured black-box on its trial; tp172c8: onto Fret Channel, LYNX's guitar / bass channel strip (phase
+# correction, EQ, compressor, amp with its voicings, output mix)
+[ssl-guitarstrip]
+product = Guitarstrip (guitar / bass channel strip)
+vendor = Solid State Logic (Complete Access)
+lynx = Fret Channel
+names = SSL Guitarstrip; Guitarstrip
+translate = ssl-guitarstrip
+
+# round tp172c6: Slate VCC Channel -> the console's measured model (the drive and the trims read from its state);
+# tp172c7: onto Kiln Channel, LYNX's console channel (console, drive, trims, noise, group, group bypass, main gains)
+[vcc-channel]
+product = VCC Channel (console emulation)
+vendor = Slate Digital (Complete Access)
+lynx = Kiln Channel
+names = VM VCC Channel; VCC Channel
+translate = vcc-channel
+
+# round tp172c5: Harrison 32Classic and MPC channel strips -> Ridge's own engine (brown curve), their states read and
+# translated in the originals' units by laws fitted black-box on the official trials (EQ bands and filters, compressor
+# with the 32C's auto make-up, gate / expander, trims); tp172c6: the 32C's saturator on Ridge's DRIVE section (Saturate);
+# the MPC's de-esser / denoiser are not reproduced yet
+[harrison-strips]
+product = Harrison 32Classic / MPC channel strips
+vendor = Harrison
+lynx = Ridge Strip
+names = Harrison 32C; Harrison_32ClassicChannelStrip; Harrison 32Classic; Harrison 32Classic Channel Strip; Harrison_MPCChannelStrip; Harrison MPC Channel Strip
+translate = harrison-strip
+
+[complete-access-bus-comps]
+product = bus / smart compressors (SSL Bus Compressor 2, G3, VBC, sonible smart:comp, pure:comp)
+vendor = Complete Access (role)
+lynx = Crest Compressor
+# round 190ar: the references with a fitted setting map load at the mapped settings (core/FittedMaps.inc)
+translate = fitted-map
+names = SSL Native Bus Compressor 2; SSL 360 Link Bus Compressor; SSL Native X-Comp v6; SSL Fusion HF Compressor; VBC FG-Grey; VBC FG-MU; VBC FG-Red; smartcomp3; smartcomp2; purecomp; learncomp; Harrison_LookaheadCompressor; Harrison_MPCCompressor; VM FG-Stress; VM FG-Bomber
+
+[complete-access-vintage-comps]
+product = vintage compressor models (Slate FG-116 / FG-76 / FG-401 / FG-A / FG-Dynamics, SSL X-ValveComp)
+vendor = Complete Access (role)
+lynx = Compressor
+translate = fitted-map
+names = VM FG-116; VM FG-116 Modern; VM FG-116 Vintage; VM FG-76; VM FG-401; VM FG-A; VM FG-Dynamics; VM The Monster; SSL Native X-ValveComp v6; MO-TT
+
+[complete-access-optos]
+product = optical levelers (Slate FG-2A, SD-3A, Custom Opto)
+vendor = Complete Access (role)
+lynx = Glow Leveler
+names = VM FG-2A; VM SD-3A; VM Custom Opto
+
+[complete-access-limiters]
+product = limiters (Slate FG-X 2, SSL X-Limit, sonible smart:limit, pure:limit)
+vendor = Complete Access (role)
+lynx = Apex Limiter
+translate = fitted-map
+names = FG-X 2; FG-X; SSL X-Limit; smartlimit; purelimit; learnlimit; Bus Clipper
+
+[eiosis-aireq]
+product = AirEQ (Eiosis AirEQ, Slate VM AirEQ Air / Earth)
+vendor = Eiosis (Slate Digital)
+lynx = Facet EQ
+# round 190ln: the state is translated in physical units (cuts, Earth / Air shelves, five bells / shelves, strength, mid /
+# side placement, trims); laws and shapes measured on the references' renders, structure read statically
+# (docs/analise/REA_rodada190ln.md §3). Without a readable state: Facet flat, as before
+translate = eiosis-aireq
+names = Eiosis AirEQ; Eiosis AirEQ 5.1; AirEQ; VM AirEQ Air; VM AirEQ Earth
+
+[slate-infinity-eq]
+product = Infinity EQ
+vendor = Slate Digital
+lynx = Facet EQ
+# round 190ln: the state is translated in physical units (the first eight enabled bands of 24: cuts, shelves, bells by
+# width, notch, tilt, dynamics, channel placement, output); laws and shapes measured on the reference's renders
+# (docs/analise/REA_rodada190ln.md §4). Without a readable state: Facet flat, as before
+translate = slate-infinity-eq
+names = Inf EQ; Infinity EQ
+
+[complete-access-eqs]
+product = EQs (Slate FG-73 / FG-N / FG-S / SD-PE1 / CS-EQ, SSL X-EQ 2, sonible smart:EQ)
+vendor = Complete Access (role)
+lynx = Facet EQ
+names = VM FG-73; VM FG-N; VM FG-S; VM SD-PE1; VM CS-EQ; VM CS-Lift; SSL Native X-EQ 2; SSL Fusion Violet EQ; smartEQ4; smartEQ3; pureeq; learneq; Harrison_LegacyEQ; Harrison_MasteringEQ
+
+[complete-access-deessers]
+product = de-essers (SSL DeEss, Slate FG-DS 902, Eiosis E2Deesser, sonible smart:deess)
+vendor = Complete Access (role)
+lynx = Hush De-esser
+names = SSL DeEss; VM FG-DS 902; Eiosis E2Deesser; smartdeess; puredeess; Harrison_De-Esser
+
+[complete-access-gates]
+product = gates (SSL X-Gate, Slate Gate Classic / Drums, Harrison Spectral Gate)
+vendor = Complete Access (role)
+lynx = Sentry Gate
+translate = fitted-map
+names = SSL X-Gate; VM Gate Classic; Harrison_SpectralGate
+
+# round 190dm: the three-band bus compressor stands in on Prism Multiband (three bands on its crossovers, set alike), at its
+# setting map's default (fitted black-box on its probes, /mnt/e/lynx-work/dyn190dm/fit): every bank setting played
+# through this preset scores 4.25 / 2.76 (tp172c / programme) against Crest's defaults 2.50 / 2.36. (MO-TT stays on the
+# Compressor: on Prism its map wins at matched settings, but its default as a stand-in scores 2.92 / 2.48 against 3.08 / 2.56.)
+[three-band-bus-compressor]
+product = three-band bus compressor (SSL G3 MultiBusComp)
+vendor = Complete Access (role)
+lynx = Prism Multiband
+names = SSL G3 MultiBusComp
+preset = Bands=0.4; Band layout=0; Crossover 1=0.216712; Crossover 2=0.828259; Slope=0.5; Mix=1; Processing=1; B1 threshold=0.97449; B1 ratio=0.47828; B1 range=0.0; B1 knee=0.5; B1 attack=0.33953; B1 release=0.53006; B1 level=0.48994; B2 threshold=0.97449; B2 ratio=0.47828; B2 range=0.0; B2 knee=0.5; B2 attack=0.33953; B2 release=0.53006; B2 level=0.48994; B3 threshold=0.97449; B3 ratio=0.47828; B3 range=0.0; B3 knee=0.5; B3 attack=0.33953; B3 release=0.53006; B3 level=0.48994
+
+# round 190dm: the drum gate stands in on Sentry Gate's transient trigger, at the reference's default settings (its laws
+# measured on its probes: threshold -60 dB, range 100 dB, release 500 ms, hold 46.75 ms, Mid shape, sensitivity 5): every
+# bank setting played through this preset scores 4.12 / 3.41 (tp172c / programme) against the level gate's 2.25 / 1.73
+[drum-gate]
+product = drum gate (Slate Gate Drums)
+vendor = Complete Access (role)
+lynx = Sentry Gate
+names = VM Gate Drums
+preset = Trigger=1; Threshold=0; Range=1; Attack=0.1316; Release=0.46416; Hold=0.43243; Knee=0; Release shape=0.5; Sensitivity=0.44444
+
+[complete-access-reverbs]
+product = reverbs (LiquidSonics Lustrous Plates / Seventh Heaven / Cinematic Rooms, Slate VerbSuite Classics, SSL FlexVerb / PlateVerb / SpringVerb, sonible smart:reverb)
+vendor = Complete Access (role)
+lynx = Foil Plate
+names = Lustrous Plates; Seventh Heaven; Seventh Heaven Professional; Cinematic Rooms; Cinematic Rooms Professional; Illusion; VerbSuite Classics; SSL Native FlexVerb; SSL PlateVerb; SSL SpringVerb; SSL GateVerb; smartreverb2; smartreverb; pureverb; learnreverb; Vocal Reverb
+preset = Decay=0.3; Mix=1; Law=0
+mix = 0.25
+# round 190le: a Lustrous Plates state (its plain ValueTree) gets round 190ca's fitted Foil setting (translateLustrousPlates);
+# the other devices keep the role preset or their default line below
+translate = lustrous-plates
+# round 190ca: four of these devices at their own default setting, from Foil setting maps fitted on physical measurements of
+# each device's probe renders (decay per band, onset, dry gain, wet energy and band balance, echo density, L/R correlation,
+# band limit; the lab folder nebula190ca/maps, fitverb.py). FlexVerb and VerbSuite default to 100 % wet, the two SSL plates
+# to an even mix. Both shelves sit at 700 Hz: equal gains there are a flat wet gain (Foil has no wet level control).
+# round 190cm: FlexVerb and VerbSuite keep the role's 25 % wet (mix=0.25 = the slot's dry/wet, the effect itself all wet as
+# in `preset`): no state of theirs is translated, so the mix a project used is unknown, and before round 190ca their
+# stand-in opened at 25 % — an import must not suddenly get wetter. The fitted character (decay, size, EQ, type) stays.
+default = SSL PlateVerb | Mix=0.2687; Predelay=0.4168; Decay=0.3028; Size=1.0000; Width=0.5000; Mod rate=0.0000; Mod depth=1.0000; Low EQ freq=0.7420; Low EQ gain=0.7917; High EQ freq=0.0606; High EQ gain=1.0000; Type=0.2900; Low cut=0.3268; Voicing=1.0000
+default = SSL SpringVerb | Mix=0.1933; Predelay=0.0000; Decay=0.4877; Size=1.0000; Width=0.5000; Mod rate=0.0000; Mod depth=0.2309; Low EQ freq=0.7420; Low EQ gain=1.0000; High EQ freq=0.0606; High EQ gain=0.9915; Type=0.3750; Low cut=0.3764; Voicing=0.0000
+default = SSL Native FlexVerb | Mix=1.0000; Predelay=0.0000; Decay=0.0541; Size=0.2500; Width=0.4694; Mod rate=0.0000; Mod depth=0.0768; Low EQ freq=0.7420; Low EQ gain=0.8524; High EQ freq=0.0606; High EQ gain=0.9149; Type=0.8750; Low cut=0.5996; Voicing=0.0000; mix=0.25
+default = VerbSuite Classics | Mix=1.0000; Predelay=0.1351; Decay=0.2780; Size=1.0000; Width=0.5000; Mod rate=0.0000; Mod depth=0.0000; Low EQ freq=0.7420; Low EQ gain=0.2242; High EQ freq=0.0606; High EQ gain=0.5054; Type=0.2900; Low cut=0.0000; Voicing=1.0000; mix=0.25
+
+[complete-access-delays]
+product = delays (SSL X-Echo / X-Delay, Slate Stellar Echo SD-201, Harrison 3D Delay)
+vendor = Complete Access (role)
+lynx = Echoform
+# round 190dl: these devices keep the Classic law (the measured tape stage is ValhallaDelay's; on the bank it lowered
+# the multi-head tape row's tail score 2.72 -> 2.28)
+preset = Mode=0.0415; Sync L=0.6248; Note L=0.4498; Feedback=0.125; Mix=0.25; Law=0
+names = SSL Native X-Echo; SSL X-Delay; Stellar Echo SD-201; Harrison_3DDelay
+
+# round 190lb: D16 Group Repeater (a tape / analog delay modeller, 0.1 .. 1000 ms per channel, feedback with its own
+# loop filters; the public manual, BLACKBOX_rodada190lb §7). Its code is PACE-encrypted and its trial expired before
+# any capture, and no saved state of it was available: spec-based, unscored. It plays the delay role's quarter-note
+# preset (as the other tape-style delays above do); its own settings are not translated
+[d16-repeater]
+product = Repeater
+vendor = D16 Group
+lynx = Echoform
+preset = Mode=0.0415; Sync L=0.6248; Note L=0.4498; Feedback=0.125; Mix=0.25; Law=0
+names = Repeater
+
+[complete-access-saturators]
+product = saturators (Slate Heatwave / Revival, SSL Fusion Vintage Drive / X-Saturator, Harrison Tape Saturator)
+vendor = Complete Access (role)
+lynx = Ember Saturator
+translate = fitted-map
+names = Heatwave; VM Revival; SSL Fusion Vintage Drive; SSL Native X-Saturator v6; SSL Fusion Transformer; Harrison Tape Saturator
+
+[complete-access-tuners]
+product = pitch correction (Slate MetaTune)
+vendor = Complete Access (role)
+lynx = LYNX Tune
+names = MetaTune
+
+[waves-s1-imager]
+product = S1 Imager
+vendor = Waves
+lynx = Stereo Shaper
+# round 124: the width / rotation / gain matrix measured on the official trial is set exactly on the Stereo Shaper's
+# matrix (docs/analise/REA_rodada124_extras.md §4); without a readable state the slot stays neutral
+waves = S1 Imager; S1 Imager Stereo
+translate = waves-s1-imager
+
+[waves-c4]
+product = C4 Multiband Parametric Processor
+vendor = Waves
+lynx = Prism Multiband
+waves = C4
+# round 190mg: the four-band dynamics role (no entry before: such projects lost the plug-in). Its RealWorld list is
+# translated onto Prism's four bands, and Prism's hidden C4 law runs the C4's own structure (in-phase crossovers with its
+# Q, the rational gain law with its knee, look-ahead and two-stage release), fitted on our Waves-demo probes
+# (docs/analise/REA_rodada190mg.md §2)
+translate = waves-c4
+
+# round 190mm (scheps): the multi-module channel strip role (no entry before: such projects lost the plug-in). Its five
+# modules (Pre, Gate, DS2, EQ, Comp), their on / off and the module order are read from the state and run by Ridge
+# Strip's hidden omni law: LYNX's own model of each module, fitted on our Waves-demo probes (EQ shapes, filters, thump,
+# saturation, the compressor types with their automatic make-up; docs/analise/REA_rodada190mm_scheps.md)
+[waves-scheps-omni]
+product = Scheps Omni Channel
+vendor = Waves
+lynx = Ridge Strip
+waves = Scheps Omni Channel; Scheps Omni Channel 2
+translate = waves-scheps-omni
+
+# ---------------------------------------------------------------- round 190mm (sub-round dyn): Waves without a stand-in
+# before (such projects lost the plug-in). Each law is LYNX's own model of the structure REA read in the reference's DSP,
+# every constant fitted on our demo-mode probes (docs/analise/REA_rodada190mm_dyn.md)
+[waves-rvox]
+product = Renaissance Vox
+vendor = Waves
+lynx = Compressor
+waves = Renaissance Vox; RVox
+# the one-knob vocal compressor on Compressor's hidden Vox law: the threshold with its automatic make-up, the gate and
+# the output gain. Without a readable state: Compressor at a 0 dBFS threshold (the reference's default compresses nothing)
+translate = waves-rvox
+preset = Threshold=1
+
+[waves-rdeesser]
+product = Renaissance DeEsser
+vendor = Waves
+lynx = Hush De-esser
+waves = RDeEsser; Renaissance DeEsser
+# the split / wide-band de-esser on Hush's hidden Renaissance de-esser law (its crossover, the threshold that rises with
+# the level below the band, the Renaissance smoother): threshold, range, frequency, high-pass / band-pass, split /
+# wide-band. Without a readable state: Hush's own engine at its defaults
+translate = waves-rdeesser
+
+[waves-c6]
+product = C6 Multiband Compressor
+vendor = Waves
+lynx = Prism Multiband
+waves = C6; C6-SideChain
+# the C4's four crossover bands on Prism's C4 law (round 190mg) and the C6's two floating dynamic bands on the law's hidden
+# floating bands (a band-pass of the crossovers' sum through the same gain law and smoother)
+translate = waves-c6
+
+[waves-api-2500]
+product = API-2500
+vendor = Waves
+lynx = Compressor
+waves = API-2500
+# the VCA bus compressor on Compressor's hidden bus law: threshold, ratio, attack, release (incl. variable), knee,
+# thrust, type (feed-forward / feedback), make-up (auto / manual), mix, trim. Was the generic Waves compressor entry
+# (Compressor preset). Without a readable state: that preset
+translate = waves-api-2500
+preset = Threshold=0.75; Ratio=0.0526; Auto gain=1
+
+[waves-rbass]
+product = Renaissance Bass
+vendor = Waves
+lynx = Low Lifter
+waves = Renaissance Bass; RBass
+# the psycho-acoustic bass enhancer on Low Lifter's hidden bass law: its crossover at Frequency, the harmonics of the band
+# below it at Intensity, the original bass in / out, the output gain. Without a readable state: Low Lifter's default
+translate = waves-rbass
+
+[waves-maxxbass]
+product = MaxxBass
+vendor = Waves
+lynx = Low Lifter
+waves = MaxxBass
+# the same bass law in the MaxxBass role: input gain, frequency, original bass gain, harmonics gain
+translate = waves-maxxbass
+
+[waves-vitamin]
+product = Vitamin
+vendor = Waves
+lynx = Aether
+waves = Vitamin
+# the five-band harmonic enhancer on Aether's hidden Vitamin law: the four crossovers, each band's gain, the direct gain
+translate = waves-vitamin
+
+[waves-ar-plates]
+product = Abbey Road Reverb Plates
+vendor = Waves
+lynx = Foil Plate
+waves = Abbey Road Reverb Plates; Abbey Road Plates
+# round 190mg: the plate role (no entry before: such projects lost the plug-in); its decay (the plate and Damper as the
+# reference combines them), pre-delay, treble and bass cut on Foil Plate's measured plate voicing, 100 % wet
+translate = waves-ar-plates
+preset = Mix=1; Voicing=1
+
+[waves-atlas]
+product = Atlas Reverb
+vendor = Waves
+lynx = Atrium
+waves = Atlas Reverb
+# round 190mg: the room / hall role (no entry before); its decay and pre-delay on Atrium, 100 % wet
+translate = waves-atlas
+preset = Mix=1
+
+[waves-puigtec]
+product = PuigTec EQP1A
+vendor = Waves
+lynx = Facet EQ
+waves = PuigTec EQP1A; PuigTec EQP-1A; EQP1A
+# round 190lf: the Pultec-style program EQ role (no entry before: such projects lost the plug-in). Its RealWorld list
+# is translated onto eight Facet bands (low boost / atten shelves, the high boost bell, the high atten shelf and the
+# reference's own flat response), every value fitted on our Waves-demo probes (docs/analise/REA_rodada190lf.md §3)
+translate = waves-puigtec
+
+[waves-eqs]
+product = Waves EQ (SSL EQ)
+vendor = Waves
+lynx = Parametric EQ
+# round 190mm: Renaissance EQ and Q10 have their own entries below
+waves = SSLEQ
+
+# round 190mm: Renaissance EQ (REQ 2 / 4 / 6) and Q10 on Facet EQ's Waves design law — every band shape identified on our
+# demo-mode impulse responses (docs/analise/REA_rodada190mm.md §2: the bell's prescribed-Nyquist-gain design, the shelves'
+# shared-s-term law, the resonant shelves, the 18 dB/oct cuts; Q10's bandwidth-prewarped bells, first-order shelves,
+# Butterworth cuts), the RealWorld list translated band by band (no entry before: a flat Parametric EQ)
+[waves-req]
+product = Renaissance Equalizer (REQ)
+vendor = Waves
+lynx = Facet EQ
+waves = REQ; REQ 2; REQ 4; REQ 6
+translate = waves-req
+
+# round 190mm: the API-550A / 550B / 560 EQs on Facet EQ (no entry before): every control position probed on our demo-mode
+# impulse responses and fitted with one Facet band each (core/WavesApiEq.h; docs/analise/REA_rodada190mm.md §3), plus the
+# 550s' own flat response; the RealWorld list is translated band by band
+[waves-api-550]
+product = API 550A / 550B
+vendor = Waves
+lynx = Facet EQ
+waves = API-550; API-550A; API-550B
+translate = waves-api-550
+
+# round 190mm: Renaissance Channel (no entry before) — its compressor is the Renaissance Compressor's, so it plays on
+# Compressor's Renaissance law (round 190mg) with the law's hidden channel EQ (the Renaissance EQ's bands, Facet's Waves
+# design law) before / after it as routed; the gate is not carried (docs/analise/REA_rodada190mm.md §4)
+[waves-rchannel]
+product = Renaissance Channel (RChannel)
+vendor = Waves
+lynx = Compressor
+waves = RChannel
+translate = waves-rchannel
+
+[waves-api-560]
+product = API 560
+vendor = Waves
+lynx = Facet EQ
+waves = API-560
+translate = waves-api-560
+
+[waves-q10]
+product = Q10 Equalizer
+vendor = Waves
+lynx = Facet EQ
+waves = Q10
+translate = waves-q10
+
+[fabfilter-pro-q]
+product = FabFilter Pro-Q
+vendor = FabFilter
+lynx = Facet EQ
+names = FabFilter Pro-Q 2; FabFilter Pro-Q 3; FabFilter Pro-Q 4; Pro-Q 2; Pro-Q 3; Pro-Q 4
+# round 124: a Pro-Q 4 state (component state "FFBS", 600 values) is translated band by band (shape, frequency, gain,
+# Q, slope; processing mode, gain scale, output) — Facet's shapes are fitted to the official trial, so her curves
+# null against the reference (docs/analise/REA_rodada124_extras.md §2). Other versions keep a flat curve.
+translate = pro-q4
+
+# ---------------------------------------------------------------- vocal tools -> LYNX's mixing suite (round 96)
+[waves-deesser]
+product = DeEsser
+vendor = Waves
+lynx = Hush De-esser
+waves = DeEsser; DeEsser Stereo
+# round 113: frequency, threshold, split / wideband, side-chain filter and monitor are translated from the RealWorld
+# list (measured on the official trial, REA_rodada113 §3c); without a readable state a gentle default (5.5 kHz,
+# -20 dBFS, at most 4 dB)
+translate = waves-deesser
+# round 165x: 5.5 kHz on the extended law's 2 … 20 kHz scale (0.487 on the old one)
+preset = Frequency=0.4393; Threshold=0.667; Range=0.167
+
+[fabfilter-pro-ds]
+product = FabFilter Pro-DS
+vendor = FabFilter
+lynx = Hush De-esser
+names = FabFilter Pro-DS; Pro-DS
+# round 148: her two states (Single Vocal, wide band) -> Hush's measured vocal voicing (REA_rodada148 §3)
+translate = pro-ds
+
+[harrison-deesser]
+product = Harrison De-Esser
+vendor = Harrison
+lynx = Hush De-esser
+names = Harrison De-Esser; Harrison DeEsser
+
+# round trans189d (issue #94): the two-knob transient designer role -> Strike Shaper (level-independent attack / sustain,
+# output, parallel mix, limiter, side-chain filter); its states are not read (no trial on this PC): Strike at its defaults
+[spl-transient-designer]
+product = Transient Designer
+vendor = SPL
+lynx = Strike Shaper
+names = SPL Transient Designer; SPL Transient Designer Plus; Transient Designer Plus; SPL TD Plus; UAD SPL Transient Designer; SPL Transient Designer (UAD)
+
+[slate-fresh-air]
+product = Fresh Air
+vendor = Slate Digital
+lynx = Aether
+names = Fresh Air; FreshAir
+# round 113: its two air amounts are read from the state (freshAirAmounts); round 124: they drive Aether's dynamic
+# air model, measured black-box on the official trial to match it sample for sample (REA_rodada124 §3)
+translate = fresh-air
+
+# ---------------------------------------------------------------- Kilohearts (round 190ln)
+# The kHs snapins (kHs Essentials) and Faturator. Their state is a ZIP with state.json whose model holds every setting in
+# the plug-in's own units (core/KiloheartsStates.inc); one translator ("kilohearts") sets the stand-in to those units.
+# Round 190ln mapped them from the plug-ins' parameter texts and manuals (Slate's unlicensed builds rendered only their
+# input); round 190nb measured the licensed kHs Essentials (Kilohearts' own build) and refitted the maps (REA_rodada190nb).
+# Disperser plays on Facet EQ's hidden all-pass cascade (its structure read statically). Round 190nb: Ring Mod, Reverser,
+# Resonator, Phase Distortion and Shaper play Kilohearts laws hidden in Effector (below). Round 190nh: Comb Filter, Chorus,
+# Trance Gate, Phaser, Distortion, Bitcrush, Frequency Shifter and Ensemble too (their DSP read in HeartCore 2.4,
+# REA_rodada190nh); a slot saved with the earlier stand-in keeps it. Round 190py: Flanger and Dual Delay too (FlangerDsp,
+# DualdelayDsp; REA_rodada190py-khs).
+[kilohearts-disperser]
+product = Disperser
+vendor = Kilohearts
+lynx = Facet EQ
+names = Disperser
+translate = kilohearts
+
+[khs-gain]
+product = kHs Gain
+vendor = Kilohearts
+lynx = Utility
+names = kHs Gain
+translate = kilohearts
+
+[khs-channel-mixer]
+product = kHs Channel Mixer
+vendor = Kilohearts
+lynx = Utility
+names = kHs Channel Mixer
+translate = kilohearts
+
+[khs-stereo]
+product = kHs Stereo
+vendor = Kilohearts
+lynx = Utility
+names = kHs Stereo
+translate = kilohearts
+
+[khs-haas]
+product = kHs Haas
+vendor = Kilohearts
+lynx = Stereo Shaper
+names = kHs Haas
+translate = kilohearts
+
+[khs-filter]
+product = kHs Filter
+vendor = Kilohearts
+lynx = Facet EQ
+names = kHs Filter
+translate = kilohearts
+
+[khs-3-band-eq]
+product = kHs 3-Band EQ
+vendor = Kilohearts
+lynx = Facet EQ
+names = kHs 3-Band EQ
+translate = kilohearts
+
+# round 190qz: Effector law 54 (VocalFilterDsp read in HeartCore); a slot saved on Facet EQ keeps it
+[khs-formant-filter]
+product = kHs Formant Filter
+vendor = Kilohearts
+lynx = Effector
+names = kHs Formant Filter
+translate = kilohearts
+
+[khs-ladder-filter]
+product = kHs Ladder Filter
+vendor = Kilohearts
+lynx = Filter
+names = kHs Ladder Filter
+translate = kilohearts
+
+[khs-nonlinear-filter]
+product = kHs Nonlinear Filter
+vendor = Kilohearts
+lynx = Effector
+names = kHs Nonlinear Filter
+translate = kilohearts
+
+[khs-compressor]
+product = kHs Compressor
+vendor = Kilohearts
+lynx = Compressor
+names = kHs Compressor
+translate = kilohearts
+
+[khs-compactor]
+product = kHs Compactor
+vendor = Kilohearts
+lynx = Compressor
+names = kHs Compactor
+translate = kilohearts
+
+[khs-dynamics]
+product = kHs Dynamics
+vendor = Kilohearts
+lynx = Compressor
+names = kHs Dynamics
+translate = kilohearts
+
+[khs-limiter]
+product = kHs Limiter
+vendor = Kilohearts
+lynx = Limiter
+names = kHs Limiter
+translate = kilohearts
+
+# round 190qz: Effector law 56 (ClipperDsp read in HeartCore); a slot saved on Fruity Soft Clipper keeps it
+[khs-clipper]
+product = kHs Clipper
+vendor = Kilohearts
+lynx = Effector
+names = kHs Clipper
+translate = kilohearts
+
+[khs-gate]
+product = kHs Gate
+vendor = Kilohearts
+lynx = Sentry Gate
+names = kHs Gate
+translate = kilohearts
+
+[khs-transient-shaper]
+product = kHs Transient Shaper
+vendor = Kilohearts
+lynx = Strike Shaper
+names = kHs Transient Shaper
+translate = kilohearts
+
+[khs-distortion]
+product = kHs Distortion
+vendor = Kilohearts
+lynx = Effector
+names = kHs Distortion
+translate = kilohearts
+
+[kilohearts-faturator]
+product = Faturator
+vendor = Kilohearts
+lynx = Distortion
+names = Faturator
+translate = kilohearts
+
+[khs-bitcrush]
+product = kHs Bitcrush
+vendor = Kilohearts
+lynx = Effector
+names = kHs Bitcrush
+translate = kilohearts
+
+[khs-frequency-shifter]
+product = kHs Frequency Shifter
+vendor = Kilohearts
+lynx = Effector
+names = kHs Frequency Shifter
+translate = kilohearts
+
+[khs-pitch-shifter]
+product = kHs Pitch Shifter
+vendor = Kilohearts
+lynx = Pitch shift
+names = kHs Pitch Shifter
+translate = kilohearts
+
+[khs-chorus]
+product = kHs Chorus
+vendor = Kilohearts
+lynx = Effector
+names = kHs Chorus
+translate = kilohearts
+
+[khs-ensemble]
+product = kHs Ensemble
+vendor = Kilohearts
+lynx = Effector
+names = kHs Ensemble
+translate = kilohearts
+
+[khs-phaser]
+product = kHs Phaser
+vendor = Kilohearts
+lynx = Effector
+names = kHs Phaser
+translate = kilohearts
+
+[khs-flanger]
+product = kHs Flanger
+vendor = Kilohearts
+lynx = Effector
+names = kHs Flanger
+translate = kilohearts
+
+[khs-reverb]
+product = kHs Reverb
+vendor = Kilohearts
+lynx = Reeverb 2
+names = kHs Reverb
+translate = kilohearts
+
+# round 190qz: Effector law 55 (DelayDsp read in HeartCore); a slot saved on Echoform keeps it
+[khs-delay]
+product = kHs Delay
+vendor = Kilohearts
+lynx = Effector
+names = kHs Delay
+translate = kilohearts
+
+[khs-dual-delay]
+product = kHs Dual Delay
+vendor = Kilohearts
+lynx = Effector
+names = kHs Dual Delay
+translate = kilohearts
+
+[khs-tape-stop]
+product = kHs Tape Stop
+vendor = Kilohearts
+lynx = Pocket Tape Stop
+names = kHs Tape Stop
+translate = kilohearts
+
+[khs-comb-filter]
+product = kHs Comb Filter
+vendor = Kilohearts
+lynx = Effector
+names = kHs Comb Filter
+translate = kilohearts
+
+[khs-trance-gate]
+product = kHs Trance Gate
+vendor = Kilohearts
+lynx = Effector
+names = kHs Trance Gate
+translate = kilohearts
+
+# round 190nb: the five snapins without a LYNX effect of their own play Kilohearts laws hidden in FL's Effector
+# (core/KiloheartsDsp.h), read statically in HeartCore 2.4 and measured on the licensed kHs Essentials.
+[khs-ring-mod]
+product = kHs Ring Mod
+vendor = Kilohearts
+lynx = Effector
+names = kHs Ring Mod
+translate = kilohearts
+
+[khs-reverser]
+product = kHs Reverser
+vendor = Kilohearts
+lynx = Effector
+names = kHs Reverser
+translate = kilohearts
+
+[khs-resonator]
+product = kHs Resonator
+vendor = Kilohearts
+lynx = Effector
+names = kHs Resonator
+translate = kilohearts
+
+[khs-phase-distortion]
+product = kHs Phase Distortion
+vendor = Kilohearts
+lynx = Effector
+names = kHs Phase Distortion
+translate = kilohearts
+
+[khs-shaper]
+product = kHs Shaper
+vendor = Kilohearts
+lynx = Effector
+names = kHs Shaper
+translate = kilohearts
+
+[soundtoys-decapitator]
+product = Decapitator
+vendor = Soundtoys
+lynx = Ember Saturator
+# [DATA] VST2 unique ID from real projects
+vst2 = StDc
+names = Decapitator
+# round 136: Ember's Classic voicing, measured black-box on the official trial (REA_rodada136 §1). Its state is
+# encoded (not decoded here); her 63 saved states are known by the hash of the encoded preset and translated to the
+# settings the trial reports for them; any other state: style A, drive 2, output -3.2 dB (her usual light drive)
+preset = Voicing=1; Classic style=0; Classic drive=0.2; Classic tone=0.5; Classic high cut=1; Classic mix=1; Classic output=0.866667
+translate = soundtoys-decapitator
+
+[fabfilter-saturn]
+product = FabFilter Saturn
+vendor = FabFilter
+lynx = Ember Saturator
+names = FabFilter Saturn; FabFilter Saturn 2; Saturn 2
+preset = Drive=0.15
+# a Saturn 2 state ("FFBS", 951 values) sets Ember's multiband mode (round 108): up to four bands with their
+# crossovers, style family, drive, mix and level, the global mix and output
+translate = saturn2
+
+# ---------------------------------------------------------------- modulation
+[soundtoys-panman]
+product = PanMan
+vendor = Soundtoys
+lynx = Auto-pan
+# [DATA] VST2 unique ID from real projects
+vst2 = StPn
+names = PanMan
+# round 136: Auto-pan's Rhythm voicing (core/RhythmPan.h), measured black-box on the official trial (REA_rodada136
+# §2). Its state is encoded (not decoded here); her 50 saved states are known by the hash of the encoded preset and
+# translated to the pattern, rate / beats, width, smoothing, start phase and analog stage measured for them; any other
+# state: her most used one (a 3.56 Hz left / right triangle over 151 degrees, analog). (Round 135's rhythmic-panner
+# sources — free LFO, rhythm steps — stay available on the same effect; vox138 kept round 136's measured voicing for
+# the substitute.)
+preset = Depth=0.918; Source=0.5; Rate=0.8505; Smoothing=1; Analog=1; Voicing=1; Rhythm rate=0.8505; Sync=0; Width=0.7171; Offset=0.5; Rhythm smoothing=0.9925; Pattern=0; Amount=0.9981; Start phase=0.9917; Rhythm analog=0.5; Rhythm output=0.5
+translate = soundtoys-panman
+
+[soundtoys-littlealterboy]
+product = Little AlterBoy
+vendor = Soundtoys
+lynx = LYNX Tune
+# [DATA] VST2 unique ID from real projects
+vst2 = StLa
+names = Little AlterBoy; LittleAlterBoy; AlterBoy
+# round 136 (REA_rodada136 §3): LYNX Tune as the voice shifter — Quantize = chromatic snapping at the fastest retune,
+# Transpose = every note bypassed (pitch shift only), the formant shift, the measured Drive stage and the mix. Its
+# state is encoded (not decoded here); her 52 saved states are known by the hash of the encoded preset; any other
+# state: her most used one (Quantize, formant +1.2 st, drive 4.6). (Round 135's Voice Shift engine — the same role as
+# its own effect — stays in LYNX's effect list; the substitute keeps round 136's measured model.)
+preset = Scale=0; Retune=0; Humanize=0; Formant preserve=1; Formant shift=0.585714; Transpose=0.5; Mix=1; Drive stage=1; Drive=0.46; Output=0.5
+translate = soundtoys-littlealterboy
+
+# ---------------------------------------------------------------- vocal pitch correction -> LYNX Tune (round 95)
+[antares-auto-tune]
+product = Auto-Tune Pro
+vendor = Antares
+lynx = LYNX Tune
+# [DATA] VST3 class ID from FL wrapper records of real projects (round 98). Round 113: the state's key and scale are
+# read (autoTuneProKey); round 120: its retune speed, humanize and flex-tune too (measured on the official trial);
+# without a key the project's key (another readable pitch corrector) or, failing that, a gentle chromatic correction
+# (50 ms, humanize 50 %) instead of forcing C major
+vst3 = 415453563854413175746f2d54756e65
+names = Auto-Tune Pro; Auto-Tune Pro X; Auto-Tune Artist; Auto-Tune Access; Auto-Tune EFX+; Auto-Tune Hybrid; Auto-Tune
+translate = auto-tune-pro
+preset = Scale=0; Retune=0.3536; Humanize=0.5
+mix = 1
+
+# ---------------------------------------------------------------- noise suppressor / doubler (round 119)
+[waves-ns1]
+product = NS1
+vendor = Waves
+lynx = Quell Denoiser
+# LYNX's one-knob noise suppressor, fitted to the official trial (docs/analise/REA_rodada119.md §3); the amount is
+# read from the RealWorld list (value 229, %)
+waves = NS1
+translate = waves-ns1
+preset = Amount=0.25
+
+[waves-doubler]
+product = Doubler
+vendor = Waves
+lynx = Gemini Doubler
+# LYNX's two-voice doubler, laws measured on the official trial (REA_rodada119 §4); every control of the two-voice
+# Doubler is translated from the RealWorld list (voices 3 and 4 of the four-voice one are left out)
+waves = Doubler; Doubler2; Doubler4
+translate = waves-doubler
+
+[waves-tune]
+product = Waves Tune Real-Time
+vendor = Waves
+lynx = LYNX Tune
+waves = WavesTune Real-Time; Waves Tune Real-Time; WavesTune
+names = WavesTune Real-Time; Waves Tune Real-Time
+# round 120: its saved scale (root + note statuses) and its Note Transition time (= LYNX Tune's retune, measured)
+translate = waves-tune
+preset = Scale=0; Retune=0.3536; Humanize=0.5
+mix = 1

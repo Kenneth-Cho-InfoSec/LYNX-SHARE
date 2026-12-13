@@ -1,0 +1,10 @@
+[package]
+name = "lynx-dsp-e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lynx-core = { workspace = true }
+lynx-dsp = { workspace = true }
+lynx-fx = { workspace = true }

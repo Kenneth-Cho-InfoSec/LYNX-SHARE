@@ -1,0 +1,398 @@
+//! Pure SFZ text parser and note-name helper, ported from `core/Sfz.{h,cpp}` (`parse`, `noteNumber`,
+//! `Parsed`, `ParsedRegion`). Audio decoding and SoundFont conversion stay outside this module.
+
+use std::collections::BTreeMap;
+
+/// One region after header inheritance (`global -> master -> group -> region`): its opcodes,
+/// where the last value wins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedRegion {
+    pub opcodes: BTreeMap<String, String>,
+}
+
+impl ParsedRegion {
+    pub fn get(&self, name: &str, fallback: &str) -> String {
+        self.opcodes
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub regions: Vec<ParsedRegion>,
+    pub control: BTreeMap<String, String>,
+    pub unknown_headers: i32,
+}
+
+fn lower_ascii(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_uppercase() {
+                (b - b'A' + b'a') as char
+            } else {
+                b as char
+            }
+        })
+        .collect()
+}
+
+fn trim_ws(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+}
+
+fn is_name_char(c: u8) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_' || c == b'$'
+}
+
+fn parse_leading_int(s: &str) -> Option<i32> {
+    let s = trim_ws(s);
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if bytes[0] == b'-' || bytes[0] == b'+' {
+        i = 1;
+    }
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start_digits {
+        return None;
+    }
+    s[..i].parse::<i32>().ok()
+}
+
+/// `"c4" -> 60`, `"c#4"` / `"db4" -> 61`, `"60" -> 60`; `-1` when unreadable.
+pub fn note_number(text_in: &str) -> i32 {
+    let text = lower_ascii(trim_ws(text_in));
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return -1;
+    }
+    if bytes[0].is_ascii_digit() || bytes[0] == b'-' {
+        return parse_leading_int(&text).unwrap_or(-1);
+    }
+    const BASE: [i32; 7] = [9, 11, 0, 2, 4, 5, 7]; // a b c d e f g
+    if bytes[0] < b'a' || bytes[0] > b'g' {
+        return -1;
+    }
+    let mut n = BASE[(bytes[0] - b'a') as usize];
+    let mut i = 1usize;
+    if i < bytes.len() && bytes[i] == b'#' {
+        n += 1;
+        i += 1;
+    } else if i + 1 < bytes.len()
+        && bytes[i] == b'b'
+        && (bytes[i + 1] == b'-' || bytes[i + 1].is_ascii_digit())
+    {
+        n -= 1;
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return -1;
+    }
+    let Some(octave) = parse_leading_int(&text[i..]) else {
+        return -1;
+    };
+    n + (octave + 1) * 12 // c4 = 60
+}
+
+fn preprocess(
+    text: &str,
+    read_include: Option<&dyn Fn(&str) -> Option<String>>,
+    defines: &mut Vec<(String, String)>,
+    depth: i32,
+) -> String {
+    let bytes = text.as_bytes();
+    let mut no_comments = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            no_comments.push('\n');
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            no_comments.push(' ');
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let mut out = String::new();
+    for raw_line in no_comments.lines() {
+        let mut line = raw_line.to_string();
+        if line.contains('$') {
+            for (name, value) in defines.iter() {
+                let mut at = 0usize;
+                while let Some(pos) = line[at..].find(name.as_str()) {
+                    let start = at + pos;
+                    line.replace_range(start..start + name.len(), value);
+                    at = start + value.len();
+                }
+            }
+        }
+        let t = trim_ws(&line);
+        if let Some(rest) = t.strip_prefix("#define") {
+            let rest = rest.trim_start();
+            let mut split_idx = rest.len();
+            for (idx, ch) in rest.char_indices() {
+                if ch.is_whitespace() {
+                    split_idx = idx;
+                    break;
+                }
+            }
+            let name = &rest[..split_idx];
+            let value = trim_ws(&rest[split_idx..]).to_string();
+            if name.starts_with('$') {
+                defines.retain(|(k, _)| k != name);
+                defines.push((name.to_string(), value));
+                defines.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            }
+            continue;
+        }
+        if t.starts_with("#include") {
+            if let (Some(q1), Some(q2)) = (t.find('"'), t.rfind('"')) {
+                if q2 > q1 && depth < 16 {
+                    if let Some(reader) = read_include {
+                        if let Some(included) = reader(&t[q1 + 1..q2]) {
+                            out.push_str(&preprocess(&included, read_include, defines, depth + 1));
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Parses SFZ text. `read_include` returns the text of an `#include`'d file, or `None`.
+pub fn parse(text: &str, read_include: Option<&dyn Fn(&str) -> Option<String>>) -> Parsed {
+    let mut defines = Vec::new();
+    let source = preprocess(text, read_include, &mut defines, 0);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Header {
+        None,
+        Control,
+        Global,
+        Master,
+        Group,
+        Region,
+        Other,
+    }
+
+    let mut out = Parsed::default();
+    let mut header = Header::None;
+    let mut global: BTreeMap<String, String> = BTreeMap::new();
+    let mut master: BTreeMap<String, String> = BTreeMap::new();
+    let mut group: BTreeMap<String, String> = BTreeMap::new();
+    let mut region: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_region = false;
+
+    let close_region = |in_region: &mut bool,
+                        out: &mut Parsed,
+                        global: &BTreeMap<String, String>,
+                        master: &BTreeMap<String, String>,
+                        group: &BTreeMap<String, String>,
+                        region: &mut BTreeMap<String, String>| {
+        if !*in_region {
+            return;
+        }
+        let mut r = ParsedRegion {
+            opcodes: global.clone(),
+        };
+        for (k, v) in master {
+            r.opcodes.insert(k.clone(), v.clone());
+        }
+        for (k, v) in group {
+            r.opcodes.insert(k.clone(), v.clone());
+        }
+        for (k, v) in region.iter() {
+            r.opcodes.insert(k.clone(), v.clone());
+        }
+        for c in ["default_path", "note_offset", "octave_offset"] {
+            if let Some(val) = out.control.get(c) {
+                r.opcodes.insert(format!("__{c}"), val.clone());
+            }
+        }
+        out.regions.push(r);
+        region.clear();
+        *in_region = false;
+    };
+
+    for line in source.lines() {
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b' ' || c == b'\t' || c == b'\r' {
+                i += 1;
+                continue;
+            }
+            if c == b'<' {
+                let Some(rel_close) = line[i..].find('>') else {
+                    break;
+                };
+                let close = i + rel_close;
+                let name = lower_ascii(&line[i + 1..close]);
+                close_region(&mut in_region, &mut out, &global, &master, &group, &mut region);
+                match name.as_str() {
+                    "region" => {
+                        header = Header::Region;
+                        in_region = true;
+                    }
+                    "group" => {
+                        header = Header::Group;
+                        group.clear();
+                    }
+                    "master" => {
+                        header = Header::Master;
+                        master.clear();
+                        group.clear();
+                    }
+                    "global" => {
+                        header = Header::Global;
+                        global.clear();
+                        master.clear();
+                        group.clear();
+                    }
+                    "control" => {
+                        header = Header::Control;
+                    }
+                    _ => {
+                        header = Header::Other;
+                        out.unknown_headers += 1;
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+            let Some(rel_eq) = line[i..].find('=') else {
+                break;
+            };
+            let eq = i + rel_eq;
+            let key = lower_ascii(trim_ws(&line[i..eq]));
+            let mut end = eq + 1;
+            let mut value_end = bytes.len();
+            while end < bytes.len() {
+                if bytes[end] == b'<' {
+                    value_end = end;
+                    break;
+                }
+                if bytes[end] == b' ' || bytes[end] == b'\t' {
+                    let mut j = end;
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                    let mut k = j;
+                    while k < bytes.len() && is_name_char(bytes[k]) {
+                        k += 1;
+                    }
+                    if k > j && k < bytes.len() && bytes[k] == b'=' {
+                        value_end = end;
+                        break;
+                    }
+                    end = j;
+                    continue;
+                }
+                end += 1;
+            }
+            if !key.is_empty() {
+                let value = trim_ws(&line[eq + 1..value_end]).to_string();
+                match header {
+                    Header::Control => {
+                        out.control.insert(key, value);
+                    }
+                    Header::Global | Header::None => {
+                        global.insert(key, value);
+                    }
+                    Header::Master => {
+                        master.insert(key, value);
+                    }
+                    Header::Group => {
+                        group.insert(key, value);
+                    }
+                    Header::Region => {
+                        region.insert(key, value);
+                    }
+                    Header::Other => {}
+                }
+            }
+            i = value_end;
+        }
+    }
+    close_region(&mut in_region, &mut out, &global, &master, &group, &mut region);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_number_parses_names_and_numbers() {
+        assert_eq!(note_number("60"), 60);
+        assert_eq!(note_number("c4"), 60);
+        assert_eq!(note_number("C#4"), 61);
+        assert_eq!(note_number("db4"), 61);
+        assert_eq!(note_number("c3"), 48);
+        assert_eq!(note_number("b3"), 59);
+        assert_eq!(note_number("bb3"), 58);
+        assert_eq!(note_number("c-1"), 0);
+        assert_eq!(note_number(""), -1);
+        assert_eq!(note_number("x4"), -1);
+    }
+
+    #[test]
+    fn parse_inherits_headers_and_expands_defines_and_includes() {
+        let inc = |p: &str| -> Option<String> {
+            if p == "inc.sfz" {
+                Some("<region> sample=from inc.wav key=c4".to_string())
+            } else {
+                None
+            }
+        };
+        let sfz = concat!(
+            "// line comment\n",
+            "#define $VEL 99\n",
+            "<control> default_path=samples/\n",
+            "<global> amp_veltrack=100 /* block\ncomment */\n",
+            "<group> lovel=1 hivel=$VEL\n",
+            "<region> sample=my kick.wav key=36\n",
+            "#include \"inc.sfz\"\n",
+            "<custom> foo=bar\n",
+        );
+        let parsed = parse(sfz, Some(&inc));
+        assert_eq!(parsed.unknown_headers, 1);
+        assert_eq!(parsed.regions.len(), 2);
+        assert_eq!(parsed.regions[0].get("sample", ""), "my kick.wav");
+        assert_eq!(parsed.regions[0].get("hivel", ""), "99");
+        assert_eq!(parsed.regions[0].get("__default_path", ""), "samples/");
+        assert_eq!(parsed.regions[1].get("sample", ""), "from inc.wav");
+        assert_eq!(parsed.regions[1].get("key", ""), "c4");
+    }
+}
