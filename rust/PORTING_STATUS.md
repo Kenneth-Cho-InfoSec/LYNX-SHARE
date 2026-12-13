@@ -117,7 +117,7 @@
 
 ## lynx-core
 
-`cargo test -p lynx-core`: 255 tests, all green.
+`cargo test -p lynx-core`: 294 tests, all green.
 
 Done: the foundational modules (VideoTime, Adr, FlCurve, MidiOut, MidiControls, Preferences,
 NoteCurves, Timecode, TypedNumber, CountIn, AutomationModes, SortOnce, NoteNames, CowVector,
@@ -133,7 +133,7 @@ EffectSlot, PatcherDoc, RackDoc, MixerTrack, Vca, MixSnapshot), `playlist.rs`, `
 plan), `markerplan.rs` (playback plan and marker commands), `voltage.rs` (the Voltage
 Controller's state), `arrangeops.rs`, `rangeedit.rs`, `chordlane.rs` (the model and time commands),
 `noteedit.rs` (the Playlist time commands and track folders), `mixerops.rs` (the insert
-allocation), `history.rs` (describeChange), `eventedit.rs`, `engineparams.rs` (the EngineParam model), `controlsurface.rs` (the whole of `ControlSurface.{h,cpp}`'s pure part: the panel controls, their published values, Dashboard MIDI read / write, and the FL Control Surface / Dashboard state parsers), and `playlistops.rs` (the whole of `PlaylistOps.{h,cpp}`: clip properties, BBT text, arrangement merge / move / duplicate, cut-at-position, track modes and header drops, audio clip repair / sample replace, automation clip placement and automation lanes, the automatic Playlist-track/mixer-insert linking with its report, snapshot, mute / name / colour following and take pairing), `rackops.rs` (the whole of `RackOps.{h,cpp}`: palette, pattern add / clone / split / transpose / move / hygiene, the step sequencer, channel sorting and selection, channel permutation / cloning / insertion / removal, insert allocation, the Misc tab laws, the rack clipboard, step position text and the audio-clip macros), `trackclips.rs` (the whole of `TrackClips.{h,cpp}`: the selector switch, track-clip ownership, pencil rule, clip naming / colouring, unique copies, clipboard carry / materialize, use counts and collection, owner tracks, adopt / release, identical-clip merge, bus tracks, and Track-only mode's follow-tracks), and `song.rs`: the complete `Song` struct with
+allocation), `history.rs` (describeChange), `eventedit.rs`, `engineparams.rs` (the EngineParam model), `controlsurface.rs` (the whole of `ControlSurface.{h,cpp}`'s pure part: the panel controls, their published values, Dashboard MIDI read / write, and the FL Control Surface / Dashboard state parsers), and `playlistops.rs` (the whole of `PlaylistOps.{h,cpp}`: clip properties, BBT text, arrangement merge / move / duplicate, cut-at-position, track modes and header drops, audio clip repair / sample replace, automation clip placement and automation lanes, the automatic Playlist-track/mixer-insert linking with its report, snapshot, mute / name / colour following and take pairing), `rackops.rs` (the whole of `RackOps.{h,cpp}`: palette, pattern add / clone / split / transpose / move / hygiene, the step sequencer, channel sorting and selection, channel permutation / cloning / insertion / removal, insert allocation, the Misc tab laws, the rack clipboard, step position text and the audio-clip macros), `trackclips.rs` (the whole of `TrackClips.{h,cpp}`: the selector switch, track-clip ownership, pencil rule, clip naming / colouring, unique copies, clipboard carry / materialize, use counts and collection, owner tracks, adopt / release, identical-clip merge, bus tracks, and Track-only mode's follow-tracks), `noterepeat.rs` (FL's rate table, strikes and velocity bend), `noteconditions.rs` (conditions, cycles, presets and ratchets as notes), `notechance.rs` (the stateless chance hash, probability groups, velocity range and realised notes), `nolength.rs` / `stepslide.rs` (FL's notes of no length and their play rules), `groove.rs` (the groove pool, slot maths, accents, commit / extract and LYNX's own bank), `clipenv.rs` (audio clip envelopes, their edit helpers, Live's gain law and FL automation baking), `clipops.rs` (the core slice: joins, automatic crossfades, tempo following, fade / tension curves, gain helpers, mute tools and FL's create-crossfade), and `song.rs`: the complete `Song` struct with
 its defaults, arrangements (select / add / remove), markers / sections / chords, target and clip-list
 passes, performance zone, slot activity, initial values, channel and pattern removal, song length,
 bars, the mixer insert allocation, the routing group (routes / levels / pre / canRoute / setRoute /
@@ -146,7 +146,8 @@ Remaining: the instrument-specific branches of `targetValue` / `setTargetValue` 
 controller, Soundfont, the FL engines of ModelParams), save/load and metadata, the audio-thread
 `DelayLine` of Pdc, and the modules ModelParams (its per-engine tables), the rest of MixerOps / NoteEdit,
 Scheduler, Performance, ClipLauncher, SessionOps, TrackerGrid, plus the PatternBlocks
-tools that need RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform;
+tools that need RackOps / PlaylistTrackOps and SectionOps, and the sample-file-dependent rest of
+ClipOps (pitch / reverse / unique / merge / normalize / automate). ValueMath is ported in lynx-platform;
 LayoutStyle and UndoNames are in (`layoutstyle.rs`, `undonames.rs`, `controllerprofile.rs`).
 
 Working notes: `rust/parity/song-port-notes.md`.
@@ -312,7 +313,7 @@ stretch is a semantic port of the Signalsmith core, not its SIMD/template implem
 ## lynx-platform
 
 Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic helpers they use.
-`cargo test -p lynx-platform` is green with 254 tests.
+`cargo test -p lynx-platform` is green with 282 tests.
 
 - **ported**:
   - UI/i18n/menus: `i18n` (`ui/I18n.cpp`; tables embedded from `resources/i18n`), `i18n_locale`, `keytext`,
@@ -374,16 +375,21 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     `ui/PlaylistRange190pa.inc` against `TrackRange` / `rangeedit`), `playlist_points` (the pen
     modifier, clip-time mapping, band selection and group move of `ui/PlaylistPoints190lw.inc` against
     `AutoPointEdit`) and `quick_pick` (QuickPick's built-in keys, Plugin database entries, effect keys
-    and first-character picking); `loop_info` now also has the worker's request filter and the
+    and first-character picking), `track_inserts` (`core/TrackInserts.h` in full), `playlist_view`
+    (Playlist track heights from `core/EditorPolish.h`, track / tick mapping, lane rows and bodies,
+    clip rectangles and edge hit testing, sample-drop targets), `mixer_layout` (`core/MixerLayout.h`
+    in full), `strip_inserts` (`core/StripInserts.h` in full), `paint_ab` (the paint switches),
+    `image_caches` (the image-cache registry) and `picture_check` (a picture's statistics, difference
+    and the cached-picture verdict); `loop_info` now also has the worker's request filter and the
     cache's line save / load.
 - **deduplicated**: `preferences` is not implemented here. `lynx-core` ports `core/Preferences.cpp`, and this
   crate depends on `lynx-core` and re-exports it as `lynx_platform::preferences`. `notenames`
   (`core/NoteNames.h`) and `timecode` (`core/Timecode.h`) also live in `lynx-core`; `midi_sync` keeps its MTC
   quarter-frame / full-frame helpers because they are part of `MidiSync.cpp`, not `Timecode.h`.
-- **tested**: 254 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
+- **tested**: 282 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
   Bridge176a, Round190us, Theme162, Typeahead170b, Feat132, Rea153, G1menus190je, Polish190jp, Issues190qj,
   Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx, ShotScale190bi,
-  Dance190ba, Gamepad184a, AnalyseSample190vj, PlaylistView190so and the locale checks of tests.cpp, plus
+  Dance190ba, Gamepad184a, AnalyseSample190vj, PlaylistView190so, Mixer168h, Rackmix190io and the locale checks of tests.cpp, plus
   edge cases (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON
   escapes, path case matching, desktop-entry quoting, key-press mapping, clip looks, voicing, favourites).
 - **remaining**:

@@ -144,6 +144,12 @@ Rust: `crates/lynx-core/src/song/`.
   bus tracks, and Track-only mode's follow-tracks.
 - `pdc.rs` now holds the audio-thread `DelayLine` too (the live move, adopt, crossfade, process and
   mixInto).
+- `noterepeat.rs`, `noteconditions.rs`, `notechance.rs`, `nolength.rs`, `stepslide.rs`, `groove.rs`,
+  `clipenv.rs` and `clipops.rs` (the core slice): the Scheduler's dependencies - FL's repeat
+  rates and strikes, note conditions / cycles / ratchets, the stateless chance draws and
+  probability groups, notes of no length, the groove pool and its maths, audio clip envelopes,
+  and clip joins / crossfades / fades / gain / mute tools. Groove's two XML readers and ClipOps'
+  sample-file tools are absent until the XML and SampleData views are in this crate.
 - crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
   `typedvalue.rs` (`core/TypedValue.h`), `layoutstyle.rs` (`core/LayoutStyle.h`),
   `undonames.rs` (`core/UndoNames.h`), `controllerprofile.rs` (`core/ControllerProfile.h`: the

@@ -571,6 +571,12 @@ impl Default for LevelAdjust {
     }
 }
 
+// FL's Levels-adjustment gain: 1 = unity, below and above it a curve (0…2).
+pub fn level_adjust_gain(multiplier: f32) -> f32 {
+    let x = multiplier.clamp(0.0, 2.0);
+    if x == 1.0 { 1.0 } else { (11.0f32.powf(x) - 1.0) / 10.0 }
+}
+
 impl LevelAdjust {
     pub fn neutral(&self) -> bool {
         self.pan == 0.0 && self.volume == 1.0 && self.mod_x == 0.0 && self.mod_y == 0.0
