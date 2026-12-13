@@ -26,6 +26,7 @@ pub mod playlistops;
 pub mod pdc;
 pub mod playlist;
 pub mod project;
+pub mod rackops;
 pub mod rangeedit;
 pub mod samplerparam;
 pub mod sections;
@@ -40,6 +41,7 @@ pub mod voltage;
 pub mod values;
 pub mod video;
 pub mod tempomap;
+pub mod trackclips;
 
 pub use automation::*;
 pub use channel::*;

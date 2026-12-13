@@ -4,7 +4,7 @@
 
 use crate::als::{self, time_signature_code};
 use crate::gzip;
-use crate::model::{AutomationTarget, ClipKind, ParamValue, ProjectSource};
+use crate::model::{AutomationTarget, ClipKind, MarkerAction, ParamValue, ProjectSource, TrackKind};
 use crate::xml::escape;
 
 fn param_xml(name: &str, value: &ParamValue) -> String {
@@ -95,6 +95,37 @@ fn track_name_xml(name: &str) -> String {
     format!("<Name><UserName Value=\"{}\"/><EffectiveName Value=\"{}\"/></Name>", escape(name), escape(name))
 }
 
+/// The model's track kind, so Live's own tags do not have to guess it back.
+fn track_kind_text(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Generic => "generic",
+        TrackKind::Instrument => "instrument",
+        TrackKind::Sampler => "sampler",
+        TrackKind::Drums => "drums",
+        TrackKind::Audio => "audio",
+        TrackKind::Group => "group",
+    }
+}
+
+fn marker_action_text(action: &MarkerAction) -> String {
+    match action {
+        MarkerAction::Normal => "normal".into(),
+        MarkerAction::TimeSignature => "timesig".into(),
+        MarkerAction::Tempo(bpm) => format!("tempo:{bpm}"),
+        MarkerAction::Loop => "loop".into(),
+        MarkerAction::MarkerLoop => "marker_loop".into(),
+        MarkerAction::MarkerSkip => "marker_skip".into(),
+        MarkerAction::MarkerPause => "marker_pause".into(),
+        MarkerAction::Start => "start".into(),
+        MarkerAction::PatternLength => "pattern_length".into(),
+        MarkerAction::BarOverride => "bar_override".into(),
+        MarkerAction::PunchIn => "punch_in".into(),
+        MarkerAction::PunchOut => "punch_out".into(),
+        MarkerAction::LoopLength => "loop_length".into(),
+        MarkerAction::KeyScale => "key_scale".into(),
+    }
+}
+
 fn mixer_xml(song: &dyn ProjectSource, insert: usize, extra: &str, returns: &[usize], mixer_targets: &[(AutomationTarget, String)]) -> String {
     let m = song.mixer_inserts().iter().find(|m| m.index == insert);
     let volume = m.map(|m| m.volume).unwrap_or(1.0);
@@ -138,6 +169,12 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<Ableton MajorVersion=\"5\" MinorVersion=\"12\">\n<LiveSet>\n");
     out.push_str(&track_name_xml(&info.title));
+    if !info.artist.is_empty() {
+        out.push_str(&format!("<Creator Value=\"{}\"/>", escape(&info.artist)));
+    }
+    if !info.comments.is_empty() {
+        out.push_str(&format!("<Description Value=\"{}\"/>", escape(&info.comments)));
+    }
 
     // Which track owns each channel (its mixer track's row).
     let track_of_channel = |channel: usize| -> usize {
@@ -226,9 +263,15 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
         let track = song.tracks().get(row);
         let name = track.map(|t| t.name.clone()).unwrap_or_else(|| format!("Track {}", row + 1));
         let is_audio = track.map(|t| t.audio).unwrap_or(false);
-        let is_group = track.map(|t| t.kind == crate::model::TrackKind::Group).unwrap_or(false);
+        let is_group = track.map(|t| t.kind == TrackKind::Group).unwrap_or(false);
         let tag = if is_group { "GroupTrack" } else if is_audio { "AudioTrack" } else { "MidiTrack" };
-        out.push_str(&format!("<{tag} Id=\"{row}\">\n"));
+        let insert = insert_of_row(row);
+        let track_kind = track.map(|t| t.kind).unwrap_or(TrackKind::Generic);
+        let arrangement = track.map(|t| t.arrangement).unwrap_or(0);
+        out.push_str(&format!(
+            "<{tag} Id=\"{row}\" LynxInsert=\"{insert}\" LynxKind=\"{}\" LynxArrangement=\"{arrangement}\">\n",
+            track_kind_text(track_kind)
+        ));
         out.push_str(&track_name_xml(&name));
         let colour = track.map(|t| t.arrangement).unwrap_or(0);
         let _ = colour;
@@ -237,13 +280,9 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
                 out.push_str(&format!("<Color Value=\"{}\"/>", als::colour_index(ch)));
             }
         }
-        // The instrument on this row's channel, then its effects.
-        let channel = song
-            .channels()
-            .iter()
-            .enumerate()
-            .find(|(_, c)| (c.mixer_track.max(1) - 1) as usize == row);
-        let insert = insert_of_row(row);
+        // Every instrument on this row's channels, then its effects.
+        let row_channels: Vec<(usize, &crate::model::ChannelInfo)> =
+            song.channels().iter().enumerate().filter(|(_, c)| (c.mixer_track.max(1) - 1) as usize == row).collect();
         // Output routing: into a group track, nowhere, or the master.
         let output = song.mixer_inserts().iter().find(|m| m.index == insert).map(|m| m.output).unwrap_or(0);
         let group_row = if output > 0 { group_row_of_insert.get(&(output as usize)).copied() } else { None };
@@ -259,7 +298,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
             out.push_str("<AudioOutputRouting><Target Value=\"AudioOut/Main\"/></AudioOutputRouting>");
         }
         out.push_str("<DeviceChain><Devices>");
-        if let Some((_, ch)) = &channel {
+        for (ci, (_, ch)) in row_channels.iter().enumerate() {
             if let Some(inst) = ch.instrument.and_then(|i| song.instruments().get(i)) {
                 let tag = instrument_tag(&inst.kind);
                 let plugin = inst.parameters.get("plugin_name").and_then(|v| match v {
@@ -267,7 +306,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
                     _ => None,
                 });
                 let sample = inst.zones.first().map(|z| z.sample);
-                let extra = auto_params.get(row).map(|v| v.concat()).unwrap_or_default();
+                let extra = if ci == 0 { auto_params.get(row).map(|v| v.concat()).unwrap_or_default() } else { String::new() };
                 if tag.is_empty() {
                     out.push_str(&device_xml(song, "PluginDevice", &inst.name, &inst.parameters, plugin.or(Some(inst.name.as_str())), sample, &extra));
                 } else {
@@ -338,7 +377,7 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     // Return tracks: their effects and level, so the sends above have a destination.
     for (k, r) in returns.iter().enumerate() {
         let name = song.mixer_inserts().iter().find(|m| m.index == *r).map(|m| m.name.clone()).unwrap_or_default();
-        out.push_str(&format!("<ReturnTrack Id=\"return{k}\">"));
+        out.push_str(&format!("<ReturnTrack Id=\"return{k}\" LynxInsert=\"{r}\">"));
         out.push_str(&track_name_xml(&name));
         out.push_str("<DeviceChain><DeviceChain><Devices>");
         if let Some(insert) = song.mixer_inserts().iter().find(|m| m.index == *r) {
@@ -383,7 +422,11 @@ pub fn to_xml(song: &dyn ProjectSource) -> String {
     out.push_str("<Locators><Locators>");
     for m in song.markers() {
         out.push_str(&format!(
-            "<Locator><Time Value=\"{}\"/><Name Value=\"{}\"/></Locator>",
+            "<Locator LynxAction=\"{}\" LynxNumerator=\"{}\" LynxDenominator=\"{}\" LynxArrangement=\"{}\"><Time Value=\"{}\"/><Name Value=\"{}\"/></Locator>",
+            marker_action_text(&m.action),
+            m.numerator,
+            m.denominator,
+            m.arrangement,
             m.tick as f64 / als::PPQ as f64,
             escape(&m.name)
         ));
@@ -415,11 +458,11 @@ fn midi_clip_xml(song: &dyn ProjectSource, clip: &crate::model::ClipInfo) -> Str
     let start = clip.start as f64 / als::PPQ as f64;
     let end = (clip.start + clip.length) as f64 / als::PPQ as f64;
     let mut out = format!(
-        "<MidiClip><Name Value=\"{}\"/><CurrentStart Value=\"{}\"/><CurrentEnd Value=\"{}\"/>\
-         <Loop><LoopStart Value=\"0\"/><LoopEnd Value=\"{}\"/><LoopOn Value=\"false\"/><OutMarker Value=\"{}\"/></Loop>",
+        "<MidiClip><Name Value=\"{}\"/><CurrentStart Value=\"{}\"/><CurrentEnd Value=\"{}\"/>{}<Loop><LoopStart Value=\"0\"/><LoopEnd Value=\"{}\"/><LoopOn Value=\"false\"/><OutMarker Value=\"{}\"/></Loop>",
         escape(&pattern.name),
         start,
         end,
+        clip_extras(clip),
         end - start,
         end - start
     );
@@ -450,11 +493,20 @@ fn audio_clip_xml(song: &dyn ProjectSource, clip: &crate::model::ClipInfo) -> St
         .map(|z| z.sample);
     let sample = sample.map(|s| sample_ref_xml(song, s)).unwrap_or_default();
     format!(
-        "<AudioClip><CurrentStart Value=\"{start}\"/><CurrentEnd Value=\"{end}\"/>\
-         <SampleVolume Value=\"{}\"/><Fades><FadeInLength Value=\"{}\"/><FadeOutLength Value=\"{}\"/></Fades>{sample}</AudioClip>",
+        "<AudioClip><CurrentStart Value=\"{start}\"/><CurrentEnd Value=\"{end}\"/>{}<SampleVolume Value=\"{}\"/>\
+         <Fades><FadeInLength Value=\"{}\"/><FadeOutLength Value=\"{}\"/></Fades>{sample}</AudioClip>",
+        clip_extras(clip),
         clip.gain,
         clip.fade_in as f64 / als::PPQ as f64,
         clip.fade_out as f64 / als::PPQ as f64
+    )
+}
+
+/// The clip fields Live's own elements have no place for, kept on one element so a round trip does not lose them.
+fn clip_extras(clip: &crate::model::ClipInfo) -> String {
+    format!(
+        "<LynxClip Offset=\"{}\" OffsetFraction=\"{}\" Muted=\"{}\" Pitch=\"{}\" Stretch=\"{}\" Reversed=\"{}\" FadeInTension=\"{}\" FadeOutTension=\"{}\"/>",
+        clip.offset, clip.offset_fraction, clip.muted, clip.pitch, clip.stretch, clip.reversed, clip.fade_in_tension, clip.fade_out_tension
     )
 }
 
@@ -471,7 +523,15 @@ mod tests {
 
     fn song() -> MemoryProject {
         let mut s = MemoryProject::new();
-        s.set_info(SongInfo { title: "Set".into(), bpm: 126.0, numerator: 3, denominator: 4, ..Default::default() });
+        s.set_info(SongInfo {
+            title: "Set".into(),
+            artist: "Artist".into(),
+            comments: "Notes".into(),
+            bpm: 126.0,
+            numerator: 3,
+            denominator: 4,
+            ..Default::default()
+        });
         let sample = s.add_sample(SampleInfo { name: "vox".into(), path: Some("/v.wav".into()), ..Default::default() });
         let inst = s.add_instrument(InstrumentInfo {
             name: "Bass".into(),
@@ -490,7 +550,21 @@ mod tests {
             ..Default::default()
         });
         let track = s.add_track(TrackInfo { name: "Bass".into(), ..Default::default() });
-        s.add_clip(ClipInfo { kind: ClipKind::Pattern, track, pattern: Some(pat), length: 1920, ..Default::default() });
+        s.add_clip(ClipInfo {
+            kind: ClipKind::Pattern,
+            track,
+            pattern: Some(pat),
+            length: 1920,
+            offset: 120,
+            offset_fraction: 0.25,
+            muted: true,
+            pitch: 2.0,
+            stretch: 1.5,
+            reversed: true,
+            fade_in_tension: 0.3,
+            fade_out_tension: -0.2,
+            ..Default::default()
+        });
         s.add_automation(AutomationLane {
             channel: ch,
             name: "Freq".into(),
@@ -508,6 +582,8 @@ mod tests {
         let bytes = export_als(&song());
         let (back, _) = import_als(&bytes).expect("export parses");
         assert_eq!(back.info.title, "Set");
+        assert_eq!(back.info.artist, "Artist");
+        assert_eq!(back.info.comments, "Notes");
         assert_eq!(back.info.bpm, 126.0);
         assert_eq!(back.info.numerator, 3);
         assert_eq!(back.info.denominator, 4);
@@ -517,9 +593,58 @@ mod tests {
         assert_eq!(back.patterns[0].notes.len(), 2);
         assert_eq!(back.patterns[0].notes[1].start, 960);
         assert!(back.clips.iter().any(|c| c.kind == ClipKind::Pattern));
+        // The clip fields Live has no element for survive on LynxClip.
+        let clip = back.clips.iter().find(|c| c.kind == ClipKind::Pattern).unwrap();
+        assert_eq!(clip.offset, 120);
+        assert!((clip.offset_fraction - 0.25).abs() < 1e-6);
+        assert!(clip.muted);
+        assert!((clip.pitch - 2.0).abs() < 1e-6);
+        assert!((clip.stretch - 1.5).abs() < 1e-6);
+        assert!(clip.reversed);
+        assert!((clip.fade_in_tension - 0.3).abs() < 1e-6);
+        assert!((clip.fade_out_tension + 0.2).abs() < 1e-6);
         assert_eq!(back.automations[0].points, vec![(0, 0.25), (1920, 0.75)]);
         assert_eq!(back.markers[0].name, "End");
         assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 1).unwrap().volume, 0.8);
+    }
+
+    #[test]
+    fn track_kind_arrangement_marker_and_insert_gaps_round_trip() {
+        let mut s = MemoryProject::new();
+        s.add_track(TrackInfo { name: "D".into(), kind: TrackKind::Drums, arrangement: 2, ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "D".into(), routes: vec![(5, 0.4)], ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 5, name: "FX".into(), ..Default::default() });
+        s.add_marker(MarkerInfo {
+            tick: 480,
+            name: "M".into(),
+            action: MarkerAction::TimeSignature,
+            numerator: 7,
+            denominator: 8,
+            arrangement: 1,
+        });
+        let back = import_als(&export_als(&s)).unwrap().0;
+        assert_eq!(back.tracks[0].kind, TrackKind::Drums);
+        assert_eq!(back.tracks[0].arrangement, 2);
+        assert_eq!(back.markers[0].action, MarkerAction::TimeSignature);
+        assert_eq!((back.markers[0].numerator, back.markers[0].denominator), (7, 8));
+        assert_eq!(back.markers[0].arrangement, 1);
+        assert!(back.mixer_inserts.iter().any(|m| m.index == 5), "the return keeps insert 5");
+        assert_eq!(back.mixer_inserts.iter().find(|m| m.index == 1).unwrap().routes, vec![(5, 0.4)]);
+    }
+
+    #[test]
+    fn several_channels_on_one_track_round_trip() {
+        let mut s = MemoryProject::new();
+        s.add_track(TrackInfo { name: "Kit".into(), kind: TrackKind::Instrument, ..Default::default() });
+        let kick = s.add_instrument(InstrumentInfo { name: "Kick".into(), kind: "sampler".into(), ..Default::default() });
+        let snare = s.add_instrument(InstrumentInfo { name: "Snare".into(), kind: "sampler".into(), ..Default::default() });
+        s.add_channel(ChannelInfo { name: "Kick".into(), instrument: Some(kick), mixer_track: 1, ..Default::default() });
+        s.add_channel(ChannelInfo { name: "Snare".into(), instrument: Some(snare), mixer_track: 1, ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "Kit".into(), ..Default::default() });
+        let back = import_als(&export_als(&s)).unwrap().0;
+        assert_eq!(back.tracks.len(), 1);
+        assert_eq!(back.channels.len(), 2, "both channels of the track survive");
+        assert_eq!(back.instruments.len(), 2);
     }
 
     #[test]

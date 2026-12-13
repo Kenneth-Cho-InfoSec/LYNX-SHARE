@@ -39,6 +39,26 @@ fn track_colour(t: &Element) -> u32 {
     als::live_colour(t.number("Color", -1.0) as i32)
 }
 
+fn marker_action_from(text: &str) -> crate::model::MarkerAction {
+    use crate::model::MarkerAction;
+    match text {
+        "timesig" => MarkerAction::TimeSignature,
+        "loop" => MarkerAction::Loop,
+        "marker_loop" => MarkerAction::MarkerLoop,
+        "marker_skip" => MarkerAction::MarkerSkip,
+        "marker_pause" => MarkerAction::MarkerPause,
+        "start" => MarkerAction::Start,
+        "pattern_length" => MarkerAction::PatternLength,
+        "bar_override" => MarkerAction::BarOverride,
+        "punch_in" => MarkerAction::PunchIn,
+        "punch_out" => MarkerAction::PunchOut,
+        "loop_length" => MarkerAction::LoopLength,
+        "key_scale" => MarkerAction::KeyScale,
+        t if t.starts_with("tempo:") => MarkerAction::Tempo(t[6..].parse().unwrap_or(0)),
+        _ => MarkerAction::Normal,
+    }
+}
+
 /// A sample's saved path from a Live `SampleRef`.
 fn sample_path(e: &Element) -> Option<String> {
     let sr = e.find("SampleRef")?;
@@ -485,11 +505,18 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
     sink.set_mixer_insert(master);
 
     let tracks = set.child("Tracks").map(|t| t.children("")).unwrap_or_default();
+    // The mixer insert each track owns. The exporter writes its index, so gaps and return ordering survive;
+    // otherwise it is the track's position.
+    let inserts: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| t.attr("LynxInsert").parse::<usize>().ok().filter(|n| *n > 0).unwrap_or(i + 1))
+        .collect();
     // Return-track inserts (the send destinations) first.
     let mut returns: Vec<usize> = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
         if t.name() == "ReturnTrack" {
-            returns.push(i + 1);
+            returns.push(inserts[i]);
         }
     }
     // Group-track inserts, by Live's TrackGroupId (a member's output routing points at its group).
@@ -498,7 +525,7 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
         if t.name() == "GroupTrack" {
             let id = t.attr("Id");
             if !id.is_empty() {
-                group_insert.insert(id.to_string(), i + 1);
+                group_insert.insert(id.to_string(), inserts[i]);
             }
         }
     }
@@ -509,7 +536,7 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
 
     for (i, t) in tracks.iter().enumerate() {
         let kind = t.name();
-        let insert = i + 1;
+        let insert = inserts[i];
         let name = track_name(t, i);
         let mixer = t.path("DeviceChain/Mixer");
         let mut insert_info = MixerInsertInfo {
@@ -551,20 +578,32 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
         };
 
         if kind != "ReturnTrack" {
+            // The exporter writes the model's kind and arrangement; Live's own files fall back to the tag.
+            let track_kind = match t.attr("LynxKind").as_str() {
+                "generic" => TrackKind::Generic,
+                "instrument" => TrackKind::Instrument,
+                "sampler" => TrackKind::Sampler,
+                "drums" => TrackKind::Drums,
+                "audio" => TrackKind::Audio,
+                "group" => TrackKind::Group,
+                _ => {
+                    if kind == "MidiTrack" {
+                        TrackKind::Instrument
+                    } else if kind == "AudioTrack" {
+                        TrackKind::Audio
+                    } else if kind == "GroupTrack" {
+                        TrackKind::Group
+                    } else {
+                        TrackKind::Generic
+                    }
+                }
+            };
             let row = sink.add_track(TrackInfo {
                 name: name.clone(),
-                audio: kind == "AudioTrack",
+                audio: kind == "AudioTrack" || track_kind == TrackKind::Audio,
                 muted: insert_info.muted,
-                kind: if kind == "MidiTrack" {
-                    TrackKind::Instrument
-                } else if kind == "AudioTrack" {
-                    TrackKind::Audio
-                } else if kind == "GroupTrack" {
-                    TrackKind::Group
-                } else {
-                    TrackKind::Generic
-                },
-                arrangement: 0,
+                kind: track_kind,
+                arrangement: t.attr("LynxArrangement").parse().unwrap_or(0),
             });
             row_of_track[i] = Some(row);
         }
@@ -580,10 +619,11 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
                     let label = device_label(device);
                     let plugin = plugin_name(device);
                     let mut params = Params::new();
+                    let mut device_targets: BTreeMap<String, AutomationTarget> = BTreeMap::new();
                     let mut counter = 0;
                     // The channel does not exist yet: its parameter targets are fixed up afterwards.
                     let base = AutomationTarget::ChannelParam { channel: 0, param: 0 };
-                    collect_params(device, "", &mut params, &mut targets, base, &mut counter);
+                    collect_params(device, "", &mut params, &mut device_targets, base, &mut counter);
                     if tag == "OriginalSimpler" {
                         params.extend(simpler_params(device, bpm));
                     } else if tag == "Operator" {
@@ -618,18 +658,21 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
                         kind: "instrument".into(),
                         ..Default::default()
                     });
-                    channel_of_track[i] = Some(channel);
-                    // Fix the channel's automation targets now that its index is known.
-                    for target in targets.values_mut() {
+                    // Several instrument devices on one track become several channels of it.
+                    if channel_of_track[i].is_none() {
+                        channel_of_track[i] = Some(channel);
+                    }
+                    // Fix this device's automation targets now that its channel is known.
+                    for target in device_targets.values_mut() {
                         if let AutomationTarget::ChannelParam { channel: c, .. } = target {
                             if *c == 0 {
                                 *c = channel;
                             }
                         }
                     }
+                    targets.extend(device_targets);
                     first_effect = d + 1;
                     report.converted(&label, 1);
-                    break;
                 }
                 if tag.starts_with("Midi") {
                     first_effect = d + 1;
@@ -689,7 +732,10 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
         sink.add_marker(crate::model::MarkerInfo {
             tick: ticks_of(loc.number("Time", 0.0).max(0.0)),
             name: loc.value("Name", ""),
-            ..Default::default()
+            numerator: loc.attr("LynxNumerator").parse().unwrap_or(0),
+            denominator: loc.attr("LynxDenominator").parse().unwrap_or(0),
+            action: marker_action_from(&loc.attr("LynxAction")),
+            arrangement: loc.attr("LynxArrangement").parse().unwrap_or(0),
         });
     }
     if let Some(tr) = set.child("Transport") {
@@ -701,6 +747,36 @@ pub fn import_als_into<S: ProjectSink>(doc: &Document, sink: &mut S) -> Result<F
     }
 
     Ok(report)
+}
+
+/// The clip fields kept on the exporter's `LynxClip` element.
+#[derive(Default)]
+struct LynxClip {
+    offset: Option<i64>,
+    offset_fraction: f32,
+    muted: bool,
+    pitch: f32,
+    stretch: f64,
+    reversed: bool,
+    fade_in_tension: f32,
+    fade_out_tension: f32,
+}
+
+fn lynx_clip(e: &Element) -> LynxClip {
+    let Some(x) = e.child("LynxClip") else {
+        return LynxClip { stretch: 1.0, ..Default::default() };
+    };
+    let n = |k: &str, d: f64| x.attr(k).parse::<f64>().unwrap_or(d);
+    LynxClip {
+        offset: x.has_attr("Offset").then(|| n("Offset", 0.0) as i64),
+        offset_fraction: n("OffsetFraction", 0.0) as f32,
+        muted: x.attr("Muted") == "true",
+        pitch: n("Pitch", 0.0) as f32,
+        stretch: n("Stretch", 1.0),
+        reversed: x.attr("Reversed") == "true",
+        fade_in_tension: n("FadeInTension", 0.0) as f32,
+        fade_out_tension: n("FadeOutTension", 0.0) as f32,
+    }
 }
 
 fn add_midi_clip<S: ProjectSink>(sink: &mut S, report: &mut FlpImportReport, clip: &Element, row: usize, channel: usize) {
@@ -747,13 +823,21 @@ fn add_midi_clip<S: ProjectSink>(sink: &mut S, report: &mut FlpImportReport, cli
         return;
     }
     let pattern_id = sink.add_pattern(pattern);
+    let extras = lynx_clip(clip);
     sink.add_clip(ClipInfo {
         kind: ClipKind::Pattern,
         track: row,
         pattern: Some(pattern_id),
         start: ticks_of(start),
         length: ticks_of(length),
-        offset: passes.first().map(|p| ticks_of(p.1)).unwrap_or(0),
+        offset: extras.offset.unwrap_or_else(|| passes.first().map(|p| ticks_of(p.1)).unwrap_or(0)),
+        offset_fraction: extras.offset_fraction,
+        muted: extras.muted,
+        pitch: extras.pitch,
+        stretch: extras.stretch,
+        reversed: extras.reversed,
+        fade_in_tension: extras.fade_in_tension,
+        fade_out_tension: extras.fade_out_tension,
         ..Default::default()
     });
 }
@@ -787,12 +871,21 @@ fn add_audio_clip<S: ProjectSink>(
         });
         sink.add_channel(ChannelInfo { name: "Audio".into(), instrument: Some(instrument), mixer_track: insert as i32, kind: "audio_clip".into(), ..Default::default() })
     });
+    let extras = lynx_clip(clip);
     sink.add_clip(ClipInfo {
         kind: ClipKind::Audio,
         track: row,
         channel: Some(channel),
         start: ticks_of(start),
         length: ticks_of(length),
+        offset: extras.offset.unwrap_or(0),
+        offset_fraction: extras.offset_fraction,
+        muted: extras.muted,
+        pitch: extras.pitch,
+        stretch: extras.stretch,
+        reversed: extras.reversed,
+        fade_in_tension: extras.fade_in_tension,
+        fade_out_tension: extras.fade_out_tension,
         gain: clip.number("SampleVolume", 1.0) as f32,
         fade_in: ticks_of(clip.number("Fades/FadeInLength", 0.0)),
         fade_out: ticks_of(clip.number("Fades/FadeOutLength", 0.0)),

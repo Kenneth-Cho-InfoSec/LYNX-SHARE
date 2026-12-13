@@ -269,13 +269,28 @@ impl<'a> Import<'a> {
             }
             let content = e.children("").into_iter().next();
             let Some(content) = content else { return };
+            // The clip fields the content element does not carry.
+            let clip_extra = |c: &mut ClipInfo| {
+                c.offset = (num_attr(e, "playStart", 0.0) * 960.0).round() as i64;
+                c.muted = e.attr("enable") == "false";
+                c.gain = num_attr(e, "gain", 1.0) as f32;
+                c.fade_in = (num_attr(e, "fadeInTime", 0.0) * 960.0) as i64;
+                c.fade_out = (num_attr(e, "fadeOutTime", 0.0) * 960.0) as i64;
+                c.pitch = num_attr(e, "pitch", 0.0) as f32;
+                c.stretch = num_attr(e, "stretch", 1.0);
+                c.reversed = e.attr("reversed") == "true";
+                c.offset_fraction = num_attr(e, "offFrac", 0.0) as f32;
+                c.fade_in_tension = num_attr(e, "fadeInTension", 0.0) as f32;
+                c.fade_out_tension = num_attr(e, "fadeOutTension", 0.0) as f32;
+            };
             let row = self.row_of.get(&track).copied().unwrap_or(0);
             let channel = self.channel_of.get(&track).copied();
             match content.name() {
                 "Notes" => {
+                    let saved_length: i64 = e.attr("patLength").parse().unwrap_or(0);
                     let mut pattern = PatternInfo {
                         name: if e.attr("name").is_empty() { "Notes".into() } else { e.attr("name") },
-                        length_ticks: (duration * 960.0).round() as i64,
+                        length_ticks: if saved_length > 0 { saved_length } else { (duration * 960.0).round() as i64 },
                         ..Default::default()
                     };
                     if let Some(ch) = channel {
@@ -286,22 +301,31 @@ impl<'a> Import<'a> {
                                 key: num_attr(&n, "key", 60.0) as i32,
                                 velocity: num_attr(&n, "vel", 100.0 / 127.0) as f32,
                                 release: num_attr(&n, "rel", 0.5) as f32,
+                                pan: num_attr(&n, "pan", 0.0) as f32,
+                                fine_pitch: num_attr(&n, "pitch", 0.0) as f32,
+                                sample_offset: num_attr(&n, "offset", 0.0) as i64,
+                                mod_x: num_attr(&n, "modx", 0.0) as f32,
+                                mod_y: num_attr(&n, "mody", 0.0) as f32,
+                                group: num_attr(&n, "group", 0.0) as u16,
+                                muted: n.attr("muted") == "true",
+                                slide: n.attr("slide") == "true",
+                                porta: n.attr("porta") == "true",
                                 channel: ch,
                                 ..Default::default()
                             });
                         }
                         pattern.sort_notes();
                         let pid = sink.add_pattern(pattern);
-                        sink.add_clip(ClipInfo {
+                        let mut clip = ClipInfo {
                             kind: ClipKind::Pattern,
                             track: row,
                             pattern: Some(pid),
                             start: (time * 960.0).round() as i64,
                             length: (duration * 960.0).round() as i64,
-                            offset: (num_attr(e, "playStart", 0.0) * 960.0).round() as i64,
-                            muted: e.attr("enable") == "false",
                             ..Default::default()
-                        });
+                        };
+                        clip_extra(&mut clip);
+                        sink.add_clip(clip);
                     } else {
                         report.not_reproduced("Notes on a track without an instrument", 1);
                     }
@@ -323,17 +347,16 @@ impl<'a> Import<'a> {
                         kind: "audio_clip".into(),
                         ..Default::default()
                     });
-                    sink.add_clip(ClipInfo {
+                    let mut clip = ClipInfo {
                         kind: ClipKind::Audio,
                         track: row,
                         channel: Some(ch),
                         start: (time * 960.0).round() as i64,
                         length: (duration * 960.0).round() as i64,
-                        gain: num_attr(e, "gain", 1.0) as f32,
-                        fade_in: (num_attr(e, "fadeInTime", 0.0) * 960.0) as i64,
-                        fade_out: (num_attr(e, "fadeOutTime", 0.0) * 960.0) as i64,
                         ..Default::default()
-                    });
+                    };
+                    clip_extra(&mut clip);
+                    sink.add_clip(clip);
                 }
                 "Points" => {
                     let target = content.child("Target");
@@ -546,10 +569,26 @@ pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
     for (i, track) in song.tracks().iter().enumerate() {
         p.push_str(&format!("<Lane track=\"t{i}\">\n<Clips>\n"));
         for clip in song.clips().iter().filter(|c| c.track == i) {
+            let source_pattern = clip.pattern.and_then(|id| song.patterns().get(id));
+            let clip_name = source_pattern.map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Clip".into());
+            let pat_length = source_pattern.map(|p| p.length_ticks).unwrap_or(0);
             p.push_str(&format!(
-                "<Clip time=\"{}\" duration=\"{}\" name=\"Clip\">\n",
+                "<Clip time=\"{}\" duration=\"{}\" name=\"{}\" patLength=\"{}\" playStart=\"{}\" enable=\"{}\" gain=\"{}\" fadeInTime=\"{}\" fadeOutTime=\"{}\" pitch=\"{}\" stretch=\"{}\" reversed=\"{}\" offFrac=\"{}\" fadeInTension=\"{}\" fadeOutTension=\"{}\">\n",
                 clip.start as f64 / 960.0,
-                clip.length as f64 / 960.0
+                clip.length as f64 / 960.0,
+                xml_escape(&clip_name),
+                pat_length,
+                clip.offset as f64 / 960.0,
+                if clip.muted { "false" } else { "true" },
+                clip.gain,
+                clip.fade_in as f64 / 960.0,
+                clip.fade_out as f64 / 960.0,
+                clip.pitch,
+                clip.stretch,
+                clip.reversed,
+                clip.offset_fraction,
+                clip.fade_in_tension,
+                clip.fade_out_tension
             ));
             match clip.kind {
                 ClipKind::Pattern => {
@@ -557,12 +596,21 @@ pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
                         p.push_str("<Notes>\n");
                         for n in &pat.notes {
                             p.push_str(&format!(
-                                "<Note time=\"{}\" duration=\"{}\" key=\"{}\" vel=\"{}\" rel=\"{}\"/>\n",
+                                "<Note time=\"{}\" duration=\"{}\" key=\"{}\" vel=\"{}\" rel=\"{}\" pan=\"{}\" pitch=\"{}\" offset=\"{}\" modx=\"{}\" mody=\"{}\" group=\"{}\" muted=\"{}\" slide=\"{}\" porta=\"{}\"/>\n",
                                 n.start as f64 / 960.0,
                                 n.length as f64 / 960.0,
                                 n.key,
                                 n.velocity,
-                                n.release
+                                n.release,
+                                n.pan,
+                                n.fine_pitch,
+                                n.sample_offset,
+                                n.mod_x,
+                                n.mod_y,
+                                n.group,
+                                n.muted,
+                                n.slide,
+                                n.porta
                             ));
                         }
                         p.push_str("</Notes>\n");
@@ -728,9 +776,48 @@ mod tests {
         let sample = song.add_sample(SampleInfo { name: "s".into(), path: Some("audio/s.wav".into()), ..Default::default() });
         let inst = song.add_instrument(InstrumentInfo { name: "Synth".into(), kind: "synth".into(), zones: vec![ZoneInfo { sample, ..Default::default() }], ..Default::default() });
         let ch = song.add_channel(ChannelInfo { name: "Synth".into(), instrument: Some(inst), ..Default::default() });
-        let pat = song.add_pattern(PatternInfo { name: "P".into(), notes: vec![NoteInfo { start: 0, length: 960, key: 60, velocity: 1.0, channel: ch, ..Default::default() }], ..Default::default() });
+        let pat = song.add_pattern(PatternInfo {
+            name: "P".into(),
+            length_ticks: 1920,
+            notes: vec![NoteInfo {
+                start: 0,
+                length: 960,
+                key: 60,
+                velocity: 1.0,
+                pan: -0.5,
+                fine_pitch: 12.0,
+                sample_offset: 256,
+                mod_x: 0.25,
+                mod_y: 0.75,
+                group: 3,
+                muted: true,
+                slide: true,
+                porta: true,
+                release: 0.5,
+                channel: ch,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         let track = song.add_track(TrackInfo { name: "T1".into(), ..Default::default() });
-        song.add_clip(ClipInfo { kind: ClipKind::Pattern, track, pattern: Some(pat), length: 960, ..Default::default() });
+        song.add_clip(ClipInfo {
+            kind: ClipKind::Pattern,
+            track,
+            pattern: Some(pat),
+            length: 960,
+            offset: 120,
+            offset_fraction: 0.5,
+            muted: true,
+            gain: 0.75,
+            pitch: 3.0,
+            stretch: 1.5,
+            reversed: true,
+            fade_in: 48,
+            fade_out: 96,
+            fade_in_tension: 0.25,
+            fade_out_tension: -0.25,
+            ..Default::default()
+        });
         song.add_marker(MarkerInfo { tick: 960, name: "M".into(), ..Default::default() });
 
         let bytes = export_daw_project(&song);
@@ -739,6 +826,30 @@ mod tests {
         assert_eq!(back.info.title, "T");
         assert_eq!(back.info.artist, "A");
         assert_eq!(back.patterns[0].notes.len(), 1);
+        assert_eq!(back.patterns[0].name, "P");
+        assert_eq!(back.patterns[0].length_ticks, 1920);
+        let n = &back.patterns[0].notes[0];
+        assert_eq!(n.key, 60);
+        assert_eq!(n.pan, -0.5);
+        assert_eq!(n.fine_pitch, 12.0);
+        assert_eq!(n.sample_offset, 256);
+        assert_eq!(n.mod_x, 0.25);
+        assert_eq!(n.mod_y, 0.75);
+        assert_eq!(n.group, 3);
+        assert!(n.muted && n.slide && n.porta);
+        assert_eq!(n.release, 0.5);
+        let clip = &back.clips[0];
+        assert_eq!(clip.offset, 120);
+        assert_eq!(clip.offset_fraction, 0.5);
+        assert!(clip.muted);
+        assert_eq!(clip.gain, 0.75);
+        assert_eq!(clip.pitch, 3.0);
+        assert_eq!(clip.stretch, 1.5);
+        assert!(clip.reversed);
+        assert_eq!(clip.fade_in, 48);
+        assert_eq!(clip.fade_out, 96);
+        assert_eq!(clip.fade_in_tension, 0.25);
+        assert_eq!(clip.fade_out_tension, -0.25);
         assert_eq!(back.markers[0].name, "M");
     }
 }

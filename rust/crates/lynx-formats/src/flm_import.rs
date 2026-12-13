@@ -140,7 +140,8 @@ pub fn import_flm_into<S: ProjectSink>(project: &FlmProject, sink: &mut S) -> Fl
                         ..Default::default()
                     });
                     let channel = sink.add_channel(ChannelInfo {
-                        name: label.clone(),
+                        // The FLM channel's own name, not the generator's label.
+                        name: name.clone(),
                         instrument: Some(instrument),
                         mixer_track: insert_index as i32,
                         colour: insert_info.colour,

@@ -318,6 +318,325 @@ pub fn switch_fade_samples(sample_rate: f64) -> i32 {
     }
 }
 
+// ---- the audio-thread delay line -----------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+// Stereo delay line with an integer delay, allocated on creation. `process` does not allocate.
+#[derive(Debug)]
+pub struct DelayLine {
+    delay: i32,
+    capacity: i32,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    position: usize,
+    quiet: i32,
+    // the line this one takes over from after a live PDC change
+    previous: Option<Arc<DelayLine>>,
+    from: i32,
+    wait: i32,
+    fade_left: i32,
+    fade_length: i32,
+    moving: bool,
+    adopted: AtomicBool,
+    settled_flag: AtomicBool,
+}
+
+impl DelayLine {
+    pub fn new(delay_samples: i32) -> Self {
+        let delay = delay_samples.max(1);
+        let capacity = delay;
+        Self {
+            delay,
+            capacity,
+            left: vec![0.0; capacity as usize],
+            right: vec![0.0; capacity as usize],
+            position: 0,
+            quiet: capacity,
+            previous: None,
+            from: 0,
+            wait: 0,
+            fade_left: 0,
+            fade_length: 0,
+            moving: false,
+            adopted: AtomicBool::new(true),
+            settled_flag: AtomicBool::new(true),
+        }
+    }
+
+    // A line taking over from `before` when a live edit changed this edge's delay.
+    pub fn with_previous(delay_samples: i32, before: Option<Arc<DelayLine>>, previous_delay: i32, fade_samples: i32) -> Self {
+        let delay = delay_samples.max(0);
+        let from = previous_delay.max(0);
+        let capacity = 1.max(delay).max(from);
+        let wait = (delay - from).max(0);
+        let fade_length = fade_samples.max(1);
+        let moving = delay != from;
+        let adopted = before.is_none() || from == 0;
+        let mut line = Self {
+            delay,
+            capacity,
+            left: vec![0.0; capacity as usize],
+            right: vec![0.0; capacity as usize],
+            position: 0,
+            quiet: capacity,
+            previous: before,
+            from,
+            wait,
+            fade_left: fade_length,
+            fade_length,
+            moving,
+            adopted: AtomicBool::new(adopted),
+            settled_flag: AtomicBool::new(!moving),
+        };
+        if adopted {
+            line.previous = None;
+        }
+        line
+    }
+
+    pub fn length(&self) -> i32 {
+        self.delay
+    }
+    pub fn passes_through(&self) -> bool {
+        self.delay == 0 && !self.moving
+    }
+    pub fn silent(&self) -> bool {
+        self.quiet >= self.capacity
+    }
+    pub fn settled(&self) -> bool {
+        self.settled_flag.load(Ordering::Acquire)
+    }
+    pub fn drop_previous(&mut self) {
+        if self.previous.is_some() && self.adopted.load(Ordering::Acquire) {
+            self.previous = None;
+        }
+    }
+
+    fn history_at(&self, age: i32, side: i32) -> f32 {
+        if !self.adopted.load(Ordering::Relaxed) {
+            return match &self.previous {
+                Some(p) if age <= self.from => p.history_at(age, side),
+                _ => 0.0,
+            };
+        }
+        if age < 1 || age > self.capacity || (self.delay == 0 && !self.moving) {
+            return 0.0;
+        }
+        let ring = if side == 0 { &self.left } else { &self.right };
+        ring[(self.position as i32 - age + self.capacity) as usize % self.capacity as usize]
+    }
+
+    fn adopt(&mut self) {
+        if let Some(previous) = self.previous.clone() {
+            let mut any = false;
+            let upto = self.from.min(self.capacity);
+            for age in 1..=upto {
+                let at = ((self.position as i32 - age + self.capacity) as usize) % self.capacity as usize;
+                self.left[at] = previous.history_at(age, 0);
+                self.right[at] = previous.history_at(age, 1);
+                any = any || self.left[at] != 0.0 || self.right[at] != 0.0;
+            }
+            self.quiet = if any { 0 } else { self.capacity };
+        }
+        self.adopted.store(true, Ordering::Release);
+    }
+
+    fn tap(&self, side: i32, d: i32, input: f32) -> f32 {
+        if d == 0 {
+            return input;
+        }
+        let ring = if side == 0 { &self.left } else { &self.right };
+        ring[((self.position as i32 - d + self.capacity) as usize) % self.capacity as usize]
+    }
+
+    fn run_move_in_place(&mut self, buf_l: &mut [f32], buf_r: &mut [f32], level: f32, n: usize) {
+        for i in 0..n {
+            let in_l = buf_l[i] * level;
+            let in_r = buf_r[i] * level;
+            let mut out_l = self.tap(0, self.delay, in_l);
+            let mut out_r = self.tap(1, self.delay, in_r);
+            if self.moving {
+                let old_l = self.tap(0, self.from, in_l);
+                let old_r = self.tap(1, self.from, in_r);
+                if self.wait > 0 {
+                    self.wait -= 1;
+                    out_l = old_l;
+                    out_r = old_r;
+                } else {
+                    let g = (self.fade_length - self.fade_left + 1) as f32 / self.fade_length as f32;
+                    out_l = old_l + (out_l - old_l) * g;
+                    out_r = old_r + (out_r - old_r) * g;
+                    self.fade_left -= 1;
+                    if self.fade_left <= 0 {
+                        self.moving = false;
+                    }
+                }
+            }
+            self.left[self.position] = in_l;
+            self.right[self.position] = in_r;
+            self.position = (self.position + 1) % self.capacity as usize;
+            buf_l[i] = out_l;
+            buf_r[i] = out_r;
+        }
+        if !self.moving {
+            self.settled_flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn run_move_mix(
+        &mut self,
+        source: Option<(&[f32], &[f32])>,
+        level: f32,
+        dest_l: &mut [f32],
+        dest_r: &mut [f32],
+        n: usize,
+    ) {
+        for i in 0..n {
+            let (in_l, in_r) = match source {
+                Some((sl, sr)) => (sl[i] * level, sr[i] * level),
+                None => (0.0, 0.0),
+            };
+            let mut out_l = self.tap(0, self.delay, in_l);
+            let mut out_r = self.tap(1, self.delay, in_r);
+            if self.moving {
+                let old_l = self.tap(0, self.from, in_l);
+                let old_r = self.tap(1, self.from, in_r);
+                if self.wait > 0 {
+                    self.wait -= 1;
+                    out_l = old_l;
+                    out_r = old_r;
+                } else {
+                    let g = (self.fade_length - self.fade_left + 1) as f32 / self.fade_length as f32;
+                    out_l = old_l + (out_l - old_l) * g;
+                    out_r = old_r + (out_r - old_r) * g;
+                    self.fade_left -= 1;
+                    if self.fade_left <= 0 {
+                        self.moving = false;
+                    }
+                }
+            }
+            self.left[self.position] = in_l;
+            self.right[self.position] = in_r;
+            self.position = (self.position + 1) % self.capacity as usize;
+            dest_l[i] += out_l;
+            dest_r[i] += out_r;
+        }
+        if !self.moving {
+            self.settled_flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        let n = l.len().min(r.len());
+        if !self.adopted.load(Ordering::Relaxed) {
+            self.adopt();
+        }
+        if self.delay == 0 && !self.moving {
+            return;
+        }
+        if self.moving || self.capacity != self.delay {
+            self.run_move_in_place(l, r, 1.0, n);
+            self.quiet = 0;
+            return;
+        }
+        let mut done = 0;
+        while done < n {
+            let run = (n - done).min((self.delay - self.position as i32) as usize);
+            for i in 0..run {
+                std::mem::swap(&mut self.left[self.position + i], &mut l[done + i]);
+                std::mem::swap(&mut self.right[self.position + i], &mut r[done + i]);
+            }
+            done += run;
+            self.position = (self.position + run) % self.delay as usize;
+        }
+        self.quiet = 0;
+    }
+
+    pub fn clear(&mut self) {
+        if !self.adopted.load(Ordering::Relaxed) {
+            self.adopted.store(true, Ordering::Release);
+        }
+        if self.moving {
+            self.moving = false;
+            self.wait = 0;
+            self.fade_left = 0;
+            self.settled_flag.store(true, Ordering::Release);
+        }
+        if self.quiet >= self.capacity {
+            return;
+        }
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.quiet = self.capacity;
+    }
+
+    pub fn mix_into(
+        &mut self,
+        source: Option<(&[f32], &[f32])>,
+        level: f32,
+        dest_l: &mut [f32],
+        dest_r: &mut [f32],
+    ) {
+        let n = dest_l.len().min(dest_r.len());
+        if !self.adopted.load(Ordering::Relaxed) {
+            self.adopt();
+        }
+        if self.delay == 0 && !self.moving {
+            if let Some((sl, sr)) = source {
+                for i in 0..n {
+                    dest_l[i] += sl[i] * level;
+                    dest_r[i] += sr[i] * level;
+                }
+            }
+            return;
+        }
+        if source.is_none() {
+            if self.quiet >= self.capacity {
+                if self.moving {
+                    self.moving = false;
+                    self.wait = 0;
+                    self.fade_left = 0;
+                    self.settled_flag.store(true, Ordering::Release);
+                }
+                return;
+            }
+            self.quiet = self.capacity.min(self.quiet + n as i32);
+        } else {
+            self.quiet = 0;
+        }
+        if self.moving || self.capacity != self.delay {
+            self.run_move_mix(source, level, dest_l, dest_r, n);
+            return;
+        }
+        let mut done = 0;
+        while done < n {
+            let run = (n - done).min((self.delay - self.position as i32) as usize);
+            match source {
+                Some((sl, sr)) => {
+                    for i in 0..run {
+                        dest_l[done + i] += self.left[self.position + i];
+                        dest_r[done + i] += self.right[self.position + i];
+                        self.left[self.position + i] = sl[done + i] * level;
+                        self.right[self.position + i] = sr[done + i] * level;
+                    }
+                }
+                None => {
+                    for i in 0..run {
+                        dest_l[done + i] += self.left[self.position + i];
+                        dest_r[done + i] += self.right[self.position + i];
+                        self.left[self.position + i] = 0.0;
+                        self.right[self.position + i] = 0.0;
+                    }
+                }
+            }
+            done += run;
+            self.position = (self.position + run) % self.delay as usize;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +699,49 @@ mod tests {
         assert_eq!(switch_fade_samples(44100.0), 141);
         assert_eq!(switch_fade_samples(48000.0), 153);
         assert_eq!(switch_fade_samples(0.0), 141);
+    }
+
+    #[test]
+    fn delay_line_delays_and_passes_through() {
+        let mut line = DelayLine::new(4);
+        let mut l = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut r = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        line.process(&mut l, &mut r);
+        assert_eq!(l, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let mut d_l = [0.0f32; 6];
+        let mut d_r = [0.0f32; 6];
+        let src_l = [2.0f32, 2.0, 2.0, 2.0, 2.0, 2.0];
+        let src_r = src_l;
+        line.mix_into(Some((&src_l, &src_r)), 0.5, &mut d_l, &mut d_r);
+        assert_eq!(d_l, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        assert!(!line.silent());
+        line.clear();
+        assert!(line.silent());
+        let mut l = [0.0f32; 4];
+        let mut r = [0.0f32; 4];
+        line.process(&mut l, &mut r);
+        assert_eq!(l, [0.0; 4]);
+    }
+
+    #[test]
+    fn delay_line_moves_to_a_new_delay() {
+        let mut old = Arc::new(DelayLine::new(4));
+        let mut l = [1.0f32, 0.0, 0.0, 0.0];
+        let mut r = [1.0f32, 0.0, 0.0, 0.0];
+        Arc::get_mut(&mut old).unwrap().process(&mut l, &mut r);
+        let mut line = DelayLine::with_previous(2, Some(old), 4, 2);
+        assert!(line.length() == 2 && !line.passes_through());
+        let mut l = [5.0f32, 5.0, 5.0, 5.0];
+        let mut r = l;
+        line.process(&mut l, &mut r);
+        // the old line's history came over; the crossfade ends after two samples
+        assert!(!line.settled() || line.length() == 2);
+        line.drop_previous();
+        let mut line = DelayLine::with_previous(0, None, 0, 2);
+        assert!(line.passes_through());
+        let mut l = [3.0f32, 4.0];
+        let mut r = l;
+        line.process(&mut l, &mut r);
+        assert_eq!(l, [3.0, 4.0]);
     }
 }

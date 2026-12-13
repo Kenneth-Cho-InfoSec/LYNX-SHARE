@@ -43,17 +43,6 @@ fn give_new_track_slots(track: &mut MixerTrack) {
     track.slot_rows = if count == FL_EFFECT_SLOTS as i32 { 0 } else { count };
 }
 
-// TrackClips' "Track only" mode (its switch lives with TrackClips).
-static TRACK_ONLY: AtomicBool = AtomicBool::new(false);
-
-pub fn set_track_only(on: bool) {
-    TRACK_ONLY.store(on, Ordering::Relaxed);
-}
-
-fn default_on() -> bool {
-    layoutstyle::current() != layoutstyle::Style::Pattern || TRACK_ONLY.load(Ordering::Relaxed)
-}
-
 // QuickRender's unique channel name (FUN_00fe87a0): "name", else "name #2", "#3"...
 pub fn unique_channel_name(song: &Song, name: &str) -> String {
     let taken = |n: &str| song.channels.iter().any(|c| c.name == n);
@@ -726,7 +715,7 @@ pub mod trackmodes {
         {
             let t = track_at(song, track).unwrap();
             if t.mode != PlaylistTrackMode::Instrument {
-                t.own_clips = default_on();
+                t.own_clips = crate::song::trackclips::default_on();
             }
             t.mode = PlaylistTrackMode::Instrument;
             t.channel = channel;
@@ -1860,6 +1849,869 @@ pub mod autolanes {
             t += 1;
         }
         n
+    }
+}
+
+// ---- Linking Playlist tracks to mixer tracks ----------------------------------------
+
+pub mod autolink {
+    use super::trackmodes;
+    use super::*;
+
+    // MixerOps::swapTracks' essential half: the two inserts exchange places and every reference
+    // follows, then a default name follows its position.
+    // shortcut: the plugin-side references (patcher outputs, Fruity Send parameters, FL export
+    // origins, soundfont / Voltage Controller state) are remapped by MixerOps when that module
+    // lands; the Song-side ones are done here.
+    fn swap_tracks(song: &mut Song, a: i32, b: i32) {
+        if a == b || a <= 0 || b <= 0 || a as usize >= song.mixer.size() || b as usize >= song.mixer.size() {
+            return;
+        }
+        song.mixer.edit().swap(a as usize, b as usize);
+        for (now, was) in [(a, b), (b, a)] {
+            let name = &mut song.mixer.edit()[now as usize].name;
+            if *name == format!("Insert {was}") {
+                *name = format!("Insert {now}");
+            }
+        }
+        let map = |t: i32| if t == a { b } else if t == b { a } else { t };
+
+        for c in song.channels.edit() {
+            c.mixer_track = map(c.mixer_track).max(0);
+        }
+        for vca in &mut song.vcas {
+            for m in &mut vca.members {
+                *m = map(*m);
+            }
+            vca.members.retain(|&m| m > 0);
+            vca.members.sort();
+        }
+        for pt in &mut song.playlist_tracks {
+            if pt.mixer_track > 0 {
+                pt.mixer_track = map(pt.mixer_track);
+            }
+        }
+        for track in song.mixer.edit() {
+            for send in &mut track.sends {
+                send.target = map(send.target);
+            }
+            track.sends.retain(|s| s.target > 0);
+            for slot in track.effects.edit() {
+                for source in [&mut slot.sidechain, &mut slot.sidechain2] {
+                    if *source > 0 {
+                        *source = map(*source);
+                    }
+                }
+                for send in &mut slot.send_tracks {
+                    if *send > 0 {
+                        *send = map(*send).max(0);
+                    }
+                }
+                for t in &mut slot.patcher.output_tracks {
+                    if *t > 0 {
+                        *t = map(*t).max(0);
+                    }
+                }
+            }
+        }
+        for a in song.automations.edit() {
+            match a.target.kind {
+                AutomationTargetKind::MixerVolume
+                | AutomationTargetKind::MixerPan
+                | AutomationTargetKind::EffectParam
+                | AutomationTargetKind::EffectMix
+                | AutomationTargetKind::MixerSend => a.target.index = map(a.target.index),
+                _ => {}
+            }
+        }
+        for v in &mut song.initial_values {
+            if matches!(
+                v.target.kind,
+                AutomationTargetKind::MixerVolume
+                    | AutomationTargetKind::MixerPan
+                    | AutomationTargetKind::EffectParam
+                    | AutomationTargetKind::EffectMix
+                    | AutomationTargetKind::MixerSend
+            ) {
+                v.target.index = map(v.target.index);
+            }
+        }
+    }
+
+    fn linked_to_another_track(song: &Song, mixer: i32, track: i32) -> bool {
+        (0..song.playlist_tracks.len() as i32).any(|i| i != track && linked_insert_of(song, i) == mixer)
+    }
+
+    fn add_once(v: &mut Vec<i32>, x: i32) {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+
+    fn contains(v: &[i32], x: i32) -> bool {
+        v.contains(&x)
+    }
+
+    fn channels_by_track(song: &Song) -> Vec<Vec<i32>> {
+        let mut out = vec![Vec::new(); MAX_TRACKS as usize];
+        let mut pattern_channels: Vec<Vec<i32>> = vec![Vec::new(); song.patterns.len()];
+        let mut gathered = vec![false; song.patterns.len()];
+        let channels = song.channels.size() as i32;
+        for_each_clip_list_ref(song, |clips| {
+            for c in clips {
+                if c.track < 0 || c.track >= MAX_TRACKS {
+                    continue;
+                }
+                let t = &mut out[c.track as usize];
+                match c.kind {
+                    ClipKind::Audio => {
+                        if c.channel >= 0 && c.channel < channels {
+                            add_once(t, c.channel);
+                        }
+                    }
+                    ClipKind::Pattern => {
+                        if c.pattern < 0 || c.pattern as usize >= song.patterns.len() {
+                            continue;
+                        }
+                        let p = c.pattern as usize;
+                        if !gathered[p] {
+                            gathered[p] = true;
+                            for n in song.patterns[p].notes.iter() {
+                                if n.channel >= 0 && n.channel < channels {
+                                    add_once(&mut pattern_channels[p], n.channel);
+                                }
+                            }
+                        }
+                        for &ch in &pattern_channels[p] {
+                            add_once(t, ch);
+                        }
+                    }
+                    ClipKind::Automation => {}
+                }
+            }
+        });
+        out
+    }
+
+    fn homes_from(song: &Song, by_track: &[Vec<i32>]) -> Vec<i32> {
+        let mut homes = vec![-1; song.channels.size()];
+        for t in 0..MAX_TRACKS {
+            for &c in &by_track[t as usize] {
+                if homes[c as usize] < 0 {
+                    homes[c as usize] = t;
+                }
+            }
+        }
+        homes
+    }
+
+    fn valid_insert(song: &Song, m: i32) -> bool {
+        m > 0 && (m as usize) < song.mixer.size()
+    }
+
+    fn route_of(song: &Song, channel: i32) -> i32 {
+        let m = song.channels[channel as usize].mixer_track;
+        if valid_insert(song, m) { m } else { 0 }
+    }
+
+    fn receives_sends(song: &Song, mixer: i32) -> bool {
+        (1..song.mixer.size() as i32).any(|from| {
+            from != mixer && song.mixer[from as usize].sends.iter().any(|s| s.target == mixer)
+        })
+    }
+
+    fn exclusive_to(song: &Song, mixer: i32, track: i32, homes: &[i32]) -> bool {
+        if !valid_insert(song, mixer)
+            || receives_sends(song, mixer)
+            || linked_to_another_track(song, mixer, track)
+            || song.session.reserved_for_other(true, mixer)
+        {
+            return false;
+        }
+        for c in 0..song.channels.size() {
+            if song.channels[c].mixer_track == mixer && homes[c] >= 0 && homes[c] != track {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn free_for(song: &Song, mixer: i32, track: i32, homes: &[i32]) -> bool {
+        is_neutral(song, mixer) && exclusive_to(song, mixer, track, homes)
+    }
+
+    fn free_insert_besides(song: &mut Song, mixer: i32) -> i32 {
+        for m in mixer + 1..song.mixer.size() as i32 {
+            if is_neutral_free(song, m) {
+                return m;
+            }
+        }
+        for m in 1..mixer {
+            if is_neutral_free(song, m) {
+                return m;
+            }
+        }
+        trackmodes::add_mixer_track(song)
+    }
+
+    fn insert_name(song: &Song, m: i32) -> String {
+        if trackmodes::has_own_name(song, m) {
+            song.mixer[m as usize].name.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    fn note(report: Option<&mut Report>, change: Change) {
+        if let Some(report) = report {
+            report.changes.push(change);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pair_track(
+        song: &mut Song,
+        track: i32,
+        homes: &[i32],
+        content: &[i32],
+        only: &[i32],
+        follow: bool,
+        mut report: Option<&mut Report>,
+    ) -> bool {
+        let n = track + 1;
+        if n >= MAX_MIXER_TRACKS || song.session.reserved_for_other(true, n) {
+            return false;
+        }
+        let own: Vec<i32> = (0..homes.len() as i32)
+            .filter(|&c| homes[c as usize] == track && (only.is_empty() || contains(only, c)))
+            .collect();
+        if own.is_empty() {
+            return false;
+        }
+
+        let mixer_before = song.mixer.size();
+        while song.mixer.size() as i32 <= n {
+            if trackmodes::add_mixer_track(song) < 0 {
+                song.mixer.resize(mixer_before, MixerTrack::default());
+                return false;
+            }
+        }
+
+        let routes = |song: &Song| {
+            let mut s = Vec::new();
+            for &c in &own {
+                add_once(&mut s, route_of(song, c));
+            }
+            s
+        };
+        let mut from = routes(song);
+        let linked = linked_insert_of(song, track);
+
+        // 2. what lives at insert N and is not this track's moves to a free insert (a swap)
+        if !contains(&from, n) && linked != n && !free_for(song, n, track, homes) {
+            let away = free_insert_besides(song, n);
+            if away <= 0 || away == n {
+                return false;
+            }
+            note(report.as_deref_mut(), Change {
+                kind: ChangeKind::MoveInsert,
+                track: -1,
+                channel: -1,
+                from: n,
+                to: away,
+                name: insert_name(song, n),
+                changes_sound: false,
+            });
+            swap_tracks(song, n, away);
+            from = routes(song);
+        }
+
+        // 3. the track's content all goes through one insert with settings of its own
+        if from.len() == 1
+            && from[0] != n
+            && from[0] > 0
+            && exclusive_to(song, from[0], track, homes)
+            && (!is_neutral(song, from[0]) || from[0] == linked || trackmodes::has_own_name(song, from[0]))
+        {
+            let f = from[0];
+            note(report.as_deref_mut(), Change {
+                kind: ChangeKind::MoveInsert,
+                track,
+                channel: -1,
+                from: f,
+                to: n,
+                name: insert_name(song, f),
+                changes_sound: false,
+            });
+            swap_tracks(song, f, n);
+            from = routes(song);
+        }
+
+        // 4. the rest goes into insert N
+        let into_n = is_neutral(song, n);
+        let mut bussed = Vec::new();
+        for &c in &own {
+            let m = route_of(song, c);
+            if m == n || contains(&bussed, m) {
+                continue;
+            }
+            if m > 0 && !is_neutral(song, m) && exclusive_to(song, m, track, homes) && song.can_route(m, n) {
+                note(report.as_deref_mut(), Change {
+                    kind: ChangeKind::RouteInsert,
+                    track,
+                    channel: -1,
+                    from: m,
+                    to: n,
+                    name: insert_name(song, m),
+                    changes_sound: !into_n,
+                });
+                if follow && !into_n {
+                    continue;
+                }
+                let level = song.mixer[m as usize].master_level;
+                song.mixer.edit()[m as usize].to_master = false;
+                song.set_route(m, n, true, level);
+                bussed.push(m);
+                continue;
+            }
+            let changes_sound = !into_n || (m > 0 && !is_neutral(song, m));
+            if follow && changes_sound {
+                continue;
+            }
+            note(report.as_deref_mut(), Change {
+                kind: ChangeKind::RouteChannel,
+                track,
+                channel: c,
+                from: m,
+                to: n,
+                name: song.channels[c as usize].name.clone(),
+                changes_sound,
+            });
+            song.channels.edit()[c as usize].mixer_track = n;
+        }
+
+        if follow
+            && linked != n
+            && !own.iter().any(|&c| route_of(song, c) == n || contains(&bussed, route_of(song, c)))
+        {
+            return false;
+        }
+
+        // 5. the link
+        if song.playlist_tracks.len() <= track as usize {
+            song.playlist_tracks.resize(track as usize + 1, PlaylistTrack::default());
+        }
+        for i in 0..song.playlist_tracks.len() as i32 {
+            if i != track && linked_insert_of(song, i) == n {
+                trackmodes::unassign(song, i);
+            }
+        }
+        let was_linked = song.playlist_tracks[track as usize].mode != PlaylistTrackMode::Unassigned && linked == n;
+        let single = content.len() == 1
+            && own.len() == 1
+            && content[0] == own[0]
+            && route_of(song, own[0]) == n
+            && trackmodes::can_be_instrument_track(song, own[0]);
+        if single {
+            for other in trackmodes::instrument_tracks_of(song, own[0]) {
+                if other != track {
+                    trackmodes::unassign(song, other);
+                }
+            }
+            let t = &mut song.playlist_tracks[track as usize];
+            t.mode = PlaylistTrackMode::Instrument;
+            t.channel = own[0];
+        } else {
+            let t = &mut song.playlist_tracks[track as usize];
+            t.mode = PlaylistTrackMode::Audio;
+            t.channel = -1;
+        }
+        song.playlist_tracks[track as usize].mixer_track = n;
+
+        // 6. one name and colour
+        let mut track_name = song.playlist_tracks[track as usize].name.clone();
+        let mut track_colour = song.playlist_tracks[track as usize].colour;
+        if track_name.is_empty() && trackmodes::has_own_name(song, n) {
+            track_name = song.mixer[n as usize].name.clone();
+        } else if track_name.is_empty() && own.len() == 1 && content.len() == 1 {
+            track_name = song.channels[own[0] as usize].name.clone();
+        }
+        if !track_name.is_empty() {
+            song.mixer.edit()[n as usize].name = track_name.clone();
+        }
+        if track_colour == 0 {
+            track_colour = song.mixer[n as usize].colour;
+            song.playlist_tracks[track as usize].colour = track_colour;
+        } else {
+            song.mixer.edit()[n as usize].colour = track_colour;
+        }
+        if !was_linked {
+            note(report.as_deref_mut(), Change {
+                kind: ChangeKind::LinkTrack,
+                track,
+                channel: if single { own[0] } else { -1 },
+                from: -1,
+                to: n,
+                name: track_name,
+                changes_sound: false,
+            });
+        }
+        !was_linked
+    }
+
+    pub fn linked_insert_of(song: &Song, track: i32) -> i32 {
+        if track < 0 || track as usize >= song.playlist_tracks.len() {
+            return -1;
+        }
+        let t = &song.playlist_tracks[track as usize];
+        match t.mode {
+            PlaylistTrackMode::Audio => t.mixer_track,
+            PlaylistTrackMode::Instrument => {
+                if t.channel >= 0 && (t.channel as usize) < song.channels.size() {
+                    song.channels[t.channel as usize].mixer_track
+                } else {
+                    t.mixer_track
+                }
+            }
+            PlaylistTrackMode::Unassigned => -1,
+        }
+    }
+
+    pub fn other_inserts_on_track(song: &Song, track: i32, insert: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut add = |channel: i32| {
+            if channel < 0 || channel as usize >= song.channels.size() {
+                return;
+            }
+            let m = song.channels[channel as usize].mixer_track;
+            if m != insert && !out.contains(&m) {
+                out.push(m);
+            }
+        };
+        let mut seen = vec![false; song.patterns.len()];
+        for clip in song.playlist.iter() {
+            if clip.track != track || clip.length <= 0 {
+                continue;
+            }
+            match clip.kind {
+                ClipKind::Audio => add(clip.channel),
+                ClipKind::Pattern => {
+                    if clip.pattern >= 0
+                        && (clip.pattern as usize) < song.patterns.len()
+                        && !seen[clip.pattern as usize]
+                    {
+                        seen[clip.pattern as usize] = true;
+                        for n in song.patterns[clip.pattern as usize].notes.iter() {
+                            add(n.channel);
+                        }
+                    }
+                }
+                ClipKind::Automation => {}
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn is_neutral(song: &Song, mixer: i32) -> bool {
+        if !valid_insert(song, mixer) {
+            return false;
+        }
+        let m = &song.mixer[mixer as usize];
+        let plain = MixerTrack::default();
+        m.effects.is_empty()
+            && m.volume == plain.volume
+            && m.pan == plain.pan
+            && !m.muted
+            && !m.solo
+            && m.to_master
+            && m.master_level == plain.master_level
+            && m.stereo == plain.stereo
+            && !m.invert_phase
+            && !m.swap_channels
+            && m.sends.is_empty()
+            && m.eq == plain.eq
+            && m.latency_ms == plain.latency_ms
+            && m.output_channel == plain.output_channel
+            && m.input_channel < 0
+    }
+
+    pub fn is_neutral_free(song: &Song, mixer: i32) -> bool {
+        if !is_neutral(song, mixer)
+            || song.session.reserved_for_other(true, mixer)
+            || linked_to_another_track(song, mixer, -1)
+            || receives_sends(song, mixer)
+        {
+            return false;
+        }
+        !song.channels.iter().any(|c| c.mixer_track == mixer)
+    }
+
+    pub fn home_tracks(song: &Song) -> Vec<i32> {
+        homes_from(song, &channels_by_track(song))
+    }
+
+    pub fn repeated_tracks(song: &Song) -> Vec<i32> {
+        let by_track = channels_by_track(song);
+        let homes = homes_from(song, &by_track);
+        let mut out = vec![-1; MAX_TRACKS as usize];
+        for t in 0..MAX_TRACKS as usize {
+            let played = &by_track[t];
+            if played.is_empty() || played.iter().any(|&c| homes[c as usize] == t as i32) {
+                continue;
+            }
+            out[t] = homes[played[0] as usize];
+        }
+        out
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+    pub enum ChangeKind {
+        #[default]
+        LinkTrack,
+        MoveInsert,
+        RouteInsert,
+        RouteChannel,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Change {
+        pub kind: ChangeKind,
+        pub track: i32,
+        pub channel: i32,
+        pub from: i32,
+        pub to: i32,
+        pub name: String,
+        pub changes_sound: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Report {
+        pub changes: Vec<Change>,
+        pub repeats: Vec<(i32, i32)>,
+    }
+
+    impl Report {
+        pub fn changes_routing(&self) -> bool {
+            self.changes.iter().any(|c| c.kind != ChangeKind::LinkTrack)
+        }
+        pub fn changes_sound(&self) -> bool {
+            self.changes.iter().any(|c| c.changes_sound)
+        }
+    }
+
+    pub fn set_on(song: &mut Song, on: bool, mut report: Option<&mut Report>) -> i32 {
+        song.link_tracks_to_mixer = on;
+        if !on {
+            return 0;
+        }
+        let by_track = channels_by_track(song);
+        let homes = homes_from(song, &by_track);
+        let mut linked = 0;
+        for t in 0..MAX_TRACKS {
+            if pair_track(song, t, &homes, &by_track[t as usize], &[], false, report.as_deref_mut()) {
+                linked += 1;
+            }
+        }
+        if let Some(report) = report.as_deref_mut() {
+            let repeats = repeated_tracks(song);
+            for t in 0..MAX_TRACKS {
+                if repeats[t as usize] >= 0 {
+                    report.repeats.push((t, repeats[t as usize]));
+                }
+            }
+        }
+        linked
+    }
+
+    pub fn plan_on(song: &Song) -> Report {
+        let mut copy = song.clone();
+        let mut report = Report::default();
+        set_on(&mut copy, true, Some(&mut report));
+        report
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct SnapshotPair {
+        pub track: i32,
+        pub mixer: i32,
+        pub track_name: String,
+        pub track_colour: u32,
+        pub insert_name: String,
+        pub insert_colour: u32,
+        pub track_muted: bool,
+        pub insert_muted: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Snapshot {
+        pub on: bool,
+        pub homes: Vec<i32>,
+        pub pairs: Vec<SnapshotPair>,
+    }
+
+    pub fn snapshot(song: &Song) -> Snapshot {
+        let mut s = Snapshot { on: song.link_tracks_to_mixer, ..Default::default() };
+        if !s.on {
+            return s;
+        }
+        s.homes = home_tracks(song);
+        for t in 0..song.playlist_tracks.len() as i32 {
+            let m = linked_insert_of(song, t);
+            if valid_insert(song, m) {
+                let pt = &song.playlist_tracks[t as usize];
+                let mt = &song.mixer[m as usize];
+                s.pairs.push(SnapshotPair {
+                    track: t,
+                    mixer: m,
+                    track_name: pt.name.clone(),
+                    track_colour: pt.colour,
+                    insert_name: mt.name.clone(),
+                    insert_colour: mt.colour,
+                    track_muted: pt.muted,
+                    insert_muted: mt.muted,
+                });
+            }
+        }
+        s
+    }
+
+    pub fn follow_mutes(song: &mut Song, before: &Snapshot) -> i32 {
+        if !song.link_tracks_to_mixer || !before.on {
+            return 0;
+        }
+        let mut followed = 0;
+        for p in &before.pairs {
+            if linked_insert_of(song, p.track) != p.mixer || !valid_insert(song, p.mixer) {
+                continue;
+            }
+            let insert_muted = song.mixer[p.mixer as usize].muted;
+            let track_muted = song.playlist_tracks[p.track as usize].muted;
+            if insert_muted != p.insert_muted && track_muted == p.track_muted && track_muted != insert_muted {
+                song.playlist_tracks[p.track as usize].muted = insert_muted;
+                followed += 1;
+            }
+        }
+        followed
+    }
+
+    pub fn follow_new_content(song: &mut Song, before: &Snapshot) -> i32 {
+        if !song.link_tracks_to_mixer || !before.on {
+            return 0;
+        }
+        for p in &before.pairs {
+            if linked_insert_of(song, p.track) != p.mixer || !valid_insert(song, p.mixer) {
+                continue;
+            }
+            let t = &song.playlist_tracks[p.track as usize];
+            let track_changed = t.name != p.track_name || t.colour != p.track_colour;
+            let m = &song.mixer[p.mixer as usize];
+            let insert_changed = m.name != p.insert_name || m.colour != p.insert_colour;
+            if track_changed && !insert_changed {
+                let (name, colour) = {
+                    let t = &song.playlist_tracks[p.track as usize];
+                    (if t.name.is_empty() { format!("Insert {}", p.mixer) } else { t.name.clone() }, t.colour)
+                };
+                let m = &mut song.mixer.edit()[p.mixer as usize];
+                m.name = name;
+                m.colour = colour;
+            } else if insert_changed && !track_changed {
+                let (name, colour) = {
+                    let m = &song.mixer[p.mixer as usize];
+                    (if trackmodes::has_own_name(song, p.mixer) { m.name.clone() } else { String::new() }, m.colour)
+                };
+                let t = &mut song.playlist_tracks[p.track as usize];
+                t.name = name;
+                t.colour = colour;
+            }
+        }
+
+        let by_track = channels_by_track(song);
+        let homes = homes_from(song, &by_track);
+        let mut fresh: Vec<Vec<i32>> = vec![Vec::new(); MAX_TRACKS as usize];
+        for c in 0..homes.len() as i32 {
+            let t = homes[c as usize];
+            let was = if (c as usize) < before.homes.len() { before.homes[c as usize] } else { -1 };
+            if t >= 0 && (was < 0 || (was != t && route_of(song, c) == was + 1 && linked_insert_of(song, was) == was + 1)) {
+                fresh[t as usize].push(c);
+            }
+        }
+        let mut linked = 0;
+        for t in 0..MAX_TRACKS {
+            if fresh[t as usize].is_empty() {
+                continue;
+            }
+            let had = before.homes.contains(&t);
+            let link = linked_insert_of(song, t);
+            if link < 0 && had {
+                continue;
+            }
+            if link >= 0 && link != t + 1 {
+                continue;
+            }
+            let content = fresh[t as usize].clone();
+            if pair_track(song, t, &homes, &by_track[t as usize], &content, true, None) {
+                linked += 1;
+            }
+        }
+        linked
+    }
+
+    pub fn match_linked_colours(song: &mut Song) -> i32 {
+        if !song.link_tracks_to_mixer {
+            return 0;
+        }
+        let mut changed = 0;
+        for t in 0..song.playlist_tracks.len() as i32 {
+            let m = linked_insert_of(song, t);
+            if !valid_insert(song, m) {
+                continue;
+            }
+            let track_colour = song.playlist_tracks[t as usize].colour;
+            let insert_colour = song.mixer[m as usize].colour;
+            if track_colour == insert_colour || (track_colour != 0 && insert_colour != 0) {
+                continue;
+            }
+            if track_colour == 0 {
+                song.playlist_tracks[t as usize].colour = insert_colour;
+            } else {
+                song.mixer.edit()[m as usize].colour = track_colour;
+            }
+            changed += 1;
+        }
+        changed
+    }
+
+    pub fn paired_take_track(song: &Song, insert: i32) -> i32 {
+        let track = insert - 1;
+        if !song.link_tracks_to_mixer || insert <= 0 || insert as usize >= song.mixer.size() || track >= MAX_TRACKS {
+            return -1;
+        }
+        if (track as usize) < song.playlist_tracks.len() {
+            let t = &song.playlist_tracks[track as usize];
+            if t.mode != PlaylistTrackMode::Unassigned || t.grouped {
+                return -1;
+            }
+        }
+        let mut used = false;
+        for_each_clip_list_ref(song, |clips| {
+            used = used || clips.iter().any(|c| c.track == track);
+        });
+        if used { -1 } else { track }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::song::channel::ChannelDef;
+        use crate::song::pattern::Pattern;
+        use crate::song::note::Note;
+
+        fn setup() -> Song {
+            let mut s = Song::default();
+            s.mixer = crate::cowvector::CowVector::from_vec(Song::default_mixer(4));
+            s
+        }
+
+        #[test]
+        fn homes_follow_the_first_track() {
+            let mut s = setup();
+            s.channels.push(ChannelDef::default());
+            s.channels.push(ChannelDef::default());
+            s.patterns.push(Pattern {
+                notes: crate::cowvector::CowVector::from_vec(vec![Note { channel: 0, ..Default::default() }]),
+                ..Default::default()
+            });
+            s.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, track: 2, ..Default::default() });
+            s.playlist.push(Clip { kind: ClipKind::Audio, channel: 1, track: 5, ..Default::default() });
+            s.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, track: 3, ..Default::default() });
+            let homes = home_tracks(&s);
+            assert_eq!(homes, vec![2, 5]);
+            let repeats = repeated_tracks(&s);
+            assert_eq!(repeats[3], 2);
+            assert_eq!(repeats[2], -1);
+        }
+
+        #[test]
+        fn pairing_links_a_track_to_its_insert() {
+            let mut s = setup();
+            s.channels.push(ChannelDef::default());
+            s.patterns.push(Pattern {
+                notes: crate::cowvector::CowVector::from_vec(vec![Note { channel: 0, ..Default::default() }]),
+                ..Default::default()
+            });
+            s.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, track: 1, ..Default::default() });
+            let report = plan_on(&s);
+            assert!(report.changes.iter().any(|c| c.kind == ChangeKind::RouteChannel));
+            let n = set_on(&mut s, true, None);
+            assert_eq!(n, 1);
+            assert!(s.link_tracks_to_mixer);
+            // track 1 (its insert 2) is an instrument track of the only generator
+            assert_eq!(s.playlist_tracks[1].mode, PlaylistTrackMode::Instrument);
+            assert_eq!(s.playlist_tracks[1].mixer_track, 2);
+            assert_eq!(s.channels[0].mixer_track, 2);
+        }
+
+        #[test]
+        fn switching_off_keeps_the_links() {
+            let mut s = setup();
+            s.channels.push(ChannelDef::default());
+            s.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, track: 0, ..Default::default() });
+            set_on(&mut s, true, None);
+            let linked = linked_insert_of(&s, 0);
+            assert_eq!(linked, 1);
+            set_on(&mut s, false, None);
+            assert!(!s.link_tracks_to_mixer);
+            assert_eq!(linked_insert_of(&s, 0), linked);
+        }
+
+        #[test]
+        fn snapshot_follows_names_mutes_and_new_content() {
+            let mut s = setup();
+            s.channels.push(ChannelDef::default());
+            s.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, track: 0, ..Default::default() });
+            set_on(&mut s, true, None);
+            let before = snapshot(&s);
+            // rename the insert: the track follows
+            s.mixer.edit()[1].name = "drums".into();
+            follow_new_content(&mut s, &before);
+            assert_eq!(s.playlist_tracks[0].name, "drums");
+            // mute the insert: the track follows
+            let before = snapshot(&s);
+            s.mixer.edit()[1].muted = true;
+            assert_eq!(follow_mutes(&mut s, &before), 1);
+            assert!(s.playlist_tracks[0].muted);
+            // a colour only one side has is copied
+            s.playlist_tracks[0].colour = 0xff00ff00;
+            s.mixer.edit()[1].colour = 0;
+            assert_eq!(match_linked_colours(&mut s), 1);
+            assert_eq!(s.mixer[1].colour, 0xff00ff00);
+        }
+
+        #[test]
+        fn paired_take_track_only_takes_a_free_unassigned_track() {
+            let mut s = setup();
+            s.link_tracks_to_mixer = true;
+            assert_eq!(paired_take_track(&s, 2), 1);
+            s.playlist.push(Clip { track: 1, ..Default::default() });
+            assert_eq!(paired_take_track(&s, 2), -1);
+            s.playlist.clear();
+            s.playlist_tracks.resize(2, PlaylistTrack::default());
+            s.playlist_tracks[1].grouped = true;
+            assert_eq!(paired_take_track(&s, 2), -1);
+        }
+
+        #[test]
+        fn other_inserts_and_neutrality() {
+            let mut s = setup();
+            s.channels.push(ChannelDef { mixer_track: 3, ..Default::default() });
+            s.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, track: 1, length: 10, ..Default::default() });
+            assert_eq!(other_inserts_on_track(&s, 1, 1), vec![3]);
+            assert!(is_neutral(&s, 1));
+            assert!(!is_neutral(&s, 0)); // (the Master is not an insert)
+            s.mixer.edit()[1].volume = 0.5;
+            assert!(!is_neutral_free(&s, 1));
+        }
     }
 }
 

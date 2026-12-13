@@ -270,6 +270,50 @@ impl Cache {
     }
 }
 
+/// The files a worker request queues: not known yet, an audio extension, and not FL's ".speech".
+pub fn request_paths(known: impl Fn(&str) -> bool, paths: &[String], is_sample_extension: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut wanted = Vec::new();
+    for p in paths {
+        if known(p) {
+            continue;
+        }
+        if let Some(dot) = p.rfind('.') {
+            if is_sample_extension(&p[dot + 1..]) && p.len() - dot != 7 {
+                wanted.push(p.clone());
+            }
+        }
+    }
+    wanted
+}
+
+/// The cache as the lines of "loop-analysis.txt" (insertion order).
+pub fn cache_text(cache: &Cache) -> String {
+    let mut text = String::new();
+    for (stamp, r) in cache.all() {
+        let line = to_text(stamp, r);
+        if !line.is_empty() {
+            text += &line;
+            text += "\n";
+        }
+    }
+    text
+}
+
+/// Reads lines back into the cache (a line that cannot be read is skipped; a stamp already there stays). Returns how
+/// many were added.
+pub fn load_cache_text(text: &str, cache: &mut Cache) -> usize {
+    let mut added = 0;
+    for line in text.lines() {
+        if let Some((stamp, r)) = from_text(line) {
+            if cache.find(&stamp).is_none() {
+                cache.put(stamp, r);
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +395,35 @@ mod tests {
         }
         assert!(cache.size() <= Cache::CAPACITY && cache.size() > Cache::CAPACITY / 3);
         assert!(cache.find(&Stamp { path: format!("/f{}", Cache::CAPACITY), size: 1, modified: 1 }).is_some()); // the newest stays
+    }
+
+    #[test]
+    fn worker_requests_skip_known_and_non_audio() {
+        let known = |p: &str| p == "/d/a.wav";
+        let audio = |e: &str| matches!(e, "wav" | "mp3");
+        let paths: Vec<String> = ["/d/a.wav", "/d/b.mp3", "/d/c.txt", "/d/d", "/d/e.speech", "/d/f.wav"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(request_paths(known, &paths, audio), vec!["/d/b.mp3", "/d/f.wav"]);
+        assert!(request_paths(|_| true, &paths, audio).is_empty());
+        assert!(request_paths(|_| false, &[], audio).is_empty());
+    }
+
+    #[test]
+    fn the_cache_saves_and_loads_as_lines() {
+        let mut cache = Cache::default();
+        let r = LoopResult { bpm: 120.0, beats: 8.0, whole_beats: true, tempo_source: TempoSource::Name, key: Some(LoopKey { root: 9, minor: true }), ..LoopResult::default() };
+        let stamp = Stamp { path: "/l/a.wav".into(), size: 10, modified: 20 };
+        cache.put(stamp.clone(), r);
+        cache.put(Stamp { path: "/l/b.wav".into(), size: 1, modified: 2 }, LoopResult::default());
+        let text = cache_text(&cache);
+        assert_eq!(text.lines().count(), 2);
+        let mut read = Cache::default();
+        assert_eq!(load_cache_text(&text, &mut read), 2);
+        assert_eq!(read.find(&stamp), Some(&r));
+        // a stamp already there is not replaced
+        assert_eq!(load_cache_text(&text, &mut read), 0);
+        assert_eq!(load_cache_text("garbage\n", &mut read), 0);
     }
 }

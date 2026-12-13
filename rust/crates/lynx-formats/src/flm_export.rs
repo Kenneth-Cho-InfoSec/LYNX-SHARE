@@ -15,6 +15,23 @@ use crate::model::{
     AutomationTarget, ClipKind, ParamValue, ProjectSource,
 };
 
+/// The FLM module type of an effect: never a generator, so the import keeps it as an effect slot.
+fn effect_module_type(kind: &str) -> u32 {
+    match kind {
+        "reverb" => 32,
+        "compressor" => 8,
+        "eq" | "equalizer" => 3,
+        "distortion" => 6,
+        "chorus" => 11,
+        "flanger" => 13,
+        "phaser" => 14,
+        "limiter" => 28,
+        "delay" => 18,
+        "filter" => 9,
+        _ => 4, // MultiFX
+    }
+}
+
 fn module_type(kind: &str) -> u32 {
     match kind {
         "minisynth" => flm_format::module::MINI_SYNTH,
@@ -135,7 +152,7 @@ pub fn to_project(song: &dyn ProjectSource) -> FlmProject {
         if let Some(insert) = insert {
             for (slot, fx) in insert.effects.iter().enumerate() {
                 rack.modules.push(Module {
-                    module_type: module_type(&fx.kind),
+                    module_type: effect_module_type(&fx.kind),
                     instance_id: (i as u32) << 8 | slot as u32,
                     bypass_flag: !fx.enabled,
                     params: params_from(&fx.parameters),
@@ -286,9 +303,17 @@ mod tests {
             ],
             ..Default::default()
         });
-        let track = s.add_track(TrackInfo::default());
-        s.add_clip(ClipInfo { kind: ClipKind::Pattern, track, pattern: Some(pat), length: 1920, ..Default::default() });
-        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "Synth".into(), volume: 0.8, pan: 0.25, ..Default::default() });
+        let track = s.add_track(TrackInfo { name: "T".into(), ..Default::default() });
+        s.add_clip(ClipInfo { kind: ClipKind::Pattern, track, pattern: Some(pat), length: 1920, offset: 480, ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo {
+            index: 1,
+            name: "Synth".into(),
+            volume: 0.8,
+            pan: 0.25,
+            muted: true,
+            effects: vec![EffectInfo { name: "Reverb".into(), kind: "reverb".into(), enabled: false, ..Default::default() }],
+            ..Default::default()
+        });
         s
     }
 
@@ -305,5 +330,19 @@ mod tests {
         assert_eq!(back.info.bpm, 125.0);
         assert!(!back.channels.is_empty());
         assert_eq!(back.patterns.iter().map(|p| p.notes.len()).sum::<usize>(), 2);
+        // The fields FLM can express come back too.
+        assert_eq!(back.channels[0].name, "Synth");
+        assert_eq!(back.instruments[0].kind, "minisynth");
+        assert_eq!(back.instruments[0].parameters["param_0"], ParamValue::Float(0.25));
+        let note = back.patterns.iter().flat_map(|p| &p.notes).find(|n| n.start == 960).unwrap();
+        assert_eq!(note.key, 64);
+        assert_eq!(note.length, 480);
+        assert!((note.pan + 0.5).abs() < 0.01);
+        assert_eq!(back.mixer_inserts[0].volume, 0.8);
+        assert!((back.mixer_inserts[0].pan - 0.25).abs() < 1e-6);
+        assert!(back.mixer_inserts[0].muted);
+        assert_eq!(back.mixer_inserts[0].effects[0].kind, "reverb");
+        assert!(!back.mixer_inserts[0].effects[0].enabled);
+        assert_eq!(back.clips[0].offset, 480);
     }
 }

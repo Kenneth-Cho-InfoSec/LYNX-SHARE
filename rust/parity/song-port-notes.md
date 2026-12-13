@@ -118,9 +118,32 @@ Rust: `crates/lynx-core/src/song/`.
   lynx-platform's Piano roll LFO curve).
 - `engineparams.rs` (`core/EngineParams.h`): `EngineParam` (its range / step / unit laws) and
   `findEngineParam`.
-- `controlsurface.rs` (`core/ControlSurface.{h,cpp}`, the pure part): the output helpers,
+- `controlsurface.rs` (`core/ControlSurface.{h,cpp}`, the pure part, complete): the output helpers,
   `setValue` / `syncParams` / `add` / `remove` on a Control Surface slot, `starterControls`,
   `midiValueOf`, `midiOf`, `MidiBytes`, `DashboardMidi` and `dashboardMidi`.
+- `playlistops.rs` (`core/PlaylistOps.{h,cpp}` in full, as the C++ namespaces): `clipprops` (Props,
+  read, apply, changeMute / changeGain, BBT format / parse, sourcesFor), `arrange` (MergeMode /
+  MergePosition, clipsOf, lengthOf, positionTick, clearRange, merge, move, rename, duplicate),
+  `splitat` (clipsAt, split), `trackmodes` (the mixer-track allocation, audio / instrument tracks,
+  linking, linked names, assignAudioTracks, the Audio track menu, firstFreeTrack / addAudioTrack,
+  instrument-track assignment and pattern, describe, routeSummary, armableInsert, meteredInsert,
+  audio-track conflicts / following, header drops), `audioclips` (repairChannels, loadSampleInto,
+  replaceClipSample), `autoclipplace` (Place, forNewClip, colourFor), `autolanes` (ownerTrack,
+  trackFor, addLane, removeLane, clipToLane, laneToClip, lanesToClips) and `autolink` (isNeutral,
+  isNeutralFree, linkedInsertOf, otherInsertsOnTrack, homeTracks, repeatedTracks, Report / Change,
+  setOn, planOn, Snapshot, snapshot, followMutes, followNewContent, matchLinkedColours,
+  pairedTakeTrack). MixerOps' `swapTracks` and the few app settings it needs are local,
+  documented boundaries until those modules land.
+- `rackops.rs` (`core/RackOps.{h,cpp}` in full): the palette, pattern operations and hygiene, the step
+  sequencer, channel organisation / selection / operations, the Misc tab laws, the rack clipboard,
+  step position text and the audio-clip macros. TrackClips' selector switch and CopyName are local,
+  documented boundaries until those modules land.
+- `trackclips.rs` (`core/TrackClips.{h,cpp}` in full): the selector switch, default-on rule,
+  ownership and pencil rule, clip naming / colouring and creation, unique copies, clipboard carry /
+  materialize, uses / collect, owner tracks, adopt / release, setOwnClips, identical-clip merge,
+  bus tracks, and Track-only mode's follow-tracks.
+- `pdc.rs` now holds the audio-thread `DelayLine` too (the live move, adopt, crossfade, process and
+  mixInto).
 - crate root: `pianokeys.rs` (`core/PianoKeys.h`), `samplefiles.rs` (`core/SampleFiles.h`),
   `typedvalue.rs` (`core/TypedValue.h`), `layoutstyle.rs` (`core/LayoutStyle.h`),
   `undonames.rs` (`core/UndoNames.h`), `controllerprofile.rs` (`core/ControllerProfile.h`: the
@@ -166,8 +189,7 @@ fruitySendTarget, slotSendTarget, Song::meter/barTicks/beatTicks/hasLoop/loopPla
   - automation: the instrument-specific branches of `targetValue` / `setTargetValue` (envelope
     controller, Soundfont, the FL engines of ModelParams); the Voltage Controller's is in.
   - save/load and metadata (`Song` fields are ready for it).
-- Modules still open: ModelParams (its per-engine tables), PlaylistOps, the rest of MixerOps /
-  RackOps / NoteEdit, Scheduler, Performance, ClipLauncher, SessionOps,
-  TrackClips, TrackerGrid; Pdc's audio-thread `DelayLine`; the PatternBlocks tools that need
-  RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform.
+- Modules still open: ModelParams (its per-engine tables),
+  Scheduler, Performance, ClipLauncher, SessionOps,
+  TrackerGrid; the PatternBlocks tools that need RackOps / PlaylistTrackOps and SectionOps. ValueMath is ported in lynx-platform.
 - tests/*Tests.inc is the spec; the index is rust/parity/test-index.tsv.

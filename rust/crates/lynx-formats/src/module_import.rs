@@ -278,6 +278,8 @@ struct Quirks {
     porta_resets_env: bool,
     /// A retrigger count of 0 means none (S3M / IT).
     s3m_retrig: bool,
+    /// A note cut / sample end resets the channel's effect state (S3M / IT).
+    reset_channel: bool,
 }
 
 impl Quirks {
@@ -295,6 +297,7 @@ impl Quirks {
             vibrato_all: false,
             porta_resets_env: false,
             s3m_retrig: false,
+            reset_channel: false,
         };
         match tracker {
             Tracker::Mod => q.protrack = true,
@@ -303,11 +306,13 @@ impl Quirks {
                 q.fine_fx = true;
                 q.arp_memory = true;
                 q.s3m_retrig = true;
+                q.reset_channel = true;
             }
             Tracker::It => {
                 q.fine_fx = true;
                 q.arp_memory = true;
                 q.s3m_retrig = true;
+                q.reset_channel = true;
                 q.unified_slide = true;
                 q.ignore_stray_porta = true;
                 q.vibrato_half = true;
@@ -597,6 +602,9 @@ struct Voice {
     instrument: usize,
     env_index: usize,
     elapsed: i64,
+    /// Seconds the note has played, for the sample-end emulation (summed per tick, so tempo changes count).
+    elapsed_seconds: f64,
+    key: i32,
     key_off: bool,
     /// Slide memories: the shared one, FT2's separate up/down, and tone-portamento's own.
     slide_memory: i32,
@@ -627,6 +635,8 @@ impl Voice {
             instrument: 0,
             env_index: 0,
             elapsed: 0,
+            elapsed_seconds: 0.0,
+            key: 60,
             key_off: false,
             slide_memory: 0,
             porta_up_memory: 0,
@@ -637,6 +647,15 @@ impl Voice {
             delay: 0,
         }
     }
+}
+
+/// Clears a channel's effect state, as a sample end does on S3M / IT.
+fn reset_voice(v: &mut Voice) {
+    v.vibrato_depth = 0;
+    v.tremolo_depth = 0;
+    v.target = None;
+    v.slide_memory = 0;
+    v.tone_memory = 0;
 }
 
 /// The value of a tracker envelope at `elapsed` ticks (sustain held until key-off, loop wrapped).
@@ -689,6 +708,10 @@ struct Player {
     retrig: Vec<Vec<(i64, f32)>>,
     volume_envelopes: Vec<Option<EnvelopeInfo>>,
     pan_envelopes: Vec<Option<EnvelopeInfo>>,
+    /// Per instrument / sample (index 0 = number 1): frames, rate at key 60, and whether it loops.
+    sample_frames: Vec<usize>,
+    sample_rates: Vec<f64>,
+    sample_loops: Vec<bool>,
 }
 
 impl Player {
@@ -704,6 +727,9 @@ impl Player {
             retrig: vec![Vec::new(); channels],
             volume_envelopes: Vec::new(),
             pan_envelopes: Vec::new(),
+            sample_frames: Vec::new(),
+            sample_rates: Vec::new(),
+            sample_loops: Vec::new(),
         }
     }
 
@@ -711,6 +737,13 @@ impl Player {
     fn set_envelopes(&mut self, volume: Vec<Option<EnvelopeInfo>>, pan: Vec<Option<EnvelopeInfo>>) {
         self.volume_envelopes = volume;
         self.pan_envelopes = pan;
+    }
+
+    /// The samples' lengths and rates, by instrument / sample number minus one, for the sample-end emulation.
+    fn set_samples(&mut self, frames: Vec<usize>, rates: Vec<f64>, loops: Vec<bool>) {
+        self.sample_frames = frames;
+        self.sample_rates = rates;
+        self.sample_loops = loops;
     }
 
     fn decode(&self, cell: &PlayCell) -> Cmd {
@@ -729,7 +762,7 @@ impl Player {
         c
     }
 
-    fn row(&mut self, tick: i64, speed: i32, cell: &mut dyn FnMut(usize) -> PlayCell) {
+    fn row(&mut self, tick: i64, speed: i32, tempo: i32, cell: &mut dyn FnMut(usize) -> PlayCell) {
         let speed = speed.max(1);
         let sub = 240.0 / speed as f64;
         let quirks = self.quirks;
@@ -745,6 +778,7 @@ impl Player {
             if c.key >= 0 && cmd.tone_porta.is_some() && self.voices[ch].active {
                 let target = period_of_key(c.key as i32);
                 self.voices[ch].target = Some(target);
+                self.voices[ch].key = c.key as i32;
                 if quirks.porta_resets_env {
                     self.voices[ch].elapsed = 0;
                 }
@@ -755,6 +789,8 @@ impl Player {
                 v.target = None;
                 v.active = true;
                 v.elapsed = 0;
+                v.elapsed_seconds = 0.0;
+                v.key = c.key as i32;
                 v.key_off = false;
                 v.delay = cmd.note_delay.unwrap_or(0);
                 v.pending = if v.delay > 0 { Some(c.key) } else { None };
@@ -829,11 +865,17 @@ impl Player {
                         v.target = None;
                         v.active = true;
                         v.elapsed = 0;
+                        v.elapsed_seconds = 0.0;
+                        v.key = k as i32;
                         v.key_off = false;
                     }
                 }
                 if cmd.note_cut == Some(t) {
                     self.voices[ch].active = false;
+                    if quirks.reset_channel {
+                        // S3M / IT reset the channel at a sample end: the effect state goes too.
+                        reset_voice(&mut self.voices[ch]);
+                    }
                 }
                 if let Some(r) = cmd.retrig {
                     if !(quirks.s3m_retrig && r == 0) {
@@ -841,6 +883,7 @@ impl Player {
                         if t > 0 && t % r == 0 {
                             push_point(&mut self.retrig[ch], at, 1.0);
                             self.voices[ch].elapsed = 0;
+                            self.voices[ch].elapsed_seconds = 0.0;
                         }
                     }
                 }
@@ -917,6 +960,22 @@ impl Player {
                 let arp = if cmd.arpeggio.is_some() { [0, arp.0, arp.1][(t as usize) % 3] } else { 0 };
                 let effective = (period / 2f64.powf(arp as f64 / 12.0)) + vibrato;
                 let pitch = 1200.0 * (self.voices[ch].base / effective).log2();
+                // Sample-end emulation: a non-looping sample stops sounding when its data runs out.
+                if self.voices[ch].active {
+                    let index = self.voices[ch].instrument.saturating_sub(1);
+                    let frames = self.sample_frames.get(index).copied().unwrap_or(0);
+                    let looped = self.sample_loops.get(index).copied().unwrap_or(false);
+                    if frames > 0 && !looped {
+                        let rate = self.sample_rates.get(index).copied().unwrap_or(8363.0)
+                            * 2f64.powf((self.voices[ch].key - 60) as f64 / 12.0);
+                        if self.voices[ch].elapsed_seconds * rate >= frames as f64 {
+                            self.voices[ch].active = false;
+                            if quirks.reset_channel {
+                                reset_voice(&mut self.voices[ch]);
+                            }
+                        }
+                    }
+                }
                 let active = self.voices[ch].active;
                 let elapsed = self.voices[ch].elapsed;
                 let key_off = self.voices[ch].key_off;
@@ -939,8 +998,9 @@ impl Player {
                 if let Some(pv) = pan_value {
                     push_point(&mut self.pan[ch], at, (pv as f32 / 64.0) * 2.0 - 1.0);
                 }
-                if active {
+                if self.voices[ch].active {
                     self.voices[ch].elapsed += 1;
+                    self.voices[ch].elapsed_seconds += 2.5 / tempo.max(1) as f64;
                 }
             }
         }
@@ -1013,7 +1073,7 @@ fn walk_orders(
     initial_speed: i32,
     initial_tempo: i32,
     style: WalkStyle,
-    mut on_row: impl FnMut(usize, usize, i64, i32),
+    mut on_row: impl FnMut(usize, usize, i64, i32, i32),
     cell_at: impl Fn(usize, usize, usize) -> WalkCell,
 ) -> WalkResult {
     let mut speed = initial_speed;
@@ -1061,7 +1121,7 @@ fn walk_orders(
         }
         new_segment = false;
 
-        on_row(pattern, row, tick, speed.max(1));
+        on_row(pattern, row, tick, speed.max(1), tempo);
         let row_seconds = 2.5 * speed as f64 / tempo as f64;
         seconds += row_seconds;
         tick += ticks_per_row;
@@ -1662,12 +1722,20 @@ fn import_xm(bytes: &[u8]) -> Result<ImportedModule, String> {
 
     project.info = SongInfo { title: xm.title.clone(), bpm: xm.bpm as f64, numerator: 4, denominator: 4, ..Default::default() };
     let mut player = Player::new(Tracker::Xm, xm.channels);
+    player.set_samples(
+        xm.instruments.iter().map(|i| i.samples.iter().find(|s| s.length > 0).map(|s| s.length).unwrap_or(0)).collect(),
+        vec![8363.0; xm.instruments.len()],
+        xm.instruments
+            .iter()
+            .map(|i| i.samples.iter().find(|s| s.length > 0).map(|s| s.type_flags & 0x03 != 0 && s.loop_length > 0).unwrap_or(false))
+            .collect(),
+    );
     player.set_envelopes(
         xm.instruments.iter().map(|i| i.volume_envelope.clone()).collect(),
         xm.instruments.iter().map(|i| i.panning_envelope.clone()).collect(),
     );
-    let walk = walk_orders(&xm.orders, xm.pattern_count, xm.channels, rows, ticks_per_row, xm.tempo.max(1), xm.bpm.max(1), WalkStyle::Mod, |pat, row, tick, speed| {
-        player.row(tick, speed, &mut |ch| {
+    let walk = walk_orders(&xm.orders, xm.pattern_count, xm.channels, rows, ticks_per_row, xm.tempo.max(1), xm.bpm.max(1), WalkStyle::Mod, |pat, row, tick, speed, tempo| {
+        player.row(tick, speed, tempo, &mut |ch| {
             xm.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).map(xm_play).unwrap_or_default()
         });
     }, |pat, row, ch| {
@@ -2108,8 +2176,13 @@ fn import_s3m(bytes: &[u8]) -> Result<ImportedModule, String> {
 
     project.info = SongInfo { title: m.title.clone(), bpm: m.tempo as f64, numerator: 4, denominator: 4, ..Default::default() };
     let mut player = Player::new(Tracker::S3m, m.channels);
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::S3m, |pat, row, tick, speed| {
-        player.row(tick, speed, &mut |ch| {
+    player.set_samples(
+        m.samples.iter().map(|s| s.length).collect(),
+        m.samples.iter().map(|s| if s.c2spd > 0 { s.c2spd as f64 } else { 8363.0 }).collect(),
+        m.samples.iter().map(|s| s.flags & 1 != 0 && s.loop_end > s.loop_start).collect(),
+    );
+    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::S3m, |pat, row, tick, speed, tempo| {
+        player.row(tick, speed, tempo, &mut |ch| {
             m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).map(s3m_play).unwrap_or_default()
         });
     }, |pat, row, ch| {
@@ -2905,9 +2978,14 @@ fn import_it(bytes: &[u8]) -> Result<ImportedModule, String> {
             .unwrap_or(0)
     };
     let mut player = Player::new(Tracker::It, channels);
+    player.set_samples(
+        m.samples.iter().map(|s| s.length).collect(),
+        m.samples.iter().map(|s| if s.c5speed > 0 { s.c5speed as f64 } else { 8363.0 }).collect(),
+        m.samples.iter().map(|s| s.flags & 0x10 != 0 && s.loop_end > s.loop_start).collect(),
+    );
     player.set_envelopes(m.volume_envelopes.clone(), m.panning_envelopes.clone());
-    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |pat, row, tick, speed| {
-        player.row(tick, speed, &mut |ch| {
+    let walk = walk_orders(&m.orders, m.pattern_count, channels, ROWS_PER_PATTERN, ticks_per_row, m.speed, m.tempo, WalkStyle::It, |pat, row, tick, speed, tempo| {
+        player.row(tick, speed, tempo, &mut |ch| {
             let cell = m.patterns.get(pat).and_then(|p| p.get(row)).and_then(|r| r.get(ch)).copied().unwrap_or_default();
             PlayCell { instrument: sample_of(&cell), ..it_play(&cell) }
         });
@@ -3106,8 +3184,13 @@ pub fn import_module(bytes: &[u8]) -> Result<ImportedModule, String> {
     // --- the order walk: jumps, breaks, pattern loops and delays, speed and tempo ---
     project.info = SongInfo { title: m.title.clone(), bpm: 125.0, numerator: 4, denominator: 4, ..Default::default() };
     let mut player = Player::new(Tracker::Mod, m.channels);
-    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, 6, 125, WalkStyle::Mod, |pat, row, tick, speed| {
-        player.row(tick, speed, &mut |ch| {
+    player.set_samples(
+        m.samples.iter().map(|s| s.length_bytes).collect(),
+        vec![8363.0; m.samples.len()],
+        m.samples.iter().map(|s| s.loop_length > 2 && (s.loop_start + s.loop_length) as usize <= s.length_bytes).collect(),
+    );
+    let walk = walk_orders(&m.orders, m.pattern_count, m.channels, ROWS_PER_PATTERN, ticks_per_row, 6, 125, WalkStyle::Mod, |pat, row, tick, speed, tempo| {
+        player.row(tick, speed, tempo, &mut |ch| {
             let o = m.data_start + (pat * ROWS_PER_PATTERN * m.channels + row * m.channels + ch) * 4;
             if o + 4 > bytes.len() {
                 return PlayCell::default();
@@ -3555,6 +3638,7 @@ mod tests {
         b[sh..sh + 4].copy_from_slice(b"Wave");
         b[sh + 22..sh + 24].copy_from_slice(&2u16.to_be_bytes());
         b[sh + 25] = 64;
+        b[sh + 28..sh + 30].copy_from_slice(&2u16.to_be_bytes()); // a 4-byte loop, so the note sustains
         b[950] = 1;
         b[952] = 0;
         b[1080..1084].copy_from_slice(b"M.K.");
@@ -3612,11 +3696,44 @@ mod tests {
                     PlayCell { key, instrument: (ch + 1) as u8, effect, param, ..Default::default() }
                 })
                 .collect();
-            player.row(i as i64 * 240, speed, &mut |ch| cells[ch]);
+            player.row(i as i64 * 240, speed, 125, &mut |ch| cells[ch]);
         }
         let mut project = MemoryProject::new();
         player.into_lanes(|inst| inst.saturating_sub(1), &mut project);
         project
+    }
+
+    /// A player with one sample of `frames` at `rate`, playing one note at key 60 for 20 rows.
+    fn play_sample(tracker: Tracker, frames: usize, rate: f64, loops: bool) -> MemoryProject {
+        let mut player = Player::new(tracker, 1);
+        player.set_samples(vec![frames], vec![rate], vec![loops]);
+        for i in 0..20 {
+            let cell = if i == 0 { PlayCell { key: 60, instrument: 1, ..Default::default() } } else { PlayCell::default() };
+            player.row(i as i64 * 240, 6, 125, &mut |_| cell);
+        }
+        let mut project = MemoryProject::new();
+        player.into_lanes(|inst| inst.saturating_sub(1), &mut project);
+        project
+    }
+
+    #[test]
+    fn sample_end_stops_the_note_in_every_format() {
+        // 1000 frames at 8363 Hz is 0.1196 s; at 125 BPM one player tick is 0.02 s, so the note ends at tick 6.
+        for tracker in [Tracker::Mod, Tracker::Xm, Tracker::S3m, Tracker::It] {
+            let p = play_sample(tracker, 1000, 8363.0, false);
+            let volume = p.automations.iter().find(|a| a.name == "Volume").expect("volume lane");
+            assert!(volume.points.iter().any(|&(t, v)| t < 240 && v > 0.5), "{tracker:?}: it sounds first");
+            assert_eq!(volume.points.iter().find(|q| q.0 == 240).map(|q| q.1), Some(0.0), "{tracker:?}: it stops at the sample end");
+            // A looping sample never reaches its end.
+            let looping = play_sample(tracker, 1000, 8363.0, true);
+            let stopped = looping
+                .automations
+                .iter()
+                .find(|a| a.name == "Volume")
+                .map(|a| a.points.iter().any(|q| q.1 < 0.5))
+                .unwrap_or(false);
+            assert!(!stopped, "{tracker:?}: a loop keeps sounding");
+        }
     }
 
     fn lane_row(p: &MemoryProject, name: &str, row: i64) -> Vec<f32> {
@@ -3625,6 +3742,19 @@ mod tests {
             .find(|a| a.name == name)
             .map(|a| a.points.iter().filter(|q| q.0 >= row * 240 && q.0 < (row + 1) * 240).map(|q| q.1).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn quirk_note_cut_resets_the_channel() {
+        // S3M / IT reset the channel's effect state at a cut; MOD keeps the vibrato depth.
+        let mod_rows: &[&[(i16, u8, u8)]] = &[&[(60, 0x04, 0x84)], &[(-1, 0x0E, 0xC0)], &[(-1, 0x04, 0x80)]];
+        let s3m_rows: &[&[(i16, u8, u8)]] = &[&[(60, 0x08, 0x84)], &[(-1, 0x13, 0xC0)], &[(-1, 0x08, 0x80)]];
+        let spread = |p: &MemoryProject| {
+            let v = lane_row(p, "Pitch", 2);
+            v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)
+        };
+        assert!(spread(&play(Tracker::Mod, mod_rows, 6)) > 0.01, "MOD keeps the vibrato depth");
+        assert!(spread(&play(Tracker::S3m, s3m_rows, 6)) < 0.01, "S3M resets it at the cut");
     }
 
     #[test]
