@@ -395,6 +395,7 @@ pub struct PianoRoll {
     pub auto_key: i32,
     pub fold_to_scale: bool,
     pub scale_snap: bool,
+    pub key_style: pianokeys::Style,
 
     pub show_ghosts: bool,
     pub ghost_hidden: Vec<i32>,
@@ -524,6 +525,7 @@ impl PianoRoll {
             auto_key: scaledetect::NONE,
             fold_to_scale: false,
             scale_snap: false,
+            key_style: pianokeys::default_style(),
             show_ghosts: false,
             ghost_hidden: Vec::new(),
             edit_ghosts: false,
@@ -801,13 +803,19 @@ impl PianoRoll {
             .then_some((self.scale_root, self.scale_index))
     }
 
+    pub fn set_key_style(&mut self, style: pianokeys::Style) {
+        self.key_style = style;
+    }
+
+    /// The key clicked on the keyboard: on "piano keys" styles, right of a black key the
+    /// white keys above and below it meet in the middle of its row.
     pub fn keyboard_key_at(&self, x: i32, y: i32) -> i32 {
         let key = self.y_to_key(y);
-        if !pianokeys::white_keys_meet(pianokeys::default_style()) || self.folded() {
+        if !pianokeys::white_keys_meet(self.key_style) || self.folded() {
             return key;
         }
         let next = pianokeys::key_at(
-            pianokeys::default_style(),
+            self.key_style,
             key,
             y - self.key_to_y(key),
             self.row_height,
@@ -2547,28 +2555,17 @@ impl PianoRoll {
             return 0;
         }
         let first = self.clipboard.iter().map(|n| n.start).min().unwrap_or(0);
-        let grid = self.grid_ticks(song);
-        let view_from = self.scroll_ticks.max(0.0) as i64;
-        let view_to = self.x_to_tick(self.grid_area().x + self.grid_area().w) as i64;
-        let bar = song.bar_ticks();
-        let bar_at = |tick: i64| {
-            let n = tick.max(0) / bar;
-            (n * bar, bar)
+        let bars = crate::pasteplace::UniformBars { length: song.bar_ticks().max(1) };
+        let place = crate::pasteplace::Where {
+            first,
+            view_from: self.scroll_ticks.max(0.0) as i64,
+            view_to: self.x_to_tick(self.grid_area().x + self.grid_area().w) as i64,
+            selection: self.time_from,
+            ruler_mark: self.ruler_mark,
+            position: -1,
+            grid: self.grid_ticks(song),
         };
-        let in_view = |t: i64| t > 0 && t >= view_from && t < view_to;
-        let mut target = if in_view(self.time_from) {
-            self.time_from
-        } else if in_view(self.ruler_mark) {
-            self.ruler_mark
-        } else {
-            let (start, length) = bar_at(view_from);
-            let nearest = if view_from - start > length / 2 { start + length } else { start };
-            nearest + (first - bar_at(first.max(0)).0)
-        };
-        if target == first {
-            target += grid;
-        }
-        target - first
+        crate::pasteplace::start(crate::pasteplace::Rule::FlView, &place, |t| bars.at(t)) - first
     }
 
     pub fn paste(&mut self, song: &mut Song) {
@@ -3652,8 +3649,8 @@ mod tests {
 
         let mut rec = Recorder::default();
         r.render(&s, &mut rec);
-        assert!(rec.rows.contains(&(68, RowShade::InScale)));
-        assert!(rec.rows.contains(&(67, RowShade::OutOfScale)));
+        assert!(rec.rows.contains(&(60, RowShade::InScale))); // C in A minor
+        assert!(rec.rows.contains(&(61, RowShade::OutOfScale))); // C# out
 
         // Switching channel to 1 -> D major (2)
         r.channel = 1;
@@ -3683,5 +3680,39 @@ mod tests {
         assert!(r.has_scale());
         assert_eq!(r.scale_tonic(), 2);
         assert!(r.chord_helper_scale().is_some());
+    }
+
+    #[test]
+    fn keyboard_key_style_option_controls_hit_testing() {
+        // C++ PianoRollComponent::keyboardKeyAt uses keyStyle (round 190oo default: FL).
+        let mut r = PianoRoll::new();
+        r.row_height = 14;
+        r.scroll_y = 0;
+        // Row key C#5 = 61. On Piano/FL white keys meet behind the black key.
+        let y_top = r.key_to_y(61);
+        let y_bottom = y_top + r.row_height - 1;
+        assert_eq!(r.key_style, pianokeys::default_style());
+        // Right of a black key, above middle -> white key above (D5 = 62).
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH, y_top), 62);
+        // Right of a black key, below middle -> white key below (C5 = 60).
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH + 10, y_bottom), 60);
+        // On the black key itself -> black key.
+        assert_eq!(r.keyboard_key_at(0, y_top), 61);
+
+        r.set_key_style(pianokeys::Style::Flat);
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH, y_top), 61);
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH + 10, y_bottom), 61);
+
+        // Piano style behaves like FL for hit-testing (both meet behind black keys).
+        r.set_key_style(pianokeys::Style::Piano);
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH, y_top), 62);
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH + 10, y_bottom), 60);
+
+        // Folded rows: no behind-the-black-key remap (C++: folded() -> row key).
+        r.set_key_style(pianokeys::Style::Fl);
+        r.set_fold_to_scale(true);
+        r.set_scale(0, 1); // C major, C# not shown
+        let y_c = r.key_to_y(60);
+        assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH, y_c), 60);
     }
 }

@@ -5,24 +5,31 @@
 //! This is an additive layer: `read` gathers the extras from an archive, `to_archive` writes them back
 //! into a project XML (and the ZIP), so nothing is silently dropped on the way through.
 
+use crate::dawproject_helpers::{lin_value, number_of};
 use lynx_formats::xml::{Document, Element, escape};
 use lynx_formats::zip::{self, NewEntry};
 use std::collections::BTreeMap;
 
 fn num(e: &Element, attr: &str, fallback: f64) -> f64 {
-    if e.has_attr(attr) { e.attr(attr).parse().unwrap_or(fallback) } else { fallback }
+    if e.has_attr(attr) { number_of(&e.attr(attr), fallback) } else { fallback }
 }
 
 /// `#RRGGBB` as `0xFFRRGGBB`; anything else is 0.
 pub fn colour_of(text: &str) -> u32 {
-    let t = text.trim();
-    if t.len() != 7 || !t.starts_with('#') {
+    if text.len() != 7 || !text.starts_with('#') {
         return 0;
     }
-    match u32::from_str_radix(&t[1..], 16) {
-        Ok(v) => 0xFF00_0000 | v,
-        Err(_) => 0,
+    let mut v = 0u32;
+    for c in text[1..].chars() {
+        let d = match c {
+            '0'..='9' => c as u32 - '0' as u32,
+            'a'..='f' => c as u32 - 'a' as u32 + 10,
+            'A'..='F' => c as u32 - 'A' as u32 + 10,
+            _ => return 0,
+        };
+        v = v * 16 + d;
     }
+    0xFF00_0000 | v
 }
 
 fn colour_attr(argb: u32) -> String {
@@ -693,11 +700,11 @@ pub fn map_builtin_device(d: &Element<'_>) -> Option<MappedDevice> {
             params.insert("output_gain_db".into(), output);
             normalized.insert(crest::STYLE, crest::style_value(0)); // Clean
             normalized.insert(crest::VOICING, 0.0);
-            normalized.insert(crest::THRESHOLD, lin_value(threshold, -60.0, 0.0) as f32);
+            normalized.insert(crest::THRESHOLD, lin_value(threshold, -60.0, 0.0));
             normalized.insert(crest::RATIO, if r >= 1.0e6 { 1.0 } else { crest::ratio_value(r.clamp(1.0, 100.0)) });
             normalized.insert(crest::ATTACK, crest::attack_value(attack));
             normalized.insert(crest::RELEASE, crest::release_value(release));
-            normalized.insert(crest::OUTPUT, lin_value(output, -36.0, 36.0) as f32);
+            normalized.insert(crest::OUTPUT, lin_value(output, -36.0, 36.0));
             // C++ sets autoGain only when an AutoMakeup child is present.
             if let Some(am) = d.child("AutoMakeup") {
                 let auto = am.attr("value") == "true" || am.attr("value") == "1";
@@ -722,8 +729,8 @@ pub fn map_builtin_device(d: &Element<'_>) -> Option<MappedDevice> {
             if d.child("Attack").is_some() {
                 params.insert("attack_ms".into(), ms(d, "Attack", 0.0));
             }
-            normalized.insert(p::GAIN, lin_value(input + output, 0.0, 30.0) as f32);
-            normalized.insert(p::CEILING, lin_value(threshold + output, -30.0, 0.0) as f32);
+            normalized.insert(p::GAIN, lin_value(input + output, 0.0, 30.0));
+            normalized.insert(p::CEILING, lin_value(threshold + output, -30.0, 0.0));
             normalized.insert(p::RELEASE, apex::release_value(release));
             normalized.insert(p::STYLE, 0.0);
             "apex_limiter"
@@ -741,9 +748,9 @@ pub fn map_builtin_device(d: &Element<'_>) -> Option<MappedDevice> {
             params.insert("attack_ms".into(), attack);
             params.insert("release_ms".into(), release);
             normalized.insert(sentry::STYLE, sentry::style_value(0)); // Classic
-            normalized.insert(sentry::THRESHOLD, lin_value(threshold, -60.0, 0.0) as f32);
+            normalized.insert(sentry::THRESHOLD, lin_value(threshold, -60.0, 0.0));
             normalized.insert(sentry::RATIO, if r >= 1.0e6 { 1.0 } else { crate::effect_laws::crest::ratio_value(r.clamp(1.0, 100.0)) });
-            normalized.insert(sentry::RANGE, if range >= 99.95 { 1.0 } else { lin_value(range, 0.0, 100.0) as f32 });
+            normalized.insert(sentry::RANGE, if range >= 99.95 { 1.0 } else { lin_value(range, 0.0, 100.0) });
             normalized.insert(sentry::ATTACK, sentry::attack_value(attack));
             normalized.insert(sentry::RELEASE, sentry::release_value(release));
             "sentry_gate"
@@ -800,17 +807,12 @@ pub fn map_builtin_device(d: &Element<'_>) -> Option<MappedDevice> {
                 normalized.insert(facet::POWER_PARAM0 + k, 1.0); // the bands not used: off
             }
             params.insert("input_gain_db".into(), db(d, "InputGain", 0.0));
-            normalized.insert(facet::OUTPUT_PARAM, lin_value(db(d, "OutputGain", 0.0), -24.0, 24.0) as f32);
+            normalized.insert(facet::OUTPUT_PARAM, lin_value(db(d, "OutputGain", 0.0), -24.0, 24.0));
             "facet_eq"
         }
         _ => return None,
     };
     Some(MappedDevice { kind, params, normalized })
-}
-
-/// A value in `lo..hi` as the 0..1 a LYNX parameter takes.
-fn lin_value(v: f64, lo: f64, hi: f64) -> f64 {
-    if hi > lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -836,6 +838,20 @@ mod tests {
             entries.push(NewEntry { name: name.to_string(), data: data.to_vec() });
         }
         zip::write(&entries).unwrap()
+    }
+
+    #[test]
+    fn colour_text_and_hex_parse_match_cpp() {
+        // colourOf: exactly "#rrggbb", no trim, no sign
+        assert_eq!(colour_of("#a2eabf"), 0xFFA2EABF);
+        assert_eq!(colour_of("#A2EABF"), 0xFFA2EABF);
+        assert_eq!(colour_of("#000000"), 0xFF00_0000);
+        for bad in ["", "#", "a2eabf", "#a2eab", "#a2eabfg", "#+2eabf", " #a2eabf", "#a2eabf ", "#é2eabf"] {
+            assert_eq!(colour_of(bad), 0, "text {bad:?}");
+        }
+        // colourText: lowercase, alpha dropped
+        assert_eq!(colour_attr(0xFFA2EABF), "#a2eabf");
+        assert_eq!(colour_attr(0x123456), "#123456");
     }
 
     #[test]

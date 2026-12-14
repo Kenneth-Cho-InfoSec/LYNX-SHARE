@@ -2630,6 +2630,187 @@ pub fn riff_machine(pattern: &mut Pattern, indices: &[i32], o: &RiffOptions, met
     result
 }
 
+
+// ------------------------------------------------------------------------------------------------- selection / colour
+
+fn in_time_order(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
+    let mut list = valid_sorted(pattern, indices);
+    list.sort_by(|&a, &b| {
+        let na = &pattern.notes.vec()[a as usize];
+        let nb = &pattern.notes.vec()[b as usize];
+        (na.start, na.key).cmp(&(nb.start, nb.key))
+    });
+    list
+}
+
+/// Indices of notes whose velocity is in [low, high] (inclusive, epsilon 1e-6), in sorted index order.
+pub fn select_by_velocity(pattern: &Pattern, indices: &[i32], low: f32, high: f32) -> Vec<i32> {
+    valid_sorted(pattern, indices)
+        .into_iter()
+        .filter(|&i| {
+            let v = pattern.notes.vec()[i as usize].velocity;
+            v >= low - 1.0e-6 && v <= high + 1.0e-6
+        })
+        .collect()
+}
+
+/// The `fraction` loudest (or quietest) notes, returned in sorted index order.
+pub fn select_loudest(pattern: &Pattern, indices: &[i32], fraction: f32, loudest: bool) -> Vec<i32> {
+    let mut list = valid_sorted(pattern, indices);
+    if list.is_empty() {
+        return list;
+    }
+    list.sort_by(|&a, &b| {
+        let va = pattern.notes.vec()[a as usize].velocity;
+        let vb = pattern.notes.vec()[b as usize].velocity;
+        let ord = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
+        if loudest { ord.reverse() } else { ord }
+    });
+    let keep = ((list.len() as f64) * (fraction.clamp(0.0, 1.0) as f64)).round() as usize;
+    let keep = keep.max(1).min(list.len());
+    list.truncate(keep);
+    list.sort_unstable();
+    list
+}
+
+/// Indices in `all` that are not in `selected` (both treated as sets).
+pub fn invert_selection(all: &[i32], selected: &[i32]) -> Vec<i32> {
+    let mut a = all.to_vec();
+    let mut b = selected.to_vec();
+    a.sort_unstable();
+    a.dedup();
+    b.sort_unstable();
+    b.dedup();
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    for &x in &a {
+        while j < b.len() && b[j] < x {
+            j += 1;
+        }
+        if j >= b.len() || b[j] != x {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// Indices of notes with the given colour.
+pub fn select_by_colour(pattern: &Pattern, indices: &[i32], colour: i32) -> Vec<i32> {
+    valid_sorted(pattern, indices)
+        .into_iter()
+        .filter(|&i| pattern.notes.vec()[i as usize].colour == colour)
+        .collect()
+}
+
+/// Every other note in time order (0-based: 0,2,4,...), returned in sorted index order.
+pub fn select_odd(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
+    let list = in_time_order(pattern, indices);
+    let mut out: Vec<i32> = list.iter().copied().step_by(2).collect();
+    out.sort_unstable();
+    out
+}
+
+/// Picks notes at random with probability `fraction` (deterministic for a given seed).
+pub fn select_random(pattern: &Pattern, indices: &[i32], fraction: f32, seed: u32) -> Vec<i32> {
+    let mut random = XorRandom::new(seed);
+    let f = fraction.clamp(0.0, 1.0);
+    valid_sorted(pattern, indices)
+        .into_iter()
+        .filter(|_| random.next() < f)
+        .collect()
+}
+
+/// Indices of muted notes.
+pub fn select_muted(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
+    valid_sorted(pattern, indices)
+        .into_iter()
+        .filter(|&i| pattern.notes.vec()[i as usize].muted)
+        .collect()
+}
+
+/// Notes that start before the furthest end seen so far on the same key (per key, time order).
+pub fn select_overlapping(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
+    let list = in_time_order(pattern, indices);
+    let mut reach: std::collections::BTreeMap<i32, i64> = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for i in list {
+        let n = &pattern.notes.vec()[i as usize];
+        let end = n.start + n.length;
+        if let Some(r) = reach.get_mut(&n.key) {
+            if n.start < *r {
+                out.push(i);
+                if end > *r {
+                    *r = end;
+                }
+            } else {
+                *r = end;
+            }
+        } else {
+            reach.insert(n.key, end);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Notes fully inside another note on the same key; for exact duplicates, only the later one in time order counts.
+pub fn select_stacked(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
+    let list = in_time_order(pattern, indices);
+    let mut out = Vec::new();
+    for a in 0..list.len() {
+        let n = &pattern.notes.vec()[list[a] as usize];
+        let mut stacked = false;
+        for b in 0..list.len() {
+            if a == b {
+                continue;
+            }
+            let o = &pattern.notes.vec()[list[b] as usize];
+            if o.key != n.key || o.start > n.start || (o.start + o.length) < (n.start + n.length) {
+                continue;
+            }
+            let same = o.start == n.start && (o.start + o.length) == (n.start + n.length);
+            if !same || b < a {
+                stacked = true;
+                break;
+            }
+        }
+        if stacked {
+            out.push(list[a]);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// General MIDI percussion name for a drum key (35..=81), or None.
+pub fn general_midi_drum_name(key: i32) -> Option<&'static str> {
+    const NAMES: [&str; 47] = [
+        "Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap",
+        "Electric Snare", "Low Floor Tom", "Closed Hi-Hat", "High Floor Tom", "Pedal Hi-Hat",
+        "Low Tom", "Open Hi-Hat", "Low-Mid Tom", "Hi-Mid Tom", "Crash Cymbal 1", "High Tom",
+        "Ride Cymbal 1", "Chinese Cymbal", "Ride Bell", "Tambourine", "Splash Cymbal", "Cowbell",
+        "Crash Cymbal 2", "Vibraslap", "Ride Cymbal 2", "Hi Bongo", "Low Bongo", "Mute Hi Conga",
+        "Open Hi Conga", "Low Conga", "High Timbale", "Low Timbale", "High Agogo", "Low Agogo",
+        "Cabasa", "Maracas", "Short Whistle", "Long Whistle", "Short Guiro", "Long Guiro",
+        "Claves", "Hi Wood Block", "Low Wood Block", "Mute Cuica", "Open Cuica", "Mute Triangle",
+        "Open Triangle",
+    ];
+    if (35..=81).contains(&key) {
+        Some(NAMES[(key - 35) as usize])
+    } else {
+        None
+    }
+}
+
+/// Sets the colour (clamped 0..15) on the given notes.
+pub fn set_colour(pattern: &mut Pattern, indices: &[i32], colour: i32) {
+    let c = colour.clamp(0, 15);
+    let valid = valid_sorted(pattern, indices);
+    let notes = pattern.notes.edit();
+    for i in valid {
+        notes[i as usize].colour = c;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3235,5 +3416,71 @@ mod tests {
             to_numerals(&parse_progression("I-V-vi-IV/bVII", 0, false).unwrap(), 0),
             "I-V-vi-IV/bVII"
         );
+    }
+
+    #[test]
+    fn notetools_selection_and_colour() {
+        // Derived from C++ NoteTools.cpp selection/setColour/generalMidiDrumName behavior.
+        let mut p = Pattern::default();
+        // indices 0..4
+        p.notes.edit().push(Note { start: 0, length: 100, key: 60, velocity: 0.2, colour: 1, ..Default::default() });
+        p.notes.edit().push(Note { start: 240, length: 100, key: 60, velocity: 0.8, colour: 2, muted: true, ..Default::default() });
+        p.notes.edit().push(Note { start: 480, length: 100, key: 64, velocity: 0.5, colour: 1, ..Default::default() });
+        p.notes.edit().push(Note { start: 480, length: 100, key: 64, velocity: 0.5, colour: 1, ..Default::default() }); // exact duplicate of 2 by time/key/length
+        p.notes.edit().push(Note { start: 720, length: 100, key: 67, velocity: 1.0, colour: 3, ..Default::default() });
+        let all = [0, 1, 2, 3, 4];
+
+        assert_eq!(select_by_velocity(&p, &all, 0.5, 0.8), vec![1, 2, 3]);
+        assert_eq!(select_by_velocity(&p, &all, 0.5 - 1.0e-6, 0.5 + 1.0e-6), vec![2, 3]);
+
+        assert_eq!(select_loudest(&p, &all, 0.4, true), vec![1, 4]); // keep=2, loudest by vel
+        assert_eq!(select_loudest(&p, &all, 0.4, false), vec![0, 2]); // quietest two, stable tie keeps earlier
+        assert_eq!(select_loudest(&p, &all, 0.0, true), vec![4]); // min keep 1
+        let empty: Vec<i32> = vec![];
+        assert_eq!(select_loudest(&p, &empty, 1.0, true), empty);
+
+        assert_eq!(invert_selection(&[0, 1, 2, 3, 4, 4], &[2, 0]), vec![1, 3, 4]);
+        assert_eq!(select_by_colour(&p, &all, 1), vec![0, 2, 3]);
+        assert_eq!(select_muted(&p, &all), vec![1]);
+
+        // select_odd: time order (start,key) -> indices 0,1,2,3,4 in that time order; odd positions 0,2,4
+        assert_eq!(select_odd(&p, &all), vec![0, 2, 4]);
+
+        // select_random: deterministic XorRandom, seed 42, fraction 0.5 over 5 valid-sorted indices -> [0]
+        assert_eq!(select_random(&p, &all, 0.5, 42), vec![0]);
+        assert_eq!(select_random(&p, &all, 0.5, 42), select_random(&p, &all, 0.5, 42));
+
+        // overlapping: per key in time order. key 60: 0 then 1 (starts after 0 ends) no. key 64: 2 then 3 starts at same time as reach (480 < 580 is true?) 480 < 580 -> overlap
+        let mut ov = Pattern::default();
+        ov.notes.edit().push(Note { start: 0, length: 100, key: 60, ..Default::default() });
+        ov.notes.edit().push(Note { start: 50, length: 100, key: 60, ..Default::default() }); // overlaps 0
+        ov.notes.edit().push(Note { start: 200, length: 100, key: 60, ..Default::default() }); // no
+        ov.notes.edit().push(Note { start: 0, length: 100, key: 61, ..Default::default() });
+        assert_eq!(select_overlapping(&ov, &[0, 1, 2, 3]), vec![1]);
+
+        // stacked: note fully inside another on same key; exact duplicates only later in time order counts
+        let mut st = Pattern::default();
+        st.notes.edit().push(Note { start: 0, length: 480, key: 60, ..Default::default() }); // outer
+        st.notes.edit().push(Note { start: 0, length: 240, key: 60, ..Default::default() }); // inside 0
+        st.notes.edit().push(Note { start: 0, length: 480, key: 60, ..Default::default() }); // exact dup of 0, later -> stacked
+        st.notes.edit().push(Note { start: 0, length: 240, key: 61, ..Default::default() }); // different key
+        let mut stacked = select_stacked(&st, &[0, 1, 2, 3]);
+        stacked.sort_unstable();
+        assert_eq!(stacked, vec![1, 2]);
+
+        // drum names
+        assert_eq!(general_midi_drum_name(35), Some("Acoustic Bass Drum"));
+        assert_eq!(general_midi_drum_name(81), Some("Open Triangle"));
+        assert_eq!(general_midi_drum_name(34), None);
+        assert_eq!(general_midi_drum_name(82), None);
+
+        // set_colour clamps
+        let mut cp = Pattern::default();
+        cp.notes.edit().push(Note { colour: 0, ..Default::default() });
+        cp.notes.edit().push(Note { colour: 0, ..Default::default() });
+        set_colour(&mut cp, &[0, 1], 99);
+        assert_eq!(cp.notes.vec()[0].colour, 15);
+        set_colour(&mut cp, &[1], -1);
+        assert_eq!(cp.notes.vec()[1].colour, 0);
     }
 }

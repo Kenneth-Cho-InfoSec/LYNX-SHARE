@@ -32,6 +32,8 @@ Port of FL instrument / effect parameter and model sources from `src/core` that 
 | `MaximusFx.cpp` (container) | `fl_exact::maximusfx` | `Blob` pack/unpack |
 | `Fpc.cpp` (support) | `fpc.rs` | FPC kit read/write, empty kit, UTF-16 text helpers |
 | `FlSamplers.cpp` | `flsamplers.rs` | FPC pads, DirectWave program, Fruity Slicer / Slicex, FL Keys zones and WAV helpers |
+| `FormulaController.cpp` (pure part) | `formula.rs` | FL formula language compiler/evaluator, `seededRand`/`tension`/`fold`/`warp`, state parse/write; wired into `effect_from_fl` |
+| `XyController.cpp` (pure part) | `xy.rs` | X-Y / X-Y-Z param laws, `Mover`, FL curves, `fromFl` state import; wired into `effect_from_fl` + X-Y-Z param map |
 
 `FlCurve` was already in `lynx-core`.
 
@@ -42,12 +44,15 @@ Port of FL instrument / effect parameter and model sources from `src/core` that 
 - `FlKeys`' `buildWavetable`, `toFileSamples`, `makeFlKeysInstrument` and `renderReference`.
 - Full per-effect default parameter tables (`EffectInfo` in `Effects.cpp`): `make_effect_slot` gives
   the slot's kind with zeroed parameters.
-- `FlEffects.cpp`'s Newtone / Newtime / Edison / Control Surface / X-Y / visualizer conversions and
-  the Formula Controller state parser.
+- `FlEffects.cpp`'s Newtone / Newtime / Edison / Control Surface / visualizer conversions.
+  (The X-Y audio `Effect` wrapper stays DSP-side; its input-curve target law is `xy::targets_with_input_curves`.)
+  (The Formula Controller audio effect wrapper — clock/mouse globals — is host-side; only its
+  output clamp law is ported, as `formula::effect_output`.)
 
 ## Tests
 
-`cargo test -p lynx-core-d` runs 109 unit tests. They are derived from the matching
+`cargo test -p lynx-core-d` runs 118 unit tests. They are derived from the matching
 `tests/*Tests.inc` where one exists (`Natives142Tests.inc` FL Keys import, `FlCtl190dfTests.inc`
-control menus, `Keys96Tests.inc` wrapper flags) and otherwise from the C++ edge cases and state
-round-trips.
+control menus, `Keys96Tests.inc` wrapper flags, `Feat133Tests.inc` formula language/state,
+`Layer164Tests.inc`/`Dash165Tests.inc`/`PatcherXyz190ptTests.inc` X-Y controllers) and
+otherwise from the C++ edge cases and state round-trips.

@@ -27,7 +27,24 @@ pub struct Notice {
     pub id: String,
 }
 
+/// The card's colour band (the host maps it to a theme colour).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stripe {
+    Accent,
+    LedOn,
+    Warning,
+}
+
 impl Notice {
+    /// The colour band: done is FL's LED, a problem the warning colour, anything else the accent.
+    pub fn stripe(&self) -> Stripe {
+        match self.kind {
+            Kind::Done => Stripe::LedOn,
+            Kind::Problem => Stripe::Warning,
+            Kind::Info => Stripe::Accent,
+        }
+    }
+
     /// How long the card stays (`restart`).
     pub fn hold(&self) -> i32 {
         if self.hold_ms > 0 {
@@ -82,6 +99,62 @@ pub const CARD_WIDTH: i32 = 380;
 /// The cards sit over the hint bar's height from the bottom edge.
 pub const BOTTOM_INSET: i32 = 52;
 pub const CARD_GAP: i32 = 8;
+/// The close button's size (its top-right corner).
+pub const CLOSE_SIZE: (i32, i32) = (24, 22);
+pub const ACTION_HEIGHT: i32 = 24;
+
+/// The card's ideal height from the measured text heights (the fonts are the host's): 14 above the first line,
+/// 3 between the lines, 8 above an action button, 12 below everything, and at least 44.
+pub fn card_ideal_height(text_height: i32, detail_height: Option<i32>, has_action: bool) -> i32 {
+    let mut h = 14 + text_height;
+    if let Some(detail) = detail_height {
+        h += 3 + detail;
+    }
+    if has_action {
+        h += 8 + ACTION_HEIGHT;
+    }
+    (h + 12).max(44)
+}
+
+/// Where the card's text goes (`textArea`): 20 in from the sides, 12 from the top and bottom, another 20 off the
+/// right for the close button.
+pub fn card_text_area(width: i32, height: i32) -> Rect {
+    Rect { x: 20, y: 12, w: width - 40 - 20, h: height - 24 }
+}
+
+/// The close button's top-right corner (`resized`).
+pub fn card_close_bounds(width: i32) -> Rect {
+    Rect { x: width - 30, y: 6, w: CLOSE_SIZE.0, h: CLOSE_SIZE.1 }
+}
+
+/// The action button at the lower left of the text area, `text_width` + 24 wide (never past the card's right inset).
+pub fn card_action_bounds(width: i32, height: i32, text_width: i32) -> Rect {
+    Rect {
+        x: 20,
+        y: height - 12 - ACTION_HEIGHT,
+        w: (text_width + 24).min(width - 40),
+        h: ACTION_HEIGHT,
+    }
+}
+
+/// One card's widget geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardLayout {
+    pub text_area: Rect,
+    pub close: Rect,
+    /// The action button, when the notice has one (`action_text_width` is its caption's measured width).
+    pub action: Option<Rect>,
+}
+
+/// The card's geometry for a `width` x `height` card; `action_text_width` is the action caption's measured width,
+/// `None` when there is no action.
+pub fn card_layout(width: i32, height: i32, action_text_width: Option<i32>) -> CardLayout {
+    CardLayout {
+        text_area: card_text_area(width, height),
+        close: card_close_bounds(width),
+        action: action_text_width.map(|text_width| card_action_bounds(width, height, text_width)),
+    }
+}
 
 /// The notice queue.
 #[derive(Debug, Default)]
@@ -219,5 +292,34 @@ mod tests {
         assert_eq!(notice("", Kind::Done).hint_hold(), 4_000);
         assert!(notice("", Kind::Problem).hint_warning());
         assert!(!notice("", Kind::Done).hint_warning());
+    }
+
+    /// Derived from `NoticeCard::idealHeight` and `NoticeCard::resized` in `src/ui/Notices.cpp`.
+    #[test]
+    fn the_card_geometry_follows_its_lines() {
+        // the text area: 20 in, 12 up and down, 20 more off the right for the close button
+        assert_eq!(card_text_area(380, 100), Rect { x: 20, y: 12, w: 320, h: 76 });
+        assert_eq!(card_close_bounds(380), Rect { x: 350, y: 6, w: 24, h: 22 });
+        // the action button: at the text's left edge, 12 above the bottom, its caption + 24, never past the inset
+        assert_eq!(card_action_bounds(380, 100, 50), Rect { x: 20, y: 64, w: 74, h: 24 });
+        assert_eq!(card_action_bounds(380, 100, 1000), Rect { x: 20, y: 64, w: 340, h: 24 });
+        // no action: no button
+        assert_eq!(card_layout(380, 100, None).action, None);
+        assert_eq!(card_layout(380, 100, Some(50)).action, Some(Rect { x: 20, y: 64, w: 74, h: 24 }));
+
+        // one line: 14 + 20 + 12; a short one keeps the 44 floor
+        assert_eq!(card_ideal_height(20, None, false), 46);
+        assert_eq!(card_ideal_height(5, None, false), 44);
+        // a detail line and the action button each add their gap and height
+        assert_eq!(card_ideal_height(20, Some(10), false), 14 + 20 + 3 + 10 + 12);
+        assert_eq!(card_ideal_height(20, Some(10), true), 14 + 20 + 3 + 10 + 8 + 24 + 12);
+    }
+
+    /// Derived from `NoticeCard::stripe` in `src/ui/Notices.cpp`.
+    #[test]
+    fn the_stripe_shows_the_kind() {
+        assert_eq!(notice("", Kind::Info).stripe(), Stripe::Accent);
+        assert_eq!(notice("", Kind::Done).stripe(), Stripe::LedOn);
+        assert_eq!(notice("", Kind::Problem).stripe(), Stripe::Warning);
     }
 }

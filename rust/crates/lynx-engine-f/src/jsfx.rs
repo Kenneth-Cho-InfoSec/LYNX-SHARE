@@ -454,6 +454,163 @@ pub fn scan_files(entries: &[(String, bool, bool, Vec<u8>, u64)]) -> Vec<String>
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The format: describing a scanned script (JsfxFormat.cpp readHeader / findAllTypesForFile)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `JsfxPluginFormat::formatName`.
+pub const FORMAT_NAME: &str = "JSFX";
+
+fn path_file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+/// `File::getFileNameWithoutExtension`: the file name up to its last `.` that is not its first character.
+fn path_file_stem(path: &str) -> String {
+    let name = path_file_name(path);
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// `File::getParentDirectory().getFileName()`.
+fn path_parent_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(sep) => path_file_name(&trimmed[..sep]).to_string(),
+        None => String::new(),
+    }
+}
+
+/// A script's header as ysfx reports it (`readHeader`): the SDK boundary is the reported name / author /
+/// tags / pin counts; LYNX trims the name and author, and a nameless script takes its file name's stem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Header {
+    pub ok: bool,
+    pub name: String,
+    pub author: String,
+    pub tags: Vec<String>,
+    pub inputs: i32,
+    pub outputs: i32,
+}
+
+impl Header {
+    /// A script ysfx could not load (`readHeader` returns the default header).
+    pub fn failed() -> Self {
+        Self::default()
+    }
+
+    /// `readHeader` on a loaded script: name/author trimmed, an empty name replaced by the file stem.
+    pub fn from_reported(file: &str, name: &str, author: &str, tags: Vec<String>, inputs: i32, outputs: i32) -> Self {
+        let name = name.trim();
+        Self {
+            ok: true,
+            name: if name.is_empty() { path_file_stem(file) } else { name.to_string() },
+            author: author.trim().to_string(),
+            tags,
+            inputs,
+            outputs,
+        }
+    }
+}
+
+/// `locateScript`: the root a script lies in and its id there; outside every root the id is its file name.
+pub fn locate_script(file: &str, roots: &[String], case_insensitive: bool) -> Located {
+    let mut located = locate(file, roots, case_insensitive);
+    if located.root < 0 {
+        located.relative = path_file_name(file).to_string();
+    }
+    located
+}
+
+/// `getNameOfPluginFromIdentifier`: the header's name, or the file stem when the header could not be read.
+pub fn name_of_plugin_from_identifier(path: &str, header: &Header) -> String {
+    if header.ok {
+        header.name.clone()
+    } else {
+        path_file_stem(path)
+    }
+}
+
+/// LYNX's plugin description for a scanned JSFX (`findAllTypesForFile`'s `make`), with the two times
+/// JUCE stamps supplied by the caller (the file's modification time, and now).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DescribedJsfx {
+    pub name: String,
+    pub descriptive_name: String,
+    pub plugin_format_name: String,
+    pub category: String,
+    pub manufacturer_name: String,
+    pub file_or_identifier: String,
+    pub last_file_mod_time_ms: i64,
+    pub last_info_update_time_ms: i64,
+    pub unique_id: i32,
+    pub deprecated_uid: i32,
+    pub is_instrument: bool,
+    pub num_input_channels: i32,
+    pub num_output_channels: i32,
+}
+
+/// `pluginNeedsRescanning`: the file's modification time differs from the description's.
+pub fn plugin_needs_rescanning(file_stamp_ms: i64, described_stamp_ms: i64) -> bool {
+    file_stamp_ms != described_stamp_ms
+}
+
+/// `findAllTypesForFile`: no descriptions for a path `fileMightContainThisPluginType` rejects (not
+/// absolute, not an existing file, neither `.jsfx` nor a small extensionless header) or whose header
+/// failed to read; else the effect listing (`listAsEffect`) and/or the generator listing
+/// (`listAsGenerator`), in that order. `exists` / `size` / `head` are the file facts the gate reads.
+pub fn find_all_types_for_file(
+    path: &str,
+    exists: bool,
+    size: u64,
+    head: &[u8],
+    header: &Header,
+    roots: &[String],
+    case_insensitive: bool,
+    file_stamp_ms: i64,
+    now_stamp_ms: i64,
+) -> Vec<DescribedJsfx> {
+    if !is_absolute_path(path) || !file_might_contain_jsfx(path, exists, size, head) || !header.ok {
+        return Vec::new();
+    }
+    let located = locate_script(path, roots, case_insensitive);
+    let category = if header.tags.is_empty() {
+        path_parent_name(path)
+    } else {
+        header.tags[0].clone()
+    };
+    let manufacturer = if header.author.is_empty() { "JSFX".to_string() } else { header.author.clone() };
+    let make = |instrument: bool| {
+        let unique_id = unique_id_of(&located.relative, instrument);
+        DescribedJsfx {
+            name: header.name.clone(),
+            descriptive_name: header.name.clone(),
+            plugin_format_name: FORMAT_NAME.to_string(),
+            category: category.clone(),
+            manufacturer_name: manufacturer.clone(),
+            file_or_identifier: path.to_string(),
+            last_file_mod_time_ms: file_stamp_ms,
+            last_info_update_time_ms: now_stamp_ms,
+            unique_id,
+            deprecated_uid: unique_id,
+            is_instrument: instrument,
+            num_input_channels: if instrument { 0 } else { 2 },
+            num_output_channels: 2,
+        }
+    };
+    let mut out = Vec::new();
+    if list_as_effect(header.inputs, header.outputs) {
+        out.push(make(false));
+    }
+    if list_as_generator(header.inputs, &header.tags, &located.relative) {
+        out.push(make(true));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Sliders (JsfxFormat.cpp Slider / SliderParameter)
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -1175,12 +1332,14 @@ pub fn run_bench<R: JsfxRuntime>(
         let mut buffer = vec![vec![0.0f32; block], vec![0.0f32; block]];
         let mut lcg = 1u32;
         for b in 0..20 {
-            test_input(&mut buffer[0], &mut buffer[1], &mut lcg, (b * block) as i64);
+            let (left, right) = buffer.split_at_mut(1);
+            test_input(&mut left[0], &mut right[0], &mut lcg, (b * block) as i64);
             instance.process(&mut buffer, &[], 2, 2);
         }
         let mut ns = 0.0f64;
         for b in 0..blocks {
-            test_input(&mut buffer[0], &mut buffer[1], &mut lcg, (b * block) as i64);
+            let (left, right) = buffer.split_at_mut(1);
+            test_input(&mut left[0], &mut right[0], &mut lcg, (b * block) as i64);
             let t0 = clock();
             instance.process(&mut buffer, &[], 2, 2);
             ns += (clock().saturating_sub(t0)) as f64;
@@ -1328,6 +1487,109 @@ mod tests {
         assert!(file_might_contain_jsfx("/r/plain", true, 30, b"desc:X\n"));
         assert!(!file_might_contain_jsfx("/r/README", true, 13, b"not a script\n"));
         assert!(!file_might_contain_jsfx("/r/plain", false, 30, b"desc:X\n"));
+    }
+
+    // JsfxFormat.cpp selfTest (findAllTypesForFile on the bundled pack and its hand-written scripts)
+    #[test]
+    fn find_all_types_builds_descriptions_from_headers() {
+        let pack_roots = vec!["/home/me/.config/LYNX/JSFX pack".to_string()];
+        let clipper = "/home/me/.config/LYNX/JSFX pack/chokehold/Clipper/soft_clipper.jsfx";
+        let tags = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        // soft_clipper.jsfx: desc/author/tags as written, 2 in / 2 out: an effect only, and its id is
+        // the relative path's (selfTest: "the soft clipper's id").
+        let header = Header::from_reported(
+            clipper,
+            " Soft Clipper ",
+            " chokehold ",
+            tags(&["processing", "gain", "amplitude", "clipper", "distortion", "saturation"]),
+            2,
+            2,
+        );
+        let found = find_all_types_for_file(clipper, true, 100, b"", &header, &pack_roots, false, 111, 222);
+        assert_eq!(found.len(), 1);
+        let fx = &found[0];
+        assert!(!fx.is_instrument);
+        assert_eq!(fx.name, "Soft Clipper");
+        assert_eq!(fx.descriptive_name, "Soft Clipper");
+        assert_eq!(fx.plugin_format_name, "JSFX");
+        assert_eq!(fx.category, "processing");
+        assert_eq!(fx.manufacturer_name, "chokehold");
+        assert_eq!(fx.file_or_identifier, clipper);
+        assert_eq!(fx.unique_id, unique_id_of("chokehold/Clipper/soft_clipper.jsfx", false));
+        assert_eq!(fx.deprecated_uid, fx.unique_id);
+        assert_eq!((fx.num_input_channels, fx.num_output_channels), (2, 2));
+        assert_eq!((fx.last_file_mod_time_ms, fx.last_info_update_time_ms), (111, 222));
+
+        // midi_chord_trigger.jsfx: in_pin/out_pin none (0/0), tags midi…: effect and generator both
+        // (selfTest: "listed as an effect and a generator"), effect first, one id per role.
+        let chord = "/home/me/.config/LYNX/JSFX pack/chokehold/MIDI/midi_chord_trigger.jsfx";
+        let header = Header::from_reported(chord, "MIDI Chord Trigger", "chokehold", tags(&["midi", "utility", "chords"]), 0, 0);
+        let found = find_all_types_for_file(chord, true, 100, b"", &header, &pack_roots, false, 0, 0);
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].is_instrument && found[1].is_instrument);
+        assert_eq!(found[0].unique_id, unique_id_of("chokehold/MIDI/midi_chord_trigger.jsfx", false));
+        assert_eq!(found[1].unique_id, unique_id_of("chokehold/MIDI/midi_chord_trigger.jsfx", true));
+        assert_eq!(found[0].category, "midi");
+        assert_eq!((found[0].num_input_channels, found[1].num_input_channels), (2, 0));
+
+        // test_signals.jsfx: no input pins, 2 out, a "synth" tag: a generator only (selfTest).
+        let signals = "/home/me/.config/LYNX/JSFX pack/chokehold/Generator/test_signals.jsfx";
+        let header = Header::from_reported(signals, "Test Signals", "chokehold", tags(&["utility", "synth", "noise", "tone"]), 0, 2);
+        let found = find_all_types_for_file(signals, true, 100, b"", &header, &pack_roots, false, 0, 0);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_instrument);
+        assert_eq!(found[0].category, "utility");
+
+        // The selfTest's hand-written scripts: no author line -> manufacturer "JSFX"; first tag is the
+        // category; the synth (in_pin none) is a generator only.
+        let gain = "/tmp/scripts/gain.jsfx";
+        let header = Header::from_reported(gain, "LYNX test - gain + one-pole lowpass", "", tags(&["utility", "test"]), 2, 2);
+        let found = find_all_types_for_file(gain, true, 10, b"", &header, &[], false, 0, 0);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].is_instrument);
+        assert_eq!(found[0].manufacturer_name, "JSFX");
+        assert_eq!(found[0].unique_id, unique_id_of("gain.jsfx", false));
+
+        let synth = "/tmp/scripts/synth.jsfx";
+        let header = Header::from_reported(synth, "LYNX test - MIDI sine synth", "", tags(&["instrument", "test"]), 0, 2);
+        let found = find_all_types_for_file(synth, true, 10, b"", &header, &[], false, 0, 0);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_instrument && found[0].manufacturer_name == "JSFX" && found[0].category == "instrument");
+
+        // No tags: the category is the parent folder's name; outside every root the id is the file name.
+        let volume = "/r/Utility/volume.jsfx";
+        let header = Header::from_reported(volume, "Volume", "me", vec![], 2, 2);
+        let found = find_all_types_for_file(volume, true, 10, b"", &header, &pack_roots, false, 0, 0);
+        assert_eq!(found[0].category, "Utility");
+        assert_eq!(found[0].unique_id, unique_id_of("volume.jsfx", false));
+
+        // Gates: an unreadable header, a relative or missing path, and a non-JSFX extensionless file
+        // describe nothing; an extensionless REAPER-style script (desc: head) still does (selfTest).
+        assert!(find_all_types_for_file(volume, true, 10, b"", &Header::failed(), &pack_roots, false, 0, 0).is_empty());
+        assert!(find_all_types_for_file("volume.jsfx", true, 10, b"", &header, &pack_roots, false, 0, 0).is_empty());
+        assert!(find_all_types_for_file(volume, false, 10, b"", &header, &pack_roots, false, 0, 0).is_empty());
+        assert!(find_all_types_for_file("/r/README", true, 13, b"not a script\n", &header, &pack_roots, false, 0, 0).is_empty());
+        let plain = "/tmp/volume";
+        let header = Header::from_reported(plain, "Plain volume", "", vec![], 1, 1);
+        let found = find_all_types_for_file(plain, true, 30, b"desc:Plain volume\n", &header, &pack_roots, false, 0, 0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].unique_id, unique_id_of("volume", false));
+
+        assert!(!plugin_needs_rescanning(100, 100));
+        assert!(plugin_needs_rescanning(101, 100));
+    }
+
+    #[test]
+    fn header_names_fall_back_to_the_file_stem() {
+        // readHeader: a blank reported name takes the file's stem; getNameOfPluginFromIdentifier does
+        // the same when the header could not be read at all.
+        let header = Header::from_reported("/p/My Verb.jsfx", "  ", "  me  ", vec![], 2, 2);
+        assert!(header.ok);
+        assert_eq!(header.name, "My Verb");
+        assert_eq!(header.author, "me");
+        assert_eq!(name_of_plugin_from_identifier("/p/My Verb.jsfx", &header), "My Verb");
+        assert_eq!(name_of_plugin_from_identifier("/p/My Verb.jsfx", &Header::failed()), "My Verb");
+        assert_eq!(name_of_plugin_from_identifier("/p/volume", &Header::failed()), "volume");
     }
 
     #[test]
@@ -1522,5 +1784,80 @@ mod tests {
         assert_eq!(buffer[1], vec![1.0, 2.0, 3.0]);
         assert!(out.0.is_empty());
         assert!(!out.1);
+    }
+
+    fn state_bits_equal(a: &SavedState, b: &SavedState) -> bool {
+        a.relative == b.relative
+            && a.source == b.source
+            && a.serialized == b.serialized
+            && a.sliders.len() == b.sliders.len()
+            && a.sliders.iter().zip(&b.sliders).all(|(x, y)| x.0 == y.0 && x.1.to_bits() == y.1.to_bits())
+    }
+
+    fn random_state(rng: &mut crate::test_support::Rng) -> SavedState {
+        let alphabet = ['a', 'Z', '0', '/', '\\', 'é', ' ', '\n', '\0'];
+        let mut relative = String::new();
+        for _ in 0..rng.below(40) {
+            relative.push(alphabet[rng.below(alphabet.len() as u32) as usize]);
+        }
+        SavedState {
+            relative,
+            source: rng.next_u64(),
+            sliders: (0..rng.below(10)).map(|_| (rng.next_u64() as u32, f64::from_bits(rng.next_u64()))).collect(),
+            serialized: (0..rng.below(30)).map(|_| rng.next_u64() as u8).collect(),
+        }
+    }
+
+    #[test]
+    fn saved_state_round_trips_and_rejects_every_short_read() {
+        use crate::test_support::Rng;
+        for seed in 0..64u64 {
+            let mut rng = Rng::new(seed ^ 0x5a);
+            let state = random_state(&mut rng);
+            let bytes = encode_state(&state);
+            assert_eq!(bytes, encode_state(&state), "seed {seed}: encoding is deterministic");
+            let mut back = SavedState::default();
+            assert!(decode_state(&bytes, &mut back), "seed {seed}");
+            assert!(state_bits_equal(&state, &back), "seed {seed}");
+
+            let keep = SavedState { relative: "keep".into(), source: 7, sliders: vec![(3, 9.0)], serialized: vec![1, 2] };
+            for cut in 0..bytes.len() {
+                let mut target = keep.clone();
+                assert!(!decode_state(&bytes[..cut], &mut target), "seed {seed} cut {cut}");
+                assert!(state_bits_equal(&target, &keep), "seed {seed} cut {cut}: target changed");
+            }
+
+            // Fields after the known ones are skipped: a newer writer can append data.
+            let mut extended = bytes.clone();
+            for _ in 0..rng.below(20) {
+                extended.push(rng.next_u64() as u8);
+            }
+            let mut back = SavedState::default();
+            assert!(decode_state(&extended, &mut back));
+            assert!(state_bits_equal(&state, &back));
+
+            let mut bad = bytes.clone();
+            bad[0] = b'X';
+            assert!(!decode_state(&bad, &mut SavedState::default()));
+            let mut old = bytes.clone();
+            old[4..8].copy_from_slice(&0u32.to_le_bytes());
+            assert!(!decode_state(&old, &mut SavedState::default()));
+        }
+    }
+
+    #[test]
+    fn random_state_bytes_never_panic_and_accepted_ones_decode_again() {
+        use crate::test_support::Rng;
+        for seed in 0..128u64 {
+            let mut rng = Rng::new(seed ^ 0x99);
+            let data: Vec<u8> = (0..rng.below(200)).map(|_| rng.next_u64() as u8).collect();
+            let mut state = SavedState::default();
+            if decode_state(&data, &mut state) {
+                let bytes = encode_state(&state);
+                let mut again = SavedState::default();
+                assert!(decode_state(&bytes, &mut again), "seed {seed}");
+                assert!(state_bits_equal(&state, &again), "seed {seed}");
+            }
+        }
     }
 }

@@ -1,11 +1,45 @@
 # Porting status
 
-## Audit note (2026-12-13)
+## Audit note (2026-12-14, 17:05Z)
 
-- Ran `rust/scripts/coverage.sh` (from `rust/`): `src/core 504/1017 files, 260234/489731 lines, 53%`; `src/engine 85/149, 50291/78937, 63%`; `src/ui 187/426, 136822/487233, 28%`; `src/platform 25/25, 6324/6324, 100%`; `src/plugin 8/8, 1393/1393, 100%`; `src/bridge 0/1, 0/145, 0%`; `src/flp 4/4, 3534/3534, 100%`; `TOTAL 813/1630, 458598/1067297, 42%`.
-- Sampled key crate tests (only crates already green / independently testable): `cargo test -p lynx-dsp` → green, `209 passed; 0 failed; 0 ignored` (+ 1 doc-test target, 0 tests).
-- Not currently green (compile errors, so not sampled as passing): `cargo test -p lynx-core` fails to compile (33 errors, e.g. duplicate parameter `t` in `crates/lynx-core/src/song/modelparams.rs` plus E0308/E0061/E0415); `cargo test -p lynx-formats` fails to compile (E0599: `MemoryProject::automations()` method not in scope in `crates/lynx-formats/src/dawproject.rs`); `cargo test -p lynx-xmp` fails to compile (1 error). `lynx-engine` and other core-dependent crates are blocked by lynx-core.
-- Workspace tests: **not run** (workspace is broken due to the compile errors above; per instruction, did not run workspace tests).
+- Ran `rust/scripts/coverage.sh` (from `rust/`):
+
+```
+area                  files        lines coverage
+src/core         679/1017   330415/489731      67%
+src/engine        88/149    51036/78937       64%
+src/ui           205/426    170148/487233      34%
+src/platform      25/25      6324/6324       100%
+src/plugin         8/8       1393/1393       100%
+src/bridge         1/1        145/145        100%
+src/flp            4/4       3534/3534       100%
+TOTAL           1010/1630   562995/1067297      52%
+```
+
+- Totals: 1010/1630 C++ files (62%), 562995/1067297 lines (52%); up from 955/1630 files and 50% lines in the previous note. Unported lines by area: `src/ui` 317085, `src/core` 159316, `src/engine` 27901. `src/bridge` is now 1/1.
+- Stub audit (grep of `todo!()`, `unimplemented!()`, `panic!("not implemented")`, `TODO`, `FIXME`, `stub` over `crates/**/*.rs|toml|md`): **0 real stubs**. 46 raw marker hits, all prose or test material:
+  - `lynx-engine-d` 16: the local variable `stub` in `live_session.rs` entity pruning (not a stub).
+  - `lynx-parity` 11: the audit's own detector and its test fixtures (`audit.rs` deliberately contains `todo!()` etc. as scan input).
+  - `lynx-core-g` 3, `lynx-ui-d` 2, `lynx-instruments` 2, `lynx-engine-j` 2, `lynx-engine-i` 2, `lynx-editors` 2, `lynx-engine-h` 1, `lynx-dsp-d` 1, `lynx-dsp-c` 1, `lynx-core-j` 1, `lynx-core-i` 1, `lynx-codecs-c` 1: `PORTING.md` prose or comments.
+  - A case-insensitive second pass added only false positives: BFS-stack variables named `todo` (`lynx-core-e`), `AdrStatus::Todo` / `Status::Todo` enum values, and parity-audit internals.
+- Compile blockers: workspace is red. Per-crate sweep (`cargo test --no-run -p <crate>`, all 70 workspace members, 17:00-17:05Z): **31 OK, 39 FAIL**. Only 4 crates have errors in their own code; the other 35 fail through dependencies:
+  - `lynx-fx`: `E0689` x2 (`crates/lynx-fx/src/mixsuite.rs:350`).
+  - `lynx-effect-registry`: `E0425` (`crates/lynx-effect-registry/src/lib.rs:3774`, missing `vocoder_param_text`).
+  - `lynx-platform`: `E0308` (`crates/lynx-platform/src/speech_dialog.rs:171`).
+  - `lynx-codecs-b`: `E0308` x2 (`crates/lynx-codecs-b/src/lib.rs:456`).
+- Caveat: another session is editing `rust/crates` and `Cargo.toml` concurrently (member count moved 69 → 70 during this audit, `lynx-downgrade` added). An earlier sweep 30 minutes before this one gave 49 OK / 20 FAIL with a different root set (`lynx-tools`, `lynx-engine-host`, `lynx-dsp-b`, `lynx-physmod`, `lynx-ui-d`, `lynx-ui-o`, `lynx-core-f`, `lynx-engine-h`, `lynx-dsp-d`, `lynx-plugin-d`, ...). Treat any blocker list as a snapshot and re-run before acting.
+- Next 10 highest-value unported targets (unported C++ by line count, excluding pure data tables such as `src/ui/i18n/*.h` and `LogoData.h`):
+  1. `src/ui/PlaylistComponent.cpp` (20036 lines)
+  2. `src/ui/PianoRollComponent.cpp` (9244)
+  3. `src/core/RackRenderer.cpp` (9236)
+  4. `src/ui/BrowserComponent.cpp` (8218)
+  5. `src/core/Harmor.cpp` (7134)
+  6. `src/core/SytrusEngine.cpp` (5723)
+  7. `src/ui/ChannelRackComponent.cpp` (5360)
+  8. `src/core/WavetableSynth.cpp` (4617)
+  9. `src/ui/ClipGridComponent.cpp` (4484)
+  10. `src/core/Ogun.cpp` (4469)
+  Runners-up: `src/ui/SlicexEditor.cpp` (4170), `src/core/EchoSuite.cpp` (4153), `src/ui/Toolbar.cpp` (4135), `src/ui/RackEditor.cpp` (4090), `src/core/LynxVerbs.cpp` (3930).
 
 ## lynx-formats
 

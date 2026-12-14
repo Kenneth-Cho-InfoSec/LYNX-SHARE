@@ -260,6 +260,84 @@ impl TapperState {
     }
 }
 
+/// The tapper window's size.
+pub const TAPPER_SIZE: (i32, i32) = (240, 362);
+
+/// An integer rectangle of a control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    /// Remove `h` from the top.
+    fn top(&mut self, h: i32) -> Rect {
+        let r = Rect { h: h.min(self.h), ..*self };
+        self.y += r.h;
+        self.h -= r.h;
+        r
+    }
+    /// Remove `w` from the left.
+    fn left(&mut self, w: i32) -> Rect {
+        let r = Rect { w: w.min(self.w), ..*self };
+        self.x += r.w;
+        self.w -= r.w;
+        r
+    }
+    fn reduced(&self, dx: i32, dy: i32) -> Rect {
+        Rect { x: self.x + dx, y: self.y + dy, w: (self.w - 2 * dx).max(0), h: (self.h - 2 * dy).max(0) }
+    }
+}
+
+/// The tap pad.
+pub fn pad_bounds() -> Rect {
+    Rect { x: 12, y: 12, w: TAPPER_SIZE.0 - 24, h: 140 }
+}
+
+/// The tempo and state lines.
+pub fn info_bounds() -> Rect {
+    let pad = pad_bounds();
+    Rect { x: 12, y: pad.y + pad.h + 8, w: TAPPER_SIZE.0 - 24, h: 44 }
+}
+
+/// The countdown gauge.
+pub fn gauge_bounds() -> Rect {
+    let info = info_bounds();
+    Rect { x: 12, y: info.y + info.h + 2, w: TAPPER_SIZE.0 - 24, h: 4 }
+}
+
+/// Where the tapper's controls sit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapperLayout {
+    pub nudge_slower: Rect,
+    pub nudge_faster: Rect,
+    pub apply_tempo: Rect,
+    pub sync: Rect,
+    pub mute: Rect,
+    pub now: Rect,
+}
+
+/// `TempoTapperPanel::resized`.
+pub fn tapper_layout() -> TapperLayout {
+    let mut r = Rect { x: 12, y: 12, w: TAPPER_SIZE.0 - 24, h: TAPPER_SIZE.1 - 24 };
+    r.top(pad_bounds().h + 8 + 44 + 10);
+    let mut nudges = r.top(30);
+    let nudge_slower = nudges.left(nudges.w / 2).reduced(2, 0);
+    let nudge_faster = nudges.reduced(2, 0);
+    r.top(6);
+    let mut toggles = r.top(24);
+    let apply_tempo = toggles.left(toggles.w * 3 / 5);
+    let sync = toggles;
+    r.top(6);
+    let mut muting = r.top(24);
+    let mute = muting.left(muting.w * 3 / 5);
+    let now = muting.reduced(2, 0);
+    TapperLayout { nudge_slower, nudge_faster, apply_tempo, sync, mute, now }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +354,22 @@ mod tests {
         assert_eq!(state_text(TapState::Stable, 4, 0.9), StateText::Stable(4));
         assert_eq!(state_text(TapState::Stable, 4, 0.0), StateText::ClickThePad);
         assert_eq!(StateText::Tapping(3).english(), "Tapping... (3 taps)");
+    }
+
+    // TempoTapperPanel::resized / padBounds / paint
+    #[test]
+    fn panel_layout() {
+        assert_eq!(pad_bounds(), Rect { x: 12, y: 12, w: 216, h: 140 });
+        assert_eq!(info_bounds(), Rect { x: 12, y: 160, w: 216, h: 44 });
+        assert_eq!(gauge_bounds(), Rect { x: 12, y: 206, w: 216, h: 4 });
+        let l = tapper_layout();
+        assert_eq!(l.nudge_slower, Rect { x: 14, y: 214, w: 104, h: 30 });
+        assert_eq!(l.nudge_faster, Rect { x: 122, y: 214, w: 104, h: 30 });
+        assert_eq!(l.apply_tempo, Rect { x: 12, y: 250, w: 129, h: 24 });
+        assert_eq!(l.sync, Rect { x: 141, y: 250, w: 87, h: 24 });
+        assert_eq!(l.mute, Rect { x: 12, y: 280, w: 129, h: 24 });
+        assert_eq!(l.now, Rect { x: 143, y: 280, w: 83, h: 24 });
+        assert_eq!(TAPPER_SIZE, (240, 362));
     }
 
     #[test]

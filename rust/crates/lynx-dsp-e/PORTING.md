@@ -9,8 +9,10 @@ Source: the voice DSP in `src/core` (LYNX SHARE).
 | `ChannelPoly.h` | `src/channel_poly.rs` | ported |
 | `FlVoiceProcessor.h` | `src/fl_voice_processor.rs` | ported |
 | `FlVoiceSettings.h` | `src/fl_voice_settings.rs` | ported |
+| `FlVoiceBlock.h` | `src/fl_voice_block.rs` | ported: `offsetIn` / `has` / `bytes` / `read` / `setBytes` / `write` over `ChannelDef`, with the four generators' usable-state checks and normalised-state builders (`ThreeOsc.cpp` / `Dx10.cpp` / `Granulizer.cpp` / `BeepMap.cpp` parse + `*NormalisedState` / `dx10StateWithSnapshot`) as crate-local helpers |
 | `FruityVocoder.h` / `FruityVocoder.cpp` | `src/fruity_vocoder.rs` | ported |
 | `HostNotePitch.h` | `src/host_note_pitch.rs` | ported |
+| `IppCos.h` | `src/ipp_cos.rs` | ported |
 | `MetronomeVoice.h` | `src/metronome_voice.rs` | ported |
 | `VoiceLimit.h` | `src/voice_limit.rs` | ported |
 | `VoiceTools.h` / `VoiceTools.cpp` | `src/voice_tools.rs` | ported |
@@ -18,11 +20,13 @@ Source: the voice DSP in `src/core` (LYNX SHARE).
 | `VoiceShift.h` / `VoiceShift.cpp` | `src/voice_shift.rs` | ported |
 | `VoiceMatch.h` / `VoiceMatch.cpp` | `src/voice_match.rs` + `src/voice_match_tables.rs` + `src/voice_match_tables2.rs` | slices 1-2 (see below) |
 | `PitcherDsp.h` | already `lynx-dsp` `src/pitcher.rs` | skipped (duplicate) |
-| `Vocodex.h` / `Vocodex.cpp` | - | blocked |
+| `Vocodex.h` / `Vocodex.cpp` | `src/vocodex.rs` | ported: state, maps, engine, install data, control laws (the `Effect` wrapper + internal carrier remain, see below) |
 
-`FlVoiceProcessor` is header-only and self-contained (it only needed
-`core/IppCos.h`, whose float cosine and 10 ms end-fade table are reproduced in
-`fl_voice_processor.rs`). `FruityVocoder` and `VoiceTools` reuse `lynx-dsp`'s
+`FlVoiceProcessor` is header-only and self-contained; its IPP cosine dependency
+(`core/IppCos.h`) is its own module, `ipp_cos.rs`: the two `ippsCos_32f_A11` paths
+(FMA and no-FMA, bit for bit against the DLL's goldens), the AVX2 dispatcher, the
+fallback for out-of-range arguments, and the 10 ms end-fade table (checked by its
+C++-derived FNV hash on each path). `FruityVocoder` and `VoiceTools` reuse `lynx-dsp`'s
 `Effect` trait, `Biquad`, `LrSplit` and `delphi_math` (from `lynx-fx`);
 `VoiceTools` takes `EffectKind` from `lynx-core`. `VoiceShift` reuses the local
 `VocalPitch` port.
@@ -79,16 +83,31 @@ laws, BreathNoise bands, and (VoiceMatch) table ranges, the Q-law inverse,
 interpolation nodes and the E-type band response. `FlVoiceSettings` adds block round-trip / truthy-envelope preservation / level-offset clamp tests;
 `VoiceLimit` adds voice-stealing, retrigger and limit-rule tests; `ChannelPoly` adds C++-derived
 tests from `tests/Mono168lTests.inc` (`fl_glide_time`, `channel_layer_mono_and_porta_like_fl`).
+`Vocodex` adds C++-derived tests: the state / map layout tests of `tests/Vocodex173d3Tests.inc`
+(map read / write round-trips, every curve mode), its six engine goldens (state hashes, quarter
+RMS and sample values from FL's DLL), the Draft latency / pass-through and tail / noise tests of
+`tests/tests.cpp`, and `Harm190krTests.inc`'s sliding-maximum comparison with the monotonic queue.
 
-`cargo test -p lynx-dsp-e`: green.
+`cargo test -p lynx-dsp-e`: green (92 tests). `FlVoiceBlock` adds C++-derived tests from
+`tests/Issue311ChannelControlsTests.inc` (the 3x Osc default: `has`, read-back byte-identical,
+the `pluck` volume envelope + Mod X = 160; DX10/Granulizer/BeepMap gain their block and keep
+`bytes()` identical; FLM 3x Osc and unusable states have no tab).
 
 ## Remaining work
 
 - `VoiceMatch.cpp`: complete except `Vocodex` (below). The opto/deesser/vocalds
   implementations live in `lynx-dsp::voicematch` and are re-exported.
-- `Vocodex.cpp`: blocked - it needs `HarmlessFx.h` (the Soundgoodizer stage) and
-  the Sytrus engine (the internal carrier), neither of which is ported in
-  `lynx-dsp`, `lynx-dsp-b` or `lynx-fx`.
-- `FlVoiceBlock.h`: not ported here - it binds the voice-settings block to
-  `Song`/`ChannelDef` and per-instrument state helpers (`ThreeOsc`/`Dx10`/
-  `Granulizer`/`BeepMap`), which are outside this crate's DSP scope.
+- `Vocodex.cpp`: the pure logic is ported (`State` parsing, FL's map reader and every curve
+  mode, map editing in FL's layout, the install-data trailer, the control ranges, and the whole
+  band vocoder `Engine` with its followers, half-band multirate, saturation table and gain
+  ramps). What remains is the `Effect` wrapper (it binds `lynx_dsp::Effect` / `EffectSlot` and
+  the hosted Soundgoodizer stage) and the internal Sytrus carrier: `sytrus::Engine` /
+  `parsePatch` are not ported. Both are outside this crate's DSP scope, so `make` and
+  `makeInternalCarrier` are not defined here.
+- `FlVoiceBlock.h`: ported (`src/fl_voice_block.rs`) over `lynx_core::song::channel::ChannelDef`.
+  The per-instrument state helpers it needs (`threeOscStateUsable` / `threeOscNormalisedState` /
+  `threeOscIsFlm`, `dx10StateUsable` / `dx10StateWithSnapshot`, `granulizerStateUsable` /
+  `granulizerNormalisedState`, `beepMapStateUsable`) are ported as private byte-level helpers in
+  the same module — usable-state checks only (BeepMap: the BMP header/size/height/Max-height law,
+  no pixel decode) plus the normalised-state builders — since those crates are not dependencies
+  here and cross-crate edits are out of scope. The full engines stay where they are.

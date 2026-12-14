@@ -14,3 +14,5 @@ lynx-engine-h = { workspace = true }
 lynx-dsp-f = { workspace = true }
 lynx-fx = { workspace = true }
 lynx-dsp-e = { workspace = true }
+lynx-engine-e = { workspace = true }
+lynx-core-h = { workspace = true }

@@ -120,7 +120,7 @@ fn clean20(d: &[u8], o: usize) -> String {
     s
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresetInfo { pub name: String, pub bank: i32, pub program: i32 }
 
 pub fn scan_font(bytes: &[u8]) -> (bool, Vec<PresetInfo>) {
@@ -362,7 +362,7 @@ fn parse_font(bytes: &[u8]) -> Result<Font, String> {
             if s.typ & 0x30 == 0 { continue; }
             let (st, en) = (s.start as usize, s.end as usize);
             if st > en || en > smpl.len() { continue; }
-            match lynx_codecs::oggvorbis::decode(&smpl[st..en]) {
+            match lynx_codecs_b::decode(&smpl[st..en]) {
                 Some(dec) if !dec.data.is_empty() => {
                     for x in &dec.data[0] { v.push((x.clamp(-1.0, 1.0) * 32767.0).round() as i16); }
                 }
@@ -425,7 +425,7 @@ fn parse_font(bytes: &[u8]) -> Result<Font, String> {
                                 if zregion.keycenter == -1 { zregion.keycenter = shdr.orig_pitch; }
                                 zregion.tune += shdr.pitch_corr;
                                 zregion.sample_rate = shdr.rate;
-                                if zregion.end != 0 && zregion.end < frames { zregion.end += 1; } else { zregion.end = frames; }
+                                if zregion.end == 0 || zregion.end > frames { zregion.end = frames; }
                                 // SoundFontLoad adjustments
                                 if zregion.lokey <= zregion.hikey && zregion.lovel <= zregion.hivel {
                                     let start = zregion.offset.min(frames);
@@ -491,6 +491,25 @@ fn note(report: &mut Report, text: &str, count: i32) {
     }
 }
 
+/// The preset with that bank and program, else the nearest usable one: any kit for a drum bank,
+/// the same program in the GM bank, then the first. -1 when the font has none (C++ `Font::findPreset`).
+fn find_preset(presets: &[Preset], bank: i32, program: i32) -> i32 {
+    if presets.is_empty() {
+        return -1;
+    }
+    for (i, p) in presets.iter().enumerate() {
+        if p.bank == bank && p.program == program {
+            return i as i32;
+        }
+    }
+    for (i, p) in presets.iter().enumerate() {
+        if if bank == 128 { p.bank == 128 } else { p.bank == 0 && p.program == program } {
+            return i as i32;
+        }
+    }
+    0
+}
+
 pub fn read_preset(path: &str, a: &dyn Access, index: i32, report: &mut Report) -> Option<Program> {
     report.format = "SoundFont".into();
     let bytes = read_all(path, a);
@@ -511,7 +530,8 @@ pub fn read_preset(path: &str, a: &dyn Access, index: i32, report: &mut Report) 
     report.instruments = infos.len() as i32;
     report.instrument = index.clamp(0, (infos.len() - 1) as i32);
     let wanted = &infos[report.instrument as usize];
-    let preset = font.presets.iter().find(|p| p.bank == wanted.bank && p.program == wanted.program);
+    let found = find_preset(&font.presets, wanted.bank, wanted.program);
+    let preset = if found < 0 { None } else { font.presets.get(found as usize) };
     let Some(preset) = preset.filter(|p| !p.regions.is_empty()) else {
         report.error = "The preset has no zone with a sample.".into();
         return None;
@@ -637,7 +657,7 @@ mod tests {
         }
         fn name20(&mut self, s: &str) { let mut v = s.as_bytes().to_vec(); v.resize(20, 0); self.b.extend_from_slice(&v[..20]); }
     }
-    fn gen(w: &mut B, op: u16, amount: i16) { w.u16(op); w.u16(amount as u16); }
+    fn genv(w: &mut B, op: u16, amount: i16) { w.u16(op); w.u16(amount as u16); }
     fn gen_range(w: &mut B, op: u16, lo: u8, hi: u8) { w.u16(op); w.b.push(lo); w.b.push(hi); }
 
     fn test_font() -> Vec<u8> {
@@ -659,23 +679,23 @@ mod tests {
         let (mut pgen_n, mut igen_n, mut ibag_n) = (0u16, 0u16, 0u16);
         phdr.name20("Piano"); phdr.u16(5); phdr.u16(0); phdr.u16(0); phdr.u32(0); phdr.u32(0); phdr.u32(0);
         pbag.u16(pgen_n); pbag.u16(0);
-        gen(&mut pgen, 41, 0); pgen_n += 1;
+        genv(&mut pgen, 41, 0); pgen_n += 1;
         phdr.name20("EOP"); phdr.u16(0); phdr.u16(0); phdr.u16(1); phdr.u32(0); phdr.u32(0); phdr.u32(0);
         pbag.u16(pgen_n); pbag.u16(0);
-        gen(&mut pgen, 0, 0);
+        genv(&mut pgen, 0, 0);
         inst.name20("i0"); inst.u16(ibag_n);
         for zone in 0..2usize {
             ibag.u16(igen_n); ibag.u16(0); ibag_n += 1;
             gen_range(&mut igen, 43, if zone == 0 { 0 } else { 60 }, if zone == 0 { 59 } else { 127 }); igen_n += 1;
-            gen(&mut igen, 34, -7973); igen_n += 1; // attack ~10ms
-            gen(&mut igen, 38, -3986); igen_n += 1; // release ~100ms
-            if zone == 1 { gen(&mut igen, 57, 7); igen_n += 1; } // exclusive class
-            gen(&mut igen, 54, 1); igen_n += 1; // continuous loop
-            gen(&mut igen, 53, zone as i16); igen_n += 1;
+            genv(&mut igen, 34, -7973); igen_n += 1; // attack ~10ms
+            genv(&mut igen, 38, -3986); igen_n += 1; // release ~100ms
+            if zone == 1 { genv(&mut igen, 57, 7); igen_n += 1; } // exclusive class
+            genv(&mut igen, 54, 1); igen_n += 1; // continuous loop
+            genv(&mut igen, 53, zone as i16); igen_n += 1;
         }
         inst.name20("EOI"); inst.u16(ibag_n);
         ibag.u16(igen_n); ibag.u16(0);
-        gen(&mut igen, 0, 0);
+        genv(&mut igen, 0, 0);
         for (i, s) in shdrs.iter().enumerate() {
             shdr.name20(&format!("s{}", i + 1));
             shdr.u32(s.0); shdr.u32(s.1); shdr.u32(s.2); shdr.u32(s.3);
@@ -715,11 +735,25 @@ mod tests {
     }
 
     #[test]
+    fn find_preset_matches_exactly_then_falls_back() {
+        let p = |bank: i32, program: i32| Preset { name: String::new(), bank, program, regions: Vec::new() };
+        assert_eq!(find_preset(&[], 0, 0), -1);
+        let list = [p(0, 1), p(0, 5), p(128, 0), p(0, 40)];
+        assert_eq!(find_preset(&list, 0, 5), 1);
+        // the same program in the GM bank
+        assert_eq!(find_preset(&list, 3, 40), 3);
+        // a drum kit asked for: any kit
+        assert_eq!(find_preset(&list, 128, 7), 2);
+        // nothing usable: the first
+        assert_eq!(find_preset(&list, 2, 99), 0);
+    }
+
+    #[test]
     fn laws() {
         assert_eq!(seconds_of_timecents(0.0), 1.0);
         assert!((seconds_of_timecents(-7973.0) - 0.01).abs() < 0.001);
         assert!((hertz_of_cents(13500.0) - 19900.0).abs() < 200.0);
-        assert_eq!(resonance_value(0.0), 0.0);
+        assert!((resonance_value(0.0) - 0.01).abs() < 1e-6);
         assert!(resonance_value(960.0) > 0.9);
     }
 

@@ -142,8 +142,13 @@ pub fn decode(d: &[u8]) -> Option<DecodedAudio> {
         let body = pos + 8;
         if body + size > d.len() {
             // a truncated last chunk: take what is there for SSND, refuse for COMM
-            if id == b"SSND" && have_comm {
-                data = Some((body, d.len() - body));
+            if id == b"SSND" && size >= 8 && body + 4 <= d.len() && have_comm {
+                // skip the 8-byte offset / block-size header, as the complete-chunk branch does
+                let offset = u32be(d, body) as usize;
+                let start = body + 8 + offset;
+                if start <= d.len() {
+                    data = Some((start, d.len() - start));
+                }
             }
             break;
         }
@@ -415,6 +420,79 @@ mod tests {
         for c in 0..channels {
             assert_eq!(d.channels[c], expected[c], "channel {c}");
         }
+    }
+
+    #[test]
+    fn malformed_aiff_is_refused() {
+        assert!(decode(&[]).is_none());
+        assert!(decode(b"FORM").is_none());
+        assert!(decode(b"FORM\0\0\0\0AIFF").is_none());
+        // zero channels / zero frames
+        assert!(decode(&aiff(0, 1, 16, &[0, 0], None)).is_none());
+        assert!(decode(&aiff(1, 0, 16, &[0, 0], None)).is_none());
+        // a COMM whose sample rate is zero
+        let mut f = aiff(1, 1, 16, &[0, 0], None);
+        f[28..38].fill(0);
+        assert!(decode(&f).is_none());
+        // a truncated COMM is refused
+        let full = aiff(1, 4, 16, &[0u8; 8], None);
+        for cut in [12, 16, 20, 28] {
+            assert!(decode(&full[..cut.min(full.len())]).is_none(), "cut {cut}");
+        }
+        // a truncated SSND keeps only the frames that are actually there
+        let d = decode(&full[..full.len() - 1]).expect("decodes the present bytes");
+        assert!(d.frames() <= 4);
+    }
+
+    #[test]
+    fn a_truncated_ssnd_skips_its_offset_header() {
+        let mut comm = Bytes::new();
+        comm.u16(1);
+        comm.u32(4);
+        comm.u16(16);
+        comm.add(&extended80_of(44100.0));
+        let mut ssnd = Bytes::new();
+        ssnd.u32(0); // offset
+        ssnd.u32(0); // block size
+        ssnd.add(&[0x12, 0x34, 0x56, 0x78]); // 2 of the 4 declared frames
+        let mut body = Bytes::new();
+        body.add(b"AIFF");
+        body.chunk(b"COMM", &comm.0);
+        body.add(b"SSND");
+        body.u32(1000); // declares more than the file holds
+        body.add(&ssnd.0);
+        let mut form = Bytes::new();
+        form.add(b"FORM");
+        form.u32(body.0.len() as u32);
+        form.add(&body.0);
+        let d = decode(&form.0).expect("decodes what is present");
+        assert_eq!(d.frames(), 2);
+        assert_eq!(d.channels[0][0], i16::from_be_bytes([0x12, 0x34]) as f32 / 32768.0);
+    }
+
+    #[test]
+    fn skips_unknown_and_odd_chunks() {
+        let mut comm = Bytes::new();
+        comm.u16(1);
+        comm.u32(2);
+        comm.u16(16);
+        comm.add(&extended80_of(44100.0));
+        let mut ssnd = Bytes::new();
+        ssnd.u32(0);
+        ssnd.u32(0);
+        ssnd.add(&[0, 1, 0, 2]);
+        let mut body = Bytes::new();
+        body.add(b"AIFF");
+        body.chunk(b"ANNO", &[1, 2, 3]); // odd size, unknown
+        body.chunk(b"COMM", &comm.0);
+        body.chunk(b"XXXX", &[9; 5]);
+        body.chunk(b"SSND", &ssnd.0);
+        let mut form = Bytes::new();
+        form.add(b"FORM");
+        form.u32(body.0.len() as u32);
+        form.add(&body.0);
+        let d = decode(&form.0).expect("decodes around unknown / odd chunks");
+        assert_eq!(d.frames(), 2);
     }
 
     #[test]

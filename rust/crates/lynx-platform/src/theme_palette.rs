@@ -888,6 +888,11 @@ mod tests {
         assert_eq!(p, default_palette());
         assert!(p.accent == 0xffe5383b && p.accent_hover == 0xfff2545a && p.accent_pressed == 0xffc12a30 && p.accent_muted == 0xff5c1f24);
         assert!(p.bg0 == 0xff0e0f12 && p.bg1 == 0xff15161a && p.bg6 == 0xff434852 && p.text_primary == 0xffeceef2 && p.on_accent == 0xffffffff);
+        assert!(Spec::default().is_default_look());
+        assert_eq!(workspace_colour(&Spec::default()), 0xff0e0f12);
+        assert!(built_in_themes().len() >= 5);
+        assert_eq!(built_in_themes()[0].accent, DEFAULT_ACCENT);
+        assert_eq!(built_in_themes()[0].background, DEFAULT_BACKGROUND);
     }
 
     #[test]

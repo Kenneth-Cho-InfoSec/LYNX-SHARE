@@ -62,4 +62,39 @@ mod tests {
         assert!(item.checked);
         assert!(!item.enabled);
     }
+
+    #[derive(Default)]
+    struct Recorder {
+        fills: Vec<(Rect, u32)>,
+        texts: Vec<(String, Align, u32)>,
+    }
+
+    impl RenderHost for Recorder {
+        fn fill_rect(&mut self, area: Rect, colour: u32) {
+            self.fills.push((area, colour));
+        }
+        fn stroke_rect(&mut self, _area: Rect, _colour: u32) {}
+        fn draw_text(&mut self, text: &str, _area: Rect, align: Align, colour: u32) {
+            self.texts.push((text.to_owned(), align, colour));
+        }
+        fn draw_knob(&mut self, _area: Rect, _value: f32, _accent: u32) {}
+        fn draw_led(&mut self, _area: Rect, _on: bool, _colour: u32) {}
+        fn draw_waveform(&mut self, _area: Rect, _start: f32, _end: f32, _colour: u32) {}
+        fn show_menu(&mut self, _items: &[MenuItem]) {}
+    }
+
+    #[test]
+    fn a_tab_lights_when_shown() {
+        let mut r = Recorder::default();
+        r.draw_tab(Rect::new(0, 0, 44, 20), "Sample", true);
+        r.draw_tab(Rect::new(44, 0, 44, 20), "Misc", false);
+        assert_eq!(r.fills, vec![(Rect::new(0, 0, 44, 20), 0xff3a3f47), (Rect::new(44, 0, 44, 20), 0xff2b2f35)]);
+        assert_eq!(
+            r.texts,
+            vec![
+                ("Sample".to_owned(), Align::Centre, 0xff9be36b),
+                ("Misc".to_owned(), Align::Centre, 0xff9a9ea8),
+            ]
+        );
+    }
 }

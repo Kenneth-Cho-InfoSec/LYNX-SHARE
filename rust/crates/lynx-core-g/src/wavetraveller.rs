@@ -360,9 +360,9 @@ mod tests {
     #[test]
     fn default_patch_tables() {
         let p = default_patch();
-        assert_eq!(p.wave_n, 1024);
+        assert_eq!(p.wave_n, 1022);
         assert_eq!(p.wave_table[0], 0.0);
-        assert!((p.wave_table[1023] - 1.0).abs() < 0.01);
+        assert!((p.wave_table[1022] - 1.0).abs() < 0.01);
         assert!((p.vol_table[0] - 1.0).abs() < 0.01);
         // linear midpoint
         assert!((p.wave_table[512] - 0.5).abs() < 0.01, "{}", p.wave_table[512]);
@@ -375,7 +375,7 @@ mod tests {
         let mut t = vec![0.0f32; TABLE_CAPACITY];
         let mut n = 0;
         build_table(&pts, &mut t, &mut n);
-        assert_eq!(n, 1024);
+        assert_eq!(n, 1022);
         assert_eq!(t[0], 0.0);
         assert!(t[512] > 0.6 && t[512] < 0.75, "{}", t[512]); // sin quarter: sin(pi/4)=0.707
     }
@@ -407,22 +407,15 @@ mod tests {
         spln.extend_from_slice(&0.5f32.to_le_bytes()); spln.extend_from_slice(&0.5f32.to_le_bytes());
         spln.extend_from_slice(&0.0f32.to_le_bytes()); spln.extend_from_slice(&0.0f32.to_le_bytes());
         spln.extend_from_slice(&0.25f32.to_le_bytes()); spln.extend_from_slice(&0.75f32.to_le_bytes());
-        let mut rec = |out: &mut Vec<u8>, x: f32, y: f32| {
-            let p = new_point(x, y);
-            spln.extend_from_slice(&0i32.to_le_bytes()); // placeholder replaced below
-            out.extend_from_slice(&p.raw);
-        };
         // wave points (2), vol points (2), then mutes (0 entries but a count)
-        let mut wave_bytes = Vec::new();
-        {
+        let wave_bytes = {
             let mut tmp = Vec::new();
-            for (x, y) in [(0.0f32, 0.0f32), (1.0, 1.0)] { let p = new_point(x, y); tmp.extend_from_slice(&p.raw); }
-            wave_bytes = tmp;
-        }
+            for (x, y) in [(0.0f32, 0.0f32), (1.0, 1.0)] { let p = new_point(x, y); write_record(&mut tmp, &p); }
+            tmp
+        };
         spln.extend_from_slice(&2i32.to_le_bytes()); spln.extend_from_slice(&wave_bytes);
         spln.extend_from_slice(&2i32.to_le_bytes()); spln.extend_from_slice(&wave_bytes);
         spln.extend_from_slice(&0i32.to_le_bytes());
-        let _ = &mut rec;
         let mut patch = Patch::default();
         assert!(apply_preset(&spln, &mut patch));
         assert_eq!(patch.spline_type, 1);

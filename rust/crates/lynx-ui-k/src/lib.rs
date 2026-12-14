@@ -7,7 +7,9 @@
 
 pub mod audio_check;
 pub mod audio_clipboard;
+pub mod audio_editor_time;
 pub mod audio_editor_tools;
+pub mod clip_brace;
 pub mod edison_fx;
 pub mod edison_script;
 pub mod edison_session;

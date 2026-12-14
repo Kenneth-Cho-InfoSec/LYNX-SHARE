@@ -172,4 +172,27 @@ mod tests {
         assert_eq!(LFO_PREFERRED_HEIGHT, 258);
         assert_eq!(LFO_AMOUNT_RANGES.len(), LFO_TARGETS);
     }
+
+    #[test]
+    fn rows_read_and_write_the_whole_array() {
+        let mut lfo: [ChannelLfo; LFO_TARGETS] = std::array::from_fn(|i| ChannelLfo { amount: i as f32, shape: 9, ..Default::default() });
+        lfo[LFO_PITCH].seconds_timing = true;
+        let rows = read_lfos(&lfo);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.amount, i as f32);
+            assert_eq!(row.shape, 2); // clamped for the combo
+        }
+        let mut back: [ChannelLfo; LFO_TARGETS] = std::array::from_fn(|_| ChannelLfo::default());
+        back[LFO_PITCH].seconds_timing = true;
+        write_lfos(&rows, &mut back);
+        assert_eq!(back[LFO_PAN].amount, 0.0);
+        assert_eq!(back[LFO_PITCH].amount, 3.0);
+        assert!(back[LFO_PITCH].seconds_timing); // not shown, not lost
+        // the envelope getter follows the target too
+        let mut d = ChannelDef::default();
+        d.synth.filter_env.amount = 1.0;
+        d.sampler.filter_env.amount = 2.0;
+        assert_eq!(envelopes(&d, true).0.amount, 1.0);
+        assert_eq!(envelopes(&d, false).0.amount, 2.0);
+    }
 }

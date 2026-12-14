@@ -18,6 +18,13 @@ oracle) by deterministic golden vectors committed in the module's tests.
 | `ChannelMiscFx.{h,cpp}` | `channel_misc_fx` | Note-tracking helpers (pan/mod/chord), echo settings/id helpers, and the note-echo processor used by channel misc. |
 | `PocketFx.{h,cpp}`, `PocketTape.h` | `pocket_fx` | Pocket Distortion, Limiter Classic, Limiter, Leveller, Gate, Trance Delay, Tape Delay, and FLM's Tape loop. |
 | `PocketFxA.cpp`, `PocketGrid.h` | `pocket_fx_a` | Pocket Autoduck, Chorus, Spacer, Stereoizer, and the song-tick grid (`TickGrid`). |
+| `PocketFxB.cpp` | `pocket_fx_b` | Pocket Wow & Flutter, Phaser, Flanger and Tremolo. |
+| `PocketFxC.cpp`, `SpreaderEngine.h` | `pocket_fx_c` | Pocket Waveshaper, Compressor and Spreader (FL's Spreader engine reproduced locally: the `lynx-dsp-c` copy is private). |
+| `PocketFxD.cpp` | `pocket_fx_d` | Pocket Comb Filter, Multiband Compressor and Tape Stop. |
+| `PocketFxE.cpp` | `pocket_fx_e` | Pocket EQ, Graphic EQ and Filter. |
+| `MixSuite.cpp` text laws | `mixsuite` | Ridge Strip, Glow Leveler and Hush De-esser parameter texts (`param_text` with `StripKind`). |
+| `FruityPhaser.cpp` text | `phaserfx` | Fruity Phaser's parameter text and sweep law. |
+| `PocketSuperSaw.{h,cpp}` | `pocket_super_saw` | FLM parameter numbers/defaults, knob laws, wave tables, parameter texts, the automatable table, FLM→channel conversion, the sounding `Engine` (voices, ladder filter, arpeggiator, distortion/delay, host slide/mod-wheel/pitch-bend), `renderReference`, and the instrument wrapper (on plain values, not `ChannelDef` atomics). `HostSlide` reproduced locally in `pocket_super_saw::host_slide`. |
 
 Reused from `lynx-dsp`: `effects::{Effect, EffectParams, EffectInfo}`,
 `denormals::ScopedFlushDenormals`, `ildsp_math::expf`.

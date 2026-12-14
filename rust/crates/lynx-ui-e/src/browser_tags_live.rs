@@ -433,9 +433,9 @@ mod tests {
 
     fn all_tags() -> Vec<TagCount> {
         let mut s = Store::default();
-        s.add(&["a.wav", "b.wav", "c.wav"], "Drums/Kick, 808");
-        s.add(&["d.wav"], "Drums/Snare");
-        s.add(&["e.wav"], "Drums");
+        s.add(&["a.wav".into(), "b.wav".into(), "c.wav".into()], "Drums/Kick, 808");
+        s.add(&["d.wav".into()], "Drums/Snare");
+        s.add(&["e.wav".into()], "Drums");
         s.all()
     }
 

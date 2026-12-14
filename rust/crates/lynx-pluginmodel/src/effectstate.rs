@@ -92,6 +92,26 @@ pub fn state_value01<R: RawState>(kind: EffectKind, raw: R, index: i32) -> f32 {
     raw.value01(kind, index)
 }
 
+/// A state control's value as the editor shows it, from the control's raw
+/// integer. `param` is the effect parameter index (`param_index`), so a plain
+/// parameter returns `None`.
+pub fn state_text(kind: EffectKind, param: i32, raw: i32) -> Option<String> {
+    crate::pluginlayout::state_text(kind, param, raw)
+}
+
+/// A state control written back into FL's state bytes (`StateParams.cpp`
+/// `Table::with`), clamped to the control's range. `None` when `param` is not a
+/// state control, or the kind's write side is not ported here.
+pub fn state_with(kind: EffectKind, param: i32, state: &[u8], raw: i32) -> Option<Vec<u8>> {
+    crate::pluginlayout::state_with(kind, param, state, raw)
+}
+
+/// A state control's raw value read from a slot state (`StateParams.cpp`
+/// `Table::get`).
+pub fn state_read(kind: EffectKind, param: i32, state: &[u8]) -> Option<i32> {
+    crate::pluginlayout::state_read(kind, param, state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,6 +42,19 @@ fn list_and_dump_params() {
 }
 
 #[test]
+fn substitute_by_name_builds_the_slot() {
+    let state = temp_path("sub_state.bin");
+    std::fs::write(&state, b"").unwrap();
+    let o = run(&["-", "--sub", "ValhallaVintageVerb", &state.to_string_lossy()]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    let _ = std::fs::remove_file(&state);
+    assert!(o.status.success(), "stdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("substitute "), "missing substitute line:\n{out}");
+    assert!(out.contains("translated 0 parameters"), "unexpected translation:\n{out}");
+}
+
+#[test]
 fn render_wav_through_registered_effect() {
     let in_path = temp_path("in.wav");
     let out_path = temp_path("out.wav");

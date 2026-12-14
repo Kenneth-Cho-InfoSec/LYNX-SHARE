@@ -10,13 +10,15 @@ This crate owns the project, file, export and save windows of `src/ui`:
 | `ExportDialog.cpp` / `.h` | 3333 | `export_naming`, `export_dialog` |
 | `SaveProjectDialog.cpp` / `.h` | 474 | `save_project`, `project_names` |
 | `MissingFiles.cpp` / `.h` | 475 | `missing_files` |
+| `MissingFilesDialog.cpp` / `.h` | 884 | `missing_files_dialog` |
 | `SaveExtras.h` | 45 | `save_extras` |
 
 `Render*` has no file in `src/ui`. The JUCE component, its widgets, the child process of the file dialog, the worker
 threads, the plugin host and the engine calls stay with the host; the final `juce::Graphics` calls go through
 `render::RenderHost`.
 
-`cargo test -p lynx-ui-o` is green (36 tests).
+`cargo test -p lynx-ui-o` was green (36 tests) before `module_warmup`: the workspace dependency `lynx-engine-host`
+currently does not compile, so the four `module_warmup` tests were run standalone with `rustc --test` (4 passed).
 
 ## Ported
 
@@ -28,6 +30,13 @@ threads, the plugin host and the engine calls stay with the host; the final `juc
 - `load_trace` from `core/LoadTrace.h`: phase timing (`begin` / `end` / `add` / `Scope`), the forward-only progress bar
   with its translated item template, the report lines and the slowest-first table, `pathRoot` and the once-per-root
   `RootProbe`.
+
+### Slow plugin modules (`core/ModuleWarmup.cpp`)
+- `module_warmup`: which modules start ahead (VST3 Waves shells, also in a bundle folder), their display name, and the
+  `Registry` that starts each once per session: ready stays ready, a failure is retried on a later open, a wait reports
+  the longest-starting module and its seconds, "Continue without it" skips the warming ones for this open (a skipped
+  module that finishes turns ready on the next open), and the registry may be dropped while its loader thread still
+  runs. `wait_template` gives the panel's "Starting {0}..." / slow-to-start line, with `Registry::SLOW_SECONDS` (8 s).
 
 ### Project picker (`ProjectPickerView.cpp`)
 - `project_picker`: FL's row packing (`core/PickerView.h`: tiles at their picture's size + 2, 8 px gaps, rows spread
@@ -75,6 +84,17 @@ threads, the plugin host and the engine calls stay with the host; the final `juc
   once; relinking is case- and separator-insensitive.
 - `save_extras` from `SaveExtras.h`: the three process flags ("Always collect and save", "Export to the File name's
   folder without asking", "Save as uses the Save as window").
+- `missing_files_dialog` from `ui/MissingFilesDialog.cpp` / `.h`: the window's panel state as data — the three
+  pages (initial page, snapshot page index), the translated "Used by" names (`user_name_with`: the ": effect"
+  suffix, "Audio clip: ", "Master", "Insert {0}" with only digits after it), still-missing / found counts, the
+  summary lines (with the FL-Studio wording only for an FL project) and header height, the tab labels, the
+  refresh and search status lines, what `refresh()` shows and enables (`PanelControls`, Apply / Close texts),
+  skip toggling the selected rows, a hand-picked file placing its siblings, the remembered search folders the
+  window searches on open (project + remembered + Browser `browser-folders.txt`, deduplicated, existing folders
+  only) and the streaming search handover (`SearchHits`, `placed_by_search`, `take_matches`), plus
+  `snapshot_info` (the snapshot project's exact data). Rows past the end of a page show nothing (issue #165;
+  `missing_files::list_row_entry`, added with this slice). The window, widgets, painting, choosers, settings
+  files and search thread stay with the host.
 
 ## UTF-8 audit
 Every byte slice in the crate is either at an ASCII delimiter or guarded:
@@ -101,6 +121,9 @@ ported elsewhere: `engine/ProjectFile.*` in `lynx-app`, `engine/ProjectPackage.*
 ## Tests from tests/*Tests.inc
 - `tests/LoadTraceTests112.inc`: the three `loadtrace` tests (progress through stages, phase accumulation and report,
   path roots and the one-probe-per-root). The fourth test also imports an FLP, which belongs to another crate.
+- `tests/LoadTests121.inc`: the four `modulewarm` tests (which modules start ahead and their display name, the registry
+  starting each once and retrying a failure on a later open, the wait's seconds / slow line and skipping, and a
+  registry dropped while its thread still loads).
 - `tests/Q1b190rxTests.inc`: the file-dialog test's pure decisions (the platform gate, forced values, program choice,
   PATH search, upper-case filters, save flags, quick-fail watch). Its source-text checks are for the C++ tree.
 - `tests/DialogsTests84.inc`: `legalProjectName`, `newProjectPath`, `freeProjectName`, `projectFolderSavePath`.
@@ -108,12 +131,15 @@ ported elsewhere: `engine/ProjectFile.*` in `lynx-app`, `engine/ProjectPackage.*
 - `tests/Q1c190rzTests.inc`: `listsFailure` lists a plugin once.
 - `tests/Q1a190rwTests.inc`: the missing-file half (the walk finds the Video Player's video and the video clip, and
   relinks all three without touching the player's other state).
+- `MissingFilesDialog.cpp`'s own cases (issue #165's `missingFilesSelfTest` rows past the end, issue #159's
+  streaming search status): `missing_files_dialog` tests.
 
 ## Remaining
 Still with the host: the JUCE windows and their widgets, the painting, the plugin scan / module start / rack build
 threads of the load panel, the file chooser child process and the built-in chooser, the export job / encoder / stems
-threads, the export presets and settings files, the sample loading and plugin pictures of the picker, and the save
-window's information panel and actual project writing. `ExportDialog`'s project key text comes from
+threads, the export presets and settings files, the sample loading and plugin pictures of the picker, the save
+window's information panel and actual project writing, and the Missing files window itself (its panel state is in
+`missing_files_dialog`; the search thread, choosers and settings files stay with the host). `ExportDialog`'s project key text comes from
 `lynx-engine-h`'s `project_key` (passed in as data); `ProjectPickerView`'s pattern colour comes from
 `PlaylistComponent::patternColour` (another crate). `ExportBundle` is not ported here because `lynx-core-f` already
 has it in full.

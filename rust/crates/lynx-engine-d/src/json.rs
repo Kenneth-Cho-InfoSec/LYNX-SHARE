@@ -15,6 +15,49 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
+/// The `juce::var`-style name some ports use for the same value.
+pub type Value = Json;
+
+impl From<&str> for Json {
+    fn from(value: &str) -> Self {
+        Json::String(value.to_string())
+    }
+}
+
+impl From<String> for Json {
+    fn from(value: String) -> Self {
+        Json::String(value)
+    }
+}
+
+impl From<i64> for Json {
+    fn from(value: i64) -> Self {
+        Json::Number(value as f64)
+    }
+}
+
+impl From<f64> for Json {
+    fn from(value: f64) -> Self {
+        Json::Number(value)
+    }
+}
+
+impl From<bool> for Json {
+    fn from(value: bool) -> Self {
+        Json::Bool(value)
+    }
+}
+
+/// The value as text (the C++ `juce::JSON::toString`).
+pub fn stringify(value: &Value) -> String {
+    value.to_text()
+}
+
+/// Parses text into a value (the C++ `juce::JSON::parse`).
+pub fn parse(text: &str) -> Result<Value, String> {
+    Json::from_text(text)
+}
+
 impl Json {
     pub fn object() -> Self {
         Json::Object(Vec::new())

@@ -5,6 +5,16 @@
 use lynx_core::song::channel::ChannelDef;
 use lynx_core::song::Song;
 
+/// A channel's name for the page's texts: "?" for no such channel, "Channel n" (1-based) when it has
+/// no name, else the name.
+pub fn channel_name(song: &Song, channel: i32) -> String {
+    if channel < 0 || channel as usize >= song.channels.size() {
+        return "?".into();
+    }
+    let name = &song.channels[channel as usize].name;
+    if name.is_empty() { format!("Channel {}", channel + 1) } else { name.clone() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelRef {
     /// The Channel Rack index, or −1 for a Patcher node.
@@ -55,6 +65,18 @@ mod tests {
         assert_eq!(song.channels[0].volume, 0.3);
         assert!(!ChannelRef::rack(4).edit(&mut song, |_| {}));
         assert!(ChannelRef::rack(4).get(&song).is_none());
+    }
+
+    #[test]
+    fn channel_names_fall_back_to_their_number() {
+        let mut song = Song::default();
+        assert_eq!(channel_name(&song, 0), "?");
+        song.channels.push(ChannelDef::default());
+        song.channels.push(ChannelDef { name: "Kick".into(), ..Default::default() });
+        assert_eq!(channel_name(&song, 0), "Channel 1");
+        assert_eq!(channel_name(&song, 1), "Kick");
+        assert_eq!(channel_name(&song, 2), "?");
+        assert_eq!(channel_name(&song, -1), "?");
     }
 
     #[test]

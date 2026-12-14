@@ -167,6 +167,63 @@ impl Oversampler {
         }
     }
 
+    /// The upsampling half only (Prism's oversampled paths capture each upsampled sample
+    /// through the curve callback and discard the down half): stages up + the input pad,
+    /// writing `n * factor()` samples to `dst`.
+    pub fn up_only(&mut self, x: &[f32], n: usize, dst: &mut [f32]) {
+        let cap = BLOCK_BASE << MAX_STAGES;
+        let mut buf_a = vec![0.0f32; cap];
+        let mut buf_b = vec![0.0f32; cap];
+        let mut start = 0;
+        let mut written = 0usize;
+        while start < n {
+            let m = BLOCK_BASE.min(n - start);
+            let (mut cur, mut other) = (&mut buf_a, &mut buf_b);
+            self.st[0].up_block(&x[start..start + m], m, cur);
+            let mut len = 2 * m;
+            for level in 1..self.stages {
+                self.st[level].up_block(&cur[..len], len, other);
+                std::mem::swap(&mut cur, &mut other);
+                len *= 2;
+            }
+            for v in cur[..len].iter_mut() {
+                *v = self.pad_in(*v);
+            }
+            dst[written..written + len].copy_from_slice(&cur[..len]);
+            written += len;
+            start += m;
+        }
+    }
+
+    /// The decimating half only (Prism feeds the high-rate samples back through the curve
+    /// callback): `src` holds `n * factor()` samples; the input pad is fed the discarded
+    /// upsampled zeros in the C++, so only output pad delay applies here.
+    pub fn down_only(&mut self, out: &mut [f32], n: usize, src: &[f32]) {
+        let cap = BLOCK_BASE << MAX_STAGES;
+        let mut buf_a = vec![0.0f32; cap];
+        let mut buf_b = vec![0.0f32; cap];
+        let mut start = 0usize;
+        let factor = self.factor() as usize;
+        while start < n {
+            let m = BLOCK_BASE.min(n - start);
+            let hi = m * factor;
+            buf_a[..hi].copy_from_slice(&src[start * factor..start * factor + hi]);
+            let (mut cur, mut other): (&mut [f32], &mut [f32]) = (&mut buf_a, &mut buf_b);
+            let mut len = hi;
+            let mut level = self.stages;
+            while level > 0 {
+                level -= 1;
+                self.st[level].down_block(&cur[..len], len / 2, other);
+                std::mem::swap(&mut cur, &mut other);
+                len /= 2;
+            }
+            for (i, v) in cur[..m].iter().enumerate() {
+                out[start + i] = self.pad_out(*v);
+            }
+            start += m;
+        }
+    }
+
     fn pad_in(&mut self, x: f32) -> f32 {
         if self.hi_pad_len == 0 {
             return x;

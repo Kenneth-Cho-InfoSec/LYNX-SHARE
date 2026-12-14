@@ -95,8 +95,11 @@ pub fn format_time(seconds: f64, mode: i32, video_fps: f64) -> String {
     let negative = seconds < 0.0;
     let t = seconds.abs();
     let fps = time_display_fps(mode, video_fps);
+    let nominal = fps.round() as i64;
     let sign = if negative { "-" } else { "" };
-    if fps <= 0.0 {
+    // A rate under half a frame per second rounds to no frames: show milliseconds instead of
+    // dividing by zero (the C++ divides).
+    if fps <= 0.0 || nominal < 1 {
         // FL: whole milliseconds of the 100 ns time
         let ms = (t * 1000.0 + 1e-6).floor() as i64;
         return format!(
@@ -109,7 +112,6 @@ pub fn format_time(seconds: f64, mode: i32, video_fps: f64) -> String {
         );
     }
     let drops = time_display_drops(mode);
-    let nominal = fps.round() as i64;
     let mut frame = (t * fps + 1e-6).floor() as i64;
     if drops {
         // drop-frame: frame numbers 0 and 1 (2 and 3 at 59.94) are skipped every minute except every tenth
@@ -1293,6 +1295,25 @@ mod tests {
         assert_eq!(format_time(2.5, SMPTEAUTO, 24.0), "0:00:02:12");
         assert_eq!(time_display_fps(SMPTE23976, 0.0), 23.976);
         assert!(time_display_drops(SMPTE5994DROP) && !time_display_drops(SMPTE5994));
+    }
+
+    #[test]
+    fn time_display_adversarial_rates() {
+        use time_display::*;
+        // a rate under half a frame per second rounds to 0 fps: milliseconds, never a division by zero
+        assert_eq!(format_time(1.0, SMPTEAUTO, 0.4), "0:00:01:000");
+        assert_eq!(format_time(-1.0, SMPTEAUTO, 0.4), "-0:00:01:000");
+        assert_eq!(format_time(1.0, SMPTEAUTO, f64::NAN), "0:00:01:000");
+        // extreme rates and times do not overflow
+        assert!(format_time(0.0, SMPTEAUTO, f64::INFINITY).starts_with("0:00:00"));
+        assert_eq!(format_time(0.0, SMPTE2997DROP, 0.0), "0:00:00;00");
+        assert_eq!(format_time(1.0, SMPTE30, f64::INFINITY), "0:00:01:00");
+        let huge = format_time(1e18, SMPTE30, 0.0);
+        assert!(huge.starts_with('0') || huge.contains(':'), "{huge}");
+        // non-finite seconds do not panic
+        assert_eq!(format_time(f64::NAN, HMS, 0.0), "0:00:00:000");
+        assert!(format_time(f64::INFINITY, HMS, 0.0).starts_with("2562047"));
+        assert_eq!(format_time(-0.0001, HMS, 0.0), "-0:00:00:000");
     }
 
     #[test]

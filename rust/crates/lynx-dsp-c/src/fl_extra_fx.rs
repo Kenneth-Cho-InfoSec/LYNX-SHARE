@@ -298,7 +298,8 @@ pub mod tuner {
 
         pub fn prepare(&mut self, sample_rate: f64) {
             self.sr = if sample_rate > 0.0 { sample_rate } else { 48000.0 };
-            self.ring.assign(1usize << 15, 0.0);
+            self.ring.clear();
+            self.ring.resize(1usize << 15, 0.0);
             self.written = 0;
             self.since_last = 0;
             self.smoothed_note = -1.0;
@@ -370,7 +371,8 @@ pub mod tuner {
             }
             let rms = (energy / (window as f64)).sqrt() as f32;
 
-            self.d.assign((tau_max + 2) as usize, 1.0);
+            self.d.clear();
+            self.d.resize((tau_max + 2) as usize, 1.0);
             let mut running = 0.0f64;
             let mut best: i32 = -1;
             let mut best_value = 1.0f32;

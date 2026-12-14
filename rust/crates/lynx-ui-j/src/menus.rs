@@ -529,6 +529,16 @@ mod tests {
         assert!(!items[0].enabled);
         assert!(items.iter().filter(|i| i.action_is_mode()).all(|i| !i.enabled));
         assert!(!items.iter().find(|i| i.label == "Paste value").unwrap().enabled);
+        // a second point: Delete is offered, the Mode block still is not (the first point ends no segment)
+        let rows = point_menu(0, 2, -1, Some(0.0));
+        let items: Vec<&MenuItem> = rows.iter().filter_map(|r| if let MenuRow::Item(i) = r { Some(i) } else { None }).collect();
+        assert!(items[0].enabled);
+        assert!(items.iter().filter(|i| i.action_is_mode()).all(|i| !i.enabled));
+        // the Paste sentinel is -1: zero is a real copied value
+        assert!(items.iter().find(|i| i.label == "Paste value").unwrap().enabled);
+        let rows = point_menu(0, 2, -1, Some(-0.001));
+        let items: Vec<&MenuItem> = rows.iter().filter_map(|r| if let MenuRow::Item(i) = r { Some(i) } else { None }).collect();
+        assert!(!items.iter().find(|i| i.label == "Paste value").unwrap().enabled);
     }
 
     impl MenuItem {
@@ -598,12 +608,19 @@ mod tests {
         use lynx_core::song::automation::{AutomationLink, AutomationTargetKind};
         use lynx_core::song::links::{ModRoute, Modulator};
         let mut song = Song::default();
-        let target = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 1, ..Default::default() };
+        song.mixer.push(Default::default()); // the Master insert the target lives on
+        let target = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 0, ..Default::default() };
         song.set_initial_value(target, 0.7);
         song.automations.push(Default::default()); // a clip with no target: not this control's clip
         song.automations.push(lynx_core::song::automation::Automation {
             target,
-            links: vec![AutomationLink { target }],
+            links: vec![AutomationLink { target, ..Default::default() }],
+            ..Default::default()
+        });
+        // a live controller link for the same control: its submenu offers "Remove controller link"
+        song.automations.push(lynx_core::song::automation::Automation {
+            target,
+            source: lynx_core::song::automation::AutomationLiveSource { track: 0, ..Default::default() },
             ..Default::default()
         });
         song.midi_links.push(lynx_core::song::links::MidiLink { cc: 74, target, ..Default::default() });
@@ -660,12 +677,13 @@ mod tests {
         let mut song = Song::default();
         song.automations.push(lynx_core::song::automation::Automation {
             name: "Vol clip".into(),
-            links: vec![lynx_core::song::automation::AutomationLink { target }],
+            links: vec![lynx_core::song::automation::AutomationLink { target, ..Default::default() }],
             ..Default::default()
         });
         let rows = controller_link_menu(&song, &VariantEffectNames, &target);
         assert!(labels(&rows).contains(&"#Automation clips".to_string()));
-        let clip_row = items(&rows).iter().find(|i| i.label == "Vol clip").unwrap();
+        let menu = items(&rows);
+        let clip_row = menu.iter().find(|i| i.label == "Vol clip").unwrap();
         assert!(clip_row.ticked);
         assert!(items(&rows).iter().all(|i| i.label != "Remove controller link"));
     }

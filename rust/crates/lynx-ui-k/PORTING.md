@@ -66,6 +66,25 @@ model is `lynx_engine::audio_edit` (already ported), reused here by adding `lynx
   position, handle drag values, locator area and move, wheel and pinch zoom around the mouse), `normalising_gain`,
   the per-pixel clean envelope (`clean_columns`) and sample-level columns (`sample_columns`), the spectrogram key,
   its analysed frame range and the row → bin mapping, and a point's colour.
+- the painted paths and pixels: the clean and sample outline runs (`clean_runs` / `sample_runs`, closed per stretch
+  of valid columns, with FL's silence line and its half-pixel hairline), the repaint grid snapped to the body's
+  physical pixels (`visible_grid`), and the one-pixel waveform buffer (`waveform_pixels`: peak hull, RMS body,
+  anti-aliased edge, level shading and spectral / classic colours).
+
+### Audio editor view and time (`src/ui/AudioEditor.cpp`) — `audio_editor_time.rs`
+- the time texts (`format_seconds`, `format_time` for samples / seconds / bars / automatic, FL's `bar_beat_tick`),
+  the ruler step (`time_ruler_step`, about 90 px between labels, beats doubling in the bar format), the snap
+  captions, region snapping within 12 px (`snap_to_regions`), marker hit testing (`marker_at`), the FL time-grid
+  branch of `snapToGrid` (`snap_fl_grid`), the grid the ruler draws at a zoom (`FlGrid` / `fl_grid`: half-second
+  units, or beats of a tempo-synced sample at 4 steps a beat) and the whole `snapFrame` dispatch (`snap_frame`:
+  off, grid, regions, samples, zero-crossing within `max(8, 6·fpp)` frames, pitch period). The editor window and
+  the other view laws stay with the host (a zoom slice is in `lynx-ui-c`; `snapToGrid`'s beat-time warp-axis
+  branch needs the editor's axis, host state).
+
+### The Clip View's warp time line (`src/core/ClipBrace.h`) — `clip_brace.rs`
+- `Marks::of` (the loop brace and Start / End markers in content ticks, following Loop on / off), the dragged
+  `Part`, `keep_fades`, `move_part` (the brace ends, the body, the Start / End markers, the minimum length), `nudge`
+  (a grid step or the brace's length) and `snap`. Tests from `tests/Gaps190kfTests.inc` (the marks and the drags).
 
 ### Wave Traveller editor (`src/ui/WaveTravellerEditor.cpp`) — `wave_traveller_editor.rs`
 - the segment type list and key names, the "customised" mark, the curve and mute strip layouts, curve hit test,

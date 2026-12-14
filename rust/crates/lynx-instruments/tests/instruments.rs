@@ -428,6 +428,32 @@ fn sampler162_transposes_and_fine_tunes() {
 }
 
 #[test]
+fn sampler_keep_pitch_transposes_without_changing_the_length() {
+    let sample = sine_sample(440.0, 44100.0, 1.0);
+    let render = |key: i32, keep: bool, frames: usize| -> (f64, bool) {
+        let mut s = SamplerInstrument::new(Some(sample.clone()), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::Sampler;
+        c.sampler.keep_pitch = keep;
+        s.configure(&c, 120.0);
+        s.note_on(key, 1.0);
+        let (l, _) = render_block(&mut s, frames);
+        (freq_est(&l, 44100.0), s.idle())
+    };
+    // the key still sets the pitch (an octave up sounds 880), by shifting instead of reading faster
+    let (keep_up, _) = render(72, true, 44100);
+    assert!((keep_up - 880.0).abs() < 12.0, "keep pitch up: {keep_up}");
+    let (resampled_up, _) = render(72, false, 44100);
+    assert!((resampled_up - 880.0).abs() < 10.0, "resample up: {resampled_up}");
+    let (keep_down, _) = render(48, true, 44100);
+    assert!((keep_down - 220.0).abs() < 8.0, "keep pitch down: {keep_down}");
+    // the length: an octave up normally ends halfway through the second; with keep pitch the whole file plays
+    assert!(render(72, false, 30000).1, "resampled octave-up ends early");
+    assert!(!render(72, true, 30000).1, "keep-pitch octave-up still plays at 30k frames");
+}
+
+#[test]
 fn sampler_zones_round_robin_and_gain() {
     let mk = |root: i32, low_vel: i32, high_vel: i32| LoadedZone {
         zone: SampleZone { root_key: root, low_velocity: low_vel, high_velocity: high_vel, ..Default::default() },
@@ -534,6 +560,82 @@ fn synth_renders_at_pitch_and_bends() {
     let mut r = vec![0.0; 44100];
     s2.render(&mut l, &mut r, 44100, 1.0, 1.0);
     assert!(s2.idle());
+}
+
+// ---------------------------------------------------------------------------
+// The spectral oscillator (Instruments.cpp fftInPlace / fillTables /
+// updateFrames / buildWavetables)
+
+fn spectral_synth(spectrum: &[(usize, f32)], decay: Option<(usize, f32)>) -> SynthInstrument {
+    use lynx_core::song::Waveform;
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Synth;
+    c.synth.osc[0].wave = Waveform::Spectral;
+    c.synth.osc[0].level = 1.0;
+    c.synth.osc[1].level = 0.0;
+    c.synth.osc[2].level = 0.0;
+    c.synth.cutoff = 20000.0;
+    c.synth.attack = 0.0;
+    c.synth.decay = 0.0;
+    c.synth.sustain = 1.0;
+    c.synth.release = 0.01;
+    for &(h, a) in spectrum {
+        c.synth.spectrum[h] = a;
+    }
+    if let Some((h, t)) = decay {
+        c.synth.spectrum_decay[h] = t;
+    }
+    let mut s = SynthInstrument::new();
+    s.prepare(44100.0);
+    s.configure(&c, 120.0);
+    s
+}
+
+#[test]
+fn spectral_oscillator_plays_the_configured_harmonic() {
+    // harmonic 2 only: the oscillator's output is at twice the note's pitch
+    let mut s = spectral_synth(&[(1, 1.0)], None);
+    s.note_on(69, 1.0);
+    let (l, _) = render_block(&mut s, 44100);
+    assert!(energy(&l) > 0.0);
+    let f = freq_est(&l, 44100.0);
+    assert!((f - 880.0).abs() < 6.0, "{f}");
+
+    // harmonic 1 only: the note's own pitch
+    let mut s = spectral_synth(&[(0, 1.0)], None);
+    s.note_on(69, 1.0);
+    let (l, _) = render_block(&mut s, 44100);
+    let f = freq_est(&l, 44100.0);
+    assert!((f - 440.0).abs() < 4.0, "{f}");
+}
+
+#[test]
+fn spectral_oscillator_drops_harmonics_above_nyquist() {
+    // harmonic 4: audible at C5, band-limited away at G9 (level 9 holds harmonics <= 2)
+    let mut low = spectral_synth(&[(3, 1.0)], None);
+    low.note_on(60, 1.0);
+    let (l, _) = render_block(&mut low, 44100);
+    assert!(energy(&l) > 1.0, "{}", energy(&l));
+
+    let mut high = spectral_synth(&[(3, 1.0)], None);
+    high.note_on(127, 1.0);
+    let (h, _) = render_block(&mut high, 44100);
+    assert!(energy(&h) < energy(&l) * 0.01, "{} vs {}", energy(&h), energy(&l));
+}
+
+#[test]
+fn evolving_spectrum_decays_to_its_target() {
+    // harmonic 1 decays 60 dB in 0.1 s to 0: the first frames are loud, the later ones silent
+    let mut s = spectral_synth(&[(0, 1.0)], Some((0, 0.1)));
+    s.note_on(69, 1.0);
+    let (early, _) = render_block(&mut s, 4096);
+    // the span is 0.1 s: at 0.2 s the frame index is already at the last (silent) frame
+    let (_, _) = render_block(&mut s, 4410 * 2);
+    let (late, _) = render_block(&mut s, 4096);
+    let e = energy(&early);
+    let l = energy(&late);
+    assert!(e > 0.0);
+    assert!(l < e * 0.01, "early {e}, late {l}");
 }
 
 #[test]
@@ -716,4 +818,245 @@ fn kepler_chorus_stereo_spread_and_tail() {
     assert!(!s.idle());
     let _ = render_block(&mut s, 4096);
     assert!(s.idle());
+}
+
+// ---------------------------------------------------------------------------
+// Synth modulation wiring (`Instruments.cpp` controlTick/renderVoice): golden
+// first samples against an independent reference loop built from the public
+// modulation coefficients, plus behavioral checks per modulation source.
+
+fn wired_synth(mutate: impl Fn(&mut ChannelDef)) -> SynthInstrument {
+    use lynx_core::song::Waveform;
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Synth;
+    c.synth.osc[0].wave = Waveform::Sine;
+    c.synth.osc[0].level = 1.0;
+    c.synth.osc[1].level = 0.0;
+    c.synth.osc[2].level = 0.0;
+    c.synth.cutoff = 10000.0;
+    c.synth.attack = 0.0;
+    c.synth.decay = 0.0;
+    c.synth.sustain = 1.0;
+    c.synth.release = 0.01;
+    mutate(&mut c);
+    let mut s = SynthInstrument::new();
+    s.prepare(44100.0);
+    s.configure(&c, 120.0);
+    s
+}
+
+fn fast_sine_ref(phase: f64) -> f32 {
+    let x = ((if phase < 0.5 { phase } else { phase - 1.0 }) as f32) * 2.0;
+    let y = 4.0 * x * (1.0 - x.abs());
+    0.225 * (y * y.abs() - y) + y
+}
+
+fn freq_window(x: &[f32], start: usize, end: usize, sr: f64) -> f64 {
+    let mut crossings = 0usize;
+    for i in start + 1..end {
+        if (x[i - 1] < 0.0 && x[i] >= 0.0) || (x[i - 1] > 0.0 && x[i] <= 0.0) {
+            crossings += 1;
+        }
+    }
+    crossings as f64 * sr / (end - start) as f64 * 0.5
+}
+
+/// Reference scalar loop for a lone sine voice at key 69, vel 1, pan 0, no
+/// glide: C++ ADSR + optional pitch-env control tick + shared SVF + 0.3 gain.
+fn reference_sine(pitch_env: Option<ModCoefficients>, n: usize) -> Vec<f32> {
+    let sr = 44100.0;
+    let attack_step = (1.0 / (0.0005 * sr)) as f32;
+    let decay_coeff = decay_coefficient_ref(0.001, sr);
+    let mut filter = SvfCoefficients::default();
+    filter.set(10000.0, 0.0, sr, 0, false);
+    let (mut level, mut stage) = (0.0f32, 0);
+    let (mut phase, delta) = (0.0f64, 440.0 / sr);
+    let (mut low, mut band) = (0.0f32, 0.0f32);
+    let mut mod_state = ModState::default();
+    let mut countdown = 0i32;
+    let mut pitch_mul = 1.0f64;
+    let angle = 0.25 * std::f32::consts::PI;
+    let pan_l = angle.cos() * 1.41421356;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        match stage {
+            0 => {
+                level += attack_step;
+                if level >= 1.0 {
+                    level = 1.0;
+                    stage = 1;
+                }
+            }
+            1 => {
+                level = 1.0 + (level - 1.0) * decay_coeff;
+                if level - 1.0 < 0.001 {
+                    level = 1.0;
+                    stage = 2;
+                }
+            }
+            _ => {}
+        }
+        if let Some(env) = pitch_env {
+            env.advance(&mut mod_state);
+            countdown -= 1;
+            if countdown <= 0 {
+                countdown = 16;
+                let semitones = env.amount * mod_state.level;
+                pitch_mul = if semitones != 0.0 { (semitones as f64 / 12.0).exp2() } else { 1.0 };
+            }
+        }
+        let step = (delta * pitch_mul).min(0.49);
+        let sum = fast_sine_ref(phase);
+        phase += step;
+        if phase >= 1.0 {
+            phase -= 1.0;
+        }
+        let filtered = filter.process(sum, &mut low, &mut band);
+        out.push(filtered * (0.3 * level) * pan_l);
+    }
+    out
+}
+
+fn decay_coefficient_ref(seconds: f64, sr: f64) -> f32 {
+    (0.001f64.ln() / (seconds * sr)).exp() as f32
+}
+
+#[test]
+fn wired_synth_golden_no_modulation() {
+    let mut s = wired_synth(|_| {});
+    s.note_on(69, 1.0);
+    let (l, _) = render_block(&mut s, 256);
+    let want = reference_sine(None, 256);
+    for (i, (a, b)) in l.iter().zip(&want).enumerate() {
+        assert!((a - b).abs() < 1e-6, "sample {i}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn wired_synth_golden_pitch_env_control_tick() {
+    let env = || ModEnvelope { amount: 12.0, attack: 0.001, hold: 10.0, decay: 0.1, sustain: 1.0, release: 0.1, shape: 0 };
+    let mut s = wired_synth(|c| c.synth.pitch_env = env());
+    s.note_on(69, 1.0);
+    let (l, _) = render_block(&mut s, 512);
+    let want = reference_sine(Some(ModCoefficients::make(&env(), 44100.0)), 512);
+    for (i, (a, b)) in l.iter().zip(&want).enumerate() {
+        assert!((a - b).abs() < 1e-6, "sample {i}: {a} vs {b}");
+    }
+    // sustained pitch envelope holds the octave up (amount 12 semitones)
+    let mut s = wired_synth(|c| {
+        c.synth.pitch_env = ModEnvelope { attack: 0.005, hold: 10.0, ..env() };
+    });
+    s.note_on(69, 1.0);
+    let (l, _) = render_block(&mut s, 44100);
+    let f = freq_window(&l, 2000, 8000, 44100.0);
+    assert!((f - 880.0).abs() < 8.0, "{f}");
+}
+
+#[test]
+fn wired_synth_filter_env_keytrack_and_ladder() {
+    use lynx_core::song::Waveform;
+    let saw = |mutate: &dyn Fn(&mut ChannelDef)| {
+        let mut s = wired_synth(|c| {
+            c.synth.osc[0].wave = Waveform::Saw;
+            mutate(c);
+        });
+        s.note_on(69, 1.0);
+        render_block(&mut s, 8192).0
+    };
+    // filter envelope: +5 octaves held opens a 200 Hz cutoff right up
+    let dark = saw(&|c| c.synth.cutoff = 200.0);
+    let bright = saw(&|c| {
+        c.synth.cutoff = 200.0;
+        c.synth.filter_env = ModEnvelope { amount: 5.0, attack: 0.0005, hold: 10.0, decay: 0.1, sustain: 1.0, release: 0.1, shape: 0 };
+    });
+    assert!(energy(&bright) > energy(&dark) * 1.5, "{} vs {}", energy(&bright), energy(&dark));
+
+    // key tracking: at cutoff 400, key 96 (+4 octaves) is far brighter than key 48
+    let run_key = |key: i32| {
+        let mut s = wired_synth(|c| {
+            c.synth.osc[0].wave = Waveform::Saw;
+            c.synth.cutoff = 400.0;
+            c.synth.key_track = 1.0;
+        });
+        s.note_on(key, 1.0);
+        energy(&render_block(&mut s, 8192).0)
+    };
+    assert!(run_key(96) > run_key(48) * 1.5);
+
+    // ladder filter: finite, sounding, and different from the SVF at same cutoff
+    let plain = saw(&|c| c.synth.cutoff = 1000.0);
+    let ladder = saw(&|c| {
+        c.synth.cutoff = 1000.0;
+        c.synth.ladder = true;
+    });
+    assert!(ladder.iter().all(|x| x.is_finite()));
+    assert!(energy(&ladder) > 0.0);
+    let diff: f32 = plain.iter().zip(&ladder).map(|(a, b)| (a - b).abs()).sum();
+    assert!(diff > 0.01, "ladder should differ from SVF: {diff}");
+}
+
+#[test]
+fn wired_synth_lfo_cutoff_volume_and_block_invariance() {
+    use lynx_core::song::Waveform;
+    // cutoff LFO (square, 20 Hz) moves the filter: differs from static, finite
+    let run = |cutoff_lfo: bool, blocks: &[usize]| {
+        let mut s = wired_synth(|c| {
+            c.synth.osc[0].wave = Waveform::Saw;
+            c.synth.cutoff = 1000.0;
+            if cutoff_lfo {
+                c.synth.lfo[2] = ChannelLfo { amount: 1.0, period: 0.05, sync: false, shape: 2, delay: 0.0, attack: 0.0, global: false, seconds_timing: false };
+            }
+            c.synth.pitch_env = ModEnvelope { amount: 3.0, attack: 0.001, hold: 10.0, decay: 0.1, sustain: 1.0, release: 0.1, shape: 0 };
+        });
+        s.note_on(69, 1.0);
+        let mut out = Vec::new();
+        for &n in blocks {
+            out.extend(render_block(&mut s, n).0);
+        }
+        out
+    };
+    let lfo = run(true, &[512]);
+    let plain = run(false, &[512]);
+    assert!(lfo.iter().all(|x| x.is_finite()) && energy(&lfo) > 0.0);
+    let diff: f32 = lfo.iter().zip(&plain).map(|(a, b)| (a - b).abs()).sum();
+    assert!(diff > 0.01, "cutoff LFO should move the sound: {diff}");
+    // block-size invariance (no vibrato/tremolo): countdown state persists
+    assert_eq!(run(true, &[512]), run(true, &[1, 7, 16, 64, 424]));
+
+    // volume LFO: gain ramps between 1±0.9 every tick, energy drops vs plain
+    let vol_run = |on: bool| {
+        let mut s = wired_synth(|c| {
+            if on {
+                c.synth.lfo[1] = ChannelLfo { amount: 0.9, period: 0.1, sync: false, shape: 2, delay: 0.0, attack: 0.0, global: false, seconds_timing: false };
+            }
+        });
+        s.note_on(69, 1.0);
+        render_block(&mut s, 8192).0
+    };
+    assert!(energy(&vol_run(true)) < energy(&vol_run(false)) * 0.95);
+}
+
+#[test]
+fn wired_synth_sweep_vibrato_and_mono() {
+    // sweep + vibrato sound, differ from plain, and the voice still ends
+    let mut s = wired_synth(|c| {
+        c.synth.sweep = 2.0;
+        c.synth.sweep_time = 0.01;
+        c.synth.vibrato_cents = 50.0;
+    });
+    s.note_on(69, 1.0);
+    let (l, _) = render_block(&mut s, 4096);
+    assert!(l.iter().all(|x| x.is_finite()) && energy(&l) > 0.0);
+    s.note_off(69);
+    let _ = render_block(&mut s, 44100);
+    assert!(s.idle());
+
+    // mono: a second note retakes the sounding voice at its own pitch
+    let mut s = wired_synth(|c| c.synth.mono = true);
+    s.note_on(60, 1.0);
+    let _ = render_block(&mut s, 2048);
+    s.note_on(72, 1.0);
+    let (l, _) = render_block(&mut s, 8192);
+    let f = freq_window(&l, 2000, 8000, 44100.0);
+    assert!((f - 523.25).abs() < 8.0, "{f}");
 }

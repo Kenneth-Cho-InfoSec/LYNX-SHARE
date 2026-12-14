@@ -6,9 +6,17 @@
 //! file in this batch, `MediaPack`, is likewise already ported in `lynx-engine-host` and is
 //! re-exported from there. See `PORTING.md`.
 
+// Lets the unit tests below import the crate by its own name, as consumers do.
+extern crate self as lynx_engine_i;
+
 pub use lynx_core_j::{adr_cycle, tempo_map, video_media, video_media_os, video_player_view, video_tracks};
 // dialogue_align / video_player are this crate's shim modules over lynx-core-j's.
 pub mod dialogue_align;
+pub mod dvs;
+pub mod preview_tempo;
+pub mod smart_tempo;
+pub mod tempo_dialog;
+pub mod tempo_markers;
 pub mod video_player;
 
 /// `src/engine/MediaPack.{h,cpp}` (already ported in `lynx-engine-host`).

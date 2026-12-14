@@ -126,6 +126,111 @@ pub fn accept_detection(
     }
 }
 
+/// What `find` does next: use the tempo the name / ACID gave, ask the detector, or play as is
+/// (`previewtempo::find`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TempoLookup {
+    Use(Found),
+    Detect,
+    None,
+}
+
+/// `quick`, then `detect` when the audio is worth it.
+pub fn find_tempo(quick: Found, worth_detecting: bool) -> TempoLookup {
+    if quick.bpm > 0.0 {
+        TempoLookup::Use(quick)
+    } else if worth_detecting {
+        TempoLookup::Detect
+    } else {
+        TempoLookup::None
+    }
+}
+
+/// A tempo detector's raw result (`tempodetect::Result`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Detection {
+    pub bpm: f64,
+    pub confidence: f64,
+    /// The number of whole beats the file spans at `bpm`.
+    pub beats: f64,
+}
+
+/// quick(), then detect() (`previewtempo::find`).
+/// `detect` runs only when [`quick`] found nothing and the audio is worth analysing.
+pub fn find<F>(frames: usize, sample_rate: f64, acid_beats: f32, name: &str, detect: F) -> Found
+where
+    F: FnOnce() -> Detection,
+{
+    let q = quick(frames, sample_rate, acid_beats, name);
+    if q.bpm > 0.0 {
+        return q;
+    }
+    if !worth_detecting(frames, sample_rate) {
+        return Found::default();
+    }
+    let d = detect();
+    accept_detection(frames, sample_rate, d.bpm, d.confidence, d.beats)
+}
+
+/// What a preview does (`AudioEngine::previewFile`'s in-time branch).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PreviewAction {
+    /// Play the file as it is (no tempo, or not in time).
+    Play,
+    /// Start it now, stretched by `ratio` (1 = no stretch); `reused_stretch` when a stretched
+    /// sample of that ratio was already made.
+    StartInTime { ratio: f64, reused_stretch: bool },
+    /// The tempo detection and / or the stretch run off the message thread.
+    Prepare,
+}
+
+/// The preview's state: the switch, the file's cheap tempo, its cached analysis and the project.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewInput {
+    pub preview_in_time: bool,
+    pub has_sample: bool,
+    /// [`quick`]'s answer.
+    pub quick: Found,
+    /// The tempo found for this file before (None: never analysed).
+    pub cached_tempo: Option<Found>,
+    pub worth_detecting: bool,
+    pub project_bpm: f64,
+    /// A stretched sample of this file's ratio is kept.
+    pub has_cached_stretch: bool,
+}
+
+/// The preview's next step: play it, start it in time, or prepare it on the worker. A file known
+/// to have no tempo plays as it is; an unknown one that is worth detecting is prepared.
+pub fn preview_action(i: PreviewInput) -> PreviewAction {
+    if !i.preview_in_time || !i.has_sample {
+        return PreviewAction::Play;
+    }
+    let mut found = i.quick;
+    let mut known = found.bpm > 0.0;
+    if !known {
+        if let Some(cached) = i.cached_tempo {
+            found = cached;
+            known = true;
+        }
+    }
+    if !known && !i.worth_detecting {
+        return PreviewAction::Play;
+    }
+    let ratio = stretch_ratio(found.bpm, i.project_bpm);
+    if known {
+        if found.bpm <= 0.0 {
+            return PreviewAction::Play; // analysed before: no tempo
+        }
+        if ratio == 1.0 {
+            return PreviewAction::StartInTime { ratio, reused_stretch: false };
+        }
+        if i.has_cached_stretch {
+            return PreviewAction::StartInTime { ratio, reused_stretch: true };
+        }
+    }
+    PreviewAction::Prepare
+}
+
 /// The stretch that brings a file of `file_bpm` to `project_bpm`: output length / input length
 /// (`previewtempo::stretchRatio`).
 ///
@@ -266,5 +371,115 @@ mod tests {
         assert_eq!(accept_detection(44100 * 4, 44100.0, 120.0, 0.9, 8.3).bpm, 0.0);
         // Too few beats
         assert_eq!(accept_detection(44100 * 2, 44100.0, 90.0, 0.9, 3.0).bpm, 0.0);
+    }
+
+    #[test]
+    fn audiox190aq_find_uses_the_cheap_tempo_then_detects() {
+        let named = Found { bpm: 128.0, source: Source::Name };
+        assert_eq!(find_tempo(named, false), TempoLookup::Use(named));
+        assert_eq!(find_tempo(named, true), TempoLookup::Use(named));
+        assert_eq!(find_tempo(Found::default(), true), TempoLookup::Detect);
+        assert_eq!(find_tempo(Found::default(), false), TempoLookup::None);
+    }
+
+    #[test]
+    fn audiox190aq_preview_action_follows_the_in_time_branches() {
+        let base = PreviewInput {
+            preview_in_time: true,
+            has_sample: true,
+            quick: Found::default(),
+            cached_tempo: None,
+            worth_detecting: true,
+            project_bpm: 140.0,
+            has_cached_stretch: false,
+        };
+        // the switch off or no sample: play as it is
+        assert_eq!(preview_action(PreviewInput { preview_in_time: false, ..base }), PreviewAction::Play);
+        assert_eq!(preview_action(PreviewInput { has_sample: false, ..base }), PreviewAction::Play);
+        // no tempo anywhere and not worth detecting: play as it is
+        assert_eq!(preview_action(PreviewInput { worth_detecting: false, ..base }), PreviewAction::Play);
+        // no tempo anywhere but worth detecting: the worker
+        assert_eq!(preview_action(base), PreviewAction::Prepare);
+        // a tempo from the name, already the project's: start at once, no stretch
+        let at_tempo = PreviewInput { quick: Found { bpm: 140.0, source: Source::Name }, ..base };
+        assert_eq!(preview_action(at_tempo), PreviewAction::StartInTime { ratio: 1.0, reused_stretch: false });
+        // within 0.1 % is the same
+        let near = PreviewInput { quick: Found { bpm: 140.1, source: Source::Name }, ..base };
+        assert_eq!(preview_action(near), PreviewAction::StartInTime { ratio: 1.0, reused_stretch: false });
+        // a tempo to stretch to, no stretched sample kept: the worker
+        let stretch = PreviewInput { quick: Found { bpm: 174.0, source: Source::Name }, ..base };
+        assert_eq!(preview_action(stretch), PreviewAction::Prepare);
+        // the same with a kept stretched sample: start now, reusing it
+        let reused = PreviewInput { has_cached_stretch: true, ..stretch };
+        assert_eq!(preview_action(reused), PreviewAction::StartInTime { ratio: 174.0 / 140.0, reused_stretch: true });
+        // a cached analysis is used when the name gives none
+        let cached = PreviewInput { cached_tempo: Some(Found { bpm: 90.0, source: Source::Detected }), ..base };
+        assert_eq!(preview_action(cached), PreviewAction::Prepare);
+        let cached_reused = PreviewInput { has_cached_stretch: true, ..cached };
+        // 90 in 140 folds a double-time up (the ratio passes 1.5's octave fold)
+        assert_eq!(preview_action(cached_reused), PreviewAction::StartInTime { ratio: 180.0 / 140.0, reused_stretch: true });
+        // analysed before and no tempo found: play as it is
+        let none_before = PreviewInput { cached_tempo: Some(Found::default()), ..base };
+        assert_eq!(preview_action(none_before), PreviewAction::Play);
+    }
+
+    #[test]
+    fn audiox190aq_preview_tempo_detected_only_for_loops() {
+        // 4-bar drum loop, no name tempo: detection is used.
+        let frames = (44100.0_f64 * 16.0 * 60.0 / 120.0).round() as usize; // 16 beats at 120 BPM
+        let found = find(frames, 44100.0, 0.0, "Drums.wav", || Detection {
+            bpm: 120.0,
+            confidence: 0.9,
+            beats: 16.0,
+        });
+        assert_eq!(found.source, Source::Detected);
+        assert!((found.bpm - 120.0).abs() < 0.3);
+
+        let slow_frames = (48000.0_f64 * 16.0 * 60.0 / 90.0).round() as usize;
+        let slow = find(slow_frames, 48000.0, 0.0, "Groove.wav", || Detection {
+            bpm: 90.0,
+            confidence: 0.9,
+            beats: 16.0,
+        });
+        assert!((slow.bpm - 90.0).abs() < 0.3);
+
+        // not a loop of whole beats (a tail after it): detector says 8.3 beats -> rejected
+        let tail_frames = (44100.0_f64 * (8.0 * 60.0 / 120.0 + 0.7)).round() as usize;
+        let tail = find(tail_frames, 44100.0, 0.0, "Tail.wav", || Detection {
+            bpm: 120.0,
+            confidence: 0.9,
+            beats: 8.3,
+        });
+        assert_eq!(tail.bpm, 0.0);
+
+        // a decaying tone: no clear pulse
+        let tone = find(44100 * 3, 44100.0, 0.0, "Bell.wav", || Detection {
+            bpm: 110.0,
+            confidence: 0.1,
+            beats: 6.0,
+        });
+        assert_eq!(tone.bpm, 0.0);
+
+        // silence: detector returns nothing useful
+        let silence = find(44100 * 4, 44100.0, 0.0, "Nothing.wav", || Detection::default());
+        assert_eq!(silence.bpm, 0.0);
+
+        // quick tempo wins, detector not consulted
+        let mut called = false;
+        let named = find(96000, 48000.0, 0.0, "Loop 90 bpm.wav", || {
+            called = true;
+            Detection { bpm: 120.0, confidence: 1.0, beats: 4.0 }
+        });
+        assert_eq!(named, Found { bpm: 90.0, source: Source::Name });
+        assert!(!called);
+
+        // too short / too long to analyse: detector not consulted
+        let mut called_short = false;
+        let short = find(48000, 48000.0, 0.0, "Hit.wav", || {
+            called_short = true;
+            Detection { bpm: 120.0, confidence: 1.0, beats: 2.0 }
+        });
+        assert_eq!(short.bpm, 0.0);
+        assert!(!called_short);
     }
 }

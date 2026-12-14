@@ -108,6 +108,15 @@ fn as_bool(v: Option<&Json>, default: bool) -> bool {
     v.and_then(Json::as_bool).unwrap_or(default)
 }
 
+// A uid as the C++ `uidFrom`: a hex string, or a number for older documents.
+fn uid_from_json(v: Option<&Json>) -> u64 {
+    match v {
+        Some(Json::String(s)) => lynx_core::song::session_ids::from_hex(s),
+        Some(j) => j.as_f64().unwrap_or(0.0).max(0.0) as u64,
+        None => 0,
+    }
+}
+
 fn as_str(v: Option<&Json>) -> String {
     v.and_then(Json::as_str).unwrap_or("").to_owned()
 }
@@ -462,8 +471,14 @@ fn sampler_from_json(v: &Json, s: &mut SamplerSettings) {
     s.gain_db = clamp(as_f64(get(v, "gain"), s.gain_db as f64), -24.0, 24.0) as f32;
     s.porta = as_bool(get(v, "porta"), s.porta);
     s.porta_beats = clamp(as_f64(get(v, "portaBeats"), s.porta_beats as f64), 0.0, 4.0) as f32;
-    s.loop_start = as_i64(get(v, "loopStart"), s.loop_start).max(0);
-    s.loop_end = as_i64(get(v, "loopEnd"), s.loop_end).max(0);
+    if get(v, "loopStart").is_some() && get(v, "loopEnd").is_some() {
+        let a = as_i64(get(v, "loopStart"), -1);
+        let b = as_i64(get(v, "loopEnd"), -1);
+        if a >= 0 && b >= a {
+            s.loop_start = a;
+            s.loop_end = b;
+        }
+    }
     s.region_start = clamp(as_f64(get(v, "regionStart"), s.region_start as f64), 0.0, 1.0) as f32;
     s.region_end = clamp(as_f64(get(v, "regionEnd"), s.region_end as f64), 0.0, 1.0) as f32;
     s.start_offset = clamp(as_f64(get(v, "startOffset"), s.start_offset as f64), 0.0, 1.0) as f32;
@@ -1739,7 +1754,7 @@ fn launch_mode_from(i: i64) -> LaunchMode {
     }
 }
 
-fn clip_grid_to_json(g: &ClipGrid) -> Json {
+fn clip_grid_to_json(g: &ClipGrid, envelopes: Option<&[i32]>) -> Json {
     let scenes: Vec<Json> = g
         .scenes
         .iter()
@@ -1779,7 +1794,7 @@ fn clip_grid_to_json(g: &ClipGrid) -> Json {
     let clips: Vec<Json> = g
         .clips
         .iter()
-        .map(|c| obj(vec![("slot", integer(c.grid_slot as i64)), ("clip", clip_to_json(c))]))
+        .map(|c| obj(vec![("slot", integer(c.grid_slot as i64)), ("clip", clip_to_json_with(c, envelopes))]))
         .collect();
     obj(vec![
         ("quant", integer(launch_quant_value(g.global_quant))),
@@ -1801,7 +1816,7 @@ fn clip_grid_to_json(g: &ClipGrid) -> Json {
     ])
 }
 
-fn clip_grid_from_json(v: Option<&Json>) -> Option<ClipGrid> {
+fn clip_grid_from_json(v: Option<&Json>, counts: ClipCounts, envelope_count: usize) -> Option<ClipGrid> {
     let v = v?;
     let mut g = ClipGrid {
         global_quant: launch_quant_from(as_i64(get(v, "quant"), 5)),
@@ -1848,14 +1863,14 @@ fn clip_grid_from_json(v: Option<&Json>) -> Option<ClipGrid> {
         }
         slots.push(slot);
     }
-    g.slots = slots;
     g.mixer_view = mixer_view_from(get(v, "mixerView"));
     match get(v, "cue") {
         // The C++ object form.
         Some(cue) if cue.as_object().is_some() => {
             g.cue = SessionCue {
                 cue_mode: as_bool(get(cue, "mode"), false),
-                out: as_i64(get(cue, "out"), -1).clamp(-1, 255) as i32,
+                out: as_i64(get(cue, "out"), lynx_core::song::project::OUTPUT_DEFAULT as i64)
+                    .clamp(lynx_core::song::project::OUTPUT_DEFAULT as i64, 255) as i32,
                 out_mode: output_mode_from(as_i64(get(cue, "outMode"), 0)),
                 volume: clamp(as_f64(get(cue, "volume"), 0.85), 0.0, 1.0) as f32,
             };
@@ -1864,7 +1879,8 @@ fn clip_grid_from_json(v: Option<&Json>) -> Option<ClipGrid> {
         Some(Json::Array(cue)) if cue.len() >= 4 => {
             g.cue = SessionCue {
                 cue_mode: cue[0].loose_bool(),
-                out: cue[1].loose_f64() as i32,
+                out: (cue[1].loose_f64() as i64)
+                    .clamp(lynx_core::song::project::OUTPUT_DEFAULT as i64, 255) as i32,
                 out_mode: output_mode_from(cue[2].loose_f64() as i64),
                 volume: cue[3].loose_f64() as f32,
             };
@@ -1876,12 +1892,16 @@ fn clip_grid_from_json(v: Option<&Json>) -> Option<ClipGrid> {
     // entries name their slot with `slot`.
     for c in list(get(v, "clips")) {
         let Some(clip_json) = get(c, "clip") else { continue };
-        let single = match clip_json {
-            Json::Array(items) if items.first().and_then(Json::as_array).is_some() => items.first(),
-            other => Some(other),
+        let entries: Vec<Json> = match clip_json {
+            Json::Array(items) if items.first().and_then(Json::as_array).is_some() => items.clone(),
+            other => vec![other.clone()],
         };
-        let Some(clip_json) = single else { continue };
-        let Some(mut clip) = clip_from_json(clip_json) else { continue };
+        // The C++ `clipGridFromVar` keeps the entry only when its clip list reads as exactly one clip.
+        let kept = clips_from_json(&entries, counts, envelope_count);
+        if kept.len() != 1 {
+            continue;
+        }
+        let mut clip = kept.into_iter().next().unwrap().1;
         if get(c, "scene").is_some() {
             let scene = as_i64(get(c, "scene"), 0).clamp(0, 4095) as i32;
             let mut slot = ClipGridSlot {
@@ -1919,6 +1939,7 @@ fn clip_grid_from_json(v: Option<&Json>) -> Option<ClipGrid> {
         }
         g.clips.push(clip);
     }
+    g.slots = slots;
     if g.scenes.is_empty() {
         g.scenes.push(ClipGridScene::default());
     }
@@ -1954,25 +1975,32 @@ fn clip_notes_rows(clips: &[Clip], notes: &[String]) -> Vec<Json> {
         .collect()
 }
 
-fn apply_clip_notes(rows: Option<&Json>, clips: &mut [Clip], notes: &mut Vec<String>) {
+/// The C++ `clipNotesFromVar`: rows key by the clip's index in the list as saved
+/// (`sourceIndex` from `clipsFromVar`), so a note stays on its clip when invalid
+/// clips ahead of it were skipped; the last row for an index wins.
+fn apply_clip_notes_saved(rows: Option<&Json>, pairs: &mut [(usize, Clip)], notes: &mut Vec<String>) {
+    let mut texts: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
     for row in list(rows) {
         if let Json::Array(a) = row {
             if a.len() >= 2 && a[1].as_str().is_some() {
-                let text = a[1].loose_str().to_owned();
+                let text = a[1].loose_str();
                 if !text.is_empty() {
-                    if let Some(clip) = clips.get_mut(a[0].loose_f64() as usize) {
-                        if notes.len() < 0xffff {
-                            notes.push(text);
-                            clip.note = notes.len() as u16;
-                        }
-                    }
+                    texts.insert(a[0].loose_f64() as i64, text.to_owned());
                 }
+            }
+        }
+    }
+    for (saved, clip) in pairs.iter_mut() {
+        if let Some(text) = texts.get(&(*saved as i64)) {
+            if notes.len() < 0xffff {
+                notes.push(text.clone());
+                clip.note = notes.len() as u16;
             }
         }
     }
 }
 
-fn playlist_tracks_to_json(tracks: &[PlaylistTrack], clip_notes: &[String]) -> Json {
+fn playlist_tracks_to_json(tracks: &[PlaylistTrack], clip_notes: &[String], envelopes: Option<&[i32]>) -> Json {
     arr(tracks
         .iter()
         .map(|t| {
@@ -1983,7 +2011,7 @@ fn playlist_tracks_to_json(tracks: &[PlaylistTrack], clip_notes: &[String]) -> J
                     obj(vec![
                         ("name", text(&v.name)),
                         ("hasChain", flag(v.has_chain)),
-                        ("clips", arr(v.clips.iter().map(clip_to_json).collect())),
+                        ("clips", arr(v.clips.iter().map(|c| clip_to_json_with(c, envelopes)).collect())),
                         ("clipNotes", arr(clip_notes_rows(&v.clips, clip_notes))),
                         ("lanes", arr(v.lanes.iter().map(|l| arr(vec![integer(l.automation as i64), integer(l.height as i64)])).collect())),
                         ("chain", arr(v.chain.iter().map(effect_to_json).collect())),
@@ -2023,7 +2051,7 @@ fn playlist_tracks_to_json(tracks: &[PlaylistTrack], clip_notes: &[String]) -> J
         .collect())
 }
 
-fn playlist_tracks_from_json(v: Option<&Json>, clip_notes: &mut Vec<String>) -> Vec<PlaylistTrack> {
+fn playlist_tracks_from_json(v: Option<&Json>, clip_notes: &mut Vec<String>, counts: ClipCounts, envelope_count: usize) -> Vec<PlaylistTrack> {
     let mut out = Vec::new();
     for t in list(v) {
         let mut track = PlaylistTrack {
@@ -2066,12 +2094,9 @@ fn playlist_tracks_from_json(v: Option<&Json>, clip_notes: &mut Vec<String>) -> 
                 has_chain: as_bool(get(v, "hasChain"), false),
                 ..TrackVersion::default()
             };
-            for c in list(get(v, "clips")) {
-                if let Some(clip) = clip_from_json(c) {
-                    version.clips.push(clip);
-                }
-            }
-            apply_clip_notes(get(v, "clipNotes").or_else(|| get(v, "playlistClipNotes")), &mut version.clips, clip_notes);
+            let mut pairs = clips_from_json(list(get(v, "clips")), counts, envelope_count);
+            apply_clip_notes_saved(get(v, "clipNotes").or_else(|| get(v, "playlistClipNotes")), &mut pairs, clip_notes);
+            version.clips = pairs.into_iter().map(|(_, c)| c).collect();
             for l in list(get(v, "lanes")) {
                 let Json::Array(a) = l else { continue };
                 if a.len() >= 2 {
@@ -2093,7 +2118,7 @@ fn playlist_tracks_from_json(v: Option<&Json>, clip_notes: &mut Vec<String>) -> 
 /// The C++ root rows this port's own `playlistTracks` objects do not carry: track versions
 /// (`playlistTrackVersions`; the active version holds only its name), locks and own-clips flags,
 /// and track notes (`playlistTrackNotes`).
-fn playlist_versions_from_root(root: &Json, tracks: &mut Vec<PlaylistTrack>, clip_notes: &mut Vec<String>) {
+fn playlist_versions_from_root(root: &Json, tracks: &mut Vec<PlaylistTrack>, clip_notes: &mut Vec<String>, counts: ClipCounts, envelope_count: usize) {
     for row in list(get(root, "playlistTrackVersions")) {
         let index = as_i64(get(row, "track"), -1);
         let versions = list(get(row, "versions"));
@@ -2111,13 +2136,12 @@ fn playlist_versions_from_root(root: &Json, tracks: &mut Vec<PlaylistTrack>, cli
         for (v, o) in versions.iter().enumerate() {
             let mut version = TrackVersion { name: as_str(get(o, "name")), ..TrackVersion::default() };
             if v as i32 != track.active_version {
-                for c in list(get(o, "clips")) {
-                    if let Some(mut clip) = clip_from_json(c) {
-                        clip.track = index as i32;
-                        version.clips.push(clip);
-                    }
+                let mut pairs = clips_from_json(list(get(o, "clips")), counts, envelope_count);
+                for (_, clip) in pairs.iter_mut() {
+                    clip.track = index as i32;
                 }
-                apply_clip_notes(get(o, "playlistClipNotes"), &mut version.clips, clip_notes);
+                apply_clip_notes_saved(get(o, "playlistClipNotes"), &mut pairs, clip_notes);
+                version.clips = pairs.into_iter().map(|(_, c)| c).collect();
                 for l in list(get(o, "lanes")) {
                     if let Json::Array(a) = l {
                         if !a.is_empty() {
@@ -3159,7 +3183,15 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
         root.push(("chanceSeed", integer(song.chance_seed as i64)));
     }
     if song.next_uid != 0 {
-        root.push(("nextUid", integer(song.next_uid as i64)));
+        root.push(("nextUid", text(&lynx_core::song::session_ids::to_hex(song.next_uid))));
+    }
+    if song.arrangements.iter().any(|a| a.uid != 0) {
+        let ids: Vec<Json> = song
+            .arrangements
+            .iter()
+            .map(|a| text(&lynx_core::song::session_ids::to_hex(a.uid)))
+            .collect();
+        root.push(("arrangementUids", arr(ids)));
     }
     root.push(("masterPitch", number(song.master_pitch as f64)));
     root.push(("mainVolume", number(song.main_volume as f64)));
@@ -3196,7 +3228,31 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     let patterns: Vec<Json> = song.patterns.iter().map(pattern_to_json).collect();
     root.push(("patterns", arr(patterns)));
 
-    let clips: Vec<Json> = song.playlist.iter().map(clip_to_json).collect();
+    let mut envelope_count = 0;
+    let mut envelope_remap = lynx_core::song::clipenv::used_order(song, Some(&mut envelope_count));
+    // The C++ `usedOrder` visits every stored clip list (`forEachClipList`), track
+    // versions included; core's copy stops at the grid. Extend it in the same order:
+    // grid first (core already did), then each track's versions. This port's own
+    // shape also writes the active version's clips, so scan every version here.
+    for track in &song.playlist_tracks {
+        for version in &track.versions {
+            for c in &version.clips {
+                if c.kind == ClipKind::Audio
+                    && c.envelope >= 0
+                    && (c.envelope as usize) < envelope_remap.len()
+                    && envelope_remap[c.envelope as usize] < 0
+                {
+                    envelope_remap[c.envelope as usize] = envelope_count;
+                    envelope_count += 1;
+                }
+            }
+        }
+    }
+    let envelopes: Option<&[i32]> = if envelope_count > 0 { Some(&envelope_remap) } else { None };
+    if let Some(remap) = envelopes {
+        root.push(("clipEnvelopes", clip_envelopes_to_json(song, remap, envelope_count)));
+    }
+    let clips: Vec<Json> = song.playlist.iter().map(|c| clip_to_json_with(c, envelopes)).collect();
     root.push(("playlist", arr(clips)));
     let playlist_notes = clip_notes_rows(song.playlist.as_slice(), &song.clip_notes);
     if !playlist_notes.is_empty() {
@@ -3236,10 +3292,10 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
         root.push(("session", session_to_json(&song.session)));
     }
     if let Some(grid) = &song.clip_grid {
-        root.push(("clipGrid", clip_grid_to_json(grid)));
+        root.push(("clipGrid", clip_grid_to_json(grid, envelopes)));
     }
     if !song.playlist_tracks.is_empty() {
-        root.push(("playlistTracks", playlist_tracks_to_json(&song.playlist_tracks, &song.clip_notes)));
+        root.push(("playlistTracks", playlist_tracks_to_json(&song.playlist_tracks, &song.clip_notes, envelopes)));
     }
     if !song.modulators.is_empty() {
         root.push(("modulators", modulators_to_json(&song.modulators)));
@@ -3258,6 +3314,7 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     if !song.project_id.is_empty() {
         root.push(("projectId", text(&song.project_id)));
     }
+    root.push(("clipFadesPerClip", flag(true)));
     json_text(&obj(root))
 }
 
@@ -3480,10 +3537,24 @@ fn pattern_to_json(p: &Pattern) -> Json {
             arr(p.channel_loops.iter().map(|l| arr(vec![integer(l.channel as i64), integer(l.setting as i64)])).collect()),
         ));
     }
-    let notes: Vec<Json> = p.notes.iter().map(note_to_json).collect();
+    let mut held = Vec::new();
+    let notes: Vec<Json> = p
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            if n.held {
+                held.push(integer(i as i64));
+            }
+            note_to_json(n)
+        })
+        .collect();
     o.push(("notes", arr(notes)));
+    if !held.is_empty() {
+        o.push(("heldNotes", arr(held)));
+    }
     if !p.auto_notes.is_empty() {
-        o.push(("autoNotes", arr(p.auto_notes.iter().map(note_to_json).collect())));
+        o.push(("autoNotes", arr(p.auto_notes.iter().map(auto_note_to_json).collect())));
     }
     if !p.events.is_empty() {
         o.push(("events", pattern_events_to_json(&p.events)));
@@ -3503,7 +3574,7 @@ fn pattern_to_json(p: &Pattern) -> Json {
     obj(o)
 }
 
-fn pattern_from_json(v: &Json) -> Pattern {
+fn pattern_from_json(v: &Json, channel_count: usize) -> Pattern {
     let mut p = Pattern::default();
     p.name = as_str(get(v, "name"));
     p.length_ticks = as_i64(get(v, "length"), 0).max(0);
@@ -3529,20 +3600,124 @@ fn pattern_from_json(v: &Json) -> Pattern {
             });
         }
     }
-    for n in list(get(v, "notes")) {
-        if let Some(note) = note_from_json(n) {
-            p.notes.push(note);
+    let mut held_at: Vec<i64> = list(get(v, "heldNotes")).iter().map(|x| x.loose_f64() as i64).collect();
+    held_at.sort_unstable();
+    for (note_at, n) in list(get(v, "notes")).iter().enumerate() {
+        if let Some(mut note) = note_from_json(n) {
+            note.held = held_at.binary_search(&(note_at as i64)).is_ok();
+            if note.channel >= 0 && (note.channel as usize) < channel_count {
+                p.notes.push(note);
+            }
         }
     }
     for n in list(get(v, "autoNotes")) {
-        if let Some(note) = note_from_json(n) {
-            p.auto_notes.push(note);
+        let Some(items) = n.as_array() else { continue };
+        if items.len() < 5 || as_i64(Some(&items[2]), -1) < 0 {
+            continue;
         }
+        let mut note = Note::default();
+        note.start = as_i64(Some(&items[0]), 0).max(0);
+        note.length = as_i64(Some(&items[1]), 0).max(0);
+        note.channel = as_i64(Some(&items[2]), 0) as i32;
+        note.key = clamp(as_i64(Some(&items[3]), 60) as f64, 0.0, 127.0) as i32;
+        note.velocity = clamp(as_f64(Some(&items[4]), 0.78), 0.0, 1.0) as f32;
+        note.muted = items.len() >= 6 && as_bool(Some(&items[5]), false);
+        p.auto_notes.push(note);
     }
     p.events = pattern_events_from_json(get(v, "events"));
     markers_from_json(v, &mut p.markers);
     p.sort_notes();
     p
+}
+
+fn auto_note_to_json(n: &Note) -> Json {
+    let mut values = vec![
+        integer(n.start),
+        integer(n.length),
+        integer(n.channel as i64),
+        integer(n.key as i64),
+        number(n.velocity as f64),
+    ];
+    if n.muted {
+        values.push(flag(true));
+    }
+    arr(values)
+}
+
+fn curve_point_to_json(pt: &AutomationPoint) -> Json {
+    let mut p = vec![integer(pt.tick), number(pt.value as f64)];
+    if pt.mode == AutomationPoint::LEGACY_CURVE || (pt.mode == 0 && pt.tension == 0.0) {
+        p.push(number(pt.tension as f64));
+    } else {
+        p.push(number(pt.tension as f64));
+        p.push(integer(pt.mode as i64));
+    }
+    arr(p)
+}
+
+fn curve_point_from_json(pt: &Json) -> Option<AutomationPoint> {
+    let items = match pt {
+        Json::Array(items) if items.len() >= 2 => items,
+        _ => return None,
+    };
+    let tension = if items.len() >= 3 { clamp(items[2].loose_f64(), -1.0, 1.0) as f32 } else { 0.0 };
+    let mode = if items.len() >= 4 {
+        clamp(items[3].loose_f64(), 0.0, (lynx_core::flcurve::MODE_COUNT - 1) as f64) as u8
+    } else if items.len() >= 3 && items[2].loose_f64() != 0.0 {
+        AutomationPoint::LEGACY_CURVE
+    } else {
+        0
+    };
+    Some(AutomationPoint {
+        tick: items[0].loose_f64() as i64,
+        value: clamp(items[1].loose_f64(), 0.0, 1.0) as f32,
+        tension,
+        mode,
+    })
+}
+
+fn curve_points_from_json(v: Option<&Json>) -> Vec<AutomationPoint> {
+    let mut out: Vec<AutomationPoint> = list(v).iter().filter_map(curve_point_from_json).collect();
+    out.sort_by_key(|p| p.tick);
+    out
+}
+
+fn clip_envelopes_to_json(song: &Song, remap: &[i32], count: i32) -> Json {
+    let mut used: Vec<Option<&lynx_core::song::links::ClipEnvelope>> = vec![None; count.max(0) as usize];
+    for (i, target) in remap.iter().enumerate() {
+        if *target >= 0 && (*target as usize) < used.len() {
+            used[*target as usize] = song.clip_envelopes.get(i);
+        }
+    }
+    arr(used
+        .iter()
+        .map(|e| {
+            let mut o = Vec::new();
+            if let Some(e) = e {
+                if !e.volume.is_empty() {
+                    o.push(("volume", arr(e.volume.iter().map(curve_point_to_json).collect())));
+                }
+                if !e.pan.is_empty() {
+                    o.push(("pan", arr(e.pan.iter().map(curve_point_to_json).collect())));
+                }
+                if e.shown != 0 {
+                    o.push(("shown", integer(e.shown as i64)));
+                }
+            }
+            obj(o)
+        })
+        .collect())
+}
+
+fn clip_envelopes_from_json(v: Option<&Json>) -> Vec<lynx_core::song::links::ClipEnvelope> {
+    list(v)
+        .iter()
+        .map(|o| lynx_core::song::links::ClipEnvelope {
+            volume: curve_points_from_json(get(o, "volume")),
+            pan: curve_points_from_json(get(o, "pan")),
+            shown: clamp(as_i64(get(o, "shown"), 0) as f64, 0.0, 2.0) as u8,
+        })
+        .collect()
 }
 
 fn note_to_json(n: &Note) -> Json {
@@ -3553,12 +3728,62 @@ fn note_to_json(n: &Note) -> Json {
         integer(n.key as i64),
         number(n.velocity as f64),
     ];
-    if n.pan != 0.0 || n.fine_pitch != 0.0 || n.muted || n.slide || n.porta {
+    // The C++ `chanced` uses exactNumbers (always true for remote snapshots).
+    let extended = n.ratchets != 0 || n.ratchet_velocity != 0.0 || n.condition != 0 || n.cycle != 0 || n.cycle_mask != 0;
+    let repeated = n.repeat != 0 || extended;
+    let curved = n.curves.has();
+    let chanced = n.has_chance() || n.chance_one || curved || repeated;
+    let extra = n.release != 0.5 || n.mod_x != 0.5 || n.mod_y != 0.5 || n.colour != 0 || n.group != 0 || chanced;
+    if n.pan != 0.0 || n.fine_pitch != 0.0 || n.muted || n.slide || n.porta || extra {
         values.push(number(n.pan as f64));
         values.push(number(n.fine_pitch as f64));
         values.push(flag(n.muted));
         values.push(flag(n.slide));
-        values.push(flag(n.porta));
+        if n.porta || extra {
+            values.push(flag(n.porta));
+        }
+        if extra {
+            values.push(number(n.release as f64));
+            values.push(number(n.mod_x as f64));
+            values.push(number(n.mod_y as f64));
+        }
+        if n.colour != 0 || n.group != 0 || chanced {
+            values.push(integer(n.colour as i64));
+        }
+        if n.group != 0 || chanced {
+            values.push(integer(n.group as i64));
+        }
+        if chanced {
+            values.push(number(n.chance as f64));
+            values.push(number(n.velocity_range as f64));
+            values.push(integer(n.chance_group as i64));
+            values.push(flag(n.chance_one));
+        }
+        if curved {
+            let c = n.curves.get().unwrap();
+            let mut lanes = Vec::new();
+            for lane in 0..lynx_core::notecurves::NOTE_CURVE_LANE_COUNT {
+                let mut points = Vec::new();
+                for q in &c.lanes[lane] {
+                    points.push(number(q.tick as f64));
+                    points.push(number(q.value as f64));
+                }
+                lanes.push(arr(points));
+            }
+            values.push(arr(lanes));
+        } else if repeated {
+            values.push(Json::Null);
+        }
+        if repeated {
+            values.push(integer(n.repeat as i64));
+        }
+        if extended {
+            values.push(integer(n.ratchets as i64));
+            values.push(number(n.ratchet_velocity as f64));
+            values.push(integer(n.condition as i64));
+            values.push(integer(n.cycle as i64));
+            values.push(integer(n.cycle_mask as i64));
+        }
     }
     arr(values)
 }
@@ -3580,11 +3805,56 @@ fn note_from_json(v: &Json) -> Option<Note> {
         n.muted = as_bool(Some(&items[7]), false);
         n.slide = items.len() >= 9 && as_bool(Some(&items[8]), false);
         n.porta = items.len() >= 10 && as_bool(Some(&items[9]), false);
+        if items.len() >= 13 {
+            n.release = clamp(as_f64(Some(&items[10]), 0.5), 0.0, 1.0) as f32;
+            n.mod_x = clamp(as_f64(Some(&items[11]), 0.5), 0.0, 1.0) as f32;
+            n.mod_y = clamp(as_f64(Some(&items[12]), 0.5), 0.0, 1.0) as f32;
+        }
+        if items.len() >= 14 {
+            n.colour = clamp(as_i64(Some(&items[13]), 0) as f64, 0.0, (lynx_core::song::note::NOTE_COLOUR_COUNT - 1) as f64) as i32;
+        }
+        if items.len() >= 15 {
+            n.group = as_i64(Some(&items[14]), 0).max(0) as i32;
+        }
+        if items.len() >= 19 {
+            n.chance = clamp(as_f64(Some(&items[15]), 1.0), 0.0, 1.0) as f32;
+            n.velocity_range = clamp(as_f64(Some(&items[16]), 0.0), -1.0, 1.0) as f32;
+            n.chance_group = as_i64(Some(&items[17]), 0).max(0) as i32;
+            n.chance_one = as_bool(Some(&items[18]), false);
+        }
+        if items.len() >= 20 {
+            if let Json::Array(lanes) = &items[19] {
+                let mut curves = lynx_core::notecurves::NoteCurves::default();
+                for lane in 0..lynx_core::notecurves::NOTE_CURVE_LANE_COUNT.min(lanes.len()) {
+                    if let Json::Array(points) = &lanes[lane] {
+                        let mut i = 0;
+                        while i + 1 < points.len() && i / 2 < lynx_core::notecurves::MAX_POINTS {
+                            curves.lanes[lane].push(lynx_core::notecurves::NoteCurvePoint {
+                                tick: points[i].loose_f64() as f32,
+                                value: points[i + 1].loose_f64() as f32,
+                            });
+                            i += 2;
+                        }
+                    }
+                }
+                n.curves.set(curves);
+            }
+        }
+        if items.len() >= 21 {
+            n.repeat = clamp(as_i64(Some(&items[20]), 0) as f64, 0.0, lynx_core::song::noterepeat::RATE_COUNT as f64) as i32;
+        }
+        if items.len() >= 26 {
+            n.ratchets = clamp(as_i64(Some(&items[21]), 0) as f64, 0.0, lynx_core::song::noterepeat::MAX_RATCHETS as f64) as i32;
+            n.ratchet_velocity = clamp(as_f64(Some(&items[22]), 0.0), -1.0, 1.0) as f32;
+            n.condition = clamp(as_i64(Some(&items[23]), 0) as f64, 0.0, (lynx_core::song::noteconditions::COUNT - 1) as f64) as u8;
+            n.cycle = clamp(as_i64(Some(&items[24]), 0) as f64, 0.0, lynx_core::song::noteconditions::MAX_CYCLE as f64) as u8;
+            n.cycle_mask = clamp(as_i64(Some(&items[25]), 0) as f64, 0.0, 65535.0) as u16;
+        }
     }
     Some(n)
 }
 
-fn clip_to_json(c: &Clip) -> Json {
+fn clip_to_json_with(c: &Clip, envelopes: Option<&[i32]>) -> Json {
     let kind = match c.kind {
         ClipKind::Pattern => 0,
         ClipKind::Audio => 1,
@@ -3599,23 +3869,139 @@ fn clip_to_json(c: &Clip) -> Json {
         integer(kind),
         integer(if c.kind == ClipKind::Automation { c.automation } else { c.channel } as i64),
     ];
-    if c.fade_in != 0 || c.fade_out != 0 || c.gain != 1.0 || c.muted || c.offset_fraction != 0.0
-        || c.pan != 0.0 || c.pitch != 0.0 || c.reversed || c.stretch != 1.0
-    {
+    // Up to the last value that is not the default (the C++ `used` ladder, exact numbers).
+    let fraction = c.offset_fraction as f64;
+    let pan = c.pan as f64;
+    let pitch = c.pitch as f64;
+    let stretch = c.stretch;
+    let envelope = match envelopes {
+        Some(remap) if c.kind == ClipKind::Audio && c.envelope >= 0 && (c.envelope as usize) < remap.len() => {
+            remap[c.envelope as usize]
+        }
+        _ => -1,
+    };
+    let used: i32 = if c.ghosts_hidden {
+        17
+    } else if envelope >= 0 {
+        16
+    } else if c.groove != 0 {
+        15
+    } else if c.follow_key || c.key_shift != 0 {
+        14
+    } else if c.fade_curve != 0 {
+        13
+    } else if c.linear_fades != 0 || c.fl_fade_flags != 0 {
+        12
+    } else if c.fade_in_tension != 0.0 || c.fade_out_tension != 0.0 {
+        11
+    } else if c.uid != 0 {
+        10
+    } else if stretch != 1.0 {
+        9
+    } else if c.reversed {
+        8
+    } else if pitch != 0.0 {
+        7
+    } else if pan != 0.0 {
+        6
+    } else if fraction != 0.0 {
+        5
+    } else if c.muted {
+        4
+    } else if c.fade_in > 0 || c.fade_out > 0 || c.gain != 1.0 {
+        3
+    } else {
+        0
+    };
+    if used > 0 {
         values.push(integer(c.fade_in));
         values.push(integer(c.fade_out));
         values.push(number(c.gain as f64));
-        values.push(flag(c.muted));
-        values.push(number(c.offset_fraction as f64));
-        values.push(number(c.pan as f64));
-        values.push(number(c.pitch as f64));
-        values.push(flag(c.reversed));
-        values.push(number(c.stretch));
+        if used >= 4 {
+            values.push(flag(c.muted));
+        }
+        if used >= 5 {
+            values.push(number(fraction));
+        }
+        if used >= 6 {
+            values.push(number(pan));
+        }
+        if used >= 7 {
+            values.push(number(pitch));
+        }
+        if used >= 8 {
+            values.push(flag(c.reversed));
+        }
+        if used >= 9 {
+            values.push(number(stretch));
+        }
+        if used >= 10 {
+            values.push(text(&lynx_core::song::session_ids::to_hex(c.uid)));
+        }
+        if used >= 11 {
+            values.push(number(c.fade_in_tension as f64));
+            values.push(number(c.fade_out_tension as f64));
+        }
+        if used >= 12 {
+            values.push(integer(c.linear_fades as i64));
+            values.push(integer(c.fl_fade_flags as i64));
+        }
+        if used >= 13 {
+            values.push(integer(c.fade_curve as i64));
+        }
+        if used >= 14 {
+            values.push(flag(c.follow_key));
+            values.push(integer(c.key_shift as i64));
+        }
+        if used >= 15 {
+            values.push(integer(c.groove as i64));
+        }
+        if used >= 16 {
+            values.push(integer(envelope as i64));
+        }
+        if used >= 17 {
+            values.push(flag(true));
+        }
     }
     arr(values)
 }
 
-fn clip_from_json(v: &Json) -> Option<Clip> {
+/// Sizes of the tables a saved clip may point into (the C++ `clipsFromVar` validation).
+#[derive(Clone, Copy)]
+struct ClipCounts {
+    channels: usize,
+    patterns: usize,
+    automations: usize,
+}
+
+/// The C++ `clipsFromVar` keep rule: a clip is kept only with a positive length and a
+/// kind index inside its table (automation -> automations, audio -> channels,
+/// otherwise pattern -> patterns).
+fn clip_valid(c: &Clip, counts: ClipCounts) -> bool {
+    if c.length <= 0 {
+        return false;
+    }
+    match c.kind {
+        ClipKind::Automation => c.automation >= 0 && (c.automation as usize) < counts.automations,
+        ClipKind::Audio => c.channel >= 0 && (c.channel as usize) < counts.channels,
+        ClipKind::Pattern => c.pattern >= 0 && (c.pattern as usize) < counts.patterns,
+    }
+}
+
+/// A whole saved clip list as `clipsFromVar` reads it: each kept clip with its index
+/// in the saved list (invalid clips are skipped, the index still advances).
+fn clips_from_json(entries: &[Json], counts: ClipCounts, envelope_count: usize) -> Vec<(usize, Clip)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(saved, v)| {
+            let c = clip_parse(v, envelope_count)?;
+            clip_valid(&c, counts).then_some((saved, c))
+        })
+        .collect()
+}
+
+fn clip_parse(v: &Json, envelope_count: usize) -> Option<Clip> {
     let items = match v {
         Json::Array(items) if items.len() >= 5 => items,
         _ => return None,
@@ -3627,16 +4013,21 @@ fn clip_from_json(v: &Json) -> Option<Clip> {
     c.length = as_i64(Some(&items[3]), 0);
     c.offset = as_i64(Some(&items[4]), 0).max(0);
     if items.len() >= 7 {
-        c.kind = match as_i64(Some(&items[5]), 0) {
-            2 => ClipKind::Automation,
-            1 => ClipKind::Audio,
-            _ => ClipKind::Pattern,
-        };
+        // The C++ branches: kind 2 reads the automation index, kind 1 the channel,
+        // anything else is a pattern clip and field 6 is not read at all.
         let target = as_i64(Some(&items[6]), -1) as i32;
-        if c.kind == ClipKind::Automation {
-            c.automation = target;
-        } else {
-            c.channel = target;
+        match as_i64(Some(&items[5]), 0) {
+            2 => {
+                c.kind = ClipKind::Automation;
+                c.automation = target;
+            }
+            1 => {
+                c.kind = ClipKind::Audio;
+                c.channel = target;
+            }
+            _ => {
+                c.kind = ClipKind::Pattern;
+            }
         }
     }
     if items.len() >= 10 {
@@ -3644,14 +4035,27 @@ fn clip_from_json(v: &Json) -> Option<Clip> {
         c.fade_out = as_i64(Some(&items[8]), 0).max(0);
         c.gain = clamp(as_f64(Some(&items[9]), 1.0), 0.0, 63.1) as f32;
         c.muted = items.len() >= 11 && as_bool(Some(&items[10]), false);
-        c.offset_fraction = clamp(as_f64(items.get(11), 0.0), -0.5, 0.5) as f32;
-        c.pan = clamp(as_f64(items.get(12), 0.0), -1.0, 1.0) as f32;
-        c.pitch = clamp(as_f64(items.get(13), 0.0), -48.0, 48.0) as f32;
+        c.offset_fraction = if items.len() >= 12 { clamp(as_f64(Some(&items[11]), 0.0), -0.5, 0.5) as f32 } else { 0.0 };
+        c.pan = if items.len() >= 13 { clamp(as_f64(Some(&items[12]), 0.0), -1.0, 1.0) as f32 } else { 0.0 };
+        c.pitch = if items.len() >= 14 { clamp(as_f64(Some(&items[13]), 0.0), -48.0, 48.0) as f32 } else { 0.0 };
         c.reversed = items.len() >= 15 && as_bool(Some(&items[14]), false);
-        c.stretch = clamp(as_f64(items.get(15), 1.0), 0.01, 100.0);
-    }
-    if c.length <= 0 {
-        return None;
+        c.stretch = if items.len() >= 16 { clamp(as_f64(Some(&items[15]), 1.0), 0.01, 100.0) } else { 1.0 };
+        c.uid = if items.len() >= 17 { lynx_core::song::session_ids::from_hex(items[16].loose_str()) } else { 0 };
+        c.fade_in_tension = if items.len() >= 19 { items[17].loose_f64() as f32 } else { 0.0 };
+        c.fade_out_tension = if items.len() >= 19 { items[18].loose_f64() as f32 } else { 0.0 };
+        c.linear_fades = if items.len() >= 20 { (items[19].loose_f64() as i64 & 3) as u8 } else { 0 };
+        c.fl_fade_flags = if items.len() >= 21 { items[20].loose_f64() as u32 } else { 0 };
+        c.fade_curve = if items.len() >= 22 { clamp(items[21].loose_f64(), 0.0, 3.0) as u8 } else { 0 };
+        c.follow_key = items.len() >= 24 && items[22].loose_bool();
+        c.key_shift = if items.len() >= 24 { clamp(items[23].loose_f64(), -12.0, 12.0) as i8 } else { 0 };
+        c.groove = if items.len() >= 25 { items[24].loose_f64().max(0.0) as u32 } else { 0 };
+        if items.len() >= 26 {
+            let e = items[25].loose_f64() as i32;
+            if e >= 0 && (e as usize) < envelope_count {
+                c.envelope = e;
+            }
+        }
+        c.ghosts_hidden = items.len() >= 27 && items[26].loose_bool();
     }
     Some(c)
 }
@@ -3753,20 +4157,33 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
         song.channels.push(channel_from_json(v));
     }
     for v in list(get(&root, "patterns")) {
-        song.patterns.push(pattern_from_json(v));
+        let channel_count = song.channels.size();
+        song.patterns.push(pattern_from_json(v, channel_count));
     }
-    for v in list(get(&root, "playlist")) {
-        if let Some(clip) = clip_from_json(v) {
-            song.playlist.push(clip);
-        }
-    }
-    apply_clip_notes(get(&root, "playlistClipNotes"), song.playlist.edit(), &mut song.clip_notes);
-    for v in list(get(&root, "mixer")) {
-        song.mixer.push(mixer_from_json(v));
-    }
-
+    // The automations come before every clip list: `clipsFromVar` validates the
+    // kind index against the tables already loaded (C++ `fromVar` order).
     for v in list(get(&root, "automations")) {
         song.automations.push(automation_from_json(v));
+    }
+    let counts = ClipCounts {
+        channels: song.channels.size(),
+        patterns: song.patterns.len(),
+        automations: song.automations.size(),
+    };
+    song.clip_envelopes = clip_envelopes_from_json(get(&root, "clipEnvelopes"));
+    let mut playlist_pairs = clips_from_json(list(get(&root, "playlist")), counts, song.clip_envelopes.len());
+    apply_clip_notes_saved(get(&root, "playlistClipNotes"), &mut playlist_pairs, &mut song.clip_notes);
+    for (_, clip) in playlist_pairs {
+        song.playlist.push(clip);
+    }
+    // Saved before FL's S curve for clip fades: those clips keep the straight fades.
+    if get(&root, "clipFadesPerClip").is_none() {
+        for clip in song.playlist.edit() {
+            clip.linear_fades = (if clip.fade_in > 0 { 1 } else { 0 }) | (if clip.fade_out > 0 { 2 } else { 0 });
+        }
+    }
+    for v in list(get(&root, "mixer")) {
+        song.mixer.push(mixer_from_json(v));
     }
     if let Some(Json::Array(arrangements)) = get(&root, "arrangements") {
         song.arrangements = arrangements.iter().map(arrangement_from_json).collect();
@@ -3785,9 +4202,9 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     if let Some(v) = get(&root, "session") {
         session_from_json(v, &mut song.session);
     }
-    song.clip_grid = clip_grid_from_json(get(&root, "clipGrid"));
-    song.playlist_tracks = playlist_tracks_from_json(get(&root, "playlistTracks"), &mut song.clip_notes);
-    playlist_versions_from_root(&root, &mut song.playlist_tracks, &mut song.clip_notes);
+    song.clip_grid = clip_grid_from_json(get(&root, "clipGrid"), counts, song.clip_envelopes.len());
+    song.playlist_tracks = playlist_tracks_from_json(get(&root, "playlistTracks"), &mut song.clip_notes, counts, song.clip_envelopes.len());
+    playlist_versions_from_root(&root, &mut song.playlist_tracks, &mut song.clip_notes, counts, song.clip_envelopes.len());
     modulators_from_json(get(&root, "modulators"), &mut song.modulators);
     modulators_from_json(get(&root, "modulators190ox"), &mut song.modulators);
     song.initial_values = initial_values_from_json(get(&root, "initialValues"));
@@ -3801,7 +4218,14 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     }
     song.loop_off = as_bool(get(&root, "loopOff"), false);
     song.project_id = as_str(get(&root, "projectId"));
-    song.next_uid = as_i64(get(&root, "nextUid"), 0).max(0) as u64;
+    song.next_uid = uid_from_json(get(&root, "nextUid"));
+    if let Some(Json::Array(ids)) = get(&root, "arrangementUids") {
+        if ids.len() == song.arrangements.len() {
+            for (a, id) in song.arrangements.iter_mut().zip(ids) {
+                a.uid = uid_from_json(Some(id));
+            }
+        }
+    }
     Ok((song, saved_by))
 }
 
@@ -3816,5 +4240,208 @@ impl crate::remote_document::ProjectDocument for NativeProjectDocument {
     }
     fn from_json(&self, text: &str) -> Result<Song, String> {
         from_json(text)
+    }
+}
+
+#[cfg(test)]
+mod codec_tests {
+    use super::*;
+
+    // The document shape of tests/RemoteProjectControlTests.cpp `exactDocuments`, through the
+    // native codec instead of lynx-app's.
+    fn fixture() -> Song {
+        let mut song = Song::default();
+        song.project_id = "0123456789abcdef0123456789abcdef".into();
+        song.bpm = 130.12345678901235;
+        song.swing = 0.123456791;
+        song.chance_seed = 0x89abcdef;
+        let mut channel = ChannelDef::default();
+        channel.name = "Lead".into();
+        channel.synth.cutoff = 2432.12353515625;
+        channel.synth.resonance = 0.123456791;
+        channel.model_params = vec![0.123456791, 1.23456788e-12, 1.23456789e20];
+        channel.volume = 0.73123455;
+        song.channels.edit().push(channel);
+        song.mixer.edit().resize(2, Default::default());
+        song.mixer.edit()[1].volume = 0.812345683;
+        song.mixer.edit()[1].pan = -0.123456791;
+        let mut pattern = Pattern { name: "Lead".into(), length_ticks: 3840, ..Default::default() };
+        let mut note = Note { channel: 0, start: 13, length: 1001, velocity: 0.73123455, ..Default::default() };
+        note.pan = 0.123456791;
+        note.fine_pitch = 4.56789112;
+        note.release = 0.456789017;
+        note.mod_x = 0.89123404;
+        note.mod_y = 0.345678925;
+        note.chance = 0.73123455;
+        note.velocity_range = 0.123456791;
+        note.chance_group = 7;
+        note.chance_one = true;
+        pattern.notes.push(note);
+        let mut note = Note { channel: 0, start: 40, length: 24, ..Default::default() };
+        note.release = 0.123;
+        note.mod_x = 0.25;
+        note.mod_y = 0.75;
+        note.colour = 5;
+        note.group = 3;
+        note.chance = 0.5;
+        note.velocity_range = -0.25;
+        note.chance_group = 2;
+        note.chance_one = true;
+        note.repeat = 3;
+        note.ratchets = 2;
+        note.ratchet_velocity = 0.5;
+        note.condition = 2;
+        note.cycle = 3;
+        note.cycle_mask = 42;
+        note.held = true;
+        note.curves.edit().lanes[0].push(lynx_core::notecurves::NoteCurvePoint { tick: 0.0, value: 12.0 });
+        note.curves.edit().lanes[0].push(lynx_core::notecurves::NoteCurvePoint { tick: 100.0, value: -34.0 });
+        note.curves.edit().lanes[1].push(lynx_core::notecurves::NoteCurvePoint { tick: 50.0, value: 0.25 });
+        note.curves.tidy();
+        pattern.notes.push(note);
+        pattern.auto_notes.push(Note { start: 5, length: 0, channel: 0, key: 60, velocity: 0.5, muted: true, ..Default::default() });
+        song.patterns.push(pattern);
+        let mut clip = Clip::default();
+        clip.length = 3840;
+        clip.gain = 0.123456791;
+        clip.offset_fraction = 0.234567896;
+        clip.pan = -0.345678925;
+        clip.pitch = 0.456789017;
+        clip.stretch = 1.123456789012345;
+        clip.uid = 1099511627780;
+        clip.fade_in = 12;
+        clip.fade_out = 13;
+        clip.fade_in_tension = 0.5;
+        clip.fade_out_tension = -0.5;
+        clip.linear_fades = 1;
+        clip.fl_fade_flags = 7;
+        clip.fade_curve = 2;
+        clip.follow_key = true;
+        clip.key_shift = -3;
+        clip.groove = 4;
+        clip.ghosts_hidden = true;
+        clip.kind = ClipKind::Audio;
+        clip.channel = 0;
+        clip.envelope = 0;
+        song.playlist.push(clip);
+        song.clip_envelopes.push(lynx_core::song::links::ClipEnvelope {
+            volume: vec![
+                AutomationPoint { tick: 0, value: 0.25, tension: 0.5, mode: 3 },
+                AutomationPoint { tick: 480, value: 0.75, tension: 0.0, mode: 0 },
+            ],
+            pan: vec![AutomationPoint { tick: 0, value: 0.5, tension: 0.0, mode: AutomationPoint::LEGACY_CURVE }],
+            shown: 1,
+        });
+        lynx_core::song::session_ids::normalize(&mut song);
+        song
+    }
+
+    #[test]
+    fn exact_document_round_trip_keeps_notes_clips_and_sampler() {
+        let source = fixture();
+        let exact = to_json_exact(&source);
+        let loaded = from_json(&exact).unwrap();
+        assert_eq!(to_json_exact(&loaded), exact);
+        assert_eq!(loaded.patterns, source.patterns);
+        assert_eq!(loaded.channels, source.channels);
+        assert_eq!(loaded.mixer, source.mixer);
+        assert_eq!(loaded.playlist, source.playlist);
+        assert_eq!(loaded.swing, source.swing);
+        assert_eq!(loaded.chance_seed, source.chance_seed);
+        // the sampler's -1 loop points are its "none" and stay -1
+        assert_eq!(loaded.channels.get(0).unwrap().sampler.loop_start, -1);
+        assert_eq!(loaded.channels.get(0).unwrap().sampler.loop_end, -1);
+    }
+
+    fn audio_clip(envelope: i32) -> Clip {
+        Clip {
+            kind: ClipKind::Audio,
+            channel: 0,
+            length: 3840,
+            envelope,
+            ..Default::default()
+        }
+    }
+
+    // The secondary clip lists map envelopes through the same renumbering as the
+    // Playlist (`clipsToVar` with `usedOrder`): a version clip (and a grid clip)
+    // keeps its envelope, renumbered, across a round trip.
+    #[test]
+    fn secondary_clip_lists_keep_their_envelopes() {
+        let mut song = fixture();
+        // env 1 is used only by the inactive track version: core's `usedOrder`
+        // does not visit versions, so the codec extends the remap itself.
+        song.clip_envelopes.push(lynx_core::song::links::ClipEnvelope {
+            volume: vec![AutomationPoint { tick: 0, value: 0.5, tension: 0.0, mode: 0 }],
+            pan: Vec::new(),
+            shown: 1,
+        });
+        let mut version_clip = audio_clip(1);
+        version_clip.track = 0;
+        let mut track = PlaylistTrack { name: "T1".into(), ..Default::default() };
+        track.versions.push(TrackVersion { name: "active".into(), ..Default::default() });
+        track.versions.push(TrackVersion { name: "alt".into(), clips: vec![version_clip], ..Default::default() });
+        track.active_version = 0;
+        song.playlist_tracks.push(track);
+        let mut grid_clip = audio_clip(0);
+        grid_clip.grid_slot = 0;
+        song.clip_grid = Some(ClipGrid {
+            scenes: vec![ClipGridScene::default()],
+            slots: vec![ClipGridSlot::default()],
+            clips: vec![grid_clip],
+            ..Default::default()
+        });
+        lynx_core::song::session_ids::normalize(&mut song);
+
+        let exact = to_json_exact(&song);
+        let loaded = from_json(&exact).unwrap();
+        assert_eq!(to_json_exact(&loaded), exact);
+        assert_eq!(loaded.playlist_tracks.get(0).unwrap().versions[1].clips[0].envelope, 1);
+        assert_eq!(loaded.clip_grid.as_ref().unwrap().clips[0].envelope, 0);
+    }
+
+    // `clipsFromVar`: a saved clip whose kind index is outside its table (or with
+    // no length) is skipped, and a clip note still lands on the clip its saved
+    // index names. A pattern clip does not read field 6 at all.
+    #[test]
+    fn clip_list_reading_validates_kind_indices() {
+        // [pattern, track, start, length, offset, kind, target, ...trailer to index 25]
+        let audio_bad_env = "[0,0,0,960,0,1,0,0,0,1,false,0,0,0,false,1,\"0000000000000000\",0,0,0,0,0,false,0,0,5]";
+        let doc = format!(
+            concat!(
+                "{{\"format\":\"lynx-project\",\"version\":1,\"channels\":[{{}}],\"patterns\":[{{}}],",
+                "\"automations\":[{{\"name\":\"a\",\"target\":[\"tempo\",0,0,0]}}],",
+                "\"clipEnvelopes\":[{{}}],",
+                "\"playlist\":[",
+                "[5,0,0,960,0,0,-1],",          // 0: pattern 5 of 1 -> skipped
+                "[0,0,0,960,0,1,9],",           // 1: channel 9 of 1 -> skipped
+                "{env},",                       // 2: audio ch 0, envelope 5 of 1 -> kept, envelope -1
+                "[0,0,0,960,0,2,3],",           // 3: automation 3 of 1 -> skipped
+                "[0,0,0,960,0,2,0],",           // 4: automation 0 -> kept
+                "[0,0,100,960,0,0,7],",         // 5: pattern 0 -> kept, field 6 unread (channel -1)
+                "[0,0,0,0,0,0,-1],",            // 6: length 0 -> skipped
+                "[0,0,0,960]",                  // 7: short -> skipped
+                "],",
+                "\"playlistClipNotes\":[[2,\"on third saved\"],[0,\"dropped\"],[4,\"auto note\"]],",
+                "\"clipGrid\":{{\"quant\":5,\"scenes\":[],\"clips\":[{{\"slot\":0,\"clip\":[0,0,0,960,0,1,9]}}]}}",
+                "}}"
+            ),
+            env = audio_bad_env
+        );
+        let loaded = from_json(&doc).unwrap();
+        assert_eq!(loaded.playlist.len(), 3);
+        assert_eq!(loaded.playlist[0].kind, ClipKind::Audio);
+        assert_eq!(loaded.playlist[0].envelope, -1);
+        assert_eq!(loaded.playlist[1].kind, ClipKind::Automation);
+        assert_eq!(loaded.playlist[1].automation, 0);
+        assert_eq!(loaded.playlist[2].kind, ClipKind::Pattern);
+        assert_eq!(loaded.playlist[2].channel, -1);
+        assert_eq!(loaded.clip_notes, vec!["on third saved".to_owned(), "auto note".to_owned()]);
+        assert_eq!(loaded.playlist[0].note, 1);
+        assert_eq!(loaded.playlist[1].note, 2);
+        assert_eq!(loaded.playlist[2].note, 0);
+        // the grid entry's only clip is invalid, so the entry is dropped whole
+        assert!(loaded.clip_grid.as_ref().unwrap().clips.is_empty());
+        assert!(loaded.clip_grid.as_ref().unwrap().slots.is_empty());
     }
 }

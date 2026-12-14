@@ -4,6 +4,9 @@
 //! thread stay in the host.
 
 use lynx_core::adr::{self, AdrCue, AdrTake, Status};
+use lynx_core::song::meter::PPQ;
+use lynx_core::song::video::{videotrack, VideoSettings};
+use lynx_core::song::Song;
 
 // A new cue at `at` (2 s long), snapped; selects it.
 pub fn add_cue<F: Fn(f64) -> f64>(cues: &mut Vec<AdrCue>, current: &mut i32, at: f64, snap: F) {
@@ -125,10 +128,106 @@ pub fn comp_seconds_at(cue: &AdrCue, width: i32, x: i32) -> f64 {
     (cue.r#in + (x - LABEL_WIDTH) as f64 / usable as f64 * (cue.out - cue.r#in)).clamp(cue.r#in, cue.out)
 }
 
+// One take's lane height in the comp strip (at least 12 px, as the C++).
+pub fn comp_lane_height(height: i32, takes: usize) -> i32 {
+    (height / takes.max(1) as i32).max(12)
+}
+
+// A finished drag on a take's lane: the range it chose, when wider than 0.01 s.
+pub fn comp_drag_range(from: f64, to: f64) -> Option<(f64, f64)> {
+    if (to - from).abs() > 0.01 {
+        Some((from.min(to), from.max(to)))
+    } else {
+        None
+    }
+}
+
+// A take's row label: its number, "(o)" when circled.
+pub fn take_label(number: i32, circled: bool) -> String {
+    if circled {
+        format!("T{number} (o)")
+    } else {
+        format!("T{number}")
+    }
+}
+
+// A song time as the project's timecode text (AdrWindow's `tc`).
+pub fn timecode_text(settings: &VideoSettings, seconds: f64) -> String {
+    lynx_core::videotime::format_seconds(videotrack::timecode_of(settings, seconds), &settings.rate)
+}
+
+// The song time a typed timecode means (AdrWindow's `parseTc`: the start timecode is removed).
+pub fn parse_timecode_text(settings: &VideoSettings, text: &str) -> Option<f64> {
+    lynx_core::videotime::parse_seconds(text, &settings.rate).map(|t| videotrack::song_of(settings, t))
+}
+
+// One copy the comp puts on the Playlist: a take's clip cut to a comp span.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CompInsert {
+    pub take: i32,
+    pub source_uid: u64,
+    pub track: i32,
+    pub start: i64,
+    pub length: i64,
+    pub offset: i64,
+    pub fade_in: i64,
+    pub fade_out: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CompPlan {
+    pub span_count: usize,
+    pub track: i32,
+    pub muted_takes: Vec<u64>,
+    pub inserts: Vec<CompInsert>,
+}
+
+// What AdrWindow::applyComp makes: the takes muted, and each span's copy of its take's clip cut
+// to the span, all on the first take's track (fades: 8 ms, at most a quarter of the part).
+pub fn comp_insert_plan(cue: &AdrCue, song: &Song) -> CompPlan {
+    let spans = adr::comp_spans(cue);
+    let fade = (0.008 * song.bpm.max(1.0) / 60.0 * PPQ as f64).round() as i64;
+    let ticks_at = |seconds: f64| videotrack::ticks_for_seconds(song, seconds.max(0.0)).round() as i64;
+    let mut plan = CompPlan { span_count: spans.len(), track: -1, ..Default::default() };
+    for take in &cue.takes {
+        let Some(clip) = song.playlist.iter().find(|c| c.uid == take.clip) else {
+            continue;
+        };
+        plan.muted_takes.push(take.clip);
+        if plan.track < 0 {
+            plan.track = clip.track;
+        }
+        for span in spans.iter().filter(|s| s.take == take.number) {
+            let a = clip.start.max(ticks_at(span.from));
+            let b = clip.end().min(ticks_at(span.to));
+            if b <= a {
+                continue;
+            }
+            let length = b - a;
+            let f = fade.min(length / 4);
+            plan.inserts.push(CompInsert {
+                take: take.number,
+                source_uid: take.clip,
+                track: clip.track,
+                start: a,
+                length,
+                offset: clip.offset + (a - clip.start),
+                fade_in: f,
+                fade_out: f,
+            });
+        }
+    }
+    for insert in &mut plan.inserts {
+        insert.track = plan.track;
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lynx_core::adr::{AdrCompPart, AdrCue, AdrTake, Status};
+    use lynx_core::song::clip::Clip;
 
     fn cue(id: &str, in_: f64, out: f64) -> AdrCue {
         AdrCue { id: id.to_string(), r#in: in_, out, ..Default::default() }
@@ -226,5 +325,118 @@ mod tests {
         assert!((comp_seconds_at(&c, width, 254) - 14.0).abs() < 1e-9);
         assert!((comp_seconds_at(&c, width, 0) - 10.0).abs() < 1e-9); // clamped
         assert!((comp_seconds_at(&c, width, 999) - 14.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn comp_strip_lanes_labels_and_drags() {
+        // laneHeight = max(12, height / takes)
+        assert_eq!(comp_lane_height(100, 3), 33);
+        assert_eq!(comp_lane_height(100, 7), 14);
+        assert_eq!(comp_lane_height(100, 0), 100);
+        assert_eq!(comp_lane_height(13, 1), 13);
+        assert_eq!(comp_lane_height(13, 2), 12);
+        assert_eq!(comp_lane_height(10, 3), 12); // the 12 px floor
+        assert_eq!(comp_lane_height(0, 3), 12);
+
+        // xOf is not clamped (only paint clamps); secondsAt is
+        let c = cue("", 2.0, 4.0);
+        assert_eq!(comp_x_of(&c, 254, 2.5), 104);
+        assert_eq!(comp_x_of(&c, 254, 3.5), 204);
+        assert_eq!(comp_x_of(&c, 254, 1.9), 44);
+        assert_eq!(comp_x_of(&c, 254, 4.1), 264);
+        assert!((comp_seconds_at(&c, 254, 104) - 2.5).abs() < 1e-9);
+        assert!((comp_seconds_at(&c, 254, 53) - 2.0).abs() < 1e-9);
+        // a degenerate cue does not divide by zero
+        let z = cue("", 2.0, 2.0);
+        assert_eq!(comp_x_of(&z, 254, 3.0), 54);
+        assert_eq!(comp_seconds_at(&z, 254, 100), 2.0);
+
+        // a drag shorter than the C++'s 0.01 s is no range
+        assert_eq!(comp_drag_range(3.0, 2.0), Some((2.0, 3.0)));
+        assert_eq!(comp_drag_range(2.0, 2.01), None);
+        assert_eq!(comp_drag_range(5.0, 5.005), None);
+        assert_eq!(comp_drag_range(5.0, 5.02), Some((5.0, 5.02)));
+
+        // "T" + number, "(o)" when circled
+        assert_eq!(take_label(3, false), "T3");
+        assert_eq!(take_label(3, true), "T3 (o)");
+        assert_eq!(take_label(0, false), "T0");
+        assert_eq!(take_label(12, true), "T12 (o)");
+    }
+
+    #[test]
+    fn timecode_texts_round_trip() {
+        let settings = VideoSettings::default(); // 25 fps
+        assert_eq!(timecode_text(&settings, 0.0), "00:00:00:00");
+        assert_eq!(timecode_text(&settings, 1.0), "00:00:01:00");
+        assert_eq!(timecode_text(&settings, 0.04), "00:00:00:01");
+        assert!((parse_timecode_text(&settings, "00:00:02:00").unwrap() - 2.0).abs() < 1e-9);
+        assert!((parse_timecode_text(&settings, "00:00:00:01").unwrap() - 0.04).abs() < 1e-9);
+        assert_eq!(parse_timecode_text(&settings, "not a time"), None);
+        assert_eq!(parse_timecode_text(&settings, ""), None);
+        assert_eq!(parse_timecode_text(&settings, "00:00:00:25"), None); // frames are 0..24
+        let mut shifted = settings.clone();
+        shifted.start_timecode = 3600.0;
+        assert!((parse_timecode_text(&shifted, &timecode_text(&shifted, 5.0)).unwrap() - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn comp_insert_plan_slices_takes_onto_the_first_track() {
+        let mut c = cue("C1", 2.0, 4.0);
+        c.takes = vec![
+            AdrTake { number: 1, clip: 10, ..Default::default() },
+            AdrTake { number: 2, clip: 20, ..Default::default() },
+            AdrTake { number: 3, clip: 99, ..Default::default() }, // no clip on the Playlist
+        ];
+        c.comp = vec![AdrCompPart { from: 2.0, to: 3.0, take: 1 }, AdrCompPart { from: 3.0, to: 4.0, take: 2 }];
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        let (t2, t3, t4) = (
+            videotrack::ticks_for_seconds(&song, 2.0).round() as i64,
+            videotrack::ticks_for_seconds(&song, 3.0).round() as i64,
+            videotrack::ticks_for_seconds(&song, 4.0).round() as i64,
+        );
+        song.playlist.push(Clip { uid: 10, track: 3, start: t2, length: t4 - t2, offset: 50, ..Default::default() });
+        song.playlist.push(Clip { uid: 20, track: 5, start: t2, length: t4 - t2, offset: 100, ..Default::default() });
+
+        let plan = comp_insert_plan(&c, &song);
+        assert_eq!(plan.span_count, 2);
+        assert_eq!(plan.track, 3);
+        assert_eq!(plan.muted_takes, vec![10, 20]); // the take with no clip is not muted
+        assert_eq!(plan.inserts.len(), 2);
+        assert_eq!(plan.inserts[0].take, 1);
+        assert_eq!(plan.inserts[0].source_uid, 10);
+        assert_eq!(plan.inserts[0].track, 3);
+        assert_eq!(plan.inserts[0].start, t2);
+        assert_eq!(plan.inserts[0].length, t3 - t2);
+        assert_eq!(plan.inserts[0].offset, 50);
+        assert_eq!(plan.inserts[1].take, 2);
+        assert_eq!(plan.inserts[1].track, 3); // the first take's track, not 5
+        assert_eq!(plan.inserts[1].start, t3);
+        assert_eq!(plan.inserts[1].offset, 100 + t3 - t2);
+        // 8 ms at 120 BPM = 15 ticks, at most a quarter of the part
+        assert_eq!(plan.inserts[0].fade_in, 15);
+        assert_eq!(plan.inserts[0].fade_in, plan.inserts[0].fade_out);
+
+        // a take clip shorter than the span is cut to the clip
+        let mut short = cue("C2", 2.0, 4.0);
+        short.takes = vec![AdrTake { number: 1, clip: 10, ..Default::default() }];
+        short.comp = vec![AdrCompPart { from: 2.0, to: 4.0, take: 1 }];
+        let mut song2 = Song::default();
+        song2.bpm = 120.0;
+        let (a, b) = (
+            videotrack::ticks_for_seconds(&song2, 2.5).round() as i64,
+            videotrack::ticks_for_seconds(&song2, 3.5).round() as i64,
+        );
+        song2.playlist.push(Clip { uid: 10, track: 1, start: a, length: b - a, offset: 0, ..Default::default() });
+        let plan = comp_insert_plan(&short, &song2);
+        assert_eq!(plan.inserts.len(), 1);
+        assert_eq!(plan.inserts[0].start, a);
+        assert_eq!(plan.inserts[0].length, b - a);
+
+        // no takes: nothing to plan
+        let empty = comp_insert_plan(&cue("C3", 0.0, 2.0), &song);
+        assert_eq!(empty.track, -1);
+        assert!(empty.inserts.is_empty() && empty.muted_takes.is_empty());
     }
 }

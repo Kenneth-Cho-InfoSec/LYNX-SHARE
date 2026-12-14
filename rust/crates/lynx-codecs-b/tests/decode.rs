@@ -6,7 +6,10 @@
 //! the Vorbis specification, so the PCM is compared with a tolerance (the
 //! Rust port uses the reference MDCT rather than stb's hand-unrolled one).
 
-use lynx_codecs_b::{decode, decode_from, find_seek_page, is_ogg_stream, is_ogg_wav};
+use lynx_codecs_b::{
+    PushDecoder, PushInfo, comment, convert_short_interleaved, decode, decode_from,
+    decode_memory_short, find_seek_page, float_to_short, is_ogg_stream, is_ogg_wav,
+};
 
 const OGG: &[u8] = include_bytes!("data/tone.ogg");
 const REF: &[u8] = include_bytes!("data/tone_stb.f32");
@@ -393,4 +396,758 @@ fn decode_from_chained_mismatch_keeps_earlier_link() {
     assert_eq!(d.channels, 2);
     assert_eq!(d.data[0].len(), 11025 - 5_000);
     assert_eq!(d.data[1].len(), 11025 - 5_000);
+}
+
+const FLOOR0: &[u8] = include_bytes!("data/floor0.ogg");
+const FLOOR0_LV: &[u8] = include_bytes!("data/floor0_lv.f32");
+const LONG_REF: &[u8] = include_bytes!("data/long_stb.f32");
+
+fn f32_reference(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+#[test]
+fn floor0_matches_the_libvorbis_reference() {
+    // floor0.ogg exercises floor 0, which stb_vorbis does not implement; the
+    // reference comes from the app's libvorbis decoder.
+    let d = decode(FLOOR0).expect("decodes floor 0");
+    assert_eq!(d.channels, 1);
+    assert_eq!(d.sample_rate, 22050);
+    let reference = f32_reference(FLOOR0_LV);
+    assert_eq!(d.data[0].len(), reference.len());
+    let mut max_diff = 0.0f32;
+    for (got, expected) in d.data[0].iter().zip(&reference) {
+        max_diff = max_diff.max((got - expected).abs());
+    }
+    assert!(max_diff < 1e-3, "floor 0 max sample difference {max_diff}");
+}
+
+// ---------------------------------------------------------------------------
+// Malformed / chained stream handling
+// ---------------------------------------------------------------------------
+
+/// Byte ranges `(offset, length)` of the Ogg pages in `data`.
+fn page_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(i) = data[pos..].windows(4).position(|w| w == b"OggS").map(|i| pos + i) {
+        if i + 27 > data.len() {
+            break;
+        }
+        let header = 27 + data[i + 26] as usize;
+        if i + header > data.len() {
+            break;
+        }
+        let body: usize = data[i + 27..i + header].iter().map(|&b| b as usize).sum();
+        if i + header + body > data.len() {
+            break;
+        }
+        out.push((i, header + body));
+        pos = i + header + body;
+    }
+    out
+}
+
+/// Ogg CRC32: poly 0x04c11db7, init 0, no reflection, no final xor.
+fn ogg_crc(bytes: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in bytes {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn set_page_crc(page: &mut [u8]) {
+    page[22..26].fill(0);
+    let crc = ogg_crc(page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// The packets that end on `page`, in order (a trailing partial is dropped).
+fn page_packets(page: &[u8]) -> Vec<Vec<u8>> {
+    let segments = page[26] as usize;
+    let body = &page[27 + segments..];
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut end = 0usize;
+    for &l in &page[27..27 + segments] {
+        end += l as usize;
+        if l < 255 {
+            out.push(body[start..end].to_vec());
+            start = end;
+        }
+    }
+    out
+}
+
+fn lacing_for(body_len: usize) -> Vec<u8> {
+    let mut v = vec![255u8; body_len / 255];
+    v.push((body_len % 255) as u8);
+    v
+}
+
+/// Rebuilds a page from `template`'s fixed header with new values.
+fn build_page(template: &[u8], seq: u32, flags: u8, lacing: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut page = template[..27].to_vec();
+    page[5] = flags;
+    page[18..22].copy_from_slice(&seq.to_le_bytes());
+    page[26] = lacing.len() as u8;
+    page.extend_from_slice(lacing);
+    page.extend_from_slice(body);
+    set_page_crc(&mut page);
+    page
+}
+
+#[test]
+fn headers_only_stream_decodes_with_no_samples() {
+    let (audio_page, _) = page_ranges(OGG)[2];
+    let d = decode(&OGG[..audio_page]).expect("headers decode");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.sample_rate, 22050);
+    assert_eq!(d.data[0].len(), 0);
+    assert_eq!(d.data[1].len(), 0);
+}
+
+#[test]
+fn truncated_page_keeps_the_decoded_prefix() {
+    let ranges = page_ranges(OGG);
+    // Cut inside the audio page: the headers are complete, no audio page is.
+    let d = decode(&OGG[..ranges[2].0 + 10]).expect("headers survive");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.data[0].len(), 0);
+    // Cut inside the setup header page: no stream opens.
+    assert!(decode(&OGG[..ranges[1].0 + 10]).is_none());
+}
+
+#[test]
+fn bad_crc_on_an_audio_page_drops_its_samples() {
+    let ranges = page_ranges(OGG);
+    let (start, _) = ranges[2];
+    let mut bad = OGG.to_vec();
+    bad[start + 22] ^= 0xff;
+    let d = decode(&bad).expect("headers survive");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.data[0].len(), 0);
+}
+
+#[test]
+fn bad_crc_mid_stream_keeps_earlier_audio() {
+    let full = decode(LONG).expect("full decode");
+    let ranges = page_ranges(LONG);
+    let (start, _) = ranges[ranges.len() / 2];
+    let mut bad = LONG.to_vec();
+    bad[start + 22] ^= 0xff;
+    let d = decode(&bad).expect("prefix survives");
+    assert_eq!(d.channels, 1);
+    assert!(!d.data[0].is_empty());
+    assert!(d.data[0].len() < full.data[0].len());
+}
+
+#[test]
+fn eos_page_ends_the_stream_early() {
+    let ranges = page_ranges(LONG);
+    let (start, len) = ranges[ranges.len() / 2];
+    let mut page = LONG[start..start + len].to_vec();
+    let granule = u64::from_le_bytes(page[6..14].try_into().unwrap());
+    page[5] |= 4; // EOS
+    set_page_crc(&mut page);
+    let mut data = LONG[..start].to_vec();
+    data.extend_from_slice(&page);
+    data.extend_from_slice(&LONG[start + len..]);
+    let d = decode(&data).expect("decodes up to EOS");
+    assert_eq!(d.channels, 1);
+    assert_eq!(d.data[0].len() as u64, granule);
+}
+
+#[test]
+fn cleared_eos_still_decodes_the_audio() {
+    let ranges = page_ranges(OGG);
+    let (start, len) = ranges[2];
+    let mut page = OGG[start..start + len].to_vec();
+    page[5] &= !4; // clear EOS
+    set_page_crc(&mut page);
+    let mut data = OGG[..start].to_vec();
+    data.extend_from_slice(&page);
+    let d = decode(&data).expect("decodes without EOS");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.data[0].len(), 11025);
+}
+
+#[test]
+fn zero_and_16_channel_id_headers_are_rejected() {
+    let ranges = page_ranges(OGG);
+    let (start, len) = ranges[0];
+    let body = 27 + OGG[start + 26] as usize;
+    for channels in [0u8, 16] {
+        let mut data = OGG.to_vec();
+        data[start + body + 11] = channels;
+        let mut page = data[start..start + len].to_vec();
+        set_page_crc(&mut page);
+        data[start..start + len].copy_from_slice(&page);
+        assert!(decode(&data).is_none(), "channels {channels}");
+    }
+}
+
+#[test]
+fn chained_link_truncated_in_the_second_link_keeps_the_first() {
+    let mut data = OGG.to_vec();
+    data.extend_from_slice(&OGG[..100]);
+    let d = decode(&data).expect("first link survives");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.data[0].len(), 11025);
+}
+
+#[test]
+fn hole_between_header_pages_aborts_the_link() {
+    let ranges = page_ranges(OGG);
+    let first = &OGG[ranges[0].0..ranges[0].0 + ranges[0].1];
+    let second = &OGG[ranges[1].0..ranges[1].0 + ranges[1].1];
+    let audio = &OGG[ranges[2].0..ranges[2].0 + ranges[2].1];
+
+    let packets = page_packets(second);
+    assert_eq!(packets.len(), 2, "comment + setup");
+    let comment = build_page(second, 1, 0, &lacing_for(packets[0].len()), &packets[0]);
+    let setup = build_page(second, 2, 0, &lacing_for(packets[1].len()), &packets[1]);
+
+    let renumber = |seq: u32| {
+        let mut p = audio.to_vec();
+        p[18..22].copy_from_slice(&seq.to_le_bytes());
+        set_page_crc(&mut p);
+        p
+    };
+
+    // Sanity: comment and setup split over two pages still decode.
+    let mut ok = first.to_vec();
+    ok.extend_from_slice(&comment);
+    ok.extend_from_slice(&setup);
+    ok.extend_from_slice(&renumber(3));
+    let d = decode(&ok).expect("split headers decode");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.data[0].len(), 11025);
+
+    // Drop the comment page: the setup page now follows a hole. The wrapper
+    // aborts the link (`ogg_stream_packetout` returns -1 for the gap).
+    let mut hole = first.to_vec();
+    hole.extend_from_slice(&setup);
+    hole.extend_from_slice(&renumber(4));
+    assert!(decode(&hole).is_none());
+}
+
+/// The Ogg pages of `data`, each as its own byte vector.
+fn pages(data: &[u8]) -> Vec<Vec<u8>> {
+    page_ranges(data)
+        .into_iter()
+        .map(|(offset, len)| data[offset..offset + len].to_vec())
+        .collect()
+}
+
+fn assemble(pages: &[Vec<u8>]) -> Vec<u8> {
+    pages.iter().flatten().copied().collect()
+}
+
+// The expected lengths below are the C++ oracle's (`oggdecode`, libvorbis):
+// the wrapper appends libvorbis' raw output, so holes and out-of-order pages
+// keep decoding with libvorbis' own granule bookkeeping.
+
+#[test]
+fn bad_crc_mid_stream_matches_libvorbis_length() {
+    let mut ps = pages(LONG);
+    ps[2][22] ^= 0xff; // stored CRC of an audio page
+    let d = decode(&assemble(&ps)).expect("prefix and suffix decode");
+    assert_eq!(d.data[0].len(), 43_750);
+}
+
+#[test]
+fn missing_eos_page_matches_libvorbis_length() {
+    let mut ps = pages(LONG);
+    let last = ps.len() - 1;
+    ps[last][5] &= !4;
+    set_page_crc(&mut ps[last]);
+    let d = decode(&assemble(&ps)).expect("decodes without EOS");
+    assert_eq!(d.data[0].len(), 66_432);
+}
+
+#[test]
+fn duplicate_page_matches_libvorbis_length() {
+    let mut ps = pages(LONG);
+    let copy = ps[2].clone();
+    ps.insert(2, copy);
+    let d = decode(&assemble(&ps)).expect("decodes with a duplicate page");
+    assert_eq!(d.data[0].len(), 88_422);
+}
+
+#[test]
+fn swapped_pages_match_libvorbis_length() {
+    let mut ps = pages(LONG);
+    ps.swap(2, 3);
+    let d = decode(&assemble(&ps)).expect("decodes out-of-order pages");
+    assert_eq!(d.data[0].len(), 66_304);
+}
+
+#[test]
+fn same_serial_chain_without_eos_matches_libvorbis_length() {
+    let mut ps = pages(OGG);
+    let last = ps.len() - 1;
+    ps[last][5] &= !4;
+    set_page_crc(&mut ps[last]);
+    ps.extend(pages(OGG));
+    let d = decode(&assemble(&ps)).expect("decodes both links");
+    assert_eq!(d.channels, 2);
+    assert_eq!(d.data[0].len(), 22_434);
+}
+
+#[test]
+fn long_matches_c_decoder() {
+    let d = decode(LONG).expect("decodes");
+    assert_eq!(d.channels, 1);
+    let reference = f32_reference(LONG_REF);
+    assert_eq!(d.data[0].len(), reference.len());
+    let mut max_diff = 0.0f32;
+    for (got, expected) in d.data[0].iter().zip(&reference) {
+        max_diff = max_diff.max((got - expected).abs());
+    }
+    assert!(max_diff < 1e-3, "long max sample difference {max_diff}");
+}
+
+#[test]
+fn comment_header_is_kept_and_queryable() {
+    // Fixtures carry ffmpeg's vendor/tag (checked against the raw packets);
+    // libvorbis returns them via vorbis_comment_query, case-insensitively.
+    let c = comment(OGG).expect("comment header");
+    assert_eq!(c.vendor, b"Lavf61.1.100");
+    assert_eq!(c.query(b"ENCODER", 0), Some(b"Lavc61.3.100 libvorbis".as_slice()));
+    assert_eq!(c.query_count(b"encoder"), 1);
+    assert_eq!(c.query(b"encoder", 1), None);
+    assert_eq!(c.query(b"vendor", 0), None);
+
+    let d = decode(OGG).expect("decodes");
+    assert_eq!(d.comment, c);
+
+    let seeked = decode_from(OGG, 100).expect("seek-decodes");
+    assert_eq!(seeked.comment.vendor, b"Lavf61.1.100");
+
+    // floor0.ogg has an empty vendor and no comments, but still a header.
+    let empty = comment(include_bytes!("data/floor0.ogg")).expect("comment header");
+    assert!(empty.vendor.is_empty() && empty.comments.is_empty());
+
+    assert_eq!(comment(b""), None);
+    assert_eq!(comment(b"RIFF....WAVE"), None);
+    assert_eq!(comment(&OGG[..40]), None); // truncated before comment packet ends
+}
+
+#[test]
+fn id_header_bitrates_are_exposed_on_decoded() {
+    // Packet bytes 16..28 of each fixture's id header, read as libvorbis
+    // signed LE upper/nominal/lower (verified against the raw packets).
+    let d = decode(OGG).expect("decodes");
+    assert_eq!((d.bitrate_upper, d.bitrate_nominal, d.bitrate_lower), (0, 77_333, 0));
+
+    let m = decode(MONO).expect("decodes");
+    assert_eq!((m.bitrate_upper, m.bitrate_nominal, m.bitrate_lower), (0, 45_111, 0));
+
+    let f = decode(FLOOR0).expect("decodes");
+    assert_eq!((f.bitrate_upper, f.bitrate_nominal, f.bitrate_lower), (0, 0, 0));
+
+    // Same values via Ogg-in-WAV and via a seeked decode.
+    let w = decode(&ogg_in_wav(0x6750)).expect("decodes");
+    assert_eq!(w.bitrate_nominal, 77_333);
+    let s = decode_from(OGG, 100).expect("seek-decodes");
+    assert_eq!((s.bitrate_upper, s.bitrate_nominal, s.bitrate_lower), (0, 77_333, 0));
+
+    // Chained mono link (channel mismatch stops it) must not overwrite the
+    // first link's fields, like sample_rate/channels.
+    let mut ps = pages(OGG);
+    ps.extend(pages(MONO));
+    let c = decode(&assemble(&ps)).expect("decodes first link");
+    assert_eq!(c.bitrate_nominal, 77_333);
+}
+
+fn push_decode(bytes: &[u8], chunk: usize) -> (Vec<Vec<f32>>, usize, Option<PushInfo>) {
+    let mut dec = PushDecoder::new();
+    let mut consumed_total = 0usize;
+    let mut data: Vec<Vec<f32>> = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let n = chunk.min(bytes.len() - off);
+        dec.push(&bytes[off..off + n]);
+        off += n;
+        loop {
+            let (c, frame) = dec.decode_frame();
+            consumed_total += c;
+            match frame {
+                Some(f) => {
+                    if data.is_empty() && f.channels() > 0 {
+                        data = vec![Vec::new(); f.channels()];
+                    }
+                    for (ch, src) in f.data.iter().enumerate() {
+                        data[ch].extend_from_slice(src);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    dec.finish();
+    loop {
+        let (c, frame) = dec.decode_frame();
+        consumed_total += c;
+        match frame {
+            Some(f) => {
+                if data.is_empty() && f.channels() > 0 {
+                    data = vec![Vec::new(); f.channels()];
+                }
+                for (ch, src) in f.data.iter().enumerate() {
+                    data[ch].extend_from_slice(src);
+                }
+            }
+            None => break,
+        }
+    }
+    (data, consumed_total, dec.info().cloned())
+}
+
+#[test]
+fn pushdata_matches_whole_buffer_decode_at_any_chunking() {
+    let whole = decode(OGG).expect("decodes");
+    for chunk in [1usize, 3, 7, 64, 4096, usize::MAX] {
+        let (data, consumed, info) = push_decode(OGG, chunk);
+        assert_eq!(data, whole.data, "chunk {chunk}");
+        assert_eq!(consumed, OGG.len(), "chunk {chunk} consumed");
+        let info = info.expect("info");
+        assert_eq!(info.sample_rate, 22050);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bitrate_nominal, 77_333);
+        assert_eq!(info.comment.vendor, b"Lavf61.1.100");
+    }
+    for bytes in [MONO, LONG, FLOOR0] {
+        let whole = decode(bytes).expect("decodes");
+        let (data, consumed, _) = push_decode(bytes, 7);
+        assert_eq!(data, whole.data);
+        assert_eq!(consumed, bytes.len());
+    }
+    // Chained link with mismatched channels: pushdata stops like decode.
+    let mut ps = pages(OGG);
+    ps.extend(pages(MONO));
+    let chained = assemble(&ps);
+    assert_eq!(push_decode(&chained, 13).0, decode(&chained).expect("decodes").data);
+}
+
+#[test]
+fn pushdata_partial_input_waits_for_more() {
+    let mut dec = PushDecoder::new();
+    dec.push(&OGG[..40]);
+    let (consumed, frame) = dec.decode_frame();
+    assert!(frame.is_none());
+    assert!(consumed <= 40);
+    assert!(dec.info().is_none());
+    dec.push(&OGG[40..]);
+    dec.finish();
+    let frames = dec.drain_frames();
+    assert!(frames.iter().any(|f| f.samples() > 0));
+    assert!(frames.iter().all(|f| f.data.iter().all(|c| c.iter().all(|s| s.is_finite()))));
+}
+
+#[test]
+fn pushdata_flush_resyncs_and_first_frame_is_empty() {
+    // stb flush drops state; the next decoded packet yields 0 samples.
+    let mut dec = PushDecoder::new();
+    dec.flush();
+    dec.push(OGG);
+    dec.finish();
+    // Flush before headers: still a full decode.
+    let mut data: Vec<Vec<f32>> = Vec::new();
+    for f in dec.drain_frames() {
+        if data.is_empty() && f.channels() > 0 {
+            data = vec![Vec::new(); f.channels()];
+        }
+        for (c, ch) in f.data.iter().enumerate() {
+            data[c].extend_from_slice(ch);
+        }
+    }
+    assert_eq!(data, decode(OGG).expect("decodes").data);
+
+    // Flush mid-stream, then feed the remainder (mid-page): setup is kept,
+    // resync lands on the next packet, whose frame is empty.
+    let half = LONG.len() / 2;
+    let mut dec = PushDecoder::new();
+    dec.push(&LONG[..half]);
+    let _ = dec.drain_frames();
+    dec.flush();
+    dec.push(&LONG[half..]);
+    dec.finish();
+    let frames = dec.drain_frames();
+    assert!(!frames.is_empty());
+    assert_eq!(frames[0].samples(), 0, "first frame after flush");
+    assert!(frames.iter().skip(1).any(|f| f.samples() > 0));
+    assert!(frames.iter().all(|f| f.data.iter().all(|c| c.iter().all(|s| s.is_finite()))));
+}
+
+#[test]
+fn short_surfaces_match_float_decode() {
+    let whole = decode(OGG).expect("decodes");
+    let (channels, shorts) = decode_memory_short(OGG).expect("shorts");
+    assert_eq!(channels, 2);
+    assert_eq!(shorts.len(), whole.data[0].len() * 2);
+    assert_eq!(shorts, convert_short_interleaved(&whole.data, 2));
+
+    // Mono coercion through the samples-spanning reader: channels summed
+    // in f32 first, then converted (stb compute_samples order).
+    let mut dec = PushDecoder::new();
+    dec.push(OGG);
+    dec.finish();
+    let mut mono = Vec::new();
+    loop {
+        let part = dec.read_samples_short_interleaved(1, 333);
+        if part.is_empty() {
+            break;
+        }
+        mono.extend_from_slice(&part);
+    }
+    let expected: Vec<i16> = whole.data[0]
+        .iter()
+        .zip(&whole.data[1])
+        .map(|(&l, &r)| float_to_short(l + r))
+        .collect();
+    assert_eq!(mono, expected);
+
+    // Spanning reads at native channels equal decode_memory_short.
+    let mut dec = PushDecoder::new();
+    dec.push(MONO);
+    dec.finish();
+    let mut spanned = Vec::new();
+    loop {
+        let part = dec.read_samples_short_interleaved(1, 100);
+        if part.is_empty() {
+            break;
+        }
+        spanned.extend_from_slice(&part);
+    }
+    assert_eq!(spanned, decode_memory_short(MONO).expect("shorts").1);
+
+    // Per-frame planar shorts.
+    let mut dec = PushDecoder::new();
+    dec.push(OGG);
+    dec.finish();
+    let (c, planar) = dec.decode_frame_short(2);
+    let _ = c;
+    assert!(planar.is_some()); // first (empty) frame converts to empty channels
+}
+
+#[test]
+fn pushdata_garbage_never_panics() {
+    let mut dec = PushDecoder::new();
+    let mut state = 0x2545_u32;
+    for _ in 0..64 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let buf = [state as u8, (state >> 8) as u8, (state >> 16) as u8, (state >> 24) as u8];
+        dec.push(&buf);
+        let _ = dec.decode_frame();
+    }
+    dec.finish();
+    let _ = dec.drain_frames();
+    assert!(dec.is_done());
+}
+
+#[test]
+fn pull_open_memory_matches_decode_and_info() {
+    use lynx_codecs_b::PullDecoder;
+    let whole = decode(OGG).expect("decodes");
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    assert_eq!(p.info().sample_rate, 22050);
+    assert_eq!(p.info().channels, 2);
+    assert_eq!(p.info().bitrate_nominal, 77_333);
+    assert_eq!(p.comment().vendor, b"Lavf61.1.100");
+    assert_eq!(p.comment().query(b"encoder", 0), Some(b"Lavc61.3.100 libvorbis".as_slice()));
+    assert_eq!(p.stream_length_in_samples(), 11_025);
+    assert!((p.stream_length_in_seconds() - 0.5).abs() < 1e-6);
+    assert_eq!(p.sample_offset(), 0);
+
+    // Frame-by-frame concat == whole-buffer decode; first frame is the
+    // first real packet output (the pumped empty frame is gone).
+    let first = p.get_frame_float().expect("frame");
+    assert!(first.samples() > 0);
+    assert_eq!(p.sample_offset(), first.samples() as u64);
+    let mut data = first.data;
+    while let Some(f) = p.get_frame_float() {
+        for (c, ch) in f.data.iter().enumerate() {
+            data[c].extend_from_slice(ch);
+        }
+    }
+    assert_eq!(data, whole.data);
+    assert!(p.at_end());
+    assert_eq!(p.sample_offset(), 11_025);
+    assert_eq!(p.get_samples_float(2, 10)[0].len(), 0);
+
+    assert!(PullDecoder::open_memory(b"").is_none());
+    assert!(PullDecoder::open_memory(b"RIFF....WAVE").is_none());
+    assert!(PullDecoder::open_memory(&OGG[..40]).is_none());
+}
+
+#[test]
+fn pull_samples_reads_span_frames_with_stb_float_rules() {
+    use lynx_codecs_b::PullDecoder;
+    let whole = decode(OGG).expect("decodes");
+
+    // Interleaved float, chunked requests spanning frames.
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    let mut inter = Vec::new();
+    loop {
+        let part = p.get_samples_float_interleaved(2, 1000);
+        if part.is_empty() {
+            break;
+        }
+        inter.extend_from_slice(&part);
+    }
+    let expected: Vec<f32> = (0..whole.data[0].len())
+        .flat_map(|i| [whole.data[0][i], whole.data[1][i]])
+        .collect();
+    assert_eq!(inter, expected);
+
+    // Float samples do NOT coerce: 1 requested channel = channel 0 only.
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    let ch0 = p.get_samples_float(1, 500);
+    assert_eq!(ch0, vec![whole.data[0][..500].to_vec()]);
+    // Extra requested channels are zero-filled.
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    let four = p.get_samples_float(4, 200);
+    assert_eq!(four[0], whole.data[0][..200].to_vec());
+    assert_eq!(four[1], whole.data[1][..200].to_vec());
+    assert!(four[2].iter().all(|s| *s == 0.0) && four[3].iter().all(|s| *s == 0.0));
+    assert!(p.get_samples_float(0, 10).is_empty());
+}
+
+#[test]
+fn pull_short_reads_coerce_and_truncate_like_stb() {
+    use lynx_codecs_b::PullDecoder;
+    let whole = decode(OGG).expect("decodes");
+
+    // Spanning interleaved shorts at native channels == converted decode.
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    let mut shorts = Vec::new();
+    loop {
+        let part = p.get_samples_short_interleaved(2, 666);
+        if part.is_empty() {
+            break;
+        }
+        shorts.extend_from_slice(&part);
+    }
+    assert_eq!(shorts, convert_short_interleaved(&whole.data, 2));
+
+    // Mono samples read sums both channels (stb coercion), unlike float.
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    let mono = p.get_samples_short_interleaved(1, 400);
+    let expected: Vec<i16> = whole.data[0][..400]
+        .iter()
+        .zip(&whole.data[1])
+        .map(|(&l, &r)| float_to_short(l + r))
+        .collect();
+    assert_eq!(mono, expected);
+
+    // Frame shorts: truncation discards the frame remainder.
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    let full = p.get_frame_short_interleaved(2, usize::MAX);
+    let mut p2 = PullDecoder::open_memory(OGG).expect("opens");
+    assert!(p2.seek(0));
+    let trunc = p2.get_frame_short_interleaved(2, 4);
+    assert_eq!(trunc.len(), 4);
+    assert_eq!(trunc, full[..4].to_vec());
+    // after a truncated frame read, the next frame starts at the next packet
+    let next = p2.get_frame_short(2, usize::MAX);
+    assert!(next.iter().all(|c| !c.is_empty()));
+}
+
+#[test]
+fn pull_seek_frame_and_seek_match_decode_offsets() {
+    use lynx_codecs_b::PullDecoder;
+    let whole = decode(LONG).expect("decodes");
+    let total = whole.data[0].len() as u64;
+
+    // Record frame starts/lengths from a first pass.
+    let mut p = PullDecoder::open_memory(LONG).expect("opens");
+    let mut starts = Vec::new();
+    let mut frames = Vec::new();
+    let mut at = 0u64;
+    while let Some(f) = p.get_frame_float() {
+        starts.push(at);
+        at += f.samples() as u64;
+        frames.push(f);
+    }
+    assert_eq!(at, total);
+
+    // seek_frame(mid-frame sample): next frame is the containing frame.
+    let target = 40_000u64;
+    let i = starts.partition_point(|&s| s <= target) - 1;
+    let mut p = PullDecoder::open_memory(LONG).expect("opens");
+    assert!(p.seek_frame(target));
+    assert_eq!(p.sample_offset(), starts[i]);
+    assert_eq!(p.get_frame_float().expect("frame").data, frames[i].data);
+
+    // seek: exact sample.
+    let mut p = PullDecoder::open_memory(LONG).expect("opens");
+    assert!(p.seek(12_345));
+    assert_eq!(p.sample_offset(), 12_345);
+    let tail = p.get_samples_float(1, 100);
+    assert_eq!(tail, vec![whole.data[0][12_345..12_445].to_vec()]);
+    assert_eq!(p.sample_offset(), 12_445);
+
+    // seek past end: false, at end, reads empty; seek(length) true at end.
+    assert!(!p.seek(total + 1));
+    assert!(p.at_end());
+    assert!(p.get_samples_float(1, 10)[0].is_empty());
+    assert!(p.seek(total));
+    assert!(p.at_end());
+    assert!(!p.seek_frame(total));
+
+    // seek_start rewinds.
+    assert!(p.seek_start());
+    let head = p.get_samples_float(1, 50);
+    assert_eq!(head, vec![whole.data[0][..50].to_vec()]);
+}
+
+#[test]
+fn pull_open_section_bounds_the_stream() {
+    use lynx_codecs_b::PullDecoder;
+    let whole = decode(OGG).expect("decodes");
+
+    let mut buf = vec![0xABu8; 100];
+    buf.extend_from_slice(OGG);
+    buf.extend_from_slice(&[0xCDu8; 37]);
+
+    let mut p = PullDecoder::open_section(&buf, 100, OGG.len()).expect("opens");
+    assert_eq!(p.stream_length_in_samples(), 11_025);
+    assert_eq!(p.get_samples_float(2, usize::MAX), whole.data);
+
+    // Section clamped at buffer end; section-relative seek.
+    let mut p = PullDecoder::open_section(&buf, 100, usize::MAX).expect("opens");
+    assert!(p.seek(100));
+    assert_eq!(p.get_samples_float(1, 10), vec![whole.data[0][100..110].to_vec()]);
+
+    assert!(PullDecoder::open_section(&buf, buf.len(), 10).is_none());
+    assert!(PullDecoder::open_section(&buf, 0, 0).is_none());
+    assert!(PullDecoder::open_section(&buf, 100, 40).is_none());
+}
+
+#[test]
+fn pull_is_first_link_only_unlike_chained_decode() {
+    use lynx_codecs_b::PullDecoder;
+    // tone+tone chained: decode() gives both links (counted in the
+    // same-serial chain test), pull stops at the first link's EOS.
+    let mut ps = pages(OGG);
+    ps.extend(pages(OGG));
+    let chained = assemble(&ps);
+    let whole = decode(&chained).expect("decodes chained");
+    let mut p = PullDecoder::open_memory(&chained).expect("opens");
+    assert_eq!(p.stream_length_in_samples(), 11_025);
+    assert_eq!(p.get_samples_float(2, usize::MAX), decode(OGG).expect("decodes").data);
+    assert!(whole.data[0].len() > 11_025);
 }

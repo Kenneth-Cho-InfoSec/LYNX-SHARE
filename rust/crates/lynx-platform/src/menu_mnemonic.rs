@@ -62,13 +62,24 @@ mod tests {
 
     #[test]
     fn marks_a_word_letter_first() {
+        // tests/Rack170aTests.inc: rack170a_menu_mnemonics
         assert_eq!(apply("Delete...", 'D'), format!("{MARK}Delete..."));
+        assert_eq!(apply("Cut\tCtrl+X", 't'), format!("Cu{MARK}t\tCtrl+X"));
         assert_eq!(apply("Copy", 'o'), format!("C{MARK}opy"));
+        // a word's first letter is preferred ("Receive &notes from")
+        assert_eq!(apply("Receive notes from", 'n'), format!("Receive {MARK}notes from"));
+        assert_eq!(apply("Fill each 4 steps", '4'), format!("Fill each {MARK}4 steps"));
+        // a translation without the letter: FL's key in brackets
+        assert_eq!(apply("Excluir...", 'D'), format!("Excluir... ({MARK}D)"));
+        assert_eq!(apply("Excluir...\tAlt+Del", 'D'), format!("Excluir... ({MARK}D)\tAlt+Del"));
+        // UTF-8 text is never split
+        assert_eq!(apply("Löschen", 'l'), format!("{MARK}Löschen"));
         // a word's first letter is preferred over an earlier letter inside a word
         assert_eq!(apply("Clone", 'o'), format!("Cl{MARK}one"));
-        assert_eq!(apply("Excluir...", 'D'), format!("Excluir... ({MARK}D)"));
         assert_eq!(apply("Save\tCtrl+S", 'S'), format!("{MARK}Save\tCtrl+S"));
         assert_eq!(apply("Save", 'S'), format!("{MARK}Save"));
+        // already marked / no key: unchanged
+        assert_eq!(apply(&apply("Paste", 'p'), 'a'), apply("Paste", 'p'));
         assert_eq!(apply("already\u{1}marked", 'a'), "already\u{1}marked");
         assert_eq!(apply("Copy", ' '), "Copy");
     }

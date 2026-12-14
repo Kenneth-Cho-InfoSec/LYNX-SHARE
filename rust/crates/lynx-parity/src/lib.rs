@@ -11,6 +11,7 @@
 pub mod audit;
 pub mod baseline;
 pub mod diff;
+pub mod gap;
 pub mod index;
 pub mod mapping;
 pub mod report;
@@ -24,10 +25,15 @@ pub use baseline::{
     RegressionKind, compare_baseline,
 };
 pub use diff::{CppOnly, CrateDiff, RustOnly, RustOnlyStatus, build_crate_diff};
+pub use gap::{
+    AREAS, AreaGap, CrateGap, FileGap, GapReport, PrefixGap, RustPathKind, build_gap_report,
+    crate_area, file_prefix, format_gap, format_gap_report, include_area, include_file_area,
+    scan_cpp_source_areas,
+};
 pub use index::{CppTest, IndexError, parse_index};
 pub use mapping::{
     ALIASES, MappingResult, Match, MatchKind, Rules, TEST_OVERRIDES, TestOverride, canonical,
-    map_tests, map_tests_with,
+    map_tests, map_tests_with, tokenize,
 };
 pub use report::{
     OutputFormat, format_audit, format_diff, format_parity, format_parity_explained,

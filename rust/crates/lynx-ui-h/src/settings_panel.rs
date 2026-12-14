@@ -6,6 +6,7 @@
 
 use lynx_core::song::channel::SamplerSettings;
 use lynx_core::song::samplerparam;
+use lynx_platform::window_places::Rect;
 
 use crate::sampler_page;
 
@@ -255,6 +256,264 @@ pub fn hz_text(v: f64) -> String {
     format!("{} Hz", v.round() as i32)
 }
 
+/// A percentage knob's text of a range `hi` ("50.0 %" of 1024).
+pub fn percent_of_text(v: f64, hi: f64) -> String {
+    format!("{:.1} %", if hi == 0.0 { 0.0 } else { v / hi * 100.0 })
+}
+
+/// TRIM's text: "Off" at 0, else the threshold in dB (FL's 16-bit scale).
+pub fn trim_text(v: f64) -> String {
+    if v <= 0.0 {
+        "Off".into()
+    } else {
+        format!("{:.1} dB", 20.0 * (v / 32768.0).log10())
+    }
+}
+
+/// The handle of the sampler's waveform a drag takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveHandle {
+    Start,
+    LoopStart,
+    LoopEnd,
+}
+
+/// What a dragged waveform handle turns: the knob's value and whether the whole loop moves (Shift).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandleDrag {
+    pub handle: WaveHandle,
+    pub value: f64,
+    pub keep_length: bool,
+}
+
+/// A drag on the waveform's handles (C++ `wave.onHandleDrag`): the Start marker turns the Start
+/// offset knob; the loop lines turn the loop Start / End knobs in frames, Shift moving the whole loop.
+/// No loop is moved without a shown sample or while the loop Start knob is disabled.
+pub fn wave_handle_drag(handle: WaveHandle, v: f64, shift: bool, shown_frames: i64, loop_start_enabled: bool) -> Option<HandleDrag> {
+    match handle {
+        WaveHandle::Start => Some(HandleDrag { handle, value: v, keep_length: false }),
+        WaveHandle::LoopStart | WaveHandle::LoopEnd => {
+            if shown_frames <= 1 || !loop_start_enabled {
+                return None;
+            }
+            let frame = (v * (shown_frames - 1) as f64).round();
+            Some(HandleDrag { handle, value: frame, keep_length: shift })
+        }
+    }
+}
+
+/// FL's EffectsTargetSelect at the head of the Precomputed effects box: two cells.
+pub const EFFECTS_TARGET_CELLS: i32 = 2;
+
+/// The cell a press at `x` picks (0: the effects, 1: the legacy effects).
+pub fn effects_target_at_x(width: i32, x: i32) -> i32 {
+    if x < width / 2 { 0 } else { 1 }
+}
+
+/// Whether the legacy effects panel is shown over the effects (cell 1).
+pub fn legacy_shown(target: i32) -> bool {
+    target == 1
+}
+
+/// The controls the effects panel shows (the legacy panel hides them).
+pub const EFFECTS_CONTROLS: [&str; 18] = [
+    "removeDc", "normalize", "reverse", "polarity", "fadeStereo", "swapStereo", "regionStart", "regionStartLabel", "lengthKnob",
+    "lengthLabel", "fadeIn", "fadeInLabel", "fadeOut", "fadeOutLabel", "crossfade", "crossfadeLabel", "trim", "trimLabel",
+];
+
+/// The controls the legacy effects panel shows.
+pub const LEGACY_CONTROLS: [&str; 20] = [
+    "boost", "boostLabel", "eq", "eqLabel", "ringMix", "ringMixLabel", "ringFreq", "ringFreqLabel", "legacyCut", "legacyCutLabel",
+    "legacyRes", "legacyResLabel", "reverbAmount", "reverbLabel", "stereoDelay", "stereoDelayLabel", "pogo", "pogoLabel",
+    "reverbType", "clip",
+];
+
+/// Which controls are visible for an effects-target cell: (the effects', the legacy ones').
+pub fn effects_target_controls(target: i32) -> (&'static [&'static str], &'static [&'static str]) {
+    if legacy_shown(target) { (&[], &LEGACY_CONTROLS) } else { (&EFFECTS_CONTROLS, &[]) }
+}
+
+// ---- The page's scale, the waveform and the File row ----------------------------------------------------------
+
+/// The design height of a page: an audio clip's sheet has no LYNX extras.
+pub fn page_height(clip_channel: bool) -> i32 {
+    if clip_channel { CLIP_DESIGN_HEIGHT } else { DESIGN_HEIGHT }
+}
+
+/// The page's scale: the smaller of its width and height fits, never below 0.55.
+pub fn page_scale(width: i32, height: i32, clip_channel: bool) -> f32 {
+    (width as f32 / DESIGN_WIDTH as f32)
+        .min(height as f32 / page_height(clip_channel) as f32)
+        .max(0.55)
+}
+
+/// The horizontal centring of the scaled page.
+pub fn page_offset_x(width: i32, scale: f32) -> i32 {
+    (width - (DESIGN_WIDTH as f32 * scale).round() as i32).max(0) / 2
+}
+
+/// A form rectangle in the page's own units, scaled and centred.
+pub fn page_rect(x: i32, y: i32, w: i32, h: i32, scale: f32, offset_x: i32) -> Rect {
+    Rect::new(
+        offset_x + (x as f32 * scale).round() as i32,
+        (y as f32 * scale).round() as i32,
+        (w as f32 * scale).round() as i32,
+        (h as f32 * scale).round() as i32,
+    )
+}
+
+/// The waveform's loop lines as 0…1 of the shown sample: −1 for a line that is off (no loop, loop
+/// points not used). No shown sample: both off.
+pub fn wave_loop_fraction(s: &SamplerSettings, file_loop: (i64, i64), frames: i64) -> (f32, f32) {
+    if frames <= 1 {
+        return (-1.0, -1.0);
+    }
+    let (a, b) = sampler_page::shown_loop(s, file_loop.0, file_loop.1);
+    let denom = (frames - 1) as f32;
+    let line = |v: i64| if v >= 0 && s.use_loop_points { v as f32 / denom } else { -1.0 };
+    (line(a), line(b))
+}
+
+/// The waveform's view after its scroll bar moved: the same width from the new start.
+pub fn scroll_view(start: f64, view_start: f64, view_end: f64) -> (f64, f64) {
+    (start, start + (view_end - view_start))
+}
+
+/// The extra width a File caption takes from its translation (at most 40 units; the name gives it up).
+pub fn file_extra(translation_extra: f32, scale: f32) -> i32 {
+    ((translation_extra / scale).ceil() as i32).min(40)
+}
+
+/// FL's window title of the Sampler page: the channel's name, and its zone count for a multi-sample.
+pub fn window_title(channel_name: &str, zones: usize) -> String {
+    let mut text = format!("Sampler settings - {channel_name}");
+    if zones > 0 {
+        text.push_str(&format!(" (multi-sample: {zones} zones)"));
+    }
+    text
+}
+
+/// One sample history entry: its file name, its path, and whether a click loads it (the channel's own
+/// sample is not loaded again).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryItem {
+    pub label: String,
+    pub path: String,
+    pub loads: bool,
+}
+
+/// FL's right-click Sample history menu: empty without history, else its caption and one item a sample.
+pub fn sample_history_menu(paths: &[String], current_path: &str) -> Vec<HistoryItem> {
+    paths
+        .iter()
+        .map(|p| HistoryItem {
+            label: crate::sample_host::file_name(p).to_owned(),
+            path: p.clone(),
+            loads: p != current_path,
+        })
+        .collect()
+}
+
+/// What a waveform-menu item does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveMenuAction {
+    Reload,
+    SaveAs,
+    LocateFile,
+    CopyAudio,
+    PasteAudio,
+    AudioEditor,
+    PitchCorrector,
+    TimeWarper,
+    NewChannel(lynx_core::song::channel::InstrumentKind),
+    DetectTempo,
+    GetProperties,
+    SpectrumView,
+    MultichannelView,
+}
+
+/// A shown waveform-menu entry: FL's separator or an item with its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaveMenuItem {
+    Separator,
+    Item { text: &'static str, shortcut: &'static str, enabled: bool, checked: bool, action: WaveMenuAction },
+}
+
+/// What the waveform menu needs of the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaveMenuContext {
+    pub file_exists: bool,
+    pub has_sample: bool,
+    pub clipboard_has_audio: bool,
+    pub channel_index: i32,
+    pub open_new_channel: bool,
+    /// Explorer's Properties exists on this system.
+    pub file_properties: bool,
+    pub views: sampler_page::WaveViews,
+}
+
+/// FL's waveform menu, in its order and groups, with the items LYNX performs and their enabled /
+/// checked state (the actions are the host's).
+pub fn wave_menu_plan(ctx: WaveMenuContext) -> Vec<WaveMenuItem> {
+    let mut out = Vec::new();
+    let mut pending_line = false;
+    for entry in sampler_page::wave_menu() {
+        let Some(text) = entry.text else {
+            pending_line = !out.is_empty();
+            continue;
+        };
+        if !entry.have {
+            continue;
+        }
+        let Some((enabled, checked, action)) = wave_menu_item(text, ctx) else {
+            continue;
+        };
+        if pending_line {
+            out.push(WaveMenuItem::Separator);
+        }
+        pending_line = false;
+        out.push(WaveMenuItem::Item { text, shortcut: entry.shortcut, enabled, checked, action });
+    }
+    out
+}
+
+fn wave_menu_item(text: &str, ctx: WaveMenuContext) -> Option<(bool, bool, WaveMenuAction)> {
+    use lynx_core::song::channel::InstrumentKind;
+    let item = match text {
+        "Reload" => (ctx.file_exists, false, WaveMenuAction::Reload),
+        "Save as..." => (ctx.has_sample, false, WaveMenuAction::SaveAs),
+        "Locate file" => (ctx.file_exists, false, WaveMenuAction::LocateFile),
+        "Copy audio to clipboard" => (ctx.has_sample, false, WaveMenuAction::CopyAudio),
+        "Paste audio from clipboard" => (ctx.clipboard_has_audio, false, WaveMenuAction::PasteAudio),
+        "Edit in audio editor" => (ctx.has_sample && ctx.channel_index >= 0, false, WaveMenuAction::AudioEditor),
+        "Open in new sampler channel" => {
+            (ctx.file_exists && ctx.open_new_channel, false, WaveMenuAction::NewChannel(InstrumentKind::Sampler))
+        }
+        "Open in new Fruity Granulizer channel" => {
+            (ctx.file_exists && ctx.open_new_channel, false, WaveMenuAction::NewChannel(InstrumentKind::Granulizer))
+        }
+        "Open in new Fruity Slicer channel" => {
+            (ctx.file_exists && ctx.open_new_channel, false, WaveMenuAction::NewChannel(InstrumentKind::Fruityslicer))
+        }
+        "Open in new Slicex channel" => {
+            (ctx.file_exists && ctx.open_new_channel, false, WaveMenuAction::NewChannel(InstrumentKind::Slicex))
+        }
+        "Edit in pitch corrector" => (ctx.has_sample && ctx.file_exists, false, WaveMenuAction::PitchCorrector),
+        "Edit in time warper" => (ctx.has_sample && ctx.file_exists, false, WaveMenuAction::TimeWarper),
+        "Spectrum view" => (true, ctx.views.spectrum, WaveMenuAction::SpectrumView),
+        "Multichannel waveform view" => (true, ctx.views.multichannel, WaveMenuAction::MultichannelView),
+        "Get properties" => {
+            if !ctx.file_properties {
+                return None;
+            }
+            (ctx.file_exists, false, WaveMenuAction::GetProperties)
+        }
+        "Detect tempo" => (ctx.has_sample, false, WaveMenuAction::DetectTempo),
+        _ => return None,
+    };
+    Some(item)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +640,160 @@ mod tests {
         assert_eq!((DESIGN_WIDTH, DESIGN_HEIGHT), (558, 524));
         assert_eq!(CLIP_DESIGN_HEIGHT, 390);
         assert_eq!(DEFAULT_SCALE, 1.25);
+    }
+
+    #[test]
+    fn fade_crossfade_and_trim_texts() {
+        // the C++ text laws: fade in / out over 1024, crossfade over 2048 (half the loop), trim in dB
+        assert_eq!(percent_of_text(512.0, 1024.0), "50.0 %");
+        assert_eq!(percent_of_text(1024.0, 1024.0), "100.0 %");
+        assert_eq!(percent_of_text(1024.0, 2048.0), "50.0 %");
+        assert_eq!(percent_of_text(10.0, 0.0), "0.0 %");
+        assert_eq!(trim_text(0.0), "Off");
+        assert_eq!(trim_text(-5.0), "Off");
+        assert_eq!(trim_text(32768.0), "0.0 dB");
+        assert_eq!(trim_text(3276.8), "-20.0 dB");
+    }
+
+    #[test]
+    fn waveform_handles_turn_the_knobs() {
+        // the Start marker: the Start offset knob, no loop move
+        assert_eq!(
+            wave_handle_drag(WaveHandle::Start, 0.25, true, 100, false),
+            Some(HandleDrag { handle: WaveHandle::Start, value: 0.25, keep_length: false })
+        );
+        // the loop lines: frames over the shown sample, Shift keeps the loop's length
+        assert_eq!(
+            wave_handle_drag(WaveHandle::LoopEnd, 0.5, false, 101, true),
+            Some(HandleDrag { handle: WaveHandle::LoopEnd, value: 50.0, keep_length: false })
+        );
+        assert_eq!(
+            wave_handle_drag(WaveHandle::LoopStart, 0.5, true, 101, true),
+            Some(HandleDrag { handle: WaveHandle::LoopStart, value: 50.0, keep_length: true })
+        );
+        // no shown sample, or the loop Start knob disabled: nothing
+        assert_eq!(wave_handle_drag(WaveHandle::LoopStart, 0.5, false, 1, true), None);
+        assert_eq!(wave_handle_drag(WaveHandle::LoopEnd, 0.5, false, 100, false), None);
+    }
+
+    #[test]
+    fn the_effects_target_picks_a_cell_and_its_panel() {
+        assert_eq!(EFFECTS_TARGET_CELLS, 2);
+        assert_eq!(effects_target_at_x(100, 0), 0);
+        assert_eq!(effects_target_at_x(100, 49), 0);
+        assert_eq!(effects_target_at_x(100, 50), 1);
+        assert_eq!(effects_target_at_x(100, 99), 1);
+        assert!(!legacy_shown(0));
+        assert!(legacy_shown(1));
+        // cell 0: the effects controls; cell 1: the legacy panel over them
+        let (fx, legacy) = effects_target_controls(0);
+        assert_eq!(fx, &EFFECTS_CONTROLS);
+        assert!(legacy.is_empty());
+        let (fx, legacy) = effects_target_controls(1);
+        assert!(fx.is_empty());
+        assert_eq!(legacy, &LEGACY_CONTROLS);
+        // the C++ lists: every legacy knob is there, and the effects' loop / region controls
+        for id in ["boost", "eq", "ringMix", "ringFreq", "legacyCut", "legacyRes", "reverbAmount", "stereoDelay", "pogo", "reverbType", "clip"] {
+            assert!(LEGACY_CONTROLS.contains(&id), "{id}");
+        }
+        for id in ["removeDc", "normalize", "fadeIn", "fadeOut", "crossfade", "trim", "regionStart", "lengthKnob"] {
+            assert!(EFFECTS_CONTROLS.contains(&id), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_page_scales_to_fit_and_stays_centred() {
+        assert_eq!(page_height(false), 524);
+        assert_eq!(page_height(true), 390);
+        assert_eq!(page_scale(558, 524, false), 1.0);
+        assert_eq!(page_scale(279, 524, false), 0.55); // below 0.55: clamped
+        assert_eq!(page_scale(558, 262, false), 0.55);
+        assert_eq!(page_scale(558, 390, true), 1.0); // an audio clip's sheet
+        assert_eq!(page_offset_x(558, 1.0), 0);
+        assert_eq!(page_offset_x(600, 1.0), 21);
+        assert_eq!(page_offset_x(500, 1.0), 0);
+        assert_eq!(page_rect(7, 255, 544, 112, 1.0, 0), Rect::new(7, 255, 544, 112));
+        assert_eq!(page_rect(10, 20, 100, 10, 1.25, 4), Rect::new(17, 25, 125, 13));
+        assert_eq!(file_extra(0.0, 1.0), 0);
+        assert_eq!(file_extra(12.5, 1.25), 10);
+        assert_eq!(file_extra(1000.0, 1.0), 40);
+    }
+
+    #[test]
+    fn the_waveform_shows_the_loop_only_when_used() {
+        let mut s = SamplerSettings::default();
+        s.use_loop_points = false;
+        assert_eq!(wave_loop_fraction(&s, (10, 20), 100), (-1.0, -1.0)); // points off
+        s.use_loop_points = true;
+        let (a, b) = wave_loop_fraction(&s, (10, 20), 100);
+        assert!((a - 10.0 / 99.0).abs() < 1e-6);
+        assert!((b - 19.0 / 99.0).abs() < 1e-6); // the file's end is exclusive
+        assert_eq!(wave_loop_fraction(&s, (10, 20), 1), (-1.0, -1.0)); // no shown sample
+        assert_eq!(scroll_view(0.25, 0.0, 0.5), (0.25, 0.75)); // the width kept
+        assert_eq!(scroll_view(0.5, 0.1, 0.1), (0.5, 0.5)); // a zero width stays zero
+    }
+
+    #[test]
+    fn the_window_title_names_the_channel_and_its_zones() {
+        assert_eq!(window_title("Kick", 0), "Sampler settings - Kick");
+        assert_eq!(window_title("Kit", 3), "Sampler settings - Kit (multi-sample: 3 zones)");
+    }
+
+    #[test]
+    fn the_sample_history_lists_the_files_and_skips_the_current_one() {
+        let paths = vec!["/a/kick.wav".to_string(), "/b/snare.wav".to_string()];
+        let menu = sample_history_menu(&paths, "/a/kick.wav");
+        assert_eq!(menu.len(), 2);
+        assert_eq!(menu[0], HistoryItem { label: "kick.wav".into(), path: "/a/kick.wav".into(), loads: false });
+        assert_eq!(menu[1].label, "snare.wav");
+        assert!(menu[1].loads);
+        assert!(sample_history_menu(&[], "").is_empty());
+    }
+
+    #[test]
+    fn the_waveform_menu_keeps_fl_s_order_and_its_state() {
+        let none = wave_menu_plan(WaveMenuContext::default());
+        // nothing to act on: the file items are off, the two view switches stay
+        let texts: Vec<&str> = none
+            .iter()
+            .filter_map(|e| match e {
+                WaveMenuItem::Item { text, .. } => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["Reload", "Save as...", "Locate file", "Copy audio to clipboard", "Paste audio from clipboard",
+                           "Edit in audio editor", "Edit in pitch corrector", "Edit in time warper",
+                           "Open in new sampler channel", "Open in new Fruity Granulizer channel",
+                           "Open in new Fruity Slicer channel", "Open in new Slicex channel",
+                           "Detect tempo", "Spectrum view", "Multichannel waveform view"]);
+        assert!(!none.iter().any(|e| matches!(e, WaveMenuItem::Item { enabled: true, action: WaveMenuAction::Reload, .. })));
+        let ctx = WaveMenuContext {
+            file_exists: true,
+            has_sample: true,
+            clipboard_has_audio: true,
+            channel_index: 2,
+            open_new_channel: true,
+            file_properties: true,
+            views: sampler_page::WaveViews { spectrum: true, multichannel: false },
+        };
+        let menu = wave_menu_plan(ctx);
+        let item = |text: &str| {
+            menu.iter().find_map(|e| match e {
+                WaveMenuItem::Item { text: t, enabled, checked, action, .. } if *t == text => Some((*enabled, *checked, *action)),
+                _ => None,
+            })
+        };
+        assert_eq!(item("Reload"), Some((true, false, WaveMenuAction::Reload)));
+        assert_eq!(item("Edit in audio editor"), Some((true, false, WaveMenuAction::AudioEditor)));
+        assert_eq!(item("Open in new Slicex channel"), Some((true, false, WaveMenuAction::NewChannel(lynx_core::song::channel::InstrumentKind::Slicex))));
+        assert_eq!(item("Spectrum view"), Some((true, true, WaveMenuAction::SpectrumView)));
+        assert_eq!(item("Multichannel waveform view"), Some((true, false, WaveMenuAction::MultichannelView)));
+        assert_eq!(item("Get properties"), Some((true, false, WaveMenuAction::GetProperties)));
+        // the separators sit between the shown groups only
+        assert!(menu.iter().any(|e| *e == WaveMenuItem::Separator));
+        assert!(!menu.ends_with(&[WaveMenuItem::Separator]));
+        // no Properties window on this system: its item is left out
+        let no_props = wave_menu_plan(WaveMenuContext { file_properties: false, ..ctx });
+        assert!(!no_props.iter().any(|e| matches!(e, WaveMenuItem::Item { text: "Get properties", .. })));
     }
 }

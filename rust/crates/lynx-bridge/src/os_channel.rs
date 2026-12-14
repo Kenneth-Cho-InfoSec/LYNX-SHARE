@@ -235,6 +235,20 @@ mod imp {
         }
 
         #[cfg(target_os = "macos")]
+        fn close_fifo_fds(&mut self) {
+            // SAFETY: the descriptors were opened in open_fifos; a negative one is skipped.
+            unsafe {
+                for fd in [self.request_fd, self.response_fd] {
+                    if fd >= 0 {
+                        libc::close(fd);
+                    }
+                }
+            }
+            self.request_fd = -1;
+            self.response_fd = -1;
+        }
+
+        #[cfg(target_os = "macos")]
         fn open_fifos(&mut self) -> bool {
             let request = fifo_path(&self.name, "-req");
             let response = fifo_path(&self.name, "-resp");

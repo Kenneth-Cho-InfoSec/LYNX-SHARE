@@ -584,7 +584,20 @@ pub fn read_instrument(path: &str, a: &dyn Access, index: i32, report: &mut Repo
     Some(program)
 }
 
-fn load_wave(g: &mut Gig, reader: &mut Reader, a: &dyn Access, index: u32, d: &DimRegion, base: &str) -> Option<Wave> {
+fn find_wave_chunk(f: &mut File, wvpl: Ck, offset: u64) -> Option<Ck> {
+    let start = wvpl.data;
+    let end = wvpl.data + wvpl.size;
+    for at in [start.wrapping_add(offset), start.wrapping_add(offset).wrapping_sub(12)] {
+        if at >= start && at < end {
+            if let Some(c) = f.chunk_at(at, end) {
+                if c.id == K_LIST && c.typ == K_WAVE { return Some(c); }
+            }
+        }
+    }
+    None
+}
+
+fn load_wave<'a>(g: &mut Gig<'a>, reader: &mut Reader<'a>, a: &'a dyn Access, index: u32, d: &DimRegion, base: &str) -> Option<Wave> {
     if let Some(w) = reader.waves.get(&index) {
         return if w.path.is_empty() { None } else { Some(w.clone()) };
     }
@@ -623,22 +636,11 @@ fn load_wave(g: &mut Gig, reader: &mut Reader, a: &dyn Access, index: u32, d: &D
     };
     let wvpl = wvpl?;
     // open a File on file_path for reading (main file reuses g.f when same path)
-    let mut use_main = file_path == g.f.path;
-    let wave_ck: Option<Ck> = {
-        let mut probe_main;
-        let f: &mut File = if use_main { &mut g.f } else { probe_main = File::new(a, &file_path); &mut probe_main };
-        // NOTE: probe_main borrowed below through f; compute inside this block and clone out.
-        let start = wvpl.data; let end = wvpl.data + wvpl.size;
-        let mut found = None;
-        for at in [start.wrapping_add(offset), start.wrapping_add(offset).wrapping_sub(12)] {
-            if at >= start && at < end {
-                if let Some(c) = f.chunk_at(at, end) {
-                    if c.id == K_LIST && c.typ == K_WAVE { found = Some(c); break; }
-                }
-            }
-        }
-        let _ = &mut use_main;
-        found
+    let wave_ck = if file_path == g.f.path {
+        find_wave_chunk(&mut g.f, wvpl, offset)
+    } else {
+        let mut probe_main = File::new(a, &file_path);
+        find_wave_chunk(&mut probe_main, wvpl, offset)
     };
     let wl = wave_ck?;
     // read the wave's children from the owning file
@@ -739,7 +741,11 @@ mod tests {
         let header = if loop_start >= 0 { 36 } else { 20 };
         o.u32(header); o.u16(unity); o.u16(fine as u16); o.u32(gain as u32); o.u32(0);
         o.u32(if loop_start >= 0 { 1 } else { 0 });
-        if loop_start >= 0 { o.u32(16); o.u32(0); o.u32(loop_start as u32); o.u32(loop_len); }
+        if loop_start >= 0 {
+            o.u32(16); o.u32(0);
+            while o.b.len() < header as usize + 8 { o.u8(0); } // readWsmp reads the loop at header + 8
+            o.u32(loop_start as u32); o.u32(loop_len);
+        }
         riff_chunk(b"wsmp", &o.b)
     }
     fn ewa(attack: i32, decay: i32, sustain: u16, release: i32, pan: u8) -> Vec<u8> {

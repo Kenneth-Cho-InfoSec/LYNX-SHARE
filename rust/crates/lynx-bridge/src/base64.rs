@@ -95,4 +95,32 @@ mod tests {
         assert_eq!(decode("===="), None);
         assert_eq!(decode("Zg==Zg=="), Some(b"ff".to_vec()));
     }
+
+    // JUCE MemoryBlock base64: whitespace is ignored, and arbitrary bytes round-trip.
+    #[test]
+    fn whitespace_is_ignored_and_random_bytes_round_trip() {
+        assert_eq!(decode("Z m 9 v\nYg==\r\n").unwrap(), b"foob".to_vec());
+        let mut rng = crate::test_support::Rng::new(0xBA5E_64);
+        for len in 0..128usize {
+            let data: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            let encoded = encode(&data);
+            assert_eq!(encoded.len() % 4, 0);
+            assert!(encoded.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='));
+            assert_eq!(decode(&encoded).as_deref(), Some(data.as_slice()));
+        }
+    }
+
+    #[test]
+    fn arbitrary_text_never_panics_and_bad_decode_stays_none() {
+        let mut rng = crate::test_support::Rng::new(0x0BAD_64);
+        for _ in 0..400 {
+            let len = rng.below(64);
+            let text: String = (0..len)
+                .map(|_| (rng.below(96) as u8 + 32) as char)
+                .collect();
+            let _ = decode(&text); // no panic
+        }
+        assert_eq!(decode("A==="), None); // impossible padding
+        assert_eq!(decode("Zm8=A"), None); // pad not at end
+    }
 }

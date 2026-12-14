@@ -170,7 +170,9 @@ pub fn verify_single_block(block: &[u8], hdr: &Header, verify_checksum: bool) ->
         return false;
     }
 
-    let mut bcount = hdr.ck_size as usize - 32 + 8;
+    // Guard above ensures ck_size >= 24; add before subtracting so small
+    // (mutated) sizes cannot underflow.
+    let mut bcount = hdr.ck_size as usize + 8 - 32;
     let mut dp = 32usize;
     let mut checksum_passed = 0u32;
 
@@ -261,6 +263,21 @@ mod tests {
         let mut h = Header::default();
         h.set_block_index(0x12_3456_789a);
         assert_eq!(h.block_index(), 0x12_3456_789a);
+    }
+
+    #[test]
+    fn verify_small_ck_size_does_not_underflow() {
+        // Regression: ck_size in 24..32 made `ck_size - 32 + 8` underflow.
+        let mut buf = [0u8; 40];
+        buf[0..4].copy_from_slice(b"wvpk");
+        for ck in 24..32u32 {
+            let mut hdr = Header::default();
+            hdr.ck_size = ck;
+            assert!(verify_single_block(&buf, &hdr, true), "ck={ck}");
+        }
+        let mut hdr = Header::default();
+        hdr.ck_size = 23;
+        assert!(!verify_single_block(&buf, &hdr, true));
     }
 
     #[test]

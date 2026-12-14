@@ -9,6 +9,7 @@ pub mod channel_ref;
 pub mod copy_name;
 pub mod dialog_state;
 pub mod frame;
+pub mod frame_knob;
 pub mod generator_state;
 pub mod geom;
 pub mod header;

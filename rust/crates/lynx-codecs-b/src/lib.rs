@@ -10,9 +10,18 @@
 //! The Vorbis decoder itself is ported from `third_party/stb_vorbis`
 //! (public domain / MIT). See `PORTING.md`.
 
+pub mod comment;
+pub mod pushdata;
+
 mod mdct;
 mod ogg;
 mod vorbis;
+
+pub use comment::VorbisComment;
+pub use pushdata::{
+    PullDecoder, PushDecoder, PushFrame, PushInfo, convert_short_interleaved,
+    convert_short_planar, decode_memory_short, float_to_short,
+};
 
 use ogg::{Packet, PageReader, StreamState};
 use vorbis::Vorbis;
@@ -22,7 +31,16 @@ use vorbis::Vorbis;
 pub struct Decoded {
     pub sample_rate: u32,
     pub channels: usize,
+    /// libvorbis `vorbis_info` bitrate fields from the first link's id
+    /// header (signed, packet order upper/nominal/lower; 0 = unset).
+    pub bitrate_upper: i32,
+    pub bitrate_nominal: i32,
+    pub bitrate_lower: i32,
     pub data: Vec<Vec<f32>>,
+    /// First link's comment header (libvorbis `vorbis_comment`); empty when
+    /// the stream carried none. Chained links keep the first link's, like
+    /// `sample_rate`/`channels`.
+    pub comment: VorbisComment,
 }
 
 /// A place to start decoding for a seek: the byte offset of an Ogg page that
@@ -62,6 +80,58 @@ pub fn is_ogg_stream(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && &bytes[0..4] == b"OggS"
 }
 
+/// The first link's comment header (vendor + tags), without decoding audio —
+/// stb_vorbis' `stb_vorbis_get_comment` / the wrapper's `vorbis_comment`.
+/// Scans the whole input for the first valid Vorbis link, like [`decode`].
+/// `None` when no page with valid id+comment headers is found.
+pub fn comment(bytes: &[u8]) -> Option<VorbisComment> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut reader = PageReader::new(bytes);
+    while let Some(page) = reader.next_page() {
+        let mut stream = StreamState::new(page.serial);
+        stream.pagein(&page);
+        let mut dec = Vorbis::new();
+        let mut headers = 0;
+        let mut failed = false;
+        while headers < 2 {
+            match stream.packetout() {
+                Some(Packet::Data(pkt, _)) => {
+                    let r = if headers == 0 {
+                        dec.read_id_header(&pkt)
+                    } else {
+                        dec.read_comment_header(&pkt)
+                    };
+                    if r.is_err() {
+                        failed = true;
+                        break;
+                    }
+                    headers += 1;
+                }
+                Some(Packet::Hole) => {
+                    failed = true;
+                    break;
+                }
+                None => {
+                    if headers == 0 {
+                        failed = true;
+                        break;
+                    }
+                    match reader.next_page() {
+                        Some(p) => stream.pagein(&p),
+                        None => return None,
+                    }
+                }
+            }
+        }
+        if !failed && headers == 2 {
+            return Some(dec.comment);
+        }
+    }
+    None
+}
+
 /// Reads the three Vorbis header packets from `stream`, fetching pages from
 /// `reader` as needed. Returns false when the link has no valid headers.
 fn read_headers(reader: &mut PageReader<'_>, stream: &mut StreamState, dec: &mut Vorbis) -> bool {
@@ -79,7 +149,9 @@ fn read_headers(reader: &mut PageReader<'_>, stream: &mut StreamState, dec: &mut
                 }
                 headers += 1;
             }
-            Some(Packet::Hole) => {}
+            // A hole in the header packets means a page was lost: the
+            // wrapper gives up on the link (`r < 0` fails its header loop).
+            Some(Packet::Hole) => return false,
             None => {
                 if headers == 0 {
                     return false;
@@ -141,6 +213,10 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         if first {
             out.channels = channels;
             out.sample_rate = dec.sample_rate();
+            out.bitrate_upper = dec.bitrate_upper;
+            out.bitrate_nominal = dec.bitrate_nominal;
+            out.bitrate_lower = dec.bitrate_lower;
+            out.comment = dec.comment.clone();
             out.data = vec![Vec::new(); channels];
             let hint = length_hint(bytes);
             if hint > 0 {
@@ -151,23 +227,24 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
             first = false;
         }
 
-        let start: Vec<usize> = out.data.iter().map(|d| d.len()).collect();
-
         // Audio packets; the stream ends at the first end-of-stream page of
         // any serial (matches libvorbis' page-eos check in the C++ wrapper).
+        // The decoder keeps libvorbis' raw output: it trims the first and
+        // last packets itself from the granule positions, and nothing else.
         let mut raw_eos = stream.eos();
         loop {
             loop {
                 match stream.packetout() {
-                    Some(Packet::Data(pkt, _)) => {
+                    Some(Packet::Data(pkt, granule)) => {
                         if let Some((len, left, right)) = dec.decode_audio_packet(&pkt) {
-                            let produced = dec.finish_frame(len, left, right);
+                            let (left, produced) =
+                                dec.finish_frame(len, left, right, granule, stream.eos());
                             if produced > 0 {
                                 dec.read_samples(left, produced, &mut out.data);
                             }
                         }
                     }
-                    Some(Packet::Hole) => {}
+                    Some(Packet::Hole) => dec.hole(),
                     None => break,
                 }
             }
@@ -180,18 +257,6 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
                     stream.pagein(&p);
                 }
                 None => break,
-            }
-        }
-
-        // The final granule position is the stream length in samples per
-        // channel; trim the last (possibly short) frame to it.
-        let granule = stream.last_granule();
-        if granule != u64::MAX && granule > 0 {
-            for (c, d) in out.data.iter_mut().enumerate() {
-                let target = start[c].saturating_add(granule as usize);
-                if target < d.len() {
-                    d.truncate(target);
-                }
             }
         }
     }
@@ -369,7 +434,8 @@ fn decode_link_from(
             match stream.packetout() {
                 Some(Packet::Data(pkt, granule)) => {
                     if let Some((len, left, right)) = dec.decode_audio_packet(&pkt) {
-                        let produced = dec.finish_frame(len, left, right);
+                        let (left, produced) =
+                            dec.finish_frame(len, left, right, granule, stream.eos());
                         if produced == 0 {
                             continue;
                         }
@@ -401,7 +467,7 @@ fn decode_link_from(
                         }
                     }
                 }
-                Some(Packet::Hole) => {}
+                Some(Packet::Hole) => dec.hole(),
                 None => break,
             }
         }
@@ -453,20 +519,20 @@ fn decode_link_full(out: &mut Decoded, bytes: &[u8], link: &LinkSpan) -> Option<
         return None;
     }
 
-    let start: Vec<usize> = out.data.iter().map(|d| d.len()).collect();
     let mut raw_eos = stream.eos();
     loop {
         loop {
             match stream.packetout() {
-                Some(Packet::Data(pkt, _)) => {
+                Some(Packet::Data(pkt, granule)) => {
                     if let Some((len, left, right)) = dec.decode_audio_packet(&pkt) {
-                        let produced = dec.finish_frame(len, left, right);
+                        let (left, produced) =
+                            dec.finish_frame(len, left, right, granule, stream.eos());
                         if produced > 0 {
                             dec.read_samples(left, produced, &mut out.data);
                         }
                     }
                 }
-                Some(Packet::Hole) => {}
+                Some(Packet::Hole) => dec.hole(),
                 None => break,
             }
         }
@@ -479,15 +545,6 @@ fn decode_link_full(out: &mut Decoded, bytes: &[u8], link: &LinkSpan) -> Option<
                 stream.pagein(&p);
             }
             None => break,
-        }
-    }
-    let granule = stream.last_granule();
-    if granule != u64::MAX && granule > 0 {
-        for (c, d) in out.data.iter_mut().enumerate() {
-            let target = start[c].saturating_add(granule as usize);
-            if target < d.len() {
-                d.truncate(target);
-            }
         }
     }
     Some(())
@@ -524,7 +581,11 @@ pub fn decode_from(bytes: &[u8], target: u64) -> Option<Decoded> {
     let mut out = Decoded {
         sample_rate: dec.sample_rate(),
         channels,
+        bitrate_upper: dec.bitrate_upper,
+        bitrate_nominal: dec.bitrate_nominal,
+        bitrate_lower: dec.bitrate_lower,
         data: vec![Vec::new(); channels],
+        comment: dec.comment.clone(),
     };
     decode_link_from(&mut out, &mut dec, bytes, link, &local_point, local_target)?;
     for next_link in &links[link_idx + 1..] {

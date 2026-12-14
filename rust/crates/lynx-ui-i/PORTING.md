@@ -5,7 +5,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 `src/ui/PlaylistPoints190lw.inc`, `src/ui/PlaylistRange190pa.inc` and
 `src/ui/PlaylistStretch190st.inc`. The JUCE component and the final `juce::Graphics` calls stay with the host.
 
-`cargo test -p lynx-ui-i` is green (46 tests).
+`cargo test -p lynx-ui-i` is green (108 tests).
 
 ## Checked first, not duplicated
 
@@ -88,6 +88,50 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 - The mouse trail (loop closing, pauses, capture, the 250-point tail), the polygon tests, the clip's inset test
   rectangle and what a closed loop does (select or zoom to the selection). Tests from
   `tests/Playlist189gTests.inc`.
+
+### Linked track header layout (`src/core/TrackHeaderLayout.h`) - `src/track_header_layout.rs`
+- `Element` (Mute, Solo, record arm / input, Volume, Pan, I/O), its id and name, `Layout` (shown flags, the volume
+  knob, the default, "hide=…;volume=knob" text and its parser, the current setting), `Body` / `body` (the fader, capped
+  at 150 px, the pan knob 6 px after it, the I/O column 10 px after that when at least 96 px fit) and `io_rows` (input,
+  output, sends and the "+N more" row). Test from `tests/Custom190ssTests.inc`.
+
+### Playlist component decisions (`src/ui/PlaylistComponent.cpp`) - `src/playlist_component.rs`
+- `menu_tracks`: the track menu's track and the other selected tracks when it is one of them.
+- `ClipKey`, `clip_key`, `clip_keys_in_order`, `clip_keys`: the selection's content keys for `selkeep::remap`.
+- `CacheView`, `cache_view`, `CacheShift`, `CacheGeometry`, `cache_shift`: the cached picture's key (the pinned band's
+  scroll and rows folded into y) and when it can be shifted (same zoom, track heights, track count, overlays and size;
+  whole physical pixels; one direction; no pinned band with a vertical scroll), with the moving area and the pattern
+  blocks under it. The sticky titles and held bands stay host drawing (they need the clip's title font and its paint).
+- `ScrollLimits`, `scroll_limits`: the horizontal range (song length plus 16 bars, at least the view), the vertical
+  content (tracks minus the pinned band plus the scrolled mixer rows), the clamped scroll, the overview's minimum
+  length and the view heights. `glide_target_x` / `glide_target_y`: the glide's clamped, whole-pixel target.
+- FL vertical zoom levels (round 190td) and Shift+5 track fitting (round 190tc): `fl_zoom_levels` (Pattern look
+  only), `fl_zoom_level` (round((row-16)/2) clamped 0..132; 26 px = 5, 48 px = 16), `stepped_fl_zoom_level`,
+  `track_zoom_for_fl_level`, `max_track_zoom` (4x or the 280 px top row over the base), `clamp_track_zoom`,
+  `zoom_recent` (400 ms), `track_wheel_zoom` (Alt+wheel steps 3 levels a notch in the Pattern look, else
+  `gesture::wheel_zoom_factor`), `track_zoom_hint` ("Zoom level N" / "Track height (vertical zoom)"),
+  `tracks_of_selected_clips`, `fit_fl_zoom_level` / `fit_zoom_level_to_span` (the 4-try fit loop, level 132 for one
+  clip) and `centered_span_scroll`. The row<->level law itself stays in `lynx-platform::playlist_view`. Tests from
+  `tests/Pat6_190ooTests.inc`, `src/Details190tdCheck.inc` item 74 and `src/FlParity190tcCheck.inc` item 3.
+- `setTrackZoom` anchoring and the zoom settle (rounds 174f / 190td): `track_zoom_change` (clamped zoom, `None`
+  within 1e-4 of the current), `clamped_anchor_y`, `anchor_within`, `anchored_scroll_y` and the two-phase
+  `begin_track_zoom` / `TrackZoomAnchor::scroll_y_after` (the track under the mouse stays put across the layout
+  refresh), plus `ZoomSettle` (120 ms stillness, the 400 ms recency stamp). The host applies the zoom, refreshes
+  its layout and asks for the scroll; painting stays host.
+
+
+### Simple automation rows and the region loop (`PlaylistComponent.cpp`, rounds 190jr / 190cg) - `src/simple_auto.rs`
+- `lane_shown` / `lane_value_of`: a tempo lane with a view range shows that range, every other lane (and a tempo
+  lane without one) shows 0..1.
+- `simple_auto_target` (the remembered header target while its insert / effect slot still exists, else the insert's
+  volume), `simple_auto_lane`, `simple_auto_current` (volume / pan / effect parameter, 0.5 otherwise),
+  `simple_auto_on` (the automation view, a Simple header, a real track with an insert, not folded away).
+- `region_loop_continues`: the next clip on the track starts at this one's end and plays the same thing.
+
+### Stretch grip (`PlaylistStretch190st.inc`, #291) - `src/warp_markers.rs`
+- `grip_active` (the STRETCH switch and layout, a forward audio clip of a real channel), `grip_band` (under the title),
+  `grip_press` (inside the band, not on a flag, grab >= 1 tick), `grip_drag_length` (the drag target, the grid snap
+  unless Shift / Alt, the stretch law), `grip_text_values` and `grip_wheel` (Ctrl / Shift are the host's, Alt is fine).
 
 ### Gestures (`src/core/EditorGestures.h`) - `src/gesture.rs`
 - `zone_at` (edge hit testing with `EdgeRules`), `Target` / `target_for`, the left-press `Action` with

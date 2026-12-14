@@ -186,6 +186,39 @@ mod tests {
         assert_eq!(s.start, units(1.0));
     }
 
+    // VideoPlayerView.cpp: setRange (isStart, t).
+    #[test]
+    fn setting_the_range() {
+        let mut s = Settings::default();
+        // start typed with no end: the end stays 0 ("the video's end")
+        set_range(&mut s, true, 2.0, 10.0);
+        assert_eq!((s.start, s.end), (units(2.0), 0));
+        // start past a set end pulls the end up to it
+        s.end = units(5.0);
+        set_range(&mut s, true, 7.0, 10.0);
+        assert_eq!((s.start, s.end), (units(7.0), units(7.0)));
+        // start before the end leaves the end alone
+        set_range(&mut s, true, 3.0, 10.0);
+        assert_eq!((s.start, s.end), (units(3.0), units(7.0)));
+        // a negative start clamps to 0
+        set_range(&mut s, true, -1.0, 10.0);
+        assert_eq!((s.start, s.end), (0, units(7.0)));
+        // the end is limited by the video's length; the start is already 0 so it stays
+        set_range(&mut s, false, 20.0, 10.0);
+        assert_eq!((s.start, s.end), (0, units(10.0)));
+        // an end before the start pulls the start down with it
+        s.start = units(6.0);
+        set_range(&mut s, false, 3.0, 10.0);
+        assert_eq!((s.start, s.end), (units(3.0), units(3.0)));
+        // an end after the start leaves the start alone
+        s.start = units(1.0);
+        set_range(&mut s, false, 4.0, 10.0);
+        assert_eq!((s.start, s.end), (units(1.0), units(4.0)));
+        // equal times: neither moves (the comparisons are strict)
+        set_range(&mut s, true, 4.0, 10.0);
+        assert_eq!((s.start, s.end), (units(4.0), units(4.0)));
+    }
+
     // tests/Video174dTests.inc: video174d_player_clock_follows_the_tempo (the instrument is
     // lynx-core-j's, the song and its tempo map the fake host's).
     #[test]

@@ -129,6 +129,12 @@ impl<T: Clone> CowVector<T> {
     pub fn size(&self) -> usize {
         self.p.as_ref().map(|p| p.len()).unwrap_or(0)
     }
+    pub fn len(&self) -> usize {
+        self.size()
+    }
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.edit().iter_mut()
+    }
     pub fn is_empty(&self) -> bool {
         self.p.as_ref().map(|p| p.is_empty()).unwrap_or(true)
     }

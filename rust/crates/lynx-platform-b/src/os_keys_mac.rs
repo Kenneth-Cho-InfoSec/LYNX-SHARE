@@ -134,12 +134,25 @@ mod mac {
     use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    extern "C" {
+    /// An Objective-C global with a raw-pointer value: `Sync` because the runtime owns it and it is only read.
+    #[repr(transparent)]
+    struct SyncPtr(*mut c_void);
+    // SAFETY: the class object is immutable for the process' life.
+    unsafe impl Sync for SyncPtr {}
+
+    unsafe extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
         /// The class of a global (capture-free) Objective-C block.
-        static _NSConcreteGlobalBlock: *mut c_void;
+        static _NSConcreteGlobalBlock: SyncPtr;
+    }
+
+    /// `objc_msgSend` as the signature of the selector being sent (a function item is zero-sized, its address is not).
+    macro_rules! send {
+        ($signature:ty) => {
+            std::mem::transmute::<*const (), $signature>(objc_msgSend as *const ())
+        };
     }
 
     type Ptr = *mut c_void;
@@ -157,32 +170,32 @@ mod mac {
     }
 
     unsafe fn msg0(obj: Ptr, name: &str) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = send!(_);
         f(obj, sel(name))
     }
 
     unsafe fn msg_ptr(obj: Ptr, name: &str, arg: Ptr) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = send!(_);
         f(obj, sel(name), arg)
     }
 
     unsafe fn msg_bool(obj: Ptr, name: &str) -> bool {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> i8 = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> i8 = send!(_);
         f(obj, sel(name)) != 0
     }
 
     unsafe fn msg_usize(obj: Ptr, name: &str) -> usize {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = send!(_);
         f(obj, sel(name))
     }
 
     unsafe fn msg_u16(obj: Ptr, name: &str) -> u16 {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> u16 = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> u16 = send!(_);
         f(obj, sel(name))
     }
 
     unsafe fn ns_array_object(array: Ptr, index: usize) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr = send!(_);
         f(array, sel("objectAtIndex:"), index)
     }
 
@@ -238,10 +251,10 @@ mod mac {
                 if !key.is_null() {
                     const FULL_SCREEN_PRIMARY: usize = 1 << 7;
                     const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
-                    let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = std::mem::transmute(objc_msgSend);
+                    let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = send!(_);
                     let behavior = f(key, sel("collectionBehavior"));
                     let wanted = (behavior | FULL_SCREEN_PRIMARY) & !FULL_SCREEN_AUXILIARY;
-                    let set: unsafe extern "C" fn(Ptr, Ptr, usize) = std::mem::transmute(objc_msgSend);
+                    let set: unsafe extern "C" fn(Ptr, Ptr, usize) = send!(_);
                     set(key, sel("setCollectionBehavior:"), wanted);
                     msg_ptr(key, "toggleFullScreen:", std::ptr::null_mut());
                 }
@@ -281,6 +294,8 @@ mod mac {
     struct GlobalBlock(Block);
     // SAFETY: the block is immutable after OnceLock builds it and only holds code / static pointers.
     unsafe impl Sync for GlobalBlock {}
+    // SAFETY: the same static pointers may be read from any thread, as above.
+    unsafe impl Send for GlobalBlock {}
 
     const BLOCK_IS_GLOBAL: i32 = 1 << 28;
 
@@ -313,7 +328,7 @@ mod mac {
         static BLOCK: OnceLock<GlobalBlock> = OnceLock::new();
         let block = BLOCK.get_or_init(|| {
             // SAFETY: the runtime symbol is the global-block class; reading it once is enough.
-            let isa = unsafe { _NSConcreteGlobalBlock };
+            let isa = unsafe { _NSConcreteGlobalBlock.0 };
             GlobalBlock(Block {
                 isa,
                 flags: BLOCK_IS_GLOBAL,
@@ -336,7 +351,7 @@ mod mac {
         // with the documented NSEvent* (^)(NSEvent*) ABI.
         unsafe {
             const NSEVENT_MASK_KEY_DOWN: usize = 1 << 10;
-            let f: unsafe extern "C" fn(Ptr, Ptr, usize, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
+            let f: unsafe extern "C" fn(Ptr, Ptr, usize, Ptr) -> Ptr = send!(_);
             let monitor = f(class("NSEvent"), sel("addLocalMonitorForEventsMatchingMask:handler:"), NSEVENT_MASK_KEY_DOWN, global_block());
             if monitor.is_null() {
                 return false;

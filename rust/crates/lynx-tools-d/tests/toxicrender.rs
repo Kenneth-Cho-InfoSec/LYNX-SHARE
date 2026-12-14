@@ -86,3 +86,38 @@ fn matches_the_cpp_toxicrender() {
     let _ = std::fs::remove_file(b);
     let _ = std::fs::remove_file(state);
 }
+
+#[test]
+fn malformed_notes_and_bad_paths_match_the_cpp_tool() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_toxicrender"));
+    let state = state_file();
+    let run = |tag: &str, note: &str| {
+        let out = tmp(&format!("{tag}.f32"));
+        let st = Command::new(bin)
+            .args([state.to_str().unwrap(), out.to_str().unwrap(), "4096", "44100", "", note])
+            .status()
+            .unwrap()
+            .code();
+        assert_eq!(st, Some(0), "{tag}");
+        let bytes = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(out);
+        bytes
+    };
+    let silent = run("none", "note=0,60,0.8");
+    assert_eq!(run("junk", "note=0,60junk,0.8,1.0,0.0,0.0"), silent, "sscanf stops at junk: note dropped");
+    let spaced = run("spaced", "note=0, 60, 0.8, 1.0, 0.0, 0.0");
+    assert_eq!(spaced, run("plain", "note=0,60,0.8,1.0,0.0,0.0"));
+
+    // missing state file -> empty state -> not usable
+    let out = Command::new(bin).args(["/nonexistent-dir-lynx/nope.bin", "/tmp/x.f32", "16", "44100", ""]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "state not usable (or its waves need the DLL)\n");
+
+    // unwritable output -> exit 1
+    let out = Command::new(bin)
+        .args([state.to_str().unwrap(), "/nonexistent-dir-lynx/x.f32", "16", "44100", ""])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let _ = std::fs::remove_file(state);
+}

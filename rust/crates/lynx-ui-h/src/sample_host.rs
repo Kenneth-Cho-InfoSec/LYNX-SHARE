@@ -146,6 +146,26 @@ pub fn file_name(path: &str) -> &str {
     }
 }
 
+/// What a press on the File row's buttons does (C++ `pressFileRow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRowAction {
+    /// Load: step the sample history back (−1) or forward (1).
+    StepHistory(i32),
+    Locate,
+    Remove,
+}
+
+/// The File row's button 0…3 (Load back, Load forward, Locate, Remove); None past them.
+pub fn file_row_action(button: i32) -> Option<FileRowAction> {
+    match button {
+        0 => Some(FileRowAction::StepHistory(-1)),
+        1 => Some(FileRowAction::StepHistory(1)),
+        2 => Some(FileRowAction::Locate),
+        3 => Some(FileRowAction::Remove),
+        _ => None,
+    }
+}
+
 /// The File row of a channel: its sample, or its first zone's.
 pub fn file_row(def: &ChannelDef) -> FileRow {
     let path = if def.sample_path.is_empty() && !def.zones.is_empty() { def.zones[0].path.clone() } else { def.sample_path.clone() };
@@ -225,6 +245,16 @@ mod tests {
         assert_eq!(file_name(""), "");
         assert_eq!(extension_of("/a/b/kick.WAV"), "WAV");
         assert_eq!(extension_of("noext"), "");
+    }
+
+    #[test]
+    fn the_file_row_buttons_map_to_their_actions() {
+        assert_eq!(file_row_action(0), Some(FileRowAction::StepHistory(-1))); // wheel up
+        assert_eq!(file_row_action(1), Some(FileRowAction::StepHistory(1))); // wheel down
+        assert_eq!(file_row_action(2), Some(FileRowAction::Locate));
+        assert_eq!(file_row_action(3), Some(FileRowAction::Remove));
+        assert_eq!(file_row_action(4), None);
+        assert_eq!(file_row_action(-1), None);
     }
 
     #[test]
@@ -347,6 +377,12 @@ mod tests {
         assert!((s.seconds() - 1.0).abs() < 1e-9);
         assert!(s.has_loop());
         assert_eq!(SampleInfo { loop_start: -1, loop_end: -1, ..s.clone() }.has_loop(), false);
+        assert_eq!(SampleInfo { loop_start: 10, loop_end: 10, ..s.clone() }.has_loop(), false);
+        assert_eq!(SampleInfo { loop_start: -1, loop_end: 10, ..s.clone() }.has_loop(), false);
         assert_eq!(SampleInfo { sample_rate: 0.0, frames: 10, ..Default::default() }.seconds(), 10.0);
+        // one channel is mono, and the mapped flag passes through
+        assert!(!SampleInfo { channels: 1, ..s.clone() }.is_stereo());
+        assert!(!SampleInfo { mapped: false, ..s.clone() }.is_mapped());
+        assert!(SampleInfo { mapped: true, ..s.clone() }.is_mapped());
     }
 }

@@ -17,5 +17,6 @@ pub mod menus;
 pub mod modulation;
 pub mod notifications;
 pub mod plugin_params;
+pub mod point_edit;
 pub mod target_links;
 pub mod widgets;

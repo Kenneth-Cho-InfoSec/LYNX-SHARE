@@ -8,6 +8,8 @@ use lynx_core::song::clip::Clip;
 use lynx_core::song::meter::PPQ;
 use lynx_core::song::noteedit;
 use lynx_core::song::WarpPoint;
+use lynx_platform::ruler_gestures::{self as ruler, Range};
+use crate::gesture::MuteSweep;
 use crate::warp_markers::{clip_tick_of_beat, seconds_at, MIN_BEAT_GAP, MIN_SECOND_GAP};
 
 /// The Playlist's drag kinds (PlaylistComponent.h).
@@ -150,6 +152,15 @@ pub fn snap_tick(tick: f64, grid: i64, on: bool) -> i64 {
     }
 }
 
+/// A tick snapped down to the grid line (FL's plain `snap`; the drags that want the nearest add a half step first).
+pub fn snap_down(tick: f64, grid: i64, on: bool) -> i64 {
+    if on && grid > 0 {
+        (tick / grid as f64).floor() as i64 * grid
+    } else {
+        tick.floor() as i64
+    }
+}
+
 fn minimum_length(grid: i64, snap_on: bool) -> i64 {
     if snap_on { grid.max(10) } else { 10 }
 }
@@ -271,6 +282,311 @@ pub fn apply_knife(song: &mut lynx_core::song::Song, cuts: &[(usize, i64)]) -> u
     split
 }
 
+// ---- the clip paint (Pencil / Brush) ----
+
+/// The paint loop's guard: one update places at most this many copies (FL's own loop bound).
+pub const PAINT_GUARD: usize = 64;
+
+/// A paint drag: the template and the tick of the next copy. The copies placed are the component's to append.
+#[derive(Clone, Debug)]
+pub struct PaintDrag {
+    pub template: Clip,
+    pub next_tick: i64,
+}
+
+impl PaintDrag {
+    /// The press places the first clip; the next copy starts one stride after it.
+    pub fn start(template: Clip, snap_on: bool, grid: i64) -> Self {
+        let stride = noteedit::paint_stride(template.length, if snap_on { grid } else { 1 });
+        Self { next_tick: template.start + stride, template }
+    }
+
+    /// One mouse move: while the snapped pointer has passed the next copy's tick, place it on `track`.
+    /// A copy on a child (automation-clip lane) row, or one that would stack on its source, is skipped but
+    /// still advances. Returns the copies to append, in order.
+    pub fn update(
+        &mut self,
+        pointer_tick: f64,
+        track: i32,
+        snap_on: bool,
+        grid: i64,
+        is_child: impl Fn(i32) -> bool,
+        playlist: &[Clip],
+    ) -> Vec<Clip> {
+        let tick = snap_down(pointer_tick, grid, snap_on);
+        let stride = noteedit::paint_stride(self.template.length, if snap_on { grid } else { 1 });
+        let mut placed: Vec<Clip> = Vec::new();
+        for _ in 0..PAINT_GUARD {
+            if tick < self.next_tick {
+                break;
+            }
+            let mut c = self.template.clone();
+            c.start = self.next_tick;
+            c.track = track;
+            self.next_tick += stride;
+            if is_child(track) {
+                continue;
+            }
+            if noteedit::paint_would_stack(playlist, &c) || noteedit::paint_would_stack(&placed, &c) {
+                continue; // (FL: no copy over a clip of the same source)
+            }
+            placed.push(c);
+        }
+        placed
+    }
+}
+
+// ---- the erase drag ----
+
+/// How long a right press on empty space is held before it turns into the temporary knife, and how far it
+/// may move before the hold stops counting.
+pub const ERASE_HOLD_MS: i64 = 350;
+pub const ERASE_HOLD_SLOP: i32 = 3;
+
+/// What one erase-drag update decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EraseUpdate {
+    /// The clip under the pointer to delete, if any.
+    pub erase: Option<usize>,
+    /// The held right press became the temporary knife.
+    pub knife: bool,
+}
+
+/// The right-press-and-hold erase: on empty space it becomes the knife when held still; the sweep deletes
+/// every clip it crosses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EraseDrag {
+    pub started_on_empty: bool,
+    pub erased_something: bool,
+    pub hold_expired: bool,
+}
+
+impl EraseDrag {
+    /// A press: the clip under it goes at once (the component fades it out), on empty space nothing does.
+    pub fn start(hit: Option<usize>, started_on_empty: bool) -> (Self, Option<usize>) {
+        let mut d = Self { started_on_empty, ..Self::default() };
+        if hit.is_some() {
+            d.erased_something = true;
+        }
+        (d, hit)
+    }
+
+    /// A move: the held press may turn into the knife; otherwise the clip crossed is erased.
+    pub fn update(&mut self, right_button: bool, press_ms: i64, distance: i32, hit: Option<usize>) -> EraseUpdate {
+        if right_button && self.started_on_empty && !self.erased_something && !self.hold_expired {
+            if press_ms >= ERASE_HOLD_MS {
+                return EraseUpdate { erase: None, knife: true };
+            }
+            if distance > ERASE_HOLD_SLOP {
+                self.hold_expired = true;
+            }
+        }
+        if hit.is_some() {
+            self.erased_something = true;
+        }
+        EraseUpdate { erase: hit, knife: false }
+    }
+
+    /// Esc or a song swap under the drag: nothing of the gesture is kept.
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+}
+
+// ---- the Mute sweep ----
+
+/// The Mute drag: the sweep's shared state and the clips already touched (each one once).
+#[derive(Clone, Debug, Default)]
+pub struct MuteDrag {
+    pub sweep: MuteSweep,
+    pub touched: Vec<usize>,
+}
+
+/// What a Mute press or move sets: (clip, new muted state).
+pub type MuteWrite = (usize, bool);
+
+impl MuteDrag {
+    /// A press: on a clip it is toggled and decides the sweep; on empty space the sweep mutes.
+    pub fn start(&mut self, hit: Option<usize>, clip_muted: bool) -> Option<MuteWrite> {
+        self.touched.clear();
+        self.sweep = MuteSweep::default();
+        match hit {
+            Some(i) => {
+                self.touched.push(i);
+                Some((i, self.sweep.touch(clip_muted)))
+            }
+            None => {
+                self.sweep.touch(false);
+                None
+            }
+        }
+    }
+
+    /// A move: a clip not touched yet takes the sweep's state.
+    pub fn update(&mut self, hit: Option<usize>, clip_muted: bool) -> Option<MuteWrite> {
+        let i = hit?;
+        if self.touched.contains(&i) {
+            return None;
+        }
+        self.touched.push(i);
+        Some((i, self.sweep.touch(clip_muted)))
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+}
+
+// ---- the time selection ----
+
+/// The time range a ruler drag draws: [anchor, snapped pointer], both at or after the song's start.
+pub fn loop_drag(anchor: i64, pointer_tick: f64, snap_on: bool, grid: i64) -> (i64, i64) {
+    let round = if snap_on { grid as f64 / 2.0 } else { 0.0 };
+    let here = snap_down(pointer_tick + round, grid, snap_on).max(0);
+    (anchor.min(here), anchor.max(here))
+}
+
+/// Shift+drag on the ruler: the time selection moved, its length kept and nothing before 0.
+pub fn time_shift_drag(from: i64, to: i64, anchor: i64, pointer_tick: f64, snap_on: bool, grid: i64) -> Range {
+    let here = snap_down(pointer_tick, grid, snap_on).max(0);
+    ruler::moved(from, to, here - anchor)
+}
+
+/// Shift+Ctrl+drag on the ruler: how far the selection's clips move (the selection's start is the floor).
+pub fn time_move_delta(from: i64, anchor: i64, pointer_tick: f64, snap_on: bool, grid: i64) -> i64 {
+    let here = snap_down(pointer_tick, grid, snap_on).max(0);
+    (here - anchor).max(-from)
+}
+
+/// What releasing a ruler drag does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RangeRelease {
+    #[default]
+    None,
+    /// A plain click on the song position (the LYNX extra's edge press released in place).
+    Seek,
+    /// A click with no drag clears the time selection (and the clips, unless Shift).
+    Clear { deselect_clips: bool },
+    /// A right click in place opens the ruler menu.
+    Menu,
+    /// A double click in place goes to the loop's start.
+    JumpToLoopStart,
+}
+
+/// The release decision of a `Drag::Loop` / `Drag::TimeShift` gesture.
+pub fn range_release(
+    dragging_time_selection: bool,
+    dragging_selection_move: bool,
+    distance: i32,
+    right: bool,
+    shift: bool,
+    selection_extra_press: bool,
+    menu_on_click: bool,
+    double_drag: bool,
+    has_loop: bool,
+    is_click: bool,
+) -> RangeRelease {
+    if selection_extra_press && (dragging_time_selection || dragging_selection_move) && distance < 3 {
+        return if dragging_selection_move { RangeRelease::Seek } else { RangeRelease::None };
+    }
+    if dragging_time_selection && distance < 3 && !right {
+        return RangeRelease::Clear { deselect_clips: !shift };
+    }
+    if dragging_time_selection && menu_on_click && is_click {
+        return RangeRelease::Menu;
+    }
+    if dragging_time_selection && double_drag && has_loop {
+        return RangeRelease::JumpToLoopStart;
+    }
+    RangeRelease::None
+}
+
+// ---- the clip selection box ----
+
+/// The Select tool's rubber band over the clips: the press's tick and selection, the box's add/remove mode
+/// (the first clip met decides it) and the clips inside.
+#[derive(Clone, Debug, Default)]
+pub struct BoxSelect {
+    pub down_tick: i64,
+    pub down_row: i32,
+    pub selection_before: Vec<usize>,
+    /// 0: not decided yet, 1: add, -1: remove.
+    pub mode: i32,
+}
+
+impl BoxSelect {
+    pub fn start(down_tick: i64, down_row: i32, selection_before: Vec<usize>) -> Self {
+        Self { down_tick, down_row, selection_before, mode: 0 }
+    }
+
+    /// One move: the selection with every clip whose time and row are in the box added (or removed).
+    /// `row_top` / `row_bottom` are the box's drawn rows; `pixels_per_tick` weighs time against rows
+    /// when the first clip decides the mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        pointer_tick: f64,
+        row_top: i32,
+        row_bottom: i32,
+        clips: &[Clip],
+        row_of: impl Fn(i32) -> i32,
+        pixels_per_tick: f64,
+        drag_distance: i32,
+        rubber_empty: bool,
+    ) -> Vec<usize> {
+        if drag_distance < 3 && rubber_empty {
+            return self.selection_before.clone();
+        }
+        let t0 = (self.down_tick as f64).min(pointer_tick);
+        let t1 = (self.down_tick as f64).max(pointer_tick);
+        let in_box: Vec<usize> = clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let row = row_of(c.track);
+                (c.end() as f64) > t0 && (c.start as f64) < t1 && row >= row_top && row <= row_bottom
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if self.mode == 0 && !in_box.is_empty() {
+            // the first one met: of those taken in at once, the nearest to the press
+            let mut first = in_box[0];
+            let mut best = f64::MAX;
+            for &i in &in_box {
+                let c = &clips[i];
+                let dt = if self.down_tick < c.start {
+                    (c.start - self.down_tick) as f64
+                } else if self.down_tick > c.end() {
+                    (self.down_tick - c.end()) as f64
+                } else {
+                    0.0
+                };
+                let d = dt * pixels_per_tick + 1000.0 * (row_of(c.track) - self.down_row).abs() as f64;
+                if d < best {
+                    best = d;
+                    first = i;
+                }
+            }
+            self.mode = if self.selection_before.contains(&first) { -1 } else { 1 };
+        }
+
+        let mut s = self.selection_before.clone();
+        for i in in_box {
+            if self.mode < 0 {
+                s.retain(|&x| x != i);
+            } else if !s.contains(&i) {
+                s.push(i);
+            }
+        }
+        s
+    }
+
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,7 +674,7 @@ mod tests {
                 ((y - 40) / 40).clamp(0, 1)
             }
             fn snap(&self, tick: f64, on: bool) -> i64 {
-                if on { ((tick + 48.0) / 96.0).floor() as i64 * 96 } else { tick as i64 }
+                if on { (tick / 96.0).floor() as i64 * 96 } else { tick as i64 }
             }
             fn grid_ticks(&self) -> i64 {
                 96
@@ -375,7 +691,7 @@ mod tests {
         assert_eq!(cuts, vec![(0, 96)]);
         // a plain drag cuts every clip on the crossed tracks at the pointer's x
         let cuts = knife_cuts(&playlist(), &Fake, (110, 50), (150, 90), true, false);
-        assert_eq!(cuts.len(), 2);
+        assert_eq!(cuts.len(), 1); // only the clip under the cut tick
         assert!(cuts.iter().all(|&(_, tick)| tick == 480));
         // a slanted line cuts where it crosses each row's middle
         let cuts = knife_cuts(&playlist(), &Fake, (110, 50), (210, 90), false, true);
@@ -392,6 +708,171 @@ mod tests {
         assert_eq!(clip_gain(0.0, 100, 100), clipops::clip_gain_from_db(0.0));
         assert!(clip_gain(0.0, 100, 50) > clip_gain(0.0, 100, 100));
         assert_eq!(clip_gain(30.0, 0, 1000), clipops::clip_gain_from_db(-20.0));
+    }
+
+    #[test]
+    fn paint_places_copies_on_the_grid() {
+        let template = Clip { start: 0, length: 100, ..Default::default() };
+        let mut d = PaintDrag::start(template.clone(), true, 100);
+        assert_eq!(d.next_tick, 100); // one stride after the pressed clip
+        let placed = d.update(350.0, 2, true, 100, |_| false, &[]);
+        assert_eq!(placed.iter().map(|c| c.start).collect::<Vec<_>>(), vec![100, 200, 300]);
+        assert!(placed.iter().all(|c| c.track == 2 && c.length == 100));
+        assert_eq!(d.next_tick, 400); // the pointer has not passed the next one
+
+        // no snap: end to end
+        let mut d = PaintDrag::start(Clip { start: 0, length: 100, ..Default::default() }, false, 100);
+        assert_eq!(d.update(250.0, 0, false, 100, |_| false, &[]).len(), 2);
+    }
+
+    #[test]
+    fn paint_skips_child_lanes_and_stacking() {
+        let template = Clip { start: 0, length: 100, pattern: 7, ..Default::default() };
+        // a child row takes no copy, but the next tick still advances
+        let mut d = PaintDrag::start(template.clone(), true, 100);
+        assert!(d.update(150.0, 3, true, 100, |t| t == 3, &[]).is_empty());
+        assert_eq!(d.next_tick, 200);
+
+        // the same source under it: no copy
+        let under = vec![Clip { track: 0, start: 100, length: 100, pattern: 7, ..Default::default() }];
+        let mut d = PaintDrag::start(template.clone(), true, 100);
+        assert!(d.update(150.0, 0, true, 100, |_| false, &under).is_empty());
+        // another pattern there: the copy goes
+        let other = vec![Clip { track: 0, start: 100, length: 100, pattern: 8, ..Default::default() }];
+        let mut d = PaintDrag::start(template, true, 100);
+        assert_eq!(d.update(150.0, 0, true, 100, |_| false, &other).len(), 1);
+    }
+
+    #[test]
+    fn paint_stops_at_the_guard() {
+        let mut d = PaintDrag::start(Clip { start: 0, length: 10, ..Default::default() }, true, 10);
+        let placed = d.update(1.0e9, 0, true, 10, |_| false, &[]);
+        assert_eq!(placed.len(), PAINT_GUARD);
+        assert_eq!(d.next_tick, 10 + PAINT_GUARD as i64 * 10);
+    }
+
+    #[test]
+    fn erase_becomes_the_knife_only_when_held_still() {
+        // a press on a clip erases it and never turns the sweep into the knife
+        let (mut d, first) = EraseDrag::start(Some(3), false);
+        assert_eq!(first, Some(3));
+        assert!(d.erased_something);
+        assert_eq!(d.update(true, 400, 10, Some(4)), EraseUpdate { erase: Some(4), knife: false });
+
+        // an empty press held 350 ms with the mouse still: the knife
+        let (mut d, first) = EraseDrag::start(None, true);
+        assert_eq!(first, None);
+        assert!(!d.erased_something);
+        assert_eq!(d.update(true, ERASE_HOLD_MS, 1, None), EraseUpdate { erase: None, knife: true });
+
+        // moved more than the slop first: the hold expires, the clip crossed is still erased
+        let (mut d, _) = EraseDrag::start(None, true);
+        assert_eq!(d.update(true, 100, ERASE_HOLD_SLOP + 1, Some(2)), EraseUpdate { erase: Some(2), knife: false });
+        assert!(d.hold_expired);
+        assert!(!d.update(true, 400, 1, None).knife); // too late
+
+        // not the right button: no knife
+        let (mut d, _) = EraseDrag::start(None, true);
+        assert!(!d.update(false, 400, 0, None).knife);
+
+        d.cancel();
+        assert_eq!(d, EraseDrag::default());
+    }
+
+    #[test]
+    fn the_mute_sweep_touches_each_clip_once() {
+        let mut d = MuteDrag::default();
+        assert_eq!(d.start(Some(0), false), Some((0, true))); // unmuted first: mute the sweep
+        assert_eq!(d.update(Some(1), true), Some((1, true)));
+        assert_eq!(d.update(Some(1), true), None); // already touched
+        assert_eq!(d.update(Some(2), false), Some((2, true)));
+        assert_eq!(d.touched, vec![0, 1, 2]);
+
+        // started on empty space: the sweep mutes, the first clip crossed keeps that
+        let mut e = MuteDrag::default();
+        assert_eq!(e.start(None, false), None);
+        assert_eq!(e.update(Some(0), false), Some((0, true)));
+
+        // first clip muted: the sweep unmutes
+        let mut u = MuteDrag::default();
+        assert_eq!(u.start(Some(0), true), Some((0, false)));
+        assert_eq!(u.update(Some(1), false), Some((1, false)));
+
+        u.cancel();
+        assert!(u.touched.is_empty() && !u.sweep.decided);
+    }
+
+    fn box_clips() -> Vec<Clip> {
+        vec![
+            Clip { track: 0, start: 0, length: 200, ..Default::default() },
+            Clip { track: 0, start: 150, length: 250, ..Default::default() },
+            Clip { track: 1, start: 100, length: 100, ..Default::default() },
+        ]
+    }
+
+    #[test]
+    fn the_selection_box_adds_or_takes_out_by_the_first_clip() {
+        let clips = box_clips();
+        let row = |t: i32| t;
+
+        // nothing selected: the first clip met is added: the box adds every clip in it
+        let mut b = BoxSelect::start(100, 0, vec![]);
+        assert_eq!(b.update(300.0, 0, 0, &clips, row, 1.0, 10, false), vec![0, 1]);
+        assert_eq!(b.mode, 1);
+
+        // the first clip met was selected: the box takes out
+        let mut b = BoxSelect::start(100, 0, vec![0]);
+        assert_eq!(b.update(300.0, 0, 0, &clips, row, 1.0, 10, false), vec![]);
+        assert_eq!(b.mode, -1);
+        // the mode stays for the rest of the drag
+        b.update(300.0, 0, 0, &clips, row, 1.0, 10, false);
+        assert_eq!(b.mode, -1);
+
+        // the rows limit the box
+        let mut b = BoxSelect::start(0, 0, vec![]);
+        assert_eq!(b.update(300.0, 1, 1, &clips, row, 1.0, 10, false), vec![2]);
+
+        // a clip that only touches the box's edge is out (start < t1, end > t0)
+        let mut b = BoxSelect::start(0, 0, vec![]);
+        assert_eq!(b.update(150.0, 0, 0, &clips, row, 1.0, 10, false), vec![0]);
+
+        // under 3 px with no box yet: nothing changes
+        let mut b = BoxSelect::start(100, 0, vec![2]);
+        assert_eq!(b.update(300.0, 0, 0, &clips, row, 1.0, 2, true), vec![2]);
+
+        b.cancel();
+        assert_eq!(b.mode, 0);
+        assert!(b.selection_before.is_empty());
+    }
+
+    #[test]
+    fn time_selection_drags_clamp_at_zero() {
+        assert_eq!(loop_drag(500, 100.0, false, 96), (100, 500));
+        assert_eq!(loop_drag(500, 100.0, true, 96), (96, 500)); // snapped down
+        assert_eq!(loop_drag(500, -100.0, false, 96), (0, 500));
+
+        // Shift+drag moves the selection, length kept
+        assert_eq!(time_shift_drag(100, 300, 200, 500.0, false, 96), Range { from: 400, to: 600 });
+        assert_eq!(time_shift_drag(100, 300, 200, -1000.0, false, 96), Range { from: 0, to: 200 });
+        // Shift+Ctrl+drag moves the clips by the same delta, never before 0
+        assert_eq!(time_move_delta(100, 200, 500.0, false, 96), 300);
+        assert_eq!(time_move_delta(100, 200, 50.0, false, 96), -100);
+        assert_eq!(time_move_delta(0, 200, 50.0, false, 96), 0); // never before the song's start
+    }
+
+    #[test]
+    fn ruler_release_decisions() {
+        // the LYNX extra's edge press, released in place
+        assert_eq!(range_release(false, true, 2, false, false, true, false, false, false, false), RangeRelease::Seek);
+        assert_eq!(range_release(true, false, 2, false, false, true, false, false, false, false), RangeRelease::None);
+        // a plain click clears the time selection and the clips (Shift keeps them)
+        assert_eq!(range_release(true, false, 2, false, false, false, false, false, false, false), RangeRelease::Clear { deselect_clips: true });
+        assert_eq!(range_release(true, false, 2, false, true, false, false, false, false, false), RangeRelease::Clear { deselect_clips: false });
+        // a right click in place opens the menu; a double click goes to the loop start
+        assert_eq!(range_release(true, false, 2, true, false, false, true, false, false, true), RangeRelease::Menu);
+        assert_eq!(range_release(true, false, 2, true, false, false, true, false, false, false), RangeRelease::None);
+        assert_eq!(range_release(true, false, 10, false, false, false, false, true, true, false), RangeRelease::JumpToLoopStart);
+        assert_eq!(range_release(true, false, 10, false, false, false, false, true, false, false), RangeRelease::None);
     }
 
     #[test]

@@ -220,8 +220,9 @@ impl AudioBuffer<'_> {
 
 /// The host's audio reader (`ARA::Host::AudioAccessControllerInterface` reader).
 pub trait AudioReader {
-    /// Reads from `position` frames into the buffers (one per channel); false past the sample or for a buffer type
-    /// the reader was not made for.
+    /// Reads from `position` frames into the buffers (one per channel of the sample); false for a negative
+    /// position or a buffer type the reader was not made for. Frames past the sample read as silence (the C++
+    /// `readAudioSamples`).
     fn read(&mut self, position: i64, buffers: &mut [AudioBuffer<'_>]) -> bool;
 }
 
@@ -293,7 +294,7 @@ pub trait ModelUpdates {
     fn audio_source_analysis_progress(&mut self, source: ObjectId, state: AnalysisProgress);
     fn audio_modification_content_changed(&mut self);
     fn playback_region_content_changed(&mut self);
-    /// How many modification / region changes were reported.
+    /// How many modification changes were reported (the C++ counts only those; a region change is a no-op there).
     fn edits(&self) -> u64;
 }
 
@@ -621,26 +622,27 @@ pub struct MemoryAudioReader {
 
 impl AudioReader for MemoryAudioReader {
     fn read(&mut self, position: i64, buffers: &mut [AudioBuffer<'_>]) -> bool {
+        // `AudioAccess::readAudioSamples`: a negative position fails; frames past the sample read as 0.0, and
+        // only the sample's channels (1 mono, 2 stereo) are written.
         if position < 0 {
             return false;
         }
+        let channels: [&[f32]; 2] = [&self.sample.left, &self.sample.right];
+        let written = if self.sample.is_stereo() { 2 } else { 1 };
+        // The C++ trusts ARA to pass the reader's sample type; checked here before any buffer is touched, so a
+        // mismatch cannot leave a half-written block.
+        if buffers[..written.min(buffers.len())]
+            .iter()
+            .any(|b| matches!(b, AudioBuffer::F64(_)) != self.use_64_bit_samples)
+        {
+            return false;
+        }
         let position = position as usize;
-        for (index, buffer) in buffers.iter_mut().enumerate() {
-            let channel = match index {
-                0 => &self.sample.left,
-                1 if self.sample.is_stereo() => &self.sample.right,
-                _ => return false,
-            };
-            if position > channel.len() {
-                return false;
-            }
-            let wants_64 = matches!(buffer, AudioBuffer::F64(_));
-            if wants_64 != self.use_64_bit_samples {
-                return false;
-            }
-            let count = buffer.len().min(channel.len() - position);
-            for i in 0..count {
-                buffer.write(i, f64::from(channel[position + i]));
+        for (index, buffer) in buffers.iter_mut().take(written).enumerate() {
+            for i in 0..buffer.len() {
+                // a position near i64::MAX is past the sample, not an overflow
+                let v = position.checked_add(i).and_then(|at| channels[index].get(at)).copied().unwrap_or(0.0);
+                buffer.write(i, f64::from(v));
             }
         }
         true
@@ -708,9 +710,8 @@ impl ModelUpdates for MemoryDocument {
         inner.push("modification-changed");
     }
     fn playback_region_content_changed(&mut self) {
-        let mut inner = self.sdk.inner.borrow_mut();
-        inner.edits += 1;
-        inner.push("region-changed");
+        // The C++ body is empty: only a modification change counts as an edit.
+        self.sdk.inner.borrow_mut().push("region-changed");
     }
     fn edits(&self) -> u64 {
         self.sdk.inner.borrow().edits
@@ -929,8 +930,20 @@ impl AraDocument for MemoryDocument {
         inner.push(format!("timeline:{}:{}", tempos.len(), bars.len()));
     }
     fn make_channel(&mut self, def: &ChannelDef, order: i32) -> Option<ChannelObjects> {
+        // `makeChannel`: no sample, or a sample with no frames, is not made
         let sample = self.sdk.inner.borrow().samples.get(&def.sample_path)?.clone();
+        if sample.frames() == 0 {
+            return None;
+        }
         let mut inner = self.sdk.inner.borrow_mut();
+        // a channel made twice replaces its old model objects (the C++ resets the Chan first)
+        if let Some(old) = inner.channels.remove(&def.uid) {
+            inner.sources.remove(&old.source);
+            inner.modifications.remove(&old.modification);
+            inner.sequences.remove(&old.sequence);
+            inner.regions.retain(|_, r| r.channel != def.uid);
+            inner.bindings.remove(&def.uid);
+        }
         let source = inner.id();
         let modification = inner.id();
         let sequence = inner.id();
@@ -962,10 +975,16 @@ impl AraDocument for MemoryDocument {
     }
     fn add_region(&mut self, channel_uid: u64, clip_uid: u64, props: &PlaybackRegionProps) {
         let mut inner = self.sdk.inner.borrow_mut();
-        let id = inner.id();
         let Some(channel) = inner.channels.get(&channel_uid).cloned() else {
             return;
         };
+        // `placeRegions` makes a region object once per clip uid: a second add updates it
+        if let Some(region) = inner.regions.values_mut().find(|r| r.channel == channel_uid && r.clip_uid == clip_uid) {
+            region.props = props.clone();
+            inner.push(format!("add-region:{channel_uid}:{clip_uid}"));
+            return;
+        }
+        let id = inner.id();
         inner.regions.insert(
             id,
             MemoryRegion { id, channel: channel_uid, clip_uid, sequence: channel.sequence, modification: channel.modification, props: props.clone() },
@@ -989,7 +1008,12 @@ impl AraDocument for MemoryDocument {
     }
     fn remove_channel(&mut self, channel_uid: u64) {
         let mut inner = self.sdk.inner.borrow_mut();
-        inner.channels.remove(&channel_uid);
+        // the C++ resets the Chan: its source, modification and sequence go with it
+        if let Some(old) = inner.channels.remove(&channel_uid) {
+            inner.sources.remove(&old.source);
+            inner.modifications.remove(&old.modification);
+            inner.sequences.remove(&old.sequence);
+        }
         inner.regions.retain(|_, r| r.channel != channel_uid);
         inner.bindings.remove(&channel_uid);
         inner.push(format!("remove-channel:{channel_uid}"));
@@ -1131,6 +1155,16 @@ mod tests {
         let sequence = sdk.inner.borrow().sequences.values().next().cloned().unwrap();
         assert_eq!((sequence.id(), sequence.persistent_id(), sequence.order()), (sequence.id, "lynx-seq-7", 3));
         // a channel whose sample is not loaded is not made
+        // a sample with no frames is not made either (`makeChannel` rejects it)
+        sdk.add_sample("empty.wav", SampleData { left: Vec::new(), right: Vec::new(), sample_rate: 4.0 });
+        let mut empty = def.clone();
+        empty.uid = 9;
+        empty.sample_path = "empty.wav".to_owned();
+        assert!(doc.make_channel(&empty, 4).is_none());
+        assert_eq!(sdk.sources(), 1);
+        // making the same channel again replaces its model objects, it does not leak a second set
+        doc.make_channel(&def, 5).unwrap();
+        assert_eq!((sdk.sources(), sdk.modifications(), sdk.sequences()), (1, 1, 1));
         let mut missing = def.clone();
         missing.uid = 8;
         missing.sample_path = "missing.wav".to_owned();
@@ -1146,6 +1180,10 @@ mod tests {
         doc.add_region(7, 1, &props());
         doc.add_region(7, 2, &props());
         assert_eq!(sdk.regions(), 2);
+        // adding the same clip again updates its region, it does not make a second one
+        doc.add_region(7, 1, &PlaybackRegionProps { name: "again".to_owned(), ..props() });
+        assert_eq!(sdk.regions(), 2);
+        assert_eq!(sdk.inner.borrow().regions.values().find(|r| r.clip_uid == 1).unwrap().props.name, "again");
         doc.update_region(7, 1, &PlaybackRegionProps { name: "moved".to_owned(), ..props() });
         assert!(sdk.has("update-region:7:1"));
         assert_eq!(sdk.inner.borrow().regions.values().find(|r| r.clip_uid == 1).unwrap().props.name, "moved");
@@ -1161,12 +1199,16 @@ mod tests {
         doc.remove_region(7, 2);
         binding.remove_from_renderers(2);
         assert_eq!(sdk.renderer_regions(7).0.len(), 2);
+        // removing a region that is not there changes nothing
+        doc.remove_region(7, 99);
+        assert_eq!(sdk.regions(), 2);
         // a refused binding
         sdk.set_bind_ok(false);
         assert!(doc.bind(7, ALL_ROLES).is_none());
-        // removing the channel removes its regions and binding
+        // removing the channel removes its regions, binding and model objects
         doc.remove_channel(7);
         assert_eq!((sdk.regions(), sdk.bindings()), (0, 0));
+        assert_eq!((sdk.sources(), sdk.modifications(), sdk.sequences()), (0, 0, 0));
         assert!(sdk.has("remove-channel:7"));
     }
 
@@ -1183,18 +1225,35 @@ mod tests {
         assert!(reader.read(1, &mut [AudioBuffer::F32(&mut l), AudioBuffer::F32(&mut r)]));
         assert_eq!(l, [0.5, 0.75, 1.0]);
         assert_eq!(r, [-0.5, -0.75, -1.0]);
-        // the reader was made for 32-bit float: a double buffer fails
-        let mut d = [0.0f64; 2];
+        // the reader was made for 32-bit float: a double buffer fails, and nothing is written
+        let mut d = [9.0f64; 2];
         assert!(!reader.read(0, &mut [AudioBuffer::F64(&mut d)]));
-        // past the end and negative positions fail
-        let mut l = [0.0f32; 2];
+        assert_eq!(d, [9.0, 9.0]);
+        // past the end reads silence, overwriting the whole buffer (the C++ `at < frames ? src[at] : 0.0f`)
+        let mut l = [9.0f32; 2];
         assert!(reader.read(3, &mut [AudioBuffer::F32(&mut l)])); // one frame left
-        assert!(!reader.read(5, &mut [AudioBuffer::F32(&mut l)]));
+        assert_eq!(l, [1.0, 0.0]);
+        assert!(reader.read(5, &mut [AudioBuffer::F32(&mut l)]));
+        assert_eq!(l, [0.0, 0.0]);
+        // a negative position fails
         assert!(!reader.read(-1, &mut [AudioBuffer::F32(&mut l)]));
-        // a third channel does not exist
+        // the far end of the position range is past the sample (silence), not an overflow
+        assert!(reader.read(i64::MAX, &mut [AudioBuffer::F32(&mut l)]));
+        assert_eq!(l, [0.0, 0.0]);
+        // zero-length buffers read nothing and succeed
+        let mut empty: [f32; 0] = [];
+        assert!(reader.read(99, &mut [AudioBuffer::F32(&mut empty)]));
+        // a precision mismatch on the second buffer leaves the first untouched
+        let mut first = [7.0f32; 2];
+        let mut second = [0.0f64; 2];
+        assert!(!reader.read(0, &mut [AudioBuffer::F32(&mut first), AudioBuffer::F64(&mut second)]));
+        assert_eq!(first, [7.0, 7.0]);
+        // buffers past the sample's channels are not written (the C++ loops over the sample's channels only)
         let mut r2 = [0.0f32; 2];
-        let mut r3 = [0.0f32; 2];
-        assert!(!reader.read(0, &mut [AudioBuffer::F32(&mut l), AudioBuffer::F32(&mut r2), AudioBuffer::F32(&mut r3)]));
+        let mut r3 = [9.0f32; 2];
+        assert!(reader.read(0, &mut [AudioBuffer::F32(&mut l), AudioBuffer::F32(&mut r2), AudioBuffer::F32(&mut r3)]));
+        assert_eq!(l, [0.25, 0.5]);
+        assert_eq!(r3, [9.0, 9.0]);
         doc.destroy_audio_reader(reader);
 
         // a 64-bit reader writes doubles
@@ -1204,6 +1263,24 @@ mod tests {
         assert_eq!(d, [0.75, 1.0]);
         // no source: no reader
         assert!(doc.create_audio_reader(999, false).is_none());
+    }
+
+    #[test]
+    fn a_mono_reader_writes_only_the_first_buffer() {
+        // `readAudioSamples`: the channel count is 1 for a mono sample, so a second buffer is left alone.
+        let sdk = sdk_with_sample();
+        sdk.add_sample("mono.wav", SampleData { left: vec![0.5, -0.5], right: Vec::new(), sample_rate: 4.0 });
+        let mut doc = sdk.document();
+        let mut mono = channel(9);
+        mono.sample_path = "mono.wav".to_owned();
+        doc.make_channel(&mono, 0).unwrap();
+        let source = sdk.inner.borrow().sources.keys().copied().next().unwrap();
+        let mut reader = doc.create_audio_reader(source, false).unwrap();
+        let mut l = [0.0f32; 2];
+        let mut r = [9.0f32; 2];
+        assert!(reader.read(0, &mut [AudioBuffer::F32(&mut l), AudioBuffer::F32(&mut r)]));
+        assert_eq!(l, [0.5, -0.5]);
+        assert_eq!(r, [9.0, 9.0]);
     }
 
     #[test]
@@ -1219,10 +1296,13 @@ mod tests {
         assert_eq!(reader.content(), ContentType::TempoEntries);
         assert_eq!(reader.event_count(), 2);
         assert_eq!(reader.tempo_at(1), Some(tempos[1]));
+        assert_eq!(reader.tempo_at(2), None); // past the end
+        assert_eq!(reader.tempo_at(-1), None); // negative index
         assert_eq!(reader.bar_at(0), None); // not this reader's content
         let reader = doc.create_musical_context_reader(ContentType::BarSignatures).unwrap();
         assert_eq!(reader.event_count(), 1);
         assert_eq!(reader.bar_at(0), Some(bars[0]));
+        assert_eq!(reader.bar_at(-1), None);
         assert_eq!(reader.tempo_at(0), None);
         assert_eq!(reader.event_count(), 1);
         assert_eq!(ContentType::from_ara(CONTENT_TEMPO_ENTRIES), Some(ContentType::TempoEntries));
@@ -1244,6 +1324,11 @@ mod tests {
         doc.audio_source_analysis_progress(source, AnalysisProgress::Completed);
         assert!(!sdk.inner.borrow().sources[&source].analysing);
         doc.audio_modification_content_changed();
+        doc.playback_region_content_changed();
+        // the C++ counts only the modification change; the region change's body is empty
+        assert_eq!(doc.edits(), 1);
+        doc.audio_modification_content_changed();
+        doc.playback_region_content_changed();
         doc.playback_region_content_changed();
         assert_eq!(doc.edits(), 2);
         doc.notify_model_updates();

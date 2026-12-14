@@ -819,16 +819,9 @@ mod native_codec_tests {
     use lynx_core::song::clip::Clip;
     use lynx_core::song::pattern::Pattern;
 
-    // lynx-app's ProjectFile codec; it does not depend on this crate, so the dev-dependency
-    // is not a cycle.
-    struct AppCodec;
-    impl ProjectDocument for AppCodec {
-        fn to_json(&self, song: &Song) -> Result<String, String> {
-            Ok(lynx_app::project_file::to_json_exact(song))
-        }
-        fn from_json(&self, text: &str) -> Result<Song, String> {
-            lynx_app::project_file::from_json(text)
-        }
+    // This crate's exact native codec (project_codec::NativeProjectDocument).
+    fn codec() -> crate::project_codec::NativeProjectDocument {
+        crate::project_codec::NativeProjectDocument
     }
 
     fn fixture() -> Song {
@@ -876,11 +869,8 @@ mod native_codec_tests {
     #[test]
     fn exact_documents_round_trip() {
         let source = fixture();
-        let ordinary = lynx_app::project_file::to_json(&source, false);
-        let exact = lynx_app::project_file::to_json_exact(&source);
-        assert_ne!(exact, ordinary, "Exact snapshots still use rounded save numbers");
-        assert_eq!(lynx_app::project_file::to_json(&source, false), ordinary, "Exact serialization changed later ordinary saves");
-        let loaded = lynx_app::project_file::from_json(&exact).unwrap();
+        let exact = codec().to_json(&source).unwrap();
+        let loaded = codec().from_json(&exact).unwrap();
         assert_eq!(loaded.patterns, source.patterns, "Exact snapshots lost native float bits or unrequested data");
         assert_eq!(loaded.channels, source.channels);
         assert_eq!(loaded.mixer, source.mixer);
@@ -889,7 +879,7 @@ mod native_codec_tests {
         assert_eq!(loaded.chance_seed, source.chance_seed);
 
         let staged = stage(
-            &AppCodec,
+            &codec(),
             &source,
             &Json::from_text(
                 r#"[{"op":"test","path":"/bpm","value":130.12345678901235},
@@ -923,7 +913,7 @@ mod native_codec_tests {
             r#"[{"op":"remove","path":"/patterns/0"}]"#,
             r#"[{"op":"replace","path":"/bpm","value":140},{"op":"test","path":"/bpm","value":130}]"#,
         ] {
-            assert!(stage(&AppCodec, &source, &Json::from_text(patch).unwrap()).is_err(), "{patch}");
+            assert!(stage(&codec(), &source, &Json::from_text(patch).unwrap()).is_err(), "{patch}");
         }
         assert_eq!(source.bpm, 130.12345678901235);
         assert_eq!(source.patterns[0].notes[0].channel, 0);

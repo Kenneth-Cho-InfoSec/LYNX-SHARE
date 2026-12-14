@@ -7,6 +7,8 @@ pub mod dialogs;
 pub mod double_click;
 pub mod menu;
 pub mod panels;
+pub mod places;
+pub mod send;
 pub mod tags;
 pub mod user_folders;
 pub mod view;

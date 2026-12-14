@@ -14,6 +14,11 @@ document downgrade steps, "Save a copy for an older LYNX").
 - Track-version pre-pass for copies (`playlistTrackVersions`): inactive versions
   are dropped via a local `keep_active_only` on `lynx_core::Song` (mirrors
   `trackversions::keepActiveOnly`) before the step chain runs.
+- Harmor resynthesis probe (`harmor_uses_resynthesis`): current-layout states
+  (version >= 16) are walked in full, and old-layout states (11..15) go
+  through a port of `upgradeOldState` (385 params with the articulator-33
+  smoothing inserted, version-11 smoothing-time conversion, articulator 33's
+  defaults inserted, global block + empty preset text) before the same walk.
 
 ## Notes
 

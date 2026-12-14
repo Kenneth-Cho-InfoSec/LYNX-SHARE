@@ -41,6 +41,9 @@ impl PluginEditor for FakeEditor {
     fn is_visible(&self) -> bool {
         self.visible
     }
+    fn set_transient_for(&mut self, _owner: i64) -> bool {
+        true // this fake's platform owns the window above its owner (as X11 does)
+    }
 }
 
 struct FakeInstance {
@@ -313,6 +316,10 @@ fn the_adapter_opens_captures_and_edits_a_plugin() {
     assert!(adapter.has_editor(&plugin));
     adapter.show_editor(&mut plugin, 77, false, true);
     assert!(plugin.widget.visible);
+    // Windows never owns a window across processes; X11 and macOS do
+    #[cfg(windows)]
+    assert_eq!(plugin.widget.owner, None);
+    #[cfg(not(windows))]
     assert_eq!(plugin.widget.owner, Some(77));
     assert!(!plugin.widget.dpi_aware);
     assert!(plugin.widget.scale_dimensions);

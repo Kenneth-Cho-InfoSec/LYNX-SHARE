@@ -34,15 +34,28 @@ pub fn mac_pasteboard_change_count() -> String {
 mod mac {
     use std::ffi::{c_char, c_void};
 
+    /// An Objective-C global with a raw-pointer value: `Sync` because the runtime owns it and it is only read.
+    #[repr(transparent)]
+    struct SyncPtr(*mut c_void);
+    // SAFETY: the class / key objects are immutable for the process' life.
+    unsafe impl Sync for SyncPtr {}
+
     #[link(name = "AppKit", kind = "framework")]
-    extern "C" {
-        static NSPasteboardURLReadingFileURLsOnlyKey: *mut c_void;
+    unsafe extern "C" {
+        static NSPasteboardURLReadingFileURLsOnlyKey: SyncPtr;
     }
 
-    extern "C" {
+    unsafe extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
+    }
+
+    /// `objc_msgSend` as the signature of the selector being sent (a function item is zero-sized, its address is not).
+    macro_rules! send {
+        ($signature:ty) => {
+            std::mem::transmute::<*const (), $signature>(objc_msgSend as *const ())
+        };
     }
 
     type Ptr = *mut c_void;
@@ -60,27 +73,27 @@ mod mac {
     }
 
     unsafe fn msg0(obj: Ptr, name: &str) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = send!(_);
         f(obj, sel(name))
     }
 
     unsafe fn msg_i64(obj: Ptr, name: &str) -> i64 {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> i64 = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> i64 = send!(_);
         f(obj, sel(name))
     }
 
     unsafe fn msg_usize(obj: Ptr, name: &str) -> usize {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = send!(_);
         f(obj, sel(name))
     }
 
     unsafe fn msg_bool(obj: Ptr, name: &str) -> bool {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> i8 = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr) -> i8 = send!(_);
         f(obj, sel(name)) != 0
     }
 
     unsafe fn ns_array_object(array: Ptr, index: usize) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr = send!(_);
         f(array, sel("objectAtIndex:"), index)
     }
 
@@ -93,7 +106,7 @@ mod mac {
     }
 
     unsafe fn msg_i8_arg(obj: Ptr, name: &str, arg: i8) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, i8) -> Ptr = std::mem::transmute(objc_msgSend);
+        let f: unsafe extern "C" fn(Ptr, Ptr, i8) -> Ptr = send!(_);
         f(obj, sel(name), arg)
     }
 
@@ -102,19 +115,19 @@ mod mac {
         let board = msg0(class("NSPasteboard"), "generalPasteboard");
         // [NSArray arrayWithObject:[NSURL class]]
         let classes = {
-            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
+            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = send!(_);
             f(class("NSArray"), sel("arrayWithObject:"), class("NSURL"))
         };
         // [NSNumber numberWithBool:YES]
         let yes = msg_i8_arg(class("NSNumber"), "numberWithBool:", 1);
         // [NSDictionary dictionaryWithObject:yes forKey:NSPasteboardURLReadingFileURLsOnlyKey]
         let options = {
-            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
-            f(class("NSDictionary"), sel("dictionaryWithObject:forKey:"), yes, NSPasteboardURLReadingFileURLsOnlyKey)
+            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> Ptr = send!(_);
+            f(class("NSDictionary"), sel("dictionaryWithObject:forKey:"), yes, NSPasteboardURLReadingFileURLsOnlyKey.0)
         };
         // [board readObjectsForClasses:classes options:options]
         let urls = {
-            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
+            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> Ptr = send!(_);
             f(board, sel("readObjectsForClasses:options:"), classes, options)
         };
         if urls.is_null() {

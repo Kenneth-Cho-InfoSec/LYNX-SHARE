@@ -286,10 +286,8 @@ fn add_once(list: &mut Vec<String>, item: &str) {
 /// The channel's sampler-settings object: `sampler` in lynx-app's shape,
 /// `samplerSettings` in the C++ writer's.
 fn sampler_mut(c: &mut Json) -> Option<&mut Json> {
-    match get_mut(c, "sampler") {
-        Some(s) => Some(s),
-        None => get_mut(c, "samplerSettings"),
-    }
+    let key = if has(c, "sampler") { "sampler" } else { "samplerSettings" };
+    get_mut(c, key)
 }
 
 fn sampler_of(c: &Json) -> Option<&Json> {
@@ -528,17 +526,21 @@ fn flatten_effects(root: &mut Json, kinds: &[&str], loss: &'static str, lost: &m
         Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
         _ => Vec::new(),
     };
+    let mut flattened: Vec<(usize, usize)> = Vec::new();
     if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
         for (t, track) in mixer.iter_mut().enumerate() {
             if let Some(Json::Array(fx)) = get_mut(track, "effects") {
                 for s in 0..fx.len() {
                     if flatten_unknown_effect(&mut fx[s], kinds) {
-                        wheres.push(format!("{} \u{203a} {}", names[t], s + 1));
-                        detach_targets(root, t as i64, s as i64);
+                        flattened.push((t, s));
                     }
                 }
             }
         }
+    }
+    for (t, s) in flattened {
+        wheres.push(format!("{} \u{203a} {}", names[t], s + 1));
+        detach_targets(root, t as i64, s as i64);
     }
     let mut nested = 0;
     if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
@@ -979,9 +981,9 @@ fn ogun_links_velocity(state: &[u8], autogun: bool) -> bool {
 // ---------------------------------------------------------------------------
 // Harmor resynthesis probe (core/Harmor.cpp `harmorUsesResynthesis`): a part
 // whose image object has mode != 0 plays FL's resynthesis (engineRev >= 1).
-// Shortcut: current-layout states (version >= 16) are walked in full; the
-// old-layout upgrade (versions 11..15) is not reimplemented, so those report
-// false (only the loss line differs).
+// Current-layout states (version >= 16) are walked in full; old-layout states
+// (versions 11..15) go through `upgradeOldState` below first, as the C++
+// `parseState` does.
 // ---------------------------------------------------------------------------
 
 fn harmor_read_curve_skip(r: &mut ByteReader) -> Option<i32> {
@@ -1039,6 +1041,121 @@ fn harmor_image_resynth(t: &[u8]) -> bool {
     mode != 0
 }
 
+/// Port of core/Harmor.cpp `upgradeOldState`: an old-layout state (version
+/// 11..15) rewritten in the current layout, as the DLL's loader re-saves it.
+/// A part stores 385 integers (the articulator-33 smoothing, index 376, is
+/// inserted as 0; version 11's smoothing times 343..386 are converted);
+/// articulator 33 is not stored and gets its defaults. The global block's
+/// text becomes an empty string plus the option byte 1.
+fn harmor_upgrade_old_state(d: &[u8]) -> Option<Vec<u8>> {
+    fn put(out: &mut Vec<u8>, x: i32) {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    fn curve(out: &mut Vec<u8>, kind: i32, pts: &[(f64, f64)], hdr: [i32; 5]) {
+        put(out, kind);
+        put(out, 3);
+        put(out, pts.len() as i32);
+        for (x, y) in pts {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+            put(out, 0);
+            put(out, 0);
+        }
+        for h in hdr {
+            put(out, h);
+        }
+    }
+    if d.len() < 8 {
+        return None;
+    }
+    let mut v = u32::from_le_bytes(d[0..4].try_into().ok()?);
+    let mask = u32::from_le_bytes(d[4..8].try_into().ok()?);
+    if v > 0xffff {
+        v >>= 16;
+    }
+    if v < 11 || v >= 16 || mask & 3 == 0 || mask & 4 == 0 {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    put(&mut out, 0x130003);
+    put(&mut out, mask as i32);
+    let mut o = 8usize;
+    for part in 0..2 {
+        if mask >> part & 1 == 0 {
+            continue;
+        }
+        if o + 4 > d.len() {
+            return None;
+        }
+        let sz = u32::from_le_bytes(d[o..o + 4].try_into().ok()?) as usize;
+        let end = o + 4 + sz;
+        if end > d.len() || sz < 4 * 385 + 0x30 + 0x4b {
+            return None;
+        }
+        let mut p: Vec<i32> = (0..385)
+            .map(|i| {
+                i32::from_le_bytes(d[o + 4 + 4 * i..o + 8 + 4 * i].try_into().unwrap_or([0; 4]))
+            })
+            .collect();
+        p.insert(376, 0);
+        if v < 12 {
+            for i in 343..386 {
+                let x = ((p[i] as f32) * 0.001f32) as f64;
+                let t = (x * 41.0f64.ln()).exp();
+                let y = (((t - 1.0) as f32) as f64 * 37.5 * 0.0511 + 1.0).ln();
+                p[i] = (y * (1.0 / std::f64::consts::LN_2) * 111.11111111111111).round_ties_even() as i32;
+            }
+        }
+        let size_at = out.len();
+        put(&mut out, 0);
+        for x in &p {
+            put(&mut out, *x);
+        }
+        let misc_start = o + 4 + 4 * 385;
+        let misc_end = misc_start + 0x30 + 0x4b;
+        out.extend_from_slice(&d[misc_start..misc_end]);
+        let mut r = ByteReader { b: &d[..end], i: misc_end, ok: true };
+        for k in 0..43 {
+            if k == 33 {
+                // The defaults of an articulator: off, amounts 1, envelope
+                // at 0.5, LFO at 0.75, flat maps at 0.5.
+                put(&mut out, 3);
+                put(&mut out, 0);
+                put(&mut out, 0x3f800000);
+                put(&mut out, 0x3f800000);
+                curve(&mut out, 1, &[(0.0, 0.5)], [0, 0, -1, -1, -1]);
+                for a in [128, 128, 0, 128] {
+                    put(&mut out, a);
+                }
+                curve(&mut out, 2, &[(0.0, 0.75)], [0, 0, -1, -1, -1]);
+                for a in [40898, 0, 0, 0, 0] {
+                    put(&mut out, a);
+                }
+                for _ in 0..9 {
+                    curve(&mut out, 3, &[(0.0, 0.5), (1.0, 0.5)], [0, -1, -1, -1, -1]);
+                }
+                continue;
+            }
+            let from = r.i;
+            if !harmor_read_art_skip(&mut r) {
+                return None;
+            }
+            out.extend_from_slice(&d[from..r.i]);
+        }
+        out.extend_from_slice(&d[r.i..end]);
+        let block_size = (out.len() - size_at - 4) as i32;
+        out[size_at..size_at + 4].copy_from_slice(&block_size.to_le_bytes());
+        o = end;
+    }
+    if o + 0xd4 + 0x18 + 0x3d > d.len() {
+        return None;
+    }
+    out.extend_from_slice(&d[o..o + 0xd4 + 0x18 + 0x3d]);
+    out.push(0); // the preset text (empty)
+    out.push(1); // option byte
+    Some(out)
+}
+
 fn harmor_uses_resynthesis(state: &[u8]) -> bool {
     if state.len() < 8 {
         return false;
@@ -1046,6 +1163,13 @@ fn harmor_uses_resynthesis(state: &[u8]) -> bool {
     let vw = u32::from_le_bytes(state[..4].try_into().unwrap());
     let mask = u32::from_le_bytes(state[4..8].try_into().unwrap());
     let version = if vw > 0xffff { vw >> 16 } else { vw };
+    if (11..16).contains(&version) {
+        // `parseState` upgrades an old-layout state, then parses it current.
+        return match harmor_upgrade_old_state(state) {
+            Some(up) => harmor_uses_resynthesis(&up),
+            None => false,
+        };
+    }
     if version < 16 || mask & 3 == 0 {
         return false;
     }
@@ -1475,6 +1599,7 @@ fn to_release_0132(root: &mut Json, lost: &mut Losses) {
     // Notes of no length on Sampler / audio-clip / Layer channels.
     {
         let mut sampled = 0;
+        let channels_snapshot = root.get("channels").cloned();
         if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
             for p in patterns.iter_mut() {
                 if !p.is_object() {
@@ -1493,7 +1618,8 @@ fn to_release_0132(root: &mut Json, lost: &mut Losses) {
                     let rule = match &note {
                         Some(n) if n.get_index(2).is_some() => {
                             let ch = jint(n.get_index(2).unwrap());
-                            root.get("channels")
+                            channels_snapshot
+                                .as_ref()
                                 .and_then(|chs| chs.get_index(ch.max(0) as usize))
                                 .map(no_length_rule_of)
                                 .unwrap_or(0)
@@ -1827,9 +1953,10 @@ fn slots_for_0131(root: &mut Json, lost: &mut Losses) {
             if !track.is_object() {
                 continue;
             }
-            let Some(Json::Array(fx)) = track.get("effects") else {
-                // Still drop slotRows below via the mutating pass.
-                (Vec::new(), 0)
+            // Still drop slotRows below via the mutating pass when there are no effects.
+            let fx: &[Json] = match track.get("effects") {
+                Some(Json::Array(fx)) => fx,
+                _ => &[],
             };
             let n = fx.len();
             let mut rows = vec![0i64; n];
@@ -3195,6 +3322,7 @@ fn to_release_0130(root: &mut Json, lost: &mut Losses) {
                 }
                 drop_key(m, "at");
                 drop_key(m, "host");
+                let nm = str_of(m.get("name")).to_owned();
                 if let Some(Json::Array(routes)) = get_mut(m, "routes") {
                     let mut i = routes.len();
                     while i > 0 {
@@ -3202,7 +3330,6 @@ fn to_release_0130(root: &mut Json, lost: &mut Losses) {
                         let hosted_route = matches!(&routes[i], Json::Array(r) if r.len() >= 6);
                         if hosted_route {
                             routes.remove(i);
-                            let nm = str_of(m.get("name")).to_owned();
                             add_once(&mut hosted, &nm);
                         }
                     }
@@ -3648,7 +3775,8 @@ fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
                             }
                         }
                     }
-                    if let Json::Array(b) = &mut items[i.min(items.len().saturating_sub(1))] {
+                    let at = i.min(items.len().saturating_sub(1));
+                    if let Json::Array(b) = &mut items[at] {
                         if b.len() > 2 && jint(&b[2]) == 0 {
                             b.truncate(2);
                         }
@@ -3727,10 +3855,10 @@ fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
         let mut hush_ren: Vec<String> = Vec::new();
         let mut g_law: Vec<String> = Vec::new();
         for_each_effect_mut(root, &mut |e, wh| {
-            let Some(Json::Array(params)) = e.get("params") else { return };
+            let Some(Json::Array(params)) = e.get("params").cloned() else { return };
             let kind = str_of(e.get("kind")).to_owned();
             let len = params.len();
-            let ge = |i: usize| -> bool { len > i && f_at(params, i) >= 0.5 };
+            let ge = |i: usize| -> bool { len > i && f_at(&params, i) >= 0.5 };
             let truncate = |e: &mut Json, to: usize| {
                 if let Some(Json::Array(p)) = get_mut(e, "params") {
                     p.truncate(to);
@@ -3788,7 +3916,7 @@ fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
                 }
                 truncate(e, LATTICE_REVISION);
             } else if kind == "luxeVerb" && len > LUXE_SPACE_DUCKING {
-                if len > LUXE_SPACE_DUCKING && num_at(params, LUXE_SPACE_DUCKING) > 0.0 {
+                if len > LUXE_SPACE_DUCKING && num_at(&params, LUXE_SPACE_DUCKING) > 0.0 {
                     add_once(&mut luxe_ducking, wh);
                 }
                 if ge(LUXE_SPACE_REVISION) && ge(LUXE_SPACE_FIRST) {
@@ -3844,6 +3972,7 @@ fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
         let mut warped = false;
         let marked = root.get("warpLaw190ik").is_some_and(jbool);
         for_each_channel_mut(root, &mut |c, i| {
+            let nm = channel_name(c, i);
             let Some(sampler) = sampler_mut(c) else { return };
             let method = sampler.get("stretchMethod").map(jint).unwrap_or(0);
             let stretched = sampler.get("stretchBeats").map(jnum).unwrap_or(0.0) > 0.0;
@@ -3858,7 +3987,6 @@ fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
                 ),
                 _ => (2.0, 1.0, false),
             };
-            let nm = channel_name(c, i);
             if marked && stretched && keeps_pitch && method == 3 && beats_law >= 1.5 {
                 pitch_aware.push(nm.clone());
             }
@@ -4980,19 +5108,15 @@ pub fn releases() -> Vec<&'static str> {
 
 fn automation_uses(song: &lynx_core::song::song::Song, index: i32) -> i32 {
     let mut uses = 0i32;
-    let count = |clips: &Vec<lynx_core::song::clip::Clip>, idx: i32| -> i32 {
+    let count = |clips: &[lynx_core::song::clip::Clip], idx: i32| -> i32 {
         clips.iter().filter(|c| c.kind == lynx_core::song::clip::ClipKind::Automation && c.automation == idx).count() as i32
     };
-    uses += count(&song.playlist, index);
+    uses += count(song.playlist.as_slice(), index);
     for a in &song.arrangements {
-        uses += count(&a.clips, index);
+        uses += count(a.clips.as_slice(), index);
     }
-    for slot in &song.clip_grid.clips {
-        for c in &slot.clips {
-            if c.kind == lynx_core::song::clip::ClipKind::Automation && c.automation == index {
-                uses += 1;
-            }
-        }
+    if let Some(grid) = &song.clip_grid {
+        uses += count(&grid.clips, index);
     }
     for t in &song.playlist_tracks {
         uses += t.lanes.iter().filter(|l| l.automation == index).count() as i32;
@@ -5130,6 +5254,12 @@ mod tests {
     fn s(v: &str) -> Json { Json::String(v.to_owned()) }
     fn n(v: f64) -> Json { Json::Number(v) }
     fn b(v: bool) -> Json { Json::Bool(v) }
+    fn as_arr(v: &Json) -> &Vec<Json> {
+        match v {
+            Json::Array(a) => a,
+            _ => panic!("expected a JSON array"),
+        }
+    }
 
     #[test]
     fn releases_newest_first() {
@@ -5205,9 +5335,9 @@ mod tests {
         item_notes_for_0132(&mut root, &mut lost);
         assert!(root.get("playlistTrackNotes").is_none());
         assert!(root.get("playlistClipNotes").is_none());
-        let mixer = root.get("mixer").unwrap().as_array().unwrap();
+        let mixer = as_arr(root.get("mixer").unwrap());
         assert!(mixer[0].get("notes").is_none());
-        let arrs = root.get("arrangements").unwrap().as_array().unwrap();
+        let arrs = as_arr(root.get("arrangements").unwrap());
         assert!(arrs[0].get("markerNotes").is_none());
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].detail, "4");
@@ -5225,8 +5355,7 @@ mod tests {
         ]);
         let mut lost = Vec::new();
         flatten_effects(&mut root, &["someNewFx"], "X is not in this release: {0}", &mut lost);
-        let fx = root.get("mixer").unwrap().as_array().unwrap()[0]
-            .get("effects").unwrap().as_array().unwrap();
+        let fx = as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap());
         assert_eq!(str_of(fx[0].get("kind")), "utility");
         assert_eq!(jbool(fx[0].get("on").unwrap()), false);
         assert_eq!(lost.len(), 1);
@@ -5245,8 +5374,7 @@ mod tests {
         let c = copy_for_release_json(&json_write(&root), "0.1.33");
         assert!(c.ok);
         let out = json_parse(&c.json).unwrap();
-        let fx = out.get("mixer").unwrap().as_array().unwrap()[0]
-            .get("effects").unwrap().as_array().unwrap();
+        let fx = as_arr(as_arr(out.get("mixer").unwrap())[0].get("effects").unwrap());
         assert_eq!(str_of(fx[0].get("kind")), "utility");
         assert!(!jbool(fx[0].get("on").unwrap()));
         assert_eq!(c.lost.len(), 1);
@@ -5255,11 +5383,226 @@ mod tests {
     }
 
     #[test]
+    fn to_0133_check_190vo_slots_and_keys() {
+        // Derived from src/Round190voCheck.inc: Diptych in the middle, first and
+        // last slot, flattened in place, automation detached, every other key kept.
+        fn effect(kind: &str, params: Vec<Json>, on: bool) -> Json {
+            obj(vec![("kind", s(kind)), ("params", arr(params)), ("on", b(on))])
+        }
+        fn kinds(root: &Json, insert: usize) -> String {
+            let fx = as_arr(as_arr(root.get("mixer").unwrap())[insert].get("effects").unwrap());
+            fx.iter()
+                .map(|e| {
+                    let mut k = str_of(e.get("kind")).to_owned();
+                    if e.get("on").is_some_and(|v| !jbool(v)) {
+                        k.push_str("(off)");
+                    }
+                    k
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        fn key_paths(v: &Json, path: &str, out: &mut Vec<String>) {
+            match v {
+                Json::Object(m) => {
+                    for (k, val) in m {
+                        if k == "effects" || k == "params" {
+                            continue; // the slots: compared by kinds
+                        }
+                        let p = format!("{path}/{k}");
+                        out.push(p.clone());
+                        key_paths(val, &p, out);
+                    }
+                }
+                Json::Array(items) => {
+                    for item in items {
+                        key_paths(item, &format!("{path}[]"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let root = obj(vec![
+            ("savedBy", s("0.1.34")),
+            ("mixer", arr(vec![
+                obj(vec![("name", s("Master"))]),
+                obj(vec![("name", s("Insert 1")), ("effects", arr(vec![
+                    effect("utility", vec![n(0.2)], true),
+                    effect("diptych", vec![n(0.7)], true),
+                    effect("reverb", vec![], true),
+                ]))]),
+                obj(vec![("name", s("Insert 2")), ("effects", arr(vec![
+                    effect("diptych", vec![], true),
+                    effect("utility", vec![n(0.4)], true),
+                    effect("diptych", vec![], true),
+                ]))]),
+                obj(vec![("name", s("Insert 3")), ("effects", arr(vec![effect("reverb", vec![], true)]))]),
+            ])),
+            ("patterns", arr(vec![obj(vec![("events", arr(vec![
+                obj(vec![("target", arr(vec![s("effectParam"), n(1.0), n(1.0), n(0.0)]))]),
+                obj(vec![("target", arr(vec![s("channelPan"), n(4.0), n(0.0), n(0.0)]))]),
+            ]))])])),
+            ("channels", arr(vec![
+                obj(vec![("name", s("C0"))]),
+                obj(vec![("name", s("C1"))]),
+                obj(vec![("name", s("C2"))]),
+                obj(vec![("name", s("C3"))]),
+                obj(vec![("name", s("C4"))]),
+                obj(vec![("name", s("Morphine 190vo")), ("instrument", s("morphine")), ("pluginState", s("AAEC"))]),
+            ])),
+            ("clipGrid", obj(vec![("clips", arr(vec![])), ("followChain", arr(vec![n(0.0), n(2.0)]))])),
+        ]);
+
+        let copy = copy_for_release_json(&json_write(&root), "0.1.33");
+        assert!(copy.ok, "{}", copy.error);
+        assert_eq!(copy.lost.len(), 1);
+        assert!(copy.lost[0].text.starts_with("Diptych (the dimension chorus) is not in this release"));
+        assert!(copy.lost[0].sound);
+        assert!(!copy.lost[0].detail.split(',').next().unwrap().is_empty());
+
+        let out = json_parse(&copy.json).unwrap();
+        assert_eq!(str_of(out.get("savedBy")), "0.1.33");
+        assert!(!str_of(out.get("copiedFrom")).is_empty());
+        assert_eq!(kinds(&out, 1), "utility utility(off) reverb");
+        assert_eq!(kinds(&out, 2), "utility(off) utility utility(off)");
+        assert_eq!(kinds(&out, 3), "reverb");
+        assert!(!copy.json.contains("\"diptych\""));
+
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        key_paths(&root, "", &mut before);
+        key_paths(&out, "", &mut after);
+        before.sort();
+        before.dedup();
+        after.sort();
+        after.dedup();
+        for side in [&mut before, &mut after] {
+            side.retain(|k| k != "/copiedFrom");
+        }
+        for k in &before {
+            assert!(k == "/savedBy" || after.contains(k), "the copy lost the key {k}");
+        }
+        for k in &after {
+            assert!(before.contains(k), "the copy gained the key {k}");
+        }
+
+        assert_eq!(out.get("clipGrid"), root.get("clipGrid"));
+        assert_eq!(
+            str_of(as_arr(out.get("channels").unwrap())[5].get("pluginState")),
+            "AAEC"
+        );
+        let events = as_arr(as_arr(as_arr(out.get("patterns").unwrap())[0].get("events").unwrap())[0].get("target").unwrap());
+        assert_eq!(str_of(Some(&events[0])), "none"); // the Diptych knob's automation is detached
+
+        // the 0.1.32 copy is this copy plus the 0.1.32 step: the Diptych line once
+        for release in ["0.1.32", "0.1.31", "0.1.30", "0.1.28"] {
+            let older = copy_for_release_json(&json_write(&root), release);
+            assert!(older.ok, "{release}: {}", older.error);
+            let lines = older.lost.iter().filter(|l| l.text.starts_with("Diptych (the dimension chorus)")).count();
+            assert_eq!(lines, 1, "{release}: Diptych line");
+            assert!(!older.json.contains("\"diptych\""), "{release}: keeps a Diptych");
+            let older_root = json_parse(&older.json).unwrap();
+            assert_eq!(as_arr(as_arr(older_root.get("mixer").unwrap())[1].get("effects").unwrap()).len(), 3);
+            assert_eq!(as_arr(as_arr(older_root.get("mixer").unwrap())[2].get("effects").unwrap()).len(), 3);
+        }
+        // saving the 0.1.33 copy again for 0.1.32 does not name Diptych a second time
+        let twice = copy_for_release_json(&copy.json, "0.1.32");
+        assert!(!twice.lost.iter().any(|l| l.text.starts_with("Diptych")));
+
+        let plain = copy_for_release_json(&json_write(&obj(vec![("savedBy", s("0.1.34")), ("name", s("Default"))])), "0.1.33");
+        assert!(plain.ok);
+        assert!(plain.lost.is_empty());
+    }
+
+    #[test]
+    fn to_0130_check_190ov_link_scales() {
+        // Derived from src/AutoLinks190ovCheck.inc: a linked automation clip's
+        // control scales go (0.1.30 plays links 1:1), one sound line names it.
+        let linked = obj(vec![
+            ("name", s("Sends up")),
+            ("target", arr(vec![s("mixerVolume"), n(1.0), n(0.0), n(0.0)])),
+            ("links", arr(vec![
+                arr(vec![s("mixerVolume"), n(1.0), n(0.0), n(0.0)]),
+                arr(vec![s("mixerVolume"), n(2.0), n(0.0), n(0.0), n(0.125), n(0.3333333), n(0.875)]),
+            ])),
+            ("points", arr(vec![arr(vec![n(0.0), n(0.25)]), arr(vec![n(96.0), n(0.75)])])),
+        ]);
+        let plain = obj(vec![
+            ("name", s("Fader 1")),
+            ("target", arr(vec![s("mixerVolume"), n(1.0), n(0.0), n(0.0)])),
+            ("points", arr(vec![arr(vec![n(0.0), n(0.5)])])),
+        ]);
+        let clip = |automation: f64, track: f64| {
+            arr(vec![n(0.0), n(96.0), n(0.0), n(0.0), n(0.0), n(2.0), n(automation), n(track)])
+        };
+        let root = obj(vec![
+            ("savedBy", s("0.1.33")),
+            ("playlist", arr(vec![clip(0.0, 4.0), clip(1.0, 5.0)])),
+            ("automations", arr(vec![linked.clone(), plain.clone()])),
+        ]);
+        let c = copy_for_release_json(&json_write(&root), "0.1.30");
+        assert!(c.ok, "{}", c.error);
+        let lines: Vec<&Loss> = c
+            .lost
+            .iter()
+            .filter(|l| l.text.starts_with("Automation clips linked to several controls"))
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].detail.contains("\"Sends up\""));
+        assert!(lines[0].sound);
+        let out = json_parse(&c.json).unwrap();
+        let autos = as_arr(out.get("automations").unwrap());
+        assert_eq!(autos.len(), 2);
+        let links = as_arr(autos[0].get("links").unwrap());
+        assert_eq!(links.len(), 2);
+        assert_eq!(as_arr(&links[1]).len(), 5); // the scale is gone
+        assert_eq!(jint(&as_arr(&links[1])[1]), 2); // the second link's target is kept
+
+        // LYNX's own links (no scale, no other clip of their controls): no line
+        let mut own_links = as_arr(autos[0].get("links").unwrap())[1].clone();
+        if let Json::Array(fields) = &mut own_links {
+            fields.truncate(5);
+        }
+        let own = obj(vec![
+            ("savedBy", s("0.1.33")),
+            ("playlist", arr(vec![clip(0.0, 4.0)])),
+            ("automations", arr(vec![
+                obj(vec![
+                    ("name", s("Sends up")),
+                    ("target", arr(vec![s("mixerVolume"), n(1.0), n(0.0), n(0.0)])),
+                    ("links", arr(vec![as_arr(autos[0].get("links").unwrap())[0].clone(), own_links])),
+                ]),
+            ])),
+        ]);
+        let c = copy_for_release_json(&json_write(&own), "0.1.30");
+        assert!(c.ok);
+        assert!(!c.lost.iter().any(|l| l.text.starts_with("Automation clips linked to several controls")));
+    }
+
+    #[test]
     fn to_0132_check_190tf_additions() {
         // Derived from src/Downgrade0132_190tfCheck.inc: exercises every 0.1.33 addition
         // when downgrading to 0.1.32 (and verifies older releases run 0.1.32 too).
         let mut clip_27: Vec<Json> = (0..26).map(|_| n(0.0)).collect();
         clip_27.push(b(true)); // index 26: noGhosts = true
+        let mut clip_27b: Vec<Json> = (0..26).map(|_| n(0.0)).collect();
+        clip_27b.push(b(false)); // the second clip: ghost notes shown
+
+        // A DirectWave state with one ordinary zone record and LYNX's own one.
+        let dw_state = {
+            let zone = DwNode {
+                id: 3,
+                body: Vec::new(),
+                container: true,
+                kids: vec![
+                    DwNode { id: 0x1F7, body: vec![0; dw_zone_record_size(0x1F7)], kids: Vec::new(), container: false },
+                    DwNode { id: DW_LYNX_ZONE_RECORD, body: vec![1, 2, 3], kids: Vec::new(), container: false },
+                ],
+            };
+            let program = DwNode { id: 1, body: Vec::new(), container: true, kids: vec![zone] };
+            base64_encode(&dw_write(37, &[program]))
+        };
 
         let root = obj(vec![
             ("savedBy", s("0.1.33")),
@@ -5268,7 +5611,7 @@ mod tests {
             ("playlistTracksPinned", arr(vec![n(0.0)])),
             ("playlistTrackNotes", arr(vec![obj(vec![("track", n(0.0)), ("text", s("Track notes 190tj"))])])),
             ("playlistClipNotes", arr(vec![obj(vec![("id", n(1.0)), ("text", s("Clip notes 190tj"))])])),
-            ("playlist", arr(vec![Json::Array(clip_27)])),
+            ("playlist", arr(vec![Json::Array(clip_27), Json::Array(clip_27b)])),
             ("channels", arr(vec![
                 obj(vec![("name", s("Kick")), ("instrument", s("kick")), ("modelParams", s("0 900"))]),
                 obj(vec![("name", s("Snare")), ("instrument", s("snare"))]),
@@ -5277,6 +5620,7 @@ mod tests {
                 obj(vec![("name", s("Layer 190tf")), ("instrument", s("layer"))]),
                 obj(vec![("name", s("Slicex 190ti")), ("instrument", s("slicex"))]),
                 obj(vec![("name", s("Bass 190tf")), ("instrument", s("transistorbass")), ("sample", s("lynxdata:tb303.wav"))]),
+                obj(vec![("name", s("DirectWave 190tf")), ("instrument", s("directwave")), ("pluginState", s(&dw_state))]),
             ])),
             ("patterns", arr(vec![
                 obj(vec![
@@ -5297,7 +5641,7 @@ mod tests {
                     ("notes", s("Insert notes 190tj")),
                     ("effectsOn", b(false)),
                     ("effects", arr(vec![
-                        obj(vec![("kind", s("utility")), ("title", s("Bus utility 190tf")), ("on", b(true))]),
+                        obj(vec![("kind", s("utility")), ("params", arr(vec![])), ("title", s("Bus utility 190tf")), ("on", b(true))]),
                     ])),
                 ]),
             ])),
@@ -5327,26 +5671,57 @@ mod tests {
         assert!(out.get("playlistTracksPinned").is_none());
         assert_eq!(jint(out.get("flAutomationPpq").unwrap()), 96);
 
-        let playlist = out.get("playlist").unwrap().as_array().unwrap();
-        assert_eq!(playlist[0].as_array().unwrap().len(), 26);
+        let playlist = as_arr(out.get("playlist").unwrap());
+        assert_eq!(playlist.len(), 2);
+        for clip in playlist {
+            assert_eq!(as_arr(clip).len(), 26); // index 26 (ghost notes) is gone on both
+        }
 
-        let pat = &out.get("patterns").unwrap().as_array().unwrap()[0];
+        let pat = &as_arr(out.get("patterns").unwrap())[0];
         assert!(pat.get("draftLength").is_none());
         assert!(pat.get("length").is_none());
-        let held = pat.get("heldNotes").unwrap().as_array().unwrap();
+        let held = as_arr(pat.get("heldNotes").unwrap());
         assert_eq!(held.len(), 1);
         assert_eq!(jint(&held[0]), 0);
+        // the kept held note is the generator's (Synth, channel 2), not the Sampler's or the Layer's
+        let kept_note = &as_arr(pat.get("notes").unwrap())[jint(&held[0]) as usize];
+        assert_eq!(jint(&as_arr(kept_note)[2]), 2);
 
-        let mixer1 = &out.get("mixer").unwrap().as_array().unwrap()[1];
+        let mixer1 = &as_arr(out.get("mixer").unwrap())[1];
         assert!(mixer1.get("effectsOn").is_none());
         assert!(mixer1.get("notes").is_none());
-        let fx0 = &mixer1.get("effects").unwrap().as_array().unwrap()[0];
+        let fx0 = &as_arr(mixer1.get("effects").unwrap())[0];
         assert!(fx0.get("title").is_none());
         assert!(!jbool(fx0.get("on").unwrap()));
 
+        let channels = as_arr(out.get("channels").unwrap());
+        let dw = channels.iter().find(|ch| str_of(ch.get("name")) == "DirectWave 190tf").unwrap();
+        let state = base64_decode(str_of(dw.get("pluginState"))).unwrap();
+        let (_, top) = dw_read(&state).unwrap();
+        let zone = top[0].kids.iter().find(|k| k.id == 3).unwrap();
+        assert!(!zone.kids.iter().any(|k| k.id == DW_LYNX_ZONE_RECORD));
+        assert!(zone.kids.iter().any(|k| k.id == 0x1F7));
+
+        let kick = channels.iter().find(|ch| str_of(ch.get("name")) == "Kick").unwrap();
+        assert_eq!(str_of(kick.get("modelParams")), "0 900");
+        let bass = channels.iter().find(|ch| str_of(ch.get("name")) == "Bass 190tf").unwrap();
+        assert_eq!(str_of(bass.get("sample")), "lynxdata:tb303.wav");
+        assert_eq!(as_arr(out.get("automations").unwrap()).len(), 3);
+
+        assert!(out.get("playlistTrackNotes").is_none());
+        assert!(out.get("playlistClipNotes").is_none());
+        assert!(!c.json.contains("markerNotes"));
         assert!(c.json.contains("Project notes 190tj"));
         assert!(!c.json.contains("Track notes 190tj"));
         assert!(!c.json.contains("Clip notes 190tj"));
+
+        let notes_line = c.lost.iter().find(|l| l.text.starts_with("{0} note(s)")).unwrap();
+        assert_eq!(notes_line.detail, "4");
+        assert!(!notes_line.sound);
+        let slicex_line = c.lost.iter().find(|l| l.text.starts_with("Automation of Slicex's")).unwrap();
+        assert!(slicex_line.detail.contains("Slicex pitch 190ti"));
+        assert!(slicex_line.detail.contains("Slicex channel pitch 190ti"));
+        assert!(slicex_line.sound);
 
         let expected_prefixes = [
             "These channels play LYNX SHARE's own data set",
@@ -5354,6 +5729,7 @@ mod tests {
             "\"Show ghost notes\" is on again for every Playlist track",
             "Effect slots show their plugin's name",
             "{0} FL step note(s) on Sampler and audio clip channels end after one step",
+            "DirectWave zones imported as release samples or key switches play as plain zones",
             "LYNX's Kick, Snare, Clap and Hat play their default sound",
             "Automation and links on the Kick, Snare, Clap and Hat knobs",
             "{0} note(s) of the Notes window on Playlist tracks, Mixer inserts, markers and clips",
@@ -5365,6 +5741,16 @@ mod tests {
             assert_eq!(count, 1, "expected 1 loss starting with {prefix:?}, got {count}");
         }
         assert_eq!(c.lost.len(), expected_prefixes.len());
+
+        // Older copies run the 0.1.32 step first: each line once there too.
+        for release in ["0.1.31", "0.1.30", "0.1.28"] {
+            let older = copy_for_release_json(&json_write(&root), release);
+            assert!(older.ok, "{release}: {}", older.error);
+            for prefix in expected_prefixes {
+                let count = older.lost.iter().filter(|l| l.text.starts_with(prefix)).count();
+                assert_eq!(count, 1, "{release}: expected 1 loss starting with {prefix:?}, got {count}");
+            }
+        }
     }
 
     #[test]
@@ -5373,5 +5759,440 @@ mod tests {
         let c = copy_for_release_json(&json_write(&root), "0.1.32");
         assert!(c.ok);
         assert!(c.lost.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Property tests over the whole step chain (deterministic seeds)
+    // -----------------------------------------------------------------------
+
+    /// xorshift64*: tiny deterministic generator, so the cases never change.
+    struct PropRng(u64);
+
+    impl PropRng {
+        fn new(seed: u64) -> Self {
+            PropRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const PROP_KEYS: &[&str] = &[
+        "savedBy", "name", "mixer", "channels", "patterns", "playlist", "automations",
+        "arrangements", "clipGrid", "playlistTrackVersions", "info", "tracker",
+        "remoteMappings", "exportMarkers", "slideNoteProps", "mainVolume", "beatUnit",
+        "linkTracksToMixer", "midiGenerate", "playlistRowHeight", "playlistTracksPinned",
+        "playlistTrackNotes", "playlistClipNotes", "flAutomationPpq", "projectId",
+        "modulators", "effects", "params", "notes", "events", "links", "target",
+        "version", "kind", "instrument", "pluginState", "modelParams", "sample",
+    ];
+
+    fn prop_string(rng: &mut PropRng) -> String {
+        match rng.below(10) {
+            0 => String::new(),
+            1 => "0.1.34".to_owned(),
+            2 => "utility".to_owned(),
+            3 => "diptych".to_owned(),
+            4 => "sampler".to_owned(),
+            5 => "morphine".to_owned(),
+            6 => "channelParam".to_owned(),
+            7 => "AAEC".to_owned(),
+            _ => format!("s{}", rng.below(1000)),
+        }
+    }
+
+    fn prop_key(rng: &mut PropRng) -> String {
+        if rng.below(3) == 0 {
+            PROP_KEYS[rng.below(PROP_KEYS.len())].to_owned()
+        } else {
+            format!("zzProp{}", rng.below(1000))
+        }
+    }
+
+    /// Bounded random JSON: at most 4 deep, 4 members per list.
+    fn prop_json(rng: &mut PropRng, depth: usize) -> Json {
+        let choices = if depth >= 4 { 4 } else { 8 };
+        match rng.below(choices) {
+            0 => Json::Null,
+            1 => Json::Bool(rng.below(2) == 0),
+            2 => Json::Number(rng.below(100) as f64 / 4.0),
+            3 => Json::String(prop_string(rng)),
+            4 | 5 => Json::Array((0..rng.below(4)).map(|_| prop_json(rng, depth + 1)).collect()),
+            6 | 7 => Json::Object(
+                (0..rng.below(4))
+                    .map(|_| (prop_key(rng), prop_json(rng, depth + 1)))
+                    .collect(),
+            ),
+            _ => Json::Null,
+        }
+    }
+
+    /// One bounded edit somewhere in the tree.
+    fn prop_mutate(v: &mut Json, rng: &mut PropRng, depth: usize) {
+        let roll = rng.below(100);
+        match v {
+            Json::Object(members) => {
+                if roll < 20 && !members.is_empty() {
+                    let i = rng.below(members.len());
+                    members.remove(i);
+                } else if roll < 40 {
+                    let key = prop_key(rng);
+                    members.push((key, prop_json(rng, depth + 1)));
+                } else if roll < 80 && !members.is_empty() && depth < 5 {
+                    let i = rng.below(members.len());
+                    prop_mutate(&mut members[i].1, rng, depth + 1);
+                } else if !members.is_empty() {
+                    let i = rng.below(members.len());
+                    members[i].1 = prop_json(rng, depth + 1);
+                }
+            }
+            Json::Array(items) => {
+                if roll < 20 && !items.is_empty() {
+                    let i = rng.below(items.len());
+                    items.remove(i);
+                } else if roll < 40 {
+                    items.push(prop_json(rng, depth + 1));
+                } else if roll < 80 && !items.is_empty() && depth < 5 {
+                    let i = rng.below(items.len());
+                    prop_mutate(&mut items[i], rng, depth + 1);
+                } else if !items.is_empty() {
+                    let i = rng.below(items.len());
+                    items[i] = prop_json(rng, depth + 1);
+                }
+            }
+            _ => {
+                if roll < 60 {
+                    *v = prop_json(rng, depth + 1);
+                }
+            }
+        }
+    }
+
+    fn prop_version(v: &str) -> Option<(u64, u64, u64)> {
+        let mut parts = v.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch))
+    }
+
+    fn prop_top_keys(v: &Json) -> std::collections::BTreeSet<String> {
+        match v {
+            Json::Object(members) => members.iter().map(|(k, _)| k.clone()).collect(),
+            _ => std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn prop_call(json: &str, release: &str) -> Copy {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy_for_release_json(json, release)
+        }));
+        match result {
+            Ok(copy) => copy,
+            Err(_) => panic!("copy_for_release_json panicked for release {release}\ninput: {json}"),
+        }
+    }
+
+    #[test]
+    fn property_chain_keeps_fields_and_drops_monotonically() {
+        // A real default song, randomly edited, then run through every release.
+        let base = lynx_app::project_file::to_json(&lynx_core::song::song::Song::default(), false);
+        let seeds = [1u64, 2, 3, 7, 11, 42, 99, 1234, 0xDEAD, 0xBEEF];
+        let mut seen_releases = Vec::new();
+        for seed in seeds {
+            let mut rng = PropRng::new(seed);
+            let mut root = json_parse(&base).expect("default song JSON parses");
+            for _ in 0..=rng.below(6) {
+                if rng.below(2) == 0 {
+                    prop_mutate(&mut root, &mut rng, 0);
+                } else if let Json::Object(members) = &mut root {
+                    let key = PROP_KEYS[rng.below(PROP_KEYS.len())].to_owned();
+                    let value = prop_json(&mut rng, 1);
+                    match members.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, v)) => *v = value,
+                        None => members.push((key, value)),
+                    }
+                }
+            }
+            if let Json::Object(members) = &mut root {
+                members.retain(|(k, _)| k != "savedBy");
+                members.push(("savedBy".to_owned(), Json::String("0.1.34".to_owned())));
+            }
+            // Unknown top-level fields: no step knows them, so every copy keeps them.
+            let sentinels: Vec<(String, Json)> = (0..3)
+                .map(|i| (format!("zzPropSentinel{i}"), prop_json(&mut rng, 3)))
+                .collect();
+            if let Json::Object(members) = &mut root {
+                for (k, v) in &sentinels {
+                    members.push((k.clone(), v.clone()));
+                }
+            }
+            let input = json_write(&root);
+            let mut newer_keys: Option<std::collections::BTreeSet<String>> = None;
+            for release in releases() {
+                let copy = prop_call(&input, release);
+                assert!(copy.ok, "seed {seed}, release {release}: {}", copy.error);
+                let out = json_parse(&copy.json).expect("copy is valid JSON");
+                let out_keys = prop_top_keys(&out);
+                assert_eq!(
+                    out.get("savedBy").and_then(|v| match v { Json::String(s) => Some(s.as_str()), _ => None }),
+                    Some(release),
+                    "seed {seed}: savedBy is the target release"
+                );
+                assert_eq!(
+                    out.get("copiedFrom").and_then(|v| match v { Json::String(s) => Some(s.as_str()), _ => None }),
+                    Some("0.1.34"),
+                    "seed {seed}, release {release}: origin kept"
+                );
+                for (k, v) in &sentinels {
+                    assert_eq!(out.get(k), Some(v), "seed {seed}, release {release}: unknown field {k} changed");
+                }
+                if let Some(prev) = &newer_keys {
+                    for k in &out_keys {
+                        assert!(prev.contains(k), "seed {seed}: key {k} came back at older release {release}");
+                    }
+                }
+                newer_keys = Some(out_keys);
+                seen_releases.push(release);
+            }
+        }
+        // The release list itself is strictly newest to oldest.
+        let versions: Vec<(u64, u64, u64)> = releases().iter().map(|r| prop_version(r).unwrap()).collect();
+        for pair in versions.windows(2) {
+            assert!(pair[0] > pair[1], "releases are not strictly decreasing: {pair:?}");
+        }
+        assert!(seen_releases.len() >= 6);
+    }
+
+    // Harmor state builders (core/Harmor.cpp `readCurve` / `readArt` /
+    // `parseCurrent` / `upgradeOldState` layouts): a version-3 curve with no
+    // points, an articulator, a part and a whole state. `resynth` sets the
+    // image object's mode word (parseImage: mode != 0 is resynthesis).
+    fn harmor_curve() -> Vec<u8> {
+        let mut v = Vec::new();
+        for x in [1i32, 3, 0] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v.resize(v.len() + 20, 0);
+        v
+    }
+
+    fn harmor_art(corrupt: bool) -> Vec<u8> {
+        fn put(v: &mut Vec<u8>, x: i32) {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        let mut v = Vec::new();
+        put(&mut v, 0);
+        for _ in 0..3 {
+            put(&mut v, 0);
+        }
+        if corrupt {
+            for x in [1i32, 3, 5000] {
+                put(&mut v, x);
+            }
+            v.resize(v.len() + 20, 0);
+        } else {
+            v.extend_from_slice(&harmor_curve());
+        }
+        for _ in 0..4 {
+            put(&mut v, 0);
+        }
+        v.extend_from_slice(&harmor_curve()); // LFO curve, version 3 …
+        for _ in 0..5 {
+            put(&mut v, 0); // … its 4 knobs plus the version-3 extra word
+        }
+        for _ in 0..9 {
+            v.extend_from_slice(&harmor_curve());
+        }
+        v
+    }
+
+    fn harmor_part(old_layout: bool, resynth: bool, corrupt_first_art: bool) -> Vec<u8> {
+        let mut body: Vec<u8> = Vec::new();
+        for _ in 0..if old_layout { 385 } else { 386 } {
+            body.extend_from_slice(&0i32.to_le_bytes());
+        }
+        body.resize(body.len() + 0x30 + 0x4b, 0);
+        for k in 0..43 {
+            if old_layout && k == 33 {
+                continue; // articulator 33 is not stored in the old layout
+            }
+            body.extend_from_slice(&harmor_art(corrupt_first_art && k == 0));
+        }
+        for _ in 0..26 {
+            body.extend_from_slice(&harmor_curve());
+        }
+        body.extend_from_slice(&0i32.to_le_bytes()); // image object version
+        body.extend_from_slice(&(resynth as i32).to_le_bytes()); // image mode
+        body.resize(body.len() + 40, 0); // to the 4 + 0x2c image header
+        let mut out = (body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn harmor_state(
+        version_word: u32,
+        mask: u32,
+        old_layout: bool,
+        parts: [Option<bool>; 2],
+        global_block: bool,
+        corrupt_first_art: bool,
+    ) -> Vec<u8> {
+        let mut v = version_word.to_le_bytes().to_vec();
+        v.extend_from_slice(&mask.to_le_bytes());
+        for (i, part) in parts.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                if let Some(resynth) = part {
+                    v.extend_from_slice(&harmor_part(old_layout, *resynth, corrupt_first_art));
+                }
+            }
+        }
+        if global_block {
+            v.resize(v.len() + 0xd4 + 0x18 + 0x3d, 0);
+        }
+        v
+    }
+
+    #[test]
+    fn harmor_old_layout_v11_resynthesis_detected() {
+        // Version 11 also converts the smoothing times (upgradeOldState);
+        // the probe must still reach the image object.
+        let state = harmor_state(11, 0b101, true, [Some(true), None], true, false);
+        assert!(harmor_uses_resynthesis(&state));
+        let plain = harmor_state(11, 0b101, true, [Some(false), None], true, false);
+        assert!(!harmor_uses_resynthesis(&plain));
+    }
+
+    #[test]
+    fn harmor_old_layout_v15_second_part_resynthesis_detected() {
+        // Encoded version word (vw > 0xffff: version in the high word), only
+        // part B present, resynthesis mode there.
+        let state = harmor_state(15 << 16, 0b110, true, [None, Some(true)], true, false);
+        assert!(harmor_uses_resynthesis(&state));
+    }
+
+    #[test]
+    fn harmor_old_layout_rejections() {
+        // No global block: upgradeOldState fails, parseCurrent never runs.
+        let no_global = harmor_state(13, 0b101, true, [Some(true), None], false, false);
+        assert!(!harmor_uses_resynthesis(&no_global));
+        // Mask without the global bit (upgradeOldState requires mask & 4).
+        let no_global_bit = harmor_state(13, 0b001, true, [Some(true), None], true, false);
+        assert!(!harmor_uses_resynthesis(&no_global_bit));
+        // A corrupt curve (5000 points) in the first stored articulator.
+        let corrupt = harmor_state(14, 0b101, true, [Some(true), None], true, true);
+        assert!(!harmor_uses_resynthesis(&corrupt));
+        // Version 10 is below the old layout: neither parser accepts it.
+        let v10 = harmor_state(10, 0b101, true, [Some(true), None], true, false);
+        assert!(!harmor_uses_resynthesis(&v10));
+    }
+
+    #[test]
+    fn harmor_current_layout_still_detected() {
+        let state = harmor_state(19, 0b101, false, [Some(true), None], true, false);
+        assert!(harmor_uses_resynthesis(&state));
+        let plain = harmor_state(19, 0b101, false, [Some(false), None], true, false);
+        assert!(!harmor_uses_resynthesis(&plain));
+    }
+
+    #[test]
+    fn harmor_old_layout_resynthesis_named_in_0128_copy() {
+        // The 0.1.28 step reports Harmor resynthesis channels by name.
+        let state = harmor_state(13, 0b101, true, [Some(true), None], true, false);
+        let root = obj(vec![
+            ("savedBy", s("0.1.34")),
+            ("channels", arr(vec![obj(vec![
+                ("name", s("Lead")),
+                ("instrument", s("harmor")),
+                ("engineRev", n(1.0)),
+                ("pluginState", s(&base64_encode(&state))),
+            ])])),
+            ("mixer", arr(vec![])),
+            ("patterns", arr(vec![])),
+            ("playlist", arr(vec![])),
+        ]);
+        let copy = copy_for_release_json(&json_write(&root), "0.1.28");
+        assert!(copy.ok, "{}", copy.error);
+        let line = copy
+            .lost
+            .iter()
+            .find(|l| l.text.starts_with("Harmor parts with a sample in the IMG section"))
+            .expect("resynthesis loss line for the old-layout state");
+        assert_eq!(line.detail, "\"Lead\"");
+        assert!(line.sound);
+    }
+
+    #[test]
+    fn property_no_panic_on_malformed_song_json() {
+        let seeds = [5u64, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597];
+        for seed in seeds {
+            let mut rng = PropRng::new(seed);
+            // Random JSON rooted at song-like keys, right or wrong types.
+            let mut roots = vec![prop_json(&mut rng, 0)];
+            for _ in 0..2 {
+                let members: Vec<(String, Json)> = (0..4 + rng.below(8))
+                    .map(|_| (prop_key(&mut rng), prop_json(&mut rng, 1)))
+                    .collect();
+                roots.push(Json::Object(members));
+            }
+            for root in roots {
+                let text = json_write(&root);
+                for release in releases() {
+                    let copy = prop_call(&text, release);
+                    if copy.ok {
+                        let out = json_parse(&copy.json).expect("accepted input gives valid JSON");
+                        assert!(out.is_object(), "seed {seed}: copy is a JSON object");
+                    } else {
+                        assert!(!copy.error.is_empty(), "seed {seed}: rejected input has an error");
+                    }
+                }
+            }
+            // Broken text: truncations and byte edits of a valid project.
+            let valid = json_write(&obj(vec![
+                ("savedBy", s("0.1.34")),
+                ("name", s("fuzz")),
+                ("mixer", arr(vec![obj(vec![("effects", arr(vec![obj(vec![("kind", s("diptych"))])]))])])),
+                ("playlist", arr(vec![arr((0..27).map(|i| n(i as f64)).collect())])),
+            ]));
+            let bytes = valid.as_bytes();
+            for _ in 0..8 {
+                let mut broken = bytes.to_vec();
+                match rng.below(4) {
+                    0 if !broken.is_empty() => broken.truncate(rng.below(broken.len())),
+                    1 if !broken.is_empty() => {
+                        let alphabet = b"{}[]\",:0123456789abcnulltruefalse";
+                        let i = rng.below(broken.len());
+                        broken[i] = alphabet[rng.below(alphabet.len())];
+                    }
+                    2 => {
+                        let alphabet = b"{}[],:\"\\ x0";
+                        let i = rng.below(broken.len() + 1);
+                        broken.insert(i, alphabet[rng.below(alphabet.len())]);
+                    }
+                    _ if !broken.is_empty() => {
+                        let i = rng.below(broken.len());
+                        broken.remove(i);
+                    }
+                    _ => {}
+                }
+                let Ok(text) = String::from_utf8(broken) else { continue };
+                let release = releases()[rng.below(releases().len())];
+                let copy = prop_call(&text, release);
+                if copy.ok {
+                    assert!(json_parse(&copy.json).is_some(), "seed {seed}: broken input gave invalid JSON");
+                }
+            }
+        }
     }
 }

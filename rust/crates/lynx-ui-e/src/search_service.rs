@@ -310,7 +310,7 @@ impl Service {
         let st = self.shared.lock.lock().unwrap();
         let idle =
             |s: &State| !s.working && s.pending_search.is_none() && s.passes.is_empty() && !s.reload_asked;
-        let (_, timed_out) = self
+        let (_guard, timed_out) = self
             .shared
             .idle_wake
             .wait_timeout_while(st, Duration::from_millis(timeout_ms.max(0) as u64), |s| !idle(s))
@@ -456,7 +456,7 @@ fn run_search(shared: &Arc<Shared>, job: &SearchJob) {
             }
         }
     }
-    if !missing.empty() {
+    if !missing.is_empty() {
         let listed = Arc::new(AtomicUsize::new(0));
         let mut saved_at = 0;
         let mut shown_at = shared.now();
@@ -472,20 +472,22 @@ fn run_search(shared: &Arc<Shared>, job: &SearchJob) {
             let mut index = shared.take_index();
             let fs = shared.fs.core(Some(listed.clone()));
             let counter = listed.clone();
-            let shown = &mut shown_at;
+            let shown = std::cell::Cell::new(shown_at);
+            let shown_ref = &shown;
             let job_id = job.id;
             let stop = move || -> bool {
                 if shared.superseded(job_id) {
                     return true;
                 }
                 let t = shared.now();
-                if t - *shown >= 500 {
-                    *shown = t;
+                if t - shown_ref.get() >= 500 {
+                    shown_ref.set(t);
                     shared.set_status(|s| s.listed = counter.load(Ordering::Relaxed), true);
                 }
                 false
             };
             index.refresh(root, &fs, Some(&stop), None, 0);
+            shown_at = shown.get();
             shared.put_back(index);
             if shared.superseded(job.id) {
                 break;
@@ -562,7 +564,7 @@ fn run_pass(shared: &Arc<Shared>, pass: &mut Pass) -> bool {
     };
     let mut shown_at = shared.now();
     while !pass.roots.is_empty() {
-        let root = pass.roots.front().unwrap().clone();
+        let root = pass.roots.first().unwrap().clone();
         shared.set_status(
             |s| {
                 s.busy = true;
@@ -574,19 +576,21 @@ fn run_pass(shared: &Arc<Shared>, pass: &mut Pass) -> bool {
         let mut index = shared.take_index();
         let fs = shared.fs.core(Some(listed.clone()));
         let counter = listed.clone();
-        let shown = &mut shown_at;
+        let shown = std::cell::Cell::new(shown_at);
+        let shown_ref = &shown;
         let stop = move || -> bool {
             if interrupted(shared) {
                 return true;
             }
             let t = shared.now();
-            if t - *shown >= 500 {
-                *shown = t;
+            if t - shown_ref.get() >= 500 {
+                shown_ref.set(t);
                 shared.set_status(|s| s.listed = counter.load(Ordering::Relaxed), true);
             }
             false
         };
         index.refresh(&root, &fs, Some(&stop), None, pass.rebuild_mark);
+        shown_at = shown.get();
         shared.put_back(index);
         if interrupted(shared) {
             if listed.load(Ordering::Relaxed) > saved_at {
@@ -655,9 +659,8 @@ mod tests {
         fn new(width: usize, us: u64) -> SlowDisk {
             let mut disk: HashMap<String, RawFolder> = HashMap::new();
             {
-                let root = disk.entry("/lib".into()).or_default();
                 for a in 0..width {
-                    root.subs.push(format!("a{a}"));
+                    disk.entry("/lib".into()).or_default().subs.push(format!("a{a}"));
                     for b in 0..width {
                         let pa = format!("/lib/a{a}");
                         disk.entry(pa.clone()).or_default().subs.push(format!("b{b}"));
@@ -676,18 +679,19 @@ mod tests {
         }
 
         fn fs(&self) -> FileSystem {
-            let (disk, lists) = (self.disk.clone(), self.lists.clone());
+            let (disk_time, disk_list, lists) =
+                (self.disk.clone(), self.disk.clone(), self.lists.clone());
             let us = self.list_us;
             FileSystem {
                 folder_time: Arc::new(move |p: &str| {
-                    disk.lock().unwrap().get(p).map_or(-1, |f| f.time)
+                    disk_time.lock().unwrap().get(p).map_or(-1, |f| f.time)
                 }),
                 list: Arc::new(move |p: &str| {
                     lists.fetch_add(1, Ordering::Relaxed);
                     if us > 0 {
                         std::thread::sleep(Duration::from_micros(us));
                     }
-                    match disk.lock().unwrap().get(p) {
+                    match disk_list.lock().unwrap().get(p) {
                         Some(f) => FolderListing {
                             exists: true,
                             time: f.time,
@@ -808,9 +812,10 @@ mod tests {
         let changed = Arc::new(AtomicUsize::new(0));
         let mut cb = Callbacks::default();
         {
-            let (s, c, ch) = (saved.clone(), clock.clone(), changed.clone());
-            cb.load = Some(Arc::new(move || s.lock().unwrap().clone()));
-            cb.save = Some(Arc::new(move |t: &str| *s.lock().unwrap() = t.to_string()));
+            let (s_load, s_save, c, ch) =
+                (saved.clone(), saved.clone(), clock.clone(), changed.clone());
+            cb.load = Some(Arc::new(move || s_load.lock().unwrap().clone()));
+            cb.save = Some(Arc::new(move |t: &str| *s_save.lock().unwrap() = t.to_string()));
             cb.index_changed = Some(Arc::new(move || {
                 ch.fetch_add(1, Ordering::Relaxed);
             }));
@@ -912,12 +917,11 @@ mod tests {
         let saves = Arc::new(AtomicUsize::new(0));
         let mut cb = Callbacks::default();
         {
-            let (f, s, n) = (file.clone(), saves.clone(), disk.lists.clone());
-            let _ = n;
+            let (f, s, saved_file) = (file.clone(), saves.clone(), file.clone());
             cb.load = Some(Arc::new(move || f.lock().unwrap().clone()));
             cb.save = Some(Arc::new(move |t: &str| {
                 s.fetch_add(1, Ordering::Relaxed);
-                *file.lock().unwrap() = t.to_string();
+                *saved_file.lock().unwrap() = t.to_string();
             }));
         }
         let service = Service::new(disk.fs(), cb);

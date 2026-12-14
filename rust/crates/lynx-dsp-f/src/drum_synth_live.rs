@@ -1003,7 +1003,9 @@ impl Instrument for DrumSynthInstrument {
     fn note_off(&mut self, key: i32) {
         let off_id = self.ending_note_id();
         let raw = engine_params(&self.settings.patches, key);
-        let engine = self.make_engine();
+        let waves = self.waves.as_ref().map(|w| w.samples.as_slice());
+        let mut engine = Engine::new(self.rate, waves);
+        engine.set_seed(self.seed);
         for v in &mut self.voices {
             if v.active && !v.released && v.key == key && (off_id == 0 || v.note_id == off_id) {
                 v.released = true;
@@ -1212,9 +1214,9 @@ mod tests {
         put32(&mut b, r + 0x40 + 20, 0x8000_0000 | 0x50);
         put16(&mut b, r + 0x50 + 14, 1); // language dir: first entry -> data entry at +0x60
         put32(&mut b, r + 0x50 + 16, 0);
-        put32(&mut b, r + 0x50 + 20, 0x60);
-        put32(&mut b, r + 0x60, 0x1800); // data RVA
-        put32(&mut b, r + 0x60 + 4, data_size as u32);
+        put32(&mut b, r + 0x50 + 20, 0x70);
+        put32(&mut b, r + 0x70, 0x1800); // data RVA
+        put32(&mut b, r + 0x70 + 4, data_size as u32);
         for i in 0..data_size / 2 {
             let v = (i % 251) as i16 - 125;
             b[RAW + 0x800 + 2 * i..RAW + 0x800 + 2 * i + 2].copy_from_slice(&v.to_le_bytes());
@@ -1297,6 +1299,133 @@ mod tests {
     }
 
     #[test]
+    fn drumsynth_live_engine_from_the_cpp_reference() {
+        // Port of tests/tests.cpp TEST (drumsynth_live_engine): key mapping, a version-3 state, and the
+        // engine's golden samples (the REA reference model at 48 kHz, fallback seed, FL velocity 100).
+        assert_eq!(key_to_slot(48), 0);
+        assert_eq!(key_to_slot(71), 23);
+        assert_eq!(key_to_slot(0), 24);
+        assert_eq!(key_to_slot(47), 71);
+        assert_eq!(key_to_slot(72), 72);
+        assert_eq!(key_to_slot(119), 119);
+        assert_eq!(key_to_slot(120), -1);
+
+        // a version-3 state: 120 names, 120 × 38 ints (send track −1 becomes 0 below version 4), flags
+        let mut blob = Vec::new();
+        let put = |blob: &mut Vec<u8>, v: u32| blob.extend_from_slice(&v.to_le_bytes());
+        put(&mut blob, 3);
+        put(&mut blob, 66);
+        for i in 0..120 {
+            blob.push(2);
+            blob.push(b'a');
+            blob.push(b'0' + (i % 10) as u8);
+        }
+        for i in 0..120 * 38 {
+            put(&mut blob, (if i % 38 == 36 { -1 } else if i % 38 == 4 { 300 } else { 0 }) as u32);
+        }
+        put(&mut blob, 0);
+        let parsed = live_params(&blob).expect("version 3");
+        assert_eq!(parsed.len(), DRUM_SYNTH_PARAM_COUNT);
+        assert_eq!(parsed[36], 0.0);
+        assert_eq!(parsed[38 * 7 + 4], 300.0);
+        assert_eq!(parsed[DRUM_SYNTH_EDITOR_KEY_INDEX], 66.0);
+        blob.resize(500, 0);
+        assert!(live_params(&blob).is_none());
+
+        // patch on key 60 (slot 12): tone-mode Osc1 with sweep and click, noise-band Osc2, ring, 2 retriggers
+        let patch: [i32; 38] = [
+            100, 0, 10, -20, 300, 40, 50, 70, 90, 30, 600, 60, 10, 60, 80, -1, 0, 0, 2, 40, 60, 127, 0, 20, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 30, -1, 0, 0, 64,
+        ];
+        let mut c = ChannelDef::default();
+        c.model_params = vec![0.0; DRUM_SYNTH_PARAM_COUNT];
+        for s in 0..120 {
+            c.model_params[38 * s + 15] = -1.0;
+            c.model_params[38 * s + 34] = -1.0;
+        }
+        for i in 0..38 {
+            c.model_params[38 * 12 + i] = patch[i] as f32;
+        }
+        fn render(
+            def: &ChannelDef,
+            keys: &[(i32, usize)],
+            total: usize,
+            gl: f32,
+            gr: f32,
+        ) -> (Vec<f32>, Vec<f32>, DrumSynthInstrument) {
+            let mut inst = DrumSynthInstrument::new(Box::new(NoFiles));
+            inst.configure(def, 120.0);
+            inst.prepare(48000.0);
+            let mut l = vec![0.0f32; total];
+            let mut r = vec![0.0f32; total];
+            let mut s = 0;
+            while s < total {
+                for &(k, at) in keys {
+                    if at == s {
+                        inst.note_on(k, 100.0 / 128.0);
+                    }
+                }
+                let m = 512.min(total - s);
+                inst.render(&mut l[s..s + m], &mut r[s..s + m], m, gl, gr);
+                s += 512;
+            }
+            (l, r, inst)
+        }
+        fn energy(x: &[f32], from: usize, to: usize) -> f64 {
+            x[from..to].iter().map(|&v| (v as f64) * (v as f64)).sum()
+        }
+
+        let (l, r, mut inst) = render(&c, &[(60, 0)], 9600, 1.0, 1.0);
+        // reference model (REA round 30 dsl_model.py, seed 0x56CE, FL velocity 100, V = 1, centre: × g(100)·cos(π/4))
+        let golden: [(usize, f32); 7] = [
+            (0, -0.0074092713),
+            (10, -0.13961405),
+            (100, -0.47290668),
+            (1000, -0.29188696),
+            (3000, -0.22130175),
+            (6000, -0.049537566),
+            (9599, 0.010392102),
+        ];
+        for (i, v) in golden {
+            // 1e-5 instead of the C++ test's 2e-6: the reference model used the C++ CRT's exp,
+            // the Rust libm differs in the last bits (the largest difference is 3.4e-6).
+            assert!((l[i] - v).abs() < 1e-5, "left[{i}] = {} not {v}", l[i]);
+            assert!((r[i] - v).abs() < 1e-5, "right[{i}] = {} not {v}", r[i]);
+        }
+        let mut tail = vec![0.0f32; 48000 * 4];
+        let mut tail_r = vec![0.0f32; tail.len()];
+        let tail_len = tail.len();
+        inst.render(&mut tail, &mut tail_r, tail_len, 1.0, 1.0);
+        assert!(inst.idle()); // the engine reported the voice finished
+
+        // a key without a patch level (slot 0, level 0) and a key outside the 120 patches are silent
+        assert_eq!(energy(&render(&c, &[(48, 0), (125, 0)], 4096, 1.0, 1.0).0, 0, 4096), 0.0);
+        // mono: a second hit on the same key cuts the first; poly: both ring together (Osc2 off: no noise)
+        let mut tone = c.clone();
+        tone.model_params[38 * 12 + 14] = 0.0;
+        let single = render(&tone, &[(60, 0)], 8192, 1.0, 1.0).0;
+        let mono = render(&tone, &[(60, 0), (60, 2048)], 8192, 1.0, 1.0).0;
+        let mut poly = tone.clone();
+        poly.model_params[38 * 12 + 24] = 1.0;
+        let both = render(&poly, &[(60, 0), (60, 2048)], 8192, 1.0, 1.0).0;
+        let (mut mono_diff, mut poly_diff) = (0.0f64, 0.0f64);
+        for i in 2048 + 300..8192 {
+            // after the cut fade: mono = only the second hit, a copy of the first
+            mono_diff += (mono[i] - single[i - 2048]).abs() as f64;
+            poly_diff += (both[i] - single[i - 2048]).abs() as f64;
+        }
+        assert!(mono_diff < 1e-3 && poly_diff > 1.0);
+        // patch pan +64 → right only; channel volume counts twice (FL applies Final.Vol in the engine and at the host)
+        let mut right = c.clone();
+        right.model_params[38 * 12 + 1] = 64.0;
+        let (pl, pr, _) = render(&right, &[(60, 0)], 4096, 1.0, 1.0);
+        assert!(energy(&pl, 0, 4096) < 1e-12 * energy(&pr, 0, 4096) && energy(&pr, 0, 4096) > 1.0);
+        let full = render(&tone, &[(60, 0)], 4096, 1.0, 1.0).0;
+        let half = render(&tone, &[(60, 0)], 4096, 0.5, 0.5).0;
+        assert!((half[100] - 0.25 * full[100]).abs() < 1e-6 && full[100].abs() > 0.01);
+    }
+
+    #[test]
     fn instrument_plays_configures_chokes_and_stops() {
         let mut inst = DrumSynthInstrument::new(Box::new(NoFiles));
         inst.prepare(48000.0);
@@ -1310,6 +1439,7 @@ mod tests {
         ch.model_params[base] = 128.0; // level
         ch.model_params[base + 4] = 128.0; // cutoff
         ch.model_params[base + 7] = 100.0; // amp decay
+        ch.model_params[base + 8] = 100.0; // amp level (env 1 starts above the finished threshold)
         ch.model_params[base + 13] = 100.0;
         ch.model_params[base + 15] = -1.0; // no recorded wave
         ch.model_params[base + 24] = 0.0; // Mono mode (same slot chokes)

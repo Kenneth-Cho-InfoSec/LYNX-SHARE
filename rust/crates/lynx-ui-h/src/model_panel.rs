@@ -3,6 +3,10 @@
 //! logic of `ModelPanel` in `src/ui/ChannelSettings.cpp`; the knobs are drawn by the host.
 
 use lynx_core::song::channel::{ChannelDef, InstrumentKind};
+use lynx_platform::window_places::Rect;
+use lynx_pluginmodel::pluginlayout::Layout;
+
+use crate::geom::RectF;
 
 /// The patches of DrumSynth Live: 120 keys × 38 raw integers, then the editor's key and the version.
 pub const DRUM_SYNTH_PATCHES: i32 = 120;
@@ -633,6 +637,488 @@ pub fn shown_description(full: &str) -> &str {
     }
 }
 
+/// The designed page's window size: FL's layout at 1.25 (at most about 1200 × 760), plus its margins and
+/// the top strip.
+pub fn designed_page_size(layout: &Layout, top: i32) -> (i32, i32) {
+    let f = crate::plugin_page::LAYOUT_SCALE
+        .min(1200.0 / layout.width.max(1) as f32)
+        .min(720.0 / layout.height.max(1) as f32);
+    (
+        (f * layout.width as f32).ceil() as i32 + 16,
+        (f * layout.height as f32).ceil() as i32 + top + 8,
+    )
+}
+
+/// The engine description's area: clear of the sample button, a lower strip on a designed page.
+pub fn description_area(width: i32, has_layout: bool, sample_button_visible: bool) -> Rect {
+    let right = if sample_button_visible { width - 136 } else { width - 10 };
+    Rect::new(10, if has_layout { 6 } else { 2 }, (right - 10).max(40), if has_layout { 20 } else { 30 })
+}
+
+/// A DrumSynth Live key's cell: the 120 patch keys in 4 rows of 30.
+pub fn dsl_key_cell(area: RectF, key: i32) -> RectF {
+    let w = area.w / 30.0;
+    let h = area.h / 4.0;
+    RectF::new(area.x + w * (key % 30) as f32, area.y + h * (key / 30) as f32, w, h)
+}
+
+/// FL's black-key pattern of an octave (C, C#, D, ...).
+pub fn is_black_key(key: i32) -> bool {
+    const BLACK: [bool; 12] = [false, true, false, true, false, false, true, false, true, false, true, false];
+    BLACK[(((key % 12) + 12) % 12) as usize]
+}
+
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/// FL's note name as the C++ builds it: C5 for key 60, its octave `key / 12`.
+pub fn fl_note_name(key: i32) -> String {
+    format!("{}{}", NOTE_NAMES[(((key % 12) + 12) % 12) as usize], key / 12)
+}
+
+/// The text of a stepper: the engine's unit text when the parameter has units, else FL's own reading
+/// (oversampling orders as 1x…8x, "... note" as a note name, Transistor Bass's program as its key and its
+/// sequence / patch numbers from 1).
+pub fn stepper_text(param: &str, value: f64, unit: Option<&str>, transistor_bass: bool) -> String {
+    if let Some(unit) = unit {
+        return unit.to_owned();
+    }
+    let whole = value.round() as i32;
+    if param.to_lowercase().contains("oversampling") {
+        let order = whole.clamp(0, 8);
+        return format!("{}x", 1i32 << order);
+    }
+    if param.ends_with(" note") {
+        return fl_note_name(whole);
+    }
+    if transistor_bass && param == "Program" {
+        return fl_note_name(whole);
+    }
+    if transistor_bass && (param == "Sequence number" || param == "Patch number") {
+        return (whole + 1).to_string();
+    }
+    whole.to_string()
+}
+
+/// The units a vertical stepper drag has moved (6 px a unit at factor 1).
+pub fn stepper_drag_units(start_y: f32, y: f32, factor: f32) -> i32 {
+    ((start_y - y) / (6.0 * factor)) as i32
+}
+
+/// The DrumSynth Live patch display: the key's name and number.
+pub fn dsl_patch_text(part: i32) -> String {
+    format!("{}  ({})", lynx_core::notenames::key_name(part), part)
+}
+
+/// The DrumSynth Live send / morph display of a key's patch: the send value ("-" = none), or the morph
+/// target's key ("(none)" past 119).
+pub fn dsl_send_text(def: &ChannelDef, part: i32) -> String {
+    match dsl_patch_value(def, part, 34) {
+        Some(v) if v >= 0 => v.to_string(),
+        _ => "-".into(),
+    }
+}
+
+pub fn dsl_morph_text(def: &ChannelDef, part: i32) -> String {
+    match dsl_patch_value(def, part, 36) {
+        Some(v) if (0..120).contains(&v) => lynx_core::notenames::key_name(v),
+        _ => "(none)".into(),
+    }
+}
+
+fn dsl_patch_value(def: &ChannelDef, part: i32, field: i32) -> Option<i32> {
+    let slot = drum_synth_key_to_slot(part);
+    if slot < 0 {
+        return None;
+    }
+    let at = DRUM_SYNTH_PATCH_PARAMS * slot + field;
+    def.model_params.get(at as usize).map(|v| v.round() as i32)
+}
+
+fn reduced_f(r: RectF, dx: f32, dy: f32) -> RectF {
+    RectF::new(r.x + dx, r.y + dy, r.w - 2.0 * dx, r.h - 2.0 * dy)
+}
+
+/// Which of BeepMap's file-row buttons a press chose (`beepMapAction`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeepMapFileAction {
+    /// Open a bitmap through the file chooser (the host shows it).
+    Open,
+    /// Paste: the clipboard text trimmed and unquoted (a BMP path; the host reads the file).
+    Paste(String),
+}
+
+impl BeepMapFileAction {
+    pub fn from_button(button: i32, clipboard: &str) -> Option<Self> {
+        match button {
+            0 => Some(Self::Open),
+            1 => Some(Self::Paste(beepmap_clipboard_path(clipboard))),
+            _ => None,
+        }
+    }
+}
+
+/// The clipboard text of a BeepMap paste as the C++ reads it: `trim().unquoted()`.
+pub fn beepmap_clipboard_path(clipboard: &str) -> String {
+    let text = clipboard.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == bytes[bytes.len() - 1] && (bytes[0] == b'"' || bytes[0] == b'\'') {
+        text[1..text.len() - 1].to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// BeepMap's file-row buttons (Open / Paste): their captions, in order.
+pub const BEEPMAP_FILE_CAPTIONS: [&str; 2] = ["Open...", "Paste"];
+
+/// The row of BeepMap's file buttons inside its display: reduced by 4×factor a side.
+pub fn beepmap_file_row(area: RectF, factor: f32) -> RectF {
+    reduced_f(area, 4.0 * factor, 4.0 * factor)
+}
+
+/// The drawn cell of BeepMap file button `i` (None outside 0…1): its third-of-the-row segment
+/// (row width / 3.2) reduced by 2×factor left/right. The third segment is the bitmap text.
+pub fn beepmap_file_button_cell(area: RectF, factor: f32, button: i32) -> Option<RectF> {
+    if !(0..2).contains(&button) {
+        return None;
+    }
+    let row = beepmap_file_row(area, factor);
+    let w = row.w / 3.2;
+    let seg = RectF::new(row.x + w * button as f32, row.y, w, row.h);
+    Some(reduced_f(seg, 2.0 * factor, 0.0))
+}
+
+/// Which BeepMap file button is under (x, y) (0 open, 1 paste, −1 none). As in the C++ the hit
+/// test uses the unreduced segments, slightly wider than the drawn cells.
+pub fn beepmap_file_button(area: RectF, factor: f32, x: f32, y: f32) -> i32 {
+    let row = beepmap_file_row(area, factor);
+    let w = row.w / 3.2;
+    for i in 0..2 {
+        if RectF::new(row.x + w * i as f32, row.y, w, row.h).contains(x, y) {
+            return i;
+        }
+    }
+    -1
+}
+
+/// BeepMap's file-row text beside the buttons: the bitmap's size, or "No bitmap".
+pub fn beepmap_file_text(picture: Option<(i32, i32)>) -> String {
+    match picture {
+        Some((w, h)) => format!("{w} × {h} pixels"),
+        None => "No bitmap".into(),
+    }
+}
+
+/// Transistor Bass's READ / WRITE row buttons: half the row each, reduced 1.5 px left/right.
+pub fn transistor_bass_row_button(area: RectF, button: i32) -> RectF {
+    let w = area.w * 0.5;
+    reduced_f(RectF::new(area.x + w * button as f32, area.y, w, area.h), 1.5, 0.0)
+}
+
+/// Whether a press on Transistor Bass's READ / WRITE row is on READ (button 0). As in the C++
+/// a press in neither drawn button reads as WRITE.
+pub fn transistor_bass_row_is_read(area: RectF, x: f32, y: f32) -> bool {
+    transistor_bass_row_button(area, 0).contains(x, y)
+}
+
+/// Transistor Bass's sequence tools (CLEAR and the octave buttons).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransistorBassTool {
+    Clear,
+    OctaveUp,
+    OctaveDown,
+}
+
+impl TransistorBassTool {
+    pub fn from_button(button: i32) -> Option<Self> {
+        match button {
+            0 => Some(Self::Clear),
+            1 => Some(Self::OctaveUp),
+            2 => Some(Self::OctaveDown),
+            _ => None,
+        }
+    }
+    /// The whole-sequence shift the tool applies (CLEAR: 0, it clears instead).
+    pub fn octave_shift(self) -> i32 {
+        match self {
+            Self::Clear => 0,
+            Self::OctaveUp => 1,
+            Self::OctaveDown => -1,
+        }
+    }
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::Clear => "Clear",
+            Self::OctaveUp => "Oct +",
+            Self::OctaveDown => "Oct −",
+        }
+    }
+}
+
+/// The number of Transistor Bass sequence tools stacked in their column.
+pub const TRANSISTOR_BASS_TOOLS: i32 = 3;
+
+/// Tool `i`'s cell: a third of the column's height, reduced by 2×factor a side.
+pub fn transistor_bass_tool_cell(area: RectF, factor: f32, tool: i32) -> RectF {
+    let h = area.h / TRANSISTOR_BASS_TOOLS as f32;
+    reduced_f(RectF::new(area.x, area.y + h * tool as f32, area.w, h), 2.0 * factor, 2.0 * factor)
+}
+
+/// Which Transistor Bass tool is under (x, y) (0 clear, 1 octave up, 2 octave down, −1 none).
+pub fn transistor_bass_tool_button(area: RectF, factor: f32, x: f32, y: f32) -> i32 {
+    for i in 0..TRANSISTOR_BASS_TOOLS {
+        if transistor_bass_tool_cell(area, factor, i).contains(x, y) {
+            return i;
+        }
+    }
+    -1
+}
+
+/// How many of Transistor Bass's 16 step numbers are lit: the program's length clamped to
+/// 1…16, or all 16 when there is no program.
+pub fn transistor_bass_steps_length(program_length: Option<i32>) -> i32 {
+    program_length.map_or(16, |n| n.clamp(1, 16))
+}
+
+/// Whether step `step` (0…) is lit at the given lit length.
+pub fn transistor_bass_step_lit(step: i32, length: i32) -> bool {
+    step < length
+}
+
+/// The DrumSynth Live key under (x, y) on its key display (None outside the reduced display).
+/// The display is reduced by 3×factor a side first, as in `clickDrumDisplay`.
+pub fn dsl_key_at(area: RectF, factor: f32, x: f32, y: f32) -> Option<i32> {
+    let inner = reduced_f(area, 3.0 * factor, 3.0 * factor);
+    (0..DRUM_SYNTH_PATCHES).find(|&key| dsl_key_cell(inner, key).contains(x, y))
+}
+
+/// Transistor Bass's program line (`paintTransistorBass`): "Program n   sequencer on/off",
+/// plus "   transpose t" when the transpose is not 0. `None` program: the C++ draws nothing.
+pub fn transistor_bass_program_text(program: i32, sequencer: bool, transpose: i32) -> String {
+    let mut text = format!("Program {}   {}", program + 1, if sequencer { "sequencer on" } else { "sequencer off" });
+    if transpose != 0 {
+        text += &format!("   transpose {transpose}");
+    }
+    text
+}
+
+/// The program line's area: the display reduced by 6×factor left/right.
+pub fn transistor_bass_program_area(area: RectF, factor: f32) -> RectF {
+    reduced_f(area, 6.0 * factor, 0.0)
+}
+
+/// Its font size: at least 9, scaled 11×factor (no cap, as in the C++).
+pub fn transistor_bass_program_font_size(factor: f32) -> f32 {
+    (11.0 * factor).max(9.0)
+}
+
+/// Which part of Transistor Bass's program row a display id names (`paintTransistorBassRow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransistorBassRowKind {
+    SequenceName,
+    PatchName,
+    SequenceShared,
+    PatchShared,
+    ReadWrite,
+}
+
+impl TransistorBassRowKind {
+    pub fn from_display(which: &str) -> Option<Self> {
+        match which {
+            "tbrowseqname" => Some(Self::SequenceName),
+            "tbrowpatchname" => Some(Self::PatchName),
+            "tbrowseqshared" => Some(Self::SequenceShared),
+            "tbrowpatchshared" => Some(Self::PatchShared),
+            "tbrowreadwrite" => Some(Self::ReadWrite),
+            _ => None,
+        }
+    }
+    /// The patch side (vs the sequence side) of the row.
+    pub fn is_patch(self) -> bool {
+        matches!(self, Self::PatchName | Self::PatchShared)
+    }
+}
+
+/// A row name field's text: "(no name)" when the stored name is empty.
+pub fn transistor_bass_row_name_text(name: &str) -> &str {
+    if name.is_empty() { "(no name)" } else { name }
+}
+
+/// A row name field's text area: reduced 5×factor a side, then 10×factor trimmed off the right
+/// (room for FL's share glyph).
+pub fn transistor_bass_row_name_area(area: RectF, factor: f32) -> RectF {
+    let r = reduced_f(area, 5.0 * factor, 0.0);
+    RectF::new(r.x, r.y, r.w - 10.0 * factor, r.h)
+}
+
+/// FL's share glyph in a name field: three linked dots. Centre at (right − 7×factor, centreY);
+/// dots left, upper-right, lower-right. Drawn 2.6×factor across.
+pub fn transistor_bass_share_dots(area: RectF, factor: f32) -> [(f32, f32); 3] {
+    let cx = area.x + area.w - 7.0 * factor;
+    let cy = area.y + area.h / 2.0;
+    [(cx - 2.5 * factor, cy), (cx + 2.5 * factor, cy - 3.5 * factor), (cx + 2.5 * factor, cy + 3.5 * factor)]
+}
+
+/// A "shared" indicator's bar: the row reduced 2×factor left/right and 3×factor top/bottom.
+pub fn transistor_bass_shared_bar(area: RectF, factor: f32) -> RectF {
+    reduced_f(area, 2.0 * factor, 3.0 * factor)
+}
+
+/// Whether a shared indicator is lit: more than one program uses the sequence / patch.
+pub fn transistor_bass_shared_lit(users: i32) -> bool {
+    users > 1
+}
+
+/// Transistor Bass's READ / WRITE row captions (FL's, upper case).
+pub const TRANSISTOR_BASS_READ_WRITE_CAPTIONS: [&str; 2] = ["READ", "WRITE"];
+
+/// Whether row button `button` (0 READ, 1 WRITE) is lit: WRITE while the working patch differs
+/// from the stored one (`bank->edited`); READ never.
+pub fn transistor_bass_row_button_lit(button: i32, edited: bool) -> bool {
+    button == 1 && edited
+}
+
+/// The step-number cell under the sequence (`paintTransistorBassSteps`): a sixteenth of the
+/// width, reduced 2×factor left/right and 4×factor top/bottom.
+pub fn transistor_bass_step_cell(area: RectF, factor: f32, step: i32) -> RectF {
+    let w = area.w / 16.0;
+    reduced_f(RectF::new(area.x + w * step as f32, area.y, w, area.h), 2.0 * factor, 4.0 * factor)
+}
+
+/// Transistor Bass's MIDI button cell (`paintTransistorBassMidi`): the display reduced 1×factor
+/// a side.
+pub fn transistor_bass_midi_cell(area: RectF, factor: f32) -> RectF {
+    reduced_f(area, factor, factor)
+}
+
+/// The MIDI button's caption: "tbseqmidicopy" copies, any other tbseqmidi id exports.
+pub fn transistor_bass_midi_caption(which: &str) -> &'static str {
+    if which == "tbseqmidicopy" { "Copy as MIDI" } else { "Export MIDI..." }
+}
+
+/// The MIDI button's font size: at least 8, at most 10×factor, at most half the cell height.
+pub fn transistor_bass_midi_font_size(cell: RectF, factor: f32) -> f32 {
+    (10.0 * factor).min(cell.h * 0.5).max(8.0)
+}
+
+/// The tools column's font size: at least 8, at most 10×factor, at most 45% of the cell height.
+pub fn transistor_bass_tool_font_size(cell: RectF, factor: f32) -> f32 {
+    (10.0 * factor).min(cell.h * 0.45).max(8.0)
+}
+
+/// One entry of Transistor Bass's right-click program list (`showTransistorBassList`): its text
+/// ("n  name", "(no name)" when empty) and whether it is the shown one (ticked).
+pub fn transistor_bass_list_entry(names: &[String], index: i32, current: i32) -> (String, bool) {
+    let name = names.get(index as usize).map_or("", String::as_str);
+    (format!("{}  {}", index + 1, transistor_bass_row_name_text(name)), index == current)
+}
+
+/// Whether list entry `index` sits in the "65 - 128" submenu (the first 64 are the main menu).
+pub fn transistor_bass_list_in_submenu(index: i32) -> bool {
+    index >= 64
+}
+
+/// The columns of the Granulizer waveform's peak summary (`paintGranulizerWave`).
+pub const GRANULIZER_WAVE_COLUMNS: i64 = 400;
+
+/// The Granulizer waveform's peak columns: per column, the largest |sample| of either channel
+/// over its slice of the left channel, clamped to 1. Exactly 400 peaks for a non-empty sample
+/// (empty slices peak at 0); a right channel shorter than the left reads 0 past its end.
+pub fn granulizer_peaks(left: &[f32], right: &[f32]) -> Vec<f32> {
+    let n = left.len() as i64;
+    let mut peaks = Vec::new();
+    for i in 0..GRANULIZER_WAVE_COLUMNS {
+        if n <= 0 {
+            break;
+        }
+        let mut peak = 0.0f32;
+        for k in n * i / GRANULIZER_WAVE_COLUMNS..n * (i + 1) / GRANULIZER_WAVE_COLUMNS {
+            let l = left[k as usize].abs();
+            let r = right.get(k as usize).map_or(0.0, |v| v.abs());
+            peak = peak.max(l).max(r);
+        }
+        peaks.push(peak.min(1.0));
+    }
+    peaks
+}
+
+/// The Granulizer waveform's area: the display reduced by 4×factor a side (the dispatch).
+pub fn granulizer_wave_area(area: RectF, factor: f32) -> RectF {
+    reduced_f(area, 4.0 * factor, 4.0 * factor)
+}
+
+/// Whether the Granulizer wave shows its drop text: no sample path set.
+pub fn granulizer_wave_shows_drop_text(path: &str) -> bool {
+    path.is_empty()
+}
+
+/// The drop text of the Granulizer wave when no sample is set.
+pub const GRANULIZER_DROP_TEXT: &str = "Drop a sample here (or on the channel button)";
+
+/// The waveform bars for `peaks` in `area`: one per peak, centred on the area's middle,
+/// `peak × 0.96 × height` tall (at least 1 px), spaced edge to edge. (One peak divides by
+/// peaks − 1, as in the C++; the page only ever draws 0 or 400.)
+pub fn granulizer_wave_bars(area: RectF, peaks: &[f32]) -> Vec<RectF> {
+    let mid = area.y + area.h / 2.0;
+    let len = peaks.len() as f32;
+    peaks
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let x = area.x + area.w * i as f32 / (len - 1.0);
+            RectF::new(x, mid - p * area.h * 0.48, (area.w / len).max(1.0), (p * area.h * 0.96).max(1.0))
+        })
+        .collect()
+}
+
+/// The x of the Granulizer wave's "Sample start" line at the knob's normalised value.
+pub fn granulizer_start_line_x(area: RectF, normalised: f32) -> f32 {
+    area.x + area.w * normalised
+}
+
+/// The file name strip at the wave's top: 14×factor tall off the top.
+pub fn granulizer_filename_area(area: RectF, factor: f32) -> RectF {
+    RectF::new(area.x, area.y, area.w, 14.0 * factor)
+}
+
+/// The file name shown over the wave: the path's last component ('/' or '\\' separated).
+pub fn granulizer_file_name(path: &str) -> &str {
+    match path.rfind(['/', '\\']) {
+        Some(at) => &path[at + 1..],
+        None => path,
+    }
+}
+
+/// The Granulizer grains display's area: the display reduced by 5×factor a side (the dispatch).
+pub fn granulizer_grains_area(area: RectF, factor: f32) -> RectF {
+    reduced_f(area, 5.0 * factor, 5.0 * factor)
+}
+
+/// One grain's envelope outline (`paintGranulizerGrains`): bottom at t0 (grain × spacing), up
+/// over the attack to the top, along the hold, down over the rest of the attack at t0 + 2a + h.
+/// The span total is max(1, 2a + h + spacing); times map linearly across `area`.
+pub fn granulizer_grain_points(area: RectF, attack: f32, hold: f32, spacing: f32, grain: i32) -> [(f32, f32); 4] {
+    let total = (2.0 * attack + hold + spacing).max(1.0);
+    let x_of = |t: f32| area.x + area.w * t / total;
+    let t0 = grain as f32 * spacing;
+    [
+        (x_of(t0), area.y + area.h),
+        (x_of(t0 + attack), area.y),
+        (x_of(t0 + attack + hold), area.y),
+        (x_of(t0 + 2.0 * attack + hold), area.y + area.h),
+    ]
+}
+
+/// A Drumaxx pad's key name, from its key parameter (44 a pad; parameter 4 is the key).
+pub fn drumaxx_pad_key_name(state: &[u8], pad: i32) -> Option<String> {
+    let v = crate::generator_state::param_f32(InstrumentKind::Drumaxx, state, 44 * pad + 4)?;
+    if !v.is_finite() {
+        return None;
+    }
+    let key = v as i32;
+    (0..128).contains(&key).then(|| lynx_core::notenames::key_name(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +1270,287 @@ mod tests {
         assert_eq!(THREE_OSC_NAMES[25], "HQ");
         assert_eq!(GRANULIZER_NAMES.len(), 12);
         assert_eq!(GRANULIZER_NAMES[0], "Grain attack");
+    }
+
+    #[test]
+    fn designed_page_size_and_description_area_follow_fl() {
+        let l = plugin_layout(InstrumentKind::Harmor).unwrap();
+        let (w, h) = designed_page_size(&l, 8);
+        // × 1.25 unless that is over 1200 wide or 760 high
+        let f = 1.25f32.min(1200.0 / l.width as f32).min(720.0 / l.height as f32);
+        assert_eq!(w, (f * l.width as f32).ceil() as i32 + 16);
+        assert_eq!(h, (f * l.height as f32).ceil() as i32 + 16);
+        assert_eq!(description_area(500, false, false), Rect::new(10, 2, 480, 30));
+        assert_eq!(description_area(500, true, false), Rect::new(10, 6, 480, 20));
+        assert_eq!(description_area(500, true, true), Rect::new(10, 6, 354, 20));
+    }
+
+    #[test]
+    fn drum_key_cells_and_black_keys() {
+        let area = RectF::new(0.0, 0.0, 300.0, 40.0);
+        assert_eq!(dsl_key_cell(area, 0), RectF::new(0.0, 0.0, 10.0, 10.0));
+        assert_eq!(dsl_key_cell(area, 31), RectF::new(10.0, 10.0, 10.0, 10.0));
+        assert_eq!(dsl_key_cell(area, 119), RectF::new(290.0, 30.0, 10.0, 10.0));
+        let black: Vec<bool> = (0..12).map(is_black_key).collect();
+        assert_eq!(black, [false, true, false, true, false, false, true, false, true, false, true, false]);
+        assert_eq!(is_black_key(-1), is_black_key(11));
+    }
+
+    #[test]
+    fn note_names_are_fl_s() {
+        assert_eq!(fl_note_name(60), "C5");
+        assert_eq!(fl_note_name(61), "C#5");
+        assert_eq!(fl_note_name(0), "C0");
+        assert_eq!(fl_note_name(-1), "B0"); // the C++ whole / 12 truncates
+    }
+
+    #[test]
+    fn stepper_texts_read_fl_s_units() {
+        assert_eq!(stepper_text("Cutoff", 12.6, Some("13 Hz"), false), "13 Hz");
+        assert_eq!(stepper_text("Oversampling", 2.0, None, false), "4x");
+        assert_eq!(stepper_text("overSampling", 9.0, None, false), "256x"); // clamped to 8
+        assert_eq!(stepper_text("Step note", 61.0, None, false), "C#5");
+        assert_eq!(stepper_text("Program", 60.0, None, true), "C5");
+        assert_eq!(stepper_text("Sequence number", 4.0, None, true), "5");
+        assert_eq!(stepper_text("Patch number", 0.0, None, true), "1");
+        assert_eq!(stepper_text("Patch number", 0.0, None, false), "0"); // TB's reading only
+        assert_eq!(stepper_text("Level", 3.7, None, false), "4");
+    }
+
+    #[test]
+    fn stepper_drag_is_six_pixels_a_unit() {
+        assert_eq!(stepper_drag_units(100.0, 100.0, 1.0), 0);
+        assert_eq!(stepper_drag_units(100.0, 87.0, 1.0), 2); // up is more
+        assert_eq!(stepper_drag_units(100.0, 113.0, 1.0), -2);
+        assert_eq!(stepper_drag_units(100.0, 70.0, 2.0), 2); // 30 px at factor 2 = 2.5 units
+    }
+
+    #[test]
+    fn drum_synth_displays_read_the_selected_patch() {
+        let mut d = ChannelDef { instrument: InstrumentKind::Drumsynth, ..Default::default() };
+        d.model_params.resize(DRUM_SYNTH_PARAM_COUNT as usize, 0.0);
+        // key 60 -> slot 12
+        d.model_params[(DRUM_SYNTH_PATCH_PARAMS * 12 + 34) as usize] = 7.0;
+        d.model_params[(DRUM_SYNTH_PATCH_PARAMS * 12 + 36) as usize] = 64.0;
+        assert_eq!(dsl_patch_text(60), "C5  (60)");
+        assert_eq!(dsl_send_text(&d, 60), "7");
+        assert_eq!(dsl_morph_text(&d, 60), "E5");
+        d.model_params[(DRUM_SYNTH_PATCH_PARAMS * 12 + 36) as usize] = 200.0;
+        assert_eq!(dsl_morph_text(&d, 60), "(none)");
+        let short = ChannelDef { instrument: InstrumentKind::Drumsynth, ..Default::default() };
+        assert_eq!(dsl_send_text(&short, 60), "-");
+        assert_eq!(dsl_morph_text(&short, 60), "(none)");
+    }
+
+    #[test]
+    fn drumaxx_pad_key_name_reads_the_pad_parameter() {
+        // a Drumaxx state: "SSLF", its size, a known tag, then the parameter block
+        let size = 0x200usize;
+        let mut s = vec![0u8; 8 + size];
+        s[..4].copy_from_slice(b"SSLF");
+        s[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        s[8..12].copy_from_slice(&0u32.wrapping_sub(0xbbb2_accd).to_le_bytes());
+        let at = crate::generator_state::param_offset(InstrumentKind::Drumaxx, &s, 44 + 4).unwrap();
+        s[at..at + 4].copy_from_slice(&60.0f32.to_le_bytes());
+        assert_eq!(drumaxx_pad_key_name(&s, 1).as_deref(), Some("C5"));
+        s[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(drumaxx_pad_key_name(&s, 1), None);
+        assert_eq!(drumaxx_pad_key_name(b"x", 0), None);
+    }
+
+    #[test]
+    fn beepmap_file_row_buttons_and_paste_path() {
+        let area = RectF::new(0.0, 0.0, 320.0, 40.0);
+        assert_eq!(BEEPMAP_FILE_CAPTIONS, ["Open...", "Paste"]);
+        assert_eq!(beepmap_file_row(area, 1.0), RectF::new(4.0, 4.0, 312.0, 32.0));
+        // drawn cells are the row's /3.2 segments reduced 2 px left/right
+        assert_eq!(beepmap_file_button_cell(area, 1.0, 0), Some(RectF::new(6.0, 4.0, 93.5, 32.0)));
+        assert_eq!(beepmap_file_button_cell(area, 1.0, 1).unwrap().x, 103.5);
+        assert_eq!(beepmap_file_button_cell(area, 1.0, 2), None);
+        // hits use the unreduced segments: Open, Paste, then the text segment is none
+        assert_eq!(beepmap_file_button(area, 1.0, 50.0, 10.0), 0);
+        assert_eq!(beepmap_file_button(area, 1.0, 110.0, 10.0), 1);
+        assert_eq!(beepmap_file_button(area, 1.0, 250.0, 10.0), -1);
+        assert_eq!(beepmap_file_button(area, 1.0, 2.0, 10.0), -1); // the 4 px row margin
+        assert_eq!(beepmap_file_button(area, 2.0, 50.0, 10.0), 0); // factor scales the row
+        assert_eq!(beepmap_file_text(Some((640, 480))), "640 × 480 pixels");
+        assert_eq!(beepmap_file_text(None), "No bitmap");
+        assert_eq!(beepmap_clipboard_path("  /a/b.bmp  "), "/a/b.bmp");
+        assert_eq!(beepmap_clipboard_path("\"C:\\x.bmp\""), "C:\\x.bmp");
+        assert_eq!(beepmap_clipboard_path("'x.bmp'"), "x.bmp");
+        assert_eq!(beepmap_clipboard_path("\"open.bmp"), "\"open.bmp"); // unmatched quote kept
+        assert_eq!(BeepMapFileAction::from_button(0, ""), Some(BeepMapFileAction::Open));
+        assert_eq!(BeepMapFileAction::from_button(1, " /a.bmp "), Some(BeepMapFileAction::Paste("/a.bmp".into())));
+        assert_eq!(BeepMapFileAction::from_button(2, "/a.bmp"), None);
+        assert_eq!(BeepMapFileAction::from_button(-1, "/a.bmp"), None);
+    }
+
+    #[test]
+    fn transistor_bass_row_tools_and_steps() {
+        let area = RectF::new(10.0, 20.0, 200.0, 30.0);
+        assert_eq!(transistor_bass_row_button(area, 0), RectF::new(11.5, 20.0, 97.0, 30.0));
+        assert_eq!(transistor_bass_row_button(area, 1).x, 111.5);
+        assert!(transistor_bass_row_is_read(area, 50.0, 35.0));
+        assert!(!transistor_bass_row_is_read(area, 150.0, 35.0));
+        assert!(!transistor_bass_row_is_read(area, 110.0, 35.0)); // the gap also reads WRITE, as in the C++
+        let tools = RectF::new(0.0, 0.0, 90.0, 60.0);
+        assert_eq!(TRANSISTOR_BASS_TOOLS, 3);
+        assert_eq!(transistor_bass_tool_cell(tools, 1.0, 1), RectF::new(2.0, 22.0, 86.0, 16.0));
+        assert_eq!(transistor_bass_tool_button(tools, 1.0, 45.0, 10.0), 0);
+        assert_eq!(transistor_bass_tool_button(tools, 1.0, 45.0, 30.0), 1);
+        assert_eq!(transistor_bass_tool_button(tools, 1.0, 45.0, 50.0), 2);
+        assert_eq!(transistor_bass_tool_button(tools, 1.0, 45.0, 20.0), -1); // between cells
+        assert_eq!(transistor_bass_tool_button(tools, 1.0, 1.0, 30.0), -1); // the 2 px margin
+        assert_eq!(TransistorBassTool::from_button(0), Some(TransistorBassTool::Clear));
+        assert_eq!(TransistorBassTool::Clear.octave_shift(), 0);
+        assert_eq!(TransistorBassTool::OctaveUp.octave_shift(), 1);
+        assert_eq!(TransistorBassTool::OctaveDown.octave_shift(), -1);
+        assert_eq!(TransistorBassTool::OctaveDown.caption(), "Oct −");
+        assert_eq!(TransistorBassTool::from_button(3), None);
+        assert_eq!(transistor_bass_steps_length(None), 16);
+        assert_eq!(transistor_bass_steps_length(Some(0)), 1);
+        assert_eq!(transistor_bass_steps_length(Some(25)), 16);
+        assert_eq!(transistor_bass_steps_length(Some(5)), 5);
+        assert!(transistor_bass_step_lit(4, 5));
+        assert!(!transistor_bass_step_lit(5, 5));
+    }
+
+    #[test]
+    fn dsl_key_at_follows_the_reduced_display() {
+        let area = RectF::new(0.0, 0.0, 300.0, 40.0);
+        // inner display (3, 3, 294, 34): cell 9.8 × 8.5
+        assert_eq!(dsl_key_at(area, 1.0, 4.0, 4.0), Some(0));
+        assert_eq!(dsl_key_at(area, 1.0, 13.0, 13.0), Some(31));
+        assert_eq!(dsl_key_at(area, 1.0, 296.0, 36.0), Some(119));
+        assert_eq!(dsl_key_at(area, 1.0, 1.0, 4.0), None); // the 3 px margin
+        assert_eq!(dsl_key_at(area, 1.0, 299.0, 39.0), None);
+        assert_eq!(dsl_key_at(area, 1.0, 4.0, 40.0), None);
+    }
+
+    #[test]
+    fn transistor_bass_program_and_row_paint_geometry() {
+        assert_eq!(transistor_bass_program_text(0, true, 0), "Program 1   sequencer on");
+        assert_eq!(transistor_bass_program_text(60, false, -2), "Program 61   sequencer off   transpose -2");
+        assert_eq!(transistor_bass_program_text(127, true, 3), "Program 128   sequencer on   transpose 3");
+        assert_eq!(transistor_bass_program_area(RectF::new(10.0, 20.0, 200.0, 30.0), 2.0), RectF::new(22.0, 20.0, 176.0, 30.0));
+        assert_eq!(transistor_bass_program_font_size(1.0), 11.0);
+        assert_eq!(transistor_bass_program_font_size(0.5), 9.0);
+        assert_eq!(transistor_bass_program_font_size(2.0), 22.0);
+        assert_eq!(TransistorBassRowKind::from_display("tbrowseqname"), Some(TransistorBassRowKind::SequenceName));
+        assert_eq!(TransistorBassRowKind::from_display("tbrowpatchname"), Some(TransistorBassRowKind::PatchName));
+        assert_eq!(TransistorBassRowKind::from_display("tbrowseqshared"), Some(TransistorBassRowKind::SequenceShared));
+        assert_eq!(TransistorBassRowKind::from_display("tbrowpatchshared"), Some(TransistorBassRowKind::PatchShared));
+        assert_eq!(TransistorBassRowKind::from_display("tbrowreadwrite"), Some(TransistorBassRowKind::ReadWrite));
+        assert_eq!(TransistorBassRowKind::from_display("tbseqtools"), None);
+        assert!(TransistorBassRowKind::PatchName.is_patch() && TransistorBassRowKind::PatchShared.is_patch());
+        assert!(!TransistorBassRowKind::SequenceName.is_patch() && !TransistorBassRowKind::ReadWrite.is_patch());
+        assert_eq!(transistor_bass_row_name_text(""), "(no name)");
+        assert_eq!(transistor_bass_row_name_text("Lead"), "Lead");
+        let area = RectF::new(0.0, 0.0, 200.0, 30.0);
+        assert_eq!(transistor_bass_row_name_area(area, 1.0), RectF::new(5.0, 0.0, 180.0, 30.0));
+        assert_eq!(transistor_bass_row_name_area(area, 2.0), RectF::new(10.0, 0.0, 160.0, 30.0));
+        assert_eq!(transistor_bass_share_dots(area, 2.0), [(181.0, 15.0), (191.0, 8.0), (191.0, 22.0)]);
+        assert_eq!(transistor_bass_shared_bar(RectF::new(0.0, 0.0, 100.0, 40.0), 1.0), RectF::new(2.0, 3.0, 96.0, 34.0));
+        assert!(!transistor_bass_shared_lit(0) && !transistor_bass_shared_lit(1));
+        assert!(transistor_bass_shared_lit(2) && transistor_bass_shared_lit(9));
+        assert_eq!(TRANSISTOR_BASS_READ_WRITE_CAPTIONS, ["READ", "WRITE"]);
+        assert!(!transistor_bass_row_button_lit(0, true));
+        assert!(transistor_bass_row_button_lit(1, true));
+        assert!(!transistor_bass_row_button_lit(1, false));
+        assert_eq!(transistor_bass_step_cell(RectF::new(0.0, 0.0, 320.0, 40.0), 1.0, 0), RectF::new(2.0, 4.0, 16.0, 32.0));
+        assert_eq!(transistor_bass_step_cell(RectF::new(0.0, 0.0, 320.0, 40.0), 1.0, 15).x, 302.0);
+    }
+
+    #[test]
+    fn transistor_bass_midi_and_list_paint_plan() {
+        let area = RectF::new(10.0, 10.0, 100.0, 40.0);
+        assert_eq!(transistor_bass_midi_cell(area, 2.0), RectF::new(12.0, 12.0, 96.0, 36.0));
+        assert_eq!(transistor_bass_midi_caption("tbseqmidicopy"), "Copy as MIDI");
+        assert_eq!(transistor_bass_midi_caption("tbseqmidiexport"), "Export MIDI...");
+        assert_eq!(transistor_bass_midi_font_size(RectF::new(0.0, 0.0, 10.0, 36.0), 1.0), 10.0);
+        assert_eq!(transistor_bass_midi_font_size(RectF::new(0.0, 0.0, 10.0, 12.0), 1.0), 8.0);
+        assert_eq!(transistor_bass_midi_font_size(RectF::new(0.0, 0.0, 10.0, 36.0), 2.0), 18.0);
+        assert_eq!(transistor_bass_tool_font_size(RectF::new(0.0, 0.0, 10.0, 40.0), 1.0), 10.0);
+        assert_eq!(transistor_bass_tool_font_size(RectF::new(0.0, 0.0, 10.0, 10.0), 1.0), 8.0);
+        assert_eq!(transistor_bass_tool_font_size(RectF::new(0.0, 0.0, 10.0, 100.0), 2.0), 20.0);
+        let names = vec![String::new(), "Lead".to_string()];
+        assert_eq!(transistor_bass_list_entry(&names, 0, 1), ("1  (no name)".into(), false));
+        assert_eq!(transistor_bass_list_entry(&names, 1, 1), ("2  Lead".into(), true));
+        assert_eq!(transistor_bass_list_entry(&names, 5, 1), ("6  (no name)".into(), false));
+        assert!(!transistor_bass_list_in_submenu(63));
+        assert!(transistor_bass_list_in_submenu(64) && transistor_bass_list_in_submenu(127));
+    }
+
+    #[test]
+    fn granulizer_wave_peaks_bars_and_labels() {
+        let mut left = vec![0.0f32; 800];
+        let mut right = vec![0.0f32; 800];
+        left[0] = 0.5;
+        left[799] = -2.0;
+        right[400] = 0.25;
+        let peaks = granulizer_peaks(&left, &right);
+        assert_eq!(peaks.len(), 400);
+        assert_eq!(peaks[0], 0.5);
+        assert_eq!(peaks[200], 0.25);
+        assert_eq!(peaks[399], 1.0); // clamped
+        assert!(granulizer_peaks(&[], &[]).is_empty());
+        // shorter than the column count: empty slices peak at 0, still 400 peaks
+        let sparse = granulizer_peaks(&[0.1], &[]);
+        assert_eq!(sparse.len(), 400);
+        assert_eq!(sparse[0], 0.1);
+        assert_eq!(sparse[200], 0.0);
+        // right channel past its end reads 0
+        let short = granulizer_peaks(&[0.3, -0.4], &[0.9]);
+        assert_eq!(short[0], 0.9);
+        assert_eq!(short[399], 0.4);
+        assert_eq!(granulizer_wave_area(RectF::new(0.0, 0.0, 100.0, 50.0), 1.0), RectF::new(4.0, 4.0, 92.0, 42.0));
+        assert!(granulizer_wave_shows_drop_text(""));
+        assert!(!granulizer_wave_shows_drop_text("a.wav"));
+        assert_eq!(GRANULIZER_DROP_TEXT, "Drop a sample here (or on the channel button)");
+        let area = RectF::new(10.0, 20.0, 300.0, 100.0);
+        let bars = granulizer_wave_bars(area, &[0.0, 0.5, 1.0]);
+        assert_eq!(bars.len(), 3);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(close(bars[0].x, 10.0) && close(bars[0].y, 70.0) && close(bars[0].w, 100.0) && close(bars[0].h, 1.0));
+        assert!(close(bars[1].x, 160.0) && close(bars[1].y, 46.0) && close(bars[1].h, 48.0));
+        assert!(close(bars[2].x, 310.0) && close(bars[2].y, 22.0) && close(bars[2].h, 96.0));
+        assert!(granulizer_wave_bars(area, &[]).is_empty());
+        assert_eq!(granulizer_start_line_x(area, 0.25), 85.0);
+        assert_eq!(granulizer_start_line_x(area, 0.0), 10.0);
+        assert_eq!(granulizer_filename_area(area, 2.0), RectF::new(10.0, 20.0, 300.0, 28.0));
+        assert_eq!(granulizer_file_name("a/b/c.wav"), "c.wav");
+        assert_eq!(granulizer_file_name("C:\\x\\y.bmp"), "y.bmp");
+        assert_eq!(granulizer_file_name("plain"), "plain");
+    }
+
+    #[test]
+    fn granulizer_grain_outlines_follow_the_knobs() {
+        assert_eq!(granulizer_grains_area(RectF::new(0.0, 0.0, 110.0, 60.0), 1.0), RectF::new(5.0, 5.0, 100.0, 50.0));
+        let area = RectF::new(0.0, 0.0, 200.0, 100.0);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        // total span 2*10 + 20 + 30 = 70 across 200 px
+        let g0 = granulizer_grain_points(area, 10.0, 20.0, 30.0, 0);
+        assert!(close(g0[0].0, 0.0) && close(g0[0].1, 100.0));
+        assert!(close(g0[1].0, 200.0 * 10.0 / 70.0) && close(g0[1].1, 0.0));
+        assert!(close(g0[2].0, 200.0 * 30.0 / 70.0) && close(g0[2].1, 0.0));
+        assert!(close(g0[3].0, 200.0 * 40.0 / 70.0) && close(g0[3].1, 100.0));
+        let g1 = granulizer_grain_points(area, 10.0, 20.0, 30.0, 1);
+        assert!(close(g1[0].0, 200.0 * 30.0 / 70.0)); // second grain starts one spacing later
+        assert!(close(g1[3].0, 200.0)); // and ends exactly at the span's end
+        // zero knobs: the total clamps to 1, both grains collapse to the left edge
+        let gz = granulizer_grain_points(area, 0.0, 0.0, 0.0, 1);
+        assert!(gz.iter().all(|p| close(p.0, 0.0)));
+        assert!(close(gz[1].1, 0.0) && close(gz[0].1, 100.0));
+    }
+
+    #[test]
+    fn three_osc_ranges_clamp_at_the_ends() {
+        assert_eq!(three_osc_range(20), (0, 64));
+        assert_eq!(three_osc_range(21), (0, 1));
+        assert_eq!(three_osc_range(999), (0, 1));
+        assert_eq!(three_osc_range(-1), (0, 128)); // (-1 + 1) % 7 == 0
+        assert_eq!(three_osc_range(0), (-64, 64)); // 1
+        assert_eq!(three_osc_range(5), (-50, 50)); // 6
+        assert_eq!(three_osc_range(6), (0, 128)); // wraps
     }
 }

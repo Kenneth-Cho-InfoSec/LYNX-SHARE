@@ -3,9 +3,9 @@
 //! `lynx_banks` registry (`Preset::apply`), one bank per engine kind.
 //!
 //! The bank *data* of an engine is here only when its state type is in this Rust workspace (PoiZone in
-//! `lynx-dsp-b`) or its state is a plain LYNX encoding (DX10). LYNX Model's bank is with its engine in
-//! `lynx-physmod`; the other banks' state encoders live with their engines, which are not ported yet, and stay in
-//! `PORTING.md`'s remaining list.
+//! `lynx-dsp-b`, Harmless and Toxic in `lynx-dsp-b`, FL Keys in `lynx-core-d`) or its state is a plain LYNX encoding
+//! (DX10, BeepMap, Kepler, ...). LYNX Model's bank is with its engine in `lynx-physmod`; the other banks' state
+//! encoders live with their engines, which are not ported yet, and stay in `PORTING.md`'s remaining list.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,16 +15,27 @@ use lynx_core::cowvector::CowVector;
 use lynx_core::song::{ChannelDef, InstrumentKind};
 use lynx_platform::lynx_banks;
 
+pub mod bank_states;
 pub mod bass_drum;
+pub mod beep_map;
 pub mod drum_synth;
+pub mod drumaxx;
+pub mod drumpad;
 pub mod dx10;
+pub mod fl_keys;
+pub mod fruit_kick;
 pub mod gms;
+pub mod harmless;
 pub mod kepler;
+pub mod lynx_drums;
 pub mod mini_synth;
 pub mod morphine;
+pub mod plucked;
 pub mod poi_zone;
+pub mod sakura;
 pub mod sawer;
 pub mod slayer;
+pub mod toxic;
 pub mod transistor_bass;
 pub mod trims;
 
@@ -178,5 +189,106 @@ pub(crate) fn floats_at(state: &[u8], at: usize, count: usize) -> Option<ParamTa
     Some(ParamTable::from_pairs((0..count).map(|i| {
         (i as i32, f32::from_le_bytes(state[at + 4 * i..at + 4 * i + 4].try_into().unwrap()))
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_param_table_keeps_the_last_value_per_index_in_order() {
+        let mut t = ParamTable::new();
+        assert!(t.is_empty());
+        t.set(2, 0.5);
+        t.set(0, 1.0);
+        t.set(2, 0.25); // overwritten
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.get(2), Some(0.25));
+        assert_eq!(t.get(9), None);
+        assert_eq!(t.iter().collect::<Vec<_>>(), vec![(0, 1.0), (2, 0.25)]);
+        let built: ParamTable = [(3, 3.0), (3, 4.0)].into_iter().collect();
+        assert_eq!(built.get(3), Some(4.0));
+    }
+
+    #[test]
+    fn sslf_floats_round_trip_through_floats_at() {
+        let state = sslf_floats(b"Syn4", &[0.5, -1.0, 2.0]);
+        assert_eq!(&state[0..4], b"SSLF");
+        assert_eq!(u32::from_le_bytes(state[4..8].try_into().unwrap()), 4 + 12);
+        assert_eq!(&state[8..12], b"Syn4");
+        let table = floats_at(&state, 12, 3).unwrap();
+        assert_eq!(table.iter().collect::<Vec<_>>(), vec![(0, 0.5), (1, -1.0), (2, 2.0)]);
+        assert!(floats_at(&state, 12, 4).is_none()); // past the end
+        assert!(floats_at(&state, 100, 1).is_none());
+        assert_eq!(floats_at(&state, 12, 0).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_own_data_paths_are_the_nativedata_table() {
+        // core/NativeData.cpp setOf: 13 engines, revision 1
+        for (kind, engine) in [
+            (InstrumentKind::Transistorbass, "transistorbass"),
+            (InstrumentKind::Minisynth, "minisynth"),
+            (InstrumentKind::Sawer, "sawer"),
+            (InstrumentKind::Bassdrum, "bassdrum"),
+            (InstrumentKind::Gms, "gms"),
+            (InstrumentKind::Morphine, "morphine"),
+            (InstrumentKind::Kepler, "kepler"),
+            (InstrumentKind::Toxic, "toxic"),
+            (InstrumentKind::Drumsynth, "drumsynth"),
+            (InstrumentKind::Boobass, "boobass"),
+            (InstrumentKind::Slayer, "slayer"),
+            (InstrumentKind::KeplerExo, "keplerexo"),
+            (InstrumentKind::Flkeys, "flkeys"),
+        ] {
+            assert_eq!(own_data_path(kind), format!("lynxdata:{engine}/1"), "{kind:?}");
+        }
+        assert_eq!(own_data_path(InstrumentKind::Dx10), "");
+
+        // a bank fills an empty path only: the channel's own file is kept (tests/Design168pTests.inc:230)
+        let mut c = ChannelDef::default();
+        own_path_if_empty(&mut c, InstrumentKind::Sawer);
+        assert_eq!(c.sample_path, "lynxdata:sawer/1");
+        let mut c = ChannelDef { sample_path: "keep".to_owned(), ..ChannelDef::default() };
+        own_path_if_empty(&mut c, InstrumentKind::Sawer);
+        assert_eq!(c.sample_path, "keep");
+    }
+
+    #[test]
+    fn dispatch_keeps_the_channels_own_settings_and_names_the_preset() {
+        // core/LynxBanks.cpp withPreset: the sound from the preset, the channel named after it, its own settings kept
+        fruit_kick::register();
+        assert!(lynx_banks::has_bank(InstrumentKind::Fruitkick));
+        let bank = lynx_banks::bank_of(InstrumentKind::Fruitkick).unwrap();
+        let mut mine = ChannelDef {
+            instrument: InstrumentKind::Fruitkick,
+            name: "Mine".to_owned(),
+            sample_path: "keep".to_owned(),
+            ..ChannelDef::default()
+        };
+        let loaded = lynx_banks::with_preset(&mine, 1).expect("a bank preset");
+        assert_eq!(loaded.instrument, InstrumentKind::Fruitkick);
+        assert_eq!(loaded.sample_path, "keep");
+        assert_eq!(loaded.name, bank[1].name);
+        assert!(lynx_banks::with_preset(&mine, -1).is_none());
+        assert!(lynx_banks::with_preset(&mine, bank.len() as i32).is_none());
+        // defaultChannel: the first preset under the engine's name
+        let def = lynx_banks::default_channel(InstrumentKind::Fruitkick, "Fruit Kick").unwrap();
+        assert_eq!(def.name, "Fruit Kick");
+        (bank[0].apply)(&mut mine);
+        assert_eq!(mine.plugin_state.vec().len(), 4 + 4 * 6);
+        assert_eq!(def.plugin_state.vec(), mine.plugin_state.vec());
+    }
+
+    #[test]
+    fn platform_presets_carry_name_category_and_tags() {
+        let presets = platform_presets(&fruit_kick::bank());
+        let deep = presets.iter().find(|p| p.name == "Deep 808").unwrap();
+        assert_eq!(deep.category, "Kick");
+        assert_eq!(deep.tags, vec!["kick".to_owned(), "analog".to_owned()]);
+        let mut c = ChannelDef::default();
+        (deep.apply)(&mut c);
+        assert_eq!(c.plugin_state.vec().len(), 4 + 4 * 6);
+    }
 }
 

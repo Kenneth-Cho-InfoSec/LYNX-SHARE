@@ -1,5 +1,7 @@
 //! WAV (RIFF WAVE) reader. The plain PCM / IEEE-float formats JUCE's `WavAudioFormat` hands the
 //! sample library: 8 / 16 / 24 / 32-bit integer and 32 / 64-bit float, mono or multi-channel.
+//! An integer depth with no decoder (12, 20, ...) comes back as silence frames, as
+//! `tools/WavReader.h` reads it.
 //! FL's Ogg-in-WAV samples (fmt tag 0x674F/0x6750/0x6751) are not PCM here; `sample_io` decodes
 //! them through the Ogg path.
 
@@ -28,7 +30,6 @@ struct Fmt {
     channels: usize,
     rate: u32,
     bits: u16,
-    block_align: u16,
     actual_tag: u16,
 }
 
@@ -39,23 +40,29 @@ fn parse_fmt(body: &[u8]) -> Option<Fmt> {
     let tag = le16(body, 0);
     let channels = le16(body, 2) as usize;
     let rate = le32(body, 4);
-    let block_align = le16(body, 12);
     let bits = le16(body, 14);
     let mut actual_tag = tag;
-    if tag == FMT_EXTENSIBLE && body.len() >= 40 {
-        // WAVEFORMATEXTENSIBLE: first two bytes of the SubFormat GUID hold the real format tag.
+    if tag == FMT_EXTENSIBLE {
+        // WAVEFORMATEXTENSIBLE: JUCE needs the whole 40-byte body, and the first two bytes of the
+        // SubFormat GUID hold the real format tag. A shorter chunk is refused, not read as PCM.
+        if body.len() < 40 {
+            return None;
+        }
         actual_tag = le16(body, 24);
         // Valid bits per sample sits at 18, but the container size in `bits` is what matters for
         // reading frames; keep `bits` (container).
     }
-    Some(Fmt {
-        tag,
-        channels,
-        rate,
-        bits,
-        block_align,
-        actual_tag,
-    })
+    Some(Fmt { tag, channels, rate, bits, actual_tag })
+}
+
+/// What [`read_sample`] decodes. A non-PCM code is refused; an integer PCM depth it lacks is read
+/// as silence (see [`decode`]).
+fn is_supported(fmt: &Fmt) -> bool {
+    match fmt.actual_tag {
+        FMT_PCM => matches!(fmt.bits, 8 | 16 | 24 | 32),
+        FMT_FLOAT => matches!(fmt.bits, 32 | 64),
+        _ => false,
+    }
 }
 
 fn read_sample(data: &[u8], at: usize, bytes: usize, bits: u16, actual_tag: u16) -> Option<f32> {
@@ -98,40 +105,18 @@ pub fn decode(d: &[u8]) -> Option<DecodedAudio> {
         let body_end = body_start.saturating_add(size).min(d.len());
         let body = &d[body_start..body_end];
         if id == b"fmt " {
-            fmt = parse_fmt(body);
-        } else if id == b"data" {
-            data = Some((body_start, body_end - body_start));
-            // keep scanning not needed; but some files put fmt after data rarely — be safe.
-            if fmt.is_some() {
-                break;
+            // A truncated `fmt ` is ignored, keeping the last complete one (JUCE and tools/WavReader.h
+            // both skip a chunk they cannot parse), but the last complete one wins.
+            if let Some(parsed) = parse_fmt(body) {
+                fmt = Some(parsed);
             }
+        } else if id == b"data" {
+            // JUCE and tools/WavReader.h keep scanning and the LAST data chunk wins.
+            data = Some((body_start, body_end - body_start));
         }
         pos = body_start.saturating_add(size).saturating_add(size & 1);
         if pos <= 12 {
             break;
-        }
-    }
-    // If we broke early on data before fmt, continue scanning for fmt.
-    if fmt.is_none() || data.is_none() {
-        let mut pos = 12usize;
-        while pos + 8 <= d.len() {
-            let id = &d[pos..pos + 4];
-            let size = le32(d, pos + 4) as usize;
-            let body_start = pos + 8;
-            let body_end = body_start.saturating_add(size).min(d.len());
-            let body = &d[body_start..body_end];
-            if id == b"fmt " && fmt.is_none() {
-                fmt = parse_fmt(body);
-            } else if id == b"data" && data.is_none() {
-                data = Some((body_start, body_end - body_start));
-            }
-            if fmt.is_some() && data.is_some() {
-                break;
-            }
-            pos = body_start.saturating_add(size).saturating_add(size & 1);
-            if pos <= 12 {
-                break;
-            }
         }
     }
     let fmt = fmt?;
@@ -143,15 +128,26 @@ pub fn decode(d: &[u8]) -> Option<DecodedAudio> {
         // FL's Ogg-in-WAV: not PCM; sample_io handles it.
         return None;
     }
+    // Before any frame is read: a non-PCM code is refused even when the data chunk is empty (the
+    // C++ readers create no reader at all for it).
+    if fmt.actual_tag != FMT_PCM && fmt.actual_tag != FMT_FLOAT {
+        return None;
+    }
+    // tools/WavReader.h reads an integer depth it has no decoder for (12, 20, ...) as silence: its
+    // `read` returns 0.0f for it, and the frame count still comes from bits / 8. Match that. A
+    // sub-byte depth would divide by zero there, so refuse it. IEEE-float depths other than 32 / 64
+    // are refused too (JUCE's reader does) instead of being read as integers.
+    let decodable = is_supported(&fmt);
+    let silence = fmt.actual_tag == FMT_PCM && !decodable;
+    if !decodable && !silence {
+        return None;
+    }
     let bytes_per_sample = (fmt.bits / 8) as usize;
     if bytes_per_sample == 0 {
         return None;
     }
-    let frame_bytes = if fmt.block_align as usize >= fmt.channels * bytes_per_sample {
-        fmt.block_align as usize
-    } else {
-        fmt.channels * bytes_per_sample
-    };
+    // JUCE and the tools reader size a frame from channels × bytes, not nBlockAlign.
+    let frame_bytes = fmt.channels * bytes_per_sample;
     if frame_bytes == 0 {
         return None;
     }
@@ -160,7 +156,11 @@ pub fn decode(d: &[u8]) -> Option<DecodedAudio> {
     for f in 0..frames {
         for c in 0..fmt.channels {
             let at = data_off + f * frame_bytes + c * bytes_per_sample;
-            let v = read_sample(d, at, bytes_per_sample, fmt.bits, fmt.actual_tag)?;
+            let v = if silence {
+                0.0
+            } else {
+                read_sample(d, at, bytes_per_sample, fmt.bits, fmt.actual_tag)?
+            };
             out[c].push(v);
         }
     }
@@ -335,6 +335,209 @@ mod tests {
         for cut in [0, 4, 12, 20, 40, 60, full.len() / 2, full.len() - 1] {
             let _ = decode(&full[..cut.min(full.len())]);
         }
+    }
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() & 1 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn riff(chunks: Vec<u8>) -> Vec<u8> {
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&chunks);
+        out
+    }
+
+    fn fmt_body(tag: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+        let block = (channels * bits / 8) as u16;
+        let mut b = Vec::new();
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * block as u32).to_le_bytes());
+        b.extend_from_slice(&block.to_le_bytes());
+        b.extend_from_slice(&bits.to_le_bytes());
+        b
+    }
+
+    fn wav(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let mut chunks = chunk(b"fmt ", &fmt_body(tag, channels, rate, bits));
+        chunks.extend(chunk(b"data", data));
+        riff(chunks)
+    }
+
+    #[test]
+    fn refuses_malformed_headers() {
+        assert!(decode(&[]).is_none());
+        assert!(decode(b"RIFF").is_none());
+        assert!(decode(b"RIFF\0\0\0\0WAVE").is_none());
+
+        // a fmt chunk truncated below its 16-byte minimum
+        let mut chunks = chunk(b"fmt ", &[1, 0, 1, 0]);
+        chunks.extend(chunk(b"data", &[0, 0]));
+        assert!(decode(&riff(chunks)).is_none());
+
+        // zero channels / rate / bit depth
+        assert!(decode(&wav(1, 0, 44100, 16, &[0, 0])).is_none());
+        assert!(decode(&wav(1, 1, 0, 16, &[0, 0])).is_none());
+        assert!(decode(&wav(1, 1, 44100, 0, &[0, 0])).is_none());
+    }
+
+    #[test]
+    fn an_unsupported_pcm_depth_reads_as_silence_like_the_tools_reader() {
+        // tools/WavReader.h: bits / 8 bytes per sample, and read() returns 0.0f for 12 bits.
+        let d = decode(&wav(1, 1, 44100, 12, &[0x10, 0x20, 0x30])).expect("12-bit yields frames");
+        assert_eq!((d.frames(), d.bits_per_sample), (3, 12));
+        assert!(d.channels[0].iter().all(|&v| v == 0.0));
+
+        // stereo: one frame is two bytes
+        let d = decode(&wav(1, 2, 44100, 12, &[1, 2, 3, 4, 5, 6])).expect("12-bit stereo");
+        assert_eq!((d.frames(), d.num_channels()), (3, 2));
+        assert!(d.channels.iter().all(|c| c.iter().all(|&v| v == 0.0)));
+
+        // 20-bit: two bytes per sample, still silence
+        let d = decode(&wav(1, 1, 44100, 20, &[0xFF; 8])).expect("20-bit");
+        assert_eq!(d.frames(), 4);
+        assert!(d.channels[0].iter().all(|&v| v == 0.0));
+
+        // an empty data chunk: a reader with no frames
+        let d = decode(&wav(1, 1, 44100, 12, &[])).expect("12-bit, empty data");
+        assert_eq!(d.frames(), 0);
+
+        // a sub-byte depth would divide by zero in the C++ reader: refused
+        assert!(decode(&wav(1, 1, 44100, 4, &[0; 4])).is_none());
+    }
+
+    #[test]
+    fn refuses_non_pcm_format_codes_even_without_samples() {
+        for tag in [2u16, 6, 0x11, 0x55] {
+            assert!(decode(&wav(tag, 1, 44100, 16, &[0, 0])).is_none(), "tag {tag:#x}");
+            // an empty data chunk used to slip through: no sample was ever read
+            assert!(decode(&wav(tag, 1, 44100, 16, &[])).is_none(), "tag {tag:#x}, empty data");
+        }
+        // FL's Ogg-in-WAV is not PCM either
+        assert!(decode(&wav(0x674F, 1, 44100, 16, &[])).is_none());
+        assert!(decode(&wav(0x674F, 1, 44100, 16, &[0, 0])).is_none());
+    }
+
+    #[test]
+    fn refuses_a_short_extensible_fmt() {
+        // WAVE_FORMAT_EXTENSIBLE with a 16-byte fmt body: JUCE refuses it (needs 40).
+        assert!(decode(&wav(0xFFFE, 1, 44100, 16, &[0, 0])).is_none());
+
+        // the full 40-byte form with a PCM subformat decodes
+        let mut fmt = fmt_body(0xFFFE, 1, 44100, 16);
+        fmt.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+        fmt.extend_from_slice(&4u32.to_le_bytes()); // channel mask
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // subformat GUID: PCM
+        fmt.extend_from_slice(&[0u8; 14]);
+        let mut chunks = chunk(b"fmt ", &fmt);
+        chunks.extend(chunk(b"data", &[0, 0, 1, 0]));
+        let d = decode(&riff(chunks)).expect("extensible PCM decodes");
+        assert_eq!(d.frames(), 2);
+    }
+
+    #[test]
+    fn skips_unknown_and_odd_sized_chunks() {
+        let mut chunks = chunk(b"JUNK", &[1, 2, 3]); // odd size, padded
+        let mut fmt = fmt_body(1, 1, 44100, 16);
+        fmt.push(0xAA); // odd fmt size: 17 bytes, still parseable
+        chunks.extend(chunk(b"fmt ", &fmt));
+        chunks.extend(chunk(b"LIST", &[0; 5]));
+        chunks.extend(chunk(b"data", &[0, 0, 1, 0]));
+        let d = decode(&riff(chunks)).expect("decodes around unknown / odd chunks");
+        assert_eq!(d.frames(), 2);
+    }
+
+    #[test]
+    fn truncated_and_oversized_chunks_use_what_is_present() {
+        // data claims 100 bytes but only 3 follow
+        let mut chunks = chunk(b"fmt ", &fmt_body(1, 1, 44100, 16));
+        chunks.extend_from_slice(b"data");
+        chunks.extend_from_slice(&100u32.to_le_bytes());
+        chunks.extend_from_slice(&[0, 0, 1]);
+        let d = decode(&riff(chunks)).expect("decodes the present bytes");
+        assert_eq!(d.frames(), 1); // 3 bytes / 2
+
+        // data claims 0xFFFFFFFF bytes
+        let mut chunks = chunk(b"fmt ", &fmt_body(1, 1, 44100, 16));
+        chunks.extend_from_slice(b"data");
+        chunks.extend_from_slice(&u32::MAX.to_le_bytes());
+        chunks.extend_from_slice(&[0, 0, 1, 0, 2, 0]);
+        let d = decode(&riff(chunks)).expect("decodes the present bytes");
+        assert_eq!(d.frames(), 3);
+    }
+
+    #[test]
+    fn last_data_chunk_wins_like_juce_and_the_tools_reader() {
+        // Both scan every chunk and overwrite on each `data`; the last one is the audio.
+        let mut chunks = chunk(b"fmt ", &fmt_body(1, 1, 44100, 16));
+        chunks.extend(chunk(b"data", &[0, 0, 1, 0]));
+        chunks.extend(chunk(b"data", &[2, 0]));
+        let d = decode(&riff(chunks)).expect("decode");
+        assert_eq!(d.frames(), 1);
+        assert!((d.channels[0][0] - 2.0 / 32768.0).abs() < 1e-9);
+
+        // data before fmt, then another data: still the last data chunk
+        let mut chunks = chunk(b"data", &[0, 0]);
+        chunks.extend(chunk(b"fmt ", &fmt_body(1, 1, 44100, 16)));
+        chunks.extend(chunk(b"data", &[1, 0]));
+        let d = decode(&riff(chunks)).expect("decode");
+        assert_eq!(d.frames(), 1);
+        assert!((d.channels[0][0] - 1.0 / 32768.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_truncated_fmt_keeps_the_last_complete_one() {
+        // A `fmt ` shorter than 16 bytes is skipped, not read as a format that clears the earlier one.
+        let mut chunks = chunk(b"fmt ", &fmt_body(1, 1, 44100, 16));
+        chunks.extend(chunk(b"fmt ", &[1, 0, 1, 0]));
+        chunks.extend(chunk(b"data", &[1, 0, 2, 0]));
+        let d = decode(&riff(chunks)).expect("keeps the complete fmt");
+        assert_eq!((d.frames(), d.sample_rate), (2, 44100.0));
+        assert!((d.channels[0][1] - 2.0 / 32768.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn known_sample_arrays_across_depths_and_channels() {
+        // 24-bit mono, 96 kHz: sign extension and the 2^23 scale.
+        let data = [0x01, 0x00, 0x00, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF];
+        let d = decode(&wav(1, 1, 96000, 24, &data)).expect("24-bit");
+        assert_eq!((d.sample_rate, d.num_channels(), d.frames()), (96000.0, 1, 4));
+        let want = [1.0 / 8_388_608.0, 8_388_607.0 / 8_388_608.0, -1.0, -1.0 / 8_388_608.0];
+        for (got, want) in d.channels[0].iter().zip(want) {
+            assert!((got - want).abs() < 1e-9, "{got} != {want}");
+        }
+
+        // 32-bit stereo, 48 kHz: full-scale, minimum, zero and half-scale.
+        let mut data = Vec::new();
+        for v in [i32::MAX, i32::MIN, 0, 1 << 30, -(1 << 30), 1] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let d = decode(&wav(1, 2, 48000, 32, &data)).expect("32-bit stereo");
+        assert_eq!((d.sample_rate, d.num_channels(), d.frames()), (48000.0, 2, 3));
+        assert!((d.channels[0][0] - i32::MAX as f32 / 2_147_483_648.0).abs() < 1e-9);
+        assert_eq!(d.channels[1][0], -1.0);
+        assert_eq!(d.channels[0][1], 0.0);
+        assert_eq!(d.channels[1][1], 0.5);
+        assert_eq!(d.channels[0][2], -0.5);
+        assert!((d.channels[1][2] - 1.0 / 2_147_483_648.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn data_before_fmt_still_decodes() {
+        let mut chunks = chunk(b"data", &[0, 0, 1, 0]);
+        chunks.extend(chunk(b"fmt ", &fmt_body(1, 1, 44100, 16)));
+        let d = decode(&riff(chunks)).expect("decodes");
+        assert_eq!(d.frames(), 2);
     }
 
     #[test]

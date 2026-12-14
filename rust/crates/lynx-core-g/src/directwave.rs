@@ -325,7 +325,7 @@ pub fn wav_of(z: &Zone) -> Vec<u8> {
     w[22..24].copy_from_slice(&(ch as u16).to_le_bytes());
     w[24..28].copy_from_slice(&rate.to_le_bytes());
     w[28..32].copy_from_slice(&(rate * (ch * bytes) as u32).to_le_bytes());
-    w[32..34].copy_from_slice(&(ch * bytes as u16).to_le_bytes());
+    w[32..34].copy_from_slice(&((ch * bytes) as u16).to_le_bytes());
     w[34..36].copy_from_slice(&(bytes as u16 * 8).to_le_bytes());
     w[36..40].copy_from_slice(b"data"); w[40..44].copy_from_slice(&(data as u32).to_le_bytes());
     for i in 0..frames { for c in 0..ch {
@@ -451,7 +451,7 @@ mod tests {
         let mut z = Zone { trigger: 1, switch_low: 24, switch_high: 35, switch_default: 24, release_decay: 0.1, ..Default::default() };
         z.lynx = true;
         let body = lynx_zone_record(&z);
-        let mut zone = parse_zone(&chunk(3, &{ let mut v = chunk(LYNX_ZONE_RECORD, &body); v }));
+        let mut zone = parse_zone(&chunk(LYNX_ZONE_RECORD, &body));
         assert_eq!((zone.trigger, zone.switch_low, zone.switch_high, zone.release_decay), (1, 24, 35, 0.1));
         assert!(is_pcm16_wav(&make_wav16()));
     }

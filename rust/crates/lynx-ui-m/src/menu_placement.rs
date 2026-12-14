@@ -163,6 +163,77 @@ mod tests {
         );
     }
 
+    /// Derived from `tests/Menus168zTests.inc` (`menus168z2_reporter_layout_with_scales`): the real layouts at every
+    /// UI zoom stay on their monitor, and a phantom 0,0 copy of a monitor touching no other does not pull a menu onto
+    /// the primary.
+    #[test]
+    fn menus168z2_reporter_layout_with_scales() {
+        // `k`: JUCE's logical coordinates = X pixels / k (k = JUCE's scale: the monitor scale it reads, times the UI zoom)
+        let scaled = |d: &[Box], k: f64| -> Vec<Box> {
+            d.iter()
+                .map(|b| {
+                    Box::new(
+                        (b.x as f64 / k) as i32,
+                        (b.y as f64 / k) as i32,
+                        (b.w as f64 / k) as i32,
+                        (b.h as f64 / k) as i32,
+                    )
+                })
+                .collect()
+        };
+        let layouts: [&[Box]; 3] = [
+            // "Apply scaling themselves" (Plasma's default): X pixels = logical x 1.15, the 100 % monitor drawn 2208 x 1242
+            &[Box::new(0, 0, 2560, 1440), Box::new(2560, 0, 2208, 1242), Box::new(309, 1440, 1920, 1080)],
+            // "Scaled by the system": X pixels = KDE's logical pixels
+            &[Box::new(0, 0, 2226, 1252), Box::new(2226, 0, 1920, 1080), Box::new(269, 1252, 1670, 939)],
+            // JUCE reading 1 for the 27" monitors and 2 for a dense laptop panel below (round(dpi / 96) per output)
+            &[Box::new(0, 0, 2560, 1440), Box::new(2560, 0, 1920, 1080), Box::new(309, 1440, 960, 540)],
+        ];
+        for zoom in [1.0, 1.15, 1.25, 2.0] {
+            // LYNX's UI zoom (JUCE's global scale)
+            for physical in layouts {
+                let displays = scaled(physical, zoom);
+                for (m, &screen) in displays.iter().enumerate() {
+                    // a window's two-column menu near the monitor's bottom right (Channel Rack of an undocked window)
+                    let root_w = 800.min(screen.w / 2);
+                    let root_h = 640.min(screen.h * 2 / 3);
+                    let root = Box::new(
+                        screen.x + screen.w - root_w - 10,
+                        screen.y + screen.h - root_h - 10,
+                        root_w,
+                        root_h,
+                    );
+                    assert_eq!(display_for(&displays, root), m as i32);
+                    // the chain: Automate MIDI controller > MIDI CC 0-31 > MIDI CC #nn, each one beside the previous
+                    let mut parent = root;
+                    for level in 0..3 {
+                        let h = (if level == 1 { 32 * 23 } else { 9 * 23 }).min(screen.h);
+                        let mut row = 0;
+                        while row * 23 + 23 <= parent.h {
+                            let item = Box::new(parent.x + 4, parent.y + 4 + row * 23, parent.w - 8, 23);
+                            let s = place_submenu(parent, item, 380, h, 4, screen);
+                            assert!(s.x >= screen.x && s.x + s.w <= screen.x + screen.w);
+                            assert!(s.y >= screen.y && s.y + s.h <= screen.y + screen.h);
+                            row += 7;
+                        }
+                        parent = place_submenu(
+                            parent,
+                            Box::new(parent.x + 4, parent.y + parent.h / 2, parent.w - 8, 23),
+                            380,
+                            h,
+                            4,
+                            screen,
+                        );
+                    }
+                }
+            }
+        }
+        // a phantom JUCE 8.0.4 made of a monitor touching no other: a root menu on the real right monitor is not pulled
+        // onto the primary by a 0,0 copy
+        let with_gap = [Box::new(0, 0, 2560, 1440), Box::new(2562, 0, 2208, 1242)];
+        assert_eq!(display_for(&with_gap, Box::new(3000, 400, 600, 400)), 1);
+    }
+
     #[test]
     fn dancefix190cj_submenu_next_to_its_item() {
         let screen = Box::new(0, 0, 1920, 1040);

@@ -141,13 +141,12 @@ mod linux {
     fn via_rtkit(tid: i32, wanted: i32) -> Option<i32> {
         const DEST: &str = "org.freedesktop.RealtimeKit1";
         const PATH: &str = "/org/freedesktop/RealtimeKit1";
-        let max = property("system", DEST, PATH, DEST, "MaxRealtimePriority")?;
+        let max = property("system", DEST, PATH, DEST, "MaxRealtimePriority").unwrap_or(20);
         if max <= 0 {
             return None;
         }
-        if let Some(usec) = property("system", DEST, PATH, DEST, "RTTimeUSecMax") {
-            super::limit_rt_time(usec as i64);
-        }
+        let usec = property("system", DEST, PATH, DEST, "RTTimeUSecMax").unwrap_or(200_000);
+        super::limit_rt_time(usec as i64);
         let priority = wanted.clamp(1, max);
         dbus_send("system", DEST, PATH, &format!("{DEST}.MakeThreadRealtime"), &[format!("uint64:{tid}"), format!("uint32:{priority}")])?;
         Some(priority)
@@ -157,13 +156,12 @@ mod linux {
         const DEST: &str = "org.freedesktop.portal.Desktop";
         const PATH: &str = "/org/freedesktop/portal/desktop";
         const IFACE: &str = "org.freedesktop.portal.Realtime";
-        let max = property("session", DEST, PATH, IFACE, "MaxRealtimePriority")?;
+        let max = property("session", DEST, PATH, IFACE, "MaxRealtimePriority").unwrap_or(0);
         if max <= 0 {
             return None;
         }
-        if let Some(usec) = property("session", DEST, PATH, IFACE, "RTTimeUSecMax") {
-            super::limit_rt_time(usec as i64);
-        }
+        let usec = property("session", DEST, PATH, IFACE, "RTTimeUSecMax").unwrap_or(200_000);
+        super::limit_rt_time(usec as i64);
         let priority = wanted.clamp(1, max);
         dbus_send(
             "session",

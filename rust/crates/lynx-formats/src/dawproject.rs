@@ -483,8 +483,22 @@ impl<'a> Import<'a> {
         self.row_of.insert(id.clone(), row);
 
         if let Some(ch) = &channel {
-            let volume = ch.child("Volume").map(|v| gain_of_volume(elem_value(&v, 1.0), &v.attr("unit"), 2.0)).unwrap_or(1.0);
-            let pan = ch.child("Pan").map(|v| elem_value(&v, 0.0)).unwrap_or(0.0);
+            // The model's volume is FL's fader position, as DawProject.cpp's faderPosition (gain).
+            let volume = ch
+                .child("Volume")
+                .map(|v| crate::band_import::fader_position(gain_of_volume(elem_value(&v, 1.0), &v.attr("unit"), 2.0).min(crate::band_import::MAX_FADER_GAIN as f64) as f32))
+                .unwrap_or(1.0);
+            let pan = ch
+                .child("Pan")
+                .map(|v| {
+                    pan_of_value(
+                        elem_value(&v, 0.0),
+                        &v.attr("unit"),
+                        num_attr(&v, "min", -1.0),
+                        num_attr(&v, "max", 1.0),
+                    )
+                })
+                .unwrap_or(0.0);
             let muted = ch.child("Mute").map(|v| v.has_attr("value") && v.attr("value") == "true").unwrap_or(false);
             sink.set_mixer_insert(MixerInsertInfo {
                 index: insert,
@@ -500,6 +514,9 @@ impl<'a> Import<'a> {
             if let Some(devices) = ch.child("Devices") {
                 let instrument = self.read_devices(sink, &devices, insert, notes, &name);
                 if notes {
+                    if instrument.is_none() {
+                        report.unsupported("Notes track without an instrument", 1);
+                    }
                     let channel = sink.add_channel(ChannelInfo {
                         name: name.clone(),
                         instrument,
@@ -518,39 +535,43 @@ impl<'a> Import<'a> {
         }
     }
 
-    fn read_timeline(&mut self, sink: &mut MemoryProject, report: &mut FlpImportReport, e: &Element, track_id: &str) {
+    fn read_timeline(&mut self, sink: &mut MemoryProject, report: &mut FlpImportReport, e: &Element, track_id: &str, time_unit: &str) {
         let track = if e.has_attr("track") { e.attr("track") } else { track_id.to_string() };
-        match e.name() {
-            "Lanes" | "Lane" | "Clips" | "Clip" | "Warps" | "Points" | "Markers" | "Audio" | "Notes" => {}
-            _ => {}
-        }
         if e.name() == "Lanes" || e.name() == "Lane" {
+            let unit = if e.has_attr("timeUnit") { e.attr("timeUnit") } else { time_unit.to_string() };
             for c in e.children("") {
-                self.read_timeline(sink, report, &c, &track);
+                self.read_timeline(sink, report, &c, &track, &unit);
             }
             return;
         }
         if e.name() == "Clips" {
             for c in e.children("Clip") {
-                self.read_timeline(sink, report, &c, &track);
+                self.read_timeline(sink, report, &c, &track, time_unit);
             }
             return;
         }
         if e.name() == "Clip" {
-            let time = num_attr(e, "time", 0.0);
+            // A lane's time unit applies to the clip's times (DAWproject's Lanes timeUnit="seconds").
+            let to_beats = |v: f64| if time_unit == "seconds" { v * self.bpm / 60.0 } else { v };
+            let time = to_beats(num_attr(e, "time", 0.0));
             let mut duration = num_attr(e, "duration", -1.0);
             if duration < 0.0 {
                 duration = num_attr(e, "playStop", 0.0) - num_attr(e, "playStart", 0.0);
             }
+            duration = to_beats(duration);
+            let play_start_beats = to_beats(num_attr(e, "playStart", 0.0));
+            let fade_unit = if e.has_attr("fadeTimeUnit") { e.attr("fadeTimeUnit") } else { time_unit.to_string() };
+            let bpm = self.bpm;
+            let to_beats_fade = |v: f64| if fade_unit == "seconds" { v * bpm / 60.0 } else { v };
             let content = e.children("").into_iter().next();
             let Some(content) = content else { return };
             // The clip fields the content element does not carry.
             let clip_extra = |c: &mut ClipInfo| {
-                c.offset = (num_attr(e, "playStart", 0.0) * 960.0).round() as i64;
+                c.offset = (play_start_beats * 960.0).round() as i64;
                 c.muted = e.attr("enable") == "false";
                 c.gain = num_attr(e, "gain", 1.0) as f32;
-                c.fade_in = (num_attr(e, "fadeInTime", 0.0) * 960.0) as i64;
-                c.fade_out = (num_attr(e, "fadeOutTime", 0.0) * 960.0) as i64;
+                c.fade_in = (to_beats_fade(num_attr(e, "fadeInTime", 0.0)) * 960.0) as i64;
+                c.fade_out = (to_beats_fade(num_attr(e, "fadeOutTime", 0.0)) * 960.0) as i64;
                 c.pitch = num_attr(e, "pitch", 0.0) as f32;
                 c.stretch = num_attr(e, "stretch", 1.0);
                 c.reversed = e.attr("reversed") == "true";
@@ -592,14 +613,13 @@ impl<'a> Import<'a> {
                         }
                         pattern.sort_notes();
                         let pid = sink.add_pattern(pattern);
-                        let play_start = num_attr(e, "playStart", 0.0);
                         let has_loop = e.has_attr("loopStart") && e.has_attr("loopEnd");
                         let passes = passes_of(
                             duration,
-                            play_start,
+                            play_start_beats,
                             has_loop,
-                            num_attr(e, "loopStart", 0.0),
-                            num_attr(e, "loopEnd", 0.0),
+                            to_beats(num_attr(e, "loopStart", 0.0)),
+                            to_beats(num_attr(e, "loopEnd", 0.0)),
                         );
                         for pass in passes {
                             let mut clip = ClipInfo {
@@ -756,6 +776,7 @@ pub fn import_daw_project_into<S: ProjectSink>(
         info.key_root = t.attr("LynxKeyRoot").parse().unwrap_or(-1);
         info.key_minor = t.attr("LynxKeyMinor") == "true";
     }
+    let bpm = info.bpm;
     sink.set_info(info);
 
     // The MemoryProject-only helpers of the importer (effects on inserts) need the concrete sink; the
@@ -772,7 +793,7 @@ pub fn import_daw_project_into<S: ProjectSink>(
         archive: &reader,
         patterns: BTreeMap::new(),
     };
-    imp.bpm = 120.0;
+    imp.bpm = bpm;
     if let Some(master) = root.child("Structure").and_then(|s| s.children("").into_iter().find(|c| c.name() == "Channel" && c.attr("role") == "master")) {
         imp.insert_of_channel.insert(master.attr("id"), 0);
     }
@@ -791,10 +812,37 @@ pub fn import_daw_project_into<S: ProjectSink>(
     }
     if let Some(arrangement) = root.child("Arrangement") {
         if let Some(lanes) = arrangement.child("Lanes") {
-            imp.read_timeline(&mut memory, &mut report, &lanes, "");
+            imp.read_timeline(&mut memory, &mut report, &lanes, "", "");
         }
         if let Some(markers) = arrangement.child("Markers") {
-            imp.read_timeline(&mut memory, &mut report, &markers, "");
+            imp.read_timeline(&mut memory, &mut report, &markers, "", "");
+        }
+        // Tempo automation is LYNX's tempo lane; meter changes are time-signature markers.
+        if let Some(tempo) = arrangement.child("TempoAutomation") {
+            let mut points: Vec<(i64, f32)> = tempo
+                .children("RealPoint")
+                .iter()
+                .map(|p| {
+                    let bpm = num_attr(p, "value", 120.0).clamp(10.0, 522.0);
+                    (((num_attr(p, "time", 0.0)) * 960.0).round() as i64, ((bpm - 10.0) / 512.0) as f32)
+                })
+                .collect();
+            points.sort_by_key(|p| p.0);
+            if !points.is_empty() {
+                memory.add_automation(AutomationLane { channel: 0, name: "Tempo".into(), target: AutomationTarget::Tempo, muted: false, points });
+            }
+        }
+        if let Some(meter) = arrangement.child("TimeSignatureAutomation") {
+            for p in meter.children("TimeSignaturePoint") {
+                memory.add_marker(crate::model::MarkerInfo {
+                    tick: (num_attr(&p, "time", 0.0) * 960.0).round() as i64,
+                    name: String::new(),
+                    action: crate::model::MarkerAction::TimeSignature,
+                    numerator: num_attr(&p, "numerator", 4.0) as i32,
+                    denominator: num_attr(&p, "denominator", 4.0) as i32,
+                    arrangement: 0,
+                });
+            }
         }
         if let Some(sections) = arrangement.child("Sections") {
             for s in sections.children("Section") {
@@ -915,10 +963,11 @@ pub fn to_xml(song: &dyn crate::model::ProjectSource) -> (String, String) {
         let colour = insert.map(|m| m.colour).filter(|c| *c != 0).map(|c| format!(" color=\"#{:06x}\"", c & 0xFF_FFFF)).unwrap_or_default();
         p.push_str(&format!("<Track id=\"t{i}\" name=\"{}\" contentType=\"{}\"{colour}>\n", xml_escape(&track.name), content));
         p.push_str(&format!("<Channel id=\"c{i}\" name=\"{}\" role=\"regular\">\n", xml_escape(&track.name)));
+        // DAWproject carries a linear gain and a normalized pan; the model a fader position and -1..1.
         p.push_str(&format!(
-            "<Volume value=\"{}\"/><Pan value=\"{}\"/><Mute value=\"{}\"/>\n",
-            insert.map(|m| m.volume).unwrap_or(1.0),
-            insert.map(|m| m.pan).unwrap_or(0.0),
+            "<Volume value=\"{}\" unit=\"linear\" min=\"0\" max=\"2\"/><Pan value=\"{}\" unit=\"normalized\" min=\"0\" max=\"1\"/><Mute value=\"{}\"/>\n",
+            crate::band_import::fader_gain(insert.map(|m| m.volume).unwrap_or(1.0)),
+            (insert.map(|m| m.pan).unwrap_or(0.0) + 1.0) * 0.5,
             insert.map(|m| m.muted).unwrap_or(false)
         ));
         p.push_str("<Devices>\n");
@@ -1162,6 +1211,41 @@ mod tests {
         assert!(serum.map(|e| e.enabled).unwrap_or(true));
     }
 
+    fn zip_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let entries: Vec<zip::NewEntry> = files.iter().map(|(n, d)| zip::NewEntry { name: n.to_string(), data: d.to_vec() }).collect();
+        zip::write(&entries).unwrap()
+    }
+
+    // DawProject190jfTests.inc dawproject190jf_robustness
+    #[test]
+    fn broken_projects_fail_cleanly() {
+        let fails = |bytes: &[u8]| {
+            let e = import_daw_project(bytes).unwrap_err();
+            !e.is_empty()
+        };
+        assert!(fails(&[]));
+        assert!(fails(b"this is not a zip file at all, just text"));
+        assert!(fails(&zip_files(&[("metadata.xml", b"<MetaData/>")]))); // no project.xml
+        assert!(fails(&zip_files(&[("project.xml", b"<Project><Structure></Project>")]))); // malformed
+        assert!(fails(&zip_files(&[("project.xml", b"<Ableton/>")]))); // not a project
+        let good = zip_files(&[("project.xml", project_xml().as_bytes())]);
+        assert!(import_daw_project(&good).is_ok());
+        assert!(fails(&good[..good.len() / 2])); // truncated
+        assert!(!is_daw_project_data(&good[..good.len() / 2]));
+        assert!(!is_daw_project_data(&[]));
+        // every seventh byte flipped: an error or a song, never a crash
+        let (mut songs, mut errors) = (0, 0);
+        for i in (0..good.len()).step_by(7) {
+            let mut bad = good.clone();
+            bad[i] ^= 0x5A;
+            match import_daw_project(&bad) {
+                Ok(_) => songs += 1,
+                Err(_) => errors += 1,
+            }
+        }
+        assert!(songs + errors > 100 && errors > 0);
+    }
+
     #[test]
     fn colour_and_pan_helpers() {
         assert_eq!(colour_of("#ff8040"), 0xFFFF8040);
@@ -1259,6 +1343,25 @@ mod tests {
         assert_eq!(clip.fade_in_tension, 0.25);
         assert_eq!(clip.fade_out_tension, -0.25);
         assert_eq!(back.markers[0].name, "M");
+    }
+
+    // DawProject190jfTests.inc dawproject190jf_xml_escaping
+    #[test]
+    fn exported_text_is_escaped_and_read_back() {
+        let mut song = MemoryProject::new();
+        song.set_info(SongInfo {
+            title: "Night <Drive> & \"Co\"".into(),
+            comments: "line one\nline two".into(),
+            ..Default::default()
+        });
+        let bytes = export_daw_project(&song);
+        let z = zip::Reader::open(&bytes).unwrap();
+        let meta = String::from_utf8(z.extract_name("metadata.xml", usize::MAX).unwrap()).unwrap();
+        assert!(meta.contains("<Title>Night &lt;Drive&gt; &amp; &quot;Co&quot;</Title>"), "{meta}");
+        assert!(meta.contains("line one&#10;line two"), "{meta}");
+        let (back, _) = import_daw_project(&bytes).unwrap();
+        assert_eq!(back.info.title, "Night <Drive> & \"Co\"");
+        assert_eq!(back.info.comments, "line one\nline two");
     }
 
     #[test]
@@ -1403,6 +1506,68 @@ mod tests {
         assert_eq!((pat_clips[1].start, pat_clips[1].length, pat_clips[1].offset), (960, 1920, 0));
         assert_eq!((pat_clips[2].start, pat_clips[2].length, pat_clips[2].offset), (2880, 1920, 0));
         assert_eq!((pat_clips[3].start, pat_clips[3].length, pat_clips[3].offset), (4800, 960, 0));
+    }
+
+    // DawProject190jfTests.inc dawproject190jf_handmade_features: seconds lanes, a normalized pan, the tempo map and
+    // a meter change.
+    #[test]
+    fn handmade_project_reads_seconds_pan_tempo_and_meter() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+ <Transport><Tempo value="120"/><TimeSignature numerator="7" denominator="8"/></Transport>
+ <Structure>
+  <Track id="gtr" name="Guitar" contentType="audio">
+   <Channel id="gtrCh" role="regular">
+    <Devices><Equalizer deviceName="EQ" deviceRole="audioFX"/></Devices>
+    <Pan unit="normalized" min="0" max="1" value="0.25"/>
+    <Volume unit="linear" value="0.5"/>
+   </Channel>
+  </Track>
+ </Structure>
+ <Arrangement>
+  <Lanes>
+   <Lanes track="gtr" timeUnit="seconds">
+    <Clips>
+     <Clip time="1" duration="2" playStart="0.5" fadeTimeUnit="seconds" fadeInTime="0.25">
+      <Audio><File path="takes/gtr.wav"/></Audio>
+     </Clip>
+    </Clips>
+   </Lanes>
+  </Lanes>
+  <TempoAutomation unit="bpm"><RealPoint time="0" value="120"/><RealPoint time="8" value="180"/></TempoAutomation>
+  <TimeSignatureAutomation><TimeSignaturePoint time="14" numerator="4" denominator="4"/></TimeSignatureAutomation>
+ </Arrangement>
+</Project>"#;
+        let bytes = zip::write(&[zip::NewEntry { name: "project.xml".into(), data: xml.as_bytes().to_vec() }]).unwrap();
+        let (song, _) = import_daw_project(&bytes).unwrap();
+        assert_eq!(song.info.numerator, 7);
+        // A normalized pan 0.25 over 0..1 is -0.5; the volume is FL's fader position of the linear gain.
+        assert!((song.mixer_inserts[0].pan + 0.5).abs() < 1e-6);
+        assert!((song.mixer_inserts[0].volume - crate::band_import::fader_position(0.5)).abs() < 1e-6);
+        // The guitar's seconds lane at 120 BPM: 1 s = beat 2, 2 s = 4 beats, 0.5 s offset, 0.25 s fade.
+        let clip = song.clips.iter().find(|c| c.kind == ClipKind::Audio).unwrap();
+        assert_eq!((clip.start, clip.length, clip.offset, clip.fade_in), (1920, 3840, 960, 480));
+        let tempo = song.automations.iter().find(|a| a.target == crate::model::AutomationTarget::Tempo).unwrap();
+        assert_eq!(tempo.points.len(), 2);
+        assert_eq!(tempo.points[1].0, 7680);
+        assert!((tempo.points[1].1 - (180.0f32 - 10.0) / 512.0).abs() < 1e-6);
+        assert!(song.markers.iter().any(|m| m.tick == 13440
+            && m.action == crate::model::MarkerAction::TimeSignature
+            && (m.numerator, m.denominator) == (4, 4)));
+    }
+
+    // DawProject190jfTests.inc dawproject190jf_what_does_not_map: what the reader leaves out is counted, not dropped.
+    #[test]
+    fn what_does_not_map_is_reported() {
+        let xml = r#"<Project version="1.0"><Structure>
+ <Track id="t" name="Synth" contentType="notes"><Channel id="c" role="regular"><Devices/></Channel></Track>
+</Structure><Arrangement><Lanes><Lanes track="t"><Clips>
+ <Clip time="0" duration="1"><Video/></Clip>
+</Clips></Lanes></Lanes></Arrangement></Project>"#;
+        let bytes = zip::write(&[zip::NewEntry { name: "project.xml".into(), data: xml.as_bytes().to_vec() }]).unwrap();
+        let (_song, report) = import_daw_project(&bytes).unwrap();
+        assert!(report.unsupported.contains_key("Notes track without an instrument"));
+        assert!(report.not_reproduced.keys().any(|k| k.contains("Video")));
     }
 
     #[test]

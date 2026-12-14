@@ -278,6 +278,38 @@ mod tests {
         assert!((pattern_playhead(&song, 0, (2 * bar + 10) as f64, -1.0) - 10.0).abs() < 1e-9);
         assert!((pattern_playhead(&song, 0, (song.song_length() + 2 * bar + 10) as f64, -1.0) - 10.0).abs() < 1e-9);
         assert!(pattern_playhead(&song, 7, 10.0, -1.0) < 0.0 && pattern_playhead(&song, 0, -1.0, -1.0) < 0.0);
+
+        // tests/Rack170aTests.inc: the rack's playhead uses the Piano Roll's rule
+        let mut rack = Song::make_default();
+        rack.patterns.resize(2, Pattern::default());
+        rack.current_pattern = 1;
+        rack.mode = PlayMode::Song;
+        let mut rc = Clip::default();
+        rc.kind = ClipKind::Pattern;
+        rc.pattern = 1;
+        rc.start = 4 * PPQ;
+        rc.length = 4 * PPQ;
+        rack.playlist.push(rc);
+        assert_eq!(pattern_playhead(&rack, 1, (5 * PPQ) as f64, -1.0), PPQ as f64);
+        assert!(pattern_playhead(&rack, 1, PPQ as f64, -1.0) < 0.0);
+        assert!(pattern_playhead(&rack, 0, (5 * PPQ) as f64, -1.0) < 0.0);
+
+        // tests/MixPre167qTests.inc: a 1-bar pattern in an 8-beat clip wraps with the passes
+        let mut stretched = Song::make_default();
+        stretched.playlist.clear();
+        stretched.patterns.resize(1, Pattern::default());
+        stretched.patterns[0].notes.push(Note { start: 0, length: 4 * PPQ, ..Note::default() });
+        stretched.mode = PlayMode::Song;
+        let mut sc = Clip::default();
+        sc.kind = ClipKind::Pattern;
+        sc.pattern = 0;
+        sc.start = 0;
+        sc.length = 8 * PPQ;
+        stretched.playlist.push(sc);
+        assert_eq!(pattern_playhead(&stretched, 0, (5 * PPQ) as f64, -1.0), PPQ as f64);
+        // a pattern as long as the clip plays once: the playhead stays where it is
+        stretched.patterns[0].length_ticks = 8 * PPQ;
+        assert_eq!(pattern_playhead(&stretched, 0, (5 * PPQ) as f64, -1.0), (5 * PPQ) as f64);
     }
 
     #[test]
@@ -379,9 +411,21 @@ mod tests {
         assert_eq!(stop_return_target(false, false, true, 5000, 100), 100);
         assert_eq!(stop_return_target(false, false, false, 5000, 100), 0);
         assert_eq!(stop_return_target(true, true, true, 5000, 100), 0);
+        // tests/Bugs190gyTests.inc: issue169_stop_and_space_go_back_to_the_seek_mark
+        assert_eq!(stop_return_target(false, true, true, 4 * 384, 0), 4 * 384);
+        assert_eq!(stop_return_target(false, true, false, 4 * 384, 0), 4 * 384);
+        assert_eq!(stop_return_target(false, true, false, -1, 1152), 1152);
+        assert_eq!(stop_return_target(false, true, true, -1, 1152), 1152);
+        assert_eq!(stop_return_target(true, true, false, 4 * 384, 1152), 0);
+        assert_eq!(stop_return_target(false, false, true, 4 * 384, 1152), 1152);
+        assert_eq!(stop_return_target(false, false, false, 4 * 384, 1152), 0);
+        assert_eq!(stop_return_target(false, true, true, -1, -5), 0);
         assert_eq!(shift_space_stop_target(true, true, 700), 700);
         assert_eq!(shift_space_stop_target(true, false, 700), 0);
         assert_eq!(shift_space_stop_target(false, true, 700), 0);
+        // tests/Issue11cTests.inc: issue11c_shift_space_stop_target_matches_fl
+        assert_eq!(shift_space_stop_target(false, false, 0), 0);
+        assert_eq!(shift_space_stop_target(true, true, -5), 0);
 
         assert_eq!(roll_play_right_click_target(true, 9000.0, 3000.0), 3000.0);
         assert_eq!(roll_play_right_click_target(false, 9000.0, 3000.0), 3000.0);
@@ -391,12 +435,16 @@ mod tests {
     #[test]
     fn w_extra() {
         let was = w_goes_to_start();
+        assert!(!was); // off in a fresh profile
         set_w_goes_to_start(true);
         assert!(w_goes_to_start());
         assert!(w_key_goes_to_start(true, 'W' as i32, false, false, false));
+        assert!(w_key_goes_to_start(true, 'w' as i32, false, false, false));
         assert!(!w_key_goes_to_start(true, 'W' as i32, true, false, false));
         assert!(!w_key_goes_to_start(true, 'W' as i32, false, true, false));
+        assert!(!w_key_goes_to_start(true, 'W' as i32, false, false, true));
         assert!(!w_key_goes_to_start(false, 'W' as i32, false, false, false));
+        assert!(!w_key_goes_to_start(true, 'Q' as i32, false, false, false));
         set_w_goes_to_start(was);
     }
 }

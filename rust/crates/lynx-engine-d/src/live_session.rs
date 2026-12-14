@@ -2245,10 +2245,16 @@ mod tests {
 
     #[test]
     fn version_gates() {
+        // tests/Sweep190rjTests.inc: keepsOwnSettings
         assert!(!keeps_own_settings("", "0.1.34"));
         assert!(!keeps_own_settings("0.1.34", "0.1.34"));
         assert!(keeps_own_settings("0.1.31", "0.1.34"));
         assert!(!keeps_own_settings("0.1.32", "0.1.34"));
+        assert!(keeps_own_settings("0.1.31.2", "0.1.32"));
+        assert!(keeps_own_settings("0.1.30", "0.1.32.1"));
+        assert!(!keeps_own_settings("0.1.32.1", "0.1.32"));
+        assert!(!keeps_own_settings("0.2.0", "0.1.32"));
+        assert!(!keeps_own_settings("0.1.31.2", "0.1.31.2"));
 
         assert!(misses_since("0.1.32", "0.1.34", "0.1.33"));
         assert!(!misses_since("0.1.33", "0.1.34", "0.1.33"), "equal version never misses");
@@ -2260,6 +2266,62 @@ mod tests {
     }
 
     #[test]
+    fn media_budget_counts_guests_and_the_session() {
+        // tests/Live190ahTests.inc: live190ah_media_budget
+        let mb: i64 = 1 << 20;
+        let mut b = MediaBudget::default();
+        assert_eq!(b.guest_limit, GUEST_MEDIA_BYTES);
+        assert_eq!(b.session_limit, SESSION_MEDIA_BYTES);
+        assert!(GUEST_MEDIA_BYTES < SESSION_MEDIA_BYTES);
+        b.guest_limit = 100 * mb;
+        b.session_limit = 400 * mb;
+        use MediaVerdict as V;
+
+        // a guest's files count against that guest's limit and the session's; the host's only against the session's
+        assert_eq!(b.admit(2, 60 * mb), V::Ok);
+        b.received(2, 60 * mb);
+        assert_eq!((b.used_by(2), b.session, b.used_by(3)), (60 * mb, 60 * mb, 0));
+        assert_eq!(b.admit(2, 41 * mb), V::GuestLimit);
+        assert_eq!(b.admit(2, 40 * mb), V::Ok);
+        assert_eq!(b.admit(3, 100 * mb), V::Ok);
+        assert_eq!(b.admit(3, 101 * mb), V::GuestLimit);
+        assert_eq!(b.admit(HOST_TAG, 300 * mb), V::Ok);
+        assert_eq!(b.admit_out(340 * mb), V::Ok);
+        assert_eq!(b.admit_out(341 * mb), V::SessionLimit);
+        b.sent(200 * mb);
+        assert_eq!((b.session, b.used_by(2)), (260 * mb, 60 * mb));
+
+        // the host raises one guest's limit: it doubles until the file fits; the others keep theirs
+        b.raise(2, 90 * mb);
+        assert_eq!((b.limit_of(2), b.limit_of(3)), (200 * mb, 100 * mb));
+        assert_eq!(b.admit(2, 90 * mb), V::Ok);
+        b.raise(2, 0);
+        assert_eq!(b.limit_of(2), 400 * mb);
+        b.raise(2, 10000 * mb); // (never above the session's)
+        assert_eq!(b.limit_of(2), 400 * mb);
+
+        // the session's limit wins over a raised guest's
+        b.received(2, 100 * mb);
+        assert_eq!(b.session, 360 * mb);
+        assert_eq!(b.admit(2, 41 * mb), V::SessionLimit);
+        assert_eq!(b.admit(3, 41 * mb), V::SessionLimit);
+        assert_eq!(b.admit(3, 40 * mb), V::Ok);
+
+        // nonsense sizes count as nothing
+        b.received(3, -5);
+        b.sent(-5);
+        assert_eq!(b.session, 360 * mb);
+        assert_eq!(b.admit(3, -1), V::Ok);
+
+        assert_eq!(media_size(GUEST_MEDIA_BYTES), "1 GB");
+        assert_eq!(media_size(SESSION_MEDIA_BYTES), "8 GB");
+        assert_eq!(media_size(1536 * mb), "1.5 GB");
+        assert_eq!(media_size(320 * mb), "320 MB");
+        assert_eq!(media_size(10), "1 MB");
+        assert_eq!(media_size(-1), "1 MB");
+    }
+
+    #[test]
     fn saved_by_is_validated() {
         assert_eq!(saved_by_of(r#"{"savedBy" : "0.1.34","bpm":120}"#), "0.1.34");
         assert_eq!(saved_by_of(r#"{"savedBy":"0.1.34-beta"}"#), "0.1.34-beta");
@@ -2268,6 +2330,11 @@ mod tests {
         assert_eq!(saved_by_of(r#"{"savedBy":""}"#), "");
         assert_eq!(saved_by_of(&format!(r#"{{"savedBy":"{}"}}"#, "1".repeat(33))), "");
         assert_eq!(saved_by_of(r#"{"savedBy":"0/1"}"#), "");
+        // tests/GuestNote190uyTests.inc: the project stamp
+        assert_eq!(saved_by_of(r#"{"savedBy": "0.1.32 <b>"}"#), "");
+        assert_eq!(saved_by_of(r#"{"savedBy": "0.1.32"#), "");
+        assert_eq!(saved_by_of(&format!(r#"{{"savedBy":"{}"}}"#, "0".repeat(34))), "");
+        assert_eq!(saved_by_of(""), "");
     }
 
     #[test]
@@ -2350,5 +2417,660 @@ mod tests {
         authority.commit_patch(2, 3, Patch { changed: vec![key], removed: vec![], carrier: { let mut s = Song::default(); s.bpm = 150.0; s } }, |p| p.clone(), &TempoApplier);
         assert_eq!(authority.since(6).unwrap().len(), 1);
         assert_eq!(authority.since(5).unwrap().len(), 2);
+    }
+
+    // --- diff / apply / propose / replica, from tests/Live169bTests.inc + Live169jTests.inc ---
+
+    use lynx_core::song::project::SessionParticipant;
+    use lynx_core::song::{ChannelDef, Clip, InstrumentKind, Note};
+
+    fn publish(s: &mut Song) {
+        lynx_core::song::session_ids::normalize(s);
+    }
+
+    fn same(a: &Song, b: &Song) -> bool {
+        diff(a, b, None).empty()
+    }
+
+    /// tests/Live169bTests.inc: live169bSong()
+    fn live_song() -> Song {
+        let mut s = Song::make_default();
+        s.channels.edit().clear();
+        s.patterns.clear();
+        s.playlist.edit().clear();
+        for (i, name) in ["Kick", "Snare", "Bass"].iter().enumerate() {
+            let mut c = ChannelDef::default();
+            c.name = (*name).to_string();
+            c.instrument = InstrumentKind::Synth;
+            c.mixer_track = i as i32 + 1;
+            s.channels.push(c);
+        }
+        for name in ["Beat", "Fill"] {
+            s.patterns.push(Pattern { name: name.to_string(), ..Pattern::default() });
+        }
+        for i in 0..4 {
+            let mut n = Note::default();
+            n.channel = i % 3;
+            n.start = i as i64 * 240;
+            n.key = 36 + i;
+            s.patterns[0].notes.push(n);
+        }
+        s.playlist.push(Clip { pattern: 0, track: 0, length: 3840, ..Clip::default() });
+        s.playlist.push(Clip { pattern: 1, track: 0, start: 3840, length: 3840, ..Clip::default() });
+        publish(&mut s);
+        s
+    }
+
+    /// parts::invite, reduced to what these tests need: explicit reserved ranges.
+    fn invite(s: &mut Song, name: &str, tag: u32, insert_first: i32, row_first: i32) {
+        if s.session.find(HOST_TAG).is_none() {
+            s.session.participants.insert(
+                0,
+                SessionParticipant { tag: HOST_TAG, name: "Host".into(), ..SessionParticipant::default() },
+            );
+        }
+        s.session.participants.push(SessionParticipant {
+            tag,
+            name: name.into(),
+            insert_first,
+            insert_count: 3,
+            row_first,
+            row_count: 2,
+            ..SessionParticipant::default()
+        });
+    }
+
+    fn channel_index(s: &Song, uid: u64) -> Option<usize> {
+        s.channels.iter().position(|c| c.uid == uid)
+    }
+
+    fn new_channel(name: &str) -> ChannelDef {
+        ChannelDef { name: name.into(), ..ChannelDef::default() }
+    }
+
+    // tests/Live169bTests.inc: live169b_diff_apply_round_trip
+    #[test]
+    fn diff_apply_round_trip() {
+        let a = live_song();
+        let mut b = a.clone();
+        b.bpm = 141.0;
+        b.channels.edit()[1].volume = 0.3;
+        b.channels.push(b.channels[0].clone()); // a duplicate: normalize renames it
+        b.channels.edit().last_mut().unwrap().name = "Kick 2".into();
+        b.patterns[0].notes.edit()[1].key = 70;
+        b.patterns[1].name = "Fill B".into();
+        b.patterns.push(Pattern { name: "New".into(), ..Pattern::default() });
+        b.patterns[2].notes.push(Note { channel: 3, start: 960, ..Note::default() });
+        b.playlist.push(Clip { pattern: 2, track: 2, start: 7680, length: 3840, ..Clip::default() });
+        b.mixer.edit()[3].volume = 0.5;
+        b.mixer.edit()[3].name = "Bass bus".into();
+        b.playlist_tracks.resize(3, Default::default());
+        b.playlist_tracks[2].name = "Drums".into();
+        publish(&mut b);
+
+        let patch = diff(&a, &b, None);
+        assert!(!patch.empty());
+        let mut x = a.clone();
+        apply(&mut x, &patch);
+        assert!(same(&x, &b));
+        assert_eq!(x.channels.size(), 4);
+        assert_eq!(x.channels[3].name, "Kick 2");
+        assert_eq!(x.patterns.len(), 3);
+        assert_eq!(x.playlist.size(), 3);
+        assert_eq!(x.playlist[2].pattern, 2);
+        assert_eq!(x.patterns[2].notes.size(), 1);
+        assert_eq!(x.patterns[2].notes[0].channel, 3);
+        assert_eq!(x.bpm, 141.0);
+        assert_eq!(x.mixer[3].name, "Bass bus");
+        assert_eq!(x.playlist_tracks[2].name, "Drums");
+        assert!(diff(&x, &b, None).empty() && diff(&b, &x, None).empty());
+
+        // deletions go through Song::remove_channel (its notes and audio clips go with it)
+        let mut d = b.clone();
+        d.remove_channel(0);
+        publish(&mut d);
+        let mut y = b.clone();
+        apply(&mut y, &diff(&b, &d, None));
+        assert!(same(&y, &d));
+        assert_eq!(y.channels.size(), 3);
+        assert_eq!(y.channels[0].name, "Snare");
+        for p in &y.patterns {
+            for n in p.notes.iter() {
+                let at = n.channel as usize;
+                assert!(at < y.channels.size() && y.channels[at].name != "Kick");
+            }
+        }
+
+        // the carrier of a one-note change is small: the channel stub and the pattern, nothing else
+        let mut e = b.clone();
+        e.patterns[0].notes.edit()[0].velocity = 0.25;
+        let small = diff(&b, &e, None);
+        assert_eq!(small.changed.len(), 1);
+        assert!(small.removed.is_empty());
+        assert_eq!(small.changed[0].kind, Kind::Notes);
+        assert_eq!(small.carrier.channels.size(), 1);
+        assert_eq!(small.carrier.patterns.len(), 1);
+        assert!(small.carrier.playlist.is_empty(), "no clips ride along");
+
+        for k in patch.keys() {
+            assert_eq!(Key::from_wire(&k.to_wire()), Some(k));
+        }
+    }
+
+    // tests/Live169bTests.inc: live169b_patch_applies_by_uid_not_index
+    #[test]
+    fn patch_applies_by_uid_not_index() {
+        let host = live_song();
+        let mut guest = host.clone();
+        guest.session.me = 2;
+        guest.channels.edit().insert(0, new_channel("Guest synth"));
+        for p in &mut guest.patterns {
+            for n in p.notes.edit() {
+                n.channel += 1;
+            }
+        }
+        publish(&mut guest);
+
+        let mut edited = host.clone();
+        edited.patterns[0].notes.push(Note { channel: 2, start: 1920, key: 50, ..Note::default() });
+        edited.channels.edit()[2].pan = -0.5;
+        apply(&mut guest, &diff(&host, &edited, None));
+        let bass = channel_index(&guest, host.channels[2].uid);
+        assert_eq!(bass, Some(3));
+        assert_eq!(guest.channels[3].pan, -0.5);
+        assert_eq!(guest.channels[0].name, "Guest synth");
+        assert!(
+            guest.patterns[0].notes.iter().any(|n| n.channel == 3 && n.key == 50),
+            "the host's Bass note landed on the guest's Bass (index 3)"
+        );
+
+        // the local view stays: the current pattern by uid, the play mode
+        let mut view = host.clone();
+        view.current_pattern = 1;
+        view.mode = PlayMode::Song;
+        let mut moved = host.clone();
+        moved.patterns.insert(0, Pattern { name: "Intro".into(), ..Pattern::default() });
+        for c in moved.playlist.edit() {
+            c.pattern += 1;
+        }
+        publish(&mut moved);
+        apply(&mut view, &diff(&host, &moved, None));
+        assert_eq!(view.mode, PlayMode::Song);
+        assert_eq!(view.patterns[view.current_pattern as usize].name, "Fill");
+    }
+
+    // tests/Live169bTests.inc: live169b_authority_permissions_and_ripples
+    #[test]
+    fn authority_permissions_and_ripples() {
+        let mut song = live_song();
+        invite(&mut song, "Ana", 2, 10, 4);
+        let (ana_insert, ana_row) = (10, 4);
+        let mut authority = Authority::new(song.clone(), 0, 1);
+        let mut guest = Replica::new(song.clone(), 0, 2);
+
+        // Ana's own channel, notes, insert and row: accepted
+        let mut w = guest.confirmed().clone();
+        let mut c = new_channel("Ana's keys");
+        c.mixer_track = ana_insert;
+        w.channels.push(c);
+        publish(&mut w);
+        let ana_channel = w.channels.size() as i32 - 1;
+        assert_eq!(tag_of(w.channels.back().unwrap().uid), 2);
+        w.patterns[1].notes.push(Note { channel: ana_channel, key: 64, ..Note::default() });
+        if (w.mixer.size() as i32) <= ana_insert {
+            w.mixer.resize(ana_insert as usize + 1, Default::default());
+        }
+        w.mixer.edit()[ana_insert as usize].name = "Ana".into();
+        w.playlist_tracks.resize(ana_row as usize + 1, Default::default());
+        w.playlist_tracks[ana_row as usize].name = "Ana's row".into();
+        // ... and two things that are not hers: the host's Kick and the tempo
+        w.channels.edit()[0].volume = 0.1;
+        w.bpm = 99.0;
+
+        let prop = guest.poll(&w).expect("her edits go out");
+        let commit = authority.propose(2, &prop);
+        assert_eq!(commit.rev, 1);
+        assert_eq!(commit.rejected.len(), 2);
+        assert_eq!(commit.reason, "owned");
+        let host_side = authority.confirmed();
+        assert_eq!(host_side.bpm, song.bpm);
+        assert_eq!(host_side.channels[0].volume, song.channels[0].volume);
+        assert_eq!(host_side.channels.size(), 4);
+        assert_eq!(host_side.channels[3].name, "Ana's keys");
+        assert_eq!(host_side.mixer[ana_insert as usize].name, "Ana");
+        assert!(host_side.playlist_tracks.len() > ana_row as usize);
+        assert_eq!(host_side.playlist_tracks[ana_row as usize].name, "Ana's row");
+
+        // Ana's copy: her edits stay, the two others are undone and reported
+        let u = guest.on_commit(&commit, &w, false);
+        assert!(u.working.is_some());
+        assert_eq!(u.rejected.len(), 2);
+        w = u.working.unwrap();
+        assert_eq!(w.bpm, song.bpm);
+        assert_eq!(w.channels[0].volume, song.channels[0].volume);
+        assert_eq!(w.channels[3].name, "Ana's keys");
+        assert!(same(&w, authority.confirmed()));
+        assert!(guest.poll(&w).is_none());
+        assert_eq!(guest.pending(), 0);
+
+        // a ripple: Ana deletes her channel; its notes go with it (her slice), and nothing is rejected
+        let mut w2 = w.clone();
+        w2.remove_channel(3);
+        publish(&mut w2);
+        let commit2 = authority.propose(2, &guest.poll(&w2).expect("the deletion goes out"));
+        assert!(commit2.rejected.is_empty());
+        assert_eq!(authority.confirmed().channels.size(), 3);
+        let u2 = guest.on_commit(&commit2, &w2, false);
+        assert!(u2.working.is_none() || same(u2.working.as_ref().unwrap(), &w2));
+
+        // listeners edit nothing; "Edit everything" edits the host's things (not the participant list)
+        let everything = Permissions { edit_everything: true, ..Default::default() };
+        let kick = Key::new(Kind::Channel, song.channels[0].uid, 0);
+        assert!(!may_edit(2, &Permissions::default(), kick, &song, &song));
+        assert!(may_edit(2, &everything, kick, &song, &song));
+        let listener = Permissions { listener: true, ..Default::default() };
+        assert!(!may_edit(2, &listener, Key::new(Kind::Channel, make(2, 5), 0), &song, &song));
+        assert!(!may_edit(2, &everything, Key::new(Kind::Session, 0, 0), &song, &song));
+        assert!(may_edit(HOST_TAG, &Permissions::default(), Key::new(Kind::Session, 0, 0), &song, &song));
+        assert_eq!(owner_of(Key::new(Kind::Insert, ana_insert as u64, 0), authority.confirmed()), 2);
+        assert_eq!(owner_of(Key::new(Kind::Insert, 1, 0), authority.confirmed()), 1);
+    }
+
+    // tests/Live169bTests.inc: live169b_conflicts_the_earlier_edit_wins
+    #[test]
+    fn conflicts_the_earlier_edit_wins() {
+        let mut song = live_song();
+        invite(&mut song, "Ana", 2, 10, 4);
+        invite(&mut song, "Pedro", 3, 13, 6);
+        let mut authority = Authority::new(song.clone(), 0, 1);
+        let everything = Permissions { edit_everything: true, ..Default::default() };
+        authority.set_permissions(2, everything);
+        authority.set_permissions(3, everything);
+        let mut ana = Replica::new(song.clone(), 0, 2);
+        let mut pedro = Replica::new(song.clone(), 0, 3);
+        let mut wa = ana.confirmed().clone();
+        let mut wp = pedro.confirmed().clone();
+        wa.patterns[0].name = "Ana's name".into();
+        wp.patterns[0].name = "Pedro's name".into();
+        wp.patterns[1].name = "Pedro's fill".into(); // (not in conflict: stays)
+        let pa = ana.poll(&wa).unwrap();
+        let pp = pedro.poll(&wp).unwrap();
+        let ca = authority.propose(2, &pa);
+        let cp = authority.propose(3, &pp); // made on revision 0, after Ana's commit 1 changed that pattern
+        assert!(ca.rejected.is_empty());
+        assert_eq!(cp.rejected.len(), 1);
+        assert_eq!(cp.reason, "conflict");
+        assert_eq!(authority.confirmed().patterns[0].name, "Ana's name");
+        assert_eq!(authority.confirmed().patterns[1].name, "Pedro's fill");
+
+        // both replicas end where the host is
+        for commit in [&ca, &cp] {
+            if let Some(u) = ana.on_commit(commit, &wa, false).working {
+                wa = u;
+            }
+        }
+        let mut pedro_rejected = Vec::new();
+        for commit in [&ca, &cp] {
+            let u = pedro.on_commit(commit, &wp, false);
+            pedro_rejected = u.rejected.clone();
+            if let Some(nw) = u.working {
+                wp = nw;
+            }
+        }
+        assert_eq!(pedro_rejected.len(), 1);
+        assert!(same(&wa, authority.confirmed()));
+        assert!(same(&wp, authority.confirmed()));
+        assert_eq!(wp.patterns[0].name, "Ana's name");
+    }
+
+    // tests/Live169jTests.inc: live169j_replay_log_since
+    #[test]
+    fn replay_log_since() {
+        let song = live_song();
+        let mut a = Authority::new(song.clone(), 0, 7);
+        assert_eq!(a.since(0).unwrap().len(), 0);
+        assert!(a.since(1).is_none(), "a revision this host never made");
+        let mut w = song.clone();
+        for i in 0..10 {
+            w.bpm = 100.0 + i as f64;
+            let p = Proposal {
+                seq: i + 1,
+                base_rev: a.revision(),
+                patch: diff(a.confirmed(), &w, None),
+            };
+            a.propose(HOST_TAG, &p);
+        }
+        assert_eq!(a.revision(), 10);
+        let from4 = a.since(4).unwrap();
+        assert_eq!(from4.len(), 6);
+        assert_eq!(from4.first().unwrap().rev, 5);
+        assert_eq!(from4.last().unwrap().rev, 10);
+
+        // an empty commit (everything refused) is not a revision and is not kept
+        let mut other = a.confirmed().clone();
+        other.bpm = 50.0;
+        let refused = Proposal { seq: 1, base_rev: a.revision(), patch: diff(a.confirmed(), &other, None) };
+        let c = a.propose(2, &refused);
+        assert!(c.patch.empty() && !c.rejected.is_empty());
+        assert_eq!(a.revision(), 10);
+        assert_eq!(a.since(9).unwrap().len(), 1);
+
+        // only the last REPLAY_LIMIT are kept: older peers get a snapshot
+        for i in 0..REPLAY_LIMIT + 5 {
+            w.bpm = 60.0 + i as f64;
+            let p = Proposal {
+                seq: (i as u32) + 20,
+                base_rev: a.revision(),
+                patch: diff(a.confirmed(), &w, None),
+            };
+            a.propose(HOST_TAG, &p);
+        }
+        assert!(a.since(4).is_none());
+        assert!(a.since(a.revision() - REPLAY_LIMIT as u64).is_some());
+        assert!(a.since(a.revision() - REPLAY_LIMIT as u64 - 1).is_none());
+
+        // a host restarted at revision 30 goes on from there
+        let again = Authority::new(a.confirmed().clone(), 30, 7);
+        assert_eq!(again.revision(), 30);
+        assert!(again.since(30).unwrap().is_empty());
+        assert!(again.since(29).is_none());
+    }
+
+    /// One settle round for the replica tests: everybody polls first (on the revision they
+    /// have), then the host orders the proposals and every commit is delivered to every
+    /// replica. True when any proposal was made.
+    fn settle_round(authority: &mut Authority, replicas: &mut [Replica], workings: &mut [Song]) -> bool {
+        let mut proposals: Vec<(u32, Proposal)> = Vec::new();
+        for (i, r) in replicas.iter_mut().enumerate() {
+            if let Some(p) = r.poll(&workings[i].clone()) {
+                proposals.push((r.me(), p));
+            }
+        }
+        let any = !proposals.is_empty();
+        for (origin, p) in &proposals {
+            let commit = authority.propose(*origin, p);
+            for (i, r) in replicas.iter_mut().enumerate() {
+                let u = r.on_commit(&commit, &workings[i].clone(), false);
+                if let Some(nw) = u.working {
+                    workings[i] = nw;
+                }
+            }
+        }
+        any
+    }
+
+    fn settle(authority: &mut Authority, replicas: &mut [Replica], workings: &mut [Song]) {
+        for _ in 0..20 {
+            if !settle_round(authority, replicas, workings) {
+                break;
+            }
+        }
+    }
+
+    // tests/Live169bTests.inc: replicas converge (deterministic script instead of the random net)
+    #[test]
+    fn replicas_converge_on_concurrent_edits() {
+        let mut song = live_song();
+        invite(&mut song, "Ana", 2, 10, 4);
+        invite(&mut song, "Pedro", 3, 13, 6);
+        let mut authority = Authority::new(song.clone(), 0, 1);
+        let mut replicas = vec![
+            Replica::new(song.clone(), 0, HOST_TAG),
+            Replica::new(song.clone(), 0, 2),
+            Replica::new(song.clone(), 0, 3),
+        ];
+        let mut workings: Vec<Song> = replicas.iter().map(|r| r.confirmed().clone()).collect();
+
+        // host renames his pattern and the tempo; Ana adds her channel and a note on it;
+        // Pedro adds a pattern of his own and tries the host's tempo (refused)
+        workings[0].bpm = 150.0;
+        workings[0].patterns[0].name = "Host pattern".into();
+        workings[1].channels.push(new_channel("Ana's keys"));
+        publish(&mut workings[1]);
+        let ana_ch = workings[1].channels.size() as i32 - 1;
+        workings[1].patterns[1].notes.push(Note { channel: ana_ch, key: 64, ..Note::default() });
+        workings[2].patterns.push(Pattern { name: "Pedro band".into(), ..Pattern::default() });
+        workings[2].bpm = 99.0;
+        publish(&mut workings[2]);
+        settle(&mut authority, &mut replicas, &mut workings);
+
+        // then Pedro renames the host's second pattern (refused: not his) while Ana
+        // edits her own channel's volume (accepted)
+        workings[2].patterns[1].name = "Pedro's fill".into();
+        let ana_at = channel_index(&workings[1], workings[1].channels.back().unwrap().uid).unwrap();
+        workings[1].channels.edit()[ana_at].volume = 0.42;
+        settle(&mut authority, &mut replicas, &mut workings);
+
+        let truth = authority.confirmed().clone();
+        assert_eq!(truth.bpm, 150.0);
+        assert_eq!(truth.patterns[0].name, "Host pattern");
+        assert_eq!(truth.patterns[1].name, "Fill", "Pedro's rename of the host's pattern was refused");
+        assert!(truth.channels.iter().any(|c| c.name == "Ana's keys" && c.volume == 0.42));
+        assert!(truth.patterns.iter().any(|p| p.name == "Pedro band"));
+        for (r, w) in replicas.iter().zip(&workings) {
+            assert!(same(w, &truth), "every working copy converged");
+            assert!(same(r.confirmed(), &truth));
+            assert_eq!(r.pending(), 0);
+            assert_eq!(r.revision(), authority.revision());
+        }
+        assert!(authority.revision() >= 2, "edits actually committed");
+    }
+
+    // tests/Live169bTests.inc: live169b_codec_rounding_is_adopted
+    #[test]
+    fn codec_rounding_is_adopted() {
+        let song = live_song();
+        let rounding: Codec = std::sync::Arc::new(|p: &Patch| {
+            let mut q = p.clone();
+            for c in q.carrier.channels.edit() {
+                c.volume = (c.volume * 1000.0).round() / 1000.0;
+            }
+            q
+        });
+        let mut authority = Authority::with_codec(song.clone(), 0, 1, Some(rounding.clone()));
+        let mut guest = Replica::with_codec(song.clone(), 0, 2, Some(rounding.clone()));
+        let mut w = guest.confirmed().clone();
+        w.channels.push(ChannelDef { name: "Ana".into(), volume: 0.123456, ..ChannelDef::default() });
+        publish(&mut w);
+        let prop = guest.poll(&w).unwrap();
+        let prop = Proposal { patch: rounding(&prop.patch), ..prop };
+        let commit = authority.propose(2, &prop);
+        let rounded = (0.123456f32 * 1000.0).round() / 1000.0;
+        let ana = channel_index(authority.confirmed(), w.channels.back().unwrap().uid).unwrap();
+        assert_eq!(authority.confirmed().channels[ana].volume, rounded);
+        let u = guest.on_commit(&commit, &w, false);
+        if let Some(nw) = u.working {
+            w = nw;
+        }
+        assert_eq!(w.channels.back().unwrap().volume, rounded, "the sender adopts the rounded value");
+        assert!(guest.poll(&w).is_none(), "and does not re-send its unrounded one");
+        assert!(same(authority.confirmed(), &w));
+    }
+
+    // tests/Live169bTests.inc: live169b_commits_wait_while_recording
+    #[test]
+    fn commits_wait_while_recording() {
+        let song = live_song();
+        let mut authority = Authority::new(song.clone(), 0, 1);
+        let mut host = Replica::new(song.clone(), 0, HOST_TAG);
+        let mut guest = Replica::new(song.clone(), 0, 2);
+        let mut host_w = host.confirmed().clone();
+        let mut w = guest.confirmed().clone();
+        let before = w.clone();
+
+        host_w.bpm = 150.0;
+        host_w.patterns[0].name = "Verse".into();
+        publish(&mut host_w);
+        let commit = authority.propose(HOST_TAG, &host.poll(&host_w).unwrap());
+        let _ = host.on_commit(&commit, &host_w, false);
+        // Ana records: commits wait, her working song does not change under her
+        let u = guest.on_commit(&commit, &w, true);
+        assert!(u.working.is_none());
+        assert_eq!(guest.waiting(), 1);
+        assert!(same(&w, &before));
+
+        // her own edit during the take still goes out (and its answer waits too)
+        w.channels.push(ChannelDef::default());
+        publish(&mut w);
+        let own = guest.poll(&w).unwrap();
+        let own_commit = authority.propose(2, &own);
+        assert_eq!(authority.confirmed().channels.size(), 4);
+        let u = guest.on_commit(&own_commit, &w, true);
+        assert!(u.working.is_none());
+        assert_eq!(guest.pending(), 1);
+
+        // a gap is reported, not applied
+        let mut future = own_commit.clone();
+        future.rev = guest.revision() + 5;
+        future.patch = diff(authority.confirmed(), &before, None);
+        let u = guest.on_commit(&future, &w, false);
+        assert!(u.gap && u.working.is_none());
+
+        let u = guest.release(&w);
+        assert!(u.working.is_some());
+        w = u.working.unwrap();
+        assert_eq!(w.bpm, 150.0);
+        assert_eq!(w.patterns[0].name, "Verse");
+        assert_eq!(w.channels.size(), 4);
+        assert_eq!(guest.waiting(), 0);
+        assert_eq!(guest.pending(), 0);
+        assert!(same(&w, authority.confirmed()));
+    }
+
+    // tests/Live169bTests.inc: live169b_undo_per_user (the selectiveRevert part)
+    #[test]
+    fn undo_per_user() {
+        let host_song = live_song();
+        let before = host_song.clone();
+        let mut after = host_song.clone();
+        after.patterns[0].notes.push(Note { channel: 0, start: 1920, ..Note::default() });
+        after.patterns[1].name = "Host's fill".into();
+        publish(&mut after);
+
+        // Ana's channel and note are on the host's copy too (she settled earlier)
+        let mut current = after.clone();
+        let mut ana_ch = new_channel("Ana's pad");
+        ana_ch.uid = make(2, 500);
+        current.channels.push(ana_ch);
+        let ana_at = current.channels.size() as i32 - 1;
+        current.patterns[0].notes.push(Note { channel: ana_at, start: 480, ..Note::default() });
+        publish(&mut current);
+        let ana_notes = |s: &Song| {
+            let ch = channel_index(s, make(2, 500)).unwrap() as i32;
+            s.patterns[0].notes.iter().filter(|n| n.channel == ch).count()
+        };
+        assert_eq!(ana_notes(&current), 1);
+
+        // the host undoes his step: his note and his name go, Ana's note stays
+        let (undone, skipped) = selective_revert(&current, &before, &after);
+        assert!(skipped.is_empty());
+        assert_eq!(undone.patterns[1].name, before.patterns[1].name);
+        assert_eq!(ana_notes(&undone), 1);
+        assert!(!undone.patterns[0].notes.iter().any(|n| n.channel == 0 && n.start == 1920));
+
+        // redo puts them back
+        let (redone, skipped) = selective_revert(&undone, &after, &before);
+        assert!(skipped.is_empty());
+        assert_eq!(redone.patterns[1].name, "Host's fill");
+        assert!(same(&redone, &current) || redone.patterns[0].notes.iter().any(|n| n.channel == 0 && n.start == 1920));
+
+        // an entity someone else changed since is kept, and named
+        let mut other = after.clone();
+        other.patterns[1].name = "Changed by someone".into();
+        let (r, skipped) = selective_revert(&other, &before, &after);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].kind, Kind::Pattern);
+        assert_eq!(r.patterns[1].name, "Changed by someone");
+    }
+
+    // tests/Live169jTests.inc: resume by replay/snapshot and resend (pure Replica parts)
+    #[test]
+    fn resend_and_resume_keep_pending_edits() {
+        let mut song = live_song();
+        invite(&mut song, "Ana", 2, 10, 4);
+        let mut authority = Authority::new(song.clone(), 0, 1);
+        let mut guest = Replica::new(song.clone(), 0, 2);
+        let mut w = guest.confirmed().clone();
+
+        // her proposal is lost with the connection: resend proposes it again on the old base
+        w.patterns.push(Pattern { name: "Ana A".into(), ..Pattern::default() });
+        publish(&mut w);
+        let first = guest.poll(&w).unwrap();
+        assert_eq!(guest.pending(), 1);
+        guest.resend();
+        assert_eq!(guest.pending(), 0);
+        let resent = guest.poll(&w).expect("unconfirmed edits go out again");
+        assert_eq!(resent.base_rev, first.base_rev);
+        assert!(resent.seq > first.seq);
+        let commit = authority.propose(2, &resent);
+        let u = guest.on_commit(&commit, &w, false);
+        if let Some(nw) = u.working {
+            w = nw;
+        }
+
+        // back after an absence with a snapshot: her offline pattern rides on top of it
+        w.patterns.push(Pattern { name: "Ana offline".into(), ..Pattern::default() });
+        publish(&mut w);
+        let mut host_w = authority.confirmed().clone();
+        host_w.bpm = 133.0;
+        let host_commit = authority.propose(HOST_TAG, &Proposal {
+            seq: 1,
+            base_rev: authority.revision(),
+            patch: diff(authority.confirmed(), &host_w, None),
+        });
+        assert_eq!(host_commit.rev, authority.revision());
+        let mut snapshot = authority.confirmed().clone();
+        let x = guest.resume_with(&mut snapshot, authority.revision(), &w, false);
+        assert_eq!(guest.revision(), authority.revision());
+        assert!(x.patterns.iter().any(|p| p.name == "Ana offline"));
+        assert_eq!(x.bpm, 133.0);
+        w = x;
+        let prop = guest.poll(&w).expect("the offline edit goes out again after the snapshot");
+        let commit = authority.propose(2, &prop);
+        let u = guest.on_commit(&commit, &w, false);
+        if let Some(nw) = u.working {
+            w = nw;
+        }
+        assert!(authority.confirmed().patterns.iter().any(|p| p.name == "Ana offline"));
+        assert!(same(&w, authority.confirmed()));
+        assert_eq!(guest.pending(), 0);
+
+        // the host restarted behind her: her own area comes back from her copy
+        let mut applied = live_song();
+        invite(&mut applied, "Ana", 2, 10, 4);
+        applied.patterns.push(Pattern { name: "Ana lost".into(), ..Pattern::default() });
+        applied.session.me = 2;
+        publish(&mut applied);
+        let mut guest2 = Replica::new(applied.clone(), 5, 2);
+        let mut w2 = applied.clone();
+        w2.patterns.push(Pattern { name: "Ana new".into(), ..Pattern::default() });
+        publish(&mut w2);
+        let mut snapshot = live_song();
+        invite(&mut snapshot, "Ana", 2, 10, 4);
+        let x = guest2.resume_with(&mut snapshot, 3, &w2, true);
+        assert_eq!(guest2.revision(), 3);
+        assert!(x.patterns.iter().any(|p| p.name == "Ana lost"), "her confirmed area survives the host restart");
+        assert!(x.patterns.iter().any(|p| p.name == "Ana new"));
+    }
+
+    #[test]
+    fn set_participants_is_a_session_commit() {
+        let mut song = live_song();
+        invite(&mut song, "Ana", 2, 10, 4);
+        let mut authority = Authority::new(song.clone(), 0, 1);
+        let people = vec![
+            SessionParticipant { tag: HOST_TAG, name: "Host".into(), ..SessionParticipant::default() },
+            SessionParticipant { tag: 2, name: "Ana".into(), insert_first: 10, insert_count: 3, row_first: 4, row_count: 2, ..SessionParticipant::default() },
+            SessionParticipant { tag: 3, name: "Pedro".into(), insert_first: 13, insert_count: 3, row_first: 6, row_count: 2, ..SessionParticipant::default() },
+        ];
+        let commit = authority.set_participants(people.clone());
+        assert_eq!(commit.origin, HOST_TAG);
+        assert_eq!(commit.rev, 1);
+        assert_eq!(commit.patch.changed, vec![Key::new(Kind::Session, 0, 0)]);
+        assert_eq!(authority.confirmed().session.participants, people);
+        // no change in the roster: no new revision
+        let again = authority.set_participants(people);
+        assert_eq!(again.rev, 1);
+        assert_eq!(authority.revision(), 1);
     }
 }

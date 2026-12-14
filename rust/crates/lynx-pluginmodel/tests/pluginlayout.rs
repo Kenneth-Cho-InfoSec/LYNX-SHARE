@@ -80,6 +80,14 @@ fn parameter_indices_match_the_reference() {
     assert_eq!(pl::param_index(EffectKind::FruitySend, "Send to"), 3);
     assert_eq!(pl::param_index(EffectKind::RidgeStrip, "32C voicing"), 92);
     assert_eq!(pl::param_name(EffectKind::RidgeStrip, 92), "32C voicing");
+    // The 32C voicing is a hidden parameter (Effects.h kHiddenWithControl): the
+    // C++ info lists 85 parameters and stores it at mixsuite::ridge::h32 = 92,
+    // in the fixed EffectParams array past them.
+    assert_eq!(pl::param_count(EffectKind::RidgeStrip), 85);
+    assert_eq!(pl::hidden_param_index(EffectKind::RidgeStrip, "32C voicing"), 92);
+    assert_eq!(pl::hidden_param_name(EffectKind::RidgeStrip, 92), Some("32C voicing"));
+    assert_eq!(pl::hidden_param_name(EffectKind::RidgeStrip, 85), None);
+    assert_eq!(pl::hidden_param_index(EffectKind::Maximus, "32C voicing"), -1);
     for kind in [EffectKind::FruityLimiter, EffectKind::Maximus, EffectKind::FruityDelayBank, EffectKind::Diptych] {
         for index in 0..pl::param_count(kind) {
             let name = pl::param_name(kind, index);

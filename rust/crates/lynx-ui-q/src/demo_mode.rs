@@ -2,8 +2,11 @@
 //!
 //! Ported: the active flag, the virtual keyboard's name, the export target, the operations list, relay
 //! validation, menu-text matching, `param:` targets, modifier keys, argument validation, point/rectangle
-//! helpers, the drag path, export formats, MIDI event scheduling and the Mixer route checks. The JUCE
-//! component search, the peer gestures, the timers and the engine calls are the host's.
+//! helpers, the drag path, export formats, MIDI event scheduling and the Mixer route checks. Also the
+//! `handleDemoOp` argument reading that needs no component: how a target is located (`menu:` / `text:` /
+//! `row:` / `panelmenu:` / `window:`), `ui.controlmenu`'s target, `ui.list`'s limit, `ui.layout` /
+//! `ui.show` / `ui.welcome`'s names, a `cell` selector and `ui.type`'s plan. The JUCE component search,
+//! the peer gestures, the timers and the engine calls are the host's.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -434,6 +437,201 @@ pub fn session_name(name: Option<&str>) -> String {
     }
 }
 
+/// A panel `panelmenu:` targets (round 190qx: playlist, channelRack, pianoRoll, mixer, browser).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelName {
+    Playlist,
+    ChannelRack,
+    PianoRoll,
+    Mixer,
+    Browser,
+}
+
+/// How `locate` reads a target, before any component is searched for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocateTarget<'a> {
+    /// `menu:<text>`: an open menu's item (or the menu bar's title).
+    Menu(&'a str),
+    /// `text:<text>` / `row:<text>` (the bool: by row).
+    Text(&'a str, bool),
+    /// `panelmenu:<name>`; `None` for a name no panel has.
+    PanelMenu(Option<PanelName>, &'a str),
+    /// `settings`, or `window:<id>`: a tool window by its ID.
+    Window(&'a str),
+    /// `devices`: the Clip-launch detail view.
+    Devices,
+    /// Anything else: a control by component ID or name.
+    Component(&'a str),
+}
+
+pub fn locate_target(target: &str) -> LocateTarget<'_> {
+    if let Some(text) = target.strip_prefix("menu:") {
+        LocateTarget::Menu(text)
+    } else if let Some(text) = target.strip_prefix("text:") {
+        LocateTarget::Text(text, false)
+    } else if let Some(text) = target.strip_prefix("row:") {
+        LocateTarget::Text(text, true)
+    } else if let Some(name) = target.strip_prefix("panelmenu:") {
+        let panel = match name {
+            "playlist" => Some(PanelName::Playlist),
+            "channelRack" => Some(PanelName::ChannelRack),
+            "pianoRoll" => Some(PanelName::PianoRoll),
+            "mixer" => Some(PanelName::Mixer),
+            "browser" => Some(PanelName::Browser),
+            _ => None,
+        };
+        LocateTarget::PanelMenu(panel, name)
+    } else if target == "settings" {
+        LocateTarget::Window("settings")
+    } else if let Some(id) = target.strip_prefix("window:") {
+        LocateTarget::Window(id)
+    } else if target == "devices" {
+        LocateTarget::Devices
+    } else {
+        LocateTarget::Component(target)
+    }
+}
+
+/// A `parameter` argument: a string, or an integer (its decimal text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParamArg {
+    Text(String),
+    Int(i32),
+}
+
+/// The `param:...` target `ui.controlmenu` opens the menu of: the script's `target`,
+/// or channel / insert (+ slot) with `parameter`.
+pub fn controlmenu_target(
+    target: Option<&str>,
+    channel: Option<i32>,
+    insert: Option<i32>,
+    slot: Option<i32>,
+    parameter: Option<ParamArg>,
+) -> Result<String, String> {
+    if let Some(target) = target {
+        return text_arg(Some(target), "target", true);
+    }
+    let param = match parameter {
+        Some(ParamArg::Text(s)) => s,
+        Some(ParamArg::Int(v)) => v.to_string(),
+        None => String::new(),
+    };
+    if channel.is_some() && !param.is_empty() {
+        return Ok(format!("param:channel.{}.{}", channel.unwrap(), param));
+    }
+    if insert.is_some() && slot.is_some() && !param.is_empty() {
+        return Ok(format!("param:insert.{}.{}.{}", insert.unwrap(), slot.unwrap(), param));
+    }
+    if insert.is_some() && !param.is_empty() {
+        return Ok(format!("param:insert.{}.{}", insert.unwrap(), param));
+    }
+    Err("ui.controlmenu needs target (param:...), or channel / insert (+ slot) with parameter".to_string())
+}
+
+/// `ui.list`'s `limit`: clamped to 1..2000, 500 when the script gives none.
+pub fn list_limit(limit: Option<i32>) -> i32 {
+    limit.map_or(500, |l| l.clamp(1, 2000))
+}
+
+/// `ui.layout`'s style id.
+pub fn layout_style(id: &str) -> Result<lynx_core::layoutstyle::Style, String> {
+    match id {
+        "pattern" | "clipLaunch" | "simple" => Ok(lynx_core::layoutstyle::from_id(id)),
+        _ => Err("style must be pattern, clipLaunch or simple".to_string()),
+    }
+}
+
+/// A panel `ui.show` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowPanel {
+    ChannelRack,
+    PianoRoll,
+    Playlist,
+    Mixer,
+    Browser,
+    Loops,
+    Welcome,
+    GettingStarted,
+    Dock,
+    PluginManager,
+    Versions,
+}
+
+pub fn show_panel(name: &str) -> Result<ShowPanel, String> {
+    match name {
+        "channelRack" => Ok(ShowPanel::ChannelRack),
+        "pianoRoll" => Ok(ShowPanel::PianoRoll),
+        "playlist" => Ok(ShowPanel::Playlist),
+        "mixer" => Ok(ShowPanel::Mixer),
+        "browser" => Ok(ShowPanel::Browser),
+        "loops" => Ok(ShowPanel::Loops),
+        "welcome" => Ok(ShowPanel::Welcome),
+        "gettingStarted" => Ok(ShowPanel::GettingStarted),
+        "dock" => Ok(ShowPanel::Dock),
+        "pluginManager" => Ok(ShowPanel::PluginManager),
+        "versions" => Ok(ShowPanel::Versions),
+        _ => Err("panel must be channelRack, pianoRoll, playlist, mixer, browser, loops, welcome, gettingStarted, dock, pluginManager or versions".to_string()),
+    }
+}
+
+/// `ui.welcome`'s choice: a layout choice, or `skip` (`Choice::None`).
+pub fn welcome_choice(id: &str) -> Result<lynx_platform::onboarding::Choice, String> {
+    let choice = lynx_platform::onboarding::choice_from_id(id);
+    if choice == lynx_platform::onboarding::Choice::None && id != "skip" {
+        return Err("choice must be mobile, fl, live, timeline, new or skip".to_string());
+    }
+    Ok(choice)
+}
+
+/// A `cell` argument: a cell by row and column, or by row and the name it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CellSelector {
+    Grid { row: i32, column: i32 },
+    Named { row: i32, name: String },
+}
+
+/// The `cell` fields a script gives (`None` for a field it does not).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CellSpec {
+    pub row: Option<i32>,
+    pub column: Option<i32>,
+    pub name: Option<String>,
+}
+
+/// `cellOf`'s reading of `cell`: no cell object, a named cell, or a grid cell.
+pub fn cell_selector(cell: Option<&CellSpec>) -> Result<Option<CellSelector>, String> {
+    let Some(cell) = cell else { return Ok(None) };
+    if let (Some(row), Some(name)) = (cell.row, &cell.name) {
+        return Ok(Some(CellSelector::Named { row, name: name.clone() }));
+    }
+    match (cell.row, cell.column) {
+        (Some(row), Some(column)) => Ok(Some(CellSelector::Grid { row, column })),
+        _ => Err("cell needs integer row and column (or row and name)".to_string()),
+    }
+}
+
+/// What `ui.type` types: the text (at most 200 characters), one character every
+/// `interval` ms (0..1000, 70 by default), and how long the typing takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypePlan {
+    pub text: String,
+    pub interval_ms: i32,
+    pub seconds: f64,
+}
+
+impl TypePlan {
+    /// When character `index` is typed, in ms from the start (at least 1).
+    pub fn delay_ms(&self, index: usize) -> i32 {
+        (index as i32 * self.interval_ms).max(1)
+    }
+}
+
+pub fn type_plan(text: &str, interval: Option<i32>) -> TypePlan {
+    let text: String = text.chars().take(200).collect();
+    let interval_ms = interval.map_or(70, |i| i.clamp(0, 1000));
+    TypePlan { seconds: text.chars().count() as f64 * interval_ms as f64 / 1000.0, text, interval_ms }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,6 +805,115 @@ mod tests {
         for (i, op) in ops.iter().enumerate() {
             assert!(!ops[..i].contains(op), "{op} is listed twice");
         }
+    }
+
+    #[test]
+    fn locate_reads_its_targets() {
+        assert_eq!(locate_target("menu:File"), LocateTarget::Menu("File"));
+        assert_eq!(locate_target("text:Search"), LocateTarget::Text("Search", false));
+        assert_eq!(locate_target("row:Bass"), LocateTarget::Text("Bass", true));
+        assert_eq!(locate_target("panelmenu:mixer"), LocateTarget::PanelMenu(Some(PanelName::Mixer), "mixer"));
+        assert_eq!(locate_target("panelmenu:nowhere"), LocateTarget::PanelMenu(None, "nowhere"));
+        assert_eq!(locate_target("settings"), LocateTarget::Window("settings"));
+        assert_eq!(locate_target("window:versions"), LocateTarget::Window("versions"));
+        assert_eq!(locate_target("devices"), LocateTarget::Devices);
+        assert_eq!(locate_target("menuButton"), LocateTarget::Component("menuButton"));
+        // a bare prefix is still that kind, with empty text
+        assert_eq!(locate_target("menu:"), LocateTarget::Menu(""));
+        assert_eq!(locate_target("window:"), LocateTarget::Window(""));
+    }
+
+    #[test]
+    fn controlmenu_builds_param_targets() {
+        assert_eq!(controlmenu_target(Some("param:channel.1.2"), None, None, None, None), Ok("param:channel.1.2".to_string()));
+        assert!(controlmenu_target(Some(""), None, None, None, None).is_err());
+        assert_eq!(
+            controlmenu_target(None, Some(3), None, None, Some(ParamArg::Text("volume".into()))),
+            Ok("param:channel.3.volume".to_string())
+        );
+        assert_eq!(
+            controlmenu_target(None, None, Some(1), Some(2), Some(ParamArg::Int(7))),
+            Ok("param:insert.1.2.7".to_string())
+        );
+        assert_eq!(
+            controlmenu_target(None, None, Some(1), None, Some(ParamArg::Text("pan".into()))),
+            Ok("param:insert.1.pan".to_string())
+        );
+        assert!(controlmenu_target(None, Some(3), None, None, None).is_err());
+        assert!(controlmenu_target(None, Some(3), None, None, Some(ParamArg::Text(String::new()))).is_err());
+        assert!(controlmenu_target(None, None, None, Some(2), Some(ParamArg::Int(7))).is_err());
+    }
+
+    #[test]
+    fn list_layout_show_and_welcome_arguments() {
+        assert_eq!(list_limit(None), 500);
+        assert_eq!(list_limit(Some(0)), 1);
+        assert_eq!(list_limit(Some(99999)), 2000);
+        assert_eq!(list_limit(Some(42)), 42);
+
+        assert_eq!(layout_style("clipLaunch"), Ok(lynx_core::layoutstyle::Style::ClipLaunch));
+        assert_eq!(layout_style("simple"), Ok(lynx_core::layoutstyle::Style::Simple));
+        assert_eq!(
+            layout_style("grid"),
+            Err("style must be pattern, clipLaunch or simple".to_string())
+        );
+
+        assert_eq!(show_panel("pianoRoll"), Ok(ShowPanel::PianoRoll));
+        assert_eq!(show_panel("pluginManager"), Ok(ShowPanel::PluginManager));
+        assert!(show_panel("settings").is_err());
+        assert!(show_panel("").is_err());
+
+        use lynx_platform::onboarding::Choice;
+        assert_eq!(welcome_choice("fl"), Ok(Choice::Fl));
+        assert_eq!(welcome_choice("new"), Ok(Choice::Newcomer));
+        assert_eq!(welcome_choice("skip"), Ok(Choice::None));
+        assert_eq!(
+            welcome_choice("everything"),
+            Err("choice must be mobile, fl, live, timeline, new or skip".to_string())
+        );
+    }
+
+    #[test]
+    fn cell_selectors() {
+        assert_eq!(cell_selector(None), Ok(None));
+        assert_eq!(
+            cell_selector(Some(&CellSpec { row: Some(2), column: Some(5), name: None })),
+            Ok(Some(CellSelector::Grid { row: 2, column: 5 }))
+        );
+        assert_eq!(
+            cell_selector(Some(&CellSpec { row: Some(1), column: None, name: Some("Kick".into()) })),
+            Ok(Some(CellSelector::Named { row: 1, name: "Kick".into() }))
+        );
+        // a name wins over a column, as in cellOf
+        assert_eq!(
+            cell_selector(Some(&CellSpec { row: Some(1), column: Some(5), name: Some("Kick".into()) })),
+            Ok(Some(CellSelector::Named { row: 1, name: "Kick".into() }))
+        );
+        assert_eq!(
+            cell_selector(Some(&CellSpec { row: Some(1), column: None, name: None })),
+            Err("cell needs integer row and column (or row and name)".to_string())
+        );
+        assert!(cell_selector(Some(&CellSpec::default())).is_err());
+    }
+
+    #[test]
+    fn typing_plan() {
+        let plan = type_plan("hello", None);
+        assert_eq!(plan.text, "hello");
+        assert_eq!(plan.interval_ms, 70);
+        assert_eq!(plan.seconds, 0.35);
+        assert_eq!(plan.delay_ms(0), 1);
+        assert_eq!(plan.delay_ms(2), 140);
+
+        let plan = type_plan(&"x".repeat(250), Some(99999));
+        assert_eq!(plan.text.chars().count(), 200);
+        assert_eq!(plan.interval_ms, 1000);
+        assert_eq!(plan.seconds, 200.0);
+
+        let plan = type_plan("ab", Some(-5));
+        assert_eq!(plan.interval_ms, 0);
+        assert_eq!(plan.seconds, 0.0);
+        assert_eq!(plan.delay_ms(3), 1);
     }
 
     #[test]

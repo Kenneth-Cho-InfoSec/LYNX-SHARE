@@ -55,8 +55,14 @@ one copy of each header is the goal, not two.
 - `session_pack.rs` — slice of `src/engine/SessionPack.{h,cpp}`: the package manifest (`Manifest`, `MediaEntry`,
   `PluginIdentity`, `SessionParticipant` from `lynx-core`) with its compact JSON round trip, `media_entry`, and the
   archive packing / unpacking over `lynx-formats`' ZIP reader and writer (`pack_entries`, `pack_archive`,
-  `unpack_archive`, which checks every media entry the manifest lists). The stand-in rendering, choosing a song's
-  media and the session parts are not here.
+  `unpack_archive`, which checks every media entry the manifest lists). Also the stand-in planning and rendering
+  (`plan_renders`, `render_stand_ins`, `apply_rendered`, `sound_end`), the per-channel/insert renders that feed them,
+  `fresh_for_export`, `resolve_plugins`, `source_hash`, `tail_ticks`, the JUCE ZIP layout (`pack_archive_juce`) and
+  media de-duplication (`dedupe_media`). Choosing a song's media files is not here.
+- `session_parts.rs` — `src/core/SessionParts.{h,cpp}` (Online Sessions, round 168a): `invite`, `guest_copy`,
+  `extract`, `merge` / `MergeReport` and `keep_only_part`, plus `owner_of_channel`. A part is the participant's own
+  channels/patterns/notes/automations/clips/inserts/rows plus stubs of referenced host entities; merge replaces that
+  area by uid and moves reserved inserts/rows when the host used them meanwhile.
 - `stem_mixer.rs` — `StemTap` / `StemMixer` / `plan_stem_tap` of `src/core/ExportOptions.{h,cpp}`: the Master a stem
   render adds up (its own channels, then each tapped insert at its route level through its delay) reproduced from the
   shared render's taps, block by block, over `lynx-core`'s `DelayLine`.
@@ -70,8 +76,17 @@ one copy of each header is the goal, not two.
   detachment), `to_release_0132` (`own_data_sets`, `draftLength`, `playlistTracksPinned`, clip index 26, slot `title`,
   `heldNotes`, DirectWave `0x4C59` zone record stripping, LYNX drum `modelParams` / target checking, Slicex
   automation, `item_notes_for_0132`, and `effectsOn`), `for_release_through_0132`, and `no_length_rule_of` /
-  `lynx_drum_kind`. `lynx-app` is a dev-dependency (no cycle), so `item_notes_for_0132` is tested on a real `.lynx`
-  written by `lynx_app::project_file::to_json` and the result is loaded back by `from_json`.
+  `lynx_drum_kind`. Also the whole 0.1.32 → 0.1.31 step (`to_release_0131`, with `slots_for_0131` and
+  `note_repeats_for_0131`: rows past 10 and their automation, ratchets as their strikes, dropped Conditions, channel
+  Pitch / 3x Osc automation, Effector's newer Kilohearts laws, engineRev 5 note behaviour, controller links, and the
+  engine revision caps), two 0.1.31 → 0.1.30 parts (`key_markers_for_0130`: key marker keys dropped;
+  `jsfx_for_0130`: JSFX slots emptied and JSFX channels turned into empty Samplers) and the whole 0.1.28 → 0.1.27 step
+  (`to_release_0127`: Anvil Bus flattening, cut/pad/warp/freeze settings, clip groove and envelope fields,
+  multi-target automation links, and the song keys). `project_downgrade/chain.rs` holds the full release chain:
+  `to_release_0130` (the 0.1.31 rollup parts, LYNX Model / newer effects / Helix round 4 / Sections / Chord lane and
+  the rest of the 0.1.30 step), the 0.1.30 → 0.1.28 rollup step, `to_release_0128`, and `for_release` (steps newest
+  first, then the `savedBy` / `copiedFrom` stamp). `lynx-app` is a dev-dependency (no cycle), so `item_notes_for_0132`
+  is tested on a real `.lynx` written by `lynx_app::project_file::to_json` and the result is loaded back by `from_json`.
 - `export_done.rs` — `src/core/ExportDone.h`: the two LYNX extras and the chime hook.
 - `export_silence.rs` — `src/core/ExportSilence.h`: why an export came out silent.
 - `project_key.rs` — `src/core/ProjectKey.h` plus FL's reference scale table and LYNX's scale list from
@@ -83,7 +98,10 @@ one copy of each header is the goal, not two.
 
 ## Tests
 
-`cargo test -p lynx-engine-h` → 49 passing. They come from the matching C++ tests:
+`cargo test -p lynx-engine-h` → 49 passing before this batch; the new `slots_for_0131` and `to_release_0127` tests are
+derived from `ProjectDowngrade.cpp`'s step comments. The full crate test run is blocked in the workspace by compile
+errors in the `lynx-app` dev-dependency (`crates/lynx-app/src/project_file.rs`), not by this crate; the downgrade
+module's tests pass in a scratch crate against `lynx-core`. They come from the matching C++ tests:
 `tests/Issues190ngTests.inc` (export name wildcards, the template kept with the choices),
 `tests/Export190kaTests.inc` (formats, settings round trip, size estimate and FL mask, AAC rates, decimation),
 `tests/ExportSections190apTests.inc` (markers cut the song, each section renders as a selection, file names and
@@ -107,17 +125,16 @@ package tests pack and unpack a real ZIP. The ZIP layout test checks the entry n
 - `includes_current_stem` / `current_stem_song`: the Mixer's "Current track" is not in the `Song` model.
 - `Exporter`, `FlStudioExport`, `Export397Test`, `ExportParityTest`, `RenderAgainTest` render through the full
   `AudioEngine` and plugin hosting: not here.
-- `ProjectDowngrade`'s step chain and `for_release` driver: only the public Notes-window step, two helpers and the
-  entry types are ported. The C++ document shape and `lynx-app`'s differ (the C++ writes root arrays such as
-  `playlistTrackNotes`, `playlistClipNotes`, while `lynx-app` writes per-track `notes` and an arrangement's
-  `markerNotes`), so on a real `lynx-app` document the ported step currently affects the arrangement marker notes.
-- `SessionPack`'s stand-ins (rendering them through `PluginHost`) and its session parts are not here; the manifest and
-  the ZIP are (`lynx-formats`' ZIP reader/writer).
+- `ProjectDowngrade`'s `for_release` works on the JSON document. Track versions are cut to the active one directly
+  in the document; the automation curves only the dropped versions' lanes used are removed too, with their clips and
+  lanes renumbered (the C++ does that through `Song::remove_automation`; this port mirrors it on the document, since
+  the project document codec lives in `lynx-app`).
+- `SessionPack`'s stand-ins (rendering them through `PluginHost`) are not here; the manifest and the ZIP are
+  (`lynx-formats`' ZIP reader/writer).
 - `Exporter`'s `ExportJob`, `LiveExportHold`, the stem passes and the real-time bounce need the full `AudioEngine`.
 - `RenderStream` takes channel slices; the JUCE audio buffer is the caller's.
 
 ## Remaining work
 
 - `Exporter` / `FlStudioExport` / `Export397Test` / `ExportParityTest` / `RenderAgainTest`, `planStemTap` / `StemMixer`.
-- The rest of `ProjectDowngrade` (the 0.1.31 → 0.1.27 steps and full `for_release`), `SessionPack`'s stand-in
-  rendering and parts, `Exporter`'s job, and the `src/ui` export / project dialogs.
+- `Exporter`'s live render job wiring and the `src/ui` export / project dialogs.

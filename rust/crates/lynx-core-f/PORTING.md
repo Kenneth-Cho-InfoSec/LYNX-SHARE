@@ -13,10 +13,11 @@ Sources from `src/core` that this crate owns, and where each stands.
 | `ProjectContents.h` / `.cpp` | `src/project_contents.rs` | Patterns, samples, generators, effects and automation items. |
 | `Effects.h` / `Effects.cpp` (names) | `src/effect_names.rs` | The complete `effectInfo().name` table for all 156 `EffectKind` values, used by `project_contents::effect_slot_name`. |
 | `ExportBundle.h` / `.cpp` | `src/export_bundle.rs` | The plan, stem/MIDI file list, key signature, tempo/key text and README. The renderer is the `QuickRender` trait; `SongQuickRender` implements it from `lynx-core`'s Playlist. |
+| `HardwareOutput.h` (pure-logic half) | `src/hardware_output.rs` | `outputTargets` / `outputChannelsOf` / `outputAvailable` / `outputTargetName`, `addToOutput`, and issue #289's `hardwareExportLayout` (the Channels = HardwareOutputs file layout `ExportOptions` refers to). The `HardwareOutput` buses are in `lynx-dsp`; the renderer stays engine-side. |
 
 ## Dependencies
 
-`lynx-core`, `lynx-core-d` (the FPC kit reader) and `lynx-midi` (the project key and FL reference scales).
+`lynx-core`, `lynx-core-d` (the FPC kit reader), `lynx-dsp` (the export `Dither`) and `lynx-midi` (the project key and FL reference scales).
 
 ## Engine boundary
 
@@ -44,13 +45,24 @@ Inline Rust tests mirror the matching C++ suites:
 - `SafetyTests118.inc` → `project_safety::tests`
 - `Export190kaTests.inc` → `export_options::tests`
 - `Issues190ngTests.inc` → `export_naming::tests`, `export_options::tests`
+- `Issues190qbTests.inc` (folders in the export name) → `export_naming::tests`
+- `Details2_190tdTests.inc` (preset rename) → `export_options::tests`
 - `QaFix190kqTests.inc` → the silent-export case moved to the canonical `lynx-engine-h` port
 - `UiFl115Tests.inc`, `GranDrop165Tests.inc` → `project_contents::tests`
-- `ExportSections190apTests.inc` (sections) → `export_render::tests`
+- `ExportSections190apTests.inc`, `Sections190olTests.inc` (sections) → `export_render::tests`, `export_options::tests`
+- `StemPass190gjTests.inc` (the tap's inputs), `Small190ghTests.inc` (extra outputs), `QuickWins190vtTests.inc` (the Current stem) → `export_render::tests`
+- `DialogsTests84.inc` (options text, render ranges, stem lists, tail/mono, dither without noise shaping) → `export_options::tests`, `export_render::tests`
+- `RenderKhz392Tests.inc` → `export_naming::tests`
+- `Beta190vrTests.inc` (the `savedBy` version rule) → `project_safety::tests`
 - `ExportBundle184aTests.inc` → `export_bundle::tests`
+- `HwOut156Tests.inc` (`hwout_targets_pairs_then_monos`, `hwout_routing_math`) and `Batch292Tests190sw.inc` (`issue289_190sw_the_hardware_outputs_files_channels`) → `hardware_output::tests`
+- `Iss158Tests.inc` `iss158_midi_export_writes_what_plays` → `export_render::tests`
 
-`cargo test -p lynx-core-f`: 36 passed, 0 failed.
+`cargo test -p lynx-core-f`: 78 passed, 0 failed. Hardware-output property tests (layout oracle + cap monotonicity/order invariance, routing per-mode/centred/superposition/short-buffer, target list + name-suffix/monotone availability, hardware-outputs file estimate/channel-count/naming) are in `hardware_output::tests`.
 
 ## Remaining work
 
 - The stand-in projection itself stays in the engine; this crate only takes its presence as a boundary input.
+- `DialogsTests84.inc` `export_mp3_encoder_frames` is not portable yet: `lynx-codecs` owns the `Mp3Encoder` port, and only its pure-logic half (`Mp3Scan`, `scan_mp3`, `plain_ascii`) exists there; the encoder class wraps `libmp3lame`.
+- `Small190ghTests.inc` `small190gh_render_is_the_same_in_any_block_size` and `small190gh_channel_stems_and_top_level_insert_stems_sum_to_the_mix`, and `StemPass190gjTests.inc` `stems190gj_taps_of_one_render_equal_each_stems_own_render`, need a full renderer with taps. `lynx-engine` owns that port: `rack_render.rs` has the `RackCore` serial process slices, but not the `RackRenderer` / `RackState` / `RenderTaps` transport wrapper the C++ tests drive.
+- `HwOut156Tests.inc` `hwout_renderer_feeds_buses_and_master` needs the `RackRenderer` / `RackState` wrapper that feeds monitored inserts into the `HardwareOutput` buses. Rechecked 2026-12-14: `RenderTaps` / `copy_to_render_tap` exist in `lynx-engine`'s `rack_render.rs` and `RackCore` renders serially, but there is still no `RackState::build` / `hwRoutes` / live-input-to-hardware-output feed, and `lynx-codecs`' `Mp3Encoder` is still only `scan_mp3` / `plain_ascii` (the encoder class wraps libmp3lame), so `DialogsTests84.inc` `export_mp3_encoder_frames` stays unported. `hwout_flp_import` belongs to the FLP importer (`lynx-formats`).

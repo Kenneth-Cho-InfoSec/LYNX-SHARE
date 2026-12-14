@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use lynx_core::song::channel::{ChannelDef, InstrumentKind, PluginRef};
+use lynx_core::song::channel::{ChannelDef, ForeignPluginFormat, InstrumentKind, PluginRef};
 use lynx_core::song::mixer::{EffectKind, EffectSlot, MixerTrack};
 use lynx_core::song::Song;
 use lynx_core_h::online::{Key, Kind, LiveSession, Patch, StandIns};
@@ -96,6 +96,52 @@ fn what_arrives_from_the_network_is_cut_to_the_limits() {
     rp::clean_shared_list(&mut list);
     assert_eq!(list.len(), 1); // the duplicate id and the empty id are gone
     assert!(rp::find(&list, &list[0].id).is_some() && rp::find(&list, "none").is_none());
+
+    // the exact C++ case: control characters and sizes, duplicate and negative indices, default out of range
+    let mut s = rp::Shared {
+        name: "n".repeat(300) + "\n\t",
+        ..Default::default()
+    };
+    s.params = vec![
+        rp::Param {
+            index: 0,
+            name: "Cut\u{1}off".into(),
+            def: 9.0,
+            ..Default::default()
+        },
+        rp::Param { index: 1, name: "Wave".into(), ..Default::default() },
+    ];
+    s.params.push(s.params[0].clone()); // the same index twice
+    s.params.push(rp::Param { index: -3, name: "bad".into(), ..Default::default() });
+    s.params.push(rp::Param {
+        index: 40,
+        name: "Steps without names".into(),
+        steps: 4,
+        step_names: vec!["a".into(), "b".into()],
+        ..Default::default()
+    });
+    rp::clean_shared(&mut s);
+    assert_eq!(s.name.len(), rp::MAX_TEXT);
+    assert_eq!(s.params.len(), 3);
+    assert_eq!(s.params[0].name, "Cutoff");
+    assert_eq!(s.params[0].def, 1.0);
+    assert_eq!(s.params[2].index, 40);
+    assert_eq!(s.params[2].steps, 4); // (the count stays, the names did not match it)
+    assert!(s.params[2].step_names.is_empty());
+
+    // the list cap: one per id, at most MAX_SHARED
+    s.id = "host-plug".into();
+    let mut many = vec![s.clone(); 40];
+    rp::clean_shared_list(&mut many);
+    assert_eq!(many.len(), 1);
+    for i in 0..40 {
+        let mut extra = s.clone();
+        extra.id.push_str(&i.to_string());
+        many.push(extra);
+    }
+    rp::clean_shared_list(&mut many);
+    assert_eq!(many.len(), rp::MAX_SHARED);
+    assert!(rp::find(&many, &s.id).is_some());
 }
 
 #[test]
@@ -109,10 +155,19 @@ fn values_on_a_plugin_ref_stay_sorted_and_clean() {
     assert_eq!(r.values, vec![(1, 0.25), (5, 0.5)]);
     assert_eq!(rp::value_of(&r, 5, -1.0), 0.5);
     assert_eq!(rp::value_of(&r, 9, -1.0), -1.0);
+    // a NaN is stored as 0, never as a NaN
+    assert!(rp::set_value(&mut r, 7, f32::NAN));
+    assert_eq!(rp::value_of(&r, 7, 0.9), 0.0);
 
-    r.values = vec![(2, 0.1), (2, 0.9), (-1, 0.5), (3, f32::NAN)];
+    // the exact C++ case: out-of-range indices go, the last of an index wins, at most MAX_PARAMS
+    r.values = vec![(9, 0.5), (3, 7.0), (9, 0.75), (-4, 0.1), (1 << 21, 0.1), (1, f32::NAN)];
     rp::clean_values(&mut r);
-    assert_eq!(r.values, vec![(2, 0.9), (3, 0.0)]); // the last of an index wins
+    assert_eq!(r.values, vec![(1, 0.0), (3, 1.0), (9, 0.75)]);
+    for i in 0..5000 {
+        r.values.push((i + 10, 0.5));
+    }
+    rp::clean_values(&mut r);
+    assert_eq!(r.values.len(), rp::MAX_PARAMS);
 }
 
 #[test]
@@ -158,12 +213,14 @@ fn a_guests_proposal_never_carries_a_state() {
         let r = rp::ref_at(&mut carrier, &place).unwrap();
         r.played_by = 9;
         *r.state.edit() = "garbage".into();
+        r.foreign.format = ForeignPluginFormat::Vst3;
         r.values = vec![(1, 0.5), (1, 0.9), (2, 1.5)];
     }
     rp::sanitize(&mut carrier, 1);
     let r = rp::ref_at_const(&carrier, &place).unwrap();
     assert_eq!(r.played_by, 1);
     assert!(r.state.is_empty());
+    assert_eq!(r.foreign.format, ForeignPluginFormat::None);
     assert_eq!(r.values, vec![(1, 0.9), (2, 1.0)]);
 
     // an unhosted ref keeps nothing
@@ -204,6 +261,23 @@ fn the_limiter_refills_over_time() {
 }
 
 #[test]
+fn the_limiter_matches_the_cpp_case() {
+    let mut l = rp::Limiter::new(10.0, 20.0); // 10 a second, 20 at once
+    assert!(l.allow(2, 0.0, 0));
+    assert!(l.allow(2, 0.0, 15));
+    assert!(l.allow(2, 0.0, 5));
+    assert!(!l.allow(2, 0.0, 1)); // empty
+    assert!(!l.allow(2, 50.0, 1)); // 50 ms later still under one
+    assert!(l.allow(2, 150.0, 1)); // refilled: one
+    assert!(l.allow(3, 150.0, 20)); // each guest has their own
+    assert!(!l.allow(3, 150.0, 1));
+    assert!(l.allow(2, 60000.0, 20)); // never more than the burst
+    assert!(!l.allow(2, 60000.0, 1));
+    assert!(!l.allow(2, 60500.0, 6)); // (a refused one costs nothing)
+    assert!(l.allow(2, 60500.0, 5));
+}
+
+#[test]
 fn the_outbox_batches_writes_and_forgets_arrived_values() {
     let mut ob = rp::Outbox::new(200.0, 700.0, 5);
     let mut r = PluginRef::default();
@@ -215,6 +289,19 @@ fn the_outbox_batches_writes_and_forgets_arrived_values() {
     r.values = vec![(1, 0.5)];
     assert!(ob.due(&r, 2000.0).is_empty()); // arrived and not undone for a while: done
     assert!(ob.empty());
+
+    // a value the session keeps refusing is given up after a few tries (the session's value stands)
+    let mut stubborn = rp::Outbox::new(200.0, 700.0, 3);
+    stubborn.set(0, 0.9, 0.0);
+    let refused = PluginRef::default(); // (never takes the value)
+    let mut writes = 0;
+    let mut t = 0.0;
+    while t < 20000.0 {
+        writes += stubborn.due(&refused, t).len();
+        t += 100.0;
+    }
+    assert_eq!(writes, 3);
+    assert!(stubborn.empty());
 }
 
 #[test]
@@ -277,7 +364,7 @@ fn who_renders_live_stand_ins_with_song_session() {
     c.instrument = InstrumentKind::Plugin;
     c.plugin.id = "vst3:serum".into();
     c.plugin.name = "Serum".into();
-    c.plugin.played_by = 2;
+    c.plugin.played_by = 1; // the host renders a guest's part (Remote190aiTests.inc)
     song.channels.push(c);
 
     song.mixer.resize(6, MixerTrack::default());
@@ -285,7 +372,7 @@ fn who_renders_live_stand_ins_with_song_session() {
     slot.kind = EffectKind::Plugin;
     slot.plugin.id = "vst3:valhalla".into();
     slot.plugin.name = "Valhalla".into();
-    slot.plugin.played_by = 2;
+    slot.plugin.played_by = 1;
     song.mixer[4].effects.push(slot);
 
     let sess = SongLiveSession;
@@ -301,12 +388,13 @@ fn who_renders_live_stand_ins_with_song_session() {
         BTreeSet::from([insert_key])
     );
 
-    // Ana (2) renders both; host (1) and Pedro (3) render nothing.
+    // The host (1) renders both; Ana (2) owns them (an owner never renders its own part) and Pedro (3) plays neither.
     assert_eq!(
-        rp::to_render(&song, &host_needs, 2, &|_| false, &|_| true, &sess, &stand_ins).len(),
+        rp::to_render(&song, &host_needs, 1, &|_| false, &|_| true, &sess, &stand_ins).len(),
         2
     );
     assert!(rp::to_render(&song, &host_needs, 1, &|_| true, &|_| true, &sess, &stand_ins).is_empty());
+    assert!(rp::to_render(&song, &host_needs, 2, &|_| false, &|_| true, &sess, &stand_ins).is_empty());
     assert!(rp::to_render(&song, &host_needs, 3, &|r| r.name != "Serum", &|_| true, &sess, &stand_ins).is_empty());
-    assert!(rp::to_render(&song, &BTreeSet::new(), 2, &|_| false, &|_| true, &sess, &stand_ins).is_empty());
+    assert!(rp::to_render(&song, &BTreeSet::new(), 1, &|_| false, &|_| true, &sess, &stand_ins).is_empty());
 }

@@ -253,6 +253,65 @@ pub fn item_index(items: &[String], value: &str) -> Option<usize> {
     items.iter().position(|i| i == value)
 }
 
+/// What a Loop Starter channel menu item does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelMenuAction {
+    ReplaceSample,
+    GenerateSteps,
+    SetLocked(bool),
+    SetCategory(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMenuItem {
+    pub label: String,
+    pub ticked: bool,
+    pub action: ChannelMenuAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelMenuEntry {
+    Header(String),
+    Item(ChannelMenuItem),
+}
+
+/// The "Loop Starter ›" submenu of a Loop Starter channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMenu {
+    pub title: String,
+    pub entries: Vec<ChannelMenuEntry>,
+}
+
+/// "Loop Starter ›" for a Loop Starter channel's right-click menu (`None` for other channels):
+/// Sound (replace sample, generate steps, locked), then the one-shot categories.
+pub fn channel_menu(song: &Song, channel: i32, config: &Config) -> Option<ChannelMenu> {
+    if channel < 0 || channel as usize >= song.channels.size() {
+        return None;
+    }
+    let c = &song.channels[channel as usize];
+    if c.loop_starter_pattern < 0 {
+        return None;
+    }
+    let item = |label: String, ticked: bool, action: ChannelMenuAction| {
+        ChannelMenuEntry::Item(ChannelMenuItem { label, ticked, action })
+    };
+    let mut entries = vec![
+        ChannelMenuEntry::Header(tr("Sound")),
+        item(tr("Replace sample"), false, ChannelMenuAction::ReplaceSample),
+        item(tr("Generate steps"), false, ChannelMenuAction::GenerateSteps),
+        item(tr("Locked"), c.loop_starter_locked, ChannelMenuAction::SetLocked(!c.loop_starter_locked)),
+        ChannelMenuEntry::Header(tr("One-shot category")),
+    ];
+    for category in categories_for(config, &genre_of(song, channel)) {
+        entries.push(item(
+            category_label(&category),
+            category == c.loop_starter_category,
+            ChannelMenuAction::SetCategory(category),
+        ));
+    }
+    Some(ChannelMenu { title: tr("Loop Starter"), entries })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +461,123 @@ mod tests {
         let items = vec!["Any".to_string(), "Minor".to_string()];
         assert_eq!(item_index(&items, "Minor"), Some(1));
         assert_eq!(item_index(&items, "Major"), None);
+    }
+
+    #[test]
+    fn starter_edges() {
+        // no configured genre: the usual one-shot categories, once each
+        let categories = categories_for(&Config::default(), "none");
+        assert_eq!(categories.len(), 11);
+        assert_eq!(categories[0], "kick");
+        assert!(categories.contains(&"crash".to_string()));
+
+        // a memory of no blocks keeps nothing
+        let mut recent = vec!["a".to_string()];
+        remember_recent(&mut recent, "b", 0);
+        assert!(recent.is_empty());
+        remember_recent(&mut recent, "c", -1);
+        assert!(recent.is_empty());
+
+        // no channels, or every one selected: all of them
+        assert!(dice_channels(&[], &[]).is_empty());
+        assert_eq!(dice_channels(&[1, 2], &[1, 2]), vec![1, 2]);
+
+        // a single channel keeps its lock; a locked channel is skipped only when replacing many
+        let mut locked = channel(0, "kick");
+        locked.loop_starter_locked = true;
+        let song = song_with_channels(1, &[channel(0, "kick"), locked]);
+        assert_eq!(replace_targets(&song, &[1]), vec![1]);
+        assert_eq!(replace_targets(&song, &[0, 1]), vec![0]);
+        assert_eq!(replace_targets(&song, &[0, 99, -1]), vec![0]);
+
+        assert_eq!(ideal_height(0), ideal_height(2));
+        assert!(ideal_height(10) > ideal_height(2));
+        assert_eq!(item_index(&[], "x"), None);
+
+        // the first free number, even below a used one
+        let mut song = song_with_channels(0, &[]);
+        song.patterns.push(Pattern { name: "Loop Starter #2".into(), ..Default::default() });
+        assert_eq!(next_pattern_name(&song), "Loop Starter #1");
+
+        // a genre the config does not know still lists the usual categories
+        let mut song = song_with_channels(1, &[channel(0, "clap")]);
+        song.patterns[0].loop_starter_genre = "unknown".into();
+        let menu = channel_menu(&song, 0, &Config::default()).unwrap();
+        let items = menu.entries.iter().filter(|e| matches!(e, ChannelMenuEntry::Item(_))).count();
+        assert_eq!(items, 3 + 11);
+        let ticked: Vec<&str> = menu
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                ChannelMenuEntry::Item(i) if i.ticked => Some(i.label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ticked, ["Clap"]);
+    }
+
+    #[test]
+    fn the_channel_menu() {
+        let config = Config {
+            default_genre: "trap".into(),
+            genres: vec![Genre {
+                id: "trap".into(),
+                label: "Trap".into(),
+                kit: vec![("snare".into(), 2.0), ("kick".into(), 1.0)],
+            }],
+        };
+        let mut song = song_with_channels(1, &[channel(0, "kick"), channel(-1, "hat"), channel(0, "snare")]);
+        song.patterns[0].loop_starter_genre = "trap".into();
+        song.channels.edit()[0].loop_starter_locked = true;
+        let menu = channel_menu(&song, 0, &config).unwrap();
+        assert_eq!(menu.title, "Loop Starter");
+        assert_eq!(menu.entries[0], ChannelMenuEntry::Header("Sound".into()));
+        assert_eq!(
+            menu.entries[1],
+            ChannelMenuEntry::Item(ChannelMenuItem {
+                label: "Replace sample".into(),
+                ticked: false,
+                action: ChannelMenuAction::ReplaceSample,
+            })
+        );
+        assert_eq!(
+            menu.entries[2],
+            ChannelMenuEntry::Item(ChannelMenuItem {
+                label: "Generate steps".into(),
+                ticked: false,
+                action: ChannelMenuAction::GenerateSteps,
+            })
+        );
+        assert_eq!(
+            menu.entries[3],
+            ChannelMenuEntry::Item(ChannelMenuItem {
+                label: "Locked".into(),
+                ticked: true,
+                action: ChannelMenuAction::SetLocked(false),
+            })
+        );
+        assert_eq!(menu.entries[4], ChannelMenuEntry::Header("One-shot category".into()));
+        // the genre's kit first, every category listed, only the channel's own ticked
+        assert_eq!(
+            menu.entries[5],
+            ChannelMenuEntry::Item(ChannelMenuItem {
+                label: "Snare".into(),
+                ticked: false,
+                action: ChannelMenuAction::SetCategory("snare".into()),
+            })
+        );
+        let ticked: Vec<&str> = menu
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                ChannelMenuEntry::Item(i) if i.ticked => Some(i.label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ticked, ["Locked", "Kick"]);
+        // not a Loop Starter channel, or no such channel: no submenu
+        assert!(channel_menu(&song, 1, &config).is_none());
+        assert!(channel_menu(&song, 9, &config).is_none());
+        assert!(channel_menu(&song, -1, &config).is_none());
     }
 }

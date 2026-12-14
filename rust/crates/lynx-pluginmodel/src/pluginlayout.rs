@@ -329,6 +329,28 @@ pub fn display_takes_mouse(display: &str) -> bool {
 const HIDDEN_RIDGE_PARAM: i32 = 92; // mixsuite::ridge::h32
 const HIDDEN_RIDGE_NAME: &str = "32C voicing";
 
+/// Parameters with a panel control but no entry in the effect's parameter list
+/// (`Effects.cpp` `kHiddenWithControl`): the C++ stored them in the fixed
+/// `EffectParams` array past the named parameters.
+const HIDDEN_PARAMS: &[(EffectKind, i32, &str)] = &[(EffectKind::RidgeStrip, HIDDEN_RIDGE_PARAM, HIDDEN_RIDGE_NAME)];
+
+/// The index of a hidden parameter (`Effects.h` `hiddenEffectParamIndex`),
+/// −1 = none. It can be at or past [`param_count`]: the C++ array is fixed.
+pub fn hidden_param_index(kind: EffectKind, name: &str) -> i32 {
+    HIDDEN_PARAMS
+        .iter()
+        .find(|&&(hidden_kind, _, hidden_name)| hidden_kind == kind && hidden_name == name)
+        .map_or(-1, |&(_, index, _)| index)
+}
+
+/// The name of a hidden parameter at `index`, `None` = none.
+pub fn hidden_param_name(kind: EffectKind, index: i32) -> Option<&'static str> {
+    HIDDEN_PARAMS
+        .iter()
+        .find(|&&(hidden_kind, hidden_index, _)| hidden_kind == kind && hidden_index == index)
+        .map(|&(_, _, name)| name)
+}
+
 pub fn uses_state_params(kind: EffectKind) -> bool {
     state_param_table(kind).is_some()
 }
@@ -353,8 +375,8 @@ pub fn state_index(kind: EffectKind, param: i32) -> i32 {
 }
 
 pub fn param_name(kind: EffectKind, index: i32) -> &'static str {
-    if kind == EffectKind::RidgeStrip && index == HIDDEN_RIDGE_PARAM {
-        return HIDDEN_RIDGE_NAME;
+    if let Some(name) = hidden_param_name(kind, index) {
+        return name;
     }
     if index < 0 || index >= param_count(kind) {
         return "";
@@ -381,10 +403,7 @@ pub fn param_index(kind: EffectKind, name: &str) -> i32 {
             return params.len() as i32 + index as i32;
         }
     }
-    if kind == EffectKind::RidgeStrip && name == HIDDEN_RIDGE_NAME {
-        return HIDDEN_RIDGE_PARAM;
-    }
-    -1
+    hidden_param_index(kind, name)
 }
 
 /// A state control's value over its raw range (0…1) in a slot state.
@@ -401,6 +420,51 @@ pub fn state_value01(kind: EffectKind, param: i32, state: &[u8]) -> f32 {
     } else {
         0.0
     }
+}
+
+/// A state control's value as the editor shows it (`StateParams.cpp`
+/// `Table::text`). `None` when `param` is not a state control, or the kind's
+/// text is not ported here.
+pub fn state_text(kind: EffectKind, param: i32, raw: i32) -> Option<String> {
+    state_text_in_state(kind, param, &[], raw)
+}
+
+/// [`state_text`] with the slot state the C++ `Table::text` uses as context
+/// (a tempo-synced time, a filter type). Only Fruity Delay Bank needs it.
+pub fn state_text_in_state(kind: EffectKind, param: i32, state: &[u8], raw: i32) -> Option<String> {
+    let index = state_index(kind, param);
+    if index < 0 {
+        return None;
+    }
+    if kind == EffectKind::FruityDelayBank {
+        return delay_bank_text(state, index as usize, raw);
+    }
+    state::state_text(kind, index as usize, raw)
+}
+
+/// A state control written back into a slot state (`StateParams.cpp`
+/// `Table::with`), clamped to the control's range. `None` when `param` is not a
+/// state control. Fruity Delay Bank's write side is `delay_bank_with` below.
+pub fn state_with(kind: EffectKind, param: i32, state: &[u8], raw: i32) -> Option<Vec<u8>> {
+    let index = state_index(kind, param);
+    if index < 0 {
+        return None;
+    }
+    if kind == EffectKind::FruityDelayBank {
+        return delay_bank_with(state, index as usize, raw);
+    }
+    state::state_with(kind, state, index as usize, raw)
+}
+
+/// A state control's raw value read from a slot state (`StateParams.cpp`
+/// `Table::get`). `None` when `param` is not a state control, or the state does
+/// not parse as this effect's state.
+pub fn state_read(kind: EffectKind, param: i32, state: &[u8]) -> Option<i32> {
+    let index = state_index(kind, param);
+    if index < 0 {
+        return None;
+    }
+    state_get(kind, state, index as usize)
 }
 
 /// The raw value of a 0…1 position.
@@ -450,10 +514,97 @@ fn state_get(kind: EffectKind, state: &[u8], index: usize) -> Option<i32> {
     state::state_get(kind, state, index)
 }
 
-fn delay_bank_get(state: &[u8], index: usize) -> Option<i32> {
-    let table = state_param_table(EffectKind::FruityDelayBank)?;
+/// One bank's options (`fldbank::BankOptions`), as FL's state stores them.
+#[derive(Clone, Copy)]
+struct DbankOptions {
+    filter_type: [i32; 2],
+    filter_order: [i32; 2],
+    filter_after: bool,
+    mode: i32,
+    steps: i32,
+    amount: i32,
+    enabled: bool,
+    tap_before_feedback: bool,
+    sync: bool,
+}
+
+impl Default for DbankOptions {
+    fn default() -> Self {
+        Self {
+            filter_type: [0; 2],
+            filter_order: [0; 2],
+            filter_after: false,
+            mode: 1,
+            steps: 0,
+            amount: 0,
+            enabled: false,
+            tap_before_feedback: false,
+            sync: true,
+        }
+    }
+}
+
+impl DbankOptions {
+    fn option(self, index: usize) -> i32 {
+        match index {
+            0 => self.filter_type[0],
+            1 => self.filter_order[0],
+            2 => self.filter_type[1],
+            3 => self.filter_order[1],
+            4 => i32::from(self.filter_after),
+            5 => self.mode,
+            6 => self.steps,
+            7 => self.amount,
+            8 => i32::from(self.enabled),
+            9 => i32::from(self.tap_before_feedback),
+            _ => i32::from(self.sync),
+        }
+    }
+
+    fn set_option(&mut self, index: usize, value: i32) {
+        match index {
+            0 => self.filter_type[0] = value,
+            1 => self.filter_order[0] = value,
+            2 => self.filter_type[1] = value,
+            3 => self.filter_order[1] = value,
+            4 => self.filter_after = value != 0,
+            5 => self.mode = value,
+            6 => self.steps = value,
+            7 => self.amount = value,
+            8 => self.enabled = value != 0,
+            9 => self.tap_before_feedback = value != 0,
+            _ => self.sync = value != 0,
+        }
+    }
+}
+
+type DbankState = ([i32; DBANK_STATE_CONTROLS], [DbankOptions; DBANK_BANKS]);
+
+/// `fldbank::defaultState`: a new FL instance.
+fn delay_bank_default() -> DbankState {
+    let mut controls = [0i32; DBANK_STATE_CONTROLS];
+    controls[0..4].fill(128);
+    for bank in 0..DBANK_BANKS {
+        let base = 16 * bank;
+        let values = [0, 128, 33145, 17500, 0, 0, 64, 0, 1440, 0, 33145, 17500, 0, 0, 128, 0];
+        for (k, value) in values.into_iter().enumerate() {
+            if base + 4 + k < DBANK_STATE_CONTROLS {
+                controls[base + 4 + k] = value;
+            }
+        }
+    }
+    controls[131] = -1;
+    controls[132] = 0;
+    let mut options = [DbankOptions::default(); DBANK_BANKS];
+    options[0].enabled = true;
+    (controls, options)
+}
+
+/// `fldbank::parse`: FL's saved state (version 15 or 16). An empty state is a
+/// new instance's default state.
+fn delay_bank_parse(state: &[u8]) -> Option<DbankState> {
     if state.is_empty() {
-        return Some(table[index].default);
+        return Some(delay_bank_default());
     }
     if state.len() < 4 + 4 * DBANK_STATE_CONTROLS + 32 * DBANK_BANKS {
         return None;
@@ -466,43 +617,219 @@ fn delay_bank_get(state: &[u8], index: usize) -> Option<i32> {
     for (index, control) in controls.iter_mut().enumerate() {
         *control = i32_at(state, 4 + 4 * index);
     }
+    let mut options = [DbankOptions::default(); DBANK_BANKS];
+    for (bank, option) in options.iter_mut().enumerate() {
+        let base = 4 + 4 * DBANK_STATE_CONTROLS + 32 * bank;
+        option.filter_type[0] = i32_at(state, base).clamp(0, 7);
+        option.filter_order[0] = i32_at(state, base + 4).clamp(0, 2);
+        option.filter_type[1] = i32_at(state, base + 8).clamp(0, 7);
+        option.filter_order[1] = i32_at(state, base + 12).clamp(0, 2);
+        option.filter_after = state[base + 16] != 0;
+        option.mode = i32_at(state, base + 17).clamp(0, 3);
+        option.steps = i32_at(state, base + 21);
+        option.amount = i32_at(state, base + 25);
+        option.enabled = state[base + 29] != 0;
+        option.tap_before_feedback = state[base + 30] != 0;
+        option.sync = state[base + 31] != 0;
+    }
     if version < 16 {
         // Version 15 stored the bank times in units ten times longer.
         for bank in 0..DBANK_BANKS {
             controls[16 * bank + 12] *= 10;
         }
     }
+    controls[132] = controls[132].clamp(0, 2);
+    Some((controls, options))
+}
+
+/// `fldbank::serialise`: the version 16 layout.
+fn delay_bank_serialise((controls, options): &DbankState) -> Vec<u8> {
+    let mut out = vec![0u8; 4 + 4 * DBANK_STATE_CONTROLS + 32 * DBANK_BANKS];
+    macro_rules! put {
+        ($offset:expr, $value:expr) => {
+            out[$offset..$offset + 4].copy_from_slice(&($value as i32).to_le_bytes());
+        };
+    }
+    put!(0, 16i32);
+    for (index, control) in controls.iter().enumerate() {
+        put!(4 + 4 * index, *control);
+    }
+    for (bank, option) in options.iter().enumerate() {
+        let base = 4 + 4 * DBANK_STATE_CONTROLS + 32 * bank;
+        put!(base, option.filter_type[0]);
+        put!(base + 4, option.filter_order[0]);
+        put!(base + 8, option.filter_type[1]);
+        put!(base + 12, option.filter_order[1]);
+        out[base + 16] = u8::from(option.filter_after);
+        put!(base + 17, option.mode);
+        put!(base + 21, option.steps);
+        put!(base + 25, option.amount);
+        out[base + 29] = u8::from(option.enabled);
+        out[base + 30] = u8::from(option.tap_before_feedback);
+        out[base + 31] = u8::from(option.sync);
+    }
+    out
+}
+
+fn delay_bank_get(state: &[u8], index: usize) -> Option<i32> {
+    let table = state_param_table(EffectKind::FruityDelayBank)?;
+    let (controls, options) = delay_bank_parse(state)?;
     if let Some(control) = dbank_control_of(index) {
-        return Some(if control < DBANK_AUTOMATABLE {
-            controls[control]
-        } else {
-            0
-        });
+        return Some(if control < DBANK_AUTOMATABLE { controls[control] } else { 0 });
     }
     let n = table.len();
     if index == n - 2 {
         return Some(controls[131]);
     }
     if index == n - 1 {
-        return Some(controls[132].clamp(0, 2));
+        return Some(controls[132]);
     }
-    let bank = index / DBANK_PER_BANK;
-    let option = index % DBANK_PER_BANK - DBANK_CONTROLS;
-    let base = 4 + 4 * DBANK_STATE_CONTROLS + 32 * bank;
-    let value = match option {
-        0 => i32_at(state, base).clamp(0, 7),
-        1 => i32_at(state, base + 4).clamp(0, 2),
-        2 => i32_at(state, base + 8).clamp(0, 7),
-        3 => i32_at(state, base + 12).clamp(0, 2),
-        4 => i32::from(state[base + 16] != 0),
-        5 => i32_at(state, base + 17).clamp(0, 3),
-        6 => i32_at(state, base + 21),
-        7 => i32_at(state, base + 25),
-        8 => i32::from(state[base + 29] != 0),
-        9 => i32::from(state[base + 30] != 0),
-        _ => i32::from(state[base + 31] != 0),
+    Some(options[index / DBANK_PER_BANK].option(index % DBANK_PER_BANK - DBANK_CONTROLS))
+}
+
+fn delay_bank_with(state: &[u8], index: usize, raw: i32) -> Option<Vec<u8>> {
+    let table = state_param_table(EffectKind::FruityDelayBank)?;
+    let param = table.get(index)?;
+    let Some((mut controls, mut options)) = delay_bank_parse(state) else {
+        return Some(state.to_vec());
     };
-    Some(value)
+    let raw = raw.clamp(param.minimum, param.maximum);
+    if let Some(control) = dbank_control_of(index) {
+        if control >= DBANK_AUTOMATABLE {
+            return Some(state.to_vec());
+        }
+        controls[control] = raw;
+    } else if index == table.len() - 2 {
+        controls[131] = raw;
+    } else if index == table.len() - 1 {
+        controls[132] = raw;
+    } else {
+        options[index / DBANK_PER_BANK].set_option(index % DBANK_PER_BANK - DBANK_CONTROLS, raw);
+    }
+    Some(delay_bank_serialise(&(controls, options)))
+}
+
+fn delay_bank_pan_text(raw: i32) -> String {
+    if raw == 0 {
+        return "Centered".to_string();
+    }
+    format!("{}% {}", (raw.abs() as f64 * 100.0 / 128.0).round() as i32, if raw < 0 { "left" } else { "right" })
+}
+
+/// FL's volume law: 1 at the unit position, else (11^x − 1)/10.
+fn delay_bank_volume_law(x: f32) -> f32 {
+    if x == 1.0 {
+        1.0
+    } else {
+        ((((x * 2.39789534f32) as f64).exp() - 1.0) * 0.1f32 as f64) as f32
+    }
+}
+
+fn delay_bank_volume(raw: i32) -> f32 {
+    delay_bank_volume_law(raw as f32 * 0.0078125)
+}
+
+fn delay_bank_signed_volume(raw: i32) -> f32 {
+    let x = raw as f32 * 0.0078125;
+    let magnitude = delay_bank_volume_law(x.abs());
+    let sign = if x == 0.0 { 0.0 } else { x.signum() };
+    magnitude * sign
+}
+
+fn delay_bank_db_text(gain: f32) -> String {
+    if gain == 0.0 {
+        "-inf dB".to_string()
+    } else {
+        let mut text = format!("{:.1} dB", 20.0 * (gain.abs() as f64).log10());
+        if gain < 0.0 {
+            text.push_str(" (inv.)");
+        }
+        text
+    }
+}
+
+fn delay_bank_control_text(options: &DbankOptions, control: usize, raw: i32) -> String {
+    match control {
+        0 | 5 | 13 => delay_bank_pan_text(raw),
+        1 | 14 | 15 => delay_bank_db_text(delay_bank_signed_volume(raw)),
+        2 | 10 => {
+            let type_ = options.filter_type[usize::from(control == 10)];
+            let c = raw as f64 / 65536.0;
+            let f = ((c * 1501.0f64.ln()).exp() - 1.0)
+                * if type_ == 1 { 0.00066466664 } else { 0.00039993334 };
+            let value = (f.min(if type_ == 4 { 0.6001 } else { 1.0001 }) + if type_ == 1 { 0.003 } else { 0.0001 }) * 44100.0;
+            format!("{value:.0} Hz")
+        }
+        3 | 11 => format!("{}%", (raw as f64 * 100.0 / 65536.0).round() as i32),
+        4 | 12 => {
+            let a = ((raw as f64 / 128.0) * (10.0f64 / 9.0).ln()).exp() - 1.0; let a = a * 8.1 + 0.1;
+            format!("{:+.1} dB", 40.0 * a.log10())
+        }
+        6 | 7 => format!("{}%", (raw as f64 * 100.0 / 128.0).round() as i32),
+        8 => {
+            if options.sync {
+                format!("{:.2} steps", raw as f64 / 480.0)
+            } else {
+                format!("{:.1} ms", raw as f64 * 1000.0 / 3840.0)
+            }
+        }
+        9 => {
+            if raw == 0 {
+                "0 ms".to_string()
+            } else {
+                let ms = ((raw.abs() as f64 / 512.0 * 1001.0f64.ln()).exp() - 1.0) * 50.0 / 100.0;
+                format!("{ms:.2} ms {}", if raw < 0 { "left" } else { "right" })
+            }
+        }
+        _ => format!("{raw}"),
+    }
+}
+
+fn delay_bank_text(state: &[u8], index: usize, raw: i32) -> Option<String> {
+    let table = state_param_table(EffectKind::FruityDelayBank)?;
+    if index >= table.len() {
+        return None;
+    }
+    let (_controls, options) = delay_bank_parse(state).unwrap_or_else(delay_bank_default);
+    if let Some(control) = dbank_control_of(index) {
+        if control >= DBANK_AUTOMATABLE {
+            return Some(String::new());
+        }
+        if control < 4 {
+            // `globalText`: the four master controls.
+            let raw = raw.clamp(0, 128);
+            if control == 3 {
+                return Some(format!("{}%", (raw as f64 * 100.0 / 128.0).round() as i32));
+            }
+            let gain = delay_bank_volume(raw);
+            return Some(if gain <= 0.0 {
+                "-inf dB".to_string()
+            } else {
+                format!("{:.1} dB", 20.0 * (gain as f64).log10())
+            });
+        }
+        let bank = (control - 4) >> 4;
+        let k = control - 4 - 16 * bank;
+        return Some(delay_bank_control_text(&options[bank], k, raw));
+    }
+    let n = table.len();
+    if index == n - 2 {
+        return Some(if raw < 0 { "None".to_string() } else { format!("Bank {:.0}", raw as f64 + 1.0) });
+    }
+    if index == n - 1 {
+        return Some(if raw == 0 { "Off".to_string() } else { format!("{:.0}x", (1 << raw) as f64) });
+    }
+    let option = index % DBANK_PER_BANK - DBANK_CONTROLS;
+    Some(match option {
+        0 | 2 => ["Off", "Low pass", "Band pass", "Notch", "High pass", "Low shelf", "Peaking", "High shelf"]
+            [raw.clamp(0, 7) as usize]
+            .to_string(),
+        1 | 3 => format!("{:.0}", raw as f64 + 1.0) + if raw == 0 { " section" } else { " sections" },
+        5 => ["Off", "Normal", "Inverted", "Ping-pong"][raw.clamp(0, 3) as usize].to_string(),
+        6 => if raw == 0 { "Off".to_string() } else { format!("{raw:.0}") },
+        7 => format!("{:+.0}%", raw as f64 * 100.0 / 128.0),
+        _ => if raw != 0 { "On" } else { "Off" }.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------

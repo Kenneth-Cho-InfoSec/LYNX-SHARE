@@ -270,6 +270,19 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lynx_core::song::channel::ChannelDef;
+    use lynx_core::song::mixer::{EffectSlot, MixerTrack};
+
+    // The song model's vectors start empty; the C++ Song has fixed channel/track/slot arrays.
+    fn sized_song(channels: usize, tracks: usize, slots: usize) -> Song {
+        let mut song = Song::default();
+        song.channels.resize(channels, ChannelDef::default());
+        song.mixer.resize(tracks, MixerTrack::default());
+        for t in 0..tracks {
+            song.mixer[t].effects.resize(slots, EffectSlot::default());
+        }
+        song
+    }
 
     fn src(key: i32, name: &str, plugin: bool) -> Source {
         Source { key, name: name.into(), where_: format!("at {key}"), plugin, channel: key, track: -1, slot: -1 }
@@ -347,7 +360,7 @@ mod tests {
 
     #[test]
     fn sources_from_a_song() {
-        let mut song = Song::default();
+        let mut song = sized_song(3, 2, 1);
         song.channels[0].name = "Kick ch".into();
         song.channels[0].plugin.name = "Serum".into();
         song.channels[0].instrument = InstrumentKind::Plugin;
@@ -373,7 +386,7 @@ mod tests {
     // tests/Perf190ofTests.inc: perf190of_monitor_longest_and_spikes
     #[test]
     fn perf190of_monitor_longest_and_spikes() {
-        let mut song = Song::default();
+        let mut song = sized_song(3, 1, 1);
         song.channels[2].instrument = InstrumentKind::Plugin;
         song.channels[2].plugin.name = "Heavy Synth".into();
         let list = sources(&song, None, &|k| format!("{k:?}"));
@@ -425,6 +438,79 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].spikes, 1);
         assert!((rows[0].longest_ms - 2.0).abs() < 1e-9);
+    }
+
+    // tests/DialogsTests84.inc: perfmon_sources_loads_and_find
+    #[test]
+    fn perfmon_sources_loads_and_find() {
+        use lynx_core::song::channel::PluginRef;
+
+        let mut song = Song::default();
+        song.channels.resize(5, ChannelDef::default());
+        song.channels[0].name = "Kick".into();
+        song.channels[4].instrument = InstrumentKind::Plugin;
+        song.channels[4].plugin.name = "Serum".into();
+        song.mixer.resize(4, MixerTrack::default());
+        song.mixer[0].effects.push(EffectSlot {
+            kind: EffectKind::Plugin,
+            plugin: PluginRef { name: "Limiter".into(), ..Default::default() },
+            ..Default::default()
+        });
+        song.mixer[3].effects.push(EffectSlot {
+            kind: EffectKind::Plugin,
+            plugin: PluginRef { name: "Pro-Q".into(), ..Default::default() },
+            ..Default::default()
+        });
+        let list = sources(&song, Some(&|c| format!("Built-in {}", c.name)), &|k| format!("{k:?}"));
+        assert_eq!(list.len(), 5 + 2); // + the Master limiter and Pro-Q
+        assert_eq!((list[0].name.as_str(), list[0].channel, list[0].plugin), ("Built-in Kick", 0, false));
+        assert_eq!((list[4].name.as_str(), list[4].plugin), ("Serum", true));
+        let proq = list.last().unwrap();
+        assert_eq!((proq.name.as_str(), proq.track, proq.slot), ("Pro-Q", 3, 0));
+        assert_eq!(proq.key, effect_key(3, 0));
+        assert!(proq.plugin);
+
+        let mut m = Monitor::default();
+        let mut busy = vec![0u64; KEY_COUNT];
+        m.update(&list, &busy, 0, 0, None); // starting point
+        busy[4] = 50_000_000; // Serum: 50 ms for 100 ms of audio = 50 %
+        busy[effect_key(3, 0) as usize] = 10_000_000;
+        m.update(&list, &busy, 100_000_000, 70_000_000, None);
+        let rows = m.rows("", SortBy::Current);
+        assert_eq!(rows.len(), list.len());
+        assert_eq!(rows[0].source.name, "Serum");
+        assert!((rows[0].current - 25.0).abs() < 1e-9);
+        assert!((rows[0].peak - 50.0).abs() < 1e-9);
+        assert!((rows[0].average - 50.0).abs() < 1e-9);
+        assert!((m.rack_peak() - 70.0).abs() < 1e-9);
+
+        busy[4] += 50_000_000;
+        m.update(&list, &busy, 200_000_000, 140_000_000, None);
+        let rows = m.rows("serum", SortBy::Current);
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].current - 37.5).abs() < 1e-9);
+        assert!((rows[0].average - 50.0).abs() < 1e-9);
+        assert_eq!(m.rows("insert 3 pro", SortBy::Current).len(), 1);
+        assert!(m.rows("nothing like this", SortBy::Current).is_empty());
+
+        m.reset();
+        busy[4] += 10_000_000;
+        m.update(&list, &busy, 300_000_000, 150_000_000, None);
+        let rows = m.rows("serum", SortBy::Current);
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].peak - 10.0).abs() < 1e-9);
+        assert!((rows[0].average - 10.0).abs() < 1e-9);
+
+        // something else in the same slot starts with a fresh history
+        let mut other = list.clone();
+        other[4].name = "Vital".into();
+        busy[4] += 90_000_000;
+        m.update(&other, &busy, 400_000_000, 160_000_000, None);
+        let rows = m.rows("vital", SortBy::Current);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].peak, rows[0].current), (0.0, 0.0));
+        let sorted = m.rows("", SortBy::Name);
+        assert!(sorted.first().unwrap().source.name < sorted.last().unwrap().source.name);
     }
 
     #[test]

@@ -404,4 +404,131 @@ mod tests {
         assert_eq!(scaled.len(), data.len());
         assert!(changed > 0 && changed <= 12);
     }
+
+    /// A font file with only head and hhea (no OS/2), for the fonts that carry no typo / win metrics.
+    fn hhea_only_font(upem: i32, ascent: i32, descent: i32) -> Vec<u8> {
+        let mut d = vec![0u8; 12 + 2 * 16];
+        d[5] = 2;
+        for (i, (tag, len)) in [(b"head", 54u32), (b"hhea", 36)].into_iter().enumerate() {
+            let entry = 12 + 16 * i;
+            d[entry..entry + 4].copy_from_slice(tag);
+            let offset = d.len() as u32;
+            d[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+            d[entry + 12..entry + 16].copy_from_slice(&len.to_be_bytes());
+            d.resize(d.len() + len as usize, 0);
+        }
+        let (head, hhea) = (12 + 32, 12 + 32 + 54);
+        d[head + 18..head + 20].copy_from_slice(&(upem as u16).to_be_bytes());
+        d[hhea + 4..hhea + 6].copy_from_slice(&(ascent as u16).to_be_bytes());
+        d[hhea + 6..hhea + 8].copy_from_slice(&((-descent) as u16).to_be_bytes());
+        d
+    }
+
+    #[test]
+    fn short_and_junk_font_data_is_refused() {
+        // nothing, one byte, less than a table directory, a zeroed directory: not a font, never a panic
+        for data in [&[][..], &[0][..], &[0; 11][..], &[0; 12][..]] {
+            assert!(read(data).is_none(), "{} bytes", data.len());
+            assert!(with_vertical_extent(data, 1.0).is_empty());
+        }
+        // a directory that claims entries it does not hold
+        let mut d = vec![0u8; 12];
+        d[5] = 3;
+        assert!(read(&d).is_none());
+        // an entry whose table runs past the data (offset 12 + length 54 > 28)
+        let mut d = vec![0u8; 12 + 16];
+        d[5] = 1;
+        d[12..16].copy_from_slice(b"head");
+        d[20..24].copy_from_slice(&12u32.to_be_bytes());
+        d[24..28].copy_from_slice(&54u32.to_be_bytes());
+        assert!(read(&d).is_none());
+        // head without hhea (and hhea without head) is not enough
+        assert!(read(&hhea_only_font(2048, 2189, 600)[..12 + 32 + 54]).is_none());
+    }
+
+    #[test]
+    fn a_font_without_os2_scales_hhea_only() {
+        // vertical metrics need head / hhea only: no cmap, glyf or name table is read
+        let font = hhea_only_font(2048, 2189, 600);
+        let v = read(&font).unwrap();
+        assert_eq!((v.typo_ascent, v.win_ascent, v.use_typo_metrics), (0, 0, false));
+        assert!((v.extent() - 2789.0 / 2048.0).abs() < 1e-12);
+        let scaled = with_vertical_extent(&font, DEJAVU_SANS_EXTENT);
+        assert_eq!(scaled.len(), font.len());
+        let s = read(&scaled).unwrap();
+        assert_eq!(s.hhea_ascent - s.hhea_descent, 2384);
+        assert!((s.extent() - DEJAVU_SANS_EXTENT).abs() < 1.0 / 2048.0);
+        // nothing to scale in the missing OS/2 table
+        assert_eq!((s.typo_ascent, s.win_ascent), (0, 0));
+    }
+
+    #[test]
+    fn zero_and_negative_extents_are_refused() {
+        // a font with no height: read, but no extent to set
+        let flat = tiny_font(2048, 0, 0, true);
+        assert_eq!(read(&flat).unwrap().extent(), 0.0);
+        assert!(with_vertical_extent(&flat, 1.0).is_empty());
+        // a positive hhea descent (the descent line above the ascent): negative extent
+        let upside_down = tiny_font(2048, 100, -1000, true);
+        assert!(read(&upside_down).unwrap().extent() < 0.0);
+        assert!(with_vertical_extent(&upside_down, 1.0).is_empty());
+        // units per em 0 or negative: not a font, extent 0
+        assert!(read(&tiny_font(0, 2189, 600, true)).is_none());
+        let v = Vertical {
+            units_per_em: -2048,
+            hhea_ascent: 2189,
+            hhea_descent: -600,
+            typo_ascent: 0,
+            typo_descent: 0,
+            win_ascent: 0,
+            win_descent: 0,
+            use_typo_metrics: false,
+        };
+        assert_eq!(v.extent(), 0.0);
+    }
+
+    #[test]
+    fn extreme_ascent_descent_ratios_scale() {
+        // the widest ratios the i16 fields hold: all ascent, all descent, and equal
+        for (ascent, descent) in [(32767, 0), (1, 32767), (32767, 32767)] {
+            let font = tiny_font(2048, ascent, descent, true);
+            assert!(read(&font).unwrap().extent() > 0.0);
+            let s = read(&with_vertical_extent(&font, 1.0)).unwrap();
+            assert!((s.extent() - 1.0).abs() <= 1.0 / 2048.0, "{ascent}/{descent}: {}", s.extent());
+            let total = (ascent + descent) as f64;
+            if total > 0.0 {
+                let expected = 2048.0 * ascent as f64 / total;
+                assert!((s.hhea_ascent as f64 - expected).abs() <= 1.5, "{ascent}/{descent}");
+            }
+        }
+        // the largest extent the i16 fields hold: 32767 units
+        let font = tiny_font(2048, 2189, 600, true);
+        let s = read(&with_vertical_extent(&font, 32767.0 / 2048.0)).unwrap();
+        assert_eq!(s.hhea_ascent - s.hhea_descent, 32767);
+        // scaling to the extent a font already has changes no byte
+        let extent = read(&font).unwrap().extent();
+        assert_eq!(with_vertical_extent(&font, extent), font);
+    }
+
+    // Case pin: FontMetrics.h matches table tags with memcmp, byte-exact. A case-variant
+    // tag is a missing table: head/hhea then refuse the font, OS/2 just reads as absent.
+    #[test]
+    fn table_tags_match_case_sensitively() {
+        let font = tiny_font(2048, 2189, 600, true);
+        assert!(read(&font).is_some());
+        // directory order in tiny_font: head (12), hhea (28), OS/2 (44)
+        for (at, tag) in [(12, b"HEAD".as_slice()), (12, b"Head".as_slice()), (28, b"HHEA".as_slice()), (28, b"hHea".as_slice())] {
+            let mut mutated = font.clone();
+            mutated[at..at + 4].copy_from_slice(tag);
+            assert!(read(&mutated).is_none(), "tag at {at}: {}", String::from_utf8_lossy(tag));
+            assert!(with_vertical_extent(&mutated, 1.0).is_empty());
+        }
+        for tag in [b"os/2".as_slice(), b"Os/2".as_slice(), b"OS\\2".as_slice()] {
+            let mut mutated = font.clone();
+            mutated[44..48].copy_from_slice(tag);
+            let v = read(&mutated).expect("head+hhea still read");
+            assert_eq!((v.typo_ascent, v.win_ascent, v.use_typo_metrics), (0, 0, false), "tag: {}", String::from_utf8_lossy(tag));
+            assert!(v.extent() > 0.0);
+        }
+    }
 }

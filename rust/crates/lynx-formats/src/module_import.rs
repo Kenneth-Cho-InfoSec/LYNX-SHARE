@@ -1120,6 +1120,7 @@ fn walk_orders(
             };
         }
         new_segment = false;
+        let row_tick = tick;
 
         on_row(pattern, row, tick, speed.max(1), tempo);
         let row_seconds = 2.5 * speed as f64 / tempo as f64;
@@ -1171,7 +1172,7 @@ fn walk_orders(
                             speed = param.max(1) as i32;
                         } else {
                             tempo = param as i32;
-                            tempo_changes.push((tick, tempo));
+                            tempo_changes.push((row_tick, tempo));
                         }
                     }
                     _ => {}
@@ -1187,7 +1188,7 @@ fn walk_orders(
                     0x14 => {
                         if param >= 0x20 {
                             tempo = param as i32;
-                            tempo_changes.push((tick, tempo));
+                            tempo_changes.push((row_tick, tempo));
                         }
                     }
                     0x13 => {
@@ -1230,7 +1231,7 @@ fn walk_orders(
                         // T0x / T1x slide the tempo; only Txx (xx >= 0x20) sets it.
                         if (param >> 4) >= 2 && param >= 0x20 {
                             tempo = param as i32;
-                            tempo_changes.push((tick, tempo));
+                            tempo_changes.push((row_tick, tempo));
                         }
                     }
                     0x13 => {
@@ -3305,6 +3306,22 @@ mod tests {
         assert_eq!(p.clips[0].start, 0);
         assert_eq!(p.clips[0].length, 64 * 240);
         assert!(out.summary.seconds > 0.0);
+    }
+
+    // Tracker190nwTests.inc tracker190nw_import_tempo_markers_and_damaged_files
+    #[test]
+    fn a_tempo_effect_makes_a_tempo_marker() {
+        let mut bytes = build_mod();
+        // row 4, channel 0: F80 sets the tempo to 128 BPM
+        let o = 1084 + (4 * 4 + 0) * 4;
+        bytes[o + 2] = 0x0F;
+        bytes[o + 3] = 0x80;
+        let out = import_module(&bytes).unwrap();
+        assert_eq!(out.summary.tempo_changes, 1);
+        let tempo: Vec<_> = out.project.markers().iter().filter(|m| matches!(m.action, MarkerAction::Tempo(_))).collect();
+        assert_eq!(tempo.len(), 1);
+        assert_eq!(tempo[0].tick, 4 * 240);
+        assert_eq!(tempo[0].action, MarkerAction::Tempo(128_000));
     }
 
     #[test]

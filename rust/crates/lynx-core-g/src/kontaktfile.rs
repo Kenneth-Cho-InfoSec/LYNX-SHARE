@@ -107,11 +107,11 @@ pub fn decode_k2_path(e: &str, library: &mut Option<bool>) -> String {
             let t = b[i] as char; i += 1;
             match t {
                 'v' => {
-                    let name = counted(&mut i)?;
+                    let Some(name) = counted(&mut i) else { return String::new() };
                     out.push_str(if name.contains(':') { "" } else { "/" });
                     out.push_str(&name); out.push('/');
                 }
-                'd' => { let name = counted(&mut i)?; out.push_str(&name); out.push('/'); }
+                'd' => { let Some(name) = counted(&mut i) else { return String::new() }; out.push_str(&name); out.push('/'); }
                 'b' => out.push_str("../"),
                 'm' => { if let Some(l) = library { *l = true; } return String::new(); }
                 'F' | 'f' => {
@@ -645,7 +645,7 @@ impl LetFinite for f32 { fn let_finite(self) -> f32 { if self.is_finite() { self
 
 #[derive(Clone, Copy)]
 struct Obj<'a> { id: u16, body: &'a [u8] }
-fn objects(p: &[u8], ok: &mut bool) -> Vec<Obj<'_>> {
+fn objects<'a>(p: &'a [u8], ok: &mut bool) -> Vec<Obj<'a>> {
     let mut out = Vec::new();
     let mut c = Cursor::new(p);
     while c.left() >= 6 && out.len() < 100_000 {
@@ -657,7 +657,7 @@ fn objects(p: &[u8], ok: &mut bool) -> Vec<Obj<'_>> {
     out
 }
 struct Structured<'a> { version: i32, pub_data: &'a [u8], kids: &'a [u8], ok: bool }
-fn structured(c: &mut Cursor) -> Structured<'_> {
+fn structured<'a>(c: &mut Cursor<'a>) -> Structured<'a> {
     let flag = c.u8v();
     if !c.ok { return Structured { version: 0, pub_data: &[], kids: &[], ok: false }; }
     let p = c.p;
@@ -668,7 +668,8 @@ fn structured(c: &mut Cursor) -> Structured<'_> {
         return Structured { version: 0, pub_data: &p[start..start + sz], kids: &[], ok: c.ok };
     }
     let version = c.u16v() as i32;
-    c.skip(c.u32v() as usize);
+    let skip = c.u32v() as usize;
+    c.skip(skip);
     let pub_size = c.u32v() as usize;
     let pub_at = c.at;
     c.skip(pub_size);
@@ -682,7 +683,7 @@ fn structured(c: &mut Cursor) -> Structured<'_> {
         ok: c.ok,
     }
 }
-fn structured_of(o: &Obj) -> Structured<'_> {
+fn structured_of<'a>(o: &Obj<'a>) -> Structured<'a> {
     let mut c = Cursor::new(o.body);
     structured(&mut c)
 }
@@ -1140,9 +1141,9 @@ mod tests {
         // Simpler: literal-only stream "hello" : byte0 = (0<<5)|4 -> run 5
         let s: &[u8] = &[(4u8), b'h', b'e', b'l', b'l', b'o'];
         assert_eq!(fastlz_decode(s, 100).unwrap(), b"hello".to_vec());
-        // copy: literal "ab", then ctrl = (0<<5)|32=32 -> len 2, back high 0; lo=1 -> back 2 -> copies "ab"
+        // copy: literal "ab", then ctrl = (1<<5)|0=32 -> len 3, lo=1 -> back 2 -> copies "aba"
         let s2: &[u8] = &[1, b'a', b'b', 32, 1];
-        assert_eq!(fastlz_decode(s2, 100).unwrap(), b"abab".to_vec());
+        assert_eq!(fastlz_decode(s2, 100).unwrap(), b"ababa".to_vec());
         assert!(fastlz_decode(&[0xFF, 1, 2], 2).is_none()); // over max / level byte 0xFF -> level 8 invalid
         assert!(fastlz_decode(&[31, 1], 100).is_none()); // run 32 truncated
     }
@@ -1163,12 +1164,12 @@ mod tests {
     #[test]
     fn reads_kontakt2_xml_instrument() {
         let m = Mem { files: RefCell::new(HashMap::new()) };
-        m.files.borrow_mut().insert("/inst.nki".into(), k2_file(XML));
+        m.files.borrow_mut().insert("/inst/inst.nki".into(), k2_file(XML));
         m.files.borrow_mut().insert("/inst/kick.wav".into(), vec![0u8; 10]);
         m.files.borrow_mut().insert("/inst/sub/snare.wav".into(), vec![0u8; 10]);
-        assert_eq!(detect(&m.read("/inst.nki", 1 << 20)), Kind::Kontakt2);
+        assert_eq!(detect(&m.read("/inst/inst.nki", 1 << 20)), Kind::Kontakt2);
         let mut rep = Report::default();
-        let prog = read_instrument("/inst.nki", &m, &mut rep).expect("program");
+        let prog = read_instrument("/inst/inst.nki", &m, &mut rep).expect("program");
         assert_eq!(prog.name, "TestInst");
         assert_eq!(prog.zones.len(), 2);
         assert!(prog.zones[0].path.ends_with("kick.wav"));

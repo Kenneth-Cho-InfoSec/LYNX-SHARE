@@ -556,6 +556,60 @@ mod tests {
     }
 
     #[test]
+    fn warp190cg_quantize_puts_the_attacks_on_the_grid() {
+        // a 2 s file at 120 bpm (4 beats); bursts played late or early around the eighth notes
+        let at = [0.27, 0.48, 0.79, 1.02, 1.23, 1.52];
+        let grid = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5];
+        let mut s = SamplerSettings::default();
+        ensure_markers(&mut s, 2.0, 120.0);
+        assert_eq!(quantize(&mut s, &at, 0.0, 2.0, 0.5, 1.0), 6);
+        sync_length(&mut s, 2.0);
+        assert_eq!(s.warp.len(), 8);
+        assert!(near(s.stretch_beats as f64, 4.0));
+        for k in 0..at.len() {
+            assert!(near(beat_at(&s.warp, at[k]), grid[k] * 2.0));
+        }
+
+        // half the amount: half the way; a range: only the attacks inside it
+        let mut half = SamplerSettings::default();
+        ensure_markers(&mut half, 2.0, 120.0);
+        assert_eq!(quantize(&mut half, &at, 0.7, 1.1, 0.5, 0.5), 2);
+        assert_eq!(half.warp.len(), 4);
+        assert!(near(beat_at(&half.warp, 0.79), 0.5 * (1.58 + 1.5)));
+        assert!(near(beat_at(&half.warp, 1.02), 0.5 * (2.04 + 2.0)));
+
+        // no grid, an empty range or a file without markers: nothing
+        let mut none = SamplerSettings::default();
+        ensure_markers(&mut none, 2.0, 120.0);
+        assert_eq!(quantize(&mut none, &at, 0.0, 2.0, 0.0, 1.0), 0);
+        assert_eq!(quantize(&mut none, &at, 1.0, 1.0, 0.5, 1.0), 0);
+        assert_eq!(quantize(&mut SamplerSettings::default(), &at, 0.0, 2.0, 0.5, 1.0), 0);
+    }
+
+    // tests/Warp190cgTests.inc
+    #[test]
+    fn warp190cy_marker_drag_stretches_and_shift_drag_slides() {
+        let mut s = four_seconds(); // 8 beats over 4 s
+        let m = add_marker(&mut s, 2.0); // on beat 4
+        assert_eq!(m, 1);
+        assert!(near(s.warp[1].beats, 4.0));
+        let before = s.warp.clone();
+        // plain drag: the pointer at 3 s, where beat 6 played: the marker's audio now plays on beat 6
+        let beat = stretch_drag_beat(&before, 3.0);
+        assert!(near(beat, 6.0));
+        move_marker(&mut s, m, beat, 4.0);
+        assert!(near(s.warp[1].seconds, 2.0) && near(s.warp[1].beats, 6.0));
+        assert!(near(segment_bpm(&s.warp, 0), 180.0) && near(segment_bpm(&s.warp, 1), 60.0));
+        assert!(near(s.warp.last().unwrap().beats, 8.0)); // the end stays
+        // Shift + drag: the marker keeps beat 6 and is tied to the audio at 1 s instead
+        assert!(slide_marker(&mut s, m, 1.0));
+        assert!(near(s.warp[1].seconds, 1.0) && near(s.warp[1].beats, 6.0));
+        // kept between its neighbours; not the start marker
+        assert!(slide_marker(&mut s, m, 9.0) && s.warp[1].seconds < s.warp[2].seconds);
+        assert!(!slide_marker(&mut s, 0, 1.0) && !slide_marker(&mut s, 7, 1.0));
+    }
+
+    #[test]
     fn warp_commands_scale_a_clip_and_place_markers() {
         let mut c = Clip { length: 3840, offset: 960, offset_fraction: 0.5, fade_in: 1000, fade_out: 1000, ..Default::default() };
         scale_clip(&mut c, 0.5);

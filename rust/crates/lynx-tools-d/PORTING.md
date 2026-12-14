@@ -52,55 +52,136 @@ g++ -std=c++20 -O2 -Isrc tools/toxicrender.cpp build-cpp/liblynx_core.a \
     -lpthread -ldl -o build-cpp/toxicrender
 ```
 
+### `gmsrender` (`tools/gmsrender.cpp`)
+
+- `src/bin/gmsrender.rs` parses the same arguments (`blk=`, `bpm=`, `maxpoly=`, `songpos=`,
+  `nofx`, `note=start,key,initVol,finalVol,finalPan,pitchCents[,release]`) and writes
+  interleaved stereo float32 samples.
+- Uses `lynx-editors`'s `gms::render_reference` (the port of `lynx::gms::renderReference`).
+- Tests (`tests/gmsrender.rs`): the reference output (byte-for-byte against the engine),
+  the `nofx` option, the usage (2) and unusable-state (1) exit codes, and a cross-language
+  parity test against the C++ binary built from `tools/gmsrender.cpp` when one is available
+  (`GMSRENDER_CPP` or `build-cpp/gmsrender`; max sample difference < 1e-6, the same order as
+  `lynx-editors`'s golden test, since the two f32 engines are not bit-exact):
+
+```sh
+g++ -std=c++20 -O2 -Isrc tools/gmsrender.cpp build-cpp/liblynx_core.a \
+    build-cpp/libpocketpy.a build-cpp/liblynx_ysfx.a -ldl build-cpp/libmonocypher.a \
+    build-cpp/liblibxmp_lite.a build-cpp/liblame_encoder.a build-cpp/libwavpack_decoder.a \
+    build-cpp/libvorbis_decoder.a -lpthread -ldl -o build-cpp/gmsrender
+```
+
+### `wavetravellerrender` (`tools/wavetravellerrender.cpp`)
+
+- `src/bin/wavetravellerrender.rs` parses the same arguments (`channels`, `length`,
+  `rate`, `tempo`, `taps`, `frames`, `out.f32`, `on=frame,key,vol,pan,cents[,initPan]`,
+  `off=frame,note`) and reads the same planar float32 sample. `WT_DUMP=<key>` prints
+  the patch's wave and volume tables with `%.9g`, as the C++ tool does.
+- Uses `lynx-ui-k`'s Wave Traveller engine (`parse_state`, `sample_from`,
+  `render_reference`).
+- Tests (`tests/wavetravellerrender.rs`): deterministic output, the usage (2) and
+  unparsed-state (1) exit codes, and a cross-language parity test that compares the
+  output bytes and the `WT_DUMP` text with the C++ binary when one is available
+  (`WAVETRAVELLERRENDER_CPP` or `build-cpp/wavetravellerrender`).
+
+To build the C++ oracle:
+
+```sh
+g++ -std=c++20 -O2 -Isrc tools/wavetravellerrender.cpp build-cpp/liblynx_core.a \
+    build-cpp/libpocketpy.a build-cpp/libwavpack_decoder.a build-cpp/libvorbis_decoder.a \
+    build-cpp/liblame_encoder.a build-cpp/libmonocypher.a -lpthread -ldl \
+    -o build-cpp/wavetravellerrender
+```
+
+### `vocodexrender` (`tools/vocodexrender.cpp`)
+
+- `src/bin/vocodexrender.rs` parses the same arguments (`state.bin`, `mod.f32`,
+  `car.f32|-`, `own.f32|-`, `out.f32`, `fs`, `block`, `modk=`, `cark=`, `draft=`) and
+  writes interleaved stereo float32. The LR-encoding input wiring and the
+  `CarIn < 0` silence are the C++ tool's.
+- Uses `lynx-dsp-e`'s Vocodex engine (`parse_state`, `Engine::prepare`, `Engine::process`).
+- Tests (`tests/vocodexrender.rs`): the reference output (bit-exact against the engine),
+  the usage and unusable-state exit codes (both 1), and a cross-language parity test
+  that compares the raw output bytes with the C++ binary when one is available
+  (`VOCODEXRENDER_CPP` or `build-cpp/vocodexrender`).
+
+To build the C++ oracle:
+
+```sh
+g++ -std=c++20 -O2 -Isrc tools/vocodexrender.cpp build-cpp/liblynx_core.a \
+    build-cpp/libpocketpy.a build-cpp/liblynx_ysfx.a -ldl build-cpp/libmonocypher.a \
+    build-cpp/liblibxmp_lite.a build-cpp/liblame_encoder.a build-cpp/libwavpack_decoder.a \
+    build-cpp/libvorbis_decoder.a -lpthread -ldl -o build-cpp/vocodexrender
+```
+
 ## Already ported elsewhere
 
-`flpdump` and `comparewav` live in `lynx-tools`; `bassdrumrender`,
-`morphinerender`, `physmodrender` and `recbench` live in `lynx-tools-e`.
+`flpdump`, `comparewav`, `drumaxxrender`, `fruitkickrender` and `oggdecode` live in
+`lynx-tools`; `bassdrumrender`, `morphinerender`, `physmodrender`, `recbench`, `fxrender` and
+`fxfuzz` live in `lynx-tools-e`.
 
 ## Blocked
 
-Each entry names the missing or broken module that blocks the port.
+Each entry names the missing module that blocks the port. Re-checked
+2026-12-14 against the whole workspace: no blocked tool's engine set is
+fully ported yet, so none was ported this round (a partial port would not
+match the C++ tool's CLI/output).
 
-- `oggdecode` — `lynx-codecs-b` has the Ogg Vorbis port, but its test suite still fails
-  (`cargo test -p lynx-codecs-b`: `seek_across_chained_links` fails, and PCM parity is only
-  within `1e-3` of C++/stb). Porting the tool on top would print a hash of non-bit-exact
-  samples, so it waits for that decoder to be fixed.
-- `bankaudit` — `core/BankStates` is now in `lynx-pluginmodel`
+- `bankaudit` — `core/BankStates` is in `lynx-pluginmodel`
   (`bankstates::channel_for`) and the `core/Instruments` framework in
-  `lynx-instruments` (trait + `make_instrument` registry), but the Plucked,
-  Drumpad and Sakura instrument engines those bank entries render through are
-  not ported in any crate yet (Fruit Kick's is, in `lynx-dsp-f`), so a port
-  could not render three of the four documented kinds like the C++ tool.
-- `fruitkickrender`, `drumaxxrender` — `lynx-dsp-f::fruit_kick::render_reference` and
-  `lynx-dsp-f::drumaxx::render_reference` are both ported, but the `lynx-dsp-f` crate currently
-  does not compile (`drumaxx.rs:867:31`: `if cnt as f64 < x`). Fixing that crate is outside
-  this package.
-- `gmsrender` — `lynx-editors::gms::render_reference` is ported and golden-vector matched, but
-  the `lynx-editors` crate currently does not compile (`pianorolltools.rs:3230` uses `gen`, a
-  reserved keyword in Rust 2024). Fixing that crate is outside this package.
-- `dwrender` — `lynx-core-g::directwave` has the state/program/zone model, but the DirectWave
-  voice engine (`dw::renderReference`) is not ported.
-- `renderwav`, `genfuzz`, `nativebench`, `perfbench` — `core/RackRenderer` and the instrument
-  engines are not ported (the worker pool and time stretch are).
+  `lynx-instruments`, but no crate registers instrument factories for
+  Fruitkick, Plucked, Drumpad or Sakura (`make_instrument` builds only the
+  framework kinds). Fruit Kick's DSP exists as `lynx-dsp-f::fruit_kick::
+  render_reference`, not as an `Instrument`; the other three engines are
+  not ported at all.
+- `dwrender` — `lynx-core-g::directwave`/`directwave_state` has the
+  state/program/zone model, but the DirectWave voice engine
+  (`dw::renderReference`) is not ported.
+- `renderwav`, `genfuzz`, `nativebench`, `perfbench`, `alsrender` —
+  `lynx-engine::rack_render::RackCore::process` is the serial process body
+  with a caller-supplied channel render, but `RackState::build` (the unit
+  graph: instrument/effect instances from a `Song`) and effect-slot DSP
+  in `process_track` are not ported, and most instrument engines are
+  missing (above). The ALS/FLP importers are ported.
 - `bankrender`, `dx10render`, `flkeysrender`, `granulizerrender`,
-  `harmorrender`, `keplerrender`, `minisynthrender`, `ogunrender`, `simsynthrender`,
-  `slayerrender`, `tbassrender`, `threeoscrender`, `vocodexrender`,
-  `wavetravellerrender` — the matching instrument engine is not ported.
+  `harmorrender`, `keplerrender`, `minisynthrender`, `ogunrender`,
+  `simsynthrender`, `slayerrender`, `tbassrender`, `threeoscrender` — the
+  matching instrument engine is not ported. Only state/bank tables exist
+  (`lynx-plugin-c`/`lynx-plugin-d` bank modules, `lynx-core-d::flkeys`
+  model). Harmor has a state reader in `lynx-dsp-b::harmor` (its header
+  states the additive engine is not ported); Harmless does have an engine
+  and front-end in `lynx-dsp-b` (`harmless_engine`, `HarmlessInstrument`),
+  but `bankrender` also renders DX10 and SimSynth through
+  `makeDx10Instrument`/`makeSimSynthInstrument`, which do not exist.
   (`bassdrumrender` and `morphinerender` are ported in `lynx-tools-e`,
-  `physmodrender` likewise; `fruitkickrender`, `drumaxxrender`, and `gmsrender`
-  are listed separately above.)
-- `fdelayrender` (`core/FruityDelay` engine), `distructorrender` (`core/DistructorFx`),
-  `fxrender` / `fxfuzz` (`core/FabFilterStates`, `core/Effects`) — those effects engines are not
-  ported.
-- `ctlaudit`, `ctlwake`, `fxaudit` — `core/NativeEngines` is not ported.
-- `alsrender` — `core/RackRenderer` is not ported (the ALS import parts are).
-- `loop_accuracy` — `core/KeyFollow`, `core/LoopAnalysis` and `core/TempoDetect` are not ported
-  (only the display text helpers are).
-- `lynxtunelab` (`core/VocalPitch`), `newtonelab` (`core/NewtoneFx` + the instrument framework) —
-  those engines are not ported.
-- `plugexporttest` — the plugin export processor / CLAP format are not ported.
-- `jsfx_ref` — needs the external ysfx library; no Rust JSFX engine is ported.
-- `physmodrender` — ported in `lynx-tools-e` (on `lynx-physmod`).
-- `recbench` — the take stream and WAV take writer are ported, so it could be ported, but its
-  whole report is timing / instruction-count / page-fault measurements that differ on every run
-  and between implementations; it has no deterministic output to compare.
+  `physmodrender` likewise.)
+- `fdelayrender` — `lynx-core-d::fl_exact::fldelay` parses Delay 2/3
+  states; the `Delay2Engine`/`Delay3Engine` DSP is not ported.
+  `distructorrender` — `lynx-core-d::distructor` parses/serializes
+  (`parse`, `parse_module`); the `distructor::Engine` DSP is not ported.
+- `ctlaudit`, `ctlwake`, `fxaudit` — the editor-layout surface they drive
+  (`plugui::*`, `StateParams`) is now in `lynx-pluginmodel`
+  (`pluginlayout`, `effectstate`), but `core/NativeEngines`
+  (`instrumentEngines`, `makeChannel`, `newEffect`, `followControl`) is
+  not ported (only the Lynx Model slice in `lynx-physmod`), and the
+  workspace `makeEffect` factory (`lynx-tools-e::effect_registry`)
+  builds only 20 `EffectKind`s, so the audits could not cover the C++
+  tools' effect/instrument sets.
+- `loop_accuracy` — `KeyFollow` is in `lynx-ui-e` (`key_follow::
+  detect_key`) and `TempoDetect` in `lynx-engine-g` (`tempo_detect::
+  detect`), but `LoopAnalysis::analyse`/`detectKey`/`detectTempo` and
+  its key/tempo options are not ported anywhere (only the display
+  helpers and result view in `lynx-platform::loop_info`), and the
+  synthetic corpus (`tests/LoopCorpus190kx.h`) has no Rust port.
+- `lynxtunelab` — `core/VocalPitch` is ported (`lynx-dsp-e::vocal_pitch`:
+  pitch detector, PSOLA, breath noise), but the LynxTune effect
+  (`lynxtune::info`/`make`) is not.
+- `newtonelab` — `core/NewtoneFx` (`analyseNotes`, `renderEdits`, the
+  note edits) is not ported; `VocalPitch` alone does not make the tool.
+- `plugexporttest` — needs a VST3/CLAP host loading a real plugin binary
+  plus `RackState::build` (above); the export-processor surface in
+  `lynx-platform` and `ClapFormat` helpers in `lynx-engine-f` are only
+  the metadata halves.
+- `jsfx_ref` — the tool renders through the external ysfx library by
+  design; the Rust side has only the `JsfxRuntime` trait and host model
+  in `lynx-engine-f::jsfx`, with no ysfx-backed runtime implementation.

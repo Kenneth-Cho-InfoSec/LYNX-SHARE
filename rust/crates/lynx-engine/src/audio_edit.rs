@@ -85,14 +85,14 @@ impl Marker {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct EnvPoint {
     pub x: f64,
     pub y: f64,
     pub tension: f32,
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Envelope {
     pub points: Vec<EnvPoint>,
 }

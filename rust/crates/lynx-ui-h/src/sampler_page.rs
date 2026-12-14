@@ -375,6 +375,11 @@ mod tests {
         assert_eq!(mul_factor(30000), mul_factor(20000)); // clamped
         assert_eq!(mul_text(0), "100.00%");
         assert_eq!(mul_text(1000), "107.18%");
+        // FlFix190eyTests.inc (SMP-5)
+        assert_eq!(mul_text(800), "105.70%");
+        assert_eq!(mul_text(1600), "111.73%");
+        assert_eq!(mul_text(-1600), "89.50%");
+        assert_eq!(mul_text(10000), "200.00%");
     }
 
     #[test]
@@ -408,6 +413,25 @@ mod tests {
         s.pitch = 23.9;
         turn_stretch_pitch(&mut s, 1200, false); // clamped to +24 st
         assert!((s.pitch - 24.0).abs() < 1e-4);
+
+        // Pitch190udTests.inc: the drag shows the pitch, the release switches the mode
+        let mut d = sampler();
+        turn_stretch_pitch(&mut d, 300, false);
+        assert!(!d.keep_pitch && d.fl_stretch_pitch == 300);
+        assert!((d.pitch - 3.0).abs() < 1e-5);
+        turn_stretch_pitch(&mut d, 500, false);
+        assert!(!d.keep_pitch && d.fl_stretch_pitch == 500);
+        assert!((d.pitch - 5.0).abs() < 1e-5);
+        turn_stretch_pitch(&mut d, 500, true); // releaseStretchPitch
+        assert!(d.keep_pitch && d.stretch_method == StretchMethod::General && d.fl_stretch_mode == 5);
+        let mut back = sampler();
+        turn_stretch_pitch(&mut back, 200, false);
+        turn_stretch_pitch(&mut back, 0, false);
+        turn_stretch_pitch(&mut back, 0, true); // back at 0: the mode stays
+        assert!(!back.keep_pitch);
+        let mut notch = sampler();
+        turn_stretch_pitch(&mut notch, 100, true); // a notch: at once
+        assert!(notch.keep_pitch);
     }
 
     #[test]
@@ -473,6 +497,28 @@ mod tests {
         assert_eq!(fresh.precompute.crossfade, 0);
         turn_crossfade(&mut fresh, 3000, 1000, -1, -1);
         assert_eq!(fresh.precompute.crossfade, 2048);
+
+        // FlFix190eyTests.inc (SMP-4): a loopless sample loops all of it, once
+        let mut all = sampler();
+        all.use_loop_points = false;
+        turn_crossfade(&mut all, 300, 44100, -1, -1);
+        assert!(all.use_loop_points && all.precompute.crossfade == 300);
+        assert_eq!((all.loop_start, all.loop_end), (0, 44099));
+        all.loop_end = 20000;
+        turn_crossfade(&mut all, 500, 44100, -1, -1); // keeps the loop as it is now
+        assert_eq!((all.loop_start, all.loop_end), (0, 20000));
+        turn_crossfade(&mut all, 0, 44100, -1, -1); // back to 0: the switch and the loop stay
+        assert!(all.use_loop_points && all.precompute.crossfade == 0 && all.loop_end == 20000);
+        // the file's own loop: no loop knob points are made
+        let mut file = sampler();
+        turn_crossfade(&mut file, 300, 44100, 1000, 5000);
+        assert!(file.use_loop_points && !file.has_loop_override());
+        // loop knob points already set: kept
+        let mut knob = sampler();
+        knob.loop_start = 100;
+        knob.loop_end = 900;
+        turn_crossfade(&mut knob, 300, 44100, -1, -1);
+        assert_eq!((knob.loop_start, knob.loop_end), (100, 900));
     }
 
     #[test]
@@ -495,15 +541,26 @@ mod tests {
 
     #[test]
     fn availability_and_display_helpers() {
-        assert!(!resample_available(false, 44100.0, 44100.0));
+        // FlFix190eyTests.inc (SMP-1, SMP-2)
         assert!(!resample_available(true, 44100.0, 44100.0));
         assert!(resample_available(true, 48000.0, 44100.0));
+        assert!(resample_available(true, 44100.0, 48000.0));
+        assert!(!resample_available(false, 48000.0, 44100.0));
+        assert!(!load_regions_available(false, true));
+        assert!(!load_slice_markers_available(false, true));
+        assert!(!resample_available(false, 44100.0, 44100.0));
+        assert!(!resample_available(true, 44100.0, 44100.0));
         assert!(load_regions_available(true, true));
+        assert!(!load_regions_available(true, false));
         assert!(!load_slice_markers_available(true, false));
+        assert!(load_slice_markers_available(true, true));
         assert_eq!(bit_depth_shown(16, false), 16);
+        assert_eq!(bit_depth_shown(24, false), 24);
         assert_eq!(bit_depth_shown(16, true), 32);
+        assert_eq!(bit_depth_shown(0, false), 0);
         assert_eq!(bit_depth_shown(-3, false), 0);
         assert_eq!(sample_summary(44100.0, 16, false, true, 0.263, false), "44100Hz, 16Bit int stereo, 0:263, in RAM");
+        assert_eq!(sample_summary(48000.0, 32, true, false, 51.0634, true), "48000Hz, 32Bit float mono, 51:063, on disk");
         assert_eq!(sample_summary(48000.0, 32, true, false, 1.5, true), "48000Hz, 32Bit float mono, 1:500, on disk");
         assert!(keep_on_disk_available(&sampler(), false));
         let mut s = sampler();
@@ -535,6 +592,8 @@ mod tests {
     #[test]
     fn new_channel_names_follow_the_sample() {
         let mut song = Song::default();
+        song.channels.clear();
+        assert_eq!(open_in_new_channel_name(&song, "Basic 808 Clap"), "Basic 808 Clap");
         let mut c = ChannelDef { name: "Basic 808 Clap".into(), ..Default::default() };
         song.channels.push(c.clone());
         assert_eq!(open_in_new_channel_name(&song, "Kick"), "Kick");
@@ -553,10 +612,12 @@ mod tests {
         d.sampler.slices = vec![0.5];
         d.sampler.loop_start = 4;
         d.sampler.loop_end = 9;
+        d.sampler.use_loop_points = false;
         remove_sample(&mut d);
         assert_eq!(d.name, "Sampler");
         assert!(d.sample_path.is_empty() && d.zones.is_empty() && d.sampler.slices.is_empty());
         assert_eq!((d.sampler.loop_start, d.sampler.loop_end), (-1, -1));
+        assert!(!d.sampler.use_loop_points); // FL keeps the mode and loop switch
     }
 
     // ---- tests/Sampler190dhTests.inc ---------------------------------------------------------------------------
@@ -680,11 +741,48 @@ mod tests {
     #[test]
     fn wave_menu_keeps_fl_s_order_and_drops_dead_items() {
         let menu = wave_menu();
+        // FlFix190eyTests.inc / FlFacts190gwTests.inc: FL's menu top to bottom (SMP-7), separators as "-"
+        let fl = [
+            "Reload", "Save as...", "Locate file", "Copy audio to clipboard", "Paste audio from clipboard", "-",
+            "Edit in audio editor", "Edit in pitch corrector", "Edit in time warper", "-",
+            "Open in new sampler channel", "Open in new Fruity Granulizer channel", "Open in new Fruity Slicer channel",
+            "Open in new Fruity Slicer 2 channel", "Open in new Slicex channel", "-", "Detect tempo", "Get properties", "-",
+            "Spectrum view", "Multichannel waveform view",
+        ];
+        let texts: Vec<&str> = menu.iter().map(|e| e.text.unwrap_or("-")).collect();
+        assert_eq!(texts, fl);
+        // what LYNX performs (the rest is left out of the menu, no dead stubs)
+        let have = [
+            "Reload", "Save as...", "Locate file", "Copy audio to clipboard", "Paste audio from clipboard",
+            "Edit in audio editor", "Edit in pitch corrector", "Edit in time warper", "Open in new sampler channel",
+            "Open in new Fruity Granulizer channel", "Open in new Fruity Slicer channel", "Open in new Slicex channel",
+            "Detect tempo", "Get properties", "Spectrum view", "Multichannel waveform view",
+        ];
         let shown: Vec<&str> = menu.iter().filter(|e| e.have).filter_map(|e| e.text).collect();
-        assert_eq!(shown[0], "Reload");
-        assert!(shown.contains(&"Copy audio to clipboard"));
+        assert_eq!(shown, have);
         assert!(!shown.contains(&"Open in new Fruity Slicer 2 channel"));
         assert_eq!(menu.iter().filter(|e| e.text.is_none()).count(), 4);
+        assert_eq!(menu.iter().find(|e| e.text == Some("Copy audio to clipboard")).unwrap().shortcut, "Ctrl+C");
         assert_eq!(menu.iter().find(|e| e.text == Some("Edit in audio editor")).unwrap().shortcut, "Ctrl+E");
+        // both view switches are global and off by default (FlFacts190gw)
+        let views = WaveViews::default();
+        assert!(!views.spectrum && !views.multichannel);
+    }
+
+    #[test]
+    fn declick_mode_names_are_fls_in_order() {
+        // Sampler190dhTests.inc: FL's DeclickModeSelect, six items in FL's order
+        assert_eq!(
+            DECLICK_MODE_NAMES,
+            [
+                "Out only (no bleeding)",
+                "Transient (no bleeding)",
+                "Transient (bleeding)",
+                "Generic (bleeding)",
+                "Smooth (bleeding)",
+                "Crossfade (bleeding)"
+            ]
+        );
+        assert_eq!(DECLICK_RELEASE_MS, [10.0, 10.0, 20.0, 20.0, 100.0, 200.0]);
     }
 }

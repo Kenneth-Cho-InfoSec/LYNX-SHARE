@@ -10,6 +10,15 @@ The `Mixer*` files of `src/ui` except `MixerComponent.cpp` (owned by `lynx-ui-b`
   widths (Master, Current, a folded group's tab) and the title bar's widths, and the meter level a strip shows.
   Also the title bar's pure models: the mixer layout drop-down items in FL's order (`layout_menu_items`), and
   the S / M switch chips' look and bounds (`ChipLook` / `chip_look` / `chip_bounds`).
+  The meter extras: the waveform view's history (`MeterWaves`: 512 rows at 70 a second, the loudest peak a row,
+  the rows since sound, the 16-row clamp, the dirty union of the live wells) and the correlation / peak-value
+  frame (`Extras`: the 15 Hz turn, the ~300 ms correlation smoothing from the tap's sums, the tenth-of-a-dB
+  peak values, the shown values and the boxes to repaint). The loudness panel's plate, Reset and bar areas.
+- `src/core/MasterLoudness.h` → `src/loudness.rs`: the single-threaded `MasterLoudness` model over `lynx-dsp`'s
+  `Meter` (off measures nothing, a fresh measurement on enable / reset / rate change, a publish every 100 ms),
+  its `Reading`, `measured` and `format_loudness` (`--.-`, never `-0.0`), and the panel's scale: the LUFS bar
+  position, its 6 LU ticks and labels where the text fits, the short-term fill, the integrated line and the
+  title / caption / value boxes.
 - The `EffectsPanel` model the header declares → `src/effects_panel.rs`:
   - FL's effect slot list: `effect_row_count`, 10 rows in view of up to 25, the first row in view, the slot /
     mix / LED / arrow bounds, the list, its scroll bar and the "+" tab, scrolling, reveal, hit testing, the drag
@@ -17,7 +26,8 @@ The `Mixer*` files of `src/ui` except `MixerComponent.cpp` (owned by `lynx-ui-b`
   - the selected effect's editor: the knob grid (3 or 4 columns, rows fitted to the height), the effect's
     bottom edge, the volume gate's 32 step bars and the step / level under a point, the vocoder's band count,
     band bars and snapped levels, LYNX Tune's note keyboard (key rectangles, the black keys on top, the
-    toggled parameter), and the knob under a point;
+    toggled parameter), the knob under a point, the mix knob under a point, the title row above the
+    selected effect's controls and the FX switch's bounds;
   - the "+" tab's menu items and their enabled states, the drop target of an effect dragged over the list
     (replace / empty row / append), the slot under a drag, and the in-place rename's title rule;
   - FL's FX slot menu as data (`slot_menu`): every item in FL's order with its greyed / ticked state;
@@ -56,12 +66,22 @@ The `Mixer*` files of `src/ui` except `MixerComponent.cpp` (owned by `lynx-ui-b`
   (`Part` / `part_at`, the VCA strips' parts), the fader rail press state machine (steps towards the mouse,
   then one every ~64 ms while held), the fold chevron and a folded tab's level, the Current track's strip and
   meter, the wheel's scroll point search, and the pure predicates `is_sending`, `is_silenced`,
-  `gain_reduction` and `pointing_hand`.
+  `gain_reduction` and `pointing_hand`. Also the hint tip's area per part (`tip_area`), the thin level bars
+  beside a Wide name (`name_bars`) and the insert list's first row / item under a point (`inserts_first` /
+  `inserts_item_at`) over `lynx-platform`'s row metrics.
 - `src/ui/MixerBasicsCheck.h` → `src/mixer_basics_check.rs`: its laws as a `run()` check.
 - `src/ui/SlotWatch.h` → `src/slot_watch.rs`: `SlotGoneWatcher` (watches a mixer slot's `EffectKind` and fires once
   when the slot or track is removed or replaced by a different effect kind) and `SlotWatchRegistry`
   (`is_window_open`, `close_window`, `tick` per engine).
 - `src/geom.rs`: the `Rectangle<int>` arithmetic (JUCE's rules) the models share.
+- `MixerComponent.cpp`'s free helpers → `src/mixer_helpers.rs`: `allEffects` in menu order (`addable_effects`, 153
+  kinds) with `is_fl_effect` (FL's from the Formula Controller on, the outboard insert excepted) and the
+  `addableEffectName` / `addableEffectAvailable` suffixes over a host-supplied `NativeEffectInfo`; `faderToDb`;
+  the stereo-separation text and its parse (`stereoSpec`'s lambdas); the hardware-output target names and
+  `mixeroutput`'s label / custom flag (`output_target_name`, `output_label`, over `outputAvailable`); FL's track
+  latency texts and unit conversions (`manualLatencyText`, the DelayMenu's auto figure, "Set from"); and
+  `mixerinput`'s texts as data (`issue_text` / `recording_explanation` over a local `InputIssue` view,
+  `arm_hint`, `double_monitoring_insert`).
 
 ## Already ported elsewhere (skipped here)
 
@@ -79,7 +99,7 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
 |---|---|
 | `routeSelection`, `showSendMenu`, `buildSendMenu`, `addPreFaderItem`, `showMenu`, `buildMenu`, `runMenuItem` | engine routing edits, popup menus, undo |
 | `insertsMouseDown/Drag/Up/Wheel`, `insertsItemAt`, `insertsFirst`, `paintStripInserts`, `paintFlInsertList`, `insertActions` | slot edits, drag state, painting (the geometry is here: `Strip::inserts_area`) |
-| the loudness panel (`loudnessArea`, `paintLoudness*`, `showLoudnessMenu`, `resetLoudness`) | `MasterLoudness` readings, painting |
+| the loudness panel (`loudnessArea`, `paintLoudness*`, `showLoudnessMenu`, `resetLoudness`) | painting and the menu (the readings, scale and boxes are here: `loudness`) |
 | `MeterCache`, `paintMeterLevels`, `liveFrame`, `advanceWaves`, `advanceExtras`, `paintMeterWave` | the meters' live data and the cached picture |
 | multi-selection (`dragSelectTo`, `setSelection`, `moveSelected`, `linkSelectedChannels`, `selectLinkedChannels`) | engine channel links (selection sorting itself is already in `lynx-ui-b`) |
 | header drag reorder, `deleteTracks`, `trimUnusedTracks`, `askInsertCount`, `askInsertMultiple`, `selectCurrent`, the VCA menus | engine edits and dialogs |
@@ -88,7 +108,7 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
 
 ## Tested
 
-`cargo test -p lynx-ui-f` → 104 passing:
+`cargo test -p lynx-ui-f` → 144 passing:
 
 - the VCA pseudo strips, the extras' heights, the EQ codes, the strip widths and fold tabs, the insert-list
   choice, the title widths and shown levels;
@@ -130,7 +150,16 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
   copying on the fake `AudioEngine` end to end;
 - the mixer layout menu's order / selection / separators, the S/M chip look (lit wins, else restore, else hidden)
   and the chip bounds inside the title-bar area;
-- the basics check passes, and each law on its own.
+- the meter waveform history (a row per 70th of a second, the loudest peak, the frame cleared, the 16-row clamp,
+  the quiet count after 512 silent rows, the dirty union skipping hidden / folded strips), the extras frame
+  (the 15 Hz turn, correlation smoothing and its dead zone, one-sided input, tenth-of-a-dB peaks, pending values,
+  repaint boxes), the loudness panel's areas, the hint tip areas, the Wide name bars and the insert-list row glue;
+- the basics check passes, and each law on its own;
+- the free helpers (`mixer_helpers`): the addable list's order / length / uniqueness and the FL boundary, the
+  name suffixes, `faderToDb` (∞ below 0.0001, 0.0 at 0.8, +5.6 at the top), the stereo text round trip
+  (wider / narrower / Mono / parse rejections), the output targets (Master default pair, mono badges, missing
+  channels), the latency texts and unit conversions (clamp, the auto snap, "Set from" refusing negative), the
+  recording notice texts and dialog buttons, the arm hint, and the double-monitoring pick.
 
 ## Remaining
 
@@ -143,6 +172,9 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
   implementation of the `AudioEngine` trait (`AudioEngine::liveEffectSlot`, `freeze::frozenByInsert`, the
   `NamedEdit` around `editSongStructural`, `ProjectFile::applyMixerTrackState`). `slot_copy` / `slot_drag`
   carry the decisions as data, and the fake engine in the tests shows the contract.
-- `MixerStrips`' behaviour in the table above is `lynx-ui-b`'s.
+- `MixerStrips`' behaviour in the table above is `lynx-ui-b`'s. The loudness panel's painting and menu stay the
+  host's; this crate has the plate / Reset / bar areas, the readings and the scale's ticks (`loudness`). The
+  meters' live tap (`takeCorrelationSums`, the held peaks) is the host's too:
+  `Extras` and `MeterWaves` take those values as plain inputs.
 - The `Mixer*.inc` C++ tests mostly target `core/MixerOps.h` and the engine's delay compensation (other
   crates); the UI-side ones are selftests and the slot copy tests (`SlotCopy190uaTests.inc` here).

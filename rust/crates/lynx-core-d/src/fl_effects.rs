@@ -894,6 +894,41 @@ pub fn effect_from_fl(plugin_name: &str, state: &[u8], bpm: f64) -> Option<Effec
     let lower = plugin_name.to_lowercase();
     let is = |n: &str| lower == n.to_lowercase();
 
+    // Formula Controller (REA_rodada133 §3): the knobs as parameters, the formula in the slot's state
+    if is("Fruity Formula Controller") {
+        if let Some(parsed) = crate::formula::parse_state(state) {
+            let mut slot = make_effect_slot(EffectKind::FormulaController);
+            slot.params[0] = parsed.a;
+            slot.params[1] = parsed.b;
+            slot.params[2] = parsed.c;
+            slot.state = CowVector::from_vec(state.to_vec());
+            return Some(slot);
+        }
+    }
+
+    // X-Y / X-Y-Z Controller (REA_rodada164a): live controllers with FL's settings
+    if is("Fruity X-Y Controller") {
+        if let Some(slot) = crate::xy::from_fl("Fruity X-Y Controller", state) {
+            return Some(slot);
+        }
+    }
+    if is("Fruity X-Y-Z Controller") {
+        if let Some(slot) = crate::xy::from_fl("Fruity X-Y-Z Controller", state) {
+            return Some(slot);
+        }
+    }
+    // Control Surface (REA_rodada164a): live controllers with FL's settings
+    // (the FL state parser and param sync live in lynx-core::song::controlsurface)
+    if is("Control Surface") {
+        if let Some(controls) = lynx_core::song::controlsurface::parse_fl_control_surface(state) {
+            let mut slot = make_effect_slot(EffectKind::ControlSurface);
+            slot.patcher.surface = controls;
+            lynx_core::song::controlsurface::sync_params(&mut slot);
+            slot.state = CowVector::from_vec(state.to_vec());
+            return Some(slot);
+        }
+    }
+
     // FL's own engines (REA_rodada 48-63): the exact state parsers, when the state is readable
     if is("Fruity Limiter") {
         if let Some(st) = fl_exact::fldyn::parse_limiter(state) {
@@ -1386,6 +1421,13 @@ pub fn effect_param_from_fl(plugin_name: &str, k: i32) -> Option<FlParamMap> {
     }
     if is("Fruity Formula Controller") && (0..3).contains(&k) {
         return Some(identity());
+    }
+    // X-Y-Z Controller (round 190pt): FL's parameters 0…2 are the X / Y / Z levels, LYNX's level (axis) = 4 × axis
+    if is("Fruity X-Y-Z Controller") && (0..3).contains(&k) {
+        return Some(FlParamMap {
+            param: crate::xy::level(k) as i32,
+            convert: Some(|v| v.clamp(0.0, 1.0)),
+        });
     }
     None
 }
@@ -2234,6 +2276,18 @@ mod tests {
         let v = controller_constant_output("Fruity X-Y Controller", &d, 0).unwrap();
         assert!((v - 0.5).abs() < 1e-6);
         assert_eq!(controller_constant_output("Fruity X-Y Controller", &d, 2), None);
+        // effectFromFl wiring (XyController.cpp fromFl) + round-190pt param map
+        let mut d2 = vec![0u8; 44];
+        d2[4..8].copy_from_slice(&16384i32.to_le_bytes());
+        let slot = effect_from_fl("Fruity X-Y Controller", &d2, 120.0).unwrap();
+        assert_eq!(slot.kind, EffectKind::XyController);
+        assert!((slot.params[0] - 0.25).abs() < 1e-4);
+        assert_eq!(slot.state.as_slice(), d2.as_slice());
+        assert!(effect_from_fl("Fruity X-Y Controller", &[], 120.0).is_none());
+        let m = effect_param_from_fl("Fruity X-Y-Z Controller", 1).unwrap();
+        assert_eq!(m.param, crate::xy::level(1) as i32);
+        assert_eq!(m.convert.unwrap()(0.3), 0.3);
+        assert!(effect_param_from_fl("Fruity X-Y-Z Controller", 3).is_none());
     }
 
     #[test]
@@ -2352,6 +2406,18 @@ mod tests {
         assert!(effect_from_fl("No such plugin", &[], 120.0).is_none());
         let slot = effect_from_fl("Fruity Phase Inverter", &[], 120.0).unwrap();
         assert_eq!(slot.params[2], utility_matrix_value(-1.0));
+        // Formula Controller (Feat133Tests): knobs as params, FL state kept in the slot
+        let bytes = crate::formula::write_state(&crate::formula::State {
+            a: 0.5,
+            b: 1.0,
+            formula: "a*b+c".to_string(),
+            ..crate::formula::State::default()
+        });
+        let slot = effect_from_fl("Fruity Formula Controller", &bytes, 120.0).unwrap();
+        assert_eq!(slot.kind, EffectKind::FormulaController);
+        assert_eq!(slot.params[0], 0.5);
+        assert_eq!(slot.params[1], 1.0);
+        assert_eq!(slot.state.as_slice(), bytes.as_slice());
     }
 
     #[test]
@@ -2360,11 +2426,23 @@ mod tests {
         let sg_state = [3u8, 0, 0, 0, 2, 0, 0, 0, 0x78, 2, 0, 0];
         assert!(soundgoodizer_exact(&sg_state, &[]).is_none());
 
-        // Valid Maximus v3 state (version=3 + 123 i32 params + 1 map count=0)
-        let mut max_v3 = Vec::new();
-        max_v3.extend_from_slice(&3i32.to_le_bytes());
-        max_v3.extend(std::iter::repeat_n(0u8, 123 * 4));
-        max_v3.extend_from_slice(&0i32.to_le_bytes());
+        // Valid Maximus v3 state: version 3, fixed block 0x1EE, then 8 curves
+        // (C++ HarmlessFx.cpp makeMaximusPreset rejects < 0x1FE+12 bytes).
+        let mut max_v3 = vec![0u8; 4 + 0x1EE];
+        max_v3[0..4].copy_from_slice(&3i32.to_le_bytes());
+        for _ in 0..8 {
+            max_v3.extend_from_slice(&0i32.to_le_bytes()); // kind
+            max_v3.extend_from_slice(&3i32.to_le_bytes()); // map version
+            max_v3.extend_from_slice(&2i32.to_le_bytes()); // n points
+            for (dx, y) in [(0.0f64, 0.0f64), (1.0, 0.5)] {
+                max_v3.extend_from_slice(&dx.to_le_bytes());
+                max_v3.extend_from_slice(&y.to_le_bytes());
+                max_v3.extend_from_slice(&0.0f32.to_le_bytes());
+                max_v3.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            max_v3.extend_from_slice(&[0u8; 20]);
+        }
+        assert!(maximus_exact(&[3u8, 0, 0, 0]).is_none());
         let mx = maximus_exact(&max_v3).unwrap();
         assert_eq!(mx.kind, EffectKind::Maximus);
         let sgz = soundgoodizer_exact(&sg_state, &max_v3).unwrap();

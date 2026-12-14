@@ -19,6 +19,11 @@ fn own_revision_of(name: &str) -> i64 {
     }
 }
 
+/// True when this crate has a native-data set for `engine`.
+pub fn has_own_set(engine: &str) -> bool {
+    own_revision_of(engine) != 0
+}
+
 /// `lynxdata:<engine>/1` for an engine with an own set, else "".
 pub fn own_path(engine: &str) -> String {
     let r = own_revision_of(engine);
@@ -186,6 +191,9 @@ mod tests {
     fn own_paths_and_revisions() {
         assert!(is_own("lynxdata:drumsynth/1"));
         assert!(!is_own("C:\\drumsynth_eng_x64.dll"));
+        assert!(has_own_set("drumsynth"));
+        assert!(has_own_set("bassdrum"));
+        assert!(!has_own_set("morphine"));
         assert_eq!(own_path("drumsynth"), "lynxdata:drumsynth/1");
         assert_eq!(own_path("bassdrum"), "lynxdata:bassdrum/1");
         assert_eq!(own_path("morphine"), "");

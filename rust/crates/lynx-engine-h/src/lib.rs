@@ -11,5 +11,6 @@ pub mod project_downgrade;
 pub mod project_key;
 pub mod render_stream;
 pub mod session_pack;
+pub mod session_parts;
 pub mod stem_mixer;
 pub mod wav_extras;

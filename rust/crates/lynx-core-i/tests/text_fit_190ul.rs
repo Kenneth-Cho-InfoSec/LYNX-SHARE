@@ -16,6 +16,12 @@ fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
+/// ECMAScript regex `\s` (the C++ test's `\s*\(`): space and bytes 9..=13.
+/// `u8::is_ascii_whitespace` differs: it has no vertical tab (0x0B).
+fn is_regex_space(c: u8) -> bool {
+    matches!(c, b' ' | 9..=13)
+}
+
 fn trimmed(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
@@ -135,7 +141,7 @@ fn squeezes(text: &str, file: &str) -> Vec<Finding> {
             continue;
         }
         let mut open = after;
-        while open < b.len() && b[open].is_ascii_whitespace() {
+        while open < b.len() && is_regex_space(b[open]) {
             open += 1;
         }
         if open >= b.len() || b[open] != b'(' {
@@ -342,6 +348,46 @@ fn call_arguments_accepts_any_open_index_and_is_word_matches_ascii() {
     assert!(call_arguments("f(", 99).is_empty());
     assert!(call_arguments("", 0).is_empty());
     assert!(call_arguments("é", 1).is_empty()); // inside the 2-byte char: still just bytes, never a panic
+}
+
+// Whitespace sweep: the two C++ sets in TextFit190ulTests.inc are `\s` (space + 9..=13, in the
+// call regex) and trimmed()'s " \t\r\n" (in literalBelowOne). Rust's is_ascii_whitespace (no VT)
+// matched neither exactly at the regex site.
+#[test]
+fn finder_spaces_match_the_cpp_regex_and_trimmed_sets() {
+    for c in 0u16..=255 {
+        let b = c as u8;
+        assert_eq!(is_regex_space(b), b == b' ' || (9..=13).contains(&b), "{b}");
+    }
+    // every regex space between the name and "(" still finds the call
+    for c in [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'] {
+        assert_eq!(squeezes(&format!("label.setMinimumHorizontalScale{c}(0.7f);\n"), "a").len(), 1, "{c:?}");
+    }
+    // NBSP / ideographic space (multi-byte) are not regex \s: no call is found there
+    for c in ['\u{a0}', '\u{3000}', '\u{200b}'] {
+        assert!(squeezes(&format!("label.setMinimumHorizontalScale{c}(0.7f);\n"), "a").is_empty(), "{c:?}");
+    }
+    // literalBelowOne's trimmed() is " \t\r\n" only: VT/FF padding blocks the literal match
+    for c in ['\u{b}', '\u{c}'] {
+        assert!(!literal_below_one(&format!("{c}0.5")), "{c:?}");
+        assert!(!literal_below_one(&format!("0.5{c}")), "{c:?}");
+        assert_eq!(trimmed(&format!("{c}0.5{c}")), format!("{c}0.5{c}"), "{c:?}");
+    }
+    for c in [' ', '\t', '\r', '\n'] {
+        assert!(literal_below_one(&format!("{c}0.5{c}")), "{c:?}");
+    }
+}
+
+// Case pin: the C++ flags only the exact spellings "Width" and "width"
+// (args[0].find("Width") || find("width")); other casings are not a width-derived scale.
+#[test]
+fn width_spelling_is_case_exact() {
+    for arg in ["box.getWidth()", "box.getwidth()", "naturalWidth", "width"] {
+        assert_eq!(squeezes(&format!("font.withHorizontalScale ({arg});\n"), "a").len(), 1, "{arg}");
+    }
+    for arg in ["box.getWIDTH()", "box.WiDtH()", "WIDTH", "widTH"] {
+        assert!(squeezes(&format!("font.withHorizontalScale ({arg});\n"), "a").is_empty(), "{arg}");
+    }
 }
 
 // textfit190ul_no_text_is_squeezed_to_fit

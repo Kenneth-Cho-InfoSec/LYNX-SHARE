@@ -5,5 +5,6 @@ pub mod keyregions;
 pub mod midi_file_io;
 pub mod midi_import;
 pub mod midi_out;
+pub mod midigen;
 pub mod notetools;
 pub mod safewrite;

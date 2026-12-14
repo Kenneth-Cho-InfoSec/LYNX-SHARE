@@ -69,12 +69,23 @@ mod tests {
         assert_eq!(next("foo", taken), "foo #4");
         assert_eq!(next("foo #2", |_| false), "foo #3");
         assert_eq!(next("foo #9", |_| false), "foo #10");
+        // Community190riTests.inc: an older LYNX's name goes on counting; a name with no number gets " #2"
+        let none = |_: &str| false;
+        assert_eq!(next("foo", none), "foo #2");
+        assert_eq!(next("foo #2 #2", none), "foo #2 #3");
+        assert_eq!(next("C #x", none), "C #x #2");
+        assert_eq!(next("C#", none), "C# #2");
+        assert_eq!(next(" #3", none), " #3 #2");
+        assert_eq!(next("", none), " #2");
     }
 
     #[test]
     fn default_pattern_numbers() {
         assert_eq!(default_pattern_number("Pattern 1"), 1);
         assert_eq!(default_pattern_number("Pattern 12"), 12);
+        assert_eq!(default_pattern_number("Pattern 0"), 0);
+        assert_eq!(default_pattern_number("Pattern 1 #2"), 0);
+        assert_eq!(default_pattern_number("Patterns"), 0);
         assert_eq!(default_pattern_number("Pattern 01"), 0);
         assert_eq!(default_pattern_number("Pattern "), 0);
         assert_eq!(default_pattern_number("Bass"), 0);

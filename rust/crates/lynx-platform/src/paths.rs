@@ -89,11 +89,16 @@ fn home() -> PathBuf {
     env("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-fn xdg_folder(var: &str, fallback: &str) -> PathBuf {
-    match env(var) {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => home().join(fallback),
+/// An XDG base directory: the variable when it holds an absolute path, else the default under the home folder.
+fn xdg_folder_from(value: Option<&str>, home: &Path, fallback: &str) -> PathBuf {
+    match value {
+        Some(v) if !v.is_empty() && Path::new(v).is_absolute() => PathBuf::from(v),
+        _ => home.join(fallback),
     }
+}
+
+fn xdg_folder(var: &str, fallback: &str) -> PathBuf {
+    xdg_folder_from(env(var).as_deref(), &home(), fallback)
 }
 
 /// LYNX's settings folder (created on first use).
@@ -420,6 +425,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn case_matching_keeps_adversarial_paths_honest() {
+        let base = std::env::temp_dir().join(format!("lynx-paths-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Alpha/Beta")).unwrap();
+        std::fs::write(base.join("Alpha/Beta/File.TXT"), b"x").unwrap();
+        let exact = base.join("Alpha/Beta/File.TXT");
+
+        // every component in the wrong case still finds the file
+        assert_eq!(existing_path_ignoring_case(&base.join("alpha/beta/file.txt")), exact);
+        // a wrong middle component returns the whole path unchanged (never a partial answer)
+        let missing = base.join("alpha/Nope/File.TXT");
+        assert_eq!(existing_path_ignoring_case(&missing), missing);
+        // empty and relative paths, and the root, are unchanged
+        assert_eq!(existing_path_ignoring_case(Path::new("")), PathBuf::new());
+        assert_eq!(existing_path_ignoring_case(Path::new("Alpha/File.TXT")), PathBuf::from("Alpha/File.TXT"));
+        assert_eq!(existing_path_ignoring_case(Path::new("/")), PathBuf::from("/"));
+
+        // a Windows spelling of the same file; no match keeps the POSIX spelling
+        assert_eq!(local_file(&format!("{}\\ALPHA\\BETA\\file.txt", base.display())), exact);
+        assert_eq!(
+            local_file(&format!("{}\\Alpha\\Beta\\missing.wav", base.display())),
+            base.join("Alpha/Beta/missing.wav")
+        );
+        assert_eq!(local_file("alpha\\x.wav"), PathBuf::new());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn test_mode_log_writes_a_line() {
         let dir = std::env::temp_dir().join(format!("lynx-testlog-{}", std::process::id()));
@@ -440,6 +474,15 @@ mod tests {
         hide_ffmpeg_for_tests(false);
         // after unhide it may or may not find ffmpeg on this system; just ensure it doesn't panic
         let _ = find_ffmpeg();
+    }
+
+    #[test]
+    fn xdg_folders_need_an_absolute_path() {
+        let home = Path::new("/home/u");
+        assert_eq!(xdg_folder_from(Some("/data"), home, ".config"), PathBuf::from("/data"));
+        assert_eq!(xdg_folder_from(Some("relative"), home, ".config"), PathBuf::from("/home/u/.config"));
+        assert_eq!(xdg_folder_from(Some(""), home, ".config"), PathBuf::from("/home/u/.config"));
+        assert_eq!(xdg_folder_from(None, home, ".cache"), PathBuf::from("/home/u/.cache"));
     }
 
     #[test]

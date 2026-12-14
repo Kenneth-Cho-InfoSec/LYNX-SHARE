@@ -38,13 +38,13 @@ fn export190ka_formats_names_extensions_and_order() {
 
     let mut o = Options::default();
     o.format = Format::Aac;
-    o.more_formats = (1u << Format::Aiff as u32) | (1u << Format::Wav as u32) | (1u << Format::Flac as u32);
+    o.more_formats = (1u32 << Format::Aiff as u32) | (1u32 << Format::Wav as u32) | (1u32 << Format::Flac as u32);
     let f = formats_of(&o);
     assert_eq!(f, vec![Format::Aac, Format::Wav, Format::Flac, Format::Aiff]);
     // the main format is never "more"; the six bits are kept, nothing above them
     let mut self_m = o.clone();
-    self_m.more_formats |= 1u << Format::Aac as u32;
-    assert_eq!(clamped(self_m).more_formats, o.more_formats);
+    self_m.more_formats |= 1u32 << Format::Aac as u32;
+    assert_eq!(clamped(self_m.clone()).more_formats, o.more_formats);
     self_m.more_formats = 0xFF;
     assert_eq!(clamped(self_m).more_formats, 0x1F);
 
@@ -71,10 +71,10 @@ fn export190ka_settings_round_trip_and_old_files() {
     o.format = Format::Aiff;
     o.aiff_bits = 16;
     o.aac_kbps = 128;
-    o.more_formats = (1u << Format::Aac as u32) | (1u << Format::Mp3 as u32);
+    o.more_formats = (1u32 << Format::Aac as u32) | (1u32 << Format::Mp3 as u32);
     assert_eq!(from_text(&to_text(&o)), o);
     o.format = Format::Aac;
-    o.more_formats = 1u << Format::Aiff as u32;
+    o.more_formats = 1u32 << Format::Aiff as u32;
     assert_eq!(from_text(&to_text(&o)), o);
 
     // a file saved before D5 (no aiffBits/aacKbps; every old "more" bit) loads exactly as before, with defaults
@@ -126,7 +126,7 @@ fn export190ka_size_estimate_and_fl_mask() {
     m.aac_kbps = 128;
     assert_eq!(estimated_bytes(&m, 60.0), 960_000);
     let mut both = m.clone();
-    both.more_formats = 1u << Format::Aiff as u32;
+    both.more_formats = 1u32 << Format::Aiff as u32;
     o.channels = Channels::Stereo;
     o.aiff_bits = 24;
     o.sample_rate = 44100.0;
@@ -141,10 +141,10 @@ fn export190ka_size_estimate_and_fl_mask() {
     assert_eq!(with_fl_last_exported(w.clone(), 0x200).more_formats, 0);
     let wm = with_fl_last_exported(w.clone(), 0x8 | 0x200);
     assert_eq!(wm.format, Format::Wav);
-    assert_eq!(wm.more_formats, 1u << Format::Aac as u32);
+    assert_eq!(wm.more_formats, 1u32 << Format::Aac as u32);
     assert_eq!(fl_last_exported_mask(&wm), 0x208);
     let mut aiff_too = w.clone();
-    aiff_too.more_formats = 1u << Format::Aiff as u32;
+    aiff_too.more_formats = 1u32 << Format::Aiff as u32;
     assert_eq!(fl_last_exported_mask(&aiff_too), 0x8);
     assert_eq!(with_fl_last_exported(w, 0x80).format, Format::Wav); // MIDI only: WAV for the audio window
 }
@@ -175,7 +175,7 @@ fn export190ka_decimate_keeps_the_band_and_its_timing() {
         let out = decimate(&inp, 96000.0, 2);
         let want = test_sine(1000.0, 48000.0, 48000, 0.5);
         assert_eq!(out.len(), 48000);
-        let mut worst = 0.0;
+        let mut worst: f64 = 0.0;
         for i in 2000..46000 {
             worst = worst.max((out[i] - want[i]).abs() as f64);
         }
@@ -187,7 +187,7 @@ fn export190ka_decimate_keeps_the_band_and_its_timing() {
         let out = decimate(&inp, 192000.0, 4);
         let want = test_sine(440.0, 48000.0, 48001, 0.5);
         assert_eq!(out.len(), 48001);
-        let mut worst = 0.0;
+        let mut worst: f64 = 0.0;
         for i in 2000..46000 {
             worst = worst.max((out[i] - want[i]).abs() as f64);
         }

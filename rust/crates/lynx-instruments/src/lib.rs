@@ -10,6 +10,11 @@
 
 pub mod controller;
 pub mod drum;
+pub mod fruity_slicer;
+pub mod keep_pitch;
+pub mod modulation;
+pub mod precompute;
+pub mod slicer;
 pub mod host;
 pub mod instrument;
 pub mod noise;
@@ -21,6 +26,12 @@ pub mod voice;
 
 pub use controller::*;
 pub use drum::*;
+pub use fruity_slicer as fslicer;
+pub use keep_pitch::{KeepPitchShifter, PitchShifterState};
+pub use modulation::{
+    LfoCoefficients, LfoState, ModCoefficients, ModState, SvfCoefficients,
+};
+pub use slicer::detect_slices;
 pub use host::*;
 pub use instrument::*;
 pub use noise::Noise;

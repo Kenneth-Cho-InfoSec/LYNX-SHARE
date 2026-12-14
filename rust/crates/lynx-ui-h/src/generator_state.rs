@@ -253,7 +253,10 @@ fn harmor_layout(s: &[u8]) -> Option<([Option<usize>; 2], usize)> {
 pub fn harmor_param_offset(state: &[u8], part: i32, index: i32) -> Option<usize> {
     let (parts, global) = harmor_layout(state)?;
     if part < 0 {
-        return (0..HARMOR_GLOBAL_PARAMS).contains(&index).then_some(global + 4 * index as usize);
+        if !(0..HARMOR_GLOBAL_PARAMS).contains(&index) {
+            return None;
+        }
+        return Some(global + 4 * index as usize);
     }
     if part > 1 || index < 0 || index >= HARMOR_PART_PARAMS {
         return None;
@@ -305,7 +308,7 @@ fn mini_synth_floats_at(s: &[u8]) -> Option<usize> {
     if s.len() < body + 0x16 {
         return None;
     }
-    let name_len = (s[body + 0x14] | s[body + 0x15] << 8) as usize;
+    let name_len = (s[body + 0x14] as usize) | ((s[body + 0x15] as usize) << 8);
     let at = body + 0x16 + 2 * name_len;
     if at + 12 > s.len() || i32_at(s, at + 4) < 4 {
         return None;
@@ -348,10 +351,10 @@ fn kepler_base(s: &[u8]) -> Option<(usize, usize)> {
         && u32_at(s, 12) == 0
         && 16 + u32_at(s, 8) as usize <= s.len()
         && u32_at(s, 16 + 12) == 9
-        && &s[32..41] == b"Kepler-2";
+        && &s[32..41] == b"Kepler-2\0";
     let w = if exo_wrapper { 16 } else { 0 };
     if w == 0 {
-        if s.len() >= 0x21 && u32_at(s, 12) == 9 && &s[16..25] == b"Kepler-1" {
+        if s.len() >= 0x21 && u32_at(s, 12) == 9 && &s[16..25] == b"Kepler-1\0" {
             let version = u32_at(s, 0x19);
             let n = u32_at(s, 0x1d);
             if (2..=4).contains(&version) && (1..=64).contains(&n) && 0x21 + 4 * n as usize <= s.len() {
@@ -359,7 +362,7 @@ fn kepler_base(s: &[u8]) -> Option<(usize, usize)> {
             }
             return None;
         }
-        if !(s.len() >= 0x21 && u32_at(s, 12) == 9 && &s[16..25] == b"Kepler-2") {
+        if !(s.len() >= 0x21 && u32_at(s, 12) == 9 && &s[16..25] == b"Kepler-2\0") {
             return None;
         }
     }
@@ -1048,6 +1051,26 @@ mod tests {
         let mut old = s.clone();
         set_i32(&mut old, 0, 3);
         assert_eq!(param_offset(InstrumentKind::Harmor, &old, 0), None);
+        // part and index bounds
+        assert_eq!(harmor_param_offset(&s, 2, 0), None);
+        assert_eq!(harmor_param_offset(&s, 0, -1), None);
+        assert_eq!(harmor_param_offset(&s, 0, HARMOR_PART_PARAMS), None);
+        assert_eq!(harmor_param_offset(&s, -1, -1), None);
+        assert_eq!(harmor_param_offset(&s, -1, HARMOR_GLOBAL_PARAMS), None);
+        assert_eq!(harmor_param_offset(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn float_params_round_trip_and_reject_bad_offsets() {
+        let mut s = harmor_state();
+        assert!(set_param_f32(InstrumentKind::Harmor, &mut s, 52, 1.25));
+        assert_eq!(param_f32(InstrumentKind::Harmor, &s, 52), Some(1.25));
+        assert!(!set_param_f32(InstrumentKind::Harmor, &mut s, -1, 1.0));
+        assert_eq!(param_f32(InstrumentKind::Harmor, &s, -1), None);
+        // a state too short for the parameter is refused, not silently written
+        let mut tiny = s[..4].to_vec();
+        assert!(!set_param_f32(InstrumentKind::Harmor, &mut tiny, 52, 1.0));
+        assert_eq!(param_f32(InstrumentKind::Harmor, &tiny, 52), None);
     }
 
     #[test]
@@ -1062,6 +1085,7 @@ mod tests {
             rel += 4 + sz;
         }
         body.extend_from_slice(&7i32.to_le_bytes());
+        body.extend(std::iter::repeat(0u8).take(4 * MORPHINE_PARAM_COUNT as usize));
         let mut s = Vec::new();
         s.extend_from_slice(b"SSLF");
         s.extend_from_slice(&(body.len() as i32).to_le_bytes());
@@ -1098,7 +1122,7 @@ mod tests {
     fn poizone_bassdrum_toxic_offsets() {
         let mut pz = vec![0u8; 12 + 4 * 156];
         pz[..4].copy_from_slice(b"SSLF");
-        pz[8..12].copy_from_slice(b"Ver4");
+        set_i32(&mut pz, 8, 0x5665_7234); // "Ver4" as the engine stores it (little-endian)
         assert_eq!(param_offset(InstrumentKind::Poizone, &pz, 100), Some(12 + 400));
         assert_eq!(param_offset(InstrumentKind::Poizone, &pz, 156), None);
         pz[8] = b'X';
@@ -1111,7 +1135,7 @@ mod tests {
         set_i32(&mut bd, 8, 0x4b69_6b33);
         assert_eq!(param_offset(InstrumentKind::Bassdrum, &bd, 0), None);
 
-        let mut tx = vec![0u8; TOXIC_PARAMS_AT + 4 * TOXIC_PARAM_COUNT];
+        let mut tx = vec![0u8; TOXIC_PARAMS_AT + 4 * TOXIC_PARAM_COUNT as usize];
         tx[..4].copy_from_slice(b"SSLF");
         tx[8..12].copy_from_slice(b"2iBT");
         assert_eq!(param_offset(InstrumentKind::Toxic, &tx, 339), Some(TOXIC_PARAMS_AT + 4 * 339));
@@ -1124,7 +1148,7 @@ mod tests {
     fn kepler_simsynth_slayer_offsets() {
         let mut kp = vec![0u8; 0x21 + 4 * 36];
         set_i32(&mut kp, 12, 9);
-        kp[16..25].copy_from_slice(b"Kepler-1");
+        kp[16..25].copy_from_slice(b"Kepler-1\0");
         set_i32(&mut kp, 0x19, 3);
         set_i32(&mut kp, 0x1d, 36);
         assert_eq!(param_offset(InstrumentKind::Kepler, &kp, 33), Some(0x21 + 4 * 33));
@@ -1172,7 +1196,7 @@ mod tests {
         let mut dx = vec![0u8; 8 + 0x200];
         dx[..4].copy_from_slice(b"SSLF");
         set_i32(&mut dx, 4, 0x200);
-        dx[8..12].copy_from_slice(b"DMS3");
+        dx[8..12].copy_from_slice(b"3SMD"); // "DMS3" as the engine stores it (little-endian)
         assert_eq!(param_offset(InstrumentKind::Drumaxx, &dx, 0x2c1), Some(0x10C + 4 * 0x2c1));
         assert_eq!(param_offset(InstrumentKind::Drumaxx, &dx, 720), None);
         dx[8] = b'X';

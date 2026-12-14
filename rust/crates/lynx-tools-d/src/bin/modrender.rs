@@ -8,6 +8,8 @@
 use lynx_xmp::{Context, XMP_INTERP_LINEAR, XMP_INTERP_NEAREST, XMP_INTERP_SPLINE, XMP_PLAYER_INTERP, XMP_PLAYER_MIX};
 
 /// C `atoi`: leading whitespace/sign/digits prefix, 0 when there is none.
+/// Saturates at the i32 bounds instead of overflowing (the C++ result there
+/// is the implementation's `strtol` clamp feeding an `int`).
 fn atoi(s: &str) -> i32 {
     let b = s.trim_start().as_bytes();
     let (sign, rest) = match b.first() {
@@ -19,17 +21,17 @@ fn atoi(s: &str) -> i32 {
     let mut any = false;
     for &c in rest {
         if c.is_ascii_digit() {
-            v = v * 10 + (c - b'0') as i64;
+            v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
             any = true;
         } else {
             break;
         }
     }
-    if any { (sign * v) as i32 } else { 0 }
+    if any { (sign * v).clamp(i32::MIN as i64, i32::MAX as i64) as i32 } else { 0 }
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
     if a.len() < 2 {
         eprintln!("usage: modrender <module> <out.wav> [--rate N] [--mix 0..100] [--interp nearest|linear|spline]");
         std::process::exit(2);

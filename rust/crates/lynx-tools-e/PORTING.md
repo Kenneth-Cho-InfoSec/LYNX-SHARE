@@ -11,18 +11,21 @@ Developer and benchmark tools from `tools/`. The crate starts from `lynx-formats
 | `morphinerender` | `tools/morphinerender.cpp` | `lynx-dsp-b` (`morphine`) | Same CLI, output and exit codes. Parity test runs against `build-cpp/morphinerender` (made by `scripts/build-oracles.sh`; the tool has no CMake target). |
 | `bassdrumrender` | `tools/bassdrumrender.cpp` | `lynx-dsp-f` (`bass_drum`) | Same CLI, output and exit codes. Reads `sounddata` and `Noise Samples/` from the BassDrum folder as the C++ engine does. Parity test runs against `build-cpp/bassdrumrender` (made by `scripts/build-oracles.sh`). |
 | `physmodrender` | `tools/physmodrender.cpp` | `lynx-physmod` (`lynx_model`) | `note`, `notes`, `bench`, `info`. Same CLI, output and exit codes. The port has no runtime CPU dispatch, so `--cpu` is accepted and ignored and the bench reports the `SSE` path; the engine's memory footprint differs with the Rust struct layout. |
-| `fxfuzz` | `tools/fxfuzz.cpp` | `effect_registry` (ported effect engines) | Same CLI shape and exit codes. Fuzzes every kind the registry can build (default slot), with the editor read-outs and the same per-param/random sweeps. `.fst`/`.flp` directory sources are read when present; effect kinds without an engine are reported as unavailable. The parametric-EQ response graph and the state-table writer are not ported (no editor helpers). |
-| `fxrender` | `tools/fxrender.cpp` | `effect_registry` + `lynx-effect-registry` | Same CLI, WAV I/O (16/24/32-bit PCM, 32-bit float, mono/stereo), `--set`, `--text`, `--list`, `--dump`, `--rate`, `--block`, `--settle`, `--settlesong`, `--songpos`, `--ticks`, `--slotmix`, and exit codes. `--ff` (`FabFilterStates`) and `--sub` (`PluginSubstitutes`) report unavailable because those modules are not in this crate's dependency set. |
+| `fxfuzz` | `tools/fxfuzz.cpp` | `effect_registry` (ported effect engines) | Same CLI shape and exit codes. Fuzzes every kind the registry can build (default slot), with the editor read-outs, the parametric-EQ order/width/response graph and the same per-param/random sweeps. `.fst`/`.flp` directory sources are read when present; effect kinds without an engine are reported as unavailable. The state-table writer is not ported (no `stateparams` table in this crate's dependency set). |
+| `fxrender` | `tools/fxrender.cpp` | `effect_registry` + `lynx-effect-registry` + `lynx-core-e` (`plugin_substitutes`) | Same CLI, WAV I/O (16/24/32-bit PCM, 32-bit float, mono/stereo), `--set`, `--text`, `--list`, `--dump`, `--rate`, `--block`, `--settle`, `--settlesong`, `--songpos`, `--ticks`, `--slotmix`, `--sub`, and exit codes. `--ff` (`FabFilterStates`) reports unavailable because that module is not ported in this crate's dependency set. |
+| `wavetravellerrender` | `tools/wavetravellerrender.cpp` | `lynx-ui-k` (`wave_traveller`) | Same CLI, planar float sample input, `WT_DUMP`, event parsing and interleaved stereo float output. Parity test runs against `build-cpp/wavetravellerrender` (made by `scripts/build-oracles.sh`). |
+| `bankaudit` | `tools/bankaudit.cpp` | `lynx-pluginmodel` (`bankstates::channel_for`) + `lynx-dsp-f` (`fruit_kick`, `drumaxx`, `drum_synth_live` instruments) | Same CLI, exit codes, report lines and WAV dump. The pure logic (`src/bankaudit.rs`: presets parsing, note scheduling, figures, WAV bytes) keeps the C++ operation order; the binary renders fruitkick, drumaxx and drumsynth through their ported `Instrument`s. Plucked, drumpad and sakura have no `Instrument` port yet and are reported unavailable on stderr (counted bad), like `fxrender --ff`. Fruitkick, drumaxx and drumsynth lines are pinned to the C++ oracle's output on the same presets in `tests/bankaudit.rs`. |
 
 Timing, instruction counts, CPU path and memory footprint are measurements, so the parity tests compare the
 deterministic fields (and the rendered WAV / float output byte for byte), not the timings.
 
 Tests: `tests/recbench.rs`, `tests/recbench_parity.rs`, `tests/morphinerender.rs`, `tests/bassdrumrender.rs`,
-`tests/physmodrender.rs`, `tests/physmodrender_parity.rs`, `tests/fxfuzz.rs`, `tests/fxrender.rs`.
+`tests/physmodrender.rs`, `tests/physmodrender_parity.rs`, `tests/fxfuzz.rs`, `tests/fxrender.rs`,
+`tests/wavetravellerrender.rs`, `tests/bankaudit.rs` (plus the module tests in `src/bankaudit.rs`).
 
 `scripts/build-oracles.sh` builds the C++ oracle binaries of the tools without a CMake target
-(`morphinerender`, `bassdrumrender`) against `build-cpp/liblynx_core.a`, so their parity tests run instead of
-being skipped. `blocked.md` groups the remaining tools by missing module and owning crate.
+(`morphinerender`, `bassdrumrender`, `wavetravellerrender`) against `build-cpp/liblynx_core.a`, so their parity
+tests run instead of being skipped. `blocked.md` groups the remaining tools by missing module and owning crate.
 
 ## Already ported elsewhere
 
@@ -30,6 +33,11 @@ being skipped. `blocked.md` groups the remaining tools by missing module and own
 |------|-------|
 | `flpdump` | `lynx-tools` (with a C++ parity test) |
 | `comparewav` | `lynx-tools` |
+| `drumaxxrender` | `lynx-tools` |
+| `fruitkickrender` | `lynx-tools` |
+| `gmsrender` | `lynx-tools` |
+| `modrender` | `lynx-tools` |
+| `toxicrender` | `lynx-tools` |
 | `oggdecode` | `lynx-tools-d` |
 | `poizonerender` | `lynx-tools-d` |
 

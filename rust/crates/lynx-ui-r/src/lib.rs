@@ -1,9 +1,17 @@
 //! Port of the corresponding LYNX SHARE C++ sources. See ../PORTING.md.
 
-pub mod drum_state;
+pub mod activity_light;
 pub mod drum_banks;
 pub mod drum_controls;
 pub mod drum_param_ranges;
 pub mod drum_rack;
 pub mod drum_rack_shot;
+pub mod drum_state;
+pub mod editor_tools;
+pub mod hardware_output;
 pub mod key_text;
+pub mod record_loop;
+pub mod resize_storm;
+pub mod rolling_audio_log;
+pub mod routing_cables;
+pub mod routing_cables_view;

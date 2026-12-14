@@ -168,7 +168,7 @@ pub fn personality_defaults(personality: i32, keep: &Settings) -> Settings {
     let mut s = keep.clone();
     s.personality = personality.clamp(0, PERSONALITY_COUNT - 1);
     let d = &DEFAULTS[s.personality as usize];
-    s.pitch = key_to_stored_pitch(hz_to_key(d.pitch).clamp(MIN_KEY, MAX_KEY));
+    s.pitch = key_to_stored_pitch(hz_to_key(d.pitch as f64).clamp(MIN_KEY, MAX_KEY));
     s.rate = d.rate;
     s.style = d.style;
     s.voicing = Voicing::Normal;
@@ -403,7 +403,7 @@ impl Panel {
     }
     /// The settings the panel shows for `settings` (the rate clamped into the wheel's range, the pitch key clamped).
     pub fn shown_key(&self, settings: &Settings) -> i32 {
-        hz_to_key(settings.pitch).clamp(MIN_KEY, MAX_KEY)
+        hz_to_key(settings.pitch as f64).clamp(MIN_KEY, MAX_KEY)
     }
     pub fn shown_rate(&self, settings: &Settings) -> i32 {
         settings.rate.clamp(MIN_RATE, MAX_RATE)
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(key_name(57), "A4");
         assert_eq!(key_name(60), "C5");
         for k in MIN_KEY..=MAX_KEY {
-            assert_eq!(hz_to_key(key_to_stored_pitch(k)), k);
+            assert_eq!(hz_to_key(key_to_stored_pitch(k) as f64), k);
         }
     }
 
@@ -504,6 +504,46 @@ mod tests {
     }
 
     #[test]
+    fn fl_factory_file_and_junk_values() {
+        // tests/Speech168bTests.inc (speech168b_file_defaults_and_roundtrip)
+        let s = parse("[Speaker Settings]\r\nStyle=2\r\nPersonality=9\r\nPitch=92\r\nRate=150\r\nVoicingMode=0\r\nText=hello world\r\n")
+            .expect("FL's factory file");
+        assert_eq!((s.style, s.personality, s.pitch, s.rate, s.voicing), (Style::Monotone, 9, 92, 150, Voicing::Normal));
+        assert_eq!(s.text, "hello world");
+        // the section name's case does not matter; a bad integer keeps the default
+        let j = parse("; comment\n[Other]\nText=no\n[speaker settings]\nPitch=abc\nText=yes\n").expect("lower-case section");
+        assert_eq!((j.text.as_str(), j.pitch), ("yes", 65));
+        // write() gives FL's key order and CRLF, and parse() reads it back
+        let w = Settings {
+            personality: 3,
+            pitch: 220,
+            rate: 300,
+            voicing: Voicing::Whispered,
+            style: Style::Sing,
+            text: "one_two three(5)".to_string(),
+        };
+        assert_eq!(write(&w), "[Speaker Settings]\r\nStyle=3\r\nPersonality=3\r\nPitch=220\r\nRate=300\r\nVoicingMode=2\r\nText=one_two three(5)\r\n");
+        assert_eq!(parse(&write(&w)), Some(w));
+    }
+
+    #[test]
+    fn style_and_personality_names() {
+        // tests/Speech168bTests.inc (speech168b_style_codes_and_names)
+        assert_eq!((style_to_code(Style::Natural), style_to_code(Style::Monotone), style_to_code(Style::Sing), style_to_code(Style::Random)), (0, 2, 3, 4));
+        for style in [Style::Natural, Style::Monotone, Style::Sing, Style::Random] {
+            assert_eq!(style_from_code(style_to_code(style)), style);
+        }
+        assert_eq!(style_from_code(1), Style::Natural); // the form: index = code - (code != 0)
+        assert_eq!(style_from_code(99), Style::Random);
+        assert_eq!((personality_name(0), personality_name(11), personality_name(19)), ("Male", "Colossus", "Choirboy"));
+        assert_eq!((personality_name(20), personality_name(-1)), ("", ""));
+        for p in 0..PERSONALITY_COUNT {
+            assert!(personality_hint(p).len() > 2);
+        }
+        assert_eq!(voicing_name(Voicing::Whispered), "Whispered");
+    }
+
+    #[test]
     fn personality_defaults_keep_the_text() {
         let s = Settings { text: "keep me".to_string(), ..Settings::default() };
         for p in 0..PERSONALITY_COUNT {
@@ -522,14 +562,14 @@ mod tests {
 
     #[test]
     fn pitch_keyboard_hit_testing() {
-        // 60 keys 12..71: 35 white keys; middle C (60) is white index 20
+        // 60 keys 12..71: 35 white keys, so white index 20 is B3 (47), not middle C
         assert_eq!(white_count(), 35);
         let (w, h) = (350.0f32, 100.0f32);
         assert_eq!(key_at(5.0, 90.0, w, h), 12);
-        assert_eq!(key_at(205.0, 90.0, w, h), 60);
-        assert_eq!(key_at(205.0, 10.0, w, h), 60); // upper half, no black key boundary there
-        // C# (61) sits over the boundary after white 20 (x = 210), centred at 210 - 3 = 207..213 wide 6
-        assert_eq!(key_at(208.0, 10.0, w, h), 61);
+        assert_eq!(key_at(205.0, 90.0, w, h), 47);
+        assert_eq!(key_at(205.0, 10.0, w, h), 47); // upper half, no black key there
+        // C#4 (49) sits over the boundary after 22 white keys (x = 220), from 217 to 223
+        assert_eq!(key_at(218.0, 10.0, w, h), 49);
         assert_eq!(key_at(-4.0, 90.0, w, h), -1);
         assert_eq!(key_at(400.0, 90.0, w, h), -1);
     }

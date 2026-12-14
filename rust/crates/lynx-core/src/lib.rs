@@ -9,6 +9,7 @@ pub mod flcurve;
 pub mod follow_pause;
 pub mod layoutstyle;
 pub mod lazyfloats;
+pub mod linkformula;
 pub mod midicontrols;
 pub mod midigen;
 pub mod midiout;

@@ -7,4 +7,4 @@ pub mod pluginlayout;
 pub mod remotemap;
 
 pub use effectschema::{EffectParam, EffectSchema, effect_schema, parameter_by_name};
-pub use effectstate::{state_default, state_params, state_value01};
+pub use effectstate::{state_default, state_params, state_read, state_text, state_value01, state_with};

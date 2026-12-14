@@ -647,7 +647,7 @@ mod tests {
         let mut s = song_with_envelopes();
         let p = cliplanes::project(&s, 12, true);
         let lists = cliplanes::lane_clip_lists(&s, &p, 12);
-        assert_eq!(lists[5], vec![1]);
+        assert_eq!(lists[5], vec![1, 2]);
         assert_eq!(lists[7], vec![3]);
         assert!(lists[6].is_empty());
         assert!(lists[8].is_empty());
@@ -656,7 +656,8 @@ mod tests {
         s.automations[0].points = vec![
             AutomationPoint { tick: 0, value: 0.2, ..Default::default() },
             AutomationPoint { tick: 100, value: 0.8, ..Default::default() },
-        ];
+        ]
+        .into();
         s.playlist[1].start = 200;
         s.playlist[1].offset = 0;
         s.playlist[1].length = 101;

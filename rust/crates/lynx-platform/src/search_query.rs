@@ -163,30 +163,46 @@ pub fn matches(query: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
+    // tests/WorkflowP2Tests.inc: p2_browser_search
     #[test]
     fn wildcards() {
         assert!(wildcard_match("kick*.wav", "Kick 01.WAV"));
         assert!(wildcard_match("h?t", "hat"));
         assert!(!wildcard_match("h?t", "heat"));
         assert!(wildcard_match("*", "anything"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("?", ""));
         assert!(wildcard_match("a*b*c", "axxbxc"));
         assert!(!wildcard_match("a*b*c", "axxbx"));
     }
 
     #[test]
     fn query_language() {
-        assert!(matches("", "anything"));
+        assert!(matches("", "anything.wav"));
+        assert!(matches("kick", "Big KICK 01.wav"));
+        assert!(!matches("kick", "snare.wav"));
+        assert!(matches("kick 808", "808 Kick.wav"));
+        assert!(!matches("kick 808", "909 Kick.wav"));
         assert!(matches("kick snare", "kick and snare"));
         assert!(!matches("kick snare", "kick"));
         assert!(matches("kick AND snare", "kick and snare"));
+        assert!(matches("kick AND 808", "kick_808.wav"));
         assert!(matches("kick OR snare", "snare only"));
+        assert!(matches("kick OR snare", "kick.wav"));
         assert!(!matches("kick OR snare", "hat"));
+        assert!(!matches("kick -loop", "kick loop.wav"));
+        assert!(matches("kick -loop", "kick one.wav"));
+        assert!(!matches("kick NOT loop", "kick loop.wav"));
         assert!(matches("NOT loop", "kick"));
         assert!(!matches("NOT loop", "loop kick"));
         assert!(matches("-loop", "kick"));
         assert!(!matches("-loop", "loop"));
-        assert!(matches("\"808 kick\"", "my 808 kick"));
+        assert!(matches("\"808 kick\"", "my 808 kick.wav"));
+        assert!(!matches("\"808 kick\"", "kick 808.wav"));
         assert!(!matches("\"808 kick\"", "808 snare kick"));
+        assert!(matches("k*k.wav", "kick.wav"));
+        assert!(!matches("k*k.wav", "kick.flac"));
+        assert!(matches("h?t*", "hat 01.wav"));
         assert!(matches("kick*.wav", "kick 01.wav"));
         assert!(matches("kick*", "kick drum"));
         // OR binds looser than AND

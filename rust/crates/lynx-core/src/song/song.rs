@@ -2250,6 +2250,20 @@ mod tests {
     }
 
     #[test]
+    fn song_length_follows_video_clips() {
+        let mut s = Song::default();
+        let bar = s.bar_ticks();
+        s.video_tracks.push(VideoTrack {
+            clips: vec![crate::song::video::VideoClip { start: 0.0, length: 4.0, ..Default::default() }],
+            ..Default::default()
+        });
+        // 4 s at the default tempo, past the first bar
+        let ticks = (videotrack::ticks_for_seconds(&s, 4.0) - 1e-6).ceil() as i64;
+        assert!(ticks > bar);
+        assert_eq!(s.song_length(), ticks);
+    }
+
+    #[test]
     fn removing_a_pattern_moves_everything_after_it() {
         let mut s = Song::default();
         s.patterns.push(Pattern::default());

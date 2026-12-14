@@ -458,7 +458,8 @@ fn extreme_control_ranges_do_not_overflow() {
     assert_eq!(drain_msgs(&mut inst, 64), vec![pack(0xB0, 74, 127), pack(0xB0, 74 + 32, 127)]);
     approx(inst.parameter_value(1), 1.0);
     inst.set_parameter(1, 0.0);
-    assert_eq!(drain_msgs(&mut inst, 64), vec![pack(0xB0, 74, 0)]);
+    // (MidiOut.cpp controlMessages 428-434: a wide CC (max >= 128) sends its MSB and its LSB on number + 32)
+    assert_eq!(drain_msgs(&mut inst, 64), vec![pack(0xB0, 74, 0), pack(0xB0, 74 + 32, 0)]);
     approx(inst.parameter_value(1), 0.0);
     inst.set_parameter(2, 0.7); // min == max: the value is stuck, readback is 0
     let _ = drain_msgs(&mut inst, 64);
@@ -556,7 +557,9 @@ fn hardware_colour_routing_retrigger_and_disable() {
     inst.set_hardware_midi(false);
     assert_eq!(
         statuses(&drain_hw(&mut inst, 16)),
-        vec![[0x82, 60, 0], [0x82, 61, 0], [0x82, 62, 0], [0x82, 63, 0], [0x82, 64, 0], [0x82, 65, 0]]
+        // (MidiOut.cpp releaseKey 872-878: every held channel bit of the key gets its note-off; key 62 was
+        // played on colour 4 above, so its note-off is on channel 4)
+        vec![[0x82, 60, 0], [0x82, 61, 0], [0x84, 62, 0], [0x82, 63, 0], [0x82, 64, 0], [0x82, 65, 0]]
     );
     inst.note_on(62, 1.0);
     inst.midi_message(&[0xB2, 74, 10]);
@@ -1012,4 +1015,290 @@ fn editor_deactivation_clears_forced_control() {
     s.values[0] = 90;
     inst.configure(&channel_with(&s, 0.0, 0.78), 48000.0);
     assert!(drain_msgs(&mut inst, 64).is_empty());
+}
+
+// ---------------------------------------------------------------- properties
+
+// valueFromNormal's law (MidiOut.cpp) in i64, then clampValue's (raise to min, then lower to max)
+fn expected_value(min: i32, max: i32, normal: f32) -> i32 {
+    let span = max as i64 - min as i64;
+    (min as i64 + (normal.clamp(0.0, 1.0) as f64 * span as f64).round() as i64)
+        .clamp(min.min(max) as i64, min.max(max) as i64) as i32
+}
+
+fn expected_cc_msgs(min: i32, max: i32, number: i32, channel: i32, value: i32) -> Vec<Message> {
+    let v = value.max(min).min(max); // clampValue
+    if max >= 128 {
+        vec![pack(0xB0 | channel, number, v >> 7), pack(0xB0 | channel, number + 32, v & 127)]
+    } else {
+        vec![pack(0xB0 | channel, number, v)]
+    }
+}
+
+#[test]
+fn property_wide_cc_sweep_matches_value_law() {
+    let ranges = [(0, 127), (0, 128), (0, 255), (0, 16383), (0, 20000), (-100, 200), (-1000, -129), (1000, 2000), (7, 7)];
+    for (min, max) in ranges {
+        for number in [74, 7] {
+            let mut s = State::new();
+            s.channel = 2;
+            s.reset_flags = 0;
+            let mut c = ctrl(number, Type::Cc, min, max);
+            c.channel = -1;
+            s.controls[0] = c;
+            let mut inst = configured(&s);
+            let _ = drain_msgs(&mut inst, 64);
+            let mut prev: Option<i32> = None;
+            let mut prev_recon: Option<i64> = None;
+            for i in 0..=20i32 {
+                let normal = i as f32 / 20.0;
+                let value = expected_value(min, max, normal);
+                inst.set_parameter(1, normal);
+                let msgs = drain_msgs(&mut inst, 64);
+                let expected = if prev == Some(value) { Vec::new() } else { expected_cc_msgs(min, max, number, 2, value) };
+                assert_eq!(msgs, expected, "range {min}..{max} cc {number} at {normal}");
+                prev = Some(value);
+                // readback tracks the knob (within one step of the range)
+                let pv = inst.parameter_value(1);
+                assert!(pv.is_finite() && (0.0..=1.0).contains(&pv), "range {min}..{max}: pv {pv}");
+                if min != max {
+                    let tol = 1.0 / (max - min).unsigned_abs() as f32 + 1e-6;
+                    assert!((pv - normal).abs() <= tol.max(2e-6), "range {min}..{max} at {normal}: pv {pv}");
+                } else {
+                    approx(pv, 0.0);
+                }
+                // a wide CC's MSB/LSB reconstructs the clamped value (while it fits 14 bits), monotonically
+                if max >= 128 && min >= 0 && max <= 16383 {
+                    assert_eq!(msgs.len(), 2);
+                    let recon = (((msgs[0] >> 16) & 127) as i64) << 7 | ((msgs[1] >> 16) & 127) as i64;
+                    let clamped = value.max(min).min(max) as i64;
+                    if expected.is_empty() {
+                        assert_eq!(recon, 0); // (no messages: nothing drained to reconstruct from)
+                    } else {
+                        assert_eq!(recon, clamped, "range {min}..{max} at {normal}");
+                        if let Some(p) = prev_recon {
+                            assert!(recon >= p, "range {min}..{max} not monotonic");
+                        }
+                        prev_recon = Some(recon);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn property_sentinel_extremes_and_inverted_ranges() {
+    // i32::MIN as a real control value: the wanted/sent sentinel is i64::MIN, so it sends (and resends nothing)
+    for (min, max, at_zero, at_one) in [
+        (i32::MIN, i32::MAX, vec![pack(0xB0, 74, 0), pack(0xB0, 106, 0)], vec![pack(0xB0, 74, 127), pack(0xB0, 106, 127)]),
+        (i32::MIN, i32::MIN, vec![pack(0xB0, 74, 0)], vec![pack(0xB0, 74, 0)]),
+        (i32::MAX, i32::MAX, vec![pack(0xB0, 74, 127), pack(0xB0, 106, 127)], vec![pack(0xB0, 74, 127), pack(0xB0, 106, 127)]),
+    ] {
+        let mut s = State::new();
+        s.channel = 0;
+        s.reset_flags = 0;
+        s.controls[0] = ctrl(74, Type::Cc, min, max);
+        let mut inst = configured(&s);
+        let _ = drain_msgs(&mut inst, 64);
+        inst.set_parameter(1, 0.0);
+        assert_eq!(drain_msgs(&mut inst, 64), at_zero, "range {min}..{max} at 0");
+        inst.set_parameter(1, 0.0);
+        assert!(drain_msgs(&mut inst, 64).is_empty(), "range {min}..{max}: same value must not resend");
+        inst.set_parameter(1, 1.0);
+        let one = drain_msgs(&mut inst, 64);
+        if min == max {
+            assert!(one.is_empty(), "range {min}..{max}: stuck value must not resend");
+        } else {
+            assert_eq!(one, at_one, "range {min}..{max} at 1");
+        }
+        let pv = inst.parameter_value(1);
+        assert!(pv.is_finite() && (0.0..=1.0).contains(&pv), "range {min}..{max}: pv {pv}");
+        // a reset carries the wanted value again (never swallowed as "unset")
+        inst.request_reset(false);
+        let reset = drain_msgs(&mut inst, 64);
+        let want = if min == max { &at_zero } else { &at_one };
+        assert_eq!(&reset[reset.len() - want.len()..], want.as_slice(), "range {min}..{max} reset tail");
+    }
+
+    // inverted ranges (min > max, as a preset can carry): valueFromNormal interpolates downwards,
+    // clampValue then always lands on max (FL's raise-to-min, lower-to-max)
+    for (min, max) in [(5, -5), (i32::MAX, i32::MIN)] {
+        let mut s = State::new();
+        s.channel = 0;
+        s.reset_flags = 0;
+        s.controls[0] = ctrl(74, Type::Cc, min, max);
+        let mut inst = configured(&s);
+        let _ = drain_msgs(&mut inst, 64);
+        let mut prev: Option<i32> = None;
+        for i in 0..=4i32 {
+            let normal = i as f32 / 4.0;
+            let value = expected_value(min, max, normal);
+            inst.set_parameter(1, normal);
+            let msgs = drain_msgs(&mut inst, 64);
+            let expected = if prev == Some(value) { Vec::new() } else { expected_cc_msgs(min, max, 74, 0, value) };
+            assert_eq!(msgs, expected, "inverted {min}..{max} at {normal}");
+            prev = Some(value);
+            let pv = inst.parameter_value(1);
+            let tol = 1.0 / (max as i64 - min as i64).unsigned_abs() as f32 + 1e-6;
+            assert!((pv - normal).abs() <= tol.max(2e-6), "inverted {min}..{max} at {normal}: pv {pv}");
+        }
+    }
+}
+
+fn expected_bend(cents: f32) -> i32 {
+    // setLivePitch's guard (midi_out.rs): a scaled bend that does not fit an int falls back to centre
+    let offset = cents as f64 * 8192.0 / 1200.0;
+    if cents.is_finite() && offset >= i32::MIN as f64 && offset <= i32::MAX as f64 {
+        midiout::bend_value(cents.clamp(-2400.0, 2400.0))
+    } else {
+        8192
+    }
+}
+
+fn primed_bend_device() -> (MidiOutInstrument, i32) {
+    let mut s = State::new();
+    s.channel = 1;
+    s.reset_flags = RESET_ALL;
+    let prime = midiout::bend_value(200.0);
+    let mut inst = make_instrument();
+    inst.configure(&channel_with(&s, 0.0, 0.78), 48000.0);
+    inst.set_live_pitch(200.0); // the first bend rides the setup reset only
+    let _ = drain_msgs(&mut inst, 64);
+    (inst, prime)
+}
+
+#[test]
+fn property_pitch_fallback_and_saturation() {
+    let (mut inst, mut prev) = primed_bend_device();
+    let curated = [
+        f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1e30, -1e30, 4e8, -4e8,
+        314_000_000.0, 315_000_000.0, -315_000_000.0, 2400.0, 2401.0, -2400.0, -2401.0, 1200.0, -1200.0, 0.0, -0.0,
+    ];
+    for cents in curated {
+        let bend = expected_bend(cents);
+        inst.set_live_pitch(cents);
+        let msgs = drain_msgs(&mut inst, 64);
+        let expected = if bend == prev { Vec::new() } else { vec![pack(0xE1, bend & 127, (bend >> 7) & 127)] };
+        assert_eq!(msgs, expected, "cents {cents}");
+        prev = bend;
+    }
+
+    // random bit patterns: never overflows, always the guarded bend
+    let (mut inst, mut prev) = primed_bend_device();
+    let mut rng = Rng(0x5eed_1234_abcd_9876);
+    for _ in 0..300 {
+        let cents = f32::from_bits(rng.next() as u32);
+        let bend = expected_bend(cents);
+        inst.set_live_pitch(cents);
+        let msgs = drain_msgs(&mut inst, 64);
+        let expected = if bend == prev { Vec::new() } else { vec![pack(0xE1, bend & 127, (bend >> 7) & 127)] };
+        assert_eq!(msgs, expected, "cents bits {:#x} ({cents})", cents.to_bits());
+        prev = bend;
+    }
+}
+
+fn reset_expected(s: &State, pan: f32, volume: f32, prime_bend: i32, all_first: bool) -> Vec<Message> {
+    let ch = s.channel & 15;
+    let mut exp = Vec::new();
+    if all_first {
+        exp.push(pack(0xB0 | ch, 121, 0));
+    }
+    if s.reset_flags & midiout::RESET_BEND_RANGE != 0 && s.send_pan_vol_pitch {
+        exp.extend([pack(0xB0 | ch, 101, 0), pack(0xB0 | ch, 100, 0), pack(0xB0 | ch, 6, 12)]);
+    }
+    if s.bank_msb >= 0 {
+        exp.push(pack(0xB0 | ch, 0, s.bank_msb));
+    }
+    if s.bank_lsb >= 0 {
+        exp.push(pack(0xB0 | ch, 32, s.bank_lsb));
+    }
+    let pan_v = midiout::pan_value(pan);
+    if pan_v > 0 && s.reset_flags & midiout::RESET_PAN != 0 {
+        exp.push(pack(0xB0 | ch, 10, pan_v));
+    }
+    let vol_v = midiout::volume_value(volume);
+    if vol_v > 0 && s.reset_flags & midiout::RESET_VOLUME != 0 {
+        exp.push(pack(0xB0 | ch, 7, vol_v));
+    }
+    if prime_bend > 0 && s.reset_flags & midiout::RESET_PITCH != 0 {
+        exp.push(pack(0xE0 | ch, prime_bend & 127, (prime_bend >> 7) & 127));
+    }
+    if s.reset_flags & RESET_PROGRAM != 0 && s.program > 0 {
+        exp.push(pack(0xC0 | ch, s.program - 1, 0));
+    }
+    for i in 0..CONTROL_COUNT {
+        let c = &s.controls[i];
+        if !c.sends() || c.r#type == Type::Note {
+            continue; // (the random Note controls sit at their note-off value: silent)
+        }
+        let cch = if c.channel >= 0 { c.channel } else { s.channel } & 15;
+        let v = s.values[i].max(c.min).min(c.max);
+        match c.r#type {
+            Type::Cc => {
+                if c.max >= 128 {
+                    exp.push(pack(0xB0 | cch, c.number, v >> 7));
+                    exp.push(pack(0xB0 | cch, c.number + 32, v & 127));
+                } else {
+                    exp.push(pack(0xB0 | cch, c.number, v));
+                }
+            }
+            Type::Aftertouch => exp.push(pack(0xD0 | cch, v, 0)),
+            _ => unreachable!("reset_expected covers CC/aftertouch/note only"),
+        }
+    }
+    exp
+}
+
+#[test]
+fn property_reset_message_sets_random_states() {
+    let mut rng = Rng(0x9e37_79b9_1234_5678);
+    for seed in 0..200u32 {
+        let mut s = State::new();
+        s.channel = rng.range(0, 16) as i32;
+        s.reset_flags = rng.range(0, 64) as i32;
+        s.send_pan_vol_pitch = rng.range(0, 2) == 0;
+        s.bank_msb = if rng.range(0, 3) == 0 { -1 } else { rng.range(0, 201) as i32 };
+        s.bank_lsb = if rng.range(0, 3) == 0 { -1 } else { rng.range(0, 201) as i32 };
+        s.program = rng.range(0, 129) as i32;
+        for i in 0..6 {
+            let (min, max) = *rng.pick(&[(0, 127), (0, 16383), (-50, 50), (10, 20)]);
+            let ty = *rng.pick(&[Type::Cc, Type::Cc, Type::Aftertouch, Type::Note]);
+            let mut c = ctrl(rng.range(0, 120) as i32, ty, min, max);
+            c.active = rng.range(0, 3) != 0;
+            c.channel = if rng.range(0, 3) == 0 { rng.range(0, 17) as i32 } else { -1 };
+            if ty == Type::Note {
+                c.min = 0;
+                c.max = 127;
+                c.note_off = 0;
+                s.values[i] = 0; // at the note-off value: never sounds in a reset
+            } else {
+                s.values[i] = rng.range(min as i64, max as i64 + 1) as i32;
+            }
+            s.controls[i] = c;
+        }
+        let pan = rng.range(-100, 101) as f32 / 100.0;
+        let volume = rng.range(0, 101) as f32 / 100.0;
+        let prime_cents = rng.range(-2400, 2401) as f32;
+        let prime_bend = midiout::bend_value(prime_cents);
+        let all_first = rng.range(0, 2) == 0;
+        let expected = reset_expected(&s, pan, volume, prime_bend, all_first);
+
+        let build = |chunk: usize, zero_first: bool| {
+            let mut inst = make_instrument();
+            inst.configure(&channel_with(&s, pan, volume), 48000.0);
+            inst.set_live_pitch(prime_cents);
+            let _ = drain_msgs(&mut inst, 64);
+            inst.request_reset(all_first);
+            if zero_first {
+                assert_eq!(inst.take_midi_messages(&mut [], 0), 0);
+                assert_eq!(inst.take_midi_messages(&mut [], 0), 0);
+            }
+            drain_msgs(&mut inst, chunk)
+        };
+        assert_eq!(build(4096, false), expected, "seed {seed} whole");
+        assert_eq!(build(1, false), expected, "seed {seed} chunk 1");
+        assert_eq!(build(3, false), expected, "seed {seed} chunk 3");
+        assert_eq!(build(4096, true), expected, "seed {seed} zero-length takes first");
+    }
 }

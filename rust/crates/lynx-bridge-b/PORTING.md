@@ -50,8 +50,19 @@ channel, process supervision and the worker lifecycle. Sources: `src/engine/Sand
     and waiting briefly at exit (`retireSession`, `finishSandboxTeardowns`, issue #159).
 - `lifecycle.rs` - `SandboxMode` and `sandbox.txt` text, `sandboxGroupFor` (vendor / folder / plugin
   type / all keys), the `"32|"` bridge key, `separate-process.txt` parsing and toggling,
-  `bridge32Supported`, and `GroupRegistry` (the C++ `groups()` weak map: join a live process, replace a
-  dead one, prune ended ones, count alive).
+  `bridge32Supported`, `bridge32Executable` (`LYNX_BRIDGE32`, else the sibling `LYNX-bridge32.exe`), and
+  `GroupRegistry` (the C++ `groups()` weak map: join a live process, replace a dead one, prune ended
+  ones, count alive).
+- `session.rs` - `PluginSandbox.cpp`'s `SandboxSession` naming and `createSandboxedPlugin`'s decisions:
+  the `"LYNX-sandbox-<pid>-<n>"` base name from the process-wide counter (first name `-1`, never reused;
+  `SessionNameFactory` is the injectable counter, `next_session_name` the process-wide one), the exact
+  failure strings (missing 32-bit bridge, child would not start, shared memory unavailable, no `open`
+  reply, the child's own `error`), `should_watch_child` (`info.isValid() && (fresh || pid == 0)`) and
+  `death_alone` (`sessions.size() == 1` for `SandboxProcess::markDead`). The session/process objects stay
+  in `lynx-bridge::parent`, which takes the name as a parameter.
+- `sandbox_log.rs` - `SandboxShared.h`'s diagnostics: `processTag` (one random tag per process) and
+  `trace` (one line per call in `$LYNX_SANDBOX_LOG.<tag>` with the millisecond counter; off when the
+  variable is unset or empty).
 - `worker.rs` - the worker process lifecycle: `--<id>:<pipe>` parsing, the receive / decode /
   dispatch / send loop over a `WorkerChannel` and `MessageCodec`, and its ends (connection lost,
   `crash`, `quit`). `()` is the codec for `wire::Tree`, so the loop runs on the C++-compatible messages.
@@ -60,7 +71,9 @@ channel, process supervision and the worker lifecycle. Sources: `src/engine/Sand
   (non-blocking, waited on with `poll`) and a named pipe on Windows (`CreateNamedPipeW` / `CreateFileW`,
   `PeekNamedPipe` for readability, documented unsafe). The framing, timeout, partial reads, bad /
   oversized headers and EOF are portable and the same tests run on both; it implements
-  `worker::WorkerChannel`, so `run_worker` runs the child's message loop on it.
+  `worker::WorkerChannel`, so `run_worker` runs the child's message loop on it. Each FIFO end
+  opens in one direction (`O_RDONLY` / `O_WRONLY`; the write end when the child reads), so a peer's
+  close reads as EOF instead of being hidden by an `O_RDWR` end.
 
 ### Second batch
 
@@ -97,9 +110,9 @@ while this crate was written), so they are skipped, not re-ported:
 
 ## Tests
 
-`cargo test -p lynx-bridge-b` -> 46 passing:
+`cargo test -p lynx-bridge-b` -> 79 passing:
 
-- unit tests (38) in `src`:
+- unit tests (62) in `src`:
   - shm: the POSIX layout against the C++ struct (offset 64, 555184 mapped on x86_64 Linux), create /
     drop unlinks, two views share the block and the doorbells, a wait times out, unlink is the parent's
     and happens once, a crashed owner's leftover name is replaced;
@@ -107,15 +120,24 @@ while this crate was written), so they are skipped, not re-ported:
     malformed streams, the depth limit;
   - supervise: a child exit callback, a missing process, stop without a callback, an invalid pid, the
     death ring's last 16 in order and alerts off, a teardown off the calling thread with its wait;
-  - lifecycle: mode text, group keys, bridge group, both path separators, the separate list, the process
-    registry;
+  - lifecycle: mode text, group keys, bridge group, the bridge executable (`LYNX_BRIDGE32` or the
+    sibling), both path separators, the separate list, the process registry;
+  - session: the `LYNX-sandbox-<pid>-<n>` name (counter from 1, unique under concurrency), the
+    `createSandboxedPlugin` error strings, the watch-child truth table, `death_alone`;
   - worker: dispatch and replies until the pipe closes, crash / quit, an undecodable message, a failed
     send, the worker command line;
   - pipe: a message across the pipe, messages framed apart, the JUCE header bytes, a partial message
-    waiting for the rest, a closed peer, a bad header, an oversized length, a send to a closed peer.
+    waiting for the rest, a closed peer, a bad header, an oversized length, a send to a closed peer;
+  - sandbox_log: the process tag is stable and in range, one appended line per message in the tagged
+    file, the millisecond counter does not go back.
 - `tests/message_thread.rs` (4): the worker loop on a real pipe in a thread - replies to C++-framed
   trees, several messages framed apart, the parent closing the pipe (`ConnectionLost`), a `quit`
   (`Shutdown`), a `crash` (`Crash`), and an undecodable message dropped while the loop keeps going.
+- `tests/named_pipe_worker.rs` (2): a whole plugin life over the named FIFOs - open, set / get state,
+  show / hide editor, then the parent's close ending the child; and `crash`.
+- `tests/plugin_host_fakes.rs` (7): the format manager and scan XML, `prepare_plugin`'s
+  stereo-and-no-side-input rules, state capture, the adapter's open / capture / set-state /
+  show / hide editor, a failed open's error, and the editor widget owning or floating its window.
 - `tests/sandbox_roundtrip.rs` (4): the parent proxy and the child audio thread together - a block
   marshalled both ways through `SharedBlock` (audio, MIDI, parameters, timed changes, transport,
   mode / reset, latency, parameter output), a missed block clearing the buffers, the stand-in editor's

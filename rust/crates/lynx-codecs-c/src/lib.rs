@@ -10,9 +10,14 @@ mod floats;
 mod header;
 mod stream;
 mod tables;
+mod tags;
 
 pub use file::WavpackFile;
-pub use stream::{OPEN_2CH_MAX, OPEN_DSD_AS_PCM, OPEN_DSD_NATIVE, OPEN_NORMALIZE, OPEN_STREAMING};
+pub use stream::{
+    OPEN_2CH_MAX, OPEN_DSD_AS_PCM, OPEN_DSD_NATIVE, OPEN_EDIT_TAGS, OPEN_NORMALIZE, OPEN_STREAMING,
+    OPEN_ALT_TYPES, OPEN_TAGS, OPEN_WRAPPER,
+};
+pub use tags::{ApeItem, ApeTagHeader, Id3Tag, LoadedTag, parse_ape_items};
 
 /// Decoded audio, matching the C++ `lynx::DecodedAudio`.
 #[derive(Clone, Debug, Default)]

@@ -58,6 +58,70 @@ params for the target engine. Logic tests cover bank sizes, names, and that pres
   `FakeApp` in tests. `run` is the whole orchestration, and the checks file is written through the host.
 - 11 checks pass in the fake host's run.
 
+### `src/ui/RoutingCablesView.cpp` pure logic -> `routing_cables_view.rs`
+The gutter's layout over a `PlaylistView` host trait: row sockets (visible, non-child rows with an insert, plus the
+selected track), the Master and return rows, cable ends (a row socket, else a numbered tag stacked upwards at the
+foot, a tag reused for a repeated insert), lanes (shorter cables nearer the headers) and each cable's path (lines and
+quadratics). Also `socket_at` / `laid_cable_at` / `insert_at` (the hit tests) and `cable_signature` (the repaint hash).
+Painting, the hint bar's translated text and the mouse actions stay host glue. Tests are derived from the C++
+implementation's cases.
+
+### `src/core/RoutingCables.h` -> `routing_cables.rs`
+The Playlist's routing-cable model (issue #292, round 190sw): `source_of` (a track's linked insert, else
+the inserts its clips play through), `cables_of_insert` / `cables_of` (Master route, sends, level-0
+sidechains, receives, sidechain inputs, "plays"), `track_of_insert`, `lanes` (shortest cable nearest the
+headers) and `signature` (the repaint hash). Tests from `tests/Batch292Tests190sw.inc`.
+
+### `src/core/RecordLoop.h` -> `record_loop.rs`
+`linear` / `notes_linear` (Song-mode takes fold only with Loop record and a loop region, unless punching),
+`punch_ends` (Live's separate Punch-In / Punch-Out), `pattern_linear` and `pattern_origin` (Loop record off
+in Pattern mode). Tests from `tests/Toolbar170eTests.inc` and `tests/Details190lxTests.inc`.
+
+### `src/core/ResizeStorm.h` -> `resize_storm.rs`
+The burst limiter between a resizable plugin editor and its window (round 190rk): `allow` (blocked until the
+editor has been quiet for the window), `is_blocked`, `refused_count`. Tests from
+`tests/Plugsweep190rkTests.inc`.
+
+### `src/core/RollingAudioLog.{h,cpp}` -> `rolling_audio_log.rs`
+The audio logger's rolling ring: `set_enabled` / `set_length_seconds` / `set_sample_rate` /
+`set_position`, `dump` (oldest first, ends trimmed, keeps logging), `push` from the audio thread, and
+the lock-free handshake between them (`writable` / `writing`, `active` / `writing`, spill buffer,
+overrun counted in `lost_frames`). Tests from `tests/Logger181bTests.inc` (the 8 `logger181b_*`
+cases) plus an overrun drop-policy case and a mono case. `unsafe` is limited to the shared buffers;
+the handshake gives each side exclusive access (documented in the module).
+
+### `src/ui/EditorTools.{h,cpp}` pure logic -> `editor_tools.rs`
+The shared editor helpers: `edit_tools` (name, description and single-key shortcut of every tool),
+`edit_tool_id` / `edit_tool_info`, the three tool wells (`tool_group`), the `ToolStrip` order (Playlist
+with Slip, Piano Roll with the drum brush), `set_tool` / `step` / the FL Playlist look swap and the ideal
+width, the Mode column (`tool_mode_items`), the Zoom tool's quick-zoom menu items, the grid option table
+with `grid_main_text` / `grid_resolve` / `grid_describe`, and the shared `GridState` / `EditorGlobals`
+(Backspace toggle between "No snap" and the last grid, default note length). Tests are derived from the
+C++ implementation's cases. JUCE drawing, icons, cursors, hint bar and the note inspector stay host glue.
+
+### `src/core/HardwareOutput.h` -> `hardware_output.rs`
+The mixer inserts' hardware output targets (round 156; issue #289, round 190sw): `output_targets` (stereo
+pairs, then mono sums), `output_channels_of` / `output_available`, `output_target_name` (the Master's
+default pair, "(none)", "(missing)"), `add_to_output` (the mono sum / left / right laws, adding never
+overwriting), `hardware_export_layout` (the hardware-outputs export file's channels and the Master's
+place in it, capped), and the `HardwareOutput` buses (`bus` / `drain_into` / `written` / `clear`, the
+active flag and the cue gain). Tests from `tests/HwOut156Tests.inc` (targets, routing math, bus bounds),
+`tests/HwInsert164Tests.inc` (the drain) and `tests/Batch292Tests190sw.inc` (issue289). The renderer
+feeding the buses and the device callback stay host glue; `exportopts::channelCount` is
+`core/ExportOptions.h`'s, ported elsewhere.
+
+### `src/core/ActivityLight.h` -> `activity_light.rs`
+Channel rack activity light (round 190ih, PLAN R4: DC-8, DE-6): `step` advances one UI frame from the
+engine's per-channel note-strike counter (`strikes`), `sounding`, and the animations `fade` flag;
+`shade` maps a level to the drawn shade. First look only learns the counter (opening the rack lights
+nothing). Tests from `tests/Details190ihTests.inc`
+(`details190ih_rack_activity_light_lights_dims_and_fades`) plus small edge cases.
+
+### Test corrections
+Three stale assertions now follow the C++ source: Drumaxx's control count (`38 + 4 × 16 + 13`, not
+`16 × 42 + 13`), a bank preset writing the sound only (the channel's instrument kind stays as it was), and
+`tagsOf` keeping a repeated extra tag.
+
 ## Remaining
 
 - Only JUCE drawing is host glue: `DrumShotHost`'s `writePng` / `writeMenuPng` (and the `RackView` snapshot) plus

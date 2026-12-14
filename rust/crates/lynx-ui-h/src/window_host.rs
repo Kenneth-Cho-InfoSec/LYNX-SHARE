@@ -377,15 +377,29 @@ mod tests {
 
     #[test]
     fn scale_laws() {
-        assert_eq!(percent_of(0), 125);
+        // U190heTests.inc: FL's PluginScalingMenu, 100 % … 400 %; LYNX opens at FL's size × 1.25
+        assert_eq!(MENU_PERCENTS[0], 100);
+        assert_eq!(*MENU_PERCENTS.last().unwrap(), 400);
+        assert_eq!(percent_of(0), 125); // FL's "Host"
         assert_eq!(percent_of(200), 200);
         assert_eq!(percent_of(10), 40);
+        assert_eq!(percent_of(5), MIN_PERCENT);
         assert_eq!(percent_of(999), 400);
+        assert_eq!(percent_of(9000), MAX_PERCENT);
         assert_eq!(stored_for(125), 125);
         assert_eq!(stored_for(200), 200);
         assert_eq!(stored_for(1), 40);
+        assert_eq!(stored_for(-3), MIN_PERCENT);
+        assert_eq!(stored_for(100), 100);
         assert_eq!(factor_of(0), 1.0);
         assert_eq!(factor_of(250), 2.0);
+        assert!((factor_of(100) - 0.8).abs() < 1e-9);
+        assert_eq!(percent_for_width(800, 800), 125); // unchanged
+        assert_eq!(percent_for_width(640, 800), 100); // FL's own size
+        assert_eq!(percent_for_width(1600, 800), 250);
+        assert_eq!(percent_for_width(10, 800), MIN_PERCENT);
+        assert_eq!(percent_for_width(100000, 800), MAX_PERCENT);
+        assert_eq!(percent_for_width(500, 0), DEFAULT_PERCENT); // no page yet
         assert_eq!(percent_for_width(250, 100), 313);
         assert_eq!(percent_for_width(10, 100), 40);
         assert_eq!(percent_for_width(1, 0), 125);
@@ -419,6 +433,9 @@ mod tests {
         // a move (no edge) only stays on screen
         let out = aspect_bounds(page, Rect::new(-50, 10, 250, 125), (0, 0), limits, Edges::default());
         assert_eq!(out.x, 0);
+        // no edge means no aspect work at all
+        assert!(!Edges::default().any());
+        assert!(Edges { bottom: true, ..Edges::default() }.any());
     }
 
     #[test]

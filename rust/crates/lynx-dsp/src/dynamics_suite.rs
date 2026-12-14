@@ -81,6 +81,9 @@ impl StereoDelay {
             self.reset();
         }
     }
+    pub(crate) fn len(&self) -> i32 {
+        self.len as i32
+    }
     pub(crate) fn reset(&mut self) {
         self.l.fill(0.0);
         self.r.fill(0.0);
@@ -122,6 +125,9 @@ impl Default for MonoDelay {
 impl MonoDelay {
     pub(crate) fn set_length(&mut self, n: i32) {
         self.len = n.clamp(0, DELAY_CAPACITY as i32 - 1) as usize;
+    }
+    pub(crate) fn len(&self) -> i32 {
+        self.len as i32
     }
     pub(crate) fn reset(&mut self) {
         self.d.fill(0.0);
@@ -1191,7 +1197,8 @@ pub fn sentry_info() -> EffectInfo {
     sentry::info()
 }
 
-/// The shared crest ratio law, re-exported for the gate tests (C++ `crest::ratioValue`).
+/// Crest (DynamicsSuite.cpp `crest` namespace): the shared ratio law plus the V2 follower
+/// graph elements and the sliding maximum that Prism's revision-1 detector reuses.
 pub mod crest {
     pub fn oversampling_of(v: f32) -> i32 {
         1 << super::pick(v, 4)
@@ -1204,6 +1211,127 @@ pub mod crest {
             1.0e9
         } else {
             super::ratio_law(v)
+        }
+    }
+
+    pub fn v1_coef(samples: f64) -> f64 {
+        let t = (samples as f32) as f64;
+        if t <= 1.1920928955078125e-07 { 1.0 } else { 1.0 - (-2.302585124969482 / t).exp() }
+    }
+
+    /// A V2 follower's times (round 190kw): attack / release in seconds (sample rate applied
+    /// in `v2_step`), the step blends `p1` (attack) / `p5` (release) and the small-step
+    /// lengthening `p2` / `p6`, and the auto-release constant.
+    #[derive(Clone, Copy, Debug)]
+    pub struct V2Follow {
+        pub att: f64,
+        pub rel: f64,
+        pub p1: f64,
+        pub p2: f64,
+        pub p5: f64,
+        pub p6: f64,
+        pub auto_k: f64,
+        pub auto_rel: bool,
+    }
+    impl Default for V2Follow {
+        fn default() -> Self {
+            Self { att: 0.0, rel: 0.0, p1: 1.0, p2: 0.0, p5: 1.0, p6: 0.0, auto_k: 0.0, auto_rel: false }
+        }
+    }
+
+    /// The last coefficient of each direction, reused while the time does not change.
+    #[derive(Clone, Copy, Debug)]
+    pub struct V2Cache {
+        pub t: [f32; 2],
+        pub c: [f64; 2],
+    }
+    impl Default for V2Cache {
+        fn default() -> Self {
+            Self { t: [-1.0, -1.0], c: [1.0, 1.0] }
+        }
+    }
+
+    pub fn v2_step(y: &mut f64, x: f64, f: &V2Follow, rate: f64, cache: &mut V2Cache) -> f64 {
+        let d = x - *y;
+        let mut t;
+        let k;
+        if d <= -1.1920928955078125e-07 {
+            t = if f.auto_rel {
+                ((f.auto_k / ((y.max(0.0)).sqrt() + 1.0)) as f32) as f64
+            } else {
+                f.rel
+            };
+            if f.p5 != 1.0 {
+                let b = ((t * d * -0.1) as f32) as f64;
+                t = (t - b) * f.p5 + b;
+            }
+            if f.p6 != 0.0 && d > -10.0 {
+                t += (d.max(-25.0)).exp() * f.p6;
+            }
+            k = 1usize;
+        } else {
+            t = f.att;
+            if f.p1 != 1.0 {
+                let b = ((t * d * 0.1) as f32) as f64;
+                t = (t - b) * f.p1 + b;
+            }
+            if f.p2 != 0.0 && d < 10.0 {
+                t += ((-d).max(-25.0)).exp() * f.p2;
+            }
+            k = 0usize;
+        }
+        let samples = (((t as f32) as f64) * rate) as f32;
+        if samples != cache.t[k] {
+            cache.t[k] = samples;
+            cache.c[k] = v1_coef(samples as f64);
+        }
+        *y += d * cache.c[k];
+        *y
+    }
+
+    /// The running maximum of the last n samples (a monotone queue on fixed storage).
+    #[derive(Clone, Debug, Default)]
+    pub struct SlidingMax {
+        v: Vec<f64>,
+        at: Vec<i64>,
+        head: i32,
+        count: i32,
+        now: i64,
+    }
+    impl SlidingMax {
+        pub fn setup(&mut self, capacity: i32) {
+            self.v = vec![0.0; capacity.max(0) as usize];
+            self.at = vec![0; capacity.max(0) as usize];
+            self.head = 0;
+            self.count = 0;
+            self.now = 0;
+        }
+        pub fn clear(&mut self) {
+            self.head = 0;
+            self.count = 0;
+            self.now = 0;
+        }
+        pub fn push(&mut self, x: f64, n: i32) -> f64 {
+            let cap = self.v.len() as i32;
+            if cap == 0 {
+                return x;
+            }
+            while self.count > 0 && self.v[((self.head + self.count - 1) % cap) as usize] <= x {
+                self.count -= 1;
+            }
+            if self.count == cap {
+                self.head = (self.head + 1) % cap;
+                self.count -= 1;
+            }
+            self.v[((self.head + self.count) % cap) as usize] = x;
+            self.at[((self.head + self.count) % cap) as usize] = self.now;
+            self.count += 1;
+            while self.at[self.head as usize] < self.now - (n as i64) {
+                self.head = (self.head + 1) % cap;
+                self.count -= 1;
+            }
+            self.now += 1;
+            self.v[self.head as usize]
         }
     }
 }

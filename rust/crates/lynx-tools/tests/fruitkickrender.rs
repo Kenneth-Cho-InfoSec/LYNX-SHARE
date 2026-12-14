@@ -94,8 +94,11 @@ fn options_change_the_render() {
     let base = render(&["note=0,60,1,0,0,-1"]);
     assert_eq!(base.len(), 4800 * 8);
     assert_ne!(base, render(&["note=0,60,1,0,0,2400"]));
-    assert_ne!(base, render(&["tick=0,1200", "note=0,60,1,0,0,-1"]));
-    assert_ne!(base, render(&["render", "note=0,60,1,0,0,-1"]));
-    assert_ne!(base, render(&["blk=128", "note=0,60,1,0,0,-1"]));
+    // a tick only steps articulation records; this state has none, so the C++ render is the same
+    // (tests/parity.rs compares the tick case against the C++ binary)
+    assert_eq!(base, render(&["tick=0,1200", "note=0,60,1,0,0,-1"]));
+    // the default state has no shaper and the engine is block-size invariant: both match the C++ render
+    assert_eq!(base, render(&["render", "note=0,60,1,0,0,-1"]));
+    assert_eq!(base, render(&["blk=128", "note=0,60,1,0,0,-1"]));
     let _ = std::fs::remove_file(&state);
 }

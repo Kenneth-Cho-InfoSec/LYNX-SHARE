@@ -82,3 +82,90 @@ fn matches_the_cpp_poizonerender() {
     let _ = std::fs::remove_file(b);
     let _ = std::fs::remove_file(state);
 }
+
+#[test]
+fn atoi_atof_prefix_args_match_the_cpp_tool() {
+    // C atoi("2048junk") and atof(" 44100junk") take the numeric prefix.
+    let bin = Path::new(env!("CARGO_BIN_EXE_poizonerender"));
+    let state = state_file();
+    let out = std::env::temp_dir().join(format!("poizone-prefix-{}.f32", std::process::id()));
+    let got = Command::new(bin)
+        .args([state.to_str().unwrap(), out.to_str().unwrap(), "2048junk", " 44100junk", "blk=256", "note=0,60,0.8,1.0,0.0,0.0"])
+        .status()
+        .unwrap()
+        .code();
+    assert_eq!(got, Some(0));
+    let notes = [RefNote { start: 0, key: 60, init_vol: 0.8, final_vol: 1.0, final_pan: 0.0, pitch_cents: 0.0, release: -1 }];
+    let expected = render_reference(&default_state(), &notes, 44100.0, 2048, 256, 120.0, 0, false);
+    let mut want = Vec::with_capacity(expected.len() * 4);
+    for s in &expected {
+        want.extend_from_slice(&s.to_le_bytes());
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), want);
+    let _ = std::fs::remove_file(out);
+    let _ = std::fs::remove_file(state);
+}
+
+#[test]
+fn malformed_notes_are_dropped_like_sscanf() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_poizonerender"));
+    let state = state_file();
+    let run = |tag: &str, note: &str| {
+        let out = std::env::temp_dir().join(format!("poizone-{tag}-{}.f32", std::process::id()));
+        let st = Command::new(bin)
+            .args([state.to_str().unwrap(), out.to_str().unwrap(), "2048", "44100", "blk=256", note])
+            .status()
+            .unwrap()
+            .code();
+        assert_eq!(st, Some(0), "{tag}");
+        let bytes = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(out);
+        bytes
+    };
+    let silent = run("none", "note=0,60,0.8");
+    // junk after a field stops sscanf before six conversions: note dropped
+    assert_eq!(run("junk", "note=0,60,0.8junk,1.0,0.0,0.0"), silent, "junk-field note must be dropped");
+    assert_eq!(run("five", "note=0,60,0.8,1.0,0.0"), silent, "five-field note must be dropped");
+    // sscanf conversions skip leading whitespace: spaced note sounds
+    let spaced = run("spaced", "note=0, 60, 0.8, 1.0, 0.0, 0.0");
+    assert_ne!(spaced, silent, "spaced note must be taken");
+    assert_eq!(spaced, run("plain", "note=0,60,0.8,1.0,0.0,0.0"));
+    let _ = std::fs::remove_file(state);
+}
+
+#[test]
+fn missing_truncated_state_and_zero_length_exit_1() {
+    let bin = env!("CARGO_BIN_EXE_poizonerender");
+    let missing = std::env::temp_dir().join(format!("poizone-missing-{}.bin", std::process::id()));
+    let out = Command::new(bin).args([missing.to_str().unwrap(), "/tmp/x.f32", "16", "44100"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "state not usable\n");
+
+    // a truncated state whose header survives still renders (the engine
+    // reads the missing tail as zero); it must not panic
+    let full = default_state();
+    let trunc = std::env::temp_dir().join(format!("poizone-trunc-{}.bin", std::process::id()));
+    let trunc_out = std::env::temp_dir().join(format!("poizone-trunc-out-{}.f32", std::process::id()));
+    std::fs::write(&trunc, &full[..full.len() / 2]).unwrap();
+    let out = Command::new(bin)
+        .args([trunc.to_str().unwrap(), trunc_out.to_str().unwrap(), "16", "44100"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read(&trunc_out).unwrap().len(), 16 * 2 * 4);
+    let _ = std::fs::remove_file(&trunc);
+    let _ = std::fs::remove_file(&trunc_out);
+
+    let state = state_file();
+    let out = Command::new(bin).args([state.to_str().unwrap(), "/tmp/x.f32", "0", "44100"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "zero length renders empty, like the C++ tool");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "state not usable\n");
+
+    // unwritable output path: fopen fails in C++ -> exit 1
+    let out = Command::new(bin)
+        .args([state.to_str().unwrap(), "/nonexistent-dir-lynx/x.f32", "16", "44100"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let _ = std::fs::remove_file(state);
+}

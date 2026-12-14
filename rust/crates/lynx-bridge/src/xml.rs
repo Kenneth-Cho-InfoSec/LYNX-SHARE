@@ -322,6 +322,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Rng;
 
     #[test]
     fn elements_attributes_and_children_round_trip() {
@@ -376,5 +377,142 @@ mod tests {
         assert_eq!(parse("<A/><B/>"), None); // two roots
         assert_eq!(parse("<A x=1/>"), None); // unquoted
         assert_eq!(parse("text"), None);
+    }
+
+    #[test]
+    fn truncated_xml_is_refused() {
+        for text in [
+            "<",
+            "<A",
+            "<A ",
+            "<A x",
+            "<A x=",
+            "<A x=\"1",
+            "<A x='1'",
+            "<A x=\"1\"",
+            "<A>",
+            "<A><B>",
+            "<A></A",
+            "<A></A></A>", // trailing extra root
+            "</A>",
+            "<?xml version=\"1.0\"?>",
+        ] {
+            assert_eq!(parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn unterminated_misc_is_refused() {
+        assert_eq!(parse("<!-- open"), None);
+        assert_eq!(parse("<A><!-- open</A>"), None);
+        assert_eq!(parse("<A><![CDATA[open</A>"), None);
+        assert_eq!(parse("<A><?pi open</A>"), None);
+    }
+
+    #[test]
+    fn deeply_nested_xml_stops_at_the_depth_limit() {
+        let nest = |n: usize| format!("{}{}", "<A>".repeat(n), "</A>".repeat(n));
+        assert!(parse(&nest(MAX_DEPTH + 1)).is_some());
+        assert_eq!(parse(&nest(MAX_DEPTH + 2)), None);
+    }
+
+    #[test]
+    fn whitespace_and_text_content_are_tolerated() {
+        let a = parse("  <A  x = '1'  y=\"2\" >\n  some text\n  <B />\n more </A>  ").unwrap();
+        assert_eq!(a.tag, "A");
+        assert_eq!(a.get_string_attribute("x"), "1");
+        assert_eq!(a.get_string_attribute("y"), "2");
+        assert_eq!(a.children().len(), 1);
+        assert_eq!(a.children()[0].tag, "B");
+        // an empty element with no children self-closes when written
+        assert_eq!(parse(" <A></A> ").unwrap().to_string(), "<A/>");
+    }
+
+    #[test]
+    fn unknown_and_unterminated_entities_are_kept() {
+        let a = parse("<A v=\"a&unknown;b&ampc&#xZZ;\"/>").unwrap();
+        assert_eq!(a.get_string_attribute("v"), "a&unknown;b&ampc&#xZZ;");
+        // numeric entities that are not a character are kept too
+        let a = parse("<A v=\"&#x110000;\"/>").unwrap();
+        assert_eq!(a.get_string_attribute("v"), "&#x110000;");
+    }
+
+    #[test]
+    fn every_escaped_character_round_trips() {
+        let element = XmlElement::new("A").with_attribute("v", "&<>\"'");
+        let text = element.to_string();
+        assert_eq!(text, "<A v=\"&amp;&lt;&gt;&quot;&apos;\"/>");
+        assert_eq!(parse(&text).unwrap().get_string_attribute("v"), "&<>\"'");
+    }
+
+    #[test]
+    fn attribute_readers_fall_back_on_bad_values() {
+        let a = parse("<A i=\"12x\" j=\" -3 \" b=\"\" h=\"\"/>").unwrap();
+        assert_eq!(a.get_int_attribute("i"), 0);
+        assert_eq!(a.get_int_attribute("j"), -3);
+        assert_eq!(a.get_int_attribute("missing"), 0);
+        assert!(!a.get_bool_attribute("b", true)); // present but not a true word
+        assert!(a.get_bool_attribute("missing", true));
+        assert_eq!(a.get_hex_attribute("h"), 0);
+        assert_eq!(a.get_string_attribute_or("missing", "fallback"), "fallback");
+    }
+
+    fn random_name(rng: &mut Rng) -> String {
+        const START: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+        const REST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789-.:";
+        let mut name = String::from(*rng.pick(START) as char);
+        for _ in 0..rng.below(6) {
+            name.push(*rng.pick(REST) as char);
+        }
+        name
+    }
+
+    fn random_value(rng: &mut Rng) -> String {
+        // the characters that must be escaped, whitespace, and multi-byte text
+        const CHARS: &[char] = &['a', 'Z', '0', ' ', '\t', '\n', '&', '<', '>', '"', '\'', '/', ';', '#', 'é', '中', '😀'];
+        (0..rng.below(13)).map(|_| *rng.pick(CHARS)).collect()
+    }
+
+    fn random_element(rng: &mut Rng, depth: usize) -> XmlElement {
+        let mut element = XmlElement::new(random_name(rng));
+        for _ in 0..rng.below(4) {
+            let name = random_name(rng);
+            let value = random_value(rng);
+            element.set_attribute(name, value);
+        }
+        if depth < 4 {
+            for _ in 0..rng.below(4) {
+                element.append_child(random_element(rng, depth + 1));
+            }
+        }
+        element
+    }
+
+    #[test]
+    fn generated_trees_round_trip_through_writer_and_parser() {
+        let mut rng = Rng::new(0x5EED_0001);
+        for _ in 0..200 {
+            let tree = random_element(&mut rng, 0);
+            let text = tree.to_string();
+            let parsed = parse(&text).unwrap_or_else(|| panic!("generated XML did not parse: {text:?}"));
+            assert_eq!(parsed, tree, "{text:?}");
+            // writing the parsed tree again gives the same bytes (the writer is stable)
+            assert_eq!(parsed.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn arbitrary_input_never_panics_and_always_reparses() {
+        const PIECES: &[&str] = &[
+            "<", ">", "/", "A", "b", " ", "\n", "=", "\"", "'", "&", "amp;", "#65;", "<!--", "-->",
+            "<![CDATA[", "]]>", "<?", "?>", "é", "😀", "1",
+        ];
+        let mut rng = Rng::new(0x5EED_0002);
+        for _ in 0..300 {
+            let text: String = (0..rng.below(24)).map(|_| *rng.pick(PIECES)).collect();
+            if let Some(tree) = parse(&text) {
+                assert_eq!(parse(&tree.to_string()), Some(tree), "{text:?}");
+            }
+        }
     }
 }

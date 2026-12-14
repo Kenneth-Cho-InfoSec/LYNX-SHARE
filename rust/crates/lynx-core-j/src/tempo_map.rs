@@ -83,7 +83,7 @@ mod tests {
     use super::*;
     use lynx_core::cowvector::CowVector;
     use lynx_core::song::{
-        automation::{Automation, AutomationPoint}, clip::{Clip, ClipKind},
+        automation::{Automation, AutomationPoint}, clip::{Clip, ClipKind}, video::videotrack,
     };
 
     #[test]
@@ -115,6 +115,7 @@ mod tests {
             let s = song.seconds_for_ticks(ticks);
             assert!((map.seconds(ticks as f64) - s).abs() < 1e-6, "seconds at {ticks}");
             assert!((map.ticks(s) - ticks as f64).abs() < 1e-3, "ticks at {ticks}");
+            assert!((videotrack::ticks_for_seconds(&song, s) - ticks as f64).abs() < 1e-3, "ticksForSeconds at {ticks}");
         }
     }
 }

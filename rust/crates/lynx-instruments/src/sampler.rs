@@ -13,6 +13,7 @@ use lynx_core::song::SamplerSettings;
 use lynx_dsp::biquad::Biquad;
 
 use crate::instrument::{Instrument, NoteIdentity};
+use crate::keep_pitch::KeepPitchShifter;
 use crate::sample::{sampler_gain, LoadedZone, SampleData};
 use crate::voice::{voice_pan, Adsr};
 
@@ -42,7 +43,6 @@ pub fn fl_init_volume(velocity: f32) -> f32 {
 
 const VOICES: usize = 16;
 
-#[derive(Clone)]
 struct Voice {
     active: bool,
     key: i32,
@@ -75,6 +75,8 @@ struct Voice {
     cutting: bool,
     data: Option<Arc<SampleData>>,
     filter: Biquad,
+    /// "Keep pitch": the transposition is a pitch shift, not a faster read.
+    shifter: Option<Box<KeepPitchShifter>>,
 }
 
 impl Default for Voice {
@@ -111,6 +113,7 @@ impl Default for Voice {
             cutting: false,
             data: None,
             filter: Biquad::default(),
+            shifter: None,
         }
     }
 }
@@ -233,6 +236,7 @@ impl SamplerInstrument {
         self.settings.cut = s.cut;
         self.settings.use_loop_points = s.use_loop_points;
         self.settings.fl_velocity_law = s.fl_velocity_law;
+        self.settings.keep_pitch = s.keep_pitch;
         self.settings.declick_mode = s.declick_mode.clamp(0, 5);
         self.settings.precompute = s.precompute.clone();
         self.settings.region_start = s.region_start;
@@ -450,7 +454,19 @@ impl Instrument for SamplerInstrument {
         let root = zone.as_ref().map_or(60, |z| z.zone.root_key);
         let tune = zone.as_ref().map_or(0.0, |z| z.zone.tune);
         let semitones = (key - root) as f32 + tune + self.settings.pitch + self.next_cents / 100.0;
-        let rate = data.sample_rate / self.rate * 2.0f64.powf(semitones as f64 / 12.0);
+        // With "keep pitch" the source plays at its own speed and a per-voice pitch shifter transposes it, so the
+        // note keeps its length (`Instruments.cpp`: keyShift + the voice's shifter, round 162 / 163).
+        let base_rate = data.sample_rate / self.rate;
+        let mut shifter = None;
+        let rate = if self.settings.keep_pitch && semitones.abs() > 1.0e-6 {
+            let mut s = KeepPitchShifter::new();
+            s.prepare(self.rate);
+            s.set_ratio(2.0f64.powf(semitones as f64 / 12.0));
+            shifter = Some(Box::new(s));
+            base_rate
+        } else {
+            base_rate * 2.0f64.powf(semitones as f64 / 12.0)
+        };
         let backwards = self.settings.reverse;
         let (pan_l, pan_r) = voice_pan(self.next_pan);
         let mut v = Voice {
@@ -469,6 +485,7 @@ impl Instrument for SamplerInstrument {
             pan_l,
             pan_r,
             data: Some(data.clone()),
+            shifter,
             ..Voice::default()
         };
         v.env.start(self.settings.attack, self.settings.decay, self.settings.sustain, self.rate);
@@ -571,6 +588,12 @@ impl Instrument for SamplerInstrument {
                     break;
                 }
                 let (mut l, mut r) = Self::read_frame(v, data, v.position);
+                if let Some(sh) = v.shifter.as_mut() {
+                    let (mut ol, mut or) = ([0.0f32; 1], [0.0f32; 1]);
+                    sh.process(&[l], &[r], &mut ol, &mut or, 1);
+                    l = ol[0];
+                    r = or[0];
+                }
                 Self::cut_follow(v, &mut l, &mut r);
                 l = v.filter.process(l, 0);
                 r = v.filter.process(r, 1);

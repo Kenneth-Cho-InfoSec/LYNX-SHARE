@@ -17,4 +17,7 @@ lynx-dsp-f = { workspace = true }
 lynx-fx = { workspace = true }
 lynx-physmod = { workspace = true }
 lynx-pluginmodel = { workspace = true }
+lynx-instruments = { workspace = true }
 lynx-core-d = { workspace = true }
+lynx-core-e = { workspace = true }
+lynx-ui-k = { workspace = true }

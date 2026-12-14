@@ -101,4 +101,30 @@ mod tests {
         assert!(contains(Rect::new(0, 0, 10, 10), 9, 9));
         assert!(!contains(Rect::new(0, 0, 10, 10), 10, 9));
     }
+
+    #[test]
+    fn cuts_clamp_to_the_area_and_float_rects_round() {
+        // an oversized cut takes the whole area, a negative one takes nothing
+        let mut r = Rect::new(5, 5, 10, 10);
+        assert_eq!(cut_left(&mut r, 50), Rect::new(5, 5, 10, 10));
+        assert_eq!(r, Rect::new(15, 5, 0, 10));
+        assert_eq!(cut_left(&mut r, -5), Rect::new(15, 5, 0, 10));
+        assert_eq!(r, Rect::new(15, 5, 0, 10));
+        let mut r = Rect::new(0, 0, 10, 10);
+        assert_eq!(cut_right(&mut r, 99), Rect::new(0, 0, 10, 10));
+        assert_eq!(cut_top(&mut r, 99), Rect::new(0, 0, 0, 10));
+        assert_eq!(cut_bottom(&mut r, 99), Rect::new(0, 10, 0, 0));
+        assert_eq!(reduced(Rect::new(0, 0, 4, 4), 3, 3), Rect::new(3, 3, 0, 0));
+        // centring clips an oversized box and never goes negative
+        assert_eq!(centred(Rect::new(0, 0, 10, 10), 50, 50), Rect::new(0, 0, 10, 10));
+        assert_eq!(centred(Rect::new(0, 0, 10, 10), -5, -5), Rect::new(5, 5, 0, 0));
+        // JUCE's float rectangle
+        let f = RectF::new(1.4, 2.5, 3.6, 4.4);
+        let (cx, cy) = f.centre();
+        assert!((cx - 3.2).abs() < 1e-5 && (cy - 4.7).abs() < 1e-5);
+        assert_eq!(f.to_int(), Rect::new(1, 3, 4, 4));
+        assert!(f.contains(1.4, 2.5));
+        assert!(!f.contains(5.0, 2.5));
+        assert_eq!(RectF::default(), RectF::new(0.0, 0.0, 0.0, 0.0));
+    }
 }

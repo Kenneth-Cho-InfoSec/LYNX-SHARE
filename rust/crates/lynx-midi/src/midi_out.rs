@@ -8,7 +8,7 @@ use lynx_core::midiout::{self, State, CONTROL_COUNT, PROGRAM_PARAM, RESET_CUT_NO
 use lynx_core::song::channel::ChannelDef;
 use lynx_instruments::{HardwareMidi, Instrument, NoteIdentity};
 
-const UNSET: i32 = i32::MIN;
+const UNSET: i64 = i64::MIN;
 const SEND_BIT: i32 = 1 << 20;
 
 pub struct MidiOutInstrument {
@@ -16,8 +16,8 @@ pub struct MidiOutInstrument {
     last_state: State,
     configured: bool,
     song_value: [i32; CONTROL_COUNT],
-    wanted: [i32; CONTROL_COUNT],
-    sent: [i32; CONTROL_COUNT],
+    wanted: [i64; CONTROL_COUNT],
+    sent: [i64; CONTROL_COUNT],
     held: [i32; CONTROL_COUNT],
     forced: [bool; CONTROL_COUNT],
     program_pending: bool,
@@ -241,7 +241,7 @@ impl Instrument for MidiOutInstrument {
                 if first || s.values[i] != self.song_value[i] {
                     self.song_value[i] = s.values[i];
                     if !first {
-                        self.wanted[i] = s.values[i];
+                        self.wanted[i] = s.values[i] as i64;
                     }
                 }
             }
@@ -272,8 +272,14 @@ impl Instrument for MidiOutInstrument {
     }
 
     fn set_live_pitch(&mut self, cents: f32) {
-        // (bend_value saturates in cents, but its i32 sum overflows on extreme input)
-        let cents = if cents.is_finite() { cents.clamp(-2400.0, 2400.0) } else { 0.0 };
+        // (bend_value saturates in cents, but its i32 sum overflows on extreme input: a value whose
+        // scaled bend does not fit an int falls back to the centre like a non-finite one)
+        let offset = cents as f64 * 8192.0 / 1200.0;
+        let cents = if cents.is_finite() && offset >= i32::MIN as f64 && offset <= i32::MAX as f64 {
+            cents.clamp(-2400.0, 2400.0)
+        } else {
+            0.0
+        };
         let bend = midiout::bend_value(cents);
         if bend == self.last_bend {
             return;
@@ -307,8 +313,8 @@ impl Instrument for MidiOutInstrument {
         let span = c.max as i64 - c.min as i64;
         let value = (c.min as i64 + (v.clamp(0.0, 1.0) as f64 * span as f64).round() as i64)
             .clamp(c.min.min(c.max) as i64, c.min.max(c.max) as i64) as i32;
-        if self.wanted[i] != value {
-            self.wanted[i] = value;
+        if self.wanted[i] != value as i64 {
+            self.wanted[i] = value as i64;
         }
     }
 
@@ -318,7 +324,7 @@ impl Instrument for MidiOutInstrument {
         }
         if k >= 1 && k <= CONTROL_COUNT as i32 {
             let i = (k - 1) as usize;
-            let value = if self.wanted[i] != UNSET { self.wanted[i] } else { self.state.values[i] };
+            let value = if self.wanted[i] != UNSET { self.wanted[i] as i32 } else { self.state.values[i] };
             let c = &self.state.controls[i];
             let span = c.max as i64 - c.min as i64;
             if span == 0 {
@@ -389,12 +395,16 @@ impl Instrument for MidiOutInstrument {
             let reset = std::mem::take(&mut self.reset_pending);
             self.program_pending = false;
             let mut s = self.effective_state();
+            // ("Send pan, volume and pitch" off: the pitch bend range is not sent either, the level still is)
+            if !s.send_pan_vol_pitch {
+                s.reset_flags &= !midiout::RESET_BEND_RANGE;
+            }
             if reset == 2 {
                 msgs.push(midiout::reset_all_controllers(&s));
             }
             for i in 0..CONTROL_COUNT {
                 if self.wanted[i] != UNSET {
-                    s.values[i] = self.wanted[i];
+                    s.values[i] = self.wanted[i] as i32;
                 }
                 self.sent[i] = self.wanted[i];
             }
@@ -413,7 +423,7 @@ impl Instrument for MidiOutInstrument {
             }
             self.sent[i] = w;
             let s = self.effective_state();
-            msgs.extend(midiout::control_messages(&s, i as i32, w, &mut self.held[i]));
+            msgs.extend(midiout::control_messages(&s, i as i32, w as i32, &mut self.held[i]));
         }
 
         let n = msgs.len().min(max).min(out.len());

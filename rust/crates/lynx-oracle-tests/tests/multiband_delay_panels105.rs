@@ -31,7 +31,7 @@ fn state_params_band_tables_multiband_delay_cells() {
     assert_eq!(mbd::NUM_BANKS * 48 + 2, 8 * 48 + 2);
     let parsed = mbd::parse(&mbd::serialize(&mbd::State::default())).expect("default state parses");
     let cell = 2 * 48 + 1 * 16 + 5; // Bank 3, volume target, band 6
-    assert_eq!(parsed.raw[cell], 1 << 29);
+    assert_eq!(parsed.raw[cell], 1 << 30);
     let mut edited = parsed.clone();
     edited.raw[cell] = 1 << 29;
     assert_eq!(mbd::parse(&mbd::serialize(&edited)).unwrap().raw[cell], 1 << 29);

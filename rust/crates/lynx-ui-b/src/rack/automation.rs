@@ -265,6 +265,19 @@ mod tests {
     }
 
     #[test]
+    fn rackauto190oo_drum_kit_split_keeps_rows_under_the_kit() {
+        let mut s = rack(2); // A (the kit) B
+        s.automations.push(clip("x", 1)); // A [x] B
+        // the kit splits into three pads: two more channels at its place, the row goes with the channels below it
+        channels_inserted(&mut s, 0, 2);
+        assert_eq!(s.automations[0].rack_slot, 3);
+        channels_inserted(&mut s, 5, 1); // below the row: nothing moves
+        assert_eq!(s.automations[0].rack_slot, 3);
+        channels_inserted(&mut s, 3, 1); // at the row: it moves down
+        assert_eq!(s.automations[0].rack_slot, 4);
+    }
+
+    #[test]
     fn rackauto190oo_reorder_like_fl() {
         let mut s = rack(3);
         s.automations.push(clip("x", -1));

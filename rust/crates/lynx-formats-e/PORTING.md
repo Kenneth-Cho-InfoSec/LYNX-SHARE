@@ -31,6 +31,30 @@ Assigned: `src/core` `Json*`, `Xml*`, `Zip*`, `Gzip*` and the deeper `DawProject
   parameter count and a kind check).
 - `daw_project_foreign_plugins` / `collectPlugins` over local `ForeignPlugin` / `PluginUse` boundary types.
 
+### `dawproject_helpers` (the rest of `DawProject.cpp`'s anonymous namespace)
+
+- `ticks_of`, `number_of` (strtod's prefix read, decimal and hexadecimal floats), `num`, `flag`,
+  `has_word`, `file_stem`, `lin_value`, `num_text` (std::to_chars' shortest round-trip text, fixed or
+  scientific), `bool_text`, `depth_of` (a Playlist row's folder depth).
+- `Node`: the XML writer tree (attributes in order, two-space indents, text and children).
+
+### `dawproject_windows` (`Imp`'s timeline geometry in `DawProject.cpp`)
+
+- `Win` / `Scope` with `to_beats` / `span_beats` (seconds follow the tempo map at the top level,
+  the project tempo inside a clip).
+- `expand_clip_wins` (`readClip`): a clip's windows crossed with its loop passes, the clip's fades
+  at the played head/tail, a parent window's fade where the window cut the content, mute/name/colour.
+- `point_through_wins` (`readPoints`): the first window holding a beat, shifted by its offset.
+- `notes_bounds` / `pattern_clip_geometries` (`readNotes`) and `audio_clip_geometries` with
+  `clean_warp_marks` / `warp_content_end` (`readAudio`): bounds, negative-start trims, the fractional
+  sample offset, fades clamped into the clip, and the warp-mark cleaning (non-advancing marks drop,
+  `b0` shift, `(0,0)` anchor, end extension at the last slope).
+- `Law` / `LawTarget` / `map_value` (`mapValue`): fader, pan, tempo and range laws; plus
+  `signature_initial` (`finishSignatures`' beat-0 meter rule).
+- `vst2_id_of` (in `dawproject_ext.rs`, `pluginOf`): a VST2 `deviceID` as a whole `strtoll` number
+  (decimal, hex only for an exact `0x` prefix, saturating), else a 4-character four-CC. The foreign
+  plug-in scan now uses it instead of a plain decimal parse.
+
 ### `plugin_presets` (`PluginPresets.cpp`)
 
 - `Preset` with `to_text` / `from_text` (LYNX's `.lynxpreset`), `folder_name_for`.
@@ -39,6 +63,7 @@ Assigned: `src/core` `Json*`, `Xml*`, `Zip*`, `Gzip*` and the deeper `DawProject
 ### `dawproject_package` (the parts the model boundary drops)
 
 - `DawProjectExtras` with `read` / `inject` / `to_archive`.
+- `colour_of` (`#rrggbb` as `0xFFRRGGBB`, exactly the C++ read: no trim, hex digits only).
 - Scenes (the clip grid): `Scene`, `SceneSlot`, `SceneClip`, nested `Lanes` track inheritance.
   A clip's slot details are kept: name, colour, content time unit, whether it loops and the Start
   marker (`playStart` inside the loop).
@@ -104,11 +129,35 @@ looped clip) and `tests/PluginPresets162Tests.inc`, the law values computed from
 plus round trips for every codec and for the package extras (scenes with follow actions and clip
 details, warps, plug-in states, VCAs, arrangements, Pattern Blocks, song loop, tempo / time-signature
 automation, device mapping), including a deterministic fixed-seed fuzz round trip of the
-`LynxExtras` element. `cargo test -p lynx-formats-e` is green (28 tests).
-- The `effect_laws` are checked bit-for-bit against the C++ in `build-cpp/liblynx_core.a`: a driver
-  (`/tmp/law_sweep.cpp`, linked against that archive and its codec deps) prints every Crest / Sentry /
-  Facet / EQ8 law over a dense 257-point sweep into `tests/golden_laws.txt` (63 laws), and
-  `tests/golden_laws.rs` compares every value's exact bits. Regeneration command is in that test's header.
+`LynxExtras` element, plus the DAWproject helper edge cases (strtod prefixes including hexadecimal
+floats checked bit-for-bit against C strtod over 50,000 generated strings, to_chars number text
+checked against the C++ build over 199,902 doubles, special characters and unicode, empty
+attributes, 400-level nesting, malformed XML) and the colour text / hex parse edges.
+`cargo test -p lynx-formats-e` is green (59 tests: 56 unit + golden laws + tempo-map oracle + windows oracle).
+The window geometry is checked against `DawProject190jfTests.inc`'s handmade looped clip (the four
+passes' start/length/offset ticks), its units (the `mapValue` laws) and the `finishSignatures` 7/8
+initial point, plus computed cases for the warp cleaning and the audio/pattern clip trims.
+- `TempoMap` is checked bit-for-bit against the C++ oracle: a g++ harness includes the `TempoMap`
+  struct sliced verbatim from `src/core/DawProject.cpp` and the `TempoAutomation` import loop, runs
+  1,500 random tempo maps per operation through `secondsAt`, `beatAt`, `secondsOfSegment` and
+  `from_points`, and `tests/tempo_map_oracle.rs` compares every f64 bit against
+  `tests/data/tempo_map_oracle_vectors.txt`.
+- The `dawproject_windows` laws are checked the same way against
+  `tests/data/dawproject_windows_oracle_vectors.txt` (9,800 cases: scope conversion, clip-window
+  expansion, point windows, notes bounds/pattern geometry, warp cleaning, audio geometry,
+  `mapValue`, signature rule), compared bit-for-bit by `tests/windows_oracle.rs`.
+- All three vector files are committed with their generator: `tests/oracle/generate.sh` slices the
+  structs and one-line laws verbatim from the C++ tree at generation time (Imp bodies that need
+  Song types are transcribed in the harnesses, citing C++ lines), drives cases from a fixed-seed
+  splitmix64 (golden laws: a fixed 257-point grid), and prints exact bits. Re-run it after any
+  C++ change to these helpers; see `tests/oracle/README.md`. Verified byte-reproducible (two runs,
+  identical hashes).
+- The `effect_laws` are checked bit-for-bit against the C++: `tests/oracle/golden_laws.cpp` prints
+  every Crest / Sentry / Facet / EQ8 law over a dense 257-point sweep into `tests/golden_laws.txt`
+  (63 laws), with each law sliced verbatim from `DynamicsSuite.cpp`, `FacetEq.cpp`,
+  `AlsDevices.cpp` / `AlsDevicesLot2.cpp` into its real namespace (no prebuilt archive linked),
+  and `tests/golden_laws.rs` compares every value's exact bits. Regeneration is byte-identical to
+  the committed table.
 
 ## Remaining work
 

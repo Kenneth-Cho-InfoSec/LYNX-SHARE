@@ -1,12 +1,14 @@
 //! LYNX's stand-ins for missing third-party plugins: the data model, the table parser and the
 //! parameter translation. Port of `core/PluginSubstitutes.{h,cpp}` (the model, `parseMap`,
-//! `parseSubstituteTable`, `makeSubstituteSlot` without the vendor state translators, and the
+//! `parseSubstituteTable`, `makeSubstituteSlot` with the pure named state translators, and the
 //! `foreignToText` binary record).
 //!
 //! Name lookups (`effectKindNamed` / `paramNamed`) come from `lynx-effect-registry`; the VST2
 //! state reader is `lynx-core-d::flwrapper::parse_fl_vst2_state`; XML / Waves reading is in
-//! `foreign_state`. The named state translators (`entry.translator`, e.g. FabFilter) have no
-//! Rust registry yet: the parser keeps the name and `make_substitute_slot` does not run them.
+//! `foreign_state`. The translator registries (`RAW_TRANSLATOR_NAMES` /
+//! `FABFILTER_TRANSLATOR_NAMES`) hold every name the C++ knows; `raw_translator_named` runs the
+//! implemented pure entries (Soundtoys, Auto-Tune Pro/EFX, Waves Tune, Fresh Air), the rest are
+//! recognised by the parser but not applied yet.
 
 use lynx_core::song::mixer::{EffectKind, EffectSlot, MAX_EFFECT_PARAMS};
 use lynx_core::song::{ForeignPlugin, ForeignPluginFormat};
@@ -503,13 +505,12 @@ pub fn parse_substitute_table(text: &str) -> (Vec<SubstituteEntry>, i32) {
                 None => bad += 1,
             },
             "map" => p.map_items.push(value),
-            // The C++ validates the name against its translator registries; no Rust registry
-            // exists yet, so any non-empty name is kept (and not run by make_substitute_slot).
+            // The C++ validates the name against its translator registries (either one).
             "translate" => {
-                if value.is_empty() {
-                    bad += 1;
-                } else {
+                if translator_known(&value) {
                     p.entry.translator = value;
+                } else {
+                    bad += 1;
                 }
             }
             "vst2params" => match parse_float(&value) {
@@ -523,6 +524,382 @@ pub fn parse_substitute_table(text: &str) -> (Vec<SubstituteEntry>, i32) {
         finish(p, &mut entries, &mut bad);
     }
     (entries, bad)
+}
+
+// --- named state translators (C++ `rawTranslatorNamed` / `fabfilter::translatorNamed`) -------
+// A translator reads the original plug-in's saved state and writes the stand-in slot's
+// parameters, returning how many it set (0 = state not recognised, slot unchanged).
+
+pub type RawTranslator = fn(&[u8], &mut EffectSlot) -> i32;
+
+// Every name the C++ raw registry knows (PluginSubstitutes.cpp rawTranslatorNamed).
+pub const RAW_TRANSLATOR_NAMES: &[&str] = &[
+    "slate-infinity-eq",
+    "eiosis-aireq",
+    "fitted-map",
+    "soundtoys-echoboy",
+    "soundtoys-littlealterboy",
+    "soundtoys-decapitator",
+    "soundtoys-panman",
+    "soundtoys-factory",
+    "waves-s1-imager",
+    "waves-h-delay",
+    "waves-ns1",
+    "waves-doubler",
+    "waves-ssl-channel",
+    "ssl-vocalstrip-2",
+    "harrison-strip",
+    "lustrous-plates",
+    "vcc-channel",
+    "ssl-guitarstrip",
+    "ssl-drumstrip",
+    "auto-tune-pro",
+    "waves-tune",
+    "fresh-air",
+    "waves-rcomp",
+    "waves-deesser",
+    "waves-cla-2a",
+    "waves-cla-76",
+    "waves-l2",
+    "waves-ssl-g-channel",
+    "waves-rchannel",
+    "waves-api-550",
+    "waves-api-560",
+    "waves-req",
+    "waves-q10",
+    "waves-puigtec",
+    "waves-c4",
+    "waves-rvox",
+    "waves-rdeesser",
+    "waves-c6",
+    "waves-api-2500",
+    "waves-maxxbass",
+    "waves-rbass",
+    "waves-vitamin",
+    "waves-ar-plates",
+    "waves-atlas",
+    "waves-supertap",
+    "waves-sslcomp",
+    "waves-sslcomp-bus",
+    "waves-reverb",
+    "kilohearts",
+    "waves-scheps-omni",
+];
+
+// Every name the C++ FabFilter registry knows (FabFilterStates.cpp translatorNamed). Their
+// parameter layouts live with the DSP engines, so none is applied here yet.
+pub const FABFILTER_TRANSLATOR_NAMES: &[&str] = &["pro-l2", "pro-r2", "pro-ds", "pro-q4", "pro-c3", "pro-mb", "pro-g", "saturn2", "timeless3"];
+
+pub fn raw_translator_known(name: &str) -> bool {
+    RAW_TRANSLATOR_NAMES.contains(&name)
+}
+
+pub fn fabfilter_translator_known(name: &str) -> bool {
+    FABFILTER_TRANSLATOR_NAMES.contains(&name)
+}
+
+// The table parser's check (PluginSubstitutes.cpp): a `translate =` name must be known to
+// either registry.
+pub fn translator_known(name: &str) -> bool {
+    raw_translator_known(name) || fabfilter_translator_known(name)
+}
+
+// The implemented raw translators: the Soundtoys family (soundtoys.rs) and the pitch
+// correctors / Fresh Air below, whose readers are already ported. A known name with no entry
+// here is not run (its parameter laws live with the DSP engines).
+pub fn raw_translator_named(name: &str) -> Option<RawTranslator> {
+    Some(match name {
+        "soundtoys-echoboy" => crate::soundtoys::translate_soundtoys_echo_boy,
+        "soundtoys-littlealterboy" => crate::soundtoys::translate_soundtoys_alter_boy,
+        "soundtoys-decapitator" => crate::soundtoys::translate_soundtoys_decapitator,
+        "soundtoys-panman" => crate::soundtoys::translate_soundtoys_pan_man,
+        "soundtoys-factory" => crate::soundtoys::translate_soundtoys_factory,
+        "auto-tune-pro" => translate_auto_tune_pro,
+        "waves-tune" => translate_waves_tune,
+        "fresh-air" => translate_fresh_air,
+        _ => return None,
+    })
+}
+
+// LynxTune.h Param indices (key, scale, ..., breathiness = count - 1, wavesLaw = count).
+const TUNE_KEY: usize = 0;
+const TUNE_SCALE: usize = 1;
+const TUNE_RETUNE: usize = 2;
+const TUNE_HUMANIZE: usize = 3;
+const TUNE_FORMANT_PRESERVE: usize = 4;
+const TUNE_FORMANT_SHIFT: usize = 5;
+const TUNE_TRANSPOSE: usize = 6;
+const TUNE_REFERENCE: usize = 7;
+const TUNE_RANGE: usize = 8;
+const TUNE_MIX: usize = 11;
+const TUNE_TRACKING: usize = 12;
+const TUNE_NOTE_C: usize = 13;
+const TUNE_FLEX_TUNE: usize = 25;
+const TUNE_NATURAL_VIBRATO: usize = 26;
+const TUNE_BYPASS_C: usize = 27;
+const TUNE_IGNORE_VIBRATO: usize = 39;
+const TUNE_VIBRATO_SHAPE: usize = 40;
+const TUNE_VIBRATO_RATE: usize = 41;
+const TUNE_VIBRATO_DEPTH: usize = 42;
+const TUNE_VIBRATO_DELAY: usize = 43;
+const TUNE_VIBRATO_ONSET: usize = 44;
+const TUNE_MORE_SCALES: usize = 45;
+const TUNE_SPEED_LINK: usize = 48;
+const TUNE_SPEED: usize = 49;
+const TUNE_CORRECTION: usize = 54;
+const TUNE_THROAT_LENGTH: usize = 89;
+const TUNE_VIBRATO_AMPLITUDE: usize = 90;
+const TUNE_VIBRATO_FORMANT: usize = 91;
+const TUNE_VIBRATO_VARIATION: usize = 92;
+const TUNE_TRANSPOSE_IN_SCALE: usize = 93;
+const TUNE_SCALE_TRANSPOSE: usize = 94;
+const TUNE_WAVES_LAW: usize = 96;
+
+// LynxTune.cpp laws the translators read with.
+fn tune_throat_value(percent: f64) -> f32 {
+    let percent = percent.clamp(50.0, 180.0);
+    (if percent < 100.0 {
+        0.5 * (percent / 50.0).log2()
+    } else {
+        0.5 + 0.5 * (percent / 100.0).ln() / 1.8f64.ln()
+    }) as f32
+}
+
+fn tune_speed_value(ms: f64) -> f32 {
+    let ms = ms.clamp(0.1, 800.0);
+    if ms <= 50.0 {
+        (0.5 * (ms - 0.1) / 49.9) as f32
+    } else if ms <= 120.0 {
+        (0.5 + (2.0 / 3.0 - 0.5) * (ms - 50.0) / 70.0) as f32
+    } else {
+        (2.0 / 3.0 + (ms - 120.0) / 680.0 / 3.0) as f32
+    }
+}
+
+fn tune_scale_transpose_value(steps: i32) -> f32 {
+    (steps.clamp(-7, 7) + 7) as f32 / 14.0
+}
+
+// Fresh Air: its two air amounts drive Aether's dynamic air model one to one; Trim (the float
+// at 2526 of the state, -12..0 dB) becomes the output. (C++ translateFreshAir; MixSuite.h
+// aether::air = 0, harmonics = 2, mix = 5, output = 6, dynamic = 7, midAir = 8, highAir = 9)
+pub fn translate_fresh_air(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let Some((mid, high)) = fresh_air_amounts(state) else { return 0 };
+    if slot.kind != EffectKind::Aether {
+        return 0;
+    }
+    slot.params[7] = 1.0; // dynamic
+    slot.params[8] = mid;
+    slot.params[9] = high;
+    slot.params[0] = 0.0; // air
+    slot.params[2] = 0.0; // harmonics
+    slot.params[5] = 1.0; // mix
+    let trim_db = f32::from_le_bytes(state[2526..2530].try_into().unwrap());
+    let trim_db = if trim_db.is_finite() && (-12.0..=0.0).contains(&trim_db) { trim_db } else { 0.0 };
+    slot.params[6] = (trim_db + 12.0) / 24.0; // output
+    3
+}
+
+fn waves_value(rw: &[f64], i: usize) -> Option<f64> {
+    rw.get(i).copied().filter(|v| v.is_finite())
+}
+
+// Waves Tune Real-Time: key/scale and note switches from its state, Note Transition (RealWorld
+// 21) as the retune time, Speed (20) as saved, Correction (22 %). (C++ translateWavesTune)
+pub fn translate_waves_tune(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    if slot.kind != EffectKind::LynxTune {
+        return 0;
+    }
+    let mut n = 0;
+    if let Some(sc) = waves_tune_scale(state) {
+        slot.params[TUNE_KEY] = sc.key as f32 / 11.0;
+        slot.params[TUNE_SCALE] = sc.scale as f32 / (VOCAL_SCALE_COUNT - 1) as f32;
+        for k in 0..12 {
+            slot.params[TUNE_NOTE_C + k] = if sc.scale != VocalScale::Custom as i32 || (sc.mask >> k) & 1 != 0 { 1.0 } else { 0.0 };
+        }
+        n += 2;
+    }
+    let rw = foreign_state::waves_real_world_params(state);
+    if let Some(transition) = waves_value(&rw, 21).filter(|v| *v >= 0.0) {
+        slot.params[TUNE_RETUNE] = (transition.clamp(0.0, 400.0) / 400.0).sqrt() as f32;
+        slot.params[TUNE_HUMANIZE] = 0.0;
+        n += 2;
+    }
+    if let Some(speed) = waves_value(&rw, 20).filter(|v| *v > 0.0) {
+        slot.params[TUNE_SPEED] = tune_speed_value(speed);
+        slot.params[TUNE_SPEED_LINK] = if speed < 5.0 { 0.0 } else { 1.0 };
+        n += 1;
+    }
+    slot.params[TUNE_WAVES_LAW] = 1.0; // round 190mg: uncorrected audio passes as the input itself
+    if let Some(amount) = waves_value(&rw, 22).filter(|v| (1.0..=100.0).contains(v)) {
+        slot.params[TUNE_CORRECTION] = (amount / 100.0) as f32;
+    }
+    n
+}
+
+// Auto-Tune EFX+: the `<PARAM id="p…" value="…"/>` entries in real units. (C++ translateAutoTuneEfx)
+fn translate_auto_tune_efx(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let Some(root) = find_bytes_str(state, "<AUTOTUNEEFXPLUS", 0) else { return 0 };
+    if slot.kind != EffectKind::LynxTune {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&state[root..]);
+    let mut vals = std::collections::HashMap::<String, f64>::new();
+    let mut search = 0usize;
+    while let Some(p) = text[search..].find("<PARAM ").map(|x| search + x) {
+        let id = attribute_in(&text, p, "id");
+        if !id.is_empty() {
+            if let Some(v) = parse_float(&attribute_in(&text, p, "value")) {
+                if v.is_finite() {
+                    vals.insert(id, v as f64);
+                }
+            }
+        }
+        search = p + 7;
+    }
+    if !vals.contains_key("pKey") || !vals.contains_key("pScale") {
+        return 0;
+    }
+    let at = |id: &str, fallback: f64| vals.get(id).copied().unwrap_or(fallback);
+    let key = (at("pKey", 0.0).round() as i32).clamp(0, 11);
+    const NOTES: [&str; 12] = [
+        "pNoteC", "pNoteC#", "pNoteD", "pNoteD#", "pNoteE", "pNoteF",
+        "pNoteF#", "pNoteG", "pNoteG#", "pNoteA", "pNoteA#", "pNoteB",
+    ];
+    let mut mask: u16 = 0;
+    for (k, name) in NOTES.iter().enumerate() {
+        if at(name, 1.0) >= 0.5 {
+            mask |= 1u16 << k;
+        }
+    }
+    let theirs = at("pScale", 2.0).round() as i32;
+    let mut scale = match theirs {
+        0 => VocalScale::Major,
+        1 => VocalScale::Minor,
+        _ => VocalScale::Chromatic,
+    };
+    if mask == 0 {
+        mask = 0xfff;
+    }
+    if vocal_scale_mask(scale, key, 0xfff) != mask {
+        scale = VocalScale::Custom;
+    }
+    const RANGE_OF: [i32; 5] = [0, 1, 2, 3, 3];
+    let p = &mut slot.params;
+    p[TUNE_KEY] = key as f32 / 11.0;
+    p[TUNE_SCALE] = scale as i32 as f32 / (VOCAL_SCALE_COUNT - 1) as f32;
+    for k in 0..12 {
+        p[TUNE_NOTE_C + k] = if (mask >> k) & 1 != 0 { 1.0 } else { 0.0 };
+    }
+    let retune = at("pRetuneSpeed", 20.0).clamp(0.0, 400.0);
+    p[TUNE_RETUNE] = ((1.36 * retune - 3.0).clamp(0.0, 400.0) / 400.0).sqrt() as f32;
+    p[TUNE_HUMANIZE] = (at("pHumanize", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
+    p[TUNE_FLEX_TUNE] = 0.0;
+    p[TUNE_TRANSPOSE] = ((at("pPitchShift", 0.0).round().clamp(-12.0, 12.0) + 12.0) / 24.0) as f32;
+    p[TUNE_FORMANT_PRESERVE] = if at("pFormant", 1.0) >= 0.5 { 1.0 } else { 0.0 };
+    p[TUNE_FORMANT_SHIFT] = 0.5;
+    p[TUNE_THROAT_LENGTH] = tune_throat_value(at("pThroatLength", 100.0));
+    p[TUNE_RANGE] = RANGE_OF[(at("pInputType", 1.0).round() as i32).clamp(0, 4) as usize] as f32 / 3.0;
+    p[TUNE_MIX] = (at("pDryWetMix", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
+    24
+}
+
+// Auto-Tune Pro: key/scale and the Auto-mode controls of its ParamsData (X<n> in real units);
+// without a readable key the slot keeps the entry's preset. (C++ translateAutoTunePro)
+pub fn translate_auto_tune_pro(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    if slot.kind != EffectKind::LynxTune {
+        return 0;
+    }
+    let efx = translate_auto_tune_efx(state, slot);
+    if efx > 0 {
+        return efx;
+    }
+    let Some((key, scale)) = auto_tune_pro_key(state) else { return 0 };
+    slot.params[TUNE_KEY] = key as f32 / 11.0;
+    if scale >= VOCAL_SCALE_COUNT {
+        slot.params[TUNE_SCALE] = 0.0;
+        slot.params[TUNE_MORE_SCALES] = if scale == VocalScale::WholeTone as i32 { 0.5 } else { 1.0 };
+    } else {
+        slot.params[TUNE_SCALE] = scale as f32 / (VOCAL_SCALE_COUNT - 1) as f32;
+    }
+    let x = auto_tune_pro_params(state);
+    let has = |n: i32| x.get(&n).is_some_and(|v| v.is_finite());
+    let at = |n: i32, fallback: f64| if has(n) { x[&n] } else { fallback };
+    let mut n: i32 = 2;
+    let mut set = |slot: &mut EffectSlot, param: usize, v: f64| {
+        slot.params[param] = v.clamp(0.0, 1.0) as f32;
+        n += 1;
+    };
+    let retune = at(4, 20.0).clamp(0.0, 400.0);
+    set(slot, TUNE_RETUNE, ((1.36 * retune - 3.0).clamp(0.0, 400.0) / 400.0).sqrt());
+    set(slot, TUNE_HUMANIZE, at(61, 0.0) / 100.0);
+    let classic = at(11, 0.0) >= 0.5;
+    set(slot, TUNE_FLEX_TUNE, if classic { 0.0 } else { at(90, 0.0) / 100.0 });
+    if has(3) {
+        set(slot, TUNE_REFERENCE, (440.0 * (at(3, 0.0).clamp(-100.0, 100.0) / 1200.0).exp2() - 430.0) / 20.0);
+    }
+    if has(74) && !classic {
+        set(slot, TUNE_TRANSPOSE, (at(74, 0.0).round().clamp(-12.0, 12.0) + 12.0) / 24.0);
+    }
+    if has(92) {
+        set(slot, TUNE_MIX, at(92, 100.0) / 100.0);
+    }
+    if has(10) {
+        const RANGE_OF: [i32; 5] = [0, 1, 2, 3, 3];
+        set(slot, TUNE_RANGE, RANGE_OF[(at(10, 1.0).round() as i32).clamp(0, 4) as usize] as f64 / 3.0);
+    }
+    if has(70) || classic {
+        set(slot, TUNE_FORMANT_PRESERVE, if !classic && at(70, 1.0) >= 0.5 { 1.0 } else { 0.0 });
+    }
+    if has(71) && !classic {
+        set(slot, TUNE_THROAT_LENGTH, tune_throat_value(at(71, 100.0)) as f64);
+    }
+    if has(9) {
+        set(slot, TUNE_TRACKING, at(9, 50.0).clamp(1.0, 100.0) * 0.4 / 50.0);
+    }
+    if has(62) {
+        set(slot, TUNE_NATURAL_VIBRATO, at(62, 0.0) / 24.0 + 0.5);
+    }
+    if has(44) {
+        set(slot, TUNE_IGNORE_VIBRATO, if at(44, 0.0) >= 0.5 { 1.0 } else { 0.0 });
+    }
+    if has(5) {
+        set(slot, TUNE_VIBRATO_SHAPE, at(5, 0.0).round().clamp(0.0, 3.0) / 3.0);
+    }
+    if has(7) {
+        set(slot, TUNE_VIBRATO_RATE, (at(7, 5.5) - 0.1) / 9.9);
+    }
+    if has(6) {
+        set(slot, TUNE_VIBRATO_DEPTH, at(6, 18.0) / 100.0);
+    }
+    if has(46) {
+        set(slot, TUNE_VIBRATO_DELAY, at(46, 500.0) / 1500.0);
+    }
+    if has(50) {
+        set(slot, TUNE_VIBRATO_ONSET, at(50, 500.0) / 1500.0);
+    }
+    if has(47) {
+        set(slot, TUNE_VIBRATO_AMPLITUDE, at(47, 10.0) / 30.0);
+    }
+    if has(48) {
+        set(slot, TUNE_VIBRATO_FORMANT, at(48, 70.0) / 100.0);
+    }
+    if has(49) {
+        set(slot, TUNE_VIBRATO_VARIATION, at(49, 20.0) / 100.0);
+    }
+    if has(179) && !classic {
+        set(slot, TUNE_TRANSPOSE_IN_SCALE, if at(179, 0.0) >= 0.5 { 1.0 } else { 0.0 });
+    }
+    if has(181) {
+        set(slot, TUNE_SCALE_TRANSPOSE, tune_scale_transpose_value(at(181, 0.0).clamp(-7.0, 7.0).round() as i32) as f64);
+    }
+    if let Some((bypass, remove)) = auto_tune_pro_note_edits(state, key, scale) {
+        for k in 0..12 {
+            set(slot, TUNE_NOTE_C + k, if (remove >> k) & 1 != 0 { 0.0 } else { 1.0 });
+            set(slot, TUNE_BYPASS_C + k, if (bypass >> k) & 1 != 0 { 1.0 } else { 0.0 });
+        }
+    }
+    n
 }
 
 // A fresh slot of `kind` with the registry's default parameter values (C++ `makeEffectSlot` minus
@@ -673,7 +1050,15 @@ pub fn make_substitute_slot(entry: &SubstituteEntry, original: Option<&PluginIde
             count += 1;
         }
     }
-    // (named state translators are not run: no Rust translator registry yet)
+    // Named state translators (C++ makeSubstituteSlot): the raw registry's implemented entries
+    // run on the original state; the FabFilter entries are known but not applied yet (their
+    // parameter layouts live with the DSP engines).
+    if original.is_some_and(|o| !o.state.is_empty()) && !entry.translator.is_empty() {
+        let orig = original.unwrap();
+        if let Some(translate) = raw_translator_named(&entry.translator) {
+            count += translate(&orig.state, &mut slot);
+        }
+    }
     if original.is_some_and(|o| !o.state.is_empty()) && lynx_core_d::fl_effects::fl_plugins_for_effect(slot.kind).is_empty() {
         slot.preset_name = original_preset_name(&original.unwrap().state);
     }
@@ -2528,7 +2913,10 @@ pub fn soundtoys_preset_hash(state: &[u8]) -> u64 {
 pub fn soundtoys_state_hash(state: &[u8]) -> Option<u64> {
     const KEY: &[u8] = b"PRESET =";
     let n = state.len();
-    for i in 0..=n.saturating_sub(KEY.len()) {
+    if n < KEY.len() {
+        return None;
+    }
+    for i in 0..=n - KEY.len() {
         if &state[i..i + KEY.len()] == KEY {
             let mut start = i + KEY.len();
             let mut end = start;
@@ -2552,6 +2940,50 @@ pub fn soundtoys_state_hash(state: &[u8]) -> Option<u64> {
         }
     }
     None
+}
+
+/// FNV-1a 64 of a Soundtoys state's encoded payload, skipping what changes on every save: its
+/// length counts, then every character but the last 24 and characters 300..370. 0 = no payload
+/// (or too short to tell). (C++ `soundtoysFingerprint`)
+pub fn soundtoys_fingerprint(state: &[u8]) -> u64 {
+    let Some(at) = find_bytes_str(state, "PRESET =", 0) else { return 0 };
+    let begin = at + 8;
+    let mut end = begin;
+    while end < state.len() && state[end] != b'\r' {
+        end += 1;
+    }
+    if end > begin && state[end - 1] == b';' {
+        end -= 1;
+    }
+    const VOLATILE_FROM: usize = 300;
+    const VOLATILE_TO: usize = 370;
+    const VOLATILE_TAIL: usize = 24;
+    let n = end - begin;
+    if n <= VOLATILE_TAIL {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for k in 0..8 {
+        h = (h ^ ((n >> (8 * k)) & 0xff) as u64).wrapping_mul(0x100000001b3);
+    }
+    for i in 0..n - VOLATILE_TAIL {
+        if i < VOLATILE_FROM || i >= VOLATILE_TO {
+            h = (h ^ state[begin + i] as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// The Soundtoys plug-in a state belongs to: `WIDGET = <name>;` (at most 64 characters, trimmed);
+/// "" when none. (C++ `soundtoysWidget`)
+pub fn soundtoys_widget(state: &[u8]) -> String {
+    let Some(w) = find_bytes_str(state, "WIDGET =", 0) else { return String::new() };
+    let a = w + 8;
+    let mut b = a;
+    while b < state.len() && b - a < 64 && state[b] != b';' && state[b] != b'\r' {
+        b += 1;
+    }
+    trim(&String::from_utf8_lossy(&state[a..b])).to_string()
 }
 
 // --- Pitch corrector key / scale readers & project SubstituteContext ------------------------------
@@ -3022,9 +3454,9 @@ mod tests {
         assert_eq!(c.names, vec!["fabfilterproc2".to_string()]); // "(Stereo)" dropped
 
         // a hidden "#<index>" preset item past the named parameters (round 190is)
-        let (t, errors) = parse_substitute_table("[k]\nnames = X\nlynx = EQ\npreset = #9=0.5; #3=0.25\n");
+        let (t, errors) = parse_substitute_table("[k]\nnames = X\nlynx = EQ\npreset = #9=0.5; #5=0.25\n");
         assert_eq!(errors, 0);
-        assert_eq!(t[0].preset, vec![(9, 0.5), (3, 0.25)]); // EQ names 5 params; both indices named/hidden
+        assert_eq!(t[0].preset, vec![(9, 0.5), (5, 0.25)]); // EQ names 5 params; #5 is the first hidden one
         // every registry kind is nameable (substitute_table_reaches_the_newest_effects)
         for kind in [EffectKind::FacetEq, EffectKind::ApexLimiter] {
             let text = format!("[k]\nnames = X\nlynx = {}\n", lynx_effect_registry::effect_name(kind));
@@ -3087,12 +3519,15 @@ mod tests {
         assert!((slot.params[0] - 0.25).abs() < 1e-6); // Threshold from the XML (over preset 0.75)
         assert!((slot.params[1] - 0.25).abs() < 1e-6); // Ratio from the device default
         assert!((slot.mix - 0.4).abs() < 1e-6); // device default mix 0.5, then the Mix map: 0.8 -> 0.4
-        assert_eq!(slot.preset_name, "Big");
+        // Compressor is an FL effect, so its preset box lists FL's presets: the original's name is not shown.
+        assert_eq!(slot.preset_name, "");
+        assert_eq!(original_preset_name(&identity.state), "Big");
 
         // substitute a plugin slot, then restore it unchanged
         let mut host = EffectSlot::default();
         host.kind = EffectKind::Plugin;
         host.plugin.name = "TestComp".into();
+        host.plugin.id = "TestComp".into();
         host.mix = 0.5;
         host.enabled = false;
         host.sidechain = 4;
@@ -3490,5 +3925,131 @@ mod tests {
         let text = b"WIDGET = Little AlterBoy;\rVERSION = 4;\rPRESET = 0101TEST ;\r";
         assert_eq!(soundtoys_state_hash(text), Some(0xb3c6c15d69b2af7d));
         assert_eq!(soundtoys_state_hash(&[1, 2, 3]), None);
+    }
+
+    // tests/Stoys190kvTests.inc: stoys190kv_fingerprint_ignores_only_the_volatile_fields
+    #[test]
+    fn soundtoys_fingerprint_ignores_only_the_volatile_fields() {
+        fn state(widget: &str, payload: &[u8]) -> Vec<u8> {
+            let mut s = format!("WIDGET = {widget};\rVERSION = 4;\rSAVED_BY_VERSION = 5.5.5;\rBUILDNUM = 19885;\rPRESET =").into_bytes();
+            s.extend_from_slice(payload);
+            s.extend_from_slice(b";\r");
+            s
+        }
+        fn payload(n: usize, mut seed: u32) -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (0x30 + ((seed >> 20) & 63)) as u8
+                })
+                .collect()
+        }
+        fn flip(v: u8) -> u8 {
+            if v == b'1' { b'2' } else { b'1' }
+        }
+        let p = payload(900, 7);
+        let fp = soundtoys_fingerprint(&state("EchoBoy", &p));
+        assert_ne!(fp, 0);
+        // the volatile fields: characters 300..370 and the last 24
+        let mut q = p.clone();
+        for at in [300, 369, 900 - 24, 899] {
+            q[at] = flip(q[at]);
+        }
+        assert_eq!(soundtoys_fingerprint(&state("EchoBoy", &q)), fp);
+        for at in [0, 10, 299, 370, 900 - 25] {
+            let mut r = p.clone();
+            r[at] = flip(r[at]);
+            assert_ne!(soundtoys_fingerprint(&state("EchoBoy", &r)), fp);
+        }
+        let mut longer = p.clone();
+        longer.push(b'0');
+        assert_ne!(soundtoys_fingerprint(&state("EchoBoy", &longer)), fp); // the length counts
+        assert_eq!(soundtoys_fingerprint(&state("EchoBoy", &p[..20])), 0); // no character outside the tail
+        assert_eq!(soundtoys_fingerprint(b"<?xml version=\"1.0\"?><state/>"), 0);
+    }
+
+    // C++ PluginSubstitutes.cpp rawTranslatorNamed / FabFilterStates.cpp translatorNamed:
+    // every name is known to the parser; only the pure entries are applied.
+    #[test]
+    fn translator_registry_names_and_parser_validation() {
+        assert_eq!(RAW_TRANSLATOR_NAMES.len(), 50);
+        assert_eq!(FABFILTER_TRANSLATOR_NAMES.len(), 9);
+        assert!(translator_known("waves-rcomp") && translator_known("pro-c3") && translator_known("fresh-air"));
+        assert!(!translator_known("bogus-translator"));
+        assert!(raw_translator_named("fresh-air").is_some());
+        assert!(raw_translator_named("auto-tune-pro").is_some());
+        assert!(raw_translator_named("waves-tune").is_some());
+        assert!(raw_translator_named("soundtoys-echoboy").is_some());
+        assert!(raw_translator_named("waves-rcomp").is_none()); // known, not applied yet
+        let (entries, errors) = parse_substitute_table(
+            "[a]\nlynx = Aether\ntranslate = fresh-air\n[b]\nlynx = Aether\ntranslate = bogus-translator\n[c]\nlynx = Aether\ntranslate = pro-q4\n",
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].translator, "fresh-air");
+        assert_eq!(entries[1].translator, ""); // unknown name: rejected, counted
+        assert_eq!(entries[2].translator, "pro-q4"); // FabFilter name: kept, not applied
+        assert_eq!(errors, 1);
+    }
+
+    // tests/Substitutes113Tests.inc: fresh_air_amounts_become_a_gentle_air_band_round113
+    #[test]
+    fn fresh_air_translator_round113() {
+        let mut state = vec![0u8; 2530];
+        state[0..4].copy_from_slice(&1u32.to_le_bytes());
+        state[4..8].copy_from_slice(&2522u32.to_le_bytes());
+        state[1290..1294].copy_from_slice(&0.488f32.to_le_bytes());
+        state[1294..1298].copy_from_slice(&0.374f32.to_le_bytes());
+        let mut entry = SubstituteEntry::default();
+        entry.effect = EffectKind::Aether;
+        entry.translator = "fresh-air".to_string();
+        let identity = PluginIdentity { state, ..Default::default() };
+        let (slot, count) = make_substitute_slot(&entry, Some(&identity));
+        assert_eq!(count, 3);
+        assert_eq!(slot.params[7], 1.0); // dynamic
+        assert!((slot.params[8] - 0.488).abs() < 1e-6 && (slot.params[9] - 0.374).abs() < 1e-6);
+        assert_eq!(slot.params[0], 0.0); // air
+        assert_eq!(slot.params[2], 0.0); // harmonics
+        assert!((slot.params[6] - 0.5).abs() < 1e-6); // output: Trim 0 dB
+        // wrong slot kind: unchanged
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        assert_eq!(translate_fresh_air(&identity.state, &mut other), 0);
+    }
+
+    // C++ translateAutoTunePro (round 127 controls) + translateWavesTune (round 120):
+    // key/scale from the state, retune law 400*v^2 back to ms.
+    #[test]
+    fn pitch_corrector_translators_round120_127() {
+        // Auto-Tune Pro: key 4 (E), scale Minor, X4 retune 400 ms -> retune 1.0, X61 humanize 50
+        let enc = juce_encode(b"<Parameter X4=\"400\"/><Parameter X61=\"50\"/>");
+        let mut state = auto_tune_state_xml(4, 1);
+        let at = state.windows(b"ParamsData=\"".len()).position(|w| w == b"ParamsData=\"").unwrap();
+        let close = state[at + 12..].iter().position(|&b| b == b'"').unwrap();
+        state.splice(at + 12..at + 12 + close, enc.bytes());
+        let identity = PluginIdentity { state: state.clone(), ..Default::default() };
+        let mut entry = SubstituteEntry::default();
+        entry.effect = EffectKind::LynxTune;
+        entry.translator = "auto-tune-pro".to_string();
+        let (slot, count) = make_substitute_slot(&entry, Some(&identity));
+        assert_eq!((slot.params[TUNE_KEY] * 11.0).round() as i32, 4);
+        assert_eq!((slot.params[TUNE_SCALE] * 13.0).round() as i32, VocalScale::Minor as i32);
+        assert!((slot.params[TUNE_RETUNE] - (((1.36f64 * 400.0 - 3.0).min(400.0)) / 400.0).sqrt() as f32).abs() < 1e-6);
+        assert!((slot.params[TUNE_HUMANIZE] - 0.5).abs() < 1e-6);
+        assert!(count >= 4);
+
+        // Waves Tune: E natural minor from its own state; the waves-law hidden param is set
+        const NATURAL_MINOR: &str = "0x00x0x00x0x";
+        let wt = waves_tune_component(4, NATURAL_MINOR, 4, NATURAL_MINOR, "SETUP_A");
+        entry.translator = "waves-tune".to_string();
+        let identity = PluginIdentity { state: wt, ..Default::default() };
+        let (slot, count) = make_substitute_slot(&entry, Some(&identity));
+        assert_eq!((slot.params[TUNE_KEY] * 11.0).round() as i32, 4);
+        assert_eq!((slot.params[TUNE_SCALE] * 13.0).round() as i32, VocalScale::Minor as i32);
+        assert_eq!(slot.params[TUNE_WAVES_LAW], 1.0);
+        assert!(count >= 2);
+        // a state with no readable key: nothing translated
+        let mut plain = make_effect_slot(EffectKind::LynxTune);
+        let before = plain.params;
+        assert_eq!(translate_auto_tune_pro(b"nothing", &mut plain), 0);
+        assert_eq!(plain.params, before);
     }
 }

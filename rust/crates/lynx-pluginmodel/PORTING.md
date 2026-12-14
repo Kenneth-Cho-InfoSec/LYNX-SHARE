@@ -38,6 +38,27 @@
   5-byte literal `b"LXM X"`, so it rejected every state; the container parser
   now accepts real `LXMX` states (the `stateparams.rs` vector's `LXM ` header
   is rejected by C++ and by the parser alike).
+- `StateParams.cpp`'s `Table::with` (writing a control back into the state) ->
+  `src/pluginlayout_state.rs`, exposed as `effectstate::state_with` /
+  `pluginlayout::state_with` (with `state_read` as the matching `Table::get`):
+  Maximus, Multiband Delay, EQUO, Convolver, Vocodex and Love Philter. Love
+  Philter also gained C++'s `Doc` setters and `writeDoc` (the document is
+  re-serialised as stored-block zlib through `lynx-formats`). Fruity Delay
+  Bank's write side is in `pluginlayout.rs` (`delay_bank_with`, with the
+  `fldbank::parse`/`serialise` pair it needs, version 15 times rescaled).
+- Hidden parameters with a panel control (`Effects.h`
+  `kHiddenWithControl` / `hiddenEffectParamIndex` / `hiddenEffectParamName`) ->
+  `pluginlayout::hidden_param_index` / `hidden_param_name`. Ridge Strip's "32C
+  voicing" sits at `mixsuite::ridge::h32` = 92 while the effect info lists 85
+  parameters: that gap is C++'s (the fixed `EffectParams` array), not a port
+  error, and the C++ `static_assert` ties 92 to the 32C scales that follow.
+- `StateParams.cpp`'s `Table::text` (the value as the editor shows it) ->
+  `src/pluginlayout_state.rs`, exposed as `effectstate::state_text` /
+  `pluginlayout::state_text`: Maximus (with its time / gain / ms helpers),
+  Multiband Delay (with `panText`), EQUO, Convolver, Vocodex and Love Philter.
+  Fruity Delay Bank's text (`fldbank::controlText` / `globalText`, plus its
+  option/global texts) is in `pluginlayout.rs` behind `state_text_in_state`,
+  which passes the slot state the C++ text uses as context.
 - Unified effect schema -> `src/effectschema.rs`, using
   `lynx-effect-registry`: `effect_schema(kind)` merges the registry's own
   parameters (name, 0..1 range, default) with the state controls, and
@@ -110,6 +131,15 @@ are committed Rust source.
   conditions and generated-only mode.
 - `tests/stateparams.rs`: six effect states with every control's expected
   value from the C++ reference.
+- `tests/state_with.rs`: the write side for Maximus, Multiband Delay, EQUO,
+  Convolver, Vocodex and Love Philter, as an FNV-1a hash of every control's
+  write, read-back, text and written state against the C++ reference (the
+  C++-built states are in `tests/data`), plus the Fruity Delay Bank block.
+- `tests/state_sweep.rs`: the full sweep for all seven state-backed effects
+  (including Fruity Delay Bank): for every control at its minimum, default,
+  maximum and midpoint, text -> with -> get -> text must round-trip, the write
+  must be idempotent, and the per-effect FNV-1a hash must equal the C++
+  `stateparams::Table` dumper's (recomputed from `liblynx_core.a`).
 - `tests/generated_only.rs`: the generated-page switch in isolation.
 - `tests/layout_checksums.rs`: FNV-1a checksums of every effect, instrument and
   special layout against the values computed from the C++ reference dump.
@@ -124,7 +154,9 @@ are committed Rust source.
   through the `lynx-core-d` parsers (mix fallback, option clamps, inverted
   Draft, switch bytes, install-data trailer) and the parsers'
   reject-to-default paths.
-- Unit tests in `src/pluginlayout_state.rs`: Convolver through
+- Unit tests in `src/pluginlayout_state.rs` for the text side: `panText`, Maximus
+  (frequency / slope / time / gain / band fields), and the Multiband Delay, EQUO,
+  Convolver, Vocodex and Love Philter value strings. Also: Convolver through
   `lynx-fx`'s parser (every `State` field, version-10 four-knob default,
   embedded WAV, the 0xff path-length escape, every container/FL-state
   prefix truncation rejecting) and the full Love Philter `Doc` (stored-zlib

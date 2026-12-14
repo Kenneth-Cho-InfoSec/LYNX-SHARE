@@ -4,7 +4,7 @@ Owned C++ sources: `src/ui/Time*`, `Tempo*`, `Transport*`, `Toolbar*`, `Status*`
 display files (`WideMeterPaint.h`, `DynamicsDisplays.*`, `DesignDisplays.inc`). There are no `Time*`,
 `Transport*` or `Status*` files in `src/ui`; the time display lives in `Toolbar.cpp`.
 
-`cargo test -p lynx-ui-n` is green (72 tests).
+`cargo test -p lynx-ui-n` is green (118 tests).
 
 ## Ported
 
@@ -73,16 +73,23 @@ loop); and the Stop / Space / Shift+Space / play-button targets, plus the W-to-s
 state, the working-time text, the Link text and its drop-down, the master pitch texts (cents / Hz and the
 cents <-> Hz tuning), the master slider rail, its value, dB text and meter falloff, the launch-quantisation
 names, the "Last saved" status text, the MIDI activity light's update and beat blink, the chord panel's empty
-test, the CPU panel's smoothing, history, refresh ticks, peak-mark x and right-click menu.
-`performance_meter`: the bar/graph geometry, the paint-change signature, the realtime underrun state/count
-and the glitch/peak-mark change test.
+test, the CPU panel's smoothing, history, refresh ticks, peak-mark x and right-click menu. The key panel's
+pure part is here too: when Live's three-part box shows, the hovered part, each part's hint (and the key
+menu's), and the "No scale" / "Key" / "none" text each look paints without a key.
+`performance_meter`: the bar/graph geometry, the paint-change signature, the realtime underrun state/count,
+the glitch/peak-mark change test, and the hint strip's text / value / menu flag for the CPU, RAM and
+polyphony areas (smart tip, underruns, missed blocks, heaviest plugins, dropout and driver tips, peak, the
+live/ahead split and the graph note).
 
 ### Output monitor (`src/ui/Toolbar.cpp`)
 `output_monitor`: the scope's silence floor and NaN guard, the meter's fast attack / smooth fall, one-second
 hold, two-second clip light, per-side bars and peak values, the silence that stops the repaints, the
 settled picture, the long view's timed column scroll, the spectrum's Hann window, radix-2 FFT, magnitudes,
 log-band edges and folding with its fast-up / smooth-fall ballistics, the overlay's wanted test and frame
-bookkeeping, the right-click menu rows, and the three display modes.
+bookkeeping, the right-click menu rows, the three display modes, the stereo bars / peak-value geometry and
+their split, the dB scale under the pointer, the hint strip's three areas, the press handling (values reset /
+next display / menu) and the snapshot side and scope setters. Checks from `DetailsShot190kn.inc` and
+`DetailsShot190mv.inc`.
 
 ### Toolbar gestures (`src/ui/Toolbar.cpp`)
 `toolbar_gestures`: the press / release state machines of the output monitor, the Link toggle, the key panel,
@@ -98,6 +105,14 @@ calls, newest value and indexed access. Tests from `tests/U190klTests.inc`.
 - `dynamics_displays` from `DynamicsDisplays.{h,cpp}`: the rolling meter history, the live / painted display
   lists, the dB and log-frequency mapping, the crossover hit tests and the painted value texts.
 - `design_displays` entries in `dynamics_displays`: which designed displays exist and which are live.
+- `dynamics_displays` paint geometry as data (the rest of `DynamicsDisplays.cpp` short of the
+  `juce::Graphics` calls): `crossover_value_at` with the shared Prism/Ember 30 Hz … 18 kHz log law
+  (`crossover_hz` / `crossover_value`), the `crestsceq` / `emberbands` ids in `paint_handles`
+  (emberbands only for an Ember slot, neither live), the frequency tick list, band edges / areas,
+  a Prism band's live gain and gain bar and both band alphas, the ±24 / ±18 dB response-curve points,
+  the `grhistory` fill/line polygons and threshold line, and the `crestmeters` columns with their
+  dB scale and the `levels` rows (clip/mid/low bands). The slot-side values (band counts, crossover
+  frequencies, threshold dB, meter reads) stay with the host / DSP crates and are passed in.
 
 ## Reused from other crates
 
@@ -126,6 +141,8 @@ names.
 - `TempoDetectionDialog`: the JUCE window (the button outcomes and the range re-detection through the sample
   are ported).
 - `TempoTapper`: the tool window's JUCE wiring (the engine edits are behind `TapperHost`).
-- `DynamicsDisplays.cpp` / `DesignDisplays.inc`: the `juce::Graphics` paints (their mapping and hit-test helpers are ported).
+- `DynamicsDisplays.cpp` / `DesignDisplays.inc`: the `juce::Graphics` paints (their mapping, hit-test and
+  band/meter/history geometry helpers are ported; the Prism/Ember/crest slot reads that feed them stay
+  with the DSP crates).
 
 The JUCE components, windows and every final `juce::Graphics` call stay in the host as glue.

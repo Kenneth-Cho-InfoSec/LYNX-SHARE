@@ -448,7 +448,8 @@ mod tests {
         assert_eq!(at0.len(), 5);
         assert_eq!(at0[0].param, 8);
         let at_half = mapping(DUCK, 0.5);
-        assert!(at_half[0].value > at0[0].value, "threshold moves down (value up)");
+        // the raw threshold goes from 0 dB to -24 dB, and the normalised value follows it down
+        assert!(at_half[0].value < at0[0].value, "threshold moves down");
         // Bass writes Facet's band 1 shelf + band 3 bell + Output.
         let bass = mapping(BASS, 0.5);
         assert_eq!(bass.len(), 7);

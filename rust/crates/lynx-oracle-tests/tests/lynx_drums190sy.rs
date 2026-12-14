@@ -172,40 +172,45 @@ impl OldDrum {
         let pitch_decay = self.pitch_decay;
         // compute following C++ order, working on locals copied from the voice
         let mut out = 0.0f32;
-        {
-            let v = &mut self.voices[vi];
-            match kind {
-                DrumKind::Kick => {
-                    let hz = (45.0 + 110.0 * v.pitch_env) * v.pitch_ratio;
-                    v.phase += TWO_PI * hz / sr;
-                    out = v.phase.sin() as f32 * v.level;
-                }
-                DrumKind::Snare => {
+        match kind {
+            DrumKind::Kick => {
+                let v = &mut self.voices[vi];
+                let hz = (45.0 + 110.0 * v.pitch_env) * v.pitch_ratio;
+                v.phase += TWO_PI * hz / sr;
+                out = v.phase.sin() as f32 * v.level;
+            }
+            DrumKind::Snare => {
+                let tone = {
+                    let v = &mut self.voices[vi];
                     let hz = (180.0 + 60.0 * v.pitch_env) * v.pitch_ratio;
                     v.phase += TWO_PI * hz / sr;
-                    let tone = v.phase.sin() as f32 * v.pitch_env as f32;
-                    let n = self.noise_next();
-                    let v = &mut self.voices[vi];
-                    let noise = high_pass(v, n);
-                    out = (0.5f32 * tone + 0.7f32 * noise) * v.level;
-                }
-                DrumKind::Hat => {
-                    let n = self.noise_next();
-                    let v = &mut self.voices[vi];
-                    out = 0.8 * high_pass(v, n) * v.level;
-                }
-                DrumKind::Clap => {
-                    let ms = v.age as f64 * 1000.0 / sr;
-                    let burst = if ms < 30.0 { (-(ms % 10.0) / 2.0).exp() as f32 } else { 1.0 };
-                    let n = self.noise_next();
-                    let v = &mut self.voices[vi];
-                    out = 0.8 * band_pass(v, n) * v.level * burst;
-                }
+                    v.phase.sin() as f32 * v.pitch_env as f32
+                };
+                let n = self.noise_next();
+                let v = &mut self.voices[vi];
+                let noise = high_pass(v, n);
+                out = (0.5f32 * tone + 0.7f32 * noise) * v.level;
             }
-            v.level *= decay;
-            v.pitch_env *= pitch_decay;
-            v.age += 1;
+            DrumKind::Hat => {
+                let n = self.noise_next();
+                let v = &mut self.voices[vi];
+                out = 0.8 * high_pass(v, n) * v.level;
+            }
+            DrumKind::Clap => {
+                let burst = {
+                    let v = &self.voices[vi];
+                    let ms = v.age as f64 * 1000.0 / sr;
+                    if ms < 30.0 { (-(ms % 10.0) / 2.0).exp() as f32 } else { 1.0 }
+                };
+                let n = self.noise_next();
+                let v = &mut self.voices[vi];
+                out = 0.8 * band_pass(v, n) * v.level * burst;
+            }
         }
+        let v = &mut self.voices[vi];
+        v.level *= decay;
+        v.pitch_env *= pitch_decay;
+        v.age += 1;
         out
     }
     fn noise_next(&mut self) -> f32 {
@@ -244,12 +249,15 @@ const HITS: &[Hit] = &[
     Hit { at: 30000, velocity: 1.0, pan: 0.0, cents: 0.0 },
 ];
 
-fn render_with<F: FnMut(&Hit), G: FnMut(&mut [f32], &mut [f32])>(
-    length: usize,
-    block: usize,
-    mut play: F,
-    mut render: G,
-) -> Vec<f32> {
+enum Step<'a> {
+    Hit(&'a Hit),
+    Block(&'a mut [f32], &'a mut [f32]),
+}
+
+fn render_with<F>(length: usize, block: usize, mut step: F) -> Vec<f32>
+where
+    F: for<'a> FnMut(Step<'a>),
+{
     let mut out = vec![0.0f32; length * 2];
     let mut l = vec![0.0f32; block];
     let mut r = vec![0.0f32; block];
@@ -258,7 +266,7 @@ fn render_with<F: FnMut(&Hit), G: FnMut(&mut [f32], &mut [f32])>(
     while pos < length {
         let n = block.min(length - pos);
         while next < HITS.len() && HITS[next].at < pos + n {
-            play(&HITS[next]);
+            step(Step::Hit(&HITS[next]));
             next += 1;
         }
         for x in l.iter_mut() {
@@ -267,7 +275,7 @@ fn render_with<F: FnMut(&Hit), G: FnMut(&mut [f32], &mut [f32])>(
         for x in r.iter_mut() {
             *x = 0.0;
         }
-        render(&mut l[..n], &mut r[..n]);
+        step(Step::Block(&mut l[..n], &mut r[..n]));
         for i in 0..n {
             out[2 * (pos + i)] = l[i];
             out[2 * (pos + i) + 1] = r[i];
@@ -280,15 +288,13 @@ fn render_with<F: FnMut(&Hit), G: FnMut(&mut [f32], &mut [f32])>(
 fn old_render(kind: DrumKind, rate: f64, length: usize, block: usize) -> Vec<f32> {
     let mut d = OldDrum::new(kind);
     d.prepare(rate);
-    render_with(
-        length,
-        block,
-        |h| {
+    render_with(length, block, |step| match step {
+        Step::Hit(h) => {
             d.set_next(h.pan, h.cents);
             d.note_on(h.velocity);
-        },
-        |l, r| d.render(l, r, 0.8, 0.7),
-    )
+        }
+        Step::Block(l, r) => d.render(l, r, 0.8, 0.7),
+    })
 }
 
 // mode 0: no configure; 1: configured from empty values; 2: configured with defaults written out
@@ -315,15 +321,13 @@ fn new_render(kind: DrumKind, rate: f64, length: usize, block: usize, mode: i32,
         d.configure(m);
     }
     d.prepare(rate);
-    render_with(
-        length,
-        block,
-        |h| {
+    render_with(length, block, |step| match step {
+        Step::Hit(h) => {
             d.set_next_note_expression(h.pan, h.cents);
             d.note_on(h.velocity);
-        },
-        |l, r| d.render(l, r, 0.8, 0.7),
-    )
+        }
+        Step::Block(l, r) => d.render(l, r, 0.8, 0.7),
+    })
 }
 
 fn bit_identical(a: &[f32], b: &[f32]) -> bool {

@@ -303,14 +303,16 @@ mod tests {
         assert_eq!(sakura_bank().len(), 16);
         assert_eq!(drumaxx_bank().len(), 3);
         assert_eq!(drum_synth_bank().len(), 2);
+        // The bank writes the instrument's sound only (DrumBanks.cpp): the channel's kind is not changed.
         let mut ch = ChannelDef::default();
         (fruit_kick_bank()[0].apply)(&mut ch);
-        assert_eq!(ch.instrument, InstrumentKind::Fruitkick);
+        assert_eq!(ch.instrument, InstrumentKind::Synth);
         assert_eq!(ch.plugin_state.vec().len(), 28);
         let mut ch = ChannelDef::default();
         (drumpad_bank()[0].apply)(&mut ch);
-        assert_eq!(ch.instrument, InstrumentKind::Drumpad);
+        assert_eq!(ch.instrument, InstrumentKind::Synth);
         assert_eq!(ch.model_params.len(), 38);
-        assert_eq!((plucked_bank()[0].tags.clone()), vec!["pluck".to_owned(), "string".to_owned()]);
+        // tagsOf keeps the category first and does not de-duplicate the extra tags (DrumBanks.cpp)
+        assert_eq!(plucked_bank()[0].tags.clone(), vec!["pluck".to_owned(), "string".to_owned(), "pluck".to_owned()]);
     }
 }

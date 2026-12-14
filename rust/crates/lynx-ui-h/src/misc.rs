@@ -12,6 +12,41 @@ pub const PREFERRED_HEIGHT: i32 = 360;
 
 /// The Gate knob's maximum: "Off" (no gate).
 pub const GATE_OFF: i32 = 1446;
+
+/// An integer control shown as a number, 0 as "--" (C++ `countSpec`): FL's empty number boxes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountSpec {
+    pub name: String,
+    pub maximum: i32,
+    pub default_value: i32,
+}
+
+impl CountSpec {
+    pub fn new(name: &str, maximum: i32, default_value: i32) -> Self {
+        Self { name: name.to_owned(), maximum, default_value }
+    }
+
+    /// The drag distance that sweeps the range: 5 px a value, kept 60…400.
+    pub fn pixels_for_range(&self) -> f64 {
+        (5.0 * self.maximum as f64).clamp(60.0, 400.0)
+    }
+
+    /// The shown text: `custom` when the control has its own (a note name), else the number, 0 as "--".
+    pub fn text(&self, v: f64, custom: Option<&dyn Fn(i32) -> String>) -> String {
+        let i = v.round() as i32;
+        match custom {
+            Some(f) => f(i),
+            None if i == 0 => "--".into(),
+            None => i.to_string(),
+        }
+    }
+
+    /// Reads typed text: its digits (a unit or a sign is dropped); no digit reads as 0.
+    pub fn parse(&self, typed: &str) -> f64 {
+        let digits: String = typed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() { 0.0 } else { digits.parse().unwrap_or(0.0) }
+    }
+}
 /// FL's time-knob scale (Gate and Shift).
 pub fn fl_time_knob_beats(v: i32) -> f64 {
     if v <= 0 {
@@ -590,5 +625,51 @@ mod tests {
         assert_eq!(pick, Some(RootKeyboardAction::Pick(60)));
         kb.mouse_exit();
         assert_eq!(kb.hover, -1);
+    }
+
+    #[test]
+    fn keyboard_edges_and_region_state() {
+        // a zero-width keyboard: the ruler saturates, no key is hit
+        assert_eq!(key_at_x(-1.0, 0.0), 0);
+        assert_eq!(key_at_x(1.0, 0.0), 127);
+        assert_eq!(key_at(0.0, 0.0, 0.0, 60.0, true), -1);
+        // the ruler strip and the region bar
+        assert_eq!(ruler_rect(100.0, false), None);
+        assert_eq!(ruler_rect(100.0, true), Some(RectF::new(0.0, 0.0, 100.0, 7.0)));
+        let bar = region_bar_rect(750.0, 0, 127);
+        assert_eq!(bar.y, 1.0);
+        assert!(bar.x <= 0.0 && bar.w > 700.0);
+        assert!(region_bar_rect(750.0, 60, 60).w >= 2.0);
+        // out-of-range keys draw nothing
+        assert!(white_key_rect(-1, 750.0, 60.0, true).is_none());
+        assert!(white_key_rect(128, 750.0, 60.0, true).is_none());
+        assert!(black_key_rect(128, 750.0, 60.0, true).is_none());
+        // the setters report a change once
+        let mut kb = RootKeyboardState::new(false);
+        kb.set_root(72);
+        assert_eq!(kb.root, 72);
+        assert!(!kb.set_region(0, 127)); // the initial region
+        assert!(kb.set_region(24, 96));
+        assert!(!kb.set_region(24, 96));
+        assert_eq!((kb.region_low, kb.region_high), (24, 96));
+        assert_eq!(kb.mouse_double_click(1.0), None); // no region callback
+    }
+
+    #[test]
+    fn count_spec_shows_and_reads_fls_numbers() {
+        let s = CountSpec::new("Maximum polyphony", 64, 0);
+        assert_eq!(s.pixels_for_range(), 320.0);
+        assert_eq!(CountSpec::new("n", 4, 0).pixels_for_range(), 60.0); // the 60 px floor
+        assert_eq!(CountSpec::new("n", 200, 0).pixels_for_range(), 400.0); // the 400 px ceiling
+        assert_eq!(s.text(0.0, None), "--");
+        assert_eq!(s.text(3.4, None), "3");
+        assert_eq!(s.text(3.6, None), "4");
+        let note = |v: i32| format!("C{v}");
+        assert_eq!(s.text(5.0, Some(&note)), "C5");
+        assert_eq!(s.parse("12 steps"), 12.0);
+        assert_eq!(s.parse("-7"), 7.0); // a sign is not a digit
+        assert_eq!(s.parse("1,5"), 15.0);
+        assert_eq!(s.parse("none"), 0.0);
+        assert_eq!(s.parse("999999999999999999999999"), 1e24); // a large number still reads
     }
 }

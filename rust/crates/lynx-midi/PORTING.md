@@ -8,9 +8,10 @@ Port of the MIDI sources that need no UI, with the key and scale helpers they us
 |---|---|---|
 | `src/midi_import.rs` | `src/core/MidiImport.{h,cpp}` | track / channel / controller selection, zero-velocity notes, JUCE-style note pairing, groups, MIDI Out import lanes, tempo lane, key markers, piano-roll and whole-file import |
 | `src/midi_file_io.rs` | `src/engine/MidiFileIo.{h,cpp}` | own SMF reader/writer (VLQ, running status, meta events, sysex / escape, all channel messages, tempo map, time and key signatures, track names), JUCE's track preparation, project and channel import, pattern/song export, arrangement notes |
-| `src/keyregions.rs` | `src/core/KeyRegions.h`, `src/core/ProjectKey.h`, `src/core/NoteTools` scale table, `src/core/FlpImport.cpp` / `FlpExport.cpp` key markers, `src/ui/PianoRollComponent.cpp` key menu / degree ghost state | FL reference scales, LYNX's own scale list, project key, key markers/regions/spans, MIDI key signatures and `Key: <name>` marker text, key changes and song key markers, FL mask fields, degree chords/numerals, grid clip keys, loop shift, clip retuning on a key change, `.flp` key-marker fields through `lynx-formats`' FLP model, key-menu and chord-ghost state, menu/stamp action state machine |
-| `src/notetools.rs` | `src/core/NoteTools.{h,cpp}` scale helpers | `inScale`, `snapToScale`, `stepOnScale`, `snapNotesToScale`, `moveKeysOnScale`, `KeyRows` (`keyRows`, `keyRowsOf`, `step`) |
+| `src/keyregions.rs` | `src/core/KeyRegions.h`, `src/core/ProjectKey.h`, `src/core/NoteTools` scale table, `src/core/FlpImport.cpp` / `FlpExport.cpp` key markers, `src/ui/PianoRollComponent.cpp` key menu / degree ghost state | FL reference scales, LYNX's own scale list, project key, key markers/regions/spans, MIDI key signatures and `Key: <name>` marker text, key changes and song key markers, FL mask fields, degree chords/numerals, grid clip keys, loop shift, clip retuning on a key change, `.flp` key-marker fields through `lynx-formats`' FLP model, key-menu and chord-ghost state, menu/stamp action state machine, and `KeyGuess.h` ("guess from notes": pitched-channel filter, length-weighted pitch-class histogram, scored candidates over the common scales) |
+| `src/notetools.rs` | `src/core/NoteTools.{h,cpp}` scale helpers | `inScale`, `snapToScale`, `stepOnScale`, `snapNotesToScale`, `moveKeysOnScale`, `KeyRows` (`keyRows`, `keyRowsOf`, `step`), `generalMidiDrumName`, `euclideanHit` |
 | `src/midi_out.rs` | `src/core/MidiOut.cpp` `MidiOutDevice`, `makeInstrument`, `requestReset` | the engine-facing MIDI Out `Instrument` on `lynx-instruments`: knob / program / reset message generation, automation-forced controls, pan / volume / pitch levels, hardware-port note and controller queue |
+| `src/midigen.rs` | `src/core/MidiGenerate.{h,cpp}` pure logic | Rhythm (pattern count / unranking, accented, split and repeated hits), Seed (seeded random notes, voices, scale), Shape (level interpolation, rate, tie, density, jitter, scale snap), Stacks (chord bank, the LYNX bank, `.stacks` reader, degree keys, inversions, chord names, sequence playback), Euclidean, the tool chooser, and range replacement. The settings structs and their text encoding are `lynx-core::midigen` (`MidiGenerateOptions.h`). |
 | `src/safewrite.rs` | `src/engine/SafeWrite.h` | checked write: temporary file beside the target, every write checked, flush + fsync, size check, then the move; translated reasons; handed stream (`writeWithHandedStream`), `CheckedFileStream`, `copyFile`, `writeText` |
 
 Dependencies: `lynx-core` (song model, MIDI Out state, note names), `lynx-formats` (the FLP
@@ -47,10 +48,15 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
 - The MIDI Out device is a single-threaded Rust model (no C++ atomics / heap snapshot):
   `configure` takes the channel state, and `take_midi_messages` produces the same messages
   in FL's order.
+- MIDI Out keeps the full `i32` control range: the wanted / sent values are `i64`, so
+  `i32::MIN` is a real value and not the "unset" marker. A live pitch whose scaled bend does
+  not fit an `int` falls back to the centre (the C++ cast would overflow). With "Send pan,
+  volume and pitch" off, a reset sends the pan / volume / bend levels but not the pitch
+  bend range RPN.
 
 ## Tests
 
-`cargo test -p lynx-midi` runs 63 unit tests and 7 integration tests, all green:
+`cargo test -p lynx-midi` runs 83 unit tests and 23 integration tests, all green:
 
 - MIDI import: `midi_import_selection` (Rea146b), `midi_tempos_become_tempo_events`,
   `event_lane_takes_the_chosen_controller` (Issues178a), `midi_out_channels_fill_fls_lanes`
@@ -80,7 +86,19 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   `flp_project_lookup_and_project_key`, `flp_key_markers_round_trip_through_the_reader_and_writer`,
   `key_menu_state`, `degree_ghost_state`, `select_root_and_scale`, `snap_toggle_and_apply`,
   `scale_snap_and_steps`, `snapping_notes_uses_valid_sorted_indices`, `key_rows_fold_and_step`,
-  `song_key_markers_follow_the_clips` (KeyRegions190nu)
+  `song_key_markers_follow_the_clips` (KeyRegions190nu),
+  `keyguess_major_minor_modes`, `keyguess_edges`, `keyguess_short_names` (KeyGuess184a: C major /
+  A minor / D Dorian / G Mixolydian / E harmonic minor tops, drums-only and wrong-note edges,
+  muted notes skipped, held-note weighting, short scale names),
+  `keyguess_random_invariants`, `keyguess_uniform_ties_are_stable`,
+  `keyguess_extreme_keys_do_not_overflow` (160 seeded random songs: pitched channels, histogram
+  keys/total recomputed from a snapshot, deterministic guesses, song unchanged, all 120 common
+  candidates with recounts and finite scores, stable tie order; uniform pitch classes; extreme keys)
+- MIDI generators (round 190fm): `rhythm_patterns`, `rhythm_writes_the_pattern`,
+  `seed_random_notes`, `shape_follows_the_levels`, `stacks_chords`, `stacks_user_chord_bank`,
+  `euclid_and_generate`, `generate_replaces_the_range`, `defaults_match_the_cpp_oracle` (the
+  exact notes of the defaults, dumped from the C++ build: seed, shape, stacks, euclid, rhythm
+  and the C chord name)
 - SafeWrite: `reasons_are_translated`, `a_good_write_replaces_the_target`,
   `a_failed_write_leaves_the_target_untouched`, `an_unwritable_folder_is_reported`,
   `text_line_endings_follow_juce`, `a_handed_writer_may_seek_back_to_its_header`,
@@ -102,6 +120,10 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
 - `moveKeysOnScale` and the marker/key helpers use safe index checks where the C++ assumes
   valid indices.
 - `loadSong` takes a path; there is no UI file chooser here.
+- `midigen::write_generated` has a local `replace_notes`: `miditools::replaceNotes` is in
+  `lynx-core-h`, which depends on this crate, so the dependency cannot point back.
+- The generator panels and the project's `midiGenerate` wiring stay in the editors; the
+  settings model and its saved text are in `lynx-core::midigen`.
 - MidiTools and MidiSync are separate editor / engine modules, not part of this crate; their
   `.inc` cases stay in the crates that own them.
 - `midi_out_reads_every_fl_preset` still needs FL's installed preset folder for its

@@ -560,8 +560,8 @@ mod tests {
             ..CurveEditorState::default()
         };
 
-        // Click on empty middle adds a point and starts dragging.
-        let mid = to_screen(area, 0.5, 0.5);
+        // Click on an empty spot (away from the tension handle at the middle) adds a point and starts dragging.
+        let mid = to_screen(area, 0.25, 0.5);
         assert!(ed.mouse_down(area, mid, false, false));
         assert_eq!(ed.envelope.points.len(), 3);
         assert_eq!(ed.dragging, Some(1));

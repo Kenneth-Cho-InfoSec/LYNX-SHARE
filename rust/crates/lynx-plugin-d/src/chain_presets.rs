@@ -306,7 +306,8 @@ mod tests {
         assert!(apply(&mut song, 1, list.first().unwrap()));
         assert_eq!(song.mixer.vec()[1].effects.vec(), slots(list.first().unwrap()).as_slice());
         assert_eq!(song.mixer.vec()[1].chain_preset, list.first().unwrap().name);
-        assert!(!apply(&mut song, 7, preset) && !apply(&mut song, -1, preset));
+        let past_the_end = song.mixer.size() as i32;
+        assert!(!apply(&mut song, past_the_end, preset) && !apply(&mut song, -1, preset));
 
         // a user's preset keeps the slots, Blend and name, nothing of the strip
         song.mixer.edit()[1].chain_blend = 0.65;

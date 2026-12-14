@@ -106,7 +106,8 @@ pub fn simple_name_area(bar: (i32, i32, i32, i32), strip_y: i32, strip_height: i
             continue;
         }
         if c.x <= centre && c.right >= centre {
-            left_edge = right_edge = centre;
+            left_edge = centre;
+            right_edge = centre;
             break;
         }
         if c.right < centre {

@@ -975,6 +975,11 @@ mod tests {
         assert_eq!(compare_versions("", "0.0.0"), 0);
         assert!(saved_by_newer_version("0.1.30", "0.1.29"));
         assert!(!saved_by_newer_version("", "0.1.29"));
+        // Port of the "savedBy" part of tests/Beta190vrTests.inc: bare numbers, a stage suffix never counts.
+        assert!(compare_versions("0.1.34-beta", "0.1.33-alpha") > 0);
+        assert_eq!(compare_versions("0.1.34", "0.1.34-beta"), 0);
+        assert!(saved_by_newer_version("0.1.34", "0.1.33"));
+        assert!(!saved_by_newer_version("0.1.33", "0.1.34"));
         assert_eq!(family_of("Song_3", None), "Song");
         let mut n = 0;
         assert_eq!(family_of("Song_3", Some(&mut n)), "Song");

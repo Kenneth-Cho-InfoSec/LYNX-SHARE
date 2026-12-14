@@ -1376,6 +1376,35 @@ mod tests {
         assert!(!is_flm_data(b""));
         assert!(!is_flm_data(b"10LFxxxx"));
         assert!(parse(b"nope nope nope", false).is_err());
+        // FlmImport182cTests.inc flm182c_rejects_damaged_files: a FLhd stub is not a project
+        assert!(parse(b"FLhd\x06\x00\x00\x00\x00\x00\x00\x00", false).is_err());
+        // ... a cut file fails cleanly
+        let bytes = write(&sample());
+        for cut in [0usize, 63, 200, bytes.len() / 2, bytes.len() - 1] {
+            let _ = parse(&bytes[..cut.min(bytes.len())], false);
+        }
+        assert!(parse(&bytes[..bytes.len() - 40], false).is_err());
+    }
+
+    #[test]
+    fn damaged_bytes_never_panic() {
+        // FlmImport182cTests.inc flm182c_rejects_damaged_files: 300 rounds of 12 random byte changes
+        let base = write(&sample());
+        let mut rng = 182u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..300 {
+            let mut noisy = base.clone();
+            for _ in 0..12 {
+                let at = 4 + (next() as usize) % (noisy.len() - 4);
+                noisy[at] = next() as u8;
+            }
+            let _ = parse(&noisy, false);
+        }
     }
 
     #[test]
@@ -1385,6 +1414,13 @@ mod tests {
         assert_eq!(module_category(39), ModuleCategory::Generator);
         assert!(is_generator(module::SLICER));
         assert_eq!(module_category(999), ModuleCategory::Unknown);
+        // FlmImport182cTests.inc flm182c_reads_the_structure, exact registry checks
+        assert_eq!(module_name(0), Some("MiniSynth"));
+        assert_eq!(module_name(52), Some("SoundFont Player"));
+        assert_eq!(module_name(17), None);
+        assert!(is_generator(23));
+        assert!(!is_generator(35));
+        assert_eq!(module_category(51), ModuleCategory::NoteEffect);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod plugin_editors;
 pub mod pro_editors;
 pub mod render;
 pub mod sample_properties;
+pub mod session_mixer;
 pub mod settings_pages;
 pub mod theme;
 pub mod track_icons;

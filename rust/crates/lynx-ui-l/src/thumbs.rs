@@ -1,6 +1,8 @@
 //! Port of the JUCE-free logic of `src/ui/PluginThumbs.{h,cpp}`: FL's picture budget, the cache
-//! file name of a plugin key and the shrink size. Drawing, capturing and the background process
-//! are host glue.
+//! file name of a plugin key, the shrink size and the editor picture's content area. Drawing,
+//! capturing and the background process are host glue.
+
+use crate::png::Image;
 
 /// FL's picture budget: half the editor, at most 258 × 128.
 pub const PICTURE_SCALE: f32 = 0.5;
@@ -80,6 +82,97 @@ pub fn file_for(folder: &str, key: &str) -> String {
     format!("{folder}/{}", file_name_for(key))
 }
 
+/// A rectangle `(x, y, w, h)`; empty when `w` or `h` is not positive.
+pub type Area = (i32, i32, i32, i32);
+
+fn bounds(img: &Image) -> Area {
+    (0, 0, img.width.max(0), img.height.max(0))
+}
+
+fn intersection(a: Area, b: Area) -> Area {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+fn expanded(a: Area, by: i32) -> Area {
+    (a.0 - by, a.1 - by, a.2 + by * 2, a.3 + by * 2)
+}
+
+/// The editor's drawn part: the frame around it is often wider than its controls, so the borders
+/// of the background's own colour are cut, keeping a small margin. A very tall editor keeps its
+/// top part, at most 1.3 × its width; `full` (a whole-editor picture) keeps the height whole.
+pub fn content_area(image: &Image, full: bool) -> Area {
+    let whole = bounds(image);
+    let (w, h) = (whole.2, whole.3);
+    if w <= 0 || h <= 0 {
+        return whole;
+    }
+    let bg = image.pixel(3.min(w - 1), 3.min(h - 1));
+    let differs = |x: i32, y: i32| {
+        let c = image.pixel(x, y);
+        (c[0] as i32 - bg[0] as i32).abs()
+            + (c[1] as i32 - bg[1] as i32).abs()
+            + (c[2] as i32 - bg[2] as i32).abs()
+            > 24
+    };
+    let (mut left, mut right, mut top, mut bottom) = (w, -1, h, -1);
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            if differs(x, y) {
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                bottom = bottom.max(y);
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+    if right < left || bottom < top {
+        return whole;
+    }
+    let mut area = intersection(expanded((left, top, right + 2 - left, bottom + 2 - top), 10), whole);
+    if area.2 < w / 4 || area.3 < h / 6 {
+        // a stray mark: keep it whole
+        area = whole;
+    }
+    if !full && area.3 > area.2 * 13 / 10 {
+        area.3 = area.2 * 13 / 10;
+    }
+    area
+}
+
+/// `area` of `image` as a picture of its own (pixels outside it are transparent).
+pub fn cropped(image: &Image, area: Area) -> Image {
+    let (w, h) = (area.2.max(0), area.3.max(0));
+    if image.width <= 0 || image.height <= 0 {
+        return image.clone();
+    }
+    let mut out = Image { width: w, height: h, rgba: vec![0; (w * h * 4) as usize] };
+    let clip = intersection(area, bounds(image));
+    for y in 0..clip.3 {
+        for x in 0..clip.2 {
+            let src = image.pixel(clip.0 + x, clip.1 + y);
+            let dst = ((y * w + x) * 4) as usize;
+            out.rgba[dst..dst + 4].copy_from_slice(&src);
+        }
+    }
+    out
+}
+
+/// The picture cut to the editor's drawn part.
+pub fn trim_to_content(image: &Image) -> Image {
+    if image.width <= 0 || image.height <= 0 {
+        return image.clone();
+    }
+    cropped(image, content_area(image, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +218,57 @@ mod tests {
             "/tmp/thumbs/fx-facet-eq-ecf78b01.png"
         );
         assert_eq!(file_for("", "a"), file_name_for("a"));
+    }
+
+    fn picture(w: i32, h: i32, bg: [u8; 4]) -> Image {
+        Image { width: w, height: h, rgba: bg.repeat((w * h) as usize) }
+    }
+
+    fn fill(img: &mut Image, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * img.width + x) * 4) as usize;
+                img.rgba[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    }
+
+    #[test]
+    fn content_area_cuts_the_frame_around_the_controls() {
+        // a flat picture has no drawn part: the whole bounds
+        let flat = picture(100, 100, [10, 10, 10, 255]);
+        assert_eq!(content_area(&flat, false), (0, 0, 100, 100));
+
+        // a real block: its bounds (+2) with a 10 px margin
+        let mut img = picture(100, 100, [10, 10, 10, 255]);
+        fill(&mut img, 20, 20, 60, 60, [255, 0, 0, 255]);
+        assert_eq!(content_area(&img, false), (10, 10, 60, 60));
+
+        // a stray mark: keep it whole
+        let mut stray = picture(100, 100, [10, 10, 10, 255]);
+        fill(&mut stray, 20, 20, 22, 22, [255, 0, 0, 255]);
+        assert_eq!(content_area(&stray, false), (0, 0, 100, 100));
+
+        // a very tall editor keeps its top part at 1.3 x its width; `full` keeps the height
+        let mut tall = picture(100, 200, [0, 0, 0, 255]);
+        fill(&mut tall, 10, 10, 90, 190, [0, 255, 0, 255]);
+        assert_eq!(content_area(&tall, false), (0, 0, 100, 130));
+        assert_eq!(content_area(&tall, true), (0, 0, 100, 200));
+    }
+
+    #[test]
+    fn cropping_and_trimming_keep_the_content() {
+        let mut img = picture(100, 100, [10, 10, 10, 255]);
+        fill(&mut img, 20, 20, 60, 60, [255, 0, 0, 255]);
+        let area = content_area(&img, false);
+        let cut = cropped(&img, area);
+        assert_eq!((cut.width, cut.height), (60, 60));
+        assert_eq!(cut.pixel(10, 10), [255, 0, 0, 255]); // the block's top-left (20,20) in the picture
+        assert_eq!(cut.pixel(0, 0), [10, 10, 10, 255]);
+        // a part of the area outside the picture stays transparent
+        let edge = cropped(&img, (90, 90, 20, 20));
+        assert_eq!(edge.pixel(0, 0), [10, 10, 10, 255]);
+        assert_eq!(edge.pixel(19, 19), [0, 0, 0, 0]);
+        assert_eq!(trim_to_content(&img).width, 60);
     }
 }

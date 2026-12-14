@@ -120,9 +120,13 @@ pub fn read_system_files() -> Vec<String> {
     )
 }
 
-/// The clipboard's plain text, from the first tool that answers.
+/// The clipboard's plain text, from the first tool that answers with something.
 pub fn clipboard_text() -> String {
-    clipboard_commands().iter().find_map(|(program, args)| command_output(program, args)).unwrap_or_default()
+    clipboard_commands()
+        .iter()
+        .filter_map(|(program, args)| command_output(program, args))
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
 }
 
 /// A value that changes with the clipboard: a hash of its files and text (the sequence number / change count of the
@@ -157,6 +161,7 @@ pub fn set_provider_for_checks(provider: Option<Box<dyn Fn() -> Vec<String> + Se
     let mut s = state().lock().unwrap();
     s.provider = provider;
     s.token = token;
+    s.own = OwnCopy::default();
 }
 
 fn may_read(allow_in_test_run: bool) -> bool {
@@ -165,7 +170,18 @@ fn may_read(allow_in_test_run: bool) -> bool {
         || allow_in_test_run
 }
 
-/// The files on the system clipboard (the provider in a check), existing ones only.
+/// The files a clipboard read gives: the system reader's existing files, else the text's when it is a file list (the
+/// C++ `files()`).
+pub fn files_from_sources(system: Vec<String>, text: &str) -> Vec<String> {
+    let found = existing_only(&system, |p| std::path::Path::new(p).exists());
+    if !found.is_empty() {
+        return found;
+    }
+    crate::os_paste::files_of_text(text).into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
+/// The files on the system clipboard (the provider in a check), existing ones only. When the system reader has no
+/// files, the clipboard's text is tried, as the C++ does.
 pub fn files() -> Vec<String> {
     let s = state().lock().unwrap();
     if let Some(provider) = &s.provider {
@@ -175,7 +191,7 @@ pub fn files() -> Vec<String> {
         return Vec::new();
     }
     drop(s);
-    existing_only(&read_system_files(), |p| std::path::Path::new(p).exists())
+    files_from_sources(read_system_files(), &clipboard_text())
 }
 
 /// A value that changes whenever the system clipboard changes.
@@ -309,6 +325,26 @@ mod tests {
         assert_eq!(files_to_paste(true, true, &files, accepts), vec!["/tmp/a.wav"]);
         // nothing the view can place
         assert!(files_to_paste(false, true, &files, |_| false).is_empty());
+    }
+
+    #[test]
+    fn system_files_win_over_the_text_fallback() {
+        let folder = std::env::temp_dir().join(format!("lynx-clip-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let a = folder.join("a.wav");
+        let b = folder.join("b.wav");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let a_text = a.to_string_lossy().into_owned();
+        let b_text = b.to_string_lossy().into_owned();
+        // no system files: the text's file list
+        assert_eq!(files_from_sources(Vec::new(), &format!("file://{a_text}\n")), vec![a_text.clone()]);
+        // system files: the text is not looked at
+        assert_eq!(files_from_sources(vec![b_text.clone()], &format!("file://{a_text}\n")), vec![b_text]);
+        // text that is not a file list
+        assert!(files_from_sources(Vec::new(), "hello").is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

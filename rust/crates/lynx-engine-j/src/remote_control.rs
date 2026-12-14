@@ -433,11 +433,12 @@ impl ServerState {
                 .map(|change| object([("revision", Json::Number(change.revision as f64)), ("kind", text(&change.kind))]))
                 .collect();
             let last = entries.last().and_then(|e| e.get("revision")).and_then(Json::as_f64).unwrap_or(0.0) as u64;
+            let has_more = !self.changes.is_empty() && !entries.is_empty() && last < self.changes.last().map(|c| c.revision).unwrap_or(0);
             return Ok(object([
                 ("changes", Json::Array(entries)),
                 ("fromRevision", Json::Number(from as f64)),
                 ("gap", Json::Bool(from != host.song_stamp() && (self.changes.is_empty() || from < self.changes[0].revision.saturating_sub(1)))),
-                ("hasMore", Json::Bool(!self.changes.is_empty() && last < self.changes.last().map(|c| c.revision).unwrap_or(0))),
+                ("hasMore", Json::Bool(has_more)),
             ]));
         }
         if operation == "api.describe" {
@@ -536,7 +537,7 @@ impl ServerState {
         let revision = args.get("expectedRevision").and_then(Json::as_f64).ok_or_else(|| {
             RemoteError::new("changed", "Project changed since it was read or expectedRevision is missing; inspect the session again")
         })?;
-        if revision < 0.0 || revision as u64 != host.song_stamp() {
+        if revision < 0.0 || revision.fract() != 0.0 || revision as u64 != host.song_stamp() {
             return Err(RemoteError::new("changed", "Project changed since it was read or expectedRevision is missing; inspect the session again"));
         }
         if host.is_recording() {
@@ -890,6 +891,28 @@ mod tests {
 
     fn object(fields: impl IntoIterator<Item = (&'static str, Json)>) -> Json {
         super::object(fields)
+    }
+
+    // RemoteControl.cpp's `changes`: hasMore only when a page returned entries that are not the
+    // last change.
+    #[test]
+    fn changes_has_more_only_with_entries() {
+        let mut host = host();
+        let mut state = ServerState::new("epoch");
+        host.stamp = 10;
+        state.observe(&host, "project");
+        host.stamp = 11;
+        state.observe(&host, "project");
+        host.stamp = 12;
+        state.observe(&host, "project");
+
+        let empty = request(&mut state, &mut host, br#"{"op":"changes","args":{"fromRevision":12}}"#);
+        assert_eq!(empty.get("result").unwrap().get("hasMore").and_then(Json::as_bool), Some(false));
+
+        let page = request(&mut state, &mut host, br#"{"op":"changes","args":{"fromRevision":10,"limit":1}}"#);
+        let result = page.get("result").unwrap();
+        assert_eq!(result.get("changes").and_then(Json::as_array).map(|a| a.len()), Some(1));
+        assert_eq!(result.get("hasMore").and_then(Json::as_bool), Some(true));
     }
 
     fn read_line(reader: &mut BufReader<TcpStream>) -> Json {

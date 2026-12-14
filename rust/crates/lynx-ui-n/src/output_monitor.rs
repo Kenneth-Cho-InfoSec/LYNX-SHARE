@@ -212,6 +212,42 @@ impl OverlayState {
     }
 }
 
+/// What `OutputMonitor::frameChanged` / `stopOverlay` must do. Pure decision; the host does the
+/// overlay call and repaint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayFramePlan {
+    pub state: OverlayState,
+    pub repaint: bool,
+    pub hide: bool,
+}
+
+/// `OutputMonitor::frameChanged`: when the overlay is wanted, try to show the next key; on success
+/// count the frame and repaint only on the first show. When not wanted, just repaint.
+pub fn frame_changed(mut state: OverlayState, wanted: bool, show_succeeded: bool) -> OverlayFramePlan {
+    if wanted {
+        let was = state.showing;
+        state.key += 1; // ++overlayKey is passed to show()
+        if show_succeeded {
+            state.frames += 1;
+            state.showing = true;
+            return OverlayFramePlan { state, repaint: !was, hide: false };
+        }
+        let hide = was;
+        state.showing = false;
+        return OverlayFramePlan { state, repaint: true, hide };
+    }
+    OverlayFramePlan { state, repaint: true, hide: false }
+}
+
+/// `OutputMonitor::stopOverlay`: hide the overlay and repaint once if it was showing.
+pub fn stop_overlay(mut state: OverlayState) -> OverlayFramePlan {
+    if state.showing {
+        state.showing = false;
+        return OverlayFramePlan { state, repaint: true, hide: true };
+    }
+    OverlayFramePlan { state, repaint: false, hide: false }
+}
+
 /// A Hann window of `size` points (0 at both ends, 1 in the middle).
 pub fn hann_window(size: usize) -> Vec<f32> {
     if size <= 1 {
@@ -315,6 +351,200 @@ pub fn spectrum_bands(magnitudes: &[f32], rate: f64, bands: &mut [f32], elapsed_
         let level = ((db + 72.0) / 72.0).clamp(0.0, 1.0);
         *band = level.max(*band * fall);
     }
+}
+
+/// A float rectangle (the C++ uses `juce::Rectangle<float>` for the display's layout).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl FRect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn centre_y(&self) -> f32 {
+        self.y + self.h / 2.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0.0 || self.h <= 0.0
+    }
+
+    pub fn with_height(mut self, h: f32) -> Self {
+        self.h = h;
+        self
+    }
+
+    /// `withTrimmedTop`: moves the top edge down.
+    pub fn with_trimmed_top(mut self, amount: f32) -> Self {
+        self.y += amount;
+        self.h = (self.h - amount).max(0.0);
+        self
+    }
+
+    /// Keeps the centre, sets the size.
+    pub fn with_size_keeping_centre(mut self, w: f32, h: f32) -> Self {
+        let (cx, cy) = (self.x + self.w / 2.0, self.y + self.h / 2.0);
+        self.w = w;
+        self.h = h;
+        self.x = cx - w / 2.0;
+        self.y = cy - h / 2.0;
+        self
+    }
+
+    pub fn expanded(&self, dx: f32, dy: f32) -> Self {
+        Self { x: self.x - dx, y: self.y - dy, w: self.w + dx * 2.0, h: self.h + dy * 2.0 }
+    }
+
+    pub fn contains(&self, p: (f32, f32)) -> bool {
+        p.0 >= self.x && p.0 < self.right() && p.1 >= self.y && p.1 < self.bottom()
+    }
+}
+
+/// The stereo peak bars beside the scope: the right 40 % of the panel, 24…90 px wide, at most 21 px high,
+/// centred on the panel's height.
+pub fn bars_area(width: i32, height: i32) -> FRect {
+    let area = FRect::new(3.0, 4.0, (width - 6) as f32, (height - 8) as f32);
+    let w = (area.w * 0.4).round().clamp(24.0, 90.0);
+    let h = area.h.min(21.0);
+    FRect::new(area.right() - w, area.y, w, area.h).with_size_keeping_centre(w, h)
+}
+
+/// The peak-value texts left of the bars (26 px), when the LYNX extra is on and the panel is at least 70 px wide.
+pub fn values_area(meter_values: bool, width: i32, bars: FRect) -> Option<FRect> {
+    if !meter_values || width < 70 {
+        return None;
+    }
+    Some(FRect::new(bars.x - 28.0, bars.y, 26.0, bars.h))
+}
+
+/// One side's bar: the two halves of the bars box with a 1 px gap.
+pub fn bar_area(bars: FRect, side: usize) -> FRect {
+    let each = ((bars.h - 1.0) / 2.0).floor();
+    if side == 0 {
+        bars.with_height(each)
+    } else {
+        bars.with_trimmed_top(bars.h - each)
+    }
+}
+
+/// The meter's dB at a position across the bars (the scale is linear in dB, -60…0).
+pub fn level_at(x01: f32) -> f32 {
+    -60.0 + 60.0 * x01.clamp(0.0, 1.0)
+}
+
+/// A gain in dB (JUCE's `Decibels::gainToDecibels`).
+pub fn gain_to_db(gain: f32) -> f32 {
+    20.0 * gain.max(1.0e-30).log10()
+}
+
+/// A dB value as a gain (JUCE's `Decibels::decibelsToGain`).
+pub fn db_to_gain(db: f32) -> f32 {
+    10.0f32.powf(db / 20.0)
+}
+
+impl OutputMeter {
+    /// The snapshot's side state (`setSidesForShot`): the held marks sit 12 % above the peaks.
+    pub fn set_sides_for_shot(&mut self, left: f32, right: f32, clip_left: bool, clip_right: bool) {
+        self.side_peak = [left, right];
+        self.side_held = [(left * 1.12).min(1.0), (right * 1.12).min(1.0)];
+        self.side_clip_ms = [if clip_left { 2000.0 } else { 0.0 }, if clip_right { 2000.0 } else { 0.0 }];
+        self.side_max =
+            [if clip_left { 1.0 } else { (left * 1.12).min(1.0) }, if clip_right { 1.0 } else { (right * 1.12).min(1.0) }];
+    }
+}
+
+/// A snapshot scope's mid and side samples (`setScopeSidesForShot`): a 6-cycle sine pair with a phase each.
+pub fn scope_sides_for_shot(left_phase: f32, right_phase: f32, size: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut mid = Vec::with_capacity(size);
+    let mut side = Vec::with_capacity(size);
+    for i in 0..size {
+        let t = i as f32 / size as f32 * std::f32::consts::TAU * 6.0;
+        let l = 0.45 * (t + left_phase).sin();
+        let r = 0.3 * (1.5 * t + right_phase).sin();
+        mid.push(0.5 * (l + r));
+        side.push(0.5 * (l - r));
+    }
+    (mid, side)
+}
+
+/// The output display's hint strip content (`OutputMonitor::hintAt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputHint {
+    pub text: String,
+    pub value: String,
+    pub has_menu: bool,
+}
+
+/// A point on the output display and what the hint reads from it.
+pub fn hint_at(x: i32, y: i32, width: i32, height: i32, mode: i32, held: f32, meter_values: bool) -> OutputHint {
+    let bars = bars_area(width, height);
+    if let Some(values) = values_area(meter_values, width, bars) {
+        if values.expanded(1.0, 3.0).contains((x as f32, y as f32)) {
+            return OutputHint {
+                text: "Highest peak of each side since a reset, in dBFS (LYNX)  [LMB] reset".to_string(),
+                value: String::new(),
+                has_menu: true,
+            };
+        }
+    }
+    if bars.expanded(1.0, 2.0).contains((x as f32, y as f32)) {
+        // FL hovering its output meter: "Peak meter (master)  -7.19dB 0.44"
+        let x01 = ((x as f32 + 0.5 - bars.x) / bars.w.max(1.0)).clamp(0.0, 1.0);
+        let db = level_at(x01);
+        return OutputHint {
+            text: "Output peak meter, left and right (a bar turns red when that side clipped). The value is the level at the pointer".to_string(),
+            value: format!("{db:.2} dB  {:.2}", db_to_gain(db)),
+            has_menu: true,
+        };
+    }
+    OutputHint {
+        text: format!(
+            "Output: {} and the peak level of what you hear (the meter's top turns red when it clipped)  [LMB] next display  [RMB] display menu",
+            mode_name(mode).to_lowercase()
+        ),
+        value: if held <= 1.0e-5 { "-inf dB".to_string() } else { format!("{:.1} dB", gain_to_db(held)) },
+        has_menu: true,
+    }
+}
+
+/// What a press on the output display asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputClick {
+    Menu,
+    ResetValues,
+    NextMode,
+    None,
+}
+
+/// The press handling of `OutputMonitor::mouseDown`, minus the menu itself.
+pub fn mouse_down(left: bool, popup: bool, p: (i32, i32), width: i32, height: i32, meter_values: bool) -> OutputClick {
+    if popup {
+        return OutputClick::Menu;
+    }
+    let bars = bars_area(width, height);
+    if left {
+        if let Some(values) = values_area(meter_values, width, bars) {
+            if values.expanded(1.0, 3.0).contains((p.0 as f32, p.1 as f32)) {
+                return OutputClick::ResetValues;
+            }
+        }
+        return OutputClick::NextMode;
+    }
+    OutputClick::None
 }
 
 /// A row of the output display's right-click menu.
@@ -520,6 +750,41 @@ mod tests {
     }
 
     #[test]
+    fn overlay_frame_changed_and_stop() {
+        // C++ OutputMonitor::frameChanged / stopOverlay: wanted = (Windows && env!="0"), static.
+        let s = OverlayState::default();
+        // not wanted: just repaint, state unchanged
+        let p = frame_changed(s, false, false);
+        assert_eq!(p, OverlayFramePlan { state: s, repaint: true, hide: false });
+
+        // wanted, show succeeds, first show: bump key, count frame, repaint once
+        let p = frame_changed(s, true, true);
+        assert_eq!(p.state, OverlayState { key: 1, frames: 1, showing: true });
+        assert!(p.repaint && !p.hide);
+
+        // wanted, show succeeds, already showing: no repaint (overlay carries it)
+        let p2 = frame_changed(p.state, true, true);
+        assert_eq!(p2.state, OverlayState { key: 2, frames: 2, showing: true });
+        assert!(!p2.repaint && !p2.hide);
+
+        // wanted, show fails, was showing: hide and repaint, key still bumped
+        let p3 = frame_changed(p2.state, true, false);
+        assert_eq!(p3.state, OverlayState { key: 3, frames: 2, showing: false });
+        assert!(p3.repaint && p3.hide);
+
+        // wanted, show fails, was not showing: repaint, no hide
+        let p4 = frame_changed(s, true, false);
+        assert_eq!(p4.state, OverlayState { key: 1, frames: 0, showing: false });
+        assert!(p4.repaint && !p4.hide);
+
+        // stopOverlay: hide+repaint only when showing
+        let p5 = stop_overlay(OverlayState { key: 3, frames: 2, showing: true });
+        assert_eq!(p5, OverlayFramePlan { state: OverlayState { key: 3, frames: 2, showing: false }, repaint: true, hide: true });
+        let p6 = stop_overlay(OverlayState { key: 3, frames: 2, showing: false });
+        assert_eq!(p6, OverlayFramePlan { state: OverlayState { key: 3, frames: 2, showing: false }, repaint: false, hide: false });
+    }
+
+    #[test]
     fn modes() {
         assert_eq!(mode_name(MODE_SCOPE), "Oscilloscope (waveform)");
         assert_eq!(mode_name(MODE_LONG_VIEW), "Long view (level over time)");
@@ -528,5 +793,109 @@ mod tests {
         assert_eq!(clamp_mode(9), 2);
         assert_eq!(next_mode(2), 0);
         assert_eq!(next_mode(0), 1);
+    }
+
+    #[test]
+    fn bars_and_values_geometry() {
+        // DetailsShot190mv: the output panel at FL's 116x38
+        let bars = bars_area(116, 38);
+        assert_eq!(bars, FRect::new(69.0, 8.5, 44.0, 21.0));
+        // 200x40: round(194 * 0.4) = 78, height capped at 21
+        assert_eq!(bars_area(200, 40), FRect::new(119.0, 9.5, 78.0, 21.0));
+        // the width is kept in 24..90
+        assert_eq!(bars_area(40, 40).w, 24.0);
+        assert_eq!(bars_area(400, 40).w, 90.0);
+        // the values need the extra on and 70 px
+        assert_eq!(values_area(true, 116, bars), Some(FRect::new(41.0, 8.5, 26.0, 21.0)));
+        assert_eq!(values_area(false, 116, bars), None);
+        assert_eq!(values_area(true, 69, bars_area(69, 38)), None);
+    }
+
+    #[test]
+    fn bar_areas_split_with_a_gap() {
+        // DetailsShot190kn: "left above right, a 1 px gap"
+        let bars = bars_area(116, 38);
+        let left = bar_area(bars, 0);
+        let right = bar_area(bars, 1);
+        assert_eq!(left, FRect::new(69.0, 8.5, 44.0, 10.0));
+        assert_eq!(right, FRect::new(69.0, 19.5, 44.0, 10.0));
+        assert!(left.bottom() < right.y);
+        // an odd height leaves the extra pixel as gap (each = floor((h - 1) / 2))
+        let odd = FRect::new(0.0, 0.0, 10.0, 8.0);
+        assert_eq!(bar_area(odd, 0).h, 3.0);
+        assert_eq!(bar_area(odd, 1).y, 5.0);
+        assert_eq!(bar_area(odd, 1).h, 3.0);
+    }
+
+    #[test]
+    fn level_scale_is_linear_in_db() {
+        assert_eq!(level_at(0.0), -60.0);
+        assert_eq!(level_at(1.0), 0.0);
+        assert_eq!(level_at(0.75), -15.0);
+        assert_eq!(level_at(-1.0), -60.0);
+        assert_eq!(level_at(2.0), 0.0);
+        assert!((gain_to_db(db_to_gain(-7.19)) + 7.19).abs() < 1e-5);
+    }
+
+    #[test]
+    fn hints_name_the_area_under_the_pointer() {
+        // on the bars: the level at the pointer (DetailsShot190kn)
+        let bars = bars_area(116, 38);
+        let x = (bars.x + bars.w * 0.75) as i32;
+        let h = hint_at(x, bars.centre_y() as i32, 116, 38, MODE_SCOPE, 0.5, false);
+        assert!(h.text.starts_with("Output peak meter, left and right"));
+        assert!(h.has_menu);
+        let expected = level_at((x as f32 + 0.5 - bars.x) / bars.w);
+        assert!(h.value.ends_with(" dB") || h.value.contains(" dB  "));
+        assert_eq!(h.value.split(" dB").next().unwrap(), format!("{expected:.2}"));
+
+        // on the peak values: the reset hint
+        let h = hint_at(50, 20, 116, 38, MODE_SCOPE, 0.5, true);
+        assert!(h.text.contains("[LMB] reset"));
+        assert_eq!(h.value, "");
+
+        // elsewhere: the mode and the held peak
+        let h = hint_at(5, 5, 116, 38, MODE_LONG_VIEW, 0.5, false);
+        assert!(h.text.starts_with("Output: long view (level over time)"));
+        assert_eq!(h.value, "-6.0 dB");
+        let h = hint_at(5, 5, 116, 38, MODE_SCOPE, 0.0, false);
+        assert_eq!(h.value, "-inf dB");
+    }
+
+    #[test]
+    fn clicks_reset_values_or_switch_mode() {
+        // 116 wide, values on: the values area is x 41..67, y 8.5..29.5
+        assert_eq!(mouse_down(true, true, (50, 20), 116, 38, true), OutputClick::Menu);
+        assert_eq!(mouse_down(true, false, (50, 20), 116, 38, true), OutputClick::ResetValues);
+        assert_eq!(mouse_down(true, false, (80, 20), 116, 38, true), OutputClick::NextMode);
+        // with the values off the same point just switches the display
+        assert_eq!(mouse_down(true, false, (50, 20), 116, 38, false), OutputClick::NextMode);
+        assert_eq!(mouse_down(false, false, (50, 20), 116, 38, true), OutputClick::None);
+    }
+
+    #[test]
+    fn snapshot_side_state() {
+        let mut m = OutputMeter::default();
+        m.set_sides_for_shot(0.72, 0.48, false, false);
+        assert_eq!(m.side_peak, [0.72, 0.48]);
+        assert!((m.side_held[0] - 0.8064).abs() < 1e-6);
+        assert_eq!(m.side_clip_ms, [0.0, 0.0]);
+        assert!((m.side_max[0] - 0.8064).abs() < 1e-6);
+        m.set_sides_for_shot(1.0, 0.55, true, false);
+        assert_eq!(m.side_max, [1.0, 0.616]);
+        assert_eq!(m.side_clip_ms, [2000.0, 0.0]);
+        assert_eq!(m.side_held, [1.0, 0.616]);
+    }
+
+    #[test]
+    fn snapshot_scope_sides() {
+        let (mid, side) = scope_sides_for_shot(0.0, 1.0, 1024);
+        assert_eq!(mid.len(), 1024);
+        assert_eq!(side.len(), 1024);
+        assert!(mid.iter().chain(side.iter()).all(|v| v.is_finite()));
+        assert!(mid.iter().any(|v| v.abs() > 0.1));
+        assert!(side.iter().any(|v| v.abs() > 0.1));
+        // mid = (l + r) / 2 and side = (l - r) / 2: a full-scale pair stays under 0.375
+        assert!(mid.iter().chain(side.iter()).all(|v| v.abs() <= 0.375 + 1e-6));
     }
 }

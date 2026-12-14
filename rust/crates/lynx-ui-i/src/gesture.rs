@@ -101,6 +101,29 @@ pub enum Action {
     OpenMenu,
 }
 
+/// FL 2026 [SHOT, round 165z-b]: a double right-click is the second press of a Mute sweep: same spot, within 500 ms.
+pub fn is_double_click(last_ms: u32, now_ms: u32, distance_pixels: f64) -> bool {
+    last_ms != 0 && now_ms.wrapping_sub(last_ms) < 500 && distance_pixels < 6.0
+}
+
+/// The state a Mute sweep gives each clip it crosses; the first clip crossed decides (mute or unmute).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MuteSweep {
+    pub decided: bool,
+    pub target: bool,
+}
+
+impl MuteSweep {
+    /// The mute state a clip crossed by the sweep gets.
+    pub fn touch(&mut self, clip_muted: bool) -> bool {
+        if !self.decided {
+            self.target = !clip_muted;
+            self.decided = true;
+        }
+        self.target
+    }
+}
+
 /// Issue #273 (round 190sr): the extra "editing.selectToolResizes" (off by default).
 pub fn select_resizes_at(tool: EditTool, extra_on: bool, on_edge: bool, shift: bool, ctrl: bool) -> bool {
     tool == EditTool::Lasso && extra_on && on_edge && !shift && !ctrl
@@ -298,6 +321,30 @@ mod tests {
         assert!((wheel_zoom_factor(1.0, false) - 1.2).abs() < 1e-12);
         assert!((wheel_zoom_factor(-1.0, false) - 1.0 / 1.2).abs() < 1e-12);
         assert!((wheel_zoom_factor(0.5, true) - 1.2f64.powf(3.5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn double_right_click_and_mute_sweep() {
+        // tests/Audit165zbTests.inc
+        assert!(!is_double_click(0, 100, 0.0)); // no earlier click
+        assert!(is_double_click(1000, 1300, 2.0));
+        assert!(!is_double_click(1000, 1600, 2.0)); // too slow
+        assert!(!is_double_click(1000, 1300, 9.0)); // moved away
+
+        let mut from_unmuted = MuteSweep::default();
+        assert!(from_unmuted.touch(false)); // first clip unmuted: the sweep mutes
+        assert!(from_unmuted.touch(true)); // an already-muted clip stays muted
+        assert!(from_unmuted.touch(false));
+
+        let mut from_muted = MuteSweep::default();
+        assert!(!from_muted.touch(true)); // first clip muted: the sweep unmutes
+        assert!(!from_muted.touch(false));
+        assert!(!from_muted.touch(true));
+
+        // the clip the first right-click deleted stays deleted: nothing under the mouse, the next clip decides
+        let mut from_empty = MuteSweep::default();
+        assert!(!from_empty.decided);
+        assert!(!from_empty.touch(true) && from_empty.decided);
     }
 
     #[test]

@@ -9,6 +9,7 @@ Source: `src/core/Instruments.h` and the framework parts of
 | --- | --- |
 | `SamplerInstrument` (generic part) | `src/sampler.rs` (+ `src/voice.rs` helpers) |
 | `SynthInstrument` (generic part) | `src/synth.rs` |
+| Synth spectral oscillator: `fftInPlace`, `fillTables`, `updateFrames`, `buildWavetables`, `fastSine`, `polyBlep` | `src/synth.rs` (`Spectral`, `fft_in_place`, `fill_tables`) |
 | `DrumInstrument` + `lynxdrums` | `src/drum.rs` |
 | `ControllerInstrument`, Envelope/Keyboard Controller data + eval | `src/controller.rs` |
 
@@ -28,6 +29,7 @@ the audio thread; a registered factory still wins over the built-ins.
 | `MidiOutNote`, `HardwareMidi`, `OwnNote`, `PortEvent`, `Prop` | `src/instrument.rs` |
 | `SampleData`, `FileMarker`, `LoadedZone`, `samplerGain` | `src/sample.rs` |
 | `HostTimeline`, `HostBlockClock`, `HostedKeys`, host offset / latency, render flags | `src/host.rs` |
+| `ModCoefficients`/`ModState`, `LfoCoefficients`/`LfoState`, `SvfCoefficients` (TPT SVF + ladder) | `src/modulation.rs` |
 | `Noise` | `src/noise.rs` |
 | `makeInstrument`, `makeZonedSampler`, the factory registry | `src/registry.rs` |
 
@@ -91,12 +93,18 @@ moves the sound, Level 0 silences, longer decay rings longer, live
 automation), `EnvController162Tests.inc` (velocity input, LFO rate/wave,
 maps and modes, ADSR knobs, LYEC v1/v2 round-trip), `Sampler162Tests.inc`
 (transpose/fine-tune by measured frequency, zones, gain), plus synth
-pitch/bend and the generator dispatch.
+pitch/bend, the spectral oscillator (configured harmonic, Nyquist band
+limiting, evolving-spectrum decay) and the generator dispatch.
 
 ## Remaining work
 
 The exotic generator engines (Sytrus, Harmor, GMS, Model, …) are still
 C++-side; they belong in engine crates that register through this framework.
 The sampler's FL-specific parts (precomputed effects, Slicer state,
-pitch shifter) and the synth's spectral oscillator / chorus remain engine
-boundaries, as documented in `src/sampler.rs` / `src/synth.rs`.
+pitch shifter) and the synth's remaining modulation / SIMD lanes remain
+engine boundaries, as documented in `src/sampler.rs` / `src/synth.rs`.
+The synth's chorus is ported (`KeplerChorus`). The per-voice modulation
+coefficients are ported (`src/modulation.rs`: linear/Toxic mod envelopes,
+channel LFOs, TPT SVF + ladder, tested in `tests/synth_mod.rs`); wiring them
+into `SynthInstrument`'s control tick (16-sample) in place of its current
+biquad/LFO approximation, and the AM/FM/tremolo/bands paths, remain.

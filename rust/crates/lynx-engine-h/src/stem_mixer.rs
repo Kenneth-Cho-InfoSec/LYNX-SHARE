@@ -401,8 +401,9 @@ mod tests {
     use lynx_core::song::clip::{Clip, ClipKind};
     use lynx_core::song::meter::PPQ;
     use lynx_core::song::mixer::{EffectKind, EffectSlot, MixerSend};
-    use lynx_core::song::pattern::Note;
-    use lynx_core::song::song::{PlayMode, Song};
+    use lynx_core::song::note::Note;
+    use lynx_core::song::project::PlayMode;
+    use lynx_core::song::song::Song;
 
     fn plan(inputs: Vec<StemTapInput>) -> StemTap {
         StemTap { ok: true, why: String::new(), inputs, latency: 0 }
@@ -436,7 +437,7 @@ mod tests {
 
     fn s190gj_song() -> Song {
         let mut s = Song::make_default();
-        s.mixer = Song::default_mixer(7); // the Master and inserts 1-7
+        s.mixer = Song::default_mixer(7).into(); // the Master and inserts 1-7
         for i in 0..s.channels.size() {
             s.channels[i].mixer_track = i as i32 + 1;
         }
@@ -454,7 +455,7 @@ mod tests {
             p.toggle_step(3, step, false); // the snare
         }
         for k in 0..4i64 {
-            p.notes.push(lynx_core::song::pattern::Note {
+            p.notes.push(lynx_core::song::note::Note {
                 start: k * PPQ,
                 length: PPQ - 60,
                 channel: 4,
@@ -488,9 +489,9 @@ mod tests {
         let mut a = lynx_core::song::automation::Automation::default();
         a.target = AutomationTarget { kind: AutomationTargetKind::MixerPan, index: 3, ..Default::default() };
         a.points = vec![
-            lynx_core::song::automation::AutomationPoint { tick: 0, value: 0.2, tension: 0.0 },
-            lynx_core::song::automation::AutomationPoint { tick: 8 * PPQ, value: 0.9, tension: 0.0 },
-        ];
+            lynx_core::song::automation::AutomationPoint { tick: 0, value: 0.2, tension: 0.0, ..Default::default() },
+            lynx_core::song::automation::AutomationPoint { tick: 8 * PPQ, value: 0.9, tension: 0.0, ..Default::default() },
+        ].into();
         s.automations.push(a);
         s.playlist.clear();
         for bar in 0..2i64 {
@@ -506,7 +507,7 @@ mod tests {
         ac.length = 8 * PPQ;
         ac.track = 1;
         s.playlist.push(ac);
-        s.mode = lynx_core::song::song::PlayMode::Song;
+        s.mode = lynx_core::song::project::PlayMode::Song;
         s
     }
 
@@ -561,7 +562,7 @@ mod tests {
         master_auto.automations.push(s.automations[0].clone());
         assert!(plan(&master_auto, 1).ok);
         let mut route_auto = s.clone();
-        route_auto.automations[0].target = AutomationTarget { kind: AutomationTargetKind::MixerSend, index: 1, slot: 0 };
+        route_auto.automations[0].target = AutomationTarget { kind: AutomationTargetKind::MixerSend, index: 1, slot: 0, ..Default::default() };
         assert!(!plan(&route_auto, 1).ok && plan(&route_auto, 3).ok);
         let mut peak_ctl = s.clone();
         peak_ctl.mixer[3].effects.push(EffectSlot { kind: EffectKind::PeakController, ..Default::default() });

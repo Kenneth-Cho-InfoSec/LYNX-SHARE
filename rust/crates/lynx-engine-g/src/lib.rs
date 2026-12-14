@@ -3,6 +3,8 @@
 pub mod als_warp_modes;
 pub mod auto_warp;
 pub mod clip_warp;
+pub mod gross_beat;
+pub mod gross_beat_locator;
 pub mod stretch_grip;
 pub mod tempo_detect;
 pub mod warp_edit;

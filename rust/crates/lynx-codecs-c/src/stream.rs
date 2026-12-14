@@ -39,6 +39,9 @@ pub const OPEN_DSD_AS_PCM: u32 = 0x200;
 pub const OPEN_ALT_TYPES: u32 = 0x400;
 pub const OPEN_NO_CHECKSUM: u32 = 0x800;
 
+/// `MAX_WRAPPER_BYTES` (`wavpack_local.h`).
+pub const MAX_WRAPPER_BYTES: usize = 16777216;
+
 pub const OLD_MAX_STREAMS: i32 = 8;
 pub const NEW_MAX_STREAMS: i32 = 4096;
 
@@ -148,6 +151,9 @@ pub struct Context {
     pub channel_layout: u32,
     pub dsd_multiplier: u32,
     pub error_message: String,
+    pub md5_checksum: [u8; 16],
+    pub md5_read: bool,
+    pub wrapper_data: Vec<u8>,
 }
 
 impl Default for Context {
@@ -175,6 +181,9 @@ impl Default for Context {
             channel_layout: 0,
             dsd_multiplier: 0,
             error_message: String::new(),
+            md5_checksum: [0; 16],
+            md5_read: false,
+            wrapper_data: Vec::new(),
         }
     }
 }
@@ -185,6 +194,7 @@ impl Context {
         const MODE_LOSSLESS: i32 = 0x2;
         const MODE_HYBRID: i32 = 0x4;
         const MODE_FLOAT: i32 = 0x8;
+        const MODE_MD5: i32 = 0x800;
         let mut mode = 0;
         if self.config_flags & CONFIG_HYBRID_FLAG != 0 {
             mode |= MODE_HYBRID;
@@ -200,16 +210,19 @@ impl Context {
         if self.config_flags & CONFIG_FLOAT_DATA != 0 {
             mode |= MODE_FLOAT;
         }
+        if self.config_flags & CONFIG_MD5_CHECKSUM != 0 {
+            mode |= MODE_MD5;
+        }
         mode
     }
 }
 
-struct Metadata<'a> {
-    id: u8,
-    data: &'a [u8],
+pub(crate) struct Metadata<'a> {
+    pub(crate) id: u8,
+    pub(crate) data: &'a [u8],
 }
 
-fn read_metadata_buff<'a>(block: &'a [u8], ck_size: u32, buffptr: &mut usize) -> Option<Metadata<'a>> {
+pub(crate) fn read_metadata_buff<'a>(block: &'a [u8], ck_size: u32, buffptr: &mut usize) -> Option<Metadata<'a>> {
     let buffend = (ck_size as usize).saturating_add(8).min(block.len());
 
     if buffend.saturating_sub(*buffptr) < 2 {
@@ -721,6 +734,16 @@ fn read_hybrid_profile(s: &mut Stream, md: &Metadata) -> bool {
     true
 }
 
+/// `ID_MD5_CHECKSUM` handling in `process_metadata()`: store a 16-byte sum.
+fn store_md5(ctx: &mut Context, md: &Metadata) -> bool {
+    if md.data.len() == 16 {
+        ctx.md5_checksum.copy_from_slice(md.data);
+        ctx.config_flags |= CONFIG_MD5_CHECKSUM;
+        ctx.md5_read = true;
+    }
+    true
+}
+
 fn process_metadata(ctx: &mut Context, s: &mut Stream, md: &Metadata) -> bool {
     match md.id {
         ID_DUMMY => true,
@@ -749,8 +772,14 @@ fn process_metadata(ctx: &mut Context, s: &mut Stream, md: &Metadata) -> bool {
             }
         }
         ID_RIFF_HEADER | ID_RIFF_TRAILER => true,
-        ID_ALT_MD5_CHECKSUM => true,
-        ID_MD5_CHECKSUM => true,
+        ID_ALT_MD5_CHECKSUM => {
+            if ctx.open_flags & OPEN_ALT_TYPES == 0 {
+                true
+            } else {
+                store_md5(ctx, md)
+            }
+        }
+        ID_MD5_CHECKSUM => store_md5(ctx, md),
         ID_ALT_EXTENSION => true,
         ID_BLOCK_CHECKSUM => {
             ctx.version_five = true;
@@ -1589,6 +1618,38 @@ mod tests {
         let block = [0u8; 8];
         let mut p = 7;
         assert!(read_metadata_buff(&block, 100, &mut p).is_none());
+    }
+
+    #[test]
+    fn md5_metadata_is_captured_and_gated() {
+        let sum = [0x42u8; 16];
+        let mut s = Stream::default();
+
+        // Plain ID_MD5_CHECKSUM populates the sum and the config flag.
+        let mut ctx = Context::default();
+        let md = Metadata { id: ID_MD5_CHECKSUM, data: &sum };
+        assert!(process_metadata(&mut ctx, &mut s, &md));
+        assert!(ctx.md5_read);
+        assert_eq!(ctx.md5_checksum, sum);
+        assert_ne!(ctx.config_flags & CONFIG_MD5_CHECKSUM, 0);
+        assert_ne!(ctx.mode() & 0x800, 0); // MODE_MD5
+
+        // Wrong length is ignored, as in C.
+        let mut ctx = Context::default();
+        let md = Metadata { id: ID_MD5_CHECKSUM, data: &[1, 2, 3] };
+        assert!(process_metadata(&mut ctx, &mut s, &md));
+        assert!(!ctx.md5_read);
+
+        // ALT_MD5 needs OPEN_ALT_TYPES (C fallthrough gating).
+        let mut ctx = Context::default();
+        let md = Metadata { id: ID_ALT_MD5_CHECKSUM, data: &sum };
+        assert!(process_metadata(&mut ctx, &mut s, &md));
+        assert!(!ctx.md5_read);
+        let mut ctx = Context::default();
+        ctx.open_flags = OPEN_ALT_TYPES;
+        assert!(process_metadata(&mut ctx, &mut s, &md));
+        assert!(ctx.md5_read);
+        assert_eq!(ctx.md5_checksum, sum);
     }
 
     #[test]

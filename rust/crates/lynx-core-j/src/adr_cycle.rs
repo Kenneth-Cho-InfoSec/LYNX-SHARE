@@ -421,6 +421,9 @@ pub fn remove_monitoring(song: &mut Song, restore: &MonitoringRestore) {
 }
 
 fn clip_index_of(song: &Song, uid: u64) -> Option<usize> {
+    if uid == 0 {
+        return None; // (0 is no clip, as in the C++)
+    }
     song.playlist.iter().position(|c| c.uid == uid)
 }
 
@@ -794,6 +797,96 @@ pub fn add_take_clip(
     cue.selected = number;
     cue.comp.clear();
     true
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The comp strip's geometry (`AdrWindow.cpp`, CompStrip): one lane per take over the cue.
+
+pub const COMP_LABEL_WIDTH: i32 = 54;
+
+/// One take's lane height (at least 12 px).
+pub fn comp_lane_height(height: i32, takes: usize) -> i32 {
+    // Clamp before the cast: a huge take count would wrap to 0 or negative and divide by zero.
+    let takes = takes.clamp(1, i32::MAX as usize) as i32;
+    (height / takes).max(12)
+}
+
+/// A cue time as an x in the strip (the label column excluded).
+pub fn comp_x_of(cue_in: f64, cue_out: f64, width: i32, t: f64) -> i32 {
+    if cue_out <= cue_in {
+        return COMP_LABEL_WIDTH;
+    }
+    // In f64 and with a saturating span: width can be below the label column (or i32::MIN), and
+    // the i32 arithmetic would overflow.
+    let span = width.saturating_sub(COMP_LABEL_WIDTH) as f64;
+    (COMP_LABEL_WIDTH as f64 + ((t - cue_in) / (cue_out - cue_in) * span).round()) as i32
+}
+
+/// An x in the strip as a cue time, kept inside the cue.
+pub fn comp_seconds_at(cue_in: f64, cue_out: f64, width: i32, x: i32) -> f64 {
+    if cue_out <= cue_in {
+        return cue_in;
+    }
+    let w = width.saturating_sub(COMP_LABEL_WIDTH).max(1);
+    let t = cue_in + (x as i64 - COMP_LABEL_WIDTH as i64) as f64 / w as f64 * (cue_out - cue_in);
+    t.clamp(cue_in, cue_out)
+}
+
+/// A finished drag on a take's lane: the range it chose, when it is wider than 0.01 s.
+pub fn comp_drag_range(from: f64, to: f64) -> Option<(f64, f64)> {
+    if (to - from).abs() > 0.01 {
+        Some((from.min(to), from.max(to)))
+    } else {
+        None
+    }
+}
+
+/// A take's row label: its number, "(o)" when circled.
+pub fn take_label(number: i32, circled: bool) -> String {
+    if circled {
+        format!("T{number} (o)")
+    } else {
+        format!("T{number}")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The time texts and the take WAV (`AdrWindow.cpp`'s `tc`, `parseTc`, `clipIndexOf`, `writeWav`).
+
+/// A song time as the project's timecode text.
+pub fn timecode_text(settings: &lynx_core::song::video::VideoSettings, seconds: f64) -> String {
+    lynx_core::videotime::format_seconds(videotrack::timecode_of(settings, seconds), &settings.rate)
+}
+
+/// The song time a typed timecode text means (the project's start timecode removed).
+pub fn parse_timecode_text(settings: &lynx_core::song::video::VideoSettings, text: &str) -> Option<f64> {
+    lynx_core::videotime::parse_seconds(text, &settings.rate).map(|t| videotrack::song_of(settings, t))
+}
+
+/// A take as a mono 24-bit PCM WAV (`writeWav`): the header, then each sample scaled to 24 bits.
+pub fn wav24_from_mono(mono: &[f32], rate: f64) -> Vec<u8> {
+    let rate = rate.max(1.0) as u32;
+    let data_len = (mono.len() * 3) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&rate.saturating_mul(3).to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &s in mono {
+        // 24-bit two's complement, the full-scale float clamped
+        let v = (s.clamp(-1.0, 1.0) as f64 * 8_388_607.0).round() as i32;
+        let b = (v as u32).to_le_bytes();
+        out.extend_from_slice(&b[..3]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1240,5 +1333,241 @@ mod tests {
         assert_eq!(s.adr.cues[0].takes.len(), 1);
         assert!(s.adr.cues[0].takes[0].aligned);
         assert_eq!(s.adr.cues[0].selected, s.adr.cues[0].takes[0].number);
+    }
+
+    #[test]
+    fn comp_strip_geometry_and_labels() {
+        assert_eq!(comp_lane_height(100, 3), 33);
+        assert_eq!(comp_lane_height(100, 7), 14);
+        assert_eq!(comp_lane_height(100, 0), 100);
+        assert_eq!(comp_lane_height(13, 1), 13);
+        assert_eq!(comp_lane_height(13, 2), 12);
+        assert_eq!(comp_lane_height(10, 3), 12); // the 12 px floor
+        assert_eq!(comp_lane_height(0, 3), 12);
+        // 2..4 s over a 254 px strip: the label column is 54, the rest 200 px
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 2.0), 54);
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 2.5), 104);
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 3.0), 154);
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 3.5), 204);
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 4.0), 254);
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 1.9), 44); // not clamped, as the C++ (only paint clamps)
+        assert_eq!(comp_x_of(2.0, 4.0, 254, 4.1), 264);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 54), 2.0);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 104), 2.5);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 154), 3.0);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 254), 4.0);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 0), 2.0); // kept inside the cue
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 53), 2.0);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, 999), 4.0);
+        // a degenerate cue does not divide by zero
+        assert_eq!(comp_x_of(2.0, 2.0, 254, 3.0), 54);
+        assert_eq!(comp_seconds_at(2.0, 2.0, 254, 100), 2.0);
+        assert_eq!(comp_drag_range(3.0, 2.0), Some((2.0, 3.0)));
+        assert_eq!(comp_drag_range(2.0, 2.01), None);
+        assert_eq!(comp_drag_range(5.0, 5.005), None);
+        assert_eq!(comp_drag_range(5.0, 5.02), Some((5.0, 5.02)));
+        assert_eq!(take_label(3, false), "T3");
+        assert_eq!(take_label(3, true), "T3 (o)");
+        assert_eq!(take_label(0, false), "T0");
+        assert_eq!(take_label(12, true), "T12 (o)");
+
+        // extreme sizes: no overflow, no division by zero
+        assert_eq!(comp_lane_height(100, 1usize << 32), 12);
+        assert_eq!(comp_lane_height(100, usize::MAX), 12);
+        assert_eq!(comp_lane_height(i32::MIN, 1), 12);
+        assert_eq!(comp_lane_height(i32::MAX, 1), i32::MAX);
+        assert_eq!(comp_x_of(2.0, 4.0, 0, 3.0), 27); // a width under the label column
+        assert_eq!(comp_x_of(2.0, 4.0, i32::MIN, 3.0), -1_073_741_770);
+        assert_eq!(comp_seconds_at(2.0, 4.0, i32::MIN, 100), 4.0);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 0, 100), 4.0);
+        assert_eq!(comp_seconds_at(2.0, 4.0, 254, i32::MIN), 2.0); // kept inside the cue
+    }
+
+    #[test]
+    fn timecode_texts_and_clip_lookup() {
+        let settings = lynx_core::song::video::VideoSettings::default(); // 25 fps
+        assert_eq!(timecode_text(&settings, 0.0), "00:00:00:00");
+        assert_eq!(timecode_text(&settings, 1.0), "00:00:01:00");
+        assert_eq!(timecode_text(&settings, 0.04), "00:00:00:01");
+        let t = parse_timecode_text(&settings, "00:00:02:00").unwrap();
+        assert!((t - 2.0).abs() < 1e-9);
+        assert!((parse_timecode_text(&settings, "00:00:00:01").unwrap() - 0.04).abs() < 1e-9);
+        assert_eq!(parse_timecode_text(&settings, "not a time"), None);
+        assert_eq!(parse_timecode_text(&settings, ""), None);
+        assert_eq!(parse_timecode_text(&settings, "00:00:00:25"), None); // 25 fps has frames 0..24
+        let mut s = settings.clone();
+        s.start_timecode = 3600.0; // the start timecode is removed on the way back
+        assert!((parse_timecode_text(&s, &timecode_text(&s, 5.0)).unwrap() - 5.0).abs() < 1e-9);
+
+        let mut a = Clip::default();
+        a.uid = 7;
+        let mut b = Clip::default();
+        b.uid = 9;
+        let mut s = Song::default();
+        s.playlist.push(a);
+        s.playlist.push(b);
+        assert_eq!(clip_index_of(&s, 9), Some(1));
+        assert_eq!(clip_index_of(&s, 8), None);
+        assert_eq!(clip_index_of(&s, 0), None); // 0 is no clip, even with a default-uid clip
+    }
+
+    #[test]
+    fn take_wav_is_mono_24_bit() {
+        let wav = wav24_from_mono(&[0.0, 0.5, -0.5, 2.0], 48000.0);
+        assert_eq!(wav.len(), 44 + 4 * 3);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes([wav[4], wav[5], wav[6], wav[7]]), 36 + 12);
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes([wav[16], wav[17], wav[18], wav[19]]), 16);
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1); // mono
+        assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 48000);
+        assert_eq!(u32::from_le_bytes([wav[28], wav[29], wav[30], wav[31]]), 48000 * 3); // byte rate
+        assert_eq!(u16::from_le_bytes([wav[32], wav[33]]), 3); // block align
+        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 24);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 12);
+        let sample = |i: usize| {
+            let b = &wav[44 + i * 3..47 + i * 3];
+            let v = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
+            if v & 0x80_0000 != 0 { v - (1 << 24) } else { v }
+        };
+        assert_eq!(sample(0), 0);
+        assert_eq!(sample(1), 4_194_304); // 0.5 of full scale
+        assert_eq!(sample(2), -4_194_304);
+        assert_eq!(sample(3), 8_388_607); // clipped
+        // rounded, and clamped at both ends
+        let round = wav24_from_mono(&[0.25, -0.25, 1.0, -1.0, -2.0], 48000.0);
+        let s = |i: usize| {
+            let b = &round[44 + i * 3..47 + i * 3];
+            let v = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
+            if v & 0x80_0000 != 0 { v - (1 << 24) } else { v }
+        };
+        assert_eq!(s(0), 2_097_152);
+        assert_eq!(s(1), -2_097_152);
+        assert_eq!(s(2), 8_388_607);
+        assert_eq!(s(3), -8_388_607);
+        assert_eq!(s(4), -8_388_607);
+        // no samples: the 44-byte header alone; a zero rate becomes 1 Hz
+        let empty = wav24_from_mono(&[], 48000.0);
+        assert_eq!(empty.len(), 44);
+        assert_eq!(u32::from_le_bytes([empty[40], empty[41], empty[42], empty[43]]), 0);
+        let one = wav24_from_mono(&[0.0], 0.0);
+        assert_eq!(u16::from_le_bytes([one[24], one[25]]), 1);
+        assert_eq!(u32::from_le_bytes([one[28], one[29], one[30], one[31]]), 3);
+        // an odd sample count: 3 bytes each, block align 3, no padding
+        let odd = wav24_from_mono(&[0.1, -0.1, 0.2], 44100.0);
+        assert_eq!(odd.len(), 44 + 9);
+        assert_eq!(u32::from_le_bytes([odd[40], odd[41], odd[42], odd[43]]), 9);
+        assert_eq!(u16::from_le_bytes([odd[32], odd[33]]), 3);
+        assert_eq!(u32::from_le_bytes([odd[28], odd[29], odd[30], odd[31]]), 44100 * 3);
+        // extreme and non-finite rates saturate instead of overflowing
+        let huge = wav24_from_mono(&[0.0], f64::MAX);
+        assert_eq!(u32::from_le_bytes([huge[24], huge[25], huge[26], huge[27]]), u32::MAX);
+        assert_eq!(u32::from_le_bytes([huge[28], huge[29], huge[30], huge[31]]), u32::MAX);
+        let nan = wav24_from_mono(&[0.0], f64::NAN);
+        assert_eq!(u32::from_le_bytes([nan[24], nan[25], nan[26], nan[27]]), 1);
+    }
+
+    #[test]
+    fn timecode_text_and_parse_round_trip() {
+        use crate::test_util::Rng;
+        use lynx_core::videotime::{frame_at, frame_start, rate_at, RATE_COUNT};
+
+        let mut rng = Rng::new(0x5eed_1234);
+        for ri in 0..RATE_COUNT as i32 {
+            let rate = rate_at(ri);
+            let mut settings = lynx_core::song::video::VideoSettings::default();
+            settings.rate = rate;
+            let max_frame = (rate.fps() * 3600.0 * 4.0) as u64; // up to four hours
+            // a frame time formats and parses back to exactly the same frame
+            for _ in 0..200 {
+                let f = rng.below(max_frame) as i64;
+                let sec = frame_start(f, &rate);
+                let text = timecode_text(&settings, sec);
+                let back = parse_timecode_text(&settings, &text).unwrap_or_else(|| panic!("rate {ri} frame {f}: {text:?}"));
+                assert_eq!(frame_at(back, &rate), f, "rate {ri} frame {f} text {text:?}");
+                assert_eq!(back, sec, "rate {ri} frame {f} text {text:?}");
+                assert_eq!(timecode_text(&settings, back), text);
+            }
+            // any time parses back inside the frame that holds it, and re-formats the same
+            for _ in 0..200 {
+                let sec = rng.f64_in(0.0, 4.0 * 3600.0);
+                let text = timecode_text(&settings, sec);
+                let back = parse_timecode_text(&settings, &text).unwrap_or_else(|| panic!("rate {ri}: {text:?}"));
+                assert_eq!(frame_at(back, &rate), frame_at(sec, &rate), "rate {ri} {sec}");
+                assert_eq!(timecode_text(&settings, back), text);
+            }
+            // negative times too (the text carries the sign)
+            for _ in 0..100 {
+                let sec = -rng.f64_in(0.0, 3600.0);
+                let text = timecode_text(&settings, sec);
+                let back = parse_timecode_text(&settings, &text).unwrap_or_else(|| panic!("rate {ri}: {text:?}"));
+                assert_eq!(frame_at(back, &rate), frame_at(sec, &rate), "rate {ri} {sec}");
+            }
+            // a start timecode shifts by whole frames, and the text still round-trips
+            settings.start_timecode = frame_start(rng.below(max_frame) as i64, &rate);
+            for _ in 0..100 {
+                let sec = frame_start(rng.below(max_frame) as i64, &rate);
+                let text = timecode_text(&settings, sec);
+                let back = parse_timecode_text(&settings, &text).unwrap();
+                assert!((back - sec).abs() <= 1.0 / rate.fps() + 1e-9, "rate {ri} {sec} -> {back}");
+                assert_eq!(timecode_text(&settings, back), text);
+            }
+        }
+    }
+
+    #[test]
+    fn comp_strip_geometry_is_consistent() {
+        use crate::test_util::Rng;
+
+        let mut rng = Rng::new(0xc0ff_ee42);
+        for _ in 0..500 {
+            let width = rng.below(2001) as i32;
+            let cue_in = rng.f64_in(-100.0, 100.0);
+            let cue_out = cue_in + rng.f64_in(0.001, 50.0);
+            let t = rng.f64_in(cue_in, cue_out);
+            let x = comp_x_of(cue_in, cue_out, width, t);
+            // x grows with the time (a width under the label column has a negative span in the
+            // C++ too, so monotonicity only holds from the label width up)
+            let later = t + (cue_out - t) * rng.f64_in(0.0, 1.0);
+            if width >= COMP_LABEL_WIDTH {
+                assert!(comp_x_of(cue_in, cue_out, width, later) >= x);
+            }
+            // a time read off the strip always stays inside the cue
+            let s = comp_seconds_at(cue_in, cue_out, width, x);
+            assert!(s >= cue_in && s <= cue_out, "{cue_in} {cue_out} {width} {x} {s}");
+            // and time grows with x
+            let x2 = rng.below(width.max(1) as u64) as i32;
+            let (a, b) = (x.min(x2), x.max(x2));
+            assert!(comp_seconds_at(cue_in, cue_out, width, a) <= comp_seconds_at(cue_in, cue_out, width, b));
+            if width > COMP_LABEL_WIDTH {
+                // the two conversions invert each other within their rounding
+                let per_px = (cue_out - cue_in) / (width - COMP_LABEL_WIDTH) as f64;
+                assert!((s - t).abs() <= per_px * 0.5 + 1e-9);
+                assert!((comp_x_of(cue_in, cue_out, width, s) - x).abs() <= 1);
+                // the ends map to the ends
+                assert_eq!(comp_x_of(cue_in, cue_out, width, cue_in), COMP_LABEL_WIDTH);
+                assert_eq!(comp_x_of(cue_in, cue_out, width, cue_out), width);
+                assert_eq!(comp_seconds_at(cue_in, cue_out, width, COMP_LABEL_WIDTH), cue_in);
+                assert_eq!(comp_seconds_at(cue_in, cue_out, width, width), cue_out);
+            }
+        }
+        // a lane never drops below 12 px, never shrinks as takes are added, and is the floor of
+        // the height split when that is above the floor
+        let mut last = i32::MAX;
+        for takes in 0..64usize {
+            let h = comp_lane_height(1000, takes);
+            assert!(h >= 12);
+            assert!(h <= last);
+            last = h;
+            assert_eq!(h, (1000 / takes.max(1) as i32).max(12));
+        }
+        for _ in 0..200 {
+            let height = rng.below(4000) as i32;
+            let takes = rng.usize_below(40);
+            let h = comp_lane_height(height, takes);
+            assert_eq!(h, (height / takes.max(1) as i32).max(12));
+            assert!(h >= 12);
+        }
     }
 }

@@ -134,21 +134,36 @@ pub const AMP_CURVE_WIDTH: f32 = 1.0;
 
 
 /// Snap a tick to the grid (`ticks_per_step` when on, else the tick), as the editor's `snap` does.
+/// A grid of zero or less snaps to whole ticks (the editor's grid is always positive).
 pub fn snap(tick: f64, on: bool, ticks_per_step: i64) -> i64 {
-    let grid = if on { ticks_per_step as f64 } else { 1.0 };
+    let grid = if on && ticks_per_step > 0 { ticks_per_step as f64 } else { 1.0 };
     (tick / grid).round() as i64 * grid as i64
 }
 
-/// The tick a dragged point may take: it cannot pass its neighbours.
+/// The tick a dragged point may take: it cannot pass its neighbours. An out-of-range index (the C++
+/// drag guards against it) clamps to the lane's ends instead of panicking.
 pub fn clamp_drag_tick(points: &[AutomationPoint], index: i32, tick: i64) -> i64 {
-    let lo = if index > 0 { points[index as usize - 1].tick } else { 0 };
-    let hi = points.get(index as usize + 1).map(|p| p.tick).unwrap_or(i64::MAX);
-    tick.clamp(lo, hi)
+    let lo = if index > 0 && (index as usize) <= points.len() { points[index as usize - 1].tick } else { 0 };
+    let hi = if index >= 0 {
+        points.get(index as usize + 1).map(|p| p.tick).unwrap_or(i64::MAX)
+    } else {
+        points.first().map(|p| p.tick).unwrap_or(i64::MAX)
+    };
+    // JUCE jlimit order, so an unsorted lane (lo > hi) cannot panic like clamp would
+    if tick < lo {
+        lo
+    } else if tick > hi {
+        hi
+    } else {
+        tick
+    }
 }
 
 /// Which way a positive tension change bends the segment (the handle follows the mouse up and down).
+/// No such segment: the neutral sign.
 pub fn tension_sign(points: &[AutomationPoint], segment: i32) -> f32 {
-    if points[segment as usize + 1].value >= points[segment as usize].value {
+    let valid = segment >= 0 && (segment as usize) + 1 < points.len();
+    if valid && points[segment as usize + 1].value >= points[segment as usize].value {
         -1.0
     } else {
         1.0

@@ -259,3 +259,32 @@ pub fn plugin_slug(name: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // tests/ToolsGuide190vgTests.inc: toolsguide190vg_catalogue
+    #[test]
+    fn toolsguide190vg_catalogue() {
+        let mut cats = std::collections::HashSet::new();
+        for c in CATEGORIES {
+            assert!(cats.insert(c.id), "{}", c.id);
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut other_ids = 0;
+        for p in PLUGINS {
+            assert!(ids.insert(p.id), "{}", p.id);
+            assert!(cats.contains(p.category), "{}", p.id);
+            assert!(p.what.chars().count() > 10, "{}", p.id);
+            // the id is the wiki page id of the name (the site keeps one second entry under another id)
+            let generated = p.id.starts_with("gen-");
+            let expected = format!("{}{}", if generated { "gen-" } else { "fx-" }, plugin_slug(p.name));
+            if p.id != expected {
+                other_ids += 1;
+            }
+        }
+        assert!(PLUGINS.len() >= 200);
+        assert!(other_ids <= 1, "{other_ids}");
+    }
+}

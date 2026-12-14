@@ -96,7 +96,7 @@ pub enum ProxyState {
 pub struct SandboxProxy {
     session: Option<SandboxSession>,
     remote: RemotePlugin,
-    shared: SharedBlock,
+    shared: Box<SharedBlock>,
     state: ProxyState,
     plugin_name: String,
     dead: Option<SandboxDeath>,
@@ -126,7 +126,7 @@ impl SandboxProxy {
                 Ok(Self {
                     session: Some(session),
                     remote,
-                    shared: SharedBlock::new(),
+                    shared: Box::new(SharedBlock::new()),
                     state: ProxyState::Ready,
                     plugin_name: description.name.clone(),
                     dead: None,
@@ -184,6 +184,46 @@ impl SandboxProxy {
 
     pub fn latency(&self) -> i32 {
         self.remote.latency()
+    }
+
+    /// The plugin group this proxy's process hosts (`sandboxGroupOf`).
+    pub fn group(&self) -> &str {
+        &self.remote.group
+    }
+
+    /// Whether the proxy runs through the 32-bit bridge (`isBridged32`).
+    pub fn is_bridged32(&self) -> bool {
+        self.remote.bits32
+    }
+
+    /// The child process's id (`sandboxedPluginProcessId`; 0 when the plugin did not report one).
+    pub fn process_id(&self) -> i32 {
+        self.remote.pid
+    }
+
+    /// FL's wrapper Settings › GUI: whether the editor is DPI-aware and whether it is sized in logical
+    /// pixels (`setSandboxedEditorScaling`).
+    pub fn set_editor_scaling(&self, dpi_aware: bool, scale_editor_dimensions: bool) {
+        self.remote.dpi_aware.store(dpi_aware, std::sync::atomic::Ordering::Release);
+        self.remote.scale_editor_dimensions.store(scale_editor_dimensions, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The editor scaling now (`dpi_aware`, `scale_editor_dimensions`).
+    pub fn editor_scaling(&self) -> (bool, bool) {
+        (
+            self.remote.dpi_aware.load(std::sync::atomic::Ordering::Acquire),
+            self.remote.scale_editor_dimensions.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    /// Asks the child to hang forever (`hangSandboxedPluginForTest`).
+    pub fn hang_for_test(&self) {
+        self.tell_test("hang");
+    }
+
+    /// Asks the child to crash (`crashSandboxedPluginForTest`).
+    pub fn crash_for_test(&self) {
+        self.tell_test("crash");
     }
 
     /// The plugin's state (`getStateInformation`): ask the child, keep the last answer on a timeout.
@@ -441,7 +481,7 @@ mod tests {
     use super::*;
     use lynx_bridge::channel::FakeDoorbells;
     use lynx_bridge::parent::{ExitWatch, Launched, LaunchSpec, MessageLink};
-    use lynx_bridge::plugin_host::PluginDescription as BridgeDescriptionCheck;
+    use lynx_bridge::plugin::PluginDescription as BridgeDescriptionCheck;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::{Condvar, Mutex};
@@ -509,7 +549,7 @@ mod tests {
         d.file_or_identifier = "/p/synth.vst3".into();
         d.unique_id = 7;
         d.num_output_channels = 2;
-        PluginDescription {
+        let p = PluginDescription {
             name: d.name.clone(),
             descriptive_name: d.name.clone(),
             plugin_format_name: d.plugin_format_name.clone(),
@@ -519,7 +559,8 @@ mod tests {
             num_input_channels: 2,
             num_output_channels: 2,
             ..PluginDescription::default()
-        }
+        };
+        p
     }
 
     fn opened_reply(seq: i64) -> Message {
@@ -560,7 +601,9 @@ mod tests {
     }
 
     fn open_proxy(process: Arc<SandboxProcess>, doorbells: Arc<FakeDoorbells>) -> SandboxProxy {
-        SandboxProxy::open(process, Box::new(doorbells), "LYNX-sandbox-1-0", &description(), 48000.0, 512, "", false, "vendor:acme").unwrap()
+        let desc = description();
+        let p = SandboxProxy::open(process, Box::new(doorbells), "LYNX-sandbox-1-0", &desc, 48000.0, 512, "", false, "vendor:acme");
+        p.unwrap()
     }
 
     #[test]
@@ -587,8 +630,8 @@ mod tests {
         // a failed launch is an error, by bitness
         let bad = FakeLauncher { link: FakeLink::default(), launched: Mutex::new(Vec::new()), fail: true };
         let mut pool2 = SandboxPool::new();
-        assert!(pool2.join_or_launch("g", false, &bad, Path::new("/x")).unwrap_err().contains("could not start the plugin process"));
-        assert!(pool2.join_or_launch("32|g", true, &bad, Path::new("/x")).unwrap_err().contains("32-bit bridge"));
+        assert!(pool2.join_or_launch("g", false, &bad, Path::new("/x")).err().unwrap().contains("could not start the plugin process"));
+        assert!(pool2.join_or_launch("32|g", true, &bad, Path::new("/x")).err().unwrap().contains("32-bit bridge"));
         assert_eq!(process_group_key("vendor:acme", true), "32|vendor:acme");
         assert_eq!(process_group_key("vendor:acme", false), "vendor:acme");
         assert_eq!(process_group_key("", true), "");
@@ -606,7 +649,16 @@ mod tests {
         assert_eq!(proxy.state(), ProxyState::Ready);
         assert_eq!(proxy.latency(), 32);
         assert_eq!(proxy.remote().parameter(0).unwrap().name(), "Gain");
-        assert!(!link.sent_messages().is_empty());
+        assert_eq!(proxy.group(), "vendor:acme");
+        assert!(!proxy.is_bridged32());
+        assert_eq!(proxy.process_id(), 777);
+        assert_eq!(proxy.editor_scaling(), (true, false));
+        proxy.set_editor_scaling(false, true);
+        assert_eq!(proxy.editor_scaling(), (false, true));
+        proxy.hang_for_test();
+        proxy.crash_for_test();
+        let kinds: Vec<String> = link.sent_messages().iter().map(|m| m.kind.clone()).collect();
+        assert!(kinds.contains(&"hang".to_string()) && kinds.contains(&"crash".to_string()));
 
         let (process, _link, responder) = process_with_child(|req| {
             Message::new("opened").with("seq", req.get_int("seq").unwrap()).with("ok", false).with("error", "no such plugin")
@@ -654,7 +706,7 @@ mod tests {
         let (process, link, responder) = process_with_child(|req| opened_reply(req.get_int("seq").unwrap()));
         let mut proxy = open_proxy(process, Arc::new(FakeDoorbells::default()));
         responder.join().unwrap();
-        proxy.session.as_ref().unwrap().owner().mark_dead(true);
+        proxy.session.as_ref().unwrap().mark_dead();
         assert!(proxy.poll_dead());
         assert_eq!(proxy.death().unwrap().crashed, true);
         let mut log = DeathLog::default();
@@ -773,5 +825,105 @@ mod tests {
         // the codec round-trips the tree the parent's Message encodes to
         assert_eq!(message_to_tree(&open).kind, "open");
         assert_eq!(tree_to_message(&message_to_tree(&open)).get_str("shm"), Some("s"));
+    }
+
+    #[test]
+    fn the_child_slot_lifecycle_matches_a_set_model() {
+        use crate::test_support::Rng;
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed ^ 0x5b);
+            let mut child = ChildSide::new(FakeChildHost { state: "saved".into() });
+            let mut slots = std::collections::BTreeSet::new();
+            let mut state = ChildState::Starting;
+            for step in 0..80 {
+                let kind = match rng.below(10) {
+                    0..=2 => "open",
+                    3..=5 => "close",
+                    6 => "getState",
+                    7 => "setState",
+                    8 => "hang",
+                    _ => "crash",
+                };
+                let slot = rng.range(-2, 3);
+                let mut message = Message::new(kind).with("slot", slot);
+                let described = if kind == "open" {
+                    let ok = rng.below(4) != 0;
+                    message = message
+                        .with("shm", "s")
+                        .with("description", if ok { "<x/>" } else { "" })
+                        .with("sampleRate", 48000.0)
+                        .with("blockSize", 512);
+                    ok
+                } else {
+                    true
+                };
+                let want = if state == ChildState::Done {
+                    ChildControl::Quit
+                } else {
+                    match kind {
+                        "open" => {
+                            if described {
+                                slots.insert(slot);
+                                state = ChildState::Running;
+                            }
+                        }
+                        "close" => {
+                            slots.remove(&slot);
+                            if slots.is_empty() && state == ChildState::Running {
+                                state = ChildState::Drained;
+                            }
+                        }
+                        "crash" => state = ChildState::Done,
+                        _ => {}
+                    }
+                    if kind == "crash" {
+                        ChildControl::Crash
+                    } else {
+                        ChildControl::None
+                    }
+                };
+                let got = child.handle(message);
+                assert_eq!(got, want, "seed {seed} step {step} kind {kind}");
+                assert_eq!(child.state(), state, "seed {seed} step {step} kind {kind}");
+                assert_eq!(child.slot_count(), slots.len(), "seed {seed} step {step} kind {kind}");
+                child.worker_mut().take_outgoing();
+            }
+        }
+    }
+
+    struct RunNow;
+    impl TeardownSpawner for RunNow {
+        fn spawn(&self, job: Box<dyn FnOnce() + Send>) -> bool {
+            job();
+            true
+        }
+    }
+
+    #[test]
+    fn a_proxy_records_its_death_once_and_retires_once() {
+        use crate::test_support::Rng;
+        for seed in 0..8u64 {
+            let (process, _link, responder) = process_with_child(|req| opened_reply(req.get_int("seq").unwrap()));
+            let mut proxy = open_proxy(process, Arc::new(FakeDoorbells::default()));
+            responder.join().unwrap();
+            let mut rng = Rng::new(seed ^ 0x2d);
+            let mut first = None;
+            for _ in 0..12 {
+                let crashed = rng.below(2) == 1;
+                proxy.note_dead(crashed);
+                if first.is_none() {
+                    first = Some(crashed);
+                }
+                assert_eq!(proxy.state(), ProxyState::Dead);
+                assert_eq!(proxy.death().unwrap().crashed, first.unwrap());
+            }
+            assert!(proxy.poll_dead());
+            assert_eq!(proxy.death().unwrap().crashed, first.unwrap());
+            let retirements = Retirements::new();
+            assert!(proxy.retire(&retirements, &RunNow));
+            assert_eq!(proxy.state(), ProxyState::Closed);
+            assert!(!proxy.retire(&retirements, &RunNow));
+            assert!(retirements.finish(Duration::from_millis(200)));
+        }
     }
 }

@@ -317,8 +317,9 @@ mod tests {
         let base = shown(false, false);
         assert!(base.iter().all(|e| e.have != Have::Missing));
         assert!(base.iter().all(|e| !e.conditional));
-        // Crossfade with is greyedOnly => shown only when crossfade_with_greyed
-        assert!(!base.iter().any(|e| e.text == "Crossfade with"));
+        // Crossfade with is a normal entry (the greyed flag only hides greyedOnly ones, and fl() has none)
+        assert!(base.iter().any(|e| e.text == "Crossfade with"));
+        assert!(!base.iter().any(|e| e.text == "Crossfade selected"));
         let with_xfade = shown(true, false);
         assert!(with_xfade.iter().any(|e| e.text == "Crossfade with"));
         let with_sel = shown(false, true);
@@ -464,7 +465,7 @@ mod tests {
         ];
         assert_eq!(texts(&shown(true, false)), usual);
         let mut overlapped = usual.clone();
-        let pos = overlapped.iter().position(|s| s == "Fade in curve >").unwrap();
+        let pos = overlapped.iter().position(|s| *s == "Fade in curve >").unwrap();
         overlapped.insert(pos, "Crossfade selected");
         assert_eq!(texts(&shown(false, true)), overlapped);
         assert!(shown(true, true).iter().all(|e| e.have != Have::Missing));
@@ -475,7 +476,7 @@ mod tests {
         assert_eq!(extras.first().copied(), Some("Color palette"));
         assert_eq!(extras.last().copied(), Some("Paste here"));
         for &x in &extras {
-            assert!(!fl_expected.iter().any(|f| f == x || *f == format!("{x} >")));
+            assert!(!fl_expected.iter().any(|f| *f == x || *f == format!("{x} >")));
         }
 
         let chops = time_based_chops();
@@ -507,6 +508,64 @@ mod tests {
         let windows = vec![ClipWindow { offset: 0, length: 500 }, ClipWindow { offset: 500, length: 2000 }];
         assert_eq!(current_region(&windows, &audio_clip(0, 500, 2001)), 1);
         assert_eq!(current_region(&windows, &audio_clip(0, 500, 3500)), -1);
+    }
+
+    /// Derived from `tests/FlFacts190gwTests.inc` (`flfacts190gw_clip_menu_items`): the items LYNX performs.
+    #[test]
+    fn flfacts190gw_clip_menu_items() {
+        let all = shown(false, false);
+        let has = |text: &str| all.iter().any(|e| e.text == text);
+        assert!(has("Pitch-correct sample") && has("Time-warp sample") && has("Crossfade with") && has("Deverb"));
+    }
+
+    /// Derived from `tests/FlFix190eyTests.inc` (`flfix190ey_fade_curve_submenu_is_fls`).
+    #[test]
+    fn flfix190ey_fade_curve_submenu_is_fls() {
+        let texts: Vec<String> = fade_curve()
+            .iter()
+            .map(|e| match e.kind {
+                Kind::Header => format!("[{}]", e.text),
+                Kind::Check => format!("(v) {}", e.text),
+                _ => e.text.clone(),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Reset",
+                "Normalize",
+                "Normalize selection as a group",
+                "Create crossfade",
+                "(v) Manual",
+                "[Declicker]",
+                "(v) Automatic",
+                "(v) Disabled",
+                "(v) Enabled",
+                "[Curve shape]",
+                "(v) Smooth curve",
+                "(v) Single curve",
+            ]
+        );
+        // the clip menu shows both submenus
+        let curves = shown(true, false).iter().filter(|e| e.text == "Fade in curve" || e.text == "Fade out curve").count();
+        assert_eq!(curves, 2);
+    }
+
+    /// Derived from `tests/Ara190kxTests.inc` (`ara190kx_ids_tempo_and_menu`), `tests/Poly2Midi190ljTests.inc`
+    /// (`poly190lj_clip_menu_lists_the_polyphonic_item`) and `tests/PolyEdit190lkTests.inc`
+    /// (`polyedit190lk_saved_model_round_trip`): LYNX's extras list its editors, FL's list never does.
+    #[test]
+    fn lynx_editors_are_extras_never_fl_items() {
+        let extras = lynx_extras();
+        let fl_entries = fl();
+        let fl_texts: Vec<&str> = fl_entries.iter().map(|e| e.text.as_str()).collect();
+        assert!(extras.contains(&"Edit in ARA plugin"));
+        let at = extras.iter().position(|e| *e == "Convert to MIDI (polyphonic)...").unwrap();
+        assert!(at > 0 && extras[at - 1] == "Convert to MIDI");
+        assert!(extras.contains(&"Edit notes (polyphonic)..."));
+        for text in ["Edit in ARA plugin", "Convert to MIDI (polyphonic)...", "Edit notes (polyphonic)..."] {
+            assert!(!fl_texts.contains(&text), "{text}");
+        }
     }
 
     /// Derived from `tests/QuickWins190vtTests.inc` (`quickwins190vt_chop_into_regions_and_trim`).

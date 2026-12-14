@@ -20,6 +20,10 @@ pub trait PluginParams {
     fn label(&self, target: &AutomationTarget) -> String;
     /// The parameter's text at its current value (JUCE's `getCurrentValueAsText`).
     fn current_text(&self, target: &AutomationTarget) -> Option<String>;
+    /// The parameter's current value (JUCE's `getValue`), when the host has one.
+    fn current_value(&self, _target: &AutomationTarget) -> Option<f32> {
+        None
+    }
     /// A LYNX control's value as text (the app's `lasttweak::valueText`), when it has one.
     fn control_text(&self, _song: &Song, _target: &AutomationTarget, _value: f32) -> Option<String> {
         None

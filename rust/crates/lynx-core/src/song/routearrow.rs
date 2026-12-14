@@ -51,33 +51,27 @@ mod tests {
     use crate::song::song::Song;
     use crate::song::values::MixerSend;
 
-    fn song_with_inserts(n: usize) -> Song {
-        let mut s = Song::default();
-        s.mixer = crate::cowvector::CowVector::from_vec(Song::default_mixer(0));
-        for i in 1..n {
-            s.mixer.push(MixerTrack { name: format!("Insert {i}"), ..Default::default() });
-        }
-        s
-    }
-
     #[test]
     fn route_arrow_states() {
-        let mut s = song_with_inserts(4); // Master + 1..3
-        // select insert 1: it can route to 2,3; 0 is master (blocked by selection rule? selected!=0 so master is a target)
-        assert_eq!(of(&s, 1, 1), State::Out);
-        assert_eq!(of(&s, 1, 2), State::Available);
-        assert_eq!(of(&s, 1, 0), State::Available); // can route to master
-        // make 1 -> 2
-        s.mixer.edit()[1].sends.push(MixerSend { target: 2, level: 0.8, pre: false });
-        s.mixer.edit()[1].to_master = false;
-        assert_eq!(of(&s, 1, 2), State::Routed);
-        assert!(receives(&s, 2));
-        assert!(!receives(&s, 3));
-        // routing 2 -> 1 would make a cycle
-        assert_eq!(of(&s, 2, 1), State::Blocked);
-        // master selected: no arrows offered
-        assert_eq!(of(&s, 0, 2), State::Blocked);
-        // out of range
-        assert_eq!(of(&s, 1, 99), State::None);
+        // C++: Rackmix190ioTests.inc rackmix190io_route_arrow_states
+        let mut s = Song::make_default();
+        while s.mixer.size() < 6 {
+            s.mixer.push(MixerTrack::default());
+        }
+        s.set_route(1, 3, true, 0.8); // 1 -> 3
+        s.set_route(3, 4, true, 0.8); // 3 -> 4
+        assert_eq!(of(&s, 3, 3), State::Out);
+        assert_eq!(of(&s, 3, 4), State::Routed);
+        assert_eq!(of(&s, 3, 1), State::Blocked); // 1 feeds 3: back to 1 would loop
+        assert_eq!(of(&s, 3, 2), State::Available);
+        assert_eq!(
+            of(&s, 3, 0),
+            if s.mixer[3].to_master { State::Routed } else { State::Available }
+        );
+        assert_eq!(of(&s, 4, 1), State::Blocked); // 1 -> 3 -> 4: a loop through 3
+        assert_eq!(of(&s, 0, 2), State::Blocked); // the Master sends nowhere inside the Mixer
+        assert_eq!(of(&s, 0, 0), State::Out);
+        assert_eq!(of(&s, 3, 99), State::None);
+        assert!(receives(&s, 3) && receives(&s, 4) && !receives(&s, 2));
     }
 }

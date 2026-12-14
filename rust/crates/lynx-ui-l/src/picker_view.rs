@@ -3,7 +3,7 @@
 //! tab order and the keyboard helpers. Building the tiles, loading pictures and drawing are
 //! host glue.
 
-use crate::thumbs::{MAX_HEIGHT, MAX_WIDTH};
+use crate::thumbs::{MAX_HEIGHT, MAX_WIDTH, PICTURE_SCALE};
 
 /// The search box keeps this many characters.
 pub const MAX_SEARCH: usize = 70;
@@ -31,7 +31,7 @@ pub fn budgeted(width: i32, height: i32) -> (i32, i32) {
     if width <= 0 || height <= 0 {
         return (0, 0);
     }
-    let k = (1.0f64)
+    let k = (PICTURE_SCALE as f64)
         .min(MAX_WIDTH as f64 / width as f64)
         .min(MAX_HEIGHT as f64 / height as f64);
     (
@@ -119,6 +119,77 @@ pub fn step_wrapping(usable: &[bool], at: i32, delta: i32) -> i32 {
         }
     }
     k
+}
+
+// --- the tab strip and the tile flow (round 169k) ----------------------------------------------------
+
+/// The tab strip: generator categories, "All", effect categories (each list in the picker's
+/// order, empty ones left out by the caller).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tabs {
+    pub generators: Vec<String>,
+    pub effects: Vec<String>,
+}
+
+impl Tabs {
+    pub fn count(&self) -> i32 {
+        (self.generators.len() + self.effects.len()) as i32 + 1
+    }
+    /// The "All" tab's index (after the generator categories).
+    pub fn all(&self) -> i32 {
+        self.generators.len() as i32
+    }
+    pub fn is_generator(&self, tab: i32) -> bool {
+        tab >= 0 && tab < self.all()
+    }
+    pub fn is_effect(&self, tab: i32) -> bool {
+        tab > self.all() && tab < self.count()
+    }
+    pub fn name(&self, tab: i32) -> &str {
+        if self.is_generator(tab) {
+            &self.generators[tab as usize]
+        } else if self.is_effect(tab) {
+            &self.effects[(tab - self.all() - 1) as usize]
+        } else {
+            "All"
+        }
+    }
+}
+
+/// The wheel: one tab per notch, down (negative delta) to the right; it stops at both ends.
+pub fn step_tab(tabs: &Tabs, tab: i32, notches_down: i32) -> i32 {
+    (tab + notches_down).clamp(0, tabs.count() - 1)
+}
+
+/// Tiles flowing in rows: the largest tile width tried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flow {
+    pub tile_width: i32,
+    pub tile_height: i32,
+    pub columns: i32,
+    pub rows: i32,
+}
+
+/// The largest tile width (from `max_width` down to `min_width`, in steps of 4, `aspect` =
+/// height / width) at which `n` tiles fit in `width` × `height` with `gap` between them. When even
+/// the smallest size does not fit, the smallest size (the caller scrolls).
+pub fn fit_tiles(n: i32, width: i32, height: i32, gap: i32, min_width: i32, max_width: i32, aspect: f64) -> Flow {
+    let mut f = Flow::default();
+    if n <= 0 || width <= 0 || height <= 0 {
+        return f;
+    }
+    let mut w = min_width.max(max_width);
+    while w >= min_width {
+        let h = ((w as f64 * aspect) as i32).max(1);
+        let columns = ((width + gap) / (w + gap)).max(1);
+        let rows = (n + columns - 1) / columns;
+        f = Flow { tile_width: w, tile_height: h, columns, rows };
+        if rows * h + (rows - 1) * gap <= height {
+            return f;
+        }
+        w -= 4;
+    }
+    f
 }
 
 // --- FL's tile packing (round 175b) ------------------------------------------------------------------
@@ -281,6 +352,13 @@ pub fn tab_font_size(text_width: impl Fn(i32) -> i32, count: i32, room: i32, ui_
         size -= 1;
     }
     size
+}
+
+/// The tab strip's centre line: just under the tiles (`reach` + 80), at most the form's height;
+/// half the tallest tab + 21 above it.
+pub fn tab_centre_y(reach: i32, form_height: i32, tab_height: i32, ui_scale: f64) -> i32 {
+    let base = form_height.min(reach + round_fl(80.0 * ui_scale));
+    base - (tab_height / 2 + round_fl(21.0 * ui_scale))
 }
 
 // --- pictures: loading and the fade-in -----------------------------------------------------------------
@@ -559,7 +637,7 @@ mod tests {
     #[test]
     fn tiles_fit_the_budget() {
         assert_eq!(budgeted(1000, 400), (258, 103));
-        assert_eq!(budgeted(100, 50), (100, 50));
+        assert_eq!(budgeted(100, 50), (50, 25)); // never more than half the editor
         assert_eq!(budgeted(0, 50), (0, 0));
         assert_eq!(budgeted(516, 256), (258, 128));
         assert_eq!(budgeted(516, 100), (258, 50));
@@ -588,6 +666,30 @@ mod tests {
         assert_eq!(search_jump("a", &names2), 1);
     }
 
+    // tests/Picker171cTests.inc: picker171c_search_like_fl
+    #[test]
+    fn search_and_drop_word_like_fl() {
+        assert!(name_matches("del", "Multiband Delay"));
+        assert!(name_matches("DEL", "Fruity Delay 3"));
+        assert!(!name_matches("del", "Fruity Limiter"));
+        assert!(name_matches("", "anything"));
+        // the pointed-at tile: the first name that starts with the text, else the last one that contains it
+        let names: Vec<String> = ["Fruity Delay 2", "Fruity Delay 3", "Fruity Limiter", "Multiband Delay"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(search_jump("del", &names), 3);
+        assert_eq!(search_jump("fruity", &names), 0);
+        assert_eq!(search_jump("LIM", &names), 2);
+        assert_eq!(search_jump("xyz", &names), -1);
+        assert_eq!(search_jump("", &names), -1);
+        // Ctrl+Backspace: back to the previous space
+        assert_eq!(drop_last_word("fruity del"), "fruity ");
+        assert_eq!(drop_last_word("fruity del  "), "fruity ");
+        assert_eq!(drop_last_word("fruity"), "");
+        assert_eq!(drop_last_word(""), "");
+    }
+
     #[test]
     fn tabs_put_generators_first_and_all_last() {
         let names = vec!["Misc", "All", "Synth", "Generators", "FX", "Synth"]
@@ -599,6 +701,52 @@ mod tests {
             vec!["Generators", "FX", "Misc", "Synth", "All"]
         );
         assert!(order_tabs(Vec::new(), "G", "All").is_empty());
+        // tests/Picker171cTests.inc: picker171c_tabs_lynx_first_az_installed_last
+        let fx: Vec<String> = ["Misc", "Installed", "Delay reverb", "LYNX SHARE", "dynamics", "Controller", "Misc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            order_tabs(fx, "LYNX SHARE", "Installed"),
+            vec!["LYNX SHARE", "Controller", "Delay reverb", "dynamics", "Misc", "Installed"]
+        );
+    }
+
+    // tests/Gap169kPickerTests.inc: gap169k_picker_tabs_and_wheel_like_fl
+    #[test]
+    fn tabs_and_wheel_stop_at_both_ends() {
+        let tabs = Tabs {
+            generators: ["Synth", "Sampler", "Drum"].iter().map(|s| s.to_string()).collect(),
+            effects: ["Delay & reverb", "Distortion", "Dynamics", "EQ & filter"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        assert_eq!(tabs.count(), 8);
+        assert_eq!(tabs.all(), 3);
+        assert_eq!(tabs.name(3), "All");
+        assert!(tabs.is_generator(0) && tabs.is_generator(2) && !tabs.is_generator(3));
+        assert!(tabs.is_effect(4) && tabs.is_effect(7) && !tabs.is_effect(8));
+        assert_eq!(tabs.name(5), "Distortion");
+        // 3 notches down from All: the third effect category; it stops at both ends
+        assert_eq!(step_tab(&tabs, tabs.all(), 3), 6);
+        assert_eq!(step_tab(&tabs, tabs.all(), 30), 7);
+        assert_eq!(step_tab(&tabs, 1, -5), 0);
+    }
+
+    // tests/Gap169kPickerTests.inc: gap169k_picker_tiles_fit
+    #[test]
+    fn tiles_fit_the_box_at_the_largest_size() {
+        // few tiles: the biggest size
+        let f = fit_tiles(4, 900, 600, 10, 70, 190, 0.55);
+        assert_eq!((f.tile_width, f.columns, f.rows), (190, 4, 1));
+        // many tiles: smaller until they fit the height
+        let f = fit_tiles(120, 900, 800, 10, 70, 190, 0.55);
+        assert!(f.tile_width < 190 && f.tile_width >= 70);
+        assert!(f.rows * f.tile_height + (f.rows - 1) * 10 <= 800);
+        assert!(f.columns * f.tile_width + (f.columns - 1) * 10 <= 900);
+        // nothing to show
+        assert_eq!(fit_tiles(0, 900, 600, 10, 70, 190, 0.55).tile_width, 0);
     }
 
     #[test]
@@ -616,9 +764,11 @@ mod tests {
         assert_eq!(step_wrapping(&usable, 0, 1), 2);
         assert_eq!(step_wrapping(&usable, 0, -1), 3);
         assert_eq!(step_wrapping(&usable, 3, 1), 0);
+        assert_eq!(step_wrapping(&usable, 0, 3), 0); // three Ctrl+wheel notches
         assert_eq!(step_wrapping(&usable, 2, 2), 0);
         assert_eq!(step_wrapping(&[false, false], 0, 1), -1);
         assert_eq!(step_wrapping(&[], 0, 1), 0);
+        assert_eq!(step_wrapping(&[], 2, 1), 2);
         assert_eq!(step_wrapping(&usable, 1, 0), 1);
     }
 
@@ -666,6 +816,113 @@ mod tests {
         let none = pack_rows(&[hidden], box_, 8, 16, 32);
         assert_eq!(none.rows, 1);
         assert_eq!(none.reach, 0);
+    }
+
+    fn fl_tiles(pngs: &[(i32, i32)], generators: bool) -> Vec<PackTile> {
+        pngs.iter()
+            .map(|&(w, h)| PackTile {
+                w: round_fl(w as f64 / 2.0) + 6,
+                h: round_fl(h as f64 / 2.0) + 6,
+                shown: true,
+                generator: generators,
+            })
+            .collect()
+    }
+
+    // tests/Picker175bTests.inc: picker175b_one_row_centred_with_32px_gaps_like_fl
+    #[test]
+    fn fl_one_row_is_centred_with_32px_gaps() {
+        // FL's Dynamics tab at 1920 × 1032: one row, gaps capped at 32, centred; the pictures' left edges as FL
+        let tiles = fl_tiles(
+            &[(257, 127), (256, 59), (257, 54), (209, 100), (258, 50), (133, 64), (208, 128), (70, 98), (182, 106)],
+            false,
+        );
+        let r = pack_rows(&tiles, PackBox { left: 32, top: 56, right: 1888, bottom: 1032 - 96 }, 8, 16, 32);
+        let lefts = [312, 488, 664, 840, 992, 1168, 1282, 1435, 1519];
+        assert_eq!(r.rows, 1);
+        for (i, t) in tiles.iter().enumerate() {
+            assert_eq!(r.tiles[i].x + 4, lefts[i], "tile {i} of {}", t.w);
+        }
+        assert_eq!(r.tiles[0].y + 4, 464); // the tallest picture's top: the row centred in the box
+    }
+
+    // tests/Picker175bTests.inc: picker175b_rows_spread_over_the_width_like_fl
+    #[test]
+    fn fl_rows_spread_over_the_width() {
+        // FL's Synth classic tab at 1280 × 672: two rows, both spread over the width (the second one too)
+        let tiles = fl_tiles(
+            &[
+                (184, 128), (230, 128), (178, 113), (255, 103), (191, 128), (241, 128), (204, 44), (194, 128),
+                (210, 128), (185, 128), (187, 125), (242, 128), (196, 128), (149, 128),
+            ],
+            true,
+        );
+        let r = pack_rows(&tiles, PackBox { left: 32, top: 56, right: 1248, bottom: 672 - 96 }, 8, 16, 32);
+        assert_eq!(r.rows, 2);
+        let lefts = [36, 147, 282, 389, 536, 652, 791, 912, 1028, 1152, 36, 404, 798, 1170];
+        for i in 0..tiles.len() {
+            assert_eq!(r.tiles[i].x + 4, lefts[i], "tile {i}");
+        }
+        assert_eq!(r.tiles[0].y + 4, 240);
+        assert_eq!(r.tiles[10].y + 4, 329); // 16 px between the rows
+        // at 1920 the same 14 fit in one row, spread edge to edge
+        let wide = pack_rows(&tiles, PackBox { left: 32, top: 56, right: 1888, bottom: 936 }, 8, 16, 32);
+        assert_eq!(wide.rows, 1);
+        assert_eq!(wide.tiles[0].x, 32);
+        assert_eq!(wide.tiles[13].x + wide.tiles[13].w, 1888);
+    }
+
+    // tests/Picker175bTests.inc: picker175b_single_tile_rows_and_overflow
+    #[test]
+    fn fl_single_tile_rows_and_overflow() {
+        let box_ = PackBox { left: 0, top: 0, right: 1000, bottom: 600 };
+        // a lone tile: centred when it is the only row
+        let one = pack_rows(&[PackTile { w: 100, h: 50, shown: true, generator: false }], box_, 8, 16, 32);
+        assert_eq!((one.tiles[0].x, one.tiles[0].y), (449, 274));
+        // a lone tile in a later row: an effect stays left, a generator goes right (FL)
+        let fx = [PackTile { w: 600, h: 50, shown: true, generator: false }; 2];
+        let f = pack_rows(&fx, box_, 8, 16, 32);
+        assert_eq!(f.rows, 2);
+        assert_eq!(f.tiles[1].x, 0);
+        let gens = fx.map(|t| PackTile { generator: true, ..t });
+        let g = pack_rows(&gens, box_, 8, 16, 32);
+        assert_eq!(g.tiles[1].x + g.tiles[1].w, 1000);
+        // hidden tiles take no room
+        let hidden = pack_rows(
+            &[PackTile { w: 100, h: 50, shown: false, generator: false }, PackTile { w: 100, h: 50, shown: true, generator: false }],
+            box_,
+            8,
+            16,
+            32,
+        );
+        assert!(!hidden.tiles[0].shown);
+        assert_eq!(hidden.tiles[1].x, 449);
+        // too many rows for the box: they overlap (negative gap) and the block starts at the top, never scrolled
+        let many = vec![PackTile { w: 400, h: 100, shown: true, generator: false }; 40];
+        let m = pack_rows(&many, box_, 8, 16, 32);
+        assert_eq!(m.rows, 20);
+        assert_eq!(m.tiles[0].y, -7);
+        assert!(m.tiles[2].y < m.tiles[0].y + 102);
+        assert!(m.tiles[39].y + m.tiles[39].h <= 600 + 102);
+    }
+
+    // tests/Picker175bTests.inc: picker175b_tabs_and_picture_budget
+    #[test]
+    fn fl_tabs_and_picture_budget() {
+        // the labels' font: 19 when they fit, smaller down to 12
+        let width_at = |total19: i32| move |size: i32| total19 * size / 19;
+        assert_eq!(tab_font_size(width_at(514), 9, 960, 1.0), 19);
+        assert_eq!(tab_font_size(width_at(514), 9, 640, 1.0), 14);
+        assert_eq!(tab_font_size(width_at(536), 11, 640, 1.0), 12);
+        assert_eq!(tab_font_size(width_at(5000), 11, 640, 1.0), 12);
+        // the strip: under the tiles, at most the form's bottom (FL: tab centre 998 at 1032 high)
+        assert_eq!(tab_centre_y(2000, 1032, 26, 1.0), 1032 - 13 - 21);
+        assert_eq!(tab_centre_y(500, 1032, 26, 1.0), 580 - 13 - 21);
+        // a picture: half the editor, within 258 × 128
+        assert_eq!(budgeted(418, 200), (209, 100));
+        assert_eq!(budgeted(900, 600), (192, 128));
+        assert_eq!(budgeted(1200, 200), (258, 43));
+        assert_eq!(budgeted(0, 10), (0, 0));
     }
 
     #[test]
@@ -779,7 +1036,7 @@ mod tests {
         assert!((hov.bx.w - 106.0).abs() < 0.01 && (hov.bx.h - 53.0).abs() < 0.01);
         let label = hov.label.unwrap();
         assert_eq!(label.h, 53.0);
-        assert_eq!(label.w, 92.0); // 2 * ((80+2)/2 + 10)
+        assert_eq!(label.w, 102.0); // 2 * ((80+2)/2 + 10)
         assert_eq!(label.y, 117.0);
         // centred under the mouse, nudged toward the middle: c=151, mid=400 -> shift negative
         assert!(label.x > 151.0 - 46.0, "{label:?}");

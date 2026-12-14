@@ -4,7 +4,7 @@ The C++ UI components this crate owns are about 64,000 lines together (with thei
 painting, window management and engine wiring. This crate ports their non-drawing decisions; the JUCE component and
 the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
 
-`cargo test -p lynx-ui-b` is green (58 tests).
+`cargo test -p lynx-ui-b` is green (188 tests).
 
 ## Ported
 
@@ -42,10 +42,16 @@ the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
 - `mix::mixer::MixerState`: strip selection, docked strip layout with hidden inserts and separators, pinned dock
   offsets, strip x, the add strip, mute / solo / arm, the all-mute / all-solo restore, and `move_selected`,
   `delete_selected_tracks` and `trim_unused_tracks`.
+- `track_inserts` from `core/TrackInserts.h`: the linked header's insert-effects list rows, hit test, drop position
+  and next free Mixer slot. Tests from `tests/Issues190htTests.inc`.
+- `strip_inserts` from `core/StripInserts.h`: the Mixer strips' effects list (on by default: off), its shown layouts,
+  row count, height, FL's Extra large geometry and hits. Tests from `tests/Rackmix190ioTests.inc` and
+  `tests/Livefix190jdCTests.inc`.
 
 ### Playlist (`src/ui/PlaylistComponent.cpp`)
 - `playlist::PlaylistState`: the view (pixels per tick, scroll, track mapping via `lynx-platform`'s
   `playlist_view`), clip selection, pattern-clip selection, zoom to ticks / all / selection, time selection.
+- `picker_selection` from `core/PickerSelection.h`: the Playlist picker's multi-selection (plain / Ctrl-toggle / Shift-range left clicks, right-click rules, clamping to live patterns) and FL's multi-pattern render plan with its skipped-pattern warnings. Tests from `tests/Gap169kTests.inc` (the plan/warning half; the `QuickRender` apply half stays with its own crate).
 - `playlist::DragState` / `DragMode` / `DragResult`: the clip drag set against `playlist_view` and the real `Clip`s:
   move, resize, trim left, slip, stretch, band select, lasso, zoom range, fade in / out, crossfade, duplicate and
   clone (Alt / Ctrl), paint, knife, erase and mute.
@@ -110,6 +116,22 @@ the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
 - `arrow_keys` (`core/ArrowKeys.h`): plain arrow scroll vs selection move rule and Piano roll step constants. Test from `tests/Details190tbTests.inc`.
 - `hover_readout` (`core/HoverReadout.h`): FL 2026 hint-bar `bar:step:tick` position/length, ruler clock and key readouts. Test from `tests/Details190tbTests.inc`.
 - `esc_close` (`core/EscClose.h`): Esc closing focused panel / clearing selection first. Tests from `tests/Issues190ngTests.inc` and `tests/Details2_190tdTests.inc`.
+
+### Small UI helpers and switches
+- `auto_scan_policy` (`core/AutoScanPolicy.h`): when LYNX starts a full background plugin scan by itself. Test from `tests/Relfix190fpTests.inc`.
+- `zoom_anchor` (`core/ZoomAnchor.h`): the zoom anchor extra (keep the song position in place while in view). Test from `tests/Issues274_190qrTests.inc`.
+- `knob_wheel` (`core/KnobWheel.h`): the mouse-wheel-on-knobs mode, clamping and Ctrl rules. Test from `tests/SmallBugs190srTests.inc`.
+- `marker_jump` (`core/MarkerJump.h`): marker numbering for the 1-9 keys and which key presses ask for one. Test from `tests/PlaylistView190soTests.inc`.
+- `mixer_route_arrow` (`core/MixerRouteArrow.h`): FL's route-arrow states and "Send in use". Test from `tests/Rackmix190ioTests.inc`.
+- `paint_template` (`core/PaintTemplate.h`): a clicked clip as the Pencil / Brush template, its matching and painting. Tests from `tests/U190heTests.inc`.
+- `live_scale_control` (`core/LiveScaleControl.h`): the three-part scale control's geometry and hit parts. Test from `tests/Lanes190ooTests.inc`.
+- `selection_rename` (`core/SelectionRename.h`): F2 rename / colour spread over the selection for Mixer, Playlist tracks and channels. Tests from `tests/Issues190llTests.inc`.
+- `paste_place` (`core/PastePlace.h`): where Ctrl+V lands per layout (FL view/anchor rule, Live insert marker, BandLab playhead), with bars from a closure. Tests from `tests/Issues190mqTests.inc`.
+- `signature_edit` (`core/SignatureEdit.h`): Simple-layout time-signature changes (set / remove / read at a tick, start box). Test from `tests/Sections190olTests.inc`.
+- `mute_keys` (`core/MuteKeys.h`), `slot_alt_click` (`core/SlotAltClick.h`), `view_extras` (`core/ViewExtras.h`) and `transient_nav` (`core/TransientNav.h`): the Alt+M toggle, Alt+click deletes-insert, Playlist view switches and Tab-to-transient navigation.
+- `activity_light` (`core/ActivityLight.h`): the Channel Rack selector's note-activity light — strike counter priming, bright at note-on, held dimming, release fade, steady mode with animations off, drawn shade. Test from `tests/Details190ihTests.inc`.
+- `undo_keys` (`core/UndoKeys.h`): the two undo shortcuts in both modes (toggle vs alternate), redo, the alternate-mode default/settings migration, and the FL/Live Edit-menu items with their current keys. Tests from `tests/Undo190bTests.inc` and `tests/Undo190mzTests.inc` (the key-map tests stay with `lynx-platform`'s key map).
+- `new_clip_colours` (`core/NewClipColours.h`): new audio-clip/automation clips taking a random note colour when the theme switch is on — the global state, seeded `minstd_rand` pick with forced alpha, and colouring of what an edit added. Test from `tests/Issues190odTests.inc`.
 
 ## Reused from lynx-platform
 `playlist_view` (track heights, tick/pixel mapping, clip rectangles and hit test), `playlist_points`,

@@ -889,4 +889,61 @@ mod tests {
         // The test host is not necessarily Windows x64; the function must agree with cfg!.
         assert_eq!(bridge32_supported(), cfg!(all(target_os = "windows", target_arch = "x86_64")));
     }
+
+    #[test]
+    fn pe_headers_report_the_machine_they_name() {
+        use crate::test_support::Rng;
+        for seed in 0..64u64 {
+            let mut rng = Rng::new(seed ^ 0x2b);
+            for _ in 0..20 {
+                let at = 0x40 + rng.below(0x800) as usize;
+                let machine = rng.below(0x1_0000) as u16;
+                let mut header = vec![0u8; at + 64];
+                header[0] = b'M';
+                header[1] = b'Z';
+                header[0x3c..0x40].copy_from_slice(&(at as u32).to_le_bytes());
+                header[at..at + 4].copy_from_slice(b"PE\0\0");
+                header[at + 4..at + 6].copy_from_slice(&machine.to_le_bytes());
+                let want = match machine {
+                    0x014c => Arch::X86,
+                    0x8664 => Arch::X64,
+                    0xaa64 | 0xa641 => Arch::Arm64,
+                    _ => Arch::Other,
+                };
+                assert_eq!(from_header(&header), want, "seed {seed} machine {machine:#06x}");
+                // A header cut anywhere before the machine field cannot claim an architecture.
+                let cut = rng.below(at as u32 + 6) as usize;
+                assert_eq!(from_header(&header[..cut]), Arch::Unknown, "seed {seed} cut {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bitness_cache_keys_on_the_file_date_and_round_trips() {
+        use crate::test_support::Rng;
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed ^ 0x6d);
+            let path = format!("/p/{}.dll", rng.below(100));
+            let stamp = rng.range(0, 1_000_000) as i64;
+            let mut files = Memory::default();
+            files.stamps.insert(path.clone(), stamp);
+            let x86 = Modules { dirs: Vec::new(), files: BTreeMap::from([(path.clone(), Arch::X86)]) };
+            let x64 = Modules { dirs: Vec::new(), files: BTreeMap::from([(path.clone(), Arch::X64)]) };
+            let mut cache = BitsCache::default();
+            assert!(is_module_32_bit_for(&mut cache, &mut files, &x86, &path, true));
+            // Same date: the remembered answer is used, the reader is not asked again.
+            assert!(is_module_32_bit_for(&mut cache, &mut files, &x64, &path, true));
+            // Changed date: read again.
+            files.stamps.insert(path.clone(), stamp + 1);
+            assert!(!is_module_32_bit_for(&mut cache, &mut files, &x64, &path, true));
+            // No 32-bit bridge: never 32-bit.
+            assert!(!is_module_32_bit_for(&mut cache, &mut files, &x86, &path, false));
+
+            cache.dirty = true;
+            cache.save(&mut files);
+            let mut back = BitsCache::default();
+            back.load(&mut files);
+            assert_eq!(back.entries, cache.entries, "seed {seed}");
+        }
+    }
 }

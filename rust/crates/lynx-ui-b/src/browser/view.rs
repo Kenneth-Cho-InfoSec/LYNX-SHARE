@@ -391,6 +391,51 @@ mod tests {
         assert!(!sample_browser_shows_by_default(RootKind::PluginDatabase));
     }
 
+    // tests/Browser190vhTests.inc
+    #[test]
+    fn browser190vh_lists_every_sample_extension_and_the_audio_group() {
+        for e in SAMPLE_FILE_EXTENSIONS {
+            let name = format!("x.{e}");
+            assert!(listed(&name, ContentFilter::Audio));
+            assert!(listed(&name, ContentFilter::Samples));
+            assert!(listed(&name, ContentFilter::All));
+            assert!(!listed(&name, ContentFilter::Projects));
+            assert!(type_chosen(&name, &BTreeSet::from([e.to_string()])));
+        }
+        assert!(listed("Song.M4A", ContentFilter::Audio));
+        assert!(listed("clip.aac", ContentFilter::Audio));
+        assert!(!listed("notes.txt", ContentFilter::All));
+        let source: BTreeSet<String> = SAMPLE_FILE_EXTENSIONS.iter().map(|s| s.to_string()).collect();
+        let audio = type_groups().into_iter().find(|g| g.name == "Audio").unwrap();
+        assert_eq!(audio.extensions.into_iter().collect::<BTreeSet<_>>(), source);
+    }
+
+    // tests/Issues178aTests.inc
+    #[test]
+    fn issues178a_merged_roots_keep_a_hidden_old_root_hidden() {
+        let user = "C:/Users/u/Documents/Image-Line/FL Studio/Presets/Mixer presets";
+        let data = "C:/Program Files/Image-Line/FL Studio 2026/Data/Patches/Mixer presets";
+
+        let mut v = View::default(); // hid FL's copy: the root stays, FL's folder is left out
+        v.set_shown(data, false);
+        assert!(migrate_merged_root(&mut v, user, &[data.to_string()]));
+        assert!(v.shows(user) && !v.hidden.contains(data) && v.excluded.contains(data));
+        assert!(!migrate_merged_root(&mut v, user, &[data.to_string()])); // the next start: nothing more to do
+        assert_eq!(View::from_text(&v.to_text()), v); // saved with the view
+
+        let mut own = View::default(); // hid their own folder: the merged root stays hidden
+        own.set_shown(user, false);
+        assert!(!migrate_merged_root(&mut own, user, &[data.to_string()]));
+        assert!(!own.shows(user) && own.excluded.is_empty());
+
+        let mut untouched = View::default(); // nothing hidden: nothing changes
+        assert!(!migrate_merged_root(&mut untouched, user, &[data.to_string()]) && untouched.hidden.is_empty());
+
+        let mut alone = View::default(); // FL not installed: the root is the one folder there is
+        alone.set_shown(data, false);
+        assert!(!migrate_merged_root(&mut alone, data, &[]) && !alone.shows(data));
+    }
+
     #[test]
     fn folder_name_hiding_and_merging() {
         let names = parse_folder_names("Backup, old*,  .git, backup, **");

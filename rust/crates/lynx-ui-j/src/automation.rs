@@ -182,6 +182,34 @@ fn channel_param_name(ch: &lynx_core::song::channel::ChannelDef, param: i32) -> 
     }
 }
 
+/// `valueToAutomate` of `src/ui/AutomationUi.cpp`: the value a new automation starts at. A MIDI control uses the
+/// plugin's last sent value (else the controller's rest value); a hosted plugin parameter its value now; every other
+/// target the song's own value. -1 when the target has none.
+pub fn value_to_automate(song: &Song, host: &dyn PluginParams, target: &AutomationTarget) -> f32 {
+    let mut value = song.target_value(target);
+    if midictl::is_midi_param(target.param)
+        && matches!(target.kind, AutomationTargetKind::ChannelParam | AutomationTargetKind::EffectParam)
+    {
+        value = host.current_value(target).unwrap_or_else(|| midictl::default_value(target.param));
+    } else if let Some(v) = host.current_value(target) {
+        value = v;
+    }
+    value
+}
+
+/// FL's "Create automation clip": the target's current value, its readable name, and the clip and Playlist entry.
+/// `None` when the target has no value to start from.
+pub fn create_automation_clip(
+    song: &mut Song, host: &dyn PluginParams, target: AutomationTarget, at_playback: bool, play_tick: i64,
+) -> Option<i32> {
+    let value = value_to_automate(song, host, &target);
+    if value < 0.0 {
+        return None;
+    }
+    let name = describe_target(song, &target);
+    Some(add_automation_clip(song, target, &name, value, at_playback, play_tick))
+}
+
 /// Adds an automation clip for `target` at the current value plus a clip of it in the Playlist (from the start of the
 /// song to its end, on a free track), like FL's "Create automation clip". Returns the automation's index.
 pub fn add_automation_clip(
@@ -382,10 +410,33 @@ mod tests {
         let mut p = Vec::new();
         automation_line_to(&mut p, 0.0, 10.0, 10.0, 90.0, || 90.0);
         assert_eq!(p, vec![(0.0, 90.0), (10.0, 90.0)]);
-        // a small change is a plain line
+        // a small change is a plain line, and the mid level is not even evaluated
+        let mut calls = 0;
         let mut p = Vec::new();
-        automation_line_to(&mut p, 0.0, 10.0, 10.0, 11.0, || 50.0);
+        automation_line_to(&mut p, 0.0, 10.0, 10.0, 11.0, || {
+            calls += 1;
+            50.0
+        });
         assert_eq!(p, vec![(10.0, 11.0)]);
+        assert_eq!(calls, 0);
+        // exactly 1.5 is still a plain line (the test is > 1.5)
+        let mut calls = 0;
+        let mut p = Vec::new();
+        automation_line_to(&mut p, 0.0, 10.0, 10.0, 11.5, || {
+            calls += 1;
+            50.0
+        });
+        assert_eq!(p, vec![(10.0, 11.5)]);
+        assert_eq!(calls, 0);
+        // just over it, the mid level is read once
+        let mut calls = 0;
+        let mut p = Vec::new();
+        automation_line_to(&mut p, 0.0, 10.0, 10.0, 11.6, || {
+            calls += 1;
+            50.0
+        });
+        assert_eq!(p, vec![(10.0, 11.6)]);
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -452,6 +503,35 @@ mod tests {
         fn control_text(&self, _song: &Song, target: &AutomationTarget, value: f32) -> Option<String> {
             (target.kind == AutomationTargetKind::MixerVolume).then(|| format!("{} dB", (value * 12.0 - 6.0)))
         }
+        fn current_value(&self, target: &AutomationTarget) -> Option<f32> {
+            (target.param == 3).then_some(0.75)
+        }
+    }
+
+    #[test]
+    fn a_new_clip_starts_at_the_targets_value() {
+        let p = Params;
+        let mut s = Song::default();
+        s.mixer.push(Default::default());
+        s.mixer[0].name = "Master".into();
+        s.mixer[0].volume = 0.3;
+        let vol = target(AutomationTargetKind::MixerVolume, 0);
+        assert!((value_to_automate(&s, &p, &vol) - 0.3).abs() < 1e-6);
+        // a hosted plugin parameter overrides the song's value
+        let plug = AutomationTarget { kind: AutomationTargetKind::ChannelParam, param: 3, ..Default::default() };
+        assert_eq!(value_to_automate(&s, &p, &plug), 0.75);
+        // a MIDI control without a plugin value is the controller's rest value
+        let cc = AutomationTarget { kind: AutomationTargetKind::ChannelParam, param: midictl::CC_BASE + 7, ..Default::default() };
+        assert_eq!(value_to_automate(&s, &p, &cc), midictl::default_value(cc.param));
+        // no value at all
+        assert_eq!(value_to_automate(&s, &p, &AutomationTarget::default()), -1.0);
+        assert_eq!(create_automation_clip(&mut s, &p, AutomationTarget::default(), false, 0), None);
+
+        let i = create_automation_clip(&mut s, &p, vol, false, 0).unwrap();
+        assert_eq!(i, 0);
+        assert_eq!(s.automations[0].name, "Master - Volume");
+        assert!((s.automations[0].points[0].value - 0.3).abs() < 1e-6);
+        assert_eq!(s.playlist[0].automation, 0);
     }
 
     #[test]

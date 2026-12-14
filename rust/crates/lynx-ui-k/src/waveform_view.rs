@@ -462,6 +462,311 @@ pub fn point_colour(p: &Point, spectral: bool, classic: (f32, f32, f32)) -> (f32
     }
 }
 
+// --- the waveform paths and pixels the painting fills ---
+
+/// One point of a waveform outline.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PathPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// One closed part of a waveform path: the top edge left to right, then the bottom edge back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PathRun {
+    pub points: Vec<PathPoint>,
+}
+
+/// The clean style's closed outline runs, one per lane and per stretch of valid columns. `body` is where the whole
+/// waveform goes, `visible` the part drawn, both as (x, y, width, height); `lanes` is 2 for a stereo view of a stereo
+/// file, else 1. With a silence line the centre snaps to a pixel row and silence draws as that row; without one,
+/// silence keeps a half-pixel hairline.
+#[allow(clippy::too_many_arguments)]
+pub fn clean_runs(
+    summary: &Summary,
+    start_frame: f64,
+    frames_per_pixel: f64,
+    scale: f32,
+    body: (f32, f32, f32, f32),
+    visible: (f32, f32, f32, f32),
+    lanes: i32,
+    gain: f32,
+    envelope: Option<&dyn Fn(f32) -> f32>,
+    silence_line: bool,
+) -> Vec<PathRun> {
+    let (body_x, body_y, _body_w, body_h) = body;
+    let (visible_x, _visible_y, visible_w, _visible_h) = visible;
+    let lanes = lanes.max(1);
+    let lane_h = body_h / lanes as f32;
+    let mut out = Vec::new();
+    for lane in 0..lanes {
+        let cols = clean_columns(
+            summary,
+            start_frame,
+            frames_per_pixel,
+            scale,
+            body_x,
+            visible_x,
+            visible_w,
+            if lanes == 2 { lane } else { -1 },
+            gain,
+            envelope,
+        );
+        let mut centre = body_y + lane_h * (lane as f32 + 0.5);
+        let half = lane_h * 0.5 - 1.0;
+        let mut min_half = 0.5f32; // silence still shows as a hairline
+        if silence_line {
+            centre = (centre * scale).floor() / scale + 0.5 / scale;
+            min_half = 0.0;
+        }
+        let px = |i: usize| visible_x + i as f32 / scale;
+        let top = |c: &Column| centre - (c.peak * half).max(min_half);
+        let bottom = |c: &Column| centre + (c.peak * half).max(min_half);
+        let mut x = 0usize;
+        while x < cols.len() {
+            while x < cols.len() && !cols[x].valid {
+                x += 1;
+            }
+            if x >= cols.len() {
+                break;
+            }
+            let run_start = x;
+            while x < cols.len() && cols[x].valid {
+                x += 1;
+            }
+            let run_end = x; // exclusive
+            let mut points = vec![PathPoint { x: px(run_start), y: top(&cols[run_start]) }];
+            for i in run_start + 1..run_end {
+                points.push(PathPoint { x: px(i), y: top(&cols[i]) });
+            }
+            points.push(PathPoint { x: px(run_end), y: top(&cols[run_end - 1]) });
+            points.push(PathPoint { x: px(run_end), y: bottom(&cols[run_end - 1]) });
+            for i in (run_start..run_end).rev() {
+                points.push(PathPoint { x: px(i), y: bottom(&cols[i]) });
+            }
+            out.push(PathRun { points });
+        }
+    }
+    out
+}
+
+/// The sample style's closed outline runs (the frames themselves, zoomed far in), one per lane and valid stretch.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_runs(
+    data: &SampleData,
+    start_frame: f64,
+    frames_per_pixel: f64,
+    scale: f32,
+    body: (f32, f32, f32, f32),
+    visible: (f32, f32, f32, f32),
+    stereo: bool,
+    gain: f32,
+    envelope: Option<&dyn Fn(f32) -> f32>,
+    silence_line: bool,
+) -> Vec<PathRun> {
+    let (body_x, body_y, _body_w, body_h) = body;
+    let (visible_x, _visible_y, visible_w, _visible_h) = visible;
+    let lanes = if stereo && data.is_stereo() { 2 } else { 1 };
+    let lane_h = body_h / lanes as f32;
+    let thick = 1.0 / scale; // at least one physical pixel
+    let mut out = Vec::new();
+    for lane in 0..lanes {
+        let cols = sample_columns(
+            data,
+            start_frame,
+            frames_per_pixel,
+            scale,
+            body_x,
+            visible_x,
+            visible_w,
+            stereo,
+            lane,
+            gain,
+            envelope,
+        );
+        let mut centre = body_y + lane_h * (lane as f32 + 0.5);
+        if silence_line {
+            centre = (centre * scale).floor() / scale + 0.5 / scale;
+        }
+        let half = lane_h * 0.5 - 1.0;
+        let px = |i: usize| visible_x + i as f32 / scale;
+        let y_top = |c: &SampleColumn| centre - c.hi * half - thick * 0.5;
+        let y_bottom = |c: &SampleColumn| (centre - c.lo * half + thick * 0.5).max(y_top(c) + thick);
+        let mut x = 0usize;
+        while x < cols.len() {
+            while x < cols.len() && !cols[x].valid {
+                x += 1;
+            }
+            if x >= cols.len() {
+                break;
+            }
+            let run_start = x;
+            while x < cols.len() && cols[x].valid {
+                x += 1;
+            }
+            let run_end = x;
+            let mut points = vec![PathPoint { x: px(run_start), y: y_top(&cols[run_start]) }];
+            for i in run_start + 1..run_end {
+                points.push(PathPoint { x: px(i), y: y_top(&cols[i]) });
+            }
+            points.push(PathPoint { x: px(run_end), y: y_top(&cols[run_end - 1]) });
+            points.push(PathPoint { x: px(run_end), y: y_bottom(&cols[run_end - 1]) });
+            for i in (run_start..run_end).rev() {
+                points.push(PathPoint { x: px(i), y: y_bottom(&cols[i]) });
+            }
+            out.push(PathRun { points });
+        }
+    }
+    out
+}
+
+/// The part of the body a repaint really covers, snapped to the body's physical pixel grid with two columns of
+/// margin on each side (the clean style smooths over neighbours), so a scrolled strip draws the same pixels as a
+/// full paint. `None` when nothing is left.
+pub fn visible_grid(body_x: f32, body_w: f32, visible_x: f32, visible_w: f32, scale: f32) -> Option<(f32, f32)> {
+    let first = (((visible_x - body_x) * scale).floor() - 2.0).max(0.0);
+    let last = (((visible_x + visible_w - body_x) * scale).ceil() + 2.0).min((body_w * scale).ceil());
+    let width = (last - first).max(0.0) / scale;
+    if width <= 0.0 {
+        None
+    } else {
+        Some((body_x + first / scale, width))
+    }
+}
+
+/// One painted pixel, as the image buffer holds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// The pixel buffer of a waveform paint: `width` × `height`, row by row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PixelImage {
+    pub width: i32,
+    pub height: i32,
+    /// False when no column had audio (the C++ then draws nothing).
+    pub drew_any: bool,
+    pub pixels: Vec<Rgba>,
+}
+
+impl PixelImage {
+    pub fn at(&self, x: i32, y: i32) -> Rgba {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return Rgba::default();
+        }
+        self.pixels[(y * self.width + x) as usize]
+    }
+}
+
+/// The one-pixel-buffer waveform the spectral style (and the classic one) draws: per physical pixel column and lane
+/// the peak hull with a translucent edge and the opaque RMS body, shaded a little brighter where the level is.
+/// `body` and `visible` are (x, y, width, height); `lanes` comes from the stereo view and the summary's channels.
+#[allow(clippy::too_many_arguments)]
+pub fn waveform_pixels(
+    summary: &Summary,
+    start_frame: f64,
+    frames_per_pixel: f64,
+    scale: f32,
+    body: (f32, f32, f32, f32),
+    visible: (f32, f32, f32, f32),
+    stereoview: bool,
+    gain: f32,
+    envelope: Option<&dyn Fn(f32) -> f32>,
+    spectral: bool,
+    classic: (f32, f32, f32),
+) -> PixelImage {
+    let (body_x, _body_y, _body_w, body_h) = body;
+    let (visible_x, _visible_y, visible_w, _visible_h) = visible;
+    let width = (visible_w * scale).ceil() as i32;
+    let height = (body_h * scale).ceil() as i32;
+    let mut image = PixelImage { width: width.max(0), height: height.max(0), drew_any: false, pixels: Vec::new() };
+    if width <= 0 || height <= 0 {
+        return image;
+    }
+    image.pixels = vec![Rgba::default(); (width * height) as usize];
+    let lanes = if stereoview && summary.channels > 1 { 2 } else { 1 };
+    let lane_h = height as f32 / lanes as f32;
+    let frames_per_column = frames_per_pixel / scale as f64;
+    let first_frame = start_frame + (visible_x - body_x) as f64 * frames_per_pixel;
+    let set = |image: &mut PixelImage, x: i32, y: i32, v: Rgba| {
+        image.pixels[(y * image.width + x) as usize] = v;
+    };
+
+    for x in 0..width {
+        let mut from = first_frame + x as f64 * frames_per_column;
+        let mut to = from + frames_per_column;
+        if to < from {
+            std::mem::swap(&mut from, &mut to);
+        }
+        for lane in 0..lanes {
+            let top = (lane as f32 * lane_h).round() as i32;
+            let bottom = ((lane + 1) as f32 * lane_h).round() as i32;
+            let mut p = summary.query(from, to, if lanes == 2 { lane } else { -1 });
+            if let Some(env) = envelope {
+                if p.valid {
+                    let k = env(visible_x + x as f32 / scale).clamp(0.0, 1.0);
+                    p.hi *= k;
+                    p.lo *= k;
+                    p.rms *= k;
+                }
+            }
+            if !p.valid {
+                for y in top..bottom {
+                    set(&mut image, x, y, Rgba::default());
+                }
+                continue;
+            }
+            image.drew_any = true;
+            let (r, gr, b) = point_colour(&p, spectral, classic);
+            let level = (p.rms * gain * 2.5).min(1.0); // louder = a little brighter
+            let shade = 0.72 + 0.28 * level;
+            let half = (bottom - top) as f32 * 0.5 - 0.5;
+            let centre = top as f32 + (bottom - top) as f32 * 0.5;
+            let hi = (p.hi * gain).clamp(-1.0, 1.0);
+            let lo = (p.lo * gain).clamp(-1.0, 1.0);
+            let mut peak_top = centre - hi * half;
+            let mut peak_bottom = centre - lo * half;
+            if peak_bottom - peak_top < 1.0 {
+                // never thinner than one pixel (the centre line)
+                let mid = (peak_top + peak_bottom) * 0.5;
+                peak_top = mid - 0.5;
+                peak_bottom = mid + 0.5;
+            }
+            let rms = (p.rms * gain).min(1.0) * half;
+            let rms_top = peak_top.max(centre - rms);
+            let rms_bottom = peak_bottom.min(centre + rms);
+            let cover = |y: f32, a: f32, b: f32| ((y + 1.0).min(b) - y.max(a)).clamp(0.0, 1.0);
+            for y in top..bottom {
+                let fy = y as f32;
+                let hull = cover(fy, peak_top, peak_bottom);
+                if hull <= 0.0 {
+                    set(&mut image, x, y, Rgba::default());
+                    continue;
+                }
+                let body2 = if rms_bottom > rms_top { cover(fy, rms_top, rms_bottom) } else { 0.0 };
+                let edge = (cover(fy, peak_top, peak_top + 1.0) + cover(fy, peak_bottom - 1.0, peak_bottom)).min(1.0);
+                // RMS body opaque; the peak hull translucent with a brighter one-pixel outline
+                let hull_alpha = (hull - body2) * (0.42 + 0.4 * edge);
+                let alpha = (body2 + hull_alpha).min(1.0);
+                let lift = 1.0 + 0.25 * edge * (1.0 - body2); // the outline is lighter
+                let k = alpha * shade;
+                let byte = |v: f32| (v.min(alpha) * 255.0).round() as u8;
+                set(
+                    &mut image,
+                    x,
+                    y,
+                    Rgba { r: byte(r * k * lift), g: byte(gr * k * lift), b: byte(b * k * lift), a: (alpha * 255.0).round() as u8 },
+                );
+            }
+        }
+    }
+    image
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,5 +942,113 @@ mod tests {
         assert_eq!(point_colour(&p, false, classic), classic);
         let c = point_colour(&p, true, classic);
         assert!(c.0 > c.1 && c.1 > c.2);
+    }
+
+    /// A summary whose level-0 columns are (lo, hi, rms) at full scale.
+    fn summary_of(cols: &[(f32, f32, f32)], frames: usize) -> Summary {
+        Summary {
+            frames,
+            channels: 1,
+            bucket: 1,
+            scale: 1.0,
+            peak: 1.0,
+            levels: vec![cols
+                .iter()
+                .map(|&(lo, hi, rms)| wave_analysis::Column {
+                    lo: [(lo * 32767.0) as i16; 2],
+                    hi: [(hi * 32767.0) as i16; 2],
+                    rms: [(rms * 65535.0) as u16; 2],
+                    band: [0; 3],
+                })
+                .collect()],
+            ..Summary::default()
+        }
+    }
+
+    #[test]
+    fn clean_runs_keep_a_hairline_and_snap_the_silence_line() {
+        let s = summary_of(&[(0.0, 0.0, 0.0); 5], 5);
+        let body = (0.0, 0.0, 10.0, 100.0);
+        let vis = (0.0, 0.0, 10.0, 100.0);
+        let runs = clean_runs(&s, 0.0, 1.0, 1.0, body, vis, 1, 1.0, None, false);
+        assert_eq!(runs.len(), 1);
+        let pts = &runs[0].points;
+        // columns 0…4 are inside the file; column 5 is past its end
+        assert_eq!(pts[0], PathPoint { x: 0.0, y: 49.5 });
+        assert_eq!(pts[5], PathPoint { x: 5.0, y: 49.5 }); // the top edge closes at the run's end
+        assert_eq!(pts[6], PathPoint { x: 5.0, y: 50.5 }); // the bottom edge starts there
+        assert_eq!(*pts.last().unwrap(), PathPoint { x: 0.0, y: 50.5 });
+        // with FL's silence line the centre is a pixel row and silence has no thickness
+        let lined = clean_runs(&s, 0.0, 1.0, 1.0, body, vis, 1, 1.0, None, true);
+        assert_eq!(lined[0].points[0], PathPoint { x: 0.0, y: 50.5 });
+        assert!(lined[0].points.iter().all(|p| p.y == 50.5));
+        // columns before the file are skipped
+        let shifted = clean_runs(&s, -5.0, 1.0, 1.0, body, vis, 1, 1.0, None, false);
+        assert_eq!(shifted[0].points[0].x, 5.0);
+    }
+
+    #[test]
+    fn sample_runs_are_at_least_one_pixel_thick() {
+        let frames = 100;
+        let left: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32).collect();
+        let data = SampleData { sample_rate: 48000.0, left, ..SampleData::default() };
+        let runs = sample_runs(&data, 0.0, 1.0, 1.0, (0.0, 0.0, 10.0, 100.0), (0.0, 0.0, 10.0, 100.0), false, 1.0, None, false);
+        assert_eq!(runs.len(), 1);
+        let pts = &runs[0].points;
+        let columns = 11; // ceil(10 * 1) + 1, all inside the 100 frames
+        assert_eq!(pts.len(), 2 * columns + 2);
+        for i in 0..columns {
+            let top = pts[i];
+            let bottom = pts[pts.len() - 1 - i];
+            assert_eq!(top.x, bottom.x);
+            assert!(bottom.y - top.y >= 1.0 - 1e-6, "column {i}: {top:?} … {bottom:?}");
+        }
+        // fewer than two frames: nothing to draw
+        let one = SampleData { sample_rate: 48000.0, left: vec![0.0], ..SampleData::default() };
+        assert!(sample_runs(&one, 0.0, 1.0, 1.0, (0.0, 0.0, 10.0, 100.0), (0.0, 0.0, 10.0, 100.0), false, 1.0, None, false).is_empty());
+    }
+
+    #[test]
+    fn the_visible_grid_rounds_to_the_body_and_keeps_a_margin() {
+        assert_eq!(visible_grid(0.0, 100.0, 10.0, 40.0, 2.0), Some((9.0, 42.0)));
+        assert_eq!(visible_grid(0.0, 100.0, 200.0, 0.0, 2.0), None);
+        assert_eq!(visible_grid(0.0, 100.0, -10.0, 5.0, 2.0), None);
+        // a body smaller than the margin keeps only what fits
+        let (x, w) = visible_grid(0.0, 5.0, 0.0, 5.0, 1.0).unwrap();
+        assert_eq!((x, w), (0.0, 5.0));
+    }
+
+    #[test]
+    fn waveform_pixels_shade_the_hull_and_the_rms_body() {
+        let s = summary_of(&[(-0.5, 0.5, 0.25)], 1);
+        let body = (0.0, 0.0, 1.0, 10.0);
+        let vis = (0.0, 0.0, 1.0, 10.0);
+        let img = waveform_pixels(&s, 0.0, 1.0, 1.0, body, vis, false, 1.0, None, false, (1.0, 0.0, 0.0));
+        assert_eq!((img.width, img.height), (1, 10));
+        assert!(img.drew_any);
+        // the centre is the opaque RMS body, shaded by the level
+        assert_eq!(img.at(0, 5), Rgba { r: 228, g: 0, b: 0, a: 255 });
+        assert_eq!(img.at(0, 0), Rgba::default());
+        // the envelope scales the column: at 0 the hull is gone
+        let env = |_x: f32| 0.0;
+        let faded = waveform_pixels(&s, 0.0, 1.0, 1.0, body, vis, false, 1.0, Some(&env), false, (1.0, 0.0, 0.0));
+        assert_eq!(faded.at(0, 3), Rgba::default());
+        assert!(img.at(0, 3).a > 0);
+        // no audio: the buffer stays empty and nothing is drawn
+        let empty = summary_of(&[], 0);
+        let none = waveform_pixels(&empty, 0.0, 1.0, 1.0, body, vis, false, 1.0, None, false, (1.0, 0.0, 0.0));
+        assert!(!none.drew_any);
+        assert!(none.pixels.iter().all(|p| *p == Rgba::default()));
+    }
+
+    #[test]
+    fn spectral_pixels_use_the_band_colours() {
+        let mut s = summary_of(&[(0.0, 1.0, 0.5)], 1);
+        s.levels[0][0].band = [0, 0, 65535]; // high band only: a cool colour
+        let img = waveform_pixels(&s, 0.0, 1.0, 1.0, (0.0, 0.0, 1.0, 10.0), (0.0, 0.0, 1.0, 10.0), false, 1.0, None, true, (1.0, 1.0, 1.0));
+        let c = img.at(0, 4);
+        assert_eq!(c.a, 255);
+        assert!(c.b >= c.r, "{c:?}");
+        assert!(img.at(0, 0).a < c.a); // the hull's anti-aliased edge, lighter than the body
     }
 }

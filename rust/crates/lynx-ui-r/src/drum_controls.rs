@@ -637,7 +637,8 @@ mod tests {
         assert_eq!(controls(InstrumentKind::Drumpad).len(), 38);
         assert_eq!(controls(InstrumentKind::Bassdrum).len(), 23);
         assert_eq!(controls(InstrumentKind::Drumsynth).len(), 36);
-        assert_eq!(controls(InstrumentKind::Drumaxx).len(), 16 * 42 + 13);
+        // 38 per-pad voice controls + 4 × 16 pad controls + 13 master controls (DrumControls.cpp makeDrumaxx)
+        assert_eq!(controls(InstrumentKind::Drumaxx).len(), 38 + 4 * 16 + 13);
         assert_eq!(controls(InstrumentKind::Sakura).len(), 113);
         assert_eq!(controls(InstrumentKind::Slayer).len(), 26);
         assert!(controls(InstrumentKind::Synth).is_empty());

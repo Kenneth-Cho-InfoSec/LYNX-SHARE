@@ -384,6 +384,25 @@ mod tests {
     }
 
     #[test]
+    fn rack165_loop_points_follow_channel_edits() {
+        let mut p = Pattern::default();
+        p.notes = vec![step_note(0, 0), step_note(1, 0), step_note(2, 0)].into();
+        p.channel_loops = vec![
+            ChannelLoop { channel: 0, setting: 4 },
+            ChannelLoop { channel: 1, setting: 5 },
+            ChannelLoop { channel: 2, setting: 6 },
+        ];
+        // a removed channel takes its loop point and the later channels move down
+        remove_channel(&mut p, 1);
+        assert_eq!(p.channel_loops, vec![ChannelLoop { channel: 0, setting: 4 }, ChannelLoop { channel: 1, setting: 6 }]);
+        // a reorder carries the loop points with the channels (newIndexOf[old])
+        remap_channels(&mut p, &[1, 0]);
+        assert_eq!(stored_setting(&p, 0), 6);
+        assert_eq!(stored_setting(&p, 1), 4);
+        assert!(has_stored_setting(&p, 0));
+    }
+
+    #[test]
     fn rack165_burn_to_pattern() {
         let mut p = Pattern::default();
         p.length_ticks = BAR;

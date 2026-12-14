@@ -35,6 +35,16 @@ and `remote_notes.rs`. They are not a second port of different behaviour.
     fences for every mutation;
   - `Transport` is the socket boundary, with a real loopback `TcpTransport`/`TcpListener`;
     `ControlHost` is the AudioEngine boundary (song, revision, transaction, playback, undo).
+- `project_codec.rs` / `remote_document.rs`'s native codec boundary: the exact `ProjectFile`
+  JSON mapping from `src/engine/ProjectFile.cpp` (the core `lynx-app` mapping, plus the fields the
+  remote exact-document suite reads). Notes keep their full trailer (release/mod X/mod Y, colour,
+  group, chance/velocity range/chance group/play one, MPE curves, repeat, ratchets, condition,
+  cycle and cycle mask), `heldNotes`, the automation rows and the pattern's own `uid`. Clips keep
+  the C++ `used` ladder, their `uid`, fade curves/tensions, follow-key/key shift, groove,
+  envelope index and hidden ghosts. Audio clip envelopes are saved as the renumbered
+  `clipEnvelopes` list (`clipenv::usedOrder`), and `nextUid` / `arrangementUids` use the C++
+  hex-uid form. The sampler's loop points keep their `-1` "none" and only load when both are
+  present and ordered.
 - `remote_project_control.rs` — `src/engine/RemoteProjectControl.cpp`: the immutable, bounded
   snapshot ring (at most four / 64 MiB), base64 paging with `nextOffset`, the snapshot-ID +
   document-hash continuation, hash-fenced edits, cancellation before commit, clearing after a
@@ -70,21 +80,21 @@ and `remote_notes.rs`. They are not a second port of different behaviour.
 
 ## Tests
 
-`cargo test -p lynx-engine-j` → 32 passing. Cases taken from the matching C++ tests:
+`cargo test -p lynx-engine-j` → 38 passing. Cases taken from the matching C++ tests:
 `RemoteProjectControlTests.cpp` (`patchSemantics` through JSON Patch; snapshot paging and hash
-fencing with a toy native codec), `RemoteInstrumentEditsTests.cpp` (`instrumentEdits`,
+fencing with a toy native codec; `exactDocuments` and `transactionValidation` through
+`project_codec::NativeProjectDocument`), `RemoteInstrumentEditsTests.cpp` (`instrumentEdits`,
 `jsonNesting`, `jsonUtf8`, `authentication`), `RemotePatternEditsTests.cpp`
 (`createAndClone`, `loopStarterReferences`, `metadataAndValidation`),
 `RemotePlaylistEditsTests.cpp` (the transaction checks) and `RemoteNotesTests.inc`
 (`remoteNotesRoundtrip`). The handshake/request test is a fake client over a real loopback
-socket. Document-allowlist and hosted-state tests are direct policy tests.
+socket. Document-allowlist and hosted-state tests are direct policy tests, and
+`project_codec`'s `exact_document_round_trip_keeps_notes_clips_and_sampler` checks the note /
+clip trailers and the sampler's loop points through the native codec.
 
-`RemoteProjectControlTests.cpp`'s full `exactDocuments` / allowlist suite needs the complete
-`ProjectFile` JSON mapping. A `lynx-app` dev-dependency would not be a cycle (`lynx-app` depends
-on `lynx-engine`, not on this crate), but it was retried and still cannot build: `lynx-platform`
-fails first (`crates/lynx-platform/src/first_song_tour.rs:197`, `i64`/`i32` mismatch in
-`clamp`), and `lynx-app` is also only the core project mapping. The policy code those cases
-exercise is ported and tested directly.
+There is no `lynx-app` dev-dependency: the exact-document tests use this crate's own
+`NativeProjectDocument`, so the package tests do not depend on another crate's codec being
+complete.
 
 ## Boundaries
 
@@ -95,7 +105,7 @@ exercise is ported and tested directly.
 
 ## Remaining work
 
-- The full native `ProjectFile` codec, so `RemoteProjectDocument` can run its exact-document
-  suite end to end (blocked by the `lynx-app` compile error above and its partial mapping).
+- Clip-envelope mapping in the secondary clip lists (the clip grid's writer and the playlist
+  track versions), and the clip kind/index validation the C++ does while reading a clip list.
 - The concrete AudioEngine/PluginHost/GeneratorCatalog implementations behind the control
   traits, and the application's socket listener wiring.

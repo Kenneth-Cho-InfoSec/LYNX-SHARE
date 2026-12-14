@@ -30,6 +30,52 @@ pub const PANEL_WIDTH: i32 = 400;
 pub const PANEL_HEIGHT: i32 = 82;
 pub const GRIP_RADIUS: f32 = 34.0;
 
+/// A rectangle in pixels (JUCE's `Rectangle<float>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    /// The rectangle of `width` x `height` around `centre` (JUCE's `withCentre`).
+    pub const fn from_centre(centre: Point, width: f32, height: f32) -> Self {
+        Self::new(centre.x - width * 0.5, centre.y - height * 0.5, width, height)
+    }
+}
+
+/// What the paint pass draws, as pure geometry: the pill, the text areas, the record dot and the grip.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintGeometry {
+    /// 1, or 0.22 while the grip is hovered.
+    pub alpha: f32,
+    /// The whole panel. Only its right end is round.
+    pub pill: Rect,
+    /// Half the pill's height.
+    pub pill_radius: f32,
+    /// The radial shade's centre: the grip.
+    pub shade_centre: Point,
+    /// The shade's radius: its centre is darkest, the left edge lightest.
+    pub shade_radius: f32,
+    /// The hint's line, inset from the left and clear of the grip.
+    pub hint_text: Rect,
+    /// The value's line, under the hint.
+    pub value_text: Rect,
+    /// The automatable control's red dot.
+    pub record_dot: Rect,
+    /// The grip's ring.
+    pub grip_ring: Rect,
+    pub grip_ring_thickness: f32,
+    /// The grip's four dots, in the C++ order: top left, bottom left, top right, bottom right.
+    pub grip_dots: [Rect; 4],
+}
+
 /// The panel's state: the hint shown, whether its value is live, and whether it is faded.
 #[derive(Clone, Debug, Default)]
 pub struct ExtendedHintPanel {
@@ -80,6 +126,31 @@ impl ExtendedHintPanel {
         self.grip_contains(Point::new(x as f32, y as f32))
     }
 
+    /// The geometry of the paint pass (`paint()` in the C++).
+    pub fn paint_geometry(&self) -> PaintGeometry {
+        let b = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
+        let radius = b.height * 0.5;
+        let c = self.grip_centre();
+        let text = Rect::new(b.x + 5.0, b.y, b.width - 5.0 - (radius * 2.0 + 22.0), b.height);
+        // the hint takes the top half (below a 2 px margin); the value the rest, 6 px above the bottom
+        let hint_text = Rect::new(text.x, text.y + 2.0, text.width, b.height * 0.5 - 2.0);
+        let value_text = Rect::new(text.x, text.y + b.height * 0.5, text.width, b.height * 0.5 - 6.0);
+        let dot = |dx: f32, dy: f32| Rect::from_centre(Point::new(c.x + dx, c.y + dy), 5.0, 5.0);
+        PaintGeometry {
+            alpha: if self.faded { 0.22 } else { 1.0 },
+            pill: b,
+            pill_radius: radius,
+            shade_centre: c,
+            shade_radius: c.x, // the gradient's second point is the pill's left edge
+            hint_text,
+            value_text,
+            record_dot: Rect::from_centre(Point::new(c.x - 52.0, c.y + 8.0), 14.0, 14.0),
+            grip_ring: Rect::from_centre(c, 68.0, 68.0),
+            grip_ring_thickness: 1.5,
+            grip_dots: [dot(-3.5, -3.5), dot(-3.5, 3.5), dot(3.5, -3.5), dot(3.5, 3.5)],
+        }
+    }
+
     pub fn mouse_enter(&mut self) {
         self.faded = true;
     }
@@ -114,6 +185,45 @@ mod tests {
         assert!(!panel.grip_contains(Point::new(300.0, 41.0)));
         assert!(panel.hit_test(359, 41));
         assert!(!panel.hit_test(10, 10));
+    }
+
+    #[test]
+    fn paint_geometry_follows_the_cpp() {
+        let panel = ExtendedHintPanel::new();
+        let g = panel.paint_geometry();
+        assert_eq!(g.alpha, 1.0);
+        assert_eq!(g.pill, Rect::new(0.0, 0.0, 400.0, 82.0));
+        assert_eq!(g.pill_radius, 41.0);
+        // radial shade: the grip is the centre, the left edge the radius
+        assert_eq!(g.shade_centre, Point::new(359.0, 41.0));
+        assert_eq!(g.shade_radius, 359.0);
+        // text: 5 px left, radius * 2 + 22 px right; top half minus 2, bottom half minus 6
+        assert_eq!(g.hint_text, Rect::new(5.0, 2.0, 291.0, 39.0));
+        assert_eq!(g.value_text, Rect::new(5.0, 41.0, 291.0, 35.0));
+        // record dot: 14 x 14, 52 left of the grip and 8 below its centre
+        assert_eq!(g.record_dot, Rect::new(300.0, 42.0, 14.0, 14.0));
+        // grip: a 68 x 68 ring, 1.5 px, and four 5 x 5 dots at +-3.5
+        assert_eq!(g.grip_ring, Rect::new(325.0, 7.0, 68.0, 68.0));
+        assert_eq!(g.grip_ring_thickness, 1.5);
+        assert_eq!(
+            g.grip_dots,
+            [
+                Rect::new(353.0, 35.0, 5.0, 5.0),
+                Rect::new(353.0, 42.0, 5.0, 5.0),
+                Rect::new(360.0, 35.0, 5.0, 5.0),
+                Rect::new(360.0, 42.0, 5.0, 5.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn hover_fades_the_whole_paint() {
+        let mut panel = ExtendedHintPanel::new();
+        assert_eq!(panel.paint_geometry().alpha, 1.0);
+        panel.mouse_enter();
+        assert_eq!(panel.paint_geometry().alpha, 0.22);
+        panel.mouse_exit();
+        assert_eq!(panel.paint_geometry().alpha, 1.0);
     }
 
     #[test]

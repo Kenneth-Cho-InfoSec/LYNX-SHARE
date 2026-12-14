@@ -1461,6 +1461,7 @@ mod tests {
         assert!(transport_states(Look::Simple).pause_while_playing && transport_states(Look::Simple).stop_while_playing);
         assert!(!transport_states(Look::Simple).record_blinks);
         assert!(!transport_states(Look::Live).pause_while_playing && !transport_states(Look::Live).record_blinks);
+        assert!(!transport_states(Look::Live).stop_while_playing);
         assert!(!transport_states(Look::Fl).stop_while_playing);
         for g in [Group::Transport, Group::Master, Group::File, Group::Key, Group::Link] {
             assert!(simple_shows(g));
@@ -1753,5 +1754,281 @@ mod tests {
         assert_eq!(matching_user_preset(&read, &presets[0].layout), 0);
         assert_eq!(apply_user_preset(&l, &read[0]).visible, true);
         assert!(same_look(&l, &read[0].layout));
+    }
+
+    // tests/Details190mvTests.inc: details190mv_live_phase_nudge_items
+    #[test]
+    fn details190mv_live_phase_nudge_items() {
+        use livebar::*;
+        assert_eq!(Item::Tempo as usize + 1, Item::NudgeDown as usize);
+        assert_eq!(Item::NudgeDown as usize + 1, Item::NudgeUp as usize);
+        assert_eq!(section_of(Item::NudgeDown), Section::Left);
+        assert_eq!(section_of(Item::NudgeUp), Section::Left);
+        assert_eq!((default_width(Item::NudgeDown), default_width(Item::NudgeUp)), (16, 16));
+    }
+
+    // tests/TextFit190ooTests.inc: textfit190oo_menu_squeeze_keeps_the_panels_at_1920
+    #[test]
+    fn textfit190oo_menu_squeeze_keeps_the_panels_at_1920() {
+        let mut widths = [0; GROUP_COUNT];
+        widths[Group::Transport as usize] = 452;
+        widths[Group::Master as usize] = 118;
+        widths[Group::Record as usize] = 163;
+        widths[Group::Snap as usize] = 204;
+        widths[Group::Windows as usize] = 97;
+        widths[Group::File as usize] = 97;
+        widths[Group::Meters as usize] = 118;
+        widths[Group::Output as usize] = 104;
+        widths[Group::Chord as usize] = 88;
+        let layout = Layout::make_default();
+        let (room, gap, items, padding) = (1904, 12, 8, 8 * 8);
+        let panels: i32 = layout.entries.iter().filter(|e| e.shown).map(|e| widths[e.group as usize] + gap).sum();
+        assert_eq!(panels, 1549);
+        // German's long titles: the Chord panel drops
+        let before = fit(&layout, &widths, gap, room, 400);
+        assert!(!before[Group::Chord as usize]);
+        // the titles condensed just enough (menuSqueeze 275 / 300, >= 0.9): every panel stays
+        let scale = ((room - panels - 8 - padding - items) as f64 / 300.0).clamp(0.9, 1.0);
+        assert!(scale >= 0.9 && scale < 1.0);
+        let hint = (300.0 * scale).ceil() as i32 + padding + 8;
+        let after = fit(&layout, &widths, gap, room, hint);
+        for e in &layout.entries {
+            if e.shown {
+                assert!(after[e.group as usize], "{:?}", e.group);
+            }
+        }
+    }
+
+    // tests/Custom190ssTests.inc: custom190ss_layout_text_and_user_presets
+    #[test]
+    fn custom190ss_layout_text_and_user_presets() {
+        let mut l = apply_preset(Layout::make_default(), Preset::FlClassic);
+        l.grouped = true;
+        l.separators = false;
+        l.icon_size = IconSize::Large;
+        l.ui_scale = 150;
+        l.set_width(Group::Output, 240);
+        l.pins = vec![Pin { id: "view.mixer".into(), name: "Mixer".into(), renamed: false }];
+        let t = to_string(&l);
+        let back = from_string(&t, 125);
+        assert!(same_look(&back, &l) && back.ui_scale == 125);
+        assert!(back.one_row && back.grouped && !back.separators && back.icon_size == IconSize::Large && back.width_of(Group::Output) == 240);
+        assert!(same_look(&from_string("junk", 100), &Layout::make_default()));
+        assert!(from_string("v1|transport,windows", 100).is_shown(Group::Windows));
+
+        let mut presets = Vec::new();
+        assert_eq!(save_preset(&mut presets, "Mixing big", &l), 0);
+        assert_eq!(save_preset(&mut presets, "Tracking", &Layout::make_default()), 1);
+        assert_eq!(save_preset(&mut presets, "MIXING BIG", &Layout::make_default()), 0);
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name, "MIXING BIG");
+        presets[0].layout = l.clone();
+        let file = presets_to_text(&presets);
+        let read = presets_from_text(&format!("{file}\n=nameless\nbroken line\nTracking=v1|transport\n"), 100);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].name, "MIXING BIG");
+        assert!(same_look(&read[0].layout, &l));
+        assert_eq!(matching_user_preset(&read, &l), 0);
+        assert!(matching_user_preset(&read, &apply_preset(l.clone(), Preset::Compact)) < 0);
+        let mut current = Layout::make_default();
+        current.ui_scale = 175;
+        current.visible = false;
+        let applied = apply_user_preset(&current, &read[0]);
+        assert!(same_look(&applied, &l) && applied.ui_scale == 175 && applied.visible);
+        let odd = vec![UserPreset { name: "a=b\nc|d".into(), layout: Layout::make_default() }];
+        assert_eq!(presets_from_text(&presets_to_text(&odd), 100)[0].name, "a=b\nc|d");
+    }
+
+    // tests/Custom190ssTests.inc: custom190ss_new_panels_hidden_by_default_and_old_lines_get_them_hidden
+    #[test]
+    fn custom190ss_new_panels_hidden_by_default_and_old_lines_get_them_hidden() {
+        let d = Layout::make_default();
+        assert!(!d.is_shown(Group::Pinned) && !d.is_shown(Group::Worktime));
+        assert_eq!(
+            d.order_to_string(),
+            "-link,transport,master,record,snap,windows,-multilink,file,-key,-pinned,chord,-worktime,meters,output"
+        );
+        let mut old = Layout::default();
+        old.order_from_string("-link,transport,master,record,snap,windows,-multilink,file,-key,chord,meters,output");
+        assert_eq!(old.order_to_string(), d.order_to_string());
+        assert!(old.is_default());
+        let mut custom = Layout::default();
+        custom.order_from_string("transport,-master,snap,record,file,windows,output,meters");
+        assert!(custom.index_of(Group::Transport) < custom.index_of(Group::Snap));
+        assert!(!custom.is_shown(Group::Pinned) && !custom.is_shown(Group::Worktime));
+        assert!(right_aligned(Group::Worktime) && !right_aligned(Group::Pinned));
+        assert_eq!((group_id(Group::Pinned), group_id(Group::Worktime)), ("pinned", "worktime"));
+        assert_eq!((group_of(Item::Pinned), group_of(Item::Worktime), group_of(Item::Link)), (Group::Pinned, Group::Worktime, Group::Link));
+    }
+
+    // tests/Custom190ssTests.inc: custom190ss_pins_text_round_trip_and_escaping
+    #[test]
+    fn custom190ss_pins_text_round_trip_and_escaping() {
+        let pins = vec![
+            Pin { id: "view.mixer".into(), name: "Mixer".into(), renamed: false },
+            Pin { id: "menu:File > Export > MP3 file...".into(), name: "MP3: export, now".into(), renamed: true },
+            Pin { id: "extra:playlist.wheelZones".into(), name: "Wheel | zones = 100%".into(), renamed: false },
+        ];
+        let text = pins_to_string(&pins);
+        assert!(!text.contains('|') && !text.contains('\n'));
+        assert_eq!(pins_from_string(&text), pins);
+        assert_eq!(pins_from_string("view.mixer:Mixer:0,view.mixer:Again:0,:x:0").len(), 1);
+        assert!(pins_from_string("").is_empty());
+        assert_eq!(text::unescape("100%25 %zz %4"), "100% %zz %4");
+        let mut l = Layout::make_default();
+        l.pins = pins.clone();
+        assert!(l.pins_in_row() && l.index_of_pin("view.mixer") == 0 && l.index_of_pin("nope") < 0);
+        l.set_shown(Group::Pinned, true);
+        assert!(!l.pins_in_row());
+        assert!(!l.is_default());
+        l.set_shown(Group::Pinned, false);
+        assert!(l.is_default());
+        l.set_shown(Group::Pinned, true);
+        let m = apply_preset(l.clone(), Preset::Minimal);
+        assert!(m.pins == pins && m.is_shown(Group::Pinned));
+    }
+
+    // tests/Custom190ssTests.inc: custom190ss_widths_by_hand_resizable_panels_only
+    #[test]
+    fn custom190ss_widths_by_hand_resizable_panels_only() {
+        let mut l = Layout::make_default();
+        l.set_width(Group::Snap, 196);
+        l.set_width(Group::Record, 300);
+        l.set_width(Group::Output, 5000);
+        l.hint_width = 410;
+        assert_eq!((l.width_of(Group::Snap), l.width_of(Group::Record), l.width_of(Group::Output)), (196, 0, MAX_PANEL_WIDTH));
+        assert!(!l.is_default() && l.has_hand_widths());
+        assert_eq!(widths_to_string(&l), "hint:410,snap:196,output:900");
+        let mut back = Layout::make_default();
+        widths_from_string(&mut back, &widths_to_string(&l));
+        assert!(back.widths == l.widths && back.hint_width == 410);
+        widths_from_string(&mut back, "snap:abc,record:200,hint:,output:120,zzz:5");
+        assert_eq!((back.width_of(Group::Output), back.width_of(Group::Snap), back.width_of(Group::Record), back.hint_width), (120, 0, 0, 0));
+        for g in [Group::Transport, Group::Snap, Group::Output] {
+            assert!(resizable(g));
+        }
+        for g in [Group::Master, Group::Record, Group::Windows, Group::File, Group::Meters, Group::Multilink, Group::Link] {
+            assert!(!resizable(g));
+        }
+        let p = apply_preset(l.clone(), Preset::Compact);
+        assert!(!p.has_hand_widths() && matching_preset(&p) == Preset::Compact as usize);
+        assert_eq!(matching_preset(&l), PRESET_COUNT);
+    }
+
+    // tests/UiFl115Tests.inc: flui115_toolbar_drop_and_place
+    #[test]
+    fn flui115_toolbar_drop_and_place() {
+        let mut l = Layout::make_default();
+        assert!(l.place_before(Group::File, Some(Group::Master)));
+        assert_eq!(
+            l.order_to_string(),
+            "-link,transport,file,master,record,snap,windows,-multilink,-key,-pinned,chord,-worktime,meters,output"
+        );
+        assert!(!l.place_before(Group::File, Some(Group::Master)));
+        assert!(l.place_before(Group::Transport, None));
+        assert_eq!(l.entries.last().unwrap().group, Group::Transport);
+
+        let shown = [(Group::Transport, 100), (Group::Master, 300), (Group::Snap, 500)];
+        assert_eq!(drop_before(&shown, Group::Snap, 50), Group::Transport as usize);
+        assert_eq!(drop_before(&shown, Group::Snap, 250), Group::Master as usize);
+        assert_eq!(drop_before(&shown, Group::Master, 250), Group::Snap as usize);
+        assert_eq!(drop_before(&shown, Group::Transport, 600), GROUP_COUNT);
+    }
+
+    // tests/UiFl115Tests.inc: flui115_toolbar_presets_and_flags
+    #[test]
+    fn flui115_toolbar_presets_and_flags() {
+        let mut l = Layout::make_default();
+        assert_eq!(matching_preset(&l), Preset::Standard as usize);
+        l.icon_size = IconSize::Large;
+        let mut c = apply_preset(l.clone(), Preset::Compact);
+        assert_eq!(c.icon_size, IconSize::Large);
+        assert!(c.is_shown(Group::Transport) && c.is_shown(Group::Snap) && !c.is_shown(Group::Meters) && !c.is_shown(Group::File));
+        assert_eq!(matching_preset(&c), Preset::Compact as usize);
+        c.set_shown(Group::File, true);
+        assert_eq!(matching_preset(&c), PRESET_COUNT);
+        assert_eq!(
+            apply_preset(l, Preset::Minimal).order_to_string(),
+            "-link,transport,-master,-record,-snap,windows,-multilink,-file,-key,-pinned,-chord,-worktime,-meters,-output"
+        );
+        let mut d = Layout::make_default();
+        assert!(d.separators && d.visible && d.is_default());
+        d.visible = false;
+        assert!(!d.is_default());
+    }
+
+    // tests/Link190glTests.inc: link190gl_toolbar_group_hidden_in_fl_layout_first_in_order
+    #[test]
+    fn link190gl_toolbar_group_hidden_in_fl_layout_first_in_order() {
+        let l = Layout::make_default();
+        assert!(!l.is_shown(Group::Link));
+        assert_eq!(l.entries[0].group, Group::Link);
+        assert_eq!(group_id(Group::Link), "link");
+        let mut old = Layout::default();
+        old.order_from_string("transport,master,record,snap,windows,-multilink,file,-key,chord,meters,output");
+        assert_eq!(old.entries[0].group, Group::Link);
+        assert!(!old.is_shown(Group::Link));
+        old.set_shown(Group::Link, true);
+        let mut again = Layout::default();
+        again.order_from_string(&old.order_to_string());
+        assert!(again.is_shown(Group::Link));
+    }
+
+    // tests/Multilink177bTests.inc: multilink177b_switch_menu_and_toolbar (the toolbar part)
+    #[test]
+    fn multilink177b_switch_menu_and_toolbar() {
+        let d = Layout::make_default();
+        assert!(!d.is_shown(Group::Multilink) && d.is_shown(Group::Windows));
+        assert!(d.order_to_string().contains("windows,-multilink,file"));
+        let mut old = Layout::default();
+        old.order_from_string("transport,master,record,snap,windows,file,chord,meters,output");
+        assert!(!old.is_shown(Group::Multilink) && old.is_default());
+        let mut shown = d.clone();
+        shown.set_shown(Group::Multilink, true);
+        let mut back = Layout::default();
+        back.order_from_string(&shown.order_to_string());
+        assert!(back.is_shown(Group::Multilink) && !back.is_default());
+        assert_eq!(matching_preset(&d), Preset::Standard as usize);
+        let widths = [100; GROUP_COUNT];
+        let shown_count = shown.entries.iter().filter(|e| e.shown).count() as i32;
+        let v = fit(&shown, &widths, 10, (shown_count - 1) * 110 + 300, 300);
+        assert!(v[Group::Multilink as usize] && !v[Group::Chord as usize]);
+    }
+
+    // tests/Logger181bTests.inc: toolbar181b_chord_panel_is_on_the_default_toolbar
+    #[test]
+    fn toolbar181b_chord_panel_is_on_the_default_toolbar() {
+        let mut d = Layout::make_default();
+        assert!(d.is_shown(Group::Chord) && d.is_default());
+        assert!(d.order_to_string().contains("chord,-worktime,meters"));
+        let mut old = Layout::default();
+        old.order_from_string("transport,master,record,snap,windows,file,meters,output");
+        assert!(old.is_shown(Group::Chord) && old.is_default());
+        let mut custom = Layout::default();
+        custom.order_from_string("transport,-master,snap,record,file,windows,output,meters");
+        assert_eq!(
+            custom.order_to_string(),
+            "-link,transport,-master,snap,record,file,-key,-pinned,-chord,-worktime,windows,-multilink,output,meters"
+        );
+        assert!(!custom.is_shown(Group::Chord));
+        custom.set_shown(Group::Chord, true);
+        let mut again = Layout::default();
+        again.order_from_string(&custom.order_to_string());
+        assert!(again.is_shown(Group::Chord));
+        assert_eq!(
+            again.order_to_string(),
+            "-link,transport,-master,snap,record,file,-key,-pinned,chord,-worktime,windows,-multilink,output,meters"
+        );
+        let mut hidden = Layout::default();
+        hidden.order_from_string("transport,master,record,snap,windows,file,-meters,output");
+        assert!(!hidden.is_shown(Group::Chord) && !hidden.is_shown(Group::Meters) && hidden.is_shown(Group::Output));
+        let mut compact = Layout::default();
+        compact.order_from_string(&apply_preset(Layout::make_default(), Preset::Compact).order_to_string());
+        assert_eq!(matching_preset(&compact), Preset::Compact as usize);
+        d.set_shown(Group::Chord, false);
+        assert!(!d.is_default());
+        let mut back = Layout::default();
+        back.order_from_string(&d.order_to_string());
+        assert!(!back.is_shown(Group::Chord));
     }
 }

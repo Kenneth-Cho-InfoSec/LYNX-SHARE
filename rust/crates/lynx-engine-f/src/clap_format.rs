@@ -4,7 +4,10 @@
 //!
 //! - descriptor identity: the JUCE-style id hash and the plugin description ([`id_hash`], [`describe`]);
 //! - the state-context scope (`clap.state-context`), thread-local as in the C++ ([`ScopedStateContext`]);
-//! - the remote-control pages and voice info the UI reads ([`ClapRemotePage`], [`ClapVoiceInfo`]);
+//! - the remote-control pages and voice info the UI reads ([`remote_pages`], [`voice_info`]), the
+//!   `--clapext` description text ([`describe_clap_plugin`]) and the format's scan-path decisions
+//!   ([`file_might_contain_clap`], [`find_all_types`], [`search_paths_for_clap`],
+//!   [`default_locations_clap`]);
 //! - the deferred teardown queue (CLAP's threading rules, issue #46): instances deleted off the message thread
 //!   are torn down there, and the deleting thread waits a bounded time ([`PendingTeardowns`]);
 //! - preset discovery's file filter and limits.
@@ -151,6 +154,187 @@ pub struct ClapVoiceInfo {
     pub overlapping_notes: bool,
 }
 
+/// `CLAP_INVALID_ID`: a remote page's empty knob.
+pub const INVALID_ID: u32 = u32::MAX;
+/// `CLAP_REMOTE_CONTROLS_COUNT`: knobs on one page.
+pub const REMOTE_CONTROLS_PER_PAGE: usize = 8;
+/// `readRemoteControls` reads at most this many pages (`jmin (64u, count)`).
+pub const MAX_REMOTE_PAGES: usize = 64;
+/// `CLAP_VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES`.
+pub const VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES: u32 = 1 << 0;
+
+/// One page as the `clap.remote-controls` extension reports it (the `get` call's output).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawRemotePage {
+    pub section: String,
+    pub name: String,
+    pub param_ids: [u32; REMOTE_CONTROLS_PER_PAGE],
+    pub for_preset: bool,
+}
+
+/// `readRemoteControls`: at most [`MAX_REMOTE_PAGES`] pages, a page whose `get` failed (`None`) skipped;
+/// each knob is the index of its parameter id in `param_ids_by_index` (`-1` for `CLAP_INVALID_ID` or an
+/// id the plugin does not have). A duplicated parameter id indexes its last occurrence (the C++ builds a
+/// `std::map` in parameter order). No extension: `raw_pages` is empty, so the result is empty.
+pub fn remote_pages(param_ids_by_index: &[u32], raw_pages: &[Option<RawRemotePage>]) -> Vec<ClapRemotePage> {
+    let mut index_of: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
+    for (i, id) in param_ids_by_index.iter().enumerate() {
+        index_of.insert(*id, i as i32);
+    }
+    let mut out = Vec::new();
+    for raw in raw_pages.iter().take(MAX_REMOTE_PAGES) {
+        let Some(raw) = raw else { continue };
+        let mut params = [-1; REMOTE_CONTROLS_PER_PAGE];
+        for (slot, id) in params.iter_mut().zip(raw.param_ids.iter()) {
+            if *id != INVALID_ID {
+                if let Some(index) = index_of.get(id) {
+                    *slot = *index;
+                }
+            }
+        }
+        out.push(ClapRemotePage {
+            section: raw.section.clone(),
+            name: raw.name.clone(),
+            params,
+            for_preset: raw.for_preset,
+        });
+    }
+    out
+}
+
+/// What `clap.voice-info` reports when its `get` succeeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RawVoiceInfo {
+    pub voice_count: u32,
+    pub voice_capacity: u32,
+    pub flags: u32,
+}
+
+/// `readVoiceInfo`: valid only with the extension present, on the message thread, and a successful `get`;
+/// anything else is the default (invalid) info `clapVoiceInfo` returns for another plugin too.
+pub fn voice_info(has_extension: bool, is_message_thread: bool, raw: Option<RawVoiceInfo>) -> ClapVoiceInfo {
+    if !has_extension || !is_message_thread {
+        return ClapVoiceInfo::default();
+    }
+    match raw {
+        Some(raw) => ClapVoiceInfo {
+            valid: true,
+            count: raw.voice_count as i32,
+            capacity: raw.voice_capacity as i32,
+            overlapping_notes: raw.flags & VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES != 0,
+        },
+        None => ClapVoiceInfo::default(),
+    }
+}
+
+/// The extension ids `extensionsOffered` probes, in the C++ order (the CLAP 1.2 header values).
+pub const EXTENSIONS_PROBED: &[&str] = &[
+    "clap.params",
+    "clap.state",
+    "clap.state-context/2",
+    "clap.gui",
+    "clap.latency",
+    "clap.tail",
+    "clap.render",
+    "clap.audio-ports",
+    "clap.audio-ports-config",
+    "clap.note-ports",
+    "clap.note-name",
+    "clap.voice-info",
+    "clap.thread-pool",
+    "clap.timer-support",
+    "clap.posix-fd-support",
+    "clap.remote-controls/2",
+    "clap.remote-controls.draft/2",
+    "clap.preset-load/2",
+    "clap.preset-load.draft/2",
+    "clap.param-indication/4",
+    "clap.context-menu/1",
+    "clap.track-info/1",
+    "clap.ambisonic/3",
+    "clap.surround/4",
+    "clap.configurable-audio-ports/1",
+    "clap.audio-ports-activation/2",
+];
+
+/// `extensionsOffered`: the probed ids the plugin offers, in probe order.
+pub fn extensions_offered(mut offered: impl FnMut(&str) -> bool) -> Vec<String> {
+    EXTENSIONS_PROBED.iter().filter(|id| offered(id)).map(|id| id.to_string()).collect()
+}
+
+/// What `describeClapPlugin` reads off a hosted plugin (the JUCE / preset-crawl parts are the caller's).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClapExtDescription {
+    /// False: not one of LYNX's CLAP plugins.
+    pub is_clap: bool,
+    pub name: String,
+    /// The descriptor id; `None` is a plugin with no descriptor (`"?"` in the text).
+    pub plugin_id: Option<String>,
+    pub extensions: Vec<String>,
+    pub num_parameters: usize,
+    pub latency_samples: i32,
+    pub tail_seconds: f64,
+    pub voices: ClapVoiceInfo,
+    pub pages: Vec<ClapRemotePage>,
+    /// How long the preset crawl took when the description ran.
+    pub preset_crawl_ms: f64,
+    pub preset_names: Vec<String>,
+}
+
+fn bracketed_names<'a>(items: impl Iterator<Item = &'a str>, shown: usize) -> String {
+    let mut out = String::new();
+    for (i, name) in items.take(shown).enumerate() {
+        out.push_str(if i == 0 { " [" } else { ", " });
+        out.push_str(name);
+    }
+    out
+}
+
+/// `describeClapPlugin` (round 190jg, `--clapext`): "not a CLAP plugin" for another plugin, else the
+/// plugin / extensions / parameters / latency / tail / voice-info / remote-pages / preset lines, remote
+/// pages showing the first four (`section/name`) and presets the first five. shortcut: `tail_seconds` is
+/// formatted with Rust's shortest-round-trip spelling; JUCE's `%g`-style spelling differs only outside
+/// ordinary tail lengths.
+pub fn describe_clap_plugin(d: &ClapExtDescription) -> String {
+    if !d.is_clap {
+        return "not a CLAP plugin\n".to_string();
+    }
+    let mut out = format!(
+        "plugin={} id={}\n",
+        d.name,
+        d.plugin_id.as_deref().unwrap_or("?")
+    );
+    out.push_str(&format!("extensions={}\n", d.extensions.join(" ")));
+    out.push_str(&format!("parameters={}\n", d.num_parameters));
+    out.push_str(&format!("latency={} tail_seconds={}\n", d.latency_samples, d.tail_seconds));
+    let voices = &d.voices;
+    if voices.valid {
+        out.push_str(&format!(
+            "voice_info={}/{}{}\n",
+            voices.count,
+            voices.capacity,
+            if voices.overlapping_notes { " overlapping" } else { "" }
+        ));
+    } else {
+        out.push_str("voice_info=none\n");
+    }
+    out.push_str(&format!("remote_pages={}", d.pages.len()));
+    let page_names: Vec<String> = d.pages.iter().map(|p| format!("{}/{}", p.section, p.name)).collect();
+    out.push_str(&bracketed_names(page_names.iter().map(String::as_str), 4));
+    if !d.pages.is_empty() {
+        out.push(']');
+    }
+    out.push('\n');
+    out.push_str(&format!("preset_crawl_ms={:.0} (background thread)\n", d.preset_crawl_ms));
+    out.push_str(&format!("presets={}", d.preset_names.len()));
+    out.push_str(&bracketed_names(d.preset_names.iter().map(String::as_str), 5));
+    if !d.preset_names.is_empty() {
+        out.push(']');
+    }
+    out.push('\n');
+    out
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The teardown queue
 // ---------------------------------------------------------------------------------------------------------------
@@ -252,6 +436,71 @@ pub fn preset_file_wanted(extensions: &[String], file_extension: &str) -> bool {
         let e = e.trim_start_matches('.');
         e.is_empty() || e.eq_ignore_ascii_case(ext)
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The format (`ClapPluginFormat`): which files are CLAP, and where a scan looks
+// ---------------------------------------------------------------------------------------------------------------
+
+fn file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+/// `fileMightContainThisPluginType`: a `.clap` extension (JUCE's `hasFileExtension`, case-insensitive)
+/// on something that exists (a file or a bundle directory: the C++ uses `exists()`, not `existsAsFile()`).
+pub fn file_might_contain_clap(path: &str, exists: bool) -> bool {
+    exists && file_name(path).to_ascii_lowercase().ends_with(".clap")
+}
+
+/// `getNameOfPluginFromIdentifier`: the file name without its extension (JUCE: from the last `.`
+/// that is not the name's first character).
+pub fn name_of_plugin_from_identifier(path: &str) -> String {
+    let name = file_name(path);
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// `pluginNeedsRescanning`: the file's modification time differs from the description's.
+pub fn plugin_needs_rescanning(file_stamp_ms: i64, described_stamp_ms: i64) -> bool {
+    file_stamp_ms != described_stamp_ms
+}
+
+/// `findAllTypesForFile`: nothing for a file that might not be CLAP; else one description per
+/// descriptor the factory returns (`None` in `descriptors` is a null descriptor, skipped).
+pub fn find_all_types(path: &str, exists: bool, descriptors: &[Option<ClapDescriptor>]) -> Vec<DescribedPlugin> {
+    if !file_might_contain_clap(path, exists) {
+        return Vec::new();
+    }
+    let count = descriptors.len();
+    descriptors.iter().filter_map(|d| d.as_ref().map(|d| describe(d, path, count))).collect()
+}
+
+/// `searchPathsForPlugins`: the `*.clap` files and directories under the search folders
+/// (`entries` is what the directory walk found), each listed once.
+pub fn search_paths_for_clap(entries: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for entry in entries {
+        if file_name(entry).to_ascii_lowercase().ends_with(".clap") && !found.contains(entry) {
+            found.push(entry.clone());
+        }
+    }
+    found
+}
+
+/// `getDefaultLocationsToSearch`: the CLAP folders among the standard plugin folders — a folder
+/// whose name is "CLAP" ignoring case, ".clap" or "clap".
+pub fn default_locations_clap(standard_folders: &[String]) -> Vec<String> {
+    standard_folders
+        .iter()
+        .filter(|folder| {
+            let name = file_name(folder);
+            name.eq_ignore_ascii_case("CLAP") || name == ".clap" || name == "clap"
+        })
+        .cloned()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -418,6 +667,159 @@ mod tests {
         pending.finish(teardown, false, false);
         assert_eq!(waited.load(Ordering::SeqCst), 0);
         assert_eq!(pending.deferred(), 2);
+    }
+
+    fn raw_page(section: &str, name: &str, param_ids: [u32; 8]) -> RawRemotePage {
+        RawRemotePage { section: section.into(), name: name.into(), param_ids, for_preset: false }
+    }
+
+    #[test]
+    fn remote_pages_map_ids_to_parameter_indexes() {
+        // HostingTests.cpp (LYNX Test Ext): page "Main" knobs are indexes 1, 0, then empty.
+        let by_index = [20, 10, 30]; // parameter ids in getParameters() order
+        let pages = remote_pages(
+            &by_index,
+            &[
+                Some(raw_page(
+                    "Test",
+                    "Main",
+                    [10, 20, INVALID_ID, 999, INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID],
+                )),
+                None, // a get() that failed: skipped
+            ],
+        );
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].section, "Test");
+        assert_eq!(pages[0].name, "Main");
+        assert_eq!(pages[0].params, [1, 0, -1, -1, -1, -1, -1, -1]);
+        assert!(!pages[0].for_preset);
+
+        // A duplicated parameter id indexes its last occurrence (the C++ std::map build order).
+        let dup = remote_pages(&[7, 7], &[Some(raw_page("", "", [7, INVALID_ID, 0, 0, 0, 0, 0, 0]))]);
+        assert_eq!(dup[0].params[0], 1);
+        // INVALID_ID is -1 even when a parameter carries that id.
+        let invalid = remote_pages(&[INVALID_ID], &[Some(raw_page("", "", [INVALID_ID, 0, 0, 0, 0, 0, 0, 0]))]);
+        assert_eq!(invalid[0].params[0], -1);
+        // No extension: no pages. Past 64 pages: capped (None entries still use a slot).
+        assert!(remote_pages(&by_index, &[]).is_empty());
+        let many: Vec<Option<RawRemotePage>> = (0..70).map(|_| Some(raw_page("s", "n", [INVALID_ID; 8]))).collect();
+        assert_eq!(remote_pages(&by_index, &many).len(), MAX_REMOTE_PAGES);
+    }
+
+    #[test]
+    fn voice_info_needs_ext_message_thread_and_a_successful_get() {
+        // HostingTests.cpp: the test plugin reports 3 of 16, overlapping notes.
+        let raw = RawVoiceInfo { voice_count: 3, voice_capacity: 16, flags: VOICE_INFO_SUPPORTS_OVERLAPPING_NOTES };
+        assert_eq!(
+            voice_info(true, true, Some(raw)),
+            ClapVoiceInfo { valid: true, count: 3, capacity: 16, overlapping_notes: true }
+        );
+        let flat = RawVoiceInfo { voice_count: 1, voice_capacity: 4, flags: 0 };
+        assert!(!voice_info(true, true, Some(flat)).overlapping_notes);
+        assert_eq!(voice_info(false, true, Some(raw)), ClapVoiceInfo::default());
+        assert_eq!(voice_info(true, false, Some(raw)), ClapVoiceInfo::default());
+        assert_eq!(voice_info(true, true, None), ClapVoiceInfo::default());
+    }
+
+    #[test]
+    fn extensions_offered_keeps_probe_order() {
+        assert_eq!(EXTENSIONS_PROBED.len(), 26);
+        let offered = extensions_offered(|id| id == "clap.tail" || id == "clap.params" || id == "clap.remote-controls/2");
+        assert_eq!(offered, vec!["clap.params", "clap.tail", "clap.remote-controls/2"]);
+        assert!(extensions_offered(|_| false).is_empty());
+    }
+
+    #[test]
+    fn describing_a_clap_plugin_matches_the_clapext_text() {
+        // HostingTests.cpp (--clapext): the description contains every extension the test plugin
+        // offers, the voice line, the one remote page and its three presets.
+        let d = ClapExtDescription {
+            is_clap: true,
+            name: "LYNX Test Ext".into(),
+            plugin_id: Some("com.lynx.test-ext".into()),
+            extensions: extensions_offered(|id| {
+                ["clap.thread-pool", "clap.tail", "clap.render", "clap.voice-info", "clap.state-context/2", "clap.remote-controls/2", "clap.preset-load/2"]
+                    .contains(&id)
+            }),
+            num_parameters: 2,
+            latency_samples: 0,
+            tail_seconds: 0.1,
+            voices: ClapVoiceInfo { valid: true, count: 3, capacity: 16, overlapping_notes: true },
+            pages: vec![ClapRemotePage {
+                section: "Test".into(),
+                name: "Main".into(),
+                params: [1, 0, -1, -1, -1, -1, -1, -1],
+                for_preset: false,
+            }],
+            preset_crawl_ms: 12.4,
+            preset_names: vec!["Low".into(), "Mid".into(), "High".into()],
+        };
+        let text = describe_clap_plugin(&d);
+        for ext in ["clap.thread-pool", "clap.tail", "clap.render", "clap.voice-info", "clap.state-context/2", "clap.remote-controls/2", "clap.preset-load/2"] {
+            assert!(text.contains(ext), "missing {ext}:\n{text}");
+        }
+        assert_eq!(
+            text,
+            "plugin=LYNX Test Ext id=com.lynx.test-ext\n\
+             extensions=clap.state-context/2 clap.tail clap.render clap.voice-info clap.thread-pool clap.remote-controls/2 clap.preset-load/2\n\
+             parameters=2\n\
+             latency=0 tail_seconds=0.1\n\
+             voice_info=3/16 overlapping\n\
+             remote_pages=1 [Test/Main]\n\
+             preset_crawl_ms=12 (background thread)\n\
+             presets=3 [Low, Mid, High]\n"
+        );
+
+        // Another plugin, a plugin with no descriptor, and truncation past 4 pages / 5 presets.
+        assert_eq!(describe_clap_plugin(&ClapExtDescription::default()), "not a CLAP plugin\n");
+        let mut many = d.clone();
+        many.plugin_id = None;
+        many.voices = ClapVoiceInfo::default();
+        many.pages = (0..6).map(|i| ClapRemotePage { section: format!("S{i}"), name: format!("P{i}"), ..ClapRemotePage::default() }).collect();
+        many.preset_names = (0..7).map(|i| format!("preset{i}")).collect();
+        let text = describe_clap_plugin(&many);
+        assert!(text.contains("id=?\n"));
+        assert!(text.contains("voice_info=none\n"));
+        assert!(text.contains("remote_pages=6 [S0/P0, S1/P1, S2/P2, S3/P3]\n"), "{text}");
+        assert!(text.contains("presets=7 [preset0, preset1, preset2, preset3, preset4]\n"), "{text}");
+        assert!(!text.contains("S4/P4"));
+    }
+
+    #[test]
+    fn clap_files_folders_and_stems_follow_the_format() {
+        assert!(file_might_contain_clap("/p/synth.clap", true));
+        assert!(file_might_contain_clap("/p/synth.CLAP", true));
+        assert!(file_might_contain_clap("/p/bundle.clap", true)); // a bundle directory exists()
+        assert!(!file_might_contain_clap("/p/synth.clap", false));
+        assert!(!file_might_contain_clap("/p/synth.clapx", true));
+        assert!(!file_might_contain_clap("/p/synth.vst3", true));
+
+        assert_eq!(name_of_plugin_from_identifier("/p/My.Synth.clap"), "My.Synth");
+        assert_eq!(name_of_plugin_from_identifier("C:\\p\\synth.clap"), "synth");
+        assert_eq!(name_of_plugin_from_identifier("/p/noext"), "noext");
+
+        assert!(!plugin_needs_rescanning(100, 100));
+        assert!(plugin_needs_rescanning(101, 100));
+
+        let desc = |id: &str| {
+            Some(ClapDescriptor { id: id.into(), name: id.into(), ..ClapDescriptor::default() })
+        };
+        let found = find_all_types("/p/a.clap", true, &[desc("com.a.one"), None, desc("com.a.two")]);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|p| p.has_shared_container));
+        assert!(find_all_types("/p/a.vst3", true, &[desc("com.a.one")]).is_empty());
+        assert!(find_all_types("/p/a.clap", false, &[desc("com.a.one")]).is_empty());
+
+        let entries: Vec<String> = ["/p/a.clap", "/p/b.txt", "/p/c.CLAP", "/p/a.clap", "/p/d.clapx"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(search_paths_for_clap(&entries), vec!["/p/a.clap", "/p/c.CLAP"]);
+
+        let folders: Vec<String> = ["/usr/lib/clap", "/usr/lib/CLAP", "/home/me/.clap", "/usr/lib/vst3", "/opt/Clap/"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            default_locations_clap(&folders),
+            vec!["/usr/lib/clap", "/usr/lib/CLAP", "/home/me/.clap", "/opt/Clap/"]
+        );
     }
 
     #[test]

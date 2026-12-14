@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn tone() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lynx-codecs/tests/fixtures/tone.ogg")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lynx-codecs/tests/fixtures/tone.ogg")
 }
 
 fn temp(suffix: &str) -> PathBuf {

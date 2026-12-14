@@ -861,7 +861,7 @@ pub fn scan_child_xml(formats: &[&dyn lynx_bridge::plugin_host::PluginFormat], f
 // applyValues, readValues, findForeign, stateFromFlWrapper)
 // ---------------------------------------------------------------------------------------------------------------
 
-use lynx_core::song::channel::{ForeignPlugin, ForeignPluginFormat, PluginRef};
+use lynx_core::song::channel::PluginRef;
 
 /// Maximum parameters listed per shared plugin (`remoteplug::maxParams`).
 pub const MAX_SHARED_PARAMS: usize = 1024;
@@ -1050,7 +1050,7 @@ pub fn read_values(params: &[SharedParam], fresh_defaults: &[(i32, f32)]) -> Vec
 }
 
 /// Result of resolving an FL Studio [`ForeignPlugin`] against the local plugin list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ForeignMatch<'a> {
     pub description: &'a BridgeDescription,
     pub reason: &'static str,
@@ -1644,6 +1644,88 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_block_instrument_mode_takes_no_input_and_plays_its_clicks_a_block_late() {
+        // FixedBlockTests118's instrument case: no input, the processed block comes out one block later.
+        let mut fixed = FixedBlock::new(32, 2);
+        let mut l = vec![5.0f32; 100];
+        let mut r = vec![5.0f32; 100];
+        let mut calls = 0;
+        let mut positions = Vec::new();
+        for at in (0..100).step_by(10) {
+            positions.push(fixed.position());
+            let mut io = [&mut l[at..at + 10], &mut r[at..at + 10]];
+            fixed.run(&mut io, false, |block, _end| {
+                calls += 1;
+                assert!(block.iter().all(|v| *v == 0.0)); // (no input for instruments)
+                block[0] = 1.0; // (an instrument: one click at the start of each block)
+            });
+        }
+        assert_eq!(calls, 3);
+        assert_eq!(positions, vec![0, 10, 20, 30 % 32, 40 % 32, 50 % 32, 60 % 32, 70 % 32, 80 % 32, 90 % 32]);
+        // The clicks come out one block later: samples 32, 64 and 96.
+        assert_eq!((l[0], l[31], l[32], l[33], l[64], l[96]), (0.0, 0.0, 1.0, 0.0, 1.0, 1.0));
+        assert!(r.iter().all(|v| *v == 0.0));
+        fixed.clear();
+        assert_eq!(fixed.position(), 0);
+    }
+
+    #[test]
+    fn fixed_blocks_sequence_whole_blocks_in_order() {
+        use crate::test_support::Rng;
+
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed ^ 0xf1);
+            let block = rng.range(1, 64) as usize;
+            let channels = rng.range(1, 4) as usize;
+            let total = rng.range(0, 500) as usize;
+            let input: Vec<Vec<f32>> =
+                (0..channels).map(|_| (0..total).map(|_| rng.range(-8, 8) as f32 / 8.0).collect()).collect();
+            let mut fixed = FixedBlock::new(block as i32, channels as i32);
+            assert_eq!(fixed.latency(), block);
+
+            let mut ends = Vec::new(); // the absolute end of every processed block, in order
+            let mut out: Vec<Vec<f32>> = vec![Vec::new(); channels];
+            let mut fed = 0;
+            while fed < total {
+                let n = (rng.range(1, 120) as usize).min(total - fed);
+                let mut chunk: Vec<Vec<f32>> = input.iter().map(|channel| channel[fed..fed + n].to_vec()).collect();
+                {
+                    let mut io: Vec<&mut [f32]> = chunk.iter_mut().map(Vec::as_mut_slice).collect();
+                    let base = fed;
+                    fixed.run(&mut io, true, |block_data, end| {
+                        let index = ends.len();
+                        ends.push(base + end as usize);
+                        for v in block_data.iter_mut() {
+                            *v += index as f32;
+                        }
+                    });
+                }
+                for (channel, samples) in chunk.iter().enumerate() {
+                    out[channel].extend_from_slice(samples);
+                }
+                fed += n;
+                assert_eq!(fixed.position(), fed % block, "seed {seed}: position is the block offset");
+            }
+
+            assert_eq!(ends.len(), total / block, "seed {seed}: only whole blocks are processed");
+            for (index, end) in ends.iter().enumerate() {
+                assert_eq!(*end, (index + 1) * block, "seed {seed}: blocks out of order");
+            }
+            for channel in 0..channels {
+                for sample in 0..total {
+                    let want = if sample < block {
+                        0.0
+                    } else {
+                        let index = sample / block - 1;
+                        input[channel][sample - block] + index as f32
+                    };
+                    assert_eq!(out[channel][sample], want, "seed {seed}: channel {channel} sample {sample}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn build_for_selects_requested_bitness_when_both_exist() {
         let x64 = BridgeDescription {
             name: "Synth".into(),
@@ -1809,5 +1891,143 @@ mod tests {
         let b64 = clap_state_from_fl_wrapper(&fl);
         assert_eq!(clap_state_to_fl_wrapper(&b64), fl);
         assert!(clap_state_from_fl_wrapper(&[0, 0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn fixed_block_settings_clamp_and_follow_the_rate() {
+        use crate::test_support::Rng;
+        for seed in 0..64u64 {
+            let mut rng = Rng::new(seed ^ 0x51);
+            let mut setting = FixedBlockSetting::default();
+            let mut global = GlobalFixedBlock::new();
+            let mut rate = 44100.0f64;
+            for step in 0..20 {
+                let block = rng.range(-100, 5000);
+                let new_rate = match rng.below(4) {
+                    0 => 0.0,
+                    1 => -48000.0,
+                    2 => f64::NAN,
+                    _ => rng.range(8000, 192000) as f64,
+                };
+                setting.set(block, new_rate);
+                global.set(block, new_rate);
+                if new_rate > 0.0 {
+                    rate = new_rate;
+                }
+                let samples = block.clamp(16, FixedBlockSetting::MAX_BLOCK_SIZE);
+                assert_eq!(setting.plugin_block(true), samples, "seed {seed} step {step}");
+                assert_eq!(global.block(true), samples);
+                assert_eq!(global.samples(), samples);
+                assert_eq!(global.rate().to_bits(), rate.to_bits());
+                let two_ms = (rate * 2.0 / 1000.0 + 0.5) as i32;
+                let expected = ((two_ms + 3) & !3).max(16).clamp(16, FixedBlockSetting::MAX_BLOCK_SIZE);
+                assert_eq!(setting.plugin_block(false), expected, "seed {seed} step {step}");
+                assert_eq!(global.block(false), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_matching_is_symmetric_and_names_normalise() {
+        use crate::test_support::Rng;
+        let parts = ["a", "b", "plugin.vst3", "x86", "Contents", "plug in", "é", ""];
+        for seed in 0..64u64 {
+            let mut rng = Rng::new(seed ^ 0x77);
+            let mut text = |rng: &mut Rng| {
+                let mut s = String::new();
+                for _ in 0..rng.below(6) {
+                    s.push_str(parts[rng.below(parts.len() as u32) as usize]);
+                    s.push(if rng.below(2) == 0 { '/' } else { '\\' });
+                }
+                s
+            };
+            let a = text(&mut rng);
+            let b = text(&mut rng);
+            assert_eq!(same_module(&a, &b), same_module(&b, &a), "seed {seed}");
+            if !a.is_empty() {
+                assert!(same_module(&a, &a));
+                let sep = if rng.below(2) == 0 { '/' } else { '\\' };
+                let child = format!("{a}{sep}{}", parts[rng.below(parts.len() as u32) as usize]);
+                assert!(same_module(&a, &child), "seed {seed}");
+            }
+            assert!(!same_module(&a, ""));
+            assert!(!same_module(&a, &format!("{a}x")), "seed {seed}");
+
+            let plain = plain_name(&a);
+            assert!(plain.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+            assert_eq!(plain_name(&plain), plain);
+            assert_eq!(plain_name(&a.to_ascii_uppercase()), plain);
+
+            let id = rng.next_u64() as u32 as i32;
+            let key = bitness_key("VST3", id, &a);
+            assert_eq!(key, bitness_key("VST3", id as u32 as i32, &a));
+            assert_eq!(key, format!("VST3|{:x}|{}", id as u32, a));
+        }
+    }
+
+    #[test]
+    fn hosted_parameter_changes_follow_their_restore_epoch() {
+        use crate::test_support::Rng;
+        for seed in 0..64u64 {
+            let mut rng = Rng::new(seed ^ 0x33);
+            let count = rng.below(6) as usize;
+            let changes = HostedParameterChanges::new(count);
+            let mut deferred = vec![None::<(u32, u32)>; count];
+            let mut cached = vec![(-1.0f32).to_bits(); count];
+            let mut epoch = 1u32;
+            let mut pending = false;
+            for step in 0..120 {
+                let index = rng.range(-2, count as i32 + 1);
+                let valid = index >= 0 && (index as usize) < count;
+                let i = index as usize;
+                match rng.below(6) {
+                    0 => {
+                        let v = f32::from_bits(rng.next_u64() as u32);
+                        changes.defer(index, v);
+                        if valid {
+                            deferred[i] = Some((epoch, v.to_bits()));
+                            pending = true;
+                        }
+                    }
+                    1 => {
+                        let got = changes.take(index);
+                        let want = deferred.get(i).copied().flatten().and_then(|(e, b)| (e == epoch).then_some(b));
+                        if valid {
+                            deferred[i] = None;
+                        }
+                        assert_eq!(got.map(f32::to_bits), want, "seed {seed} step {step}");
+                    }
+                    2 => {
+                        let got = changes.latest(index);
+                        let want = match deferred.get(i).copied().flatten() {
+                            Some((e, b)) if e == epoch => b,
+                            _ => cached.get(i).copied().unwrap_or((-1.0f32).to_bits()),
+                        };
+                        assert_eq!(got.to_bits(), want, "seed {seed} step {step}");
+                    }
+                    3 => {
+                        let v = f32::from_bits(rng.next_u64() as u32);
+                        changes.observed(index, v);
+                        if valid {
+                            cached[i] = v.to_bits();
+                        }
+                    }
+                    4 => {
+                        changes.begin_restore();
+                        epoch = epoch.wrapping_add(1);
+                    }
+                    _ => {
+                        changes.clear(index);
+                        if valid {
+                            deferred[i] = None;
+                        }
+                    }
+                }
+                if rng.below(4) == 0 {
+                    assert_eq!(changes.take_pending(), pending, "seed {seed} step {step}");
+                    pending = false;
+                }
+            }
+        }
     }
 }

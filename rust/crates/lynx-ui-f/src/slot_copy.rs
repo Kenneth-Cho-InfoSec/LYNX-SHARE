@@ -367,6 +367,7 @@ mod tests {
         vst.plugin.id = "VST3-LYNX Test Param-1234".into();
         vst.plugin.name = "LYNX Test Param".into();
         vst.plugin.state = "Q0hVTks=".into();
+        vst.plugin.fixed_buffers = true;
         vst.title = "Level 0.8".into();
         vst.mix = 0.5;
         s.mixer[1].effects.edit().push(vst.clone());
@@ -376,6 +377,7 @@ mod tests {
         let copy = s.mixer[3].effects[0].clone();
         assert_eq!(copy.plugin.id, vst.plugin.id);
         assert_eq!(copy.plugin.state, vst.plugin.state);
+        assert!(copy.plugin.fixed_buffers);
         assert_eq!(copy.title, "Level 0.8");
         assert_eq!(copy.mix, 1.0);
     }

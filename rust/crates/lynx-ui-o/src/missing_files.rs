@@ -40,6 +40,15 @@ pub fn lists_failure(list: &[MissingPlugin], line: &str) -> bool {
     })
 }
 
+/// The entry a list-box row shows, or `None` for a row past the end of `list`. JUCE's ListBox also asks for rows
+/// below the last one; the Missing files window read past its list there and crashed on opening (issue #165).
+pub fn list_row_entry<T>(list: &[T], row: i32) -> Option<&T> {
+    if row < 0 {
+        return None;
+    }
+    list.get(row as usize)
+}
+
 fn is_separator(c: char) -> bool {
     c == '\\' || c == '/'
 }
@@ -526,6 +535,181 @@ mod tests {
         let state = song.channels[1].plugin_state.clone();
         assert_eq!(apply_relocations(&mut song, &moved), 0);
         assert_eq!(song.channels[1].plugin_state, state);
+    }
+
+    // tests/tests.cpp (missing_files_names_and_scores)
+    #[test]
+    fn missing_files_names_and_scores() {
+        assert_eq!(path_file_name("C:\\Samples\\Drums\\Kick 01.wav"), "Kick 01.wav");
+        assert_eq!(path_file_name("/home/u/loops/beat.flac"), "beat.flac");
+        assert_eq!(path_file_name("D:/mixed\\sep/x.wav/"), "x.wav");
+        assert_eq!(path_file_name("plain.wav"), "plain.wav");
+        assert_eq!(relocation_score("C:\\Old\\Drums\\Kicks\\kick.wav", "/new/Drums/Kicks/KICK.WAV"), 3);
+        assert_eq!(relocation_score("C:\\Old\\Drums\\Kicks\\kick.wav", "/new/other/kick.wav"), 1);
+        assert_eq!(relocation_score("C:\\Old\\kick.wav", "/new/kick2.wav"), 0);
+    }
+
+    // tests/tests.cpp (missing_files_find_in_song)
+    #[test]
+    fn missing_files_find_in_song() {
+        use lynx_core::song::channel::SampleZone;
+        use lynx_core::song::mixer::{EffectBranch, MixerTrack};
+        let channel = |name: &str, kind: InstrumentKind, path: &str| {
+            let mut c = ChannelDef::default();
+            c.name = name.to_owned();
+            c.instrument = kind;
+            c.sample_path = path.to_owned();
+            c
+        };
+        let mut song = Song::default();
+        let mut a = channel("Kick", InstrumentKind::Sampler, "C:\\gone\\kick.wav");
+        a.zones.push(SampleZone { path: "C:\\gone\\piano_c4.wav".into(), ..Default::default() });
+        for c in [
+            a,
+            channel("Vox", InstrumentKind::AudioClip, "C:\\gone\\vox.wav"),
+            channel("Here", InstrumentKind::Sampler, "C:\\here\\snare.wav"),
+            channel("GMS", InstrumentKind::Gms, "C:\\FL\\gms waves"), // installation data: not listed
+            channel("Kick 2", InstrumentKind::Sampler, "c:/GONE/KICK.wav"), // same file, other spelling
+        ] {
+            song.channels.push(c);
+        }
+        song.mixer = CowVector::from_vec(vec![MixerTrack::default(); 3]);
+        let mut fx = EffectSlot::default();
+        fx.sample_path = "C:\\gone\\tune.wav".into();
+        let mut parallel = EffectSlot::default();
+        parallel.branches.push(EffectBranch { chain: vec![fx], gain: 1.0 });
+        song.mixer.edit()[2].effects.push(parallel);
+        song.mixer.edit()[2].name = "Lead".into();
+
+        let exists = |p: &str| p.contains("here") || p.contains("FL");
+        let mut missing = find_missing_samples(&song, exists);
+        assert_eq!(missing.len(), 4);
+        assert_eq!(missing[0].path, "C:\\gone\\kick.wav");
+        assert_eq!(missing[0].used_by, vec!["Kick", "Kick 2"]);
+        assert_eq!(missing[1].path, "C:\\gone\\piano_c4.wav");
+        assert_eq!(missing[1].used_by[0], "Kick");
+        assert_eq!(missing[2].used_by[0], "Audio clip: Vox");
+        assert_eq!(missing[3].used_by[0], "Lead: effect");
+
+        // candidates from a search: the deeper path match wins; one stays missing
+        let hits: Vec<String> = ["/lib/other/kick.wav", "/lib/gone/kick.wav", "/lib/x/vox.wav", "/lib/y/tune.wav"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(relocate_by_name(&mut missing, &hits), 3);
+        assert_eq!(missing[0].found, "/lib/gone/kick.wav");
+        assert!(missing[1].found.is_empty());
+        missing[3].skipped = true; // skipped: not applied
+        let map = relocation_map(&missing);
+        assert_eq!(map.len(), 2);
+        assert_eq!(apply_relocations(&mut song, &map), 3); // both spellings of kick.wav + vox
+        assert_eq!(song.channels.get(0).unwrap().sample_path, "/lib/gone/kick.wav");
+        assert_eq!(song.channels.get(4).unwrap().sample_path, "/lib/gone/kick.wav");
+        assert_eq!(song.channels.get(1).unwrap().sample_path, "/lib/x/vox.wav");
+        assert_eq!(song.channels.get(2).unwrap().sample_path, "C:\\here\\snare.wav");
+        assert_eq!(song.mixer.get(2).unwrap().effects[0].branches[0].chain[0].sample_path, "C:\\gone\\tune.wav");
+        let mut copy = song.clone();
+        let tune = BTreeMap::from([("C:\\gone\\tune.wav".to_owned(), "/t.wav".to_owned())]);
+        assert_eq!(apply_relocations(&mut copy, &tune), 1);
+        assert_eq!(copy.mixer.get(2).unwrap().effects[0].branches[0].chain[0].sample_path, "/t.wav");
+    }
+
+    // tests/tests.cpp (missing_files_inside_patcher)
+    #[test]
+    fn missing_files_inside_patcher() {
+        use lynx_core::song::mixer::{BusHead, MixerTrack, PatchNode};
+        let mut song = Song::default();
+        let mut inner = ChannelDef::default();
+        inner.name = "Pad".into();
+        inner.instrument = InstrumentKind::Sampler;
+        inner.sample_path = "C:\\gone\\pad.wav".into();
+        let mut nested = ChannelDef::default();
+        nested.instrument = InstrumentKind::Patcher;
+        nested.patcher.nodes = CowVector::from_vec(vec![PatchNode { generator: true, channel: inner.clone(), ..Default::default() }]);
+        let mut patch = ChannelDef::default();
+        patch.name = "Rack".into();
+        patch.instrument = InstrumentKind::Patcher;
+        patch.patcher.nodes = CowVector::from_vec(vec![
+            PatchNode { generator: true, channel: nested, ..Default::default() },
+            PatchNode { effect: EffectSlot { sample_path: "C:\\gone\\tune.wav".into(), ..Default::default() }, ..Default::default() },
+        ]);
+        patch.patcher.nodes.edit()[1].bus_heads.push(BusHead {
+            head: Some(EffectSlot { sample_path: "C:\\gone\\tune.wav".into(), ..Default::default() }), // same file: one entry
+            ..Default::default()
+        });
+        song.channels.push(patch);
+        song.mixer = CowVector::from_vec(vec![MixerTrack::default(); 2]);
+        let mut fx_patcher = EffectSlot::default();
+        fx_patcher.patcher.nodes = CowVector::from_vec(vec![PatchNode {
+            generator: true,
+            channel: ChannelDef { sample_path: "C:\\gone\\hit.wav".into(), ..inner },
+            ..Default::default()
+        }]);
+        song.mixer.edit()[1].effects.push(fx_patcher);
+
+        let missing = find_missing_samples(&song, |_| false);
+        assert_eq!(missing.len(), 3);
+        assert_eq!(missing[0].path, "C:\\gone\\pad.wav");
+        assert_eq!(missing[0].used_by[0], "Rack (Patcher)");
+        assert_eq!(missing[1].path, "C:\\gone\\tune.wav");
+        assert_eq!(missing[1].used_by[0], "Rack (Patcher): effect");
+        assert_eq!(missing[2].path, "C:\\gone\\hit.wav");
+        assert_eq!(missing[2].used_by[0], "Insert 1 (Patcher)");
+        let moved = BTreeMap::from([
+            ("C:\\gone\\pad.wav".to_owned(), "/p.wav".to_owned()),
+            ("C:\\gone\\tune.wav".to_owned(), "/t.wav".to_owned()),
+            ("C:\\gone\\hit.wav".to_owned(), "/h.wav".to_owned()),
+        ]);
+        assert_eq!(apply_relocations(&mut song, &moved), 4);
+        assert_eq!(song.channels.get(0).unwrap().patcher.nodes.vec()[1].bus_heads[0].head.as_ref().unwrap().sample_path, "/t.wav");
+        assert_eq!(song.channels.get(0).unwrap().patcher.nodes.vec()[0].channel.patcher.nodes.vec()[0].channel.sample_path, "/p.wav");
+        assert_eq!(song.channels.get(0).unwrap().patcher.nodes.vec()[1].effect.sample_path, "/t.wav");
+        assert_eq!(song.mixer.get(1).unwrap().effects[0].patcher.nodes.vec()[0].channel.sample_path, "/h.wav");
+    }
+
+    // tests/tests.cpp (missing_files_folder_search): the entry bound, cancel, and nothing left to find
+    #[test]
+    fn missing_files_folder_search_bounds_and_nothing_to_find() {
+        let tree: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::from([
+            ("/r", vec![("a", true), ("b", true)]),
+            ("/r/a", vec![("deep", true)]),
+            ("/r/a/deep", vec![("Kicks", true)]),
+            ("/r/a/deep/Kicks", vec![("Kick.WAV", false)]),
+            ("/r/b", vec![("kick.wav", false), ("hat.wav", false), ("unrelated.wav", false)]),
+        ]);
+        let listed = std::cell::Cell::new(0usize);
+        let mut lister = |folder: &str, on_entry: &mut dyn FnMut(&str, bool) -> bool| {
+            if let Some(entries) = tree.get(folder) {
+                for (name, is_folder) in entries {
+                    listed.set(listed.get() + 1);
+                    if !on_entry(&format!("{folder}/{name}"), *is_folder) {
+                        return;
+                    }
+                }
+            }
+        };
+        let mut missing = Vec::new();
+        add_missing_file(&mut missing, "C:\\Old\\Kicks\\kick.wav", "Kick");
+        add_missing_file(&mut missing, "C:\\Old\\hat.wav", "Hat");
+        add_missing_file(&mut missing, "C:\\Old\\ride.wav", "Ride");
+
+        let hits = search_folder_for_missing(&missing, "/r", &mut lister, 0, || false, |_| {});
+        assert_eq!(hits.len(), 3);
+        assert_eq!(relocate_by_name(&mut missing, &hits), 2);
+        assert!(missing[0].found.contains("Kicks")); // the copy in a "Kicks" folder matches better
+        assert!(missing[1].found.contains("hat.wav"));
+        assert!(missing[2].found.is_empty());
+
+        // a bounded walk stops early
+        let unfound = vec![MissingFile { path: "C:\\Old\\Kicks\\kick.wav".into(), ..Default::default() }];
+        assert!(search_folder_for_missing(&unfound, "/r", &mut lister, 2, || false, |_| {}).len() <= 1);
+        // a cancelled one finds nothing
+        assert!(search_folder_for_missing(&unfound, "/r", &mut lister, 0, || true, |_| {}).is_empty());
+        // nothing left to find: no walk at all
+        missing[2].skipped = true;
+        listed.set(0);
+        assert!(search_folder_for_missing(&missing, "/r", &mut lister, 0, || false, |_| {}).is_empty());
+        assert_eq!(listed.get(), 0);
     }
 
     #[test]

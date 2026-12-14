@@ -3,12 +3,18 @@
 //! state (move / trim / divider), deleting and muting, and the hints. Menus, cursors and painting
 //! stay in the host.
 
+use lynx_core::song::channel::{ChannelDef, InstrumentKind, AUDIO_CLIP_DECLICK_MODE};
+use lynx_core::song::clip::{Clip, ClipKind};
+use lynx_core::song::meter::PPQ;
+use lynx_core::song::project::PlayMode;
 use lynx_core::song::video::{
     videotrack::{self, add_clip, move_clip, trim_end, trim_start},
     VideoSettings, VideoTrack,
 };
 use lynx_core::song::Song;
 use lynx_core::videotime::nearest_rate;
+
+use lynx_core_j::tempo_map::TempoMap;
 
 use crate::video_lanes::Hit;
 
@@ -230,6 +236,53 @@ pub fn hint_at(song: &Song, hit: &Hit, clip_timecode: impl FnOnce(i32) -> String
     h
 }
 
+// "Extract the sound to an audio clip": the video clip's WAV as an audio clip channel on the
+// playlist, over the clip's song span (its offset kept). The WAV is made by the host.
+// Returns (channel, playlist clip, track).
+pub fn extract_audio_clip(song: &mut Song, track: i32, clip_index: i32, wav_path: &str, wav_name: &str) -> Option<(i32, usize, i32)> {
+    if track < 0 || track as usize >= song.video_tracks.len() || clip_index < 0 || clip_index as usize >= song.video_tracks[track as usize].clips.len() {
+        return None;
+    }
+    if wav_path.is_empty() {
+        return None;
+    }
+    let clip = song.video_tracks[track as usize].clips[clip_index as usize].clone();
+    let map = TempoMap::new(song, clip.end() + 60.0);
+    let start = map.ticks(clip.start).round() as i64;
+    let end = map.ticks(clip.end()).round() as i64;
+    let offset = (clip.offset * song.bpm.max(1.0) / 60.0 * PPQ as f64).round() as i64;
+
+    let mut t = 0;
+    loop {
+        let taken = song.playlist.iter().any(|c| c.track == t && c.start < end && c.end() > start);
+        if !taken {
+            break;
+        }
+        t += 1;
+    }
+
+    let mut ch = ChannelDef::default();
+    ch.name = wav_name.to_string();
+    ch.instrument = InstrumentKind::AudioClip;
+    ch.sampler.declick_mode = AUDIO_CLIP_DECLICK_MODE;
+    ch.sample_path = wav_path.to_string();
+    ch.mixer_track = song.claim_free_insert();
+    song.channels.push(ch);
+    let channel = song.channels.size() as i32 - 1;
+
+    let mut c = Clip::default();
+    c.kind = ClipKind::Audio;
+    c.channel = channel;
+    c.track = t;
+    c.start = start;
+    c.length = (end - start).max(1);
+    c.offset = offset;
+    song.playlist.push(c);
+    let index = song.playlist.size() - 1;
+    song.mode = PlayMode::Song;
+    Some((channel, index, t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +364,69 @@ mod tests {
         assert!(h.text.starts_with("Video clip"));
         assert_eq!(h.detail, "01:00:02:00");
         assert!(is_video_file("/a/B.MP4") && !is_video_file("x.wav"));
+    }
+
+    // Video174dTests.inc: video174d_track_showing_and_edits, through the lane drags.
+    #[test]
+    fn trimming_keeps_the_offset_and_moving_over_cuts() {
+        let mut song = Song::make_default();
+        song.video.rate = lynx_core::videotime::rate_at(2); // 25 fps: one frame is 0.04 s
+        song.video_tracks = vec![VideoTrack {
+            clips: vec![
+                VideoClip { path: "a.mp4".into(), start: 10.0, offset: 0.0, length: 30.0, duration: 30.0, uid: 1 },
+                VideoClip { path: "b.mp4".into(), start: 50.0, offset: 0.0, length: 20.0, duration: 20.0, uid: 2 },
+            ],
+            ..Default::default()
+        }];
+        let map = TempoMap::new(&song, 1000.0);
+        let x_of = |s: f64| map.ticks(s) as i32;
+        // the head: the file offset follows the start
+        let h = hit_at(&song, &map, &|t| t as i32, 100, 500, (x_of(10.0), 20));
+        assert_eq!(h.part, HitPart::Head);
+        let mut d = begin_drag(&h, &song, 10.0, 500);
+        apply_drag(&mut d, &mut song.video_tracks, &song.video, 12.0, false, 0);
+        let c = &song.video_tracks[0].clips[0];
+        assert!((c.start - 12.0).abs() < 1e-9 && (c.offset - 2.0).abs() < 1e-9 && (c.end() - 40.0).abs() < 1e-9);
+        // never before the file's start
+        apply_drag(&mut d, &mut song.video_tracks, &song.video, 0.0, false, 0);
+        let c = &song.video_tracks[0].clips[0];
+        assert!((c.start - 10.0).abs() < 1e-9 && c.offset.abs() < 1e-9);
+        // the tail stops at the file's end
+        let h = hit_at(&song, &map, &|t| t as i32, 100, 500, (x_of(c.end()), 20));
+        assert_eq!(h.part, HitPart::Tail);
+        let mut d = begin_drag(&h, &song, c.end(), 500);
+        apply_drag(&mut d, &mut song.video_tracks, &song.video, 100.0, false, 0);
+        assert!((song.video_tracks[0].clips[0].end() - 40.0).abs() < 1e-9);
+        // moving b over a cuts a where b lands
+        let h = hit_at(&song, &map, &|t| t as i32, 100, 500, (x_of(55.0), 20));
+        assert_eq!((h.track, h.clip, h.part), (0, 1, HitPart::Body));
+        let mut d = begin_drag(&h, &song, 55.0, 500);
+        assert_eq!(apply_drag(&mut d, &mut song.video_tracks, &song.video, 35.0, false, 0), DragResult::Edited { new_index: 1 });
+        assert!((song.video_tracks[0].clips[0].end() - 30.0).abs() < 1e-9);
+        assert!((song.video_tracks[0].clips[1].start - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extracting_a_videos_sound_makes_an_audio_clip() {
+        let mut song = Song::make_default();
+        song.bpm = 120.0;
+        song.video_tracks = vec![VideoTrack { clips: vec![VideoClip { path: "/v/a.mp4".into(), start: 2.0, offset: 1.0, length: 4.0, duration: 10.0, uid: 1 }], ..Default::default() }];
+        let (ch, index, track) = extract_audio_clip(&mut song, 0, 0, "/cache/s.wav", "s").unwrap();
+        assert_eq!(track, 0);
+        assert_eq!(song.mode, PlayMode::Song);
+        let c = &song.playlist[index];
+        // 120 bpm, 960 ppq: 2 s → 3840 ticks, 6 s → 11520; the offset 1 s → 1920
+        assert_eq!((c.kind, c.channel, c.track, c.start, c.length, c.offset), (ClipKind::Audio, ch, 0, 3840, 7680, 1920));
+        let channel = &song.channels[ch as usize];
+        assert_eq!((channel.name.as_str(), channel.sample_path.as_str()), ("s", "/cache/s.wav"));
+        assert_eq!(channel.instrument, InstrumentKind::AudioClip);
+        assert_eq!(channel.sampler.declick_mode, AUDIO_CLIP_DECLICK_MODE);
+        // the next one over the same span goes to the next track
+        let (_, _, track) = extract_audio_clip(&mut song, 0, 0, "/cache/s.wav", "s").unwrap();
+        assert_eq!(track, 1);
+        // nothing for a missing track, clip or path
+        assert_eq!(extract_audio_clip(&mut song, 1, 0, "/cache/s.wav", "s"), None);
+        assert_eq!(extract_audio_clip(&mut song, 0, 9, "/cache/s.wav", "s"), None);
+        assert_eq!(extract_audio_clip(&mut song, 0, 0, "", "s"), None);
     }
 }

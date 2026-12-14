@@ -263,6 +263,87 @@ mod tests {
     }
 
     #[test]
+    fn the_log_tail() {
+        assert_eq!(log_tail("  boom\n"), "boom");
+        assert_eq!(log_tail(""), "");
+        // short logs come back whole
+        assert_eq!(log_tail("line 1\nline 2"), "line 1\nline 2");
+        // long logs keep the last 600 characters, not bytes
+        let long = "x".repeat(700);
+        assert_eq!(log_tail(&long), "x".repeat(600));
+        let wide = "é".repeat(700);
+        assert_eq!(log_tail(&wide), "é".repeat(600));
+        assert_eq!(log_tail(&wide).chars().count(), 600);
+        // trimming happens first, so the tail starts at the last 600 of the trimmed log
+        let padded = format!("{}\n  {}  \n", "a".repeat(50), "b".repeat(650));
+        let tail = log_tail(&padded);
+        assert_eq!(tail.chars().count(), 600);
+        assert!(tail.chars().all(|c| c == 'b'));
+    }
+
+    #[test]
+    fn the_export_clip() {
+        use lynx_core::song::video::{VideoClip, VideoTrack};
+        let mut song = Song::make_default();
+        assert!(export_clip(&song).is_none());
+        let a = VideoClip { path: "/a.mp4".into(), uid: 1, ..Default::default() };
+        let b = VideoClip { path: "/b.mp4".into(), uid: 2, ..Default::default() };
+        // a muted track and an empty track are skipped; the first clip of the first good one wins
+        song.video_tracks = vec![
+            VideoTrack { muted: true, clips: vec![a.clone()], ..Default::default() },
+            VideoTrack { clips: vec![], ..Default::default() },
+            VideoTrack { clips: vec![b.clone(), a.clone()], ..Default::default() },
+        ];
+        assert_eq!(export_clip(&song).map(|c| c.path.as_str()), Some("/b.mp4"));
+        // every track muted: no picture
+        for t in &mut song.video_tracks {
+            t.muted = true;
+        }
+        assert!(export_clip(&song).is_none());
+    }
+
+    #[test]
+    fn the_attempts_bound_the_picture_and_the_padding() {
+        let clip = VideoClip { path: "/v/clip.mp4".into(), start: 1.0, offset: 0.0, length: 2.0, duration: 20.0, uid: 1 };
+        let song = song_with(Some(clip), false);
+        let mut i = input();
+        i.audio_length = 10.0;
+        let a = mux_attempts(&song, &i).unwrap();
+        // black for the first second, two seconds of picture, black for the rest
+        let filter = a[0].args.iter().find(|s| s.starts_with("[0:v:0]tpad")).unwrap();
+        assert!(filter.contains("start_duration=1.000000"));
+        assert!(filter.contains("stop_duration=7.000000"));
+        assert!(a[0].args.windows(2).any(|w| w[0] == "-t" && w[1] == "2.000000"));
+        // the audio being shorter than the delay: no negative picture length
+        i.audio_length = 0.5;
+        let a = mux_attempts(&song, &i).unwrap();
+        let filter = a[0].args.iter().find(|s| s.starts_with("[0:v:0]tpad")).unwrap();
+        assert!(filter.contains("stop_duration=0.000000"));
+        assert!(a[0].args.windows(2).any(|w| w[0] == "-t" && w[1] != "0.000000"));
+    }
+
+    #[test]
+    fn running_with_nothing_to_try() {
+        assert_eq!(run(&[], "/out/x.mp4", |_| unreachable!()), Err(MuxError::FfmpegFailed(String::new())));
+        // a host that cannot start ffmpeg: its message is the tail
+        struct NoSpawn;
+        impl MuxProcessHost for NoSpawn {
+            fn spawn(&self, _: &[String]) -> Option<Box<dyn MuxProcess>> {
+                None
+            }
+            fn output_exists(&self, _: &str) -> bool {
+                false
+            }
+            fn delete_output(&self, _: &str) {}
+        }
+        let a = vec![Attempt { codec: None, args: vec!["x".into()] }];
+        match run_mux(&a, &NoSpawn, "/out/x.mp4") {
+            Err(MuxError::FfmpegFailed(log)) => assert_eq!(log, "ffmpeg did not start"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn running_tries_until_one_writes() {
         let attempts = vec![
             Attempt { codec: None, args: vec!["a".into()] },

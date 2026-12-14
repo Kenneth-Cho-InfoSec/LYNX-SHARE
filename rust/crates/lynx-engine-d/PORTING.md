@@ -82,6 +82,16 @@ stubs.
   `Outbox`, and now `Place` / `Use`, `for_each_ref` (both), `ref_at` (both), `uses`, `sanitize`,
   `value_edits` and `end_session`. Boundary: `to_render` needs `live::unplayable` and the
   stand-in helpers.
+- `live_remote_plugins.rs` — the pure parts of `engine/LiveRemotePlugins.cpp`: the
+  `shared` / `rbusy` wire forms (`shared_to_value` / `shared_from_value` with the wire
+  truncations before `clean`, `keys_to_value` / `keys_from_value` capped at 4096
+  channel/insert parts), `share_plugin` (the host's errors verbatim; `describeForSharing`
+  is a closure), `shared_messages` (listeners get the empty list; a lone guest also gets
+  `rbusy`), `filtered_hosted_busy`, `handle_remote_plugins`, `admit_hosted`,
+  `add_hosted_renders`, `HostedState` + `hosted_state` / `hosted_state_cached` (the stamp
+  cache; `needsTimeline` and the stem `sourceHash` are closures), and the value rules
+  (`captured_values` snapping within `SAME_VALUE`, `values_to_push`, `any_hosted`).
+  Boundary: the running plugin instances and the host's editor window.
 
 ## Tests
 
@@ -115,8 +125,8 @@ modules have direct tests. The Windows branch is checked with
 - The live-session replica / authority (`Authority::propose` and `set_participants`, `diff` and
   `apply`, `to_render`, the `LiveSessions` state machine): they need the full `Song` entity
   machinery and the session transport.
-- `LiveRemotePlugins`' `to_render` and the `LiveLink` HTTP request helper (the latter is the
-  system libcurl / WinHTTP transport).
+- The `LiveLink` HTTP request helper (the system libcurl / WinHTTP transport) and
+  `LiveRemotePlugins`' running-instance half (`runningAt`, the hosted editor window).
 - `FlStudioExport` / `FlStudio`: they need the plugin host and the instrument/effect graph.
   `Exporter`/`ExportJob` proper also needs `AudioEngine`.
 - `GeneratorCatalog`: the core instrument constructors (`natives::instrumentEngines`,

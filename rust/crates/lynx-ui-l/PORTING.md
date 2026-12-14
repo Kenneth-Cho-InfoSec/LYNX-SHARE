@@ -41,8 +41,14 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
 - `skin.rs` ← `PluginSkin.h/.cpp`: accent families, style table/names, plain & default styles,
   forced/override resolution, override string round-trip, pack/unpack, `Ballistics`, hover
   fades, art-layer showing/motion and the style menu's items.
+- `skin_title.rs` ← `PluginSkin.cpp`'s title layout: the per-style look, the size a name fits at,
+  the narrowest header that shows it whole, and the one-line / "Fruity" above the rest /
+  ellipsis decision (measuring and drawing the glyphs are the host's).
+- `knob_geometry.rs` ← `PluginSkin.cpp` (Glow) + `PluginStyles.inc` (Neon/Hardware/Vivid):
+  the 270° value arc, grown knob cell, and each style's ring/track, cap, pointer, ticks,
+  segment ring, lamp ring, skirt/top and knurling teeth (stroking/colour/glow are host glue).
 - `thumbs.rs` ← `PluginThumbs.h/.cpp`: picture budget, `fileNameFor` (slug + FNV-1a), shrink
-  size / halvings, version folder and `fileFor`.
+  size / halvings, version folder, `fileFor`, and the editor picture's content area / trimming.
 - `presets.rs` ← `PluginPresetMenu.{h,cpp}`: preset extensions, `.lynxpreset` size/header checks,
   formats, save wildcard, ownership, `PresetStore`, sorted user presets, bar entries, current
   index, stepping and position text.
@@ -107,12 +113,13 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
 
 ## Tests
 
-`cargo test -p lynx-ui-l`: 99 tests (static count). They cover the ported core models (art ids,
+`cargo test -p lynx-ui-l`: 132 tests (static count). They cover the ported core models (art ids,
 preset mix, natural order and merged preset listing, the detail chain, plugin drop), the preset
 bar and file I/O, the `.lynxpreset` container and VST2 `.fxp/.fxb` format, the perfmon model, the
 PNG decoder and picker scaling, the off-panel controller, the monitor filter, FL's tile packing,
 tab font size and list columns, PNG headers and the picture-loading decisions, the manager's table
-interactions, the wrapper pages, the dropout sentences and the scripted key-test run.
+interactions, the wrapper pages, the dropout sentences, the scripted key-test run, the header
+title's fitting and two-line layout, and the Glow/Neon/Hardware/Vivid knob geometry.
 
 No matching `tests/*Tests.inc` covers these helpers directly. The core tests that do exist
 (`PluginDrop190hfTests.inc`, `PluginPresets162Tests.inc`, …) target the C++ core and are the

@@ -42,7 +42,7 @@
 | dspb.poi_gate | oracle |  |
 | dspb.poi_plugin | oracle |  |
 | tables.crossfader | oracle |  |
-| tables.ildsp | regression | constant table probe; no independent C++ table reader is exposed |
+| tables.ildsp | regression | constant table probe; key values pinned by ildsp_tables_match_cpp |
 | dspb.poi_zone | oracle |  |
 | fx.fl_legacy_eq7 | regression | no C++ sample-vector tool for this engine in this build |
 | fx.fl_legacy_delay1 | regression | no C++ sample-vector tool for this engine in this build |
@@ -63,35 +63,89 @@
 | physmod.lynx_model.glockenspiel | oracle |  |
 | physmod.lynx_model.tubularbells | oracle |  |
 | physmod.lynx_model.kalimba | oracle |  |
+| dsp.aether | oracle |  |
+| dsp.glow | oracle |  |
+| dsp.hush | oracle |  |
+| dsp.fruity_multiband | oracle |  |
+| dsp.prism_multiband | regression | no C++ sample-vector tool for this engine in this build |
+| dsp.dynamics_sentry | oracle |  |
+| dsp.voicematch_opto | regression | no C++ sample-vector tool for this module in this build |
+| dsp.voicematch_deesser | regression | no C++ sample-vector tool for this module in this build |
+| dsp.voicematch_vocalds | regression | no C++ sample-vector tool for this module in this build |
+| dspb.sawer | regression | no C++ sample-vector tool for this engine in this build |
+| dspb.harmless | regression | no C++ sample-vector tool for this engine in this build |
+| fx.pocket_fx_distortion | oracle |  |
+| fx.pocket_fx_limiter_classic | oracle |  |
+| fx.pocket_fx_limiter | oracle |  |
+| fx.pocket_fx_leveller | oracle |  |
+| fx.pocket_fx_gate | oracle |  |
+| fx.pocket_fx_trance_delay | oracle |  |
+| fx.pocket_fx_tape_delay | oracle |  |
+| fx.pocket_fx_a_autoduck | oracle |  |
+| fx.pocket_fx_a_chorus | oracle |  |
+| fx.pocket_fx_a_spacer | oracle |  |
+| fx.pocket_fx_a_stereoizer | oracle |  |
+| fx.pocket_fx_b_wow_flutter | oracle |  |
+| fx.pocket_fx_b_phaser | oracle |  |
+| fx.pocket_fx_b_flanger | oracle |  |
+| fx.pocket_fx_b_tremolo | oracle |  |
+
+| dsp.delphi_math | oracle |  |
+| dspb.il_fx_kit | oracle |  |
+| dspb.plate_reverb | oracle |  |
+| fx.channel_misc | oracle |  |
+| fx.pocket_fx_c_waveshaper | oracle |  |
+| fx.pocket_fx_c_compressor | oracle |  |
+| fx.pocket_fx_c_spreader | oracle |  |
+| fx.pocket_fx_d_comb | oracle |  |
+| fx.pocket_fx_d_multiband | oracle |  |
+| fx.pocket_fx_d_tape_stop | oracle |  |
+| fx.pocket_fx_e_eq | oracle |  |
+| fx.pocket_fx_e_graphic_eq | oracle |  |
+| fx.pocket_fx_e_filter | oracle |  |
+| fx.equo | regression | no C++ sample-vector tool for this module in this build |
+| fx.emphasizer | regression | no C++ sample-vector tool for this module in this build |
+| fx.multiband_delay | regression | no C++ sample-vector tool for this module in this build |
+| dspb.harmless_fx | regression | no C++ sample-vector tool for this module in this build |
+| dspb.toxic | regression | no C++ sample-vector tool for this module in this build |
+| fx.pocket_multi_fx | oracle |  |
+| fx.pocket_reverb | oracle |  |
+| fx.phaserfx | oracle |  |
+| fx.mixsuite | regression | no C++ sample-vector tool for this module in this build |
+| dspb.harmless_front | regression | no C++ sample-vector tool for this module in this build |
+| dsp.emphasis | regression | no C++ sample-vector tool for this module in this build |
+| fx.pocket_super_saw | regression | no C++ sample-vector tool for this module in this build |
 
 ## Module inventory (every `pub mod` in the four DSP crates)
 
 | module | entry |
 | --- | --- |
-| lynx-dsp::aether | documented: utility or engine not yet in the harness |
+| lynx-dsp::aether | dsp.aether |
 | lynx-dsp::apex_limiter | dsp.apex_limiter |
 | lynx-dsp::biquad | dsp.biquad |
 | lynx-dsp::block_convolver | dsp.block_convolver |
-| lynx-dsp::complex | documented: utility or engine not yet in the harness |
+| lynx-dsp::complex | invariant: complex_arithmetic_invariants |
 | lynx-dsp::corrode | dsp.corrode |
 | lynx-dsp::crossfader | dsp.crossfader |
 | lynx-dsp::crossfader_tables | tables.crossfader |
 | lynx-dsp::denormals | invariant: denormals_scopes_restore_the_control_word |
 | lynx-dsp::diptych | dsp.diptych |
 | lynx-dsp::dither | dsp.dither |
-| lynx-dsp::effects | documented: utility or engine not yet in the harness |
+| lynx-dsp::dynamics_suite | dsp.dynamics_sentry |
+| lynx-dsp::effects | invariant: effects_interface_and_hardware_output_invariants |
 | lynx-dsp::ember_classic | dsp.ember_classic |
 | lynx-dsp::ember_tape | dsp.ember_tape |
 | lynx-dsp::fast_math | dsp.fast_math |
 | lynx-dsp::fixed_block | dsp.fixed_block |
-| lynx-dsp::fruity_multiband | documented: utility or engine not yet in the harness |
-| lynx-dsp::glow | documented: utility or engine not yet in the harness |
+| lynx-dsp::fruity_multiband | dsp.fruity_multiband |
+| lynx-dsp::glow | dsp.glow |
 | lynx-dsp::half_band_block | dsp.half_band |
 | lynx-dsp::harmonia | dsp.harmonia |
-| lynx-dsp::hush | documented: utility or engine not yet in the harness |
+| lynx-dsp::hush | dsp.hush |
 | lynx-dsp::ildsp_math | dsp.ildsp_math |
 | lynx-dsp::ildsp_tables | tables.ildsp |
 | lynx-dsp::layout_style | dsp.layout_style |
+| lynx-dsp::limiter_law | invariant: limiter_law_matches_cpp |
 | lynx-dsp::loudness | dsp.loudness_meter |
 | lynx-dsp::lr_crossover | dsp.lr_crossover |
 | lynx-dsp::meter_ballistics | dsp.meter_ballistics |
@@ -105,6 +159,7 @@
 | lynx-dsp::pitcher | dsp.pitcher |
 | lynx-dsp::plate_reverb | dsp.plate_reverb |
 | lynx-dsp::platter | dsp.platter |
+| lynx-dsp::prism | dsp.prism_multiband |
 | lynx-dsp::ren_dynamics | dsp.ren_dynamics_vox |
 | lynx-dsp::soft_clip | dsp.soft_clip |
 | lynx-dsp::soundboard | dsp.soundboard |
@@ -114,26 +169,51 @@
 | lynx-dsp::timeprism | dsp.timeprism |
 | lynx-dsp::vitamin_law | dsp.vitamin_law |
 | lynx-dsp::vox_strip | dsp.vox_strip |
-| lynx-dsp::voicematch | documented: utility or engine not yet in the harness |
+| lynx-dsp::voicematch | dsp.voicematch_opto / deesser / vocalds |
+| lynx-dsp-b::harmless | dspb.harmless |
 | lynx-dsp-b::host_slide | dspb.host_slide |
-| lynx-dsp-b::il_fx_kit | documented: utility or engine not yet in the harness |
 | lynx-dsp-b::morphine | dspb.morphine |
 | lynx-dsp-b::poi_zone | dspb.poi_zone / poi_gate / poi_plugin / poi fx |
-| lynx-dsp-b::toxic | documented: utility or engine not yet in the harness |
-| lynx-fx::delphi_math | documented: utility or engine not yet in the harness |
+| lynx-dsp-b::sawer | dspb.sawer |
 | lynx-fx::chorus_fx | fx.*chorus* |
 | lynx-fx::convolver_fx | fx.convolver |
-| lynx-fx::emphasizer_fx | documented: utility or engine not yet in the harness |
-| lynx-fx::equo_fx | documented: utility or engine not yet in the harness |
-| lynx-fx::multiband_delay_fx | documented: utility or engine not yet in the harness |
-| lynx-fx::sse_mode | documented: utility or engine not yet in the harness |
+| lynx-fx::pocket_fx | fx.pocket_fx_* |
+| lynx-fx::pocket_fx_a | fx.pocket_fx_a_* |
+| lynx-fx::pocket_fx_b | fx.pocket_fx_b_* |
 | lynx-fx::fl_legacy_fx | fx.fl_legacy_* |
-| lynx-physmod::banks | documented: utility or engine not yet in the harness |
-| lynx-physmod::catalog | documented: utility or engine not yet in the harness |
-| lynx-physmod::fl_preset | documented: utility or engine not yet in the harness |
-| lynx-physmod::genpresets | documented: utility or engine not yet in the harness |
-| lynx-physmod::instrument | documented: utility or engine not yet in the harness |
+| lynx-physmod::banks | invariant: physmod_utility_invariants |
+| lynx-physmod::catalog | invariant: physmod_utility_invariants |
+| lynx-physmod::fl_preset | invariant: physmod_utility_invariants |
+| lynx-physmod::genpresets | invariant: physmod_utility_invariants |
+| lynx-physmod::instrument | invariant: physmod_utility_invariants |
 | lynx-physmod::lynx_model | physmod.lynx_model.* |
-| lynx-physmod::model_params | documented: utility or engine not yet in the harness |
-| lynx-physmod::natives | documented: utility or engine not yet in the harness |
-| lynx-physmod::tables | documented: utility or engine not yet in the harness |
+| lynx-physmod::model_params | invariant: physmod_utility_invariants |
+| lynx-physmod::natives | invariant: physmod_utility_invariants |
+| lynx-physmod::tables | invariant: physmod_utility_invariants |
+| lynx-dsp-b::il_fx_kit | dspb.il_fx_kit |
+| lynx-dsp-b::toxic | dspb.toxic |
+| lynx-dsp-b::harmless_fx | dspb.harmless_fx |
+| lynx-dsp-b::plate_reverb | dspb.plate_reverb |
+| lynx-fx::delphi_math | dsp.delphi_math |
+| lynx-fx::channel_misc_fx | fx.channel_misc |
+| lynx-fx::emphasizer_fx | fx.emphasizer |
+| lynx-fx::equo_fx | fx.equo |
+| lynx-fx::multiband_delay_fx | fx.multiband_delay |
+| lynx-fx::pocket_fx_c | fx.pocket_fx_c_* |
+| lynx-fx::pocket_fx_d | fx.pocket_fx_d_* |
+| lynx-fx::pocket_fx_e | fx.pocket_fx_e_* |
+| lynx-fx::sse_mode | documented: no public API (pub(crate) only); exercised through the engines that set the SSE mode |
+| lynx-fx::pocket_multi_fx | fx.pocket_multi_fx |
+| lynx-fx::pocket_reverb | fx.pocket_reverb |
+| lynx-fx::phaserfx | fx.phaserfx |
+| lynx-fx::mixsuite | fx.mixsuite |
+| lynx-dsp-b::harmless_engine | dspb.harmless_front (engine driven through the front end) |
+| lynx-dsp-b::harmless_front | dspb.harmless_front |
+| lynx-dsp::delphi_math | dsp.delphi_math |
+| lynx-dsp::emphasis_engine | dsp.emphasis (engine driven through the effect) |
+| lynx-dsp::emphasis_fx | dsp.emphasis |
+| lynx-dsp-b::harmor | documented: state/control tables only, no render entry in this build |
+| lynx-dsp-b::harmor_engine | documented: state/control tables only, no render entry in this build |
+| lynx-dsp-b::harmor_image | documented: state/control tables only, no render entry in this build |
+| lynx-dsp-b::harmor_resynth | documented: state/control tables only, no render entry in this build |
+| lynx-fx::pocket_super_saw | fx.pocket_super_saw |

@@ -18,4 +18,6 @@ pub mod video_lanes;
 pub mod video_lanes_edit;
 pub mod video_media;
 pub mod video_media_state;
+pub mod video_player_editor;
 pub mod video_player_view;
+pub mod video_thumbs;

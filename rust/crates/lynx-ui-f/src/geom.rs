@@ -60,6 +60,19 @@ pub fn translated(r: Rect, dx: i32, dy: i32) -> Rect {
     Rect::new(r.x + dx, r.y + dy, r.w, r.h)
 }
 
+/// JUCE's `getUnion`: the smallest rectangle holding both (an empty one is ignored).
+pub fn union(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect::new(x, y, right(a).max(right(b)) - x, bottom(a).max(bottom(b)) - y)
+}
+
 /// JUCE's `getIntersection`: the overlap, empty (never negative) when they miss.
 pub fn intersection(a: Rect, b: Rect) -> Rect {
     let nx = a.x.max(b.x);
@@ -93,6 +106,9 @@ mod tests {
         assert_eq!(with_x(r, 1), Rect::new(1, 20, 30, 40));
         assert_eq!(with_y(r, 1), Rect::new(10, 1, 30, 40));
         assert_eq!(translated(r, 2, 3), Rect::new(12, 23, 30, 40));
+        assert_eq!(union(r, Rect::new(0, 0, 20, 30)), Rect::new(0, 0, 40, 60));
+        assert_eq!(union(r, Rect::new(0, 0, 0, 0)), r); // an empty rectangle is ignored
+        assert_eq!(union(Rect::new(0, 0, 0, 0), r), r);
         assert_eq!(intersection(r, Rect::new(0, 0, 20, 30)), Rect::new(10, 20, 10, 10));
         let miss = intersection(r, Rect::new(0, 0, 5, 5));
         assert_eq!(miss, Rect::new(10, 20, 0, 0));

@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 lynx-core = { workspace = true }
+lynx-dsp-e = { workspace = true }
+lynx-fx = { workspace = true }

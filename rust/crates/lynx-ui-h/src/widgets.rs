@@ -134,9 +134,9 @@ pub fn precompute_page(width: i32, height: i32) -> WidgetTree {
     cut_top(&mut area, 6);
     let mut last = layout_row(cut_top(&mut area, 96), &[("cutoff", "Cut"), ("resonance", "Res"), ("stereoDelay", "Stereo delay"), ("reverbAmount", "Reverb")]);
     cut_top(&mut last, 22);
-    t.push(Widget::new("reverbType", WidgetKind::Combo, cut_top(&mut last, 24)).caption("Reverb type"));
+    t.push(Widget::new("reverbType", WidgetKind::Combo, reduced(cut_top(&mut last, 24), 4, 0)).caption("Reverb type"));
     cut_top(&mut last, 8);
-    t.push(Widget::new("clip", WidgetKind::Toggle, cut_top(&mut last, 24)).caption("Clip"));
+    t.push(Widget::new("clip", WidgetKind::Toggle, reduced(cut_top(&mut last, 24), 4, 0)).caption("Clip"));
     t
 }
 
@@ -427,110 +427,8 @@ pub fn misc_page(width: i32, height: i32, two_lines: bool, reset_width: i32) -> 
     t
 }
 
-/// The LYNX Synth page's layout (the C++ `SynthPanel::resized`).
-pub fn synth_page(width: i32, height: i32) -> WidgetTree {
-    let mut t = WidgetTree::new();
-    let mut area = reduced(Rect::new(0, 0, width, height), 10, 10);
-    let mut top_row = cut_top(&mut area, 24);
-    t.push(Widget::new("presetBox", WidgetKind::Combo, cut_left(&mut top_row, 200)));
-    t.push(Widget::new("mono", WidgetKind::Toggle, shrunk(cut_left(&mut top_row, 90), 16, 0, 0, 0)));
-    t.push(Widget::new("am", WidgetKind::Toggle, cut_left(&mut top_row, 52)));
-    t.push(Widget::new("ring", WidgetKind::Toggle, cut_left(&mut top_row, 60)));
-    t.push(Widget::new("flPresets", WidgetKind::Button, reduced(cut_left(&mut top_row, 130), 4, 0)));
-    t.push(Widget::new("portaOn", WidgetKind::Toggle, cut_left(&mut top_row, 70)));
-    t.push(Widget::new("filterTypeBox", WidgetKind::Combo, cut_right(&mut top_row, 140)));
-
-    cut_top(&mut area, 6);
-    let mut header = cut_top(&mut area, 16);
-    cut_left(&mut header, 150);
-    for id in ["oscLabelOctave", "oscLabelSemitones", "oscLabelDetune", "oscLabelPan", "oscLabelLevel"] {
-        t.push(Widget::new(id, WidgetKind::Label, cut_left(&mut header, 88)));
-    }
-
-    let osc_rows = [
-        ("osc1Title", "osc1Wave", ["osc1Octave", "osc1Semitones", "osc1Detune", "osc1Pan", "osc1Level"]),
-        ("osc2Title", "osc2Wave", ["osc2Octave", "osc2Semitones", "osc2Detune", "osc2Pan", "osc2Level"]),
-        ("osc3Title", "osc3Wave", ["osc3Octave", "osc3Semitones", "osc3Detune", "osc3Pan", "osc3Level"]),
-    ];
-    for (title_id, wave_id, knob_ids) in osc_rows {
-        let mut line = cut_top(&mut area, 64);
-        t.push(Widget::new(title_id, WidgetKind::Label, centred(cut_left(&mut line, 50), 50, 24)));
-        t.push(Widget::new(wave_id, WidgetKind::Combo, centred(cut_left(&mut line, 100), 96, 24)));
-        for id in knob_ids {
-            t.push(Widget::new(id, WidgetKind::Knob, cut_left(&mut line, 88)));
-        }
-    }
-
-    cut_top(&mut area, 10);
-    let mut names = cut_top(&mut area, 16);
-    let w = area.w / 9;
-    let main_knobs = [
-        ("attackLabel", "attack"),
-        ("decayLabel", "decay"),
-        ("sustainLabel", "sustain"),
-        ("releaseLabel", "release"),
-        ("cutoffLabel", "cutoff"),
-        ("resonanceLabel", "resonance"),
-        ("portaLabel", "porta"),
-        ("fmLabel", "fm"),
-        ("fmDecayLabel", "fmDecay"),
-    ];
-    for (label_id, _) in main_knobs {
-        t.push(Widget::new(label_id, WidgetKind::Label, cut_left(&mut names, w)));
-    }
-    let mut knobs_row = cut_top(&mut area, 80);
-    for (_, knob_id) in main_knobs {
-        t.push(Widget::new(knob_id, WidgetKind::Knob, cut_left(&mut knobs_row, w)));
-    }
-
-    cut_top(&mut area, 6);
-    let mut names2 = cut_top(&mut area, 16);
-    let second_knobs = [
-        ("keyTrackLabel", "keyTrack"),
-        ("sweepLabel", "sweep"),
-        ("sweepTimeLabel", "sweepTime"),
-        ("bandLowLabel", "bandLow"),
-        ("bandMidLabel", "bandMid"),
-        ("bandHighLabel", "bandHigh"),
-    ];
-    for (label_id, _) in second_knobs {
-        t.push(Widget::new(label_id, WidgetKind::Label, cut_left(&mut names2, w)));
-    }
-    let mut knobs_row2 = cut_top(&mut area, 80);
-    for (_, knob_id) in second_knobs {
-        t.push(Widget::new(knob_id, WidgetKind::Knob, cut_left(&mut knobs_row2, w)));
-    }
-
-    cut_top(&mut area, 12);
-    t.push(Widget::new("modulationButton", WidgetKind::Button, centred(cut_top(&mut area, 26), 260, 26)));
-    t
-}
 
 /// The physical-model / generator knob-grid page's layout (the C++ `ModelPanel::resized` fallback grid).
-pub fn model_grid_page(width: i32, knob_count: i32, has_sample_button: bool, granulizer_modes: bool) -> WidgetTree {
-    let mut t = WidgetTree::new();
-    if has_sample_button {
-        t.push(Widget::new("sampleButton", WidgetKind::Button, Rect::new(width - 128, 4, 120, 24)));
-    }
-    let columns = 7;
-    let w = 96;
-    let h = 92;
-    for i in 0..knob_count.max(0) {
-        t.push(Widget::new("knob", WidgetKind::Knob, Rect::new(12 + (i % columns) * (w + 4), 46 + (i / columns) * (h + 18), w, h)));
-    }
-    if granulizer_modes {
-        let rows = (knob_count.max(0) + columns - 1) / columns;
-        let y = 46 + rows * (h + 18) + 4;
-        t.push(Widget::new("granKeyToLabel", WidgetKind::Label, Rect::new(12, y, 150, 18)));
-        t.push(Widget::new("granKeyTo", WidgetKind::Combo, Rect::new(12, y + 20, 150, 24)));
-        t.push(Widget::new("granTransientsLabel", WidgetKind::Label, Rect::new(174, y, 150, 18)));
-        t.push(Widget::new("granTransients", WidgetKind::Combo, Rect::new(174, y + 20, 150, 24)));
-        t.push(Widget::new("granTempoLocked", WidgetKind::Toggle, Rect::new(336, y + 20, 140, 24)));
-        t.push(Widget::new("granBeatsLabel", WidgetKind::Label, Rect::new(488, y, 200, 18)));
-        t.push(Widget::new("granBeats", WidgetKind::Combo, Rect::new(488, y + 20, 200, 24)));
-    }
-    t
-}
 
 #[cfg(test)]
 mod tests {
@@ -552,6 +450,16 @@ mod tests {
         assert!(!t.set_visible("nope", false));
         assert!(t.set_enabled("b", false));
         assert!(!t.get("b").unwrap().enabled);
+        assert!(t.get_mut("b").is_some());
+        assert!(t.get_mut("nope").is_none());
+    }
+
+    #[test]
+    fn widget_builder_sets_the_caption() {
+        let w = Widget::new("k", WidgetKind::Knob, Rect::new(1, 2, 3, 4)).caption("Gain");
+        assert_eq!(w.caption, "Gain");
+        assert!(w.visible && w.enabled);
+        assert_eq!(w.rect, Rect::new(1, 2, 3, 4));
     }
 
     #[test]
@@ -617,6 +525,13 @@ mod tests {
         apply_content_availability(&mut t, looped);
         assert!(!t.get("keepOnDisk").unwrap().enabled);
         assert!(!ContentAvailability { sample_rate: 44100.0, ..full }.resample());
+        // the rules themselves, not only through the tree
+        assert!(full.keep_on_disk());
+        assert!(!looped.keep_on_disk());
+        assert!(full.load_regions());
+        assert!(!none.load_regions());
+        assert!(full.load_slice_markers());
+        assert!(!none.load_slice_markers());
     }
 
     #[test]
@@ -640,8 +555,8 @@ mod tests {
         let t = synth_page(820, 500);
         assert_eq!(t.get("presetBox").unwrap().rect, Rect::new(10, 10, 200, 24));
         assert_eq!(t.get("filterTypeBox").unwrap().rect, Rect::new(670, 10, 140, 24));
-        assert_eq!(t.get("osc1Octave").unwrap().rect, Rect::new(160, 62, 88, 64));
-        assert_eq!(t.get("osc2Octave").unwrap().rect, Rect::new(160, 126, 88, 64));
+        assert_eq!(t.get("osc1Octave").unwrap().rect, Rect::new(160, 56, 88, 64));
+        assert_eq!(t.get("osc2Octave").unwrap().rect, Rect::new(160, 120, 88, 64));
         assert_eq!(t.get("attack").unwrap().rect.w, 800 / 9);
         assert_eq!(t.get("modulationButton").unwrap().rect.w, 260);
     }

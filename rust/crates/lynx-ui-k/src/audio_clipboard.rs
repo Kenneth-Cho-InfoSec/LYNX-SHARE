@@ -179,6 +179,12 @@ impl SystemClipboard for WindowsClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     struct Fake {
         wave: Option<Vec<u8>>,
@@ -194,6 +200,7 @@ mod tests {
 
     #[test]
     fn the_clipboard_audio_saves_as_a_float_wav() {
+        let _g = test_lock();
         {
             let mut clip = editor();
             *clip = ae::silence(1, 22050.0, 10);
@@ -216,6 +223,8 @@ mod tests {
 
     #[test]
     fn the_system_clipboard_comes_first() {
+        let _g = test_lock();
+        *editor() = ae::Audio::new();
         let system = Fake { wave: Some(b"RIFFsystem".to_vec()) };
         assert_eq!(wav_with(&system), b"RIFFsystem");
         assert!(has_audio_with(&system));

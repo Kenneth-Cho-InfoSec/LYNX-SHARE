@@ -674,6 +674,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refuses_malformed_metadata() {
+        assert!(decode(&[]).is_none());
+        assert!(decode(b"fLaC").is_none());
+        // a metadata header cut mid-way
+        assert!(decode(b"fLaC\x00\x00").is_none());
+        // STREAMINFO shorter than 34 bytes
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x80, 0x00, 0x00, 16]);
+        v.extend_from_slice(&[0u8; 16]);
+        assert!(decode(&v).is_none());
+        // a metadata block whose length runs past the file
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x80, 0xFF, 0xFF, 0xFF]);
+        assert!(decode(&v).is_none());
+        // an all-zero STREAMINFO: zero block size, zero rate, one-bit samples
+        let mut v = b"fLaC".to_vec();
+        v.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        v.extend_from_slice(&[0u8; 34]);
+        assert!(decode(&v).is_none());
+    }
+
     /// The first frame's offset: after the metadata blocks.
     fn first_frame(d: &[u8]) -> usize {
         let mut pos = 4usize;

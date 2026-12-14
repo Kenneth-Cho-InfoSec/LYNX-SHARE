@@ -65,9 +65,7 @@ fn model(e: &Element, name: &str, fallback: f64) -> f64 {
     fallback
 }
 fn model_id(e: &Element, name: &str) -> Option<String> {
-    if e.has_attr(name) {
-        return None;
-    }
+    // The child model can carry an id even when the attribute holds the value (the head's bpm does).
     e.child(name).filter(|c| c.has_attr("id")).map(|c| c.attr("id"))
 }
 
@@ -271,6 +269,10 @@ pub fn import_lmms_into<S: ProjectSink>(
     }
 
     let mut targets: BTreeMap<String, AutomationTarget> = BTreeMap::new();
+    // The head's tempo is automatable like any model: its automation becomes a tempo lane.
+    if let Some(id) = head.as_ref().and_then(|h| model_id(h, "bpm")) {
+        targets.insert(id, AutomationTarget::Tempo);
+    }
 
     // The FX mixer.
     let mixer = song_el.child("mixer").or_else(|| song_el.child("fxmixer"));
@@ -507,15 +509,20 @@ pub fn import_lmms_into<S: ProjectSink>(
                     if objects.is_empty() {
                         continue;
                     }
-                    let mut raw: Vec<(f64, f64)> = clip
+                    // (t, in, out): LMMS ramps from `out` of one point to `in` of the next.
+                    let mut raw: Vec<(f64, f64, f64)> = clip
                         .children("time")
                         .iter()
-                        .map(|p| (num_attr(p, "pos", 0.0).max(0.0), num_attr(p, "value", 0.0)))
+                        .map(|p| {
+                            let value = num_attr(p, "value", 0.0);
+                            (num_attr(p, "pos", 0.0).max(0.0), value, num_attr(p, "outValue", value))
+                        })
                         .collect();
                     raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                     if raw.is_empty() {
                         continue;
                     }
+                    let muted = num_attr(clip, "mute", 0.0) > 0.5 || num_attr(clip, "muted", 0.0) > 0.5;
                     for id in &objects {
                         let Some(&target) = targets.get(id) else {
                             report.not_reproduced("Automation of a control LYNX could not find", 1);
@@ -525,18 +532,28 @@ pub fn import_lmms_into<S: ProjectSink>(
                             AutomationTarget::ChannelParam { channel, .. } => channel,
                             _ => 0,
                         };
-                        let points: Vec<(i64, f32)> = raw
-                            .iter()
-                            .map(|(t, v)| (ticks(pos + t), *v as f32))
-                            .collect();
+                        // A tempo point's value is LYNX's 0..1 tempo (10..522 BPM), as FL's tempo automation.
+                        let map = |v: f64| match target {
+                            AutomationTarget::Tempo => (((v.clamp(10.0, 522.0) - 10.0) / 512.0) as f32).clamp(0.0, 1.0),
+                            _ => v as f32,
+                        };
+                        let mut points: Vec<(i64, f32)> = Vec::with_capacity(raw.len() * 2);
+                        for (t, value, out) in &raw {
+                            points.push((ticks(pos + t), map(*value)));
+                            if (out - value).abs() > 1.0e-9 {
+                                points.push((ticks(pos + t), map(*out)));
+                            }
+                        }
                         sink.add_automation(AutomationLane {
                             channel,
                             name: if clip.attr("name").is_empty() { "Automation".into() } else { clip.attr("name") },
                             target,
-                            muted: false,
+                            muted,
                             points,
                         });
-                        let _ = prog;
+                        if prog == 2 {
+                            report.approximated("Automation clips with cubic progression (LYNX's Smooth curve)", 1);
+                        }
                         summary.automations += 1;
                     }
                 }
@@ -957,6 +974,39 @@ mod tests {
         assert_eq!(summary.instrument_tracks, 1);
         assert_eq!(summary.sample_tracks, 1);
         assert_eq!(summary.automation_tracks, 1);
+    }
+
+    // Lmms190txTests.inc lmms190tx_automation_tempo: the head's tempo automation becomes a tempo lane, in LYNX's
+    // 0..1 tempo value (10..522 BPM), with LMMS's out values as the ramp's second point.
+    #[test]
+    fn tempo_automation_maps_to_a_tempo_lane() {
+        let xml = r#"<?xml version="1.0"?>
+<lmms-project version="1.0" type="song" creatorversion="LMMS 1.2.2">
+ <head bpm="120" mastervol="100"><bpm value="120" id="tempo"/></head>
+ <song><trackcontainer>
+  <track type="5" name="Tempo" muted="0">
+   <automationpattern pos="0" len="192" prog="1" name="Tempo">
+    <time pos="0" value="120"/>
+    <time pos="96" value="120" outValue="180"/>
+    <time pos="192" value="180"/>
+    <object id="tempo"/>
+   </automationpattern>
+  </track>
+ </trackcontainer><mixer><fxchannel num="0" name="Master" volume="1"/></mixer></song>
+</lmms-project>"#;
+        let (song, _report, _summary) = import_lmms(xml.as_bytes(), &LmmsImportOptions::default()).unwrap();
+        assert_eq!(song.automations.len(), 1);
+        let lane = &song.automations[0];
+        assert_eq!(lane.target, AutomationTarget::Tempo);
+        assert_eq!(lane.points.len(), 4);
+        assert_eq!(lane.points[0].0, 0);
+        assert!((lane.points[0].1 - (120.0 - 10.0) / 512.0).abs() < 1e-6);
+        assert_eq!(lane.points[1].0, 1920);
+        assert!((lane.points[1].1 - (120.0 - 10.0) / 512.0).abs() < 1e-6);
+        assert_eq!(lane.points[2].0, 1920);
+        assert!((lane.points[2].1 - (180.0 - 10.0) / 512.0).abs() < 1e-6);
+        assert_eq!(lane.points[3].0, 3840);
+        assert!((lane.points[3].1 - (180.0 - 10.0) / 512.0).abs() < 1e-6);
     }
 
     #[test]

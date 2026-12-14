@@ -190,6 +190,207 @@ pub fn arrows_armed(ms_since_front: Option<u64>) -> bool {
     }
 }
 
+/// Whether a channel shows the preset bar: its instrument has an FL preset folder or a LYNX bank.
+pub fn wanted(has_preset_folder: bool, has_bank: bool) -> bool {
+    has_preset_folder || has_bank
+}
+
+/// The bar's list: FL's presets, then LYNX's bank, then the user's own (from `user_from`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PresetList {
+    pub presets: Vec<Preset>,
+    pub user_from: usize,
+}
+
+impl PresetList {
+    pub fn compose(fl: Vec<Preset>, bank: Vec<Preset>, user: Vec<Preset>) -> Self {
+        let user_from = fl.len() + bank.len();
+        let mut presets = fl;
+        presets.extend(bank);
+        presets.extend(user);
+        Self { presets, user_from }
+    }
+
+    pub fn len(&self) -> usize {
+        self.presets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.presets.is_empty()
+    }
+
+    /// The current preset of a channel named after it.
+    pub fn current_for_name(&self, name: &str) -> i32 {
+        index_of_name(&self.presets, name)
+    }
+
+    pub fn name_of(&self, index: i32) -> Option<&str> {
+        self.presets.get(index as usize).map(|p| p.name.as_str())
+    }
+}
+
+/// Steps the arrows, passing over presets that cannot be read in the same direction (at most one
+/// round). `current` ends on the last one tried, as FL's bar does; true when one loaded.
+pub fn step_skipping(current: &mut i32, delta: i32, count: i32, mut load: impl FnMut(i32) -> bool) -> bool {
+    let mut at = step(*current, delta, count);
+    for _ in 0..count.max(0) {
+        if at < 0 {
+            break;
+        }
+        let ok = load(at);
+        *current = at;
+        if ok {
+            return true;
+        }
+        at = step(at, delta, count);
+    }
+    false
+}
+
+/// The list again with the user's presets as they are on disk now. A current user preset stays
+/// selected by its path; one that is gone leaves no selection.
+pub fn refresh_user_presets(list: &PresetList, current: i32, user: Vec<Preset>) -> (PresetList, i32) {
+    let was = if current >= list.user_from as i32 && (current as usize) < list.presets.len() {
+        list.presets[current as usize].path.clone()
+    } else {
+        String::new()
+    };
+    let mut next = PresetList { presets: list.presets[..list.user_from].to_vec(), user_from: list.user_from };
+    next.presets.extend(user);
+    let mut current = current;
+    if !was.is_empty() {
+        current = -1;
+        for (i, p) in next.presets.iter().enumerate().skip(next.user_from) {
+            if p.path == was {
+                current = i as i32;
+            }
+        }
+    }
+    (next, current)
+}
+
+/// After a save or a delete: the user preset at `select` (a file path), or none.
+pub fn relist_index(list: &PresetList, select: &str) -> i32 {
+    if select.is_empty() {
+        return -1;
+    }
+    let mut current = -1;
+    for (i, p) in list.presets.iter().enumerate().skip(list.user_from) {
+        if p.path == select {
+            current = i as i32;
+        }
+    }
+    current
+}
+
+/// The default name of "Save preset...": the shown preset's, else the channel's.
+pub fn save_default_name(current: i32, current_name: &str, channel_name: &str) -> String {
+    if current >= 0 { current_name.to_owned() } else { channel_name.to_owned() }
+}
+
+/// What a preset menu entry does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetMenuAction {
+    Load(usize),
+    Save,
+    Delete(String),
+    ShowFolder,
+    /// A disabled entry: nothing happens.
+    None,
+}
+
+/// A preset menu entry as planned (the host shows it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetMenuEntry {
+    Item { label: String, enabled: bool, checked: bool, action: PresetMenuAction },
+    SubMenu { label: String, items: Vec<PresetMenuEntry> },
+    Header(&'static str),
+    Separator,
+}
+
+fn preset_item(list: &PresetList, i: usize, current: i32, action: PresetMenuAction) -> PresetMenuEntry {
+    PresetMenuEntry::Item { label: list.presets[i].name.clone(), enabled: true, checked: i as i32 == current, action }
+}
+
+/// FL's preset menu: the FL / bank presets grouped by folder (the root's items flat, other folders as
+/// submenus, in first-appearance order), then the user's section, Save, Delete (of the current user
+/// preset) and Show the presets folder.
+pub fn menu_plan(list: &PresetList, current: i32, can_save: bool) -> Vec<PresetMenuEntry> {
+    let mut folders: Vec<(String, Vec<usize>)> = Vec::new();
+    for i in 0..list.user_from.min(list.presets.len()) {
+        let folder = folder_of(&list.presets[i].relative).to_owned();
+        match folders.iter_mut().find(|(f, _)| *f == folder) {
+            Some((_, items)) => items.push(i),
+            None => folders.push((folder, vec![i])),
+        }
+    }
+    let mut menu = Vec::new();
+    for (folder, items) in folders {
+        if folder.is_empty() {
+            for i in items {
+                menu.push(preset_item(list, i, current, PresetMenuAction::Load(i)));
+            }
+        } else {
+            let entries = items.into_iter().map(|i| preset_item(list, i, current, PresetMenuAction::Load(i))).collect();
+            menu.push(PresetMenuEntry::SubMenu { label: folder, items: entries });
+        }
+    }
+    if menu.is_empty() && list.user_from >= list.presets.len() {
+        menu.push(PresetMenuEntry::Item {
+            label: "No presets found (they come with FL Studio)".into(),
+            enabled: false,
+            checked: false,
+            action: PresetMenuAction::None,
+        });
+    }
+    if !can_save {
+        return menu;
+    }
+    if list.user_from < list.presets.len() {
+        menu.push(PresetMenuEntry::Header("Your presets"));
+        for i in list.user_from..list.presets.len() {
+            menu.push(preset_item(list, i, current, PresetMenuAction::Load(i)));
+        }
+    }
+    menu.push(PresetMenuEntry::Separator);
+    menu.push(PresetMenuEntry::Item {
+        label: "Save preset...".into(),
+        enabled: true,
+        checked: false,
+        action: PresetMenuAction::Save,
+    });
+    if current >= list.user_from as i32 && (current as usize) < list.presets.len() {
+        let path = list.presets[current as usize].path.clone();
+        menu.push(PresetMenuEntry::Item {
+            label: format!("Delete preset \"{}\"", stem(file_name_of(&path))),
+            enabled: true,
+            checked: false,
+            action: PresetMenuAction::Delete(path),
+        });
+    }
+    menu.push(PresetMenuEntry::Item {
+        label: "Show the presets folder".into(),
+        enabled: true,
+        checked: false,
+        action: PresetMenuAction::ShowFolder,
+    });
+    menu
+}
+
+fn file_name_of(path: &str) -> &str {
+    match path.rfind(['/', '\\']) {
+        Some(i) => &path[i + 1..],
+        None => path,
+    }
+}
+
+fn stem(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(i) => &name[..i],
+        None => name,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +471,134 @@ mod tests {
         assert!(arrows_armed(None));
         assert!(!arrows_armed(Some(10)));
         assert!(arrows_armed(Some(400)));
+    }
+
+    #[test]
+    fn the_bar_shows_only_for_a_preset_source() {
+        assert!(wanted(true, false));
+        assert!(wanted(false, true));
+        assert!(!wanted(false, false));
+    }
+
+    #[test]
+    fn the_list_is_fl_then_bank_then_user() {
+        let list = PresetList::compose(vec![preset("Fl/Bass.fst")], vec![preset("Bank.fst")], vec![preset("Mine.fst")]);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.user_from, 2);
+        assert_eq!(list.current_for_name("mine"), 2);
+        assert_eq!(list.current_for_name("nope"), -1);
+        assert_eq!(list.name_of(1), Some("Bank"));
+        assert_eq!(list.name_of(9), None);
+    }
+
+    #[test]
+    fn stepping_passes_over_unreadable_presets() {
+        let mut current = -1;
+        let mut tried = Vec::new();
+        let ok = step_skipping(&mut current, 1, 3, |i| {
+            tried.push(i);
+            i == 2
+        });
+        assert!(ok);
+        assert_eq!(current, 2);
+        assert_eq!(tried, [0, 1, 2]);
+        // every one unreadable: one round, on the last tried
+        let mut current = 1;
+        let mut count = 0;
+        let ok = step_skipping(&mut current, -1, 3, |_| {
+            count += 1;
+            false
+        });
+        assert!(!ok);
+        assert_eq!(count, 3);
+        assert_eq!(current, 1); // 1 -> 0 -> 2 -> 1: one full round
+        // an empty list tries nothing
+        let mut current = -1;
+        assert!(!step_skipping(&mut current, 1, 0, |_| panic!("no load")));
+        assert_eq!(current, -1);
+    }
+
+    #[test]
+    fn a_user_preset_stays_selected_by_its_path() {
+        let list = PresetList::compose(vec![preset("Fl.fst")], vec![], vec![preset("Mine.fst"), preset("Gone.fst")]);
+        let (next, current) = refresh_user_presets(&list, 1, vec![preset("Mine.fst"), preset("New.fst")]);
+        assert_eq!(current, 1);
+        assert_eq!(next.len(), 3);
+        let (next, current) = refresh_user_presets(&list, 1, vec![preset("New.fst")]);
+        assert_eq!(current, -1);
+        assert_eq!(next.len(), 2);
+        // a current FL preset is untouched
+        let (_, current) = refresh_user_presets(&list, 0, vec![]);
+        assert_eq!(current, 0);
+        assert_eq!(relist_index(&list, "/p/Mine.fst"), 1);
+        assert_eq!(relist_index(&list, "/p/Gone.fst"), 2); // a user preset too
+        assert_eq!(relist_index(&list, "/p/Fl.fst"), -1); // only the user's presets
+        assert_eq!(relist_index(&list, ""), -1);
+        assert_eq!(save_default_name(1, "Mine", "Kick"), "Mine");
+        assert_eq!(save_default_name(-1, "", "Kick"), "Kick");
+    }
+
+    #[test]
+    fn the_menu_plan_groups_folders_and_adds_the_user_items() {
+        let list = PresetList::compose(
+            vec![preset("Bass/A.fst"), preset("Top.fst"), preset("Bass/B.fst"), preset("Pad/C.fst")],
+            vec![],
+            vec![preset("Mine.fst"), preset("Two.fst")],
+        );
+        let menu = menu_plan(&list, 4, true);
+        // the folders in first appearance order; the root's items flat
+        assert_eq!(menu[0], PresetMenuEntry::SubMenu { label: "Bass".into(), items: vec![
+            PresetMenuEntry::Item { label: "A".into(), enabled: true, checked: false, action: PresetMenuAction::Load(0) },
+            PresetMenuEntry::Item { label: "B".into(), enabled: true, checked: false, action: PresetMenuAction::Load(2) },
+        ] });
+        assert_eq!(menu[1], PresetMenuEntry::Item { label: "Top".into(), enabled: true, checked: false, action: PresetMenuAction::Load(1) });
+        assert_eq!(menu[2], PresetMenuEntry::SubMenu { label: "Pad".into(), items: vec![
+            PresetMenuEntry::Item { label: "C".into(), enabled: true, checked: false, action: PresetMenuAction::Load(3) },
+        ] });
+        assert_eq!(menu[3], PresetMenuEntry::Header("Your presets"));
+        assert_eq!(menu[4], PresetMenuEntry::Item { label: "Mine".into(), enabled: true, checked: true, action: PresetMenuAction::Load(4) });
+        assert_eq!(menu[5], PresetMenuEntry::Item { label: "Two".into(), enabled: true, checked: false, action: PresetMenuAction::Load(5) });
+        assert_eq!(menu[6], PresetMenuEntry::Separator);
+        assert_eq!(menu[7], PresetMenuEntry::Item { label: "Save preset...".into(), enabled: true, checked: false, action: PresetMenuAction::Save });
+        assert_eq!(menu[8], PresetMenuEntry::Item { label: "Delete preset \"Mine\"".into(), enabled: true, checked: false, action: PresetMenuAction::Delete("/p/Mine.fst".into()) });
+        assert_eq!(menu[9], PresetMenuEntry::Item { label: "Show the presets folder".into(), enabled: true, checked: false, action: PresetMenuAction::ShowFolder });
+    }
+
+    #[test]
+    fn an_empty_menu_says_where_presets_come_from() {
+        let list = PresetList::default();
+        let menu = menu_plan(&list, -1, true);
+        assert_eq!(menu[0], PresetMenuEntry::Item {
+            label: "No presets found (they come with FL Studio)".into(),
+            enabled: false,
+            checked: false,
+            action: PresetMenuAction::None,
+        });
+        assert!(menu.contains(&PresetMenuEntry::Separator));
+        // a generator that cannot save: only the presets
+        let list = PresetList::compose(vec![preset("Top.fst")], vec![], vec![]);
+        assert_eq!(menu_plan(&list, 0, false), vec![PresetMenuEntry::Item {
+            label: "Top".into(),
+            enabled: true,
+            checked: true,
+            action: PresetMenuAction::Load(0),
+        }]);
+    }
+
+    #[test]
+    fn folders_and_empty_lists() {
+        assert_eq!(folder_of("Bass.fst"), "");
+        assert_eq!(folder_of("Pads/Bright.fst"), "Pads");
+        assert_eq!(folder_of("Pads/Sub/Deep.fst"), "Pads/Sub");
+        assert_eq!(folder_of(""), "");
+        let empty = PresetList::compose(vec![], vec![], vec![]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.name_of(0), None);
+        let one = PresetList::compose(vec![preset("A.fst")], vec![], vec![]);
+        assert!(!one.is_empty());
+        assert_eq!(one.name_of(-1), None);
+        assert_eq!(one.name_of(1), None);
+        assert_eq!(one.name_of(0), Some("A"));
     }
 }

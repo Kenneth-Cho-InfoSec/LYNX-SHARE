@@ -6,10 +6,18 @@
 
 use std::ffi::{c_char, c_void};
 
-extern "C" {
+unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> *mut c_void;
     fn sel_registerName(name: *const c_char) -> *mut c_void;
     fn objc_msgSend();
+}
+
+/// `objc_msgSend` as the signature of the selector being sent (the C++ casts it; a function item is
+/// zero-sized, its address is not).
+macro_rules! send {
+    ($signature:ty) => {
+        std::mem::transmute::<*const (), $signature>(objc_msgSend as *const ())
+    };
 }
 
 type MsgPtr = *mut c_void;
@@ -36,9 +44,9 @@ fn sel(name: &str) -> MsgPtr {
 /// Called on the main thread after `NSApplication` exists (JUCE makes it before `initialise()`).
 pub unsafe fn set_activation_policy(policy: i64) {
     // SAFETY: NSApplication responds to sharedApplication and setActivationPolicy:; the signatures match ObjC's.
-    let app = (std::mem::transmute::<_, Shared>(objc_msgSend))(class("NSApplication"), sel("sharedApplication"));
+    let app = (send!(Shared))(class("NSApplication"), sel("sharedApplication"));
     if !app.is_null() {
-        (std::mem::transmute::<_, SetPolicy>(objc_msgSend))(app, sel("setActivationPolicy:"), policy);
+        (send!(SetPolicy))(app, sel("setActivationPolicy:"), policy);
     }
 }
 
@@ -49,13 +57,13 @@ pub unsafe fn set_activation_policy(policy: i64) {
 /// Any `pid` is accepted; AppKit is called from any thread (it answers -1 for a missing application).
 pub unsafe fn activation_policy_of(pid: i32) -> i32 {
     // SAFETY: NSRunningApplication responds to runningApplicationWithProcessIdentifier:; a nil result is checked.
-    let running_application_with_pid = std::mem::transmute::<_, Running>(objc_msgSend);
+    let running_application_with_pid = send!(Running);
     let app = running_application_with_pid(class("NSRunningApplication"), sel("runningApplicationWithProcessIdentifier:"), pid);
     if app.is_null() {
         return -1;
     }
     // SAFETY: an NSRunningApplication responds to activationPolicy.
-    let policy = (std::mem::transmute::<_, GetPolicy>(objc_msgSend))(app, sel("activationPolicy"));
+    let policy = (send!(GetPolicy))(app, sel("activationPolicy"));
     match policy {
         0 => 0,
         1 => 1,
@@ -69,11 +77,11 @@ pub unsafe fn activation_policy_of(pid: i32) -> i32 {
 /// # Safety
 /// Called on the main thread after `NSApplication` exists.
 pub unsafe fn current_activation_policy() -> i64 {
-    let app = (std::mem::transmute::<_, Shared>(objc_msgSend))(class("NSApplication"), sel("sharedApplication"));
+    let app = (send!(Shared))(class("NSApplication"), sel("sharedApplication"));
     if app.is_null() {
         return 0;
     }
-    (std::mem::transmute::<_, GetPolicy>(objc_msgSend))(app, sel("activationPolicy"))
+    (send!(GetPolicy))(app, sel("activationPolicy"))
 }
 
 /// Sets the policy again on the main queue's next turn: `finishLaunching`, run by the event loop, could put the
@@ -99,7 +107,7 @@ pub unsafe fn reapply_activation_policy(policy: i64) {
         }
     }
 
-    extern "C" {
+    unsafe extern "C" {
         fn dispatch_get_main_queue() -> *mut c_void;
         fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     }

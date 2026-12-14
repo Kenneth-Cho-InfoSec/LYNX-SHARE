@@ -17,13 +17,19 @@
 
 use std::fmt::Write as _;
 
+use lynx_dsp::aether;
 use lynx_dsp::apex_limiter::{self, ApexLimiterEffect};
-use lynx_dsp::effects::Effect;
+use lynx_dsp::effects::{Effect, EffectInfo, EffectParams};
 use lynx_dsp::biquad::Biquad;
 use lynx_dsp::block_convolver::BlockConvolver;
 use lynx_dsp::complex::C32;
 use lynx_dsp::corrode;
 use lynx_dsp::crossfader::{self, CrossfadeAssign};
+use lynx_dsp::dynamics_suite;
+use lynx_dsp::fruity_multiband;
+use lynx_dsp::glow;
+use lynx_dsp::hush;
+use lynx_dsp::voicematch;
 use lynx_dsp::dither::Dither;
 use lynx_dsp::ember_classic;
 use lynx_dsp::ember_tape::Hysteresis;
@@ -48,12 +54,26 @@ use lynx_dsp::spectral_core::{Fft, Stft};
 use lynx_dsp::strike_shaper::Shaper;
 use lynx_dsp::vitamin_law;
 use lynx_dsp::vox_strip;
+use lynx_dsp_b::harmless;
+use lynx_dsp_b::harmless_fx;
 use lynx_dsp_b::host_slide;
+use lynx_dsp_b::il_fx_kit;
 use lynx_dsp_b::morphine;
 use lynx_dsp_b::poi_zone;
+use lynx_dsp_b::sawer;
+use lynx_dsp_b::toxic;
 
+use lynx_fx::channel_misc_fx;
 use lynx_fx::chorus_fx::{fruitychorusfx, hyperchorusfx, vintagechorusfx};
+use lynx_fx::delphi_math;
+use lynx_fx::emphasizer_fx;
+use lynx_fx::equo_fx;
 use lynx_fx::fl_legacy_fx::{BassBoostEngine, BassBoostState, Delay1Engine, Eq7Engine};
+use lynx_fx::multiband_delay_fx;
+use lynx_fx::{
+    mixsuite as fx_mixsuite, phaserfx, pocket_fx, pocket_fx_a, pocket_fx_b, pocket_fx_c, pocket_fx_d, pocket_fx_e,
+    pocket_multi_fx, pocket_reverb, pocket_super_saw,
+};
 use lynx_physmod::lynx_model as lm;
 
 const RATE: f64 = 48000.0;
@@ -121,6 +141,29 @@ fn probe_r(n: usize) -> Vec<f32> {
             x
         })
         .collect()
+}
+
+/// The effect's default parameter array (what the C++ driver sets from `info()`).
+fn default_params(info: &EffectInfo) -> EffectParams {
+    let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+    for (i, param) in info.params.iter().enumerate() {
+        p[i] = param.default_value;
+    }
+    p
+}
+
+/// Renders the probe pair through an effect and returns the interleaved output.
+fn render_effect(e: &mut dyn Effect, p: &EffectParams, n: usize) -> Vec<f32> {
+    let (mut l, mut r) = (probe(n), probe_r(n));
+    e.process(&mut l, &mut r, n, p, 120.0);
+    interleave(&l, &r)
+}
+
+/// Encodes a parameter text as length + byte values, so text laws can use the
+/// same sample-vector fixtures as audio (the C++ driver uses the same shape).
+fn push_text(out: &mut Vec<f32>, text: &str) {
+    out.push(text.len() as f32);
+    out.extend(text.bytes().map(|b| b as f32));
 }
 
 fn interleave(l: &[f32], r: &[f32]) -> Vec<f32> {
@@ -402,6 +445,50 @@ fn cases() -> Vec<Case> {
         out
     }));
 
+    v.push(case("dsp.delphi_math", 1e-6, || {
+        let mut out = Vec::new();
+        for i in 0..64 {
+            let x = i as f64 * 0.031 - 0.9;
+            let b = 0.1 + i as f64 * 0.07;
+            out.push(delphi_math::exp(x) as f32);
+            out.push(delphi_math::ln(b) as f32);
+            let (s, c) = delphi_math::sin_cos(x);
+            out.push(s as f32);
+            out.push(c as f32);
+            out.push(delphi_math::sin(x) as f32);
+            out.push(delphi_math::cos(x) as f32);
+            out.push(delphi_math::expm1(x * 0.25) as f32);
+            out.push(delphi_math::int_power(0.9 + i as f64 * 0.01, i as i64 - 5) as f32);
+            out.push(delphi_math::power(b, x) as f32);
+            out.push(delphi_math::sinh(x) as f32);
+            out.push(delphi_math::tanh(x) as f32);
+        }
+        out
+    }));
+
+    v.push(case("dspb.il_fx_kit", 1e-6, || {
+        let mut out = Vec::new();
+        for i in 0..64 {
+            let x = i as f32 * 0.031 - 0.9;
+            let y = i as f32 * 0.017 - 0.5;
+            out.push(il_fx_kit::powf_crt(0.2 + x.abs(), y));
+            out.push(il_fx_kit::expf_crt(x));
+            out.push(il_fx_kit::sinf_crt(x * 3.0));
+            out.push(il_fx_kit::cosf_crt(x * 3.0));
+            out.push(il_fx_kit::tanf_crt(x * 0.5));
+            let (mut s, mut c) = (0.0, 0.0);
+            il_fx_kit::sincos_k(x, &mut s, &mut c);
+            out.push(s);
+            out.push(c);
+        }
+        let mut bq = il_fx_kit::LpBiquad::default();
+        bq.design(1000.0, 0.7, 48000.0);
+        for v in probe(64) {
+            out.push(bq.tick(v));
+        }
+        out
+    }));
+
     v.push(case("dsp.crossfader", 0.0, || {
         let mut out = Vec::new();
         for c in 0..crossfader::CURVE_COUNT {
@@ -510,6 +597,30 @@ fn cases() -> Vec<Case> {
         interleave(&l, &r)
     }));
 
+    // the same plate engine, ported a second time in `lynx-dsp-b`
+    v.push(case("dspb.plate_reverb", 0.0, || {
+        let mut p = lynx_dsp_b::plate_reverb::PlateReverb::default();
+        for i in 0..12 {
+            p.l[i] = lynx_dsp_b::plate_reverb::PlateReverb::LINES[i] + 3;
+        }
+        p.tl = lynx_dsp_b::plate_reverb::PlateReverb::TAPS_L;
+        p.tr = lynx_dsp_b::plate_reverb::PlateReverb::TAPS_R;
+        p.c_hc = 0.5;
+        p.c_lc = 0.2;
+        p.c_damp = 0.4;
+        p.c_in = 0.5;
+        p.c1 = 0.5;
+        p.c2 = 0.5;
+        p.g = 0.8;
+        p.c48 = 0.6;
+        p.c44 = 0.5;
+        p.allocate(64);
+        let x = probe(512);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        p.process(&x, &mut l, &mut r, 512);
+        interleave(&l, &r)
+    }));
+
     v.push(case("dsp.stft", 1e-6, || {
         let mut st = Stft::default();
         st.prepare(64);
@@ -559,6 +670,25 @@ fn cases() -> Vec<Case> {
         out
     }));
 
+    v.push(case("fx.channel_misc", 0.0, || {
+        let mut out = Vec::new();
+        for v in [0, 1, 64, 256, 512, 1024, 2048, 4096] {
+            out.push(channel_misc_fx::fl_time_knob_beats(v) as f32);
+        }
+        for b in [0.0, 0.25, 1.0, 3.5, 12.0] {
+            out.push(channel_misc_fx::fl_time_knob_value(b) as f32);
+        }
+        let map = "header\nMajor, maj, 0, 4, 7\nMinor, min, 0, 3, 7\nSus4, sus4, 0, 5, 7\nbad, bad, x\n";
+        for i in [0, 1, 2, 3, 4] {
+            let chord = channel_misc_fx::chord_from_fl_map(map, i);
+            out.push(chord.len() as f32);
+            for x in chord {
+                out.push(x as f32);
+            }
+        }
+        out
+    }));
+
     v.push(case("dsp.apex_limiter", 1e-6, || {
         let mut e = ApexLimiterEffect::new();
         e.prepare(RATE);
@@ -569,6 +699,294 @@ fn cases() -> Vec<Case> {
         let (mut l, mut r) = (probe(512), probe_r(512));
         e.process(&mut l, &mut r, 512, &p, 120.0);
         interleave(&l, &r)
+    }));
+
+    v.push(case("dsp.aether", 1e-6, || {
+        let mut e = aether::make();
+        e.prepare(RATE);
+        let p = default_params(&aether::info());
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("dsp.glow", 1e-6, || {
+        let mut e = glow::make();
+        e.prepare(RATE);
+        let p = default_params(&glow::info());
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("dsp.hush", 1e-6, || {
+        let mut e = hush::make();
+        e.prepare(RATE);
+        let p = default_params(&hush::info());
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("dsp.fruity_multiband", 1e-6, || {
+        let mut e = fruity_multiband::make(None);
+        e.prepare(RATE);
+        let p = default_params(&fruity_multiband::info());
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("dsp.prism_multiband", 1e-6, || {
+        let mut e = lynx_dsp::prism::make(None);
+        e.prepare(RATE);
+        let p = default_params(&lynx_dsp::prism::info());
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("dsp.dynamics_sentry", 1e-6, || {
+        let mut e = dynamics_suite::sentry::Gate::new(None);
+        e.prepare(RATE);
+        let p = dynamics_suite::sentry::default_params();
+        render_effect(&mut e, &p, 256)
+    }));
+
+    v.push(case("dsp.voicematch_opto", 1e-6, || {
+        let mut e = voicematch::opto::Leveler::new();
+        e.prepare(RATE);
+        let (mut l, mut r) = (probe(256), probe_r(256));
+        e.process(&mut l, &mut r, 256, &voicematch::opto::Settings::default());
+        interleave(&l, &r)
+    }));
+
+    v.push(case("dsp.voicematch_deesser", 1e-6, || {
+        let mut e = voicematch::deesser::DeEsser::new();
+        e.prepare(RATE);
+        let (mut l, mut r) = (probe(256), probe_r(256));
+        e.process(&mut l, &mut r, 256, &voicematch::deesser::Settings::default());
+        interleave(&l, &r)
+    }));
+
+    v.push(case("dsp.voicematch_vocalds", 1e-6, || {
+        let mut e = voicematch::vocalds::DeEsser::new();
+        e.prepare(RATE);
+        // a loud 8 kHz tone: the de-esser band, so the gain reduction is exercised
+        let tone: Vec<f32> = (0..4096)
+            .map(|i| (0.9 * (2.0 * std::f64::consts::PI * 8000.0 * i as f64 / RATE).sin()) as f32)
+            .collect();
+        let (mut l, mut r) = (tone.clone(), tone);
+        e.process(&mut l, &mut r, 4096, &voicematch::vocalds::Settings::default());
+        // skip the look-ahead so the stored vector holds processed samples
+        interleave(&l, &r)[2048..].to_vec()
+    }));
+
+    v.push(case("dspb.sawer", 1e-6, || {
+        let table: Vec<f32> = (0..sawer::TABLE_SIZE)
+            .map(|i| (i as f32 / sawer::TABLE_SIZE as f32) * 2.0 - 1.0)
+            .collect();
+        let mut p = sawer::Plugin::default();
+        p.init(&sawer::default_state(), &table, RATE, 0);
+        p.note_on(60, 1.0, 0.9, 0.0, 0.0);
+        let (mut l, mut r) = (vec![0.0f32; 2048], vec![0.0f32; 2048]);
+        p.render(&mut l, &mut r, 2048, 0.0);
+        // skip the attack so the stored vector holds the steady state
+        interleave(&l, &r)[1024..].to_vec()
+    }));
+
+    v.push(case("dspb.harmless", 0.0, || {
+        // a version-12 state: 100 knobs, 7 combos and a 2-entry custom colour table
+        let mut blob = Vec::new();
+        let mut put = |v: i32| blob.extend_from_slice(&v.to_le_bytes());
+        put(12);
+        for i in 0..100 {
+            put(if (11..23).contains(&i) { 1000 } else { i as i32 });
+        }
+        for i in 0..7 {
+            put(i);
+        }
+        put(2);
+        for v in [0.5f32, 0.25, 0.75, -2.0] {
+            put(v.to_bits() as i32);
+        }
+        let parsed = harmless::harmless_params(&blob).expect("state parses");
+        let mut out: Vec<f32> = parsed[..24].to_vec();
+        out.extend_from_slice(&parsed[102..110]);
+        // the sine-bank kernel
+        let (m, top) = (3usize, 24usize);
+        let mut osc0: Vec<f64> = (0..top).map(|i| (i as f64 * 0.37).sin()).collect();
+        let mut osc1: Vec<f64> = (0..top).map(|i| (i as f64 * 0.11).cos()).collect();
+        let osc_c: Vec<f64> = (0..top).map(|i| 2.0 * (0.02 + 0.001 * i as f64).cos()).collect();
+        let t: Vec<f64> = (0..top).map(|i| if i % 5 == 0 { 0.0 } else { 0.1 * i as f64 / top as f64 }).collect();
+        let a: Vec<f64> = (0..top).map(|i| 0.5 - 0.02 * i as f64).collect();
+        let kp: Vec<f64> = (0..=m).map(|j| 0.9993f64.powi(j as i32)).collect();
+        let mut acc = vec![0.0f64; 8 * m];
+        assert!(harmless::harmless_bank_kernel_for_test(
+            0, &mut osc0, &mut osc1, &osc_c, &t, &a, top, m, &kp, &mut acc
+        ));
+        for x in osc0.iter().chain(osc1.iter()).chain(acc.iter()) {
+            out.push(*x as f32);
+        }
+        out
+    }));
+
+    v.push(case("fx.pocket_fx_distortion", 1e-6, || {
+        let mut e = pocket_fx::make_distortion();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_limiter_classic", 1e-6, || {
+        let mut e = pocket_fx::make_limiter_classic();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_limiter", 1e-6, || {
+        let mut e = pocket_fx::make_limiter();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_leveller", 1e-6, || {
+        let mut e = pocket_fx::make_leveller();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_gate", 1e-6, || {
+        let mut e = pocket_fx::make_gate();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_trance_delay", 1e-6, || {
+        let mut e = pocket_fx::make_trance_delay();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_tape_delay", 1e-6, || {
+        let mut e = pocket_fx::make_tape_delay();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_a_autoduck", 1e-6, || {
+        let mut e = pocket_fx_a::make_autoduck();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_a_chorus", 1e-6, || {
+        let mut e = pocket_fx_a::make_chorus();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_a_spacer", 1e-6, || {
+        let mut e = pocket_fx_a::make_spacer();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_a_stereoizer", 1e-6, || {
+        let mut e = pocket_fx_a::make_stereoizer();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_b_wow_flutter", 1e-6, || {
+        let mut e = pocket_fx_b::make_wow_flutter();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_b_phaser", 1e-6, || {
+        let mut e = pocket_fx_b::make_phaser();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_b_flanger", 1e-6, || {
+        let mut e = pocket_fx_b::make_flanger();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_b_tremolo", 1e-6, || {
+        let mut e = pocket_fx_b::make_tremolo();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_c_waveshaper", 1e-6, || {
+        let mut e = pocket_fx_c::make_waveshaper();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_c_compressor", 1e-6, || {
+        let mut e = pocket_fx_c::make_compressor();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_c_spreader", 1e-6, || {
+        let mut e = pocket_fx_c::make_spreader();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_d_comb", 1e-6, || {
+        let mut e = pocket_fx_d::make_comb();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_d_multiband", 1e-6, || {
+        let mut e = pocket_fx_d::make_multiband();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_d_tape_stop", 1e-6, || {
+        let mut e = pocket_fx_d::make_tape_stop();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_e_eq", 1e-6, || {
+        let mut e = pocket_fx_e::make_eq();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_e_graphic_eq", 1e-6, || {
+        let mut e = pocket_fx_e::make_graphic_eq();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    v.push(case("fx.pocket_fx_e_filter", 1e-6, || {
+        let mut e = pocket_fx_e::make_filter();
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        render_effect(e.as_mut(), &p, 256)
     }));
 
     v.push(case("dspb.morphine", 1e-6, || {
@@ -627,6 +1045,79 @@ fn cases() -> Vec<Case> {
         d.set_lpf(0.8);
         let (mut l, mut r) = stereo(512);
         d.run(&mut l, &mut r, 512);
+        interleave(&l, &r)
+    }));
+
+    v.push(case("fx.equo", 1e-6, || {
+        let mut e = equo_fx::Engine::new();
+        let mut st = equo_fx::State::default();
+        st.table[0][0][0] = 0.75;
+        st.table[0][1][0] = 0.5;
+        st.table[1][2][1] = 0.3;
+        st.target[0][0] = equo_fx::Target { value: 0.5, mode: 0 };
+        e.set(&st);
+        e.prepare(RATE, false);
+        e.set_samples_per_tick(RATE * 60.0 / (120.0 * 96.0));
+        let (mut l, mut r) = (probe(256), probe_r(256));
+        e.process(&mut l, &mut r, 256, None, None);
+        interleave(&l, &r)
+    }));
+
+    v.push(case("fx.emphasizer", 1e-6, || {
+        let mut e = emphasizer_fx::Engine::new();
+        e.init(RATE as f32);
+        for (k, v) in [6.0f32, 0.5, 1.0, 0.0, 1.0, 3.0].into_iter().enumerate() {
+            e.set_param(k as i32, v);
+        }
+        let (il, ir) = (probe(256), probe_r(256));
+        let (mut ol, mut or) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        e.process(&il, &ir, &mut ol, &mut or, 256);
+        interleave(&ol, &or)
+    }));
+
+    v.push(case("fx.multiband_delay", 1e-6, || {
+        let mut e = multiband_delay_fx::Engine::new();
+        e.load(&multiband_delay_fx::State::default());
+        e.set_sample_rate(RATE);
+        let (mut l, mut r) = (probe(512), probe_r(512));
+        e.process(&mut l, &mut r, 512);
+        interleave(&l, &r)
+    }));
+
+    v.push(case("dspb.harmless_fx", 1e-6, || {
+        // the shared Harmless / Harmor rack: chorus, delay and plate reverb on
+        let mut p = [0i32; 100];
+        p[90] = 1;
+        p[91] = 500;
+        p[92] = 1;
+        p[93] = 200;
+        p[94] = 100;
+        p[95] = 50;
+        p[96] = 1;
+        p[97] = 800;
+        p[98] = 500;
+        let t = [0i32; 7];
+        let mut rack = harmless_fx::Rack::new();
+        rack.prepare(&p, &t, RATE, 120.0, None);
+        let (mut l, mut r) = (probe(512), probe_r(512));
+        rack.process(&mut l, &mut r, 512, true);
+        interleave(&l, &r)
+    }));
+
+    v.push(case("dspb.toxic", 1e-6, || {
+        let state = toxic::default_state();
+        let patch = toxic::parse_state(&state).expect("the default Toxic state parses");
+        let spectra = toxic::builtin_spectra("");
+        let mut e = toxic::Engine::new();
+        e.init(RATE, &patch, spectra, true);
+        e.note_on(60, 100);
+        let (mut l, mut r) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
+        let mut at = 0;
+        while at < 1024 {
+            let n = 128.min(1024 - at);
+            e.process(n, &mut l[at..at + n], &mut r[at..at + n]);
+            at += n;
+        }
         interleave(&l, &r)
     }));
 
@@ -874,7 +1365,10 @@ fn cases() -> Vec<Case> {
         };
         let (mut l, mut r) = (probe(256), probe_r(256));
         e.process(&mut l, &mut r, 256, &st);
-        interleave(&l, &r)
+        // dsp_driver.cpp appends the right channel after the left, it does not interleave
+        let mut out = l;
+        out.extend_from_slice(&r);
+        out
     }));
 
     v.push(case("dsp.meter_ballistics", 0.0, || {
@@ -934,6 +1428,143 @@ fn cases() -> Vec<Case> {
     v.push(case("physmod.lynx_model.glockenspiel", 1e-5, || lynx_model_case(lm::model::GLOCKENSPIEL, 84)));
     v.push(case("physmod.lynx_model.tubularbells", 1e-5, || lynx_model_case(lm::model::TUBULAR_BELLS, 60)));
     v.push(case("physmod.lynx_model.kalimba", 1e-5, || lynx_model_case(lm::model::KALIMBA, 69)));
+
+    // Pocket MultiFX parameter texts (C++ `lynx::pocket::multiFxParamText` /
+    // `multiFxAxisName`, PocketMultiFx.cpp via dsp_driver.cpp).
+    v.push(case("fx.pocket_multi_fx", 0.0, || {
+        let mut out = Vec::new();
+        for p in [0, 1, 2, 3, 4, 5, 7] {
+            for v in [0.0f32, 0.25, 0.333332986, 0.5, 0.75, 1.0] {
+                push_text(&mut out, &pocket_multi_fx::param_text(p, v));
+            }
+        }
+        for k in [-1, 0, 1, 2, 3, 4, 5, 6, 7, 9] {
+            push_text(&mut out, pocket_multi_fx::axis_name(k, false));
+            push_text(&mut out, pocket_multi_fx::axis_name(k, true));
+        }
+        out
+    }));
+
+    // Pocket Reverb texts (C++ `lynx::pocket::{reverbClassic,reverb2,reverb}ParamText`,
+    // PocketReverb.cpp via dsp_driver.cpp).
+    v.push(case("fx.pocket_reverb", 0.0, || {
+        let mut out = Vec::new();
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            for p in 0..20 {
+                push_text(&mut out, &pocket_reverb::classic_param_text(p, v));
+            }
+            for p in 0..19 {
+                push_text(&mut out, &pocket_reverb::reverb2_param_text(p, v));
+            }
+            for p in 0..13 {
+                push_text(&mut out, &pocket_reverb::reverb_param_text(p, v));
+            }
+        }
+        out
+    }));
+
+    // Fruity Phaser texts (C++ `lynx::phaserfx::{paramText,sweepHz,sweepText}`,
+    // FruityPhaser.cpp via dsp_driver.cpp).
+    v.push(case("fx.phaserfx", 0.0, || {
+        let mut out = Vec::new();
+        for v in phaserfx::DEFAULT_RAW {
+            out.push(v as f32);
+        }
+        for v in phaserfx::RAW_MAX {
+            out.push(v as f32);
+        }
+        out.push(phaserfx::PARAMS as f32);
+        out.push(phaserfx::MAX_STAGES as f32);
+        for p in [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+            for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                push_text(&mut out, &phaserfx::param_text(p, v));
+            }
+        }
+        for v in [0.0f32, 0.125, 0.25, 0.5, 0.75, 0.875, 1.0] {
+            out.push(phaserfx::sweep_hz(v, false));
+            out.push(phaserfx::sweep_hz(v, true));
+            push_text(&mut out, &phaserfx::sweep_text(v, false));
+            push_text(&mut out, &phaserfx::sweep_text(v, true));
+        }
+        out
+    }));
+
+    // MixSuite strip texts and Ridge compressor laws (lynx-fx::mixsuite): pure
+    // parameter laws, no render entry in this crate.
+    v.push(case("fx.mixsuite", 0.0, || {
+        let mut out = Vec::new();
+        for kind in [fx_mixsuite::StripKind::Ridge, fx_mixsuite::StripKind::Glow, fx_mixsuite::StripKind::Hush] {
+            for p in 0..24 {
+                for v in [0.0f32, 0.5, 1.0] {
+                    push_text(&mut out, &fx_mixsuite::param_text(kind, p, v));
+                }
+            }
+        }
+        for v in [0.0f32, 0.25, 0.5, 0.999, 1.0] {
+            out.push(fx_mixsuite::comp_gr_cap_db(v) as f32);
+            out.push(fx_mixsuite::comp_attack_fine_seconds(v) as f32);
+            out.push(fx_mixsuite::m_ratio(v) as f32);
+            out.push(fx_mixsuite::m_ratio_value(fx_mixsuite::m_ratio(v)));
+        }
+        for input_db in [-30.0, -12.0, -3.0, 0.0, 6.0] {
+            out.push(fx_mixsuite::gain_computer(input_db, -12.0, 4.0) as f32);
+            out.push(fx_mixsuite::compressor_curve_db(input_db, -12.0, 4.0, 20.0) as f32);
+        }
+        for order in [[1, 5, 3, 4, 2], [5, 4, 3, 2, 1], [1, 1, 1, 1, 1]] {
+            let v = fx_mixsuite::order_value(&order);
+            out.push(v);
+            out.extend(fx_mixsuite::order_of(v).iter().map(|m| *m as f32));
+        }
+        out
+    }));
+
+    // Harmless front end (wraps harmless_engine): one held note, default patch.
+    v.push(case("dspb.harmless_front", 1e-6, || {
+        let mut e = lynx_dsp_b::harmless_front::HarmlessInstrument::new();
+        e.prepare(RATE);
+        e.note_on(60, 0.9);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        e.render(&mut l, &mut r, 512, 1.0, 1.0);
+        interleave(&l, &r)
+    }));
+
+    // Emphasis (lynx-dsp::emphasis_fx driving emphasis_engine), default params.
+    v.push(case("dsp.emphasis", 1e-6, || {
+        let mut e = lynx_dsp::emphasis_fx::make(None);
+        e.prepare(RATE);
+        let p = default_params(&lynx_dsp::emphasis_fx::info());
+        render_effect(e.as_mut(), &p, 256)
+    }));
+
+    // Pocket Super Saw laws + texts (lynx-fx::pocket_super_saw): pure knob laws.
+    v.push(case("fx.pocket_super_saw", 0.0, || {
+        let mut out = Vec::new();
+        out.extend(pocket_super_saw::defaults().iter().copied());
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(pocket_super_saw::envelope_seconds(v));
+            out.push(pocket_super_saw::envelope_step(v, 240.0));
+            out.push(pocket_super_saw::unison_count(v) as f32);
+            out.push(pocket_super_saw::voice_normaliser(4));
+            out.push(pocket_super_saw::cutoff_hz(v, 0.5, 0.25, 0.5, 60.0) as f32);
+            out.push(pocket_super_saw::lfo_period_seconds(v) as f32);
+            out.push(pocket_super_saw::lfo_beat_length(v) as f32);
+            out.push(pocket_super_saw::arp_step_beats(v) as f32);
+            out.push(pocket_super_saw::delay_beats(v) as f32);
+            out.push(pocket_super_saw::transpose_semitones(v) as f32);
+            out.push(pocket_super_saw::bend_range_semitones(v) as f32);
+            out.push(pocket_super_saw::voice_limit(v) as f32);
+            out.push(pocket_super_saw::detune_ratio(1, 4, v, 0.5));
+            for p in 0..20 {
+                push_text(&mut out, &pocket_super_saw::param_text(p, v));
+            }
+        }
+        out.push(pocket_super_saw::wave_table_harmonics(440.0, RATE) as f32);
+        out.push(pocket_super_saw::wave_table_harmonics(20.0, RATE) as f32);
+        for x in pocket_super_saw::wave_table(440.0, RATE).iter().step_by(37) {
+            out.push(*x);
+        }
+        out
+    }));
 
     v
 }
@@ -1104,6 +1735,174 @@ fn denormals_scopes_restore_the_control_word() {
     assert!(!ScopedExtendedPrecision::leave_default());
 }
 
+/// `complex::C32` is plain arithmetic: field identities, conjugation and the
+/// polar form are checked directly (no golden vector needed).
+#[test]
+fn complex_arithmetic_invariants() {
+    use lynx_dsp::complex::C32;
+
+    let a = C32::new(0.75, -0.5);
+    let b = C32::new(-0.25, 2.0);
+    assert_eq!(a + b, C32::new(0.5, 1.5));
+    assert_eq!(a - b, C32::new(1.0, -2.5));
+    assert_eq!((a * b).conj(), a.conj() * b.conj());
+    assert_eq!((a * b).re, a.re * b.re - a.im * b.im);
+    assert_eq!((a * b).im, a.re * b.im + a.im * b.re);
+    assert!((a.norm() * a.norm() - (a.re * a.re + a.im * a.im)).abs() < 1e-6);
+    let p0 = C32::polar(2.0, 0.0);
+    assert!((p0.re - 2.0).abs() < 1e-6 && p0.im.abs() < 1e-6);
+    let p90 = C32::polar(3.0, std::f32::consts::FRAC_PI_2);
+    assert!(p90.re.abs() < 1e-6 && (p90.im - 3.0).abs() < 1e-6);
+    let mut c = a;
+    c += b;
+    assert_eq!(c, a + b);
+    c -= b;
+    assert_eq!(c, a);
+    assert_eq!(a * 2.0, C32::new(1.5, -1.0));
+    assert_eq!(-a, C32::new(-0.75, 0.5));
+    assert_eq!((a.real(), a.imag()), (a.re, a.im));
+}
+
+/// The `effects` module is an interface plus the hardware-output routing:
+/// the trait defaults and the bus / drain bookkeeping are checked directly.
+#[test]
+fn effects_interface_and_hardware_output_invariants() {
+    use lynx_dsp::effects::{HardwareOutput, LiveInput, NoteMask, SlotConnections, MAX_HW_CHANNELS};
+
+    let s = SlotConnections::default();
+    assert!(!s.routed);
+    assert_eq!((s.main_source, s.side_source), (-1, -1));
+    assert_eq!(s.outputs, [-1; 8]);
+
+    // LiveInput: only channels below num_channels are visible
+    let data = [0.5f32; 4];
+    let mut live = LiveInput::default();
+    live.channels[0] = Some(&data);
+    live.num_channels = 1;
+    assert_eq!(live.channel(0), Some(&data[..]));
+    assert_eq!(live.channel(1), None);
+    assert_eq!(live.channel(-1), None);
+
+    // HardwareOutput: a bus is dirty until the callback drains it into its slot
+    let mut hw = HardwareOutput::new();
+    hw.bus(2, 0, 4).unwrap().copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(hw.dirty_mask(), 1 << 2);
+    let (mut a, mut b) = (vec![0.0f32; 4], vec![0.0f32; 4]);
+    {
+        let mut outs: [&mut [f32]; 2] = [&mut a, &mut b];
+        hw.drain_into(&mut outs, 2, |c| c - 2, 4);
+    }
+    assert_eq!(a, [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(b, [0.0; 4]);
+    assert_eq!(hw.dirty_mask(), 0);
+
+    // a closed channel is dropped, and its bus is still cleared
+    hw.bus(0, 0, 2).unwrap().copy_from_slice(&[5.0, 6.0]);
+    {
+        let mut outs: [&mut [f32]; 1] = [&mut a];
+        hw.drain_into(&mut outs, 1, |_| -1, 2);
+    }
+    assert_eq!(a, [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(hw.dirty_mask(), 0);
+
+    // out-of-range buffers are refused
+    assert!(hw.bus(MAX_HW_CHANNELS as i32, 0, 1).is_none());
+    assert!(hw.bus(0, 8192, 1).is_none());
+
+    hw.set_cue_gain(0.25);
+    assert_eq!(hw.cue_gain(), 0.25);
+
+    let _mask: NoteMask = [0u64; 2];
+}
+
+/// The `lynx-physmod` plumbing (banks, catalog, presets, model parameters,
+/// instruments and the compiled-in tables) is data handling: each entry point
+/// is checked for its documented round trip or bound.
+#[test]
+fn physmod_utility_invariants() {
+    use lynx_core::song::InstrumentKind;
+    use lynx_physmod::instrument;
+    use lynx_physmod::{banks, catalog, fl_preset, genpresets, lynx_model as lm, model_params, natives, tables};
+
+    let kind = InstrumentKind::LynxModel;
+
+    // banks + catalog
+    let bank = banks::bank_of(kind).expect("LYNX Model bank");
+    assert!(bank.len() >= 6);
+    assert!(banks::has_bank(kind));
+    assert!(!banks::has_bank(InstrumentKind::Synth));
+    let mut ch = banks::default_channel(kind, "LYNX Model").expect("default channel");
+    assert_eq!((ch.instrument, ch.name.as_str()), (kind, "LYNX Model"));
+    assert_eq!(ch.model_params.len(), lm::STATE_SIZE);
+    assert!(bank[0].name == "Marimba");
+    assert!(catalog::instrument_engine(kind).is_some());
+    assert!(catalog::instrument_engine(InstrumentKind::Synth).is_none());
+    assert_eq!(catalog::fl_category("LYNX Model", true), "Synth special");
+    assert_eq!(catalog::fl_category("Other", true), "Synth");
+    assert_eq!(catalog::fl_category("Other", false), "Effect");
+
+    // fl_preset: the payload round trip and the .fst writer / reader
+    let state = fl_preset::encode_model_state(&ch.model_params);
+    assert_eq!(fl_preset::decode_model_state(&state).unwrap(), ch.model_params);
+    assert!(fl_preset::decode_model_state(b"nope").is_none());
+    assert!(fl_preset::bank_preset_for_state(&ch.model_params).is_some());
+    let fst = fl_preset::fst_bytes(&ch.model_params, "unit");
+    let back = fl_preset::channel_from_fst(&fst).expect("fst round trip");
+    assert_eq!(back.instrument, kind);
+    assert_eq!(back.model_params, ch.model_params);
+
+    // model_params: raw / normalised access through the parameter table
+    let table = model_params::table_of(kind).expect("parameter table");
+    assert!(!table.params.is_empty());
+    let p0 = &table.params[0];
+    let raw = model_params::raw_value(&ch, p0.index).expect("raw value");
+    assert_eq!(raw, ch.model_params[p0.index as usize]);
+    assert!(model_params::set_raw_value(&mut ch, p0.index, raw + 1.0));
+    assert_eq!(model_params::raw_value(&ch, p0.index), Some(raw + 1.0));
+    let v01 = model_params::value01(&ch, p0.index).expect("value01");
+    assert!((0.0..=1.0).contains(&v01));
+    assert!(model_params::set_value01(&mut ch, p0.index, 0.5));
+    // the raw value is quantised, so compare with the same round trip
+    assert_eq!(model_params::value01(&ch, p0.index).unwrap(), p0.normalised(p0.raw(0.5)));
+    assert!(model_params::find_by_name(kind, &p0.name).is_some());
+
+    // genpresets: the text file round trip
+    let text = genpresets::to_text("unit test", &ch);
+    let preset = genpresets::from_text(&text).expect("preset text");
+    assert_eq!((preset.name.as_str(), preset.kind), ("unit test", kind));
+    assert_eq!(preset.sound.model_params, ch.model_params);
+    assert!(genpresets::from_text("not a preset").is_none());
+    assert_eq!(genpresets::kind_from_id(&genpresets::kind_id(kind)), Some(kind));
+    assert!(genpresets::can_save(kind));
+
+    // natives
+    let channel = natives::make_channel(kind, &natives::NoFl).expect("native channel");
+    assert_eq!(channel.instrument, kind);
+    assert!(natives::channel_from_preset_file(kind, "/nonexistent.fst", &natives::NoFl).is_none());
+
+    // the instrument wrapper renders silence until a note, then sound
+    let mut e = instrument::make_lynx_model_instrument();
+    e.prepare(RATE);
+    e.configure(&channel, RATE);
+    assert!(e.idle());
+    let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+    e.render(&mut l, &mut r, 64, 1.0, 1.0);
+    assert!(l.iter().chain(r.iter()).all(|x| *x == 0.0));
+    e.note_on(60, 0.8);
+    assert!(!e.idle());
+    e.render(&mut l, &mut r, 64, 1.0, 1.0);
+    assert!(l.iter().any(|x| *x != 0.0));
+    e.note_off(60);
+    e.all_notes_off();
+
+    // tables: six non-empty LPM blobs with the "LPM1" magic
+    assert_eq!(tables::BUILT_IN.len(), 6);
+    for (i, t) in tables::BUILT_IN.iter().enumerate() {
+        assert_eq!(&t[..4], b"LPM1", "table {i}");
+        assert!(t.len() > 100, "table {i}");
+    }
+}
+
 /// Every engine in the harness has either an oracle vector or a documented
 /// regression-only reason in `tests/fixtures/coverage.md`.
 #[test]
@@ -1160,6 +1959,46 @@ fn coverage_manifest_is_complete() {
         }
     }
 } 
+
+/// `lynx_dsp::limiter_law` constants must match `src/core/LimiterLaw.h`.
+#[test]
+fn limiter_law_matches_cpp() {
+    use lynx_dsp::limiter_law as ll;
+    assert_eq!(ll::LAW_PARAM, 3);
+    assert_eq!(ll::ARC_PARAM, 4);
+    assert_eq!(ll::TRIM_PARAM, 5);
+    assert_eq!(ll::L2_LAW_VALUE, 1.0 / 16.0);
+    assert!(ll::is_l2(0.5 / 16.0));
+    assert!(!ll::is_l2(0.0));
+    assert_eq!(ll::WINDOW_AT_48K, 64);
+    assert_eq!(ll::BOX_A_AT_48K, 27);
+    assert_eq!(ll::BOX_B_AT_48K, 38);
+    assert!((ll::CEILING_MAX - 0.999).abs() < 1e-15);
+    assert!((ll::MANUAL_TIME_SCALE - 0.43429448190325176).abs() < 1e-15);
+    assert!((ll::ARC_FOLLOW_ATTACK_S - 0.10743).abs() < 1e-15);
+    assert!((ll::ARC_FOLLOW_RELEASE_S - 0.21765).abs() < 1e-15);
+    assert!((ll::ARC_DEPTH_FLOOR - (-2.7631021115928547)).abs() < 1e-15);
+    let arc = [9.3181, 9.6655, 6.9906, -6.9001, 0.9427, -1.2230];
+    for (a, b) in ll::ARC_LAW.iter().zip(arc) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    assert_eq!(ll::DITHER_BITS_PARAM, 6);
+    assert_eq!(ll::DITHER_TYPE_PARAM, 7);
+    assert_eq!(ll::DITHER_SHAPE_PARAM, 8);
+    assert_eq!(ll::DITHER_TAPS, 48);
+    let row0 = [
+        -1.347935, 0.992230, -0.116241, -0.279292, 0.316107, 0.102850, -0.157444, 0.087655, 0.132179,
+        -0.068916, 0.030200, 0.079960, 0.015810, -0.028028, 0.069495, 0.022048, -0.012503, 0.035305,
+        0.031419, -0.006215, 0.017981, 0.026832, 0.003705, 0.007864, 0.019372, 0.005687, 0.008052,
+        0.009367, 0.011225, 0.005144, 0.008158, 0.005998, 0.006577, 0.004279, 0.009545, 0.000806,
+        0.007997, 0.002974, 0.004263, 0.002318, 0.007274, 0.001397, 0.001150, 0.009072, -0.002451,
+        0.002069, 0.007534, -0.001816,
+    ];
+    for (a, b) in ll::DITHER_SHAPING[0].iter().zip(row0) {
+        assert!((a - b).abs() < 1e-9);
+    }
+    assert!((ll::DITHER_SHAPING[2][47] - (-0.038465)).abs() < 1e-9);
+}
 
 /// Regression guard for the `lynx-physmod` parity finding: `prm.index` is an
 /// `i32`, so it must be compared against a cast loop index, never a `usize`.

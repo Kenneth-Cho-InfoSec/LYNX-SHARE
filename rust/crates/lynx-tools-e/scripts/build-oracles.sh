@@ -43,3 +43,4 @@ build_tool() {
 
 build_tool morphinerender
 build_tool bassdrumrender
+build_tool wavetravellerrender

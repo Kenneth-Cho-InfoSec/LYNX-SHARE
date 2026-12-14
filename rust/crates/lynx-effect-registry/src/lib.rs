@@ -3681,26 +3681,6 @@ pub fn upgrade_loaded_effect_params(slot: &mut EffectSlot, saved_count: usize) {
     }
 }
 
-// Pitch Correction's MIDI port parameters (pcorr::midiPortParam / portRoutingParam, Effects.cpp).
-const PC_MIDI_PORT_PARAM: usize = 42;
-const PC_PORT_ROUTING_PARAM: usize = 43;
-
-fn pcorr_midi_port(v: f32) -> i32 {
-    if v > 0.0 {
-        ((v * 256.0) as i32 - 1).min(255)
-    } else {
-        -1
-    }
-}
-
-fn pcorr_midi_port_value(port: i32) -> f32 {
-    if port < 0 {
-        0.0
-    } else {
-        ((port as f32 + 1.5) / 256.0).min(1.0)
-    }
-}
-
 /// Whether `kind` listens to a MIDI input port (C++ `effectHasMidiPort`): Gross Beat and Pitcher.
 pub fn effect_has_midi_port(kind: EffectKind) -> bool {
     matches!(kind, EffectKind::GrossBeat | EffectKind::PitchCorrect)
@@ -3710,8 +3690,10 @@ pub fn effect_has_midi_port(kind: EffectKind) -> bool {
 pub fn effect_midi_in_port(slot: &EffectSlot) -> i32 {
     if slot.kind == EffectKind::GrossBeat {
         slot.plugin.midi_in_port.clamp(-1, 255)
-    } else if slot.kind == EffectKind::PitchCorrect && slot.params[PC_PORT_ROUTING_PARAM] > 0.5 {
-        pcorr_midi_port(slot.params[PC_MIDI_PORT_PARAM])
+    } else if slot.kind == EffectKind::PitchCorrect
+        && slot.params[pcorr::PORT_ROUTING_PARAM] > 0.5
+    {
+        pcorr::midi_port(slot.params[pcorr::MIDI_PORT_PARAM])
     } else {
         -1
     }
@@ -3724,8 +3706,28 @@ pub fn set_effect_midi_in_port(slot: &mut EffectSlot, port: i32) {
     if slot.kind == EffectKind::GrossBeat {
         slot.plugin.midi_in_port = port;
     } else if slot.kind == EffectKind::PitchCorrect {
-        slot.params[PC_MIDI_PORT_PARAM] = pcorr_midi_port_value(port);
-        slot.params[PC_PORT_ROUTING_PARAM] = 1.0;
+        slot.params[pcorr::MIDI_PORT_PARAM] = pcorr::midi_port_value(port);
+        slot.params[pcorr::PORT_ROUTING_PARAM] = 1.0;
+    }
+}
+
+/// Vocoder parameter text (`Effects.cpp` `formatEffectParam` `case EffectKind::vocoder`).
+fn vocoder_param_text(param: usize, v: f32) -> String {
+    use lynx_dsp_e::fruity_vocoder::{edge_hz, mix_level};
+    match param {
+        0 => format!("{}", vocoder::bands(v)),
+        1 => format!("{}", vocoder::order(v)),
+        2 => {
+            const NAMES: [&str; 3] = ["modulator", "carrier", "mix"];
+            NAMES[((v * 2.0).round() as i32).clamp(0, 2) as usize].to_string()
+        }
+        3 | 7 | 12 | 16 => (if v > 0.5 { "on" } else { "off" }).to_string(),
+        4 | 5 => format!("{:.0} Hz", edge_hz(vocoder::raw(v, param as i32 - 4)) as f64),
+        8 => format!("{:+.0} ct", (v * 2400.0 - 1200.0) as f64),
+        9 => format!("{:.0}%", (5.0 + 195.0 * v) as f64),
+        10 | 11 => format!("{} ms", vocoder::raw(v, param as i32 - 4)),
+        13 | 14 | 15 => format!("{:.2}", mix_level(vocoder::raw(v, param as i32 - 4)) as f64),
+        _ => format!("{:.0}%", (v * 100.0) as f64),
     }
 }
 
@@ -3772,10 +3774,30 @@ fn split_number(text: &str) -> Option<(&str, f64, usize, &str, bool)> {
 
 /// The text for a parameter value, converted to its real unit (C++ `formatEffectParam`).
 ///
+/// `value` is clamped to 0..1 here, and that is intended: the model stores every parameter as 0..1
+/// (`EffectParamInfo`), so the registry boundary enforces the range for both the per-kind helpers
+/// and the oracle-table fallback. NaN reads as 0, and a non-positive or non-finite `bpm` reads as
+/// 120. The per-kind helpers are raw ports of the C++ laws and do not clamp themselves; they rely
+/// on this caller (see the out-of-range tests in `tests/format_parity.rs`).
+///
 /// shortcut: the oracle texts are sampled at v = 0, .25, .5, .75, 1 (bpm 120), so values between
 /// samples are interpolated (numeric formats) or take the nearest sample (enum/composite), and
-/// `bpm` is unused; upgrade by translating the per-kind helpers in Effects.cpp.
-pub fn format_effect_param(kind: EffectKind, index: usize, value: f32, _bpm: f64) -> String {
+/// `bpm` only reaches the tempo-synced helpers; upgrade by translating the per-kind helpers in
+/// Effects.cpp.
+pub fn format_effect_param(kind: EffectKind, index: usize, value: f32, bpm: f64) -> String {
+    format_effect_param_with_context(kind, index, value, bpm, &[])
+}
+
+/// Format a parameter value with the slot's parameter context (C++ `formatEffectParam`
+/// 5-arg overload). Covers context-dependent branches supported by existing pure-logic
+/// helpers; other context-only branches fall back to the no-context formatter.
+pub fn format_effect_param_with_context(
+    kind: EffectKind,
+    index: usize,
+    value: f32,
+    bpm: f64,
+    context: &[f32],
+) -> String {
     // C++ returns {} for these kinds (no parameter text of their own).
     if matches!(
         kind,
@@ -3786,7 +3808,108 @@ pub fn format_effect_param(kind: EffectKind, index: usize, value: f32, _bpm: f64
     let Some(param) = info(kind).params.get(index) else {
         return String::new();
     };
-    let v = value.clamp(0.0, 1.0);
+    // NaN has no place on the 0..1 scale: clamp() would pass it through to the helpers, which
+    // then format "NaN dB". Read it as the low end. Infinities clamp normally.
+    let v = if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) };
+    // Only the tempo-synced helpers read the tempo; a non-positive or non-finite tempo has no
+    // meaning, so fall back to the oracle's 120 bpm instead of formatting 0 ms or NaN.
+    let bpm = if bpm.is_finite() && bpm > 0.0 { bpm } else { 120.0 };
+    let i = index as i32;
+
+    // Context-dependent branches (C++ formatEffectParam(kind,param,v,bpm,context)).
+    if !context.is_empty() {
+        match kind {
+            EffectKind::PocketCompressor if index == 4 => {
+                let auto_gain = context.get(6).copied().unwrap_or(0.0) >= 0.5;
+                return lynx_fx::pocket_fx_c::compressor_level_text(v, auto_gain);
+            }
+            EffectKind::PocketAutoduck if index == 5 => {
+                let time = context.get(3).copied().unwrap_or(0.0);
+                return lynx_fx::pocket_fx_a::autoduck_hold_text(v, time);
+            }
+            EffectKind::FruityPhaser if index == 0 => {
+                let large = context.get(3).copied().unwrap_or(0.0) > 0.5;
+                return lynx_fx::phaserfx::sweep_text(v, large);
+            }
+            EffectKind::GeminiDoubler
+                if (index == 6 || index == 9)
+                    && !context.get(54).map_or(true, |x| *x >= 0.5) =>
+            {
+                let db = lynx_dsp_e::voice_tools::gemini::shelf_db(v, false);
+                return format!("{db:+.1} dB");
+            }
+            EffectKind::ParametricEq if peq::fl_law(context) && index < (peq::SLOPE_PARAM + peq::BANDS) => {
+                let mut p: Vec<f32> = context.to_vec();
+                if index < p.len() {
+                    p[index] = v;
+                }
+                if index > peq::OUTPUT_PARAM {
+                    return peq::order_text(&p, index - peq::SLOPE_PARAM);
+                }
+                if index < peq::OUTPUT_PARAM && index % 4 == 3 {
+                    return peq::width_text(&p, index / 4);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let text = match kind {
+        EffectKind::Vocoder => Some(vocoder_param_text(index, v)),
+        EffectKind::GeminiDoubler => Some(lynx_dsp_e::voice_tools::param_text(kind, index, v)),
+        EffectKind::PocketDistortion => Some(lynx_fx::pocket_fx::distortion_param_text(i, v)),
+        EffectKind::PocketLimiterClassic => {
+            Some(lynx_fx::pocket_fx::limiter_classic_param_text(i, v))
+        }
+        EffectKind::PocketLimiter => Some(lynx_fx::pocket_fx::limiter_param_text(i, v)),
+        EffectKind::PocketLeveller => Some(lynx_fx::pocket_fx::leveller_param_text(i, v)),
+        EffectKind::PocketGate => Some(lynx_fx::pocket_fx::gate_param_text(i, v)),
+        EffectKind::PocketTranceDelay => {
+            Some(lynx_fx::pocket_fx::trance_delay_param_text(i, v))
+        }
+        EffectKind::PocketTapeDelay => Some(lynx_fx::pocket_fx::tape_delay_param_text(i, v)),
+        EffectKind::PocketAutoduck => {
+            Some(lynx_fx::pocket_fx_a::autoduck_param_text(i, v, bpm))
+        }
+        EffectKind::PocketChorus => Some(lynx_fx::pocket_fx_a::chorus_param_text(i, v)),
+        EffectKind::PocketSpacer => Some(lynx_fx::pocket_fx_a::spacer_param_text(i, v)),
+        EffectKind::PocketStereoizer => Some(lynx_fx::pocket_fx_a::stereoizer_param_text(i, v)),
+        EffectKind::PocketWowFlutter => Some(lynx_fx::pocket_fx_b::wow_flutter_param_text(i, v)),
+        EffectKind::PocketPhaser => Some(lynx_fx::pocket_fx_b::phaser_param_text(i, v)),
+        EffectKind::PocketFlanger => Some(lynx_fx::pocket_fx_b::flanger_param_text(i, v)),
+        EffectKind::PocketTremolo => Some(lynx_fx::pocket_fx_b::tremolo_param_text(i, v)),
+        EffectKind::PocketWaveshaper => Some(lynx_fx::pocket_fx_c::waveshaper_param_text(i, v)),
+        EffectKind::PocketCompressor => {
+            Some(lynx_fx::pocket_fx_c::compressor_param_text(i, v, true))
+        }
+        EffectKind::PocketSpreader => Some(lynx_fx::pocket_fx_c::spreader_param_text(i, v)),
+        EffectKind::PocketComb => Some(lynx_fx::pocket_fx_d::comb_param_text(i, v)),
+        EffectKind::PocketMultiband => Some(lynx_fx::pocket_fx_d::multiband_param_text(i, v)),
+        EffectKind::PocketTapeStop => Some(lynx_fx::pocket_fx_d::tape_stop_param_text(i, v)),
+        EffectKind::PocketEq => Some(lynx_fx::pocket_fx_e::eq_param_text(i, v)),
+        EffectKind::PocketGraphicEq => Some(lynx_fx::pocket_fx_e::graphic_eq_param_text(i, v)),
+        EffectKind::PocketFilter => Some(lynx_fx::pocket_fx_e::filter_param_text(i, v)),
+        EffectKind::PocketMultiFx => Some(lynx_fx::pocket_multi_fx::param_text(i, v)),
+        EffectKind::PocketReverbClassic => {
+            Some(lynx_fx::pocket_reverb::classic_param_text(i, v))
+        }
+        EffectKind::PocketReverb2 => Some(lynx_fx::pocket_reverb::reverb2_param_text(i, v)),
+        EffectKind::PocketReverb => Some(lynx_fx::pocket_reverb::reverb_param_text(i, v)),
+        EffectKind::FruityPhaser => Some(lynx_fx::phaserfx::param_text(i, v)),
+        EffectKind::RidgeStrip => {
+            Some(lynx_fx::mixsuite::param_text(lynx_fx::mixsuite::StripKind::Ridge, index, v))
+        }
+        EffectKind::GlowLeveler => {
+            Some(lynx_fx::mixsuite::param_text(lynx_fx::mixsuite::StripKind::Glow, index, v))
+        }
+        EffectKind::HushDeEsser => {
+            Some(lynx_fx::mixsuite::param_text(lynx_fx::mixsuite::StripKind::Hush, index, v))
+        }
+        _ => None,
+    };
+    if let Some(text) = text {
+        return text;
+    }
     // Exact at the oracle's sample points (and clamped outside 0..1).
     for (i, sample) in [0.0f32, 0.25, 0.5, 0.75, 1.0].iter().enumerate() {
         if v == *sample {

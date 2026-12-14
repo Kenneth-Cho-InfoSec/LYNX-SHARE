@@ -4,6 +4,9 @@
 //! The JUCE widgets, the detachable window and the ffmpeg services stay with the host.
 
 use crate::video_player::{time_display, time_display_fps, Clock, Info, Settings, UNITS_PER_SECOND};
+use lynx_core::song::channel::{ChannelDef, InstrumentKind};
+use lynx_core::song::clip::{Clip, ClipKind};
+use lynx_core::song::project::PlayMode;
 
 /// Seconds of FL's 100 ns units.
 pub fn seconds(units: i64) -> f64 {
@@ -56,7 +59,8 @@ pub fn parse_time(typed: &str, mode: i32, video_fps: f64) -> Option<f64> {
     let last = |p: &str| -> f64 {
         let v = large_int(p.trim());
         if frames {
-            ((v % fps) * 1000) as f64 / fps as f64
+            // JUCE: roundToInt ((double) ((v % fps) * 1000) / fps)
+            ((((v % fps) * 1000) as f64) / fps as f64).round()
         } else {
             v as f64
         }
@@ -471,6 +475,38 @@ pub fn first_free_track(occupied: &[(i32, i64, i64)], start: i64, len: i64) -> i
     }
 }
 
+/// The audio channel and Playlist clip `addClip` inserts for a decoded sound track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioClipInsert {
+    /// The new channel; `mixer_track` is -1, so the host claims a free insert.
+    pub channel: ChannelDef,
+    /// The new clip; `channel` is -1, so the host sets it to the pushed channel's index.
+    pub clip: Clip,
+    pub track: i32,
+    /// The song is switched to Song mode.
+    pub play_mode: PlayMode,
+}
+
+/// `addClip`: an audioClip channel for `sample_path` and its audio clip at `start..start+length`,
+/// on the first Playlist track with nothing in that span (`occupied`: track, start, end).
+pub fn audio_clip_insert(
+    name: &str,
+    sample_path: &str,
+    start: i64,
+    length: i64,
+    occupied: &[(i32, i64, i64)],
+) -> AudioClipInsert {
+    let mut channel = ChannelDef::default();
+    channel.name = name.to_string();
+    channel.instrument = InstrumentKind::AudioClip;
+    channel.sampler.declick_mode = 1; // FL's AudioTrack.fst
+    channel.sample_path = sample_path.to_string();
+    channel.mixer_track = -1; // the host calls Song::claim_free_insert
+    let track = first_free_track(occupied, start, length);
+    let clip = Clip { kind: ClipKind::Audio, track, start, length, ..Default::default() };
+    AudioClipInsert { channel, clip, track, play_mode: PlayMode::Song }
+}
+
 /// FL's time-display menu order (72 before 60 before Auto).
 pub const TIME_DISPLAY_MENU_ORDER: [i32; 15] = [
     time_display::HMS,
@@ -577,6 +613,21 @@ pub fn apply_option(settings: &mut Settings, action: OptionAction, song_position
     true
 }
 
+/// Time the decoder should show: before the video starts, hold the start frame.
+pub fn decode_shown_time(now_time: f64, start_seconds: f64) -> f64 {
+    if now_time < 0.0 { start_seconds.max(0.0) } else { now_time.max(0.0) }
+}
+
+/// What to ask the frame decoder for: `(shown_time, moving)`.
+/// `moving` is false before the video, and false at/after the end unless looping.
+pub fn decode_request(model: &EditorModel, transport_moving: bool) -> (f64, bool) {
+    let shown = decode_shown_time(model.now_time, seconds(model.settings.start));
+    let moving = transport_moving
+        && model.now_time >= 0.0
+        && (model.settings.looping || model.now_time < model.end_time() - 1e-3);
+    (shown, moving)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +647,29 @@ mod tests {
         assert_eq!(parse_time("1:x", time_display::HMS, 0.0), None);
         assert_eq!(parse_time("1:2:3:4:5", time_display::HMS, 0.0), None);
         assert_eq!(parse_time("1.5", time_display::HMS, 0.0), None);
+    }
+
+    #[test]
+    fn time_box_adversarial_inputs() {
+        // the frame part is rounded to whole ms, as JUCE's roundToInt
+        assert_eq!(parse_time("0:0:0:1", time_display::SMPTE24, 0.0), Some(0.042)); // round (1000 / 24)
+        assert_eq!(parse_time("0:0:0:1", time_display::SMPTE25, 0.0), Some(0.04));
+        assert_eq!(parse_time("0:0:0:1", time_display::SMPTE30, 0.0), Some(0.033)); // round (1000 / 30)
+        assert_eq!(parse_time("0:0:0:1", time_display::SMPTEAUTO, 29.97), Some(0.033));
+        // the video rate rounds to 0 fps: typingFps keeps it at 1
+        assert_eq!(parse_time("0:0:0:1", time_display::SMPTEAUTO, 0.4), Some(0.0));
+        // a minus anywhere means negative (JUCE removes every '-')
+        assert_eq!(parse_time("1-2", time_display::HMS, 0.0), Some(-12.0));
+        assert_eq!(parse_time("-", time_display::HMS, 0.0), None);
+        // empty tokens are dropped (StringArray::fromTokens)
+        assert_eq!(parse_time("1::2", time_display::HMS, 0.0), Some(1.002));
+        assert_eq!(parse_time(" 1 : 2 ", time_display::HMS, 0.0), Some(1.002));
+        // huge numbers saturate instead of overflowing
+        assert_eq!(parse_time("999999999999999999999999", time_display::HMS, 0.0), Some(i64::MAX as f64));
+        // only ASCII digits, at most 4 parts
+        assert_eq!(parse_time("1:2:3:4:5", time_display::SMPTE25, 0.0), None);
+        assert_eq!(parse_time("١", time_display::HMS, 0.0), None); // an Arabic digit
+        assert_eq!(parse_time("1: 2", time_display::HMS, 0.0), Some(1.002));
     }
 
     #[test]
@@ -673,7 +747,10 @@ mod tests {
         assert_eq!(m.size_for(640, 640, 1.0), Some((640, 360)));
         assert_eq!(m.size_for(1920, 1080, 1.0), Some((1280, 720))); // never up
         assert_eq!(m.size_for(640, 640, 2.0), Some((1280, 720))); // DPI 2 fits again
+        assert_eq!(m.size_for(320, 180, 1.0), Some((320, 180)));
+        assert_eq!(m.size_for(640, 640, 0.5), Some((640, 360))); // DPI never below 1
         assert_eq!(m.size_for(0, 100, 1.0), None);
+        assert_eq!(EditorModel::default().size_for(640, 640, 1.0), None); // no video
     }
 
     #[test]
@@ -787,11 +864,69 @@ mod tests {
         assert!(!apply_option(&mut settings, OptionAction::SendAudioToPlaylist, 0.0));
         // audio placement: 2 s at 48 kHz, 120 bpm -> 4 beats; first free track avoids overlaps
         assert_eq!(audio_clip_ticks(96000, 48000.0, 120.0, 960.0), 4 * 960);
+        assert_eq!(audio_clip_ticks(96000, 48000.0, 60.0, 960.0), 2 * 960);
         assert_eq!(audio_clip_ticks(10, 48000.0, 120.0, 960.0), 240); // the ppq/4 floor
+        assert_eq!(audio_clip_ticks(0, 48000.0, 120.0, 960.0), 240);
+        assert_eq!(audio_clip_ticks(96000, 48000.0, 0.0, 960.0), 240); // the tempo floor
         assert_eq!(delay_ticks(1.5, 120.0, 960.0), 3 * 960);
-        assert_eq!(first_free_track(&[(0, 0, 100)], 100, 50), 0);
+        assert_eq!(delay_ticks(-1.5, 120.0, 960.0), -3 * 960);
+        assert_eq!(delay_ticks(1.0, 60.0, 96.0), 96);
+        assert_eq!(first_free_track(&[], 0, 10), 0);
+        assert_eq!(first_free_track(&[(0, 0, 100)], 100, 50), 0); // only touches: free
         assert_eq!(first_free_track(&[(0, 0, 100)], 50, 50), 1);
+        assert_eq!(first_free_track(&[(0, 100, 200)], 0, 100), 0);
+        assert_eq!(first_free_track(&[(0, 100, 200)], 100, 100), 1);
+        assert_eq!(first_free_track(&[(0, 100, 200)], 200, 10), 0);
         assert_eq!(first_free_track(&[(0, 0, 100), (1, 0, 100)], 50, 50), 2);
+        assert_eq!(first_free_track(&[(0, 0, 30), (1, 5, 40)], 20, 5), 2);
         assert!(is_video_drop("a.MP4") && is_video_drop("b.gif") && !is_video_drop("c.mp3"));
+
+        // the audio clip's channel and clip
+        let ins = audio_clip_insert("Sound", "/cache/sound.wav", 200, 100, &[(0, 0, 300)]);
+        assert_eq!(ins.channel.name, "Sound");
+        assert_eq!(ins.channel.instrument, InstrumentKind::AudioClip);
+        assert_eq!(ins.channel.sampler.declick_mode, 1);
+        assert_eq!(ins.channel.sample_path, "/cache/sound.wav");
+        assert_eq!(ins.channel.mixer_track, -1); // the host claims one
+        assert_eq!((ins.clip.kind, ins.clip.channel), (ClipKind::Audio, -1));
+        assert_eq!((ins.clip.track, ins.clip.start, ins.clip.length), (1, 200, 100));
+        assert_eq!(ins.track, 1);
+        assert_eq!(ins.play_mode, PlayMode::Song);
+        let ins = audio_clip_insert("S", "/x.wav", 0, 10, &[]);
+        assert_eq!((ins.track, ins.clip.track, ins.clip.uid), (0, 0, 0));
+        assert!(!ins.clip.muted);
+        assert_eq!(audio_clip_insert("S", "/x.wav", 0, 10, &[(0, 0, 5), (1, 0, 5)]).track, 2);
+    }
+
+    #[test]
+    fn decode_request_holds_start_before_video_and_stops_at_end() {
+        let mut m = EditorModel {
+            info: Info { duration: 10.0, has_video: true, ..Default::default() },
+            settings: Settings { start: units(2.0), end: units(8.0), ..Default::default() },
+            ..Default::default()
+        };
+        // before the delay / before the start: show the start frame, not moving
+        m.now_time = -0.5;
+        assert_eq!(decode_shown_time(m.now_time, seconds(m.settings.start)), 2.0);
+        assert_eq!(decode_request(&m, true), (2.0, false));
+
+        // in range and moving: show current time, moving
+        m.now_time = 5.0;
+        assert_eq!(decode_shown_time(m.now_time, seconds(m.settings.start)), 5.0);
+        assert_eq!(decode_request(&m, true), (5.0, true));
+        assert_eq!(decode_request(&m, false), (5.0, false)); // transport stopped
+
+        // at/after end: hold frame (not moving) unless looping
+        m.now_time = 8.0;
+        assert_eq!(decode_request(&m, true), (8.0, false));
+        m.now_time = 9.0;
+        assert_eq!(decode_request(&m, true), (9.0, false));
+        m.settings.looping = true;
+        assert_eq!(decode_request(&m, true), (9.0, true));
+
+        // before-video but start unset: clamp to 0
+        m.settings.start = 0;
+        m.now_time = -1.0;
+        assert_eq!(decode_shown_time(m.now_time, seconds(m.settings.start)), 0.0);
     }
 }

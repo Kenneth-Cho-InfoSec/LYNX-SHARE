@@ -321,8 +321,11 @@ fn find_revision(root: &Json) -> Option<&Json> {
             if let Some(Json::Arr(_)) = j.get("tracks") {
                 return Some(j);
             }
-            if let Json::Obj(fields) = j {
-                next.extend(fields.values());
+            match j {
+                Json::Obj(fields) => next.extend(fields.values()),
+                // the C++ walks arrays too: { "revision": [ { ... } ] }
+                Json::Arr(items) => next.extend(items),
+                _ => {}
             }
         }
         level = next;
@@ -1172,6 +1175,26 @@ mod tests {
         assert_eq!(p.tracks[1].regions[0].loop_length, 1.0);
     }
 
+    // lynx-oracle-tests blx190jr_json_and_keys_array_wrapped: the revision may sit inside a JSON array
+    #[test]
+    fn a_revision_wrapped_in_an_array_is_found() {
+        let revision = blx_json();
+        let mut wrapped = b"[".to_vec();
+        wrapped.extend_from_slice(&revision);
+        wrapped.push(b']');
+        let p = parse_project(&wrapped).unwrap();
+        assert_eq!(p.title, "Band");
+        assert_eq!(p.tracks.len(), 2);
+
+        // and below an object too: { "data": { "revision": [ ... ] } }
+        let mut nested = br#"{"data":{"revision":["#.to_vec();
+        nested.extend_from_slice(&revision);
+        nested.extend_from_slice(b"]}}");
+        let p = parse_project(&nested).unwrap();
+        assert_eq!(p.title, "Band");
+        assert_eq!(p.samples.len(), 2);
+    }
+
     #[test]
     fn imports_tracks_clips_patterns_effects_and_automation() {
         let mut options = BlxImportOptions { folder: "/proj".into(), ..Default::default() };
@@ -1205,5 +1228,29 @@ mod tests {
         assert_eq!(song.automations.len(), 1);
         assert_eq!(song.automations[0].points[1], (3840, 1.0));
         assert!(report.converted.contains_key("BandLab effect \"compressor\""));
+    }
+
+    // Blx190jrTests.inc blx190jr_missing_and_found_files
+    #[test]
+    fn missing_sample_files_are_counted_and_the_song_still_imports() {
+        // nothing next to the .blx: the audio region and the MIDI region are both missing
+        let empty = BlxImportOptions { folder: "/proj".into(), ..Default::default() };
+        let (song, report) = import_blx(&blx_json(), &empty).unwrap();
+        assert_eq!(report.missing_samples, 2);
+        assert_eq!(song.tracks.len(), 2);
+
+        // the audio file found, the MIDI one still missing
+        let mut half = BlxImportOptions { folder: "/proj".into(), ..Default::default() };
+        half.files.insert("loop.wav".into(), vec![1, 2, 3]);
+        let (_, report) = import_blx(&blx_json(), &half).unwrap();
+        assert_eq!(report.missing_samples, 1);
+
+        // a MIDI file that cannot be read is reported, not counted as missing
+        let mut bad = BlxImportOptions { folder: "/proj".into(), ..Default::default() };
+        bad.files.insert("loop.wav".into(), vec![1, 2, 3]);
+        bad.files.insert("riff.mid".into(), b"not a midi file".to_vec());
+        let (_, report) = import_blx(&blx_json(), &bad).unwrap();
+        assert_eq!(report.missing_samples, 0);
+        assert_eq!(report.not_reproduced.get("BandLab: unreadable MIDI file"), Some(&1));
     }
 }

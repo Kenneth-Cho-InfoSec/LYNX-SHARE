@@ -6,13 +6,12 @@
 //! size and an optional render-ahead distance, and a rendered result with the tick at each block's start.
 //!
 //! It uses the real ported pieces where it can: the Playlist clip's warp markers and stretch settings from
-//! `lynx-core`, `WarpEdit`'s file-time mapping, and `lynx-engine`'s stretchers. The pitch-keeping path mirrors the
-//! real voice (`Instruments.cpp`'s `setTempoRatio`): the file is stretched once at the song's nominal tempo (warp
-//! markers bent in by the engine's mapped stretcher when they bend), then a voice reads that stretched sample along
-//! the transport map through a pitch-holding granular (OLA) read — the offline stand-in for the voice's key-shift
-//! shifter. (Stretching the whole file along the ramp in one mapped render instead smears click attacks by more
-//! than the tests' 6 ms slot, which is exactly what the real voice-plus-shifter path avoids.) The resampling path
-//! (Warp off) reads the file at the rate the transport asks for, so its pitch follows the tempo.
+//! `lynx-core`, `WarpEdit`'s file-time mapping, and `lynx-engine`'s stretchers. The pitch-keeping path is the
+//! offline stand-in for the voice's key-shift shifter: the file itself is read through the transport map as Hann
+//! grains played at their own rate (pitch held) and overlap-added at the output positions the tempo map gives them.
+//! WSOLA aligns each grain to the previous one's continuation, so they add in phase instead of beating; a
+//! transposition baked into the sample plays the grains at its rate. The resampling path (Warp off) reads the file
+//! at the rate the transport asks for, so its pitch follows the tempo.
 //! It is NOT the engine's renderer: its results check the transport / tempo integration of the ported pieces, and the
 //! real `RackRenderer` behaviour stays with that port.
 
@@ -20,7 +19,7 @@ use std::cell::Cell;
 
 use lynx_core::song::meter::PPQ;
 use lynx_core::song::{ClipKind, Song};
-use lynx_engine::time_stretch::{self as ts, SampleData};
+use lynx_engine::time_stretch::SampleData;
 
 use crate::warp_edit;
 
@@ -142,67 +141,102 @@ impl Renderer {
         let file_at = |t: f64| file_of_beat(beat_of_tick(t));
 
         if sampler.keep_pitch {
-            // the nominal stretch: the whole file at the song's own tempo, warp-marker bends included
-            let frames = state.sample.frames() as f64;
-            let bpm_nom = state.song.bpm.max(1.0);
-            let beat_of_file = |s: f64| {
-                if sampler.warp.len() >= 2 {
-                    warp_edit::beat_at(&sampler.warp, s)
-                } else if sampler.stretch_beats > 0.0 {
-                    s * sampler.stretch_beats as f64 / file_seconds
-                } else {
-                    s * bpm_nom / 60.0
-                }
-            };
-            let tick_of_beat = |b: f64| b * (PPQ as f64 * stretch) + clip.start as f64 - clip.offset as f64 - clip.offset_fraction as f64;
-            let span_beats = beat_of_file(file_seconds) - beat_of_file(0.0);
-            let nominal_out = if span_beats > 0.0 { (span_beats * 60.0 / bpm_nom * sr).round().max(1.0) } else { frames };
-            let warp_map = ts::warp_stretch_map(&sampler.warp, frames, sr, nominal_out);
-            let options = ts::stretch_options_of(sampler);
-            let semitones = if sampler.bakes_pitch() { sampler.stretch_pitch as f64 } else { 0.0 };
-            let stretched_nom = if warp_map.len() >= 3 {
-                ts::time_stretch_mapped(&state.sample, &warp_map, sampler.stretch_method, semitones, &options)
-            } else {
-                ts::time_stretch(&state.sample, nominal_out / frames.max(1.0), sampler.stretch_method, semitones, &options)
-            };
-            let Some(nom) = stretched_nom else {
+            // The file read at its own rate, placed by the transport map: Hann grains of the source (so the pitch is
+            // held) overlap-added at the output positions the tempo map gives them. WSOLA aligns each grain to the
+            // previous one's continuation, so the grains add in phase instead of beating.
+            let frames = state.sample.frames() as i64;
+            if frames <= 0 {
                 return out;
-            };
-            let nom_frames = nom.frames().max(0) as f64;
-            let file_frame_of_nominal = |p: f64| {
-                if warp_map.len() >= 3 {
-                    ts::stretch_map_source(&warp_map, p)
-                } else {
-                    p * frames / nom_frames.max(1.0)
+            }
+            // sample position -> transport tick (the block ticks are a piecewise-linear map)
+            let tick_at = |y: f64| -> f64 {
+                for k in 1..out.ticks.len() {
+                    let (a, b) = (out.ticks[k - 1], out.ticks[k]);
+                    if b.0 as f64 >= y {
+                        return a.1 + (b.1 - a.1) * (y - a.0 as f64) / (b.0 - a.0).max(1) as f64;
+                    }
                 }
+                out.ticks.last().map(|x| x.1).unwrap_or(0.0)
             };
-            let actual_of_nominal = |p: f64| {
-                let tick = tick_of_beat(beat_of_file(file_frame_of_nominal(p) / sr));
-                out.sample_of_tick(tick)
-            };
-            // the voice read: Hann grains of the nominal stretch, played at their own rate (pitch held) at the
-            // output positions the transport map gives them, overlap-added
             const W: usize = 1024;
             const HOP: i64 = 256;
+            // the grain's playback rate: the transposition baked into the sample (Complex Pro), duration kept by the
+            // overlap-add
+            let semitones = if sampler.bakes_pitch() { sampler.stretch_pitch as f64 } else { 0.0 };
+            let speed = if semitones == 0.0 { 1.0 } else { 2.0f64.powf(semitones / 12.0) };
+            let get = |k: i64| state.sample.left[k.clamp(0, frames - 1) as usize] as f64;
+            let sample_at = |t: f64| -> f64 {
+                let at = t.floor() as i64;
+                let f = (t - at as f64) as f32;
+                let (y0, y1, y2, y3) = (get(at - 1), get(at), get(at + 1), get(at + 2));
+                let c1 = 0.5 * (y2 - y0);
+                let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                ((c3 * f as f64 + c2) * f as f64 + c1) * f as f64 + y1
+            };
             let win: Vec<f64> = (0..W).map(|j| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * j as f64 / W as f64).cos()).collect();
             let mut acc = vec![0.0f64; total];
             let mut wsum = vec![0.0f64; total];
-            let nom_len = nom.left.len() as i64;
-            let mut p = 0i64;
-            while p < nom_len {
-                let y = actual_of_nominal(p as f64).round() as i64;
-                if y >= 0 && y < total as i64 {
-                    for j in 0..W {
-                        let oi = y + j as i64;
-                        let ni = p + j as i64;
-                        if oi >= total as i64 || ni >= nom_len {
-                            break;
+            let mut prev_src = -1i64;
+            let mut prev_y = -1i64;
+            let mut y = 0i64;
+            while y < total as i64 {
+                let target = (file_at(tick_at(y as f64)) * sr).round() as i64;
+                let mut src = target;
+                if prev_src >= 0 {
+                    let overlap = W as i64 - HOP;
+                    let ref_start = prev_src as f64 + (y - prev_y) as f64 * speed;
+                    if ref_start + overlap as f64 * speed < frames as f64 {
+                        let score = |d: i64| -> f64 {
+                            let cand = target + d;
+                            if cand < 0 || cand as f64 + W as f64 * speed >= frames as f64 {
+                                return f64::NEG_INFINITY;
+                            }
+                            let (mut c, mut e) = (0.0f64, 0.0f64);
+                            let mut j = 0;
+                            while j < overlap {
+                                let r = sample_at(ref_start + j as f64 * speed);
+                                let v = sample_at(cand as f64 + j as f64 * speed);
+                                c += r * v;
+                                e += v * v;
+                                j += 4;
+                            }
+                            if e > 0.0 { c / e.sqrt() } else { 0.0 }
+                        };
+                        let mut best = 0i64;
+                        let mut best_s = f64::NEG_INFINITY;
+                        let mut d = -HOP;
+                        while d <= HOP {
+                            let s = score(d);
+                            if s > best_s {
+                                best_s = s;
+                                best = d;
+                            }
+                            d += 4;
                         }
-                        acc[oi as usize] += win[j] * nom.left[ni as usize] as f64;
-                        wsum[oi as usize] += win[j];
+                        for d in (best - 4)..=(best + 4) {
+                            let s = score(d);
+                            if s > best_s {
+                                best_s = s;
+                                best = d;
+                            }
+                        }
+                        src = target + best;
                     }
                 }
-                p += HOP;
+                src = src.clamp(0, (frames - 1).max(0));
+                for j in 0..W {
+                    let oi = y + j as i64;
+                    let t = src as f64 + j as f64 * speed;
+                    if oi >= total as i64 || t >= (frames - 1) as f64 {
+                        break;
+                    }
+                    acc[oi as usize] += win[j] * sample_at(t);
+                    wsum[oi as usize] += win[j];
+                }
+                prev_src = src;
+                prev_y = y;
+                y += HOP;
             }
             for i in 0..total {
                 if wsum[i] > 1e-9 {

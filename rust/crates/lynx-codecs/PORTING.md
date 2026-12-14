@@ -6,7 +6,7 @@
 |---|---|
 | `core/Mp3Decoder.cpp` | `src/mp3decoder.rs` |
 | `third_party/minimp3/minimp3.h` | `src/minimp3/core.rs` |
-| `third_party/minimp3/minimp3_ex.h` (in-memory helpers) | `src/minimp3/ex.rs` |
+| `third_party/minimp3/minimp3_ex.h` (in-memory helpers: ID3 skipping, Xing check, `detect_buf`/`iterate_buf`/`load_buf`, the `_cb` streaming twins over a `DecIo` trait, `ex_open_buf`/`ex_open_cb`/`ex_seek` with frame index + reservoir prefill, and stdio file wrappers over whole-file reads; Windows `_w` variants ported pure-parts-first: `wide_path_to_path` UTF-16LE conversion (all platforms, tested) + `#[cfg(windows)]` entry points over whole-file reads) | `src/minimp3/ex.rs` |
 | numeric tables in `minimp3.h` | `src/minimp3/tables.rs` (transcribed mechanically from the C source) |
 
 What is covered: the layer III decoder (bit reservoir, Huffman tables and count1
@@ -61,6 +61,20 @@ from `decode`, and `decode_f32` normalized to −1..1.
 Tests: exact integer PCM hashes against the vendored C dr_flac decoder for
 16-bit stereo at compression levels 0/5/12, 16-bit mono and 24-bit mono; float
 normalization; MD5 mismatch rejection; truncation/corruption never panics.
+
+## Rolling audio log (`core/RollingAudioLog.{h,cpp}`) — ported
+
+`src/rolling_audio_log.rs` ports the Audio logger's in-memory ring: the
+control-side enable / length / rate changes, `dump` (oldest first, exact zero
+ends trimmed, empty when nothing is above the silence level), the
+silence-hold rule, and the audio-thread `push` with its spill buffer while a
+dump or resize holds the ring. The C++ lock-free handshake is reproduced with
+the same `seq_cst` flags; the ring lives in an `UnsafeCell` whose exclusive
+access is guaranteed by that handshake (documented in the module).
+
+Tests derived from `tests/Logger181bTests.inc`: memory per length, off / no
+rate, tap position, wrap order, silence hold, resize keeping the newest audio,
+and the two concurrent writer / control thread cases.
 
 ## Dispatch (`src/audio.rs`)
 

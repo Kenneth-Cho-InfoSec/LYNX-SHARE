@@ -23,3 +23,6 @@ test-output.log
 
 # local C++ oracle build (rust/scripts/cpp-baseline.sh)
 build-cpp/
+
+# local container build (Dockerfile)
+Dockerfile

@@ -31,6 +31,14 @@ impl Json {
         matches!(self, Json::Object(_))
     }
 
+    pub fn is_array(&self) -> bool {
+        matches!(self, Json::Array(_))
+    }
+
+    pub fn is_string(&self) -> bool {
+        matches!(self, Json::String(_))
+    }
+
     pub fn is_void(&self) -> bool {
         matches!(self, Json::Null)
     }

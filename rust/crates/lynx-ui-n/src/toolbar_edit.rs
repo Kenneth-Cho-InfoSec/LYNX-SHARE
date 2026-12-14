@@ -97,6 +97,106 @@ pub fn grip_x(panels: &[Option<Rect>], fixed_right: i32, fixed_empty: bool, hint
     panels.get(target as usize).copied().flatten().filter(|r| r.w > 0 && r.h > 0).map_or(-1, |r| r.right() - 5)
 }
 
+/// The panel under (x, y): none below the toolbar's height, else the first panel containing it.
+pub fn panel_at(panels: &[Rect], x: i32, y: i32, toolbar_height: i32) -> i32 {
+    if y >= toolbar_height {
+        return -1;
+    }
+    panels.iter().position(|r| r.contains((x, y))).map_or(-1, |i| i as i32)
+}
+
+/// The width a grip drag starts from: the hint column's width, or the panel's less its 10 px padding.
+pub fn resize_start(is_hint: bool, hint_width: i32, panel_width: i32) -> i32 {
+    if is_hint { hint_width } else { panel_width - 10 }
+}
+
+/// A drag starts after the press has moved more than 4 px with the left button down.
+pub fn edit_drag_starts(pressed_group: i32, left: bool, dragging: bool, distance: i32) -> bool {
+    pressed_group >= 0 && left && !dragging && distance > 4
+}
+
+/// A double-click in the edit overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditDoubleClick {
+    /// The grip's panel (or the hint column) gets its own width again (Auto).
+    ResetWidth(i32),
+    /// A tray chip is added or removed.
+    Toggle(Group),
+    None,
+}
+
+pub fn edit_double_click(grip: i32, chip: i32) -> EditDoubleClick {
+    if grip >= 0 {
+        EditDoubleClick::ResetWidth(grip)
+    } else if let Some(group) = group_at(chip) {
+        EditDoubleClick::Toggle(group)
+    } else {
+        EditDoubleClick::None
+    }
+}
+
+/// Escape or Return leaves the edit mode.
+pub fn edit_key(escape: bool, return_key: bool) -> bool {
+    escape || return_key
+}
+
+/// The edit overlay's hint strip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditHint {
+    pub text: String,
+    pub value: String,
+    pub has_menu: bool,
+}
+
+/// `EditOverlay::hintAt`: a grip's width hint, a panel's or a chip's hint, else the toolbar / tray hint.
+pub fn edit_hint(grip: i32, panel: i32, chip: i32, chip_shown: bool, set_width: i32, y: i32, toolbar_height: i32) -> EditHint {
+    if grip >= 0 {
+        let name = if grip == toolbar_layout::GROUP_COUNT as i32 {
+            "Hint bar".to_string()
+        } else {
+            toolbar_layout::GROUPS.get(grip as usize).map_or(String::new(), |g| toolbar_layout::group_name(*g).to_string())
+        };
+        return EditHint {
+            text: format!("{name}: [LMB] drag to set its width  [2xLMB] its own width (Auto)"),
+            value: if set_width > 0 { format!("{set_width} px") } else { "Auto".to_string() },
+            has_menu: false,
+        };
+    }
+    if let Some(group) = group_at(panel) {
+        return EditHint {
+            text: format!(
+                "{}: [LMB] drag to move it  drag it into the tray to remove it  [RMB] menu",
+                toolbar_layout::group_name(group)
+            ),
+            has_menu: true,
+            ..EditHint::default()
+        };
+    }
+    if let Some(group) = group_at(chip) {
+        return EditHint {
+            text: format!(
+                "{}: {}",
+                toolbar_layout::group_name(group),
+                if chip_shown {
+                    "on the toolbar  [2xLMB] remove it  [RMB] menu"
+                } else {
+                    "drag it onto the toolbar to add it there  [2xLMB] add it at the end  [RMB] menu"
+                }
+            ),
+            has_menu: true,
+            ..EditHint::default()
+        };
+    }
+    EditHint {
+        text: if y < toolbar_height {
+            "Edit toolbar: the menu and the hint bar stay first  [Esc] done".to_string()
+        } else {
+            "Edit toolbar: drag panels to and from the toolbar  [Esc] done".to_string()
+        },
+        ..EditHint::default()
+    }
+}
+
 /// The grip near (x, y), -1 for none.
 pub fn grip_at(
     panels: &[Option<Rect>],
@@ -221,6 +321,20 @@ impl GroupIndex for Group {
     }
 }
 
+/// The overflow menu's live controls refresh at 15 Hz while the menu is open.
+pub const OVERFLOW_REFRESH_HZ: i32 = 15;
+
+/// A live-control row's ideal size: the icon, the name, the gap, the control and 8 px, and at least the
+/// menu's item height (the control's height plus 6).
+pub fn overflow_widget_size(text_width: i32, widget_width: i32, widget_height: i32, item_height: i32) -> (i32, i32) {
+    (28 + text_width + 16 + widget_width + 8, item_height.max(widget_height + 6))
+}
+
+/// The live control in its row: the right 8 px kept free, centred vertically.
+pub fn overflow_widget_bounds(width: i32, height: i32, widget_width: i32, widget_height: i32) -> Rect {
+    Rect::new(width - 8 - widget_width, (height - widget_height) / 2, widget_width, widget_height)
+}
+
 /// The overflow menu's live controls: it refreshes 15 times a second (every other tick of the 30 Hz timer)
 /// while it is open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -302,9 +416,9 @@ mod tests {
     fn tray_chips_and_menus() {
         let tray = Rect::new(0, 20, 900, 100);
         let area = chip_area(tray);
-        assert_eq!(area, Rect::new(12, 42, 498, 60));
+        assert_eq!(area, Rect::new(12, 42, 474, 60));
         let c0 = chip_bounds(0, area);
-        assert_eq!(c0, Rect::new(12, 42, 56, 60));
+        assert_eq!(c0, Rect::new(12, 42, 54, 60));
         assert_eq!(chip_at((20, 50), area), 0);
         assert_eq!(chip_at((999, 50), area), -1);
         assert_eq!(preset_selection(2, 99, 5, 1000), 1002);
@@ -327,6 +441,55 @@ mod tests {
         assert_eq!(drop_line(true, Some(Group::Snap), 5, 40, &panels, &shown, 999, 300), 184);
         assert_eq!(drop_line(false, Some(Group::Snap), 5, 40, &panels, &shown, 20, 300), -1);
         assert_eq!(drop_line(true, Some(Group::Snap), 50, 40, &panels, &shown, 20, 300), -1);
+    }
+
+    #[test]
+    fn edit_hits_resize_start_and_drag_gate() {
+        let mut panels = vec![Rect::default(); toolbar_layout::GROUP_COUNT];
+        panels[Group::Master as usize] = Rect::new(10, 10, 50, 20);
+        assert_eq!(panel_at(&panels, 20, 15, 40), Group::Master as i32);
+        assert_eq!(panel_at(&panels, 20, 40, 40), -1);
+        assert_eq!(panel_at(&panels, 99, 15, 40), -1);
+        assert_eq!(resize_start(true, 123, 80), 123);
+        assert_eq!(resize_start(false, 123, 80), 70);
+        assert!(!edit_drag_starts(-1, true, false, 10));
+        assert!(!edit_drag_starts(1, false, false, 10));
+        assert!(!edit_drag_starts(1, true, true, 10));
+        assert!(!edit_drag_starts(1, true, false, 4));
+        assert!(edit_drag_starts(1, true, false, 5));
+        assert_eq!(edit_double_click(2, 3), EditDoubleClick::ResetWidth(2));
+        assert_eq!(edit_double_click(-1, Group::Snap as i32), EditDoubleClick::Toggle(Group::Snap));
+        assert_eq!(edit_double_click(-1, -1), EditDoubleClick::None);
+        assert_eq!(edit_double_click(-1, 99), EditDoubleClick::None);
+        assert!(edit_key(true, false));
+        assert!(edit_key(false, true));
+        assert!(!edit_key(false, false));
+    }
+
+    #[test]
+    fn edit_hints_and_overflow_widget_layout() {
+        let grip = edit_hint(Group::Snap as i32, -1, -1, false, 100, 5, 40);
+        assert_eq!(grip.text, "Snap and pattern: [LMB] drag to set its width  [2xLMB] its own width (Auto)");
+        assert_eq!(grip.value, "100 px");
+        assert!(!grip.has_menu);
+        let hint = edit_hint(toolbar_layout::GROUP_COUNT as i32, -1, -1, false, 0, 5, 40);
+        assert!(hint.text.starts_with("Hint bar:"));
+        assert_eq!(hint.value, "Auto");
+        let panel = edit_hint(-1, Group::Master as i32, -1, false, 0, 5, 40);
+        assert_eq!(panel.text, "Master volume and pitch: [LMB] drag to move it  drag it into the tray to remove it  [RMB] menu");
+        assert!(panel.has_menu);
+        let chip = edit_hint(-1, -1, Group::Snap as i32, true, 0, 5, 40);
+        assert!(chip.text.starts_with("Snap and pattern: on the toolbar"));
+        assert!(chip.has_menu);
+        let tray = edit_hint(-1, -1, -1, false, 0, 50, 40);
+        assert_eq!(tray.text, "Edit toolbar: drag panels to and from the toolbar  [Esc] done");
+        assert!(!tray.has_menu);
+        assert_eq!(edit_hint(-1, -1, -1, false, 0, 5, 40).text, "Edit toolbar: the menu and the hint bar stay first  [Esc] done");
+
+        assert_eq!(overflow_widget_size(100, 60, 20, 24), (212, 26));
+        assert_eq!(overflow_widget_size(0, 10, 10, 30), (62, 30));
+        assert_eq!(overflow_widget_bounds(300, 26, 60, 20), Rect::new(232, 3, 60, 20));
+        assert_eq!(OVERFLOW_REFRESH_HZ, 15);
     }
 
     #[test]

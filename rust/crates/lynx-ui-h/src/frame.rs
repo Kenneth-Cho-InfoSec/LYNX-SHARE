@@ -79,32 +79,58 @@ pub fn tabs(has_instrument_page: bool, kind: InstrumentKind, has_envelope_page: 
     out
 }
 
-/// The instrument page a channel's kind gets (the C++ `makeInstrumentPage` dispatch).
+/// The instrument page a channel's kind gets (the C++ `makeChannelSettingsPanel` dispatch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstrumentPage {
     Synth,
-    Sampler,
+    /// The sampler/audio-clip settings panel (and the C++ fallback).
+    SamplerSettings,
+    /// Controller editor; host picks keyboard vs envelope controller from state.
+    Controller,
+    MidiOut,
+    SoundFont,
+    Layer,
+    Dashboard,
+    Voltage,
+    Vfx,
+    FruityDance,
+    VideoPlayer,
+    WaveTraveller,
+    FruitySlicer,
+    Slicex,
+    Fpc,
+    Tetra,
+    LynxModel,
+    DirectWave,
+    Helix,
     Model,
-    /// A hosted plugin / other kind with its own editor component.
-    External,
-    /// No page of its own (a channel whose instrument has its own window).
-    None,
 }
 
 pub fn instrument_page(kind: InstrumentKind) -> InstrumentPage {
-    if kind == InstrumentKind::Synth {
-        return InstrumentPage::Synth;
+    use InstrumentKind::*;
+    match kind {
+        Synth => InstrumentPage::Synth,
+        Controller => InstrumentPage::Controller,
+        MidiOut => InstrumentPage::MidiOut,
+        Soundfont => InstrumentPage::SoundFont,
+        Layer => InstrumentPage::Layer,
+        Dashboard => InstrumentPage::Dashboard,
+        Voltage => InstrumentPage::Voltage,
+        Vfx => InstrumentPage::Vfx,
+        Fruitydance => InstrumentPage::FruityDance,
+        Videoplayer => InstrumentPage::VideoPlayer,
+        Wavetraveller => InstrumentPage::WaveTraveller,
+        Fruityslicer => InstrumentPage::FruitySlicer,
+        Slicex => InstrumentPage::Slicex,
+        Fpc => InstrumentPage::Fpc,
+        Tetra => InstrumentPage::Tetra,
+        LynxModel => InstrumentPage::LynxModel,
+        Directwave => InstrumentPage::DirectWave,
+        Helix => InstrumentPage::Helix,
+        _ if is_model_kind(kind) => InstrumentPage::Model,
+        // Sampler, AudioClip, and the C++ fallback.
+        _ => InstrumentPage::SamplerSettings,
     }
-    if kind == InstrumentKind::Sampler {
-        return InstrumentPage::Sampler;
-    }
-    if is_model_kind(kind) {
-        return InstrumentPage::Model;
-    }
-    if has_node_editor(kind) {
-        return InstrumentPage::External;
-    }
-    InstrumentPage::None
 }
 
 /// The kinds the knob-list model panel edits.
@@ -241,6 +267,9 @@ mod tests {
         assert!(!has_envelope_tab(InstrumentKind::Threeosc));
         assert_eq!(instrument_tab(InstrumentKind::AudioClip).kind, TabKind::Sample);
         assert_eq!(instrument_tab(InstrumentKind::Wasp).kind, TabKind::Plugin);
+        assert_eq!(envelope_tab(false), Tab::new(TabKind::Envelope));
+        assert_eq!(envelope_tab(true), Tab::new(TabKind::PluginOptions));
+        assert_eq!(Tab::new(TabKind::Sample).title, "Sample");
     }
 
     #[test]
@@ -256,10 +285,10 @@ mod tests {
         assert!(has_node_editor(InstrumentKind::Wasp)); // a model kind
         assert!(!has_node_editor(InstrumentKind::Plugin));
         assert_eq!(instrument_page(InstrumentKind::Synth), InstrumentPage::Synth);
-        assert_eq!(instrument_page(InstrumentKind::Sampler), InstrumentPage::Sampler);
+        assert_eq!(instrument_page(InstrumentKind::Sampler), InstrumentPage::SamplerSettings);
         assert_eq!(instrument_page(InstrumentKind::Sakura), InstrumentPage::Model);
-        assert_eq!(instrument_page(InstrumentKind::Helix), InstrumentPage::External);
-        assert_eq!(instrument_page(InstrumentKind::Plugin), InstrumentPage::None);
+        assert_eq!(instrument_page(InstrumentKind::Helix), InstrumentPage::Helix);
+        assert_eq!(instrument_page(InstrumentKind::Plugin), InstrumentPage::SamplerSettings);
     }
 
     #[test]

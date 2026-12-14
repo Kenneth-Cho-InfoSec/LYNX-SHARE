@@ -515,6 +515,11 @@ mod tests {
 
         assert_eq!(frame_duration(25.0), 0.04);
         assert_eq!(frame_duration(0.0), 1.0 / 30.0);
+        // only a real rate is used; the rest fall back to 30
+        assert_eq!(frame_duration(24.0), 1.0 / 24.0);
+        assert_eq!(frame_duration(1.0), 1.0 / 30.0);
+        assert_eq!(frame_duration(1000.0), 1.0 / 30.0);
+        assert_eq!(frame_duration(-25.0), 1.0 / 30.0);
         assert!(should_seek(false, 0.0, 0.0, 0.0));
         assert!(should_seek(true, 5.0, 5.0, 4.0)); // back
         assert!(should_seek(true, 5.0, 5.0, 8.0)); // far ahead

@@ -70,6 +70,28 @@ engines are in this workspace, and the shared `AudioProcessorHost` the entries a
   layout clamped to `PARAM_MAX`.
 - `bank/transistor_bass.rs` — `src/core/TransistorBassBank.cpp` in full: the 23 Transistor Bass presets (42 patch
   floats, engine variant, and the two sequence presets' 16 steps).
+- `bank/beep_map.rs` — `src/core/BeepMapBank.cpp` in full: the 21 BeepMap presets, each drawing its picture
+  (harmonics or log-scale notes) and encoding version 0, the 15 settings and a bottom-up 24-bit BMP stream.
+- `bank/fruit_kick.rs` — `src/core/DrumBanks.cpp`'s Fruit Kick bank and the Fruit Kick part of
+  `src/core/BankStates.cpp`: the 16 presets as six raw integers written into a version-0 state, checked against
+  `lynx-dsp-f`'s `fruit_kick` reader.
+- `bank/fl_keys.rs` — `src/core/FlKeysBank.cpp` in full: the 14 FL Keys presets on `lynx-core-d`'s
+  `flkeys::State` (wavetable name + 15 knobs) through its `write_state` / `parse_state`.
+- `bank/harmless.rs` — `src/core/HarmlessBank.cpp` in full: the 21 Harmless presets as raw `modelParams` on
+  `lynx-dsp-b`'s `harmless_default_model_params`.
+- `bank/toxic.rs` — `src/core/ToxicBank.cpp` in full: the 27 Toxic Biohazard presets on `lynx-dsp-b`'s Toxic
+  state - the panel laws, drawn spectra from harmonic recipes, envelopes, filters, unison / mono, effects.
+- `bank/plucked.rs` — `src/core/DrumBanks.cpp`'s Plucked! bank and the Plucked! part of `src/core/BankStates.cpp`:
+  the 12 presets as five raw integers written as the plugin state.
+- `bank/drumpad.rs` — `src/core/DrumBanks.cpp`'s Drumpad bank and the Drumpad part of `src/core/BankStates.cpp`:
+  the 17 presets as 38 voice values written as model parameters.
+- `bank/sakura.rs` — `src/core/DrumBanks.cpp`'s Sakura bank and the Sakura part of `src/core/BankStates.cpp`: the
+  16 presets as 114 values in the first 114 of 146 model parameters.
+- `bank/drumaxx.rs`, `bank/lynx_drums.rs` — also present (the Drumaxx kits of `DrumBanks.cpp` / `BankStates.cpp` and
+  the LYNX drums banks), not listed in older copies of this note.
+- `bank/bank_states.rs` — `src/core/BankStates.{h,cpp}` itself: `fruitKickState`, `pluckedState`, the full
+  `drumaxxState` (pad names, mute, master/limiter/EQ), and `channelFor`'s kind dispatch. The bank `make` helpers
+  above inline the same encoders, as `DrumBanks.cpp` does via `channelFor`.
 
 ## Sweep of `src/plugin`
 
@@ -91,15 +113,15 @@ Every file has a Rust home:
 - The JUCE plugin adapters themselves (audio callback into the engine, editor, host parameter gestures) and the ARA
   document / instance objects of `AraHost.cpp`; the state machine they drive is ported here behind `AraBackend`.
 - LYNX Model's bank: ported with its engine in `lynx-physmod` (`src/banks.rs`), not duplicated here.
-- The other bank factories (`Harmless`, `Harmor`, `Helix`, `Ogun`, `SimSynth`, `Sytrus`, `Toxic`, `BeepMap`,
-  `FlKeys`, `FruityDelay`, `Granulizer`): their presets are encoded with engine-specific state writers whose engines
-  are not ported in `lynx-dsp` / `lynx-dsp-b` / `lynx-dsp-f` / `lynx-fx` / `lynx-physmod` yet (though `BeepMap`,
-  `FlKeys` and `SimSynth` have self-contained or simple state formats). `Fruit Kick`, `Plucked`, `Sakura` and
-  `Drumaxx` also wait for `core/BankStates.cpp`'s encoders.
+- The other bank factories (`Harmor`, `Helix`, `Ogun`, `SimSynth`, `Sytrus`, `FruityDelay`, `Granulizer`): their
+  presets are encoded with engine-specific state writers whose engines are not ported in `lynx-dsp` /
+  `lynx-dsp-b` / `lynx-dsp-f` / `lynx-fx` / `lynx-physmod` yet (SimSynth's `defaultState` / `setHostParam`
+  helpers are not in the workspace either).
 
 ## Tests
 
-`cargo test -p lynx-plugin-c` → 51 passing:
+`cargo test -p lynx-plugin-c` → 80 passing before this batch; the Fruit Kick bank adds 3 tests (validated in a
+scratch crate while the workspace's shared crates are mid-port by other owners):
 
 - ARA regions (`tests/Ara190kxTests.inc`): regions follow the clips (muted clips, clip-grid clips, other channels
   and muted Playlist tracks left out), regions end with the sample, stretched clips, ids, tempo entries, seconds per
@@ -113,5 +135,6 @@ Every file has a Rust home:
   renderer sets, prepared state, maps, balanced edits) after each step.
 - CLAP: descriptors and features, events, pending parameters, audio routing, ports, transport, factory and entry.
 - VST3 / LV2 entries and LV2 URIs.
-- DX10, BassDrum, DrumSynth, Morphine and PoiZone banks: every preset applies and reads back its parameter table,
-  names are unique, a known preset's values are checked, and the platform registry takes each bank.
+- DX10, BassDrum, DrumSynth, Morphine, PoiZone, BeepMap, Fruit Kick, FL Keys, Harmless and Toxic banks: every preset
+  applies and reads back its parameter table, names are unique, a known preset's values are checked, and the
+  platform registry takes each bank.

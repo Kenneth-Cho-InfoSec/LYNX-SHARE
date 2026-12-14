@@ -355,7 +355,7 @@ mod tests {
         // the drag repeats to the tick, clamped at the region's end below and the next clip above
         let mut drag = RegionDrag::default();
         assert!(drag.press(&song, 0));
-        assert_eq!(drag.drag_to(&mut song, 0), a.end());
+        assert_eq!(drag.drag_to(&mut song, 0), -1); // already one pass: nothing changes
         assert_eq!(drag.drag_to(&mut song, 11 * 960), 11 * 960);
         assert_eq!(run_of(&song, 0).passes(), 3);
         assert!(continues(&song, 0));

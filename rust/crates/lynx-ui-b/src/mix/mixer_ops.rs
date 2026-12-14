@@ -450,6 +450,65 @@ mod tests {
         assert_eq!(revealed_after_delete(&kept, &[2, 3, 8]), [5, 6].into());
     }
 
+    // tests/Mixer221_190ngTests.inc
+    #[test]
+    fn mixer221_190ng_kept_inserts_follow_the_delete() {
+        assert_eq!(revealed_after_delete(&[3, 19].into(), &[19]), [3].into());
+        assert_eq!(revealed_after_delete(&[3, 19, 20].into(), &[19]), [3, 19].into());
+        assert_eq!(revealed_after_delete(&[2, 5, 7, 9].into(), &[5, 3]), [2, 5, 7].into());
+        assert_eq!(revealed_after_delete(&[4].into(), &[]), [4].into());
+    }
+
+    #[test]
+    fn mixer221_190ng_selection_after_delete() {
+        use lynx_core::song::ChannelDef;
+        let mut song = Song::make_default();
+        song.mixer = Song::default_mixer(20).into();
+        song.channels.clear();
+        for t in [8, 18] {
+            song.channels.push(ChannelDef { mixer_track: t, ..Default::default() });
+        }
+        assert!(song.insert_in_use(18) && !song.insert_in_use(19));
+        // FL (every insert shown): the same number
+        assert_eq!(selection_after_delete(&song, &BTreeSet::new(), 19, false), 19);
+        // only the used ones shown: the nearest shown one before it is 18
+        assert_eq!(selection_after_delete(&song, &BTreeSet::new(), 19, true), 18);
+        // kept (brought back with "+") under that number: it shows, so it is the one selected
+        assert_eq!(selection_after_delete(&song, &[19].into(), 19, true), 19);
+        // nothing shown before it: the Master
+        assert_eq!(selection_after_delete(&song, &BTreeSet::new(), 5, true), 0);
+        assert_eq!(selection_after_delete(&song, &BTreeSet::new(), 99, false), 20);
+    }
+
+    // tests/Tempo190tvTests.inc
+    #[test]
+    fn tempo190tv_history_rows_and_last_insert() {
+        use lynx_core::song::mixer::MixerTrack;
+        let mut s = Song::make_default();
+        s.mixer = Song::default_mixer(16).into();
+        assert_eq!(last_insert(&s), 16);
+        let mut current = MixerTrack::default();
+        current.current = true;
+        s.mixer.push(current);
+        let c = s.mixer.size() as i32 - 1;
+        assert_eq!(current_track(&s), c);
+        assert_eq!(last_insert(&s), c - 1);
+        assert!(is_current_track(&s, c) && !is_current_track(&s, 0));
+        s.mixer = Song::default_mixer(0).into();
+        assert_eq!(last_insert(&s), 0);
+    }
+
+    // tests/Trim190jvTests.inc
+    #[test]
+    fn trim190jv_tracks_skips_master_duplicates_and_bad_numbers() {
+        let mut s = Song::make_default();
+        let count = s.mixer.size() as i32;
+        assert_eq!(trim_tracks(&mut s, vec![0, count - 1, count - 1, 99, -1]), 1);
+        assert_eq!(s.mixer.size() as i32, count - 1);
+        assert_eq!(s.mixer[0].name, "Master");
+        assert_eq!(trim_tracks(&mut s, Vec::new()), 0);
+    }
+
     // tests/Mixer168hTests.inc
     #[test]
     fn mixer168h_default_insert_names_follow_the_position() {

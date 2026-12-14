@@ -448,8 +448,10 @@ pub fn with_single_format(mut o: Options, f: Format) -> Options {
 
 fn nearest_i32(list: &[i32], value: i32) -> i32 {
     let mut best = list[0];
+    // Compare in f64: `v - value` overflows i32 for extremes such as i32::MIN.
+    let distance = |v: i32| (v as f64 - value as f64).abs();
     for &v in list {
-        if ((v - value) as f64).abs() < ((best - value) as f64).abs() {
+        if distance(v) < distance(best) {
             best = v;
         }
     }
@@ -1173,5 +1175,566 @@ mod tests {
         assert_eq!(format_duration(59.4), "0:59");
         assert_eq!(format_duration(3661.0), "1:01:01");
         assert_eq!(length_in_bars(60.0, 120.0, Meter::new(4, 4)), 30.0);
+    }
+
+    // Port of tests/DialogsTests84.inc (export options text round trip and clamping).
+    #[test]
+    fn dialogs84_export_options_text_round_trip_and_clamping() {
+        let mut o = Options::default();
+        o.format = Format::Mp3;
+        o.mp3_kbps = 192;
+        o.ogg_kbps = 160;
+        o.flac_level = 8;
+        o.flac_bits = 16;
+        o.wav_bits = 32;
+        o.sample_rate = 96000.0;
+        o.dither = DitherMode::Tpdf;
+        o.tail = TailMode::Wrap;
+        o.max_tail_seconds = 4.5;
+        o.range = Range::Selection;
+        o.loops = 3;
+        o.stems = Stems::Channels;
+        o.stems_include_master = true;
+        o.normalize = true;
+        o.master_effects = false;
+        o.trim_pdc = false;
+        o.channels = Channels::MonoMerged;
+        assert_eq!(from_text(&to_text(&o)), o);
+        assert_eq!(from_text(""), Options::default());
+
+        let bad = from_text(
+            "format=9\nmp3Kbps=300\nsampleRate=50000\nloops=99\nwavBits=20\nflacLevel=-3\nmaxTail=nan\ntail=7\nchannels=x\n",
+        );
+        assert_eq!(bad.format, Options::default().format);
+        assert_eq!(bad.mp3_kbps, 320);
+        assert_eq!(bad.sample_rate, 48000.0);
+        assert_eq!(bad.loops, 16);
+        assert_eq!(bad.wav_bits, 24);
+        assert_eq!(bad.flac_level, 0);
+        assert_eq!(bad.tail, TailMode::Leave);
+        assert_eq!(bad.channels, Channels::Stereo);
+        assert_eq!(bad.max_tail_seconds, Options::default().max_tail_seconds);
+
+        assert_eq!((extension(Format::Mp3), extension(Format::Flac)), (".mp3", ".flac"));
+        let mut w = Options::default();
+        w.wav_bits = 16;
+        assert!(uses_dither(&w) && file_bits(&w) == 16);
+        w.wav_bits = 32;
+        assert!(!uses_dither(&w) && file_bits(&w) == 32);
+        w.wav_bits = 24;
+        w.dither = DitherMode::None;
+        assert!(!uses_dither(&w));
+        w.format = Format::Ogg;
+        w.dither = DitherMode::Shaped;
+        assert!(!uses_dither(&w) && file_bits(&w) == 16);
+        assert_eq!((mp3_sample_rate(44100.0), mp3_sample_rate(96000.0), mp3_sample_rate(88200.0)), (44100.0, 48000.0, 44100.0));
+        assert_eq!(format_duration(65.4), "1:05");
+        assert_eq!(format_duration(3725.0), "1:02:05");
+        assert_eq!(format_duration(-3.0), "0:00");
+    }
+
+    // Port of tests/DialogsTests84.inc (tail wrap / cut, normalize, mono).
+    #[test]
+    fn dialogs84_export_tail_wrap_cut_normalize_mono() {
+        let l = vec![1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0];
+        let r = vec![0.0f32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let (mut l2, mut r2) = (l.clone(), r.clone());
+        apply_tail(&mut l2, &mut r2, 4, TailMode::Wrap);
+        assert_eq!(l2, vec![11.0, 22.0, 33.0, 4.0]);
+        assert_eq!(r2, vec![1.0, 1.0, 1.0, 0.0]);
+        (l2, r2) = (l.clone(), r.clone());
+        apply_tail(&mut l2, &mut r2, 4, TailMode::Cut);
+        assert_eq!(l2, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(r2.len(), 4);
+        (l2, r2) = (l.clone(), r.clone());
+        apply_tail(&mut l2, &mut r2, 4, TailMode::Leave);
+        assert_eq!(l2, l);
+        (l2, r2) = (l.clone(), r.clone());
+        apply_tail(&mut l2, &mut r2, 2, TailMode::Wrap);
+        assert_eq!(l2, vec![1.0 + 3.0 + 10.0 + 30.0, 2.0 + 4.0 + 20.0]);
+        l2 = vec![1.0, 2.0];
+        r2 = vec![0.0, 0.0];
+        apply_tail(&mut l2, &mut r2, 4, TailMode::Cut);
+        assert_eq!(l2, vec![1.0, 2.0, 0.0, 0.0]);
+        assert_eq!(r2.len(), 4);
+
+        assert_eq!((normalize_gain(0.5), normalize_gain(0.0)), (2.0, 1.0));
+        let mut a = [0.2f32, 0.4];
+        let b = [0.6f32, -0.4];
+        to_channels(&mut a, &b, Channels::MonoMerged);
+        assert!((a[0] - 0.4).abs() < 1e-6 && a[1].abs() < 1e-6);
+        to_channels(&mut a, &b, Channels::MonoRight);
+        assert_eq!(a, [0.6, -0.4]);
+        assert_eq!((channel_count(Channels::Stereo), channel_count(Channels::MonoLeft)), (2, 1));
+    }
+
+    // Port of tests/ExportSections190apTests.inc (the new switch and old settings files).
+    #[test]
+    fn exportsections190ap_options_text_keeps_the_new_switch_and_old_files_read() {
+        let mut o = Options::default();
+        o.sections = true;
+        o.stems = Stems::Channels;
+        assert_eq!(from_text(&to_text(&o)), o);
+        assert_eq!(from_text(&to_text(&Options::default())), Options::default());
+        let old = "format=1\nmp3Kbps=192\nstems=1\n";
+        assert!(!from_text(old).sections);
+        assert_eq!((from_text(old).format, from_text(old).mp3_kbps), (Format::Mp3, 192));
+    }
+
+    // Port of tests/ExportSections190apTests.inc (presets and "same as last time").
+    #[test]
+    fn exportsections190ap_presets_and_same_as_last_time() {
+        assert_eq!(clean_preset_name("  Stems for\tmixing \n"), "Stems for mixing");
+        assert_eq!(clean_preset_name("[MP3 demo]"), "MP3 demo");
+        assert!(clean_preset_name(" [ ] ").is_empty() && clean_preset_name("").is_empty());
+        assert_eq!(clean_preset_name(&"x".repeat(100)).len(), 60);
+
+        let stems = Options { stems: Stems::MixerTracks, wav_bits: 32, sections: true, ..Options::default() };
+        let demo = Options { format: Format::Mp3, mp3_kbps: 192, normalize: true, master: true, ..Options::default() };
+        let mut presets: Vec<Preset> = Vec::new();
+        presets = with_preset(presets, Preset { name: "Stems for mixing".into(), options: stems.clone() });
+        presets = with_preset(presets, Preset { name: "MP3 demo".into(), options: demo.clone() });
+        presets = with_preset(presets, Preset { name: "   ".into(), options: demo.clone() });
+        assert_eq!(presets.len(), 2);
+        assert_eq!((presets[0].name.as_str(), presets[1].name.as_str()), ("MP3 demo", "Stems for mixing"));
+        assert!(!presets[0].options.master && presets[0].options.mp3_kbps == 192 && presets[1].options == stems);
+        let demo2 = Options { mp3_kbps: 320, master: false, ..demo.clone() };
+        presets = with_preset(presets, Preset { name: "mp3 DEMO".into(), options: demo2.clone() });
+        assert_eq!(presets.len(), 2);
+        assert_eq!((presets[0].name.as_str(), presets[0].options.mp3_kbps), ("mp3 DEMO", 320));
+
+        let text = presets_to_text(&presets);
+        assert!(text.starts_with("[mp3 DEMO]\n"));
+        assert!(text.contains("[Stems for mixing]\n"));
+        assert_eq!(presets_from_text(&text), presets);
+        assert_eq!(presets_from_text(&presets_to_text(&presets_from_text(&text))), presets);
+        assert!(presets_from_text("").is_empty());
+        assert!(presets_from_text("format=1\nno header\n").is_empty());
+        let loose = presets_from_text("[A]\r\nformat=3\r\nflacLevel=99\r\n\r\n[B]\r\nformat=banana\r\n");
+        assert_eq!(loose.len(), 2);
+        assert_eq!((loose[0].name.as_str(), loose[0].options.format, loose[0].options.flac_level), ("A", Format::Flac, 8));
+        assert_eq!(loose[1].options.format, Format::Wav);
+
+        presets = without_preset(presets, "MP3 Demo");
+        assert!(presets.len() == 1 && presets[0].name == "Stems for mixing");
+        assert_eq!(without_preset(presets.clone(), "nope").len(), 1);
+
+        let mut last = LastExport { options: demo2, file: "C:\\Music\\Exports = final\\Old song.mp3".into() };
+        let back = last_export_from_text(&last_export_to_text(&last));
+        assert_eq!(back, last);
+        assert_eq!(same_as_last_file(&last, "New song"), "C:\\Music\\Exports = final\\New song.mp3");
+        last.file = "/home/me/out/Old.mp3".into();
+        assert_eq!(same_as_last_file(&last, "A/B: mix?"), "/home/me/out/A_B_ mix_.mp3");
+        assert!(same_as_last_file(&last, "").is_empty());
+        let none = LastExport { options: Options::default(), file: String::new() };
+        assert!(same_as_last_file(&none, "Song").is_empty());
+        assert!(last_export_from_text("").file.is_empty());
+        assert_eq!(last_export_from_text(""), none);
+    }
+
+    // --- properties: deterministic seeds, bounded generators -------------------------------------
+
+    use crate::test_support::Rng;
+
+    fn random_template(r: &mut Rng) -> String {
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '0', ' ', '_', '-', '$', '=', '[', ']', ':', '/', '\\', '?', '*', '\t', 'é', '.', '#',
+        ];
+        loop {
+            let len = r.below(12) as usize;
+            let s: String = (0..len).map(|_| r.pick(ALPHABET)).collect();
+            if !s.trim_matches(' ').is_empty() {
+                return s;
+            }
+        }
+    }
+
+    /// An Options that survives `from_text(to_text(...))` unchanged. `master` and `current_source`
+    /// are kept at their defaults: the C++ toText does not write them either.
+    fn random_options(r: &mut Rng) -> Options {
+        let format = r.pick(&ALL_FORMATS);
+        let mut more_formats = 0u32;
+        for f in ALL_FORMATS {
+            if f != format && r.yes(40) {
+                more_formats |= 1 << f as u32;
+            }
+        }
+        Options {
+            format,
+            wav_bits: r.pick(&[16, 24, 32]),
+            flac_bits: r.pick(&[16, 24]),
+            flac_level: r.range(0, 8),
+            mp3_kbps: r.pick(mp3_bitrates()),
+            ogg_kbps: r.pick(ogg_bitrates()),
+            aiff_bits: r.pick(&[16, 24]),
+            aac_kbps: r.pick(aac_bitrates()),
+            sample_rate: r.pick(sample_rates()),
+            dither: r.pick(&[DitherMode::None, DitherMode::Tpdf, DitherMode::Shaped]),
+            tail: r.pick(&[TailMode::Cut, TailMode::Leave, TailMode::Wrap]),
+            max_tail_seconds: if r.yes(10) { r.range(0, 60) as f64 } else { r.unit() * 60.0 },
+            range: r.pick(&[Range::Song, Range::Pattern, Range::Selection]),
+            loops: r.range(1, 16),
+            stems: r.pick(&[Stems::None, Stems::MixerTracks, Stems::Channels, Stems::ChannelsDry]),
+            stems_include_master: r.yes(50),
+            stems_include_current: r.yes(50),
+            current_source: -1,
+            normalize: r.yes(50),
+            master_effects: r.yes(50),
+            insert_effects: r.yes(50),
+            trim_pdc: r.yes(50),
+            hq_all_plugins: r.yes(50),
+            plugin_warm_up: r.yes(50),
+            show_when_done: r.yes(50),
+            disable_max_polyphony: r.yes(50),
+            more_formats,
+            channels: r.pick(&[
+                Channels::Stereo,
+                Channels::MonoMerged,
+                Channels::MonoLeft,
+                Channels::MonoRight,
+                Channels::HardwareOutputs,
+            ]),
+            save_tempo: r.yes(50),
+            loop_markers: r.yes(50),
+            playlist_markers: r.yes(50),
+            master: false,
+            master_lufs: -30.0 + r.unit() * 25.0,
+            sections: r.yes(50),
+            song_sections: r.yes(50),
+            name_template: random_template(r),
+        }
+    }
+
+    /// Any value, including ones no real settings file would hold.
+    fn wild_options(r: &mut Rng) -> Options {
+        let mut o = random_options(r);
+        const WILD_INT: &[i32] = &[
+            i32::MIN,
+            i32::MAX,
+            i32::MIN + 1,
+            i32::MAX - 1,
+            -1,
+            0,
+            1,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            95,
+            96,
+            127,
+            128,
+            1000,
+        ];
+        const WILD_FLOAT: &[f64] = &[
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0,
+            1.0e-300,
+            1.0e300,
+            44100.5,
+            60.0001,
+            -30.5,
+            -5.5,
+        ];
+        o.wav_bits = r.pick(WILD_INT);
+        o.flac_bits = r.pick(WILD_INT);
+        o.aiff_bits = r.pick(WILD_INT);
+        o.flac_level = r.pick(WILD_INT);
+        o.mp3_kbps = r.pick(WILD_INT);
+        o.ogg_kbps = r.pick(WILD_INT);
+        o.aac_kbps = r.pick(WILD_INT);
+        o.sample_rate = if r.yes(50) { r.pick(WILD_FLOAT) } else { r.unit() * 1.0e9 - 5.0e8 };
+        o.max_tail_seconds = r.pick(WILD_FLOAT);
+        o.master_lufs = r.pick(WILD_FLOAT);
+        o.loops = r.pick(WILD_INT);
+        o.more_formats = r.next() as u32;
+        let template = random_template(r);
+        o.name_template = r.pick(&[
+            String::new(),
+            " ".into(),
+            "\t".into(),
+            "\n\r".into(),
+            "a\nb".into(),
+            " x ".into(),
+            "=".into(),
+            "🎛".into(),
+            template,
+        ]);
+        o
+    }
+
+    #[test]
+    fn properties_every_option_round_trips() {
+        let check = |o: Options| assert_eq!(from_text(&to_text(&o)), o, "{o:?}\n{}", to_text(&o));
+        let base = Options::default();
+        for v in ALL_FORMATS {
+            check(Options { format: v, ..base.clone() });
+        }
+        for v in [16, 24, 32] {
+            check(Options { wav_bits: v, ..base.clone() });
+        }
+        for v in [16, 24] {
+            check(Options { flac_bits: v, ..base.clone() });
+            check(Options { aiff_bits: v, ..base.clone() });
+        }
+        for v in 0..=8 {
+            check(Options { flac_level: v, ..base.clone() });
+        }
+        for &v in mp3_bitrates() {
+            check(Options { mp3_kbps: v, ..base.clone() });
+        }
+        for &v in ogg_bitrates() {
+            check(Options { ogg_kbps: v, ..base.clone() });
+        }
+        for &v in aac_bitrates() {
+            check(Options { aac_kbps: v, ..base.clone() });
+        }
+        for &v in sample_rates() {
+            check(Options { sample_rate: v, ..base.clone() });
+        }
+        for v in [TailMode::Cut, TailMode::Leave, TailMode::Wrap] {
+            check(Options { tail: v, ..base.clone() });
+        }
+        for v in [DitherMode::None, DitherMode::Tpdf, DitherMode::Shaped] {
+            check(Options { dither: v, ..base.clone() });
+        }
+        for v in [Range::Song, Range::Pattern, Range::Selection] {
+            check(Options { range: v, ..base.clone() });
+        }
+        for v in [Stems::None, Stems::MixerTracks, Stems::Channels, Stems::ChannelsDry] {
+            check(Options { stems: v, ..base.clone() });
+        }
+        for v in [
+            Channels::Stereo,
+            Channels::MonoMerged,
+            Channels::MonoLeft,
+            Channels::MonoRight,
+            Channels::HardwareOutputs,
+        ] {
+            check(Options { channels: v, ..base.clone() });
+        }
+        for v in 1..=16 {
+            check(Options { loops: v, ..base.clone() });
+        }
+        for v in [0.0, 0.5, 12.0, 60.0] {
+            check(Options { max_tail_seconds: v, ..base.clone() });
+            for lufs in [-30.0, -14.0, -5.0] {
+                check(Options { max_tail_seconds: v, master_lufs: lufs, ..base.clone() });
+            }
+        }
+        for v in [0u32, 1, 0x3F] {
+            let mut o = base.clone();
+            o.more_formats = v & !(1 << o.format as u32);
+            check(o);
+        }
+        for v in ["$project", " x ", "\t", "a=b", "🎛", "$project_$date=v2"] {
+            check(Options { name_template: v.into(), ..base.clone() });
+        }
+
+        macro_rules! each_bool {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    for v in [false, true] {
+                        check(Options { $field: v, ..Options::default() });
+                    }
+                )*
+            };
+        }
+        each_bool!(
+            stems_include_master,
+            stems_include_current,
+            normalize,
+            master_effects,
+            insert_effects,
+            trim_pdc,
+            hq_all_plugins,
+            plugin_warm_up,
+            show_when_done,
+            disable_max_polyphony,
+            save_tempo,
+            loop_markers,
+            playlist_markers,
+            sections,
+            song_sections,
+        );
+    }
+
+    #[test]
+    fn properties_random_combinations_round_trip() {
+        for seed in [1u64, 42, 0x1234_5678, 0xDEAD_BEEF, 0x5EED] {
+            let mut r = Rng::new(seed);
+            for _ in 0..200 {
+                let o = random_options(&mut r);
+                let text = to_text(&o);
+                assert_eq!(from_text(&text), o, "seed {seed}\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn properties_clamping_is_idempotent_and_keeps_every_value_valid() {
+        for seed in [7u64, 99, 0xCAFE_F00D, 0xBADC0DE] {
+            let mut r = Rng::new(seed);
+            for _ in 0..200 {
+                let o = wild_options(&mut r);
+                let c = clamped(o);
+                assert_eq!(clamped(c.clone()), c, "seed {seed}: {c:?}");
+                assert!([16, 24, 32].contains(&c.wav_bits), "{}", c.wav_bits);
+                assert!([16, 24].contains(&c.flac_bits), "{}", c.flac_bits);
+                assert!([16, 24].contains(&c.aiff_bits), "{}", c.aiff_bits);
+                assert!((0..=8).contains(&c.flac_level), "{}", c.flac_level);
+                assert!(mp3_bitrates().contains(&c.mp3_kbps), "{}", c.mp3_kbps);
+                assert!(ogg_bitrates().contains(&c.ogg_kbps), "{}", c.ogg_kbps);
+                assert!(aac_bitrates().contains(&c.aac_kbps), "{}", c.aac_kbps);
+                assert!(sample_rates().contains(&c.sample_rate), "{}", c.sample_rate);
+                assert!(c.max_tail_seconds >= 0.0 && c.max_tail_seconds <= 60.0, "{}", c.max_tail_seconds);
+                assert!((1..=16).contains(&c.loops), "{}", c.loops);
+                assert_eq!(c.more_formats & !ALL_FORMATS_MASK, 0, "{}", c.more_formats);
+                assert_eq!(c.more_formats & (1 << c.format as u32), 0, "{}", c.more_formats);
+                assert!(c.master_lufs >= -30.0 && c.master_lufs <= -5.0, "{}", c.master_lufs);
+                assert!(!c.name_template.contains(['\n', '\r']), "{:?}", c.name_template);
+                assert!(!c.name_template.trim_matches(' ').is_empty(), "{:?}", c.name_template);
+            }
+        }
+    }
+
+    fn reference_tail(left: &[f32], right: &[f32], loop_frames: i64, mode: TailMode) -> (Vec<f32>, Vec<f32>) {
+        let (mut l, mut rr) = (left.to_vec(), right.to_vec());
+        if mode == TailMode::Leave || loop_frames <= 0 {
+            return (l, rr);
+        }
+        let lf = loop_frames as usize;
+        let frames = l.len();
+        if frames <= lf {
+            // C++ only pads when the render ended early; at exactly one loop it leaves both as they are.
+            if frames < lf {
+                l.resize(lf, 0.0);
+                rr.resize(lf, 0.0);
+            }
+            return (l, rr);
+        }
+        if mode == TailMode::Wrap {
+            for i in lf..frames {
+                l[i % lf] += l[i];
+                if i < rr.len() {
+                    rr[i % lf] += rr[i];
+                }
+            }
+        }
+        l.truncate(lf);
+        rr.resize(lf, 0.0);
+        (l, rr)
+    }
+
+    #[test]
+    fn properties_tail_wrap_cut_and_leave() {
+        for seed in [3u64, 11, 0xFEED] {
+            let mut r = Rng::new(seed);
+            for _ in 0..300 {
+                let frames = r.below(24) as usize;
+                let right_frames = r.below(28) as usize;
+                let left: Vec<f32> = (0..frames).map(|_| r.range(-100, 100) as f32 / 8.0).collect();
+                let right: Vec<f32> = (0..right_frames).map(|_| r.range(-100, 100) as f32 / 8.0).collect();
+                let loop_frames = r.range(-3, 20) as i64;
+                let mode = r.pick(&[TailMode::Cut, TailMode::Leave, TailMode::Wrap]);
+                let (want_l, want_r) = reference_tail(&left, &right, loop_frames, mode);
+                let (mut got_l, mut got_r) = (left.clone(), right.clone());
+                apply_tail(&mut got_l, &mut got_r, loop_frames, mode);
+                assert_eq!(got_l, want_l, "seed {seed} loop {loop_frames} {mode:?}");
+                assert_eq!(got_r, want_r, "seed {seed} loop {loop_frames} {mode:?}");
+
+                if mode != TailMode::Leave && loop_frames > 0 {
+                    assert_eq!(got_l.len(), loop_frames as usize);
+                    // C++ resizes right only when the render ended early or ran past one loop.
+                    if frames != loop_frames as usize {
+                        assert_eq!(got_r.len(), loop_frames as usize);
+                    }
+                    // applying it again changes nothing: the result is already one loop long
+                    let (mut again_l, mut again_r) = (got_l.clone(), got_r.clone());
+                    apply_tail(&mut again_l, &mut again_r, loop_frames, mode);
+                    assert_eq!((again_l, again_r), (got_l.clone(), got_r.clone()));
+                } else {
+                    assert_eq!((&got_l, &got_r), (&left, &right));
+                }
+                if mode == TailMode::Wrap && loop_frames > 0 {
+                    let sum = |v: &[f32]| v.iter().map(|x| *x as f64).sum::<f64>();
+                    let tolerance = 1.0e-3 * (1.0 + frames as f64);
+                    assert!((sum(&want_l) - sum(&left)).abs() <= tolerance, "wrap loses samples");
+                }
+                if mode == TailMode::Cut && loop_frames > 0 {
+                    for (i, v) in want_l.iter().enumerate().take(frames.min(loop_frames as usize)) {
+                        assert_eq!(*v, left[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn properties_mono_modes_and_normalize() {
+        for seed in [5u64, 13, 0xABCD] {
+            let mut r = Rng::new(seed);
+            for _ in 0..200 {
+                let n = r.below(17) as usize;
+                let left: Vec<f32> = (0..n).map(|_| r.range(-1000, 1000) as f32 / 100.0).collect();
+                let right: Vec<f32> = (0..n).map(|_| r.range(-1000, 1000) as f32 / 100.0).collect();
+                let mode = r.pick(&[
+                    Channels::Stereo,
+                    Channels::MonoMerged,
+                    Channels::MonoLeft,
+                    Channels::MonoRight,
+                    Channels::HardwareOutputs,
+                ]);
+                let mut got = left.clone();
+                to_channels(&mut got, &right, mode);
+                let want: Vec<f32> = match mode {
+                    Channels::MonoMerged => left.iter().zip(&right).map(|(l, rr)| 0.5 * (l + rr)).collect(),
+                    Channels::MonoRight => right.clone(),
+                    Channels::Stereo | Channels::MonoLeft | Channels::HardwareOutputs => left.clone(),
+                };
+                assert_eq!(got, want, "{mode:?}");
+
+                let peak = r.unit() * 4.0;
+                let gain = normalize_gain(peak as f32);
+                if peak > 1.0e-9 {
+                    assert!((gain * peak as f32 - 1.0).abs() < 1.0e-5);
+                } else {
+                    assert_eq!(gain, 1.0);
+                }
+                assert!(gain.is_finite() && gain > 0.0);
+            }
+        }
+        assert_eq!(normalize_gain(f32::NAN), 1.0);
+    }
+
+    // Port of tests/Details2_190tdTests.inc (issue 355: export preset rename).
+    #[test]
+    fn details190td_355_export_preset_rename() {
+        let a = Options::default();
+        let b = Options { format: Format::Mp3, ..Options::default() };
+        let list = with_preset(
+            with_preset(Vec::new(), Preset { name: "Stems for mixing".into(), options: a.clone() }),
+            Preset { name: "MP3 demo".into(), options: b.clone() },
+        );
+        let renamed = with_preset_renamed(list.clone(), "stems for MIXING", "  Stems (final) ");
+        assert_eq!(renamed.len(), 2);
+        assert!(renamed.iter().any(|p| p.name == "Stems (final)" && p.options == a));
+        assert!(renamed.iter().all(|p| p.name != "Stems for mixing"));
+        assert_eq!(with_preset_renamed(list.clone(), "missing", "x"), list); // (nothing to rename)
+        assert_eq!(with_preset_renamed(list.clone(), "MP3 demo", "   "), list); // (no name)
+        // onto another preset's name: that one is replaced, as Save as replaces it
+        let onto = with_preset_renamed(list, "MP3 demo", "Stems for mixing");
+        assert_eq!(onto.len(), 1);
+        assert_eq!(onto[0].options, b);
     }
 }

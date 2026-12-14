@@ -205,3 +205,57 @@ fn matches_the_cpp_modrender() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+#[test]
+fn flag_parsing_edge_cases_match_the_cpp_tool() {
+    let bin = env!("CARGO_BIN_EXE_modrender");
+    let m = mod_file();
+    let run = |tag: &str, extra: &[&str]| {
+        let out_path = tmp(&format!("{tag}.wav"));
+        let r = Command::new(bin)
+            .args([m.to_str().unwrap(), out_path.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        let bytes = std::fs::read(&out_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&out_path);
+        (r, bytes)
+    };
+    // atoi takes the numeric prefix
+    let (r, plain) = run("plain", &["--rate", "44100"]);
+    assert_eq!(r.status.code(), Some(0));
+    let (r, prefixed) = run("prefixed", &["--rate", "44100junk"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(prefixed, plain);
+
+    // a trailing flag without a value is never read (pairs only)
+    let (r, unpaired) = run("unpaired", &["--rate"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(unpaired, plain);
+
+    // unknown flag pairs are consumed pairwise and ignored
+    let (r, unknown) = run("unknown", &["--bogus", "x"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(unknown, plain);
+
+    // any interp other than nearest/linear is spline, like the C++ ternary
+    let (r, bogus_interp) = run("bogusinterp", &["--interp", "bogus"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(bogus_interp, plain);
+
+    // huge rate digits saturate instead of overflowing/panicking; startup fails
+    let r = Command::new(bin)
+        .args([m.to_str().unwrap(), "/tmp/x.wav", "--rate", "99999999999999999999999999"])
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(1), "must not panic (101): {}", String::from_utf8_lossy(&r.stderr));
+
+    // unwritable output: fopen fails in C++ after the render -> exit 1, no stdout line
+    let r = Command::new(bin)
+        .args([m.to_str().unwrap(), "/nonexistent-dir-lynx/x.wav"])
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(r.stdout.is_empty());
+    let _ = std::fs::remove_file(m);
+}

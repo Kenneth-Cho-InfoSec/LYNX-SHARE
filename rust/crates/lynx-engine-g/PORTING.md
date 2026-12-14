@@ -19,11 +19,14 @@ extension.
 | `src/core/WaveAnalysis.h/.cpp` | `src/wave_analysis.rs` |
 | ALS warp-mode fields (extension, see below) | `src/als_warp_modes.rs` |
 | `tests/OnsetBank190ik.h` + its detector gate | `src/onset_bank.rs` |
+| `src/core/GrossBeat.h/.cpp` (state, envelopes, edits, params, names, MIDI slots) | `src/gross_beat.rs` |
+| `src/core/GrossBeatLocator.h` (FL-colours locator, trail, style flag) | `src/gross_beat_locator.rs` |
 
 `WarpModes.h`'s `copyname::next` (from `core/CopyName.h`, not ported anywhere) is implemented locally in
 `warp_modes.rs`. `ClipWarp.h`'s `ClipSample` warp switch is kept as the two helpers it needs
-(`is_warped`, `set_warp`) in `clip_warp.rs`. `TempoDetect`'s `fitBeatsOf` is a clip-op helper, not part of the
-tempo detector AutoWarp uses, and stays with `ClipOps`.
+(`is_warped`, `set_warp`) in `clip_warp.rs`. `TempoDetect`'s `fitBeatsOf` is ported in `tempo_detect.rs` over
+`lynx-engine`'s `SampleData` view (the same one `clip_warp.rs` uses), with the `clipops::fitBeats` law and
+`timePresetBeats` beside it until ClipOps carries them; a copy also lives in `lynx-ui-n`.
 
 ### ALS warp-mode extension
 
@@ -51,7 +54,8 @@ belongs in `lynx-formats` once that crate carries the fields (only `lynx-engine-
 `AlsImport175aTests.inc`, `Warp190ikTests.inc`, `WarpLive190gxTests.inc`, `LiveScr190drTests.inc`,
 `ClipEnv190giTests.inc` and `Als190ugTests.inc`.
 
-`cargo test -p lynx-engine-g`: 38 passed, 0 failed.
+`cargo test -p lynx-engine-g`: 65 passed, 0 failed. (`Livefix190jdTests.inc`'s locator case is in
+`src/gross_beat_locator.rs`; `Issue32Tests.inc`'s fit-to-tempo case is in `src/tempo_detect.rs`.)
 
 The Texture pitch readouts use a phasor recurrence instead of a trigonometric DFT per sample, so the grain test runs
 in well under a second. The onset-bank gate runs the full four-variant bank (44.1 and 48 kHz, fixed seeds) and takes
@@ -65,4 +69,9 @@ about a minute in a debug build; it is one test, so the rest of the suite runs a
   renderer are not ported).
 - Render-ahead warp cases: not portable for the same reason (`render_ahead.rs` documents that the `RackRenderer` part
   is left to that port).
-- `TempoDetect::fitBeatsOf` (a `ClipOps`/sample-length helper) is not in this crate.
+- `GrossBeat`: the pure-logic layer is ported (`src/gross_beat.rs`: state read/write, factory bank, envelope
+  preparation and player, point editing, envelope files, the point clipboard, parameter mapping, slot names and
+  MIDI slot selection), as are the DSP `Engine`, the `Effect` wrapper (`make`, `slot_from_fl`) and the MIDI-pick
+  bridge (`MidiPicks`, `params_for_picks`) in the same file, and `GrossBeatLocator` (`src/gross_beat_locator.rs`).
+  The `gb168` cases that need audio render were not ported; the state / editing / naming ones are in
+  `src/gross_beat.rs`'s tests.

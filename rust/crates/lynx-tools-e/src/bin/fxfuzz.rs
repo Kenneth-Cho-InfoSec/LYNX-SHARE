@@ -15,6 +15,7 @@ use std::io::Write;
 use lynx_core::song::mixer::{EffectKind, EffectSlot};
 use lynx_core_d::fl_effects;
 use lynx_dsp::effects::{Effect, EffectParams, MAX_EFFECT_PARAMS};
+use lynx_effect_registry::{format_effect_param, format_effect_param_with_context, peq};
 use lynx_pluginmodel::pluginlayout as plugui;
 use lynx_tools_e::effect_registry::{available_kinds, make_effect, make_effect_slot};
 
@@ -64,10 +65,13 @@ impl Rng {
 
 // --- the editor helpers (core/FlEffects.h) --------------------------------------------------------------------------
 
-/// `formatEffectParam`: the control's text. The fuzzer only needs the call to be safe.
-fn format_effect_param(kind: EffectKind, param: i32, value: f32, _bpm: f64, _params: Option<&EffectParams>) -> String {
-    let name = plugui::param_name(kind, param);
-    if name.is_empty() { format!("{value:.6}") } else { format!("{name}: {value:.6}") }
+/// `formatEffectParam`: the control's text (C++ `core/Effects.cpp`), ported in `lynx-effect-registry`.
+fn format_param(kind: EffectKind, param: i32, value: f32, bpm: f64, params: Option<&EffectParams>) -> String {
+    let index = param.max(0) as usize;
+    match params {
+        Some(ctx) => format_effect_param_with_context(kind, index, value, bpm, ctx.as_slice()),
+        None => format_effect_param(kind, index, value, bpm),
+    }
 }
 
 // --- the fuzzer -----------------------------------------------------------------------------------------------------
@@ -168,23 +172,30 @@ impl Fuzz {
         // editor read-outs
         for p in 0..plugui::param_count(kind) + 2 {
             for v in [0.0, 1e-7, 0.25, 0.5, 0.9999999, 1.0, self.rng.uni()] {
-                let _ = format_effect_param(kind, p, v, 120.0, None);
-                let _ = format_effect_param(kind, p, v, 120.0, Some(&slot.params));
+                let _ = format_effect_param_with_context(kind, p as usize, v, 120.0, &[]);
+                let _ = format_effect_param_with_context(kind, p as usize, v, 120.0, &slot.params);
                 let _ = plugui::param_name(kind, p);
                 if plugui::state_index(kind, p) >= 0 {
-                    let _ = plugui::state_value01(kind, p, &slot.state);
+                    let _ = plugui::state_value01(kind, p, slot.state.as_slice());
                     let _ = plugui::state_raw(kind, p, v);
                 }
             }
         }
+        if kind == EffectKind::ParametricEq {
+            for b in 0..peq::BANDS {
+                let _ = peq::order_text(&slot.params, b);
+                let _ = peq::width_text(&slot.params, b);
+            }
+        }
+
         let layout = plugui::layout_for(kind);
         for item in &layout.items {
             let _ = plugui::option_labels(item);
             for page in -1..4 {
-                let _ = plugui::is_shown(kind, item, page, &slot.params, Some(&slot.state));
+                let _ = plugui::is_shown(kind, item, page, &slot.params, Some(slot.state.as_slice()));
             }
         }
-        // the parametric EQ's response graph and the state-table writer are not ported (see blocked.md)
+        // the state-table writer is not ported (no stateparams table in this crate's dependency set)
 
         for sr in [44100.0, 48000.0, 96000.0, 192000.0, 22050.0] {
             if sr < 44100.0 && !self.low_rates {
@@ -193,6 +204,12 @@ impl Fuzz {
             let Ok(mut fx) = make_effect(slot) else { continue };
             fx.prepare(sr);
             self.run(&mut *fx, &slot.params, 6, 2048, "as loaded", name);
+
+            if kind == EffectKind::ParametricEq {
+                for hz in [1.0, 20.0, 1000.0, sr * 0.49, sr * 0.5, sr] {
+                    let _ = peq::response_db(&slot.params, sr, hz);
+                }
+            }
 
             // every parameter alone at its extremes and at random values (what dragging a knob does)
             for p in 0..np {
@@ -206,6 +223,10 @@ impl Fuzz {
                     if !self.run(&mut *fx, &params, 3, 2048, &what, name) {
                         break;
                     }
+                    if kind == EffectKind::ParametricEq {
+                        let _ = peq::response_db(&params, sr, 1000.0);
+                    }
+                    let _ = format_effect_param_with_context(kind, p as usize, v, 120.0, &[]);
                 }
             }
 
@@ -238,6 +259,13 @@ impl Fuzz {
                 if let Ok(mut fresh) = make_effect(&copy) {
                     fresh.prepare(sr);
                     self.run(&mut *fresh, &params, 3, 2048, &what, name);
+                }
+                if kind == EffectKind::ParametricEq {
+                    for b in 0..peq::BANDS {
+                        let _ = peq::order_text(&params, b);
+                        let _ = peq::width_text(&params, b);
+                        let _ = peq::response_db(&params, sr, 20.0 + 1000.0 * b as f64);
+                    }
                 }
             }
 

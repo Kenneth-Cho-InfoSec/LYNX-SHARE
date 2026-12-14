@@ -77,6 +77,30 @@ pub fn window_fault_catchable(code: u32) -> bool {
     }
 }
 
+/// Whether this exception code (NTSTATUS) is a processor fault (access violation, illegal instruction, division by
+/// zero...). These are the ones the crash handler reports straight from the first-chance hook when the faulting stack
+/// cannot be walked. Never C++ exceptions, debugger events, stack overflows or fail-fasts.
+pub fn processor_fault(code: u32) -> bool {
+    matches!(
+        code,
+        0xC000_0005 // access violation
+            | 0xC000_0006 // in-page error
+            | 0xC000_001D // illegal instruction
+            | 0xC000_0096 // privileged instruction
+            | 0xC000_0094 // integer division by zero
+            | 0xC000_0095 // integer overflow
+            | 0xC000_008C // array bounds exceeded
+            | 0x8000_0002 // datatype misalignment
+            | 0xC000_008D
+            | 0xC000_008E
+            | 0xC000_008F
+            | 0xC000_0090 // floating point
+            | 0xC000_0091
+            | 0xC000_0092
+            | 0xC000_0093
+    )
+}
+
 /// The allocator's own words in glibc's abort message (`malloc_printerr`'s texts).
 pub fn allocator_message(message: &str) -> bool {
     if message.is_empty() {
@@ -99,12 +123,32 @@ pub enum HeapFault<'a> {
 }
 
 /// The heap is known to be broken: Windows' heap exception, or (glibc) SIGABRT with the allocator's own message.
-/// macOS's `libsystem_malloc` frame check is OS code and not ported.
+/// The unwind-based answer for a bare abort is [`library_abort`].
 pub fn heap_corruption_crash(fault: HeapFault<'_>) -> bool {
     match fault {
         HeapFault::WindowsCode(code) => code == HEAP_CORRUPTION_CODE,
         HeapFault::Signal { signal, abort_message } => signal == SIGABRT && allocator_message(abort_message),
     }
+}
+
+/// The C library aborted on its own (`CrashGuard.cpp` `libraryAbort`): on macOS any frame in `libsystem_malloc`; on
+/// Linux glibc's `abort` called from a libc frame. `frames` are `(module path, symbol)` from the unwind, innermost
+/// first. A C++ terminate, or LYNX's or a plugin's own `abort()`, does not count.
+pub fn library_abort(frames: &[(&str, Option<&str>)], is_macos: bool) -> bool {
+    fn base(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+    for (i, &(module, symbol)) in frames.iter().enumerate() {
+        let name = base(module);
+        if is_macos {
+            if name.starts_with("libsystem_malloc") {
+                return true;
+            }
+        } else if name.starts_with("libc.so") && symbol == Some("abort") {
+            return i + 1 < frames.len() && base(frames[i + 1].0).starts_with("libc.so");
+        }
+    }
+    false
 }
 
 /// The crash watchdog's time limit: `LYNX_CRASH_WATCHDOG_S` from 1 to 600, else 60 s (`std::atoi`'s leading number,
@@ -358,6 +402,12 @@ pub trait ModuleTable {
     fn name(&self, module: ModuleId) -> Option<&str>;
 }
 
+/// The faulting frame's index in a walk: the exact instruction pointer, or one byte back, because a return address
+/// points after its call (`CrashGuard.cpp`'s `walk.frames[i] == pc || walk.frames[i] == pc - 1`).
+fn faulting_frame_index(faulting_instruction: usize, frames: &[usize]) -> Option<usize> {
+    frames.iter().position(|&frame| frame == faulting_instruction || frame == faulting_instruction.wrapping_sub(1))
+}
+
 /// Whether a fault inside a guarded call may be caught: the thread is inside an armed call, the kernel raised it for
 /// an instruction (not `kill` / `raise`), and the first frame from the faulting instruction outwards that is not the
 /// C/C++ runtime or a system library belongs to a module that is not LYNX's executable. A fault in LYNX's or JUCE's
@@ -366,7 +416,11 @@ pub fn should_catch_fault(armed: bool, kernel_raised: bool, faulting_instruction
     if !armed || !kernel_raised {
         return false;
     }
-    for address in std::iter::once(faulting_instruction).chain(frames.iter().copied()) {
+    let (leading, rest): (Option<usize>, &[usize]) = match faulting_frame_index(faulting_instruction, frames) {
+        Some(index) => (None, &frames[index..]),
+        None => (Some(faulting_instruction), frames),
+    };
+    for address in leading.into_iter().chain(rest.iter().copied()) {
         let Some(module) = modules.module_of(address) else { return false };
         if modules.is_system(module) {
             continue;
@@ -411,8 +465,20 @@ impl PluginThreadWatch {
         true
     }
 
+    /// The index of the watched module that holds `path` (`CrashGuard.cpp` `watchedModuleOf`): the same file, or a
+    /// file inside the watched module's bundle folder.
+    pub fn watched_module_of(&self, path: &str) -> Option<usize> {
+        self.watched.iter().position(|w| {
+            path.starts_with(w.as_str())
+                && {
+                    let rest = &path[w.len()..];
+                    rest.is_empty() || rest.starts_with('/') || w.ends_with('/')
+                }
+        })
+    }
+
     pub fn is_watched(&self, file: &str) -> bool {
-        self.watched.iter().any(|w| w == file)
+        self.watched_module_of(file).is_some()
     }
 
     /// The park decision for a fault: walking from the faulting instruction to the thread's first frame, no frame
@@ -420,7 +486,11 @@ impl PluginThreadWatch {
     /// module. Returns that module's path. `frames` must reach the thread's first frame; anything else is not parked.
     pub fn should_park(&self, faulting_instruction: usize, frames: &[usize], modules: &dyn ModuleTable) -> Option<String> {
         let mut first = None;
-        for address in std::iter::once(faulting_instruction).chain(frames.iter().copied()) {
+        let (leading, rest): (Option<usize>, &[usize]) = match faulting_frame_index(faulting_instruction, frames) {
+            Some(index) => (None, &frames[index..]),
+            None => (Some(faulting_instruction), frames),
+        };
+        for address in leading.into_iter().chain(rest.iter().copied()) {
             let Some(module) = modules.module_of(address) else { return None };
             if modules.is_lynx_executable(module) {
                 return None;
@@ -430,6 +500,11 @@ impl PluginThreadWatch {
             }
             first = Some(module);
             break;
+        }
+        // the walk must end at the thread's start (the runtime's), or it cannot tell what started the thread
+        let last = rest.last().copied().or(leading)?;
+        if !modules.module_of(last).is_some_and(|module| modules.is_system(module)) {
+            return None;
         }
         let name = modules.name(first?)?;
         self.is_watched(name).then(|| name.to_owned())
@@ -512,6 +587,18 @@ pub fn hang_file_text(stalled_ms: i64, sample: i32, stack: &str) -> String {
     let header = format!("LYNX UI thread not responding for {stalled_ms} ms (sample {sample})\n");
     let body = if stack.is_empty() { "(no stack on this system)\n" } else { stack };
     format!("{header}{body}\n")
+}
+
+/// The session step for the signal that ended LYNX (`CrashGuard.cpp` `endSignalStep`). SIGTERM and SIGHUP are 15
+/// and 1 on every Unix LYNX runs on.
+pub fn end_signal_step(signal: i32) -> String {
+    const SIGTERM: i32 = 15;
+    const SIGHUP: i32 = 1;
+    match signal {
+        SIGTERM => "ended by SIGTERM (the system or another program asked LYNX to close)".to_owned(),
+        SIGHUP => "ended by SIGHUP (the terminal or session that started LYNX closed)".to_owned(),
+        other => format!("ended by signal {other}"),
+    }
 }
 
 /// UTC date-time `YYYY-MM-DD HH-MM-SS` of seconds since 1970 (the hang file's name; the C++ uses local time).
@@ -657,6 +744,13 @@ mod tests {
     #[test]
     fn exception_codes_have_names() {
         assert_eq!(describe(0xC000_0005), "access violation");
+        assert_eq!(describe(0xC000_001D), "illegal instruction");
+        assert_eq!(describe(0xC000_0094), "integer division by zero");
+        assert_eq!(describe(0xC000_00FD), "stack overflow");
+        for code in [0xC000_008E, 0xC000_0090, 0xC000_0091, 0xC000_0093] {
+            assert_eq!(describe(code), "floating-point exception");
+        }
+        assert_eq!(describe(0xC000_0409), "buffer overrun");
         assert_eq!(describe(HEAP_CORRUPTION_CODE), "heap corruption");
         assert_eq!(describe(CPP_EXCEPTION_CODE), "C++ exception");
         assert_eq!(describe(GCC_EXCEPTION_CODE), "C++ exception");
@@ -668,6 +762,11 @@ mod tests {
             assert_eq!(describe(SIGNAL_CODE_BASE | libc::SIGILL as u32), "illegal instruction");
             assert_eq!(describe(SIGNAL_CODE_BASE | libc::SIGFPE as u32), "floating-point exception");
             assert_eq!(describe(SIGNAL_CODE_BASE | libc::SIGTERM as u32), "signal");
+            // describe() names no abort; the report text does (CrashGuard.cpp has two different namers)
+            assert_eq!(describe(SIGNAL_CODE_BASE | libc::SIGABRT as u32), "signal");
+            assert_eq!(describe(SIGNAL_CODE_BASE), "signal");
+            // only the top half is the signal base
+            assert_eq!(describe(0x4C59_1234), "signal");
         }
     }
 
@@ -698,6 +797,30 @@ mod tests {
         assert!(heap_corruption_crash(HeapFault::Signal { signal: SIGABRT, abort_message: "free(): invalid pointer" }));
         assert!(!heap_corruption_crash(HeapFault::Signal { signal: SIGABRT, abort_message: "FATAL: exception not rethrown" }));
         assert!(!heap_corruption_crash(HeapFault::Signal { signal: libc::SIGSEGV, abort_message: "free(): invalid pointer" }));
+    }
+
+    #[test]
+    fn an_unwound_abort_counts_only_from_the_c_library() {
+        // glibc: abort in libc, called from libc (the allocator's entry points are static functions)
+        assert!(library_abort(&[("/lib/x86_64-linux-gnu/libc.so.6", Some("abort")), ("/lib/libc.so.6", Some("free"))], false));
+        // abort's caller is not libc: a C++ terminate or an application abort
+        assert!(!library_abort(&[("/lib/libc.so.6", Some("abort")), ("/opt/LYNX", Some("std::terminate"))], false));
+        // no frame after it: cannot tell
+        assert!(!library_abort(&[("/lib/libc.so.6", Some("abort"))], false));
+        // macOS: any libsystem_malloc frame
+        assert!(library_abort(&[("/usr/lib/system/libsystem_malloc.dylib", Some("malloc"))], true));
+        assert!(!library_abort(&[("/usr/lib/system/libsystem_malloc.dylib", Some("malloc"))], false));
+        assert!(!library_abort(&[("/usr/lib/system/libsystem_kernel.dylib", None)], true));
+        // no frames at all
+        assert!(!library_abort(&[], false));
+        assert!(!library_abort(&[], true));
+    }
+
+    #[test]
+    fn the_end_signal_is_named() {
+        assert_eq!(end_signal_step(15), "ended by SIGTERM (the system or another program asked LYNX to close)");
+        assert_eq!(end_signal_step(1), "ended by SIGHUP (the terminal or session that started LYNX closed)");
+        assert_eq!(end_signal_step(9), "ended by signal 9");
     }
 
     #[test]
@@ -827,6 +950,35 @@ mod tests {
         assert!(!should_catch_fault(true, true, 0x9999, &[], &m));
         // only system frames: cannot tell
         assert!(!should_catch_fault(true, true, 0x1100, &[0x1200], &m));
+        // a return address one byte after the call matches its frame, which is then walked from there
+        assert!(should_catch_fault(true, true, 0x2000, &[0x1fff, 0x2100], &m));
+        // ...even when the pc itself looks like the plugin's: LYNX's later frame still decides against
+        assert!(!should_catch_fault(true, true, 0x2000, &[0x1fff, 0x3100], &m));
+        // an exact pc match wins the same way
+        assert!(should_catch_fault(true, true, 0x2100, &[0x2100], &m));
+        assert!(!should_catch_fault(true, true, 0x3100, &[0x3100, 0x2100], &m));
+    }
+
+    #[test]
+    fn a_watched_module_covers_its_bundle_and_no_shared_prefix() {
+        let mut watch = PluginThreadWatch::default();
+        assert!(watch.watch("/plugins/foo.vst3"));
+        assert_eq!(watch.watched_module_of("/plugins/foo.vst3"), Some(0));
+        assert_eq!(watch.watched_module_of("/plugins/foo.vst3/Contents/MacOS/foo"), Some(0));
+        // the next character must be a separator (or the end): a name that only starts the same is not the module
+        assert_eq!(watch.watched_module_of("/plugins/foo.vst3x"), None);
+        assert_eq!(watch.watched_module_of("/plugins/foo.vst3.bak/x"), None);
+        assert_eq!(watch.watched_module_of("/plugins/foo.vst"), None);
+        assert_eq!(watch.watched_module_of("/plugins/other"), None);
+        // a watched path that ends in a slash covers everything below it
+        assert!(watch.watch("/opt/bridge/"));
+        assert_eq!(watch.watched_module_of("/opt/bridge/whatever"), Some(1));
+        assert_eq!(watch.watched_module_of("/opt/bridge"), None);
+        // empty entries follow the C++ comparison: "" covers "" and a path starting at a slash
+        assert!(watch.watch(""));
+        assert_eq!(watch.watched_module_of(""), Some(2));
+        assert_eq!(watch.watched_module_of("/x"), Some(2));
+        assert_eq!(watch.watched_module_of("x"), None);
     }
 
     #[test]
@@ -836,8 +988,11 @@ mod tests {
         assert!(watch.watch("/plugins/foo.vst3"));
         assert!(!watch.watch("/plugins/foo.vst3")); // once
         assert!(watch.is_watched("/plugins/foo.vst3"));
-        // system frames then the watched plugin
-        assert_eq!(watch.should_park(0x1100, &[0x1200, 0x2100], &m).as_deref(), Some("/plugins/foo.vst3"));
+        // a file inside the bundle folder is the watched module too, a name that only starts the same is not
+        assert!(watch.is_watched("/plugins/foo.vst3/Contents/MacOS/foo"));
+        assert!(!watch.is_watched("/plugins/foo.vst3x"));
+        // system frames then the watched plugin, then the thread's start
+        assert_eq!(watch.should_park(0x1100, &[0x1200, 0x2100, 0x1300], &m).as_deref(), Some("/plugins/foo.vst3"));
         // a LYNX frame on the way: not parked
         assert_eq!(watch.should_park(0x3100, &[0x2100], &m), None);
         // the plugin is not watched
@@ -846,6 +1001,24 @@ mod tests {
         // cannot walk / cannot tell
         assert_eq!(watch.should_park(0x9999, &[], &m), None);
         assert_eq!(watch.should_park(0x1100, &[0x1200], &m), None);
+        // a return address one byte after the call matches its frame, which is then walked from there
+        assert_eq!(watch.should_park(0x2101, &[0x2100, 0x1300], &m).as_deref(), Some("/plugins/foo.vst3"));
+        // ...so a system frame before the plugin is skipped, and a LYNX frame after it decides against
+        assert_eq!(watch.should_park(0x2000, &[0x1fff, 0x2100, 0x1300], &m).as_deref(), Some("/plugins/foo.vst3"));
+        assert_eq!(watch.should_park(0x2000, &[0x1fff, 0x3100], &m), None);
+    }
+
+    #[test]
+    fn a_plugin_thread_is_not_parked_when_the_walk_does_not_reach_the_thread_start() {
+        let m = Modules::sample();
+        let mut watch = PluginThreadWatch::default();
+        assert!(watch.watch("/plugins/foo.vst3"));
+        // the plugin frame is there, but the walk ends inside it: no thread start, cannot tell
+        assert_eq!(watch.should_park(0x1100, &[0x1200, 0x2100], &m), None);
+        // a last frame outside every module is no thread start either
+        assert_eq!(watch.should_park(0x1100, &[0x1200, 0x2100, 0x9999], &m), None);
+        // the same walk reaching the runtime's thread start parks
+        assert_eq!(watch.should_park(0x1100, &[0x1200, 0x2100, 0x1300], &m).as_deref(), Some("/plugins/foo.vst3"));
     }
 
     #[test]

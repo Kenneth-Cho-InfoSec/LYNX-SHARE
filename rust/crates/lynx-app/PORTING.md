@@ -62,8 +62,11 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
   and keep-full flag;
 - window layout beside the Song (`windowLayout`, `windowPlaces`): `with_window_layout`,
   `window_layout_of`, `save_with_layout` / `load_with_layout`;
-- `.lynxtrack` mixer-track states (`mixer_track_state_to_json` / `..._from_json`): the track's
-  settings and effects without routing, input, mute or solo;
+- `.lynxtrack` mixer-track states (`mixer_track_state_to_json` / `..._from_json`) and their
+  application to a track (`apply_mixer_track_state`: the settings and effects, routing kept):
+  the track's settings and effects without routing, input, mute or solo; a channel or effect
+  slot as the bytes a DAWproject stores (`channel_state_bytes` / `..._from_state_bytes`,
+  `effect_state_bytes` / `..._from_state_bytes`);
 - exact-number remote snapshots: `to_json_exact` keeps every model digit while ordinary saves
   round their numbers (the C++ `exactNumbers`);
 - channel zones, ARP, Misc core (echo, velocity/key tracking), the four synth spectra and FL
@@ -76,6 +79,14 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
 - channel Misc levels (`misc.levels` [pan, volume, ModX, ModY], written only when non-neutral,
   plus echo/velocity/key tracking inside the `misc` object; the port's earlier top-level
   `echo`/`miscTracking` members still read as a fallback);
+- channel Patcher documents: a `patcher`/`dashboard` channel's `patcher` is written and read
+  (`patcherFromVar`/`patcherToVar` shape alongside the port's own: nodes by `channel` presence =
+  generator, else effect with the utility substitution for unknown kinds; parameter ports and MIDI
+  ports deduplicated/sorted/in range; C++-layout wires clamped with the host/Surface drops and the
+  gone-Surface-control erase, published `[node, param, name, curve...]`, Surface size/MIDI blocks;
+  the port's own wire/published/surface layouts still read). `patcher_from_json_checked` is the
+  strict loader: it refuses a RackDoc document with an explicit error until cable recompilation
+  is ported (the plain loader keeps the saved nodes/wires, as before);
 - Patcher bus heads (`busHeads`: bus, gain, optional head effect) and RackDoc documents
   (`rack`: kind, chains with zones/nodes/mixer/gate and drum pads+sends, returns, drum view,
   macros with mappings, shown/selector, variations, morph, children, view), written when a
@@ -89,6 +100,16 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
   `Clip.note` 1-based into `Song.clip_notes`), and the C++ root rows on load
   (`playlistTrackVersions` with the active version holding only its name, `playlistTrackLocks`,
   `playlistOwnClips`, `playlistTrackNotes`, and the array-form `playlistTracks` rows);
+- the C++ channel objects (`samplerSettings` / `synthSettings`, written alongside the port's own
+  `sampler`/`synth` and read after them): stretch method / FL stretch fields, loop key, baked pitch,
+  warpModes (the 11-number `warpmodes` list), warp pairs, region, slices, the `filter` / `gainDb`
+  sampler fields, the `precomputed` effects, loop override, content/load flags and the FL snapshot
+  arrays; synth osc rows (4- or 6-number), `adsr`, `filter`, ladder/chorus/tremolo/vibrato read inside
+  the filter block as in C++, spectrum strings, `bands`, sweep and the `fm` triple; plus the channel
+  scalars `ghostHidden`, `zipped`, `soloLock`, `keyLabels`, `cut`/`cutOthersOnly`/`cutAtNoteEnd`,
+  `keyRegion`, `receiveFrom`, `icon`, `editorScale` (clamped to 40..400), `flWrapperFlags`,
+  `smartDisable`, `flOrigin`, `loopStarter`, `deactivated`, `uid`, and the pre-168l Mono/Porta fallback
+  from the synth/sampler settings when `misc` carries neither;
 - unknown members are skipped on load;
 - `withProjectExtension` (`beat.v2` -> `beat.v2.lynx`), atomic `save` (temporary file,
   rename, read back) and `load`.
@@ -160,12 +181,14 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
 Project import through `lynx-formats`: `.lynx` (the subset above), `.flm`, `.flp`, `.als`,
 `.dawproject`, `.blx`, `.lmms` / `.mmp` / `.mmpz`, `.mod` / `.xm` / `.s3m` / `.it`.
 
-Tests: `cargo test -p lynx-app` -> 47 passing (source; workspace `lynx-core` currently fails to compile in this checkout, so execution was blocked by the dep) (argument parsing, help/version text, mode
+Tests: `cargo test -p lynx-app` -> 58 tests (argument parsing, help/version text, mode
 dispatch, test profile/test mode, remote-control and event-test flags, hidden-flag recognition,
 updater/live dispatch and live-session state, paths/package/device reports, `.lynx` core round
 trip, sampler/synth/envelopes/LFOs, effects and sends, automation lanes, arrangements/sections/
 markers/grooves, video/ADR/ARA/session, window layout, `.lynxtrack`, exact snapshots and
-unknown-member tolerance, Patcher documents and channel extras, clip follow/mixer view and
+unknown-member tolerance, the C++ `samplerSettings`/`synthSettings` load and round trip, Patcher
+documents and channel extras, the C++ channel Patcher load (clamps/drops, checked loader, round
+trip), clip follow/mixer view and
 playlist performance, pattern channel loops, remote listener state and document codec, save/load,
 headless imports of an FLM project written by `flm_export::export_flm` and a native `.lynx`
 project, import errors, RackDoc/bus-head/Misc-level round trips, the C++ playlist-version and
@@ -177,9 +200,9 @@ into a temp folder, and the updater's result file).
 
 - The GUI: `MainComponent`, the main window, splash, dialogs, the theme and everything else
   `src/ui` drives.
-- `ProjectFile.cpp` members still outside the subset: the FL channel snapshot details beyond
-  the ported core, and clip-grid follow edge fields (not present in `lynx-core`'s model yet).
-  Rack documents are stored but not recompiled into cables on load (the saved wires are kept).
+- `ProjectFile.cpp` members still outside the subset: clip-grid follow edge fields (not present in
+  `lynx-core`'s model yet). Rack documents are stored but not recompiled into cables on load (the
+  saved wires are kept; `patcher_from_json_checked` reports that boundary as an explicit error).
 - Serving remote-control requests from the CLI (library serving over `SongHost` is there; the
   headless import exits instead of serving), the real audio device, plugin formats, update
   installation (Windows-only), live-session networking, and the actions behind the hidden

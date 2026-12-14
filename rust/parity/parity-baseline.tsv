@@ -1,16 +1,16 @@
 # lynx-parity baseline v2
 # crate	matched	rust-only	c++-only
-(none)	0	0	1337
+(none)	0	0	1336
 lynx-bridge	45	51	21
 lynx-bridge-b	20	33	4
 lynx-codecs	4	21	0
 lynx-codecs-b	4	21	0
 lynx-codecs-c	1	38	0
-lynx-core	244	56	105
+lynx-core	244	56	104
 lynx-core-d	51	47	13
 lynx-core-e	48	3	23
 lynx-core-f	0	0	8
-lynx-core-g	29	9	6
+lynx-core-g	30	8	6
 lynx-core-h	0	0	29
 lynx-core-i	0	0	5
 lynx-core-j	18	25	2
@@ -22,7 +22,7 @@ lynx-dsp-e	25	8	16
 lynx-dsp-f	0	0	6
 lynx-editors	6	12	0
 lynx-effect-registry	4	1	0
-lynx-engine	124	15	29
+lynx-engine	127	12	26
 lynx-engine-d	24	23	0
 lynx-engine-e	36	7	32
 lynx-engine-f	51	23	0
@@ -34,12 +34,12 @@ lynx-formats	62	23	104
 lynx-formats-d	17	27	0
 lynx-formats-e	20	9	3
 lynx-fx	11	18	29
-lynx-instruments	0	0	29
+lynx-instruments	0	0	28
 lynx-midi	0	0	14
 lynx-oracle-tests	61	1	0
 lynx-parity	21	53	15
 lynx-physmod	21	9	12
-lynx-platform	285	180	134
+lynx-platform	288	177	133
 lynx-platform-b	15	51	7
 lynx-platform-e	13	3	1
 lynx-plugin-c	0	0	13
@@ -55,7 +55,7 @@ lynx-ui-e	0	0	10
 lynx-ui-f	58	36	0
 lynx-ui-g	65	37	9
 lynx-ui-h	0	0	2
-lynx-ui-i	47	9	67
+lynx-ui-i	48	8	66
 lynx-ui-j	51	26	7
 lynx-ui-k	52	27	12
 lynx-ui-l	40	40	2
@@ -1099,7 +1099,6 @@ P	(none)	Repeats190pmTests.inc	rp190pm_notes_without_the_new_fields_play_as_befo
 P	(none)	Repeats190pmTests.inc	rp190pm_ratchet_of_four_on_a_quarter_note_is_four_sixteenths
 P	(none)	Repeats190pmTests.inc	rp190pm_realised_notes_and_ratchets_as_notes
 P	(none)	Research190onTests.inc	research190on_online_remove_guest_new_code_for_new_joins
-P	(none)	Research190onTests.inc	research190on_p2_palette_matcher_ranks_and_folds
 P	(none)	Research190onTests.inc	research190on_p8_tab_to_transient_visits_a_drum_loops_hits
 P	(none)	Rollup027Tests.inc	rollup027_flm_layer_plays_supersaw_on_its_own_engine
 P	(none)	Rollup027Tests.inc	rollup027_foil_plate_voicing_switch_is_click_free_under_both_laws
@@ -2042,7 +2041,6 @@ P	lynx-core	Pdc188eTests.inc	pdc188e_patcher_with_a_limiter_aligns_to_the_sample
 P	lynx-core	Pdc190hqTests.inc	pdc190hq_fader_and_route_automation_follow_their_audio
 P	lynx-core	Pdc190hqTests.inc	pdc190hq_side_inputs_in_the_plan
 P	lynx-core	Playlist168fTests.inc	pl168f_keys_and_flp_import
-P	lynx-core	Playlist168fTests.inc	pl168f_lock_to_this_size
 P	lynx-core	Playlist168fTests.inc	pl168f_merge_pattern_clips
 P	lynx-core	Playlist189gTests.inc	playlist189g_left_resizing_key_is_fl_ctrl_alt_home
 P	lynx-core	Playlist189iTests.inc	playlist189i_clip_end_declick
@@ -2277,6 +2275,7 @@ M	lynx-core-g	sampleprops::tests::props_tempo_length_link
 M	lynx-core-g	samplerpage::tests::content_flags_and_keep_on_disk
 M	lynx-core-g	samplerpage::tests::crossfade_switches_use_loop_points_on
 M	lynx-core-g	samplerpage::tests::declicking_modes
+M	lynx-core-g	samplerpage::tests::loop_knobs
 M	lynx-core-g	samplerpage::tests::menu_has_fl_groups_and_no_dead_entries
 M	lynx-core-g	samplerpage::tests::new_channel_names_follow_the_sample
 M	lynx-core-g	samplerpage::tests::remove_sample_clears_and_renames
@@ -2296,7 +2295,6 @@ M	lynx-core-g	waveanalysis::tests::disk_cache_round_trip
 M	lynx-core-g	wavesapieq::tests::tables_keep_their_shape_and_positions
 R	lynx-core-g	audiocheck::tests::alternatives_try_the_current_driver_first_then_the_best_others
 R	lynx-core-g	sampleprecompute::tests::crop_follows_the_cpp_fractions
-R	lynx-core-g	samplerpage::tests::loop_knobs
 R	lynx-core-g	searchindex::tests::is_under_respects_separators
 R	lynx-core-g	searchindex::tests::refresh_finds_and_filters
 R	lynx-core-g	waveanalysis::tests::peaks_rms_and_levels
@@ -2947,6 +2945,7 @@ M	lynx-engine	tests::audio_edit_tests::markers_follow_edits
 M	lynx-engine	tests::audio_edit_tests::paste_replace_mix_conform
 M	lynx-engine	tests::audio_edit_tests::resample_speed_stretch_pitch
 M	lynx-engine	tests::audio_edit_tests::reverse_channels
+M	lynx-engine	tests::audio_edit_tests::spectrogram_of_a_tone
 M	lynx-engine	tests::audio_edit_tests::trim_clear_silence_after_loop
 M	lynx-engine	tests::audio_edit_tests::wav_extras_markers_and_acid
 M	lynx-engine	tests::audio_edit_tests::wav_roundtrip_with_markers
@@ -2955,6 +2954,8 @@ M	lynx-engine	tests::audio_edit_tools_tests::amp_mixdown_and_levels
 M	lynx-engine	tests::audio_edit_tools_tests::claw_drumloop_loop_tuner
 M	lynx-engine	tests::audio_edit_tools_tests::denoise_declip_declick
 M	lynx-engine	tests::audio_edit_tools_tests::envelope_eval_and_point_tools
+M	lynx-engine	tests::audio_edit_tools_tests::eq_and_unharmonics
+M	lynx-engine	tests::audio_edit_tools_tests::eq_phases
 M	lynx-engine	tests::audio_edit_tools_tests::noise_gating_and_regions
 M	lynx-engine	tests::audio_edit_tools_tests::paste_mix_envelope_and_spectral
 M	lynx-engine	tests::audio_edit_tools_tests::reverb_blur
@@ -3060,9 +3061,6 @@ M	lynx-engine	tests::warp_resample_keeps_the_length_and_the_tone
 M	lynx-engine	tests::worker_pool_await_notify_task_graph_runs_each_position_once
 M	lynx-engine	tests::worker_pool_runs_every_index_once
 M	lynx-engine	tests::worker_pool_tuning_parses_specs_and_keeps_missing_keys
-R	lynx-engine	tests::audio_edit_tests::spectrogram_of_a_tone
-R	lynx-engine	tests::audio_edit_tools_tests::eq_and_unharmonics
-R	lynx-engine	tests::audio_edit_tools_tests::eq_phases
 R	lynx-engine	tests::clip_launcher_tests::stop_buttons
 R	lynx-engine	tests::instruments_tests::host_offsets_are_per_thread
 R	lynx-engine	tests::performance_tests::motions
@@ -3077,11 +3075,8 @@ R	lynx-engine	tests::stretchdefer_queue_debounces_a_drag
 R	lynx-engine	tests::warp_texture_at_source_speed_reconstructs_the_tone
 P	lynx-engine	AudioEdit190stTests.inc	audioedit190st_file_regions_named_and_spanned
 P	lynx-engine	AudioEdit190stTests.inc	audioedit190st_slice_extras_listed_and_on
-P	lynx-engine	AudioEditTests.inc	audioedit_spectrogram
 P	lynx-engine	AudioEditTests.inc	fl_auto_slicer_matches_fl
 P	lynx-engine	AudioEditToolsTests.inc	audioedittools_denoise_round165l
-P	lynx-engine	AudioEditToolsTests.inc	audioedittools_eq_and_unharmonics_round165l
-P	lynx-engine	AudioEditToolsTests.inc	audioedittools_eq_phases_round165l
 P	lynx-engine	Comp177Tests.inc	comp177_audition_ends_when_rows_move_and_before_a_render
 P	lynx-engine	Comp177Tests.inc	comp177_comp_these_takes
 P	lynx-engine	Comp177Tests.inc	comp177_existing_projects_do_not_change
@@ -3752,7 +3747,6 @@ P	lynx-instruments	Sampler162Tests.inc	s162_pitch_and_mod_wheel_reach_a_hosted_p
 P	lynx-instruments	Sampler162Tests.inc	s162_pitch_wheel_bends_native_instruments_by_the_pitch_range
 P	lynx-instruments	Sampler162Tests.inc	s162_resample_stretch_follows_the_keys
 P	lynx-instruments	Sampler162Tests.inc	s162_sampler_fine_tune_changes_live_notes
-P	lynx-instruments	Sampler190dhTests.inc	sampler190dh_loop_knobs
 P	lynx-instruments	SynthLanes190gpTests.inc	s190gp_synth_presets_render_with_lanes
 P	lynx-instruments	SynthLanes190gpTests.inc	s190gp_synth_voice_lanes_bit_identical
 P	lynx-instruments	Voices190ejTests.inc	voices190ej_echo_repeats_are_voices_of_their_own
@@ -3971,6 +3965,7 @@ P	lynx-physmod	Natives190kjHarmorTests.inc	natives190kj_engine_revision_keeps_ol
 P	lynx-physmod	Natives190kjHarmorTests.inc	natives190kj_resynthesis_cpu_report
 P	lynx-physmod	Natives190kjHarmorTests.inc	natives190kj_resynthesis_plays_the_sample
 M	lynx-platform	action_search::tests::finds_and_ranks
+M	lynx-platform	action_search::tests::ranks_and_folds
 M	lynx-platform	action_search_ui::tests::menu_rows
 M	lynx-platform	analyse_sample::tests::the_saved_name_follows_the_signature
 M	lynx-platform	audio_clipboard::tests::free_names_and_saving
@@ -4089,6 +4084,7 @@ M	lynx-platform	mixer_rows_view::tests::peaks_hold_the_maximum_until_taken
 M	lynx-platform	mixer_rows_view::tests::row_height_is_clamped_and_volume_has_its_text
 M	lynx-platform	mixer_rows_view::tests::rows_shrink_to_fit_down_to_24
 M	lynx-platform	mod_ring::tests::target_property_round_trip
+M	lynx-platform	modal_helper::tests::c_f_dm7_is_c_major_ii7
 M	lynx-platform	modal_helper::tests::common_progressions
 M	lynx-platform	modal_helper::tests::context_chords_from_notes
 M	lynx-platform	modal_helper::tests::favourites_ids_and_text
@@ -4112,6 +4108,7 @@ M	lynx-platform	onboarding::tests::skip_keeps_the_pattern_layout
 M	lynx-platform	onboarding::tests::state_round_trips_and_ignores_junk
 M	lynx-platform	os_keys_ui::tests::raw_and_chord_map_each_platform
 M	lynx-platform	os_keys_ui::tests::the_raw_text_uses_the_platforms_names
+M	lynx-platform	os_paste::tests::file_uris_and_path_lists
 M	lynx-platform	paths::tests::format_names_and_folders
 M	lynx-platform	pattern_blocks_view::tests::divider_and_double_click
 M	lynx-platform	pattern_blocks_view::tests::group_move_moves_the_selection
@@ -4255,7 +4252,6 @@ M	lynx-platform	window_audio::tests::a_setup_names_its_device
 M	lynx-platform	window_places::tests::keys_and_hidden_headers
 M	lynx-platform	window_places::tests::stored_rows_round_trip
 M	lynx-platform	wrapper_menu::tests::fl_order_and_two_columns
-R	lynx-platform	action_search::tests::ranks_and_folds
 R	lynx-platform	action_search_ui::tests::english_paths
 R	lynx-platform	action_search_ui::tests::footer_parts
 R	lynx-platform	action_search_ui::tests::recent_ids
@@ -4350,7 +4346,6 @@ R	lynx-platform	mixer_rows_view::tests::divider_and_row_areas
 R	lynx-platform	mod_ring::tests::arc_layout
 R	lynx-platform	mod_ring::tests::colours_and_depth
 R	lynx-platform	mod_ring::tests::ring_routes
-R	lynx-platform	modal_helper::tests::c_f_dm7_is_c_major_ii7
 R	lynx-platform	native_embed::tests::no_peer_means_no_native_view
 R	lynx-platform	native_embed::tests::window_api_per_platform
 R	lynx-platform	notices::tests::an_id_replaces_and_three_are_kept
@@ -4363,7 +4358,6 @@ R	lynx-platform	notices::tests::the_window_notices_show_in
 R	lynx-platform	os_keys_ui::tests::desktops_and_names
 R	lynx-platform	os_keys_ui::tests::routing_the_reserved_keys
 R	lynx-platform	os_keys_ui::tests::the_mac_midi_text_loses_its_minimize_key
-R	lynx-platform	os_paste::tests::file_uris_and_path_lists
 R	lynx-platform	os_paste::tests::which_clipboard_a_paste_takes
 R	lynx-platform	package::tests::report_checks_the_package_folder_and_the_probe
 R	lynx-platform	package::tests::simulated_family_rules
@@ -4437,7 +4431,6 @@ R	lynx-platform	wrapper_menu::tests::help_sample_extra_and_snapshot
 R	lynx-platform	wrapper_menu::tests::missing_actions_are_greyed_and_state_is_ticked
 P	lynx-platform	AnalyseSample190vjTests.inc	analyse190vj_a_120_bpm_a_minor_loop
 P	lynx-platform	AnalyseSample190vjTests.inc	analyse190vj_camelot_and_relative_keys
-P	lynx-platform	ChordKey190tyTests.inc	chordkey190ty_issue369_c_f_dm7_is_c_major_ii7
 P	lynx-platform	ChordLane190pfTests.inc	chordlane190pf_flp_markers
 P	lynx-platform	ChordLane190pfTests.inc	chordlane190pf_list_edits_and_time
 P	lynx-platform	ChordLane190pfTests.inc	smarttempo190pf_accelerando_bars_and_plan
@@ -5574,6 +5567,7 @@ M	lynx-ui-i	track_ops::tests::automation_merge_state
 M	lynx-ui-i	track_ops::tests::clone_tracks_test
 M	lynx-ui-i	track_ops::tests::lock_all_and_the_resize_answer
 M	lynx-ui-i	track_ops::tests::lock_to_content_paints_the_dominant_clip
+M	lynx-ui-i	track_ops::tests::lock_to_this_size
 M	lynx-ui-i	track_ops::tests::merge_pattern_clips_test
 M	lynx-ui-i	track_ops::tests::purge_unused_audio
 M	lynx-ui-i	track_ops::tests::reset_empty_tracks_and_groups
@@ -5591,7 +5585,6 @@ R	lynx-ui-i	drag::tests::resize_trim_slip_and_move
 R	lynx-ui-i	drag::tests::the_knife_line
 R	lynx-ui-i	filemarkers::tests::flags_keep_what_plays
 R	lynx-ui-i	filemarkers::tests::time_and_hint_text
-R	lynx-ui-i	track_ops::tests::lock_to_this_size
 R	lynx-ui-i	view::tests::clip_lane_moves
 R	lynx-ui-i	view::tests::pinned_rows_and_band
 R	lynx-ui-i	warp_markers::tests::the_marker_menu
@@ -5661,7 +5654,6 @@ P	lynx-ui-i	UxTracks190tpTests.inc	uxtracks190tp_extras_listed_and_on
 P	lynx-ui-i	UxTracks190tpTests.inc	uxtracks190tp_header_drag_rules
 P	lynx-ui-i	UxTracks190tpTests.inc	uxtracks190tp_keys
 P	lynx-ui-i	UxTracks190tpTests.inc	uxtracks190tp_paste_source
-P	lynx-ui-i	UxTracks190tpTests.inc	uxtracks190tp_uri_lists
 M	lynx-ui-j	automation::tests::a_lane_lands_under_the_tracks_and_is_reused
 M	lynx-ui-j	automation::tests::a_new_clip_goes_on_a_free_track_and_opens_at_the_start
 M	lynx-ui-j	automation::tests::events_follow_the_curve_and_keep_only_changes

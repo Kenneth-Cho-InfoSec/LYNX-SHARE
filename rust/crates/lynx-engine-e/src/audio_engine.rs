@@ -1366,6 +1366,56 @@ pub struct TakeResult {
     pub path: PathBuf,
 }
 
+impl AudioEngine {
+    /// Count-in / tapper mute gain (round 190my: FL's curve, 1 when done).
+    /// `left` = time left, `total` = total time. Returns 1.0 when no mute applies.
+    pub fn tapper_mute_gain(left: f64, total: f64) -> f32 {
+        if !(left > 0.0) || !(total > 0.0) {
+            return 1.0;
+        }
+        let c = (std::f64::consts::FRAC_PI_2 * (left / total).clamp(0.0, 1.0)).cos();
+        (0.01 + 0.99 * c.powf(18.0)) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AudioEngine;
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1.0e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn tapper_mute_gain_edges() {
+        // no mute when left/total is not positive
+        approx(AudioEngine::tapper_mute_gain(0.0, 1.0), 1.0);
+        approx(AudioEngine::tapper_mute_gain(-1.0, 1.0), 1.0);
+        approx(AudioEngine::tapper_mute_gain(1.0, 0.0), 1.0);
+        approx(AudioEngine::tapper_mute_gain(1.0, -1.0), 1.0);
+        // fully muted at the start (left == total): cos(pi/2)=0 -> 0.01
+        approx(AudioEngine::tapper_mute_gain(1.0, 1.0), 0.01);
+        // done (left tiny relative to total) -> near 1
+        assert!(AudioEngine::tapper_mute_gain(0.0001, 1.0) > 0.999);
+    }
+
+    #[test]
+    fn tapper_mute_gain_monotonic_and_clamped() {
+        // more time left => smaller gain (more muted)
+        let a = AudioEngine::tapper_mute_gain(0.25, 1.0);
+        let b = AudioEngine::tapper_mute_gain(0.5, 1.0);
+        let c = AudioEngine::tapper_mute_gain(0.75, 1.0);
+        assert!(a > b && b > c, "{a} {b} {c}");
+        // left > total clamps to total
+        approx(AudioEngine::tapper_mute_gain(2.0, 1.0), AudioEngine::tapper_mute_gain(1.0, 1.0));
+        // always in [0.01, 1]
+        for i in 0..=20 {
+            let g = AudioEngine::tapper_mute_gain(i as f64 / 20.0, 1.0);
+            assert!((0.01..=1.0 + 1.0e-6).contains(&g), "{g}");
+        }
+    }
+}
+
 impl SampleReloader for std::sync::Mutex<AudioEngine> {
     /// The cross-engine reload on a shared engine: lock, forget the sample, rebuild its samplers.
     fn reload_sample_everywhere(&self, path: &str) -> (i32, bool) {

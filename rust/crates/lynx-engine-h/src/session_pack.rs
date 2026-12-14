@@ -998,6 +998,22 @@ fn file_exists(path: &str) -> bool {
     !path.is_empty() && std::path::Path::new(path).is_file()
 }
 
+/// One past the last sample of `audio[from..to]` above the noise floor, else `from`
+/// (SessionPack.cpp's `soundEnd`).
+pub fn sound_end(audio: &RenderedAudio, from: usize, to: usize) -> usize {
+    let hi = to.min(audio.left.len());
+    let mut i = hi;
+    while i > from {
+        i -= 1;
+        if audio.left.get(i).is_some_and(|v| v.abs() > 1.0e-5)
+            || audio.right.get(i).is_some_and(|v| v.abs() > 1.0e-5)
+        {
+            return i + 1;
+        }
+    }
+    from
+}
+
 /// Renders made by the owner (sessionpack::Rendered).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rendered {
@@ -1110,19 +1126,6 @@ pub fn render_stand_ins(
         let mut job = ExportJob::new(plan.song.clone(), stem_options(sample_rate, tail_seconds), whole_file.clone());
         let audio = job.run(renderer, &mut step)?;
         let samples_of = |ticks: i64| (ticks_to_seconds(song, ticks) * sample_rate).round() as usize;
-        let sound_end = |from: usize, to: usize, audio: &RenderedAudio| -> usize {
-            let hi = to.min(audio.left.len());
-            let mut i = hi;
-            while i > from {
-                i -= 1;
-                if audio.left.get(i).map_or(false, |v| v.abs() > 1.0e-5)
-                    || audio.right.get(i).map_or(false, |v| v.abs() > 1.0e-5)
-                {
-                    return i + 1;
-                }
-            }
-            from
-        };
         let slice = |audio: &RenderedAudio, from: usize, end: usize| -> RenderedAudio {
             let end = end.min(audio.left.len());
             RenderedAudio {
@@ -1139,7 +1142,7 @@ pub fn render_stand_ins(
             ));
             let from = samples_of(seg.once);
             let pattern_end = samples_of(seg.once + seg.length);
-            let end = pattern_end.max(sound_end(from, samples_of(seg.once + seg.length + plan.tail), &whole));
+            let end = pattern_end.max(sound_end(&whole, from, samples_of(seg.once + seg.length + plan.tail)));
             let once_file = format!("{folder}{label} {stamp}.wav");
             let loop_file = format!("{folder}{label} {stamp} (loop).wav");
             write(&once_file, &slice(&whole, from, end), sample_rate)?;
@@ -1516,6 +1519,17 @@ mod tests {
             manifest_from_json("{\"format\":\"lynxpack\",\"version\":9}"),
             Err("the package was made by a newer LYNX SHARE".into())
         );
+    }
+
+    #[test]
+    fn sound_end_is_one_past_the_last_audible_sample() {
+        let audio = RenderedAudio { left: vec![0.0, 0.5, 0.0, 0.0], right: vec![0.0, 0.0, 0.0, 0.2] };
+        assert_eq!(sound_end(&audio, 0, 4), 4);
+        assert_eq!(sound_end(&audio, 0, 2), 2);
+        assert_eq!(sound_end(&audio, 2, 3), 2); // silent range: from
+        assert_eq!(sound_end(&audio, 0, 99), 4); // to is clamped to the buffer
+        let silent = RenderedAudio { left: vec![0.0; 3], right: vec![0.0; 3] };
+        assert_eq!(sound_end(&silent, 1, 3), 1);
     }
 
     #[test]

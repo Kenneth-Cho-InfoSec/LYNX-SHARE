@@ -513,4 +513,51 @@ mod tests {
         assert_eq!(sidecar_matches(&side, &bytes[..bytes.len() - 4]), Verdict::Truncated);
         assert_eq!(sidecar_matches("", &bytes), Verdict::OldFormat);
     }
+
+    #[test]
+    fn cachecheck190tg_the_soundfont_index_drops_a_damaged_or_old_file() {
+        use lynx_core_g::soundfont_index::{IndexedFont, PresetIndex};
+        use lynx_core_g::soundfont_program::PresetInfo;
+
+        let dir = std::env::temp_dir().join(format!("lynx-engine-e-cc190tg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("soundfont-index.txt");
+        let path = index_path.to_str().unwrap();
+        let fonts = vec![IndexedFont {
+            path: "/fonts/Piano.sf2".into(),
+            name: "Piano".into(),
+            size: 1234,
+            time: 5678,
+            presets: vec![PresetInfo { name: "Grand".into(), bank: 0, program: 1 }],
+        }];
+        let text = PresetIndex::to_text(&fonts);
+        let write = |s: &str| std::fs::write(&index_path, s).unwrap();
+
+        // a sealed file is read
+        write(&seal_text(&text));
+        let read = |p: &str| {
+            let index = PresetIndex::new();
+            index.set_cache_file(p);
+            index.fonts()
+        };
+        let back = read(path);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].presets.len(), 1);
+        assert_eq!(back[0].presets[0].name, "Grand");
+
+        // a flipped bit in a preset's program ("1" -> "q"): dropped
+        let mut damaged = seal_text(&text).into_bytes();
+        let at = damaged.windows(3).position(|w| w == b"\t0\t").unwrap() + 3;
+        damaged[at] ^= 0x40;
+        write(std::str::from_utf8(&damaged).unwrap());
+        assert_eq!(unseal_text(std::str::from_utf8(&damaged).unwrap()).0, Verdict::Mismatch);
+        assert!(read(path).is_empty());
+
+        // an older file (no hash line): dropped
+        write(&text);
+        assert_eq!(unseal_text(&text).0, Verdict::OldFormat);
+        assert!(read(path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

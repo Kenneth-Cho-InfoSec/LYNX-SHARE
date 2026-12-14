@@ -124,6 +124,41 @@ pub const TEST_OVERRIDES: &[TestOverride] = &[
         rust: "song::pattern::tests::steps_toggle_and_mute",
         cpp: "fl165_ghost_step_makes_the_pattern_longer",
     },
+    // Verified against both bodies: identical setups/assertions, but the
+    // shared tokens are short or joined (`dm`/`ii7`, `knob`/`loop`, `eq`).
+    TestOverride::Pair {
+        rust: "modal_helper::tests::c_f_dm7_is_c_major_ii7",
+        cpp: "chordkey190ty_issue369_c_f_dm7_is_c_major_ii7",
+    },
+    TestOverride::Pair {
+        rust: "samplerpage::tests::loop_knobs",
+        cpp: "sampler190dh_loop_knobs",
+    },
+    TestOverride::Pair {
+        rust: "track_ops::tests::lock_to_this_size",
+        cpp: "pl168f_lock_to_this_size",
+    },
+    TestOverride::Pair {
+        rust: "tests::audio_edit_tools_tests::eq_and_unharmonics",
+        cpp: "audioedittools_eq_and_unharmonics_round165l",
+    },
+    TestOverride::Pair {
+        rust: "tests::audio_edit_tools_tests::eq_phases",
+        cpp: "audioedittools_eq_phases_round165l",
+    },
+    TestOverride::Pair {
+        rust: "action_search::tests::ranks_and_folds",
+        cpp: "research190on_p2_palette_matcher_ranks_and_folds",
+    },
+    // Exact mirrors: same setup and assertions in both bodies, scores 4 and 4.
+    TestOverride::Pair {
+        rust: "tests::audio_edit_tests::spectrogram_of_a_tone",
+        cpp: "audioedit_spectrogram",
+    },
+    TestOverride::Pair {
+        rust: "os_paste::tests::file_uris_and_path_lists",
+        cpp: "uxtracks190tp_uri_lists",
+    },
     // Coincidences: only a generic word was shared.
     TestOverride::Reject {
         rust: "controllerprofile::tests::detection_and_output_pairs",
@@ -232,8 +267,24 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("midiin", "midi"),
 ];
 
-/// Fold one token through the alias table, the plural rule and the gerund rule.
+/// Fold a token through the alias table, the plural rule and the gerund rule.
+///
+/// Folding repeats until it stops changing, because one rule can expose another:
+/// `parsing` -> `pars` (gerund) -> `par` (plural). The result is always a fixed
+/// point, so `canonical(canonical(token)) == canonical(token)`.
 pub fn canonical(token: &str) -> String {
+    let mut current = token.to_owned();
+    for _ in 0..4 {
+        let next = fold_once(&current);
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+    current
+}
+
+fn fold_once(token: &str) -> String {
     let token = alias(token);
     let token = singular(token);
     let token = alias(token);
@@ -649,6 +700,19 @@ mod tests {
         assert_eq!(canonical("recordings"), "record");
         assert_eq!(canonical("showing"), "show");
         assert_eq!(canonical("debugging"), "debug");
+    }
+
+    #[test]
+    fn canonical_is_idempotent() {
+        for word in [
+            "parsing", "settings", "running", "recordings", "processes", "tracks", "effects",
+            "aliases", "matching", "throttling",
+        ] {
+            let once = canonical(word);
+            assert_eq!(canonical(&once), once, "{word} -> {once}");
+        }
+        // The gerund stem is plural-looking, so a second pass folds it again.
+        assert_eq!(canonical("parsing"), "par");
     }
 
     #[test]

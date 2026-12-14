@@ -85,13 +85,21 @@ mod tests {
     // tests/Rackmix190ioTests.inc
     #[test]
     fn rackmix190io_strip_inserts() {
+        assert!(!DEFAULT_ON);
         assert!(shown_in(Layout::Wide) && shown_in(Layout::ExtraLarge));
         assert!(!shown_in(Layout::Compact) && !shown_in(Layout::CompactAlt));
+        // the list's height: rows that fit the strip, between 3 and 6, plus its margins
+        assert_eq!(rows_for(300), 3);
+        assert_eq!(rows_for(2000), 6);
+        assert_eq!(height(rows_for(900)), rows_for(900) * track_inserts::ROW_HEIGHT + 4);
         assert_eq!(rows_for(0), 3);
         assert_eq!(rows_for(400), 3);
         assert_eq!(rows_for(600), 5);
         assert_eq!(rows_for(9999), 6);
         assert_eq!(height(3), 3 * 13 + 4);
+        // hits as the track header list's: effects, then "add" while a slot is free
+        assert_eq!(track_inserts::item_at(2, 0, 4, 0), 0);
+        assert_eq!(track_inserts::item_at(2, 0, 4, 2 * track_inserts::ROW_HEIGHT), ADD_ROW);
         assert_eq!(height_of(LYNX_VIEW, 2), 30);
         assert_eq!(height_of(FL_EXTRA_LARGE, 2), 50);
         assert!(fl_list_shown(Layout::ExtraLarge, false));

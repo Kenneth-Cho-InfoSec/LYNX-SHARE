@@ -817,6 +817,134 @@ mod tests {
         assert!(tail < head, "tail {tail} head {head}");
     }
 
+    /// The C++ test's state A: 8 int32 head fields, version 0.
+    fn cpp_state_a() -> Vec<u8> {
+        let w: [i32; 8] = [0, 0, -600, 64, 128, 32, 20, 0];
+        let mut b = Vec::new();
+        for v in w {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    /// The C++ test's state B: version 1, five envelope records, a cutoff.
+    fn cpp_state_b() -> Vec<u8> {
+        let mut b = vec![0u8; 400];
+        let head: [i32; 7] = [1, 624, -8, 42, 86, 64, 0];
+        for (i, v) in head.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut recs = [[0i32; 17]; 5];
+        for r in recs.iter_mut() {
+            *r = [0, 0, 100, 20000, 20000, 30000, 50, 20000, 0, 100, 20000, 0, 32950, 0, 0, 0, 0];
+        }
+        recs[0] = [0, 0, 100, 20000, 20000, 30000, 50, 20000, 0, 100, 3000, 64, 20000, 1, 0, 0, 0];
+        recs[1] = [4, -1, 100, 3000, 100, 25000, 64, 15000, 0, 100, 20000, 0, 32950, 0, 0, 40, -101];
+        for (k, r) in recs.iter().enumerate() {
+            for (i, v) in r.iter().enumerate() {
+                b[32 + 68 * k + 4 * i..32 + 68 * k + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        b[32 + 0x15c..32 + 0x160].copy_from_slice(&256i32.to_le_bytes());
+        b
+    }
+
+    fn matches_golden(y: &[f32], golden: &[(usize, f32, f32)], rms: f64) {
+        for &(i, l, r) in golden {
+            assert!((y[2 * i] - l).abs() < 1e-6, "left[{i}] = {} not {l}", y[2 * i]);
+            assert!((y[2 * i + 1] - r).abs() < 1e-6, "right[{i}] = {} not {r}", y[2 * i + 1]);
+        }
+        let e: f64 = y.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let got = (e / y.len() as f64).sqrt();
+        assert!((got - rms).abs() < 1e-6, "rms {got} not {rms}");
+    }
+
+    #[test]
+    fn fruitkick_engine_from_the_cpp_reference() {
+        // Port of tests/tests.cpp TEST (fruitkick_engine)'s goldens: the two states, 44.1 kHz, host blocks
+        // of 512; C5 at 0 held, C6 at 3000 (Final.Vol 0.5, pan 0.3) released at 9000. Tempo 140, PPQ 96.
+        let a = cpp_state_a();
+        let b = cpp_state_b();
+        assert!(state_usable(&a) && state_usable(&b));
+        assert!(!state_usable(&a[..20]));
+        assert_eq!(param(&a, 1), -600);
+        assert_eq!(param(&b, 0), 624);
+        assert!(fallbacks(&a).is_empty() && fallbacks(&b).is_empty());
+
+        let notes = [
+            RefNote { start: 0, key: 60, final_vol: 1.0, final_pan: 0.0, pitch_cents: 0.0, release: -1 },
+            RefNote { start: 3000, key: 72, final_vol: 0.5, final_pan: 0.3, pitch_cents: 0.0, release: 9000 },
+        ];
+        let ya = render_reference(&a, &notes, 44100.0, 20000, 512, &[], 140.0, 96, false);
+        assert_eq!(ya.len(), 40000);
+        matches_golden(
+            &ya,
+            &[
+                (10, 0.803601742, 0.803601742),
+                (700, 0.185467482, 0.185467482),
+                (2900, -0.63492614, -0.63492614),
+                (3100, 0.339092523, 0.544403195),
+                (5000, -0.0974622667, -0.150664076),
+                (9100, 0.124622017, 0.0544089526),
+                (9400, -0.146487325, -0.144867823),
+                (15000, 0.009439799, 0.009439799),
+            ],
+            0.284267665614,
+        );
+        let ticks: Vec<usize> = (115..20000).step_by(230).collect();
+        let yb = render_reference(&b, &notes, 44100.0, 20000, 512, &ticks, 140.0, 96, false);
+        matches_golden(
+            &yb,
+            &[
+                (10, -0.00760388654, -0.00760388654),
+                (700, 0.386696398, 0.442232877),
+                (2900, -0.123097703, -0.302172035),
+                (3100, 0.0523624197, 0.0877688825),
+                (5000, 0.045177035, 0.100505695),
+                (9100, -0.00423920294, 0.00810315367),
+                (9400, 0.00482427329, -0.010199016),
+                (15000, -0.000171193431, 1.01026744e-05),
+            ],
+            0.117964927585,
+        );
+    }
+
+    #[test]
+    fn fruitkick_instrument_from_the_cpp_reference() {
+        // Port of tests/tests.cpp TEST (fruitkick_engine)'s instrument part: the same engine behind
+        // LYNX's channel gains (V = 1, centre), velocity → Init.Vol (link velocity on).
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::ChannelDef;
+        let a = cpp_state_a();
+        let mut ch = ChannelDef::default();
+        ch.plugin_state = CowVector::from_vec(a.clone());
+        let mut inst = FruitKickInstrument::new();
+        inst.configure(&ch, 140.0);
+        inst.prepare(44100.0);
+        let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+        for b in 0..16 {
+            if b == 0 {
+                inst.note_on(60, 0.78125);
+            }
+            if b == 10 {
+                inst.note_off(60);
+            }
+            inst.render(&mut l[512 * b..512 * (b + 1)], &mut r[512 * b..512 * (b + 1)], 512, 1.0, 1.0);
+        }
+        let iv = (11.0f64.powf(1.28 * 0.78125) - 1.0) / 10.0;
+        let notes = [RefNote { start: 0, key: 60, final_vol: iv, release: 5120, ..Default::default() }];
+        let reference = render_reference(&a, &notes, 44100.0, 8192, 512, &[], 140.0, 96, false);
+        let mut diff = 0.0f64;
+        let mut energy = 0.0f64;
+        for i in 0..8192 {
+            diff = diff.max((l[i] - reference[2 * i]).abs() as f64);
+            diff = diff.max((r[i] - reference[2 * i + 1]).abs() as f64);
+            energy += (l[i] as f64) * (l[i] as f64);
+        }
+        assert!(diff < 1e-6, "diff {diff}");
+        assert!(energy > 1e-2, "energy {energy}");
+    }
+
     #[test]
     fn golden_vector_matches_the_cpp_reference() {
         // C++ `fruitkick::renderReference`, captured from build-cpp/liblynx_core.a with the same input:

@@ -10,3 +10,7 @@ pub mod stereo_fx;
 pub mod fruity_basic_fx;
 pub mod il_fx_kit;
 pub mod toxic_fx;
+pub mod vfx;
+pub mod vfx_processors;
+pub mod vfx_sequencer;
+pub mod visual_fx;

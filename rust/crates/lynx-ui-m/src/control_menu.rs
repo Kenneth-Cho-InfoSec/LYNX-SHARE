@@ -1,9 +1,10 @@
-//! Port of `src/core/FlControlMenus.h` (the JUCE-free menu/control models): multilink menu, sample history and the
-//! plugin spare-state store. `chenv` and `flsamplervoice` depend on flvoice types not yet in lynx-core, so they stay
-//! out until that type lands.
+//! Port of `src/core/FlControlMenus.h` (the JUCE-free menu/control models): multilink menu, sample history, channel
+//! envelope presets, the sampler's FL voice page and the plugin spare-state store.
 
 use lynx_core::song::automation::{AutomationTarget, PatternEvent, PatternEvents};
+use lynx_core::song::channel::SamplerSettings;
 use lynx_core::song::Song;
+use lynx_core_d::flvoice;
 
 pub mod mlmenu {
     use super::*;
@@ -181,6 +182,82 @@ impl SampleHistory {
             return Some(self.paths[i - 1].clone());
         }
         None
+    }
+}
+
+/// A .CHENV file: the shown target's articulator record, 68 bytes (17 whole numbers) read and written as they are.
+pub mod chenv {
+    use super::*;
+
+    pub const SIZE: usize = 68;
+
+    pub fn write(a: &flvoice::Articulator) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(SIZE);
+        for v in a.to_record() {
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        bytes
+    }
+
+    pub fn read(bytes: &[u8]) -> Option<flvoice::Articulator> {
+        if bytes.len() < SIZE {
+            return None;
+        }
+        let mut r = [0i32; 17];
+        for (i, v) in r.iter_mut().enumerate() {
+            *v = i32::from_ne_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        Some(flvoice::Articulator::from_record(&r))
+    }
+}
+
+/// A sampler channel that runs FL's voice (`SamplerSettings::fl_channel`, 89 or 90 values: five 17-value articulator
+/// records, Mod X, Mod Y, the filter type, the project's PPQ, the pan law) seen as the Envelope / instrument page's
+/// settings, and written back without touching the other values.
+pub mod flsamplervoice {
+    use super::*;
+
+    pub fn has(s: &SamplerSettings) -> bool {
+        s.fl_channel.len() == 89 || s.fl_channel.len() == 90
+    }
+
+    pub fn read(s: &SamplerSettings) -> flvoice::Settings {
+        let mut out = flvoice::Settings::default();
+        if !has(s) {
+            return out;
+        }
+        for k in 0..flvoice::TARGET_COUNT {
+            let base = 17 * k;
+            let mut r = [0i32; 17];
+            r.copy_from_slice(&s.fl_channel[base..base + 17]);
+            out.articulators[k] = flvoice::Articulator::from_record(&r);
+        }
+        out.mod_x = s.fl_channel[85];
+        out.mod_y = s.fl_channel[86];
+        out.filter_type = s.fl_channel[87];
+        out
+    }
+
+    pub fn write(s: &mut SamplerSettings, input: &flvoice::Settings) {
+        if !has(s) {
+            return;
+        }
+        for k in 0..flvoice::TARGET_COUNT {
+            let base = 17 * k;
+            let a = &input.articulators[k];
+            // an untouched switch keeps FL's own truthy value
+            if (s.fl_channel[base + 1] != 0) != a.envelope {
+                s.fl_channel[base + 1] = if a.envelope { -1 } else { 0 };
+            }
+            let r = a.to_record();
+            s.fl_channel[base] = r[0];
+            for j in 2..17 {
+                s.fl_channel[base + j] = r[j];
+            }
+        }
+        s.fl_channel[85] = input.mod_x;
+        s.fl_channel[86] = input.mod_y;
+        s.fl_channel[87] = input.filter_type;
     }
 }
 
@@ -490,5 +567,69 @@ mod tests {
         assert!(!mlmenu::shows_lynx_one_step_items(false));
         assert!(mlmenu::shows_lynx_one_step_items(true));
         assert_eq!(mlmenu::caption_for(false, 2), "Last 2 tweaked parameters");
+    }
+
+    /// Derived from `tests/FlCtl190dfTests.inc` (`flctl190df_channel_envelope_presets_round_trip`).
+    #[test]
+    fn flctl190df_channel_envelope_presets_round_trip() {
+        let mut a = flvoice::Articulator::default();
+        a.flags = 1;
+        a.envelope = true;
+        a.delay = 1234;
+        a.attack = 5000;
+        a.hold = 600;
+        a.decay = 30000;
+        a.sustain = 64;
+        a.release = 12000;
+        a.amount = -50;
+        a.lfo_delay = 200;
+        a.lfo_attack = 300;
+        a.lfo_amount = 40;
+        a.lfo_speed = 32000;
+        a.lfo_shape = 2;
+        a.attack_tension = -60;
+        a.decay_tension = 20;
+        a.release_tension = 128;
+        let bytes = chenv::write(&a);
+        assert_eq!(bytes.len(), chenv::SIZE);
+        let r: Vec<i32> = bytes.chunks(4).map(|c| i32::from_ne_bytes(c.try_into().unwrap())).collect();
+        // the 0xDA record's order
+        assert_eq!((r[0], r[1], r[2], r[14], r[15], r[16]), (1, -1, 1234, -60, 20, 128));
+        assert_eq!(chenv::read(&bytes), Some(a));
+        assert_eq!(chenv::read(&[0u8; 40]), None);
+    }
+
+    /// Derived from `tests/FlCtl190dfTests.inc` (`flctl190df_sampler_fl_voice_page_reads_and_writes_fl_values`).
+    #[test]
+    fn flctl190df_sampler_fl_voice_page_reads_and_writes_fl_values() {
+        let mut s = SamplerSettings::default();
+        assert!(!flsamplervoice::has(&s));
+        s.fl_channel = vec![0; 90];
+        for (i, v) in s.fl_channel.iter_mut().enumerate() {
+            *v = 1000 + i as i32;
+        }
+        // the volume envelope "on" with a truthy value of FL's own
+        s.fl_channel[17 + 1] = 7;
+        assert!(flsamplervoice::has(&s));
+        let mut v = flsamplervoice::read(&s);
+        assert!(v.articulators[flvoice::VOLUME].envelope);
+        assert_eq!(v.articulators[flvoice::VOLUME].delay, 1000 + 17 + 2);
+        assert_eq!(v.articulators[flvoice::PITCH].release_tension, 1000 + 68 + 16);
+        assert_eq!(v.mod_x, 1085);
+        assert_eq!(v.filter_type, 1087);
+        let before = s.fl_channel.clone();
+        // read and written back: the same values, FL's truthy 7 kept
+        flsamplervoice::write(&mut s, &v);
+        assert_eq!(s.fl_channel, before);
+        v.articulators[flvoice::VOLUME].attack_tension = -100;
+        v.articulators[flvoice::VOLUME].delay = 4321;
+        v.articulators[flvoice::CUTOFF].envelope = false;
+        flsamplervoice::write(&mut s, &v);
+        assert_eq!(s.fl_channel[17 + 14], -100);
+        assert_eq!(s.fl_channel[17 + 2], 4321);
+        assert_eq!(s.fl_channel[34 + 1], 0);
+        // PPQ and pan law untouched
+        assert_eq!(s.fl_channel[88], 1088);
+        assert_eq!(s.fl_channel[89], 1089);
     }
 }

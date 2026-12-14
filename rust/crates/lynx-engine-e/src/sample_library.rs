@@ -501,6 +501,24 @@ pub struct MappedSample {
     frames: usize,
 }
 
+/// Reads one sample per 1024 frames of `[from, to)`, so the OS brings the range in from disk now
+/// (off the audio thread). Returns the sum read (the C++ keeps it from being optimised away).
+pub fn touch(data: &[f32], from: usize, to: usize) -> f32 {
+    let to = to.min(data.len());
+    let mut sum = 0.0;
+    let mut i = from.min(to);
+    while i < to {
+        sum += data[i];
+        i += 1024;
+    }
+    sum
+}
+
+/// Seconds clamped to `[0, frames]` the way the C++ does before touching: `jlimit` then truncate.
+fn seconds_to_frames(seconds: f64, frames: usize) -> usize {
+    seconds.clamp(0.0, frames as f64) as usize
+}
+
 impl MappedSample {
     pub fn open(path: &Path) -> Option<Arc<Self>> {
         let file = Arc::new(crate::mapped_file::MappedFile::open(path).ok()?);
@@ -521,7 +539,21 @@ impl MappedSample {
         } else {
             MappedStorage::Memory(bytes_samples(&bytes[cache_check::pcm::HEADER_BYTES..]))
         };
-        Some(Arc::new(Self { storage, sample_rate: rate, frames }))
+        let sample = Arc::new(Self { storage, sample_rate: rate, frames });
+        // the first seconds already in memory: the clip start doesn't wait for the disk
+        sample.prefetch(0.0, 3.0);
+        Some(sample)
+    }
+
+    /// Reads ahead the part between two positions (seconds in the sample): the C++
+    /// `prefetchSample`. Does nothing when the samples are not mapped.
+    pub fn prefetch(&self, from_seconds: f64, to_seconds: f64) {
+        if !self.is_mapped() {
+            return;
+        }
+        let from = seconds_to_frames(from_seconds, self.frames);
+        let to = seconds_to_frames(to_seconds, self.frames);
+        let _ = touch(self.data(), from, to);
     }
 
     pub fn sample_rate(&self) -> f64 {
@@ -579,6 +611,19 @@ impl PlaybackSource {
     }
     pub fn is_mapped(&self) -> bool {
         matches!(self, PlaybackSource::Mapped { .. })
+    }
+    /// Reads ahead the part between two positions (seconds), for a mapped source; a RAM copy is
+    /// already in memory and does nothing.
+    pub fn prefetch(&self, from_seconds: f64, to_seconds: f64) {
+        match self {
+            PlaybackSource::Ram(_) => {}
+            PlaybackSource::Mapped { left, right } => {
+                left.prefetch(from_seconds, to_seconds);
+                if let Some(right) = right {
+                    right.prefetch(from_seconds, to_seconds);
+                }
+            }
+        }
     }
     /// Frames from `start` into the outputs (zero past the end; mono repeats to the right when the
     /// source has one channel, silence when it has a right channel shorter than the left).
@@ -1397,6 +1442,28 @@ mod tests {
         assert_eq!(*hits.lock().unwrap(), vec![wav.to_string_lossy().to_string()]);
         assert!(matches!(DiskCache::new(cache_dir.clone()).read(&key), CacheRead::Ok(d) if d.left == third.left && d.right == third.right));
         set_damaged_handler(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_touches_one_sample_per_page_of_a_mapped_file() {
+        let dir = unique_dir("prefetch");
+        let file = dir.join("a.pcm");
+        let samples: Vec<f32> = (0..5000).map(|i| i as f32).collect();
+        assert!(write_channel(&file, 44100.0, &samples));
+        let mapped = MappedSample::open(&file).unwrap();
+        assert!(mapped.is_mapped());
+        assert_eq!(mapped.frames(), 5000);
+        // one sample per 1024 frames, clamped to the file
+        assert_eq!(touch(&samples, 0, 5000), samples[0] + samples[1024] + samples[2048] + samples[3072] + samples[4096]);
+        assert_eq!(touch(&samples, 500, 3000), samples[500] + samples[1524] + samples[2548]);
+        assert_eq!(touch(&samples, 0, 999_999), touch(&samples, 0, 5000));
+        assert_eq!(touch(&samples, 4000, 100), 0.0);
+        // through the playback source (open already read the head in); a RAM copy has nothing to read
+        let source = PlaybackSource::Mapped { left: mapped, right: None };
+        source.prefetch(0.0, 0.02);
+        let ram = PlaybackSource::Ram(Arc::new(SampleData { sample_rate: 44100.0, left: samples, right: Vec::new(), ..Default::default() }));
+        ram.prefetch(0.0, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

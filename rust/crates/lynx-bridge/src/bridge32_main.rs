@@ -1,5 +1,7 @@
 //! The 32-bit bridge's command line and state machine (`src/bridge/Bridge32Main.cpp`).
 //!
+//! This is the translation unit's module (same name); `crate::bridge` is an alias for it.
+//!
 //! Already ported in `lynx-platform`'s `bridge` module: the x87 control word, command-line tokenizing, the
 //! `--scan-one` arguments and the plugin-host / scan state machine. Re-exported here because this crate is the
 //! bridge's home; the JUCE application, the plugin formats and the Windows process calls stay OS/JUCE.
@@ -111,7 +113,13 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeInstance { layout: BusLayout, prepared: Option<(f64, i32)>, state: Vec<u8> }
+    struct FakeInstance {
+        layout: BusLayout,
+        prepared: Option<(f64, i32)>,
+        state: Vec<u8>,
+        /// The plugin refuses a layout whose side input buses are disabled.
+        needs_side_input: bool,
+    }
     impl AudioPluginInstance for FakeInstance {
         fn prepare_to_play(&mut self, sample_rate: f64, block_size: i32) { self.prepared = Some((sample_rate, block_size)); }
         fn release_resources(&mut self) {}
@@ -132,7 +140,9 @@ mod tests {
         fn create_editor(&mut self) -> Option<Box<dyn PluginEditor>> { None }
         fn buses_layout(&self) -> BusLayout { self.layout.clone() }
         fn set_buses_layout(&mut self, layout: &BusLayout) -> bool { self.layout = layout.clone(); true }
-        fn is_buses_layout_supported(&self, _layout: &BusLayout) -> bool { true }
+        fn is_buses_layout_supported(&self, layout: &BusLayout) -> bool {
+            !self.needs_side_input || layout.inputs.iter().skip(1).all(|bus| bus.channels != 0)
+        }
         fn enable_all_buses(&mut self) {}
         fn set_non_realtime(&mut self, _offline: bool) {}
         fn reset(&mut self) {}
@@ -164,6 +174,162 @@ mod tests {
 
         let err = open(&manager, &desc("bad", "VST", "s.vst"), 48000.0, 512).err().unwrap();
         assert_eq!(err, "boom");
+    }
+
+    #[test]
+    fn incomplete_scan_one_arguments_are_usage_and_do_nothing() {
+        for line in [
+            "LYNX-bridge32.exe --scan-one",
+            "LYNX-bridge32.exe --scan-one VST",
+            "LYNX-bridge32.exe --scan-one VST C:\\x.dll",
+        ] {
+            let mut machine = BridgeMachine::from_command_line(line);
+            assert_eq!(machine.mode, BridgeMode::Usage, "{line}");
+            assert_eq!(machine.start(), BridgeAction::None, "{line}");
+            assert_eq!(machine.exit_code(), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn scan_one_takes_the_first_flag_and_ignores_extra_arguments() {
+        let mut machine = BridgeMachine::from_command_line(
+            "LYNX-bridge32.exe --scan-one VST3 a.dll out.xml extra --scan-one VST b.dll other.xml",
+        );
+        assert_eq!(
+            machine.start(),
+            BridgeAction::Scan { format: "VST3".into(), file: "a.dll".into(), result: "out.xml".into() }
+        );
+        // quoted arguments lose their quotes, spaces included
+        let mut machine = BridgeMachine::from_command_line(
+            "LYNX-bridge32.exe --scan-one VST3 \"C:\\Program Files\\a.dll\" \"out file.xml\"",
+        );
+        assert_eq!(
+            machine.start(),
+            BridgeAction::Scan {
+                format: "VST3".into(),
+                file: "C:\\Program Files\\a.dll".into(),
+                result: "out file.xml".into()
+            }
+        );
+        // the flag must be a token of its own: inside a quoted argument it is not one
+        let machine = BridgeMachine::from_command_line("LYNX-bridge32.exe \"--scan-one VST a b\"");
+        assert!(matches!(machine.mode, BridgeMode::PluginHost { .. }));
+    }
+
+    #[test]
+    fn the_state_machine_exit_codes_follow_the_cpp() {
+        // scan-one: the answer is written, then the process ends with 0
+        let mut machine = BridgeMachine::from_command_line("LYNX-bridge32.exe --scan-one VST a.dll out.xml");
+        assert_eq!(machine.exit_code(), None);
+        machine.start();
+        assert_eq!(machine.scan_finished(), BridgeAction::Terminate(0));
+        assert_eq!(machine.exit_code(), Some(0));
+        assert_eq!(machine.scan_finished(), BridgeAction::None); // finished stays finished
+        assert_eq!(machine.start(), BridgeAction::None);
+
+        // plugin host: 0 when the worker returns, 2 when it fails
+        let mut machine = BridgeMachine::from_command_line("LYNX-bridge32.exe --plugin-host");
+        machine.start();
+        assert_eq!(machine.sandbox_finished(true), BridgeAction::Terminate(0));
+        assert_eq!(machine.exit_code(), Some(0));
+
+        let mut machine = BridgeMachine::from_command_line("LYNX-bridge32.exe --plugin-host");
+        machine.start();
+        assert_eq!(machine.sandbox_finished(false), BridgeAction::Terminate(2));
+        assert_eq!(machine.exit_code(), Some(2));
+        assert_eq!(machine.sandbox_finished(true), BridgeAction::None);
+
+        // shutdown before any work ends quietly with 0
+        let mut machine = BridgeMachine::from_command_line("LYNX-bridge32.exe --plugin-host");
+        assert_eq!(machine.shutdown(), BridgeAction::Terminate(0));
+        assert_eq!(machine.exit_code(), Some(0));
+
+        // an empty command line is still the plugin host's
+        let mut machine = BridgeMachine::from_command_line("");
+        assert_eq!(machine.start(), BridgeAction::RunSandbox(String::new()));
+    }
+
+    #[test]
+    fn sandboxhost_open_reports_a_missing_format() {
+        let manager = FormatManager::new();
+        let err = open(&manager, &desc("synth", "VST", "s.vst"), 48000.0, 512).err().unwrap();
+        assert_eq!(err, "no plugin format named VST");
+    }
+
+    #[test]
+    fn sandboxhost_prepare_uses_stereo_and_disables_side_inputs() {
+        let mut plugin = FakeInstance {
+            layout: BusLayout {
+                inputs: vec![ChannelSet::canonical(1), ChannelSet::canonical(2)],
+                outputs: vec![ChannelSet::canonical(1)],
+            },
+            ..Default::default()
+        };
+        prepare(&mut plugin, 44100.0, 256);
+        assert_eq!(plugin.prepared, Some((44100.0, 256)));
+        assert_eq!(plugin.layout.outputs[0], ChannelSet::canonical(2));
+        assert_eq!(plugin.layout.inputs[0], ChannelSet::canonical(2));
+        assert_eq!(plugin.layout.inputs[1], ChannelSet::canonical(0)); // no side input over the bridge
+
+        // a plugin that needs its side input keeps the full layout
+        let mut plugin = FakeInstance {
+            layout: BusLayout {
+                inputs: vec![ChannelSet::canonical(1), ChannelSet::canonical(2)],
+                outputs: vec![ChannelSet::canonical(1)],
+            },
+            needs_side_input: true,
+            ..Default::default()
+        };
+        prepare(&mut plugin, 96000.0, 4096);
+        assert_eq!(plugin.prepared, Some((96000.0, 4096)));
+        assert_eq!(plugin.layout.inputs[0], ChannelSet::canonical(2));
+        assert_eq!(plugin.layout.inputs[1], ChannelSet::canonical(2));
+    }
+
+    #[test]
+    fn sandboxhost_capture_state_is_base64() {
+        let mut plugin = FakeInstance::default();
+        assert_eq!(capture_state(&plugin), ""); // empty state -> empty base64
+        plugin.set_state_information(b"LXV2\x00\x01");
+        assert_eq!(capture_state(&plugin), crate::base64::encode(b"LXV2\x00\x01"));
+    }
+
+    #[test]
+    fn scan_one_file_with_a_missing_plugin_or_format_writes_an_empty_tree() {
+        let mut host = PluginHost::new();
+        host.add_format(Box::new(FakeFormat { name: "VST", descriptions: vec![desc("synth", "VST", "s.vst")] }));
+        let out = std::env::temp_dir().join(format!("lynx-bridge-scanone-empty-{}.xml", std::process::id()));
+
+        // a plugin path the format does not know: no types, but the answer file is still written
+        assert_eq!(scan_one_file(&host, "VST", "missing.dll", &out).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<PLUGINS/>");
+
+        // an unknown format name: same
+        assert_eq!(scan_one_file(&host, "VST3", "s.vst", &out).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "<PLUGINS/>");
+        let _ = std::fs::remove_file(&out);
+
+        // an output path that cannot be written is an error, not a silent success
+        let missing = std::env::temp_dir()
+            .join(format!("lynx-bridge-no-such-dir-{}", std::process::id()))
+            .join("out.xml");
+        assert!(scan_one_file(&host, "VST", "s.vst", &missing).is_err());
+    }
+
+    #[test]
+    fn scan_one_file_escapes_the_description_xml() {
+        let mut host = PluginHost::new();
+        host.add_format(Box::new(FakeFormat {
+            name: "VST",
+            descriptions: vec![desc("A & B <x>", "VST", "odd&name.vst")],
+        }));
+        let out = std::env::temp_dir().join(format!("lynx-bridge-scanone-escape-{}.xml", std::process::id()));
+        assert_eq!(scan_one_file(&host, "VST", "odd&name.vst", &out).unwrap(), 1);
+        let text = std::fs::read_to_string(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let found = crate::plugin::parse_scan_result(&text).unwrap();
+        assert_eq!(found[0].name, "A & B <x>");
+        assert_eq!(found[0].file_or_identifier, "odd&name.vst");
     }
 
     #[test]

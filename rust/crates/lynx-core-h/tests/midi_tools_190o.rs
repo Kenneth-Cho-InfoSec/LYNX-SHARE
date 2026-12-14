@@ -127,14 +127,14 @@ fn live_scales_and_the_project_key() {
 fn mt190o_span_strum_recombine_arp_connect_extras() {
     use lynx_core_h::midi_tools::{
         arpeggiate, arpeggiate_style_name, connect, recombine, strum, strum_curve,
-        ArpeggiateOptions, ConnectOptions, RecombineDimension, RecombineOptions, SpanMode,
+        ArpeggiateOptions, ConnectOptions, RecombineOptions,
         StrumOptions, PPQ,
     };
 
     // Span offset + min-1-tick clamp
-    let longer = SpanOptions { mode: SpanMode::Tenuto, offset: 0.5 };
+    let longer = SpanOptions { mode: SpanOptions::MODE_TENUTO, offset: 0.5, ..Default::default() };
     assert_eq!(span(input(), &longer, GRID)[3].length, PPQ / 2 + GRID / 2);
-    let shorter = SpanOptions { mode: SpanMode::Staccato, offset: -1.0 };
+    let shorter = SpanOptions { mode: SpanOptions::MODE_STACCATO, offset: -1.0, ..Default::default() };
     assert_eq!(span(input(), &shorter, GRID)[0].length, 1);
 
     // Strum curve & 5-note / single-note checks
@@ -148,7 +148,7 @@ fn mt190o_span_strum_recombine_arp_connect_extras() {
     assert!((strum_curve(5.0 / 6.0, -0.5) - share(0.126719)).abs() < 5e-6);
     assert_eq!(strum_curve(0.3, 0.0), 0.3);
     assert!(same(
-        &strum(vec![note(1.0, 62, 0.5, 80.0)], &StrumOptions { low: 1.0, high: 1.0, tension: 0.5 }, GRID),
+        &strum(vec![note(1.0, 62, 0.5, 80)], &StrumOptions { low: 1.0, high: 1.0, tension: 0.5 }, GRID),
         &[(1.0, 62, 0.5, 80.0)]
     ));
 
@@ -161,10 +161,10 @@ fn mt190o_span_strum_recombine_arp_connect_extras() {
             (1.0, 62, 0.5, 80.0), (2.0, 65, 0.5, 90.0), (2.5, 69, 0.25, 70.0), (3.0, 72, 1.0, 110.0),
         ]
     ));
-    o = RecombineOptions { mirror: true, dimension: RecombineDimension::Velocity, ..Default::default() };
+    o = RecombineOptions { mirror: true, dimension: RecombineOptions::VELOCITY, ..Default::default() };
     let mirrored = recombine(input(), &o, GRID);
     assert!((mirrored[0].velocity * 127.0 - 110.0).abs() < 0.01 && (mirrored[6].velocity * 127.0 - 100.0).abs() < 0.01);
-    o.dimension = RecombineDimension::Pitch;
+    o.dimension = RecombineOptions::PITCH;
     let pitches = recombine(input(), &o, GRID);
     assert_eq!((pitches[0].key, pitches[1].key, pitches[2].key, pitches[3].key, pitches[6].key), (65, 69, 72, 62, 60));
     o = RecombineOptions { shuffle: true, ..Default::default() };
@@ -181,7 +181,7 @@ fn mt190o_span_strum_recombine_arp_connect_extras() {
         assert!(!arpeggiate_style_name(style).is_empty());
     }
     let longer_arp = ArpeggiateOptions { gate: 1.5, distance: 60, ..Default::default() };
-    let arp_out = arpeggiate(vec![note(0.0, 72, 1.0, 100.0)], &longer_arp);
+    let arp_out = arpeggiate(vec![note(0.0, 72, 1.0, 100)], &longer_arp);
     assert_eq!(arp_out.len(), 3);
     assert_eq!(arp_out[0].length, PPQ * 3 / 16);
 

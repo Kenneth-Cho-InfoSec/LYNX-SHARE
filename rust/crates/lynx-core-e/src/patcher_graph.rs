@@ -56,7 +56,6 @@ pub trait Effect {
         0.0
     }
     fn set_song_position(&mut self, _ticks: f64) {}
-    fn set_song_position(&mut self, _ticks: f64) {}
     fn set_playing(&mut self, _playing: bool) {}
     /// Sidechain input for the next process(): another track's output, or None if silent.
     fn set_sidechain(&mut self, _left: Option<&[f32]>, _right: Option<&[f32]>) {}

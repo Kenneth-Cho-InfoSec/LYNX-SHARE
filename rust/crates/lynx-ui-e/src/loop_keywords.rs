@@ -45,7 +45,7 @@ fn interleave() -> Vec<Keyword> {
     for cols in [INSTRUMENT_COLUMNS, GENRE_COLUMNS, DESCRIPTOR_COLUMNS] {
         let rows = cols.iter().map(|c| c.len()).max().unwrap_or(0);
         for r in 0..rows {
-            for c in *cols {
+            for &c in cols {
                 if r < c.len() {
                     out.push(c[r]);
                 }
@@ -223,6 +223,7 @@ pub fn keywords_of_words(w: &[String]) -> BTreeSet<String> {
     let implied: Vec<&'static str> = out
         .iter()
         .flat_map(|id| find(id).map_or(&[][..], |k| k.also))
+        .copied()
         .collect();
     for a in implied {
         out.insert(a.to_string());

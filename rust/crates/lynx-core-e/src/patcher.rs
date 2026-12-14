@@ -2,14 +2,10 @@
 //! Port of the model half of `core/Patcher.{h,cpp}`; the graph's DSP stays in the dsp crates.
 //!
 //! Documented boundaries (the C++ helper is not in lynx-core / this crate):
-//! - VFX node ports (`vfx::kindOf`, `outputCount`, `outputsShown`, `script::describe`) need
-//!   lynx-fx's VFX state parser; a VFX node is treated as an ordinary node here.
-//! - `parseKeyboardController` (FlSynths.h) is not ported: a Controller node reports the Envelope
-//!   Controller's 8 outputs.
+//! - `script::describe` (VfxScript) runs the script's `createDialog` on the Python thread, so a
+//!   Script node's control outputs are not counted here (0); every other VFX port rule is ported.
 //! - `effectInfo(kind).name` (the effect registry) is not in lynx-core: a built-in node without a
 //!   label is named by its `EffectKind` variant.
-//! - `sameEffectSetup`'s Hardware Insert round trip and Atrium dense check are left out (their
-//!   parameter tables live with the effects).
 
 use lynx_core::song::{
     BusHead, ChannelDef, EffectKind, InstrumentKind, PatchNode, PatchParam, PatchWire, PatchWireKind, PatcherDoc,
@@ -38,6 +34,127 @@ impl Default for NodePorts {
 const FS_OUTPUT_LOW: usize = 26;
 const FS_OUTPUT_MID: usize = 27;
 const FS_OUTPUT_HIGH: usize = 28;
+
+// --- VFX (core/Vfx.h/Vfx.cpp, the pure header/count half) -------------------------------------
+// The kind/state the header half needs; the processors themselves live in the dsp crates.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfxKind {
+    KeyMapper,
+    ColorMapper,
+    Envelope,
+    KeyboardSplitter,
+    LevelScaler,
+    Sequencer,
+    Script,
+}
+
+pub const VFX_KIND_COUNT: usize = 7;
+pub const VFX_ALL_KINDS: [VfxKind; VFX_KIND_COUNT] = [
+    VfxKind::ColorMapper,
+    VfxKind::Envelope,
+    VfxKind::KeyMapper,
+    VfxKind::KeyboardSplitter,
+    VfxKind::LevelScaler,
+    VfxKind::Script,
+    VfxKind::Sequencer,
+];
+
+impl VfxKind {
+    pub fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(VfxKind::KeyMapper),
+            1 => Some(VfxKind::ColorMapper),
+            2 => Some(VfxKind::Envelope),
+            3 => Some(VfxKind::KeyboardSplitter),
+            4 => Some(VfxKind::LevelScaler),
+            5 => Some(VfxKind::Sequencer),
+            6 => Some(VfxKind::Script),
+            _ => None,
+        }
+    }
+    pub fn index(self) -> u32 {
+        self as u32
+    }
+    // FL's plugin name ("VFX Key Mapper"), which LYNX shows too (Vfx.cpp flName)
+    pub fn fl_name(self) -> &'static str {
+        match self {
+            VfxKind::KeyMapper => "VFX Key Mapper",
+            VfxKind::ColorMapper => "VFX Color Mapper",
+            VfxKind::Envelope => "VFX Envelope",
+            VfxKind::KeyboardSplitter => "VFX Keyboard Splitter",
+            VfxKind::LevelScaler => "VFX Level Scaler",
+            VfxKind::Sequencer => "VFX Sequencer",
+            VfxKind::Script => "VFX Script",
+        }
+    }
+    // How many voice outputs it has, and how many FL shows by default (Vfx.cpp)
+    pub fn output_count(self) -> i32 {
+        match self {
+            VfxKind::ColorMapper | VfxKind::KeyboardSplitter | VfxKind::Script => 16,
+            _ => 1,
+        }
+    }
+    pub fn outputs_shown(self) -> i32 {
+        match self {
+            VfxKind::ColorMapper | VfxKind::KeyboardSplitter => 4,
+            _ => 1,
+        }
+    }
+    pub fn output_name(self, output: i32) -> String {
+        match self {
+            VfxKind::ColorMapper => format!("Voice {}", output + 1),
+            VfxKind::KeyboardSplitter => format!("Zone {}", output + 1),
+            VfxKind::Script => format!("Voice output {}", output + 1), // (FL's pin names)
+            _ => "Voice output".to_string(),
+        }
+    }
+}
+
+pub fn vfx_kind_of_fl_name(name: &str) -> Option<VfxKind> {
+    VFX_ALL_KINDS.into_iter().find(|&k| k.fl_name().eq_ignore_ascii_case(name))
+}
+
+// LYNX's channel state: "LVFX", the kind, the output MIDI port, the editor tag, then FL's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VfxState {
+    pub kind: VfxKind,
+    pub port: i32,
+    pub tag: u32,
+    pub fl: Vec<u8>,
+}
+
+const VFX_LYNX_MAGIC: u32 = 0x5846_564c; // "LVFX" (Vfx.cpp)
+
+pub fn vfx_read_state(plugin_state: &[u8]) -> Option<VfxState> {
+    if plugin_state.len() < 16 {
+        return None;
+    }
+    let u32_at = |i: usize| u32::from_le_bytes(plugin_state[i..i + 4].try_into().unwrap());
+    if u32_at(0) != VFX_LYNX_MAGIC {
+        return None;
+    }
+    let kind = VfxKind::from_index(u32_at(4))?;
+    let port = (u32_at(8) as i32).clamp(0, 255);
+    Some(VfxState { kind, port, tag: u32_at(12), fl: plugin_state[16..].to_vec() })
+}
+
+pub fn vfx_write_state(state: &VfxState) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + state.fl.len());
+    out.extend_from_slice(&VFX_LYNX_MAGIC.to_le_bytes());
+    out.extend_from_slice(&state.kind.index().to_le_bytes());
+    out.extend_from_slice(&state.port.to_le_bytes());
+    out.extend_from_slice(&state.tag.to_le_bytes());
+    out.extend_from_slice(&state.fl);
+    out
+}
+
+pub fn vfx_kind_of(channel: &ChannelDef) -> Option<VfxKind> {
+    if channel.instrument != InstrumentKind::Vfx {
+        return None;
+    }
+    vfx_read_state(channel.plugin_state.as_slice()).map(|s| s.kind)
+}
 
 // XyController.h: X-Y has 2 axes, X-Y-Z 3.
 fn xy_axes(kind: EffectKind) -> i32 {
@@ -73,8 +190,8 @@ pub fn node_ports(node: &PatchNode) -> NodePorts {
         p.audio_ins = 0;
         p.midi_in = true;
         if node.channel.instrument == InstrumentKind::Controller {
-            // Envelope Controller: 8 outputs (a Keyboard Controller: 1; its state parser is not ported)
-            p.control_outs = 8;
+            // Envelope Controller: 8 outputs; Keyboard Controller: 1 (Patcher.cpp nodePorts)
+            p.control_outs = if lynx_core_d::flsytrus::parse_keyboard_controller(&node.channel.controller_state).is_some() { 1 } else { 8 };
         }
         if node.channel.instrument == InstrumentKind::Dashboard {
             // one per control (an XY pad: two)
@@ -94,6 +211,13 @@ pub fn node_ports(node: &PatchNode) -> NodePorts {
             InstrumentKind::MidiOut | InstrumentKind::Plugin | InstrumentKind::Layer
         );
         p.midi_outs = if p.midi_out { 1 } else { 0 };
+        if let Some(kind) = vfx_kind_of(&node.channel) {
+            // a VFX node: voices in, voices out (Patcher.cpp nodePorts, round 164b);
+            // a Script node's control outputs need script::describe (Python thread): left 0
+            p.audio_outs = 0;
+            p.midi_out = true;
+            p.midi_outs = kind.output_count();
+        }
         if node.channel.instrument == InstrumentKind::Patcher {
             p.audio_outs = 1 + node.channel.patcher.output_tracks.len() as i32;
         }
@@ -131,13 +255,21 @@ fn same_effect_setup(a: &lynx_core::song::EffectSlot, b: &lynx_core::song::Effec
     if a.kind == EffectKind::Patcher {
         return same_structure(&a.patcher, &b.patcher);
     }
+    // HardwareInsert.h: roundTrip = 8; its round trip is its latency (Patcher.cpp sameEffectSetup)
+    if a.kind == EffectKind::HardwareInsert {
+        return a.params[8] == b.params[8];
+    }
+    // LynxVerbs.h atrium::reaLaw = paramCount(23) + 1 = 24; atriumDense = params[reaLaw] >= 0.5
+    if a.kind == EffectKind::Atrium {
+        return (a.params[24] >= 0.5) == (b.params[24] >= 0.5);
+    }
     true
 }
 
 fn same_instrument_setup(a: &ChannelDef, b: &ChannelDef) -> bool {
     if a.instrument == InstrumentKind::Vfx || b.instrument == InstrumentKind::Vfx {
-        // a VFX node takes new settings while it runs: only its kind is structure
-        return a.instrument == b.instrument;
+        // a VFX node takes new settings while it runs: only its kind is structure (Patcher.cpp)
+        return a.instrument == b.instrument && vfx_kind_of(a) == vfx_kind_of(b);
     }
     if a.instrument != b.instrument {
         return false;
@@ -156,7 +288,11 @@ fn same_instrument_setup(a: &ChannelDef, b: &ChannelDef) -> bool {
                 && a.sampler.pitch == b.sampler.pitch
                 && a.misc.root_note == b.misc.root_note
         }
-        InstrumentKind::Controller => a.controller_state.is_empty() == b.controller_state.is_empty(),
+        // a Keyboard Controller has 1 output, an Envelope Controller 8 (Patcher.cpp sameInstrumentSetup)
+        InstrumentKind::Controller => {
+            lynx_core_d::flsytrus::parse_keyboard_controller(&a.controller_state).is_some()
+                == lynx_core_d::flsytrus::parse_keyboard_controller(&b.controller_state).is_some()
+        }
         InstrumentKind::Sampler | InstrumentKind::AudioClip | InstrumentKind::Flkeys => {
             a.sample_path == b.sample_path
                 && a.zones == b.zones
@@ -573,12 +709,44 @@ pub fn shown_to_midi_ports(doc: &PatcherDoc) -> Vec<i32> {
     ports
 }
 
-// The voice outputs a VFX node shows (the VFX branch needs lynx-fx's state parser).
+// The voice outputs a node shows (Patcher.cpp shownMidiOutputs: a VFX node's shown count
+// grows to cover its highest cabled output, clamped to its output count).
 pub fn shown_midi_outputs(doc: &PatcherDoc, node: i32) -> i32 {
     if node < 0 || node >= doc.nodes.size() as i32 {
         return 0;
     }
-    node_ports(&doc.nodes[node as usize]).midi_outs
+    let ports = node_ports(&doc.nodes[node as usize]);
+    let Some(kind) = vfx_kind_of(&doc.nodes[node as usize].channel) else {
+        return ports.midi_outs;
+    };
+    let highest = doc
+        .wires
+        .iter()
+        .filter(|w| w.kind == PatchWireKind::Midi && w.from == node)
+        .map(|w| w.from_port)
+        .max()
+        .unwrap_or(-1);
+    kind.outputs_shown().max(highest + 2).clamp(1, ports.midi_outs)
+}
+
+// The "To LYNX SHARE" MIDI ports a VFX node is cabled to (Patcher.cpp vfxHostPorts).
+pub fn vfx_host_ports(doc: &PatcherDoc) -> Vec<i32> {
+    let mut ports = Vec::new();
+    for w in &doc.wires {
+        if w.kind == PatchWireKind::Midi
+            && w.enabled
+            && w.to == PATCH_TO_HOST
+            && w.to_port >= 0
+            && w.to_port < PATCH_MIDI_PORTS
+            && w.from >= 0
+            && w.from < doc.nodes.size() as i32
+            && doc.nodes[w.from as usize].generator
+            && vfx_kind_of(&doc.nodes[w.from as usize].channel).is_some()
+        {
+            add_sorted(&mut ports, w.to_port);
+        }
+    }
+    ports
 }
 
 pub fn from_notes_shown(doc: &PatcherDoc, generator: bool) -> bool {
@@ -816,5 +984,144 @@ mod tests {
         assert!(with_port != small);
         assert_eq!(with_port.nodes[0].param_outs, vec![3]);
         assert!(same_structure(&with_port, &small));
+    }
+
+    fn effect_node(kind: EffectKind) -> PatchNode {
+        PatchNode { effect: EffectSlot { kind, ..Default::default() }, ..Default::default() }
+    }
+
+    // tests/Patcher162Tests.inc: patcher_controller_nodes_have_their_outputs
+    // (an Envelope Controller state is not a Keyboard Controller state, so it keeps 8 outputs)
+    #[test]
+    fn patcher_controller_nodes_have_their_outputs() {
+        let mut ec = generator_node(InstrumentKind::Controller);
+        ec.channel.controller_state = b"LYEC\x02".to_vec();
+        let ports = node_ports(&ec);
+        assert_eq!(ports.control_outs, 8);
+        assert!(ports.midi_in && ports.audio_outs == 0);
+        ec.channel.controller_state = lynx_core_d::flsytrus::default_keyboard_controller();
+        assert_eq!(node_ports(&ec).control_outs, 1);
+    }
+
+    // tests/Patch165Tests.inc: patch165_round_trip_is_structure_inside_a_patcher (model half:
+    // the graph rebuild / latency half needs the DSP factories)
+    #[test]
+    fn patch165_round_trip_is_structure_inside_a_patcher() {
+        let mut a = PatcherDoc::default();
+        a.nodes.push(effect_node(EffectKind::HardwareInsert));
+        a.nodes[0].effect.params[8] = 300.0 / 65536.0; // hwinsert::roundTripValue(300)
+        let mut b = a.clone();
+        b.nodes[0].effect.params[9] = 1.0; // ping: a momentary button, taken live
+        b.nodes[0].effect.params[0] = 0.3; // send gain: taken live
+        assert!(same_structure(&a, &b));
+        b.nodes[0].effect.params[8] = 301.0 / 65536.0;
+        assert!(!same_structure(&a, &b));
+    }
+
+    // tests/Patcher164fTests.inc: patcher164f_engine_edits_keep_the_running_node
+    // (an Envelope Controller turned into a Keyboard Controller is built again; values are not)
+    #[test]
+    fn patcher164f_controller_kind_is_structure() {
+        let mut a = PatcherDoc::default();
+        let mut ec = generator_node(InstrumentKind::Controller);
+        ec.channel.controller_state = b"LYEC\x02".to_vec();
+        a.nodes.push(ec);
+        let mut b = a.clone();
+        b.nodes[0].channel.controller_state = lynx_core_d::flsytrus::default_keyboard_controller();
+        assert!(!same_structure(&a, &b));
+        let mut c = b.clone();
+        c.nodes[0].channel.controller_state[12] = 77; // another key value: same kind, same structure
+        assert!(same_structure(&b, &c));
+    }
+
+    // tests/Leftovers190nrTests.inc (atriumDense): only the dense switch is structure
+    #[test]
+    fn atrium_dense_switch_is_structure() {
+        let mut a = PatcherDoc::default();
+        a.nodes.push(effect_node(EffectKind::Atrium));
+        a.nodes[0].effect.params[24] = 0.4; // atrium::reaLaw below the dense threshold
+        let mut b = a.clone();
+        b.nodes[0].effect.params[24] = 0.6;
+        assert!(!same_structure(&a, &b));
+        b.nodes[0].effect.params[24] = 1.0;
+        b.nodes[0].effect.params[0] = 0.25; // any other parameter is taken live
+        assert!(!same_structure(&a, &b)); // (a is light, b is dense)
+        a.nodes[0].effect.params[24] = 0.9;
+        assert!(same_structure(&a, &b));
+    }
+
+    fn vfx_node(kind: VfxKind, fl: &[u8]) -> PatchNode {
+        let mut n = generator_node(InstrumentKind::Vfx);
+        let s = VfxState { kind, port: 0, tag: 0, fl: fl.to_vec() };
+        n.channel.plugin_state = lynx_core::cowvector::CowVector::from_vec(vfx_write_state(&s));
+        n
+    }
+
+    // tests/Vfx164Tests.inc: vfx_names_and_state_round_trip
+    #[test]
+    fn vfx_names_and_state_round_trip() {
+        for &k in &VFX_ALL_KINDS {
+            assert_eq!(vfx_kind_of_fl_name(k.fl_name()), Some(k));
+            let s = VfxState { kind: k, port: 7, tag: 0, fl: vec![1, 2, 3] };
+            assert_eq!(vfx_read_state(&vfx_write_state(&s)), Some(s));
+        }
+        assert_eq!(vfx_kind_of_fl_name("vfx key mapper"), Some(VfxKind::KeyMapper));
+        assert_eq!(vfx_kind_of_fl_name("Fruity Delay 3"), None);
+        assert_eq!(vfx_read_state(&[1, 2, 3, 4, 5]), None);
+        // output counts / shown counts / pin names (Vfx.cpp)
+        assert_eq!(VfxKind::ColorMapper.output_count(), 16);
+        assert_eq!(VfxKind::KeyMapper.output_count(), 1);
+        assert_eq!(VfxKind::KeyboardSplitter.outputs_shown(), 4);
+        assert_eq!(VfxKind::Script.outputs_shown(), 1);
+        assert_eq!(VfxKind::ColorMapper.output_name(1), "Voice 2");
+        assert_eq!(VfxKind::KeyboardSplitter.output_name(1), "Zone 2");
+        assert_eq!(VfxKind::Script.output_name(1), "Voice output 2");
+        assert_eq!(VfxKind::Envelope.output_name(0), "Voice output");
+    }
+
+    // tests/Vfx164Tests.inc: vfx_color_mapper_node_splits_colours_over_its_outputs (ports half)
+    #[test]
+    fn vfx_node_ports_and_shown_outputs() {
+        let mut doc = PatcherDoc::default();
+        doc.nodes.push(vfx_node(VfxKind::ColorMapper, &[]));
+        let ports = node_ports(&doc.nodes[0]);
+        assert!(ports.midi_in && ports.midi_out && ports.midi_outs == 16 && ports.audio_outs == 0);
+        assert_eq!(shown_midi_outputs(&doc, 0), 4);
+        // a cable from output 5 shows at least 7, still clamped to the kind's count
+        doc.wires.push(midi(0, 5, PATCH_TO_HOST, 3));
+        assert_eq!(shown_midi_outputs(&doc, 0), 7);
+        doc.wires[0].from_port = 99;
+        assert_eq!(shown_midi_outputs(&doc, 0), 16);
+        // a non-VFX channel has no VFX kind, and a VFX-state-less node is an ordinary node
+        assert_eq!(vfx_kind_of(&generator_node(InstrumentKind::Vfx).channel), None);
+        assert_eq!(vfx_kind_of(&generator_node(InstrumentKind::Synth).channel), None);
+        assert_eq!(shown_midi_outputs(&doc, 9), 0);
+    }
+
+    // Patcher.cpp vfxHostPorts: enabled cables from a VFX node to "To LYNX SHARE" ports
+    #[test]
+    fn vfx_host_ports_of() {
+        let mut doc = PatcherDoc::default();
+        doc.nodes.push(vfx_node(VfxKind::KeyMapper, &[]));
+        doc.nodes.push(generator_node(InstrumentKind::Synth));
+        let on = |from, to_port| PatchWire { kind: PatchWireKind::Midi, enabled: true, from, to: PATCH_TO_HOST, to_port, ..Default::default() };
+        doc.wires = vec![on(0, 3), on(0, 3)];
+        doc.wires.push(PatchWire { enabled: false, ..on(0, 5) }); // disabled: out
+        doc.wires.push(on(1, 7)); // not a VFX node: out
+        doc.wires.push(on(0, PATCH_MIDI_PORTS)); // out of range: out
+        assert_eq!(vfx_host_ports(&doc), vec![3]);
+    }
+
+    // tests/Vfx164Tests.inc: vfx_node_in_a_patcher_plays_its_instruments (structure half:
+    // its kind is structure, its settings are not)
+    #[test]
+    fn vfx_kind_is_structure_settings_are_not() {
+        let mut a = PatcherDoc::default();
+        a.nodes.push(vfx_node(VfxKind::KeyMapper, &[1, 2, 3]));
+        let mut b = a.clone();
+        b.nodes[0] = vfx_node(VfxKind::KeyMapper, &[9, 9]);
+        assert!(same_structure(&a, &b));
+        b.nodes[0] = vfx_node(VfxKind::Envelope, &[1, 2, 3]);
+        assert!(!same_structure(&a, &b));
     }
 }

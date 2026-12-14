@@ -97,11 +97,27 @@ mod tests {
     fn q5fix190rs_selection_kept_by_content_over_undo_of_a_move() {
         let original = note_keys(&[0, 96, 192, 288, 384, 480, 576, 672]);
         let mut moved = original.clone();
-        moved[3].start += 336; // 288 -> 624
-        moved[4].start += 336; // 384 -> 720
-        // simulate sortTracking result: moved notes end up at indices 5 and 7
-        let tracked = vec![5usize, 7];
-        // remap selected in moved back to original
+        let mut tracked: Vec<usize> = vec![3, 4];
+        moved[3].start += 336; // 288 -> 624, 384 -> 720: past the note at 576
+        moved[4].start += 336;
+        // sortTracking (by key) and track the selection, like the C++ test
+        {
+            let mut order: Vec<usize> = (0..moved.len()).collect();
+            order.sort_by(|&a, &b| moved[a].cmp(&moved[b]));
+            let mut new_index = vec![0usize; order.len()];
+            let mut sorted = Vec::with_capacity(order.len());
+            for (j, &old) in order.iter().enumerate() {
+                new_index[old] = j;
+                sorted.push(moved[old].clone());
+            }
+            moved = sorted;
+            for t in tracked.iter_mut() {
+                *t = new_index[*t];
+            }
+        }
+        assert_eq!(tracked, vec![5usize, 7]); // moved notes now sit at 5 and 7
+
+        // the old rule (by index) would have selected 5 and 7 of the restored pattern: the notes at 480 and 672
         let undone = remap(&moved, &tracked, &original, false);
         assert_eq!(undone, vec![3, 4]);
         let redone = remap(&original, &undone, &moved, false);

@@ -606,4 +606,150 @@ mod tests {
         assert_eq!(back.folder_count(), 0);
         assert!(!back.is_complete("/a"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr44_listing_skips_names_nsstring_rejects_and_keeps_the_rest() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::thread;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn make_file(path: &std::path::Path) -> bool {
+            std::fs::write(path, b"").is_ok()
+        }
+
+        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("lynx_pr44_{}_{}", std::process::id(), uniq));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+
+        let good: Vec<OsString> = vec![
+            OsString::from("kick.wav"),
+            OsString::from(".hidden.wav"),
+            OsString::from_vec(b"Cafe\xCC\x81.wav".to_vec()),
+            OsString::from_vec(b"Caf\xC3\xA9 2.wav".to_vec()),
+            OsString::from_vec(b"\xF0\x9F\x8E\xB9 keys.mid".to_vec()),
+            OsString::from("sub folder"),
+            OsString::from("link to kick.wav"),
+            OsString::from("link to sub"),
+            OsString::from("broken link.wav"),
+        ];
+        let bad: Vec<OsString> = vec![
+            OsString::from_vec(b"\xFF bad.wav".to_vec()),
+            OsString::from_vec(b"caf\xE9.wav".to_vec()),
+            OsString::from_vec(b"\xC0\xAF overlong.wav".to_vec()),
+            OsString::from_vec(b"\xED\xA0\x80 surrogate.wav".to_vec()),
+            OsString::from_vec(b"\xF4\x90\x80\x80 past.wav".to_vec()),
+            OsString::from_vec(b"cut \xE2\x82.wav".to_vec()),
+            OsString::from_vec(b"bad folder \xFE".to_vec()),
+        ];
+
+        assert!(make_file(&dir.join("kick.wav")));
+        assert!(make_file(&dir.join(".hidden.wav")));
+        assert!(make_file(&dir.join(OsString::from_vec(b"Cafe\xCC\x81.wav".to_vec()))));
+        assert!(make_file(&dir.join(OsString::from_vec(b"Caf\xC3\xA9 2.wav".to_vec()))));
+        assert!(make_file(&dir.join(OsString::from_vec(b"\xF0\x9F\x8E\xB9 keys.mid".to_vec()))));
+        std::fs::create_dir(dir.join("sub folder")).unwrap();
+        symlink("kick.wav", dir.join("link to kick.wav")).unwrap();
+        symlink("sub folder", dir.join("link to sub")).unwrap();
+        symlink("nowhere.wav", dir.join("broken link.wav")).unwrap();
+
+        // Linux file systems take every odd name; APFS/HFS+ refuse non-UTF8 with EILSEQ.
+        let mut made = 0i32;
+        let mut refused_other = 0i32;
+        for b in &bad {
+            let p = dir.join(b);
+            let is_dir = b.as_encoded_bytes().starts_with(b"bad folder");
+            let res = if is_dir { std::fs::create_dir(&p) } else { std::fs::write(&p, b"") };
+            match res {
+                Ok(()) => made += 1,
+                Err(e) => {
+                    #[cfg(target_os = "linux")]
+                    const EILSEQ: i32 = 84;
+                    #[cfg(target_os = "macos")]
+                    const EILSEQ: i32 = 92;
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    const EILSEQ: i32 = -1;
+                    if e.raw_os_error() == Some(EILSEQ) { /* fs refused non-UTF8 name */ }
+                    else { refused_other += 1; }
+                }
+            }
+        }
+        assert_eq!(refused_other, 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(made, bad.len() as i32);
+
+        let mut opened = false;
+        let mut skipped = -1;
+        let mut names = list_folder_names(dir.to_str().unwrap(), Some(&mut opened), Some(&mut skipped));
+        names.sort();
+        let mut want: Vec<String> = good
+            .iter()
+            .map(|n| String::from_utf8_lossy(n.as_encoded_bytes()).into_owned())
+            .collect();
+        want.sort();
+        assert!(opened);
+        assert_eq!(skipped, made);
+        assert_eq!(names, want); // no ".", "..", nothing invalid; the NFD name kept byte for byte
+        for n in &names {
+            assert!(is_well_formed_utf8(n.as_bytes()));
+        }
+
+        // a trailing separator is fine too
+        let trailing = format!("{}/", dir.to_string_lossy());
+        assert_eq!(list_folder_names(&trailing, None, None).len(), good.len());
+        // an empty folder
+        let mut opened2 = false;
+        let mut skipped2 = -1;
+        let empty = list_folder_names(dir.join("sub folder").to_str().unwrap(), Some(&mut opened2), Some(&mut skipped2));
+        assert!(empty.is_empty() && opened2 && skipped2 == 0);
+        // a missing folder, a file
+        let mut opened3 = false;
+        assert!(list_folder_names(dir.join("missing").to_str().unwrap(), Some(&mut opened3), None).is_empty() && !opened3);
+        let mut opened4 = false;
+        assert!(list_folder_names(dir.join("kick.wav").to_str().unwrap(), Some(&mut opened4), None).is_empty() && !opened4);
+
+        // a folder that can't be read (no permission): empty, not opened, no crash
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        make_file(&locked.join("inside.wav"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        unsafe extern "C" { fn geteuid() -> u32; }
+        if unsafe { geteuid() } != 0 {
+            let mut opened5 = false;
+            assert!(list_folder_names(locked.to_str().unwrap(), Some(&mut opened5), None).is_empty() && !opened5);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // the background search lists from its own thread while the Browser opens folders: four threads at once
+        let mut threads = Vec::new();
+        let same = std::sync::Arc::new(AtomicI32::new(0));
+        let dir_s = dir.to_string_lossy().into_owned();
+        for _ in 0..4 {
+            let dir_s = dir_s.clone();
+            let want = want.clone();
+            let same = same.clone();
+            threads.push(thread::spawn(move || {
+                for _ in 0..50 {
+                    let mut sk = 0i32;
+                    let mut got = list_folder_names(&dir_s, None, Some(&mut sk));
+                    got.sort();
+                    got.retain(|n| n != "locked");
+                    if got == want && sk == made {
+                        same.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(same.load(Ordering::Relaxed), 200);
+
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

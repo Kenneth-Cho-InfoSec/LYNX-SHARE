@@ -3,13 +3,17 @@
 
 use crate::dsd::{DecimationContext, unpack_dsd_samples};
 use crate::header::{
-    DSD_FLAG, FINAL_BLOCK, HYBRID_FLAG, INITIAL_BLOCK, MONO_FLAG, SRATE_MASK, read_next_header,
-    verify_single_block,
+    DSD_FLAG, FINAL_BLOCK, HYBRID_FLAG, ID_ALT_HEADER, ID_ALT_MD5_CHECKSUM, ID_ALT_TRAILER,
+    ID_MD5_CHECKSUM, ID_RIFF_HEADER, ID_RIFF_TRAILER, INITIAL_BLOCK, MONO_FLAG, SRATE_MASK,
+    read_next_header, verify_single_block,
 };
 use crate::stream::{
-    Context, OPEN_2CH_MAX, OPEN_DSD_AS_PCM, OPEN_DSD_NATIVE, OPEN_NORMALIZE, OPEN_STREAMING,
-    Stream, effective_sample_rate, header_sample_rate, unpack_init, unpack_samples,
+    CONFIG_MD5_CHECKSUM, Context, MAX_WRAPPER_BYTES, OPEN_2CH_MAX, OPEN_ALT_TYPES,
+    OPEN_DSD_AS_PCM, OPEN_DSD_NATIVE, OPEN_EDIT_TAGS, OPEN_NO_CHECKSUM, OPEN_NORMALIZE,
+    OPEN_STREAMING, OPEN_TAGS, OPEN_WRAPPER, Stream, effective_sample_rate, header_sample_rate,
+    read_metadata_buff, unpack_init, unpack_samples,
 };
+use crate::tags::{LoadedTag, load_tag};
 
 pub struct WavpackFile<'a> {
     data: &'a [u8],
@@ -19,6 +23,7 @@ pub struct WavpackFile<'a> {
     corr: &'a [u8],
     corr_pos: usize,
     decimation: Option<DecimationContext>,
+    tag: LoadedTag<'a>,
 }
 
 /// `match_wvc_header()`: 0 = use it, 1 = skip this correction block,
@@ -83,6 +88,106 @@ fn scan_final_index(data: &[u8]) -> Option<i64> {
     }
 
     if seen { Some(final_index) } else { None }
+}
+
+/// `find_sample()`/`find_header()` from `unpack_seek.c`: locate the INITIAL
+/// block whose (rebased) index range contains `sample`, returning its raw
+/// header and byte offset. The C ratio search is replaced by a sequential
+/// header scan over the in-memory slice; both return the same block.
+fn find_block_containing(
+    data: &[u8],
+    sample: i64,
+    initial_index: i64,
+) -> Option<(crate::header::Header, usize)> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (hdr, skipped) = read_next_header(data, pos)?;
+        let hp = pos + skipped;
+        let total = hdr.ck_size as usize + 8;
+        if total < 32 || hp + total > data.len() {
+            return None;
+        }
+        let index = hdr.block_index() - initial_index;
+        if hdr.block_samples != 0
+            && hdr.flags & INITIAL_BLOCK != 0
+            && index <= sample
+            && sample < index + hdr.block_samples as i64
+        {
+            return Some((hdr, hp));
+        }
+        pos = hp + total;
+    }
+    None
+}
+
+/// `seek_eof_information()` (MD5 part): walk every block's metadata for a
+/// 16-byte `ID_MD5_CHECKSUM` (or `ID_ALT_MD5_CHECKSUM` with `OPEN_ALT_TYPES`).
+/// C scans only near EOF on demand; scanning the whole in-memory slice at
+/// open finds the same stored sum. Last one wins, as in `process_metadata`.
+fn scan_md5(data: &[u8], alt_types: bool) -> Option<[u8; 16]> {
+    let mut pos = 0usize;
+    let mut found = None;
+    while pos < data.len() {
+        let Some((hdr, skipped)) = read_next_header(data, pos) else {
+            break;
+        };
+        let hp = pos + skipped;
+        let total = hdr.ck_size as usize + 8;
+        if total < 32 || hp + total > data.len() {
+            break;
+        }
+        let block = &data[hp..hp + total];
+        let mut p = 32usize;
+        while let Some(md) = read_metadata_buff(block, hdr.ck_size, &mut p) {
+            if (md.id == ID_MD5_CHECKSUM || (alt_types && md.id == ID_ALT_MD5_CHECKSUM))
+                && md.data.len() == 16
+            {
+                let mut sum = [0u8; 16];
+                sum.copy_from_slice(md.data);
+                found = Some(sum);
+            }
+        }
+        pos = hp + total;
+    }
+    found
+}
+
+/// `read_wrapper_data()` + `seek_eof_information(get_wrapper)`: collect the
+/// RIFF header/trailer metadata payloads in file order. C captures the
+/// header during open and the trailer only after decoding to EOF (or
+/// `WavpackSeekTrailingWrapper`); scanning the in-memory slice at open
+/// collects both, like `scan_md5`. ALT wrapper ids need `OPEN_ALT_TYPES`,
+/// and nothing is collected without `OPEN_WRAPPER`. The
+/// `wrapper_bytes < MAX_WRAPPER_BYTES` pre-append check is C's.
+fn scan_wrapper(data: &[u8], open_flags: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    if open_flags & OPEN_WRAPPER == 0 {
+        return out;
+    }
+    let alt_types = open_flags & OPEN_ALT_TYPES != 0;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some((hdr, skipped)) = read_next_header(data, pos) else {
+            break;
+        };
+        let hp = pos + skipped;
+        let total = hdr.ck_size as usize + 8;
+        if total < 32 || hp + total > data.len() {
+            break;
+        }
+        let block = &data[hp..hp + total];
+        let mut p = 32usize;
+        while let Some(md) = read_metadata_buff(block, hdr.ck_size, &mut p) {
+            let is_wrapper = md.id == ID_RIFF_HEADER
+                || md.id == ID_RIFF_TRAILER
+                || (alt_types && (md.id == ID_ALT_HEADER || md.id == ID_ALT_TRAILER));
+            if is_wrapper && !md.data.is_empty() && out.len() < MAX_WRAPPER_BYTES {
+                out.extend(md.data);
+            }
+        }
+        pos = hp + total;
+    }
+    out
 }
 
 fn unpack_stream(ctx: &mut Context, s: &mut Stream, buf: &mut [i32], samcnt: u32) {
@@ -170,6 +275,7 @@ impl<'a> WavpackFile<'a> {
             corr: correction,
             corr_pos: 0,
             decimation: None,
+            tag: LoadedTag::default(),
         };
         file.ctx.open_flags = flags;
 
@@ -313,6 +419,24 @@ impl<'a> WavpackFile<'a> {
             }
         }
 
+        // `load_tag()` runs at open only with OPEN_TAGS/OPEN_EDIT_TAGS (C).
+        if file.ctx.open_flags & (OPEN_TAGS | OPEN_EDIT_TAGS) != 0 {
+            if let Some(tag) = load_tag(data) {
+                file.tag = tag;
+            }
+            if file.ctx.open_flags & OPEN_EDIT_TAGS != 0 && !file.tag.editable_tag() {
+                return Err("can't edit tags located at the beginning of files!".into());
+            }
+        }
+
+        file.ctx.wrapper_data = scan_wrapper(data, file.ctx.open_flags);
+
+        if let Some(sum) = scan_md5(data, file.ctx.open_flags & OPEN_ALT_TYPES != 0) {
+            file.ctx.md5_checksum = sum;
+            file.ctx.md5_read = true;
+            file.ctx.config_flags |= CONFIG_MD5_CHECKSUM;
+        }
+
         Ok(file)
     }
 
@@ -356,11 +480,80 @@ impl<'a> WavpackFile<'a> {
     }
 
     pub fn mode(&self) -> i32 {
-        self.ctx.mode()
+        // `WavpackGetMode` tag bits: MODE_VALID_TAG 0x10, MODE_APETAG 0x100.
+        let mut mode = self.ctx.mode();
+        match self.tag.valid_tag() {
+            b'A' => mode |= 0x10 | 0x100,
+            b'T' => mode |= 0x10,
+            _ => {}
+        }
+        mode
+    }
+
+    /// The tag loaded at open (`OPEN_TAGS`/`OPEN_EDIT_TAGS` only), mirroring
+    /// `M_Tag`; empty when tags were not requested or none is present.
+    pub fn tag(&self) -> &LoadedTag<'a> {
+        &self.tag
+    }
+
+    /// `valid_tag()`: `b'A'` for APEv2, `b'T'` for ID3v1, 0 for none.
+    pub fn valid_tag(&self) -> u8 {
+        self.tag.valid_tag()
+    }
+
+    /// `editable_tag()`: false only for a tag found at the start of file.
+    pub fn editable_tag(&self) -> bool {
+        self.tag.editable_tag()
     }
 
     pub fn num_errors(&self) -> u32 {
         self.ctx.crc_errors
+    }
+
+    /// `WavpackGetSampleIndex64()`: current position, or -1 if unknown.
+    pub fn sample_index(&self) -> i64 {
+        self.streams
+            .first()
+            .map(|s| s.sample_index)
+            .unwrap_or(-1)
+    }
+
+    /// `WavpackGetMD5Sum()`: the stored 16-byte MD5 checksum of the decoded
+    /// audio, or `None` when the file carries none. C reads it lazily (after
+    /// the last sample, or via an EOF seek); here it is available at open.
+    pub fn md5_sum(&self) -> Option<[u8; 16]> {
+        if self.ctx.md5_read {
+            Some(self.ctx.md5_checksum)
+        } else {
+            None
+        }
+    }
+
+    /// `WavpackGetWrapperData()`: RIFF header+trailer wrapper bytes in file
+    /// order. Empty unless `OPEN_WRAPPER` was passed (and after
+    /// `free_wrapper`). Unlike C, the trailer is already included at open.
+    pub fn wrapper_data(&self) -> &[u8] {
+        &self.ctx.wrapper_data
+    }
+
+    /// `WavpackGetWrapperBytes()`.
+    pub fn wrapper_bytes(&self) -> u32 {
+        self.ctx.wrapper_data.len() as u32
+    }
+
+    /// `WavpackFreeWrapper()`: drop all captured wrapper data.
+    pub fn free_wrapper(&mut self) {
+        self.ctx.wrapper_data.clear();
+    }
+
+    /// `WavpackGetProgress()`: 0.0 at the start, 1.0 at the end, -1.0 when
+    /// the total sample count is unknown.
+    pub fn progress(&self) -> f64 {
+        if self.ctx.total_samples != -1 && self.ctx.total_samples != 0 {
+            self.sample_index() as f64 / self.ctx.total_samples as f64
+        } else {
+            -1.0
+        }
     }
 
     /// `read_wvc_block()`: fetch the correction block matching stream
@@ -440,6 +633,147 @@ impl<'a> WavpackFile<'a> {
             s.block2buff = None;
         }
         self.streams.truncate(1);
+    }
+
+    /// `WavpackSeekSample()`.
+    pub fn seek_sample(&mut self, sample: u32) -> bool {
+        self.seek_sample64(sample as i64)
+    }
+
+    /// `WavpackSeekSample64()` from `unpack_seek.c`: position the decoder at
+    /// `sample` so the next `unpack_samples` returns that frame. Returns
+    /// `false` for unknown totals, out-of-range targets and streaming mode.
+    /// Unlike C, a failed seek leaves the decoder usable at its old position.
+    pub fn seek_sample64(&mut self, mut sample: i64) -> bool {
+        if self.ctx.total_samples == -1
+            || sample < 0
+            || sample >= self.ctx.total_samples
+            || self.ctx.open_flags & OPEN_STREAMING != 0
+        {
+            return false;
+        }
+
+        // DSD-as-PCM: the decimation filter needs warm-up context, so seek
+        // 16 samples early, reset it there and decode the gap away below.
+        let mut samples_to_decode = 0u32;
+        if self.decimation.is_some() {
+            if sample < 16 {
+                samples_to_decode = sample as u32;
+                sample = 0;
+            } else {
+                samples_to_decode = 16;
+                sample -= 16;
+            }
+        }
+
+        let contains = {
+            let s = &self.streams[0];
+            // An emptied blockbuff (streams freed while probing past EOF)
+            // cannot be re-inited in place; reload the block instead.
+            !s.blockbuff.is_empty()
+                && s.wphdr.block_samples != 0
+                && s.wphdr.flags & INITIAL_BLOCK != 0
+                && sample >= s.wphdr.block_index()
+                && sample < s.wphdr.block_index() + s.wphdr.block_samples as i64
+        };
+
+        if !contains {
+            let Some((mut hdr, hp)) =
+                find_block_containing(self.data, sample, self.ctx.initial_index)
+            else {
+                return false;
+            };
+            let total = hdr.ck_size as usize + 8;
+            if hdr.ck_size & 1 != 0
+                || hdr.ck_size < 24
+                || hdr.ck_size >= 1024 * 1024
+                || total < 32
+                || hp + total > self.data.len()
+            {
+                return false;
+            }
+            let verify = self.ctx.open_flags & OPEN_NO_CHECKSUM == 0;
+            self.free_streams();
+            let block = self.data[hp..hp + total].to_vec();
+            self.pos = hp + total;
+            let ok = verify_single_block(&block, &hdr, verify);
+            self.streams[0].wphdr = hdr;
+            self.streams[0].blockbuff = block;
+            if !ok {
+                // C renders corrupt blocks harmless and continues; a seek
+                // into such a block cannot decode, so report failure.
+                self.streams[0].wphdr.ck_size = 24;
+                self.streams[0].wphdr.block_samples = 0;
+                return false;
+            }
+            hdr.set_block_index(hdr.block_index() - self.ctx.initial_index);
+            self.streams[0].wphdr = hdr;
+            self.streams[0].init_done = false;
+
+            if self.ctx.wvc_flag {
+                self.corr_pos = match find_block_containing(
+                    self.corr,
+                    sample,
+                    self.ctx.initial_index,
+                ) {
+                    Some((_, chp)) => chp,
+                    None => self.corr.len(),
+                };
+                if !self.read_wvc_block(0) {
+                    return false;
+                }
+            }
+
+            {
+                let ctx = &mut self.ctx;
+                let s = &mut self.streams[0];
+                if !unpack_init(ctx, s) {
+                    return false;
+                }
+                s.init_done = true;
+            }
+        }
+
+        // Backward seek inside the loaded block: re-init every stream, as C.
+        if sample < self.streams[0].sample_index {
+            for i in 0..self.streams.len() {
+                let ctx = &mut self.ctx;
+                let s = &mut self.streams[i];
+                if !unpack_init(ctx, s) {
+                    return false;
+                }
+                s.init_done = true;
+            }
+        }
+
+        let skip = sample - self.streams[0].sample_index;
+        if skip < 0 || skip > 131072 {
+            return false;
+        }
+
+        let out_channels = if self.ctx.reduced_channels != 0 {
+            self.ctx.reduced_channels
+        } else {
+            self.ctx.num_channels
+        }
+        .max(1) as usize;
+
+        if skip > 0 {
+            let mut scratch = vec![0i32; skip as usize * out_channels];
+            if self.unpack_samples(&mut scratch, skip as u32) as i64 != skip {
+                return false;
+            }
+        }
+
+        if let Some(dec) = self.decimation.as_mut() {
+            dec.decimate_dsd_reset();
+        }
+        if samples_to_decode > 0 {
+            let mut scratch = vec![0i32; samples_to_decode as usize * out_channels];
+            self.unpack_samples(&mut scratch, samples_to_decode);
+        }
+
+        true
     }
 
     /// `WavpackUnpackSamples()`: decode up to `samples` frames, interleaved.

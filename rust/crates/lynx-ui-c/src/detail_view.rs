@@ -90,7 +90,7 @@ mod tests {
         assert_eq!(height_for(300, PREFERRED_HEIGHT), 180, "60% of 300");
         assert_eq!(height_for(240, PREFERRED_HEIGHT), 144, "60% of 240 (above the 140 floor)");
         assert_eq!(height_for(200, PREFERRED_HEIGHT), 140);
-        assert_eq!(height_for(100, PREFERRED_HEIGHT), 60, "half of 100 is the ceiling of the floor");
+        assert_eq!(height_for(100, PREFERRED_HEIGHT), 140, "the 140 floor still wins below it (DetailView.cpp jlimit)");
         assert_eq!(height_for(1000, 900), 600, "a taller preference stops at 60%");
     }
 

@@ -17,7 +17,11 @@ Crate for the ARA 2 host bookkeeping and the CLAP plugin extensions that were no
     renderers follow);
   - `plan_channels`: the per-document channel sync (keep, create, reset when the sample path changed, remove when no
     longer an ARA channel);
-  - `ara_channels_by_plugin`: the song's ARA channels grouped by plugin, skipping plugins that already failed.
+  - `ara_channels_by_plugin`: the song's ARA channels grouped by plugin, skipping plugins that already failed;
+  - `playhead_time` / `instrument_idle` / `render_block_allowed`: `AraPlayHead::getPosition`'s tempo-map rewrite of
+    the song's seconds/samples (only when the map is not constant and a ppq position exists), and `AraInstrument`'s
+    idle and render guards (no render when stopped with the editor closed, for an empty block, a crashed binding,
+    a held callback lock, or an unprepared binding).
   The ARA SDK / JUCE side (creating the model objects, binding instances, restoring / storing through the document
   controller) is the documented host boundary; the decisions are what this module ports.
 - `clap_ext.rs` - the plugin extensions of `src/plugin/ClapEntry.cpp`:
@@ -39,7 +43,9 @@ Crate for the ARA 2 host bookkeeping and the CLAP plugin extensions that were no
     with `ArchiveReader` / `ArchiveWriter`, `Renderer`, `PluginInstance`, `RegionSequence`, and `Playback`;
   - `MemorySdk` / `MemoryDocument` / `MemoryBinding`: audio sources (with their sample), audio modifications, region
     sequences, playback regions, bound instances (playback and editor renderers, plugin instance), the timeline
-    content readers, the archive reader / writer, analysis state and archive restore / store.
+    content readers, the archive reader / writer, analysis state and archive restore / store. The in-memory readers
+    follow the C++ host interfaces exactly: frames past a sample read as silence, only the sample's channels are
+    written, and only a modification change counts as an edit (the region-change body is empty).
 - `clap_gui.rs` - the GUI extension and host timer / message-loop dispatch of `src/plugin/ClapEntry.cpp` as state
   machines: the native API (win32 / cocoa / x11), create / destroy, size, parent, show / hide, the resize hints, and
   the Linux 16 ms timer with a `Clock` (a `ManualClock` in tests) and `HostTimer` / `MessageQueue` hooks. The
@@ -51,6 +57,21 @@ Crate for the ARA 2 host bookkeeping and the CLAP plugin extensions that were no
   hook, and the channel / effect-slot keep-or-create verdict against `lynx-core`'s `ChannelDef` / `EffectSlot`. A
   fake `RackState` test runs the verdicts over successive builds (first build, reopened project, reordered
   channels, one changed channel, sample rate / ARA link / forced rebuild).
+- `rack_reuse.rs` also ports the hosted-plugin helpers around that branch:
+  - `patcher_hosts_plugins`: whether a Patcher holds a hosted plugin anywhere, nested Patchers included (a
+    Patcher that does is built from nothing at a new sample rate, issue #134);
+  - `patcher_rebuilds_inside`: whether a forced rebuild (`Factories::rebuildPlugin`) touches a plugin in a
+    Patcher, nested ones included (round 190ap);
+  - `forget_hosted_plugin_channel` / `forget_hosted_plugin_slot`: the shape-only edit that makes the next build
+    create one crashed plugin again from the song's saved state, without editing the song (round 190ao,
+    `tests/Reload190aoTests.inc`);
+  - `match_by_instance_with_fresh`: the build's `freshInstances` set over the instance match (a remote reset
+    replaces exactly the devices it names);
+  - `same_branches` / `same_slot_setup` / `same_container`: the parallel-container reuse comparison (the C++
+    `sameBranches` / `sameSlotSetup` / `sameContainer`, REA round 87). A container bakes its children, their
+    settings and its modulation links in when it is built, so a parallel slot keeps its running effect only when
+    all of that is unchanged; editor bookkeeping (title, smart disable, the rest of the hosted plugin's saved
+    state) is not part of it.
 
 ## Skipped as already ported (duplicates)
 
@@ -95,17 +116,24 @@ host should stay in one crate.
 
 ## Tests
 
-`cargo test -p lynx-plugin-e` -> 40 passing:
+`cargo test -p lynx-plugin-e` -> 89 passing:
 
-- ARA model / archives (7): base64 round trip and failures, archive restore with the archive-id fallback,
+- ARA model / archives (9): base64 round trip and failures, archive restore with the archive-id fallback,
   pending-archive merge / replace / output, stretched region properties, region add / update / remove, channel
-  keep / create / reset / remove, channel grouping by plugin.
-- ARA SDK in memory (9): model objects and region sequence per channel, regions and bindings, audio readers at the
-  asked precision, content readers over the timeline, model updates, archive write / read, a bound plugin
+  keep / create / reset / remove, channel grouping by plugin, the playhead's tempo-map rewrite, and the ARA
+  instrument's idle / render guards.
+- ARA SDK in memory (10): model objects and region sequence per channel, regions and bindings, audio readers at the
+  asked precision (silence past the sample, only the sample's channels written), a mono reader, content readers over
+  the timeline, model updates (only a modification change counts as an edit), archive write / read, a bound plugin
   instance, the playback controller, and a whole session over `MemorySdk`.
 - CLAP (13): audio ports, note ports, parameter metadata / text, latency, state save / load, activation, the
   processor listener; GUI state; timer registration; burst limit; drift / catch-up; deferred re-entrancy; an
   unstarted timer and a backwards clock; per-callback burst during catch-up; restart from now.
-- Rack reuse (5): instance-tag matching, the processing options, running-instance / saved-state rules, the
-  channel / slot verdicts, and the fake-rack build sequence.
+- Rack reuse (15): instance-tag matching (and the build's fresh-instance override), the processing options,
+  running-instance / saved-state rules, the channel / slot verdicts, the fake-rack build sequence, a Patcher
+  hosting a plugin (nested included) at a new sample rate, a forced rebuild reaching a Patcher's plugins,
+  forgetting only a hosted plugin, the forget-once-then-keep-again shape sequence, reloading a mixer slot while
+  its neighbours and channels stay, undo after a reload keeping the new instance, a reload starting from the
+  song's saved state while editing only the shape, a container's branch / child / link structure deciding its
+  reuse, and a container child keeping its sound fields but not its labels.
 

@@ -282,6 +282,12 @@ pub fn data_folder(provider: &dyn FileProvider, saved: &str) -> String {
     }
 }
 
+/// True when `path` resolves to BassDrum data (FL table folder) through `provider`.
+/// Mirrors C++ `bassDrumDataUsable`: a usable data source exists.
+pub fn data_usable(provider: &dyn FileProvider, path: &str) -> bool {
+    !data_folder(provider, path).is_empty()
+}
+
 /// The noise sample `name` of `folder` (or LYNX's own noise when the folder is empty), through `provider`.
 pub fn noise_for(provider: &dyn FileProvider, folder: &str, name: &str) -> Option<Wave> {
     if name.is_empty() {
@@ -1435,6 +1441,80 @@ mod tests {
         let tail = &out[2 * 20000..];
         let tail_peak = tail.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
         assert!(tail_peak < peak, "tail {tail_peak} peak {peak}");
+    }
+
+    #[test]
+    fn golden_vector_matches_the_cpp_reference() {
+        // C++ `bassdrum::renderReference`, captured from build-cpp/bassdrumrender with the same input:
+        // FNV-1a over every output sample's bits = 52a287c92083bda5 (24000 samples).
+        // The 80-bit x87 intermediate is only law A's cos/sin; they are cast to f32 and match the f64 path.
+        let table: Vec<f32> = (0..1024).map(|i| ((i as f64 / 1024.0) * TAU).sin() as f32).collect();
+        let state = make_state("");
+        let notes = [RefNote { start: 0, key: 60, ..Default::default() }];
+        let out = render_reference(&state, &notes, 48000.0, 12000, &table, None, 512, false);
+        let mut h: u64 = 1469598103934665603;
+        for f in &out {
+            h ^= f.to_bits() as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        assert_eq!(out.len(), 24000);
+        assert_eq!(format!("{h:016x}"), "52a287c92083bda5");
+    }
+
+    #[test]
+    fn bassdrum_engine_from_the_cpp_reference() {
+        // Port of tests/tests.cpp TEST (bassdrum_engine)'s goldens: the synthetic state, our oscillator
+        // table and pseudo-random noise, three notes at 44.1 kHz in 512-sample host blocks.
+        let table: Vec<f32> = (0..1024)
+            .map(|i| (0.9 * (2.0 * std::f64::consts::PI * i as f64 / 1024.0).sin()
+                + 0.05 * (6.0 * std::f64::consts::PI * i as f64 / 1024.0).sin()) as f32)
+            .collect();
+        let mut noise = Vec::with_capacity(3000);
+        let mut s: u32 = 12345;
+        for _ in 0..3000 {
+            s = s.wrapping_mul(1103515245).wrapping_add(12345) & 0x7fff_ffff;
+            let v = ((s >> 8) % 20001) as i32 - 10000;
+            noise.push(v as f32 * 3.05175781e-05);
+        }
+        let p: [f32; 23] = [
+            0.55, 0.5, 0.6, 0.6, 0.45, 0.1, 0.3, 0.4, 0.3, 0.6, 0.4, 0.65, 0.5, 0.8, 0.15, 0.9, 0.3, 0.5, 0.6, 0.62,
+            0.4, 0.5, 0.85,
+        ];
+        let mut state = vec![0u8; 0x50C + 92];
+        state[..4].copy_from_slice(b"SSLF");
+        state[4..8].copy_from_slice(&0x560u32.to_le_bytes());
+        state[8..12].copy_from_slice(b"2kiK");
+        state[12..21].copy_from_slice(b"Test kick");
+        let path = b"C:/Somewhere/Noise Samples/test noise.wav";
+        state[268..268 + path.len()].copy_from_slice(path);
+        for (i, v) in p.iter().enumerate() {
+            state[0x50C + 4 * i..0x50C + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert!(state_usable(&state) && noise_name(&state) == "test noise.wav");
+        let notes = [
+            RefNote { start: 0, key: 60, init_vol: 1.0, final_vol: 1.0, final_pan: 0.0, pitch_cents: 0.0, release: -1 },
+            RefNote { start: 6000, key: 64, init_vol: 0.6, final_vol: 0.8, final_pan: 0.4, pitch_cents: 25.0, release: 9000 },
+            RefNote { start: 6100, key: 55, init_vol: 1.5, final_vol: 1.0, final_pan: -0.3, pitch_cents: 0.0, release: -1 },
+        ];
+        let y = render_reference(&state, &notes, 44100.0, 30000, &table, Some(&noise), 512, true);
+        assert_eq!(y.len(), 60000);
+        let golden: [(usize, f32, f32); 8] = [
+            (50, 0.0122119058, 0.0122119058),
+            (400, -0.0886279643, -0.0886279643),
+            (3000, -0.0428197235, -0.0428197235),
+            (6050, 0.0199260078, 0.0240648985),
+            (6300, -0.257363439, -0.185516387),
+            (9000, 0.268954486, 0.10506025),
+            (15000, -0.0102827176, -0.0380715057),
+            (25000, 0.0, 0.0),
+        ];
+        for &(i, l, r) in &golden {
+            assert!((y[2 * i] - l).abs() < 1e-6, "left[{i}] = {} not {l}", y[2 * i]);
+            assert!((y[2 * i + 1] - r).abs() < 1e-6, "right[{i}] = {} not {r}", y[2 * i + 1]);
+        }
+        let e: f64 = y.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let rms = (e / y.len() as f64).sqrt();
+        assert!((rms - 0.230007588169).abs() < 1e-6, "rms {rms}");
     }
 
     #[test]

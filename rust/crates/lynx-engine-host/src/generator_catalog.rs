@@ -59,33 +59,35 @@ pub fn next_midi_out_channel(existing_midi_outs: usize) -> i32 {
 }
 
 /// `generators::entries(engine, withUnavailable)`.
-pub fn entries(song: &Song, natives: &dyn NativeSource, plugins: &dyn PluginSource, with_unavailable: bool) -> Vec<Entry> {
+pub fn entries(song: &Song, natives: &'static dyn NativeSource, plugins: &dyn PluginSource, with_unavailable: bool) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
-    let mut add = |key: String, label: &str, detail: &str, folder: i32, section: i32, kind: InstrumentKind, make: Box<dyn Fn(&Song) -> Option<ChannelDef>>| {
-        out.push(Entry {
-            key: format!("lynx:gen:{key}"),
-            label: label.to_string(),
-            detail: detail.to_string(),
-            folder,
-            section,
-            kind,
-            available: true,
-            unavailable_reason: String::new(),
-            format: String::new(),
-            manufacturer: String::new(),
-            make,
-        });
-    };
+    macro_rules! add {
+        ($key:expr, $label:expr, $detail:expr, $folder:expr, $section:expr, $kind:expr, $make:expr) => {{
+            out.push(Entry {
+                key: format!("lynx:gen:{}", $key),
+                label: $label.to_string(),
+                detail: $detail.to_string(),
+                folder: $folder,
+                section: $section,
+                kind: $kind,
+                available: true,
+                unavailable_reason: String::new(),
+                format: String::new(),
+                manufacturer: String::new(),
+                make: $make,
+            });
+        }};
+    }
 
     // the first block, FL's menu order (Kick … Synth)
     for (name, kind) in [("Kick", InstrumentKind::Kick), ("Snare", InstrumentKind::Snare), ("Hat", InstrumentKind::Hat), ("Clap", InstrumentKind::Clap), ("Synth", InstrumentKind::Synth)] {
-        add(name.into(), name, "built-in", 0, 0, kind, plain(name, kind));
+        add!(name.to_string(), name, "built-in", 0, 0, kind, plain(name, kind));
     }
 
     // built-in controllers and tools: no sound of their own
-    add("Envelope Controller".into(), "Envelope Controller", "built-in", 0, 1, InstrumentKind::Controller, plain("Envelope Controller", InstrumentKind::Controller));
-    add("Keyboard Controller".into(), "Keyboard Controller", "built-in", 0, 1, InstrumentKind::Controller, plain("Keyboard Controller", InstrumentKind::Controller));
-    add("MIDI Out".into(), "MIDI Out", "built-in", 0, 1, InstrumentKind::MidiOut, Box::new(|s: &Song| {
+    add!("Envelope Controller".to_string(), "Envelope Controller", "built-in", 0, 1, InstrumentKind::Controller, plain("Envelope Controller", InstrumentKind::Controller));
+    add!("Keyboard Controller".to_string(), "Keyboard Controller", "built-in", 0, 1, InstrumentKind::Controller, plain("Keyboard Controller", InstrumentKind::Controller));
+    add!("MIDI Out".to_string(), "MIDI Out", "built-in", 0, 1, InstrumentKind::MidiOut, Box::new(|s: &Song| {
         let count = s.channels.iter().filter(|c| c.instrument == InstrumentKind::MidiOut).count();
         let mut c = ChannelDef { name: "MIDI Out".into(), instrument: InstrumentKind::MidiOut, ..Default::default() };
         let mut st = lynx_core::midiout::State::new();
@@ -93,29 +95,29 @@ pub fn entries(song: &Song, natives: &dyn NativeSource, plugins: &dyn PluginSour
         c.plugin_state = lynx_core::cowvector::CowVector::from_vec(lynx_core::midiout::write(&st));
         Some(c)
     }));
-    add("Layer".into(), "Layer", "built-in", 0, 1, InstrumentKind::Layer, plain("Layer", InstrumentKind::Layer));
-    add("Dashboard".into(), "Dashboard", "built-in", 0, 1, InstrumentKind::Dashboard, Box::new(|_s| {
+    add!("Layer".to_string(), "Layer", "built-in", 0, 1, InstrumentKind::Layer, plain("Layer", InstrumentKind::Layer));
+    add!("Dashboard".to_string(), "Dashboard", "built-in", 0, 1, InstrumentKind::Dashboard, Box::new(|_s| {
         let mut c = ChannelDef { name: "Dashboard".into(), instrument: InstrumentKind::Dashboard, ..Default::default() };
         c.patcher.surface = lynx_core::song::controlsurface::starter_controls();
         Some(c)
     }));
-    add("Voltage Controller".into(), "Voltage Controller", "built-in", 0, 1, InstrumentKind::Voltage, Box::new(|_s| {
+    add!("Voltage Controller".to_string(), "Voltage Controller", "built-in", 0, 1, InstrumentKind::Voltage, Box::new(|_s| {
         let mut c = ChannelDef { name: "Voltage Controller".into(), instrument: InstrumentKind::Voltage, ..Default::default() };
         c.plugin_state = lynx_core::cowvector::CowVector::from_vec(lynx_core::song::voltage::write(&lynx_core::song::voltage::Settings::default()));
         Some(c)
     }));
-    add("Fruity Dance".into(), "Fruity Dance", "built-in", 0, 1, InstrumentKind::Fruitydance, plain("Fruity Dance", InstrumentKind::Fruitydance));
-    add("Fruity Video Player".into(), "Fruity Video Player", "built-in", 0, 1, InstrumentKind::Videoplayer, plain("Fruity Video Player", InstrumentKind::Videoplayer));
-    add("Patcher".into(), "Patcher", "built-in", 0, 2, InstrumentKind::Patcher, plain("Patcher", InstrumentKind::Patcher));
-    add("Instrument Rack".into(), "Instrument Rack", "built-in", 0, 2, InstrumentKind::Patcher, plain("Instrument Rack", InstrumentKind::Patcher));
-    add("Drum Rack".into(), "Drum Rack", "built-in", 0, 2, InstrumentKind::Patcher, plain("Drum Rack", InstrumentKind::Patcher));
-    add("MIDI Effect Rack".into(), "MIDI Effect Rack", "built-in", 0, 2, InstrumentKind::Patcher, plain("MIDI Effect Rack", InstrumentKind::Patcher));
+    add!("Fruity Dance".to_string(), "Fruity Dance", "built-in", 0, 1, InstrumentKind::Fruitydance, plain("Fruity Dance", InstrumentKind::Fruitydance));
+    add!("Fruity Video Player".to_string(), "Fruity Video Player", "built-in", 0, 1, InstrumentKind::Videoplayer, plain("Fruity Video Player", InstrumentKind::Videoplayer));
+    add!("Patcher".to_string(), "Patcher", "built-in", 0, 2, InstrumentKind::Patcher, plain("Patcher", InstrumentKind::Patcher));
+    add!("Instrument Rack".to_string(), "Instrument Rack", "built-in", 0, 2, InstrumentKind::Patcher, plain("Instrument Rack", InstrumentKind::Patcher));
+    add!("Drum Rack".to_string(), "Drum Rack", "built-in", 0, 2, InstrumentKind::Patcher, plain("Drum Rack", InstrumentKind::Patcher));
+    add!("MIDI Effect Rack".to_string(), "MIDI Effect Rack", "built-in", 0, 2, InstrumentKind::Patcher, plain("MIDI Effect Rack", InstrumentKind::Patcher));
     {
         let make = {
             let natives: &dyn NativeSource = natives;
             move |_s: &Song| natives.make_soundfont()
         };
-        add("LYNX Soundfont".into(), "LYNX Soundfont", "built-in", 0, 2, InstrumentKind::Soundfont, Box::new(make));
+        add!("LYNX Soundfont".to_string(), "LYNX Soundfont", "built-in", 0, 2, InstrumentKind::Soundfont, Box::new(make));
     }
 
     // FL's own instrument engines
@@ -126,7 +128,7 @@ pub fn entries(song: &Song, natives: &dyn NativeSource, plugins: &dyn PluginSour
                 let natives: &dyn NativeSource = natives;
                 move |_s: &Song| natives.make_native(&kind, &maker_name)
             };
-            add(name.clone(), &name, "built-in FL engine", 1, 1, kind, Box::new(make));
+            add!(name.clone(), &name, "built-in FL engine", 1, 1, kind, Box::new(make));
             let e = out.last_mut().unwrap();
             e.available = available;
             if !available {
@@ -143,7 +145,7 @@ pub fn entries(song: &Song, natives: &dyn NativeSource, plugins: &dyn PluginSour
             let natives: &dyn NativeSource = natives;
             move |_s: &Song| natives.make_vfx(&maker_name)
         };
-        add(name.clone(), &name, "built-in", 2, 1, InstrumentKind::Vfx, Box::new(make));
+        add!(name.clone(), &name, "built-in", 2, 1, InstrumentKind::Vfx, Box::new(make));
     }
 
     // scanned hosted plugins, instruments only, sorted by name ignoring case

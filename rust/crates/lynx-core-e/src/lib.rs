@@ -16,3 +16,4 @@ pub mod rackgroup;
 pub mod racklayout;
 pub mod rackselection;
 pub mod rackzip;
+pub mod soundtoys;

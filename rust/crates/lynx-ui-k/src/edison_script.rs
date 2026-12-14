@@ -830,7 +830,7 @@ impl ScriptApi {
         }
         fn text(args: &[ApiValue], i: usize) -> Result<String, String> {
             match args.get(i) {
-                Some(ApiValue::Text(s)) => Ok(self.samples.clone()),
+                Some(ApiValue::Text(s)) => Ok(s.clone()),
                 _ => Err("TypeError: a text is expected".into()),
             }
         }
@@ -1660,7 +1660,7 @@ mod tests {
         d.set_normalized_value("Amp: Gain (dB)", 0.5);
         assert_eq!(d.get_input_value("Amp: Gain (dB)"), ControlAnswer::Float(0.0));
         d.set_normalized_value("Bits", 0.5);
-        assert_eq!(d.get_input_value("Bits"), ControlAnswer::Int(13)); // 1 + 0.5*23 = 12.5 → 13 ties-even? (12.5→12)
+        assert_eq!(d.get_input_value("Bits"), ControlAnswer::Int(12)); // 1 + 0.5*23 = 12.5, ties-even → 12
     }
 
     #[test]
@@ -1674,7 +1674,10 @@ mod tests {
                 d
             },
             |api, dialog| {
-                let db = dialog.get_input_value("Gain (dB)").as_float();
+                let db = match dialog.get_input_value("Gain (dB)") {
+                    ControlAnswer::Float(v) => v,
+                    other => panic!("Gain (dB) is a float control, got {other:?}"),
+                };
                 let gain = 10f64.powf(db / 20.0);
                 api.samples.op(0, "amp", 0, 99, gain, 0.0, 0.0).unwrap();
             },
@@ -1686,7 +1689,7 @@ mod tests {
         assert_eq!(first.form.title, "Gain");
         assert_eq!(doc.audio.channels[0][50], before);
         let mut answer = first.form.clone();
-        answer.controls[0].value = 20.0 * 10f64.log10(2.0); // +6.02 dB ≈ ×2
+        answer.controls[0].value = 20.0 * (2.0f64).log10(); // +6.02 dB ≈ ×2
         let second = run(&mut vm, "gain-preview", &mut doc, ae::Range::new(0, 0), vec![answer], Host::default());
         assert_eq!(second.status, Status::Done, "{second:?}");
         assert!((doc.audio.channels[0][50] - before * 2.0).abs() < 1e-5);

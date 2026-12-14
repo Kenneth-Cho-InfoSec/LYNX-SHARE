@@ -7,9 +7,13 @@
 //! loop length / tempo / key texts and the Simple layout's row detail. Painting, popup menus, prefs and
 //! the Browser's search service are the host's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use lynx_platform::i18n::{tr, tr_args};
+use lynx_ui_e::loop_keywords::{
+    Category as LoopKeywordCategory, Filter as LoopFilter, LoopInfo as LoopKeywordInfo, Scale as LoopScale,
+    keyword_counts, matches as loop_matches,
+};
 
 pub const PAD: i32 = 4;
 pub const ROW_H: i32 = 20;
@@ -420,6 +424,27 @@ pub fn cell_at(cells: &[GridCell], p: Point) -> Option<usize> {
     cells.iter().position(|c| c.area.contains(p))
 }
 
+/// The centre of a keyword's visible button (`-1, -1` when it has none).
+pub fn cell_centre(cells: &[GridCell], id: &str) -> Point {
+    for c in cells {
+        if c.id == id && !c.area.is_empty() {
+            return c.area.centre();
+        }
+    }
+    Point { x: -1, y: -1 }
+}
+
+/// A keyword's centre in the window (the panel's position added), for `--loopshot`.
+pub fn keyword_centre(cells: &[GridCell], id: &str, panel: Point) -> Point {
+    let c = cell_centre(cells, id);
+    Point { x: c.x + panel.x, y: c.y + panel.y }
+}
+
+/// The number of loop rows `--snapshot` shows.
+pub fn num_loops_shown(loops_shown: bool, rows: usize) -> usize {
+    if loops_shown { rows } else { 0 }
+}
+
 /// The category mask after a click on category `c` (Shift adds / removes categories).
 pub fn category_mask(current: u32, c: usize, shift: bool) -> u32 {
     let bit = 1u32 << c;
@@ -587,6 +612,250 @@ pub enum KeywordCategory {
     Descriptor,
 }
 
+/// What a loop analysis found (the fields `applyLoopFilter` reads of `loopanalysis::Result`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoopAnalysis {
+    /// a loop of whole beats (4 or more, within 4 % of a beat)
+    pub whole_beats: bool,
+    pub bpm: f64,
+    /// root 0 = C … 11 = B, and whether it is minor
+    pub key: Option<(i32, bool)>,
+}
+
+impl LoopAnalysis {
+    pub fn is_loop(&self) -> bool {
+        self.whole_beats && self.bpm > 0.0
+    }
+}
+
+/// One entry of a Loop Browser popup menu: the host shows it and runs its action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    ShowAllPlaces,
+    Place(usize),
+    SetScale(Scale),
+    ToggleNearKey,
+    TempoChoice(usize),
+    TypesAll,
+    ToggleTypes(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuEntry {
+    Item { label: String, enabled: bool, ticked: bool, action: MenuAction },
+    Separator,
+    Header(String),
+}
+
+/// The Places menu: Show All, then each place, the current one ticked.
+pub fn places_menu(place_names: &[String], current: i32) -> Vec<MenuEntry> {
+    let mut out = vec![MenuEntry::Item {
+        label: tr("Show All"),
+        enabled: true,
+        ticked: current < 0,
+        action: MenuAction::ShowAllPlaces,
+    }];
+    out.push(MenuEntry::Separator);
+    for (p, name) in place_names.iter().enumerate() {
+        out.push(MenuEntry::Item {
+            label: name.clone(),
+            enabled: true,
+            ticked: current == p as i32,
+            action: MenuAction::Place(p),
+        });
+    }
+    out
+}
+
+/// The name of the picked place, or "Show All".
+pub fn loop_place_name(place_names: &[String], index: i32) -> String {
+    if index >= 0 && (index as usize) < place_names.len() {
+        place_names[index as usize].clone()
+    } else {
+        tr("Show All")
+    }
+}
+
+/// The Scale menu: Any / Minor / Major / Neither / Good for Both, then the near-key filter
+/// (enabled only when the project has a key).
+pub fn scale_menu(current: Scale, project_key: Option<i32>, near_key: bool) -> Vec<MenuEntry> {
+    const ITEMS: [(Scale, &str); 5] = [
+        (Scale::Any, "Any"),
+        (Scale::Minor, "Minor"),
+        (Scale::Major, "Major"),
+        (Scale::Neither, "Neither"),
+        (Scale::Both, "Good for Both"),
+    ];
+    let mut out: Vec<MenuEntry> = ITEMS
+        .iter()
+        .map(|(s, name)| MenuEntry::Item {
+            label: tr(name),
+            enabled: true,
+            ticked: current == *s,
+            action: MenuAction::SetScale(*s),
+        })
+        .collect();
+    out.push(MenuEntry::Separator);
+    out.push(MenuEntry::Item {
+        label: tr("Only keys close to the project key (within two semitones)"),
+        enabled: project_key.is_some(),
+        ticked: near_key,
+        action: MenuAction::ToggleNearKey,
+    });
+    out
+}
+
+/// The Tempo menu: each range, the project tempo on the "near the project" one, a separator after the second.
+pub fn tempo_menu(current: i32, song_bpm: f64) -> Vec<MenuEntry> {
+    let mut out = Vec::new();
+    for (i, range) in tempo_ranges().iter().enumerate() {
+        let mut name = tr(range.label);
+        if range.min < 0.0 {
+            name.push_str(&format!(" ({} BPM)", song_bpm.round() as i64));
+        }
+        out.push(MenuEntry::Item {
+            label: name,
+            enabled: true,
+            ticked: current == i as i32,
+            action: MenuAction::TempoChoice(i),
+        });
+        if i == 1 {
+            out.push(MenuEntry::Separator);
+        }
+    }
+    out
+}
+
+/// The Loop Types menu: All Loops, then Audio / MIDI / Pattern (each ticked when it is on).
+pub fn types_menu(types: u32) -> Vec<MenuEntry> {
+    let mut out = vec![
+        MenuEntry::Header(tr("Loop Types")),
+        MenuEntry::Item {
+            label: tr("All Loops"),
+            enabled: true,
+            ticked: types == ALL_TYPES,
+            action: MenuAction::TypesAll,
+        },
+    ];
+    for (bit, name) in [(AUDIO, "Audio Loops"), (MIDI, "MIDI Loops"), (PATTERN, "Pattern Loops")] {
+        out.push(MenuEntry::Item {
+            label: tr(name),
+            enabled: true,
+            ticked: types & bit != 0,
+            action: MenuAction::ToggleTypes(bit),
+        });
+    }
+    out
+}
+
+/// The category mask a click sets (at least one category stays shown).
+pub fn loop_categories(mask: u32) -> u32 {
+    mask.clamp(1, (1 << CATEGORY_COUNT) - 1)
+}
+
+/// The Tempo menu choice, clamped to the ranges.
+pub fn tempo_choice(choice: i32, count: usize) -> i32 {
+    choice.clamp(0, (count as i32 - 1).max(0))
+}
+
+/// LYNX's own beats and sounds are listed under Show All, in the Simple layout only.
+pub fn factory_loops_shown(place_index: i32, simple_layout: bool) -> bool {
+    place_index < 0 && simple_layout
+}
+
+/// Each listed file that is a loop, described with the words below the place it is in: the user's
+/// own folder names above it don't count. `is_loop` and `describe` are the `LoopKeywords` calls.
+pub fn describe_loops<T>(
+    paths: &[String],
+    root_paths: &[String],
+    is_loop: impl Fn(&str) -> bool,
+    describe: impl Fn(&str, &str) -> T,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+        if !is_loop(name) {
+            continue;
+        }
+        let mut below = path.as_str();
+        for root in root_paths {
+            if path.len() > root.len() && path.starts_with(root.as_str()) {
+                below = path.get(root.len() + 1..).unwrap_or("");
+                break;
+            }
+        }
+        out.push(describe(path, below));
+    }
+    out
+}
+
+/// A loop row's detail outside the Simple layout: the tempo and the key ("", " ", or "98 · Am").
+pub fn loop_row_detail(tempo: &str, key: &str, has_file: bool) -> Option<String> {
+    if tempo.is_empty() && key.is_empty() {
+        return has_file.then(|| " ".to_string());
+    }
+    let mut text = tempo.to_string();
+    if !tempo.is_empty() && !key.is_empty() {
+        text.push_str("  \u{b7}  ");
+    }
+    text.push_str(key);
+    Some(text)
+}
+
+/// Fills the tempo and key the name gave none of from the analysis results.
+pub fn apply_analysis(infos: &mut [LoopInfoView], known: impl Fn(&str) -> Option<LoopAnalysis>) {
+    for info in infos {
+        if info.tempo > 0.0 && info.key_root >= 0 {
+            continue;
+        }
+        let Some(r) = known(&info.path) else { continue };
+        if !(info.tempo > 0.0) && r.is_loop() {
+            info.tempo = r.bpm;
+        }
+        if info.key_root < 0 {
+            if let Some((root, minor)) = r.key {
+                info.key_root = root;
+                info.scale = if minor { Scale::Minor } else { Scale::Major };
+            }
+        }
+    }
+}
+
+/// The paths whose tempo or key is unknown and that need analysing (factory loops not, at most `limit`).
+pub fn unknown_loops(infos: &[LoopInfoView], is_factory: impl Fn(&str) -> bool, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for info in infos {
+        if (!(info.tempo > 0.0) || info.key_root < 0) && !is_factory(&info.path) && out.len() < limit {
+            out.push(info.path.clone());
+        }
+    }
+    out
+}
+
+/// The line under the results list: "4 items", plus "indexing..." or the truncation note.
+pub fn loop_items_line(count: usize, loops_answer: bool, truncated: bool, max_loops: usize) -> String {
+    let mut line = if count == 1 { tr("1 item") } else { tr_args("{0} items", &[&count.to_string()]) };
+    if !loops_answer {
+        line.push_str("  \u{b7}  ");
+        line.push_str(&tr("indexing..."));
+    } else if truncated {
+        line.push_str("  \u{b7}  ");
+        line.push_str(&tr_args("the first {0} files searched", &[&max_loops.to_string()]));
+    }
+    line
+}
+
+/// The results list's message when no loop is shown.
+pub fn empty_loops_text(loop_infos_empty: bool, loops_answer: bool) -> String {
+    if !loop_infos_empty {
+        tr("No loop matches these keywords.")
+    } else if loops_answer {
+        tr("No loops in these places: add a sample folder (Browser options > Add folder...).")
+    } else {
+        tr("Looking for loops...")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeywordView {
     pub id: String,
@@ -645,6 +914,152 @@ pub fn simple_loop_detail(
     } else {
         (parts.join(" \u{b7} "), length_pending)
     }
+}
+
+/// The Loop Browser's filter for one update (`applyLoopFilter`'s `f`): the trimmed search text, the
+/// tempo choice's bounds and, when it is on and the project has a key, its root for the near-key filter.
+pub fn build_loop_filter(
+    base: &LoopFilter,
+    text: &str,
+    tempo_choice: i32,
+    song_bpm: f64,
+    near_key: bool,
+    project_key: Option<i32>,
+) -> LoopFilter {
+    let mut f = base.clone();
+    f.text = text.trim().to_string();
+    let (min, max) = tempo_bounds(tempo_choice, song_bpm);
+    f.tempo_min = min;
+    f.tempo_max = max;
+    if let Some(root) = project_key {
+        if near_key {
+            f.near_key = root;
+        }
+    }
+    f
+}
+
+/// One row of the Loop Browser's results: a file, or LYNX's own beat / sound (its factory key).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopRow {
+    pub path: String,
+    pub name: String,
+    /// LYNX's own content: its factory key (None: a file row).
+    pub factory: Option<String>,
+    pub detail: String,
+    /// The Simple layout's length in bars is still being read.
+    pub length_pending: bool,
+}
+
+/// What `applyLoopFilter` puts on screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopFilterRows {
+    /// Per keyword, how many loops would still pass with it picked too (0: drawn dimmed).
+    pub counts: BTreeMap<String, i32>,
+    pub rows: Vec<LoopRow>,
+    /// The Simple rows whose length is not known yet (the host asks its reader for these).
+    pub unread: Vec<String>,
+    /// The results view's message when it shows nothing.
+    pub message: String,
+    /// The line under the list ("4 items  ·  indexing...").
+    pub items_line: String,
+}
+
+fn local_scale(s: LoopScale) -> Scale {
+    match s {
+        LoopScale::Any => Scale::Any,
+        LoopScale::Minor => Scale::Minor,
+        LoopScale::Major => Scale::Major,
+        LoopScale::Neither => Scale::Neither,
+        LoopScale::Both => Scale::Both,
+    }
+}
+
+fn keyword_view(id: &str) -> Option<KeywordView> {
+    let k = lynx_ui_e::loop_keywords::find(id)?;
+    Some(KeywordView {
+        id: k.id.to_string(),
+        label: k.label.to_string(),
+        category: match k.category {
+            LoopKeywordCategory::Instrument => KeywordCategory::Instrument,
+            LoopKeywordCategory::Genre => KeywordCategory::Genre,
+            LoopKeywordCategory::Descriptor => KeywordCategory::Descriptor,
+        },
+    })
+}
+
+/// The row building of `BrowserComponent::applyLoopFilter`: fills what the name gave none of from
+/// `analysis`, counts the keywords, keeps the loops that pass `filter` and describes each row.
+///
+/// `favourite` is the loop's place in the user's collection; `factory_of` gives LYNX's own content's
+/// factory key; `seconds_of` gives a loop's file length (None: not read yet, so its Simple row waits).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_loop_filter(
+    infos: &mut [LoopKeywordInfo],
+    filter: &LoopFilter,
+    favourite: impl Fn(usize) -> bool,
+    analysis: impl Fn(&str) -> Option<LoopAnalysis>,
+    factory_of: impl Fn(&str) -> Option<String>,
+    seconds_of: impl Fn(&str) -> Option<f64>,
+    simple: bool,
+    loops_answer: bool,
+    truncated: bool,
+    max_loops: usize,
+) -> LoopFilterRows {
+    for info in infos.iter_mut() {
+        if info.tempo > 0.0 && info.key_root >= 0 {
+            continue;
+        }
+        let Some(r) = analysis(&info.path) else { continue };
+        if !(info.tempo > 0.0) && r.is_loop() {
+            info.tempo = r.bpm;
+        }
+        if info.key_root < 0 {
+            if let Some((root, minor)) = r.key {
+                info.key_root = root;
+                info.scale = if minor { LoopScale::Minor } else { LoopScale::Major };
+            }
+        }
+    }
+    let counts = keyword_counts(infos, filter, |i| favourite(i));
+    let mut rows = Vec::new();
+    let mut unread = Vec::new();
+    for (i, info) in infos.iter().enumerate() {
+        if !loop_matches(info, filter, favourite(i)) {
+            continue;
+        }
+        let factory = factory_of(&info.path);
+        let mut length_pending = false;
+        let detail = if simple {
+            let view = LoopInfoView {
+                path: info.path.clone(),
+                tempo: info.tempo,
+                keywords: info.keywords.iter().cloned().collect(),
+                key_root: info.key_root,
+                scale: local_scale(info.scale),
+            };
+            let (detail, pending) = simple_loop_detail(&view, seconds_of(&info.path), factory.is_some(), keyword_view);
+            length_pending = pending;
+            if pending {
+                unread.push(info.path.clone());
+            }
+            detail
+        } else {
+            let tempo = tempo_text(info.tempo);
+            let key = key_text(info.key_root, local_scale(info.scale));
+            loop_row_detail(&tempo, &key, factory.is_none()).unwrap_or_default()
+        };
+        rows.push(LoopRow {
+            path: info.path.clone(),
+            name: info.name.clone(),
+            factory,
+            detail,
+            length_pending,
+        });
+    }
+    let message = if rows.is_empty() { empty_loops_text(infos.is_empty(), loops_answer) } else { String::new() };
+    let items_line = loop_items_line(rows.len(), loops_answer, truncated, max_loops);
+    LoopFilterRows { counts, rows, unread, message, items_line }
 }
 
 #[cfg(test)]
@@ -836,6 +1251,60 @@ mod tests {
     }
 
     #[test]
+    fn tempo_bounds_edges() {
+        // no project tempo: "near" uses 120 BPM
+        let (lo, hi) = tempo_bounds(1, 0.0);
+        assert!((lo - 112.8).abs() < 1e-9 && (hi - 127.2).abs() < 1e-9);
+        // an unknown choice is Any
+        assert_eq!(tempo_bounds(-1, 120.0), (0.0, 0.0));
+        assert_eq!(tempo_bounds(7, 120.0), (0.0, 0.0));
+        // each range keeps its own bounds
+        assert_eq!(tempo_bounds(2, 120.0), (1.0, 90.0));
+        assert_eq!(tempo_bounds(5, 120.0), (130.0, 150.0));
+        assert_eq!(tempo_bounds(6, 120.0), (150.0, 999.0));
+    }
+
+    #[test]
+    fn root_distance_and_key_text_edges() {
+        assert_eq!(root_distance(0, 0), 0);
+        assert_eq!(root_distance(0, 7), 5);
+        assert_eq!(root_distance(6, 0), 6);
+        assert_eq!(root_distance(1, 10), 3);
+        assert_eq!(root_distance(-1, 11), 0);
+        // the root wraps; only a minor scale adds the "m"
+        assert_eq!(key_text(12, Scale::Major), "C");
+        assert_eq!(key_text(14, Scale::Any), "D");
+        assert_eq!(key_text(11, Scale::Both), "B");
+        assert_eq!(key_text(0, Scale::Minor), "Cm");
+        assert_eq!(key_text(-1, Scale::Minor), "");
+    }
+
+    #[test]
+    fn loop_bars_edges() {
+        // half a bar rounds up to one; under it is unknown
+        assert_eq!(loop_bars(1.0, 120.0, 4), 1);
+        assert_eq!(loop_bars(0.99, 120.0, 4), 0);
+        // rounds to the nearest whole bar
+        assert_eq!(loop_bars(2.8, 120.0, 4), 1);
+        assert_eq!(loop_bars(3.2, 120.0, 4), 2);
+        // another bar length
+        assert_eq!(loop_bars(1.5, 120.0, 3), 1);
+        // no length, tempo or beats: unknown
+        assert_eq!(loop_bars(-1.0, 120.0, 4), 0);
+        assert_eq!(loop_bars(2.0, 0.0, 4), 0);
+        assert_eq!(loop_bars(2.0, 120.0, 0), 0);
+    }
+
+    #[test]
+    fn tempo_text_edges() {
+        assert_eq!(tempo_text(-5.0), "");
+        assert_eq!(tempo_text(120.004), "120");
+        assert_eq!(tempo_text(120.006), "120.0");
+        assert_eq!(tempo_text(128.44), "128.4");
+        assert_eq!(tempo_text(0.4), "0.4");
+    }
+
+    #[test]
     fn layout_swap_place_and_text() {
         let mut l = layout_with([&["piano", "kick"], &["jazz", "rock"], &[]]);
         let known = |id: &str| ["piano", "kick", "jazz", "rock"].contains(&id);
@@ -853,6 +1322,17 @@ mod tests {
         let parsed = Layout::from_text("instrument=nonsense,piano\n", &base, known);
         assert_eq!(parsed.order[0], ["piano", "kick"]);
         assert_eq!(Layout::from_text("", &base, known), base);
+        // a no-op swap or place changes nothing
+        assert!(!l.swap(0, 1, 1));
+        assert!(!l.place(1, 0, "piano", known));
+        // duplicates are dropped, unknown lines and ids are skipped, the grid keeps its size
+        let parsed = Layout::from_text(
+            "instrument=piano,piano,rock,extra\nbogus=x\nnoequals\n",
+            &base,
+            known,
+        );
+        assert_eq!(parsed.order[0], ["piano", "rock"]);
+        assert_eq!(parsed.order[1], ["jazz"]);
     }
 
     #[test]
@@ -882,5 +1362,500 @@ mod tests {
         assert_eq!(simple_loop_detail(&info, None, true, lookup).1, false);
         let empty = LoopInfoView::default();
         assert_eq!(simple_loop_detail(&empty, None, false, lookup), (" ".into(), false));
+    }
+
+    #[test]
+    fn simple_row_detail_edges() {
+        let lookup = |id: &str| {
+            let (label, category) = match id {
+                "all drums" => ("All Drums", KeywordCategory::Instrument),
+                "moody" => ("Moody", KeywordCategory::Descriptor),
+                _ => ("Other", KeywordCategory::Genre),
+            };
+            Some(KeywordView { id: id.to_string(), label: label.to_string(), category })
+        };
+        // no instrument or mood: just the tempo and key
+        let info = LoopInfoView { tempo: 120.0, key_root: 7, scale: Scale::Both, ..Default::default() };
+        assert_eq!(simple_loop_detail(&info, Some(2.0), false, lookup), ("1 bar \u{b7} 120bpm \u{b7} G".into(), false));
+        // a factory loop's length is not read, and an unknown keyword is skipped
+        let info = LoopInfoView { tempo: 120.0, keywords: vec!["missing".into()], ..Default::default() };
+        assert_eq!(simple_loop_detail(&info, Some(2.0), true, lookup), ("120bpm".into(), false));
+        // "all drums" is not a specific instrument; a key alone still shows
+        let info = LoopInfoView { keywords: vec!["all drums".into(), "moody".into()], key_root: 9, scale: Scale::Minor, ..Default::default() };
+        assert_eq!(simple_loop_detail(&info, Some(2.0), false, lookup), ("Moody \u{b7} Am".into(), false));
+        // a row with nothing to say is still a space
+        let info = LoopInfoView { keywords: vec!["missing".into()], ..Default::default() };
+        assert_eq!(simple_loop_detail(&info, Some(2.0), false, lookup), (" ".into(), false));
+    }
+
+    fn item(entry: &MenuEntry) -> (&str, bool, bool, MenuAction) {
+        match entry {
+            MenuEntry::Item { label, enabled, ticked, action } => (label, *enabled, *ticked, *action),
+            other => panic!("not an item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn places_menu_and_name() {
+        let places = ["Downloads".to_string(), "Scores".to_string()];
+        let menu = places_menu(&places, -1);
+        assert_eq!(item(&menu[0]), ("Show All", true, true, MenuAction::ShowAllPlaces));
+        assert_eq!(menu[1], MenuEntry::Separator);
+        assert_eq!(item(&menu[2]), ("Downloads", true, false, MenuAction::Place(0)));
+        assert_eq!(item(&menu[3]), ("Scores", true, false, MenuAction::Place(1)));
+        let menu = places_menu(&places, 1);
+        assert!(!item(&menu[0]).2);
+        assert!(item(&menu[3]).2);
+        assert_eq!(loop_place_name(&places, 0), "Downloads");
+        assert_eq!(loop_place_name(&places, 1), "Scores");
+        assert_eq!(loop_place_name(&places, -1), "Show All");
+        assert_eq!(loop_place_name(&places, 2), "Show All");
+    }
+
+    #[test]
+    fn tempo_menu_marks_the_choice() {
+        let menu = tempo_menu(1, 125.4);
+        // 7 ranges and one separator after the second
+        assert_eq!(menu.len(), 8);
+        assert_eq!(item(&menu[0]), ("Any", true, false, MenuAction::TempoChoice(0)));
+        assert_eq!(item(&menu[1]), ("Near the project tempo (125 BPM)", true, true, MenuAction::TempoChoice(1)));
+        assert_eq!(menu[2], MenuEntry::Separator);
+        assert_eq!(item(&menu[3]).0, "Up to 90");
+        assert_eq!(item(&menu[7]).3, MenuAction::TempoChoice(6));
+        assert_eq!(tempo_choice(-2, 7), 0);
+        assert_eq!(tempo_choice(9, 7), 6);
+        assert_eq!(tempo_choice(3, 0), 0);
+    }
+
+    #[test]
+    fn scale_and_types_menus() {
+        let menu = scale_menu(Scale::Minor, None, true);
+        assert_eq!(menu.len(), 7);
+        assert_eq!(item(&menu[0]), ("Any", true, false, MenuAction::SetScale(Scale::Any)));
+        assert_eq!(item(&menu[1]), ("Minor", true, true, MenuAction::SetScale(Scale::Minor)));
+        assert_eq!(item(&menu[4]).0, "Good for Both");
+        assert_eq!(menu[5], MenuEntry::Separator);
+        let near = item(&menu[6]);
+        assert!(!near.1); // no project key: disabled
+        assert!(near.2);
+        assert_eq!(near.3, MenuAction::ToggleNearKey);
+        assert!(item(&scale_menu(Scale::Any, Some(7), false)[6]).1);
+
+        let menu = types_menu(ALL_TYPES);
+        assert_eq!(menu[0], MenuEntry::Header("Loop Types".into()));
+        assert_eq!(item(&menu[1]), ("All Loops", true, true, MenuAction::TypesAll));
+        assert_eq!(item(&menu[2]), ("Audio Loops", true, true, MenuAction::ToggleTypes(AUDIO)));
+        let menu = types_menu(MIDI);
+        assert!(!item(&menu[1]).2);
+        assert!(!item(&menu[2]).2);
+        assert!(item(&menu[3]).2);
+        assert!(!item(&menu[4]).2);
+    }
+
+    #[test]
+    fn categories_keep_one_and_places_gate_factory_loops() {
+        assert_eq!(loop_categories(0), 1);
+        assert_eq!(loop_categories(9), 7);
+        assert_eq!(loop_categories(3), 3);
+        assert!(factory_loops_shown(-1, true));
+        assert!(!factory_loops_shown(-1, false));
+        assert!(!factory_loops_shown(0, true));
+    }
+
+    #[test]
+    fn described_loops_skip_non_loops_and_strip_the_place() {
+        let paths = [
+            "/s/Drums/Kick.wav".to_string(),
+            "/s/readme.txt".to_string(),
+            "C:\\Packs\\Hat.mid".to_string(),
+        ];
+        let roots = ["/s".to_string()];
+        let described = describe_loops(
+            &paths,
+            &roots,
+            |name| name.ends_with(".wav") || name.ends_with(".mid"),
+            |path, below| (path.to_string(), below.to_string()),
+        );
+        assert_eq!(described, vec![
+            ("/s/Drums/Kick.wav".to_string(), "Drums/Kick.wav".to_string()),
+            ("C:\\Packs\\Hat.mid".to_string(), "C:\\Packs\\Hat.mid".to_string()),
+        ]);
+        // the C++ compares the root as a plain prefix, without a folder boundary
+        let described = describe_loops(&["/samples/a.wav".to_string()], &roots, |_| true, |_, below| below.to_string());
+        assert_eq!(described, vec!["mples/a.wav".to_string()]);
+        // a root as long as the path is not stripped
+        let described = describe_loops(&["/s".to_string()], &roots, |_| true, |_, below| below.to_string());
+        assert_eq!(described, vec!["/s".to_string()]);
+        // no paths, or no places: nothing to strip
+        let none: Vec<String> = Vec::new();
+        let described: Vec<String> = describe_loops(&none, &roots, |_| true, |_, below| below.to_string());
+        assert!(described.is_empty());
+        let described = describe_loops(&["/s/a.wav".to_string()], &none, |_| true, |_, below| below.to_string());
+        assert_eq!(described, vec!["/s/a.wav".to_string()]);
+    }
+
+    #[test]
+    fn row_detail_tempo_and_key() {
+        assert_eq!(loop_row_detail("98", "Am", false), Some("98  \u{b7}  Am".into()));
+        assert_eq!(loop_row_detail("98", "", false), Some("98".into()));
+        assert_eq!(loop_row_detail("", "Am", false), Some("Am".into()));
+        assert_eq!(loop_row_detail("", "", true), Some(" ".into()));
+        assert_eq!(loop_row_detail("", "", false), None);
+    }
+
+    #[test]
+    fn analysis_fills_only_what_is_missing() {
+        let mut infos = vec![
+            LoopInfoView { path: "/a".into(), ..Default::default() },
+            LoopInfoView { path: "/b".into(), tempo: 100.0, ..Default::default() },
+            LoopInfoView { path: "/c".into(), key_root: 5, ..Default::default() },
+            LoopInfoView { path: "/d".into(), ..Default::default() },
+            LoopInfoView { path: "/e".into(), ..Default::default() },
+        ];
+        let known = |path: &str| match path {
+            "/a" => Some(LoopAnalysis { whole_beats: true, bpm: 120.0, key: Some((9, true)) }),
+            "/b" => Some(LoopAnalysis { whole_beats: true, bpm: 90.0, key: Some((2, false)) }),
+            "/c" => Some(LoopAnalysis { whole_beats: true, bpm: 80.0, key: Some((3, true)) }),
+            "/d" => Some(LoopAnalysis { whole_beats: false, bpm: 70.0, key: None }),
+            _ => None,
+        };
+        apply_analysis(&mut infos, known);
+        assert_eq!((infos[0].tempo, infos[0].key_root, infos[0].scale), (120.0, 9, Scale::Minor));
+        // the name's tempo stays, the key is added
+        assert_eq!((infos[1].tempo, infos[1].key_root, infos[1].scale), (100.0, 2, Scale::Major));
+        // the name's key stays (and its scale is not changed), the tempo is added
+        assert_eq!((infos[2].tempo, infos[2].key_root, infos[2].scale), (80.0, 5, Scale::Any));
+        // not a loop of whole beats, no key: nothing
+        assert_eq!((infos[3].tempo, infos[3].key_root), (0.0, -1));
+        assert_eq!((infos[4].tempo, infos[4].key_root), (0.0, -1));
+    }
+
+    #[test]
+    fn analysis_edges() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let mut infos = vec![
+            // both known: not looked up
+            LoopInfoView { path: "/both".into(), tempo: 100.0, key_root: 5, ..Default::default() },
+            // not a loop of whole beats, but its key still fills
+            LoopInfoView { path: "/half".into(), ..Default::default() },
+            // a root of C (0) is a key; a zero tempo is not a loop
+            LoopInfoView { path: "/zero".into(), ..Default::default() },
+        ];
+        apply_analysis(&mut infos, |path| {
+            calls.set(calls.get() + 1);
+            match path {
+                "/both" => Some(LoopAnalysis { whole_beats: true, bpm: 90.0, key: Some((1, true)) }),
+                "/half" => Some(LoopAnalysis { whole_beats: false, bpm: 70.0, key: Some((3, true)) }),
+                "/zero" => Some(LoopAnalysis { whole_beats: true, bpm: 0.0, key: Some((0, false)) }),
+                _ => None,
+            }
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!((infos[0].tempo, infos[0].key_root, infos[0].scale), (100.0, 5, Scale::Any));
+        assert_eq!((infos[1].tempo, infos[1].key_root, infos[1].scale), (0.0, 3, Scale::Minor));
+        assert_eq!((infos[2].tempo, infos[2].key_root, infos[2].scale), (0.0, 0, Scale::Major));
+    }
+
+    #[test]
+    fn unknown_loops_are_capped_and_skip_factory() {
+        let infos = vec![
+            LoopInfoView { path: "/a".into(), ..Default::default() },
+            LoopInfoView { path: "/factory".into(), ..Default::default() },
+            LoopInfoView { path: "/b".into(), tempo: 120.0, ..Default::default() },
+            LoopInfoView { path: "/c".into(), tempo: 120.0, key_root: 3, ..Default::default() },
+            LoopInfoView { path: "/d".into(), key_root: 3, ..Default::default() },
+        ];
+        let unknown = unknown_loops(&infos, |path| path == "/factory", 2000);
+        assert_eq!(unknown, vec!["/a".to_string(), "/b".to_string(), "/d".to_string()]);
+        assert_eq!(unknown_loops(&infos, |_| false, 2), vec!["/a".to_string(), "/factory".to_string()]);
+    }
+
+    #[test]
+    fn unknown_loops_empty_cases() {
+        assert!(unknown_loops(&[], |_| false, 10).is_empty());
+        let infos = vec![LoopInfoView { path: "/a".into(), ..Default::default() }];
+        assert!(unknown_loops(&infos, |_| false, 0).is_empty());
+        assert!(unknown_loops(&infos, |_| true, 10).is_empty());
+        let known = vec![LoopInfoView { path: "/a".into(), tempo: 120.0, key_root: 2, ..Default::default() }];
+        assert!(unknown_loops(&known, |_| false, 10).is_empty());
+    }
+
+    #[test]
+    fn keyword_centres_and_shown_rows() {
+        let kw_layout = layout_with([&["a", "b"], &[], &[]]);
+        let mut cells = grid_cells(1, &kw_layout, lookup);
+        let mut state = PanelState::default();
+        layout(Rect::new(0, 0, 200, 400), &mut cells, &mut state);
+        assert_eq!(cell_centre(&cells, "a"), cells[0].area.centre());
+        assert_eq!(cell_centre(&cells, "b"), cells[1].area.centre());
+        assert_eq!(cell_centre(&cells, "missing"), Point { x: -1, y: -1 });
+        assert_eq!(keyword_centre(&cells, "b", Point { x: 10, y: 20 }), Point {
+            x: cells[1].area.centre().x + 10,
+            y: cells[1].area.centre().y + 20,
+        });
+        assert_eq!(keyword_centre(&cells, "missing", Point { x: 10, y: 20 }), Point { x: 9, y: 19 });
+        // a cell scrolled out has no centre
+        let long = layout_with([&["a", "b", "c", "d", "e"], &[], &[]]);
+        let mut cells = grid_cells(1, &long, lookup);
+        let mut state = PanelState { shown_rows: 1, scroll: 1, drag_from: -1 };
+        layout(Rect::new(0, 0, 200, 400), &mut cells, &mut state);
+        assert_eq!(cell_centre(&cells, "a"), Point { x: -1, y: -1 });
+        assert_eq!(cell_centre(&cells, "e"), cells[4].area.centre());
+        assert_eq!(num_loops_shown(true, 7), 7);
+        assert_eq!(num_loops_shown(false, 7), 0);
+    }
+
+    #[test]
+    fn result_lines_and_empty_texts() {
+        assert_eq!(loop_items_line(1, true, false, 500), "1 item");
+        assert_eq!(loop_items_line(0, true, false, 500), "0 items");
+        assert_eq!(loop_items_line(4, false, true, 500), "4 items  \u{b7}  indexing...");
+        assert_eq!(loop_items_line(4, true, true, 500), "4 items  \u{b7}  the first 500 files searched");
+        assert_eq!(loop_items_line(4, true, false, 500), "4 items");
+        assert_eq!(empty_loops_text(false, true), tr("No loop matches these keywords."));
+        assert_eq!(
+            empty_loops_text(true, true),
+            tr("No loops in these places: add a sample folder (Browser options > Add folder...).")
+        );
+        assert_eq!(empty_loops_text(true, false), tr("Looking for loops..."));
+    }
+
+    fn loop_info(path: &str) -> LoopKeywordInfo {
+        lynx_ui_e::loop_keywords::describe(path, "", &[], &[])
+    }
+
+    fn filtered(
+        infos: &mut [LoopKeywordInfo],
+        filter: &LoopFilter,
+        favourite: &[bool],
+        simple: bool,
+        answer: bool,
+        truncated: bool,
+        max: usize,
+    ) -> LoopFilterRows {
+        apply_loop_filter(
+            infos,
+            filter,
+            |i| favourite.get(i).copied().unwrap_or(false),
+            |_| None,
+            |_| None,
+            |_| None,
+            simple,
+            answer,
+            truncated,
+            max,
+        )
+    }
+
+    fn sample_loops() -> Vec<LoopKeywordInfo> {
+        [
+            "/s/Dark Piano 90 Am.wav",
+            "/s/Piano Happy 120 C maj.wav",
+            "/s/Dark Pad Loop 70 Dm.wav",
+            "/s/Kick 1.wav",
+            "/s/Trap Beat 140 bpm.wav",
+            "/s/Lead Arp.mid",
+        ]
+        .iter()
+        .map(|p| loop_info(p))
+        .collect()
+    }
+
+    #[test]
+    fn filter_rows_keep_what_passes() {
+        let mut loops = sample_loops();
+        let mut f = LoopFilter::default();
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 6);
+        f.keywords = vec!["piano".into()];
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 2);
+        f.keywords = vec!["piano".into(), "dark".into()];
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 1);
+        f.keywords = vec!["dark".into()];
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 2);
+        let mut f = LoopFilter::default();
+        f.scale = LoopScale::Minor;
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 2);
+        f.scale = LoopScale::Major;
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 1);
+        f.scale = LoopScale::Neither;
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 2);
+        let mut f = LoopFilter::default();
+        f.types = lynx_ui_e::loop_keywords::MIDI;
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 1);
+        f.types = lynx_ui_e::loop_keywords::AUDIO | lynx_ui_e::loop_keywords::PATTERN;
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 5);
+        let mut f = LoopFilter::default();
+        f.favourites_only = true;
+        assert_eq!(filtered(&mut loops, &f, &[false, true, false, false, true], false, true, false, 100).rows.len(), 2);
+        let mut f = LoopFilter::default();
+        f.text = "dark NOT pad".into();
+        assert_eq!(filtered(&mut loops, &f, &[], false, true, false, 100).rows.len(), 1);
+    }
+
+    #[test]
+    fn keyword_counts_match_the_filter() {
+        let mut loops = sample_loops();
+        let f = LoopFilter { keywords: vec!["dark".into()], ..LoopFilter::default() };
+        let out = filtered(&mut loops, &f, &[], false, true, false, 100);
+        assert_eq!(out.counts, keyword_counts(&loops, &f, |_| false));
+        assert_eq!((out.counts["piano"], out.counts["kick"], out.counts["dark"]), (1, 0, 2));
+        // a favourite loop adds to the counts only when the filter asks for it
+        let f = LoopFilter { favourites_only: true, ..LoopFilter::default() };
+        let favourites = [false, true, false, false, true];
+        let out = filtered(&mut loops, &f, &favourites, false, true, false, 100);
+        assert_eq!(out.counts, keyword_counts(&loops, &f, |i| favourites.get(i).copied().unwrap_or(false)));
+        assert_eq!(out.rows.len(), 2);
+    }
+
+    #[test]
+    fn tempo_and_near_key_filters_build_their_rows() {
+        let mut loops: Vec<LoopKeywordInfo> =
+            ["/s/A 90 bpm Am.wav", "/s/B 120 bpm Em.wav", "/s/C 128 bpm.wav", "/s/Kick.wav"]
+                .iter()
+                .map(|p| loop_info(p))
+                .collect();
+        let f = build_loop_filter(&LoopFilter::default(), "", 1, 125.0, false, None);
+        let out = filtered(&mut loops, &f, &[], false, true, false, 100);
+        let paths: Vec<&str> = out.rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["/s/B 120 bpm Em.wav", "/s/C 128 bpm.wav"]);
+        let f = build_loop_filter(&LoopFilter::default(), "", 0, 125.0, true, Some(7));
+        let out = filtered(&mut loops, &f, &[], false, true, false, 100);
+        let paths: Vec<&str> = out.rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["/s/A 90 bpm Am.wav", "/s/Kick.wav"]);
+    }
+
+    #[test]
+    fn build_filter_takes_text_tempo_and_key() {
+        let base = LoopFilter { near_key: 3, ..LoopFilter::default() };
+        let f = build_loop_filter(&base, "  dark  ", 1, 125.0, false, Some(7));
+        assert_eq!(f.text, "dark");
+        assert_eq!((f.tempo_min, f.tempo_max), (117.5, 132.5));
+        assert_eq!(f.near_key, 3); // near-key off: the base stays
+        let f = build_loop_filter(&base, "", 0, 125.0, true, Some(7));
+        assert_eq!(f.near_key, 7);
+        assert_eq!((f.tempo_min, f.tempo_max), (0.0, 0.0));
+        let f = build_loop_filter(&base, "", 0, 120.0, true, None);
+        assert_eq!(f.near_key, 3); // no project key
+    }
+
+    #[test]
+    fn row_details_and_factory_rows() {
+        let mut loops = vec![loop_info("/s/Dark Piano 90 Am.wav"), loop_info("/s/Plain.wav")];
+        let out = filtered(&mut loops, &LoopFilter::default(), &[], false, true, false, 100);
+        assert_eq!(out.rows[0].detail, "90  \u{b7}  Am");
+        assert_eq!(out.rows[1].detail, " ");
+        assert_eq!(out.rows[0].factory, None);
+        // LYNX's own content: no file, so nothing to say gives an empty detail
+        let mut own = vec![loop_info("/lynx/Starter Beat.wav")];
+        let out = apply_loop_filter(
+            &mut own,
+            &LoopFilter::default(),
+            |_| false,
+            |_| None,
+            |p| (p == "/lynx/Starter Beat.wav").then(|| "Starter Beat".to_string()),
+            |_| None,
+            false,
+            true,
+            false,
+            100,
+        );
+        assert_eq!(out.rows[0].factory.as_deref(), Some("Starter Beat"));
+        assert_eq!(out.rows[0].detail, "");
+    }
+
+    #[test]
+    fn simple_rows_wait_for_their_length() {
+        let path = "/s/Piano 120 Cmaj.wav";
+        let mut loops = vec![loop_info(path)];
+        let out = filtered(&mut loops, &LoopFilter::default(), &[], true, true, false, 100);
+        assert!(out.rows[0].length_pending);
+        assert_eq!(out.unread, vec![path.to_string()]);
+        assert_eq!(out.rows[0].detail, "Piano \u{b7} 120bpm \u{b7} C");
+        let mut loops = vec![loop_info(path)];
+        let out = apply_loop_filter(
+            &mut loops,
+            &LoopFilter::default(),
+            |_| false,
+            |_| None,
+            |_| None,
+            |_| Some(2.0),
+            true,
+            true,
+            false,
+            100,
+        );
+        assert!(!out.rows[0].length_pending);
+        assert!(out.unread.is_empty());
+        assert_eq!(out.rows[0].detail, "1 bar \u{b7} Piano \u{b7} 120bpm \u{b7} C");
+        // a factory loop's length is not read
+        let mut own = vec![loop_info("/lynx/Starter Beat.wav")];
+        let out = apply_loop_filter(
+            &mut own,
+            &LoopFilter::default(),
+            |_| false,
+            |_| None,
+            |p| (p == "/lynx/Starter Beat.wav").then(|| "Starter Beat".to_string()),
+            |_| None,
+            true,
+            true,
+            false,
+            100,
+        );
+        assert!(!out.rows[0].length_pending);
+        assert!(out.unread.is_empty());
+    }
+
+    #[test]
+    fn analysis_fills_the_row_before_filtering() {
+        let mut loops = vec![loop_info("/s/Beat.wav")];
+        let out = apply_loop_filter(
+            &mut loops,
+            &LoopFilter::default(),
+            |_| false,
+            |p| {
+                (p == "/s/Beat.wav").then(|| LoopAnalysis { whole_beats: true, bpm: 128.0, key: Some((9, true)) })
+            },
+            |_| None,
+            |_| None,
+            false,
+            true,
+            false,
+            100,
+        );
+        assert_eq!((loops[0].tempo, loops[0].key_root, loops[0].scale), (128.0, 9, LoopScale::Minor));
+        assert_eq!(out.rows[0].detail, "128  \u{b7}  Am");
+        // the filter sees the filled tempo
+        let f = LoopFilter { tempo_min: 127.0, tempo_max: 129.0, ..LoopFilter::default() };
+        let mut loops = vec![loop_info("/s/Beat.wav")];
+        let out = apply_loop_filter(
+            &mut loops,
+            &f,
+            |_| false,
+            |_| Some(LoopAnalysis { whole_beats: true, bpm: 128.0, key: None }),
+            |_| None,
+            |_| None,
+            false,
+            true,
+            false,
+            100,
+        );
+        assert_eq!(out.rows.len(), 1);
+    }
+
+    #[test]
+    fn messages_follow_the_rows() {
+        let mut none: Vec<LoopKeywordInfo> = Vec::new();
+        let out = filtered(&mut none, &LoopFilter::default(), &[], false, false, false, 100);
+        assert_eq!(out.message, tr("Looking for loops..."));
+        assert_eq!(out.items_line, "0 items  \u{b7}  indexing...");
+        let mut loops = sample_loops();
+        let f = LoopFilter { keywords: vec!["nonsense".into()], ..LoopFilter::default() };
+        let out = filtered(&mut loops, &f, &[], false, true, false, 100);
+        assert!(out.rows.is_empty());
+        assert_eq!(out.message, tr("No loop matches these keywords."));
+        let out = filtered(&mut loops, &LoopFilter::default(), &[], false, true, true, 100);
+        assert_eq!(out.message, "");
+        assert_eq!(out.items_line, "6 items  \u{b7}  the first 100 files searched");
     }
 }

@@ -794,7 +794,7 @@ impl Engine {
 
     /// Voice slot, −1 when refused (no sample / state, or the key is off the keyboard).
     pub fn trigger(&mut self, note: NoteParams) -> i32 {
-        let (Some(state), Some(sample)) = (&self.state, &self.sample) else { return -1 };
+        let (Some(state), Some(sample)) = (self.state.clone(), self.sample.clone()) else { return -1 };
         if sample.length <= 0 {
             return -1;
         }
@@ -906,7 +906,7 @@ impl Engine {
 
     pub fn voice_active(&self, slot: i32) -> bool {
         slot >= 0
-            && slot as usize < Self::MAX_VOICES
+            && (slot as usize) < Self::MAX_VOICES
             && self.voices[slot as usize].used
             && self.voices[slot as usize].mode < 2
     }
@@ -1083,7 +1083,7 @@ impl Engine {
             out[2 * i + 1] += out_r;
             v.ring_idx = v.ring_idx.wrapping_add(1);
             v.t += v.step as f64;
-            if (v.wave_n - 1) as f64 < v.t {
+            if ((v.wave_n - 1) as f64) < v.t {
                 v.mode = 3;
                 v.ring_idx = v.ring_idx.wrapping_sub(1);
             }

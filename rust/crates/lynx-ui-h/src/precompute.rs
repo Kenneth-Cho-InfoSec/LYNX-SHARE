@@ -272,4 +272,25 @@ mod tests {
         assert_eq!(trim_text(32768), "0.0 dB");
         assert_eq!(trim_text(16384), "-6.0 dB");
     }
+
+    #[test]
+    fn every_toggle_has_its_own_texts_and_every_knob_default_fits() {
+        let mut labels = Vec::new();
+        let mut hints = Vec::new();
+        for t in TOGGLES {
+            assert!(!t.label().is_empty());
+            assert!(!t.hint().is_empty());
+            labels.push(t.label());
+            hints.push(t.hint());
+        }
+        labels.sort();
+        labels.dedup();
+        hints.sort();
+        hints.dedup();
+        assert_eq!(labels.len(), TOGGLES.len());
+        assert_eq!(hints.len(), TOGGLES.len());
+        for k in FADE_KNOBS.iter().chain(LEGACY_KNOBS.iter()) {
+            assert!(k.min <= k.default && k.default <= k.max, "{:?}", k);
+        }
+    }
 }

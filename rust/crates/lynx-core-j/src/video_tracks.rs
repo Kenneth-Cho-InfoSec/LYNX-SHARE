@@ -4,7 +4,12 @@
 //! The JUCE view, the thumbnails, the windows and the ffmpeg mux stay with the host; this module has
 //! the lane geometry, the hit parts, the track names / colours and the export-file choice.
 
-use lynx_core::song::video::{VideoClip, VideoTrack};
+use crate::tempo_map::TempoMap;
+use crate::video_player_view::first_free_track;
+use std::collections::HashSet;
+use lynx_core::song::video::{videotrack, VideoClip, VideoSettings, VideoTrack};
+use lynx_core::song::Song;
+use lynx_core::videotime::{nearest_rate, Rate};
 
 pub const TIMECODE_HEIGHT: i32 = 16;
 pub const DEFAULT_LANE_HEIGHT: i32 = 60;
@@ -176,6 +181,656 @@ pub fn video_file_for(audio: &str, source: Option<&str>) -> String {
         format!("{} (video){ext}", without_extension(audio))
     } else {
         f
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Filmstrip thumbnails (`makeThumbs` / `thumbAt`): at most ~300 small frames per file. The decoding stays with the
+// host; the plan, the frame times and the nearest decoded thumbnail are data.
+
+pub const THUMB_HEIGHT: i32 = 54;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThumbPlan {
+    pub width: i32,
+    pub height: i32,
+    pub interval: f64,
+    pub count: usize,
+    pub duration: f64,
+}
+
+/// The thumbnail strip's size, spacing and count; `None` when nothing can be drawn (no video, no
+/// duration or no size: the C++ sets the strip done).
+pub fn thumb_plan(has_video: bool, duration: f64, width: i32, height: i32) -> Option<ThumbPlan> {
+    if !has_video || !duration.is_finite() || duration <= 0.0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let h = THUMB_HEIGHT;
+    let w = ((h as f64 * width as f64 / height as f64).round() as i32).clamp(24, 128) & !1;
+    let interval = (duration / 300.0).max(0.5);
+    let count = (duration / interval).ceil() as usize;
+    Some(ThumbPlan { width: w, height: h, interval, count, duration })
+}
+
+/// The thumbnail passes, coarse to fine: every 8th frame, then 4th, 2nd, all.
+pub const THUMB_STRIDES: [i32; 4] = [8, 4, 2, 1];
+
+/// The file time thumbnail `index` is taken at: the middle of its interval, kept a frame short of
+/// the end. `frameDur` is one frame at the video's rate (30 when it has none).
+pub fn thumb_frame_time(plan: &ThumbPlan, index: usize, fps: f64) -> f64 {
+    let frame_dur = 1.0 / if fps > 1.0 { fps } else { 30.0 };
+    (plan.duration - frame_dur).min(index as f64 * plan.interval + plan.interval * 0.5)
+}
+
+/// The thumbnail shown at a file time: the nearest decoded one, earlier first. `valid[i]` says
+/// whether image `i` is decoded yet.
+pub fn thumb_at(interval: f64, valid: &[bool], file_seconds: f64) -> Option<usize> {
+    let n = valid.len();
+    if n == 0 || !(interval > 0.0) || !interval.is_finite() {
+        return None;
+    }
+    let i = ((file_seconds / interval).floor() as i64).clamp(0, n as i64 - 1) as usize;
+    for d in 0..n {
+        if d <= i && valid[i - d] {
+            return Some(i - d);
+        }
+        if i + d < n && valid[i + d] {
+            return Some(i + d);
+        }
+    }
+    None
+}
+
+/// The ffmpeg arguments that decode the whole strip as raw BGRA frames.
+pub fn thumb_ffmpeg_args(ffmpeg: &str, path: &str, plan: &ThumbPlan) -> Vec<String> {
+    vec![
+        ffmpeg.to_string(),
+        "-nostdin".into(),
+        "-v".into(),
+        "quiet".into(),
+        "-i".into(),
+        path.to_string(),
+        "-an".into(),
+        "-sn".into(),
+        "-vf".into(),
+        format!("fps=1/{:.6},scale={}:{}", plan.interval, plan.width, plan.height),
+        "-pix_fmt".into(),
+        "bgra".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-".into(),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The decoded-WAV cache names (`cachedWav`, `extractAudio`).
+
+/// A stable 64-bit string hash for cache file names. The C++ uses JUCE's `String::hashCode64`;
+/// the hash is only ever part of a cache file name, so any stable 64-bit hash behaves the same.
+/// This one is FNV-1a.
+pub fn hash64(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn hex64(v: u64) -> String {
+    format!("{v:x}")
+}
+
+/// The cached WAV and its `.check` sidecar for a decoded source (`cachedWav`): the key is the
+/// source's full path, modification time and size, so a changed file makes a new name.
+pub fn cached_wav_names(stem: &str, suffix: &str, full_path: &str, mtime_ms: i64, size: i64) -> (String, String) {
+    let key = format!("{}-{}-{}", hex64(hash64(full_path)), hex64(mtime_ms as u64), hex64(size as u64));
+    let wav = format!("{stem}{suffix}{}.wav", hex64(hash64(&key)));
+    let check = format!("{wav}.check");
+    (wav, check)
+}
+
+/// The WAV name `extractAudio` gives an extracted sound track: the source's stem, " (audio) " and
+/// the first 8 characters of the path / modification-time key.
+pub fn extract_audio_wav_name(stem: &str, full_path: &str, mtime_ms: i64) -> String {
+    let key = format!("{}-{}", hex64(hash64(full_path)), hex64(mtime_ms as u64));
+    format!("{stem} (audio) {}.wav", key.chars().take(8).collect::<String>())
+}
+
+fn file_stem(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(dot) => &name[..dot],
+        None => name,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The checked decoded-WAV cache (`cachedWav`, `soundTrackWav`, `soundFileWav`, `soundFileProblem`):
+// a WAV that fails its sidecar check (or one from before the check, without the file) is deleted,
+// made again and logged once. The filesystem, the XXH3 sidecar (`core/CacheCheck.h`, ported in
+// lynx-engine-e / lynx-formats-d) and the decoders stay with the host, behind `WavCacheHost`.
+
+/// Why a cached file failed its check (the log line's words, `cachecheck::Verdict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheVerdict {
+    Ok,
+    OldFormat,
+    Truncated,
+    Mismatch,
+    Unreadable,
+}
+
+impl CacheVerdict {
+    pub fn describe(self) -> &'static str {
+        match self {
+            CacheVerdict::Ok => "ok",
+            CacheVerdict::OldFormat => "an older format without a check",
+            CacheVerdict::Truncated => "its size does not match: cut short",
+            CacheVerdict::Mismatch => "its content hash does not match: a changed byte",
+            CacheVerdict::Unreadable => "not a cache file",
+        }
+    }
+}
+
+/// The host side of `cachedWav`: the cache folder, the sidecar check and the decoders.
+pub trait WavCacheHost {
+    fn create_directory(&mut self, folder: &str);
+    /// The source's (`last modification` in ms, size in bytes) for the cache key.
+    fn source_mtime_ms_and_size(&self, path: &str) -> (i64, i64);
+    fn exists_as_file(&self, path: &str) -> bool;
+    fn file_size(&self, path: &str) -> i64;
+    fn load_file_as_data(&self, path: &str) -> Option<Vec<u8>>;
+    fn load_file_as_string(&self, path: &str) -> String;
+    fn delete_file(&mut self, path: &str);
+    fn replace_with_data(&mut self, path: &str, data: &[u8]) -> bool;
+    fn move_file_to(&mut self, from: &str, to: &str) -> bool;
+    /// `core/CacheCheck.h`'s `sidecarMatches` / `sidecarText` (XXH3-64).
+    fn sidecar_matches(&self, sidecar: &str, data: &[u8]) -> CacheVerdict;
+    fn sidecar_text(&self, data: &[u8]) -> String;
+    /// `cachecheck::reportRebuilt`: one log line per rebuilt file.
+    fn report_rebuilt(&mut self, file: &str, why: CacheVerdict);
+    /// `media::extractAudioToWav` / `media::extractSoundFileToWav` (the latter also reports
+    /// whether there is no decoder at all, as its `noDecoder` out-parameter does).
+    fn extract_audio_to_wav(&mut self, video: &str, wav: &str) -> bool;
+    fn extract_sound_file_to_wav(&mut self, file: &str, wav: &str) -> (bool, bool);
+}
+
+fn join_path(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else if folder.ends_with(['/', '\\']) {
+        format!("{folder}{name}")
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+/// The notice `soundFileProblem` shows, as data (the host shows it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundFileProblem {
+    pub id: String,
+    pub text: String,
+    pub detail: String,
+    pub action_text: String,
+    /// The install help the action shows (`soundFileMessage(file, true)`); empty without an action.
+    pub action_message: String,
+}
+
+/// `cachedWav`'s session state: the WAVs already checked this session and the sound files already
+/// told about (the C++'s two static sets). One cache is used from one thread at a time, as the
+/// C++ holds its lock for a whole `cachedWav`.
+#[derive(Clone, Debug, Default)]
+pub struct WavCache {
+    checked: HashSet<String>,
+    told: HashSet<String>,
+}
+
+impl WavCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `cachedWav`: the decoded copy of `source` as a checked WAV in `folder` (made by `extract`
+    /// the first time; `None` when it could not be made).
+    pub fn cached_wav(
+        &mut self,
+        host: &mut dyn WavCacheHost,
+        source: &str,
+        folder: &str,
+        suffix: &str,
+        extract: &mut dyn FnMut(&mut dyn WavCacheHost, &str, &str) -> bool,
+    ) -> Option<String> {
+        host.create_directory(folder);
+        let (mtime_ms, size) = host.source_mtime_ms_and_size(source);
+        let (wav_name, _) = cached_wav_names(file_stem(source), suffix, source, mtime_ms, size);
+        let wav = join_path(folder, &wav_name);
+        let check = format!("{wav}.check");
+        if host.exists_as_file(&wav) && host.file_size(&wav) > 44 {
+            if self.checked.contains(&wav) {
+                return Some(wav);
+            }
+            let verdict = match host.load_file_as_data(&wav) {
+                Some(data) => {
+                    let sidecar = host.load_file_as_string(&check);
+                    host.sidecar_matches(&sidecar, &data)
+                }
+                None => CacheVerdict::Unreadable,
+            };
+            if verdict == CacheVerdict::Ok {
+                self.checked.insert(wav.clone());
+                return Some(wav);
+            }
+            host.delete_file(&wav);
+            host.delete_file(&check);
+            host.report_rebuilt(&wav, verdict);
+        }
+        let stem = wav_name.strip_suffix(".wav").unwrap_or(&wav_name);
+        let temp = join_path(folder, &format!("{stem}.part.wav"));
+        let made = extract(host, source, &temp) && host.load_file_as_data(&temp).map_or(false, |data| {
+            let side = host.sidecar_text(&data);
+            host.replace_with_data(&check, side.as_bytes()) && host.move_file_to(&temp, &wav)
+        });
+        if made {
+            self.checked.insert(wav.clone());
+            return Some(wav);
+        }
+        host.delete_file(&temp);
+        host.delete_file(&check);
+        None
+    }
+
+    /// `soundTrackWav`: a video's sound track as a WAV in the "video-audio" cache folder.
+    pub fn sound_track_wav(&mut self, host: &mut dyn WavCacheHost, video: &str) -> Option<String> {
+        self.cached_wav(host, video, "video-audio", " (sound) ", &mut |h, s, t| h.extract_audio_to_wav(s, t))
+    }
+
+    /// `soundFileWav`: an unloaded audio file's sound as a WAV in the "decoded-audio" folder;
+    /// when it cannot be made the user is told once (`soundFileProblem`).
+    pub fn sound_file_wav(&mut self, host: &mut dyn WavCacheHost, file: &str) -> Option<String> {
+        if !host.exists_as_file(file) {
+            return None;
+        }
+        let mut no_decoder = false;
+        let wav = self
+            .cached_wav(host, file, "decoded-audio", " ", &mut |h, s, t| {
+                let (ok, nd) = h.extract_sound_file_to_wav(s, t);
+                no_decoder = nd;
+                ok
+            });
+        let exists = wav.as_deref().map_or(false, |w| host.exists_as_file(w));
+        if !exists {
+            let _ = self.sound_file_problem(file, no_decoder);
+        }
+        wav
+    }
+
+    /// `soundFileProblem`: the once-per-file-and-reason notice; `None` when it was already shown.
+    pub fn sound_file_problem(&mut self, full_path: &str, no_decoder: bool) -> Option<SoundFileProblem> {
+        if !self.told.insert(format!("{full_path}|{}", if no_decoder { "n" } else { "r" })) {
+            return None;
+        }
+        let file_name = full_path.rsplit(['/', '\\']).next().unwrap_or(full_path);
+        let mut p = SoundFileProblem {
+            id: format!("sample.decoder.{full_path}"),
+            text: String::new(),
+            detail: String::new(),
+            action_text: String::new(),
+            action_message: String::new(),
+        };
+        if no_decoder {
+            p.text = format!("{file_name} needs ffmpeg to play here");
+            p.detail = "Install ffmpeg (free), then load the file again.".to_string();
+            p.action_text = "How to install".to_string();
+            p.action_message = crate::video_media::sound_file_message(file_name, true);
+        } else {
+            p.text = crate::video_media::sound_file_message(file_name, false);
+        }
+        Some(p)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Importing a video (`importVideo`) and extracting its sound (`extractAudio`): the model edits.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportPlan {
+    /// The track the clip goes on (an existing index, or the new track's index when `add_track`).
+    pub track: i32,
+    pub add_track: bool,
+    /// The frame rate taken from the video (the first video decides), when it had none set.
+    pub rate: Option<Rate>,
+    /// The clip's start, snapped to the frame grid.
+    pub start: f64,
+    /// The clip's length (the video's duration, or 10 s when it has none).
+    pub duration: f64,
+}
+
+/// Where a video import puts the clip: the given track when it is valid, else the first track
+/// with nothing in the clip's span, else a new track. A first video also sets the frame rate.
+pub fn import_video_plan(
+    tracks: &[VideoTrack],
+    settings: &VideoSettings,
+    fps: f64,
+    song_seconds: f64,
+    duration: f64,
+    track: i32,
+) -> ImportPlan {
+    let duration = if duration > 0.0 { duration } else { 10.0 };
+    let at = song_seconds.max(0.0);
+    let mut add_track = false;
+    let mut t = track;
+    if t < 0 || t as usize >= tracks.len() {
+        // the first track with nothing in the clip's span, else a new one
+        t = -1;
+        for (i, tr) in tracks.iter().enumerate() {
+            if tr.clips.iter().all(|c| !(c.start < at + duration && c.end() > at)) {
+                t = i as i32;
+                break;
+            }
+        }
+        if t < 0 {
+            add_track = true;
+            t = tracks.len() as i32;
+        }
+    }
+    let rate = if settings.rate_from_video { nearest_rate(fps) } else { None };
+    let mut effective = settings.clone();
+    if let Some(r) = rate {
+        effective.rate = r;
+    }
+    let start = videotrack::snap_to_frame(&effective, at);
+    ImportPlan { track: t, add_track, rate, start, duration }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractAudioPlan {
+    /// The audio clip's file name (and its channel name without ".wav").
+    pub wav_name: String,
+    pub channel_name: String,
+    /// The Playlist track with no clip in the span.
+    pub track: i32,
+    pub start: i64,
+    pub length: i64,
+    pub offset: i64,
+}
+
+/// The audio clip `extractAudio` makes from a video clip: its WAV name, its song-tick span and
+/// offset, and the first free Playlist track (`occupied`: track, start, end).
+pub fn extract_audio_plan(
+    clip: &VideoClip,
+    map: &TempoMap,
+    bpm: f64,
+    ppq: f64,
+    occupied: &[(i32, i64, i64)],
+    mtime_ms: i64,
+) -> ExtractAudioPlan {
+    let start = map.ticks(clip.start).round() as i64;
+    let end = map.ticks(clip.end()).round() as i64;
+    let offset = (clip.offset * bpm.max(1.0) / 60.0 * ppq).round() as i64;
+    let wav_name = extract_audio_wav_name(file_stem(&clip.path), &clip.path, mtime_ms);
+    let channel_name = wav_name.strip_suffix(".wav").unwrap_or(&wav_name).to_string();
+    ExtractAudioPlan {
+        wav_name,
+        channel_name,
+        track: first_free_track(occupied, start, end - start),
+        start,
+        length: (end - start).max(1),
+        offset,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Exporting with the video (`muxWithVideo`): the picture is placed at the clip's start and read from its offset,
+// black until then, as long as the audio. `runFfmpeg` stays with the host.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuxError {
+    NoClip,
+    UnreadableAudio,
+    UnreadableVideo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuxAttempt {
+    /// The picture as it is (no re-encode, no quality loss).
+    Copy,
+    /// Re-encoded with this video codec, the audio's length kept.
+    Reencode(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuxPlan {
+    /// The attempts in order; the first that succeeds wins.
+    pub attempts: Vec<MuxAttempt>,
+    /// The black lead-in before the clip's picture.
+    pub delay: f64,
+    /// From where in the video file the picture is read.
+    pub from: f64,
+    /// The picture's length.
+    pub end: f64,
+    pub audio_length: f64,
+    /// One frame at the project's rate.
+    pub frame: f64,
+}
+
+/// The export plan: the clip's picture placed at its start, the audio's length the limit. `video_exists`
+/// is the file check; `origin` is the export's start in song time.
+pub fn mux_plan(
+    clip: Option<&VideoClip>,
+    video_exists: bool,
+    origin: f64,
+    audio_length: f64,
+    rate: &Rate,
+) -> Result<MuxPlan, MuxError> {
+    let clip = clip.ok_or(MuxError::NoClip)?;
+    if audio_length <= 0.0 {
+        return Err(MuxError::UnreadableAudio);
+    }
+    if !video_exists {
+        return Err(MuxError::UnreadableVideo);
+    }
+    let frame = 1.0 / rate.fps().max(1.0);
+    let mut delay = clip.start - origin;
+    let mut from = clip.offset;
+    if delay < 0.0 {
+        from -= delay;
+        delay = 0.0;
+    }
+    let end = clip.length.min(audio_length - delay);
+    let mut attempts = Vec::new();
+    if delay < frame * 0.5 && from < frame * 0.5 {
+        attempts.push(MuxAttempt::Copy);
+    }
+    attempts.push(MuxAttempt::Reencode("libx264"));
+    attempts.push(MuxAttempt::Reencode("mpeg4"));
+    Ok(MuxPlan { attempts, delay, from, end, audio_length, frame })
+}
+
+fn seconds(v: f64) -> String {
+    format!("{v:.6}")
+}
+
+fn mux_base(ffmpeg: &str) -> Vec<String> {
+    vec![ffmpeg.into(), "-hide_banner".into(), "-nostdin".into(), "-y".into()]
+}
+
+/// The arguments of a [`MuxAttempt::Copy`].
+pub fn mux_copy_args(ffmpeg: &str, video: &str, audio: &str, out: &str, audio_length: f64) -> Vec<String> {
+    let mut a = mux_base(ffmpeg);
+    a.extend([
+        "-i".into(), video.into(), "-i".into(), audio.into(), "-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into(),
+        "-c:v".into(), "copy".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "320k".into(), "-t".into(),
+        seconds(audio_length), out.into(),
+    ]);
+    a
+}
+
+/// The arguments of a [`MuxAttempt::Reencode`]: black until the clip starts, the clip from `from`, as long
+/// as the audio.
+pub fn mux_reencode_args(
+    ffmpeg: &str,
+    video: &str,
+    audio: &str,
+    out: &str,
+    codec: &str,
+    plan: &MuxPlan,
+    rate: &Rate,
+) -> Vec<String> {
+    let filter = format!(
+        "[0:v:0]tpad=start_duration={}:start_mode=add:color=black:stop_mode=add:stop_duration={},fps={}/{},format=yuv420p[v]",
+        seconds(plan.delay),
+        seconds((plan.audio_length - plan.delay - plan.end).max(0.0)),
+        rate.num,
+        rate.den
+    );
+    let mut a = mux_base(ffmpeg);
+    a.extend([
+        "-ss".into(), seconds(plan.from), "-t".into(), seconds(plan.frame.max(plan.end)), "-i".into(), video.into(),
+        "-i".into(), audio.into(), "-filter_complex".into(), filter, "-map".into(), "[v]".into(), "-map".into(),
+        "1:a:0".into(), "-c:v".into(), codec.into(),
+    ]);
+    if codec == "libx264" {
+        a.extend(["-crf".into(), "16".into(), "-preset".into(), "medium".into()]);
+    } else {
+        a.extend(["-q:v".into(), "2".into()]);
+    }
+    a.extend([
+        "-c:a".into(), "aac".into(), "-b:a".into(), "320k".into(), "-t".into(), seconds(plan.audio_length), out.into(),
+    ]);
+    a
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The video window (`VideoWindow` in VideoTracks.cpp): the decoder fit, the burn-in box, the picture area,
+// the title and messages, and the size menu. The window itself stays with the host.
+
+/// The decoder's size for a surface: the video fitted inside (up or down), then at the display's DPI.
+pub fn decoder_fit_size(surface_w: i32, surface_h: i32, info_w: i32, info_h: i32, dpi: f64) -> (i32, i32) {
+    let (mut w, mut h) = (surface_w, surface_h);
+    if info_w > 0 && info_h > 0 {
+        let fit = (w as f64 / info_w as f64).min(h as f64 / info_h as f64);
+        w = (info_w as f64 * fit).round() as i32;
+        h = (info_h as f64 * fit).round() as i32;
+    }
+    let scale = dpi.max(1.0);
+    ((w as f64 * scale).round() as i32, (h as f64 * scale).round() as i32)
+}
+
+/// Where the picture is drawn in the window: the whole window when not keeping the aspect (or with no
+/// image), else the image fitted and centred.
+pub fn picture_area(width: i32, height: i32, image_w: i32, image_h: i32, keep_aspect: bool) -> crate::video_player_view::Rect {
+    use crate::video_player_view::Rect;
+    if !keep_aspect || image_w <= 0 || image_h <= 0 {
+        return Rect::new(0, 0, width, height);
+    }
+    let scale = (width as f64 / image_w as f64).min(height as f64 / image_h as f64);
+    let w = (image_w as f64 * scale).round() as i32;
+    let h = (image_h as f64 * scale).round() as i32;
+    Rect::new((width - w) / 2, (height - h) / 2, w, h)
+}
+
+/// The burn-in timecode's box (white on black, bottom centre): the font is 6% of the height,
+/// clamped 14..48 px; `text_width` is the measured width before the 16 px padding.
+pub fn burn_in_box(width: i32, height: i32, text_width: f32) -> crate::video_player_view::Rect {
+    use crate::video_player_view::Rect;
+    let fh = (height as f32 * 0.06).clamp(14.0, 48.0);
+    let w = text_width.ceil() as i32 + 16;
+    Rect::new((width - w) / 2, height - (fh * 1.9) as i32, w, (fh * 1.4) as i32)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The window's title: the track's name, then the clip's file name while a clip shows.
+pub fn window_title(track_name: &str, showing_path: Option<&str>) -> String {
+    match showing_path {
+        Some(path) => format!("{track_name} - {}", file_name(path)),
+        None => track_name.to_string(),
+    }
+}
+
+/// What the window says when it has no picture: the mute / no-video state, a missing file, or the
+/// decoder's message for an unreadable one (`cannot_read`).
+pub fn window_message(show: bool, muted: bool, path_exists: bool, path: &str, cannot_read: &str) -> String {
+    if !show {
+        if muted {
+            "This video track is muted".to_string()
+        } else {
+            "No video at this position".to_string()
+        }
+    } else if !path_exists {
+        format!("The video was not found:\n{path}")
+    } else {
+        cannot_read.to_string()
+    }
+}
+
+/// The content size of the "Video size N%" menu entries (the window's border and title bar are the
+/// host's).
+pub fn window_size_menu(info_w: i32, info_h: i32, dpi: f64, pct: i32) -> (i32, i32) {
+    let scale = dpi.max(1.0);
+    (
+        (info_w as f64 * pct as f64 / 100.0 / scale).round() as i32,
+        (info_h as f64 * pct as f64 / 100.0 / scale).round() as i32,
+    )
+}
+
+/// The timecode ruler's label spacing: the first step (frames, then seconds, then minutes) whose
+/// on-screen width is at least 90 px; an hour when none is.
+pub fn timecode_label_step(px_per_second: f64, fps: f64) -> f64 {
+    let frame = 1.0 / if fps > 0.0 { fps } else { 25.0 };
+    for s in [
+        frame,
+        2.0 * frame,
+        5.0 * frame,
+        10.0 * frame,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0,
+        15.0,
+        30.0,
+        60.0,
+        120.0,
+        300.0,
+        600.0,
+        900.0,
+        1800.0,
+        3600.0,
+    ] {
+        if s * px_per_second >= 90.0 {
+            return s;
+        }
+    }
+    3600.0
+}
+
+/// The width of one thumbnail in a clip's body: the strip's aspect at the body's height, at least 8 px.
+pub fn thumbnail_tile_width(strip_w: i32, strip_h: i32, body_h: i32) -> i32 {
+    if strip_w <= 0 || strip_h <= 0 {
+        return 8;
+    }
+    ((strip_w as f64 * body_h as f64 / strip_h as f64).round() as i32).max(8)
+}
+
+/// The first thumbnail slot that is visible: the slots align to the clip's start.
+pub fn first_visible_thumbnail(body_x: i32, lane_x: i32, tile_w: i32) -> i32 {
+    if tile_w <= 0 {
+        return 0;
+    }
+    // i64: the difference of two i32 can leave i32 (and overflow it).
+    ((lane_x as i64 - body_x as i64) / tile_w as i64).clamp(0, i32::MAX as i64) as i32
+}
+
+/// The track header's second line: "empty" or the clip count (the C++ has no singular form).
+pub fn clip_count_text(clips: usize) -> String {
+    if clips == 0 {
+        "empty".to_string()
+    } else {
+        format!("{clips} clips")
     }
 }
 
@@ -487,6 +1142,188 @@ pub fn hint_for(hit: Hit, tracks: &[VideoTrack], clip_timecode: Option<&str>) ->
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The lanes view's remaining state decisions (`playheadSeconds`, `secondsAt` / `xOf`, `showWindow` /
+// `syncWindows`, `visibilityChanged`, `timerCallback`, `waitForThumbnails`, `mouseMove` / `mouseExit`,
+// `importVideo` / `chooseAndImport`): the Playlist, engine, windows and threads stay with the host; these
+// are the choices they make with the values handed in.
+
+/// `playheadSeconds`: the song time of the (rounded, non-negative) playhead tick.
+pub fn playhead_seconds(song: &Song, playhead_ticks: f64) -> f64 {
+    song.seconds_for_ticks(playhead_ticks.max(0.0).round() as i64)
+}
+
+/// `VideoLanesView::secondsAt`: the song time at a lane x (never before the song's start).
+pub fn seconds_at(map: &TempoMap, x: i32, x_to_tick: impl Fn(i32) -> f64) -> f64 {
+    map.seconds(x_to_tick(x).max(0.0))
+}
+
+/// `VideoLanesView::xOf`: the lane x of a song time (floored, as the C++ cast after `floor`).
+pub fn x_of(map: &TempoMap, seconds: f64, tick_to_x: impl Fn(f64) -> f64) -> i32 {
+    tick_to_x(map.ticks(seconds)).floor() as i32
+}
+
+/// What `showWindow` does for a track: bring its window front, open a new one, or nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowWindow {
+    Front,
+    Open,
+    Invalid,
+}
+
+/// `showWindow`'s choice over the open windows (`open_tracks`, by track index) for `track_count` tracks.
+pub fn show_window_decision(open_tracks: &[i32], track: i32, track_count: usize) -> ShowWindow {
+    if open_tracks.contains(&track) {
+        ShowWindow::Front
+    } else if track < 0 || track as usize >= track_count {
+        ShowWindow::Invalid
+    } else {
+        ShowWindow::Open
+    }
+}
+
+/// `syncWindows`: close the windows of tracks that no longer exist; returns the closed tracks, in order.
+pub fn sync_windows(open_tracks: &mut Vec<i32>, track_count: usize) -> Vec<i32> {
+    let mut closed = Vec::new();
+    let mut kept = Vec::with_capacity(open_tracks.len());
+    for t in open_tracks.drain(..) {
+        if t >= track_count as i32 {
+            closed.push(t);
+        } else {
+            kept.push(t);
+        }
+    }
+    *open_tracks = kept;
+    closed
+}
+
+/// What `visibilityChanged` does with the lanes' 30 Hz timer (round 190rn: only while shown).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanesTimerVisibility {
+    /// `startTimerHz(30)` and one `timerCallback` now.
+    StartAndTick,
+    Stop,
+}
+
+pub fn lanes_timer_visibility(visible: bool) -> LanesTimerVisibility {
+    if visible {
+        LanesTimerVisibility::StartAndTick
+    } else {
+        LanesTimerVisibility::Stop
+    }
+}
+
+/// One `timerCallback`'s repaint decision: the playhead strip to repaint, and a full repaint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanesTick {
+    pub playhead_rect: Option<crate::video_player_view::Rect>,
+    pub repaint_all: bool,
+}
+
+/// `timerCallback`'s state: the last playhead x and whether thumbnails were pending last tick.
+#[derive(Clone, Copy, Debug)]
+pub struct LanesTimer {
+    last_playhead_x: i32,
+    thumbs_were_pending: bool,
+}
+
+impl LanesTimer {
+    pub fn new() -> Self {
+        Self { last_playhead_x: -1, thumbs_were_pending: false }
+    }
+
+    /// One tick: `playhead_tick` is the Playlist's (negative: no playhead), `thumbs_pending` whether
+    /// any thumbnail strip is still being made.
+    pub fn tick(
+        &mut self,
+        playhead_tick: Option<f64>,
+        tick_to_x: impl Fn(f64) -> f64,
+        height: i32,
+        thumbs_pending: bool,
+    ) -> LanesTick {
+        let x = playhead_tick.filter(|t| *t >= 0.0).map_or(-1, |t| tick_to_x(t) as i32);
+        let rect = if x != self.last_playhead_x {
+            let r = crate::video_player_view::Rect::new(
+                x.min(self.last_playhead_x) - 2,
+                0,
+                (x - self.last_playhead_x).abs() + 5,
+                height,
+            );
+            self.last_playhead_x = x;
+            Some(r)
+        } else {
+            None
+        };
+        let repaint_all = thumbs_pending || self.thumbs_were_pending;
+        self.thumbs_were_pending = thumbs_pending;
+        LanesTick { playhead_rect: rect, repaint_all }
+    }
+}
+
+/// Whether any thumbnail strip is still being made (`waitForThumbnails` / `timerCallback`).
+pub fn thumbs_pending(done: &[bool]) -> bool {
+    done.iter().any(|d| !*d)
+}
+
+/// One `waitForThumbnails` loop step (it sleeps 20 ms between checks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbWait {
+    Ready,
+    Sleep,
+    Timeout,
+}
+
+/// The step's verdict: ready whenever nothing is pending (checked first, even past the deadline),
+/// else timed out once past `timeout_ms` (strictly), else keep waiting.
+pub fn thumb_wait_step(pending: bool, elapsed_ms: f64, timeout_ms: f64) -> ThumbWait {
+    if !pending {
+        ThumbWait::Ready
+    } else if elapsed_ms > timeout_ms {
+        ThumbWait::Timeout
+    } else {
+        ThumbWait::Sleep
+    }
+}
+
+/// `mouseMove`'s hover update: the new hover and whether it changed (only then does the C++ repaint).
+pub fn hover_next(prev: Hit, next: Hit) -> (Hit, bool) {
+    (next, prev.track != next.track || prev.clip != next.clip || prev.part != next.part)
+}
+
+/// `mouseExit`'s hover reset (the C++'s default `Hit{}`: no track, no clip).
+pub fn exit_hover() -> Hit {
+    Hit { track: -1, clip: -1, part: Part::None }
+}
+
+/// `importVideo`'s gate before its model edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportVideoDecision {
+    /// The file does not exist: nothing happens.
+    MissingFile,
+    /// No decoder could read a video in it: the warning text (file name, then why).
+    NoVideo { warning: String },
+    Import,
+}
+
+pub fn import_video_decision(exists: bool, has_video: bool, full_path: &str, cannot_read: &str) -> ImportVideoDecision {
+    if !exists {
+        ImportVideoDecision::MissingFile
+    } else if !has_video {
+        ImportVideoDecision::NoVideo { warning: format!("{}\n\n{cannot_read}", file_name(full_path)) }
+    } else {
+        ImportVideoDecision::Import
+    }
+}
+
+/// `chooseAndImport`'s import position: the playhead in song mode, the song's start otherwise.
+pub fn choose_import_seconds(song_mode: bool, playhead: f64) -> f64 {
+    if song_mode {
+        playhead
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +1446,878 @@ mod tests {
         assert!(is_video_file("/v/A.MP4") && is_video_file("b.mkv") && !is_video_file("c.wav"));
         let drops = drop_imports(["a.mp4", "b.txt", "c.mov"], 1);
         assert_eq!(drops, vec![("a.mp4", 1), ("c.mov", -1)]);
+    }
+
+    #[test]
+    fn thumbnail_plan_and_frame_times() {
+        assert_eq!(thumb_plan(false, 10.0, 1920, 1080), None);
+        assert_eq!(thumb_plan(true, 0.0, 1920, 1080), None);
+        assert_eq!(thumb_plan(true, 10.0, 0, 1080), None);
+        assert_eq!(thumb_plan(true, 10.0, 1920, 0), None);
+        // 54 px tall, the aspect kept, clamped to 24..128 and made even
+        let wide = thumb_plan(true, 600.0, 1920, 1080).unwrap();
+        assert_eq!((wide.width, wide.height), (96, 54));
+        assert_eq!((wide.interval, wide.count), (2.0, 300));
+        assert_eq!(thumb_plan(true, 10.0, 1080, 1080).unwrap().width, 54);
+        assert_eq!(thumb_plan(true, 10.0, 1000, 1000).unwrap().width, 54);
+        assert_eq!(thumb_plan(true, 10.0, 1920, 10800).unwrap().width, 24);
+        assert_eq!(thumb_plan(true, 10.0, 300, 1000).unwrap().width, 24);
+        assert_eq!(thumb_plan(true, 10.0, 10800, 1080).unwrap().width, 128);
+        assert_eq!(thumb_plan(true, 10.0, 5000, 1000).unwrap().width, 128);
+        // an odd width loses its last pixel
+        assert_eq!(thumb_plan(true, 10.0, 540, 1080).unwrap().width, 26);
+        // one per 0.5 s up to 150 s, then at most 300
+        assert_eq!((thumb_plan(true, 10.0, 16, 9).unwrap().interval, thumb_plan(true, 10.0, 16, 9).unwrap().count), (0.5, 20));
+        assert_eq!(thumb_plan(true, 100.0, 16, 9).unwrap().count, 200);
+        assert_eq!(thumb_plan(true, 150.0, 16, 9).unwrap().count, 300);
+        assert_eq!(thumb_plan(true, 0.4, 16, 9).unwrap().count, 1); // a tiny video still gets one
+        let long = thumb_plan(true, 600.0, 16, 9).unwrap();
+        assert_eq!((long.interval, long.count), (2.0, 300));
+
+        let plan = thumb_plan(true, 10.0, 1920, 1080).unwrap();
+        assert_eq!(thumb_frame_time(&plan, 0, 25.0), 0.25);
+        assert_eq!(thumb_frame_time(&plan, 19, 25.0), 9.75); // the middle of the interval
+        assert_eq!(thumb_frame_time(&plan, 20, 25.0), 10.0 - 1.0 / 25.0); // then a frame short of the end
+        assert_eq!(thumb_frame_time(&plan, 100, 25.0), 10.0 - 1.0 / 25.0);
+        assert_eq!(thumb_frame_time(&plan, 3, 10.0), 1.75);
+        assert_eq!(thumb_frame_time(&plan, 0, 0.0), 0.25); // no rate: 30 fps
+        assert_eq!(thumb_frame_time(&plan, 0, 1.0), 0.25); // 1 fps is no rate either
+        assert_eq!(THUMB_STRIDES, [8, 4, 2, 1]);
+        assert_eq!(
+            thumb_ffmpeg_args("ffmpeg", "/v/a.mp4", &plan),
+            [
+                "ffmpeg", "-nostdin", "-v", "quiet", "-i", "/v/a.mp4", "-an", "-sn", "-vf", "fps=1/0.500000,scale=96:54",
+                "-pix_fmt", "bgra", "-f", "rawvideo", "-",
+            ]
+        );
+    }
+
+    #[test]
+    fn thumbnail_lookup_takes_the_nearest_earlier_first() {
+        let valid = [false, true, true, false];
+        assert_eq!(thumb_at(1.0, &valid, 0.2), Some(1));
+        assert_eq!(thumb_at(1.0, &valid, 1.6), Some(1));
+        assert_eq!(thumb_at(1.0, &valid, 2.6), Some(2));
+        assert_eq!(thumb_at(1.0, &valid, 10.0), Some(2)); // clamped to the last, then earlier
+        assert_eq!(thumb_at(1.0, &[true, false, true], 1.9), Some(0)); // earlier before later
+        assert_eq!(thumb_at(1.0, &[false, false], 0.0), None);
+        assert_eq!(thumb_at(1.0, &[false, false], 100.0), None);
+        assert_eq!(thumb_at(1.0, &[true], -5.0), Some(0)); // clamped to the first
+        assert_eq!(thumb_at(1.0, &[true, false, false], 100.0), Some(0)); // clamped, then earlier
+        assert_eq!(thumb_at(1.0, &[false, false, true], 0.0), Some(2)); // later when nothing earlier
+        assert_eq!(thumb_at(1.0, &[], 0.0), None);
+    }
+
+    #[test]
+    fn cached_and_extracted_wav_names() {
+        let (wav, check) = cached_wav_names("a", " (sound) ", "/v/a.mp4", 1000, 200);
+        let key = format!("{:x}-{:x}-{:x}", hash64("/v/a.mp4"), 1000u64, 200u64);
+        assert_eq!(wav, format!("a (sound) {:x}.wav", hash64(&key)));
+        assert_eq!(check, wav.clone() + ".check");
+        assert_eq!(cached_wav_names("a", " (sound) ", "/v/a.mp4", 1000, 200), (wav.clone(), check.clone()));
+        assert_ne!(cached_wav_names("a", " (sound) ", "/v/a.mp4", 1001, 200).0, wav);
+        assert_ne!(cached_wav_names("a", " (sound) ", "/v/a.mp4", 1000, 201).0, wav);
+        assert_ne!(cached_wav_names("a", " (sound) ", "/v/b.mp4", 1000, 200).0, wav);
+        assert_ne!(cached_wav_names("a", " ", "/v/a.mp4", 1000, 200).0, wav);
+        assert_eq!(cached_wav_names("b", " ", "/v/a.mp4", 0, 0).0, format!("b {:x}.wav", hash64(&format!("{:x}-0-0", hash64("/v/a.mp4")))));
+
+        let extracted = extract_audio_wav_name("a", "/v/a.mp4", 1000);
+        assert_eq!(extracted, format!("a (audio) {}.wav", &format!("{:x}", hash64("/v/a.mp4"))[..8]));
+        assert!(extracted.starts_with("a (audio) ") && extracted.ends_with(".wav"));
+        let key = &extracted["a (audio) ".len()..extracted.len() - 4];
+        assert_eq!(key.len(), 8);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        // only the first 8 characters of the key are shown: the path's hash (the C++ does the same)
+        assert_eq!(extract_audio_wav_name("a", "/v/a.mp4", 1001), extracted);
+        assert_ne!(extract_audio_wav_name("a", "/v/b.mp4", 1000), extracted);
+        assert_eq!(hash64(""), 0xcbf2_9ce4_8422_2325);
+        assert_ne!(hash64("a"), hash64("b"));
+    }
+
+    /// A fake `WavCacheHost`: files in a map, the sidecar check recomputed like the C++'s
+    /// (prefix, then size, then hash), and counters for extract / reports.
+    struct FakeWavHost {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        meta: std::collections::BTreeMap<String, (i64, i64)>,
+        dirs: Vec<String>,
+        extract_calls: usize,
+        data_loads: std::cell::Cell<usize>,
+        extract_ok: bool,
+        extract_writes: bool,
+        write_sidecar_ok: bool,
+        move_ok: bool,
+        unreadable: bool,
+        no_decoder: bool,
+        reports: Vec<(String, CacheVerdict)>,
+    }
+
+    impl FakeWavHost {
+        fn new() -> Self {
+            Self {
+                files: Default::default(),
+                meta: Default::default(),
+                dirs: vec![],
+                extract_calls: 0,
+                data_loads: std::cell::Cell::new(0),
+                extract_ok: true,
+                extract_writes: true,
+                write_sidecar_ok: true,
+                move_ok: true,
+                unreadable: false,
+                no_decoder: false,
+                reports: vec![],
+            }
+        }
+        fn source(&mut self, path: &str) {
+            self.meta.insert(path.to_string(), (1000, 200));
+            self.files.insert(path.to_string(), b"src".to_vec());
+        }
+        fn put(&mut self, path: &str, data: &[u8]) {
+            self.files.insert(path.to_string(), data.to_vec());
+        }
+        fn wav_bytes() -> Vec<u8> {
+            vec![b'x'; 100]
+        }
+        fn sidecar_for(data: &[u8]) -> String {
+            format!("lynx-cache-check xxh3 {:016x} {}\n", hash64(std::str::from_utf8(data).unwrap_or("")), data.len())
+        }
+    }
+
+    impl WavCacheHost for FakeWavHost {
+        fn create_directory(&mut self, folder: &str) {
+            self.dirs.push(folder.to_string());
+        }
+        fn source_mtime_ms_and_size(&self, path: &str) -> (i64, i64) {
+            self.meta.get(path).copied().unwrap_or((0, 0))
+        }
+        fn exists_as_file(&self, path: &str) -> bool {
+            self.files.contains_key(path)
+        }
+        fn file_size(&self, path: &str) -> i64 {
+            self.files.get(path).map_or(0, |d| d.len() as i64)
+        }
+        fn load_file_as_data(&self, path: &str) -> Option<Vec<u8>> {
+            self.data_loads.set(self.data_loads.get() + 1);
+            if self.unreadable {
+                return None;
+            }
+            self.files.get(path).cloned()
+        }
+        fn load_file_as_string(&self, path: &str) -> String {
+            String::from_utf8_lossy(self.files.get(path).map_or(&[][..], |d| d)).into_owned()
+        }
+        fn delete_file(&mut self, path: &str) {
+            self.files.remove(path);
+        }
+        fn replace_with_data(&mut self, path: &str, data: &[u8]) -> bool {
+            if !self.write_sidecar_ok {
+                return false;
+            }
+            self.put(path, data);
+            true
+        }
+        fn move_file_to(&mut self, from: &str, to: &str) -> bool {
+            if !self.move_ok {
+                return false;
+            }
+            match self.files.remove(from) {
+                Some(d) => {
+                    self.files.insert(to.to_string(), d);
+                    true
+                }
+                None => false,
+            }
+        }
+        fn sidecar_matches(&self, sidecar: &str, data: &[u8]) -> CacheVerdict {
+            if !sidecar.starts_with("lynx-cache-check xxh3 ") {
+                return CacheVerdict::OldFormat;
+            }
+            let expected = Self::sidecar_for(data);
+            if sidecar == expected {
+                return CacheVerdict::Ok;
+            }
+            let size_of: fn(&str) -> &str = |s| s.rsplit(' ').next().unwrap_or("");
+            if size_of(sidecar) != size_of(&expected) {
+                return CacheVerdict::Truncated;
+            }
+            CacheVerdict::Mismatch
+        }
+        fn sidecar_text(&self, data: &[u8]) -> String {
+            Self::sidecar_for(data)
+        }
+        fn report_rebuilt(&mut self, file: &str, why: CacheVerdict) {
+            self.reports.push((file.to_string(), why));
+        }
+        fn extract_audio_to_wav(&mut self, _video: &str, wav: &str) -> bool {
+            self.extract_calls += 1;
+            if self.extract_writes {
+                self.put(wav, &Self::wav_bytes());
+            }
+            self.extract_ok
+        }
+        fn extract_sound_file_to_wav(&mut self, file: &str, wav: &str) -> (bool, bool) {
+            let ok = self.extract_audio_to_wav(file, wav);
+            (ok, self.no_decoder)
+        }
+    }
+
+    #[test]
+    fn cached_wav_extracts_checks_once_and_rebuilds_on_failure() {
+        let mut cache = WavCache::new();
+        let mut host = FakeWavHost::new();
+        host.source("/v/a.mp4");
+        // cold: extracted to the .part file, sidecar written, moved into place
+        let wav = cache.sound_track_wav(&mut host, "/v/a.mp4").expect("made");
+        let (name, check_name) = cached_wav_names("a", " (sound) ", "/v/a.mp4", 1000, 200);
+        assert_eq!(wav, format!("video-audio/{name}"));
+        assert_eq!(host.extract_calls, 1);
+        assert!(host.files.contains_key(&format!("{wav}.check")));
+        assert_eq!(check_name + "", format!("{name}.check"));
+        assert!(!host.files.keys().any(|k| k.ends_with(".part.wav")));
+        assert!(host.reports.is_empty());
+        // checked this session: a corrupted sidecar is not even read again
+        host.put(&format!("{wav}.check"), b"junk");
+        assert_eq!(cache.sound_track_wav(&mut host, "/v/a.mp4").as_deref(), Some(wav.as_str()));
+        assert_eq!(host.extract_calls, 1);
+        assert!(host.reports.is_empty());
+        // a changed source (new mtime) is a new name: extracted afresh
+        host.meta.insert("/v/a.mp4".into(), (1001, 200));
+        let wav2 = cache.sound_track_wav(&mut host, "/v/a.mp4").expect("made again");
+        assert_ne!(wav2, wav);
+        assert_eq!(host.extract_calls, 2);
+        // a bad sidecar on an unchecked file: deleted, reported, rebuilt
+        let mut cache2 = WavCache::new();
+        let mut host2 = FakeWavHost::new();
+        host2.source("/v/a.mp4");
+        host2.put(&wav, &FakeWavHost::wav_bytes());
+        host2.put(&format!("{wav}.check"), b"lynx-cache-check xxh3 0000000000000000 100\n");
+        assert_eq!(cache2.sound_track_wav(&mut host2, "/v/a.mp4").as_deref(), Some(wav.as_str()));
+        assert_eq!(host2.reports, vec![(wav.clone(), CacheVerdict::Mismatch)]);
+        assert_eq!(CacheVerdict::Mismatch.describe(), "its content hash does not match: a changed byte");
+        assert_eq!(host2.extract_calls, 1);
+        // no sidecar at all: old format, rebuilt
+        let mut cache3 = WavCache::new();
+        let mut host3 = FakeWavHost::new();
+        host3.source("/v/a.mp4");
+        host3.put(&wav, &FakeWavHost::wav_bytes());
+        cache3.sound_track_wav(&mut host3, "/v/a.mp4").unwrap();
+        assert_eq!(host3.reports, vec![(wav.clone(), CacheVerdict::OldFormat)]);
+        // unreadable data: reported unreadable and rebuilt
+        let mut cache4 = WavCache::new();
+        let mut host4 = FakeWavHost::new();
+        host4.source("/v/a.mp4");
+        host4.put(&wav, &FakeWavHost::wav_bytes());
+        host4.unreadable = true;
+        // the extract's temp file is unreadable too, so nothing can be made
+        assert_eq!(cache4.sound_track_wav(&mut host4, "/v/a.mp4"), None);
+        assert_eq!(host4.reports, vec![(wav.clone(), CacheVerdict::Unreadable)]);
+        assert!(!host4.files.contains_key(&wav));
+        // a good sidecar on an unchecked file: kept, no extract, no report
+        let mut cache5 = WavCache::new();
+        let mut host5 = FakeWavHost::new();
+        host5.source("/v/a.mp4");
+        host5.put(&wav, &FakeWavHost::wav_bytes());
+        host5.put(&format!("{wav}.check"), FakeWavHost::sidecar_for(&FakeWavHost::wav_bytes()).as_bytes());
+        assert_eq!(cache5.sound_track_wav(&mut host5, "/v/a.mp4").as_deref(), Some(wav.as_str()));
+        assert_eq!(host5.extract_calls, 0);
+        assert!(host5.reports.is_empty());
+        // a 44-byte file is below the > 44 gate: not checked, not reported, replaced
+        let mut cache6 = WavCache::new();
+        let mut host6 = FakeWavHost::new();
+        host6.source("/v/a.mp4");
+        host6.put(&wav, &[b'x'; 44]);
+        cache6.sound_track_wav(&mut host6, "/v/a.mp4").unwrap();
+        assert!(host6.reports.is_empty());
+        assert_eq!(host6.extract_calls, 1);
+        assert_eq!(host6.file_size(&wav), 100);
+    }
+
+    #[test]
+    fn cached_wav_failures_clean_up_the_temp_and_sidecar() {
+        // extract fails
+        let mut cache = WavCache::new();
+        let mut host = FakeWavHost::new();
+        host.source("/v/a.mp4");
+        host.extract_ok = false;
+        assert_eq!(cache.sound_track_wav(&mut host, "/v/a.mp4"), None);
+        assert!(!host.files.keys().any(|k| k.contains(".part") || k.ends_with(".check")));
+        // extract claims success but writes nothing: the temp cannot be read
+        let mut cache = WavCache::new();
+        let mut host = FakeWavHost::new();
+        host.source("/v/a.mp4");
+        host.extract_writes = false;
+        assert_eq!(cache.sound_track_wav(&mut host, "/v/a.mp4"), None);
+        assert!(!host.files.keys().any(|k| k.contains(".part") || k.ends_with(".check")));
+        // the sidecar cannot be written
+        let mut cache = WavCache::new();
+        let mut host = FakeWavHost::new();
+        host.source("/v/a.mp4");
+        host.write_sidecar_ok = false;
+        assert_eq!(cache.sound_track_wav(&mut host, "/v/a.mp4"), None);
+        assert!(!host.files.keys().any(|k| k.contains(".part") || k.ends_with(".check")));
+        // the temp cannot be moved into place (the just-written sidecar goes too)
+        let mut cache = WavCache::new();
+        let mut host = FakeWavHost::new();
+        host.source("/v/a.mp4");
+        host.move_ok = false;
+        assert_eq!(cache.sound_track_wav(&mut host, "/v/a.mp4"), None);
+        assert!(!host.files.keys().any(|k| k.contains(".part") || k.ends_with(".check")));
+    }
+
+    #[test]
+    fn sound_file_wav_reports_once_per_file_and_reason() {
+        let mut cache = WavCache::new();
+        let mut host = FakeWavHost::new();
+        // a missing source: no extract, no report
+        assert_eq!(cache.sound_file_wav(&mut host, "/m/gone.m4a"), None);
+        assert_eq!(host.extract_calls, 0);
+        // present but undecodable, and no decoder: told once with the ffmpeg notice
+        host.source("/m/take.m4a");
+        host.extract_ok = false;
+        host.no_decoder = true;
+        assert_eq!(cache.sound_file_wav(&mut host, "/m/take.m4a"), None);
+        let p = cache.sound_file_problem("/m/take.m4a", true);
+        assert_eq!(p, None); // sound_file_wav already told it
+        let mut cache2 = WavCache::new();
+        let p = cache2.sound_file_problem("/m/take.m4a", true).expect("told");
+        assert_eq!(p.id, "sample.decoder./m/take.m4a");
+        assert_eq!(p.text, "take.m4a needs ffmpeg to play here");
+        assert_eq!(p.detail, "Install ffmpeg (free), then load the file again.");
+        assert_eq!(p.action_text, "How to install");
+        assert_eq!(p.action_message, crate::video_media::sound_file_message("take.m4a", true));
+        assert_eq!(cache2.sound_file_problem("/m/take.m4a", true), None);
+        // the other reason is a different telling, with the plain message and no action
+        let p = cache2.sound_file_problem("/m/take.m4a", false).expect("told");
+        assert_eq!(p.text, crate::video_media::sound_file_message("take.m4a", false));
+        assert_eq!((p.detail.as_str(), p.action_text.as_str(), p.action_message.as_str()), ("", "", ""));
+        // a successful decode tells nothing: the same problem still reports afterwards
+        let mut cache3 = WavCache::new();
+        let mut host3 = FakeWavHost::new();
+        host3.source("/m/ok.m4a");
+        let wav = cache3.sound_file_wav(&mut host3, "/m/ok.m4a").expect("made");
+        assert!(wav.starts_with("decoded-audio/ok "));
+        assert!(cache3.sound_file_problem("/m/ok.m4a", false).is_some());
+    }
+
+    #[test]
+    fn wav_cache_decisions_property() {
+        use crate::test_util::Rng;
+        let mut rng = Rng::new(0x51ab_ca11);
+        for case in 0..400 {
+            let stem = format!("s{}", rng.below(5));
+            let source = format!("/v/{stem}.mp4");
+            let suffix = [" (sound) ", " ", " (audio) ", ""][rng.usize_below(4)];
+            let folder = ["video-audio", "decoded-audio", "cache/x", "f/"][rng.usize_below(4)];
+            let mtime = rng.below(101_000) as i64 - 1000;
+            let size = rng.below(100_000) as i64;
+            let (wav_name, _) = cached_wav_names(&stem, suffix, &source, mtime, size);
+            let wav = join_path(folder, &wav_name);
+            let check = format!("{wav}.check");
+            let data: Vec<u8> = (0..45 + rng.usize_below(255)).map(|_| b'a' + rng.below(26) as u8).collect();
+            let extracted = FakeWavHost::wav_bytes();
+            // pre-existing cache state: 0 absent, 1 at/below the gate, 2 good sidecar,
+            // 3 wrong hash, 4 wrong size, 5 no sidecar, 6 garbage sidecar, 7 empty file
+            let pre = rng.below(8);
+            let (pre_verdict, pre_check): (Option<CacheVerdict>, Option<Vec<u8>>) = match pre {
+                2 => (Some(CacheVerdict::Ok), Some(FakeWavHost::sidecar_for(&data).into_bytes())),
+                3 => {
+                    let mut s = FakeWavHost::sidecar_for(&data);
+                    let i = s.find("xxh3 ").unwrap() + 5;
+                    s.replace_range(i..=i, if s.as_bytes()[i] == b'0' { "1" } else { "0" });
+                    (Some(CacheVerdict::Mismatch), Some(s.into_bytes()))
+                }
+                4 => {
+                    let s = FakeWavHost::sidecar_for(&data);
+                    (Some(CacheVerdict::Truncated), Some(s.replace(&format!(" {}\n", data.len()), &format!(" {}\n", data.len() + 7)).into_bytes()))
+                }
+                5 => (Some(CacheVerdict::OldFormat), None),
+                6 => (Some(CacheVerdict::OldFormat), Some(b"junk\n".to_vec())),
+                _ => (None, None),
+            };
+            let gate = matches!(pre, 2..=6);
+            let extract_ok = rng.below(4) != 0;
+            let extract_writes = rng.below(4) != 0;
+            let sidecar_ok = rng.below(5) != 0;
+            let move_ok = rng.below(5) != 0;
+            let unreadable = rng.below(8) == 0;
+            let mut host = FakeWavHost::new();
+            host.source(&source);
+            host.meta.insert(source.clone(), (mtime, size));
+            match pre {
+                1 => host.put(&wav, &data[..=rng.usize_below(45)]),
+                7 => host.put(&wav, b""),
+                2..=6 => host.put(&wav, &data),
+                _ => {}
+            }
+            if let Some(c) = &pre_check {
+                host.put(&check, c);
+            }
+            host.extract_ok = extract_ok;
+            host.extract_writes = extract_writes;
+            host.write_sidecar_ok = sidecar_ok;
+            host.move_ok = move_ok;
+            host.unreadable = unreadable;
+            let made = extract_ok && extract_writes && !unreadable && sidecar_ok && move_ok;
+            let verdict = if unreadable { CacheVerdict::Unreadable } else { pre_verdict.unwrap_or(CacheVerdict::Ok) };
+            let gate_pass = gate && pre == 2 && !unreadable;
+            let expected = if gate_pass || made { Some(wav.clone()) } else { None };
+            let mut cache = WavCache::new();
+            let got = cache.cached_wav(&mut host, &source, folder, suffix, &mut |h, s, t| h.extract_audio_to_wav(s, t));
+            let ctx = format!("case {case} pre={pre} ok={extract_ok} writes={extract_writes} side={sidecar_ok} mv={move_ok} un={unreadable}");
+            assert_eq!(got, expected, "{ctx}");
+            assert_eq!(host.dirs, vec![folder.to_string()], "{ctx}");
+            assert_eq!(host.extract_calls, if gate_pass { 0 } else { 1 }, "{ctx}");
+            let want_reports: Vec<(String, CacheVerdict)> = if gate && !gate_pass { vec![(wav.clone(), verdict)] } else { vec![] };
+            assert_eq!(host.reports, want_reports, "{ctx}");
+            assert_eq!(host.data_loads.get(), (gate as usize) + (extract_ok && !gate_pass) as usize, "{ctx}");
+            if gate_pass {
+                assert_eq!(host.files.get(&wav).unwrap(), &data, "{ctx}");
+                assert_eq!(host.files.get(&check).unwrap(), pre_check.as_ref().unwrap(), "{ctx}");
+            } else if expected.is_some() {
+                assert_eq!(host.files.get(&wav).unwrap(), &extracted, "{ctx}");
+                assert_eq!(host.files.get(&check).unwrap(), &FakeWavHost::sidecar_for(&extracted).into_bytes(), "{ctx}");
+            } else {
+                assert!(!host.files.contains_key(&check), "{ctx}: sidecar cleaned up");
+                if gate || pre == 0 {
+                    assert!(!host.files.contains_key(&wav), "{ctx}: wav absent");
+                } else {
+                    assert!(host.files.contains_key(&wav), "{ctx}: below-gate wav untouched");
+                }
+            }
+            assert!(!host.files.keys().any(|k| k.ends_with(".part.wav")), "{ctx}: no temp left");
+            // a made/kept wav is checked once: corrupting its sidecar changes nothing
+            if let Some(w) = &got {
+                let (calls, loads) = (host.extract_calls, host.data_loads.get());
+                host.put(&format!("{w}.check"), b"junk");
+                assert_eq!(cache.cached_wav(&mut host, &source, folder, suffix, &mut |h, s, t| h.extract_audio_to_wav(s, t)).as_deref(), Some(w.as_str()), "{ctx} reuse");
+                assert_eq!((host.extract_calls, host.data_loads.get()), (calls, loads), "{ctx} reuse loads");
+                assert_eq!(host.reports.len(), want_reports.len(), "{ctx} reuse reports");
+            }
+        }
+    }
+
+    #[test]
+    fn wav_cache_notice_and_sound_file_property() {
+        use crate::test_util::Rng;
+        let mut rng = Rng::new(0x5eed_0b1e);
+        // once per (file, reason): first telling wins, other reason/file is new
+        let mut cache = WavCache::new();
+        let mut told: std::collections::HashSet<(String, bool)> = Default::default();
+        for _ in 0..300 {
+            let path = format!("/d{}/f{}.m4a", rng.below(3), rng.below(4));
+            let no_decoder = rng.below(2) == 0;
+            let got = cache.sound_file_problem(&path, no_decoder);
+            if told.insert((path.clone(), no_decoder)) {
+                let name = file_name(&path);
+                let p = got.expect("first telling");
+                assert_eq!(p.id, format!("sample.decoder.{path}"));
+                assert_eq!(p.text, if no_decoder { format!("{name} needs ffmpeg to play here") } else { crate::video_media::sound_file_message(name, false) });
+                assert_eq!(p.detail, if no_decoder { "Install ffmpeg (free), then load the file again." } else { "" });
+                assert_eq!(p.action_text, if no_decoder { "How to install" } else { "" });
+                assert_eq!(p.action_message, if no_decoder { crate::video_media::sound_file_message(name, true) } else { String::new() });
+            } else {
+                assert_eq!(got, None);
+            }
+        }
+        // sound_file_wav: the telling follows exactly the failure (retries extract, tells once)
+        for case in 0..200 {
+            let path = format!("/m/t{}.m4a", rng.below(3));
+            let exists = rng.below(4) != 0;
+            let extract_ok = rng.below(4) != 0;
+            let sidecar_ok = rng.below(5) != 0;
+            let move_ok = rng.below(5) != 0;
+            let no_decoder = rng.below(2) == 0;
+            let unreadable = rng.below(8) == 0;
+            let mut host = FakeWavHost::new();
+            if exists {
+                host.source(&path);
+            }
+            host.extract_ok = extract_ok;
+            host.write_sidecar_ok = sidecar_ok;
+            host.move_ok = move_ok;
+            host.no_decoder = no_decoder;
+            host.unreadable = unreadable;
+            let made = exists && extract_ok && !unreadable && sidecar_ok && move_ok;
+            let mut cache = WavCache::new();
+            let got = cache.sound_file_wav(&mut host, &path);
+            assert_eq!(got.is_some(), made, "case {case} exists={exists} ok={extract_ok} un={unreadable}");
+            if made {
+                assert!(got.unwrap().starts_with("decoded-audio/"), "case {case}");
+            }
+            assert_eq!(cache.sound_file_problem(&path, no_decoder).is_some(), !(exists && !made), "case {case} told");
+            if exists && !made {
+                let calls = host.extract_calls;
+                assert_eq!(cache.sound_file_wav(&mut host, &path), None, "case {case} retry");
+                assert_eq!(host.extract_calls, calls + 1, "case {case} retry extracts");
+                assert_eq!(cache.sound_file_problem(&path, no_decoder), None, "case {case} still told once");
+            }
+        }
+    }
+
+    #[test]
+    fn playhead_and_lane_mapping() {
+        use crate::test_util::Rng;
+        let mut song = Song::make_default();
+        song.bpm = 120.0;
+        assert_eq!(playhead_seconds(&song, 479.6), song.seconds_for_ticks(480));
+        assert_eq!(playhead_seconds(&song, 480.4), song.seconds_for_ticks(480));
+        assert_eq!(playhead_seconds(&song, 480.5), song.seconds_for_ticks(481)); // llround: half away from zero
+        assert_eq!(playhead_seconds(&song, -3.0), 0.0);
+        assert_eq!(playhead_seconds(&song, 0.0), 0.0);
+        let map = TempoMap::new(&song, 600.0);
+        let x_to_tick = |x: i32| x as f64 * 96.0;
+        let tick_to_x = |t: f64| t / 96.0;
+        assert_eq!(seconds_at(&map, -50, x_to_tick), 0.0);
+        assert_eq!(x_of(&map, 1.0, tick_to_x), 20);
+        let mut rng = Rng::new(0x1a9e);
+        let per_px = seconds_at(&map, 1, x_to_tick);
+        for _ in 0..200 {
+            let s = rng.f64_in(0.0, 120.0);
+            let later = s + rng.f64_in(0.0, 10.0);
+            let (x, x2) = (x_of(&map, s, tick_to_x), x_of(&map, later, tick_to_x));
+            assert!(x2 >= x);
+            let back = seconds_at(&map, x, x_to_tick);
+            assert!(back <= s + 1e-9 && s - back <= per_px + 1e-9, "{s} -> {x} -> {back}");
+        }
+    }
+
+    #[test]
+    fn window_timer_hover_and_import_decisions() {
+        use crate::test_util::Rng;
+        use crate::video_player_view::Rect;
+        let mut rng = Rng::new(0xd351);
+        // show / sync over random window sets and track counts
+        for _ in 0..200 {
+            let mut open: Vec<i32> = (-2..8).filter(|_| rng.below(3) == 0).collect();
+            let count = rng.below(7) as usize;
+            let track = rng.below(10) as i32 - 2;
+            let want = if open.contains(&track) {
+                ShowWindow::Front
+            } else if track < 0 || track as usize >= count {
+                ShowWindow::Invalid
+            } else {
+                ShowWindow::Open
+            };
+            assert_eq!(show_window_decision(&open, track, count), want);
+            let want_closed: Vec<i32> = open.iter().copied().filter(|t| *t >= count as i32).collect();
+            assert_eq!(sync_windows(&mut open, count), want_closed);
+            assert_eq!(open, open.iter().copied().filter(|t| *t < count as i32).collect::<Vec<_>>());
+        }
+        // timer: playhead strip only on x change; full repaint while pending and once after
+        let mut timer = LanesTimer::new();
+        let (mut last_x, mut was_pending) = (-1i32, false);
+        for _ in 0..300 {
+            let pt = if rng.below(4) == 0 { None } else { Some(rng.f64_in(0.0, 5000.0)) };
+            let pending = rng.below(2) == 0;
+            let got = timer.tick(pt, |t| t / 100.0, 200, pending);
+            let x = pt.map_or(-1, |t| (t / 100.0) as i32);
+            let want_rect = if x != last_x {
+                Some(Rect::new(x.min(last_x) - 2, 0, (x - last_x).abs() + 5, 200))
+            } else {
+                None
+            };
+            assert_eq!(got.playhead_rect, want_rect);
+            assert_eq!(got.repaint_all, pending || was_pending);
+            last_x = x;
+            was_pending = pending;
+        }
+        assert_eq!(lanes_timer_visibility(true), LanesTimerVisibility::StartAndTick);
+        assert_eq!(lanes_timer_visibility(false), LanesTimerVisibility::Stop);
+        // thumbnail wait: pending first, deadline strict; the 20 ms loop in miniature
+        assert_eq!(thumb_wait_step(false, 1e9, 0.0), ThumbWait::Ready);
+        assert_eq!(thumb_wait_step(true, 100.0, 100.0), ThumbWait::Sleep);
+        assert_eq!(thumb_wait_step(true, 100.1, 100.0), ThumbWait::Timeout);
+        for _ in 0..200 {
+            let done: Vec<bool> = (0..rng.usize_below(6)).map(|_| rng.below(2) == 0).collect();
+            assert_eq!(thumbs_pending(&done), done.iter().any(|d| !*d));
+        }
+        let mut done = [false, false];
+        let mut outcome = ThumbWait::Sleep;
+        for step in 0..100u32 {
+            if step == 3 {
+                done[0] = true; // one strip finishes at 60 ms
+            }
+            if step == 5 {
+                done[1] = true;
+            }
+            outcome = thumb_wait_step(thumbs_pending(&done), step as f64 * 20.0, 1000.0);
+            if outcome == ThumbWait::Ready {
+                break;
+            }
+        }
+        assert_eq!(outcome, ThumbWait::Ready);
+        // hover: repaint only on a change; exit resets to no track/clip
+        for _ in 0..100 {
+            let hit = |v: u64| Hit { track: v as i32 - 1, clip: (v % 3) as i32 - 1, part: [Part::None, Part::Body, Part::Head][(v % 3) as usize] };
+            let (a, b) = (hit(rng.below(9)), hit(rng.below(9)));
+            assert_eq!(hover_next(a, b), (b, a != b));
+            assert_eq!(hover_next(a, a), (a, false));
+        }
+        assert_eq!(exit_hover(), Hit { track: -1, clip: -1, part: Part::None });
+        assert!(hover_next(Hit { track: 0, clip: 0, part: Part::Body }, exit_hover()).1);
+        // import gate + choose position
+        assert_eq!(import_video_decision(false, true, "/v/a.mp4", "nope"), ImportVideoDecision::MissingFile);
+        assert_eq!(
+            import_video_decision(true, false, "/v/a.mp4", "nope"),
+            ImportVideoDecision::NoVideo { warning: "a.mp4\n\nnope".into() }
+        );
+        assert_eq!(import_video_decision(true, true, "/v/a.mp4", "nope"), ImportVideoDecision::Import);
+        assert_eq!(choose_import_seconds(true, 12.5), 12.5);
+        assert_eq!(choose_import_seconds(false, 12.5), 0.0);
+    }
+
+    #[test]
+    fn import_plan_chooses_the_track_and_rate() {
+        let t0 = track("a", 0, vec![clip(0.0, 10.0)]);
+        let tracks = vec![t0, track("b", 0, vec![])];
+        let settings = lynx_core::song::video::VideoSettings::default();
+        let plan = import_video_plan(&tracks, &settings, 25.0, 5.0, 10.0, -1);
+        assert_eq!((plan.track, plan.add_track), (1, false)); // the first track is busy in the span
+        assert_eq!(plan.rate.unwrap().fps(), 25.0);
+        assert_eq!(plan.start, 5.0);
+        let plan = import_video_plan(&[], &settings, 29.97, -3.0, 0.0, -1);
+        assert_eq!((plan.track, plan.add_track, plan.start, plan.duration), (0, true, 0.0, 10.0));
+        assert!(plan.rate.is_some());
+        // an explicit valid track is kept, even when busy
+        assert_eq!(import_video_plan(&tracks, &settings, 25.0, 5.0, 10.0, 0).track, 0);
+        // the start snaps to the frame grid
+        let plan = import_video_plan(&[], &settings, 25.0, 1.01, 1.0, -1);
+        assert!((plan.start - 1.0).abs() < 1e-9);
+        // the user's rate is not replaced
+        let mut user = settings.clone();
+        user.rate_from_video = false;
+        user.rate = lynx_core::videotime::rate_at(0);
+        let plan = import_video_plan(&[], &user, 25.0, 0.0, 1.0, -1);
+        assert_eq!(plan.rate, None);
+        assert_eq!(plan.start, 0.0);
+    }
+
+    #[test]
+    fn extract_audio_plan_ticks_offset_and_free_track() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::Song;
+        let mut song = Song::make_default();
+        song.bpm = 120.0;
+        let map = TempoMap::new(&song, 60.0);
+        let c = clip(2.0, 3.0);
+        let c = VideoClip { path: "/v/Take 1.mov".into(), offset: 0.5, ..c };
+        // 120 bpm: 1 s = 2 * PPQ ticks
+        let plan = extract_audio_plan(&c, &map, 120.0, PPQ as f64, &[], 1000);
+        assert_eq!((plan.start, plan.length), (4 * PPQ, 6 * PPQ));
+        assert_eq!(plan.offset, PPQ); // 0.5 s
+        assert_eq!(plan.track, 0);
+        assert!(plan.channel_name.starts_with("Take 1 (audio) "));
+        assert_eq!(plan.wav_name, plan.channel_name.clone() + ".wav");
+        // track 0 is busy in the span; a clip that only touches the end does not count
+        assert_eq!(extract_audio_plan(&c, &map, 120.0, PPQ as f64, &[(0, 0, 10000)], 0).track, 1);
+        assert_eq!(extract_audio_plan(&c, &map, 120.0, PPQ as f64, &[(0, 10 * PPQ, 20000)], 0).track, 0);
+        // a zero-length span still gets a one-tick clip
+        let tiny = VideoClip { start: 1.0, length: 0.0, ..VideoClip::default() };
+        assert_eq!(extract_audio_plan(&tiny, &map, 120.0, PPQ as f64, &[], 0).length, 1);
+    }
+
+    #[test]
+    fn mux_plan_places_the_picture_and_builds_the_arguments() {
+        let rate = lynx_core::song::video::VideoSettings::default().rate; // 25 fps
+        let c = VideoClip { offset: 1.0, ..clip(2.0, 5.0) };
+        assert_eq!(mux_plan(None, true, 0.0, 10.0, &rate), Err(MuxError::NoClip));
+        assert_eq!(mux_plan(Some(&c), true, 0.0, 0.0, &rate), Err(MuxError::UnreadableAudio));
+        assert_eq!(mux_plan(Some(&c), false, 0.0, 10.0, &rate), Err(MuxError::UnreadableVideo));
+
+        let p = mux_plan(Some(&c), true, 0.0, 10.0, &rate).unwrap();
+        // black for 2 s, read from 1 s in, for min(clip length, audio left) seconds
+        assert_eq!((p.delay, p.from, p.end), (2.0, 1.0, 5.0));
+        assert_eq!(p.attempts, vec![MuxAttempt::Reencode("libx264"), MuxAttempt::Reencode("mpeg4")]);
+        // the clip starts before the export: no lead-in, and the picture is read further in
+        let p = mux_plan(Some(&c), true, 3.0, 10.0, &rate).unwrap();
+        assert_eq!((p.delay, p.from), (0.0, 2.0));
+        let p = mux_plan(Some(&c), true, 5.0, 10.0, &rate).unwrap();
+        assert_eq!((p.delay, p.from), (0.0, 4.0));
+        // the picture ends at the audio's end, or at the clip's
+        let p = mux_plan(Some(&c), true, 0.0, 6.0, &rate).unwrap();
+        assert_eq!((p.delay, p.from, p.end), (2.0, 1.0, 4.0));
+        let p = mux_plan(Some(&c), true, 0.0, 1.0, &rate).unwrap();
+        assert_eq!(p.end, -1.0); // the audio ends inside the lead-in (as the C++)
+        // at the export's start with no offset: stream copy is tried first
+        let at0 = VideoClip { start: 0.0, offset: 0.0, ..c.clone() };
+        let p = mux_plan(Some(&at0), true, 0.0, 10.0, &rate).unwrap();
+        assert_eq!(p.attempts[0], MuxAttempt::Copy);
+        assert_eq!(p.attempts.len(), 3);
+        assert_eq!(p.frame, 0.04); // one frame at the project's 25 fps
+        // a lead-in or a file offset of half a frame or more: no copy
+        let edge = VideoClip { start: 0.03, offset: 0.0, ..c.clone() };
+        assert_eq!(mux_plan(Some(&edge), true, 0.0, 10.0, &rate).unwrap().attempts[0], MuxAttempt::Reencode("libx264"));
+        let edge = VideoClip { start: 0.0, offset: 0.03, ..c.clone() };
+        assert_eq!(mux_plan(Some(&edge), true, 0.0, 10.0, &rate).unwrap().attempts[0], MuxAttempt::Reencode("libx264"));
+        let edge = VideoClip { start: 0.01, offset: 0.01, ..c.clone() };
+        assert_eq!(mux_plan(Some(&edge), true, 0.0, 10.0, &rate).unwrap().attempts[0], MuxAttempt::Copy);
+
+        assert_eq!(
+            mux_copy_args("ffmpeg", "v.mp4", "a.wav", "o.mp4", 1.5),
+            [
+                "ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", "v.mp4", "-i", "a.wav", "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", "-t", "1.500000", "o.mp4",
+            ]
+        );
+        assert_eq!(
+            mux_reencode_args("ffmpeg", "v.mp4", "a.wav", "o.mp4", "libx264", &p, &rate),
+            [
+                "ffmpeg", "-hide_banner", "-nostdin", "-y", "-ss", "0.000000", "-t", "5.000000", "-i", "v.mp4", "-i", "a.wav",
+                "-filter_complex",
+                "[0:v:0]tpad=start_duration=0.000000:start_mode=add:color=black:stop_mode=add:stop_duration=5.000000,fps=25/1,format=yuv420p[v]",
+                "-map", "[v]", "-map", "1:a:0", "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-c:a", "aac", "-b:a",
+                "320k", "-t", "10.000000", "o.mp4",
+            ]
+        );
+        assert_eq!(
+            mux_reencode_args("ffmpeg", "v.mp4", "a.wav", "o.mp4", "mpeg4", &p, &rate),
+            [
+                "ffmpeg", "-hide_banner", "-nostdin", "-y", "-ss", "0.000000", "-t", "5.000000", "-i", "v.mp4", "-i", "a.wav",
+                "-filter_complex",
+                "[0:v:0]tpad=start_duration=0.000000:start_mode=add:color=black:stop_mode=add:stop_duration=5.000000,fps=25/1,format=yuv420p[v]",
+                "-map", "[v]", "-map", "1:a:0", "-c:v", "mpeg4", "-q:v", "2", "-c:a", "aac", "-b:a", "320k", "-t",
+                "10.000000", "o.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn video_window_geometry_and_texts() {
+        use crate::video_player_view::Rect;
+        assert_eq!(decoder_fit_size(640, 640, 1920, 1080, 1.0), (640, 360));
+        assert_eq!(decoder_fit_size(640, 640, 1920, 1080, 2.0), (1280, 720)); // the display's scale
+        assert_eq!(decoder_fit_size(320, 180, 640, 360, 1.0), (320, 180)); // down
+        assert_eq!(decoder_fit_size(640, 360, 320, 180, 1.0), (640, 360)); // up (the window fits the surface)
+        assert_eq!(decoder_fit_size(640, 360, 0, 0, 1.0), (640, 360));
+        assert_eq!(decoder_fit_size(100, 100, 1920, 1080, 1.0), (100, 56)); // rounded to the nearest pixel
+        assert_eq!(decoder_fit_size(640, 640, 1920, 1080, 1.5), (960, 540)); // the display's scale after the fit
+        assert_eq!(decoder_fit_size(100, 100, 1920, 1080, 2.0), (200, 112));
+        assert_eq!(decoder_fit_size(320, 200, 0, 1080, 1.0), (320, 200)); // one unknown side: the surface
+        assert_eq!(decoder_fit_size(320, 200, 1920, 0, 1.0), (320, 200));
+        assert_eq!(decoder_fit_size(320, 200, 1920, 1080, 0.5), (320, 180)); // DPI never below 1
+
+        assert_eq!(picture_area(640, 360, 1920, 1080, true), Rect::new(0, 0, 640, 360));
+        assert_eq!(picture_area(640, 360, 100, 100, true), Rect::new(140, 0, 360, 360));
+        assert_eq!(picture_area(100, 100, 1920, 1080, true), Rect::new(0, 22, 100, 56)); // centred, rounded
+        assert_eq!(picture_area(640, 360, 1280, 720, true), Rect::new(0, 0, 640, 360));
+        assert_eq!(picture_area(640, 360, 100, 100, false), Rect::new(0, 0, 640, 360));
+        assert_eq!(picture_area(640, 360, 0, 0, true), Rect::new(0, 0, 640, 360));
+        assert_eq!(picture_area(640, 360, 0, 1080, true), Rect::new(0, 0, 640, 360));
+
+        // 6% of 360 = 21.6 px: the box is the text plus 16, 41 px up, 30 px tall
+        assert_eq!(burn_in_box(640, 360, 100.0), Rect::new(262, 319, 116, 30));
+        assert_eq!(burn_in_box(640, 100, 10.2), Rect::new((640 - 27) / 2, 100 - 26, 27, 19)); // floor is 14 px
+        assert_eq!(burn_in_box(1000, 1000, 10.0), Rect::new(487, 909, 26, 67)); // ceiling is 48 px
+
+        assert_eq!(window_title("Video 1", Some("/v/hero take.mp4")), "Video 1 - hero take.mp4");
+        assert_eq!(window_title("Video 1", None), "Video 1");
+        assert_eq!(window_message(false, true, true, "", ""), "This video track is muted");
+        assert_eq!(window_message(false, false, true, "", ""), "No video at this position");
+        assert_eq!(window_message(true, false, false, "/v/a.mp4", ""), "The video was not found:\n/v/a.mp4");
+        assert_eq!(window_message(true, false, true, "/v/a.mp4", "unreadable"), "unreadable");
+        assert_eq!(window_message(true, false, true, "/v/a.mp4", ""), "");
+        assert_eq!(window_size_menu(1920, 1080, 1.0, 50), (960, 540));
+        assert_eq!(window_size_menu(1920, 1080, 2.0, 100), (960, 540));
+        assert_eq!(window_size_menu(1920, 1080, 1.0, 150), (2880, 1620));
+        assert_eq!(window_size_menu(1920, 1080, 2.0, 50), (480, 270));
+        assert_eq!(window_size_menu(1920, 1080, 1.0, 0), (0, 0));
+        assert_eq!(window_size_menu(1920, 1080, 0.5, 100), (1920, 1080)); // DPI never below 1
+    }
+
+    #[test]
+    fn ruler_labels_and_thumbnail_tiling() {
+        // 25 fps, 10 px/s: 10 s is the first step at 90 px
+        assert_eq!(timecode_label_step(10.0, 25.0), 10.0);
+        assert_eq!(timecode_label_step(9.0, 25.0), 10.0); // exactly 90 px
+        assert_eq!(timecode_label_step(8.9, 25.0), 15.0);
+        assert_eq!(timecode_label_step(100.0, 25.0), 1.0);
+        assert_eq!(timecode_label_step(1.0, 25.0), 120.0);
+        assert_eq!(timecode_label_step(0.001, 25.0), 3600.0);
+        assert_eq!(timecode_label_step(0.0, 25.0), 3600.0);
+        // no rate: one frame at 25
+        assert_eq!(timecode_label_step(2300.0, 0.0), 0.04);
+
+        assert_eq!(thumbnail_tile_width(96, 54, 30), 53);
+        assert_eq!(thumbnail_tile_width(96, 54, 28), 50);
+        assert_eq!(thumbnail_tile_width(100, 50, 25), 50);
+        assert_eq!(thumbnail_tile_width(96, 54, 2), 8); // the floor
+        assert_eq!(thumbnail_tile_width(1, 54, 30), 8);
+        assert_eq!(thumbnail_tile_width(0, 54, 30), 8);
+        assert_eq!(thumbnail_tile_width(96, 0, 30), 8);
+        assert_eq!(first_visible_thumbnail(100, 50, 53), 0);
+        assert_eq!(first_visible_thumbnail(100, 152, 53), 0);
+        assert_eq!(first_visible_thumbnail(100, 153, 53), 1);
+        assert_eq!(first_visible_thumbnail(100, 200, 53), 1);
+        assert_eq!(first_visible_thumbnail(100, 1000, 53), 16);
+        assert_eq!(first_visible_thumbnail(100, -100, 53), 0);
+        assert_eq!(first_visible_thumbnail(100, 200, 0), 0);
+
+        assert_eq!(clip_count_text(0), "empty");
+        assert_eq!(clip_count_text(1), "1 clips"); // as the C++ has it
+        assert_eq!(clip_count_text(2), "2 clips");
+        assert_eq!(clip_count_text(3), "3 clips");
+    }
+
+    #[test]
+    fn thumbnail_plan_at_extreme_lengths() {
+        // nothing drawable
+        assert_eq!(thumb_plan(false, 10.0, 96, 54), None);
+        assert_eq!(thumb_plan(true, 0.0, 96, 54), None);
+        assert_eq!(thumb_plan(true, -1.0, 96, 54), None);
+        assert_eq!(thumb_plan(true, f64::NAN, 96, 54), None);
+        assert_eq!(thumb_plan(true, f64::INFINITY, 96, 54), None);
+        assert_eq!(thumb_plan(true, 10.0, 0, 54), None);
+        assert_eq!(thumb_plan(true, 10.0, 96, 0), None);
+        // a tiny and an enormous video both stay ~300 frames or fewer
+        let tiny = thumb_plan(true, 1e-9, 96, 54).unwrap();
+        assert_eq!(tiny.count, 1);
+        assert_eq!(tiny.interval, 0.5);
+        let long = thumb_plan(true, f64::MAX, 96, 54).unwrap();
+        assert!(long.count <= 301, "{}", long.count);
+        assert_eq!(long.width, 96);
+        assert_eq!(long.height, THUMB_HEIGHT);
+        // the extreme index stays inside the video
+        let plan = thumb_plan(true, 10.0, 96, 54).unwrap();
+        let t = thumb_frame_time(&plan, usize::MAX, 30.0);
+        assert!(t <= plan.duration && t >= 0.0, "{t}");
+        assert_eq!(thumb_frame_time(&plan, 0, 0.0), 0.25); // no rate: 30 fps
+        // a bad interval finds no thumbnail
+        assert_eq!(thumb_at(0.0, &[true], 1.0), None);
+        assert_eq!(thumb_at(-1.0, &[true], 1.0), None);
+        assert_eq!(thumb_at(f64::NAN, &[true], 1.0), None);
+        assert_eq!(thumb_at(f64::INFINITY, &[true], 1.0), None);
+        assert_eq!(thumb_at(1.0, &[], 1.0), None);
+        // no overflow between the extremes
+        assert_eq!(first_visible_thumbnail(i32::MAX, i32::MIN, 1), 0);
+        assert_eq!(first_visible_thumbnail(i32::MIN, i32::MAX, 1), i32::MAX);
+        assert_eq!(thumbnail_tile_width(i32::MAX, 1, i32::MAX), i32::MAX);
+        assert_eq!(thumbnail_tile_width(i32::MIN, 1, 30), 8);
+        assert_eq!(thumbnail_tile_width(96, 54, -1), 8);
+    }
+
+    #[test]
+    fn ffmpeg_args_keep_paths_verbatim() {
+        // Each path is one argument: spaces, quotes, a dash and non-ASCII need no escaping.
+        let video = "/media/My Movies/it's \"quoted\" - take/日本語 🎬.mp4";
+        let audio = "/tmp/a b/c'd\"/ünïcode.wav";
+        let out = "/tmp/out dir/o'ut \"x\".mp4";
+        let plan = thumb_plan(true, 10.0, 96, 54).unwrap();
+        let thumbs = thumb_ffmpeg_args("ffmpeg", video, &plan);
+        assert_eq!(thumbs[thumbs.iter().position(|a| a == "-i").unwrap() + 1], video);
+        let copy = mux_copy_args("ffmpeg", video, audio, out, 1.5);
+        for p in [video, audio, out] {
+            assert_eq!(copy.iter().filter(|a| a.as_str() == p).count(), 1, "{p}");
+        }
+        let rate = lynx_core::videotime::rate_at(2);
+        let clip = VideoClip { start: 2.0, offset: 1.0, length: 4.0, path: video.into(), ..Default::default() };
+        let mux = mux_plan(Some(&clip), true, 0.0, 10.0, &rate).unwrap();
+        let re = mux_reencode_args("ffmpeg", video, audio, out, "libx264", &mux, &rate);
+        for p in [video, audio, out] {
+            assert_eq!(re.iter().filter(|a| a.as_str() == p).count(), 1, "{p}");
+        }
+        // the filter text itself carries no path
+        let filter = &re[re.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(!filter.contains("My Movies"));
     }
 
     #[test]

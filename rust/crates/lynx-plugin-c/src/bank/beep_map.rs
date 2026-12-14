@@ -85,7 +85,8 @@ impl Beep {
         let mut bmp = vec![0u8; 54 + image_bytes];
         bmp[0] = b'B';
         bmp[1] = b'M';
-        bmp[2..6].copy_from_slice(&(bmp.len() as u32).to_le_bytes());
+        let file_len = bmp.len() as u32;
+        bmp[2..6].copy_from_slice(&file_len.to_le_bytes());
         bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
         bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
         bmp[18..22].copy_from_slice(&(p.w as u32).to_le_bytes());

@@ -152,20 +152,22 @@ pub fn paths_of_text(text: &str) -> Vec<String> {
 /// The files a clipboard text names (existing files only): empty unless every path is a file, so copied text never
 // turns into files.
 pub fn files_of_text(text: &str) -> Vec<std::path::PathBuf> {
-    if text.len() > (1 << 20) {
+    if text.chars().count() > (1 << 20) {
         return Vec::new();
     }
     let paths: Vec<std::path::PathBuf> = paths_of_text(text).into_iter().map(std::path::PathBuf::from).collect();
-    if paths.is_empty() || !paths.iter().all(|p| p.is_absolute() && p.exists()) {
-        return Vec::new();
-    }
-    let mut out: Vec<std::path::PathBuf> = Vec::new();
-    for p in paths {
-        if !out.contains(&p) {
-            out.push(p);
+    // the C++: existingOnly (absolute, existing, no repeats) must keep every one, else it is text
+    let mut existing: Vec<&std::path::PathBuf> = Vec::new();
+    for p in &paths {
+        if p.is_absolute() && p.exists() && !existing.contains(&p) {
+            existing.push(p);
         }
     }
-    out
+    if existing.len() == paths.len() {
+        paths
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -203,8 +205,55 @@ mod tests {
     }
 
     #[test]
-    fn which_clipboard_a_paste_takes() {
-        assert_eq!(choose(false, true, true, true), Source::Lynx);
+    fn file_uri_tokens_are_strict() {
+        // the C++ pathOfFileUri: only file: URIs, percent escapes only when complete and hex
+        assert_eq!(path_of_file_uri("file:/tmp/a.wav"), "/tmp/a.wav");
+        assert_eq!(path_of_file_uri("FILE://LOCALHOST/tmp/A.wav"), "/tmp/A.wav");
+        assert_eq!(path_of_file_uri("file:///tmp/a%2"), "/tmp/a%2");
+        assert_eq!(path_of_file_uri("file:///tmp/%zz.wav"), "/tmp/%zz.wav");
+        assert_eq!(path_of_file_uri("file:///tmp/a%00b"), "/tmp/a\0b");
+        assert_eq!(path_of_file_uri("file:///C:/x"), "C:/x");
+        assert_eq!(path_of_file_uri("file:///1:/x"), "/1:/x"); // not a drive letter
+        assert!(path_of_file_uri("http://x/y").is_empty());
+    }
+
+    #[test]
+    fn path_list_token_edges() {
+        // GNOME's marker only counts on the very first line (a comment first makes "copy" a word)
+        assert!(paths_of_text("# c\ncopy\nfile:///tmp/a.wav").is_empty());
+        assert_eq!(paths_of_text("copy\nfile:///tmp/a.wav"), vec!["/tmp/a.wav"]);
+        assert!(paths_of_text("file:///tmp/a.wav\ncopy").is_empty());
+        // blank lines, CR, spaces, tabs and NUL are trimmed; comments are skipped anywhere
+        assert_eq!(paths_of_text("\r\n \tfile:///tmp/a.wav \t\r\n"), vec!["/tmp/a.wav"]);
+        assert_eq!(paths_of_text("/tmp/a\n#x\n/tmp/b"), vec!["/tmp/a", "/tmp/b"]);
+        assert_eq!(paths_of_text("\0\n \n"), Vec::<String>::new());
+        // one bad line rejects the whole list, so a partial file list never pastes
+        assert!(paths_of_text("/tmp/a\nrelative").is_empty());
+        // file: URIs and plain Windows paths mix
+        assert_eq!(paths_of_text("file:///tmp/a\r\nC:\\b.wav"), vec!["/tmp/a", "C:\\b.wav"]);
+    }
+
+    #[test]
+    fn text_files_need_every_path_existing_and_once() {
+        let folder = std::env::temp_dir().join(format!("lynx-ospaste-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let a = folder.join("a.wav");
+        let b = folder.join("b.wav");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let text = format!("{}\n{}\n", a.display(), b.display());
+        assert_eq!(files_of_text(&text), vec![a.clone(), b.clone()]);
+        // a repeated path: existingOnly would drop one, so the C++ answers nothing
+        assert!(files_of_text(&format!("{}\n{}\n", a.display(), a.display())).is_empty());
+        // one missing file: text, not files
+        assert!(files_of_text(&format!("{}\n{}\n", a.display(), folder.join("no.wav").display())).is_empty());
+        assert!(files_of_text("hello").is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn which_clipboard_a_paste_takes() {        assert_eq!(choose(false, true, true, true), Source::Lynx);
         assert_eq!(choose(true, false, true, true), Source::Lynx);
         assert_eq!(choose(true, true, false, false), Source::SystemFiles);
         assert_eq!(choose(true, true, true, true), Source::SystemFiles);

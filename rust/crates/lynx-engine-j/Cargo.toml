@@ -9,6 +9,3 @@ lynx-core = { workspace = true }
 lynx-core-h = { workspace = true }
 lynx-engine = { workspace = true }
 lynx-effect-registry = { workspace = true }
-
-[dev-dependencies]
-lynx-app = { workspace = true }

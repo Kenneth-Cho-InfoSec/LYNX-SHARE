@@ -6,7 +6,8 @@
 //! swap, loop / browser / editor gains, the Browser range with its 10 ms fade, "preview in time"
 //! (wait for the next beat), Edison scrub and the play position.
 
-use std::sync::atomic::{AtomicF64, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use lynx_engine_e::transport::AtomicF64;
 
 fn load_f32(a: &AtomicU32) -> f32 { f32::from_bits(a.load(Ordering::Relaxed)) }
 fn store_f32(a: &AtomicU32, v: f32) { a.store(v.to_bits(), Ordering::Relaxed); }
@@ -238,7 +239,8 @@ impl PreviewPlayer {
 
         if self.scrubbing {
             let speed = rate * self.scrub_speed.load(Ordering::Relaxed);
-            for slot in out[0].iter_mut().zip(out[1].iter_mut()).take(frames) {
+            let (o0, o1) = out.split_at_mut(1);
+            for slot in o0[0].iter_mut().zip(o1[0].iter_mut()).take(frames) {
                 if speed == 0.0 {
                     break;
                 }

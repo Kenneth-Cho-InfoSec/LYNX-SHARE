@@ -170,6 +170,39 @@ pub fn add_point(points: &mut Vec<CurvePoint>, x: f64, y: f32, tension: f32, mod
     at as i32
 }
 
+/// A right-click on empty space: the mouse value, with y stuck to the curve when it is within 8 px of it (or Shift is
+/// held), then the point added with the last used tension. `None` when the curve has no interior to insert into.
+pub fn add_point_at(a: Area, points: &mut Vec<CurvePoint>, p: (f32, f32), shift: bool, tension: f32) -> Option<i32> {
+    let (x, mut y) = mouse_value(a, p);
+    let on_curve = level_at(points, x);
+    if shift || (position(a, x, on_curve).1 - p.1).abs() < 8.0 {
+        y = on_curve;
+    }
+    let added = add_point(points, x, y, tension, 0);
+    (added >= 0).then_some(added)
+}
+
+/// The point menu's header: "Point 2/3: In +0.0 dB  Out -3.2 dB".
+pub fn point_menu_header(points: &[CurvePoint], point: i32) -> Option<String> {
+    let p = points.get(point.max(0) as usize).filter(|_| point >= 0)?;
+    Some(format!(
+        "Point {}/{}: In {}  Out {}",
+        point + 1,
+        points.len(),
+        curve_level_text(p.x),
+        curve_level_text(p.y as f64)
+    ))
+}
+
+/// "Type in value..." for a point: the dialog's text as percent, and the value it writes back (clamped to 0..1).
+pub fn type_value_text(y: f32) -> String {
+    format!("{:.1}", y * 100.0)
+}
+
+pub fn typed_value(text: &str) -> f32 {
+    (text.trim().parse::<f32>().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0)
+}
+
 /// Moves point `i` to (x, y): the first and last points keep their x and never pass their neighbours.
 pub fn move_point(points: &mut [CurvePoint], i: i32, x: f64, y: f32) -> i32 {
     if i < 0 || i as usize >= points.len() {
@@ -198,7 +231,11 @@ pub fn remove_point(points: &mut Vec<CurvePoint>, i: i32) -> bool {
 }
 
 /// Which way a positive tension change bends the curve at the handle.
+/// No such handle: the neutral sign.
 pub fn tension_sign(points: &[CurvePoint], handle: i32) -> f32 {
+    if handle < 1 || handle as usize >= points.len() {
+        return 1.0;
+    }
     let k = handle as usize;
     let mut bent = points.to_vec();
     let start = points[k].tension;
@@ -206,6 +243,282 @@ pub fn tension_sign(points: &[CurvePoint], handle: i32) -> f32 {
     let xm = 0.5 * (points[k - 1].x + points[k].x);
     let up = (level_at(&bent, xm) - level_at(points, xm)) * (bent[k].tension - start);
     if up < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// FL's Maximus graph is the item whose display name is `"maxcurve"` (the `mx168` root cause: it was not
+/// hit-tested, so it never took the mouse).
+pub fn is_maximus_curve(display: Option<&str>) -> bool {
+    display == Some("maxcurve")
+}
+
+/// The band the editor shows: the page clamped to Maximus' four bands.
+pub fn band_for_page(page: i32) -> i32 {
+    page.clamp(0, 3)
+}
+
+/// The value tip over a point: `"In …  Out …"` in the axes' dB text.
+pub fn tip_text(x: f64, y: f32) -> String {
+    format!("In {}  Out {}", curve_level_text(x), curve_level_text(y as f64))
+}
+
+/// The graph's hint bars, in FL's order: over a point, over a tension handle, else over the graph.
+pub const HINT_POINT: &str = "Point: [LMB] drag moves  [RMB] shape, value, delete  [Alt][RMB] delete";
+pub const HINT_HANDLE: &str = "Tension: [LMB] drag up / down bends the segment ([Ctrl] fine)  [RMB] straight";
+pub const HINT_GRAPH: &str =
+    "Compression curve (input across, output up): [RMB] add a point (hold and drag to place it)  [LMB] drag a point";
+
+/// `mxWrite` writes a curve back only with at least the two endpoints.
+pub fn writable(points: &[CurvePoint]) -> bool {
+    points.len() >= 2
+}
+
+/// The point menu's mode entries: FL's wave-shaper order, keeping only the modes the Maximus engine plays
+/// (Single curve, Single curve 2), ticked on the point's mode. Empty for the first point (no segment ends there).
+pub fn point_menu_modes(point: &CurvePoint, index: i32) -> Vec<(&'static str, i32, bool)> {
+    if index <= 0 {
+        return Vec::new();
+    }
+    const ORDER: [i32; 13] = [0, 2, 10, 7, 11, 1, 8, 12, 9, 3, 4, 5, 6];
+    ORDER
+        .into_iter()
+        .filter(|&m| curve_type_supported(m))
+        .map(|m| (flcurve::mode_name(m), m, point.mode == m))
+        .collect()
+}
+
+/// What the Maximus point menu shows for a point: its header, whether Delete / Paste are enabled, its modes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointMenu {
+    pub header: String,
+    pub can_delete: bool,
+    pub can_paste: bool,
+    pub modes: Vec<(&'static str, i32, bool)>,
+}
+
+pub fn point_menu(points: &[CurvePoint], point: i32, copied_value: f32) -> Option<PointMenu> {
+    let header = point_menu_header(points, point)?;
+    let p = points[point as usize];
+    Some(PointMenu {
+        header,
+        // the first point can't be removed (FL); LYNX also keeps the last (it holds the end at x = 1)
+        can_delete: point > 0 && point + 1 < points.len() as i32,
+        can_paste: copied_value >= 0.0,
+        modes: point_menu_modes(&p, point),
+    })
+}
+
+/// The mouse buttons / modifiers a press carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub popup: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+/// What a press on the graph decides (JUCE's mouse events stay host glue around this).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DownAction {
+    None,
+    DragPoint(i32),
+    DragTension { handle: i32, start: f32, sign: f32 },
+    AddedPoint(i32),
+    DeletedPoint(i32),
+    DefaultTension(i32),
+    PointMenu(i32),
+}
+
+/// What a drag step changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragAction {
+    MovedPoint { index: i32, x: f64, y: f32 },
+    BentTension { handle: i32, tension: f32 },
+}
+
+/// The cursor over the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverCursor {
+    DraggingHand,
+    UpDownResize,
+    Crosshair,
+}
+
+/// The graph's gesture state (`mxMouseDown` / `mxMouseDrag` / `mxMouseMove` / `mxMouseUp`): the point or
+/// tension handle being dragged, the drag copy of the points (shown at once while the edit travels to the
+/// engine), FL's last-used tension for a new point, and the shared copied value (-1 = none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gesture {
+    pub drag_point: i32,
+    pub drag_tension: i32,
+    pub dragging: bool,
+    pub drag_points: Vec<CurvePoint>,
+    pub tension_start: f32,
+    pub tension_sign: f32,
+    pub last_tension: f32,
+    pub copied_value: f32,
+    pub hover_point: i32,
+    pub hover_handle: i32,
+}
+
+impl Default for Gesture {
+    fn default() -> Self {
+        Self {
+            drag_point: -1,
+            drag_tension: -1,
+            dragging: false,
+            drag_points: Vec::new(),
+            tension_start: 0.0,
+            tension_sign: 1.0,
+            last_tension: 0.0,
+            copied_value: -1.0,
+            hover_point: -1,
+            hover_handle: -1,
+        }
+    }
+}
+
+impl Gesture {
+    /// The points to show: the drag copy while dragging, the stored curve otherwise (`mxPoints`).
+    pub fn shown<'a>(&'a self, stored: &'a [CurvePoint]) -> &'a [CurvePoint] {
+        if self.dragging { &self.drag_points } else { stored }
+    }
+
+    fn begin_drag(&mut self, points: &[CurvePoint]) {
+        self.drag_points = points.to_vec();
+        self.dragging = true;
+    }
+
+    /// A press on the graph. `points` is the host's working copy; the non-drag actions report what changed
+    /// there (the caller writes it back through `writable`).
+    pub fn mouse_down(&mut self, a: Area, points: &mut Vec<CurvePoint>, p: (f32, f32), mods: Mods) -> DownAction {
+        if points.len() < 2 {
+            return DownAction::None;
+        }
+        let point = point_at(a, points, p, 7.0);
+        let handle = if point < 0 { handle_at(a, points, p) } else { -1 };
+        if mods.popup {
+            if point >= 0 && mods.alt { // FL: Alt+right-click deletes the point
+                return if remove_point(points, point) {
+                    DownAction::DeletedPoint(point)
+                } else {
+                    DownAction::None
+                };
+            }
+            if point >= 0 {
+                return DownAction::PointMenu(point);
+            }
+            if handle >= 0 { // FL: right-click a tension handle = default tension
+                return self.default_tension(points, handle);
+            }
+            match add_point_at(a, points, p, mods.shift, self.last_tension) {
+                Some(at) => {
+                    self.drag_point = at;
+                    self.begin_drag(points);
+                    DownAction::AddedPoint(at)
+                }
+                None => DownAction::None,
+            }
+        } else if handle >= 0 && mods.alt { // FL: Alt+click on a handle = default tension
+            self.default_tension(points, handle)
+        } else if point >= 0 {
+            self.drag_point = point;
+            self.begin_drag(points);
+            DownAction::DragPoint(point)
+        } else if handle >= 0 {
+            self.drag_tension = handle;
+            self.tension_start = points[handle as usize].tension;
+            self.tension_sign = tension_sign(points, handle);
+            self.begin_drag(points);
+            DownAction::DragTension { handle, start: self.tension_start, sign: self.tension_sign }
+        } else {
+            DownAction::None
+        }
+    }
+
+    fn default_tension(&mut self, points: &mut [CurvePoint], handle: i32) -> DownAction {
+        points[handle as usize].tension = 0.0;
+        self.last_tension = 0.0;
+        DownAction::DefaultTension(handle)
+    }
+
+    /// A drag step: bends the tension handle or moves the point in the drag copy.
+    pub fn mouse_drag(&mut self, a: Area, p: (f32, f32), dy_from_start: f32, fine: bool) -> Option<DragAction> {
+        if !self.dragging {
+            return None;
+        }
+        if self.drag_tension >= 0 && (self.drag_tension as usize) < self.drag_points.len() {
+            let t = dragged_tension(self.tension_start, self.tension_sign, dy_from_start, fine);
+            self.drag_points[self.drag_tension as usize].tension = t;
+            self.last_tension = t;
+            Some(DragAction::BentTension { handle: self.drag_tension, tension: t })
+        } else if self.drag_point >= 0 && (self.drag_point as usize) < self.drag_points.len() {
+            let (x, y) = mouse_value(a, p);
+            move_point(&mut self.drag_points, self.drag_point, x, y);
+            Some(DragAction::MovedPoint { index: self.drag_point, x, y })
+        } else {
+            None
+        }
+    }
+
+    /// The press ended: no drag follows, whatever was held.
+    pub fn mouse_up(&mut self) {
+        self.dragging = false;
+        self.drag_point = -1;
+        self.drag_tension = -1;
+    }
+
+    /// Hover over the graph: the point / handle under the mouse and its cursor. Returns whether the hover
+    /// changed (a repaint). Leaving the graph: `clear_hover`.
+    pub fn mouse_move(&mut self, a: Area, points: &[CurvePoint], p: (f32, f32)) -> (bool, HoverCursor) {
+        let point = point_at(a, points, p, 7.0);
+        let handle = if point < 0 { handle_at(a, points, p) } else { -1 };
+        let changed = point != self.hover_point || handle != self.hover_handle;
+        self.hover_point = point;
+        self.hover_handle = handle;
+        let cursor = if point >= 0 {
+            HoverCursor::DraggingHand
+        } else if handle >= 0 {
+            HoverCursor::UpDownResize
+        } else {
+            HoverCursor::Crosshair
+        };
+        (changed, cursor)
+    }
+
+    /// The mouse left the graph: clears the hover, reporting whether anything was lit.
+    pub fn clear_hover(&mut self) -> bool {
+        let changed = self.hover_point >= 0 || self.hover_handle >= 0;
+        self.hover_point = -1;
+        self.hover_handle = -1;
+        changed
+    }
+
+    /// The hint bar text for a place in the graph.
+    pub fn hint(&self, a: Area, points: &[CurvePoint], p: (f32, f32)) -> &'static str {
+        if point_at(a, points, p, 7.0) >= 0 {
+            HINT_POINT
+        } else if handle_at(a, points, p) >= 0 {
+            HINT_HANDLE
+        } else {
+            HINT_GRAPH
+        }
+    }
+
+    /// "Copy value": remembers the point's y (the shared copied value).
+    pub fn copy_value(&mut self, points: &[CurvePoint], point: i32) {
+        if point >= 0 && (point as usize) < points.len() {
+            self.copied_value = points[point as usize].y;
+        }
+    }
+
+    /// "Paste value": writes the copied y into the point; refused while the sentinel (-1) is copied.
+    pub fn paste_value(&self, points: &mut [CurvePoint], point: i32) -> bool {
+        if self.copied_value >= 0.0 && point >= 0 && (point as usize) < points.len() {
+            points[point as usize].y = self.copied_value;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// The tension after dragging `dy` pixels up (Ctrl: finer).
@@ -330,6 +643,212 @@ mod tests {
         assert_eq!(curve_level_text(0.0), "-inf dB");
         assert!(curve_level_text(1.0).ends_with("dB"));
         assert!(curve_level_text(-1.0) == "-inf dB");
+    }
+
+    #[test]
+    fn a_new_point_sticks_to_the_curve_within_8_px_or_with_shift() {
+        let a = Area::new(0.0, 0.0, 100.0, 100.0);
+        let mut pts = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(1.0, 1.0)];
+        // x = 0.5, the curve is at y = 0.5 (y px 50); 5 px away sticks
+        let at = add_point_at(a, &mut pts, (50.0, 45.0), false, 0.25).unwrap();
+        assert_eq!(at, 1);
+        assert!((pts[1].y - 0.5).abs() < 1e-6, "stuck to the curve");
+        assert_eq!(pts[1].tension, 0.25);
+        // 20 px away does not stick
+        let mut pts = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(1.0, 1.0)];
+        add_point_at(a, &mut pts, (50.0, 30.0), false, 0.0).unwrap();
+        assert!((pts[1].y - 0.7).abs() < 1e-6);
+        // Shift always sticks
+        let mut pts = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(1.0, 1.0)];
+        add_point_at(a, &mut pts, (50.0, 30.0), true, 0.0).unwrap();
+        assert!((pts[1].y - 0.5).abs() < 1e-6);
+        // fewer than two points: nothing to insert into
+        let mut one = vec![CurvePoint::new(0.0, 0.0)];
+        assert_eq!(add_point_at(a, &mut one, (50.0, 50.0), false, 0.0), None);
+    }
+
+    #[test]
+    fn the_point_menu_header_and_typed_value() {
+        let pts = points();
+        assert_eq!(point_menu_header(&pts, 1).unwrap(), "Point 2/3: In +0.0 dB  Out +0.0 dB");
+        assert!(point_menu_header(&pts, 9).is_none());
+        assert!(point_menu_header(&pts, -1).is_none());
+        assert_eq!(type_value_text(0.456), "45.6");
+        assert!((typed_value("45.6") - 0.456).abs() < 1e-6);
+        assert_eq!(typed_value("150"), 1.0);
+        assert_eq!(typed_value("-5"), 0.0);
+        assert_eq!(typed_value("abc"), 0.0);
+    }
+
+    #[test]
+    fn the_graph_presses_follow_fls_envelope_editor() {
+        // mxMouseDown, from MaximusCurveEditor.inc: right-click adds / menus / deletes, left-drag moves,
+        // Alt on a handle straightens. A press with fewer than two points does nothing.
+        let a = Area::new(0.0, 0.0, 400.0, 200.0);
+        let mut g = Gesture::default();
+        assert_eq!(g.copied_value, -1.0);
+        let mut empty: Vec<CurvePoint> = Vec::new();
+        assert_eq!(g.mouse_down(a, &mut empty, (200.0, 100.0), Mods::default()), DownAction::None);
+
+        let mut pts = points();
+        // left press on the middle point drags it; the drag copy is what is shown while dragging
+        assert_eq!(g.mouse_down(a, &mut pts, position(a, 0.5, 0.5), Mods::default()), DownAction::DragPoint(1));
+        assert!(g.dragging && g.shown(&pts).len() == 3);
+        let moved = g.mouse_drag(a, position(a, 0.25, 0.25), 0.0, false).unwrap();
+        assert_eq!(moved, DragAction::MovedPoint { index: 1, x: 0.25, y: 0.25 });
+        assert_eq!(g.shown(&pts)[1].x, 0.25); // the stored curve is untouched until write-back
+        g.mouse_up();
+        assert!(!g.dragging && g.drag_point == -1 && g.drag_tension == -1);
+        assert_eq!(g.shown(&pts), pts.as_slice());
+
+        // right press on a point opens its menu; Alt+right deletes an interior point but never the ends
+        assert_eq!(g.mouse_down(a, &mut pts, position(a, 0.5, 0.5), Mods { popup: true, ..Default::default() }), DownAction::PointMenu(1));
+        let alt_right = Mods { popup: true, alt: true, ..Default::default() };
+        assert_eq!(g.mouse_down(a, &mut pts, position(a, 0.0, 0.0), alt_right), DownAction::None);
+        assert_eq!(pts.len(), 3);
+        assert_eq!(g.mouse_down(a, &mut pts, position(a, 0.5, 0.5), alt_right), DownAction::DeletedPoint(1));
+        assert_eq!(pts.len(), 2);
+
+        // right press on empty space adds a point with the last tension, dragged while held
+        g.last_tension = 0.3;
+        let at = g.mouse_down(a, &mut pts, (200.0, 90.0), Mods { popup: true, ..Default::default() });
+        assert_eq!(at, DownAction::AddedPoint(1));
+        assert_eq!(pts[1].tension, 0.3);
+        g.mouse_up();
+
+        // left press on the tension handle bends it; Alt+press (or right press) on it straightens it,
+        // and straightening also clears the remembered tension
+        pts = points();
+        let h = handle_position(a, &pts, 1).unwrap();
+        assert_eq!(g.mouse_down(a, &mut pts, h, Mods::default()), DownAction::DragTension { handle: 1, start: 0.0, sign: 1.0 });
+        let bent = g.mouse_drag(a, h, -75.0, false).unwrap();
+        assert_eq!(bent, DragAction::BentTension { handle: 1, tension: 0.5 });
+        assert_eq!(g.last_tension, 0.5);
+        g.mouse_up();
+        assert_eq!(g.mouse_down(a, &mut pts, h, Mods { alt: true, ..Default::default() }), DownAction::DefaultTension(1));
+        assert_eq!(pts[1].tension, 0.0);
+        assert_eq!(g.last_tension, 0.0);
+    }
+
+    #[test]
+    fn hover_hint_tip_and_the_point_menu() {
+        let a = Area::new(0.0, 0.0, 400.0, 200.0);
+        let pts = points();
+        let mut g = Gesture::default();
+        // mxMouseMove: a point takes the hand, a handle the up/down cursor, empty graph the crosshair
+        assert_eq!(g.mouse_move(a, &pts, position(a, 0.5, 0.5)), (true, HoverCursor::DraggingHand));
+        assert_eq!(g.mouse_move(a, &pts, position(a, 0.5, 0.5)).0, false); // unchanged: no repaint
+        let h = handle_position(a, &pts, 1).unwrap();
+        assert_eq!(g.mouse_move(a, &pts, h), (true, HoverCursor::UpDownResize));
+        assert_eq!(g.mouse_move(a, &pts, (200.0, 170.0)), (true, HoverCursor::Crosshair));
+        assert!(!g.clear_hover()); // the crosshair move already cleared the hover
+        // mxHint, in its order
+        assert_eq!(g.hint(a, &pts, position(a, 0.5, 0.5)), HINT_POINT);
+        assert_eq!(g.hint(a, &pts, h), HINT_HANDLE);
+        assert_eq!(g.hint(a, &pts, (200.0, 170.0)), HINT_GRAPH);
+        // mxShowTip
+        assert_eq!(tip_text(0.5, 0.5), "In +0.0 dB  Out +0.0 dB");
+        // mxPointMenu: header, Delete (never the ends), the modes the engine plays, Paste gated on a copy
+        let menu = point_menu(&pts, 1, -1.0).unwrap();
+        assert_eq!(menu.header, "Point 2/3: In +0.0 dB  Out +0.0 dB");
+        assert!(menu.can_delete && !menu.can_paste);
+        assert_eq!(menu.modes, vec![("Single curve", 0, true), ("Single curve 2", 7, false)]);
+        let first = point_menu(&pts, 0, 0.25).unwrap();
+        assert!(!first.can_delete && first.can_paste && first.modes.is_empty());
+        assert!(point_menu(&pts, 9, -1.0).is_none());
+        // copy / paste round-trips through the shared copied value
+        g.copy_value(&pts, 1);
+        assert_eq!(g.copied_value, 0.5);
+        let mut moved = pts.clone();
+        moved[1].y = 0.1;
+        assert!(g.paste_value(&mut moved, 1) && moved[1].y == 0.5);
+        assert!(!g.paste_value(&mut moved, 9));
+        // the graph identity and band clamp, and the write-back guard
+        assert!(is_maximus_curve(Some("maxcurve")) && !is_maximus_curve(Some("waveshaper")) && !is_maximus_curve(None));
+        assert_eq!((band_for_page(-1), band_for_page(2), band_for_page(9)), (0, 2, 3));
+        assert!(!writable(&pts[..1]) && writable(&pts));
+    }
+
+    #[test]
+    fn prop_gesture_sequences_keep_the_curve_sorted_and_in_range() {
+        // seeded xorshift (no proptest dependency), same discipline as point_edit's property tests
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn unit(&mut self) -> f32 {
+                (self.next() >> 40) as f32 / (1u64 << 24) as f32
+            }
+        }
+        fn assert_curve(points: &[CurvePoint]) {
+            for w in points.windows(2) {
+                assert!(w[0].x <= w[1].x, "curve x unsorted: {points:?}");
+            }
+            for p in points {
+                assert!((0.0..=1.0).contains(&p.x), "x out of 0..1: {p:?}");
+                assert!((0.0..=1.0).contains(&p.y), "y out of 0..1: {p:?}");
+                assert!((-1.0..=1.0).contains(&p.tension), "tension out of -1..1: {p:?}");
+            }
+        }
+        let a = Area::new(0.0, 0.0, 400.0, 200.0);
+        for seed in [3u64, 11] {
+            let mut rng = Rng(seed);
+            let mut pts = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.5, 0.5), CurvePoint::new(1.0, 0.5)];
+            let mut g = Gesture::default();
+            // the sentinel starts unpasted: paste writes nothing until a real value is copied
+            assert!(!g.paste_value(&mut pts, 1));
+            assert_eq!(pts[1].y, 0.5);
+            for _ in 0..200 {
+                let pos = (rng.unit() * 440.0 - 20.0, rng.unit() * 240.0 - 20.0);
+                let mods = Mods { popup: rng.below(2) == 1, alt: rng.below(2) == 1, shift: rng.below(2) == 1 };
+                match rng.below(4) {
+                    0 => {
+                        g.mouse_down(a, &mut pts, pos, mods);
+                    }
+                    1 => {
+                        g.mouse_drag(a, pos, rng.unit() * 400.0 - 200.0, rng.below(2) == 1);
+                        if g.dragging {
+                            pts = g.drag_points.clone();
+                        }
+                    }
+                    2 => g.mouse_up(),
+                    _ => {
+                        let at = rng.below(4) as i32 - 1;
+                        if rng.below(2) == 0 {
+                            g.copy_value(&pts, at);
+                        } else {
+                            g.paste_value(&mut pts, at);
+                        }
+                        g.mouse_move(a, &pts, pos);
+                    }
+                }
+                assert_curve(&pts);
+                assert_curve(g.shown(&pts));
+                if g.dragging {
+                    assert_curve(&g.drag_points);
+                }
+            }
+        }
+        // empty / single-point curves: every gesture helper is total
+        let mut g = Gesture::default();
+        for mut pts in [Vec::new(), vec![CurvePoint::new(0.0, 0.5)]] {
+            assert_eq!(g.mouse_down(a, &mut pts, (10.0, 10.0), Mods::default()), DownAction::None);
+            assert!(g.mouse_drag(a, (10.0, 10.0), 10.0, false).is_none());
+            assert_eq!(tension_sign(&pts, -1), 1.0);
+            assert_eq!(tension_sign(&pts, 0), 1.0);
+            assert_eq!(tension_sign(&pts, 99), 1.0);
+            assert!(!writable(&pts));
+            assert!(point_menu(&pts, 0, -1.0).is_none() || !pts.is_empty());
+        }
     }
 
     #[test]

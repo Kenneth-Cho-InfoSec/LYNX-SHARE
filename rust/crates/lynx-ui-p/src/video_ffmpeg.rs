@@ -360,6 +360,16 @@ mod tests {
     }
 
     #[test]
+    fn the_decoder_frame_duration() {
+        let mut d = FfmpegDecoder::default();
+        assert_eq!(d.frame_duration(), 1.0 / 30.0); // the default rate
+        d.fps = 25.0;
+        assert_eq!(d.frame_duration(), 0.04);
+        d.fps = 0.0;
+        assert_eq!(d.frame_duration(), 1.0 / 30.0); // an unknown rate
+    }
+
+    #[test]
     fn no_process_means_waiting() {
         let host = FakeHost { spawned: RefCell::new(false), ..Default::default() };
         let mut st = state("/v.mp4", 2, 2);

@@ -683,8 +683,8 @@ mod tests {
         let mut s = Song::default();
         assert_eq!(insert_label(&s, 0), "Master");
         assert_eq!(insert_label(&s, 3), "Insert 3");
-        if let Some(t) = s.mixer.get_mut(1) {
-            t.name = "Drums".into();
+        if s.mixer.len() > 1 {
+            s.mixer[1].name = "Drums".into();
         }
         if s.mixer.len() > 1 {
             assert_eq!(insert_label(&s, 1), "Drums");

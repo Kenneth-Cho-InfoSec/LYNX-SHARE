@@ -169,9 +169,9 @@ impl AudioEngine {
     /// Opens the saved (or default) device through `backend`; false when already open.
     pub fn open_audio_device(&mut self, backend: &dyn DeviceBackend) -> Result<bool, OpenError> {
         self.publish_song();
-        let saved = if self.skip_saved_device { None } else { self.devices.default_setup(backend) };
+        let saved = if self.skip_saved_device { None } else { Some(self.devices.default_setup(backend)) };
         self.device_pending = true;
-        let r = self.devices.open(backend, Some(&saved), self.skip_saved_device);
+        let r = self.devices.open(backend, saved.as_ref(), self.skip_saved_device);
         self.device_pending = false;
         r
     }
@@ -185,7 +185,7 @@ impl AudioEngine {
         t.project_bpm.store(self.song.bpm, RELAXED);
         t.beats_per_bar.store(self.song.beats_per_bar, RELAXED);
         t.beat_unit.store(self.song.beat_unit, RELAXED);
-        t.song_mode.store(matches!(self.song.mode, lynx_core::song::PlayMode::Song), RELAXED);
+        t.song_mode.store(matches!(self.song.mode, lynx_core::song::project::PlayMode::Song), RELAXED);
         if t.sample_rate.load(RELAXED) <= 0.0 {
             t.sample_rate.store(44100.0, RELAXED);
         }
@@ -193,7 +193,7 @@ impl AudioEngine {
         t.loop_end.store(self.song.loop_end as f64, RELAXED);
     }
 
-    pub fn set_sample_rate(&self, rate: f64) {
+    pub fn set_sample_rate(&mut self, rate: f64) {
         self.transport.sample_rate.store(rate, RELAXED);
         self.preview.prepare(rate);
     }

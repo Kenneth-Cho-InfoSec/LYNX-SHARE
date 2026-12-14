@@ -22,6 +22,22 @@ pub struct CrashInfo {
 
 /// Short English description of an exception code ("access violation", ...), or "exception".
 pub fn describe_exception(code: u32) -> &'static str {
+    // a signal caught by call() on Linux / macOS (the C++ checks this before the NTSTATUS table there)
+    #[cfg(all(unix, not(windows)))]
+    if code & 0xFFFF_0000 == 0x4C59_0000 {
+        let signal = (code & 0xFF) as i32;
+        return if signal == libc::SIGSEGV {
+            "segmentation fault"
+        } else if signal == libc::SIGBUS {
+            "bus error"
+        } else if signal == libc::SIGILL {
+            "illegal instruction"
+        } else if signal == libc::SIGFPE {
+            "floating-point exception"
+        } else {
+            "signal"
+        };
+    }
     match code {
         0xC000_0005 => "access violation",
         0xC000_001D => "illegal instruction",
@@ -73,7 +89,7 @@ pub fn watchdog_should_exit(armed_at_ms: Option<u64>, now_ms: u64, limit_ms: u64
 mod unix {
     use std::ffi::c_void;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 
     // the C library's (glibc / libSystem) frame walker; declared here so the same code builds on every Unix
     unsafe extern "C" {
@@ -81,12 +97,35 @@ mod unix {
     }
 
     const MAX_FOLDER: usize = 3500;
-    static FOLDER: [u8; MAX_FOLDER] = [0; MAX_FOLDER];
+    // The folder is written once by install() and read by the signal handler. Atomics keep that a data-race-free
+    // handover: the C++ used a plain global, which the handler only read after the write.
+    static FOLDER: [AtomicU8; MAX_FOLDER] = [const { AtomicU8::new(0) }; MAX_FOLDER];
     static FOLDER_LEN: AtomicU64 = AtomicU64::new(0);
     static ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
     static ARMED: AtomicBool = AtomicBool::new(false);
     static WATCHDOG_MS: AtomicU64 = AtomicU64::new(60_000);
     static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+
+    /// Stores the crash folder for the signal handler. The bytes go through the atomics slot by
+    /// slot and the length is stored last (SeqCst), so the handler never sees a half-written
+    /// folder. Writing the plain `[u8; MAX_FOLDER]` static through a `*const` cast to `*mut`
+    /// instead was the SIGSEGV: an immutable static need not live in writable pages.
+    pub(super) fn store_folder(folder: &[u8]) {
+        let n = folder.len().min(MAX_FOLDER);
+        for (slot, b) in FOLDER.iter().zip(folder.iter()).take(n) {
+            slot.store(*b, Ordering::Relaxed);
+        }
+        FOLDER_LEN.store(n as u64, Ordering::SeqCst);
+    }
+
+    /// Copies the stored folder into `buf`; returns the length copied.
+    pub(super) fn folder_into(buf: &mut [u8]) -> usize {
+        let n = (FOLDER_LEN.load(Ordering::SeqCst) as usize).min(MAX_FOLDER).min(buf.len());
+        for (dst, slot) in buf.iter_mut().zip(&FOLDER[..n]) {
+            *dst = slot.load(Ordering::Relaxed);
+        }
+        n
+    }
 
     fn now_ms() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -132,6 +171,23 @@ mod unix {
         }
     }
 
+    /// The handler's report header, written into `buf` without allocating. Returns the length written.
+    pub(super) fn write_report(buf: &mut [u8], signal: i32, address: u64, pid: u64, secs: u64) -> usize {
+        let mut at = 0;
+        push_str(buf, &mut at, "LYNX crash report\nsignal=");
+        push_u64(buf, &mut at, signal as u64);
+        push_str(buf, &mut at, " (");
+        push_str(buf, &mut at, super::signal_name(signal));
+        push_str(buf, &mut at, ")\naddress=");
+        push_hex(buf, &mut at, address);
+        push_str(buf, &mut at, "\npid=");
+        push_u64(buf, &mut at, pid);
+        push_str(buf, &mut at, "\ntime=");
+        push_u64(buf, &mut at, secs);
+        push_str(buf, &mut at, "\nframes=\n");
+        at
+    }
+
     #[allow(unsafe_op_in_unsafe_fn)]
     unsafe extern "C" fn on_signal(signal: i32, info: *mut libc::siginfo_t, _context: *mut c_void) {
         // arm first: a handler that hangs is ended by the watchdog
@@ -141,11 +197,7 @@ mod unix {
 
         let mut path = [0u8; MAX_FOLDER + 64];
         let mut at = 0;
-        let len = FOLDER_LEN.load(Ordering::SeqCst) as usize;
-        for b in &FOLDER[..len.min(MAX_FOLDER)] {
-            path[at] = *b;
-            at += 1;
-        }
+        at += folder_into(&mut path[at..]);
         push_str(&mut path, &mut at, "/crash-");
         push_u64(&mut path, &mut at, std::process::id() as u64);
         path[at] = b'-';
@@ -166,18 +218,7 @@ mod unix {
         if fd >= 0 {
             // no allocation here: the header is built in a stack buffer
             let mut text = [0u8; 512];
-            let mut at = 0;
-            push_str(&mut text, &mut at, "LYNX crash report\nsignal=");
-            push_u64(&mut text, &mut at, signal as u64);
-            push_str(&mut text, &mut at, " (");
-            push_str(&mut text, &mut at, super::signal_name(signal));
-            push_str(&mut text, &mut at, ")\naddress=");
-            push_hex(&mut text, &mut at, address);
-            push_str(&mut text, &mut at, "\npid=");
-            push_u64(&mut text, &mut at, std::process::id() as u64);
-            push_str(&mut text, &mut at, "\ntime=");
-            push_u64(&mut text, &mut at, secs);
-            push_str(&mut text, &mut at, "\nframes=\n");
+            let at = write_report(&mut text, signal, address, std::process::id() as u64, secs);
             libc::write(fd, text.as_ptr() as *const c_void, at);
             let mut frames = [std::ptr::null_mut(); 64];
             let n = backtrace(frames.as_mut_ptr(), frames.len() as i32);
@@ -198,14 +239,7 @@ mod unix {
     pub unsafe fn install(folder: &Path, watchdog_seconds: u64) -> std::io::Result<()> {
         std::fs::create_dir_all(folder)?;
         let bytes = folder.to_string_lossy();
-        let n = bytes.len().min(MAX_FOLDER);
-        unsafe {
-            let dst = &FOLDER as *const [u8; MAX_FOLDER] as *mut [u8; MAX_FOLDER];
-            for (i, b) in bytes.bytes().take(n).enumerate() {
-                (*dst)[i] = b;
-            }
-        }
-        FOLDER_LEN.store(n as u64, Ordering::SeqCst);
+        store_folder(bytes.as_bytes());
         WATCHDOG_MS.store(watchdog_seconds.max(1) * 1000, Ordering::SeqCst);
         // the C library's unwinder may allocate on its first use: do that now, not in the handler
         let mut warm = [std::ptr::null_mut(); 8];
@@ -374,6 +408,14 @@ mod tests {
         assert_eq!(describe_exception(0xC000_0374), "heap corruption");
         assert_eq!(describe_exception(0xE06D_7363), "C++ exception");
         assert_eq!(describe_exception(1), "exception");
+        #[cfg(all(unix, not(windows)))]
+        {
+            assert_eq!(describe_exception(0x4C59_0000 | libc::SIGSEGV as u32), "segmentation fault");
+            assert_eq!(describe_exception(0x4C59_0000 | libc::SIGBUS as u32), "bus error");
+            assert_eq!(describe_exception(0x4C59_0000 | libc::SIGILL as u32), "illegal instruction");
+            assert_eq!(describe_exception(0x4C59_0000 | libc::SIGFPE as u32), "floating-point exception");
+            assert_eq!(describe_exception(0x4C59_0000 | 99), "signal");
+        }
         assert_eq!(signal_name(libc::SIGSEGV), "SIGSEGV");
         assert_eq!(signal_name(libc::SIGABRT), "SIGABRT");
         assert_eq!(signal_name(99), "signal");
@@ -387,6 +429,39 @@ mod tests {
         assert!(text.contains("address=0x00000000DEADBEEF\npid=42\ntime=1700\n"));
         assert!(text.contains("frames=2\n0: 0x0000000000001000\n1: 0x0000000000002000\n"));
         assert_eq!(crash_report_text(&CrashInfo::default(), &[]), "LYNX crash report\nsignal=0 (signal)\naddress=0x0000000000000000\npid=0\ntime=0\nframes=0\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_report_header_is_written_without_crashing() {
+        let mut buf = [0u8; 512];
+        let n = unix::write_report(&mut buf, 11, 0xdead_beef, 42, 1700);
+        assert_eq!(
+            &buf[..n],
+            b"LYNX crash report\nsignal=11 (SIGSEGV)\naddress=0x00000000deadbeef\npid=42\ntime=1700\nframes=\n"
+        );
+        // a small buffer is truncated, never overrun
+        let mut tiny = [0u8; 10];
+        let n = unix::write_report(&mut tiny, 6, 0, 1, 2);
+        assert_eq!(n, 10);
+        assert_eq!(&tiny, b"LYNX crash");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_round_trips_through_the_atomics() {
+        // the immutable-static write that used to SIGSEGV: storing must not crash, and the
+        // handler's copy sees exactly the bytes stored (truncated at MAX_FOLDER)
+        unix::store_folder(b"/tmp/lynx-crashes");
+        let mut buf = [0u8; 64];
+        let n = unix::folder_into(&mut buf);
+        assert_eq!(&buf[..n], b"/tmp/lynx-crashes");
+        unix::store_folder(&vec![b'x'; 5000]);
+        let mut big = [0u8; 5000];
+        assert_eq!(unix::folder_into(&mut big), 3500); // MAX_FOLDER: longer folders truncate
+        assert!(big[..3500].iter().all(|b| *b == b'x'));
+        unix::store_folder(b"");
+        assert_eq!(unix::folder_into(&mut buf), 0);
     }
 
     #[test]

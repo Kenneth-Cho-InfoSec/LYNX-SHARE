@@ -164,6 +164,8 @@ impl SentKeys {
 
 pub const MPE_MAX_MEMBERS: i32 = 15;
 pub const MPE_DEFAULT_BEND_RANGE: f32 = 48.0;
+/// One channel slot per member: a key struck again keeps every sounding note.
+const MPE_SLOTS: usize = MPE_MAX_MEMBERS as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expr {
@@ -194,16 +196,19 @@ pub fn pressure_of_mod_y(mod_y: f32) -> f32 {
 }
 
 /// The member channels of an MPE zone: a note on takes a free one, its note off frees it.
+/// A key can sound more than once (struck again without its off): each note keeps its channel,
+/// and the note offs free them oldest first.
 #[derive(Clone, Debug)]
 pub struct MpeNotes {
     members: i32,
-    channel_of_key: [i32; 128],
+    channels_of_key: [[i32; MPE_SLOTS]; 128],
+    count: [u8; 128],
     used: [bool; 16],
 }
 
 impl Default for MpeNotes {
     fn default() -> Self {
-        Self { members: MPE_MAX_MEMBERS, channel_of_key: [-1; 128], used: [false; 16] }
+        Self { members: MPE_MAX_MEMBERS, channels_of_key: [[0; MPE_SLOTS]; 128], count: [0; 128], used: [false; 16] }
     }
 }
 
@@ -213,34 +218,51 @@ impl MpeNotes {
     }
 
     pub fn reset(&mut self) {
-        self.channel_of_key = [-1; 128];
+        self.channels_of_key = [[0; MPE_SLOTS]; 128];
+        self.count = [0; 128];
         self.used = [false; 16];
     }
 
     /// A free member channel (1..=members), 0 when all are taken.
     pub fn note_on(&mut self, key: i32) -> i32 {
+        let k = (key & 127) as usize;
+        if self.count[k] as usize == MPE_SLOTS {
+            return 0; // (every member channel is already this key's)
+        }
         for channel in 1..=self.members {
             if !self.used[channel as usize] {
                 self.used[channel as usize] = true;
-                self.channel_of_key[(key & 127) as usize] = channel;
+                self.channels_of_key[k][self.count[k] as usize] = channel;
+                self.count[k] += 1;
                 return channel;
             }
         }
         0
     }
 
-    /// The channel the note took, -1 when none.
+    /// The channel the key's oldest sounding note took, -1 when none.
     pub fn note_off(&mut self, key: i32) -> i32 {
-        let channel = self.channel_of_key[(key & 127) as usize];
-        if channel > 0 {
-            self.used[channel as usize] = false;
-            self.channel_of_key[(key & 127) as usize] = -1;
+        let k = (key & 127) as usize;
+        if self.count[k] == 0 {
+            return -1;
         }
+        let channel = self.channels_of_key[k][0];
+        for i in 1..self.count[k] as usize {
+            self.channels_of_key[k][i - 1] = self.channels_of_key[k][i];
+        }
+        self.count[k] -= 1;
+        self.used[channel as usize] = false;
         channel
     }
 
+    /// The channel of the key's newest sounding note (-1 when none).
     pub fn channel_of(&self, key: i32) -> i32 {
-        self.channel_of_key[(key & 127) as usize]
+        let k = (key & 127) as usize;
+        if self.count[k] == 0 {
+            -1
+        } else {
+            self.channels_of_key[k][self.count[k] as usize - 1]
+        }
     }
 }
 
@@ -1475,12 +1497,11 @@ impl EffectRenderState {
                 if routed {
                     let vrefs: Vec<&[f32]> = view.iter().map(|c| c.as_slice()).collect();
                     let (head, tail) = block.split_at_mut(2 * frames);
-                    let (lseg, rseg) = (&mut head[..frames], &mut head[frames..2 * frames]);
-                    let _ = tail;
+                    let (lseg, rseg) = head.split_at_mut(frames);
                     route_effect_outputs(outs, modes, &vrefs, 0, frames, lseg, rseg, None);
                     if fch >= 4 {
                         let pair2 = outs.len() > 1 && modes.get(1).copied().unwrap_or(MODE_INSERT) >= 0;
-                        let (ch2, ch3) = (&mut block[2 * frames..3 * frames], &mut block[3 * frames..4 * frames]);
+                        let (ch2, ch3) = tail.split_at_mut(frames);
                         if pair2 && outs[1].channel < view.len() {
                             let o = outs[1];
                             ch2.copy_from_slice(&view[o.channel][..frames]);
@@ -2008,6 +2029,32 @@ mod tests {
         assert_eq!(sent_of(61, 50.0, NoteFormat::Midi).key, 62);
         assert_eq!(sent_of(60, f32::NAN, NoteFormat::Vst3), Sent { key: 60, tuning: 0.0 });
 
+        // notes188g's table: (key, cents) -> VST3 key / tuning (MIDI: the key, no tuning), CLAP key.
+        for (key, cents, vst3_key, tuning, clap_key) in [
+            (60, 0.0, 60, 0.0, 60),
+            (60, 25.0, 60, 25.0, 60),
+            (60, -40.0, 60, -40.0, 59),
+            (60, 70.0, 61, -30.0, 60),
+            (64, 50.0, 64, 50.0, 64),
+            (65, 50.0, 66, -50.0, 65), // (ties to even)
+            (64, 150.0, 66, -50.0, 65),
+            (67, -1200.0, 55, 0.0, 55),
+            (72, 1350.0, 86, -50.0, 85),
+            (127, 90.0, 127, 0.0, 127),
+            (0, -80.0, 0, 0.0, 0),
+        ] {
+            let v = sent_of(key, cents, NoteFormat::Vst3);
+            let m = sent_of(key, cents, NoteFormat::Midi);
+            let k = sent_of(key, cents, NoteFormat::Clap);
+            assert_eq!((v.key, m.key, k.key), (vst3_key, vst3_key, clap_key), "key {key}, cents {cents}");
+            assert_eq!((m.tuning, k.tuning), (0.0, 0.0));
+            if key != 0 && key != 127 {
+                assert!((v.tuning - tuning).abs() < 1e-3);
+                // Nothing lost: the sent key and tuning add back up to the cents.
+                assert!(((v.key - key) as f32 * 100.0 + v.tuning - cents).abs() < 1e-3);
+            }
+        }
+
         assert_eq!(fl_wrapper_velocity(100.0 / 128.0), 100);
         assert_eq!(fl_wrapper_velocity(0.5), 64);
         assert_eq!(fl_wrapper_velocity(0.0), 1);
@@ -2040,6 +2087,21 @@ mod tests {
         keys.tag(false, 60, 9);
         keys.clear_tags();
         assert_eq!(keys.take_tag(false, 60), 0);
+
+        // A tag queue nobody reads keeps the newest 8; on and off tags are separate queues.
+        for i in 1..=12 {
+            keys.tag(true, 70, i);
+        }
+        assert_eq!(keys.take_tag(true, 70), 5);
+        assert_eq!((0..7).map(|_| keys.take_tag(true, 70)).collect::<Vec<_>>(), vec![6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(keys.take_tag(true, 70), 0);
+        keys.tag(true, 70, 1);
+        keys.tag(false, 70, 2);
+        assert_eq!(keys.take_tag(true, 70), 1);
+        assert_eq!(keys.take_tag(false, 70), 2);
+        keys.tag(true, 70, 3);
+        keys.clear();
+        assert_eq!(keys.take_tag(true, 70), 0);
     }
 
     #[test]
@@ -2067,6 +2129,148 @@ mod tests {
         assert_eq!(mpe.note_on(62), 1);
         mpe.reset();
         assert_eq!(mpe.channel_of(62), -1);
+
+        // The master channel (0) is never given out, and a full zone has 15 members at most.
+        let mut full = MpeNotes::default();
+        let mut used = std::collections::BTreeSet::new();
+        for k in 0..15 {
+            used.insert(full.note_on(40 + k));
+        }
+        assert_eq!(used.iter().copied().collect::<Vec<_>>(), (1..=15).collect::<Vec<_>>());
+        assert_eq!(full.note_on(70), 0);
+        // The settings clamp.
+        full.set_members(40);
+        assert_eq!(full.note_on(71), 0); // still full
+        full.set_members(0);
+        let mut one = MpeNotes::default();
+        one.set_members(0);
+        assert_eq!(one.note_on(60), 1);
+        assert_eq!(one.note_on(61), 0);
+        // A key that never sounded has no channel.
+        assert_eq!(one.note_off(62), -1);
+        // A freed channel is taken again, the lowest first.
+        assert_eq!(one.note_off(60), 1);
+        assert_eq!(one.note_on(62), 1);
+        assert_eq!(one.channel_of(62), 1);
+    }
+
+    #[test]
+    fn sent_key_tags_behave_as_bounded_fifos() {
+        use crate::test_support::Rng;
+        use std::collections::{BTreeMap, VecDeque};
+
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed);
+            let mut keys = SentKeys::default();
+            let mut model: BTreeMap<(bool, i32), VecDeque<u32>> = BTreeMap::new();
+            for _ in 0..500 {
+                match rng.below(7) {
+                    0 | 1 => {
+                        let note_on = rng.below(2) == 0;
+                        let key = rng.range(0, 127);
+                        let id = rng.below(1000) + 1;
+                        keys.tag(note_on, key, id);
+                        let queue = model.entry((note_on, key)).or_default();
+                        if queue.len() == 8 {
+                            queue.pop_front();
+                        }
+                        queue.push_back(id);
+                    }
+                    2 | 3 => {
+                        let note_on = rng.below(2) == 0;
+                        let key = rng.range(0, 127);
+                        let got = keys.take_tag(note_on, key);
+                        let want = model.entry((note_on, key)).or_default().pop_front().unwrap_or(0);
+                        assert_eq!(got, want, "seed {seed}: tag queue is not FIFO");
+                    }
+                    4 => {
+                        keys.clear_tags();
+                        model.clear();
+                    }
+                    5 => {
+                        keys.clear();
+                        model.clear();
+                    }
+                    _ => {
+                        // The same key on different keys of the map: on and off queues are separate.
+                        let key = rng.range(0, 127);
+                        assert_eq!(keys.take_tag(true, key), model.entry((true, key)).or_default().pop_front().unwrap_or(0));
+                        assert_eq!(keys.take_tag(false, key), model.entry((false, key)).or_default().pop_front().unwrap_or(0));
+                    }
+                }
+                for queue in model.values() {
+                    assert!(queue.len() <= 8, "seed {seed}: tag queue grew past its budget");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mpe_channels_stay_balanced_over_random_streams() {
+        use crate::test_support::Rng;
+        use std::collections::BTreeMap;
+
+        for seed in 0..32u64 {
+            let mut rng = Rng::new(seed ^ 0x5151);
+            let mut mpe = MpeNotes::default();
+            let mut members = MPE_MAX_MEMBERS;
+            // key -> its sounding notes' channels, oldest first; and every channel currently in use.
+            let mut sounding: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+            let mut allocated: Vec<i32> = Vec::new();
+            for _ in 0..1000 {
+                match rng.below(12) {
+                    0..=5 => {
+                        let key = rng.range(0, 127);
+                        let channel = mpe.note_on(key);
+                        if channel == 0 {
+                            assert!((1..=members).all(|c| allocated.contains(&c)), "seed {seed}: 0 with a free channel");
+                        } else {
+                            assert!((1..=members).contains(&channel), "seed {seed}: {channel} outside the zone");
+                            assert!(!allocated.contains(&channel), "seed {seed}: channel {channel} given twice");
+                            allocated.push(channel);
+                            sounding.entry(key).or_default().push(channel);
+                        }
+                    }
+                    6..=8 => {
+                        let key = rng.range(0, 127);
+                        let expected = sounding.get_mut(&key).and_then(|queue| {
+                            if queue.is_empty() {
+                                None
+                            } else {
+                                Some(queue.remove(0))
+                            }
+                        });
+                        let channel = mpe.note_off(key);
+                        match expected {
+                            Some(want) => {
+                                assert_eq!(channel, want, "seed {seed}: note off did not free the oldest note");
+                                let before = allocated.len();
+                                allocated.retain(|&c| c != channel);
+                                assert_eq!(allocated.len(), before - 1, "seed {seed}: channel {channel} freed twice");
+                            }
+                            None => assert_eq!(channel, -1, "seed {seed}: a note off for nothing"),
+                        }
+                        if sounding.get(&key).is_some_and(Vec::is_empty) {
+                            sounding.remove(&key);
+                        }
+                    }
+                    9 | 10 => {
+                        members = rng.range(1, MPE_MAX_MEMBERS);
+                        mpe.set_members(members);
+                    }
+                    _ => {
+                        mpe.reset();
+                        sounding.clear();
+                        allocated.clear();
+                    }
+                }
+                assert_eq!(allocated.len(), sounding.values().map(Vec::len).sum::<usize>(), "seed {seed}: leaked channel");
+                for key in 0..128 {
+                    let want = sounding.get(&key).and_then(|queue| queue.last().copied()).unwrap_or(-1);
+                    assert_eq!(mpe.channel_of(key), want, "seed {seed}: key {key}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2078,10 +2282,23 @@ mod tests {
         assert_eq!(timbre_of_mod_x(0.5), 64);
         assert_eq!(timbre_of_mod_x(0.0), 0);
         assert_eq!(timbre_of_mod_x(1.0), 127);
+        assert_eq!(timbre_of_mod_x(0.25), 32);
+        assert_eq!(timbre_of_mod_x(0.75), 96);
+        assert_eq!(timbre_of_mod_x(-1.0), 0);
+        assert_eq!(timbre_of_mod_x(2.0), 127);
         assert_eq!(timbre_of_mod_x(f32::NAN), 64);
+        // Pressure: none is Mod Y 0.5 (the default), full is 1; under 0.5 sends none.
+        assert_eq!(pressure_of_mod_y(0.5), 0.0);
+        assert_eq!(pressure_of_mod_y(1.0), 1.0);
         assert!((pressure_of_mod_y(0.75) - 0.5).abs() < 1e-6);
+        assert_eq!(pressure_of_mod_y(0.2), 0.0);
         assert_eq!(pressure_of_mod_y(0.1), 0.0);
         assert_eq!(pressure_of_mod_y(1.5), 1.0);
+        assert_eq!(pressure_of_mod_y(f32::NAN), 0.0);
+        // The round trip keeps a pressure the zone can send.
+        for p in [0.0f32, 0.37, 0.5, 1.0] {
+            assert!((pressure_of_mod_y((0.5 + p * 0.5).clamp(0.0, 1.0)) - p).abs() < 1e-6);
+        }
     }
 
     #[test]

@@ -315,7 +315,7 @@ fn cutoff_table() -> &'static CutoffTable {
         let (mut g, mut k) = (vec![0.0f32; 65536], vec![0.0f32; 65536]);
         for i in 0..65536 {
             let e = i as f32 * 0.00014913368795532733f32;
-            g[i] = (2f64.powf(e as f64) * 0.0005) as f32;
+            g[i] = (2f64.powf(e as f64) as f32) * 0.0005f32;
             k[i] = ((g[i] * 7.5 + 5.0) as f64 * 0.756525) as f32;
         }
         CutoffTable { g, k }
@@ -2408,7 +2408,7 @@ impl Engine {
                 }
                 let o1;
                 if self.kind == 1 {
-                    let xx = (o2 as f64 * self.modb[i] as f64) * 4194303.0 + 268435392.0;
+                    let xx = (o2 * self.modb[i]) as f64 * 4194303.0 + 268435392.0;
                     let idx = ((xx.clamp(-9.0e18, 9.0e18) as i64) as u32).wrapping_mul(256).wrapping_add(ph1);
                     o1 = t1[(((r1 & 0x3fffff).wrapping_add(idx)) >> 22) as usize];
                     ph1 = ph1.wrapping_add(inc1);

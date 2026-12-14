@@ -426,6 +426,17 @@ mod tests {
         assert!(!p.cue_card.unwrap().bright);
     }
 
+    // juce::Rectangle: getRight() = x + w, withTrimmedTop(n) keeps x/w and clamps h at 0.
+    #[test]
+    fn the_rect_helpers() {
+        let r = Rect { x: 10, y: 20, w: 400, h: 200 };
+        assert_eq!(r.right(), 410);
+        assert_eq!(r.with_trimmed_top(50), Rect { x: 10, y: 70, w: 400, h: 150 });
+        assert_eq!(r.with_trimmed_top(0), r);
+        // trimming past the height leaves an empty rect at the new top
+        assert_eq!(r.with_trimmed_top(250), Rect { x: 10, y: 270, w: 400, h: 0 });
+    }
+
     #[test]
     fn the_thumbnail_strip() {
         let info = Info { duration: 300.0, fps: 25.0, width: 1920, height: 1080, has_video: true, has_audio: false };

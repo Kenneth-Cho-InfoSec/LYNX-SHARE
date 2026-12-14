@@ -140,21 +140,21 @@ mod mac {
             Policy::Prohibited => 2,
         };
         // SAFETY: NSApplication responds to sharedApplication and setActivationPolicy:; the signatures match ObjC's.
-        let app = (std::mem::transmute::<_, Shared>(objc_msgSend))(class("NSApplication"), sel("sharedApplication"));
+        let app = (std::mem::transmute::<*const (), Shared>(objc_msgSend as *const ()))(class("NSApplication"), sel("sharedApplication"));
         if !app.is_null() {
-            (std::mem::transmute::<_, SetPolicy>(objc_msgSend))(app, sel("setActivationPolicy:"), value);
+            (std::mem::transmute::<*const (), SetPolicy>(objc_msgSend as *const ()))(app, sel("setActivationPolicy:"), value);
         }
     }
 
     pub unsafe fn activation_policy_of(pid: i32) -> i32 {
         // SAFETY: NSRunningApplication responds to runningApplicationWithProcessIdentifier:; a nil result is checked.
-        let running = std::mem::transmute::<_, Running>(objc_msgSend);
+        let running = std::mem::transmute::<*const (), Running>(objc_msgSend as *const ());
         let app = running(class("NSRunningApplication"), sel("runningApplicationWithProcessIdentifier:"), pid);
         if app.is_null() {
             return -1;
         }
         // SAFETY: an NSRunningApplication responds to activationPolicy.
-        match (std::mem::transmute::<_, GetPolicy>(objc_msgSend))(app, sel("activationPolicy")) {
+        match (std::mem::transmute::<*const (), GetPolicy>(objc_msgSend as *const ()))(app, sel("activationPolicy")) {
             0 => 0,
             1 => 1,
             2 => 2,
@@ -166,6 +166,7 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Rng;
 
     // tests/HelperDock190urTests.inc
     #[test]
@@ -201,5 +202,70 @@ mod tests {
         assert_eq!(apply_helper_dock_policy("LYNX --scan-one x"), "accessory");
         assert_eq!(apply_helper_dock_policy("LYNX"), "regular");
         assert_eq!(activation_policy_of(std::process::id() as i32), -1);
+    }
+
+    /// One token rendered as a mix of bare and quoted segments; returns the token and its text.
+    fn random_token(rng: &mut Rng) -> (String, String) {
+        const BARE: &[char] = &['a', 'Z', '0', '-', ':', '/', '.', '_', '=', ',', 'é', '中'];
+        const QUOTED: &[char] = &['a', ' ', '\t', '-', ':', '/', '.', '_', ',', 'é', '中'];
+        let mut token = String::new();
+        let mut text = String::new();
+        for _ in 0..1 + rng.below(3) {
+            let len = 1 + rng.below(4);
+            if rng.chance(50) {
+                let segment: String = (0..len).map(|_| *rng.pick(BARE)).collect();
+                token.push_str(&segment);
+                text.push_str(&segment);
+            } else {
+                let segment: String = (0..len).map(|_| *rng.pick(QUOTED)).collect();
+                token.push_str(&segment);
+                text.push('"');
+                text.push_str(&segment);
+                text.push('"');
+            }
+        }
+        (token, text)
+    }
+
+    #[test]
+    fn generated_command_lines_tokenize_back_to_their_parts() {
+        const SPACES: &[char] = &[' ', '\t', '\n', '\r'];
+        let mut rng = Rng::new(0x5EED_0003);
+        for _ in 0..300 {
+            let count = rng.below(5);
+            let mut expected = Vec::new();
+            let mut line = String::new();
+            for i in 0..count {
+                if i > 0 {
+                    for _ in 0..1 + rng.below(2) {
+                        line.push(*rng.pick(SPACES));
+                    }
+                }
+                let (token, text) = random_token(&mut rng);
+                expected.push(token);
+                line.push_str(&text);
+            }
+            if rng.chance(50) {
+                line.push(*rng.pick(SPACES));
+            }
+            assert_eq!(tokens(&line), expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn arbitrary_command_lines_never_invent_characters() {
+        const CHARS: &[char] = &['"', '\\', ' ', '\t', '\n', '\r', 'a', '-', ':', 'é', '\0', '中'];
+        let mut rng = Rng::new(0x5EED_0004);
+        for _ in 0..300 {
+            let line: String = (0..rng.below(32)).map(|_| *rng.pick(CHARS)).collect();
+            let split = tokens(&line);
+            // quotes and escaping backslashes are dropped, never added
+            let kept: usize = split.iter().map(|token| token.chars().count()).sum();
+            assert!(kept <= line.chars().count(), "{line:?} -> {split:?}");
+            // a second pass over the joined output keeps the tokens that are plain words
+            if split.iter().all(|token| !token.is_empty() && token.chars().all(|c| !c.is_whitespace() && c != '"' && c != '\\')) {
+                assert_eq!(tokens(&split.join(" ")), split);
+            }
+        }
     }
 }

@@ -4,4 +4,6 @@
 
 pub mod demo_mode;
 pub mod loop_browser;
+pub mod loop_lengths;
+pub mod loop_starter;
 pub mod loop_starter_window;

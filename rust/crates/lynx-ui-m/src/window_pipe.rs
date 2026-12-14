@@ -116,11 +116,10 @@ impl Inbox {
         }
     }
 
-    /// The thread ended (its teardown ran).
+    /// The thread ended (its teardown ran): the partial line goes with it.
     pub fn finish(&mut self) {
-        if self.state != ThreadState::Stopped {
-            self.state = ThreadState::Stopped;
-        }
+        self.state = ThreadState::Stopped;
+        self.pending.clear();
     }
 }
 
@@ -179,6 +178,8 @@ impl Outbox {
         loop {
             if self.current.is_empty() {
                 match self.queue.pop_front() {
+                    // an empty message is already sent: never let it look like backpressure
+                    Some(next) if next.is_empty() => continue,
                     Some(next) => {
                         self.current = next;
                         self.current_at = 0;
@@ -233,6 +234,7 @@ pub(crate) mod fake {
         Partial(usize),
         WouldBlock,
         Error,
+        Kind(io::ErrorKind),
     }
 
     /// A pipe whose reads and writes are scripted; what it has left is `WouldBlock`.
@@ -279,6 +281,7 @@ pub(crate) mod fake {
                 }
                 Write::WouldBlock => Err(io::Error::from(io::ErrorKind::WouldBlock)),
                 Write::Error => Err(io::Error::other("broken pipe")),
+                Write::Kind(kind) => Err(io::Error::from(kind)),
             }
         }
         fn wake(&mut self) {
@@ -362,6 +365,133 @@ mod tests {
         let d = out.drain(&mut pipe);
         assert_eq!(d.written, 4);
         assert_eq!(pipe.written, b"two\n");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn empty_lines_and_crlf_are_kept_as_the_cpp_keeps_them() {
+        // the C++ splits at '\n' only: the '\r' stays and an empty line is still delivered
+        let mut pipe = FakePipe::new([Read::Data(b"a\r\n\nb\n".to_vec()), Read::WouldBlock], []);
+        let mut inbox = Inbox::new();
+        let mut buf = [0u8; 16];
+        assert_eq!(inbox.poll(&mut pipe, &mut buf).lines, ["a\r", "", "b"]);
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_not_dropped() {
+        // juce::String::fromUTF8 hands on a replacement character, like from_utf8_lossy
+        let mut pipe = FakePipe::new([Read::Data(vec![b'a', 0xff, b'\n']), Read::WouldBlock], []);
+        let mut inbox = Inbox::new();
+        let mut buf = [0u8; 16];
+        assert_eq!(inbox.poll(&mut pipe, &mut buf).lines, ["a\u{fffd}"]);
+    }
+
+    #[test]
+    fn the_pending_guard_drops_only_past_its_limit() {
+        let mut pipe = FakePipe::new([Read::Data(b"abcd".to_vec()), Read::WouldBlock], []);
+        let mut inbox = Inbox::with_max_pending(4);
+        let mut buf = [0u8; 8];
+        inbox.poll(&mut pipe, &mut buf);
+        assert_eq!(inbox.pending(), b"abcd"); // exactly the limit is kept
+        let mut pipe = FakePipe::new([Read::Data(b"e".to_vec()), Read::WouldBlock], []);
+        inbox.poll(&mut pipe, &mut buf);
+        assert!(inbox.pending().is_empty()); // one more is garbage
+    }
+
+    #[test]
+    fn a_long_line_is_delivered_before_the_guard() {
+        // the C++ frames every whole line first, then checks what is left
+        let mut pipe = FakePipe::new([Read::Data(b"abcdef\n".to_vec()), Read::WouldBlock], []);
+        let mut inbox = Inbox::with_max_pending(4);
+        let mut buf = [0u8; 16];
+        assert_eq!(inbox.poll(&mut pipe, &mut buf).lines, ["abcdef"]);
+        assert!(inbox.pending().is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        let mut pipe = FakePipe::new(
+            [Read::Error(io::ErrorKind::Interrupted), Read::Data(b"x\n".to_vec()), Read::WouldBlock],
+            [],
+        );
+        let mut inbox = Inbox::new();
+        let mut buf = [0u8; 8];
+        assert_eq!(inbox.poll(&mut pipe, &mut buf).lines, ["x"]);
+    }
+
+    #[test]
+    fn stop_wakes_once_and_finish_drops_the_partial_line() {
+        let mut pipe = FakePipe::new([Read::Data(b"half".to_vec()), Read::WouldBlock], []);
+        let mut inbox = Inbox::new();
+        let mut buf = [0u8; 8];
+        inbox.poll(&mut pipe, &mut buf);
+        inbox.request_stop(&mut pipe);
+        inbox.request_stop(&mut pipe); // already asked: no second wake
+        assert_eq!(pipe.wakes, 1);
+        inbox.finish();
+        assert_eq!(inbox.state(), ThreadState::Stopped);
+        assert!(inbox.pending().is_empty());
+        inbox.request_stop(&mut pipe); // ended: nothing to wake
+        assert_eq!(pipe.wakes, 1);
+        assert!(inbox.poll(&mut pipe, &mut buf).stopped);
+    }
+
+    #[test]
+    fn outbox_capacity_is_at_least_one() {
+        let mut out = Outbox::new(0);
+        assert!(out.enqueue(b"one\n".to_vec()));
+        assert!(!out.enqueue(b"two\n".to_vec()));
+    }
+
+    #[test]
+    fn an_empty_message_does_not_block_the_rest() {
+        let mut out = Outbox::new(4);
+        out.enqueue(Vec::new());
+        out.enqueue(b"x\n".to_vec());
+        let mut pipe = FakePipe::new([], [Write::All, Write::All]);
+        let d = out.drain(&mut pipe);
+        assert_eq!(d.written, 2);
+        assert!(!d.blocked && !d.failed);
+        assert_eq!(pipe.written, b"x\n");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_zero_length_write_is_backpressure() {
+        let mut out = Outbox::new(2);
+        out.enqueue(b"hi\n".to_vec());
+        let mut pipe = FakePipe::new([], [Write::Partial(0)]);
+        let d = out.drain(&mut pipe);
+        assert!(d.blocked && !d.failed);
+        assert_eq!(out.len(), 1);
+        let mut pipe = FakePipe::new([], [Write::All]);
+        assert_eq!(out.drain(&mut pipe).written, 3);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn interrupted_writes_are_retried() {
+        let mut out = Outbox::new(2);
+        out.enqueue(b"hi\n".to_vec());
+        let mut pipe = FakePipe::new([], [Write::Kind(io::ErrorKind::Interrupted), Write::All]);
+        let d = out.drain(&mut pipe);
+        assert_eq!(d.written, 3);
+        assert!(!d.blocked && !d.failed);
+        assert_eq!(pipe.written, b"hi\n");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn short_writes_drain_the_messages_in_order() {
+        let mut out = Outbox::new(4);
+        out.enqueue(b"ab".to_vec());
+        out.enqueue(b"cd".to_vec());
+        let mut pipe =
+            FakePipe::new([], [Write::Partial(1), Write::Partial(1), Write::Partial(1), Write::All]);
+        let d = out.drain(&mut pipe);
+        assert_eq!(d.written, 4);
+        assert!(!d.blocked && !d.failed);
+        assert_eq!(pipe.written, b"abcd");
         assert!(out.is_empty());
     }
 

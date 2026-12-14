@@ -49,11 +49,30 @@ Ported (1:1 round-39 reference model, no `todo!()`/stubs):
   `gms_wave_names`, `gms_param_offset`, `gms_data_usable`;
 - wavetable/synthesis core: `gms_wave` (512 band-limited tables from `NativeWavesGms.cpp` recipes), oscillator/envelope/
   ladder/filter/delay/phaser/reverb/FX path, host-slide/live-pitch helpers, `Plugin`/`Held`/`GmsInstrument` and
-  `make_gms_instrument` (FLM detected but FLM module not reimplemented here; such a channel stays silent);
+  `make_gms_instrument` (FLM detected; its module is `gms_mobile`);
 - reference render: `RefNote` + `render_reference` for golden-sample checks.
 
 Documented local views (no other-crate edits): FL-install locating reduces to the path itself; rack thread-local
 glide/shift/step globals default (no glide, no shift, unstepped).
+
+## gms_mobile.rs (src/core/GmsMobile.{h,cpp})
+
+Ported: the pure-logic surface of FL Studio Mobile's GMSynth:
+
+- the parameters (FLM's own numbering), `PARAM_COUNT` / `WAVE_COUNT` / `VOICE_COUNT` / `CHUNK_SIZE` and the 29 wave names;
+- `Patch` + `default_patch` (FLM's default table) and `wave_file_name`;
+- the channel state `write_state` / `read_state` ("FLMG" + version 1 + the 75 parameters + the 20-byte CSTM chunk,
+  validating the wave indices and the finite values);
+- the effect kinds: `fx` constants, `implemented`, `name` and `fx_kind_of`;
+- the shared laws: `attack_rate`, `decay_rate`, `amp_release_rate`, `eg_release_rate`, `filter_file_index`, `table_for`;
+- the `Player` engine: `Player` (`prepare`/`set_patch` reading `<wave>.spectra` and `FilterTable_Ctf_Res.data` via
+  `build_tables`/`build_filter_table`, `note`/`set_param`/`set_pitch_offset`/`set_mod_wheel`/`all_notes_off`,
+  `render` in 32-sample chunks, `idle`/`active_voices`), the ten effect slots of `Fx` (DIST, FLNG through the
+  local `PocketTape` tape, PHAS, F LP, F HP, DLY, RVRB through the local `Reeverb2` plate engine in the private
+  `reverb2` module, PAN, RING, VOX) and `RefNote` + `render_reference`. Boundaries: the C++ caches wave/filter
+  tables process-wide; here `set_patch` loads them into the player (same samples). The reverb's gain matrix
+  sine/cosine use f64 where the C++ uses x87 extended precision (at most a float ulp apart). `gms_is_flm` stays
+  in `gms.rs`.
 
 ## Testing
 
@@ -61,5 +80,9 @@ Pianoroll tests cover edge cases, round-tripped score/event-score (including the
 from `Issues178aTests.inc`), riff-machine checks, and C++-derived parity tests from `tests.cpp` (`prtools_*`),
 `Round190vqTests.inc` (`round190vq_chopper_group_notes`), and `Rea153Tests.inc` (`rea153_chord_detection_matrix`):
 28/28 `pianorolltools` tests pass. GMS tests cover state parsing/offsets and a reference render against golden samples
-of the round-39 model (2/3 pass; `gms::tests::reference_render_matches_golden_samples` has a pre-existing `2e-5`
-sample difference at index 5000). Run: `cargo test -p lynx-editors`.
+of the round-39 model: 3/3 pass (the render is exact; the earlier 2e-5 difference at index 5000 was the cutoff table's
+float rounding, `(float)pow(2, e) * 0.0005f`, not `(pow(2, e) * 0.0005)` in double). `gms_mobile` tests are derived from
+`tests/FlmGmsynth190abTests.inc` (defaults and kinds, wave names, state checks, the laws with their exact float bits,
+and the engine test run against synthetic `.spectra`/filter-table files: default-patch level/fundamental/pan,
+voice stealing, transpose/Osc B, the filter law, silence without data files, and every effect kind on/off).
+Run: `cargo test -p lynx-editors`.

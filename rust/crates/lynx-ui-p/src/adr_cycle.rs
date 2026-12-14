@@ -523,6 +523,27 @@ mod tests {
     }
 
     #[test]
+    fn a_drifted_take_is_aligned_back() {
+        const SR: f64 = 16000.0;
+        const SHIFT: f64 = 0.15;
+        let burst = |offset: f64| -> Vec<f32> {
+            (0..SR as usize)
+                .map(|i| {
+                    let t = i as f64 / SR - offset;
+                    if (0.2..0.6).contains(&t) { (2.0 * std::f64::consts::PI * 180.0 * t).sin() as f32 * 0.4 } else { 0.0 }
+                })
+                .collect()
+        };
+        let guide = burst(0.0);
+        let take = burst(SHIFT); // the same line, a constant drift later
+        let r = align_take(&guide, SR, &take, SR, 0.0, 1.0).expect("a map");
+        let at_in = r.map.take_at(0.4);
+        assert!((at_in - (0.4 + SHIFT)).abs() < 0.03, "take at 0.4 s: {at_in}");
+        assert!((r.map.take_at(0.25) - (0.25 + SHIFT)).abs() < 0.03);
+        assert_eq!(r.warped.len(), SR as usize);
+    }
+
+    #[test]
     fn clip_audio_reads_the_host() {
         struct Host;
         impl TakeAudio for Host {

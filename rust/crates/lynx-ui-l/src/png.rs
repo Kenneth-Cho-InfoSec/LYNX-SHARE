@@ -213,7 +213,8 @@ pub fn decode_png(bytes: &[u8]) -> Option<Image> {
             .map(|&(x0, y0, dx, dy)| {
                 let pw = w.saturating_sub(x0).div_ceil(dx);
                 let ph = h.saturating_sub(y0).div_ceil(dy);
-                ph * (row_bytes(pw, depth, ch) + 1)
+                // a pass with no pixels in one direction has no rows and is skipped below
+                if pw == 0 || ph == 0 { 0 } else { ph * (row_bytes(pw, depth, ch) + 1) }
             })
             .sum()
     } else {
@@ -676,7 +677,7 @@ mod tests {
         let img = decode_png(&png(3, 2, 8, 0, 0, b"", &[0, 10, 20, 30, 2, 5, 5, 5])).unwrap();
         assert_eq!(img.pixel(2, 1), [35, 35, 35, 255]);
         // filter 1 (Sub): first pixel raw, rest deltas: 100, +10, +10
-        let img = decode_png(&png(3, 1, 8, 2, 0, b"", &[1, 100, 0, 0, 10, 10, 10])).unwrap();
+        let img = decode_png(&png(3, 1, 8, 2, 0, b"", &[1, 100, 0, 0, 10, 10, 10, 10, 10, 10])).unwrap();
         assert_eq!(img.pixel(1, 0), [110, 10, 10, 255]);
         assert_eq!(img.pixel(2, 0), [120, 20, 20, 255]);
         // palette 2x1 8-bit index 1,0 with tRNS alpha [40]
@@ -732,7 +733,7 @@ mod tests {
         assert_eq!(small.pixel(0, 0), [25, 25, 25, 255]); // mean of 0,10,40,50
         let png = png(2, 1, 8, 6, 0, b"", &[0, 100, 0, 0, 255, 200, 0, 0, 255]);
         let (fitted, size) = decode_for_picker(&png, 1.0).unwrap();
-        assert_eq!(size, (2, 1));
+        assert_eq!(size, (1, 1)); // FL's budget: half the editor
         assert_eq!((fitted.width, fitted.height), (1, 1)); // half size, at least 1
         assert_eq!(fitted.pixel(0, 0), [165, 0, 0, 255]); // mean(100,200)=150, brightened 165
     }

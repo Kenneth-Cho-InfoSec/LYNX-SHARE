@@ -33,9 +33,12 @@ impl Bytes {
         self.i(v.to_bits());
     }
     fn name(&mut self, n: &str) {
+        // The C++ reads nine bytes from the literal, so the terminator is part of the stream.
         self.i(9);
-        debug_assert_eq!(n.len(), 9);
-        self.0.extend_from_slice(n.as_bytes());
+        let b = n.as_bytes();
+        for k in 0..9 {
+            self.0.push(b.get(k).copied().unwrap_or(0));
+        }
     }
 }
 

@@ -3,6 +3,9 @@
 use crate::mp3decoder::{self, Timing};
 use crate::{flac, oggvorbis, wavpack};
 
+/// Identifies this decoder set in the sample library's disk cache keys.
+pub const DECODER_ID: &str = "lynx-codecs-1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Mp3,

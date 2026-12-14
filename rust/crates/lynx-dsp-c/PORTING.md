@@ -30,11 +30,30 @@ Floating point keeps the C++ types (`f32` / `f64`) and operation order; no FMA c
 | `src/emphasis_fx.rs` | `core/EmphasisFx.{h,cpp}` | FL Studio's Emphasis front end (state parsing, parameter ⇄ raw laws, display texts, `Effect` wrapper with 2304-sample warm-up and PDC latency). |
 | `src/emphasizer_fx.rs` | `core/EmphasizerFx.{h,cpp}` | FL Studio's Emphasizer (FL 2025+) front end and limiter engine: state parsing (0xD5 v1/v2), parameter ⇄ raw laws, display texts, 8-stage peak hold / program-dependent release limiter, hard/soft clip, level matching, bypass cross-fade, and `Effect` wrapper. |
 | `src/fl_extra_fx.rs` | `core/FlExtraFx.{h,cpp}` | Fruity Mute 2 (`Effect`, state parsing, banker's rounding selector), Fruity Big Clock (display parameter/names; `clockText` is `Song`-dependent), Tuner (YIN pitch `Analyzer`, note/octave/cent helpers, state parsing), Fruity HTML NoteBook (state + HTML parser), and `inert_plugin_note`. |
+| `src/vfx.rs` | `core/Vfx.h`, `core/Vfx.cpp` (the shared types, settings and helpers) | The shared VFX types (voices, events, the event list, transport, processor and monitor interfaces), FL's `MapCurve` and its byte form, the settings of every VFX kind (Key Mapper, Color Mapper, Level Scaler, Keyboard Splitter, Envelope) with their FL state parse / write, the Level Scaler curve, the splitter gain and Manual mapping, the node / channel state (`State`, `readState` / `writeState`, `makeChannel`, `kindOf`, output counts and names), LYNX's built-in presets, FL preset extraction (`stateFromFlPreset`) and VFX Script's INI text. |
+| `src/vfx_processors.rs` | `core/Vfx.cpp` (the processors) | Key Mapper (rows, base key, offset, the five multimodes, pitch slide), Color Mapper, Level Scaler (held-note updates, the 36 parameters, the editor's monitor), Keyboard Splitter (zones, random pick with FL's zone-1 fallback, Manual mapping) and Envelope (articulators, envelopes, LFOs, loop points, release), plus the voice table they share and the factory `makeProcessor`. The VFX Script runtime is `VfxScript.cpp`, outside this crate. |
+| `src/vfx_sequencer.rs` | `core/VfxSequencer.cpp` | VFX Sequencer (FL's port of BlueARP): the full 128-program bank state (FL's chunk container, `fixp` / `fpgp` / chains / programs / lanes / unknown chunks kept), FL's parameter lookup and Pattern shift, LYNX's default bank, and the engine (held-note order, 38 chord shapes with force-scale detection, chains and their quantize, program changes, swing, wrap, rests / ties / chords / random steps, gate and velocity lanes, polyphonic octaves, smart bend, free-run clock). |
+| `src/visual_fx.rs` | `core/VisualFx.{h,cpp}` (Tap/Capture, analysis, Wave Candy, Visualizer knobs) | The lock-free tap ring (atomic sample/param storage, newest-N read with zero padding), the pass-through `VisualEffect` with the video-export `Capture` (records only while playing, stops on overflow, raw armed pointer as in the C++), `isVisualKind`; the analysis namespace (radix-2 FFT, Hann `spectrumDb`, `logBands` with tilt, `triggerPoint`, the `Meter` ballistics with BS.1770 K-weighting); Wave Candy's mode/meter laws, display texts and `fromFl` state scan; the Visualizer's parameter texts. The `scene` (write/parse/state, presets, `fromZge`), `FrameAnalyzer` and `ParticleField` parts are not ported yet. |
 
 ## Tests
 
-`cargo test -p lynx-dsp-c` runs 26 tests, all green:
+`cargo test -p lynx-dsp-c` runs 68 tests, all green:
 
+- `vfx`: `map_curve_reads_flat_holds_and_tension` covers `MapCurve`'s flat curve, hold segment and tension
+  bend; `script_keeps_fl_scripts_as_they_are` is `vfx_script_keeps_fl_scripts_as_they_are`
+  (`tests/Vfx164Tests.inc`) without its runtime / FL-data parts, plus the `[Parameters]` placement.
+- `vfx_processors`: the VFX cases of `tests/Vfx164Tests.inc` and `tests/Vfx165cTests.inc` that do not need
+  FL data, a Patcher or `Song` (15 tests): the kind names and state round trip, FL's Key Mapper presets read /
+  written byte for byte, Key Mapper mapping / release / base key / offset / cycles / mute / pitch slide, Color
+  Mapper ports, the Level Scaler curve values and held-note updates (automation, monitor), Keyboard Splitter
+  zones / random pick / zone-1 fallback / Manual mapping, the Envelope peak and pitch, and the Envelope loop
+  points.
+- `vfx_sequencer`: `sequencer_state_round_trips_and_resolves_fl_params`,
+  `sequencer_plays_fl_test_vectors`, `sequencer_program_change_selects_the_sequence`,
+  `sequencer_plays_its_chain` and `sequencer_smart_bend_cuts_all_but_the_first` are the matching
+  cases of `tests/Vfx164Tests.inc` and `tests/Vfx165cTests.inc`. The factory-bank read
+  (`vfx_sequencer_reads_fl_factory_bank`) needs an FL installation, and the node test needs `Song`;
+  neither is in this crate.
 - `jsfx`: `paths_and_ids`, `headers_and_roles`, `saved_state` are the non-runtime cases of
   `tests/Jsfx190pjTests.inc` (the bundled pack and the ysfx render need the runtime, not this crate);
   `normalise_edges` adds the empty path, a bare drive, `..` at a relative start and a path equal to
@@ -49,6 +68,11 @@ Floating point keeps the C++ types (`f32` / `f64`) and operation order; no FMA c
   and the arpeggiator's determinism.
 - `fruity_basic_fx`: state parse and parameter round trips, the send spans, the texts, and every
   engine running finite.
+- `visual_fx`: `visual164_tap_ring_and_pass_through`, `visual164_capture_records_only_while_playing`,
+  `visual164_spectrum_and_trigger`, `visual164_meter_modes` and the parameter/`fromFl` parts of
+  `visual164_wave_candy_params_and_fl_state` (`tests/Visual164Tests.inc`), without the Song-side
+  effect factories. The scene round-trip, ZGE and frame cases of Visual164/165 wait for the
+  unported scene half.
 
 No `tests/*Tests.inc` matches StereoFx, ToxicFx, FlmNoteFx or FruityBasicFx, so those tests are
 written from the headers' laws and the engines' edge cases (Jsfx's come from its `.inc`).
@@ -74,14 +98,18 @@ headers (`Song.h`, `Instruments.h`, `Scheduler.h`, `Simd.h`, `DelphiMath.h`, `Wa
 crate does not depend on; they need their own batches.
 
 - Effect front ends / engines: `DistructorFx`, `EdisonFx`, `HardcoreFx`, `HarmlessFx`,
-  `MaximusFx` (on the Harmless engine), `NewtoneFx`, `VisualFx`.
+  `MaximusFx` (on the Harmless engine), `NewtoneFx`, and the rest of `VisualFx` (the `scene`
+  namespace, `FrameAnalyzer`, `ParticleField`; the tap/analysis/Wave Candy half is ported).
 - `DistructorFx` (`Utf8Path`, `FlangusFastDist`, `FruityDelay`, `WavPack`, `NativeCabinets`),
   `EdisonFx` / `NewtoneFx` (`Instruments`, `Song`, `Scheduler`, `VocalPitch`, `AudioEdit`),
   `HardcoreFx` (`Song`, `NativeCabinets`, `Simd`), `VisualFx` (`Song` for `fromFl`):
   each needs further core headers or crates that this crate does not depend on.
 - Within `FlExtraFx`, `bigclock::clockText` depends on `Song` / `Meter`.
+- Within `Vfx.cpp`: the other VFX settings (Key Mapper, Color Mapper, Level Scaler, Keyboard Splitter,
+  Envelope) and their processors (the Sequencer is ported), the node / channel helpers and the built-in
+  presets. `VfxScript.cpp`'s Python runtime waits for `pocketpy`.
 - Engine / dispatcher files: `Effects.cpp`, `Effector.cpp`, `FlEffects.cpp`, `FlmEffects.cpp`,
-  `EffectPresets.cpp`, `Vfx.cpp`, `VfxScript.cpp`, `VfxSequencer.cpp`.
+  `EffectPresets.cpp`, `Vfx.cpp` (the parts above), `VfxScript.cpp`.
 - `ToxicFx`'s master-gain and chunking glue: `ToxicFxRack` deliberately excludes the post-rack master
   gain, and the caller does the ≤ 64-sample chunking, as in the C++ class.
 - Within `FruityBasicFx`, the two `Song`-dependent helpers (`sendToTargetOf`, `saveSendSpanOf`) and

@@ -117,7 +117,7 @@ fn f64_at(d: &[u8], at: usize) -> f64 {
 
 #[inline]
 fn tms(v: i32) -> f64 {
-    let x = f32_v((v as f32) * 0.0001f32) as f64;
+    let x = ((v as f32) * 0.0001f32) as f64;
     f32_v((x * 501.0f64.ln()).exp() - 1.0) as f64
 }
 
@@ -2168,7 +2168,7 @@ impl ChorusUnit {
         let n = n_order.max(1);
         let a = f32_v((11.0f64.powf(depth as f64) - 1.0) * (1092.5 / 10.0));
         let b = (2147483648.0
-            / ((f32_v(101.0f64.powf(f32_v(1.0f32 - speed) as f64) - 1.0) as f64) * 75000.0
+            / ((f32_v(101.0f64.powf((1.0f32 - speed) as f64) - 1.0) as f64) * 75000.0
                 + 50000.0))
             * 500.0;
         let c = f32_v((11.0f64.powf(dly as f64) - 1.0) * (4410.0 / 10.0));
@@ -3291,15 +3291,10 @@ impl HarmorRack {
         }
         // The last written buffer is `1 - k`
         let in_a = (1 - k) == 0;
-        let (xl, xr) = if in_a {
-            (&mut self.a_l[..], &mut self.a_r[..])
+        let (xl, xr, other_l, other_r) = if in_a {
+            (&mut self.a_l[..], &mut self.a_r[..], &mut self.b_l[..], &mut self.b_r[..])
         } else {
-            (&mut self.b_l[..], &mut self.b_r[..])
-        };
-        let (other_l, other_r) = if in_a {
-            (&mut self.b_l[..], &mut self.b_r[..])
-        } else {
-            (&mut self.a_l[..], &mut self.a_r[..])
+            (&mut self.b_l[..], &mut self.b_r[..], &mut self.a_l[..], &mut self.a_r[..])
         };
         self.dry.mul(xl, xr, &mut self.x_l, &mut self.x_r, m);
         if self.bias_flag && !self.bias.all_zero() {
@@ -3432,8 +3427,7 @@ impl HarmorRack {
                 }
             }
         }
-        let yl = out[0];
-        let yr = out[1];
+        let [yl, yr] = out;
         if dist_type == 8 {
             bias.values(bl, br, m);
             for i in 0..m {

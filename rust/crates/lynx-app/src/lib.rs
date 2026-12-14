@@ -29,6 +29,7 @@ use lynx_platform::paths::{profile_dir_from, test_mode_from};
 pub mod diagnostics;
 pub mod effect_kinds;
 pub mod project_file;
+pub mod project_safety;
 pub mod remote_control;
 pub mod runtime;
 pub mod test_flags;
@@ -318,26 +319,17 @@ fn value_of(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
 
 /// The desktop-entry field codes a file manager may leave in the command line.
 pub fn is_desktop_field_code(arg: &str) -> bool {
-    let b = arg.as_bytes();
-    b.len() == 2 && b[0] == b'%' && b"fFuUickdDnNvm".contains(&b[1])
+    project_safety::is_desktop_field_code(arg)
 }
 
 /// A file argument: not empty and not a flag.
 pub fn is_file_argument(arg: &str) -> bool {
-    !arg.is_empty() && !arg.starts_with('-') && !is_desktop_field_code(arg)
+    project_safety::is_file_argument(arg)
 }
 
 /// C++ `fileArgumentPath`: a desktop entry's escaped `%%` is a `%` when only that names a file.
 fn file_argument_path(arg: &str) -> PathBuf {
-    if !arg.contains("%%") || Path::new(arg).exists() {
-        return PathBuf::from(arg);
-    }
-    let unescaped = arg.replace("%%", "%");
-    if Path::new(&unescaped).exists() {
-        PathBuf::from(unescaped)
-    } else {
-        PathBuf::from(arg)
-    }
+    PathBuf::from(project_safety::file_argument_path(arg, &|p| Path::new(p).exists()))
 }
 
 /// Import a project with the ported format importers. Returns the project and its format name.
@@ -760,12 +752,17 @@ mod tests {
         assert!(err.contains("hidden test mode '--selftest'"), "{err}");
         assert!(err.contains("not ported"), "{err}");
 
-        let (code, _, err) = run(&["--apply-update", "setup.exe", "/opt/lynx", "42", "proj.lynx"]);
+        let dir = std::env::temp_dir().join(format!("lynx-app-update-{}", std::process::id()));
+        let setup = dir.join("setup.exe");
+        let folder = dir.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&setup, b"setup").unwrap();
+        let (code, _, err) = run(&["--apply-update", setup.to_str().unwrap(), folder.to_str().unwrap(), "42", "proj.lynx"]);
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 1);
-        assert!(err.contains("--apply-update"), "{err}");
-        assert!(err.contains("pid 42"), "{err}");
         assert!(err.contains("setup.exe"), "{err}");
-        assert!(err.contains("proj.lynx"), "{err}");
+        assert!(err.contains("pid 42"), "{err}");
+        assert!(err.contains("Windows-only"), "{err}");
 
         let (code, _, err) = run(&["--live-name", "Host", "--live-follow"]);
         assert_eq!(code, 1);

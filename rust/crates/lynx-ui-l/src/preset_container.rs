@@ -114,10 +114,7 @@ pub fn folder_name_for(plugin_name: &str) -> String {
     }
     if out.len() > 64 {
         out.truncate(64);
-        while matches!(out.last(), Some(b) if b & 0xC0 == 0x80) {
-            out.pop();
-        }
-        if matches!(out.last(), Some(b) if b & 0x80 != 0) {
+        while std::str::from_utf8(&out).is_err() {
             out.pop();
         }
         trim_bytes(&mut out);
@@ -440,6 +437,24 @@ mod tests {
         assert_eq!(from_text(t).unwrap().state, b"hi");
         assert_eq!(base64_decode("aGk=").unwrap(), b"hi");
         assert_eq!(base64_decode(" aGk=\n").unwrap(), b"hi");
+        // tests/PluginPresets162Tests.inc: plugin_preset_text_round_trip_round162
+        let p = Preset {
+            name: "Warm pad\nsecond line".into(),
+            plugin_name: "Surge XT".into(),
+            plugin_id: "VST3-Surge XT-1a2b3c4d-5e6f7a8b".into(),
+            format: "VST3".into(),
+            state: (0..300).map(|i| (i * 7) as u8).collect(),
+        };
+        let text = to_text(&p);
+        assert!(text.starts_with("LYNX plugin preset 1\n"));
+        let back = from_text(&text).unwrap();
+        assert_eq!(back.name, "Warm pad second line"); // one line per value
+        assert_eq!(back.plugin_name, p.plugin_name);
+        assert_eq!(back.plugin_id, p.plugin_id);
+        assert_eq!(back.format, "VST3");
+        assert_eq!(back.state, p.state);
+        assert!(from_text("LYNX preset 1\nengine = Facet EQ\nname = x\n").is_none());
+        assert!(from_text("LYNX plugin preset 1\nname = no state\n").is_none());
     }
 
     #[test]
@@ -449,6 +464,11 @@ mod tests {
         assert_eq!(folder_name_for("  x..  "), "x");
         assert_eq!(folder_name_for(""), "Plugin");
         assert_eq!(folder_name_for("///"), "___");
+        // tests/PluginPresets162Tests.inc: plugin_preset_folder_names_round162
+        assert_eq!(folder_name_for("A/B: \"x\"?"), "A_B_ _x__");
+        assert_eq!(folder_name_for("  ...  "), "Plugin");
+        assert_eq!(folder_name_for("name."), "name");
+        assert_eq!(folder_name_for(&"x".repeat(100)).len(), 64);
         let long = folder_name_for(&"é".repeat(40)); // 80 bytes -> 64 bytes, never split
         assert_eq!(long.len(), 64);
         assert!(long.chars().all(|c| c == 'é'));
@@ -508,6 +528,68 @@ mod tests {
         assert!(parse_fx(&bad).is_none());
         assert!(!fx(FxKind::ParamProgram).is_chunk());
         assert!(fx(FxKind::ChunkBank).is_chunk());
+    }
+
+    // tests/PluginPresets162Tests.inc: vst2_fxp_fxb_round_trip_round162
+    #[test]
+    fn vst2_bytes_match_the_layout() {
+        // a parameter program, byte for byte as the VST 2.4 layout says
+        let mut prog = FxFile { kind: FxKind::ParamProgram, plugin_id: four_cc(b"Abcd"), plugin_version: 3, ..Default::default() };
+        prog.programs.push(FxProgram { name: "Init".into(), params: vec![0.0, 0.25, 1.0] });
+        let bytes = write_fx(&prog);
+        assert_eq!(bytes.len(), 56 + 3 * 4);
+        assert_eq!(&bytes[0..4], b"CcnK");
+        assert_eq!(bytes[7], (56 + 12 - 8) as u8); // byteSize: everything after it
+        assert_eq!(&bytes[8..12], b"FxCk");
+        assert_eq!((bytes[16], bytes[19]), (b'A', b'd'));
+        let back = parse_fx(&bytes).unwrap();
+        assert_eq!((back.kind, back.plugin_id, back.plugin_version), (FxKind::ParamProgram, prog.plugin_id, 3));
+        assert_eq!(back.programs.len(), 1);
+        assert_eq!(back.programs[0].name, "Init");
+        assert_eq!(back.programs[0].params, prog.programs[0].params);
+
+        // an opaque chunk program: the name is cut to the 28-byte field (27 characters)
+        let chunk = FxFile {
+            kind: FxKind::ChunkProgram,
+            plugin_id: 42,
+            program_name: "A very long program name that is cut".into(),
+            chunk: vec![1, 2, 3, 4, 5],
+            ..Default::default()
+        };
+        let c = parse_fx(&write_fx(&chunk)).unwrap();
+        assert_eq!(c.kind, FxKind::ChunkProgram);
+        assert_eq!(c.chunk, chunk.chunk);
+        assert_eq!(c.program_name.len(), 27);
+
+        // banks: parameters and chunk
+        let bank = FxFile {
+            kind: FxKind::ParamBank,
+            plugin_id: 7,
+            current_program: 1,
+            programs: vec![
+                FxProgram { name: "One".into(), params: vec![0.1] },
+                FxProgram { name: "Two".into(), params: vec![0.9] },
+            ],
+            ..Default::default()
+        };
+        let b = parse_fx(&write_fx(&bank)).unwrap();
+        assert!(b.is_bank() && !b.is_chunk());
+        assert_eq!(b.programs.len(), 2);
+        assert_eq!(b.programs[1].name, "Two");
+        assert_eq!((b.current_program, b.plugin_id), (1, 7));
+        assert_eq!(b.programs[1].params[0], 0.9);
+        let cb = FxFile { kind: FxKind::ChunkBank, bank_programs: 128, chunk: vec![9; 1000], ..Default::default() };
+        let cbb = parse_fx(&write_fx(&cb)).unwrap();
+        assert_eq!(cbb.kind, FxKind::ChunkBank);
+        assert_eq!(cbb.chunk.len(), 1000);
+        assert_eq!(cbb.bank_programs, 128);
+
+        // damaged files are refused, never read past their end
+        let mut cut = write_fx(&bank);
+        cut.resize(cut.len() - 3, 0);
+        assert!(parse_fx(&cut).is_none());
+        assert!(parse_fx(b"RIFF\0\0\0\0WAVE").is_none());
+        assert!(parse_fx(&[]).is_none());
     }
 
     #[test]

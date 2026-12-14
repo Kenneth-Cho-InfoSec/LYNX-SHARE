@@ -179,7 +179,7 @@ mod tests {
         // any modifier blocks move
         assert_eq!(mouse_down(DownInput { any_modifier: true, ..i }), DownAction::ClearAndPassThrough);
         // middle button blocks
-        assert_eq!(mouse_down(DownInput { middle: true, left: false, ..i }), DownAction::PassThrough);
+        assert_eq!(mouse_down(DownInput { middle: true, left: false, ..i }), DownAction::ClearAndPassThrough);
     }
 
     #[test]

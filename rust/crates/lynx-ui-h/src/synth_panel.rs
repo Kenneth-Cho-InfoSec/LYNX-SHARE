@@ -42,8 +42,78 @@ pub enum PresetAction {
     ShowFolder,
 }
 
-/// Base id for user preset entries in the preset box (C++).
-pub const USER_PRESET_ID_BASE: i32 = 10000;
+/// Ids of the preset box's entries (C++ `userPresetId`, `savePresetId`, `deletePresetId`, `showFolderId`).
+pub const USER_PRESET_ID_BASE: i32 = 1001;
+pub const SAVE_PRESET_ID: i32 = 3001;
+pub const DELETE_PRESET_ID: i32 = 3002;
+pub const SHOW_FOLDER_ID: i32 = 3003;
+
+/// One entry of the preset box, in the order `fillPresetBox` adds them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetBoxItem {
+    /// A factory preset (id 1…n).
+    Factory { id: i32, name: String },
+    /// A section caption ("Your presets").
+    Section(&'static str),
+    /// One of the user's presets (id 1001…).
+    User { id: i32, name: String },
+    Separator,
+    Save,
+    /// "Delete preset \"name\"" for the user preset loaded or saved last.
+    Delete(String),
+    ShowFolder,
+}
+
+/// The preset box's list: FL's synth presets, then the user's own, then the actions.
+pub fn preset_box_items(factory: &[&str], users: &[&str], last_user: Option<&str>) -> Vec<PresetBoxItem> {
+    let mut out: Vec<PresetBoxItem> = factory
+        .iter()
+        .enumerate()
+        .map(|(i, name)| PresetBoxItem::Factory { id: i as i32 + 1, name: (*name).to_owned() })
+        .collect();
+    if !users.is_empty() {
+        out.push(PresetBoxItem::Section("Your presets"));
+        for (i, name) in users.iter().enumerate() {
+            out.push(PresetBoxItem::User { id: USER_PRESET_ID_BASE + i as i32, name: (*name).to_owned() });
+        }
+    }
+    out.push(PresetBoxItem::Separator);
+    out.push(PresetBoxItem::Save);
+    if let Some(name) = last_user {
+        out.push(PresetBoxItem::Delete(name.to_owned()));
+    }
+    out.push(PresetBoxItem::ShowFolder);
+    out
+}
+
+/// What picking a preset box id does (C++ `presetBox.onChange`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresetBoxAction {
+    #[default]
+    None,
+    LoadFactory(usize),
+    LoadUser(usize),
+    Save,
+    Delete,
+    ShowFolder,
+}
+
+/// Resolves a picked id. `has_last_user`: the user's last preset still exists.
+pub fn preset_box_action(id: i32, factory_count: i32, user_count: i32, has_last_user: bool) -> PresetBoxAction {
+    if id >= 1 && id <= factory_count {
+        PresetBoxAction::LoadFactory((id - 1) as usize)
+    } else if id >= USER_PRESET_ID_BASE && id - USER_PRESET_ID_BASE < user_count {
+        PresetBoxAction::LoadUser((id - USER_PRESET_ID_BASE) as usize)
+    } else if id == SAVE_PRESET_ID {
+        PresetBoxAction::Save
+    } else if id == DELETE_PRESET_ID && has_last_user {
+        PresetBoxAction::Delete
+    } else if id == SHOW_FOLDER_ID {
+        PresetBoxAction::ShowFolder
+    } else {
+        PresetBoxAction::None
+    }
+}
 
 /// A knob on the synth page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +290,43 @@ mod tests {
     fn automation_wiring_only_for_rack_channels() {
         assert!(wires_automation(true));
         assert!(!wires_automation(false)); // Patcher node: no automation target
-        assert_eq!(USER_PRESET_ID_BASE, 10000);
+        assert_eq!(USER_PRESET_ID_BASE, 1001);
+        assert_eq!((SAVE_PRESET_ID, DELETE_PRESET_ID, SHOW_FOLDER_ID), (3001, 3002, 3003));
+    }
+
+    #[test]
+    fn the_preset_box_lists_factory_then_users_then_actions() {
+        let items = preset_box_items(&["Bass", "Pad"], &["Mine", "Other"], Some("Mine"));
+        assert_eq!(
+            items,
+            vec![
+                PresetBoxItem::Factory { id: 1, name: "Bass".into() },
+                PresetBoxItem::Factory { id: 2, name: "Pad".into() },
+                PresetBoxItem::Section("Your presets"),
+                PresetBoxItem::User { id: 1001, name: "Mine".into() },
+                PresetBoxItem::User { id: 1002, name: "Other".into() },
+                PresetBoxItem::Separator,
+                PresetBoxItem::Save,
+                PresetBoxItem::Delete("Mine".into()),
+                PresetBoxItem::ShowFolder,
+            ]
+        );
+        // no user presets: no section; no last preset: no Delete
+        let bare = preset_box_items(&["Bass"], &[], None);
+        assert_eq!(bare, vec![PresetBoxItem::Factory { id: 1, name: "Bass".into() }, PresetBoxItem::Separator, PresetBoxItem::Save, PresetBoxItem::ShowFolder]);
+    }
+
+    #[test]
+    fn a_picked_preset_id_resolves_to_its_action() {
+        assert_eq!(preset_box_action(1, 3, 2, true), PresetBoxAction::LoadFactory(0));
+        assert_eq!(preset_box_action(3, 3, 2, true), PresetBoxAction::LoadFactory(2));
+        assert_eq!(preset_box_action(1001, 3, 2, true), PresetBoxAction::LoadUser(0));
+        assert_eq!(preset_box_action(1002, 3, 2, true), PresetBoxAction::LoadUser(1));
+        assert_eq!(preset_box_action(3001, 3, 2, true), PresetBoxAction::Save);
+        assert_eq!(preset_box_action(3002, 3, 2, true), PresetBoxAction::Delete);
+        assert_eq!(preset_box_action(3002, 3, 2, false), PresetBoxAction::None); // nothing to delete
+        assert_eq!(preset_box_action(3003, 3, 2, true), PresetBoxAction::ShowFolder);
+        assert_eq!(preset_box_action(0, 3, 2, true), PresetBoxAction::None);
+        assert_eq!(preset_box_action(1003, 3, 2, true), PresetBoxAction::None); // past the user presets
     }
 }

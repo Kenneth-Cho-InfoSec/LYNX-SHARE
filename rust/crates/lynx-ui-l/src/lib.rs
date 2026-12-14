@@ -10,6 +10,7 @@ pub mod dropouts;
 pub mod editors;
 pub mod hosts;
 pub mod keys_test;
+pub mod knob_geometry;
 pub mod manager;
 pub mod mixer_basics;
 pub mod monitor;
@@ -26,6 +27,7 @@ pub mod preset_io;
 pub mod preset_mix;
 pub mod presets;
 pub mod skin;
+pub mod skin_title;
 pub mod thumbs;
 pub mod window;
 

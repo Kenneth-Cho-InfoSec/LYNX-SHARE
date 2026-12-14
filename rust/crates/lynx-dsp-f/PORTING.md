@@ -33,9 +33,17 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
 - State: `key_to_slot`, `patch_gain`, `morph_fraction`, `engine_params`, `live_params` (the 0xD5
   state → modelParams, versions 2…4).
 - Tests: the key mapping, a patch on its key, `patch_gain` at 128, a version-4 state parse and the
-  version-1 rejection, and a triggered voice that plays and decays.
-- Not ported: the `DrumSynthInstrument` wrapper (voice allocation, the mailbox) waits for the Rust
-  port of the `core/Instruments.h` framework; the DLL loader is left out (the samples are inputs).
+  version-1 rejection, a version-3 state (send track −1 → 0), and a triggered voice that plays and decays.
+  `drumsynth_live_engine_from_the_cpp_reference` ports the C++ `drumsynth_live_engine` test
+  (`tests/tests.cpp`): the version-3 state, the golden samples of the reference model at 48 kHz (tolerance
+  1e-5 instead of the C++ test's 2e-6 because the Rust libm differs from the C++ CRT in the last bits;
+  the largest difference is 3.4e-6), the voice finishing, the silent keys, Mono vs Poly and the pan /
+  channel-volume laws.
+- The recorded waves and their source: the PE resource walk (type "WAVES", id 4003, first language), the
+  image SHA-256 check against the decoded builds, the noise seed from the resource, LYNX's own waves as
+  the fallback, and `dll_usable` / `load_waves` (`Waves`, `own_waves`, `parse_fl_waves`, `load_fl_waves`,
+  `pe_image_sha256_hex`, `sha256_hex`). The `DrumSynthInstrument` wrapper (voice allocation, Mono /
+  Poly / groups, the 512-sample block, cut fades, note ids) is ported too.
 
 ### `bass_drum` (`BassDrum.{h,cpp}`)
 
@@ -57,7 +65,9 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
   expression, `slide_to`, `set_channel_pitch_now`, `follows_channel_porta`, `idle`.
 - Tests: `powf_matches_a_double_reference_closely`, `state_helpers`, a hit that renders and decays,
   the noise layer adding to the hit, a WAV decode with the provider, and the instrument playing,
-  sliding and stopping from a `MemoryFiles` provider.
+  sliding and stopping from a `MemoryFiles` provider. `bassdrum_engine_from_the_cpp_reference` ports the
+  C++ `bassdrum_engine` test's render: its synthetic state, oscillator table and noise, three notes,
+  the eight golden sample pairs and the RMS.
 
 ### `fruit_kick` (`FruitKick.{h,cpp}`)
 
@@ -73,6 +83,9 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
 - Tests: `state_helpers`, the version-0 → version-1 snapshot conversion, a hit that renders and
   decays, a release starting the end fade, the C++ golden vector below, and the instrument playing,
   taking live parameters and voice properties, and finishing after the end fade.
+  `fruitkick_engine_from_the_cpp_reference` ports the C++ `fruitkick_engine` test: its two synthetic
+  states (A and B), the per-sample goldens and RMS of both renders, and the instrument's render against
+  `renderReference` (maximum difference < 1e-6).
 
 ### `drum_param_ranges` (`DrumParamRanges.h`)
 
@@ -106,7 +119,11 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
 - Tests: kit name and parameters, writing a parameter (and the pad-key filter the C++ test helper
   uses), a pad name, bad states, version-3 rescale, CRT math, a hit that renders and decays (and a
   pitch-offset / mid-block start), silent/unusable states, cut-group choking, and the master limiter
-  bound.
+  bound. `drumaxx_engine_from_the_cpp_reference` ports the C++ `drumaxx_engine` goldens
+  (`tests/tests.cpp`): the deterministic 16-pad kit, three renders (44.1/48/96 kHz, block 512/333/64, EQ on
+  and off, cut groups, pitch offsets) with their left/right energies and six samples each, all matching.
+  `drumaxx_instrument_from_the_cpp_reference` ports the test's instrument part: a pad sounds on its
+  key and finishes, a key without a pad stays silent.
 
 ## Golden vectors from the C++ reference
 
@@ -117,12 +134,14 @@ hash of every output sample's bits is the test constant.
 | Engine | Input | C++ hash | Rust |
 | --- | --- | --- | --- |
 | Fruit Kick | version-0 state, the six raw parameters `{0x80000000, 3600, 0x20000000, 0x20000000, 0, 0}`, one note (key 60, held), 48 kHz, 24000 samples, block 512, tempo 120, PPQ 96 | `02016b20a52720cb` | matches |
-| BassDrum | "SSLF"/1kiK state, 23 knobs at 0.5, a 1024-point sine sounddata table, one note (key 60, held), 48 kHz, 12000 samples, block 512, no noise | `8ba0cdae11de0869` | differs |
+| BassDrum | "SSLF"/1kiK state, 23 knobs at 0.5, a 1024-point sine sounddata table, one note (key 60, held), 48 kHz, 12000 samples, block 512, no noise | `52a287c92083bda5` | matches |
 
-The BassDrum difference is documented rather than asserted: the C++ runs several stages on the x87
-in 80-bit `long double` and this port uses `f64` (the same approximation `lynx-dsp-e` documents), and
-the difference starts in the low bits of the first resonant samples and grows. Fruit Kick's vector
-is bit-identical and is asserted exactly.
+Both vectors are bit-identical and asserted exactly. The only 80-bit x87 intermediate in the C++ is
+law A's `cos`/`sin` of the pan angle; its result is cast to `f32`, and the `f64` path rounds to the same
+`f32` for every pan/volume pair checked (286143 pairs) and for 15 randomized reference renders
+(different rates, block sizes, pans, pitches, releases, noise, table shapes). An earlier note claimed
+a BassDrum difference that grew from the first resonant samples; it does not reproduce with the
+current engine and was stale.
 
 DrumSynth Live and LynxDrums have no self-contained C++ reference renderer to capture from: DrumSynth
 Live's engine sits behind its `Instrument` wrapper and LynxDrums' behind `DrumInstrument`, both in the
@@ -131,11 +150,10 @@ Live's engine sits behind its `Instrument` wrapper and LynxDrums' behind `DrumIn
 
 ## Remaining work
 
-- DrumSynth Live's DLL wave loader (PE resource walk + SHA-256) behind the file provider; the engine
-  takes the samples as inputs today.
 - LYNX's own BassDrum table / noise set and DrumSynth waves (`NativeData`) are implemented as the
   deterministic fallback in `native_data.rs` (not FL's installation data). A fuller bundled-data
   story (if ever needed) would live behind the file provider.
 
-`cargo test -p lynx-dsp-f`: 30 tests (last green run recorded here); workspace currently blocked by
-unrelated `lynx-core` compile errors outside this crate, so this round could not be re-run.
+`cargo test -p lynx-dsp-f`: 51 unit tests + 1 doc test (green in a clean worktree of the checkpoint).
+The shared working tree is currently blocked by concurrent edits in other crates (`lynx-dsp-e` at the
+last run), which are outside this crate.

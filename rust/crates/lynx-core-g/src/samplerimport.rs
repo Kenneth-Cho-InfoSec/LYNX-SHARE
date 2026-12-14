@@ -505,7 +505,7 @@ pub fn wav_file(data: &[u8], channels: i32, bits: i32, rate: f64, loop_start: i6
 }
 
 fn probe_format(h: &[u8], file_size: u64, z: &mut Zone) -> bool {
-    let le16 = |o: usize| -> i32 { if o + 2 <= h.len() { (h[o] | h[o + 1] << 8) as i32 } else { 0 } };
+    let le16 = |o: usize| -> i32 { if o + 2 <= h.len() { (h[o] as i32) | ((h[o + 1] as i32) << 8) } else { 0 } };
     let be16 = |o: usize| -> i32 { if o + 2 <= h.len() { ((h[o] as i32) << 8) | h[o + 1] as i32 } else { 0 } };
     let be32 = |o: usize| -> u32 { if o + 4 <= h.len() { ((h[o] as u32) << 24) | ((h[o + 1] as u32) << 16) | ((h[o + 2] as u32) << 8) | h[o + 3] as u32 } else { 0 } };
     let le32 = |o: usize| -> u32 { if o + 4 <= h.len() { u32::from_le_bytes(h[o..o + 4].try_into().unwrap()) } else { 0 } };
@@ -590,12 +590,12 @@ fn from_state(state: &[u8], program_file: &str, name: &str, a: &dyn Access, repo
     let st = directwave::parse_state(state)?;
     let prog = directwave::played_program(&st)?.clone();
     report.name = prog.name.clone();
-    let mut missing = 0i32;
+    let missing = std::cell::Cell::new(0i32);
     let existing = |saved: &str| -> String {
         let found = if program_file.is_empty() {
             if file_exists(a, saved) { saved.to_string() } else { String::new() }
         } else { find_zone_sample(saved, program_file, a) };
-        if found.is_empty() { missing += 1; }
+        if found.is_empty() { missing.set(missing.get() + 1); }
         found
     };
     let read_file = |p: &str| a.read(p, 1 << 16);
@@ -608,9 +608,9 @@ fn from_state(state: &[u8], program_file: &str, name: &str, a: &dyn Access, repo
         return None;
     }
     report.zones = def.zones.len() as i32;
-    report.missing_samples = missing;
-    if missing > 0 {
-        report.skipped.push(format!("{missing} sample file(s) not found (those zones stay silent)"));
+    report.missing_samples = missing.get();
+    if missing.get() > 0 {
+        report.skipped.push(format!("{} sample file(s) not found (those zones stay silent)", missing.get()));
     }
     Some(def)
 }
@@ -729,6 +729,10 @@ mod tests {
             p
         }
         fn separator(&self) -> char { '/' }
+        fn find_below(&self, folder: &str, file_name: &str) -> String {
+            let prefix = if folder.ends_with('/') { folder.to_string() } else { format!("{folder}/") };
+            self.files.borrow().keys().find(|p| p.starts_with(&prefix) && file_name_of(p) == file_name).cloned().unwrap_or_default()
+        }
         fn roots(&self) -> FlPathRoots { FlPathRoots { shared_data: "/docs/Image-Line/".into(), ..Default::default() } }
     }
     fn mem() -> Mem { Mem { files: RefCell::new(HashMap::new()), saved: RefCell::new(0) } }
@@ -769,8 +773,8 @@ mod tests {
         assert!(!probe_format(b"nope", 4, &mut z));
         let m = mem();
         m.files.borrow_mut().insert("/docs/Image-Line/DirectWave/n.wav".into(), vec![0]);
-        m.files.borrow_mut().insert("/prog/n.wav".into(), vec![0]);
         assert_eq!(find_zone_sample("%ILSharedData%\\DirectWave\\n.wav", "/prog/x.dwp", &m), "/docs/Image-Line/DirectWave/n.wav");
+        m.files.borrow_mut().insert("/prog/n.wav".into(), vec![0]);
         assert_eq!(find_zone_sample("gone\\n.wav", "/prog/x.dwp", &m), "/prog/n.wav");
         assert_eq!(resolve_fl_path("%ILSharedData%\\a.wav", &m.roots()), "/docs/Image-Line/\\a.wav");
     }

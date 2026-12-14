@@ -216,23 +216,52 @@ mod tests {
 
     #[test]
     fn fl_indices_map_to_lynx_icons() {
+        // tests/Mixer168hTests.inc: mixer168h_track_icons_map_fl_indices
+        // every LYNX icon but `Tag` is in the picker once, with a distinct FL index
+        let mut fl_seen = std::collections::HashSet::new();
+        let mut icon_seen = std::collections::HashSet::new();
+        for e in ENTRIES {
+            assert!(icon_seen.insert(e.icon as usize));
+            assert!(fl_seen.insert(e.fl_index));
+            assert_eq!(icon_for(e.fl_index), e.icon); // what LYNX saves reads back as the same icon
+            assert_eq!(fl_index_of(e.icon), e.fl_index);
+            assert!(!e.name.is_empty());
+        }
+        assert_eq!(icon_seen.len(), ICON_COUNT - 1);
+        assert!(!icon_seen.contains(&(Icon::Tag as usize)));
+        assert_eq!(ENTRIES[0].icon, Icon::None);
+        assert_eq!(ENTRIES[0].fl_index, 0);
+
+        // FL's glyph names (U+F400 + index) against the demo projects' names
+        assert_eq!(icon_for(5), Icon::Kick);
+        assert_eq!(icon_for(4), Icon::Snare);
+        assert_eq!(icon_for(239), Icon::HiHat);
+        assert_eq!(icon_for(6), Icon::Cymbal);
+        assert_eq!(icon_for(20), Icon::Vocals);
+        assert_eq!(icon_for(3), Icon::Strings);
+        assert_eq!(icon_for(14), Icon::Bass);
+        assert_eq!(icon_for(12), Icon::Piano);
+        assert_eq!(icon_for(93), Icon::Sidechain);
+        assert_eq!(icon_for(116), Icon::Master);
+        assert_eq!(icon_for(119), Icon::Reverb);
+        assert_eq!(icon_for(132), Icon::Clap);
+        assert_eq!(icon_for(59), Icon::Number1);
+        assert_eq!(icon_for(67), Icon::Number9);
+        // FL icons LYNX has no own one for: the closest, else a label; 0 / negative: none
+        assert_eq!(icon_for(10), Icon::Flute);
+        assert_eq!(icon_for(80), Icon::Cymbal);
+        assert_eq!(icon_for(90), Icon::AcousticGuitar);
+        assert_eq!(icon_for(74), Icon::Automation);
+        assert_eq!(icon_for(200), Icon::Tag);
+        assert_eq!(icon_for(0xFFFF), Icon::Tag);
         assert_eq!(icon_for(0), Icon::None);
         assert_eq!(icon_for(-3), Icon::None);
-        assert_eq!(icon_for(5), Icon::Kick);
-        assert_eq!(icon_for(239), Icon::HiHat);
+        assert_eq!(fl_index_of(Icon::Tag), 0);
         assert_eq!(icon_for(31), Icon::Send); // a near icon
         assert_eq!(icon_for(50), Icon::Speaker);
         assert_eq!(icon_for(9999), Icon::Tag);
-        assert_eq!(fl_index_of(Icon::Kick), 5);
-        assert_eq!(fl_index_of(Icon::Tag), 0); // not in the picker
         assert_eq!(name_of(Icon::HiHat), "Hi-hat");
         assert_eq!(name_of(Icon::Tag), "Other");
-        assert_eq!(ENTRIES.len(), ICON_COUNT - 1);
-        // every entry's FL index is unique
-        let mut seen = ENTRIES.iter().map(|e| e.fl_index).collect::<Vec<_>>();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), ENTRIES.len());
     }
 
     #[test]

@@ -2628,6 +2628,24 @@ mod tests {
         assert_eq!(playlist_record_size(version(21, 0, 0), 61 * 3, 0), 0);
     }
 
+    // FlpMute182eTests.inc flp182e_clip_mute_flag_round_trips_for_every_clip_kind: FL's clip mute is bit 0x2000
+    #[test]
+    fn playlist_item_mute_flag_round_trips() {
+        let mut p = sample_project();
+        for (k, item) in p.arrangements[0].items.iter_mut().enumerate() {
+            item.flags = PlaylistItem::DEFAULT_FLAGS | if k % 2 == 1 { PlaylistItem::MUTED_FLAG } else { 0 };
+        }
+        let bytes = write_project(&p, &WriteOptions::default());
+        let back = parse_project(&bytes, false).unwrap();
+        let items = &back.arrangements[0].items;
+        assert_eq!(items.len(), 6);
+        for (k, item) in items.iter().enumerate() {
+            assert_eq!(item.muted(), k % 2 == 1, "item {k}");
+            // the rest of the flags stay FL's default
+            assert_eq!(item.flags & !PlaylistItem::MUTED_FLAG, PlaylistItem::DEFAULT_FLAGS);
+        }
+    }
+
     #[test]
     fn control_ids_normalise() {
         // old mixer class and send range

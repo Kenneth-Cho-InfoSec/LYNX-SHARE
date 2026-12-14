@@ -155,6 +155,22 @@ pub fn bridge32_supported() -> bool {
     cfg!(all(windows, target_arch = "x86_64"))
 }
 
+/// `bridge32Executable` for a given environment value and running executable: `LYNX_BRIDGE32` (tests)
+/// when it is set and not empty, else `LYNX-bridge32.exe` beside the executable.
+pub fn bridge32_executable_in(custom: Option<&std::path::Path>, current_executable: &std::path::Path) -> std::path::PathBuf {
+    match custom {
+        Some(path) if !path.as_os_str().is_empty() => path.to_path_buf(),
+        _ => current_executable.with_file_name("LYNX-bridge32.exe"),
+    }
+}
+
+/// `bridge32Executable`: the 32-bit bridge beside this executable, or the one `LYNX_BRIDGE32` names.
+pub fn bridge32_executable() -> std::path::PathBuf {
+    let custom = std::env::var_os("LYNX_BRIDGE32").map(std::path::PathBuf::from);
+    let current = std::env::current_exe().unwrap_or_default();
+    bridge32_executable_in(custom.as_deref(), &current)
+}
+
 /// The running processes by group key (`groups()`): a plugin of a group joins its process while it lives.
 pub struct GroupRegistry<T> {
     groups: Mutex<HashMap<String, Weak<T>>>,
@@ -276,6 +292,15 @@ mod tests {
         toggle_separate(&mut list, "  ", true); // ignored
         assert_eq!(list.len(), 2);
         assert_eq!(format_separate_list(&[]), "");
+    }
+
+    #[test]
+    fn the_bridge_executable_is_the_environment_override_or_a_sibling() {
+        use std::path::{Path, PathBuf};
+        let current = Path::new("/opt/lynx/LYNX");
+        assert_eq!(bridge32_executable_in(None, current), PathBuf::from("/opt/lynx/LYNX-bridge32.exe"));
+        assert_eq!(bridge32_executable_in(Some(Path::new("")), current), PathBuf::from("/opt/lynx/LYNX-bridge32.exe"));
+        assert_eq!(bridge32_executable_in(Some(Path::new("/tmp/other-bridge.exe")), current), PathBuf::from("/tmp/other-bridge.exe"));
     }
 
     struct FakeProcess {

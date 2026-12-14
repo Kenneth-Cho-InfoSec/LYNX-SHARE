@@ -18,8 +18,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lynx_core::song::{AraDocumentArchive, Song};
-use lynx_plugin_c::ara_regions::{is_ara_channel, Region};
+use lynx_core::song::{AraDocumentArchive, Song, PPQ};
+use lynx_plugin_c::ara_regions::{is_ara_channel, Region, TimeMap};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Base64 (`juce::Base64`)
@@ -263,6 +263,39 @@ pub fn ara_channels_by_plugin(song: &Song, failed: impl Fn(&str) -> bool) -> BTr
     out
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The bound instance's play head and rendering (`AraPlayHead` / `AraInstrument`)
+
+/// What `AraPlayHead::getPosition` rewrites in the song's position info when the tempo moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayheadTime {
+    pub seconds: f64,
+    /// `(int64) llround (seconds * sampleRate)` in the C++
+    pub samples: i64,
+}
+
+/// `AraPlayHead::getPosition`: the song's info stands unless it has a ppq position and the binding's time map is
+/// not constant; then the seconds come from the tempo map (`quarters * ppq` ticks) and the samples from them.
+/// None: the song's info is handed back unchanged.
+pub fn playhead_time(ppq_position: Option<f64>, map: Option<&TimeMap>, sample_rate: f64) -> Option<PlayheadTime> {
+    let quarters = ppq_position?;
+    let map = map.filter(|m| !m.constant())?;
+    let seconds = map.seconds_at(quarters * PPQ as f64);
+    Some(PlayheadTime { seconds, samples: (seconds * sample_rate).round() as i64 })
+}
+
+/// `AraInstrument::idle`: rendered only while the song plays or its editor is open (a stopped song with ARA
+/// channels costs no plugin calls).
+pub fn instrument_idle(playing: bool, editor_open: bool) -> bool {
+    !playing && !editor_open
+}
+
+/// `AraInstrument::render`'s guards: nothing renders for an empty block, a crashed binding, a callback lock held
+/// elsewhere, or a binding not prepared for playback (its regions are changing: silent for this block).
+pub fn render_block_allowed(frames: i32, crashed: bool, callback_lock_held: bool, ready: bool) -> bool {
+    frames > 0 && !crashed && !callback_lock_held && ready
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +420,15 @@ mod tests {
         let plan = plan_regions(&mut placed, &[region(1, 0.75), region(3, 4.0)]);
         assert_eq!(plan.updated, vec![1]);
         assert!(!plan.renderers_change());
+        // no regions wanted: everything goes, and the renderers follow
+        let plan = plan_regions(&mut placed, &[]);
+        assert_eq!(plan.removed, vec![1, 3]);
+        assert!(plan.renderers_change());
+        assert!(placed.is_empty());
+        // a clip uid twice in one wanted list is added once and ends with the last value
+        let plan = plan_regions(&mut placed, &[region(9, 0.0), region(9, 1.5)]);
+        assert_eq!(plan.added, vec![9]);
+        assert_eq!(placed[&9].play_start, 1.5);
     }
 
     #[test]
@@ -405,6 +447,11 @@ mod tests {
         assert_eq!(plan.removed, vec![1, 3]);
         assert_eq!(plan.kept, vec![2]);
         assert_eq!(existing.len(), 1);
+        // no channels wanted at all: everything is removed
+        let plan = plan_channels(&mut existing, &[]);
+        assert_eq!(plan.removed, vec![2]);
+        assert!(plan.kept.is_empty() && plan.created.is_empty());
+        assert!(existing.is_empty());
     }
 
     #[test]
@@ -418,5 +465,146 @@ mod tests {
         let mut other = song.clone();
         other.channels.edit()[0].instrument = InstrumentKind::Plugin;
         assert!(ara_channels_by_plugin(&other, |_| false).is_empty());
+        // a song with no channels groups nothing
+        assert!(ara_channels_by_plugin(&Song::default(), |_| false).is_empty());
+    }
+
+    #[test]
+    fn the_playhead_takes_the_tempo_maps_seconds_only_when_it_moves() {
+        // a tempo change after 2 beats: 1 s for the first two beats, then 3 s for the next two
+        let moving = TimeMap { ticks: vec![0.0, 1920.0, 3840.0], seconds: vec![0.0, 1.0, 4.0] };
+        let t = playhead_time(Some(2.0), Some(&moving), 44_100.0).unwrap();
+        assert_eq!(t, PlayheadTime { seconds: 1.0, samples: 44_100 });
+        // 3 beats: halfway through the slower stretch
+        let t = playhead_time(Some(3.0), Some(&moving), 48_000.0).unwrap();
+        assert_eq!(t, PlayheadTime { seconds: 2.5, samples: 120_000 });
+        // no ppq position, no map, or a constant map: the song's info stands unchanged
+        assert_eq!(playhead_time(None, Some(&moving), 44_100.0), None);
+        assert_eq!(playhead_time(Some(2.0), None, 44_100.0), None);
+        let constant = TimeMap { ticks: vec![0.0, 3840.0], seconds: vec![0.0, 2.0] };
+        assert_eq!(playhead_time(Some(2.0), Some(&constant), 44_100.0), None);
+        // an empty map is constant too: the song's info stands
+        assert_eq!(playhead_time(Some(2.0), Some(&TimeMap::default()), 44_100.0), None);
+        // samples round half away from zero, like `llround`: 2.5 s at 44101 Hz is 110252.5 -> 110253
+        let t = playhead_time(Some(3.0), Some(&moving), 44_101.0).unwrap();
+        assert_eq!(t.samples, 110_253);
+    }
+
+    #[test]
+    fn an_ara_instrument_renders_only_while_playing_or_open_and_ready() {
+        assert!(instrument_idle(false, false));
+        assert!(!instrument_idle(true, false));
+        assert!(!instrument_idle(false, true));
+        assert!(!instrument_idle(true, true));
+
+        assert!(render_block_allowed(256, false, false, true));
+        assert!(!render_block_allowed(0, false, false, true));
+        assert!(!render_block_allowed(-1, false, false, true));
+        assert!(!render_block_allowed(256, true, false, true)); // crashed binding
+        assert!(!render_block_allowed(256, false, true, true)); // callback lock held (regions changing)
+        assert!(!render_block_allowed(256, false, false, false)); // not prepared
+    }
+
+    #[test]
+    fn random_base64_round_trips() {
+        let mut rng = crate::test_rng::Rng::new(0x5eed_1);
+        for _ in 0..200 {
+            let len = rng.below(65);
+            let data: Vec<u8> = (0..len).map(|_| rng.below(256) as u8).collect();
+            assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn random_region_plans_keep_their_invariants() {
+        let mut rng = crate::test_rng::Rng::new(0x5eed_2);
+        let mut placed: BTreeMap<u64, Region> = BTreeMap::new();
+        for _ in 0..300 {
+            // a wanted list with unique clip uids, as `regionsOf` yields them
+            let mut wanted: Vec<Region> = Vec::new();
+            for uid in 1..=6u64 {
+                if rng.below(2) == 0 {
+                    wanted.push(Region { clip_uid: uid, play_start: rng.below(4) as f64, ..Region::default() });
+                }
+            }
+            let before: BTreeSet<u64> = placed.keys().copied().collect();
+            let plan = plan_regions(&mut placed, &wanted);
+            let want: BTreeSet<u64> = wanted.iter().map(|r| r.clip_uid).collect();
+            // placed holds exactly the wanted regions, with the wanted values
+            assert_eq!(placed.keys().copied().collect::<BTreeSet<u64>>(), want);
+            for r in &wanted {
+                assert_eq!(&placed[&r.clip_uid], r);
+            }
+            let (added, removed, updated): (BTreeSet<u64>, BTreeSet<u64>, BTreeSet<u64>) = (
+                plan.added.iter().copied().collect(),
+                plan.removed.iter().copied().collect(),
+                plan.updated.iter().copied().collect(),
+            );
+            assert_eq!(added.len(), plan.added.len());
+            assert_eq!(removed.len(), plan.removed.len());
+            assert_eq!(updated.len(), plan.updated.len());
+            assert!(added.is_disjoint(&removed) && added.is_disjoint(&updated) && removed.is_disjoint(&updated));
+            assert_eq!(added, want.difference(&before).copied().collect(), "added");
+            assert_eq!(removed, before.difference(&want).copied().collect(), "removed");
+            assert_eq!(plan.renderers_change(), !added.is_empty() || !removed.is_empty());
+            for uid in &updated {
+                assert!(before.contains(uid) && want.contains(uid), "updated must be in both sets");
+            }
+        }
+    }
+
+    #[test]
+    fn random_channel_plans_and_pendings_keep_their_invariants() {
+        let mut rng = crate::test_rng::Rng::new(0x5eed_3);
+        let mut existing: BTreeMap<u64, ChannelEntry> = BTreeMap::new();
+        let paths = ["a.wav", "b.wav", "c.wav"];
+        for _ in 0..300 {
+            let mut wanted: Vec<(u64, String)> = Vec::new();
+            for uid in 1..=4u64 {
+                if rng.below(2) == 0 {
+                    wanted.push((uid, paths[rng.below(paths.len())].to_owned()));
+                }
+            }
+            let before: BTreeMap<u64, String> = existing.iter().map(|(uid, e)| (*uid, e.path.clone())).collect();
+            let plan = plan_channels(&mut existing, &wanted);
+            let want: BTreeMap<u64, String> = wanted.iter().cloned().collect();
+            assert_eq!(existing.len(), want.len());
+            for (uid, path) in &want {
+                assert_eq!(existing[uid].path, *path);
+                assert!(existing[uid].seen);
+            }
+            let disjoint = |a: &[u64], b: &[u64]| a.iter().all(|x| !b.contains(x));
+            assert!(disjoint(&plan.kept, &plan.created) && disjoint(&plan.kept, &plan.removed) && disjoint(&plan.created, &plan.removed));
+            assert_eq!(plan.kept.len() + plan.created.iter().filter(|u| !before.contains_key(u)).count(), want.len(), "kept + newly created covers wanted");
+            for uid in &plan.reset {
+                assert!(plan.created.contains(uid), "a reset channel is created again");
+                assert_ne!(before[uid], want[uid], "a reset channel changed its sample path");
+            }
+            assert_eq!(
+                plan.removed.iter().copied().collect::<BTreeSet<u64>>(),
+                before.keys().copied().filter(|u| !want.contains_key(u)).collect::<BTreeSet<u64>>(),
+                "removed"
+            );
+        }
+
+        // pending archives: starting from empty, merges keep plugin ids unique, and the
+        // archives a project would save never list a plugin twice
+        let doc = |id: &str, arc: &str| AraDocumentArchive {
+            plugin_id: id.to_owned(),
+            archive: arc.to_owned(),
+            archive_id: String::new(),
+        };
+        let mut pending: Vec<AraDocumentArchive> = Vec::new();
+        let plugins = ["p1", "p2", "p3"];
+        for round in 0..100 {
+            let incoming: Vec<AraDocumentArchive> =
+                plugins.iter().map(|p| doc(p, &format!("{p}-{round}"))).filter(|_| rng.below(2) == 0).collect();
+            merge_pending_archives(&mut pending, &incoming, |id| id == "p2" && round % 3 == 0);
+            let ids: Vec<&String> = pending.iter().map(|a| &a.plugin_id).collect();
+            assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len(), "pending plugin ids stay unique");
+            let out = archives_with_pending(Vec::new(), &pending);
+            assert_eq!(out.iter().map(|a| &a.plugin_id).collect::<BTreeSet<_>>().len(), out.len(), "saved archives list no plugin twice");
+            assert_eq!(out, pending, "with nothing stored, the pending archives are the output");
+        }
     }
 }

@@ -4,7 +4,7 @@ This crate owns the non-drawing logic of `src/ui/ChannelSettings.cpp` (8,586 lin
 `SamplerPage.h` laws that page applies. The JUCE widgets, the painting, the file dialogs and the sample
 playback stay with the host; the final draw calls are behind `render::RenderHost`.
 
-`cargo test -p lynx-ui-h` is green (113 tests).
+`cargo test -p lynx-ui-h` is green (196 tests).
 
 ## Duplicates skipped
 
@@ -116,9 +116,62 @@ state (default name, trimmed submit, empty-name error, a failed save) is here to
   not UI decisions). `tests/PatternBlocks170fTests.inc` is with `lynx-platform`'s pattern blocks view and
   `tests/Patterns177dTests.inc` with the pattern operations.
 
+## Third batch
+
+The rest of the pure logic of the small ChannelSettings.cpp helpers, kept JUCE-free:
+
+- `frame_knob`: `FrameKnob`'s shown automation value (pan, Levels adjustment, PITCH), the arc's 0…1
+  value, the header look's knob / caption sizes and digit badge, the caption's two-line fit (2 px a
+  side, a word break needed, 70 px of room), and the squeezed value line (the first unit only).
+- `settings_panel`: the remaining page texts (fade / crossfade percentages, TRIM's dB), the waveform
+  handles' drag law (Start offset; loop Start / End in frames, Shift moving the whole loop, none
+  without a shown sample or while Start is disabled), FL's two-cell EffectsTargetSelect and the
+  controls each cell shows.
+- `sample_host`: the File row's buttons (history step, Locate, Remove).
+- `misc`: `countSpec`'s integer control (5 px a value kept 60…400, 0 as "--", digits-only typed text).
+- `synth_panel`: the preset box's ids, its entries (factory, "Your presets", user files, Save, Delete
+  of the last one, the folder) and what a picked id does.
+- `channel_ref`: `channelNameOf` ("?", "Channel n", the name).
+
+## Fourth batch
+
+The next pure-logic gaps of the three big ChannelSettings.cpp members:
+
+- `model_panel`: the designed page's size (FL's layout × 1.25, at most about 1200 × 760, plus margins and
+  top), the engine description's area, DrumSynth Live's 4 × 30 key cells and black-key pattern, FL's note
+  names, the stepper's texts (unit text first, oversampling orders, "... note", Transistor Bass's program /
+  sequence / patch numbers), a stepper drag's units, the DrumSynth patch / send / morph texts and a Drumaxx
+  pad's key name.
+- `settings_panel`: the page's scale and centring in FL's form units, the waveform's loop lines as fractions
+  of the shown sample, the scroll bar's view, a translated File caption's extra width, the Sampler window's
+  title, the Sample history menu, and the waveform menu's plan (FL's order and groups, each item's enabled /
+  checked state and action, Get properties only where the system has it).
+- `preset_bar`: whether the bar shows, the list's FL / bank / user composition, stepping that passes over
+  unreadable presets, keeping a user preset selected by path after a disk refresh, relisting after a save or
+  delete, the Save dialog's default name, and the preset menu plan (folder submenus in first-appearance
+  order, the root's items flat, the empty-list message, the user section, Save, Delete and Show folder).
+
+## Fifth batch
+
+- `model_panel`: `ModelPanel`'s display hit-testing that was still C++-only: BeepMap's Open / Paste file row
+  (captions, drawn cells, the unreduced hit segments, the size text, the clipboard path's trim/unquote and the
+  action it selects), Transistor Bass's READ / WRITE row buttons (a press in neither reads WRITE, as in the
+  C++), its CLEAR / Oct + / Oct − tool column (cells, hit test, captions, octave shifts) and step-number
+  lengths, and the DrumSynth Live key under a point on the reduced key display.
+
+## Sixth batch
+
+- `model_panel`: the remaining pure paint geometry of `ModelPanel`'s group-D displays, as data for the host
+  to draw: Transistor Bass's program line (text, area, font size), its program row (name text/area, share-glyph
+  dots, shared bar and lit rule, READ/WRITE captions and WRITE-lit rule, step cells, MIDI button cell/caption/
+  font size, tool font size, and the 128-entry right-click list plan with its 64/65-128 split), and the
+  Granulizer's waveform (400 peak columns off the sample's channels, bar rects, Sample-start line, file-name
+  strip, drop text) and grain envelopes (attack/hold/spacing outline points). The parsed program/bank and the
+  decoded sample stay with their owners; the host supplies the fields.
+
 ## Tests
 
-- `cargo test -p lynx-ui-h`: 113 passed.
+- `cargo test -p lynx-ui-h`: 196 passed.
 - The tests are unit tests next to each module, written from the C++ behaviour (FL's laws and the notes in the
   source).
 - Matching `tests/*Tests.inc`: `PatternBlocks170fTests.inc` is already ported with `lynx-platform`'s

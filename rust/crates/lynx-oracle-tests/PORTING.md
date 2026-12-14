@@ -26,6 +26,9 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
 | `track_clips.rs` | `TrackClips190neTests.inc` | switch default per layout, new clip and the pattern selector |
 | `playlist_crossfade.rs` | `Playlist189nTests.inc` | crossfade neighbours, create crossfades, selection, Crossfade selected, Normalize gains |
 | `blx_import190jr.rs` | `Blx190jrTests.inc` | JSON/key parsing, MIDI reader, simple track import, missing/found sample files |
+| `cpp_oracle.rs` | `Groove190fmTests.inc` + `parity/test-index.tsv` | the Classic swing expected values read from the C++ source, and the index/corpus check (every indexed name is a `TEST (...)` and the reverse) |
+| `link_sync_oracle.rs` | `Link190glTests.inc` | quantum/phase/phase-error/next-beat and toggle text read from the C++ source; `follow`, the four tempo-arbiter rules, network-tempo identity (`60e6/545455`) and the MidiPrefs link round trip, mirroring the C++ CHECKs |
+| `render_ahead_plan.rs` | `RenderAhead190gqTests.inc` | sub-block plan (loop wrap, song end, pattern mode, marker/pending jumps), expected numbers read from the C++ CHECK lines |
 
 ## Not translated (needs something the Rust side does not expose)
 
@@ -66,6 +69,9 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
   documented write path (the sharing assertions are unchanged).
 - `Blx190jrTests.inc`: `blx190jr_region_loop` and the `regionloop::run_of` check need `core/RegionLoop.h`, which
   is not ported yet; `BlxImportOptions.relocations` and `blxSampleFile` are not exposed on the Rust API.
+  The array-wrapped revision (`[revision]`) is accepted by the C++ parser but not by the Rust `find_revision`,
+  which does not descend JSON arrays; the test is kept as `blx190jr_json_and_keys_array_wrapped` (ignored).
+  The C++ `channel.samplePath` check is read through the channel's sampler zone, where the Rust model keeps it.
 
 ## Investigated, nothing new added
 
@@ -80,3 +86,6 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
 - `Tracker190nw` / `Tracker190ob` / `Tracker190om`: no tracker-grid module is ported.
 - `FlmGmsynth190ab` (Gms): the FLM GMSynth engine and its data files are not ported.
 - `PianoRollScript190`: `PianoRollScript` is not ported (only the UI crate's porting note mentions it).
+- `Link190glTests.inc`: `link190gl_toolbar_group_hidden_in_fl_layout_first_in_order` needs `lynx-ui-n`'s
+  `toolbar_layout`; it is already a unit test there, so it is not duplicated here.
+- `RenderAhead190gqTests.inc`: the partition and bit-exactness cases need a built `RackState` and renderer.

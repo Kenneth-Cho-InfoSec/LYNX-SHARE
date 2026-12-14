@@ -22,7 +22,9 @@ use lynx_core::song::StretchMethod;
 use lynx_engine::time_stretch::{self, SampleData, StretchMap, StretchOptions};
 
 use crate::audio::DecodedAudio;
+use crate::cachebudget;
 use crate::cachecheck::{self, Verdict};
+use crate::contentshare;
 use crate::sample_io;
 
 /// Above this, decoded audio goes to the disk cache instead of staying in RAM.
@@ -283,6 +285,22 @@ impl Channel {
     pub fn bytes(&self) -> i64 {
         (self.as_slice().len() * std::mem::size_of::<f32>()) as i64
     }
+
+    /// The RAM a decoded channel holds (its capacity), as the C++ `heldBytes`: a mapped one holds none.
+    fn held_bytes(&self) -> i64 {
+        match self {
+            Channel::Memory(v) => (v.capacity() * std::mem::size_of::<f32>()) as i64,
+            Channel::Mapped(_) => 0,
+        }
+    }
+
+    /// The mapped cache bytes of a channel, as the C++ `mappedBytesOf`: a RAM one maps none.
+    fn mapped_bytes(&self) -> i64 {
+        match self {
+            Channel::Memory(_) => 0,
+            Channel::Mapped(m) => (m.len * std::mem::size_of::<f32>()) as i64,
+        }
+    }
 }
 
 /// One decoded sample held by the library.
@@ -307,6 +325,18 @@ impl Sample {
 
     pub fn is_stereo(&self) -> bool {
         self.right.is_some()
+    }
+
+    fn is_mapped(&self) -> bool {
+        self.left.is_mapped() || self.right.as_ref().is_some_and(Channel::is_mapped)
+    }
+
+    fn held_bytes(&self) -> i64 {
+        self.left.held_bytes() + self.right.as_ref().map_or(0, Channel::held_bytes)
+    }
+
+    fn mapped_bytes(&self) -> i64 {
+        self.left.mapped_bytes() + self.right.as_ref().map_or(0, Channel::mapped_bytes)
     }
 
     pub fn left_data(&self) -> &[f32] {
@@ -348,25 +378,71 @@ impl Sample {
     }
 }
 
+/// What makes two decoded samples interchangeable (the C++ `contentPrint`): the audio and everything a channel
+/// reads beside it, hashed with [`crate::contentshare::hash_bytes`] in the C++ order.
 fn content_print(s: &Sample) -> u64 {
-    let mut h = fnv(FNV_OFFSET, &s.sample_rate.to_bits().to_le_bytes());
-    h = fnv(h, &s.bits_per_sample.to_le_bytes());
-    h = fnv(h, &[s.uses_floating_point_data as u8]);
-    h = fnv_samples(h, s.left_data());
-    if let Some(r) = s.right.as_ref() {
-        h = fnv_samples(h, r.as_slice());
+    let mut h = contentshare::hash_bytes(samples_as_bytes(s.left_data()).as_slice(), contentshare::DEFAULT_SEED);
+    h = contentshare::hash_bytes(samples_as_bytes(s.right_data()).as_slice(), h);
+    // shortcut: this crate's Sample has no crop fields (its loads are whole files), so cropped/from/to are the
+    // C++ SampleData defaults; add the fields when a crop carrier lands here.
+    let fields: [f64; 10] = [
+        s.sample_rate,
+        s.loop_start as f64,
+        s.loop_end as f64,
+        s.acid_beats as f64,
+        s.slice_markers as f64,
+        s.bits_per_sample as f64,
+        if s.uses_floating_point_data { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+        1.0,
+    ];
+    let mut field_bytes = Vec::with_capacity(fields.len() * 8 + s.marker_starts.len() * 8);
+    for f in fields {
+        field_bytes.extend_from_slice(&f.to_le_bytes());
     }
-    h
+    h = contentshare::hash_bytes(&field_bytes[..fields.len() * 8], h);
+    for m in &s.marker_starts {
+        field_bytes.extend_from_slice(&m.to_le_bytes());
+    }
+    contentshare::hash_bytes(&field_bytes[fields.len() * 8..], h)
 }
 
+/// The C++ `sameContent`: every field `contentPrint` hashes, compared itself (so a hash collision never shares
+/// the wrong data); mapped samples never share (the OS page cache already shares those).
 fn same_content(a: &Sample, b: &Sample) -> bool {
+    let samples_equal = |x: &[f32], y: &[f32]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
     a.sample_rate == b.sample_rate
+        && a.loop_start == b.loop_start
+        && a.loop_end == b.loop_end
+        && a.marker_starts == b.marker_starts
+        && a.file_markers.len() == b.file_markers.len()
+        && a.file_markers.iter().zip(&b.file_markers).all(|(x, y)| x.start == y.start && x.end == y.end && x.name == y.name)
+        && a.acid_beats == b.acid_beats
+        && a.slice_markers == b.slice_markers
         && a.bits_per_sample == b.bits_per_sample
         && a.uses_floating_point_data == b.uses_floating_point_data
-        && a.left_data().len() == b.left_data().len()
-        && a.left_data().iter().zip(b.left_data()).all(|(x, y)| x.to_bits() == y.to_bits())
-        && a.right_data().len() == b.right_data().len()
-        && a.right_data().iter().zip(b.right_data()).all(|(x, y)| x.to_bits() == y.to_bits())
+        && !a.is_mapped()
+        && !b.is_mapped()
+        && samples_equal(a.left_data(), b.left_data())
+        && samples_equal(a.right_data(), b.right_data())
+}
+
+/// The C++ `shareContent`: the held copy with the same content, else `data` itself (then remembered).
+/// Dead candidates are dropped as they are passed.
+fn share_content(candidates: &mut Vec<Weak<Sample>>, data: Arc<Sample>) -> Arc<Sample> {
+    let mut i = 0;
+    while i < candidates.len() {
+        match candidates[i].upgrade() {
+            None => {
+                candidates.remove(i);
+            }
+            Some(other) if Arc::ptr_eq(&other, &data) || same_content(&other, &data) => return other,
+            Some(_) => i += 1,
+        }
+    }
+    candidates.push(Arc::downgrade(&data));
+    data
 }
 
 // ----------------------------------------------------------------------------------------- disk cache
@@ -451,7 +527,7 @@ fn default_cache_folder() -> PathBuf {
 }
 
 fn prune(folder: &Path, extension: &str, limit: u64) -> u64 {
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut files: Vec<(PathBuf, cachebudget::Entry)> = Vec::new();
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
@@ -461,23 +537,23 @@ fn prune(folder: &Path, extension: &str, limit: u64) -> u64 {
             }
             if let Ok(meta) = entry.metadata() {
                 if meta.is_file() {
-                    total += meta.len();
-                    files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), path));
+                    total = total.saturating_add(meta.len());
+                    let last_used = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    files.push((path, cachebudget::Entry { bytes: meta.len() as i64, last_used }));
                 }
             }
         }
     }
-    if total <= limit {
-        return total;
-    }
-    let target = limit / 4 * 3;
-    files.sort_by_key(|(time, _, _)| *time);
-    for (_, size, path) in files {
-        if total <= target {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(size);
+    let budget: Vec<cachebudget::Entry> = files.iter().map(|(_, e)| *e).collect();
+    for i in cachebudget::to_prune(&budget, limit as i64) {
+        // (mapped now, on Windows: kept)
+        if std::fs::remove_file(&files[i].0).is_ok() {
+            total = total.saturating_sub(files[i].1.bytes as u64);
         }
     }
     total
@@ -632,7 +708,7 @@ pub fn pro_fingerprint_key(method: StretchMethod, options: &StretchOptions) -> S
 struct State {
     samples: HashMap<PathBuf, Weak<Sample>>,
     loading: HashSet<PathBuf>,
-    by_content: HashMap<u64, Weak<Sample>>,
+    by_content: HashMap<u64, Vec<Weak<Sample>>>,
     stretched: HashMap<String, Arc<Sample>>,
 }
 
@@ -655,6 +731,36 @@ pub struct MemoryUse {
     pub sample_bytes: i64,
     pub mapped_bytes: i64,
     pub stretched_bytes: i64,
+    /// The stretched copies mapped from the disk cache (locked in RAM: not the process's memory).
+    pub stretched_mapped: usize,
+    pub stretched_mapped_bytes: i64,
+}
+
+/// The C++ `SampleLibrary::memoryUse`: two paths sharing one decoded copy count once.
+fn memory_use_of(samples: &[Arc<Sample>], stretched: &[Arc<Sample>]) -> MemoryUse {
+    let mut use_ = MemoryUse::default();
+    let mut counted: HashSet<*const Sample> = HashSet::new();
+    for data in samples {
+        if !counted.insert(Arc::as_ptr(data)) {
+            continue;
+        }
+        if data.is_mapped() {
+            use_.mapped_samples += 1;
+            use_.mapped_bytes += data.mapped_bytes();
+        } else {
+            use_.samples += 1;
+            use_.sample_bytes += data.held_bytes();
+        }
+    }
+    for data in stretched {
+        use_.stretched += 1;
+        use_.stretched_bytes += data.held_bytes() + data.mapped_bytes();
+        if data.is_mapped() {
+            use_.stretched_mapped += 1;
+            use_.stretched_mapped_bytes += data.mapped_bytes();
+        }
+    }
+    use_
 }
 
 // ------------------------------------------------------------------------------------ background checks
@@ -830,20 +936,19 @@ impl SampleLibrary {
             }
         }
         let loaded = self.load_uncached(&canon);
+        // round 190ks: a sample decoded into RAM whose audio another file already holds shares that one's
+        // (mapped ones are the OS's page cache already). The print is made outside the lock.
+        let print = loaded.as_ref().and_then(|sample| {
+            (self.share_content && !sample.is_mapped() && sample.frames() > 0 && contentshare::enabled())
+                .then(|| content_print(sample))
+                .filter(|p| *p != 0)
+        });
         let mut state = lock(&shared.state);
         state.loading.remove(&canon);
         let result = loaded.map(|sample| {
-            let sample = if self.share_content {
-                let print = content_print(&sample);
-                match state.by_content.get(&print).and_then(Weak::upgrade) {
-                    Some(existing) if same_content(&existing, &sample) => existing,
-                    _ => {
-                        state.by_content.insert(print, Arc::downgrade(&sample));
-                        sample
-                    }
-                }
-            } else {
-                sample
+            let sample = match print {
+                Some(print) => share_content(state.by_content.entry(print).or_default(), sample),
+                None => sample,
             };
             state.samples.insert(canon.clone(), Arc::downgrade(&sample));
             sample
@@ -1165,25 +1270,9 @@ impl SampleLibrary {
     /// What the process's caches hold now.
     pub fn memory_use() -> MemoryUse {
         let state = lock(&shared().state);
-        let mut use_ = MemoryUse::default();
-        for sample in state.samples.values().filter_map(Weak::upgrade) {
-            use_.samples += 1;
-            for channel in std::iter::once(&sample.left).chain(sample.right.as_ref()) {
-                if channel.is_mapped() {
-                    use_.mapped_bytes += channel.bytes();
-                } else {
-                    use_.sample_bytes += channel.bytes();
-                }
-            }
-            if sample.left.is_mapped() || sample.right.as_ref().is_some_and(Channel::is_mapped) {
-                use_.mapped_samples += 1;
-            }
-        }
-        for sample in state.stretched.values() {
-            use_.stretched += 1;
-            use_.stretched_bytes += sample.left.bytes() + sample.right.as_ref().map_or(0, Channel::bytes);
-        }
-        use_
+        let samples: Vec<Arc<Sample>> = state.samples.values().filter_map(Weak::upgrade).collect();
+        let stretched: Vec<Arc<Sample>> = state.stretched.values().cloned().collect();
+        memory_use_of(&samples, &stretched)
     }
 
     /// Deletes the least recently written `*.pcm` cache files down to 3/4 of `limit`; returns the bytes left.
@@ -1389,6 +1478,157 @@ mod tests {
         assert!(Arc::ptr_eq(&sa, &sb));
     }
 
+    fn bare_sample(left: Vec<f32>, right: Option<Vec<f32>>) -> Sample {
+        Sample::from_decoded(DecodedAudio {
+            sample_rate: 44100.0,
+            bits_per_sample: 16,
+            uses_floating_point_data: false,
+            channels: std::iter::once(left).chain(right).collect(),
+        })
+    }
+
+    // The C++ `sameContent` / `contentPrint` (round 190ks): everything beside the audio counts, so byte copies
+    // whose loop / markers / beats differ are not interchangeable.
+    #[test]
+    fn same_audio_with_different_loop_markers_or_beats_is_not_the_same_content() {
+        let base = bare_sample(vec![0.0, 0.5, -0.5], Some(vec![0.25, 0.0, 0.0]));
+        let copy = bare_sample(vec![0.0, 0.5, -0.5], Some(vec![0.25, 0.0, 0.0]));
+        assert!(same_content(&base, &copy));
+        assert_eq!(content_print(&base), content_print(&copy));
+
+        let mut looped = clone_sample(&copy);
+        looped.loop_start = 1;
+        looped.loop_end = 3;
+        assert!(!same_content(&base, &looped));
+        assert_ne!(content_print(&base), content_print(&looped));
+
+        let mut marked = clone_sample(&copy);
+        marked.marker_starts = vec![2];
+        assert!(!same_content(&base, &marked));
+        assert_ne!(content_print(&base), content_print(&marked));
+
+        let mut named = clone_sample(&copy);
+        named.file_markers = vec![lynx_engine::audio_edit::Cue { start: 1, end: 1, name: "one".into() }];
+        assert!(!same_content(&base, &named));
+
+        let mut beaten = clone_sample(&copy);
+        beaten.acid_beats = 4.0;
+        beaten.slice_markers = 3;
+        assert!(!same_content(&base, &beaten));
+
+        // the C++ contentPrint vector for this shape (left [0, 1, -1] mono is covered in contentshare's tests;
+        // here the print must at least be stable and field-sensitive, which the != checks above pin)
+        assert_ne!(content_print(&base), 0);
+    }
+
+    fn clone_sample(s: &Sample) -> Sample {
+        Sample {
+            sample_rate: s.sample_rate,
+            bits_per_sample: s.bits_per_sample,
+            uses_floating_point_data: s.uses_floating_point_data,
+            left: Channel::Memory(s.left_data().to_vec()),
+            right: s.right.as_ref().map(|r| Channel::Memory(r.as_slice().to_vec())),
+            loop_start: s.loop_start,
+            loop_end: s.loop_end,
+            acid_beats: s.acid_beats,
+            marker_starts: s.marker_starts.clone(),
+            file_markers: s.file_markers.clone(),
+            slice_markers: s.slice_markers,
+        }
+    }
+
+    #[test]
+    fn share_content_prunes_dead_candidates_and_picks_the_same_copy() {
+        let same = Arc::new(bare_sample(vec![1.0], None));
+        let other = {
+            let mut s = bare_sample(vec![1.0], None);
+            s.acid_beats = 8.0;
+            Arc::new(s)
+        };
+        let dead = Arc::new(bare_sample(vec![9.0], None));
+        let mut candidates = vec![Arc::downgrade(&dead), Arc::downgrade(&other), Arc::downgrade(&same)];
+        drop(dead);
+        let data = Arc::new(bare_sample(vec![1.0], None));
+        let shared = share_content(&mut candidates, data.clone());
+        assert!(Arc::ptr_eq(&shared, &same));
+        assert_eq!(candidates.len(), 2, "the dead candidate went");
+        // no match: data itself, remembered at the end
+        let fresh = Arc::new(bare_sample(vec![2.0], None));
+        let shared = share_content(&mut candidates, fresh.clone());
+        assert!(Arc::ptr_eq(&shared, &fresh));
+        assert_eq!(candidates.len(), 3);
+    }
+
+    #[test]
+    fn copies_with_different_loops_are_not_shared() {
+        fn wav(looped: bool) -> Vec<u8> {
+            let mut body = b"WAVE".to_vec();
+            let chunk = |body: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]| {
+                body.extend_from_slice(id);
+                body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                body.extend_from_slice(payload);
+                if payload.len() & 1 != 0 {
+                    body.push(0);
+                }
+            };
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&44100u32.to_le_bytes());
+            fmt.extend_from_slice(&88200u32.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes());
+            chunk(&mut body, b"fmt ", &fmt);
+            chunk(&mut body, b"data", &[0u8; 200]);
+            if looped {
+                let mut smpl = vec![0u8; 60];
+                smpl[28..32].copy_from_slice(&1u32.to_le_bytes());
+                smpl[44..48].copy_from_slice(&12u32.to_le_bytes());
+                smpl[48..52].copy_from_slice(&79u32.to_le_bytes());
+                chunk(&mut body, b"smpl", &smpl);
+            }
+            let mut out = b"RIFF".to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+        let temp = Temp::new();
+        let plain = temp.file("plain.wav", &wav(false));
+        let looped_a = temp.file("looped-a.wav", &wav(true));
+        let looped_b = temp.file("looped-b.wav", &wav(true));
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let a = library.load(&plain).expect("plain");
+        let b = library.load(&looped_a).expect("looped");
+        let c = library.load(&looped_b).expect("looped copy");
+        assert_eq!(a.loop_end, -1);
+        assert_eq!(b.loop_end, 80);
+        assert!(!Arc::ptr_eq(&a, &b), "same audio, different loop: not shared");
+        assert!(Arc::ptr_eq(&b, &c), "identical copies still share");
+    }
+
+    // src/engine/ShareMemoryTest.cpp: two paths playing one decoded copy count once in memoryUse.
+    #[test]
+    fn memory_use_counts_a_shared_copy_once() {
+        let decoded = |frames: usize| {
+            Arc::new(Sample::from_decoded(DecodedAudio {
+                sample_rate: 44100.0,
+                bits_per_sample: 32,
+                uses_floating_point_data: true,
+                channels: vec![vec![0.5f32; frames]],
+            }))
+        };
+        let one = decoded(100);
+        let two = decoded(50);
+        let use_ = memory_use_of(&[one.clone(), one.clone(), two.clone()], &[]);
+        assert_eq!(use_.samples, 2);
+        assert_eq!(use_.sample_bytes, one.held_bytes() + two.held_bytes());
+        // the stretched cache counts every key, even when two keys hold one copy
+        let stretched = memory_use_of(&[], &[one.clone(), one.clone()]);
+        assert_eq!(stretched.stretched, 2);
+        assert_eq!(stretched.stretched_bytes, 2 * one.held_bytes());
+        assert_eq!(stretched.stretched_mapped, 0);
+    }
+
     #[test]
     fn stretches_and_caches_the_result() {
         let temp = Temp::new();
@@ -1566,8 +1806,13 @@ mod tests {
             .with_stream_above_seconds(0.0)
             .with_content_sharing(false);
         let sample = library.load(&path).expect("loads");
+        // a short file under the default threshold stays in RAM (held here, so the count is not another test's)
+        let ram_temp = Temp::new();
+        let ram_path = ram_temp.file("ram.mp3", MP3);
+        let ram_sample = SampleLibrary::with_cache_folder(ram_temp.cache()).load(&ram_path).expect("loads in RAM");
         let use_ = SampleLibrary::memory_use();
         assert!(use_.samples >= 1);
+        assert!(ram_sample.frames() > 0);
         assert!(use_.mapped_bytes >= sample.left.bytes() as i64);
         prefetch_sample(&sample, 0.0, 0.5);
     }

@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use lynx_core::song::meter::PPQ;
 use lynx_core::song::project::SessionParticipant;
 use lynx_core::song::session_ids::tag_of;
 use lynx_core::song::{
@@ -89,7 +90,7 @@ pub struct WriteResult {
     pub missing: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Opened {
     pub manifest: Manifest,
     pub folder: PathBuf,
@@ -430,6 +431,42 @@ pub fn hash_file(path: &Path) -> String {
     hash.finish_hex()
 }
 
+/// A tick count as seconds at the song's tempo (`bpm` is never taken below 1).
+pub fn ticks_to_seconds(song: &Song, ticks: i64) -> f64 {
+    ticks as f64 * 60.0 / (song.bpm.max(1.0) * PPQ as f64)
+}
+
+/// The last sample above −100 dB at or after `from` within `[from, to)`, plus one; `from` when
+/// the range is silent. `channels` are the buffer's channel samples.
+pub fn sound_end(channels: &[&[f32]], from: usize, to: usize) -> usize {
+    let samples = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+    let end = to.min(samples);
+    let mut i = end;
+    while i > from {
+        i -= 1;
+        if channels.iter().any(|c| c[i].abs() > 1.0e-5) {
+            return i + 1;
+        }
+    }
+    from
+}
+
+/// The file at an absolute path (as `juce::File::isAbsolutePath` decides it); `None` otherwise.
+pub fn file_of(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Whether two paths name the same file, compared as text ignoring case (JUCE's
+/// `File::getFullPathName().equalsIgnoreCase`).
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
 /// Whether `path` (absolute) names a file inside `root`.
 ///
 /// Rejects `..` and any folder named only with dots and spaces (Windows drops trailing dots and
@@ -508,7 +545,7 @@ pub fn confine(
 
     fn walk_slot(slot: &mut EffectSlot, engine_only: &dyn Fn(&mut String)) {
         engine_only(&mut slot.sample_path);
-        for b in slot.branches.edit().iter_mut() {
+        for b in slot.branches.iter_mut() {
             for child in &mut b.chain {
                 walk_slot(child, engine_only);
             }
@@ -533,7 +570,7 @@ pub fn confine(
 
     fn walk_channel(c: &mut ChannelDef, engine_only: &dyn Fn(&mut String)) {
         engine_only(&mut c.sample_path);
-        for z in c.zones.edit().iter_mut() {
+        for z in c.zones.iter_mut() {
             engine_only(&mut z.path);
         }
         for s in &mut c.stand_ins {
@@ -753,11 +790,11 @@ pub fn open(
     std::fs::create_dir_all(&folder)
         .map_err(|e| format!("could not create {}: {e}", folder.display()))?;
 
-    for e in reader.entries() {
+    for (index, e) in reader.entries().iter().enumerate() {
         if e.name.ends_with('/') || e.name.ends_with('\\') {
             continue;
         }
-        let data = reader.extract(e, 512 * 1024 * 1024)?;
+        let data = reader.extract(index, 512 * 1024 * 1024)?;
         let out_path = folder.join(&e.name);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)
@@ -875,7 +912,7 @@ pub fn resolve_plugins(
         if slot.kind == EffectKind::Plugin {
             fix(&mut slot.plugin);
         }
-        for b in slot.branches.edit().iter_mut() {
+        for b in slot.branches.iter_mut() {
             for child in &mut b.chain {
                 walk_slot(child, fix);
             }
@@ -1073,7 +1110,7 @@ pub fn referenced_plugin_ids(song: &Song) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use lynx_core::song::{FreezeState, MixerTrack};
-    use lynx_core::song::session_ids::make_uid;
+    use lynx_core::song::session_ids::make as make_uid;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1373,6 +1410,34 @@ mod tests {
     }
 
     #[test]
+    fn ticks_paths_and_sound_end() {
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        assert_eq!(ticks_to_seconds(&song, 960), 0.5);
+        assert_eq!(ticks_to_seconds(&song, 0), 0.0);
+        song.bpm = 0.0; // never below 1 bpm
+        assert_eq!(ticks_to_seconds(&song, 960), 60.0);
+
+        assert_eq!(file_of("/music/a.wav"), Some(PathBuf::from("/music/a.wav")));
+        assert_eq!(file_of("a.wav"), None);
+        assert_eq!(file_of(""), None);
+        assert!(same_path(Path::new("/Music/A.WAV"), Path::new("/music/a.wav")));
+        assert!(!same_path(Path::new("a.wav"), Path::new("b.wav")));
+        assert!(!same_path(Path::new("a.wav"), Path::new("a.wav2")));
+
+        // the last sample above −100 dB in [from, to), plus one
+        let l = [0.0f32, 0.0, 0.5, 0.0, 0.0, 0.0];
+        let r = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(sound_end(&[&l[..], &r[..]], 0, 6), 3);
+        assert_eq!(sound_end(&[&l[..], &r[..]], 3, 6), 3);
+        assert_eq!(sound_end(&[&l[..], &r[..]], 0, 2), 0);
+        // a quieter channel still counts, and `to` is capped at the buffer
+        let quiet = [0.0f32, 0.0, 0.0, 0.0, 0.5, 0.0];
+        assert_eq!(sound_end(&[&l[..], &quiet[..]], 0, 99), 5);
+        assert_eq!(sound_end(&[&l[..]], 0, 99), 3);
+    }
+
+    #[test]
     fn fresh_for_export_thaws_stale_or_non_timeline() {
         let dir = temp_dir("freeze");
         let stem = dir.join("stem.wav");
@@ -1405,6 +1470,93 @@ mod tests {
         assert_eq!(thawed, vec![0]);
         assert!(!non_tl.channels[0].freeze.on());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_wire_form_keeps_the_project_flags() {
+        // the field names and defaults of the C++ manifestToJson / manifestFromJson
+        let m = Manifest {
+            part: true,
+            from: SessionParticipant {
+                tag: 2,
+                name: "Ana".into(),
+                colour: 0xFF33_66FF,
+                insert_first: 6,
+                insert_count: 20,
+                row_first: 1,
+                row_count: 16,
+                keep_full: true,
+            },
+            missing: vec!["gone.wav".into()],
+            stand_ins: 2,
+            ..Default::default()
+        };
+        let text = manifest_to_json(&m);
+        assert!(text.contains(r#""kind":"part""#));
+        assert!(!text.contains(r#""to""#));
+        assert!(text.contains(r#""colour":"3366ff""#));
+        assert!(text.contains(r#""inserts":[6,20]"#));
+        assert!(text.contains(r#""rows":[1,16]"#));
+        assert!(text.contains(r#""missing":["gone.wav"]"#));
+        assert!(text.contains(r#""standIns":2"#));
+        assert_eq!(manifest_from_json(&text).unwrap(), m);
+
+        // a project keeps `to`; `missing` is left out when empty and defaults on read
+        let project = Manifest { part: false, ..Default::default() };
+        assert!(manifest_to_json(&project).contains(r#""kind":"project""#));
+        assert!(manifest_to_json(&project).contains(r#""to""#));
+        assert!(!manifest_to_json(&project).contains(r#""missing""#));
+        assert_eq!(manifest_from_json(r#"{"format":"lynxpack"}"#).unwrap(), project);
+        assert!(manifest_from_json(r#"{"format":"other"}"#).is_err());
+    }
+
+    #[test]
+    fn package_entries_stay_inside_the_folder() {
+        for good in ["project.lynx", "media/ab.wav", "folder/sub/x", "a..b/c"] {
+            assert!(is_safe_zip_entry(good), "{good}");
+        }
+        for bad in ["", "/abs", "\\abs", "C:/x", "a/../b", "..", "a/./", "a/... /b", "a\\..\\b"] {
+            assert!(!is_safe_zip_entry(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn media_folders_follow_the_project_and_guest() {
+        let docs = Path::new("/home/u/Documents");
+        let mut song = Song::default();
+        song.project_id = "pid".into();
+        assert_eq!(received_root(docs), docs.join("LYNX/Projects/Received"));
+
+        let project = Path::new("/music/song.lynx");
+        assert_eq!(stand_in_folder(Some(project), &song, docs), Path::new("/music/Stand-ins"));
+        assert_eq!(stand_in_folder(None, &song, docs), docs.join("LYNX/Stand-ins/pid"));
+        song.project_id.clear();
+        assert_eq!(stand_in_folder(None, &song, docs), docs.join("LYNX/Stand-ins/project"));
+
+        song.project_id = "pid".into();
+        assert_eq!(
+            session_media_folder(Some(project), &song, "", docs),
+            Path::new("/music/Session media/Guest")
+        );
+        assert_eq!(
+            session_media_folder(None, &song, "Ana", docs),
+            docs.join("LYNX/Session media/pid/Ana")
+        );
+        // a name a filesystem accepts
+        assert_eq!(
+            session_media_folder(None, &song, "a/b", docs),
+            docs.join("LYNX/Session media/pid/a_b")
+        );
+    }
+
+    #[test]
+    fn file_hash_matches_its_bytes() {
+        let dir = temp_dir("hash");
+        let file = dir.join("a.bin");
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(hash_file(&file), crate::remote_auth::sha256_hex(b"abc"));
+        assert_eq!(hash_file(&dir.join("missing")), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,14 +37,26 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   `stream_above_seconds` and reads them back without decoding; a damaged entry is dropped, decoded again and
   reported. The damaged-file handler is process-wide (`set_damaged_handler`, inline checks,
   `wait_for_cache_checks`) and `register_reloader` / `install_cross_engine_handler` ask every live engine to
-  reload the sample, as the C++'s live-engine set does.
+  reload the sample, as the C++'s live-engine set does. `prefetchSample` is `touch` / `MappedSample::prefetch` /
+  `PlaybackSource::prefetch`: one sample per 1024 frames over the range, and the first 3 s are read when a mapped
+  file is opened.
 - `mapped_file.rs` — a read-only `mmap` (the C++'s `juce::MemoryMappedFile`), cfg-gated: `mmap` / `munmap`
   on Unix with documented unsafe, a read into memory elsewhere.
+- `unique_samples.rs` — `engine/UniqueSamples.h`: FL's "Make unique as sample". The `"<sample> - Part_<n>.wav"`
+  naming (an earlier ` - Part_` suffix dropped, the next free number per folder + base), the folder rule (the
+  project's `Samples` folder when its data folder is here, else the sample's), `make_plan` (audio clips with a
+  channel and a file), `render` (a clip that plays what an earlier one plays copies its file; a cancel deletes
+  every file made; a part that cannot render or write is left out) and `apply` (a copied channel with a unique
+  name, the clip reset, its envelope shifted). `ClipRenderer` is `renderClipAudio` and `PartWriter` the WAV
+  writer (`WavPartWriter` writes 32-bit float). The stored data folder is mapped by the `local_file` rule
+  without lynx-platform's case-insensitive lookup.
 - `transport.rs` — `src/engine/Transport.h`: the shared transport state (tempo overrides and Half speed,
   `ticksPerSample`, position, count-in, loop, seek, metronome, markers under the seqlock with
   `publishMarkers` / `readMarkers`, render-ahead block fields), plus the callback's position-request and
   count-in transitions (`takePositionRequests`, `countInSamples`, the count-in compare-exchange that a Stop
   wins). `AtomicF64` is local (it needs `swap` / `compare_exchange`).
+- `audio_engine.rs` — pure helper `AudioEngine::tapper_mute_gain` from `AudioEngine::tapperMuteGain`
+  (count-in / tapper mute curve, round 190my). Rest of `AudioEngine` remains partial.
 - `device_loss.rs` — `src/core/DeviceLoss.h`: `Device`, `Watch` (`update` / `reopened`, the user-choice and
   came-back-by-itself cases) and the reopen retry policy of `AudioEngine::watchAudioDevice` (one try every
   2 s, given up after 10). Tests for the lost / reopen / user-choice sequences and the retry.
@@ -84,8 +96,8 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   machine (started / done / taken / quick init / report / bounded wait that marks a driver hung). The DLL,
   COM and ASIO driver are behind `AsioFactory` / `AsioType` / `AsioDevice`.
 
-Tests: `cargo test -p lynx-engine-e` → 38 in the library + 5 integration
-(`tests/audio_device_end_to_end.rs`, `tests/midi_end_to_end.rs`) = 43 passing.
+Tests: `cargo test -p lynx-engine-e` → 65 in the library + 9 integration
+(`tests/audio_device_end_to_end.rs`, `tests/audio_engine_end_to_end.rs`, `tests/midi_end_to_end.rs`) = 74 passing.
 
 ## Remaining
 

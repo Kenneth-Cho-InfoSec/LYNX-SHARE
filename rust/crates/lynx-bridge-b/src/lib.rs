@@ -15,7 +15,10 @@
 //!  - [`host`]: `lynx-bridge`'s plugin host - the `AudioPluginInstance` adapter with
 //!    `prepare_plugin` and state capture, the editor widget behind `EditorHost` - running over
 //!    this crate's pipe and worker loop;
-//!  - [`bitness`]: 32-bit PE module / VST3 bundle detection and the `plugin-bits.txt` cache.
+//!  - [`session`]: the parent-side session naming (`LYNX-sandbox-<pid>-<n>`) and
+//!    `createSandboxedPlugin`'s error / watch decisions;
+//!  - [`bitness`]: 32-bit PE module / VST3 bundle detection and the `plugin-bits.txt` cache;
+//!  - [`sandbox_log`]: the `LYNX_SANDBOX_LOG` diagnostics (`processTag` / `trace`).
 //!
 //! See `PORTING.md` for what is ported, what it skips and the remaining OS/JUCE glue.
 
@@ -24,6 +27,8 @@ pub mod host;
 pub mod lifecycle;
 #[cfg(any(unix, windows))]
 pub mod pipe;
+pub mod sandbox_log;
+pub mod session;
 pub mod shm;
 pub mod supervise;
 pub mod wire;

@@ -378,10 +378,12 @@ mod tests {
         p.set_add_mode(true, None);
         assert_eq!(p.desired_timer_hz(), Some(15)); // polling for tweaks
 
-        // a wiggle takes over at 60 Hz, then falls back to add-mode polling
+        // a wiggle takes over at 60 Hz, then falls back to add-mode polling (Animate is greyed while adding)
         let mut h = Host::default();
         let values = Host { value: Some(0.5), ..Default::default() };
+        p.set_add_mode(false, None);
         assert!(p.press(Button::Animate, &mut s, &mut h, &values, 0.0));
+        p.set_add_mode(true, None);
         assert_eq!(p.desired_timer_hz(), Some(60));
         let _ = p.wiggle_step(WIGGLE_MS); // finishes the wiggle
         assert!(!p.wiggle.running);

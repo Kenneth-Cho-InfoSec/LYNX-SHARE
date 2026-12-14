@@ -5,5 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lynx-core = { workspace = true }
 lynx-core-j = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-engine-g = { workspace = true }
 lynx-engine-host = { workspace = true }

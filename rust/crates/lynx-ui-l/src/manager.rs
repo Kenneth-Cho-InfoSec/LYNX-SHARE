@@ -933,7 +933,7 @@ mod tests {
         let texts: Vec<String> = ["Vital", "Valhalla", "OTT"].iter().map(|s| s.to_string()).collect();
         let mut ta = TypeAhead::default();
         assert_eq!(ta.typed_char("mgr", 'v', 1000, -1, &texts), 0);
-        assert_eq!(ta.typed_char("mgr", 'a', 1100, 0, &texts), 0); // "va": Vital again
+        assert_eq!(ta.typed_char("mgr", 'a', 1100, 0, &texts), 1); // "va": Valhalla
         assert_eq!(ta.typed_char("mgr", 'l', 1200, 0, &texts), 1); // "val": Valhalla
         let mut ta = TypeAhead::default();
         assert_eq!(ta.typed_char("mgr", 'v', 1000, 0, &texts), 1); // same letter: next

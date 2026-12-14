@@ -55,6 +55,22 @@ pub fn layout_len<B>() -> usize {
     std::mem::size_of::<B>()
 }
 
+/// `SandboxChannel::shmPath`: POSIX shared-memory object name (`"/" + base`).
+/// (macOS: at most 31 characters; `"/LYNX-sandbox-<pid>-<n>"` fits.)
+pub fn posix_shm_name(base: &str) -> String {
+    format!("/{base}")
+}
+
+/// `SandboxChannel::fifoPath` file name component: `<base><suffix>` (the C++ joins it with the temp dir).
+pub fn fifo_file_name(base: &str, suffix: &str) -> String {
+    format!("{base}{suffix}")
+}
+
+/// `SandboxChannel::objectName` on Windows: `"Local\\" + base + suffix`.
+pub fn windows_object_name(base: &str, suffix: &str) -> String {
+    format!("Local\\{base}{suffix}")
+}
+
 /// The shared-memory object and its two doorbells.
 pub struct SandboxChannel<B: SharedBlock> {
     base: String,
@@ -395,12 +411,12 @@ impl<B: SharedBlock> SandboxChannel<B> {
 #[cfg(unix)]
 fn shm_path(name: &str) -> std::ffi::CString {
     // "/" + name: a POSIX shared-memory name (macOS: at most 31 characters, "/LYNX-sandbox-<pid>-<n>" fits)
-    std::ffi::CString::new(format!("/{name}")).expect("a channel name has no NUL")
+    std::ffi::CString::new(posix_shm_name(name)).expect("a channel name has no NUL")
 }
 
 #[cfg(target_os = "macos")]
 fn fifo_path(base: &str, suffix: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("{base}{suffix}"))
+    std::env::temp_dir().join(fifo_file_name(base, suffix))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -459,7 +475,7 @@ mod win {
 #[cfg(windows)]
 impl<B: SharedBlock> SandboxChannel<B> {
     fn wide_name(base: &str, suffix: &str) -> Vec<u16> {
-        format!("Local\\{base}{suffix}").encode_utf16().chain(std::iter::once(0)).collect()
+        windows_object_name(base, suffix).encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     fn create_windows(base: &str) -> std::io::Result<Self> {
@@ -749,5 +765,18 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         // clean up the object we created by hand
         unsafe { libc::shm_unlink(path.as_ptr()); }
+    }
+
+    #[test]
+    fn channel_object_names_match_cpp_sandboxshared() {
+        // SandboxShared.h: objectName(suffix) = "Local\\" + name + suffix (Windows),
+        // shmPath() = "/" + name (POSIX), fifoPath(suffix) = tempDir / (name + suffix) (macOS).
+        let base = "LYNX-sandbox-4242-1";
+        assert_eq!(posix_shm_name(base), "/LYNX-sandbox-4242-1");
+        assert_eq!(fifo_file_name(base, "-req"), "LYNX-sandbox-4242-1-req");
+        assert_eq!(fifo_file_name(base, "-resp"), "LYNX-sandbox-4242-1-resp");
+        assert_eq!(windows_object_name(base, "-mem"), "Local\\LYNX-sandbox-4242-1-mem");
+        assert_eq!(windows_object_name(base, "-req"), "Local\\LYNX-sandbox-4242-1-req");
+        assert_eq!(windows_object_name(base, "-resp"), "Local\\LYNX-sandbox-4242-1-resp");
     }
 }

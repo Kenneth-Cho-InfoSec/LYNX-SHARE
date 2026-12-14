@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use lynx_core::song::channel::{InstrumentKind, CHANNEL_PITCH_PARAM};
+use lynx_core::song::mixer::MAX_EFFECT_SLOTS;
+
+mod chain;
 
 /// The releases a copy can be saved for, newest first.
 pub const RELEASES: &[&str] = &["0.1.33", "0.1.32", "0.1.31", "0.1.30", "0.1.28", "0.1.27"];
@@ -78,6 +81,9 @@ impl Json {
                 o.push((key.to_owned(), value));
             }
         }
+    }
+    pub fn is_object(&self) -> bool {
+        matches!(self, Json::Object(_))
     }
     pub fn as_object(&self) -> Option<&Vec<(String, Json)>> {
         if let Json::Object(o) = self { Some(o) } else { None }
@@ -1229,6 +1235,798 @@ pub fn to_release_0132(root: &mut Json, lost: &mut Vec<Loss>) {
     }
 }
 
+/// `juce::var::toString` for the values a project document holds.
+fn var_to_string(v: &Json) -> String {
+    match v {
+        Json::Null => String::new(),
+        Json::Bool(b) => (if *b { "1" } else { "0" }).to_owned(),
+        Json::Number(n) => {
+            if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        Json::String(s) => s.clone(),
+        Json::Array(_) | Json::Object(_) => v.to_text(),
+    }
+}
+
+// --- the Kilohearts and 3x Osc constants the 0.1.31 step reads -----------------------------------
+// `src/core/KiloheartsDsp.h`: the law code in [12] (× 64) and the normalized value at [13].
+const KHS_LAW_PARAM: usize = 12;
+const KHS_VALUE_PARAM: usize = 13;
+// Law values (their enum indices); the code in [12] is what `khs_law_of` reads.
+const KHS_RING_MOD: i64 = 1; // code 8
+const KHS_FLANGER: i64 = 15; // code 50
+const KHS_DUAL_DELAY: i64 = 16; // code 51
+const KHS_ENSEMBLE2: i64 = 17; // code 52
+const KHS_RING_MOD2: i64 = 18; // code 53
+const KHS_FORMANT: i64 = 19; // code 54
+const KHS_DELAY: i64 = 20; // code 55
+const KHS_CLIPPER: i64 = 21; // code 56
+
+fn khs_law_of(v: f64) -> i64 {
+    let c = (v * 64.0).round() as i64;
+    if (8..=40).contains(&c) && c % 8 == 0 {
+        c / 8
+    } else if (41..=56).contains(&c) {
+        6 + c - 41
+    } else {
+        0
+    }
+}
+
+fn khs_law_code(law: i64) -> i64 {
+    if law <= 5 { 8 * law } else { 41 + (law - 6) }
+}
+
+fn khs_law_value(law: i64) -> f64 {
+    khs_law_code(law) as f64 / 64.0
+}
+
+fn khs_ring_hz_value(hz: f64) -> f64 {
+    ((hz.max(1e-3) / 10.0).ln() / 2048.0_f64.ln()).clamp(0.0, 1.0)
+}
+
+// `src/core/ThreeOsc.cpp`: FL's ProcessParam ranges of a desktop 3x Osc. A target FL has a range for is one it
+// automates.
+fn threeosc_fl_range(k: i64) -> (i64, i64) {
+    if (0..=20).contains(&k) {
+        if k == 20 {
+            return (0, 64);
+        }
+        const OSC: [(i64, i64); 7] =
+            [(-64, 64), (0, 6), (-24, 24), (-100, 100), (-64, 64), (-50, 50), (0, 128)];
+        return OSC[(k % 7) as usize];
+    }
+    if (24..=107).contains(&k) {
+        let e = (k - 23) / 17;
+        let i = (k - 23) % 17;
+        let amount = if e == 0 { (-64, 64) } else if e == 4 { (-2400, 2400) } else { (-128, 128) };
+        return match i {
+            0 => (0, 0),
+            1 => (0, 1),
+            6 => (0, 128),
+            8 | 11 => amount,
+            12 => (200, 65536),
+            13 => (0, 2),
+            14..=16 => (-128, 128),
+            _ => (100, 65536),
+        };
+    }
+    if k == 110 || k == 111 {
+        return (0, 256);
+    }
+    if k == 113 {
+        return (0, 7);
+    }
+    (0, 0)
+}
+
+fn threeosc_is_fl_target(k: i64) -> bool {
+    let (lo, hi) = threeosc_fl_range(k);
+    hi > lo
+}
+
+/// 0.1.32 -> 0.1.31 step (`toRelease0131` in `ProjectDowngrade.cpp`).
+pub fn to_release_0131(root: &mut Json, lost: &mut Vec<Loss>) {
+    slots_for_0131(root, lost);
+    note_repeats_for_0131(root, lost);
+
+    // round 190py: (a) FL's channel PITCH knob as an automation target; (b) a desktop 3x Osc follows FL's
+    // automation of its parameters from ChannelDef::engineRev 4 on, which 0.1.31 ignores.
+    {
+        let mut pitch_clips = Vec::new();
+        let mut osc_clips = Vec::new();
+        let mut osc_channels = BTreeSet::new();
+        for_each_channel_mut(root, |c, i| {
+            if c.get("instrument").and_then(Json::as_str) == Some("threeosc")
+                && c.get("engineRev").and_then(Json::as_i64).unwrap_or(0) >= 4
+            {
+                osc_channels.insert(i as i64);
+            }
+        });
+        let is_pitch = |t: &Json| {
+            t.as_array().is_some_and(|a| {
+                a.len() >= 4 && a[0].as_str() == Some("channelParam") && a[3].as_i64() == Some(i64::from(CHANNEL_PITCH_PARAM))
+            })
+        };
+        let is_osc = |t: &Json| {
+            t.as_array().is_some_and(|a| {
+                a.len() >= 4
+                    && a[0].as_str() == Some("channelParam")
+                    && a[1].as_i64().is_some_and(|ch| osc_channels.contains(&ch))
+                    && a[3].as_i64().is_some_and(threeosc_is_fl_target)
+            })
+        };
+        if let Some(automations) = root.get("automations").and_then(Json::as_array) {
+            for a in automations {
+                if let Some(t) = a.get("target") {
+                    if is_pitch(t) {
+                        add_once(&mut pitch_clips, a.get("name").map(var_to_string).unwrap_or_default());
+                    }
+                    if is_osc(t) {
+                        add_once(&mut osc_clips, a.get("name").map(var_to_string).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        if let Some(patterns) = root.get("patterns").and_then(Json::as_array) {
+            for p in patterns {
+                if let Some(lanes) = p.get("events").and_then(Json::as_array) {
+                    for l in lanes {
+                        if let Some(t) = l.get("target") {
+                            if is_pitch(t) {
+                                add_once(&mut pitch_clips, p.get("name").map(var_to_string).unwrap_or_default());
+                            }
+                            if is_osc(t) {
+                                add_once(&mut osc_clips, p.get("name").map(var_to_string).unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !pitch_clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of a channel's Pitch knob does nothing in this release: {0}",
+                detail: list_of(&pitch_clips),
+                sound: true,
+            });
+        }
+        if !osc_clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of 3x Osc's parameters does nothing in this release: {0}",
+                detail: list_of(&osc_clips),
+                sound: true,
+            });
+        }
+    }
+
+    // round 190py: Effector's Kilohearts laws 50 Flanger, 51 Dual Delay, 52 Ensemble.
+    {
+        let mut ensemble = Vec::new();
+        let mut flanger_delay = Vec::new();
+        for_each_effect_mut(root, |e, where_| {
+            let Some(params) = e.get("params").and_then(Json::as_array) else {
+                return;
+            };
+            if e.get("kind").and_then(Json::as_str) != Some("effector") || params.len() <= KHS_LAW_PARAM {
+                return;
+            }
+            let law = khs_law_of(params[KHS_LAW_PARAM].as_f64().unwrap_or(0.0));
+            if law != KHS_FLANGER && law != KHS_DUAL_DELAY && law != KHS_ENSEMBLE2 {
+                return;
+            }
+            add_once(if law == KHS_ENSEMBLE2 { &mut ensemble } else { &mut flanger_delay }, where_.to_owned());
+            if let Some(params) = e.get_mut("params").and_then(Json::as_array_mut) {
+                params.truncate(KHS_LAW_PARAM);
+            }
+        });
+        if !ensemble.is_empty() {
+            lost.push(Loss {
+                text: "Effector's newer Kilohearts laws (the Comb Filter, Chorus, Trance Gate, Phaser, Distortion, Bitcrush, Frequency Shifter and Ensemble stand-ins) play Effector's own algorithm: {0}",
+                detail: list_of(&ensemble),
+                sound: true,
+            });
+        }
+        if !flanger_delay.is_empty() {
+            lost.push(Loss {
+                text: "Effector's Kilohearts Flanger and Dual Delay laws (the kHs Flanger and kHs Dual Delay stand-ins) play Effector's own Flanger and Delay: {0}",
+                detail: list_of(&flanger_delay),
+                sound: true,
+            });
+        }
+    }
+
+    // round 190qo (issue #271), ChannelDef::engineRev 5: slide notes move velocity and pan on FL natives, the
+    // SoundFont plays FL's velocity curve, BooBass plays the note's velocity.
+    {
+        const SLIDING: &[&str] =
+            &["soundfont", "dx10", "beepmap", "granulizer", "fruitkick", "wavetraveller", "boobass", "patcher"];
+        let mut rev5: BTreeMap<i64, (String, String)> = BTreeMap::new();
+        for_each_channel_mut(root, |c, i| {
+            let kind = c.get("instrument").and_then(Json::as_str).unwrap_or("").to_owned();
+            if SLIDING.contains(&kind.as_str()) && c.get("engineRev").and_then(Json::as_i64).unwrap_or(0) >= 5 {
+                rev5.insert(i as i64, (kind, c.get("name").map(var_to_string).unwrap_or_default()));
+            }
+        });
+        let mut slides = Vec::new();
+        let mut fonts = Vec::new();
+        let mut boobass = Vec::new();
+        if !rev5.is_empty() {
+            if let Some(patterns) = root.get("patterns").and_then(Json::as_array) {
+                for p in patterns {
+                    let Some(notes) = p.get("notes").and_then(Json::as_array) else {
+                        continue;
+                    };
+                    for n in notes {
+                        let Some(f) = n.as_array() else { continue };
+                        if f.len() <= 4 {
+                            continue;
+                        }
+                        let Some((kind, name)) = rev5.get(&f[2].as_i64().unwrap_or(0)) else {
+                            continue;
+                        };
+                        let other_velocity = (f[4].as_f64().unwrap_or(0.0) - 0.78125).abs() > 0.001;
+                        if f.len() > 8 && f[8].as_bool().unwrap_or(false) {
+                            add_once(&mut slides, name.clone());
+                        }
+                        if other_velocity && kind == "soundfont" {
+                            add_once(&mut fonts, name.clone());
+                        }
+                        if other_velocity && kind == "boobass" {
+                            add_once(&mut boobass, name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !slides.is_empty() {
+            lost.push(Loss {
+                text: "Slide notes move only the pitch on these channels in this release, not the velocity and pan: {0}",
+                detail: list_of(&slides),
+                sound: true,
+            });
+        }
+        if !fonts.is_empty() {
+            lost.push(Loss {
+                text: "SoundFont channels play low velocities much quieter in this release (the older velocity curve): {0}",
+                detail: list_of(&fonts),
+                sound: true,
+            });
+        }
+        if !boobass.is_empty() {
+            lost.push(Loss {
+                text: "BooBass plays every note at full level in this release, whatever its velocity: {0}",
+                detail: list_of(&boobass),
+                sound: true,
+            });
+        }
+    }
+
+    // round 190qz: a Peak Controller (EffectSlot::engineRev 3) or Envelope Controller (ChannelDef::engineRev 6)
+    // leaves its links' targets at their own values until it sends its first value; 0.1.31 sends 0 from the start.
+    // The slots are written at revision 2 (the channels at 3 below), so the copy plays the same in newer LYNX.
+    {
+        let mut controllers = Vec::new();
+        if let Some(automations) = root.get("automations").and_then(Json::as_array) {
+            for a in automations {
+                let Some(src) = a.get("source").and_then(Json::as_array) else {
+                    continue;
+                };
+                if src.len() < 4 {
+                    continue;
+                }
+                let track = src[0].as_i64().unwrap_or(0);
+                let slot = src[1].as_i64().unwrap_or(0);
+                let channel = src[3].as_i64().unwrap_or(0);
+                if channel >= 0 {
+                    if let Some(c) = root
+                        .get("channels")
+                        .and_then(Json::as_array)
+                        .and_then(|chs| chs.get(channel as usize))
+                    {
+                        if c.get("instrument").and_then(Json::as_str) == Some("controller")
+                            && c.get("engineRev").and_then(Json::as_i64).unwrap_or(0) >= 6
+                        {
+                            add_once(&mut controllers, channel_name(c, channel as usize));
+                        }
+                    }
+                } else if track >= 0 && slot >= 0 {
+                    let e = root
+                        .get("mixer")
+                        .and_then(Json::as_array)
+                        .and_then(|m| m.get(track as usize))
+                        .and_then(|t| t.get("effects"))
+                        .and_then(Json::as_array)
+                        .and_then(|fx| fx.get(slot as usize));
+                    if let Some(e) = e {
+                        if e.get("kind").and_then(Json::as_str) == Some("peakController")
+                            && e.get("engineRev").and_then(Json::as_i64).unwrap_or(0) >= 3
+                        {
+                            let mixer = root.get("mixer").and_then(Json::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                            add_once(&mut controllers, insert_name_from_slice(mixer, track as usize));
+                        }
+                    }
+                }
+            }
+        }
+        if !controllers.is_empty() {
+            lost.push(Loss {
+                text: "Peak and Envelope Controller links set their targets from the start in this release, before the controller has sent a value: {0}",
+                detail: list_of(&controllers),
+                sound: true,
+            });
+        }
+        for_each_effect_mut(root, |e, _where| {
+            if e.get("engineRev").and_then(Json::as_i64).is_some_and(|v| v > 2) {
+                e.set("engineRev", Json::Number(2.0));
+            }
+        });
+    }
+
+    // round 190qz-khs: laws 53 … 56 (0.1.31 reads codes up to 49; 50 … 52 are cut above)
+    {
+        let mut khs = Vec::new();
+        for_each_effect_mut(root, |e, where_| {
+            let Some(params) = e.get("params").and_then(Json::as_array) else {
+                return;
+            };
+            if e.get("kind").and_then(Json::as_str) != Some("effector") || params.len() <= KHS_LAW_PARAM {
+                return;
+            }
+            let law = khs_law_of(params[KHS_LAW_PARAM].as_f64().unwrap_or(0.0));
+            if law != KHS_RING_MOD2 && law != KHS_FORMANT && law != KHS_DELAY && law != KHS_CLIPPER {
+                return;
+            }
+            add_once(&mut khs, where_.to_owned());
+            if law == KHS_RING_MOD2 && params.len() > KHS_VALUE_PARAM {
+                let hz = params[KHS_VALUE_PARAM].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) * 32768.0;
+                if let Some(params) = e.get_mut("params").and_then(Json::as_array_mut) {
+                    params[KHS_LAW_PARAM] = Json::Number(khs_law_value(KHS_RING_MOD));
+                    params[KHS_VALUE_PARAM] = Json::Number(khs_ring_hz_value(hz));
+                }
+                return;
+            }
+            if let Some(params) = e.get_mut("params").and_then(Json::as_array_mut) {
+                params.truncate(KHS_LAW_PARAM);
+            }
+        });
+        if !khs.is_empty() {
+            lost.push(Loss {
+                text: "Effector's newer Kilohearts laws (the kHs Ring Mod's oversampled path; the kHs Formant Filter, kHs Delay and kHs Clipper stand-ins) play the earlier Ring Mod law and Effector's own Vowel, Delay and Distort: {0}",
+                detail: list_of(&khs),
+                sound: true,
+            });
+        }
+    }
+
+    for_each_channel_mut(root, |c, _i| {
+        if c.get("engineRev").and_then(Json::as_i64).is_some_and(|v| v > 3) {
+            c.set("engineRev", Json::Number(3.0));
+        }
+    });
+}
+
+/// 0.1.31 -> 0.1.30 step, the Piano roll's key markers (`keyMarkersFor0130` in `ProjectDowngrade.cpp`): the keys
+/// go, the marker names stay.
+pub fn key_markers_for_0130(root: &mut Json, lost: &mut Vec<Loss>) {
+    let mut key_markers = 0i32;
+    if let Some(patterns) = root.get_mut("patterns").and_then(Json::as_array_mut) {
+        for p in patterns.iter_mut() {
+            if p.as_object().is_none() {
+                continue;
+            }
+            if let Some(keys) = p.get("markerKeys").and_then(Json::as_array) {
+                key_markers += keys.len() as i32;
+            }
+            drop_key(p, "markerKeys");
+        }
+    }
+    if key_markers > 0 {
+        lost.push(Loss {
+            text: "{0} key marker(s) in the Piano roll keep their names but not their keys (the rows show the Piano roll's own scale)",
+            detail: key_markers.to_string(),
+            sound: false,
+        });
+    }
+}
+
+/// 0.1.31 -> 0.1.30 step, JSFX (`jsfxFor0130` in `ProjectDowngrade.cpp`, round 190pj / issue #241): 0.1.30 has no
+/// JSFX format, so a JSFX slot becomes empty (a switched-off Utility on an insert, an empty Sampler on a channel).
+pub fn jsfx_for_0130(root: &mut Json, lost: &mut Vec<Loss>) {
+    let is_jsfx = |plugin: &Json| plugin.get("id").and_then(Json::as_str).is_some_and(|id| id.starts_with("JSFX-"));
+    fn empty(e: &mut Json) {
+        e.set("kind", Json::String("utility".to_owned()));
+        e.set("on", Json::Bool(false));
+        e.set("params", Json::Array(Vec::new()));
+        for gone in ["plugin", "mix", "engineRev", "displayView", "abOther", "abB", "ara"] {
+            drop_key(e, gone);
+        }
+    }
+    let mut where_list = Vec::new();
+    let mut to_detach = Vec::new();
+    if let Some(mixer) = root.get_mut("mixer").and_then(Json::as_array_mut) {
+        let names: Vec<String> = (0..mixer.len()).map(|t| insert_name_from_slice(mixer, t)).collect();
+        for (t, track) in mixer.iter_mut().enumerate() {
+            if let Some(fx) = track.get_mut("effects").and_then(Json::as_array_mut) {
+                for (s, e) in fx.iter_mut().enumerate() {
+                    if e.get("kind").and_then(Json::as_str) == Some("plugin")
+                        && e.get("plugin").is_some_and(|p| is_jsfx(p))
+                    {
+                        add_once(&mut where_list, format!("{} \u{203a} {}", names[t], s + 1));
+                        empty(e);
+                        to_detach.push((t as i32, s as i32));
+                    }
+                }
+            }
+        }
+    }
+    for (t, s) in to_detach {
+        detach_targets(root, t, s);
+    }
+    // inside Patchers and racks (the mixer's own slots are done above)
+    for_each_effect_mut(root, |e, in_| {
+        if e.get("kind").and_then(Json::as_str) == Some("plugin") && e.get("plugin").is_some_and(|p| is_jsfx(p)) {
+            add_once(&mut where_list, in_.to_owned());
+            empty(e);
+        }
+    });
+    for_each_channel_mut(root, |c, i| {
+        if c.get("instrument").and_then(Json::as_str) != Some("plugin") || !c.get("plugin").is_some_and(|p| is_jsfx(p)) {
+            return;
+        }
+        add_once(&mut where_list, channel_name(c, i));
+        c.set("instrument", Json::String("sampler".to_owned()));
+        drop_key(c, "plugin");
+        drop_key(c, "pluginState");
+        drop_key(c, "samplePath");
+    });
+    if !where_list.is_empty() {
+        lost.push(Loss {
+            text: "JSFX scripts are not in this release: their slots become empty (a switched-off Utility on an insert, an empty Sampler on a channel): {0}",
+            detail: list_of(&where_list),
+            sound: true,
+        });
+    }
+}
+
+/// 0.1.32 -> 0.1.31 step, the note part (`noteRepeatsFor0131` in `ProjectDowngrade.cpp`): a note's ratchets become
+/// their strikes as notes of their own, and a Condition (which 0.1.31 cannot keep) is dropped.
+pub fn note_repeats_for_0131(root: &mut Json, lost: &mut Vec<Loss>) {
+    use lynx_core::song::noterepeat::{for_each_strike, strike_gain, strike_velocity, MAX_RATCHETS};
+    use lynx_core::song::note::Note;
+
+    let mut ratcheted = 0i32;
+    let mut conditioned = 0i32;
+    if let Some(patterns) = root.get_mut("patterns").and_then(Json::as_array_mut) {
+        for p in patterns.iter_mut() {
+            let Some(notes) = p.get_mut("notes").and_then(Json::as_array_mut) else {
+                continue;
+            };
+            let mut split = false;
+            let mut out = Vec::new();
+            for mut n in notes.drain(..) {
+                let Some(fields) = n.as_array_mut() else {
+                    out.push(n);
+                    continue;
+                };
+                if fields.len() <= 21 {
+                    out.push(n);
+                    continue;
+                }
+                let ratchets = fields[21].as_i64().unwrap_or(0).clamp(0, i64::from(MAX_RATCHETS)) as i32;
+                let bend = fields.get(22).and_then(Json::as_f64).unwrap_or(0.0) as f32;
+                let condition = fields.get(23).and_then(Json::as_i64).unwrap_or(0) as i32;
+                let cycle = fields.get(24).and_then(Json::as_i64).unwrap_or(0) as i32;
+                if condition != 0 || cycle > 1 {
+                    conditioned += 1;
+                }
+                fields.truncate(21);
+                let start = fields[0].as_i64().unwrap_or(0);
+                let length = fields[1].as_i64().unwrap_or(0);
+                if ratchets <= 1 || fields[20].as_i64().unwrap_or(0) != 0 || length < i64::from(ratchets) {
+                    out.push(n);
+                    continue;
+                }
+                ratcheted += 1;
+                split = true;
+                let shape = Note { ratchets, ratchet_velocity: bend, ..Note::default() };
+                let velocity = fields[4].as_f64().unwrap_or(0.0) as f32;
+                let original_velocity = fields[4].clone();
+                for_each_strike(
+                    &shape,
+                    start,
+                    length,
+                    |at, strike_length, k| {
+                        let mut strike = Json::Array(fields.clone());
+                        let f = strike.as_array_mut().unwrap();
+                        f[0] = Json::Number(at as f64);
+                        f[1] = Json::Number(strike_length as f64);
+                        let v = strike_velocity(velocity, strike_gain(&shape, k, ratchets));
+                        f[4] = if v == velocity {
+                            original_velocity.clone()
+                        } else {
+                            Json::Number((v * 1000.0).round() as i64 as f64 / 1000.0)
+                        };
+                        out.push(strike);
+                    },
+                    4096,
+                    -1,
+                );
+            }
+            if split {
+                out.sort_by(|a, b| {
+                    let at = |v: &Json| v.as_array().and_then(|f| f.first()).and_then(Json::as_i64).unwrap_or(0);
+                    at(a).cmp(&at(b))
+                });
+            }
+            // Without a split the array keeps its order and the notes' own truncation, as the C++ edits in place.
+            *notes = out;
+        }
+    }
+    if ratcheted > 0 {
+        lost.push(Loss {
+            text: "{0} note(s) with ratchets become their strikes as notes of their own (the sound is the same)",
+            detail: ratcheted.to_string(),
+            sound: false,
+        });
+    }
+    if conditioned > 0 {
+        lost.push(Loss {
+            text: "{0} note(s) with a Condition (first pass, fill, cycle) play on every pass in this release",
+            detail: conditioned.to_string(),
+            sound: true,
+        });
+    }
+}
+
+/// 0.1.32 -> 0.1.31 step, the slot part (`slotsFor0131` in `ProjectDowngrade.cpp`): a 0.1.31 insert holds 10
+/// effect slots, so the effects in the rows past 10 are left out and their automation is detached.
+pub fn slots_for_0131(root: &mut Json, lost: &mut Vec<Loss>) {
+    const OLD_SLOTS: usize = 10;
+    let mut where_list = Vec::new();
+    let mut to_detach = Vec::new();
+    if let Some(mixer) = root.get_mut("mixer").and_then(Json::as_array_mut) {
+        let names: Vec<String> = (0..mixer.len()).map(|t| insert_name_from_slice(mixer, t)).collect();
+        for (t, track) in mixer.iter_mut().enumerate() {
+            if track.as_object().is_none() {
+                continue;
+            }
+            drop_key(track, "slotRows");
+            let Some(fx) = track.get_mut("effects").and_then(Json::as_array_mut) else {
+                continue;
+            };
+            // the rows as LYNX places them (core/MixerOps.cpp effectRows): rising, an effect without a row follows
+            // the one before; never past the last slot
+            let n = fx.len();
+            let mut rows = vec![0i32; n];
+            let mut previous = -1i32;
+            for (i, effect) in fx.iter().enumerate() {
+                let wanted = if effect.as_object().is_some() {
+                    effect.get("row").and_then(Json::as_i64).map_or(-1, |r| r as i32)
+                } else {
+                    -1
+                };
+                previous = if wanted > previous { wanted } else { previous + 1 };
+                rows[i] = previous;
+            }
+            for i in (0..n).rev() {
+                rows[i] = rows[i].min(if i == n - 1 { MAX_EFFECT_SLOTS as i32 - 1 } else { rows[i + 1] - 1 });
+            }
+            let mut keep = n;
+            for i in 0..n {
+                if rows[i] >= OLD_SLOTS as i32 {
+                    keep = i;
+                    break;
+                }
+            }
+            for i in keep..n {
+                where_list.push(format!("{} \u{203a} {}", names[t], rows[i] + 1));
+                to_detach.push((t as i32, i as i32));
+            }
+            fx.truncate(keep);
+        }
+    }
+    for (t, s) in to_detach {
+        detach_targets(root, t, s);
+    }
+    if !where_list.is_empty() {
+        lost.push(Loss {
+            text: "This release holds 10 effect slots per insert: the effects in the slots past 10 are left out: {0}",
+            detail: list_of(&where_list),
+            sound: true,
+        });
+    }
+}
+
+/// 0.1.28 -> 0.1.27 step (`toRelease0127` in `ProjectDowngrade.cpp`).
+pub fn to_release_0127(root: &mut Json, lost: &mut Vec<Loss>) {
+    if root.as_object().is_none() {
+        return;
+    }
+
+    // the effect 0.1.28 added (Anvil Bus, round 190fk)
+    flatten_effects(
+        root,
+        &["anvilBus"],
+        "Anvil Bus is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})",
+        lost,
+    );
+
+    // channels
+    {
+        let mut cut = Vec::new();
+        let mut pads = Vec::new();
+        let mut warp = Vec::new();
+        let mut frozen = Vec::new();
+        let mut beats = Vec::new();
+        let mut soundfonts = Vec::new();
+        let mut scales = false;
+        for_each_channel_mut(root, |c, i| {
+            let name = channel_name(c, i);
+            let cut_others = drop_key(c, "cutOthersOnly");
+            let cut_end = drop_key(c, "cutAtNoteEnd");
+            if cut_others | cut_end {
+                cut.push(name.clone());
+            }
+            scales = drop_key(c, "editorScale") || scales;
+            if drop_key(c, "simplePad") {
+                pads.push(name.clone());
+            }
+            if drop_key(c, "trackFreeze") {
+                frozen.push(name.clone());
+            }
+            if let Some(sampler) = c.get_mut("samplerSettings").and_then(Json::as_object_mut) {
+                if let Some(pos) = sampler.iter().position(|(k, _)| k == "warpModes") {
+                    sampler.remove(pos);
+                    warp.push(name.clone());
+                }
+                let stretch = sampler.iter().find(|(k, _)| k == "stretchMethod").and_then(|(_, v)| v.as_i64());
+                if stretch == Some(3) {
+                    beats.push(name.clone());
+                }
+            }
+            if c.get("instrument").and_then(Json::as_str) == Some("soundfont") {
+                soundfonts.push(name);
+            }
+        });
+        if !cut.is_empty() {
+            lost.push(Loss {
+                text: "Cut group modes (\"Cut others only\", \"Cut at the note's end\"): {0}",
+                detail: list_of(&cut),
+                sound: true,
+            });
+        }
+        if !pads.is_empty() {
+            lost.push(Loss {
+                text: "Simple workflow pad settings (mode, tone, release, group): {0}",
+                detail: list_of(&pads),
+                sound: true,
+            });
+        }
+        if !warp.is_empty() {
+            lost.push(Loss {
+                text: "Warp mode settings (Preserve, loop mode, grain sizes) go back to their defaults: {0}",
+                detail: list_of(&warp),
+                sound: true,
+            });
+        }
+        if !frozen.is_empty() {
+            lost.push(Loss {
+                text: "Freeze Track: these channels play live again (the same sound, more CPU): {0}",
+                detail: list_of(&frozen),
+                sound: false,
+            });
+        }
+        if scales {
+            lost.push(Loss { text: "Plugin window sizes (Scale)", detail: String::new(), sound: false });
+        }
+        if drop_key(root, "beatsLaw190gx") && !beats.is_empty() {
+            lost.push(Loss {
+                text: "Beats warping uses this release's older (Classic) law: {0}",
+                detail: list_of(&beats),
+                sound: true,
+            });
+        }
+        if drop_key(root, "sfModBase190he") && !soundfonts.is_empty() {
+            lost.push(Loss {
+                text: "Soundfont modulation knobs centre at this release's older value: {0}",
+                detail: list_of(&soundfonts),
+                sound: true,
+            });
+        }
+    }
+
+    // clips: index 24 (a Playlist clip's groove, round 190fm) and 25 (its envelopes, round 190gi) are new
+    {
+        let mut grooves = 0i32;
+        let mut envelopes = 0i32;
+        for_each_clip_mut(root, |clip| {
+            if clip.len() > 24 && clip[24].as_i64().unwrap_or(0) != 0 {
+                grooves += 1;
+            }
+            if clip.len() > 25 && clip[25].as_i64().unwrap_or(0) >= 0 {
+                envelopes += 1;
+            }
+            if clip.len() > 24 {
+                clip.truncate(24);
+            }
+        });
+        if drop_key(root, "clipEnvelopes") && envelopes > 0 {
+            lost.push(Loss {
+                text: "{0} audio clip envelope(s): those clips play at their own level and pan",
+                detail: envelopes.to_string(),
+                sound: true,
+            });
+        }
+        if grooves > 0 {
+            lost.push(Loss {
+                text: "{0} Playlist clip groove(s): those clips play straight",
+                detail: grooves.to_string(),
+                sound: true,
+            });
+        }
+    }
+
+    // automation clips with several target links (round 190gw): 0.1.27 drives the first one, 1:1
+    {
+        let mut linked = Vec::new();
+        if let Some(automations) = root.get_mut("automations").and_then(Json::as_array_mut) {
+            for a in automations.iter_mut() {
+                if a.as_object().is_none() {
+                    continue;
+                }
+                let links = a.get("links").cloned().unwrap_or(Json::Null);
+                let link_items = links.as_array();
+                let formula = link_items
+                    .and_then(|l| l.first())
+                    .and_then(Json::as_array)
+                    .and_then(|l| l.get(4))
+                    .map(var_to_string)
+                    .unwrap_or_default();
+                let link_count = link_items.map_or(0, Vec::len);
+                if drop_key(a, "links") && (link_count > 1 || !formula.is_empty()) {
+                    let name = a.get("name").map(var_to_string).unwrap_or_default();
+                    linked.push(format!("\"{name}\""));
+                }
+            }
+        }
+        if !linked.is_empty() {
+            lost.push(Loss {
+                text: "Automation clips with several targets or a formula drive only their first target, 1:1: {0}",
+                detail: list_of(&linked),
+                sound: true,
+            });
+        }
+    }
+
+    // the song
+    if let Some(unit) = root.get("beatUnit").and_then(Json::as_i64) {
+        drop_key(root, "beatUnit");
+        lost.push(Loss {
+            text: "The time signature's beat unit: n/{0} becomes n/4",
+            detail: unit.to_string(),
+            sound: true,
+        });
+    }
+    if drop_key(root, "linkTracksToMixer") {
+        lost.push(Loss {
+            text: "\"Link Playlist tracks to mixer tracks\" (a setting)",
+            detail: String::new(),
+            sound: false,
+        });
+    }
+    if drop_key(root, "midiGenerate") {
+        lost.push(Loss { text: "MIDI generator settings", detail: String::new(), sound: false });
+    }
+    if drop_key(root, "playlistRowHeight") {
+        lost.push(Loss { text: "The Playlist's row height", detail: String::new(), sound: false });
+    }
+}
+
 /// Runs the downgrade steps for `"0.1.33"` or `"0.1.32"` on `project_json` and stamps `savedBy` / `copiedFrom`.
 /// Returns an error for unknown releases or releases older than `"0.1.32"` (whose steps are not yet ported).
 pub fn for_release_through_0132(project_json: &str, release: &str) -> Copy {
@@ -1255,6 +2053,17 @@ pub fn for_release_through_0132(project_json: &str, release: &str) -> Copy {
         root.set("copiedFrom", Json::String(from));
     }
     Copy { ok: true, error: String::new(), json: root.to_text(), lost }
+}
+
+/// The full C++ chain: runs every step from the newest release down to `release` and stamps the
+/// copy as that release's own file. This is `forRelease` in `ProjectDowngrade.cpp`.
+pub fn for_release(project_json: &str, release: &str) -> Copy {
+    chain::copy_for_release_json(project_json, release)
+}
+
+/// The releases `for_release` accepts, newest first (the C++ `steps` order).
+pub fn releases() -> Vec<&'static str> {
+    chain::releases()
 }
 
 #[cfg(test)]
@@ -1600,4 +2409,722 @@ mod tests {
         assert!(!slot0.has("title"));
         assert_eq!(slot0.get("on").and_then(Json::as_bool), Some(false));
     }
+
+    // Derived from src/ProjectDowngrade.cpp's 0.1.27 step: the 0.1.28 additions are dropped or flattened, with one
+    // loss line per kind that plays differently.
+    #[test]
+    fn to_release_0127_drops_the_0128_additions() {
+        let clip = |groove: f64, envelope: f64| {
+            Json::Array(vec![
+                Json::Number(0.0),
+                Json::Number(10.0),
+                Json::Number(1.0),
+                Json::Number(60.0),
+                Json::Number(0.8),
+                Json::Number(0.5),
+                Json::Number(0.0),
+                Json::Bool(false),
+                Json::Bool(false),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.5),
+                Json::Number(0.5),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(0.0),
+                Json::Number(groove),
+                Json::Number(envelope),
+                Json::Bool(true),
+            ])
+        };
+        let mut doc = Json::Object(vec![
+            ("savedBy".into(), Json::String("0.1.30".into())),
+            ("beatUnit".into(), Json::Number(8.0)),
+            ("linkTracksToMixer".into(), Json::Bool(true)),
+            ("midiGenerate".into(), Json::Object(vec![])),
+            ("playlistRowHeight".into(), Json::Number(20.0)),
+            ("beatsLaw190gx".into(), Json::Bool(true)),
+            ("sfModBase190he".into(), Json::Bool(true)),
+            ("clipEnvelopes".into(), Json::Bool(true)),
+            (
+                "playlist".into(),
+                Json::Array(vec![clip(2.0, 0.0), clip(0.0, -1.0)]),
+            ),
+            (
+                "channels".into(),
+                Json::Array(vec![
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Kick".into())),
+                        ("instrument".into(), Json::String("sampler".into())),
+                        ("cutOthersOnly".into(), Json::Bool(true)),
+                        ("cutAtNoteEnd".into(), Json::Bool(false)),
+                        ("editorScale".into(), Json::Number(1.0)),
+                        ("simplePad".into(), Json::Object(vec![])),
+                        ("trackFreeze".into(), Json::Bool(true)),
+                        (
+                            "samplerSettings".into(),
+                            Json::Object(vec![
+                                ("warpModes".into(), Json::Number(1.0)),
+                                ("stretchMethod".into(), Json::Number(3.0)),
+                            ]),
+                        ),
+                    ]),
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Font".into())),
+                        ("instrument".into(), Json::String("soundfont".into())),
+                    ]),
+                ]),
+            ),
+            (
+                "automations".into(),
+                Json::Array(vec![
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Two targets".into())),
+                        (
+                            "links".into(),
+                            Json::Array(vec![
+                                Json::Array(vec![Json::String("x".into()), Json::Number(1.0)]),
+                                Json::Array(vec![Json::String("y".into())]),
+                            ]),
+                        ),
+                    ]),
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Formula".into())),
+                        (
+                            "links".into(),
+                            Json::Array(vec![Json::Array(vec![
+                                Json::String("x".into()),
+                                Json::Number(1.0),
+                                Json::Number(2.0),
+                                Json::Number(3.0),
+                                Json::String("a*2".into()),
+                            ])]),
+                        ),
+                    ]),
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Plain".into())),
+                        ("links".into(), Json::Array(vec![Json::Array(vec![Json::String("x".into())])])),
+                    ]),
+                ]),
+            ),
+            (
+                "mixer".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("name".into(), Json::String("Master".into())),
+                    (
+                        "effects".into(),
+                        Json::Array(vec![Json::Object(vec![
+                            ("kind".into(), Json::String("anvilBus".into())),
+                            ("on".into(), Json::Bool(true)),
+                            ("row".into(), Json::Number(0.0)),
+                            ("params".into(), Json::Array(vec![])),
+                        ])]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0127(&mut doc, &mut lost);
+
+        let texts: Vec<&str> = lost.iter().map(|l| l.text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Anvil Bus is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})",
+                "Cut group modes (\"Cut others only\", \"Cut at the note's end\"): {0}",
+                "Simple workflow pad settings (mode, tone, release, group): {0}",
+                "Warp mode settings (Preserve, loop mode, grain sizes) go back to their defaults: {0}",
+                "Freeze Track: these channels play live again (the same sound, more CPU): {0}",
+                "Plugin window sizes (Scale)",
+                "Beats warping uses this release's older (Classic) law: {0}",
+                "Soundfont modulation knobs centre at this release's older value: {0}",
+                "{0} audio clip envelope(s): those clips play at their own level and pan",
+                "{0} Playlist clip groove(s): those clips play straight",
+                "Automation clips with several targets or a formula drive only their first target, 1:1: {0}",
+                "The time signature's beat unit: n/{0} becomes n/4",
+                "\"Link Playlist tracks to mixer tracks\" (a setting)",
+                "MIDI generator settings",
+                "The Playlist's row height",
+            ]
+        );
+        assert_eq!(lost[1].detail, "\"Kick\"");
+        assert_eq!(lost[8].detail, "1"); // only the second clip has an envelope (index 25 >= 0)
+        assert_eq!(lost[9].detail, "1"); // only the first clip has a groove
+        assert_eq!(lost[10].detail, "\"Two targets\", \"Formula\"");
+        assert_eq!(lost[11].detail, "8");
+        assert!(lost[0].sound && lost[1].sound && !lost[4].sound && !lost[5].sound && !lost[12].sound);
+
+        let root = doc;
+        assert!(!root.has("beatUnit") && !root.has("linkTracksToMixer") && !root.has("midiGenerate"));
+        assert!(!root.has("playlistRowHeight") && !root.has("beatsLaw190gx") && !root.has("sfModBase190he"));
+        assert!(!root.has("clipEnvelopes"));
+        assert_eq!(root.get("playlist").unwrap().as_array().unwrap()[0].as_array().unwrap().len(), 24);
+        let channel = &root.get("channels").unwrap().as_array().unwrap()[0];
+        assert!(!channel.has("cutOthersOnly") && !channel.has("cutAtNoteEnd") && !channel.has("editorScale"));
+        assert!(!channel.has("simplePad") && !channel.has("trackFreeze"));
+        assert!(!channel.get("samplerSettings").unwrap().has("warpModes"));
+        let slot = &root.get("mixer").unwrap().as_array().unwrap()[0].get("effects").unwrap().as_array().unwrap()[0];
+        assert_eq!(slot.get("kind").and_then(Json::as_str), Some("utility"));
+        assert_eq!(slot.get("on").and_then(Json::as_bool), Some(false));
+        assert_eq!(slot.get("row").and_then(Json::as_i64), Some(0));
+        assert!(!slot.has("params"));
+        assert!(root.get("automations").unwrap().as_array().unwrap().iter().all(|a| !a.has("links")));
+    }
+
+    // The rest of the 0.1.31 step: newer automation targets, Kilohearts laws, engineRev 5/6 behaviour and the
+    // engine revision caps.
+    #[test]
+    fn to_release_0131_reports_the_newer_behaviour() {
+        let params = |law: f64, value: f64| {
+            let mut p = vec![Json::Number(0.0); 20];
+            p[12] = Json::Number(law);
+            p[13] = Json::Number(value);
+            Json::Array(p)
+        };
+        let mut doc = Json::Object(vec![
+            (
+                "channels".into(),
+                Json::Array(vec![
+                    Json::Object(vec![("name".into(), Json::String("Osc".into())), ("instrument".into(), Json::String("threeosc".into())), ("engineRev".into(), Json::Number(4.0))]),
+                    Json::Object(vec![("name".into(), Json::String("Ctl".into())), ("instrument".into(), Json::String("controller".into())), ("engineRev".into(), Json::Number(6.0))]),
+                    Json::Object(vec![("name".into(), Json::String("Font".into())), ("instrument".into(), Json::String("soundfont".into())), ("engineRev".into(), Json::Number(5.0))]),
+                    Json::Object(vec![("name".into(), Json::String("Bass".into())), ("instrument".into(), Json::String("boobass".into())), ("engineRev".into(), Json::Number(5.0))]),
+                    Json::Object(vec![("name".into(), Json::String("Plain".into())), ("instrument".into(), Json::String("sampler".into())), ("engineRev".into(), Json::Number(8.0))]),
+                ]),
+            ),
+            (
+                "mixer".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("name".into(), Json::String("Master".into())),
+                    (
+                        "effects".into(),
+                        Json::Array(vec![
+                            Json::Object(vec![("kind".into(), Json::String("effector".into())), ("params".into(), params(50.0 / 64.0, 0.0))]),
+                            Json::Object(vec![("kind".into(), Json::String("effector".into())), ("params".into(), params(52.0 / 64.0, 0.0))]),
+                            Json::Object(vec![("kind".into(), Json::String("effector".into())), ("params".into(), params(53.0 / 64.0, 0.5))]),
+                            Json::Object(vec![
+                                ("kind".into(), Json::String("peakController".into())),
+                                ("engineRev".into(), Json::Number(3.0)),
+                                ("params".into(), Json::Array(vec![])),
+                            ]),
+                        ]),
+                    ),
+                ])]),
+            ),
+            (
+                "automations".into(),
+                Json::Array(vec![
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Pitch clip".into())),
+                        ("target".into(), Json::Array(vec![Json::String("channelParam".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(f64::from(CHANNEL_PITCH_PARAM))])),
+                    ]),
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Osc clip".into())),
+                        ("target".into(), Json::Array(vec![Json::String("channelParam".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(1.0)])),
+                    ]),
+                    Json::Object(vec![("source".into(), Json::Array(vec![Json::Number(0.0), Json::Number(0.0), Json::Number(0.0), Json::Number(1.0)]))]),
+                    Json::Object(vec![("source".into(), Json::Array(vec![Json::Number(0.0), Json::Number(3.0), Json::Number(0.0), Json::Number(-1.0)]))]),
+                ]),
+            ),
+            (
+                "patterns".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("name".into(), Json::String("Pat".into())),
+                    (
+                        "events".into(),
+                        Json::Array(vec![
+                            Json::Object(vec![("target".into(), Json::Array(vec![Json::String("channelParam".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(f64::from(CHANNEL_PITCH_PARAM))]))]),
+                            Json::Object(vec![("target".into(), Json::Array(vec![Json::String("channelParam".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(1.0)]))]),
+                        ]),
+                    ),
+                    (
+                        "notes".into(),
+                        Json::Array(vec![
+                            Json::Array(vec![Json::Number(0.0), Json::Number(100.0), Json::Number(2.0), Json::Number(60.0), Json::Number(0.5), Json::Number(0.0), Json::Number(0.0), Json::Bool(false), Json::Bool(true)]),
+                            Json::Array(vec![Json::Number(0.0), Json::Number(100.0), Json::Number(3.0), Json::Number(60.0), Json::Number(0.5), Json::Number(0.0), Json::Number(0.0), Json::Bool(false), Json::Bool(true)]),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0131(&mut doc, &mut lost);
+        let texts: Vec<&str> = lost.iter().map(|l| l.text).collect();
+        assert_eq!(texts.len(), 9, "{texts:?}");
+        assert!(texts[0].starts_with("Automation of a channel's Pitch knob"));
+        assert!(texts[1].starts_with("Automation of 3x Osc's parameters"));
+        assert!(texts[2].starts_with("Effector's newer Kilohearts laws (the Comb Filter"));
+        assert!(texts[3].starts_with("Effector's Kilohearts Flanger and Dual Delay laws"));
+        assert!(texts[4].starts_with("Slide notes move only the pitch"));
+        assert!(texts[5].starts_with("SoundFont channels play low velocities"));
+        assert!(texts[6].starts_with("BooBass plays every note at full level"));
+        assert!(texts[7].starts_with("Peak and Envelope Controller links"));
+        assert!(texts[8].starts_with("Effector's newer Kilohearts laws (the kHs Ring Mod"));
+
+        let mixer = doc.get("mixer").unwrap().as_array().unwrap();
+        let fx = mixer[0].get("effects").unwrap().as_array().unwrap();
+        assert_eq!(fx[0].get("params").unwrap().as_array().unwrap().len(), 12);
+        assert_eq!(fx[1].get("params").unwrap().as_array().unwrap().len(), 12);
+        let ring = fx[2].get("params").unwrap().as_array().unwrap();
+        assert_eq!(ring[12], Json::Number(0.125));
+        assert!(ring[13].as_f64().unwrap() > 0.5);
+        assert_eq!(fx[3].get("engineRev").and_then(Json::as_i64), Some(2));
+        for c in doc.get("channels").unwrap().as_array().unwrap() {
+            assert_eq!(c.get("engineRev").and_then(Json::as_i64), Some(3));
+        }
+    }
+
+    // Round 190nu: the Piano roll's key markers keep their names, not their keys.
+    #[test]
+    fn key_markers_for_0130_drops_the_keys() {
+        let mut doc = Json::Object(vec![(
+            "patterns".into(),
+            Json::Array(vec![Json::Object(vec![
+                ("name".into(), Json::String("Pat".into())),
+                ("markerKeys".into(), Json::Array(vec![Json::Number(0.0), Json::Number(3.0)])),
+            ])]),
+        )]);
+        let mut lost = Vec::new();
+        key_markers_for_0130(&mut doc, &mut lost);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "2");
+        assert!(!lost[0].sound);
+        assert!(!doc.get("patterns").unwrap().as_array().unwrap()[0].has("markerKeys"));
+    }
+
+    // Round 190pj (issue #241): a JSFX slot becomes empty; a channel becomes an empty Sampler.
+    #[test]
+    fn jsfx_for_0130_empties_jsfx_slots_and_channels() {
+        let plugin = |id: &str| Json::Object(vec![("id".into(), Json::String(id.into()))]);
+        let mut doc = Json::Object(vec![
+            (
+                "mixer".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("name".into(), Json::String("Master".into())),
+                    (
+                        "effects".into(),
+                        Json::Array(vec![
+                            Json::Object(vec![
+                                ("kind".into(), Json::String("plugin".into())),
+                                ("plugin".into(), plugin("JSFX-1")),
+                                ("engineRev".into(), Json::Number(1.0)),
+                                ("params".into(), Json::Array(vec![Json::Number(1.0)])),
+                            ]),
+                            Json::Object(vec![
+                                ("kind".into(), Json::String("plugin".into())),
+                                ("plugin".into(), plugin("VST-2")),
+                                ("params".into(), Json::Array(vec![])),
+                            ]),
+                        ]),
+                    ),
+                ])]),
+            ),
+            (
+                "channels".into(),
+                Json::Array(vec![
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Gen".into())),
+                        ("instrument".into(), Json::String("plugin".into())),
+                        ("plugin".into(), plugin("JSFX-2")),
+                        ("pluginState".into(), Json::String("state".into())),
+                        ("samplePath".into(), Json::String("sample.wav".into())),
+                        (
+                            "patcher".into(),
+                            Json::Object(vec![(
+                                "nodes".into(),
+                                Json::Array(vec![Json::Object(vec![(
+                                    "effect".into(),
+                                    Json::Object(vec![
+                                        ("kind".into(), Json::String("plugin".into())),
+                                        ("plugin".into(), plugin("JSFX-3")),
+                                        ("params".into(), Json::Array(vec![])),
+                                    ]),
+                                )])]),
+                            )]),
+                        ),
+                    ]),
+                    Json::Object(vec![
+                        ("name".into(), Json::String("Keep".into())),
+                        ("instrument".into(), Json::String("plugin".into())),
+                        ("plugin".into(), plugin("VST-3")),
+                    ]),
+                ]),
+            ),
+            (
+                "automations".into(),
+                Json::Array(vec![Json::Object(vec![(
+                    "target".into(),
+                    Json::Array(vec![Json::String("effectParam".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(1.0)]),
+                )])]),
+            ),
+        ]);
+        let mut lost = Vec::new();
+        jsfx_for_0130(&mut doc, &mut lost);
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].sound);
+        assert_eq!(lost[0].detail, "#0 \"Master\" \u{203a} 1, Patcher, \"Gen\"");
+        let fx = doc.get("mixer").unwrap().as_array().unwrap()[0].get("effects").unwrap().as_array().unwrap();
+        assert_eq!(fx[0].get("kind").and_then(Json::as_str), Some("utility"));
+        assert_eq!(fx[0].get("on").and_then(Json::as_bool), Some(false));
+        assert!(!fx[0].has("plugin") && !fx[0].has("engineRev"));
+        assert_eq!(fx[0].get("params").unwrap().as_array().unwrap().len(), 0);
+        assert_eq!(fx[1].get("kind").and_then(Json::as_str), Some("plugin"));
+        let channels = doc.get("channels").unwrap().as_array().unwrap();
+        assert_eq!(channels[0].get("instrument").and_then(Json::as_str), Some("sampler"));
+        assert!(!channels[0].has("plugin") && !channels[0].has("pluginState") && !channels[0].has("samplePath"));
+        assert_eq!(channels[1].get("instrument").and_then(Json::as_str), Some("plugin"));
+        let nested = &channels[0].get("patcher").unwrap().get("nodes").unwrap().as_array().unwrap()[0]
+            .get("effect")
+            .unwrap();
+        assert_eq!(nested.get("kind").and_then(Json::as_str), Some("utility"));
+        assert_eq!(
+            doc.get("automations").unwrap().as_array().unwrap()[0].get("target").unwrap().as_array().unwrap()[0].as_str(),
+            Some("none")
+        );
+    }
+
+    // Round 190pm: ratchets become their strikes as notes, a Condition is dropped, FL's repeat wins.
+    #[test]
+    fn note_repeats_for_0131_splits_ratchets() {
+        let note = |start: f64, length: f64, ratchets: f64, bend: f64, condition: f64, cycle: f64, repeat: f64, fields: usize| {
+            let mut f = vec![Json::Number(0.0); fields];
+            f[0] = Json::Number(start);
+            f[1] = Json::Number(length);
+            f[2] = Json::Number(1.0);
+            f[3] = Json::Number(60.0);
+            f[4] = Json::Number(0.5);
+            if fields > 20 {
+                f[20] = Json::Number(repeat);
+            }
+            if fields > 21 {
+                f[21] = Json::Number(ratchets);
+                f[22] = Json::Number(bend);
+                f[23] = Json::Number(condition);
+                f[24] = Json::Number(cycle);
+            }
+            Json::Array(f)
+        };
+        let pattern = Json::Object(vec![
+            ("name".into(), Json::String("Pat".into())),
+            (
+                "notes".into(),
+                Json::Array(vec![
+                    note(0.0, 100.0, 4.0, 0.5, 0.0, 0.0, 0.0, 25), // split into four
+                    note(10.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5),  // short: untouched
+                    note(20.0, 100.0, 4.0, 0.0, 1.0, 2.0, 1.0, 25), // FL repeat set: kept (truncated), Condition counted
+                    note(30.0, 3.0, 8.0, 0.0, 0.0, 0.0, 0.0, 25), // shorter than the ratchets: kept
+                ]),
+            ),
+        ]);
+        let mut doc = Json::Object(vec![("patterns".into(), Json::Array(vec![pattern]))]);
+        let mut lost = Vec::new();
+        note_repeats_for_0131(&mut doc, &mut lost);
+        assert_eq!(lost.len(), 2);
+        assert_eq!(lost[0].detail, "1");
+        assert!(!lost[0].sound);
+        assert_eq!(lost[1].detail, "1");
+        assert!(lost[1].sound);
+
+        let notes = doc.get("patterns").unwrap().as_array().unwrap()[0].get("notes").unwrap().as_array().unwrap();
+        // the four strikes of the first note, sorted with the other notes by start
+        assert_eq!(notes.len(), 7);
+        let starts: Vec<i64> = notes.iter().map(|n| n.as_array().unwrap()[0].as_i64().unwrap()).collect();
+        assert_eq!(starts, vec![0, 10, 20, 25, 30, 50, 75]);
+        let strikes: Vec<&Json> = notes.iter().filter(|n| n.as_array().unwrap().len() == 21 && n.as_array().unwrap()[1].as_i64() == Some(25)).collect();
+        assert_eq!(strikes.len(), 4);
+        let velocities: Vec<f64> = strikes.iter().map(|n| n.as_array().unwrap()[4].as_f64().unwrap()).collect();
+        assert_eq!(velocities, vec![0.5, 0.583, 0.667, 0.75]);
+        // every note lost the ratchet / Condition fields
+        assert!(notes.iter().all(|n| n.as_array().unwrap().len() <= 21));
+    }
+
+    // PR #260: 0.1.31 holds 10 effect slots per insert; slots past 10 are left out and their automation detached.
+    #[test]
+    fn slots_for_0131_keeps_ten_and_detaches_the_rest() {
+        let effects: Vec<Json> = (0..12)
+            .map(|i| {
+                Json::Object(vec![
+                    ("kind".into(), Json::String("utility".into())),
+                    ("params".into(), Json::Array(vec![Json::Number(i as f64)])),
+                ])
+            })
+            .collect();
+        let mut doc = Json::Object(vec![
+            (
+                "mixer".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("name".into(), Json::String("Master".into())),
+                    ("slotRows".into(), Json::Number(25.0)),
+                    ("effects".into(), Json::Array(effects)),
+                ])]),
+            ),
+            (
+                "automations".into(),
+                Json::Array(vec![
+                    Json::Object(vec![("target".into(), Json::Array(vec![
+                        Json::String("effectParam".into()),
+                        Json::Number(0.0),
+                        Json::Number(10.0),
+                        Json::Number(2.0),
+                    ]))]),
+                    Json::Object(vec![("target".into(), Json::Array(vec![
+                        Json::String("effectMix".into()),
+                        Json::Number(0.0),
+                        Json::Number(11.0),
+                        Json::Number(0.0),
+                    ]))]),
+                    Json::Object(vec![("target".into(), Json::Array(vec![
+                        Json::String("effectMix".into()),
+                        Json::Number(0.0),
+                        Json::Number(9.0),
+                        Json::Number(0.0),
+                    ]))]),
+                ]),
+            ),
+        ]);
+        let mut lost = Vec::new();
+        slots_for_0131(&mut doc, &mut lost);
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].sound);
+        assert_eq!(lost[0].detail, "#0 \"Master\" \u{203a} 11, #0 \"Master\" \u{203a} 12");
+        let track = &doc.get("mixer").unwrap().as_array().unwrap()[0];
+        assert!(!track.has("slotRows"));
+        assert_eq!(track.get("effects").unwrap().as_array().unwrap().len(), 10);
+        let autos = doc.get("automations").unwrap().as_array().unwrap();
+        assert_eq!(autos[0].get("target").unwrap().as_array().unwrap()[0].as_str(), Some("none"));
+        assert_eq!(autos[1].get("target").unwrap().as_array().unwrap()[0].as_str(), Some("none"));
+        assert_eq!(autos[2].get("target").unwrap().as_array().unwrap()[0].as_str(), Some("effectMix"));
+    }
+
+    // The keys go even when nothing is lost, so no line is written for an empty project.
+    #[test]
+    fn to_release_0127_quiet_when_nothing_plays() {
+        let mut doc = Json::Object(vec![
+            ("beatsLaw190gx".into(), Json::Bool(true)),
+            ("clipEnvelopes".into(), Json::Bool(true)),
+            (
+                "channels".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("instrument".into(), Json::String("sampler".into())),
+                    ("samplerSettings".into(), Json::Object(vec![("stretchMethod".into(), Json::Number(0.0))])),
+                ])]),
+            ),
+            ("playlist".into(), Json::Array(vec![Json::Array(vec![Json::Number(1.0)])])),
+            (
+                "automations".into(),
+                Json::Array(vec![Json::Object(vec![
+                    ("name".into(), Json::String("One".into())),
+                    ("links".into(), Json::Array(vec![Json::Array(vec![Json::String("x".into())])])),
+                ])]),
+            ),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0127(&mut doc, &mut lost);
+        assert!(lost.is_empty());
+        assert!(!doc.has("beatsLaw190gx") && !doc.has("clipEnvelopes"));
+        assert!(!doc.get("automations").unwrap().as_array().unwrap()[0].has("links"));
+    }
+
+    // --- The full chain: 0.1.30, 0.1.28 and for_release ---------------------
+
+    fn parse(text: &str) -> Json {
+        Json::parse(text).unwrap()
+    }
+
+    // Derived from ProjectDowngrade.cpp's toRelease0130 comment (round 190ni): LYNX Model is not
+    // in 0.1.30, so its channel becomes an empty Sampler and the line names it.
+    #[test]
+    fn to_release_0130_turns_lynx_model_into_an_empty_sampler() {
+        let mut root = parse(
+            r#"{"channels":[{"name":"Model","instrument":"lynxmodel","modelParams":"1 2","pluginState":"PS","samplePath":"s"}]}"#,
+        );
+        let mut lost = Vec::new();
+        chain::to_release_0130(&mut root, &mut lost);
+        let channel = &root.get("channels").unwrap().as_array().unwrap()[0];
+        assert_eq!(channel.get("instrument").and_then(Json::as_str), Some("sampler"));
+        assert!(!channel.has("modelParams") && !channel.has("pluginState") && !channel.has("samplePath"));
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].text.starts_with("LYNX Model is not in this release"));
+        assert!(lost[0].sound);
+        assert!(lost[0].detail.contains("Model"));
+    }
+
+    // Derived from the 0.1.30 Sections step (round 190ol, P1): each section becomes a plain
+    // Playlist marker at its start, named after it, and the lane goes.
+    #[test]
+    fn to_release_0130_turns_sections_into_markers() {
+        let mut root = parse(
+            r#"{"arrangements":[{"sections":[[96,0,"Chorus"],[0,0,"Intro"]],"markers":[[0,"Intro",0,4]]}]}"#,
+        );
+        let mut lost = Vec::new();
+        chain::to_release_0130(&mut root, &mut lost);
+        let arrangement = &root.get("arrangements").unwrap().as_array().unwrap()[0];
+        assert!(!arrangement.has("sections"));
+        let markers = arrangement.get("markers").unwrap().as_array().unwrap();
+        // the existing marker is not doubled; the new one is inserted in tick order
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].as_array().unwrap()[1].as_str(), Some("Intro"));
+        assert_eq!(markers[1].as_array().unwrap()[1].as_str(), Some("Chorus"));
+        assert_eq!(markers[1].as_array().unwrap()[0].as_i64(), Some(96));
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "2");
+        assert!(lost[0].text.contains("song section"));
+        assert!(!lost[0].sound);
+    }
+
+    // Derived from ProjectDowngrade.cpp's toRelease0128 comments: PDC level automation, tempo
+    // markers, and the 0.1.30 rollup (Tetra becomes an empty Sampler).
+    #[test]
+    fn to_release_0128_reports_pdc_tempo_markers_and_converts_tetra() {
+        let mut root = parse(
+            r#"{
+                "mixerLevelPdc190hq": true,
+                "automations": [
+                    {"name": "Volume", "target": ["mixerVolume", 0, 0, 0], "tempoMarkers": true,
+                     "points": [[0, 1], [4, 2], [8, 3]]},
+                    {"name": "Plain", "target": ["channelParam", 0, 0, 0]}
+                ],
+                "channels": [{"name": "Bass", "instrument": "tetra", "modelParams": "1", "pluginState": "x"}]
+            }"#,
+        );
+        let mut lost = Vec::new();
+        chain::to_release_0128(&mut root, &mut lost);
+        assert!(!root.has("mixerLevelPdc190hq"));
+        let automations = root.get("automations").unwrap().as_array().unwrap();
+        assert!(!automations[0].has("tempoMarkers"));
+        let channel = &root.get("channels").unwrap().as_array().unwrap()[0];
+        assert_eq!(channel.get("instrument").and_then(Json::as_str), Some("sampler"));
+        assert!(!channel.has("modelParams") && !channel.has("pluginState"));
+        assert!(lost.iter().any(|l| l.text.contains("Compensate fader") && l.sound));
+        assert!(lost.iter().any(|l| l.text.contains("tempo marker") && l.detail == "2" && !l.sound));
+        assert!(lost.iter().any(|l| l.text.starts_with("Tetra") && l.sound));
+    }
+
+    // forRelease runs the steps newest first and stops at the chosen release.
+    #[test]
+    fn for_release_runs_every_step_up_to_the_release() {
+        let project = r#"{
+            "savedBy": "0.1.34",
+            "beatUnit": 8,
+            "exportMarkers": true,
+            "mixerLevelPdc190hq": true,
+            "arrangements": [{"markers": [[0, "Intro", 4, 4, 2]]}],
+            "automations": [{"name": "Volume", "target": ["mixerVolume", 0, 0, 0]}],
+            "channels": [
+                {"name": "Model", "instrument": "lynxmodel"},
+                {"name": "Bass", "instrument": "tetra"}
+            ]
+        }"#;
+        let c = for_release(project, "0.1.30");
+        assert!(c.ok, "{}", c.error);
+        let root = parse(&c.json);
+        assert_eq!(root.get("savedBy").and_then(Json::as_str), Some("0.1.30"));
+        assert_eq!(root.get("copiedFrom").and_then(Json::as_str), Some("0.1.34"));
+        assert!(root.has("beatUnit"), "0.1.27's step must not run for 0.1.30");
+        let channels = root.get("channels").unwrap().as_array().unwrap();
+        assert_eq!(channels[0].get("instrument").and_then(Json::as_str), Some("sampler"));
+        assert_eq!(channels[1].get("instrument").and_then(Json::as_str), Some("tetra"));
+
+        let c = for_release(project, "0.1.27");
+        assert!(c.ok, "{}", c.error);
+        let root = parse(&c.json);
+        assert_eq!(root.get("savedBy").and_then(Json::as_str), Some("0.1.27"));
+        assert!(!root.has("beatUnit") && !root.has("exportMarkers") && !root.has("mixerLevelPdc190hq"));
+        let channels = root.get("channels").unwrap().as_array().unwrap();
+        assert_eq!(channels[1].get("instrument").and_then(Json::as_str), Some("sampler"));
+        assert!(c.lost.iter().any(|l| l.text.starts_with("Tetra")));
+        assert!(c.lost.iter().any(|l| l.text.contains("beat unit")));
+    }
+
+    #[test]
+    fn for_release_rejects_unknown_release_and_bad_json() {
+        assert!(for_release("{}", "0.0.1").error.contains("no such release"));
+        assert_eq!(for_release("{", "0.1.27").error, "not a project");
+        assert_eq!(for_release("[]", "0.1.27").error, "not a project");
+        assert_eq!(releases(), RELEASES.to_vec());
+    }
+
+    // round 190pe (P20): each track keeps the version it plays.
+    #[test]
+    fn for_release_keeps_the_active_track_version() {
+        let project = r#"{
+            "savedBy": "0.1.34",
+            "playlistTrackVersions": [
+                {"track": 0, "active": 1, "arrangement": 2, "versions": [{"name": "A"}, {"name": "B"}, {"name": "C"}]}
+            ]
+        }"#;
+        let c = for_release(project, "0.1.27");
+        assert!(c.ok, "{}", c.error);
+        let root = parse(&c.json);
+        let row = &root.get("playlistTrackVersions").unwrap().as_array().unwrap()[0];
+        let versions = row.get("versions").unwrap().as_array().unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].get("name").and_then(Json::as_str), Some("B"));
+        assert_eq!(row.get("active").and_then(Json::as_i64), Some(0));
+        assert_eq!(row.get("arrangement").and_then(Json::as_i64), Some(0));
+        assert!(c.lost.iter().any(|l| l.text.contains("track version") && l.detail == "2"));
+    }
+
+    // round 190pe (P20): the curves only the dropped versions' lanes used go with them
+    // (`trackversions::keepActiveOnly` / `Song::remove_automation`), and the later indices follow.
+    #[test]
+    fn for_release_removes_the_curves_only_dropped_versions_used() {
+        let project = r#"{
+            "savedBy": "0.1.34",
+            "automations": [
+                {"name": "dropped0"},
+                {"name": "keptLane"},
+                {"name": "dropped2"},
+                {"name": "clipUsed"}
+            ],
+            "playlistTracks": [
+                {"lanes": [[1, 0]]}
+            ],
+            "playlistTrackVersions": [
+                {"track": 0, "active": 1, "arrangement": 0, "versions": [
+                    {"name": "A", "lanes": [[0, 0]]},
+                    {"name": "B"},
+                    {"name": "C", "lanes": [[2, 0]]}
+                ]}
+            ],
+            "playlist": [[0, 0, 0, 960, 0, 2, 3]]
+        }"#;
+        let c = for_release(project, "0.1.27");
+        assert!(c.ok, "{}", c.error);
+        let root = parse(&c.json);
+        let names: Vec<&str> = root
+            .get("automations")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.get("name"))
+            .filter_map(Json::as_str)
+            .collect();
+        assert_eq!(names, ["keptLane", "clipUsed"]);
+        let lane = &root.get("playlistTracks").unwrap().as_array().unwrap()[0]
+            .get("lanes")
+            .unwrap()
+            .as_array()
+            .unwrap()[0];
+        assert_eq!(lane.as_array().unwrap()[0].as_i64(), Some(0));
+        let clip = &root.get("playlist").unwrap().as_array().unwrap()[0];
+        assert_eq!(clip.as_array().unwrap()[6].as_i64(), Some(1));
+        let versions = root.get("playlistTrackVersions").unwrap().as_array().unwrap()[0]
+            .get("versions")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].get("name").and_then(Json::as_str), Some("B"));
+    }
+
 }

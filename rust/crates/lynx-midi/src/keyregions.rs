@@ -117,7 +117,8 @@ pub fn is_minor(key: Key) -> bool {
 }
 
 pub fn contains(key: Key, midi_key: i32) -> bool {
-    let degree = ((midi_key - key.root) % 12 + 12) % 12;
+    // (i64: midi_key - root overflows i32 at the extremes; the degree is the same for every in-range key)
+    let degree = (midi_key as i64 - key.root as i64).rem_euclid(12) as i32;
     intervals(key).contains(&degree)
 }
 
@@ -481,7 +482,7 @@ impl Degrees {
         !self.steps.is_empty()
     }
     pub fn contains(&self, midi_key: i32) -> bool {
-        let d = ((midi_key - self.root) % 12 + 12) % 12;
+        let d = (midi_key as i64 - self.root as i64).rem_euclid(12) as i32;
         self.steps.contains(&d)
     }
 }
@@ -573,6 +574,105 @@ pub fn common_first() -> Vec<i32> {
         }
     }
     out
+}
+
+// --- "Guess from notes" for the project key (KeyGuess.h) --------------------------------------
+// A pitch-class histogram of every pattern note, weighted by length, scored against each common
+// scale on each of the 12 roots: the share of the notes in the scale, plus a bonus for the notes
+// on the root and its fifth. Percussion is left out: a channel that only ever plays one key is a
+// drum sound, not a pitch. Reads the song and changes nothing.
+
+// How many of the common scales are tried (Major, Minor, the pentatonics, Blues, Harmonic minor,
+// Dorian, Mixolydian, Phrygian, Lydian: the ten the Key menu lists first).
+pub const COMMON_SCALES: i32 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyGuessCandidate {
+    pub key: Key,
+    pub score: f32,
+    pub notes_in_scale: i32, // pitched notes whose key is in the scale
+    pub notes: i32,          // pitched notes counted
+}
+
+// The channels whose notes count: those with at least two different keys over the whole song.
+pub fn pitched_channels(song: &Song) -> Vec<bool> {
+    let mut keys: Vec<Vec<i32>> = vec![Vec::new(); song.channels.size()];
+    for p in &song.patterns {
+        for n in p.notes.iter() {
+            if n.channel >= 0 && (n.channel as usize) < keys.len() && keys[n.channel as usize].len() < 2 {
+                let seen = &mut keys[n.channel as usize];
+                if !seen.contains(&n.key) {
+                    seen.push(n.key);
+                }
+            }
+        }
+    }
+    keys.iter().map(|k| k.len() >= 2).collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyHistogram {
+    pub weight: [f64; 12], // note length in ticks per pitch class
+    pub keys: Vec<i32>,     // every pitched, unmuted note's key
+    pub total: f64,
+}
+
+impl KeyHistogram {
+    // The best `count` keys for the histogram, best first. Empty when there is no pitched note.
+    pub fn guess(&self, count: i32) -> Vec<KeyGuessCandidate> {
+        let mut all = Vec::new();
+        if self.total <= 0.0 {
+            return all;
+        }
+        let order = common_first();
+        let scales = COMMON_SCALES.min(order.len() as i32);
+        for s in 0..scales {
+            let fl_scale = order[s as usize];
+            for root in 0..12 {
+                let key = Key { root, fl_scale };
+                let degrees = intervals(key);
+                let mut inside = 0.0;
+                for d in degrees {
+                    inside += self.weight[((root + d) % 12) as usize];
+                }
+                let has_fifth = degrees.contains(&7);
+                let tonic = self.weight[root as usize] + if has_fifth { 0.5 * self.weight[((root + 7) % 12) as usize] } else { 0.0 };
+                // in-scale share first; the tonic decides between scales with the same notes; a hair for the menu's order
+                let score = (inside / self.total + 0.3 * tonic / self.total - 0.0001 * s as f64) as f32;
+                let mut notes_in_scale = 0;
+                for k in &self.keys {
+                    if contains(key, *k) {
+                        notes_in_scale += 1;
+                    }
+                }
+                all.push(KeyGuessCandidate { key, score, notes_in_scale, notes: self.keys.len() as i32 });
+            }
+        }
+        all.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        all.truncate(count.max(0) as usize);
+        all
+    }
+}
+
+pub fn key_histogram(song: &Song) -> KeyHistogram {
+    let mut h = KeyHistogram::default();
+    let pitched = pitched_channels(song);
+    for p in &song.patterns {
+        for n in p.notes.iter() {
+            if n.muted || n.channel < 0 || n.channel >= pitched.len() as i32 || !pitched[n.channel as usize] {
+                continue;
+            }
+            let w = n.length.max(1) as f64;
+            h.weight[n.key.rem_euclid(12) as usize] += w;
+            h.total += w;
+            h.keys.push(n.key);
+        }
+    }
+    h
+}
+
+pub fn guess_key(song: &Song, count: i32) -> Vec<KeyGuessCandidate> {
+    key_histogram(song).guess(count)
 }
 
 // --- the grid clip's key -----------------------------------------------------------------------
@@ -755,7 +855,7 @@ pub fn diatonic_chord(scale: &Degrees, key: i32, size: DegreeSize, inversion: i3
             break;
         }
     }
-    let rel = ((root_key - scale.root) % 12 + 12) % 12;
+    let rel = (root_key as i64 - scale.root as i64).rem_euclid(12) as i32;
     let mut degree = 0;
     for i in 0..n {
         if scale.steps[i as usize] == rel {
@@ -810,14 +910,14 @@ pub fn degree_numeral(scale: &Degrees, root_key: i32, chord_keys: &[i32], size: 
     if !scale.valid() || chord_keys.is_empty() {
         return String::new();
     }
-    let rel = ((root_key - scale.root) % 12 + 12) % 12;
+    let rel = (root_key as i64 - scale.root as i64).rem_euclid(12) as i32;
     let mut degree = 0;
     for i in 0..scale.steps.len() {
         if scale.steps[i] == rel {
             degree = i;
         }
     }
-    let pcs: Vec<i32> = chord_keys.iter().map(|k| ((k - root_key) % 12 + 12) % 12).collect();
+    let pcs: Vec<i32> = chord_keys.iter().map(|k| (*k as i64 - root_key as i64).rem_euclid(12) as i32).collect();
     let has = |v: i32| pcs.contains(&v);
     let minor_third = has(3) && !has(4);
     let dim = minor_third && has(6) && !has(7);
@@ -1624,5 +1724,453 @@ mod scale_degree_chord_tests {
         assert!(intervals(Key { root: 0, fl_scale: -1 }).is_empty());
         assert_eq!(root_name(13), "C#");
         assert_eq!(root_name(-1), "B");
+    }
+}
+
+#[cfg(test)]
+mod keyguess_tests {
+    use super::*;
+    use lynx_core::song::note::Note;
+
+    // KeyGuess184aTests.inc's songOf: `keys` in turn on channel 0; channel 1 plays a kick on one key (61).
+    fn song_of(keys: &[i32], len: i64) -> Song {
+        let mut s = Song::default();
+        s.channels.resize(2, ChannelDef::default());
+        s.patterns.resize(1, Pattern::default());
+        let mut t = 0;
+        for &k in keys {
+            s.patterns[0].notes.push(Note { channel: 0, key: k, start: t, length: len, ..Default::default() });
+            t += len;
+        }
+        for i in 0..16 {
+            s.patterns[0].notes.push(Note { channel: 1, key: 61, start: i * PPQ, length: PPQ / 4, ..Default::default() });
+        }
+        s
+    }
+
+    fn song_of_keys(keys: &[i32]) -> Song {
+        song_of(keys, PPQ)
+    }
+
+    // KeyGuess184aTests.inc: simple184a_keyguess_major_minor_modes
+    #[test]
+    fn keyguess_major_minor_modes() {
+        let major = fl_scale_named("Major (Ionian)");
+        let minor = fl_scale_named("Minor Natural (Aeolian)");
+        let dorian = fl_scale_named("Other Dorian");
+        let mixolydian = fl_scale_named("Other Mixolydian");
+        let harmonic = fl_scale_named("Minor Harmonic");
+        assert!(major >= 0 && minor >= 0 && dorian >= 0 && mixolydian >= 0 && harmonic >= 0);
+
+        // C major: the scale up and down, starting and ending on C, with C and G held longest
+        let mut s = song_of_keys(&[60, 62, 64, 65, 67, 69, 71, 72, 67, 64, 60, 60, 67]);
+        let mut g = guess_key(&s, 3);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0].key, Key { root: 0, fl_scale: major });
+        assert_eq!((g[0].notes, g[0].notes_in_scale), (13, 13)); // the kick is not counted
+        assert!(g[0].score > g[1].score);
+
+        // A minor: the same notes, on A and E
+        s = song_of_keys(&[57, 59, 60, 62, 64, 65, 67, 69, 64, 60, 57, 57, 64, 45, 45]);
+        g = guess_key(&s, 3);
+        assert_eq!(g[0].key, Key { root: 9, fl_scale: minor });
+
+        // D Dorian: D minor with a B natural, centred on D
+        s = song_of_keys(&[62, 64, 65, 67, 69, 71, 72, 74, 69, 71, 62, 62, 50, 50, 57]);
+        g = guess_key(&s, 3);
+        assert_eq!(g[0].key, Key { root: 2, fl_scale: dorian });
+
+        // G Mixolydian: G major with F natural, centred on G
+        s = song_of_keys(&[55, 57, 59, 60, 62, 64, 65, 67, 65, 62, 55, 55, 43, 43, 62]);
+        g = guess_key(&s, 3);
+        assert_eq!(g[0].key, Key { root: 7, fl_scale: mixolydian });
+
+        // E harmonic minor: E minor with D#
+        s = song_of_keys(&[52, 54, 55, 57, 59, 60, 63, 64, 63, 64, 59, 52, 40, 40, 59]);
+        g = guess_key(&s, 3);
+        assert_eq!(g[0].key, Key { root: 4, fl_scale: harmonic });
+        assert_eq!(g[0].notes_in_scale, g[0].notes);
+    }
+
+    // KeyGuess184aTests.inc: simple184a_keyguess_edges
+    #[test]
+    fn keyguess_edges() {
+        // nothing pitched: no guess
+        let empty = Song::default();
+        assert!(guess_key(&empty, 3).is_empty());
+        let drums_only = song_of_keys(&[]);
+        assert!(guess_key(&drums_only, 3).is_empty());
+
+        // a wrong note is counted out of the total, not dropped
+        let s = song_of_keys(&[60, 62, 64, 65, 67, 69, 71, 72, 60, 61]);
+        let g = guess_key(&s, 5);
+        assert_eq!(g.len(), 5);
+        assert_eq!(g[0].key.root, 0);
+        assert_eq!((g[0].notes, g[0].notes_in_scale), (10, 9));
+
+        // muted notes are skipped; longer notes weigh more (a held A over short Cs makes A the centre)
+        let mut s = song_of_keys(&[60, 64, 67, 69, 72]);
+        for i in 0..s.patterns[0].notes.size() {
+            if s.patterns[0].notes[i].channel == 0 && s.patterns[0].notes[i].key == 72 {
+                s.patterns[0].notes[i].muted = true;
+            }
+        }
+        assert_eq!(key_histogram(&s).keys.len(), 4);
+
+        let mut s = song_of(&[57, 60, 64, 57, 62, 65, 57, 59, 64], PPQ / 4);
+        for i in 0..s.patterns[0].notes.size() {
+            if s.patterns[0].notes[i].channel == 0 && s.patterns[0].notes[i].key == 57 {
+                s.patterns[0].notes[i].length = 4 * PPQ;
+            }
+        }
+        let g = guess_key(&s, 3);
+        assert_eq!(g[0].key.root, 9);
+        // the guess never changes the song
+        assert_eq!(s.scale_highlight, ScaleHighlight { scale: NO_SCALE, root: 0 });
+        // count 0 (and a negative count) guesses nothing
+        assert!(guess_key(&s, 0).is_empty());
+        assert!(guess_key(&s, -2).is_empty());
+    }
+
+    // KeyGuess184aTests.inc: simple184a_key_short_names
+    #[test]
+    fn keyguess_short_names() {
+        let order = common_first();
+        assert_eq!(short_scale_name(order[0]), "major");
+        assert_eq!(short_scale_name(order[1]), "minor");
+        for i in 0..COMMON_SCALES as usize {
+            // the menu's common scales all have a short name
+            assert_ne!(short_scale_name(order[i]), FL_REFERENCE_SCALES[order[i] as usize].name);
+        }
+        // the rest: FL's name
+        let last = *order.last().unwrap();
+        assert_eq!(short_scale_name(last), FL_REFERENCE_SCALES[last as usize].name);
+        assert!(short_scale_name(-2).is_empty() && short_scale_name(9999).is_empty());
+    }
+
+    // --- property / hardening tests (deterministic xorshift, as in midi_file_io's fuzz tests) ---
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn range(&mut self, n: u64) -> u64 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    // (channel, key, start, length, muted) per note in pattern order, plus the parts guess reads.
+    type Snapshot = (ScaleHighlight, usize, Vec<(i32, i32, i64, i64, bool)>);
+
+    fn snapshot(s: &Song) -> Snapshot {
+        let mut notes = Vec::new();
+        for p in &s.patterns {
+            for n in p.notes.iter() {
+                notes.push((n.channel, n.key, n.start, n.length, n.muted));
+            }
+        }
+        (s.scale_highlight, s.channels.size(), notes)
+    }
+
+    fn random_song(rng: &mut Rng) -> Song {
+        let channels = rng.range(5) as usize; // 0..5, sometimes none
+        let mut s = Song::default();
+        s.channels.resize(channels, ChannelDef::default());
+        s.patterns.resize(1 + rng.range(3) as usize, Pattern::default());
+        for p in s.patterns.iter_mut() {
+            for i in 0..rng.range(31) {
+                // channels −1 … channels (both out-of-range sides occur)
+                let channel = rng.range(channels as u64 + 2) as i32 - 1;
+                let key = if rng.range(8) == 0 {
+                    [-13, -1, 128, 200][rng.range(4) as usize]
+                } else {
+                    rng.range(128) as i32
+                };
+                let length = match rng.range(6) {
+                    0 => 0,
+                    1 => -PPQ,
+                    _ => (1 + rng.range(16) as i64) * (PPQ / 16),
+                };
+                p.notes.push(Note {
+                    channel,
+                    key,
+                    start: i as i64 * (PPQ / 4),
+                    length,
+                    muted: rng.range(4) == 0,
+                    ..Default::default()
+                });
+            }
+        }
+        s
+    }
+
+    fn insertion_index(c: &KeyGuessCandidate, order: &[i32]) -> usize {
+        let s = order[..COMMON_SCALES as usize].iter().position(|&f| f == c.key.fl_scale).expect("a common scale");
+        s * 12 + c.key.root as usize
+    }
+
+    #[test]
+    fn keyguess_random_invariants() {
+        let order = common_first();
+        for seed in 1..=160u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9).max(1));
+            let s = random_song(&mut rng);
+            let before = snapshot(&s);
+
+            // pitched channels, recomputed from the snapshot (muted notes count here, as in the C++)
+            let mut pitched = vec![false; before.1];
+            for ch in 0..before.1 {
+                let mut distinct: Vec<i32> = Vec::new();
+                for &(channel, key, _, _, _) in &before.2 {
+                    if channel == ch as i32 && !distinct.contains(&key) {
+                        distinct.push(key);
+                    }
+                }
+                pitched[ch] = distinct.len() >= 2;
+            }
+            assert_eq!(pitched_channels(&s), pitched, "seed {seed}");
+
+            // histogram: keys and total recomputed from the snapshot
+            let h = key_histogram(&s);
+            let expected_keys: Vec<i32> = before
+                .2
+                .iter()
+                .filter(|&&(ch, _, _, _, muted)| !muted && ch >= 0 && (ch as usize) < pitched.len() && pitched[ch as usize])
+                .map(|&(_, key, _, _, _)| key)
+                .collect();
+            assert_eq!(h.keys, expected_keys, "seed {seed}");
+            let expected_total: f64 = before
+                .2
+                .iter()
+                .filter(|&&(ch, _, _, _, muted)| !muted && ch >= 0 && (ch as usize) < pitched.len() && pitched[ch as usize])
+                .map(|&(_, _, _, length, _)| length.max(1) as f64)
+                .sum();
+            assert_eq!(h.total, expected_total, "seed {seed}");
+            assert!((h.weight.iter().sum::<f64>() - h.total).abs() < 1e-9, "seed {seed}");
+            assert!(h.weight.iter().all(|w| *w >= 0.0), "seed {seed}");
+
+            // deterministic: same song, and a cloned histogram, give byte-identical candidates
+            let g1 = guess_key(&s, 1000);
+            assert_eq!(g1, guess_key(&s, 1000), "seed {seed}");
+            assert_eq!(g1, h.clone().guess(1000), "seed {seed}");
+
+            if h.total <= 0.0 {
+                assert!(g1.is_empty(), "seed {seed}");
+            } else {
+                // every common scale on every root, nothing else
+                assert_eq!(g1.len(), COMMON_SCALES as usize * 12, "seed {seed}");
+                let mut seen: Vec<(i32, i32)> = g1.iter().map(|c| (c.key.fl_scale, c.key.root)).collect();
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.len(), g1.len(), "seed {seed}: no duplicate candidates");
+                for c in &g1 {
+                    assert!(order[..COMMON_SCALES as usize].contains(&c.key.fl_scale), "seed {seed}");
+                    assert!((0..12).contains(&c.key.root), "seed {seed}");
+                    assert_eq!(c.notes, h.keys.len() as i32, "seed {seed}");
+                    let recount = h.keys.iter().filter(|&&k| contains(c.key, k)).count() as i32;
+                    assert_eq!(c.notes_in_scale, recount, "seed {seed}");
+                    assert!(c.score.is_finite() && (-0.01..=1.6).contains(&c.score), "seed {seed}: score {}", c.score);
+                }
+                // best first; equal scores keep the C++ insertion order (stable sort)
+                for w in g1.windows(2) {
+                    assert!(w[0].score >= w[1].score, "seed {seed}");
+                    if w[0].score == w[1].score {
+                        assert!(
+                            insertion_index(&w[0], &order) < insertion_index(&w[1], &order),
+                            "seed {seed}: stable tie order"
+                        );
+                    }
+                }
+            }
+
+            // the guess never changes the song
+            assert_eq!(snapshot(&s), before, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn keyguess_uniform_ties_are_stable() {
+        // every pitch class with the same weight: equal scores within a scale keep root order,
+        // and the menu-order hair puts Major (root C first on the tie) on top
+        let keys: Vec<i32> = (60..72).collect();
+        let s = song_of_keys(&keys);
+        let g = guess_key(&s, 120);
+        assert_eq!(g.len(), 120);
+        assert_eq!(g[0].key, Key { root: 0, fl_scale: major_scale() });
+        assert!(g.iter().all(|c| c.notes == 12));
+        let order = common_first();
+        for w in g.windows(2) {
+            assert!(w[0].score >= w[1].score);
+            if w[0].score == w[1].score {
+                assert!(insertion_index(&w[0], &order) < insertion_index(&w[1], &order));
+            }
+        }
+        // the Major block itself is in root order
+        let major_roots: Vec<i32> = g.iter().filter(|c| c.key.fl_scale == major_scale()).map(|c| c.key.root).collect();
+        assert_eq!(major_roots, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn keyguess_extreme_keys_do_not_overflow() {
+        // keys outside 0..128 (and at the i32 extremes) still bin by pitch class, never panic
+        let s = song_of_keys(&[i32::MIN, i32::MAX, -1, 128, 200, 60]);
+        let h = key_histogram(&s);
+        assert_eq!(h.keys.len(), 6);
+        assert_eq!(h.total, 6.0 * PPQ as f64);
+        let g = h.guess(120);
+        assert_eq!(g.len(), 120);
+        assert!(g.iter().all(|c| c.score.is_finite()));
+
+        let major = Key { root: 11, fl_scale: major_scale() };
+        assert!(contains(major, i32::MIN)); // MIN ≡ 4, 4 − 11 ≡ 5: in C major
+        assert!(!contains(major, i32::MAX)); // MAX ≡ 7, 7 − 11 ≡ 8: not in C major
+        let degrees = degrees_of(Key { root: 0, fl_scale: major_scale() });
+        assert!(degrees.contains(i32::MIN) && degrees.contains(60) && !degrees.contains(61));
+    }
+}
+
+#[cfg(test)]
+mod degree_invariants_tests {
+    use super::*;
+
+    // The numeral recomputed independently from the chord's shape (KeyRegions.h degreeNumeral's law)
+    fn expected_numeral(scale: &Degrees, root_key: i32, shape: &[i32], size: DegreeSize) -> String {
+        const UPPER: [&str; 7] = ["I", "II", "III", "IV", "V", "VI", "VII"];
+        let rel = (root_key as i64 - scale.root as i64).rem_euclid(12) as i32;
+        let mut degree = 0;
+        for (i, &step) in scale.steps.iter().enumerate() {
+            if step == rel {
+                degree = i;
+            }
+        }
+        let has = |v: i32| shape.iter().any(|s| s.rem_euclid(12) == v);
+        let minor_third = has(3) && !has(4);
+        let dim = minor_third && has(6) && !has(7);
+        let aug = has(4) && has(8) && !has(7);
+        let mut s = if degree < 7 { UPPER[degree].to_string() } else { (degree + 1).to_string() };
+        if minor_third {
+            s = s.chars().map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c }).collect();
+        }
+        if dim {
+            s.push('\u{00B0}');
+        } else if aug {
+            s.push('+');
+        }
+        s += match size {
+            DegreeSize::Ninth => "9",
+            DegreeSize::Seventh => "7",
+            DegreeSize::Sixth => "6",
+            DegreeSize::Triad => "",
+        };
+        s
+    }
+
+    #[test]
+    fn degree_chords_all_fl_scales_invariants() {
+        let sizes = [
+            (DegreeSize::Triad, 3),
+            (DegreeSize::Sixth, 4),
+            (DegreeSize::Seventh, 4),
+            (DegreeSize::Ninth, 5),
+        ];
+        for fl_scale in 0..FL_REFERENCE_SCALES.len() as i32 {
+            for root in 0..12 {
+                let key = Key { root, fl_scale };
+                let scale = degrees_of(key);
+                assert!(scale.valid());
+                for &off in &[-7, -1, 0, 1, 2, 5, 12, 13] {
+                    let midi_key = 60 + root + off;
+                    for &(size, want_len) in &sizes {
+                        let (base, root_key) = diatonic_chord(&scale, midi_key, size, 0);
+                        // the snapped root is the nearest in-scale key, down on a tie
+                        assert!(scale.contains(root_key), "scale {fl_scale} root {root} key {midi_key}");
+                        let best = (root_key - midi_key).abs();
+                        for cand in midi_key - 12..=midi_key + 12 {
+                            if scale.contains(cand) {
+                                assert!((cand - midi_key).abs() >= best, "scale {fl_scale} key {midi_key}");
+                                if (cand - midi_key).abs() == best {
+                                    assert!(cand >= root_key, "tie goes down: scale {fl_scale} key {midi_key}");
+                                }
+                            }
+                        }
+                        assert_eq!(base.len(), want_len, "scale {fl_scale} root {root} size {size:?}");
+                        assert!(base.iter().all(|&x| (0..36).contains(&x)));
+                        let mut base_pcs: Vec<i32> = base.iter().map(|x| x.rem_euclid(12)).collect();
+                        base_pcs.sort();
+                        for &inversion in &[-1, 0, 1, 2, 3, 5, 99] {
+                            let (shape, rk) = diatonic_chord(&scale, midi_key, size, inversion);
+                            assert_eq!(rk, root_key);
+                            assert_eq!(shape.len(), base.len(), "inversion {inversion} preserves the count");
+                            let mut pcs: Vec<i32> = shape.iter().map(|x| x.rem_euclid(12)).collect();
+                            pcs.sort();
+                            assert_eq!(pcs, base_pcs, "inversion {inversion} only moves notes by octaves");
+                            assert!(shape.iter().all(|&x| (0..48).contains(&x)), "shape {shape:?}");
+                            // the numeral of the inverted chord (at its absolute keys) matches its shape
+                            let absolute: Vec<i32> = shape.iter().map(|s| root_key + s).collect();
+                            assert_eq!(
+                                degree_numeral(&scale, root_key, &absolute, size),
+                                expected_numeral(&scale, root_key, &shape, size),
+                                "scale {fl_scale} root {root} key {midi_key} size {size:?} inv {inversion}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // no scale: no chord, root untouched
+        assert_eq!(diatonic_chord(&Degrees { root: 4, steps: vec![] }, 61, DegreeSize::Ninth, 2), (Vec::new(), 61));
+        assert_eq!(degree_numeral(&Degrees { root: 4, steps: vec![] }, 61, &[61, 64], DegreeSize::Triad), "");
+        assert_eq!(degree_numeral(&degrees_of(Key { root: 0, fl_scale: major_scale() }), 60, &[], DegreeSize::Triad), "");
+    }
+
+    #[test]
+    fn degrees_contains_agrees_with_key_contains() {
+        for fl_scale in 0..FL_REFERENCE_SCALES.len() as i32 {
+            for root in 0..12 {
+                let key = Key { root, fl_scale };
+                let scale = degrees_of(key);
+                assert_eq!(scale.root, root);
+                assert_eq!(scale.steps, intervals(key));
+                for midi_key in 0..128 {
+                    let brute = intervals(key).contains(&((midi_key - root).rem_euclid(12) as i32));
+                    assert_eq!(scale.contains(midi_key), brute, "scale {fl_scale} root {root} key {midi_key}");
+                    assert_eq!(contains(key, midi_key), brute, "scale {fl_scale} root {root} key {midi_key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefers_flats_major_and_minor_roots() {
+        for root in 0..12 {
+            let major = degrees_of(Key { root, fl_scale: major_scale() });
+            assert_eq!(prefers_flats(&major), fifths_of_major(root) < 0, "major root {root}");
+            let minor = degrees_of(Key { root, fl_scale: minor_scale() });
+            assert_eq!(prefers_flats(&minor), fifths_of_major(root + 3) < 0, "minor root {root}");
+            let whole_tone = degrees_of(Key { root, fl_scale: fl_scale_named("Other Whole Tone") });
+            assert_eq!(prefers_flats(&whole_tone), fifths_of_major(root) < 0, "whole tone root {root}");
+        }
+        assert!(!prefers_flats(&Degrees { root: 0, steps: vec![] }));
+    }
+
+    #[test]
+    fn degree_extreme_keys_do_not_overflow() {
+        let scale = degrees_of(Key { root: 0, fl_scale: major_scale() });
+        let (shape, root_key) = diatonic_chord(&scale, i32::MIN, DegreeSize::Triad, 0);
+        assert_eq!(shape.len(), 3);
+        assert!(scale.contains(root_key));
+        let (shape, root_key) = diatonic_chord(&scale, i32::MAX, DegreeSize::Ninth, 99);
+        assert_eq!(shape.len(), 5);
+        assert!(scale.contains(root_key));
+        // MIN is pitch class 4 (E in C major, degree III); MAX is 7 (G, degree V)
+        assert_eq!(degree_numeral(&scale, i32::MIN, &[i32::MIN, i32::MIN + 4], DegreeSize::Triad), "III");
+        assert_eq!(degree_numeral(&scale, i32::MAX, &[i32::MIN], DegreeSize::Seventh), "V7");
     }
 }

@@ -104,14 +104,16 @@ pub fn vst3_fields(d: [u8; 16]) -> [i32; 4] {
 
 pub fn hex_decode(text: &str) -> Vec<u8> {
     let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    clean
-        .chunks(2)
-        .filter(|c| c.len() == 2)
-        .filter_map(|c| {
-            let s = std::str::from_utf8(c).ok()?;
-            u8::from_str_radix(s, 16).ok()
-        })
-        .collect()
+    if clean.len() % 2 != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for c in clean.chunks(2) {
+        let Ok(s) = std::str::from_utf8(c) else { return Vec::new() };
+        let Ok(v) = u8::from_str_radix(s, 16) else { return Vec::new() };
+        out.push(v);
+    }
+    out
 }
 
 pub fn hex_encode(bytes: &[u8], line_bytes: usize) -> String {
@@ -160,11 +162,33 @@ mod tests {
 
     #[test]
     fn time_signature_round_trip() {
+        // Als175aTests.inc als175a_format_helpers, exact codes
         assert_eq!(time_signature(201), Some((4, 4)));
+        assert_eq!(time_signature(2), Some((3, 1))); // 3/1: code 2 = 3 / 2^0
+        assert_eq!(time_signature(302), Some((6, 8)));
+        assert_eq!(time_signature_code(4, 4), 201);
+        assert_eq!(time_signature_code(6, 8), 302);
+        assert_eq!(time_signature_code(7, 16), 402);
+        assert_eq!(time_signature(-1), None);
         for (n, d) in [(3, 4), (5, 8), (7, 16), (12, 4), (1, 1)] {
             let code = time_signature_code(n, d);
             assert_eq!(time_signature(code), Some((n, d)), "{n}/{d} -> {code}");
         }
+    }
+
+    // AlsImport175aTests.inc als175a_detects_sets
+    #[test]
+    fn detects_sets() {
+        let xml = b"<Ableton MajorVersion=\"5\"><LiveSet/></Ableton>";
+        let packed = gzip::compress_stored(xml);
+        assert!(is_als_data(&packed));
+        assert!(is_als_data(xml));
+        assert!(!is_als_data(b"FLhd\x06\x00\x00\x00"));
+        assert_eq!(decode(&packed).unwrap(), xml);
+        assert_eq!(decode(xml).unwrap(), xml);
+        let mut damaged = packed.clone();
+        damaged.truncate(damaged.len() - 9);
+        assert!(decode(&damaged).is_err());
     }
 
     #[test]
@@ -173,17 +197,40 @@ mod tests {
             assert_eq!(colour_index(live_colour(i)), i);
         }
         assert_eq!(colour_index(0), -1);
+        // Live shows nothing for an index outside its table
+        assert_eq!(live_colour(-1), 0);
+        assert_eq!(live_colour(70), 0);
     }
 
     #[test]
     fn vst3_round_trip() {
         let fields = [0x1234_5678i32, 0x9abc_def0u32 as i32, 0x1122_3344, 0x5566_7788];
         assert_eq!(vst3_fields(vst3_class_id(fields)), fields);
+        // kHs Gain's Uid fields as Live 12.4 saved them: JUCE's normalised uniqueId is 0x878ab867
+        let khs = [-1481959855i32, 7488716, 14899853, 7635833];
+        let id = vst3_class_id(khs);
+        assert_eq!(vst3_fields(id), khs);
+        let make = |a: u32, b: u32, c: u32, e: u32| (a << 24) | (b << 16) | (c << 8) | e;
+        let longs = [
+            make(id[3] as u32, id[2] as u32, id[1] as u32, id[0] as u32),
+            make(id[5] as u32, id[4] as u32, id[7] as u32, id[6] as u32),
+            make(id[8] as u32, id[9] as u32, id[10] as u32, id[11] as u32),
+            make(id[12] as u32, id[13] as u32, id[14] as u32, id[15] as u32),
+        ];
+        let mut hash = 0u32;
+        for l in longs {
+            hash = hash.wrapping_mul(31).wrapping_add(l);
+        }
+        assert_eq!(hash, 0x878a_b867);
     }
 
     #[test]
     fn hex_round_trip() {
         let bytes = [0u8, 1, 15, 16, 255, 128];
         assert_eq!(hex_decode(&hex_encode(&bytes, 3)), bytes);
+        // whitespace is ignored; a bad digit or an odd tail gives nothing
+        assert_eq!(hex_decode("0a 0B\n\t0c"), vec![0x0A, 0x0B, 0x0C]);
+        assert!(hex_decode("0g").is_empty());
+        assert!(hex_decode("abc").is_empty());
     }
 }

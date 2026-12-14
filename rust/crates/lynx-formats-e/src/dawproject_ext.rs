@@ -453,6 +453,53 @@ pub struct PluginUse {
     pub instrument: bool,
 }
 
+/// A VST2 `deviceID` as the plug-in's unique id (`Imp::pluginOf`, C++ lines 846-854): a whole
+/// `strtoll` number (decimal, or hex when the text starts exactly `0x`), else a 4-character code
+/// as its four-CC, else 0. `strtoll` skips leading whitespace and a sign, and saturates on overflow.
+pub fn vst2_id_of(text: &str) -> u32 {
+    if !text.is_empty() {
+        let b = text.as_bytes();
+        let radix: u32 = if text.starts_with("0x") { 16 } else { 10 };
+        let mut i = 0;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let neg = i < b.len() && b[i] == b'-';
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        if radix == 16 && i + 1 < b.len() && b[i] == b'0' && b[i + 1] == b'x' {
+            i += 2;
+        }
+        let start = i;
+        let mut magnitude: u128 = 0;
+        while i < b.len() {
+            match (b[i] as char).to_digit(radix) {
+                Some(d) => {
+                    magnitude = magnitude.saturating_mul(radix as u128).saturating_add(d as u128);
+                    i += 1;
+                }
+                None => break,
+            }
+        }
+        if i > start && i == b.len() {
+            let limit: u128 = if neg { (i64::MAX as u128) + 1 } else { i64::MAX as u128 };
+            let mag = magnitude.min(limit);
+            let v: i64 = if neg {
+                if mag == (i64::MAX as u128) + 1 { i64::MIN } else { -(mag as i64) }
+            } else {
+                mag as i64
+            };
+            return v as u32;
+        }
+    }
+    if text.len() == 4 {
+        crate::plugin_presets::four_cc(text) as u32
+    } else {
+        0
+    }
+}
+
 fn collect_plugins(e: &lynx_formats::xml::Element<'_>, out: &mut Vec<PluginUse>) {
     for c in e.children("") {
         let name = c.name();
@@ -471,7 +518,7 @@ fn collect_plugins(e: &lynx_formats::xml::Element<'_>, out: &mut Vec<PluginUse>)
                     plugin.class_id = vst3_class_id_from_text(&id);
                 }
                 "Vst2Plugin" => {
-                    plugin.vst2_id = id.trim().parse().unwrap_or(0);
+                    plugin.vst2_id = vst2_id_of(&id);
                 }
                 _ => {
                     plugin.format = ForeignFormat::Clap;
@@ -556,7 +603,7 @@ impl Default for TempoMap {
 
 impl TempoMap {
     pub fn new(base: f64, pts: Vec<TempoMapPoint>) -> Self {
-        Self { pts, base: base.max(1.0) }
+        Self { pts, base }
     }
 
     /// Build a `TempoMap` from raw `(time, bpm, linear)` points, where `time` is in seconds if
@@ -564,7 +611,7 @@ impl TempoMap {
     pub fn from_points(base_bpm: f64, points: &[(f64, f64, bool)], time_unit_seconds: bool) -> Self {
         let mut raw = points.to_vec();
         raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut map = Self { pts: Vec::with_capacity(raw.len()), base: base_bpm.max(1.0) };
+        let mut map = Self { pts: Vec::with_capacity(raw.len()), base: base_bpm };
         for (t, bpm, linear) in raw {
             let clamped_bpm = bpm.max(1.0);
             let mut beat = t;
@@ -573,10 +620,10 @@ impl TempoMap {
                 if let Some(a) = map.pts.last() {
                     if a.linear {
                         let s0 = map.seconds_at(a.beat);
-                        beat = if (clamped_bpm - a.bpm).abs() < 1e-9 {
+                        beat = if (bpm - a.bpm).abs() < 1e-9 {
                             a.beat + (t - s0) * a.bpm / 60.0
                         } else {
-                            a.beat + (t - s0) * (clamped_bpm - a.bpm) / (60.0 * (clamped_bpm / a.bpm).ln())
+                            a.beat + (t - s0) * (bpm - a.bpm) / (60.0 * (bpm / a.bpm).ln())
                         };
                     }
                 }
@@ -856,6 +903,33 @@ mod tests {
         assert_eq!(passes_of(4.0, 1.0, false, 0.0, 2.0), vec![Pass { at: 0.0, from: 1.0, to: 5.0 }]);
         assert!(passes_of(0.0, 0.0, true, 0.0, 2.0).is_empty());
         assert_eq!(passes_of(10000.0, 0.0, true, 0.0, 1.0).len(), 4096);
+    }
+
+    // Ported from Imp::pluginOf's VST2 deviceID read (DawProject.cpp lines 846-854).
+    #[test]
+    fn vst2_id_parsing_matches_strtoll() {
+        assert_eq!(vst2_id_of("1415534897"), 1415534897); // the handmade test's decimal id
+        assert_eq!(vst2_id_of("0x41424344"), 0x41424344);
+        assert_eq!(vst2_id_of("ABCD"), 0x41424344); // a 4-character code as its four-CC
+        assert_eq!(vst2_id_of(" 42"), 42); // strtoll skips leading whitespace
+        assert_eq!(vst2_id_of("-1"), u32::MAX);
+        assert_eq!(vst2_id_of("99999999999999999999"), u32::MAX); // saturates at i64::MAX, truncated
+        assert_eq!(vst2_id_of("-99999999999999999999"), 0); // i64::MIN truncates to 0
+        assert_eq!(vst2_id_of("1234x"), 0); // not wholly consumed, not 4 characters
+        assert_eq!(vst2_id_of("0x"), 0);
+        assert_eq!(vst2_id_of(""), 0);
+        assert_eq!(vst2_id_of("-0x1"), crate::plugin_presets::four_cc("-0x1") as u32); // not "0x" first: four-CC
+
+        // and through the project scan: hex and four-CC ids, not just decimal
+        use lynx_formats::zip::{self, NewEntry};
+        let xml = r#"<Project version="1.0"><Structure><Track id="a" name="T"><Channel id="c" role="regular"><Devices>
+          <Vst2Plugin deviceID="0x41424344" deviceName="Hex" deviceRole="audioFX"/>
+          <Vst2Plugin deviceID="ABCD" deviceName="Code" deviceRole="instrument"/>
+          <Vst2Plugin deviceID="junk!" deviceName="Junk" deviceRole="audioFX"/>
+        </Devices></Channel></Track></Structure></Project>"#;
+        let file = zip::write(&[NewEntry { name: "project.xml".into(), data: xml.as_bytes().to_vec() }]).unwrap();
+        let uses = daw_project_foreign_plugins(&file);
+        assert_eq!(uses.iter().map(|u| u.plugin.vst2_id).collect::<Vec<_>>(), vec![0x41424344, 0x41424344, 0]);
     }
 
     #[test]

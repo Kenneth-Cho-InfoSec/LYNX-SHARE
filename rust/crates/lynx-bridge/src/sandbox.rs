@@ -2,9 +2,12 @@
 //! from `src/engine/PluginSandbox.h` and `src/engine/PluginSandbox.cpp`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use lynx_platform::pearch;
 
 use crate::plugin::PluginDescription;
 
@@ -280,6 +283,37 @@ pub fn has_module_file(description: &PluginDescription) -> bool {
     description.plugin_format_name == "VST" || description.plugin_format_name == "VST3"
 }
 
+/// `juce::String::getLargeIntValue`: skip leading whitespace, an optional sign, then digits until the
+/// first non-digit; saturate at the end of the `i64` range; `0` when there is no digit.
+fn parse_large_int(s: &str) -> i64 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+    // Saturate at the end of the range, symmetric for both signs, so every i64 survives a save/load.
+    let limit = if negative { i64::MAX as u64 + 1 } else { i64::MAX as u64 };
+    let mut current: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        current = current.saturating_mul(10).saturating_add(u64::from(bytes[i] - b'0'));
+        if current >= limit {
+            current = limit;
+            break;
+        }
+        i += 1;
+    }
+    if negative {
+        if current == i64::MAX as u64 + 1 { i64::MIN } else { -(current as i64) }
+    } else {
+        current as i64
+    }
+}
+
 /// Cached 32-bit module answers (`plugin-bits.txt`: `"<0|1>\t<date_ms>\t<path>"`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BitsCache {
@@ -301,10 +335,27 @@ impl BitsCache {
                 continue;
             };
             if (bits == "0" || bits == "1") && !path.is_empty() {
-                let stamp = stamp_str.trim().parse::<i64>().unwrap_or(0);
+                let stamp = parse_large_int(stamp_str);
                 self.entries.insert(path.to_string(), (stamp, bits == "1"));
             }
         }
+    }
+
+    /// Loads `plugin-bits.txt`. A missing or unreadable file adds nothing (`loadFileAsString`).
+    pub fn load_from_file(&mut self, path: &Path) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            self.load_from_str(&text);
+        }
+    }
+
+    /// Writes `plugin-bits.txt` when dirty. A failed write keeps the cache dirty for a retry.
+    pub fn save_to_file(&mut self, path: &Path) -> std::io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        std::fs::write(path, self.to_config_string())?;
+        self.dirty = false;
+        Ok(())
     }
 
     pub fn to_config_string(&self) -> String {
@@ -353,9 +404,225 @@ impl BitsCache {
     }
 }
 
+/// `bridge32Supported` (`PluginSandbox.cpp`): only a Windows x64 build can run 32-bit modules.
+pub fn bridge32_supported() -> bool {
+    cfg!(all(windows, target_arch = "x86_64"))
+}
+
+/// `bridge32Executable`: `LYNX_BRIDGE32` (tests) when set and non-empty, else `LYNX-bridge32.exe`
+/// beside the current executable.
+pub fn bridge32_executable_from(custom: Option<&str>, current_executable: &Path) -> PathBuf {
+    if let Some(custom) = custom.filter(|custom| !custom.is_empty()) {
+        return PathBuf::from(custom);
+    }
+    match current_executable.parent() {
+        Some(parent) => parent.join("LYNX-bridge32.exe"),
+        None => PathBuf::from("LYNX-bridge32.exe"),
+    }
+}
+
+/// `bridge32Executable` with this process's environment and executable.
+pub fn bridge32_executable() -> PathBuf {
+    bridge32_executable_from(
+        std::env::var("LYNX_BRIDGE32").ok().as_deref(),
+        &std::env::current_exe().unwrap_or_default(),
+    )
+}
+
+/// `moduleStamp`: the module file's last-modification time in milliseconds; `0` for a relative
+/// path (JUCE reads `File("")`) and for a file that cannot be stat'ed.
+pub fn module_stamp(file_or_identifier: &str) -> i64 {
+    if !is_absolute_plugin_path(file_or_identifier) {
+        return 0;
+    }
+    let Ok(modified) = std::fs::metadata(file_or_identifier).and_then(|m| m.modified()) else {
+        return 0;
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_millis() as i64,
+        Err(before_epoch) => -(before_epoch.duration().as_millis() as i64),
+    }
+}
+
+fn file_arch(path: &Path) -> pearch::Arch {
+    use std::io::Read;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return pearch::Arch::Unknown;
+    };
+    let mut head = [0u8; pearch::HEADER_BYTES];
+    let got = file.read(&mut head).unwrap_or(0);
+    pearch::from_header(&head[..got])
+}
+
+/// `moduleArch`: a DLL / single-file `.vst3` by its header; a VST3 bundle by the module it has (a
+/// bundle with a 64-bit module is 64-bit even when it also carries a 32-bit one: x64, then arm64,
+/// then x86 is probed).
+pub fn module_arch(path: &str) -> pearch::Arch {
+    if !is_absolute_plugin_path(path) {
+        return pearch::Arch::Unknown;
+    }
+    let file = Path::new(path);
+    if file.is_dir() {
+        let contents = file.join("Contents");
+        if let Some(name) = file.file_name() {
+            for arch in [pearch::Arch::X64, pearch::Arch::Arm64, pearch::Arch::X86] {
+                let module = contents.join(pearch::vst3_folder(arch)).join(name);
+                if module.is_file() {
+                    return file_arch(&module);
+                }
+            }
+        }
+        pearch::Arch::Unknown
+    } else if file.is_file() {
+        file_arch(file)
+    } else {
+        pearch::Arch::Unknown
+    }
+}
+
+type StampFn = dyn Fn(&str) -> i64 + Send + Sync;
+type ArchFn = dyn Fn(&str) -> pearch::Arch + Send + Sync;
+
+/// `refreshPluginBitness` / `waitForPluginBitness` / `isModule32Bit` / `knownPlugin32Bit` /
+/// `isPlugin32Bit` over a [`BitsCache`]: the cache is loaded from `file` (`plugin-bits.txt`) once,
+/// answers are refreshed on one background thread at a time, and the cache is saved when a refresh
+/// finishes (an `is_module_32_bit` lookup only marks it dirty).
+pub struct BitnessRefresher {
+    cache: Arc<Mutex<BitsCache>>,
+    refreshing: Arc<AtomicBool>,
+    supported: bool,
+    file: PathBuf,
+    stamp: Arc<StampFn>,
+    arch: Arc<ArchFn>,
+}
+
+impl BitnessRefresher {
+    pub fn new(supported: bool, file: impl Into<PathBuf>) -> Self {
+        Self::with_providers(supported, file, Arc::new(module_stamp), Arc::new(module_arch))
+    }
+
+    pub(crate) fn with_providers(
+        supported: bool,
+        file: impl Into<PathBuf>,
+        stamp: Arc<StampFn>,
+        arch: Arc<ArchFn>,
+    ) -> Self {
+        let file = file.into();
+        let mut cache = BitsCache::new();
+        cache.load_from_file(&file);
+        Self {
+            cache: Arc::new(Mutex::new(cache)),
+            refreshing: Arc::new(AtomicBool::new(false)),
+            supported,
+            file,
+            stamp,
+            arch,
+        }
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, BitsCache> {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing.load(Ordering::Acquire)
+    }
+
+    /// `knownPlugin32Bit`: the cached answer, `Some(false)` when unsupported or not a module
+    /// format, `None` when nobody looked yet (the file's date is not consulted).
+    pub fn known_plugin_32_bit(&self, description: &PluginDescription) -> Option<bool> {
+        self.lock_cache().known(description, self.supported)
+    }
+
+    /// `isPlugin32Bit`.
+    pub fn is_plugin_32_bit(&self, description: &PluginDescription) -> bool {
+        has_module_file(description) && self.is_module_32_bit(&description.file_or_identifier)
+    }
+
+    /// `isModule32Bit`: cached by path and date; a miss reads the module's architecture and
+    /// caches the answer (dirty, saved by the next refresh).
+    pub fn is_module_32_bit(&self, path: &str) -> bool {
+        if !self.supported {
+            return false;
+        }
+        let stamp = (self.stamp)(path);
+        if let Some(is32) = self.lock_cache().get(path, stamp) {
+            return is32;
+        }
+        let is32 = (self.arch)(path) == pearch::Arch::X86;
+        self.lock_cache().insert(path.to_string(), stamp, is32);
+        is32
+    }
+
+    /// `refreshPluginBitness`: one refresh at a time (a second call while one runs is dropped);
+    /// `changed` runs after the refresh when any answer is new or flipped.
+    pub fn refresh_plugin_bitness(
+        &self,
+        types: &[PluginDescription],
+        changed: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        if !self.supported || self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut paths: Vec<String> = Vec::new();
+        for description in types {
+            if has_module_file(description) && !paths.contains(&description.file_or_identifier) {
+                paths.push(description.file_or_identifier.clone());
+            }
+        }
+        let cache = Arc::clone(&self.cache);
+        let refreshing = Arc::clone(&self.refreshing);
+        let stamp = Arc::clone(&self.stamp);
+        let arch = Arc::clone(&self.arch);
+        let file = self.file.clone();
+        let launched = std::thread::Builder::new()
+            .name("LYNX plugin bitness".to_string())
+            .spawn(move || {
+                let mut any = false;
+                for path in &paths {
+                    let stamp = stamp(path);
+                    {
+                        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.get(path, stamp).is_some() {
+                            continue; // (the date matches: nobody needs to open the file)
+                        }
+                    }
+                    let is32 = arch(path) == pearch::Arch::X86;
+                    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    any |= cache.insert(path.clone(), stamp, is32);
+                }
+                {
+                    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cache.save_to_file(&file);
+                }
+                refreshing.store(false, Ordering::Release);
+                if any {
+                    if let Some(changed) = changed {
+                        changed();
+                    }
+                }
+            })
+            .is_ok();
+        if !launched {
+            self.refreshing.store(false, Ordering::Release);
+        }
+    }
+
+    /// `waitForPluginBitness`: poll every 5 ms until the deadline; `true` when no refresh runs.
+    pub fn wait_for_plugin_bitness(&self, ms: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(u64::try_from(ms.max(0)).unwrap_or(0));
+        while self.is_refreshing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !self.is_refreshing()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Rng;
 
     #[test]
     fn sandbox_mode_config_round_trip() {
@@ -495,5 +762,540 @@ mod tests {
             cache.to_config_string(),
             "1\t1700002\t/plugins/a.dll\n0\t1700001\t/plugins/b.vst3\n1\t1700003\t/plugins/c.dll\n"
         );
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        // (under target/, not $TMPDIR: /tmp tmpfs quotas out under parallel sessions)
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/lynx-bridge-sandbox-tests")
+            .join(format!("{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn death_log_truncates_like_the_cpp_char_arrays() {
+        let log = DeathLog::new();
+        log.record(&"n".repeat(200), &"g".repeat(100), true, true, false);
+        let death = &log.deaths()[0];
+        assert_eq!(death.plugin.len(), 127);
+        assert_eq!(death.group.len(), 63);
+
+        // A multi-byte character straddling the limit is dropped whole, never split.
+        let log = DeathLog::new();
+        log.record(&format!("{}é", "a".repeat(126)), "g", false, false, true);
+        let death = &log.deaths()[0];
+        assert_eq!(death.plugin.len(), 126);
+        assert!(death.plugin.chars().all(|c| c == 'a'));
+
+        // Exactly at the limit: kept unchanged.
+        let log = DeathLog::new();
+        log.record(&"x".repeat(127), &"y".repeat(63), false, false, true);
+        let death = &log.deaths()[0];
+        assert_eq!(death.plugin, "x".repeat(127));
+        assert_eq!(death.group, "y".repeat(63));
+    }
+
+    #[test]
+    fn death_log_shorter_than_the_ring_is_returned_oldest_first() {
+        let log = DeathLog::new();
+        for i in 0..3 {
+            log.record(&format!("P{i}"), "", false, false, true);
+        }
+        let deaths = log.deaths();
+        assert_eq!(deaths.len(), 3);
+        assert_eq!(deaths.iter().map(|d| d.plugin.as_str()).collect::<Vec<_>>(), ["P0", "P1", "P2"]);
+
+        log.set_alerts(false);
+        assert!(!log.record("Muted", "", true, true, false));
+        log.set_alerts(true);
+        assert_eq!(log.count(), 3);
+        assert_eq!(log.deaths().len(), 3);
+    }
+
+    #[test]
+    fn death_log_concurrent_records_are_counted_once_each() {
+        use std::sync::Arc;
+
+        let log = Arc::new(DeathLog::new());
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let log = Arc::clone(&log);
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        log.record(&format!("T{t}-P{i}"), "group", i % 2 == 0, false, true);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(log.count(), 400);
+        let deaths = log.deaths();
+        assert_eq!(deaths.len(), DEATH_SLOTS);
+        let unique: std::collections::BTreeSet<_> = deaths.iter().map(|d| d.plugin.clone()).collect();
+        assert_eq!(unique.len(), DEATH_SLOTS);
+    }
+
+    #[test]
+    fn bits_cache_stamp_parsing_matches_juce_large_int() {
+        let mut cache = BitsCache::new();
+        cache.load_from_str(concat!(
+            "1\t123abc\t/a\n",
+            "0\t  -42  \t/b\n",
+            "1\t99999999999999999999999\t/c\n",
+            "0\tnope\t/d\n",
+            "1\t+7\t/e\n",
+        ));
+        assert_eq!(cache.get("/a", 123), Some(true));
+        assert_eq!(cache.get("/b", -42), Some(false));
+        assert_eq!(cache.get("/c", i64::MAX), Some(true));
+        assert_eq!(cache.get("/d", 0), Some(false));
+        assert_eq!(cache.get("/e", 7), Some(true));
+
+        // The low end of the range is exact too, so every stamp survives a save/load.
+        assert_eq!(parse_large_int("-9223372036854775808"), i64::MIN);
+        assert_eq!(parse_large_int("-99999999999999999999999"), i64::MIN);
+    }
+
+    #[test]
+    fn bits_cache_skips_corrupt_lines_and_keeps_extra_tabs_in_the_path() {
+        let mut cache = BitsCache::new();
+        cache.load_from_str(concat!(
+            "\n",
+            "\t\t\n",
+            "1\t10\n",
+            "1\t10\t\n",
+            "2\t10\t/x\n",
+            " 1\t10\t/y\n",
+            "0\t20\t/z\r\n",
+            "1\t30\t/z\n",
+            "1\t40\t/tab\there\n",
+        ));
+        assert_eq!(cache.get("/x", 10), None);
+        assert_eq!(cache.get("/y", 10), None);
+        assert_eq!(cache.get("/z", 20), None);
+        assert_eq!(cache.get("/z", 30), Some(true)); // the later line wins
+        assert_eq!(cache.get("/tab\there", 40), Some(true));
+        assert_eq!(cache.to_config_string().lines().count(), 2);
+    }
+
+    #[test]
+    fn bits_cache_a_stale_date_is_a_miss_but_known_ignores_it() {
+        let mut cache = BitsCache::new();
+        cache.load_from_str("1\t100\t/plugins/a.dll\n");
+        assert_eq!(cache.get("/plugins/a.dll", 100), Some(true));
+        assert_eq!(cache.get("/plugins/a.dll", 101), None);
+
+        let desc = PluginDescription {
+            plugin_format_name: "VST".into(),
+            file_or_identifier: "/plugins/a.dll".into(),
+            ..Default::default()
+        };
+        assert_eq!(cache.known(&desc, true), Some(true));
+        assert_eq!(cache.known(&desc, false), Some(false));
+    }
+
+    #[test]
+    fn bits_cache_loads_a_partial_write_and_a_missing_file() {
+        let dir = temp_dir("bits-partial");
+        let file = dir.join("plugin-bits.txt");
+        std::fs::write(&file, "1\t10\t/a\n0\t20\t/b\n1\t3").unwrap();
+
+        let mut cache = BitsCache::new();
+        cache.load_from_file(&file);
+        assert_eq!(cache.get("/a", 10), Some(true));
+        assert_eq!(cache.get("/b", 20), Some(false));
+        assert_eq!(cache.to_config_string().lines().count(), 2);
+
+        let mut missing = BitsCache::new();
+        missing.load_from_file(&dir.join("absent.txt"));
+        assert_eq!(missing, BitsCache::new());
+        assert!(!missing.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bits_cache_file_round_trip_and_save_is_dirty_only() {
+        let dir = temp_dir("bits-round-trip");
+        let file = dir.join("plugin-bits.txt");
+
+        let mut cache = BitsCache::new();
+        cache.insert("/a", 10, true);
+        cache.insert("/b", 20, false);
+        assert!(cache.save_to_file(&file).is_ok());
+        assert!(!cache.is_dirty());
+
+        let mut loaded = BitsCache::new();
+        loaded.load_from_file(&file);
+        assert_eq!(loaded, cache);
+
+        // Nothing dirty: no write, so a stale file is left alone.
+        std::fs::write(&file, "0\t1\t/kept\n").unwrap();
+        assert!(loaded.save_to_file(&file).is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "0\t1\t/kept\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bits_cache_a_failed_save_stays_dirty() {
+        let dir = temp_dir("bits-missing-dir");
+        let file = dir.join("no-such-dir").join("plugin-bits.txt");
+
+        let mut cache = BitsCache::new();
+        cache.insert("/a", 10, true);
+        assert!(cache.save_to_file(&file).is_err());
+        assert!(cache.is_dirty());
+
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert!(cache.save_to_file(&file).is_ok());
+        assert!(!cache.is_dirty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\t10\t/a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bits_cache_an_unreadable_file_loads_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("bits-permissions");
+        let file = dir.join("plugin-bits.txt");
+        std::fs::write(&file, "1\t10\t/a\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        if std::fs::read_to_string(&file).is_ok() {
+            // A privileged user can read it anyway; the edge needs a normal user.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut cache = BitsCache::new();
+        cache.load_from_file(&file);
+        assert_eq!(cache, BitsCache::new());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bits_cache_concurrent_writers_keep_every_entry() {
+        use std::sync::{Arc, Mutex};
+
+        let cache = Arc::new(Mutex::new(BitsCache::new()));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let cache = Arc::clone(&cache);
+                std::thread::spawn(move || {
+                    for i in 0..100 {
+                        cache.lock().unwrap().insert(format!("/p/{t}/{i}"), i, i % 2 == 0);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let mut cache = cache.lock().unwrap();
+        assert!(cache.is_dirty());
+        assert_eq!(cache.to_config_string().lines().count(), 800);
+        let dir = temp_dir("bits-concurrent");
+        let file = dir.join("plugin-bits.txt");
+        cache.save_to_file(&file).unwrap();
+        let mut loaded = BitsCache::new();
+        loaded.load_from_file(&file);
+        assert_eq!(loaded, *cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bits_cache_save_load_round_trips_generated_entries() {
+        const PATH_CHARS: &[char] = &['a', 'Z', '0', '/', '\\', ' ', '.', '-', 'é', '中', '\'', '"', '#'];
+        let dir = temp_dir("bits-property");
+        let file = dir.join("plugin-bits.txt");
+        let mut rng = Rng::new(0x5EED_0005);
+
+        for iteration in 0..40 {
+            let mut cache = BitsCache::new();
+            for _ in 0..rng.below(8) {
+                // paths are non-empty and hold no tab, CR or LF (the file format's separators)
+                let path: String = (1..=1 + rng.below(12)).map(|_| *rng.pick(PATH_CHARS)).collect();
+                // every i64 a caller can store must survive the text file
+                let stamp = match rng.below(4) {
+                    0 => rng.i64(),
+                    1 => [i64::MIN, i64::MAX, 0, -1][rng.below(4)],
+                    _ => (rng.below(2_000_000) as i64) - 1_000_000,
+                };
+                cache.insert(path, stamp, rng.chance(50));
+            }
+            cache.save_to_file(&file).unwrap();
+            assert!(!cache.is_dirty());
+
+            let mut loaded = BitsCache::new();
+            loaded.load_from_file(&file);
+            assert_eq!(loaded, cache, "iteration {iteration}");
+            assert_eq!(loaded.to_config_string(), cache.to_config_string());
+            let _ = std::fs::remove_file(&file);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pe_bytes(machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x100];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        bytes
+    }
+
+    fn write_pe(dir: &Path, name: &str, machine: u16) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, pe_bytes(machine)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn bridge32_executable_prefers_the_env_override_then_sits_beside_the_exe() {
+        let exe = Path::new("/opt/lynx/LYNX.exe");
+        assert_eq!(
+            bridge32_executable_from(Some("/tests/bridge32.exe"), exe),
+            PathBuf::from("/tests/bridge32.exe")
+        );
+        for custom in [None, Some("")] {
+            assert_eq!(
+                bridge32_executable_from(custom, exe),
+                PathBuf::from("/opt/lynx/LYNX-bridge32.exe")
+            );
+        }
+        assert_eq!(
+            bridge32_executable_from(None, Path::new("LYNX.exe")),
+            PathBuf::from("LYNX-bridge32.exe")
+        );
+        assert_eq!(bridge32_supported(), cfg!(all(windows, target_arch = "x86_64")));
+    }
+
+    #[test]
+    fn module_stamp_is_zero_for_relative_and_missing_and_the_mtime_otherwise() {
+        assert_eq!(module_stamp("relative/plugin.dll"), 0);
+        assert_eq!(module_stamp(""), 0);
+        assert_eq!(module_stamp("/no/such/plugin.dll"), 0);
+
+        let dir = temp_dir("stamp");
+        let path = write_pe(&dir, "a.dll", 0x014c);
+        let expected = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(module_stamp(&path), expected);
+        assert!(expected > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_arch_reads_pe_files_and_prefers_a_bundles_64bit_module() {
+        let dir = temp_dir("arch");
+        assert_eq!(module_arch(&write_pe(&dir, "x86.dll", 0x014c)), pearch::Arch::X86);
+        assert_eq!(module_arch(&write_pe(&dir, "x64.dll", 0x8664)), pearch::Arch::X64);
+        let garbage = dir.join("garbage.dll");
+        std::fs::write(&garbage, b"not a pe").unwrap();
+        assert_eq!(module_arch(garbage.to_str().unwrap()), pearch::Arch::Unknown);
+        assert_eq!(module_arch("/no/such.dll"), pearch::Arch::Unknown);
+        assert_eq!(module_arch("relative.dll"), pearch::Arch::Unknown);
+
+        // A bundle carrying both modules answers with the 64-bit one (LYNX loads that one itself).
+        let bundle = dir.join("Both.vst3");
+        let x64_dir = bundle.join("Contents").join("x86_64-win");
+        let x86_dir = bundle.join("Contents").join("x86-win");
+        std::fs::create_dir_all(&x64_dir).unwrap();
+        std::fs::create_dir_all(&x86_dir).unwrap();
+        std::fs::write(x64_dir.join("Both.vst3"), pe_bytes(0x8664)).unwrap();
+        std::fs::write(x86_dir.join("Both.vst3"), pe_bytes(0x014c)).unwrap();
+        assert_eq!(module_arch(bundle.to_str().unwrap()), pearch::Arch::X64);
+
+        // Only the 32-bit module left: the bundle is 32-bit.
+        std::fs::remove_file(x64_dir.join("Both.vst3")).unwrap();
+        assert_eq!(module_arch(bundle.to_str().unwrap()), pearch::Arch::X86);
+
+        let empty = dir.join("Empty.vst3");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(module_arch(empty.to_str().unwrap()), pearch::Arch::Unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_module_and_plugin_32bit_ask_the_cache_by_path_and_date() {
+        let dir = temp_dir("is32");
+        let dll32 = write_pe(&dir, "old.dll", 0x014c);
+        let dll64 = write_pe(&dir, "new.dll", 0x8664);
+        let file = dir.join("plugin-bits.txt");
+        let refresher = BitnessRefresher::new(true, &file);
+
+        assert!(refresher.is_module_32_bit(&dll32));
+        assert!(!refresher.is_module_32_bit(&dll64));
+        assert_eq!(refresher.known_plugin_32_bit(&PluginDescription {
+            plugin_format_name: "VST".into(),
+            file_or_identifier: dll32.clone(),
+            ..Default::default()
+        }), Some(true));
+
+        // A stale entry (an old date) is not an answer: the file is read again.
+        let stale_file = dir.join("stale-bits.txt");
+        std::fs::write(&stale_file, format!("0\t{}\t{}\n", module_stamp(&dll32) - 1, dll32)).unwrap();
+        let stale = BitnessRefresher::new(true, &stale_file);
+        assert!(stale.is_module_32_bit(&dll32));
+
+        let vst3 = PluginDescription {
+            plugin_format_name: "VST3".into(),
+            file_or_identifier: dll64.clone(),
+            ..Default::default()
+        };
+        assert!(!refresher.is_plugin_32_bit(&vst3));
+        let au = PluginDescription { plugin_format_name: "AudioUnit".into(), file_or_identifier: dll32.clone(), ..Default::default() };
+        assert!(!refresher.is_plugin_32_bit(&au));
+        assert_eq!(refresher.known_plugin_32_bit(&au), Some(false));
+
+        // Unsupported builds never answer 32-bit and never cache.
+        let unsupported = BitnessRefresher::new(false, &file);
+        assert!(!unsupported.is_module_32_bit(&dll32));
+        assert_eq!(unsupported.known_plugin_32_bit(&vst3), Some(false));
+
+        // Lookups alone do not save (only a refresh does).
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn desc(format: &str, path: &str) -> PluginDescription {
+        PluginDescription {
+            plugin_format_name: format.into(),
+            file_or_identifier: path.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refresh_answers_missing_and_flipped_only_and_dedups_the_types() {
+        let dir = temp_dir("refresh");
+        let dll32 = write_pe(&dir, "a.dll", 0x014c);
+        let dll64 = write_pe(&dir, "b.dll", 0x8664);
+        let file = dir.join("plugin-bits.txt");
+        // a.dll cached as 64-bit with a stale stamp (the answer flips), b.dll cached 64-bit with
+        // its real stamp (up to date: skipped, and not a change).
+        let stamp32 = module_stamp(&dll32);
+        let stamp64 = module_stamp(&dll64);
+        std::fs::write(&file, format!("0\t{}\t{}\n0\t{}\t{}\n", stamp32 - 1, dll32, stamp64, dll64)).unwrap();
+
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checked_in_arch = Arc::clone(&checked);
+        let refresher = BitnessRefresher::with_providers(
+            true,
+            &file,
+            Arc::new(module_stamp),
+            Arc::new(move |path: &str| {
+                checked_in_arch.fetch_add(1, Ordering::SeqCst);
+                module_arch(path)
+            }),
+        );
+        let types = vec![
+            desc("VST", &dll32),
+            desc("VST3", &dll32), // duplicate path: checked once
+            desc("VST3", &dll64),
+            desc("AudioUnit", &dll32), // not a module format: never checked
+        ];
+        assert_eq!(refresher.known_plugin_32_bit(&types[0]), Some(false));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        refresher.refresh_plugin_bitness(&types, Some(Box::new(move || {
+            let _ = tx.send(());
+        })));
+        assert!(refresher.wait_for_plugin_bitness(5000));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), true, "the flip calls changed");
+        assert_eq!(checked.load(Ordering::SeqCst), 1, "only the stale entry is re-read");
+        assert_eq!(refresher.known_plugin_32_bit(&types[0]), Some(true));
+        assert_eq!(refresher.known_plugin_32_bit(&types[2]), Some(false));
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&format!("1\t{stamp32}\t{dll32}\n")), "saved: {text:?}");
+
+        // Everything up to date now: a second refresh changes nothing and stays silent.
+        let (tx, rx) = std::sync::mpsc::channel();
+        refresher.refresh_plugin_bitness(&types, Some(Box::new(move || {
+            let _ = tx.send(());
+        })));
+        assert!(refresher.wait_for_plugin_bitness(5000));
+        assert_eq!(rx.recv_timeout(Duration::from_millis(200)).is_err(), true);
+        assert_eq!(checked.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_is_one_at_a_time_and_wait_times_out_while_it_runs() {
+        let dir = temp_dir("refresh-lock");
+        let dll = write_pe(&dir, "a.dll", 0x014c);
+        let file = dir.join("plugin-bits.txt");
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let refresher = BitnessRefresher::with_providers(
+            true,
+            &file,
+            Arc::new(module_stamp),
+            Arc::new(move |_path: &str| {
+                let _ = release_rx.lock().unwrap().recv();
+                pearch::Arch::X86
+            }),
+        );
+
+        let types = vec![desc("VST", &dll)];
+        let (tx, rx) = std::sync::mpsc::channel();
+        refresher.refresh_plugin_bitness(&types, Some(Box::new(move || {
+            let _ = tx.send(());
+        })));
+        for _ in 0..100 {
+            if refresher.is_refreshing() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(refresher.is_refreshing());
+        assert!(!refresher.wait_for_plugin_bitness(0));
+        assert!(!refresher.wait_for_plugin_bitness(-5)); // a negative timeout clamps to none
+        assert!(!refresher.wait_for_plugin_bitness(30));
+
+        // A second refresh while one runs is dropped: its callback never fires.
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        refresher.refresh_plugin_bitness(&types, Some(Box::new(move || {
+            let _ = dropped_tx.send(());
+        })));
+
+        release_tx.send(()).unwrap();
+        assert!(refresher.wait_for_plugin_bitness(5000));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), true);
+        assert_eq!(dropped_rx.recv_timeout(Duration::from_millis(200)).is_err(), true);
+        assert_eq!(refresher.known_plugin_32_bit(&types[0]), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_on_an_unsupported_build_is_a_noop() {
+        let dir = temp_dir("refresh-unsupported");
+        let dll = write_pe(&dir, "a.dll", 0x014c);
+        let file = dir.join("plugin-bits.txt");
+        let refresher = BitnessRefresher::new(false, &file);
+        let (tx, rx) = std::sync::mpsc::channel();
+        refresher.refresh_plugin_bitness(&[desc("VST", &dll)], Some(Box::new(move || {
+            let _ = tx.send(());
+        })));
+        assert!(!refresher.is_refreshing());
+        assert!(refresher.wait_for_plugin_bitness(0));
+        assert_eq!(rx.recv_timeout(Duration::from_millis(100)).is_err(), true);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

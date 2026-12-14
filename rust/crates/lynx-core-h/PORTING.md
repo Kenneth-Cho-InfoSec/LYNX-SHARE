@@ -10,12 +10,21 @@ The MIDI / controller slice of `src/core` that had no home in `lynx-core`, `lynx
 | `core/MidiOutView.h` | `src/midi_out_view.rs` | whole file (pure layout / look / readout) |
 | `core/ControllerSession.{h,cpp}` | `src/controller_session.rs` | whole file: `Surface`, `Shared`, `Claims`, `Session`, `Hub`, display text helpers |
 | `core/MidiTools.{h,cpp}` | `src/midi_tools.rs` | whole file: every transformation, the pattern helpers |
+| `core/HeldNotes.h` | `src/held_notes.rs` | whole file: `HeldNotes`, `KeyLedger`, `InputHeldNotes` |
+| `core/OwnNotes.h` | `src/own_notes.rs` | whole file: `EchoGuard`, `ECHO_SECONDS` |
+| `core/LiveNote.h` | `src/live_note.rs` | whole file: `pack`, `key`, `velocity`, `on` |
+| `core/LiveKeys.h` | `src/live_keys.rs` | whole file: `Command`, `command_for`, `menu_key`; `Chord` from `lynx-platform::keys`, `Style` from `lynx-core::layoutstyle` |
+| `core/SessionKeys.h` | `src/session_keys.rs` | whole file: `Command`, `ALL`, `default_key_acts` (+ `_current`), `menu_key` (+ `_current`, `menu_key_on_os` for the Mac ⌘M branch); `Style`/`current` from `lynx-core::layoutstyle`, `Os`/`host_os` from `lynx-platform::modmap`. The dispatch of the keys (panel handlers in the grid / audio editor) stays app side, as in `LiveKeys` |
 | `core/NoteTools.{h,cpp}` (part) | `src/note_tools.rs` | only what `MidiTools` uses: `scales`, `inScale`, `snapToScale`, `stepOnScale` |
 | `core/MidiDrop.h` | `src/midi_drop.rs` | whole file; `MidiImport` groups come from `lynx-midi`, `TrackOnly` from `lynx-core` (`song::trackclips::trackonly`) |
 | `core/ClipLauncher.{h,cpp}` (model subset) | `src/clip_launcher.rs` | pure grid model used by MidiDrop: `MAX_*`, `ensure_grid`, `clear_clip`, `clip_at`, `set_clip`; full launcher is in `lynx-engine` |
 | `core/DetailChain.h` (pure subset) | `src/detail_chain.rs` | `Chain`, `channels_of_clip`, `insert_of_channel`, `for_track`; full version is in `lynx-ui-l` |
 | `core/RemotePlugins.{h,cpp}` | `src/remote_plugins.rs` | whole file, against the Online Sessions boundary in `src/online.rs` |
 | `core/LiveScales.h` (data + mapping) | `src/live_scales.rs` | `scales`, `indexOfName`, `keyFor`/`indexFor`; FL's reference table vendored in `src/note_tools.rs` (`FL_REFERENCE_SCALES`, verbatim from `lynx-engine-h`'s `project_key` — python extraction diff: 37/37 rows identical; the Song store `get`/`set`/retune stays there) |
+| `core/SupportNote.h` | `src/support_note.rs` | whole file (the rules: `State`, `Choice`, `Moment`, `count_start`, `note_shown`, `choose`, `set_show`, `can_show_now`, `to_text`/`from_text`, `quiet_environment`); the card, the file and the menus are app side |
+| `core/LiveRecordView.h` | `src/live_record_view.rs` | whole file: `LivePeaks` (locked growing waveform), `AudioSpan`, `audio_span` |
+| `core/LiveFader.h` | `src/live_fader.rs` | whole file: `STEP`, `LOW_TABLE`, `SEND_OFFSET_DB`, `volume_db`, `volume_position`, `position_of_gain`, `gain_at` |
+| `core/ItemNotes.h` | `src/item_notes.rs` | whole file: `Kind`, `Target`, `kind_id`/`kind_from_id`, `marker_at`, `valid`, `clip_note`, `get`/`set`, `uses`, `compact`, `set_clip_note`, `any_item_note`, `carry` |
 | `writeLiveScale` / `liveScaleOf` (`core/AlsExport.cpp`, `core/AlsImport.cpp`) | `src/als_scale.rs` | pure XML-snippet pair: `ScaleInformation` + `InKey`/`IsInKey` write (Live 12 index form, Live 11 RootNote+name form) and parse |
 
 ## The Online Sessions boundary (`src/online.rs`)
@@ -70,6 +79,8 @@ Ported from the matching `tests/*Tests.inc`:
 | Rust test file | C++ test file |
 |---|---|
 | `tests/controller_session.rs` | `tests/Controller190awTests.inc` (all 8 tests) |
+| `tests/held_notes.rs` | `tests/UiFixTests.inc` (the `HeldNotes.h` tests: 7) |
+| `tests/own_notes.rs` | `tests/Own190ksTests.inc` (`own190ks_echo_guard_...`) |
 | `tests/midi_tools_190o.rs` | `tests/MidiTools190oTests.inc` (Ornament, replaceNotes, LiveScales/project-key mapping) |
 | `tests/midi_tools_190s.rs` | `tests/MidiTools190sTests.inc` (both) |
 | `tests/midi_tools_190aa.rs` | `tests/MidiTools190aaTests.inc` (all 5 tests, incl. the random-range checks) |
@@ -77,8 +88,16 @@ Ported from the matching `tests/*Tests.inc`:
 | `tests/midi_drop.rs` | `tests/Workflow190iuTests.inc` (both MidiDrop tests) |
 | `tests/remote_plugins.rs` | `tests/Remote190aiTests.inc` (the pure parts; fake `LiveSession`/`StandIns`/`SessionParts` from `src/online.rs`) |
 | `tests/live_scales_als.rs` | `tests/MidiTools190oTests.inc` (`mt190o_live_scales_and_the_project_key_in_als`, .als half at snippet level: model → XML → model, Live 12 set/clip + Live 11 forms) |
+| `tests/live_keys.rs` | `tests/Details190ihTests.inc`, `tests/Details190ldTests.inc`, `tests/Ui034_190vmTests.inc`, `tests/QuickWins190vtTests.inc` (the `LiveKeys.h` checks; the `findAction` checks need the full key map and stay unported — rechecked: no dep of this crate has it, `lynx-platform::keys` is the chord part only, "The full key map (actions, defaults, JSON) is not part of this crate yet"). Hardening: exact `menu_key` for every command in all layouts, lowercase folding in every modifier group, and nearby/superset chords (Ctrl+Shift+Alt+…) staying `None` |
+| `tests/session_keys.rs` | `tests/Rollup027Tests.inc` (`rollup027_ableton_style_keys_...`), `tests/Details190imTests.inc` (0 / Ctrl+E), `tests/Q5fix190rsTests.inc` (track keys) — the `SessionKeys.h` parts; the key-map halves of those tests stay with the key map. Every command's menu key and the Mac MIDI-Map branch (round 190uk) come from the header's switch |
+| `tests/support_note.rs` | `tests/Donate190fqTests.inc` (the `SupportNote.h` rules: 7 tests; the app / file / menu / Ko-fi checks stay in C++) |
+| `tests/live_record_view.rs` | `tests/Rec177dTests.inc` (the `liverec::audioSpan` and `liverec::LivePeaks` checks; the `takes::place` comparison needs the C++ takes module, not in this crate) |
+| `tests/live_fader.rs` | the measurements in `core/LiveFader.h` (used by `tests/Als190kaTests.inc`; no direct C++ test): the numbers come from the C++ header |
+| `tests/item_notes.rs` | `tests/Notes358_190tjTests.inc` (the pure `ItemNotes.h` checks: 4 tests; the window, the .lynx round trip and the 0.1.32 copy stay in C++) |
 
 Not ported from those files:
+
+* `core/LiveNote.h` has no C++ test; `tests/live_note.rs` covers its packing edge cases (clamping, the serial wrap).
 
 * the full .als document export/import of `mt190o_live_scales_and_the_project_key_in_als`
   (see "Remaining work" above; the LiveScales list, the `keyFor`/`indexFor` round trip and
@@ -87,6 +106,12 @@ Not ported from those files:
   `MidiTools190oTests.inc`: the same tools with Live's exact notes are ported from
   `MidiTools190aaTests.inc`.
 
-`cargo test -p lynx-core-h -p lynx-engine-j`: both green (42 tests in this crate:
-4 unit tests, 8 controller, 3 + 2 + 5 + 4 MIDI-tool, 3 MidiDrop, 10 RemotePlugins,
-3 LiveScales/.als snippet tests).
+`cargo test -p lynx-core-h`: all green (98 tests: 9 unit, 8 controller, 7 HeldNotes, 7 LiveKeys, 9 SessionKeys, 3 LiveScales/.als snippet,
+2 LiveRecordView, 3 MidiDrop, 5 + 4 + 4 + 2 MIDI-tool, 1 OwnNotes, 3 LiveNote, 12 RemotePlugins, 7 SupportNote,
+8 LiveFader, 4 ItemNotes). The LiveFader tests include the law's properties: monotone position → dB/gain, the
+`position_of_gain(gain_at(p))` round trip, and the table endpoints; the RemotePlugins ones include the exact
+C++ bound, limiter and outbox cases.
+
+## Remaining core headers
+
+None in this slice: every header listed above is ported or already lives in another crate.

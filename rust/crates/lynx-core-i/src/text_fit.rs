@@ -201,4 +201,100 @@ mod tests {
         assert_eq!(caption_fit(69.0, 46.0, true, false, 1.0), CaptionFit::SmallFace); // no room for a second line
         assert_eq!(caption_fit(65.0, 46.0, false, true, 1.0), CaptionFit::SmallFace); // one long word never breaks
     }
+
+    #[test]
+    fn caption_fit_edges() {
+        // no caption: fits even a zero-width box (only a negative box refuses it)
+        assert_eq!(caption_fit(0.0, 0.0, false, false, 1.0), CaptionFit::Normal);
+        assert_eq!(caption_fit(0.0, -1.0, false, false, 1.0), CaptionFit::SmallFace);
+        // one character (7 px) fits 7 px exactly, not 6.9
+        assert_eq!(caption_fit(7.0, 7.0, false, false, 1.0), CaptionFit::Normal);
+        assert_eq!(caption_fit(7.0, 6.9, false, false, 1.0), CaptionFit::SmallFace);
+        // a huge caption is never Normal in a finite box
+        assert_ne!(caption_fit(1e30, 1000.0, true, true, 1.0), CaptionFit::Normal);
+        // min_scale 0 makes any caption with a non-negative box Normal (0 <= box)
+        for w in [0.0, 10.0, 1e30] {
+            assert_eq!(caption_fit(w, 0.0, false, false, 0.0), CaptionFit::Normal);
+        }
+        // non-finite: NaN never compares <=, infinity does
+        assert_eq!(caption_fit(f32::NAN, 10.0, true, false, 1.0), CaptionFit::SmallFace);
+        assert_eq!(caption_fit(f32::INFINITY, f32::INFINITY, true, false, 1.0), CaptionFit::Normal);
+        assert_eq!(caption_fit(10.0, f32::NAN, true, false, 1.0), CaptionFit::SmallFace);
+        // two lines only with both a word break and the room
+        assert_eq!(caption_fit(100.0, 10.0, true, true, 1.0), CaptionFit::TwoLines);
+        assert_eq!(caption_fit(100.0, 10.0, true, false, 1.0), CaptionFit::SmallFace);
+        assert_eq!(caption_fit(100.0, 10.0, false, true, 1.0), CaptionFit::SmallFace);
+    }
+
+    // Duplicate audit: lynx-ui-n's toolbar_layout test (crates/lynx-ui-n/src/toolbar_layout.rs:1793)
+    // recomputes menuSqueeze inline as ((room - panels - 8 - padding - items) / width).clamp(0.9, 1.0)
+    // in i32/f64 instead of calling this function. Pin the two spellings together on inputs where the
+    // inline i32 spelling cannot overflow (the 1920 toolbar case and generated neighbours of it).
+    #[test]
+    fn menu_squeeze_matches_the_toolbar_layout_inline_formula() {
+        let inline = |room: i32, panels: i32, width: i32, padding: i32, items: i32| {
+            ((room - panels - 8 - padding - items) as f64 / width as f64).clamp(0.9, 1.0)
+        };
+        let mut seed = 4242u64;
+        for _ in 0..500 {
+            let room = 1000 + (lcg(&mut seed) % 2000) as i32;
+            let panels = (lcg(&mut seed) % 2000) as i32;
+            let padding = (lcg(&mut seed) % 200) as i32;
+            let items = (lcg(&mut seed) % 50) as i32;
+            let width = 1 + (lcg(&mut seed) % 5000) as i32;
+            assert_eq!(menu_squeeze(room, panels, width, padding, items, 0.9), inline(room, panels, width, padding, items));
+        }
+        // the audit's own case: 1904 - 1549 - 8 - 64 - 8 = 275 over 300 px of titles
+        assert_eq!(menu_squeeze(1904, 1549, 300, 64, 8, 0.9), inline(1904, 1549, 300, 64, 8));
+    }
+
+    // Duplicate audit: lynx-ui-h's FrameKnob spells captionFit split in two
+    // (crates/lynx-ui-h/src/frame_knob.rs:54-61: needs = normal > knob - 4 && has_space;
+    // uses = needs && height >= 70). On finite widths it must agree with captionFit at
+    // min_scale 1: TwoLines exactly when they say the second line is taken. (NaN widths are
+    // the one divergence: captionFit treats NaN as not fitting, the split rule's `>` as fitting;
+    // covered by caption_fit_edges.)
+    #[test]
+    fn caption_fit_agrees_with_the_frame_knob_split_rule() {
+        let mut seed = 99_001u64;
+        for _ in 0..500 {
+            let normal = (lcg(&mut seed) % 400) as f32 / 2.0;
+            let knob = (lcg(&mut seed) % 400) as f32 / 2.0;
+            let has_space = lcg(&mut seed) % 2 == 0;
+            let tall = lcg(&mut seed) % 2 == 0;
+            let needs = normal > knob - 4.0 && has_space;
+            let uses = needs && tall;
+            let fit = caption_fit(normal, knob - 4.0, has_space, tall, 1.0);
+            assert_eq!(fit == CaptionFit::TwoLines, uses, "{normal} {knob} {has_space} {tall}");
+            if !needs {
+                assert_eq!(fit == CaptionFit::Normal, normal <= knob - 4.0);
+            }
+        }
+        // the boundary both spellings share: exactly the box fits, one step over does not
+        assert_eq!(caption_fit(46.0, 50.0 - 4.0, true, true, 1.0), CaptionFit::Normal);
+        assert_eq!(caption_fit(46.5, 50.0 - 4.0, true, true, 1.0), CaptionFit::TwoLines);
+        assert_eq!(caption_fit(46.5, 50.0 - 4.0, false, true, 1.0), CaptionFit::SmallFace);
+        assert_eq!(caption_fit(46.5, 50.0 - 4.0, true, false, 1.0), CaptionFit::SmallFace);
+    }
+
+    #[test]
+    fn menu_squeeze_edges() {
+        // one-character title with no room left: the floor
+        assert_eq!(menu_squeeze(100, 100, 1, 0, 0, 0.9), 0.9);
+        // exactly the room: no squeeze; zero or negative free room: the floor
+        assert_eq!(menu_squeeze(108, 0, 100, 0, 0, 0.9), 1.0);
+        assert_eq!(menu_squeeze(8, 0, 100, 0, 0, 0.9), 0.9);
+        assert_eq!(menu_squeeze(0, 0, 100, 0, 0, 0.9), 0.9);
+        // huge text stays at the floor; extreme input ratios are 1, not an overflow
+        assert_eq!(menu_squeeze(1904, 1549, i32::MAX, 64, 8, 0.9), 0.9);
+        assert_eq!(menu_squeeze(i32::MAX, i32::MIN, 300, i32::MIN, i32::MIN, 0.9), 1.0);
+        // min_scale is clamped to [0, 1]: a negative one asks for 0
+        assert_eq!(menu_squeeze(0, 0, 100, 0, 0, -5.0), 0.0);
+        assert_eq!(menu_squeeze(i32::MIN, i32::MAX, 1, i32::MAX, i32::MAX, -5.0), 0.0);
+        // away from the clamps, half the text width doubles the scale (the ratio is preserved)
+        let narrow = menu_squeeze(500, 200, 400, 0, 0, 0.3);
+        let wide = menu_squeeze(500, 200, 800, 0, 0, 0.3);
+        assert!(narrow > 0.3 && narrow < 1.0, "{narrow}");
+        assert!((narrow - 2.0 * wide).abs() < 1e-12, "{narrow} {wide}");
+    }
 }

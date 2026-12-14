@@ -19,6 +19,7 @@ members = [
     "crates/lynx-codecs-c",
     "crates/lynx-dsp-b",
     "crates/lynx-app",
+    "crates/lynx-downgrade",
     "crates/lynx-physmod",
     "crates/lynx-fx",
     "crates/lynx-platform-b",

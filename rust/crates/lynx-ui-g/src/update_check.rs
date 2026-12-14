@@ -1459,6 +1459,33 @@ mod tests {
         assert_eq!(checksums_asset(&releases[2].assets), -1);
     }
 
+    // tests/PluginExport180bTests.inc: pluginexport188b_plugin_downloads_are_never_taken_for_the_app
+    #[test]
+    fn pluginexport188b_plugin_downloads_are_never_taken_for_the_app() {
+        let assets: Vec<Asset> = [
+            "LYNX-Plugins-0.1.26-win-x64.zip",
+            "LYNX-Plugins-0.1.26-win-x64.7z",
+            "LYNX-Plugins-0.1.26-linux-x86_64.tar.xz",
+            "LYNX-Plugins-0.1.26-macos-universal.tar.xz",
+            "LYNX-Plugins-0.1.26-SHA256SUMS.txt",
+        ]
+        .iter()
+        .map(|name| Asset { name: name.to_string(), url: format!("https://example.invalid/{name}"), size: 1 })
+        .collect();
+        for f in [
+            Flavour::WindowsInstaller,
+            Flavour::WindowsPortable,
+            Flavour::Macos,
+            Flavour::LinuxAppImage,
+            Flavour::LinuxTarball,
+        ] {
+            for arch in ["x86_64", "aarch64"] {
+                assert_eq!(asset_for(f, &assets, arch), -1, "{f:?} {arch}");
+            }
+        }
+        assert_eq!(checksums_asset(&assets), -1);
+    }
+
     #[test]
     fn arm64_190oy_linux_packages_per_architecture() {
         let names = [
@@ -1680,6 +1707,25 @@ mod tests {
         assert!(parse_version(&version_as_read_0127(&text)).valid);
         let old190gh = "version=0.1.27-alpha\nfrom=0.1.28\nrollback=1\n";
         assert!(!parse_version(&version_as_read_0127(old190gh)).valid);
+        // 0.1.28's reader (round 190gh): line by line, the keys at the line start
+        let as_read_0128 = |installing: &str| -> InstallingNote {
+            let mut note = InstallingNote::default();
+            for line in installing.split('\n') {
+                let value = line.split_once('=').map_or("", |(_, v)| v);
+                if line.starts_with("version=") && note.version.is_empty() {
+                    note.version = value.to_string();
+                }
+                if line.starts_with("from=") {
+                    note.from = value.to_string();
+                }
+                if line.starts_with("rollback=") {
+                    note.rollback = value == "1";
+                }
+            }
+            note
+        };
+        let by0128 = as_read_0128(&text);
+        assert!(by0128.version == "0.1.27-alpha" && by0128.from == "0.1.29" && by0128.rollback);
         let now = parse_installing(&text);
         assert!(now.version == "0.1.27-alpha" && now.from == "0.1.29" && now.rollback);
         let legacy = parse_installing(old190gh);
@@ -1687,6 +1733,38 @@ mod tests {
         let plain = parse_installing("version=0.1.28-alpha\n");
         assert!(plain.version == "0.1.28-alpha" && plain.from.is_empty() && !plain.rollback);
         assert_eq!(parse_installing("version= 0.1.28-alpha \r\nfrom=0.1.27\r\nrollback=0\r\n").from, "0.1.27");
+        // an update (not going back) from an unknown version: still readable by 0.1.27
+        let up = InstallingNote { version: "0.1.29-alpha".into(), ..InstallingNote::default() };
+        let up_text = format_installing(&up);
+        assert_eq!(version_as_read_0127(&up_text), "0.1.29-alpha");
+        assert!(!parse_installing(&up_text).rollback && parse_installing(&up_text).from.is_empty());
+    }
+
+    // tests/GoBack190hlTests.inc: goback190hl_c_the_skip_is_in_the_settings_older_versions_read
+    #[test]
+    fn goback190hl_c_the_skip_is_in_the_settings_older_versions_read() {
+        let s = Settings { previous: "0.1.28".into(), last_check_ms: 1763200000000, ..Settings::new() };
+        // before the installer of the older version runs: only the skip, the previous stays until the restart
+        let before = skip_left(s.clone(), &parse_version("0.1.29"));
+        assert!(before.skipped == "0.1.29" && before.previous == "0.1.28" && before.last_check_ms == s.last_check_ms);
+        let text = format_settings(&before);
+        assert!(text.contains("\nskipped=0.1.29\n"));
+        // what 0.1.27 does with it: parse, hide v0.1.29-alpha automatically, offer it manually
+        let read = parse_settings(&text);
+        let mut next = Release { version: parse_version("v0.1.29-alpha"), ..Default::default() };
+        assert!(read.skipped == "0.1.29" && !should_show(&next, &read, false) && should_show(&next, &read, true));
+        next.version = parse_version("v0.1.30-alpha");
+        assert!(should_show(&next, &read, false));
+        // after the restart a version that knows going back clears the previous; the skip stays
+        let after = after_rollback(before, &parse_version("0.1.29"));
+        assert!(after.skipped == "0.1.29" && after.previous.is_empty());
+        // an already skipped newer version stays; a version that is no version changes nothing
+        let later = Settings { skipped: "0.1.31-alpha".into(), ..Settings::new() };
+        assert_eq!(skip_left(later, &parse_version("0.1.29")).skipped, "0.1.31-alpha");
+        assert!(skip_left(s, &Version::default()).skipped.is_empty());
+        // a hotfix with four numbers is skipped as written
+        assert_eq!(skip_left(Settings::new(), &parse_version("0.1.28.1")).skipped, "0.1.28.1");
+        assert_eq!(parse_settings("skipped=0.1.28.1\n").skipped, "0.1.28.1");
     }
 
     // tests/Beta190vrTests.inc

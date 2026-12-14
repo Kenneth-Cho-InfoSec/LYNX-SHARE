@@ -20,15 +20,20 @@
 //! with documented safety; the selection, parsing and state logic is portable and tested on Linux.
 
 use lynx_platform::os_paste::{self, Source};
+#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", test))]
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 
 /// DROPFILES: `pFiles` (u32), a POINT (two i32), `fNC` (i32), `fWide` (i32) = 20 bytes.
 pub const DROPFILES_SIZE: usize = 20;
-/// The text fallback gives up beyond this many bytes (the C++ `1 << 20` on the JUCE string's length).
-pub const MAX_TEXT_BYTES: usize = 1 << 20;
+/// The text fallback gives up beyond this many characters (the C++ `1 << 20` on the JUCE string's
+/// length, a character count — `lynx_platform::os_paste::files_of_text` counts chars the same way).
+pub const MAX_TEXT_CHARS: usize = 1 << 20;
 /// The X11 targets asked for, in order (the C++ `readX11` loop).
 pub const X11_TARGETS: [&str; 2] = ["text/uri-list", "x-special/gnome-copied-files"];
+#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
 const PROP_NAME: &str = "LYNX_FILES_SEL";
 
 // ---------------------------------------------------------------- state
@@ -85,7 +90,7 @@ fn exists_fs(p: &str) -> bool {
 /// never turns into files. Note the faithful quirk: a duplicated path de-duplicates in `existingOnly`, the
 /// sizes differ, and the result is empty.
 pub fn files_of_text_with(text: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
-    if text.len() > MAX_TEXT_BYTES {
+    if text.chars().count() > MAX_TEXT_CHARS {
         return Vec::new();
     }
     let out = os_paste::paths_of_text(text);
@@ -350,6 +355,7 @@ pub fn fake_owner_skip_reason(display: Option<&str>, wslg_dir_exists: bool) -> O
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
 struct FakeOwner {
     display: usize, // `Display*`, as a value so the struct is Send; only the owner thread touches it
     window: u64,
@@ -358,6 +364,7 @@ struct FakeOwner {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
 fn fake_owner() -> &'static Mutex<Option<FakeOwner>> {
     static OWNER: OnceLock<Mutex<Option<FakeOwner>>> = OnceLock::new();
     OWNER.get_or_init(|| Mutex::new(None))
@@ -567,32 +574,53 @@ mod mac {
         unsafe { sel_registerName(c.as_ptr()) }
     }
     unsafe fn msg0(obj: Ptr, name: &str) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name))
+        // SAFETY: objc_msgSend cast to the selector's documented signature; obj is a live object.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name))
+        }
     }
     unsafe fn msg1(obj: Ptr, name: &str, arg: Ptr) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name), arg)
+        // SAFETY: as msg0, with the selector's one object argument.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name), arg)
+        }
     }
     unsafe fn msg2(obj: Ptr, name: &str, a: Ptr, b: Ptr) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name), a, b)
+        // SAFETY: as msg0, with the selector's two object arguments.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name), a, b)
+        }
     }
     unsafe fn msg_i64(obj: Ptr, name: &str) -> i64 {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> i64 = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name))
+        // SAFETY: as msg0; the selector returns an integer.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr) -> i64 = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name))
+        }
     }
     unsafe fn msg_usize(obj: Ptr, name: &str) -> usize {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name))
+        // SAFETY: as msg0; the selector returns an unsigned count.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr) -> usize = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name))
+        }
     }
     unsafe fn msg_bool(obj: Ptr, name: &str) -> bool {
-        let f: unsafe extern "C" fn(Ptr, Ptr) -> i8 = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name)) != 0
+        // SAFETY: as msg0; a BOOL selector returns a byte.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr) -> i8 = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name)) != 0
+        }
     }
     unsafe fn msg_u8_arg(obj: Ptr, name: &str, arg: u8) -> Ptr {
-        let f: unsafe extern "C" fn(Ptr, Ptr, u8) -> Ptr = std::mem::transmute(objc_msgSend);
-        f(obj, sel(name), arg)
+        // SAFETY: as msg0, with the selector's byte argument.
+        unsafe {
+            let f: unsafe extern "C" fn(Ptr, Ptr, u8) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
+            f(obj, sel(name), arg)
+        }
     }
     fn c_string(ptr: *const c_char) -> Option<String> {
         if ptr.is_null() {
@@ -622,7 +650,7 @@ mod mac {
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let url = {
-                    let f: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr = std::mem::transmute(objc_msgSend);
+                    let f: unsafe extern "C" fn(Ptr, Ptr, usize) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
                     f(urls, sel("objectAtIndex:"), i)
                 };
                 if msg_bool(url, "isFileURL") {
@@ -642,7 +670,7 @@ mod mac {
             let board = msg0(class("NSPasteboard"), "generalPasteboard");
             let type_name = {
                 let c = b"public.utf8-plain-text\0";
-                let f: unsafe extern "C" fn(Ptr, Ptr, *const c_char) -> Ptr = std::mem::transmute(objc_msgSend);
+                let f: unsafe extern "C" fn(Ptr, Ptr, *const c_char) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
                 f(class("NSString"), sel("stringWithUTF8String:"), c.as_ptr().cast::<c_char>())
             };
             let text = msg1(board, "stringForType:", type_name);
@@ -1176,17 +1204,102 @@ mod tests {
     }
 
     #[test]
+    fn hdrop_adversarial_blocks_never_panic() {
+        // pFiles exactly at the header end and exactly at the block end: header-only / the >= bound
+        let mut at_header = build_hdrop(&["/a"], false);
+        at_header[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        assert_eq!(files_of_hdrop(&at_header), ["/a"]);
+        let mut at_end = build_hdrop(&["/a"], false);
+        let end = at_end.len() as u32;
+        at_end[0..4].copy_from_slice(&end.to_le_bytes());
+        assert!(files_of_hdrop(&at_end).is_empty());
+        // pFiles just below the header, and u32::MAX: nothing
+        let mut below = build_hdrop(&["/a"], false);
+        below[0..4].copy_from_slice(&(DROPFILES_SIZE as u32 - 1).to_le_bytes());
+        assert!(files_of_hdrop(&below).is_empty());
+        let mut huge = build_hdrop(&["/a"], false);
+        huge[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(files_of_hdrop(&huge).is_empty());
+        // wide list cut mid unit: the odd byte is ignored, the complete unit still decodes
+        let mut odd = build_hdrop(&["ab"], true);
+        odd.truncate(odd.len() - 3);
+        assert_eq!(files_of_hdrop(&odd), ["ab"]);
+        // an embedded NUL in a wide name splits it: the next unit starts a new name
+        let mut embedded = vec![0u8; DROPFILES_SIZE];
+        embedded[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        embedded[16..20].copy_from_slice(&1i32.to_le_bytes());
+        for u in "a\0b".encode_utf16() {
+            embedded.extend_from_slice(&u.to_le_bytes());
+        }
+        embedded.extend_from_slice(&0u16.to_le_bytes());
+        embedded.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(files_of_hdrop(&embedded), ["a", "b"]);
+        // ANSI, no terminator at all: the block end ends the name
+        let mut no_nul = vec![0u8; DROPFILES_SIZE];
+        no_nul[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        no_nul.extend_from_slice(b"/raw");
+        assert_eq!(files_of_hdrop(&no_nul), ["/raw"]);
+        // ANSI with embedded NULs: each one ends a name, the empty name stops the list
+        let mut ansi_nul = vec![0u8; DROPFILES_SIZE];
+        ansi_nul[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        ansi_nul.extend_from_slice(b"/a\0/b\0\0");
+        assert_eq!(files_of_hdrop(&ansi_nul), ["/a", "/b"]);
+        // duplicates survive the decoder; existing_only is what de-duplicates
+        assert_eq!(files_of_hdrop(&build_hdrop(&["/a", "/a"], false)), ["/a", "/a"]);
+        // invalid UTF-8 is lossy, never a panic
+        let mut bad_utf8 = vec![0u8; DROPFILES_SIZE];
+        bad_utf8[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xff, 0xfe, b'x', 0, 0]);
+        assert_eq!(files_of_hdrop(&bad_utf8).len(), 1);
+        // a wide flag of any nonzero value is wide (the C++ `fWide != 0`)
+        let mut flag2 = build_hdrop(&["z"], true);
+        flag2[16..20].copy_from_slice(&2i32.to_le_bytes());
+        assert_eq!(files_of_hdrop(&flag2), ["z"]);
+        // an all-zero wide list: the first empty name ends it
+        assert!(files_of_hdrop(&build_hdrop(&[], true)).is_empty());
+    }
+
+    #[test]
+    fn hdrop_wide_units_at_odd_offsets_and_bad_surrogates() {
+        // pFiles lands on an odd byte: units are read from there and the trailing odd byte is dropped
+        let mut odd_start = vec![0u8; DROPFILES_SIZE];
+        odd_start[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        odd_start[16..20].copy_from_slice(&1i32.to_le_bytes());
+        odd_start.push(0xff);
+        odd_start.extend_from_slice(&[b'a', 0, 0, 0, 0, 0]);
+        assert_eq!(files_of_hdrop(&odd_start).len(), 1);
+        // a lone high surrogate is lossy (U+FFFD), never a panic
+        let mut surrogate = vec![0u8; DROPFILES_SIZE];
+        surrogate[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        surrogate[16..20].copy_from_slice(&1i32.to_le_bytes());
+        surrogate.extend_from_slice(&0xd800u16.to_le_bytes());
+        surrogate.extend_from_slice(&0u16.to_le_bytes());
+        surrogate.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(files_of_hdrop(&surrogate), ["\u{fffd}"]);
+        // a single list byte is not a whole unit
+        let mut one = vec![0u8; DROPFILES_SIZE];
+        one[0..4].copy_from_slice(&(DROPFILES_SIZE as u32).to_le_bytes());
+        one[16..20].copy_from_slice(&1i32.to_le_bytes());
+        one.push(0x41);
+        assert!(files_of_hdrop(&one).is_empty());
+    }
+
+    #[test]
     fn existing_only_and_text_fallback() {
         let exists = exists_among(&["/tmp/a.wav", "/tmp/b c.wav", "C:\\Samples\\Kick.wav"]);
         assert_eq!(
             existing_only(&["/tmp/a.wav".into(), "relative.wav".into(), "/tmp/a.wav".into(), "/tmp/no.wav".into(), "/tmp/b c.wav".into()], &exists),
             ["/tmp/a.wav", "/tmp/b c.wav"]
         );
+        // the empty entry is dropped too (the C++ p.isNotEmpty())
+        assert_eq!(existing_only(&["".into(), "/tmp/a.wav".into()], &exists), ["/tmp/a.wav"]);
         // Round190tpCheck.inc: "text fallback: file:// URIs and paths" / "words stay text"
         assert_eq!(
-            files_of_text_with("file:///tmp/a.wav\n/tmp/b%20c.wav", &exists),
+            files_of_text_with("file:///tmp/a.wav\nfile:///tmp/b%20c.wav", &exists),
             ["/tmp/a.wav", "/tmp/b c.wav"]
         );
+        // a plain path is not a URI: its %20 stays literal (OsPaste.h pathsOfText), so it is not the existing file
+        assert!(files_of_text_with("file:///tmp/a.wav\n/tmp/b%20c.wav", &exists).is_empty());
         assert!(files_of_text_with("hello world", &exists).is_empty());
         assert!(files_of_text_with("/tmp/no.wav", &exists).is_empty());
         assert!(files_of_text_with("Loop A", &exists).is_empty());
@@ -1194,14 +1307,57 @@ mod tests {
         assert!(files_of_text_with("file:///tmp/a.wav\nsome words", &exists).is_empty());
         // the faithful quirk: a duplicated existing path de-duplicates in existingOnly, sizes differ, empty
         assert!(files_of_text_with("/tmp/a.wav\n/tmp/a.wav", &exists).is_empty());
-        // over the 1 MiB cap: nothing
+        // over the cap: nothing
         let big = format!("{}\n", "/tmp/a.wav".repeat(200_000));
-        assert!(big.len() > MAX_TEXT_BYTES);
+        assert!(big.chars().count() > MAX_TEXT_CHARS);
         assert!(files_of_text_with(&big, &exists).is_empty());
+        // exactly the cap is still read (the C++ test is `>`, not `>=`); the spaces trim off the line
+        let at_cap = format!("/tmp/a.wav{}", " ".repeat(MAX_TEXT_CHARS - "/tmp/a.wav".len()));
+        assert_eq!(at_cap.chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(files_of_text_with(&at_cap, &exists), ["/tmp/a.wav"]);
+        // the cap counts characters, not bytes (JUCE String::length()): a comment line of 2-byte chars
+        // taking the text past the cap in bytes but not in characters still parses
+        let tail = "\n/tmp/a.wav";
+        let wide = format!("#{}{}", "é".repeat(MAX_TEXT_CHARS - 1 - tail.chars().count()), tail);
+        assert_eq!(wide.chars().count(), MAX_TEXT_CHARS);
+        assert!(wide.len() > MAX_TEXT_CHARS, "the byte length alone would trip a byte cap");
+        assert_eq!(files_of_text_with(&wide, &exists), ["/tmp/a.wav"]);
+        let wider = format!("#{}{}", "é".repeat(MAX_TEXT_CHARS - tail.chars().count()), tail);
+        assert_eq!(wider.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(files_of_text_with(&wider, &exists).is_empty());
         // fallback order: system files first, text only when they name nothing existing
         assert_eq!(files_or_text_fallback(&["/tmp/a.wav".into()], "hello", &exists), ["/tmp/a.wav"]);
         assert_eq!(files_or_text_fallback(&["/tmp/no.wav".into()], "/tmp/b c.wav", &exists), ["/tmp/b c.wav"]);
         assert!(files_or_text_fallback(&[], "hello", &exists).is_empty());
+    }
+
+    #[test]
+    fn text_cap_adversarial_boundaries() {
+        let exists = exists_among(&["/tmp/a.wav", "/tmp/café.wav"]);
+        // empty / comment-only text: nothing named, under the cap
+        assert!(files_of_text_with("", &exists).is_empty());
+        assert!(files_of_text_with("# just a comment\n\n", &exists).is_empty());
+        // a unicode path itself parses (the cap is the only gate here)
+        assert_eq!(files_of_text_with("/tmp/café.wav", &exists), ["/tmp/café.wav"]);
+        // astral characters count once each (JUCE String::length() counts code points):
+        // a comment line of emoji at exactly the cap in chars, ~4x in bytes, still parses
+        let tail = "\n/tmp/a.wav";
+        let wide = format!("#{}{}", "😀".repeat(MAX_TEXT_CHARS - 1 - tail.chars().count()), tail);
+        assert_eq!(wide.chars().count(), MAX_TEXT_CHARS);
+        assert!(wide.len() > MAX_TEXT_CHARS * 3);
+        assert_eq!(files_of_text_with(&wide, &exists), ["/tmp/a.wav"]);
+        let wider = format!("#{}{}", "😀".repeat(MAX_TEXT_CHARS - tail.chars().count()), tail);
+        assert_eq!(wider.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(files_of_text_with(&wider, &exists).is_empty());
+        // combining sequences count per code point, not per grapheme: "e" + U+0301 is 2 chars
+        let pairs = (MAX_TEXT_CHARS - 1 - tail.chars().count()) / 2;
+        let combined = format!("#{}{}", "e\u{301}".repeat(pairs), tail);
+        assert_eq!(combined.chars().count(), 1 + pairs * 2 + tail.chars().count());
+        assert_eq!(files_of_text_with(&combined, &exists), ["/tmp/a.wav"]);
+        // one trailing space past the cap on the path line itself: nothing
+        let over = format!("/tmp/a.wav{}", " ".repeat(MAX_TEXT_CHARS + 1 - "/tmp/a.wav".len()));
+        assert_eq!(over.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(files_of_text_with(&over, &exists).is_empty());
     }
 
     #[test]
@@ -1215,6 +1371,9 @@ mod tests {
         std::fs::write(&b, b"x").unwrap();
         let uri = |p: &std::path::Path| format!("file://{}\n", p.display().to_string().replace(' ', "%20"));
         assert_eq!(files_of_text(&format!("{}{}", uri(&a), uri(&b))), [a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]);
+        // a URI line and a plain path line together (the C++ check's form: uri(fileA) + "\n" + fileB's path)
+        let mixed = format!("file://{}\n{}", a.display().to_string().replace(' ', "%20"), b.display());
+        assert_eq!(files_of_text(&mixed), [a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()]);
         assert!(files_of_text(&dir.join("no.wav").display().to_string()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1262,6 +1421,9 @@ mod tests {
         assert!(fake_owner_skip_reason(Some(":0"), true).is_some());
         assert!(fake_owner_skip_reason(Some(":0"), false).is_none());
         assert!(fake_owner_skip_reason(Some(":99"), true).is_none());
+        // the C++ note's message, verbatim
+        assert_eq!(fake_owner_skip_reason(Some(":0"), true).unwrap(), "skipped: the display is a desktop's (:0)");
+        assert_eq!(fake_owner_skip_reason(None, false).unwrap(), "skipped: the display is a desktop's ()");
     }
 
     /// The whole state machine in one test (the state is process-global; see the C++ checks in
@@ -1309,6 +1471,16 @@ mod tests {
         let copied3 = copied.clone();
         set_provider_for_checks(Some(Box::new(move || copied3.clone())), None);
         assert_eq!(change_token(), copied.join("\n"));
+        // a token fn alone: changeToken takes it with no file provider
+        set_provider_for_checks(None, Some(Box::new(|| "tok".to_string())));
+        assert_eq!(change_token(), "tok");
+        // the provider's list goes through existingOnly too: a missing path and a repeat are dropped
+        let a_path = a.to_string_lossy().into_owned();
+        let dup = vec![a_path.clone(), a_path.clone(), dir.join("missing.wav").to_string_lossy().into_owned()];
+        set_provider_for_checks(Some(Box::new(move || dup.clone())), None);
+        assert_eq!(files(), [a_path.clone()]);
+        // accepts None: every file is placeable
+        assert_eq!(files_to_paste(true, None), [a_path]);
         // cleanup: no provider, no test-run allowance (other tests must see the plain state)
         set_provider_for_checks(None, None);
         allow_in_test_run(false);
@@ -1347,6 +1519,8 @@ mod tests {
             let got = read_system_files();
             assert_eq!(got, copied, "X11: text/uri-list read from another program's CLIPBOARD");
             assert!(fake_owner_answers_for_checks() >= 1);
+            // files() reads the same owner (in a normal test run may_read is not gated)
+            assert_eq!(files(), copied);
             // the token carries the owner and the list itself
             let token = change_token();
             assert!(token.contains('|') && token.ends_with(&copied.join("\n")), "token: {token}");
@@ -1360,6 +1534,10 @@ mod tests {
             // an owner without a file list gives no files
             if start_fake_owner_for_checks("text/html", "<b>hello</b>").is_empty() {
                 assert!(read_system_files().is_empty());
+                // no files: the token is the owner plus the text's hash (the C++ changeToken)
+                let text = clipboard_text();
+                let token = change_token();
+                assert!(token.ends_with(&format!("|{}", text_hash_hex(text.as_bytes()))), "token: {token} (text: {text:?})");
                 stop_fake_owner_for_checks();
             }
         } else {

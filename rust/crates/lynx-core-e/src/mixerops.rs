@@ -489,6 +489,59 @@ pub fn delete_track(song: &mut Song, t: i32) -> bool {
     true
 }
 
+/// Routes `channels` to insert `track` (all of them), or, with `starting_here`, to consecutive
+/// inserts from `track` on (adding inserts as needed, up to `MAX_MIXER_TRACKS`), each insert taking
+/// its channel's name and colour. Returns each channel's insert (0 for a bad channel).
+/// (C++ `linkChannels`)
+pub fn link_channels(song: &mut Song, channels: &[i32], track: i32, starting_here: bool) -> Vec<i32> {
+    let mut result = Vec::new();
+    if song.mixer.is_empty() {
+        song.mixer = CowVector::from_vec(Song::default_mixer(0));
+    }
+    let track = track.clamp(0, song.mixer.size() as i32 - 1);
+    let mut next = track;
+    for &channel in channels {
+        if channel < 0 || channel >= song.channels.size() as i32 {
+            result.push(0);
+            continue;
+        }
+        while next >= song.mixer.size() as i32 && song.mixer.size() < MAX_MIXER_TRACKS as usize {
+            let mut added = MixerTrack::default();
+            added.name = format!("Insert {}", song.mixer.size() - 1);
+            song.mixer.push(added);
+        }
+        let target = next.min(song.mixer.size() as i32 - 1);
+        song.channels.edit()[channel as usize].mixer_track = target;
+        result.push(target);
+        if starting_here && track > 0 {
+            // FL (issue #357, live check 190te): each insert of the row takes its channel's name and colour
+            let (name, colour) = {
+                let c = &song.channels[channel as usize];
+                (c.name.clone(), c.colour)
+            };
+            let insert = &mut song.mixer.edit()[target as usize];
+            insert.name = name;
+            insert.colour = colour;
+            next += 1;
+        }
+    }
+    result
+}
+
+/// Removes the unused inserts at the end of the mixer, keeping at least `keep` inserts (round 163).
+/// (`Song::insertInUse` decides; `delete_track` moves every reference.) (C++ `removeUnusedTrailingInserts`)
+pub fn remove_unused_trailing_inserts(song: &mut Song, keep: i32) -> i32 {
+    let mut removed = 0;
+    while song.mixer.size() as i32 - 1 > keep.max(0) && !song.insert_in_use(song.mixer.size() as i32 - 1) {
+        if !delete_track(song, song.mixer.size() as i32 - 1) {
+            break;
+        }
+        song.mixer.pop();
+        removed += 1;
+    }
+    removed
+}
+
 // FL's colour blend for a gradient selection: step k of n between two 0xAARRGGBB colours (FL
 // blends each component with an arithmetic shift of (b - a) * 16 * amount).
 pub fn gradient_colour_step(from: u32, to: u32, k: i32, n: i32) -> u32 {
@@ -682,5 +735,76 @@ mod tests {
         assert_eq!(song.vcas.len(), 1);
         assert_eq!(song.vcas[0].parent, -1);
         assert_eq!(song.automations[1].target.kind, AutomationTargetKind::None);
+    }
+
+    // tests/WorkflowP2Tests.inc: p2_mixer_link_route_sidechain (the link half) and
+    // tests/Latency356teTests.inc: linkChannels names / colours / the Master
+    #[test]
+    fn link_channels_routes_and_names_the_inserts() {
+        let mut song = Song::make_default();
+        song.mixer = CowVector::from_vec(Song::default_mixer(3));
+        song.channels.resize(3, ChannelDef::default());
+        let inserts = link_channels(&mut song, &[0, 1, 2], 2, true);
+        assert_eq!(inserts, vec![2, 3, 4]);
+        assert_eq!(song.mixer.size(), 5); // one insert added
+        let inserts = link_channels(&mut song, &[0, 2], 1, false);
+        assert_eq!(inserts, vec![1, 1]);
+        assert_eq!(song.channels[0].mixer_track, 1);
+        assert_eq!(song.channels[2].mixer_track, 1);
+
+        // starting here: each insert takes its channel's name and colour
+        let mut song = Song::make_default();
+        song.mixer = CowVector::from_vec(Song::default_mixer(4));
+        song.channels.resize(3, ChannelDef::default());
+        song.channels.edit()[0].name = "Kick".into();
+        song.channels.edit()[1].name = "Clap".into();
+        song.channels.edit()[2].name = "Hat".into();
+        song.channels.edit()[1].colour = 0xff336699;
+        song.channels.edit()[2].colour = 0xff996633;
+        let inserts = link_channels(&mut song, &[1, 2], 3, true);
+        assert_eq!(inserts, vec![3, 4]);
+        assert_eq!(song.mixer.size(), 5);
+        assert_eq!(song.mixer[3].name, "Clap");
+        assert_eq!(song.mixer[4].name, "Hat");
+        assert_eq!(song.mixer[3].colour, 0xff336699);
+        assert_eq!(song.mixer[4].colour, 0xff996633);
+        let (before_name, before_colour) = (song.mixer[1].name.clone(), song.mixer[1].colour);
+        link_channels(&mut song, &[0, 2], 1, false);
+        assert_eq!(song.channels[0].mixer_track, 1);
+        assert_eq!(song.channels[2].mixer_track, 1);
+        assert_eq!(song.mixer[1].name, before_name);
+        assert_eq!(song.mixer[1].colour, before_colour);
+        // from the Master: everything to the Master, nothing renamed
+        link_channels(&mut song, &[1], 0, true);
+        assert_eq!(song.channels[1].mixer_track, 0);
+        assert_eq!(song.mixer[0].name, Song::default_mixer(1)[0].name);
+    }
+
+    // tests/Workflow163Tests.inc: workflow163_unused_inserts
+    #[test]
+    fn workflow163_unused_inserts() {
+        let mut song = Song::make_default(); // channels on inserts 1..5
+        assert!(song.insert_in_use(0) && song.insert_in_use(1) && song.insert_in_use(5) && !song.insert_in_use(6));
+        song.mixer.edit()[8].volume = 0.5; // a fader moved by hand
+        song.mixer.edit()[9].colour = 0xFF112233;
+        let first = song.mixer[0].effects[0].clone();
+        song.mixer.edit()[10].effects.push(first.clone());
+        song.mixer.edit()[12].effects.push(first);
+        song.mixer.edit()[12].effects.edit()[0].sidechain = 13; // a side-chain source is in use
+        assert!(song.insert_in_use(8) && song.insert_in_use(9) && song.insert_in_use(10) && song.insert_in_use(13) && !song.insert_in_use(11));
+        let mut a = Automation::default();
+        a.target = AutomationTarget { kind: AutomationTargetKind::MixerPan, index: 14, ..Default::default() };
+        song.automations.push(a);
+        assert!(song.insert_in_use(14) && !song.insert_in_use(15));
+        assert_eq!(song.next_free_insert(), 6);
+
+        // removing the unused ones at the end: 15, 16 go; 14 (automated) stays
+        assert_eq!(remove_unused_trailing_inserts(&mut song, 0), 2);
+        assert_eq!(song.mixer.size(), 15);
+        assert_eq!(remove_unused_trailing_inserts(&mut song, 0), 0);
+        let mut empty = Song::make_default();
+        empty.channels.clear();
+        assert_eq!(remove_unused_trailing_inserts(&mut empty, 3), 13);
+        assert_eq!(empty.mixer.size(), 4);
     }
 }

@@ -47,6 +47,20 @@ mod tests {
     }
 
     #[test]
+    fn wavpack_truncated_headers_never_panic() {
+        for len in 0..64 {
+            let mut v = b"wvpk".to_vec();
+            v.resize(len.max(4), 0);
+            let _ = decode(&v[..len]); // never panics
+        }
+        // a header claiming a huge block size
+        let mut v = b"wvpk".to_vec();
+        v.resize(32, 0);
+        v[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let _ = decode(&v);
+    }
+
+    #[test]
     fn wavpack_never_panics_on_truncated_or_mutated_files() {
         let full: &[u8] = include_bytes!("../tests/fixtures/tone.wv");
         for cut in [0, 1, 4, 8, 32, 100, full.len() / 2, full.len() - 1] {

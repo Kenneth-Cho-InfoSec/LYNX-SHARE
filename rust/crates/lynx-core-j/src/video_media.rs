@@ -338,7 +338,7 @@ pub fn push_s16le(out: &mut Vec<i16>, data: &[u8], carry: &mut Option<u8>) {
 pub fn wav_from_track(track: &AudioTrack) -> Vec<u8> {
     let channels = 2u16;
     let rate = track.rate.round().max(1.0) as u32;
-    let data_len = (track.frames().max(0) as u32) * channels as u32 * 2;
+    let data_len = (track.frames().max(0) as u32).saturating_mul(channels as u32 * 2);
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -347,7 +347,7 @@ pub fn wav_from_track(track: &AudioTrack) -> Vec<u8> {
     out.extend_from_slice(&1u16.to_le_bytes()); // PCM
     out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+    out.extend_from_slice(&rate.saturating_mul(channels as u32 * 2).to_le_bytes());
     out.extend_from_slice(&(channels * 2).to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
@@ -377,6 +377,88 @@ pub fn ffmpeg_extract_args(ffmpeg: &str, video: &str, wav: &str, report: &str) -
     }
     args.extend(["-c:a".to_string(), "pcm_s16le".to_string(), wav.to_string()]);
     args
+}
+
+/// The ffmpeg arguments of `extractSoundFileToWav`: the first audio stream as 32-bit float WAV at the
+/// file's own rate and channel count.
+pub fn ffmpeg_sound_file_args(ffmpeg: &str, file: &str, wav: &str) -> Vec<String> {
+    [
+        ffmpeg, "-nostdin", "-v", "quiet", "-y", "-i", file, "-vn", "-sn", "-dn", "-map", "0:a:0", "-c:a",
+        "pcm_f32le", "-f", "wav", wav,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// The message `soundFileMessage` shows for an audio file that could not be read: the ffmpeg
+/// install help when there is no decoder at all, else that its audio could not be decoded.
+pub fn sound_file_message(file_name: &str, no_decoder: bool) -> String {
+    let ext = file_name.rsplit('.').next().unwrap_or("").trim_start_matches('.').to_uppercase();
+    if no_decoder {
+        let mut s = format!(
+            "LYNX SHARE reads {ext} files on Linux with ffmpeg, which is not installed. Install it (free), then load the file again:"
+        );
+        s.push_str("\n\n");
+        s.push_str("Ubuntu, Debian, Mint:  sudo apt install ffmpeg\n");
+        s.push_str("Fedora:  sudo dnf install ffmpeg-free  (every codec: ffmpeg from RPM Fusion)\n");
+        s.push_str("Arch, Manjaro:  sudo pacman -S ffmpeg\n");
+        s.push_str("openSUSE:  sudo zypper install ffmpeg");
+        return s;
+    }
+    format!("{file_name} could not be read: the audio in this file could not be decoded")
+}
+
+/// Which path `extractAudioToWav` takes for a video's sound track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackExtraction {
+    /// No sound track to write.
+    Nothing,
+    /// The native decoder's track, as a WAV.
+    Native,
+    /// The ffmpeg process.
+    Ffmpeg,
+    /// There is sound but no decoder for it.
+    NoDecoder,
+}
+
+/// The `extractAudioToWav` decision: the native decoder first unless the probe came from ffmpeg,
+/// then ffmpeg. `native_track` says the platform decoder gave a sound track.
+pub fn track_extraction(info_has_audio: bool, backend: &str, native_track: bool, has_ffmpeg: bool) -> TrackExtraction {
+    if !info_has_audio {
+        return TrackExtraction::Nothing;
+    }
+    if backend != "ffmpeg" && native_track {
+        return TrackExtraction::Native;
+    }
+    if has_ffmpeg {
+        TrackExtraction::Ffmpeg
+    } else {
+        TrackExtraction::NoDecoder
+    }
+}
+
+/// Which path `extractSoundFileToWav` takes for an audio file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundExtraction {
+    /// The native decoder's samples (float WAV at their rate and channels).
+    Native,
+    /// The ffmpeg process (32-bit float WAV).
+    Ffmpeg,
+    /// Nothing could read it; `no_decoder` says there is no decoder at all (the install help).
+    Failed { no_decoder: bool },
+}
+
+/// The `extractSoundFileToWav` decision: the native samples when they were decoded, else ffmpeg.
+/// With no ffmpeg it failed, and it has no decoder when the platform has no native backend.
+pub fn sound_file_extraction(native_decoded: bool, has_ffmpeg: bool, native_backend: &str) -> SoundExtraction {
+    if native_decoded {
+        SoundExtraction::Native
+    } else if has_ffmpeg {
+        SoundExtraction::Ffmpeg
+    } else {
+        SoundExtraction::Failed { no_decoder: native_backend.is_empty() }
+    }
 }
 
 /// How to install ffmpeg on this system, several lines.
@@ -1069,6 +1151,32 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 8);
         assert_eq!(wav.len(), 44 + 8);
         assert_eq!(i16::from_le_bytes([wav[44], wav[45]]), 1);
+        // an odd sample count: the stray half pair is dropped, the data length is whole frames
+        let odd = wav_from_track(&AudioTrack { rate: 44100.0, samples: vec![1, 2, 3] });
+        assert_eq!(u32::from_le_bytes(odd[40..44].try_into().unwrap()), 4);
+        assert_eq!(odd.len(), 44 + 4);
+        assert_eq!(&odd[44..48], &[1, 0, 2, 0]);
+        // extreme and non-finite rates saturate instead of overflowing
+        let huge = wav_from_track(&AudioTrack { rate: f64::MAX, samples: vec![] });
+        assert_eq!(u32::from_le_bytes(huge[24..28].try_into().unwrap()), u32::MAX);
+        assert_eq!(u32::from_le_bytes(huge[28..32].try_into().unwrap()), u32::MAX);
+        let nan = wav_from_track(&AudioTrack { rate: f64::NAN, samples: vec![] });
+        assert_eq!(u32::from_le_bytes(nan[24..28].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn ffmpeg_args_keep_paths_verbatim() {
+        let video = "/media/My Movies/it's \"quoted\" - take/日本語 🎬.mp4";
+        let wav = "/tmp/a b/c'd\"/ünïcode.wav";
+        let extract = ffmpeg_extract_args("ffmpeg", video, wav, "Audio: pcm, 48000 Hz, stereo");
+        assert_eq!(extract[extract.iter().position(|a| a == "-i").unwrap() + 1], video);
+        assert_eq!(extract.last().unwrap(), wav);
+        let sound = ffmpeg_sound_file_args("ffmpeg", video, wav);
+        assert_eq!(sound[sound.iter().position(|a| a == "-i").unwrap() + 1], video);
+        assert_eq!(sound.last().unwrap(), wav);
+        // one argument each: nothing is split or escaped
+        assert_eq!(extract.iter().filter(|a| a.as_str() == video).count(), 1);
+        assert_eq!(sound.iter().filter(|a| a.as_str() == wav).count(), 1);
     }
 
     struct FakeBackend {
@@ -1187,6 +1295,46 @@ mod tests {
         let mono = ffmpeg_extract_args("ffmpeg", "a.mp4", "a.wav", "Audio: pcm, 48000 Hz, mono, s16");
         assert!(!mono.windows(2).any(|w| w == ["-ac", "2"]));
         assert_eq!(&mono[mono.len() - 3..], &["-c:a".to_string(), "pcm_s16le".to_string(), "a.wav".to_string()]);
+    }
+
+    #[test]
+    fn sound_file_args_and_messages() {
+        assert_eq!(
+            ffmpeg_sound_file_args("ffmpeg", "x.m4a", "x.wav"),
+            [
+                "ffmpeg", "-nostdin", "-v", "quiet", "-y", "-i", "x.m4a", "-vn", "-sn", "-dn", "-map", "0:a:0", "-c:a",
+                "pcm_f32le", "-f", "wav", "x.wav"
+            ]
+        );
+        let m = sound_file_message("Take.m4a", true);
+        assert!(m.starts_with("LYNX SHARE reads M4A files"));
+        assert!(m.contains("sudo apt install ffmpeg"));
+        assert!(m.ends_with("sudo zypper install ffmpeg"));
+        assert_eq!(
+            sound_file_message("Take.m4a", false),
+            "Take.m4a could not be read: the audio in this file could not be decoded"
+        );
+    }
+
+    #[test]
+    fn extraction_decisions_follow_the_decoders() {
+        assert_eq!(track_extraction(false, "ffmpeg", true, true), TrackExtraction::Nothing);
+        // the native decoder first, unless the probe came from ffmpeg
+        assert_eq!(track_extraction(true, "coreaudio", true, false), TrackExtraction::Native);
+        assert_eq!(track_extraction(true, "ffmpeg", true, true), TrackExtraction::Ffmpeg);
+        assert_eq!(track_extraction(true, "coreaudio", false, true), TrackExtraction::Ffmpeg);
+        assert_eq!(track_extraction(true, "coreaudio", false, false), TrackExtraction::NoDecoder);
+
+        assert_eq!(sound_file_extraction(true, false, ""), SoundExtraction::Native);
+        assert_eq!(sound_file_extraction(false, true, ""), SoundExtraction::Ffmpeg);
+        assert_eq!(
+            sound_file_extraction(false, false, ""),
+            SoundExtraction::Failed { no_decoder: true } // no native backend, no ffmpeg
+        );
+        assert_eq!(
+            sound_file_extraction(false, false, "CoreAudio"),
+            SoundExtraction::Failed { no_decoder: false }
+        );
     }
 
     // --- the frame decoder state machine ---

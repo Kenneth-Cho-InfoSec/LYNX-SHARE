@@ -11,3 +11,34 @@ pub mod plugin_instance;
 pub mod plugin_sandbox;
 pub mod sandbox_proxy;
 pub mod vst2_format;
+
+/// Deterministic generator for the property tests (no external dependency).
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// xorshift64*: same seed, same stream.
+    pub struct Rng(u64);
+
+    impl Rng {
+        pub fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+        }
+
+        pub fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// 0 .. n (n > 0).
+        pub fn below(&mut self, n: u32) -> u32 {
+            (self.next_u64() % n as u64) as u32
+        }
+
+        pub fn range(&mut self, low: i32, high: i32) -> i32 {
+            low + self.below((high - low + 1) as u32) as i32
+        }
+    }
+}

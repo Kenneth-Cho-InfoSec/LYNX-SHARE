@@ -74,7 +74,8 @@ fn renders_a_mod_to_a_wav_with_the_cpp_header() {
 
     let b = std::fs::read(&wav).unwrap();
     assert_eq!(&b[0..4], b"RIFF");
-    assert_eq!(&b[8..12], b"WAVEfmt ");
+    assert_eq!(&b[8..12], b"WAVE");
+    assert_eq!(&b[12..16], b"fmt ");
     assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize, b.len() - 8);
     assert_eq!(u16::from_le_bytes([b[20], b[21]]), 1); // PCM
     assert_eq!(u16::from_le_bytes([b[22], b[23]]), 2); // stereo

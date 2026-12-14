@@ -5,5 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+argon2 = "0.6.0"
+blake2 = "0.11.0"
+chacha20poly1305 = "0.11.0"
+curve25519-dalek = "5.1.0"
+getrandom = "0.4.4"
 lynx-core = { workspace = true }
 lynx-formats = { workspace = true }

@@ -1,0 +1,145 @@
+# Parity gap report
+
+4682 C++ tests: **2092 matched**, **2590 unmatched** across **712 files**.
+
+Rust path: **1377** cases have an accepted module, **186** only a suggestion, **1027** none.
+
+Areas come from the crate the triage points at (accepted first, then the best
+suggestion). When there is no crate, the area comes from the C++ sources the test
+file includes. `unmapped` means neither named an area. Regenerate with
+`cargo run -p lynx-parity -- gap --rust-tests <cargo-test-list>`.
+
+## By area
+
+| Area | Files | Unmatched | Rust path exists | Suggested only | No path |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `core` | 286 | 1027 | 191 | 16 | 820 |
+| `ui` | 137 | 462 | 404 | 57 | 1 |
+| `dsp` | 68 | 358 | 351 | 7 | 0 |
+| `engine` | 23 | 73 | 71 | 2 | 0 |
+| `formats` | 37 | 125 | 124 | 0 | 1 |
+| `plugin` | 24 | 82 | 36 | 46 | 0 |
+| `bridge` | 14 | 44 | 36 | 8 | 0 |
+| `platform` | 52 | 183 | 133 | 50 | 0 |
+| `other` | 12 | 47 | 31 | 0 | 16 |
+| `unmapped` | 59 | 189 | 0 | 0 | 189 |
+| **total** | **712** | **2590** | **1377** | **186** | **1027** |
+
+## By test-file prefix
+
+Top 20 `(prefix, area)` pairs by unmatched cases.
+
+| Prefix | Area | Files | Unmatched |
+| --- | --- | ---: | ---: |
+| `Parity` | `core` | 65 | 246 |
+| `FxAudit` | `dsp` | 1 | 120 |
+| `Rea` | `core` | 14 | 76 |
+| `Parity` | `unmapped` | 19 | 69 |
+| `Issues` | `core` | 16 | 48 |
+| `FlmImport` | `formats` | 13 | 36 |
+| `Details` | `ui` | 14 | 35 |
+| `Helix` | `core` | 5 | 34 |
+| `Rea` | `unmapped` | 6 | 25 |
+| `Issue` | `unmapped` | 10 | 24 |
+| `Slicex` | `ui` | 7 | 24 |
+| `Issue` | `core` | 9 | 23 |
+| `Vfx` | `dsp` | 2 | 23 |
+| `Rack` | `ui` | 4 | 22 |
+| `Q` | `core` | 5 | 21 |
+| `AlsDevices` | `formats` | 5 | 20 |
+| `Tracker` | `ui` | 3 | 18 |
+| `MidiTools` | `core` | 4 | 17 |
+| `Tune` | `platform` | 4 | 17 |
+| `Live` | `platform` | 3 | 17 |
+
+## Top 30 case files
+
+| # | File | Unmatched | Area | Rust path | Target |
+| ---: | --- | ---: | --- | --- | --- |
+| 1 | `FxAudit173dTests.inc` | 120 | `dsp` | exists | `lynx-dsp-b/fx` |
+| 2 | `WorkflowP2Tests.inc` | 17 | `core` | none | - |
+| 3 | `Vfx164Tests.inc` | 14 | `dsp` | exists | `lynx-dsp-c/vfx` |
+| 4 | `CtlWake173dTests.inc` | 13 | `other` | none | - |
+| 5 | `Layer164Tests.inc` | 13 | `core` | none | - |
+| 6 | `Parity135fTests.inc` | 12 | `core` | none | - |
+| 7 | `SoundFont158Tests.inc` | 12 | `core` | none | - |
+| 8 | `AlsImport175aTests.inc` | 11 | `formats` | exists | `lynx-formats/als_import` |
+| 9 | `Helix190mlTests.inc` | 11 | `core` | none | - |
+| 10 | `Tracker190nwTests.inc` | 11 | `ui` | exists | `lynx-ui-i/track_ops` |
+| 11 | `LiveBrowser190ceTests.inc` | 10 | `ui` | exists | `lynx-ui-e/browser_tags_live` |
+| 12 | `PianoRollScript190Tests.inc` | 10 | `platform` | exists | `lynx-platform-e/piano_roll` |
+| 13 | `Rea167kTests.inc` | 10 | `core` | none | - |
+| 14 | `SimpleTracks184aTests.inc` | 10 | `ui` | exists | `lynx-ui-i/track_ops` |
+| 15 | `UiFixTests.inc` | 10 | `core` | none | - |
+| 16 | `Fled190eeTests.inc` | 9 | `core` | none | - |
+| 17 | `Hotfix01313Tests.inc` | 9 | `core` | none | - |
+| 18 | `LiveScr190drTests.inc` | 9 | `platform` | exists | `lynx-platform-e/live_grid` |
+| 19 | `Lmms190txTests.inc` | 9 | `formats` | exists | `lynx-formats/lmms_import` |
+| 20 | `MidiGenerate190fmTests.inc` | 9 | `core` | exists | `lynx-core/midiout` |
+| 21 | `MixerLatency165Tests.inc` | 9 | `ui` | exists | `lynx-ui-b/mix` |
+| 22 | `Parity150Tests.inc` | 9 | `unmapped` | none | - |
+| 23 | `Rack165Tests.inc` | 9 | `ui` | exists | `lynx-ui-b/rack` |
+| 24 | `Rea167lTests.inc` | 9 | `core` | none | - |
+| 25 | `Rec168kTests.inc` | 9 | `unmapped` | none | - |
+| 26 | `SimpleNext190dsTests.inc` | 9 | `ui` | exists | `lynx-ui-i/simple_auto` |
+| 27 | `Tune120Tests.inc` | 9 | `platform` | suggested | ?`lynx-platform/simple_tuner` |
+| 28 | `Vfx165cTests.inc` | 9 | `dsp` | exists | `lynx-dsp-c/vfx` |
+| 29 | `CrashReport159Tests.inc` | 8 | `platform` | exists | `lynx-platform/crash_handler` |
+| 30 | `DynamicsTests108.inc` | 8 | `dsp` | exists | `lynx-dsp/ren_dynamics` |
+
+## Crates owning likely targets
+
+`owns` counts files with an accepted module; `?` counts files where the crate is
+only the best below-threshold suggestion.
+
+| Crate | Area | Files owned | Unmatched owned | Files ? | Unmatched ? |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `lynx-dsp-b` | `dsp` | 12 | 155 | 1 | 1 |
+| `lynx-formats` | `formats` | 36 | 124 | 0 | 0 |
+| `lynx-ui-i` | `ui` | 21 | 114 | 0 | 0 |
+| `lynx-ui-b` | `ui` | 36 | 113 | 9 | 31 |
+| `lynx-core` | `core` | 27 | 88 | 5 | 10 |
+| `lynx-platform` | `platform` | 22 | 70 | 7 | 25 |
+| `lynx-ui-c` | `ui` | 21 | 66 | 0 | 0 |
+| `lynx-dsp` | `dsp` | 19 | 61 | 1 | 5 |
+| `lynx-platform-e` | `platform` | 10 | 56 | 9 | 25 |
+| `lynx-dsp-c` | `dsp` | 6 | 36 | 0 | 0 |
+| `lynx-instruments` | `dsp` | 10 | 36 | 0 | 0 |
+| `lynx-core-h` | `core` | 10 | 34 | 0 | 0 |
+| `lynx-fx` | `dsp` | 7 | 31 | 1 | 1 |
+| `lynx-engine` | `engine` | 7 | 26 | 0 | 0 |
+| `lynx-parity` | `other` | 9 | 25 | 0 | 0 |
+| `lynx-core-e` | `core` | 9 | 23 | 1 | 6 |
+| `lynx-bridge` | `bridge` | 8 | 21 | 2 | 8 |
+| `lynx-plugin-c` | `plugin` | 6 | 18 | 13 | 46 |
+| `lynx-ui-d` | `ui` | 6 | 18 | 0 | 0 |
+| `lynx-dsp-e` | `dsp` | 6 | 17 | 0 | 0 |
+| `lynx-engine-g` | `engine` | 6 | 17 | 0 | 0 |
+| `lynx-ui-g` | `ui` | 6 | 16 | 0 | 0 |
+| `lynx-bridge-b` | `bridge` | 4 | 15 | 0 | 0 |
+| `lynx-ui-q` | `ui` | 3 | 14 | 0 | 0 |
+| `lynx-core-d` | `core` | 4 | 13 | 0 | 0 |
+| `lynx-plugin-d` | `plugin` | 3 | 13 | 0 | 0 |
+| `lynx-engine-e` | `engine` | 3 | 12 | 0 | 0 |
+| `lynx-midi` | `core` | 4 | 12 | 0 | 0 |
+| `lynx-ui-e` | `ui` | 2 | 12 | 0 | 0 |
+| `lynx-ui-k` | `ui` | 3 | 12 | 0 | 0 |
+| `lynx-ui-l` | `ui` | 4 | 10 | 11 | 26 |
+| `lynx-engine-i` | `engine` | 3 | 9 | 0 | 0 |
+| `lynx-physmod` | `dsp` | 3 | 9 | 0 | 0 |
+| `lynx-core-f` | `core` | 2 | 8 | 0 | 0 |
+| `lynx-engine-h` | `engine` | 3 | 7 | 0 | 0 |
+| `lynx-platform-b` | `platform` | 4 | 7 | 0 | 0 |
+| `lynx-ui-j` | `ui` | 5 | 7 | 0 | 0 |
+| `lynx-core-g` | `core` | 2 | 6 | 0 | 0 |
+| `lynx-dsp-f` | `dsp` | 2 | 6 | 0 | 0 |
+| `lynx-tools` | `other` | 1 | 6 | 0 | 0 |
+| `lynx-ui-m` | `ui` | 2 | 6 | 0 | 0 |
+| `lynx-core-i` | `core` | 3 | 5 | 0 | 0 |
+| `lynx-plugin-e` | `plugin` | 2 | 5 | 0 | 0 |
+| `lynx-ui-n` | `ui` | 1 | 5 | 0 | 0 |
+| `lynx-ui-o` | `ui` | 2 | 5 | 0 | 0 |
+| `lynx-ui-r` | `ui` | 3 | 4 | 0 | 0 |
+| `lynx-core-j` | `core` | 1 | 2 | 0 | 0 |
+| `lynx-ui-h` | `ui` | 1 | 2 | 0 | 0 |
+| `lynx-engine-host` | `engine` | 0 | 0 | 1 | 2 |

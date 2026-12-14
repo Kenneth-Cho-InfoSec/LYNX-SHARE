@@ -2,12 +2,14 @@
 //! chip layout, the working-time and Link texts, the master slider's geometry and meter falloff, the MIDI
 //! activity light and the CPU panel's smoothing / history. The JUCE components and their `paint` are host glue.
 
+use crate::livescale;
 use crate::toolbar_layout::{group_name, livebar, simplebar, Group, Look};
 use lynx_core::song::meter::{meter_unit, UNITY_FADER};
 use lynx_core::song::project::{ClipGrid, LaunchQuant};
 use lynx_core::song::song::{fader_gain, Song};
-use lynx_platform::os_keys_ui::{without_mac_midi_map_key, Os};
-use lynx_platform::value_control::{fader_spec, ValueSpec};
+use lynx_platform::modmap::Os;
+use lynx_platform::os_keys_ui::without_mac_midi_map_key;
+use lynx_platform::value_control::{fader_spec, wheel_value, Mods, ValueSpec};
 use lynx_platform::value_math::nudged_tempo;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +202,102 @@ pub fn value01(value: f64, minimum: f64, maximum: f64) -> f64 {
 /// The slider value under x (a press on the rail follows the mouse).
 pub fn rail_value(x: f32, rail: Rect) -> f64 {
     (((x - rail.x as f32) / (rail.w.max(1) as f32)) as f64).clamp(0.0, 1.0)
+}
+
+/// A press counts as a rail press within 8 px sideways and 6 px vertically of the rail.
+pub fn master_rail_hit(x: f32, y: f32, rail: Rect) -> bool {
+    let hit = Rect::new(rail.x - 8, rail.y - 6, rail.w + 16, rail.h + 12);
+    x >= hit.x as f32 && x < hit.right() as f32 && y >= hit.y as f32 && y < hit.bottom() as f32
+}
+
+/// The master knob has a value when it is pitch, the monitor volume, or the song has a mixer.
+pub fn master_available(pitch: bool, monitor: bool, mixer_empty: bool) -> bool {
+    pitch || monitor || !mixer_empty
+}
+
+/// The knob's value: the pitch, the monitor volume, or the first mixer channel's (unity without a mixer).
+pub fn master_value(pitch: bool, monitor: bool, mixer_empty: bool, master_pitch: f64, main_volume: f64, mixer_volume: f64) -> f64 {
+    if pitch {
+        master_pitch
+    } else if monitor {
+        main_volume
+    } else if mixer_empty {
+        UNITY_FADER as f64
+    } else {
+        mixer_volume
+    }
+}
+
+/// Where the master knob's edit goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MasterSetTarget {
+    Pitch,
+    MainVolume,
+    MixerLevel,
+}
+
+pub fn master_set_target(pitch: bool, monitor: bool) -> MasterSetTarget {
+    if pitch {
+        MasterSetTarget::Pitch
+    } else if monitor {
+        MasterSetTarget::MainVolume
+    } else {
+        MasterSetTarget::MixerLevel
+    }
+}
+
+/// The value to write (clamped), or `None` when it is unchanged (within 1e-9).
+pub fn master_value_to_set(current: f64, value: f64, minimum: f64, maximum: f64) -> Option<f64> {
+    let value = value.clamp(minimum, maximum);
+    if (value - current).abs() < 1e-9 { None } else { Some(value) }
+}
+
+/// A pitch drag: whole semitones (100 cents) unless Shift is held.
+pub fn master_pitch_drag(value: f64, shift: bool) -> f64 {
+    if shift { value } else { (value / 100.0).round() * 100.0 }
+}
+
+/// A wheel notch on the pitch knob: 100 cents, or 1 cent with Ctrl; up is up unless the wheel is reversed.
+pub fn master_pitch_wheel(value: f64, delta_x: f64, delta_y: f64, reversed: bool, ctrl: bool) -> Option<f64> {
+    let delta = if delta_y.abs() >= delta_x.abs() { delta_y } else { -delta_x };
+    if delta == 0.0 {
+        return None;
+    }
+    let direction = (if delta > 0.0 { 1.0 } else { -1.0 }) * (if reversed { -1.0 } else { 1.0 });
+    Some((value + direction * (if ctrl { 1.0 } else { 100.0 })).clamp(MASTER_PITCH_MIN_CENTS, MASTER_PITCH_MAX_CENTS))
+}
+
+/// A wheel notch: the pitch knob's own law, else the usual value-control wheel.
+pub fn master_wheel(
+    pitch: bool,
+    value: f64,
+    delta_x: f64,
+    delta_y: f64,
+    reversed: bool,
+    mods: Mods,
+    spec: &ValueSpec,
+    wheel_scrolling: bool,
+) -> Option<f64> {
+    if pitch {
+        master_pitch_wheel(value, delta_x, delta_y, reversed, mods.ctrl)
+    } else {
+        wheel_value(value, delta_y, delta_x, reversed, mods, spec, wheel_scrolling)
+    }
+}
+
+/// A double-click opens the type-in box for a value that can be edited and is neither a menu nor a reset click.
+pub fn master_type_in(available: bool, popup: bool, reset: bool) -> bool {
+    available && !popup && !reset
+}
+
+/// The pitch type-in box asks for the tuning of A: cents shown as Hz.
+pub fn master_type_in_text(cents: f64) -> String {
+    hz_text(hz_of_cents(cents))
+}
+
+/// The typed Hz back as cents.
+pub fn master_type_in_value(hz: f64) -> f64 {
+    cents_of_hz(hz)
 }
 
 // --- the master knob's ValueSpec ------------------------------------------------------------------------
@@ -607,6 +705,64 @@ pub fn signature_simple_menu(numerator: bool, song: &Song) -> Vec<SignatureMenuE
     entries
 }
 
+// --- Key panel (`KeyPanel` in `src/ui/Toolbar.cpp`) -----------------------------------------------------
+
+/// Live's three-part scale box is shown only in the Live look and when the extras switch is on.
+pub fn key_three_parts(look: Look, scale_shown: bool) -> bool {
+    look == Look::Live && scale_shown
+}
+
+/// The part under the mouse, or `None` outside the three-part box.
+pub fn key_hover_part(three_parts: bool, x: i32, width: i32) -> Option<livescale::Part> {
+    if three_parts { Some(livescale::part_at(x, width)) } else { None }
+}
+
+/// The hint strip's content for the key panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyHint {
+    pub text: String,
+    pub value: String,
+    pub has_menu: bool,
+}
+
+/// `KeyPanel::hintAt`: the hovered part's hint, else the key menu's.
+pub fn key_hint(three_parts: bool, scale_on: bool, root: &str, mode: &str, x: i32, width: i32) -> KeyHint {
+    if three_parts {
+        match livescale::part_at(x, width) {
+            livescale::Part::Toggle => {
+                return KeyHint {
+                    text: "Scale: on, the project key is used; off, no key. Right-click for the Key menu".to_string(),
+                    value: if scale_on { "On" } else { "Off" }.to_string(),
+                    has_menu: true,
+                };
+            }
+            livescale::Part::Root => {
+                return KeyHint { text: "Root".to_string(), value: root.to_string(), has_menu: true };
+            }
+            livescale::Part::Mode => {
+                return KeyHint { text: "Scale".to_string(), value: mode.to_string(), has_menu: true };
+            }
+        }
+    }
+    KeyHint {
+        text: "Project key: the scale the song is in. Click to choose it, or to guess it from the notes".to_string(),
+        value: String::new(),
+        has_menu: false,
+    }
+}
+
+/// The key text each look paints when there is no key: Live's "No scale", Simple's "Key", the FL box's "none".
+pub fn key_panel_shown(look: Look, text: &str) -> &str {
+    if !text.is_empty() {
+        return text;
+    }
+    match look {
+        Look::Live => "No scale",
+        Look::Simple => "Key",
+        Look::Fl => "none",
+    }
+}
+
 // --- Look overflow / dropped-item names (`src/ui/ToolbarOverflow.inc`) ------------------------------------
 
 /// Overflow-menu label for a Live control-bar item (`liveItemText`).
@@ -854,6 +1010,64 @@ mod tests {
     }
 
     #[test]
+    fn master_knob_value_and_edit_target() {
+        assert!(master_available(true, false, true));
+        assert!(master_available(false, true, true));
+        assert!(master_available(false, false, false));
+        assert!(!master_available(false, false, true));
+        assert_eq!(master_value(true, false, true, 25.0, 0.5, 0.7), 25.0);
+        assert_eq!(master_value(false, true, true, 25.0, 0.5, 0.7), 0.5);
+        assert_eq!(master_value(false, false, true, 25.0, 0.5, 0.7), UNITY_FADER as f64);
+        assert_eq!(master_value(false, false, false, 25.0, 0.5, 0.7), 0.7);
+        assert_eq!(master_set_target(true, false), MasterSetTarget::Pitch);
+        assert_eq!(master_set_target(false, true), MasterSetTarget::MainVolume);
+        assert_eq!(master_set_target(false, false), MasterSetTarget::MixerLevel);
+        assert_eq!(master_value_to_set(0.5, 0.7, 0.0, 1.0), Some(0.7));
+        assert_eq!(master_value_to_set(0.5, 0.5 + 1e-10, 0.0, 1.0), None);
+        assert_eq!(master_value_to_set(0.5, 2.0, 0.0, 1.0), Some(1.0));
+    }
+
+    #[test]
+    fn master_pitch_drag_and_wheel() {
+        assert_eq!(master_pitch_drag(1234.0, false), 1200.0);
+        assert_eq!(master_pitch_drag(1250.0, false), 1300.0);
+        assert_eq!(master_pitch_drag(-50.0, false), -100.0);
+        assert_eq!(master_pitch_drag(1234.0, true), 1234.0);
+        assert_eq!(master_pitch_wheel(0.0, 0.0, 1.0, false, false), Some(100.0));
+        assert_eq!(master_pitch_wheel(0.0, 0.0, 1.0, false, true), Some(1.0));
+        assert_eq!(master_pitch_wheel(0.0, 0.0, 1.0, true, false), Some(-100.0));
+        assert_eq!(master_pitch_wheel(0.0, -1.0, 0.0, false, false), Some(100.0));
+        assert_eq!(master_pitch_wheel(0.0, 0.0, 0.0, false, false), None);
+        assert_eq!(master_pitch_wheel(1150.0, 0.0, 1.0, false, false), Some(1200.0));
+
+        let fader = master_volume_spec(false);
+        let mods = Mods::default();
+        assert!(master_wheel(false, 0.5, 0.0, 1.0, false, mods, &fader, false).is_some());
+        assert_eq!(master_wheel(false, 0.5, 0.0, 1.0, false, mods, &fader, true), None);
+        assert_eq!(master_wheel(true, 0.0, 0.0, 1.0, false, mods, &fader, true), Some(100.0));
+    }
+
+    #[test]
+    fn master_rail_hit_and_type_in() {
+        let rail = master_rail(196, 20);
+        assert!(master_rail_hit(26.0, 4.0, rail));
+        assert!(master_rail_hit(18.0, -2.0, rail));
+        assert!(!master_rail_hit(17.0, 4.0, rail));
+        assert!(master_rail_hit(137.0, 20.0, rail));
+        assert!(!master_rail_hit(138.0, 20.0, rail));
+        assert!(!master_rail_hit(26.0, 21.0, rail));
+        assert!(master_type_in(true, false, false));
+        assert!(!master_type_in(false, false, false));
+        assert!(!master_type_in(true, true, false));
+        assert!(!master_type_in(true, false, true));
+        assert_eq!(master_type_in_text(0.0), "440");
+        assert_eq!(master_type_in_text(1200.0), "880");
+        assert_eq!(master_type_in_text(-1200.0), "220");
+        assert!((master_type_in_value(440.0)).abs() < 1e-9);
+        assert!((master_type_in_value(880.0) - 1200.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn pinned_drag_and_run() {
         assert_eq!(pinned_drag_target(&[10, 30, 50], 0), 0);
         assert_eq!(pinned_drag_target(&[10, 30, 50], 35), 2);
@@ -908,6 +1122,35 @@ mod tests {
         assert_eq!(down.release(), Some(100.0));
         assert!(up.hint().contains("increase"));
         assert!(down.hint().contains("decrease"));
+    }
+
+    #[test]
+    fn key_panel_parts_and_hints() {
+        assert!(key_three_parts(Look::Live, true));
+        assert!(!key_three_parts(Look::Live, false));
+        assert!(!key_three_parts(Look::Simple, true));
+
+        // split(145): switch 0..18, root 20..72, mode 74..145
+        assert_eq!(key_hover_part(true, 0, 145), Some(livescale::Part::Toggle));
+        assert_eq!(key_hover_part(true, 18, 145), Some(livescale::Part::Root));
+        assert_eq!(key_hover_part(true, 72, 145), Some(livescale::Part::Mode));
+        assert_eq!(key_hover_part(false, 0, 145), None);
+
+        let t = key_hint(true, true, "C", "minor", 0, 145);
+        assert_eq!(t.text, "Scale: on, the project key is used; off, no key. Right-click for the Key menu");
+        assert_eq!(t.value, "On");
+        assert!(t.has_menu);
+        assert_eq!(key_hint(true, false, "C", "minor", 0, 145).value, "Off");
+        assert_eq!(key_hint(true, true, "C", "minor", 18, 145), KeyHint { text: "Root".into(), value: "C".into(), has_menu: true });
+        assert_eq!(key_hint(true, true, "C", "minor", 72, 145), KeyHint { text: "Scale".into(), value: "minor".into(), has_menu: true });
+        let menu = key_hint(false, true, "C", "minor", 0, 145);
+        assert!(menu.text.starts_with("Project key:"));
+        assert!(menu.value.is_empty() && !menu.has_menu);
+
+        assert_eq!(key_panel_shown(Look::Live, ""), "No scale");
+        assert_eq!(key_panel_shown(Look::Simple, ""), "Key");
+        assert_eq!(key_panel_shown(Look::Fl, ""), "none");
+        assert_eq!(key_panel_shown(Look::Fl, "C minor"), "C minor");
     }
 
     #[test]

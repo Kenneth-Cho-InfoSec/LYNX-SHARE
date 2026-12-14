@@ -249,7 +249,7 @@ mod tests {
         // Track removed: fires once and stops.
         let mut song3 = song_with_effect(2, EffectKind::Compressor);
         let mut w3 = SlotGoneWatcher::new(&song3, 2, 0);
-        song3.mixer = Song::default_mixer(1);
+        song3.mixer = Song::default_mixer(1).into();
         assert!(w3.tick(&song3));
         assert!(!w3.is_active());
     }

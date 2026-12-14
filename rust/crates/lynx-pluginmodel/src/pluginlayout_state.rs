@@ -46,6 +46,25 @@ pub(super) fn state_get(kind: EffectKind, state: &[u8], index: usize) -> Option<
     }
 }
 
+/// StateParams.cpp `Table::with`: the state with control `index` set to `raw`
+/// (clamped to the control's range). `None` when the kind's write side is not
+/// ported here (Fruity Delay Bank is handled in `pluginlayout.rs`).
+pub(super) fn state_with(kind: EffectKind, state: &[u8], index: usize, raw: i32) -> Option<Vec<u8>> {
+    let raw = match crate::pluginlayout::state_table(kind).get(index) {
+        Some(param) => raw.clamp(param.minimum, param.maximum),
+        None => raw,
+    };
+    Some(match kind {
+        EffectKind::Maximus => maximus_with(state, index, raw),
+        EffectKind::MultibandDelay => multiband_with(state, index, raw),
+        EffectKind::Equo => equo_with(state, index, raw),
+        EffectKind::Convolver => convolver_with(state, index, raw),
+        EffectKind::Vocodex => vocodex_with(state, index, raw),
+        EffectKind::LovePhilter => love_philter_with(state, index, raw),
+        _ => return None,
+    })
+}
+
 // --- Maximus (MaximusFx.cpp) ----------------------------------------------------------------------------------------
 
 // The LYNX container ("LXMX", version, build, band mix) is parsed by
@@ -62,6 +81,13 @@ fn maximus_get(slot: &[u8], index: usize) -> Option<i32> {
         return Some(blob.mix);
     }
     Some(i32_at(&blob.state, 4 + 4 * index))
+}
+
+fn maximus_with(slot: &[u8], index: usize, raw: i32) -> Vec<u8> {
+    if index >= 59 {
+        return slot.to_vec();
+    }
+    lynx_core_d::fl_exact::maximusfx::with_state_param(slot, index as i32, raw)
 }
 
 // --- Multiband Delay (MultibandDelayFx.cpp) -------------------------------------------------------------------------
@@ -88,6 +114,27 @@ fn multiband_get(state: &[u8], index: usize) -> Option<i32> {
     })
 }
 
+fn multiband_with(state: &[u8], index: usize, raw: i32) -> Vec<u8> {
+    let Some(mut parsed) = (if state.is_empty() {
+        Some(lynx_fx::multiband_delay_fx::State::default())
+    } else {
+        lynx_fx::multiband_delay_fx::parse(state)
+    }) else {
+        return state.to_vec();
+    };
+    if index > MB_CELLS + 1 {
+        return state.to_vec();
+    }
+    if index < MB_CELLS {
+        parsed.raw[index] = raw.clamp(0, 1 << 30);
+    } else if index == MB_CELLS {
+        parsed.target_sel = raw.clamp(0, 2);
+    } else {
+        parsed.bank = raw.clamp(0, lynx_fx::multiband_delay_fx::NUM_BANKS as i32 - 1);
+    }
+    lynx_fx::multiband_delay_fx::serialize(&parsed)
+}
+
 // --- EQUO (EquoFx.cpp) -----------------------------------------------------------------------------------------------
 
 const EQ_BANKS: usize = lynx_fx::equo_fx::NUM_BANKS;
@@ -103,6 +150,16 @@ fn equo_get(state: &[u8], index: usize) -> Option<i32> {
     }
     let value = f32_at(state, EQ_TABLE_AT + 4 * index).clamp(0.0, 2.0);
     Some((value * 1000.0).round() as i32)
+}
+
+fn equo_with(state: &[u8], index: usize, raw: i32) -> Vec<u8> {
+    if lynx_fx::equo_fx::parse(state).is_none() || index >= EQ_BANKS * EQ_BANDS * EQ_TARGETS {
+        return state.to_vec();
+    }
+    let mut out = state.to_vec();
+    let value = raw.clamp(0, 2000) as f32 / 1000.0;
+    out[EQ_TABLE_AT + 4 * index..EQ_TABLE_AT + 4 * index + 4].copy_from_slice(&value.to_le_bytes());
+    out
 }
 
 // --- Fruity Convolver (ConvolverFx.cpp) -----------------------------------------------------------------------------
@@ -124,6 +181,31 @@ fn convolver_get(blob: &[u8], index: usize) -> Option<i32> {
     } else {
         state.knobs[index + 1]
     })
+}
+
+fn convolver_with(blob: &[u8], index: usize, raw: i32) -> Vec<u8> {
+    if index > 4 {
+        return blob.to_vec();
+    }
+    let Some((mut fl_state, ir_file)) = lynx_fx::convolver_fx::unpack_blob(blob) else {
+        return blob.to_vec();
+    };
+    let Some(state) = lynx_fx::convolver_fx::parse_state(&fl_state) else {
+        return blob.to_vec();
+    };
+    if index == 4 {
+        if state.flags_at == 0 {
+            return blob.to_vec();
+        }
+        fl_state[state.flags_at + 3] = raw as u8;
+    } else {
+        if state.knobs_at == 0 || index + 1 >= state.knob_count as usize {
+            return blob.to_vec();
+        }
+        let at = state.knobs_at + 4 * (index + 1);
+        fl_state[at..at + 4].copy_from_slice(&raw.to_le_bytes());
+    }
+    lynx_fx::convolver_fx::pack_blob(&fl_state, &ir_file)
 }
 
 // --- Vocodex (Vocodex.cpp) -------------------------------------------------------------------------------------------
@@ -174,6 +256,38 @@ fn vocodex_get(slot: &[u8], index: usize) -> Option<i32> {
         34 => i32::from(parsed.from_consonants),
         _ => return None,
     })
+}
+
+fn vocodex_with(slot: &[u8], index: usize, raw: i32) -> Vec<u8> {
+    let mut out = slot.to_vec();
+    let state_len = vocodex_fl_state(slot).len();
+    let Some(parsed) = lynx_core_d::fl_exact::vocodex::parse_state(&out[..state_len]) else {
+        return out;
+    };
+    if parsed.params_at == 0 || parsed.params_at + 116 > state_len {
+        return out;
+    }
+    let base = parsed.params_at;
+    let put_i32 = |out: &mut [u8], at: usize, v: i32| {
+        out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    match index {
+        0..=19 => {
+            let (lo, hi) = lynx_core_d::fl_exact::vocodex::control_range(index as i32);
+            put_i32(&mut out, base + index * 4, raw.clamp(lo, hi));
+        }
+        20 => put_i32(&mut out, base + 80, raw.clamp(0, 1)),
+        21 => put_i32(&mut out, base + 84, raw.clamp(1, 4)),
+        22 => put_i32(&mut out, base + 88, raw.clamp(0, 4)),
+        23 => put_i32(&mut out, base + 92, raw.clamp(5, 100)),
+        // the draft flag reads back as `draft_field == 0`
+        24 => put_i32(&mut out, base + 96, if raw != 0 { 0 } else { 1 }),
+        25 => put_i32(&mut out, base + 100, raw),
+        26 => put_i32(&mut out, base + 104, raw),
+        27..=34 => out[base + 108 + (index - 27)] = u8::from(raw != 0),
+        _ => {}
+    }
+    out
 }
 
 // --- Love Philter (LovePhilter.cpp) ---------------------------------------------------------------------------------
@@ -393,6 +507,26 @@ impl Doc {
             0
         }
     }
+
+    fn set_option(&mut self, index: usize, raw: i32) {
+        if 24 + 4 * index + 4 <= self.head.len().min(24 + 28) {
+            self.head[24 + 4 * index..24 + 4 * index + 4].copy_from_slice(&raw.to_le_bytes());
+        }
+    }
+
+    fn set_option_byte(&mut self, offset: usize, raw: i32) {
+        let at = 24 + offset;
+        if offset >= 28 && offset < options_size(self.version) && at < self.head.len() {
+            self.head[at] = raw as u8;
+        }
+    }
+
+    fn set_use1(&mut self, raw: i32) {
+        let at = 24 + options_size(self.version);
+        if self.version >= 2 && at < self.head.len() {
+            self.head[at] = u8::from(raw != 0);
+        }
+    }
 }
 
 // philter::readDoc, including parse()'s acceptance gate StateParams relies
@@ -519,6 +653,334 @@ fn love_philter_get(state: &[u8], index: usize) -> Option<i32> {
         5 => art.lfo.flags & 1,
         6 => i32::from(envelope.on != 0),
         _ => envelope.flags & 1,
+    })
+}
+
+fn love_philter_set(doc: &mut Doc, index: usize, raw: i32) {
+    if index < PHILTER_GLOBALS {
+        match index {
+            0 => doc.set_option_byte(28, raw),
+            1 => doc.set_option_byte(29, raw),
+            2 => doc.set_option_byte(30, raw),
+            3 => doc.set_option(5, raw),
+            4 => doc.set_option(6, raw),
+            5 => doc.set_use1(raw),
+            _ => doc.set_option(4, raw),
+        }
+        return;
+    }
+    let unit_index = index - PHILTER_GLOBALS;
+    if unit_index < 8 * PHILTER_PER_UNIT {
+        let unit = &mut doc.units[unit_index / PHILTER_PER_UNIT];
+        match unit_index % PHILTER_PER_UNIT {
+            0 => unit.enabled = raw as u8,
+            1 => unit.type_ = raw,
+            2 => unit.mode = raw,
+            3 => unit.flat = raw as u8,
+            4 => unit.ws_on = raw as u8,
+            _ => unit.ws_bip = raw as u8,
+        }
+        return;
+    }
+    let k = unit_index - 8 * PHILTER_PER_UNIT;
+    let envelope = (doc.global(5) - 1).clamp(0, 9) as usize;
+    let art = &mut doc.units[k / (8 * PHILTER_PER_ART)].art[(k / PHILTER_PER_ART) % 8];
+    match k % PHILTER_PER_ART {
+        0 => art.lfo.on = raw,
+        1..=4 => {
+            let knob = k % PHILTER_PER_ART - 1;
+            if let Some(value) = art.lfo_knobs.get_mut(knob) {
+                *value = raw;
+            }
+        }
+        5 => art.lfo.flags = if raw != 0 { art.lfo.flags | 1 } else { art.lfo.flags & !1 },
+        6 => art.pat[envelope].on = raw,
+        _ => art.pat[envelope].flags = if raw != 0 { art.pat[envelope].flags | 1 } else { art.pat[envelope].flags & !1 },
+    }
+}
+
+fn write_doc_env(out: &mut Vec<u8>, env: &DocEnv) {
+    out.extend_from_slice(&env.kind.to_le_bytes());
+    out.extend_from_slice(&env.ver.to_le_bytes());
+    out.extend_from_slice(&(env.pts.len() as i32).to_le_bytes());
+    for point in &env.pts {
+        if env.ver < 2 {
+            if env.kind == 6 {
+                out.extend_from_slice(&point.dt.to_le_bytes());
+            } else {
+                out.extend_from_slice(&(point.dt as f32).to_le_bytes());
+            }
+            out.extend_from_slice(&(point.y as f32).to_le_bytes());
+        } else {
+            out.extend_from_slice(&point.dt.to_le_bytes());
+            out.extend_from_slice(&point.y.to_le_bytes());
+        }
+        out.extend_from_slice(&point.tension.to_le_bytes());
+        if env.ver >= 1 {
+            out.push(point.mode);
+            out.extend_from_slice(&point.pad);
+        }
+    }
+    for value in [env.flags, env.on, env.decay, env.loop_, env.sus] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn write_doc(doc: &Doc) -> Vec<u8> {
+    let mut body = doc.head.clone();
+    for unit in &doc.units {
+        for param in unit.p {
+            body.extend_from_slice(&param.to_le_bytes());
+        }
+        body.extend_from_slice(&unit.mode.to_le_bytes());
+        body.extend_from_slice(&unit.type_.to_le_bytes());
+        body.extend_from_slice(&[unit.flat, unit.enabled, unit.ws_on]);
+        write_doc_env(&mut body, &unit.ws);
+        body.push(unit.ws_bip);
+        for art in &unit.art {
+            body.extend_from_slice(&art.lead.to_le_bytes());
+            body.extend_from_slice(&art.base.to_le_bytes());
+            body.extend_from_slice(&art.env_depth.to_le_bytes());
+            body.extend_from_slice(&art.lfo_depth.to_le_bytes());
+            for pattern in 0..10 {
+                write_doc_env(&mut body, &art.pat[pattern]);
+                body.extend_from_slice(&art.pat_knobs[pattern]);
+            }
+            write_doc_env(&mut body, &art.lfo);
+            for knob in &art.lfo_knobs {
+                body.extend_from_slice(&knob.to_le_bytes());
+            }
+            for map in &art.maps {
+                write_doc_env(&mut body, map);
+            }
+        }
+    }
+    body.extend_from_slice(&doc.tail);
+    let mut out = doc.version_word.to_le_bytes().to_vec();
+    out.extend_from_slice(&lynx_formats::inflate::zlib_stored(&body));
+    out
+}
+
+fn love_philter_with(state: &[u8], index: usize, raw: i32) -> Vec<u8> {
+    let Some(mut doc) = love_philter_doc(state) else {
+        return state.to_vec();
+    };
+    if index >= PHILTER_GLOBALS + 8 * PHILTER_PER_UNIT + 64 * PHILTER_PER_ART {
+        return state.to_vec();
+    }
+    love_philter_set(&mut doc, index, raw);
+    write_doc(&doc)
+}
+
+// --- StateParams.cpp Table::text (the value as the editor shows it) ------------------------------------------------
+
+fn pan_text(value: f64) -> String {
+    if value.abs() < 0.005 {
+        return "Centered".to_string();
+    }
+    format!("{:.0}%", value.abs() * 100.0) + if value < 0.0 { " left" } else { " right" }
+}
+
+// MaximusFx.cpp's helpers: the time law T(v) = 2·(501^(v/10000) − 1) ms, the
+// L7 gain law (7^x − 1)/6 and its dB text.
+fn maximus_time_ms(value: i32) -> f64 {
+    2.0 * (501.0f64.powf(value as f64 / 10000.0) - 1.0)
+}
+
+fn maximus_gain_text(value: i32) -> String {
+    let gain = (7.0f64.powf(value as f64 / 1000.0) - 1.0) / 6.0;
+    if gain <= 0.0 { "-inf dB".to_string() } else { format!("{:+.1} dB", 20.0 * gain.log10()) }
+}
+
+fn maximus_ms_text(ms: f64) -> String {
+    if ms < 10.0 {
+        format!("{ms:.2} ms")
+    } else if ms < 100.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+fn maximus_text(index: i32, raw: i32) -> String {
+    match index {
+        0 | 2 => return format!("{} Hz", (30.0 * 533.33f64.powf(raw as f64 / 65536.0)).round() as i64),
+        1 | 3 => return if raw != 0 { "24 dB/oct" } else { "12 dB/oct" }.to_string(),
+        4 => return maximus_ms_text(maximus_time_ms(raw)),
+        5 => return format!("{:.1}%", raw as f64 / 10.0),
+        6 => {
+            return if raw < 0 {
+                "Off".to_string()
+            } else {
+                format!("{:.1} Hz", 5.0 * 16.0f64.powf(raw as f64 / 65536.0))
+            };
+        }
+        _ => {}
+    }
+    if index < 7 || index >= 59 {
+        return String::new();
+    }
+    let band = (index - 7) / 13;
+    match (index - 7) % 13 {
+        0 => ["On", "Compression off", "Muted", "Off"][raw.clamp(0, 3) as usize].to_string(),
+        1 | 2 | 5 => maximus_gain_text(raw),
+        3 => format!("{:+.0}%", raw as f64 / 10.0),
+        4 => {
+            if raw == 0 {
+                "No saturation".to_string()
+            } else {
+                format!("{} {:.0}%", if raw < 0 { "Mode A" } else { "Mode B" }, (raw as f64).abs() / 10.0)
+            }
+        }
+        6 => {
+            if raw == 0 && band < 3 {
+                "Default".to_string()
+            } else {
+                maximus_ms_text(maximus_time_ms(raw))
+            }
+        }
+        7 => {
+            if raw == 0 {
+                "Default".to_string()
+            } else {
+                maximus_ms_text(2.0 * maximus_time_ms(raw))
+            }
+        }
+        9 => maximus_ms_text(2.0 * maximus_time_ms(raw)),
+        8 | 10 => format!("{raw}"),
+        11 => maximus_ms_text(maximus_time_ms(raw)),
+        12 => if raw != 0 { "RMS" } else { "Peak" }.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn multiband_text(index: usize, raw: i32) -> String {
+    if index == MB_CELLS {
+        return ["Delay", "Volume", "Pan"][raw.clamp(0, 2) as usize].to_string();
+    }
+    if index == MB_CELLS + 1 {
+        return format!("Bank {:.0}", raw as f64 + 1.0);
+    }
+    let value = raw as f64 / f64::from(1u32 << 30);
+    if (index % 48) / 16 == 2 {
+        pan_text(value * 2.0 - 1.0)
+    } else {
+        format!("{:.0}%", value * 100.0)
+    }
+}
+
+fn equo_text(index: usize, raw: i32) -> String {
+    let value = raw as f64 / 1000.0;
+    match index % 3 {
+        0 => {
+            if value <= 0.0 {
+                "-inf dB".to_string()
+            } else {
+                format!("{:+.1} dB", 20.0 * value.log10())
+            }
+        }
+        1 => pan_text(value - 1.0),
+        _ => format!("{:.0}%", value * 50.0),
+    }
+}
+
+fn convolver_text(index: usize, raw: i32) -> String {
+    let x = raw as f64 * 0.001;
+    match index {
+        0 => format!("{:.1} ms", (7.0f64.powf(x) - 1.0) * 83.333),
+        1 => format!("{:.0}%", x * 100.0),
+        2 => format!("{:.2}x", 2.0f64.powf(x)),
+        3 => format!("{:.0}%", x * 100.0),
+        _ => if raw != 0 { "On" } else { "Off" }.to_string(),
+    }
+}
+
+const PHILTER_TYPE_NAMES: [&str; 12] = [
+    "Chocolate state variable",
+    "Lime low pass",
+    "Lime high pass",
+    "Vanilla low pass",
+    "Vanilla band pass",
+    "Vanilla band stop",
+    "Vanilla high pass",
+    "Vanilla all pass",
+    "Vanilla low shelf",
+    "Vanilla peaking",
+    "Vanilla high shelf",
+    "Mango low pass",
+];
+const PHILTER_MODE_NAMES: [&str; 6] = ["Off", "Single", "Dual", "Triple", "Alt dual", "Alt triple"];
+
+fn love_philter_text(index: i32, raw: i32) -> String {
+    if index == 4 {
+        return if raw == 0 { "Off".to_string() } else { format!("{:.0}x", 2.0f64.powf(raw as f64)) };
+    }
+    if index == 6 {
+        return if raw < 0 { "None".to_string() } else { format!("Unit {:.0}", raw as f64 + 1.0) };
+    }
+    if index < PHILTER_GLOBALS as i32 {
+        return if raw != 0 { "On" } else { "Off" }.to_string();
+    }
+    let j = index - PHILTER_GLOBALS as i32;
+    if j < (8 * PHILTER_PER_UNIT) as i32 {
+        return match j % PHILTER_PER_UNIT as i32 {
+            1 => PHILTER_TYPE_NAMES[raw.clamp(0, 11) as usize].to_string(),
+            2 => PHILTER_MODE_NAMES[raw.clamp(0, 5) as usize].to_string(),
+            _ => if raw != 0 { "On" } else { "Off" }.to_string(),
+        };
+    }
+    match (j - (8 * PHILTER_PER_UNIT) as i32) % PHILTER_PER_ART as i32 {
+        1 => format!("{:.2} Hz", (10001.0f64.powf(raw as f64 / 65536.0) - 1.0) / 625.0),
+        2..=4 => format!("{:.0}%", raw as f64 / 1.28),
+        _ => if raw != 0 { "On" } else { "Off" }.to_string(),
+    }
+}
+
+fn vocodex_text(index: i32, raw: i32) -> String {
+    let db = |gain: f64| {
+        if gain <= 1e-9 { "-inf dB".to_string() } else { format!("{:+.1} dB", 20.0 * gain.log10()) }
+    };
+    let hz = |value: i32| format!("{:.0} Hz", 40.0 * 375.0f64.powf(value as f64 / 65536.0));
+    let ms = |value: i32, k: f64| format!("{:.1} ms", (501.0f64.powf(value as f64 / 10000.0) - 1.0) * k);
+    match index {
+        0 => db((7.0f64.powf(raw as f64 / 1000.0) - 1.0) / 6.0),
+        1 => format!("{:.0}%", raw as f64 / 10.0),
+        2 | 4 => db((11.0f64.powf(raw as f64 / 12800.0) - 1.0) / 10.0),
+        3 | 7 => if raw == 0 { "Off".to_string() } else { hz(raw) },
+        5 => if raw >= 65536 { "Off".to_string() } else { hz(raw) },
+        6 => db(0.5 * (7.0f64.powf(raw as f64 / 12800.0) - 1.0) / 6.0),
+        8 => ms(raw, 0.5),
+        9 => ms(raw, 2.0),
+        11 => ms(raw, 4.0),
+        10 | 12 => format!("x{:.2}", 2.0f64.powf(raw as f64 / 1000.0)),
+        14 => format!("{:.2}", 0.5 * (5.0f64.powf(raw as f64 / 1000.0) - 1.0)),
+        15 => format!("{:.0}%", raw as f64),
+        16 => format!("x{:.2}", 2.0f64.powf(raw as f64 / 1000.0) / 4.0),
+        17 => format!("{raw:+} ct"),
+        18 => format!("{:.3} oct", raw as f64 / 1000.0),
+        19 => format!("{:.0}%", raw as f64 * 100.0 / 128.0),
+        20 => if raw != 0 { "RMS" } else { "Peak" }.to_string(),
+        21 | 23 => format!("{raw}"),
+        22 => format!("{}", raw + 1),
+        25 => format!("{raw}"),
+        26 => if raw < 0 { "Synth".to_string() } else { format!("{raw}") },
+        _ => if raw != 0 { "On" } else { "Off" }.to_string(),
+    }
+}
+
+/// StateParams.cpp `Table::text` for one state control. `None` when the kind
+/// has no state controls or its text is not ported here.
+pub(super) fn state_text(kind: EffectKind, index: usize, raw: i32) -> Option<String> {
+    Some(match kind {
+        EffectKind::Maximus => maximus_text(index as i32, raw),
+        EffectKind::MultibandDelay => multiband_text(index, raw),
+        EffectKind::Equo => equo_text(index, raw),
+        EffectKind::Convolver => convolver_text(index, raw),
+        EffectKind::Vocodex => vocodex_text(index as i32, raw),
+        EffectKind::LovePhilter => love_philter_text(index as i32, raw),
+        // Fruity Delay Bank's text (fldbank::controlText) lives in
+        // pluginlayout.rs, which handles that kind before delegating here.
+        _ => return None,
     })
 }
 
@@ -801,7 +1263,7 @@ mod tests {
                         v.extend_from_slice(&[0u8; 16]);
                     }
                     v.extend_from_slice(&lp_empty_env());
-                    for _ in 0..4 {
+                    for _ in 0..5 {
                         v.extend_from_slice(&0i32.to_le_bytes());
                     }
                     for _ in 0..3 {
@@ -879,5 +1341,95 @@ mod tests {
         let mut sentinel = lp_blob(12, true);
         sentinel[0..4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
         assert!(love_philter_doc(&sentinel).is_none());
+    }
+
+    // ---- StateParams.cpp Table::text ----
+
+    fn text(kind: EffectKind, index: usize, raw: i32) -> String {
+        state_text(kind, index, raw).unwrap()
+    }
+
+    #[test]
+    fn pan_text_matches_the_reference() {
+        assert_eq!(pan_text(0.0), "Centered");
+        assert_eq!(pan_text(0.004), "Centered");
+        assert_eq!(pan_text(0.5), "50% right");
+        assert_eq!(pan_text(-0.25), "25% left");
+        assert_eq!(pan_text(1.0), "100% right");
+    }
+
+    #[test]
+    fn maximus_text_matches_the_reference() {
+        let kind = EffectKind::Maximus;
+        assert_eq!(text(kind, 0, 0), "30 Hz");
+        assert_eq!(text(kind, 0, 65536), "16000 Hz");
+        assert_eq!(text(kind, 1, 0), "12 dB/oct");
+        assert_eq!(text(kind, 1, 1), "24 dB/oct");
+        assert_eq!(text(kind, 4, 0), "0.00 ms");
+        assert_eq!(text(kind, 5, 10), "1.0%");
+        assert_eq!(text(kind, 6, -1), "Off");
+        assert_eq!(text(kind, 6, 0), "5.0 Hz");
+        assert_eq!(text(kind, 7, 2), "Muted");
+        assert_eq!(text(kind, 8, 0), "-inf dB");
+        assert_eq!(text(kind, 13, 0), "Default");
+        assert_eq!(text(kind, 14, 0), "Default");
+        assert_eq!(text(kind, 15, -3), "-3");
+        assert_eq!(text(kind, 19, 1), "RMS");
+        assert_eq!(text(kind, 52, 0), "0.00 ms");
+        assert_eq!(text(kind, 59, 0), "");
+    }
+
+    #[test]
+    fn state_text_matches_the_reference() {
+        // Multiband Delay: bank·48 + target·16 + band, then Target and Bank.
+        let kind = EffectKind::MultibandDelay;
+        assert_eq!(text(kind, MB_CELLS, 0), "Delay");
+        assert_eq!(text(kind, MB_CELLS, 2), "Pan");
+        assert_eq!(text(kind, MB_CELLS + 1, 0), "Bank 1");
+        assert_eq!(text(kind, 0, 1 << 30), "100%");
+        assert_eq!(text(kind, 32, 1 << 29), "Centered");
+
+        // EQUO: volume, pan, send.
+        let kind = EffectKind::Equo;
+        assert_eq!(text(kind, 0, 0), "-inf dB");
+        assert_eq!(text(kind, 0, 1000), "+0.0 dB");
+        assert_eq!(text(kind, 1, 1000), "Centered");
+        assert_eq!(text(kind, 2, 1000), "50%");
+
+        // Convolver: predelay, self-conv, stretch, EQ, normalise.
+        let kind = EffectKind::Convolver;
+        assert_eq!(text(kind, 0, 0), "0.0 ms");
+        assert_eq!(text(kind, 0, 1000), "500.0 ms");
+        assert_eq!(text(kind, 1, 500), "50%");
+        assert_eq!(text(kind, 2, 1000), "2.00x");
+        assert_eq!(text(kind, 3, 1000), "100%");
+        assert_eq!(text(kind, 4, 1), "On");
+        assert_eq!(text(kind, 4, 0), "Off");
+
+        // Vocodex.
+        let kind = EffectKind::Vocodex;
+        assert_eq!(text(kind, 0, 0), "-inf dB");
+        assert_eq!(text(kind, 1, 1000), "100%");
+        assert_eq!(text(kind, 3, 0), "Off");
+        assert_eq!(text(kind, 3, 65536), "15000 Hz");
+        assert_eq!(text(kind, 17, 100), "+100 ct");
+        assert_eq!(text(kind, 19, 128), "100%");
+        assert_eq!(text(kind, 20, 0), "Peak");
+        assert_eq!(text(kind, 20, 1), "RMS");
+        assert_eq!(text(kind, 22, 0), "1");
+        assert_eq!(text(kind, 26, -1), "Synth");
+        assert_eq!(text(kind, 35, 0), "Off");
+
+        // Love Philter: globals, unit selectors, articulator fields.
+        let kind = EffectKind::LovePhilter;
+        assert_eq!(text(kind, 0, 1), "On");
+        assert_eq!(text(kind, 4, 3), "8x");
+        assert_eq!(text(kind, 6, -1), "None");
+        assert_eq!(text(kind, 6, 0), "Unit 1");
+        assert_eq!(text(kind, 8, 12), "Mango low pass");
+        assert_eq!(text(kind, 9, 6), "Alt triple");
+        assert_eq!(text(kind, 55, 1), "On");
+        assert_eq!(text(kind, 56, 65536), "16.00 Hz");
+        assert_eq!(text(kind, 57, 128), "100%");
     }
 }

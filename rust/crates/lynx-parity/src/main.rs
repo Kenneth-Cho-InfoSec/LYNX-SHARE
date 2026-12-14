@@ -16,9 +16,9 @@ use std::process::ExitCode;
 
 use lynx_parity::{
     Baseline, OutputFormat, Rules, attribute_crates, audit_source, build_crate_diff,
-    build_triage, compare_baseline, format_audit, format_diff, format_parity,
-    format_parity_explained, format_triage, map_tests, parse_index, parse_rust_test_list,
-    run_and_store, scan_crate_modules,
+    build_gap_report, build_triage, compare_baseline, format_audit, format_diff, format_gap_report,
+    format_parity, format_parity_explained, format_triage, map_tests, parse_index,
+    parse_rust_test_list, run_and_store, scan_cpp_source_areas, scan_crate_modules,
 };
 
 const USAGE: &str = "\
@@ -46,6 +46,14 @@ commands:
            --format <text|markdown|json>
            --json                same as --format json
            --out <file|->        default parity/TRIAGE.md (or .json/.txt)
+           --min-score <n>       default 5
+           --min-shared <n>      default 2
+  gap      unmatched C++ tests by area, file prefix and owning crate
+           --rust-tests <file|->  required
+           --index <file>        default parity/test-index.tsv
+           --crates-dir <dir>    default crates
+           --cpp-tests <dir>     default ../tests (C++ includes for area fallback)
+           --out <file|->        default parity/GAP_REPORT.md
            --min-score <n>       default 5
            --min-shared <n>      default 2
   run      run the oracle and the Rust tests side by side
@@ -86,6 +94,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     match command.as_str() {
         "report" => report(rest),
         "triage" => triage(rest),
+        "gap" => gap(rest),
         "run" => run(rest),
         "audit" => audit(rest),
         "help" | "-h" | "--help" => {
@@ -304,6 +313,64 @@ fn triage(args: &[String]) -> Result<(), String> {
     } else {
         fs::write(&path, rendered).map_err(|error| format!("cannot write {path}: {error}"))?;
         emit(&format!("wrote {path}\n"));
+    }
+    Ok(())
+}
+
+fn gap(args: &[String]) -> Result<(), String> {
+    let mut index_path = "parity/test-index.tsv".to_owned();
+    let mut rust_tests_path: Option<String> = None;
+    let mut crates_dir = "crates".to_owned();
+    let mut cpp_tests_dir = "../tests".to_owned();
+    let mut out = "parity/GAP_REPORT.md".to_owned();
+    let mut min_score = Rules::default().min_score;
+    let mut min_shared = Rules::default().min_shared;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--index" => index_path = value(args, &mut i, "--index")?,
+            "--rust-tests" => rust_tests_path = Some(value(args, &mut i, "--rust-tests")?),
+            "--crates-dir" => crates_dir = value(args, &mut i, "--crates-dir")?,
+            "--cpp-tests" => cpp_tests_dir = value(args, &mut i, "--cpp-tests")?,
+            "--out" => out = value(args, &mut i, "--out")?,
+            "--min-score" => {
+                min_score = value(args, &mut i, "--min-score")?
+                    .parse()
+                    .map_err(|_| "--min-score needs a number".to_owned())?
+            }
+            "--min-shared" => {
+                min_shared = value(args, &mut i, "--min-shared")?
+                    .parse()
+                    .map_err(|_| "--min-shared needs a number".to_owned())?
+            }
+            other => return Err(format!("unknown gap option {other:?}")),
+        }
+        i += 1;
+    }
+
+    let Some(rust_tests_path) = rust_tests_path else {
+        return Err("gap needs --rust-tests <file|->".to_owned());
+    };
+
+    let cpp = parse_index(&read_input(&index_path)?).map_err(|error| error.to_string())?;
+    let mut rust_tests = parse_rust_test_list(&read_input(&rust_tests_path)?);
+    let modules = scan_crate_modules(Path::new(&crates_dir))
+        .map_err(|error| format!("cannot scan {crates_dir}: {error}"))?;
+    attribute_crates(&mut rust_tests, &modules);
+
+    let source_areas = scan_cpp_source_areas(Path::new(&cpp_tests_dir))
+        .map_err(|error| format!("cannot scan {cpp_tests_dir}: {error}"))?;
+
+    let result = map_tests(&cpp, &rust_tests, &Rules { min_score, min_shared });
+    let triage = build_triage(&cpp, &rust_tests, &result, &modules);
+    let rendered = format_gap_report(&build_gap_report(&triage, &source_areas));
+
+    if out == "-" {
+        emit(&rendered);
+    } else {
+        fs::write(&out, rendered).map_err(|error| format!("cannot write {out}: {error}"))?;
+        emit(&format!("wrote {out}\n"));
     }
     Ok(())
 }

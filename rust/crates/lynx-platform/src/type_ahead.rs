@@ -132,5 +132,54 @@ mod tests {
         assert_eq!(k, vec!['h', 'e', 'l', 'l', 'o']);
         assert_eq!(lower('\u{C9}'), '\u{E9}');
         assert_eq!(lower('A'), 'a');
+        assert_eq!(key(&"  \u{1}\u{C9}toile\tCtrl+E".chars().collect::<Vec<_>>()), "\u{E9}toile".chars().collect::<Vec<_>>());
+    }
+
+    // tests/UserFix190ibTests.inc: userfix190ib_type_to_jump_first_letter_prefix_and_cycling
+    #[test]
+    fn first_letter_prefix_and_cycling_through_a_menu() {
+        let items: Vec<Vec<char>> = [
+            "Shift left\tShift+Left",
+            "Shift right\tShift+Right",
+            "Allow resizing from left",
+            "Nudge clips with mouse wheel",
+            "Dropping on track header locks to content",
+            "Drop audio on track headers",
+            "Mute\tAlt+M",
+            "Cu\u{1}t",
+            "Delete space\tCtrl+Del",
+        ]
+        .iter()
+        .map(|s| s.chars().collect())
+        .collect();
+        let text = |i: i32| items[i as usize].clone();
+        let n = items.len() as i32;
+        let mut st = State::default();
+        let list = 0usize;
+        // "D" jumps to the first item starting with D, "D" again (a pause or not) to the next one, then around
+        assert_eq!(find(&mut st, list, 'D', 1000, -1, n, text), 4);
+        assert_eq!(find(&mut st, list, 'd', 1100, 4, n, text), 5);
+        assert_eq!(find(&mut st, list, 'd', 1200, 5, n, text), 8);
+        assert_eq!(find(&mut st, list, 'd', 1300, 8, n, text), 4);
+        // a pause starts a new prefix
+        assert_eq!(find(&mut st, list, 'd', 5000, 0, n, text), 4);
+        assert_eq!(find(&mut st, list, 'r', 5100, 4, n, text), 4);
+        assert_eq!(find(&mut st, list, 'o', 5200, 4, n, text), 4);
+        assert_eq!(find(&mut st, list, 'p', 5300, 4, n, text), 4);
+        assert_eq!(find(&mut st, list, ' ', 5400, 4, n, text), 5);
+        assert_eq!(find(&mut st, list, 'a', 5500, 5, n, text), 5);
+        // nothing starts with "dropx": no jump
+        assert_eq!(find(&mut st, list, 'x', 5600, 5, n, text), -1);
+        // the accelerator mark and the key text don't count
+        assert_eq!(find(&mut st, list, 'c', 9000, 0, n, text), 7);
+        assert_eq!(find(&mut st, list, 'u', 9100, 7, n, text), 7);
+        assert_eq!(find(&mut st, list, 't', 9200, 7, n, text), 7);
+        assert_eq!(find(&mut st, list, 'm', 20000, 0, n, text), 6);
+        // another list starts a new prefix at once; a space or a control key alone never jumps
+        let other = 1usize;
+        assert_eq!(find(&mut st, other, 'n', 20100, -1, n, text), 3);
+        assert_eq!(find(&mut st, list, ' ', 30000, 0, n, text), -1);
+        assert_eq!(find(&mut st, list, '\r', 30100, 0, n, text), -1);
+        assert_eq!(find(&mut st, list, 'a', 30200, 0, 0, text), -1);
     }
 }

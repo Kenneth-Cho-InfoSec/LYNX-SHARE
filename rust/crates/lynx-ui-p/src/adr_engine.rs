@@ -3,8 +3,9 @@
 //!
 //! `adr_cycle` decides (the plans); this applies them: the transport, the record options, the
 //! beeps channel and the guide's routing. The widgets and the timers stay in the host.
+//! `collect_plan` groups the recorded clips into takes.
 
-use lynx_core::adr::{AdrCue, AdrSettings};
+use lynx_core::adr::{self, AdrCue, AdrSettings, AdrTake, Status};
 use lynx_core::song::project::PlayMode;
 
 use crate::adr_cycle::{
@@ -200,6 +201,57 @@ impl EngineCycle {
         }
         action
     }
+}
+
+// One recorded clip grouped into a take: the C++ `collectTakes`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollectedTake {
+    pub clip_index: usize,
+    pub clip_uid: u64,
+    pub channel: Option<i32>,
+    pub take_number: i32,
+    pub take_name: String,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CollectPlan {
+    pub muted_takes: Vec<u64>,
+    pub takes: Vec<CollectedTake>,
+    pub recorded: bool,
+}
+
+// Groups the fresh recorded clips into takes of `cue`: every older take is muted, the last pass
+// plays, each clip gets a take number and name, and the cue turns Recorded. `next_uid` numbers
+// clips whose uid is still 0.
+pub fn collect_plan(song: &Song, cue: &AdrCue, fresh: &[usize], mut next_uid: u64) -> CollectPlan {
+    let muted_takes = cue.takes.iter().map(|t| t.clip).collect();
+    let mut planned = cue.clone();
+    let mut takes = Vec::new();
+    for (k, &i) in fresh.iter().enumerate() {
+        let Some(clip) = song.playlist.get(i) else { continue };
+        let clip_uid = if clip.uid == 0 {
+            next_uid += 1;
+            next_uid
+        } else {
+            clip.uid
+        };
+        let take_number = adr::next_take_number(&planned);
+        let take_name = adr::take_name(&planned, take_number);
+        let channel = if clip.channel >= 0 && (clip.channel as usize) < song.channels.size() { Some(clip.channel) } else { None };
+        takes.push(CollectedTake {
+            clip_index: i,
+            clip_uid,
+            channel,
+            take_number,
+            take_name: take_name.clone(),
+            muted: k + 1 < fresh.len(),
+        });
+        planned.takes.push(AdrTake { number: take_number, name: take_name, clip: clip_uid, ..Default::default() });
+        planned.selected = take_number;
+    }
+    planned.comp.clear();
+    CollectPlan { muted_takes, recorded: planned.status == Status::Todo, takes }
 }
 
 // The beeps' clip times (what monitoring adds), for a cue.
@@ -694,5 +746,110 @@ mod tests {
         assert_eq!(host.channel_name(beep_channel), ""); // the beep channel is gone
         assert!(host.song.playlist.iter().all(|c| c.channel != beep_channel));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn record_arm_and_monitoring_edges() {
+        // the insert is already armed by someone else: nothing to arm
+        let mut host = FakeEngine::with_cue();
+        host.settings.record_insert = 2;
+        host.armed = vec![2];
+        let mut cycle = EngineCycle::new();
+        match cycle.begin(Mode::Record, &mut host) {
+            StartOutcome::Record { arm_insert, .. } => assert_eq!(arm_insert, -1), // armed already
+            other => panic!("{other:?}"),
+        }
+        assert!(!host.calls.iter().any(|c| c == "arm 2 true"));
+
+        // no insert chosen and none armed: stop before the transport or monitoring
+        let mut empty = FakeEngine::with_cue();
+        empty.settings.record_insert = -1;
+        let mut cycle = EngineCycle::new();
+        assert_eq!(cycle.begin(Mode::Record, &mut empty), StartOutcome::NeedsArmedInsert);
+        assert!(empty.calls.is_empty());
+        assert_eq!(empty.beep_clips.len(), 0);
+
+        // a guide insert that does not exist is not saved or routed
+        let mut missing = FakeEngine::with_cue();
+        missing.settings.guide_insert = 9;
+        missing.settings.record_insert = 2;
+        let mut cycle = EngineCycle::new();
+        let _ = cycle.begin(Mode::Rehearse, &mut missing);
+        assert!(!missing.calls.iter().any(|c| c.starts_with("save 9") || c.starts_with("route 9")));
+
+        // no headphone output: the beeps still play, but on no output
+        let mut phones = FakeEngine::with_cue();
+        phones.settings.guide_insert = 1;
+        phones.settings.record_insert = 2;
+        phones.settings.headphone_output = -1;
+        let mut cycle = EngineCycle::new();
+        let _ = cycle.begin(Mode::Rehearse, &mut phones);
+        assert_eq!(phones.beep_clips.len(), 1);
+        assert!(!phones.calls.iter().any(|c| c.starts_with("route 3")));
+
+        // the beep channel renamed by the user stays; its insert is not restored
+        let mut kept = FakeEngine::with_cue();
+        kept.settings.guide_insert = 1;
+        kept.settings.record_insert = 2;
+        kept.settings.headphone_output = 0;
+        let mut cycle = EngineCycle::new();
+        let _ = cycle.begin(Mode::Rehearse, &mut kept);
+        kept.channels.insert(4, "renamed".into());
+        cycle.unset_monitoring(&mut kept);
+        assert!(!kept.calls.iter().any(|c| c == "remove channel 4"));
+        assert!(!kept.calls.iter().any(|c| c.starts_with("restore 3")));
+
+        // finishing a rehearsal restores the options but does not stop recording or disarm
+        let mut host = FakeEngine::with_cue();
+        host.armed = vec![2];
+        host.recording = true;
+        let mut cycle = EngineCycle::new();
+        cycle.state.mode = Mode::Rehearse;
+        let plan = cycle.finish(&mut host);
+        assert!(!plan.stop_recording && plan.disarm_insert == -1);
+        assert!(!host.calls.iter().any(|c| c == "recording false"));
+        assert!(host.calls.iter().any(|c| c == "options"));
+    }
+
+    #[test]
+    fn fresh_recorded_clips_are_grouped_into_takes() {
+        use lynx_core::adr::{AdrCompPart, AdrTake};
+        use lynx_core::song::channel::ChannelDef;
+        use lynx_core::song::clip::Clip;
+
+        let mut song = Song::make_default();
+        song.channels.push(ChannelDef { name: "mic".into(), ..Default::default() });
+        song.playlist.push(Clip { uid: 1, channel: 0, ..Default::default() });
+        song.playlist.push(Clip { uid: 0, channel: 0, ..Default::default() });
+        song.playlist.push(Clip { uid: 9, channel: 99, ..Default::default() });
+        let cue = AdrCue {
+            id: "A".into(),
+            r#in: 0.0,
+            out: 2.0,
+            takes: vec![AdrTake { number: 1, clip: 1, ..Default::default() }],
+            comp: vec![AdrCompPart { from: 0.0, to: 1.0, take: 1 }],
+            ..Default::default()
+        };
+        let plan = collect_plan(&song, &cue, &[1, 2], 100);
+        assert_eq!(plan.muted_takes, vec![1]);
+        assert_eq!(plan.takes.len(), 2);
+        assert_eq!(plan.takes[0].clip_uid, 101); // the zero uid is numbered
+        assert_eq!(plan.takes[0].take_number, 2);
+        assert_eq!(plan.takes[0].take_name, "A_T2");
+        assert_eq!(plan.takes[0].channel, Some(0));
+        assert!(plan.takes[0].muted); // the last pass plays
+        assert_eq!(plan.takes[1].clip_uid, 9);
+        assert_eq!(plan.takes[1].take_number, 3);
+        assert_eq!(plan.takes[1].take_name, "A_T3");
+        assert_eq!(plan.takes[1].channel, None);
+        assert!(!plan.takes[1].muted);
+        assert!(plan.recorded);
+
+        // an already recorded cue keeps its status; a missing index is skipped
+        let mut recorded = cue.clone();
+        recorded.status = Status::Approved;
+        let plan = collect_plan(&song, &recorded, &[99], 0);
+        assert!(!plan.recorded);
+        assert!(plan.takes.is_empty());
     }
 }

@@ -145,6 +145,11 @@ mod tests {
     // tests/Mixer168hTests.inc
     #[test]
     fn mixer168h_layouts() {
+        // FL's drop-down (TFXForm.FXViewModeSelect): its items in order, FL's FXViewMode index = the position
+        let names = ["Compact", "Compact 2", "Compact alt", "Wide", "Wide 2", "Wide 3", "Wide alt", "Extra large"];
+        for (i, want) in names.iter().enumerate() {
+            assert_eq!(LAYOUTS[i].name(), *want);
+        }
         assert_eq!(DEFAULT_LAYOUT, Layout::Wide);
         assert!(Layout::Compact.is_compact() && Layout::CompactAlt.is_compact() && !Layout::Wide.is_compact());
         assert!(Layout::CompactAlt.is_alt() && Layout::WideAlt.is_alt() && !Layout::Wide3.is_alt());
@@ -154,9 +159,14 @@ mod tests {
         assert_eq!(Layout::from_index(7), Layout::ExtraLarge);
         assert_eq!(Layout::from_index(8), Layout::Wide);
         assert_eq!(Layout::parse("3"), Layout::Wide);
+        assert_eq!(Layout::parse("0"), Layout::Compact);
+        assert_eq!(Layout::parse("7"), Layout::ExtraLarge);
+        assert_eq!(Layout::parse(" 4 "), Layout::Wide2);
         assert_eq!(Layout::parse(" 7 "), Layout::ExtraLarge);
+        assert_eq!(Layout::parse("8"), Layout::Wide);
+        assert_eq!(Layout::parse("-1"), Layout::Wide);
+        assert_eq!(Layout::parse("abc"), Layout::Wide);
         assert_eq!(Layout::parse(""), Layout::Wide);
-        assert_eq!(Layout::parse("x"), Layout::Wide);
         assert_eq!(Layout::parse("99"), Layout::Wide);
         let at100 = [20, 22, 20, 44, 42, 48, 44, 64];
         for (i, want) in at100.iter().enumerate() {
@@ -168,7 +178,11 @@ mod tests {
         for l in LAYOUTS {
             let s = spec_of(l);
             assert_eq!(s.strip_width, fl_strip_width(l, 1.0));
+            assert_eq!(s.vertical_name, l != Layout::ExtraLarge);
             assert_eq!(s.name_low, l.is_alt());
+            assert!(s.master_width > s.strip_width && s.strip_width - s.gap >= 18);
+            assert!(s.knob_size <= s.strip_width - s.gap);
+            assert!(2 * s.meter_width + 2 < s.strip_width - s.gap);
         }
         assert!(!spec_of(Layout::Compact).stereo_knob && !spec_of(Layout::Compact).db_readout && spec_of(Layout::Wide).stereo_knob);
         assert!(!spec_of(Layout::ExtraLarge).vertical_name && spec_of(Layout::ExtraLarge).stacked_knobs == false);

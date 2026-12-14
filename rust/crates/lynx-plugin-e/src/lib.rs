@@ -14,4 +14,39 @@ pub mod ara_documents;
 pub mod ara_sdk;
 pub mod clap_ext;
 pub mod clap_gui;
+pub mod low_latency;
+pub mod piece_plan;
+pub mod rack_latency;
 pub mod rack_reuse;
+pub mod voice_shifters;
+pub mod voices;
+
+/// A tiny seeded PRNG (xorshift64*) for the property tests: deterministic sequences, no extra dependency.
+#[cfg(test)]
+pub(crate) mod test_rng {
+    pub struct Rng(u64);
+
+    impl Rng {
+        pub fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        pub fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        /// Uniform in `0..n` (n must be nonzero).
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+
+        pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+    }
+}

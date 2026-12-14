@@ -39,7 +39,10 @@ fn main() {
     }
 
     let want = &args[1];
-    let Some(kind) = resolve_effect_kind(want) else {
+    // With --sub the <effect> argument is ignored and replaced by the substitute's effect.
+    let has_sub = args[2..].iter().any(|a| a == "--sub");
+    let Some(mut kind) = resolve_effect_kind(want).or_else(|| has_sub.then_some(lynx_core::song::mixer::EffectKind::Eq))
+    else {
         eprintln!("unknown effect: {want}");
         std::process::exit(2);
     };
@@ -83,8 +86,27 @@ fn main() {
             eprintln!("--ff is unavailable: FabFilterStates is not a dependency of this crate");
             std::process::exit(2);
         } else if a == "--sub" && i + 2 < args.len() {
-            eprintln!("--sub is unavailable: PluginSubstitutes is not a dependency of this crate");
-            std::process::exit(2);
+            let name = args[i + 1].clone();
+            let state = std::fs::read(&args[i + 2]).unwrap_or_default();
+            i += 2;
+            let id = lynx_core_e::plugin_substitutes::PluginIdentity {
+                format: lynx_core::song::ForeignPluginFormat::Vst3,
+                name: name.clone(),
+                state,
+                ..Default::default()
+            };
+            let Some(entry) = lynx_core_e::plugin_substitutes::find_plugin_substitute(&id, false) else {
+                eprintln!("no substitute for: {name}");
+                std::process::exit(2);
+            };
+            let (sub_slot, n) = lynx_core_e::plugin_substitutes::make_substitute_slot(&entry, Some(&id));
+            slot = sub_slot;
+            kind = slot.kind;
+            println!(
+                "substitute {}, translated {n} parameters (state {} bytes)",
+                effect_name(kind),
+                id.state.len()
+            );
         } else if (a == "--set" || a == "--text") && i + 1 < args.len() {
             i += 1;
             let s = &args[i];

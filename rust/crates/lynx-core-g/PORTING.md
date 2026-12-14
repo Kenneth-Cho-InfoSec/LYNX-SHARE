@@ -27,11 +27,13 @@ similarity FFT uses).
 | `core/KontaktFile.{h,cpp}` | `kontaktfile.rs` | Kontakt/NKI reader (model side) and format probe. Has tests. |
 | (NCW probe) | `ncw.rs` | NCW header probe used by `samplerimport` (`is_ncw`); full NCW decode stays in `lynx-formats-d`/`lynx-engine-host`. |
 | `core/SoundFontProgram.{h,cpp}` | `soundfont_program.rs` | SoundFont program/zone reader (model side). Has tests. |
+| `core/SoundFontIndex.{h,cpp}` + `category`/`categories` of `SoundFont.cpp` | `soundfont_index.rs` | the preset search index: `findFontFiles` (recursive, sorted, depth and entry limits), `searchFonts` (word/prefix/substring ranking, stable ties), `IndexedFont`/`SearchHit`, the cache text (`toText`/`fromText`), the General MIDI `category`, and `PresetIndex` (cache load/save, background scan that reuses unchanged fonts, `addFont`, `search`, `presetCount`, `busy`, `generation`). Tests from `tests/SoundFont158Tests.inc` (the preset search index and category checks) plus text/scan tests. |
 | `core/SamplerImport.{h,cpp}` | `samplerimport.rs` | sampler import/probing wired to the ported readers (DirectWave/GIG/Kontakt/SoundFont/NCW) and `lynx-formats` FLP import. Has tests. |
 | `core/WaveTraveller.{h,cpp}` | `wavetraveller.rs` | model/state side: `Patch`/`State`/`Point`, knob↔value mapping, spline table build, state parse/write, preset apply. Voice engine/rendering is not model logic. Has tests. |
 | `core/WavetableSynth.h` (param/layout) + `WavetableUser.cpp` (user-data model) | `wavetable.rs` | model side: param indices/layout/defaults, warp/LFO/math helpers, user-table/sample/spectral data model, user-data encode/decode, `apply_to_channel`. Engine voices/mipmap rendering/import DSL stay in the dsp/instrument layer. Has tests. |
+| `core/AutoSampler.{h,cpp}` | `autosampler.rs` | full pure part: `Options`/`clamped`, `plan`/`renderSeconds`, `makeRenderSong`, `cutTakes` (silence stop, hold+max, declick, mono modes, one-gain normalize), `zones`, `makeSamplerChannel`, `takeFileName`. `float32`/`masterEffects` stay caller/export options, as in the C++. Tests from `tests/Rack165Tests.inc` (`rack165_autosampler_*`) plus clamp/edge tests. |
 
-`cargo test -p lynx-core-g`: 38 passed, 0 failed (per last recorded clean run in this file's history). Current workspace has unrelated compile errors in other crates (`lynx-codecs-c`, `lynx-core`), so the crate test could not be rebuilt/run in this session; no files in `lynx-core-g` were changed for code.
+`cargo test -p lynx-core-g`: 77 passed, 0 failed.
 
 Notes on fidelity:
 
@@ -46,6 +48,13 @@ Notes on fidelity:
   `SearchIndex`'s `FileSystem` stays single-threaded.
 - The OS thread-priority lowering of the worker (`setpriority` / `SetThreadPriority` / QoS) is left to the host: it
   is a scheduling hint, not behaviour.
+- `soundfont_index` stores its cache text unsealed. The C++ seals it with `core/CacheCheck.h`; that module is ported
+  in `lynx-formats-d`, which this crate does not depend on. The index text and its parsing are the same.
+- The crate did not compile at the start of this batch (edition-2024 `gen` keyword, missing lifetimes, `?` in a
+  `String` function, an unresolved `lynx_codecs`, integer type mixes, a closure that needed `Fn`). Those are fixed in
+  the crate itself. Several existing tests also expected values the C++ does not produce (table length 1024 vs 1022,
+  FastLZ copy length, a preset record wrapped in another chunk, a sample folder that shadows the shared-data one);
+  they now assert the C++ behaviour.
 
 ## Skipped: already ported elsewhere
 

@@ -6,4 +6,8 @@ license.workspace = true
 
 [dependencies]
 lynx-dsp-b = { workspace = true }
+lynx-dsp-e = { workspace = true }
+lynx-editors = { workspace = true }
+lynx-engine = { workspace = true }
+lynx-ui-k = { workspace = true }
 lynx-xmp = { workspace = true }

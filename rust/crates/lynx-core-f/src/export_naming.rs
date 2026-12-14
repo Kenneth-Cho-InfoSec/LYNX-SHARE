@@ -422,4 +422,60 @@ mod tests {
         let khz = WILDCARDS.iter().position(|w| w.token == "$sampleratekhz");
         assert!(hz.is_some() && khz == hz.map(|i| i + 1));
     }
+
+    // Port of tests/Issues190qbTests.inc (issue 215: folders in the export name).
+    #[test]
+    fn issues190qb_215_folders_in_the_export_name() {
+        let mut c = Context::new();
+        c.project = "LYNX SHARE".into();
+        c.year = 2026;
+        c.month = 11;
+        c.day = 20;
+        c.bpm = 130.0;
+        c.sample_rate = 48000;
+        c.bit_depth = "24bit".into();
+        c.format = "WAV".into();
+        c.track = "Master".into();
+        // the issue's two templates: without and with a folder (a leading "/" = inside the export folder)
+        assert_eq!(
+            resolve("$project_D$day-M$month-Y$year_$bpm-BPM_$samplerateHz-$bitdepth", &c, false),
+            "LYNX SHARE_D20-M11-Y2026_130-BPM_48000Hz-24bit"
+        );
+        assert_eq!(
+            resolve("/BOUNCE/$project_D$day-M$month-Y$year_$bpm-BPM_$samplerateHz-$bitdepth", &c, false),
+            "BOUNCE/LYNX SHARE_D20-M11-Y2026_130-BPM_48000Hz-24bit"
+        );
+        assert_eq!(resolve("BOUNCE/$project", &c, false), "BOUNCE/LYNX SHARE");
+        assert_eq!(resolve("BOUNCE\\$project", &c, false), "BOUNCE/LYNX SHARE"); // (a backslash too, always "/" out)
+        // wildcards in folders, nested
+        assert_eq!(resolve("Bounces/$year/$month/$project", &c, false), "Bounces/2026/11/LYNX SHARE");
+        // a "/" inside a value stays a character ("_"): the template is split before the wildcards are filled
+        c.project = "AC/DC".into();
+        assert_eq!(resolve("$project", &c, false), "AC_DC");
+        assert_eq!(resolve("$project/$project", &c, false), "AC_DC/AC_DC");
+        c.project = "Song".into();
+        // never out of the export folder, no empty folders
+        assert_eq!(resolve("../../$project", &c, false), "Song");
+        assert_eq!(resolve("./x//$project", &c, false), "x/Song");
+        assert_eq!(resolve("a/ ../b/$project", &c, false), "a/b/Song");
+        // unsafe characters in a folder become "_" as in a file name; a Windows device name gets "_"
+        assert_eq!(resolve("Mix:es?/$project", &c, false), "Mix_es_/Song");
+        assert_eq!(resolve("CON/$project", &c, false), "_CON/Song");
+        // a folder alone: the project's name in it
+        assert_eq!(resolve("BOUNCE/", &c, false), "BOUNCE/Song");
+        assert_eq!(resolve("BOUNCE/   ", &c, false), "BOUNCE/Song");
+        assert!(has_folders("a/b") && has_folders("a\\b") && !has_folders("$project_$date"));
+        // stems: $track stays in the file's name; a folder takes the one-file value
+        assert_eq!(resolve("Stems/$project_$track", &c, true), "Stems/Song_$track");
+        assert_eq!(resolve("$track/$project", &c, true), "Master/Song");
+        // the take counts with the folder: the first name (folder included) not there yet
+        c.exists = Some(Box::new(|n: &str| n == "BOUNCE/Song_Take1"));
+        assert_eq!(resolve("BOUNCE/$project_Take$take", &c, false), "BOUNCE/Song_Take2");
+        c.exists = Some(Box::new(|n: &str| n == "Take1/Song" || n == "Take2/Song"));
+        assert_eq!(resolve("Take$take/$project", &c, false), "Take3/Song");
+        // without a "/" nothing changes (the 0.1.30 names)
+        c.exists = None;
+        assert_eq!(resolve("$project_$date", &c, false), "Song_2026-11-20");
+        assert_eq!(resolve("", &c, false), "Song");
+    }
 }

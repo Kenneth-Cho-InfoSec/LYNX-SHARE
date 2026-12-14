@@ -5,7 +5,7 @@ The C++ sources this crate owns are the `Window*`, `Menu*`, `Popup*`, `Hint*`, `
 window management, painting and engine wiring; this crate ports the non-drawing decisions. The JUCE components and the
 final `juce::Graphics` calls stay as host glue.
 
-`cargo test -p lynx-ui-m` is green (85 tests).
+`cargo test -p lynx-ui-m` is green (145 tests).
 
 ## Ported
 
@@ -15,7 +15,7 @@ final `juce::Graphics` calls stay as host glue.
 | `menu_placement.rs` | `core/MenuPlacement.h` | `place_submenu` (beside the parent's outer edge, level with the item, up only as the screen needs, left of the parent or of the item's column) and `display_for` (the display of the root menu). Tests are `tests/Polish167pTests.inc`, `tests/Menus168zTests.inc` and `tests/DanceFix190cjTests.inc`. |
 | `mac_menu.rs` | `core/MacMenuBar.h` | The menu bar mode (`system_bar` / `window_row` per OS), its saved value (`clamp`) and `split` (title / shortcut for the system menu bar), on `lynx_platform::modmap::Os`. Test is `tests/Batch292Tests190sw.inc`'s issue322 case. |
 | `extended_hint_panel.rs` | `ui/ExtendedHintPanel.h` | The panel's hint state (`set_hint` changes only when the hint or its live flag changes), the grip's centre and hit test (click-through elsewhere), fade, and the drag clamp that keeps it reachable. Own tests. |
-| `notices.rs` | `ui/Notices.cpp` / `ui/Notices.h` | The notice queue: at most three with the newest at the bottom, same `id` replaces, a new host clears, host choice (focused showing, else showing, else first), card holds, and the lower-right card layout. Own tests. |
+| `notices.rs` | `ui/Notices.cpp` / `ui/Notices.h` | The notice queue: at most three with the newest at the bottom, same `id` replaces, a new host clears, host choice (focused showing, else showing, else first), card holds, the card's stripe, ideal height and widget geometry (text area, close and action buttons), and the lower-right card layout. Own tests.
 | `wrapper_menu.rs` | `ui/WrapperMenu.h` | FL's plugin wrapper menu as a model: every item in FL's order, greyed when the window can't do it, toggles, the Channel column after a column break, and LYNX's own items last. Own tests. |
 | `window_host.rs` | the JUCE window classes under all of them | The minimal host boundary: `WindowHost` (create / show / hide / close / resize / focus / DPI), `WindowSpec`, `Modality`, the `Lifecycle` state machine, centring, resize limits and on-screen fitting. A recording `FakeHost` is the host-fake for the window tests. Own tests. |
 | `tool_window.rs` | `ui/ToolWindow.cpp` | Keyed tool windows (one per key, the old one closes first), centring on the main window or the screen, the 320 x 200 / 8192 resize limits, the marked focus-on-open component (depth-first search), Esc closing, and the close that gives the main window the activation back before hiding and deleting. Host-fake tests. |
@@ -39,7 +39,11 @@ final `juce::Graphics` calls stay as host glue.
 | `layout.rs` | `ui/PluginMonitorWindow.cpp`, `ui/LoopStarterWindow.cpp`, `ui/AdrWindow.cpp`, `ui/MacMenuBar.cpp`, `ui/Menus190tr.inc` | The remaining layout decisions: the plugin monitor's controls / viewport / table, the Loop Starter rows, the ADR panel's two columns and button rows, macOS's usable key-equivalent rule and command ids, and the menu-bar id with the Window menu. Tests check the rectangles and splits. |
 | `fl_track_menu.rs` | `core/FlTrackMenus.h` | FL 2026 fixed menu models (one-click recording, automate, add/instrument track, assign-instrument-track text, disk-recording options). Own tests plus `tests/FlPl190dxTests.inc`. |
 | `fl_clip_menu.rs` | `core/FlClipMenu.h` | FL 2026 audio clip menu model (entries, fade-curve submenu, LYNX extras, shown filter), sample regions / clip windows, chop-into-regions cuts, cut-at and trim-to-range helpers, and time-based chop list. Own tests plus `tests/FlClip190dzTests.inc` and `tests/QuickWins190vtTests.inc`. |
-| `control_menu.rs` | `core/FlControlMenus.h` (`mlmenu`, `samplehistory`, `sparestate`) | Multilink menu model plus its value laws (`randomize`/`humanize`) and `init_pattern`, sample-history list/step, and the plugin spare-state A/B store. `chenv`/`flsamplervoice` are left for when `flvoice` lands in lynx-core (currently in `lynx-core-d`). Own tests plus `tests/FlCtl190dfTests.inc` and `tests/FlFix190eyTests.inc`. |
+| `dock_stack.rs` | `core/DockStack.h` | The docked-window stacking rules: the docked window of a click's ancestry, the parent-notice test for another thread's view, `needs_raise`, `list_matches`, the panel fade, physical placement (position and size rounded on their own), keeping a size within a pixel, the editors above each window, the editor rectangle rounded edge by edge and the holes clipped into a window. Tests are `tests/Win190evTests.inc`, `tests/U190heTests.inc`, `tests/U190hxTests.inc`, `tests/U190klTests.inc` and `tests/D190jyTests.inc`. |
+| `docking_policy.rs` | `core/DockingPolicy.h` | Whether plugin/channel windows dock inside the main window: on by default on Windows (`LYNX_DOCKED_PLUGINS=0` turns off), off by default on Linux/BSD/macOS (`LYNX_DOCKED_PLUGINS=1` turns on). Test is `tests/Rollup028Tests.inc`. |
+| `editor_limit.rs` | `core/EditorLimit.h` | FL's 25-editor limit: `oldest_beyond` (oldest stamps first, ties by order) and the registry (enabled by default, `touch` restamps, `forget`, `enforce`, `opened`). Test is `tests/Playlist189nTests.inc`. |
+| `host_key_gate.rs` | `core/HostKeyGate.h` | Who owns a key in a hosted plugin's view: a taken press keeps its repeats and key-up, a repeat of a press made before the focus is nobody's new press, out-of-range keys never touch anything. Tests are `tests/Keys96Tests.inc`. |
+| `control_menu.rs` | `core/FlControlMenus.h` (`mlmenu`, `samplehistory`, `chenv`, `flsamplervoice`, `sparestate`) | Multilink menu model plus its value laws (`randomize`/`humanize`) and `init_pattern`, sample-history list/step, the 68-byte .CHENV articulator record, the sampler's FL voice page on `lynx-core-d`'s `flvoice` over `SamplerSettings::fl_channel`, and the plugin spare-state A/B store. Own tests plus `tests/FlCtl190dfTests.inc` and `tests/FlFix190eyTests.inc`. |
 
 ## Already ported elsewhere (not duplicated here)
 
@@ -50,6 +54,7 @@ final `juce::Graphics` calls stay as host glue.
 - `ui/WindowClipboard.cpp`: `lynx-platform::window_clipboard`.
 - `ui/WindowAudio.cpp`: `lynx-platform::window_audio`.
 - `ui/WindowPlaces.h`: `lynx-platform::window_places`.
+- `core/ResizeStorm.h`: `lynx-ui-r::resize_storm`.
 - `ui/WrapperMenu.h`'s browse-parameters handler is host callback glue; only the menu model is ported here.
 - `ui/HintBar`'s quick tips, `ui/Notices`' card widgets and `ui/ExtendedHintPanel`'s paint are JUCE drawing /
   component code.

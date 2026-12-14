@@ -71,7 +71,8 @@ portable.
 
 - `src/bridge/Bridge32Main.cpp`'s portable helpers are already in `lynx-platform`'s `bridge` module
   (x87 control word, command-line tokenizing, `--scan-one` arguments, `BridgeMachine` /
-  `BridgeMode` / `BridgeAction`). `lynx-bridge::bridge` re-exports them. The matching
+  `BridgeMode` / `BridgeAction`). `lynx-bridge::bridge32_main` (aliased as `bridge`) re-exports them.
+  The C++ TU's module now has the TU's name, so `scripts/coverage.sh` reports `src/bridge` 1/1. The matching
   `Bridge176aTests.inc` (PE machine, VST3 bundle folders, combined bits) is already covered by
   `lynx-platform` (`pearch`, `plugin_catalog`).
 - `src/platform/HelperDock` is in `helper_dock` here (policy table, `for_args`, tokenizing, macOS
@@ -82,7 +83,7 @@ portable.
 
 ## Tests
 
-`cargo test -p lynx-bridge` → 75 passing. They cover:
+`cargo test -p lynx-bridge` → 109 passing. They cover:
 
 - message: every value type, nested children, the exact JUCE bytes (bool / int / int64 / negative
   compressed int), C++ getter conversions, malformed input, depth limit;

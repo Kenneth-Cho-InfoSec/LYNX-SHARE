@@ -63,13 +63,33 @@ impl<'a> PageReader<'a> {
     /// Returns the next valid page, silently skipping non-page bytes and
     /// pages with a bad CRC / version (what libogg's sync layer does).
     pub fn next_page(&mut self) -> Option<Page<'a>> {
+        match self.try_next_page() {
+            PageAttempt::Page(p) => Some(p),
+            // At end of input an incomplete page is dropped wholesale.
+            PageAttempt::NeedMore => {
+                self.pos = self.data.len();
+                None
+            }
+        }
+    }
+
+    /// Streaming variant of [`Self::next_page`]: when the buffer ends inside
+    /// a page (or inside a capture pattern), returns `NeedMore` with `pos`
+    /// at the start of the incomplete page — or, when no capture pattern is
+    /// present, with all but the last 3 bytes scanned past (so a pattern
+    /// straddling the buffer end is not lost, stb pushdata's `-3` rule).
+    /// Bad-version/bad-CRC pages are skipped exactly as in `next_page`.
+    pub fn try_next_page(&mut self) -> PageAttempt<'a> {
         loop {
-            let start = find(&self.data[self.pos..], CAPTURE)? + self.pos;
+            let Some(rel) = find(&self.data[self.pos..], CAPTURE) else {
+                self.pos = self.data.len().saturating_sub(3).max(self.pos.min(self.data.len()));
+                return PageAttempt::NeedMore;
+            };
+            let start = rel + self.pos;
             self.pos = start;
             let rest = &self.data[start..];
             if rest.len() < HEADER_SIZE {
-                self.pos = self.data.len();
-                return None;
+                return PageAttempt::NeedMore;
             }
             if rest[4] != 0 {
                 // Unknown stream structure version.
@@ -79,8 +99,7 @@ impl<'a> PageReader<'a> {
             let seg_count = rest[26] as usize;
             let header_len = HEADER_SIZE + seg_count;
             if rest.len() < header_len {
-                self.pos = self.data.len();
-                return None;
+                return PageAttempt::NeedMore;
             }
             let body_len: usize = rest[HEADER_SIZE..header_len]
                 .iter()
@@ -88,8 +107,7 @@ impl<'a> PageReader<'a> {
                 .sum();
             let total = header_len + body_len;
             if rest.len() < total {
-                self.pos = self.data.len();
-                return None;
+                return PageAttempt::NeedMore;
             }
             let stored_crc = u32::from_le_bytes([rest[22], rest[23], rest[24], rest[25]]);
             if stored_crc != ogg_crc(&rest[..total]) {
@@ -107,9 +125,16 @@ impl<'a> PageReader<'a> {
                 body: &rest[header_len..total],
             };
             self.pos = start + total;
-            return Some(page);
+            return PageAttempt::Page(page);
         }
     }
+}
+
+/// Outcome of [`PageReader::try_next_page`].
+pub enum PageAttempt<'a> {
+    Page(Page<'a>),
+    /// Buffer ends mid-page (or mid-capture); `pos` is where to resume.
+    NeedMore,
 }
 
 fn find(haystack: &[u8], needle: &[u8; 4]) -> Option<usize> {
@@ -247,6 +272,11 @@ impl StreamState {
         self.queue.pop_front()
     }
 
+    /// Whether a completed packet (or hole) is waiting.
+    pub fn queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     /// Granule position of the last page seen (total samples per channel
     /// for the link), or `u64::MAX` when none was present.
     pub fn last_granule(&self) -> u64 {
@@ -340,12 +370,177 @@ mod tests {
 
     #[test]
     fn bad_crc_is_skipped() {
-        let mut page = make_page(5, 0, 2, 0, &[1], b"x");
-        page[28] ^= 0xff;
-        let good = make_page(5, 1, 0, 0, &[1], b"y");
-        let data = [page, good].concat();
+        // Corrupt the body, then the stored CRC itself: both pages are
+        // rejected and the reader resyncs on the next good page.
+        for corrupt in [28usize, 22] {
+            let mut page = make_page(5, 0, 2, 0, &[1], b"x");
+            page[corrupt] ^= 0xff;
+            let good = make_page(5, 1, 0, 0, &[1], b"y");
+            let data = [page, good].concat();
+            let mut reader = PageReader::new(&data);
+            let p = reader.next_page().unwrap();
+            assert_eq!(p.sequence, 1, "corrupt byte {corrupt}");
+            assert_eq!(p.body, b"y");
+            assert!(reader.next_page().is_none());
+        }
+    }
+
+    #[test]
+    fn truncated_page_after_a_valid_one_is_dropped() {
+        let good = make_page(1, 0, 2, 0, &[3], b"abc");
+        let second = make_page(1, 1, 0, 0, &[5], b"hello");
+        // Cut inside the capture pattern, the fixed header, the segment
+        // table and the body.
+        for cut in [1usize, 4, 20, 26, 27, 28, second.len() - 1] {
+            let data = [good.clone(), second[..cut].to_vec()].concat();
+            let mut reader = PageReader::new(&data);
+            assert_eq!(reader.next_page().unwrap().sequence, 0);
+            assert!(reader.next_page().is_none(), "cut {cut}");
+            if cut >= 4 {
+                assert_eq!(reader.position(), data.len(), "cut {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_and_garbage_inputs_have_no_pages() {
+        assert!(PageReader::new(b"").next_page().is_none());
+        assert!(PageReader::new(b"Ogg").next_page().is_none());
+        assert!(PageReader::new(b"OggS").next_page().is_none());
+        let garbage: Vec<u8> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        assert!(PageReader::new(&garbage).next_page().is_none());
+    }
+
+    #[test]
+    fn serial_mismatch_is_ignored_without_a_hole() {
+        let a0 = make_page(10, 0, 2, u64::MAX, &[1], b"a");
+        let b0 = make_page(20, 0, 2, 0, &[1], b"b");
+        let a1 = make_page(10, 1, 0, 7, &[1], b"c");
+        let data = [a0, b0, a1].concat();
         let mut reader = PageReader::new(&data);
-        let p = reader.next_page().unwrap();
-        assert_eq!(p.sequence, 1);
+        let mut stream = StreamState::new(10);
+        for _ in 0..3 {
+            stream.pagein(&reader.next_page().unwrap());
+        }
+        assert_eq!(stream.packetout(), Some(Packet::Data(b"a".to_vec(), u64::MAX)));
+        assert_eq!(stream.packetout(), Some(Packet::Data(b"c".to_vec(), 7)));
+        assert_eq!(stream.packetout(), None);
+    }
+
+    #[test]
+    fn eos_is_reported_and_an_empty_page_is_allowed() {
+        // BOS | EOS, no segments, no body.
+        let p = make_page(4, 0, 6, 100, &[], b"");
+        let mut reader = PageReader::new(&p);
+        let page = reader.next_page().unwrap();
+        assert!(page.eos());
+        assert!(!page.continued());
+        let mut stream = StreamState::new(4);
+        stream.pagein(&page);
+        assert!(stream.eos());
+        assert_eq!(stream.packetout(), None);
+        assert_eq!(stream.last_granule(), 100);
+    }
+
+    #[test]
+    fn oversized_packet_spans_many_pages() {
+        // Four pages of 255 segments x 255 bytes: no packet ends until the
+        // short final page, so one 260 107-byte packet is assembled.
+        let mut data = Vec::new();
+        for k in 0..4u32 {
+            let flags = if k == 0 { 2 } else { 1 };
+            data.extend_from_slice(&make_page(
+                9,
+                k,
+                flags,
+                u64::MAX,
+                &[255u8; 255],
+                &vec![k as u8; 255 * 255],
+            ));
+        }
+        data.extend_from_slice(&make_page(9, 4, 1, 12345, &[7], &[0xAA; 7]));
+
+        let mut reader = PageReader::new(&data);
+        let mut stream = StreamState::new(9);
+        while let Some(p) = reader.next_page() {
+            stream.pagein(&p);
+        }
+        let Packet::Data(pkt, granule) = stream.packetout().unwrap() else {
+            panic!("expected packet")
+        };
+        assert_eq!(pkt.len(), 4 * 255 * 255 + 7);
+        assert_eq!(&pkt[..255 * 255], &vec![0u8; 255 * 255][..]);
+        assert_eq!(&pkt[pkt.len() - 7..], &[0xAA; 7]);
+        assert_eq!(granule, 12345);
+        assert_eq!(stream.packetout(), None);
+    }
+
+    #[test]
+    fn continued_page_without_a_partial_skips_to_the_next_packet() {
+        // First page seen is marked continued, so the start of its packet
+        // was lost: whole segments are skipped until one ends the packet,
+        // then the next packet is returned normally.
+        let p = make_page(2, 0, 1, 9, &[3, 2], &[2, 2, 2, 3, 4]);
+        let mut reader = PageReader::new(&p);
+        let mut stream = StreamState::new(2);
+        stream.pagein(&reader.next_page().unwrap());
+        assert_eq!(stream.packetout(), Some(Packet::Data(vec![3, 4], 9)));
+        assert_eq!(stream.packetout(), None);
+    }
+
+    #[test]
+    fn packet_without_continuation_is_dropped() {
+        // A page not marked continued starts a new packet: the prefix from
+        // the previous page is lost instead of being concatenated (libogg
+        // would concatenate, but the Vorbis spec requires the flag).
+        let p0 = make_page(6, 0, 2, u64::MAX, &[255], &[1u8; 255]);
+        let p1 = make_page(6, 1, 0, 3, &[2], &[7, 8]);
+        let data = [p0, p1].concat();
+        let mut reader = PageReader::new(&data);
+        let mut stream = StreamState::new(6);
+        stream.pagein(&reader.next_page().unwrap());
+        stream.pagein(&reader.next_page().unwrap());
+        assert_eq!(stream.packetout(), Some(Packet::Data(vec![7, 8], 3)));
+        assert_eq!(stream.packetout(), None);
+    }
+
+    #[test]
+    fn random_page_bytes_never_panic() {
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut stream = StreamState::new(0);
+        for _ in 0..300 {
+            let mut buf = Vec::new();
+            if next() % 2 == 0 {
+                let n = (next() % 512) as usize;
+                for _ in 0..n {
+                    buf.push(next() as u8);
+                }
+            } else {
+                let lacing = [(next() % 256) as u8, (next() % 4) as u8];
+                let body_len: usize = lacing.iter().map(|&l| l as usize).sum();
+                let body: Vec<u8> = (0..body_len).map(|_| next() as u8).collect();
+                buf = make_page(
+                    next() % 3,
+                    next() % 4,
+                    next() as u8,
+                    next() as u64,
+                    &lacing,
+                    &body,
+                );
+            }
+            let mut reader = PageReader::new(&buf);
+            while let Some(p) = reader.next_page() {
+                stream.pagein(&p);
+                while stream.packetout().is_some() {}
+            }
+        }
     }
 }

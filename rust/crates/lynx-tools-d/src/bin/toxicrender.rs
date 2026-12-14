@@ -13,7 +13,7 @@ fn atoi(s: &str) -> i32 {
 }
 
 fn atof(s: &str) -> f64 {
-    conv_f64(s).unwrap_or(0.0)
+    scan_f_at(s, &mut 0).unwrap_or(0.0)
 }
 
 fn conv_i64(s: &str) -> Option<i64> {
@@ -31,28 +31,67 @@ fn conv_i64(s: &str) -> Option<i64> {
     }
 }
 
-fn conv_f64(s: &str) -> Option<f64> {
-    let t = s.trim_start();
-    let b = t.as_bytes();
-    let mut end = usize::from(matches!(b.first(), Some(b'-' | b'+')));
+/// `sscanf` `%d` at `pos`: skips whitespace, then an optional sign and digits.
+fn scan_i_at(s: &str, pos: &mut usize) -> Option<i64> {
+    let b = s.as_bytes();
+    let mut p = *pos;
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
+        p += 1;
+    }
+    let digits = p;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
+    }
+    if p == digits {
+        return None;
+    }
+    *pos = p;
+    s[start..p].parse::<i64>().ok().or_else(|| {
+        if s[start..].starts_with('-') { Some(i64::MIN) } else { Some(i64::MAX) }
+    })
+}
+
+/// `sscanf` `%lf` at `pos`: strtod's longest valid prefix (decimal, or inf/nan).
+fn scan_f_at(s: &str, pos: &mut usize) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut p = *pos;
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    let rest = &s[p..];
+    let lower = rest.to_ascii_lowercase();
+    let body = lower.strip_prefix('-').or_else(|| lower.strip_prefix('+')).unwrap_or(&lower);
+    let sign = if lower.starts_with('-') { -1.0 } else { 1.0 };
+    if let Some(word) = ["infinity", "inf", "nan"].iter().find(|w| body.starts_with(**w)) {
+        *pos = p + (lower.len() - body.len()) + word.len();
+        return Some(sign * if *word == "nan" { f64::NAN } else { f64::INFINITY });
+    }
+    if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
+        p += 1;
+    }
     let mut digit = false;
-    while end < b.len() && b[end].is_ascii_digit() {
-        end += 1;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
         digit = true;
     }
-    if end < b.len() && b[end] == b'.' {
-        end += 1;
-        while end < b.len() && b[end].is_ascii_digit() {
-            end += 1;
+    if p < b.len() && b[p] == b'.' {
+        p += 1;
+        while p < b.len() && b[p].is_ascii_digit() {
+            p += 1;
             digit = true;
         }
     }
     if !digit {
         return None;
     }
-    if end < b.len() && (b[end] == b'e' || b[end] == b'E') {
-        let mut e = end + 1;
-        if e < b.len() && matches!(b[e], b'-' | b'+') {
+    if p < b.len() && (b[p] == b'e' || b[p] == b'E') {
+        let mut e = p + 1;
+        if e < b.len() && (b[e] == b'-' || b[e] == b'+') {
             e += 1;
         }
         let ds = e;
@@ -60,14 +99,68 @@ fn conv_f64(s: &str) -> Option<f64> {
             e += 1;
         }
         if e > ds {
-            end = e;
+            p = e;
         }
     }
-    t[..end].parse().ok()
+    *pos = p;
+    s[start..p].parse::<f64>().ok()
 }
 
+fn scan_comma(s: &str, pos: &mut usize) -> bool {
+    if s.as_bytes().get(*pos) == Some(&b',') {
+        *pos += 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// The C++ tool's `sscanf("%d,%d,%lf,%lf,%lf,%lf,%d", ...)` note: accepted only
+/// when the first six conversions (with their literal commas) all match; the
+/// release is the seventh when it matches, else the RefNote default (-1).
+fn parse_note(v: &str) -> Option<RefNote> {
+    let mut pos = 0;
+    let start = scan_i_at(v, &mut pos)?;
+    if !scan_comma(v, &mut pos) {
+        return None;
+    }
+    let key = scan_i_at(v, &mut pos)?;
+    if !scan_comma(v, &mut pos) {
+        return None;
+    }
+    let init_vol = scan_f_at(v, &mut pos)?;
+    if !scan_comma(v, &mut pos) {
+        return None;
+    }
+    let final_vol = scan_f_at(v, &mut pos)?;
+    if !scan_comma(v, &mut pos) {
+        return None;
+    }
+    let final_pan = scan_f_at(v, &mut pos)?;
+    if !scan_comma(v, &mut pos) {
+        return None;
+    }
+    let pitch_cents = scan_f_at(v, &mut pos)?;
+    let mut release = -1i64;
+    if scan_comma(v, &mut pos) {
+        if let Some(r) = scan_i_at(v, &mut pos) {
+            release = r;
+        }
+    }
+    Some(RefNote {
+        start: start.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        key: key.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        init_vol,
+        final_vol,
+        final_pan,
+        pitch_cents,
+        release: release.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+    })
+}
+
+
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect();
     if a.len() < 5 {
         eprintln!("usage: toxicrender state.bin out.f32 length rate dllPath [blk=N] [bpm=X] [maxpoly=N] [nofx] [note=s,k,iv,fv,fp,pc,off ...]");
         std::process::exit(2);
@@ -91,22 +184,8 @@ fn main() {
         } else if arg == "nofx" {
             fx = false;
         } else if let Some(v) = arg.strip_prefix("note=") {
-            let f: Vec<&str> = v.split(',').collect();
-            if f.len() >= 6 {
-                let c: Vec<Option<i64>> = f.iter().map(|x| conv_i64(x)).collect();
-                let d: Vec<Option<f64>> = f.iter().map(|x| conv_f64(x)).collect();
-                // sscanf "%d,%d,%lf,%lf,%lf,%lf,%d" needs the first six conversions
-                if c[0].is_some() && c[1].is_some() && d[2].is_some() && d[3].is_some() && d[4].is_some() && d[5].is_some() {
-                    notes.push(RefNote {
-                        start: c[0].unwrap() as i32,
-                        key: c[1].unwrap() as i32,
-                        init_vol: d[2].unwrap(),
-                        final_vol: d[3].unwrap(),
-                        final_pan: d[4].unwrap(),
-                        pitch_cents: d[5].unwrap(),
-                        release: if f.len() > 6 { c[6].unwrap_or(-1) as i32 } else { -1 },
-                    });
-                }
+            if let Some(n) = parse_note(v) {
+                notes.push(n);
             }
         }
     }

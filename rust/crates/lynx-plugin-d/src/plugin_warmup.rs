@@ -208,7 +208,7 @@ mod tests {
     // tests/Render155Tests.inc: render155_warm_up_waits_for_a_state_applied_late_in_real_time (the timing half)
     #[test]
     fn waits_for_the_signature_to_settle_in_real_time() {
-        let clock = Cell::new(0.0);
+        let clock = Cell::new(0.0f64);
         // values arrive one by one from 0.3 s to 2.0 s of wall time, whatever the block count
         let gain = RefCell::new(0.0f32);
         let s = Settings::default();
@@ -218,8 +218,11 @@ mod tests {
             || {
                 clock.set(clock.get() + 0.001);
                 let t = clock.get();
-                if t >= 0.3 {
-                    gain.set(((t - 0.3) / 0.2).min(8.0) as f32 * 0.1);
+                if t >= 2.0 {
+                    *gain.borrow_mut() = 0.5; // the state landed
+                } else if t >= 0.3 {
+                    // one more reported value every 0.2 s (tests/Render155Tests.inc: LateState)
+                    *gain.borrow_mut() = 0.75 - 0.01 * ((t - 0.3) / 0.2) as i32 as f32;
                 }
                 512
             },

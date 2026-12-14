@@ -1,0 +1,5265 @@
+//! The full release chain of `ProjectDowngrade.cpp`, kept apart from the slice above so the
+//! two document shapes can share one `Json` value. The steps run newest first; `for_release`
+//! stops at the chosen release and stamps it as the file's own.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::{Copy, Json, Loss};
+
+type Losses = Vec<Loss>;
+
+fn json_parse(text: &str) -> Option<Json> {
+    Json::parse(text)
+}
+
+fn json_write(value: &Json) -> String {
+    value.to_text()
+}
+
+const MAX_EFFECT_SLOTS: usize = 25;
+const UNITY_FADER: f64 = 0.8;
+const CHANNEL_PITCH_PARAM: i64 = 0x10A0;
+const LAUNCH_SELECTED_CLIP: i64 = 17;
+
+// voiceShift (core/VoiceShift.h): pitch, formant, link, mode, drive, mix, midi, law, count
+const VOICESHIFT_LAW: usize = 7;
+const VOICESHIFT_REVISION: usize = 8;
+// mixsuite::ridge (core/MixSuite.h): count = 85, compGrCap, compAttackFine, k4Pink ...
+const RIDGE_K4PINK: usize = 87;
+const RIDGE_K4GLAW: usize = 90;
+const RIDGE_K4EHP: usize = 91;
+const RIDGE_H32: usize = 92;
+const RIDGE_GEQ_LAW: usize = 93;
+const RIDGE_OMNI_LAW: usize = 100;
+// mixsuite::hush: allround = 10, count = 27, timing, vocalRevision, essLaw
+const HUSH_ALLROUND: usize = 10;
+const HUSH_TIMING: usize = 27;
+const HUSH_VOCAL_REVISION: usize = 28;
+const HUSH_ESS_LAW: usize = 29;
+// mixsuite::glow: count = 15, cellLaw; mixsuite::aether: count = 10, vitLaw
+const GLOW_CELL_LAW: usize = 15;
+const AETHER_VIT_LAW: usize = 10;
+// mixsuite::ember: count = 163, revision
+const EMBER_REVISION: usize = 163;
+// echosuite::echoform: paramCount = 108, revision, lineLaw, hybridLaw ..., valhallaLaw; voicing = 101
+const ECHO_VOICING: usize = 101;
+const ECHO_REVISION: usize = 108;
+const ECHO_LINE_LAW: usize = 109;
+const ECHO_HYBRID_LAW: usize = 110;
+const ECHO_VALHALLA_LAW: usize = 115;
+// echosuite::lattice: paramCount = 37, revision
+const LATTICE_REVISION: usize = 37;
+// echosuite::spiral: law = 8, paramCount = 9, revision, rateLaw
+const SPIRAL_LAW: usize = 8;
+const SPIRAL_RATE_LAW: usize = 10;
+// echosuite::orbit: paramCount = 7, smLaw
+const ORBIT_SM_LAW: usize = 7;
+// luxeVerb (core/LuxeVerb.h): 49 controls + 4 sync = 53; Space block 53...68, ducking 68, revision 69
+const LUXE_SPACE_FIRST: usize = 53;
+const LUXE_SPACE_DUCKING: usize = 68;
+const LUXE_SPACE_REVISION: usize = 69;
+// verbs (core/LynxVerbs.h)
+const EPOCH_ENGINE_LAW: usize = 17;
+const EPOCH_REVISION: usize = 18;
+const ATRIUM_ENGINE_LAW: usize = 22;
+const ATRIUM_REVISION: usize = 23;
+const FOIL_ENGINE_LAW: usize = 16;
+const FOIL_REVISION: usize = 17;
+const HALO_ENGINE_LAW: usize = 12;
+const HALO_REVISION: usize = 13;
+const HORIZON_ENGINE_LAW: usize = 24;
+const HORIZON_REVISION: usize = 25;
+const NEBULA_TONE_LAW: usize = 15;
+// facet (core/FacetEq.h): paramCount = 117, autoThresholdParam0, +9 dispersionCount, +3 puig, +1 waves, +9 api560
+const FACET_AUTO0: usize = 117;
+const FACET_DISPERSION_COUNT: usize = 126;
+const FACET_PUIG_LAW: usize = 129;
+const FACET_WAVES_LAW: usize = 130;
+const FACET_API560_LAW: usize = 139;
+// dyn::crest (core/DynamicsSuite.h): count = 52, busLaw, fetLaw, revision
+const CREST_BUS_LAW: usize = 52;
+const CREST_FET_LAW: usize = 53;
+const CREST_REVISION: usize = 54;
+// dyn::sentry: count = 36, revision
+const SENTRY_REVISION: usize = 36;
+// dyn::prism: count = 157, revision, lookaheadSwitch, c4Law = count+2, c6Float0 = c4Law+2
+const PRISM_REVISION: usize = 157;
+const PRISM_C4_LAW: usize = 159;
+const PRISM_C6_FLOAT0: usize = 161;
+const PRISM_C6_ON: usize = 0; // C6Field::c6On
+const PRISM_C6_FIELDS: usize = 8;
+fn prism_c6_param(band: usize, field: usize) -> usize {
+    PRISM_C6_FLOAT0 + PRISM_C6_FIELDS * band + field
+}
+// apex::pRevision = paramCount (24)
+const APEX_PREVISION: usize = 24;
+// limiterlaw (core/LimiterLaw.h)
+const LIMITER_LAW_PARAM: usize = 3;
+// voicetools::quell: paramCount = 5, zeroLaw, ns1Law; voicetools::gemini: spliceLaw = paramCount (56)
+const QUELL_ZERO_LAW: usize = 5;
+const QUELL_NS1_LAW: usize = 6;
+const GEMINI_SPLICE_LAW: usize = 56;
+// core/Effects.h compressor hidden laws
+const COMPRESSOR_REN_LAW: usize = 20;
+const COMPRESSOR_VOX_LAW: usize = 21;
+const COMPRESSOR_API_LAW: usize = 25;
+const COMPRESSOR_RVOX_TYPE: usize = 38;
+const COMPRESSOR_RCH_GATE: usize = 39;
+const COMPRESSOR_CHANNEL_LAW: usize = 48;
+// lowlifter::bassLaw = numParams (15); lynxtune::wavesLaw = count (96)
+const LOWLIFTER_BASS_LAW: usize = 15;
+const LYNXTUNE_WAVES_LAW: usize = 96;
+// reeverb2DirectLaw = reeverb2ParamCount (17)
+const REEVERB2_DIRECT_LAW: usize = 17;
+// khsdsp (core/KiloheartsDsp.h)
+const KHS_LAW_PARAM: usize = 12;
+const KHS_VALUE_PARAM: usize = 13;
+// peakshapes::extraShapeParam (core/PeakShapes.h)
+const PEAK_EXTRA_SHAPE: usize = 12;
+// noterepeat::maxRatchets (core/NoteRepeat.h)
+const MAX_RATCHETS: i64 = 8;
+// wt (core/WavetableSynth.h): liveStateSize = 778 = extBase; ext::revision = 0;
+// ext4Base = 3437 (ext 411 + ext2 1950 + ext3 298), grainUnison 1, grainReverse 4, specUnison 5
+const WT_EXT_BASE: usize = 778;
+const WT_REVISION_INDEX: usize = WT_EXT_BASE; // extBase + ext::revision (0)
+const WT_REVISION_190MT: f64 = 3.0;
+const WT_EXT4_BASE: usize = 3437;
+const WT_EXT4_GRAIN_UNISON: usize = 1;
+const WT_EXT4_GRAIN_REVERSE: usize = 4;
+const WT_EXT4_SPEC_UNISON: usize = 5;
+
+// ---------------------------------------------------------------------------
+// Small JSON helpers (the C++ `juce::var` / DynamicObject idioms)
+// ---------------------------------------------------------------------------
+
+fn has(v: &Json, key: &str) -> bool {
+    v.get(key).is_some()
+}
+
+fn get_mut<'a>(v: &'a mut Json, key: &str) -> Option<&'a mut Json> {
+    match v {
+        Json::Object(m) => m.iter_mut().find(|(k, _)| k == key).map(|(_, x)| x),
+        _ => None,
+    }
+}
+
+/// C++ `drop`: remove `key`, reporting whether it was there.
+fn drop_key(v: &mut Json, key: &str) -> bool {
+    match v {
+        Json::Object(m) => {
+            let before = m.len();
+            m.retain(|(k, _)| k != key);
+            m.len() != before
+        }
+        _ => false,
+    }
+}
+
+fn set_key(v: &mut Json, key: &str, value: Json) {
+    if let Json::Object(m) = v {
+        if let Some(e) = m.iter_mut().find(|(k, _)| k == key) {
+            e.1 = value;
+        } else {
+            m.push((key.to_owned(), value));
+        }
+    }
+}
+
+fn jstr(v: &Json) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn jnum(v: &Json) -> f64 {
+    v.as_f64().unwrap_or(0.0)
+}
+
+fn jint(v: &Json) -> i64 {
+    jnum(v) as i64
+}
+
+fn jbool(v: &Json) -> bool {
+    v.as_bool().unwrap_or(false)
+}
+
+fn str_of(v: Option<&Json>) -> &str {
+    v.map(jstr).unwrap_or("")
+}
+
+fn num_at(arr: &[Json], i: usize) -> f64 {
+    arr.get(i).map(jnum).unwrap_or(0.0)
+}
+
+fn f_at(params: &[Json], i: usize) -> f32 {
+    num_at(params, i) as f32
+}
+
+fn channel_name(c: &Json, index: usize) -> String {
+    let name = str_of(c.get("name"));
+    if !name.is_empty() {
+        format!("\"{name}\"")
+    } else {
+        format!("#{}", index + 1)
+    }
+}
+
+fn insert_name(mixer: &Json, track: usize) -> String {
+    let name = mixer
+        .get_index(track)
+        .map(|t| str_of(t.get("name")))
+        .unwrap_or("");
+    if name.is_empty() {
+        format!("#{track}")
+    } else {
+        format!("#{track} \"{name}\"")
+    }
+}
+
+/// JSON array indexing helper (the C++ `var[i]`).
+trait GetIndex {
+    fn get_index(&self, i: usize) -> Option<&Json>;
+}
+impl GetIndex for Json {
+    fn get_index(&self, i: usize) -> Option<&Json> {
+        match self {
+            Json::Array(items) => items.get(i),
+            _ => None,
+        }
+    }
+}
+impl GetIndex for [Json] {
+    fn get_index(&self, i: usize) -> Option<&Json> {
+        self.get(i)
+    }
+}
+
+/// "a, b, c" (at most four, then "…").
+fn list_of(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(4).map(|s| s.as_str()).collect();
+    let mut out = shown.join(", ");
+    if names.len() > 4 {
+        out += ", \u{2026}";
+    }
+    out
+}
+
+fn add_once(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|x| x == item) {
+        list.push(item.to_owned());
+    }
+}
+
+/// The channel's sampler-settings object: `sampler` in lynx-app's shape,
+/// `samplerSettings` in the C++ writer's.
+fn sampler_mut(c: &mut Json) -> Option<&mut Json> {
+    let key = if has(c, "sampler") { "sampler" } else { "samplerSettings" };
+    get_mut(c, key)
+}
+
+fn sampler_of(c: &Json) -> Option<&Json> {
+    c.get("sampler").or_else(|| c.get("samplerSettings"))
+}
+
+/// Every channel object in `root["channels"]`.
+fn for_each_channel_mut(root: &mut Json, f: &mut dyn FnMut(&mut Json, usize)) {
+    if let Some(Json::Array(channels)) = get_mut(root, "channels") {
+        for (i, c) in channels.iter_mut().enumerate() {
+            if c.is_object() {
+                f(c, i);
+            }
+        }
+    }
+}
+
+/// Every clip array of the project: the Playlist, the stored arrangements,
+/// the clip grid's slots. In lynx-app's shape a clip-grid entry's `clip` is a
+/// single clip array; in the C++ shape it is a list of one clip — both are
+/// visited.
+fn for_each_clip_mut(root: &mut Json, f: &mut dyn FnMut(&mut Vec<Json>)) {
+    fn list(clips: &mut Json, f: &mut dyn FnMut(&mut Vec<Json>)) {
+        if let Json::Array(items) = clips {
+            for item in items.iter_mut() {
+                if let Json::Array(fields) = item {
+                    f(fields);
+                }
+            }
+        }
+    }
+    if let Some(playlist) = get_mut(root, "playlist") {
+        list(playlist, f);
+    }
+    if let Some(Json::Array(arrangements)) = get_mut(root, "arrangements") {
+        for a in arrangements.iter_mut() {
+            if let Some(clips) = get_mut(a, "clips") {
+                list(clips, f);
+            }
+        }
+    }
+    if let Some(grid_clips) = get_mut(root, "clipGrid").and_then(|g| get_mut(g, "clips")) {
+        if let Json::Array(slots) = grid_clips {
+            for slot in slots.iter_mut() {
+                if let Some(clip) = get_mut(slot, "clip") {
+                    match clip {
+                        Json::Array(items) => {
+                            if matches!(items.first(), Some(Json::Array(_))) {
+                                for item in items.iter_mut() {
+                                    if let Json::Array(fields) = item {
+                                        f(fields);
+                                    }
+                                }
+                            } else {
+                                f(items);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_effect(v: &Json) -> bool {
+    matches!(v.get("kind"), Some(Json::String(_))) && matches!(v.get("params"), Some(Json::Array(_)))
+}
+
+/// Every effect object below `v`: `fn(effect, where)`, `where` the insert
+/// ("#3 \"Vox\"") of a mixer slot, else "Patcher".
+fn for_each_effect_mut(root: &mut Json, f: &mut dyn FnMut(&mut Json, &str)) {
+    fn walk(v: &mut Json, f: &mut dyn FnMut(&mut Json, &str)) {
+        match v {
+            Json::Array(items) => {
+                for item in items.iter_mut() {
+                    walk(item, f);
+                }
+            }
+            Json::Object(_) => {
+                if is_effect(v) {
+                    f(v, "Patcher");
+                }
+                if let Json::Object(m) = v {
+                    for (_, value) in m.iter_mut() {
+                        walk(value, f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Insert names first (immutable read), then the mutable walk.
+    let names: Vec<String> = match root.get("mixer") {
+        Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+        _ => Vec::new(),
+    };
+    if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+        for (t, track) in mixer.iter_mut().enumerate() {
+            if let Some(Json::Array(fx)) = get_mut(track, "effects") {
+                for e in fx.iter_mut() {
+                    if is_effect(e) {
+                        f(e, &names[t].clone());
+                    }
+                    if let Json::Object(m) = e {
+                        for (_, value) in m.iter_mut() {
+                            walk(value, f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(channels)) = get_mut(root, "channels") {
+        for c in channels.iter_mut() {
+            if let Json::Object(m) = c {
+                for (_, value) in m.iter_mut() {
+                    walk(value, f);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flattening (a slot the older release does not know becomes a switched-off
+// Utility in its place, so later slots keep their places)
+// ---------------------------------------------------------------------------
+
+fn flatten_unknown_effect(e: &mut Json, kinds: &[&str]) -> bool {
+    if !e.is_object() || !kinds.contains(&str_of(e.get("kind"))) {
+        return false;
+    }
+    let mut replacement: Vec<(String, Json)> =
+        vec![("kind".to_owned(), Json::String("utility".into())), ("on".to_owned(), Json::Bool(false))];
+    for keep in ["row", "sidechain", "sidechain2"] {
+        if let Some(v) = e.get(keep) {
+            replacement.push((keep.to_owned(), v.clone()));
+        }
+    }
+    *e = Json::Object(replacement);
+    true
+}
+
+/// Nested chains (a Patcher's nodes, a rack's branches): every effect object
+/// below `v`.
+fn flatten_nested(v: &mut Json, count: &mut i32, kinds: &[&str]) {
+    match v {
+        Json::Array(items) => {
+            for item in items.iter_mut() {
+                flatten_nested(item, count, kinds);
+            }
+        }
+        Json::Object(members) => {
+            // Collect the member names first; the walk mutates values in place.
+            let names: Vec<String> = members.iter().map(|(k, _)| k.clone()).collect();
+            for name in names {
+                let idx = members.iter().position(|(k, _)| *k == name);
+                let Some(idx) = idx else { continue };
+                let value = &mut members[idx].1;
+                let mut handled = false;
+                if value.is_object() && kinds.contains(&str_of(value.get("kind"))) && (name == "effect" || name == "head") {
+                    if flatten_unknown_effect(value, kinds) {
+                        *count += 1;
+                    }
+                    handled = true;
+                }
+                if !handled {
+                    if name == "chain" || name == "effects" {
+                        if let Json::Array(items) = value {
+                            for item in items.iter_mut() {
+                                if flatten_unknown_effect(item, kinds) {
+                                    *count += 1;
+                                }
+                            }
+                        }
+                    }
+                    flatten_nested(value, count, kinds);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_slot_target(t: &Json, track: i64, slot: i64) -> bool {
+    match t {
+        Json::Array(items) if items.len() >= 4 => {
+            let kind = jstr(&items[0]);
+            (kind == "effectParam" || kind == "effectMix") && jint(&items[1]) == track && jint(&items[2]) == slot
+        }
+        _ => false,
+    }
+}
+
+/// Automation that drove slot (track, slot)'s parameters or mix now drives
+/// nothing ("none").
+fn detach_targets(v: &mut Json, track: i64, slot: i64) {
+    match v {
+        Json::Array(items) => {
+            for item in items.iter_mut() {
+                detach_targets(item, track, slot);
+            }
+        }
+        Json::Object(members) => {
+            for (name, value) in members.iter_mut() {
+                if name == "target" && is_slot_target(value, track, slot) {
+                    if let Json::Array(items) = value {
+                        items[0] = Json::String("none".into());
+                    }
+                }
+                if name == "links" {
+                    if let Json::Array(links) = value {
+                        for l in links.iter_mut() {
+                            if is_slot_target(l, track, slot) {
+                                if let Json::Array(items) = l {
+                                    items[0] = Json::String("none".into());
+                                }
+                            }
+                        }
+                    }
+                }
+                detach_targets(value, track, slot);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every slot of `kinds` (mixer inserts, Patchers, racks) becomes a
+/// switched-off Utility; their automation is detached and one loss line names
+/// where they were.
+fn flatten_effects(root: &mut Json, kinds: &[&str], loss: &'static str, lost: &mut Losses) {
+    let mut wheres: Vec<String> = Vec::new();
+    let names: Vec<String> = match root.get("mixer") {
+        Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+        _ => Vec::new(),
+    };
+    let mut flattened: Vec<(usize, usize)> = Vec::new();
+    if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+        for (t, track) in mixer.iter_mut().enumerate() {
+            if let Some(Json::Array(fx)) = get_mut(track, "effects") {
+                for s in 0..fx.len() {
+                    if flatten_unknown_effect(&mut fx[s], kinds) {
+                        flattened.push((t, s));
+                    }
+                }
+            }
+        }
+    }
+    for (t, s) in flattened {
+        wheres.push(format!("{} \u{203a} {}", names[t], s + 1));
+        detach_targets(root, t as i64, s as i64);
+    }
+    let mut nested = 0;
+    if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+        for track in mixer.iter_mut() {
+            if let Some(fx) = get_mut(track, "effects") {
+                flatten_nested(fx, &mut nested, kinds);
+            }
+        }
+    }
+    if let Some(Json::Array(channels)) = get_mut(root, "channels") {
+        for c in channels.iter_mut() {
+            flatten_nested(c, &mut nested, kinds);
+        }
+    }
+    if nested > 0 {
+        wheres.push(format!("{nested} \u{00d7} Patcher"));
+    }
+    if !wheres.is_empty() {
+        lost.push(Loss { text: loss, detail: list_of(&wheres), sound: true });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Base64 (JUCE-compatible enough: standard alphabet, whitespace ignored)
+// ---------------------------------------------------------------------------
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    for &c in &bytes {
+        if c == b'=' {
+            break;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DirectWave document (core/DirectWaveState.cpp): version word + chunk list
+// (u32 id, u64 size, body); programs (1) and their zones (3) hold chunks.
+// ---------------------------------------------------------------------------
+
+const DW_LYNX_ZONE_RECORD: u32 = 0x4C59;
+
+struct DwNode {
+    id: u32,
+    body: Vec<u8>,
+    kids: Vec<DwNode>,
+    container: bool,
+}
+
+fn dw_read_list(p: &[u8], depth: usize) -> Option<Vec<DwNode>> {
+    let mut out = Vec::new();
+    let mut o = 0usize;
+    while o < p.len() {
+        if p.len() - o < 12 {
+            return None;
+        }
+        let id = u32::from_le_bytes(p[o..o + 4].try_into().ok()?);
+        let size = u64::from_le_bytes(p[o + 4..o + 12].try_into().ok()?) as usize;
+        if size > p.len() - o - 12 {
+            return None;
+        }
+        let body = &p[o + 12..o + 12 + size];
+        let container = (depth == 0 && id == 1) || (depth == 1 && id == 3);
+        let mut node = DwNode { id, body: Vec::new(), kids: Vec::new(), container };
+        if container {
+            node.kids = dw_read_list(body, depth + 1)?;
+        } else {
+            node.body = body.to_vec();
+        }
+        out.push(node);
+        o += 12 + size;
+    }
+    Some(out)
+}
+
+fn dw_read(state: &[u8]) -> Option<(u32, Vec<DwNode>)> {
+    if state.len() < 4 {
+        return None;
+    }
+    let version = u32::from_le_bytes(state[..4].try_into().ok()?);
+    if !(36..=38).contains(&version) {
+        return None;
+    }
+    Some((version, dw_read_list(&state[4..], 0)?))
+}
+
+fn dw_write_node(node: &DwNode, out: &mut Vec<u8>) {
+    let at = out.len();
+    out.resize(at + 12, 0);
+    out[at..at + 4].copy_from_slice(&node.id.to_le_bytes());
+    if node.container {
+        for k in &node.kids {
+            dw_write_node(k, out);
+        }
+    } else {
+        out.extend_from_slice(&node.body);
+    }
+    let size = (out.len() - at - 12) as u64;
+    out[at + 4..at + 12].copy_from_slice(&size.to_le_bytes());
+}
+
+fn dw_write(version: u32, top: &[DwNode]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&version.to_le_bytes());
+    for n in top {
+        dw_write_node(n, &mut out);
+    }
+    out
+}
+
+fn dw_zone_record_size(id: u32) -> usize {
+    match id {
+        0x1F4 => 25,
+        0x1F7 => 40,
+        0x1F8 => 8,
+        0x1F9 => 14,
+        0x1FA | 0x1FD | 0x202 => 16,
+        0x1FB | 0x203 => 20,
+        0x1FC => 2,
+        0x1FE | 0x1FF | 0x200 | 0x201 => 9,
+        0x204 => 8,
+        _ => 0,
+    }
+}
+
+/// Gives every zone record shorter than the full size its zeros (the sample
+/// format record's bit depth 32), as DirectWave reads it.
+fn dw_complete_short_zone_records(top: &mut [DwNode]) -> i32 {
+    let mut completed = 0;
+    for program in top.iter_mut() {
+        if program.id == 1 && program.container {
+            for zone in program.kids.iter_mut() {
+                if zone.id == 3 && zone.container {
+                    for record in zone.kids.iter_mut() {
+                        let want = dw_zone_record_size(record.id);
+                        if !record.container && record.body.len() < want {
+                            let had = record.body.len();
+                            record.body.resize(want, 0);
+                            if record.id == 0x1F7 && had <= 36 {
+                                record.body[36..40].copy_from_slice(&32i32.to_le_bytes());
+                            }
+                            completed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    completed
+}
+
+/// Removes LYNX's own zone records (0x4C59) from every zone; returns how many.
+fn dw_strip_lynx_zone_records(nodes: &mut [DwNode]) -> i32 {
+    fn strip(nodes: &mut [DwNode]) -> i32 {
+        let mut removed = 0;
+        for n in nodes.iter_mut() {
+            if n.container {
+                if n.id == 3 {
+                    let before = n.kids.len();
+                    n.kids.retain(|k| k.container || k.id != DW_LYNX_ZONE_RECORD);
+                    removed += (before - n.kids.len()) as i32;
+                }
+                removed += strip(&mut n.kids);
+            }
+        }
+        removed
+    }
+    strip(nodes)
+}
+
+// ---------------------------------------------------------------------------
+// Newtone native track ("LXNT", core/NewtoneFx.cpp): version 3 -> 2 rewrite
+// (the key and each note's voiced end / velocity go; the notes stay).
+// ---------------------------------------------------------------------------
+
+fn newtone_version(state: &[u8]) -> u32 {
+    if state.len() >= 8 && &state[0..4] == b"LXNT" {
+        u32::from_le_bytes(state[4..8].try_into().unwrap())
+    } else {
+        0
+    }
+}
+
+struct ByteReader<'a> {
+    b: &'a [u8],
+    i: usize,
+    ok: bool,
+}
+impl ByteReader<'_> {
+    fn need(&mut self, k: usize) -> bool {
+        if !self.ok || self.i + k > self.b.len() {
+            self.ok = false;
+            return false;
+        }
+        true
+    }
+    fn u8v(&mut self) -> u8 {
+        if !self.need(1) {
+            return 0;
+        }
+        let v = self.b[self.i];
+        self.i += 1;
+        v
+    }
+    fn u32v(&mut self) -> u32 {
+        if !self.need(4) {
+            return 0;
+        }
+        let v = u32::from_le_bytes(self.b[self.i..self.i + 4].try_into().unwrap());
+        self.i += 4;
+        v
+    }
+    fn i32v(&mut self) -> i32 {
+        self.u32v() as i32
+    }
+    fn i64v(&mut self) -> i64 {
+        if !self.need(8) {
+            return 0;
+        }
+        let v = i64::from_le_bytes(self.b[self.i..self.i + 8].try_into().unwrap());
+        self.i += 8;
+        v
+    }
+    fn f64v(&mut self) -> f64 {
+        f64::from_bits(self.i64v() as u64)
+    }
+    fn skip(&mut self, k: usize) {
+        if self.need(k) {
+            self.i += k;
+        }
+    }
+}
+
+/// Parses a native Newtone track and rewrites it as version 2. Returns the
+/// new state and the track's engine (0 in versions < 4).
+fn newtone_downgrade_to_v2(state: &[u8]) -> Option<(Vec<u8>, i32)> {
+    if state.len() < 8 || &state[0..4] != b"LXNT" {
+        return None;
+    }
+    let mut r = ByteReader { b: state, i: 4, ok: true };
+    let version = r.u32v();
+    if !(1..=5).contains(&version) {
+        return None;
+    }
+    let frames = r.i64v();
+    let global_formant = r.f64v();
+    let (mut centre, mut variation, mut transition) = (0.0, 0.0, 0.0);
+    if version >= 2 {
+        centre = r.f64v();
+        variation = r.f64v();
+        transition = r.f64v();
+    }
+    if version >= 3 {
+        r.i32v(); // key
+    }
+    let mut engine = 0;
+    if version >= 4 {
+        engine = r.i32v();
+    }
+    if version >= 5 {
+        r.u8v(); // fineSplit
+    }
+    let count = r.u32v();
+    if !r.ok || count > 100000 {
+        return None;
+    }
+    // Per-note fields kept for the version-2 write.
+    struct RawNote {
+        times: [i64; 4],
+        vals: [f64; 16],
+        enabled: u8,
+        ramps: [f64; 4],
+    }
+    let mut notes = Vec::new();
+    for _ in 0..count {
+        if !r.ok {
+            return None;
+        }
+        let mut n = RawNote { times: [0; 4], vals: [0.0; 16], enabled: 0, ramps: [0.0; 4] };
+        for t in n.times.iter_mut() {
+            *t = r.i64v();
+        }
+        for v in n.vals.iter_mut() {
+            *v = r.f64v();
+        }
+        n.enabled = r.u8v();
+        if version >= 2 {
+            for v in n.ramps.iter_mut() {
+                *v = r.f64v();
+            }
+        } else {
+            // parseNative: origSmoothIn/Out = smoothIn/Out, ramps stay 0.
+            n.ramps[2] = n.vals[6];
+            n.ramps[3] = n.vals[7];
+        }
+        if version >= 3 {
+            r.i64v(); // validEnd
+            r.f64v(); // velocity
+        }
+        if version >= 4 {
+            r.f64v();
+            r.f64v();
+            r.f64v();
+        }
+        notes.push(n);
+    }
+    if !r.ok || r.i != state.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = b"LXNT".to_vec();
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&frames.to_le_bytes());
+    for v in [global_formant, centre, variation, transition] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&(notes.len() as u32).to_le_bytes());
+    for n in &notes {
+        for t in n.times {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        for v in n.vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(n.enabled);
+        for v in n.ramps {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Some((out, engine))
+}
+
+// ---------------------------------------------------------------------------
+// Ogun / Autogun link-velocity probe (core/Ogun.cpp `ogunLinksVelocity`):
+// version word + zlib body; the flag is body byte 0xDE (plugin +0x20a).
+// Shortcut: the full articulator/curve parse is not repeated — version,
+// inflate and the comment length are validated; a state whose curves are
+// corrupt beyond that reports the line anyway (only the loss line differs).
+// ---------------------------------------------------------------------------
+
+fn ogun_links_velocity(state: &[u8], autogun: bool) -> bool {
+    if state.len() < 8 {
+        return false;
+    }
+    let vw = u32::from_le_bytes(state[..4].try_into().unwrap());
+    let version = if vw > 0xffff { vw >> 16 } else { vw };
+    if version < if autogun { 10 } else { 0 } || vw == 0x7fff_ffff || vw >= 0x130004 {
+        return false;
+    }
+    let Some(mut body) = lynx_formats::inflate::inflate_zlib(&state[4..], false, 16 << 20) else {
+        return false;
+    };
+    if version < 14 {
+        let first = if version < 8 { 8 } else { 12 };
+        let n = 0xf4usize
+            - (version < 1) as usize
+            - 3 * (version < 2) as usize
+            - (version < 7) as usize
+            - 16 * (version < 9) as usize
+            - (version < 11) as usize
+            - (version < 12) as usize
+            - 6 * (version < 13) as usize;
+        if body.len() < first + n {
+            return false;
+        }
+        let mut image = vec![0u8; 0x100];
+        image[0xe5] = 1;
+        image[0xfc..0x100].copy_from_slice(&0x1aei32.to_le_bytes());
+        image[..first].copy_from_slice(&body[..first]);
+        image[12..12 + n].copy_from_slice(&body[first..first + n]);
+        let tail_start = first + n;
+        image.extend_from_slice(&body[tail_start..]);
+        body = image;
+    }
+    if body.len() < 0x100 + 3 + 12 {
+        return false;
+    }
+    // Skip the comment (3 u8 + 3 i32 read first) to validate its length.
+    let mut r = ByteReader { b: &body, i: 0x100, ok: true };
+    r.skip(3 + 12);
+    if version < 18 {
+        let n = r.i32v();
+        if n < 0 || !r.need(n as usize) {
+            return false;
+        }
+    } else {
+        let mut v = r.u8v() as i64;
+        if v == 0xff {
+            let n = r.i32v();
+            if n < 0 {
+                return false;
+            }
+            v = n as i64;
+        }
+        if !r.need(2 * v as usize) {
+            return false;
+        }
+    }
+    body.get(0x20a - 0x12c).copied().unwrap_or(0) != 0
+}
+
+// ---------------------------------------------------------------------------
+// Harmor resynthesis probe (core/Harmor.cpp `harmorUsesResynthesis`): a part
+// whose image object has mode != 0 plays FL's resynthesis (engineRev >= 1).
+// Shortcut: current-layout states (version >= 16) are walked in full; the
+// old-layout upgrade (versions 11..15) is not reimplemented, so those report
+// false (only the loss line differs).
+// ---------------------------------------------------------------------------
+
+fn harmor_read_curve_skip(r: &mut ByteReader) -> Option<i32> {
+    let kind = r.i32v();
+    let ver = r.i32v();
+    let n = r.i32v();
+    if !r.ok || n < 0 || n >= 5000 || !(0..=3).contains(&ver) {
+        return None;
+    }
+    for _ in 0..n {
+        if ver < 2 {
+            r.skip(if kind == 6 { 8 } else { 4 } + 4);
+            let rest = if ver < 1 { 4 } else { 8 };
+            r.skip(rest);
+        } else {
+            r.skip(16 + 8);
+        }
+        if !r.ok {
+            return None;
+        }
+    }
+    r.skip(20); // 5 header i32
+    r.ok.then_some(ver)
+}
+
+fn harmor_read_art_skip(r: &mut ByteReader) -> bool {
+    r.i32v();
+    r.skip(12);
+    if harmor_read_curve_skip(r).is_none() {
+        return false;
+    }
+    r.skip(16);
+    let Some(ver) = harmor_read_curve_skip(r) else { return false };
+    r.skip(16);
+    if ver >= 3 {
+        r.i32v();
+    }
+    for _ in 0..9 {
+        if harmor_read_curve_skip(r).is_none() {
+            return false;
+        }
+    }
+    r.ok
+}
+
+fn harmor_image_resynth(t: &[u8]) -> bool {
+    if t.len() < 4 + 0x2c {
+        return false;
+    }
+    let version = i32::from_le_bytes(t[0..4].try_into().unwrap());
+    if version >= 1 {
+        return false;
+    }
+    let mode = i32::from_le_bytes(t[4..8].try_into().unwrap());
+    mode != 0
+}
+
+fn harmor_uses_resynthesis(state: &[u8]) -> bool {
+    if state.len() < 8 {
+        return false;
+    }
+    let vw = u32::from_le_bytes(state[..4].try_into().unwrap());
+    let mask = u32::from_le_bytes(state[4..8].try_into().unwrap());
+    let version = if vw > 0xffff { vw >> 16 } else { vw };
+    if version < 16 || mask & 3 == 0 {
+        return false;
+    }
+    let mut o = 8usize;
+    for part in 0..2 {
+        if mask >> part & 1 == 0 {
+            continue;
+        }
+        if o + 4 > state.len() {
+            return false;
+        }
+        let sz = u32::from_le_bytes(state[o..o + 4].try_into().unwrap()) as usize;
+        let end = o + 4 + sz;
+        if end > state.len() || sz < 4 * 386 + 0x30 + 0x4b {
+            return false;
+        }
+        let q = o + 4 + 4 * 386 + 0x30 + 0x4b;
+        let mut r = ByteReader { b: state, i: q, ok: true };
+        let mut ok = true;
+        for _ in 0..43 {
+            if !harmor_read_art_skip(&mut r) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for _ in 0..26 {
+                if harmor_read_curve_skip(&mut r).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || r.i > end {
+            return false;
+        }
+        if harmor_image_resynth(&state[r.i..end]) {
+            return true;
+        }
+        o = end;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Kilohearts Effector laws (core/KiloheartsDsp.h)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KhsLaw {
+    None,
+    RingMod,
+    Reverser,
+    Resonator,
+    PhaseDistortion,
+    Shaper,
+    Comb,
+    Chorus,
+    TranceGate,
+    Distortion,
+    Bitcrush,
+    FreqShift,
+    Phaser,
+    Ensemble,
+    NonlinearFilter,
+    Flanger,
+    DualDelay,
+    Ensemble2,
+    RingMod2,
+    Formant,
+    Delay,
+    Clipper,
+}
+
+fn khs_law_code(law: KhsLaw) -> i64 {
+    let k = law as i64;
+    if k <= 5 {
+        8 * k
+    } else {
+        41 + (k - 6)
+    }
+}
+
+fn khs_law_of(v: f64) -> KhsLaw {
+    let c = (v * 64.0).round() as i64;
+    let all = [
+        KhsLaw::None, KhsLaw::RingMod, KhsLaw::Reverser, KhsLaw::Resonator, KhsLaw::PhaseDistortion,
+        KhsLaw::Shaper, KhsLaw::Comb, KhsLaw::Chorus, KhsLaw::TranceGate, KhsLaw::Distortion,
+        KhsLaw::Bitcrush, KhsLaw::FreqShift, KhsLaw::Phaser, KhsLaw::Ensemble, KhsLaw::NonlinearFilter,
+        KhsLaw::Flanger, KhsLaw::DualDelay, KhsLaw::Ensemble2, KhsLaw::RingMod2, KhsLaw::Formant,
+        KhsLaw::Delay, KhsLaw::Clipper,
+    ];
+    if (8..=40).contains(&c) && c % 8 == 0 {
+        return all[(c / 8) as usize];
+    }
+    if (41..=56).contains(&c) {
+        return all[(6 + c - 41) as usize];
+    }
+    KhsLaw::None
+}
+
+fn khs_law_value(law: KhsLaw) -> f64 {
+    khs_law_code(law) as f64 / 64.0
+}
+
+fn khs_ring_hz_value(hz: f64) -> f64 {
+    (hz.max(1e-3) / 10.0).ln() / 2048f64.ln()
+}
+
+// ---------------------------------------------------------------------------
+// Chord names (core/ChordLane.h `chordlane::name`, sharps)
+// ---------------------------------------------------------------------------
+
+const CHORD_SHAPES: &[(i64, &[i64], &str)] = &[
+    (0, &[], ""), (1, &[], "m"), (0, &[10], "7"), (0, &[11], "maj7"),
+    (1, &[10], "m7"), (3, &[], "dim"), (3, &[10], "m7b5"), (3, &[9], "dim7"),
+    (2, &[], "aug"), (4, &[], "sus2"), (5, &[], "sus4"), (5, &[10], "7sus4"),
+    (0, &[9], "6"), (1, &[9], "m6"), (0, &[14], "add9"), (1, &[14], "madd9"),
+    (0, &[10, 14], "9"), (0, &[11, 14], "maj9"), (1, &[10, 14], "m9"), (1, &[11], "m(maj7)"),
+    (2, &[10], "7#5"), (2, &[11], "maj7#5"), (0, &[10, 13], "7b9"), (0, &[10, 15], "7#9"),
+    (0, &[9, 14], "6/9"), (5, &[10], "9sus4"), (1, &[10, 14, 17], "m11"), (0, &[10, 21], "13"),
+    (6, &[], "5"),
+];
+
+fn wrap12(n: i64) -> i64 {
+    n.rem_euclid(12)
+}
+
+fn chord_root_name(pc: i64) -> &'static str {
+    const SHARPS: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    SHARPS[wrap12(pc) as usize]
+}
+
+/// `chordlane::name` over a saved chord array [start, length, root, quality,
+/// extensions?, bass?, ...].
+fn chord_name(root: i64, quality: i64, extensions: &[i64], bass: i64) -> String {
+    let mut s = chord_root_name(root).to_owned();
+    let mut sorted = extensions.to_vec();
+    sorted.sort_unstable();
+    let shape_idx = CHORD_SHAPES.iter().position(|(q, ext, _)| {
+        *q == quality && ext.iter().copied().filter(|e| *e > 0).collect::<Vec<_>>() == sorted.iter().copied().filter(|e| *e > 0).collect::<Vec<_>>()
+    });
+    if let Some(i) = shape_idx {
+        s += CHORD_SHAPES[i].2;
+    } else {
+        s += match quality {
+            1 => "m",
+            2 => "aug",
+            3 => "dim",
+            4 => "sus2",
+            5 => "sus4",
+            6 => "5",
+            _ => "",
+        };
+        for e in extensions {
+            if *e > 0 {
+                s += &format!("({e})");
+            }
+        }
+    }
+    if bass >= 0 && wrap12(bass) != wrap12(root) {
+        s += "/";
+        s += chord_root_name(bass);
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// LYNX drums (core/LynxDrums.h/.cpp): parameter indices, ranges, defaults
+// ---------------------------------------------------------------------------
+
+struct DrumParam {
+    index: usize,
+    low: f32,
+    high: f32,
+    default: f32,
+}
+
+fn drum_params(kind: &str) -> Vec<DrumParam> {
+    match kind {
+        "kick" => vec![
+            DrumParam { index: 0, low: 30.0, high: 1000.0, default: 155.0 },
+            DrumParam { index: 1, low: 20.0, high: 400.0, default: 45.0 },
+            DrumParam { index: 2, low: 5.0, high: 1000.0, default: 80.0 },
+            DrumParam { index: 3, low: 20.0, high: 4000.0, default: 450.0 },
+            DrumParam { index: 4, low: 0.0, high: 200.0, default: 100.0 },
+        ],
+        "snare" => vec![
+            DrumParam { index: 0, low: 60.0, high: 2000.0, default: 240.0 },
+            DrumParam { index: 1, low: 40.0, high: 1000.0, default: 180.0 },
+            DrumParam { index: 2, low: 5.0, high: 500.0, default: 30.0 },
+            DrumParam { index: 3, low: 20.0, high: 2000.0, default: 220.0 },
+            DrumParam { index: 4, low: 0.0, high: 200.0, default: 100.0 },
+            DrumParam { index: 5, low: 0.0, high: 100.0, default: 50.0 },
+            DrumParam { index: 6, low: 0.0, high: 100.0, default: 70.0 },
+            DrumParam { index: 7, low: 1.0, high: 95.0, default: 15.0 },
+        ],
+        "clap" => vec![
+            DrumParam { index: 3, low: 20.0, high: 2000.0, default: 300.0 },
+            DrumParam { index: 4, low: 0.0, high: 200.0, default: 100.0 },
+            DrumParam { index: 7, low: 1.0, high: 95.0, default: 15.0 },
+            DrumParam { index: 8, low: 1.0, high: 8.0, default: 3.0 },
+            DrumParam { index: 9, low: 2.0, high: 40.0, default: 10.0 },
+        ],
+        "hat" => vec![
+            DrumParam { index: 3, low: 10.0, high: 1500.0, default: 60.0 },
+            DrumParam { index: 4, low: 0.0, high: 200.0, default: 100.0 },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn drum_value(kind: &str, model_params: &[f64], index: usize) -> f64 {
+    let params = drum_params(kind);
+    let Some(p) = params.iter().find(|p| p.index == index) else { return f64::NAN };
+    if index >= model_params.len() {
+        return p.default as f64;
+    }
+    let v = model_params[index];
+    if !v.is_finite() {
+        return p.default as f64;
+    }
+    v.clamp(p.low as f64, p.high as f64)
+}
+
+/// FL native generator kinds whose slides step once per tick
+/// (`RackRenderer::stepsSlides`), by instrument id (both casings accepted:
+/// lynx-app writes `keplerExo` / `pocketSuperSaw`, the C++ writer lowercases).
+fn steps_slides(instrument: &str) -> bool {
+    const KINDS: &[&str] = &[
+        "sampler", "sakura", "drumpad", "boobass", "drumsynth", "harmless", "sytrus", "harmor", "gms",
+        "morphine", "ogun", "minisynth", "dx10", "kepler", "poizone", "fruitkick", "bassdrum", "toxic",
+        "threeosc", "autogun", "transistorbass", "simsynth", "plucked", "beepmap", "sawer", "flkeys",
+        "granulizer", "drumaxx", "slayer", "directwave", "patcher", "soundfont", "keplerexo",
+        "wavetraveller", "fruityslicer", "slicex", "fpc",
+    ];
+    KINDS.contains(&instrument.to_ascii_lowercase().as_str())
+}
+
+fn sytrus_automatable(p: i64) -> bool {
+    (0..=2).contains(&p) || p == 18 || p == 19
+}
+
+fn harmor_automatable(k: i64) -> bool {
+    k == 52 || k == 64 || k == 438 || k == 450 || (772..=774).contains(&k)
+}
+
+fn threeosc_is_fl_target(k: i64) -> bool {
+    if (0..=20).contains(&k) {
+        return true;
+    }
+    if (24..=107).contains(&k) {
+        return (k - 23) % 17 != 0;
+    }
+    k == 110 || k == 111 || k == 113
+}
+
+const MOD_KIND_NAMES: [&str; 8] = [
+    "LFO", "Envelope follower", "ADSR envelope", "Steps", "Random", "Macro", "Keytrack", "Velocity",
+];
+
+/// Instrument-id match accepting lynx-app's casing and the C++ writer's.
+fn instrument_is(v: &Json, want: &str) -> bool {
+    let got = str_of(v.get("instrument"));
+    got == want || got.eq_ignore_ascii_case(want)
+}
+
+/// The channel's pluginState bytes, if it decodes.
+fn channel_plugin_state(c: &Json) -> Option<Vec<u8>> {
+    base64_decode(str_of(c.get("pluginState")))
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.34 -> 0.1.33 (step name in the chain: "0.1.33")
+// ---------------------------------------------------------------------------
+
+fn to_release_0133(root: &mut Json, lost: &mut Losses) {
+    flatten_effects(
+        root,
+        &["diptych"],
+        "Diptych (the dimension chorus) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})",
+        lost,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.33 -> 0.1.32
+// ---------------------------------------------------------------------------
+
+/// core/NoLength.h `ruleFor` on a saved channel: 1 = no "off" (a LYNX Sampler
+/// / audio-clip channel that is no FL plugin stand-in), 2 = one step (a Layer),
+/// 0 = the generator rule.
+fn no_length_rule_of(channel: &Json) -> i32 {
+    let kind = str_of(channel.get("instrument"));
+    if kind == "layer" {
+        return 2;
+    }
+    if (kind == "sampler" || kind == "audioClip")
+        && !has(channel, "flOrigin")
+        && !sampler_of(channel).and_then(|s| s.get("flVelocityLaw")).is_some_and(jbool)
+    {
+        return 1;
+    }
+    0
+}
+
+/// Channels that play LYNX's own data set ("sample": "lynxdata:..."): kept,
+/// with a line (releases before it read FL's file only).
+fn own_data_sets(root: &Json, lost: &mut Losses) {
+    fn walk(v: &Json, depth: usize, names: &mut Vec<String>) {
+        if depth > 64 {
+            return;
+        }
+        match v {
+            Json::Array(items) => {
+                for item in items {
+                    walk(item, depth + 1, names);
+                }
+            }
+            Json::Object(_) => {
+                if has(v, "instrument") && str_of(v.get("sample")).starts_with("lynxdata:") {
+                    add_once(names, str_of(v.get("name")));
+                }
+                if let Json::Object(m) = v {
+                    for (_, value) in m {
+                        if value.is_object() || matches!(value, Json::Array(_)) {
+                            walk(value, depth + 1, names);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    if let Some(channels) = root.get("channels") {
+        walk(channels, 0, &mut names);
+    }
+    if let Some(mixer) = root.get("mixer") {
+        walk(mixer, 0, &mut names);
+    }
+    if !names.is_empty() {
+        lost.push(Loss {
+            text: "These channels play LYNX SHARE's own data set; this release needs FL Studio's files for their engine and plays them silent: {0}",
+            detail: list_of(&names),
+            sound: true,
+        });
+    }
+}
+
+fn to_release_0132(root: &mut Json, lost: &mut Losses) {
+    own_data_sets(root, lost);
+
+    // Draft lengths (no line: the same sound).
+    if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+        for p in patterns.iter_mut() {
+            if p.is_object() && drop_key(p, "draftLength") {
+                let has_notes = p.get("notes").is_some_and(|n| matches!(n, Json::Array(a) if !a.is_empty()));
+                let has_steps = p.get("autoNotes").is_some_and(|n| matches!(n, Json::Array(a) if !a.is_empty()));
+                if has_notes || has_steps {
+                    drop_key(p, "length");
+                }
+            }
+        }
+    }
+
+    // Pinned Playlist tracks. lynx-app shape: per-track "pinned" flag.
+    {
+        let mut pinned = drop_key(root, "playlistTracksPinned");
+        if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+            for t in tracks.iter_mut() {
+                if t.is_object() {
+                    if let Some(v) = get_mut(t, "pinned") {
+                        if jbool(v) {
+                            pinned = true;
+                        }
+                        *v = Json::Bool(false);
+                    }
+                }
+            }
+        }
+        if pinned {
+            lost.push(Loss {
+                text: "Pinned Playlist tracks scroll with the other tracks in this release",
+                detail: String::new(),
+                sound: false,
+            });
+        }
+    }
+
+    // Index 26 of a clip (FL's "Show ghost notes" off).
+    {
+        let mut ghosts = false;
+        for_each_clip_mut(root, &mut |fields| {
+            if fields.len() > 26 {
+                ghosts = ghosts || jbool(&fields[26]);
+                fields.truncate(26);
+            }
+        });
+        if ghosts {
+            lost.push(Loss {
+                text: "\"Show ghost notes\" is on again for every Playlist track in this release",
+                detail: String::new(),
+                sound: false,
+            });
+        }
+    }
+
+    // The slots' own names.
+    {
+        let mut named: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            if !str_of(e.get("title")).is_empty() {
+                add_once(&mut named, wh);
+            }
+            drop_key(e, "title");
+        });
+        if !named.is_empty() {
+            lost.push(Loss {
+                text: "Effect slots show their plugin's name, not the name given to the slot: {0}",
+                detail: list_of(&named),
+                sound: false,
+            });
+        }
+    }
+
+    // Notes of no length on Sampler / audio-clip / Layer channels.
+    {
+        let mut sampled = 0;
+        let channels_snapshot = root.get("channels").cloned();
+        if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+            for p in patterns.iter_mut() {
+                if !p.is_object() {
+                    continue;
+                }
+                let Some(held) = p.get("heldNotes").cloned() else { continue };
+                let Json::Array(held_items) = held else { continue };
+                let notes_snapshot = p.get("notes").cloned();
+                let mut kept: Vec<Json> = Vec::new();
+                let mut removed_any = false;
+                for at in &held_items {
+                    let idx = jint(at);
+                    let note = notes_snapshot
+                        .as_ref()
+                        .and_then(|n| n.get_index(idx.max(0) as usize).cloned());
+                    let rule = match &note {
+                        Some(n) if n.get_index(2).is_some() => {
+                            let ch = jint(n.get_index(2).unwrap());
+                            channels_snapshot
+                                .as_ref()
+                                .and_then(|chs| chs.get_index(ch.max(0) as usize))
+                                .map(no_length_rule_of)
+                                .unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    if rule == 0 {
+                        kept.push(at.clone());
+                    } else {
+                        removed_any = true;
+                        if rule == 1 {
+                            let is_slide = note
+                                .as_ref()
+                                .and_then(|n| n.get_index(8))
+                                .is_some_and(jbool);
+                            if !is_slide {
+                                sampled += 1;
+                            }
+                        }
+                    }
+                }
+                if removed_any {
+                    if kept.is_empty() {
+                        drop_key(p, "heldNotes");
+                    } else {
+                        set_key(p, "heldNotes", Json::Array(kept));
+                    }
+                }
+            }
+        }
+        if sampled > 0 {
+            lost.push(Loss {
+                text: "{0} FL step note(s) on Sampler and audio clip channels end after one step (FL lets them sound on)",
+                detail: sampled.to_string(),
+                sound: true,
+            });
+        }
+    }
+
+    // LYNX's DirectWave zone record, in any DirectWave state of the project.
+    {
+        let mut zoned: Vec<String> = Vec::new();
+        fn walk(v: &mut Json, depth: usize, zoned: &mut Vec<String>) {
+            if depth > 64 {
+                return;
+            }
+            match v {
+                Json::Array(items) => {
+                    for item in items.iter_mut() {
+                        walk(item, depth + 1, zoned);
+                    }
+                }
+                Json::Object(_) => {
+                    let is_dw = str_of(v.get("instrument")) == "directwave" && has(v, "pluginState");
+                    if is_dw {
+                        if let Some(state) = channel_plugin_state(v) {
+                            if let Some((version, mut top)) = dw_read(&state) {
+                                if dw_strip_lynx_zone_records(&mut top) > 0 {
+                                    let name = str_of(v.get("name")).to_owned();
+                                    let written = dw_write(version, &top);
+                                    set_key(v, "pluginState", Json::String(base64_encode(&written)));
+                                    add_once(zoned, &name);
+                                }
+                            }
+                        }
+                    }
+                    if let Json::Object(m) = v {
+                        for (_, value) in m.iter_mut() {
+                            if value.is_object() || matches!(value, Json::Array(_)) {
+                                walk(value, depth + 1, zoned);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(channels) = get_mut(root, "channels") {
+            walk(channels, 0, &mut zoned);
+        }
+        if let Some(mixer) = get_mut(root, "mixer") {
+            walk(mixer, 0, &mut zoned);
+        }
+        if !zoned.is_empty() {
+            lost.push(Loss {
+                text: "DirectWave zones imported as release samples or key switches play as plain zones on note-on: {0}",
+                detail: list_of(&zoned),
+                sound: true,
+            });
+        }
+    }
+
+    // LYNX's Kick, Snare, Clap and Hat knobs (kept).
+    {
+        let mut tuned: Vec<String> = Vec::new();
+        let mut drums: BTreeMap<i64, String> = BTreeMap::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            let kind = str_of(c.get("instrument")).to_owned();
+            if !["kick", "snare", "clap", "hat"].contains(&kind.as_str()) {
+                return;
+            }
+            let name = channel_name(c, i);
+            drums.insert(i as i64, name.clone());
+            let model: Vec<f64> = str_of(c.get("modelParams"))
+                .split_whitespace()
+                .map(|t| t.parse::<f64>().unwrap_or(0.0))
+                .collect();
+            for p in drum_params(&kind) {
+                if drum_value(&kind, &model, p.index) != p.default as f64 {
+                    add_once(&mut tuned, &name);
+                    break;
+                }
+            }
+        });
+        let mut targeted: Vec<String> = Vec::new();
+        if !drums.is_empty() {
+            fn walk(v: &Json, depth: usize, drums: &BTreeMap<i64, String>, targeted: &mut Vec<String>) {
+                if depth > 64 {
+                    return;
+                }
+                match v {
+                    Json::Array(items) => {
+                        if items.len() == 4 && jstr(&items[0]) == "channelParam" {
+                            let ch = jint(&items[1]);
+                            let param = jint(&items[3]);
+                            if let Some(name) = drums.get(&ch) {
+                                if (0..10).contains(&param) {
+                                    add_once(targeted, name);
+                                }
+                            }
+                        }
+                        for item in items {
+                            if item.is_object() || matches!(item, Json::Array(_)) {
+                                walk(item, depth + 1, drums, targeted);
+                            }
+                        }
+                    }
+                    Json::Object(m) => {
+                        for (_, value) in m {
+                            if value.is_object() || matches!(value, Json::Array(_)) {
+                                walk(value, depth + 1, drums, targeted);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(root, 0, &drums, &mut targeted);
+        }
+        if !tuned.is_empty() {
+            lost.push(Loss {
+                text: "LYNX's Kick, Snare, Clap and Hat play their default sound in this release (the knob settings are kept for a newer LYNX): {0}",
+                detail: list_of(&tuned),
+                sound: true,
+            });
+        }
+        if !targeted.is_empty() {
+            lost.push(Loss {
+                text: "Automation and links on the Kick, Snare, Clap and Hat knobs do nothing in this release: {0}",
+                detail: list_of(&targeted),
+                sound: true,
+            });
+        }
+    }
+
+    // Automation of Slicex's masters and a Slicex channel's PITCH knob.
+    {
+        let mut slicex_channels: HashSet<i64> = HashSet::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) == "slicex" {
+                slicex_channels.insert(i as i64);
+            }
+        });
+        let mut clips: Vec<String> = Vec::new();
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for a in automations {
+                if let Some(t) = a.get("target") {
+                    if let Json::Array(items) = t {
+                        if items.len() >= 4
+                            && jstr(&items[0]) == "channelParam"
+                            && slicex_channels.contains(&jint(&items[1]))
+                            && (((2..=7).contains(&jint(&items[3]))) || jint(&items[3]) == CHANNEL_PITCH_PARAM)
+                        {
+                            add_once(&mut clips, str_of(a.get("name")));
+                        }
+                    }
+                }
+            }
+        }
+        if !clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of Slicex's master knobs (level, randomness, LFO, pitch, Mod X / Y) and of a Slicex channel's PITCH knob does nothing in this release: {0}",
+                detail: list_of(&clips),
+                sound: true,
+            });
+        }
+    }
+
+    item_notes_for_0132(root, lost);
+
+    // FL's per-insert effects switch ("effectsOn": false).
+    {
+        let names: Vec<String> = match root.get("mixer") {
+            Some(Json::Array(mixer)) => (0..mixer.len())
+                .map(|t| insert_name(&Json::Array(mixer.clone()), t))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut off: Vec<String> = Vec::new();
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for (t, track) in mixer.iter_mut().enumerate() {
+                if track.is_object() && has(track, "effectsOn") {
+                    if !jbool(track.get("effectsOn").unwrap()) {
+                        if let Some(Json::Array(fx)) = get_mut(track, "effects") {
+                            for e in fx.iter_mut() {
+                                if e.is_object() {
+                                    set_key(e, "on", Json::Bool(false));
+                                }
+                            }
+                        }
+                        add_once(&mut off, &names[t]);
+                    }
+                    drop_key(track, "effectsOn");
+                }
+            }
+        }
+        if !off.is_empty() {
+            lost.push(Loss {
+                text: "Inserts with their effects switched off have every effect slot switched off instead (each slot's own switch is not kept): {0}",
+                detail: list_of(&off),
+                sound: false,
+            });
+        }
+    }
+}
+
+/// Drops the Notes window's per-item notes (tracks, inserts, markers, clips)
+/// with one loss line; the project notes (FL's Comments) stay. Handles both
+/// shapes: the C++ writer's root arrays (`playlistTrackNotes` /
+/// `playlistClipNotes`) and lynx-app's per-track `notes` strings.
+pub fn item_notes_for_0132(root: &mut Json, lost: &mut Vec<Loss>) {
+    fn rows_len(v: &Json, key: &str) -> i64 {
+        match v.get(key) {
+            Some(Json::Array(a)) => a.len() as i64,
+            _ => 0,
+        }
+    }
+    let mut count: i64 = 0;
+    count += rows_len(root, "playlistTrackNotes");
+    drop_key(root, "playlistTrackNotes");
+    count += rows_len(root, "playlistClipNotes");
+    drop_key(root, "playlistClipNotes");
+    // lynx-app: per-track notes on playlistTracks[].
+    if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+        for t in tracks.iter_mut() {
+            if let Some(v) = get_mut(t, "notes") {
+                if !jstr(v).is_empty() {
+                    count += 1;
+                }
+                *v = Json::String(String::new());
+            }
+            // Embedded track versions (lynx-app shape): clip notes on a version.
+            if let Some(Json::Array(versions)) = get_mut(t, "versions") {
+                for ver in versions.iter_mut() {
+                    count += rows_len(ver, "playlistClipNotes");
+                    drop_key(ver, "playlistClipNotes");
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+        for m in mixer.iter_mut() {
+            if m.is_object() && drop_key(m, "notes") {
+                count += 1;
+            }
+        }
+    }
+    if let Some(Json::Array(arrangements)) = get_mut(root, "arrangements") {
+        for a in arrangements.iter_mut() {
+            if a.is_object() {
+                count += rows_len(a, "markerNotes");
+                drop_key(a, "markerNotes");
+                count += rows_len(a, "playlistClipNotes");
+                drop_key(a, "playlistClipNotes");
+            }
+        }
+    }
+    if let Some(Json::Array(rows)) = get_mut(root, "playlistTrackVersions") {
+        for r in rows.iter_mut() {
+            if let Some(Json::Array(versions)) = get_mut(r, "versions") {
+                for ver in versions.iter_mut() {
+                    count += rows_len(ver, "playlistClipNotes");
+                    drop_key(ver, "playlistClipNotes");
+                }
+            }
+        }
+    }
+    if count > 0 {
+        lost.push(Loss {
+            text: "{0} note(s) of the Notes window on Playlist tracks, Mixer inserts, markers and clips are left out (the project notes are kept)",
+            detail: count.to_string(),
+            sound: false,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.32 -> 0.1.31 (slots past 10, ratchets/Conditions, engine revisions)
+// ---------------------------------------------------------------------------
+
+/// An insert may show more than 10 effect slots ("slotRows") and hold effects
+/// in slots 11..25; 0.1.31 and older hold 10 per insert: the effects in the
+/// slots past 10 are left out (their automation is detached) and "slotRows"
+/// goes.
+fn slots_for_0131(root: &mut Json, lost: &mut Losses) {
+    const OLD_SLOTS: usize = 10;
+    let names: Vec<String> = match root.get("mixer") {
+        Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+        _ => Vec::new(),
+    };
+    let mut wheres: Vec<String> = Vec::new();
+    let mixer_len = match get_mut(root, "mixer") {
+        Some(Json::Array(m)) => m.len(),
+        _ => 0,
+    };
+    for t in 0..mixer_len {
+        // Row computation needs an immutable read of this track's effects.
+        let (rows, n) = {
+            let Some(Json::Array(mixer)) = get_mut(root, "mixer") else { continue };
+            let track = &mixer[t];
+            if !track.is_object() {
+                continue;
+            }
+            // Still drop slotRows below via the mutating pass when there are no effects.
+            let fx: &[Json] = match track.get("effects") {
+                Some(Json::Array(fx)) => fx,
+                _ => &[],
+            };
+            let n = fx.len();
+            let mut rows = vec![0i64; n];
+            let mut previous: i64 = -1;
+            for (i, e) in fx.iter().enumerate() {
+                let wanted = if e.is_object() {
+                    e.get("row").map(jint).unwrap_or(-1)
+                } else {
+                    -1
+                };
+                previous = if wanted > previous { wanted } else { previous + 1 };
+                rows[i] = previous;
+            }
+            let mut back: i64 = i64::MAX;
+            for i in (0..n).rev() {
+                let cap = if i == n - 1 { MAX_EFFECT_SLOTS as i64 - 1 } else { back - 1 };
+                rows[i] = rows[i].min(cap);
+                back = rows[i];
+            }
+            (rows, n)
+        };
+        let drop_rows_key = {
+            let Some(Json::Array(mixer)) = get_mut(root, "mixer") else { continue };
+            let track = &mut mixer[t];
+            drop_key(track, "slotRows")
+        };
+        let _ = drop_rows_key;
+        if n == 0 {
+            continue;
+        }
+        let mut keep = n;
+        for i in 0..n {
+            if rows[i] >= OLD_SLOTS as i64 {
+                keep = i;
+                break;
+            }
+        }
+        for i in keep..n {
+            wheres.push(format!("{} \u{203a} {}", names[t], rows[i] + 1));
+            detach_targets(root, t as i64, i as i64);
+        }
+        if keep < n {
+            if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+                if let Some(Json::Array(fx)) = get_mut(&mut mixer[t], "effects") {
+                    fx.truncate(keep);
+                }
+            }
+        }
+    }
+    if !wheres.is_empty() {
+        lost.push(Loss {
+            text: "This release holds 10 effect slots per insert: the effects in the slots past 10 are left out: {0}",
+            detail: list_of(&wheres),
+            sound: true,
+        });
+    }
+}
+
+/// A note's ratchets and Condition (note array [21..25]). Ratchets become
+/// their strikes as notes of their own; a Condition can't be kept: the note
+/// plays on every pass there.
+fn note_repeats_for_0131(root: &mut Json, lost: &mut Losses) {
+    let mut ratcheted = 0i64;
+    let mut conditioned = 0i64;
+    if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+        for p in patterns.iter_mut() {
+            let Some(notes_v) = get_mut(p, "notes") else { continue };
+            let Json::Array(notes) = notes_v else { continue };
+            let mut out: Vec<Json> = Vec::new();
+            let mut split = false;
+            for n in notes.iter_mut() {
+                let Json::Array(fields) = n else {
+                    out.push(n.clone());
+                    continue;
+                };
+                if fields.len() <= 21 {
+                    out.push(n.clone());
+                    continue;
+                }
+                let ratchets = jint(&fields[21]).clamp(0, MAX_RATCHETS);
+                let bend = num_at(fields, 22) as f32;
+                let condition = if fields.len() > 23 { jint(&fields[23]) } else { 0 };
+                let cycle = if fields.len() > 24 { jint(&fields[24]) } else { 0 };
+                if condition != 0 || cycle > 1 {
+                    conditioned += 1;
+                }
+                fields.truncate(21);
+                let start = jint(&fields[0]);
+                let length = jint(&fields[1]);
+                let repeat = if fields.len() > 20 { jint(&fields[20]) } else { 0 };
+                if ratchets <= 1 || repeat != 0 || length < ratchets {
+                    out.push(n.clone());
+                    continue;
+                }
+                ratcheted += 1;
+                split = true;
+                let velocity = num_at(fields, 4) as f32;
+                // forEachStrike for ratchets (NoteRepeat.h): even parts.
+                let count = ratchets as i64;
+                for k in 0..count {
+                    let from = start + length * k / count;
+                    if from >= start + length {
+                        break;
+                    }
+                    let to = (start + length * (k + 1) / count).min(start + length);
+                    let strike_len = (to - from).max(1);
+                    let mut strike = fields.clone();
+                    strike[0] = Json::Number(from as f64);
+                    strike[1] = Json::Number(strike_len as f64);
+                    // strikeGain: 1 + bend * min(k, count-1) / (count-1); k=0 -> 1.
+                    let gain = if bend == 0.0 || count <= 1 || k <= 0 {
+                        1.0f32
+                    } else {
+                        1.0 + bend * (k.min(count - 1) as f32) / ((count - 1) as f32)
+                    };
+                    let v = if gain == 1.0 {
+                        velocity
+                    } else {
+                        (velocity * gain).clamp(1.0 / 127.0, 1.0)
+                    };
+                    if v != velocity {
+                        strike[4] = Json::Number(((v * 1000.0).round() as i32 as f64) / 1000.0);
+                    }
+                    out.push(Json::Array(strike));
+                }
+            }
+            if split {
+                out.sort_by(|a, b| {
+                    let ka = a.get_index(0).map(jint).unwrap_or(0);
+                    let kb = b.get_index(0).map(jint).unwrap_or(0);
+                    ka.cmp(&kb)
+                });
+                *notes = out;
+            }
+        }
+    }
+    if ratcheted > 0 {
+        lost.push(Loss {
+            text: "{0} note(s) with ratchets become their strikes as notes of their own (the sound is the same)",
+            detail: ratcheted.to_string(),
+            sound: false,
+        });
+    }
+    if conditioned > 0 {
+        lost.push(Loss {
+            text: "{0} note(s) with a Condition (first pass, fill, cycle) play on every pass in this release",
+            detail: conditioned.to_string(),
+            sound: true,
+        });
+    }
+}
+
+fn to_release_0131(root: &mut Json, lost: &mut Losses) {
+    slots_for_0131(root, lost);
+    note_repeats_for_0131(root, lost);
+
+    // The channel PITCH target and a desktop 3x Osc's live automation (lines).
+    {
+        let mut pitch_clips: Vec<String> = Vec::new();
+        let mut osc_clips: Vec<String> = Vec::new();
+        let mut osc_channels: HashSet<i64> = HashSet::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) == "threeosc" && jint(c.get("engineRev").unwrap_or(&Json::Null)) >= 4 {
+                osc_channels.insert(i as i64);
+            }
+        });
+        let is_pitch = |t: &Json| -> bool {
+            matches!(t, Json::Array(a) if a.len() >= 4 && jstr(&a[0]) == "channelParam" && jint(&a[3]) == CHANNEL_PITCH_PARAM)
+        };
+        let is_osc = |t: &Json| -> bool {
+            matches!(t, Json::Array(a) if a.len() >= 4 && jstr(&a[0]) == "channelParam"
+                && osc_channels.contains(&jint(&a[1])) && threeosc_is_fl_target(jint(&a[3])))
+        };
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for a in automations {
+                if let Some(t) = a.get("target") {
+                    if is_pitch(t) {
+                        add_once(&mut pitch_clips, str_of(a.get("name")));
+                    }
+                    if is_osc(t) {
+                        add_once(&mut osc_clips, str_of(a.get("name")));
+                    }
+                }
+            }
+        }
+        if let Some(Json::Array(patterns)) = root.get("patterns") {
+            for p in patterns {
+                if let Some(Json::Array(lanes)) = p.get("events") {
+                    for l in lanes {
+                        if let Some(t) = l.get("target") {
+                            if is_pitch(t) {
+                                add_once(&mut pitch_clips, str_of(p.get("name")));
+                            }
+                            if is_osc(t) {
+                                add_once(&mut osc_clips, str_of(p.get("name")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !pitch_clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of a channel's Pitch knob does nothing in this release: {0}",
+                detail: list_of(&pitch_clips),
+                sound: true,
+            });
+        }
+        if !osc_clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of 3x Osc's parameters does nothing in this release: {0}",
+                detail: list_of(&osc_clips),
+                sound: true,
+            });
+        }
+    }
+
+    // Effector's Kilohearts laws 50 Flanger, 51 Dual Delay, 52 Ensemble.
+    {
+        let mut ensemble: Vec<String> = Vec::new();
+        let mut flanger_delay: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            if str_of(e.get("kind")) != "effector" || params.len() <= KHS_LAW_PARAM {
+                return;
+            }
+            let law = khs_law_of(num_at(params, KHS_LAW_PARAM));
+            if law != KhsLaw::Flanger && law != KhsLaw::DualDelay && law != KhsLaw::Ensemble2 {
+                return;
+            }
+            add_once(if law == KhsLaw::Ensemble2 { &mut ensemble } else { &mut flanger_delay }, wh);
+            if let Some(Json::Array(params)) = get_mut(e, "params") {
+                params.truncate(KHS_LAW_PARAM);
+            }
+        });
+        if !ensemble.is_empty() {
+            lost.push(Loss {
+                text: "Effector's newer Kilohearts laws (the Comb Filter, Chorus, Trance Gate, Phaser, Distortion, Bitcrush, Frequency Shifter and Ensemble stand-ins) play Effector's own algorithm: {0}",
+                detail: list_of(&ensemble),
+                sound: true,
+            });
+        }
+        if !flanger_delay.is_empty() {
+            lost.push(Loss {
+                text: "Effector's Kilohearts Flanger and Dual Delay laws (the kHs Flanger and kHs Dual Delay stand-ins) play Effector's own Flanger and Delay: {0}",
+                detail: list_of(&flanger_delay),
+                sound: true,
+            });
+        }
+    }
+
+    // engineRev 5: slide velocity/pan on FL natives, SoundFont velocity curve,
+    // BooBass velocity (lines naming the channels that have such notes).
+    {
+        const SLIDING: &[&str] = &["soundfont", "dx10", "beepmap", "granulizer", "fruitkick", "wavetraveller", "boobass", "patcher"];
+        let mut rev5: BTreeMap<i64, (String, String)> = BTreeMap::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            let kind = str_of(c.get("instrument")).to_owned();
+            if SLIDING.contains(&kind.as_str())
+                && jint(c.get("engineRev").unwrap_or(&Json::Null)) >= 5
+            {
+                rev5.insert(i as i64, (kind, str_of(c.get("name")).to_owned()));
+            }
+        });
+        let mut slides: Vec<String> = Vec::new();
+        let mut fonts: Vec<String> = Vec::new();
+        let mut boobass: Vec<String> = Vec::new();
+        if !rev5.is_empty() {
+            if let Some(Json::Array(patterns)) = root.get("patterns") {
+                for p in patterns {
+                    if let Some(Json::Array(notes)) = p.get("notes") {
+                        for n in notes {
+                            let Json::Array(f) = n else { continue };
+                            if f.len() <= 4 {
+                                continue;
+                            }
+                            let Some((kind, name)) = rev5.get(&jint(&f[2])) else { continue };
+                            let other_velocity = (num_at(f, 4) - 0.78125).abs() > 0.001;
+                            if f.len() > 8 && jbool(&f[8]) {
+                                add_once(&mut slides, name);
+                            }
+                            if other_velocity && kind == "soundfont" {
+                                add_once(&mut fonts, name);
+                            }
+                            if other_velocity && kind == "boobass" {
+                                add_once(&mut boobass, name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !slides.is_empty() {
+            lost.push(Loss {
+                text: "Slide notes move only the pitch on these channels in this release, not the velocity and pan: {0}",
+                detail: list_of(&slides),
+                sound: true,
+            });
+        }
+        if !fonts.is_empty() {
+            lost.push(Loss {
+                text: "SoundFont channels play low velocities much quieter in this release (the older velocity curve): {0}",
+                detail: list_of(&fonts),
+                sound: true,
+            });
+        }
+        if !boobass.is_empty() {
+            lost.push(Loss {
+                text: "BooBass plays every note at full level in this release, whatever its velocity: {0}",
+                detail: list_of(&boobass),
+                sound: true,
+            });
+        }
+    }
+
+    // Peak/Envelope Controller links before the first value: a line; slots
+    // written at engineRev 2.
+    {
+        let mut controllers: Vec<String> = Vec::new();
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for a in automations {
+                let Some(Json::Array(src)) = a.get("source") else { continue };
+                if src.len() < 4 {
+                    continue;
+                }
+                let track = jint(&src[0]);
+                let slot = jint(&src[1]);
+                let channel = jint(&src[3]);
+                if channel >= 0 {
+                    if let Some(c) = root
+                        .get("channels")
+                        .and_then(|chs| chs.get_index(channel as usize))
+                    {
+                        if str_of(c.get("instrument")) == "controller"
+                            && jint(c.get("engineRev").unwrap_or(&Json::Null)) >= 6
+                        {
+                            let nm = channel_name(c, channel as usize);
+                            add_once(&mut controllers, &nm);
+                        }
+                    }
+                } else if track >= 0 && slot >= 0 {
+                    let e = root
+                        .get("mixer")
+                        .and_then(|m| m.get_index(track as usize))
+                        .and_then(|t| t.get("effects"))
+                        .and_then(|fx| fx.get_index(slot as usize));
+                    if let Some(e) = e {
+                        if str_of(e.get("kind")) == "peakController"
+                            && jint(e.get("engineRev").unwrap_or(&Json::Null)) >= 3
+                        {
+                            let nm = insert_name(root.get("mixer").unwrap(), track as usize);
+                            add_once(&mut controllers, &nm);
+                        }
+                    }
+                }
+            }
+        }
+        if !controllers.is_empty() {
+            lost.push(Loss {
+                text: "Peak and Envelope Controller links set their targets from the start in this release, before the controller has sent a value: {0}",
+                detail: list_of(&controllers),
+                sound: true,
+            });
+        }
+        for_each_effect_mut(root, &mut |e, _wh| {
+            if e.get("engineRev").is_some_and(|v| jint(v) > 2) {
+                set_key(e, "engineRev", Json::Number(2.0));
+            }
+        });
+    }
+
+    // Kilohearts laws 53..56; Ring Mod 2 goes back to law 8 re-encoded.
+    {
+        let mut khs: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            if str_of(e.get("kind")) != "effector" || params.len() <= KHS_LAW_PARAM {
+                return;
+            }
+            let law = khs_law_of(num_at(params, KHS_LAW_PARAM));
+            if law != KhsLaw::RingMod2 && law != KhsLaw::Formant && law != KhsLaw::Delay && law != KhsLaw::Clipper {
+                return;
+            }
+            add_once(&mut khs, wh);
+            if law == KhsLaw::RingMod2 && params.len() > KHS_VALUE_PARAM {
+                let hz = num_at(params, KHS_VALUE_PARAM).clamp(0.0, 1.0) * 32768.0;
+                if let Some(Json::Array(params)) = get_mut(e, "params") {
+                    params[KHS_LAW_PARAM] = Json::Number(khs_law_value(KhsLaw::RingMod));
+                    params[KHS_VALUE_PARAM] = Json::Number(khs_ring_hz_value(hz));
+                }
+                return;
+            }
+            if let Some(Json::Array(params)) = get_mut(e, "params") {
+                params.truncate(KHS_LAW_PARAM);
+            }
+        });
+        if !khs.is_empty() {
+            lost.push(Loss {
+                text: "Effector's newer Kilohearts laws (the kHs Ring Mod's oversampled path; the kHs Formant Filter, kHs Delay and kHs Clipper stand-ins) play the earlier Ring Mod law and Effector's own Vowel, Delay and Distort: {0}",
+                detail: list_of(&khs),
+                sound: true,
+            });
+        }
+    }
+
+    for_each_channel_mut(root, &mut |c, _i| {
+        if c.get("engineRev").is_some_and(|v| jint(v) > 3) {
+            set_key(c, "engineRev", Json::Number(3.0));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.31 -> 0.1.30
+// ---------------------------------------------------------------------------
+
+/// The Piano roll's key markers keep their keys in "markerKeys" beside each
+/// pattern's marker list. 0.1.30 keeps such markers as named markers with no
+/// effect: their keys go, the names stay.
+fn key_markers_for_0130(root: &mut Json, lost: &mut Losses) {
+    let mut key_markers = 0i64;
+    if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+        for p in patterns.iter_mut() {
+            if p.is_object() {
+                if let Some(Json::Array(keys)) = p.get("markerKeys") {
+                    key_markers += keys.len() as i64;
+                }
+                drop_key(p, "markerKeys");
+            }
+        }
+    }
+    if key_markers > 0 {
+        lost.push(Loss {
+            text: "{0} key marker(s) in the Piano roll keep their names but not their keys (the rows show the Piano roll's own scale)",
+            detail: key_markers.to_string(),
+            sound: false,
+        });
+    }
+}
+
+/// JSFX scripts (hosted plugins of the "JSFX" format, which 0.1.30 and older
+/// do not have): every JSFX slot becomes empty — a switched-off Utility on an
+/// insert (its automation detached), an empty Sampler on a channel.
+fn jsfx_for_0130(root: &mut Json, lost: &mut Losses) {
+    fn is_jsfx(plugin: &Json) -> bool {
+        str_of(plugin.get("id")).starts_with("JSFX-")
+    }
+    fn empty(e: &mut Json) {
+        set_key(e, "kind", Json::String("utility".into()));
+        set_key(e, "on", Json::Bool(false));
+        set_key(e, "params", Json::Array(Vec::new()));
+        for gone in ["plugin", "mix", "engineRev", "displayView", "abOther", "abB", "ara"] {
+            drop_key(e, gone);
+        }
+    }
+    let names: Vec<String> = match root.get("mixer") {
+        Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+        _ => Vec::new(),
+    };
+    let mut wheres: Vec<String> = Vec::new();
+    let mut slots: Vec<(i64, i64)> = Vec::new();
+    if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+        for (t, track) in mixer.iter_mut().enumerate() {
+            if let Some(Json::Array(fx)) = get_mut(track, "effects") {
+                for (s, e) in fx.iter_mut().enumerate() {
+                    if str_of(e.get("kind")) == "plugin" && e.get("plugin").is_some_and(is_jsfx) {
+                        add_once(&mut wheres, &format!("{} \u{203a} {}", names[t], s + 1));
+                        empty(e);
+                        slots.push((t as i64, s as i64));
+                    }
+                }
+            }
+        }
+    }
+    for (t, s) in slots {
+        detach_targets(root, t, s);
+    }
+    for_each_effect_mut(root, &mut |e, wh| {
+        if str_of(e.get("kind")) == "plugin" && e.get("plugin").is_some_and(is_jsfx) {
+            add_once(&mut wheres, wh);
+            empty(e);
+        }
+    });
+    for_each_channel_mut(root, &mut |c, i| {
+        if str_of(c.get("instrument")) != "plugin" || !c.get("plugin").is_some_and(is_jsfx) {
+            return;
+        }
+        let nm = channel_name(c, i);
+        add_once(&mut wheres, &nm);
+        set_key(c, "instrument", Json::String("sampler".into()));
+        drop_key(c, "plugin");
+        drop_key(c, "pluginState");
+        drop_key(c, "samplePath");
+        drop_key(c, "sample");
+    });
+    if !wheres.is_empty() {
+        lost.push(Loss {
+            text: "JSFX scripts are not in this release: their slots become empty (a switched-off Utility on an insert, an empty Sampler on a channel): {0}",
+            detail: list_of(&wheres),
+            sound: true,
+        });
+    }
+}
+
+pub(crate) fn to_release_0130(root: &mut Json, lost: &mut Losses) {
+    jsfx_for_0130(root, lost);
+
+    // LYNX Model: an empty Sampler keeps the channel, its notes and routing.
+    {
+        let mut lynx_model: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if !instrument_is(c, "lynxmodel") {
+                return;
+            }
+            lynx_model.push(channel_name(c, i));
+            set_key(c, "instrument", Json::String("sampler".into()));
+            drop_key(c, "modelParams");
+            drop_key(c, "pluginState");
+            drop_key(c, "samplePath");
+            drop_key(c, "sample");
+        });
+        if !lynx_model.is_empty() {
+            lost.push(Loss {
+                text: "LYNX Model is not in this release: its channels become empty Samplers and play nothing: {0}",
+                detail: list_of(&lynx_model),
+                sound: true,
+            });
+        }
+    }
+
+    // Automation clips linked to several controls: the links' own scales go.
+    {
+        let mut with_clips: HashSet<i64> = HashSet::new();
+        for_each_clip_mut(root, &mut |c| {
+            if c.len() >= 7 && jint(&c[5]) == 2 {
+                with_clips.insert(jint(&c[6]));
+            }
+        });
+        fn var_part(v: &Json) -> String {
+            match v {
+                Json::String(s) => s.clone(),
+                Json::Number(n) => {
+                    if n.fract() == 0.0 && n.abs() < 9.0e15 {
+                        format!("{}", *n as i64)
+                    } else {
+                        format!("{n}")
+                    }
+                }
+                Json::Bool(b) => if *b { "1".into() } else { "0".into() },
+                _ => String::new(),
+            }
+        }
+        fn target_key(t: &Json) -> String {
+            match t {
+                Json::Array(a) if a.len() >= 4 => format!(
+                    "{}/{}/{}/{}",
+                    var_part(&a[0]), var_part(&a[1]), var_part(&a[2]), var_part(&a[3])
+                ),
+                _ => String::new(),
+            }
+        }
+        let mut drivers: HashMap<String, i64> = HashMap::new();
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for (i, a) in automations.iter().enumerate() {
+                if !with_clips.contains(&(i as i64)) {
+                    continue;
+                }
+                match a.get("links") {
+                    Some(Json::Array(links)) if !links.is_empty() => {
+                        let own: HashSet<String> = links.iter().map(target_key).collect();
+                        for k in own {
+                            *drivers.entry(k).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {
+                        if !has(a, "source") {
+                            let k = a.get("target").map(target_key).unwrap_or_default();
+                            *drivers.entry(k).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed: Vec<String> = Vec::new();
+        if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+            for (i, a) in automations.iter_mut().enumerate() {
+                let Some(links_v) = get_mut(a, "links") else { continue };
+                let Json::Array(links) = links_v else { continue };
+                let mut scaled = false;
+                let mut shared = false;
+                for l in links.iter_mut() {
+                    if let Json::Array(fields) = l {
+                        if fields.len() > 5 {
+                            fields.truncate(5);
+                            scaled = true;
+                        }
+                        shared = shared || (with_clips.contains(&(i as i64)) && drivers.get(&target_key(l)).copied().unwrap_or(0) > 1);
+                    }
+                }
+                if (scaled && with_clips.contains(&(i as i64))) || shared {
+                    changed.push(format!("\"{}\"", str_of(a.get("name"))));
+                }
+            }
+        }
+        if !changed.is_empty() {
+            lost.push(Loss {
+                text: "Automation clips linked to several controls move them 1:1 and win over the other clips of those controls: {0}",
+                detail: list_of(&changed),
+                sound: true,
+            });
+        }
+    }
+
+    // Effector's newer Kilohearts laws (codes 41..): [12..] are cut.
+    {
+        let mut laws: Vec<String> = Vec::new();
+        let mut nonlinear: Vec<String> = Vec::new();
+        let mut flanger_delay: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            if str_of(e.get("kind")) != "effector" || params.len() <= KHS_LAW_PARAM {
+                return;
+            }
+            let law = khs_law_of(num_at(params, KHS_LAW_PARAM));
+            if khs_law_code(law) < 41 {
+                return;
+            }
+            add_once(
+                match law {
+                    KhsLaw::NonlinearFilter => &mut nonlinear,
+                    KhsLaw::Flanger | KhsLaw::DualDelay => &mut flanger_delay,
+                    _ => &mut laws,
+                },
+                wh,
+            );
+            if let Some(Json::Array(params)) = get_mut(e, "params") {
+                params.truncate(KHS_LAW_PARAM);
+            }
+        });
+        if !laws.is_empty() {
+            lost.push(Loss {
+                text: "Effector's newer Kilohearts laws (the Comb Filter, Chorus, Trance Gate, Phaser, Distortion, Bitcrush, Frequency Shifter and Ensemble stand-ins) play Effector's own algorithm: {0}",
+                detail: list_of(&laws),
+                sound: true,
+            });
+        }
+        if !nonlinear.is_empty() {
+            lost.push(Loss {
+                text: "Effector's Kilohearts Nonlinear Filter law (the kHs Nonlinear Filter stand-in) plays Effector's own Filter: {0}",
+                detail: list_of(&nonlinear),
+                sound: true,
+            });
+        }
+        if !flanger_delay.is_empty() {
+            lost.push(Loss {
+                text: "Effector's Kilohearts Flanger and Dual Delay laws (the kHs Flanger and kHs Dual Delay stand-ins) play Effector's own Flanger and Delay: {0}",
+                detail: list_of(&flanger_delay),
+                sound: true,
+            });
+        }
+    }
+
+    // Helix round 4: the fourth state block is cut, revision taken back to 3.
+    {
+        let mut helix4: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) != "helix" {
+                return;
+            }
+            let text = str_of(c.get("modelParams")).to_owned();
+            let mut values: Vec<String> = text.split_whitespace().map(|s| s.to_owned()).collect();
+            if values.len() <= WT_EXT4_BASE {
+                return;
+            }
+            let at = |k: usize, values: &[String]| values.get(k).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            if at(WT_REVISION_INDEX, &values) >= 3.5
+                && (at(WT_EXT4_BASE + WT_EXT4_GRAIN_UNISON, &values).round() > 1.0
+                    || at(WT_EXT4_BASE + WT_EXT4_SPEC_UNISON, &values).round() > 1.0
+                    || at(WT_EXT4_BASE + WT_EXT4_GRAIN_REVERSE, &values) > 0.0)
+            {
+                add_once(&mut helix4, &channel_name(c, i));
+            }
+            values.truncate(WT_EXT4_BASE);
+            if at(WT_REVISION_INDEX, &values) > WT_REVISION_190MT {
+                values[WT_REVISION_INDEX] = "3".to_owned();
+            }
+            set_key(c, "modelParams", Json::String(values.join(" ")));
+        });
+        if !helix4.is_empty() {
+            lost.push(Loss {
+                text: "Helix's unison on the granular and spectral oscillators and its reverse grains play one voice, forwards (their automation does nothing): {0}",
+                detail: list_of(&helix4),
+                sound: true,
+            });
+        }
+    }
+
+    // An export of the song follows its Start / Marker skip markers.
+    if drop_key(root, "exportMarkers") {
+        let mut followed = false;
+        if let Some(Json::Array(arrangements)) = root.get("arrangements") {
+            for a in arrangements {
+                if let Some(Json::Array(markers)) = a.get("markers") {
+                    for m in markers {
+                        if let Json::Array(fields) = m {
+                            if fields.len() >= 5 {
+                                followed = followed || jint(&fields[4]) == 2 || (jint(&fields[4]) == 5 && jint(&fields[0]) > 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if followed {
+            lost.push(Loss {
+                text: "The export plays the song straight through in this release (from bar 1, past the skip markers)",
+                detail: String::new(),
+                sound: true,
+            });
+        }
+    }
+
+    // FL's slide of the note properties; a Slide arpeggio's first note.
+    if drop_key(root, "slideNoteProps") {
+        let mut moving = 0i64;
+        let mut chords = 0i64;
+        if let Some(Json::Array(patterns)) = root.get("patterns") {
+            for p in patterns {
+                let Some(Json::Array(notes)) = p.get("notes") else { continue };
+                struct Props { channel: i64, velocity: f64, pan: f64, mod_x: f64, mod_y: f64, slide: bool }
+                let props: Vec<Props> = notes
+                    .iter()
+                    .filter_map(|n| match n {
+                        Json::Array(f) if f.len() >= 5 => Some(Props {
+                            channel: jint(&f[2]),
+                            velocity: num_at(f, 4),
+                            pan: if f.len() >= 8 { num_at(f, 5) } else { 0.0 },
+                            mod_x: if f.len() >= 13 { num_at(f, 11) } else { 0.5 },
+                            mod_y: if f.len() >= 13 { num_at(f, 12) } else { 0.5 },
+                            slide: f.len() >= 9 && jbool(&f[8]),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                for s in &props {
+                    if s.slide
+                        && props.iter().any(|n| {
+                            !n.slide && n.channel == s.channel
+                                && (n.velocity != s.velocity || n.pan != s.pan || n.mod_x != s.mod_x || n.mod_y != s.mod_y)
+                        })
+                    {
+                        moving += 1;
+                    }
+                }
+                struct Span { start: f64, end: f64, channel: i64, key: i64, colour: i64, slide: bool }
+                let spans: Vec<Span> = notes
+                    .iter()
+                    .filter_map(|n| match n {
+                        Json::Array(f) if f.len() >= 5 => Some(Span {
+                            start: num_at(f, 0),
+                            end: num_at(f, 0) + num_at(f, 1),
+                            channel: jint(&f[2]),
+                            key: jint(&f[3]),
+                            colour: if f.len() >= 14 { jint(&f[13]) } else { 0 },
+                            slide: f.len() >= 9 && jbool(&f[8]),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                for s in &spans {
+                    if !s.slide {
+                        continue;
+                    }
+                    let mut first: Option<i64> = None;
+                    for n in &spans {
+                        if !n.slide && n.channel == s.channel && n.start <= s.start && n.end > s.start {
+                            if n.colour != s.colour || (first.is_some() && n.key != first.unwrap()) {
+                                chords += 1;
+                                break;
+                            }
+                            first = Some(n.key);
+                        }
+                    }
+                }
+            }
+        }
+        if moving > 0 {
+            lost.push(Loss {
+                text: "{0} slide note(s) move only the pitch: the sounding notes keep their velocity, pan and Mod X / Y (FL's slide of the note properties)",
+                detail: moving.to_string(),
+                sound: true,
+            });
+        }
+        if chords > 0 {
+            lost.push(Loss {
+                text: "{0} slide note(s) over chords or notes of other colours take every held note to the slide note's key (FL moves only its colour's notes, all by one interval)",
+                detail: chords.to_string(),
+                sound: true,
+            });
+        }
+        let mut slide_arps = 0i64;
+        for_each_channel_mut(root, &mut |c, _i| {
+            // C++ shape: "arpFl" {"slide": true}; lynx-app shape: "arp" {"slide": ..}.
+            let slide = c
+                .get("arpFl")
+                .and_then(|a| a.get("slide"))
+                .is_some_and(jbool)
+                || c.get("arp").and_then(|a| a.get("slide")).is_some_and(jbool);
+            if slide {
+                slide_arps += 1;
+            }
+        });
+        if slide_arps > 0 {
+            lost.push(Loss {
+                text: "{0} channel(s) with a Slide arpeggio start it at the velocity of the note it plays first, not of the first note held",
+                detail: slide_arps.to_string(),
+                sound: true,
+            });
+        }
+    }
+
+    // The toolbar's main (monitor) volume.
+    if let Some(main) = root.get("mainVolume").cloned() {
+        if drop_key(root, "mainVolume") && (jnum(&main) - UNITY_FADER).abs() > 1.0e-6 {
+            lost.push(Loss {
+                text: "The main (monitor) volume of the toolbar; exports and the mix are the same",
+                detail: String::new(),
+                sound: false,
+            });
+        }
+    }
+
+    // Gross Beat's ninth parameter (the scratch dial's time offset).
+    {
+        let mut scratched: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            if str_of(e.get("kind")) != "grossBeat" || params.len() <= 8 {
+                return;
+            }
+            if num_at(params, 8) != 0.0 {
+                add_once(&mut scratched, wh);
+            }
+            if let Some(Json::Array(params)) = get_mut(e, "params") {
+                params.truncate(8);
+            }
+        });
+        if !scratched.is_empty() {
+            lost.push(Loss {
+                text: "Gross Beat's scratch offset (Time offset (scratching)) plays without the offset: {0}",
+                detail: list_of(&scratched),
+                sound: true,
+            });
+        }
+    }
+
+    // SimSynth's velocity law (engineRev 2).
+    {
+        let mut simsynth: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) == "simsynth" && jint(c.get("engineRev").unwrap_or(&Json::Null)) >= 2 {
+                set_key(c, "engineRev", Json::Number(1.0));
+                let nm = channel_name(c, i);
+                add_once(&mut simsynth, &nm);
+            }
+        });
+        if !simsynth.is_empty() {
+            lost.push(Loss {
+                text: "SimSynth plays every note at full level in this release (the note velocity is left out): {0}",
+                detail: list_of(&simsynth),
+                sound: true,
+            });
+        }
+    }
+
+    // The tracker editor's view settings.
+    if drop_key(root, "tracker") {
+        lost.push(Loss {
+            text: "The tracker's view settings (rows per beat, columns, track groups) are left out; the notes are unchanged",
+            detail: String::new(),
+            sound: false,
+        });
+    }
+
+    // Track clips and "Clips own their notes".
+    {
+        let mut track_clips = 0i64;
+        if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+            for p in patterns.iter_mut() {
+                if p.is_object() && drop_key(p, "trackClip") {
+                    track_clips += 1;
+                }
+            }
+        }
+        let own_tracks = drop_key(root, "playlistOwnClips");
+        if track_clips > 0 || own_tracks {
+            lost.push(Loss {
+                text: "{0} track clip(s) show as ordinary patterns, and instrument tracks lose \"Clips own their notes\"",
+                detail: track_clips.to_string(),
+                sound: false,
+            });
+        }
+    }
+
+    // Live's Solo / Cue.
+    {
+        let mut cue = false;
+        if let Some(grid) = get_mut(root, "clipGrid") {
+            cue = drop_key(grid, "cue") || cue;
+        }
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for t in mixer.iter_mut() {
+                if t.is_object() {
+                    cue = drop_key(t, "cue") || cue;
+                }
+            }
+        }
+        if cue {
+            lost.push(Loss {
+                text: "Live's Solo/Cue settings (Cue mode, Cue Out, Cue Volume and the tracks' Cue switches); the Main mix plays the same",
+                detail: String::new(),
+                sound: false,
+            });
+        }
+    }
+
+    key_markers_for_0130(root, lost);
+
+    // FL's step notes on generators, held ("heldNotes").
+    {
+        let mut held = 0i64;
+        if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+            for p in patterns.iter_mut() {
+                if !p.is_object() {
+                    continue;
+                }
+                if let Some(Json::Array(h)) = p.get("heldNotes") {
+                    let notes_snapshot = p.get("notes").cloned();
+                    for at in h.iter() {
+                        let idx = jint(at);
+                        let note = if idx >= 0 {
+                            notes_snapshot.as_ref().and_then(|n| n.get_index(idx as usize))
+                        } else {
+                            None
+                        };
+                        let is_slide = note.and_then(|n| n.get_index(8)).is_some_and(jbool);
+                        held += if note.is_none() || is_slide { 0 } else { 1 };
+                        if note.is_none() {
+                            held += 1;
+                        }
+                    }
+                }
+                drop_key(p, "heldNotes");
+            }
+        }
+        if held > 0 {
+            lost.push(Loss {
+                text: "{0} FL step note(s) on generators end after one step (FL lets them sound on)",
+                detail: held.to_string(),
+                sound: true,
+            });
+        }
+    }
+
+    // The Sections lane: each section becomes a plain Playlist marker.
+    {
+        let mut converted = 0i64;
+        if let Some(Json::Array(arrangements)) = get_mut(root, "arrangements") {
+            for a in arrangements.iter_mut() {
+                if !a.is_object() {
+                    continue;
+                }
+                let Some(list) = a.get("sections").cloned() else { continue };
+                if !drop_key(a, "sections") {
+                    continue;
+                }
+                let Json::Array(sections) = list else { continue };
+                let mut markers: Vec<Json> = match a.get("markers") {
+                    Some(Json::Array(m)) => m.clone(),
+                    _ => Vec::new(),
+                };
+                for sec in &sections {
+                    let Json::Array(f) = sec else { continue };
+                    if f.len() < 3 {
+                        continue;
+                    }
+                    let tick = jint(&f[0]);
+                    let name = jstr(&f[2]).to_owned();
+                    let there = markers.iter().any(|m| match m {
+                        Json::Array(mf) if mf.len() >= 4 => {
+                            jint(&mf[0]) == tick
+                                && jstr(&mf[1]) == name
+                                && jint(&mf[2]) == 0
+                                && (mf.len() < 5 || jint(&mf[4]) == 0)
+                        }
+                        _ => false,
+                    });
+                    if !there {
+                        markers.push(Json::Array(vec![
+                            Json::Number(tick as f64),
+                            Json::String(name),
+                            Json::Number(0.0),
+                            Json::Number(4.0),
+                        ]));
+                    }
+                    converted += 1;
+                }
+                markers.sort_by(|x, y| {
+                    let kx = x.get_index(0).map(jint).unwrap_or(0);
+                    let ky = y.get_index(0).map(jint).unwrap_or(0);
+                    kx.cmp(&ky)
+                });
+                set_key(a, "markers", Json::Array(markers));
+            }
+        }
+        if converted > 0 {
+            lost.push(Loss {
+                text: "{0} song section(s) of the Sections lane become plain Playlist markers at their starts",
+                detail: converted.to_string(),
+                sound: false,
+            });
+        }
+    }
+
+    // The Chord lane: each chord becomes a plain Playlist marker.
+    {
+        let mut converted = 0i64;
+        if let Some(Json::Array(arrangements)) = get_mut(root, "arrangements") {
+            for a in arrangements.iter_mut() {
+                if !a.is_object() {
+                    continue;
+                }
+                let Some(list) = a.get("chords").cloned() else { continue };
+                if !drop_key(a, "chords") {
+                    continue;
+                }
+                let Json::Array(chords) = list else { continue };
+                let mut markers: Vec<Json> = match a.get("markers") {
+                    Some(Json::Array(m)) => m.clone(),
+                    _ => Vec::new(),
+                };
+                for v in &chords {
+                    let Json::Array(f) = v else { continue };
+                    if f.len() < 4 {
+                        continue;
+                    }
+                    let root_pc = jint(&f[2]);
+                    let quality = jint(&f[3]).clamp(0, 6);
+                    let extensions: Vec<i64> = if f.len() >= 5 {
+                        match &f[4] {
+                            Json::Array(ext) => ext.iter().map(jint).collect(),
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let bass = if f.len() >= 6 { jint(&f[5]) } else { -1 };
+                    let tick = jint(&f[0]);
+                    let name = chord_name(root_pc, quality, &extensions, bass);
+                    let there = markers.iter().any(|m| match m {
+                        Json::Array(mf) if mf.len() >= 4 => {
+                            jint(&mf[0]) == tick && jstr(&mf[1]) == name && jint(&mf[2]) == 0
+                        }
+                        _ => false,
+                    });
+                    if !there {
+                        markers.push(Json::Array(vec![
+                            Json::Number(tick as f64),
+                            Json::String(name),
+                            Json::Number(0.0),
+                            Json::Number(4.0),
+                        ]));
+                    }
+                    converted += 1;
+                }
+                markers.sort_by(|x, y| {
+                    let kx = x.get_index(0).map(jint).unwrap_or(0);
+                    let ky = y.get_index(0).map(jint).unwrap_or(0);
+                    kx.cmp(&ky)
+                });
+                set_key(a, "markers", Json::Array(markers));
+            }
+        }
+        if converted > 0 {
+            lost.push(Loss {
+                text: "{0} chord(s) of the Chord lane become plain Playlist markers at their starts",
+                detail: converted.to_string(),
+                sound: false,
+            });
+        }
+        let mut following = 0i64;
+        for_each_channel_mut(root, &mut |c, _i| {
+            if drop_key(c, "followChords") {
+                following += 1;
+            }
+        });
+        if following > 0 {
+            lost.push(Loss {
+                text: "{0} channel(s) followed the Chord lane; they play their patterns' own notes",
+                detail: following.to_string(),
+                sound: true,
+            });
+        }
+    }
+
+    // FL's wrapper GUI settings on every plugin reference.
+    {
+        let mut editors: Vec<String> = Vec::new();
+        fn walk(v: &mut Json, editors: &mut Vec<String>) {
+            match v {
+                Json::Array(items) => {
+                    for item in items.iter_mut() {
+                        walk(item, editors);
+                    }
+                }
+                Json::Object(_) => {
+                    let name = str_of(v.get("name")).to_owned();
+                    let dpi = drop_key(v, "dpiAware");
+                    let dims = drop_key(v, "scaleEditorDimensions");
+                    if dpi || dims {
+                        add_once(editors, if name.is_empty() { "?" } else { &name });
+                    }
+                    if let Json::Object(m) = v {
+                        for (_, value) in m.iter_mut() {
+                            walk(value, editors);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(root, &mut editors);
+        if !editors.is_empty() {
+            lost.push(Loss {
+                text: "FL's wrapper GUI settings (DPI aware off, Scale editor dimensions) are left out: these plugin windows open with the default ones: {0}",
+                detail: list_of(&editors),
+                sound: false,
+            });
+        }
+    }
+
+    // The Simple layout's "Duck under..." slots (a view line only).
+    {
+        let mut ducks = 0i64;
+        for_each_effect_mut(root, &mut |e, _wh| {
+            if str_of(e.get("kind")) == "fruityLimiter" && jint(e.get("goal").unwrap_or(&Json::Null)) == 9 {
+                ducks += 1;
+            }
+        });
+        if ducks > 0 {
+            lost.push(Loss {
+                text: "{0} \"Duck under...\" effect(s) of the Simple layout show as an ordinary Fruity Limiter with its side input (the sound is the same)",
+                detail: ducks.to_string(),
+                sound: false,
+            });
+        }
+    }
+
+    // Effect engineRev 2 written at 1; channel smartDisable dropped (no lines).
+    for_each_effect_mut(root, &mut |e, _wh| {
+        if e.get("engineRev").is_some_and(|v| jint(v) > 1) {
+            set_key(e, "engineRev", Json::Number(1.0));
+        }
+    });
+    for_each_channel_mut(root, &mut |c, _i| {
+        drop_key(c, "smartDisable");
+    });
+
+    // Key/MIDI mappings of Overdub, the Loop switch, Punch-In/Out.
+    if let Some(Json::Array(mappings)) = get_mut(root, "remoteMappings") {
+        let mut newer = 0i64;
+        let mut i = mappings.len();
+        while i > 0 {
+            i -= 1;
+            let action = mappings[i].get("action").map(jint).unwrap_or(-1);
+            if action > LAUNCH_SELECTED_CLIP {
+                mappings.remove(i);
+                newer += 1;
+            }
+        }
+        if mappings.is_empty() {
+            drop_key(root, "remoteMappings");
+        }
+        if newer > 0 {
+            lost.push(Loss {
+                text: "{0} key / MIDI mapping(s) of Overdub, the Loop switch, Punch-in or Punch-out are left out",
+                detail: newer.to_string(),
+                sound: false,
+            });
+        }
+    }
+
+    // The automation clips' rows in the Channel rack (no line).
+    if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+        for a in automations.iter_mut() {
+            if a.is_object() {
+                drop_key(a, "rackSlot");
+            }
+        }
+    }
+
+    // Hidden Playlist tracks. lynx-app shape: per-track "hidden" flag.
+    {
+        let root_count = match root.get("playlistTracksHidden") {
+            Some(Json::Array(a)) => Some(a.len() as i64),
+            _ => None,
+        };
+        if let Some(count) = root_count {
+            drop_key(root, "playlistTracksHidden");
+            lost.push(Loss {
+                text: "{0} hidden Playlist track(s) show again",
+                detail: count.to_string(),
+                sound: false,
+            });
+        } else if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+            let mut count = 0i64;
+            for t in tracks.iter_mut() {
+                if let Some(v) = get_mut(t, "hidden") {
+                    if jbool(v) {
+                        count += 1;
+                    }
+                    *v = Json::Bool(false);
+                }
+            }
+            if count > 0 {
+                lost.push(Loss {
+                    text: "{0} hidden Playlist track(s) show again",
+                    detail: count.to_string(),
+                    sound: false,
+                });
+            }
+        }
+    }
+
+    // Deactivated channels and inserts come back muted.
+    {
+        let mut units: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if drop_key(c, "deactivated") {
+                units.push(channel_name(c, i));
+                set_key(c, "muted", Json::Bool(true));
+            }
+        });
+        let names: Vec<String> = match root.get("mixer") {
+            Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+            _ => Vec::new(),
+        };
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for (t, track) in mixer.iter_mut().enumerate() {
+                if track.is_object() && drop_key(track, "deactivated") {
+                    units.push(names[t].clone());
+                    set_key(track, "muted", Json::Bool(true));
+                }
+            }
+        }
+        if !units.is_empty() {
+            lost.push(Loss {
+                text: "Deactivated channels and inserts load their plugins again and come back muted: {0}",
+                detail: list_of(&units),
+                sound: false,
+            });
+        }
+    }
+
+    // Automation clip rows: their steps/notes, MIN/MAX knobs, muted clips.
+    {
+        let mut triggers = 0i64;
+        if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+            for p in patterns.iter_mut() {
+                if p.is_object() {
+                    if let Some(Json::Array(notes)) = p.get("autoNotes") {
+                        triggers += notes.len() as i64;
+                    }
+                    drop_key(p, "autoNotes");
+                }
+            }
+        }
+        if triggers > 0 {
+            lost.push(Loss {
+                text: "{0} step(s) or note(s) on automation clip rows start no clip (the clips in the Playlist play as before)",
+                detail: triggers.to_string(),
+                sound: true,
+            });
+        }
+        let mut muted: Vec<String> = Vec::new();
+        let mut lfo_range = false;
+        if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+            for a in automations.iter_mut() {
+                if !a.is_object() {
+                    continue;
+                }
+                if let Some(Json::Array(range)) = a.get("range").cloned() {
+                    if range.len() >= 4 {
+                        let (r_min, r_max, p_min, p_max) =
+                            (num_at(&range, 0), num_at(&range, 1), num_at(&range, 2), num_at(&range, 3));
+                        if r_min != p_min || r_max != p_max {
+                            if let Some(Json::Array(points)) = get_mut(a, "points") {
+                                for pt in points.iter_mut() {
+                                    if let Json::Array(fields) = pt {
+                                        if fields.len() >= 2 {
+                                            let span = p_max - p_min;
+                                            let x = if span.abs() > 1.0e-9 {
+                                                (num_at(fields, 1) - p_min) / span
+                                            } else {
+                                                0.0
+                                            };
+                                            let v = (r_min + (r_max - r_min) * x).clamp(0.0, 1.0);
+                                            fields[1] = Json::Number((v * 10000.0).round() / 10000.0);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(Json::Array(lfo)) = a.get("lfo") {
+                                if !lfo.is_empty() && jbool(&lfo[0]) {
+                                    lfo_range = true;
+                                }
+                            }
+                        }
+                        drop_key(a, "range");
+                    }
+                }
+                if drop_key(a, "muted") {
+                    muted.push(str_of(a.get("name")).to_owned());
+                    set_key(
+                        a,
+                        "target",
+                        Json::Array(vec![Json::String("none".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(0.0)]),
+                    );
+                }
+            }
+        }
+        if lfo_range {
+            lost.push(Loss {
+                text: "An automation clip's LFO keeps the clip's first range (its MIN / MAX knobs are written into the points)",
+                detail: String::new(),
+                sound: true,
+            });
+        }
+        if !muted.is_empty() {
+            lost.push(Loss {
+                text: "Muted automation clips lose their target, so they stay silent: {0}",
+                detail: list_of(&muted),
+                sound: false,
+            });
+        }
+    }
+
+    // Stage-2 modulators and hosted-plugin modulation routes.
+    {
+        let mut kinds: Vec<String> = Vec::new();
+        let mut hosted: Vec<String> = Vec::new();
+        if let Some(Json::Array(more)) = root.get("modulators190ox") {
+            for m in more {
+                let kind = m.get("kind").map(jint).unwrap_or(0).clamp(0, 7) as usize;
+                add_once(&mut kinds, &format!("{} ({})", str_of(m.get("name")), MOD_KIND_NAMES[kind]));
+            }
+        }
+        drop_key(root, "modulators190ox");
+        if let Some(Json::Array(mods)) = get_mut(root, "modulators") {
+            for m in mods.iter_mut() {
+                if !m.is_object() {
+                    continue;
+                }
+                drop_key(m, "at");
+                drop_key(m, "host");
+                let nm = str_of(m.get("name")).to_owned();
+                if let Some(Json::Array(routes)) = get_mut(m, "routes") {
+                    let mut i = routes.len();
+                    while i > 0 {
+                        i -= 1;
+                        let hosted_route = matches!(&routes[i], Json::Array(r) if r.len() >= 6);
+                        if hosted_route {
+                            routes.remove(i);
+                            add_once(&mut hosted, &nm);
+                        }
+                    }
+                }
+            }
+        }
+        let mut macro_clips = 0i64;
+        if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+            for a in automations.iter_mut() {
+                let is_macro = a.get("target").is_some_and(|t| match t {
+                    Json::Array(items) => !items.is_empty() && jstr(&items[0]) == "modulatorMacro",
+                    _ => false,
+                });
+                if is_macro {
+                    set_key(
+                        a,
+                        "target",
+                        Json::Array(vec![Json::String("none".into()), Json::Number(0.0), Json::Number(0.0), Json::Number(0.0)]),
+                    );
+                    macro_clips += 1;
+                }
+            }
+        }
+        if !kinds.is_empty() {
+            lost.push(Loss {
+                text: "These modulators are not in this release (it has LFO modulators only): their targets keep their own values: {0}",
+                detail: list_of(&kinds),
+                sound: true,
+            });
+        }
+        if !hosted.is_empty() {
+            lost.push(Loss {
+                text: "Modulation of hosted plugins' parameters is not in this release: these modulators move LYNX's own controls only: {0}",
+                detail: list_of(&hosted),
+                sound: true,
+            });
+        }
+        if macro_clips > 0 {
+            lost.push(Loss {
+                text: "{0} automation clip(s) of a Macro modulator's knob stay as unlinked clips",
+                detail: macro_clips.to_string(),
+                sound: true,
+            });
+        }
+    }
+
+    // An ARA plugin on a mixer insert plays as an ordinary insert effect.
+    {
+        let mut inserts: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            if drop_key(e, "ara") {
+                add_once(&mut inserts, wh);
+            }
+        });
+        if !inserts.is_empty() {
+            lost.push(Loss {
+                text: "ARA plugins on mixer inserts play as ordinary insert effects in this release (the audio clips routed there play without their edits): {0}",
+                detail: list_of(&inserts),
+                sound: true,
+            });
+        }
+    }
+
+    // Controls several patterns drive; notes' own curves in Playlist clips.
+    {
+        let mut lane_patterns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut curved_in_clips: Vec<String> = Vec::new();
+        let mut placed: HashSet<i64> = HashSet::new();
+        if let Some(Json::Array(clips)) = root.get("playlist") {
+            for c in clips {
+                if let Json::Array(f) = c {
+                    if f.len() >= 6 && jint(&f[5]) == 0 {
+                        placed.insert(jint(&f[0]));
+                    }
+                }
+            }
+        }
+        if let Some(Json::Array(patterns)) = root.get("patterns") {
+            for (pi, p) in patterns.iter().enumerate() {
+                let name = if str_of(p.get("name")).is_empty() {
+                    format!("Pattern {}", pi + 1)
+                } else {
+                    str_of(p.get("name")).to_owned()
+                };
+                if let Some(Json::Array(lanes)) = p.get("events") {
+                    for l in lanes {
+                        if let Some(Json::Array(events)) = l.get("events") {
+                            if !events.is_empty() {
+                                let key = l.get("target").map(json_write).unwrap_or_default();
+                                let v = lane_patterns.entry(key).or_default();
+                                add_once(v, &name);
+                            }
+                        }
+                    }
+                }
+                if placed.contains(&(pi as i64)) {
+                    if let Some(Json::Array(notes)) = p.get("notes") {
+                        let any = notes.iter().any(|n| match n {
+                            Json::Array(f) => f.len() > 19 && !matches!(f[19], Json::Null),
+                            _ => false,
+                        });
+                        if any {
+                            add_once(&mut curved_in_clips, &name);
+                        }
+                    }
+                }
+            }
+        }
+        let mut shared: Vec<String> = Vec::new();
+        for (_target, names) in &lane_patterns {
+            if names.len() > 1 {
+                for n in names {
+                    add_once(&mut shared, n);
+                }
+            }
+        }
+        if !shared.is_empty() {
+            lost.push(Loss {
+                text: "Controls that several patterns' event lanes drive follow only the last pattern's lane in this release: {0}",
+                detail: list_of(&shared),
+                sound: true,
+            });
+        }
+        if !curved_in_clips.is_empty() {
+            lost.push(Loss {
+                text: "In Song mode these patterns' notes play without their own pitch / timbre / pressure curves in this release: {0}",
+                detail: list_of(&curved_in_clips),
+                sound: true,
+            });
+        }
+    }
+
+    // The automation write mode; the range on chosen tracks.
+    if let Some(mode) = root.get("automationWriteMode").map(|v| jstr(v).to_owned()) {
+        if !mode.is_empty() {
+            drop_key(root, "automationWriteMode");
+            if mode != "read" {
+                let mut chars = mode.chars();
+                let first = chars.next().unwrap_or(' ').to_uppercase().collect::<String>();
+                let capped = format!("{first}{}", chars.collect::<String>());
+                lost.push(Loss {
+                    text: "The automation write mode ({0}) goes back to FL's Record automation (Read)",
+                    detail: capped,
+                    sound: false,
+                });
+            }
+        }
+    }
+    if drop_key(root, "trackRange") {
+        lost.push(Loss {
+            text: "The range selected on some Playlist tracks is left out",
+            detail: String::new(),
+            sound: false,
+        });
+    }
+
+    // Ogun/Autogun link velocity; Sytrus main-knob automation (lines).
+    {
+        let mut oguns: Vec<String> = Vec::new();
+        let mut sytrus_clips: Vec<String> = Vec::new();
+        let mut sytrus_channels: HashSet<i64> = HashSet::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            let kind = str_of(c.get("instrument")).to_owned();
+            if kind == "sytrus" {
+                sytrus_channels.insert(i as i64);
+            }
+            if (kind != "ogun" && kind != "autogun") || jint(c.get("engineRev").unwrap_or(&Json::Null)) < 2 {
+                return;
+            }
+            set_key(c, "engineRev", Json::Number(1.0));
+            if let Some(state) = channel_plugin_state(c) {
+                if ogun_links_velocity(&state, kind == "autogun") {
+                    let nm = channel_name(c, i);
+                    add_once(&mut oguns, &nm);
+                }
+            }
+        });
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for a in automations {
+                if let Some(Json::Array(t)) = a.get("target") {
+                    if t.len() >= 4
+                        && jstr(&t[0]) == "channelParam"
+                        && sytrus_channels.contains(&jint(&t[1]))
+                        && sytrus_automatable(jint(&t[3]))
+                    {
+                        add_once(&mut sytrus_clips, str_of(a.get("name")));
+                    }
+                }
+            }
+        }
+        if !oguns.is_empty() {
+            lost.push(Loss {
+                text: "Ogun and Autogun play every note at the channel's level in this release (FL's link velocity is left out): {0}",
+                detail: list_of(&oguns),
+                sound: true,
+            });
+        }
+        if !sytrus_clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of Sytrus' main knobs (master level, LFO, pitch, Mod X / Y) does nothing in this release: {0}",
+                detail: list_of(&sytrus_clips),
+                sound: true,
+            });
+        }
+    }
+
+    // Harmor filter/Mod automation from engineRev 3 on (lines; data stays).
+    {
+        let mut harmor_clips: Vec<String> = Vec::new();
+        let mut harmor_channels: HashSet<i64> = HashSet::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) != "harmor" || jint(c.get("engineRev").unwrap_or(&Json::Null)) < 3 {
+                return;
+            }
+            set_key(c, "engineRev", Json::Number(2.0));
+            harmor_channels.insert(i as i64);
+        });
+        let drives = |t: &Json| -> bool {
+            matches!(t, Json::Array(a) if a.len() >= 4 && jstr(&a[0]) == "channelParam"
+                && harmor_channels.contains(&jint(&a[1])) && harmor_automatable(jint(&a[3])))
+        };
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for a in automations {
+                if a.get("target").is_some_and(|t| drives(t)) {
+                    add_once(&mut harmor_clips, str_of(a.get("name")));
+                }
+            }
+        }
+        if let Some(Json::Array(patterns)) = root.get("patterns") {
+            for p in patterns {
+                if let Some(Json::Array(lanes)) = p.get("events") {
+                    for l in lanes {
+                        if l.get("target").is_some_and(|t| drives(t)) {
+                            add_once(&mut harmor_clips, str_of(p.get("name")));
+                        }
+                    }
+                }
+            }
+        }
+        if !harmor_clips.is_empty() {
+            lost.push(Loss {
+                text: "Automation of Harmor's filter frequencies and Mod X / Y / Z does nothing in this release: {0}",
+                detail: list_of(&harmor_clips),
+                sound: true,
+            });
+        }
+    }
+
+    // Sytrus hands the notes' Mod X / Y to its voices from engineRev 3 on.
+    {
+        let mut sytrus_notes: Vec<String> = Vec::new();
+        let mut sytrus_channels: BTreeMap<i64, String> = BTreeMap::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) != "sytrus" || jint(c.get("engineRev").unwrap_or(&Json::Null)) < 3 {
+                return;
+            }
+            set_key(c, "engineRev", Json::Number(2.0));
+            sytrus_channels.insert(i as i64, channel_name(c, i));
+        });
+        if !sytrus_channels.is_empty() {
+            if let Some(Json::Array(patterns)) = root.get("patterns") {
+                for p in patterns {
+                    if let Some(Json::Array(notes)) = p.get("notes") {
+                        for n in notes {
+                            if let Json::Array(f) = n {
+                                if f.len() >= 13 {
+                                    if let Some(name) = sytrus_channels.get(&jint(&f[2])) {
+                                        if (num_at(f, 11) - 0.5).abs() > 1.0e-3 || (num_at(f, 12) - 0.5).abs() > 1.0e-3 {
+                                            add_once(&mut sytrus_notes, name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !sytrus_notes.is_empty() {
+            lost.push(Loss {
+                text: "Sytrus plays every note at the default Mod X / Y in this release: {0}",
+                detail: list_of(&sytrus_notes),
+                sound: true,
+            });
+        }
+    }
+
+    // Every other channel at engine revision 3 is written at 2.
+    for_each_channel_mut(root, &mut |c, _i| {
+        if c.get("engineRev").is_some_and(|v| jint(v) > 2) {
+            set_key(c, "engineRev", Json::Number(2.0));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 0.1.30 -> 0.1.28 (the rollup step) and 0.1.28 -> 0.1.27
+// ---------------------------------------------------------------------------
+
+fn dispersion_sections(v: f64) -> i64 {
+    ((v * 64.0).round() as i64).clamp(0, 64)
+}
+
+fn puig_law(v: f64) -> i64 {
+    if v > 0.0 {
+        ((v * 16.0).round() as i64).clamp(0, 3)
+    } else {
+        0
+    }
+}
+
+fn peak_shape_id(v: f64) -> i64 {
+    let id = (v * 64.0).round() as i64;
+    if (1..=11).contains(&id) { id } else { 0 }
+}
+
+/// Clip-grid slot objects in both shapes: `clipGrid.clips[]` entries (C++) and
+/// `clipGrid.slots[]` entries (lynx-app).
+fn for_each_clip_grid_slot_mut(root: &mut Json, f: &mut dyn FnMut(&mut Json)) {
+    for key in ["clips", "slots"] {
+        let Some(grid) = get_mut(root, "clipGrid") else { continue };
+        let Some(Json::Array(slots)) = get_mut(grid, key) else { continue };
+        for s in slots.iter_mut() {
+            if s.is_object() {
+                f(s);
+            }
+        }
+    }
+}
+
+/// Tracks in `playlistTracks` with a true flag: count, reset to false.
+fn reset_track_flag(root: &mut Json, key: &str) -> i64 {
+    let mut count = 0;
+    if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+        for t in tracks.iter_mut() {
+            if let Some(v) = get_mut(t, key) {
+                if jbool(v) {
+                    count += 1;
+                }
+                *v = Json::Bool(false);
+            }
+        }
+    }
+    count
+}
+
+fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
+    for (kind, text) in [
+        ("corrode", "Corrode (an imported Live Erosion) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})"),
+        ("platter", "Platter (an imported Live Vinyl Distortion) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})"),
+        ("soundboard", "Soundboard (an imported Live Corpus) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})"),
+        ("timeprism", "Timeprism (an imported Live Spectral Time) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})"),
+        ("harmonia", "Harmonia (an imported Live Spectral Resonator) is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})"),
+    ] {
+        flatten_effects(root, &[kind], text, lost);
+    }
+
+    // Tetra / Helix / Braid become empty Samplers; DirectWave states completed.
+    {
+        let mut tetra: Vec<String> = Vec::new();
+        let mut helix: Vec<String> = Vec::new();
+        let mut braid: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            let instrument = str_of(c.get("instrument")).to_owned();
+            if instrument == "tetra" || instrument == "helix" || instrument == "braid" {
+                let nm = channel_name(c, i);
+                match instrument.as_str() {
+                    "tetra" => tetra.push(nm),
+                    "helix" => helix.push(nm),
+                    _ => braid.push(nm),
+                }
+                set_key(c, "instrument", Json::String("sampler".into()));
+                drop_key(c, "modelParams");
+                drop_key(c, "pluginState");
+                drop_key(c, "samplePath");
+                drop_key(c, "sample");
+            } else if instrument == "directwave" {
+                if let Some(state) = channel_plugin_state(c) {
+                    if let Some((version, mut top)) = dw_read(&state) {
+                        if dw_complete_short_zone_records(&mut top) > 0 {
+                            let written = dw_write(version, &top);
+                            set_key(c, "pluginState", Json::String(base64_encode(&written)));
+                        }
+                    }
+                }
+            }
+        });
+        if !tetra.is_empty() {
+            lost.push(Loss { text: "Tetra is not in this release: its channels become empty Samplers and play nothing: {0}", detail: list_of(&tetra), sound: true });
+        }
+        if !helix.is_empty() {
+            lost.push(Loss { text: "Helix is not in this release: its channels become empty Samplers and play nothing: {0}", detail: list_of(&helix), sound: true });
+        }
+        if !braid.is_empty() {
+            lost.push(Loss { text: "Braid is not in this release: its channels become empty Samplers and play nothing: {0}", detail: list_of(&braid), sound: true });
+        }
+    }
+
+    // Notes: index 19 (MPE curves) and 20 (FL note repeat) go.
+    {
+        let mut curved = 0i64;
+        let mut repeated = 0i64;
+        if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+            for p in patterns.iter_mut() {
+                if let Some(Json::Array(notes)) = get_mut(p, "notes") {
+                    for n in notes.iter_mut() {
+                        if let Json::Array(fields) = n {
+                            if fields.len() > 19 {
+                                if !matches!(fields[19], Json::Null) {
+                                    curved += 1;
+                                }
+                                if fields.len() > 20 && jint(&fields[20]) != 0 {
+                                    repeated += 1;
+                                }
+                                fields.truncate(19);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if curved > 0 {
+            lost.push(Loss { text: "{0} note(s) lose their MPE curves (pitch bend, slide, pressure)", detail: curved.to_string(), sound: true });
+        }
+        if repeated > 0 {
+            lost.push(Loss { text: "{0} note(s) play once instead of repeating (FL's note Repeat)", detail: repeated.to_string(), sound: true });
+        }
+    }
+
+    // Pattern Blocks: a muted third element is left out; the rest keep two.
+    {
+        let mut muted = 0i64;
+        fn blocks(list: &mut Json, muted: &mut i64) {
+            if let Json::Array(items) = list {
+                let mut i = items.len();
+                while i > 0 {
+                    i -= 1;
+                    if let Json::Array(b) = &items[i] {
+                        if b.len() > 2 {
+                            if jint(&b[2]) != 0 {
+                                items.remove(i);
+                                *muted += 1;
+                            }
+                        }
+                    }
+                    let at = i.min(items.len().saturating_sub(1));
+                    if let Json::Array(b) = &mut items[at] {
+                        if b.len() > 2 && jint(&b[2]) == 0 {
+                            b.truncate(2);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(b) = get_mut(root, "blocks") {
+            blocks(b, &mut muted);
+        }
+        if let Some(Json::Array(arrangements)) = get_mut(root, "arrangements") {
+            for a in arrangements.iter_mut() {
+                if let Some(b) = get_mut(a, "blocks") {
+                    blocks(b, &mut muted);
+                }
+            }
+        }
+        if muted > 0 {
+            lost.push(Loss { text: "{0} muted Pattern Block(s) are left out (they play nothing)", detail: muted.to_string(), sound: false });
+        }
+    }
+
+    // Clips: pitch clamped to ±12 semitones (index 13).
+    {
+        let mut transposed = 0i64;
+        for_each_clip_mut(root, &mut |clip| {
+            if clip.len() > 13 {
+                let pitch = num_at(clip, 13);
+                if pitch.abs() > 12.0 {
+                    clip[13] = Json::Number(pitch.clamp(-12.0, 12.0));
+                    transposed += 1;
+                }
+            }
+        });
+        if transposed > 0 {
+            lost.push(Loss { text: "{0} clip(s) transposed by more than 12 semitones play at ±12", detail: transposed.to_string(), sound: true });
+        }
+    }
+
+    // Clip slots: the Start marker inside the loop, the clip's own scale.
+    {
+        let mut markers = 0i64;
+        let mut scales = 0i64;
+        for_each_clip_grid_slot_mut(root, &mut |slot| {
+            if drop_key(slot, "startMarker") {
+                markers += 1;
+            }
+            if drop_key(slot, "clipScale") {
+                scales += 1;
+            }
+        });
+        if markers > 0 {
+            lost.push(Loss { text: "{0} clip slot(s) launch from their loop start (the Start marker inside the loop)", detail: markers.to_string(), sound: true });
+        }
+        if scales > 0 {
+            lost.push(Loss { text: "Clip scales (Scale Mode) of {0} clip slot(s)", detail: scales.to_string(), sound: false });
+        }
+    }
+
+    // Effect revisions and hidden laws past the 0.1.28 counts.
+    {
+        let mut thump: Vec<String> = Vec::new();
+        let mut pink: Vec<String> = Vec::new();
+        let mut console_filters: Vec<String> = Vec::new();
+        let mut line_law: Vec<String> = Vec::new();
+        let mut hybrid_loop: Vec<String> = Vec::new();
+        let mut valhalla_loop: Vec<String> = Vec::new();
+        let mut luxe_space: Vec<String> = Vec::new();
+        let mut hush_timing: Vec<String> = Vec::new();
+        let mut hush_vocal: Vec<String> = Vec::new();
+        let mut echo_voicings: Vec<String> = Vec::new();
+        let mut lattice_taps: Vec<String> = Vec::new();
+        let mut luxe_ducking: Vec<String> = Vec::new();
+        let mut verb_revisions: Vec<String> = Vec::new();
+        let mut omni: Vec<String> = Vec::new();
+        let mut hush_ren: Vec<String> = Vec::new();
+        let mut g_law: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params").cloned() else { return };
+            let kind = str_of(e.get("kind")).to_owned();
+            let len = params.len();
+            let ge = |i: usize| -> bool { len > i && f_at(&params, i) >= 0.5 };
+            let truncate = |e: &mut Json, to: usize| {
+                if let Some(Json::Array(p)) = get_mut(e, "params") {
+                    p.truncate(to);
+                }
+            };
+            if kind == "voiceShift" && len > VOICESHIFT_REVISION {
+                if ge(VOICESHIFT_LAW) && ge(VOICESHIFT_REVISION) {
+                    add_once(&mut thump, wh);
+                }
+                truncate(e, VOICESHIFT_REVISION);
+            } else if kind == "ridgeStrip" && len > RIDGE_K4PINK {
+                if ge(RIDGE_K4PINK) {
+                    add_once(&mut pink, wh);
+                }
+                if ge(RIDGE_OMNI_LAW) {
+                    add_once(&mut omni, wh);
+                }
+                if ge(RIDGE_GEQ_LAW) {
+                    add_once(&mut g_law, wh);
+                }
+                for hidden in [RIDGE_K4GLAW, RIDGE_K4EHP, RIDGE_H32] {
+                    if ge(hidden) {
+                        add_once(&mut console_filters, wh);
+                    }
+                }
+                truncate(e, RIDGE_K4PINK);
+            } else if kind == "hushDeEsser" && len > HUSH_TIMING {
+                if ge(HUSH_ESS_LAW) {
+                    add_once(&mut hush_ren, wh);
+                }
+                if ge(HUSH_TIMING) && ge(HUSH_ALLROUND) {
+                    add_once(&mut hush_timing, wh);
+                }
+                if ge(HUSH_VOCAL_REVISION) && !ge(HUSH_ALLROUND) {
+                    add_once(&mut hush_vocal, wh);
+                }
+                truncate(e, HUSH_TIMING);
+            } else if kind == "echoform" && len > ECHO_REVISION {
+                if ge(ECHO_REVISION) && ge(ECHO_VOICING) {
+                    add_once(&mut echo_voicings, wh);
+                }
+                if ge(ECHO_LINE_LAW) {
+                    add_once(&mut line_law, wh);
+                }
+                if ge(ECHO_HYBRID_LAW) {
+                    add_once(&mut hybrid_loop, wh);
+                }
+                if ge(ECHO_VALHALLA_LAW) {
+                    add_once(&mut valhalla_loop, wh);
+                }
+                truncate(e, ECHO_REVISION);
+            } else if kind == "latticeMod" && len > LATTICE_REVISION {
+                if ge(LATTICE_REVISION) {
+                    add_once(&mut lattice_taps, wh);
+                }
+                truncate(e, LATTICE_REVISION);
+            } else if kind == "luxeVerb" && len > LUXE_SPACE_DUCKING {
+                if len > LUXE_SPACE_DUCKING && num_at(&params, LUXE_SPACE_DUCKING) > 0.0 {
+                    add_once(&mut luxe_ducking, wh);
+                }
+                if ge(LUXE_SPACE_REVISION) && ge(LUXE_SPACE_FIRST) {
+                    add_once(&mut luxe_space, wh);
+                }
+                truncate(e, LUXE_SPACE_DUCKING);
+            } else {
+                for (id, law, rev) in [
+                    ("epochVerb", EPOCH_ENGINE_LAW, EPOCH_REVISION),
+                    ("atrium", ATRIUM_ENGINE_LAW, ATRIUM_REVISION),
+                    ("foilPlate", FOIL_ENGINE_LAW, FOIL_REVISION),
+                    ("halo", HALO_ENGINE_LAW, HALO_REVISION),
+                ] {
+                    if kind == id && len > rev {
+                        if ge(rev) && ge(law) {
+                            add_once(&mut verb_revisions, wh);
+                        }
+                        truncate(e, rev);
+                    }
+                }
+            }
+        });
+        let lines: &[(&[String], &str)] = &[
+            (&thump, "Voice Shift's Measured law plays its earlier version (a low thump at sung onsets): {0}"),
+            (&pink, "Ridge Strip's 4K Pink EQ plays as the Black EQ: {0}"),
+            (&console_filters, "Ridge Strip's measured SSL 4K G / 4K E filters and its 32C voicing are left out: {0}"),
+            (&line_law, "Echoform's Timeless 3 line law plays as its own echo: {0}"),
+            (&valhalla_loop, "Echoform's ValhallaDelay loop law (the ValhallaDelay stand-in) plays as its own echo: {0}"),
+            (&luxe_space, "LuxeVerb's Space engine plays its earlier version (not the Pro-R 2 laws): {0}"),
+            (&hybrid_loop, "Echoform's H-Delay loop law (the Waves H-Delay stand-in) plays as its plain hybrid echo: {0}"),
+            (&hush_timing, "Hush De-esser's Allround mode plays its earlier timing: {0}"),
+            (&hush_vocal, "Hush De-esser's Single Vocal mode plays its earlier version: {0}"),
+            (&omni, "Ridge Strip's omni law (the Waves Scheps Omni Channel stand-in) is left out: it plays Ridge's own strip: {0}"),
+            (&g_law, "Ridge Strip's G-Channel EQ law (the Waves SSL G-Channel stand-in) plays Ridge's own E bands: {0}"),
+            (&hush_ren, "Hush De-esser's Renaissance law (the Waves RDeEsser stand-in) plays Hush's own de-esser: {0}"),
+            (&echo_voicings, "Echoform's echo voicings play their earlier loop: {0}"),
+            (&verb_revisions, "Epoch Verb, Atrium, Foil Plate and Halo play the 0.1.27 version of their Measured law: {0}"),
+            (&lattice_taps, "Lattice Mod plays its earlier tap network: {0}"),
+            (&luxe_ducking, "LuxeVerb's Space ducking is not in this release: {0}"),
+        ];
+        for (names, text) in lines {
+            if !names.is_empty() {
+                lost.push(Loss { text, detail: list_of(names), sound: true });
+            }
+        }
+    }
+
+    // Warp engines (round 190ik): Beats' pitch-aware law, Texture / Complex Pro.
+    {
+        let mut pitch_aware: Vec<String> = Vec::new();
+        let mut new_engines: Vec<String> = Vec::new();
+        let mut knob_pitch: Vec<String> = Vec::new();
+        let mut warped = false;
+        let marked = root.get("warpLaw190ik").is_some_and(jbool);
+        for_each_channel_mut(root, &mut |c, i| {
+            let nm = channel_name(c, i);
+            let Some(sampler) = sampler_mut(c) else { return };
+            let method = sampler.get("stretchMethod").map(jint).unwrap_or(0);
+            let stretched = sampler.get("stretchBeats").map(jnum).unwrap_or(0.0) > 0.0;
+            let keeps_pitch = sampler.get("keepPitch").is_some_and(jbool);
+            warped = warped || stretched;
+            let listed = sampler.get("warpModes").is_some_and(|l| matches!(l, Json::Array(a) if a.len() >= 9));
+            let (beats_law, warp_law, complex_pro) = match sampler.get("warpModes") {
+                Some(Json::Array(list)) => (
+                    if listed && list.len() > 9 { num_at(list, 9) } else { 2.0 },
+                    if listed && list.len() > 10 { num_at(list, 10) } else { 1.0 },
+                    listed && num_at(list, 8) != 0.0,
+                ),
+                _ => (2.0, 1.0, false),
+            };
+            if marked && stretched && keeps_pitch && method == 3 && beats_law >= 1.5 {
+                pitch_aware.push(nm.clone());
+            }
+            if marked && stretched && keeps_pitch && warp_law >= 0.5 && (method == 5 || (method == 6 && complex_pro)) {
+                new_engines.push(nm.clone());
+            }
+            if let Some(Json::Array(list)) = get_mut(sampler, "warpModes") {
+                if list.len() > 10 {
+                    if beats_law >= 1.5 {
+                        list[9] = Json::Number(1.0);
+                    }
+                    list.truncate(10);
+                }
+            }
+            let baked = sampler.get("stretchPitch").map(jnum).unwrap_or(0.0);
+            if baked != 0.0 && method != 3 {
+                let pitch = sampler.get("pitch").map(jnum).unwrap_or(0.0);
+                set_key(sampler, "pitch", Json::Number((pitch + baked).clamp(-24.0, 24.0)));
+                drop_key(sampler, "stretchPitch");
+                knob_pitch.push(nm);
+            }
+        });
+        if !pitch_aware.is_empty() {
+            lost.push(Loss { text: "Beats' pitch-aware cuts play as the Measured law: {0}", detail: list_of(&pitch_aware), sound: true });
+        }
+        if !new_engines.is_empty() {
+            lost.push(Loss { text: "Texture and Complex Pro play their earlier engine (no grains or formants): {0}", detail: list_of(&new_engines), sound: true });
+        }
+        if !knob_pitch.is_empty() {
+            lost.push(Loss { text: "Complex Pro and Texture transpositions play through the Pitch knob: {0}", detail: list_of(&knob_pitch), sound: true });
+        }
+        let mut tempo_automation = false;
+        if let Some(Json::Array(automations)) = root.get("automations") {
+            for a in automations {
+                if let Some(Json::Array(t)) = a.get("target") {
+                    tempo_automation = tempo_automation || (!t.is_empty() && jstr(&t[0]) == "tempo");
+                }
+            }
+        }
+        if warped && tempo_automation {
+            lost.push(Loss { text: "Warped samples do not follow tempo changes in this release: they keep the project tempo", detail: String::new(), sound: true });
+        }
+    }
+
+    // Deactivated clip slots ("inactive") play again.
+    {
+        let mut inactive = 0i64;
+        for_each_clip_grid_slot_mut(root, &mut |slot| {
+            if drop_key(slot, "inactive") {
+                inactive += 1;
+            }
+        });
+        if inactive > 0 {
+            lost.push(Loss { text: "{0} deactivated clip slot(s) play again", detail: inactive.to_string(), sound: true });
+        }
+    }
+
+    // Scene follow actions.
+    {
+        let mut follows = 0i64;
+        if let Some(grid) = get_mut(root, "clipGrid") {
+            if let Some(Json::Array(scenes)) = get_mut(grid, "scenes") {
+                for s in scenes.iter_mut() {
+                    if s.is_object() && drop_key(s, "follow") {
+                        follows += 1;
+                    }
+                }
+            }
+        }
+        if follows > 0 {
+            lost.push(Loss { text: "{0} scene follow action(s) are left out", detail: follows.to_string(), sound: true });
+        }
+    }
+
+    // Facet EQ's automatic dynamic thresholds and later laws.
+    {
+        let mut auto_bands: Vec<String> = Vec::new();
+        let mut dispersion: Vec<String> = Vec::new();
+        let mut puig: Vec<String> = Vec::new();
+        let mut waves_eq: Vec<String> = Vec::new();
+        let mut api560: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            if str_of(e.get("kind")) != "facetEq" || params.len() <= FACET_AUTO0 {
+                return;
+            }
+            for b in 0..8 {
+                if FACET_AUTO0 + b < params.len() && f_at(params, FACET_AUTO0 + b) >= 0.5 {
+                    add_once(&mut auto_bands, wh);
+                }
+            }
+            if params.len() > FACET_DISPERSION_COUNT && dispersion_sections(num_at(params, FACET_DISPERSION_COUNT)) > 0 {
+                add_once(&mut dispersion, wh);
+            }
+            if params.len() > FACET_PUIG_LAW && puig_law(num_at(params, FACET_PUIG_LAW)) > 0 {
+                add_once(&mut puig, wh);
+            }
+            if params.len() > FACET_WAVES_LAW && f_at(params, FACET_WAVES_LAW) >= 0.5 {
+                add_once(&mut waves_eq, wh);
+            }
+            if params.len() > FACET_API560_LAW && f_at(params, FACET_API560_LAW) >= 0.5 {
+                add_once(&mut api560, wh);
+            }
+            if let Some(Json::Array(p)) = get_mut(e, "params") {
+                p.truncate(FACET_AUTO0);
+            }
+        });
+        let lines: &[(&[String], &str)] = &[
+            (&auto_bands, "Facet EQ's automatic dynamic thresholds play with the bands' manual threshold: {0}"),
+            (&dispersion, "Facet EQ's all-pass dispersion (the Kilohearts Disperser stand-in) is left out: {0}"),
+            (&puig, "Facet EQ's PuigTec law (the Waves PuigTec stand-in: its output stage and mains hum) is left out: {0}"),
+            (&waves_eq, "Facet EQ's Waves design law (the Renaissance EQ and Q10 stand-ins) plays Facet's own band shapes: {0}"),
+            (&api560, "Facet EQ's API-560 law (the Waves API-560 stand-in) plays Facet's own bands: {0}"),
+        ];
+        for (names, text) in lines {
+            if !names.is_empty() {
+                lost.push(Loss { text, detail: list_of(names), sound: true });
+            }
+        }
+    }
+
+    // MIDI Out channels and plugins' output reach only plugins here.
+    {
+        let mut hardware: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            let midi_out = str_of(c.get("instrument")) == "midiOut"
+                || c.get("plugin").is_some_and(|p| has(p, "midiOutPort"));
+            if midi_out {
+                let nm = channel_name(c, i);
+                add_once(&mut hardware, &nm);
+            }
+        });
+        if !hardware.is_empty() {
+            lost.push(Loss { text: "MIDI Out channels and plugins' MIDI output reach only plugins in this release, not hardware MIDI outputs: {0}", detail: list_of(&hardware), sound: true });
+        }
+    }
+
+    // Sample-accurate automation of hosted CLAP/VST3 plugins (a line only).
+    {
+        fn hosted(plugin: &Json) -> bool {
+            let id = str_of(plugin.get("id"));
+            id.starts_with("VST3-") || id.starts_with("CLAP-")
+        }
+        fn walk(root: &Json, v: &Json, timed: &mut bool) {
+            if *timed {
+                return;
+            }
+            match v {
+                Json::Array(items) => {
+                    for item in items {
+                        walk(root, item, timed);
+                    }
+                }
+                Json::Object(m) => {
+                    if let Some(Json::Array(t)) = v.get("target") {
+                        if t.len() >= 4 {
+                            let kind = jstr(&t[0]);
+                            let index = jint(&t[1]);
+                            let slot = jint(&t[2]);
+                            if kind == "channelParam" && index >= 0 {
+                                if let Some(c) = root.get("channels").and_then(|chs| chs.get_index(index as usize)) {
+                                    *timed = str_of(c.get("instrument")) == "plugin"
+                                        && c.get("plugin").is_some_and(hosted);
+                                }
+                            } else if kind == "effectParam" && index >= 0 && slot >= 0 {
+                                let e = root
+                                    .get("mixer")
+                                    .and_then(|mx| mx.get_index(index as usize))
+                                    .and_then(|tr| tr.get("effects"))
+                                    .and_then(|fx| fx.get_index(slot as usize));
+                                if let Some(e) = e {
+                                    *timed = str_of(e.get("kind")) == "plugin"
+                                        && e.get("plugin").is_some_and(hosted);
+                                }
+                            }
+                        }
+                    }
+                    for (_, value) in m {
+                        walk(root, value, timed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut timed = false;
+        for key in ["automations", "patterns", "playlistTracks"] {
+            if let Some(v) = root.get(key) {
+                walk(root, v, &mut timed);
+            }
+            if timed {
+                break;
+            }
+        }
+        if timed {
+            lost.push(Loss { text: "Automation of hosted CLAP and VST3 plugins changes once per 128 samples in this release (0.1.30 places each change at its own sample)", detail: String::new(), sound: true });
+        }
+    }
+
+    // Slide notes on FL's native generators glide instead of stepping.
+    {
+        let mut stepped: Vec<String> = Vec::new();
+        let channels_snapshot = root.get("channels").cloned();
+        if let Some(Json::Array(patterns)) = root.get("patterns") {
+            for p in patterns {
+                if let Some(Json::Array(notes)) = p.get("notes") {
+                    for n in notes {
+                        let Json::Array(f) = n else { continue };
+                        if f.len() < 9 || !jbool(&f[8]) {
+                            continue;
+                        }
+                        let ch = jint(&f[2]);
+                        let Some(c) = channels_snapshot
+                            .as_ref()
+                            .and_then(|chs| if ch >= 0 { chs.get_index(ch as usize) } else { None })
+                        else {
+                            continue;
+                        };
+                        let instrument = str_of(c.get("instrument"));
+                        if instrument != "slicex" && steps_slides(instrument) {
+                            let nm = channel_name(c, ch as usize);
+                            add_once(&mut stepped, &nm);
+                        }
+                    }
+                }
+            }
+        }
+        if !stepped.is_empty() {
+            lost.push(Loss { text: "Slide notes on FL's native generators glide instead of stepping once per tick: {0}", detail: list_of(&stepped), sound: true });
+        }
+    }
+
+    // Live's crossfader and return tracks.
+    {
+        let names: Vec<String> = match root.get("mixer") {
+            Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+            _ => Vec::new(),
+        };
+        let mut assigned: Vec<String> = Vec::new();
+        let mut returns: Vec<String> = Vec::new();
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for (t, track) in mixer.iter_mut().enumerate() {
+                if !track.is_object() {
+                    continue;
+                }
+                if drop_key(track, "crossfade") {
+                    add_once(&mut assigned, &names[t]);
+                }
+                if track.get("liveReturn").is_some_and(jbool) {
+                    add_once(&mut returns, &names[t]);
+                }
+                drop_key(track, "liveReturn");
+                drop_key(track, "returnPre");
+                drop_key(track, "returnSendsOn");
+            }
+        }
+        drop_key(root, "crossfader");
+        drop_key(root, "crossfadeCurve");
+        if !assigned.is_empty() {
+            lost.push(Loss { text: "The crossfader (Live's Crossfade Assign) is not in this release: these inserts play at their full level, and its automation does nothing: {0}", detail: list_of(&assigned), sound: true });
+        }
+        if !returns.is_empty() {
+            lost.push(Loss { text: "Live return tracks show as ordinary mixer inserts: {0}", detail: list_of(&returns), sound: false });
+        }
+    }
+
+    // The Simple dock's own knob mapping.
+    {
+        let names: Vec<String> = match root.get("mixer") {
+            Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+            _ => Vec::new(),
+        };
+        let mut mapped: Vec<String> = Vec::new();
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for (t, track) in mixer.iter_mut().enumerate() {
+                if track.is_object() && drop_key(track, "smartControls") {
+                    add_once(&mut mapped, &names[t]);
+                }
+            }
+        }
+        if !mapped.is_empty() {
+            lost.push(Loss { text: "The Simple Controls tab's own knob mappings: {0}", detail: list_of(&mapped), sound: false });
+        }
+    }
+
+    // EffectSlot::engineRev and ChannelDef::smartDisable (dropped, no lines).
+    for_each_effect_mut(root, &mut |e, _wh| {
+        drop_key(e, "engineRev");
+    });
+    for_each_channel_mut(root, &mut |c, _i| {
+        drop_key(c, "smartDisable");
+    });
+
+    // Harmor resynthesis (engineRev 1) and Newtone state version 3 -> 2.
+    {
+        let mut resynth: Vec<String> = Vec::new();
+        let mut newtone: Vec<String> = Vec::new();
+        let mut natural: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            let rev = jint(c.get("engineRev").unwrap_or(&Json::Null));
+            if drop_key(c, "engineRev") && rev >= 1 && str_of(c.get("instrument")) == "harmor" {
+                if let Some(state) = channel_plugin_state(c) {
+                    if harmor_uses_resynthesis(&state) {
+                        let nm = channel_name(c, i);
+                        add_once(&mut resynth, &nm);
+                    }
+                }
+            }
+        });
+        for_each_effect_mut(root, &mut |e, wh| {
+            if str_of(e.get("kind")) != "newtone" {
+                return;
+            }
+            let Some(state) = e.get("state").and_then(|s| base64_decode(jstr(s))) else { return };
+            if newtone_version(&state) < 3 {
+                return;
+            }
+            if let Some((older, engine)) = newtone_downgrade_to_v2(&state) {
+                set_key(e, "state", Json::String(base64_encode(&older)));
+                add_once(&mut newtone, wh);
+                if engine != 0 {
+                    add_once(&mut natural, wh);
+                }
+            }
+        });
+        if !resynth.is_empty() {
+            lost.push(Loss { text: "Harmor parts with a sample in the IMG section play their timbres instead of the resynthesis: {0}", detail: list_of(&resynth), sound: true });
+        }
+        if !newtone.is_empty() {
+            lost.push(Loss { text: "Newtone's detected key and note velocities are left out: {0}", detail: list_of(&newtone), sound: false });
+        }
+        if !natural.is_empty() {
+            lost.push(Loss { text: "Newtone's natural pitch engine, pitch modulation and pitch drift are left out (the notes play with the first engine): {0}", detail: list_of(&natural), sound: true });
+        }
+    }
+
+    // Peak Controller shapes, Crest laws, lock states, take lanes.
+    {
+        let mut shapes: Vec<String> = Vec::new();
+        let mut console: Vec<String> = Vec::new();
+        let mut locked: Vec<String> = Vec::new();
+        let mut fet: Vec<String> = Vec::new();
+        let mut crest_laws: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            let kind = str_of(e.get("kind")).to_owned();
+            if kind == "peakController" && params.len() > PEAK_EXTRA_SHAPE {
+                if peak_shape_id(num_at(params, PEAK_EXTRA_SHAPE)) != 0 {
+                    add_once(&mut shapes, wh);
+                }
+                if let Some(Json::Array(p)) = get_mut(e, "params") {
+                    p.truncate(PEAK_EXTRA_SHAPE);
+                }
+            } else if kind == "crestCompressor" && params.len() > CREST_BUS_LAW {
+                let at = |i: usize| -> f32 {
+                    if params.len() > i { f_at(params, i) } else { 0.0 }
+                };
+                if at(CREST_BUS_LAW) >= 0.5 {
+                    add_once(&mut console, wh);
+                }
+                if at(CREST_FET_LAW) > 0.0 {
+                    add_once(&mut fet, wh);
+                } else if at(CREST_REVISION) >= 0.5 && at(CREST_BUS_LAW) < 0.5 {
+                    add_once(&mut crest_laws, wh);
+                }
+                if let Some(Json::Array(p)) = get_mut(e, "params") {
+                    p.truncate(CREST_BUS_LAW);
+                }
+            }
+        });
+        let names: Vec<String> = match root.get("mixer") {
+            Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+            _ => Vec::new(),
+        };
+        let mut soloed = false;
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for (t, track) in mixer.iter_mut().enumerate() {
+                if !track.is_object() {
+                    continue;
+                }
+                soloed = soloed || track.get("solo").is_some_and(jbool);
+                if drop_key(track, "lockState") {
+                    add_once(&mut locked, &names[t]);
+                }
+            }
+        }
+        for_each_channel_mut(root, &mut |c, _i| {
+            if let Some(plugin) = get_mut(c, "plugin") {
+                drop_key(plugin, "recordOwnNotes");
+            }
+        });
+        let mut slot_locks = false;
+        for_each_effect_mut(root, &mut |e, _wh| {
+            slot_locks = drop_key(e, "lockState") || slot_locks;
+        });
+        let mut track_locks = drop_key(root, "playlistTrackSoloLocks");
+        if reset_track_flag(root, "soloLock") > 0 {
+            track_locks = true;
+        }
+        if slot_locks || track_locks {
+            lost.push(Loss { text: "Lock states of effect slots and Playlist tracks", detail: String::new(), sound: false });
+        }
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for track in mixer.iter_mut() {
+                if let Some(Json::Array(fx)) = get_mut(track, "effects") {
+                    for e in fx.iter_mut() {
+                        if let Some(plugin) = get_mut(e, "plugin") {
+                            drop_key(plugin, "recordOwnNotes");
+                        }
+                    }
+                }
+            }
+        }
+        if !shapes.is_empty() {
+            lost.push(Loss { text: "The Peak Controller's LYNX LFO shapes play its FL Shape: {0}", detail: list_of(&shapes), sound: true });
+        }
+        if !console.is_empty() {
+            lost.push(Loss { text: "Crest Compressor's console law (the Waves SSLComp stand-in) plays as its Bus style: {0}", detail: list_of(&console), sound: true });
+        }
+        if !fet.is_empty() {
+            lost.push(Loss { text: "Crest Compressor's FET law (the Waves CLA-76 stand-in) plays as its style: {0}", detail: list_of(&fet), sound: true });
+        }
+        if !crest_laws.is_empty() {
+            lost.push(Loss { text: "Crest Compressor's styles play their earlier laws (not the reference's): {0}", detail: list_of(&crest_laws), sound: true });
+        }
+        if !locked.is_empty() {
+            lost.push(Loss { text: "Mixer lock states (a solo silences these inserts, and Unmute all unmutes them): {0}", detail: list_of(&locked), sound: soloed });
+        }
+        // Imported take lanes. lynx-app shape: per-track "takeLane" flag.
+        let root_lanes = match root.get("playlistTakeLanes") {
+            Some(Json::Array(a)) => Some(a.len() as i64),
+            _ => None,
+        };
+        if let Some(count) = root_lanes {
+            drop_key(root, "playlistTakeLanes");
+            if count > 0 {
+                lost.push(Loss { text: "{0} imported take lane(s) get their own columns in the clip grid and the Session mixer", detail: count.to_string(), sound: false });
+            }
+        } else {
+            let count = reset_track_flag(root, "takeLane");
+            if count > 0 {
+                lost.push(Loss { text: "{0} imported take lane(s) get their own columns in the clip grid and the Session mixer", detail: count.to_string(), sound: false });
+            }
+        }
+    }
+
+    // The view: nested folders, second display views, zipped rows, colours.
+    {
+        let root_nests = match root.get("playlistTrackNest") {
+            Some(Json::Array(a)) => Some(a.len() as i64),
+            _ => None,
+        };
+        if let Some(count) = root_nests {
+            drop_key(root, "playlistTrackNest");
+            if count > 0 {
+                lost.push(Loss { text: "{0} track(s) in nested Playlist folders open one level deep", detail: count.to_string(), sound: false });
+            }
+        } else if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+            let mut count = 0i64;
+            for t in tracks.iter_mut() {
+                if let Some(v) = get_mut(t, "nest") {
+                    if jint(v) != 0 {
+                        count += 1;
+                    }
+                    *v = Json::Number(0.0);
+                }
+            }
+            if count > 0 {
+                lost.push(Loss { text: "{0} track(s) in nested Playlist folders open one level deep", detail: count.to_string(), sound: false });
+            }
+        }
+        let mut views: Vec<String> = Vec::new();
+        let mut speeds: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let multiband = str_of(e.get("kind")) == "fruityMultiband";
+            if drop_key(e, "displayView") {
+                add_once(if multiband { &mut speeds } else { &mut views }, wh);
+            }
+        });
+        if !views.is_empty() {
+            lost.push(Loss { text: "Fruity Limiter's CURVE view (its display shows the scrolling graph): {0}", detail: list_of(&views), sound: false });
+        }
+        if !speeds.is_empty() {
+            lost.push(Loss { text: "Fruity Multiband Compressor's display SPEED goes back to its default: {0}", detail: list_of(&speeds), sound: false });
+        }
+        let mut zipped = 0i64;
+        for_each_channel_mut(root, &mut |c, _i| {
+            if drop_key(c, "zipped") {
+                zipped += 1;
+            }
+        });
+        if zipped > 0 {
+            lost.push(Loss { text: "{0} zipped channel(s) show at full height in the Channel rack", detail: zipped.to_string(), sound: false });
+        }
+        let mut colours = false;
+        if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+            for a in automations.iter_mut() {
+                if a.is_object() {
+                    colours = drop_key(a, "colour") || colours;
+                }
+            }
+        }
+        if colours {
+            lost.push(Loss { text: "Automation clip colours", detail: String::new(), sound: false });
+        }
+        if drop_key(root, "mixSnapshots") {
+            lost.push(Loss { text: "Mix snapshots (the Mixer menu)", detail: String::new(), sound: false });
+        }
+    }
+
+    // Hidden laws of Ember, Prism, Limiter, Glow, Reeverb 2, Quell.
+    {
+        let mut saturn: Vec<String> = Vec::new();
+        let mut pro_mb: Vec<String> = Vec::new();
+        let mut l2: Vec<String> = Vec::new();
+        let mut cell: Vec<String> = Vec::new();
+        let mut direct: Vec<String> = Vec::new();
+        let mut zero: Vec<String> = Vec::new();
+        let mut c4: Vec<String> = Vec::new();
+        let mut ns1: Vec<String> = Vec::new();
+        let mut c6: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            let kind = str_of(e.get("kind")).to_owned();
+            let len = params.len();
+            fn cut(e: &mut Json, from: usize, list: &mut Vec<String>, wh: &str) {
+                let Some(Json::Array(params)) = e.get("params") else { return };
+                if params.len() <= from {
+                    return;
+                }
+                if params[from..].iter().any(|p| jnum(p) as f32 != 0.0) {
+                    add_once(list, wh);
+                }
+                if let Some(Json::Array(p)) = get_mut(e, "params") {
+                    p.truncate(from);
+                }
+            }
+            if kind == "ember" {
+                if len > EMBER_REVISION && f_at(params, EMBER_REVISION) >= 0.5 {
+                    add_once(&mut saturn, wh);
+                }
+                if len > EMBER_REVISION {
+                    if let Some(Json::Array(p)) = get_mut(e, "params") {
+                        p.truncate(EMBER_REVISION);
+                    }
+                }
+            } else if kind == "prismMultiband" {
+                if len > PRISM_C4_LAW && num_at(params, PRISM_C4_LAW) > 0.0 {
+                    add_once(&mut c4, wh);
+                    for band in 0..2 {
+                        let on = prism_c6_param(band, PRISM_C6_ON);
+                        if len > on && f_at(params, on) >= 0.5 {
+                            add_once(&mut c6, wh);
+                        }
+                    }
+                    if let Some(Json::Array(p)) = get_mut(e, "params") {
+                        p.truncate(PRISM_C4_LAW);
+                    }
+                }
+                cut(e, PRISM_REVISION, &mut pro_mb, wh);
+            } else if kind == "limiter" {
+                if len > LIMITER_LAW_PARAM && num_at(params, LIMITER_LAW_PARAM) >= 0.5 / 16.0 {
+                    add_once(&mut l2, wh);
+                }
+                if len > LIMITER_LAW_PARAM {
+                    if let Some(Json::Array(p)) = get_mut(e, "params") {
+                        p.truncate(LIMITER_LAW_PARAM);
+                    }
+                }
+            } else if kind == "glowLeveler" {
+                cut(e, GLOW_CELL_LAW, &mut cell, wh);
+            } else if kind == "reeverb2" {
+                cut(e, REEVERB2_DIRECT_LAW, &mut direct, wh);
+            } else if kind == "quellDenoiser" {
+                if len > QUELL_NS1_LAW && num_at(params, QUELL_NS1_LAW) > 0.0 {
+                    add_once(&mut ns1, wh);
+                    if let Some(Json::Array(p)) = get_mut(e, "params") {
+                        p.truncate(QUELL_NS1_LAW);
+                    }
+                }
+                cut(e, QUELL_ZERO_LAW, &mut zero, wh);
+            }
+        });
+        let lines: &[(&[String], &str)] = &[
+            (&saturn, "Ember's Saturn styles play their earlier measured characters (not the reference's): {0}"),
+            (&pro_mb, "Prism Multiband's Pro-MB band law plays its measured detector: {0}"),
+            (&l2, "The Limiter's L2 law (the Waves L2 stand-in) plays as the classic Limiter: {0}"),
+            (&cell, "Glow Leveler's cell law (the Waves CLA-2A stand-in) plays as its Opto voicing: {0}"),
+            (&direct, "Reeverb 2's measured direct sound (the Waves TrueVerb stand-in) is left out: {0}"),
+            (&zero, "Quell's zero law (the Waves NS1 stand-in) is left out: its lowest Amount settings play the matched engine: {0}"),
+            (&c4, "Prism Multiband's C4 law (the Waves C4 stand-in) plays as Prism's own engine: {0}"),
+            (&ns1, "Quell's NS1 law (the Waves NS1 stand-in) plays the matched engine: {0}"),
+            (&c6, "Prism Multiband's floating bands (the Waves C6 stand-in) are left out: {0}"),
+        ];
+        for (names, text) in lines {
+            if !names.is_empty() {
+                lost.push(Loss { text, detail: list_of(names), sound: true });
+            }
+        }
+    }
+
+    // Apex/Sentry/Spiral hidden revisions.
+    {
+        let mut apex_laws: Vec<String> = Vec::new();
+        let mut sentry_laws: Vec<String> = Vec::new();
+        let mut spiral_rate: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            let kind = str_of(e.get("kind")).to_owned();
+            let at = |i: usize| -> f32 {
+                if i < params.len() { f_at(params, i) } else { 0.0 }
+            };
+            let cut_from = |e: &mut Json, from: usize| {
+                if let Some(Json::Array(p)) = get_mut(e, "params") {
+                    if p.len() > from {
+                        p.truncate(from);
+                    }
+                }
+            };
+            if kind == "apexLimiter" {
+                if at(APEX_PREVISION) >= 0.5 {
+                    add_once(&mut apex_laws, wh);
+                }
+                cut_from(e, APEX_PREVISION);
+            } else if kind == "sentryGate" {
+                if at(SENTRY_REVISION) >= 0.5 {
+                    add_once(&mut sentry_laws, wh);
+                }
+                cut_from(e, SENTRY_REVISION);
+            } else if kind == "spiralEcho" {
+                if at(SPIRAL_RATE_LAW) >= 0.5 && at(SPIRAL_LAW) >= 0.5 {
+                    add_once(&mut spiral_rate, wh);
+                }
+                cut_from(e, SPIRAL_RATE_LAW);
+            }
+        });
+        if !apex_laws.is_empty() {
+            lost.push(Loss { text: "Apex Limiter's styles play their earlier fitted laws (not the reference's): {0}", detail: list_of(&apex_laws), sound: true });
+        }
+        if !sentry_laws.is_empty() {
+            lost.push(Loss { text: "Sentry Gate plays its earlier measured gate (not the reference's): {0}", detail: list_of(&sentry_laws), sound: true });
+        }
+        if !spiral_rate.is_empty() {
+            lost.push(Loss { text: "Spiral Echo's Measured loop plays its earlier phase at sample rates other than 48 kHz: {0}", detail: list_of(&spiral_rate), sound: true });
+        }
+    }
+
+    // Valhalla/Waves hidden laws.
+    {
+        let mut horizon_laws: Vec<String> = Vec::new();
+        let mut nebula_tone: Vec<String> = Vec::new();
+        let mut orbit_laws: Vec<String> = Vec::new();
+        let mut ren_law: Vec<String> = Vec::new();
+        let mut splice: Vec<String> = Vec::new();
+        let mut waves_tune: Vec<String> = Vec::new();
+        let mut vox_law: Vec<String> = Vec::new();
+        let mut api_law: Vec<String> = Vec::new();
+        let mut channel_eq: Vec<String> = Vec::new();
+        let mut bass_law: Vec<String> = Vec::new();
+        let mut vitamin: Vec<String> = Vec::new();
+        let mut rvox_type: Vec<String> = Vec::new();
+        let mut rch_gate: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            let kind = str_of(e.get("kind")).to_owned();
+            fn cut(e: &mut Json, from: usize, list: &mut Vec<String>, wh: &str) {
+                let Some(Json::Array(params)) = e.get("params") else { return };
+                if params.len() <= from {
+                    return;
+                }
+                if params[from..].iter().any(|p| jnum(p) as f32 != 0.0) {
+                    add_once(list, wh);
+                }
+                if let Some(Json::Array(p)) = get_mut(e, "params") {
+                    p.truncate(from);
+                }
+            }
+            match kind.as_str() {
+                "horizon" => {
+                    let law_on = params.len() > HORIZON_ENGINE_LAW && f_at(params, HORIZON_ENGINE_LAW) >= 0.5;
+                    if law_on {
+                        cut(e, HORIZON_REVISION, &mut horizon_laws, wh);
+                    } else if params.len() > HORIZON_REVISION {
+                        if let Some(Json::Array(p)) = get_mut(e, "params") {
+                            p.truncate(HORIZON_REVISION);
+                        }
+                    }
+                }
+                "nebula" => cut(e, NEBULA_TONE_LAW, &mut nebula_tone, wh),
+                "orbit" => cut(e, ORBIT_SM_LAW, &mut orbit_laws, wh),
+                "compressor" => {
+                    let on = |i: usize| -> bool { params.len() > i && f_at(params, i) >= 0.5 };
+                    if on(COMPRESSOR_VOX_LAW) {
+                        add_once(&mut vox_law, wh);
+                    }
+                    if on(COMPRESSOR_API_LAW) {
+                        add_once(&mut api_law, wh);
+                    }
+                    if on(COMPRESSOR_CHANNEL_LAW) {
+                        add_once(&mut channel_eq, wh);
+                    }
+                    if on(COMPRESSOR_RVOX_TYPE) {
+                        add_once(&mut rvox_type, wh);
+                    }
+                    if on(COMPRESSOR_RCH_GATE) {
+                        add_once(&mut rch_gate, wh);
+                    }
+                    if on(COMPRESSOR_REN_LAW)
+                        || !(on(COMPRESSOR_VOX_LAW) || on(COMPRESSOR_API_LAW) || on(COMPRESSOR_CHANNEL_LAW) || on(COMPRESSOR_RVOX_TYPE) || on(COMPRESSOR_RCH_GATE))
+                    {
+                        cut(e, COMPRESSOR_REN_LAW, &mut ren_law, wh);
+                    } else if params.len() > COMPRESSOR_REN_LAW {
+                        if let Some(Json::Array(p)) = get_mut(e, "params") {
+                            p.truncate(COMPRESSOR_REN_LAW);
+                        }
+                    }
+                }
+                "flLowLifter" => cut(e, LOWLIFTER_BASS_LAW, &mut bass_law, wh),
+                "aether" => cut(e, AETHER_VIT_LAW, &mut vitamin, wh),
+                "geminiDoubler" => cut(e, GEMINI_SPLICE_LAW, &mut splice, wh),
+                "lynxTune" => cut(e, LYNXTUNE_WAVES_LAW, &mut waves_tune, wh),
+                _ => {}
+            }
+        });
+        let lines: &[(&[String], &str)] = &[
+            (&horizon_laws, "Horizon plays its earlier reverb and echo modes (not the ValhallaFutureVerb laws): {0}"),
+            (&nebula_tone, "Nebula's classic modes play without the ValhallaSupermassive tone: {0}"),
+            (&orbit_laws, "Orbit plays its own voices and levels (not the ValhallaSpaceModulator laws): {0}"),
+            (&ren_law, "Compressor's Renaissance law (the Waves Renaissance Compressor stand-in) plays as its vintage voicing: {0}"),
+            (&splice, "Gemini Doubler's splice law (the Waves Doubler stand-in) plays its measured read head: {0}"),
+            (&waves_tune, "LYNX Tune's Waves Tune Real-Time law is left out (the uncorrected sound is re-synthesised): {0}"),
+            (&vox_law, "Compressor's Vox law (the Waves Renaissance Vox stand-in) plays as the plain Compressor: {0}"),
+            (&api_law, "Compressor's bus law (the Waves API-2500 stand-in) plays as the plain Compressor: {0}"),
+            (&channel_eq, "Compressor's channel EQ (the Waves RChannel stand-in) is left out: {0}"),
+            (&rvox_type, "Compressor's RVox type (the Waves RChannel stand-in) plays the Renaissance law's own curve: {0}"),
+            (&rch_gate, "Compressor's gate (the Waves RChannel stand-in) is left out: {0}"),
+            (&bass_law, "Low Lifter's bass law (the Waves MaxxBass and Renaissance Bass stand-ins) plays as Low Lifter: {0}"),
+            (&vitamin, "Aether's Vitamin law (the Waves Vitamin stand-in) plays Aether's own enhancer: {0}"),
+        ];
+        for (names, text) in lines {
+            if !names.is_empty() {
+                lost.push(Loss { text, detail: list_of(names), sound: true });
+            }
+        }
+    }
+
+    // Notes on audio-clip channels (the clipNotes190lq mark).
+    {
+        let mut fl: Vec<String> = Vec::new();
+        let mut played: Vec<bool> = Vec::new();
+        if let Some(Json::Array(patterns)) = root.get("patterns") {
+            for p in patterns {
+                if let Some(Json::Array(notes)) = p.get("notes") {
+                    for n in notes {
+                        if let Json::Array(f) = n {
+                            if f.len() > 2 {
+                                let c = jint(&f[2]);
+                                if (0..4096).contains(&c) {
+                                    if played.len() <= c as usize {
+                                        played.resize(c as usize + 1, false);
+                                    }
+                                    played[c as usize] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let marked = drop_key(root, "clipNotes190lq");
+        for_each_channel_mut(root, &mut |c, i| {
+            if str_of(c.get("instrument")) != "audioClip" {
+                return;
+            }
+            let mut legacy = !marked;
+            if let Some(sampler) = sampler_mut(c) {
+                legacy = drop_key(sampler, "clipNoteLegacy") || legacy;
+            }
+            if !legacy && i < played.len() && played[i] {
+                fl.push(channel_name(c, i));
+            }
+        });
+        if !fl.is_empty() {
+            lost.push(Loss { text: "Notes on audio clip channels play cut at each note's end and at the clip's own pitch: {0}", detail: list_of(&fl), sound: true });
+        }
+    }
+
+    // ARA edits and polyphonic note edits play unedited.
+    {
+        let mut edited: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if drop_key(c, "ara") {
+                edited.push(channel_name(c, i));
+            }
+        });
+        for_each_effect_mut(root, &mut |e, wh| {
+            if drop_key(e, "ara") {
+                edited.push(wh.to_owned());
+            }
+        });
+        drop_key(root, "araDocuments");
+        if !edited.is_empty() {
+            lost.push(Loss { text: "Audio clips edited in an ARA plugin (Melodyne...) play without those edits: {0}", detail: list_of(&edited), sound: false });
+        }
+    }
+    {
+        let mut edited: Vec<String> = Vec::new();
+        for_each_channel_mut(root, &mut |c, i| {
+            if drop_key(c, "polyEdit") {
+                edited.push(channel_name(c, i));
+            }
+        });
+        if !edited.is_empty() {
+            lost.push(Loss { text: "Audio clips with notes edited in the polyphonic note editor play without those edits: {0}", detail: list_of(&edited), sound: false });
+        }
+    }
+
+    // The Current mixer track; the window layout saved with the project.
+    {
+        let names: Vec<String> = match root.get("mixer") {
+            Some(Json::Array(mixer)) => (0..mixer.len()).map(|t| insert_name(&Json::Array(mixer.clone()), t)).collect(),
+            _ => Vec::new(),
+        };
+        let mut current: Vec<String> = Vec::new();
+        if let Some(Json::Array(mixer)) = get_mut(root, "mixer") {
+            for (t, track) in mixer.iter_mut().enumerate() {
+                if track.is_object() && track.get("current").is_some_and(jbool) {
+                    add_once(&mut current, &names[t]);
+                    drop_key(track, "current");
+                }
+            }
+        }
+        if !current.is_empty() {
+            lost.push(Loss { text: "The Current mixer track shows as an ordinary insert: its effects no longer process the selected track: {0}", detail: list_of(&current), sound: true });
+        }
+        if drop_key(root, "windowLayout") {
+            lost.push(Loss { text: "The window layout saved with the project is not restored", detail: String::new(), sound: false });
+        }
+    }
+
+    // Effector's Kilohearts laws (round 190nb's five).
+    {
+        let mut khs_laws: Vec<String> = Vec::new();
+        for_each_effect_mut(root, &mut |e, wh| {
+            let Some(Json::Array(params)) = e.get("params") else { return };
+            if str_of(e.get("kind")) != "effector" || params.len() <= KHS_LAW_PARAM {
+                return;
+            }
+            if khs_law_of(num_at(params, KHS_LAW_PARAM)) != KhsLaw::None {
+                add_once(&mut khs_laws, wh);
+            }
+            if let Some(Json::Array(p)) = get_mut(e, "params") {
+                p.truncate(KHS_LAW_PARAM);
+            }
+        });
+        if !khs_laws.is_empty() {
+            lost.push(Loss { text: "Effector's Kilohearts laws (the Ring Mod, Reverser, Resonator, Phase Distortion and Shaper stand-ins) play Effector's own algorithm: {0}", detail: list_of(&khs_laws), sound: true });
+        }
+    }
+
+    // Launched pattern clips play without their pattern's events.
+    {
+        let mut launched_events: Vec<String> = Vec::new();
+        let patterns_snapshot = root.get("patterns").cloned();
+        let grid_clips = root
+            .get("clipGrid")
+            .and_then(|g| g.get("clips"))
+            .and_then(|c| match c {
+                Json::Array(a) => Some(a.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for s in &grid_clips {
+            let Some(clip) = s.get("clip") else { continue };
+            let clip_list: Vec<&Json> = match clip {
+                Json::Array(items) if matches!(items.first(), Some(Json::Array(_))) => items.iter().collect(),
+                Json::Array(_) => vec![clip],
+                _ => continue,
+            };
+            for one in clip_list {
+                let Json::Array(c) = one else { continue };
+                if c.len() >= 4 && (c.len() < 6 || jint(&c[5]) == 0) {
+                    let pattern = jint(&c[0]);
+                    if pattern < 0 {
+                        continue;
+                    }
+                    if let Some(p) = patterns_snapshot
+                        .as_ref()
+                        .and_then(|ps| ps.get_index(pattern as usize))
+                    {
+                        if let Some(Json::Array(lanes)) = p.get("events") {
+                            if !lanes.is_empty() {
+                                let nm = if str_of(p.get("name")).is_empty() {
+                                    format!("#{}", pattern + 1)
+                                } else {
+                                    format!("\"{}\"", str_of(p.get("name")))
+                                };
+                                add_once(&mut launched_events, &nm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !launched_events.is_empty() {
+            lost.push(Loss { text: "Launched pattern clips play without their pattern's events (recorded knob moves): {0}", detail: list_of(&launched_events), sound: true });
+        }
+    }
+}
+
+pub(crate) fn to_release_0128(root: &mut Json, lost: &mut Losses) {
+    let mut level_automation = false;
+    if let Some(Json::Array(automations)) = root.get("automations") {
+        for a in automations {
+            if let Some(Json::Array(t)) = a.get("target") {
+                if !t.is_empty() {
+                    let kind = jstr(&t[0]);
+                    if kind == "mixerVolume" || kind == "mixerPan" || kind == "mixerSend" || kind == "vcaLevel" {
+                        level_automation = true;
+                    }
+                }
+            }
+        }
+    }
+    if drop_key(root, "mixerLevelPdc190hq") && level_automation {
+        lost.push(Loss {
+            text: "Mixer \u{203a} Plugin delay compensation \u{203a} \"Compensate fader and route automations too\" is not in this release: that automation plays a little early behind plugins with latency",
+            detail: String::new(),
+            sound: true,
+        });
+    }
+    let mut markers = 0i64;
+    if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+        for a in automations.iter_mut() {
+            if a.is_object() && drop_key(a, "tempoMarkers") {
+                if let Some(Json::Array(points)) = a.get("points") {
+                    markers += (points.len() as i64 - 1).max(0);
+                }
+            }
+        }
+    }
+    if markers > 0 {
+        lost.push(Loss { text: "{0} tempo marker(s) on the ruler become a plain tempo automation clip (the tempo plays the same)", detail: markers.to_string(), sound: false });
+    }
+    let mut sidechain = false;
+    if let Some(Json::Array(mixer)) = root.get("mixer") {
+        for t in mixer {
+            if let Some(Json::Array(fx)) = t.get("effects") {
+                for e in fx {
+                    sidechain = sidechain
+                        || e.get("sidechain").map(jint).unwrap_or(-1) > 0
+                        || e.get("sidechain2").map(jint).unwrap_or(-1) > 0;
+                }
+            }
+        }
+    }
+    if sidechain {
+        lost.push(Loss { text: "Side-chains are not lined up with plugin delay compensation in this release: behind plugins with latency, ducking may be a few milliseconds off", detail: String::new(), sound: true });
+    }
+    to_release_0128_from_rollup_030(root, lost);
+}
+
+fn to_release_0127(root: &mut Json, lost: &mut Losses) {
+    flatten_effects(
+        root,
+        &["anvilBus"],
+        "Anvil Bus is not in this release: it becomes a switched-off Utility in its slot, and its automation does nothing ({0})",
+        lost,
+    );
+
+    // Channels.
+    {
+        let mut cut: Vec<String> = Vec::new();
+        let mut pads: Vec<String> = Vec::new();
+        let mut warp: Vec<String> = Vec::new();
+        let mut frozen: Vec<String> = Vec::new();
+        let mut beats: Vec<String> = Vec::new();
+        let mut soundfonts: Vec<String> = Vec::new();
+        let mut scales = false;
+        for_each_channel_mut(root, &mut |c, i| {
+            let name = channel_name(c, i);
+            let cut_hit = drop_key(c, "cutOthersOnly") | drop_key(c, "cutAtNoteEnd");
+            if cut_hit {
+                cut.push(name.clone());
+            }
+            scales = drop_key(c, "editorScale") || scales;
+            if drop_key(c, "simplePad") {
+                pads.push(name.clone());
+            }
+            if drop_key(c, "trackFreeze") {
+                frozen.push(name.clone());
+            }
+            if let Some(sampler) = sampler_mut(c) {
+                if drop_key(sampler, "warpModes") {
+                    warp.push(name.clone());
+                }
+                if jint(sampler.get("stretchMethod").unwrap_or(&Json::Null)) == 3 {
+                    beats.push(name.clone());
+                }
+            }
+            if str_of(c.get("instrument")) == "soundfont" {
+                soundfonts.push(name.clone());
+            }
+        });
+        if !cut.is_empty() {
+            lost.push(Loss { text: "Cut group modes (\"Cut others only\", \"Cut at the note's end\"): {0}", detail: list_of(&cut), sound: true });
+        }
+        if !pads.is_empty() {
+            lost.push(Loss { text: "Simple workflow pad settings (mode, tone, release, group): {0}", detail: list_of(&pads), sound: true });
+        }
+        if !warp.is_empty() {
+            lost.push(Loss { text: "Warp mode settings (Preserve, loop mode, grain sizes) go back to their defaults: {0}", detail: list_of(&warp), sound: true });
+        }
+        if !frozen.is_empty() {
+            lost.push(Loss { text: "Freeze Track: these channels play live again (the same sound, more CPU): {0}", detail: list_of(&frozen), sound: false });
+        }
+        if scales {
+            lost.push(Loss { text: "Plugin window sizes (Scale)", detail: String::new(), sound: false });
+        }
+        if drop_key(root, "beatsLaw190gx") && !beats.is_empty() {
+            lost.push(Loss { text: "Beats warping uses this release's older (Classic) law: {0}", detail: list_of(&beats), sound: true });
+        }
+        if drop_key(root, "sfModBase190he") && !soundfonts.is_empty() {
+            lost.push(Loss { text: "Soundfont modulation knobs centre at this release's older value: {0}", detail: list_of(&soundfonts), sound: true });
+        }
+    }
+
+    // Clips: groove (index 24) and envelopes (index 25) are new.
+    {
+        let mut grooves = 0i64;
+        let mut envelopes = 0i64;
+        for_each_clip_mut(root, &mut |clip| {
+            if clip.len() > 24 && jint(&clip[24]) != 0 {
+                grooves += 1;
+            }
+            if clip.len() > 25 && jint(&clip[25]) >= 0 {
+                envelopes += 1;
+            }
+            if clip.len() > 24 {
+                clip.truncate(24);
+            }
+        });
+        if drop_key(root, "clipEnvelopes") && envelopes > 0 {
+            lost.push(Loss { text: "{0} audio clip envelope(s): those clips play at their own level and pan", detail: envelopes.to_string(), sound: true });
+        }
+        if grooves > 0 {
+            lost.push(Loss { text: "{0} Playlist clip groove(s): those clips play straight", detail: grooves.to_string(), sound: true });
+        }
+    }
+
+    // Automation clips with several target links: 0.1.27 drives the first, 1:1.
+    {
+        let mut linked: Vec<String> = Vec::new();
+        if let Some(Json::Array(automations)) = get_mut(root, "automations") {
+            for a in automations.iter_mut() {
+                if !a.is_object() {
+                    continue;
+                }
+                let links = a.get("links").cloned();
+                let (link_count, formula) = match &links {
+                    Some(Json::Array(items)) if !items.is_empty() => {
+                        let f = match &items[0] {
+                            Json::Array(first) if first.len() >= 5 => jstr(&first[4]).to_owned(),
+                            _ => String::new(),
+                        };
+                        (items.len(), f)
+                    }
+                    _ => (0, String::new()),
+                };
+                if drop_key(a, "links") && (link_count > 1 || !formula.is_empty()) {
+                    linked.push(format!("\"{}\"", str_of(a.get("name"))));
+                }
+            }
+        }
+        if !linked.is_empty() {
+            lost.push(Loss { text: "Automation clips with several targets or a formula drive only their first target, 1:1: {0}", detail: list_of(&linked), sound: true });
+        }
+    }
+
+    // The song.
+    if has(root, "beatUnit") {
+        let unit = jint(root.get("beatUnit").unwrap());
+        drop_key(root, "beatUnit");
+        lost.push(Loss { text: "The time signature's beat unit: n/{0} becomes n/4", detail: unit.to_string(), sound: true });
+    }
+    if drop_key(root, "linkTracksToMixer") {
+        lost.push(Loss { text: "\"Link Playlist tracks to mixer tracks\" (a setting)", detail: String::new(), sound: false });
+    }
+    if drop_key(root, "midiGenerate") {
+        lost.push(Loss { text: "MIDI generator settings", detail: String::new(), sound: false });
+    }
+    if drop_key(root, "playlistRowHeight") {
+        lost.push(Loss { text: "The Playlist's row height", detail: String::new(), sound: false });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API (C++ `releases` / `forRelease` / `copyName`)
+// ---------------------------------------------------------------------------
+
+struct Step {
+    release: &'static str,
+    apply: fn(&mut Json, &mut Losses),
+}
+
+// newest first: a copy for release R runs every step down to R's
+const STEPS: &[Step] = &[
+    Step { release: "0.1.33", apply: to_release_0133 },
+    Step { release: "0.1.32", apply: to_release_0132 },
+    Step { release: "0.1.31", apply: to_release_0131 },
+    Step { release: "0.1.30", apply: to_release_0130 },
+    Step { release: "0.1.28", apply: to_release_0128 },
+    Step { release: "0.1.27", apply: to_release_0127 },
+];
+
+/// The releases a copy can be saved for, newest first.
+pub fn releases() -> Vec<&'static str> {
+    STEPS.iter().map(|s| s.release).collect()
+}
+
+
+/// A saved clip's kind and channel/automation index. The Playlist form is an array whose 6th and
+/// 7th items hold them; the clip grid wraps the same array as `{"slot": n, "clip": [...]}`.
+fn clip_kind_index(c: &Json) -> Option<(i64, i32)> {
+    match c {
+        Json::Array(a) if a.len() >= 7 => Some((jint(&a[5]), jint(&a[6]) as i32)),
+        Json::Object(_) => c.get("clip").and_then(clip_kind_index),
+        _ => None,
+    }
+}
+
+/// How many lanes of `o` play automation `index`.
+fn lane_uses(o: &Json, index: i32) -> i32 {
+    match o.get("lanes") {
+        Some(Json::Array(lanes)) => lanes
+            .iter()
+            .filter(|l| matches!(l, Json::Array(a) if a.first().map(|x| jint(x) as i32) == Some(index)))
+            .count() as i32,
+        _ => 0,
+    }
+}
+
+fn clip_uses(clips: &[Json], index: i32) -> i32 {
+    clips
+        .iter()
+        .filter(|c| matches!(clip_kind_index(c), Some((2, a)) if a == index))
+        .count() as i32
+}
+
+/// `takecleanup::automationUses` on the document: clips of every list and lanes that play `index`.
+fn automation_uses(root: &Json, index: i32) -> i32 {
+    let mut uses = 0;
+    if let Some(Json::Array(clips)) = root.get("playlist") {
+        uses += clip_uses(clips, index);
+    }
+    if let Some(Json::Array(arrangements)) = root.get("arrangements") {
+        for a in arrangements {
+            if let Some(Json::Array(clips)) = a.get("clips") {
+                uses += clip_uses(clips, index);
+            }
+        }
+    }
+    if let Some(Json::Array(rows)) = root.get("clipGrid").and_then(|g| g.get("clips")) {
+        for row in rows {
+            if let Some(c) = row.get("clip") {
+                uses += clip_uses(std::slice::from_ref(c), index);
+            }
+        }
+    }
+    if let Some(Json::Array(tracks)) = root.get("playlistTracks") {
+        for t in tracks {
+            uses += lane_uses(t, index);
+            if let Some(Json::Array(versions)) = t.get("versions") {
+                for v in versions {
+                    uses += lane_uses(v, index);
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(rows)) = root.get("playlistTrackVersions") {
+        for r in rows {
+            if let Some(Json::Array(versions)) = r.get("versions") {
+                for v in versions {
+                    uses += lane_uses(v, index);
+                }
+            }
+        }
+    }
+    uses
+}
+
+/// A lane list without automation `index`; the later ones follow the renumbering.
+fn renumber_lanes(o: &mut Json, index: i32) {
+    let Some(Json::Array(lanes)) = get_mut(o, "lanes") else { return };
+    lanes.retain(|l| !matches!(l, Json::Array(a) if a.first().map(|x| jint(x) as i32) == Some(index)));
+    for l in lanes.iter_mut() {
+        if let Json::Array(a) = l {
+            if let Some(first) = a.first_mut() {
+                let n = jint(first) as i32;
+                if n > index {
+                    *first = Json::Number((n - 1) as f64);
+                }
+            }
+        }
+    }
+}
+
+/// A clip after automation `index` went: its own automation clips are gone (the caller keeps them
+/// out), the later indices follow.
+fn renumber_clip(c: &mut Json, index: i32) {
+    match c {
+        Json::Array(a) if a.len() >= 7 => {
+            if jint(&a[5]) == 2 {
+                let n = jint(&a[6]) as i32;
+                if n > index {
+                    a[6] = Json::Number((n - 1) as f64);
+                }
+            }
+        }
+        Json::Object(_) => {
+            if let Some(inner) = get_mut(c, "clip") {
+                renumber_clip(inner, index);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clean_clip_list(clips: &mut Vec<Json>, index: i32) {
+    clips.retain(|c| !matches!(clip_kind_index(c), Some((2, a)) if a == index));
+    for c in clips.iter_mut() {
+        renumber_clip(c, index);
+    }
+}
+
+fn clean_version_clips(o: &mut Json, index: i32) {
+    if let Some(Json::Array(clips)) = get_mut(o, "clips") {
+        clean_clip_list(clips, index);
+    }
+}
+
+/// `Song::remove_automation` on the document: the automation goes, with its automation clips,
+/// its lanes and its pattern notes, and the later indices follow.
+fn remove_automation(root: &mut Json, index: i32) {
+    if let Some(Json::Array(list)) = get_mut(root, "automations") {
+        if index >= 0 && (index as usize) < list.len() {
+            list.remove(index as usize);
+        }
+    }
+    if let Some(Json::Array(patterns)) = get_mut(root, "patterns") {
+        for p in patterns {
+            let Some(Json::Array(notes)) = get_mut(p, "autoNotes") else { continue };
+            notes.retain(|n| !matches!(n, Json::Array(a) if a.len() > 2 && jint(&a[2]) as i32 == index));
+            for n in notes.iter_mut() {
+                if let Json::Array(a) = n {
+                    if a.len() > 2 {
+                        let c = jint(&a[2]) as i32;
+                        if c > index {
+                            a[2] = Json::Number((c - 1) as f64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+        for t in tracks {
+            renumber_lanes(t, index);
+            if let Some(Json::Array(versions)) = get_mut(t, "versions") {
+                for v in versions {
+                    renumber_lanes(v, index);
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(rows)) = get_mut(root, "playlistTrackVersions") {
+        for r in rows {
+            if let Some(Json::Array(versions)) = get_mut(r, "versions") {
+                for v in versions {
+                    renumber_lanes(v, index);
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(clips)) = get_mut(root, "playlist") {
+        clean_clip_list(clips, index);
+    }
+    if let Some(Json::Array(arrangements)) = get_mut(root, "arrangements") {
+        for a in arrangements {
+            clean_version_clips(a, index);
+        }
+    }
+    if let Some(grid) = get_mut(root, "clipGrid") {
+        if let Some(Json::Array(rows)) = get_mut(grid, "clips") {
+            rows.retain(|r| !matches!(r.get("clip"), Some(c) if matches!(clip_kind_index(c), Some((2, a)) if a == index)));
+            for r in rows.iter_mut() {
+                if let Some(c) = get_mut(r, "clip") {
+                    renumber_clip(c, index);
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+        for t in tracks {
+            if let Some(Json::Array(versions)) = get_mut(t, "versions") {
+                for v in versions {
+                    clean_version_clips(v, index);
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(rows)) = get_mut(root, "playlistTrackVersions") {
+        for r in rows {
+            if let Some(Json::Array(versions)) = get_mut(r, "versions") {
+                for v in versions {
+                    clean_version_clips(v, index);
+                }
+            }
+        }
+    }
+}
+
+/// Cuts one version list to its active entry, collecting the curves of the others.
+fn cut_versions(o: &mut Json, key: &str, active: i64, dropped: &mut i64, curves: &mut Vec<i32>) -> bool {
+    let Some(Json::Array(versions)) = get_mut(o, key) else { return false };
+    if versions.is_empty() {
+        return false;
+    }
+    let active = active.clamp(0, versions.len() as i64 - 1) as usize;
+    for (v, ver) in versions.iter().enumerate() {
+        if v == active {
+            continue;
+        }
+        *dropped += 1;
+        if let Some(Json::Array(lanes)) = ver.get("lanes") {
+            for l in lanes {
+                if let Json::Array(a) = l {
+                    if let Some(first) = a.first() {
+                        curves.push(jint(first) as i32);
+                    }
+                }
+            }
+        }
+    }
+    let keep = versions[active].clone();
+    *versions = vec![keep];
+    true
+}
+
+/// Keeps each Playlist track's active version only (the others are newer than every release a
+/// copy is for). The row is `{"active": n, "arrangement": n, "versions": [...]}`; the port's own
+/// serializer embeds them in `playlistTracks` as `versions` with `activeVersion`. The curves only
+/// the dropped versions' lanes played are removed from the document, like the C++'s
+/// `trackversions::keepActiveOnly` (`Song::remove_automation`).
+fn keep_active_versions(root: &mut Json) -> i64 {
+    let mut dropped = 0i64;
+    let mut curves: Vec<i32> = Vec::new();
+    if let Some(Json::Array(rows)) = get_mut(root, "playlistTrackVersions") {
+        for row in rows.iter_mut() {
+            let active = row.get("active").map(jint).unwrap_or(0);
+            if cut_versions(row, "versions", active, &mut dropped, &mut curves) {
+                set_key(row, "active", Json::Number(0.0));
+                set_key(row, "arrangement", Json::Number(0.0));
+            }
+        }
+    }
+    if let Some(Json::Array(tracks)) = get_mut(root, "playlistTracks") {
+        for t in tracks.iter_mut() {
+            let active = t.get("activeVersion").map(jint).unwrap_or(0);
+            if cut_versions(t, "versions", active, &mut dropped, &mut curves) {
+                set_key(t, "activeVersion", Json::Number(0.0));
+                set_key(t, "versionArrangement", Json::Number(0.0));
+            }
+        }
+    }
+    curves.sort();
+    curves.dedup();
+    for a in curves.into_iter().rev() {
+        if a < 0 {
+            continue;
+        }
+        let count = root.get("automations").and_then(Json::as_array).map(|l| l.len()).unwrap_or(0) as i32;
+        if a < count && automation_uses(root, a) == 0 {
+            remove_automation(root, a);
+        }
+    }
+    dropped
+}
+
+/// The copy of `project_json` for release `release` (one of `releases()`).
+pub fn copy_for_release_json(project_json: &str, release: &str) -> Copy {
+    let mut copy = Copy::default();
+    if !releases().contains(&release) {
+        copy.error = format!("no such release: {release}");
+        return copy;
+    }
+    let Some(mut root) = json_parse(project_json) else {
+        copy.error = "not a project".to_owned();
+        return copy;
+    };
+    if !root.is_object() {
+        copy.error = "not a project".to_owned();
+        return copy;
+    }
+    let from = str_of(root.get("savedBy")).to_owned();
+
+    // round 190pe (P20): track versions are newer than every release a copy is for. Each track
+    // keeps the version it plays; the document is already the song, so the rows are cut directly.
+    if has(&root, "playlistTrackVersions") {
+        let dropped = keep_active_versions(&mut root);
+        if dropped > 0 {
+            copy.lost.push(Loss {
+                text: "{0} track version(s) that are not active are left out: each track keeps the version it plays",
+                detail: dropped.to_string(),
+                sound: false,
+            });
+        }
+    }
+
+    for step in STEPS {
+        (step.apply)(&mut root, &mut copy.lost);
+        if release == step.release {
+            break;
+        }
+    }
+    // stamped as that release's own file; where it came from, for us
+    set_key(&mut root, "savedBy", Json::String(release.to_owned()));
+    if !from.is_empty() {
+        set_key(&mut root, "copiedFrom", Json::String(from));
+    }
+    copy.json = json_write(&root);
+    copy.ok = true;
+    copy
+}

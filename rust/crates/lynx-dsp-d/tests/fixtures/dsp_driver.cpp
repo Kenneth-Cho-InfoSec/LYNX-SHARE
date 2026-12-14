@@ -6,13 +6,30 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
+namespace lynx::pocket
+{
+std::string multiFxParamText (int param, float v);
+const char* multiFxAxisName (int kind, bool yAxis) noexcept;
+std::string reverbClassicParamText (int param, float v);
+std::string reverb2ParamText (int param, float v);
+std::string reverbParamText (int param, float v);
+} // namespace lynx::pocket
+
+#include "core/FruityPhaser.h"
+
 #include "core/ApexLimiter.h"
+#include "core/Effects.h"
+#include "core/MixSuite.h"
 #include "core/ChorusFx.h"
 #include "core/ConvolverFx.h"
+#include "core/ChannelMiscFx.h"
 #include "core/Crossfader.h"
+#include "core/DelphiMath.h"
 #include "core/FastMath.h"
+#include "core/IlFxKit.h"
 #include "core/FixedBlock.h"
 #include "core/HostSlide.h"
 #include "core/IldspMath.h"
@@ -55,6 +72,14 @@ std::vector<float> probeR(int n)
         v.push_back(x);
     }
     return v;
+}
+
+// Same encoding as push_text in tests/parity.rs: length, then byte values.
+void pushText(std::vector<float>& out, const std::string& text)
+{
+    out.push_back((float) text.size());
+    for (unsigned char c : text)
+        out.push_back((float) c);
 }
 
 void emit(const char* name, const std::vector<float>& v, float tol = 0.0f, const char* basis = "cpp", int stride = 1)
@@ -104,6 +129,54 @@ int main()
             out.push_back((float) lynx::fastmath::pow(0.1 + (double) i * 0.07, d));
         }
         emit("dsp.fast_math", out, 1e-6f);
+    }
+
+    // Delphi run-time math (dmath)
+    {
+        std::vector<float> out;
+        for (int i = 0; i < 64; ++i)
+        {
+            const double x = (double) i * 0.031 - 0.9;
+            const double b = 0.1 + (double) i * 0.07;
+            out.push_back((float) lynx::dmath::exp(x));
+            out.push_back((float) lynx::dmath::ln(b));
+            double s = 0, c = 0;
+            lynx::dmath::sinCos(x, s, c);
+            out.push_back((float) s);
+            out.push_back((float) c);
+            out.push_back((float) lynx::dmath::sin(x));
+            out.push_back((float) lynx::dmath::cos(x));
+            out.push_back((float) lynx::dmath::expm1(x * 0.25));
+            out.push_back((float) lynx::dmath::intPower(0.9 + (double) i * 0.01, i - 5));
+            out.push_back((float) lynx::dmath::power(b, x));
+            out.push_back((float) lynx::dmath::sinh(x));
+            out.push_back((float) lynx::dmath::tanh(x));
+        }
+        emit("dsp.delphi_math", out, 1e-6f);
+    }
+
+    // IL shared kit: CRT float math and the cookbook biquad
+    {
+        std::vector<float> out;
+        for (int i = 0; i < 64; ++i)
+        {
+            const float x = (float) i * 0.031f - 0.9f;
+            const float y = (float) i * 0.017f - 0.5f;
+            out.push_back(lynx::ilfx::powfCrt(0.2f + std::fabs(x), y));
+            out.push_back(lynx::ilfx::expfCrt(x));
+            out.push_back(lynx::ilfx::sinfCrt(x * 3.0f));
+            out.push_back(lynx::ilfx::cosfCrt(x * 3.0f));
+            out.push_back(lynx::ilfx::tanfCrt(x * 0.5f));
+            float s = 0, c = 0;
+            lynx::ilfx::sinCosK(x, s, c);
+            out.push_back(s);
+            out.push_back(c);
+        }
+        lynx::ilfx::LpBiquadT<lynx::ilfx::PlainCrt> bq;
+        bq.design(1000.0f, 0.7f, 48000.0f);
+        for (float v : probe(64))
+            out.push_back(bq.tick(v));
+        emit("dspb.il_fx_kit", out, 1e-6f);
     }
 
     // crossfader
@@ -246,6 +319,7 @@ int main()
             out.push_back(r[(std::size_t) i]);
         }
         emit("dsp.plate_reverb", out, 0.0f);
+        emit("dspb.plate_reverb", out, 0.0f);
     }
 
     // STFT
@@ -306,6 +380,24 @@ int main()
             out.push_back((float) (int) lynx::layoutstyle::fromComboId(lynx::layoutstyle::comboId(s)));
         }
         emit("dsp.layout_style", out, 0.0f);
+    }
+
+    // channel misc: the time-knob scale and the chord map reader
+    {
+        std::vector<float> out;
+        for (int v : {0, 1, 64, 256, 512, 1024, 2048, 4096})
+            out.push_back((float) lynx::channelmisc::flTimeKnobBeats(v));
+        for (double b : {0.0, 0.25, 1.0, 3.5, 12.0})
+            out.push_back((float) lynx::channelmisc::flTimeKnobValue(b));
+        const std::string map = "header\nMajor, maj, 0, 4, 7\nMinor, min, 0, 3, 7\nSus4, sus4, 0, 5, 7\nbad, bad, x\n";
+        for (int i : {0, 1, 2, 3, 4})
+        {
+            const auto chord = lynx::channelmisc::chordFromFlMap(map, i);
+            out.push_back((float) chord.size());
+            for (int x : chord)
+                out.push_back((float) x);
+        }
+        emit("fx.channel_misc", out, 0.0f);
     }
 
     // host slide
@@ -516,6 +608,142 @@ int main()
             for (int i = 0; i < lynx::crossfader::crossfaderTableSize; i += 32)
                 out.push_back(row[(std::size_t) i]);
         emit("tables.crossfader", out, 0.0f);
+    }
+
+    // MixSuite / Pocket engines through the public effect factories. The Rust
+    // cases in tests/parity.rs use the same parameters and the same probe pair.
+    {
+        auto run = [](const char* name, lynx::EffectKind kind, bool defaults) {
+            lynx::EffectParams p {};
+            if (defaults)
+            {
+                const auto& info = lynx::effectInfo(kind);
+                for (std::size_t i = 0; i < info.params.size() && i < p.size(); ++i)
+                    p[i] = info.params[i].defaultValue;
+            }
+            else
+            {
+                for (auto& x : p)
+                    x = 0.5f;
+            }
+            auto e = lynx::makeEffect(kind);
+            e->prepare(48000.0);
+            auto l = probe(256), r = probeR(256);
+            e->process(l.data(), r.data(), 256, p, 120.0);
+            std::vector<float> out;
+            for (int i = 0; i < 256; ++i)
+            {
+                out.push_back(l[(std::size_t) i]);
+                out.push_back(r[(std::size_t) i]);
+            }
+            emit(name, out, 1e-6f);
+        };
+        run("dsp.glow", lynx::EffectKind::glowLeveler, true);
+        run("dsp.hush", lynx::EffectKind::hushDeEsser, true);
+        run("dsp.fruity_multiband", lynx::EffectKind::fruityMultiband, true);
+        run("dsp.dynamics_sentry", lynx::EffectKind::sentryGate, true);
+        run("fx.pocket_fx_distortion", lynx::EffectKind::pocketDistortion, false);
+        run("fx.pocket_fx_limiter_classic", lynx::EffectKind::pocketLimiterClassic, false);
+        run("fx.pocket_fx_limiter", lynx::EffectKind::pocketLimiter, false);
+        run("fx.pocket_fx_leveller", lynx::EffectKind::pocketLeveller, false);
+        run("fx.pocket_fx_gate", lynx::EffectKind::pocketGate, false);
+        run("fx.pocket_fx_trance_delay", lynx::EffectKind::pocketTranceDelay, false);
+        run("fx.pocket_fx_tape_delay", lynx::EffectKind::pocketTapeDelay, false);
+        run("fx.pocket_fx_a_autoduck", lynx::EffectKind::pocketAutoduck, false);
+        run("fx.pocket_fx_a_chorus", lynx::EffectKind::pocketChorus, false);
+        run("fx.pocket_fx_a_spacer", lynx::EffectKind::pocketSpacer, false);
+        run("fx.pocket_fx_a_stereoizer", lynx::EffectKind::pocketStereoizer, false);
+        run("fx.pocket_fx_b_wow_flutter", lynx::EffectKind::pocketWowFlutter, false);
+        run("fx.pocket_fx_b_phaser", lynx::EffectKind::pocketPhaser, false);
+        run("fx.pocket_fx_b_flanger", lynx::EffectKind::pocketFlanger, false);
+        run("fx.pocket_fx_b_tremolo", lynx::EffectKind::pocketTremolo, false);
+        run("fx.pocket_fx_c_waveshaper", lynx::EffectKind::pocketWaveshaper, false);
+        run("fx.pocket_fx_c_compressor", lynx::EffectKind::pocketCompressor, false);
+        run("fx.pocket_fx_c_spreader", lynx::EffectKind::pocketSpreader, false);
+        run("fx.pocket_fx_d_comb", lynx::EffectKind::pocketComb, false);
+        run("fx.pocket_fx_d_multiband", lynx::EffectKind::pocketMultiband, false);
+        run("fx.pocket_fx_d_tape_stop", lynx::EffectKind::pocketTapeStop, false);
+        run("fx.pocket_fx_e_eq", lynx::EffectKind::pocketEq, false);
+        run("fx.pocket_fx_e_graphic_eq", lynx::EffectKind::pocketGraphicEq, false);
+        run("fx.pocket_fx_e_filter", lynx::EffectKind::pocketFilter, false);
+    }
+
+    // Aether with its default parameters (the constructor takes them).
+    {
+        lynx::EffectParams p {};
+        const auto& info = lynx::effectInfo(lynx::EffectKind::aether);
+        for (std::size_t i = 0; i < info.params.size() && i < p.size(); ++i)
+            p[i] = info.params[i].defaultValue;
+        auto e = lynx::mixsuite::makeAether(&p);
+        e->prepare(48000.0);
+        auto l = probe(256), r = probeR(256);
+        e->process(l.data(), r.data(), 256, p, 120.0);
+        std::vector<float> out;
+        for (int i = 0; i < 256; ++i)
+        {
+            out.push_back(l[(std::size_t) i]);
+            out.push_back(r[(std::size_t) i]);
+        }
+        emit("dsp.aether", out, 1e-6f);
+    }
+
+    // Pocket MultiFX parameter texts (PocketMultiFx.cpp)
+    {
+        std::vector<float> out;
+        const float values[] { 0.0f, 0.25f, 0.333332986f, 0.5f, 0.75f, 1.0f };
+        const int params[] { 0, 1, 2, 3, 4, 5, 7 };
+        for (int p : params)
+            for (float v : values)
+                pushText(out, lynx::pocket::multiFxParamText(p, v));
+        const int kinds[] { -1, 0, 1, 2, 3, 4, 5, 6, 7, 9 };
+        for (int k : kinds)
+        {
+            pushText(out, lynx::pocket::multiFxAxisName(k, false));
+            pushText(out, lynx::pocket::multiFxAxisName(k, true));
+        }
+        emit("fx.pocket_multi_fx", out, 0.0f);
+    }
+
+    // Pocket Reverb parameter texts (PocketReverb.cpp)
+    {
+        std::vector<float> out;
+        const float values[] { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+        for (float v : values)
+        {
+            for (int p = 0; p < 20; ++p)
+                pushText(out, lynx::pocket::reverbClassicParamText(p, v));
+            for (int p = 0; p < 19; ++p)
+                pushText(out, lynx::pocket::reverb2ParamText(p, v));
+            for (int p = 0; p < 13; ++p)
+                pushText(out, lynx::pocket::reverbParamText(p, v));
+        }
+        emit("fx.pocket_reverb", out, 0.0f);
+    }
+
+    // Fruity Phaser parameter texts (FruityPhaser.cpp)
+    {
+        namespace pf = lynx::phaserfx;
+        std::vector<float> out;
+        for (int v : pf::defaults)
+            out.push_back((float) v);
+        for (int v : pf::rawMax)
+            out.push_back((float) v);
+        out.push_back((float) pf::params);
+        out.push_back((float) pf::maxStages);
+        const int params[] { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const float values[] { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+        for (int p : params)
+            for (float v : values)
+                pushText(out, pf::paramText(p, v));
+        const float sweeps[] { 0.0f, 0.125f, 0.25f, 0.5f, 0.75f, 0.875f, 1.0f };
+        for (float v : sweeps)
+        {
+            out.push_back(pf::sweepHz(v, false));
+            out.push_back(pf::sweepHz(v, true));
+            pushText(out, pf::sweepText(v, false));
+            pushText(out, pf::sweepText(v, true));
+        }
+        emit("fx.phaserfx", out, 0.0f);
     }
     return 0;
 }

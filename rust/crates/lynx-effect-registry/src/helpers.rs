@@ -97,6 +97,363 @@ pub fn fl_pan_matrix(pan: f64) -> (f32, f32, f32, f32) {
     (ll, rl, lr, rr)
 }
 
+/// Decibels to linear gain (C++ `dbToGain`).
+pub fn db_to_gain(db: f32) -> f32 {
+    10.0f32.powf(db / 20.0)
+}
+
+/// Linear gain to decibels, floored at -180 dB (C++ `gainToDb`).
+pub fn gain_to_db(g: f32) -> f32 {
+    20.0 * g.max(1e-9).log10()
+}
+
+/// Cheap saturating tanh approximation (Padé), exact at ±1 beyond ±3 (C++ `fastTanh`).
+pub fn fast_tanh(x: f32) -> f32 {
+    if x > 3.0 {
+        return 1.0;
+    }
+    if x < -3.0 {
+        return -1.0;
+    }
+    let x2 = x * x;
+    x * (27.0 + x2) / (27.0 + 9.0 * x2)
+}
+
+/// Sine of a phase in turns (0..1) via a refined parabola, error < 0.1% (C++ `sinTurns`).
+pub fn sin_turns(phase: f64) -> f32 {
+    let x = (if phase < 0.5 { phase } else { phase - 1.0 }) as f32 * 2.0;
+    let y = 4.0 * x * (1.0 - x.abs());
+    0.225 * (y * y.abs() - y) + y
+}
+
+/// 0..1 mapped to a logarithmic range `[lo, hi]` (C++ `logRange`).
+pub fn log_range(v: f32, lo: f32, hi: f32) -> f32 {
+    lo * (hi / lo).powf(v.clamp(0.0, 1.0))
+}
+
+/// Parameters to their real units, shared by the DSP and the UI text (C++ anonymous namespace in
+/// `Effects.cpp`).
+pub mod param_map {
+    /// EQ gain: -18..+18 dB.
+    pub fn eq_gain_db(v: f32) -> f32 {
+        (v - 0.5) * 36.0
+    }
+
+    /// EQ mid frequency: 200..5000 Hz (log).
+    pub fn eq_mid_hz(v: f32) -> f32 {
+        super::log_range(v, 200.0, 5000.0)
+    }
+
+    pub fn comp_threshold_db(v: f32) -> f32 {
+        -60.0 + v * 60.0
+    }
+
+    pub fn comp_ratio(v: f32) -> f32 {
+        1.0 + v * 19.0
+    }
+
+    pub fn comp_attack_ms(v: f32) -> f32 {
+        super::log_range(v, 0.1, 100.0)
+    }
+
+    pub fn comp_release_ms(v: f32) -> f32 {
+        super::log_range(v, 10.0, 1000.0)
+    }
+
+    pub fn comp_makeup_db(v: f32) -> f32 {
+        v * 24.0
+    }
+
+    /// Renaissance Compressor's ratio: 50 … 1 … 0.5 (log-linear; below 1 it expands).
+    pub fn rc_ratio(v: f32) -> f32 {
+        let x = v.clamp(0.0, 1.0) as f64;
+        (if x <= 0.625 {
+            (50.0f64.ln() * (1.0 - x / 0.625)).exp()
+        } else {
+            (0.5f64.ln() * (x - 0.625) / 0.375).exp()
+        }) as f32
+    }
+
+    /// The inverse of [`rc_ratio`].
+    pub fn rc_ratio_value(ratio: f64) -> f32 {
+        let r = ratio.clamp(0.5, 50.0);
+        (if r >= 1.0 {
+            0.625 * (1.0 - r.ln() / 50.0f64.ln())
+        } else {
+            0.625 + 0.375 * r.ln() / 0.5f64.ln()
+        }) as f32
+    }
+
+    pub fn rc_attack_ms(v: f32) -> f32 {
+        super::log_range(v, 0.5, 500.0)
+    }
+
+    pub fn rc_release_ms(v: f32) -> f32 {
+        super::log_range(v, 5.0, 5000.0)
+    }
+
+    pub fn rc_gain_db(v: f32) -> f32 {
+        -30.0 + 60.0 * v.clamp(0.0, 1.0)
+    }
+
+    /// BPM-synced Delay divisions, in beats (quarter notes).
+    pub const DELAY_DIVISIONS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0];
+    pub const DELAY_NAMES: [&str; 8] =
+        ["1/16", "1/8", "1/8 dot.", "1/4", "1/4 dot.", "1/2", "1/2 dot.", "1 bar"];
+
+    pub fn delay_index(v: f32) -> usize {
+        ((v * DELAY_DIVISIONS.len() as f32) as i32)
+            .clamp(0, DELAY_DIVISIONS.len() as i32 - 1) as usize
+    }
+
+    /// Reverb low cut: 20..3000 Hz (0 = off).
+    pub fn reverb_low_cut_hz(v: f32) -> f32 {
+        super::log_range(v, 20.0, 3000.0)
+    }
+
+    /// Reverb high cut: 500..22000 Hz (1 = off).
+    pub fn reverb_high_cut_hz(v: f32) -> f32 {
+        super::log_range(v, 500.0, 22000.0)
+    }
+
+    pub fn limiter_ceiling_db(v: f32) -> f32 {
+        -12.0 + v * 12.0
+    }
+
+    pub fn limiter_gain_db(v: f32) -> f32 {
+        v * 24.0
+    }
+
+    pub fn limiter_release_ms(v: f32) -> f32 {
+        super::log_range(v, 10.0, 1000.0)
+    }
+
+    pub const FILTER_NAMES: [&str; 3] = ["Low-pass", "High-pass", "Band-pass"];
+
+    /// Low-pass, high-pass or band-pass.
+    pub fn filter_type(v: f32) -> usize {
+        ((v * 3.0) as i32).clamp(0, 2) as usize
+    }
+
+    pub fn filter_hz(v: f32) -> f32 {
+        super::log_range(v, 20.0, 20000.0)
+    }
+
+    pub fn filter_q(v: f32) -> f32 {
+        super::log_range(v, 0.5, 12.0)
+    }
+
+    /// The appended Slope (round 190da): 0 = 12 dB/oct, 1 = 24.
+    pub fn filter_steep(v: f32) -> bool {
+        v >= 0.5
+    }
+
+    pub fn distortion_drive_db(v: f32) -> f32 {
+        v * 36.0
+    }
+
+    pub fn distortion_tone_hz(v: f32) -> f32 {
+        super::log_range(v, 800.0, 20000.0)
+    }
+
+    pub fn chorus_rate_hz(v: f32) -> f32 {
+        super::log_range(v, 0.05, 5.0)
+    }
+
+    pub fn chorus_depth_ms(v: f32) -> f32 {
+        v * 8.0
+    }
+
+    /// Utility gain: ±24 dB.
+    pub fn utility_gain_db(v: f32) -> f32 {
+        (v - 0.5) * 48.0
+    }
+
+    /// Utility stereo-matrix cell: -2..2 (0.75 = 1.0).
+    pub fn utility_matrix(v: f32) -> f32 {
+        v * 4.0 - 2.0
+    }
+
+    /// A declared tail in whole samples, or half of `INT_MAX` when it never decays.
+    pub fn tail_of_samples(samples: f64) -> i32 {
+        if samples < 1.0e9 {
+            samples.ceil() as i32
+        } else {
+            i32::MAX / 2
+        }
+    }
+}
+
+/// Pitch Correction's port and range laws (`Effects.cpp` `namespace pcorr`).
+pub mod pcorr {
+    pub const MIDI_PORT_PARAM: usize = 42;
+    pub const PORT_ROUTING_PARAM: usize = 43;
+
+    pub const MIN_HZ: [f64; 6] = [220.0, 170.0, 110.0, 80.0, 55.0, 25.0];
+
+    /// FL's raw MIDI port (0..1) as a port number, -1 for none.
+    pub fn midi_port(v: f32) -> i32 {
+        if v > 0.0 {
+            ((v * 256.0) as i32 - 1).min(255)
+        } else {
+            -1
+        }
+    }
+
+    /// The inverse of [`midi_port`], clamped to 0..1.
+    pub fn midi_port_value(port: i32) -> f32 {
+        if port < 0 {
+            0.0
+        } else {
+            ((port as f32 + 1.5) / 256.0).min(1.0)
+        }
+    }
+
+    /// Range index, 0..5.
+    pub fn range(v: f32) -> usize {
+        ((v * 5.0).round() as i32).clamp(0, 5) as usize
+    }
+
+    /// The lowest note of a range as A, ×8 = A 440 at v = 0.5.
+    pub fn note_a(v: f32) -> f64 {
+        55.0 * 2.0f64.powf((2.0 * v as f64 - 1.0) / 12.0)
+    }
+}
+
+/// Volume gate: 32 steps per 4-beat bar, with attack/release smoothing (`Effects.cpp` `namespace gate`).
+pub mod gate {
+    pub const STEPS: usize = 32;
+    pub const MIX_PARAM: usize = 32;
+    pub const ATTACK_PARAM: usize = 33;
+    pub const RELEASE_PARAM: usize = 34;
+
+    pub fn attack_ms(v: f32) -> f64 {
+        501.0f64.powf(v as f64) - 1.0
+    }
+
+    pub fn release_ms(v: f32) -> f64 {
+        2.0 * (501.0f64.powf(v as f64) - 1.0)
+    }
+}
+
+/// Real-time pitch shifter's parameter mapping (`Effects.cpp` `namespace pitch`).
+pub mod pitch {
+    /// Whole semitones, ±24.
+    pub fn semitones(v: f32) -> f64 {
+        ((v.clamp(0.0, 1.0) as f64 - 0.5) * 48.0).round()
+    }
+
+    /// Fine cents, ±100.
+    pub fn cents(v: f32) -> f64 {
+        (v.clamp(0.0, 1.0) as f64 - 0.5) * 200.0
+    }
+
+    /// Window length, 20..120 ms.
+    pub fn window_ms(v: f32) -> f64 {
+        20.0 + 100.0 * v.clamp(0.0, 1.0) as f64
+    }
+}
+
+/// Frequency shifter: ±2 kHz on a quadratic curve around the centre (`Effects.cpp` `namespace fshift`).
+pub mod fshift {
+    pub fn hz(v: f32) -> f64 {
+        let x = (v.clamp(0.0, 1.0) as f64 - 0.5) * 2.0;
+        2000.0 * x * x.abs()
+    }
+}
+
+/// Lo-fi: sample-and-hold length and quantisation levels (`Effects.cpp` `namespace lofi`).
+pub mod lofi {
+    pub fn hold_samples(v: f32) -> i32 {
+        (128.0 * v * v * v) as i32 + 1
+    }
+
+    pub fn levels(v: f32) -> f64 {
+        65536.0 / (2048.0 * v * v + 1.0) as f64
+    }
+}
+
+/// Crossover band design (`Effects.cpp` `namespace xover`).
+pub mod xover {
+    /// Cutoff, 30 Hz .. 30 Hz · 2^9.0589 (~16 kHz).
+    pub fn hz(v: f32) -> f64 {
+        30.0 * 2.0f64.powf(9.0589 * v.clamp(0.0, 1.0) as f64)
+    }
+
+    /// Slope combo, 0..7.
+    pub fn combo(v: f32) -> usize {
+        ((v * 7.0).round() as i32).clamp(0, 7) as usize
+    }
+
+    pub const DB_PER_OCTAVE: [i32; 8] = [6, 12, 18, 24, 36, 48, 72, 96];
+
+    /// One slope's biquad Qs, first-order flag and inverted high-pass flag.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Design {
+        pub qs: Vec<f64>,
+        pub first_order: bool,
+        pub invert_high_pass: bool,
+    }
+
+    pub fn design(c: usize) -> Design {
+        let (qs, first_order, invert_high_pass): (&[f64], bool, bool) = match c {
+            0 => (&[], true, false),
+            1 => (&[0.5], false, true),
+            2 => (&[1.0], true, false),
+            3 => (&[0.7071, 0.7071], false, false),
+            4 => (&[0.5412, 1.3066, 0.7070], false, true),
+            5 => (&[0.5412, 1.3066, 0.5412, 1.3066], false, false),
+            6 => (&[0.5176, 0.7071, 1.9319, 0.5176, 0.7071, 1.9319], false, false),
+            _ => (
+                &[0.5098, 0.6013, 0.9000, 2.5629, 0.5098, 0.6013, 0.9000, 2.5629],
+                false,
+                false,
+            ),
+        };
+        Design { qs: qs.to_vec(), first_order, invert_high_pass }
+    }
+}
+
+/// Rhythmic envelope: up to 12 points (position, level, tension) per period (`Effects.cpp`
+/// `namespace rhythm`).
+pub mod rhythm {
+    pub const MAX_POINTS: usize = 12;
+
+    pub fn curve(x: f64, t: f64) -> f64 {
+        if t.abs() < 1e-6 {
+            return x;
+        }
+        let q = 1000001.0f64.powf(t.abs()) - 1.0;
+        if t > 0.0 {
+            1.0 - ((1.0 + q).powf(1.0 - x) - 1.0) / q
+        } else {
+            ((1.0 + q).powf(x) - 1.0) / q
+        }
+    }
+
+    /// The envelope at `u` (0..1 in the period); 1.0 without points.
+    pub fn value_at(p: &[f32], u: f64) -> f64 {
+        let get = |i: usize| p.get(i).copied().unwrap_or(0.0) as f64;
+        let count = (get(1) * MAX_POINTS as f64).round() as i32;
+        let count = count.clamp(0, MAX_POINTS as i32);
+        if count == 0 {
+            return 1.0;
+        }
+        let (mut prev_x, mut prev_y) = (0.0, get(3));
+        for k in 0..count as usize {
+            let x = get(2 + 3 * k);
+            let y = get(3 + 3 * k);
+            if u < x {
+                let f = if x > prev_x { (u - prev_x) / (x - prev_x) } else { 1.0 };
+                return prev_y + (y - prev_y) * curve(f, 2.0 * get(4 + 3 * k) - 1.0);
+            }
+            prev_x = x;
+            prev_y = y;
+        }
+        prev_y
+    }
+}
+
 /// Fruity Squeeze: maximum of each raw control (`Effects.h` / `Effects.cpp` `squeezeMax`).
 pub const SQUEEZE_MAX: [f32; 12] = [
     160.0, 128.0, 32768.0, 1.0, 4.0, 65536.0, 65536.0, 1.0, 3.0, 44100.0, 44100.0, 65536.0,
@@ -231,6 +588,31 @@ pub mod autopan {
             ANALOG_STAGE => if v >= 0.5 { "Analog" } else { "Digital" }.to_string(),
             _ => format!("{v:.2}"),
         }
+    }
+}
+
+/// Fruity Vocoder parameter mapping (`Effects.cpp` `namespace vocoder`).
+pub mod vocoder {
+    use lynx_dsp_e::fruity_vocoder::{control_max, control_min};
+
+    pub fn bands(v: f32) -> i32 {
+        4 << ((v * 5.0).round() as i32).clamp(0, 5)
+    }
+
+    pub fn order(v: f32) -> i32 {
+        1 + ((v * 2.0).round() as i32).clamp(0, 2)
+    }
+
+    /// The raw control a 0…1 knob stands for.
+    pub fn raw(v: f32, control: i32) -> i32 {
+        let lo = control_min(control);
+        let hi = control_max(control);
+        lo + (v.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i32
+    }
+
+    /// `raw` for a parameter array: control `c` is parameter `4 + c`.
+    pub fn raw_params(p: &[f32], control: i32) -> i32 {
+        raw(p.get(4 + control as usize).copied().unwrap_or(0.0), control)
     }
 }
 
@@ -729,7 +1111,416 @@ mod tests {
         // FL-law slot returns None from response_db
         slot.params[36] = 0.5;
         assert_eq!(response_db(&slot.params, 48000.0, 1000.0), None);
-        // solo_q clamps to 0.5..=18.0
-        assert!((solo_q(&slot.params, 0) - 18.0).abs() < 1e-6);
+        // solo_q: FL's bandwidth grows with the value, so its Q is 1 - v; LYNX uses v.
+        let mut qp = [0.0f32; MAX_EFFECT_PARAMS];
+        qp[36] = 0.5; // FL law
+        qp[param(0, 3)] = 0.0;
+        assert_eq!(solo_q(&qp, 0), 18.0);
+        qp[param(0, 3)] = 1.0;
+        assert_eq!(solo_q(&qp, 0), 0.5); // clamp floor
+        qp[36] = 0.0; // LYNX law
+        qp[param(0, 3)] = 0.0;
+        assert_eq!(solo_q(&qp, 0), 0.5);
+        qp[param(0, 3)] = 1.0;
+        assert_eq!(solo_q(&qp, 0), 18.0);
+        // The band is clamped to the last one.
+        assert_eq!(solo_q(&qp, 99), solo_q(&qp, 6));
+    }
+
+    #[test]
+    fn shared_param_mapping_laws() {
+        use param_map::*;
+        // Exact endpoints and centres of Effects.cpp's mapping helpers.
+        assert_eq!(eq_gain_db(0.0), -18.0);
+        assert_eq!(eq_gain_db(0.5), 0.0);
+        assert_eq!(eq_gain_db(1.0), 18.0);
+        assert!((eq_mid_hz(0.0) - 200.0).abs() < 1e-3);
+        assert!((eq_mid_hz(1.0) - 5000.0).abs() < 1e-2);
+        assert_eq!(comp_threshold_db(0.0), -60.0);
+        assert_eq!(comp_threshold_db(1.0), 0.0);
+        assert_eq!(comp_ratio(0.0), 1.0);
+        assert_eq!(comp_ratio(1.0), 20.0);
+        assert_eq!(comp_makeup_db(1.0), 24.0);
+        assert!((comp_attack_ms(0.0) - 0.1).abs() < 1e-5);
+        assert!((comp_release_ms(1.0) - 1000.0).abs() < 1e-2);
+        assert_eq!(utility_gain_db(0.0), -24.0);
+        assert_eq!(utility_gain_db(1.0), 24.0);
+        assert_eq!(utility_matrix(0.0), -2.0);
+        assert_eq!(utility_matrix(0.75), 1.0);
+        assert_eq!(utility_matrix(1.0), 2.0);
+        // Log range is monotone and clamps its input.
+        assert!((log_range(0.5, 0.1, 100.0) - 10.0f32.sqrt()).abs() < 1e-5);
+        assert_eq!(log_range(-1.0, 20.0, 20000.0), 20.0);
+        assert_eq!(log_range(2.0, 20.0, 20000.0), 20000.0);
+        // The Renaissance ratio's three anchors and its inverse.
+        assert!((rc_ratio(0.0) - 50.0).abs() < 1e-4);
+        assert!((rc_ratio(0.625) - 1.0).abs() < 1e-5);
+        assert!((rc_ratio(1.0) - 0.5).abs() < 1e-5);
+        for r in [0.5, 1.0, 2.0, 4.0, 10.0, 50.0] {
+            assert!((rc_ratio(rc_ratio_value(r)) - r as f32).abs() < 1e-3, "ratio {r}");
+        }
+        assert_eq!(rc_gain_db(0.0), -30.0);
+        assert_eq!(rc_gain_db(1.0), 30.0);
+        // Delay divisions and their names are aligned.
+        assert_eq!(DELAY_DIVISIONS.len(), DELAY_NAMES.len());
+        assert_eq!(DELAY_NAMES[delay_index(0.0)], "1/16");
+        assert_eq!(DELAY_NAMES[delay_index(1.0)], "1 bar");
+        assert_eq!(delay_index(-1.0), 0);
+        assert_eq!(delay_index(0.99), 7);
+        // Filter type boundaries: floor(v * 3), clamped.
+        assert_eq!(filter_type(0.0), 0);
+        assert_eq!(filter_type(0.34), 1);
+        assert_eq!(filter_type(1.0), 2);
+        assert_eq!(FILTER_NAMES[filter_type(0.5)], "High-pass");
+        assert!(!filter_steep(0.49));
+        assert!(filter_steep(0.5));
+        // The remaining laws at their endpoints.
+        assert!((reverb_low_cut_hz(0.0) - 20.0).abs() < 1e-5);
+        assert!((reverb_high_cut_hz(1.0) - 22000.0).abs() < 1e-2);
+        assert_eq!(limiter_ceiling_db(0.0), -12.0);
+        assert_eq!(limiter_ceiling_db(1.0), 0.0);
+        assert_eq!(limiter_gain_db(1.0), 24.0);
+        assert_eq!(distortion_drive_db(1.0), 36.0);
+        assert_eq!(chorus_depth_ms(1.0), 8.0);
+        assert_eq!(tail_of_samples(1.2), 2);
+        assert_eq!(tail_of_samples(1.0e9), i32::MAX / 2);
+    }
+
+    fn check_f32_table(name: &str, f: impl Fn(f32) -> f32, rows: &[(f32, f32)]) {
+        for &(v, expected) in rows {
+            let got = f(v);
+            let tol = 1e-5 * expected.abs().max(1.0);
+            assert!((got - expected).abs() <= tol, "{name}({v}) = {got}, want {expected}");
+        }
+    }
+
+    fn check_f64_table(name: &str, f: impl Fn(f32) -> f64, rows: &[(f32, f64)]) {
+        for &(v, expected) in rows {
+            let got = f(v);
+            let tol = 1e-9 * expected.abs().max(1.0);
+            assert!((got - expected).abs() <= tol, "{name}({v}) = {got}, want {expected}");
+        }
+    }
+
+    #[test]
+    fn mapping_law_parity_tables() {
+        use param_map::*;
+        // Values printed by a C++ oracle compiled from the exact Effects.cpp expressions.
+        // v = 0, 0.25, 0.5, 0.75, 1 unless noted.
+        check_f32_table("eq_gain_db", eq_gain_db, &[
+            (0.0, -18.0), (0.25, -9.0), (0.5, 0.0), (0.75, 9.0), (1.0, 18.0),
+        ]);
+        check_f32_table("eq_mid_hz", eq_mid_hz, &[
+            (0.0, 200.0), (0.25, 447.213593), (0.5, 1000.0), (0.75, 2236.06787), (1.0, 5000.0),
+        ]);
+        check_f32_table("comp_threshold_db", comp_threshold_db, &[
+            (0.0, -60.0), (0.25, -45.0), (0.5, -30.0), (0.75, -15.0), (1.0, 0.0),
+        ]);
+        check_f32_table("comp_ratio", comp_ratio, &[
+            (0.0, 1.0), (0.25, 5.75), (0.5, 10.5), (0.75, 15.25), (1.0, 20.0),
+        ]);
+        check_f32_table("comp_attack_ms", comp_attack_ms, &[
+            (0.0, 0.100000001), (0.25, 0.562341332), (0.5, 3.1622777), (0.75, 17.782795), (1.0, 100.0),
+        ]);
+        check_f32_table("comp_release_ms", comp_release_ms, &[
+            (0.0, 10.0), (0.25, 31.622776), (0.5, 100.0), (0.75, 316.227753), (1.0, 1000.0),
+        ]);
+        check_f32_table("comp_makeup_db", comp_makeup_db, &[
+            (0.0, 0.0), (0.25, 6.0), (0.5, 12.0), (0.75, 18.0), (1.0, 24.0),
+        ]);
+        check_f32_table("rc_ratio", rc_ratio, &[
+            (0.0, 50.0), (0.25, 10.4563951), (0.5, 2.18672419), (0.625, 1.0), (0.75, 0.793700516), (1.0, 0.5),
+        ]);
+        // Clamps outside 0..1.
+        assert_eq!(rc_ratio(-1.0), 50.0);
+        assert_eq!(rc_ratio(2.0), 0.5);
+        check_f32_table("rc_attack_ms", rc_attack_ms, &[
+            (0.0, 0.5), (0.25, 2.81170654), (0.5, 15.811388), (0.75, 88.9139709), (1.0, 500.0),
+        ]);
+        check_f32_table("rc_release_ms", rc_release_ms, &[
+            (0.0, 5.0), (0.25, 28.1170654), (0.5, 158.113876), (0.75, 889.139709), (1.0, 5000.0),
+        ]);
+        check_f32_table("rc_gain_db", rc_gain_db, &[
+            (0.0, -30.0), (0.25, -15.0), (0.5, 0.0), (0.75, 15.0), (1.0, 30.0),
+        ]);
+        assert_eq!(rc_gain_db(-1.0), -30.0);
+        assert_eq!(rc_gain_db(2.0), 30.0);
+        // The ratio inverse at the oracle's points.
+        for (ratio, expected) in [
+            (0.5, 1.0f32),
+            (0.75, 0.780639052),
+            (1.0, 0.625),
+            (2.0, 0.514260113),
+            (4.0, 0.403520226),
+            (10.0, 0.257130057),
+            (20.0, 0.14639017),
+            (50.0, 0.0),
+        ] {
+            let got = rc_ratio_value(ratio);
+            assert!((got - expected).abs() < 1e-6, "rc_ratio_value({ratio}) = {got}");
+        }
+        // Inverse round-trip over the whole knob.
+        for i in 0..=100 {
+            let v = i as f32 / 100.0;
+            let back = rc_ratio_value(rc_ratio(v) as f64);
+            assert!((back - v).abs() < 1e-4, "rc ratio round-trip at {v}: {back}");
+        }
+        for &(v, expected) in &[(0.0, 0usize), (0.25, 2), (0.5, 4), (0.75, 6), (1.0, 7)] {
+            assert_eq!(delay_index(v), expected, "delay_index({v})");
+        }
+        assert_eq!(delay_index(-1.0), 0);
+        assert_eq!(delay_index(2.0), 7);
+        check_f32_table("reverb_low_cut_hz", reverb_low_cut_hz, &[
+            (0.0, 20.0), (0.25, 69.9927063), (0.5, 244.948975), (0.75, 857.232117), (1.0, 3000.0),
+        ]);
+        check_f32_table("reverb_high_cut_hz", reverb_high_cut_hz, &[
+            (0.0, 500.0), (0.25, 1287.75476), (0.5, 3316.625), (0.75, 8541.99902), (1.0, 22000.0),
+        ]);
+        check_f32_table("limiter_ceiling_db", limiter_ceiling_db, &[
+            (0.0, -12.0), (0.25, -9.0), (0.5, -6.0), (0.75, -3.0), (1.0, 0.0),
+        ]);
+        check_f32_table("limiter_gain_db", limiter_gain_db, &[
+            (0.0, 0.0), (0.25, 6.0), (0.5, 12.0), (0.75, 18.0), (1.0, 24.0),
+        ]);
+        check_f32_table("limiter_release_ms", limiter_release_ms, &[
+            (0.0, 10.0), (0.25, 31.622776), (0.5, 100.0), (0.75, 316.227753), (1.0, 1000.0),
+        ]);
+        for &(v, expected) in &[(0.0, 0usize), (0.25, 0), (0.5, 1), (0.75, 2), (1.0, 2)] {
+            assert_eq!(filter_type(v), expected, "filter_type({v})");
+        }
+        // Floor boundaries of int(v * 3).
+        assert_eq!(filter_type(0.3333), 0);
+        assert_eq!(filter_type(0.3334), 1);
+        assert_eq!(filter_type(0.6666), 1);
+        assert_eq!(filter_type(0.6667), 2);
+        assert_eq!(filter_type(-1.0), 0);
+        assert_eq!(filter_type(2.0), 2);
+        check_f32_table("filter_hz", filter_hz, &[
+            (0.0, 20.0), (0.25, 112.468262), (0.5, 632.455505), (0.75, 3556.55884), (1.0, 20000.0),
+        ]);
+        check_f32_table("filter_q", filter_q, &[
+            (0.0, 0.5), (0.25, 1.10668194), (0.5, 2.44948983), (0.75, 5.42161179), (1.0, 12.0),
+        ]);
+        assert!(!filter_steep(0.4999));
+        assert!(filter_steep(0.5));
+        check_f32_table("distortion_drive_db", distortion_drive_db, &[
+            (0.0, 0.0), (0.25, 9.0), (0.5, 18.0), (0.75, 27.0), (1.0, 36.0),
+        ]);
+        check_f32_table("distortion_tone_hz", distortion_tone_hz, &[
+            (0.0, 800.0), (0.25, 1788.85437), (0.5, 4000.0), (0.75, 8944.27148), (1.0, 20000.0),
+        ]);
+        check_f32_table("chorus_rate_hz", chorus_rate_hz, &[
+            (0.0, 0.0500000007), (0.25, 0.158113882), (0.5, 0.5), (0.75, 1.58113885), (1.0, 5.0),
+        ]);
+        check_f32_table("chorus_depth_ms", chorus_depth_ms, &[
+            (0.0, 0.0), (0.25, 2.0), (0.5, 4.0), (0.75, 6.0), (1.0, 8.0),
+        ]);
+        check_f32_table("utility_gain_db", utility_gain_db, &[
+            (0.0, -24.0), (0.25, -12.0), (0.5, 0.0), (0.75, 12.0), (1.0, 24.0),
+        ]);
+        check_f32_table("utility_matrix", utility_matrix, &[
+            (0.0, -2.0), (0.25, -1.0), (0.5, 0.0), (0.75, 1.0), (1.0, 2.0),
+        ]);
+        // Log range: exact endpoints, geometric midpoint, clamps both sides.
+        check_f32_table("log_range", |v| log_range(v, 20.0, 20000.0), &[
+            (0.0, 20.0), (0.5, 632.455505), (1.0, 20000.0), (-1.0, 20.0), (2.0, 20000.0),
+        ]);
+
+        // xover: f64 cutoff and the rounded slope combo.
+        check_f64_table("xover_hz", xover::hz, &[
+            (0.0, 30.0), (0.25, 144.168842512), (0.5, 692.821838371), (0.75, 3329.44408349),
+            (1.0, 16000.0699908),
+        ]);
+        assert_eq!(xover::hz(-1.0), 30.0);
+        assert_eq!(xover::hz(2.0), xover::hz(1.0));
+        for &(v, expected) in &[(0.0, 0usize), (0.25, 2), (0.5, 4), (0.625, 4), (0.75, 5), (0.875, 6), (1.0, 7)] {
+            assert_eq!(xover::combo(v), expected, "xover::combo({v})");
+        }
+
+        // pcorr: port, range and note.
+        for &(v, expected) in &[(0.0, -1i32), (0.25, 63), (0.5, 127), (0.75, 191), (1.0, 255)] {
+            assert_eq!(pcorr::midi_port(v), expected, "pcorr::midi_port({v})");
+        }
+        assert_eq!(pcorr::midi_port(-1.0), -1);
+        assert_eq!(pcorr::midi_port_value(0), 1.5 / 256.0);
+        assert_eq!(pcorr::midi_port_value(255), 1.0);
+        assert_eq!(pcorr::midi_port_value(-1), 0.0);
+        for port in 0..=255 {
+            assert_eq!(pcorr::midi_port(pcorr::midi_port_value(port)), port, "port {port}");
+        }
+        for &(v, expected) in &[(0.0, 0usize), (0.25, 1), (0.5, 3), (0.75, 4), (1.0, 5)] {
+            assert_eq!(pcorr::range(v), expected, "pcorr::range({v})");
+        }
+        assert_eq!(pcorr::range(-1.0), 0);
+        assert_eq!(pcorr::range(2.0), 5);
+        check_f64_table("pcorr_note_a", pcorr::note_a, &[
+            (0.0, 51.9130871975), (0.25, 53.4342567634), (0.5, 55.0), (0.75, 56.6116230154),
+            (1.0, 58.2704701898),
+        ]);
+
+        // rhythm::curve at the oracle's grid.
+        for (t, expected) in [
+            (-1.0, [0.0, 3.06227845074e-05, 0.0009990005, 0.0316218003188, 1.0]),
+            (-0.5, [0.0, 0.00462803968049, 0.0306534226033, 0.177004924111, 1.0]),
+            (0.5, [0.0, 0.822995075889, 0.969346577397, 0.99537196032, 1.0]),
+            (1.0, [0.0, 0.968378199681, 0.9990009995, 0.999969377215, 1.0]),
+        ] {
+            for (x, expected) in [0.0f64, 0.25, 0.5, 0.75, 1.0].into_iter().zip(expected) {
+                let expected: f64 = expected;
+                let got = rhythm::curve(x, t);
+                let tol = 1e-9 * expected.abs().max(1.0);
+                assert!((got - expected).abs() <= tol, "rhythm::curve({x}, {t}) = {got}, want {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_helper_namespaces() {
+        // gate: both times span 0..500 ms, release twice attack.
+        assert_eq!(gate::attack_ms(0.0), 0.0);
+        assert!((gate::attack_ms(1.0) - 500.0).abs() < 1e-9);
+        assert!((gate::release_ms(0.5) - 2.0 * gate::attack_ms(0.5)).abs() < 1e-9);
+        // pitch: ±24 semitones, ±100 cents, 20..120 ms.
+        assert_eq!(pitch::semitones(0.0), -24.0);
+        assert_eq!(pitch::semitones(0.5), 0.0);
+        assert_eq!(pitch::semitones(1.0), 24.0);
+        assert_eq!(pitch::cents(0.0), -100.0);
+        assert_eq!(pitch::cents(1.0), 100.0);
+        assert_eq!(pitch::window_ms(0.0), 20.0);
+        assert_eq!(pitch::window_ms(1.0), 120.0);
+        // fshift: quadratic around the centre, symmetric, ±2 kHz at the ends.
+        assert_eq!(fshift::hz(0.5), 0.0);
+        assert_eq!(fshift::hz(1.0), 2000.0);
+        assert_eq!(fshift::hz(0.0), -2000.0);
+        assert!((fshift::hz(0.75) - 500.0).abs() < 1e-9);
+        // lofi: 1..129 held samples, 65536 down to ~32 levels.
+        assert_eq!(lofi::hold_samples(0.0), 1);
+        assert_eq!(lofi::hold_samples(1.0), 129);
+        assert_eq!(lofi::levels(0.0), 65536.0);
+        assert!((lofi::levels(1.0) - 65536.0 / 2049.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn xover_design_cpp_cases() {
+        use xover::*;
+        assert_eq!(DB_PER_OCTAVE.len(), 8);
+        assert_eq!(hz(0.0), 30.0);
+        assert!(hz(1.0) > 15000.0 && hz(1.0) < 17000.0);
+        assert_eq!(combo(0.0), 0);
+        assert_eq!(combo(1.0), 7);
+        // Each combo's order matches its dB/oct (first order = 6, else 6 per biquad).
+        for c in 0..8 {
+            let d = design(c);
+            let order = (if d.first_order { 6 } else { 0 }) + 12 * d.qs.len() as i32;
+            assert_eq!(order, DB_PER_OCTAVE[c], "combo {c}");
+        }
+        assert!(design(0).first_order && design(0).qs.is_empty());
+        assert_eq!(design(1).qs, vec![0.5]);
+        assert!(design(1).invert_high_pass);
+        assert!(design(2).first_order && !design(2).invert_high_pass);
+        assert_eq!(design(3).qs, vec![0.7071, 0.7071]);
+        assert_eq!(design(7).qs.len(), 8);
+        // Every Q is positive.
+        for c in 0..8 {
+            assert!(design(c).qs.iter().all(|&q| q > 0.0), "combo {c}");
+        }
+    }
+
+    #[test]
+    fn rhythm_curve_and_envelope() {
+        use rhythm::*;
+        // Zero tension is the straight line.
+        for x in [0.0, 0.25, 0.5, 1.0] {
+            assert_eq!(curve(x, 0.0), x);
+        }
+        // Endpoints stay fixed for any tension, and positive tension bends up.
+        for t in [-1.0, -0.5, 0.5, 1.0] {
+            assert!(curve(0.0, t).abs() < 1e-12);
+            assert!((curve(1.0, t) - 1.0).abs() < 1e-12);
+        }
+        assert!(curve(0.5, 1.0) > 0.5);
+        assert!(curve(0.5, -1.0) < 0.5);
+        // No points: full level.
+        let empty = [0.0f32; 40];
+        assert_eq!(value_at(&empty, 0.5), 1.0);
+        // One point at 0.5 with level 0.2: flat before it, 0.2 after.
+        let mut p = [0.0f32; 40];
+        p[1] = 1.0 / MAX_POINTS as f32;
+        p[2] = 0.5;
+        p[3] = 0.2;
+        p[4] = 0.5; // tension 0
+        assert!((value_at(&p, 0.25) - 0.2).abs() < 1e-6);
+        assert!((value_at(&p, 0.75) - 0.2).abs() < 1e-6);
+        // Two points: interpolation inside the segment, last level after it.
+        p[1] = 2.0 / MAX_POINTS as f32;
+        p[5] = 1.0;
+        p[6] = 0.6;
+        p[7] = 0.5;
+        assert!((value_at(&p, 0.75) - 0.4).abs() < 1e-5);
+        assert!((value_at(&p, 1.0) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pcorr_port_and_range_laws() {
+        use pcorr::*;
+        // FL's raw port parameter: none at 0, port = int(256 v) - 1, capped at 255.
+        assert_eq!(midi_port(0.0), -1);
+        assert_eq!(midi_port(1.0 / 256.0), 0);
+        assert_eq!(midi_port(0.5), 127);
+        assert_eq!(midi_port(1.0), 255);
+        assert_eq!(midi_port_value(-1), 0.0);
+        assert_eq!(midi_port_value(255), 1.0);
+        for port in -1..=255 {
+            assert_eq!(midi_port(midi_port_value(port)), port, "port {port}");
+        }
+        // Range picks one of six lowest notes.
+        assert_eq!(range(0.0), 0);
+        assert_eq!(range(0.5), 3);
+        assert_eq!(range(1.0), 5);
+        assert_eq!(MIN_HZ[range(0.0)], 220.0);
+        assert_eq!(MIN_HZ[range(1.0)], 25.0);
+        // A note, with ×8 = A 440 at the centre.
+        assert!((note_a(0.5) * 8.0 - 440.0).abs() < 1e-9);
+        assert!((note_a(0.0) - 55.0 * 2.0f64.powf(-1.0 / 12.0)).abs() < 1e-12);
+        assert!(note_a(0.0) < note_a(0.5) && note_a(0.5) < note_a(1.0));
+    }
+
+    #[test]
+    fn vocoder_bands_order_and_raw() {
+        use vocoder::*;
+        assert_eq!(bands(0.0), 4);
+        assert_eq!(bands(0.5), 32);
+        assert_eq!(bands(1.0), 128);
+        assert_eq!(order(0.0), 1);
+        assert_eq!(order(0.5), 2);
+        assert_eq!(order(1.0), 3);
+        assert_eq!(raw(0.0, 0), 0);
+        assert_eq!(raw(0.5, 0), 32768);
+        assert_eq!(raw(1.0, 0), 65536);
+        assert_eq!(raw(0.0, 4), -1200);
+        assert_eq!(raw(1.0, 4), 1200);
+        assert_eq!(raw_params(&[0.0, 0.0, 0.0, 0.0, 1.0], 0), 65536);
+    }
+
+    #[test]
+    fn fast_tanh_and_sin_turns() {
+        assert_eq!(fast_tanh(4.0), 1.0);
+        assert_eq!(fast_tanh(-4.0), -1.0);
+        assert_eq!(fast_tanh(0.0), 0.0);
+        assert!(fast_tanh(1.0) < 1.0 && fast_tanh(1.0) > 0.7);
+        assert_eq!(fast_tanh(0.7), -fast_tanh(-0.7));
+        assert_eq!(sin_turns(0.0), 0.0);
+        assert_eq!(sin_turns(0.5), 0.0);
+        assert!((sin_turns(0.25) - 1.0).abs() < 1e-3);
+        assert!((sin_turns(0.75) + 1.0).abs() < 1e-3);
+        // Odd symmetry and agreement with sin over the whole turn.
+        for i in 0..=32 {
+            let t = i as f64 / 32.0;
+            if t <= 0.5 {
+                assert!((sin_turns(-t) + sin_turns(t)).abs() < 1e-6, "turns {t}");
+            }
+            let exact = (std::f64::consts::TAU * t).sin() as f32;
+            assert!((sin_turns(t) - exact).abs() < 2e-3, "turns {t}");
+        }
     }
 }

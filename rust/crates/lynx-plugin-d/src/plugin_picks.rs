@@ -161,8 +161,8 @@ mod tests {
             r = push_recent(r, &format!("k{i}"));
         }
         assert_eq!(r.len(), MAX_RECENT);
-        assert_eq!(r.front().unwrap(), "k9");
-        assert_eq!(r.back().unwrap(), "k2");
+        assert_eq!(r.first().unwrap(), "k9");
+        assert_eq!(r.last().unwrap(), "k2");
         assert_eq!(push_recent(r.clone(), ""), r);
         assert_eq!(push_recent(r.clone(), "x\ny"), r);
         assert_eq!(parse_recent(&format_recent(&r)), r);

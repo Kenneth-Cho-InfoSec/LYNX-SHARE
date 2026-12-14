@@ -24,7 +24,10 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
 - `wav.rs` — the RIFF WAVE reader: PCM 8 / 16 / 24 / 32-bit and IEEE float 32 / 64-bit (including
   `WAVE_FORMAT_EXTENSIBLE`), planarised into [`DecodedAudio`], plus `decode_smpl_loop` for the first
   `smpl` loop (`Loop0Start`, `Loop0End + 1`). FL's Ogg-in-WAV (fmt 0x674F/0x6750/0x6751) is refused
-  here and decoded by `sample_io`'s Ogg path.
+  here and decoded by `sample_io`'s Ogg path. An integer PCM depth with no decoder (12, 20, …) comes
+  back as silence frames, as `tools/WavReader.h`'s `read` returns 0.0f for it while still counting
+  `bits / 8` bytes per sample; a sub-byte depth (below 8) is refused (the C++ reader would divide by
+  zero). IEEE-float depths other than 32 / 64 are refused (JUCE's reader does).
 - `aiff.rs` — the AIFF / AIFF-C reader: integer PCM 8 / 16 / 24 / 32-bit big-endian (`NONE` / `twos`),
   AIFC `sowt`, 32 / 64-bit float (`fl32` / `FL32` / `fl64` / `FL64`), G.711 µ-law / A-law, and Apple's
   IMA4 ADPCM, with the 80-bit extended sample rate. MACE 3/6 (`MAC3` / `MAC6`) and GSM (`GSM `) are
@@ -50,6 +53,21 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
     `make_header`, `read_header`, `verify`), `pcm` (`LYNXPCM2` 32-byte header, `make_header_start`,
     `verify`), sealed text (`seal_text` / `unseal_text`) and sidecars (`sidecar_text` /
     `sidecar_matches`).
+
+### Content sharing
+
+- `contentshare.rs` — `src/core/ContentShare.h`: `hash_bytes` (the multiply-xorshift word mixer, bit-exact with
+  the C++) and `enabled` (`LYNX_CONTENT_SHARE=0` turns sharing off, read once). `sample_library`'s content
+  sharing now matches the C++ `contentPrint` / `sameContent` / `shareContent`: left then right samples, the
+  fields array (rate, loop, ACID beats, slice markers, bits, float flag; cropped/from/to at the C++ defaults —
+  this crate's `Sample` carries no crop), then marker starts, all hashed with `hash_bytes`; sharing only for
+  in-RAM samples with frames, several candidates per print, dead ones pruned. (Shortcut: a print is made with a
+  copied byte buffer per channel; upgrade to a zero-copy view if load profiling ever shows it.)
+
+### Cache budget
+
+- `cachebudget.rs` — `src/core/CacheBudget.h`: `Entry` and `to_prune` (the least recently used first,
+  down to 3/4 of the limit), used by `sample_library`'s `prune_pcm_cache` / `prune_stretch_cache`.
 
 ### AAC
 
@@ -96,6 +114,8 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
     `|pf…` only for a Complex method that bakes pitch, appended after the options key), with memory
     and `LYNXSTR2` disk caches, `prune_stretch_cache`, `find_loaded`, `forget` / `forget_shared` and
     `memory_use`.
+  - `memory_use` counts a decoded copy shared by several paths once, and reports the stretched copies
+    mapped from the disk cache separately (`stretched_mapped`, `stretched_mapped_bytes`).
   - The C++ keeps the source's bit depth / float flag beside the mapped audio; a cache hit here reports
     32-bit float data (the audio is float either way).
 
@@ -106,7 +126,7 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
 
 ## Tests
 
-`cargo test -p lynx-formats-d` → 47 passing. The OS AAC and Windows mmap modules additionally
+`cargo test -p lynx-formats-d` → 82 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
 type-check with `--features os-typecheck`.
 
 - `ncw`: the `Formats190iiTests.inc` NCW writer as a test helper; delta / raw / mid-side / float /
@@ -126,6 +146,11 @@ type-check with `--features os-typecheck`.
   again, a damaged stretch copy rebuilt, content sharing, span stretching, the per-method
   fingerprint, Complex Pro's separate `|pf…` fingerprint in the stretch key, pruning and memory
   accounting.
+- `cachebudget`: the `Perf167Tests.inc` least-recently-used pruning case.
+- `contentshare`: `hash_bytes` vectors compiled from the C++ header, plus the sharing semantics: same audio
+  with a different loop / markers / beats is not the same content, dead candidates are pruned, and two WAV
+  copies differing only by their `smpl` loop are not shared (identical ones still are).
+- `sample_library`: a decoded copy shared by two paths is counted once by `memory_use`.
 - `aac`: the platform availability, channel / rate / bitrate preparation.
 
 ## Remaining

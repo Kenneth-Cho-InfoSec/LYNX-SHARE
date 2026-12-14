@@ -5,7 +5,8 @@
 pub mod audio;
 pub mod application;
 pub mod base64;
-pub mod bridge;
+pub mod bridge32_main;
+pub use bridge32_main as bridge;
 pub mod bridge32_test;
 pub mod channel;
 pub mod child;
@@ -22,4 +23,6 @@ pub mod process;
 pub mod remote;
 pub mod sandbox;
 pub mod shared;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod xml;

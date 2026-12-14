@@ -241,7 +241,8 @@ pub enum ProcessStatus {
 }
 
 /// Copies the main input to the output (or clears it) and returns the status. An instrument never copies: its
-/// processor writes the output. The C++ requires a stereo output.
+/// processor writes the output. The C++ requires a stereo output and copies channel `min(c, channels - 1)` per
+/// output, so a mono input feeds both outputs (`ClapEntry.cpp` process()).
 pub fn route_main(instrument: bool, frames: usize, input: Option<(&[f32], &[f32])>, out0: &mut [f32], out1: &mut [f32]) -> ProcessStatus {
     if out0.len() < frames || out1.len() < frames {
         return ProcessStatus::Error;
@@ -253,6 +254,11 @@ pub fn route_main(instrument: bool, frames: usize, input: Option<(&[f32], &[f32]
         Some((l, r)) if l.len() >= frames && r.len() >= frames => {
             out0[..frames].copy_from_slice(&l[..frames]);
             out1[..frames].copy_from_slice(&r[..frames]);
+        }
+        Some((l, _)) if l.len() >= frames => {
+            // a mono input is copied to both outputs
+            out0[..frames].copy_from_slice(&l[..frames]);
+            out1[..frames].copy_from_slice(&l[..frames]);
         }
         _ => {
             out0[..frames].fill(0.0);
@@ -500,6 +506,11 @@ mod tests {
         assert_eq!(route_main(false, 3, Some((&input.0, &input.1)), &mut l, &mut r), ProcessStatus::ContinueIfNotQuiet);
         assert_eq!(l, [0.5, -0.5, 0.25]);
         assert_eq!(r, [0.1, 0.2, 0.3]);
+        // a mono input feeds both outputs (the C++ copies channel min(c, channels-1))
+        let mut l = [9.0f32; 2];
+        let mut r = [9.0f32; 2];
+        assert_eq!(route_main(false, 2, Some((&[5.0, 6.0], &[])), &mut l, &mut r), ProcessStatus::ContinueIfNotQuiet);
+        assert_eq!((l, r), ([5.0, 6.0], [5.0, 6.0]));
         // an effect with no input plays silence
         let mut l = [9.0f32; 2];
         let mut r = [9.0f32; 2];

@@ -13,8 +13,8 @@ This crate depends on `lynx-core`, `lynx-core-d` and `lynx-plugin-d`.
 | `rackauto.rs` | `RackAutomation.h` | gaps, clip flags, rows / rowsBefore / order, filter view, channel inserts, row moves and block passes; the trigger queries (`heldFor`, `hasTriggers`, `lastTrigger`, `triggeredAt`, `triggeredValue`) |
 | `rackselection.rs` | `RackSelection190ta.h` | gradient / all colours, mute, swing mix, mixer tracks of a selection |
 | `rackzip.rs` | `RackZip.h` | the zipped-channel strip layout, hit tests and bar shading |
-| `mixerops.rs` | `MixerOps.{h,cpp}` | fader law, VCA faders, `remapTrackReferences` (and the insert remap it needs), `swapTracks`, `moveTracks`, `insertTracks` / `insertTrack`, `deleteTrack`, `gradientColourStep` |
-| `patcher.rs` | `Patcher.{h,cpp}` (document half) | node ports, bus heads, structure comparison, layer children, aux output tracks, hardware-I/O check, node / cable / Surface / parameter-port editing, MIDI pins and routes |
+| `mixerops.rs` | `MixerOps.{h,cpp}` | fader law, VCA faders, `remapTrackReferences` (and the insert remap it needs), `swapTracks`, `moveTracks`, `insertTracks` / `insertTrack`, `deleteTrack`, `linkChannels`, `removeUnusedTrailingInserts`, `gradientColourStep` |
+| `patcher.rs` | `Patcher.{h,cpp}` (document half) | node ports (incl. the VFX branch: `VfxKind`/`vfx_kind_of`/`vfx_read_state`/`vfx_write_state`, output counts, `shownMidiOutputs`, `vfxHostPorts`), bus heads, structure comparison, layer children, aux output tracks, hardware-I/O check, node / cable / Surface / parameter-port editing, MIDI pins and routes |
 | `patcherize.rs` | `Patcherize.{h,cpp}` | channel and slot patcherize, `slotsForAll` |
 | `drum_split.rs` | `FlpImport.cpp` | `drumPadChannel` / `splitDrumChannel` (kit split, notes, loops, clips, layers, targets, rack rows) |
 | `plugin_db_folder.rs` | `PluginDbFolder.{h,cpp}` | `safeFileName`, `kindFolder`, `folderOnDisk`, entry text format / parse, and the tree: `refresh`, `apply`, `entryFile`, `groupFolder`, `Installed`, `database.index`, migration and the `FileSystem` trait (`StdFileSystem` + `MemoryFileSystem`) |
@@ -36,11 +36,12 @@ This crate depends on `lynx-core`, `lynx-core-d` and `lynx-plugin-d`.
 
 ## Boundaries (documented in the code)
 
-- `patcher.rs`: VFX node ports need lynx-fx's state parser; `parseKeyboardController` is not
-  ported (a Controller node reports 8 outputs); `effectInfo(kind).name` is not in lynx-core (a
-  built-in node without a label is named by its `EffectKind` variant); the Hardware Insert round
-  trip and Atrium dense checks of `sameEffectSetup` are left out; `shownMidiOutputs` has no VFX
-  branch and `vfxHostPorts` is not ported.
+- `patcher.rs`: a Script node's control outputs are not counted (`script::describe` runs the
+  script's `createDialog` on the Python thread); `effectInfo(kind).name` is not in lynx-core (a
+  built-in node without a label is named by its `EffectKind` variant). The VFX header/count half
+  (`VfxKind`, `vfx_read_state`/`vfx_write_state`, `vfx_kind_of`), the Keyboard Controller
+  check (`lynx-core-d::flsytrus::parse_keyboard_controller`), the Hardware Insert round-trip and
+  the Atrium dense switch in `sameEffectSetup` are ported.
 - `patcher.rs` graph runtime: the process loop, latency planning, wire delay and VFX note routing
   need the `Effect` / `Instrument` traits of the dsp crates. `GRAPH_CAPACITY` and
   `usesHardwareIo` are the model-only parts.
@@ -62,7 +63,7 @@ This crate depends on `lynx-core`, `lynx-core-d` and `lynx-plugin-d`.
 
 ## Tests
 
-Each test carries the name of the C++ case it comes from. `cargo test -p lynx-core-e`: 50 passed.
+Each test carries the name of the C++ case it comes from. `cargo test -p lynx-core-e`: 88 passed.
 
 Cases left out because their dependency is not in this crate:
 - `Patcher141Tests.inc` graph / render cases (the DSP is in the dsp crates).
@@ -75,7 +76,7 @@ Cases left out because their dependency is not in this crate:
 
 ## Remaining work
 
-- `PluginSubstitutes.{h,cpp}`: named state translators (`entry.translator`, FabFilter/Soundtoys/Waves special cases) are not run (no Rust translator registry); Soundtoys known-state/factory-fingerprint tables not ported. Pure readers & context ported: `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext`, `substitute_context_of`.
-- `Patcher` graph runtime and VFX routing: needs the dsp crates' `Effect` / `Instrument` traits
-  and lynx-fx's VFX state parsers (none exists yet).
+- `PluginSubstitutes.{h,cpp}`: named state translators (`entry.translator`, FabFilter/Soundtoys/Waves special cases) are not run (no Rust translator registry); the Soundtoys known-state and factory-preset tables are not ported (the fingerprint and widget readers are: `soundtoys_fingerprint`, `soundtoys_widget`). Pure readers & context ported: `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext`, `substitute_context_of`.
+- `Patcher` graph runtime and VFX routing: needs the dsp crates' `Effect` / `Instrument` traits.
+  A Script node's control outputs need `script::describe` (the Python thread).
 - Render / `.flp` import tests (engine / importer dev-dependencies).

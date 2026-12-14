@@ -609,6 +609,11 @@ impl DecimationContext {
         self.reset = true;
     }
 
+    /// `decimate_dsd_reset()`.
+    pub fn decimate_dsd_reset(&mut self) {
+        self.reset_state();
+    }
+
     /// `decimate_dsd_run()`: `samples` holds `num_samples` interleaved frames.
     pub fn run(&mut self, samples: &mut [i32], num_samples: usize) {
         let nc = self.num_channels;
@@ -734,6 +739,34 @@ mod tests {
         let mut buf = [0i32; 4];
         assert_eq!(unpack_dsd_samples(&mut ctx, &mut s, &mut buf, 4), 4);
         assert_eq!(buf, [0x55, 0x12, 0xab, 0x00]);
+    }
+
+    #[test]
+    fn decimate_reset_is_idempotent() {
+        // `decimate_dsd_reset()` twice must equal once, and equal a fresh
+        // context: the seek path resets then decodes warm-up frames.
+        let input: Vec<i32> = (0..512)
+            .map(|i| ((i * 37 + 11) % 251) as i32 - 128)
+            .collect();
+
+        let mut fresh = DecimationContext::new(2);
+        let mut expected = input.clone();
+        fresh.run(&mut expected, 256);
+
+        let mut used = DecimationContext::new(2);
+        let mut warm = input.clone();
+        used.run(&mut warm, 256);
+        used.decimate_dsd_reset();
+        used.decimate_dsd_reset();
+        let mut after = input.clone();
+        used.run(&mut after, 256);
+        assert_eq!(after, expected);
+
+        // Resetting again reproduces the same output yet again.
+        used.decimate_dsd_reset();
+        let mut again = input.clone();
+        used.run(&mut again, 256);
+        assert_eq!(again, expected);
     }
 
     #[test]

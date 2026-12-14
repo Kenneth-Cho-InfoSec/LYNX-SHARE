@@ -30,12 +30,16 @@ its own `DrawsTrackIcon` trait for the one glyph-drawing call.
 |---|---|---|---|
 | `ui/PianoRollComponent.cpp` (+ `core/NoteTools.h`, `core/NoteEdit.h`, `core/EditorGestures.h`, `core/NoteConditions.h`, `core/EventPaneSplit.h`) | `piano_roll`, `note_tools`, `event_pane` | Key rows (scales, folding, Drum Rack pads, step), grid / snap / screen step, the roll's tick-key geometry, keyboard hit test and click velocity, selection (sorted, unique, channel-scoped), note hit testing and hover zones, ghost notes, stretch handle, mute / porta edits, the note-property lanes (velocity, pan, fine pitch, release, Mod X/Y, Chance, velocity range, ratchets, ratchet velocity, condition presets, MPE slide / pressure), lane value texts, lane painting, zoom (time and key, anchored), scroll clamping, press-action laws, the knife, channel stepping, operation / discard-lengths rules, the Ratchets / Condition menu data, the press routing (keyboard / ruler / velocity / grid / zoom wheel / divider), selection and box-select modes, ruler and key-range selection, the move / resize / left-resize deltas with their locks, the erase / mute / knife / paint / drum-paint drags, the velocity lane drags and line values, hold timing (ring at 390 ms, fire at 750 ms) and the right-hold knife rule; `note_tools` has chord grouping, strum, arpeggiate, flip, repeat, the selection helpers and the note / chance groups; `event_pane` has FL's divider fraction, snap and 46 px rule, alternate / default places, the settings text and the stacked-lane rectangles | the MPE curve editing, scripting, the note inspector, ghost-channel menus, the channel box menu, chord / scale stamps in the paint path, the glue / copy hold effects, and the paint bodies |
 | `ui/Theme.cpp` (+ `core/ThemePalette.h`, `core/ThemePalette.cpp`) | `theme` | `Palette` derivation from accent + background, WCAG contrast floors, unified `button_look` state language, `with_grid_intensity`, `menu_colours`, `tall_menu_break`, `lit_step_colour`, `with_adjustments`, `with_dots`, `adjusted_palette`, `default_track_colour`, `muted_accent`, `parse_hex` / `to_hex`, `built_in_themes` | JUCE LookAndFeel / Component painting glue in `ui/Theme.cpp` |
+| `ui/SessionMixer.cpp` (+ `core/SessionMixer.h`, `core/HardwareOutput.h`'s `outputChannelsOf`, `core/Rack.cpp`'s volume taper) | `session_mixer` | the layout model (returns, Sends rows, classic + Live section heights, wanted height, return columns, View › Mixer Controls menu) and the strip model (volume dB box, Track Activator, exclusive Solo/Cue + Cue output separateness and tapers, Monitor buttons, Audio To with loop refusal, return letters/titles, return send enable + Pre/Post, send knobs, Track Delay) | `strip_of` (needs `detailchain::forTrack`), the strips' painting and drags |
 
 ## Tests
 
-`cargo test -p lynx-ui-c` → **179 passing**, 0 failing. They are derived from the matching C++ checks where those
+`cargo test -p lynx-ui-c` → **260 passing**, 0 failing. They are derived from the matching C++ checks where those
 exist (`Mixer168hTests.inc` for the icon mapping, `Issues190ngTests.inc` for the icon search, `Issues190odTests.inc`
-for the auto-look rules, `EvPane190fzTests.inc` for the event pane, `Gaps190kfNativesTests.inc` for the sample properties, the audio check and notes tests) and
+for the auto-look rules, `EvPane190fzTests.inc` for the event pane, `Details190lxTests.inc` for the graph lanes,
+`Curves190bwTests.inc` for FL's level scaling, `Rea143aTests.inc` for the Euclidean and humanize tools,
+`Gaps190kfNativesTests.inc` for the sample properties, the audio check and notes tests,
+`LiveScr190drTests.inc` / `ClipLaunch190kcTests.inc` / `Rack190ncTests.inc` for the session mixer) and
 otherwise assert the ported laws directly (layout, clamping, drag values, state machines, round trips).
 
 ## Notes
@@ -55,7 +59,7 @@ The large component files of `src/ui` are still to port, largest first: `Channel
 `DetailView.cpp`, `SettingsPages.cpp`, `SlicexEditor.cpp`, `RackEditor.cpp`, `SimpleDock.cpp`, `VisualEditors.cpp`,
 `Toolbar.cpp`, `ExportDialog.cpp`, `NewtoneEditor.cpp`, `PluginWindow.cpp`, `HelixEditor.cpp`,
 `VfxEditors.cpp`, `PatcherEditor.cpp`, `AutomationUi.cpp`, `DirectWaveEditor.cpp`, `SettingsDialog.cpp`,
-`FacetEqEditor.cpp`, `TrackerComponent.cpp`, `SessionMixer.cpp`, `Icons.cpp`, `MidiToolsPanel.cpp`,
+`FacetEqEditor.cpp`, `TrackerComponent.cpp`, `Icons.cpp`, `MidiToolsPanel.cpp`,
 `NoteToolDialogs.cpp`, `PolyEditor.cpp`, `AudioEditorTools.cpp`, `ControllerEditors.cpp`, `Workspace.cpp`,
 `WindowOwner.cpp`, `ThemeSettings.cpp`, `MotionOverlay.cpp`, `PluginSkin.cpp`, `SimpleWorkflow.cpp`, `DemoMode.cpp`,
 `FlExtraEditors.cpp`, `DanceView.cpp`, `Updater.cpp`, `ClipAudioPanel.cpp`, `NativeChild.cpp`, `AdrWindow.cpp`,

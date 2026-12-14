@@ -24,8 +24,11 @@ pub fn end_signal_step(sig: i32) -> String {
 /// "  (<symbol>)" when `symbol_of` knows the address. Other lines are kept.
 pub fn symbolize_own_frames(text: &str, base: u64, mut symbol_of: impl FnMut(u64) -> String) -> String {
     let mut out = String::new();
-    for line in text.split('\n') {
-        let mut line = line.to_owned();
+    // the C++ walks [start, '\n') while start < text.size(): a last empty line is not one
+    let mut start = 0;
+    while start < text.len() {
+        let end = text[start..].find('\n').map(|at| start + at).unwrap_or(text.len());
+        let mut line = text[start..end].to_owned();
         if let Some(at) = line.find("LYNX.exe+0x") {
             if !line.contains("  (") {
                 let hex: String = line[at + 11..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
@@ -39,8 +42,8 @@ pub fn symbolize_own_frames(text: &str, base: u64, mut symbol_of: impl FnMut(u64
         }
         out += &line;
         out.push('\n');
+        start = end + 1;
     }
-    // the C++ loop appends a '\n' after every line, including a last empty one when the text ends with '\n'
     out
 }
 
@@ -72,5 +75,9 @@ mod tests {
         assert!(out.contains("other.dll+0x20"));
         assert!(out.contains("LYNX.exe+0x30  (already)"));
         assert!(!out.contains("LYNX.exe+0x30  (already)  ("));
+        // the C++ loop ends at the end of the text: no empty line is added for a last '\n'
+        assert_eq!(symbolize_own_frames("a\n", 0, |_| String::new()), "a\n");
+        assert_eq!(symbolize_own_frames("a", 0, |_| String::new()), "a\n");
+        assert_eq!(symbolize_own_frames("", 0, |_| String::new()), "");
     }
 }

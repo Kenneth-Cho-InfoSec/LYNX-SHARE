@@ -20,7 +20,7 @@ duplicated here; this crate adds what was missing and depends on them.
 | Rust module | C++ source | Notes |
 |---|---|---|
 | `lv2_defines.rs` | `plugin/lv2/JuceLV2Defines.h` | `lv2_uri` from the CLAP id (`https://lynx-share.com/plugins/lv2/<after com.ka1-s.lynx.>`); every catalog entry has a unique URI. |
-| `clap_entry.rs` | `plugin/ClapEntry.cpp` | The CLAP ABI-independent bridge: descriptors (id / name / vendor / url / version / description) from `plugins.def`, `features_of` (the full effect-kind table), the factory's `find_by_id`, `take_event` (parameter clamp and range, note-on / note-off / choke to MIDI channels 1..16, raw MIDI), `PendingParams` + `pending_events` (the processor-to-host parameter notifications), `route_main` / `route_side` (input copied to output or cleared, instrument status, side-chain copy) and the transport-to-playhead conversion (Q31 beat times). The CLAP C structs and the JUCE `AudioProcessor` adapter are the glue. |
+| `clap_entry.rs` | `plugin/ClapEntry.cpp` | The CLAP ABI-independent bridge: descriptors (id / name / vendor / url / version / description) from `plugins.def`, `features_of` (the full effect-kind table), the factory's `find_by_id`, `take_event` (parameter clamp and range, note-on / note-off / choke to MIDI channels 1..16, raw MIDI), `PendingParams` + `pending_events` (the processor-to-host parameter notifications, suppressed while a state is loading), `route_main` / `route_main_channels` / `route_side` (input copied to output or cleared, mono/duplicated channel clamp, instrument status, side-chain copy), the `process` output guard and side-chain branch decision, the extension table (`extension_of`, the entry's factory id, gui api support/preferred api and the native api per OS), the audio ports (effect Input + Sidechain, instrument none; one stereo Output), the note ports (instruments only, CLAP+MIDI dialects) and the parameter infos (id = index, automatable, 0..1, 255-character name), and the transport-to-playhead conversion (Q31 beat times). The CLAP C structs and the JUCE `AudioProcessor` adapter are the glue. |
 
 `Vst3Entry.cpp` / `Lv2Entry.cpp`'s identity and `createPluginFilter` are already in
 `lynx-platform::plugin_host` (the `AudioProcessorHost` trait); `LinkAnchor.cpp` is
@@ -46,6 +46,7 @@ duplicated here; this crate adds what was missing and depends on them.
 | `linux_realtime.rs` | `platform/LinuxRealtime.{h,cpp}` | The audio-thread registry: 64 slots, a device epoch, the first device thread of an epoch (the `device_thread` argument), the per-thread once-per-epoch note, `promote_pending` (device thread at priority 70, others at 65) updating the device status / priority, `status`, `device_priority`, `reset_for_new_device` and `describe`. The promotion itself is `lynx-platform::realtime::promote_thread`; `current_thread_id` is `gettid` on Linux (0 elsewhere). The registry is portable state and is tested with a fake promote function. |
 | `helper_dock_mac.rs` | `platform/HelperDockMac.mm` | The AppKit side of `helper_dock`: `set_activation_policy` on `NSApp` and `activation_policy_of` on `NSRunningApplication`, through the Objective-C runtime (`cfg(target_os = "macos")`, documented `unsafe`). Only built on macOS. |
 | `crash_profiler.rs` | `platform/CrashGuard.cpp` (symbolization, profiler, stall sampler) | Portable pure logic of `symbolizeOwnFrames` (`symbolize_own_frames_with`), `MainProfiler` (`clamp_profiler_params`, `profile_header_line`, `function_of`, `ProfileWindow::record_tick` / `format_window`), and `StallSampler` (`clamp_stall_interval_us`, `is_audio_thread`, `should_sample_stacks`, `watched_thread_display_name`, `format_stall_report`). |
+| `crash_os.rs` | `platform/CrashGuard.cpp` (the OS machinery) | Whose fault it is (`is_runtime_library_name`, `synchronous_fault`, `in_forked_copy`, `owner_of`, `fault_is_plugins`), the thread's stack and its walk to the thread start (`on_own_stack`, the `ThreadWalk` trait, `walks_to_thread_start`), the process behind it (`process_start_time`, the `process_running_decision` rule, `process_running`), the signal installer and pass-on decision (`guarded_signals`, `install_guard_signals`, `pass_decision`), the Unix fault guard (`GuardFrame`, `run_guarded`), the crash watchdog thread (`WatchdogThread`), the UI hang watch thread (`HangWatchThread`) and the SIGPROF stack sampler. `dladdr` module tables and frame text are here too (`frame_text` names a module by its file name with either path separator). The Windows SEH walk's real `RtlVirtualUnwind` adapter and the aarch64 vDSO register fallback stay glue (`shortcut` noted in the file). |
 
 `src/platform/OsClipboardFiles.{h,cpp}` is covered by `lynx-platform::clipboard` (the CF_HDROP list, the system
 clipboard readers and which clipboard a Ctrl+V takes), and `OsClipboardFilesMac.mm` by
@@ -56,9 +57,7 @@ still show as unmatched; the mapping above is the answer.
 
 - The AppKit `NSEvent` monitor (`macInstallMonitor`) and the JUCE async policy re-apply: both need JUCE's message
   loop / an Objective-C block, which is the glue layer.
-- The signal handlers, the fault guard's frame walking, the watchdog thread and the UI hang watch of
-  `CrashGuard.cpp`: OS signal/threading machinery; their portable classification and session state are in
-  `crash_handlers.rs`.
+- The Windows SEH frame walk's real `RtlVirtualUnwind` adapter (its decision is `crash_os::walks_to_thread_start`), the aarch64 vDSO register fallback of the hang sampler, and the watchdog thread / hang watch's UI wiring: OS machinery. Their portable decisions, threads and text are in `crash_handlers.rs` and `crash_os.rs`.
 - The native file-type registration on macOS and the Windows AppImage path: LYNX's menu entries there are the
   `.app` bundle's, as the C++ has no branch for them.
 - The bank factories (`src/core/*Bank.cpp`) are the `Preset::apply` closure boundary of
@@ -66,7 +65,7 @@ still show as unmatched; the mapping above is the answer.
 
 ## Testing
 
-`cargo test -p lynx-platform-b` → 55 tests, all green:
+`cargo test -p lynx-platform-b` → 107 tests, all green:
 
 - `cvwait`: 3 tests (`tests/Lighter190laTests.inc`)
 - `power_throttling`: 3 (+1 `cfg(windows)`; the holder count and the thread / process state masks are portable)
@@ -74,7 +73,7 @@ still show as unmatched; the mapping above is the answer.
 - `thread_instructions`: 2 (+1 `cfg(not(linux))`; the counter-read interpretation is portable)
 - `helper_dock`: 4 (`tests/HelperDock190urTests.inc` policies, tokenizer, the AppKit policy numbers, non-mac report)
 - `lv2_defines`: 2
-- `clap_entry`: 7 (the factory behind `AudioProcessorHost` too)
+- `clap_entry`: 14 (the factory behind `AudioProcessorHost` too, plus the extension table, audio/note port descriptors, parameter infos, the process output guard / side-chain branch, mono main input, and param changes suppressed while loading state)
 - `mingw_fixes`: 2 (the IID comes from the interface, GUID text)
 - `os_keys_mac`: 2 (key-code table, raw key translation)
 - `os_clipboard_files_mac`: 2 (file-URL selection, change-count text)
@@ -82,8 +81,14 @@ still show as unmatched; the mapping above is the answer.
 - `file_types_os`: 4 (association table, current check, UTF-16 registry decoding, Windows-only file properties)
 - `package_migration`: 4 (kept entries / no overwrite / marker, no old folder, package folder, config-home rule)
 - `linux_realtime`: 4 (device priority, epoch note, new device, slot bound)
-- `crash_handlers`: 7 (code names, editor catch rule, allocator classification, watchdog time, session file, caps,
-  one-line steps, the time text)
+- `crash_handlers`: 20 (code names, editor catch rule, allocator classification, C-library abort, end-signal text,
+  watchdog time, session file, caps, one-line steps, the time text, fault catch rule, watched-module prefix,
+  thread-start park decision and its negative, fault count, hang state, hang file text, the file stamp, the
+  watchdog's heap file, the fault probe)
+- `crash_os`: 19 (runtime library names, synchronous fault, fault ownership, pass-on decisions, guard signals,
+  module frame text with both path separators, watchdog thread, hang watch thread, `dladdr` modules, the fault
+  guard, the signal sampler, the object-safe sampler trait, the stack-pointer bounds, the thread-start walk
+  through leaf frames and unwind info, its stop conditions, and the process-liveness decision)
 
 ## CI and cfg coverage
 

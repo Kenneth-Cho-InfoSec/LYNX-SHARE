@@ -6,6 +6,8 @@ pub mod file_chooser;
 pub mod geom;
 pub mod load_trace;
 pub mod missing_files;
+pub mod missing_files_dialog;
+pub mod module_warmup;
 pub mod project_loading;
 pub mod project_names;
 pub mod project_picker;

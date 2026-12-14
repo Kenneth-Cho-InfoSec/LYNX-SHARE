@@ -93,7 +93,8 @@ pub fn target_row_bounds(list: Rect, i: i32) -> Rect {
 
 /// The row index hit by a panel-local point inside `list`, or `None`.
 pub fn target_row_at(list: Rect, x: i32, y: i32, count: usize) -> Option<usize> {
-    if !list.contains(x, y) || count == 0 {
+    let inside = x >= list.x && y >= list.y && x < list.x + list.w && y < list.y + list.h;
+    if !inside || count == 0 {
         return None;
     }
     let row = (y - list.y - 1) / ROW_HEIGHT;

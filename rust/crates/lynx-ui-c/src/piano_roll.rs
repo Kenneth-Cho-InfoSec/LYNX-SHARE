@@ -2290,9 +2290,11 @@ pub fn degree_stamp_keys(key: i32, root: i32, steps: &[i32], size: DegreeSize, i
         let first = intervals.remove(0);
         intervals.push(first + 12);
     }
-    // the root leads, then the others from the lowest up (the stamp's own order)
+    // the root leads, then the others from the lowest up (the stamp's own order); an inversion can
+    // put the root an octave up, so lead with the chord's own octave of it
+    let root_iv = intervals.iter().copied().find(|i| i.rem_euclid(12) == 0).unwrap_or(0);
     let mut out = Vec::new();
-    for iv in std::iter::once(0).chain(intervals.iter().copied()) {
+    for iv in std::iter::once(root_iv).chain(intervals.iter().copied()) {
         let k = root_key + iv;
         if (0..=127).contains(&k) && !out.contains(&k) {
             out.push(k);
@@ -3288,7 +3290,8 @@ mod tests {
         assert_eq!(degree_stamp_keys(62, 0, &[0, 2, 4, 5, 7, 9, 11], DegreeSize::Triad, 0), vec![62, 65, 69]);
         assert_eq!(degree_stamp_keys(67, 0, &[0, 2, 4, 5, 7, 9, 11], DegreeSize::Seventh, 0), vec![67, 71, 74, 77]);
         assert_eq!(degree_stamp_keys(61, 0, &[0, 2, 4, 5, 7, 9, 11], DegreeSize::Triad, 0), vec![60, 64, 67], "nearest in-scale key, down first");
-        assert_eq!(degree_stamp_keys(60, 0, &[0, 2, 4, 5, 7, 9, 11], DegreeSize::Triad, 1), vec![64, 67, 72], "inversion rotates up an octave");
+        // inversion rotates the lowest up an octave; the stamp still leads with the root (now the octave)
+        assert_eq!(degree_stamp_keys(60, 0, &[0, 2, 4, 5, 7, 9, 11], DegreeSize::Triad, 1), vec![72, 64, 67]);
         assert!(degree_stamp_keys(60, 0, &[], DegreeSize::Triad, 0).is_empty());
     }
 
@@ -3457,7 +3460,7 @@ mod tests {
         assert_eq!(script_next_free_group(&sc), 4);
         assert_eq!((sc.notes[0].number, sc.notes[0].pan, sc.notes[0].velocity), (60, 0.5, 0.5));
         assert_eq!((sc.defaults.velocity, sc.defaults.fcut), (Note::default().velocity as f64, 0.5));
-        let sel = script_score_of(&p, 0, &[1], 0, 0, 10, 20, &Note::default());
+        let sel = script_score_of(&p, 0, &[2], 0, 0, 10, 20, &Note::default()); // index 2 is a channel-0 note after the sort
         assert!(sel.has_selection && sel.notes.len() == 1 && sel.notes[0].selected);
         assert_eq!((sel.selection_start, sel.selection_end), (10, 20));
         // mute ch0 in the score (the reference example): apply keeps ch1 + LYNX-only data, bytes stored

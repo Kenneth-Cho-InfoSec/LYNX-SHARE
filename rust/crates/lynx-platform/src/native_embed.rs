@@ -547,7 +547,7 @@ mod windows_dpi {
         unaware: i32,
     }
 
-    unsafe extern "system" fn count(hwnd: Hwnd, lparam: Lparam) -> Bool {
+    unsafe extern "system" fn count_child(hwnd: Hwnd, lparam: Lparam) -> Bool {
         let walk = unsafe { &mut *(lparam as *mut Walk) };
         walk.windows += 1;
         if let (Some(get), Some(aware)) = (walk.get_context, walk.awareness) {
@@ -578,8 +578,8 @@ mod windows_dpi {
                 awareness: Some(std::mem::transmute(aware)),
                 ..Walk::default()
             };
-            count(native_window, &mut walk as *mut Walk as Lparam);
-            EnumChildWindows(native_window, Some(count), &mut walk as *mut Walk as Lparam);
+            count_child(native_window, &mut walk as *mut Walk as Lparam);
+            EnumChildWindows(native_window, Some(count_child), &mut walk as *mut Walk as Lparam);
             (walk.unaware, walk.windows)
         }
     }

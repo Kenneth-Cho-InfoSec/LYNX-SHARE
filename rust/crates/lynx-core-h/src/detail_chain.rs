@@ -122,7 +122,8 @@ pub fn for_track(song: &Song, track: i32) -> Chain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lynx_core::song::links::{PlaylistTrack, PlaylistTrackMode};
+    use lynx_core::song::links::PlaylistTrackMode;
+    use lynx_core::song::playlist::PlaylistTrack;
     use lynx_core::song::mixer::MixerTrack;
     use lynx_core::song::note::Note;
     use lynx_core::song::pattern::Pattern;

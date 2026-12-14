@@ -9,16 +9,18 @@ The non-drawing logic of the `src/ui` files this crate owns: `Adr*`, `VideoTrack
 | --- | --- | --- |
 | `ui/AdrWindow.cpp` (panel actions) | `adr_panel.rs` | add cue, set in/out, delete cue, CSV import merge, use / delete / add / collect takes, comp strip time ↔ x |
 | `ui/AdrWindow.cpp` (record cycle) | `adr_cycle.rs` | Rehearse / Record / Play decisions, stop/finish timer, guide + beeps plan, fresh take clips, take alignment (resample → `lynx-engine-i`'s `DialogueAlign::align` → `warp`) |
-| `ui/AdrWindow.cpp` (engine side) | `adr_engine.rs` | `EngineCycle` applies the cycle behind `CycleHost`; `AdrEngine` is the concrete implementation over `lynx-core`'s `Song` + `AdrSession` (transport, record options, insert arming, loop/mode, guide routing, beeps channel and clips, restore) |
-| `ui/AdrWindow.cpp` (align thread) | `adr_align.rs` | the align job, offline run, 24-bit mono WAV write/read, `beep_wav`, and `AlignWorker` (std::thread: spawn, progress channel, cancel flag, join) behind `AlignHost` |
+| `ui/AdrWindow.cpp` (engine side) | `adr_engine.rs` | `EngineCycle` applies the cycle behind `AudioEngine`; `SongEngine` is the concrete implementation over `lynx-core`'s `Song` + `AdrSession` (transport, record options, insert arming, loop/mode, guide routing, beeps channel and clips, restore); `collect_plan` groups fresh recorded clips into takes |
+| `ui/AdrWindow.cpp` (align thread) | `adr_align.rs` | the align job, the guide / take clip choice and its span, the aligned take's install plan, offline run, 24-bit mono WAV write/read, `beep_wav`, and `AlignWorker` (std::thread: spawn, progress channel, cancel flag, join) behind `AlignHost` |
 | `ui/VideoTracks.cpp` (`VideoLanesView`) | `video_lanes.rs` | `contentHeight`, `laneHeight`, `laneTop`, `secondsAt`, `xOf`, `hitAt`, `hasVideo`, `videoFileFor` |
-| `ui/VideoTracks.cpp` (lanes) | `video_lanes_edit.rs` | import placement and project rate, move/trim/divider drag, delete, mute, track name/colour, hints |
+| `ui/VideoTracks.cpp` (lanes) | `video_lanes_edit.rs` | import placement and project rate, move/trim/divider drag, delete, mute, track name/colour, hints, extracting a video's sound as a playlist audio clip |
 | `ui/VideoTracks.cpp` (export) | `video_export.rs` | export clip, stream-copy / H.264 / MPEG-4 attempts, ffmpeg arguments, `run_mux` behind `MuxProcessHost` / `MuxProcess` |
 | `ui/VideoPlayerView.cpp` | `video_player_view.rs` | typed time and frame rate, seconds ↔ 100 ns, start/end type-in, video extensions |
+| `ui/VideoPlayerView.cpp` (editor) | `video_player_editor.rs` | decoder size fit, frame step and arrow keys, seek, Play / Pause / Stop, status line, locate button, surface message, load, detached size, adding the sound track as a playlist clip |
 | `ui/VideoMedia.cpp` (`scaleBgra`) | `video_media.rs` | scaling decoded BGRA frames |
 | `ui/VideoMedia.cpp` (cache / frames) | `video_media_state.rs` | probe cache, sound-track cache and extraction, messages, `FrameDecoder` source/size/request state and decisions, behind `DecoderHost` |
 | `ui/VideoMedia.cpp` (ffmpeg) | `video_ffmpeg.rs` | command line, process state, frame queue, seek, late frames, teardown, behind `ProcessHost` / `Process` |
 | video UI decisions | `video_editor_ui.rs` | surface message, locate button, status line, picture fit and decoder size, seek ticks, overlay shapes, thumbnail strip layout/index/args, track/lane/player menus, file patterns |
+| `ui/VideoTracks.cpp` (thumbnails) | `video_thumbs.rs` | `ThumbStrip` generation: native reader coarse-to-fine passes (stride 8→4→2→1, 240-read cap, seek target), the ffmpeg whole-strip path stopping at a short frame, scaled BGRA slots with monotone `ready`, the per-path strip cache, `thumbAt` nearest-decoded, and `waitForThumbnails` polling, behind `ThumbHost` / `ThumbReader` |
 
 ## Reused (not ported again)
 
@@ -42,7 +44,7 @@ transport, sample library, threads and JUCE objects stay in the host.
 
 ## Tests
 
-`cargo test -p lynx-ui-p` (48 tests). From `tests/Video174dTests.inc`:
+`cargo test -p lynx-ui-p` (87 tests). From `tests/Video174dTests.inc`:
 `video174d_dialogue_alignment` (ADR align path, fake take-audio host) and
 `video174d_player_clock_follows_the_tempo` (`lynx-core-j` instrument, fake host song).
 `video174d_tempo_map`, and the `tests/VideoPlayer165Tests.inc` cases, are covered by
@@ -50,7 +52,11 @@ transport, sample library, threads and JUCE objects stay in the host.
 frame decisions, the ffmpeg process with a fake process, the record cycle with a fake engine and
 with the concrete `AdrEngine`, the align worker (done / cancel / fail), the beep and take WAV
 round trips, export attempts and the mux process host, drags, imports, ranges, picture fit,
-overlay geometry, thumbnails and menus.
+overlay geometry, thumbnails and menus. The Video Player editor's decisions and the extracted audio clip
+have their own edge-case tests (fit, seeks, transport, status line, surface message, clip placement and
+overlap). The ADR tests also cover the guide / take clip choice and span, the aligned take's install
+plan, grouping fresh recorded clips into takes, record-arm and monitoring edges, and a take with a
+constant timing drift aligned back.
 
 ## Remaining
 

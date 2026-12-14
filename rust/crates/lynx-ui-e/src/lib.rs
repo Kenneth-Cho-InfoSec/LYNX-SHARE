@@ -5,11 +5,16 @@
 
 pub mod browser_collections;
 pub mod browser_double_click;
+pub mod browser_drop;
+pub mod browser_keys;
 pub mod browser_places;
 pub mod browser_qol;
+pub mod browser_rows;
+pub mod browser_scope;
 pub mod browser_send;
 pub mod browser_tags;
 pub mod browser_tags_live;
+pub mod browser_tree;
 pub mod key_follow;
 pub mod loop_keywords;
 pub mod midi_preview;

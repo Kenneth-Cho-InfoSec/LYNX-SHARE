@@ -1043,6 +1043,12 @@ fn decode_residue(
 pub struct Vorbis {
     pub sample_rate: u32,
     pub channels: usize,
+    /// libvorbis `vorbis_info` bitrate fields from the id header (bytes
+    /// 16..28, signed LE, in packet order upper/nominal/lower; 0 = unset).
+    pub bitrate_upper: i32,
+    pub bitrate_nominal: i32,
+    pub bitrate_lower: i32,
+    pub comment: crate::comment::VorbisComment,
     blocksize: [usize; 2],
     codebooks: Vec<Codebook>,
     floor_config: Vec<Floor>,
@@ -1060,6 +1066,15 @@ pub struct Vorbis {
     discard_samples_deferred: usize,
     samples_output: u64,
 
+    // libvorbis' granule-position tracking (block.c, vorbis_synthesis_blockin).
+    granulepos: i64,
+    sequence: i64,
+    sample_count: i64,
+    previous_block: usize,
+    current_block: usize,
+    packetno: u32,
+    current_packetno: u32,
+
     window: [Vec<f32>; 2],
     mdct: [Option<Mdct>; 2],
     longest_floorlist: usize,
@@ -1070,6 +1085,10 @@ impl Vorbis {
         Self {
             sample_rate: 0,
             channels: 0,
+            bitrate_upper: 0,
+            bitrate_nominal: 0,
+            bitrate_lower: 0,
+            comment: crate::comment::VorbisComment::new(),
             blocksize: [0, 0],
             codebooks: Vec::new(),
             floor_config: Vec::new(),
@@ -1085,6 +1104,13 @@ impl Vorbis {
             first_decode: true,
             discard_samples_deferred: 0,
             samples_output: 0,
+            granulepos: -1,
+            sequence: -1,
+            sample_count: -1,
+            previous_block: 0,
+            current_block: 0,
+            packetno: 0,
+            current_packetno: 0,
             window: [Vec::new(), Vec::new()],
             mdct: [None, None],
             longest_floorlist: 0,
@@ -1115,6 +1141,11 @@ impl Vorbis {
         if rate == 0 {
             return Err(());
         }
+        // libvorbis `_vorbis_unpack_info`: bitrate fields are signed, packet
+        // order upper / nominal / lower, no range validation (0 = unset).
+        let bitrate_upper = i32::from_le_bytes(p[16..20].try_into().unwrap());
+        let bitrate_nominal = i32::from_le_bytes(p[20..24].try_into().unwrap());
+        let bitrate_lower = i32::from_le_bytes(p[24..28].try_into().unwrap());
         let x = p[28];
         let log0 = x & 15;
         let log1 = x >> 4;
@@ -1126,6 +1157,9 @@ impl Vorbis {
         }
         self.channels = channels;
         self.sample_rate = rate;
+        self.bitrate_upper = bitrate_upper;
+        self.bitrate_nominal = bitrate_nominal;
+        self.bitrate_lower = bitrate_lower;
         self.blocksize = [1usize << log0, 1usize << log1];
         Ok(())
     }
@@ -1134,25 +1168,9 @@ impl Vorbis {
         if p.len() < 7 || p[0] != 3 || !vorbis_validate(&p[1..]) {
             return Err(());
         }
-        let mut pos = 7usize;
-        // vendor string
-        let vlen = read_u32(p, &mut pos)? as usize;
-        pos = pos.checked_add(vlen).ok_or(())?;
-        if pos > p.len() {
-            return Err(());
-        }
-        // user comments
-        let count = read_u32(p, &mut pos)? as usize;
-        for _ in 0..count {
-            let len = read_u32(p, &mut pos)? as usize;
-            pos = pos.checked_add(len).ok_or(())?;
-            if pos > p.len() {
-                return Err(());
-            }
-        }
-        if pos >= p.len() || p[pos] & 1 == 0 {
-            return Err(());
-        }
+        // libvorbis `_vorbis_unpack_comment`, kept (not just framing-checked)
+        // so callers can query vendor/tags as `vorbis_comment_query` does.
+        self.comment = crate::comment::parse(p)?;
         Ok(())
     }
 
@@ -1664,6 +1682,13 @@ impl Vorbis {
         self.window = [compute_window(self.blocksize[0]), compute_window(self.blocksize[1])];
         self.mdct = [Some(Mdct::new(self.blocksize[0])), Some(Mdct::new(self.blocksize[1]))];
         self.previous_length = 0;
+        self.granulepos = -1;
+        self.sequence = -1;
+        self.sample_count = -1;
+        self.previous_block = 0;
+        self.current_block = 0;
+        // The three header packets were the first packets of the logical stream.
+        self.packetno = 3;
     }
 
     fn get_window(&self, len: usize) -> Option<&[f32]> {
@@ -1705,9 +1730,34 @@ impl Vorbis {
         Some((i, n, left_start, left_end, right_start, right_end))
     }
 
+    /// A packet hole from the Ogg layer: libogg counts it as a packet, so the
+    /// next decoded packet is out of sequence and its granule count restarts.
+    pub fn hole(&mut self) {
+        self.packetno = self.packetno.wrapping_add(1);
+    }
+
+    /// stb_vorbis_flush_pushdata's decoder reset: parsed setup (codebooks,
+    /// floors, modes) is kept; window/sample state is dropped so the next
+    /// packet starts a fresh overlap (its `finish_frame` produces 0, as
+    /// `previous_length == 0`) and granulepos/sequence re-establish from the
+    /// next page. `first_decode` goes false, per stb.
+    pub fn reset_stream(&mut self) {
+        self.previous_length = 0;
+        self.first_decode = false;
+        self.discard_samples_deferred = 0;
+        self.samples_output = 0;
+        self.granulepos = -1;
+        self.sequence = -1;
+        self.sample_count = -1;
+    }
+
     /// Decodes one audio packet. Returns `(len, left, right)` for
     /// `finish_frame`, or `None` for a packet that produced no frame.
     pub fn decode_audio_packet(&mut self, packet: &[u8]) -> Option<(usize, usize, usize)> {
+        // libogg counts every packet it hands out, including the ones the
+        // Vorbis decoder rejects.
+        self.current_packetno = self.packetno;
+        self.packetno = self.packetno.wrapping_add(1);
         let mut br = Bits::new(packet);
         let (mode, n, left_start, left_end, right_start, right_end) =
             self.decode_initial(&mut br)?;
@@ -1736,6 +1786,7 @@ impl Vorbis {
     ) -> Option<(usize, usize)> {
         let n2 = n >> 1;
         let blockflag = self.mode_config[mode].blockflag;
+        self.current_block = blockflag as usize;
         let map = self.mapping[self.mode_config[mode].mapping].clone();
 
         let mut zero_channel = vec![false; self.channels];
@@ -1993,20 +2044,35 @@ impl Vorbis {
 
     /// Overlap-adds the current frame with the previous one and returns the
     /// number of finished samples starting at `left`.
-    pub fn finish_frame(&mut self, len: usize, left: usize, right: usize) -> usize {
+    ///
+    /// `granule` is the page granule position of the packet (`u64::MAX` when
+    /// it carried none) and `eos` is the end-of-stream flag of its packet.
+    /// The granule bookkeeping is libvorbis' `vorbis_synthesis_blockin`: the
+    /// count is lost after a packet hole and recovered from the next page
+    /// granule, which then trims the start (or the end, at EOS) of a frame.
+    pub fn finish_frame(
+        &mut self,
+        len: usize,
+        left: usize,
+        right: usize,
+        granule: u64,
+        eos: bool,
+    ) -> (usize, usize) {
         if self.previous_length > 0 {
             let n = self.previous_length;
-            let Some(w) = self.get_window(n) else {
-                return 0;
-            };
-            let w = w.to_vec();
-            for i in 0..self.channels {
-                let pw = &self.previous_window[i];
-                for j in 0..n {
-                    if left + j < self.channel_buffers[i].len() && j < pw.len() && n - 1 - j < w.len()
-                    {
-                        self.channel_buffers[i][left + j] = self.channel_buffers[i][left + j] * w[j]
-                            + pw[j] * w[n - 1 - j];
+            if let Some(w) = self.get_window(n) {
+                let w = w.to_vec();
+                for i in 0..self.channels {
+                    let pw = &self.previous_window[i];
+                    for j in 0..n {
+                        if left + j < self.channel_buffers[i].len()
+                            && j < pw.len()
+                            && n - 1 - j < w.len()
+                        {
+                            self.channel_buffers[i][left + j] = self.channel_buffers[i][left + j]
+                                * w[j]
+                                + pw[j] * w[n - 1 - j];
+                        }
                     }
                 }
             }
@@ -2015,7 +2081,10 @@ impl Vorbis {
         let prev = self.previous_length;
         self.previous_length = len.saturating_sub(right);
         if std::env::var_os("LYNX_TRACE").is_some() {
-            eprintln!("finish_frame len={len} left={left} right={right} prev={prev} new_prev={}", self.previous_length);
+            eprintln!(
+                "finish_frame pktno={} granule={} eos={} len={len} left={left} right={right} prev={prev} new_prev={}",
+                self.current_packetno, granule, eos, self.previous_length
+            );
         }
         let copy = self.previous_length.min(self.previous_window.first().map_or(0, |v| v.len()));
         for i in 0..self.channels {
@@ -2024,14 +2093,76 @@ impl Vorbis {
             }
         }
 
-        if prev == 0 {
-            return 0;
+        // libvorbis emits exactly one frame advance per block after the
+        // first (short/long transitions included), where stb's overlap
+        // returns a shorter range. Keep libvorbis' count so a malformed
+        // stream that resets the granule count has the same length.
+        let advance =
+            (self.blocksize[self.previous_block] / 4 + self.blocksize[self.current_block] / 4) as i64;
+        let limit = self
+            .channel_buffers
+            .first()
+            .map_or(0, |b| b.len().saturating_sub(left));
+        let produced = if prev == 0 {
+            0
+        } else {
+            (advance as usize).min(limit) as i64
+        };
+        let mut trim_start = 0i64;
+        let mut trim_end = 0i64;
+
+        // libvorbis block.c: sequence tracking, then granule position.
+        let seq = self.current_packetno as i64;
+        if self.sequence == -1 || self.sequence + 1 != seq {
+            self.granulepos = -1;
+            self.sample_count = -1;
+        }
+        self.sequence = seq;
+
+        if self.sample_count == -1 {
+            self.sample_count = 0;
+        } else {
+            self.sample_count += advance;
         }
 
-        let right = right.min(len);
-        let produced = right.saturating_sub(left);
+        let packet_granule = if granule == u64::MAX { -1 } else { granule as i64 };
+        if self.granulepos == -1 {
+            if packet_granule != -1 {
+                self.granulepos = packet_granule;
+                if self.sample_count > self.granulepos {
+                    let extra = (self.sample_count - packet_granule).max(0);
+                    if eos {
+                        trim_end = extra.min(produced);
+                    } else {
+                        trim_start = extra.min(produced);
+                    }
+                }
+            }
+        } else {
+            self.granulepos += advance;
+            if packet_granule != -1 && self.granulepos != packet_granule {
+                if self.granulepos > packet_granule && eos {
+                    trim_end = (self.granulepos - packet_granule).min(produced);
+                }
+                self.granulepos = packet_granule;
+            }
+        }
+        if std::env::var_os("LYNX_TRACE").is_some() {
+            eprintln!(
+                "  seq={seq} advance={advance} sample_count={} granulepos={} pkt_granule={packet_granule} produced={produced} trim_start={trim_start} trim_end={trim_end}",
+                self.sample_count, self.granulepos
+            );
+        }
+        self.previous_block = self.current_block;
+
+        let left = left + trim_start as usize;
+        if prev == 0 {
+            return (left, 0);
+        }
+
+        let produced = (produced - trim_start - trim_end).max(0) as usize;
         self.samples_output += produced as u64;
-        produced
+        (left, produced)
     }
 
     /// Copies `count` finished samples starting at `left` into per-channel
@@ -2047,15 +2178,6 @@ impl Vorbis {
 
 fn self_channels(buffers: &[Vec<f32>]) -> usize {
     buffers.len()
-}
-
-fn read_u32(p: &[u8], pos: &mut usize) -> Result<u32> {
-    if *pos + 4 > p.len() {
-        return Err(());
-    }
-    let v = u32::from_le_bytes(p[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
-    Ok(v)
 }
 
 impl Default for Vorbis {
@@ -2136,6 +2258,49 @@ mod tests {
         let packet = [0x00];
         let mut br = Bits::new(&packet);
         assert!(decode_floor0(&mut br, &g, &books, 32).is_none());
+    }
+
+    /// A minimal, valid Vorbis identification header.
+    fn id_header(channels: u8, rate: u32) -> Vec<u8> {
+        let mut p = vec![1];
+        p.extend_from_slice(b"vorbis");
+        p.extend_from_slice(&0u32.to_le_bytes()); // version
+        p.push(channels);
+        p.extend_from_slice(&rate.to_le_bytes());
+        p.extend_from_slice(&[0; 12]); // bitrate upper / nominal / lower
+        p.push(0x66); // blocksize: 64 / 64
+        p.push(1); // framing
+        p
+    }
+
+    #[test]
+    fn id_header_rejects_zero_channels() {
+        assert!(Vorbis::new().read_id_header(&id_header(1, 44100)).is_ok());
+        assert!(Vorbis::new().read_id_header(&id_header(0, 44100)).is_err());
+        // The Vorbis header itself allows up to 255 channels; the wrapper's
+        // mono/stereo limit is enforced at the stream level, and > 16 is
+        // rejected here (stb_vorbis' CHANNELS limit).
+        assert!(Vorbis::new().read_id_header(&id_header(17, 44100)).is_err());
+        assert!(Vorbis::new().read_id_header(&id_header(2, 0)).is_err());
+    }
+
+    #[test]
+    fn id_header_bitrates_are_signed_le_upper_nominal_lower() {
+        // libvorbis `_vorbis_unpack_info` order, distinct values pin the
+        // field order; negatives/i32 extremes pin the signed cast.
+        let mut p = id_header(2, 44100);
+        p[16..20].copy_from_slice(&(-1i32).to_le_bytes()); // upper
+        p[20..24].copy_from_slice(&77_333i32.to_le_bytes()); // nominal
+        p[24..28].copy_from_slice(&i32::MIN.to_le_bytes()); // lower
+        let mut v = Vorbis::new();
+        v.read_id_header(&p).unwrap();
+        assert_eq!(v.bitrate_upper, -1);
+        assert_eq!(v.bitrate_nominal, 77_333);
+        assert_eq!(v.bitrate_lower, i32::MIN);
+        // unset (all zero) stays zero, as in the fixtures
+        let mut v = Vorbis::new();
+        v.read_id_header(&id_header(1, 44100)).unwrap();
+        assert_eq!((v.bitrate_upper, v.bitrate_nominal, v.bitrate_lower), (0, 0, 0));
     }
 
     #[test]

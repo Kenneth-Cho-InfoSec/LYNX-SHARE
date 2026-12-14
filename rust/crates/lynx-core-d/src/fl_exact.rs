@@ -347,6 +347,13 @@ pub mod flshape {
         params[1] = normalised(s.post, 0, 160);
     }
 
+    pub fn soft_clipper_from_params(params: &[f32]) -> SoftClipperState {
+        SoftClipperState {
+            threshold: raw_from(params.first().copied().unwrap_or(0.0), 1, 127),
+            post: raw_from(params.get(1).copied().unwrap_or(0.0), 0, 160),
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct WsPoint {
         pub dt: f32,
@@ -1939,6 +1946,17 @@ pub mod stereofx {
         p[5] = to_unit(s.invert, 0, 2);
     }
 
+    pub fn stereo_enhancer_from_params(p: &[f32]) -> StereoEnhancerState {
+        StereoEnhancerState {
+            pan: raw_from(p.first().copied().unwrap_or(0.0), -128, 128),
+            volume: raw_from(p.get(1).copied().unwrap_or(0.0), 0, 320),
+            separation: raw_from(p.get(2).copied().unwrap_or(0.0), -96, 96),
+            delay: raw_from(p.get(3).copied().unwrap_or(0.0), -512, 512),
+            post: if p.get(4).copied().unwrap_or(0.0) >= 0.5 { 1 } else { 0 },
+            invert: raw_from(p.get(5).copied().unwrap_or(0.0), 0, 2),
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct TransientProcessorState {
         pub attack: i32,
@@ -2017,6 +2035,102 @@ pub mod stereofx {
         let raw = [s.width, s.separation, s.low_bypass, s.mono_bass, s.enable];
         for i in 0..5 {
             p[i] = to_unit(raw[i], SP_LO[i], SP_HI[i]);
+        }
+    }
+}
+
+pub mod flmb {
+    use super::*;
+
+    pub const CONTROLS: usize = 28;
+    pub const PARAMS: usize = CONTROLS;
+    pub const LINEAR_PHASE_LATENCY: usize = 52;
+
+    pub const CONTROL_MIN: [i32; CONTROLS] = [
+        0, 0, 0, 0, 20, 0, 0, 0, 1, 100, 0, 0, 20, 20,
+        0, 0, 0, 1, 100, 0, 0, 20, 0, 0, 0, 1, 100, 0,
+    ];
+    pub const CONTROL_MAX: [i32; CONTROLS] = [
+        65536, 1, 1, 2, 20000, 65536, 65536, 65536, 1000, 10000, 65536, 2, 20000, 20000,
+        65536, 65536, 65536, 1000, 10000, 65536, 2, 20000, 65536, 65536, 65536, 1000, 10000, 65536,
+    ];
+    pub const CONTROL_DEFAULT: [i32; CONTROLS] = [
+        32768, 0, 0, 0, 17000, 21845, 45875, 32768, 100, 1000, 52429,
+        0, 17000, 6500, 21845, 48875, 32768, 100, 1000, 52429,
+        0, 6500, 21845, 45875, 32768, 100, 1000, 52429,
+    ];
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct State {
+        pub version: i32,
+        pub c: [i32; CONTROLS],
+    }
+    impl Default for State {
+        fn default() -> Self { Self { version: 0, c: CONTROL_DEFAULT } }
+    }
+
+    pub fn parse(d: &[u8]) -> Option<State> {
+        if d.len() < 4 + CONTROLS * 4 {
+            return None;
+        }
+        let mut s = State { version: i32_at(d, 0), ..Default::default() };
+        if s.version > 0 {
+            return None;
+        }
+        for i in 0..CONTROLS {
+            s.c[i] = i32_at(d, 4 + 4 * i).clamp(CONTROL_MIN[i], CONTROL_MAX[i]);
+        }
+        Some(s)
+    }
+
+    pub fn normalised_value(r: i32, min: i32, max: i32) -> f32 {
+        if max > min { (r.clamp(min, max) - min) as f32 / (max - min) as f32 } else { 0.0 }
+    }
+
+    pub fn raw_value(v: f32, min: i32, max: i32) -> i32 {
+        min + (v.clamp(0.0, 1.0) as f64 * (max - min) as f64).round() as i32
+    }
+
+    pub fn to_params(s: &State, p: &mut [f32]) {
+        for i in 0..CONTROLS {
+            p[i] = normalised_value(s.c[i], CONTROL_MIN[i], CONTROL_MAX[i]);
+        }
+    }
+
+    pub fn param_name(i: usize) -> &'static str {
+        const NAMES: [&str; PARAMS] = [
+            "Output gain", "Limiter", "Linear phase",
+            "High mode", "High crossover", "High gain", "High threshold", "High ratio",
+            "High attack", "High release", "High knee",
+            "Mid mode", "Mid upper crossover", "Mid lower crossover", "Mid gain",
+            "Mid threshold", "Mid ratio", "Mid attack", "Mid release", "Mid knee",
+            "Low mode", "Low crossover", "Low gain", "Low threshold", "Low ratio",
+            "Low attack", "Low release", "Low knee",
+        ];
+        NAMES.get(i).copied().unwrap_or("")
+    }
+
+    pub fn param_text(i: usize, value: f32) -> String {
+        if i >= PARAMS {
+            return String::new();
+        }
+        let r = raw_value(value, CONTROL_MIN[i], CONTROL_MAX[i]);
+        let v = (r - CONTROL_MIN[i]) as f64 / (CONTROL_MAX[i] - CONTROL_MIN[i]) as f64;
+        let db = |g: f64| -> String {
+            if g <= 0.0 { "-inf dB".to_string() } else { format!("{:+.1} dB", 20.0 * g.log10()) }
+        };
+        match i {
+            0 => db(4.0f64.powf(v) - 1.0),
+            1 | 2 => if r != 0 { "on".to_string() } else { "off".to_string() },
+            3 | 11 | 20 => match r { 0 => "compress".to_string(), 1 => "off".to_string(), _ => "bypass".to_string() },
+            4 | 12 | 13 | 21 => format!("{:.0} Hz", 19981.0f64.powf(v.sqrt()) + 19.0),
+            5 | 14 | 22 => db(8.0f64.powf(v) - 1.0),
+            6 | 15 | 23 => format!("{:.1} dB", 60.0 * v - 60.0),
+            7 | 16 | 24 => format!("{:.0}%", 100.0 * v),
+            8 | 17 | 25 => format!("{:.1} ms", 1000.0 * (v * 0.1 + 5.882352941176471e-05)),
+            9 | 18 | 26 => format!("{:.0} ms", 1000.0 * (v * 0.99 + 0.01)),
+            10 | 19 | 27 => format!("{:.0}%", 100.0 * v),
+            _ => String::new(),
         }
     }
 }

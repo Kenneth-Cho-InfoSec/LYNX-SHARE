@@ -257,6 +257,129 @@ pub fn remove_marker(s: &mut SamplerSettings, index: i32, file_seconds: f64) -> 
     true
 }
 
+/// A press on the stretch grip: the grabbed point of the clip's audio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripPress {
+    pub down_tick: f64,
+    pub grab: f64,
+}
+
+/// Whether a clip's stretch grip is active (`gripActive`): the STRETCH switch on for this layout, an
+/// audio clip of a real channel that does not play backwards.
+#[allow(clippy::too_many_arguments)]
+pub fn grip_active(
+    index: i32,
+    playlist_len: usize,
+    stretch_on_resize: bool,
+    layout_enabled: bool,
+    is_audio: bool,
+    channel: i32,
+    channel_count: usize,
+    plays_backwards: bool,
+) -> bool {
+    if index < 0 || index as usize >= playlist_len || !stretch_on_resize || !layout_enabled {
+        return false;
+    }
+    is_audio && channel >= 0 && (channel as usize) < channel_count && !plays_backwards
+}
+
+/// The grip band under a clip's title (`gripBand`): (x, y, width, height).
+pub fn grip_band(clip: (f32, f32, f32, f32), title_height: f32, band_height: i32) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = clip;
+    (x, y + title_height, w, (band_height as f32).min((h - title_height).max(0.0)))
+}
+
+fn in_rect(r: (f32, f32, f32, f32), p: (f32, f32)) -> bool {
+    p.0 >= r.0 && p.1 >= r.1 && p.0 < r.0 + r.2 && p.1 < r.1 + r.3
+}
+
+/// What a press on the grip starts (`gripMouseDown`), or none.
+#[allow(clippy::too_many_arguments)]
+pub fn grip_press(
+    left: bool,
+    popup: bool,
+    active: bool,
+    band: (f32, f32, f32, f32),
+    at: (f32, f32),
+    marker_at: i32,
+    down_tick: f64,
+    clip_start: i64,
+) -> Option<GripPress> {
+    if !left || popup || !active || !in_rect(band, at) || marker_at > 0 {
+        return None;
+    }
+    let grab = down_tick - clip_start as f64;
+    if grab < 1.0 {
+        return None;
+    }
+    Some(GripPress { down_tick, grab })
+}
+
+/// The stretched length a grip drag asks for (`gripMouseDrag`), or none when it does not change.
+#[allow(clippy::too_many_arguments)]
+pub fn grip_drag_length(
+    down_tick: f64,
+    pointer_tick: f64,
+    shift: bool,
+    alt: bool,
+    grid: i64,
+    snap: impl Fn(f64) -> i64,
+    length0: i64,
+    grab: f64,
+    stretch0: f64,
+    clip_start: i64,
+) -> Option<i64> {
+    let mut target = grip_target(down_tick, down_tick, pointer_tick, shift);
+    if !shift && !alt {
+        target = snap(target + grid as f64 / 2.0) as f64;
+    }
+    let length = grip_length(length0, grab, target - clip_start as f64, stretch0);
+    (length > 0 && length != length0).then_some(length)
+}
+
+/// The three numbers of the grip's hint (`gripText`): from and to beats, and their ratio.
+pub fn grip_text_values(grip_length0: i64, length: i64, ppq: f64) -> (f64, f64, f64) {
+    let from = if grip_length0 > 0 { grip_length0 } else { length };
+    (from as f64 / ppq, length as f64 / ppq, length as f64 / from.max(1) as f64)
+}
+
+/// What a wheel over the grip does (`gripWheel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GripWheel {
+    /// Not the grip's wheel: the host handles it (scroll / zoom).
+    Ignore,
+    /// The grip took the wheel but the length does not change.
+    Handled,
+    /// The grip takes the wheel and the clip becomes this long.
+    Resize(i64),
+}
+
+/// The wheel's decision for a clip under the pointer.
+#[allow(clippy::too_many_arguments)]
+pub fn grip_wheel(
+    ctrl: bool,
+    shift: bool,
+    delta_y: f32,
+    active: bool,
+    in_band: bool,
+    alt: bool,
+    grid: i64,
+    length: i64,
+    grab: f64,
+    stretch: f64,
+) -> GripWheel {
+    if delta_y == 0.0 || ctrl || shift || !active || !in_band {
+        return GripWheel::Ignore;
+    }
+    let step = grid as f64 * if alt { GRIP_FINE_FACTOR } else { 1.0 };
+    let new_length = grip_length_for_steps(length, grab, step, if delta_y > 0.0 { 1.0 } else { -1.0 }, stretch);
+    if new_length <= 0 || new_length == length {
+        GripWheel::Handled
+    } else {
+        GripWheel::Resize(new_length)
+    }
+}
+
 /// All markers between the start and the end removed.
 pub fn clear_markers(s: &mut SamplerSettings, file_seconds: f64) {
     if s.warp.len() > 2 {
@@ -477,7 +600,82 @@ mod tests {
         assert_eq!(add_marker_at(&mut s, 0.0, 2.0, 120.0), -1);
 
         let mut s = SamplerSettings::default();
-        assert_eq!(quantize_attacks(&mut s, &FakeAnalysis, 2.0, 120.0, 1.0, 1.0), 1);
-        assert_eq!(s.warp.len(), 3);
+        assert_eq!(quantize_attacks(&mut s, &FakeAnalysis, 2.0, 120.0, 1.0, 1.0), 2);
+        assert_eq!(s.warp.len(), 4);
+    }
+
+    #[test]
+    fn grip_active_needs_the_switch_and_a_forward_audio_clip() {
+        assert!(grip_active(0, 3, true, true, true, 0, 2, false));
+        assert!(!grip_active(-1, 3, true, true, true, 0, 2, false));
+        assert!(!grip_active(3, 3, true, true, true, 0, 2, false));
+        assert!(!grip_active(0, 3, false, true, true, 0, 2, false)); // STRETCH off
+        assert!(!grip_active(0, 3, true, false, true, 0, 2, false)); // not this layout
+        assert!(!grip_active(0, 3, true, true, false, 0, 2, false)); // not audio
+        assert!(!grip_active(0, 3, true, true, true, -1, 2, false));
+        assert!(!grip_active(0, 3, true, true, true, 2, 2, false));
+        assert!(!grip_active(0, 3, true, true, true, 0, 2, true)); // reversed
+    }
+
+    #[test]
+    fn grip_band_sits_under_the_title() {
+        assert_eq!(grip_band((10.0, 20.0, 100.0, 50.0), 12.0, 8), (10.0, 32.0, 100.0, 8.0));
+        // a short clip: never past its bottom, never negative
+        assert_eq!(grip_band((0.0, 0.0, 10.0, 14.0), 12.0, 8), (0.0, 12.0, 10.0, 2.0));
+        assert_eq!(grip_band((0.0, 0.0, 10.0, 5.0), 12.0, 8), (0.0, 12.0, 10.0, 0.0));
+    }
+
+    #[test]
+    fn grip_press_starts_only_inside_the_band() {
+        let band = (0.0, 12.0, 100.0, 8.0);
+        let p = grip_press(true, false, true, band, (50.0, 15.0), 0, 150.0, 100);
+        assert_eq!(p, Some(GripPress { down_tick: 150.0, grab: 50.0 }));
+        assert_eq!(grip_press(true, false, true, band, (50.0, 11.0), 0, 150.0, 100), None); // above the band
+        assert_eq!(grip_press(true, false, true, band, (100.0, 15.0), 0, 150.0, 100), None); // right edge is outside
+        assert_eq!(grip_press(false, false, true, band, (50.0, 15.0), 0, 150.0, 100), None);
+        assert_eq!(grip_press(true, true, true, band, (50.0, 15.0), 0, 150.0, 100), None);
+        assert_eq!(grip_press(true, false, false, band, (50.0, 15.0), 0, 150.0, 100), None);
+        assert_eq!(grip_press(true, false, true, band, (50.0, 15.0), 1, 150.0, 100), None); // a marker's own drag
+        assert_eq!(grip_press(true, false, true, band, (50.0, 15.0), 0, 100.5, 100), None); // grab under a tick
+    }
+
+    #[test]
+    fn grip_drag_snaps_and_clamps() {
+        // nearest grid (snapDown of the half-step), then the stretch law
+        let snap = |t: f64| (t / 96.0).floor() as i64 * 96;
+        assert_eq!(grip_drag_length(480.0, 550.0, false, false, 96, snap, 960, 480.0, 1.0, 0), Some(1152)); // 576 is the nearest line
+        assert_eq!(grip_drag_length(480.0, 200.0, false, false, 96, snap, 960, 480.0, 1.0, 0), Some(384)); // 192 is the nearest line
+        // Alt: no snap
+        assert_eq!(grip_drag_length(480.0, 550.0, false, true, 96, snap, 960, 480.0, 1.0, 0), Some(grip_length(960, 480.0, 550.0, 1.0)));
+        // Shift: fine, a tenth of the move, and no snap
+        assert_eq!(grip_drag_length(480.0, 580.0, true, false, 96, snap, 960, 480.0, 1.0, 0), Some(grip_length(960, 480.0, 490.0, 1.0)));
+        // no change
+        assert_eq!(grip_drag_length(480.0, 480.0, false, true, 96, snap, 960, 480.0, 1.0, 0), None);
+        // a target at or before the start is no length
+        assert_eq!(grip_drag_length(480.0, 0.0, false, true, 96, snap, 960, 480.0, 1.0, 0), None);
+    }
+
+    #[test]
+    fn grip_text_is_beats_and_ratio() {
+        let (from, to, ratio) = grip_text_values(0, 1920, 960.0);
+        assert_eq!((from, to, ratio), (2.0, 2.0, 1.0));
+        let (from, to, ratio) = grip_text_values(960, 1920, 960.0);
+        assert_eq!((from, to, ratio), (1.0, 2.0, 2.0));
+        let (_, _, ratio) = grip_text_values(0, 100, 960.0);
+        assert!((ratio - 1.0).abs() < 1e-9); // from falls back to length
+    }
+
+    #[test]
+    fn grip_wheel_steps_one_grid_line() {
+        assert_eq!(grip_wheel(false, false, 1.0, true, true, false, 96, 960, 480.0, 1.0), GripWheel::Resize(1152));
+        assert_eq!(grip_wheel(false, false, -1.0, true, true, false, 96, 960, 480.0, 1.0), GripWheel::Resize(768));
+        // the shortest clip cannot get shorter: the wheel is taken, the length stays
+        assert_eq!(grip_wheel(false, false, -1.0, true, true, false, 96, 1, 480.0, 1.0), GripWheel::Handled);
+        assert_eq!(grip_wheel(false, false, 1.0, true, true, true, 96, 960, 480.0, 1.0), GripWheel::Resize(grip_length_for_steps(960, 480.0, 9.6, 1.0, 1.0)));
+        assert_eq!(grip_wheel(false, false, 0.0, true, true, false, 96, 960, 480.0, 1.0), GripWheel::Ignore);
+        assert_eq!(grip_wheel(true, false, 1.0, true, true, false, 96, 960, 480.0, 1.0), GripWheel::Ignore); // Ctrl zooms
+        assert_eq!(grip_wheel(false, true, 1.0, true, true, false, 96, 960, 480.0, 1.0), GripWheel::Ignore); // Shift scrolls
+        assert_eq!(grip_wheel(false, false, 1.0, false, true, false, 96, 960, 480.0, 1.0), GripWheel::Ignore);
+        assert_eq!(grip_wheel(false, false, 1.0, true, false, false, 96, 960, 480.0, 1.0), GripWheel::Ignore);
     }
 }

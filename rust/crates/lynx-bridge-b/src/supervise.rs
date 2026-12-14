@@ -285,10 +285,12 @@ where
             win::CloseHandle(process);
             return None;
         }
+        // the handles as plain integers: a raw pointer is not `Send`, a handle is usable from any thread
+        let (process_raw, stop_raw) = (process as usize, stop_event as usize);
         let thread = std::thread::Builder::new()
             .name("LYNX sandbox watch".into())
             .spawn(move || {
-                let handles = [process, stop_event];
+                let handles = [process_raw as win::Handle, stop_raw as win::Handle];
                 // SAFETY: two valid handles
                 let result = unsafe { win::WaitForMultipleObjects(2, handles.as_ptr(), 0, win::INFINITE) };
                 if result == win::WAIT_OBJECT_0 {

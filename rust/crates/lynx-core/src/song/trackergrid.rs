@@ -1743,7 +1743,9 @@ mod tests {
         let mut s2 = song.clone();
         s2.patterns[0] = pattern.clone();
         let layout2 = build(&s2, 0, &BuildOptions::new());
-        assert!(clear_cell(&mut pattern, &layout2, &at));
+        let placed = layout2.placed_of_note(idx).copied().unwrap();
+        let at2 = Cursor { track: placed.track, column: placed.column, row: placed.start_row, field: Field::Note, fx_slot: 0 };
+        assert!(clear_cell(&mut pattern, &layout2, &at2));
         let mut s3 = song.clone();
         s3.patterns[0] = pattern.clone();
         let layout3 = build(&s3, 0, &BuildOptions::new());

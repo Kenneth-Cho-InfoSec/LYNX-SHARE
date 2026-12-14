@@ -3,14 +3,17 @@
 
 pub mod automation;
 pub mod autopoints;
+pub mod arpeggiator;
 pub mod arrangeops;
 pub mod channel;
+pub mod channelloops;
 pub mod chordlane;
 pub mod clip;
 pub mod cliplauncher;
 pub mod clipenv;
 pub mod clipops;
 pub mod controlsurface;
+pub mod crosspaste;
 pub mod engineparams;
 pub mod eventedit;
 pub mod fade_defaults;

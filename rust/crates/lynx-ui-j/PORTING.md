@@ -4,7 +4,7 @@ The C++ this crate owns is `src/ui/AutomationUi.cpp` (2,993 lines), `src/ui/Auto
 `src/ui/EventEditor.cpp/.h` and `src/ui/MaximusCurveEditor.inc` (393 lines). Most of it is JUCE components, menus,
 windows, knobs and painting; this crate ports the decisions they make. The JUCE pieces stay host glue.
 
-`cargo test -p lynx-ui-j` is green (76 tests).
+`cargo test -p lynx-ui-j` is green (129 tests).
 
 ## Ported
 
@@ -25,6 +25,22 @@ windows, knobs and painting; this crate ports the decisions they make. The JUCE 
 - `target_value_text_at` / `describe_target_value`: the value in the control's own unit (pitch cents, MIDI 0…127,
   a hosted plugin's text with its label) through the `PluginParams` host, with the app's `lasttweak::valueText`
   fallback.
+
+### Point editing (`AutomationEditor`, `point_edit` module, with `editor`'s geometry)
+- `edited_points` / `edited_points_mut`: the lane the editor edits, the clip's points or (LFO mode) the LFO's amplitude.
+- `curve_at`, `value_text`, `drawn_curve_y`: the curve and hover text from that lane, and the drawn LFO wave around the
+  middle (half the swing × the amplitude).
+- `snap_add`, `snap_menu_add`, `snap_drag`: which modifier turns snapping off for a click, a right-click and a drag.
+- `segment_at`: the segment under the mouse that owns the tension (Alt-drag).
+- `remember_segment`, `choose_mode`, `insert_point_with_memory`, `drag_tension`: FL's remembered mode / tension for the
+  next point, and the tension drag feeding it back.
+- `delete_point`: the point menu's Delete, never the last point.
+- `CopiedValue`: FL's shared copied point value (-1 = none), `can_paste`, `paste`.
+- `DragLocks` / `drag_point`: the dragged point snapped and kept between its neighbours, with Shift / Ctrl pressed
+  after the click locking the time / value.
+- `flip_values`, `all_segments_straight`, `rerange_values`: the whole-curve menu commands.
+- `playhead_tick`: the playhead inside the automation clip under the song position.
+- `toggle_bipolar`, `toggle_frozen`, `toggle_mul`: the LFO options' flag changes and the MUL light.
 
 ### Plot geometry (`AutomationEditor`, `editor` module)
 - `Geometry`: tick ↔ x, value ↔ y, point positions, the tension handle (hidden under 20 px), point and handle hit
@@ -64,6 +80,11 @@ windows, knobs and painting; this crate ports the decisions they make. The JUCE 
   (`lynx-core::flcurve`, the segment that ends at a point carrying its mode and tension), empty for a type the
   Maximus engine does not play.
 - `curve_level_text`: the axes as dB ("+0.0 dB", "-inf dB").
+- `Gesture` (`mxMouseDown` / `mxMouseDrag` / `mxMouseMove` / `mxMouseUp`): the press decisions (right-click add
+  with the last tension / menu / Alt-delete / default tension, left-drag point or tension handle), the drag copy
+  shown while editing, hover + cursor, `clear_hover`, and the shared copied value. Plus `is_maximus_curve`,
+  `band_for_page`, `tip_text`, the three `HINT_*` bars, `writable` (the write-back guard) and `point_menu`
+  (header, Delete enabled state, the played modes in FL's order, Paste gating).
 
 ### Maximus state layout (`src/core/MaximusFx.cpp` + `src/core/HarmlessFx.cpp`, `maximus_state` module)
 - `pack` / `unpack`: LYNX's "LXM X" header (version, build, mix) around FL's Maximus state.
@@ -91,9 +112,20 @@ windows, knobs and painting; this crate ports the decisions they make. The JUCE 
 - Target links panel facts: `PANEL_HEIGHT`, `CAPTION_HEIGHT`, `BUTTON_WIDTH`, `BUTTONS_LEFT`, `ROW_HEIGHT`,
   `BUTTON_HINTS`, `button_bounds`, the Add mode notice texts and the settings key.
 
-### Event editor rule (`event_rules` module)
+### Event editor rules (`event_rules` module)
 - `bipolar_target`: the complete C++ `bipolarTarget` rule (pan, Levels offsets except volume, pitch bend), and a
   regression test showing where `lynx-platform::event_editor::bipolar` still differs.
+- `editor_targets`: FL's target box list (the shown target, the selected channel's volume and pan, every non-empty
+  lane, each once) with its labels and " *" marker.
+- `target_view_range`, `view_bar_range`, `scrolled_view`: the tempo lane's 7x bottom-zoomed view and its scrollbar.
+- `lfo_speed_for_period`: FL's speed wheel from the LFO period in beats.
+
+### Automation values and Maximus point entry (`automation` + `curve_editor` modules)
+- `value_to_automate`, `create_automation_clip`: the starting value of FL's "Create automation clip" (MIDI last sent
+  value / rest value, a hosted plugin's value, else the song's) and the clip it makes.
+- `add_point_at`: the right-click add point, stuck to the curve within 8 px or with Shift, with the last tension.
+- `point_menu_header`, `type_value_text`, `typed_value`: the Maximus point menu's header and its "Type in value..."
+  text.
 
 ### Host traits and plugin parameters (`host` + `plugin_params` modules)
 - `SongHost`, `PluginParams`, `EffectNamer`, `AutomationWindows`, `TargetValueHost`: the engine, plugin parameter,
@@ -139,3 +171,5 @@ These live here because `lynx-core` does not carry them yet; they move there whe
   stay host glue.
 - The modulators' UI-only timer / repaint flow and the engine's application of the wiggle values (the host's
   `apply_target_values`).
+- `lynx-pluginmodel`'s RidgeStrip layout names "32C voicing" (index 92) beyond its 85 parameters; the layout test
+  skips that row until the registry agrees with `param_count` (a dependency fix, not this crate's).

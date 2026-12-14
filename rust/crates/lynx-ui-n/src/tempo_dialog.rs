@@ -61,6 +61,70 @@ pub fn title(name: &str) -> String {
     format!("Tempo detection - {name}")
 }
 
+/// A button's text: "117.5 (estimated)", "50 to 100", "Type in (BPM)", "100 (project)", "No tempo".
+pub fn button_label(b: Button) -> String {
+    match b.choice {
+        Choice::Estimated => format!("{} (estimated)", bpm_text(b.bpm)),
+        Choice::Range => format!("{} to {}", bpm_text(b.low), bpm_text(b.high)),
+        Choice::TypeBpm => "Type in (BPM)".to_string(),
+        Choice::TypeBeats => "Type in (beats)".to_string(),
+        Choice::Project => format!("{} (project)", bpm_text(b.bpm)),
+        Choice::NoTempo => "No tempo".to_string(),
+    }
+}
+
+/// The panel's text: the range advice, then (without the file's own tempo) the estimate advice, then the project
+/// and the no-tempo lines.
+pub fn body_text(has_tempo_info: bool, estimate_bpm: f64, estimate_beats: f64) -> String {
+    let mut body = String::from(
+        "Please select the tempo range (in BPM) this sample is the most likely to be in, or choose to keep the tempo this sample is currently assigned to.",
+    );
+    if !has_tempo_info {
+        body.push_str("\n\n");
+        if estimate_bpm > 0.0 {
+            body.push_str(&format!(
+                "This sample did not come with tempo information, so it is advised that you select a range if the estimated tempo ({} BPM, {} beats) doesn't look correct.",
+                bpm_text(estimate_bpm),
+                bpm_text(estimate_beats)
+            ));
+        } else {
+            body.push_str("This sample did not come with tempo information, so it is advised that you select a range.");
+        }
+    }
+    body.push_str("\n\n");
+    body.push_str("If you simply wish to synchronize this sample with the project, select the project's tempo.");
+    body.push_str("\n\n");
+    body.push_str("If you believe this sample should not be tempo-synchronized, select no tempo.");
+    body
+}
+
+/// The text panel's height (FL's).
+pub const PANEL_HEIGHT: i32 = 300;
+/// The dialog's width.
+pub const DIALOG_WIDTH: i32 = 552;
+
+/// A press: the button's text, and whether it chooses (the typed ones open their box instead).
+pub fn press_action(b: Button) -> (String, bool) {
+    let chooses = !matches!(b.choice, Choice::TypeBpm | Choice::TypeBeats);
+    (button_label(b), chooses)
+}
+
+/// The panel's size: the text panel, then the buttons' column.
+pub fn panel_size(choice_count: usize) -> (i32, i32) {
+    (DIALOG_WIDTH, PANEL_HEIGHT + 14 + choice_count as i32 * 37 + 8)
+}
+
+/// The text area inside the panel (left of the "?").
+pub fn text_bounds() -> (i32, i32, i32, i32) {
+    (88, 18, DIALOG_WIDTH - 88 - 16, PANEL_HEIGHT - 18 - 8)
+}
+
+/// The centred button `index`: (x, y, w, h).
+pub fn button_bounds(index: usize) -> (i32, i32, i32, i32) {
+    let y = PANEL_HEIGHT + 14 + index as i32 * 37;
+    (((DIALOG_WIDTH - 104) / 2), y + 2, 104, 27)
+}
+
 /// What pressing a button does (the typed ones open their box instead).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outcome {
@@ -228,6 +292,42 @@ mod tests {
         assert_eq!(outcome(Button { choice: Choice::NoTempo, low: 0.0, high: 0.0, bpm: 0.0 }, 117.5, 100.0, 51.063, 100.0), Outcome::Apply(0.0));
         assert_eq!(outcome(Button { choice: Choice::TypeBpm, low: 0.0, high: 0.0, bpm: 0.0 }, 0.0, 0.0, 10.0, 100.0), Outcome::TypeBpm(100.0));
         assert_eq!(outcome(Button { choice: Choice::TypeBeats, low: 0.0, high: 0.0, bpm: 0.0 }, 120.0, 2.0, 1.0, 100.0), Outcome::TypeBeats(2.0));
+    }
+
+    // TempoDetectionDialog.cpp: label(), the text body and resized()
+    #[test]
+    fn detection_panel_content() {
+        let b = buttons(117.5, 100.0);
+        assert_eq!(button_label(b[0]), "117.5 (estimated)");
+        assert_eq!(button_label(b[1]), "50 to 100");
+        assert_eq!(button_label(b[4]), "150 to 300");
+        assert_eq!(button_label(b[5]), "Type in (BPM)");
+        assert_eq!(button_label(b[6]), "Type in (beats)");
+        assert_eq!(button_label(b[7]), "100 (project)");
+        assert_eq!(button_label(b[8]), "No tempo");
+
+        let body = body_text(true, 117.5, 100.0);
+        assert!(body.starts_with("Please select the tempo range (in BPM)"));
+        assert!(!body.contains("did not come with tempo information"));
+        assert!(body.contains("select the project's tempo."));
+        assert!(body.ends_with("select no tempo."));
+
+        let body = body_text(false, 117.5, 100.0);
+        assert!(body.contains("(117.5 BPM, 100 beats)"));
+        let body = body_text(false, 0.0, 0.0);
+        assert!(body.contains("it is advised that you select a range."));
+        assert!(!body.contains("BPM, "));
+
+        assert_eq!(press_action(b[0]), ("117.5 (estimated)".to_string(), true));
+        assert_eq!(press_action(b[5]), ("Type in (BPM)".to_string(), false));
+        assert_eq!(press_action(b[6]), ("Type in (beats)".to_string(), false));
+        assert_eq!(press_action(b[8]), ("No tempo".to_string(), true));
+
+        assert_eq!(panel_size(9), (552, 655));
+        assert_eq!(panel_size(8), (552, 618));
+        assert_eq!(text_bounds(), (88, 18, 448, 274));
+        assert_eq!(button_bounds(0), (224, 316, 104, 27));
+        assert_eq!(button_bounds(8), (224, 612, 104, 27));
     }
 
     #[test]

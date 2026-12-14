@@ -181,11 +181,13 @@ pub struct Strip {
     pub spec: Spec,
     pub layout: Layout,
     pub rows: Rows,
+    /// `isFoldTab (track)`: this strip is a folded group's tab, so it shows no insert list.
+    pub fold_tab: bool,
 }
 
 impl Strip {
     pub fn new(x: i32, track: i32, width: i32, height: i32, spec: Spec, layout: Layout, rows: Rows) -> Self {
-        Self { x, track, width, height, spec, layout, rows }
+        Self { x, track, width, height, spec, layout, rows, fold_tab: false }
     }
 
     fn w(&self) -> i32 {
@@ -369,7 +371,7 @@ impl Strip {
 
     /// The strip's insert effects list (empty while the view is off or on a fold tab).
     pub fn inserts_area(&self) -> Rect {
-        if self.rows.inserts_height <= 0 || self.track < 0 {
+        if self.rows.inserts_height <= 0 || self.track < 0 || self.fold_tab {
             return Rect::new(0, 0, 0, 0);
         }
         Rect::new(self.x + 2, self.rows.inserts_top, self.w() - 4, self.rows.inserts_height - 4)
@@ -385,6 +387,44 @@ impl Strip {
         let rail = self.fader_rail();
         let cap_y = bottom(rail) - (value * rail.h as f32) as i32;
         Rect::new(rail.x, cap_y - 6, rail.w, 12)
+    }
+
+    /// The hint / value tip's area for a part (`{}` for the parts without one).
+    pub fn tip_area(&self, part: Part, value: f32) -> Rect {
+        match part {
+            Part::Pan => self.pan_area(),
+            Part::Stereo => self.stereo_area(),
+            Part::Send => self.send_area(),
+            Part::Route => self.route_area(),
+            Part::Fader => self.fader_cap(value),
+            _ => Rect::new(0, 0, 0, 0),
+        }
+    }
+
+    /// The thin level bars beside a vertical name (the Wide layouts); empty when the layout has none.
+    pub fn name_bars(&self) -> Rect {
+        let sp = &self.spec;
+        if !sp.vertical_name || sp.name_low || self.compact() || self.track <= 0 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let box_ = self.name_area();
+        let plate_width = self.width - sp.gap;
+        Rect::new(right(box_) + 2, box_.y + 6, plate_width - box_.w - 6, box_.h - 12)
+    }
+
+    /// The first insert-list row in view, from the saved first row (`clampFirst`).
+    pub fn inserts_first(&self, saved_first: i32, effects: i32, geometry: strip_inserts::Geometry) -> i32 {
+        strip_inserts::clamp_first(geometry, saved_first, effects, strip_inserts::rows_that_fit(geometry, self.inserts_area().h))
+    }
+
+    /// The insert-list item under a point, `-1` outside the list (`itemAt`).
+    pub fn inserts_item_at(&self, p: (i32, i32), saved_first: i32, effects: i32, geometry: strip_inserts::Geometry) -> i32 {
+        let box_ = self.inserts_area();
+        if !contains(box_, p.0, p.1) {
+            return -1;
+        }
+        let rows = strip_inserts::rows_that_fit(geometry, box_.h);
+        strip_inserts::item_at(geometry, effects, self.inserts_first(saved_first, effects, geometry), rows, p.1 - box_.y)
     }
 
     /// What is under a point (the C++ `partAt`).
@@ -727,6 +767,24 @@ mod tests {
     }
 
     #[test]
+    fn the_extras_shorten_the_fader_and_sit_under_the_read_out() {
+        // src/MixerQolShot190qh.inc: on, the fader is shorter by the two rows; the bar and the box under the read-out
+        let input = |extras| RowsInput { height: 700, spec: spec(), layout: Layout::Wide, show_strip_inserts: false, extras };
+        let plain = Strip::new(0, 3, 44, 700, spec(), Layout::Wide, rows(&input(0)));
+        let with = Strip::new(0, 3, 44, 700, spec(), Layout::Wide, rows(&input(extras_height(true, true))));
+        assert_eq!(plain.fader_area().h - with.fader_area().h, extras_height(true, true));
+        let corr = with.correlation_area(true);
+        let peak = with.peak_value_area(true, true);
+        assert!(corr.y > bottom(with.fader_area()) + 12);
+        assert!(peak.y >= bottom(corr));
+        assert!(bottom(peak) <= with.arrow_area().y);
+        assert!(with.correlation_area(false).is_empty());
+        assert!(with.peak_value_area(false, true).is_empty());
+        // without the correlation bar the peak box takes its place
+        assert_eq!(with.peak_value_area(true, false).y, with.rows.extras_top);
+    }
+
+    #[test]
     fn the_strip_areas() {
         let st = strip(3, 44, 700);
         let sp = spec();
@@ -782,6 +840,45 @@ mod tests {
     }
 
     #[test]
+    fn the_remaining_strip_pieces() {
+        let st = strip(3, 44, 700);
+        // the tip area is the control's own, the fader's follows its value
+        assert_eq!(st.tip_area(Part::Pan, 0.0), st.pan_area());
+        assert_eq!(st.tip_area(Part::Stereo, 0.0), st.stereo_area());
+        assert_eq!(st.tip_area(Part::Send, 0.0), st.send_area());
+        assert_eq!(st.tip_area(Part::Route, 0.0), st.route_area());
+        assert_eq!(st.tip_area(Part::Fader, 0.8), st.fader_cap(0.8));
+        assert!(st.tip_area(Part::Mute, 0.0).is_empty());
+        // the thin bars beside a Wide vertical name
+        let name = st.name_area();
+        assert_eq!(st.name_bars(), Rect::new(right(name) + 2, name.y + 6, 44 - spec().gap - name.w - 6, name.h - 12));
+        assert!(strip(0, 72, 700).name_bars().is_empty()); // the Master has none
+        // the insert list's first row and item under a point
+        let input = RowsInput { height: 700, spec: spec(), layout: Layout::Wide, show_strip_inserts: true, extras: 0 };
+        let st = Strip::new(0, 3, 44, 700, spec(), Layout::Wide, rows(&input));
+        let area = st.inserts_area();
+        assert!(!area.is_empty());
+        let g = strip_inserts::LYNX_VIEW;
+        let rows_fit = strip_inserts::rows_that_fit(g, area.h);
+        assert_eq!(st.inserts_first(99, 10, g), strip_inserts::clamp_first(g, 99, 10, rows_fit));
+        assert_eq!(st.inserts_item_at((area.x + 1, area.y + 1), 0, 10, g), 0);
+        assert_eq!(st.inserts_item_at((area.x - 1, area.y + 1), 0, 10, g), -1);
+    }
+
+    #[test]
+    fn a_fold_tab_has_no_insert_area() {
+        // MixerComponent.cpp: insertsArea is empty on a fold tab (isFoldTab)
+        let input = RowsInput { height: 700, spec: spec(), layout: Layout::Wide, show_strip_inserts: true, extras: 0 };
+        let mut st = Strip::new(0, 3, 44, 700, spec(), Layout::Wide, rows(&input));
+        assert!(!st.inserts_area().is_empty()); // unfolded: the list is there
+        st.fold_tab = true;
+        assert!(st.inserts_area().is_empty()); // folded: the tab has none
+        // and the list's hit test finds no item on the tab
+        let g = strip_inserts::LYNX_VIEW;
+        assert_eq!(st.inserts_item_at((3, st.rows.inserts_top + 1), 0, 10, g), -1);
+    }
+
+    #[test]
     fn the_polarity_and_swap_icons_need_room() {
         let wide = strip(3, 44, 700);
         assert!(!wide.invert_icon().is_empty());
@@ -811,6 +908,27 @@ mod tests {
         assert!((v - (0.2056 + 2.0 * 0.0056)).abs() < 1.0e-6);
         press.release();
         assert_eq!(press.step_held(1000.0, v, rail), v);
+
+        // tests/Mixer177a4Tests.inc: FL's hint after 100 clicks below the cap: 100 % -> 30 % of 0 dB's position
+        use lynx_core::song::meter::{fader_rail_step_towards, fader_rail_steps_for_hold, UNITY_FADER};
+        let mut value = UNITY_FADER;
+        for _ in 0..100 {
+            value = fader_rail_step_towards(value, 0.0);
+        }
+        assert!((value / UNITY_FADER - 0.30).abs() < 0.005, "{}", value / UNITY_FADER);
+        // held, it reaches the mouse and stays: never past it
+        let mut value = UNITY_FADER;
+        for _ in 0..1000 {
+            value = fader_rail_step_towards(value, 0.61);
+        }
+        assert_eq!(value, 0.61);
+        // FL, held 50 / 100 / 160 / 250 / 300 / 400 ms: 1 / 2 / 3 / 4 / 5 / 7 steps
+        for (ms, steps) in [(50, 1), (100, 2), (160, 3), (250, 4), (300, 5), (400, 7)] {
+            assert_eq!(fader_rail_steps_for_hold(ms), steps, "{ms} ms");
+            let mut press = RailPress::begin(0, rail.y + 2, 0.0);
+            press.step_held(ms as f64, 0.0, rail);
+            assert_eq!(press.steps, steps, "{ms} ms through the press");
+        }
     }
 
     #[test]

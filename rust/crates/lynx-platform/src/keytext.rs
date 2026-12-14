@@ -487,8 +487,54 @@ mod tests {
                 Chord::new(keys::key::F5, keys::NONE),
             ] {
                 assert_eq!(parse_label(&chord_label(&c, os), os), c, "{os:?}");
+                assert_eq!(parse_label(&keys::to_string(&c), os), c, "{os:?}");
             }
         }
+        assert!(!parse_label("Ctrl+click", Os::Mac).is_valid());
+    }
+
+    #[test]
+    fn platform_text_cases_from_the_cpp() {
+        // tests/KeyText190uvTests.inc (keytext190uv_platform_text_mac_windows_linux)
+        let (cmd, opt, shift) = ("\u{2318}", "\u{2325}", "\u{21e7}");
+        let cases = [
+            ("Search (Ctrl+F)", format!("Search ({cmd}F)")),
+            ("Ctrl+click or Ctrl+Shift+click: add or remove", format!("{cmd}+click or {cmd}+Shift+click: add or remove")),
+            ("[RMB] delete  [Ctrl][LMB] select  [Alt] no snap", format!("[RMB] delete  [{cmd}][LMB] select  [{opt}] no snap")),
+            ("Alt+Up/Down moves", format!("{opt}\u{2191}/\u{2193} moves")),
+            ("Range: Delete, Ctrl+X / C / V, Ctrl+B duplicates", format!("Range: Delete, {cmd}X / C / V, {cmd}B duplicates")),
+            ("Previous match (Shift+Enter, Shift+F3)", format!("Previous match ({shift}\u{21a9}, {shift}F3)")),
+            ("Shift+click / drag", "Shift+click / drag".to_string()),
+            ("[Ctrl+C/V] copy, paste", format!("[{cmd}C/V] copy, paste")),
+            ("1..0 / Ctrl+1..0", format!("1..0 / {cmd}1..0")),
+            ("drag (Ctrl: fine), wheel, Alt+click resets", format!("drag ({cmd}: fine), wheel, {opt}+click resets")),
+            ("Hold Alt to snap", format!("Hold {opt} to snap")),
+            ("Alt solo selected track(s)", "Alt solo selected track(s)".to_string()),
+            ("Chain Selector Filters MIDI Ctrl", "Chain Selector Filters MIDI Ctrl".to_string()),
+            ("Alternate pluck mode", "Alternate pluck mode".to_string()),
+            ("Control the volume (Ctrl+Z undoes)", format!("Control the volume ({cmd}Z undoes)")),
+        ];
+        for (english, mac) in cases {
+            assert_eq!(platform_text_en(english, Os::Mac), mac, "{english}");
+            assert_eq!(platform_text_en(english, Os::Windows), english);
+            assert_eq!(platform_text_en(english, Os::Linux), english);
+        }
+        assert_eq!(platform_text("Search (Ctrl+F)", "Suchen (Strg+F)", Os::Mac), format!("Suchen ({cmd}F)"));
+        assert_eq!(platform_text("Shift+arrows", "Umschalt+Pfeile", Os::Mac), "Umschalt+Pfeile");
+        assert_eq!(platform_text("Low mid", "Alt orta", Os::Mac), "Alt orta");
+        assert!(platform_text("Move (snaps; Alt: free)", "Ta\u{15f}\u{131} (yap\u{131}\u{15f}t\u{131}r; Alt: serbest)", Os::Mac)
+            .contains(&format!("{opt}: serbest")));
+        assert_eq!(platform_text("Copy (Ctrl+C)", "\u{30b3}\u{30d4}\u{30fc} (Ctrl+C\u{3067})", Os::Mac), format!("\u{30b3}\u{30d4}\u{30fc} ({cmd}C\u{3067})"));
+        // the chords a text names
+        assert_eq!(
+            chords_in("Alt+Up/Down moves, Ctrl+Shift+S saves"),
+            vec![
+                Chord::new(keys::key::UP, keys::ALT),
+                Chord::new(keys::key::DOWN, keys::ALT),
+                Chord::new('S' as i32, keys::CTRL | keys::SHIFT),
+            ]
+        );
+        assert!(chords_in("Ctrl+click, [Ctrl+LMB], Shift+drag").is_empty());
     }
 
     #[test]
@@ -519,5 +565,10 @@ mod tests {
         assert_eq!(fill_keys("Search ({0})".into(), &[String::new()]), "Search");
         assert_eq!(fill_keys("[{0}] typing piano".into(), &[String::new()]), "typing piano");
         assert_eq!(fill_keys("{0}".into(), &[String::new()]), "—");
+        // tests/KeyText190uvTests.inc (keytext190uv_fill_keys)
+        assert_eq!(fill_keys("\u{641c}\u{7d22}\u{ff08}{0}\u{ff09}".into(), &[String::new()]), "\u{641c}\u{7d22}");
+        assert_eq!(fill_keys("[{0}] typing piano: {1}".into(), &[String::new(), "on".into()]), "typing piano: on");
+        assert_eq!(fill_keys("Copied {0} notes: {1} pastes them".into(), &["4".into(), String::new()]), "Copied 4 notes: \u{2014} pastes them");
+        assert_eq!(fill_keys("On: {0} keeps stepping back. Off: {0} undoes".into(), &["Ctrl+Z".into()]), "On: Ctrl+Z keeps stepping back. Off: Ctrl+Z undoes");
     }
 }

@@ -221,6 +221,40 @@ mod tests {
         assert_eq!(hit_at(&song, &map, &tick_to_x, header, height, (x1 + 10, y)).part, HitPart::None);
     }
 
+    // VideoTracks.cpp: secondsAt(x) = map.seconds(max(0, playlist.xToTick(x))) and xOf(s).
+    #[test]
+    fn seconds_and_x_round_trip() {
+        let song = song_with(vec![VideoTrack::default()]);
+        let map = TempoMap::new(&song, 1000.0);
+        let x_to_tick = |x: i32| x as f64;
+        let tick_to_x = |t: f64| t.round() as i32;
+        assert_eq!(seconds_at(&map, x_to_tick, 0), 0.0);
+        // a pixel left of the ruler is clamped to 0 ticks
+        assert_eq!(seconds_at(&map, x_to_tick, -50), 0.0);
+        for s in [1.0, 12.5, 33.3] {
+            let x = x_of(&map, tick_to_x, s);
+            assert!((seconds_at(&map, x_to_tick, x) - s).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_export_clip() {
+        // nothing to show
+        assert!(export_clip(&song_with(Vec::new())).is_none());
+        let a = VideoClip { path: "/a.mp4".into(), ..clip(0.0, 1.0, 1) };
+        let b = VideoClip { path: "/b.mp4".into(), ..clip(2.0, 1.0, 2) };
+        // a muted track and a track with no clips are skipped
+        let song = song_with(vec![
+            VideoTrack { muted: true, clips: vec![a.clone()], ..Default::default() },
+            VideoTrack { clips: vec![], ..Default::default() },
+            VideoTrack { clips: vec![b.clone(), a.clone()], ..Default::default() },
+        ]);
+        assert_eq!(export_clip(&song).map(|c| c.uid), Some(2));
+        // all muted: no picture
+        let song = song_with(vec![VideoTrack { muted: true, clips: vec![a], ..Default::default() }]);
+        assert!(export_clip(&song).is_none());
+    }
+
     #[test]
     fn export_helpers() {
         let mut song = song_with(vec![VideoTrack {

@@ -102,6 +102,34 @@ mod tests {
         assert_eq!(shown_name("Leads"), "Leads");
     }
 
+    // tests/Sel168tTests.inc
+    #[test]
+    fn sel168t_rack_builtin_views() {
+        let mut s = Song::default();
+        s.channels.resize(5, Default::default());
+        s.channels[1].instrument = InstrumentKind::AudioClip;
+        s.channel_groups = vec!["Drums".into(), "Audio clips".into(), "Unsorted".into()];
+        s.channels[2].group = 0;
+        s.channels[3].group = 1;
+        s.channels[4].group = 2;
+        s.channels[0].instrument = InstrumentKind::Sampler;
+
+        assert!(shows(&s, 1, AUDIO_CLIPS) && shows(&s, 3, AUDIO_CLIPS));
+        assert!(!shows(&s, 0, AUDIO_CLIPS) && !shows(&s, 2, AUDIO_CLIPS));
+
+        assert!(shows(&s, 0, UNSORTED) && shows(&s, 4, UNSORTED));
+        assert!(!shows(&s, 1, UNSORTED) && !shows(&s, 3, UNSORTED) && !shows(&s, 2, UNSORTED));
+        for c in 0..5 {
+            assert!(shows(&s, c, ALL));
+        }
+        assert!(shows(&s, 2, 0) && !shows(&s, 0, 0));
+        assert_eq!(clamp(&s, 7), ALL);
+        assert_eq!(clamp(&s, UNSORTED), UNSORTED);
+        assert_eq!(group_for_new_channel(AUDIO_CLIPS), -1);
+        assert_eq!(group_for_new_channel(0), 0);
+        assert!(is_builtin_name("Audio clips") && is_builtin_name("Unsorted") && !is_builtin_name("Drums"));
+    }
+
     // tests/Q1c190rzTests.inc
     #[test]
     fn q1c190rz_rack_selection_keeps_the_shown_channels() {

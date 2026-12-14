@@ -41,12 +41,12 @@ mod tests {
     fn workflow190iu_wheel_zones_scroll_over_headers_zoom_over_arrangement() {
         // off (the default, FL and Live): Ctrl zooms, the plain wheel scrolls, wherever the pointer is
         assert!(!enabled());
-        assert!(!zooms(false, true, false) && !zooms(false, false, false));
-        assert!(zooms(false, true, true) && zooms(false, false, true));
+        assert!(!zooms(false, true, false, true) && !zooms(false, false, false, true));
+        assert!(zooms(false, true, true, true) && zooms(false, false, true, true));
         assert!(zooms(false, false, true, false)); // a sideways wheel with Ctrl: as before
         // on (#186): over the headers the plain wheel scrolls, over the arrangement it zooms; Ctrl swaps both
-        assert!(!zooms(true, true, false) && zooms(true, true, true));
-        assert!(zooms(true, false, false) && !zooms(true, false, true));
+        assert!(!zooms(true, true, false, true) && zooms(true, true, true, true));
+        assert!(zooms(true, false, false, true) && !zooms(true, false, true, true));
         // a sideways wheel or swipe keeps scrolling sideways
         assert!(!zooms(true, false, false, false) && !zooms(true, true, true, false));
         // the global switch

@@ -1,6 +1,7 @@
 //! Port of the corresponding LYNX SHARE C++ sources. See ../PORTING.md and PORTING.md.
 
 pub mod audiocheck;
+pub mod autosampler;
 pub mod directwave;
 pub mod directwave_state;
 pub mod gigfile;
@@ -13,6 +14,7 @@ pub mod samplerpage;
 pub mod searchindex;
 pub mod sfz;
 pub mod similarity;
+pub mod soundfont_index;
 pub mod soundfont_program;
 pub mod waveanalysis;
 pub mod wavesapieq;

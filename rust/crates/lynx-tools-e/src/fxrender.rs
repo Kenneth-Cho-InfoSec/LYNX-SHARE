@@ -225,6 +225,17 @@ pub fn value_for_text(kind: EffectKind, param: usize, want: &str) -> Option<f32>
     let mut best = -1.0f32;
     let mut best_err = f64::INFINITY;
     let want_lower = want.to_ascii_lowercase();
+    // Enum / composite parameters: the registry's texts are sampled at v = 0, .25, .5, .75, 1
+    // (format_effect_param's shortcut). Prefer those sample points so a switch such as "on"
+    // resolves at its real 0.5 threshold instead of the first interpolated step that reads "on".
+    if target.is_none() && lynx_effect_registry::param_min(kind, param).is_none() {
+        for k in 0..=4 {
+            let v = k as f32 / 4.0;
+            if format_effect_param(kind, param, v, 120.0).eq_ignore_ascii_case(want) {
+                return Some(v);
+            }
+        }
+    }
     const STEPS: i32 = 20_000;
     for k in 0..=STEPS {
         let v = k as f32 / STEPS as f32;

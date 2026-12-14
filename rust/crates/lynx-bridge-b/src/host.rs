@@ -451,16 +451,12 @@ mod tests {
         assert_eq!(state.kind, "state");
         assert_eq!(state.get_str("state"), Some(base64::encode(b"hi").as_str()));
 
+        // showEditor / hideEditor have no reply (the C++ SandboxSlot::handle only acts)
         parent.send_message(&wire::Tree::new("showEditor").with("slot", 0i32).with("seq", 3i32).with("owner", 7i64).encode());
-        let shown = wire::Tree::decode(&parent.receive_timeout(2000).unwrap()).unwrap();
-        assert_eq!(shown.kind, "editorShown");
-        assert_eq!(shown.get_bool("shown"), Some(true));
-
         parent.send_message(&wire::Tree::new("hideEditor").with("slot", 0i32).with("seq", 4i32).encode());
-        let hidden = wire::Tree::decode(&parent.receive_timeout(2000).unwrap()).unwrap();
-        assert_eq!(hidden.kind, "editorHidden");
 
-        parent.send_message(&wire::Tree::new("quit").encode());
-        assert_eq!(thread.join().unwrap(), crate::worker::WorkerExit::Shutdown);
+        // the parent going away ends the child (handleConnectionLost)
+        drop(parent);
+        assert_eq!(thread.join().unwrap(), crate::worker::WorkerExit::ConnectionLost);
     }
 }

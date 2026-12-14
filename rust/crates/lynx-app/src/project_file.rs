@@ -10,13 +10,13 @@
 use std::path::{Path, PathBuf};
 
 use lynx_core::adr::{AdrCue, AdrSession, AdrTake, Status as AdrStatus};
-use lynx_core::song::automation::{Automation, AutomationLink, AutomationPoint, AutomationTarget, AutomationTargetKind, PatternEvents};
+use lynx_core::song::automation::{Automation, AutomationLink, AutomationPoint, AutomationTarget, AutomationTargetKind, PatternEvents, MAX_TEMPO, MIN_TEMPO};
 use lynx_core::song::channel::{AraDocumentArchive, ChannelDef, InstrumentKind, PluginRef, SamplerSettings, SampleZone, SynthSettings};
 use lynx_core::song::clip::{Clip, ClipKind};
 use lynx_core::song::clipenv;
 use lynx_core::song::groove;
 use lynx_core::song::links::{
-    AutomationLane, ClipEnvelope, ModKind, ModRoute, ModShape, Modulator, PlaylistTrackMode, Press, Motion, Sync, TrackPerformance,
+    AutomationLane, ClipEnvelope, KeyboardChord, ModKind, ModRoute, ModShape, Modulator, PlaylistTrackMode, Press, Motion, Sync, TrackPerformance,
 };
 use lynx_core::song::marker::Marker;
 use lynx_core::song::mixer::{EffectBranch, EffectLink, EffectSlot, MAX_EFFECT_PARAMS, MixerTrack, PatchNode, PatcherDoc};
@@ -25,20 +25,24 @@ use lynx_core::song::pattern::Pattern;
 use lynx_core::song::playlist::{PlaylistTrack, TrackVersion};
 use lynx_core::song::project::{
     Arrangement, ClipFollow, ClipGrid, ClipGridScene, ClipGridSlot, FollowKind, Groove, GrooveBase, GroovePoint,
-    GroovePool, LaunchMode, LaunchQuant, OutputMode, PlayMode, SessionCue, SessionInfo, SessionMixerView,
-    SessionParticipant, SongChord, SongSection,
+    GroovePool, LaunchMode, LaunchQuant, MasterLookSettings, OutputMode, PatternBlock, PlayMode, SessionCue, SessionInfo,
+    SessionMixerView, SessionParticipant, SongChord, SongSection, TrackRange, TrackerGroup, TrackerSettings,
 };
+use lynx_core::song::session_ids::{from_hex, to_hex};
 use lynx_core::song::song::{InitialValue, Song};
 use lynx_core::song::values::{
-    ChannelLfo, LFO_TARGETS, ModEnvelope, PatchParam, PatchWire, PatchWireKind, PatchZone, SurfaceControl,
-    SurfaceControlKind, SynthOscillator, WarpPoint, Waveform,
+    ChannelLfo, FlOrigin, FreezeState, LFO_TARGETS, ModEnvelope, PATCH_FROM_HOST, PATCH_MIDI_PORTS, PATCH_PARAM_OUTPUT_BASE, PATCH_SURFACE,
+    PATCH_TO_HOST, PatchParam, PatchWire, PatchWireKind, PatchZone, SamplePrecompute, StandIn, StretchMethod, SurfaceControl, SurfaceControlKind,
+    SurfaceMidi, SynthOscillator, WarpModeSettings, WarpPoint, Waveform,
 };
+use lynx_core::song::values::STRETCH_METHOD_COUNT;
 use lynx_core::song::video::{VideoClip, VideoSettings, VideoTrack};
 use lynx_core::videotime::{rate_from_id, rate_id};
 use lynx_formats::model::{
     ChannelInfo, ClipInfo, ClipKind as ModelClipKind, MemoryProject, NoteInfo, PatternInfo, TrackInfo,
 };
 use lynx_platform::theme_settings::{Json, parse};
+use lynx_core::midigen;
 
 use crate::effect_kinds;
 
@@ -84,6 +88,92 @@ thread_local! {
 
 fn integer(value: i64) -> Json {
     Json::Number(value as f64)
+}
+
+/// The C++ `projectFloatString`: fixed decimals for ordinary saves, the model's own digits for exact ones.
+fn project_float_string(value: f32, decimals: usize) -> String {
+    if exact_numbers() {
+        format!("{value}")
+    } else {
+        format!("{value:.decimals$}")
+    }
+}
+
+/// JUCE's `getIntValue` / `getFloatValue`: the leading number, 0 when there is none.
+fn int_value(text: &str) -> i64 {
+    let t = text.trim_start();
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    t[..i].parse().unwrap_or(0)
+}
+
+fn float_value(text: &str) -> f32 {
+    let t = text.trim_start();
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let digits = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digits {
+            i = j;
+        }
+    }
+    t[..i].parse().unwrap_or(0.0)
+}
+
+/// `automodes::idOf` / `fromId`: 0 read, 1 touch, 2 latch, 3 write.
+fn automation_mode_id(mode: i32) -> &'static str {
+    match mode {
+        1 => "touch",
+        2 => "latch",
+        3 => "write",
+        _ => "read",
+    }
+}
+
+fn automation_mode_from(id: &str) -> i32 {
+    match id {
+        "touch" => 1,
+        "latch" => 2,
+        "write" => 3,
+        _ => 0,
+    }
+}
+
+/// `polish::minTrackHeight` / `maxTrackHeight` (EditorPolish.h).
+const MIN_TRACK_HEIGHT: i32 = 16;
+const MAX_TRACK_HEIGHT: i32 = MIN_TRACK_HEIGHT + 512;
+
+fn uid_json(uid: u64) -> Json {
+    text(&format!("{uid:016x}"))
+}
+
+fn uid_value(v: Option<&Json>) -> u64 {
+    v.and_then(|x| u64::from_str_radix(x.as_str(), 16).ok()).unwrap_or(0)
 }
 
 fn flag(value: bool) -> Json {
@@ -402,6 +492,455 @@ fn lfos_from_json(v: Option<&Json>, lfo: &mut [ChannelLfo; LFO_TARGETS]) {
             seconds_timing: a.len() >= 9 && as_bool(Some(&a[8]), false),
         };
     }
+}
+
+// --- the C++ `samplerSettings` / `synthSettings` objects (ProjectFile.cpp channelToVar) -------------
+// Written alongside the port's own `sampler`/`synth` objects and read after them, so a file saved by
+// the C++ app keeps its channel settings and a file saved here carries them in the C++ shape too.
+
+fn present(v: &Json, key: &str) -> bool {
+    get(v, key).is_some()
+}
+
+fn stretch_method_from(i: i64) -> StretchMethod {
+    match i.clamp(0, STRETCH_METHOD_COUNT as i64 - 1) {
+        1 => StretchMethod::Transients,
+        2 => StretchMethod::Mono,
+        3 => StretchMethod::Beats,
+        4 => StretchMethod::Tones,
+        5 => StretchMethod::Texture,
+        6 => StretchMethod::Complex,
+        _ => StretchMethod::General,
+    }
+}
+
+/// `warpmodes::toList` / `fromList` (core/WarpModes.h): fewer than nine numbers reads as the defaults.
+fn warp_modes_to_list(w: &WarpModeSettings) -> Vec<f64> {
+    vec![
+        w.beats_preserve as f64, w.beats_loop as f64, w.beats_envelope as f64, w.tones_grain as f64, w.texture_grain as f64,
+        w.texture_flux as f64, w.pro_formants as f64, w.pro_envelope as f64, if w.complex_pro { 1.0 } else { 0.0 },
+        w.beats_law as f64, w.warp_law as f64,
+    ]
+}
+
+fn warp_modes_from_list(values: &[f64]) -> WarpModeSettings {
+    if values.len() < 9 {
+        return WarpModeSettings::default();
+    }
+    let at = |i: usize| values[i];
+    let mut w = WarpModeSettings {
+        beats_preserve: (at(0) as i64).clamp(0, WarpModeSettings::PRESERVE_TRANSIENTS as i64) as u8,
+        beats_loop: (at(1) as i64).clamp(0, 2) as u8,
+        beats_envelope: clamp(at(2), 0.0, 100.0) as f32,
+        tones_grain: clamp(at(3), WarpModeSettings::TONES_GRAIN_MIN, WarpModeSettings::TONES_GRAIN_MAX) as f32,
+        texture_grain: clamp(at(4), WarpModeSettings::TEXTURE_GRAIN_MIN, WarpModeSettings::TEXTURE_GRAIN_MAX) as f32,
+        texture_flux: clamp(at(5), 0.0, 100.0) as f32,
+        pro_formants: clamp(at(6), 0.0, 100.0) as f32,
+        pro_envelope: clamp(at(7), 8.0, 256.0) as f32,
+        complex_pro: at(8) != 0.0,
+        beats_law: WarpModeSettings::BEATS_LAW_CLASSIC,
+        warp_law: WarpModeSettings::WARP_LAW_CLASSIC,
+    };
+    if values.len() >= 10 {
+        w.beats_law = if at(9) >= 1.5 { WarpModeSettings::BEATS_LAW_PITCH_AWARE } else if at(9) >= 0.5 { WarpModeSettings::BEATS_LAW_MEASURED } else { WarpModeSettings::BEATS_LAW_CLASSIC };
+    }
+    if values.len() >= 11 && at(10) >= 0.5 {
+        w.warp_law = WarpModeSettings::WARP_LAW_MEASURED;
+    }
+    w
+}
+
+fn precompute_to_json(p: &SamplePrecompute) -> Json {
+    let mut o: Vec<(&str, Json)> = Vec::new();
+    for (name, on) in [
+        ("removeDc", p.remove_dc), ("normalize", p.normalize), ("reversePolarity", p.reverse_polarity),
+        ("fadeStereo", p.fade_stereo), ("swapStereo", p.swap_stereo), ("pingPong", p.ping_pong),
+    ] {
+        if on {
+            o.push((name, flag(true)));
+        }
+    }
+    for (name, v) in [("fadeIn", p.fade_in), ("fadeOut", p.fade_out), ("crossfade", p.crossfade), ("trim", p.trim)] {
+        if v != 0 {
+            o.push((name, integer(v as i64)));
+        }
+    }
+    let none = SamplePrecompute::default();
+    for (name, v, d) in [
+        ("boost", p.boost, none.boost), ("eq", p.eq, none.eq), ("ringMix", p.ring_mix, none.ring_mix),
+        ("ringFreq", p.ring_freq, none.ring_freq), ("stereoDelay", p.stereo_delay, none.stereo_delay),
+        ("cutoff", p.cutoff, none.cutoff), ("resonance", p.resonance, none.resonance),
+        ("reverb", p.reverb, none.reverb), ("reverbType", p.reverb_type, none.reverb_type), ("pogo", p.pogo, none.pogo),
+    ] {
+        if v != d {
+            o.push((name, integer(v as i64)));
+        }
+    }
+    if p.clip {
+        o.push(("clip", flag(true)));
+    }
+    obj(o)
+}
+
+fn precompute_from_json(v: &Json) -> SamplePrecompute {
+    let d = SamplePrecompute::default();
+    let i = |k: &str, lo: i64, hi: i64, def: i64| as_i64(get(v, k), def).clamp(lo, hi) as i32;
+    SamplePrecompute {
+        remove_dc: as_bool(get(v, "removeDc"), false),
+        normalize: as_bool(get(v, "normalize"), false),
+        reverse_polarity: as_bool(get(v, "reversePolarity"), false),
+        fade_stereo: as_bool(get(v, "fadeStereo"), false),
+        swap_stereo: as_bool(get(v, "swapStereo"), false),
+        ping_pong: as_bool(get(v, "pingPong"), false),
+        fade_in: i("fadeIn", 0, 1024, 0),
+        fade_out: i("fadeOut", 0, 1024, 0),
+        crossfade: i("crossfade", 0, 2048, 0),
+        trim: i("trim", 0, 32768, 0),
+        boost: i("boost", 0, 256, d.boost as i64),
+        eq: i("eq", 0, 256, 128),
+        ring_mix: i("ringMix", 0, 256, 0),
+        ring_freq: i("ringFreq", 0, 256, 128),
+        stereo_delay: i("stereoDelay", 0, 4096, 2048),
+        cutoff: i("cutoff", 16, 1024, 1024),
+        resonance: i("resonance", 0, 640, 0),
+        reverb: i("reverb", 0, 256, 0),
+        reverb_type: if as_i64(get(v, "reverbType"), 1) == 0 { 0 } else { 1 },
+        pogo: i("pogo", 0, 512, 256),
+        clip: as_bool(get(v, "clip"), false),
+    }
+}
+
+fn cpp_envelopes(o: &mut Vec<(&str, Json)>, filter: &ModEnvelope, pitch: &ModEnvelope) {
+    if filter.amount != 0.0 {
+        o.push(("filterEnv", envelope_to_json(filter)));
+    }
+    if pitch.amount != 0.0 {
+        o.push(("pitchEnv", envelope_to_json(pitch)));
+    }
+}
+
+fn cpp_lfo(o: &mut Vec<(&str, Json)>, lfo: &[ChannelLfo; LFO_TARGETS]) {
+    if lfo.iter().any(|l| l.amount != 0.0) {
+        o.push(("lfo", lfos_to_json(lfo)));
+    }
+}
+
+fn sampler_settings_to_json(s: &SamplerSettings) -> Json {
+    let mut o: Vec<(&str, Json)> = vec![
+        ("pitch", number(s.pitch as f64)),
+        ("attack", number(s.attack as f64)),
+        ("decay", number(s.decay as f64)),
+        ("sustain", number(s.sustain as f64)),
+        ("release", number(s.release as f64)),
+        ("stretchBeats", number(s.stretch_beats as f64)),
+        ("keepPitch", flag(s.keep_pitch)),
+    ];
+    if s.stretch_method != StretchMethod::General {
+        o.push(("stretchMethod", integer(s.stretch_method as i64)));
+    }
+    if s.fl_stretch_mode != 0 {
+        o.push(("flStretchMode", integer(s.fl_stretch_mode as i64)));
+    }
+    if s.fl_stretch_pitch != 0 {
+        o.push(("flStretchPitch", integer(s.fl_stretch_pitch as i64)));
+    }
+    if s.loop_key_root >= 0 {
+        o.push(("loopKey", arr(vec![integer(s.loop_key_root as i64), integer(if s.loop_key_minor { 1 } else { 0 }), integer(s.loop_key_source as i64)])));
+    }
+    if s.stretch_pitch != 0.0 {
+        o.push(("stretchPitch", number(s.stretch_pitch as f64)));
+    }
+    if s.warp_modes != WarpModeSettings::default() {
+        o.push(("warpModes", arr(warp_modes_to_list(&s.warp_modes).into_iter().map(number).collect())));
+    }
+    if !s.warp.is_empty() {
+        o.push(("warp", arr(s.warp.iter().map(|w| arr(vec![number(w.seconds), number(w.beats)])).collect())));
+    }
+    o.push(("region", arr(vec![number(s.region_start as f64), number(s.region_end as f64)])));
+    if s.start_offset > 0.0 {
+        o.push(("startOffset", number(s.start_offset as f64)));
+    }
+    if !s.slices.is_empty() {
+        o.push(("slices", arr(s.slices.iter().map(|v| Json::Number(project_number(*v as f64, 100000.0))).collect())));
+    }
+    o.push(("reverse", flag(s.reverse)));
+    o.push(("cut", flag(s.cut)));
+    if s.porta {
+        o.push(("porta", flag(true)));
+    }
+    if s.porta_beats != SamplerSettings::default().porta_beats {
+        o.push(("portaTime", number(s.porta_beats as f64)));
+    }
+    o.push(("filter", arr(vec![number(s.cutoff as f64), number(s.resonance as f64), integer(s.filter_type as i64)])));
+    if s.gain_db != 0.0 {
+        o.push(("gainDb", number(s.gain_db as f64)));
+    }
+    if s.precompute.any() {
+        o.push(("precomputed", precompute_to_json(&s.precompute)));
+    }
+    if !s.use_loop_points {
+        o.push(("useLoopPoints", flag(false)));
+    }
+    if s.fl_velocity_law {
+        o.push(("flVelocityLaw", flag(true)));
+    }
+    if s.clip_note_legacy {
+        o.push(("clipNoteLegacy", flag(true)));
+    }
+    if s.declick_mode != 0 {
+        o.push(("declickMode", integer(s.declick_mode as i64)));
+    }
+    if s.stretch_mul != 0 {
+        o.push(("stretchMul", integer(s.stretch_mul as i64)));
+    }
+    if s.has_loop_override() {
+        o.push(("loopStart", integer(s.loop_start)));
+        o.push(("loopEnd", integer(s.loop_end)));
+    }
+    if s.keep_on_disk {
+        o.push(("keepOnDisk", flag(true)));
+    }
+    if s.resample_on_load {
+        o.push(("resample", flag(true)));
+    }
+    if !s.load_regions {
+        o.push(("loadRegions", flag(false)));
+    }
+    if s.load_slice_markers {
+        o.push(("loadSliceMarkers", flag(true)));
+    }
+    if !s.fl_volume_envelope.is_empty() {
+        o.push(("flVolumeEnvelope", Json::Array(s.fl_volume_envelope.iter().map(|v| integer(*v as i64)).collect())));
+    }
+    if !s.flm_pad.is_empty() {
+        o.push(("flmPad", arr(s.flm_pad.iter().map(|v| number(*v as f64)).collect())));
+    }
+    if !s.fl_channel.is_empty() {
+        o.push(("flChannel", Json::Array(s.fl_channel.iter().map(|v| integer(*v as i64)).collect())));
+    }
+    cpp_envelopes(&mut o, &s.filter_env, &s.pitch_env);
+    cpp_lfo(&mut o, &s.lfo);
+    obj(o)
+}
+
+fn sampler_settings_from_json(v: &Json, s: &mut SamplerSettings) {
+    // Only the members the C++ object carries; absent = the port's own value (written first).
+    if present(v, "pitch") { s.pitch = clamp(as_f64(get(v, "pitch"), 0.0), -24.0, 24.0) as f32; }
+    if present(v, "attack") { s.attack = clamp(as_f64(get(v, "attack"), 0.0), 0.0, 2.0) as f32; }
+    if present(v, "release") { s.release = clamp(as_f64(get(v, "release"), 0.0), 0.0, 4.0) as f32; }
+    if present(v, "decay") { s.decay = clamp(as_f64(get(v, "decay"), 0.0), 0.0, 10.0) as f32; }
+    if present(v, "sustain") { s.sustain = clamp(as_f64(get(v, "sustain"), 1.0), 0.0, 1.0) as f32; }
+    if present(v, "stretchBeats") { s.stretch_beats = as_f64(get(v, "stretchBeats"), 0.0).max(0.0) as f32; }
+    if present(v, "keepPitch") { s.keep_pitch = as_bool(get(v, "keepPitch"), false); }
+    if present(v, "stretchMethod") { s.stretch_method = stretch_method_from(as_i64(get(v, "stretchMethod"), 0)); }
+    if present(v, "flStretchMode") { s.fl_stretch_mode = as_i64(get(v, "flStretchMode"), 0) as i32; }
+    if present(v, "flStretchPitch") { s.fl_stretch_pitch = as_i64(get(v, "flStretchPitch"), 0) as i32; }
+    if let Some(Json::Array(k)) = get(v, "loopKey") {
+        if k.len() >= 3 {
+            s.loop_key_root = clamp(as_f64(Some(&k[0]), 0.0), 0.0, 11.0) as i32;
+            s.loop_key_minor = as_i64(Some(&k[1]), 0) != 0;
+            s.loop_key_source = clamp(as_f64(Some(&k[2]), 0.0), 0.0, 3.0) as u8;
+        }
+    }
+    if present(v, "stretchPitch") { s.stretch_pitch = clamp(as_f64(get(v, "stretchPitch"), 0.0), -48.0, 48.0) as f32; }
+    if let Some(Json::Array(m)) = get(v, "warpModes") {
+        s.warp_modes = warp_modes_from_list(&m.iter().map(|x| x.as_f64()).collect::<Vec<_>>());
+    }
+    if let Some(Json::Array(warp)) = get(v, "warp") {
+        s.warp.clear();
+        for w in warp {
+            if let Json::Array(pair) = w {
+                if pair.len() >= 2 {
+                    s.warp.push(WarpPoint { seconds: pair[0].as_f64(), beats: pair[1].as_f64() });
+                }
+            }
+        }
+    }
+    if let Some(Json::Array(region)) = get(v, "region") {
+        if region.len() == 2 {
+            s.region_start = clamp(region[0].as_f64(), 0.0, 1.0) as f32;
+            s.region_end = clamp(region[1].as_f64(), 0.0, 1.0) as f32;
+        }
+    }
+    if present(v, "startOffset") { s.start_offset = clamp(as_f64(get(v, "startOffset"), 0.0), 0.0, 1.0) as f32; }
+    if present(v, "slices") {
+        s.slices = list(get(v, "slices")).iter().map(|x| clamp(x.as_f64(), 0.0, 1.0) as f32).collect();
+    }
+    if present(v, "reverse") { s.reverse = as_bool(get(v, "reverse"), false); }
+    if present(v, "cut") { s.cut = as_bool(get(v, "cut"), false); }
+    if present(v, "porta") { s.porta = as_bool(get(v, "porta"), false); }
+    if present(v, "portaTime") { s.porta_beats = clamp(as_f64(get(v, "portaTime"), SamplerSettings::default().porta_beats as f64), 0.0, 8.0) as f32; }
+    if let Some(Json::Array(filter)) = get(v, "filter") {
+        if filter.len() >= 2 {
+            s.cutoff = clamp(filter[0].as_f64(), 20.0, 20000.0) as f32;
+            s.resonance = clamp(filter[1].as_f64(), 0.0, 1.0) as f32;
+            s.filter_type = if filter.len() >= 3 { clamp(filter[2].as_f64(), 0.0, 3.0) as i32 } else { 0 };
+        }
+    }
+    if present(v, "gainDb") { s.gain_db = clamp(as_f64(get(v, "gainDb"), 0.0), -24.0, 24.0) as f32; }
+    if let Some(pre) = get(v, "precomputed") {
+        if pre.is_object() {
+            s.precompute = precompute_from_json(pre);
+        }
+    }
+    // Absent in the C++ object means true (written only when false).
+    s.use_loop_points = as_bool(get(v, "useLoopPoints"), true);
+    if present(v, "flVelocityLaw") { s.fl_velocity_law = as_bool(get(v, "flVelocityLaw"), false); }
+    if present(v, "clipNoteLegacy") { s.clip_note_legacy = as_bool(get(v, "clipNoteLegacy"), false); }
+    if present(v, "declickMode") { s.declick_mode = clamp(as_f64(get(v, "declickMode"), 0.0), 0.0, 5.0) as i32; }
+    if present(v, "stretchMul") { s.stretch_mul = (as_i64(get(v, "stretchMul"), 0)).clamp(-20000, 20000) as i32; }
+    if present(v, "loopStart") && present(v, "loopEnd") {
+        let a = as_i64(get(v, "loopStart"), -1);
+        let b = as_i64(get(v, "loopEnd"), -1);
+        if a >= 0 && b >= a {
+            s.loop_start = a;
+            s.loop_end = b;
+        }
+    }
+    if present(v, "keepOnDisk") { s.keep_on_disk = as_bool(get(v, "keepOnDisk"), false); }
+    if present(v, "resample") { s.resample_on_load = as_bool(get(v, "resample"), false); }
+    s.load_regions = as_bool(get(v, "loadRegions"), true);
+    if present(v, "loadSliceMarkers") { s.load_slice_markers = as_bool(get(v, "loadSliceMarkers"), false); }
+    if let Some(Json::Array(env)) = get(v, "flVolumeEnvelope") {
+        if env.len() == 18 {
+            s.fl_volume_envelope = env.iter().map(|x| x.as_f64() as i32).collect();
+        }
+    }
+    if let Some(Json::Array(pad)) = get(v, "flmPad") {
+        if pad.len() == 7 {
+            s.flm_pad = pad.iter().map(|x| clamp(x.as_f64(), 0.0, 1.0) as f32).collect();
+        }
+    }
+    if let Some(Json::Array(fl)) = get(v, "flChannel") {
+        if fl.len() == 89 || fl.len() == 90 {
+            s.fl_channel = fl.iter().map(|x| x.as_f64() as i32).collect();
+        }
+    }
+    if present(v, "filterEnv") { s.filter_env = envelope_from_json(get(v, "filterEnv"), 10.0); }
+    if present(v, "pitchEnv") { s.pitch_env = envelope_from_json(get(v, "pitchEnv"), 48.0); }
+    if present(v, "lfo") { lfos_from_json(get(v, "lfo"), &mut s.lfo); }
+}
+
+fn synth_settings_to_json(s: &SynthSettings) -> Json {
+    let mut o: Vec<(&str, Json)> = vec![(
+        "osc",
+        arr(s.osc.iter().map(|osc| arr(vec![
+            integer(waveform_index(osc.wave)), integer(osc.octave as i64), number(osc.detune as f64),
+            number(osc.level as f64), integer(osc.semitones as i64), number(osc.pan as f64),
+        ])).collect()),
+    )];
+    if s.spectrum.iter().any(|a| *a != 0.0) {
+        let joined = |values: &[f32; 256], decimals: usize| text(&values.iter().map(|v| project_float_string(*v, decimals)).collect::<Vec<_>>().join(" "));
+        o.push(("spectrum", joined(&s.spectrum, 6)));
+        o.push(("spectrumPhase", joined(&s.spectrum_phase, 6)));
+        if s.spectrum_decay.iter().any(|a| *a != 0.0) {
+            o.push(("spectrumDecay", joined(&s.spectrum_decay, 4)));
+            if s.spectrum_target.iter().any(|a| *a != 0.0) {
+                o.push(("spectrumTarget", joined(&s.spectrum_target, 6)));
+            }
+        }
+    }
+    o.push(("adsr", arr(vec![number(s.attack as f64), number(s.decay as f64), number(s.sustain as f64), number(s.release as f64)])));
+    o.push(("filter", arr(vec![number(s.cutoff as f64), number(s.resonance as f64), integer(s.filter_type as i64)])));
+    if s.ladder { o.push(("ladder", flag(true))); }
+    if s.chorus > 0 { o.push(("chorus", integer(s.chorus as i64))); }
+    if s.stereo_tremolo > 0.0 { o.push(("stereoTremolo", number(s.stereo_tremolo as f64))); }
+    if s.vibrato_cents > 0.0 { o.push(("vibratoCents", number(s.vibrato_cents as f64))); }
+    if s.mono { o.push(("mono", flag(true))); }
+    if s.porta { o.push(("porta", flag(true))); }
+    if s.porta_beats != SynthSettings::default().porta_beats { o.push(("portaTime", number(s.porta_beats as f64))); }
+    if s.am { o.push(("am", flag(true))); }
+    if s.ring { o.push(("ring", flag(true))); }
+    if s.key_track != 0.0 { o.push(("keyTrack", number(s.key_track as f64))); }
+    if s.band_gain != [1.0, 1.0, 1.0] {
+        o.push(("bands", text(&s.band_gain.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(" "))));
+    }
+    if s.sweep > 0.0 {
+        o.push(("sweep", number(s.sweep as f64)));
+        o.push(("sweepTime", number(s.sweep_time as f64)));
+    }
+    if s.fm > 0.0 {
+        o.push(("fm", arr(vec![number(s.fm as f64), number(s.fm_decay as f64), number(s.fm_sustain as f64)])));
+    }
+    cpp_envelopes(&mut o, &s.filter_env, &s.pitch_env);
+    cpp_lfo(&mut o, &s.lfo);
+    obj(o)
+}
+
+fn synth_settings_from_json(v: &Json, s: &mut SynthSettings) {
+    if let Some(Json::Array(oscs)) = get(v, "osc") {
+        for (i, o) in oscs.iter().take(s.osc.len()).enumerate() {
+            let Json::Array(a) = o else { continue };
+            if a.len() < 4 { continue; }
+            s.osc[i] = SynthOscillator {
+                wave: waveform_from(clamp(a[0].as_f64(), 0.0, 5.0) as i64),
+                octave: clamp(a[1].as_f64(), -3.0, 3.0) as i32,
+                detune: clamp(a[2].as_f64(), -100.0, 100.0) as f32,
+                level: clamp(a[3].as_f64(), 0.0, 4.0) as f32,
+                semitones: if a.len() >= 6 { clamp(a[4].as_f64(), -11.0, 11.0) as i32 } else { s.osc[i].semitones },
+                pan: if a.len() >= 6 { clamp(a[5].as_f64(), -1.0, 1.0) as f32 } else { s.osc[i].pan },
+            };
+        }
+    }
+    if let Some(Json::Array(a)) = get(v, "adsr") {
+        if a.len() == 4 {
+            s.attack = clamp(a[0].as_f64(), 0.0, 10.0) as f32;
+            s.decay = clamp(a[1].as_f64(), 0.0, 10.0) as f32;
+            s.sustain = clamp(a[2].as_f64(), 0.0, 1.0) as f32;
+            s.release = clamp(a[3].as_f64(), 0.0, 10.0) as f32;
+        }
+    }
+    if let Some(Json::Array(f)) = get(v, "filter") {
+        if f.len() >= 2 {
+            s.cutoff = clamp(f[0].as_f64(), 20.0, 20000.0) as f32;
+            s.resonance = clamp(f[1].as_f64(), 0.0, 1.0) as f32;
+            s.filter_type = if f.len() >= 3 { clamp(f[2].as_f64(), 0.0, 3.0) as i32 } else { 0 };
+            // The C++ reader only touches these inside the filter block.
+            s.ladder = as_bool(get(v, "ladder"), false);
+            s.chorus = clamp(as_f64(get(v, "chorus"), 0.0), 0.0, 3.0) as i32;
+            s.stereo_tremolo = clamp(as_f64(get(v, "stereoTremolo"), 0.0), 0.0, 1.0) as f32;
+            s.vibrato_cents = clamp(as_f64(get(v, "vibratoCents"), 0.0), 0.0, 100.0) as f32;
+        }
+    }
+    if present(v, "mono") { s.mono = as_bool(get(v, "mono"), false); }
+    if present(v, "porta") { s.porta = as_bool(get(v, "porta"), false); }
+    if present(v, "portaTime") { s.porta_beats = clamp(as_f64(get(v, "portaTime"), SynthSettings::default().porta_beats as f64), 0.0, 8.0) as f32; }
+    if present(v, "am") { s.am = as_bool(get(v, "am"), false); }
+    if present(v, "ring") { s.ring = as_bool(get(v, "ring"), false); }
+    for (key, target, lo, hi) in [
+        ("spectrum", &mut s.spectrum, -16.0, 16.0),
+        ("spectrumPhase", &mut s.spectrum_phase, -16.0, 16.0),
+        ("spectrumDecay", &mut s.spectrum_decay, 0.0, 60.0),
+        ("spectrumTarget", &mut s.spectrum_target, 0.0, 16.0),
+    ] {
+        if present(v, key) {
+            for (h, token) in as_str(get(v, key)).split_whitespace().take(target.len()).enumerate() {
+                target[h] = clamp(float_value(token) as f64, lo, hi) as f32;
+            }
+        }
+    }
+    if present(v, "keyTrack") { s.key_track = clamp(as_f64(get(v, "keyTrack"), 0.0), -2.0, 2.0) as f32; }
+    if present(v, "bands") {
+        let bands_text = as_str(get(v, "bands"));
+        let bands: Vec<&str> = bands_text.split_whitespace().collect();
+        if bands.len() == 3 {
+            for b in 0..3 {
+                s.band_gain[b] = clamp(float_value(bands[b]) as f64, 0.0, 4.0) as f32;
+            }
+        }
+    }
+    if present(v, "sweep") { s.sweep = clamp(as_f64(get(v, "sweep"), 0.0), 0.0, 200.0) as f32; }
+    if present(v, "sweepTime") { s.sweep_time = clamp(as_f64(get(v, "sweepTime"), 0.1), 0.0005, 30.0) as f32; }
+    if let Some(Json::Array(fm)) = get(v, "fm") {
+        if fm.len() >= 3 {
+            s.fm = clamp(fm[0].as_f64(), 0.0, 16.0) as f32;
+            s.fm_decay = clamp(fm[1].as_f64(), 0.0, 30.0) as f32;
+            s.fm_sustain = clamp(fm[2].as_f64(), 0.0, 1.0) as f32;
+        }
+    }
+    if present(v, "filterEnv") { s.filter_env = envelope_from_json(get(v, "filterEnv"), 10.0); }
+    if present(v, "pitchEnv") { s.pitch_env = envelope_from_json(get(v, "pitchEnv"), 48.0); }
+    if present(v, "lfo") { lfos_from_json(get(v, "lfo"), &mut s.lfo); }
 }
 
 fn sampler_to_json(s: &SamplerSettings) -> Json {
@@ -1169,8 +1708,43 @@ fn chords_from_json(v: Option<&Json>) -> Vec<SongChord> {
     out
 }
 
-fn arrangement_to_json(a: &Arrangement) -> Json {
+// FL's legacy Pattern Blocks: [[pattern, start], ...]; a muted block has a third element, 1.
+fn blocks_to_json(list: &[PatternBlock]) -> Json {
+    arr(list
+        .iter()
+        .map(|b| {
+            if b.muted {
+                arr(vec![integer(b.pattern as i64), integer(b.start), integer(1)])
+            } else {
+                arr(vec![integer(b.pattern as i64), integer(b.start)])
+            }
+        })
+        .collect())
+}
+
+fn blocks_from_json(v: Option<&Json>, pattern_count: i32) -> Vec<PatternBlock> {
+    let mut out = Vec::new();
+    for b in list(v) {
+        if let Json::Array(items) = b {
+            if items.len() == 2 || items.len() == 3 {
+                out.push(PatternBlock {
+                    pattern: items[0].as_f64() as i32,
+                    start: items[1].as_f64() as i64,
+                    muted: items.len() == 3 && items[2].as_f64() as i32 != 0,
+                });
+            }
+        }
+    }
+    lynx_core::song::patternblocks::normalize(&mut out, pattern_count);
+    out
+}
+
+fn arrangement_to_json(a: &Arrangement, current: bool) -> Json {
     let mut o: Vec<(String, Json)> = vec![("name".to_string(), text(&a.name))];
+    // The current arrangement's blocks travel at the root, same as the C++ writer.
+    if !current && !a.blocks.is_empty() {
+        o.push(("blocks".to_string(), blocks_to_json(&a.blocks)));
+    }
     if a.loop_end > a.loop_start {
         o.push(("loop".to_string(), arr(vec![integer(a.loop_start), integer(a.loop_end)])));
     }
@@ -1192,9 +1766,10 @@ fn arrangement_to_json(a: &Arrangement) -> Json {
     obj(o)
 }
 
-fn arrangement_from_json(v: &Json) -> Arrangement {
+fn arrangement_from_json(v: &Json, pattern_count: i32) -> Arrangement {
     let mut a = Arrangement::default();
     a.name = as_str(get(v, "name"));
+    a.blocks = blocks_from_json(get(v, "blocks"), pattern_count);
     if let Some(Json::Array(l)) = get(v, "loop") {
         if l.len() == 2 {
             a.loop_start = as_i64(Some(&l[0]), 0);
@@ -1495,8 +2070,9 @@ pub fn mixer_track_state_to_json(track: &MixerTrack) -> String {
     state.to_master = true;
     state.master_level = 1.0;
     state.input_channel = -1;
-    state.output_channel = -1;
-    state.monitor = Default::default();
+    state.output_channel = lynx_core::song::project::OUTPUT_DEFAULT;
+    state.output_mode = OutputMode::Stereo;
+    state.monitor = lynx_core::song::mixer::InputMonitor::Automatic;
     state.muted = false;
     state.solo = false;
     state.stand_ins.clear();
@@ -1514,6 +2090,70 @@ pub fn mixer_track_state_from_json(json: &str) -> Result<MixerTrack, String> {
     }
     let track = get(&root, "track").ok_or_else(|| "not a LYNX SHARE mixer track state".to_owned())?;
     Ok(mixer_from_json(track))
+}
+
+/// FL's "Open mixer track state": the effects and the track's settings; the routing stays.
+pub fn apply_mixer_track_state(target: &mut MixerTrack, state: &MixerTrack, take_name: bool) {
+    if take_name && !state.name.is_empty() {
+        target.name = state.name.clone();
+    }
+    if take_name || state.colour != 0 {
+        target.colour = state.colour;
+    }
+    target.volume = state.volume;
+    target.pan = state.pan;
+    target.stereo = state.stereo;
+    target.invert_phase = state.invert_phase;
+    target.swap_channels = state.swap_channels;
+    target.eq = state.eq.clone();
+    target.threaded = state.threaded;
+    target.effects = state.effects.clone();
+    // Round 190bu: a state is the whole chain, its Blend and its preset name too.
+    target.chain_blend = state.chain_blend;
+    target.chain_preset = state.chain_preset.clone();
+    target.smart_controls = state.smart_controls.clone(); // (round 190ke)
+}
+
+/// One channel as the project stores it, for a LYNX device inside a DAWproject file
+/// (`core/DawProject.h`'s nativeInstrumentState): LYNX -> DAWproject -> LYNX keeps every field.
+pub fn channel_state_bytes(channel: &ChannelDef) -> Vec<u8> {
+    json_text(&obj(vec![
+        ("format", text("lynx-channel")),
+        ("channel", channel_to_json(channel)),
+    ]))
+    .into_bytes()
+}
+
+pub fn channel_from_state_bytes(bytes: &[u8]) -> Option<ChannelDef> {
+    let root = parse(std::str::from_utf8(bytes).ok()?)?;
+    if as_str(get(&root, "format")) != "lynx-channel" {
+        return None;
+    }
+    let channel = get(&root, "channel")?;
+    if !channel.is_object() {
+        return None;
+    }
+    Some(channel_from_json(channel))
+}
+
+pub fn effect_state_bytes(slot: &EffectSlot) -> Vec<u8> {
+    json_text(&obj(vec![
+        ("format", text("lynx-effect")),
+        ("effect", effect_to_json(slot)),
+    ]))
+    .into_bytes()
+}
+
+pub fn effect_from_state_bytes(bytes: &[u8]) -> Option<EffectSlot> {
+    let root = parse(std::str::from_utf8(bytes).ok()?)?;
+    if as_str(get(&root, "format")) != "lynx-effect" {
+        return None;
+    }
+    let effect = get(&root, "effect")?;
+    if !effect.is_object() {
+        return None;
+    }
+    effect_from_json(effect)
 }
 
 /// Remote snapshots keep model float precision. Ordinary saved files round their numbers; this keeps
@@ -1975,7 +2615,6 @@ fn clip_grid_from_json(v: Option<&Json>, clip_envelope_count: usize) -> Option<C
         }
         slots.push(slot);
     }
-    g.slots = slots;
     g.mixer_view = mixer_view_from(get(v, "mixerView"));
     match get(v, "cue") {
         // The C++ object form.
@@ -2004,7 +2643,7 @@ fn clip_grid_from_json(v: Option<&Json>, clip_envelope_count: usize) -> Option<C
     for c in list(get(v, "clips")) {
         let Some(clip_json) = get(c, "clip") else { continue };
         let single = match clip_json {
-            Json::Array(items) if items.first().is_some_and(Json::is_array) => items.first(),
+            Json::Array(items) if items.first().is_some_and(|i| matches!(i, Json::Array(_))) => items.first(),
             other => Some(other),
         };
         let Some(clip_json) = single else { continue };
@@ -2049,6 +2688,7 @@ fn clip_grid_from_json(v: Option<&Json>, clip_envelope_count: usize) -> Option<C
     if g.scenes.is_empty() {
         g.scenes.push(ClipGridScene::default());
     }
+    g.slots = slots;
     Some(g)
 }
 
@@ -2075,8 +2715,8 @@ fn clip_notes_rows(clips: &[Clip], notes: &[String]) -> Vec<Json> {
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
-            let text = if c.note > 0 { notes.get((c.note - 1) as usize) } else { None }?;
-            (!text.is_empty()).then(|| arr(vec![integer(i as i64), text(text)]))
+            let note_text = if c.note > 0 { notes.get((c.note - 1) as usize) } else { None }?;
+            (!note_text.is_empty()).then(|| arr(vec![integer(i as i64), text(note_text)]))
         })
         .collect()
 }
@@ -2779,7 +3419,7 @@ fn rack_to_json(r: &lynx_core::song::mixer::RackDoc) -> Json {
 
 fn rack_chain_from_json(v: &Json, node_count: i32, pads: bool, drum: bool) -> lynx_core::song::mixer::RackChain {
     use lynx_core::song::mixer::RackChain;
-    let node = |x: i64| if x >= 0 && x < node_count { x as i32 } else { -1 };
+    let node = |x: i64| if x >= 0 && x < node_count as i64 { x as i32 } else { -1 };
     let mut c = RackChain::default();
     c.name = as_str(get(v, "name"));
     c.colour = as_i64(get(v, "colour"), -1) as i32;
@@ -3042,27 +3682,44 @@ fn patcher_to_json(d: &PatcherDoc) -> Json {
 fn patcher_from_json(v: &Json) -> PatcherDoc {
     let mut d = PatcherDoc::default();
     for n in list(get(v, "nodes")) {
+        // The port's own shape carries an explicit `generator` flag; the C++ shape has none and a
+        // node with a `channel` is a generator (ProjectFile.cpp patcherFromVar).
+        let own_shape = present(n, "generator");
         let mut node = PatchNode {
-            generator: as_bool(get(n, "generator"), false),
+            generator: if own_shape { as_bool(get(n, "generator"), false) } else { present(n, "channel") },
             label: as_str(get(n, "label")),
             x: as_f64(get(n, "x"), 0.0) as f32,
             y: as_f64(get(n, "y"), 0.0) as f32,
             ..PatchNode::default()
         };
-        if let Some(e) = get(n, "effect") {
-            if let Some(effect) = effect_from_json(e) {
-                node.effect = effect;
+        if node.generator {
+            if let Some(c) = get(n, "channel") {
+                node.channel = channel_from_json(c);
+            }
+        } else {
+            node.effect = match get(n, "effect").and_then(effect_from_json) {
+                Some(effect) => effect,
+                // An effect from a future version: a pass-through (the C++ utility substitution).
+                None => EffectSlot { kind: lynx_core::song::mixer::EffectKind::Utility, ..EffectSlot::default() },
+            };
+            if own_shape {
+                if let Some(c) = get(n, "channel") {
+                    node.channel = channel_from_json(c);
+                }
             }
         }
-        if let Some(c) = get(n, "channel") {
-            node.channel = channel_from_json(c);
-        }
-        for p in list(get(n, "paramIns")) {
-            node.param_ins.push(p.as_f64() as i32);
-        }
-        for p in list(get(n, "paramOuts")) {
-            node.param_outs.push(p.as_f64() as i32);
-        }
+        // Activated parameter ports: in range, deduplicated, sorted (the C++ readParams).
+        let mut read_params = |key: &str, out: &mut Vec<i32>| {
+            for p in list(get(n, key)) {
+                let x = p.as_f64() as i32;
+                if (0..PATCH_PARAM_OUTPUT_BASE).contains(&x) && !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+            out.sort_unstable();
+        };
+        read_params("paramIns", &mut node.param_ins);
+        read_params("paramOuts", &mut node.param_outs);
         for h in list(get(n, "busHeads")) {
             let mut head = lynx_core::song::mixer::BusHead {
                 bus: as_i64(get(h, "bus"), 1).clamp(1, 64) as i32,
@@ -3076,43 +3733,85 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
         }
         d.nodes.push(node);
     }
+    let node_count = d.nodes.size() as i32;
     for w in list(get(v, "wires")) {
         let Json::Array(a) = w else { continue };
-        if a.len() < 5 {
+        if matches!(a.get(7), Some(Json::Array(_))) {
+            // The port's own shape: [kind, from, fromPort, to, toPort, gain, on, curve[], zone, pan, gainSource].
+            if a.len() < 5 {
+                continue;
+            }
+            let mut wire = PatchWire {
+                kind: match as_i64(a.first(), 0) {
+                    1 => PatchWireKind::Midi,
+                    2 => PatchWireKind::Control,
+                    _ => PatchWireKind::Audio,
+                },
+                from: as_i64(a.get(1), 0) as i32,
+                from_port: as_i64(a.get(2), 0) as i32,
+                to: as_i64(a.get(3), 0) as i32,
+                to_port: as_i64(a.get(4), 0) as i32,
+                gain: as_f64(a.get(5), 1.0) as f32,
+                enabled: as_bool(a.get(6), true),
+                zone: as_i64(a.get(8), -1) as i32,
+                pan: as_f64(a.get(9), 0.0) as f32,
+                gain_source: as_i64(a.get(10), -1) as i32,
+                ..PatchWire::default()
+            };
+            if let Some(Json::Array(curve)) = a.get(7) {
+                wire.curve = curve.iter().map(|x| x.as_f64() as f32).collect();
+            }
+            d.wires.push(wire);
             continue;
         }
-        let kind = match as_i64(a.first(), 0) {
+        // The C++ shape: [kind, from, fromPort, to, toPort, gain, on, curve...], clamped and
+        // with the host/Surface drops of patcherFromVar.
+        if a.len() < 7 {
+            continue;
+        }
+        let kind = match clamp(as_i64(a.first(), 0) as f64, 0.0, 2.0) as i32 {
             1 => PatchWireKind::Midi,
             2 => PatchWireKind::Control,
             _ => PatchWireKind::Audio,
         };
-        let mut wire = PatchWire {
+        let wire = PatchWire {
             kind,
-            from: as_i64(a.get(1), 0) as i32,
-            from_port: as_i64(a.get(2), 0) as i32,
-            to: as_i64(a.get(3), 0) as i32,
-            to_port: as_i64(a.get(4), 0) as i32,
-            gain: as_f64(a.get(5), 1.0) as f32,
-            enabled: as_bool(a.get(6), true),
-            zone: as_i64(a.get(8), -1) as i32,
-            pan: as_f64(a.get(9), 0.0) as f32,
-            gain_source: as_i64(a.get(10), -1) as i32,
+            from: (as_i64(a.get(1), 0) as i32).clamp(PATCH_SURFACE, node_count - 1),
+            from_port: (as_i64(a.get(2), 0) as i32).max(0),
+            to: (as_i64(a.get(3), 0) as i32).clamp(PATCH_TO_HOST, node_count - 1),
+            to_port: (as_i64(a.get(4), 0) as i32).max(0),
+            gain: clamp(as_f64(a.get(5), 1.0), -16.0, 16.0) as f32,
+            enabled: as_bool(a.get(6), false),
+            curve: a[7..].iter().map(|x| clamp(x.as_f64(), 0.0, 1.0) as f32).collect(),
             ..PatchWire::default()
         };
-        if let Some(Json::Array(curve)) = a.get(7) {
-            wire.curve = curve.iter().map(|x| x.as_f64() as f32).collect();
+        if wire.from != PATCH_TO_HOST && wire.to != PATCH_FROM_HOST && (wire.from != PATCH_SURFACE || wire.kind == PatchWireKind::Control) {
+            d.wires.push(wire);
         }
-        d.wires.push(wire);
     }
     for p in list(get(v, "published")) {
         let Json::Array(a) = p else { continue };
-        if a.len() >= 2 {
-            let mut param = PatchParam { node: as_i64(a.first(), -1) as i32, param: as_i64(a.get(1), 0) as i32, ..PatchParam::default() };
-            if let Some(Json::Array(curve)) = a.get(2) {
-                param.curve = curve.iter().map(|x| x.as_f64() as f32).collect();
+        if matches!(a.get(2), Some(Json::Array(_))) {
+            // The port's own shape: [node, param, curve[], name].
+            if a.len() >= 2 {
+                let mut param = PatchParam { node: as_i64(a.first(), -1) as i32, param: as_i64(a.get(1), 0) as i32, ..PatchParam::default() };
+                if let Some(Json::Array(curve)) = a.get(2) {
+                    param.curve = curve.iter().map(|x| x.as_f64() as f32).collect();
+                }
+                param.name = a.get(3).map(|x| x.as_str().to_owned()).unwrap_or_default();
+                d.published.push(param);
             }
-            param.name = a.get(3).map(|x| x.as_str().to_owned()).unwrap_or_default();
-            d.published.push(param);
+            continue;
+        }
+        // The C++ shape: [node, param, name, curve...].
+        if a.len() >= 3 {
+            d.published.push(PatchParam {
+                node: (as_i64(a.first(), -1) as i32).clamp(-1, node_count - 1),
+                param: (as_i64(a.get(1), 0) as i32).max(0),
+                name: a[2].as_str().to_owned(),
+                curve: a[3..].iter().map(|x| clamp(x.as_f64(), 0.0, 1.0) as f32).collect(),
+                ..PatchParam::default()
+            });
         }
     }
     if let Some(Json::Array(io)) = get(v, "input") {
@@ -3128,18 +3827,24 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
         }
     }
     for x in list(get(v, "outputTracks")) {
-        d.output_tracks.push(x.as_f64() as i32);
+        d.output_tracks.push((x.as_f64() as i32).clamp(-1, lynx_core::song::meter::MAX_MIXER_TRACKS - 1));
     }
-    for x in list(get(v, "fromMidiPorts")) {
-        d.from_midi_ports.push(x.as_f64() as i32);
-    }
-    for x in list(get(v, "toMidiPorts")) {
-        d.to_midi_ports.push(x.as_f64() as i32);
-    }
+    // Activated MIDI pins: in range, deduplicated, sorted (the C++ readPorts).
+    let mut read_ports = |key: &str, out: &mut Vec<i32>| {
+        for x in list(get(v, key)) {
+            let port = x.as_f64() as i32;
+            if (0..PATCH_MIDI_PORTS).contains(&port) && !out.contains(&port) {
+                out.push(port);
+            }
+        }
+        out.sort_unstable();
+    };
+    read_ports("fromMidiPorts", &mut d.from_midi_ports);
+    read_ports("toMidiPorts", &mut d.to_midi_ports);
     d.from_notes_hidden = as_bool(get(v, "fromNotesHidden"), false);
     for s in list(get(v, "surface")) {
         let Json::Array(a) = s else { continue };
-        if a.len() < 10 {
+        if a.len() < 6 {
             continue;
         }
         let kind = match as_i64(a.first(), 0) {
@@ -3149,19 +3854,39 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
             4 => SurfaceControlKind::Xy,
             _ => SurfaceControlKind::Knob,
         };
-        d.surface.push(SurfaceControl {
+        let mut control = SurfaceControl {
             kind,
             name: a[1].as_str().to_owned(),
-            value: a[2].as_f64() as f32,
-            value_y: a[3].as_f64() as f32,
+            value: clamp(a[2].as_f64(), 0.0, 1.0) as f32,
+            value_y: clamp(a[3].as_f64(), 0.0, 1.0) as f32,
             x: a[4].as_f64() as f32,
             y: a[5].as_f64() as f32,
-            size: a[6].as_f64() as f32,
-            midi_number: a[7].as_f64() as i32,
-            midi_low: a[8].as_f64() as i32,
-            midi_high: a[9].as_f64() as i32,
+            size: if a.len() >= 7 { clamp(a[6].as_f64(), 0.5, 3.0) as f32 } else { 1.0 },
             ..SurfaceControl::default()
-        });
+        };
+        if a.len() >= 11 {
+            // The C++ shape: [.., size, midiType, number, low, high]; only the known types load.
+            let midi = match a[7].as_f64() as i64 {
+                0 => Some(SurfaceMidi::Cc),
+                1 => Some(SurfaceMidi::Rpn),
+                2 => Some(SurfaceMidi::Nrpn),
+                3 => Some(SurfaceMidi::Pressure),
+                5 => Some(SurfaceMidi::Note),
+                _ => None,
+            };
+            if let Some(midi) = midi {
+                control.midi = midi;
+                control.midi_number = clamp(a[8].as_f64(), 0.0, 16383.0) as i32;
+                control.midi_low = clamp(a[9].as_f64(), 0.0, 16383.0) as i32;
+                control.midi_high = clamp(a[10].as_f64(), 0.0, 16383.0) as i32;
+            }
+        } else if a.len() >= 10 {
+            // The port's own shape: [.., size, midiNumber, midiLow, midiHigh].
+            control.midi_number = a[7].as_f64() as i32;
+            control.midi_low = a[8].as_f64() as i32;
+            control.midi_high = a[9].as_f64() as i32;
+        }
+        d.surface.push(control);
     }
     if let Some(Json::Array(at)) = get(v, "surfaceAt") {
         if at.len() == 2 {
@@ -3192,11 +3917,36 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
             d.output_y = io[3].as_f64() as f32;
         }
     }
+    // A Surface cable whose control is gone (patcherFromVar's erase_if).
+    let surface_outputs = d.surface_outputs();
+    d.wires.retain(|w| !(w.from == PATCH_SURFACE && w.from_port >= surface_outputs));
     if let Some(rack) = get(v, "rack") {
-        // The saved nodes/wires are kept as written; the C++ recompiles its cables from the RackDoc on load.
+        // Boundary: the saved nodes/wires are kept as written. The C++ recompiles its cables,
+        // Surface and published parameters from the RackDoc (`rack::compile`); that recompile is
+        // not ported — `patcher_from_json_checked` refuses such a document with an explicit error.
         d.rack.push(rack_from_json(rack, d.nodes.size() as i32));
     }
     d
+}
+
+/// Strict patcher load: the document must be an object with array members where present, and a
+/// RackDoc document is refused explicitly (its cables would be recompiled from the RackDoc,
+/// which is not ported; the lenient `patcher_from_json` keeps the saved nodes/wires instead).
+pub fn patcher_from_json_checked(v: &Json) -> Result<PatcherDoc, String> {
+    if !v.is_object() {
+        return Err("patcher document is not an object".into());
+    }
+    for key in ["nodes", "wires", "published", "surface", "zones", "outputTracks", "fromMidiPorts", "toMidiPorts"] {
+        if let Some(member) = get(v, key) {
+            if !member.is_array() {
+                return Err(format!("patcher '{key}' is not an array"));
+            }
+        }
+    }
+    if present(v, "rack") {
+        return Err("patcher rack document needs RackDoc cable recompilation, which is not ported; the saved nodes and wires are kept on load".into());
+    }
+    Ok(patcher_from_json(v))
 }
 
 fn echo_to_json(e: &lynx_core::song::values::EchoSettings) -> Json {
@@ -3409,6 +4159,142 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     root.push(("masterPitch", number(song.master_pitch as f64)));
     root.push(("mainVolume", number(song.main_volume as f64)));
     root.push(("currentPattern", integer(song.current_pattern as i64)));
+    if song.fl_automation_ppq > 0 {
+        root.push(("flAutomationPpq", integer(song.fl_automation_ppq as i64)));
+    }
+    if song.chance_seed != 0 {
+        root.push(("chanceSeed", integer(song.chance_seed as i64)));
+    }
+    if !song.channel_groups.is_empty() {
+        root.push(("channelGroups", arr(song.channel_groups.iter().map(|g| text(g)).collect())));
+    }
+    if song.master_look.id != 0 {
+        let l = &song.master_look;
+        root.push((
+            "masterLook",
+            text(&format!(
+                "{} {} {} {} {} {}",
+                l.id,
+                project_float_string(l.intensity, 4),
+                project_float_string(l.tone[0], 2),
+                project_float_string(l.tone[1], 2),
+                project_float_string(l.tone[2], 2),
+                project_float_string(l.input_db, 2)
+            )),
+        ));
+    }
+    if song.substitutes_bypassed {
+        root.push(("substitutesBypassed", flag(true)));
+    }
+    if song.crossfader != 0.0 {
+        root.push(("crossfader", number(song.crossfader as f64)));
+    }
+    if song.crossfade_curve != 2 {
+        root.push(("crossfadeCurve", integer(song.crossfade_curve as i64)));
+    }
+    if song.clean_mixer {
+        root.push(("cleanMixer", flag(true)));
+    }
+    if song.performance_mode {
+        root.push(("performanceMode", flag(true)));
+    }
+    if song.auto_crossfades {
+        root.push(("autoCrossfades", flag(true)));
+    }
+    if song.link_tracks_to_mixer {
+        root.push(("linkTracksToMixer", flag(true)));
+    }
+    if !song.tracker.is_default() {
+        let t = &song.tracker;
+        let mut o = vec![
+            ("rowsPerBeat", integer(t.rows_per_beat as i64)),
+            ("pan", flag(t.show_pan)),
+            ("delay", flag(t.show_delay)),
+            ("fx", flag(t.show_fx)),
+        ];
+        if !t.groups.is_empty() {
+            o.push((
+                "groups",
+                arr(t
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        obj(vec![
+                            ("name", text(&g.name)),
+                            ("channels", arr(g.channels.iter().map(|c| uid_json(*c)).collect())),
+                        ])
+                    })
+                    .collect()),
+            ));
+        }
+        root.push(("tracker", obj(o)));
+    }
+    if song.comp_crossfade_ms != Song::DEFAULT_COMP_CROSSFADE_MS {
+        root.push(("compCrossfadeMs", number(song.comp_crossfade_ms as f64)));
+    }
+    for (on, key) in [
+        (song.play_truncated_notes, "playTruncatedNotes"),
+        (song.mute_runs_effects, "muteRunsEffects"),
+        (song.slide_note_props, "slideNoteProps"),
+        (song.export_markers, "exportMarkers"),
+        (song.pattern_clip_takeover, "patternClipTakeover"),
+        (song.muted_inserts_skip, "mutedInsertsSkip"),
+        (song.fast_declick, "fastDeclick"),
+    ] {
+        if on {
+            root.push((key, flag(true)));
+        }
+    }
+    if song.pan_triangular {
+        root.push(("panLaw", text("triangular")));
+    }
+    if song.fl_plugin_levels {
+        root.push(("pluginLevels", text("fl")));
+    }
+    if song.fl_trial_saved {
+        root.push(("flTrialSaved", flag(true)));
+    }
+    if !song.auto_pdc {
+        root.push(("autoPdc", flag(false)));
+    }
+    if !song.compensate_automations {
+        root.push(("compensateAutomations", flag(false)));
+    }
+    if song.compensate_mixer_levels {
+        root.push(("mixerLevelPdc190hq", flag(true)));
+    }
+    if song.time_signature_mode {
+        root.push(("timeSettings", text("signature")));
+    }
+    if song.scale_highlight != Default::default() {
+        root.push((
+            "scaleHighlight",
+            arr(vec![integer(song.scale_highlight.scale as i64), integer(song.scale_highlight.root as i64)]),
+        ));
+    }
+    if !song.data_folder.is_empty() {
+        root.push(("dataFolder", text(&song.data_folder)));
+    }
+    if !song.keyboard_chords.is_empty() {
+        root.push((
+            "keyboardChords",
+            arr(song
+                .keyboard_chords
+                .iter()
+                .map(|k| {
+                    arr(vec![
+                        integer(k.root as i64),
+                        integer(k.quality as i64),
+                        integer(k.octave as i64),
+                        arr(k.extensions.iter().map(|e| integer(*e as i64)).collect()),
+                    ])
+                })
+                .collect()),
+        ));
+    }
+    if !song.midi_generate.is_default() {
+        root.push(("midiGenerate", text(&midigen::encode(&song.midi_generate))));
+    }
 
     if !song.info.empty() {
         let mut info = Vec::new();
@@ -3450,7 +4336,7 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
 
     let clips: Vec<Json> = song.playlist.iter().map(|c| clip_to_json_with_envelopes(c, envelopes)).collect();
     root.push(("playlist", arr(clips)));
-    let playlist_notes = clip_notes_rows(&song.playlist, &song.clip_notes);
+    let playlist_notes = clip_notes_rows(song.playlist.as_slice(), &song.clip_notes);
     if !playlist_notes.is_empty() {
         root.push(("playlistClipNotes", arr(playlist_notes)));
     }
@@ -3466,14 +4352,25 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
         || song
             .arrangements
             .iter()
-            .any(|a| !a.markers.is_empty() || !a.sections.is_empty() || !a.chords.is_empty())
+            .any(|a| !a.markers.is_empty() || !a.blocks.is_empty() || !a.sections.is_empty() || !a.chords.is_empty())
     {
-        let arrangements: Vec<Json> = song.arrangements.iter().map(arrangement_to_json).collect();
+        let arrangements: Vec<Json> = song
+            .arrangements
+            .iter()
+            .enumerate()
+            .map(|(i, a)| arrangement_to_json(a, i == song.current_arrangement as usize))
+            .collect();
         root.push(("arrangements", arr(arrangements)));
         root.push(("currentArrangement", integer(song.current_arrangement as i64)));
     }
     if !song.grooves.grooves.is_empty() {
         root.push(("grooves", groove_pool_to_json(&song.grooves)));
+    }
+    if song.pattern_blocks_on {
+        root.push(("patternBlocks", flag(true)));
+    }
+    if !song.blocks.is_empty() {
+        root.push(("blocks", blocks_to_json(&song.blocks)));
     }
     if !song.video_tracks.is_empty() || song.video != VideoSettings::default() {
         root.push(("video", video_to_json(&song.video, &song.video_tracks)));
@@ -3511,6 +4408,7 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
         root.push(("initialValues", initial_values_to_json(&song.initial_values)));
     }
 
+    root.push(("playlistRowHeight", integer(song.playlist_row_height as i64)));
     root.push(("mode", text(if song.mode == PlayMode::Song { "song" } else { "pattern" })));
     if song.loop_start != 0 || song.loop_end != 0 {
         root.push(("loop", arr(vec![integer(song.loop_start), integer(song.loop_end)])));
@@ -3518,10 +4416,110 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     if song.loop_off {
         root.push(("loopOff", flag(true)));
     }
+    if !song.track_range.empty() {
+        let mut r = vec![
+            ("from", integer(song.track_range.from)),
+            ("to", integer(song.track_range.to)),
+            ("tracks", arr(song.track_range.tracks.iter().map(|t| integer(*t as i64)).collect())),
+        ];
+        if song.track_range.lane_automation >= 0 {
+            r.push(("lane", integer(song.track_range.lane_automation as i64)));
+        }
+        root.push(("trackRange", obj(r)));
+    }
+    if song.automation_write_mode != 0 {
+        root.push(("automationWriteMode", text(automation_mode_id(song.automation_write_mode))));
+    }
+    if song.tempo_view_high > song.tempo_view_low {
+        root.push(("tempoView", arr(vec![number(song.tempo_view_low), number(song.tempo_view_high)])));
+    }
     if !song.project_id.is_empty() {
         root.push(("projectId", text(&song.project_id)));
     }
+    if song.next_uid != 0 {
+        root.push(("nextUid", uid_json(song.next_uid)));
+    }
+    if song.arrangements.iter().any(|a| a.uid != 0) {
+        root.push(("arrangementUids", arr(song.arrangements.iter().map(|a| uid_json(a.uid)).collect())));
+    }
     json_text(&obj(root))
+}
+
+fn stand_ins_to_json(list: &[StandIn]) -> Json {
+    arr(list
+        .iter()
+        .map(|s| {
+            let mut o = Vec::new();
+            if s.pattern != 0 {
+                o.push(("pattern", text(&to_hex(s.pattern))));
+            }
+            if s.r#loop {
+                o.push(("loop", flag(true)));
+            }
+            o.push(("path", text(&s.path)));
+            o.push(("hash", text(&s.source_hash)));
+            o.push(("length", integer(s.length_ticks)));
+            if !s.plugin.is_empty() {
+                o.push(("plugin", text(&s.plugin)));
+            }
+            if !s.by.is_empty() {
+                o.push(("by", text(&s.by)));
+            }
+            obj(o)
+        })
+        .collect())
+}
+
+fn stand_ins_from_json(v: Option<&Json>) -> Vec<StandIn> {
+    let mut out = Vec::new();
+    for o in list(v) {
+        let s = StandIn {
+            pattern: get(o, "pattern").map(|x| from_hex(&x.as_str())).unwrap_or(0),
+            r#loop: as_bool(get(o, "loop"), false),
+            path: as_str(get(o, "path")),
+            source_hash: as_str(get(o, "hash")),
+            length_ticks: as_i64(get(o, "length"), 0).max(0),
+            plugin: as_str(get(o, "plugin")),
+            by: as_str(get(o, "by")),
+        };
+        if !s.path.is_empty() {
+            out.push(s);
+        }
+    }
+    out
+}
+
+// A frozen channel: the stems and their source, under a key of their own (track freeze and
+// level-holding stems get separate keys so an older reader plays the channel live instead).
+fn freeze_to_json(f: &FreezeState) -> Option<(&'static str, Json)> {
+    if !f.on() {
+        return None;
+    }
+    let mut o = vec![("stems", stand_ins_to_json(&f.stems)), ("source", text(&f.source))];
+    if f.insert != 0 {
+        o.push(("insert", integer(f.insert as i64)));
+    }
+    let key = if f.insert != 0 {
+        "trackFreeze"
+    } else if f.levels {
+        "levelsFreeze"
+    } else {
+        "freeze"
+    };
+    Some((key, obj(o)))
+}
+
+fn freeze_from_json(v: &Json, f: &mut FreezeState) {
+    for key in ["freeze", "trackFreeze", "levelsFreeze"] {
+        if let Some(frozen) = get(v, key) {
+            if frozen.is_object() {
+                f.stems = stand_ins_from_json(get(frozen, "stems"));
+                f.source = as_str(get(frozen, "source"));
+                f.insert = if key == "trackFreeze" { as_i64(get(frozen, "insert"), -1) as i32 } else { 0 };
+                f.levels = key == "levelsFreeze";
+            }
+        }
+    }
 }
 
 fn channel_to_json(c: &ChannelDef) -> Json {
@@ -3564,8 +4562,75 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     if c.follow_chords != 0 {
         o.push(("followChords", integer(c.follow_chords as i64)));
     }
+    if c.ghost_hidden {
+        o.push(("ghostHidden", flag(true)));
+    }
+    if c.zipped {
+        o.push(("zipped", flag(true)));
+    }
+    if c.solo_lock {
+        o.push(("soloLock", flag(true)));
+    }
+    if !c.key_labels.is_empty() {
+        o.push(("keyLabels", obj(c.key_labels.iter().map(|(k, v)| (k.to_string(), text(v))).collect())));
+    }
+    if c.cut_group != 0 || c.cut_by != 0 {
+        o.push(("cut", arr(vec![integer(c.cut_group as i64), integer(c.cut_by as i64)])));
+    }
+    if c.cut_others_only {
+        o.push(("cutOthersOnly", flag(true)));
+    }
+    if c.cut_at_note_end {
+        o.push(("cutAtNoteEnd", flag(true)));
+    }
+    if c.has_key_region() {
+        o.push(("keyRegion", arr(vec![integer(c.key_low as i64), integer(c.key_high as i64)])));
+    }
+    if !c.receive_from.is_empty() {
+        o.push(("receiveFrom", arr(vec![text(&c.receive_from), integer(c.receive_midi_channel as i64)])));
+    }
+    if c.icon != 0 {
+        o.push(("icon", integer(c.icon as i64)));
+    }
+    if c.editor_scale != 0 {
+        o.push(("editorScale", integer(c.editor_scale as i64)));
+    }
+    if c.fl_wrapper_flags >= 0 {
+        o.push(("flWrapperFlags", integer(c.fl_wrapper_flags as i64)));
+    }
+    if c.smart_disable {
+        o.push(("smartDisable", flag(true)));
+    }
+    if !c.fl_origin.empty() {
+        let mut fo = vec![("plugin", text(&c.fl_origin.plugin))];
+        if !c.fl_origin.state.is_empty() {
+            fo.push(("state", text(&base64_encode(&c.fl_origin.state))));
+        }
+        fo.push(("print", text(&format!("{:x}", c.fl_origin.fingerprint))));
+        if c.fl_origin.trial_saved {
+            fo.push(("trial", flag(true)));
+        }
+        o.push(("flOrigin", obj(fo)));
+    }
+    if c.loop_starter_pattern >= 0 {
+        o.push(("loopStarter", arr(vec![
+            integer(c.loop_starter_pattern as i64), text(&c.loop_starter_slot), text(&c.loop_starter_category), flag(c.loop_starter_locked),
+        ])));
+    }
+    if c.deactivated {
+        o.push(("deactivated", flag(true)));
+    }
+    if c.uid != 0 {
+        o.push(("uid", uid_json(c.uid)));
+    }
     o.push(("sampler", sampler_to_json(&c.sampler)));
     o.push(("synth", synth_to_json(&c.synth)));
+    if c.sampler != SamplerSettings::default() {
+        o.push(("samplerSettings", sampler_settings_to_json(&c.sampler)));
+    }
+    if c.synth != SynthSettings::default() {
+        o.push(("synthSettings", synth_settings_to_json(&c.synth)));
+    }
     if !c.zones.is_empty() {
         o.push(("zones", zones_to_json(&c.zones)));
     }
@@ -3607,6 +4672,12 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     if !c.poly_edit.is_empty() {
         o.push(("polyEdit", text(&base64_encode(&c.poly_edit))));
     }
+    if !c.stand_ins.is_empty() {
+        o.push(("standIns", stand_ins_to_json(&c.stand_ins)));
+    }
+    if let Some((key, frozen)) = freeze_to_json(&c.freeze) {
+        o.push((key, frozen));
+    }
     if !c.sampler.fl_channel.is_empty() {
         o.push(("flChannel", ints_to_json(&c.sampler.fl_channel)));
     }
@@ -3621,6 +4692,9 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     o.push(("spectrumDecay", floats_to_json(&c.synth.spectrum_decay)));
     o.push(("spectrumTarget", floats_to_json(&c.synth.spectrum_target)));
     o.push(("plugin", plugin_to_json(&c.plugin)));
+    if c.instrument == InstrumentKind::Patcher || c.instrument == InstrumentKind::Dashboard {
+        o.push(("patcher", patcher_to_json(&c.patcher)));
+    }
     obj(o)
 }
 
@@ -3650,11 +4724,85 @@ fn channel_from_json(v: &Json) -> ChannelDef {
     c.swing_mix = clamp(as_f64(get(v, "swingMix"), 1.0), 0.0, 1.0) as f32;
     c.group = as_i64(get(v, "group"), -1) as i32;
     c.follow_chords = as_i64(get(v, "followChords"), 0).clamp(0, 2) as u8;
+    c.ghost_hidden = as_bool(get(v, "ghostHidden"), false);
+    c.zipped = as_bool(get(v, "zipped"), false);
+    c.solo_lock = as_bool(get(v, "soloLock"), false);
+    if let Some(Json::Object(labels)) = get(v, "keyLabels") {
+        for (key, label) in labels {
+            let key = int_value(key);
+            let label = label.as_str().trim();
+            if (0..128).contains(&key) && !label.is_empty() {
+                c.key_labels.insert(key as i32, label.to_owned());
+            }
+        }
+    }
+    if let Some(Json::Array(cut)) = get(v, "cut") {
+        if cut.len() == 2 {
+            c.cut_group = cut[0].as_f64() as i32;
+            c.cut_by = cut[1].as_f64() as i32;
+        }
+    }
+    c.cut_others_only = as_bool(get(v, "cutOthersOnly"), false);
+    c.cut_at_note_end = as_bool(get(v, "cutAtNoteEnd"), false);
+    if let Some(Json::Array(region)) = get(v, "keyRegion") {
+        if region.len() >= 2 {
+            c.key_low = clamp(region[0].as_f64(), 0.0, 127.0) as i32;
+            c.key_high = clamp(region[1].as_f64(), c.key_low as f64, 127.0) as i32;
+        }
+    }
+    if let Some(Json::Array(from)) = get(v, "receiveFrom") {
+        if from.len() >= 2 {
+            c.receive_from = from[0].as_str().to_owned();
+            c.receive_midi_channel = clamp(from[1].as_f64(), 0.0, 16.0) as i32;
+        }
+    }
+    c.icon = clamp(as_f64(get(v, "icon"), 0.0), 0.0, 0xFFFF as f64) as i32;
+    if let Some(scale) = get(v, "editorScale") {
+        let scale = scale.as_f64() as i64;
+        if scale > 0 {
+            c.editor_scale = scale.clamp(40, 400) as i32; // editorscale::storedFor
+        }
+    }
+    c.fl_wrapper_flags = as_i64(get(v, "flWrapperFlags"), -1) as i32;
+    c.smart_disable = as_bool(get(v, "smartDisable"), false);
+    if let Some(fo) = get(v, "flOrigin") {
+        if fo.is_object() {
+            c.fl_origin = FlOrigin {
+                plugin: as_str(get(fo, "plugin")),
+                state: base64_decode(&as_str(get(fo, "state"))).unwrap_or_default(),
+                fingerprint: u64::from_str_radix(as_str(get(fo, "print")).trim(), 16).unwrap_or(0),
+                trial_saved: as_bool(get(fo, "trial"), false),
+            };
+        }
+    }
+    if let Some(Json::Array(ls)) = get(v, "loopStarter") {
+        if ls.len() >= 4 && ls[0].as_f64() >= 0.0 {
+            c.loop_starter_pattern = ls[0].as_f64() as i32;
+            c.loop_starter_slot = ls[1].as_str().to_owned();
+            c.loop_starter_category = ls[2].as_str().to_owned();
+            c.loop_starter_locked = ls[3].as_bool();
+        }
+    }
+    c.deactivated = as_bool(get(v, "deactivated"), false);
+    if present(v, "uid") {
+        c.uid = uid_value(get(v, "uid"));
+    }
     if let Some(s) = get(v, "sampler") {
         sampler_from_json(s, &mut c.sampler);
     }
     if let Some(s) = get(v, "synth") {
         synth_from_json(s, &mut c.synth);
+    }
+    // The C++ objects, read last so they win over the port's own shape in a mixed file.
+    if let Some(s) = get(v, "samplerSettings") {
+        if s.is_object() {
+            sampler_settings_from_json(s, &mut c.sampler);
+        }
+    }
+    if let Some(s) = get(v, "synthSettings") {
+        if s.is_object() {
+            synth_settings_from_json(s, &mut c.synth);
+        }
     }
     c.zones = zones_from_json(get(v, "zones"));
     if let Some(a) = get(v, "arp") {
@@ -3692,6 +4840,8 @@ fn channel_from_json(v: &Json) -> ChannelDef {
         }
     }
     c.poly_edit = base64_decode(&as_str(get(v, "polyEdit"))).unwrap_or_default();
+    c.stand_ins = stand_ins_from_json(get(v, "standIns"));
+    freeze_from_json(v, &mut c.freeze);
     read_ints(get(v, "flChannel"), &mut c.sampler.fl_channel);
     read_ints(get(v, "flVolumeEnvelope"), &mut c.sampler.fl_volume_envelope);
     c.sampler.flm_pad = read_float_vec(get(v, "flmPad"));
@@ -3701,6 +4851,21 @@ fn channel_from_json(v: &Json) -> ChannelDef {
     read_floats(get(v, "spectrumTarget"), &mut c.synth.spectrum_target);
     if let Some(p) = get(v, "plugin") {
         c.plugin = plugin_from_json(p);
+    }
+    if (c.instrument == InstrumentKind::Patcher || c.instrument == InstrumentKind::Dashboard) && present(v, "patcher") {
+        c.patcher = patcher_from_json(get(v, "patcher").unwrap());
+    }
+    // Projects from before round 168l: an FL engine's Mono / Porta lived only in the Synth settings.
+    let misc = get(v, "misc");
+    if c.instrument != InstrumentKind::Synth && misc.map_or(true, |m| !present(m, "mono") && !present(m, "porta")) {
+        c.misc.mono = c.synth.mono && c.max_polyphony != 1;
+        if c.instrument == InstrumentKind::Sampler {
+            c.misc.porta = c.sampler.porta;
+            c.misc.porta_beats = c.sampler.porta_beats;
+        } else {
+            c.misc.porta = c.synth.porta;
+            c.misc.porta_beats = c.synth.porta_beats;
+        }
     }
     c
 }
@@ -4090,6 +5255,97 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     song.master_pitch = clamp(as_f64(get(&root, "masterPitch"), 0.0), -1200.0, 1200.0) as f32;
     song.main_volume = clamp(as_f64(get(&root, "mainVolume"), Song::default().main_volume as f64), 0.0, 1.0) as f32;
 
+    {
+        let look = as_str(get(&root, "masterLook"));
+        let t: Vec<&str> = look.split(' ').collect();
+        song.master_look = MasterLookSettings::default();
+        if t.len() == 6 {
+            let l = &mut song.master_look;
+            l.id = clamp(int_value(t[0]) as f64, 0.0, 255.0) as i32;
+            l.intensity = clamp(float_value(t[1]) as f64, 0.0, 1.0) as f32;
+            for i in 0..3 {
+                l.tone[i] = clamp(float_value(t[2 + i]) as f64, -6.0, 6.0) as f32;
+            }
+            l.input_db = clamp(float_value(t[5]) as f64, -18.0, 18.0) as f32;
+        }
+    }
+    song.substitutes_bypassed = as_bool(get(&root, "substitutesBypassed"), false);
+    song.crossfader = clamp(as_f64(get(&root, "crossfader"), 0.0), -1.0, 1.0) as f32;
+    song.crossfade_curve = clamp(as_i64(get(&root, "crossfadeCurve"), 2) as f64, 0.0, 6.0) as i32;
+    song.clean_mixer = as_bool(get(&root, "cleanMixer"), false);
+    song.performance_mode = as_bool(get(&root, "performanceMode"), false);
+    song.auto_crossfades = as_bool(get(&root, "autoCrossfades"), false);
+    song.link_tracks_to_mixer = as_bool(get(&root, "linkTracksToMixer"), false);
+    if let Some(t) = get(&root, "tracker") {
+        if t.is_object() {
+            song.tracker.rows_per_beat = clamp(
+                as_i64(get(t, "rowsPerBeat"), TrackerSettings::default().rows_per_beat as i64) as f64,
+                TrackerSettings::MIN_ROWS_PER_BEAT as f64,
+                TrackerSettings::MAX_ROWS_PER_BEAT as f64,
+            ) as i32;
+            song.tracker.show_pan = as_bool(get(t, "pan"), false);
+            song.tracker.show_delay = as_bool(get(t, "delay"), true);
+            song.tracker.show_fx = as_bool(get(t, "fx"), true);
+            for g in list(get(t, "groups")) {
+                let group = TrackerGroup {
+                    name: as_str(get(g, "name")),
+                    channels: list(get(g, "channels")).iter().map(|c| uid_value(Some(c))).filter(|c| *c != 0).collect(),
+                };
+                if group.channels.len() >= 2 {
+                    song.tracker.groups.push(group);
+                }
+            }
+        }
+    }
+    song.comp_crossfade_ms = clamp(
+        as_f64(get(&root, "compCrossfadeMs"), Song::DEFAULT_COMP_CROSSFADE_MS as f64),
+        0.0,
+        100.0,
+    ) as f32;
+    song.play_truncated_notes = as_bool(get(&root, "playTruncatedNotes"), false);
+    song.mute_runs_effects = as_bool(get(&root, "muteRunsEffects"), false);
+    song.slide_note_props = as_bool(get(&root, "slideNoteProps"), false);
+    song.export_markers = as_bool(get(&root, "exportMarkers"), false);
+    song.pattern_clip_takeover = as_bool(get(&root, "patternClipTakeover"), false);
+    song.muted_inserts_skip = as_bool(get(&root, "mutedInsertsSkip"), false);
+    song.fast_declick = as_bool(get(&root, "fastDeclick"), false);
+    song.pan_triangular = as_str(get(&root, "panLaw")) == "triangular";
+    song.fl_plugin_levels = as_str(get(&root, "pluginLevels")) == "fl";
+    song.fl_trial_saved = as_bool(get(&root, "flTrialSaved"), false);
+    song.auto_pdc = as_bool(get(&root, "autoPdc"), true);
+    song.compensate_automations = as_bool(get(&root, "compensateAutomations"), true);
+    song.compensate_mixer_levels = get(&root, "mixerLevelPdc190hq").is_some();
+    song.time_signature_mode = as_str(get(&root, "timeSettings")) == "signature";
+    if let Some(Json::Array(sh)) = get(&root, "scaleHighlight") {
+        if sh.len() >= 2 {
+            song.scale_highlight.scale = clamp(sh[0].as_f64(), -3.0, 255.0) as i32;
+            song.scale_highlight.root = clamp(sh[1].as_f64(), 0.0, 11.0) as i32;
+        }
+    }
+    song.data_folder = as_str(get(&root, "dataFolder"));
+    for c in list(get(&root, "keyboardChords")) {
+        if let Json::Array(a) = c {
+            if a.len() >= 3 && song.keyboard_chords.len() < 24 {
+                let mut chord = KeyboardChord {
+                    root: clamp(a[0].as_f64(), 0.0, 11.0) as i32,
+                    quality: clamp(a[1].as_f64(), 0.0, 5.0) as i32,
+                    octave: clamp(a[2].as_f64(), 0.0, 9.0) as i32,
+                    extensions: Vec::new(),
+                };
+                if let Some(Json::Array(ext)) = a.get(3) {
+                    for e in ext {
+                        chord.extensions.push(clamp(e.as_f64(), 1.0, 35.0) as i32);
+                    }
+                }
+                song.keyboard_chords.push(chord);
+            }
+        }
+    }
+    song.midi_generate = match get(&root, "midiGenerate") {
+        Some(v) => midigen::decode(&as_str(Some(v))),
+        None => midigen::Settings::default(),
+    };
+
     if let Some(info) = get(&root, "info") {
         song.info.title = as_str(get(info, "title"));
         song.info.author = as_str(get(info, "author"));
@@ -4114,6 +5370,8 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     for v in list(get(&root, "patterns")) {
         song.patterns.push(pattern_from_json(v));
     }
+    song.pattern_blocks_on = as_bool(get(&root, "patternBlocks"), false);
+    song.blocks = blocks_from_json(get(&root, "blocks"), song.patterns.len() as i32);
     for v in list(get(&root, "playlist")) {
         if let Some(mut clip) = clip_from_json(v, clip_envelope_count) {
             if clip.groove != 0 && (clip.kind != ClipKind::Pattern || groove::find(&song.grooves, clip.groove).is_none()) {
@@ -4122,7 +5380,7 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
             song.playlist.push(clip);
         }
     }
-    apply_clip_notes(get(&root, "playlistClipNotes"), &mut song.playlist, &mut song.clip_notes);
+    apply_clip_notes(get(&root, "playlistClipNotes"), song.playlist.edit(), &mut song.clip_notes);
     for v in list(get(&root, "mixer")) {
         song.mixer.push(mixer_from_json(v));
     }
@@ -4130,10 +5388,20 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     for v in list(get(&root, "automations")) {
         song.automations.push(automation_from_json(v));
     }
-    if let Some(Json::Array(arrangements)) = get(&root, "arrangements") {
-        song.arrangements = arrangements.iter().map(arrangement_from_json).collect();
-    }
+    let saved_arrangements = if let Some(Json::Array(arrangements)) = get(&root, "arrangements") {
+        let pattern_count = song.patterns.len() as i32;
+        song.arrangements = arrangements.iter().map(|v| arrangement_from_json(v, pattern_count)).collect();
+        true
+    } else {
+        false
+    };
     song.current_arrangement = as_i64(get(&root, "currentArrangement"), 0) as i32;
+    if saved_arrangements {
+        // The current arrangement's blocks are the root's: never keep a second copy.
+        if let Some(a) = song.arrangements.get_mut(song.current_arrangement.max(0) as usize) {
+            a.blocks.clear();
+        }
+    }
     if let Some(v) = get(&root, "video") {
         video_from_json(v, &mut song);
     }
@@ -4163,6 +5431,11 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     }
     song.initial_values = initial_values_from_json(get(&root, "initialValues"));
 
+    song.playlist_row_height = clamp(
+        as_i64(get(&root, "playlistRowHeight"), Song::LEGACY_ROW_HEIGHT as i64) as f64,
+        MIN_TRACK_HEIGHT as f64,
+        MAX_TRACK_HEIGHT as f64,
+    ) as i32;
     song.mode = if as_str(get(&root, "mode")) == "song" { PlayMode::Song } else { PlayMode::Pattern };
     if let Some(Json::Array(loop_points)) = get(&root, "loop") {
         if loop_points.len() == 2 {
@@ -4171,7 +5444,42 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
         }
     }
     song.loop_off = as_bool(get(&root, "loopOff"), false);
+    if let Some(range) = get(&root, "trackRange") {
+        if range.is_object() {
+            let mut r = TrackRange {
+                from: as_i64(get(range, "from"), 0).max(0),
+                to: as_i64(get(range, "to"), 0).max(0),
+                tracks: list(get(range, "tracks"))
+                    .iter()
+                    .map(|t| t.as_f64() as i32)
+                    .filter(|t| (0..500).contains(t))
+                    .collect(),
+                lane_automation: as_i64(get(range, "lane"), -1).max(-1) as i32,
+            };
+            r.to = r.to.max(r.from);
+            r.tracks.sort_unstable();
+            r.tracks.dedup();
+            if !r.empty() {
+                song.track_range = r;
+            }
+        }
+    }
+    song.automation_write_mode = automation_mode_from(&as_str(get(&root, "automationWriteMode")));
+    if let Some(Json::Array(view)) = get(&root, "tempoView") {
+        if view.len() == 2 && view[1].as_f64() > view[0].as_f64() {
+            song.tempo_view_low = clamp(view[0].as_f64(), MIN_TEMPO, MAX_TEMPO);
+            song.tempo_view_high = clamp(view[1].as_f64(), song.tempo_view_low + 1.0, MAX_TEMPO);
+        }
+    }
     song.project_id = as_str(get(&root, "projectId"));
+    song.next_uid = uid_value(get(&root, "nextUid"));
+    if let Some(Json::Array(ids)) = get(&root, "arrangementUids") {
+        if ids.len() == song.arrangements.len() {
+            for (a, id) in song.arrangements.iter_mut().zip(ids) {
+                a.uid = uid_value(Some(id));
+            }
+        }
+    }
     Ok((song, saved_by))
 }
 
@@ -4398,6 +5706,128 @@ mod tests {
 
     fn round_trip(song: &Song) -> Song {
         from_json(&to_json(song, true)).unwrap()
+    }
+
+    #[test]
+    fn root_settings_round_trip() {
+        let mut song = Song::default();
+        song.fl_automation_ppq = 960;
+        song.chance_seed = 424242;
+        song.channel_groups = vec!["Drums".into(), "Bass".into()];
+        song.master_look = MasterLookSettings { id: 42, intensity: 0.85, tone: [1.5, -2.0, 3.25], input_db: -4.5 };
+        song.substitutes_bypassed = true;
+        song.crossfader = -0.5;
+        song.crossfade_curve = 4;
+        song.clean_mixer = true;
+        song.performance_mode = true;
+        song.auto_crossfades = true;
+        song.link_tracks_to_mixer = true;
+        song.tracker = TrackerSettings {
+            rows_per_beat: 8,
+            show_pan: true,
+            show_delay: false,
+            show_fx: false,
+            groups: vec![TrackerGroup { name: "G".into(), channels: vec![0x0a, 0x0b] }],
+        };
+        song.comp_crossfade_ms = 12.5;
+        song.play_truncated_notes = true;
+        song.mute_runs_effects = true;
+        song.slide_note_props = true;
+        song.export_markers = true;
+        song.pattern_clip_takeover = true;
+        song.muted_inserts_skip = true;
+        song.fast_declick = true;
+        song.pan_triangular = true;
+        song.fl_plugin_levels = true;
+        song.fl_trial_saved = true;
+        song.auto_pdc = false;
+        song.compensate_automations = false;
+        song.compensate_mixer_levels = false;
+        song.time_signature_mode = true;
+        song.scale_highlight.scale = 3;
+        song.scale_highlight.root = 7;
+        song.data_folder = "/projects/data".into();
+        song.keyboard_chords.push(KeyboardChord { root: 1, quality: 2, octave: 3, extensions: vec![10, 11] });
+        song.midi_generate.tool = 4;
+        song.playlist_row_height = 90;
+        song.track_range = TrackRange { from: 10, to: 20, tracks: vec![1, 3], lane_automation: 2 };
+        song.automation_write_mode = 3;
+        song.tempo_view_low = 60.0;
+        song.tempo_view_high = 180.0;
+        song.next_uid = 123;
+        song.arrangements[0].uid = 456;
+
+        let back = round_trip(&song);
+        assert_eq!(back.fl_automation_ppq, 960);
+        assert_eq!(back.chance_seed, 424242);
+        assert_eq!(back.channel_groups, vec!["Drums".to_string(), "Bass".to_string()]);
+        assert_eq!(back.master_look.id, 42);
+        assert!((back.master_look.intensity - 0.85).abs() < 1e-4);
+        assert!((back.master_look.tone[2] - 3.25).abs() < 1e-4);
+        assert!((back.master_look.input_db + 4.5).abs() < 1e-4);
+        assert!(back.substitutes_bypassed && back.clean_mixer && back.performance_mode);
+        assert!(back.auto_crossfades && back.link_tracks_to_mixer);
+        assert!((back.crossfader + 0.5).abs() < 1e-6);
+        assert_eq!(back.crossfade_curve, 4);
+        assert_eq!(back.tracker, song.tracker);
+        assert!((back.comp_crossfade_ms - 12.5).abs() < 1e-4);
+        assert!(back.play_truncated_notes && back.mute_runs_effects && back.slide_note_props);
+        assert!(back.export_markers && back.pattern_clip_takeover && back.muted_inserts_skip && back.fast_declick);
+        assert!(back.pan_triangular && back.fl_plugin_levels && back.fl_trial_saved);
+        assert!(!back.auto_pdc && !back.compensate_automations && !back.compensate_mixer_levels);
+        assert!(back.time_signature_mode);
+        assert_eq!(back.scale_highlight, song.scale_highlight);
+        assert_eq!(back.data_folder, "/projects/data");
+        assert_eq!(back.keyboard_chords, song.keyboard_chords);
+        assert_eq!(back.midi_generate, song.midi_generate);
+        assert_eq!(back.playlist_row_height, 90);
+        assert_eq!(back.track_range, song.track_range);
+        assert_eq!(back.automation_write_mode, 3);
+        assert!((back.tempo_view_low - 60.0).abs() < 1e-6);
+        assert!((back.tempo_view_high - 180.0).abs() < 1e-6);
+        assert_eq!(back.next_uid, 123);
+        assert_eq!(back.arrangements[0].uid, 456);
+    }
+
+    #[test]
+    fn cpp_root_settings_load() {
+        let json = r#"{"format":"lynx-project","version":1,
+          "masterLook":"300 2 9 -9 1 30",
+          "tracker":{"rowsPerBeat":99,"pan":true,
+            "groups":[{"name":"G","channels":["000000000000000a","000000000000000b"]},
+                      {"name":"H","channels":["000000000000000c"]}]},
+          "scaleHighlight":[300,-2],
+          "keyboardChords":[[12,9,12,[0,36]]],
+          "trackRange":{"from":5,"to":10,"tracks":[3,1,3,700],"lane":-9},
+          "tempoView":[1000,5],
+          "automationWriteMode":"latch",
+          "playlistRowHeight":1,
+          "nextUid":"00000000000000ff",
+          "arrangementUids":["0000000000000001"],
+          "panLaw":"triangular","pluginLevels":"fl","timeSettings":"signature",
+          "mixerLevelPdc190hq":true}"#;
+        let (song, _) = from_json_with_version(json).unwrap();
+        assert_eq!(song.master_look.id, 255);
+        assert!((song.master_look.intensity - 1.0).abs() < 1e-6);
+        assert!((song.master_look.tone[0] - 6.0).abs() < 1e-6);
+        assert!((song.master_look.tone[1] + 6.0).abs() < 1e-6);
+        assert!((song.master_look.input_db - 18.0).abs() < 1e-6);
+        assert_eq!(song.tracker.rows_per_beat, 16);
+        assert!(song.tracker.show_pan);
+        assert!(song.tracker.show_delay && song.tracker.show_fx); // absent: true
+        assert_eq!(song.tracker.groups.len(), 1);
+        assert_eq!(song.tracker.groups[0].channels, vec![10, 11]);
+        assert_eq!(song.scale_highlight.scale, 255);
+        assert_eq!(song.scale_highlight.root, 0);
+        assert_eq!(song.keyboard_chords[0], KeyboardChord { root: 11, quality: 5, octave: 9, extensions: vec![1, 35] });
+        assert_eq!(song.track_range, TrackRange { from: 5, to: 10, tracks: vec![1, 3], lane_automation: -1 });
+        assert_eq!(song.tempo_view_low, 0.0); // [1000, 5]: not an increasing range
+        assert_eq!(song.automation_write_mode, 2);
+        assert_eq!(song.playlist_row_height, MIN_TRACK_HEIGHT);
+        assert_eq!(song.next_uid, 255);
+        assert_eq!(song.arrangements[0].uid, 1);
+        assert!(song.pan_triangular && song.fl_plugin_levels && song.time_signature_mode);
+        assert!(song.compensate_mixer_levels);
     }
 
     #[test]
@@ -4701,6 +6131,116 @@ mod tests {
     }
 
     #[test]
+    fn mixer_track_state_applies_settings_but_keeps_routing() {
+        use lynx_core::song::mixer::{EffectKind, MixerTrack};
+
+        let mut target = MixerTrack::default();
+        target.name = "Target".into();
+        target.colour = 0xFF11_2233;
+        target.input_channel = 2;
+        target.output_channel = 3;
+        target.muted = true;
+        target.solo = true;
+        target.sends.push(lynx_core::song::mixer::MixerSend { target: 4, level: 0.5, ..Default::default() });
+
+        let mut state = MixerTrack::default();
+        state.name = "State".into();
+        state.colour = 0xFF44_5566;
+        state.volume = 0.4;
+        state.pan = -0.5;
+        state.stereo = 0.2;
+        state.invert_phase = true;
+        state.swap_channels = true;
+        state.threaded = false;
+        state.chain_blend = 0.3;
+        state.chain_preset = "Preset".into();
+        state.smart_controls = "1:2".into();
+        state.effects.push(EffectSlot { kind: EffectKind::Reverb, ..EffectSlot::default() });
+        state.input_channel = 5;
+        state.output_channel = 7;
+
+        apply_mixer_track_state(&mut target, &state, false);
+        // The name stays without takeName, the colour is taken because the state has one.
+        assert_eq!(target.name, "Target");
+        assert_eq!(target.colour, state.colour);
+        assert_eq!(target.volume, 0.4);
+        assert_eq!(target.pan, -0.5);
+        assert_eq!(target.stereo, 0.2);
+        assert!(target.invert_phase && target.swap_channels);
+        assert!(!target.threaded);
+        assert_eq!(target.chain_blend, 0.3);
+        assert_eq!(target.chain_preset, "Preset");
+        assert_eq!(target.smart_controls, "1:2");
+        assert_eq!(target.effects.size(), 1);
+        // Routing, input, mute, solo and sends belong to the project.
+        assert_eq!(target.input_channel, 2);
+        assert_eq!(target.output_channel, 3);
+        assert!(target.muted && target.solo);
+        assert_eq!(target.sends.len(), 1);
+
+        // Without takeName a zero colour leaves the target's colour alone.
+        state.colour = 0;
+        apply_mixer_track_state(&mut target, &state, false);
+        assert_eq!(target.colour, 0xFF44_5566);
+        // takeName copies a non-empty name and takes the colour even when it is zero.
+        state.name = String::new();
+        apply_mixer_track_state(&mut target, &state, true);
+        assert_eq!(target.name, "Target");
+        state.name = "State".into();
+        apply_mixer_track_state(&mut target, &state, true);
+        assert_eq!(target.name, "State");
+        assert_eq!(target.colour, 0);
+    }
+
+    #[test]
+    fn channel_and_effect_state_bytes_round_trip() {
+        use lynx_core::song::mixer::EffectKind;
+
+        let channel = ChannelDef {
+            name: "Lead".into(),
+            instrument: InstrumentKind::Sytrus,
+            volume: 0.7,
+            pan: 0.25,
+            muted: true,
+            mixer_track: 4,
+            colour: 0xFF00_FF00,
+            sample_path: "lead.wav".into(),
+            max_polyphony: 8,
+            ..ChannelDef::default()
+        };
+        let back = channel_from_state_bytes(&channel_state_bytes(&channel)).unwrap();
+        assert_eq!(back.name, "Lead");
+        assert_eq!(back.instrument, InstrumentKind::Sytrus);
+        assert!((back.volume - 0.7).abs() < 1e-6);
+        assert!((back.pan - 0.25).abs() < 1e-6);
+        assert!(back.muted);
+        assert_eq!(back.mixer_track, 4);
+        assert_eq!(back.colour, 0xFF00_FF00);
+        assert_eq!(back.sample_path, "lead.wav");
+        assert_eq!(back.max_polyphony, 8);
+
+        let mut slot = EffectSlot { kind: EffectKind::Reverb, ..EffectSlot::default() };
+        slot.enabled = false;
+        slot.params[0] = 0.5;
+        slot.mix = 0.4;
+        slot.preset_name = "Hall".into();
+        let back = effect_from_state_bytes(&effect_state_bytes(&slot)).unwrap();
+        assert_eq!(back.kind, EffectKind::Reverb);
+        assert!(!back.enabled);
+        assert!((back.params[0] - 0.5).abs() < 1e-6);
+        assert!((back.mix - 0.4).abs() < 1e-6);
+        assert_eq!(back.preset_name, "Hall");
+
+        // Not JSON, the wrong format or no object: refused.
+        assert!(channel_from_state_bytes(b"not json").is_none());
+        assert!(channel_from_state_bytes(br#"{"format":"lynx-effect","channel":{}}"#).is_none());
+        assert!(channel_from_state_bytes(br#"{"format":"lynx-channel","channel":3}"#).is_none());
+        assert!(effect_from_state_bytes(b"not json").is_none());
+        assert!(effect_from_state_bytes(br#"{"format":"lynx-channel","effect":{}}"#).is_none());
+        assert!(effect_from_state_bytes(br#"{"format":"lynx-effect","effect":3}"#).is_none());
+    }
+
+    #[test]
     fn exact_snapshot_and_unknown_members() {
         let mut song = Song::default();
         song.bpm = 123.456_789_012_345;
@@ -4761,6 +6301,163 @@ mod tests {
         assert!((c.synth.spectrum_phase[1] - 0.75).abs() < 1e-6);
         assert!((c.synth.spectrum_decay[2] - 0.125).abs() < 1e-6);
         assert!((c.synth.spectrum_target[3] - 0.0625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cpp_sampler_synth_settings_load() {
+        // A channel in the C++ ProjectFile shape only (`samplerSettings`/`synthSettings`, no port shape):
+        // ProjectFile.cpp channelFromVar, tests/Sampler190dhTests.inc + WarpModes190fmTests.inc.
+        let json = r#"{"format":"lynx-project","version":1,"channels":[
+          {"name":"S","instrument":"sampler","volume":0.5,"ghostHidden":true,"zipped":true,"soloLock":true,
+           "keyLabels":{"60":"C","61":"  ","200":"skip"},"cut":[3,2],"cutOthersOnly":true,"cutAtNoteEnd":true,
+           "keyRegion":[36,96],"receiveFrom":["Keys",9],"icon":42,"editorScale":10,"flWrapperFlags":7,
+           "smartDisable":true,"loopStarter":[2,"Slot","Cat",true],"deactivated":true,"uid":"000000000000002a",
+           "samplerSettings":{"pitch":-3,"attack":0.1,"decay":0.2,"sustain":0.5,"release":0.3,"stretchBeats":4,
+             "keepPitch":true,"stretchMethod":4,"flStretchMode":2,"flStretchPitch":-5,"loopKey":[9,1,2],
+             "stretchPitch":3.5,"warpModes":[4,0,50,20,40,10,90,64,1],"warp":[[0.5,1],[2,4]],
+             "region":[0.25,0.75],"startOffset":0.125,"slices":[0.1,0.5,1.5],"porta":true,"portaTime":0.5,
+             "filter":[8000,0.5,2],"gainDb":-6,
+             "precomputed":{"removeDc":true,"fadeIn":100,"boost":10,"eq":200,"clip":true},
+             "flVelocityLaw":true,"declickMode":3,"stretchMul":-500,"loopStart":100,"loopEnd":50,"keepOnDisk":true},
+           "synthSettings":{"osc":[[3,1,10,2,4,0.5],[0,0,0,1]],"adsr":[0.1,0.2,0.5,0.3],
+             "filter":[1000,0.25,1],"ladder":true,"chorus":2,"stereoTremolo":0.5,"vibratoCents":25,
+             "mono":true,"porta":true,"portaTime":0.25,"bands":"0.5 1.5 2","sweep":10,"sweepTime":2,
+             "fm":[1,0.5,0.25],"spectrum":"0.5 0.25"}}]}"#;
+        let song = from_json(json).unwrap();
+        let c = song.channels.get(0).unwrap();
+        assert!(c.ghost_hidden && c.zipped && c.solo_lock && c.deactivated && c.smart_disable);
+        assert_eq!(c.key_labels.len(), 1);
+        assert_eq!(c.key_labels.get(&60).map(String::as_str), Some("C"));
+        assert_eq!((c.cut_group, c.cut_by), (3, 2));
+        assert!(c.cut_others_only && c.cut_at_note_end);
+        assert_eq!((c.key_low, c.key_high), (36, 96));
+        assert_eq!(c.receive_from, "Keys");
+        assert_eq!(c.receive_midi_channel, 9);
+        assert_eq!(c.icon, 42);
+        assert_eq!(c.editor_scale, 40); // editorscale::storedFor clamps to the 40..400 menu range
+        assert_eq!(c.fl_wrapper_flags, 7);
+        assert_eq!(c.loop_starter_pattern, 2);
+        assert_eq!(c.loop_starter_slot, "Slot");
+        assert!(c.loop_starter_locked);
+        assert_eq!(c.uid, 42);
+        let s = &c.sampler;
+        assert!((s.pitch + 3.0).abs() < 1e-6);
+        assert_eq!(s.stretch_method, StretchMethod::Tones);
+        assert_eq!((s.fl_stretch_mode, s.fl_stretch_pitch), (2, -5));
+        assert_eq!(s.loop_key_root, 9);
+        assert!(s.loop_key_minor);
+        assert_eq!(s.loop_key_source, 2);
+        assert!((s.stretch_pitch - 3.5).abs() < 1e-6);
+        assert_eq!(s.warp_modes.beats_preserve, 4);
+        assert_eq!(s.warp_modes.beats_law, WarpModeSettings::BEATS_LAW_CLASSIC); // a nine-number list
+        assert_eq!(s.warp_modes.warp_law, WarpModeSettings::WARP_LAW_CLASSIC);
+        assert!(s.warp_modes.complex_pro);
+        assert_eq!(s.warp.len(), 2);
+        assert!((s.region_start - 0.25).abs() < 1e-6 && (s.region_end - 0.75).abs() < 1e-6);
+        assert_eq!(s.slices, vec![0.1, 0.5, 1.0]);
+        assert_eq!(s.filter_type, 2);
+        assert!((s.gain_db + 6.0).abs() < 1e-6);
+        assert!(s.precompute.remove_dc && s.precompute.clip);
+        assert_eq!(s.precompute.fade_in, 100);
+        assert_eq!(s.precompute.eq, 200);
+        assert_eq!(s.precompute.stereo_delay, 2048); // absent: the default
+        assert!(s.fl_velocity_law && s.keep_on_disk);
+        assert_eq!(s.declick_mode, 3);
+        assert_eq!(s.stretch_mul, -500);
+        assert_eq!((s.loop_start, s.loop_end), (-1, -1)); // end before start: no override
+        assert!(s.use_loop_points && s.load_regions);
+        let y = &c.synth;
+        assert_eq!(y.osc[0].semitones, 4);
+        assert!((y.osc[0].pan - 0.5).abs() < 1e-6);
+        assert_eq!(y.osc[1].level, 1.0); // a four-number osc row keeps the rest
+        assert!((y.attack - 0.1).abs() < 1e-6 && (y.sustain - 0.5).abs() < 1e-6);
+        assert!(y.ladder);
+        assert_eq!(y.chorus, 2);
+        assert!((y.stereo_tremolo - 0.5).abs() < 1e-6);
+        assert!((y.vibrato_cents - 25.0).abs() < 1e-6);
+        assert_eq!(y.band_gain, [0.5, 1.5, 2.0]);
+        assert!((y.sweep - 10.0).abs() < 1e-6 && (y.sweep_time - 2.0).abs() < 1e-6);
+        assert!((y.fm - 1.0).abs() < 1e-6 && (y.fm_sustain - 0.25).abs() < 1e-6);
+        assert!((y.spectrum[0] - 0.5).abs() < 1e-6 && (y.spectrum[1] - 0.25).abs() < 1e-6);
+        // Pre-168l fallback: no `misc` mono/porta, so they come from the synth/sampler settings.
+        assert!(c.misc.mono && c.misc.porta);
+        assert!((c.misc.porta_beats - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cpp_sampler_synth_settings_round_trip() {
+        let mut song = Song::default();
+        let mut c = ChannelDef::default();
+        c.ghost_hidden = true;
+        c.zipped = true;
+        c.key_labels.insert(60, "C".into());
+        c.cut_group = 3;
+        c.key_low = 36;
+        c.key_high = 96;
+        c.icon = 42;
+        c.editor_scale = 150;
+        c.fl_wrapper_flags = 7;
+        c.smart_disable = true;
+        c.loop_starter_pattern = 2;
+        c.loop_starter_slot = "Slot".into();
+        c.uid = 42;
+        c.sampler.stretch_method = StretchMethod::Texture;
+        c.sampler.loop_key_root = 9;
+        c.sampler.loop_key_minor = true;
+        c.sampler.warp_modes.beats_preserve = 4;
+        c.sampler.warp_modes.beats_envelope = 50.0;
+        c.sampler.warp.push(WarpPoint { seconds: 0.5, beats: 1.0 });
+        c.sampler.slices = vec![0.25, 0.75];
+        c.sampler.precompute.remove_dc = true;
+        c.sampler.precompute.fade_in = 100;
+        c.sampler.precompute.eq = 200;
+        c.sampler.fl_velocity_law = true;
+        c.sampler.declick_mode = 2;
+        c.sampler.stretch_mul = -500;
+        c.sampler.loop_start = 10;
+        c.sampler.loop_end = 20;
+        c.sampler.keep_on_disk = true;
+        c.synth.band_gain = [0.5, 1.5, 2.0];
+        c.synth.sweep = 10.0;
+        c.synth.sweep_time = 2.0;
+        c.synth.fm = 1.0;
+        c.synth.fm_decay = 0.5;
+        c.synth.fm_sustain = 0.25;
+        c.synth.spectrum[0] = 0.5;
+        c.synth.spectrum_decay[2] = 0.125;
+        song.channels.push(c);
+
+        let json = to_json(&song, true);
+        assert!(json.contains("\"samplerSettings\""), "{json}");
+        assert!(json.contains("\"synthSettings\""), "{json}");
+        assert!(json.contains("\"precomputed\""), "{json}");
+        assert!(json.contains("\"warpModes\""), "{json}");
+        let back = from_json(&json).unwrap();
+        let c = back.channels.get(0).unwrap();
+        assert!(c.ghost_hidden && c.zipped && c.smart_disable);
+        assert_eq!(c.key_labels.get(&60).map(String::as_str), Some("C"));
+        assert_eq!((c.key_low, c.key_high), (36, 96));
+        assert_eq!((c.icon, c.editor_scale, c.fl_wrapper_flags, c.uid), (42, 150, 7, 42));
+        assert_eq!(c.loop_starter_slot, "Slot");
+        assert_eq!(c.sampler.stretch_method, StretchMethod::Texture);
+        assert_eq!(c.sampler.loop_key_root, 9);
+        assert!(c.sampler.loop_key_minor);
+        assert_eq!(c.sampler.warp_modes.beats_preserve, 4);
+        assert!((c.sampler.warp_modes.beats_envelope - 50.0).abs() < 1e-6);
+        assert_eq!(c.sampler.warp.len(), 1);
+        assert_eq!(c.sampler.slices, vec![0.25, 0.75]);
+        assert!(c.sampler.precompute.remove_dc);
+        assert_eq!(c.sampler.precompute.fade_in, 100);
+        assert_eq!(c.sampler.precompute.eq, 200);
+        assert!(c.sampler.fl_velocity_law && c.sampler.keep_on_disk);
+        assert_eq!(c.sampler.declick_mode, 2);
+        assert_eq!(c.sampler.stretch_mul, -500);
+        assert_eq!((c.sampler.loop_start, c.sampler.loop_end), (10, 20));
+        assert_eq!(c.synth.band_gain, [0.5, 1.5, 2.0]);
+        assert!((c.synth.sweep - 10.0).abs() < 1e-6);
+        assert!((c.synth.fm_sustain - 0.25).abs() < 1e-6);
+        assert!((c.synth.spectrum[0] - 0.5).abs() < 1e-6);
+        assert!((c.synth.spectrum_decay[2] - 0.125).abs() < 1e-6);
     }
 
     #[test]
@@ -4842,6 +6539,148 @@ mod tests {
         assert_eq!(t.versions[0].name, "v1");
         assert_eq!(t.versions[0].clips.len(), 1);
         assert!(t.versions[0].has_chain);
+    }
+
+    #[test]
+    fn cpp_channel_patcher_load() {
+        use lynx_core::song::mixer::EffectKind;
+        use lynx_core::song::values::{PatchWireKind, SurfaceControlKind, SurfaceMidi, PATCH_FROM_HOST, PATCH_SURFACE, PATCH_TO_HOST};
+
+        // The C++ patcherFromVar shape only: no `generator` flag, wires/published/surface in the
+        // C++ layouts, with the clamps and drops of the C++ reader.
+        let json = r#"{"format":"lynx-project","version":1,"channels":[
+          {"name":"P","instrument":"patcher",
+           "patcher":{
+            "nodes":[
+              {"channel":{"name":"Lead","instrument":"synth","volume":0.5},"label":"osc","x":10,"y":20,
+               "paramIns":[3,1,1,-5,999999999],"paramOuts":[2,2,7]},
+              {"effect":{"kind":"utility","on":true},"x":30},
+              {"effect":{"kind":"no-such-kind"},"x":40},
+              {}],
+            "wires":[
+              [0,-1,0,0,0,0.5,true,0.25,1.5],
+              [1,0,0,-2,0,1,true],
+              [0,3,0,-1,0,1,true],
+              [0,-2,0,0,0,1,true],
+              [0,-3,0,1,0,1,true],
+              [2,-3,0,1,0,1,true],
+              [2,-3,5,1,0,1,true],
+              [9,99,0,-99,0,99,true],
+              [0,0,0,1]],
+            "io":[1,2,3,4],
+            "published":[[0,4,"cutoff",0.5,2],[99,0,"x"],[-5,1,"y"]],
+            "outputTracks":[-1,0,501,999],
+            "fromMidiPorts":[5,1,5,-1,256,2],
+            "surface":[[1,"knob",0.5,0.25,10,20,2,0,74,0,127],[0,"k2",2,0.5,0,0]],
+            "surfaceAt":[7,8]}}]}"#;
+        let song = from_json(json).unwrap();
+        let c = song.channels.get(0).unwrap();
+        assert_eq!(c.instrument, InstrumentKind::Patcher);
+        let d = &c.patcher;
+        assert_eq!(d.nodes.size(), 4);
+        let gen_node = d.nodes.get(0).unwrap();
+        assert!(gen_node.generator);
+        assert_eq!(gen_node.channel.name, "Lead");
+        assert_eq!(gen_node.label, "osc");
+        assert_eq!(gen_node.param_ins, vec![1, 3]); // sorted, deduplicated, in range
+        assert_eq!(gen_node.param_outs, vec![2, 7]);
+        assert!(!d.nodes.get(1).unwrap().generator);
+        assert_eq!(d.nodes.get(1).unwrap().effect.kind, EffectKind::Utility);
+        assert_eq!(d.nodes.get(2).unwrap().effect.kind, EffectKind::Utility); // future kind: pass-through
+        assert_eq!(d.nodes.get(3).unwrap().effect.kind, EffectKind::Utility);
+        // Kept wires: host-in, to-host, Surface control at port 0, and the clamped last one.
+        assert_eq!(d.wires.len(), 4);
+        assert_eq!(d.wires[0].from, PATCH_FROM_HOST);
+        assert_eq!(d.wires[0].curve, vec![0.25, 1.0]);
+        assert_eq!(d.wires[1].kind, PatchWireKind::Midi);
+        assert_eq!(d.wires[1].to, PATCH_TO_HOST);
+        assert_eq!(d.wires[2].from, PATCH_SURFACE);
+        assert_eq!(d.wires[2].kind, PatchWireKind::Control);
+        assert_eq!(d.wires[3].kind, PatchWireKind::Control); // kind 9 clamped to 2
+        assert_eq!(d.wires[3].from, 3); // clamped to count - 1
+        assert_eq!(d.wires[3].to, PATCH_TO_HOST);
+        assert!((d.wires[3].gain - 16.0).abs() < 1e-6);
+        assert_eq!((d.input_x, d.input_y, d.output_x, d.output_y), (1.0, 2.0, 3.0, 4.0));
+        assert_eq!(d.published.len(), 3);
+        assert_eq!(d.published[0].name, "cutoff");
+        assert_eq!(d.published[0].curve, vec![0.5, 1.0]);
+        assert_eq!(d.published[1].node, 3);
+        assert_eq!(d.published[2].node, -1);
+        assert_eq!(d.output_tracks, vec![-1, 0, 500, 500]);
+        assert_eq!(d.from_midi_ports, vec![1, 2, 5]);
+        assert_eq!(d.surface.len(), 2);
+        let s0 = &d.surface[0];
+        assert_eq!(s0.kind, SurfaceControlKind::Slider);
+        assert!((s0.size - 2.0).abs() < 1e-6);
+        assert_eq!(s0.midi, SurfaceMidi::Cc);
+        assert_eq!((s0.midi_number, s0.midi_low, s0.midi_high), (74, 0, 127));
+        let s1 = &d.surface[1];
+        assert_eq!(s1.kind, SurfaceControlKind::Knob);
+        assert!((s1.value - 1.0).abs() < 1e-6); // clamped to 0..1
+        assert!((s1.size - 1.0).abs() < 1e-6); // absent: the default
+        assert_eq!(s1.midi, SurfaceMidi::None);
+        assert_eq!((d.surface_x, d.surface_y), (7.0, 8.0));
+    }
+
+    #[test]
+    fn channel_patcher_checked_and_round_trip() {
+        use lynx_core::song::mixer::{EffectKind, PatchNode};
+        use lynx_core::song::values::{PatchParam, PatchWire, SurfaceControl};
+
+        // The strict loader: plain documents parse, a RackDoc document is an explicit error
+        // (cable recompilation is not ported), malformed shapes name the member at fault.
+        let plain = parse(r#"{"nodes":[],"wires":[]}"#).unwrap();
+        assert!(patcher_from_json_checked(&plain).is_ok());
+        let rack = parse(r#"{"nodes":[],"rack":{"kind":"chain"}}"#).unwrap();
+        let err = patcher_from_json_checked(&rack).unwrap_err();
+        assert!(err.contains("not ported"), "{err}");
+        assert!(err.contains("recompilation"), "{err}");
+        assert!(patcher_from_json_checked(&parse("3").unwrap()).is_err());
+        let err = patcher_from_json_checked(&parse(r#"{"nodes":{}}"#).unwrap()).unwrap_err();
+        assert!(err.contains("nodes"), "{err}");
+
+        // A Patcher channel round-trips its document in the port's own shape.
+        let mut song = Song::default();
+        let mut c = ChannelDef { name: "P".into(), instrument: InstrumentKind::Patcher, ..ChannelDef::default() };
+        c.patcher.nodes.push(PatchNode {
+            generator: true,
+            channel: ChannelDef { name: "Lead".into(), ..ChannelDef::default() },
+            label: "osc".into(),
+            ..PatchNode::default()
+        });
+        c.patcher.nodes.push(PatchNode {
+            effect: EffectSlot { kind: EffectKind::Utility, ..EffectSlot::default() },
+            ..PatchNode::default()
+        });
+        c.patcher.wires.push(PatchWire { from: -1, to: 0, gain: 0.5, curve: vec![0.5], zone: 2, pan: 0.25, gain_source: 3, ..PatchWire::default() });
+        c.patcher.published.push(PatchParam { node: 0, param: 4, name: "cutoff".into(), curve: vec![0.5], ..PatchParam::default() });
+        c.patcher.surface.push(SurfaceControl { name: "knob".into(), value: 0.5, midi_number: 74, ..SurfaceControl::default() });
+        song.channels.push(c);
+
+        let json = to_json(&song, true);
+        assert!(json.contains("\"patcher\""), "{json}");
+        let back = from_json(&json).unwrap();
+        let c = back.channels.get(0).unwrap();
+        assert_eq!(c.instrument, InstrumentKind::Patcher);
+        assert_eq!(c.patcher.nodes.size(), 2);
+        assert!(c.patcher.nodes.get(0).unwrap().generator);
+        assert_eq!(c.patcher.nodes.get(0).unwrap().channel.name, "Lead");
+        assert_eq!(c.patcher.nodes.get(0).unwrap().label, "osc");
+        assert_eq!(c.patcher.nodes.get(1).unwrap().effect.kind, EffectKind::Utility);
+        assert_eq!(c.patcher.wires.len(), 1);
+        assert_eq!(c.patcher.wires[0].curve, vec![0.5]);
+        assert_eq!(c.patcher.wires[0].zone, 2);
+        assert!((c.patcher.wires[0].pan - 0.25).abs() < 1e-6);
+        assert_eq!(c.patcher.wires[0].gain_source, 3);
+        assert_eq!(c.patcher.published[0].name, "cutoff");
+        assert_eq!(c.patcher.published[0].curve, vec![0.5]);
+        assert_eq!(c.patcher.surface[0].midi_number, 74);
+
+        // A non-Patcher channel's `patcher` member is not read (the C++ gate).
+        let json = r#"{"format":"lynx-project","version":1,"channels":[
+          {"name":"S","instrument":"synth","patcher":{"nodes":[{"label":"x"}]}}]}"#;
+        let song = from_json(json).unwrap();
+        assert!(song.channels.get(0).unwrap().patcher.empty());
     }
 
     #[test]
@@ -5054,7 +6893,11 @@ mod tests {
         rack.macros[0].value = 64.0;
         rack.macros[0].default_value = 32.0;
         rack.macros[0].mappings.push(RackMapping { target: RackTarget::Param, node: 0, chain: -1, param: 2, min: 0.1, max: 0.9 });
-        rack.variations.push(RackVariation { name: "Bright", values: [80.0, -1.0, ..Default::default()], has: [true, false, ..Default::default()] });
+        let mut variation = RackVariation { name: "Bright".into(), ..RackVariation::default() };
+        variation.values[0] = 80.0;
+        variation.values[1] = -1.0;
+        variation.has[0] = true;
+        rack.variations.push(variation);
         rack.selected_variation = 0;
         rack.morph_on = true;
         let mut patcher = PatcherDoc::default();
@@ -5362,5 +7205,107 @@ mod tests {
         assert!(c0.ghosts_hidden);
 
         assert_eq!(back.playlist[1].groove, 42);
+    }
+
+    // C++ Main.cpp: stand-ins and a freeze travel with the channel; each freeze kind keeps its key.
+    #[test]
+    fn stand_ins_and_freeze_members() {
+        let mut song = Song::default();
+        let mut plain = ChannelDef::default();
+        plain.name = "Ana".into();
+        plain.stand_ins.push(StandIn {
+            pattern: 0x1234_5678_9abc_def0,
+            r#loop: true,
+            path: "/stems/ana.wav".into(),
+            source_hash: "h1".into(),
+            length_ticks: 480,
+            plugin: "Serum".into(),
+            by: "Rui".into(),
+        });
+        plain.freeze = FreezeState {
+            stems: plain.stand_ins.clone(),
+            source: "mic".into(),
+            insert: 0,
+            levels: false,
+        };
+        song.channels.push(plain);
+
+        let mut track = ChannelDef::default();
+        track.name = "Rui".into();
+        track.freeze = FreezeState {
+            stems: vec![StandIn { path: "/stems/rui.wav".into(), ..Default::default() }],
+            source: "out".into(),
+            insert: 3,
+            levels: false, // ignored under trackFreeze, same as the C++ writer
+        };
+        song.channels.push(track);
+
+        let mut levels = ChannelDef::default();
+        levels.name = "Host".into();
+        levels.freeze = FreezeState {
+            stems: vec![StandIn { path: "/stems/host.wav".into(), ..Default::default() }],
+            source: "bus".into(),
+            insert: 0,
+            levels: true,
+        };
+        song.channels.push(levels);
+
+        let json = to_json(&song, true);
+        assert!(json.contains("\"standIns\""), "{json}");
+        assert!(json.contains("\"freeze\":"), "{json}");
+        assert!(json.contains("\"trackFreeze\""), "{json}");
+        assert!(json.contains("\"levelsFreeze\""), "{json}");
+        let back = from_json(&json).unwrap();
+        assert_eq!(back.channels[0].stand_ins, song.channels[0].stand_ins);
+        assert_eq!(back.channels[0].freeze, song.channels[0].freeze);
+        assert_eq!(back.channels[1].freeze, song.channels[1].freeze);
+        assert_eq!(back.channels[1].freeze.insert, 3);
+        assert_eq!(back.channels[2].freeze, song.channels[2].freeze);
+        assert!(back.channels[2].freeze.levels);
+
+        // A stand-in with no path is not a stem: the reader drops it.
+        let raw = r#"{"format":"lynx-project","version":1,"channels":[{"name":"x","standIns":[{"path":""},{"path":"/ok.wav","length":-5}]}]}"#;
+        let c = from_json(raw).unwrap();
+        assert_eq!(c.channels[0].stand_ins.len(), 1);
+        assert_eq!(c.channels[0].stand_ins[0].path, "/ok.wav");
+        assert_eq!(c.channels[0].stand_ins[0].length_ticks, 0);
+    }
+
+    // C++ Main.cpp: the option and every arrangement's blocks are saved; a project without them has neither.
+    #[test]
+    fn pattern_blocks_and_arrangement_blocks_round_trip() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::patternblocks;
+
+        let mut song = Song::default();
+        let plain = to_json(&song, true);
+        assert!(!plain.contains("patternBlocks"), "{plain}");
+        assert!(!plain.contains("\"blocks\""), "{plain}");
+
+        song.patterns.push(Pattern { name: "P1".into(), length_ticks: 4 * 4 * PPQ, ..Pattern::default() });
+        song.pattern_blocks_on = true;
+        assert!(patternblocks::place(&mut song, 0, 0));
+        assert!(patternblocks::place(&mut song, 0, 4 * 4 * PPQ));
+        assert!(patternblocks::set_muted(&mut song, 1, true));
+        song.add_arrangement("Second", false);
+        assert!(patternblocks::place(&mut song, 0, 2 * 4 * PPQ));
+        song.select_arrangement(0);
+
+        let json = to_json(&song, true);
+        assert!(json.contains("\"patternBlocks\":true"), "{json}");
+        assert!(json.contains("\"blocks\""), "{json}");
+        let back = from_json(&json).unwrap();
+        assert!(back.pattern_blocks_on);
+        assert_eq!(back.blocks, song.blocks);
+        assert_eq!(back.blocks.len(), 2);
+        assert!(back.blocks[1].muted);
+        assert_eq!(back.arrangements.len(), 2);
+        assert_eq!(back.arrangements[1].blocks, song.arrangements[1].blocks);
+        assert_eq!(back.arrangements[1].blocks.len(), 1);
+        assert!(back.arrangements[0].blocks.is_empty());
+
+        let plain_back = from_json(&plain).unwrap();
+        assert!(!plain_back.pattern_blocks_on);
+        assert!(plain_back.blocks.is_empty());
     }
 }

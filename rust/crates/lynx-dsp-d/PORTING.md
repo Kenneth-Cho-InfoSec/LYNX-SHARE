@@ -57,6 +57,11 @@ The guards are:
 - `denormals_scopes_restore_the_control_word`: control-word invariants (the
   mode is flushed inside a scope and restored afterwards) instead of a golden
   vector, because MXCSR depends on the machine;
+- `complex_arithmetic_invariants`, `effects_interface_and_hardware_output_invariants`
+  and `physmod_utility_invariants`: the utility modules without a render
+  entry point (complex arithmetic, the effects interface and hardware-output
+  routing, and the physmod bank / catalog / preset / parameter / instrument /
+  table plumbing);
 - `physmod_parity_index_finding_is_guarded`: the `prm.index` finding below.
 
 ## C++ references
@@ -87,7 +92,13 @@ Four C++ sources produced sample-level vectors:
    reverb, STFT, ildsp math (including the explicitly fused paths), layout
    style, host slide, the fruity / hyper / vintage chorus engines, the Apex
    Limiter, the PoiZone reference renderer (synth and plugin slots), the
-    SpaceVerb engine and the Fruity Convolver engine.
+    SpaceVerb engine, the Fruity Convolver engine, Aether, Glow, Hush, the
+    Fruity Multiband Compressor, the Sentry Gate and the Pocket effects
+    (`pocket_fx` / `_a` / `_b`: distortion, both limiters, leveller, gate,
+    trance / tape delay, autoduck, chorus, spacer, stereoizer, wow & flutter,
+    phaser, flanger, tremolo) through `makeEffect(kind)` with the same
+    parameters as the Rust case, plus the Pocket MultiFX / Pocket Reverb /
+    Fruity Phaser parameter-text probes (texts encoded as length + bytes).
 
 3. `tools/morphinerender.cpp`, compiled in `/tmp` the same way, for the
    `dspb.morphine` vector (default state, one note with release 400, 512 samples,
@@ -123,13 +134,13 @@ The other C++ tools do not give a usable vector reference here:
 - `fxrender` is not a configured target in `build-cpp` (it would also need the
   FabFilter substitute machinery outside these crates).
 
-## Engines covered (62 cases)
+## Engines covered (113 cases)
 
 | Crate | Cases |
 | --- | --- |
-| `lynx-dsp` | `biquad`, `dither`, `corrode`, `diptych`, `timeprism`, `platter`, `soundboard`, `harmonia`, `ember_classic`, `vox_strip`, `strike_shaper`, `ember_tape`, `mixsuite`, `lr_crossover`, `block_convolver`, `physmod::modal_bank`, `spectral_core::Fft`, `spectral_core::Stft`, `soft_clip`, `fast_math`, `crossfader`, `meter_scale`, `peak_shapes`, `half_band_block`, `fixed_block`, `minphase`, `plate_reverb`, `ildsp_math`, `layout_style`, `apex_limiter`, `pitcher`, `ren_dynamics`, `loudness`, `oversampler`, `crossfader_tables`, `ildsp_tables`, `space_verb`, `vitamin_law`, `meter_ballistics` |
-| `lynx-dsp-b` | `morphine`, `host_slide`, `poi_zone` synth / Gate path / `Plugin` slots, `poi_zone` FX (`Tape`, `Chorus`, `Delay`) |
-| `lynx-fx` | `fl_legacy_fx` (`Eq7Engine`, `Delay1Engine`, `CenterEngine`, `BassBoostEngine`), `chorus_fx` (fruity, hyper and vintage engines), `convolver_fx` |
+| `lynx-dsp` | `biquad`, `dither`, `corrode`, `diptych`, `timeprism`, `platter`, `soundboard`, `harmonia`, `ember_classic`, `vox_strip`, `strike_shaper`, `ember_tape`, `mixsuite`, `lr_crossover`, `block_convolver`, `physmod::modal_bank`, `spectral_core::Fft`, `spectral_core::Stft`, `soft_clip`, `fast_math`, `crossfader`, `meter_scale`, `peak_shapes`, `half_band_block`, `fixed_block`, `minphase`, `plate_reverb`, `ildsp_math`, `layout_style`, `apex_limiter`, `pitcher`, `ren_dynamics`, `loudness`, `oversampler`, `crossfader_tables`, `ildsp_tables`, `space_verb`, `vitamin_law`, `meter_ballistics`, `aether`, `glow`, `hush`, `fruity_multiband`, `dynamics_suite` (Sentry Gate), `emphasis` (fx + engine), `voicematch` (opto, split de-esser, vocal de-esser) |
+| `lynx-dsp-b` | `morphine`, `host_slide`, `poi_zone` synth / Gate path / `Plugin` slots, `poi_zone` FX (`Tape`, `Chorus`, `Delay`), `sawer`, `harmless`, `harmless_front` (driving `harmless_engine`), `il_fx_kit`, `toxic`, `harmless_fx`, `plate_reverb` |
+| `lynx-fx` | `fl_legacy_fx` (`Eq7Engine`, `Delay1Engine`, `CenterEngine`, `BassBoostEngine`), `chorus_fx` (fruity, hyper and vintage engines), `convolver_fx`, `pocket_fx` (distortion, limiter classic, limiter, leveller, gate, trance delay, tape delay), `pocket_fx_a` (autoduck, chorus, spacer, stereoizer), `pocket_fx_b` (wow & flutter, phaser, flanger, tremolo), `pocket_fx_c` (waveshaper, compressor, spreader), `pocket_fx_d` (comb, multiband, tape stop), `pocket_fx_e` (eq, graphic EQ, filter), `pocket_multi_fx`, `pocket_reverb`, `phaserfx`, `pocket_super_saw`, `mixsuite`, `equo_fx`, `emphasizer_fx`, `multiband_delay_fx`, `delphi_math`, `channel_misc_fx` |
 | `lynx-physmod` | `lynx_model` for marimba, vibraphone, xylophone, glockenspiel, tubular bells and kalimba |
 
 `coverage.md` is the per-case manifest; `report.md` is the per-case measured
@@ -139,9 +150,13 @@ tolerance table.
 
 `report_max_errors` measured the maximum absolute error at the stored samples:
 
-- 30 of the 31 C++ cases: `0` (the vectors agree bit-for-bit with the Rust
-  render at the stored samples), including the new `dspb.poi_gate`,
-  `dsp.space_verb` and `fx.convolver` oracles;
+- 68 of the 70 C++ cases: `0` (the vectors agree bit-for-bit with the Rust
+  render at the stored samples), including the `dspb.poi_gate`,
+  `dsp.space_verb`, `fx.convolver`, `dsp.vitamin_law`, `dsp.parametric_eq_fl`,
+  `dsp.meter_ballistics`, `dsp.aether`, every Pocket oracle and the
+  `fx.pocket_multi_fx` / `fx.pocket_reverb` / `fx.phaserfx` text probes
+  (length + byte values, tolerance 0);
+- `dsp.hush`: measured `2.9802322e-8`, tolerance `1e-6`;
 - `fx.vintage_chorus`: measured `2.2199005e-5`, tolerance `1e-4` (the port is
   not bit-exact against the C++ engine; the tolerance is the measured
   difference with margin);
@@ -175,3 +190,12 @@ assertion stops casting the index.
   through `poizone::renderReference`.
 - The private table modules need no new C++ data files: they are compared
   through their engines, as above.
+- `voicematch` (opto / deesser / vocalds), `sawer` and `harmless` have
+  regression vectors: their C++ entry points are internal to the engines or
+  the instrument wrapper, not a public render function of `liblynx_core.a`.
+- `sse_mode` has no public API (`pub(crate)` only): it is exercised through
+  the engines that set the SSE mode, and stays documented in `coverage.md`.
+- `lynx-fx::mixsuite` (strip texts / Ridge compressor laws) and
+  `lynx-dsp-b::harmless_front` (driving `harmless_engine`) now have regression
+  cases; `lynx-fx::phaserfx`, `pocket_multi_fx` and `pocket_reverb` have C++
+  oracle text probes through `dsp_driver.cpp`.

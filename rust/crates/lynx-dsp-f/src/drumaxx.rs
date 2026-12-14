@@ -1744,6 +1744,249 @@ mod tests {
         s
     }
 
+    /// The C++ test's own deterministic 16-pad kit (tests.cpp `drumaxxTestState`): LCG-chosen parameters.
+    fn drumaxx_test_state(eq: bool) -> Vec<u8> {
+        let mut s: u32 = 20261015;
+        let mut u = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 8) as f64 * (1.0 / 16777216.0)) as f32
+        };
+        let mul = |a: f32, b: f32| a * b; // (a product rounded on its own: no fused multiply-add)
+        const TARGETS: [i32; 7] = [0, 9, 10, 16, 21, 23, 26];
+        let mut p = [0.0f32; 720];
+        for k in 0..16 {
+            for i in 0..44 {
+                let mut v = u();
+                if i == 0 {
+                    v = 0.5 + mul(v, 0.5);
+                } else if (7..=18).contains(&i) || (20..=34).contains(&i) {
+                    v = 0.2 + mul(v, 0.6);
+                } else if i == 2 || i == 3 {
+                    v = 0.0;
+                } else if i == 4 {
+                    v = (36 + k) as f32;
+                } else if i == 5 {
+                    v = if v < 0.5 { 0.0 } else { 1.0 };
+                } else if i == 6 {
+                    v = (v * 4.0) as i32 as f32;
+                } else if (35..=38).contains(&i) {
+                    v = TARGETS[(v * 7.0) as usize] as f32;
+                }
+                p[44 * k + i] = v;
+            }
+        }
+        for i in 0..16 {
+            let mut v = u();
+            if i == 1 {
+                v = 0.3 + mul(v, 0.4);
+            } else if i == 3 {
+                v = if eq { 1.0 } else { 0.0 };
+            } else if (4..=11).contains(&i) {
+                v = 0.35 + mul(v, 0.3);
+            } else if i == 12 {
+                v = 1.0;
+            } else if i == 13 {
+                v = v * 0.1;
+            } else if i == 0 || i == 15 {
+                v = 0.0;
+            }
+            p[704 + i] = v;
+        }
+        let mut b = Vec::new();
+        let put32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        b.extend_from_slice(b"SSLF");
+        put32(&mut b, 21636);
+        put32(&mut b, 0x444d5333); // engine stream version 3
+        let name = b"LYNX test kit";
+        b.extend_from_slice(name);
+        b.resize(b.len() + 256 - name.len(), 0);
+        for v in p {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..16 {
+            b.resize(b.len() + 0x400, 0);
+            b.push(100);
+            b.push(100); // pattern length, trigger key
+        }
+        b.resize(b.len() + 0x800, 0);
+        for k in 0..16 {
+            b.push(if (2..=4).contains(&k) { 1 } else { 0 }); // pads 3…5 in cut group 1
+        }
+        b.resize(b.len() + 16, 0); // every pad on the master
+        b
+    }
+
+    #[test]
+    fn drumaxx_engine_from_the_cpp_reference() {
+        // Port of tests/tests.cpp TEST (drumaxx_engine)'s goldens: LYNX's renders, bit-identical to
+        // Drumaxx_x64.dll + engine_x64.dll driven by the round-67 harness.
+        let st = drumaxx_test_state(true);
+        assert_eq!(st.len(), 21644);
+        let mut kit = Kit::default();
+        assert!(parse_state(&st, &mut kit));
+        assert_eq!(kit.name, "LYNX test kit");
+        assert_eq!(param(&st, 4), 36.0);
+        assert_eq!(param(&st, 44 * 15 + 4), 51.0);
+        assert_eq!(param(&st, 0x2c3), 1.0);
+        let mut edited = st.clone();
+        set_param(&mut edited, 0x2c1, 0.25);
+        assert_eq!(param(&edited, 0x2c1), 0.25);
+        assert!(param(&edited, 720).is_nan());
+        let mut bad = st.clone();
+        bad[8] = b'X';
+        let mut k2 = Kit::default();
+        assert!(!parse_state(&bad, &mut k2));
+        assert!(param(&bad, 0).is_nan());
+
+        struct Golden {
+            eq: bool,
+            fs: i32,
+            block: usize,
+            notes: Vec<RefNote>,
+            el: f64,
+            er: f64,
+            at: [(usize, f32, f32); 6],
+        }
+        let n = |start: i32, key: i32, init_vol: f64, final_vol: f64, pitch_offset: f64| RefNote {
+            start,
+            key,
+            init_vol,
+            final_vol,
+            pitch_offset,
+        };
+        let check = |g: &Golden| {
+            let y = render_reference(&drumaxx_test_state(g.eq), &g.notes, g.fs as f64, 20000, g.block);
+            assert_eq!(y.len(), 2 * 20000);
+            let (mut el, mut er) = (0.0f64, 0.0f64);
+            for i in (0..y.len()).step_by(2) {
+                el += (y[i] as f64) * (y[i] as f64);
+                er += (y[i + 1] as f64) * (y[i + 1] as f64);
+            }
+            assert!((el - g.el).abs() <= 1e-6 * g.el, "left energy {el} not {}", g.el);
+            assert!((er - g.er).abs() <= 1e-6 * g.er, "right energy {er} not {}", g.er);
+            for &(i, l, r) in &g.at {
+                assert!(
+                    (y[2 * i] - l).abs() <= 1e-6 * 1e-16f32.max(l.abs()),
+                    "left[{i}] = {} not {l}",
+                    y[2 * i]
+                );
+                assert!(
+                    (y[2 * i + 1] - r).abs() <= 1e-6 * 1e-16f32.max(r.abs()),
+                    "right[{i}] = {} not {r}",
+                    y[2 * i + 1]
+                );
+            }
+        };
+        // master EQ and limiter on: velocities, Final.Vol, pitch offsets, the cut group (pads 3…5)
+        check(&Golden {
+            eq: true,
+            fs: 44100,
+            block: 512,
+            notes: vec![
+                n(0, 36, 1.0, 1.0, 0.0),
+                n(1500, 38, 0.7, 0.8, 0.0),
+                n(3000, 37, 0.5, 1.0, -120.0),
+                n(4000, 38, 1.0, 1.0, 0.0),
+                n(5200, 42, 0.9, 1.0, 0.0),
+                n(6000, 43, 0.6, 1.0, 35.0),
+                n(7000, 44, 1.0, 0.5, 0.0),
+                n(9000, 40, 0.8, 1.0, 0.0),
+                n(11000, 45, 1.0, 1.0, 250.0),
+                n(12500, 48, 0.4, 1.0, 0.0),
+                n(14000, 51, 1.0, 1.0, 0.0),
+                n(15000, 39, 1.0, 0.7, -40.0),
+            ],
+            el: 2698.372377185949,
+            er: 3678.285731410973,
+            at: [
+                (100, 0.0, 0.0),
+                (1000, -0.0034233136102557182, -0.005708245560526848),
+                (2500, -0.41297006607055664, -0.0276018138974905),
+                (4000, -0.04906991869211197, -0.7206904292106628),
+                (7777, 0.7544509172439575, 0.7584841847419739),
+                (15000, -0.13438990712165833, -0.6798369884490967),
+            ],
+        });
+        // EQ off, 48 kHz in 333-sample blocks, two pads on the same sample
+        check(&Golden {
+            eq: false,
+            fs: 48000,
+            block: 333,
+            notes: vec![
+                n(0, 46, 1.0, 1.0, 0.0),
+                n(800, 47, 0.9, 1.0, 0.0),
+                n(2600, 41, 1.0, 1.0, -300.0),
+                n(5000, 49, 0.75, 1.0, 0.0),
+                n(7000, 50, 1.0, 0.9, 77.0),
+                n(9000, 36, 1.0, 1.0, 0.0),
+                n(9001, 42, 1.0, 1.0, 0.0),
+                n(13000, 43, 0.3, 1.0, 0.0),
+            ],
+            el: 2241.008810618806,
+            er: 1814.5219804412964,
+            at: [
+                (100, 0.0, 0.0),
+                (1000, -0.32539352774620056, -0.7439078688621521),
+                (2500, -0.1711389720439911, -0.39125433564186096),
+                (4000, 0.15524788200855255, 0.3445436358451843),
+                (7777, 0.5472834706306458, 0.08737402409315109),
+                (15000, -0.03079034946858883, -0.06140122935175896),
+            ],
+        });
+        // 96 kHz in 64-sample blocks, an octave down
+        check(&Golden {
+            eq: true,
+            fs: 96000,
+            block: 64,
+            notes: vec![
+                n(0, 36, 1.0, 1.0, 0.0),
+                n(500, 44, 1.0, 1.0, 0.0),
+                n(1000, 38, 0.85, 1.0, 12.0),
+                n(6000, 37, 1.0, 1.0, 0.0),
+                n(10000, 51, 1.0, 1.0, -1200.0),
+            ],
+            el: 3522.8420617665834,
+            er: 5746.555795626526,
+            at: [
+                (100, 0.0, 0.0),
+                (1000, -0.04133236035704613, -0.09954667836427689),
+                (2500, 0.2800408899784088, -0.9350972175598145),
+                (4000, 0.9537044167518616, 0.8892703056335449),
+                (7777, 0.8376388549804688, -0.14166420698165894),
+                (15000, -0.05926012247800827, -0.5840796828269958),
+            ],
+        });
+    }
+
+    #[test]
+    fn drumaxx_instrument_from_the_cpp_reference() {
+        // Port of tests/tests.cpp TEST (drumaxx_engine)'s instrument part: a pad sounds on its key and
+        // dies away; keys without a pad stay silent.
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::ChannelDef;
+        let st = drumaxx_test_state(true);
+        let mut inst = DrumaxxInstrument::new();
+        let mut def = ChannelDef::default();
+        def.plugin_state = CowVector::from_vec(st);
+        inst.configure(&def, 140.0);
+        inst.prepare(44100.0);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        inst.note_on(90, 1.0);
+        inst.render(&mut l, &mut r, 512, 1.0, 1.0);
+        assert!(inst.idle() && l.iter().all(|&v| v == 0.0));
+        inst.note_on(36, 0.8);
+        inst.render(&mut l, &mut r, 512, 1.0, 1.0);
+        let e: f64 = l.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        assert!(!inst.idle() && e > 1e-3, "energy {e}");
+        for _ in 0..200 {
+            if inst.idle() {
+                break;
+            }
+            inst.render(&mut l, &mut r, 512, 1.0, 1.0);
+        }
+        assert!(inst.idle());
+    }
+
     #[test]
     fn crt_math_matches_the_library() {
         assert_eq!(crt_powf(10.0, 0.0), 1.0);

@@ -1259,6 +1259,185 @@ mod tests {
             plan_stem_tap(&s, 1, &[], &[], 44100.0, StemPlanInputs::default()).why,
             "the insert is muted (its own render plays it)"
         );
+
+        // StemPass190gjTests.inc: the song-state refusals of planStemTap.
+        s.mixer.edit()[1].muted = false;
+        s.mixer.edit()[2].solo = true;
+        assert_eq!(
+            plan_stem_tap(&s, 1, &[], &[], 44100.0, StemPlanInputs::default()).why,
+            "a solo in the shared render"
+        );
+        s.mixer.edit()[2].solo = false;
+        s.mixer.edit()[2].current = true;
+        s.mixer.edit()[2].effects.push(EffectSlot { kind: EffectKind::Delay, ..Default::default() });
+        assert_eq!(
+            plan_stem_tap(&s, 1, &[], &[], 44100.0, StemPlanInputs::default()).why,
+            "the Current track"
+        );
+        s.mixer.edit()[2].current = false;
+        s.mixer.edit()[2].effects.clear();
+        let master_volume = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 0, ..Default::default() };
+        s.automations.push(lynx_core::song::automation::Automation {
+            target: master_volume,
+            ..Default::default()
+        });
+        assert_eq!(
+            plan_stem_tap(&s, 1, &[], &[], 44100.0, StemPlanInputs::default()).why,
+            "the Master is automated (the song's only automation)"
+        );
+        s.automations.push(lynx_core::song::automation::Automation {
+            target: AutomationTarget { kind: AutomationTargetKind::MixerPan, index: 1, ..Default::default() },
+            ..Default::default()
+        });
+        assert!(plan_stem_tap(&s, 1, &[], &[], 44100.0, StemPlanInputs::default()).ok);
+    }
+
+    // Port of the export part of tests/Sections190olTests.inc (one file per section).
+    #[test]
+    fn sections190ol_markers_exports_and_scenes() {
+        use lynx_core::song::project::SongSection;
+        let bar = 4 * lynx_core::song::meter::PPQ;
+        let mut s = Song::default();
+        s.playlist.push(Clip { pattern: 0, start: 0, length: 8 * bar, ..Default::default() });
+        s.markers().push(Marker { tick: 3 * bar, name: "Hook".into(), ..Default::default() });
+        for (i, name) in ["A", "B", "C"].iter().enumerate() {
+            s.sections().push(SongSection {
+                start: i as i64 * bar,
+                length: bar,
+                name: (*name).into(),
+                ..Default::default()
+            });
+        }
+        let mut o = Options::default();
+        o.song_sections = true;
+        let list = export_sections(&s, &o);
+        assert_eq!(list.len(), 3);
+        assert_eq!((list[1].name.as_str(), list[1].start, list[1].end), ("B", bar, 2 * bar));
+        assert!(exports_sections(&s, &o));
+        assert_eq!(file_count(&s, &o, &[]), 3);
+        o.range = Range::Selection;
+        assert!(!exports_sections(&s, &o));
+        let mut markers_only = Options::default();
+        markers_only.sections = true;
+        assert_eq!(export_sections(&s, &markers_only).len(), 2); // (the marker split: Start, Hook)
+        assert!(crate::export_options::from_text(&crate::export_options::to_text(&o)).song_sections);
+    }
+
+    // Port of tests/StemPass190gjTests.inc (the plan says which stems one render makes).
+    #[test]
+    fn stems190gj_plan_says_which_inputs_one_render_makes() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::automation::{Automation, AutomationPoint, AutomationTarget};
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::values::MixerSend;
+        let mut s = Song::make_default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(7));
+        for i in 0..s.channels.size() {
+            s.channels.edit()[i].mixer_track = i as i32 + 1;
+        }
+        let mut hat2 = s.channels[2].clone();
+        hat2.name = "Hat on the Master".into();
+        hat2.mixer_track = 0;
+        hat2.pan = -0.4;
+        s.channels.push(hat2);
+        let last_channel = s.channels.size() as i32 - 1;
+        for step in [1, 5, 9, 13] {
+            s.patterns[0].toggle_step(last_channel, step, false);
+        }
+        for step in [4, 12] {
+            s.patterns[0].toggle_step(3, step, false);
+        }
+        for k in 0..4 {
+            s.patterns[0].notes.push(Note {
+                start: k * PPQ,
+                length: PPQ - 60,
+                channel: 4,
+                key: 57 + 3 * k as i32,
+                velocity: 0.9,
+                ..Default::default()
+            });
+        }
+        s.patterns[0].sort_notes();
+
+        let comp = EffectSlot { kind: EffectKind::Compressor, ..Default::default() };
+        s.mixer.edit()[1].effects.push(comp.clone());
+        s.mixer.edit()[2].to_master = false;
+        s.mixer.edit()[2].sends = vec![MixerSend { target: 6, level: 1.0, pre: false }];
+        s.mixer.edit()[3].sends = vec![MixerSend { target: 7, level: 0.5, pre: false }];
+        s.mixer.edit()[3].latency_ms = 3.0;
+        s.mixer.edit()[3].volume = 0.6;
+        s.mixer.edit()[3].pan = 0.3;
+        s.mixer.edit()[4].effects.push(EffectSlot { kind: EffectKind::Delay, ..Default::default() });
+        s.mixer.edit()[4].latency_ms = 5.0;
+        s.mixer.edit()[4].sends = vec![MixerSend { target: 6, level: 0.7, pre: false }];
+        s.mixer.edit()[4].master_level = 0.8;
+        let mut keyed = comp;
+        keyed.sidechain = 1;
+        keyed.params[0] = 0.1;
+        keyed.params[1] = 0.8;
+        s.mixer.edit()[5].effects.push(keyed);
+        s.mixer.edit()[6].effects.push(EffectSlot { kind: EffectKind::Distortion, ..Default::default() });
+        s.mixer.edit()[7].effects.push(EffectSlot { kind: EffectKind::Reverb, ..Default::default() });
+        s.automations.push(Automation {
+            target: AutomationTarget { kind: AutomationTargetKind::MixerPan, index: 3, ..Default::default() },
+            points: CowVector::from_vec(vec![
+                AutomationPoint { tick: 0, value: 0.2, ..Default::default() },
+                AutomationPoint { tick: 8 * PPQ, value: 0.9, ..Default::default() },
+            ]),
+            ..Default::default()
+        });
+        s.playlist.clear();
+        for bar in 0..2 {
+            s.playlist.push(Clip { pattern: 0, start: bar * 4 * PPQ, length: 4 * PPQ, ..Default::default() });
+        }
+        s.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, length: 8 * PPQ, track: 1, ..Default::default() });
+        s.mode = PlayMode::Song;
+
+        let plan = |song: &Song, t: i32| plan_stem_tap(song, t, &[], &[], 48000.0, StemPlanInputs::default());
+        for t in 1..=7 {
+            assert!(plan(&s, t).ok, "insert {t}: {}", plan(&s, t).why);
+        }
+        // the synth's compressor listens to the kick: its stem render plays the kick unheard, from the synth's insert alone
+        assert_eq!(plan(&s, 5).inputs.len(), 1);
+        assert_eq!(plan(&s, 5).inputs[0].track, 5);
+        let keyed = Song::make_bounce_song(&s, 5);
+        assert!(keyed.mixer[1].solo && !keyed.mixer[1].to_master && keyed.mixer[1].sends.is_empty());
+        assert!(!Song::make_bounce_song(&s, 2).mixer[1].solo);
+        assert!(!plan(&s, 0).ok && !plan(&s, 8).ok);
+        // insert 1's stem: itself, at 0 dB, delayed to the Master's alignment (5 ms of insert 4's latency, at 48 kHz)
+        let one = plan(&s, 1);
+        assert_eq!(one.inputs.len(), 1);
+        assert_eq!((one.inputs[0].track, one.inputs[0].level, one.inputs[0].delay), (1, 1.0, 240));
+        assert_eq!(one.latency, 240);
+        // the bus: its own output and insert 4's, which feeds it and goes to the Master too
+        let bus = plan(&s, 6);
+        assert_eq!(bus.inputs.len(), 2);
+        assert!(bus.inputs.iter().any(|i| i.track == 4 && i.level == 0.8));
+        // insert 2 goes only to the bus: its stem render sends it to the Master at 0 dB
+        assert_eq!(plan(&s, 2).inputs.len(), 1);
+        assert_eq!(plan(&s, 2).inputs[0].track, 2);
+
+        // what makes a stem need its own render
+        let mut muted = s.clone();
+        muted.mixer.edit()[1].muted = true;
+        assert!(!plan(&muted, 1).ok && plan(&muted, 2).ok);
+        let mut soloed = s.clone();
+        soloed.mixer.edit()[3].solo = true;
+        assert!(!plan(&soloed, 1).ok);
+        let mut master_auto = s.clone();
+        master_auto.automations[0].target = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 0, ..Default::default() };
+        assert!(!plan(&master_auto, 1).ok);
+        master_auto.automations.push(s.automations[0].clone());
+        assert!(plan(&master_auto, 1).ok);
+        let mut route_auto = s.clone();
+        route_auto.automations[0].target = AutomationTarget { kind: AutomationTargetKind::MixerSend, index: 1, slot: 0, param: 0 };
+        assert!(!plan(&route_auto, 1).ok && plan(&route_auto, 3).ok);
+        let mut peak_ctl = s.clone();
+        peak_ctl.mixer.edit()[3].effects.push(EffectSlot { kind: EffectKind::PeakController, ..Default::default() });
+        assert!(!plan(&peak_ctl, 1).ok);
+        let mut sources = s.clone();
+        sources.mixer.edit()[6].solo_sources = false;
+        assert!(!plan(&sources, 6).ok);
     }
 
     #[test]
@@ -1330,6 +1509,19 @@ mod tests {
         }
         assert_eq!(at, song.song_length());
 
+        // what lies before the first marker is its own section
+        let mut late = song.clone();
+        late.markers().retain(|m| m.tick != 0);
+        let late_sections = marker_sections(&late);
+        assert_eq!(late_sections.len(), 4);
+        assert_eq!(late_sections[0], Section { name: "Start".into(), start: 0, end: 2 * bar });
+        assert_eq!(late_sections[1].name, "Verse");
+        // no markers: nothing to split by
+        let mut plain = song.clone();
+        plain.markers().clear();
+        assert!(marker_sections(&plain).is_empty());
+        assert!(marker_sections(&Song::default()).is_empty());
+
         let mut o = Options::default();
         o.sections = true;
         o.loops = 3;
@@ -1340,14 +1532,19 @@ mod tests {
         for section in marker_sections(&song) {
             let part = make_section_song(&song, &section);
             assert!(has_selection(&part));
+            assert_eq!((part.loop_start, part.loop_end), (section.start, section.end));
             let (render, music, one) = make_render_song(&part, &each, 0);
             assert_eq!(music, section.end - section.start);
             assert_eq!(one, music);
             assert_eq!(render.song_length(), music);
             total += music;
+            assert_eq!(part.playlist, song.playlist);
+            assert_eq!(part.channels, song.channels);
         }
         assert_eq!(total, 8 * bar);
 
+        // not split: the option off (the default), another range, the Master export, or a song without markers
+        assert!(!Options::default().sections && !exports_sections(&song, &Options::default()));
         let mut pattern = o.clone();
         pattern.range = Range::Pattern;
         assert!(!exports_sections(&song, &pattern));
@@ -1356,6 +1553,49 @@ mod tests {
         assert!(!exports_sections(&song, &master));
         song.markers().clear();
         assert!(!exports_sections(&song, &o));
+    }
+
+    // Port of tests/ExportSections190apTests.inc (file names and counts).
+    #[test]
+    fn exportsections190ap_file_names_and_counts() {
+        use lynx_core::song::meter::PPQ;
+        assert_eq!(section_base_name("Song", 1, 4, "Intro"), "Song - 01 Intro");
+        assert_eq!(section_base_name("Song", 4, 4, "Drop: A/B?"), "Song - 04 Drop_ A_B_");
+        assert_eq!(section_base_name("Song", 12, 12, "  Outro. "), "Song - 12 Outro");
+        assert_eq!(section_base_name("Song", 7, 120, "x"), "Song - 007 x");
+        assert_eq!(section_base_name("Song", 2, 3, ""), "Song - 02");
+        assert_eq!(crate::export_options::stem_file_name(&section_base_name("Song", 2, 4, "Verse"), 3, "Bass", ".wav"), "Song - 02 Verse - 3 Bass.wav");
+
+        let bar = PPQ * 4;
+        let mut song = Song::make_default();
+        song.mode = PlayMode::Song;
+        song.playlist.clear();
+        song.playlist.push(Clip { pattern: 0, start: 0, length: 8 * bar, ..Default::default() });
+        for (bar_no, name, action, numerator) in [
+            (1, "Intro", Marker::NONE, 0),
+            (3, "Verse", Marker::NONE, 0),
+            (4, "3/4", Marker::TIME_SIGNATURE, 3),
+            (5, "", Marker::NONE, 0),
+            (7, "Drop: A/B?", Marker::NONE, 0),
+            (7, "Second marker at the drop", Marker::NONE, 0),
+            (20, "After the end", Marker::NONE, 0),
+        ] {
+            song.markers().push(Marker { tick: (bar_no - 1) * bar, name: name.into(), action, numerator, ..Default::default() });
+        }
+        let o = Options::default();
+        assert_eq!(file_count(&song, &o, &[]), 1);
+        let mut o = Options::default();
+        o.sections = true;
+        assert_eq!(file_count(&song, &o, &[]), 4);
+        o.more_formats = 1 << crate::export_options::Format::Mp3 as i32;
+        assert_eq!(file_count(&song, &o, &[]), 8);
+        o.more_formats = 0;
+        o.stems = Stems::MixerTracks;
+        o.stems_include_master = true;
+        let per_section = stem_tracks(&song).len() as i32 + 1;
+        assert_eq!(file_count(&song, &o, &[]), 4 * per_section);
+        o.sections = false;
+        assert_eq!(file_count(&song, &o, &[]), per_section);
     }
 
     #[test]
@@ -1409,6 +1649,108 @@ mod tests {
         assert!(!spans.is_empty());
     }
 
+    // Port of tests/DialogsTests84.inc (render song ranges, loops and tail).
+    #[test]
+    fn dialogs84_export_render_song_ranges_loops_and_tail() {
+        use lynx_core::song::meter::PPQ;
+        let mut song = Song::make_default();
+        let bar = PPQ * song.beats_per_bar as i64;
+        let a = Clip { pattern: 0, start: 0, length: 2 * bar, ..Default::default() };
+        let b = Clip { start: 3 * bar, track: 1, ..a };
+        song.playlist = Default::default();
+        song.playlist.push(a);
+        song.playlist.push(b);
+        song.loop_start = bar;
+        song.loop_end = 4 * bar;
+
+        let mut o = Options::default();
+        let (whole, music, lp) = make_render_song(&song, &o, 0);
+        assert_eq!((music, lp), (5 * bar, 5 * bar));
+        assert_eq!(whole.mode, PlayMode::Song);
+        assert_eq!(whole.loop_end, 0);
+        assert_eq!(whole.playlist.len(), 2);
+
+        o.range = Range::Selection;
+        let (sel, music, lp) = make_render_song(&song, &o, 0);
+        assert_eq!((music, lp), (3 * bar, 3 * bar));
+        assert_eq!(sel.playlist.len(), 2);
+        assert_eq!((sel.playlist[0].start, sel.playlist[0].length, sel.playlist[0].offset), (0, bar, bar));
+        assert_eq!((sel.playlist[1].start, sel.playlist[1].length, sel.playlist[1].offset), (2 * bar, bar, 0));
+
+        o.loops = 3;
+        o.master_effects = false;
+        let (looped, music, lp) = make_render_song(&song, &o, 2 * bar);
+        assert_eq!((lp, music), (3 * bar, 9 * bar));
+        assert_eq!(looped.playlist.len(), 7);
+        assert_eq!(looped.playlist[looped.playlist.len() - 1].start, 9 * bar);
+        assert_eq!(looped.patterns[looped.patterns.len() - 1].name, "(tail)");
+        assert!(looped.mixer[0].effects.is_empty() && !song.mixer[0].effects.is_empty());
+
+        o = Options::default();
+        o.range = Range::Pattern;
+        let (pat, music, _) = make_render_song(&song, &o, 0);
+        assert_eq!(pat.playlist.len(), 1);
+        assert_eq!(music, song.patterns[0].effective_length(song.meter()));
+
+        // an empty selection still renders its length (silence)
+        song.playlist.clear();
+        o.range = Range::Selection;
+        let (_, music, _) = make_render_song(&song, &o, 0);
+        assert_eq!(music, 3 * bar);
+        song.loop_end = 0;
+        assert!(!has_selection(&song));
+    }
+
+    // Port of tests/DialogsTests84.inc (stem tracks, channels and names).
+    #[test]
+    fn dialogs84_export_stems_tracks_channels_and_names() {
+        use crate::export_options::stem_file_name;
+        use lynx_core::song::meter::PPQ;
+        let mut song = Song::make_default();
+        song.set_route(5, 7, true, 0.5);
+        assert_eq!(stem_tracks(&song), vec![1, 2, 3, 4, 5, 7]);
+
+        let c = Clip { pattern: 0, length: PPQ * 4, ..Default::default() };
+        song.playlist.push(c);
+        let channels = stem_channels(&song, Range::Song);
+        let mut with_notes: Vec<i32> = song.patterns[0].notes.iter().map(|n| n.channel).collect();
+        with_notes.sort_unstable();
+        with_notes.dedup();
+        assert_eq!(channels, with_notes);
+        song.playlist.edit()[0].muted = true;
+        assert!(stem_channels(&song, Range::Song).is_empty());
+        assert_eq!(stem_channels(&song, Range::Pattern).len(), with_notes.len());
+
+        let solo = make_channel_stem_song(&song, 1, false);
+        assert!(!solo.channels[1].muted && solo.channels[0].muted && solo.channels[4].muted);
+        assert_eq!(stem_file_name("Night", 3, "Lead: \"hi\"/2", ".wav"), "Night - 3 Lead_ _hi__2.wav");
+        assert!(stem_file_name("Night", 1, " ..", ".mp3") == "Night - 1 .mp3" || stem_file_name("Night", 1, "", ".mp3") == "Night - 1.mp3");
+    }
+
+    // Port of tests/DialogsTests84.inc (export dither without noise shaping).
+    #[test]
+    fn dialogs84_export_dither_without_noise_shaping() {
+        use lynx_dsp::dither::Dither;
+        let mut shaped = Dither::new(16, true);
+        let mut flat = Dither::new(16, false);
+        let source = |i: usize| 0.25f32 * (i as f64 * 0.05).sin() as f32;
+        let mut a: Vec<f32> = (0..4096).map(source).collect();
+        let mut b = a.clone();
+        let n = a.len();
+        shaped.process(&mut a, n, 0);
+        flat.process(&mut b, n, 0);
+        let mut e = 0.0f64;
+        for (i, value) in b.iter().enumerate() {
+            let error = (*value - flat.writer_bias()) as f64 - 0.25 * (i as f64 * 0.05).sin();
+            e = e.max(error.abs());
+        }
+        assert!(e <= 1.5 / 32768.0); // plain TPDF: at most 1.5 LSB away
+        assert_ne!(a, b);
+        // both land on the 16-bit grid
+        let steps = (b[100] - flat.writer_bias()) * 32768.0;
+        assert!((steps - steps.round()).abs() < 1e-3);
+    }
+
     #[test]
     fn render_song_repeats_and_tail() {
         let mut s = Song::default();
@@ -1424,5 +1766,363 @@ mod tests {
         assert_eq!(one, music / 2);
         assert!(render.playlist.iter().any(|c| c.start >= music));
         assert!(render.playlist.iter().any(|c| c.start == music));
+    }
+
+    // Port of tests/Small190ghTests.inc (B7: inserts fed only by extra outputs get a stem).
+    #[test]
+    fn small190gh_inserts_fed_only_by_extra_outputs_get_a_stem() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::channel::{ChannelDef, InstrumentKind, PluginRef};
+        use lynx_core::song::meter::MAX_MIXER_TRACKS;
+        use lynx_core::song::mixer::fruity_send_target;
+        use lynx_core::song::values::PluginOutputRoute;
+        let mut s = Song::make_default();
+        s.mixer = CowVector::from_vec(Song::default_mixer(12));
+        for c in s.channels.edit() {
+            c.mixer_track = 1;
+        }
+        assert_eq!(stem_tracks(&s), vec![1]);
+
+        // a hosted multi-output instrument on insert 5: output 2 to insert 6 (+1), output 3 inactive (+2 off)
+        let mut multi = ChannelDef { instrument: InstrumentKind::Plugin, mixer_track: 5, ..Default::default() };
+        multi.plugin = PluginRef {
+            name: "Multi out drums".into(),
+            outputs: vec![
+                PluginOutputRoute::default(),
+                PluginOutputRoute { offset: 1, active: 1 },
+                PluginOutputRoute { offset: 2, active: 0 },
+            ],
+            process_inactive: false,
+            ..Default::default()
+        };
+        s.channels.push(multi);
+        // a Fruity Send on insert 1 to insert 8
+        let mut send = EffectSlot { kind: EffectKind::FruitySend, ..Default::default() };
+        send.params[3] = 8.0 / (MAX_MIXER_TRACKS - 1) as f32;
+        s.mixer.edit()[1].effects.push(send);
+        assert_eq!(fruity_send_target(&s.mixer[1].effects[0]), 8);
+        // a generator Patcher's extra output to insert 10
+        let mut patch = ChannelDef { instrument: InstrumentKind::Patcher, mixer_track: 9, ..Default::default() };
+        patch.patcher.output_tracks = vec![10];
+        s.channels.push(patch);
+
+        assert_eq!(stem_tracks(&s), vec![1, 5, 6, 8, 9, 10]);
+        // "Process inactive inputs and outputs" on: the inactive output plays on insert 7 too
+        let multi_index = s.channels.size() - 2;
+        s.channels.edit()[multi_index].plugin.process_inactive = true;
+        assert_eq!(stem_tracks(&s), vec![1, 5, 6, 7, 8, 9, 10]);
+    }
+
+    // Port of the export part of tests/QuickWins190vtTests.inc (QW-F10: FL's "Current" box).
+    // --- properties: deterministic seeds, bounded generators -------------------------------------
+
+    use crate::test_support::Rng;
+
+    fn random_marker(r: &mut Rng, end: i64) -> Marker {
+        let action = r.pick(&[
+            Marker::NONE,
+            Marker::NONE,
+            Marker::NONE,
+            Marker::MARKER_LOOP,
+            Marker::MARKER_SKIP,
+            Marker::MARKER_PAUSE,
+            Marker::START,
+            Marker::TIME_SIGNATURE,
+            Marker::KEY_SCALE,
+        ]);
+        Marker {
+            tick: r.range(-20, end as i32 + 20) as i64,
+            name: if r.yes(50) { String::new() } else { format!("M{}", r.below(100)) },
+            action,
+            numerator: if r.yes(20) { r.range(1, 9) } else { 0 },
+            denominator: r.pick(&[0, 3, 4, 8]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn properties_marker_sections_cover_the_song_once() {
+        use lynx_core::song::project::SongSection;
+        for seed in [4u64, 21, 0x51CC] {
+            let mut r = Rng::new(seed);
+            for _ in 0..120 {
+                let end = r.range(1, 2000) as i64;
+                let mut song = Song::default();
+                song.playlist.push(Clip { pattern: 0, start: 0, length: end, ..Default::default() });
+                assert_eq!(song.song_length(), end);
+                for _ in 0..r.below(9) {
+                    song.markers().push(random_marker(&mut r, end));
+                }
+
+                let mut cuts: Vec<i64> = song
+                    .markers_ref()
+                    .iter()
+                    .filter(|m| m.action == Marker::NONE && !m.is_signature() && m.tick >= 0 && m.tick < end)
+                    .map(|m| m.tick)
+                    .collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                let sections = marker_sections(&song);
+                if cuts.is_empty() {
+                    assert!(sections.is_empty(), "seed {seed}");
+                } else {
+                    let mut boundaries = cuts.clone();
+                    if boundaries[0] > 0 {
+                        boundaries.insert(0, 0);
+                    }
+                    assert_eq!(sections.iter().map(|s| s.start).collect::<Vec<_>>(), boundaries);
+                    assert_eq!(sections.first().unwrap().start, 0);
+                    assert_eq!(sections.last().unwrap().end, end);
+                    let mut at = 0;
+                    for section in &sections {
+                        assert_eq!(section.start, at);
+                        assert!(section.end > section.start, "empty section {:?}", section);
+                        assert!(!section.name.is_empty());
+                        at = section.end;
+                    }
+                    assert_eq!(at, end);
+                }
+
+                // the Sections lane: only positive lengths, in order, named
+                for _ in 0..r.below(6) {
+                    song.sections().push(SongSection {
+                        start: r.range(0, end as i32) as i64,
+                        length: r.range(-5, end as i32) as i64,
+                        name: if r.yes(50) { String::new() } else { format!("S{}", r.below(10)) },
+                        ..Default::default()
+                    });
+                }
+                let lane: Vec<_> = song.sections_ref().iter().filter(|s| s.length > 0).cloned().collect();
+                let lane_out = lane_sections(&song);
+                assert_eq!(lane_out.len(), lane.len());
+                for (i, (got, src)) in lane_out.iter().zip(&lane).enumerate() {
+                    assert_eq!((got.start, got.end), (src.start, src.end()));
+                    assert!(got.end > got.start);
+                    assert_eq!(
+                        got.name,
+                        if src.name.is_empty() { format!("Section {}", i + 1) } else { src.name.clone() }
+                    );
+                }
+
+                let mut o = Options::default();
+                assert!(export_sections(&song, &o).is_empty());
+                o.sections = true;
+                assert_eq!(export_sections(&song, &o), marker_sections(&song));
+                o.song_sections = true;
+                assert_eq!(export_sections(&song, &o), lane_sections(&song));
+                assert_eq!(exports_sections(&song, &o), o.range == Range::Song && !o.master && !lane.is_empty());
+                o.range = Range::Selection;
+                assert!(!exports_sections(&song, &o));
+            }
+        }
+    }
+
+    fn random_effect(r: &mut Rng, n: i32) -> EffectSlot {
+        match r.below(6) {
+            0 => EffectSlot { kind: EffectKind::Delay, ..Default::default() },
+            1 => {
+                let mut e = EffectSlot { kind: EffectKind::Compressor, ..Default::default() };
+                e.sidechain = r.range(-1, n - 1);
+                e.sidechain2 = r.range(-1, n - 1);
+                e
+            }
+            2 => EffectSlot { kind: EffectKind::Eq, ..Default::default() },
+            3 => EffectSlot { kind: EffectKind::PeakController, ..Default::default() },
+            4 => EffectSlot { kind: EffectKind::HardwareInsert, ..Default::default() },
+            _ => {
+                let mut e = EffectSlot { kind: EffectKind::Patcher, ..Default::default() };
+                for _ in 0..r.below(3) {
+                    let mut node = lynx_core::song::mixer::PatchNode::default();
+                    node.generator = r.yes(30);
+                    node.effect.kind = r.pick(&[
+                        EffectKind::Delay,
+                        EffectKind::PeakController,
+                        EffectKind::HardwareInsert,
+                        EffectKind::Patcher,
+                    ]);
+                    e.patcher.nodes.push(node);
+                }
+                e
+            }
+        }
+    }
+
+    fn random_stem_song(r: &mut Rng) -> Song {
+        use lynx_core::song::automation::{Automation, AutomationTarget, AutomationTargetKind};
+        use lynx_core::song::channel::ChannelDef;
+        use lynx_core::song::mixer::Vca;
+        use lynx_core::song::values::MixerSend;
+        let n = r.range(2, 6);
+        let mut song = Song::default();
+        song.mixer.resize(n as usize, Default::default());
+        let channel_count = r.below(5);
+        for _ in 0..channel_count {
+            song.channels.push(ChannelDef {
+                mixer_track: r.range(0, n - 1),
+                muted: r.yes(10),
+                ..Default::default()
+            });
+        }
+        for t in 0..n {
+            let m = &mut song.mixer.edit()[t as usize];
+            m.muted = r.yes(10);
+            m.solo = r.yes(8);
+            m.to_master = r.yes(60);
+            m.master_level = r.unit() as f32;
+            m.current = r.yes(15);
+            if r.yes(30) {
+                m.effects.push(random_effect(r, n));
+            }
+            for _ in 0..r.below(3) {
+                m.sends.push(MixerSend {
+                    target: r.range(0, n - 1),
+                    level: r.unit() as f32,
+                    pre: r.yes(50),
+                });
+            }
+        }
+        for src in 1..n {
+            for dst in 1..n {
+                if src != dst && r.yes(8) {
+                    song.set_route(src, dst, true, r.unit() as f32);
+                }
+            }
+        }
+        for _ in 0..r.below(4) {
+            let target = match r.below(4) {
+                0 => AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: r.range(0, n - 1), ..Default::default() },
+                1 => AutomationTarget { kind: AutomationTargetKind::MixerPan, index: r.range(0, n - 1), ..Default::default() },
+                2 => AutomationTarget { kind: AutomationTargetKind::MixerSend, index: r.range(1, n - 1), slot: 0, ..Default::default() },
+                _ => AutomationTarget {
+                    kind: AutomationTargetKind::ChannelVolume,
+                    index: r.range(0, channel_count.max(1) as i32 - 1),
+                    ..Default::default()
+                },
+            };
+            song.automations.push(Automation { target, ..Default::default() });
+        }
+        for _ in 0..r.below(3) {
+            let mut vca = Vca::default();
+            vca.muted = r.yes(50);
+            vca.parent = r.range(-1, 2);
+            for _ in 0..r.below(3) {
+                vca.members.push(r.range(0, n - 1));
+            }
+            song.vcas.push(vca);
+        }
+        song
+    }
+
+    // Iss158Tests.inc `iss158_midi_export_writes_what_plays`: with the takeover on, only the
+    // inner clip's beats (bars 2-4) come from the pattern after bar 2 — 16 key-72 notes, not
+    // the outer clip's 32; off, both clips write (32 + 8).
+    #[test]
+    fn iss158_midi_export_writes_what_plays() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::note::Note;
+        use lynx_core::song::pattern::Pattern;
+        let bar = 4 * PPQ;
+        let mut song = Song::default();
+        song.mode = PlayMode::Song;
+        song.pattern_clip_takeover = true;
+        let mut p = Pattern::default();
+        p.notes.push(Note { start: 0, length: 8 * bar, channel: 0, key: 60, ..Default::default() });
+        for b in 0..32 {
+            p.notes.push(Note { start: b * PPQ, length: PPQ / 4, channel: 1, key: 72, ..Default::default() });
+        }
+        song.patterns.push(p);
+        song.playlist.push(Clip { pattern: 0, start: 0, length: 8 * bar, ..Default::default() });
+        song.playlist.push(Clip { pattern: 0, start: 2 * bar, length: 2 * bar, ..Default::default() });
+        let beats = midi_export_notes(&song).iter().filter(|n| n.key == 72).count();
+        assert_eq!(beats, 16);
+        song.pattern_clip_takeover = false;
+        let all = midi_export_notes(&song).iter().filter(|n| n.key == 72).count();
+        assert_eq!(all, 32 + 8);
+    }
+
+    #[test]
+    fn properties_stem_plan_refusals_have_reasons_and_accepted_inputs_are_unique() {
+        for seed in [2u64, 17, 0x5EED] {
+            let mut r = Rng::new(seed);
+            for _ in 0..40 {
+                let song = random_stem_song(&mut r);
+                let n = song.mixer.size() as i32;
+                // the stem list: inserts only, each once, in mixer order
+                let tracks = stem_tracks(&song);
+                assert!(tracks.iter().all(|t| *t > 0 && *t < n), "{tracks:?}");
+                assert!(tracks.windows(2).all(|w| w[0] < w[1]), "{tracks:?}");
+                let only: Vec<i32> = (0..r.below(8)).map(|_| r.range(-1, n)).collect();
+                // (an empty `only` means stem_tracks, per the C++)
+                let mut want: Vec<i32> = if only.is_empty() {
+                    tracks.clone()
+                } else {
+                    only.iter().copied().filter(|t| *t > 0 && *t < n).collect()
+                };
+                want.sort_unstable();
+                want.dedup();
+                assert_eq!(stem_tracks_only(&song, &only), want);
+                assert_eq!(stem_tracks_only(&song, &[]), tracks);
+                for track in 0..=n {
+                    let inputs = if r.yes(40) {
+                        StemPlanInputs { standins_present: true }
+                    } else {
+                        StemPlanInputs::default()
+                    };
+                    let plan = plan_stem_tap(&song, track, &[], &[], 48000.0, inputs);
+                    assert_eq!(plan.ok, plan.why.is_empty(), "seed {seed} track {track}: {:?}", plan.why);
+                    if track <= 0 || track >= n {
+                        assert!(!plan.ok);
+                        assert_eq!(plan.why, "not an insert");
+                        continue;
+                    }
+                    if plan.ok {
+                        let mut seen = BTreeSet::new();
+                        for input in &plan.inputs {
+                            assert!(input.track > 0 && input.track < n, "input {} out of range", input.track);
+                            assert!(seen.insert(input.track), "track {track}: insert {} appears twice", input.track);
+                            assert!(input.level.is_finite(), "level {}", input.level);
+                            assert!(input.delay >= 0, "delay {}", input.delay);
+                        }
+                        assert!(plan.latency >= 0, "latency {}", plan.latency);
+                    } else {
+                        assert!(!plan.why.is_empty());
+                        assert!(plan.inputs.is_empty(), "a refusal must not carry taps");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quickwins190vt_current_stem_and_effect_order() {
+        use lynx_core::song::mixerops::add_current_track;
+        let mut o = Options::default();
+        assert!(!o.stems_include_current);
+        o.stems = Stems::MixerTracks;
+        o.stems_include_current = true;
+        assert!(crate::export_options::from_text(&crate::export_options::to_text(&o)).stems_include_current);
+        assert!(!crate::export_options::from_text("stems=1\n").stems_include_current);
+        let mut song = Song::make_default();
+        assert!(!includes_current_stem(&song, &o)); // (no Current track)
+        let c = add_current_track(&mut song);
+        assert!(c > 0);
+        song.mixer.edit()[c as usize].effects.push(EffectSlot { kind: EffectKind::Delay, ..Default::default() });
+        song.mixer.edit()[2].effects.clear();
+        song.mixer.edit()[2].effects.push(EffectSlot { kind: EffectKind::Eq, ..Default::default() });
+        assert!(includes_current_stem(&song, &o));
+        let mut channels = o.clone();
+        channels.stems = Stems::Channels;
+        assert!(!includes_current_stem(&song, &channels));
+        // the source's own effects, then the Current track's
+        let stem = current_stem_song(&song, 2);
+        assert_eq!(stem.mixer[2].effects.size(), 2);
+        assert_eq!(stem.mixer[2].effects[0].kind, EffectKind::Eq);
+        assert_eq!(stem.mixer[2].effects[1].kind, EffectKind::Delay);
+        // (the Current track itself selected: the Master is its source)
+        let master = current_stem_song(&song, c);
+        assert!(!master.mixer[0].effects.is_empty());
+        let last = master.mixer[0].effects.size() - 1;
+        assert_eq!(master.mixer[0].effects[last].kind, EffectKind::Delay);
+        assert!(master.mixer[c as usize].effects.is_empty());
     }
 }

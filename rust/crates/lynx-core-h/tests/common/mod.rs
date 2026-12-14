@@ -5,6 +5,27 @@
 use lynx_core::song::note::Note;
 use lynx_core_h::midi_tools::{Notes, PPQ};
 
+// A tiny deterministic generator, so the property tests run fixed sequences rather than random ones.
+pub struct Lcg(u64);
+
+impl Lcg {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub fn next(&mut self) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) as u32
+    }
+
+    pub fn below(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+}
+
 // Live's saved note: "time, key, length, velocity" in beats and 1..127
 pub type Live = (f64, i32, f64, f64);
 

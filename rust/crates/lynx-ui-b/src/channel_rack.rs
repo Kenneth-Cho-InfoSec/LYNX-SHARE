@@ -7,7 +7,11 @@ use crate::render::RenderHost;
 use crate::rack::{automation, filter, group, layout, loops, selection::ChannelSelection, zip};
 use lynx_core::song::channel::ChannelDef;
 use lynx_core::song::meter::Meter;
-use lynx_core::song::rackops::{clone_channel, move_channels, remove_channels};
+use lynx_core::song::rackops::{
+    channel_sort_order, clear_channel_steps, clone_channel, copy_channel_steps, fill_every_steps,
+    move_channels, paste_channel_steps, pattern_steps, permute_channels, remove_channels, rotate_steps,
+    unused_channels, ChannelSort, ChannelStepsClipboard,
+};
 use lynx_core::song::Song;
 
 pub const ROW_HEIGHT: i32 = 30;
@@ -126,6 +130,8 @@ pub struct ChannelRack {
     pub auto_before: Vec<i32>,
     pub width: i32,
     pub height: i32,
+    /// Ctrl+C / Ctrl+X on the selected channels' steps, pasted with Ctrl+V.
+    pub step_clipboard: ChannelStepsClipboard,
     /// The graph lane's row, cached by `update_size` (row_y runs without the song).
     graph_lane_row: i32,
     /// Row -> its place among the shown rows, cached by `update_size`.
@@ -175,6 +181,7 @@ impl Default for ChannelRack {
             auto_before: Vec::new(),
             width: 0,
             height: 0,
+            step_clipboard: ChannelStepsClipboard::default(),
             graph_lane_row: -1,
             visible_index_of: Vec::new(),
             loop_column: false,
@@ -827,6 +834,82 @@ impl ChannelRack {
         }
     }
 
+    /// Ctrl+C: the selected channels' steps (from the first selected channel).
+    pub fn copy_selected(&mut self, song: &Song) {
+        if song.patterns.is_empty() {
+            self.step_clipboard = ChannelStepsClipboard::default();
+            return;
+        }
+        let rows = self.selection.rows.clone();
+        self.step_clipboard = copy_channel_steps(song.active_pattern(), &rows, song.channels.size() as i32);
+    }
+
+    /// Ctrl+X: copy, then take the notes away (the loop points stay). False when there was nothing to cut.
+    pub fn cut_selected(&mut self, song: &mut Song) -> bool {
+        self.copy_selected(song);
+        if song.patterns.is_empty() {
+            return false;
+        }
+        let rows = self.selection.rows.clone();
+        clear_channel_steps(song.active_pattern_mut(), &rows)
+    }
+
+    /// Ctrl+V: the clipboard from the first selected channel; a copied-but-empty slot clears its target.
+    pub fn paste_selected(&mut self, song: &mut Song) -> bool {
+        if self.step_clipboard.empty() || self.selection.rows.is_empty() || song.patterns.is_empty() {
+            return false;
+        }
+        let rows = self.selection.rows.clone();
+        let clipboard = self.step_clipboard.clone();
+        let count = song.channels.size() as i32;
+        paste_channel_steps(song.active_pattern_mut(), &clipboard, &rows, count)
+    }
+
+    /// Rotates every selected channel's steps inside the pattern.
+    pub fn rotate_selected(&mut self, song: &mut Song, steps: i32) {
+        if song.patterns.is_empty() {
+            return;
+        }
+        let rows = self.selection.rows.clone();
+        let length = pattern_steps(song, song.active_pattern());
+        let pattern = song.active_pattern_mut();
+        for row in rows {
+            rotate_steps(pattern, row, steps, length);
+        }
+    }
+
+    /// Fills every selected channel every `every` steps.
+    pub fn fill_selected(&mut self, song: &mut Song, every: i32) {
+        if song.patterns.is_empty() {
+            return;
+        }
+        let rows = self.selection.rows.clone();
+        let count = song.channels.size() as i32;
+        let length = pattern_steps(song, song.active_pattern());
+        let pattern = song.active_pattern_mut();
+        for row in rows {
+            if row >= 0 && row < count {
+                fill_every_steps(pattern, row, every, length, 0);
+            }
+        }
+    }
+
+    /// Sorts the channels and selects the first row (FL's Sort by name / colour / insert / type).
+    pub fn sort_channels(&mut self, song: &mut Song, by: ChannelSort) {
+        let order = channel_sort_order(song, by);
+        permute_channels(song, &order);
+        self.select_rows(song, vec![0], 0);
+    }
+
+    /// Selects the channels no pattern or audio clip uses; empty when every channel is used.
+    pub fn select_unused(&mut self, song: &Song) -> Vec<i32> {
+        let unused = unused_channels(song);
+        if let Some(&first) = unused.first() {
+            self.select_rows(song, unused.clone(), first);
+        }
+        unused
+    }
+
     /// Whether a gesture on `row` acts on every selected channel.
     pub fn acts_on_selection(&self, row: i32, control: group::Control, shift: bool) -> bool {
         group::acts(&self.selection.rows, row, control, shift)
@@ -1102,6 +1185,127 @@ mod tests {
         assert_eq!(r.paint_to(0, 4), Some((0, 4)));
         r.end_paint();
         assert_eq!(r.paint_to(0, 5), None);
+    }
+
+    #[test]
+    fn rack170a_cut_copy_paste_selected_channels() {
+        use lynx_core::song::pattern::{ChannelLoop, Pattern};
+
+        let mut p = Pattern::default();
+        let add = |p: &mut Pattern, channel: i32, start: i64, key: i32| {
+            p.notes.push(lynx_core::song::Note { channel, start, key, ..Default::default() });
+        };
+        add(&mut p, 0, 0, 60);
+        add(&mut p, 1, 96, 60);
+        add(&mut p, 1, 192, 62);
+        add(&mut p, 2, 48, 60);
+        add(&mut p, 3, 0, 60);
+        p.channel_loops.push(ChannelLoop { channel: 1, setting: ChannelLoop::NEXT_BEAT });
+        p.sort_notes();
+
+        let mut song = song_with(&["A", "B", "C", "D", "E"]);
+        song.patterns.clear();
+        song.patterns.push(p.clone());
+        let mut r = ChannelRack::default();
+        r.selection.rows = vec![3, 1];
+
+        // the clipboard runs from the first selected channel; channel 2 was not selected: a gap
+        r.copy_selected(&song);
+        assert_eq!(r.step_clipboard.slots.len(), 4);
+        assert!(r.step_clipboard.slots[0].copied && r.step_clipboard.slots[0].notes.len() == 2);
+        assert!(r.step_clipboard.slots[0].loops && r.step_clipboard.slots[0].loop_setting == ChannelLoop::NEXT_BEAT);
+        assert!(!r.step_clipboard.slots[1].copied && r.step_clipboard.slots[1].notes.is_empty());
+        assert!(r.step_clipboard.slots[2].copied && r.step_clipboard.slots[2].notes.len() == 1);
+        assert!(!r.step_clipboard.slots[3].copied);
+        r.selection.rows.clear();
+        r.copy_selected(&song);
+        assert!(r.step_clipboard.empty());
+
+        // a cut takes the notes away (the loop points stay)
+        let mut cut = song.clone();
+        r.selection.rows = vec![1, 3];
+        assert!(r.cut_selected(&mut cut));
+        assert_eq!(cut.active_pattern().notes.size(), 2);
+        assert_eq!(cut.active_pattern().channel_loops.len(), 1);
+        r.selection.rows = vec![4];
+        assert!(!r.cut_selected(&mut cut));
+
+        // paste at channel 2: slot 0 → channel 2 (its own note replaced, loop added), slot 1 (gap) leaves channel 3,
+        // slot 2 → channel 4; nothing past the last channel
+        r.selection.rows = vec![3, 1];
+        r.copy_selected(&song);
+        let mut pasted = song.clone();
+        r.selection.rows = vec![2];
+        assert!(r.paste_selected(&mut pasted));
+        let count = |p: &Pattern, channel: i32| p.notes.iter().filter(|n| n.channel == channel).count();
+        assert_eq!(count(pasted.active_pattern(), 2), 2);
+        assert_eq!(count(pasted.active_pattern(), 3), 1);
+        assert_eq!(count(pasted.active_pattern(), 4), 1);
+        assert!(pasted.active_pattern().channel_loops.iter().any(|l| l.channel == 2 && l.setting == ChannelLoop::NEXT_BEAT));
+        let starts: Vec<i64> = pasted.active_pattern().notes.iter().map(|n| n.start).collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]));
+
+        // an empty copied slot clears the target; no selection or no clipboard: nothing happens
+        let mut cleared = song.clone();
+        r.selection.rows = vec![4];
+        r.copy_selected(&song);
+        r.selection.rows = vec![0];
+        assert!(r.paste_selected(&mut cleared));
+        assert_eq!(count(cleared.active_pattern(), 0), 0);
+
+        r.selection.rows = vec![3, 1];
+        r.copy_selected(&song);
+        let before = song.clone();
+        r.selection.rows.clear();
+        assert!(!r.paste_selected(&mut song));
+        r.selection.rows = vec![0];
+        r.step_clipboard = ChannelStepsClipboard::default();
+        assert!(!r.paste_selected(&mut song));
+        assert_eq!(song.active_pattern().notes.size(), before.active_pattern().notes.size());
+    }
+
+    #[test]
+    fn rack170a_fill_rotate_sort_and_unused() {
+        use lynx_core::song::pattern::Pattern;
+
+        let mut song = song_with(&["kick", "Bass", "clap", "Arp"]);
+        song.patterns.clear();
+        song.patterns.push(Pattern::default());
+        song.current_pattern = 0;
+        let mut r = ChannelRack::default();
+
+        // fill and rotate act on the selected rows only
+        r.selection.rows = vec![1];
+        r.fill_selected(&mut song, 4);
+        let steps = |p: &Pattern, c: i32| {
+            p.notes.iter().filter(|n| n.channel == c).map(|n| n.start / lynx_core::song::meter::TICKS_PER_STEP).collect::<Vec<_>>()
+        };
+        assert_eq!(steps(song.active_pattern(), 1), vec![0, 4, 8, 12]);
+        assert!(steps(song.active_pattern(), 0).is_empty());
+        r.rotate_selected(&mut song, 1);
+        assert_eq!(steps(song.active_pattern(), 1), vec![1, 5, 9, 13]);
+
+        // sort by name and select the first row
+        song.channels[0].name = "kick".into();
+        song.channels[1].name = "Bass".into();
+        song.channels[2].name = "clap".into();
+        song.channels[3].name = "Arp".into();
+        r.selection.rows = vec![2, 3];
+        r.sort_channels(&mut song, ChannelSort::Name);
+        let names: Vec<&str> = song.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Arp", "Bass", "clap", "kick"]);
+        assert_eq!((r.selection.rows.clone(), r.primary), (vec![0], 0));
+
+        // select unused: a pattern note and an audio clip use channels 1 and 3
+        song.patterns[0].notes.clear();
+        song.patterns[0].notes.push(lynx_core::song::Note { channel: 1, ..Default::default() });
+        let mut clip = lynx_core::song::Clip::default();
+        clip.kind = lynx_core::song::ClipKind::Audio;
+        clip.channel = 3;
+        song.playlist.clear();
+        song.playlist.push(clip);
+        assert_eq!(r.select_unused(&song), vec![0, 2]);
+        assert_eq!((r.selection.rows.clone(), r.primary), (vec![0, 2], 0));
     }
 
     #[test]

@@ -745,6 +745,45 @@ mod tests {
         assert_eq!(song.channels.len(), 2); // the automation channel is not a channel
     }
 
+    // FlpMute182eTests.inc: FL's clip mute reaches every clip kind, not only pattern clips.
+    #[test]
+    fn clip_mute_reaches_pattern_audio_and_automation_clips() {
+        let mut p = project();
+        let mut audio = sample_channel(2, "Vox", "C:\\samples\\vox.wav");
+        audio.channel_type = ChannelType::AudioClip;
+        p.channels.push(audio);
+        let mut auto = sample_channel(3, "Auto", "");
+        auto.channel_type = ChannelType::AutomationClip;
+        auto.automation = vec![flp::AutomationPoint::new(0.0, 0.5, 0.0, 0)];
+        p.channels.push(auto);
+        p.automation_links.push(flp::AutomationLink { channel: 3, target: ControlId::new(0x0000_0010), ..Default::default() });
+        let arr = &mut p.arrangements[0];
+        arr.items[0].flags |= PlaylistItem::MUTED_FLAG; // pattern clip
+        arr.items.push(PlaylistItem {
+            position: 384,
+            length: 384,
+            track: 1,
+            kind: PlaylistItemKind::ChannelClip,
+            index: 2,
+            flags: PlaylistItem::MUTED_FLAG,
+            ..Default::default()
+        });
+        arr.items.push(PlaylistItem {
+            position: 768,
+            length: 384,
+            track: 2,
+            kind: PlaylistItemKind::ChannelClip,
+            index: 3,
+            flags: PlaylistItem::MUTED_FLAG,
+            ..Default::default()
+        });
+        let (song, _) = import_flp(&p, &FlpImportOptions::default());
+        let pattern = song.clips.iter().find(|c| c.kind == ClipKind::Pattern).unwrap();
+        let audio = song.clips.iter().find(|c| c.kind == ClipKind::Audio).unwrap();
+        let automation = song.clips.iter().find(|c| c.kind == ClipKind::Automation).unwrap();
+        assert!(pattern.muted && audio.muted && automation.muted);
+    }
+
     #[test]
     fn write_then_import_round_trip() {
         let p = project();

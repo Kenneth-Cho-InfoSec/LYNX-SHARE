@@ -265,9 +265,9 @@ mod tests {
             }
         }
         assert!(!closed.is_empty());
-        // a capture clears the trail
+        // a capture clears the trail (the captured move's own point starts the new one)
         t.move_to(Point { x: 50.0, y: 50.0 }, ms + 10, true);
-        assert!(t.points().is_empty());
+        assert_eq!(t.points(), &[Point { x: 50.0, y: 50.0 }]);
     }
 
     #[test]

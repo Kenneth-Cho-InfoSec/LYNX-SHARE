@@ -1939,7 +1939,7 @@ fn warp190fm_beats_preserve_grid() {
 #[test]
 fn warp190fm_beats_loop_modes_and_envelope() {
     let input = warp190fm_pieces();
-    let attacks = ts::beats_cuts(&input.left, input.sample_rate, false);
+    let attacks = ts::beats_cuts(&input.left, input.sample_rate, true);
     assert_eq!(attacks.len(), 4);
     let fade = (input.sample_rate * 0.016).round() as i64;
     let a = attacks[1];
@@ -2166,7 +2166,7 @@ fn s190gp_schedule_buckets_same_events() {
         if g.chance(20) {
             song.playlist_tracks.resize(8, PlaylistTrack::default());
             let idx = g.below(8) as usize;
-            song.playlist_tracks.edit()[idx].muted = true;
+            song.playlist_tracks[idx].muted = true;
         }
         let index = make_schedule_index(&song);
         let mut walk = index.clone();

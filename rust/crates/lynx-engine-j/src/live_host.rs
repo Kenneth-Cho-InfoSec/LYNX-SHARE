@@ -524,7 +524,7 @@ mod tests {
             &mut state, &mut host,
             br#"{"op":"project.read","args":{"offset":0,"limit":64}}"#,
         );
-        assert_eq!(read.get("ok").and_then(Json::as_bool), Some(true), "{read}");
+        assert_eq!(read.get("ok").and_then(Json::as_bool), Some(true), "{read:?}");
         let result = read.get("result").unwrap();
         let snapshot_id = result.get("snapshotId").and_then(Json::as_str).unwrap().to_owned();
         let hash = result.get("documentHash").and_then(Json::as_str).unwrap().to_owned();
@@ -535,7 +535,7 @@ mod tests {
             host.stamp
         );
         let edited = crate::remote_control::request(&mut state, &mut host, edit.as_bytes());
-        assert_eq!(edited.get("ok").and_then(Json::as_bool), Some(true), "{edited}");
+        assert_eq!(edited.get("ok").and_then(Json::as_bool), Some(true), "{edited:?}");
         assert_eq!(host.song.bpm, 142.0);
         assert!(host.can_undo());
         // native effect catalog is real registry data

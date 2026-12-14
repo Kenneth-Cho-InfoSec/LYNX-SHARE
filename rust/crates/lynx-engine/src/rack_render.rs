@@ -2046,6 +2046,11 @@ pub struct RackCore {
     pub channel_silent: Vec<u8>,
     pub track_active: Vec<u8>,
     pub tap_active: Vec<u8>,
+    /// scratch for the hardware-output feed's delay lines (the C++ `hwScratch`)
+    pub hw_scratch_l: Vec<f32>,
+    pub hw_scratch_r: Vec<f32>,
+    /// FL's "Bypass track latency compensation › When recording or not playing" was on last block
+    pub pdc_bypass_before: bool,
 }
 
 impl Default for RackCore {
@@ -2061,6 +2066,9 @@ impl Default for RackCore {
             channel_silent: Vec::new(),
             track_active: Vec::new(),
             tap_active: Vec::new(),
+            hw_scratch_l: Vec::new(),
+            hw_scratch_r: Vec::new(),
+            pdc_bypass_before: false,
         }
     }
 }
@@ -2120,6 +2128,45 @@ impl RackCore {
         right: &mut [f32],
         render: &mut dyn FnMut(usize, f32, f32, &mut [f32], &mut [f32]) -> bool,
     ) {
+        self.process_inner(song, graph, None, None, false, None, num_samples, left, right, render);
+    }
+
+    /// `process` with the live-input / hardware-output feed on (RackRenderer with
+    /// `setLiveInput` / `setHardwareOutput`): monitored inserts hear the live input before their
+    /// fader, and each targeted insert's post-fader output also lands in the hardware buses
+    /// (only while `hw.active`, as in the C++). `state` is the snapshot the hw routes were built
+    /// from (`RackState::build`); it is mutated because its delay lines run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_hardware(
+        &mut self,
+        song: &Song,
+        graph: &MixerGraph,
+        state: &mut RackState,
+        num_samples: i32,
+        left: &mut [f32],
+        right: &mut [f32],
+        live: Option<&LiveInput>,
+        playing: bool,
+        hw: Option<&mut HardwareOutput>,
+        render: &mut dyn FnMut(usize, f32, f32, &mut [f32], &mut [f32]) -> bool,
+    ) {
+        self.process_inner(song, graph, Some(state), live, playing, hw, num_samples, left, right, render);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_inner(
+        &mut self,
+        song: &Song,
+        graph: &MixerGraph,
+        mut state: Option<&mut RackState>,
+        live: Option<&LiveInput>,
+        playing: bool,
+        hw: Option<&mut HardwareOutput>,
+        num_samples: i32,
+        left: &mut [f32],
+        right: &mut [f32],
+        render: &mut dyn FnMut(usize, f32, f32, &mut [f32], &mut [f32]) -> bool,
+    ) {
         let n = num_samples.max(0) as usize;
         let ln = n.min(left.len());
         left[..ln].fill(0.0);
@@ -2134,12 +2181,33 @@ impl RackCore {
         if n == 0 || !self.buffers_for(song, num_samples) {
             return;
         }
+        // FL's latency-bypass window (RackRenderer::updatePdcBypass): bypassed while stopped or
+        // recording; returning to compensated empties those tracks' hw delay lines
+        let recording = live.map(|l| l.recording).unwrap_or(false);
+        let bypass_now = state.as_ref().map(|s| s.any_bypass_when_idle && (!playing || recording)).unwrap_or(false);
+        if self.pdc_bypass_before && !bypass_now {
+            if let Some(state) = state.as_mut().map(|s| &mut **s) {
+                let bypassed: Vec<i32> = state.bypass_when_idle.iter().enumerate().filter(|(_, b)| **b != 0).map(|(t, _)| t as i32).collect();
+                for route in state.hw_routes.iter_mut() {
+                    // (the C++ also empties the tracks' send/side lines; those live with the PDC snapshot, not here)
+                    if bypassed.contains(&route.track) {
+                        if let Some(delay) = &mut route.delay {
+                            delay.clear();
+                        }
+                    }
+                }
+            }
+        }
+        self.pdc_bypass_before = bypass_now;
+        let ctx = LiveCtx { live, playing, recording };
+        let mut hw = hw;
+        let has_live = live.is_some();
         let channels = song.channels.size().min(MAX_RENDER_CHANNELS);
         let frames = self.buffers.frames as usize;
         let mut done = 0usize;
         while done < n {
             let chunk = CHUNK_CAPACITY.min(n - done);
-            self.process_chunk(song, graph, channels, chunk, done, render);
+            self.process_chunk(song, graph, channels, chunk, done, state.as_mut().map(|s| &mut **s), has_live.then_some(&ctx), &mut hw, bypass_now, render);
             // this chunk of the Master (track 0) out
             for k in 0..chunk {
                 left[done + k] = self.buffers.mix[k];
@@ -2256,6 +2324,7 @@ impl RackCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_chunk(
         &mut self,
         song: &Song,
@@ -2263,6 +2332,10 @@ impl RackCore {
         channels: usize,
         n: usize,
         offset: usize,
+        state: Option<&mut RackState>,
+        live: Option<&LiveCtx>,
+        hw: &mut Option<&mut HardwareOutput>,
+        bypass_now: bool,
         render: &mut dyn FnMut(usize, f32, f32, &mut [f32], &mut [f32]) -> bool,
     ) {
         for c in 0..channels {
@@ -2273,17 +2346,27 @@ impl RackCore {
         for layer in &layers {
             for &track in layer {
                 if track > 0 && (track as usize) < song.mixer.size() {
-                    self.process_track(song, graph, track, n, offset);
+                    self.process_track(song, graph, track, n, offset, live);
                 }
             }
         }
-        self.process_track(song, graph, 0, n, offset);
+        self.process_track(song, graph, 0, n, offset, live);
+        // 4) inserts with a hardware output target: their post-fader output into the device buses
+        // (RackRenderer::chunkMaster's tail; only while a device plays live)
+        if let Some(state) = state {
+            if let Some(hw_out) = hw.as_mut() {
+                let hw_out: &mut HardwareOutput = &mut **hw_out;
+                if hw_out.active && !state.hw_routes.is_empty() {
+                    self.mix_hardware_outputs(state, hw_out, n, offset, bypass_now);
+                }
+            }
+        }
     }
 
     /// `RackRenderer::processTrack` serially: sum the track's channels, pull its inputs, copy the pre-fader tap,
     /// then glide the fader matrix. Effect-slot DSP and the built-in EQ are the boundary (lynx-fx): slots run
     /// nowhere here, so a track's effects do not sound in this slice — routing into and out of the insert does.
-    fn process_track(&mut self, song: &Song, graph: &MixerGraph, t: i32, n: usize, offset: usize) {
+    fn process_track(&mut self, song: &Song, graph: &MixerGraph, t: i32, n: usize, offset: usize, live: Option<&LiveCtx>) {
         let frames = self.buffers.frames as usize;
         let at = t as usize * 2 * frames;
         self.buffers.mix[at..at + 2 * frames].fill(0.0);
@@ -2325,6 +2408,10 @@ impl RackCore {
         self.sum_channels_into(song, t, channels, n);
         // pullInputs: sends and taps into this insert (PDC delay lines are the snapshot's; here direct)
         self.pull_inputs(graph, t, n);
+        // mixLiveInputTrack: the insert's external input, before the fader (the Master's too)
+        if let Some(ctx) = live {
+            self.mix_live_input_track(song, t, n, offset, ctx);
+        }
         // pre-fader send tap: the signal before the fader, the mute ramping at the fader's step
         let pre_tap = graph.pre_tap.get(t as usize).copied().unwrap_or(-1);
         let pre_target = if silent { 0.0 } else { 1.0 };
@@ -2389,6 +2476,643 @@ impl RackCore {
             done += n;
         }
         (left, right)
+    }
+}
+
+// --- cut groups (RackRenderer.cpp `RackState::build`'s flCutsIt / cutTargets) ----------------------------------------
+
+/// Whether FL's cut groups cut this instrument kind. FL's native generators and hosted plugins are not cut
+/// (their renders with and without "cut itself" are the same); every other kind is.
+pub fn fl_cuts_it(kind: InstrumentKind) -> bool {
+    use InstrumentKind::*;
+    !matches!(
+        kind,
+        Sakura
+            | Drumpad
+            | Boobass
+            | Drumsynth
+            | Harmless
+            | Sytrus
+            | Harmor
+            | Gms
+            | Morphine
+            | Ogun
+            | Minisynth
+            | Dx10
+            | Kepler
+            | KeplerExo
+            | Poizone
+            | Fruitkick
+            | Bassdrum
+            | Toxic
+            | Threeosc
+            | Autogun
+            | Transistorbass
+            | Simsynth
+            | Plucked
+            | Beepmap
+            | Sawer
+            | Flkeys
+            | Granulizer
+            | Drumaxx
+            | Slayer
+            | Directwave
+            | Wavetraveller
+            | Slicex
+            | Fpc // (its pads have their own cut groups, inside)
+            | Plugin
+    )
+}
+
+/// `RackState::cutTargets`: per channel, the channels it cuts when it plays
+/// (`cutBy == its cutGroup`, FL cutting the target, a pad sparing itself with `cut_others_only`).
+pub fn cut_targets(song: &Song) -> Vec<Vec<i32>> {
+    let channels = &song.channels;
+    let mut targets = vec![Vec::new(); channels.size()];
+    for c in 0..channels.size() {
+        if channels[c].cut_group <= 0 {
+            continue;
+        }
+        for d in 0..channels.size() {
+            if channels[d].cut_by == channels[c].cut_group
+                && fl_cuts_it(channels[d].instrument)
+                && !(d == c && channels[c].cut_others_only)
+            {
+                targets[c].push(d as i32);
+            }
+        }
+    }
+    targets
+}
+
+/// `RackState::hasCutGroups`: any channel cuts another.
+pub fn has_cut_groups(song: &Song) -> bool {
+    cut_targets(song).iter().any(|t| !t.is_empty())
+}
+
+// --- automation values read by the process core (RackRenderer::automated / automationValueForCheck / channelKnobCents) --
+
+/// `RackState::maxAutomations`: automation slots a renderer holds values for.
+pub const MAX_AUTOMATIONS: usize = 1024;
+
+/// `RackRenderer::automated`: the slot's evaluated value, or `base` (no slot, unevaluated or out of range).
+pub fn automated(automation_values: &[f32], automation: i32, base: f32) -> f32 {
+    if automation < 0 {
+        return base;
+    }
+    match automation_values.get(automation as usize) {
+        Some(&v) if !v.is_nan() => v,
+        _ => base,
+    }
+}
+
+/// `RackRenderer::automationValueForCheck`: the slot's value, NaN outside the slot table.
+pub fn automation_value_for_check(automation_values: &[f32], slot: i32) -> f32 {
+    if slot >= 0 && (slot as usize) < MAX_AUTOMATIONS {
+        automation_values.get(slot as usize).copied().unwrap_or(f32::NAN)
+    } else {
+        f32::NAN
+    }
+}
+
+/// `RackRenderer::channelKnobCents`: the pitch knob in cents, from the pitch automation when it has a value.
+pub fn channel_knob_cents(
+    song: &Song,
+    channel: usize,
+    pitch_auto_slot: i32,
+    has_automation: bool,
+    automation_values: &[f32],
+) -> f32 {
+    let Some(c) = song.channels.get(channel) else { return 0.0 };
+    if has_automation && pitch_auto_slot >= 0 {
+        if let Some(&v) = automation_values.get(pitch_auto_slot as usize) {
+            if !v.is_nan() {
+                let shift = lynx_core::song::channel_pitch_shift(c);
+                let semis = lynx_core::song::channel_pitch_semitones(v);
+                return (shift + semis) * 100.0;
+            }
+        }
+    }
+    c.sampler.pitch * 100.0
+}
+
+// --- render taps (RackRenderer.h `RenderTaps`, RackRenderer.cpp `copyToRenderTap`) ------------------------------------
+
+/// FL's "Split mixer tracks" taps: each wanted insert's post-fader output at its place in the block
+/// (index 0 = the Master's own input, before its routes arrive).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RenderTaps {
+    pub capacity: i32, // samples per block
+    pub wanted: Vec<u8>, // [track]
+    pub data: Vec<Vec<f32>>, // [track]: left (capacity samples) then right
+}
+
+impl RenderTaps {
+    pub fn new(capacity: i32, tracks: usize) -> Self {
+        let capacity = capacity.max(0);
+        Self { capacity, wanted: vec![0; tracks], data: vec![vec![0.0; capacity as usize * 2]; tracks] }
+    }
+
+    pub fn wants(&self, t: i32) -> bool {
+        t >= 0 && (t as usize) < self.wanted.len() && self.wanted[t as usize] != 0
+    }
+
+    pub fn left(&mut self, t: i32) -> Option<&mut [f32]> {
+        let at = t as usize;
+        let cap = self.capacity.max(0) as usize;
+        self.data.get_mut(at).map(|d| &mut d[..cap])
+    }
+
+    pub fn right(&mut self, t: i32) -> Option<&mut [f32]> {
+        let at = t as usize;
+        let cap = self.capacity.max(0) as usize;
+        self.data.get_mut(at).map(|d| &mut d[cap..cap * 2])
+    }
+}
+
+/// `RackRenderer::copyToRenderTap`: copies one block of a wanted insert into its tap
+/// (nothing wanted, or the block does not fit the tap's capacity).
+pub fn copy_to_render_tap(taps: &mut RenderTaps, t: i32, l: &[f32], r: &[f32], offset: i32) {
+    let n = l.len().min(r.len());
+    if !taps.wants(t) || offset < 0 || offset as usize + n > taps.capacity.max(0) as usize {
+        return;
+    }
+    let (off, cap) = (offset as usize, taps.capacity.max(0) as usize);
+    if let Some(data) = taps.data.get_mut(t as usize) {
+        data[off..off + n].copy_from_slice(&l[..n]);
+        data[cap + off..cap + off + n].copy_from_slice(&r[..n]);
+    }
+}
+
+// --- hardware output routes and the live-input feed (RackState::buildPdc's hwRoutes, RackRenderer::mixHardwareOutputs / mixLiveInputTrack) ---
+
+use lynx_core::song::project::{OutputMode, SessionCue};
+use lynx_core::song::{InputMonitor, LatencyBypass};
+
+/// `HardwareOutput::maxChannels` / `capacity`: the device-channel buses the renderer fills.
+pub const HW_MAX_CHANNELS: i32 = 64;
+pub const HW_CAPACITY: usize = 8192;
+
+/// A stereo integer delay line (core/Pdc.h `DelayLine`, first constructor: no allocation after
+/// creation, `process` in place). The live-edit crossfade move (second constructor) is not ported:
+/// a changed length starts a fresh line, as every export/render build does in the C++.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DelayLine {
+    delay: i32,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    pos: usize,
+}
+
+impl DelayLine {
+    pub fn new(delay_samples: i32) -> Self {
+        let delay = delay_samples.max(0);
+        Self { delay, left: vec![0.0; delay as usize], right: vec![0.0; delay as usize], pos: 0 }
+    }
+
+    pub fn length(&self) -> i32 {
+        self.delay
+    }
+
+    /// Delays the audio in place: what comes out is what went in `delay` samples ago.
+    pub fn process_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.delay <= 0 {
+            return;
+        }
+        let cap = self.delay as usize;
+        let n = left.len().min(right.len());
+        for i in 0..n {
+            std::mem::swap(&mut self.left[self.pos], &mut left[i]);
+            std::mem::swap(&mut self.right[self.pos], &mut right[i]);
+            self.pos = (self.pos + 1) % cap;
+        }
+    }
+
+    /// Empties the line (used when a bypassed edge goes back to being compensated).
+    pub fn clear(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.pos = 0;
+    }
+
+    pub fn silent(&self) -> bool {
+        self.left.iter().all(|v| *v == 0.0) && self.right.iter().all(|v| *v == 0.0)
+    }
+}
+
+/// Device channels a target uses: `{ first, count }` (count 0 = none; HardwareOutput.h).
+pub fn output_channels_of(channel: i32, mode: OutputMode) -> (i32, i32) {
+    if channel < 0 {
+        (0, 0)
+    } else {
+        (channel, if mode == OutputMode::Stereo { 2 } else { 1 })
+    }
+}
+
+/// Adds a stereo signal into its target (HardwareOutput.h `addToOutput`): mono sum = (L+R)/2, so
+/// a centred source keeps its level on the single output. `a`/`b` may be None (nothing to add to).
+pub fn add_to_output(left: Option<&[f32]>, right: Option<&[f32]>, mode: OutputMode, a: Option<&mut [f32]>, b: Option<&mut [f32]>) {
+    let (Some(left), Some(right), Some(a)) = (left, right, a) else { return };
+    match mode {
+        OutputMode::Stereo => {
+            for (dst, src) in a.iter_mut().zip(left.iter()) {
+                *dst += *src;
+            }
+            if let Some(b) = b {
+                for (dst, src) in b.iter_mut().zip(right.iter()) {
+                    *dst += *src;
+                }
+            }
+        }
+        OutputMode::MonoSum => {
+            for (dst, (l, r)) in a.iter_mut().zip(left.iter().zip(right.iter())) {
+                *dst += 0.5 * (*l + *r);
+            }
+        }
+        OutputMode::MonoLeft => {
+            for (dst, src) in a.iter_mut().zip(left.iter()) {
+                *dst += *src;
+            }
+        }
+        OutputMode::MonoRight => {
+            for (dst, src) in a.iter_mut().zip(right.iter()) {
+                *dst += *src;
+            }
+        }
+    }
+}
+
+/// The Cue Out of the song's session (core/SessionMixer.h `cueOf`): the default cue when the
+/// project has no Clip Grid.
+fn cue_of(song: &Song) -> SessionCue {
+    song.clip_grid.as_ref().map(|grid| grid.cue.clone()).unwrap_or_default()
+}
+
+/// The device channels of the Main Out (the Master's output; outputDefault = the first pair).
+fn main_out_channels(song: &Song) -> (i32, i32) {
+    if song.mixer.is_empty() || song.mixer[0].output_channel == lynx_core::song::project::OUTPUT_DEFAULT {
+        return (0, 2);
+    }
+    output_channels_of(song.mixer[0].output_channel, song.mixer[0].output_mode)
+}
+
+/// The device channels of the Cue Out (cueOutputSeparate's pair).
+fn cue_out_channels(song: &Song) -> (i32, i32) {
+    let cue = cue_of(song);
+    if cue.out == lynx_core::song::project::OUTPUT_DEFAULT {
+        main_out_channels(song)
+    } else {
+        output_channels_of(cue.out, cue.out_mode)
+    }
+}
+
+/// Cue mode in effect: the switch on Cue and the Cue Out separate from the Main Out
+/// (SessionMixer.h `cueActive`).
+pub fn cue_active(song: &Song, device_channels: i32) -> bool {
+    if !cue_of(song).cue_mode {
+        return false;
+    }
+    let (m0, mn) = main_out_channels(song);
+    let (c0, cn) = cue_out_channels(song);
+    cn > 0 && c0 >= 0 && c0 + cn <= device_channels && c0 + cn <= HW_MAX_CHANNELS && (c0 + cn <= m0 || m0 + mn <= c0)
+}
+
+/// One insert with a hardware output target, delayed by what it lacks to line up with the Master
+/// output (`pdc.total − outLat[track]`; `delay` None = no delay). Built with the PDC plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HwRoute {
+    pub track: i32,
+    pub channel: i32,
+    pub mode: OutputMode,
+    pub delay: Option<DelayLine>,
+    pub cue: bool, // a cued track to the Cue Out, at the cue gain
+}
+
+/// The hw-route slice of `RackState`: built `hwRoutes` plus the latency-bypass window flags.
+/// The rest of `RackState::build` is ported as the separate builders in this module
+/// (`build_mixer_graph`, `cut_targets`, …); the PDC plan itself (`pdc_total`/`out_lat` here) is
+/// the snapshot's, taken as a parameter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RackState {
+    pub hw_routes: Vec<HwRoute>,
+    pub bypass_when_idle: Vec<u8>, // [track]
+    pub any_bypass_when_idle: bool,
+}
+
+impl RackState {
+    /// `RackState::buildPdc`'s hardware routes, from the PDC plan's totals: an insert with a
+    /// target at 0..64 gets a route, delayed to line up with the Master only when its master
+    /// latency is compensated; each cued track also gets a Cue route while cue mode is active.
+    /// A previous route of the same track (and cue kind) with the same delay length keeps its
+    /// line, so editing the song does not click the audio.
+    pub fn build(song: &Song, previous: Option<&RackState>, pdc_total: i32, out_lat: &[i32]) -> Self {
+        fn line(previous: Option<&RackState>, track: i32, cue: bool, length: i32) -> Option<DelayLine> {
+            if length <= 0 {
+                return None;
+            }
+            if let Some(old) = previous.and_then(|p| p.hw_routes.iter().find(|r| r.track == track && r.cue == cue)) {
+                if let Some(delay) = &old.delay {
+                    if delay.length() == length {
+                        return Some(delay.clone());
+                    }
+                }
+            }
+            Some(DelayLine::new(length))
+        }
+        fn lateness(out_lat: &[i32], t: usize, total: i32) -> i32 {
+            if t < out_lat.len() { (total - out_lat[t]).max(0) } else { 0 }
+        }
+        let tracks = song.mixer.size().min(MAX_MIXER_TRACKS);
+        let mut hw_routes = Vec::new();
+        for t in 1..tracks {
+            let track = &song.mixer[t];
+            if track.output_channel < 0 || track.output_channel >= HW_MAX_CHANNELS {
+                continue;
+            }
+            // FL: only with "Compensate for master latency" on and the track not bypassed
+            let compensated = track.compensate_master_latency && track.latency_bypass != LatencyBypass::Always;
+            let length = if compensated { lateness(out_lat, t, pdc_total) } else { 0 };
+            let delay = line(previous, t as i32, false, length);
+            hw_routes.push(HwRoute { track: t as i32, channel: track.output_channel, mode: track.output_mode, delay, cue: false });
+        }
+        if cue_active(song, HW_MAX_CHANNELS) {
+            let cue = cue_of(song);
+            for t in 1..tracks {
+                if !song.mixer[t].cue {
+                    continue;
+                }
+                let length = lateness(out_lat, t, pdc_total);
+                let delay = line(previous, t as i32, true, length);
+                hw_routes.push(HwRoute { track: t as i32, channel: cue.out, mode: cue.out_mode, delay, cue: true });
+            }
+        }
+        let mut bypass_when_idle = vec![0u8; song.mixer.size()];
+        let mut any_bypass_when_idle = false;
+        for (t, track) in song.mixer.iter().enumerate() {
+            if t > 0 && track.latency_bypass == LatencyBypass::WhenRecordingOrStopped {
+                bypass_when_idle[t] = 1;
+                any_bypass_when_idle = true;
+            }
+        }
+        Self { hw_routes, bypass_when_idle, any_bypass_when_idle }
+    }
+
+    /// A build with no latency anywhere (an export, the C++ test's device): every route's delay is None.
+    pub fn build_no_latency(song: &Song, previous: Option<&RackState>) -> Self {
+        Self::build(song, previous, 0, &[])
+    }
+}
+
+/// External audio input for one render (core/LiveInput.h `LiveInput`, the audio thread's view):
+/// the device's input channel buffers for this block, the arm switches and the recording flag.
+#[derive(Clone, Debug, Default)]
+pub struct LiveInput<'a> {
+    pub channels: Vec<Option<&'a [f32]>>,
+    pub num_channels: i32,
+    pub armed: Vec<bool>,
+    pub recording: bool,
+}
+
+impl<'a> LiveInput<'a> {
+    /// Channel `c` from `offset` into the block (None when the device has no such channel).
+    pub fn channel(&self, c: i32, offset: usize) -> Option<&'a [f32]> {
+        if c < 0 || c >= self.num_channels {
+            return None;
+        }
+        self.channels.get(c as usize).copied().flatten().and_then(|ch| ch.get(offset..))
+    }
+}
+
+/// Device input channels an insert's source uses: `{ first, count }` (count 0 = none or not available).
+pub fn input_channels_of(track: &MixerTrack, device_channels: i32) -> (i32, i32) {
+    if track.input_channel < 0 || track.input_channel >= device_channels {
+        return (0, 0);
+    }
+    (track.input_channel, if track.input_stereo && track.input_channel + 1 < device_channels { 2 } else { 1 })
+}
+
+/// Whether an insert hears its external input now (LiveInput.h `inputMonitored`).
+pub fn input_monitored(mode: InputMonitor, armed: bool, playing: bool, recording: bool) -> bool {
+    match mode {
+        InputMonitor::Off => false,
+        InputMonitor::WhenArmed => armed,
+        InputMonitor::Automatic => armed && (recording || !playing),
+        InputMonitor::On => true,
+    }
+}
+
+/// Per-device-output-channel buses filled by the renderer and drained by the device callback
+/// (core/HardwareOutput.h `HardwareOutput`). `active` is set by the engine: true only while a
+/// device plays live (not during an export).
+#[derive(Clone, Debug)]
+pub struct HardwareOutput {
+    buffers: Vec<f32>,
+    pub active: bool,
+    pub cue_gain: f32,
+    dirty: u64,
+}
+
+impl Default for HardwareOutput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HardwareOutput {
+    pub fn new() -> Self {
+        Self { buffers: vec![0.0; HW_MAX_CHANNELS as usize * HW_CAPACITY], active: false, cue_gain: 1.0, dirty: 0 }
+    }
+
+    pub const CAPACITY: usize = HW_CAPACITY;
+    pub const MAX_CHANNELS: i32 = HW_MAX_CHANNELS;
+
+    /// Renderer: the bus of channel `c` at `offset` within the current callback piece (None past
+    /// the buses or the piece).
+    pub fn bus(&mut self, c: i32, offset: usize, n: usize) -> Option<&mut [f32]> {
+        if c < 0 || c >= HW_MAX_CHANNELS || offset + n > HW_CAPACITY {
+            return None;
+        }
+        self.dirty |= 1u64 << c;
+        let base = c as usize * HW_CAPACITY + offset;
+        Some(&mut self.buffers[base..base + n])
+    }
+
+    /// The `addToOutput` law straight into the buses of `channel`/`mode` at `offset`.
+    fn add_bus(&mut self, channel: i32, mode: OutputMode, offset: usize, left: &[f32], right: &[f32], n: usize) {
+        let (first, count) = output_channels_of(channel, mode);
+        if count == 0 {
+            return;
+        }
+        match mode {
+            OutputMode::Stereo => {
+                if let Some(a) = self.bus(first, offset, n) {
+                    for (dst, src) in a.iter_mut().zip(left.iter()) {
+                        *dst += *src;
+                    }
+                }
+                if count > 1 {
+                    if let Some(b) = self.bus(first + 1, offset, n) {
+                        for (dst, src) in b.iter_mut().zip(right.iter()) {
+                            *dst += *src;
+                        }
+                    }
+                }
+            }
+            OutputMode::MonoSum => {
+                if let Some(a) = self.bus(first, offset, n) {
+                    for (dst, (l, r)) in a.iter_mut().zip(left.iter().zip(right.iter())) {
+                        *dst += 0.5 * (*l + *r);
+                    }
+                }
+            }
+            OutputMode::MonoLeft => {
+                if let Some(a) = self.bus(first, offset, n) {
+                    for (dst, src) in a.iter_mut().zip(left.iter()) {
+                        *dst += *src;
+                    }
+                }
+            }
+            OutputMode::MonoRight => {
+                if let Some(a) = self.bus(first, offset, n) {
+                    for (dst, src) in a.iter_mut().zip(right.iter()) {
+                        *dst += *src;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Callback: adds the buses into the device outputs (`slot_of(c)` = callback index of device
+    /// channel `c`, -1 = closed: that channel's sound is dropped) and clears them.
+    pub fn drain_into(&mut self, outputs: &mut [&mut [f32]], num_outputs: usize, slot_of: impl Fn(i32) -> i32, n: usize) {
+        if self.dirty == 0 {
+            return;
+        }
+        let n = n.min(HW_CAPACITY);
+        for c in 0..HW_MAX_CHANNELS {
+            if self.dirty & (1u64 << c) == 0 {
+                continue;
+            }
+            let slot = slot_of(c);
+            let base = c as usize * HW_CAPACITY;
+            if slot >= 0 && (slot as usize) < num_outputs {
+                let out = &mut outputs[slot as usize];
+                for i in 0..n.min(out.len()) {
+                    out[i] += self.buffers[base + i];
+                }
+            }
+            self.buffers[base..base + HW_CAPACITY].fill(0.0); // the whole bus: a piece may have been written past n
+        }
+        self.dirty = 0;
+    }
+
+    /// What channel `c` holds from the start of the piece (None when nothing was written into it
+    /// since the last clear; the hardware-outputs export reads this).
+    pub fn written(&self, c: i32) -> Option<&[f32]> {
+        if c < 0 || c >= HW_MAX_CHANNELS || self.dirty & (1u64 << c) == 0 {
+            return None;
+        }
+        let base = c as usize * HW_CAPACITY;
+        Some(&self.buffers[base..base + HW_CAPACITY])
+    }
+
+    /// Drops whatever was written (an export ran, the device changed).
+    pub fn clear(&mut self) {
+        if self.dirty != 0 {
+            self.buffers.fill(0.0);
+        }
+        self.dirty = 0;
+    }
+
+    pub fn dirty_mask(&self) -> u64 {
+        self.dirty
+    }
+}
+
+/// The live-input context of one `process` call.
+struct LiveCtx<'a> {
+    live: Option<&'a LiveInput<'a>>,
+    playing: bool,
+    recording: bool,
+}
+
+impl RackCore {
+    /// `RackRenderer::mixLiveInputTrack`: adds the insert's monitored input source (stereo pair,
+    /// or the one channel on both sides) into its track buffer. The Master plays whenever its
+    /// monitoring is not off. (Its input meters are the boundary, as in the C++ they only report.)
+    fn mix_live_input_track(&mut self, song: &Song, t: i32, n: usize, offset: usize, ctx: &LiveCtx) {
+        let Some(live) = ctx.live else { return };
+        let track = &song.mixer[t as usize];
+        let (first, count) = input_channels_of(track, live.num_channels);
+        if count == 0 {
+            return;
+        }
+        let Some(a) = live.channel(first, offset) else { return };
+        let b = if count > 1 {
+            match live.channel(first + 1, offset) {
+                Some(b) => b,
+                None => return,
+            }
+        } else {
+            a
+        };
+        if a.len() < n || b.len() < n {
+            return; // the C++ assumes block-sized channel buffers
+        }
+        let armed = live.armed.get(t as usize).copied().unwrap_or(false);
+        let heard = if t == 0 { track.monitor != InputMonitor::Off } else { input_monitored(track.monitor, armed, ctx.playing, ctx.recording) };
+        if !heard {
+            return;
+        }
+        let frames = self.buffers.frames as usize;
+        let at = t as usize * 2 * frames;
+        for k in 0..n {
+            self.buffers.mix[at + k] += a[k];
+            self.buffers.mix[at + frames + k] += b[k];
+        }
+    }
+
+    /// `RackRenderer::mixHardwareOutputs`: each route's post-fader output (the same signal the
+    /// Master gets), delayed like the Master's path unless the latency bypass is on, into the
+    /// device-channel buses. A silent/inactive track contributes silence through its delay line.
+    fn mix_hardware_outputs(&mut self, state: &mut RackState, hw: &mut HardwareOutput, n: usize, offset: usize, bypass_now: bool) {
+        if self.hw_scratch_l.len() < n {
+            self.hw_scratch_l.resize(n, 0.0);
+            self.hw_scratch_r.resize(n, 0.0);
+        }
+        let frames = self.buffers.frames as usize;
+        for route in state.hw_routes.iter_mut() {
+            let t = route.track;
+            if t <= 0 || t >= MAX_MIXER_TRACKS as i32 {
+                continue;
+            }
+            let active = self.track_active.get(t as usize).copied().unwrap_or(0) != 0;
+            let bypassed = bypass_now && state.bypass_when_idle.get(t as usize).copied().unwrap_or(0) != 0;
+            let at = t as usize * 2 * frames;
+            if active {
+                self.hw_scratch_l[..n].copy_from_slice(&self.buffers.mix[at..at + n]);
+                self.hw_scratch_r[..n].copy_from_slice(&self.buffers.mix[at + frames..at + frames + n]);
+            } else {
+                self.hw_scratch_l[..n].fill(0.0);
+                self.hw_scratch_r[..n].fill(0.0);
+            }
+            if route.delay.is_some() && !bypassed {
+                let (sl, sr) = (&mut self.hw_scratch_l[..n], &mut self.hw_scratch_r[..n]);
+                route.delay.as_mut().unwrap().process_in_place(sl, sr);
+            }
+            if route.cue && hw.cue_gain != 1.0 {
+                let g = hw.cue_gain;
+                for v in &mut self.hw_scratch_l[..n] {
+                    *v *= g;
+                }
+                for v in &mut self.hw_scratch_r[..n] {
+                    *v *= g;
+                }
+            }
+            let (mode, channel) = (route.mode, route.channel);
+            let (sl, sr) = (&self.hw_scratch_l[..n], &self.hw_scratch_r[..n]);
+            hw.add_bus(channel, mode, offset, sl, sr, n);
+        }
     }
 }
 

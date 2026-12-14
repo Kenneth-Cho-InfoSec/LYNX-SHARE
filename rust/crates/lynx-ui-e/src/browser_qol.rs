@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use crate::browser_tags::{complete_query, tag_parent};
 use crate::browser_tags_live::RectI;
+use lynx_ui_b::browser::view::{path_hidden, type_chosen};
 
 // --- the MIDI preview player ---------------------------------------------------------------------
 
@@ -207,6 +208,40 @@ pub fn toggle_file_type(
     chosen
 }
 
+/// Whether the user's file-type filter or hidden-folder names hide this entry
+/// (`BrowserComponent::userHides`): a file of a type not chosen, or a path under a hidden folder
+/// below its top-level root. `roots` are the Browser's top-level folder paths, in order.
+pub fn user_hides(
+    file_name: &str,
+    full_path: &str,
+    is_directory: bool,
+    types: &BTreeSet<String>,
+    hidden_folder_names: &[String],
+    roots: &[String],
+) -> bool {
+    if !types.is_empty() && !type_chosen(file_name, types) && !is_directory {
+        return true;
+    }
+    if hidden_folder_names.is_empty() {
+        return false;
+    }
+    let root = roots
+        .iter()
+        .find(|r| is_child_of(full_path, r))
+        .map(String::as_str)
+        .unwrap_or("");
+    path_hidden(full_path, root, hidden_folder_names)
+}
+
+/// `juce::File::isAChildOf`: `path` sits below `root` (ASCII case ignored), not equal to it.
+fn is_child_of(path: &str, root: &str) -> bool {
+    if root.is_empty() || path.len() <= root.len() {
+        return false;
+    }
+    let (head, tail) = path.split_at(root.len());
+    head.eq_ignore_ascii_case(root) && (tail.starts_with('/') || tail.starts_with('\\'))
+}
+
 #[derive(Clone, Debug)]
 pub struct FileTypesLayout {
     pub note: RectI,
@@ -338,8 +373,11 @@ mod tests {
         let every = set(&["wav", "mid"]);
         // all ticked (empty = no filter): unticking one leaves just the other
         assert_eq!(toggle_file_type(&BTreeSet::new(), &every, "wav"), set(&["mid"]));
-        // ticking the last missing one turns the filter off again
-        assert_eq!(toggle_file_type(&set(&["mid"]), &every, "wav"), BTreeSet::new());
+        // all ticked clears the filter, but the only tick is kept (an empty list helps no one)
+        assert_eq!(toggle_file_type(&set(&["mid"]), &every, "wav"), set(&["mid"]));
+        // with more than one tick the filter does clear
+        let three = set(&["wav", "mid", "aiff"]);
+        assert_eq!(toggle_file_type(&set(&["wav", "mid"]), &three, "aiff"), BTreeSet::new());
         // the last tick cannot be unticked
         assert_eq!(toggle_file_type(&set(&["mid"]), &every, "mid"), set(&["mid"]));
         assert!(type_is_chosen(&BTreeSet::new(), "wav") && !type_is_chosen(&set(&["mid"]), "wav"));
@@ -361,5 +399,31 @@ mod tests {
         assert_eq!(layout.ticks[1][4], RectI::new(14 + 4 * 84, 112, 80, 22));
         assert_eq!(layout.ticks[1][5], RectI::new(14, 134, 80, 22));
         assert_eq!(layout.ticks[1][6], RectI::new(98, 134, 80, 22));
+    }
+
+    #[test]
+    fn user_hides_by_type_and_hidden_folder() {
+        let roots = vec!["/home/u/Samples".to_string(), "C:\\Samples".to_string()];
+        // no types chosen = every type
+        assert!(!user_hides("kick.mid", "/home/u/Samples/kick.mid", false, &BTreeSet::new(), &[], &roots));
+        // a file of another type hides; a folder of that name does not
+        let types = set(&["wav"]);
+        assert!(user_hides("loop.mid", "/home/u/Samples/loop.mid", false, &types, &[], &roots));
+        assert!(!user_hides("loop.mid", "/home/u/Samples/loop.mid", true, &types, &[], &roots));
+        assert!(!user_hides("kick.WAV", "/home/u/Samples/kick.WAV", false, &types, &[], &roots));
+        // a hidden folder below its root hides; the root's own name is not judged
+        let hidden = vec!["Backup".to_string()];
+        assert!(user_hides("kick.wav", "/home/u/Samples/Backup/kick.wav", false, &BTreeSet::new(), &hidden, &roots));
+        assert!(user_hides("kick.wav", "C:\\Samples\\backup\\kick.wav", false, &BTreeSet::new(), &hidden, &roots));
+        assert!(!user_hides("kick.wav", "/Backup/Samples/kick.wav", false, &BTreeSet::new(), &hidden, &["/Backup".to_string()]));
+        // no root holds it: every folder in the path is judged
+        assert!(user_hides("kick.wav", "/elsewhere/Backup/kick.wav", false, &BTreeSet::new(), &hidden, &roots));
+        assert!(!user_hides("kick.wav", "/home/u/Samples/Drums/kick.wav", false, &BTreeSet::new(), &hidden, &roots));
+        // a glob, as the dialog saves it
+        assert!(user_hides("x.wav", "/home/u/Samples/old drums/x.wav", false, &BTreeSet::new(), &["old*".to_string()], &roots));
+        // a file exactly at a root is not its child
+        assert!(!is_child_of("/home/u/Samples", "/home/u/Samples"));
+        assert!(is_child_of("/home/u/Samples/kick.wav", "/home/u/Samples"));
+        assert!(!is_child_of("/home/u/SamplesX/kick.wav", "/home/u/Samples"));
     }
 }

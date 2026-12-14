@@ -20,6 +20,11 @@ pub const PANEL_HEADER: i32 = 30;
 pub const INPUT_ROW_HEIGHT: i32 = 30;
 pub const SLOTS_TOP: i32 = PANEL_HEADER + INPUT_ROW_HEIGHT;
 pub const SLOT_HEIGHT: i32 = 24;
+
+/// The FX switch (all effects on / off) in the panel's header, from the panel's width.
+pub fn fx_switch_bounds(width: i32) -> Rect {
+    Rect::new(width - 58, 6, 48, PANEL_HEADER - 12)
+}
 /// FL's slots in view (its rows before 2026.2, `Song.h`'s `flEffectSlots`).
 pub const FL_EFFECT_SLOTS: i32 = 10;
 pub const MAX_SLOTS: i32 = MAX_EFFECT_SLOTS as i32;
@@ -169,6 +174,16 @@ impl SlotList {
                 && !contains(self.led_bounds(row, width), x, y)
                 && !contains(self.arrow_bounds(row, width), x, y)
             {
+                return i;
+            }
+        }
+        -1
+    }
+
+    /// The effect whose dry/wet knob is under a point, `-1` for none (`mixKnobAt`).
+    pub fn mix_knob_at(&self, x: i32, y: i32, width: i32) -> i32 {
+        for i in 0..self.effects.len() as i32 {
+            if contains(self.mix_bounds(self.row_of(i), width), x, y) {
                 return i;
             }
         }
@@ -557,6 +572,20 @@ impl<'a> Editor<'a> {
             top = bottom(self.tune_keys_bounds()) + 22;
         }
         Rect::new(8 + (param % columns) * w, top + (param / columns) * row_height, w, row_height - 4)
+    }
+
+    /// The row above the selected effect's controls (the sidechain button's row).
+    pub fn title_row_y(&self) -> i32 {
+        let top = if self.gate_selected() {
+            self.gate_steps_bounds().y
+        } else if self.vocoder_selected() {
+            self.band_levels_bounds().y
+        } else if self.tune_selected() {
+            self.tune_keys_bounds().y
+        } else {
+            self.knob_bounds(0).y
+        };
+        top - 28
     }
 
     pub fn knob_bounds(&self, param: i32) -> Rect {
@@ -1331,6 +1360,29 @@ impl EqLayout {
     }
 }
 
+/// The 3-band strip EQ value as a 0..1 knob/fader position (`MixerComponent.cpp`'s `eqToValue`).
+/// `what`: 0 gain, 1 frequency, 2 width.
+pub fn eq_to_value(eq: &TrackEq, band: i32, what: i32) -> f32 {
+    let b = (band.max(0) as usize).min(2);
+    match what {
+        0 => (eq.gain_db[b] + EQ_RANGE_DB) / (2.0 * EQ_RANGE_DB),
+        1 => (eq.hz[b] / 10.0).ln() / 1600.0f32.ln(),
+        _ => eq.width[b],
+    }
+}
+
+/// Applies a 0..1 knob/fader position to the 3-band strip EQ (`MixerComponent.cpp`'s `eqFromValue`).
+/// `what`: 0 gain, 1 frequency, 2 width.
+pub fn eq_from_value(eq: &mut TrackEq, band: i32, what: i32, value: f32) {
+    let b = (band.max(0) as usize).min(2);
+    let v = value.clamp(0.0, 1.0);
+    match what {
+        0 => eq.gain_db[b] = ((v * 2.0 * EQ_RANGE_DB - EQ_RANGE_DB) * 10.0).round() / 10.0,
+        1 => eq.hz[b] = (10.0 * 1600.0f32.powf(v)).round(),
+        _ => eq.width[b] = v,
+    }
+}
+
 // --- the parametric EQ window's pure view (`ui/ParametricEqEditor.h`'s `peqview`, over `core/Effects.h`'s `peq`) --
 
 /// The parametric EQ's bands and parameter layout: `band * 4 + field` (0 type, 1 freq, 2 gain, 3 Q).
@@ -1957,8 +2009,24 @@ mod tests {
         assert_eq!(list.slot_at(slot.x + 40, slot.y + 10, 300), 0); // the name
         let mix = list.mix_bounds(0, 300);
         assert_eq!(list.slot_at(mix.x + 2, mix.y + 2, 300), -1); // the mix knob is not the slot
+        assert_eq!(list.mix_knob_at(mix.x + 2, mix.y + 2, 300), 0);
+        assert_eq!(list.mix_knob_at(slot.x + 40, slot.y + 10, 300), -1);
         let arrow = list.arrow_bounds(0, 300);
         assert_eq!(list.slot_at(arrow.x + 2, arrow.y + 2, 300), -1);
+        assert_eq!(fx_switch_bounds(300), Rect::new(242, 6, 48, PANEL_HEADER - 12));
+    }
+
+    #[test]
+    fn the_title_row_is_above_the_selected_effects_controls() {
+        let (list, count) = editor_of(EffectKind::Eq, 3);
+        let e = Editor::new(&list, 0, 300, 566, count);
+        assert_eq!(e.title_row_y(), e.knob_bounds(0).y - 28);
+        let (list, _) = editor_of(EffectKind::LynxTune, 18);
+        let e = Editor::new(&list, 0, 300, 566, 18);
+        assert_eq!(e.title_row_y(), e.tune_keys_bounds().y - 28);
+        let (list, _) = editor_of(EffectKind::VolumeGate, 32);
+        let e = Editor::new(&list, 0, 300, 566, 32);
+        assert_eq!(e.title_row_y(), e.gate_steps_bounds().y - 28);
     }
 
     #[test]

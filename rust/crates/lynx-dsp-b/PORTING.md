@@ -61,6 +61,40 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   pitch offset, mono + octaver + glide). Each compares the FNV-1a hash of every output sample, the
   first 16 bit patterns and the per-channel RMS.
 
+### `harmless_front` (Harmless.cpp `HarmlessInstrument`, the LYNX front-end)
+
+- `harmless_front.rs`: the `Instrument` glue over the engine - the UI→audio `Mailbox` of `Settings`
+  (raw state, compressor preset, tempo, channel pitch), `configure` (state copy with the finite-value
+  guard, tempo fallback, compressor state → preset with its same-state cache), `take` / `rebuild`
+  (patch derivation, and the rack rebuilt only when its own nine knobs, compressor type, preset pointer
+  or rate changed), `prepare`, the live parameter queue (`LiveParamQueue`), the automation table
+  (`harmlessEngineParams`, 107 entries) with `findEngineParam` and the stepped 0…1 → raw mapping,
+  note identity (`onNoteId` / `offNoteId`), note on/off (the key owner ends only its own note),
+  expression / Mod X-Y, channel pitch, slides, FL slide-note voice properties, song-position phase
+  jumps, the idle clock render and `render` (FL channel volume/pan recovered from LYNX's gains).
+- Tests: default settings, mailbox overwrite/consume, live queue FIFO/full/clear, the sorted parameter
+  table and its ranges, configure → take, state sanitising and tempo fallback, the rack rebuild
+  decision, automation → dirty → rebuild, channel gain/pan recovery, note ownership, song-position
+  jumps and the idle clock.
+
+### `harmless` (Harmless.{h,cpp}, pure-logic surface)
+
+- `harmless.rs`: the `modelParams` constants and layout, the state reader (`harmlessParams`, versions 4…12,
+  99/100 knobs, the 7 combos and the Custom colour table with its finite-value guard), FL's untouched
+  initial patch (`defaultSettings` → `harmlessDefaultModelParams`) and the sine-bank kernel
+  (`bankKernelPlain`, the recurrence x ← c·x − y with the per-lane amplitude ramp).
+- Tests: the C++ state-parsing cases (custom table, old version, truncated state), the default patch
+  values, and the `Harm190krTests.inc` kernel-vs-one-group-loop comparison over every bank height,
+  segment lengths around the control blocks and three carried-over segments.
+
+### `harmless_engine` (Harmless.cpp engine core)
+
+- `harmless_engine.rs`: the derived `Patch` (§1.2…§1.19), the shape / phaser tables and `colourEntry`, the
+  amplitude envelope, the voice `Record`, `Note`, unison / portamento / mono-legato / voice stealing and
+  `Engine::render` (control blocks, the sine bank, the effects rack, the note mix).
+- Tests: the `harmless_engine` C++ case (golden samples of the reference model, then release → idle), the
+  level law and pan, the default-patch derivation and the table geometry.
+
 ### `sawer` (Sawer.{h,cpp})
 
 - `engine.rs`: `Voice` and `Engine` - drift/LFO/envelope modulation per voice, saw + sub-saw with hard
@@ -72,11 +106,51 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   `render_reference`.
 - Tests: state/parameter helpers, table round-trip and constructor defaults.
 
+### `harmor` (Harmor.{h,cpp} + HarmorControls.h, pure-logic surface)
+
+- `harmor.rs`: the 0xD5 state reader (`parse_harmor_state` / `harmor_state_usable`, versions 16+:
+  386 part integers, module order, 0x4B combo block, 43 articulators, 26 shaping curves, image tail,
+  global block), the version 11…15 upgrade (`harmor_upgrade_state`: 376 insertion, version-11
+  smoothing rescale, articulator-33 defaults), `harmorParamOffset` / `harmorCompressorType`, FL's
+  parameter numbering and raw ranges (`flParamSlot` / `flParamRange` / `flParamInState` / `flRawOf` /
+  `automatable`, tables generated from the C++), the IPP 11-bit exp/ln models, and the
+  channel-window control table (`controls` / `control_name`).
+- Tests: a constructed current-layout state (offsets, compressor type, absent part), garbage /
+  truncated / high-version-word rejection, the old-state upgrade (insertion, smoothing law,
+  articulator-33 defaults), FL numbering ranges and half-even rounding, the `HarmorBeta165hTests.inc`
+  IPP bit vectors, and the control table shape.
+
+### `harmor_engine` (Harmor.cpp engine core, modulation part) + `harmor_image` + `harmor_resynth`
+
+- `harmor_engine.rs`: the generic point `Curve` (build with all segment shapes 0–12, `shape`,
+  `start`/`step`/`valueAt`/`renderAt`/`render`/`constant`), `harmonicPositions`, the articulator
+  time envelope (`EnvDef`/`EnvState`: weights, start, global scales, step with arpeggio markers
+  and loop/sustain/release stages), `LfoGen` (parametric waveform built from the four knobs),
+  and `Art`/`ArtState` (combination modes, constant-map folding into base, env/LFO/map order).
+- `harmor_image.rs`: the stored image object (`parse_image`, both plane modes and the
+  resynthesis path string), the working `Image` (pixel law, column sampling with loop
+  crossfade and interpolation curves 0–6 incl. Catmull-Rom, gain law and `setGainScale`, loop
+  setup incl. bug-compatible crossfade fields, per-column `pitchTrack`, `formant` shift) and
+  `ImagePos::step` (loop modes 0/1/2 position laws).
+- `harmor_resynth.rs`: `ResynthPlanes` / `ResynthOptions` / `SampleData` and `read_wav_mono`'s
+  RIFF path (PCM 8/16/24/32, float32, WAVE_FORMAT_EXTENSIBLE sub-format, channel-mean mix).
+- Tests (19): curve linear/hold segments and shape goldens (modes 0/3/7/11 precomputed through
+  the f32 chain, stored as literals), envelope step sequence and release stage, LFO zero-knob
+  geometry, Art constant-map folding and env step, image plane parsing/stride/rejection,
+  resynthesis path trimming, column interpolation goldens per interp curve, pixel/gain laws,
+  loop setup modes, `ImagePos` modes, pitch-track sanity on a flat plane, zero-shift formant
+  identity, WAV conversions per bit depth and stereo-mean mixing.
+- Remaining: the derived `Part` (timbre tables, module chain, filters/phaser/prism/blur/clip
+  laws) and `Patch` (`buildPatch`, `harmorFallbacks`), the voice `Record`/`Engine` render, and
+  resynthesis itself: `analyseResynthesis` needs FL's resampler (`FlResampler`, quality-6
+  windowed sinc — ported in `lynx-engine-d`, not a dependency of this crate) and the loader's
+  Ogg/WavPack branches. `harmorUsesResynthesis` is ported (uses `parse_image`).
+
 ## Not ported yet
 
-- The instrument front-end glue (`Instrument` interface, rack state rebuilds, live parameter queue, note
-  ownership) of the engines waits for the Rust port of the `core/Instruments.h` framework: this crate has no
-  rack / `ChannelDef` yet. The engines, wrappers, state parsing and wheel logic they drive are all here.
+- The engines' front-end glue for the C++ `Instrument` interface itself (this crate has no rack / `ChannelDef`;
+  `harmless_front` takes the `ChannelDef` fields it reads as arguments). Harmless's LYNX bank presets
+  (`HarmlessBank.cpp`) wait for the `LynxBanks` / `Preset` port.
 - Morphine's noise sample is loaded from a file path (`render_reference`'s `noise_path`); the LYNX own-noise
   mapping (`nativedata`) belongs with the front-end.
 - Toxic's built-in wave spectra 2…32 live inside FL's `Toxic Biohazard_x64.dll`; only the sine and the
@@ -86,7 +160,11 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
 
 ## Remaining engines
 
-Harmor (+ HarmorResynth), SytrusEngine, Kepler, Slayer, Harmless, Ogun. Each is thousands of C++
+Harmor (+ HarmorResynth), SytrusEngine, Kepler, Slayer, Ogun, and the Harmless LYNX bank presets
+(`HarmlessBank.cpp`, waiting for `LynxBanks` / `Preset`). Each is thousands of C++
 lines; they are ported one per batch. Harmor (7 100 lines) also needs the 3 000-line shared FX rack and,
 through `HarmorResynth`, the x87-extended `FlResampler`, so it needs a dedicated multi-file batch.
+Its pure-logic surface, modulation core and image core are done (`harmor`, `harmor_engine`,
+`harmor_image`, `harmor_resynth` loader); the derived Part/Patch, the Engine render and the
+resynthesis analysis remain.
 

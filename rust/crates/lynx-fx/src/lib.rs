@@ -12,3 +12,12 @@ pub mod channel_misc_fx;
 
 pub mod pocket_fx;
 pub mod pocket_fx_a;
+pub mod pocket_fx_b;
+pub mod pocket_fx_c;
+pub mod pocket_fx_d;
+pub mod pocket_fx_e;
+pub mod pocket_multi_fx;
+pub mod pocket_reverb;
+pub mod pocket_super_saw;
+pub mod mixsuite;
+pub mod phaserfx;

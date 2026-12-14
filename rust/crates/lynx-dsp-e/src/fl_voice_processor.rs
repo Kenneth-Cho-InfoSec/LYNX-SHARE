@@ -12,6 +12,8 @@
 
 use std::sync::OnceLock;
 
+use crate::ipp_cos::{cos32f_a11, end_fade_table};
+
 const SNAPSHOT_SIZE: usize = 364;
 
 fn bits_of(x: f32) -> i32 {
@@ -21,99 +23,6 @@ fn bits_of(x: f32) -> i32 {
 /// cvtsd2si: round half to even
 fn round_even(x: f64) -> i64 {
     x.round_ties_even() as i64
-}
-
-// ----------------------------------------------------------------------------------- IPP cosine
-
-fn fused_mul_add(a: f32, b: f32, c: f32) -> f32 {
-    let p = a as f64 * b as f64;
-    let cc = c as f64;
-    let mut s = p + cc;
-    let bb = s - p;
-    let e = (p - (s - bb)) + (cc - bb);
-    if e != 0.0 {
-        let mut u = s.to_bits();
-        if u & 1 == 0 {
-            u = if (e > 0.0) == (s > 0.0) { u + 1 } else { u - 1 };
-            s = f64::from_bits(u);
-        }
-    }
-    s as f32
-}
-
-fn cos_fma(x: f32) -> f32 {
-    let a = x.abs();
-    if !(a <= 10000.0) {
-        return (x as f64).cos() as f32;
-    }
-    let half_pi = f32::from_bits(0x3fc90fdb);
-    let shifter = 12582912.0f32;
-    let s0 = a + half_pi;
-    if s0 == half_pi {
-        return 1.0;
-    }
-    let s = fused_mul_add(f32::from_bits(0x3ea2f983), s0, shifter);
-    let sign = s.to_bits() << 31;
-    let n = (s - shifter) - 0.5;
-    let mut r = fused_mul_add(-f32::from_bits(0x40490fdb), n, a);
-    r = fused_mul_add(-f32::from_bits(0xb3bbbd2e), n, r);
-    let r2 = r * r;
-    let rs = f32::from_bits(r.to_bits() ^ sign);
-    let lin = rs * f32::from_bits(0x3f7ff87c);
-    let q = fused_mul_add(f32::from_bits(0x3bf84524), r2, f32::from_bits(0xbe29e73f));
-    fused_mul_add(rs * r2, q, lin)
-}
-
-fn cos_no_fma(x: f32) -> f32 {
-    let a = x.abs();
-    if !(a <= 10000.0) {
-        return (x as f64).cos() as f32;
-    }
-    let half_pi = f32::from_bits(0x3fc90fdb);
-    let shifter = 12582912.0f32;
-    let s0 = a + half_pi;
-    if s0 == half_pi {
-        return 1.0;
-    }
-    let mut s = s0 * f32::from_bits(0x3ea2f983);
-    s += shifter;
-    let sign = s.to_bits() << 31;
-    let n = (s - shifter) - 0.5;
-    let mut r = a - f32::from_bits(0x40490000) * n;
-    r -= f32::from_bits(0x3a7da000) * n;
-    r -= f32::from_bits(0x34222169) * n;
-    let r2 = r * r;
-    let rs = f32::from_bits(r.to_bits() ^ sign);
-    let q = f32::from_bits(0x3bf84524) * r2 + f32::from_bits(0xbe29e73f);
-    f32::from_bits(0x3f7ff87c) * rs + q * (rs * r2)
-}
-
-fn cpu_takes_fma_path() -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        true
-    }
-}
-
-fn cos32f_a11(x: f32) -> f32 {
-    if cpu_takes_fma_path() {
-        cos_fma(x)
-    } else {
-        cos_no_fma(x)
-    }
-}
-
-/// FUN_0071e060 mode 3: the 10 ms end fade `0.5·(1 + cos((i + 1)·π/(n + 1)))`.
-fn end_fade_table(t: &mut [f32]) {
-    let n = t.len();
-    let k = (1.0 / (n as f64 + 1.0) * std::f64::consts::PI) as f32;
-    for (i, v) in t.iter_mut().enumerate() {
-        *v = (cos32f_a11((i as f32 + 1.0) * k) + 1.0) * 0.5;
-    }
 }
 
 // ----------------------------------------------------------------------------------------- tables

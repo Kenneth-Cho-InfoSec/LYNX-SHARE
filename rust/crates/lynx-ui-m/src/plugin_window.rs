@@ -274,12 +274,25 @@ pub fn crash_notice_layout(bounds: Rect, separate_visible: bool, separate_best_w
 mod tests {
     use super::*;
 
+    /// Derived from `tests/Pin190aoTests.inc` (`pin190ao_nothing_moves_without_a_pinned_window_or_when_it_is_in_front`
+    /// and `pin190ao_a_covered_pinned_window_comes_back_in_front`).
     #[test]
     fn pinned_windows_are_raised_above_plain_ones() {
+        assert_eq!(to_raise(&[]), Vec::<usize>::new());
+        assert_eq!(to_raise(&[false, false, false]), Vec::<usize>::new());
+        assert_eq!(to_raise(&[true]), Vec::<usize>::new());
+        assert_eq!(to_raise(&[false, false, true]), Vec::<usize>::new()); // the pinned window is already in front
+        assert_eq!(to_raise(&[false, true, true]), Vec::<usize>::new()); // two pinned ones in front, in their own order
         // back to front: pinned, plain, pinned, plain
         assert_eq!(to_raise(&[true, false, true, false]), vec![0, 2]);
         assert_eq!(to_raise(&[false, false]), Vec::<usize>::new());
         assert_eq!(to_raise(&[true, true]), Vec::<usize>::new()); // nothing plain in front
+        // a covered pinned window comes back; the pinned ones keep their own order
+        assert_eq!(to_raise(&[true, false]), vec![0]);
+        assert_eq!(to_raise(&[false, true, false]), vec![1]);
+        assert_eq!(to_raise(&[true, false, true]), vec![0]); // already above every plain one
+        // after those raises (each goes to the front, in that order) nothing is left to do: no raise loop
+        assert_eq!(to_raise(&[false, false, false, true, true]), Vec::<usize>::new());
         let mut w = PluginWindows::new(25);
         w.open(1, || "a");
         w.open(2, || "b");

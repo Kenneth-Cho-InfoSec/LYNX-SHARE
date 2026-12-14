@@ -4740,3 +4740,557 @@ mod rack_render_slices_tests {
         assert_eq!(ml[0], 0.0);
     }
 }
+
+// ---------------------------------------------------------------- RackRenderer.cpp cut groups (tests/RenderAhead190gqTests.inc)
+
+mod rack_cut_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{ChannelDef, InstrumentKind, Song};
+
+    #[test]
+    fn fl_cut_groups_skip_fl_generators_and_plugins() {
+        // FL's native generators and hosted plugins are not cut; the rest are (FL renders them the same either way)
+        assert!(!rr::fl_cuts_it(InstrumentKind::Plugin));
+        assert!(!rr::fl_cuts_it(InstrumentKind::Sytrus));
+        assert!(!rr::fl_cuts_it(InstrumentKind::Fpc));
+        assert!(!rr::fl_cuts_it(InstrumentKind::KeplerExo));
+        assert!(rr::fl_cuts_it(InstrumentKind::Synth));
+        assert!(rr::fl_cuts_it(InstrumentKind::Sampler));
+        assert!(rr::fl_cuts_it(InstrumentKind::AudioClip));
+
+        let mut song = Song::default();
+        let mut ch = |cut_group: i32, cut_by: i32, instrument: InstrumentKind| ChannelDef {
+            cut_group,
+            cut_by,
+            instrument,
+            ..Default::default()
+        };
+        song.channels.assign(vec![
+            ch(7, 0, InstrumentKind::Synth),                    // 0: cuts group 7
+            ch(0, 7, InstrumentKind::Synth),                    // 1: cut by 7
+            ch(0, 7, InstrumentKind::Plugin),                   // 2: cut by 7, but a plugin: spared
+            ch(8, 8, InstrumentKind::Synth),                    // 3: self-group
+        ]);
+        let targets = rr::cut_targets(&song);
+        assert_eq!(targets[0], vec![1]);
+        assert!(targets[1].is_empty() && targets[2].is_empty());
+        assert_eq!(targets[3], vec![3]); // self-cut included
+        assert!(rr::has_cut_groups(&song));
+
+        // cut-others-only: the pad that plays spares itself (round 190fe)
+        song.channels[3].cut_others_only = true;
+        let targets = rr::cut_targets(&song);
+        assert!(targets[3].is_empty());
+    }
+
+    #[test]
+    fn automated_values_and_knob_cents() {
+        let values = [f32::NAN, 0.25, 0.75];
+        assert_eq!(rr::automated(&values, -1, 0.5), 0.5);
+        assert_eq!(rr::automated(&values, 0, 0.5), 0.5); // unevaluated: the base
+        assert_eq!(rr::automated(&values, 1, 0.5), 0.25);
+        assert_eq!(rr::automated(&values, 9, 0.5), 0.5); // out of range: the base
+        assert_eq!(rr::automation_value_for_check(&values, 2), 0.75);
+        assert!(rr::automation_value_for_check(&values, -1).is_nan());
+        assert!(rr::automation_value_for_check(&values, rr::MAX_AUTOMATIONS as i32).is_nan());
+
+        let mut song = Song::default();
+        let mut c = ChannelDef::default();
+        c.sampler.pitch = 0.25;
+        song.channels.assign(vec![c]);
+        // no pitch automation: the knob's own cents
+        assert_eq!(rr::channel_knob_cents(&song, 0, -1, false, &values), 25.0);
+        assert_eq!(rr::channel_knob_cents(&song, 0, 0, true, &values), 25.0); // NaN value: own cents
+        // with a value: (the channel's shift + the knob value's semitones) in cents
+        let want = (lynx_core::song::channel_pitch_shift(&song.channels[0])
+            + lynx_core::song::channel_pitch_semitones(0.75))
+            * 100.0;
+        assert_eq!(rr::channel_knob_cents(&song, 0, 2, true, &values), want);
+        // no such channel
+        assert_eq!(rr::channel_knob_cents(&song, 7, -1, false, &values), 0.0);
+    }
+
+    #[test]
+    fn render_taps_copy_only_wanted_fitting_blocks() {
+        let mut taps = rr::RenderTaps::new(4, 2);
+        taps.wanted[1] = 1;
+        assert!(taps.wants(1) && !taps.wants(0) && !taps.wants(-1) && !taps.wants(2));
+        rr::copy_to_render_tap(&mut taps, 1, &[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0], 1);
+        assert_eq!(taps.data[1], vec![0.0, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0]);
+        // not wanted / not fitting: nothing copied
+        rr::copy_to_render_tap(&mut taps, 0, &[9.0; 2], &[9.0; 2], 0);
+        rr::copy_to_render_tap(&mut taps, 1, &[9.0; 3], &[9.0; 3], 2);
+        rr::copy_to_render_tap(&mut taps, 1, &[9.0], &[9.0], -1);
+        assert_eq!(taps.data[0], vec![0.0; 8]);
+        assert_eq!(taps.data[1], vec![0.0, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0]);
+        assert_eq!(taps.left(1).unwrap(), &[0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(taps.right(1).unwrap(), &[0.0, 4.0, 5.0, 6.0]);
+        assert!(taps.left(9).is_none());
+    }
+}
+
+// ---------------------------------------------------------------- RenderAhead.cpp partition + probe (tests/RenderAhead190gqTests.inc)
+
+mod render_ahead_partition_tests {
+    use crate::render_ahead::{self as ra, ProbeState};
+    use crate::rack_render as rr;
+    use lynx_core::song::{ChannelDef, EffectSlot, InstrumentKind, MixerTrack, Song};
+    use lynx_core::song::values::MixerSend;
+    use std::sync::atomic::Ordering;
+
+    /// The C++ test's song in miniature: six channels into four inserts and the Master, a side-chain and sends.
+    fn make_song() -> Song {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(); 6]);
+        song.mixer[5].input_channel = 0; // an insert with an audio input: live
+        let mut comp = EffectSlot::default();
+        comp.sidechain = 3;
+        song.mixer[2].effects.push(comp);
+        song.mixer[3].sends = vec![
+            MixerSend { target: 4, level: 0.6, pre: false },
+            MixerSend { target: 2, level: 0.3, pre: true },
+        ];
+        let tracks = [1, 2, 3, 4, 0, 1];
+        song.channels.assign(
+            tracks
+                .iter()
+                .map(|&t| ChannelDef { mixer_track: t, ..Default::default() })
+                .collect::<Vec<_>>(),
+        );
+        song
+    }
+
+    fn partition(song: &Song, live_channels: &[i32]) -> Option<ra::renderahead::Partition> {
+        let graph = rr::build_mixer_graph(song, &[]);
+        ra::renderahead::partition_of(song, &graph, &ra::renderahead::Block::new(), live_channels, &[], |_| false)
+    }
+
+    #[test]
+    fn partition_keeps_the_live_path_real_time() {
+        let song = make_song();
+        // nothing played live: the Master and the input insert only are real-time
+        let p = partition(&song, &[]).expect("worth rendering ahead");
+        assert_eq!(p.ahead_track[0], 0);
+        assert_eq!(p.ahead_track[5], 0);
+        assert_eq!(p.ahead_track[1..5], [1, 1, 1, 1]);
+        assert_eq!(p.ahead_channel[4], 1); // a channel straight to the Master: ahead, on the boundary
+        assert!(p.live_split.slots >= 1);
+
+        // channel 2 played live: it, insert 3 and all it feeds stay real-time; insert 1 doesn't
+        let p = partition(&song, &[2]).expect("worth rendering ahead");
+        assert_eq!(p.ahead_channel[2], 0);
+        assert_eq!(p.ahead_track[3], 0);
+        assert_eq!(p.ahead_track[4], 0);
+        assert_eq!(p.ahead_track[2], 0);
+        assert_eq!(p.ahead_channel[0], 1);
+        assert_eq!(p.ahead_channel[5], 1);
+        assert_eq!(p.ahead_track[1], 1);
+        assert_eq!(p.ahead_channel[1], 1); // into insert 2: ahead, a boundary channel
+
+        // a cut group ties channels together: channel 0 cut by channel 2 follows it live
+        let mut cut = make_song();
+        cut.channels[0].cut_group = 7;
+        cut.channels[2].cut_by = 7;
+        let p = partition(&cut, &[2]).expect("worth rendering ahead");
+        assert_eq!(p.ahead_channel[0], 0);
+        assert_eq!(p.ahead_track[1], 0);
+
+        // everything live: nothing to render ahead
+        assert!(partition(&song, &[0, 1, 2, 3, 4, 5]).is_none());
+    }
+
+    #[test]
+    fn plugin_midi_out_ties_source_and_target() {
+        let mut song = make_song();
+        song.channels[0].instrument = InstrumentKind::Plugin;
+        song.channels[0].plugin.midi_out_port = 3;
+        song.channels[1].instrument = InstrumentKind::Plugin;
+        song.channels[1].plugin.midi_in_port = 3;
+        // the target played live: the source plugin follows it into the live part
+        let p = partition(&song, &[1]).expect("worth rendering ahead");
+        assert_eq!(p.ahead_channel[1], 0);
+        assert_eq!(p.ahead_channel[0], 0);
+    }
+
+    #[test]
+    fn probe_account_measures_off_then_on_and_decides() {
+        let mut ahead = ra::RenderAhead::default();
+        ahead.set_sample_rate(1000.0);
+        // a heavy block puts the load average over the trigger; the next account starts the probe
+        ahead.note_load(0.8e9, 1000, true);
+        ahead.account(2.0e10, 0.0, 10_000, true, 7, 0.5, 0);
+        assert_eq!(ahead.probe_state(), ProbeState::Off);
+        assert_eq!(ahead.stats.probes.load(Ordering::Relaxed), 1);
+        assert!(!ahead.render_ahead_allowed());
+
+        // 3 s off, overrunning at 0.6 of a core
+        for _ in 0..3 {
+            ahead.account(2.0e9, 0.6e9, 1000, true, 7, 0.5, 0);
+        }
+        assert_eq!(ahead.probe_state(), ProbeState::On);
+        assert!(ahead.render_ahead_allowed());
+
+        // the "on" window engaged, at 0.3 of a core with no overruns: round 1 ends, off again cleanly
+        assert!(ahead.engage(ra::renderahead::Partition::default(), 64, 512));
+        for _ in 0..3 {
+            ahead.account(0.1e9, 0.3e9, 1000, true, 7, 0.5, 0);
+        }
+        assert_eq!(ahead.probe_state(), ProbeState::Off);
+        assert!(ahead.drain_requested());
+        ahead.disengage(false);
+        assert!(!ahead.drain_requested());
+
+        // round 2: off, then on again
+        for _ in 0..3 {
+            ahead.account(2.0e9, 0.6e9, 1000, true, 7, 0.5, 0);
+        }
+        assert_eq!(ahead.probe_state(), ProbeState::On);
+        assert!(ahead.engage(ra::renderahead::Partition::default(), 64, 512));
+        for _ in 0..3 {
+            ahead.account(0.1e9, 0.3e9, 1000, true, 7, 0.5, 0);
+        }
+        // the verdict: less CPU, no more overruns: kept on, probe figures published
+        assert_eq!(ahead.probe_state(), ProbeState::DecidedOn);
+        assert_eq!(ahead.stats.kept_on.load(Ordering::Relaxed), 1);
+        assert_eq!(ahead.stats.kept_off.load(Ordering::Relaxed), 0);
+        assert!((ahead.stats.probe_cpu_off() - 60.0).abs() < 1e-3);
+        assert!((ahead.stats.probe_cpu_on() - 30.0).abs() < 1e-3);
+        assert!(ahead.stats.probe_over_off() > 0.0);
+        assert_eq!(ahead.stats.probe_over_on(), 0.0);
+
+        // a project change ends the verdict at once (and asks for a drain while engaged)
+        ahead.account(0.1e9, 0.1e9, 1000, true, 99, 0.5, 0);
+        assert_eq!(ahead.probe_state(), ProbeState::None);
+        assert!(ahead.drain_requested());
+    }
+
+    #[test]
+    fn probe_on_window_that_cannot_start_decides_off() {
+        let mut ahead = ra::RenderAhead::default();
+        ahead.set_sample_rate(1000.0);
+        ahead.note_load(0.8e9, 1000, true);
+        ahead.account(2.0e10, 0.0, 10_000, true, 7, 0.5, 0);
+        for _ in 0..3 {
+            ahead.account(2.0e9, 0.6e9, 1000, true, 7, 0.5, 0);
+        }
+        assert_eq!(ahead.probe_state(), ProbeState::On);
+        // never engaged: past warm-up + 1 s it is decided off
+        ahead.account(0.1e9, 0.1e9, 1000, true, 7, 0.5, 0);
+        assert_eq!(ahead.probe_state(), ProbeState::On);
+        ahead.account(0.1e9, 0.1e9, 1000, true, 7, 0.5, 0);
+        assert_eq!(ahead.probe_state(), ProbeState::DecidedOff);
+        assert_eq!(ahead.stats.kept_off.load(Ordering::Relaxed), 1);
+        assert!(!ahead.render_ahead_allowed());
+        // always-engage bypasses the probe entirely (account does nothing)
+        ahead.set_always_engage(true);
+        ahead.account(2.0e10, 0.0, 10_000, true, 7, 0.5, 0);
+        assert_eq!(ahead.probe_state(), ProbeState::DecidedOff);
+        assert!(ahead.render_ahead_allowed());
+    }
+
+    #[test]
+    fn load_average_spike_and_backoff_window() {
+        let mut ahead = ra::RenderAhead::default();
+        ahead.set_sample_rate(1000.0);
+        // 1 s at 0.8 load: average 0.8, spike latched (0.8 >= engageSpike)
+        ahead.note_load(0.8e9, 1000, true);
+        assert!((ahead.load_average() - 0.8).abs() < 1e-9);
+        assert!(ahead.spiked());
+        // a quiet second settles the average to 0 and clears the spike (0 < engageLoad/2)
+        ahead.note_load(0.0, 1000, true);
+        assert!((ahead.load_average()).abs() < 1e-9);
+        assert!(!ahead.spiked());
+        // not playing: the average still moves, but no spike is latched
+        ahead.note_load(10.0e9, 1000, false);
+        assert!((ahead.load_average() - 10.0).abs() < 1e-9);
+        assert!(!ahead.spiked());
+
+        // back-off: only a decided-on probe backs off, and only on a window that mostly waited
+        assert!(!ahead.backoff_window_tick(1000, 0.0));
+        ahead.set_backoff(2.0, 7);
+        assert_eq!(ahead.backoff_tick(1000, true, 7), 1.0);
+        assert_eq!(ahead.backoff_tick(1000, true, 8), 0.0); // the project changed: up again
+        assert!(ahead.render_ahead_needed() == ahead.render_ahead_allowed());
+
+        // drive the probe to decidedOn cheaply via the public account path is long;
+        // here the window counters themselves: waits over the share reset the window
+        for _ in 0..3 {
+            ahead.note_window_wait();
+        }
+        let backed = ahead.backoff_window_tick(1000, 0.0);
+        assert!(!backed); // probe is None: no back-off (the probe measures its own "on" window)
+        assert_eq!(ahead.stats.backoffs.load(Ordering::Relaxed), 0);
+    }
+}
+
+// ---------------------------------------------------------------- hardware outputs (tests/HwOut156Tests.inc)
+
+mod rack_hw_feed_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::project::{ClipGrid, OutputMode, OUTPUT_DEFAULT};
+    use lynx_core::song::{InputMonitor, Song};
+
+    fn hw_song() -> Song {
+        // HwOut156Tests.inc (hwout_renderer_feeds_buses_and_master): inserts 2,3,4 monitor live
+        // inputs to outputs 3 (mono sum), 3 (mono left) and 5-6 (stereo)
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(5));
+        song.channels.assign(vec![]);
+        for t in 2..5 {
+            song.mixer[t].monitor = InputMonitor::On;
+        }
+        song.mixer[2].input_channel = 0; // stereo input 1-2
+        song.mixer[2].output_channel = 2; // -> Out 3, mono sum
+        song.mixer[2].output_mode = OutputMode::MonoSum;
+        song.mixer[3].input_channel = 2; // mono input 3
+        song.mixer[3].input_stereo = false;
+        song.mixer[3].output_channel = 2; // -> Out 3 too, left only (adds)
+        song.mixer[3].output_mode = OutputMode::MonoLeft;
+        song.mixer[4].input_channel = 0; // -> Out 5 - Out 6 (stereo)
+        song.mixer[4].output_channel = 4;
+        song
+    }
+
+    fn live_input<'a>(a: &'a [f32], b: &'a [f32], c: &'a [f32]) -> rr::LiveInput<'a> {
+        rr::LiveInput { channels: vec![Some(a), Some(b), Some(c)], num_channels: 3, armed: vec![false; 5], recording: false }
+    }
+
+    fn drain(hw: &mut rr::HardwareOutput, outs: &mut [Vec<f32>]) {
+        let n_outs = outs.len();
+        let mut ptrs: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+        hw.drain_into(&mut ptrs, n_outs, |ch| if ch < 5 { ch } else { -1 }, 256);
+    }
+
+    fn run(core: &mut rr::RackCore, song: &Song, state: &mut rr::RackState, live: &rr::LiveInput, hw: &mut rr::HardwareOutput, l: &mut [f32], r: &mut [f32]) {
+        let graph = rr::build_mixer_graph(song, &[]);
+        core.process_hardware(song, &graph, state, l.len() as i32, l, r, Some(live), false, Some(hw), &mut |_, _, _, _, _| false);
+    }
+
+    #[test]
+    fn hwout_renderer_feeds_buses_and_master() {
+        // tests/HwOut156Tests.inc (hwout_renderer_feeds_buses_and_master)
+        let mut song = hw_song();
+        let mut state = rr::RackState::build_no_latency(&song, None);
+        assert_eq!(state.hw_routes.len(), 3);
+        assert!(state.hw_routes.iter().all(|route| route.delay.is_none())); // no latency anywhere
+        assert_eq!((state.hw_routes[0].track, state.hw_routes[0].channel, state.hw_routes[0].mode), (2, 2, OutputMode::MonoSum));
+        assert_eq!((state.hw_routes[1].track, state.hw_routes[1].channel, state.hw_routes[1].mode), (3, 2, OutputMode::MonoLeft));
+        assert_eq!((state.hw_routes[2].track, state.hw_routes[2].channel), (4, 4));
+
+        let mut core = rr::RackCore::default();
+        let mut hw = rr::HardwareOutput::new();
+        let (a, b, c) = (vec![0.25f32; 256], vec![-0.5f32; 256], vec![0.75f32; 256]);
+        let live = live_input(&a, &b, &c);
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut outs: Vec<Vec<f32>> = (0..6).map(|_| vec![0.0; 256]).collect();
+
+        // not active (no device / an export): nothing reaches the buses
+        run(&mut core, &song, &mut state, &live, &mut hw, &mut l, &mut r);
+        drain(&mut hw, &mut outs);
+        assert_eq!(outs[2][100], 0.0);
+
+        hw.active = true;
+        run(&mut core, &song, &mut state, &live, &mut hw, &mut l, &mut r);
+        // the inserts still reach the Master (the output target is a parallel path)
+        assert!((l[100] - (0.25 + 0.75 + 0.25)).abs() < 1e-3, "master L = {}", l[100]);
+        drain(&mut hw, &mut outs);
+        assert!((outs[2][100] - ((0.25 - 0.5) * 0.5 + 0.75)).abs() < 1e-3, "Out 3 = {}", outs[2][100]); // sum of 2 + left of 3
+        assert!((outs[4][100] - 0.25).abs() < 1e-3, "Out 5 = {}", outs[4][100]); // pair 5-6: left on Out 5
+        assert_eq!(outs[5][100], 0.0); // missing Out 6 dropped
+        assert_eq!(outs[0][100], 0.0);
+        assert_eq!(outs[1][100], 0.0);
+
+        // the buses were cleared: a second drain adds nothing
+        drain(&mut hw, &mut outs);
+        assert!((outs[4][100] - 0.25).abs() < 1e-3);
+
+        // a muted insert sends nothing to its output either (past the fader ramp)
+        song.mixer[4].muted = true;
+        let mut muted = rr::RackState::build_no_latency(&song, Some(&state));
+        for _ in 0..12 {
+            run(&mut core, &song, &mut muted, &live, &mut hw, &mut l, &mut r);
+            outs[4].fill(0.0);
+            drain(&mut hw, &mut outs);
+        }
+        assert!(outs[4][100].abs() < 1e-6, "muted Out 5 = {}", outs[4][100]);
+
+        // a target past the buses is ignored, not a crash
+        song.mixer[2].output_channel = 200;
+        let far = rr::RackState::build_no_latency(&song, Some(&muted));
+        assert_eq!(far.hw_routes.len(), 2);
+        assert!(hw.bus(64, 0, 1).is_none() && hw.bus(0, rr::HardwareOutput::CAPACITY, 1).is_none());
+        hw.clear();
+    }
+
+    #[test]
+    fn hwout_routing_math() {
+        // tests/HwOut156Tests.inc (hwout_routing_math): the addToOutput law behind the feed
+        let (l, r) = ([0.5f32, 1.0], [-0.5f32, 0.25]);
+        let (mut a, mut b) = ([0.0f32; 2], [0.0f32; 2]);
+        rr::add_to_output(Some(&l), Some(&r), OutputMode::Stereo, Some(&mut a), Some(&mut b));
+        assert_eq!(a, [0.5, 1.0]);
+        assert_eq!(b, [-0.5, 0.25]);
+
+        a = [0.0; 2];
+        rr::add_to_output(Some(&l), Some(&r), OutputMode::MonoSum, Some(&mut a), None);
+        assert_eq!(a[0], 0.0);
+        assert!((a[1] - 0.625).abs() < 1e-7); // (L+R)/2
+
+        a = [0.0; 2];
+        rr::add_to_output(Some(&l), Some(&r), OutputMode::MonoLeft, Some(&mut a), None);
+        assert_eq!(a, [0.5, 1.0]);
+        rr::add_to_output(Some(&l), Some(&r), OutputMode::MonoRight, Some(&mut a), None); // adds, never overwrites
+        assert_eq!(a[0], 0.0);
+        assert_eq!(a[1], 1.25);
+
+        let (c, mut m) = ([0.3f32], [0.0f32]); // a centred mono source keeps its level on mono sum
+        rr::add_to_output(Some(&c), Some(&c), OutputMode::MonoSum, Some(&mut m), None);
+        assert!((m[0] - 0.3).abs() < 1e-7);
+
+        rr::add_to_output(None, Some(&r), OutputMode::Stereo, Some(&mut a), Some(&mut b)); // no crash
+        rr::add_to_output(Some(&l), Some(&r), OutputMode::Stereo, None, None);
+        assert_eq!(a[1], 1.25);
+    }
+
+    #[test]
+    fn hw_route_delay_lines_up_with_the_master() {
+        // RackState::buildPdc: length = pdc.total - outLat[track], only when compensated
+        let mut song = hw_song();
+        let mut state = rr::RackState::build(&song, None, 4, &[0, 0, 0, 0, 0]);
+        assert!(state.hw_routes.iter().all(|r| r.delay.as_ref().map(|d| d.length()) == Some(4)));
+        song.mixer[2].compensate_master_latency = false;
+        state = rr::RackState::build(&song, Some(&state), 4, &[0, 0, 0, 0, 0]);
+        assert!(state.hw_routes[0].delay.is_none()); // uncompensated: no line (FL)
+        assert!(state.hw_routes[1].delay.as_ref().map(|d| d.length()) == Some(4));
+
+        // the feed: constant input lands on the bus `delay` samples late
+        let mut song2 = hw_song();
+        song2.mixer[2].output_channel = 0;
+        song2.mixer[2].output_mode = OutputMode::Stereo;
+        song2.mixer[3].output_channel = -1;
+        song2.mixer[4].output_channel = -1;
+        let mut state2 = rr::RackState::build(&song2, None, 4, &[0, 0, 0, 0, 0]);
+        assert_eq!(state2.hw_routes.len(), 1);
+        let mut core = rr::RackCore::default();
+        let mut hw = rr::HardwareOutput::new();
+        hw.active = true;
+        let (a, b, c) = (vec![1.0f32; 8], vec![1.0f32; 8], vec![0.0f32; 8]);
+        let live = rr::LiveInput { channels: vec![Some(&a[..]), Some(&b[..]), Some(&c[..])], num_channels: 3, armed: vec![false; 5], recording: false };
+        let (mut l, mut r) = (vec![0.0f32; 8], vec![0.0f32; 8]);
+        let mut outs: Vec<Vec<f32>> = (0..2).map(|_| vec![0.0; 8]).collect();
+        run(&mut core, &song2, &mut state2, &live, &mut hw, &mut l, &mut r);
+        let mut ptrs: Vec<&mut [f32]> = outs.iter_mut().map(|o| &mut o[..]).collect();
+        hw.drain_into(&mut ptrs, 2, |ch| ch, 8);
+        assert_eq!(outs[0][..4], [0.0; 4]);
+        assert_eq!(outs[0][4..], [1.0; 4]);
+        assert_eq!(outs[1][4..], [1.0; 4]);
+    }
+
+    #[test]
+    fn hw_cue_routes_only_when_the_cue_out_is_separate() {
+        // SessionMixer.h cueActive + RackState::buildPdc's cue routes (round 190nc)
+        let mut song = hw_song();
+        song.mixer[2].cue = true;
+        song.clip_grid = Some(ClipGrid::default());
+        // Cue Out on the Main pair: cue mode is not active, no cue route
+        song.clip_grid.as_mut().unwrap().cue.cue_mode = true;
+        song.clip_grid.as_mut().unwrap().cue.out = OUTPUT_DEFAULT;
+        assert!(!rr::cue_active(&song, rr::HW_MAX_CHANNELS));
+        let state = rr::RackState::build_no_latency(&song, None);
+        assert!(state.hw_routes.iter().all(|r| !r.cue));
+        // Cue Out separate (Out 9-10): the cued track also routes there
+        song.clip_grid.as_mut().unwrap().cue.out = 8;
+        assert!(rr::cue_active(&song, rr::HW_MAX_CHANNELS));
+        let state = rr::RackState::build(&song, None, 3, &[0, 0, 0, 0, 0]);
+        let cue_route = state.hw_routes.iter().find(|r| r.cue).expect("cue route");
+        assert_eq!((cue_route.track, cue_route.channel), (2, 8));
+        assert_eq!(cue_route.delay.as_ref().map(|d| d.length()), Some(3)); // cue lines always line up
+    }
+
+    #[test]
+    fn input_monitored_and_channels_follow_the_cxx() {
+        // LiveInput.h: inputMonitored / inputChannelsOf
+        use lynx_core::song::MixerTrack;
+        assert!(!rr::input_monitored(InputMonitor::Off, true, false, false));
+        assert!(rr::input_monitored(InputMonitor::WhenArmed, true, false, false));
+        assert!(!rr::input_monitored(InputMonitor::WhenArmed, false, true, true));
+        assert!(rr::input_monitored(InputMonitor::Automatic, true, false, false)); // stopped: hears
+        assert!(!rr::input_monitored(InputMonitor::Automatic, true, true, false)); // playing, not recording: silent
+        assert!(rr::input_monitored(InputMonitor::Automatic, true, true, true));
+        assert!(rr::input_monitored(InputMonitor::On, false, true, false));
+
+        let mut track = MixerTrack::default();
+        track.input_channel = 0;
+        assert_eq!(rr::input_channels_of(&track, 3), (0, 2));
+        track.input_stereo = false;
+        assert_eq!(rr::input_channels_of(&track, 3), (0, 1));
+        track.input_stereo = true;
+        assert_eq!(rr::input_channels_of(&track, 1), (0, 1)); // no second channel on the device
+        track.input_channel = 3;
+        assert_eq!(rr::input_channels_of(&track, 3), (0, 0)); // past the device: none
+        track.input_channel = -1;
+        assert_eq!(rr::input_channels_of(&track, 3), (0, 0));
+    }
+}
+
+// ---------------------------------------------------------------- RenderAhead (tests/RenderAhead190gqTests.inc, pure-logic part)
+
+#[test]
+fn render_ahead_plans_blocks_as_the_callback_does() {
+    use crate::render_ahead::renderahead::{plan_sub_block, transport_tps, TransportModel};
+    use lynx_core::song::markerplan::{JumpKind, MarkerJump, MarkerPlan};
+
+    let mut m = TransportModel::new();
+    m.sample_rate = 44100.0;
+    m.device_block = 64;
+    m.song_mode = true;
+    m.loop_start = 960.0;
+    m.loop_end = 1920.0;
+    let tps = transport_tps(120.0, 44100.0);
+
+    // inside the loop: one sub-block of the whole device block
+    let a = plan_sub_block(&m, 1000.0, 0, tps);
+    assert!(a.start == 1000.0 && a.samples == 64 && a.next == 1000.0 + 64.0 * tps && !a.last);
+
+    // the loop's end inside the block: split there, the position back to the loop's start
+    let before = 1920.0 - 10.5 * tps;
+    let b = plan_sub_block(&m, before, 0, tps);
+    assert_eq!(b.samples, 11);
+    assert_eq!(b.next, 960.0);
+    let c = plan_sub_block(&m, b.next, b.samples, tps);
+    assert!(c.start == 960.0 && c.samples == 53);
+
+    // already past the end (a seek there): wrapped first
+    let d = plan_sub_block(&m, 1925.0, 0, tps);
+    assert!(d.start == 960.0 && d.samples == 64);
+
+    // no loop region: the song's end
+    m.loop_start = 0.0;
+    m.loop_end = 0.0;
+    m.song_end = 3840.0;
+    let e = plan_sub_block(&m, 3840.0 - 5.2 * tps, 0, tps);
+    assert!(e.samples == 6 && e.next == 0.0);
+
+    // Pattern mode: the position runs on
+    m.song_mode = false;
+    let f = plan_sub_block(&m, 5000.0, 0, tps);
+    assert!(f.samples == 64 && f.next == 5000.0 + 64.0 * tps);
+
+    // a marker jump inside the block: nothing after it is foreseen
+    m.song_mode = true;
+    let mut plan = MarkerPlan::default();
+    plan.count = 1;
+    plan.jumps[0] = MarkerJump { at: 3000, kind: JumpKind::Jump, to: 100 };
+    m.markers = Some(plan);
+    m.song_end = 0.0;
+    let g = plan_sub_block(&m, 3000.0 - 20.2 * tps, 0, tps);
+    assert!(g.samples == 21 && g.last);
+
+    // the user's quantized jump waiting: the same
+    if let Some(ref mut p) = m.markers {
+        p.count = 0;
+    }
+    m.pending_at = 2000.0;
+    let h = plan_sub_block(&m, 2000.0 - 3.5 * tps, 0, tps);
+    assert!(h.samples == 4 && h.last);
+}

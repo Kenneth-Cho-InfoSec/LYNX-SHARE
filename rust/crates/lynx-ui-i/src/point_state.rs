@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn band_mouse_up() {
+    fn band_mouse_up_decision() {
         assert_eq!(band_mouse_up(10, 10, false, false, false), BandUpAction::KeepBand);
         assert_eq!(band_mouse_up(1, 1, true, false, false), BandUpAction::SelectPoint);
         assert_eq!(band_mouse_up(1, 1, false, false, false), BandUpAction::SelectClip { shift: false });

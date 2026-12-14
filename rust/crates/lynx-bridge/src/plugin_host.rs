@@ -478,6 +478,7 @@ pub fn open_message(description: &PluginDescription, shm: &str, sample_rate: f64
 mod tests {
     use super::*;
     use crate::shared::SharedBlock;
+    use crate::test_support::Rng;
 
     #[derive(Default)]
     struct FakeEditor {
@@ -793,5 +794,23 @@ mod tests {
         let parsed = PluginDescription::from_xml_string(message.get_str("description").unwrap()).unwrap();
         assert_eq!(parsed.name, "Synth");
         assert_eq!(process_id(), std::process::id() as i32);
+    }
+
+    #[test]
+    fn state_capture_and_restore_round_trip_generated_bytes() {
+        let mut rng = Rng::new(0x5EED_0006);
+        let mut adapter = PluginHostAdapter::new(host());
+        let mut plugin = HostedPlugin::new(Box::new(FakeInstance::default()));
+        for _ in 0..100 {
+            let state: Vec<u8> = (0..rng.below(64)).map(|_| rng.byte()).collect();
+            plugin.instance.set_state_information(&state);
+
+            let captured = adapter.capture_state(&plugin);
+            // a fresh plugin restored from the captured text holds exactly the same state
+            let mut restored = HostedPlugin::new(Box::new(FakeInstance::default()));
+            adapter.set_state(&mut restored, &captured);
+            assert_eq!(restored.instance.get_state_information(), state);
+            assert_eq!(adapter.capture_state(&restored), captured);
+        }
     }
 }

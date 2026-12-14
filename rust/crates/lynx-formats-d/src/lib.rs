@@ -13,7 +13,9 @@
 pub mod aac;
 pub mod aiff;
 pub mod audio;
+pub mod cachebudget;
 pub mod cachecheck;
+pub mod contentshare;
 pub mod flac;
 pub mod mp3_format;
 pub mod ncw;

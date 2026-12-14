@@ -160,7 +160,6 @@ mod tests {
                 "a value 0 1", "b value 0 1",
                 "a gesture 0 Changed", "b gesture 0 Changed",
                 "a value 0 0.25", "b value 0 0.25",
-                "a gesture 0 Changed", "b gesture 0 Changed",
                 "a gesture 0 Ended", "b gesture 0 Ended",
             ]
         );

@@ -238,7 +238,10 @@ mod imp {
 
     pub struct Transport {
         read: RawFd,
-        write: RawFd,
+        /// The write end, opened on the first write for a named pipe: a FIFO's write end can only
+        /// open once the other side reads, and keeping it `O_RDWR` would hide the peer's close.
+        write: Option<RawFd>,
+        write_path: Option<std::path::PathBuf>,
         /// The FIFOs a `create_named` made: removed when this end closes (the parent's job, as with
         /// the shared-memory names).
         cleanup: Vec<std::path::PathBuf>,
@@ -258,7 +261,7 @@ mod imp {
                     return Err(error);
                 }
             };
-            let bare = |read, write| Self { read, write, cleanup: Vec::new() };
+            let bare = |read, write| Self { read, write: Some(write), write_path: None, cleanup: Vec::new() };
             Ok((bare(a_read, a_write), bare(b_read, b_write)))
         }
 
@@ -270,11 +273,13 @@ mod imp {
             (dir.join(format!("{name}-to-worker")), dir.join(format!("{name}-from-worker")))
         }
 
-        fn open_fifo(path: &std::path::Path) -> io::Result<RawFd> {
+        fn open_fifo(path: &std::path::Path, write: bool) -> io::Result<RawFd> {
             let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            // SAFETY: our path; O_RDWR so opening never waits for the other side (as the macOS
-            // doorbell FIFOs), O_NONBLOCK for poll, O_CLOEXEC so a child cannot inherit it
-            let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            // SAFETY: our path. One direction per end (O_RDONLY / O_WRONLY): the read end then sees
+            // the peer's close as EOF, which O_RDWR would hide. O_NONBLOCK so opening waits for
+            // nothing, O_CLOEXEC so a child cannot inherit it.
+            let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+            let fd = unsafe { libc::open(name.as_ptr(), access | libc::O_NONBLOCK | libc::O_CLOEXEC) };
             if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
         }
 
@@ -289,8 +294,14 @@ mod imp {
                 }
             }
             let built = (|| {
-                // the parent reads the child's replies and writes its requests
-                Ok(Self { read: Self::open_fifo(&from_worker)?, write: Self::open_fifo(&to_worker)?, cleanup: vec![to_worker.clone(), from_worker.clone()] })
+                // the parent reads the child's replies and writes its requests; the write end opens
+                // when the child does (a FIFO's write end needs a reader)
+                Ok(Self {
+                    read: Self::open_fifo(&from_worker, false)?,
+                    write: None,
+                    write_path: Some(to_worker.clone()),
+                    cleanup: vec![to_worker.clone(), from_worker.clone()],
+                })
             })();
             match built {
                 Ok(transport) => Ok(transport),
@@ -307,16 +318,18 @@ mod imp {
             // the parent creates the FIFOs as it launches this process; wait briefly for them
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                match (Self::open_fifo(&to_worker), Self::open_fifo(&from_worker)) {
-                    (Ok(read), Ok(write)) => return Ok(Self { read, write, cleanup: Vec::new() }),
+                match (Self::open_fifo(&to_worker, false), Self::open_fifo(&from_worker, true)) {
+                    (Ok(read), Ok(write)) => {
+                        return Ok(Self { read, write: Some(write), write_path: None, cleanup: Vec::new() })
+                    }
                     (read, write) => {
                         // SAFETY: whichever descriptor opened is ours
                         unsafe {
-                            if read.is_ok() {
-                                libc::close(read.unwrap());
+                            if let Ok(fd) = read {
+                                libc::close(fd);
                             }
-                            if write.is_ok() {
-                                libc::close(write.unwrap());
+                            if let Ok(fd) = write {
+                                libc::close(fd);
                             }
                         }
                         if Instant::now() >= deadline {
@@ -328,12 +341,34 @@ mod imp {
             }
         }
 
+        /// Opens the write end of a named pipe once its reader exists (5 s, as the child's wait).
+        fn ensure_write(&mut self) -> Option<RawFd> {
+            if let Some(fd) = self.write {
+                return Some(fd);
+            }
+            let path = self.write_path.as_ref()?;
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match Self::open_fifo(path, true) {
+                    Ok(fd) => {
+                        self.write = Some(fd);
+                        return Some(fd);
+                    }
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => return None,
+                }
+            }
+        }
+
         pub fn wait_readable(&self, deadline: Option<Instant>) -> bool {
             wait(self.read, libc::POLLIN, deadline)
         }
 
-        pub fn wait_writable(&self, deadline: Option<Instant>) -> bool {
-            wait(self.write, libc::POLLOUT, deadline)
+        pub fn wait_writable(&mut self, deadline: Option<Instant>) -> bool {
+            match self.ensure_write() {
+                Some(fd) => wait(fd, libc::POLLOUT, deadline),
+                None => false,
+            }
         }
 
         pub fn read(&mut self, out: &mut [u8]) -> Read {
@@ -352,8 +387,11 @@ mod imp {
         }
 
         pub fn write(&mut self, data: &[u8]) -> Write {
+            let Some(write) = self.ensure_write() else {
+                return Write::Nothing;
+            };
             // SAFETY: a write of our bytes to our descriptor
-            let n = unsafe { libc::write(self.write, data.as_ptr() as *const libc::c_void, data.len()) };
+            let n = unsafe { libc::write(write, data.as_ptr() as *const libc::c_void, data.len()) };
             if n > 0 {
                 return Write::Written(n as usize);
             }
@@ -364,11 +402,15 @@ mod imp {
         }
 
         pub fn close(&mut self) {
-            for fd in [&mut self.read, &mut self.write] {
-                if *fd >= 0 {
+            if self.read >= 0 {
+                // SAFETY: the descriptor is ours and open
+                unsafe { libc::close(self.read) };
+                self.read = -1;
+            }
+            if let Some(fd) = self.write.take() {
+                if fd >= 0 {
                     // SAFETY: the descriptor is ours and open
-                    unsafe { libc::close(*fd) };
-                    *fd = -1;
+                    unsafe { libc::close(fd) };
                 }
             }
             for fifo in std::mem::take(&mut self.cleanup) {
@@ -498,6 +540,10 @@ mod imp {
         /// a thread per connection, upgrade to an overlapped event wait if connections multiply).
         connect: Option<std::thread::JoinHandle<()>>,
     }
+
+    // SAFETY: a named-pipe handle is a kernel object, usable from any thread; this end is moved to
+    // one thread at a time (the raw pointer alone is not `Send`).
+    unsafe impl Send for Transport {}
 
     fn wide_pipe_name(name: &str) -> Vec<u16> {
         // `name` was checked to be a plain token by PipeChannel::create_named / open_named

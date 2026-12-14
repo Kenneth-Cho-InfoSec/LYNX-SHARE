@@ -86,9 +86,163 @@ pub fn fault_is_plugins(pc: usize, caller: usize, walk: &[usize], modules: &dyn 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The faulting thread's stack and the process behind it (CrashGuard.cpp `onOwnStack`, `walksToThreadStart`,
+// `processStartTime`, `processRunning`)
+
+/// `onOwnStack`: the stack pointer is inside this thread's stack and 8-byte aligned.
+pub fn on_own_stack(rsp: u64, stack_low: u64, stack_high: u64) -> bool {
+    rsp >= stack_low && rsp.saturating_add(8) <= stack_high && rsp & 7 == 0
+}
+
+/// What `walksToThreadStart` asks of a thread's context: its registers, the stack it reads, the unwind tables
+/// and the modules. `RtlVirtualUnwind` / `RtlLookupFunctionEntry` / `RtlPcToFileHeader` are behind this trait so
+/// the decision itself is portable and testable.
+pub trait ThreadWalk {
+    fn rip(&self) -> u64;
+    fn rsp(&self) -> u64;
+    fn set_rip(&mut self, rip: u64);
+    fn set_rsp(&mut self, rsp: u64);
+    /// The 8-byte word at `address` (on the thread's stack), if it can be read.
+    fn stack_word(&self, address: u64) -> Option<u64>;
+    /// `RtlLookupFunctionEntry`: `rip` has unwind info.
+    fn has_unwind_info(&self, rip: u64) -> bool;
+    /// `RtlVirtualUnwind`: move the context to the caller.
+    fn unwind(&mut self);
+    /// `RtlPcToFileHeader`: the base of the module that holds `address`, if any.
+    fn module_of(&self, address: u64) -> Option<u64>;
+}
+
+/// Whether a walk from `walk` reaches the thread's first frame the way Windows' exception dispatch has to
+/// before it can call the top-level filter: every frame inside the thread's stack, every caller's address
+/// inside a module (or code with unwind tables of its own), and the last frame one of ntdll's thread / fiber
+/// start functions. No C++ objects here (SEH frame in the original).
+pub fn walks_to_thread_start(walk: &mut dyn ThreadWalk, stack_low: u64, stack_high: u64, ntdll: u64) -> bool {
+    let mut last = 0u64;
+    for frame in 0..4096 {
+        let rip = walk.rip();
+        if rip == 0 {
+            return last != 0 && walk.module_of(last) == Some(ntdll);
+        }
+        if !on_own_stack(walk.rsp(), stack_low, stack_high) {
+            return false;
+        }
+        last = rip;
+        if !walk.has_unwind_info(rip) {
+            // A leaf function: the return address is on top of the stack. (A caller that is in no module and
+            // has no unwind table is not code: the walk is reading something else than return addresses.)
+            if frame > 0 && walk.module_of(rip).is_none() {
+                return false;
+            }
+            let Some(return_address) = walk.stack_word(walk.rsp()) else { return false };
+            walk.set_rip(return_address);
+            walk.set_rsp(walk.rsp() + 8);
+            continue;
+        }
+        walk.unwind();
+    }
+    false
+}
+
+/// `processRunning`'s decision once the OS has answered: a pid, the start time recorded for it, whether the
+/// process is still active, and the start time the OS reports now (0 = not asked / not known).
+pub fn process_running_decision(pid: u32, start_time: u64, still_active: bool, queried_start_time: u64) -> bool {
+    pid != 0 && still_active && (start_time == 0 || queried_start_time == start_time)
+}
+
+/// The process's start time (`processStartTime`): the Windows creation time, 0 elsewhere.
+pub fn process_start_time() -> u64 {
+    #[cfg(windows)]
+    {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that must not be closed; GetProcessTimes only fills
+        // the four output structs.
+        unsafe { creation_time(win_process::GetCurrentProcess()) }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Whether `pid` is still running (`processRunning`): on Unix any process with that pid; on Windows one that
+/// has not exited and whose creation time matches `start_time` (a reused pid is not the same process).
+pub fn process_running(pid: u32, start_time: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let _ = start_time; // not recorded on Unix: the pid is the identity
+        // SAFETY: signal 0 only checks that the process exists; it sends nothing.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: OpenProcess either fails (null) or returns a handle this function closes; the outputs are
+        // valid locals.
+        unsafe {
+            let process = win_process::OpenProcess(win_process::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let mut exit_code = 0u32;
+            let running = win_process::GetExitCodeProcess(process, &mut exit_code) != 0
+                && exit_code == win_process::STILL_ACTIVE
+                && (start_time == 0 || creation_time(process) == start_time);
+            win_process::CloseHandle(process);
+            running
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = start_time;
+        false
+    }
+}
+
+#[cfg(windows)]
+mod win_process {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct FileTime {
+        pub low: u32,
+        pub high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+        pub fn GetProcessTimes(process: *mut c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const STILL_ACTIVE: u32 = 259;
+}
+
+/// The creation time of a process handle as the `FILETIME` value (0 on failure), as `creationTime` does.
+#[cfg(windows)]
+fn creation_time(process: *mut std::ffi::c_void) -> u64 {
+    let mut created = win_process::FileTime { low: 0, high: 0 };
+    let mut exited = win_process::FileTime { low: 0, high: 0 };
+    let mut kernel = win_process::FileTime { low: 0, high: 0 };
+    let mut user = win_process::FileTime { low: 0, high: 0 };
+    // SAFETY: the handle is a process handle and the four pointers are valid FILE_TIME outputs.
+    let ok = unsafe { win_process::GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    if ok == 0 {
+        0
+    } else {
+        ((created.high as u64) << 32) | created.low as u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Module frames on Unix (dladdr walk, backtrace)
 
-// shortcut: aarch64/macOS unwind details beyond the cfg below are added when those targets are exercised in CI.
+// shortcut: macOS unwind details beyond the cfg below are added when that target is exercised in CI; the
+// aarch64 vDSO register fallback's pure walk is ported below (`aarch64_vdso_frames`), its ucontext handler stays glue.
 #[cfg(unix)]
 pub struct DlInfo {
     pub base: usize,
@@ -361,7 +515,7 @@ mod guard {
             return 0;
         }
         // SAFETY: the context is the ucontext_t the kernel hands a SA_SIGINFO handler.
-        unsafe { (*((context as *const libc::ucontext_t))).uc_mcontext.__ss.__rip as usize }
+        unsafe { (*(*((context as *const libc::ucontext_t))).uc_mcontext).__ss.__rip as usize }
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -370,7 +524,7 @@ mod guard {
             return 0;
         }
         // SAFETY: the context is the ucontext_t the kernel hands a SA_SIGINFO handler.
-        unsafe { (*((context as *const libc::ucontext_t))).uc_mcontext.__ss.__pc as usize }
+        unsafe { (*(*((context as *const libc::ucontext_t))).uc_mcontext).__ss.__pc as usize }
     }
 
     #[cfg(not(any(
@@ -411,7 +565,7 @@ mod guard {
         }
         // SAFETY: the stack pointer in the context points at the pushed return address.
         unsafe {
-            let rsp = (*((context as *const libc::ucontext_t))).uc_mcontext.__ss.__rsp as usize;
+            let rsp = (*(*((context as *const libc::ucontext_t))).uc_mcontext).__ss.__rsp as usize;
             if rsp == 0 { 0 } else { *(rsp as *const usize) }
         }
     }
@@ -422,7 +576,7 @@ mod guard {
             return 0;
         }
         // SAFETY: the context is the ucontext_t the kernel hands a SA_SIGINFO handler.
-        unsafe { (*((context as *const libc::ucontext_t))).uc_mcontext.__ss.__lr as usize }
+        unsafe { (*(*((context as *const libc::ucontext_t))).uc_mcontext).__ss.__lr as usize }
     }
 
     #[cfg(not(any(
@@ -721,7 +875,8 @@ pub fn frame_text(module_file: Option<&str>, base: usize, symbol: Option<&str>, 
     match module_file {
         None => format!("0x{address:x}"),
         Some(file) => {
-            let short = file.rsplit('/').next().unwrap_or(file);
+            // both separators: a Windows module path is "C:\...\foo.dll" (the C++ narrows its last component)
+            let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
             let offset = address.wrapping_sub(base);
             match symbol {
                 Some(symbol) => format!("{short}+0x{offset:x}  ({symbol})"),
@@ -807,8 +962,69 @@ impl HangWatchThread {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The aarch64 vDSO stack fallback (CrashGuard.cpp round 190oy, `onSampleSignal`'s Linux/aarch64 branch): a
+// thread spinning in the vDSO (e.g. `clock_gettime`) unwinding stops at one frame, so a short sample is
+// completed from the interrupted registers — pc, the link register (the vDSO function is a leaf), then the
+// AArch64 frame-record chain (`x29 -> {caller's x29, return address}`). Return addresses can carry a PAC
+// signature in their top bits; user addresses on Linux arm64 have 48 bits, so they are stripped to 48 bits.
+// The pure walk is here, portable and tested; reading the registers needs the SA_SIGINFO handler's
+// `ucontext_t`, which stays host glue (the `SignalStackSampler` below installs the plain handler).
+
+/// Aarch64 user addresses are 48 bits; a PAC signature rides above them.
+pub const AARCH64_USER_ADDRESS_MASK: u64 = (1u64 << 48) - 1;
+
+/// Strips a PAC signature from an aarch64 return address.
+pub fn strip_pac(address: u64) -> u64 {
+    address & AARCH64_USER_ADDRESS_MASK
+}
+
+/// Whether a backtrace sample is completed from the registers instead: fewer than 5 frames (fewer than 3
+/// beyond the handler and the trampoline) with a signal context available (the C++ `n < 5 && context`).
+pub fn aarch64_fallback_applies(backtrace_count: i32, has_context: bool) -> bool {
+    backtrace_count < 5 && has_context
+}
+
+/// The frames the aarch64 fallback completes, without the two header slots `sampleThread` drops: pc (not
+/// stripped, as in the C++), the stripped link register when nonzero, then each frame record's stripped
+/// return address. A record must lie above the last one (the first at or above the interrupted stack
+/// pointer — the interrupted function's own record can sit at sp), 16-byte aligned, and inside the thread's
+/// stack: `stack_top` 0 means unknown, falling back to `sp + 1 MiB` as in the C++. `read_record(fp)` reads
+/// `{fp, ret}` at `fp`, or None when unreadable. At most 62 frames: the C++ holds 64 slots including the
+/// two header slots.
+pub fn aarch64_vdso_frames(
+    pc: u64,
+    link_register: u64,
+    stack_pointer: u64,
+    frame_pointer: u64,
+    stack_top: u64,
+    mut read_record: impl FnMut(u64) -> Option<(u64, u64)>,
+) -> Vec<u64> {
+    const CAPACITY: usize = 62;
+    let mut frames = vec![pc];
+    if link_register != 0 {
+        frames.push(strip_pac(link_register));
+    }
+    let top = if stack_top != 0 { stack_top } else { stack_pointer.wrapping_add(1 << 20) };
+    let mut fp = frame_pointer;
+    let mut last = stack_pointer.wrapping_sub(1);
+    while frames.len() < CAPACITY && fp > last && fp.wrapping_add(16) <= top && fp & 15 == 0 {
+        let Some((next_fp, ret)) = read_record(fp) else { break };
+        if ret == 0 {
+            break;
+        }
+        // (the first caller is kept even when there was no link register, as the C++ `n == 3` case)
+        if frames.len() == 1 || strip_pac(ret) != *frames.last().unwrap() {
+            frames.push(strip_pac(ret));
+        }
+        last = fp;
+        fp = next_fp;
+    }
+    frames
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Sampling another thread on Unix: SIGPROF, the handler backtraces it (CrashGuard.cpp `sampleThread` without the
-// aarch64 register fallback).
+// aarch64 register fallback wired into the handler; the pure walk above is `aarch64_vdso_frames`).
 
 #[cfg(unix)]
 mod sampler {
@@ -929,6 +1145,7 @@ mod tests {
     use super::*;
     use crate::crash_handlers::{HangState, HangTick, NoStackSampler, StackSampler};
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[test]
@@ -999,9 +1216,15 @@ mod tests {
         assert_eq!(owner_of(0x3100, &m), Owner::Lynx);
         assert_eq!(owner_of(0x9999, &m), Owner::Unknown);
         // pc in the walk: libc frames are skipped to the plugin
-        assert!(fault_is_plugins(0x1100, 0, &[0x1150, 0x2100, 0x3100], &m));
+        assert!(fault_is_plugins(0x1100, 0, &[0x1100, 0x2100, 0x3100], &m));
         // pc-1 matches a return address in the walk
         assert!(fault_is_plugins(0x2101, 0, &[0x2100, 0x3100], &m));
+        // pc-1 in the runtime: the walk goes on to the plugin
+        assert!(fault_is_plugins(0x1101, 0, &[0x1100, 0x2100], &m));
+        // pc-1 in LYNX's module decides against before the plugin is reached
+        assert!(!fault_is_plugins(0x3101, 0, &[0x3100, 0x2100], &m));
+        // an exact pc match at a later index starts there too
+        assert!(fault_is_plugins(0x2100, 0, &[0x1100, 0x2100], &m));
         // LYNX's frame decides against before the plugin is reached
         assert!(!fault_is_plugins(0x1100, 0, &[0x1100, 0x3100, 0x2100], &m));
         // pc not in the walk, unknown module: the caller from the registers decides
@@ -1062,7 +1285,161 @@ mod tests {
         assert_eq!(frame_text(Some("/lib/libc.so.6"), 0x7000, Some("memcpy"), 0x7105), "libc.so.6+0x105  (memcpy)");
         assert_eq!(frame_text(Some("foo.vst3"), 0x2000, None, 0x2000), "foo.vst3+0x0");
         assert_eq!(frame_text(Some("/a/b.so"), 0x9000, None, 0x8000), "b.so+0xfffffffffffff000");
+        // a Windows module path: only the file name (either separator)
+        assert_eq!(frame_text(Some(r"C:\Program Files\LYNX\lynx.exe"), 0x1000, None, 0x1010), "lynx.exe+0x10");
+        assert_eq!(frame_text(Some(r"C:/LYNX/plug/foo.vst3"), 0x2000, Some("run"), 0x2004), "foo.vst3+0x4  (run)");
     }
+
+    struct FakeWalk {
+        rip: u64,
+        rsp: u64,
+        stack: HashMap<u64, u64>,
+        unwind_info: Vec<u64>,
+        unwound: Vec<(u64, u64)>,
+        modules: Vec<(u64, u64, u64)>,
+    }
+
+    impl FakeWalk {
+        fn new() -> Self {
+            Self { rip: 0, rsp: 0x1800, stack: HashMap::new(), unwind_info: Vec::new(), unwound: Vec::new(), modules: Vec::new() }
+        }
+    }
+
+    impl ThreadWalk for FakeWalk {
+        fn rip(&self) -> u64 {
+            self.rip
+        }
+        fn rsp(&self) -> u64 {
+            self.rsp
+        }
+        fn set_rip(&mut self, rip: u64) {
+            self.rip = rip;
+        }
+        fn set_rsp(&mut self, rsp: u64) {
+            self.rsp = rsp;
+        }
+        fn stack_word(&self, address: u64) -> Option<u64> {
+            self.stack.get(&address).copied()
+        }
+        fn has_unwind_info(&self, rip: u64) -> bool {
+            self.unwind_info.contains(&rip)
+        }
+        fn unwind(&mut self) {
+            if let Some((rip, rsp)) = self.unwound.first().copied() {
+                self.unwound.remove(0);
+                self.rip = rip;
+                self.rsp = rsp;
+            }
+        }
+        fn module_of(&self, address: u64) -> Option<u64> {
+            self.modules.iter().find(|(start, end, _)| (*start..*end).contains(&address)).map(|(_, _, base)| *base)
+        }
+    }
+
+    const STACK_LOW: u64 = 0x1000;
+    const STACK_HIGH: u64 = 0x2000;
+    const NTDLL: u64 = 0x4000;
+
+    #[test]
+    fn the_stack_pointer_must_be_inside_the_thread_stack_and_aligned() {
+        assert!(on_own_stack(0x1800, STACK_LOW, STACK_HIGH));
+        assert!(on_own_stack(STACK_LOW, STACK_LOW, STACK_HIGH));
+        assert!(on_own_stack(STACK_HIGH - 8, STACK_LOW, STACK_HIGH));
+        assert!(!on_own_stack(STACK_HIGH - 7, STACK_LOW, STACK_HIGH));
+        assert!(!on_own_stack(STACK_HIGH, STACK_LOW, STACK_HIGH));
+        assert!(!on_own_stack(STACK_LOW - 8, STACK_LOW, STACK_HIGH));
+        assert!(!on_own_stack(0x1804, STACK_LOW, STACK_HIGH));
+    }
+
+    #[test]
+    fn a_thread_walk_reaches_ntdlls_thread_start_through_leaf_frames() {
+        let mut walk = FakeWalk::new();
+        walk.rip = 0x3000; // frame 0: no module needed
+        walk.stack.insert(0x1800, 0x4000);
+        walk.stack.insert(0x1808, 0);
+        walk.modules.push((NTDLL, NTDLL + 0x1000, NTDLL));
+        // 0x3000 (leaf) -> 0x4000 (leaf) -> 0 (last was ntdll)
+        assert!(walks_to_thread_start(&mut walk, STACK_LOW, STACK_HIGH, NTDLL));
+    }
+
+    #[test]
+    fn a_thread_walk_that_ends_elsewhere_does_not_reach_the_start() {
+        let mut walk = FakeWalk::new();
+        walk.rip = 0x3000;
+        walk.stack.insert(0x1800, 0x9000);
+        walk.stack.insert(0x1808, 0);
+        walk.modules.push((0x9000, 0xA000, 0x9000)); // not ntdll
+        assert!(!walks_to_thread_start(&mut walk, STACK_LOW, STACK_HIGH, NTDLL));
+        // a zero return address as the very first frame: nothing walked yet
+        let mut first = FakeWalk::new();
+        first.rip = 0;
+        assert!(!walks_to_thread_start(&mut first, STACK_LOW, STACK_HIGH, NTDLL));
+    }
+
+    #[test]
+    fn a_thread_walk_stops_on_a_stack_pointer_off_the_stack() {
+        let mut low = FakeWalk::new();
+        low.rip = 0x3000;
+        low.rsp = STACK_LOW - 8;
+        assert!(!walks_to_thread_start(&mut low, STACK_LOW, STACK_HIGH, NTDLL));
+        let mut high = FakeWalk::new();
+        high.rip = 0x3000;
+        high.rsp = STACK_HIGH;
+        assert!(!walks_to_thread_start(&mut high, STACK_LOW, STACK_HIGH, NTDLL));
+        let mut odd = FakeWalk::new();
+        odd.rip = 0x3000;
+        odd.rsp = 0x1801;
+        assert!(!walks_to_thread_start(&mut odd, STACK_LOW, STACK_HIGH, NTDLL));
+    }
+
+    #[test]
+    fn a_caller_outside_every_module_is_not_code() {
+        // frame > 0 with no unwind table and no module: the walk is reading something else than return addresses
+        let mut walk = FakeWalk::new();
+        walk.rip = 0x3000;
+        walk.stack.insert(0x1800, 0x5000); // 0x5000 is in no module
+        walk.stack.insert(0x1808, 0);
+        assert!(!walks_to_thread_start(&mut walk, STACK_LOW, STACK_HIGH, NTDLL));
+    }
+
+    #[test]
+    fn a_thread_walk_follows_unwind_info_to_the_start_frame() {
+        let mut walk = FakeWalk::new();
+        walk.rip = 0x3000;
+        walk.unwind_info.push(0x3000);
+        walk.unwound.push((0, 0x1800)); // the unwinder ends the walk at rip 0
+        walk.modules.push((0x3000, 0x3100, NTDLL)); // the last frame was ntdll's start
+        assert!(walks_to_thread_start(&mut walk, STACK_LOW, STACK_HIGH, NTDLL));
+        // the same walk, but the last frame is not ntdll's
+        let mut other = FakeWalk::new();
+        other.rip = 0x3000;
+        other.unwind_info.push(0x3000);
+        other.unwound.push((0, 0x1800));
+        other.modules.push((0x3000, 0x3100, 0x9000));
+        assert!(!walks_to_thread_start(&mut other, STACK_LOW, STACK_HIGH, NTDLL));
+    }
+
+    #[test]
+    fn process_identity_needs_a_live_matching_pid() {
+        assert!(!process_running_decision(0, 0, true, 0));
+        // no start time recorded: any live process with the pid
+        assert!(process_running_decision(42, 0, true, 999));
+        assert!(!process_running_decision(42, 0, false, 0));
+        // a recorded start time must match (a reused pid is a different process)
+        assert!(process_running_decision(42, 7, true, 7));
+        assert!(!process_running_decision(42, 7, true, 8));
+        assert!(!process_running_decision(42, 7, false, 7));
+        #[cfg(unix)]
+        {
+            assert_eq!(process_start_time(), 0);
+            assert!(process_running(std::process::id(), 0));
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            assert!(!process_running(pid, 0));
+        }
+    }
+
 
     struct RecordingSink {
         fired: AtomicU32,
@@ -1177,5 +1554,72 @@ mod tests {
     fn stack_sampler_trait_is_object_safe() {
         let sampler: std::sync::Arc<dyn StackSampler> = std::sync::Arc::new(NoStackSampler);
         assert_eq!(sampler.sample(), "");
+    }
+
+    #[test]
+    fn aarch64_fallback_trigger_and_pac_strip_match_round_190oy() {
+        // `n < 5 && context != nullptr`: fewer than 3 frames beyond handler + trampoline
+        assert!(aarch64_fallback_applies(4, true));
+        assert!(aarch64_fallback_applies(-1, true));
+        assert!(!aarch64_fallback_applies(5, true));
+        assert!(!aarch64_fallback_applies(4, false));
+        assert_eq!(strip_pac(0xAAAA_0000_1234_5678), 0x1234_5678);
+        assert_eq!(strip_pac(0x0000_FFFF_FFFF_FFFF), 0xFFFF_FFFF_FFFF);
+        assert_eq!(strip_pac(0), 0);
+    }
+
+    #[test]
+    fn aarch64_vdso_walk_completes_the_chain_from_the_registers() {
+        // stack grows down: sp=0x9000, records at 0x9100 -> 0x9200 -> 0x9100 (a cycle stop),
+        // top unknown (0), so the default sp + 1 MiB bounds the walk
+        let records = |fp: u64| match fp {
+            0x9100 => Some((0x9200, 0xAAAA_0000_0000_4000)), // PAC-signed return, stripped
+            0x9200 => Some((0x9300, 0x5000)),
+            0x9300 => Some((0x9100, 0x6000)), // next fp is not above the last: walk stops after this
+            _ => None,
+        };
+        let frames = aarch64_vdso_frames(0x8000, 0xBBBB_0000_0000_4100, 0x9000, 0x9100, 0, records);
+        assert_eq!(frames, vec![0x8000, 0x4100, 0x4000, 0x5000, 0x6000]);
+        // no link register: the first record's return is kept unconditionally (the `n == 3` case),
+        // even when it equals pc
+        let frames = aarch64_vdso_frames(0x4000, 0, 0x9000, 0x9100, 0, |fp| match fp {
+            0x9100 => Some((0x9200, 0x4000)),
+            _ => None,
+        });
+        assert_eq!(frames, vec![0x4000, 0x4000]);
+        // a return equal to the link register is not duplicated
+        let frames = aarch64_vdso_frames(0x8000, 0x4100, 0x9000, 0x9100, 0, |fp| match fp {
+            0x9100 => Some((0x9200, 0x4100)),
+            0x9200 => Some((0x9300, 0x7000)),
+            _ => None,
+        });
+        assert_eq!(frames, vec![0x8000, 0x4100, 0x7000]);
+    }
+
+    #[test]
+    fn aarch64_vdso_walk_stops_at_stack_bounds_and_bad_records() {
+        // fp below sp (not above the last): only pc and lr survive
+        let frames = aarch64_vdso_frames(0x8000, 0x4100, 0x9000, 0x8FF0, 0x10000, |_| Some((0x9999, 0x5000)));
+        assert_eq!(frames, vec![0x8000, 0x4100]);
+        // fp at sp - 1's successor is accepted (the interrupted function's record can sit at sp)
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0x9000, 0x10000, |_| Some((0x9100, 0x5000)));
+        assert_eq!(frames, vec![0x8000, 0x5000]);
+        // unaligned fp: no record is read
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0x9104, 0x10000, |_| panic!("must not read"));
+        assert_eq!(frames, vec![0x8000]);
+        // fp + 16 past the stack top: no record is read
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0xFFF0, 0x10000, |_| panic!("must not read"));
+        assert_eq!(frames, vec![0x8000]);
+        // fp + 16 exactly at the top: the record is read
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0xFFF0, 0x10000, |fp| {
+            assert_eq!(fp, 0xFFF0);
+            Some((0, 0x5000))
+        });
+        assert_eq!(frames, vec![0x8000, 0x5000]);
+        // a zero return address ends the walk, an unreadable record ends it too
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0x9100, 0x10000, |_| Some((0x9200, 0)));
+        assert_eq!(frames, vec![0x8000]);
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0x9100, 0x10000, |_| None);
+        assert_eq!(frames, vec![0x8000]);
     }
 }

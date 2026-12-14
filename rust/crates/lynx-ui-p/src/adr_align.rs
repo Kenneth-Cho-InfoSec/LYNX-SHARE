@@ -1,11 +1,15 @@
-//! Aligning a take to the guide: the job, the offline run and the 24-bit WAV it writes. Port of
-//! `AdrPanel::alignTake` / `writeWav` in `src/ui/AdrWindow.cpp` (the file and the worker thread
-//! are the host).
+//! Aligning a take to the guide: the choice of guide and take clips and their span, the install
+//! plan, the job, the offline run and the 24-bit WAV it writes. Port of `AdrPanel::alignTake` /
+//! `addTakeClip` / `writeWav` in `src/ui/AdrWindow.cpp` (the file and the worker thread are the
+//! host).
 //!
 //! The alignment itself (`core/DialogueAlign`) is `lynx-engine-i`'s; `adr_cycle::align_take`
 //! resamples and renders along its map.
 
-use lynx_core::adr::{self, AdrCue};
+use lynx_core::adr::{self, AdrCue, AdrTake};
+use lynx_core::song::clip::ClipKind;
+use lynx_core::song::video::videotrack;
+use lynx_core::song::Song;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -97,6 +101,118 @@ pub fn prepare_align(
         return None;
     }
     Some(AlignJob { from, to, name: aligned_name(cue), path, guide, guide_rate, take, take_rate, track, channel })
+}
+
+// The guide clip playing through `guide_insert` over the cue: the C++ keeps the last match.
+pub fn guide_clip_index(song: &Song, cue: &AdrCue, guide_insert: i32) -> Option<usize> {
+    let mut found = None;
+    for (i, clip) in song.playlist.iter().enumerate() {
+        if clip.kind == ClipKind::Audio
+            && clip.channel >= 0
+            && (clip.channel as usize) < song.channels.size()
+            && song.channels[clip.channel as usize].mixer_track == guide_insert
+            && song.seconds_for_ticks(clip.start) < cue.out
+            && song.seconds_for_ticks(clip.end()) > cue.r#in
+        {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+// The Playlist index of take `number`'s clip.
+pub fn take_clip_index(song: &Song, cue: &AdrCue, number: i32) -> Option<usize> {
+    let take = cue.takes.iter().find(|t| t.number == number)?;
+    song.playlist.iter().position(|c| c.uid == take.clip)
+}
+
+// The span aligned: a little before and after the cue (the take may start or end early).
+pub fn align_span(cue: &AdrCue) -> (f64, f64) {
+    ((cue.r#in - 0.5).max(0.0), cue.out + 0.5)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignSourceError {
+    NoGuideInsert,
+    NoGuideClip,
+    NoTakeClip,
+}
+
+// What `alignTake` picks before reading the audio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlignSource {
+    pub guide_clip: usize,
+    pub take_clip: usize,
+    pub from: f64,
+    pub to: f64,
+}
+
+pub fn align_source(song: &Song, cue: &AdrCue, take_number: i32, guide_insert: i32) -> Result<AlignSource, AlignSourceError> {
+    if guide_insert < 1 {
+        return Err(AlignSourceError::NoGuideInsert);
+    }
+    let guide_clip = guide_clip_index(song, cue, guide_insert).ok_or(AlignSourceError::NoGuideClip)?;
+    let take_clip = take_clip_index(song, cue, take_number).ok_or(AlignSourceError::NoTakeClip)?;
+    let (from, to) = align_span(cue);
+    Ok(AlignSource { guide_clip, take_clip, from, to })
+}
+
+// What `addTakeClip` changes for an aligned take: a new channel and clip, the older takes muted,
+// and the take added to the cue. `free_insert` is the engine's `claimFreeInsert`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeInstall {
+    pub take_number: i32,
+    pub take_name: String,
+    pub channel_name: String,
+    pub sample_path: String,
+    pub mixer_track: i32,
+    pub clip_uid: u64,
+    pub track: i32,
+    pub start: i64,
+    pub length: i64,
+    pub muted_takes: Vec<u64>,
+    pub aligned: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn take_install_plan(
+    cue: &mut AdrCue,
+    song: &Song,
+    path: &str,
+    from: f64,
+    to: f64,
+    name: &str,
+    track: i32,
+    like_channel: i32,
+    aligned: bool,
+    free_insert: i32,
+    clip_uid: u64,
+) -> TakeInstall {
+    let mixer_track = if like_channel >= 0 && (like_channel as usize) < song.channels.size() {
+        song.channels[like_channel as usize].mixer_track
+    } else {
+        free_insert
+    };
+    let start = videotrack::ticks_for_seconds(song, from.max(0.0)).round() as i64;
+    let length = (videotrack::ticks_for_seconds(song, to.max(0.0)).round() as i64 - start).max(1);
+    let muted_takes = cue.takes.iter().map(|t| t.clip).collect();
+    let take_number = adr::next_take_number(cue);
+    cue.takes.push(AdrTake { number: take_number, name: name.to_string(), clip: clip_uid, aligned, ..Default::default() });
+    cue.selected = take_number;
+    cue.comp.clear();
+    TakeInstall {
+        take_number,
+        take_name: name.to_string(),
+        channel_name: name.to_string(),
+        sample_path: path.to_string(),
+        mixer_track,
+        clip_uid,
+        track,
+        start,
+        length,
+        muted_takes,
+        aligned,
+    }
 }
 
 // What the host does with a finished job.
@@ -299,8 +415,91 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_finishes_and_cancels() {
-        let job = AlignJob {
+    fn the_guide_and_take_clips_are_chosen() {
+        use lynx_core::song::channel::ChannelDef;
+        use lynx_core::song::clip::{Clip, ClipKind};
+
+        let mut song = Song::make_default();
+        song.channels.push(ChannelDef { name: "guide".into(), mixer_track: 1, ..Default::default() });
+        let guide = song.channels.size() as i32 - 1;
+        song.channels.push(ChannelDef { name: "other".into(), mixer_track: 2, ..Default::default() });
+        let other = song.channels.size() as i32 - 1;
+        let clip = |song: &Song, channel: i32, start: f64, length: f64, kind: ClipKind, uid: u64| Clip {
+            channel,
+            kind,
+            start: videotrack::ticks_for_seconds(song, start).round() as i64,
+            length: videotrack::ticks_for_seconds(song, length).round() as i64,
+            uid,
+            ..Default::default()
+        };
+        // before, over, after, another insert, a non-audio clip and an invalid channel
+        song.playlist.push(clip(&song, guide, 0.0, 1.0, ClipKind::Audio, 1)); // ends before the cue
+        song.playlist.push(clip(&song, guide, 1.5, 1.0, ClipKind::Audio, 2)); // over it
+        song.playlist.push(clip(&song, guide, 5.0, 1.0, ClipKind::Audio, 3)); // starts after it
+        song.playlist.push(clip(&song, other, 1.5, 1.0, ClipKind::Audio, 4));
+        song.playlist.push(clip(&song, guide, 1.5, 1.0, ClipKind::Pattern, 5));
+        song.playlist.push(clip(&song, 99, 1.5, 1.0, ClipKind::Audio, 6));
+        song.playlist.push(clip(&song, guide, 2.0, 1.0, ClipKind::Audio, 7)); // the last match wins
+        let cue = AdrCue { id: "A".into(), r#in: 2.0, out: 4.0, ..Default::default() };
+        assert_eq!(guide_clip_index(&song, &cue, 1), Some(6));
+        assert_eq!(guide_clip_index(&song, &cue, 7), None);
+
+        let mut c = cue.clone();
+        c.takes.push(AdrTake { number: 1, clip: 2, ..Default::default() });
+        c.takes.push(AdrTake { number: 2, clip: 99, ..Default::default() });
+        assert_eq!(take_clip_index(&song, &c, 1), Some(1));
+        assert_eq!(take_clip_index(&song, &c, 2), None); // no such clip
+        assert_eq!(take_clip_index(&song, &c, 3), None); // no such take
+
+        // the span goes half a second each way, never before 0
+        assert_eq!(align_span(&cue), (1.5, 4.5));
+        let early = AdrCue { r#in: 0.2, out: 1.0, ..Default::default() };
+        assert_eq!(align_span(&early), (0.0, 1.5));
+
+        // the whole choice, and why it can fail
+        let src = align_source(&song, &c, 1, 1).unwrap();
+        assert_eq!((src.guide_clip, src.take_clip, src.from, src.to), (6, 1, 1.5, 4.5));
+        assert_eq!(align_source(&song, &c, 1, 0), Err(AlignSourceError::NoGuideInsert));
+        assert!(align_source(&song, &c, 1, 2).is_ok()); // another insert's clip is a guide too
+        assert_eq!(align_source(&song, &c, 1, 7), Err(AlignSourceError::NoGuideClip));
+        assert_eq!(align_source(&song, &c, 3, 1), Err(AlignSourceError::NoTakeClip));
+    }
+
+    #[test]
+    fn installing_an_aligned_take() {
+        use lynx_core::song::channel::ChannelDef;
+
+        let mut song = Song::make_default();
+        song.channels.push(ChannelDef { name: "take 1".into(), mixer_track: 5, ..Default::default() });
+        let like = song.channels.size() as i32 - 1;
+        let mut cue = AdrCue { id: "A".into(), r#in: 2.0, out: 4.0, ..Default::default() };
+        cue.takes.push(AdrTake { number: 1, clip: 10, ..Default::default() });
+        cue.takes.push(AdrTake { number: 2, clip: 11, ..Default::default() });
+        cue.selected = 1;
+        cue.comp.push(lynx_core::adr::AdrCompPart { from: 2.0, to: 3.0, take: 1 });
+        let plan = take_install_plan(&mut cue, &song, "/rec/A_T3-aligned.wav", 2.0, 4.0, "A_T3-aligned", 7, like, true, 99, 42);
+        assert_eq!(plan.take_number, 3);
+        assert_eq!(plan.take_name, "A_T3-aligned");
+        assert_eq!(plan.mixer_track, 5); // the channel it was aligned from
+        assert_eq!(plan.track, 7);
+        assert_eq!(plan.clip_uid, 42);
+        assert!(plan.aligned);
+        assert_eq!(plan.muted_takes, vec![10, 11]);
+        assert_eq!(plan.start, videotrack::ticks_for_seconds(&song, 2.0).round() as i64);
+        assert_eq!(plan.length, (videotrack::ticks_for_seconds(&song, 4.0).round() as i64) - plan.start);
+        assert_eq!(cue.selected, 3);
+        assert!(cue.comp.is_empty());
+        assert_eq!(cue.takes.len(), 3);
+
+        // no channel to copy: a free insert; a degenerate span is one tick
+        let plan = take_install_plan(&mut cue, &song, "/x.wav", 4.0, 4.0, "A_T4", 0, -1, false, 8, 43);
+        assert_eq!(plan.mixer_track, 8);
+        assert_eq!(plan.length, 1);
+        assert_eq!(plan.muted_takes, vec![10, 11, 42]);
+    }
+
+    #[test]
+    fn the_worker_finishes_and_cancels() {        let job = AlignJob {
             from: 0.0,
             to: 1.0,
             name: "A_T1-aligned".into(),

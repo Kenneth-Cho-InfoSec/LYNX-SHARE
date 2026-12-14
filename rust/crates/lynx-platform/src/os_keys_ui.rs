@@ -251,6 +251,65 @@ mod tests {
     }
 
     #[test]
+    fn oskeys190uk_desktop_names_and_platforms() {
+        // tests/OsKeys190ukTests.inc (oskeys190uk_linux_desktops)
+        assert_eq!(desktop_of("GNOME"), Desktop::Gnome);
+        assert_eq!(desktop_of("Budgie:GNOME"), Desktop::Gnome);
+        assert_eq!(desktop_of("XFCE"), Desktop::Gnome);
+        assert_eq!(desktop_of("MATE"), Desktop::Gnome);
+        assert_eq!(desktop_of("kde"), Desktop::Kde);
+        assert_eq!(desktop_of("GNOMEISH"), Desktop::Other);
+        assert_eq!(platform_name(Platform { os: Os::Linux, desktop: Desktop::Gnome }), "Linux (GNOME)");
+        assert_eq!(platform_name(Platform { os: Os::Linux, desktop: Desktop::Other }), "Linux");
+    }
+
+    #[test]
+    fn oskeys190uk_reserved_table_and_names() {
+        // tests/OsKeys190ukTests.inc (oskeys190uk_reserved_table_and_names)
+        let mac = Platform { os: Os::Mac, desktop: Desktop::None };
+        let win = Platform { os: Os::Windows, desktop: Desktop::None };
+        let entry = |key: Raw, job: Job, lynx_action: Option<&'static str>| Reserved {
+            key,
+            job,
+            what: "English name",
+            lynx_action,
+            fl_keeps: false,
+        };
+        let mac_table = vec![
+            entry(Raw { key: 'Q' as i32, command: true, ..Raw::default() }, Job::Quit, Some("file.quit")),
+            entry(Raw { key: 'F' as i32, control: true, command: true, ..Raw::default() }, Job::FullScreen, None),
+            entry(Raw { key: 'F' as i32, function: true, ..Raw::default() }, Job::FullScreen, None),
+            entry(Raw { key: keys::key::F5, function: true, ..Raw::default() }, Job::FullScreen, None),
+        ];
+        let win_table = vec![
+            entry(Raw { key: keys::key::SPACE, alt: true, ..Raw::default() }, Job::System, None),
+            entry(Raw { key: keys::key::F4, alt: true, ..Raw::default() }, Job::System, Some("file.exit")),
+        ];
+        assert_eq!(reserved(&Raw { key: 'Q' as i32, command: true, ..Raw::default() }, mac, &mac_table).unwrap().job, Job::Quit); // ⌘Q
+        assert_eq!(reserved(&Raw { key: 'F' as i32, control: true, command: true, ..Raw::default() }, mac, &mac_table).unwrap().job, Job::FullScreen); // ⌃⌘F
+        assert_eq!(reserved(&Raw { key: 'F' as i32, function: true, ..Raw::default() }, mac, &mac_table).unwrap().job, Job::FullScreen); // Fn+F
+        assert!(reserved(&Raw { key: keys::key::F5, function: true, ..Raw::default() }, mac, &mac_table).is_none()); // (Fn with an F-key)
+        assert!(reserved(&Raw { key: 'Q' as i32, command: true, ..Raw::default() }, win, &win_table).is_none());
+        assert_eq!(reserved(&Raw { key: keys::key::SPACE, alt: true, ..Raw::default() }, win, &win_table).unwrap().job, Job::System); // Alt+Space
+        assert_eq!(
+            reserved(&Raw { key: keys::key::F4, alt: true, ..Raw::default() }, win, &win_table).unwrap().lynx_action,
+            Some("file.exit")
+        );
+
+        // FL's Ctrl is ⌘ on a Mac
+        assert_eq!(raw_of(&Chord { key: 'Q' as i32, mods: keys::CTRL }, Os::Mac), Raw { key: 'Q' as i32, command: true, ..Raw::default() });
+        assert_eq!(raw_of(&Chord { key: 'Q' as i32, mods: keys::CTRL }, Os::Windows), Raw { key: 'Q' as i32, control: true, ..Raw::default() });
+        // ⌃ is no chord on a Mac
+        assert!(!chord_of(&Raw { key: 'F' as i32, control: true, command: true, ..Raw::default() }, Os::Mac).is_valid());
+        assert_eq!(
+            chord_of(&Raw { key: 'H' as i32, shift: true, command: true, ..Raw::default() }, Os::Mac),
+            Chord { key: 'H' as i32, mods: keys::CTRL | keys::SHIFT }
+        );
+        assert_eq!(raw_text(&Raw { key: 'H' as i32, alt: true, command: true, ..Raw::default() }, Os::Mac), "⌥⌘H");
+        assert_eq!(raw_text(&Raw { key: keys::key::DEL, control: true, alt: true, ..Raw::default() }, Os::Windows), "Ctrl+Alt+Delete");
+    }
+
+    #[test]
     fn raw_and_chord_map_each_platform() {
         // FL's Ctrl+Q is ⌘Q on a Mac
         let ctrl_q = Chord { key: 'Q' as i32, mods: keys::CTRL };

@@ -211,6 +211,32 @@ pub fn live_triangle(cell_x: i32, cell_y: i32, cell_w: i32, cell_h: i32) -> Rect
     }
 }
 
+/// FNV-style mix used by ClipGrid/Tracker paint-state hashes (`mixBits`).
+pub fn mix_bits(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(1_099_511_628_211)
+}
+
+/// The raw bits of an `f32` as a u64 (`bitsOf`), for paint-state hashing.
+pub fn bits_of_f32(v: f32) -> u64 {
+    v.to_bits() as u64
+}
+
+/// The raw bits of an `f64` as a u64 (`bitsOf`), for paint-state hashing.
+pub fn bits_of_f64(v: f64) -> u64 {
+    v.to_bits()
+}
+
+/// A playing one-shot clip's (Loop off) time left in seconds at the song's tempo; -1.0 when not one
+/// (`ClipGridComponent::oneShotSecondsLeft`, pure math).
+pub fn one_shot_seconds_left(one_shot: bool, length_ticks: i64, ppq: i64, bpm: f64, progress: f32) -> f64 {
+    if !one_shot {
+        return -1.0;
+    }
+    let bpm = bpm.max(1.0);
+    let ppq = ppq.max(1) as f64;
+    (1.0 - (progress.clamp(0.0, 1.0) as f64)) * (length_ticks as f64) / ppq * 60.0 / bpm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +352,15 @@ mod tests {
         assert_eq!(QUANT_NAMES.len(), 15);
         assert_eq!(MODE_NAMES.len(), 4);
         assert_eq!(FOLLOW_NAMES.len(), 9);
+        for &(q, s) in QUANT_NAMES {
+            assert_eq!(quant_name(q), s);
+        }
+        for &(m, s) in MODE_NAMES {
+            assert_eq!(mode_name(m), s);
+        }
+        for &(k, s) in FOLLOW_NAMES {
+            assert_eq!(follow_name(k), s);
+        }
         assert_eq!(quant_name(LaunchQuant::Global), "Global");
         assert_eq!(quant_name(LaunchQuant::QuarterTriplet), "1/4T");
         assert_eq!(quant_name(LaunchQuant::ThirtySecond), "1/32");

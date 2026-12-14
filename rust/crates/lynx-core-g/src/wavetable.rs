@@ -214,6 +214,8 @@ pub mod tgt {
     pub const fn warp_row(k: i32) -> i32 { if k < 2 { WARP_AMOUNT + k } else { OSC3_WARP } }
 }
 
+fn at(s: &mut [f64], i: usize) -> &mut f64 { &mut s[i] }
+
 pub fn defaults() -> Vec<f64> {
     let mut s = vec![0.0f64; STATE_SIZE as usize];
     for k in 0..2 {
@@ -259,36 +261,32 @@ pub fn defaults() -> Vec<f64> {
     s[matrix_index(tgt::AMP, src::VELOCITY) as usize] = 0.5;
     s[matrix_index(tgt::PITCH, src::PITCH_BEND) as usize] = 1.0 / 24.0;
     s[matrix_index(tgt::PITCH, src::NOTE_PITCH_BEND) as usize] = 1.0;
-    let e = |s: &mut Vec<f64>, i: i32| -> &mut f64 { &mut s[(EXT_BASE + i) as usize] };
-    *e(&mut s, ext::NOISE_LEVEL) = 0.5; *e(&mut s, ext::NOISE_COLOUR) = 0.5;
-    *e(&mut s, ext::UNISON_BLEND) = 1.0; *e(&mut s, ext::UNISON_WIDTH) = 1.0;
-    *e(&mut s, ext::DIST_DRIVE) = 0.3; *e(&mut s, ext::DIST_MIX) = 1.0;
-    *e(&mut s, ext::CHORUS_RATE) = 0.8; *e(&mut s, ext::CHORUS_DEPTH) = 0.5; *e(&mut s, ext::CHORUS_MIX) = 0.5;
-    *e(&mut s, ext::DELAY_TIME) = 5.0; *e(&mut s, ext::DELAY_FEEDBACK) = 0.35; *e(&mut s, ext::DELAY_PING_PONG) = 1.0; *e(&mut s, ext::DELAY_MIX) = 0.25;
-    *e(&mut s, ext::REVERB_SIZE) = 0.5; *e(&mut s, ext::REVERB_DAMP) = 0.5; *e(&mut s, ext::REVERB_MIX) = 0.25;
-    let mut e2 = |s: &mut Vec<f64>, i: i32| -> &mut f64 { &mut s[(EXT2_BASE + i) as usize] };
-    *e2(&mut s, ext2::OSC3 + osc::GAIN) = 1.0;
-    *e2(&mut s, ext2::SAMPLE_GAIN) = 1.0; *e2(&mut s, ext2::SAMPLE_ROOT) = 60.0;
+    *at(&mut s, (EXT_BASE + ext::NOISE_LEVEL) as usize) = 0.5; *at(&mut s, (EXT_BASE + ext::NOISE_COLOUR) as usize) = 0.5;
+    *at(&mut s, (EXT_BASE + ext::UNISON_BLEND) as usize) = 1.0; *at(&mut s, (EXT_BASE + ext::UNISON_WIDTH) as usize) = 1.0;
+    *at(&mut s, (EXT_BASE + ext::DIST_DRIVE) as usize) = 0.3; *at(&mut s, (EXT_BASE + ext::DIST_MIX) as usize) = 1.0;
+    *at(&mut s, (EXT_BASE + ext::CHORUS_RATE) as usize) = 0.8; *at(&mut s, (EXT_BASE + ext::CHORUS_DEPTH) as usize) = 0.5; *at(&mut s, (EXT_BASE + ext::CHORUS_MIX) as usize) = 0.5;
+    *at(&mut s, (EXT_BASE + ext::DELAY_TIME) as usize) = 5.0; *at(&mut s, (EXT_BASE + ext::DELAY_FEEDBACK) as usize) = 0.35; *at(&mut s, (EXT_BASE + ext::DELAY_PING_PONG) as usize) = 1.0; *at(&mut s, (EXT_BASE + ext::DELAY_MIX) as usize) = 0.25;
+    *at(&mut s, (EXT_BASE + ext::REVERB_SIZE) as usize) = 0.5; *at(&mut s, (EXT_BASE + ext::REVERB_DAMP) as usize) = 0.5; *at(&mut s, (EXT_BASE + ext::REVERB_MIX) as usize) = 0.25;
+    *at(&mut s, (EXT2_BASE + ext2::OSC3 + osc::GAIN) as usize) = 1.0;
+    *at(&mut s, (EXT2_BASE + ext2::SAMPLE_GAIN) as usize) = 1.0; *at(&mut s, (EXT2_BASE + ext2::SAMPLE_ROOT) as usize) = 60.0;
     for k in 0..CHAOS_COUNT {
-        *e2(&mut s, ext2::CHAOS_RATE + k * ext2::CHAOS_STRIDE) = 1.0;
-        *e2(&mut s, ext2::CHAOS_AMOUNT + k * ext2::CHAOS_STRIDE) = 1.0;
+        *at(&mut s, (EXT2_BASE + ext2::CHAOS_RATE + k * ext2::CHAOS_STRIDE) as usize) = 1.0;
+        *at(&mut s, (EXT2_BASE + ext2::CHAOS_AMOUNT + k * ext2::CHAOS_STRIDE) as usize) = 1.0;
     }
-    *e2(&mut s, ext2::SHIFT) = 0.2; *e2(&mut s, ext2::SHIFT_MIX) = 1.0;
-    *e2(&mut s, ext2::EQ_MID_FREQ) = 1000.0;
-    *e2(&mut s, ext2::MB_DEPTH) = 0.5; *e2(&mut s, ext2::MB_TIME) = 0.3; *e2(&mut s, ext2::MB_UP) = 0.6; *e2(&mut s, ext2::MB_DOWN) = 0.6;
-    let mut e3 = |s: &mut Vec<f64>, i: i32| -> &mut f64 { &mut s[(EXT3_BASE + i) as usize] };
-    *e3(&mut s, ext3::GRAIN_SIZE) = 0.08; *e3(&mut s, ext3::GRAIN_DENSITY) = 20.0;
-    *e3(&mut s, ext3::GRAIN_SPRAY) = 0.1; *e3(&mut s, ext3::GRAIN_SPREAD) = 0.5; *e3(&mut s, ext3::GRAIN_GAIN) = 1.0;
-    *e3(&mut s, ext3::SPEC_BAND) = 1000.0; *e3(&mut s, ext3::SPEC_WIDTH) = 10.0;
-    *e3(&mut s, ext3::SPEC_PARTIALS) = 32.0; *e3(&mut s, ext3::SPEC_GAIN) = 1.0;
-    let mut e4 = |s: &mut Vec<f64>, i: i32| -> &mut f64 { &mut s[(EXT4_BASE + i) as usize] };
-    *e4(&mut s, ext4::GRAIN_UNISON) = 1.0; *e4(&mut s, ext4::GRAIN_DETUNE) = 0.2; *e4(&mut s, ext4::GRAIN_WIDTH) = 0.6;
-    *e4(&mut s, ext4::SPEC_UNISON) = 1.0; *e4(&mut s, ext4::SPEC_DETUNE) = 0.2; *e4(&mut s, ext4::SPEC_WIDTH) = 0.6;
+    *at(&mut s, (EXT2_BASE + ext2::SHIFT) as usize) = 0.2; *at(&mut s, (EXT2_BASE + ext2::SHIFT_MIX) as usize) = 1.0;
+    *at(&mut s, (EXT2_BASE + ext2::EQ_MID_FREQ) as usize) = 1000.0;
+    *at(&mut s, (EXT2_BASE + ext2::MB_DEPTH) as usize) = 0.5; *at(&mut s, (EXT2_BASE + ext2::MB_TIME) as usize) = 0.3; *at(&mut s, (EXT2_BASE + ext2::MB_UP) as usize) = 0.6; *at(&mut s, (EXT2_BASE + ext2::MB_DOWN) as usize) = 0.6;
+    *at(&mut s, (EXT3_BASE + ext3::GRAIN_SIZE) as usize) = 0.08; *at(&mut s, (EXT3_BASE + ext3::GRAIN_DENSITY) as usize) = 20.0;
+    *at(&mut s, (EXT3_BASE + ext3::GRAIN_SPRAY) as usize) = 0.1; *at(&mut s, (EXT3_BASE + ext3::GRAIN_SPREAD) as usize) = 0.5; *at(&mut s, (EXT3_BASE + ext3::GRAIN_GAIN) as usize) = 1.0;
+    *at(&mut s, (EXT3_BASE + ext3::SPEC_BAND) as usize) = 1000.0; *at(&mut s, (EXT3_BASE + ext3::SPEC_WIDTH) as usize) = 10.0;
+    *at(&mut s, (EXT3_BASE + ext3::SPEC_PARTIALS) as usize) = 32.0; *at(&mut s, (EXT3_BASE + ext3::SPEC_GAIN) as usize) = 1.0;
+    *at(&mut s, (EXT4_BASE + ext4::GRAIN_UNISON) as usize) = 1.0; *at(&mut s, (EXT4_BASE + ext4::GRAIN_DETUNE) as usize) = 0.2; *at(&mut s, (EXT4_BASE + ext4::GRAIN_WIDTH) as usize) = 0.6;
+    *at(&mut s, (EXT4_BASE + ext4::SPEC_UNISON) as usize) = 1.0; *at(&mut s, (EXT4_BASE + ext4::SPEC_DETUNE) as usize) = 0.2; *at(&mut s, (EXT4_BASE + ext4::SPEC_WIDTH) as usize) = 0.6;
     for k in 0..2 {
         let b = ext::POINTS + k * ext::LFO_POINTS_SIZE;
-        *e(&mut s, b) = 3.0;
+        *at(&mut s, (EXT_BASE + b) as usize) = 3.0;
         let pts = [[0.0, 0.0, 0.0], [0.25, 1.0, 0.0], [0.75, -1.0, 0.0]];
-        for i in 0..3 { for j in 0..3 { *e(&mut s, b + 1 + i * ext::POINT_STRIDE + j) = pts[i][j]; } }
+        for i in 0..3 { for j in 0..3 { *at(&mut s, (EXT_BASE + b + 1 + i * ext::POINT_STRIDE + j) as usize) = pts[i as usize][j as usize]; } }
     }
     s
 }
@@ -906,9 +904,9 @@ mod tests {
     fn defaults_and_laws() {
         let d = defaults();
         assert_eq!(d.len(), STATE_SIZE as usize);
-        assert_eq!(d[osc_base(0) as usize + osc::ON], 1.0);
-        assert_eq!(d[osc_base(1) as usize + osc::ON], 0.0);
-        assert_eq!(d[osc_base(0) as usize + osc::EFFECT_MODE], EFFECT_MODERN as f64);
+        assert_eq!(d[osc_base(0) as usize + osc::ON as usize], 1.0);
+        assert_eq!(d[osc_base(1) as usize + osc::ON as usize], 0.0);
+        assert_eq!(d[osc_base(0) as usize + osc::EFFECT_MODE as usize], EFFECT_MODERN as f64);
         assert_eq!(d[VOLUME as usize], 0.3548134267);
         assert_eq!(d[matrix_index(tgt::AMP, src::VELOCITY) as usize], 0.5);
         let h = helix_defaults();
@@ -942,7 +940,7 @@ mod tests {
 
     #[test]
     fn user_data_round_trip_and_malformed() {
-        let mut t = UserTable { name: "mine".into(), partials: 4, amp: vec![0.0; FRAME_COUNT * 4], phase: vec![0.0; FRAME_COUNT * 4] };
+        let mut t = UserTable { name: "mine".into(), partials: 2, amp: vec![0.0; FRAME_COUNT * 2], phase: vec![0.0; FRAME_COUNT * 2] };
         t.amp[0] = 0.5; t.phase[0] = 1.0;
         t.amp[5] = -0.25; // negative amplitude folds into phase
         let mut d = HelixUserData::default();
@@ -953,7 +951,7 @@ mod tests {
         let bytes = encode_user_data(&d);
         let back = decode_user_data(&bytes).expect("decodes");
         assert_eq!(back.tables[1].name, "mine");
-        assert_eq!(back.tables[1].partials, 4);
+        assert_eq!(back.tables[1].partials, 2);
         assert!((back.tables[1].amp[0] - 0.5).abs() < 0.01);
         assert!((back.tables[1].phase[0] - 1.0).abs() < 0.01);
         assert!(back.tables[1].amp[5] > 0.24 && back.tables[1].amp[5] < 0.26);

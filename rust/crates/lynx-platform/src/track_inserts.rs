@@ -97,17 +97,32 @@ pub fn next_free_row(effects: &[EffectSlot]) -> i32 {
 mod tests {
     use super::*;
 
+    // tests/Issues190htTests.inc: iss190ht_track_inserts_list_layout
     #[test]
     fn rows_and_items() {
         assert_eq!(ROW_HEIGHT, 13);
+        // rows: one per effect, then "add" while a slot is free
         assert_eq!(item_count(0), 1);
         assert_eq!(item_count(3), 4);
         assert_eq!(item_count(MAX_SLOTS), MAX_SLOTS);
         assert_eq!(rows_that_fit(12), 0);
         assert_eq!(rows_that_fit(13), 1);
+        assert_eq!(rows_that_fit(43), 3);
         assert_eq!(rows_that_fit(40), 3);
+        // 3 effects in 3 rows: the list scrolls by one (the "add" row is the 4th); never a blank tail
+        assert_eq!(clamp_first(5, 3, 3), 1);
+        assert_eq!(clamp_first(-2, 3, 3), 0);
+        assert_eq!(clamp_first(1, 1, 3), 0);
         assert_eq!(clamp_first(-2, 10, 3), 0);
         assert_eq!(clamp_first(99, 10, 3), 8); // the last rows fill the column
+        assert_eq!(item_at(3, 0, 3, 0), 0);
+        assert_eq!(item_at(3, 0, 3, 14), 1);
+        assert_eq!(item_at(3, 0, 3, 38), 2);
+        assert_eq!(item_at(3, 1, 3, 38), ADD_ROW);
+        assert_eq!(item_at(3, 0, 3, 39), -1);
+        assert_eq!(item_at(3, 0, 3, -1), -1);
+        assert_eq!(item_at(MAX_SLOTS, 9, 1, 0), 9);
+        assert_eq!(item_at(0, 0, 2, 13), -1);
         assert_eq!(item_at(5, 0, 3, -1), -1);
         assert_eq!(item_at(5, 0, 0, 5), -1);
         assert_eq!(item_at(5, 0, 3, 0), 0);
@@ -115,6 +130,11 @@ mod tests {
         assert_eq!(item_at(5, 0, 3, 13 * 3), -1); // below the rows
         assert_eq!(item_at(5, 3, 3, 13 * 2), ADD_ROW); // scrolled to the end: the add row
         assert_eq!(item_at(MAX_SLOTS, 0, 3, 13 * 3), -1); // no add row when full
+        // a drop goes before the row whose upper half it is on
+        assert_eq!(drop_position(3, 0, 4, 2), 0);
+        assert_eq!(drop_position(3, 0, 4, 8), 1);
+        assert_eq!(drop_position(3, 0, 4, 200), 3);
+        assert_eq!(drop_position(3, 1, 3, 2), 1);
         assert_eq!(drop_position(5, 0, 3, 0), 0);
         assert_eq!(drop_position(5, 0, 3, 13 * 2 + 1), 2); // past the middle of row 2
         assert_eq!(drop_position(5, 0, 3, 999), 5); // never past the last effect
@@ -147,6 +167,12 @@ mod tests {
         // after the last effect
         let a = EffectSlot { row: 3, ..Default::default() };
         assert_eq!(next_free_row(&[a]), 4);
+        // a new effect: after the last one, else the first free slot
+        let a = EffectSlot { row: 0, ..Default::default() };
+        let b = EffectSlot { row: 4, ..Default::default() };
+        assert_eq!(next_free_row(&[a.clone(), b.clone()]), 5);
+        let b = EffectSlot { row: MAX_SLOTS - 1, ..Default::default() };
+        assert_eq!(next_free_row(&[a, b]), 1);
         // a gap before the last effect: the first free after it is taken, else the first free anywhere
         let a = EffectSlot { row: 1, ..Default::default() };
         let b = EffectSlot { row: 5, ..Default::default() };

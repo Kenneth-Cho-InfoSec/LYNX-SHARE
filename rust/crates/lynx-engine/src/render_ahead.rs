@@ -527,6 +527,32 @@ pub mod renderahead {
             // (a Patcher generator's rack children: the C++ rackOf() channel list has no counterpart in the
             // Rust model yet — RackDoc holds chains, not channels — so that union is left with the patcher port)
         }
+        // cut groups: a channel and the channels each channel cuts when it plays stay on one side
+        // (`state.cutTargets`, RackRenderer.cpp build)
+        for (ci, targets) in crate::rack_render::cut_targets(song).iter().enumerate() {
+            for &d in targets {
+                if ok_channel(d) {
+                    unite(&mut parent, ci as i32, d);
+                }
+            }
+        }
+        // a plugin MIDI Out's targets (`state.midiOutTargets`): the source plugin and the plugins whose
+        // input port is its output port. The Patcher-port routes of buildMidiRoutes have no counterpart in
+        // the Rust model yet (no patcher MIDI-port helpers in lynx-core), so those unions wait with it.
+        for (ci, ch) in song.channels.iter().enumerate() {
+            if ch.instrument != InstrumentKind::Plugin || ch.plugin.midi_out_port < 0 {
+                continue;
+            }
+            for (ti, target) in song.channels.iter().enumerate() {
+                if ti != ci
+                    && target.instrument == InstrumentKind::Plugin
+                    && target.plugin.midi_in_port == ch.plugin.midi_out_port
+                    && ok_channel(ti as i32)
+                {
+                    unite(&mut parent, ci as i32, ti as i32);
+                }
+            }
+        }
         let live_autos: Vec<i32> = song
             .automations
             .iter()
@@ -743,6 +769,35 @@ pub mod renderahead {
 
 use crate::rack_render::{Split, SplitBlock};
 
+/// The probe / engagement-rule constants (`RenderAhead.h`).
+pub const ENGAGE_LOAD: f64 = 0.20;
+pub const ENGAGE_SPIKE: f64 = 0.60;
+pub const IDLE_LOAD: f64 = 0.08;
+pub const IDLE_SECONDS: f64 = 10.0;
+pub const PROBE_SECONDS: f64 = 3.0;
+pub const PROBE_WARMUP: f64 = 0.25;
+pub const DECIDED_SECONDS: f64 = 60.0;
+pub const PROBE_TRIGGER_OVERRUNS: f64 = 1.0;
+pub const PROBE_TRIGGER_LOAD: f64 = 0.5;
+pub const PROBE_MAX_WORK: f64 = 0.7;
+pub const PROBE_ROUNDS: i32 = 2;
+pub const BACKOFF_HEAVY_SECONDS: f64 = 1.0;
+pub const BACKOFF_WAIT_SHARE: f64 = 0.05;
+pub const BACKOFF_WINDOW_SECONDS: f64 = 2.0;
+pub const BACKOFF_SECONDS: f64 = 0.0;
+pub const SERIAL_LIMIT: f64 = 0.7;
+
+/// `RenderAhead::Probe`: where the engagement probe stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbeState {
+    #[default]
+    None,
+    Off,
+    On,
+    DecidedOn,
+    DecidedOff,
+}
+
 /// Ring capacity (`RenderAhead.cpp` maxEntries).
 pub const MAX_ENTRIES: usize = 64;
 /// Samples per boundary slot and side for all the ring's entries (`poolSamples`).
@@ -783,6 +838,37 @@ pub struct RenderAhead {
     engaged: AtomicBool,
     current: Option<renderahead::Partition>,
     pinned: AtomicU32,
+    // the probe / load / back-off state (RenderAhead.h, RenderAhead.cpp `account` / `noteLoad`)
+    sample_rate: f64,
+    probe: ProbeState,
+    probe_left: f64,
+    decided_left: f64,
+    warmup_left: f64,
+    probe_round: i32,
+    cpu_off: f64,
+    cpu_on: f64,
+    seconds_off: f64,
+    seconds_on: f64,
+    over_off: i32,
+    over_on: i32,
+    decided_state: u64,
+    off_hold: f64,
+    work_share: f64,
+    recent_overruns: f64,
+    load_average: f64,
+    spiked: bool,
+    idle_for: f64,
+    ahead_cpu_ns: AtomicU64,
+    last_workers_cpu: u64,
+    last_ahead_cpu: u64,
+    drain: AtomicBool,
+    heavy_for: f64,
+    window_seconds: f64,
+    window_blocks: i32,
+    window_waits: i32,
+    backoff_left: f64,
+    backoff_state: u64,
+    backoff_pending: bool,
 }
 
 impl Default for RenderAhead {
@@ -818,6 +904,36 @@ impl RenderAhead {
             engaged: AtomicBool::new(false),
             current: None,
             pinned: AtomicU32::new(0),
+            sample_rate: 44100.0,
+            probe: ProbeState::None,
+            probe_left: 0.0,
+            decided_left: 0.0,
+            warmup_left: 0.0,
+            probe_round: 0,
+            cpu_off: 0.0,
+            cpu_on: 0.0,
+            seconds_off: 0.0,
+            seconds_on: 0.0,
+            over_off: 0,
+            over_on: 0,
+            decided_state: 0,
+            off_hold: DECIDED_SECONDS,
+            work_share: 0.0,
+            recent_overruns: 0.0,
+            load_average: 0.0,
+            spiked: false,
+            idle_for: 0.0,
+            ahead_cpu_ns: AtomicU64::new(0),
+            last_workers_cpu: 0,
+            last_ahead_cpu: 0,
+            drain: AtomicBool::new(false),
+            heavy_for: 0.0,
+            window_seconds: 0.0,
+            window_blocks: 0,
+            window_waits: 0,
+            backoff_left: 0.0,
+            backoff_state: 0,
+            backoff_pending: false,
         }
     }
 
@@ -880,6 +996,12 @@ impl RenderAhead {
         self.stats.window.store(self.target_fill * stride, Ordering::Relaxed);
         self.stats.engagements.fetch_add(1, Ordering::Relaxed);
         self.stats.engaged.store(true, Ordering::Relaxed);
+        // (the back-off rules start counting afresh; the thread is idle)
+        self.heavy_for = 0.0;
+        self.window_seconds = 0.0;
+        self.window_blocks = 0;
+        self.window_waits = 0;
+        self.drain.store(false, Ordering::Relaxed);
         self.current = Some(partition);
         self.engaged.store(true, Ordering::Release);
         true
@@ -895,6 +1017,7 @@ impl RenderAhead {
         }
         self.engaged.store(false, Ordering::Release);
         self.stats.engaged.store(false, Ordering::Relaxed);
+        self.drain.store(false, Ordering::Relaxed);
         for e in self.entries.iter_mut() {
             e.ready = false;
         }
@@ -963,6 +1086,259 @@ impl RenderAhead {
         }
         render_inline(&mut left[..n], &mut right[..n]);
         self.stats.inline.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        self.sample_rate = sample_rate;
+    }
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+    pub fn probe_state(&self) -> ProbeState {
+        self.probe
+    }
+    pub fn load_average(&self) -> f64 {
+        self.load_average
+    }
+    pub fn spiked(&self) -> bool {
+        self.spiked
+    }
+    pub fn idle_for(&self) -> f64 {
+        self.idle_for
+    }
+    pub fn drain_requested(&self) -> bool {
+        self.drain.load(Ordering::Acquire)
+    }
+    pub fn backoff_left(&self) -> f64 {
+        self.backoff_left
+    }
+    /// The ahead thread's accumulated CPU (`aheadCpuNs`): the engine's thread adds per block it renders.
+    pub fn add_ahead_cpu_ns(&self, ns: u64) {
+        self.ahead_cpu_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+    pub fn ahead_cpu_ns(&self) -> u64 {
+        self.ahead_cpu_ns.load(Ordering::Relaxed)
+    }
+
+    /// `RenderAhead::renderAheadAllowed`.
+    pub fn render_ahead_allowed(&self) -> bool {
+        self.always_engage || matches!(self.probe, ProbeState::On | ProbeState::DecidedOn)
+    }
+
+    /// `RenderAhead::noteLoad`: the load average over about half a second, the spike latch, and the idle time.
+    pub fn note_load(&mut self, ns: f64, samples: i32, playing: bool) {
+        if samples <= 0 || self.sample_rate <= 0.0 {
+            return;
+        }
+        let seconds = samples as f64 / self.sample_rate;
+        let load = ns * 1.0e-9 / seconds;
+        let a = (seconds / 0.5).min(1.0);
+        self.load_average += a * (load - self.load_average);
+        // one heavy block arms it until the average has had a second to settle (decays with it)
+        self.spiked = playing && (load >= ENGAGE_SPIKE || (self.spiked && self.load_average >= ENGAGE_LOAD * 0.5));
+        self.idle_for = if self.engaged.load(Ordering::Relaxed) && self.load_average < IDLE_LOAD {
+            self.idle_for + seconds
+        } else {
+            0.0
+        };
+    }
+
+    /// The idle hand-back (`processBlock`): a long quiet stretch while engaged asks for a drain. True: newly asked.
+    pub fn check_idle(&mut self) -> bool {
+        if !self.always_engage && self.idle_for >= IDLE_SECONDS && !self.drain.load(Ordering::Relaxed) {
+            self.idle_for = 0.0;
+            self.drain.store(true, Ordering::Release); // (disengaged cleanly at the next sync)
+            return true;
+        }
+        false
+    }
+
+    /// `RenderAhead::account`: the probe the engine runs with render-ahead off the always-engage path.
+    /// `state_serial` is the snapshot's serial (0 when there is none); `live_work_share` is the live
+    /// renderer's `lastWorkShare()` while off; `workers_cpu_ns` is the pool's CPU counter.
+    pub fn account(&mut self, wall_ns: f64, cpu_ns: f64, samples: i32, playing: bool, state_serial: u64, live_work_share: f64, workers_cpu_ns: u64) {
+        if self.always_engage || samples <= 0 || self.sample_rate <= 0.0 {
+            return;
+        }
+        let seconds = samples as f64 / self.sample_rate;
+        let over = wall_ns * 1.0e-9 > seconds;
+        // the rack's CPU in this block: the callback's here, the workers' and the thread's since the last block
+        let ahead_ns = self.ahead_cpu_ns.load(Ordering::Relaxed);
+        let rack_ns = cpu_ns + (workers_cpu_ns.wrapping_sub(self.last_workers_cpu)) as f64 + (ahead_ns.wrapping_sub(self.last_ahead_cpu)) as f64;
+        self.last_workers_cpu = workers_cpu_ns;
+        self.last_ahead_cpu = ahead_ns;
+        if !playing {
+            return;
+        }
+        self.recent_overruns += (seconds / 2.0).min(1.0) * ((if over { 1.0 / seconds } else { 0.0 }) - self.recent_overruns);
+        if !self.engaged.load(Ordering::Relaxed) {
+            self.work_share += (seconds / 2.0).min(1.0) * (live_work_share - self.work_share);
+        }
+        let engaged = self.engaged.load(Ordering::Relaxed);
+        let changed = self.decided_state != state_serial;
+        match self.probe {
+            ProbeState::None => {
+                if !engaged && (self.recent_overruns >= PROBE_TRIGGER_OVERRUNS || self.load_average >= PROBE_TRIGGER_LOAD) && self.work_share <= PROBE_MAX_WORK {
+                    self.probe = ProbeState::Off;
+                    self.probe_left = PROBE_SECONDS;
+                    self.probe_round = 0;
+                    self.cpu_off = 0.0;
+                    self.cpu_on = 0.0;
+                    self.seconds_off = 0.0;
+                    self.seconds_on = 0.0;
+                    self.over_off = 0;
+                    self.over_on = 0;
+                    self.stats.probes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ProbeState::Off => {
+                if engaged {
+                    // (still draining from the last "on" window)
+                } else {
+                    self.cpu_off += rack_ns;
+                    self.seconds_off += seconds;
+                    self.over_off += over as i32;
+                    self.probe_left -= seconds;
+                    if self.probe_left <= 0.0 {
+                        self.probe = ProbeState::On;
+                        self.probe_left = PROBE_SECONDS;
+                        self.warmup_left = PROBE_WARMUP;
+                    }
+                }
+            }
+            ProbeState::On => {
+                if !engaged {
+                    // it could not start (nothing to render ahead, backed off): off it is
+                    self.warmup_left -= seconds;
+                    if self.warmup_left < -1.0 {
+                        self.probe = ProbeState::DecidedOff;
+                        self.decided_left = DECIDED_SECONDS;
+                        self.decided_state = state_serial;
+                        self.stats.kept_off.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    self.warmup_left -= seconds;
+                    if self.warmup_left <= 0.0 {
+                        // (past its warm-up: its first blocks fill the window)
+                        self.cpu_on += rack_ns;
+                        self.seconds_on += seconds;
+                        self.over_on += over as i32;
+                        self.probe_left -= seconds;
+                        if self.probe_left <= 0.0 {
+                            self.probe_round += 1;
+                            if self.probe_round < PROBE_ROUNDS {
+                                self.probe = ProbeState::Off;
+                                self.probe_left = PROBE_SECONDS;
+                                self.drain.store(true, Ordering::Release); // (off again, cleanly)
+                            } else {
+                                let cpu_share_off = if self.seconds_off > 0.0 { self.cpu_off * 1.0e-9 / self.seconds_off } else { 0.0 };
+                                let cpu_share_on = if self.seconds_on > 0.0 { self.cpu_on * 1.0e-9 / self.seconds_on } else { 0.0 };
+                                let over_rate_off = if self.seconds_off > 0.0 { self.over_off as f64 / self.seconds_off } else { 0.0 };
+                                let over_rate_on = if self.seconds_on > 0.0 { self.over_on as f64 / self.seconds_on } else { 0.0 };
+                                self.stats.probe_cpu_off.store(((100.0 * cpu_share_off) as f32).to_bits(), Ordering::Relaxed);
+                                self.stats.probe_cpu_on.store(((100.0 * cpu_share_on) as f32).to_bits(), Ordering::Relaxed);
+                                self.stats.probe_over_off.store(((60.0 * over_rate_off) as f32).to_bits(), Ordering::Relaxed);
+                                self.stats.probe_over_on.store(((60.0 * over_rate_on) as f32).to_bits(), Ordering::Relaxed);
+                                let verdict = renderahead::probe_verdict(cpu_share_off, cpu_share_on, over_rate_off, over_rate_on);
+                                let keep = verdict.keep;
+                                self.probe = if keep { ProbeState::DecidedOn } else { ProbeState::DecidedOff };
+                                // (a project that keeps losing is probed less and less often: the probe's own "on" windows cost)
+                                self.decided_left = if keep { DECIDED_SECONDS } else { self.off_hold };
+                                self.off_hold = if keep { DECIDED_SECONDS } else { (self.off_hold * 2.0).min(600.0) };
+                                self.decided_state = state_serial;
+                                if keep {
+                                    self.stats.kept_on.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    self.stats.kept_off.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if verdict.for_overruns {
+                                    self.stats.kept_for_overruns.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if !keep {
+                                    self.drain.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ProbeState::DecidedOn | ProbeState::DecidedOff => {
+                self.decided_left -= seconds;
+                if self.decided_left <= 0.0 || changed {
+                    self.probe = ProbeState::None; // (measured again when the load asks)
+                    if engaged {
+                        self.drain.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One waited inline block (`processBlock` counts a wait when the tweak hold is off).
+    pub fn note_window_wait(&mut self) {
+        self.window_waits += 1;
+    }
+
+    /// The back-off window (`processBlock`'s tail): a window stopping too many blocks backs render-ahead
+    /// off until the next sync takes the back-off. True: backed off now.
+    pub fn backoff_window_tick(&mut self, samples: i32, serial_load_seen: f64) -> bool {
+        if samples <= 0 || self.sample_rate <= 0.0 {
+            return false;
+        }
+        let seconds = samples as f64 / self.sample_rate;
+        self.heavy_for = if serial_load_seen >= SERIAL_LIMIT { self.heavy_for + seconds } else { 0.0 };
+        self.window_blocks += 1;
+        self.window_seconds += seconds;
+        let mut back_off = false;
+        if self.window_seconds >= BACKOFF_WINDOW_SECONDS {
+            back_off = (self.window_waits as f64) > BACKOFF_WAIT_SHARE * self.window_blocks as f64;
+            self.window_blocks = 0;
+            self.window_waits = 0;
+            self.window_seconds = 0.0;
+        }
+        if back_off && self.probe == ProbeState::DecidedOn && !self.always_engage && !self.drain.load(Ordering::Relaxed) {
+            self.heavy_for = 0.0;
+            self.backoff_pending = true;
+            self.drain.store(true, Ordering::Release);
+            self.stats.backoffs.fetch_add(1, Ordering::Relaxed);
+            self.probe = ProbeState::None; // (the window stopped absorbing anything: measured again)
+            return true;
+        }
+        false
+    }
+
+    /// At a sync, a pending back-off starts its hold (`backoffLeft = backoffSeconds`, for `state_serial`).
+    pub fn apply_backoff_pending(&mut self, state_serial: u64) {
+        if self.backoff_pending {
+            self.backoff_pending = false;
+            self.backoff_left = BACKOFF_SECONDS;
+            self.backoff_state = state_serial;
+        }
+    }
+
+    /// Sets a back-off hold (the sync's `apply_backoff_pending` with a directly known hold).
+    pub fn set_backoff(&mut self, left_seconds: f64, state_serial: u64) {
+        self.backoff_left = left_seconds;
+        self.backoff_state = state_serial;
+    }
+
+    /// The back-off countdown (`processBlock`, disengaged path): up, or until the project changes.
+    pub fn backoff_tick(&mut self, samples: i32, playing: bool, state_serial: u64) -> f64 {
+        if self.backoff_left > 0.0 && playing {
+            self.backoff_left = if state_serial != self.backoff_state {
+                0.0
+            } else if self.sample_rate > 0.0 {
+                (self.backoff_left - samples as f64 / self.sample_rate).max(0.0)
+            } else {
+                self.backoff_left
+            };
+        }
+        self.backoff_left
+    }
+
+    /// `needed` in `processBlock`: allowed, and not backed off (or always engaging).
+    pub fn render_ahead_needed(&self) -> bool {
+        self.render_ahead_allowed() && (self.always_engage || self.backoff_left <= 0.0)
     }
 
     /// The render-ahead thread renders nothing more (the engine is going away); `prepare`/`resume` lets it work again.

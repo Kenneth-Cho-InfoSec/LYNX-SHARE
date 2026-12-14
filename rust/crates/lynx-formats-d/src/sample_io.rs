@@ -369,6 +369,44 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_truncated_sample_files_are_none() {
+        for ext in ["", "wav", "aif", "aiff", "flac", "mp3", "wv", "ncw", "ogg"] {
+            assert!(decode(&[], ext).is_none(), "empty {ext}");
+            assert!(read_mono(&[], ext, 1.0).is_none(), "mono {ext}");
+            assert!(read_for_analysis(&[], ext, 1.0).is_none(), "analysis {ext}");
+        }
+        assert!(extract_ogg_from_wav(&[]).is_none());
+
+        let tone = include_bytes!("../tests/fixtures/tone.wav");
+        for cut in [0, 4, 12, 16, 20, 24, 40, 44, tone.len() / 2, tone.len() - 1] {
+            let part = &tone[..cut.min(tone.len())];
+            let _ = decode(part, "wav");
+            let _ = read_mono(part, "wav", 0.1);
+            let _ = read_for_analysis(part, "wav", 0.1);
+            let _ = read_for_analysis_with_extras(part, "wav", 0.1);
+        }
+    }
+
+    #[test]
+    fn read_wav_extras_survives_malformed_chunks() {
+        let x = read_wav_extras(&[], 100);
+        assert!(x.marker_starts.is_empty() && x.acid_beats == 0.0);
+        // a chunk claiming more bytes than the file has
+        let mut w = wav_with(1, &[0; 4]);
+        w.extend_from_slice(b"acid");
+        w.extend_from_slice(&u32::MAX.to_le_bytes());
+        let x = read_wav_extras(&w, 2);
+        assert!(x.marker_starts.is_empty() && x.acid_beats == 0.0);
+        // an odd-sized unknown chunk before a real acid chunk
+        let mut w = wav_with(1, &[0; 4]);
+        w.extend(riff_chunk(b"JUNK", &[1, 2, 3]));
+        let mut acid = vec![0u8; 24];
+        acid[12..16].copy_from_slice(&4u32.to_le_bytes());
+        w.extend(riff_chunk(b"acid", &acid));
+        assert_eq!(read_wav_extras(&w, 1).acid_beats, 4.0);
+    }
+
+    #[test]
     fn decodes_real_wav_fixture() {
         let wav = include_bytes!("../tests/fixtures/tone.wav");
         let d = decode(wav, "wav").expect("wav decodes");
