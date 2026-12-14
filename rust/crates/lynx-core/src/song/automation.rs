@@ -24,6 +24,32 @@ pub enum AutomationTargetKind {
     ModulatorMacro,
 }
 
+impl AutomationTargetKind {
+    /// The C++ `(AutomationTargetKind) int` cast: a stored enum value back to the variant.
+    pub fn from_int(v: i32) -> Self {
+        use AutomationTargetKind::*;
+        match v {
+            1 => ChannelVolume,
+            2 => ChannelPan,
+            3 => ChannelParam,
+            4 => MixerVolume,
+            5 => MixerPan,
+            6 => EffectParam,
+            7 => Tempo,
+            8 => EffectMix,
+            9 => MixerSend,
+            10 => VcaLevel,
+            11 => ChannelAdjust,
+            12 => Crossfader,
+            13 => ModulatorMacro,
+            _ => None,
+        }
+    }
+    pub fn to_int(self) -> i32 {
+        self as i32
+    }
+}
+
 pub mod leveladjust {
     pub const PAN: i32 = 0;
     pub const VOLUME: i32 = 1;

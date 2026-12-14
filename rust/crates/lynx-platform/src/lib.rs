@@ -5,6 +5,7 @@ pub mod action_search_ui;
 pub mod crash_guard;
 pub mod cross_clipboard;
 pub mod crash_handler;
+pub mod crash_report;
 pub mod child_hygiene;
 pub mod audio_host;
 pub mod audio_clipboard;

@@ -4,11 +4,13 @@
 //! headers (`biquad`, `dither`) and snake_case of the file stem otherwise.
 
 pub mod aether;
+pub mod anvil_bus;
 pub mod apex_limiter;
 pub mod biquad;
 pub mod block_convolver;
 pub mod complex;
 pub mod corrode;
+pub mod chorus_fx;
 pub mod crossfader;
 pub mod crossfader_tables;
 pub mod denormals;
@@ -20,6 +22,7 @@ pub mod emphasis_engine;
 pub mod emphasis_fx;
 pub mod ember_classic;
 pub mod ember_tape;
+pub mod facet_eq;
 pub mod fast_math;
 pub mod fixed_block;
 pub mod fruity_multiband;

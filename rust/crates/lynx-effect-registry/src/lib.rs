@@ -3772,6 +3772,418 @@ fn split_number(text: &str) -> Option<(&str, f64, usize, &str, bool)> {
     ))
 }
 
+/// C `printf("%.3g", x)`: 3 significant digits, trailing zeros (and a bare dot) removed. The
+/// values formatted here (a period in beats, `v * 64`) lie in 0..=64, so the fixed notation
+/// `%.3g` selects always applies.
+fn format_g3(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let exp = x.abs().log10().floor() as i32;
+    let prec = (2 - exp).max(0) as usize;
+    let text = format!("{x:.prec$}");
+    if !text.contains('.') {
+        return text;
+    }
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The context-free branches of the C++ `formatEffectParam` base overload, translated from
+/// `Effects.cpp` where this crate already has the underlying parameter laws (or a dependency
+/// exports the effect's own text helper). `None` = not ported here; the caller falls back to the
+/// oracle's sampled texts.
+fn base_param_text(kind: EffectKind, param: usize, v: f32, bpm: f64) -> Option<String> {
+    use param_map as pm;
+    let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
+    let text = match kind {
+        EffectKind::Eq => {
+            if param == 2 {
+                format!("{:.0} Hz", pm::eq_mid_hz(v))
+            } else {
+                format!("{:+.1} dB", pm::eq_gain_db(v))
+            }
+        }
+        EffectKind::Compressor => match param {
+            0 => {
+                let t = pm::comp_threshold_db(v);
+                format!("{:.1} dB", if t.abs() < 0.05 { 0.0 } else { t })
+            }
+            1 => format!("{:.1}:1", pm::comp_ratio(v)),
+            2 => format!("{:.1} ms", pm::comp_attack_ms(v)),
+            3 => format!("{:.0} ms", pm::comp_release_ms(v)),
+            5 => on_off(v >= 0.5),
+            6 => format!("{:.0}%", v * 100.0),
+            7 => format!("{:+.1} dB", -18.0 + 36.0 * v),
+            8 => if v >= 0.5 { "vintage program" } else { "classic" }.to_string(),
+            9 => if v >= 0.5 { "manual" } else { "ARC" }.to_string(),
+            10 => if v >= 0.5 { "opto" } else { "electro" }.to_string(),
+            11 => if v >= 0.5 { "smooth" } else { "warm" }.to_string(),
+            12 => on_off(v >= 0.5),
+            13 => if v >= 0.5 { "RComp" } else { "LYNX" }.to_string(),
+            14 => format!("{:.2}:1", pm::rc_ratio(v)),
+            15 => format!("{:+.1} dB", pm::rc_gain_db(v)),
+            16 => {
+                let a = pm::rc_attack_ms(v);
+                if a < 10.0 {
+                    format!("{a:.2} ms")
+                } else {
+                    format!("{a:.1} ms")
+                }
+            }
+            17 => {
+                let r = pm::rc_release_ms(v);
+                if r < 100.0 {
+                    format!("{r:.1} ms")
+                } else {
+                    format!("{r:.0} ms")
+                }
+            }
+            18 => if v >= 0.5 { "measured" } else { "round 150" }.to_string(),
+            19 => if v >= 0.5 { "FET" } else { "clean" }.to_string(),
+            _ => format!("+{:.1} dB", pm::comp_makeup_db(v)),
+        },
+        EffectKind::Delay => {
+            if param == 0 {
+                let index = pm::delay_index(v);
+                format!(
+                    "{} ({:.0} ms)",
+                    pm::DELAY_NAMES[index],
+                    pm::DELAY_DIVISIONS[index] * 60000.0 / bpm.max(20.0)
+                )
+            } else if param == 3 {
+                on_off(v > 0.5)
+            } else {
+                format!("{:.0}%", v * 100.0)
+            }
+        }
+        EffectKind::Reverb => match param {
+            5 => {
+                if v <= 0.001 {
+                    "off".to_string()
+                } else {
+                    format!("{:.0} Hz", pm::reverb_low_cut_hz(v))
+                }
+            }
+            6 => {
+                if v >= 0.999 {
+                    "off".to_string()
+                } else {
+                    format!("{:.1} kHz", pm::reverb_high_cut_hz(v) / 1000.0)
+                }
+            }
+            7 => format!("{:.0} ms", v * 1000.0),
+            _ => format!("{:.0}%", v * 100.0),
+        },
+        EffectKind::Limiter => match param {
+            0 => format!("{:.1} dB", pm::limiter_ceiling_db(v)),
+            1 => format!("+{:.1} dB", pm::limiter_gain_db(v)),
+            _ => format!("{:.0} ms", pm::limiter_release_ms(v)),
+        },
+        EffectKind::Filter => match param {
+            0 => pm::FILTER_NAMES[pm::filter_type(v)].to_string(),
+            1 => format!("{:.0} Hz", pm::filter_hz(v)),
+            2 => format!("Q {:.2}", pm::filter_q(v)),
+            4 => if pm::filter_steep(v) { "24 dB/oct" } else { "12 dB/oct" }.to_string(),
+            _ => format!("{:.0}%", v * 100.0),
+        },
+        EffectKind::Distortion => match param {
+            0 => format!("+{:.1} dB", pm::distortion_drive_db(v)),
+            1 => format!("{:.0} Hz", pm::distortion_tone_hz(v)),
+            2 => format!("{:.0}%", v * 100.0),
+            _ => format!("{:+.1} dB", (v - 0.5) * 24.0),
+        },
+        EffectKind::Chorus => match param {
+            0 => format!("{:.2} Hz", pm::chorus_rate_hz(v)),
+            1 => format!("{:.1} ms", pm::chorus_depth_ms(v)),
+            _ => format!("{:.0}%", v * 100.0),
+        },
+        EffectKind::ParametricEq => {
+            if param == peq::OUTPUT_PARAM {
+                format!("{:+.1} dB", peq::gain_db(v))
+            } else if param > peq::OUTPUT_PARAM {
+                format!("{} dB/oct", 12 * peq::slope_stages(v))
+            } else {
+                match param % 4 {
+                    0 => peq::type_name(peq::band_type(v)).to_string(),
+                    1 => {
+                        let f = peq::hz(v);
+                        if f >= 1000.0 {
+                            format!("{:.2} kHz", f / 1000.0)
+                        } else {
+                            format!("{:.0} Hz", f)
+                        }
+                    }
+                    2 => format!("{:+.1} dB", peq::gain_db(v)),
+                    _ => format!("Q {:.2}", peq::q(v)),
+                }
+            }
+        }
+        EffectKind::Utility => match param {
+            0 => {
+                if v <= 0.0 {
+                    "mute".to_string()
+                } else {
+                    format!("{:+.1} dB", pm::utility_gain_db(v))
+                }
+            }
+            1 => {
+                let pan = v * 2.0 - 1.0;
+                if pan.abs() < 0.005 {
+                    "center".to_string()
+                } else {
+                    format!("{:.0}% {}", pan.abs() * 100.0, if pan < 0.0 { "L" } else { "R" })
+                }
+            }
+            _ => format!("{:.2}", pm::utility_matrix(v)),
+        },
+        EffectKind::VolumeGate => {
+            if param < gate::STEPS || param == gate::MIX_PARAM {
+                format!("{:.0}%", v * 100.0)
+            } else {
+                let ms = if param == gate::ATTACK_PARAM {
+                    gate::attack_ms(v)
+                } else {
+                    gate::release_ms(v)
+                };
+                format!("{ms:.1} ms")
+            }
+        }
+        EffectKind::PitchShift => match param {
+            0 => format!("{:+.0} st", pitch::semitones(v)),
+            1 => format!("{:+.0} ct", pitch::cents(v)),
+            3 => format!("{:.0} ms", pitch::window_ms(v)),
+            _ => format!("{:.0}%", v * 100.0),
+        },
+        EffectKind::FreqShift => {
+            if param == 0 {
+                format!("{:+.1} Hz", fshift::hz(v))
+            } else {
+                format!("{:.0}%", v * 100.0)
+            }
+        }
+        EffectKind::PeakController => {
+            let curve = |scale: f64| {
+                let raw = (v as f64 * 2.0 - 1.0) * 256.0;
+                let sign = if raw < 0.0 { -1.0 } else { 1.0 };
+                sign * (6.0f64.powf(raw.abs() / 256.0) - 1.0) * scale
+            };
+            match param {
+                1 => format!("{:+.0}%", curve(40.0)),
+                3 => format!(
+                    "{:.2} / beat",
+                    (10001.0f64.powf((5.0 + 123.0 * v as f64) / 128.0) - 1.0) * 0.0192
+                ),
+                2 | 6 => format!("{:+.0}", (v * 2.0 - 1.0) * 128.0),
+                5 => format!("{:+.0}%", curve(20.0)),
+                7 => {
+                    let beats = (3.0f64 / 96.0).max(
+                        (1001.0f64.powf((200.0 + v as f64 * 65336.0) / 65536.0) - 1.0) * 0.128,
+                    );
+                    if beats >= 4.0 {
+                        format!("{:.1} bars", beats / 4.0)
+                    } else {
+                        format!("{:.2} beats", beats)
+                    }
+                }
+                8 => {
+                    const SHAPES: [&str; 5] = ["Sine", "Triangle", "Square", "Saw", "Random"];
+                    SHAPES[((v * 4.0).round() as i32).clamp(0, 4) as usize].to_string()
+                }
+                9 => format!("{:.0}°", v * 360.0),
+                p if p >= 10 => on_off(v >= 0.5),
+                _ => format!("{:.0}%", v * 100.0),
+            }
+        }
+        EffectKind::Lofi => match param {
+            0 => format!("{:.0} Hz", 44100.0 / lofi::hold_samples(v) as f64),
+            1 => format!("{:.1} bits", lofi::levels(v).log2()),
+            _ => format!("{:.0}%", v * 100.0),
+        },
+        EffectKind::PitchCorrect => match param {
+            0 => {
+                let u = 1.0 - v as f64;
+                if u < 0.01 {
+                    "instant".to_string()
+                } else {
+                    format!("{:.1} ms", (3.0 * u * u * u + 0.001) / 8.82 * 1000.0)
+                }
+            }
+            1 => format!("{:+.0} ct", (2.0 * v - 1.0) * 100.0),
+            3 => format!("{:.1} Hz", pcorr::note_a(v) * 8.0),
+            4 => format!("{:.0} Hz min.", pcorr::MIN_HZ[pcorr::range(v)]),
+            30 => format!("x{:.2}", 2.0f64.powf(2.0 * v as f64 - 1.0)),
+            31 => match (v + v) as i32 {
+                0 => "left",
+                1 => "independent",
+                _ => "right",
+            }
+            .to_string(),
+            32 => format!("{:.0}%", v * 100.0),
+            36 => if v > 0.5 { "mix" } else { "replace" }.to_string(),
+            38..=41 => format!("{:+.0}%", (2.0 * v - 1.0) * 100.0),
+            p => {
+                if p >= 29 {
+                    on_off(v > 0.5)
+                } else if v > 0.5 {
+                    if p >= 17 { "bypassed" } else { "yes" }.to_string()
+                } else if p >= 17 {
+                    "-".to_string()
+                } else {
+                    "no".to_string()
+                }
+            }
+        },
+        EffectKind::Squeeze => format!("{}", (v * SQUEEZE_MAX[param.min(11)]).round() as i32),
+        EffectKind::VintagePhaser => match param {
+            0 | 1 | 4 => format!("{:.0} Hz", 1.25 * 2.0f64.powf(14.0 * v as f64)),
+            3 | 5 | 7 | 12 | 13 | 17 | 23 | 24 | 33 | 35 => on_off(v >= 0.5),
+            8 => if v >= 0.5 { "sine" } else { "triangle" }.to_string(),
+            25 => format!("{:.1} dB", 30.0 * v),
+            26 => format!("{:.0} Hz", 50.0 + 600.0 * v),
+            27 | 28 => format!("{:.0} Hz", 195.0 * v * v * v + 5.0),
+            34 => format!("{:+.1} dB", 30.0 * v - 15.0),
+            _ => format!("{:.0}%", v * 100.0),
+        },
+        EffectKind::RackMixer => {
+            if param == rack::MIXER_VOLUME {
+                let g = rack::volume_gain(v);
+                if g <= 0.0 {
+                    "-inf dB".to_string()
+                } else {
+                    format!("{:.1} dB", 20.0f32 * g.log10())
+                }
+            } else if param == rack::MIXER_PAN {
+                let pan = ((v * 2.0 - 1.0) * 50.0).round() as i32;
+                if pan == 0 {
+                    "C".to_string()
+                } else {
+                    format!("{}{}", pan.abs(), if pan < 0 { "L" } else { "R" })
+                }
+            } else {
+                format!("{:.0}%", v * 100.0)
+            }
+        }
+        EffectKind::AutoPan => {
+            if (autopan::SOURCE..autopan::COUNT).contains(&param) {
+                autopan::param_text(param, v)
+            } else if param == 0 {
+                format!("{} beats", format_g3((v * 64.0f32) as f64))
+            } else if param == 1 || param == 3 {
+                format!("{:+.0}%", (2.0 * v - 1.0) * 100.0)
+            } else if param >= autopan::COUNT {
+                // round 136: the Rhythm voicing (after round 135's panner)
+                match param - autopan::COUNT + 7 {
+                    7 => if v > 0.5 { "Rhythm" } else { "Classic" }.to_string(),
+                    8 => format!("{:.2} Hz", rhythmpan::rate_hz(v)),
+                    9 => if v > 0.5 { "beats" } else { "Hz" }.to_string(),
+                    10 => format!("{} beats", format_g3(rhythmpan::beats(v))),
+                    11 => format!("{:.1} deg", 210.0f32 * v),
+                    12 => format!("{:+.1} deg", -105.0f32 + 210.0f32 * v),
+                    14 => {
+                        if v < 0.25 {
+                            "left / right"
+                        } else if v < 0.625 {
+                            "ramp"
+                        } else if v < 0.875 {
+                            "ramp right"
+                        } else {
+                            "8 steps"
+                        }
+                        .to_string()
+                    }
+                    17 => {
+                        if v < 0.25 {
+                            "digital"
+                        } else if v < 0.75 {
+                            "analog"
+                        } else {
+                            "analog (hot)"
+                        }
+                        .to_string()
+                    }
+                    18 => format!("{:+.1} dB", -24.0f32 + 48.0f32 * v),
+                    19 => format!("{:+.2} oct", -3.0f32 + 6.0f32 * v),
+                    20 | 21 => format!("{:+.0} deg", -180.0f32 + 360.0f32 * v),
+                    22 => format!("{:.1} dB", -60.0f32 + 60.0f32 * v),
+                    23 => format!("{:.1} dB", 1.0f32 + 39.0f32 * v),
+                    24 | 25 => format!("{:+.3}", -0.25f32 + 0.5f32 * v),
+                    26 => if v >= 0.5 { "fold" } else { "clip" }.to_string(),
+                    27 => {
+                        if v < 0.25 {
+                            "off (clock)"
+                        } else if v < 0.75 {
+                            "ping-pong"
+                        } else {
+                            "random step"
+                        }
+                        .to_string()
+                    }
+                    28 => {
+                        if v >= 0.999 {
+                            "off (manual only)".to_string()
+                        } else {
+                            format!("{:.1} dB", -60.0f32 + 60.0f32 * v)
+                        }
+                    }
+                    29 => format!("{}", 1 + (11.0f32 * v).round() as i32),
+                    30 => {
+                        if v < 0.25 {
+                            "off"
+                        } else if v < 0.75 {
+                            "high pass"
+                        } else {
+                            "low pass"
+                        }
+                        .to_string()
+                    }
+                    31 => format!("{:.0} Hz", 20.0 * 1000.0f64.powf(v as f64)),
+                    32 => "Trigger".to_string(),
+                    33 => on_off(v >= 0.5),
+                    _ => format!("{:.0}%", v * 100.0),
+                }
+            } else {
+                format!("{:.0}%", v * 100.0)
+            }
+        }
+        EffectKind::RhythmGain => {
+            if param == 0 {
+                format!("{} beats", format_g3((v * 64.0f32) as f64))
+            } else if param == 1 {
+                format!("{}", (v * rhythm::MAX_POINTS as f32).round() as i32)
+            } else {
+                format!("{:.0}%", v * 100.0)
+            }
+        }
+        EffectKind::GrossBeat => {
+            let raw = grossbeat::raw_from_param(param as i32, v);
+            if param < 2 {
+                format!("slot {}", raw + 1)
+            } else if param == 2 || param == 3 || param == 6 {
+                format!("{:.0}%", raw as f64 / 2.56)
+            } else if param == 4 || param == 5 {
+                let ms = (501.0f64.powf(raw as f64 / 10000.0) - 1.0) * if param == 5 { 2.0 } else { 1.0 };
+                format!("{ms:.1} ms")
+            } else {
+                on_off(raw != 0)
+            }
+        }
+        EffectKind::Crossover => {
+            if param == 0 || param == 3 {
+                on_off(v > 0.5)
+            } else if param == 1 || param == 4 {
+                format!("{:.0} Hz", xover::hz(v))
+            } else {
+                format!("{} dB/oct", xover::DB_PER_OCTAVE[xover::combo(v)])
+            }
+        }
+        EffectKind::ControlSurface => format!("{:.0}%", v * 100.0),
+        EffectKind::FormulaController => format!("{v:.3}"),
+        EffectKind::HtmlNotebook => String::new(),
+        _ => return None,
+    };
+    Some(text)
+}
+
 /// The text for a parameter value, converted to its real unit (C++ `formatEffectParam`).
 ///
 /// `value` is clamped to 0..1 here, and that is intended: the model stores every parameter as 0..1
@@ -3856,7 +4268,26 @@ pub fn format_effect_param_with_context(
 
     let text = match kind {
         EffectKind::Vocoder => Some(vocoder_param_text(index, v)),
-        EffectKind::GeminiDoubler => Some(lynx_dsp_e::voice_tools::param_text(kind, index, v)),
+        EffectKind::GeminiDoubler | EffectKind::QuellDenoiser => {
+            Some(lynx_dsp_e::voice_tools::param_text(kind, index, v))
+        }
+        EffectKind::VoiceShift => Some(lynx_dsp_e::voice_shift::param_text(index, v)),
+        EffectKind::Emphasizer => Some(lynx_fx::emphasizer_fx::param_text(i, v)),
+        EffectKind::Equo => Some(lynx_fx::equo_fx::param_text(i, v)),
+        EffectKind::Convolver => Some(lynx_fx::convolver_fx::param_text(i, v)),
+        EffectKind::MultibandDelay => Some(lynx_fx::multiband_delay_fx::param_text(i, v)),
+        EffectKind::FruityChorus => Some(lynx_fx::chorus_fx::fruitychorusfx::param_text(index, v)),
+        EffectKind::HyperChorus => Some(lynx_fx::chorus_fx::hyperchorusfx::param_text(index, v)),
+        EffectKind::VintageChorus => {
+            Some(lynx_fx::chorus_fx::vintagechorusfx::param_text(index, v))
+        }
+        EffectKind::FlPhaseInverter => {
+            Some(lynx_fx::fl_legacy_fx::phase_inverter_param_text(index, v))
+        }
+        EffectKind::FlCenter => Some(lynx_fx::fl_legacy_fx::center_param_text(index, v)),
+        EffectKind::FlBassBoost => Some(lynx_fx::fl_legacy_fx::bass_boost_param_text(index, v)),
+        EffectKind::Fl7BandEq => Some(lynx_fx::fl_legacy_fx::eq7_param_text(index, v)),
+        EffectKind::FlDelay1 => Some(lynx_fx::fl_legacy_fx::delay1_param_text(index, v)),
         EffectKind::PocketDistortion => Some(lynx_fx::pocket_fx::distortion_param_text(i, v)),
         EffectKind::PocketLimiterClassic => {
             Some(lynx_fx::pocket_fx::limiter_classic_param_text(i, v))
@@ -3908,6 +4339,9 @@ pub fn format_effect_param_with_context(
         _ => None,
     };
     if let Some(text) = text {
+        return text;
+    }
+    if let Some(text) = base_param_text(kind, index, v, bpm) {
         return text;
     }
     // Exact at the oracle's sample points (and clamped outside 0..1).

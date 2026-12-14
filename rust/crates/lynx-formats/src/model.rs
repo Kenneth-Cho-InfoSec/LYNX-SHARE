@@ -474,6 +474,11 @@ pub trait ProjectSink {
     fn add_clip(&mut self, clip: ClipInfo);
     fn remove_pattern_clips(&mut self, track: TrackId);
     fn add_automation(&mut self, lane: AutomationLane);
+    /// The automation lanes added so far: an automation clip points at the next one's index. A sink that keeps
+    /// lanes should override it.
+    fn automation_count(&self) -> usize {
+        0
+    }
     fn add_section(&mut self, section: SectionInfo);
 }
 
@@ -595,6 +600,9 @@ impl ProjectSink for MemoryProject {
     }
     fn add_automation(&mut self, lane: AutomationLane) {
         self.automations.push(lane);
+    }
+    fn automation_count(&self) -> usize {
+        self.automations.len()
     }
     fn add_section(&mut self, section: SectionInfo) {
         self.sections.push(section);

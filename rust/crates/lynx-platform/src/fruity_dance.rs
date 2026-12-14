@@ -1,6 +1,6 @@
-//! Port of the pure sheet / key / animation state of `src/core/FruityDance.{h,cpp}`: FL's sprite-sheet names and
-//! layout, its move keys, and the `SheetAnimator` that decides which frame a dancer shows. Drawing the dancer is the
-//! host; the pose maths is not ported here.
+//! Port of the pure sheet / key / animation / pose state of `src/core/FruityDance.{h,cpp}`: FL's sprite-sheet names and
+//! layout, its move keys, the `SheetAnimator` that decides which frame a dancer shows, and the `Pose` maths (the body's
+//! angles per move). Drawing the dancer is the host.
 
 pub const SHEET_COLUMNS: i32 = 8;
 pub const MAX_MOVES: i32 = 128;
@@ -367,6 +367,223 @@ pub fn freestyle_move(cycle_index: i64, seed: u32) -> Move {
     Move::from_index(Move::Stepping as i32 + (h % span) as i32)
 }
 
+const TWO_PI: f32 = 6.28318530718;
+
+fn smooth(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The body at a moment: angles in radians (0 = hanging down for limbs, upright for the torso), lengths in body units
+/// (the figure is about 1.0 tall), the origin between the feet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    /// the whole body's offset (y up)
+    pub x: f32,
+    pub y: f32,
+    /// torso tilt (positive = to the right)
+    pub lean: f32,
+    /// head tilt
+    pub head: f32,
+    /// −1 … 1: the body's facing (a spin squeezes it through 0)
+    pub turn: f32,
+    /// vertical squash on landings
+    pub squash: f32,
+    /// hips sideways
+    pub hip_shift: f32,
+    /// [0] left, [1] right (as seen)
+    pub shoulder: [f32; 2],
+    pub elbow: [f32; 2],
+    pub hip: [f32; 2],
+    pub knee: [f32; 2],
+    pub tail: f32,
+}
+
+impl Default for Pose {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            lean: 0.0,
+            head: 0.0,
+            turn: 1.0,
+            squash: 1.0,
+            hip_shift: 0.0,
+            shoulder: [0.0; 2],
+            elbow: [0.0; 2],
+            hip: [0.0; 2],
+            knee: [0.0; 2],
+            tail: 0.0,
+        }
+    }
+}
+
+impl Pose {
+    /// Between two poses: `t` 0 is `a`, 1 is `b`.
+    pub fn mix(a: &Pose, b: &Pose, t: f32) -> Pose {
+        let m = |x: f32, y: f32| x + (y - x) * t;
+        let mut p = Pose::default();
+        p.x = m(a.x, b.x);
+        p.y = m(a.y, b.y);
+        p.lean = m(a.lean, b.lean);
+        p.head = m(a.head, b.head);
+        p.turn = m(a.turn, b.turn);
+        p.squash = m(a.squash, b.squash);
+        p.hip_shift = m(a.hip_shift, b.hip_shift);
+        p.tail = m(a.tail, b.tail);
+        for i in 0..2 {
+            p.shoulder[i] = m(a.shoulder[i], b.shoulder[i]);
+            p.elbow[i] = m(a.elbow[i], b.elbow[i]);
+            p.hip[i] = m(a.hip[i], b.hip[i]);
+            p.knee[i] = m(a.knee[i], b.knee[i]);
+        }
+        p
+    }
+}
+
+/// The body of `mv` at `cycles` (one cycle = one beat at speed 1); `seed` varies Freestyle's choices. Deterministic.
+pub fn pose(mv: Move, cycles: f64, seed: u32) -> Pose {
+    if mv == Move::Freestyle {
+        let index = cycles.floor() as i64;
+        let now = freestyle_move(index, seed);
+        let before = freestyle_move(index - 1, seed);
+        let within = (cycles - cycles.floor()) as f32;
+        if now != before && index % 2 == 0 && within < 0.25 {
+            // a short blend into the new move
+            return Pose::mix(&pose(before, cycles, seed), &pose(now, cycles, seed), smooth(within / 0.25));
+        }
+        return pose(now, cycles, seed);
+    }
+    let phase = (cycles - cycles.floor()) as f32; // 0..1 within the cycle
+    let s = (TWO_PI * phase).sin();
+    let c = (TWO_PI * phase).cos();
+    let s2 = (2.0 * TWO_PI * phase).sin();
+    let mut p = Pose::default();
+    // rest: arms down a little out, legs straight
+    p.shoulder = [0.25, -0.25];
+    p.elbow = [0.15, -0.15];
+    p.hip = [0.08, -0.08];
+    match mv {
+        Move::Waiting => {
+            let slow = ((TWO_PI as f64) * cycles * 0.25).sin() as f32;
+            p.y = 0.006 * s;
+            p.lean = 0.03 * slow;
+            p.head = 0.08 * slow;
+            p.tail = 0.3 * s;
+            p.shoulder = [0.18, -0.18];
+            // a foot taps on the beat
+            p.knee = [0.0, if phase < 0.3 { -0.35 * (TWO_PI * phase / 0.6).sin() } else { 0.0 }];
+            p.hip[1] = if phase < 0.3 { 0.15 * (TWO_PI * phase / 0.6).sin() } else { -0.08 };
+        }
+        Move::Stepping => {
+            p.hip_shift = 0.07 * s;
+            p.x = 0.04 * s;
+            p.y = 0.02 * s2.abs();
+            p.lean = -0.08 * s;
+            p.head = 0.1 * s;
+            p.hip = [0.12 + 0.18 * s.max(0.0), -0.12 + 0.18 * s.min(0.0)];
+            p.knee = [-0.5 * s.max(0.0), 0.5 * (-s).max(0.0)];
+            p.shoulder = [0.3 - 0.45 * s, -0.3 - 0.45 * s];
+            p.elbow = [0.6, -0.6];
+            p.tail = -0.5 * s;
+        }
+        Move::Jumping => {
+            let up = (0.5 * TWO_PI * phase * 2.0).sin().abs(); // two hops a cycle
+            let hop = up * up;
+            p.y = 0.16 * hop;
+            p.squash = 1.0 - 0.12 * (1.0 - up) * (1.0 - up);
+            p.shoulder = [0.5 + 2.2 * hop, -0.5 - 2.2 * hop];
+            p.elbow = [0.3 * (1.0 - hop), -0.3 * (1.0 - hop)];
+            p.hip = [0.2, -0.2];
+            p.knee = [-0.9 * (1.0 - up), 0.9 * (1.0 - up)];
+            p.tail = 0.8 * hop;
+        }
+        Move::Zombie => {
+            p.x = 0.03 * s;
+            p.lean = 0.12 + 0.05 * s;
+            p.head = 0.35 + 0.1 * c;
+            p.shoulder = [1.5 + 0.1 * s, -1.5 + 0.1 * c]; // arms out in front
+            p.elbow = [0.05, -0.05];
+            p.hip = [0.1 + 0.2 * s.max(0.0), -0.1 + 0.2 * s.min(0.0)];
+            p.knee = [-0.3 * s.max(0.0), 0.3 * (-s).max(0.0)];
+            p.y = -0.01;
+            p.tail = 0.1 * s;
+        }
+        Move::Waving => {
+            p.lean = 0.06 * s;
+            p.head = -0.12 + 0.08 * s;
+            p.shoulder = [2.6, -0.9]; // left arm up, right on the hip
+            p.elbow = [0.5 + 0.6 * s2, -1.9];
+            p.hip_shift = 0.03 * s;
+            p.y = 0.012 * s.abs();
+            p.tail = 0.6 * s2;
+        }
+        Move::Hula => {
+            p.hip_shift = 0.09 * s;
+            p.y = 0.015 * c;
+            p.lean = -0.12 * s;
+            p.head = 0.12 * s;
+            p.shoulder = [1.5 + 0.25 * s, -1.5 + 0.25 * s]; // arms out, waving
+            p.elbow = [0.6 * c, -0.6 * c];
+            p.knee = [-0.25, 0.25];
+            p.hip = [0.15, -0.15];
+            p.tail = 0.9 * s;
+        }
+        Move::Windmill => {
+            let a = TWO_PI * phase;
+            p.shoulder = [a, -1.2 + 0.8 * (a + 1.5).sin()]; // one arm circles
+            p.elbow = [0.0, -0.4];
+            p.lean = 0.1 * a.sin();
+            p.y = 0.03 * a.sin().abs();
+            p.hip = [0.2, -0.2];
+            p.knee = [-0.3 * s.abs(), 0.3 * s.abs()];
+            p.tail = a.sin();
+        }
+        Move::Flail => {
+            // fast and a bit random: arms and legs everywhere
+            let jitter = |k: i32| -> f32 {
+                let t = (cycles * 4.0 + k as f64 * 0.37) as f32;
+                let floor = t.floor();
+                let i = (floor as i64) as u32;
+                let f = smooth(t - floor);
+                let r = |n: u32| -> f32 {
+                    (mix_bits(n.wrapping_mul(7919).wrapping_add((k as u32).wrapping_mul(104729)).wrapping_add(seed)) & 0xffff) as f32 / 65535.0
+                        * 2.0
+                        - 1.0
+                };
+                r(i) + (r(i.wrapping_add(1)) - r(i)) * f
+            };
+            p.shoulder = [1.5 + 1.3 * jitter(1), -1.5 + 1.3 * jitter(2)];
+            p.elbow = [jitter(3), jitter(4)];
+            p.hip = [0.4 * jitter(5), 0.4 * jitter(6)];
+            p.knee = [-0.6 * jitter(7).abs(), 0.6 * jitter(8).abs()];
+            p.lean = 0.15 * jitter(9);
+            p.head = 0.3 * jitter(10);
+            p.y = 0.05 * jitter(11).abs();
+            p.x = 0.04 * jitter(12);
+            p.tail = 1.2 * jitter(13);
+        }
+        Move::Spin => {
+            p.turn = (TWO_PI * phase).cos();
+            p.shoulder = [1.55, -1.55]; // arms out
+            p.elbow = [0.1 * s, -0.1 * s];
+            p.head = 0.15 * s;
+            p.hip = [0.05, -0.05];
+            p.y = 0.01 * s2.abs();
+            p.tail = 1.0;
+        }
+        Move::Held => {
+            p.shoulder = [2.4, -2.4]; // arms up in a V
+            p.elbow = [-0.1, 0.1];
+            p.hip = [0.3, -0.3];
+            p.head = -0.1;
+            p.y = 0.005 * s;
+            p.tail = 0.4;
+        }
+        Move::Freestyle => {} // (handled above)
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +748,112 @@ mod tests {
         let mut a = SheetAnimator::new(2);
         let settings = Settings { move_index: 4, mirrored: true, ..Settings::default() };
         assert_eq!(dance_frame(&mut a, 0.1, 10, &settings, true, false).row, 3);
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1.0e-5
+    }
+
+    fn pose_close(a: &Pose, b: &Pose) -> bool {
+        close(a.x, b.x)
+            && close(a.y, b.y)
+            && close(a.lean, b.lean)
+            && close(a.head, b.head)
+            && close(a.turn, b.turn)
+            && close(a.squash, b.squash)
+            && close(a.hip_shift, b.hip_shift)
+            && close(a.tail, b.tail)
+            && (0..2).all(|i| close(a.shoulder[i], b.shoulder[i]) && close(a.elbow[i], b.elbow[i]) && close(a.hip[i], b.hip[i]) && close(a.knee[i], b.knee[i]))
+    }
+
+    // src/core/FruityDance.cpp: Pose::mix
+    #[test]
+    fn pose_mix_goes_from_one_to_the_other() {
+        let a = pose(Move::Waving, 0.13, 0);
+        let b = pose(Move::Spin, 0.71, 0);
+        assert_eq!(Pose::mix(&a, &b, 0.0), a);
+        assert!(pose_close(&Pose::mix(&a, &b, 1.0), &b));
+        // half way: every field between its two values (the formula is a + (b - a) t)
+        let h = Pose::mix(&a, &b, 0.5);
+        for (got, (x, y)) in [(h.lean, (a.lean, b.lean)), (h.head, (a.head, b.head)), (h.tail, (a.tail, b.tail))] {
+            assert!(close(got, x + (y - x) * 0.5));
+            assert!(got >= x.min(y) && got <= x.max(y));
+        }
+        // the default pose is the C++ one: facing forward, unsquashed
+        let d = Pose::default();
+        assert_eq!((d.turn, d.squash), (1.0, 1.0));
+    }
+
+    // src/core/FruityDance.cpp: pose()
+    #[test]
+    fn pose_is_deterministic_and_periodic() {
+        for mv in [Move::Stepping, Move::Jumping, Move::Zombie, Move::Waving, Move::Hula, Move::Windmill, Move::Spin, Move::Held] {
+            assert_eq!(pose(mv, 0.37, 9), pose(mv, 0.37, 9));
+            assert!(pose_close(&pose(mv, 0.0, 9), &pose(mv, 1.0, 9)), "{mv:?} repeats every cycle");
+            assert!(pose_close(&pose(mv, 0.25, 9), &pose(mv, 5.25, 9)));
+        }
+        // the held pose: arms up in a V, the head back, whatever the phase
+        let held = pose(Move::Held, 0.3, 0);
+        assert_eq!((held.shoulder, held.elbow, held.hip), ([2.4, -2.4], [-0.1, 0.1], [0.3, -0.3]));
+        assert_eq!((held.head, held.tail, held.turn, held.squash), (-0.1, 0.4, 1.0, 1.0));
+        // a hop never goes below the floor and only squashes on landing
+        for k in 0..64 {
+            let p = pose(Move::Jumping, k as f64 / 64.0, 0);
+            assert!(p.y >= 0.0 && p.squash <= 1.0 && p.squash >= 0.87);
+        }
+        // the spin turns the body through a full facing and stays in −1 … 1
+        for k in 0..16 {
+            let p = pose(Move::Spin, k as f64 / 16.0, 0);
+            assert!(close(p.turn, (TWO_PI * (k as f32 / 16.0)).cos()));
+            assert!((-1.0..=1.0).contains(&p.turn));
+        }
+        // the waiting dancer taps its right foot only in the first 30 % of the beat
+        assert_eq!(pose(Move::Waiting, 0.5, 0).hip[1], -0.08);
+        assert!(pose(Move::Waiting, 0.1, 0).hip[1] > 0.0);
+    }
+
+    #[test]
+    fn pose_flail_is_seeded_and_bounded() {
+        let a = pose(Move::Flail, 0.37, 5);
+        assert_eq!(a, pose(Move::Flail, 0.37, 5));
+        assert!(a != pose(Move::Flail, 0.37, 6)); // the seed varies the jitter
+        for k in 0..50 {
+            let p = pose(Move::Flail, k as f64 * 0.113, 9);
+            let values = [p.x, p.y, p.lean, p.head, p.turn, p.squash, p.hip_shift, p.tail]
+                .into_iter()
+                .chain(p.shoulder)
+                .chain(p.elbow)
+                .chain(p.hip)
+                .chain(p.knee);
+            for v in values {
+                assert!(v.is_finite() && v.abs() <= 3.0);
+            }
+            assert!(p.y >= 0.0);
+        }
+    }
+
+    #[test]
+    fn freestyle_pose_blends_into_the_new_move() {
+        // an even cycle where Freestyle's choice changes: the first quarter blends the old move into the new one
+        let seed = 3;
+        let (index, before, now) = (0..200i64)
+            .step_by(2)
+            .find_map(|i| {
+                let now = freestyle_move(i, seed);
+                let before = freestyle_move(i - 1, seed);
+                (now != before).then_some((i, before, now))
+            })
+            .expect("Freestyle changes its move");
+        let within = 0.1f64;
+        let at = index as f64 + within;
+        let blended = pose(Move::Freestyle, at, seed);
+        let expected = Pose::mix(&pose(before, at, seed), &pose(now, at, seed), smooth(within as f32 / 0.25));
+        assert!(pose_close(&blended, &expected));
+        // past the blend it is the chosen move's own pose
+        let at = index as f64 + 0.5;
+        assert_eq!(pose(Move::Freestyle, at, seed), pose(now, at, seed));
+        // the odd cycle after a change has no blend
+        let at = (index + 1) as f64 + within;
+        assert_eq!(pose(Move::Freestyle, at, seed), pose(freestyle_move(index + 1, seed), at, seed));
     }
 }

@@ -1024,20 +1024,41 @@ pub const GRANULIZER_WAVE_COLUMNS: i64 = 400;
 /// The Granulizer waveform's peak columns: per column, the largest |sample| of either channel
 /// over its slice of the left channel, clamped to 1. Exactly 400 peaks for a non-empty sample
 /// (empty slices peak at 0); a right channel shorter than the left reads 0 past its end.
+///
+/// A sample at least as long as the display uses the C++'s integer slices
+/// (`[n*i/400, n*(i+1)/400)`); a shorter one is spread over the whole width with its first and
+/// last samples pinned to the first and last columns (the C++'s slices would leave all but the
+/// last few columns empty).
 pub fn granulizer_peaks(left: &[f32], right: &[f32]) -> Vec<f32> {
-    let n = left.len() as i64;
-    let mut peaks = Vec::new();
-    for i in 0..GRANULIZER_WAVE_COLUMNS {
-        if n <= 0 {
-            break;
+    let n = left.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let columns = GRANULIZER_WAVE_COLUMNS as usize;
+    let sample_peak = |k: usize| {
+        let l = left[k].abs();
+        let r = right.get(k).map_or(0.0, |v| v.abs());
+        l.max(r)
+    };
+    let mut peaks = vec![0.0f32; columns];
+    if n >= columns {
+        for (i, peak) in peaks.iter_mut().enumerate() {
+            let start = n * i / columns;
+            let end = n * (i + 1) / columns;
+            let mut p = 0.0f32;
+            for k in start..end {
+                p = p.max(sample_peak(k));
+            }
+            *peak = p.min(1.0);
         }
-        let mut peak = 0.0f32;
-        for k in n * i / GRANULIZER_WAVE_COLUMNS..n * (i + 1) / GRANULIZER_WAVE_COLUMNS {
-            let l = left[k as usize].abs();
-            let r = right.get(k as usize).map_or(0.0, |v| v.abs());
-            peak = peak.max(l).max(r);
+    } else {
+        for k in 0..n {
+            let column = if n == 1 { 0 } else { (k * (columns - 1) + (n - 1) / 2) / (n - 1) };
+            peaks[column] = peaks[column].max(sample_peak(k));
         }
-        peaks.push(peak.min(1.0));
+        for peak in &mut peaks {
+            *peak = peak.min(1.0);
+        }
     }
     peaks
 }

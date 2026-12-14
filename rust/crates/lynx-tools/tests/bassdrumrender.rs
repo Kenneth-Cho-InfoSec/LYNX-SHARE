@@ -171,7 +171,8 @@ fn noise_option_and_noise_sample() {
     let (dir, table, noise) = folder();
     let noisy = temp("noisy.bin");
     std::fs::write(&noisy, make_state("kick.wav")).unwrap();
-    let note = ["note=0,60,1,1,0,6000"];
+    // note=start,key,initVol,finalVol,finalPan,pitchCents[,release]: the release is the seventh field
+    let note = ["note=0,60,1,1,0,0,6000"];
 
     let (with, out) = render(&noisy, &dir, "12000", &note);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

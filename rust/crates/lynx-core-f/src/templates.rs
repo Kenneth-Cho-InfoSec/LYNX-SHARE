@@ -226,7 +226,7 @@ pub fn project_folder_save_path(chosen_file: &str, extension: &str) -> String {
         Some(0) => ("/".to_string(), chosen_file[1..].to_string()),
         Some(i) => (chosen_file[..i].to_string(), chosen_file[i + 1..].to_string()),
     };
-    if name.len() > extension.len() && name[name.len() - extension.len()..].eq_ignore_ascii_case(extension) {
+    if name.len() > extension.len() && name.as_bytes()[name.len() - extension.len()..].eq_ignore_ascii_case(extension.as_bytes()) {
         name.truncate(name.len() - extension.len());
     }
     let name = legal_project_name(&name);
@@ -235,7 +235,7 @@ pub fn project_folder_save_path(chosen_file: &str, extension: &str) -> String {
         dir.pop();
     }
     let dir_name = dir.rfind('/').map(|i| &dir[i + 1..]).unwrap_or(&dir);
-    let prefix = if dir.is_empty() { String::new() } else if dir == "/" { String::new() } else { format!("{dir}/") };
+    let prefix = if dir.is_empty() { String::new() } else if dir == "/" { dir.clone() } else { format!("{dir}/") };
     format!("{prefix}{}{name}{extension}", if dir_name == name { String::new() } else { format!("{name}/") })
 }
 
@@ -767,14 +767,15 @@ mod tests {
     fn new_project_defaults_text_round_trip_and_clamping() {
         let d = NewProjectDefaults::default();
         assert!(d.to_text().starts_with("newInserts=16\n"));
+        // ui-options.txt round trip (UserFix190ibTests.inc, Workflow163Tests.inc): every saved key
+        // is read back; non-default values so a key the reader misses shows
+        let d = NewProjectDefaults { inserts: 3, master: MasterChain::Clipper, clean_mixer: true, playlist_tracks: 7, auto_crossfades: false, link_tracks: true, clip_launch_strips: false };
+        let mut back = NewProjectDefaults::default();
         for (k, v) in d.to_text().lines().map(|l| l.split_once('=').unwrap()) {
             assert!(NewProjectDefaults::owns_key(k), "{k}");
-            let mut back = NewProjectDefaults { inserts: 0, master: MasterChain::Empty, clean_mixer: true, playlist_tracks: 1, auto_crossfades: false, link_tracks: true, clip_launch_strips: false };
             back.read_key(k, v);
-            let mut want = NewProjectDefaults::default();
-            want.read_key(k, v);
-            assert_eq!(back, want, "{k}={v}");
         }
+        assert_eq!(back, d);
         let mut d = NewProjectDefaults::default();
         d.read_key("newInserts", "9999");
         assert_eq!(d.inserts, MAX_MIXER_TRACKS - 1);

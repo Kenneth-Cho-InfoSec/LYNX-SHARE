@@ -17,6 +17,10 @@ pub trait Doorbells: Send + Sync {
     fn wait_request(&self, timeout_ms: i32) -> bool;
     /// Waits up to `timeout_ms` for a response; true when one was there (and is consumed).
     fn wait_response(&self, timeout_ms: i32) -> bool;
+    /// The child has attached (mapped the shared block): the parent unlinks the name, so nothing is
+    /// left behind if it dies (`SandboxSession::childAttached`). The default does nothing; the OS
+    /// channel removes its name.
+    fn child_attached(&self) {}
 }
 
 /// In-memory doorbells: a counter per side, waited on with a condition variable. A signal before the wait is

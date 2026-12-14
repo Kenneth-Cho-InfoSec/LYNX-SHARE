@@ -499,6 +499,10 @@ impl Doorbells for SandboxChannel {
     fn wait_response(&self, timeout_ms: i32) -> bool {
         self.inner.wait(false, timeout_ms)
     }
+
+    fn child_attached(&self) {
+        self.unlink_name();
+    }
 }
 
 impl Drop for SandboxChannel {

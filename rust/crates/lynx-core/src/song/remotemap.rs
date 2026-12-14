@@ -6,6 +6,7 @@
 use super::automation::{AutomationTarget, AutomationTargetKind};
 use super::links::{is_note_link, MidiLink, RemoteAction, RemoteMapping, RemoteSource, LINK_NOTE_BASE};
 use super::song::Song;
+use crate::preferences::{GlobalLink, GlobalMapping, MidiPrefs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -286,6 +287,10 @@ pub struct Row {
     pub min: f32,
     pub max: f32,
     pub has_range: bool,
+    // round 190hp: a mapping kept for every project (index into prefs::MidiPrefs::global_links when `link`, else
+    // global_mappings); `overridden`: this project maps the same control or target itself, so it does not act here
+    pub global: bool,
+    pub overridden: bool,
 }
 
 pub fn rows(song: &Song, kind: Mode) -> Vec<Row> {
@@ -302,6 +307,8 @@ pub fn rows(song: &Song, kind: Mode) -> Vec<Row> {
                 min: l.min,
                 max: l.max,
                 has_range: true,
+                global: false,
+                overridden: false,
             });
         }
     }
@@ -325,6 +332,8 @@ pub fn rows(song: &Song, kind: Mode) -> Vec<Row> {
                 min: m.min,
                 max: m.max,
                 has_range: m.action == RemoteAction::Parameter,
+                global: false,
+                overridden: false,
             });
         }
     }
@@ -466,6 +475,363 @@ pub fn used_numbers(song: &Song, ccs: &mut [u64; 2], notes: &mut [u64; 2]) {
     for m in &song.remote_mappings {
         if m.source == RemoteSource::Midi {
             mark(m.number);
+        }
+    }
+}
+
+// --- for every project (round 190hp, slice B9 of the 0.1.28 pain report; LYNX's own) ---
+// The reference keeps MIDI mappings with each set; the Mapping Browser's "In every project (LYNX)" moves a
+// MIDI mapping into the settings. A parameter's mapping becomes FL's global link (prefs::GlobalLink), the
+// transport switches, Stop all clips and a scene's launch button become prefs::GlobalMapping. A project's own
+// mapping of the same control or target wins. A global mapping acts where its target exists.
+
+/// A `prefs::GlobalMapping` as the `RemoteMapping` the project side uses.
+pub fn from_global(g: &GlobalMapping) -> RemoteMapping {
+    RemoteMapping {
+        source: RemoteSource::Midi,
+        channel: g.channel,
+        number: g.number,
+        port: g.port,
+        action: remote_action_from_int(g.action),
+        scene: if g.action == RemoteAction::SceneLaunch as i32 { g.scene } else { -1 },
+        ..Default::default()
+    }
+}
+
+fn remote_action_from_int(v: i32) -> RemoteAction {
+    use RemoteAction::*;
+    match v {
+        1 => ClipSlot,
+        2 => SceneLaunch,
+        3 => TrackStop,
+        4 => StopAllClips,
+        5 => Play,
+        6 => Stop,
+        7 => Record,
+        8 => SessionRecord,
+        9 => Metronome,
+        10 => CrossfaderLeft,
+        11 => CrossfaderCentre,
+        12 => CrossfaderRight,
+        13 => SceneUp,
+        14 => SceneDown,
+        15 => LaunchSelectedScene,
+        16 => CancelLaunch,
+        17 => LaunchSelectedClip,
+        18 => Overdub,
+        19 => LoopSwitch,
+        20 => PunchIn,
+        21 => PunchOut,
+        _ => Parameter,
+    }
+}
+
+fn target_of_global(l: &GlobalLink) -> AutomationTarget {
+    AutomationTarget { kind: AutomationTargetKind::from_int(l.kind), index: l.index, slot: l.slot, param: l.param }
+}
+
+fn scene_exists(song: &Song, scene: i32) -> bool {
+    scene >= 0 && song.clip_grid.as_ref().is_some_and(|g| scene < g.scenes.len() as i32)
+}
+
+/// The project maps this control (a link or a MIDI mapping on the same number, channel and port) or this
+/// target itself.
+fn project_overrides(song: &Song, target: &Target, channel: i32, number: i32, port: i32) -> bool {
+    let same_control =
+        |ch: i32, num: i32, p: i32| num == number && p == port && (ch < 0 || channel < 0 || ch == channel);
+    for l in &song.midi_links {
+        if same_control(l.channel, l.cc, l.port)
+            || (target.action == RemoteAction::Parameter && l.target == target.param)
+        {
+            return true;
+        }
+    }
+    for m in &song.remote_mappings {
+        if m.source == RemoteSource::Midi
+            && (same_control(m.channel, m.number, m.port) || target_of(m) == *target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a target can be kept for every project: a parameter, a scene launch (a real scene) or a
+/// set-wide switch. Clip slots and track stop buttons belong to one project's tracks.
+pub fn can_be_global(t: &Target) -> bool {
+    use RemoteAction::*;
+    match t.action {
+        Parameter => t.param.kind != AutomationTargetKind::None,
+        SceneLaunch => t.scene >= 0,
+        StopAllClips | Play | Stop | Record | SessionRecord | Metronome | CrossfaderLeft
+        | CrossfaderCentre | CrossfaderRight | SceneUp | SceneDown | LaunchSelectedScene
+        | CancelLaunch | Overdub | LoopSwitch | PunchIn | PunchOut => true,
+        ClipSlot | TrackStop | LaunchSelectedClip => false,
+    }
+}
+
+/// The MIDI rows of the global mappings (after the project's in the Browser), `overridden` set from the song.
+pub fn global_rows(song: &Song, prefs: &MidiPrefs) -> Vec<Row> {
+    let mut out = Vec::new();
+    for (i, l) in prefs.global_links.iter().enumerate() {
+        let target = Target::parameter(target_of_global(l));
+        out.push(Row {
+            link: true,
+            global: true,
+            index: i,
+            channel: l.channel,
+            number: l.cc,
+            key: 0,
+            target: target.clone(),
+            min: l.min,
+            max: l.max,
+            has_range: true,
+            overridden: project_overrides(song, &target, l.channel, l.cc, l.port),
+        });
+    }
+    for (i, g) in prefs.global_mappings.iter().enumerate() {
+        let m = from_global(g);
+        let target = target_of(&m);
+        out.push(Row {
+            link: false,
+            global: true,
+            index: i,
+            channel: m.channel,
+            number: m.number,
+            key: 0,
+            target: target.clone(),
+            min: 0.0,
+            max: 1.0,
+            has_range: false,
+            overridden: project_overrides(song, &target, m.channel, m.number, m.port),
+        });
+    }
+    out
+}
+
+/// Whether a row can move into the settings (`to_every_project`) or back into this project.
+pub fn can_move(song: &Song, prefs: &MidiPrefs, row: &Row, to_every_project: bool) -> bool {
+    if to_every_project {
+        if row.global || !can_be_global(&row.target) {
+            return false;
+        }
+        if row.link {
+            return row.index < song.midi_links.len();
+        }
+        return row.index < song.remote_mappings.len()
+            && song.remote_mappings[row.index].source == RemoteSource::Midi;
+    }
+    if !row.global {
+        return false;
+    }
+    if row.link {
+        return row.index < prefs.global_links.len();
+    }
+    if row.index >= prefs.global_mappings.len() {
+        return false;
+    }
+    let m = from_global(&prefs.global_mappings[row.index]);
+    m.action != RemoteAction::SceneLaunch || scene_exists(song, m.scene)
+}
+
+/// The project's row into the settings (it leaves the project; a global entry of the same target or control is
+/// replaced).
+pub fn move_to_every_project(song: &mut Song, prefs: &mut MidiPrefs, row: &Row) -> bool {
+    if !can_move(song, prefs, row, true) {
+        return false;
+    }
+    if row.link {
+        let Some(l) = song.midi_links.get(row.index) else { return false };
+        let l = l.clone();
+        let g = GlobalLink {
+            cc: l.cc,
+            channel: l.channel,
+            kind: l.target.kind.to_int(),
+            index: l.target.index,
+            slot: l.target.slot,
+            param: l.target.param,
+            port: l.port,
+            formula: l.formula.clone(),
+            smooth: l.smooth,
+            smoothing: l.smoothing,
+            mode: l.mode,
+            min: l.min,
+            max: l.max,
+        };
+        let target = l.target.clone();
+        prefs.global_links.retain(|o| {
+            !(target_of_global(o) == target
+                || (o.cc == g.cc && o.channel == g.channel && o.port == g.port))
+        });
+        prefs.global_links.push(g);
+        song.midi_links.remove(row.index);
+        return true;
+    }
+    let Some(m) = song.remote_mappings.get(row.index) else { return false };
+    if m.source != RemoteSource::Midi {
+        return false;
+    }
+    let m = m.clone();
+    let g = GlobalMapping {
+        channel: m.channel,
+        number: m.number,
+        port: m.port,
+        action: m.action as i32,
+        scene: if m.action == RemoteAction::SceneLaunch { m.scene } else { -1 },
+    };
+    let target = target_of(&m);
+    prefs.global_mappings.retain(|o| {
+        !(target_of(&from_global(o)) == target
+            || (o.number == g.number && o.channel == g.channel && o.port == g.port))
+    });
+    prefs.global_mappings.push(g);
+    song.remote_mappings.remove(row.index);
+    true
+}
+
+/// A global row back into this project only. False when the row cannot move (or its scene is gone).
+pub fn move_to_this_project(song: &mut Song, prefs: &mut MidiPrefs, row: &Row) -> bool {
+    if !can_move(song, prefs, row, false) {
+        return false;
+    }
+    if row.link {
+        let Some(g) = prefs.global_links.get(row.index) else { return false };
+        let g = g.clone();
+        let l = MidiLink {
+            cc: g.cc,
+            channel: g.channel,
+            target: target_of_global(&g),
+            port: g.port,
+            formula: g.formula.clone(),
+            smooth: g.smooth,
+            smoothing: g.smoothing,
+            omni: false,
+            mode: g.mode,
+            min: g.min,
+            max: g.max,
+        };
+        song.midi_links.retain(|o| o.target != l.target);
+        song.midi_links.push(l);
+        prefs.global_links.remove(row.index);
+        return true;
+    }
+    let Some(g) = prefs.global_mappings.get(row.index) else { return false };
+    let m = from_global(g);
+    if m.action == RemoteAction::SceneLaunch && !scene_exists(song, m.scene) {
+        return false;
+    }
+    unmap(song, &target_of(&m), Mode::Midi);
+    song.remote_mappings.push(m);
+    prefs.global_mappings.remove(row.index);
+    true
+}
+
+/// Removes a global row from the settings.
+pub fn remove_global_row(prefs: &mut MidiPrefs, row: &Row) -> bool {
+    if !row.global {
+        return false;
+    }
+    if row.link {
+        if row.index >= prefs.global_links.len() {
+            return false;
+        }
+        prefs.global_links.remove(row.index);
+        return true;
+    }
+    if row.index >= prefs.global_mappings.len() {
+        return false;
+    }
+    prefs.global_mappings.remove(row.index);
+    true
+}
+
+/// Sets a global link's Min / Max.
+pub fn set_global_range(prefs: &mut MidiPrefs, row: &Row, min: f32, max: f32) -> bool {
+    if !row.global || !row.link || row.index >= prefs.global_links.len() {
+        return false;
+    }
+    let l = &mut prefs.global_links[row.index];
+    l.min = clamp01(min);
+    l.max = clamp01(max);
+    true
+}
+
+/// The global mappings the project does not override (the ones that act in it).
+pub fn active_global_mappings(song: &Song, prefs: &MidiPrefs) -> Vec<RemoteMapping> {
+    let mut out = Vec::new();
+    for g in &prefs.global_mappings {
+        let m = from_global(g);
+        let target = target_of(&m);
+        if !valid(&target)
+            || !can_be_global(&target)
+            || (m.action == RemoteAction::SceneLaunch && !scene_exists(song, m.scene))
+        {
+            continue;
+        }
+        if !project_overrides(song, &target, m.channel, m.number, m.port) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// What a mapped element shows: its project mapping, else its global one.
+pub fn midi_of_with_prefs(song: &Song, prefs: &MidiPrefs, target: &Target) -> Assigned {
+    let own = midi_of(song, target);
+    if own.found {
+        return own;
+    }
+    if target.action == RemoteAction::Parameter {
+        for l in &prefs.global_links {
+            if target_of_global(l) == target.param
+                && !project_overrides(song, target, l.channel, l.cc, l.port)
+            {
+                return Assigned { found: true, channel: l.channel, number: l.cc, key: 0 };
+            }
+        }
+        return Assigned::default();
+    }
+    for m in &active_global_mappings(song, prefs) {
+        if target_of(m) == *target {
+            return Assigned { found: true, channel: m.channel, number: m.number, key: 0 };
+        }
+    }
+    Assigned::default()
+}
+
+/// `midi_fires` with the global mappings that act in this project too.
+pub fn midi_fires_with_global(
+    song: &Song,
+    global: &[RemoteMapping],
+    channel: i32,
+    number: i32,
+    value: i32,
+    previous: i32,
+    port: i32,
+) -> Vec<Fire> {
+    let mut out = midi_fires(song, channel, number, value, previous, port);
+    let edge = midi_edge(number, value, previous);
+    if edge == Edge::None {
+        return out;
+    }
+    for m in global {
+        if m.action != RemoteAction::Parameter && same_midi(m, channel, number, port) {
+            out.push(Fire { target: target_of(m), edge, min: m.min, max: m.max });
+        }
+    }
+    out
+}
+
+/// `used_numbers` for the global mappings that act in this project.
+pub fn used_numbers_global(global: &[RemoteMapping], ccs: &mut [u64; 2], notes: &mut [u64; 2]) {
+    for m in global {
+        if (0..128).contains(&m.number) {
+            ccs[(m.number / 64) as usize] |= 1u64 << (m.number % 64);
+        } else if is_note_link(m.number) {
+            let n = m.number - LINK_NOTE_BASE;
+            if (0..128).contains(&n) {
+                notes[(n / 64) as usize] |= 1u64 << (n % 64);
+            }
         }
     }
 }
@@ -615,5 +981,140 @@ mod tests {
         scene_removed(&mut song, 2);
         assert_eq!(song.remote_mappings.len(), 1);
         assert_eq!(song.remote_mappings[0].scene, 0);
+    }
+
+    fn scene(name: &str) -> crate::song::project::ClipGridScene {
+        crate::song::project::ClipGridScene { name: name.to_string(), ..Default::default() }
+    }
+
+    #[test]
+    fn can_be_global_rules() {
+        assert!(can_be_global(&Target::of(RemoteAction::Play)));
+        assert!(can_be_global(&Target::of(RemoteAction::PunchOut)));
+        assert!(can_be_global(&param_target(1)));
+        assert!(can_be_global(&Target::scene_launch(0)));
+        // a parameter with no kind, a slot, a track stop and a scene launch with no scene cannot
+        assert!(!can_be_global(&Target::parameter(AutomationTarget::default())));
+        assert!(!can_be_global(&Target::slot(0, 0)));
+        assert!(!can_be_global(&Target::track_stop(0)));
+        assert!(!can_be_global(&Target::scene_launch(-1)));
+        assert!(!can_be_global(&Target::of(RemoteAction::LaunchSelectedClip)));
+    }
+
+    #[test]
+    fn move_parameter_link_to_every_project_and_back() {
+        let mut song = Song::default();
+        let mut prefs = MidiPrefs::default();
+        let t = param_target(3);
+        assign_midi(&mut song, &t, MidiControl { channel: 2, number: 21, port: 1 });
+        song.midi_links[0].min = 0.2;
+        song.midi_links[0].max = 0.8;
+
+        let rows_p = rows(&song, Mode::Midi);
+        assert_eq!(rows_p.len(), 1);
+        assert!(can_move(&song, &prefs, &rows_p[0], true));
+        assert!(move_to_every_project(&mut song, &mut prefs, &rows_p[0]));
+        assert!(song.midi_links.is_empty());
+        assert_eq!(prefs.global_links.len(), 1);
+        assert_eq!(prefs.global_links[0].kind, AutomationTargetKind::ChannelVolume.to_int());
+
+        // midiOf falls back to the global link, with its range
+        let a = midi_of_with_prefs(&song, &prefs, &t);
+        assert!(a.found && a.number == 21 && a.channel == 2);
+        let grows = global_rows(&song, &prefs);
+        assert_eq!(grows.len(), 1);
+        assert!(grows[0].global && grows[0].link && grows[0].has_range && !grows[0].overridden);
+        assert!((grows[0].min - 0.2).abs() < 1e-6 && (grows[0].max - 0.8).abs() < 1e-6);
+
+        // back into this project
+        assert!(move_to_this_project(&mut song, &mut prefs, &grows[0]));
+        assert!(prefs.global_links.is_empty());
+        assert_eq!(song.midi_links.len(), 1);
+        assert_eq!(song.midi_links[0].cc, 21);
+    }
+
+    #[test]
+    fn project_override_hides_a_global_link() {
+        let mut song = Song::default();
+        let mut prefs = MidiPrefs::default();
+        let t = param_target(4);
+        // a global link on CC 30
+        prefs.global_links.push(GlobalLink { cc: 30, channel: -1, kind: AutomationTargetKind::ChannelVolume.to_int(), index: 4, ..Default::default() });
+        assert!(midi_of_with_prefs(&song, &prefs, &t).found);
+        // the project maps the same control -> the global one is overridden
+        assign_midi(&mut song, &t, MidiControl { channel: -1, number: 30, port: -1 });
+        let grows = global_rows(&song, &prefs);
+        assert!(grows[0].overridden);
+        // a different target on a different control: not overridden
+        prefs.global_links[0].cc = 31;
+        prefs.global_links[0].index = 5;
+        let grows = global_rows(&song, &prefs);
+        assert!(!grows[0].overridden);
+        // the same control (CC 30) is mapped in the project -> overridden by the control
+        prefs.global_links[0].cc = 30;
+        let grows = global_rows(&song, &prefs);
+        assert!(grows[0].overridden);
+    }
+
+    #[test]
+    fn move_remote_mapping_global_and_active_with_scenes() {
+        let mut song = Song::default();
+        let mut prefs = MidiPrefs::default();
+        song.clip_grid = Some(crate::song::project::ClipGrid { scenes: vec![scene("A"), scene("B")], ..Default::default() });
+        let t = Target::scene_launch(1);
+        assign_midi(&mut song, &t, MidiControl { channel: 0, number: 40, port: 0 });
+        let r = rows(&song, Mode::Midi);
+        assert_eq!(r.len(), 1);
+        assert!(move_to_every_project(&mut song, &mut prefs, &r[0]));
+        assert!(song.remote_mappings.is_empty());
+        assert_eq!(prefs.global_mappings.len(), 1);
+        assert_eq!(prefs.global_mappings[0].action, RemoteAction::SceneLaunch as i32);
+        assert_eq!(prefs.global_mappings[0].scene, 1);
+
+        // acts while the scene exists
+        let active = active_global_mappings(&song, &prefs);
+        assert_eq!(active.len(), 1);
+
+        // the fires include the global mapping
+        let fires = midi_fires_with_global(&song, &active, 0, 40, 127, 0, 0);
+        assert_eq!(fires.len(), 1);
+        assert_eq!(fires[0].target.action, RemoteAction::SceneLaunch);
+
+        // used numbers from global
+        let mut ccs = [0u64; 2];
+        let mut notes = [0u64; 2];
+        used_numbers_global(&active, &mut ccs, &mut notes);
+        assert_eq!(ccs[0] & (1u64 << 40), 1u64 << 40);
+
+        // removing the scene makes it inactive and un-movable back
+        song.clip_grid.as_mut().unwrap().scenes.pop();
+        assert!(active_global_mappings(&song, &prefs).is_empty());
+        let grows = global_rows(&song, &prefs);
+        assert!(!can_move(&song, &prefs, &grows[0], false));
+        assert!(!move_to_this_project(&mut song, &mut prefs, &grows[0]));
+
+        // ... but it can still be removed from the settings
+        assert!(remove_global_row(&mut prefs, &grows[0]));
+        assert!(prefs.global_mappings.is_empty());
+    }
+
+    #[test]
+    fn set_global_range_and_remove() {
+        let mut song = Song::default();
+        let mut prefs = MidiPrefs::default();
+        let t = param_target(0);
+        assign_midi(&mut song, &t, MidiControl { channel: -1, number: 5, port: 0 });
+        let r = rows(&song, Mode::Midi);
+        move_to_every_project(&mut song, &mut prefs, &r[0]);
+        let grows = global_rows(&song, &prefs);
+        assert!(set_global_range(&mut prefs, &grows[0], 1.5, -0.5)); // clamped
+        assert_eq!(prefs.global_links[0].min, 1.0);
+        assert_eq!(prefs.global_links[0].max, 0.0);
+        // a non-global or non-link row is refused
+        let mut local = grows[0].clone();
+        local.global = false;
+        assert!(!set_global_range(&mut prefs, &local, 0.0, 1.0));
+        assert!(remove_global_row(&mut prefs, &grows[0]));
+        assert!(prefs.global_links.is_empty());
     }
 }

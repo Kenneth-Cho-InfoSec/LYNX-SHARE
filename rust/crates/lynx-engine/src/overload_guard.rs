@@ -20,6 +20,9 @@ impl AtomicDouble {
     pub fn store(&self, v: f64, order: Ordering) {
         self.0.store(v.to_bits(), order)
     }
+    pub fn swap(&self, v: f64, order: Ordering) -> f64 {
+        f64::from_bits(self.0.swap(v.to_bits(), order))
+    }
 }
 
 /// The decision's numbers (the tests use them; `LYNX_SAFE_OVERLOADS="share=1,..."` sets them for an A/B).

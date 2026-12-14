@@ -12,6 +12,8 @@ pub mod performance;
 pub mod recorder;
 pub mod rack_render;
 pub mod render_ahead;
+pub mod rt_stats;
+pub mod snapshot_exchange;
 pub mod scheduler;
 pub mod instruments;
 pub mod live_event_queue;

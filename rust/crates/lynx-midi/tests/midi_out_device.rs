@@ -1277,6 +1277,9 @@ fn property_reset_message_sets_random_states() {
             }
             s.controls[i] = c;
         }
+        // the device reads the state back through parse (MidiOut.cpp 99-191), which clamps the bank, the
+        // channel of a control and the patch: the expectation must see the same state the device does
+        let s = midiout::parse(&midiout::write(&s)).expect("a written state parses");
         let pan = rng.range(-100, 101) as f32 / 100.0;
         let volume = rng.range(0, 101) as f32 / 100.0;
         let prime_cents = rng.range(-2400, 2401) as f32;

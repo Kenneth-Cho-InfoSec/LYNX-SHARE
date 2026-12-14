@@ -66,6 +66,16 @@ pub fn write_sandbox_mode(path: &Path, mode: SandboxMode) -> std::io::Result<()>
     std::fs::write(path, mode.as_config_str())
 }
 
+/// `pluginSandboxEnabled`: anything but in-process.
+pub fn plugin_sandbox_enabled(path: &Path) -> bool {
+    read_sandbox_mode(path).is_enabled()
+}
+
+/// `setPluginSandboxEnabled`: on is per-plugin, off is in-process.
+pub fn set_plugin_sandbox_enabled(path: &Path, enabled: bool) -> std::io::Result<()> {
+    write_sandbox_mode(path, if enabled { SandboxMode::PerPlugin } else { SandboxMode::InProcess })
+}
+
 fn is_absolute_plugin_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     path.starts_with('/')
@@ -648,6 +658,18 @@ mod tests {
             assert_eq!(SandboxMode::from_config_str(mode.as_config_str()), mode);
             assert_eq!(mode.is_enabled(), mode != SandboxMode::InProcess);
         }
+    }
+
+    #[test]
+    fn sandbox_enabled_reads_and_writes_the_mode_file() {
+        let path = temp_dir("sandbox-enabled").join("sandbox.txt");
+        assert!(!plugin_sandbox_enabled(&path)); // missing: in-process
+        set_plugin_sandbox_enabled(&path, true).unwrap();
+        assert!(plugin_sandbox_enabled(&path));
+        assert_eq!(read_sandbox_mode(&path), SandboxMode::PerPlugin);
+        set_plugin_sandbox_enabled(&path, false).unwrap();
+        assert!(!plugin_sandbox_enabled(&path));
+        assert_eq!(read_sandbox_mode(&path), SandboxMode::InProcess);
     }
 
     #[test]

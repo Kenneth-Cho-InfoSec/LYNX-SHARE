@@ -640,3 +640,124 @@ fn textless_kinds_return_empty_for_every_index() {
         }
     }
 }
+
+// Off-grid texts from the C++ suite for the base `formatEffectParam` branches and the
+// helper-backed kinds this crate wires (bpm 120).
+const CPP_CASES: &[(EffectKind, usize, f32, &str)] = &[
+    // Parity150Tests.inc: compressor_rcomp_ranges_round150
+    (EffectKind::Compressor, 14, 0.0, "50.00:1"),
+    (EffectKind::Compressor, 14, 0.25, "10.46:1"),
+    (EffectKind::Compressor, 14, 0.5, "2.19:1"),
+    (EffectKind::Compressor, 14, 0.625, "1.00:1"),
+    (EffectKind::Compressor, 14, 0.75, "0.79:1"),
+    (EffectKind::Compressor, 14, 1.0, "0.50:1"),
+    (EffectKind::Compressor, 16, 0.0, "0.50 ms"),
+    (EffectKind::Compressor, 16, 0.5, "15.8 ms"),
+    (EffectKind::Compressor, 16, 1.0, "500.0 ms"),
+    (EffectKind::Compressor, 17, 0.0, "5.0 ms"),
+    (EffectKind::Compressor, 17, 0.5, "158 ms"),
+    (EffectKind::Compressor, 17, 1.0, "5000 ms"),
+    (EffectKind::Compressor, 15, 0.0, "-30.0 dB"),
+    (EffectKind::Compressor, 15, 1.0, "+30.0 dB"),
+    (EffectKind::Compressor, 13, 0.0, "LYNX"),
+    // Parity152aTests.inc
+    (EffectKind::Compressor, 18, 1.0, "measured"),
+    (EffectKind::Compressor, 18, 0.0, "round 150"),
+    // Design168rTests.inc
+    (EffectKind::PeakController, 8, 1.0, "Random"),
+    (EffectKind::PeakController, 8, 0.25, "Triangle"),
+    (EffectKind::PeakController, 9, 0.25, "90°"),
+    // tests.cpp: lofi quantisation, delay division, PEQ type name
+    (EffectKind::Lofi, 1, 0.0, "16.0 bits"),
+    (EffectKind::Delay, 0, 3.5 / 8.0, "1/4 (500 ms)"),
+    (EffectKind::ParametricEq, 8, 4.0f32 / 7.0, "Low cut"),
+    // tests.cpp: the helper-backed kinds wired in this crate
+    (EffectKind::FruityChorus, 11, 1.0, "on"),
+    (EffectKind::HyperChorus, 8, 0.0, "off"),
+    (EffectKind::VintageChorus, 0, 0.0, "Chorus 1"),
+    (EffectKind::MultibandDelay, 7, 1.0, "100% wet"),
+    (EffectKind::Emphasizer, 0, 0.5, "+12.0 dB"),
+    (EffectKind::Emphasizer, 5, 1.0, "0.0 dB"),
+    (EffectKind::Emphasizer, 2, 1.0, "Soft"),
+    (EffectKind::FlPhaseInverter, 0, 0.3, "None"),
+    (EffectKind::FlPhaseInverter, 0, 0.5, "Left"),
+    (EffectKind::FlPhaseInverter, 0, 1.0, "Right"),
+    (EffectKind::FlBassBoost, 0, 0.5, "60 Hz"),
+    (EffectKind::Fl7BandEq, 3, 1.0, "+18.0 dB"),
+    (EffectKind::Fl7BandEq, 3, 0.5, "+0.0 dB"),
+    (EffectKind::FlDelay1, 3, 0.0, "Host"),
+    (EffectKind::FlDelay1, 3, 1.0, "280 BPM"),
+    (EffectKind::FlDelay1, 4, 2.0f32 / 15.0, "3/16"),
+    (EffectKind::FlDelay1, 5, 1.0, "Ping-pong"),
+    // Rack183cTests.inc (rack::volumeGain dB values) through the Chain mixer texts
+    (EffectKind::RackMixer, 0, 0.0, "-inf dB"),
+    (EffectKind::RackMixer, 0, 0.4, "-18.0 dB"),
+    (EffectKind::RackMixer, 0, 0.5, "-14.0 dB"),
+    (EffectKind::RackMixer, 0, 0.6, "-10.0 dB"),
+    (EffectKind::RackMixer, 0, 0.85, "0.0 dB"),
+    (EffectKind::RackMixer, 0, 1.0, "6.0 dB"),
+    (EffectKind::RackMixer, 1, 0.5, "C"),
+    (EffectKind::RackMixer, 1, 0.0, "50L"),
+    (EffectKind::RackMixer, 1, 1.0, "50R"),
+    (EffectKind::RackMixer, 1, 0.25, "25L"),
+    (EffectKind::RackMixer, 2, 0.3, "30%"),
+    // ParityTests129.inc:87 (Auto-pan Depth) and the shared Period / Pan texts
+    (EffectKind::AutoPan, 1, 0.92, "+84%"),
+    (EffectKind::AutoPan, 3, 0.25, "-50%"),
+    (EffectKind::AutoPan, 0, 0.25, "16 beats"),
+    (EffectKind::AutoPan, 2, 0.3, "30%"),
+    (EffectKind::RhythmGain, 0, 0.3, "19.2 beats"),
+    (EffectKind::RhythmGain, 0, 0.7, "44.8 beats"),
+    (EffectKind::RhythmGain, 1, 0.3, "4"),
+    (EffectKind::RhythmGain, 1, 0.7, "8"),
+    (EffectKind::RhythmGain, 2, 0.3, "30%"),
+    // Tp172dTests.inc:48-51 (rb = 16): the Rhythm voicing's pattern
+    (EffectKind::AutoPan, 23, 0.0, "left / right"),
+    (EffectKind::AutoPan, 23, 0.5, "ramp"),
+    (EffectKind::AutoPan, 23, 0.75, "ramp right"),
+    (EffectKind::AutoPan, 23, 1.0, "8 steps"),
+    // Parity150aTests.inc:236-238 (rb+13/15/16) and Parity152Tests.inc:174-175 (rb+20/21/22)
+    (EffectKind::AutoPan, 29, 0.75, "+90 deg"),
+    (EffectKind::AutoPan, 31, 0.6666667, "-20.0 dB"),
+    (EffectKind::AutoPan, 32, 0.25641027, "11.0 dB"),
+    (EffectKind::AutoPan, 36, 0.5, "ping-pong"),
+    (EffectKind::AutoPan, 36, 0.0, "off (clock)"),
+    (EffectKind::AutoPan, 37, 1.0, "off (manual only)"),
+    (EffectKind::AutoPan, 38, 1.0, "12"),
+    (EffectKind::AutoPan, 17, 0.5, "0.32 Hz"),
+    (EffectKind::AutoPan, 19, 0.25, "0.354 beats"),
+    (EffectKind::AutoPan, 19, 0.5, "2 beats"),
+    (EffectKind::AutoPan, 40, 0.5, "632 Hz"),
+    (EffectKind::AutoPan, 41, 0.3, "Trigger"),
+    // Gross Beat (rawFromParam ranges, Parity190pyTests.inc:178)
+    (EffectKind::GrossBeat, 0, 0.0, "slot 1"),
+    (EffectKind::GrossBeat, 0, 1.0, "slot 36"),
+    (EffectKind::GrossBeat, 1, 0.5, "slot 19"),
+    (EffectKind::GrossBeat, 2, 0.5, "50%"),
+    (EffectKind::GrossBeat, 4, 0.5, "21.4 ms"),
+    (EffectKind::GrossBeat, 5, 0.5, "42.8 ms"),
+    (EffectKind::GrossBeat, 6, 0.0, "-100%"),
+    (EffectKind::GrossBeat, 6, 0.5, "0%"),
+    (EffectKind::GrossBeat, 7, 0.0, "off"),
+    (EffectKind::GrossBeat, 7, 1.0, "on"),
+    (EffectKind::GrossBeat, 8, 0.0, "on"),
+    (EffectKind::GrossBeat, 8, 1.0, "off"),
+];
+
+#[test]
+fn cpp_base_and_helper_branches_match() {
+    for &(kind, index, v, expected) in CPP_CASES {
+        assert_eq!(
+            format_effect_param(kind, index, v, 120.0),
+            expected,
+            "{kind:?} [{index}] at {v}"
+        );
+    }
+}
+
+#[test]
+fn cpp_autopan_rate_text() {
+    // Parity135sTests.inc:200
+    let v = lynx_effect_registry::autopan::rate_value(3.56);
+    assert_eq!(format_effect_param(EffectKind::AutoPan, 8, v, 120.0), "3.56 Hz");
+}

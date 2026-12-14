@@ -5,6 +5,7 @@
 //! automation lanes and their clips are all written back. Values the FLM format has no field for are counted
 //! in the report.
 
+use crate::band_import::fader_gain;
 use crate::flp_import::kind_name;
 use crate::flm_format::{
     self, Channel, Clip, Event, Lane, Module, Project as FlmProject, Rack, SampleRef, KIND_MASTER, KIND_NORMAL,
@@ -90,6 +91,29 @@ fn channel_of_automation(target: AutomationTarget) -> Option<usize> {
     }
 }
 
+/// FLM's fader law inverted (FlmExport.cpp `flmFaderValue`): the parameter for a linear gain, 0 below −60 dB.
+pub fn flm_fader_value(gain: f64) -> f32 {
+    if !(gain > 0.001) {
+        return 0.0;
+    }
+    let x = (gain.log10() + 3.0) / 3.3;
+    (x.max(0.0).powf(1.0 / 0.6) as f32).clamp(0.0, 1.0)
+}
+
+/// A SEND record (FlmExport.cpp `sendWords`): target channel id, enable, the linear gain capped at 1, its
+/// initial value, FLM's 0 dB level, and the level on FLM's fader law.
+fn send_words(target_id: i32, gain: f64) -> Vec<u32> {
+    let f = |x: f32| x.to_bits();
+    vec![
+        target_id as u32,
+        f(1.0),
+        f(gain.min(1.0) as f32),
+        f(1.0),
+        f(0.853125),
+        f(flm_fader_value(gain)),
+    ]
+}
+
 /// The model as an FLM project.
 pub fn to_project(song: &dyn ProjectSource) -> FlmProject {
     let info = song.info();
@@ -104,7 +128,15 @@ pub fn to_project(song: &dyn ProjectSource) -> FlmProject {
         ..Default::default()
     };
 
-    // One FLM channel + rack per model channel; the Master first.
+    // One FLM channel + rack per model channel; the Master first. The insert a channel plays into is the FLM
+    // channel that stands for it (the first channel on it), so a route can name its target's id.
+    let mut channel_of_insert: std::collections::BTreeMap<usize, i32> = std::collections::BTreeMap::new();
+    for (i, ch) in song.channels().iter().enumerate() {
+        if ch.mixer_track >= 0 {
+            channel_of_insert.entry(ch.mixer_track as usize).or_insert(i as i32);
+        }
+    }
+    let mut sent: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     for (i, ch) in song.channels().iter().enumerate() {
         let is_master = ch.mixer_track == 0 && i == 0;
         let mut fc = Channel {
@@ -122,7 +154,24 @@ pub fn to_project(song: &dyn ProjectSource) -> FlmProject {
             Some(m) => (m.volume, m.pan, m.muted, m.solo),
             None => (1.0, 0.0, false, false),
         };
-        rack.params = vec![volume.clamp(0.0, 1.0), (pan * 0.5 + 0.5).clamp(0.0, 1.0), if muted { 1.0 } else { 0.0 }, if solo { 1.0 } else { 0.0 }, 0.5, 0.0];
+        rack.params = vec![
+            flm_fader_value(fader_gain(volume) as f64),
+            (pan * 0.5 + 0.5).clamp(0.0, 1.0),
+            if muted { 1.0 } else { 0.0 },
+            if solo { 1.0 } else { 0.0 },
+            0.5,
+            0.0,
+        ];
+        // The insert's routes as SEND records (the first channel on the insert writes them).
+        if let Some(m) = insert {
+            if sent.insert(m.index) && !m.routes.is_empty() {
+                for (target, level) in &m.routes {
+                    if let Some(&id) = channel_of_insert.get(target) {
+                        fc.sends.push(send_words(id, *level as f64));
+                    }
+                }
+            }
+        }
 
         if let Some(inst_id) = ch.instrument {
             if let Some(inst) = song.instruments().get(inst_id) {
@@ -338,11 +387,31 @@ mod tests {
         assert_eq!(note.key, 64);
         assert_eq!(note.length, 480);
         assert!((note.pan + 0.5).abs() < 0.01);
-        assert_eq!(back.mixer_inserts[0].volume, 0.8);
+        // The level goes out on FLM's fader law and comes back through FL's fader position.
+        assert!((back.mixer_inserts[0].volume - 0.8).abs() < 1e-4, "{}", back.mixer_inserts[0].volume);
         assert!((back.mixer_inserts[0].pan - 0.25).abs() < 1e-6);
         assert!(back.mixer_inserts[0].muted);
         assert_eq!(back.mixer_inserts[0].effects[0].kind, "reverb");
         assert!(!back.mixer_inserts[0].effects[0].enabled);
         assert_eq!(back.clips[0].offset, 480);
+    }
+
+    // FlmExport.cpp sendWords and the importer's SEND law: a send's level survives the round trip.
+    #[test]
+    fn sends_round_trip_through_the_flm_file() {
+        let mut s = MemoryProject::new();
+        s.add_channel(ChannelInfo { name: "Master".into(), mixer_track: 0, kind: "generator".into(), ..Default::default() });
+        s.add_channel(ChannelInfo { name: "Lead".into(), mixer_track: 1, kind: "generator".into(), ..Default::default() });
+        s.add_channel(ChannelInfo { name: "Bus".into(), mixer_track: 2, kind: "generator".into(), ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 1, name: "Lead".into(), volume: 0.8, routes: vec![(0, 1.0), (2, 0.5)], ..Default::default() });
+        s.set_mixer_insert(MixerInsertInfo { index: 2, name: "Bus".into(), ..Default::default() });
+
+        let bytes = export_flm(&s);
+        let parsed = flm_format::parse(&bytes, false).expect("export parses");
+        let (back, _) = import_flm(&parsed);
+        let lead = back.mixer_inserts.iter().find(|m| m.name == "Lead").expect("Lead insert");
+        assert!((lead.volume - 0.8).abs() < 1e-4);
+        assert!(lead.routes.iter().any(|(t, l)| *t == 0 && (*l - 1.0).abs() < 1e-4), "{:?}", lead.routes);
+        assert!(lead.routes.iter().any(|(t, l)| *t == 2 && (*l - 0.5).abs() < 1e-4), "{:?}", lead.routes);
     }
 }

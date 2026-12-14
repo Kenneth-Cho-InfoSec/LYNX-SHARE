@@ -39,9 +39,12 @@ The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge
   latency). `run_audio_loop` is the audio thread's wait / process / answer loop with the x87 call.
 - `parent.rs` — the portable parent side of `engine/PluginSandbox.cpp`: `SandboxProcess` (pipe,
   sequence-matched ask / reply, one request at a time, timeout marks dead, connection loss wakes a
-  waiting request, death to every session, `watch_exit` and `read_messages` for the started process) and
-  `SandboxSession` (slot, doorbells, block handshake, `close` on drop). `ProcessLauncher`, `LaunchSpec`,
-  `Launched`, `ExitWatch` and `MessageLink` are the OS boundary.
+  waiting request, death to every session, `watch_exit` and `read_messages` for the started process),
+  `SandboxSession` (slot, doorbells, block handshake, `close` on drop, `set_plugin_name` and the
+  death record on `mark_dead` / `mark_dead_reported`), `create_sandboxed_plugin` (the group join, the
+  32-bit bridge checks and the `open` ask, with the C++ error strings; the launcher and the session's
+  shared memory are the injected OS boundaries), and the session naming (`LYNX-sandbox-<pid>-<n>`).
+  `ProcessLauncher`, `LaunchSpec`, `Launched`, `ExitWatch` and `MessageLink` are the OS boundary.
 - `process.rs` — the real `ProcessLauncher` / `ExitWatch` over `std::process::Child`: length-prefixed
   frames on stdin / stdout, a reader thread decoding the child's messages, `try_wait` / `wait` / `kill`
   (the pid watch). The child is started as `--<worker-id>:stdio`.
@@ -49,7 +52,11 @@ The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge
   text), `RemotePlugin` (the opened reply, state ask / keep, set state, pending mode / reset, and
   `process_block` marshalling both ways), `buses_for` / `ChannelSet` / `BusesProperties`, and the
   stand-in editor's show / hide state (`RemoteEditorState`, `EditorCommand`, the editor messages).
-  Base64 is JUCE's `MemoryBlock` encoding.
+  Base64 is JUCE's `MemoryBlock` encoding. A proxy built with `with_session` owns its `SandboxSession`,
+  which grounds the C++ queries on an instance (`is_dead`, `hang_for_test` / `crash_for_test`,
+  `set_editor_scaling`, `is_bridged32`, `process_id`, and the free `sandbox_group_of` /
+  `is_sandboxed_plugin[_dead]` / `sandboxed_plugin_process_id` / `set_sandboxed_editor_scaling` /
+  `hang|crash_sandboxed_plugin_for_test` helpers, with `None` for a plugin that is no proxy).
 - `xml.rs` + `plugin.rs` — `juce::XmlElement` / `parseXML` for the plugin XML (tags, attributes,
   entities, declaration, comments, CDATA, depth limit) and `PluginDescription` with JUCE's exact
   attribute names (`createXml` / `loadFromXml`), plus the scan's `<PLUGINS>` result file.
@@ -62,6 +69,10 @@ The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge
   `separate-process.txt` (`parse_separate_list`, `format_separate_list`, `plugin_always_separate`,
   `set_plugin_always_separate`), `BitsCache` (`plugin-bits.txt`), and the 16-slot `DeathLog` /
   `SandboxDeath` (`plugin_sandbox_death_count`, `plugin_sandbox_deaths`, `set_plugin_sandbox_alerts`).
+- `parent.rs`'s `ProcessGroups` / `Retirements` — the round-190jg group registry (a plugin joins its
+  group's live process; the key is `32|<group>` for a 32-bit plugin; ended entries are pruned;
+  `sandboxProcessCount`) and the issue-#159 session retirements (`retireSession` on a named thread,
+  `finishSandboxTeardowns` with its timeout, `sandboxTeardownsRunning`).
 
 `ProcessLauncher` and `ExitWatch` (in `parent.rs`) are the only OS boundaries for the child process;
 `Doorbells` is the one for the shared-memory signalling. Everything else the protocol needs is
@@ -83,7 +94,7 @@ portable.
 
 ## Tests
 
-`cargo test -p lynx-bridge` → 109 passing. They cover:
+`cargo test -p lynx-bridge` → 164 passing. They cover:
 
 - message: every value type, nested children, the exact JUCE bytes (bool / int / int64 / negative
   compressed int), C++ getter conversions, malformed input, depth limit;
@@ -96,11 +107,13 @@ portable.
   clamping, the audio loop;
 - parent (fake pipe): sequence matching (a stale reply is ignored), timeout marks the process dead,
   connection loss wakes a request, `key` goes to the UI, block response / timeout, death propagation,
-  `close` on session drop, slot on requests, the launcher boundary, watching the child;
+  `close` on session drop, slot on requests, the launcher boundary, watching the child,
+  `create_sandboxed_plugin` (group join without a second child, the 32-bit bridge as its own group,
+  the C++ error strings), session naming, and the death records (a group's crash vs one plugin's hang);
 - process (real child, `cat`): a message echoed through the pipe, the process watched to its exit, the
   launcher's incoming side, the worker launch spec;
 - remote: the opened reply, parameter values / text, state ask / keep / set, a full block both ways,
-  a missed block, bus layouts, the stand-in editor;
+  a missed block, bus layouts, the stand-in editor, and a session-owning proxy's queries;
 - base64: RFC 4648 vectors and every byte;
 - xml / plugin: element round trip, declaration / comments / CDATA, entities, hex / bool attributes,
   malformed XML, the JUCE attribute names, empty strings, the scan result;
@@ -117,4 +130,5 @@ portable.
   are not built on this Linux host; their OS calls are documented where they are.
 - Applying the x87 control word around every plugin call on 32-bit x86 hardware, and the pidfd /
   kqueue / Windows process wait (here `ExitWatch` uses the child handle).
-- The death record / alert UI (`pluginSandboxDeaths`) and the plugin proxy's JUCE parameter listeners.
+- The death alert prompt in LYNX's main window (the records themselves are written here) and the
+  plugin proxy's JUCE parameter listeners.

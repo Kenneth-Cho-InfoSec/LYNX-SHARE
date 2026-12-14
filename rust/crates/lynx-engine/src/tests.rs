@@ -5294,3 +5294,226 @@ fn render_ahead_plans_blocks_as_the_callback_does() {
     let h = plan_sub_block(&m, 2000.0 - 3.5 * tps, 0, tps);
     assert!(h.samples == 4 && h.last);
 }
+
+// ---------------------------------------------------------------- SnapshotExchange (tests.cpp, Issue32Tests.inc, Bugs190cTests.inc)
+
+mod snapshot_exchange_tests {
+    use crate::snapshot_exchange::SnapshotExchange;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct Counted {
+        value: i32,
+        alive: Arc<AtomicI32>,
+    }
+
+    impl Counted {
+        fn new(value: i32, alive: &Arc<AtomicI32>) -> Box<Self> {
+            alive.fetch_add(1, Ordering::Relaxed);
+            Box::new(Self { value, alive: Arc::clone(alive) })
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.alive.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    // tests.cpp: TEST (snapshot_exchange_hands_over_and_recycles)
+    #[test]
+    fn hands_over_and_recycles() {
+        let alive = Arc::new(AtomicI32::new(0));
+        {
+            let x: SnapshotExchange<Counted> = SnapshotExchange::new();
+            assert!(x.acquire().is_none());
+
+            x.publish(Counted::new(1, &alive));
+            assert_eq!(x.acquire().unwrap().value, 1);
+
+            x.publish(Counted::new(2, &alive));
+            x.publish(Counted::new(3, &alive)); // 2 was never read: freed immediately
+            assert_eq!(alive.load(Ordering::Relaxed), 2);
+            assert_eq!(x.acquire().unwrap().value, 3);
+            assert_eq!(alive.load(Ordering::Relaxed), 2); // 1 was returned, but only the UI frees it
+            x.collect_garbage();
+            assert_eq!(alive.load(Ordering::Relaxed), 1);
+
+            // without collection, the return slots fill up and the audio side holds on to the current one
+            for i in 0..20 {
+                x.publish(Counted::new(10 + i, &alive));
+                assert!(x.acquire().is_some());
+            }
+        }
+        assert_eq!(alive.load(Ordering::Relaxed), 0);
+    }
+
+    // Issue32Tests.inc: issue36_retired_racks_go_to_the_owner_not_freed_in_the_collecting_callback
+    #[test]
+    fn retired_racks_go_to_the_owner_not_freed_in_the_collecting_callback() {
+        // the racks the audio thread returns are handed to `dispose` (the engine frees them from
+        // a message of their own) instead of being deleted inside collect_garbage()
+        let alive = Arc::new(AtomicI32::new(0));
+        let handed: Arc<Mutex<Vec<Box<Counted>>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut x: SnapshotExchange<Counted> = SnapshotExchange::new();
+            let sink = Arc::clone(&handed);
+            x.set_dispose(move |p| sink.lock().unwrap().push(p));
+            x.publish(Counted::new(0, &alive));
+            x.acquire();
+            x.publish(Counted::new(0, &alive));
+            x.acquire(); // the first one is returned
+            x.collect_garbage();
+            assert_eq!(handed.lock().unwrap().len(), 1);
+            assert_eq!(alive.load(Ordering::Relaxed), 2); // not freed by collect_garbage
+            handed.lock().unwrap().clear();
+            assert_eq!(alive.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(alive.load(Ordering::Relaxed), 0); // the exchange still frees what it holds itself
+    }
+
+    // Bugs190cTests.inc: issue134_an_unread_snapshot_goes_to_the_owner_like_a_returned_one
+    #[test]
+    fn an_unread_snapshot_goes_to_the_owner_like_a_returned_one() {
+        // With no audio callback running nothing takes the published rack, so the next publish
+        // replaces it: it is handed to `dispose` instead of being deleted there and then.
+        let alive = Arc::new(AtomicI32::new(0));
+        let handed: Arc<Mutex<Vec<Box<Counted>>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut x: SnapshotExchange<Counted> = SnapshotExchange::new();
+            let sink = Arc::clone(&handed);
+            x.set_dispose(move |p| sink.lock().unwrap().push(p));
+            x.publish(Counted::new(0, &alive));
+            x.publish(Counted::new(0, &alive)); // the first was never read
+            assert_eq!(handed.lock().unwrap().len(), 1);
+            assert_eq!(alive.load(Ordering::Relaxed), 2); // handed over, not freed inside publish
+            x.publish(Counted::new(0, &alive));
+            assert_eq!(handed.lock().unwrap().len(), 2);
+            assert_eq!(alive.load(Ordering::Relaxed), 3);
+            let active = x.acquire();
+            assert!(active.is_some() && handed.lock().unwrap().len() == 2); // the newest one is what the audio thread gets
+            handed.lock().unwrap().clear();
+            assert_eq!(alive.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(alive.load(Ordering::Relaxed), 0);
+
+        // without an owner it is freed at once, as before
+        {
+            let x: SnapshotExchange<Counted> = SnapshotExchange::new();
+            x.publish(Counted::new(0, &alive));
+            x.publish(Counted::new(0, &alive));
+            assert_eq!(alive.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(alive.load(Ordering::Relaxed), 0);
+    }
+
+    // The render-ahead path (no C++ unit test: `RenderAhead::acquireHolding` / `retire`).
+    #[test]
+    fn holding_and_retiring_a_previous_snapshot() {
+        let alive = Arc::new(AtomicI32::new(0));
+        {
+            let x: SnapshotExchange<Counted> = SnapshotExchange::new();
+            let (active, previous) = x.acquire_holding();
+            assert!(active.is_none() && previous.is_none());
+
+            x.publish(Counted::new(1, &alive));
+            let (active, previous) = x.acquire_holding();
+            assert_eq!(active.unwrap().value, 1);
+            assert!(previous.is_none()); // nothing was active before
+
+            x.publish(Counted::new(2, &alive));
+            let (active, previous) = x.acquire_holding();
+            assert_eq!(active.unwrap().value, 2);
+            let previous = previous.expect("the first one is held");
+            assert_eq!(previous.value, 1);
+            assert_eq!(alive.load(Ordering::Relaxed), 2); // held, not freed
+            assert!(x.retire(previous).is_ok());
+            x.collect_garbage();
+            assert_eq!(alive.load(Ordering::Relaxed), 1);
+
+            // no new snapshot: nothing is taken, the current one stays
+            let (active, previous) = x.acquire_holding();
+            assert_eq!(active.unwrap().value, 2);
+            assert!(previous.is_none());
+            assert!(!x.has_incoming());
+        }
+        assert_eq!(alive.load(Ordering::Relaxed), 0);
+    }
+}
+
+// ---------------------------------------------------------------- RtStats (tests.cpp, tests/FixedBlockTests118.inc, tests/Stability190ggTests.inc)
+
+mod rt_stats_tests {
+    use crate::rt_stats::RtStats;
+
+    // core/Dropouts.h's packing, for the slowest call a block over its deadline names.
+    const EFFECT_BASE: u32 = 0x10_0000;
+    fn pack(ns: u64, unit: u32) -> u64 {
+        (ns.min((1u64 << 40) - 1) << 24) | u64::from(unit & 0xFF_FFFF)
+    }
+    fn channel_unit(channel: u32) -> u32 {
+        channel + 1
+    }
+    fn effect_unit(key: u32) -> u32 {
+        EFFECT_BASE + key
+    }
+    fn unit_of(packed: u64) -> u32 {
+        (packed & 0xFF_FFFF) as u32
+    }
+
+    // tests.cpp: TEST (realtime_stats_count_deadline_misses_and_late_calls)
+    #[test]
+    fn counts_deadline_misses_and_late_calls() {
+        let stats = RtStats::new();
+        // 10 ms deadline: 3 ms, 9 ms (80-100 %), 12 ms (over), then a call 40 ms after the previous one (late)
+        stats.record(100.0, 3.0, 10.0, 0);
+        stats.record(110.0, 9.0, 10.0, 0);
+        stats.record(120.0, 12.0, 10.0, 0);
+        stats.record(160.0, 2.0, 10.0, 0);
+        let s = stats.snapshot();
+        assert_eq!(s.callbacks, 4);
+        assert_eq!(s.over_budget, 1);
+        assert_eq!(s.near_budget, 1);
+        assert_eq!(s.late_calls, 1);
+        assert!((s.max_load - 1.2).abs() < 1e-9);
+        assert!((s.average_load - 26.0 / 40.0).abs() < 1e-3);
+        assert!(s.histogram[3] == 1 && s.histogram[9] == 1 && s.histogram[12] == 1 && s.histogram[2] == 1);
+        assert!((stats.take_window_max_load() - 1.2).abs() < 1e-9 && stats.take_window_max_load() == 0.0);
+        // a device restart is not a late call
+        stats.device_restarted();
+        stats.record(5000.0, 1.0, 10.0, 0);
+        assert_eq!(stats.snapshot().late_calls, 1);
+        stats.reset();
+        let s = stats.snapshot();
+        assert!(s.callbacks == 0 && s.max_load == 0.0);
+    }
+
+    // tests/FixedBlockTests118.inc: TEST (underrun_count_prefers_the_driver)
+    #[test]
+    fn underrun_count_prefers_the_driver() {
+        assert_eq!(RtStats::underrun_count(3, 2, -1), 5); // no driver count: LYNX's own estimate
+        assert_eq!(RtStats::underrun_count(3, 2, 0), 0); // the driver says none
+        assert_eq!(RtStats::underrun_count(0, 0, 7), 7);
+    }
+
+    // tests/Stability190ggTests.inc: TEST (stability190gg_rtstats_keeps_the_slowest_of_the_late_block)
+    #[test]
+    fn keeps_the_slowest_of_the_late_block() {
+        let stats = RtStats::new();
+        stats.record(10.0, 2.0, 10.0, pack(900_000, channel_unit(1))); // 20 %: fine
+        assert_eq!(stats.snapshot().last_over_slowest, 0);
+        stats.record(20.0, 12.5, 10.0, pack(9_000_000, effect_unit(12))); // 125 %: over
+        stats.record(30.0, 3.0, 10.0, pack(100, channel_unit(4))); // fine again
+        let s = stats.snapshot();
+        assert_eq!(s.over_budget, 1);
+        assert_eq!(unit_of(s.last_over_slowest), effect_unit(12));
+        assert!((s.last_over_load - 1.25).abs() < 0.002);
+        // the dropout log's window is its own: the CPU meter taking its window leaves it alone
+        assert!((stats.take_window_max_load() - 1.25).abs() < 0.002);
+        assert!((stats.take_dropout_window_max_load() - 1.25).abs() < 0.002);
+        assert_eq!(stats.take_dropout_window_max_load(), 0.0);
+        stats.reset();
+        let s = stats.snapshot();
+        assert!(s.last_over_slowest == 0 && s.last_over_load == 0.0);
+    }
+}

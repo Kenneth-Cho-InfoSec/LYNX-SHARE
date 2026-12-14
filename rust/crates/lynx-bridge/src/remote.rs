@@ -8,11 +8,12 @@
 //! and tested. `set_state` / `get_state` take the request function (the session's `ask`).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::audio::{AudioBuffer, TimedParam};
 use crate::message::Message;
+use crate::parent::SandboxSession;
 use crate::shared::{MAX_CHANNELS, MAX_FRAMES, MAX_MIDI, MAX_PARAMS, MAX_TIMED, Midi, Param, ParamQueue, PositionInfo, SharedBlock, write_transport};
 
 /// One parameter of the remote plugin.
@@ -224,6 +225,23 @@ pub struct RemotePlugin {
     pending_reset: AtomicI32,
     pub dpi_aware: AtomicBool,
     pub scale_editor_dimensions: AtomicBool,
+    session: Option<Arc<SandboxSession>>,
+}
+
+impl std::fmt::Debug for RemotePlugin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemotePlugin")
+            .field("bits32", &self.bits32)
+            .field("pid", &self.pid)
+            .field("group", &self.group)
+            .field("midi_in", &self.midi_in)
+            .field("midi_out", &self.midi_out)
+            .field("editor", &self.editor)
+            .field("tail", &self.tail)
+            .field("latency", &self.latency())
+            .field("has_session", &self.session.is_some())
+            .finish()
+    }
 }
 
 impl RemotePlugin {
@@ -249,7 +267,58 @@ impl RemotePlugin {
             pending_reset: AtomicI32::new(0),
             dpi_aware: AtomicBool::new(true),
             scale_editor_dimensions: AtomicBool::new(false),
+            session: None,
         }
+    }
+
+    /// From the child's `opened` reply and the session it opened in: the proxy owns the session (the
+    /// C++ `RemotePlugin` holds its `SandboxSession`), so its death also ends the proxy, and dropping
+    /// the proxy drops the session (telling the child to close the slot). The group and the 32-bit
+    /// flag are the process's, as in the C++.
+    pub fn with_session(session: Arc<SandboxSession>, info: &Message) -> Self {
+        let mut plugin = Self::new(info, session.owner().is_bits32(), session.owner().group().to_owned());
+        plugin.session = Some(session);
+        plugin
+    }
+
+    /// The session this proxy runs in; `None` when built from an `opened` reply alone (tests).
+    pub fn session(&self) -> Option<&Arc<SandboxSession>> {
+        self.session.as_ref()
+    }
+
+    /// `RemotePlugin::dead`: its process died (hung, exited or stopped responding).
+    pub fn is_dead(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.is_dead())
+    }
+
+    /// Test hook (`hangForTest` in the C++): the child hangs on its next audio block.
+    pub fn hang_for_test(&self) {
+        if let Some(session) = &self.session {
+            session.tell(Message::new("hang"));
+        }
+    }
+
+    /// Test hook (`crashForTest` in the C++): the child process crashes.
+    pub fn crash_for_test(&self) {
+        if let Some(session) = &self.session {
+            session.tell(Message::new("crash"));
+        }
+    }
+
+    /// `setSandboxedEditorScaling` on this proxy (FL's wrapper Settings › GUI, round 190oh).
+    pub fn set_editor_scaling(&self, dpi_aware: bool, scale_editor_dimensions: bool) {
+        self.dpi_aware.store(dpi_aware, Ordering::Release);
+        self.scale_editor_dimensions.store(scale_editor_dimensions, Ordering::Release);
+    }
+
+    /// `isBridged32` on this proxy: it runs in the 32-bit bridge.
+    pub fn is_bridged32(&self) -> bool {
+        self.bits32
+    }
+
+    /// `sandboxedPluginProcessId` on this proxy (0 when the child did not report one).
+    pub fn process_id(&self) -> i32 {
+        self.pid
     }
 
     pub fn params(&self) -> &[RemoteParameter] {
@@ -392,6 +461,56 @@ impl RemotePlugin {
             self.latency.store(shared.latency, Ordering::Release);
         }
         true
+    }
+}
+
+// The `PluginSandbox.cpp` queries on a plugin instance (`dynamic_cast<const RemotePlugin*>` there):
+// here the instance is `Some` only when it is a sandbox proxy, so `None` takes the C++ not-a-proxy
+// answers (false / empty / 0 / no-op).
+
+/// `isSandboxedPlugin`.
+pub fn is_sandboxed_plugin(plugin: Option<&RemotePlugin>) -> bool {
+    plugin.is_some()
+}
+
+/// `sandboxGroupOf`: the proxy's group ("" for a process of its own, "32|" prefixed for the bridge).
+pub fn sandbox_group_of(plugin: Option<&RemotePlugin>) -> String {
+    plugin.map_or_else(String::new, |plugin| plugin.group.clone())
+}
+
+/// `isSandboxedPluginDead`.
+pub fn is_sandboxed_plugin_dead(plugin: Option<&RemotePlugin>) -> bool {
+    plugin.is_some_and(RemotePlugin::is_dead)
+}
+
+/// `isBridged32`.
+pub fn is_bridged32(plugin: Option<&RemotePlugin>) -> bool {
+    plugin.is_some_and(RemotePlugin::is_bridged32)
+}
+
+/// `sandboxedPluginProcessId`.
+pub fn sandboxed_plugin_process_id(plugin: Option<&RemotePlugin>) -> i32 {
+    plugin.map_or(0, RemotePlugin::process_id)
+}
+
+/// `setSandboxedEditorScaling`.
+pub fn set_sandboxed_editor_scaling(plugin: Option<&RemotePlugin>, dpi_aware: bool, scale_editor_dimensions: bool) {
+    if let Some(plugin) = plugin {
+        plugin.set_editor_scaling(dpi_aware, scale_editor_dimensions);
+    }
+}
+
+/// `hangSandboxedPluginForTest`.
+pub fn hang_sandboxed_plugin_for_test(plugin: Option<&RemotePlugin>) {
+    if let Some(plugin) = plugin {
+        plugin.hang_for_test();
+    }
+}
+
+/// `crashSandboxedPluginForTest`.
+pub fn crash_sandboxed_plugin_for_test(plugin: Option<&RemotePlugin>) {
+    if let Some(plugin) = plugin {
+        plugin.crash_for_test();
     }
 }
 
@@ -583,5 +702,74 @@ mod tests {
         assert!(editor.shown() == false);
         assert_eq!(show_editor_message(1, false, true).get_bool("dpiAware"), Some(false));
         assert_eq!(hide_editor_message().kind, "hideEditor");
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingLink {
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl crate::parent::MessageLink for RecordingLink {
+        fn send(&self, data: Vec<u8>) -> bool {
+            self.sent.lock().unwrap().push(data);
+            true
+        }
+    }
+
+    #[test]
+    fn a_proxy_with_a_session_answers_the_cpp_queries() {
+        let link = RecordingLink::default();
+        let process = Arc::new(crate::parent::SandboxProcess::new("vendor:acme", true, Box::new(link.clone())));
+        let session = Arc::new(crate::parent::SandboxSession::new(
+            Arc::clone(&process),
+            Box::new(crate::channel::FakeDoorbells::default()),
+            "LYNX-sandbox-1-1",
+        ));
+        let plugin = RemotePlugin::with_session(session, &opened());
+        // group and the 32-bit flag are the process's (the C++ RemotePlugin constructor)
+        assert_eq!(plugin.group, "vendor:acme");
+        assert!(plugin.is_bridged32());
+        assert_eq!(plugin.session().unwrap().slot(), 0);
+
+        plugin.hang_for_test();
+        plugin.crash_for_test();
+        let sent: Vec<Message> = link.sent.lock().unwrap().iter().map(|data| Message::decode(data).unwrap()).collect();
+        assert_eq!(sent.iter().filter(|m| m.kind == "hang").count(), 1);
+        assert_eq!(sent.iter().find(|m| m.kind == "hang").unwrap().get_int("slot"), Some(0));
+        assert_eq!(sent.iter().find(|m| m.kind == "crash").unwrap().get_int("slot"), Some(0));
+
+        plugin.set_editor_scaling(false, true);
+        assert!(!plugin.dpi_aware.load(Ordering::Acquire));
+        assert!(plugin.scale_editor_dimensions.load(Ordering::Acquire));
+
+        assert!(!plugin.is_dead());
+        process.mark_dead(true);
+        assert!(plugin.is_dead());
+
+        // the free queries on the proxy, and their not-a-proxy answers on None
+        assert!(is_sandboxed_plugin(Some(&plugin)));
+        assert_eq!(sandbox_group_of(Some(&plugin)), "vendor:acme");
+        assert!(is_sandboxed_plugin_dead(Some(&plugin)));
+        assert!(is_bridged32(Some(&plugin)));
+        assert_eq!(sandboxed_plugin_process_id(Some(&plugin)), 123);
+        assert!(!is_sandboxed_plugin(None));
+        assert_eq!(sandbox_group_of(None), "");
+        assert!(!is_sandboxed_plugin_dead(None));
+        assert!(!is_bridged32(None));
+        assert_eq!(sandboxed_plugin_process_id(None), 0);
+        set_sandboxed_editor_scaling(None, true, true); // no-op, no panic
+        hang_sandboxed_plugin_for_test(None);
+        crash_sandboxed_plugin_for_test(None);
+    }
+
+    #[test]
+    fn a_proxy_without_a_session_is_never_dead_and_tells_nothing() {
+        let plugin = plugin();
+        assert!(plugin.session().is_none());
+        assert!(!plugin.is_dead());
+        plugin.hang_for_test(); // no session: nothing to tell, no panic
+        plugin.crash_for_test();
+        assert!(plugin.is_bridged32());
+        assert_eq!(plugin.process_id(), 123);
     }
 }

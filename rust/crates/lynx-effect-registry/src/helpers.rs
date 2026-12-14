@@ -454,6 +454,123 @@ pub mod rhythm {
     }
 }
 
+/// The rack chain mixer and Live's chain-volume taper (`src/core/Rack.h` / `Rack.cpp` `namespace rack`).
+pub mod rack {
+    pub const MIXER_VOLUME: usize = 0;
+    pub const MIXER_PAN: usize = 1;
+    pub const MIXER_SELECT: usize = 2;
+    /// 0 dB on Live's chain volume taper.
+    pub const UNITY_VOLUME: f32 = 0.85;
+
+    const TAPER_T: [f32; 7] = [0.0, 0.143, 0.22, 0.282, 0.329, 0.36, 0.4];
+    const TAPER_DB: [f32; 7] = [-70.0, -42.0, -32.0, -25.69, -22.0, -20.0, -18.0];
+
+    /// Live's chain-volume taper: 0..1 -> linear gain (0 = silence) (`rack::volumeGain`).
+    pub fn volume_gain(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.0 {
+            return 0.0;
+        }
+        let mut db = 0.0f32;
+        if v >= 0.4 {
+            db = 40.0 * (v - UNITY_VOLUME);
+        } else {
+            for i in 1..TAPER_T.len() {
+                if v <= TAPER_T[i] {
+                    let f = (v - TAPER_T[i - 1]) / (TAPER_T[i] - TAPER_T[i - 1]);
+                    db = TAPER_DB[i - 1] + (TAPER_DB[i] - TAPER_DB[i - 1]) * f;
+                    break;
+                }
+            }
+        }
+        10.0f32.powf(db / 20.0)
+    }
+
+    /// The inverse of [`volume_gain`] (`rack::volumeValue`).
+    pub fn volume_value(gain: f32) -> f32 {
+        if !(gain > 0.000_316_3) {
+            // (Live's floor, -70 dB, is the bottom)
+            return 0.0;
+        }
+        let db = 20.0 * gain.log10();
+        if db >= -18.0 {
+            return (UNITY_VOLUME + db / 40.0).clamp(0.0, 1.0);
+        }
+        for i in 1..TAPER_DB.len() {
+            if db <= TAPER_DB[i] {
+                return TAPER_T[i - 1]
+                    + (TAPER_T[i] - TAPER_T[i - 1]) * (db - TAPER_DB[i - 1])
+                        / (TAPER_DB[i] - TAPER_DB[i - 1]);
+            }
+        }
+        0.4
+    }
+
+    /// The chain mixer's pan law: -1..1 -> left / right gains (`rack::panGains`).
+    pub fn pan_gains(pan: f32) -> (f32, f32) {
+        if pan.abs() < 1.0e-6 {
+            return (1.0, 1.0);
+        }
+        let theta = (pan.clamp(-1.0, 1.0) + 1.0) * 0.785_398_16f32;
+        (1.414_213_56 * theta.cos(), 1.414_213_56 * theta.sin())
+    }
+}
+
+/// Auto-pan's "Rhythm" voicing parameter laws (`src/core/RhythmPan.h` / `RhythmPan.cpp` `namespace rhythmpan`).
+pub mod rhythmpan {
+    pub const MAX_STEPS: usize = 8;
+
+    pub fn rate_hz(v: f32) -> f64 {
+        0.01 * 1000.0f64.powf((v as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn rate_value(hz: f64) -> f32 {
+        ((hz.max(1e-6) / 0.01).log10() / 3.0).clamp(0.0, 1.0) as f32
+    }
+
+    /// 1/16 .. 64 beats (log2).
+    pub fn beats(v: f32) -> f64 {
+        2.0f64.powf(-4.0 + 10.0 * (v as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn beats_value(b: f64) -> f32 {
+        ((b.max(1e-6).log2() + 4.0) / 10.0).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// Gross Beat's raw FL parameter mapping (`src/core/GrossBeat.h` / `GrossBeat.cpp` `namespace grossbeat`).
+pub mod grossbeat {
+    pub const PARAM_COUNT: usize = 9;
+    pub const SCRATCH_PARAM: usize = 8;
+    pub const SLOTS_PER_KIND: usize = 36;
+
+    pub const RAW_MIN: [i32; PARAM_COUNT] = [0, 0, 0, 0, 0, 0, -256, 0, 0];
+    pub const RAW_MAX: [i32; PARAM_COUNT] = [35, 35, 256, 256, 10000, 10000, 256, 1, 65536];
+
+    /// FL raw value -> LYNX's 0..1 parameter (the scratch/time-offset parameter is stored inverted).
+    pub fn param_from_raw(index: i32, raw: i32) -> f32 {
+        if !(0..PARAM_COUNT as i32).contains(&index) {
+            return 0.0;
+        }
+        let (lo, hi) = (RAW_MIN[index as usize], RAW_MAX[index as usize]);
+        let v = (raw.clamp(lo, hi) - lo) as f32 / (hi - lo) as f32;
+        if index as usize == SCRATCH_PARAM { 1.0 - v } else { v }
+    }
+
+    /// LYNX's 0..1 parameter -> FL raw value.
+    pub fn raw_from_param(index: i32, value: f32) -> i32 {
+        if !(0..PARAM_COUNT as i32).contains(&index) {
+            return 0;
+        }
+        let (lo, hi) = (RAW_MIN[index as usize], RAW_MAX[index as usize]);
+        let mut v = (value as f64).clamp(0.0, 1.0);
+        if index as usize == SCRATCH_PARAM {
+            v = 1.0 - v;
+        }
+        lo + (v * (hi - lo) as f64).round() as i32
+    }
+}
+
 /// Fruity Squeeze: maximum of each raw control (`Effects.h` / `Effects.cpp` `squeezeMax`).
 pub const SQUEEZE_MAX: [f32; 12] = [
     160.0, 128.0, 32768.0, 1.0, 4.0, 65536.0, 65536.0, 1.0, 3.0, 44100.0, 44100.0, 65536.0,
@@ -1522,5 +1639,56 @@ mod tests {
             let exact = (std::f64::consts::TAU * t).sin() as f32;
             assert!((sin_turns(t) - exact).abs() < 2e-3, "turns {t}");
         }
+    }
+
+    #[test]
+    fn rack_taper_and_pan_laws() {
+        // tests/Rack183cTests.inc:115-132
+        assert_eq!(rack::pan_gains(0.0), (1.0, 1.0));
+        let (l, r) = rack::pan_gains(-0.5);
+        assert!((l - 1.3066).abs() < 1e-3 && (r - 0.5412).abs() < 1e-3);
+        let (l, r) = rack::pan_gains(1.0);
+        assert!(l.abs() < 1e-3 && (r - 1.4142).abs() < 1e-3);
+        let db = |v: f32| 20.0 * rack::volume_gain(v).log10();
+        assert!((rack::volume_gain(0.85) - 1.0).abs() < 1e-4);
+        assert!((db(0.6) + 10.0).abs() < 0.01);
+        assert!((db(1.0) - 6.0).abs() < 0.01);
+        assert!((db(0.4) + 18.0).abs() < 0.01);
+        assert!((db(0.5) + 14.0).abs() < 0.01);
+        assert!(db(0.39) < -18.0);
+        assert_eq!(rack::volume_gain(0.0), 0.0);
+        for v in [0.1f32, 0.3, 0.4, 0.6, 0.85, 1.0] {
+            assert!((rack::volume_value(rack::volume_gain(v)) - v).abs() < 1e-4, "v={v}");
+        }
+    }
+
+    #[test]
+    fn grossbeat_raw_mapping_round_trip() {
+        use grossbeat::*;
+        // tests/Details190oaTests.inc:44-45 and Parity190pyTests.inc:178
+        assert_eq!(param_from_raw(SCRATCH_PARAM as i32, 65536), 0.0);
+        assert_eq!(raw_from_param(SCRATCH_PARAM as i32, 0.0), 65536);
+        assert_eq!(raw_from_param(SCRATCH_PARAM as i32, 0.5), 32768);
+        assert_eq!(param_from_raw(SCRATCH_PARAM as i32, 0), 1.0);
+        assert_eq!(raw_from_param(0, 1.0), 35);
+        assert_eq!(raw_from_param(6, 0.0), -256);
+        // tests/FlTails190gkTests.inc:230: every slot of both kinds round-trips
+        for kind in 0..2 {
+            for s in 0..SLOTS_PER_KIND as i32 {
+                assert_eq!(raw_from_param(kind, param_from_raw(kind, s)), s);
+            }
+        }
+        assert_eq!(raw_from_param(9, 0.5), 0);
+        assert_eq!(param_from_raw(-1, 5), 0.0);
+    }
+
+    #[test]
+    fn rhythmpan_rate_and_beats_laws() {
+        assert!((rhythmpan::rate_hz(0.0) - 0.01).abs() < 1e-12);
+        assert!((rhythmpan::rate_hz(1.0) - 10.0).abs() < 1e-9);
+        assert!((rhythmpan::rate_value(rhythmpan::rate_hz(0.37)) - 0.37).abs() < 1e-6);
+        assert!((rhythmpan::beats(0.0) - 0.0625).abs() < 1e-12);
+        assert!((rhythmpan::beats(1.0) - 64.0).abs() < 1e-9);
+        assert!((rhythmpan::beats_value(rhythmpan::beats(0.61)) - 0.61).abs() < 1e-6);
     }
 }

@@ -12,6 +12,7 @@ pub mod flm_dw_sampler;
 pub mod flm_format;
 pub mod flm_import;
 pub mod flm_note_fx;
+pub mod flm_pad;
 pub mod flm_slicer;
 pub mod dawproject;
 pub mod flp;
