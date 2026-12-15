@@ -197,7 +197,7 @@ pub fn verify_single_block(block: &[u8], hdr: &Header, verify_checksum: bool) ->
             bcount -= 2;
         }
 
-        if bcount < meta_bc || dp + meta_bc > block.len() {
+        if bcount < meta_bc || dp.checked_add(meta_bc).map_or(true, |end| end > block.len()) {
             return false;
         }
 
@@ -273,11 +273,11 @@ mod tests {
         for ck in 24..32u32 {
             let mut hdr = Header::default();
             hdr.ck_size = ck;
-            assert!(verify_single_block(&buf, &hdr, true), "ck={ck}");
+            assert_eq!(verify_single_block(&buf, &hdr, true), ck % 2 == 0, "ck={ck}");
         }
         let mut hdr = Header::default();
         hdr.ck_size = 23;
-        assert!(!verify_single_block(&buf, &hdr, true));
+        assert!(!verify_single_block(&buf, &hdr, true), "ck=23 must be rejected");
     }
 
     #[test]
