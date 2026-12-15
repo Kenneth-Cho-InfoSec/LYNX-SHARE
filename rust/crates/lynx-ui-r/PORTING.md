@@ -1,6 +1,6 @@
 # lynx-ui-r porting notes
 
-`cargo test -p lynx-ui-r` has 120 passing tests when its dependencies compile; workspace builds may fail on unrelated broken crates.
+`cargo test -p lynx-ui-r` has 124 passing tests when its dependencies compile; workspace builds may fail on unrelated broken crates.
 
 ## Already ported elsewhere (skipped)
 
@@ -166,6 +166,21 @@ fed with the slot's input / output peaks, one column per `COLUMN_MS` of playback
 gaps, elapsed time clamped to one second per call, `at` / `size` / `pushed` / `capacity` / `clear`). Tests from
 `tests/Livefix190jdCTests.inc` (`livefix190jd_dynamics_history`) plus edge cases (clamped gain, ring wrap,
 capacity floor, `clear` keeping the pushed total). Drawing stays host glue.
+
+### `src/core/ChordLaneOps.h` -> `chord_lane_ops.rs`
+The Chord lane's commands (round 190pf): `song_notes` (the harmonic channels' notes as the Playlist clips play them,
+passes included), `detect` (a chord per bar / half bar / beat, equal neighbours joined), `chord_of_weights` (the quarter-
+of-strongest pitch classes through `prtools::detectChord`, weakest dropped until a shape fits), `write_chords`,
+`from_keys`, `key_at` / `from_key_regions` and `degree_chords` (the key's degree chords with their numerals), and the
+exports: `voicing` / `export_as_pattern` (chords as MIDI notes in a new pattern), `pad_set` (the Chord pad's set) and
+`markers_with_chords` (.flp time markers). The lane model is `lynx-core`'s `song::chordlane`; the chord shapes table
+(`shapes` / `make` / `name` / `fromSuffix` / `intervals`, `core/ChordLane.h`) and the `core/KeyRegions.h` helpers the
+commands read (`songKeyMarkers`, `stateOf`, `degreesOf`, `diatonicChord`, `degreeNumeral`) are kept locally with the
+same laws, documented in the module (this crate sees only its own Song model; `lynx-midi` carries the same KeyRegions
+code for its import/export). Tests from `tests/ChordLane190pfTests.inc`: `chordlane190pf_detect_four_chord_loop`,
+`chordlane190pf_key_regions_degrees_pad_and_midi`, the name/shape half of `chordlane190pf_names_shapes_and_follow` and
+the `markersWithChords` half of `chordlane190pf_flp_markers` (the follow/highlight and shape-name cases are
+`lynx-core`'s, the `.flp` export is `lynx-formats`').
 
 ### Test corrections
 Three stale assertions now follow the C++ source: Drumaxx's control count (`38 + 4 × 16 + 13`, not

@@ -562,4 +562,20 @@ mod tests {
         assert_eq!(p.stems.len(), 2);
         assert_eq!(p.midi.len(), 2);
     }
+
+    // QuickRender.cpp `safeFileName`: illegal/control chars become '_', edge spaces and
+    // dots are trimmed, and an empty result falls back
+    #[test]
+    fn safe_file_name_matches_cpp() {
+        assert_eq!(safe_file_name("My Song", "LYNX SHARE"), "My Song");
+        assert_eq!(safe_file_name("a/b\\c:d*e?f\"g<h>i|j", "fb"), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(safe_file_name("a\tb\u{1}c", "fb"), "a_b_c");
+        assert_eq!(safe_file_name("  ..Song..  ", "fb"), "Song");
+        assert_eq!(safe_file_name(". . .", "LYNX SHARE"), "LYNX SHARE");
+        assert_eq!(safe_file_name("", "fb"), "fb");
+        assert_eq!(safe_file_name("...", "fb"), "fb");
+        // interior dots/spaces survive; the fallback itself is returned verbatim
+        assert_eq!(safe_file_name("my.song v2", "fb"), "my.song v2");
+        assert_eq!(safe_file_name("", "Track 3"), "Track 3");
+    }
 }

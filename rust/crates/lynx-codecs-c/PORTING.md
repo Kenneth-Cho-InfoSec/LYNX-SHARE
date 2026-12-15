@@ -32,8 +32,8 @@ No C++ files or other crates were touched. The port is safe Rust with no
 | `src/dsd.rs` | `unpack_dsd.c` (`init_dsd_block`, `unpack_dsd_samples`, `decimate_dsd_*`) |
 | `src/floats.rs` | `unpack_floats.c`, `WavpackFloatNormalize` |
 | `src/stream.rs` | `open_utils.c` metadata parsing / `unpack_init`, `unpack.c`, `fixup_samples` |
-| `src/file.rs` | `open_utils.c` open path, `unpack_utils.c` sample loop, `unpack_seek.c` (`WavpackSeekSample64`, including the DSD decimation warm-up) |
-| `src/tags.rs` | `tags.c` (`load_tag`, `valid_tag`, `editable_tag`), APE/ID3 structs in `wavpack_local.h` |
+| `src/file.rs` | `open_utils.c` open path, `unpack_utils.c` sample loop, `unpack_seek.c` (`WavpackSeekSample64`, including the DSD decimation warm-up), `WavpackSeekTrailingWrapper`, `WavpackCloseFile` / `install_close_callback` (`common_utils.c`) |
+| `src/tags.rs` | `tags.c` (`load_tag`, `valid_tag`, `editable_tag`, `free_tag`), APE/ID3 structs in `wavpack_local.h` |
 | `src/endian.rs` | `common_utils.c` (`WavpackLittleEndianToNative`, `WavpackNativeToLittleEndian`, `WavpackBigEndianToNative`, `WavpackNativeToBigEndian`) |
 | `src/config.rs` | `wavpack.h` (`WavpackConfig`, `CONFIG_*`, `QMODE_*`), decode-side config fill in `open_utils.c` |
 
@@ -112,13 +112,34 @@ No C++ files or other crates were touched. The port is safe Rust with no
   The encoder side (`WavpackSetConfiguration` validation, packing) is in
   `pack_utils.c`, not vendored, and is not ported.
 - **RIFF wrapper retrieval** (`WavpackFile::wrapper_data` / `wrapper_bytes` /
-  `free_wrapper`): `ID_RIFF_HEADER`/`ID_RIFF_TRAILER` payloads concatenated
-  in file order, `ID_ALT_HEADER`/`ID_ALT_TRAILER` only with
-  `OPEN_ALT_TYPES`, collected only with `OPEN_WRAPPER`, with C's
-  `MAX_WRAPPER_BYTES` (16 MiB) pre-append cap, and the matching
-  `WavpackUnpackSamples` stop once the wrapper buffer is full. C captures
-  the trailer only after decoding to EOF or `WavpackSeekTrailingWrapper`;
-  here both parts are available at open from the in-memory scan.
+  `free_wrapper` / `seek_trailing_wrapper`): `ID_RIFF_HEADER` payloads are
+  collected at open (an in-memory scan, like `scan_md5`);
+  `ID_RIFF_TRAILER` payloads are captured with C's timing — by
+  `read_wrapper_data` in `process_metadata` when the block carrying them
+  is decoded (or a trailer in a pre-audio block, at open), or on demand
+  by `WavpackSeekTrailingWrapper` (`seek_trailing_wrapper`, the
+  `seek_eof_information` EOF scan, which appends unconditionally and
+  leaves the decode position untouched). `ID_ALT_HEADER`/`ID_ALT_TRAILER`
+  only with `OPEN_ALT_TYPES`, nothing without `OPEN_WRAPPER`, C's
+  `MAX_WRAPPER_BYTES` (16 MiB) pre-append cap on the decode path, and
+  the matching `WavpackUnpackSamples` stop once the wrapper buffer is
+  full. The one divergence from C: header payloads anywhere in the file
+  are collected at open, not only those in blocks processed at open.
+- **Close / resource release** (`WavpackFile::close` /
+  `install_close_callback`, `LoadedTag::free_tag`): `WavpackCloseFile`
+  adapted to safe Rust — the close callback runs once (taken, so an
+  explicit `close()` plus the drop at scope end fires it only once),
+  streams are freed, the wrapper cleared (`WavpackFreeWrapper`), the
+  APE tag data released (`free_tag`, which in C frees only the data
+  buffer and leaves the header/ID3 structs, so `valid_tag()` still
+  reports the kind), channel identities/reordering dropped and the DSD
+  decimation context destroyed. `close()` also runs on drop; a closed
+  file decodes nothing further. C frees the whole context (and its
+  metadata list, which this port never stores); here the object remains
+  but emptied. Also ported here: `store_weight` (`entropy_utils.c`, the
+  encoder-side pair of `restore_weight`), the `MODE_*` / `WP_FORMAT_*` /
+  `OPEN_FILE_UTF8` / `OPEN_THREADS_*` / `WAVPACK_MAX_CHANS` constants
+  from `wavpack.h` (thread flags are ignored: no worker threads).
 
 ## Not ported (returns a clear error, never wrong audio)
 
@@ -128,13 +149,19 @@ No C++ files or other crates were touched. The port is safe Rust with no
 - Wrapper re-export on decode (writing `.wv` files): the decoder only
   retrieves stored wrapper bytes (below); it never emits WavPack data.
 - `WavpackGetTagItem*` C buffer semantics (`tag_utils.c`, absent from the
-  vendored tree): exposed as slices instead (see Supported). Likewise
-  `WavpackSeekTrailingWrapper` is unneeded here: the trailer is collected
-  at open (see above).
+  vendored tree): exposed as slices instead (see Supported).
+- Encoder-side API (`WavpackOpenFileOutput`, `WavpackSetConfiguration*`,
+  `WavpackPackSamples`, `WavpackGetEncodedNoise`,
+  `WavpackUpdateNumSamples`, `WavpackGetWrapperLocation`,
+  `WavpackOpenRawDecoder`, tag editing `WavpackAppendTagItem` /
+  `WavpackDeleteTagItem` / `WavpackWriteTag`): their implementations
+  (`pack_utils.c`, `tag_utils.c`, the raw-decoder source) are not in the
+  vendored tree — only prototypes in `wavpack.h`/`wavpack_local.h` — so
+  there is nothing in-repo to port them from.
 
 ## Tests
 
-`cargo test -p lynx-codecs-c` -> **45 unit + 77 fixture tests, all passing**
+`cargo test -p lynx-codecs-c` -> **47 unit + 83 fixture tests, all passing**
 (16 of the fixture tests cover `seek_sample64`: fixed targets, random seek
 sequences (deterministic LCG) checked against sequential decoding and the
 reference `.raw` dumps, and position/progress invariants).
@@ -171,8 +198,16 @@ Also tested:
   headers, partial magic, zero-item bodies, ID3v1-only 128-byte files, and
   APE spans overlapping the ID3v1 region;
 - wrapper retrieval: `OPEN_WRAPPER` gating, byte-exact RIFF header from a
-  fixture, synthesized trailer + ALT gating, truncated trailing block,
+  fixture, synthesized trailer + ALT gating with C's timing (header at
+  open, trailer via `seek_trailing_wrapper` or on decoding into the
+  trailing block, position restored), truncated trailing block,
   and the full-buffer stop in the sample loop (16 MiB cap, strict `>=`);
+- close/free_tag: wrapper cleared, APE data released (header still
+  reports `valid_tag` per C), streams emptied, close callback fires
+  exactly once across explicit `close()` + drop (and on drop alone),
+  ID3 tag untouched by `free_tag`; `store_weight` exact values,
+  clipping and full `store∘restore` byte round-trip; `MODE_*` /
+  `WP_FORMAT_*` / `OPEN_*` constants matching `wavpack.h` and `mode()`;
   MD5 multi-entry (last wins) and bad-length entries ignored.
 - information getters: mode bits for fast/high/very-high/float/hybrid/DNS/DSD
   fixtures, channel masks and identities (mono/stereo/6-channel), ratio and

@@ -47,6 +47,32 @@ pub const QMODE_IGNORE_LENGTH: i32 = 0x800;
 pub const QMODE_RAW_PCM: i32 = 0x1000;
 pub const QMODE_EVEN_BYTE_DEPTH: i32 = 0x2000;
 
+/// `MODE_*` bits returned by `WavpackGetMode()` (`wavpack.h`).
+pub const MODE_WVC: i32 = 0x1;
+pub const MODE_LOSSLESS: i32 = 0x2;
+pub const MODE_HYBRID: i32 = 0x4;
+pub const MODE_FLOAT: i32 = 0x8;
+pub const MODE_VALID_TAG: i32 = 0x10;
+pub const MODE_HIGH: i32 = 0x20;
+pub const MODE_FAST: i32 = 0x40;
+pub const MODE_EXTRA: i32 = 0x80;
+pub const MODE_APETAG: i32 = 0x100;
+pub const MODE_SFX: i32 = 0x200;
+pub const MODE_VERY_HIGH: i32 = 0x400;
+pub const MODE_MD5: i32 = 0x800;
+pub const MODE_XMODE: i32 = 0x7000;
+pub const MODE_DNS: i32 = 0x8000;
+
+/// `WP_FORMAT_*` values returned by `WavpackGetFileFormat()` (`wavpack.h`).
+pub const WP_FORMAT_WAV: u8 = 0;
+pub const WP_FORMAT_W64: u8 = 1;
+pub const WP_FORMAT_CAF: u8 = 2;
+pub const WP_FORMAT_DFF: u8 = 3;
+pub const WP_FORMAT_DSF: u8 = 4;
+pub const WP_FORMAT_AIF: u8 = 5;
+
+/// `WAVPACK_MAX_CHANS`: max channels handled by the format and library.
+pub const WAVPACK_MAX_CHANS: i32 = 4096;
 /// `WAVPACK_MAX_CLI_CHANS`.
 pub const WAVPACK_MAX_CLI_CHANS: i32 = 256;
 /// `MAX_WAVPACK_SAMPLES`.
@@ -91,6 +117,27 @@ mod tests {
         assert_eq!(QMODE_EVEN_BYTE_DEPTH, 0x2000);
         assert_eq!(WAVPACK_MAX_CLI_CHANS, 256);
         assert_eq!(MAX_WAVPACK_SAMPLES, (1i64 << 40) - 257);
+        assert_eq!(MODE_WVC, 0x1);
+        assert_eq!(MODE_LOSSLESS, 0x2);
+        assert_eq!(MODE_HYBRID, 0x4);
+        assert_eq!(MODE_FLOAT, 0x8);
+        assert_eq!(MODE_VALID_TAG, 0x10);
+        assert_eq!(MODE_HIGH, 0x20);
+        assert_eq!(MODE_FAST, 0x40);
+        assert_eq!(MODE_EXTRA, 0x80);
+        assert_eq!(MODE_APETAG, 0x100);
+        assert_eq!(MODE_SFX, 0x200);
+        assert_eq!(MODE_VERY_HIGH, 0x400);
+        assert_eq!(MODE_MD5, 0x800);
+        assert_eq!(MODE_XMODE, 0x7000);
+        assert_eq!(MODE_DNS, 0x8000);
+        assert_eq!(WP_FORMAT_WAV, 0);
+        assert_eq!(WP_FORMAT_W64, 1);
+        assert_eq!(WP_FORMAT_CAF, 2);
+        assert_eq!(WP_FORMAT_DFF, 3);
+        assert_eq!(WP_FORMAT_DSF, 4);
+        assert_eq!(WP_FORMAT_AIF, 5);
+        assert_eq!(WAVPACK_MAX_CHANS, 4096);
     }
 
     #[test]

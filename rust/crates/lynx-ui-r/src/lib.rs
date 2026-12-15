@@ -1,6 +1,7 @@
 //! Port of the corresponding LYNX SHARE C++ sources. See ../PORTING.md.
 
 pub mod activity_light;
+pub mod chord_lane_ops;
 pub mod drum_banks;
 pub mod drum_controls;
 pub mod drum_param_ranges;

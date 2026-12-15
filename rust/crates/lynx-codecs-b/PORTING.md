@@ -37,11 +37,18 @@ first link's rate/channels/bitrates/comment once headers parse, plus stb
 `get_info`'s `max_frame_size` (`blocksize_1 >> 1`) and
 `temp_memory_required` (stb's pure formula over the setup data:
 `max(blocksize_1 * 2, channels * (ptr + max_part_read * ptr))` with
-begin/end clamped to `blocksize_1/2`). stb's `setup_memory_required` /
-`setup_temp_memory_required` are deliberately not ported: they sum the
-sizes of stb's own C allocation calls (its struct layouts) to size a
-caller-supplied stb alloc buffer, which this safe-Rust port never
-needs. `sample_offset()` is
+begin/end clamped to `blocksize_1/2`), `setup_memory_required` (the
+8-rounded sum of stb's `setup_malloc` sizes over the comment,
+codebooks, floors, residues, mappings, decode buffers, MDCT tables
+and the `stb_vorbis` state struct, with the C struct sizes reproduced
+from their field layouts at the host pointer size — sizes verified
+against the compiled C `sizeof`s on LP64) and
+`setup_temp_memory_required` (the max of stb's two recorded
+setup-temp sites: a sparse codebook converted to dense records its
+entry count, a book left sparse records
+`entries + 8 * sorted_entries`). Nothing here sizes a caller buffer;
+the fields are carried for `get_info` parity with the C decoder.
+`sample_offset()` is
 `stb_vorbis_get_sample_offset` in push mode: `None` before the first audio
 frame and after a flush until resync delivers again, then the samples
 delivered since the current link's setup (restarting per link; stb
@@ -60,12 +67,19 @@ included. Shorts: `float_to_short` is stb's fast magic-number conversion
 `convert_short_planar`/`_interleaved` apply stb's channel coercion
 (mono = sum all, stereo = L/R position sums, otherwise copy + zero-pad),
 `read_samples_short_interleaved` spans frames, `decode_memory_short` is
-whole-buffer native-channel shorts. One deviation: stb's interleaved mono
+whole-buffer native-channel shorts (first link only, like stb's
+pull-based `decode_memory`). Push-mode calls to the pull-only
+`stream_length_*` / `seek*` surface fail with `InvalidApiMixing`, as
+stb's guards do. One deviation: stb's interleaved mono
 asserts/stereo-writes into a 1-channel buffer; here it sums, per stb's docs
 and planar path.
 
 Pull (`PullDecoder`): `open_memory(bytes)` / `open_section(bytes, offset,
-len)` (clamped to the slice, positions section-relative). First logical
+len)` (clamped to the slice, positions section-relative) /
+`try_open_filename(path)` (whole-file read; `FileOpenFailure` when the
+path cannot be read, as stb's `fopen` failure) plus
+`decode_filename_short(path)` (`stb_vorbis_decode_filename`;
+channels/rate/shorts, specific `StbError` instead of stb's -1). First logical
 link only, like stb pull (stops at its EOS — chained links are *not*
 decoded, unlike [`crate::decode`]); the first packet is pumped empty at
 open, so `get_frame_float` starts with real samples. Frames are decoded
@@ -73,12 +87,19 @@ eagerly (the input is whole-buffer by definition here) and reads run over a
 cursor: `get_frame_float`, `get_samples_float[_interleaved]` (no coercion:
 copy + zero-fill), `get_frame_short[_interleaved]` (whole frame, truncated
 to the caller's max), `get_samples_short[_interleaved]` (spanning frames,
-with coercion). `seek_frame(s)` lands on the frame containing `s`,
-`seek(s)` on `s` exactly, `seek_start()` = `seek(0)`; past-end seeks return
-false positioned at end (`seek(length)` itself succeeds at end).
+with coercion). `seek_frame(s)` lands on the frame containing `s`
+(`seek_frame(length)` lands on the last frame, as stb's linear search
+does), `seek(s)` on `s` exactly; failed seeks — past the length
+(`SeekInvalid`) or with no known length (`SeekWithoutLength`) — return
+false with the cursor untouched, as stb's early returns do.
+`seek_start()` rewinds to the pumped first packet without consulting
+the length (false, and no error set, when there is no audio packet).
 `sample_offset()` is the next sample's absolute position;
-`stream_length_in_samples()` is the first link's total (its last granule
-for well-formed streams). `file_offset()` is stb's `get_file_offset` over
+`stream_length_in_samples()` is stb's granule length: the first link's
+EOS-page granule (saturating to `0xfffffffe` above 32 bits), 0 with
+`CantFindLastPage` set on the first computation when no such granule
+can be found, and the decoded total only insofar as the two agree on
+well-formed streams. `file_offset()` is stb's `get_file_offset` over
 the slice (section-relative for `open_section`): the byte offset just
 past the last packet the cursor consumed — at open, the first audio
 packet stb pumps; `seek_frame` leaves it past the pumped previous
@@ -193,6 +214,12 @@ the specification. Both implement the Vorbis specification, but:
 - `tests/decode.rs`: `PushInfo::max_frame_size` vs each fixture's id-header
   blocksize byte (stb `get_info`), `temp_memory_required` = 2048 on all
   fixtures (blocksize_1 1024 → imdct branch),
+- `tests/decode.rs`: `setup_memory_required` / `setup_temp_memory_required`
+  vs the compiled C decoder's `stb_vorbis_get_info` on the fixtures
+  (tone 148040/7209, mono & long 169600/128; floor0 has no C oracle —
+  stb refuses it — so push/pull agreement only), plus `src/vorbis.rs`
+  unit tests for the C struct sizes, the 8-rounding and the two
+  sparse-codebook temp branches,
 - `tests/decode.rs`: `open_pushdata` consumed count vs setup packet end,
   truncated blocks → `NeedMoreData`, invalid headers → stb codes, frames
   after open equal whole-buffer decode; push `sample_offset` tracking delivered
@@ -200,6 +227,18 @@ the specification. Both implement the Vorbis specification, but:
 - `tests/decode.rs`: pull `file_offset` vs packet end offsets derived from
   the fixture page/segment layout (open pump, frame reads, seek_frame/seek,
   section-relative), push `file_offset` = 0.
+- `tests/decode.rs`: push `stream_length_*`/`seek*` ->
+  `InvalidApiMixing`; pull `try_open_filename` / `decode_filename_short`
+  (fixture equality with `decode_memory_short`, `FileOpenFailure` on a
+  missing path, header error on a readable garbage file);
+  `decode_memory_short` first-link-only on chained input.
+- `tests/decode.rs`: pull granule `stream_length_in_samples` and seek
+  errors vs the compiled C decoder (seek_frame(length) on the last
+  frame, `SeekInvalid` past the end with the cursor kept,
+  `CantFindLastPage`/`SeekWithoutLength` on headers-only and
+  granule=-1 streams, `seek_start` without a length); skeleton
+  first packet (`fishead\0`, 64 bytes) -> `OggSkeletonNotSupported`
+  in both pull and push opens.
 - `tests/decode.rs`: `StbError` codes vs the C enum; pull `try_open_*`
   header failures (truncated, channel count 0/17, blocksize logs, framing
   bit, packet types, comment framing, setup type) mapped to stb's codes;

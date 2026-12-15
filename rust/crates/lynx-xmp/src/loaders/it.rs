@@ -239,6 +239,27 @@ fn itsex16(data: &[u8], len: usize, it215: bool) -> Option<Vec<i16>> {
     Some(out)
 }
 
+/// One IT MIDI macro string: bytes up to the first NUL (the C loader also
+/// forces index 31 to NUL, so at most 31 chars survive).
+fn macro_str(b: &[u8], o: usize) -> Vec<u8> {
+    let slice = b.get(o..o + 31).unwrap_or(&[]);
+    let n = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    slice[..n].to_vec()
+}
+
+fn parse_midi_config(b: &[u8], mut pos: usize) -> Option<MidiConfig> {
+    let mut cfg = MidiConfig::default();
+    for m in cfg.param.iter_mut() {
+        *m = macro_str(b, pos);
+        pos += 32;
+    }
+    for m in cfg.fixed.iter_mut() {
+        *m = macro_str(b, pos);
+        pos += 32;
+    }
+    Some(cfg)
+}
+
 // --- loader ------------------------------------------------------------------------------------
 
 pub fn load(b: &[u8]) -> Option<Module> {
@@ -278,9 +299,6 @@ pub fn load(b: &[u8]) -> Option<Module> {
     }
 
     let mut pos = 192;
-    if special & 1 != 0 {
-        pos += u16le(b, 54) as usize;
-    }
     m.ord = Vec::new();
     for _ in 0..ordnum {
         let o = b.get(pos).copied().unwrap_or(0xff);
@@ -299,6 +317,21 @@ pub fn load(b: &[u8]) -> Option<Module> {
     let smp_ptr: Vec<usize> = (0..smpnum).map(|i| u32le(b, pos + i * 4) as usize).collect();
     pos += smpnum * 4;
     let pat_ptr: Vec<usize> = (0..patnum).map(|i| u32le(b, pos + i * 4) as usize).collect();
+    pos += patnum * 4;
+    // Edit history (special & IT_EDIT_HISTORY): a u16 count of 8-byte
+    // records follows the pointer arrays (it_load.c).
+    if special & 0x02 != 0 {
+        let skip = u16le(b, pos) as usize * 8;
+        pos += 2 + skip;
+    }
+    // MIDI macro configuration (flags & IT_MIDI_CONFIG or special &
+    // IT_SPEC_MIDICFG): 9 skipped global macros, 16 SFx (parameterized)
+    // macros, then 128 Zxx (fixed) macros, 32 bytes each.
+    if flags & 0x80 != 0 || special & 0x08 != 0 {
+        if let Some(cfg) = parse_midi_config(b, pos + 9 * 32) {
+            m.midi = Some(cfg);
+        }
+    }
 
     // samples
     for (si, &sp) in smp_ptr.iter().enumerate() {

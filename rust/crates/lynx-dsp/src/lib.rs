@@ -4,8 +4,11 @@
 //! headers (`biquad`, `dither`) and snake_case of the file stem otherwise.
 
 pub mod aether;
+pub mod api560;
 pub mod anvil_bus;
 pub mod apex_limiter;
+pub mod bass_harmonics;
+pub mod buscomp2500;
 pub mod biquad;
 pub mod block_convolver;
 pub mod complex;
@@ -31,6 +34,7 @@ pub mod fruity_dynamics;
 pub mod fruity_multiband;
 pub mod fruity_phaser;
 pub mod freq_shifter_fl;
+pub mod frequency_splitter;
 pub mod glow;
 pub mod half_band_block;
 pub mod harmonia;
@@ -41,6 +45,7 @@ pub mod kilohearts_dsp;
 pub mod layout_style;
 pub mod limiter_law;
 pub mod loudness;
+pub mod low_lifter_fl;
 pub mod love_philter;
 pub mod lr_crossover;
 pub mod meter_ballistics;
@@ -66,6 +71,7 @@ pub mod ren_dynamics;
 pub mod soft_clip;
 pub mod soundboard;
 pub mod space_verb;
+pub mod spreader_engine;
 pub mod spectral_core;
 pub mod strike_shaper;
 pub mod timeprism;

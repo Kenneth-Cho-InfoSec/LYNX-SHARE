@@ -56,8 +56,9 @@ unwraps Ogg-encapsulated FLAC (RFC 5334: Ogg pages and lacing to packets, the
   frame CRC-16;
 - subframes: constant, verbatim, fixed predictor orders 0–4, LPC orders 1–32
   (with negative shifts rejected as dr_flac does), wasted bits;
-- Rice and Rice2 residual partitions, partition-order validation, escape
-  partitions with raw residual bits;
+- Rice and Rice2 residual partitions, partition-order validation (an order
+  above 8 is refused, as dr_flac/spec require), escape partitions with raw
+  residual bits;
 - stereo decorrelation (left/side, right/side, mid/side);
 - the STREAMINFO MD5 (implemented here, checked against RFC 1321 vectors).
 
@@ -74,7 +75,13 @@ are refused). Further direct tests: every subframe type with and without
 wasted bits (constant, verbatim, fixed orders 0/1, LPC order 1) and their
 refusals, UTF-8 frame numbers (1–7 bytes, malformed), and SEEKTABLE /
 APPLICATION / CUE SHEET / unknown metadata blocks skipped like dr_flac.
-Frame header code 1/2/6/7/8 and sample-rate codes 0/9/12/13/14 are exercised
+ID3v2 tags before the stream are skipped like dr_flac's open (synch-safe
+size, +10 for a footer flag, in a loop), the first metadata block must be a
+34-byte STREAMINFO in strict mode, and frame headers resync like dr_flac's:
+junk between frames and frames with an invalid header or CRC-8 are skipped
+by searching for the next sync code, while a damaged frame whose header was
+valid (channel-count mismatch, subframe error, CRC-16) still fails the
+decode. Frame header code 1/2/6/7/8 and sample-rate codes 0/9/12/13/14 are exercised
 with mono, independent stereo and the three stereo decorrelation assignments
 (8/9/10); Rice parameters 0–2, the escape code, partition orders and their
 refusals are tested directly. Every bit depth dr_flac takes (8/12/16/20/24/32)
@@ -116,7 +123,14 @@ dependency). The Rust module keeps the wrapper's semantics exactly:
 - `OPEN_NORMALIZE | OPEN_2CH_MAX`, 1..=2 channels, positive sample count up to
   2^31, sample rate ≥ 1000, 1..=32 bits;
 - integers scaled by `1/2^(bits-1)`, float data reinterpreted bit-for-bit,
-  non-finite samples replaced by zero, channels truncated to the decoded count.
+  non-finite samples replaced by zero, channels truncated to the decoded count;
+- the wrapper's in-memory stream callbacks as `MemoryReader` (`read_bytes`,
+  `get_pos`, clamped `set_pos_abs`/`set_pos_rel` with the stdio `SEEK_*`
+  values, `push_back_byte` stepping one byte back and returning `EOF` at 0,
+  `get_length`, `can_seek`), ported callback for callback including the
+  pushed-byte quirk (the byte is not stored; the next read re-reads data).
+  `lynx-codecs-c` reads the slice directly, so this is the reader logic as
+  its own tested unit rather than part of `decode_wavpack`.
 
 Tests: exact PCM against `wvunpack --raw` references for 16-bit stereo/mono,
 24-bit, 32-bit float and hybrid-lossy fixtures; invalid input; truncation and
@@ -130,6 +144,9 @@ pure Rust Vorbis decoder, path dependency). It keeps the C++ API and semantics:
 - `is_ogg_wav` scans RIFF chunks and accepts FL's Ogg Vorbis format tags
   `0x674F`, `0x6750`, `0x6751` (bounded: a bogus chunk size cannot loop);
 - `is_ogg_stream` checks the `OggS` capture pattern;
+- `length_hint` ports `lengthHint`: the last Ogg page's granule position
+  (0 for −1 or > 24 h at 384 kHz), with the C++ scan bounds (starts at
+  `len - 27` pre-decremented, first match from the end wins);
 - `decode` returns `Decoded { sample_rate, channels, data }`, only mono/stereo,
   and the underlying decoder implements the same full-file page scan, serial
   selection, hole skipping, first-EOS end and chained-stream behaviour as the
@@ -154,12 +171,17 @@ lying fmt size, a bogus huge chunk size, no fmt, non-RIFF/WAVE).
 header scan for frame count, constant/mixed bitrate, sample rate, and
 channels), `plain_ascii`, and the decisions `Mp3Encoder::open` makes before
 calling LAME — `encoder_config`/`EncoderConfig` (channels normalised to
-`1` only for exactly one input channel, else `2`; quality 2; VBR tag off;
+`1` only for exactly one input channel, else `2`, and `mode`
+`Mono`/`JointStereo` from that; quality 2; VBR tag off;
 each ID3 title/artist field kept only when non-empty plain ASCII, judged
-individually, with `writes_id3` when either survives), the two `open` error
-strings, and the `encode`/`finish` output-room sizing and bookkeeping
-(`encode_capacity`, `finish_capacity`, `encode_output`, `finish_output`: the
-LAME call is the caller's closure; a negative count keeps none of the room).
+individually, with `writes_id3` when either survives), `open_encoder`
+(`open`'s control flow over caller-supplied `lame_init`/`lame_init_params`
+closures, with the two `open` error strings), and the
+`encode`/`finish` output-room sizing and bookkeeping
+(`encode_capacity`, `finish_capacity`, `encode_output`, `finish_output`,
+and `encode_block`/`EncoderConfig::right_channel`, which make `encode`'s
+mono choice `channels == 1 ? left : right`: the LAME call is the caller's
+closure; a negative count keeps none of the room).
 The `Mp3Encoder` class itself wraps `libmp3lame`
 (`third_party/lame`) and is not ported in this pure-Rust crate; whether LAME
 accepts a rate/kbps pair (`lame_init_params`) is therefore not decided here
@@ -167,5 +189,5 @@ either.
 
 ## Test count
 
-`cargo test -p lynx-codecs`: **84 unit tests, all passing** (0 failed, 0
+`cargo test -p lynx-codecs`: **96 unit tests, all passing** (0 failed, 0
 ignored); doc-tests: 0.

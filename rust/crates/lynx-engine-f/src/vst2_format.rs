@@ -195,6 +195,61 @@ pub fn effect_is_instrument(info: &EffectInfo, plug_category: i32) -> bool {
     info.flags & FLAG_IS_SYNTH != 0 || plug_category == CATEGORY_SYNTH
 }
 
+/// JUCE `AudioChannelSet::mono ()` / `::stereo ()`: the only layouts `busesFor` builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelSet {
+    Mono,
+    Stereo,
+}
+
+impl ChannelSet {
+    pub fn channel_count(self) -> i32 {
+        match self {
+            ChannelSet::Mono => 1,
+            ChannelSet::Stereo => 2,
+        }
+    }
+}
+
+/// One bus of `busesFor`: its name, direction, channel layout and whether it starts active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bus {
+    pub name: String,
+    pub is_input: bool,
+    pub channel_set: ChannelSet,
+    pub active: bool,
+}
+
+/// `Vst2Instance::busesFor (e, instrument)`: a non-instrument's inputs in stereo pairs (the main
+/// bus always on, the second pair being the sidechain LYNX feeds), then its outputs the same way
+/// (the main bus always on, the later pairs as the plugin flags their pins). A layout is stereo
+/// when at least two channels remain, mono otherwise. `pin` answers a pin's properties
+/// (`pin_name`'s input: `None` when the plugin does not answer).
+pub fn buses_for(info: &EffectInfo, instrument: bool, pin: impl Fn(i32, bool) -> Option<PinProperties>) -> Vec<Bus> {
+    fn set(channels: i32) -> ChannelSet {
+        if channels >= 2 { ChannelSet::Stereo } else { ChannelSet::Mono }
+    }
+    let mut buses = Vec::new();
+    if !instrument && info.num_inputs > 0 {
+        buses.push(Bus { name: pin_name(0, true, pin(0, true)).0, is_input: true, channel_set: set(info.num_inputs), active: true });
+        let mut ch = 2;
+        while ch < info.num_inputs {
+            buses.push(Bus { name: pin_name(ch, true, pin(ch, true)).0, is_input: true, channel_set: set(info.num_inputs - ch), active: true });
+            ch += 2;
+        }
+    }
+    if info.num_outputs > 0 {
+        buses.push(Bus { name: pin_name(0, false, pin(0, false)).0, is_input: false, channel_set: set(info.num_outputs), active: true });
+        let mut ch = 2;
+        while ch < info.num_outputs {
+            let (name, active) = pin_name(ch, false, pin(ch, false));
+            buses.push(Bus { name, is_input: false, channel_set: set(info.num_outputs - ch), active });
+            ch += 2;
+        }
+    }
+    buses
+}
+
 /// LYNX's plugin description fields for a scanned VST2.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DescribedPlugin {
@@ -215,6 +270,21 @@ pub struct DescribedPlugin {
 }
 
 pub const FORMAT_NAME: &str = "VST";
+
+/// `Vst2PluginFormat::canScanForPlugins`.
+pub fn can_scan_for_plugins() -> bool {
+    true
+}
+
+/// `Vst2PluginFormat::isTrivialToScan`: scanning a VST2 needs the module loaded, so never trivial.
+pub fn is_trivial_to_scan() -> bool {
+    false
+}
+
+/// `Vst2PluginFormat::requiresUnblockedMessageThreadDuringCreation`.
+pub fn requires_unblocked_message_thread_during_creation() -> bool {
+    false
+}
 
 /// `describe`: the effect's own name (or the shell sub-plugin's), else its product name, else the file name.
 pub fn describe(info: &EffectInfo, names: &EffectNames, file: &str, shell_name: &str, shared: bool) -> DescribedPlugin {
@@ -372,6 +442,182 @@ pub fn default_locations(platform: Platform, global_applications: &str, home: &s
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The instance: programs, tail and capabilities (`getNumPrograms` / `getCurrentProgram` /
+// `setCurrentProgram` / `getProgramName` / `getTailLengthSeconds` / `acceptsMidi` /
+// `producesMidi` / `hasEditor`, and the host callback's process level)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `getTailLengthSeconds`: the tail in samples over the rate, but only past one sample
+/// (`samples > 1`) and at a positive rate; 0 otherwise.
+pub fn tail_length_seconds(samples: isize, rate: f64) -> f64 {
+    if samples > 1 && rate > 0.0 {
+        samples as f64 / rate
+    } else {
+        0.0
+    }
+}
+
+/// `getNumPrograms`: at least one program, even when the plugin reports none.
+pub fn num_programs(reported: i32) -> i32 {
+    reported.max(1)
+}
+
+/// `hasEditor`: the `effFlagsHasEditor` flag.
+pub fn has_editor(flags: i32) -> bool {
+    flags & FLAG_HAS_EDITOR != 0
+}
+
+/// `acceptsMidi`: only an instrument takes MIDI in.
+pub fn accepts_midi(is_instrument: bool) -> bool {
+    is_instrument
+}
+
+/// `producesMidi`: whether the plugin asked to send MIDI (`sendsMidi`).
+pub fn produces_midi(sends_midi: bool) -> bool {
+    sends_midi
+}
+
+/// `getCurrentProgram`: the dispatcher's answer, unclamped.
+pub fn current_program(effect: &mut impl Vst2Effect) -> i32 {
+    effect.dispatcher(opcode::GET_PROGRAM, 0, 0) as i32
+}
+
+/// `setCurrentProgram`: dispatched only inside the reported program range (the C++ then refreshes
+/// its parameters; `true` says it dispatched). `changeProgramName` is a no-op there.
+pub fn set_current_program(effect: &mut impl Vst2Effect, index: i32) -> bool {
+    if index >= 0 && index < effect.info().num_programs {
+        effect.dispatcher(opcode::SET_PROGRAM, index, 0);
+        true
+    } else {
+        false
+    }
+}
+
+/// `getProgramName`: the indexed name when the plugin answers it; else, for the current program
+/// only, the plain program name; else nothing.
+pub fn program_name(effect: &mut impl Vst2Effect, index: i32) -> String {
+    if let Some(text) = effect.dispatcher_program_name(opcode::GET_PROGRAM_NAME_INDEXED, index) {
+        return text;
+    }
+    if index == current_program(effect) {
+        effect.dispatcher_text(opcode::GET_PROGRAM_NAME, index)
+    } else {
+        String::new()
+    }
+}
+
+/// The host callback's `audioMasterGetCurrentProcessLevel`: on the audio thread 4 offline / 2
+/// realtime, elsewhere 1 (the message thread).
+pub fn current_process_level(on_audio_thread: bool, non_realtime: bool) -> i32 {
+    if on_audio_thread {
+        if non_realtime { 4 } else { 2 }
+    } else {
+        1
+    }
+}
+
+/// `abi::transportChanged`.
+pub const TIME_TRANSPORT_CHANGED: i32 = 1;
+/// `abi::transportPlaying`.
+pub const TIME_TRANSPORT_PLAYING: i32 = 2;
+/// `abi::ppqValid`.
+pub const TIME_PPQ_VALID: i32 = 1 << 9;
+/// `abi::tempoValid`.
+pub const TIME_TEMPO_VALID: i32 = 1 << 10;
+/// `abi::barsValid`.
+pub const TIME_BARS_VALID: i32 = 1 << 11;
+/// `abi::timeSigValid`.
+pub const TIME_SIG_VALID: i32 = 1 << 13;
+
+/// `abi::TimeInfo`: what `audioMasterGetTime` hands the plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimeInfo {
+    pub sample_pos: f64,
+    pub sample_rate: f64,
+    pub nano_seconds: f64,
+    pub ppq_pos: f64,
+    pub tempo: f64,
+    pub bar_start_pos: f64,
+    pub cycle_start_pos: f64,
+    pub cycle_end_pos: f64,
+    pub time_sig_numerator: i32,
+    pub time_sig_denominator: i32,
+    pub smpte_offset: i32,
+    pub smpte_frame_rate: i32,
+    pub samples_to_next_clock: i32,
+    pub flags: i32,
+}
+
+/// What JUCE's play head reports for `updateTimeInfo` (`None` fields: the `Optional`s are empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlayPosition {
+    pub bpm: Option<f64>,
+    pub time_in_samples: Option<i64>,
+    pub ppq: Option<f64>,
+    pub ppq_of_last_bar_start: Option<f64>,
+    pub time_signature: Option<(i32, i32)>,
+    pub is_playing: bool,
+}
+
+/// `updateTimeInfo`: 120 bpm and 4/4 (both flagged valid) at the instance's rate until a position
+/// says otherwise; the position's tempo / sample position / ppq / bar start / signature replace
+/// them (ppq and bar start flag themselves valid), playing flags itself, and a playing change
+/// flags `transportChanged`. Returns the info and the new `wasPlaying` to store back.
+pub fn update_time_info(rate: f64, position: Option<&PlayPosition>, was_playing: bool) -> (TimeInfo, bool) {
+    let mut info = TimeInfo { sample_rate: rate, tempo: 120.0, time_sig_numerator: 4, time_sig_denominator: 4, flags: TIME_TEMPO_VALID | TIME_SIG_VALID, ..TimeInfo::default() };
+    let mut was_playing = was_playing;
+    if let Some(pos) = position {
+        if let Some(bpm) = pos.bpm {
+            info.tempo = bpm;
+        }
+        if let Some(samples) = pos.time_in_samples {
+            info.sample_pos = samples as f64;
+        }
+        if let Some(ppq) = pos.ppq {
+            info.ppq_pos = ppq;
+            info.flags |= TIME_PPQ_VALID;
+        }
+        if let Some(bar) = pos.ppq_of_last_bar_start {
+            info.bar_start_pos = bar;
+            info.flags |= TIME_BARS_VALID;
+        }
+        if let Some((numerator, denominator)) = pos.time_signature {
+            info.time_sig_numerator = numerator;
+            info.time_sig_denominator = denominator;
+        }
+        if pos.is_playing {
+            info.flags |= TIME_TRANSPORT_PLAYING;
+        }
+        if pos.is_playing != was_playing {
+            info.flags |= TIME_TRANSPORT_CHANGED;
+        }
+        was_playing = pos.is_playing;
+    }
+    (info, was_playing)
+}
+
+/// `audioMasterHostProcessEvents` (round 190ks): the plugin's sent events worth keeping for the
+/// next block's output — MIDI ones (`type == 1`; SysEx is not passed on), only when the plugin
+/// may send MIDI (`sendsMidi`) and a non-null entry, up to the `room` left in the sent ring.
+pub fn collect_sent_events(sends_midi: bool, offered: &[Option<MidiEvent>], room: usize) -> Vec<MidiEvent> {
+    if !sends_midi {
+        return Vec::new();
+    }
+    offered.iter().filter_map(|e| e.clone()).filter(|e| e.event_type == 1).take(room).collect()
+}
+
+/// The sent event as the block's outgoing MIDI (round 190ks): channel-voice statuses only
+/// (0x80..0xf0), trimmed to the message length, at the delta clamped into the block.
+pub fn sent_event_to_midi(event: &MidiEvent, frames: i32) -> Option<(Vec<u8>, i32)> {
+    let status = event.data[0];
+    if !(0x80..0xf0).contains(&status) {
+        return None;
+    }
+    let len = crate::clap_format::midi_message_length(status);
+    Some((event.data[..len].to_vec(), event.delta_frames.clamp(0, (frames - 1).max(0))))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The instance: parameters and wrapper state
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -391,6 +637,89 @@ pub trait Vst2Effect {
     fn set_parameter(&mut self, index: i32, value: f32);
     /// `effCanDo` for a string (`sendVstMidiEvent`, ...).
     fn can_do(&mut self, what: &str) -> bool;
+    /// `effGetProgramNameIndexed` / `effGetProgramName` with its success flag: `Some (text)` when
+    /// the dispatcher answered, `None` when it returned 0. The default reads it as text.
+    fn dispatcher_program_name(&mut self, opcode: i32, index: i32) -> Option<String> {
+        Some(self.dispatcher_text(opcode, index))
+    }
+}
+
+/// `Vst2Parameter`: one parameter of a hosted VST2, with LYNX's text and value rules. The plugin's
+/// `getParameter` / `setParameter` calls are the caller's (`Vst2Effect::parameter` /
+/// `set_parameter`): `set_value` returns the `(index, value)` to forward, exactly as the C++ stores
+/// the value unclamped and then calls `setParameter` when the pointer is present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Vst2Parameter {
+    pub index: i32,
+    pub name: String,
+    pub label: String,
+    value: f32,
+    default_value: f32,
+}
+
+impl Vst2Parameter {
+    /// `Vst2Parameter (e, i, n, l)`: the current value is `e->getParameter (e, i)` (0 when the
+    /// plugin has none), and the default is that same reading.
+    pub fn new(index: i32, name: &str, label: &str, initial: Option<f32>) -> Self {
+        let value = initial.unwrap_or(0.0);
+        Self { index, name: name.to_string(), label: label.to_string(), value, default_value: value }
+    }
+
+    /// `getParameterID`: the index as a decimal string.
+    pub fn parameter_id(&self) -> String {
+        self.index.to_string()
+    }
+    /// `getValue`.
+    pub fn value(&self) -> f32 {
+        self.value
+    }
+    /// `setValue`: stores `v` as-is; the caller forwards `(index, v)` to the plugin's
+    /// `setParameter` when it has one.
+    pub fn set_value(&mut self, v: f32) -> (i32, f32) {
+        self.value = v;
+        (self.index, v)
+    }
+    /// `getDefaultValue` (the value read at construction).
+    pub fn default_value(&self) -> f32 {
+        self.default_value
+    }
+    /// `getName (maximumLength)`.
+    pub fn truncated_name(&self, maximum_length: i32) -> String {
+        crate::prefix_chars(&self.name, maximum_length)
+    }
+    /// `getLabel`.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    /// `getValueForText`: the text's numeric prefix (`getFloatValue`), clamped to 0..1.
+    pub fn value_for_text(&self, text: &str) -> f32 {
+        (crate::juce_double_value(text) as f32).clamp(0.0, 1.0)
+    }
+    /// `getText`: the plugin formats its current value only (`display` is the pair of
+    /// `effGetParamDisplay` / `effGetParamLabel` dispatcher texts, asked on the message thread when
+    /// `v` is the stored value to within 1e-6); a non-empty display, with its unit, truncated to
+    /// `length`. Anything else is `String (v, 3)` truncated to `length`.
+    pub fn text(&self, v: f32, length: i32, on_message_thread: bool, mut display: impl FnOnce() -> (String, String)) -> String {
+        if on_message_thread && (v - self.value).abs() < 1.0e-6f32 {
+            let (text, unit) = display();
+            if !text.is_empty() {
+                let joined = if unit.is_empty() { text } else { format!("{text} {unit}") };
+                return crate::prefix_chars(&joined, length);
+            }
+        }
+        crate::prefix_chars(&format!("{v:.3}"), length)
+    }
+    /// `setFromPlugin`.
+    pub fn set_from_plugin(&mut self, v: f32) {
+        self.value = v;
+    }
+    /// `refresh`: re-reads the plugin's value; a plugin with no `getParameter` (`None`) leaves the
+    /// stored value alone.
+    pub fn refresh_from(&mut self, fresh: Option<f32>) {
+        if let Some(v) = fresh {
+            self.value = v;
+        }
+    }
 }
 
 /// FL's wrapper VST2 state, as `lynx-core-d`'s `flwrapper` parses and writes it.
@@ -541,6 +870,8 @@ mod tests {
         chunk: Option<Vec<u8>>,
         calls: Vec<String>,
         set_params: Vec<(i32, f32)>,
+        program_name_answer: Option<String>,
+        current_program: i32,
     }
     impl Fake {
         fn new() -> Self {
@@ -556,7 +887,7 @@ mod tests {
         }
         fn dispatcher(&mut self, opcode: i32, index: i32, value: isize) -> isize {
             self.calls.push(format!("{opcode}:{index}:{value}"));
-            if opcode == opcode::GET_PROGRAM { 0 } else { 0 }
+            if opcode == opcode::GET_PROGRAM { self.current_program as isize } else { 0 }
         }
         fn get_chunk(&mut self, program: bool) -> Option<Vec<u8>> {
             self.calls.push(format!("getChunk:{program}"));
@@ -573,6 +904,10 @@ mod tests {
         }
         fn can_do(&mut self, what: &str) -> bool {
             what == "sendVstMidiEvent"
+        }
+        fn dispatcher_program_name(&mut self, opcode: i32, index: i32) -> Option<String> {
+            let _ = (opcode, index);
+            self.program_name_answer.clone()
         }
     }
 
@@ -726,6 +1061,189 @@ mod tests {
         let all = WrappedState { flags: 1, params: vec![0.1, 0.2, 0.3, 0.4], ..params.clone() };
         restore_wrapped_state(&mut effect, &all);
         assert_eq!(effect.set_params, vec![(0, 0.1), (1, 0.2), (0, 0.3), (1, 0.4)]);
+    }
+
+    #[test]
+    fn vst2_parameter_values_names_and_text() {
+        // Vst2Parameter (e, i, n, l): value and default are the construction reading.
+        let mut p = Vst2Parameter::new(3, "Cutoff Frequency", "Hz", Some(0.25));
+        assert_eq!(p.parameter_id(), "3");
+        assert_eq!(p.value(), 0.25);
+        assert_eq!(p.default_value(), 0.25);
+        assert_eq!(p.label(), "Hz");
+        assert_eq!(p.truncated_name(6), "Cutoff");
+        assert_eq!(p.truncated_name(0), "");
+        assert_eq!(p.truncated_name(-1), "");
+        // No getParameter: 0.
+        let none = Vst2Parameter::new(0, "Gain", "", None);
+        assert_eq!(none.value(), 0.0);
+        assert_eq!(none.default_value(), 0.0);
+
+        // setValue stores unclamped and hands (index, value) to setParameter.
+        assert_eq!(p.set_value(1.5), (3, 1.5));
+        assert_eq!(p.value(), 1.5);
+        assert_eq!(p.default_value(), 0.25); // the default does not move
+        p.set_from_plugin(0.5);
+        assert_eq!(p.value(), 0.5);
+        p.refresh_from(Some(0.75));
+        assert_eq!(p.value(), 0.75);
+        p.refresh_from(None); // no getParameter: untouched
+        assert_eq!(p.value(), 0.75);
+
+        // getValueForText: getFloatValue's numeric prefix, clamped.
+        assert_eq!(p.value_for_text("0.5"), 0.5);
+        assert_eq!(p.value_for_text("2"), 1.0);
+        assert_eq!(p.value_for_text("-0.25"), 0.0);
+        assert_eq!(p.value_for_text("0.25 Hz"), 0.25);
+        assert_eq!(p.value_for_text("loud"), 0.0);
+    }
+
+    #[test]
+    fn vst2_parameter_text_prefers_the_plugins_own_formatting() {
+        let mut p = Vst2Parameter::new(1, "Level", "dB", Some(0.5));
+        // On the message thread at the current value: display + unit, truncated.
+        let text = p.text(0.5, 24, true, || ("-6.0".to_string(), "dB".to_string()));
+        assert_eq!(text, "-6.0 dB");
+        let text = p.text(0.5, 4, true, || ("-6.0".to_string(), "dB".to_string()));
+        assert_eq!(text, "-6.0");
+        // An empty display text falls back even on the message thread; an empty unit adds no space.
+        assert_eq!(p.text(0.5, 24, true, || (String::new(), "dB".to_string())), "0.500");
+        assert_eq!(p.text(0.5, 24, true, || ("half".to_string(), String::new())), "half");
+        // Off the message thread or at another value the plugin is not asked (String (v, 3)).
+        p.set_from_plugin(0.25);
+        assert_eq!(p.text(0.5, 24, true, || panic!("plugin asked at a stale value")), "0.500");
+        assert_eq!(p.text(0.25, 24, false, || panic!("plugin asked off the message thread")), "0.250");
+        // Within 1e-6 counts as current; past it does not.
+        assert_eq!(p.text(0.2500005, 24, true, || ("very close".to_string(), String::new())), "very close");
+        assert_eq!(p.text(0.25001, 24, true, || panic!("plugin asked past 1e-6")), "0.250");
+        // Truncation and the 3-decimal spelling of the fallback.
+        assert_eq!(p.text(1.0, 3, false, || panic!("plugin asked")), "1.0");
+        assert_eq!(p.text(0.123456, 24, false, || panic!("plugin asked")), "0.123");
+        assert_eq!(p.text(0.123456, 0, false, || panic!("plugin asked")), "");
+        assert_eq!(p.text(0.123456, -2, false, || panic!("plugin asked")), "");
+    }
+
+    #[test]
+    fn the_vst2_format_flags_match_the_cxx() {
+        // Vst2Format.h: can scan, not trivial, no unblocked message thread needed.
+        assert!(can_scan_for_plugins());
+        assert!(!is_trivial_to_scan());
+        assert!(!requires_unblocked_message_thread_during_creation());
+    }
+
+    #[test]
+    fn buses_pair_the_channels_and_take_the_pins_names_and_flags() {
+        let pin = |ch: i32, input: bool| match (input, ch) {
+            (true, 0) => Some(PinProperties { label: "In L/R".into(), active: false }),
+            (true, 2) => Some(PinProperties { label: "Side".into(), active: false }),
+            (false, 2) => Some(PinProperties { label: String::new(), active: false }),
+            _ => None,
+        };
+        // An effect with 3 in / 3 out: stereo main buses, mono second pairs (1 channel left).
+        let info = EffectInfo { num_inputs: 3, num_outputs: 3, ..effect_info() };
+        let buses = buses_for(&info, false, pin);
+        assert_eq!(buses.len(), 4);
+        assert_eq!(buses[0].name, "In L/R");
+        assert!(buses[0].is_input && buses[0].active); // input buses are always on
+        assert_eq!(buses[0].channel_set, ChannelSet::Stereo);
+        assert_eq!((buses[1].name.as_str(), buses[1].channel_set), ("Side", ChannelSet::Mono));
+        assert_eq!(buses[2].name, "Output 1"); // no answer for pin 0: fallback, on
+        assert!(buses[2].active && !buses[2].is_input);
+        assert_eq!(buses[3].name, "Output 2"); // empty label falls back; the pin's flag stands
+        assert!(!buses[3].active);
+        assert_eq!(buses[3].channel_set.channel_count(), 1);
+        // An instrument: no input buses at all, whatever it reports.
+        let synth = buses_for(&info, true, pin);
+        assert!(synth.iter().all(|b| !b.is_input));
+        assert_eq!(synth.len(), 2);
+        // Nothing reported: no buses. One channel: a mono main bus.
+        let silent = EffectInfo { num_inputs: 0, num_outputs: 0, ..effect_info() };
+        assert!(buses_for(&silent, false, pin).is_empty());
+        let mono = EffectInfo { num_inputs: 1, num_outputs: 1, ..effect_info() };
+        let buses = buses_for(&mono, false, pin);
+        assert_eq!(buses.iter().map(|b| b.channel_set).collect::<Vec<_>>(), vec![ChannelSet::Mono, ChannelSet::Mono]);
+    }
+
+    #[test]
+    fn programs_tail_and_capabilities_follow_the_cxx() {
+        assert_eq!(tail_length_seconds(4800, 48000.0), 0.1);
+        assert_eq!(tail_length_seconds(1, 48000.0), 0.0); // strictly past one sample
+        assert_eq!(tail_length_seconds(0, 48000.0), 0.0);
+        assert_eq!(tail_length_seconds(4800, 0.0), 0.0);
+        assert_eq!(tail_length_seconds(-5, 48000.0), 0.0);
+        assert_eq!(num_programs(0), 1);
+        assert_eq!(num_programs(-3), 1);
+        assert_eq!(num_programs(7), 7);
+        assert!(has_editor(FLAG_HAS_EDITOR | FLAG_CAN_REPLACING));
+        assert!(!has_editor(FLAG_CAN_REPLACING));
+        assert!(accepts_midi(true) && !accepts_midi(false));
+        assert!(produces_midi(true) && !produces_midi(false));
+        assert_eq!(current_process_level(true, true), 4);
+        assert_eq!(current_process_level(true, false), 2);
+        assert_eq!(current_process_level(false, true), 1);
+        assert_eq!(current_process_level(false, false), 1);
+
+        // Programs over the trait: dispatch inside the range only, names indexed-then-current.
+        let mut effect = Fake::new();
+        effect.program_name_answer = Some("Indexed".into());
+        effect.current_program = 1;
+        assert_eq!(program_name(&mut effect, 0), "Indexed");
+        effect.program_name_answer = None;
+        assert_eq!(program_name(&mut effect, 1), format!("{}:1", opcode::GET_PROGRAM_NAME));
+        assert_eq!(program_name(&mut effect, 0), "");
+        assert!(set_current_program(&mut effect, 1));
+        assert!(effect.calls.iter().any(|c| c == &format!("{}:1:0", opcode::SET_PROGRAM)));
+        let before = effect.calls.len();
+        assert!(!set_current_program(&mut effect, 2)); // 2 programs: index 2 is out
+        assert!(!set_current_program(&mut effect, -1));
+        assert_eq!(effect.calls.len(), before);
+    }
+
+    #[test]
+    fn time_info_defaults_and_follows_the_play_head() {
+        // No play head: the rate, 120 bpm and 4/4 (both valid), wasPlaying untouched.
+        let (info, was) = update_time_info(44100.0, None, true);
+        assert_eq!((info.sample_rate, info.tempo, info.time_sig_numerator, info.time_sig_denominator), (44100.0, 120.0, 4, 4));
+        assert_eq!(info.flags, TIME_TEMPO_VALID | TIME_SIG_VALID);
+        assert!(was);
+        // A position replaces what it reports and flags the rest valid.
+        let pos = PlayPosition { bpm: Some(90.0), time_in_samples: Some(48000), ppq: Some(4.0), ppq_of_last_bar_start: Some(3.0), time_signature: Some((3, 8)), is_playing: true };
+        let (info, was) = update_time_info(48000.0, Some(&pos), false);
+        assert_eq!(info.tempo, 90.0);
+        assert_eq!(info.sample_pos, 48000.0);
+        assert_eq!(info.ppq_pos, 4.0);
+        assert_eq!(info.bar_start_pos, 3.0);
+        assert_eq!((info.time_sig_numerator, info.time_sig_denominator), (3, 8));
+        assert!(info.flags & TIME_PPQ_VALID != 0 && info.flags & TIME_BARS_VALID != 0);
+        assert!(info.flags & TIME_TRANSPORT_PLAYING != 0 && info.flags & TIME_TRANSPORT_CHANGED != 0);
+        assert!(was);
+        // Still playing: no transport-changed flag the second block.
+        let (info, was) = update_time_info(48000.0, Some(&pos), was);
+        assert!(info.flags & TIME_TRANSPORT_CHANGED == 0);
+        assert!(was);
+        // Stopped: changed again, and an empty position keeps the defaults.
+        let stopped = PlayPosition::default();
+        let (info, was) = update_time_info(48000.0, Some(&stopped), was);
+        assert_eq!((info.tempo, info.ppq_pos), (120.0, 0.0));
+        assert!(info.flags & TIME_TRANSPORT_CHANGED != 0 && info.flags & TIME_TRANSPORT_PLAYING == 0);
+        assert!(!was);
+    }
+
+    #[test]
+    fn sent_plugin_midi_is_filtered_and_clamped_into_the_block() {
+        let midi = |status: u8, d1: u8, d2: u8, at: i32| MidiEvent { event_type: 1, delta_frames: at, data: [status, d1, d2, 0], ..MidiEvent::default() };
+        let sysex = MidiEvent { event_type: 2, ..midi(0xf0, 1, 2, 0) };
+        let offered = vec![None, Some(sysex.clone()), Some(midi(0x90, 60, 64, 10)), Some(midi(0xc0, 7, 0, -3)), Some(midi(0xb0, 1, 2, 999))];
+        // Only MIDI events, nulls skipped, room caps what is kept.
+        assert_eq!(collect_sent_events(true, &offered, 2).len(), 2);
+        assert_eq!(collect_sent_events(true, &offered, 99).len(), 3);
+        assert!(collect_sent_events(false, &offered, 99).is_empty());
+        // Outgoing: channel voices trimmed to their length, clamped into the block.
+        assert_eq!(sent_event_to_midi(&midi(0x90, 60, 64, 10), 64), Some((vec![0x90, 60, 64], 10)));
+        assert_eq!(sent_event_to_midi(&midi(0xc0, 7, 0, -3), 64), Some((vec![0xc0, 7], 0)));
+        assert_eq!(sent_event_to_midi(&midi(0xb0, 1, 2, 999), 64), Some((vec![0xb0, 1, 2], 63)));
+        assert_eq!(sent_event_to_midi(&midi(0xf0, 1, 2, 0), 64), None);
+        assert_eq!(sent_event_to_midi(&midi(0x7f, 1, 2, 0), 64), None);
     }
 
     #[test]

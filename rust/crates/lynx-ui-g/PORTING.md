@@ -15,6 +15,7 @@ streams or widgets.
 | `installer.rs` | the `#if JUCE_WINDOWS` part of `runApplyHelper` | own sequence tests (launch → wait → exit code → close → restart, timeout, launch failure, nonzero code) plus the NSIS/restart command lines; the OS calls are `InstallerOs`, implemented for real by `WindowsInstallerOs` (`CreateProcessW` / `WaitForSingleObject` / `GetExitCodeProcess` / `CloseHandle`) under `#[cfg(windows)]` — type-checked for `x86_64-pc-windows-gnu` standalone (the workspace check is currently blocked by unrelated breakage in `lynx-platform`'s Windows code) |
 | `settings.rs` | the model of `ui/SettingsDialog.cpp`, `ui/SettingsPages.h` | own edge-case tests (pages, reset rules, find matching/count, General defaults) |
 | `settings_panel.rs` | the reset bar, panel, theme page, tab bar, info page and page fields of `ui/SettingsDialog.cpp`, `ui/SettingsPages.cpp`, `ui/ThemeSettings.cpp` | own state-machine tests (reset/undo, rebuild, bottom-row widths, preset grid geometry/hit testing, colour wells and dots, drag threshold, every page's fields and enable rules, the wells'/dots'/grid's painting data, the schematic thumbnail's rects, thumbnail cache keys/sources, the import/export/image/sound chooser decisions behind `ThemeFileHost`, `SettingsTab` geometry/hit-test/dimming, and `InfoPage` normalization/genres/working time) |
+| `settings_options.rs` | `collectOptions`, `indexSettingsPanel`, `loadIndex`/`saveIndex` and the cache rules of `settingsOptions` in `ui/SettingsDialog.cpp` | `Optionsux190qx` §2 (`src/Optionsux190qx.inc`, adapted to synthetic pages: at least two options a page, every indexed option found by the Settings search) plus own collector/file/cache tests (caption rules, section assignment, dedup, the `settings-index.txt` format, its stamp/page-range checks and the cached/loaded/built decision) |
 | `splash.rs` | the pure parts of `ui/Splash.cpp` | own edge-case tests (options, easing, impacts, duration, the frame's look at a time, fade) |
 | `dialogs.rs` | the pure parts of `ui/Dialogs.cpp` and `ui/DialogFrame.h` | own state-machine tests (semitones, message list/hidden list, button order/access letters/keys, layout + scrolling, modal open/press/exit/close, frame stacking decisions, and window construction: title row/body, sentence runs (`{0}` and FL's `|bars|`), the sign, placed parts, the one accent button, `open_dialog` starting at Opening) |
 | `dialog_windows.rs` | the remaining windows of `ui/Dialogs.cpp`: `Swatches`/`NameAndColourWindow`, `RecordChoiceButton`/`RecordChoiceWindow`, `GradientPanel`/`GradientWindow`, `SamplePitchWindow` | own state-machine tests (swatch cells/hit testing/palette + F2, the one-at-a-time rename window and its accept rule, record-choice widths/heights/results, the gradient copy/swap/reset/preview bands and FL's blend law, the pitch split/field reading/clamps/answers; the snapshot pitches and colours of `Main.cpp`) |
@@ -38,7 +39,7 @@ and `installer::InstallerOs` (the Windows installer calls; `installer::WindowsIn
 implements it under `#[cfg(windows)]`). `download.rs` returns `DownloadAction`s for the host to
 run, and `run_download_stream` runs them over a `ByteStream` directly.
 
-`cargo test -p lynx-ui-g`: 175 passed.
+`cargo test -p lynx-ui-g`: 184 passed.
 
 ## Already ported elsewhere (skipped here)
 
@@ -54,8 +55,11 @@ run, and `run_download_stream` runs them over a `ByteStream` directly.
 ## Remaining (host glue or not yet ported)
 
 - `ui/SettingsDialog.cpp` / `SettingsPages.cpp`: the widget construction, real page layout and
-  the ×/tab bar. The page fields and their enable/disable rules, the reset rules, find matching
-  and the reset bar are modelled here.
+  the ×/tab bar. The page fields and their enable/disable rules, the reset rules, find matching,
+  the reset bar and the command-palette options index (`settings_options.rs`: the collector,
+  the section assignment and the `settings-index.txt` format; walking the live pages, the
+  on-disk cache file and the palette items built from the index in `MainComponent.cpp` stay
+  host glue) are modelled here.
 - `ui/ThemePage`: the knobs' painting and the colour picker's own painting (the wells'/dots'/
   preset-grid painting data, the schematic thumbnail, the thumbnail cache decisions and the file
   choosers' decisions are here; the JSON is in lynx-platform).

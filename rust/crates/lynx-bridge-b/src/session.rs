@@ -80,6 +80,44 @@ pub fn should_watch_child(reply_valid: bool, fresh_process: bool, known_pid: i32
     reply_valid && (fresh_process || known_pid == 0)
 }
 
+/// `createSandboxedPlugin`'s `ask (open, 30000)`: the child gets half a minute to load a plugin.
+pub const OPEN_TIMEOUT_MS: i32 = 30_000;
+
+/// `RemotePlugin`'s state asks (`getState` / `setState`): ten seconds each.
+pub const STATE_TIMEOUT_MS: i32 = 10_000;
+
+/// `RemotePlugin::processBlock`'s block wait: half a second in real time (a healthy plugin answers
+/// in well under one block), thirty seconds offline so an export waits for the plugin.
+pub fn block_timeout_ms(non_realtime: bool) -> i32 {
+    if non_realtime { 30_000 } else { 500 }
+}
+
+/// `createSandboxedPlugin`'s executable: the 32-bit bridge for a bridged plugin, this process's
+/// own executable (in child mode) for every other.
+pub fn create_executable<'a>(bridged32: bool, bridge_executable: &'a std::path::Path, current_executable: &'a std::path::Path) -> &'a std::path::Path {
+    if bridged32 { bridge_executable } else { current_executable }
+}
+
+/// `createSandboxedPlugin`: only a bridged plugin's missing bridge is an error, before any
+/// process or session is made.
+pub fn bridge_missing_error(bridged32: bool, bridge_exists: bool) -> Option<&'static str> {
+    (bridged32 && !bridge_exists).then_some(BRIDGE32_MISSING_ERROR)
+}
+
+/// `createSandboxedPlugin`'s reply reading: a valid `ok` reply is success (its `error` property,
+/// if any, is never read); a valid failed reply carries the child's `error` string (empty when
+/// the property is absent, as `info["error"].toString()` on a missing var); no valid reply at
+/// all means the child never answered.
+pub fn open_reply_error(reply_valid: bool, ok: bool, error: Option<&str>) -> Option<String> {
+    if reply_valid && ok {
+        None
+    } else if reply_valid {
+        Some(error.unwrap_or("").to_owned())
+    } else {
+        Some(open_error(None))
+    }
+}
+
 /// `SandboxProcess::markDead`: a session is `alone` when it is the process's only plugin.
 pub fn death_alone(plugin_count: usize) -> bool {
     plugin_count == 1
@@ -177,6 +215,42 @@ mod tests {
         assert!(!death_alone(0));
         assert!(death_alone(1)); // sessions.size() == 1
         assert!(!death_alone(2));
+    }
+
+    #[test]
+    fn the_timeouts_are_the_cpp_ones() {
+        // ask(open, 30000); ask(getState/setState, 10000); runBlock(nonRealtime ? 30000 : 500)
+        assert_eq!(OPEN_TIMEOUT_MS, 30_000);
+        assert_eq!(STATE_TIMEOUT_MS, 10_000);
+        assert_eq!(block_timeout_ms(false), 500);
+        assert_eq!(block_timeout_ms(true), 30_000);
+    }
+
+    #[test]
+    fn the_executable_and_missing_bridge_follow_the_bridged_flag() {
+        // bridged32 ? bridge32Executable() : currentExecutableFile; the missing-bridge error
+        // fires only for a bridged plugin whose bridge file is not there
+        use std::path::Path;
+        let bridge = Path::new("/opt/lynx/LYNX-bridge32.exe");
+        let current = Path::new("/opt/lynx/LYNX");
+        assert_eq!(create_executable(true, bridge, current), bridge);
+        assert_eq!(create_executable(false, bridge, current), current);
+        assert_eq!(bridge_missing_error(true, false), Some(BRIDGE32_MISSING_ERROR));
+        assert_eq!(bridge_missing_error(true, true), None);
+        assert_eq!(bridge_missing_error(false, false), None);
+        assert_eq!(bridge_missing_error(false, true), None);
+    }
+
+    #[test]
+    fn the_open_reply_error_reads_the_reply_as_the_cpp_does() {
+        // info.isValid() && (bool) info["ok"] is success; else the error is info["error"].toString()
+        // (empty when absent), or "did not respond" when there was no valid reply at all
+        assert_eq!(open_reply_error(true, true, None), None);
+        assert_eq!(open_reply_error(true, true, Some("ignored")), None);
+        assert_eq!(open_reply_error(true, false, Some("bad module")), Some("bad module".to_owned()));
+        assert_eq!(open_reply_error(true, false, None), Some(String::new()));
+        assert_eq!(open_reply_error(false, true, Some("bad module")), Some("the plugin process did not respond".to_owned()));
+        assert_eq!(open_reply_error(false, false, None), Some("the plugin process did not respond".to_owned()));
     }
 
     #[test]

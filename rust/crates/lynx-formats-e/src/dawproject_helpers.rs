@@ -399,6 +399,121 @@ impl Node {
     }
 }
 
+/// LYNX's tempo range (`minTempo` / `maxTempo` in `core/Song.h`): FL's 10 … 522 BPM.
+pub const MIN_TEMPO: f64 = 10.0;
+pub const MAX_TEMPO: f64 = 522.0;
+
+/// One point handed to the tempo markers (`Imp::finishTempo`, C++ lines 1998-2031): the sorted
+/// point's tick (never negative), its tempo as written (the marker layer clamps it to
+/// `MIN_TEMPO..=MAX_TEMPO`), and whether the segment before it glides (the previous point in
+/// sorted order was linear).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TempoMarkerInput {
+    pub tick: i64,
+    pub bpm: f64,
+    pub glide: bool,
+}
+
+/// The outcome of `Imp::finishTempo`: a single point at beat 0 sets the song tempo (`bpm`) and
+/// makes no markers; otherwise `markers` are the marker inputs, `approximated` says a tempo was
+/// outside 10 … 522 BPM (clamped by the marker layer, noted by the C++), and the markers' clip
+/// sits on `tempo_row` — a new `Tempo` row appended at `row_count` when the project named none
+/// (`tempo_row_created`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TempoFinish {
+    pub bpm: Option<f64>,
+    pub markers: Vec<TempoMarkerInput>,
+    pub approximated: bool,
+    pub tempo_row: i32,
+    pub tempo_row_created: bool,
+}
+
+/// `Imp::finishTempo` (DawProject.cpp lines 1998-2031) over raw `(beat, bpm, linear)` points.
+/// Stable-sorted by beat; empty points change nothing.
+pub fn finish_tempo(points: &[(f64, f64, bool)], tempo_row: i32, row_count: usize) -> TempoFinish {
+    let mut pts: Vec<(f64, f64, bool)> = points.to_vec();
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out = TempoFinish { bpm: None, markers: Vec::new(), approximated: false, tempo_row, tempo_row_created: false };
+    if pts.is_empty() {
+        return out;
+    }
+    if pts.len() == 1 && pts[0].0 <= 1e-9 {
+        out.bpm = Some(pts[0].1.clamp(MIN_TEMPO, MAX_TEMPO));
+        return out;
+    }
+    for (i, &p) in pts.iter().enumerate() {
+        out.approximated |= p.1 < MIN_TEMPO || p.1 > MAX_TEMPO;
+        let glide = i > 0 && pts[i - 1].2;
+        out.markers.push(TempoMarkerInput { tick: ticks_of(p.0).max(0), bpm: p.1, glide });
+    }
+    if out.tempo_row < 0 {
+        out.tempo_row = row_count as i32;
+        out.tempo_row_created = true;
+    }
+    out
+}
+
+/// The `metadata.xml` fields the import keeps (`Imp::readMetadata`, C++ lines 2052-2069).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetaDataInfo {
+    pub title: String,
+    pub author: String,
+    pub genre: String,
+    pub url: String,
+    pub comments: String,
+}
+
+/// `Imp::readMetadata`: the kept fields and the not-reproduced notes for the fields LYNX has no
+/// place for (Album, OriginalArtist, Composer, Songwriter, Producer, Arranger, Year, Copyright —
+/// noted, in that order, when non-empty, as in `DawProject190jfTests.inc`'s handmade project).
+/// `None` for empty bytes, unparseable XML, or a root that is not `MetaData`.
+pub fn read_metadata(bytes: &[u8]) -> Option<(MetaDataInfo, Vec<String>)> {
+    use lynx_formats::xml::Document;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let mut doc = Document::default();
+    doc.parse(text).ok()?;
+    let root = doc.root().filter(|r| r.name() == "MetaData")?;
+    let text_of = |name: &str| root.child(name).map(|e| e.text()).unwrap_or_default();
+    let info = MetaDataInfo {
+        title: text_of("Title"),
+        author: text_of("Artist"),
+        genre: text_of("Genre"),
+        url: text_of("Website"),
+        comments: text_of("Comment"),
+    };
+    let mut notes = Vec::new();
+    for other in ["Album", "OriginalArtist", "Composer", "Songwriter", "Producer", "Arranger", "Year", "Copyright"] {
+        if !text_of(other).is_empty() {
+            notes.push(format!("Project info: {other}"));
+        }
+    }
+    Some((info, notes))
+}
+
+/// An archive entry name that is not taken yet (`Exp::uniqueName`, C++ lines 2341-2355): the
+/// characters `/ \\ : * ? " < > |` become `_`, an empty name is `file`, and a taken candidate gets
+/// `-2`, `-3`, … before its extension (or at the end, with none). `used` holds the full entry paths.
+pub fn unique_file_name(used: &mut std::collections::BTreeSet<String>, folder: &str, name: &str) -> String {
+    let mut name: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    if name.is_empty() {
+        name = "file".into();
+    }
+    let mut candidate = format!("{folder}{name}");
+    let mut k = 2;
+    while used.contains(&candidate) {
+        candidate = match name.rfind('.') {
+            Some(dot) => format!("{folder}{}-{}{}", &name[..dot], k, &name[dot..]),
+            None => format!("{folder}{name}-{k}"),
+        };
+        k += 1;
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,5 +887,61 @@ mod tests {
         assert!(doc.parse("<A><B></A>".to_string()).is_err());
         doc.parse("<A><B/></A>".to_string()).unwrap();
         assert!(doc.root().unwrap().child("B").is_some());
+    }
+
+    // Ported from Imp::finishTempo (DawProject.cpp lines 1998-2031) with the handmade project's
+    // tempo map of DawProject190jfTests.inc: markers at ticks 7680 / 15360, the second gliding.
+    #[test]
+    fn finish_tempo_single_and_markers() {
+        let none = finish_tempo(&[], -1, 3);
+        assert_eq!(none, TempoFinish { bpm: None, markers: vec![], approximated: false, tempo_row: -1, tempo_row_created: false });
+        // one point at beat 0: the song tempo, clamped, no markers and no new row
+        let one = finish_tempo(&[(0.0, 999.0, false)], -1, 3);
+        assert_eq!(one.bpm, Some(MAX_TEMPO));
+        assert!(one.markers.is_empty() && !one.approximated && one.tempo_row == -1);
+        assert_eq!(finish_tempo(&[(0.0, 5.0, true)], 2, 3).bpm, Some(MIN_TEMPO));
+        // the handmade map, given out of order: sorted, glide from the previous point's linear
+        let got = finish_tempo(&[(16.0, 180.0, false), (8.0, 140.0, true)], -1, 3);
+        assert_eq!(got.bpm, None);
+        assert_eq!(got.markers, vec![TempoMarkerInput { tick: 7680, bpm: 140.0, glide: false }, TempoMarkerInput { tick: 15360, bpm: 180.0, glide: true }]);
+        assert!(!got.approximated);
+        assert_eq!((got.tempo_row, got.tempo_row_created), (3, true)); // its own "Tempo" row at the end
+        // a named row is kept; a point before beat 0 lands on tick 0; out-of-range tempos are noted
+        let got = finish_tempo(&[(-2.0, 600.0, false), (4.0, 120.0, false)], 1, 3);
+        assert_eq!(got.markers[0].tick, 0);
+        assert!(got.approximated && got.tempo_row == 1 && !got.tempo_row_created);
+        // equal beats keep their order (stable sort): the glide follows the first point's linear
+        let got = finish_tempo(&[(4.0, 100.0, true), (4.0, 200.0, false)], -1, 0);
+        assert_eq!(got.markers.iter().map(|m| (m.bpm, m.glide)).collect::<Vec<_>>(), vec![(100.0, false), (200.0, true)]);
+    }
+
+    // Ported from Imp::readMetadata (DawProject.cpp lines 2052-2069): the handmade project's
+    // Hand / Me / c info, with Album noted as not reproduced.
+    #[test]
+    fn read_metadata_fields_and_notes() {
+        let xml = "<MetaData><Title>Hand</Title><Artist>Me</Artist><Genre>Rock</Genre><Website>example.test</Website><Comment>c</Comment><Album>Al</Album><Year>2024</Year><Composer></Composer></MetaData>";
+        let (info, notes) = read_metadata(xml.as_bytes()).unwrap();
+        assert_eq!(info, MetaDataInfo { title: "Hand".into(), author: "Me".into(), genre: "Rock".into(), url: "example.test".into(), comments: "c".into() });
+        assert_eq!(notes, vec!["Project info: Album", "Project info: Year"]);
+        assert_eq!(read_metadata(b""), None);
+        assert_eq!(read_metadata(b"<Project/>"), None);
+        assert_eq!(read_metadata(b"<MetaData><Title>"), None);
+        let (info, notes) = read_metadata(b"<MetaData/>").unwrap();
+        assert_eq!(info, MetaDataInfo::default());
+        assert!(notes.is_empty());
+    }
+
+    // Ported from Exp::uniqueName (DawProject.cpp lines 2341-2355): sanitised, suffixed, remembered.
+    #[test]
+    fn unique_file_names() {
+        let mut used = std::collections::BTreeSet::new();
+        assert_eq!(unique_file_name(&mut used, "plugins/", "a/b\\c:d*e?f\"g<h>i|j.fxb"), "plugins/a_b_c_d_e_f_g_h_i_j.fxb");
+        assert_eq!(unique_file_name(&mut used, "plugins/", "a_b_c_d_e_f_g_h_i_j.fxb"), "plugins/a_b_c_d_e_f_g_h_i_j-2.fxb");
+        assert_eq!(unique_file_name(&mut used, "plugins/", "a_b_c_d_e_f_g_h_i_j.fxb"), "plugins/a_b_c_d_e_f_g_h_i_j-3.fxb");
+        assert_eq!(unique_file_name(&mut used, "audio/", ""), "audio/file");
+        assert_eq!(unique_file_name(&mut used, "audio/", "file"), "audio/file-2");
+        assert_eq!(unique_file_name(&mut used, "audio/", ".wav"), "audio/.wav");
+        assert_eq!(unique_file_name(&mut used, "audio/", ".wav"), "audio/-2.wav"); // the dot at 0 is the extension dot
+        assert_eq!(used.len(), 7);
     }
 }

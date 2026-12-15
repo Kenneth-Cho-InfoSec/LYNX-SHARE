@@ -294,10 +294,18 @@ pub fn route_side(frames: usize, side: Option<(&[f32], &[f32])>, side0: &mut [f3
 pub struct AudioPort {
     pub id: u32,
     pub name: &'static str,
-    pub main: bool,
+    /// `CLAP_AUDIO_PORT_IS_MAIN` (1) for a main port, 0 for the side-chain
+    pub flags: u32,
     pub channels: u32,
     pub stereo: bool,
+    /// `CLAP_INVALID_ID`: no in-place pair
+    pub in_place_pair: u32,
 }
+
+/// `CLAP_AUDIO_PORT_IS_MAIN`
+pub const AUDIO_PORT_IS_MAIN: u32 = 1 << 0;
+/// `CLAP_INVALID_ID`
+pub const INVALID_ID: u32 = u32::MAX;
 
 pub fn audio_port_count(instrument: bool, is_input: bool) -> u32 {
     if !is_input {
@@ -317,15 +325,165 @@ pub fn audio_port(instrument: bool, index: u32, is_input: bool) -> Option<AudioP
     Some(AudioPort {
         id: if sidechain { 2 } else if is_input { 0 } else { 1 },
         name: if sidechain { "Sidechain" } else if is_input { "Input" } else { "Output" },
-        main: !sidechain,
+        flags: if sidechain { 0 } else { AUDIO_PORT_IS_MAIN },
         channels: 2,
         stereo: true,
+        in_place_pair: INVALID_ID,
     })
 }
 
 /// The note port: an instrument has one input ("Notes"), nothing else.
 pub fn note_port_count(instrument: bool, is_input: bool) -> u32 {
     if is_input && instrument { 1 } else { 0 }
+}
+
+/// `CLAP_NOTE_DIALECT_CLAP`
+pub const NOTE_DIALECT_CLAP: u32 = 1 << 0;
+/// `CLAP_NOTE_DIALECT_MIDI`
+pub const NOTE_DIALECT_MIDI: u32 = 1 << 1;
+
+/// The note port a host sees (`notePorts::get`): "Notes", CLAP and MIDI dialects supported, CLAP preferred. Only
+/// an instrument's input port 0 exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotePort {
+    pub name: &'static str,
+    pub supported_dialects: u32,
+    pub preferred_dialect: u32,
+}
+
+pub fn note_port(instrument: bool, index: u32, is_input: bool) -> Option<NotePort> {
+    if index != 0 || !is_input || !instrument {
+        return None;
+    }
+    Some(NotePort {
+        name: "Notes",
+        supported_dialects: NOTE_DIALECT_CLAP | NOTE_DIALECT_MIDI,
+        preferred_dialect: NOTE_DIALECT_CLAP,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Extensions, parameters and GUI (the C++ `extension()` dispatch and the params / gui extension tables)
+/// The extension ids the bridge answers (`CLAP_EXT_*`): audio ports, note ports, params, latency, state, GUI and
+/// timer support — nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extension {
+    AudioPorts,
+    NotePorts,
+    Params,
+    Latency,
+    State,
+    Gui,
+    TimerSupport,
+}
+
+pub const EXT_AUDIO_PORTS: &str = "clap.audio-ports";
+pub const EXT_NOTE_PORTS: &str = "clap.note-ports";
+pub const EXT_PARAMS: &str = "clap.params";
+pub const EXT_LATENCY: &str = "clap.latency";
+pub const EXT_STATE: &str = "clap.state";
+pub const EXT_GUI: &str = "clap.gui";
+pub const EXT_TIMER_SUPPORT: &str = "clap.timer-support";
+
+/// `ClapPlugin::extension`: the extension table for `id`, or None for another id.
+pub fn extension_for(id: &str) -> Option<Extension> {
+    Some(match id {
+        EXT_AUDIO_PORTS => Extension::AudioPorts,
+        EXT_NOTE_PORTS => Extension::NotePorts,
+        EXT_PARAMS => Extension::Params,
+        EXT_LATENCY => Extension::Latency,
+        EXT_STATE => Extension::State,
+        EXT_GUI => Extension::Gui,
+        EXT_TIMER_SUPPORT => Extension::TimerSupport,
+        _ => return None,
+    })
+}
+
+/// Truncates to at most `max` bytes on a char boundary (JUCE's `copyToUTF8` into a fixed buffer).
+fn truncate_bytes(text: &str, max: usize) -> String {
+    let mut out = text.to_string();
+    while out.len() > max {
+        out.pop();
+    }
+    out
+}
+
+/// `CLAP_PARAM_IS_AUTOMATABLE`
+pub const PARAM_IS_AUTOMATABLE: u32 = 1 << 5;
+
+/// One parameter as the host sees it (`paramsExt::count`/`get_info`): its index is its id, automatable, 0…1, the
+/// processor's default. The name fits the 256-byte CLAP buffer (255 bytes). None past the last parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamInfo {
+    pub id: u32,
+    pub name: String,
+    pub flags: u32,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+}
+
+pub fn param_info(index: u32, parameter_count: usize, name: &str, default_value: f64) -> Option<ParamInfo> {
+    if index as usize >= parameter_count {
+        return None;
+    }
+    Some(ParamInfo {
+        id: index,
+        name: truncate_bytes(name, 255),
+        flags: PARAM_IS_AUTOMATABLE,
+        min_value: 0.0,
+        max_value: 1.0,
+        default_value,
+    })
+}
+
+/// `paramsExt::value`: the parameter's current value, or None for an out-of-range id.
+pub fn param_value_at(parameter_count: usize, id: u32, value_of: impl Fn(usize) -> f64) -> Option<f64> {
+    if id as usize >= parameter_count {
+        return None;
+    }
+    Some(value_of(id as usize))
+}
+
+/// `paramsExt::value_to_text`: the parameter's text for `value` (the C++ casts to float first), truncated to the
+/// host's buffer (`size` bytes including the terminator). None for an out-of-range id.
+pub fn param_text(parameter_count: usize, id: u32, value: f64, size: u32, text_of: impl Fn(f32) -> String) -> Option<String> {
+    if id as usize >= parameter_count {
+        return None;
+    }
+    Some(truncate_bytes(&text_of(value as f32), size.saturating_sub(1) as usize))
+}
+
+/// `paramsExt::text_to_value`: the value the parameter reads from `text`. None for an out-of-range id.
+pub fn param_value_for_text(parameter_count: usize, id: u32, text: &str, parse: impl Fn(&str) -> f64) -> Option<f64> {
+    if id as usize >= parameter_count {
+        return None;
+    }
+    Some(parse(text))
+}
+
+/// The window APIs (`CLAP_WINDOW_API_*`).
+pub const WINDOW_API_WIN32: &str = "win32";
+pub const WINDOW_API_COCOA: &str = "cocoa";
+pub const WINDOW_API_X11: &str = "x11";
+
+/// `nativeApi`: the GUI API of this platform (win32 / cocoa, x11 everywhere else).
+pub fn native_gui_api(os: &str) -> &'static str {
+    match os {
+        "windows" => WINDOW_API_WIN32,
+        "macos" => WINDOW_API_COCOA,
+        _ => WINDOW_API_X11,
+    }
+}
+
+/// `guiExt::is_api_supported`: the host's API is supported when it is this platform's and not floating.
+pub fn gui_api_supported(api: &str, floating: bool, native_api: &str) -> bool {
+    !floating && api == native_api
+}
+
+/// `guiExt::get_preferred_api`: this platform's API, never floating.
+pub fn preferred_gui_api(native_api: &'static str) -> (&'static str, bool) {
+    (native_api, false)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -541,16 +699,66 @@ mod tests {
         assert_eq!(audio_port_count(true, true), 0);
         assert_eq!(audio_port_count(false, false), 1);
         let main = audio_port(false, 0, true).unwrap();
-        assert_eq!((main.id, main.name, main.main), (0, "Input", true));
+        assert_eq!((main.id, main.name), (0, "Input"));
         let side = audio_port(false, 1, true).unwrap();
-        assert_eq!((side.id, side.name, side.main), (2, "Sidechain", false));
+        assert_eq!((side.id, side.name), (2, "Sidechain"));
         let out = audio_port(false, 0, false).unwrap();
-        assert_eq!((out.id, out.name, out.main), (1, "Output", true));
+        assert_eq!((out.id, out.name), (1, "Output"));
         assert!(audio_port(false, 2, true).is_none());
         assert!(audio_port(true, 0, true).is_none());
         assert_eq!(note_port_count(true, true), 1);
         assert_eq!(note_port_count(true, false), 0);
         assert_eq!(note_port_count(false, true), 0);
+        // the C++ port info: main ports carry IS_MAIN, the side-chain none; no port pairs in place
+        assert_eq!(main.flags, AUDIO_PORT_IS_MAIN);
+        assert_eq!(side.flags, 0);
+        assert_eq!(out.in_place_pair, INVALID_ID);
+        let notes = note_port(true, 0, true).unwrap();
+        assert_eq!(notes.name, "Notes");
+        assert_eq!(notes.supported_dialects, NOTE_DIALECT_CLAP | NOTE_DIALECT_MIDI);
+        assert_eq!(notes.preferred_dialect, NOTE_DIALECT_CLAP);
+        assert!(note_port(true, 1, true).is_none());
+        assert!(note_port(true, 0, false).is_none());
+        assert!(note_port(false, 0, true).is_none());
+    }
+
+    #[test]
+    fn extensions_params_and_gui_follow_the_cpp_tables() {
+        // extension(): exactly the seven tables, by their CLAP ids
+        for (id, want) in [
+            (EXT_AUDIO_PORTS, Extension::AudioPorts),
+            (EXT_NOTE_PORTS, Extension::NotePorts),
+            (EXT_PARAMS, Extension::Params),
+            (EXT_LATENCY, Extension::Latency),
+            (EXT_STATE, Extension::State),
+            (EXT_GUI, Extension::Gui),
+            (EXT_TIMER_SUPPORT, Extension::TimerSupport),
+        ] {
+            assert_eq!(extension_for(id), Some(want), "{id}");
+        }
+        assert_eq!(extension_for("clap.audio-ports-config"), None);
+        assert_eq!(extension_for(""), None);
+        // paramsExt: id = index, automatable, 0..1, the default; the name fits its 256-byte buffer
+        let info = param_info(2, 4, "Drive", 0.25).unwrap();
+        assert_eq!((info.id, info.flags, info.min_value, info.max_value, info.default_value), (2, PARAM_IS_AUTOMATABLE, 0.0, 1.0, 0.25));
+        assert!(param_info(4, 4, "Drive", 0.0).is_none());
+        assert_eq!(param_info(0, 4, &"x".repeat(300), 0.0).unwrap().name.len(), 255);
+        // value / text through the processor's accessors, out of range refused
+        assert_eq!(param_value_at(4, 1, |i| i as f64 * 0.5), Some(0.5));
+        assert_eq!(param_value_at(4, 9, |_| 0.0), None);
+        assert_eq!(param_text(4, 1, 0.5, 256, |v| format!("{} %", (v * 100.0) as i32)), Some("50 %".to_owned()));
+        assert_eq!(param_text(4, 9, 0.5, 256, |_| String::new()), None);
+        assert_eq!(param_text(4, 1, 0.5, 3, |_| "abcdef".to_owned()), Some("ab".to_owned()));
+        assert_eq!(param_value_for_text(4, 0, "75 %", |t| t.trim_end_matches(" %").parse().unwrap()), Some(75.0));
+        assert_eq!(param_value_for_text(4, 42, "x", |_| 0.0), None);
+        // guiExt: the platform's own API, never floating
+        assert_eq!(native_gui_api("windows"), WINDOW_API_WIN32);
+        assert_eq!(native_gui_api("macos"), WINDOW_API_COCOA);
+        assert_eq!(native_gui_api("linux"), WINDOW_API_X11);
+        assert!(gui_api_supported(WINDOW_API_X11, false, WINDOW_API_X11));
+        assert!(!gui_api_supported(WINDOW_API_X11, true, WINDOW_API_X11));
+        assert!(!gui_api_supported(WINDOW_API_COCOA, false, WINDOW_API_X11));
+        assert_eq!(preferred_gui_api(WINDOW_API_COCOA), (WINDOW_API_COCOA, false));
     }
 
     #[test]

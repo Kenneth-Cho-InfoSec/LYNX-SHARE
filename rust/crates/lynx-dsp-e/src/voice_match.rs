@@ -550,8 +550,15 @@ pub mod echannel {
             let af = node_at(&fnodes[..nf], f, true);
             let mut a = [0.0; 3];
             let mut b = [0.0; 3];
-            from_gain_row(&t::LFSHELF[c][af.0], g, &mut a);
-            from_gain_row(&t::LFSHELF[c][af.0 + 1], g, &mut b);
+            // C++ `k4::band`: lfShelf for the LF, hfShelf for the HF (the port read the LF
+            // table for both, halving the HF shelf's response)
+            if lo {
+                from_gain_row(&t::LFSHELF[c][af.0], g, &mut a);
+                from_gain_row(&t::LFSHELF[c][af.0 + 1], g, &mut b);
+            } else {
+                from_gain_row(&t::HFSHELF[c][af.0], g, &mut a);
+                from_gain_row(&t::HFSHELF[c][af.0 + 1], g, &mut b);
+            }
             v[0] = lerp(a[0].ln(), b[0].ln(), af.1).exp();
             v[1] = lerp(a[1], b[1], af.1);
             v[2] = lerp(a[2], b[2], af.1);
@@ -2974,6 +2981,311 @@ mod tests {
         st3.prepare(48000.0);
         st3.process(&mut l, &mut r, 64, &Settings::default());
         assert_eq!(l, inp);
+    }
+
+    // ---- tests/VoiceMatchTests123.inc (round 123 matched voicings), the slices that live in this
+    // crate: the SSL E channel's EQ response and compressor stairs, the opto dial laws and the
+    // de-esser's stairs. The substitute-slot translation itself is lynx-core-e's.
+
+    /// Steady gain (dB) of `run` on a sine at `hz` / `db` dBFS peak, last 150 ms of 0.6 s
+    /// (the C++ test's `sineGainDb`).
+    fn sine_gain_db(hz: f64, db: f64, mut run: impl FnMut(&mut [f32], &mut [f32])) -> f64 {
+        let n = (0.6 * 48000.0) as usize;
+        let amp = 10f64.powf(db / 20.0) as f32;
+        let mut l: Vec<f32> = (0..n).map(|i| amp * (2.0 * PI * hz * i as f64 / 48000.0).sin() as f32).collect();
+        let x = l.clone();
+        let mut r = l.clone();
+        for off in (0..n).step_by(256) {
+            let m = 256.min(n - off);
+            run(&mut l[off..off + m], &mut r[off..off + m]);
+        }
+        let tail = n - (0.15 * 48000.0) as usize;
+        let (ey, ex): (f64, f64) = (tail..n).map(|i| (l[i] as f64 * l[i] as f64, x[i] as f64 * x[i] as f64)).fold((0.0, 0.0), |(ey, ex), (a, b)| (ey + a, ex + b));
+        10.0 * (ey / ex).log10()
+    }
+
+    #[test]
+    fn ssl_e_channel_eq_response_matches_round123() {
+        use echannel::*;
+        // her SSL E state (the C++ test's `e`): EQ + filters, dynamics bypassed.
+        let mut e = Settings::default();
+        e.hp_hz = 116.0;
+        e.lf_gain = -6.0;
+        e.lf_hz = 60.0;
+        e.lmf_gain = 0.0;
+        e.lmf_khz = 0.5;
+        e.lmf_q = 2.5;
+        e.hmf_gain = 3.0;
+        e.hmf_khz = 3.5;
+        e.hmf_q = 1.5;
+        e.hf_gain = 4.8;
+        e.hf_khz = 10.16;
+        const GOLDEN: [(f64, f64); 13] = [
+            (40.0, -28.667), (60.0, -17.681), (100.0, -6.385), (150.0, -2.861), (300.0, -0.928),
+            (1000.0, 0.311), (2000.0, 1.481), (3500.0, 3.960), (5000.0, 5.172), (8000.0, 4.828),
+            (10160.0, 4.693), (14000.0, 4.387), (18000.0, 3.391),
+        ];
+        let mut worst = 0.0f64;
+        for &(hz, want) in &GOLDEN {
+            let got = response_db(&e, 48000.0, hz);
+            worst = worst.max((got - want).abs());
+            assert!((got - want).abs() < 0.08, "{} Hz: got {} want {}", hz, got, want);
+        }
+        assert!(worst < 0.08, "worst {}", worst);
+        // the console's dial goldens from the same test
+        assert!((q_from_dial(0.5) - 1.5).abs() < 1e-9);
+        assert!((dial_from_q(2.0) - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn echannel_comp_stairs_match_round123() {
+        use echannel::*;
+        // her state through `consoleSettingsOf` with EQ off and no HPF (the C++ test zeroes
+        // `eqOn` and `hpf` on the slot): threshold -1.3 dB, ratio 1.8, fast attack, 0.35 s release.
+        let mut s = Settings::default();
+        s.eq_on = false;
+        s.hp_hz = 0.0;
+        s.comp_threshold = -1.3;
+        s.comp_ratio = 1.8;
+        s.comp_release = 0.35;
+        s.comp_fast = true;
+        const STAIRS: [(f64, f64); 6] = [(-50.0, 0.879), (-26.0, 0.879), (-20.0, 0.610), (-14.0, -0.331), (-8.0, -1.702), (-2.0, -3.369)];
+        for &(db, want) in &STAIRS {
+            let mut ch = Channel::new();
+            ch.prepare(48000.0);
+            let got = sine_gain_db(1000.0, db, |l, r| ch.process(l, r, l.len(), &s));
+            assert!((got - want).abs() < 0.15, "{} dBFS: got {} want {}", db, got, want);
+        }
+    }
+
+    #[test]
+    fn deesser_stairs_match_round123() {
+        // her DeEsser state is exactly this crate's re-exported default (5506 Hz, -24.2 dB,
+        // split band, no listen).
+        let s = deesser::Settings::default();
+        assert_eq!(s.hz, 5506.0);
+        assert_eq!(s.threshold_db, -24.2);
+        const STAIRS: [(f64, f64); 7] = [(-30.0, 0.0), (-22.0, 0.0), (-18.0, -1.414), (-14.0, -4.310), (-10.0, -6.775), (-6.0, -8.630), (-2.0, -9.832)];
+        for &(db, want) in &STAIRS {
+            let mut d = deesser::DeEsser::new();
+            d.prepare(48000.0);
+            let got = sine_gain_db(6000.0, db, |l, r| d.process(l, r, l.len(), &s));
+            assert!((got - want).abs() < 0.2, "6 kHz {} dBFS: got {} want {}", db, got, want);
+        }
+        let mut d = deesser::DeEsser::new();
+        d.prepare(48000.0);
+        let got = sine_gain_db(1000.0, -2.0, |l, r| d.process(l, r, l.len(), &s));
+        assert!(got.abs() < 0.05, "1 kHz passes untouched: {}", got);
+    }
+
+    #[test]
+    fn opto_and_progcomp_laws_match_round123() {
+        // exact points from `opto_and_program_compressor_voicings_round123`
+        assert!((opto::makeup_db(80.0) - 33.68).abs() < 1e-9, "{}", opto::makeup_db(80.0));
+        assert!((opto::sensitivity_db(80.0, 0.0) - (-34.05 + 24.78 + 6.15)).abs() < 1e-9, "{}", opto::sensitivity_db(80.0, 0.0));
+        // the inverse law at the same node, and the programme compressor's look-ahead const
+        assert!((opto::gain_for_makeup_db(33.68) - 80.0).abs() < 1e-9, "{}", opto::gain_for_makeup_db(33.68));
+        assert_eq!(progcomp::LOOKAHEAD, 64);
+    }
+
+    // ---- tests/Parity190mgRenTests.inc (round 190mg Renaissance law), the pieces that live in
+    // this crate: the static stairs, the release bursts and the limiter/mix/gain points. The
+    // RComp slot translation itself is lynx-core-e's; here `RenSettings` takes the translated
+    // values directly (threshold -30, Warm = not smooth, limiter on).
+    #[test]
+    fn renaissance_static_stairs_match_reference_round190mg() {
+        use progcomp::*;
+        const LEVELS: [f64; 7] = [-39.0, -33.0, -27.0, -21.0, -15.0, -9.0, -3.0];
+        const ROWS: [(f64, [f64; 7]); 4] = [
+            (1.5, [-0.3, -1.3, -3.1, -5.3, -7.2, -8.5, -9.2]),
+            (4.0, [-0.4, -1.9, -4.8, -8.9, -13.8, -18.5, -22.6]),
+            (50.0, [-0.4, -2.0, -5.0, -9.4, -14.9, -20.8, -26.9]),
+            (0.9, [0.1, 0.4, 1.2, 2.4, 3.4, 4.1, 3.0]), // expansion; at -3 dBFS the 0 dBFS limiter
+        ];
+        let mut worst = 0.0f64;
+        for &(ratio, want) in &ROWS {
+            let st = RenSettings { threshold_db: -30.0, ratio, attack_ms: 0.5, release_ms: 50.0, manual: true, ..Default::default() };
+            for (k, &db) in LEVELS.iter().enumerate() {
+                let mut ren = Renaissance::new();
+                ren.prepare(48000.0);
+                let got = sine_gain_db(1000.0, db, |l, r| ren.process(l, r, l.len(), &st));
+                worst = worst.max((got - want[k]).abs());
+                assert!((got - want[k]).abs() < 0.1, "ratio {} at {} dBFS: got {} want {}", ratio, db, got, want[k]);
+            }
+        }
+        assert!(worst < 0.1, "worst {}", worst);
+        // the law's own pieces
+        assert_eq!(ren_floor(20.0), 0.0);
+        assert!(ren_floor(0.5) > 15.0);
+        assert!(ren_floor(1.0) > 0.99);
+        assert!((ren_shift_db(0.5) - 15.0).abs() < 1e-9);
+        assert_eq!(ren_shift_db(2.0), 0.0);
+    }
+
+    #[test]
+    fn renaissance_release_bursts_match_reference_round190mg() {
+        use progcomp::*;
+        // the C++ probe: 1 kHz at -40 dBFS, a burst to -10 dBFS of `ms`, then -40 again;
+        // gain over one 1 ms cycle `ms` after the burst end (output is the window late).
+        fn burst(ms: f64) -> (Vec<f32>, usize) {
+            let a = 48000usize;
+            let b = a + (ms * 48.0) as usize;
+            let n = b + 48000;
+            let x: Vec<f32> = (0..n)
+                .map(|i| {
+                    let amp = if i >= a && i < b { 0.316228 } else { 0.01 };
+                    (amp * (2.0 * PI * 1000.0 * i as f64 / 48000.0).sin()) as f32
+                })
+                .collect();
+            (x, b)
+        }
+        fn gain_at(y: &[f32], x: &[f32], at: usize, ms: f64) -> f64 {
+            let i = at + (ms * 48.0) as usize;
+            let (mut ey, mut ex) = (0.0f64, 0.0f64);
+            for k in 0..48 {
+                ey += y[i + 64 + k] as f64 * y[i + 64 + k] as f64;
+                ex += x[i + k] as f64 * x[i + k] as f64;
+            }
+            10.0 * (ey / ex).log10()
+        }
+        struct Case { manual: bool, opto: bool, ms: f64, db: [f64; 3] }
+        const CASES: [Case; 4] = [
+            Case { manual: true, opto: false, ms: 2000.0, db: [-16.22, -9.01, -2.25] },
+            Case { manual: false, opto: true, ms: 2000.0, db: [-2.23, -0.89, -0.51] },
+            Case { manual: false, opto: false, ms: 100.0, db: [-5.54, -2.86, -0.28] },
+            Case { manual: true, opto: true, ms: 100.0, db: [-10.46, -4.69, -1.63] },
+        ];
+        let mut worst = 0.0f64;
+        for c in &CASES {
+            let st = RenSettings { threshold_db: -30.0, ratio: 4.0, attack_ms: 16.0, release_ms: 160.0, manual: c.manual, opto: c.opto, ..Default::default() };
+            let (x, end) = burst(c.ms);
+            let mut ren = Renaissance::new();
+            ren.prepare(48000.0);
+            let mut l = x.clone();
+            let mut r = x.clone();
+            for off in (0..l.len()).step_by(256) {
+                let m = 256.min(l.len() - off);
+                ren.process(&mut l[off..off + m], &mut r[off..off + m], m, &st);
+            }
+            for (k, &at) in [5.0f64, 50.0, 200.0].iter().enumerate() {
+                let got = gain_at(&l, &x, end, at);
+                worst = worst.max((got - c.db[k]).abs());
+                assert!((got - c.db[k]).abs() < 0.1, "manual {} opto {} burst {} ms at {} ms: got {} want {}", c.manual, c.opto, c.ms, at, got, c.db[k]);
+            }
+        }
+        assert!(worst < 0.1, "worst {}", worst);
+    }
+
+    #[test]
+    fn renaissance_limiter_mix_and_gain_round190mg() {
+        use progcomp::*;
+        // 0.50 : 1 expands upward and its limiter holds the output at 0 dBFS (-9 in -> +9 dB)
+        let st = RenSettings { threshold_db: -30.0, ratio: 0.5, attack_ms: 0.5, release_ms: 50.0, manual: true, ..Default::default() };
+        let mut ren = Renaissance::new();
+        ren.prepare(48000.0);
+        let got = sine_gain_db(1000.0, -9.0, |l, r| ren.process(l, r, l.len(), &st));
+        assert!((got - 9.0).abs() < 0.15, "limiter expansion: {} want 9", got);
+        // mix 40 % with +6 dB of gain: below threshold 0.4*2 + 0.6 = +2.92 dB
+        let st = RenSettings { threshold_db: -30.0, ratio: 10.0, attack_ms: 0.5, release_ms: 50.0, gain_db: 6.0, mix: 0.4, manual: true, ..Default::default() };
+        let mut ren = Renaissance::new();
+        ren.prepare(48000.0);
+        let got = sine_gain_db(1000.0, -51.0, |l, r| ren.process(l, r, l.len(), &st));
+        assert!((got - 2.92).abs() < 0.05, "mix/gain below threshold: {} want 2.92", got);
+        let mut ren = Renaissance::new();
+        ren.prepare(48000.0);
+        let got = sine_gain_db(1000.0, -12.0, |l, r| ren.process(l, r, l.len(), &st));
+        assert!((got - (-3.0)).abs() < 0.15, "mix/gain above threshold: {} want -3", got);
+    }
+
+    // ---- tests/Vox148Tests.inc (round 148 4K voicing), the echannel slices: the model-1 EQ
+    // response points and the dynamics stairs / mic-pre / VCA points.
+    #[test]
+    fn k4_voicing_eq_and_dynamics_match_round148() {
+        use echannel::*;
+        fn band(colour: i32, lmf_db: f64) -> Settings {
+            let mut s = Settings::default();
+            s.model = 1;
+            s.colour = colour;
+            s.lmf_gain = lmf_db;
+            s.lmf_khz = 1.0;
+            s.lmf_q = 1.5;
+            s.lf_gain = 0.0;
+            s.hmf_gain = 0.0;
+            s.hf_gain = 0.0;
+            s
+        }
+        assert!((response_db(&band(0, 10.0), 48000.0, 1038.0) - 7.77).abs() < 0.15, "Brown {}", response_db(&band(0, 10.0), 48000.0, 1038.0));
+        assert!((response_db(&band(1, 10.0), 48000.0, 818.0) - 8.43).abs() < 0.15, "Black {}", response_db(&band(1, 10.0), 48000.0, 818.0));
+        assert!((response_db(&band(2, 10.0), 48000.0, 998.0) - 11.50).abs() < 0.15, "Orange {}", response_db(&band(2, 10.0), 48000.0, 998.0));
+        let mut hf = Settings::default();
+        hf.model = 1;
+        hf.colour = 1;
+        hf.lmf_gain = 0.0;
+        hf.hmf_gain = 0.0;
+        hf.lf_gain = 0.0;
+        hf.hf_gain = 15.0;
+        hf.hf_khz = 8.0;
+        assert!((response_db(&hf, 48000.0, 16000.0) - 15.49).abs() < 0.3, "HF {}", response_db(&hf, 48000.0, 16000.0));
+        let mut lf = band(0, 0.0);
+        lf.lf_gain = -10.0;
+        lf.lf_hz = 100.0;
+        assert!((response_db(&lf, 48000.0, 30.0) + 7.57).abs() < 0.2, "LF {}", response_db(&lf, 48000.0, 30.0));
+        let mut f = band(0, 0.0);
+        f.hp_hz = 100.0;
+        assert!((response_db(&f, 48000.0, 50.0) + 6.49).abs() < 0.2, "HPF 50 {}", response_db(&f, 48000.0, 50.0));
+        assert!(response_db(&f, 48000.0, 200.0).abs() < 0.2, "HPF 200 {}", response_db(&f, 48000.0, 200.0));
+        f.hp_hz = 0.0;
+        f.lp_khz = 5.0;
+        assert!((response_db(&f, 48000.0, 10000.0) + 9.78).abs() < 0.3, "LPF {}", response_db(&f, 48000.0, 10000.0));
+
+        // dynamics: steady level change over the last 0.1 s of 2.5 s (the 4K's slow attack)
+        fn gain_db(s: &Settings, dbfs: f64) -> f64 {
+            let n = (2.5 * 48000.0) as usize;
+            let amp = 10f64.powf(dbfs / 20.0) as f32;
+            let mut l: Vec<f32> = (0..n).map(|i| amp * (2.0 * PI * 1000.0 * i as f64 / 48000.0).sin() as f32).collect();
+            let x = l.clone();
+            let mut r = l.clone();
+            let mut ch = Channel::new();
+            ch.prepare(48000.0);
+            let mut off = 0;
+            while off < n {
+                let m = 256.min(n - off);
+                ch.process(&mut l[off..off + m], &mut r[off..off + m], m, s);
+                off += m;
+            }
+            let tail = n - (0.1 * 48000.0) as usize;
+            let (mut ey, mut ex) = (0.0f64, 0.0f64);
+            for i in tail..n {
+                ey += l[i] as f64 * l[i] as f64;
+                ex += x[i] as f64 * x[i] as f64;
+            }
+            10.0 * (ey / ex).log10()
+        }
+        let mut comp = Settings::default();
+        comp.model = 1;
+        comp.auto_makeup = false;
+        comp.comp_ratio = 5.0;
+        comp.comp_threshold = -10.0;
+        assert!((gain_db(&comp, 0.0) + 15.5).abs() < 1.2, "5:1 at 0 dBFS {}", gain_db(&comp, 0.0));
+        assert!(gain_db(&comp, -36.0).abs() < 0.1, "at -36 {}", gain_db(&comp, -36.0));
+        let mut comp_mu = comp;
+        comp_mu.auto_makeup = true;
+        assert!((gain_db(&comp_mu, -50.0) - 3.37).abs() < 0.1, "makeup {}", gain_db(&comp_mu, -50.0));
+        // mic pre: Mic 40 dB with the input trim at -20 dB
+        let mut mic = Settings::default();
+        mic.model = 1;
+        mic.auto_makeup = false;
+        mic.pre = true;
+        mic.mic_db = 40.0;
+        mic.input_db = -20.0;
+        assert!((gain_db(&mic, 0.0) + 35.6).abs() < 0.6, "mic pre {} ", gain_db(&mic, 0.0));
+        assert!((gain_db(&mic, -40.0) + 20.27).abs() < 0.1, "mic pre clean {}", gain_db(&mic, -40.0));
+        // the Analogue VCA leaves a 1 kHz tone's level alone
+        let mut vca = Settings::default();
+        vca.model = 1;
+        vca.auto_makeup = false;
+        vca.vca = true;
+        assert!(gain_db(&vca, -10.0).abs() < 0.05, "vca {}", gain_db(&vca, -10.0));
     }
 
     #[test]

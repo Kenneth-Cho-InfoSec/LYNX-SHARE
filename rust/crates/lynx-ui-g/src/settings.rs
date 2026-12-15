@@ -67,6 +67,12 @@ impl SettingsPage {
     }
 }
 
+impl Default for SettingsPage {
+    fn default() -> Self {
+        SettingsPage::General
+    }
+}
+
 /// Whether the page shown can be reset: General needs the hooks that read and write its options.
 pub fn can_reset_page(page: SettingsPage, has_get_general: bool, has_set_general: bool) -> bool {
     match page {

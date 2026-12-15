@@ -354,6 +354,75 @@ impl RemoteEditorState {
     pub fn shown(&self) -> bool {
         self.shown
     }
+
+    /// `~RemoteEditor`: a stand-in that is showing hides the plugin's window on the way out.
+    pub fn close(&mut self) -> Option<EditorCommand> {
+        if self.shown {
+            self.shown = false;
+            Some(EditorCommand::Hide)
+        } else {
+            None
+        }
+    }
+}
+
+/// `RemoteEditor::dialogOpen`: a LYNX dialog is open when any currently modal component is a
+/// top-level window (popup menus are modal too, but are not top-level: they do not hide the
+/// plugin's window). The C++ scans the modal components and answers for the first top-level one.
+pub fn remote_editor_dialog_open(modal_components_are_top_level: &[bool]) -> bool {
+    modal_components_are_top_level.iter().any(|is_top_level| *is_top_level)
+}
+
+/// The stand-in's text (`RemoteEditor`'s label, in the default locale).
+pub const REMOTE_EDITOR_TEXT: &str = "This plugin runs in a separate process: its interface opens in its own window.";
+/// The stand-in's button (`RemoteEditor`'s "Show the plugin window").
+pub const REMOTE_EDITOR_BUTTON_TEXT: &str = "Show the plugin window";
+
+/// `RemoteEditor`'s size (`setSize (380, 96)`).
+pub const REMOTE_EDITOR_WIDTH: i32 = 380;
+pub const REMOTE_EDITOR_HEIGHT: i32 = 96;
+/// `resized`: the bounds reduced by this margin on every side.
+pub const REMOTE_EDITOR_MARGIN: i32 = 8;
+/// `resized`: the button's strip height at the bottom, and the button's size within it.
+pub const REMOTE_EDITOR_BUTTON_HEIGHT: i32 = 28;
+pub const REMOTE_EDITOR_BUTTON_WIDTH: i32 = 220;
+
+/// A rectangle in the stand-in editor (`juce::Rectangle<int>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Where the stand-in's text and button go (`RemoteEditor::resized`): the bounds reduced by the
+/// margin, the button in a strip at the bottom of what remains, sized `220x28` keeping the strip's
+/// centre (so it overflows a narrower editor equally on both sides, as JUCE does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteEditorLayout {
+    pub text: EditorRect,
+    pub button: EditorRect,
+}
+
+pub fn remote_editor_layout(width: i32, height: i32) -> RemoteEditorLayout {
+    let mut r = EditorRect {
+        x: REMOTE_EDITOR_MARGIN,
+        y: REMOTE_EDITOR_MARGIN,
+        width: width - 2 * REMOTE_EDITOR_MARGIN,
+        height: height - 2 * REMOTE_EDITOR_MARGIN,
+    };
+    // `r.removeFromBottom (28)`: the strip is the bottom 28 of `r`, and `r` keeps the rest
+    let strip = EditorRect { x: r.x, y: r.y + r.height - REMOTE_EDITOR_BUTTON_HEIGHT, width: r.width, height: REMOTE_EDITOR_BUTTON_HEIGHT };
+    r.height -= REMOTE_EDITOR_BUTTON_HEIGHT;
+    // `withSizeKeepingCentre (220, 28)`: JUCE's centre is `x + width / 2` (truncating division)
+    let button = EditorRect {
+        x: strip.x + strip.width / 2 - REMOTE_EDITOR_BUTTON_WIDTH / 2,
+        y: strip.y + strip.height / 2 - REMOTE_EDITOR_BUTTON_HEIGHT / 2,
+        width: REMOTE_EDITOR_BUTTON_WIDTH,
+        height: REMOTE_EDITOR_BUTTON_HEIGHT,
+    };
+    RemoteEditorLayout { text: r, button }
 }
 
 pub fn show_editor_message(owner: i64, dpi_aware: bool, scale_dims: bool) -> Message {
@@ -864,6 +933,48 @@ mod tests {
         assert_eq!(buses_for(0, 2).inputs.len(), 0);
         assert_eq!(buses_for(16, 16).outputs[0].channels, ChannelSet::discrete(16));
         assert!(buses_for(16, 16).outputs[0].channels.name() == "discrete");
+    }
+
+    #[test]
+    fn the_standin_editor_layout_is_the_cpp_resized_geometry() {
+        // RemoteEditor::resized: bounds reduced by 8, the button centred in the bottom 28 strip
+        // at 220x28, the text in what is left.
+        let rect = |x, y, width, height| EditorRect { x, y, width, height };
+        // the editor's own size (setSize (380, 96))
+        let layout = remote_editor_layout(REMOTE_EDITOR_WIDTH, REMOTE_EDITOR_HEIGHT);
+        assert_eq!(layout.text, rect(8, 8, 364, 52));
+        assert_eq!(layout.button, rect(80, 60, 220, 28));
+        // a larger editor: the strip follows the bottom, the button stays centred in it
+        let layout = remote_editor_layout(800, 300);
+        assert_eq!(layout.text, rect(8, 8, 784, 256));
+        assert_eq!(layout.button, rect(290, 264, 220, 28));
+        // odd sizes: JUCE's centre truncates (364+1 wide reduced bounds centre at +182)
+        let layout = remote_editor_layout(381, 97);
+        assert_eq!(layout.text, rect(8, 8, 365, 53));
+        assert_eq!(layout.button, rect(80, 61, 220, 28));
+        // narrower than the button: keeping the centre overflows both sides equally
+        let layout = remote_editor_layout(200, 96);
+        assert_eq!(layout.text, rect(8, 8, 184, 52));
+        assert_eq!(layout.button, rect(-10, 60, 220, 28));
+    }
+
+    #[test]
+    fn the_standin_editor_close_hides_the_plugin_window_only_when_shown() {
+        // ~RemoteEditor: `if (shown) hideWindow()`
+        let mut state = RemoteEditorState::default();
+        assert_eq!(state.close(), None);
+        assert_eq!(state.follow(true, false, 42), Some(EditorCommand::Show { owner: 42 }));
+        assert_eq!(state.close(), Some(EditorCommand::Hide));
+        assert!(!state.shown());
+        // already closed out: a second close hides nothing, and showing again works
+        assert_eq!(state.close(), None);
+        assert_eq!(state.follow(true, false, 43), Some(EditorCommand::Show { owner: 43 }));
+        // dialogOpen: any modal top-level window counts, none (or only popups) does not
+        assert!(!remote_editor_dialog_open(&[]));
+        assert!(!remote_editor_dialog_open(&[false, false]));
+        assert!(remote_editor_dialog_open(&[false, true, false]));
+        assert_eq!(REMOTE_EDITOR_TEXT, "This plugin runs in a separate process: its interface opens in its own window.");
+        assert_eq!(REMOTE_EDITOR_BUTTON_TEXT, "Show the plugin window");
     }
 
     #[test]

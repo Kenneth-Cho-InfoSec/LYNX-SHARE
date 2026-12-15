@@ -62,7 +62,10 @@ The guards are:
   entry point (complex arithmetic, the effects interface and hardware-output
   routing, and the physmod bank / catalog / preset / parameter / instrument /
   table plumbing);
-- `physmod_parity_index_finding_is_guarded`: the `prm.index` finding below.
+- `physmod_parity_index_finding_is_guarded`: the `prm.index` finding below;
+- `flm_fx_laws_match_cpp`: the FLM effect knob laws from
+  `tests/FlmImport188fTests.inc` (`flm188f_effect_laws`) and the Tuned EQ
+  laws from `tests/PocketFx190byTests.inc`, against `lynx-fx::flm_fx`.
 
 ## C++ references
 
@@ -134,13 +137,13 @@ The other C++ tools do not give a usable vector reference here:
 - `fxrender` is not a configured target in `build-cpp` (it would also need the
   FabFilter substitute machinery outside these crates).
 
-## Engines covered (131 cases)
+## Engines covered (148 cases)
 
 | Crate | Cases |
 | --- | --- |
-| `lynx-dsp` | `biquad`, `dither`, `corrode`, `diptych`, `timeprism`, `platter`, `soundboard`, `harmonia`, `ember_classic`, `vox_strip`, `strike_shaper`, `ember_tape`, `mixsuite`, `lr_crossover`, `block_convolver`, `physmod::modal_bank`, `spectral_core::Fft`, `spectral_core::Stft`, `soft_clip`, `fast_math`, `crossfader`, `meter_scale`, `peak_shapes`, `half_band_block`, `fixed_block`, `minphase`, `plate_reverb`, `ildsp_math`, `layout_style`, `apex_limiter`, `pitcher`, `ren_dynamics`, `loudness`, `oversampler`, `crossfader_tables`, `ildsp_tables`, `space_verb`, `vitamin_law`, `meter_ballistics`, `aether`, `glow`, `hush`, `fruity_multiband`, `dynamics_suite` (Sentry Gate), `emphasis` (fx + engine), `voicematch` (opto, split de-esser, vocal de-esser), `fruity_dynamics`, `love_philter`, `vintage_phaser` |
+| `lynx-dsp` | `api560`, `bass_harmonics`, `buscomp2500`, `frequency_splitter`, `spreader_engine`, `low_lifter_fl`, `biquad`, `dither`, `corrode`, `diptych`, `timeprism`, `platter`, `soundboard`, `harmonia`, `ember_classic`, `vox_strip`, `strike_shaper`, `ember_tape`, `mixsuite`, `lr_crossover`, `block_convolver`, `physmod::modal_bank`, `spectral_core::Fft`, `spectral_core::Stft`, `soft_clip`, `fast_math`, `crossfader`, `meter_scale`, `peak_shapes`, `half_band_block`, `fixed_block`, `minphase`, `plate_reverb`, `ildsp_math`, `layout_style`, `apex_limiter`, `pitcher`, `ren_dynamics`, `loudness`, `oversampler`, `crossfader_tables`, `ildsp_tables`, `space_verb`, `vitamin_law`, `meter_ballistics`, `aether`, `glow`, `hush`, `fruity_multiband`, `dynamics_suite` (Sentry Gate), `emphasis` (fx + engine), `voicematch` (opto, split de-esser, vocal de-esser), `fruity_dynamics`, `love_philter`, `vintage_phaser` |
 | `lynx-dsp-b` | `morphine`, `host_slide`, `poi_zone` synth / Gate path / `Plugin` slots, `poi_zone` FX (`Tape`, `Chorus`, `Delay`), `sawer`, `harmless`, `harmless_front` (driving `harmless_engine`), `il_fx_kit`, `toxic`, `harmless_fx`, `plate_reverb`, `harmor_patch`, `sytrus`, `harmor`, `harmor_image` |
-| `lynx-fx` | `fl_legacy_fx` (`Eq7Engine`, `Delay1Engine`, `CenterEngine`, `BassBoostEngine`), `chorus_fx` (fruity, hyper and vintage engines), `convolver_fx`, `pocket_fx` (distortion, limiter classic, limiter, leveller, gate, trance delay, tape delay), `pocket_fx_a` (autoduck, chorus, spacer, stereoizer), `pocket_fx_b` (wow & flutter, phaser, flanger, tremolo), `pocket_fx_c` (waveshaper, compressor, spreader), `pocket_fx_d` (comb, multiband, tape stop), `pocket_fx_e` (eq, graphic EQ, filter), `pocket_multi_fx`, `pocket_reverb`, `phaserfx`, `pocket_super_saw`, `mixsuite`, `equo_fx`, `emphasizer_fx`, `multiband_delay_fx`, `delphi_math`, `channel_misc_fx`, `effect_response` |
+| `lynx-fx` | `fl_legacy_fx` (`Eq7Engine`, `Delay1Engine`, `CenterEngine`, `BassBoostEngine`), `chorus_fx` (fruity, hyper and vintage engines), `convolver_fx`, `pocket_fx` (distortion, limiter classic, limiter, leveller, gate, trance delay, tape delay), `pocket_fx_a` (autoduck, chorus, spacer, stereoizer), `pocket_fx_b` (wow & flutter, phaser, flanger, tremolo), `pocket_fx_c` (waveshaper, compressor, spreader), `pocket_fx_d` (comb, multiband, tape stop), `pocket_fx_e` (eq, graphic EQ, filter), `pocket_multi_fx`, `pocket_reverb`, `phaserfx`, `pocket_super_saw`, `mixsuite`, `equo_fx`, `emphasizer_fx`, `multiband_delay_fx`, `delphi_math`, `channel_misc_fx`, `effect_response`, `flm_fx` (pure FLM control laws) |
 | `lynx-physmod` | `lynx_model` for marimba, vibraphone, xylophone, glockenspiel, tubular bells and kalimba |
 
 `coverage.md` is the per-case manifest; `report.md` is the per-case measured
@@ -206,6 +209,20 @@ assertion stops casting the index.
   `anvil_knob_laws_match_cpp`.
 - `sse_mode` has no public API (`pub(crate)` only): it is exercised through
   the engines that set the SSE mode, and stays documented in `coverage.md`.
+- `lynx-dsp::mixsuite_ridge`, `mixsuite_omni` and `mixsuite_shell` now have
+  regression cases (`dsp.mixsuite_ridge`, `dsp.mixsuite_omni`,
+  `dsp.mixsuite_shell`: knob laws, the omni law round trips, Shell's 120
+  module orders and golden-setting renders); their `coverage.md` inventory
+  entries previously named cases that did not exist. `lynx-fx::flm_fx` (the
+  pure FL Studio Mobile control laws of `src/core/FlmEffects.{h,cpp}`) likewise
+  has a regression case (`fx.flm_fx`) plus the `flm_fx_laws_match_cpp` guard.
+  `lynx-dsp::bass_harmonics` and `lynx-dsp::low_lifter_fl` (the
+  `BassHarmonics.h` / `LowLifterFl.{h,cpp}` ports, including Low Lifter's
+  hidden bass law) likewise have regression cases (`dsp.bass_harmonics`,
+  `dsp.low_lifter_fl`), as does `lynx-dsp::frequency_splitter`
+  (`dsp.frequency_splitter`: FL default preset, saved-state mapping,
+  summed and per-bus renders);
+  the FLM module mapping (`flmfx::map`/`automate`) is not in that ported slice.
 - `lynx-fx::mixsuite` (strip texts / Ridge compressor laws) and
   `lynx-dsp-b::harmless_front` (driving `harmless_engine`) now have regression
   cases; `lynx-fx::phaserfx`, `pocket_multi_fx` and `pocket_reverb` have C++

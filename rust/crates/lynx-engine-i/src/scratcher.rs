@@ -705,6 +705,81 @@ impl Engine {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ the slot's effect
+
+/// The slot's effect (`Scratcher.cpp`'s `ScratcherEffect`, without the host's `Effect` base):
+/// forwards a parameter to the [`Engine`] only when it changed since the last block (FL hands the
+/// plugin a parameter only when it changes, so the motor's own Wave position stays until the platter
+/// is moved), then applies the Timecode type / RIAA preamp settings, processes the block and keeps
+/// the platter's position for `control_output(0)`.
+pub struct ScratcherEffect {
+    engine: Engine,
+    last: [f32; COUNT],
+    first: bool,
+    position: f32,
+}
+
+impl ScratcherEffect {
+    /// `sample` may be `None` (no sample / not found: the input passes, as in the C++).
+    pub fn new(sample: Option<&SampleData>) -> Self {
+        let mut engine = Engine::new();
+        if let Some(sample) = sample {
+            engine.set_sample(prepare_sample(sample));
+        }
+        Self { engine, last: [0.0; COUNT], first: true, position: 0.0 }
+    }
+
+    /// The wrapped engine (its `prepare` in the C++ is [`Self::prepare`]).
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn prepare(&mut self, sample_rate: f64) {
+        self.engine.set_sample_rate(sample_rate);
+    }
+
+    pub fn reset(&mut self) {
+        self.engine.reset();
+        // the parameters are re-sent on the next block even if unchanged (the engine is back at its
+        // defaults); `last` itself is left alone, as in the C++.
+        self.first = true;
+    }
+
+    /// `params` is the slot's full parameter array ([`COUNT`] controls plus the Timecode type and
+    /// RIAA preamp settings, [`PARAM_COUNT`] values); `n` is clamped to the buffers' lengths.
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32], n: usize, params: &[f32; PARAM_COUNT]) {
+        // FL hands the plugin a parameter only when it changes (ProcessParam): the motor's own Wave
+        // position stays until the platter is moved
+        for i in 0..COUNT {
+            if self.first || params[i] != self.last[i] {
+                self.last[i] = params[i];
+                self.engine.set_param(i, params[i]);
+            }
+        }
+        self.first = false;
+        self.engine.set_timecode(timecode_of(params[TIMECODE_TYPE]), params[RIAA_PREAMP] >= 0.5);
+        let n = n.min(left.len()).min(right.len());
+        self.engine.process(left, right, n);
+        self.position = self.engine.position();
+    }
+
+    /// Output 0: the platter's position (0...1), for the editor; every other output is 0.
+    pub fn control_output(&self, output: i32) -> f32 {
+        if output == 0 { self.position } else { 0.0 }
+    }
+}
+
+impl Default for ScratcherEffect {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+/// The slot's effect for `sample` (may be `None`: no sample / not found, the input passes).
+pub fn make(sample: Option<&SampleData>) -> ScratcherEffect {
+    ScratcherEffect::new(sample)
+}
+
 /// Whether a file dropped on the editor (an OS file drop or a drag from LYNX's Browser) is loaded
 /// onto the platter: LYNX's sample files (`core/SampleFiles.h`, the list `SampleLibrary::isSampleFile`
 /// and the Browser use), by extension.
@@ -938,6 +1013,103 @@ mod tests {
         e.set_param(ACCEL, 1.0);
         e.process(&mut l, &mut r, 256);
         assert!(rms(&l) > 0.0); // it plays in the first non-empty block, not after it
+    }
+
+    // the slot's parameters: the scratcher defaults (the kind's slot defaults) with `set` applied
+    fn fx_params(set: &[(usize, f32)]) -> [f32; PARAM_COUNT] {
+        let mut p = [0.0f32; PARAM_COUNT];
+        p[..COUNT].copy_from_slice(&defaults());
+        for &(k, v) in set {
+            p[k] = v;
+        }
+        p
+    }
+
+    // runs the slot effect for `blocks` blocks of 256 on a silent input; returns the last `keep`
+    fn run_fx(e: &mut ScratcherEffect, params: &[f32; PARAM_COUNT], blocks: usize, keep: usize) -> (Vec<f32>, Vec<f32>) {
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for _ in 0..blocks {
+            let (mut bl, mut br) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            e.process(&mut bl, &mut br, 256, params);
+            l.extend_from_slice(&bl);
+            r.extend_from_slice(&br);
+        }
+        let from = l.len() - keep.min(l.len());
+        (l[from..].to_vec(), r[from..].to_vec())
+    }
+
+    // Scratcher.cpp `ScratcherEffect` / `make` (the slot cases of flscr165_motor_mode, driven
+    // through the wrapper instead of the bare engine in `motor_mode` above)
+    #[test]
+    fn slot_wrapper_motor_mode() {
+        let smp = sine(44100, 441, 0.5);
+        // Speed 0.5 = 1x through the slot: 441 Hz once the inertia has settled
+        let mut e = make(Some(&smp));
+        e.prepare(44100.0);
+        let p = fx_params(&[(TRANSPORT, 1.0), (SPEED, 0.5), (ACCEL, 1.0), (VOLUME, 1.0)]);
+        // like FL, the sample takes over at the end of the first block: that block adds nothing
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        e.process(&mut l, &mut r, 256, &p);
+        assert_eq!(rms(&l), 0.0);
+        let (l, r) = run_fx(&mut e, &p, 600, 44100);
+        let hz = rising_per_second(&l, 44100.0);
+        assert!((hz - 441.0).abs() < 2.0, "slot motor: {hz:.2} Hz (want 441)");
+        assert!(rms(&l) > 0.3 && (rms(&l) - rms(&r)).abs() < 1e-6); // centred
+        // output 0 is the platter's position for the editor (0...1); the others are silent
+        let pos = e.control_output(0);
+        assert!((0.0..=1.0).contains(&pos));
+        assert_eq!(e.control_output(1), 0.0);
+        assert_eq!(e.control_output(-1), 0.0);
+        // backwards: the reported position runs down (or stays near 0), as in the C++ case
+        let mut b = make(Some(&smp));
+        let pb = fx_params(&[(TRANSPORT, 0.0), (ACCEL, 1.0)]);
+        run_fx(&mut b, &pb, 40, 16);
+        let a = b.control_output(0);
+        run_fx(&mut b, &pb, 4, 16);
+        let bpos = b.control_output(0);
+        assert!(a != bpos && (bpos < a || a < 0.05), "backwards position {a} -> {bpos}");
+    }
+
+    // ScratcherEffect with no sample: the input passes with gain 1, nothing is added
+    #[test]
+    fn slot_wrapper_without_a_sample_passes_the_input() {
+        let mut e = make(None);
+        let (mut l, mut r) = (vec![0.25f32; 64], vec![-0.5f32; 64]);
+        e.process(&mut l, &mut r, 64, &fx_params(&[(TRANSPORT, 1.0)]));
+        assert_eq!(l[10], 0.25);
+        assert_eq!(r[63], -0.5);
+        assert_eq!(e.control_output(0), 0.0);
+    }
+
+    // ScratcherEffect::reset re-sends the parameters on the next block (`first` again), and a
+    // changed parameter reaches the engine while an unchanged one leaves the motor alone
+    #[test]
+    fn slot_wrapper_reset_resends_and_changes_apply() {
+        let smp = sine(44100, 441, 0.5);
+        let mut e = make(Some(&smp));
+        e.prepare(44100.0);
+        let p = fx_params(&[(TRANSPORT, 1.0), (SPEED, 0.5), (ACCEL, 1.0), (VOLUME, 1.0)]);
+        let (l, _) = run_fx(&mut e, &p, 100, 4096);
+        assert!(rms(&l) > 0.1); // playing forwards
+        // reset: the engine is back at its defaults (transport stopped); the same parameters are
+        // re-sent because `first` is set again, so the platter plays forwards once more. Without
+        // the re-send it would stay stopped (and silent) forever.
+        e.reset();
+        let (l, _) = run_fx(&mut e, &p, 100, 4096);
+        assert!(rms(&l) > 0.1);
+        // a changed Timecode type / RIAA setting reaches the engine on the next block
+        let mut p2 = p;
+        p2[TIMECODE_TYPE] = timecode_value(1); // Serato Mk2, Side A
+        p2[RIAA_PREAMP] = 1.0;
+        let (mut l, mut r) = (vec![0.0f32; 16], vec![0.0f32; 16]);
+        e.process(&mut l, &mut r, 16, &p2);
+        assert_eq!(e.engine().timecode_state(), 1);
+        // and back off (the value 0.0 is FL's "Off" list entry, state -1)
+        let mut p3 = p2;
+        p3[TIMECODE_TYPE] = 0.0;
+        p3[RIAA_PREAMP] = 0.0;
+        e.process(&mut l, &mut r, 16, &p3);
+        assert_eq!(e.engine().timecode_state(), -1);
     }
 
     // flscr165_hold_mute_pan

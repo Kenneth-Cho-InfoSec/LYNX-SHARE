@@ -78,6 +78,15 @@ Crate for the ARA 2 host bookkeeping and the CLAP plugin extensions that were no
     settings and its modulation links in when it is built, so a parallel slot keeps its running effect only when
     all of that is unchanged; editor bookkeeping (title, smart disable, the rest of the hosted plugin's saved
     state) is not part of it.
+- `stretch_key.rs` - the deferred stretch render's key and deferral decision of `src/core/RackRenderer.cpp`
+  (round 190un, issue #381): `stretch_request_key` (the file, kind, tempo, stretch settings and warp points,
+  every warp-mode setting, the precomputed span's variant key and, for an audio clip, the PolyEdit state key -
+  formatted exactly as the C++: `|%.17g` pieces, `std::to_string` in the variant key, `%.6g` in the options key)
+  and `stretch_deferrable` (both sides the same sample-like channel - a sampler or audio clip with one file, no
+  zones, not FLM's Slicer / DW Sampler - and the new side a stretch not already playing), with their helpers
+  `stretch_options_of` / `stretch_options_key` / `preserve_division_beats` / `stretch_bakes_pitch`
+  (`src/core/TimeStretch.cpp`), `variant_key` (`src/core/SamplePrecompute.h`) and `polyedit_state_key`
+  (`src/core/PolyEdit.cpp`). Tests from `tests/StretchDefer190unTests.inc` (`stretch190un_request_key`).
 
 ## Skipped as already ported (duplicates)
 
@@ -122,7 +131,7 @@ host should stay in one crate.
 
 ## Tests
 
-`cargo test -p lynx-plugin-e` -> 156 passing:
+`cargo test -p lynx-plugin-e` -> 167 passing:
 
 - ARA model / archives (17): base64 round trip and failures (padding ending a block, junk refused, empty text),
   archive restore with the archive-id fallback (and an empty saved archive), pending-archive merge / replace /
@@ -162,4 +171,11 @@ host should stay in one crate.
   channels stay, undo after a reload keeping the new instance, a reload starting from the song's saved state while
   editing only the shape, a container's branch / child / link structure deciding its reuse (an extra child is not the
   same), and a container child keeping its sound fields but not its labels.
+- Stretch request key (11, from `tests/StretchDefer190unTests.inc`): the whole key text of the C++ test channel
+  pinned byte for byte, and every change the C++ test makes to it (tempo, warp beats, stretch method, a warp-mode
+  grain, a precompute flag move it; name and volume do not), a sampler's region / loop-override variant key and
+  an audio clip's PolyEdit state key, the deferral verdicts of the C++ test plus zones / no file / mixed kinds /
+  FLM Slicer and DW Sampler markers, the options key's Beats law / preserve / loop / envelope and Tones / Texture
+  / Complex Pro branches, the preserve divisions, the precompute list's order, the FNV state key, and the
+  `%.6g` / `%.17g` / `%f` number formats.
 

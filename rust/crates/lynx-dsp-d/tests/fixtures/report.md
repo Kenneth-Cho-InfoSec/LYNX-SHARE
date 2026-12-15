@@ -91,6 +91,9 @@
 | dsp.mixsuite_ember | regression | 1e-6 | 0e0 | 128 |
 | dsp.mixsuite_fret | regression | 1e-6 | 0e0 | 128 |
 | dsp.mixsuite_kiln | regression | 1e-6 | 0e0 | 128 |
+| dsp.mixsuite_ridge | regression | 1e-6 | 0e0 | 128 |
+| dsp.mixsuite_omni | regression | 1e-6 | 0e0 | 128 |
+| dsp.mixsuite_shell | regression | 1e-6 | 0e0 | 128 |
 | tables.ildsp | regression | 0e0 | 0e0 | 122 |
 | dspb.poi_zone | cpp | 1e-6 | 0e0 | 256 |
 | fx.fl_legacy_eq7 | regression | 0e0 | 0e0 | 128 |
@@ -137,4 +140,11 @@
 | fx.effect_response | regression | 1e-4 | 0e0 | 52 |
 | dsp.vintage_phaser | regression | 1e-6 | 0e0 | 128 |
 | dspb.sytrus_engine | regression | 1e-6 | 0e0 | 128 |
+| dsp.api560 | regression | 1e-6 | 0e0 | 128 |
+| dsp.buscomp2500 | regression | 1e-6 | 0e0 | 128 |
+| dsp.spreader_engine | regression | 1e-6 | 0e0 | 128 |
+| dsp.frequency_splitter | regression | 1e-6 | 0e0 | 128 |
+| dsp.bass_harmonics | regression | 1e-6 | 0e0 | 128 |
+| dsp.low_lifter_fl | regression | 1e-6 | 0e0 | 128 |
+| fx.flm_fx | regression | 0e0 | 0e0 | 87 |
 | dspb.harmor_resynth | regression | 1e-6 | 0e0 | 33 |

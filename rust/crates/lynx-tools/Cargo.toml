@@ -9,5 +9,7 @@ lynx-core = { workspace = true }
 lynx-formats = { workspace = true }
 lynx-engine = { workspace = true }
 lynx-codecs = { workspace = true }
+lynx-core-g = { workspace = true }
+lynx-dsp-b = { workspace = true }
 lynx-dsp-f = { workspace = true }
 lynx-xmp = { workspace = true }

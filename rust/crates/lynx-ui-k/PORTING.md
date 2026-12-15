@@ -161,7 +161,23 @@ model is `lynx_engine::audio_edit` (already ported), reused here by adding `lynx
 ### Sampler import UI (`src/ui/SamplerImportUi.cpp`) — `sampler_import_ui.rs`
 - the extension checks (`handles`, `opens_as_program`), the disk `Access` (exists / size / read / read at), the
   content-addressed WAV writing under `imported-samples/<file>`, the bounded file search, the report text and the
-  instrument menu entries.
+  instrument menu entries. `Access` gained the `roots` field (`flStudioAccess().roots` in the C++ UI; the disk
+  access leaves it empty for the host to fill).
+
+### Sampler importer (`src/core/SamplerImport.cpp`) — `sampler_import.rs`
+- the `msimport` entry points over this crate's `Access`: `build_state`, `state_of_file` (.dwp / .dwb
+  versions 36–38, short records completed as DirectWave reads them), `find_zone_sample` with `resolve_fl_path`
+  (the C++ leading-variable / POSIX-separator laws), `instrument_names`, `read_program`, `import_file`,
+  `import_program`, `program_state`, `store_samples` (WAV/AIFF/NCW probing, embedded-audio storing, dropping
+  zones without audio) and `wav_file`, plus the Kontakt detection / protected refusal and the GigaStudio time
+  code. The pure format parsers behind them (DirectWave state, .gig, .nki, .sf2/.sf3, NCW probe) are already
+  ported in `lynx-core-g` and are reused through its `Access` trait rather than duplicated; this module adapts
+  the host `Access` to that trait (POSIX separator normalisation) and converts the report to `report_text`'s.
+  Tests follow `tests/Formats190iiTests.inc` / `Formats190sxTests.inc` (the state round trip, the v36 record,
+  the sample search, the .dwp / .gig / .sf2 imports, Kontakt protection, malformed inputs). One divergence
+  remains inside `lynx-core-g`: its .dwp import resolves FL variables by substitution (anywhere in the path)
+  where the C++ resolves a leading variable only — the `Bridge` separator normalisation keeps the files found
+  on a POSIX host, and `find_zone_sample` here follows the C++ exactly.
 
 ### Edison session / processor (`src/core/EdisonFx.cpp` realtime half) — `edison_session.rs`
 - the lock-free `Ring`, the realtime `Processor` (gate-driven recording with pre-roll, jump markers, input metering,
@@ -190,6 +206,7 @@ markers, their commands and the beat-time axis) and `lynx_platform::paths` (sett
   (paths, images, colours), the Wave Traveller editor's widgets, the sampler import menu / dialog.
 - Edison's scripting: the embedded Python VM and the `enveditor` module built on `ScriptSamples`; `Utils`, forms
   shown to the user and the built-in scripts' text.
-- The sampler importer itself (`src/core/SamplerImport.cpp`): the .dwp / .dwb / .gig / .nki / .sf2 readers.
+- The sampler import's host glue: filling `Access::roots` from FL's folders (`flStudioAccess().roots`), the
+  import menu / dialog and running the import off the message thread (`SamplerImportUi.cpp`).
 - The Windows system clipboard in `AudioClipboard` (the host's), and EdisonScript's `delete … Copy` to the clipboard
   (a host callback).

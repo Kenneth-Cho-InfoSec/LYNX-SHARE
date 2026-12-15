@@ -67,8 +67,9 @@ pub fn make_instrument(kind: InstrumentKind, sample: Option<Arc<SampleData>>) ->
             Some(Box::new(crate::drum::DrumInstrument::new(kind)))
         }
         InstrumentKind::Synth => Some(Box::new(crate::synth::SynthInstrument::new())),
-        InstrumentKind::Sampler | InstrumentKind::Fruityslicer => {
-            Some(Box::new(crate::sampler::SamplerInstrument::new(sample, false)))
+        InstrumentKind::Sampler => Some(Box::new(crate::sampler::SamplerInstrument::new(sample, false))),
+        InstrumentKind::Fruityslicer => {
+            Some(Box::new(crate::sampler::SamplerInstrument::with_slicer(sample, true)))
         }
         InstrumentKind::AudioClip => Some(Box::new(crate::sampler::SamplerInstrument::new(sample, true))),
         InstrumentKind::Controller => Some(Box::new(crate::controller::ControllerInstrument::new())),

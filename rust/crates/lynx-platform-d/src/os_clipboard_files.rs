@@ -140,18 +140,25 @@ pub fn files_of_hdrop(block: &[u8]) -> Vec<String> {
     }
     let list = &block[p_files..];
     if wide {
+        // the C++ walk: `while (p < end && *p != 0) { q = p; while (q < end && *q != 0) ++q; add(p, q - p); p = q + 1; }`
+        // — a name that runs to the block end unterminated still decodes, one wchar at a time
         let mut at = 0;
         while at + 1 < list.len() {
+            if list[at] == 0 && list[at + 1] == 0 {
+                break; // the empty name ends the list
+            }
             let mut end = at;
             while end + 1 < list.len() && !(list[end] == 0 && list[end + 1] == 0) {
                 end += 2;
             }
-            if end == at {
-                break; // the empty name ends the list
-            }
-            let units: Vec<u16> = list[at..end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            // `end` is at the name's terminator unit, or at its last unit when the block ends without one:
+            // the name runs to the terminator (excluded) or through that last unit (included, clamped to
+            // the complete units the block actually holds)
+            let terminated = end + 1 < list.len() && list[end] == 0 && list[end + 1] == 0;
+            let name_end = if terminated { end } else { (end + 2).min(at + (list.len() - at) / 2 * 2) };
+            let units: Vec<u16> = list[at..name_end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             out.push(String::from_utf16_lossy(&units));
-            at = end + 2;
+            at = name_end + 2; // step over the terminator (or past the block end: the walk is done)
         }
     } else {
         let mut at = 0;
@@ -981,6 +988,14 @@ mod x11 {
         pub token: String,
     }
 
+    /// A selection's bytes as text: `juce::String::fromUTF8 (data, numItems)` stops at the first NUL (JUCE's
+    /// range constructor returns there), so a NUL-terminated property — the usual form — and anything a
+    /// sender put after a NUL both end the text. Invalid UTF-8 is lossy, as everywhere here.
+    pub(super) fn text_of_bytes(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
     /// The C++ `readX11`: owner + (when the owner is someone else's and files were wanted) the file list
     /// from the first target that names any. The token is the owner's hex, plus `|` and the joined list
     /// when the loop ran.
@@ -997,7 +1012,7 @@ mod x11 {
         }
         for target in super::X11_TARGETS {
             let bytes = conn.request_target(clipboard, target);
-            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let text = text_of_bytes(&bytes);
             for p in os_paste::paths_of_text(&text) {
                 out.files.push(p);
             }
@@ -1023,7 +1038,7 @@ mod x11 {
         for target in ["UTF8_STRING", "STRING"] {
             let bytes = conn.request_target(clipboard, target);
             if !bytes.is_empty() {
-                return String::from_utf8_lossy(&bytes).into_owned();
+                return text_of_bytes(&bytes);
             }
         }
         String::new()
@@ -1257,6 +1272,33 @@ mod tests {
         assert_eq!(files_of_hdrop(&flag2), ["z"]);
         // an all-zero wide list: the first empty name ends it
         assert!(files_of_hdrop(&build_hdrop(&[], true)).is_empty());
+    }
+
+    #[test]
+    fn hdrop_wide_walk_to_the_block_end() {
+        // the C++ walk (`while (p < end && *p != 0)`) decodes a final name that runs to the block end
+        // unterminated — including a one-wchar name, whose scan stops on its only unit
+        let mut cut = build_hdrop(&["a"], true);
+        cut.truncate(cut.len() - 4); // the terminator and the empty name, both gone
+        assert_eq!(files_of_hdrop(&cut), ["a"]);
+        let mut cut = build_hdrop(&["ab", "c"], true);
+        cut.truncate(cut.len() - 4);
+        assert_eq!(files_of_hdrop(&cut), ["ab", "c"]);
+        let mut cut = build_hdrop(&["ab"], true);
+        cut.truncate(cut.len() - 4);
+        assert_eq!(files_of_hdrop(&cut), ["ab"]);
+        // terminated name, but the list's empty name is cut away: the walk ends at the block end
+        let mut cut = build_hdrop(&["abc"], true);
+        cut.truncate(cut.len() - 2);
+        assert_eq!(files_of_hdrop(&cut), ["abc"]);
+        // only the first byte of the terminator unit survives: still just the name
+        let mut cut = build_hdrop(&["a"], true);
+        cut.truncate(cut.len() - 3);
+        assert_eq!(files_of_hdrop(&cut), ["a"]);
+        // ANSI, the same shape: a one-char final name with nothing after it
+        let mut cut = build_hdrop(&["a"], false);
+        cut.truncate(cut.len() - 2);
+        assert_eq!(files_of_hdrop(&cut), ["a"]);
     }
 
     #[test]
@@ -1497,6 +1539,23 @@ mod tests {
         assert_eq!(os_paste::enabled(), was);
     }
 
+    /// JUCE's `String::fromUTF8 (data, numItems)` (the C++ `requestTarget`) stops at the first NUL: a
+    /// NUL-terminated property yields its text, and anything after a NUL is not part of it.
+    #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+    #[test]
+    fn x11_text_stops_at_the_first_nul() {
+        use super::x11::text_of_bytes;
+        assert_eq!(text_of_bytes(b"file:///tmp/a.wav"), "file:///tmp/a.wav");
+        assert_eq!(text_of_bytes(b"file:///tmp/a.wav\0"), "file:///tmp/a.wav");
+        assert_eq!(text_of_bytes(b"file:///tmp/a.wav\0garbage\nmore"), "file:///tmp/a.wav");
+        assert_eq!(text_of_bytes(b"file:///tmp/a.wav\nfile:///tmp/b.wav\0"), "file:///tmp/a.wav\nfile:///tmp/b.wav");
+        assert_eq!(text_of_bytes(b"\0abc"), "");
+        assert_eq!(text_of_bytes(b""), "");
+        assert_eq!(text_of_bytes("café\0x".as_bytes()), "café");
+        // and the truncated text is the file list the C++ would parse
+        assert_eq!(os_paste::paths_of_text(&text_of_bytes(b"file:///tmp/a.wav\0file:///tmp/b.wav")), ["/tmp/a.wav"]);
+    }
+
     /// Round190tpCheck.inc's X11 section, end to end when a display is usable: a fake owner (another
     /// connection) answers `text/uri-list`, then GNOME's form, over the real X server. Skips - without
     /// failing - exactly where the C++ check notes the skip (desktop display, an owner already there).
@@ -1529,6 +1588,11 @@ mod tests {
             // GNOME's own form only
             if start_fake_owner_for_checks("x-special/gnome-copied-files", &format!("copy\n{}", uri(&b))).is_empty() {
                 assert_eq!(read_system_files(), [copied[1].clone()]);
+                stop_fake_owner_for_checks();
+            }
+            // a NUL ends the text (JUCE's string): what follows it is not read
+            if start_fake_owner_for_checks("text/uri-list", &format!("{}\0{}", uri(&a), uri(&b))).is_empty() {
+                assert_eq!(read_system_files(), [copied[0].clone()]);
                 stop_fake_owner_for_checks();
             }
             // an owner without a file list gives no files

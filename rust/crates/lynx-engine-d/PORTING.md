@@ -118,6 +118,20 @@ stubs.
   `Outbox`, and now `Place` / `Use`, `for_each_ref` (both), `ref_at` (both), `uses`, `sanitize`,
   `value_edits` and `end_session`. Boundary: `to_render` needs `live::unplayable` and the
   stand-in helpers.
+- `live_sessions.rs` — `engine/LiveSessions.{h,cpp}`'s pure decisions beyond the state machine:
+  the patch/commit/permissions wire forms (`patch_to_value` / `patch_from_value` /
+  `patch_round_trip`, `commit_to_value` / `commit_from_value`, `perms_to_value` /
+  `perms_from_value`; the carrier serializer and `tokenize` / `detokenize` are closures),
+  `proposal_from_value` + `rate_refused_commit`, `commit_recipients`, `rejection_hint`, the
+  media token maps (`token_map`, `detokenize_places`, `digest`), and the throttles and unions
+  (`NeedsTracker` for `updateNeeds`/`broadcastNeeds`, `PeopleBroadcaster` + `people_wire` for
+  `sendPeople`, `PresenceTracker` for `sendPresence`, `PollTracker` for `pollLocal`,
+  `KeptLocalNotifier` for `noteKeptLocal`), plus `has_clips` / `needs_timeline`, `RenderGate`
+  and `render_plan` (`maybeRenderStandIns`'s item/signature decisions; posting the renders is
+  the caller's).
+- `session_pack.rs` also has `source_hash` and `freeze_source` (`SessionPack.cpp`'s mini-song
+  hashes; the project serializer is a closure and `freeze::whyNotTrack` is the caller's
+  verdict, asked only for a channel still on its insert).
 - `live_remote_plugins.rs` — the pure parts of `engine/LiveRemotePlugins.cpp`: the
   `shared` / `rbusy` wire forms (`shared_to_value` / `shared_from_value` with the wire
   truncations before `clean`, `keys_to_value` / `keys_from_value` capped at 4096
@@ -131,7 +145,7 @@ stubs.
 
 ## Tests
 
-`cargo test -p lynx-engine-d` → 170 passing. Cases come from the matching C++ tests where one
+`cargo test -p lynx-engine-d` → 182 passing. Cases come from the matching C++ tests where one
 exists: `tests/RemoteProjectControlTests.cpp` (`patchSemantics`, `discoveryCleanup`),
 `tests/RemoteInstrumentEditsTests.cpp` (`jsonNesting`, `jsonUtf8`, `authentication`),
 `tests/RemoteNotesTests.inc` (`remoteNotesRoundtrip`), `tests/Remote190aiTests.inc`
@@ -157,11 +171,13 @@ modules have direct tests. The Windows branch is checked with
 
 ## Remaining work
 
-- `ProjectFile` (the full document) and `SessionPack`: the project document lives in `lynx-app`
-  (a dev-dependency here would risk a cycle), and SessionPack also needs the live-session model.
-- The live-session replica / authority (`Authority::propose` and `set_participants`, `diff` and
-  `apply`, `to_render`, the `LiveSessions` state machine): they need the full `Song` entity
-  machinery and the session transport.
+- `ProjectFile` (the full document): the project document lives in `lynx-app` (a
+  dev-dependency here would risk a cycle), so the serializer stays a closure wherever a hash
+  or a wire form needs it. `SessionPack`'s `render` / `renderFreeze` / `renderSelection` need
+  `ExportJob` and stay with their host.
+- The `LiveSessions` manager's wiring (the relay pump, `handleMessage`'s engine calls, the
+  journal writes, media transfer): the state machine and the pure decisions it calls are
+  ported; the wiring needs the engine and the transport.
 - The `LiveLink` HTTP request helper (the system libcurl / WinHTTP transport) and
   `LiveRemotePlugins`' running-instance half (`runningAt`, the hosted editor window).
 - `FlStudioExport`'s concrete render side: `flpexport::planRenders`, `makeFreezeSong` /

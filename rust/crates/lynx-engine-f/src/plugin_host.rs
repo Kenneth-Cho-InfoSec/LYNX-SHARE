@@ -555,6 +555,41 @@ pub fn hosted_plugin_file(path: &str) -> bool {
     [".vst3", ".clap", ".dll", ".component", ".lv2"].iter().any(|e| p.ends_with(e))
 }
 
+/// `PluginHost::suggestedFolders`: the standard folders first (even before they exist, as plugins
+/// installed later land there), then FL Studio's VST folders and the FL plugin database's plugin
+/// folders — the latter two only where the folder exists, the database ones only where the path is
+/// absolute. Each folder once (`addIfNotAlreadyThere`). `is_directory` is the filesystem question.
+pub fn suggested_folders(
+    standard: &[String],
+    fl_vst_folders: &[String],
+    fl_database_folders: &[String],
+    is_directory: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut add_if_absent = |paths: &mut Vec<String>, folder: &str| {
+        if !paths.iter().any(|p| p == folder) {
+            paths.push(folder.to_string());
+        }
+    };
+    for folder in standard {
+        add_if_absent(&mut paths, folder);
+    }
+    let mut add_existing = |paths: &mut Vec<String>, folder: &str| {
+        if is_directory(folder) {
+            add_if_absent(paths, folder);
+        }
+    };
+    for folder in fl_vst_folders {
+        add_existing(&mut paths, folder);
+    }
+    for folder in fl_database_folders {
+        if is_absolute_path(folder) {
+            add_existing(&mut paths, folder);
+        }
+    }
+    paths
+}
+
 /// `PluginHost::filesToScanFor`'s filter: the candidate paths worth loading, in order, once each
 /// (case-insensitive), without blacklisted files, at most 32 (a project rarely needs more; the rest waits for
 /// the background scan). The directory walk and the plugin database match are the caller's.
@@ -1364,6 +1399,7 @@ pub fn scan_child_xml(formats: &[&dyn lynx_bridge::plugin_host::PluginFormat], f
 // ---------------------------------------------------------------------------------------------------------------
 
 use lynx_core::song::channel::PluginRef;
+use lynx_core_e::plugin_substitutes::PluginIdentity as ForeignPluginIdentity;
 use lynx_core_e::plugin_substitutes::plugin_identity;
 use lynx_core_h::remote_plugins;
 
@@ -1506,11 +1542,11 @@ pub fn find_by_identity<'a>(
 /// `PluginHost::identityOf`: an imported FL plugin's identity comes from its wrapper record; otherwise the JUCE
 /// identifier gives the format (and the VST2 id) and the saved state the raw state (VST3: the `IComponent` part
 /// of JUCE's XML state).
-pub fn identity_of(ref_: &PluginRef) -> PluginIdentity {
+pub fn identity_of(ref_: &PluginRef) -> ForeignPluginIdentity {
     if ref_.foreign.format != ForeignPluginFormat::None {
         return plugin_identity(&ref_.foreign);
     }
-    let mut id = PluginIdentity { name: ref_.name.clone(), ..PluginIdentity::default() };
+    let mut id = ForeignPluginIdentity { name: ref_.name.clone(), ..ForeignPluginIdentity::default() };
     // JUCE's identifier: "<format>-<name>-<file hash>-<unique id>" (hex)
     let text = ref_.id.as_str();
     let format = text.split_once('-').map_or(text, |(format, _)| format);
@@ -2064,6 +2100,25 @@ mod tests {
         assert!(!scan_decision(false, false, false, 0, false, &watch, 0, false).accepted);
         assert_eq!(scan_timeout_ms(4), 36_000);
         assert_eq!(scan_failure_format("/x/y.vst3"), "VST3");
+    }
+
+    #[test]
+    fn suggested_folders_are_standard_then_existing_fl_folders() {
+        // PluginHost::suggestedFolders: the standard folders unconditionally (even before they
+        // exist), FL's VST folders where they are directories, then the database's absolute
+        // folders where they are directories — each once.
+        let standard: Vec<String> = ["/usr/lib/vst3", "/usr/lib/vst3", "/missing/standard"].iter().map(|s| s.to_string()).collect();
+        let fl_vst: Vec<String> = ["/fl/VstPlugins", "/fl/original", "/usr/lib/vst3"].iter().map(|s| s.to_string()).collect();
+        let fl_db: Vec<String> = ["relative/db-folder", "/db/exists", "/db/missing", "C:\\db\\win"].iter().map(|s| s.to_string()).collect();
+        let found = suggested_folders(&standard, &fl_vst, &fl_db, |p| p != "/missing/standard" && p != "/fl/original" && p != "/db/missing");
+        assert_eq!(
+            found,
+            vec!["/usr/lib/vst3".to_string(), "/missing/standard".to_string(), "/fl/VstPlugins".to_string(), "/db/exists".to_string(), "C:\\db\\win".to_string()]
+        );
+        // Nothing anywhere: the standard folders still lead, once each.
+        let only = suggested_folders(&standard, &[], &[], |_| false);
+        assert_eq!(only, vec!["/usr/lib/vst3".to_string(), "/missing/standard".to_string()]);
+        assert!(suggested_folders(&[], &[], &[], |_| true).is_empty());
     }
 
     #[test]

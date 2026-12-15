@@ -91,6 +91,14 @@ pub enum TransportAction {
     None,
 }
 
+/// A key by its arrow role (`keyPressed` handles only left and right).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowKey {
+    Left,
+    Right,
+    Other,
+}
+
 /// What a seek has to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SeekAction {
@@ -182,6 +190,25 @@ impl EditorModel {
             };
             TransportAction::OwnPlay(from)
         }
+    }
+
+    /// One frame at the video's rate (30 fps when the reported rate is not above 1), the step of
+    /// the left/right arrow keys (`keyPressed`).
+    pub fn frame_step(&self) -> f64 {
+        1.0 / if self.info.fps > 1.0 { self.info.fps } else { 30.0 }
+    }
+
+    /// The left/right arrow keys: one frame back (never before 0) or forward, through the same
+    /// clamped seek as the slider. `None` for any other key (the C++ does not handle it, and
+    /// the model does not move).
+    pub fn key_seek(&mut self, key: ArrowKey, bpm: f64, ppq: f64, player_running: bool) -> Option<SeekAction> {
+        let frame = self.frame_step();
+        let t = match key {
+            ArrowKey::Left => (self.now_time - frame).max(0.0),
+            ArrowKey::Right => self.now_time + frame,
+            ArrowKey::Other => return None,
+        };
+        Some(self.seek(t, bpm, ppq, player_running))
     }
 
     pub fn stop_playback(&self) -> TransportAction {
@@ -1271,6 +1298,38 @@ mod tests {
         assert_eq!(m.seek(3.0, 120.0, 960.0, true), SeekAction::OwnPlay { seconds: 3.0, then_pause: false });
         assert_eq!(m.seek(3.0, 120.0, 960.0, false), SeekAction::OwnPlay { seconds: 3.0, then_pause: true });
         assert_eq!(m.now_time, 3.0);
+    }
+
+    #[test]
+    fn arrow_keys_step_one_frame() {
+        // at 25 fps a step is 0.04 s; left never goes before 0, right clamps at the duration
+        // through the shared seek
+        let mut m = EditorModel { info: Info { duration: 10.0, fps: 25.0, ..Default::default() }, ..Default::default() };
+        m.settings.slave = false;
+        assert_eq!(m.frame_step(), 0.04);
+        m.now_time = 1.0;
+        assert_eq!(m.key_seek(ArrowKey::Right, 120.0, 960.0, true), Some(SeekAction::OwnPlay { seconds: 1.0 + 1.0 / 25.0, then_pause: false }));
+        assert_eq!(m.now_time, 1.0 + 1.0 / 25.0);
+        assert_eq!(m.key_seek(ArrowKey::Left, 120.0, 960.0, true), Some(SeekAction::OwnPlay { seconds: 1.0, then_pause: false }));
+        m.now_time = 0.02;
+        assert_eq!(m.key_seek(ArrowKey::Left, 120.0, 960.0, true), Some(SeekAction::OwnPlay { seconds: 0.0, then_pause: false }));
+        m.now_time = 9.99;
+        assert_eq!(m.key_seek(ArrowKey::Right, 120.0, 960.0, true), Some(SeekAction::OwnPlay { seconds: 10.0, then_pause: false }));
+        assert_eq!(m.now_time, 10.0);
+        // any other key is not handled and does not move the model
+        assert_eq!(m.key_seek(ArrowKey::Other, 120.0, 960.0, true), None);
+        assert_eq!(m.now_time, 10.0);
+        // a rate of 1 fps or below (or none) steps at 30 fps, as in the C++
+        for fps in [0.0, 0.5, 1.0, f64::NAN, f64::NEG_INFINITY] {
+            let m = EditorModel { info: Info { fps, ..Default::default() }, ..Default::default() };
+            assert_eq!(m.frame_step(), 1.0 / 30.0, "fps {fps}");
+        }
+        // slaved, the step goes through the song-ticks seek
+        let mut m = EditorModel { info: Info { duration: 10.0, fps: 50.0, ..Default::default() }, ..Default::default() };
+        m.settings.slave = true;
+        m.now_time = 1.0;
+        let a = m.key_seek(ArrowKey::Right, 120.0, 960.0, false);
+        assert_eq!(a, Some(SeekAction::SongTicks((1.0 + 1.0 / 50.0) * 120.0 / 60.0 * 960.0)))
     }
 
     #[test]

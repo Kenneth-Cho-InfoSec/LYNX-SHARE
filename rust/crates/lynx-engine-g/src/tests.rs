@@ -1362,6 +1362,99 @@ fn live190dr2_fade_switch_sets_short_edge_fades() {
 }
 
 #[test]
+fn c164p_stretch_panel_rules() {
+    // tests/ClipPitch164Tests.inc (applyFlStretchPanel, src/core/FlpImport.cpp)
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut s, 0, 700, 0, 0.0, 2.0, 120.0); // Resample: nothing changes
+    assert_eq!(s.pitch, 0.0);
+    assert!(!s.keep_pitch && s.stretch_beats == 0.0);
+    clip_sample::apply_fl_stretch_panel(&mut s, 0, 0, -10000, 0.0, 2.0, 120.0); // MUL x0.5: 1 s = 2 beats at 120 BPM
+    assert!((s.stretch_beats - 2.0).abs() < 1e-5 && !s.keep_pitch);
+    assert_eq!(s.stretch_mul, -10000);
+    let mut t = SamplerSettings::default();
+    t.pitch = 20.0;
+    clip_sample::apply_fl_stretch_panel(&mut t, 5, 1200, 0, 0.0, 0.0, 120.0); // clamped to LYNX's ±24 semitones
+    assert_eq!(t.pitch, 24.0);
+    assert!(t.keep_pitch);
+    assert_eq!(t.fl_stretch_mode, 5);
+    assert_eq!(t.fl_stretch_pitch, 1200);
+    assert_eq!(t.stretch_method, StretchMethod::General); // Auto (5)
+    let mut u = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut u, -1, 0, 5000, 384.0, 2.0, 120.0); // with a TIME the MUL belongs to it (set by the caller)
+    assert_eq!(u.stretch_beats, 0.0);
+    assert!(u.keep_pitch);
+    let mut v = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut v, -1, 0, 5000, 0.0, 0.0, 120.0); // unknown sample length: no stretch
+    assert_eq!(v.stretch_beats, 0.0);
+}
+
+#[test]
+fn c164p_stretch_panel_modes_and_clamps() {
+    // stretchMethodForFlMode (src/core/TimeStretch.cpp): E3/E2 mono, slice/E2-transient, else general
+    for (mode, method) in [(-2, StretchMethod::General), (-1, StretchMethod::General), (1, StretchMethod::General), (5, StretchMethod::General), (6, StretchMethod::General), (2, StretchMethod::Mono), (8, StretchMethod::Mono), (9, StretchMethod::Mono), (3, StretchMethod::Transients), (4, StretchMethod::Transients), (7, StretchMethod::Transients)] {
+        let mut s = SamplerSettings::default();
+        clip_sample::apply_fl_stretch_panel(&mut s, mode, 0, 0, 0.0, 0.0, 120.0);
+        assert_eq!(s.stretch_method, method, "mode {mode}");
+        assert!(s.keep_pitch && s.fl_stretch_mode == mode);
+    }
+    // the panel pitch clamps to ±4800 cents before it folds into the channel pitch
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut s, -1, 9999, 0, 0.0, 0.0, 120.0);
+    assert_eq!(s.fl_stretch_pitch, 4800);
+    assert_eq!(s.pitch, 24.0);
+    let mut s = SamplerSettings::default();
+    s.pitch = -20.0;
+    clip_sample::apply_fl_stretch_panel(&mut s, -1, -9999, 0, 0.0, 0.0, 120.0);
+    assert_eq!(s.fl_stretch_pitch, -4800);
+    assert_eq!(s.pitch, -24.0);
+    // MUL: beats use the unclamped mul, the stored mul clamps, beats clamp to 4096; no mul / bad tempo records nothing
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut s, 0, 0, 30000, 0.0, 2.0, 120.0); // x8: 2 s * 8 * 2 = 32 beats
+    assert!((s.stretch_beats - 32.0).abs() < 1e-4);
+    assert_eq!(s.stretch_mul, 20000);
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut s, 0, 0, 20000, 0.0, 10000.0, 120.0);
+    assert_eq!(s.stretch_beats, 4096.0);
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut s, 0, 0, 10000, 0.0, 2.0, 0.0); // no tempo: nothing recorded
+    assert_eq!(s.stretch_beats, 0.0);
+    assert_eq!(s.stretch_mul, 0);
+    // a mode's pitch folds on top of each call (the import applies it once per channel)
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_panel(&mut s, -1, 700, 0, 0.0, 0.0, 120.0);
+    assert!((s.pitch - 7.0).abs() < 1e-6);
+}
+
+#[test]
+fn c164p_fl_stretch_time_rows() {
+    // tests/ClipPitch164Tests.inc's TIME rows (the channel conversion in src/core/FlpImport.cpp)
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_time(&mut s, 192.0, 0, 0, false); // TIME 1 beat, Resample
+    assert!((s.stretch_beats - 1.0).abs() < 1e-6 && !s.keep_pitch);
+    clip_sample::apply_fl_stretch_time(&mut s, 192.0, 0, -1, false); // TIME 1 beat, Stretch
+    assert!((s.stretch_beats - 1.0).abs() < 1e-6 && s.keep_pitch);
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_time(&mut s, 192.0, 10000, 0, false); // TIME 1 beat × MUL x2
+    assert!((s.stretch_beats - 2.0).abs() < 1e-6 && !s.keep_pitch && s.stretch_mul == 10000);
+    clip_sample::apply_fl_stretch_time(&mut s, 384.0, -10000, -1, false); // TIME 2 beats × MUL x0.5, Stretch
+    assert!((s.stretch_beats - 1.0).abs() < 1e-6 && s.keep_pitch && s.stretch_mul == -10000);
+    // the stored MUL clamps; the beats use the unclamped one
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_time(&mut s, 192.0, 30000, 0, false);
+    assert!((s.stretch_beats - 8.0).abs() < 1e-5 && s.stretch_mul == 20000);
+    // Fruity Granulizer: TIME as the beat count, without MUL (its mode still sets keepPitch / method)
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_time(&mut s, 192.0, 10000, 2, true);
+    assert!((s.stretch_beats - 1.0).abs() < 1e-6 && s.stretch_mul == 0 && s.keep_pitch);
+    assert_eq!(s.stretch_method, StretchMethod::Mono);
+    // no TIME: nothing recorded
+    let mut s = SamplerSettings::default();
+    clip_sample::apply_fl_stretch_time(&mut s, 0.0, 10000, -1, false);
+    assert_eq!(s.stretch_beats, 0.0);
+    assert!(!s.keep_pitch && s.stretch_mul == 0);
+}
+
+#[test]
 fn clipenv190gi_auto_warp_quantize_and_a_marker() {
     use clip_warp::*;
     let mut song = Song::default();
@@ -1550,6 +1643,36 @@ fn warp190ik_texture_grains_flux_and_determinism() {
     assert!((texture_grain_period_ms(65.0) - 65.0).abs() < 1e-9 && texture_flux_spread_ms(65.0, 0.0) == 0.0);
 }
 
+#[test]
+fn warp190ik_texture_classic_law_is_the_spectral_stretch_as_before() {
+    // tests/Warp190ikTests.inc. The C++ compares against stretchdetail::stretchWith (private there too in
+    // spirit); here the same law is pinned through the public draws it implies: under the Classic law the
+    // render is the spectral stretch at presetFor(texture, modes) — grain scales the preset, flux plays no
+    // part — while the Measured law takes the granular engine instead.
+    let input = ik_vowel(1.0, 44100.0);
+    let mut classic = ik_texture(80.0, 60.0);
+    classic.modes.warp_law = WarpModeSettings::WARP_LAW_CLASSIC;
+    // presetFor(texture, classic.modes): the 80 ms grain scales block and interval alike (190fm's preset)
+    let preset = ts::preset_for_modes(StretchMethod::Texture, &classic.modes);
+    let block: f64 = (0.06f64 * 80.0 / 65.0).clamp(0.010, 0.250);
+    assert!((preset.block_seconds - block).abs() < 1e-12);
+    assert!((preset.interval_seconds - 0.01 * block / 0.06).abs() < 1e-12);
+    let out = ts::time_stretch(&input, 1.3, StretchMethod::Texture, 0.0, &classic).unwrap();
+    assert_eq!(out.frames(), (input.frames() as f64 * 1.3).round() as i64);
+    let mut no_flux = ik_texture(80.0, 0.0);
+    no_flux.modes.warp_law = WarpModeSettings::WARP_LAW_CLASSIC;
+    assert_eq!(ts::time_stretch(&input, 1.3, StretchMethod::Texture, 0.0, &no_flux).unwrap().left, out.left); // flux is silent under Classic
+    let measured = ik_texture(80.0, 60.0); // (the default Measured law takes the granular engine)
+    assert_ne!(ts::time_stretch(&input, 1.3, StretchMethod::Texture, 0.0, &measured).unwrap().left, out.left);
+    // keys: the Classic law keeps 190fm's, the Measured one keys grain and flux; Complex Pro its Formants / Envelope
+    let mut old_default = StretchOptions::default();
+    old_default.modes.warp_law = WarpModeSettings::WARP_LAW_CLASSIC;
+    assert_eq!(ts::stretch_options_key(&old_default, StretchMethod::Texture), "");
+    assert_eq!(ts::stretch_options_key(&StretchOptions::default(), StretchMethod::Texture), "|gx65f25");
+    assert_eq!(ts::stretch_options_key(&ik_pro(30.0, 64.0), StretchMethod::Complex), "|pro30,64");
+    assert_eq!(ts::stretch_options_key(&StretchOptions::default(), StretchMethod::Complex), "");
+}
+
 // ---- ALS warp-mode extension (WarpModes190fmTests' warp190fm_als_round_trip) ---------------------------------------
 
 #[test]
@@ -1698,6 +1821,143 @@ fn als_extension_round_trips_every_field_on_every_clip() {
     let mut s = SamplerSettings::default();
     assert_eq!(apply(&mut s, &repitch), 2.25);
     assert!(!s.keep_pitch && s.stretch_pitch == 0.0);
+}
+
+#[test]
+fn als_warp_markers_read_write_and_export_points() {
+    use crate::als_warp_modes::{export_warp_points, read_warp_markers, write_warp_markers};
+    let xml = r#"<Ableton><LiveSet><Tracks>
+     <AudioTrack><DeviceChain><MainSequencer><Sample><ArrangerAutomation><Events>
+      <AudioClip><WarpMarkers><WarpMarker Id="1" SecTime="2" BeatTime="8" /><WarpMarker Id="0" SecTime="0" BeatTime="0" /></WarpMarkers><SampleRef><FileRef><Path Value="/tmp/a.wav"/></FileRef></SampleRef></AudioClip>
+      <AudioClip><SampleRef><FileRef><Path Value="/tmp/b.wav"/></FileRef></SampleRef></AudioClip>
+     </Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack>
+    </Tracks></LiveSet></Ableton>"#;
+    // read: sorted by (seconds, beats), a clip without markers reads empty, paths keyed in clip order
+    let marks = read_warp_markers(xml);
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marks[0].0, "/tmp/a.wav");
+    assert_eq!(marks[0].1, vec![wp(0.0, 0.0), wp(2.0, 8.0)]);
+    assert_eq!(marks[1], ("/tmp/b.wav".to_string(), Vec::new()));
+    assert!(read_warp_markers("<not xml").is_empty());
+    assert!(read_warp_markers("").is_empty());
+    // write: replaces the existing element (no duplicate), appends where there was none, leaves the rest alone
+    let new_a = vec![wp(0.0, 0.0), wp(0.55, 2.0), wp(2.0, 8.0)];
+    let new_b = vec![wp(0.0, 0.0), wp(1.0, 4.0)];
+    let out = write_warp_markers(xml, &[("/tmp/a.wav".into(), &new_a), ("/tmp/b.wav".into(), &new_b)]);
+    assert_eq!(out.matches("<WarpMarkers>").count(), 2);
+    assert!(out.contains("SecTime=\"0.55\" BeatTime=\"2\""));
+    let back = read_warp_markers(&out);
+    assert_eq!(back[0].1, new_a);
+    assert_eq!(back[1].1, new_b);
+    // a path not in the list is left alone; a self-closing element is replaced whole
+    let out = write_warp_markers(xml, &[("/tmp/nope.wav".into(), &new_a[..])]);
+    assert_eq!(read_warp_markers(&out), marks);
+    let self_closing = xml.replace("<WarpMarkers><WarpMarker Id=\"1\" SecTime=\"2\" BeatTime=\"8\" /><WarpMarker Id=\"0\" SecTime=\"0\" BeatTime=\"0\" /></WarpMarkers>", "<WarpMarkers />");
+    let out = write_warp_markers(&self_closing, &[("/tmp/a.wav".into(), &new_b)]);
+    assert_eq!(read_warp_markers(&out)[0].1, new_b);
+    // export points: a one-tempo channel writes just the ends (at its stretch \u00b7 the clip's stretch)
+    let mut s = SamplerSettings::default();
+    warp_edit::ensure_markers(&mut s, 2.0, 240.0);
+    assert_eq!(export_warp_points(&s, 2.0, 120.0, 1.0), vec![wp(0.0, 0.0), wp(2.0, 8.0)]);
+    assert_eq!(export_warp_points(&s, 0.0, 120.0, 2.0), vec![wp(0.0, 0.0), wp(1.0, 4.0)]); // no file length: 1 s at the song tempo \u00b7 stretch
+}
+
+#[test]
+fn warp190cg_als_keeps_quantized_warp_markers() {
+    // tests/Warp190cgTests.inc, through the als_warp_modes stopgap (lynx-formats does not carry warp markers yet):
+    // the 2 s clip's markers, quantized in LYNX, written out, read back: the same marked beats
+    use crate::als_warp_modes::{export_warp_points, read_warp_markers, write_warp_markers};
+    let xml = r#"<Ableton><LiveSet><Tracks>
+     <AudioTrack><DeviceChain><MainSequencer><Sample><ArrangerAutomation><Events>
+      <AudioClip><WarpMarkers><WarpMarker Id="0" SecTime="0" BeatTime="0" /><WarpMarker Id="1" SecTime="2" BeatTime="8" /></WarpMarkers><SampleRef><FileRef><Path Value="/tmp/x.wav"/><DefaultDuration Value="96000" /><DefaultSampleRate Value="48000" /></FileRef></SampleRef></AudioClip>
+     </Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack>
+    </Tracks></LiveSet></Ableton>"#;
+    let marks = read_warp_markers(xml);
+    assert_eq!(marks.len(), 1);
+    let mut s = SamplerSettings::default();
+    s.warp = marks[0].1.clone();
+    s.stretch_beats = 8.0;
+    s.keep_pitch = true;
+    assert!(warp_edit::ensure_markers(&mut s, 2.0, 240.0) && (s.stretch_beats - 8.0).abs() < 1e-5);
+    // attacks at 0.55 s and 1.4 s (beats 2.2 and 5.6) go to beats 2 and 6
+    assert_eq!(warp_tools::quantize(&mut s, &[0.55, 1.4], 0.0, 2.0, 1.0, 1.0), 2);
+    warp_edit::sync_length(&mut s, 2.0);
+    assert_eq!(s.warp.len(), 4);
+    let points = export_warp_points(&s, 2.0, 120.0, 1.0);
+    assert_eq!(points, vec![wp(0.0, 0.0), wp(0.55, 2.0), wp(1.4, 6.0), wp(2.0, 8.0)]);
+    let stripped = xml.replace("<WarpMarkers><WarpMarker Id=\"0\" SecTime=\"0\" BeatTime=\"0\" /><WarpMarker Id=\"1\" SecTime=\"2\" BeatTime=\"8\" /></WarpMarkers>", "");
+    let out = write_warp_markers(&stripped, &[("/tmp/x.wav".into(), &points)]);
+    assert!(out.contains("SecTime=\"0.55\" BeatTime=\"2\""));
+    assert!(out.contains("SecTime=\"1.4\" BeatTime=\"6\""));
+    let back = read_warp_markers(&out);
+    assert_eq!(back.len(), 1);
+    let kept = &back[0].1;
+    assert!((warp_edit::beat_at(kept, 0.55) - 2.0).abs() < 1e-6 && (warp_edit::beat_at(kept, 1.4) - 6.0).abs() < 1e-6);
+    assert!((warp_edit::beat_at(kept, 2.0) - warp_edit::beat_at(kept, 0.0) - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn beatslaw190gx_defaults_lists_and_cache_keys() {
+    // tests/BeatsLaw190gxTests.inc
+    let fresh = WarpModeSettings::default();
+    assert_eq!(fresh.beats_law, WarpModeSettings::BEATS_LAW_PITCH_AWARE);
+    let nine = [6.0, 2.0, 100.0, 30.0, 65.0, 25.0, 100.0, 128.0, 0.0];
+    assert_eq!(warp_modes::from_list(&nine).beats_law, WarpModeSettings::BEATS_LAW_CLASSIC); // a 190fm list had nine numbers
+    let mut list = warp_modes::to_list(&fresh);
+    assert_eq!(list.len(), 11);
+    assert_eq!(list[9], 2.0);
+    assert_eq!(list[10], 1.0);
+    assert_eq!(warp_modes::from_list(&list), fresh);
+    list[9] = 1.0;
+    assert_eq!(warp_modes::from_list(&list).beats_law, WarpModeSettings::BEATS_LAW_MEASURED);
+    list[9] = 0.0;
+    assert_eq!(warp_modes::from_list(&list).beats_law, WarpModeSettings::BEATS_LAW_CLASSIC);
+    // the stretch caches tell the laws apart (Beats only); Measured keeps the empty key it had as the default
+    let mut measured = StretchOptions::default();
+    measured.modes.beats_law = WarpModeSettings::BEATS_LAW_MEASURED;
+    let mut classic = StretchOptions::default();
+    classic.modes.beats_law = WarpModeSettings::BEATS_LAW_CLASSIC;
+    assert_eq!(ts::stretch_options_key(&StretchOptions::default(), StretchMethod::Beats), "|pa");
+    assert_eq!(ts::stretch_options_key(&measured, StretchMethod::Beats), "");
+    assert_eq!(ts::stretch_options_key(&classic, StretchMethod::Beats), "|classic");
+    assert_eq!(ts::stretch_options_key(&classic, StretchMethod::Complex), "");
+    // a Classic channel switched by the Clip View
+    let mut song = Song::default();
+    song.channels.push(ChannelDef::default());
+    song.channels[0].sampler.warp_modes.beats_law = WarpModeSettings::BEATS_LAW_CLASSIC;
+    assert!(warp_modes::set_beats_law(&mut song, 0, 1) && song.channels[0].sampler.warp_modes.beats_law == WarpModeSettings::BEATS_LAW_MEASURED);
+    assert!(warp_modes::set_beats_law(&mut song, 0, 2) && song.channels[0].sampler.warp_modes.beats_law == WarpModeSettings::BEATS_LAW_PITCH_AWARE);
+    assert!(warp_modes::set_beats_law(&mut song, 0, 0) && song.channels[0].sampler.warp_modes.beats_law == WarpModeSettings::BEATS_LAW_CLASSIC);
+    assert!(!warp_modes::set_beats_law(&mut song, 5, 1));
+}
+
+#[test]
+fn beatslaw190gx_other_methods_ignore_the_law() {
+    let input = ik_sine(330.0, 1.0, 44100.0, 0.5);
+    let mut classic = StretchOptions::default();
+    classic.modes.beats_law = WarpModeSettings::BEATS_LAW_CLASSIC;
+    for m in [StretchMethod::Tones, StretchMethod::Complex] {
+        assert_eq!(ts::time_stretch(&input, 1.25, m, 0.0, &classic).unwrap().left, ts::time_stretch(&input, 1.25, m, 0.0, &StretchOptions::default()).unwrap().left);
+    }
+}
+
+#[test]
+fn beatslaw190gx_als_import_gets_the_newest_law() {
+    // Live has no Beats law: an imported Beats clip gets the newest one (through the als_warp_modes stopgap,
+    // since lynx-formats' import does not carry warpModes yet)
+    use crate::als_warp_modes::{apply, read};
+    let xml = r#"<Ableton><LiveSet><Tracks><AudioTrack><DeviceChain><MainSequencer><Sample><ArrangerAutomation><Events>
+     <AudioClip><WarpMode Value="0" /><SampleRef><FileRef><Path Value="/tmp/x.wav"/></FileRef></SampleRef></AudioClip>
+    </Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack></Tracks></LiveSet></Ableton>"#;
+    let fields = read(xml);
+    assert_eq!(fields.len(), 1);
+    let mut s = SamplerSettings::default();
+    s.keep_pitch = true;
+    s.stretch_method = StretchMethod::Beats;
+    s.warp_modes.beats_law = WarpModeSettings::BEATS_LAW_CLASSIC; // whatever LYNX had
+    apply(&mut s, &fields[0].1);
+    assert_eq!(s.warp_modes.beats_law, WarpModeSettings::BEATS_LAW_PITCH_AWARE);
+    assert_eq!(s.stretch_method, StretchMethod::Beats);
 }
 
 #[test]

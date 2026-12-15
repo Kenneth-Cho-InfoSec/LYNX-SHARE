@@ -332,6 +332,15 @@ struct PendingChange {
     removed: Vec<u64>,
 }
 
+/// `AraHost::araPlugins`: the ARA plugins of the plugin list (a VST3 with an ARA main factory, as the scan found
+/// them), sorted by name with JUCE's natural comparison (`String::compareNatural`: digit runs by value, so
+/// "Synth 2" comes before "Synth 10").
+pub fn ara_plugins<T>(plugins: Vec<T>, name: impl Fn(&T) -> &str, has_ara_extension: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut out: Vec<T> = plugins.into_iter().filter(|p| has_ara_extension(p)).collect();
+    out.sort_by(|a, b| lynx_core::preset_cycle::compare_natural(name(a), name(b)).cmp(&0));
+    out
+}
+
 /// The host session: every plugin's document, its channels and regions.
 pub struct Session<B: AraBackend> {
     backend: B,
@@ -675,6 +684,15 @@ impl<B: AraBackend> Session<B> {
         Some(handle)
     }
 
+    /// `AraHost::isAraInstrument`: whether `instrument` is an ARA channel's instrument (a bound instance made by
+    /// `instrument_for`), as opposed to any other instrument.
+    pub fn is_ara_instrument(&self, instrument: u64) -> bool {
+        self.docs
+            .values()
+            .flat_map(|doc| doc.channels.values())
+            .any(|channel| channel.binding.as_ref().is_some_and(|binding| binding.handle == instrument))
+    }
+
     pub fn plugin_of(&self, channel_uid: u64) -> Option<u64> {
         self.docs.values().find_map(|d| d.channels.get(&channel_uid)?.binding.as_ref().map(|b| b.handle))
     }
@@ -955,6 +973,36 @@ mod tests {
         let mut fake = Fake::default();
         fake.installed = true;
         Session::new(fake)
+    }
+
+    #[test]
+    fn ara_plugins_are_the_ara_ones_by_name() {
+        // AraHost::araPlugins: only plugins with an ARA extension, in natural name order
+        let plugins = vec![
+            ("Synth 10".to_owned(), true),
+            ("Synth 2".to_owned(), true),
+            ("Other".to_owned(), false),
+            ("alpha".to_owned(), true),
+        ];
+        let filtered = ara_plugins(plugins, |p| &p.0, |p| p.1);
+        let names: Vec<&str> = filtered.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "Synth 2", "Synth 10"]);
+        assert!(ara_plugins(Vec::<(String, bool)>::new(), |p| &p.0, |p| p.1).is_empty());
+        assert!(Session::<Fake>::is_ara_plugin(true) && !Session::<Fake>::is_ara_plugin(false));
+    }
+
+    #[test]
+    fn a_bound_instance_is_recognised_as_an_ara_instrument() {
+        // AraHost::isAraInstrument: the instrument instrumentFor made, and nothing else
+        let mut s = session();
+        let song = song_with_ara_clip();
+        let channel = song.channels.vec()[0].clone();
+        s.sync(&song, 48_000.0);
+        let instrument = s.instrument_for(&channel, 48_000.0).unwrap();
+        assert!(s.is_ara_instrument(instrument));
+        assert!(!s.is_ara_instrument(999_999));
+        s.reset();
+        assert!(!s.is_ara_instrument(instrument));
     }
 
     #[test]

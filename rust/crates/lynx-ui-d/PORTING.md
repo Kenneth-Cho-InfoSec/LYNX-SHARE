@@ -18,6 +18,7 @@ implements [`pianoroll::Render`] for the drawing.
 | `src/drawmode.rs` | `core/DrawMode.h` | Draw Mode: the switch and its listeners, the grid cells a drag covers, the steps of one mouse move, and drawing a piece / step / freehand line into an automation point list. |
 | `src/trackonly.rs` | `core/TrackOnly.h` | Track-only mode: the switch and active state, which channels want a track, follow, a clip's Piano roll / notes channel, clips following tracks, assign all / without track, and Convert project to Track-only. |
 | `src/chordread.rs` | `core/ChordReadout.{h,cpp}` | Chord names (intervals, family scoring, tensions, Roman numerals, novelty) and the panel Readout (delay, note on/off, selection, tick). |
+| `src/chordhelper.rs` | `ui/ChordHelper.{h,cpp}` (the model half) | The Chord helper panel's analysis: the selected keys, the context chords before them and the key hint they imply (a pattern key marker, the Piano roll's scale, a Playlist key marker over the clip, or the project key, in that order — a "Black notes" marker means no hint), the related keys and borrowed chords with the pinned relationships first, the FNV-1a recompute cache, key/extension/inversion choices, inserting a voiced chord after the selection, the hover preview's dwell-and-move stages, the row texts (key, signature, chord, movement, detail, mood, hint) and the three looks' geometry (areas, chips, stars, side items, row hit-testing, wheel scrolling, demo cells). Painting, the key/mode menus and the timer stay with the host. |
 
 Not re-ported because they already live elsewhere: `lynx-core`'s `song::nolength`, `song::noterepeat`
 and `notecurves`; `lynx-platform`'s `piano_roll_tools`, `stacked_lanes`, `event_editor`, `keys`,
@@ -25,7 +26,7 @@ and `notecurves`; `lynx-platform`'s `piano_roll_tools`, `stacked_lanes`, `event_
 
 ## Tests
 
-`cargo test -p lynx-ui-d`: 151 passed, 0 failed. They cover the scale / key-row rules (the C++
+`cargo test -p lynx-ui-d`: 168 passed, 0 failed. They cover the scale / key-row rules (the C++
 `Issue14bugsTests` / `ScaleSnap190anTests` behaviour), the note operations (`WorkflowP2Tests`' note
 edits), note groups, set-length growth, and the Piano roll's geometry, hit testing, selection,
 drag move / resize, Shift selection, brush run, velocity lane, keyboard chop / delete, paste
@@ -39,7 +40,7 @@ an empty / one-point lane, the switch and listeners), and the chord tests are
 measured FL name samples with sharps, flats and Roman names). Track-only mode's tests are
 `Workflow190iuTests`, `Hotfix190qpWfTests`, `Simple190uqTests`, `Sweep190reTests` and
 `Discord1124_190quTests`' (follow, assign all, Piano roll and notes channel, clips following
-tracks, Convert project).
+tracks, Convert project). The Chord helper tests are `ChordKey190tyTests`' issue-#369 progression (C, F, Dm7 reading as C Ionian ii7, the hint widening the margin, Am–Dm–E7 as V7, the selected chord's root as the tonic), `KeyRegions190nuTests`' `keys190nu_chord_helper_favourites` (the same pinned relationship in C and in G, "C:maj:5:1"), and the panel behaviours of `ChordHelper.cpp` (hint-source precedence, the recompute cache keeping the chosen key, pinning keys and chords first and only highlighting them with Pinned first off, inserting a chord after the selection with its length and mean velocity, the preview's on/off matching, the row texts, geometry and press dispatch).
 
 The C++ Piano roll tests are largely source-text checks of the JUCE component (widgets, menus,
 painting) and are host-side; the model behaviour they assert is what the Rust tests exercise.
@@ -49,7 +50,8 @@ painting) and are host-side; the model behaviour they assert is what the Rust te
 Absent (host glue unless noted):
 
 - **Widgets and windows**: the tool strip, channel / snap / lane / scale / chord / colour boxes,
-  the menus, the note inspector, the chord helper and MIDI Tools windows, the script window, the
+  the menus, the note inspector, the chord helper's painting and menus (its model is ported) and
+  the MIDI Tools windows, the script window, the
   overview bar and scroll bars, tooltips and the hint bar.
 - **MPE tab** (per-note pitch / slide / pressure curves and their lane gestures), **stacked
   controller lanes**, the **event-editor divider**, the **Live / Simple layouts**

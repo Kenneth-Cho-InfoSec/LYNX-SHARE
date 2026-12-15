@@ -71,6 +71,11 @@ threads, the plugin host and the engine calls stay with the host; the final `juc
   (`also_layout`: the caption beside them or on its own line, one row or two), the window's height (`mix_height`,
   `columns_height`, `wanted_height`) and the progress / done texts (`export_thread_title`, `stems_window_title`,
   `stems_done_title`, `files_done_text`, `peak_text`, `done_box_text`, `done_hint_text`).
+- `export_dialog`'s render-file helpers from the same file: `render_folder` (`Music/LYNX/Renders`),
+  `unique_wav` (`uniqueWav`: the legal name at the next free `.wav`), `live_render_file` (the next free WAV beside
+  the freeze folder), `track_export_file` ("Export all playlist tracks": a name already claimed by this export
+  goes to `"<name> (2)"`, `" (3)"`...), and `consolidation_refusal` (`explain`: FL's dialog text for an empty
+  track, no selection, or tempo events; silent otherwise). Folder creation stays with the host.
 
 ### Other export windows
 - `flm_export` from `FlmExportDialog.cpp`: `flm_export_loss_text`, the list after an FL Studio Mobile copy (the sound
@@ -87,7 +92,7 @@ threads, the plugin host and the engine calls stay with the host; the final `juc
   `withFileExtension`, `getFileNameWithoutExtension`, `getFileExtension`), the MIDI events' values (`midi_velocity`,
   `midi_channel`, `midi_note_off`, `midi_tempo_microseconds`, `midi_track_name`), a track export's name and file name,
   the contents card's height, DAWproject's embed limit, embedded sample name, sample format check and target
-  extension, the FL Studio and Live report bodies, the render folder, the Live set's project folder, samples folder,
+  extension, the FL Studio and Live report bodies, the Live set's project folder, samples folder,
   `.als`, WAV target and plain copy target, its FLAC integer samples, and FL Studio Mobile's file name, extension and
   missing-samples line.
 
@@ -176,6 +181,8 @@ ported elsewhere: `engine/ProjectFile.*` in `lynx-app`, `engine/ProjectPackage.*
   `*Tests.inc` test).
 - `MissingFilesDialog.cpp`'s own cases (issue #165's `missingFilesSelfTest` rows past the end, issue #159's
   streaming search status): `missing_files_dialog` tests.
+- `ExportDialog.cpp`'s `uniqueWav` / `liveRenderFile` / `explain` and the taken-file loop of
+  `exportAllPlaylistTracks` (no matching `*Tests.inc` test): `export_dialog` tests.
 
 ## Remaining
 Still with the host: the JUCE windows and their widgets, the painting, the plugin scan / module start / rack build

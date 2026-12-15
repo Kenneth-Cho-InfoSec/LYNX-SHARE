@@ -216,10 +216,33 @@ pub fn include_file_area(text: &str) -> Option<&'static str> {
 }
 
 /// Quoted `#include "..."` targets, in file order.
+///
+/// The directive is read the way the preprocessor tokenizes it, not by
+/// one fixed spelling: whitespace may appear after `#`, around
+/// `include`, and before the string, the space after `include` may be
+/// omitted entirely (`#include"core/X.h"`), and a block comment may sit
+/// between `include` and the string. Lines that merely mention
+/// `#include` in code or a string never match, because the directive
+/// must start the (trimmed) line.
 fn quoted_includes(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter_map(|line| {
-        let line = line.trim();
-        line.strip_prefix("#include \"")?.split('"').next()
+        let mut rest = line.trim_start();
+        rest = rest.strip_prefix('#')?;
+        rest = rest.trim_start();
+        rest = rest.strip_prefix("include")?;
+        // `include` must be a whole word, not a prefix of some other name.
+        if rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        loop {
+            rest = rest.trim_start();
+            match rest.strip_prefix("/*") {
+                Some(after) => rest = after.split("*/").nth(1)?,
+                None => break,
+            }
+        }
+        let rest = rest.strip_prefix('"')?;
+        rest.split('"').next()
     })
 }
 
@@ -1154,6 +1177,25 @@ mod tests {
         let text = "#include \"core/ApexLimiter.h\"\n#include \"core/Loudness.h\"\n#include \"ui/Theme.h\"\n";
         assert_eq!(include_file_area(text), Some("core"));
         assert_eq!(include_file_area("// no includes\n"), None);
+    }
+
+    // The preprocessor accepts whitespace (and block comments) between
+    // the directive's tokens; only exact `#include "` used to be read.
+    #[test]
+    fn include_directives_may_use_preprocessor_spacing() {
+        for (text, want) in [
+            ("#include\"core/ApexLimiter.h\"\n", Some("core")),
+            ("#  include   \"core/ApexLimiter.h\"\n", Some("core")),
+            ("\t# include /* the limiter */ \"ui/Theme.h\"\n", Some("ui")),
+            ("#include/*x*/\"engine/Render.h\"\n", Some("engine")),
+            ("#includee \"core/ApexLimiter.h\"\n", None),
+            ("x = \"#include \\\"core/ApexLimiter.h\\\"\";\n", None),
+            ("#include <vector>\n", None),
+        ] {
+            assert_eq!(include_file_area(text), want, "{text:?}");
+        }
+        // The canonical spelling still reads through the same path.
+        assert_eq!(include_file_area("#include \"core/Loudness.h\" // note\n"), Some("core"));
     }
 
     #[test]

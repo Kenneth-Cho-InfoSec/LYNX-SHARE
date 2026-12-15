@@ -333,6 +333,159 @@ pub fn apply_content_availability(tree: &mut WidgetTree, availability: ContentAv
     tree.set_enabled("loadMarkers", availability.load_slice_markers());
 }
 
+/// One of the Sampler page's FL boxes (`SettingsPanel::Group`): its area, its caption
+/// ("" for the File row, which has none) and where the caption tab starts, in form units.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsGroup {
+    pub area: Rect,
+    pub caption: &'static str,
+    pub caption_left: i32,
+}
+
+/// The Sampler page's layout (`SettingsPanel::resized`): the widget tree, the FL boxes
+/// the host paints behind the controls, the loop glyph's place, and the page scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsLayout {
+    pub tree: WidgetTree,
+    pub groups: Vec<SettingsGroup>,
+    /// The loop glyph between the START and END captions; None on an audio clip's page.
+    pub loop_glyph: Option<Rect>,
+    pub scale: f32,
+    pub offset_x: i32,
+    /// The knob captions' font size: FL's 8.6 units scaled, clamped to 8…13.
+    pub caption_font_size: f32,
+    /// The file / mode texts' font size: FL's 12 units scaled, clamped to 9…17.
+    pub text_font_size: f32,
+}
+
+/// Shows one side of the Precomputed effects box and hides the other
+/// (the C++ `SettingsPanel::showLegacy`): cell 1 shows the legacy effects over
+/// the effects, cell 0 shows the effects. Controls not in either list keep
+/// their visibility.
+pub fn apply_effects_target(tree: &mut WidgetTree, target: i32) {
+    let legacy = crate::settings_panel::legacy_shown(target);
+    for id in crate::settings_panel::EFFECTS_CONTROLS {
+        tree.set_visible(id, !legacy);
+    }
+    for id in crate::settings_panel::LEGACY_CONTROLS {
+        tree.set_visible(id, legacy);
+    }
+}
+
+/// The Sampler page's layout (the C++ `SettingsPanel::resized`).
+///
+/// `file_extra` / `declick_extra` are the form-unit extras the File and Declicking-mode captions
+/// take from their translations (at most 40 units, the file name / combo giving the room up;
+/// [`crate::settings_panel::file_extra`] computes them in the C++'s terms). Every control is
+/// placed — including the audio-clip page's, which the caller hides with [`hide_for_audio_clip`]
+/// — and the legacy effects start hidden, as `showLegacy` leaves them at cell 0.
+pub fn settings_page(width: i32, height: i32, clip_channel: bool, file_extra: i32, declick_extra: i32) -> SettingsLayout {
+    use crate::settings_panel::{knob_and_label, page_offset_x, page_rect, page_scale};
+    let scale = page_scale(width, height, clip_channel);
+    let offset_x = page_offset_x(width, scale);
+    let r = |x: i32, y: i32, w: i32, h: i32| page_rect(x, y, w, h, scale, offset_x);
+    let file_extra = file_extra.clamp(0, 40);
+    let declick_extra = declick_extra.clamp(0, 40);
+    let mut t = WidgetTree::new();
+    let knob = |t: &mut WidgetTree, id: &'static str, label_id: &'static str, caption: &'static str, x: i32, y: i32, label_x: i32, label_w: i32, size: i32| {
+        let (k, l) = knob_and_label(x, y, label_x, label_w, size, scale, offset_x);
+        t.push(Widget::new(id, WidgetKind::Knob, k));
+        t.push(Widget::new(label_id, WidgetKind::Label, l).caption(caption));
+    };
+    // left column: File row, Content, Playback
+    t.push(Widget::new("removeButton", WidgetKind::Button, r(243, 13, 19, 23)));
+    t.push(Widget::new("locateButton", WidgetKind::Button, r(224, 13, 19, 23)));
+    t.push(Widget::new("loadButton", WidgetKind::Button, r(192, 13, 32, 23)));
+    t.push(Widget::new("fileLabel", WidgetKind::Label, r(11, 15, 24 + file_extra, 15)).caption("File"));
+    t.push(Widget::new("fileName", WidgetKind::Label, r(38 + file_extra, 13, 152 - file_extra, 21)));
+    t.push(Widget::new("keepOnDisk", WidgetKind::Toggle, r(12, 75, 126, 21)).caption("Keep on disk"));
+    t.push(Widget::new("resample", WidgetKind::Toggle, r(12, 96, 126, 21)).caption("Resample"));
+    t.push(Widget::new("loadRegions", WidgetKind::Toggle, r(140, 75, 128, 21)).caption("Load regions"));
+    t.push(Widget::new("loadMarkers", WidgetKind::Toggle, r(140, 96, 128, 21)).caption("Load slice markers"));
+    t.push(Widget::new("declickLabel", WidgetKind::Label, r(14, 126, 100 + declick_extra, 23)).caption("Declicking mode"));
+    t.push(Widget::new("declick", WidgetKind::Combo, r(116 + declick_extra, 126, 152 - declick_extra, 23)));
+    knob(&mut t, "startOffsetKnob", "startOffsetLabel", "START OFFSET", 26, 194, 9, 68, 34);
+    knob(&mut t, "loopStartKnob", "loopStartLabel", "START", 80, 194, 66, 40, 34);
+    knob(&mut t, "loopEndKnob", "loopEndLabel", "END", 118, 194, 112, 30, 34);
+    t.push(Widget::new("useLoops", WidgetKind::Toggle, r(150, 191, 122, 21)).caption("Use loop points"));
+    t.push(Widget::new("pingPong", WidgetKind::Toggle, r(150, 213, 122, 21)).caption("Ping pong loop"));
+    // right column: Time stretching, Precomputed effects
+    knob(&mut t, "stretchPitchKnob", "stretchPitchLabel", "PITCH", 291, 33, 285, 44, 32);
+    knob(&mut t, "mulKnob", "mulLabel", "MUL", 333, 33, 327, 44, 32);
+    knob(&mut t, "stretch", "stretchLabel", "TIME", 373, 33, 367, 44, 32);
+    t.push(Widget::new("modeLabel", WidgetKind::Label, r(410, 31, 40, 23)).caption("Mode"));
+    t.push(Widget::new("stretchMethod", WidgetKind::Combo, r(450, 31, 96, 23)));
+    t.push(Widget::new("effectsTarget", WidgetKind::Button, r(284, 92, 46, 18)));
+    t.push(Widget::new("removeDc", WidgetKind::Toggle, r(288, 116, 126, 23)).caption("Remove DC offset"));
+    t.push(Widget::new("normalize", WidgetKind::Toggle, r(288, 138, 126, 23)).caption("Normalize"));
+    t.push(Widget::new("reverse", WidgetKind::Toggle, r(288, 160, 126, 23)).caption("Reverse"));
+    t.push(Widget::new("polarity", WidgetKind::Toggle, r(416, 116, 130, 23)).caption("Reverse polarity"));
+    t.push(Widget::new("fadeStereo", WidgetKind::Toggle, r(416, 138, 130, 23)).caption("Fade stereo"));
+    t.push(Widget::new("swapStereo", WidgetKind::Toggle, r(416, 160, 130, 23)).caption("Swap stereo"));
+    knob(&mut t, "regionStart", "regionStartLabel", "SMP START", 290, 195, 280, 54, 34);
+    knob(&mut t, "lengthKnob", "lengthLabel", "LENGTH", 332, 195, 326, 46, 34);
+    knob(&mut t, "fadeIn", "fadeInLabel", "IN", 386, 195, 383, 40, 34);
+    knob(&mut t, "fadeOut", "fadeOutLabel", "OUT", 425, 195, 422, 40, 34);
+    knob(&mut t, "crossfade", "crossfadeLabel", "CROSSFADE", 472, 195, 459, 60, 34);
+    knob(&mut t, "trim", "trimLabel", "TRIM", 511, 195, 508, 40, 34);
+    // the legacy panel over the same box (FXLegacyPanel at 284, 113)
+    knob(&mut t, "boost", "boostLabel", "BOOST", 291, 118, 285, 46, 34);
+    knob(&mut t, "eq", "eqLabel", "EQ", 333, 118, 327, 46, 34);
+    knob(&mut t, "ringMix", "ringMixLabel", "RM MIX", 381, 118, 375, 46, 34);
+    knob(&mut t, "ringFreq", "ringFreqLabel", "RM FREQ", 421, 118, 415, 46, 34);
+    knob(&mut t, "legacyCut", "legacyCutLabel", "CUT", 472, 117, 466, 46, 34);
+    knob(&mut t, "legacyRes", "legacyResLabel", "RES", 511, 117, 505, 46, 34);
+    t.push(Widget::new("clip", WidgetKind::Toggle, r(287, 167, 52, 16)).caption("Clip"));
+    t.push(Widget::new("reverbType", WidgetKind::Combo, r(288, 199, 44, 22)));
+    knob(&mut t, "reverbAmount", "reverbLabel", "REVERB", 333, 195, 324, 52, 34);
+    knob(&mut t, "stereoDelay", "stereoDelayLabel", "STEREO DELAY", 381, 195, 362, 72, 34);
+    knob(&mut t, "pogo", "pogoLabel", "POGO", 511, 195, 505, 46, 34);
+    // the waveform under both columns, with its scroll bar
+    t.push(Widget::new("wave", WidgetKind::Waveform, r(7, 255, 544, 112)));
+    t.push(Widget::new("waveScroll", WidgetKind::Group, r(7, 368, 544, 14)));
+    // LYNX extras (FL's page has no place for them)
+    let extras = [
+        ("gain", "gainLabel", "GAIN"),
+        ("attack", "attackLabel", "ATTACK"),
+        ("decay", "decayLabel", "DECAY"),
+        ("sustain", "sustainLabel", "SUSTAIN"),
+        ("release", "releaseLabel", "RELEASE"),
+        ("cutoff", "cutoffLabel", "CUTOFF"),
+        ("resonance", "resonanceLabel", "RESONANCE"),
+    ];
+    for (i, (id, label_id, caption)) in extras.iter().enumerate() {
+        let x = 18 + 58 * i as i32;
+        knob(&mut t, id, label_id, caption, x, 418, x - 12, 58, 36);
+    }
+    t.push(Widget::new("filterType", WidgetKind::Combo, r(432, 420, 110, 22)));
+    t.push(Widget::new("cut", WidgetKind::Toggle, r(432, 446, 110, 21)).caption("Cut itself"));
+    t.push(Widget::new("porta", WidgetKind::Toggle, r(432, 468, 110, 21)).caption("Porta"));
+    t.push(Widget::new("modulationButton", WidgetKind::Button, r(18, 488, 260, 22)).caption("Modulation (envelopes and LFOs)..."));
+    // the constructor shows the effects side first (showLegacy at cell 0)
+    apply_effects_target(&mut t, 0);
+    let mut groups = vec![
+        SettingsGroup { area: r(7, 7, 268, 35), caption: "", caption_left: 0 },
+        SettingsGroup { area: r(7, 50, 268, 110), caption: "Content", caption_left: 0 },
+    ];
+    if !clip_channel {
+        groups.push(SettingsGroup { area: r(7, 168, 268, 79), caption: "Playback", caption_left: 0 });
+    }
+    groups.push(SettingsGroup { area: r(283, 7, 268, 76), caption: "Time stretching", caption_left: 0 });
+    groups.push(SettingsGroup { area: r(283, 91, 268, 156), caption: "Precomputed effects", caption_left: 49 });
+    if !clip_channel {
+        groups.push(SettingsGroup { area: r(7, 390, 544, 128), caption: "LYNX extras", caption_left: 0 });
+    }
+    SettingsLayout {
+        loop_glyph: if clip_channel { None } else { Some(r(105, 229, 10, 10)) },
+        tree: t,
+        groups,
+        scale,
+        offset_x,
+        caption_font_size: crate::settings_panel::caption_font_size(scale),
+        text_font_size: crate::settings_panel::text_font_size(scale),
+    }
+}
+
 /// The Misc page's layout (the C++ `MiscPanel::resized`, 800 × 360).
 pub fn misc_page(width: i32, height: i32, two_lines: bool, reset_width: i32) -> WidgetTree {
     let mut t = WidgetTree::new();
@@ -592,6 +745,167 @@ mod tests {
         assert_eq!(t.get("osc2Octave").unwrap().rect, Rect::new(160, 120, 88, 64));
         assert_eq!(t.get("attack").unwrap().rect.w, 800 / 9);
         assert_eq!(t.get("modulationButton").unwrap().rect.w, 260);
+    }
+
+    #[test]
+    fn settings_page_places_the_file_content_and_playback_rows() {
+        // at the design size the scale is 1, so form units are pixels
+        let l = settings_page(558, 524, false, 0, 0);
+        assert_eq!(l.scale, 1.0);
+        assert_eq!(l.offset_x, 0);
+        // the resized() fonts at scale 1: the 8.6-unit captions and the 12-unit text
+        assert_eq!(l.caption_font_size, 8.6);
+        assert_eq!(l.text_font_size, 12.0);
+        let t = &l.tree;
+        assert_eq!(t.get("loadButton").unwrap().rect, Rect::new(192, 13, 32, 23));
+        assert_eq!(t.get("locateButton").unwrap().rect, Rect::new(224, 13, 19, 23));
+        assert_eq!(t.get("removeButton").unwrap().rect, Rect::new(243, 13, 19, 23));
+        assert_eq!(t.get("fileLabel").unwrap().rect, Rect::new(11, 15, 24, 15));
+        assert_eq!(t.get("fileName").unwrap().rect, Rect::new(38, 13, 152, 21));
+        assert_eq!(t.get("keepOnDisk").unwrap().rect, Rect::new(12, 75, 126, 21));
+        assert_eq!(t.get("resample").unwrap().rect, Rect::new(12, 96, 126, 21));
+        assert_eq!(t.get("loadRegions").unwrap().rect, Rect::new(140, 75, 128, 21));
+        assert_eq!(t.get("loadMarkers").unwrap().rect, Rect::new(140, 96, 128, 21));
+        assert_eq!(t.get("declickLabel").unwrap().rect, Rect::new(14, 126, 100, 23));
+        assert_eq!(t.get("declick").unwrap().rect, Rect::new(116, 126, 152, 23));
+        assert_eq!(t.get("startOffsetKnob").unwrap().rect, Rect::new(26, 194, 34, 34));
+        let sl = t.get("startOffsetLabel").unwrap();
+        assert_eq!(sl.rect, Rect::new(9, 227, 68, 13));
+        assert_eq!(sl.caption, "START OFFSET");
+        assert_eq!(t.get("loopEndKnob").unwrap().rect, Rect::new(118, 194, 34, 34));
+        assert_eq!(t.get("useLoops").unwrap().rect, Rect::new(150, 191, 122, 21));
+        assert_eq!(t.get("pingPong").unwrap().rect, Rect::new(150, 213, 122, 21));
+        assert_eq!(l.loop_glyph, Some(Rect::new(105, 229, 10, 10)));
+    }
+
+    #[test]
+    fn settings_page_translation_extras_move_the_file_row_and_declick() {
+        let l = settings_page(558, 524, false, 40, 10);
+        let t = &l.tree;
+        assert_eq!(t.get("fileLabel").unwrap().rect, Rect::new(11, 15, 64, 15));
+        assert_eq!(t.get("fileName").unwrap().rect, Rect::new(78, 13, 112, 21));
+        assert_eq!(t.get("declickLabel").unwrap().rect, Rect::new(14, 126, 110, 23));
+        assert_eq!(t.get("declick").unwrap().rect, Rect::new(126, 126, 142, 23));
+        // the extras are capped at 40 units and never negative
+        let l = settings_page(558, 524, false, 99, -5);
+        assert_eq!(l.tree.get("fileLabel").unwrap().rect.w, 64);
+        assert_eq!(l.tree.get("declickLabel").unwrap().rect.w, 100);
+        assert_eq!(l.tree.get("declick").unwrap().rect.x, 116);
+    }
+
+    #[test]
+    fn settings_page_places_stretch_effects_waveform_and_extras() {
+        let l = settings_page(558, 524, false, 0, 0);
+        let t = &l.tree;
+        assert_eq!(t.get("stretchPitchKnob").unwrap().rect, Rect::new(291, 33, 32, 32));
+        assert_eq!(t.get("stretchPitchLabel").unwrap().rect, Rect::new(285, 64, 44, 13));
+        assert_eq!(t.get("modeLabel").unwrap().rect, Rect::new(410, 31, 40, 23));
+        assert_eq!(t.get("stretchMethod").unwrap().rect, Rect::new(450, 31, 96, 23));
+        assert_eq!(t.get("effectsTarget").unwrap().rect, Rect::new(284, 92, 46, 18));
+        assert_eq!(t.get("removeDc").unwrap().rect, Rect::new(288, 116, 126, 23));
+        assert_eq!(t.get("polarity").unwrap().rect, Rect::new(416, 116, 130, 23));
+        assert_eq!(t.get("regionStart").unwrap().rect, Rect::new(290, 195, 34, 34));
+        assert_eq!(t.get("regionStartLabel").unwrap().caption, "SMP START");
+        assert_eq!(t.get("trim").unwrap().rect, Rect::new(511, 195, 34, 34));
+        assert_eq!(t.get("legacyCut").unwrap().rect, Rect::new(472, 117, 34, 34));
+        assert_eq!(t.get("clip").unwrap().rect, Rect::new(287, 167, 52, 16));
+        assert_eq!(t.get("reverbType").unwrap().rect, Rect::new(288, 199, 44, 22));
+        assert_eq!(t.get("reverbAmount").unwrap().rect, Rect::new(333, 195, 34, 34));
+        assert_eq!(t.get("reverbLabel").unwrap().rect, Rect::new(324, 228, 52, 13));
+        assert_eq!(t.get("wave").unwrap().rect, Rect::new(7, 255, 544, 112));
+        assert_eq!(t.get("wave").unwrap().kind, WidgetKind::Waveform);
+        assert_eq!(t.get("waveScroll").unwrap().rect, Rect::new(7, 368, 544, 14));
+        assert_eq!(t.get("gain").unwrap().rect, Rect::new(18, 418, 36, 36));
+        assert_eq!(t.get("gainLabel").unwrap().rect, Rect::new(6, 453, 58, 13));
+        assert_eq!(t.get("resonance").unwrap().rect, Rect::new(366, 418, 36, 36));
+        assert_eq!(t.get("resonanceLabel").unwrap().rect, Rect::new(354, 453, 58, 13));
+        assert_eq!(t.get("filterType").unwrap().rect, Rect::new(432, 420, 110, 22));
+        assert_eq!(t.get("cut").unwrap().rect, Rect::new(432, 446, 110, 21));
+        assert_eq!(t.get("porta").unwrap().rect, Rect::new(432, 468, 110, 21));
+        assert_eq!(t.get("modulationButton").unwrap().rect, Rect::new(18, 488, 260, 22));
+        // every legacy / effects control is placed, so the visibility lists apply
+        for id in crate::settings_panel::EFFECTS_CONTROLS.iter().chain(crate::settings_panel::LEGACY_CONTROLS.iter()) {
+            assert!(t.get(id).is_some(), "{id}");
+        }
+        // all inside the design bounds
+        for w in &t.widgets {
+            assert!(w.rect.x >= 0 && w.rect.y >= 0 && w.rect.x + w.rect.w <= 558 && w.rect.y + w.rect.h <= 524, "{:?}", w);
+        }
+    }
+
+    #[test]
+    fn settings_page_groups_and_the_audio_clip_page() {
+        let l = settings_page(558, 524, false, 0, 0);
+        assert_eq!(l.groups.len(), 6);
+        assert_eq!(l.groups[0].caption, "");
+        assert_eq!(l.groups[0].area, Rect::new(7, 7, 268, 35));
+        assert_eq!(l.groups[1].caption, "Content");
+        assert_eq!(l.groups[2].caption, "Playback");
+        assert_eq!(l.groups[2].area, Rect::new(7, 168, 268, 79));
+        assert_eq!(l.groups[3].caption, "Time stretching");
+        assert_eq!(l.groups[4].caption, "Precomputed effects");
+        assert_eq!(l.groups[4].caption_left, 49);
+        assert_eq!(l.groups[5].caption, "LYNX extras");
+        assert_eq!(l.groups[5].area, Rect::new(7, 390, 544, 128));
+        // an audio clip's page: no Playback box, no extras box, no loop glyph
+        let mut c = settings_page(558, 390, true, 0, 0);
+        assert_eq!(c.groups.len(), 4);
+        assert!(c.groups.iter().all(|g| g.caption != "Playback" && g.caption != "LYNX extras"));
+        assert_eq!(c.loop_glyph, None);
+        // the controls are still placed; hiding them is hide_for_audio_clip's law
+        assert!(c.tree.get("startOffsetKnob").unwrap().visible);
+        hide_for_audio_clip(&mut c.tree, true);
+        assert!(!c.tree.get("startOffsetKnob").unwrap().visible);
+        assert!(!c.tree.get("gain").unwrap().visible);
+        assert!(!c.tree.get("modulationButton").unwrap().visible);
+        assert!(c.tree.get("keepOnDisk").unwrap().visible);
+        assert!(c.tree.get("stretchPitchKnob").unwrap().visible);
+    }
+
+    #[test]
+    fn settings_page_effects_target_swaps_the_legacy_panel() {
+        let mut l = settings_page(558, 524, false, 0, 0);
+        // the constructor leaves cell 0 showing: effects visible, legacy hidden
+        assert!(l.tree.get("removeDc").unwrap().visible);
+        assert!(!l.tree.get("boost").unwrap().visible);
+        assert!(!l.tree.get("clip").unwrap().visible);
+        apply_effects_target(&mut l.tree, 1);
+        assert!(!l.tree.get("removeDc").unwrap().visible);
+        assert!(!l.tree.get("regionStartLabel").unwrap().visible);
+        assert!(l.tree.get("boost").unwrap().visible);
+        assert!(l.tree.get("legacyResLabel").unwrap().visible);
+        assert!(l.tree.get("reverbType").unwrap().visible);
+        // controls in neither list keep their visibility
+        assert!(l.tree.get("stretchPitchKnob").unwrap().visible);
+        apply_effects_target(&mut l.tree, 0);
+        assert!(l.tree.get("removeDc").unwrap().visible);
+        assert!(!l.tree.get("boost").unwrap().visible);
+        // any target other than 1 is the effects side (showLegacy tests == 1)
+        apply_effects_target(&mut l.tree, 7);
+        assert!(l.tree.get("removeDc").unwrap().visible);
+        assert!(!l.tree.get("boost").unwrap().visible);
+    }
+
+    #[test]
+    fn settings_page_scales_and_centres() {
+        let l = settings_page(1116, 1048, false, 0, 0);
+        assert_eq!(l.scale, 2.0);
+        assert_eq!(l.tree.get("wave").unwrap().rect, Rect::new(14, 510, 1088, 224));
+        assert_eq!(l.tree.get("trim").unwrap().rect, Rect::new(1022, 390, 68, 68));
+        // the fonts follow the scale into their clamps (8…13 captions, 9…17 text)
+        assert_eq!(l.caption_font_size, 13.0);
+        assert_eq!(l.text_font_size, 17.0);
+        // tiny windows keep the 0.55 floor and the page starts at the left edge
+        let tiny = settings_page(100, 100, false, 0, 0);
+        assert_eq!(tiny.scale, 0.55);
+        assert_eq!(tiny.offset_x, 0);
+        assert_eq!(tiny.caption_font_size, 8.0);
+        assert_eq!(tiny.text_font_size, 9.0);
+        // a wider than tall window centres horizontally
+        let wide = settings_page(700, 524, false, 0, 0);
+        assert_eq!(wide.scale, 1.0);
+        assert_eq!(wide.offset_x, 71);
+        assert_eq!(wide.tree.get("wave").unwrap().rect.x, 71 + 7);
     }
 
     #[test]

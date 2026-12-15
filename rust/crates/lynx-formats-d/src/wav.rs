@@ -1,5 +1,8 @@
 //! WAV (RIFF WAVE) reader. The plain PCM / IEEE-float formats JUCE's `WavAudioFormat` hands the
 //! sample library: 8 / 16 / 24 / 32-bit integer and 32 / 64-bit float, mono or multi-channel.
+//! The RF64 / BW64 spellings are read too (LYNX's own WAV readers in `core/Slicer.h`'s cousins
+//! `Slicex.cpp` / `SamplerImport.cpp` take them): the `ds64` chunk carries the 64-bit sizes the
+//! 32-bit header fields hold as `0xFFFFFFFF`.
 //! An integer depth with no decoder (12, 20, ...) comes back as silence frames, as
 //! `tools/WavReader.h` reads it.
 //! FL's Ogg-in-WAV samples (fmt tag 0x674F/0x6750/0x6751) are not PCM here; `sample_io` decodes
@@ -12,9 +15,13 @@ const FMT_FLOAT: u16 = 3;
 const FMT_EXTENSIBLE: u16 = 0xFFFE;
 const OGG_TAGS: [u16; 3] = [0x674F, 0x6750, 0x6751];
 
-/// Whether bytes look like a RIFF WAVE file.
+/// Whether bytes look like a RIFF WAVE file (`RIFF`, or the >4 GB `RF64` / `BW64` spellings).
 pub fn is_wav(d: &[u8]) -> bool {
-    d.len() >= 12 && &d[0..4] == b"RIFF" && &d[8..12] == b"WAVE"
+    d.len() >= 12 && matches!(&d[0..4], b"RIFF" | b"RF64" | b"BW64") && &d[8..12] == b"WAVE"
+}
+
+fn le64(d: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(d[at..at + 8].try_into().unwrap())
 }
 
 fn le16(d: &[u8], at: usize) -> u16 {
@@ -97,6 +104,7 @@ pub fn decode(d: &[u8]) -> Option<DecodedAudio> {
     }
     let mut fmt: Option<Fmt> = None;
     let mut data: Option<(usize, usize)> = None; // (offset, len)
+    let mut ds64_data_size: Option<u64> = None;
     let mut pos = 12usize;
     while pos + 8 <= d.len() {
         let id = &d[pos..pos + 4];
@@ -104,15 +112,24 @@ pub fn decode(d: &[u8]) -> Option<DecodedAudio> {
         let body_start = pos + 8;
         let body_end = body_start.saturating_add(size).min(d.len());
         let body = &d[body_start..body_end];
-        if id == b"fmt " {
+        if id == b"ds64" && body.len() >= 16 {
+            // riffSize (u64) then the data chunk's size (u64): what a `0xFFFFFFFF` chunk size means
+            ds64_data_size = Some(le64(body, 8));
+        } else if id == b"fmt " {
             // A truncated `fmt ` is ignored, keeping the last complete one (JUCE and tools/WavReader.h
             // both skip a chunk they cannot parse), but the last complete one wins.
             if let Some(parsed) = parse_fmt(body) {
                 fmt = Some(parsed);
             }
         } else if id == b"data" {
-            // JUCE and tools/WavReader.h keep scanning and the LAST data chunk wins.
-            data = Some((body_start, body_end - body_start));
+            // JUCE and tools/WavReader.h keep scanning and the LAST data chunk wins. An RF64
+            // `0xFFFFFFFF` size is the ds64 data size (both capped by what is actually there).
+            let len = if size == 0xFFFF_FFFF {
+                (ds64_data_size.unwrap_or(u64::MAX) as usize).min(d.len() - body_start)
+            } else {
+                body_end - body_start
+            };
+            data = Some((body_start, len));
         }
         pos = body_start.saturating_add(size).saturating_add(size & 1);
         if pos <= 12 {
@@ -371,6 +388,41 @@ mod tests {
         let mut chunks = chunk(b"fmt ", &fmt_body(tag, channels, rate, bits));
         chunks.extend(chunk(b"data", data));
         riff(chunks)
+    }
+
+    // RF64 / BW64: the header sizes are 0xFFFFFFFF and the ds64 chunk carries the real ones
+    // (EBU Tech 3306; dr_wav reads the same layout). The data size there caps the frames.
+    #[test]
+    fn decodes_rf64_and_bw64_with_ds64_sizes() {
+        fn rf64(magic: &[u8; 4], data: &[i16], ds64_data: u64) -> Vec<u8> {
+            let pcm: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut out = magic.to_vec();
+            out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            out.extend_from_slice(b"WAVE");
+            let mut ds64 = Vec::new();
+            ds64.extend_from_slice(&0u64.to_le_bytes()); // riff size (unused by this reader)
+            ds64.extend_from_slice(&ds64_data.to_le_bytes());
+            ds64.extend_from_slice(&(data.len() as u64).to_le_bytes()); // sample count
+            ds64.extend_from_slice(&0u32.to_le_bytes()); // table length
+            out.extend_from_slice(&chunk(b"ds64", &ds64));
+            out.extend_from_slice(&chunk(b"fmt ", &fmt_body(1, 1, 22050, 16)));
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            out.extend_from_slice(&pcm);
+            out
+        }
+        for magic in [b"RF64", b"BW64"] {
+            let d = decode(&rf64(magic, &[0, 1000, -1000, 32767], 8)).expect("rf64 decodes");
+            assert_eq!((d.sample_rate, d.frames()), (22050.0, 4));
+            assert_eq!(d.channels[0][3], 32767.0 / 32768.0);
+            assert!(is_wav(&rf64(magic, &[0], 2)));
+        }
+        // a ds64 data size smaller than the bytes present caps the frame count
+        let d = decode(&rf64(b"RF64", &[0, 1000, -1000, 32767], 4)).expect("ds64 caps");
+        assert_eq!(d.frames(), 2);
+        // and a ds64 promising more than the file holds decodes what is there
+        let d = decode(&rf64(b"RF64", &[0, 1000], 1_000_000)).expect("ds64 past EOF");
+        assert_eq!(d.frames(), 2);
     }
 
     #[test]

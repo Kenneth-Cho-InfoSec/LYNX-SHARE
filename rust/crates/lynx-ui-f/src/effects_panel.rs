@@ -716,6 +716,36 @@ impl<'a> Editor<'a> {
         LYNX_TUNE_NOTE_C + pc
     }
 
+    /// The sidechain button on the effect's title row (`EffectsPanel::sidechainButtonBounds`): empty for the
+    /// EQ / parallel / soundgoodizer-like slots and for effects that take no sidechain; under the plugin's name
+    /// for a hosted plugin, else left of the Editor button (or the panel edge), at least 60 px wide.
+    /// `track` is the panel's insert (< 0: none), `takes_sidechain` the host's
+    /// `pluginheader::takesSidechain`, `can_open_native` `NativeEffectWindows::canOpen` of the slot.
+    pub fn sidechain_button_bounds(&self, track: i32, takes_sidechain: bool, can_open_native: bool) -> Rect {
+        let Some(slot) = self.slot() else { return Rect::new(0, 0, 0, 0) };
+        if track < 0 {
+            return Rect::new(0, 0, 0, 0);
+        }
+        if matches!(slot.kind, EffectKind::FacetEq | EffectKind::ParametricEq | EffectKind::Parallel) || self.soundgoodizer_like {
+            return Rect::new(0, 0, 0, 0); // Facet EQ has its own picker on its curve page
+        }
+        if !takes_sidechain {
+            return Rect::new(0, 0, 0, 0);
+        }
+        if slot.kind == EffectKind::Plugin {
+            let button = self.plugin_button_bounds();
+            return Rect::new(button.x, bottom(button) + 38, button.w, 22);
+        }
+        let editor_button = slot.kind != EffectKind::VolumeGate && !self.vocoder_selected() && can_open_native;
+        let right = if editor_button { self.editor_button_bounds().x - 6 } else { self.width - 10 };
+        let width = 130.min((right - 90).max(0));
+        if width < 60 {
+            Rect::new(0, 0, 0, 0)
+        } else {
+            Rect::new(right - width, self.title_row_y(), width, 20)
+        }
+    }
+
     /// The knob under a point, or -1 (the gate's steps start at 32; a parametric EQ is edited in its window).
     pub fn knob_at(&self, x: i32, y: i32) -> i32 {
         let Some(slot) = self.slot() else { return -1 };
@@ -1391,6 +1421,45 @@ pub fn eq_to_value(eq: &TrackEq, band: i32, what: i32) -> f32 {
         1 => (eq.hz[b] / 10.0).ln() / 1600.0f32.ln(),
         _ => eq.width[b],
     }
+}
+
+/// The 3-band EQ's band names (`eqBandNames`).
+pub const EQ_BAND_NAMES: [&str; 3] = ["Low shelf", "Peak", "High shelf"];
+
+/// The band's graph colour (`eqBandColour`): any band past the peak is the high shelf's blue.
+pub fn eq_band_colour(band: i32) -> u32 {
+    match band {
+        0 => 0xFFE0A33A,
+        1 => 0xFF5FC27E,
+        _ => 0xFF5B9BE6,
+    }
+}
+
+/// The EQ's response at `hz` (dB), with the filters the mixer runs (`eqResponseDb`; a band at 0 dB is not
+/// processed, like FL). Band frequencies are capped at 45 % of the sample rate, as in `applyTrackEq`.
+pub fn eq_response_db(eq: &TrackEq, hz: f64, sample_rate: f64) -> f32 {
+    let cap = sample_rate * 0.45;
+    let mut bands = [lynx_dsp::Biquad::new(); 3];
+    bands[0].shelf(sample_rate, (eq.hz[0] as f64).min(cap), eq.gain_db[0] as f64, false, TrackEq::shelf_slope(eq.width[0]));
+    bands[1].peaking(sample_rate, (eq.hz[1] as f64).min(cap), TrackEq::peak_q(eq.width[1]), eq.gain_db[1] as f64);
+    bands[2].shelf(sample_rate, (eq.hz[2] as f64).min(cap), eq.gain_db[2] as f64, true, TrackEq::shelf_slope(eq.width[2]));
+    let w = std::f64::consts::TAU * hz / sample_rate;
+    // z1 = polar(1, -w), z2 = polar(1, -2w), as (real, imag) pairs
+    let z1 = (w.cos(), -w.sin());
+    let z2 = ((2.0 * w).cos(), -(2.0 * w).sin());
+    let mut db = 0.0f64;
+    for (b, f) in bands.iter().enumerate() {
+        if eq.gain_db[b] == 0.0 {
+            continue; // a band at 0 dB is not processed (like FL)
+        }
+        let num = (f.b0 + f.b1 * z1.0 + f.b2 * z2.0, f.b1 * z1.1 + f.b2 * z2.1);
+        let den = (1.0 + f.a1 * z1.0 + f.a2 * z2.0, f.a1 * z1.1 + f.a2 * z2.1);
+        // h = num / den (complex division, as in the C++), then |h|
+        let d = den.0 * den.0 + den.1 * den.1;
+        let h = ((num.0 * den.0 + num.1 * den.1) / d, (num.1 * den.0 - num.0 * den.1) / d);
+        db += 20.0 * h.0.hypot(h.1).max(1e-9).log10();
+    }
+    db as f32
 }
 
 /// Applies a 0..1 knob/fader position to the 3-band strip EQ (`MixerComponent.cpp`'s `eqFromValue`).
@@ -2552,6 +2621,76 @@ mod tests {
         assert_eq!(eq.eq_level_drag(mid_y as f32, 0.0, mid_y as f32), 0.0);
         assert_eq!(eq.eq_level_drag(mid_y as f32, 0.0, (mid_y as f32) - gh / 4.0), 9.0);
         assert_eq!(eq.eq_level_drag(mid_y as f32, 17.9, (mid_y as f32) + 1000.0), -EQ_RANGE_DB);
+    }
+
+    #[test]
+    fn the_strip_eq_response_is_the_mixers_filters() {
+        assert_eq!(EQ_BAND_NAMES, ["Low shelf", "Peak", "High shelf"]);
+        assert_eq!(eq_band_colour(0), 0xFFE0A33A);
+        assert_eq!(eq_band_colour(1), 0xFF5FC27E);
+        assert_eq!(eq_band_colour(2), 0xFF5B9BE6);
+        assert_eq!(eq_band_colour(9), 0xFF5B9BE6); // the C++ else branch
+        let sr = 48_000.0;
+        // flat EQ: 0 dB everywhere (bands at 0 dB are not processed)
+        assert_eq!(eq_response_db(&TrackEq::default(), 1000.0, sr), 0.0);
+        // a peaking band is exact at its centre
+        let mut eq = TrackEq::default();
+        eq.gain_db[1] = 6.0;
+        assert!((eq_response_db(&eq, 1500.0, sr) - 6.0).abs() < 1e-4);
+        assert!(eq_response_db(&eq, 1500.0, sr) > eq_response_db(&eq, 100.0, sr));
+        // a low shelf reaches its gain at DC
+        let mut eq = TrackEq::default();
+        eq.gain_db[0] = -9.0;
+        assert!((eq_response_db(&eq, 0.0, sr) + 9.0).abs() < 1e-4);
+        // a high shelf reaches its gain at Nyquist
+        let mut eq = TrackEq::default();
+        eq.gain_db[2] = 4.0;
+        assert!((eq_response_db(&eq, sr / 2.0, sr) - 4.0).abs() < 1e-3);
+        // bands add in dB
+        let mut both = TrackEq::default();
+        both.gain_db = [-9.0, 6.0, 0.0];
+        let at_dc = eq_response_db(&both, 0.0, sr);
+        let mk = |g: [f32; 3]| TrackEq { gain_db: g, ..TrackEq::default() };
+        assert!((at_dc - (eq_response_db(&mk([-9.0, 0.0, 0.0]), 0.0, sr) + eq_response_db(&mk([0.0, 6.0, 0.0]), 0.0, sr))).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_sidechain_button_bounds_follow_the_slot_kind() {
+        let empty = Rect::new(0, 0, 0, 0);
+        // a native effect with an Editor button: left of it, capped at 130 px
+        let (list, _) = editor_of(EffectKind::Delay, 3);
+        let e = Editor::new(&list, 0, 300, 566, 3);
+        let right = e.editor_button_bounds().x - 6;
+        assert_eq!(e.sidechain_button_bounds(1, true, true), Rect::new(right - 130, e.title_row_y(), 130, 20));
+        // without an Editor button it ends at the panel edge
+        assert_eq!(e.sidechain_button_bounds(1, true, false), Rect::new(290 - 130, e.title_row_y(), 130, 20));
+        // no sidechain, no insert, nothing selected: none
+        assert_eq!(e.sidechain_button_bounds(1, false, true), empty);
+        assert_eq!(e.sidechain_button_bounds(-1, true, true), empty);
+        let none = Editor::new(&list, -1, 300, 566, 3);
+        assert_eq!(none.sidechain_button_bounds(1, true, true), empty);
+        // too narrow a panel: under 60 px wide, none
+        let narrow = Editor::new(&list, 0, 150, 566, 3);
+        assert_eq!(narrow.sidechain_button_bounds(1, true, false), empty);
+        // the gate and the vocoder never have an Editor button beside it
+        let (list, _) = editor_of(EffectKind::VolumeGate, 35);
+        let e = Editor::new(&list, 0, 300, 566, 35);
+        assert_eq!(e.sidechain_button_bounds(1, true, true), Rect::new(160, e.title_row_y(), 130, 20));
+        // a plugin: under the plugin button, full width
+        let (list, _) = editor_of(EffectKind::Plugin, 2);
+        let e = Editor::new(&list, 0, 300, 566, 2);
+        let b = e.plugin_button_bounds();
+        assert_eq!(e.sidechain_button_bounds(1, true, false), Rect::new(b.x, b.y + b.h + 38, b.w, 22));
+        // Facet / parametric EQ and Parallel have none; a soundgoodizer-like slot neither
+        for kind in [EffectKind::FacetEq, EffectKind::ParametricEq, EffectKind::Parallel] {
+            let list = SlotList::new(vec![fxk(kind)], 10);
+            let e = Editor::new(&list, 0, 300, 566, 3);
+            assert_eq!(e.sidechain_button_bounds(1, true, true), empty, "{kind:?}");
+        }
+        let (list, _) = editor_of(EffectKind::Delay, 3);
+        let mut e = Editor::new(&list, 0, 300, 566, 3);
+        e.soundgoodizer_like = true;
+        assert_eq!(e.sidechain_button_bounds(1, true, true), empty);
     }
 
     #[test]

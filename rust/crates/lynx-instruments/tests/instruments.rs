@@ -1695,3 +1695,577 @@ fn synth_porta_steps_are_unquantized_beats() {
     // 460-sample glide would still be rising through this window, ~91)
     assert!(crossings(&l, 220, 1220) >= 93, "{}", crossings(&l, 220, 1220));
 }
+
+// ---------------------------------------------------------------------------
+// Play-position locator (tests/Locator190wTests.inc), the reversed read,
+// the pitch wheel and live channel pitch (round 190ud), `voiceProperty`
+// (round 164b / issue #63) and `longestVoiceSeconds` (Instruments.cpp)
+
+#[test]
+fn locator190w_play_position() {
+    let mut data = SampleData::new();
+    data.sample_rate = 48000.0;
+    data.left = vec![0.25f32; 1001];
+    let mut s = SamplerInstrument::new(Some(Arc::new(data)), false);
+    s.prepare(48000.0);
+    assert!(s.play_position() < 0.0); // silent
+
+    s.note_on(60, 1.0);
+    let _ = render_block(&mut s, 250);
+    assert!((s.play_position() - 0.25).abs() < 0.01); // 250 of 1000 frames at the original rate
+    let _ = render_block(&mut s, 250);
+    assert!((s.play_position() - 0.5).abs() < 0.01);
+    let _ = render_block(&mut s, 2000); // past its end: the voice is gone
+    assert!(s.play_position() < 0.0);
+
+    // the start offset is where the position starts; the reversed sample
+    // counts in play order as well (the display draws it mirrored)
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.start_offset = 0.5;
+    c.sampler.reverse = true;
+    s.configure(&c, 120.0);
+    s.note_on(60, 1.0);
+    let _ = render_block(&mut s, 100);
+    let pos = s.play_position();
+    assert!(pos > 0.55 && pos < 0.65, "{pos}");
+}
+
+#[test]
+fn sampler_reversed_plays_from_the_end_backwards() {
+    // C++ reads a reversed voice mirrored (`first + last - position`): it
+    // starts at the region's last frame and runs down to its first.
+    let mut data = SampleData::new();
+    data.sample_rate = 44100.0;
+    data.left = (0..1001).map(|i| i as f32 / 1000.0).collect();
+    let mut s = SamplerInstrument::new(Some(Arc::new(data)), false);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.reverse = true;
+    s.configure(&c, 120.0);
+    s.note_on(60, 1.0);
+    let (l, _) = render_block(&mut s, 441);
+    assert!(l[0] > 0.99, "{}", l[0]);
+    assert!(l[100] < l[0] - 0.05, "{} vs {}", l[100], l[0]);
+}
+
+#[test]
+fn sampler_pitch_bend_bends_sounding_notes_but_not_clips() {
+    let sample = sine_sample(440.0, 44100.0, 2.0);
+    let mut s = SamplerInstrument::new(Some(sample.clone()), false);
+    s.prepare(44100.0);
+    s.note_on(60, 1.0);
+    s.pitch_bend(12.0); // an octave, moved while the note sounds
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+    s.pitch_bend(f32::NAN); // non-finite: back to unity
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+
+    // an audio clip has no wheel (C++ `pitchBend`: clipMode forces unity)
+    let mut clip = SamplerInstrument::new(Some(sample), true);
+    clip.prepare(44100.0);
+    clip.pitch_bend(12.0);
+    clip.note_on(128, 1.0);
+    let (l, _) = render_block(&mut clip, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+}
+
+#[test]
+fn sampler_live_channel_pitch_follows_sounding_voices() {
+    // round 190ud / issue #375: the channel's PITCH knob retunes held notes
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 4.0)), false);
+    s.prepare(44100.0);
+    s.set_channel_pitch_now(0.0, 0.0);
+    s.note_on(60, 1.0);
+    s.set_channel_pitch_now(1200.0, 0.0); // +12 semitones of knob
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+    s.set_channel_pitch_now(600.0, -600.0); // knob + rest back to the start
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+
+    // a voice started before the first live-pitch call anchors on it instead
+    // of jumping (its `liveAnchor`): the first call does not retune it
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 4.0)), false);
+    s.prepare(44100.0);
+    s.note_on(60, 1.0);
+    s.set_channel_pitch_now(1200.0, 0.0);
+    let (l, _) = render_block(&mut s, 11025);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+    s.set_channel_pitch_now(0.0, 0.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 220.0).abs() < 4.0, "{}", freq_est(&l, 44100.0));
+}
+
+#[test]
+fn sampler_voice_property_pitch_pan_velocity_and_mod() {
+    // pitch: absolute cents from the key, applied as a rate ratio (round 164b)
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 2.0)), false);
+    s.prepare(44100.0);
+    s.note_on(60, 1.0);
+    s.voice_property(60, Prop::Pitch, 1200.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+    s.voice_property(60, Prop::Pitch, 0.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+    // a non-finite value and another key's property are ignored
+    s.voice_property(60, Prop::Pitch, f32::NAN);
+    s.voice_property(70, Prop::Pitch, 2400.0);
+    let (l, _) = render_block(&mut s, 11025);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 6.0, "{}", freq_est(&l, 44100.0));
+
+    // pan: hard left silences the right side
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 1.0)), false);
+    s.prepare(44100.0);
+    s.note_on(60, 1.0);
+    s.voice_property(60, Prop::Pan, -1.0);
+    let (l, r) = render_block(&mut s, 4410);
+    assert!(energy(&l) > 0.01 && energy(&r) < 1.0e-6, "{} {}", energy(&l), energy(&r));
+
+    // velocity: a quarter of the note-on velocity is a quarter of the level
+    let level = |prop: f32| -> f64 {
+        let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 1.0)), false);
+        s.prepare(44100.0);
+        s.note_on(60, 1.0);
+        if prop >= 0.0 {
+            s.voice_property(60, Prop::Velocity, prop);
+        }
+        let (l, _) = render_block(&mut s, 4410);
+        energy(&l).sqrt()
+    };
+    let full = level(-1.0);
+    assert!(full > 0.0);
+    assert!((level(0.25) / full - 0.25).abs() < 0.02);
+
+    // Mod X (issue #63): the note's own offset opens its filter above the
+    // channel's low cutoff, so the same sine comes through louder
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 2.0)), false);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.cutoff = 400.0;
+    s.configure(&c, 120.0);
+    s.note_on(60, 1.0);
+    let (dark, _) = render_block(&mut s, 4410);
+    s.voice_property(60, Prop::ModX, 1.0);
+    let (bright, _) = render_block(&mut s, 4410);
+    assert!(energy(&bright) > energy(&dark) * 2.0, "{} vs {}", energy(&bright), energy(&dark));
+}
+
+#[test]
+fn sampler_longest_voice_seconds() {
+    // no sample: unbounded
+    let mut bare = SamplerInstrument::new(None, false);
+    bare.prepare(44100.0);
+    assert!(bare.longest_voice_seconds().is_infinite());
+
+    // one pass over a 1 s sample at the original rate, + 0.25 s of end fade
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 1.0)), false);
+    s.prepare(44100.0);
+    assert!((s.longest_voice_seconds() - 1.25).abs() < 1.0e-9, "{}", s.longest_voice_seconds());
+
+    // stretched to 2 beats at 60 BPM = 2 s of audio
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.stretch_beats = 2.0;
+    s.configure(&c, 60.0);
+    assert!((s.longest_voice_seconds() - 2.25).abs() < 1.0e-6, "{}", s.longest_voice_seconds());
+
+    // a loop inside the region (or zones) can hold a voice indefinitely
+    let mut looped = sine_sample(440.0, 44100.0, 1.0).as_ref().clone();
+    looped.loop_start = 0;
+    looped.loop_end = 1000;
+    let mut s = SamplerInstrument::new(Some(Arc::new(looped)), false);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.use_loop_points = true;
+    s.configure(&c, 120.0);
+    assert!(s.longest_voice_seconds().is_infinite());
+}
+
+// tests/FlmImport190bsTests.inc `flm190bs_pad_envelope_in_the_sampler`: the
+// pad envelope against the law written out here (level += (target − level)·rate
+// per sample, attack towards 5 clipped at 1, decay to EG S; Length's release;
+// Sample Start into the sample or silence first)
+#[test]
+fn flm190bs_pad_envelope_in_the_sampler() {
+    use lynx_formats::flm_pad::{attack_rate, decay_rate};
+    let mut data = SampleData::new();
+    data.sample_rate = 44100.0;
+    data.left = vec![1.0f32; 44100 * 3];
+    let sample = Arc::new(data);
+    let play = |pad: &[f32], hold: usize, total: usize, rate: f64, sample: Arc<SampleData>| -> Vec<f32> {
+        let mut inst = SamplerInstrument::new(Some(sample), false);
+        inst.prepare(rate);
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::Sampler;
+        c.sampler.flm_pad = pad.to_vec();
+        inst.configure(&c, 120.0);
+        inst.note_on(60, 1.0);
+        let (mut out, _) = render_block(&mut inst, hold);
+        inst.note_off(60);
+        if total > hold {
+            let (rest, _) = render_block(&mut inst, total - hold);
+            out.extend_from_slice(&rest);
+        }
+        out
+    };
+    let law = |pad: &[f32], release_at: i32, total: usize| -> Vec<f32> {
+        let mut y = vec![0.0f32; total];
+        let (mut level, mut target, mut rate) = (0.0f32, 5.0f32, attack_rate(pad[0]));
+        for i in 0..total as i32 {
+            if i == release_at {
+                target = 0.0;
+                rate = decay_rate(pad[3]);
+            }
+            level += (target - level) * rate;
+            if level > 1.0 {
+                level = 1.0;
+                target = pad[2];
+                rate = decay_rate(pad[1]);
+            }
+            y[i as usize] = level;
+        }
+        y
+    };
+    let worst = |a: &[f32], b: &[f32], scale: f32| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - scale * y).abs()).fold(0.0f32, f32::max)
+    };
+    let unit = play(&[], 100, 200, 44100.0, sample.clone())[150];
+    assert!(unit > 0.1, "{unit}");
+
+    // attack, decay to the sustain; a one-shot lane ignores the note's end
+    let shaped = [0.1f32, 0.15, 0.4, 0.1, 0.0, 0.5, 0.0];
+    let a = play(&shaped, 2000, 30000, 44100.0, sample.clone());
+    assert!(worst(&a, &law(&shaped, -1, 30000), unit) < 2e-3 * unit);
+    assert!(a[100] < 0.5 * unit && a[29999] < 0.6 * unit && a[29999] > 0.39 * unit);
+    // a lane that holds its notes: release at the note's end, silence by −80 dB
+    let mut held = shaped;
+    held[6] = 1.0;
+    let h = play(&held, 2000, 30000, 44100.0, sample.clone());
+    assert!(worst(&h, &law(&held, 2001, 30000), unit) < 2e-3 * unit);
+    assert!(h[1999] > 0.2 * unit && h[29999] == 0.0);
+    // Length: the release without a note end, Length × the sample's frames
+    let mut by_len = shaped;
+    by_len[4] = 0.05; // 6615 frames of the 3 s sample
+    let l = play(&by_len, 100, 30000, 44100.0, sample.clone());
+    assert!(worst(&l, &law(&by_len, 6615, 30000), unit) < 2e-3 * unit);
+    // the same curve in time at twice the output rate
+    let twice = play(&shaped, 4000, 60000, 88200.0, sample.clone());
+    let off = (0..30000).step_by(100).map(|i| (twice[2 * i + 1] - a[i]).abs()).fold(0.0f32, f32::max);
+    assert!(off < 5e-3 * unit, "{off}");
+
+    // Sample Start: later = into the sample; earlier = silence first
+    let mut ramp = SampleData::new();
+    ramp.sample_rate = 44100.0;
+    ramp.left = (0..44100).map(|i| i as f32 / 44100.0).collect();
+    let ramp = Arc::new(ramp);
+    let start = |v: f32| play(&[0.0, 1.0, 1.0, 1.0, 0.0, v, 0.0], 8000, 8000, 44100.0, ramp.clone());
+    let plain = start(0.5);
+    let later = start(0.75);
+    let earlier = start(0.25);
+    assert!(plain[4410] > 0.0 && (plain[4410] / unit - 0.1).abs() < 2e-3);
+    assert!((later[0] / unit - 0.125).abs() < 2e-3); // 0.5·(0.5)² = 0.125 s in
+    assert!(earlier[5000] == 0.0 && (earlier[5512 + 441] / unit - 0.01).abs() < 2e-3); // 0.125 s of silence first
+
+    // a pad channel's voice can be held longer than one pass of its sample
+    let mut s = SamplerInstrument::new(Some(sample), false);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.flm_pad = shaped.to_vec();
+    s.configure(&c, 120.0);
+    assert!(s.longest_voice_seconds().is_infinite());
+}
+
+// issue #187 (round 190ik) `setTempoRatio` + round 190hq's `setSongTempo`
+// step: a warped (stretched-to-beats) sample follows the playing tempo —
+// resampled voices change speed, pitch-kept voices keep their pitch and
+// change length; an unwarped channel ignores the ratio entirely
+#[test]
+fn sampler_tempo_ratio_follows_for_warped_voices() {
+    let warped = |keep: bool| {
+        let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 2.0)), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::Sampler;
+        c.sampler.stretch_beats = 4.0; // the 2 s sample stretched to 4 beats at 120 BPM (base rate 1)
+        c.sampler.keep_pitch = keep;
+        s.configure(&c, 120.0);
+        s
+    };
+    // resample: the ratio at note on doubles the read speed (and the pitch)
+    let mut s = warped(false);
+    s.set_tempo_ratio(2.0, true);
+    s.note_on(60, 1.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+    // ... and a sounding voice steps its speed by the block's ratio
+    s.set_tempo_ratio(1.0, true);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+    // a non-finite or non-positive ratio is unity
+    s.set_tempo_ratio(f64::NAN, true);
+    let (l, _) = render_block(&mut s, 11025);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+
+    // not warped: the ratio does nothing
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 2.0)), false);
+    s.prepare(44100.0);
+    s.set_tempo_ratio(2.0, true);
+    s.note_on(60, 1.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+
+    // keep pitch: the pitch stays, the length follows the tempo
+    let mut s = warped(true);
+    s.set_tempo_ratio(2.0, true);
+    s.note_on(72, 1.0); // transposed an octave by its shifter
+    let (l, _) = render_block(&mut s, 11025);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 16.0, "{}", freq_est(&l, 44100.0));
+    let _ = render_block(&mut s, 66150); // 2 s sample read twice as fast: long done
+    assert!(s.idle());
+
+    // keep pitch, untransposed: with a moving tempo it still takes a shifter
+    // (pitch held, length halved); without `moves` it plays resampled
+    let mut s = warped(true);
+    s.set_tempo_ratio(2.0, true);
+    s.note_on(60, 1.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 16.0, "{}", freq_est(&l, 44100.0));
+    let mut s = warped(true);
+    s.set_tempo_ratio(2.0, false);
+    s.note_on(60, 1.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 16.0, "{}", freq_est(&l, 44100.0));
+
+    // round 190hq fallback (no tempo hook): `setSongTempo` steps the rate
+    let mut s = warped(false);
+    s.note_on(60, 1.0);
+    let _ = render_block(&mut s, 4410);
+    s.set_song_tempo(240.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 880.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+    s.set_song_tempo(120.0);
+    let (l, _) = render_block(&mut s, 22050);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 8.0, "{}", freq_est(&l, 44100.0));
+}
+
+// Fruity Slicer / Slicex slice playback (`sliceMailbox` + the note-on slice
+// selection, C++ `Instruments.cpp`): each key from the first key up plays
+// its slice at the original pitch, the voice stops at the slice's end
+// (or plays to the file's end with `slices_to_end`), a key with no slice
+// does not sound, and the 125-key table (issue #160) remaps keys
+#[test]
+fn sampler_slice_playback_and_key_table() {
+    // four quarters, a different pitch in each
+    let quarter: usize = 11025;
+    let mut s_data = SampleData::new();
+    s_data.sample_rate = 44100.0;
+    for (q, f) in [200.0, 300.0, 400.0, 500.0].into_iter().enumerate() {
+        for i in 0..quarter {
+            let t = (q * quarter + i) as f64 / 44100.0;
+            s_data.left.push((2.0 * std::f64::consts::PI * f * t).sin() as f32);
+        }
+    }
+    let sample = Arc::new(s_data);
+    let sliced = |to_end: bool| {
+        let mut s = SamplerInstrument::new(Some(sample.clone()), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::Sampler;
+        c.sampler.slices = vec![0.0, 0.25, 0.5, 0.75];
+        c.sampler.slice_first_key = 60;
+        c.sampler.slices_to_end = to_end;
+        c.sampler.slices_cut_at_end = true;
+        s.configure(&c, 120.0);
+        s
+    };
+    // keys 60..63 play slices 0..3 at their own pitches (no transposition)
+    for (key, f) in [(60, 200.0), (61, 300.0), (62, 400.0), (63, 500.0)] {
+        let mut s = sliced(false);
+        s.note_on(key, 1.0);
+        let (l, _) = render_block(&mut s, 5512);
+        assert!((freq_est(&l, 44100.0) - f).abs() < 12.0, "key {key}: {}", freq_est(&l, 44100.0));
+    }
+    // a slice voice ends at its slice's end: slice 0 is long done after 0.4 s
+    let mut s = sliced(false);
+    s.note_on(60, 1.0);
+    let _ = render_block(&mut s, 17640);
+    assert!(s.idle());
+    // ... unless slices play to the end
+    let mut s = sliced(true);
+    s.note_on(60, 1.0);
+    let _ = render_block(&mut s, 33075); // into the last quarter of the file
+    assert!(!s.idle());
+    let (l, _) = render_block(&mut s, 5512);
+    assert!((freq_est(&l, 44100.0) - 500.0).abs() < 16.0, "{}", freq_est(&l, 44100.0));
+    // a key below the first or past the last slice does not sound
+    for key in [59, 64] {
+        let mut s = sliced(false);
+        s.note_on(key, 1.0);
+        let (l, _) = render_block(&mut s, 4410);
+        assert!(l.iter().all(|v| *v == 0.0) && s.idle());
+    }
+    // the 125-key table: key 60 plays slice 2, any unmapped key is silent
+    let mut s = SamplerInstrument::new(Some(sample.clone()), false);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    c.sampler.slices = vec![0.0, 0.25, 0.5, 0.75];
+    c.sampler.slice_keys = vec![-1; 125];
+    c.sampler.slice_keys[60] = 2;
+    s.configure(&c, 120.0);
+    s.note_on(60, 1.0);
+    let (l, _) = render_block(&mut s, 5512);
+    assert!((freq_est(&l, 44100.0) - 400.0).abs() < 12.0, "{}", freq_est(&l, 44100.0));
+    s.all_notes_off();
+    let _ = render_block(&mut s, 44100);
+    s.note_on(61, 1.0);
+    let (l, _) = render_block(&mut s, 4410);
+    assert!(l.iter().all(|v| *v == 0.0) && s.idle());
+    // a channel without slices plays whole-sample transposed notes as before
+    let mut s = SamplerInstrument::new(Some(sample), false);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Sampler;
+    s.configure(&c, 120.0);
+    s.note_on(72, 1.0);
+    let (l, _) = render_block(&mut s, 5512);
+    assert!((freq_est(&l, 44100.0) - 400.0).abs() < 12.0, "{}", freq_est(&l, 44100.0));
+}
+
+// Fruity Slicer configure (`SamplerInstrument::configure` with `slicer`):
+// the slice table comes from the channel's plugin state through
+// `fslicer::configure_sampler` on every configure
+#[test]
+fn fruityslicer_configure_reads_plugin_state() {
+    let quarter: usize = 11025;
+    let mut s_data = SampleData::new();
+    s_data.sample_rate = 44100.0;
+    for (q, f) in [200.0, 300.0, 400.0, 500.0].into_iter().enumerate() {
+        for i in 0..quarter {
+            let t = (q * quarter + i) as f64 / 44100.0;
+            s_data.left.push((2.0 * std::f64::consts::PI * f * t).sin() as f32);
+        }
+    }
+    let mut state = fslicer::fresh("loop.wav", 44100);
+    state.slices = [0, 11025, 22050, 33075]
+        .into_iter()
+        .map(|position| fslicer::Slice { position, ..fslicer::Slice::default() })
+        .collect();
+    let mut s = SamplerInstrument::with_slicer(Some(Arc::new(s_data)), true);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Fruityslicer;
+    c.plugin_state = lynx_core::cowvector::CowVector::from_vec(fslicer::write(&state));
+    s.configure(&c, 120.0);
+    // slice 2 (key 61 in FL's key table) at its own pitch
+    s.note_on(61, 1.0);
+    let (l, _) = render_block(&mut s, 5512);
+    assert!((freq_est(&l, 44100.0) - 300.0).abs() < 12.0, "{}", freq_est(&l, 44100.0));
+    // a plain sampler with no plugin state configures untouched
+    let mut s = SamplerInstrument::with_slicer(None, true);
+    s.prepare(44100.0);
+    s.configure(&ChannelDef::default(), 120.0);
+    assert!(s.idle());
+}
+
+/// A rack stock with a fixed number of shifters to hand out (`take`).
+struct TestStock {
+    rate: f64,
+    left: std::sync::Mutex<i32>,
+}
+
+impl ShifterStock for TestStock {
+    fn sample_rate(&self) -> f64 {
+        self.rate
+    }
+    fn take(&self, _kind: i32) -> Option<Box<KeepPitchShifter>> {
+        let mut left = self.left.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            Some(Box::new(KeepPitchShifter::new()))
+        } else {
+            None
+        }
+    }
+}
+
+// The shifter pool (`prepareKeyShift` / `useShifterStock`, round 190gn,
+// `tests/Ram190gnTests.inc`): without a stock all 8 shifters are made up
+// front; with one, only the planned count is, and slots fill from the
+// stock as voices reach them — the same sound either way. A stock at
+// another sample rate is dropped, and more than 8 transposed voices at
+// once play resampled
+#[test]
+fn sampler_shifter_pool_stock_and_exhaustion() {
+    let keep_pitch = |sample: Arc<SampleData>| {
+        let mut s = SamplerInstrument::new(Some(sample), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::Sampler;
+        c.sampler.keep_pitch = true;
+        s.configure(&c, 120.0);
+        s
+    };
+    // no stock: prepareKeyShift makes all 8
+    let mut s = keep_pitch(sine_sample(440.0, 44100.0, 2.0));
+    assert_eq!(s.pitch_shifters_held(), 0);
+    s.prepare_key_shift(44100.0);
+    assert_eq!(s.pitch_shifters_held(), 8);
+    s.note_on(72, 1.0);
+    let (plain, _) = render_block(&mut s, 11025);
+    assert!((freq_est(&plain, 44100.0) - 880.0).abs() < 16.0, "{}", freq_est(&plain, 44100.0));
+
+    // with a stock planned at 0: held grows 0 → 1 at the first shifted
+    // note, and the render is identical to the made-up-front pool
+    let mut s = keep_pitch(sine_sample(440.0, 44100.0, 2.0));
+    s.use_shifter_stock(Some(Arc::new(TestStock { rate: 44100.0, left: std::sync::Mutex::new(4) })), 0);
+    s.prepare_key_shift(44100.0);
+    assert_eq!(s.pitch_shifters_held(), 0);
+    s.note_on(72, 1.0);
+    assert_eq!(s.pitch_shifters_held(), 1);
+    let (stocked, _) = render_block(&mut s, 11025);
+    assert_eq!(plain, stocked);
+
+    // an empty stock: the voice plays resampled (its octave lasts 1 s, not 2)
+    let mut s = keep_pitch(sine_sample(440.0, 44100.0, 2.0));
+    s.use_shifter_stock(Some(Arc::new(TestStock { rate: 44100.0, left: std::sync::Mutex::new(0) })), 0);
+    s.prepare_key_shift(44100.0);
+    s.note_on(72, 1.0);
+    assert_eq!(s.pitch_shifters_held(), 0);
+    let _ = render_block(&mut s, 66150); // 1.5 s: the resampled voice is long done
+    assert!(s.idle());
+
+    // a stock at another sample rate is dropped (all 8 made up front)
+    let mut s = keep_pitch(sine_sample(440.0, 44100.0, 2.0));
+    s.use_shifter_stock(Some(Arc::new(TestStock { rate: 48000.0, left: std::sync::Mutex::new(0) })), 0);
+    s.prepare_key_shift(44100.0);
+    assert_eq!(s.pitch_shifters_held(), 8);
+
+    // keep pitch off: prepareKeyShift does nothing
+    let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 2.0)), false);
+    s.prepare(44100.0);
+    s.configure(&ChannelDef::default(), 120.0);
+    s.use_shifter_stock(Some(Arc::new(TestStock { rate: 44100.0, left: std::sync::Mutex::new(4) })), 3);
+    s.prepare_key_shift(44100.0);
+    assert_eq!(s.pitch_shifters_held(), 0);
+
+    // exhaustion: 8 shifted voices sounding, the 9th plays resampled —
+    // a fourth-down octave resampled outlasts every shifted voice
+    let mut s = keep_pitch(sine_sample(440.0, 44100.0, 0.3));
+    s.prepare_key_shift(44100.0);
+    for key in 65..73 {
+        s.note_on(key, 0.5);
+    }
+    s.note_on(36, 0.5); // −24 st: resampled it lasts 1.2 s, shifted 0.3 s
+    let _ = render_block(&mut s, 17640); // 0.4 s
+    assert!(!s.idle());
+    let (l, _) = render_block(&mut s, 4410);
+    assert!(energy(&l) > 0.0);
+}

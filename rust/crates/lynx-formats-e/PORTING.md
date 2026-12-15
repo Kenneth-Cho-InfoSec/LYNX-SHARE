@@ -58,6 +58,13 @@ Assigned: `src/core` `Json*`, `Xml*`, `Zip*`, `Gzip*` and the deeper `DawProject
   `has_word`, `file_stem`, `lin_value`, `num_text` (std::to_chars' shortest round-trip text, fixed or
   scientific), `bool_text`, `depth_of` (a Playlist row's folder depth).
 - `Node`: the XML writer tree (attributes in order, two-space indents, text and children).
+- `finish_tempo` (`Imp::finishTempo`): the sorted marker inputs (glide from the previous point),
+  the single-at-beat-0 tempo, the out-of-range note, and the markers' row (a new `Tempo` row appended
+  when the project named none). `MIN_TEMPO` / `MAX_TEMPO` are `core/Song.h`'s 10 … 522.
+- `read_metadata` (`Imp::readMetadata`): the kept `metadata.xml` fields plus the not-reproduced
+  `Project info: …` notes for Album / OriginalArtist / Composer / Songwriter / Producer / Arranger /
+  Year / Copyright when non-empty (the field copy itself is already in `lynx-formats::dawproject`).
+- `unique_file_name` (`Exp::uniqueName`): sanitised archive entry names with `-2`, `-3`, … suffixes.
 
 ### `dawproject_windows` (`Imp`'s timeline geometry in `DawProject.cpp`)
 
@@ -71,10 +78,24 @@ Assigned: `src/core` `Json*`, `Xml*`, `Zip*`, `Gzip*` and the deeper `DawProject
   sample offset, fades clamped into the clip, and the warp-mark cleaning (non-advancing marks drop,
   `b0` shift, `(0,0)` anchor, end extension at the last slope).
 - `Law` / `LawTarget` / `map_value` (`mapValue`): fader, pan, tempo and range laws; plus
-  `signature_initial` (`finishSignatures`' beat-0 meter rule).
+  `signature_initial` and `finish_signatures` (the rest of `finishSignatures`: the song meter a
+  qualifying beat-0 point sets, and the clamped markers the other points become).
 - `vst2_id_of` (in `dawproject_ext.rs`, `pluginOf`): a VST2 `deviceID` as a whole `strtoll` number
   (decimal, hex only for an exact `0x` prefix, saturating), else a 4-character four-CC. The foreign
   plug-in scan now uses it instead of a plain decimal parse.
+- `plugin_state_of` / `plugin_of` (`Imp::stateOf` / `Imp::pluginOf`): a device's state file converted
+  to FL's record (`.vstpreset` → FL VST3 record, supplying a missing class id unless the file's is zero;
+  `.fxp` / `.fxb` → FL VST2 record, a program chunk noted, the id taken from the file when the XML has
+  none; a CLAP stream kept raw), with external states noted and dropped. `ForeignPlugin` gained the
+  `state` field and a `None` format.
+- `plugin_device_state` / `plugin_device_parameters` (`Exp::pluginDevice`): the export switch back
+  (tag, deviceID text, extension — a program/parameter `.fxp` vs a bank `.fxb` — and the converted
+  state bytes, noted when a state cannot be carried over), and the automated-index → `parameterID`
+  mapping through FL record 4 slots.
+- `append_vst3_param_slots` / `device_parameters` (`Imp::deviceParameters`): a device's listed
+  parameters as range-law targets (channel or effect slot; a BoolParameter forced to 0..1; the C++
+  default name), the explained list (no parameterID, device on/off), and for a VST3 the ParamIDs
+  appended to its state as FL record 4 with targets addressed by slot index.
 
 ### `plugin_presets` (`PluginPresets.cpp`)
 
@@ -155,7 +176,7 @@ automation, device mapping), including a deterministic fixed-seed fuzz round tri
 floats checked bit-for-bit against C strtod over 50,000 generated strings, to_chars number text
 checked against the C++ build over 199,902 doubles, special characters and unicode, empty
 attributes, 400-level nesting, malformed XML) and the colour text / hex parse edges.
-`cargo test -p lynx-formats-e` is green (70 tests: 66 unit + golden laws + tempo-map oracle + windows oracle + DAWproject parity).
+`cargo test -p lynx-formats-e` is green (77 tests: 73 unit + golden laws + tempo-map oracle + windows oracle + DAWproject parity). The unit tests added since include `plugin_of` / `device_parameters` / `plugin_device_state` (the `plugin_state_files` and handmade cases), `finish_tempo` / `read_metadata` / `unique_file_name`, and `finish_signatures`.
 The parity test exports a saved `MemoryProject`, injects LYNX's extras (VCA, alternate arrangement, pattern blocks, song loop, tempo / meter automation), reads them back and imports the project: the model's title, artist, tempo, track, pattern notes, clip and marker survive. It found that tempo automation injected after `<LynxExtras>` landed in LYNX's extras `<Arrangement>` instead of the project's; injection is now ordered before the extension element.
 The external-file lookup and report follow `DawProject190jfTests.inc`: an embedded file is saved under
 its bare name (or noted when there is nowhere to save it), a relative file found under the project is
@@ -200,6 +221,15 @@ initial point, plus computed cases for the warp cleaning and the audio/pattern c
   extras: scenes, warps, plug-in states, VCAs, arrangements, blocks, loop and tempo / meter
   automation. Still only in the C++ side of `lynx-formats::dawproject` import (not editable from this
   crate): per-point automation interpolation / tension, clip envelopes, the exact device parameter
-  laws of every LYNX device, and wiring the plug-in state files onto their devices.
+  laws of every LYNX device, and wiring the plug-in state files / device parameters (ported here as
+  `plugin_of` / `device_parameters`) onto their devices in the model import.
 - `lynx-core-d` is edited concurrently: it broke twice and was fixed again during this work. The
   dependency is kept, but a later change there can break this crate's build.
+- Blocker (cross-crate, `lynx-core-d::flwrapper::write_fl_vst2_state`): the writer always emits
+  version −9, so a −6 program-chunk state built by `fl_vst2_state_from_fx` re-reads as a bank chunk
+  and `plugin_device_state` exports it as `.fxb` instead of the C++ `.fxp`. Owning module:
+  `lynx-core_d::flwrapper` (write the state's own version, as C++ `writeFlVst2State` does). The
+  export test hand-builds a −6 record to cover the `.fxp` branch meanwhile.
+- Dependencies were also broken transiently during this work by concurrent edits in `lynx-core`
+  (e.g. `meters.rs`, `zlibpack.rs`) and `lynx-dsp` (`api560.rs`); each was fixed by its owner and
+  the crate was re-verified green afterwards. No cross-crate edits were made.

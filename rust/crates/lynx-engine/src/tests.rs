@@ -5762,7 +5762,7 @@ mod rack_hw_feed_tests {
     }
 
     fn live_input<'a>(a: &'a [f32], b: &'a [f32], c: &'a [f32]) -> rr::LiveInput<'a> {
-        rr::LiveInput { channels: vec![Some(a), Some(b), Some(c)], num_channels: 3, armed: vec![false; 5], recording: false }
+        rr::LiveInput { channels: vec![Some(a), Some(b), Some(c)], num_channels: 3, armed: vec![false; 5], recording: false, linear_song: false }
     }
 
     fn drain(hw: &mut rr::HardwareOutput, outs: &mut [Vec<f32>]) {
@@ -5885,7 +5885,7 @@ mod rack_hw_feed_tests {
         let mut hw = rr::HardwareOutput::new();
         hw.active = true;
         let (a, b, c) = (vec![1.0f32; 8], vec![1.0f32; 8], vec![0.0f32; 8]);
-        let live = rr::LiveInput { channels: vec![Some(&a[..]), Some(&b[..]), Some(&c[..])], num_channels: 3, armed: vec![false; 5], recording: false };
+        let live = rr::LiveInput { channels: vec![Some(&a[..]), Some(&b[..]), Some(&c[..])], num_channels: 3, armed: vec![false; 5], recording: false, linear_song: false };
         let (mut l, mut r) = (vec![0.0f32; 8], vec![0.0f32; 8]);
         let mut outs: Vec<Vec<f32>> = (0..2).map(|_| vec![0.0; 8]).collect();
         run(&mut core, &song2, &mut state2, &live, &mut hw, &mut l, &mut r);
@@ -7232,5 +7232,592 @@ mod rack_compensation_tests {
         assert_eq!(rr::automated_level(&song, &c0, &v, 0, 0.1, 0), 0.5);
         // a track past the lag table
         assert_eq!(rr::automated_level(&song, &c, &v, 0, 0.1, 1), 0.5);
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp namespace helpers
+// (tests/Perf190ofTests.inc latencies_differ, tests/Rea149Tests.inc manual latency,
+//  tests/Small190ghTests.inc linearSong, tests/Warp190ikTests.inc tempofollow)
+
+mod rack_namespace_helpers_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{ChannelDef, EffectKind, MixerTrack, PluginRef};
+
+    #[test]
+    fn tempofollow_defaults_on_and_toggles() {
+        assert!(rr::tempofollow::enabled());
+        rr::tempofollow::set_enabled(false);
+        assert!(!rr::tempofollow::enabled());
+        rr::tempofollow::set_enabled(true);
+        assert!(rr::tempofollow::enabled());
+    }
+
+    #[test]
+    fn same_plugin_processing_reads_only_the_creation_options() {
+        let a = PluginRef::default();
+        assert!(rr::same_plugin_processing(&a, &PluginRef::default()));
+        // every listed option forces a recreate when it alone changes
+        let mut flips: Vec<Box<dyn Fn(&mut PluginRef)>> = vec![
+            Box::new(|p| p.fixed_buffers = !p.fixed_buffers),
+            Box::new(|p| p.separate_process = !p.separate_process),
+            Box::new(|p| p.max_size_buffers = !p.max_size_buffers),
+            Box::new(|p| p.host_max_buffer = !p.host_max_buffer),
+            Box::new(|p| p.bit_size += 1),
+            Box::new(|p| p.release_velocity = !p.release_velocity),
+            Box::new(|p| p.send_bend_range = !p.send_bend_range),
+            Box::new(|p| p.bend_range += 1),
+            Box::new(|p| p.mod_x_aftertouch = !p.mod_x_aftertouch),
+            Box::new(|p| p.all_notes_off_on_stop = !p.all_notes_off_on_stop),
+            Box::new(|p| p.reset_on_flush = !p.reset_on_flush),
+            Box::new(|p| p.send_loop_position = !p.send_loop_position),
+            Box::new(|p| p.mpe = !p.mpe),
+            Box::new(|p| p.dpi_aware = !p.dpi_aware),
+        ];
+        for flip in flips.drain(..) {
+            let mut b = PluginRef::default();
+            flip(&mut b);
+            assert!(!rr::same_plugin_processing(&a, &b));
+        }
+        // unlisted fields (threaded, midi ports, latency override, name...) do not
+        let mut b = PluginRef::default();
+        b.threaded = !b.threaded;
+        b.midi_in_port = 3;
+        b.latency_override_ms = 10.0;
+        b.name = "Other".into();
+        assert!(rr::same_plugin_processing(&a, &b));
+    }
+
+    #[test]
+    fn same_hosted_plugin_keeps_its_instance_or_its_saved_state() {
+        let mut before = ChannelDef::default();
+        before.instance.id = 7;
+        before.plugin.state = "settings".into();
+        // same instance tag: the song's saved state may have moved on (an edit, an undo)
+        let mut edited = before.clone();
+        edited.plugin.state = "edited".into();
+        assert!(rr::same_hosted_plugin(&before, &edited));
+        // another unit in the same place: only the same saved state keeps the running plugin
+        let mut replaced = ChannelDef { instance: Default::default(), ..before.clone() };
+        assert!(rr::same_hosted_plugin(&before, &replaced));
+        replaced.plugin.state = "other".into();
+        assert!(!rr::same_hosted_plugin(&before, &replaced));
+        // the same template over an effect slot
+        let mut slot_before = lynx_core::song::mixer::EffectSlot::default();
+        slot_before.instance.id = 9;
+        slot_before.plugin.state = "s".into();
+        let mut slot_now = slot_before.clone();
+        slot_now.plugin.state = "changed".into();
+        assert!(rr::same_hosted_plugin(&slot_before, &slot_now));
+        slot_now.instance.id = 10;
+        assert!(!rr::same_hosted_plugin(&slot_before, &slot_now));
+    }
+
+    #[test]
+    fn buffer_needs_clamps_channels_and_tracks() {
+        assert_eq!(rr::buffer_needs(3, 5, 4), (3, 4));
+        assert_eq!(rr::buffer_needs(5, 3, 0), (3, 1)); // no mixer yet: still one track buffer
+        assert_eq!(rr::buffer_needs(0, 0, 9), (1, 9)); // no channels: one channel buffer
+        assert_eq!(rr::buffer_needs(5000, 5000, 5000), (1024, 501));
+        assert_eq!(rr::buffer_needs(1024, 1024, 501), (1024, 501));
+    }
+
+    #[test]
+    fn linear_song_tick_wraps_unless_the_song_plays_on() {
+        let live = rr::LiveInput { linear_song: true, ..Default::default() };
+        let wrapped = rr::LiveInput::default();
+        // past the end (length 8 bars of PPQ): linear holds the end position, the others wrap
+        assert_eq!(rr::linear_song_tick(Some(&live), 12.0, 8.0), 12.0);
+        assert_eq!(rr::linear_song_tick(Some(&wrapped), 12.0, 8.0), 4.0);
+        assert_eq!(rr::linear_song_tick(None, 12.0, 8.0), 4.0);
+        assert_eq!(rr::linear_song_tick(None, -3.0, 8.0), 0.0);
+        assert_eq!(rr::linear_song_tick(Some(&live), -3.0, 8.0), 0.0);
+        assert_eq!(rr::linear_song_tick(None, 8.0, 8.0), 0.0);
+    }
+
+    #[test]
+    fn silent_block_needs_both_sides_exactly_zero() {
+        assert!(rr::is_silent_block(&[0.0, 0.0], &[0.0, 0.0], 2));
+        assert!(rr::is_silent_block(&[1.0], &[1.0], 0));
+        assert!(!rr::is_silent_block(&[0.0, 1.0], &[0.0, 0.0], 2));
+        assert!(!rr::is_silent_block(&[0.0, 0.0], &[0.0, -1.0], 2));
+        // != 0 is true for a NaN, as in the C++: a NaN block is not silent
+        assert!(!rr::is_silent_block(&[f32::NAN], &[0.0], 1));
+        assert!(rr::is_silent_block(&[9.0, 0.0], &[9.0, 0.0], 1) == false);
+        assert!(rr::is_silent_block(&[0.0, 9.0], &[0.0, 9.0], 1));
+    }
+
+    #[test]
+    fn silenced_insert_meters_unless_a_slot_reaches_outside() {
+        let track = |kinds: &[EffectKind]| {
+            let mut t = MixerTrack::default();
+            t.effects.assign(kinds.iter().map(|&kind| lynx_core::song::EffectSlot { kind, ..Default::default() }).collect());
+            t
+        };
+        assert!(rr::can_meter_silenced(&track(&[])));
+        assert!(rr::can_meter_silenced(&track(&[EffectKind::Compressor, EffectKind::Patcher])));
+        for kind in [EffectKind::HardwareInsert, EffectKind::FormulaController, EffectKind::XyController, EffectKind::XyzController, EffectKind::ControlSurface, EffectKind::PeakController] {
+            assert!(!rr::can_meter_silenced(&track(&[kind])), "{kind:?}");
+        }
+        // a Patcher holding a Hardware Insert reaches outside too
+        let mut patcher = lynx_core::song::EffectSlot { kind: EffectKind::Patcher, ..Default::default() };
+        patcher.patcher.nodes.push(lynx_core::song::mixer::PatchNode { effect: lynx_core::song::EffectSlot { kind: EffectKind::HardwareInsert, ..Default::default() }, ..Default::default() });
+        let mut t = MixerTrack::default();
+        t.effects.assign(vec![patcher]);
+        assert!(!rr::can_meter_silenced(&t));
+    }
+
+    fn unit(reported: i32) -> rr::LatencyUnit<'static> {
+        rr::LatencyUnit { reported, plugin: None }
+    }
+
+    #[test]
+    fn latencies_differ_matches_the_cpp_poll() {
+        // Perf190ofTests.inc: the current list does not differ; one more, one less, or an extra entry does.
+        let channels = [unit(0), unit(12)];
+        let slots = [unit(300), unit(0)];
+        let tracks: &[&[rr::LatencyUnit]] = &[&slots];
+        let list = rr::current_latencies(&channels, tracks, &[], 44100.0);
+        assert_eq!(list, vec![0, 12, 300, 0]);
+        assert!(!rr::latencies_differ(&channels, tracks, &[], 44100.0, &list));
+        let mut other = list.clone();
+        *other.last_mut().unwrap() += 1;
+        assert!(rr::latencies_differ(&channels, tracks, &[], 44100.0, &other));
+        other = list[..list.len() - 1].to_vec();
+        assert!(rr::latencies_differ(&channels, tracks, &[], 44100.0, &other));
+        other = list.clone();
+        other.push(0);
+        assert!(rr::latencies_differ(&channels, tracks, &[], 44100.0, &other));
+        assert!(rr::latencies_differ(&channels, tracks, &[], 44100.0, &[]));
+        // no units at all: an empty known list does not differ
+        assert!(!rr::latencies_differ(&[], &[], &[], 44100.0, &[]));
+    }
+
+    #[test]
+    fn manual_latency_replaces_the_reported_one_and_bypass_counts_zero() {
+        // Rea149Tests.inc: a plugin channel's latencyOverrideMs of 10 at 48 kHz is 480 samples.
+        let mut plugin = PluginRef::default();
+        plugin.latency_override_ms = 10.0;
+        let channels = [rr::LatencyUnit { reported: 5, plugin: Some(&plugin) }];
+        assert_eq!(rr::current_latencies(&channels, &[], &[], 48000.0), vec![480]);
+        assert_eq!(rr::manual_plugin_latency(&plugin, 5, 48000.0), 480);
+        plugin.latency_override_ms = -1.0;
+        assert_eq!(rr::manual_plugin_latency(&plugin, 5, 48000.0), 5);
+        // lround: halves round away from zero (0.5 ms at 44100 = 22.05 -> 22; 1.5 ms = 66.15 -> 66)
+        plugin.latency_override_ms = 0.5;
+        assert_eq!(rr::manual_plugin_latency(&plugin, 0, 44100.0), 22);
+        // a low-latency-bypassed slot counts 0, its neighbour keeps its latency
+        let slots = [unit(64), unit(32)];
+        let tracks: &[&[rr::LatencyUnit]] = &[&slots];
+        assert_eq!(rr::current_latencies(&[], tracks, &[0b01], 44100.0), vec![0, 32]);
+        assert!(rr::low_latency_bypassed(&[0b101], 0, 2));
+        assert!(!rr::low_latency_bypassed(&[0b101], 0, 1));
+        assert!(!rr::low_latency_bypassed(&[0b101], 1, 0));
+        assert!(!rr::low_latency_bypassed(&[0b101], -1, 0));
+        assert!(!rr::low_latency_bypassed(&[], 0, 0));
+    }
+}
+
+// ---------------------------------------------------------------- LowLatency.h (tests/AudioX190aqTests.inc)
+mod low_latency_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{EffectKind, InputMonitor, MixerSend, Song};
+    use lynx_core::song::mixer::RecordSource;
+
+    fn slot() -> lynx_core::song::EffectSlot {
+        lynx_core::song::EffectSlot { kind: EffectKind::Plugin, ..Default::default() }
+    }
+
+    /// `audiox190aq::lowLatencySong`: the Master and inserts 1..4; insert 1 has a device input, records
+    /// "External input only", does not go to the Master but sends to the bus (insert 2); latent slots on
+    /// inserts 1 (two: latent + EQ), 2, 0 and 3.
+    fn low_latency_song() -> Song {
+        let mut s = Song::default();
+        s.mixer.assign(Song::default_mixer(4));
+        s.mixer[1].input_channel = 0;
+        s.mixer[1].record_source = RecordSource::ExternalInput;
+        s.mixer[1].effects.push(slot());
+        s.mixer[1].effects.push(lynx_core::song::EffectSlot { kind: EffectKind::Eq, ..Default::default() });
+        s.mixer[1].to_master = false;
+        s.mixer[1].sends.push(MixerSend { target: 2, level: 1.0, pre: false });
+        s.mixer[2].effects.push(slot());
+        s.mixer[0].effects.push(slot());
+        s.mixer[3].effects.push(slot());
+        s
+    }
+
+    #[test]
+    fn bypass_tracks_chooses_the_live_path() {
+        let s = low_latency_song();
+        // nothing armed or monitored: nothing bypassed; armed without an audio input is not live either
+        assert!(rr::low_latency_bypass_tracks(&s, &[]).is_empty());
+        assert!(rr::low_latency_bypass_tracks(&s, &[3]).is_empty());
+        assert!(!rr::low_latency_is_live(&s, 0, &[0]) && !rr::low_latency_is_live(&s, 9, &[9]));
+        // insert 1 armed: itself, its bus and the Master; inserts 3 and 4 are not on its path
+        assert_eq!(rr::low_latency_bypass_tracks(&s, &[1]), vec![1, 1, 1, 0, 0]);
+        assert_eq!(rr::low_latency_reach_of(&s, 1), vec![1, 0, 1, 0, 0]);
+        // monitoring "On" does the same without the arm switch; the other modes need the insert armed
+        let mut m = s.clone();
+        m.mixer[1].monitor = InputMonitor::On;
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[]), vec![1, 1, 1, 0, 0]);
+        m.mixer[1].monitor = InputMonitor::Off;
+        assert!(rr::low_latency_bypass_tracks(&m, &[]).is_empty());
+        m.mixer[1].monitor = InputMonitor::WhenArmed;
+        assert!(rr::low_latency_bypass_tracks(&m, &[]).is_empty());
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1]), vec![1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn bypass_tracks_keeps_what_a_take_records() {
+        let s = low_latency_song();
+        // a take tapped after the slots keeps the insert's own slots (FL's default "Post EQ")
+        for source in [RecordSource::PostEffects, RecordSource::PostEq, RecordSource::PostLevel, RecordSource::PostTrack] {
+            let mut m = s.clone();
+            m.mixer[1].record_source = source;
+            assert_eq!(rr::low_latency_bypass_tracks(&m, &[1]), vec![1, 0, 1, 0, 0], "{source:?}");
+        }
+        let mut m = s.clone();
+        m.mixer[1].record_source = RecordSource::ExternalAndMixer; // tapped before its slots
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1]), vec![1, 1, 1, 0, 0]);
+        // an armed bus that records what insert 1 sends it keeps insert 1's slots (and its own when tapped after them)
+        m = s.clone();
+        m.mixer[2].input_channel = 1;
+        m.mixer[2].record_source = RecordSource::ExternalAndMixer;
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1, 2]), vec![1, 0, 1, 0, 0]);
+        m.mixer[2].record_source = RecordSource::PostEq;
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1, 2]), vec![1, 0, 0, 0, 0]);
+        m.mixer[2].record_source = RecordSource::ExternalInput; // the bus's take is its device input alone
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1, 2]), vec![1, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn bypass_tracks_level_zero_send_is_not_a_path() {
+        let mut m = low_latency_song();
+        m.mixer[1].sends.push(MixerSend { target: 4, level: 0.0, pre: false });
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1]), vec![1, 1, 1, 0, 0]);
+        m.mixer[1].sends.last_mut().unwrap().level = 0.5;
+        assert_eq!(rr::low_latency_bypass_tracks(&m, &[1]), vec![1, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn slot_masks_bypass_only_latency_adding_active_slots() {
+        let s = low_latency_song();
+        // instruments [0, 0], then slots: Master [60], insert 1 [100, 0 (the EQ)], insert 2 [40], insert 3 [25]
+        let all = [0, 0, 60, 100, 0, 40, 25];
+        let counts = [1, 2, 1, 1, 0];
+        let (masks, saved) = rr::low_latency_slot_masks(&s, &[1, 1, 1, 0, 0], &all, 2, &counts);
+        assert_eq!(masks, vec![1, 1, 1, 0, 0]);
+        assert_eq!(saved[1][0], 100);
+        assert_eq!(saved[2][0], 40);
+        assert_eq!(saved[0][0], 60);
+        assert!(rr::low_latency_bypassed(&masks, 1, 0) && !rr::low_latency_bypassed(&masks, 1, 1)); // the EQ stays
+        // nothing live: both lists come back empty, as the C++ clears them
+        let (masks, saved) = rr::low_latency_slot_masks(&s, &[], &all, 2, &counts);
+        assert!(masks.is_empty() && saved.is_empty());
+        // a disabled slot is not bypassed, though its latency is positive
+        let mut m = s.clone();
+        m.mixer[1].effects[0].enabled = false;
+        let (masks, _) = rr::low_latency_slot_masks(&m, &[1, 1, 1, 0, 0], &all, 2, &counts);
+        assert_eq!(masks, vec![1, 0, 1, 0, 0]);
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp environment switches
+mod rack_env_switch_tests {
+    use crate::rack_render as rr;
+
+    #[test]
+    fn c_atoi_reads_the_digit_prefix() {
+        assert_eq!(rr::c_atoi(""), 0);
+        assert_eq!(rr::c_atoi("abc"), 0);
+        assert_eq!(rr::c_atoi("0"), 0);
+        assert_eq!(rr::c_atoi("1"), 1);
+        assert_eq!(rr::c_atoi("-2"), -2);
+        assert_eq!(rr::c_atoi("+3x"), 3);
+        assert_eq!(rr::c_atoi("  12ab"), 12);
+        assert_eq!(rr::c_atoi("  -7 "), -7);
+        assert_eq!(rr::c_atoi("\t\n 42"), 42);
+        assert_eq!(rr::c_atoi("-"), 0);
+        assert_eq!(rr::c_atoi("  -0"), 0);
+        assert_eq!(rr::c_atoi("2147483648"), i32::MAX); // overflow saturates (undefined in C)
+        assert_eq!(rr::c_atoi("-9999999999"), i32::MIN);
+    }
+
+    #[test]
+    fn env_flag_on_unset_is_on_and_zero_is_off() {
+        assert!(rr::env_flag_on(None));
+        assert!(!rr::env_flag_on(Some("0")));
+        assert!(!rr::env_flag_on(Some("0x"))); // atoi("0x") == 0
+        assert!(!rr::env_flag_on(Some("off"))); // atoi("off") == 0
+        assert!(!rr::env_flag_on(Some("")));
+        assert!(rr::env_flag_on(Some("1")));
+        assert!(rr::env_flag_on(Some("2")));
+        assert!(rr::env_flag_on(Some("-1")));
+        assert!(rr::env_flag_on(Some(" 1")));
+        // the cached getters answer (against whatever env this process has)
+        let _ = rr::adaptive_threads();
+        let _ = rr::task_graph_enabled();
+        let _ = rr::autotime_clock_nearest();
+        let _ = rr::profile_thread_cpu();
+        let _ = rr::parallel_keyshifts();
+        let _ = rr::fl_ticks_grid();
+    }
+
+    #[test]
+    fn parallel_keyshift_checks_only_the_first_character() {
+        assert!(!rr::parallel_keyshift_disabled_from(None));
+        assert!(rr::parallel_keyshift_disabled_from(Some("0")));
+        assert!(rr::parallel_keyshift_disabled_from(Some("01")));
+        assert!(!rr::parallel_keyshift_disabled_from(Some("")));
+        assert!(!rr::parallel_keyshift_disabled_from(Some("1")));
+        assert!(!rr::parallel_keyshift_disabled_from(Some(" 0")));
+    }
+
+    #[test]
+    fn autotime_clock_and_profile_cpu_laws() {
+        assert!(rr::autotime_clock_nearest_from(Some("nearest")));
+        assert!(!rr::autotime_clock_nearest_from(Some("Nearest")));
+        assert!(!rr::autotime_clock_nearest_from(Some("nearest ")));
+        assert!(!rr::autotime_clock_nearest_from(None));
+        // LYNX_PROFILE_CPU is presence-only in the C++: even "0" turns it on
+        assert!(!rr::profile_thread_cpu_from(None));
+        assert!(rr::profile_thread_cpu_from(Some("0")));
+        assert!(rr::profile_thread_cpu_from(Some("")));
+    }
+}
+
+// ---------------------------------------------------------------- polyMode (RackRenderer.cpp / ChannelPoly.h)
+mod poly_mode_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{ChannelDef, InstrumentKind};
+
+    #[test]
+    fn poly_mode_defaults_are_the_cpp_structs() {
+        let m = rr::PolyMode::default();
+        assert_eq!(m, rr::PolyMode { mono: false, porta: false, porta_beats: 0.125, arpeggiator: false, echo: false, slides: true, glides_in: true });
+    }
+
+    #[test]
+    fn poly_mode_reads_the_channel_and_the_instrument_answers() {
+        let mut c = ChannelDef::default(); // the Synth: its own Mono / Porta are left to it
+        c.synth.mono = true;
+        c.synth.porta = true;
+        c.synth.porta_beats = 0.25;
+        let m = rr::poly_mode(&c, true, false);
+        assert!(!m.mono); // synth: not handled here
+        assert!(m.porta && m.porta_beats == 0.25);
+        assert!(!m.arpeggiator && !m.echo);
+        assert!(m.slides && !m.glides_in); // straight from the instrument
+        // another kind with Mono on: handled here
+        c.instrument = InstrumentKind::Sampler;
+        c.misc.mono = true;
+        c.sampler.porta = true;
+        c.sampler.porta_beats = 0.5;
+        let m = rr::poly_mode(&c, false, true);
+        assert!(m.mono && m.porta && m.porta_beats == 0.5);
+        assert!(!m.slides && m.glides_in);
+        // arpeggiator direction and echo feedback switch their flags
+        c.arp.direction = 1;
+        c.misc.echo.feedback = 0.1;
+        let m = rr::poly_mode(&c, true, true);
+        assert!(m.arpeggiator && m.echo);
+        c.misc.echo.feedback = 0.0;
+        assert!(!rr::poly_mode(&c, true, true).echo);
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp: hostsPlugins / rebuildsInside,
+// meterPower, stretchRequestKey / stretchDeferrable (tests/StretchDefer190unTests.inc request_key)
+
+mod rack_stretch_key_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{ChannelDef, EffectKind, InstrumentKind, StretchMethod, WarpPoint};
+
+    fn clip() -> ChannelDef {
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::AudioClip;
+        c.sample_path = "/a.wav".into();
+        c.sampler.keep_pitch = true;
+        c.sampler.stretch_beats = 8.0;
+        c.sampler.warp = vec![WarpPoint { seconds: 0.0, beats: 0.0 }, WarpPoint { seconds: 4.0, beats: 8.0 }];
+        c
+    }
+
+    #[test]
+    fn request_key_follows_everything_the_stretch_depends_on_and_nothing_else() {
+        // StretchDefer190unTests.inc: stretch190un_request_key
+        let c = clip();
+        let base = rr::stretch_request_key(&c, 120.0);
+        assert_eq!(rr::stretch_request_key(&c, 120.0), base);
+        assert_ne!(rr::stretch_request_key(&c, 120.5), base);
+        let mut d = c.clone();
+        d.name = "other name".into();
+        d.volume = 0.3;
+        assert_eq!(rr::stretch_request_key(&d, 120.0), base);
+        d = c.clone();
+        d.sampler.warp[1].beats = 8.5;
+        assert_ne!(rr::stretch_request_key(&d, 120.0), base);
+        d = c.clone();
+        d.sampler.stretch_method = StretchMethod::Beats;
+        assert_ne!(rr::stretch_request_key(&d, 120.0), base);
+        d = c.clone();
+        d.sampler.warp_modes.tones_grain = 50.0;
+        assert_ne!(rr::stretch_request_key(&d, 120.0), base);
+        d = c.clone();
+        d.sampler.precompute.normalize = true;
+        assert_ne!(rr::stretch_request_key(&d, 120.0), base);
+        // the region the span is cut from, the loop override and the poly edits are part of a clip's key too
+        d = c.clone();
+        d.sampler.region_start = 0.25;
+        assert_eq!(rr::stretch_request_key(&d, 120.0), base); // an audio clip stretches its whole region
+        d.sampler.loop_start = 10;
+        d.sampler.loop_end = 20;
+        assert_ne!(rr::stretch_request_key(&d, 120.0), base);
+        d = c.clone();
+        d.poly_edit = vec![1, 2, 3];
+        assert_ne!(rr::stretch_request_key(&d, 120.0), base);
+        assert_eq!(rr::stretch_request_key(&d, 120.0), rr::stretch_request_key(&d, 120.0));
+    }
+
+    #[test]
+    fn deferrable_only_for_a_single_file_sample_like_channel_that_gains_a_stretch() {
+        let c = clip();
+        assert!(rr::stretch_deferrable(&c, &c));
+        let mut d = c.clone();
+        d.sampler.keep_pitch = false;
+        assert!(!rr::stretch_deferrable(&c, &d)); // (keep pitch turned off: nothing to render, built at once)
+        assert!(rr::stretch_deferrable(&d, &c)); // (turned on — Auto-warp: its first stretch may render while the clip plays on)
+        d.sampler.keep_pitch = true;
+        d.sampler.stretch_beats = 0.0;
+        assert!(!rr::stretch_deferrable(&d, &c)); // (kept its pitch with no Time: not this path)
+        d = c.clone();
+        d.sample_path = "/b.wav".into();
+        assert!(!rr::stretch_deferrable(&c, &d));
+        // a sampler is sample-like too; zones, the FLM modules and another kind are not
+        let mut s = c.clone();
+        s.instrument = InstrumentKind::Sampler;
+        assert!(rr::stretch_deferrable(&s, &s));
+        let mut z = s.clone();
+        z.zones.push(Default::default());
+        assert!(!rr::stretch_deferrable(&z, &z));
+        let mut flm = s.clone();
+        flm.model_params = vec![1902.0; 10];
+        assert!(!rr::stretch_deferrable(&flm, &flm));
+        let mut dw = s.clone();
+        dw.model_params = vec![1901.0; 37];
+        assert!(!rr::stretch_deferrable(&dw, &dw));
+        let mut synth = c.clone();
+        synth.instrument = InstrumentKind::Synth;
+        assert!(!rr::stretch_deferrable(&synth, &synth));
+        assert!(!rr::stretch_deferrable(&c, &synth));
+    }
+
+    fn node_generator(kind: InstrumentKind, patcher: lynx_core::song::PatcherDoc) -> lynx_core::song::PatchNode {
+        let mut n = lynx_core::song::PatchNode::default();
+        n.generator = true;
+        n.channel.instrument = kind;
+        n.channel.patcher = patcher;
+        n
+    }
+
+    fn node_effect(kind: EffectKind, patcher: lynx_core::song::PatcherDoc) -> lynx_core::song::PatchNode {
+        let mut n = lynx_core::song::PatchNode::default();
+        n.effect.kind = kind;
+        n.effect.patcher = patcher;
+        n
+    }
+
+    #[test]
+    fn hosts_plugins_finds_a_hosted_plugin_at_any_depth() {
+        use lynx_core::song::PatcherDoc;
+        assert!(!rr::hosts_plugins(&PatcherDoc::default()));
+        // a hosted plugin generator, directly
+        let mut doc = PatcherDoc::default();
+        doc.nodes.push(node_generator(InstrumentKind::Plugin, PatcherDoc::default()));
+        assert!(rr::hosts_plugins(&doc));
+        // a sampler generator holding nothing: no
+        let mut doc = PatcherDoc::default();
+        doc.nodes.push(node_generator(InstrumentKind::Sampler, PatcherDoc::default()));
+        assert!(!rr::hosts_plugins(&doc));
+        // an effect plugin nested inside a generator Patcher, inside an effect Patcher
+        let mut inner = PatcherDoc::default();
+        inner.nodes.push(node_effect(EffectKind::Plugin, PatcherDoc::default()));
+        let mut mid = PatcherDoc::default();
+        mid.nodes.push(node_effect(EffectKind::Patcher, inner));
+        let mut doc = PatcherDoc::default();
+        doc.nodes.push(node_generator(InstrumentKind::Patcher, mid));
+        assert!(rr::hosts_plugins(&doc));
+        // the same nesting with plain effects inside: no
+        let mut inner = PatcherDoc::default();
+        inner.nodes.push(node_effect(EffectKind::Compressor, PatcherDoc::default()));
+        let mut doc = PatcherDoc::default();
+        doc.nodes.push(node_effect(EffectKind::Patcher, inner));
+        assert!(!rr::hosts_plugins(&doc));
+    }
+
+    #[test]
+    fn rebuilds_inside_asks_the_factory_about_each_hosted_plugin() {
+        use lynx_core::song::PatcherDoc;
+        let mut doc = PatcherDoc::default();
+        let mut node = node_generator(InstrumentKind::Plugin, PatcherDoc::default());
+        node.channel.plugin.name = "VST3: Synth".into();
+        doc.nodes.push(node);
+        // no factory: nothing rebuilds, as in the C++
+        assert!(!rr::rebuilds_inside(&doc, None));
+        // a factory that refuses this plugin: no
+        assert!(!rr::rebuilds_inside(&doc, Some(&|_| false)));
+        // a factory that accepts it: yes; a factory keyed on the name sees the nested one too
+        assert!(rr::rebuilds_inside(&doc, Some(&|_| true)));
+        let by_name = |p: &lynx_core::song::PluginRef| p.name == "VST3: Synth";
+        assert!(rr::rebuilds_inside(&doc, Some(&by_name)));
+        let mut inner = PatcherDoc::default();
+        let mut fx = node_effect(EffectKind::Plugin, PatcherDoc::default());
+        fx.effect.plugin.name = "VST3: Synth".into();
+        inner.nodes.push(fx);
+        let mut outer = PatcherDoc::default();
+        outer.nodes.push(node_effect(EffectKind::Patcher, inner));
+        assert!(rr::rebuilds_inside(&outer, Some(&by_name)));
+        assert!(!rr::rebuilds_inside(&outer, Some(&|p: &lynx_core::song::PluginRef| p.name == "other")));
+        // a plugin-kind node the factory does not rebuild, over a plain effect: no
+        let mut plain = PatcherDoc::default();
+        plain.nodes.push(node_effect(EffectKind::Compressor, PatcherDoc::default()));
+        assert!(!rr::rebuilds_inside(&plain, Some(&|_| true)));
+    }
+
+    #[test]
+    fn meter_power_only_counts_what_a_reader_wants() {
+        use lynx_core::meters::MeterBank;
+        use std::sync::atomic::Ordering;
+        let l = [1.0f32, 2.0, 3.0, 4.0];
+        let r = [0.5f32, 0.5, 0.5, 0.5];
+        let bank = MeterBank::default();
+        // no reader: nothing is accumulated (and no bank at all is fine)
+        rr::meter_power(None, 1, &l, &r, 4);
+        rr::meter_power(Some(&bank), 1, &l, &r, 4);
+        assert_eq!(bank.take_session_power(1), None);
+        assert_eq!(bank.take_correlation_sums(1), (0.0, 0.0, 0.0));
+        // power wanted: squaresOf each side over the frames
+        bank.power_wanted.store(true, Ordering::Relaxed);
+        rr::meter_power(Some(&bank), 1, &l, &r, 4);
+        assert_eq!(bank.take_session_power(1), Some(((1.0 + 4.0 + 9.0 + 16.0) / 4.0, (0.25 + 0.25 + 0.25 + 0.25) / 4.0)));
+        // correlation wanted: products and both squares, only the first n samples
+        bank.correlation_wanted.store(true, Ordering::Relaxed);
+        rr::meter_power(Some(&bank), 1, &l, &r, 2);
+        assert_eq!(bank.take_correlation_sums(1), (1.5, 5.0, 0.5));
+        // an out-of-range track accumulates nowhere
+        rr::meter_power(Some(&bank), 9999, &l, &r, 4);
+        assert_eq!(bank.take_session_power(9999), None);
+        assert_eq!(bank.take_correlation_sums(9999), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn polyedit_state_key_is_empty_or_the_fnv_hex() {
+        assert_eq!(rr::polyedit_state_key(&[]), "");
+        // PolyEdit.cpp fnv: h = 1469598103934665603; h = (h ^ c) * 1099511628211
+        let mut h: u64 = 1469598103934665603;
+        for &c in &[1u8, 2, 3] {
+            h = (h ^ c as u64).wrapping_mul(1099511628211);
+        }
+        assert_eq!(rr::polyedit_state_key(&[1, 2, 3]), format!("pe{h:016x}"));
+        assert_ne!(rr::polyedit_state_key(&[1, 2, 3]), rr::polyedit_state_key(&[1, 2, 4]));
     }
 }

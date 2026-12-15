@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use lynx_core::song::StretchMethod;
@@ -29,6 +29,12 @@ use crate::sample_io;
 
 /// Above this, decoded audio goes to the disk cache instead of staying in RAM.
 pub const STREAM_ABOVE_SECONDS: f64 = 30.0;
+
+/// The decoded-copy caches are pruned to 3/4 of this past the limit, least recently used first
+/// (`pcmCacheLimit` / `stretchCacheLimit` in the C++).
+pub const PCM_CACHE_LIMIT: u64 = 2048 * 1024 * 1024;
+/// See [`PCM_CACHE_LIMIT`].
+pub const STRETCH_CACHE_LIMIT: u64 = 1024 * 1024 * 1024;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -243,7 +249,9 @@ fn locked_copies_list_prune(list: &mut Vec<Weak<Mapped>>) -> Vec<Arc<Mapped>> {
 
 #[cfg(unix)]
 fn lock_pages(ptr: *const u8, len: usize) -> usize {
-    if len == 0 {
+    // (the C++ reads LYNX_STRETCH_MAP once; as in the Windows port, honouring it per call is the same
+    // in a process whose environment is fixed at launch)
+    if len == 0 || std::env::var("LYNX_STRETCH_MAP").is_ok_and(|v| v.starts_with('0')) {
         return 0;
     }
     // SAFETY: the range is a live read-only mapping of at least `len` bytes.
@@ -641,6 +649,29 @@ fn file_key(path: &Path, tag: &str) -> Option<String> {
     Some(format!("{}|{}|{}|{}", canon.to_string_lossy(), meta.len(), modified, tag))
 }
 
+/// `markUsed`: a cache file read again counts as used now (its mtime is the LRU clock for
+/// pruning) — but not a write on every load: only when it is over an hour old.
+fn mark_used(path: &Path) {
+    let now = std::time::SystemTime::now();
+    let stale = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| modified < now - std::time::Duration::from_secs(3600));
+    if stale {
+        let _ = std::fs::File::open(path).and_then(|f| f.set_modified(now));
+    }
+}
+
+/// `prunePcmCacheLater`: once per process, the decoded copies are pruned in the background.
+fn prune_pcm_cache_later(folder: &Path) {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    if ONCE.set(()).is_ok() {
+        let folder = folder.to_path_buf();
+        let _ = std::thread::Builder::new().name("lynx-prune-pcm-cache".into()).spawn(move || {
+            prune(&folder, "pcm", PCM_CACHE_LIMIT);
+        });
+    }
+}
+
 fn key_hash(key: &str) -> u64 {
     fnv(FNV_OFFSET, key.as_bytes())
 }
@@ -652,7 +683,46 @@ fn default_cache_folder() -> PathBuf {
     std::env::temp_dir().join("LYNX-cache")
 }
 
+/// Whether stretched copies use the disk cache: on unless `LYNX_STRETCH_DISK=0` (the C++ reads it once,
+/// `loadStretched` / `loadStretchedSpan`).
+pub fn stretch_disk_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| stretch_disk_enabled_from(std::env::var("LYNX_STRETCH_DISK").ok()))
+}
+
+fn stretch_disk_enabled_from(value: Option<String>) -> bool {
+    !value.is_some_and(|v| v.starts_with('0'))
+}
+
+/// `copySpanInfo` (`core/TimeStretch.cpp`): a stretched span keeps the span's ACID beats and its loop,
+/// the loop scaled into the stretched length (rounded, at least one frame long).
+fn copy_span_info(span: &Sample, out: &mut Sample) {
+    out.acid_beats = span.acid_beats;
+    if span.loop_start >= 0 && span.loop_end > span.loop_start {
+        let scale = out.frames() as f64 / (span.frames().max(1) as f64);
+        out.loop_start = (span.loop_start as f64 * scale).round() as i64;
+        out.loop_end = (span.loop_end as f64 * scale).round() as i64;
+        out.loop_end = out.loop_end.max(out.loop_start + 1);
+    }
+}
+
 fn prune(folder: &Path, extension: &str, limit: u64) -> u64 {
+    // `pruneStretchCache` (round 190tg): writes cut short by quitting (an hour old: not one another
+    // LYNX is writing now) go first.
+    if extension == "str" {
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        if let Ok(entries) = std::fs::read_dir(folder) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let stale_tmp = name.contains(".str.") && name.ends_with(".tmp");
+                if stale_tmp
+                    && entry.metadata().and_then(|m| m.modified()).is_ok_and(|modified| modified < cutoff)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
     let mut files: Vec<(PathBuf, cachebudget::Entry)> = Vec::new();
     let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(folder) {
@@ -688,6 +758,28 @@ fn prune(folder: &Path, extension: &str, limit: u64) -> u64 {
 // -------------------------------------------------------------------------------------------- stretches
 
 fn write_stretch_cache(path: &Path, sample: &Sample) -> std::io::Result<()> {
+    // (`writeStretched` prunes the stretch cache once per process, before its first write)
+    static PRUNED: OnceLock<()> = OnceLock::new();
+    if PRUNED.set(()).is_ok() {
+        if let Some(folder) = path.parent() {
+            prune(folder, "str", STRETCH_CACHE_LIMIT);
+        }
+    }
+    // (`writeStretched`: a sibling temp file, moved over the copy only when whole, so a write cut short
+    // by quitting never leaves a torn copy at the cache name)
+    static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
+    let temp = PathBuf::from(format!("{}.{}.tmp", path.to_string_lossy(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let written = write_stretch_cache_inner(&temp, sample);
+    match written {
+        Ok(()) => std::fs::rename(&temp, path),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
+fn write_stretch_cache_inner(path: &Path, sample: &Sample) -> std::io::Result<()> {
     use std::io::Write;
     let stereo = sample.is_stereo();
     let same = stereo && sample.left_data() == sample.right_data();
@@ -914,6 +1006,74 @@ pub fn set_inline_cache_checks(check_inline: bool) {
     INLINE_CHECKS.store(check_inline, Ordering::Relaxed);
 }
 
+// ------------------------------------------------------------------ system-decoded sources
+//
+// The engine cannot decode video (or, off macOS, M4A / AAC) itself; the app hands it the system's
+// decoder by path, which writes the sound to a WAV in the cache and returns it (`SampleLibrary::
+// setVideoSoundDecoder` / `setSoundFileDecoder`, `createReader` / `decode` in the C++).
+
+/// Writes a video file's sound to a WAV and returns its path (a non-existent file: no sound).
+pub type VideoSoundDecoder = dyn Fn(&Path) -> Option<PathBuf> + Send + Sync;
+/// The same for an M4A / AAC file (`None`: not decoded).
+pub type SoundFileDecoder = dyn Fn(&Path) -> Option<PathBuf> + Send + Sync;
+
+static VIDEO_SOUND_DECODER: Mutex<Option<Arc<VideoSoundDecoder>>> = Mutex::new(None);
+static SOUND_FILE_DECODER: Mutex<Option<Arc<SoundFileDecoder>>> = Mutex::new(None);
+
+/// Sets the app's video-sound decoder (`None` clears it); called once at start-up.
+pub fn set_video_sound_decoder(decoder: Option<Arc<VideoSoundDecoder>>) {
+    *lock(&VIDEO_SOUND_DECODER) = decoder;
+}
+
+/// Sets the app's M4A / AAC decoder (`None` clears it); called once at start-up.
+pub fn set_sound_file_decoder(decoder: Option<Arc<SoundFileDecoder>>) {
+    *lock(&SOUND_FILE_DECODER) = decoder;
+}
+
+/// Whether `path` names a video file, by its extension (the list `ui/VideoTracks` offers;
+/// `videotrack::isVideoPath` in `core/VideoTrack.cpp`).
+pub fn is_video_path(path: &str) -> bool {
+    let slash = path.rfind(['/', '\\']);
+    let Some(dot) = path.rfind('.') else { return false };
+    if slash.is_some_and(|slash| dot < slash) {
+        return false;
+    }
+    let ext: String = path[dot + 1..].chars().take(8).map(|c| c.to_ascii_lowercase()).collect();
+    matches!(
+        ext.as_str(),
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "mxf" | "mpg" | "mpeg" | "m2v" | "ts" | "m2ts" | "mts"
+            | "3gp" | "flv" | "dv" | "ogv"
+    )
+}
+
+/// The file a load actually reads, and the file its disk-cache key is taken from (`decode` /
+/// `createReader` in the C++: a video's sound is keyed on the decoded WAV, an M4A's on the M4A
+/// itself). `None` when the source cannot be read here at all (no decoder handed in).
+fn resolve_sample_source(path: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let text = path.to_string_lossy();
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+    if is_video_path(&text) {
+        let decoder = lock(&VIDEO_SOUND_DECODER).clone()?;
+        let wav = decoder(path)?;
+        if !wav.is_file() {
+            return None;
+        }
+        let tag = wav.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+        return Some((wav.clone(), wav, tag));
+    }
+    if lynx_core::samplefiles::is_system_decoded_extension(&extension) {
+        // (macOS reads these itself through Core Audio; no reader here does, so only the app's
+        // decoder-written WAV is ever read, as on Linux / Windows in the C++)
+        let decoder = lock(&SOUND_FILE_DECODER).clone()?;
+        let wav = decoder(path)?;
+        if !wav.is_file() {
+            return None;
+        }
+        return Some((path.to_path_buf(), wav, extension));
+    }
+    Some((path.to_path_buf(), path.to_path_buf(), extension))
+}
+
 struct CheckJob {
     source: PathBuf,
     files: Vec<PathBuf>,
@@ -1090,8 +1250,10 @@ impl SampleLibrary {
     }
 
     fn load_uncached(&self, path: &Path) -> Option<Arc<Sample>> {
-        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let key = file_key(path, extension)?;
+        // a video's sound track / an M4A is read from the WAV the app's decoder wrote
+        let (key_path, read_path, tag) = resolve_sample_source(path)?;
+        let extension = read_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let key = file_key(&key_path, &tag)?;
         let disk = key_hash(&key);
         if let Some((sample, files, rate, frames)) = self.load_streamed(disk) {
             let ok = if INLINE_CHECKS.load(Ordering::Relaxed) {
@@ -1113,44 +1275,49 @@ impl SampleLibrary {
                 let _ = std::fs::remove_file(file);
             }
         }
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = std::fs::read(&read_path).ok()?;
         let audio = sample_io::decode(&bytes, extension)?;
         let mut sample = Sample::from_decoded(audio);
-        if extension.eq_ignore_ascii_case("wav") {
-            let frames = sample.frames() as i64;
-            if let Some((start, end)) = crate::wav::decode_smpl_loop(&bytes, frames) {
-                sample.loop_start = start;
-                sample.loop_end = end;
-            }
-            let x = sample_io::read_wav_extras(&bytes, frames);
-            sample.marker_starts = x.marker_starts;
-            sample.file_markers = x.cues;
-            sample.slice_markers = x.slice_markers;
-            sample.acid_beats = x.acid_beats;
-        }
+        let is_wav = extension.eq_ignore_ascii_case("wav");
+        // (the C++ streams from the reader's full length; only the in-RAM copy below is capped)
         if sample.sample_rate > 0.0 && sample.frames() as f64 / sample.sample_rate > self.stream_above_seconds {
             if let Some(mut streamed) = self.store_streamed(disk, &sample) {
+                if is_wav {
+                    apply_wav_extras(&mut sample, &bytes);
+                }
                 streamed.loop_start = sample.loop_start;
                 streamed.loop_end = sample.loop_end;
-                streamed.marker_starts = sample.marker_starts;
-                streamed.file_markers = sample.file_markers;
+                streamed.marker_starts = sample.marker_starts.clone();
+                streamed.file_markers = sample.file_markers.clone();
                 streamed.slice_markers = sample.slice_markers;
                 streamed.acid_beats = sample.acid_beats;
                 return Some(Arc::new(streamed));
             }
         }
+        // In memory: the 10-minute safety limit (`SampleLibrary::decode` in the C++); longer ones go
+        // through the disk cache above. The loop and WAV extras are read against the capped length.
+        if sample.sample_rate > 0.0 {
+            let cap = (sample.sample_rate * 600.0) as usize;
+            truncate_frames(&mut sample, cap);
+        }
+        if is_wav {
+            apply_wav_extras(&mut sample, &bytes);
+        }
         Some(Arc::new(sample))
     }
 
     fn load_streamed(&self, disk: u64) -> Option<(Sample, Vec<PathBuf>, f64, i64)> {
+        prune_pcm_cache_later(&self.cache_folder);
         let left_path = self.left_file(disk);
         let (rate, frames) = read_pcm_shape(&left_path)?;
+        mark_used(&left_path);
         let left = Mapped::from_file(&left_path, cachecheck::pcm::HEADER_BYTES, frames as usize)?;
         let same = self.same_marker(disk).exists();
         let right_path = self.right_file(disk);
         let right = if same {
             Some(Channel::Mapped(left.clone()))
         } else if right_path.exists() {
+            mark_used(&right_path);
             Some(Channel::Mapped(Mapped::from_file(&right_path, cachecheck::pcm::HEADER_BYTES, frames as usize)?))
         } else {
             None
@@ -1263,8 +1430,14 @@ impl SampleLibrary {
 
     /// The first `seconds` mixed to mono, straight from the file (nothing cached).
     pub fn read_mono(&self, path: &Path, seconds: f64) -> Option<(Vec<f32>, f64)> {
-        let bytes = std::fs::read(path).ok()?;
-        sample_io::read_mono(&bytes, sample_io::extension_of(&path.to_string_lossy()), seconds)
+        let (_, read_path, _) = resolve_sample_source(path)?;
+        let bytes = std::fs::read(&read_path).ok()?;
+        sample_io::read_mono(&bytes, sample_io::extension_of(&read_path.to_string_lossy()), seconds)
+    }
+
+    /// Filter for a file chooser (`*.wav;*.flac;...`: `SampleLibrary::wildcard` in the C++).
+    pub fn wildcard(&self) -> String {
+        crate::sample_io::sample_file_wildcard()
     }
 
     /// A time-stretched copy of `path`, cached by (file, ratio, method, semitones, options).
@@ -1278,7 +1451,7 @@ impl SampleLibrary {
     ) -> Option<Arc<Sample>> {
         let key = self.stretch_key(path, ratio, method, semitones, options, &[])?;
         let source = self.load(path);
-        self.stretched(key, source, |s| {
+        self.stretched(key, source, None, |s| {
             time_stretch::time_stretch(&to_sample_data(s), ratio, method, semitones, options).map(|d| from_sample_data(d, s))
         })
     }
@@ -1294,7 +1467,7 @@ impl SampleLibrary {
     ) -> Option<Arc<Sample>> {
         let key = self.stretch_key(path, 1.0, method, semitones, options, map)?;
         let source = self.load(path);
-        self.stretched(key, source, |s| {
+        self.stretched(key, source, None, |s| {
             time_stretch::time_stretch_mapped(&to_sample_data(s), map, method, semitones, options).map(|d| from_sample_data(d, s))
         })
     }
@@ -1338,7 +1511,8 @@ impl SampleLibrary {
             file_markers: span.file_markers.clone(),
             slice_markers: span.slice_markers,
         }));
-        self.stretched(key, source, |s| {
+        let span_like = source.clone();
+        self.stretched(key, source, span_like, |s| {
             time_stretch::time_stretch_span(&to_sample_data(s), ratio, method, semitones, options).map(|d| from_sample_data(d, s))
         })
     }
@@ -1379,25 +1553,36 @@ impl SampleLibrary {
         &self,
         key: String,
         source: Option<Arc<Sample>>,
+        // for a span (`loadStretchedSpan`): the span a disk copy's loop / beats are scaled from
+        // (`copySpanInfo` on the disk read); `None` for a whole-file stretch.
+        span_like: Option<Arc<Sample>>,
         compute: impl FnOnce(&Sample) -> Option<Sample>,
     ) -> Option<Arc<Sample>> {
         if let Some(s) = lock(&shared().state).stretched.get(&key) {
             return Some(s.clone());
         }
+        let use_disk = stretch_disk_enabled();
         let file = self.cache_folder.join(format!("{:016x}.str", key_hash(&key)));
-        if let Some(sample) = read_stretch_cache(&file) {
-            let sample = Arc::new(sample);
-            lock(&shared().state).stretched.insert(key, sample.clone());
-            return Some(sample);
-        }
-        // a damaged copy is deleted and made again
-        if file.exists() && !verify_stretch_cache(&file) {
-            let _ = std::fs::remove_file(&file);
+        if use_disk {
+            if let Some(mut sample) = read_stretch_cache(&file) {
+                if let Some(span) = span_like.as_ref() {
+                    copy_span_info(span, &mut sample);
+                }
+                let sample = Arc::new(sample);
+                lock(&shared().state).stretched.insert(key, sample.clone());
+                return Some(sample);
+            }
+            // a damaged copy is deleted and made again
+            if file.exists() && !verify_stretch_cache(&file) {
+                let _ = std::fs::remove_file(&file);
+            }
         }
         let source = source?;
         let out = compute(&source)?;
-        let _ = std::fs::create_dir_all(&self.cache_folder);
-        let _ = write_stretch_cache(&file, &out);
+        if use_disk {
+            let _ = std::fs::create_dir_all(&self.cache_folder);
+            let _ = write_stretch_cache(&file, &out);
+        }
         let out = Arc::new(out);
         lock(&shared().state).stretched.insert(key, out.clone());
         Some(out)
@@ -1425,6 +1610,30 @@ impl SampleLibrary {
     /// The same for the stretched copies (`*.str`).
     pub fn prune_stretch_cache(folder: &Path, limit: u64) -> u64 {
         prune(folder, "str", limit)
+    }
+}
+
+/// The WAV `smpl` loop and cue / LIST / acid / strc extras of `bytes`, validated against the
+/// sample's (possibly capped) length (`SampleLibrary::decode` + `readWavExtras` in the C++).
+fn apply_wav_extras(sample: &mut Sample, bytes: &[u8]) {
+    let frames = sample.frames() as i64;
+    if let Some((start, end)) = crate::wav::decode_smpl_loop(bytes, frames) {
+        sample.loop_start = start;
+        sample.loop_end = end;
+    }
+    let x = sample_io::read_wav_extras(bytes, frames);
+    sample.marker_starts = x.marker_starts;
+    sample.file_markers = x.cues;
+    sample.slice_markers = x.slice_markers;
+    sample.acid_beats = x.acid_beats;
+}
+
+fn truncate_frames(sample: &mut Sample, cap: usize) {
+    if let Channel::Memory(left) = &mut sample.left {
+        left.truncate(cap);
+    }
+    if let Some(Channel::Memory(right)) = &mut sample.right {
+        right.truncate(cap);
     }
 }
 
@@ -2081,5 +2290,225 @@ mod tests {
         if len == 0 {
             assert!(!still);
         }
+    }
+
+    // `SampleLibrary::decode`: an in-RAM copy is capped at ten minutes (the streamed copy is not),
+    // and the WAV loop is validated against the capped length.
+    #[test]
+    fn in_memory_loads_are_capped_at_ten_minutes() {
+        fn wav(frames: usize, loop_end_inclusive: Option<u32>) -> Vec<u8> {
+            let mut smpl = Vec::new();
+            if let Some(end) = loop_end_inclusive {
+                smpl = vec![0u8; 60];
+                smpl[28..32].copy_from_slice(&1u32.to_le_bytes()); // one loop
+                smpl[44..48].copy_from_slice(&100u32.to_le_bytes()); // Loop0Start
+                smpl[48..52].copy_from_slice(&end.to_le_bytes()); // Loop0End (inclusive)
+            }
+            let data_len = frames * 2;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&((36 + data_len + if smpl.is_empty() { 0 } else { 8 + smpl.len() }) as u32).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes()); // mono
+            out.extend_from_slice(&1000u32.to_le_bytes()); // 1 kHz: 600 s is 600_000 frames
+            out.extend_from_slice(&2000u32.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            if !smpl.is_empty() {
+                out.extend_from_slice(b"smpl");
+                out.extend_from_slice(&(smpl.len() as u32).to_le_bytes());
+                out.extend_from_slice(&smpl);
+            }
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&(data_len as u32).to_le_bytes());
+            out.extend(std::iter::repeat_n(1000i16.to_le_bytes(), frames).flatten());
+            out
+        }
+        let temp = Temp::new();
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(1.0e18)
+            .with_content_sharing(false);
+        // 700 s at 1 kHz, never streamed: capped to the 10-minute safety limit
+        let path = temp.file("long.wav", &wav(700_000, None));
+        let sample = library.load(&path).expect("loads");
+        assert_eq!(sample.frames(), 600_000);
+        assert!(!sample.left.is_mapped());
+        // a loop past the cap is refused; one inside it is kept
+        let past = temp.file("past.wav", &wav(700_000, Some(649_999)));
+        let sample = library.load(&past).expect("loads past");
+        assert_eq!((sample.loop_start, sample.loop_end), (-1, -1));
+        let inside = temp.file("inside.wav", &wav(700_000, Some(199)));
+        let sample = library.load(&inside).expect("loads inside");
+        assert_eq!((sample.loop_start, sample.loop_end), (100, 200));
+    }
+
+    #[test]
+    fn stretch_disk_gate_and_stale_temp_pruning() {
+        assert!(!stretch_disk_enabled_from(Some("0".into())));
+        assert!(!stretch_disk_enabled_from(Some("0off".into())));
+        assert!(stretch_disk_enabled_from(Some("1".into())));
+        assert!(stretch_disk_enabled_from(None));
+
+        let temp = Temp::new();
+        std::fs::create_dir_all(temp.cache()).unwrap();
+        let stale = temp.cache().join("0123abcd.str.456.tmp");
+        let fresh = temp.cache().join("89abcdef.str.789.tmp");
+        std::fs::write(&stale, b"cut short").unwrap();
+        std::fs::write(&fresh, b"being written").unwrap();
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        std::fs::write(temp.cache().join("x.str"), vec![0u8; 10]).unwrap();
+        SampleLibrary::prune_stretch_cache(&temp.cache(), 100_000);
+        assert!(!stale.exists(), "a .str temp older than an hour is pruned");
+        assert!(fresh.exists(), "a fresh .str temp is kept");
+    }
+
+    #[test]
+    fn copy_span_info_scales_the_loop_and_keeps_the_beats() {
+        let mut span = bare_sample(vec![0.0f32; 100], None);
+        span.loop_start = 10;
+        span.loop_end = 50;
+        span.acid_beats = 4.0;
+        let mut out = bare_sample(vec![0.0f32; 300], None);
+        copy_span_info(&span, &mut out);
+        assert_eq!((out.loop_start, out.loop_end), (30, 150));
+        assert_eq!(out.acid_beats, 4.0);
+        // shrunk hard: the rounded end never passes the rounded start
+        let mut tiny = bare_sample(vec![0.0f32; 5], None);
+        copy_span_info(&span, &mut tiny);
+        assert_eq!((tiny.loop_start, tiny.loop_end), (1, 3));
+        // a span without a loop leaves the copy's loop alone (and still carries the beats)
+        let mut plain = bare_sample(vec![0.0f32; 100], None);
+        plain.acid_beats = 2.5;
+        let mut out = bare_sample(vec![0.0f32; 100], None);
+        out.loop_start = 7;
+        out.loop_end = 9;
+        copy_span_info(&plain, &mut out);
+        assert_eq!((out.loop_start, out.loop_end), (7, 9));
+        assert_eq!(out.acid_beats, 2.5);
+    }
+
+    // `loadStretchedSpan` from the disk cache: `copySpanInfo` scales the span's loop into the copy
+    // read back (the computed path gets it from the stretcher; the disk path must do it itself).
+    #[test]
+    fn a_span_read_from_the_disk_cache_keeps_its_scaled_loop() {
+        let temp = Temp::new();
+        std::fs::create_dir_all(temp.cache()).unwrap();
+        let mut span = bare_sample((0..100).map(|i| 0.01 * i as f32).collect(), None);
+        span.sample_rate = 44100.0;
+        span.loop_start = 10;
+        span.loop_end = 50;
+        span.acid_beats = 2.5;
+        let method = StretchMethod::General;
+        let options = StretchOptions::default();
+        let ratio: f64 = 3.0;
+        // the span cache key, as `load_stretched_span` builds it
+        let mut h = fnv_samples(FNV_OFFSET, span.left_data());
+        if let Some(r) = span.right.as_ref() {
+            h = fnv_samples(h, r.as_slice());
+        }
+        let key = format!(
+            "span|{h:016x}|{}|{}|{}|{:016x}|{}|{:016x}|{:016x}|{}{}",
+            span.sample_rate.to_bits(),
+            span.frames(),
+            "diskspan",
+            ratio.to_bits(),
+            method as i32,
+            0f64.to_bits(),
+            stretch_fingerprint(method),
+            time_stretch::stretch_options_key(&options, method),
+            pro_fingerprint_key(method, &options)
+        );
+        let file = temp.cache().join(format!("{:016x}.str", key_hash(&key)));
+        let mut disk = bare_sample(vec![0.25f32; 300], None);
+        disk.sample_rate = 44100.0;
+        write_stretch_cache(&file, &disk).unwrap();
+
+        let library = SampleLibrary::with_cache_folder(temp.cache());
+        let out = library.load_stretched_span("diskspan", &span, ratio, method, 0.0, &options).expect("span from disk");
+        assert_eq!(out.frames(), 300);
+        assert!(out.left_data().iter().all(|v| *v == 0.25), "the disk copy, not a fresh stretch");
+        assert_eq!((out.loop_start, out.loop_end), (30, 150));
+        assert_eq!(out.acid_beats, 2.5);
+    }
+
+    // `markUsed`: reading a streamed copy back stamps it used again (only when over an hour old),
+    // so the LRU prune does not throw away the samples a project actually plays.
+    #[test]
+    fn a_streamed_hit_marks_its_cache_file_used() {
+        let temp = Temp::new();
+        let path = temp.file("sample.mp3", MP3);
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        assert!(library.load(&path).is_some());
+        let disk = key_hash(&file_key(&path, "mp3").unwrap());
+        let left = temp.cache().join(format!("{disk:016x}.L.pcm"));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::open(&left).unwrap().set_modified(old).unwrap();
+        library.forget(&path);
+        assert!(library.load(&path).is_some());
+        let marked = std::fs::metadata(&left).unwrap().modified().unwrap();
+        assert!(marked > old + std::time::Duration::from_secs(3600), "the hit stamped the file used");
+        // a missing file is left missing, not created
+        let missing = temp.cache().join("nope.pcm");
+        mark_used(&missing);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn video_paths_are_recognised_by_extension() {
+        for yes in ["a.mp4", "a.MP4", "dir/a.m4v", "a.mov", "a.webm", "a.mkv", "a.ogv", "a.m2ts"] {
+            assert!(is_video_path(yes), "{yes}");
+        }
+        for no in ["a.wav", "a.mp44", "a.mp4x", "noext", "dir.x/a", "a.", "a.mp3"] {
+            assert!(!is_video_path(no), "{no}");
+        }
+    }
+
+    // `decode` / `createReader`: a video's sound track (and an M4A) is the WAV the app's decoder
+    // wrote; without a decoder handed in, neither loads at all. A video's disk cache is keyed on
+    // the WAV, an M4A's on the M4A itself.
+    #[test]
+    fn video_and_system_decoded_sources_load_through_the_app_decoder() {
+        let temp = Temp::new();
+        let library = SampleLibrary::with_cache_folder(temp.cache())
+            .with_stream_above_seconds(0.0)
+            .with_content_sharing(false);
+        let video = temp.file("clip.mp4", b"not a wav");
+        let m4a = temp.file("take.m4a", b"not a wav");
+        // no decoder handed in: neither source loads (and readMono agrees)
+        set_video_sound_decoder(None);
+        set_sound_file_decoder(None);
+        assert!(library.load(&video).is_none());
+        assert!(library.load(&m4a).is_none());
+        assert!(library.read_mono(&video, 1.0).is_none());
+
+        // a tiny WAV stands in for the decoder-written sound track
+        let wav_path = temp.file("sound.wav", include_bytes!("../tests/fixtures/tone.wav"));
+        let wav_for_video = wav_path.clone();
+        set_video_sound_decoder(Some(Arc::new(move |_p: &Path| Some(wav_for_video.clone()))));
+        let wav_for_m4a = wav_path.clone();
+        set_sound_file_decoder(Some(Arc::new(move |_p: &Path| Some(wav_for_m4a.clone()))));
+        let from_video = library.load(&video);
+        let from_m4a = library.load(&m4a);
+        set_video_sound_decoder(None);
+        set_sound_file_decoder(None);
+        let from_video = from_video.expect("video loads through its sound track");
+        let from_m4a = from_m4a.expect("m4a loads through the app decoder");
+        assert_eq!(from_video.frames(), from_m4a.frames());
+        assert!(from_video.frames() > 0);
+        assert!(library.wildcard().contains("*.wav"));
+        assert!(library.wildcard().contains("*.m4a"));
+
+        // streamed (threshold 0): the video's cache files carry the WAV's key, the M4A's its own
+        let video_disk = key_hash(&file_key(&wav_path, "wav").unwrap());
+        assert!(temp.cache().join(format!("{video_disk:016x}.L.pcm")).exists(), "video keyed on its WAV");
+        let m4a_disk = key_hash(&file_key(&m4a, "m4a").unwrap());
+        assert!(temp.cache().join(format!("{m4a_disk:016x}.L.pcm")).exists(), "m4a keyed on itself");
     }
 }

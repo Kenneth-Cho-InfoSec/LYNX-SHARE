@@ -167,7 +167,7 @@ fn check_commit<H: PluginEngine>(host: &H, args: &Json, cancelled: &dyn Fn() -> 
     check_cancelled(cancelled)?;
     let revision = args.get("expectedRevision").and_then(Json::as_f64);
     if args.get("expectedProjectId").and_then(Json::as_str) != Some(host.song().project_id.as_str())
-        || !revision.is_some_and(|r| r >= 0.0 && r as u64 == host.song_stamp())
+        || !revision.is_some_and(|r| r >= 0.0 && r.fract() == 0.0 && r as u64 == host.song_stamp())
     {
         return invalid("The project changed while preparing the plugin; inspect it again");
     }
@@ -874,6 +874,13 @@ mod tests {
                 "parameters":[{"index":0,"value":0.5,"expectedValue":0.0}]}}"#,
         );
         assert!(dispatch_remote_plugin(&mut host, "plugin.parameters_set", &bad_target, &|| false).is_err());
+
+        // C++ checkCommit requires an integer expectedRevision: a fractional
+        // revision that truncates to the stamp still refuses.
+        let mut fractional = host.guarded("effect.remove", r#"{"args":{"mixerIndex":0,"effectIndex":0}}"#);
+        fractional.set("expectedRevision", Json::Number(host.stamp as f64 + 0.5));
+        let err = dispatch_remote_plugin(&mut host, "effect.remove", &fractional, &|| false).unwrap_err();
+        assert!(err.message.contains("project changed while preparing"), "{err}");
 
         let cancelled = host.guarded("effect.remove", r#"{"args":{"mixerIndex":0,"effectIndex":0}}"#);
         assert!(dispatch_remote_plugin(&mut host, "effect.remove", &cancelled, &|| true).is_err());

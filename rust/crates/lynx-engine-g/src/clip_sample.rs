@@ -5,10 +5,16 @@
 //!
 //! `isWarped`, `warpedBeats` and `setWarp` live in `clip_warp.rs` (the rest of that file's commands needed them
 //! first); they are re-exported here so this module is the whole C++ namespace.
+//!
+//! Also here, as a documented stopgap beside the clip pitch rules it belongs with: FL's stretch-panel law
+//! `applyFlStretchPanel` (`src/core/FlpImport.cpp`), the pure `SamplerSettings` half of the FLP import. It belongs
+//! in `lynx-formats` once that crate carries the FLP channel import (only `lynx-engine-g` may be edited here).
 
 use lynx_core::song::clip::ClipKind;
 use lynx_core::song::meter::{Meter, PPQ};
 use lynx_core::song::{Clip, SamplerSettings, Song};
+
+use lynx_engine::time_stretch::stretch_method_for_fl_mode;
 
 use crate::warp_edit;
 
@@ -249,6 +255,41 @@ pub fn set_edge_fades(c: &mut Clip, on: bool, bpm: f64) {
 }
 
 // --- the sample's title ---------------------------------------------------------------------------------------------
+
+/// FL's stretch panel (`applyFlStretchPanel`, `src/core/FlpImport.cpp`): a non-Resample mode keeps the length and
+/// folds the panel pitch into the channel pitch (clamped to LYNX's ±4800 cents / ±24 semitones); with no TIME set
+/// and a MUL, the sample's stretched length in beats is recorded (the MUL belonging to the TIME, when one is set,
+/// is the caller's). Mode 0 (Resample) changes nothing by itself.
+pub fn apply_fl_stretch_panel(s: &mut SamplerSettings, mode: i32, pitch_cents: i32, mul: i32, time_ticks: f32, sample_seconds: f64, bpm: f64) {
+    if mode != 0 {
+        s.keep_pitch = true;
+        s.stretch_method = stretch_method_for_fl_mode(mode);
+        s.fl_stretch_mode = mode;
+        s.fl_stretch_pitch = pitch_cents.clamp(-4800, 4800);
+        s.pitch = (s.pitch + s.fl_stretch_pitch as f32 / 100.0).clamp(-24.0, 24.0);
+    }
+    if time_ticks <= 0.0 && mul != 0 && sample_seconds > 0.0 && bpm > 0.0 {
+        s.stretch_beats = ((sample_seconds * (2.0f64).powf(mul as f64 / 10000.0) * bpm / 60.0) as f32).clamp(0.0, 4096.0);
+        s.stretch_mul = mul.clamp(-20000, 20000); // the page shows TIME = the sample's beats, and MUL
+    }
+}
+
+/// FL's TIME stem (`src/core/FlpImport.cpp`, the channel conversion beside the panel above): a sample with a
+/// TIME lasts TIME/192 beats × MUL, only Resample (`mode` 0) changes its pitch, and Fruity Granulizer is handed
+/// the TIME as its beat count without the MUL. No TIME (≤ 0) records nothing.
+pub fn apply_fl_stretch_time(s: &mut SamplerSettings, stretch_time: f32, stretch_mul: i32, stretch_mode: i32, granulizer: bool) {
+    if !(stretch_time > 0.0) {
+        return;
+    }
+    s.stretch_beats = (stretch_time as f64 / 192.0 * (2.0f64).powf(stretch_mul as f64 / 10000.0)) as f32;
+    s.stretch_mul = stretch_mul.clamp(-20000, 20000); // (the page's MUL)
+    s.keep_pitch = stretch_mode != 0; // only FL's "Resample" changes the pitch
+    s.stretch_method = stretch_method_for_fl_mode(stretch_mode);
+    if granulizer {
+        s.stretch_beats = stretch_time / 192.0;
+        s.stretch_mul = 0;
+    }
+}
 
 /// "loop16.wav  48.0 kHz · 16-Bit · 2 Ch"; bits or channels 0 are left out.
 pub fn info_text(file_name: &str, sample_rate: f64, bits: i32, channels: i32) -> String {

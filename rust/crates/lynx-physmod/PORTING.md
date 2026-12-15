@@ -20,6 +20,10 @@ and `GeneratorPresets`.
 | `tests/LynxModel190nlTests.inc` | `tests/parity.rs` (`lynxmodel190nl_*`) |
 | `tests/LynxModel190nmTests.inc` | `tests/parity.rs` (`lynxmodel190nm_*`) |
 | `tests/LynxModel190nnTests.inc` | `tests/parity.rs` (`lynxmodel190nn_*`) |
+| the modal core's SSE/AVX comparison (`lynxmodel190ni_simd_paths_same_bits`) | `tests/parity.rs` (`lynxmodel190ni_simd_paths_same_bits`, on `lynx_dsp::physmod::modal_bank` via the `lynx_model` re-exports; the port has no runtime dispatch, so `run_modes` and `run_modes_baseline` are one path and `modes_use_avx()` is false) |
+| the pure logic of `ui/LynxModelEditor.cpp` (`Page`, `BarView`, `ModelRow`, knob defaults) | `src/editor.rs` |
+| `lynx::banks::withPreset` / `pathOf` / `indexOfPath` / `relativeOf` for this bank | `src/banks.rs` |
+| `lynx::natives::presetFolderOf` / the no-FL half of `available` | `src/catalog.rs` (`preset_folder_of`, `available_without_fl`) |
 
 ## Already ported elsewhere
 
@@ -54,6 +58,20 @@ closest real types are `EngineParam` (the parameter table) and
 - `render_reference` takes `i32` length and block, as the C++ `int`: a negative
   length renders nothing (empty output), and the block is clamped to
   1…`MAX_BLOCK`.
+- `model_params::set_raw_value` stores through the C++ round trip
+  `raw (normalised (raw))` (clamped to the parameter's range, stepped
+  parameters snapped), and `set_value01` refuses non-finite values, as
+  `ModelParams.cpp` does.
+- `param_text` formats through a port of the C++ `fixed` (snprintf `%.*f`),
+  including its lower-case `inf`/`nan` spellings.
+- `catalog::fl_category` matches LYNX Model on the squashed name
+  (`plugincatalog::squash`, ASCII alphanumerics lower-cased), so
+  `lynx-model` lands in "Synth special" too; unknown names keep this
+  crate's Synth/Effect fallback (the full folder tables are the
+  PluginCatalog port's).
+- `genpresets` tokenises on the C++ stream's whitespace set (space, tab,
+  newline, vertical tab, form feed, CR) and trims the generator id with
+  `trim`'s set (space, tab, CR, LF), not Unicode whitespace.
 - `natives::make_channel` starts LYNX Model from LYNX's own bank's first preset;
   importing FL's user default `.fst` preset is `fl_preset` (below).
 

@@ -3,6 +3,9 @@
 //! reading and the file writing stay with the host.
 
 use crate::file_names;
+use lynx_core::song::mixer::{EffectKind, EffectSlot};
+use lynx_core::song::{ForeignPluginFormat, InstrumentKind, PluginRef, Song};
+use std::collections::BTreeMap;
 
 /// `maxEmbeddedBytes`: a sample bigger than this is referenced where it is instead of embedded.
 pub const MAX_EMBEDDED_BYTES: i64 = 512 << 20;
@@ -10,6 +13,62 @@ pub const MAX_EMBEDDED_BYTES: i64 = 512 << 20;
 /// `recordKey`: an instrument's record and an effect's never collide (the prefix, then the id and the state).
 pub fn record_key(id: &str, state: &str, instrument: bool) -> String {
     format!("{}\x1f{}\x1f{}", if instrument { "i" } else { "e" }, id, state)
+}
+
+/// One hosted plugin whose record the host must read on the message thread (`collectPluginRecords`): only a
+/// plugin LYNX itself resolved (no foreign record) with an id is asked for; `key` is its [`record_key`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedPluginRecord {
+    pub key: String,
+    pub id: String,
+    pub state: String,
+    pub instrument: bool,
+}
+
+fn collect_into(records: &mut BTreeMap<String, HostedPluginRecord>, plugin: &PluginRef, instrument: bool) {
+    if plugin.foreign.format != ForeignPluginFormat::None || plugin.id.is_empty() {
+        return;
+    }
+    let key = record_key(&plugin.id, plugin.state.str(), instrument);
+    records.entry(key.clone()).or_insert_with(|| HostedPluginRecord {
+        key,
+        id: plugin.id.clone(),
+        state: plugin.state.str().to_owned(),
+        instrument,
+    });
+}
+
+fn collect_chain(records: &mut BTreeMap<String, HostedPluginRecord>, slots: &[EffectSlot]) {
+    for slot in slots {
+        if slot.kind == EffectKind::Plugin {
+            collect_into(records, &slot.plugin, false);
+        }
+        for branch in &slot.branches {
+            collect_chain(records, &branch.chain);
+        }
+    }
+}
+
+/// `collectPluginRecords`' selection and de-duplication (the host reads each record): every hosted instrument,
+/// then the mixer chains, then the Playlist tracks' version chains (branch chains at any depth, as the C++
+/// walks them; a slot's own Patcher graph is not visited). Keyed in a map, so the result is in key order and
+/// each key appears once.
+pub fn hosted_plugin_records(song: &Song) -> Vec<HostedPluginRecord> {
+    let mut records: BTreeMap<String, HostedPluginRecord> = BTreeMap::new();
+    for channel in song.channels.iter() {
+        if channel.instrument == InstrumentKind::Plugin {
+            collect_into(&mut records, &channel.plugin, true);
+        }
+    }
+    for track in song.mixer.iter() {
+        collect_chain(&mut records, track.effects.as_slice());
+    }
+    for track in &song.playlist_tracks {
+        for version in &track.versions {
+            collect_chain(&mut records, &version.chain);
+        }
+    }
+    records.into_values().collect()
 }
 
 /// `DawProjectThread::report`'s text: "<file> saved.", then either that everything went over or the notes, at most 30
@@ -143,6 +202,75 @@ mod tests {
         assert_eq!(with_dawproject_extension("Song.dawproject"), "Song.dawproject");
         assert_eq!(with_dawproject_extension("Song.DAWPROJECT"), "Song.DAWPROJECT"); // any case
         assert_eq!(with_dawproject_extension("Song.flp"), "Song.dawproject");
+    }
+
+    // DawProjectExport.cpp `collectPluginRecords`: hosted plugins only, once per key, branches walked
+    #[test]
+    fn collect_plugin_records_picks_hosted_plugins_once() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::mixer::{EffectBranch, MixerTrack};
+        use lynx_core::song::{ChannelDef, PlaylistTrack, TrackVersion};
+        fn plugin(id: &str, state: &str) -> PluginRef {
+            let mut r = PluginRef::default();
+            r.id = id.into();
+            r.name = id.into();
+            r.state = state.into();
+            r
+        }
+        fn slot(p: PluginRef) -> EffectSlot {
+            let mut s = EffectSlot::default();
+            s.kind = EffectKind::Plugin;
+            s.plugin = p;
+            s
+        }
+        let mut song = Song::default();
+        // a hosted instrument (collected), a foreign one (has its own record: skipped), a nameless-id one (skipped)
+        let mut ch = ChannelDef::default();
+        ch.instrument = InstrumentKind::Plugin;
+        ch.plugin = plugin("VST3-inst", "s1");
+        song.channels.push(ch);
+        let mut foreign = ChannelDef::default();
+        foreign.instrument = InstrumentKind::Plugin;
+        foreign.plugin = plugin("VST3-foreign", "sf");
+        foreign.plugin.foreign.format = ForeignPluginFormat::Vst3;
+        song.channels.push(foreign);
+        let mut no_id = ChannelDef::default();
+        no_id.instrument = InstrumentKind::Plugin;
+        song.channels.push(no_id);
+        // a non-plugin instrument's plugin field is not collected
+        let mut synth = ChannelDef::default();
+        synth.instrument = InstrumentKind::Sytrus;
+        synth.plugin = plugin("VST3-synth", "ss");
+        song.channels.push(synth);
+        // mixer: the same effect twice (once), one in a parallel branch, one non-plugin slot (skipped)
+        song.mixer = CowVector::from_vec(vec![MixerTrack::default()]);
+        let mut head = slot(plugin("VST3-fx", "s2"));
+        head.branches.push(EffectBranch { chain: vec![slot(plugin("VST3-fx", "s2"))], gain: 1.0 });
+        let mut plain = EffectSlot::default();
+        plain.plugin = plugin("VST3-plain", "sp");
+        song.mixer.edit()[0].effects.push(head);
+        song.mixer.edit()[0].effects.push(plain);
+        song.mixer.edit()[0].effects.push(slot(plugin("VST3-inst", "s1"))); // same id/state as an effect: a second record
+        // a Playlist track version's chain
+        let mut track = PlaylistTrack::default();
+        track.versions.push(TrackVersion { chain: vec![slot(plugin("CLAP-ver", "s3"))], ..Default::default() });
+        song.playlist_tracks.push(track);
+
+        let got = hosted_plugin_records(&song);
+        let keys: Vec<String> = got.iter().map(|r| r.key.clone()).collect();
+        // map order (by key): effects ("e...") before instruments ("i..."), each key once
+        let mut expected = vec![
+            record_key("VST3-fx", "s2", false),
+            record_key("VST3-inst", "s1", false),
+            record_key("CLAP-ver", "s3", false),
+            record_key("VST3-inst", "s1", true),
+        ];
+        expected.sort();
+        assert_eq!(keys, expected);
+        assert!(got.iter().all(|r| !r.key.contains("foreign") && !r.key.contains("plain") && !r.key.contains("synth")));
+        let inst = got.iter().find(|r| r.instrument).unwrap();
+        assert_eq!((inst.id.as_str(), inst.state.as_str()), ("VST3-inst", "s1"));
+        assert_eq!(got.iter().filter(|r| r.id == "VST3-fx").count(), 1);
     }
 
     // DawProjectExport.cpp `sampleFormat`: the sample's seconds, rate and channels, else nothing

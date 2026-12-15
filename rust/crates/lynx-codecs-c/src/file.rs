@@ -24,6 +24,7 @@ pub struct WavpackFile<'a> {
     corr_pos: usize,
     decimation: Option<DecimationContext>,
     tag: LoadedTag<'a>,
+    close_callback: Option<fn(&mut WavpackFile<'a>)>,
 }
 
 /// `match_wvc_header()`: 0 = use it, 1 = skip this correction block,
@@ -152,19 +153,34 @@ fn scan_md5(data: &[u8], alt_types: bool) -> Option<[u8; 16]> {
     found
 }
 
-/// `read_wrapper_data()` + `seek_eof_information(get_wrapper)`: collect the
-/// RIFF header/trailer metadata payloads in file order. C captures the
-/// header during open and the trailer only after decoding to EOF (or
-/// `WavpackSeekTrailingWrapper`); scanning the in-memory slice at open
-/// collects both, like `scan_md5`. ALT wrapper ids need `OPEN_ALT_TYPES`,
-/// and nothing is collected without `OPEN_WRAPPER`. The
-/// `wrapper_bytes < MAX_WRAPPER_BYTES` pre-append check is C's.
-fn scan_wrapper(data: &[u8], open_flags: u32) -> Vec<u8> {
+/// Collect wrapper payloads of the given kinds in file order. C captures
+/// the RIFF header during open (the header scan here, like `scan_md5`,
+/// walks the whole in-memory slice) and the trailer only after decoding
+/// to the block carrying it (see `read_wrapper_data` in `stream.rs`) or
+/// via `WavpackSeekTrailingWrapper`. ALT ids need `OPEN_ALT_TYPES`, and
+/// nothing is collected without `OPEN_WRAPPER`. The header scan applies
+/// C's `wrapper_bytes < MAX_WRAPPER_BYTES` pre-append check; the trailer
+/// scan (the `seek_eof_information` path) appends unconditionally, as
+/// in C.
+fn scan_wrapper_headers(data: &[u8], open_flags: u32) -> Vec<u8> {
+    scan_wrapper_kinds(data, open_flags, true)
+}
+
+fn scan_wrapper_trailers(data: &[u8], open_flags: u32) -> Vec<u8> {
+    scan_wrapper_kinds(data, open_flags, false)
+}
+
+fn scan_wrapper_kinds(data: &[u8], open_flags: u32, headers: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if open_flags & OPEN_WRAPPER == 0 {
         return out;
     }
     let alt_types = open_flags & OPEN_ALT_TYPES != 0;
+    let (plain_id, alt_id) = if headers {
+        (ID_RIFF_HEADER, ID_ALT_HEADER)
+    } else {
+        (ID_RIFF_TRAILER, ID_ALT_TRAILER)
+    };
     let mut pos = 0usize;
     while pos < data.len() {
         let Some((hdr, skipped)) = read_next_header(data, pos) else {
@@ -178,10 +194,12 @@ fn scan_wrapper(data: &[u8], open_flags: u32) -> Vec<u8> {
         let block = &data[hp..hp + total];
         let mut p = 32usize;
         while let Some(md) = read_metadata_buff(block, hdr.ck_size, &mut p) {
-            let is_wrapper = md.id == ID_RIFF_HEADER
-                || md.id == ID_RIFF_TRAILER
-                || (alt_types && (md.id == ID_ALT_HEADER || md.id == ID_ALT_TRAILER));
-            if is_wrapper && !md.data.is_empty() && out.len() < MAX_WRAPPER_BYTES {
+            let is_wrapper =
+                md.id == plain_id || (alt_types && md.id == alt_id);
+            if is_wrapper && !md.data.is_empty() {
+                if headers && out.len() >= MAX_WRAPPER_BYTES {
+                    continue;
+                }
                 out.extend(md.data);
             }
         }
@@ -276,6 +294,7 @@ impl<'a> WavpackFile<'a> {
             corr_pos: 0,
             decimation: None,
             tag: LoadedTag::default(),
+            close_callback: None,
         };
         file.ctx.open_flags = flags;
 
@@ -429,7 +448,7 @@ impl<'a> WavpackFile<'a> {
             }
         }
 
-        file.ctx.wrapper_data = scan_wrapper(data, file.ctx.open_flags);
+        file.ctx.wrapper_data = scan_wrapper_headers(data, file.ctx.open_flags);
 
         if let Some(sum) = scan_md5(data, file.ctx.open_flags & OPEN_ALT_TYPES != 0) {
             file.ctx.md5_checksum = sum;
@@ -484,11 +503,12 @@ impl<'a> WavpackFile<'a> {
     }
 
     pub fn mode(&self) -> i32 {
-        // `WavpackGetMode` tag bits: MODE_VALID_TAG 0x10, MODE_APETAG 0x100.
+        // `WavpackGetMode` tag bits (MODE_VALID_TAG / MODE_APETAG).
+        use crate::config::{MODE_APETAG, MODE_VALID_TAG};
         let mut mode = self.ctx.mode(self.stream0_version());
         match self.tag.valid_tag() {
-            b'A' => mode |= 0x10 | 0x100,
-            b'T' => mode |= 0x10,
+            b'A' => mode |= MODE_VALID_TAG | MODE_APETAG,
+            b'T' => mode |= MODE_VALID_TAG,
             _ => {}
         }
         mode
@@ -550,9 +570,11 @@ impl<'a> WavpackFile<'a> {
         }
     }
 
-    /// `WavpackGetWrapperData()`: RIFF header+trailer wrapper bytes in file
-    /// order. Empty unless `OPEN_WRAPPER` was passed (and after
-    /// `free_wrapper`). Unlike C, the trailer is already included at open.
+    /// `WavpackGetWrapperData()`: wrapper bytes collected so far: the
+    /// header part (available at open) followed by any trailer part
+    /// captured by decoding into the trailing block or by
+    /// [`Self::seek_trailing_wrapper`]. Empty unless `OPEN_WRAPPER` was
+    /// passed (and after `free_wrapper`).
     pub fn wrapper_data(&self) -> &[u8] {
         &self.ctx.wrapper_data
     }
@@ -565,6 +587,55 @@ impl<'a> WavpackFile<'a> {
     /// `WavpackFreeWrapper()`: drop all captured wrapper data.
     pub fn free_wrapper(&mut self) {
         self.ctx.wrapper_data.clear();
+    }
+
+    /// `install_close_callback()` (`common_utils.c`): install a callback
+    /// run when the file is closed (explicitly via [`Self::close`] or on
+    /// drop), usually to dump statistics accumulated during decoding.
+    /// Passing `None` clears a previously installed callback.
+    pub fn install_close_callback(&mut self, callback: Option<fn(&mut Self)>) {
+        self.close_callback = callback;
+    }
+
+    /// `WavpackCloseFile()` (`common_utils.c`), adapted to safe Rust:
+    /// run the close callback (once), free the streams, the wrapper
+    /// data (`WavpackFreeWrapper`), the APE tag data (`free_tag`), the
+    /// channel identities/reordering and the DSD decimation context
+    /// (`decimate_dsd_destroy`). C frees the whole context and returns
+    /// NULL; here the Rust object remains but is emptied and must not
+    /// be used for decoding afterwards (`unpack_samples` returns 0).
+    /// Idempotent; also run on drop.
+    pub fn close(&mut self) {
+        if let Some(callback) = self.close_callback.take() {
+            callback(self);
+        }
+        self.free_streams();
+        if let Some(s0) = self.streams.first_mut() {
+            s0.wphdr.block_samples = 0;
+            s0.wphdr.ck_size = 24;
+        }
+        self.pos = self.data.len();
+        self.free_wrapper();
+        self.tag.free_tag();
+        self.ctx.channel_identities = None;
+        self.ctx.channel_reordering.clear();
+        self.decimation = None;
+    }
+
+    /// `WavpackSeekTrailingWrapper()` (`open_utils.c`): force the EOF
+    /// scan (`seek_eof_information` with `get_wrapper`) so any trailing
+    /// wrapper is appended to the wrapper buffer now, without decoding
+    /// to the end of the file. Like C, this is a no-op without
+    /// `OPEN_WRAPPER`; the in-memory slice is always seekable and legacy
+    /// (pre-4.0) files never open here, so C's `can_seek`/`stream3`
+    /// conditions always hold. The scan appends trailer payloads
+    /// unconditionally (no deduplication, no size cap), as in C, and
+    /// leaves the decode position untouched.
+    pub fn seek_trailing_wrapper(&mut self) {
+        if self.ctx.open_flags & OPEN_WRAPPER != 0 {
+            let trailers = scan_wrapper_trailers(self.data, self.ctx.open_flags);
+            self.ctx.wrapper_data.extend(trailers);
+        }
     }
 
     /// `WavpackGetProgress()`: 0.0 at the start, 1.0 at the end, -1.0 when
@@ -1345,5 +1416,14 @@ impl<'a> WavpackFile<'a> {
         }
 
         samples_unpacked
+    }
+}
+
+impl Drop for WavpackFile<'_> {
+    /// RAII equivalent of the resource release in `WavpackCloseFile()`:
+    /// runs the close callback (if still installed) and empties the
+    /// streams/wrapper/tag state.
+    fn drop(&mut self) {
+        self.close();
     }
 }

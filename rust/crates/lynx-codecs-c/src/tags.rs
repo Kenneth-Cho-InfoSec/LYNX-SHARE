@@ -166,6 +166,15 @@ impl<'a> LoadedTag<'a> {
         !self.tag_begins_file
     }
 
+    /// `free_tag()` from `tags.c`: release the APE tag data buffer.
+    /// C frees only `ape_tag_data` (setting it NULL); the header struct,
+    /// any ID3v1 tag and `tag_begins_file` are left untouched, so
+    /// `valid_tag()` still reports the loaded kind while the item
+    /// getters find nothing. Idempotent.
+    pub fn free_tag(&mut self) {
+        self.ape_data = &[];
+    }
+
     pub fn items(&self) -> Vec<ApeItem<'a>> {
         parse_ape_items(self.ape_data)
     }

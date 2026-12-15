@@ -77,6 +77,12 @@ pub trait AudioPluginInstance: Send {
     fn parameter_info(&self, index: usize) -> Option<ParamInfo>;
     fn set_parameter(&mut self, index: usize, value: f32);
     fn has_editor(&self) -> bool;
+    /// The instance's name (`AudioPluginInstance::getName`) when it can be reported before the host
+    /// decides whether this is the plugin that was asked for (`createRightInstance`); `None` for an
+    /// instance whose format does not report a name, which is then accepted as the asked-for one.
+    fn instance_name(&self) -> Option<&str> {
+        None
+    }
     fn create_editor(&mut self) -> Option<Box<dyn PluginEditor>>;
     fn buses_layout(&self) -> BusLayout;
     fn set_buses_layout(&mut self, layout: &BusLayout) -> bool;
@@ -194,13 +200,71 @@ impl PluginHost {
         scan_result_xml(&self.scan_one_file(format_name, file))
     }
 
+    /// `createRightInstance` (`engine/PluginHost.cpp`): a shell that hands out another plugin than
+    /// the one asked for — a Waves shell's first instance in a process comes up as another of its
+    /// plugins — is created again (a VST3 only, up to three retries, the wrong ones kept alive until
+    /// the right one exists); a non-VST3 mismatch is returned as it came up. When the name still does
+    /// not match, the error is `createRightInstance`'s.
     pub fn create_right_instance(
         &self,
         description: &PluginDescription,
         sample_rate: f64,
         block_size: i32,
     ) -> Result<Box<dyn AudioPluginInstance>, String> {
-        self.manager.create_plugin_instance(description, sample_rate, block_size)
+        self.create_right_instance_traced(description, sample_rate, block_size, &mut |_| {})
+    }
+
+    /// `create_right_instance` with the C++'s `loadtrace::add` lines (`plugin_mismatch` /
+    /// `plugin_mismatch_again`) delivered to `trace` instead of the load log.
+    pub fn create_right_instance_traced(
+        &self,
+        description: &PluginDescription,
+        sample_rate: f64,
+        block_size: i32,
+        trace: &mut dyn FnMut(&str),
+    ) -> Result<Box<dyn AudioPluginInstance>, String> {
+        let is_wrong = |instance: &dyn AudioPluginInstance| match instance.instance_name() {
+            Some(name) => name != description.name,
+            None => false,
+        };
+        let mut instance = self.manager.create_plugin_instance(description, sample_rate, block_size)?;
+        if !is_wrong(&*instance) {
+            return Ok(instance);
+        }
+        trace(&format!(
+            "plugin_mismatch {} -> {}",
+            description.name,
+            instance.instance_name().unwrap_or_default()
+        ));
+        if description.plugin_format_name != "VST3" {
+            return Ok(instance);
+        }
+        // the wrong ones stay alive until the right one exists (released first, the shell went back
+        // to its first list)
+        let mut wrong: Vec<Box<dyn AudioPluginInstance>> = Vec::new();
+        for _ in 0..3 {
+            if !is_wrong(&*instance) {
+                break;
+            }
+            wrong.push(instance);
+            instance = self.manager.create_plugin_instance(description, sample_rate, block_size)?;
+            if is_wrong(&*instance) {
+                trace(&format!(
+                    "plugin_mismatch_again {} -> {}",
+                    description.name,
+                    instance.instance_name().unwrap_or_default()
+                ));
+            }
+        }
+        if is_wrong(&*instance) {
+            return Err(format!(
+                "{}: the plugin file handed out another plugin ({})",
+                description.name,
+                instance.instance_name().unwrap_or_default()
+            ));
+        }
+        let _ = &wrong; // dropped with this call, as the C++ vector goes out of scope
+        Ok(instance)
     }
 
     /// `PluginHost::preparePlugin` as `Bridge32Main.cpp` uses it: all buses on, the first input / output
@@ -510,6 +574,8 @@ mod tests {
         }
     }
 
+    // `alive` is only held (its guard counts the instance down when it drops), never read.
+    #[allow(dead_code)]
     struct FakeInstance {
         state: Vec<u8>,
         latency: i32,
@@ -524,6 +590,20 @@ mod tests {
         play_head: bool,
         offline: Option<bool>,
         gain: f32,
+        /// The name `createRightInstance` compares with the description's; `None` stands for an
+        /// instance that does not report a name.
+        reported_name: Option<String>,
+        alive: Option<AliveGuard>,
+    }
+
+    /// Counts a scripted instance down when it is dropped (a guard field, so the struct-update
+    /// syntax the other tests use keeps working).
+    struct AliveGuard(std::sync::Arc<std::sync::atomic::AtomicI32>);
+
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl Default for FakeInstance {
@@ -545,6 +625,8 @@ mod tests {
                 play_head: false,
                 offline: None,
                 gain: 0.5,
+                reported_name: Some("Synth".to_owned()),
+                alive: None,
             }
         }
     }
@@ -604,6 +686,9 @@ mod tests {
         fn has_editor(&self) -> bool {
             self.editor
         }
+        fn instance_name(&self) -> Option<&str> {
+            self.reported_name.as_deref()
+        }
         fn create_editor(&mut self) -> Option<Box<dyn PluginEditor>> {
             self.editor_created += 1;
             Some(Box::new(FakeEditor::default()))
@@ -651,6 +736,65 @@ mod tests {
         }
     }
 
+    /// A format handing out scripted instances (the shell of `createRightInstance`'s comment):
+    /// `Ok(Some(name))` a named instance, `Ok(None)` one that reports no name, `Err(..)` a failed
+    /// creation. Records how many instances were alive at each creation.
+    struct ScriptedFormat {
+        format_name: String,
+        script: std::sync::Mutex<std::collections::VecDeque<Result<Option<String>, String>>>,
+        alive_at_create: std::sync::Arc<std::sync::Mutex<Vec<i32>>>,
+        alive: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    }
+
+    impl ScriptedFormat {
+        fn new(format_name: &str, script: Vec<Result<Option<String>, String>>) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<i32>>>) {
+            let alive_at_create = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    format_name: format_name.to_owned(),
+                    script: std::sync::Mutex::new(script.into()),
+                    alive_at_create: std::sync::Arc::clone(&alive_at_create),
+                    alive: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+                },
+                alive_at_create,
+            )
+        }
+    }
+
+    impl PluginFormat for ScriptedFormat {
+        fn name(&self) -> &str {
+            &self.format_name
+        }
+        fn find_all_types_for_file(&self, _file: &str, _found: &mut Vec<PluginDescription>) {}
+        fn create_plugin_instance(
+            &self,
+            _description: &PluginDescription,
+            _sample_rate: f64,
+            _block_size: i32,
+        ) -> Result<Box<dyn AudioPluginInstance>, String> {
+            self.alive_at_create.lock().unwrap().push(self.alive.load(std::sync::atomic::Ordering::SeqCst));
+            match self.script.lock().unwrap().pop_front().expect("script exhausted")? {
+                reported_name => {
+                    self.alive.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(Box::new(FakeInstance {
+                        reported_name,
+                        alive: Some(AliveGuard(std::sync::Arc::clone(&self.alive))),
+                        ..Default::default()
+                    }))
+                }
+            }
+        }
+    }
+
+    fn scripted_host(script: Vec<Result<Option<String>, String>>, format_name: &str) -> (PluginHost, std::sync::Arc<std::sync::Mutex<Vec<i32>>>) {
+        // the manager looks the format up by the description's format name, so the fake registers
+        // under the name the test's description carries
+        let (format, alive_at_create) = ScriptedFormat::new(format_name, script);
+        let mut host = PluginHost::new();
+        host.add_format(Box::new(format));
+        (host, alive_at_create)
+    }
+
     fn host() -> PluginHost {
         let mut host = PluginHost::new();
         host.add_format(Box::new(FakeFormat));
@@ -674,6 +818,78 @@ mod tests {
         let mut wrong = description();
         wrong.plugin_format_name = "AU".into();
         assert_eq!(host.create_right_instance(&wrong, 48000.0, 512).err().as_deref(), Some("no plugin format named AU"));
+    }
+
+    #[test]
+    fn create_right_instance_retries_a_vst3_shell_until_it_hands_out_the_right_plugin() {
+        // PluginHost.cpp createRightInstance: the first instance is another plugin; created again,
+        // it is the right one. The wrong one stays alive until the right one exists.
+        let (host, alive_at_create) = scripted_host(vec![Ok(Some("Other".into())), Ok(Some("Synth".into()))], "VST3");
+        let mut description = description();
+        description.plugin_format_name = "VST3".into();
+        let mut traces: Vec<String> = Vec::new();
+        let instance = host
+            .create_right_instance_traced(&description, 48000.0, 512, &mut |line| traces.push(line.to_owned()))
+            .unwrap();
+        assert_eq!(instance.instance_name(), Some("Synth"));
+        assert_eq!(traces, vec!["plugin_mismatch Synth -> Other"]);
+        assert_eq!(*alive_at_create.lock().unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn create_right_instance_gives_up_after_three_retries_on_a_vst3() {
+        let (host, alive_at_create) = scripted_host(vec![Ok(Some("Other".into())); 4], "VST3");
+        let mut description = description();
+        description.plugin_format_name = "VST3".into();
+        let mut traces: Vec<String> = Vec::new();
+        let error = host
+            .create_right_instance_traced(&description, 48000.0, 512, &mut |line| traces.push(line.to_owned()))
+            .err()
+            .unwrap();
+        assert_eq!(error, "Synth: the plugin file handed out another plugin (Other)");
+        assert_eq!(
+            traces,
+            vec![
+                "plugin_mismatch Synth -> Other",
+                "plugin_mismatch_again Synth -> Other",
+                "plugin_mismatch_again Synth -> Other",
+                "plugin_mismatch_again Synth -> Other",
+            ]
+        );
+        assert_eq!(*alive_at_create.lock().unwrap(), vec![0, 1, 2, 3]); // one creation + three retries
+    }
+
+    #[test]
+    fn create_right_instance_returns_a_non_vst3_mismatch_without_retrying() {
+        // createRightInstance: `if (description.pluginFormatName != "VST3") return instance;`
+        let (host, _) = scripted_host(vec![Ok(Some("Other".into()))], "VST");
+        let mut description = description();
+        description.plugin_format_name = "VST".into();
+        let instance = host.create_right_instance(&description, 48000.0, 512).unwrap();
+        assert_eq!(instance.instance_name(), Some("Other"));
+    }
+
+    #[test]
+    fn create_right_instance_propagates_a_failed_retry() {
+        let (host, _) = scripted_host(vec![Ok(Some("Other".into())), Err("boom".into())], "VST3");
+        let mut description = description();
+        description.plugin_format_name = "VST3".into();
+        assert_eq!(host.create_right_instance(&description, 48000.0, 512).err().as_deref(), Some("boom"));
+        // a first creation that fails is returned as it is, with no retry either
+        let (host, alive_at_create) = scripted_host(vec![Err("nope".into())], "VST3");
+        assert_eq!(host.create_right_instance(&description, 48000.0, 512).err().as_deref(), Some("nope"));
+        assert_eq!(*alive_at_create.lock().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn create_right_instance_accepts_an_instance_that_reports_no_name() {
+        // Formats that do not report a name keep the plain createPluginInstance behaviour.
+        let (host, alive_at_create) = scripted_host(vec![Ok(None)], "VST3");
+        let mut description = description();
+        description.plugin_format_name = "VST3".into();
+        let instance = host.create_right_instance(&description, 48000.0, 512).unwrap();
+        assert_eq!(instance.instance_name(), None);
+        assert_eq!(*alive_at_create.lock().unwrap(), vec![0]);
     }
 
     #[test]

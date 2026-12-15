@@ -19,11 +19,11 @@ and every existing `lynx-*` crate was checked first.
 | `src/last_tweaked.rs` | `src/core/LastTweaked.h` (`valueText` for the portable units, `levelVolumeText`, the effect-parameter text, the synth/sampler instrument-parameter text; `ChangeFilter`) | `tests/Look162Tests.inc`, `tests/U190heLinkTests.inc`, `tests/Issue12Tests.inc` (synth/sampler units), `look162_lasttweak_value_text` (portable cases and the effect-parameter branch), `look162_plugin_change_filter` |
 | `src/master_looks.rs` | `src/core/MasterLooks.cpp` (the look table, the Light/Heavy interpolation, `chain`, `apply` / `remove`, `present` / `custom` / `bypassed` / `setBypassed`, Auto level) | `tests/MasterLooks189kTests.inc`, `simple189k_looks_apply_remove_bypass` (without the FL export) |
 | `src/live_grid.rs` | `src/core/LiveGrid.h` (all of it: adaptive / fixed steps, Ctrl+1 / Ctrl+2, value text, `.als` Grid) | `tests/DetailView190hrTests.inc`, `dv190hr_live_grid_steps_and_keys` |
-| `src/piano_roll.rs` | the pure helpers of `src/ui/PianoRollComponent.cpp` (key names, black keys, the chord picker's interval table, `chordName`, file-extension checks) | source-derived checks |
+| `src/piano_roll.rs` | the pure helpers of `src/ui/PianoRollComponent.cpp` (key names, black keys, the chord picker's interval table, `chordName`, file-extension checks, layout constants, the `tickToX`/`xToTick`/`keyToY`/`rowFor`/`yToKey` view geometry and zoom laws, the scale-box id decoding, and the bottom lane's `laneValue`/`setLaneValue`/`laneValueText`/`conditionText`) | source-derived checks; `tests/Repeats190pmTests.inc` for the ratchet/condition lane values |
 | `src/chord_readout.rs` | `src/core/ChordReadout.h` (all of it: `nameKeys`, the chord families and tension spelling, `noveltyNames`, the `Readout` timing) | texts measured from a run of the C++ `ChordReadout.cpp`; header-derived timing checks |
 | `src/toolbar_looks.rs` | pure decisions of `src/ui/ToolbarLooks.inc` (FL tile box, count-in toggle, metronome volume text, cycle action, Live control-bar spacing/centring, Simple name strip, view/undo toggles, backdrop stamp) | source-derived pure-decision, strip, and stamp tests |
 | `src/tracker_looks.rs` | pure logic of `src/ui/TrackerComponent.cpp` (toolbar / grid constants, channel colour, digit counts and field widths, field names, column / track geometry and placeholder texts, row geometry, `hitAt`, chunk hash `mix` / `bits`) | source-derived constant, width, geometry and hit-test checks |
-| `src/chord_strip_view.rs` | pure geometry of `src/ui/ChordStripView.h` (panel heights, top bar / ruler / tab / blocks / bottom areas, a block's rectangle from its ticks, the note-line box and key mapping, the key range, hover hit testing, block sub-areas) | source-derived area, tick, key and hover checks |
+| `src/chord_strip_view.rs` | pure geometry of `src/ui/ChordStripView.h` (panel heights, top bar / ruler / tab / blocks / bottom areas, a block's rectangle from its ticks, the note-line box and key mapping, the key range, hover hit testing, block sub-areas; the alternatives panel's geometry and click routing, the candidate window, ruler ticks, tab width, the Names switch areas, the top-bar tooltips, the MIDI-learn gate and the `chordTypes` table) | source-derived area, tick, key, hover, alt-panel, ruler, names-switch, tooltip/gate and chord-type checks |
 
 API notes:
 - C++ default arguments are split into names: `body` (cap `FADER_MAX`) / `body_capped`,
@@ -74,4 +74,4 @@ API notes:
 
 ## Test
 
-`cargo test -p lynx-platform-e` -> 65 passed, 0 failed (lib).
+`cargo test -p lynx-platform-e` -> 75 passed, 0 failed (lib).

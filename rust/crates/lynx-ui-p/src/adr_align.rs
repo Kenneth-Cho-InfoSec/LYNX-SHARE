@@ -11,6 +11,7 @@ use lynx_core::song::clip::ClipKind;
 use lynx_core::song::video::videotrack;
 use lynx_core::song::Song;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
@@ -84,6 +85,63 @@ pub struct AlignJob {
 // The aligned take's name for a cue.
 pub fn aligned_name(cue: &AdrCue) -> String {
     adr::take_name(cue, adr::next_take_number(cue)) + "-aligned"
+}
+
+/// The title of the dialog `alignTake` shows when it cannot run.
+pub const ALIGN_TO_GUIDE_TITLE: &str = "Align to the guide";
+
+/// The refusal `alignTake` shows for `error`: the C++ chooses the text on the guide insert alone
+/// (`guideInsert < 1` asks for one first, otherwise it reports no guide clip over the cue). A missing
+/// take clip therefore gets the no-guide text too, exactly as in the C++.
+pub fn align_refusal_text(_error: AlignSourceError, guide_insert: i32) -> &'static str {
+    if guide_insert < 1 {
+        "Choose the guide's mixer insert first (the original dialogue)."
+    } else {
+        "No guide audio clip plays through the guide insert during this cue."
+    }
+}
+
+/// Where an aligned take's WAV goes (`alignTake`): the project's recording folder, or the ADR cache folder
+/// (`cacheFolder("adr")`) when that is not a directory. The C++ creates the folder; the host does that here.
+pub fn aligned_wav_folder<'a>(recording_folder: &'a Path, recording_is_dir: bool, cache_folder: &'a Path) -> &'a Path {
+    if recording_is_dir { recording_folder } else { cache_folder }
+}
+
+/// JUCE's `getNonexistentChildFile (base, ".wav", false)`: `base.wav`, else `base1.wav`, `base2.wav`...
+/// (the name is not legalised here, as in `alignTake`).
+pub fn nonexistent_wav(folder: &Path, base: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let mut candidate = folder.join(format!("{base}.wav"));
+    let mut n = 1;
+    while exists(&candidate) {
+        candidate = folder.join(format!("{base}{n}.wav"));
+        n += 1;
+    }
+    candidate
+}
+
+/// The WAV path of an aligned take: the next free `name.wav` in `aligned_wav_folder`.
+pub fn aligned_wav_path(
+    recording_folder: &Path,
+    recording_is_dir: bool,
+    cache_folder: &Path,
+    name: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    nonexistent_wav(aligned_wav_folder(recording_folder, recording_is_dir, cache_folder), name, exists)
+}
+
+/// The status line after an alignment run: the file's name on success, the failure sentence otherwise
+/// (the C++'s "Aligned: {0}" / "The alignment failed").
+pub fn aligned_status_text(ok: bool, file: &Path) -> String {
+    if ok {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.to_string_lossy().into_owned());
+        format!("Aligned: {name}")
+    } else {
+        "The alignment failed".to_owned()
+    }
 }
 
 // The job for aligning take `number` of `cue`, given its audio and the guide's.
@@ -638,5 +696,38 @@ mod tests {
         assert_eq!(w.last(), &AlignProgress::Started); // cancel() alone changes no progress
         w.cancel();
         assert_eq!(w.join(), AlignProgress::Cancelled);
+    }
+
+    // AdrWindow.cpp `alignTake`: the refusal dialog, the aligned WAV's folder and name, the status line
+    #[test]
+    fn align_take_refusal_folder_and_status() {
+        assert_eq!(ALIGN_TO_GUIDE_TITLE, "Align to the guide");
+        assert_eq!(
+            align_refusal_text(AlignSourceError::NoGuideInsert, 0),
+            "Choose the guide's mixer insert first (the original dialogue)."
+        );
+        assert_eq!(
+            align_refusal_text(AlignSourceError::NoGuideClip, 3),
+            "No guide audio clip plays through the guide insert during this cue."
+        );
+        // the C++ picks the text on the insert alone: a missing take clip gets the no-guide text too
+        assert_eq!(
+            align_refusal_text(AlignSourceError::NoTakeClip, 3),
+            "No guide audio clip plays through the guide insert during this cue."
+        );
+
+        let rec = Path::new("/rec");
+        let cache = Path::new("/cache/adr");
+        assert_eq!(aligned_wav_folder(rec, true, cache), rec);
+        assert_eq!(aligned_wav_folder(rec, false, cache), cache);
+
+        let free = |_: &Path| false;
+        assert_eq!(aligned_wav_path(rec, true, cache, "A_T1-aligned", free), PathBuf::from("/rec/A_T1-aligned.wav"));
+        assert_eq!(aligned_wav_path(rec, false, cache, "A_T1-aligned", free), PathBuf::from("/cache/adr/A_T1-aligned.wav"));
+        let taken = |p: &Path| p == Path::new("/rec/A_T1-aligned.wav") || p == Path::new("/rec/A_T1-aligned1.wav");
+        assert_eq!(aligned_wav_path(rec, true, cache, "A_T1-aligned", taken), PathBuf::from("/rec/A_T1-aligned2.wav"));
+
+        assert_eq!(aligned_status_text(true, Path::new("/rec/A_T1-aligned2.wav")), "Aligned: A_T1-aligned2.wav");
+        assert_eq!(aligned_status_text(false, Path::new("/rec/A_T1-aligned2.wav")), "The alignment failed");
     }
 }

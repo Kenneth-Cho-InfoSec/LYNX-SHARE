@@ -111,11 +111,19 @@ pub struct PushInfo {
     /// the most samples one frame can deliver per channel.
     pub max_frame_size: usize,
     /// stb `get_info`'s `temp_memory_required`: the pure formula over the
-    /// setup data (see `Vorbis::temp_memory_required`). stb's
-    /// `setup_memory_required` / `setup_temp_memory_required` are not
-    /// ported — they sum stb's C allocation sizes, which size a
-    /// caller-supplied stb alloc buffer this safe-Rust port never needs.
+    /// setup data (see `Vorbis::temp_memory_required`).
     pub temp_memory_required: usize,
+    /// stb `get_info`'s `setup_memory_required`: the sum of stb's
+    /// `setup_malloc` sizes (8-rounded) over the comment, codebooks,
+    /// floors, residues, mappings, decode buffers, MDCT tables and the
+    /// `stb_vorbis` state struct (see `Vorbis::setup_memory_required`).
+    /// Nothing here sizes a caller buffer — the field is carried for
+    /// `get_info` parity with the C decoder.
+    pub setup_memory_required: usize,
+    /// stb `get_info`'s `setup_temp_memory_required`: the max recorded
+    /// setup-time temporary allocation (see
+    /// `Vorbis::setup_temp_memory_required`).
+    pub setup_temp_memory_required: usize,
     pub comment: VorbisComment,
 }
 
@@ -266,6 +274,44 @@ impl PushDecoder {
         0
     }
 
+    /// stb_vorbis_stream_length_in_samples in push mode: stb has no
+    /// file to scan for the last page, so it fails with
+    /// `VORBIS_invalid_api_mixing` and returns 0 (verified against the
+    /// C decoder's pushdata open). The length is not computable from
+    /// the buffered bytes alone in this port either: push mode never
+    /// promised it, pull mode does.
+    pub fn stream_length_in_samples(&mut self) -> u64 {
+        self.error = StbError::InvalidApiMixing;
+        0
+    }
+
+    /// stb_vorbis_stream_length_in_seconds in push mode: 0 with
+    /// `InvalidApiMixing` set, via the samples call above.
+    pub fn stream_length_in_seconds(&mut self) -> f32 {
+        let rate = self.first_info.as_ref().map_or(1, |i| i.sample_rate.max(1));
+        self.stream_length_in_samples() as f32 / rate as f32
+    }
+
+    /// stb_vorbis_seek_frame in push mode: pull-only in stb; returns
+    /// false with `InvalidApiMixing` set and the decoder untouched
+    /// (use `flush` + re-push to resync a push stream).
+    pub fn seek_frame(&mut self, _sample: u64) -> bool {
+        self.error = StbError::InvalidApiMixing;
+        false
+    }
+
+    /// stb_vorbis_seek in push mode: see `seek_frame`.
+    pub fn seek(&mut self, _sample: u64) -> bool {
+        self.error = StbError::InvalidApiMixing;
+        false
+    }
+
+    /// stb_vorbis_seek_start in push mode: see `seek_frame`.
+    pub fn seek_start(&mut self) -> bool {
+        self.error = StbError::InvalidApiMixing;
+        false
+    }
+
     /// Signal end of input: an incomplete trailing page is dropped rather
     /// than awaited. Queued packets still decode.
     pub fn finish(&mut self) {
@@ -400,6 +446,8 @@ impl PushDecoder {
                                     bitrate_lower: dec.bitrate_lower,
                                     max_frame_size: dec.max_frame_size(),
                                     temp_memory_required: dec.temp_memory_required(),
+                                    setup_memory_required: dec.setup_memory_required(),
+                                    setup_temp_memory_required: dec.setup_temp_memory_required(),
                                     comment: dec.comment.clone(),
                                 });
                             }
@@ -629,28 +677,38 @@ pub fn convert_short_interleaved(data: &[Vec<f32>], num_c: usize) -> Vec<i16> {
 
 /// Whole-buffer decode to native-channel interleaved shorts
 /// (stb_vorbis_decode_memory). `None` when no stream headers parse.
+/// Like stb's pull-based decode_memory this stops at the first
+/// link's EOS — chained links are not decoded (unlike
+/// [`crate::decode`] and the pushdata surface): the C decoder
+/// returns 11025 samples for a doubled tone.ogg either way.
 pub fn decode_memory_short(bytes: &[u8]) -> Option<(usize, Vec<i16>)> {
-    let mut dec = PushDecoder::new();
-    dec.push(bytes);
-    dec.finish();
+    let mut dec = PullDecoder::try_open_memory(bytes).ok()?;
+    let channels = dec.info().channels;
     let mut out = Vec::new();
-    let mut channels = 0usize;
-    loop {
-        match dec.decode_frame() {
-            (_, Some(f)) => {
-                channels = f.channels();
-                if channels > 0 && f.samples() > 0 {
-                    out.extend(convert_short_interleaved(&f.data, channels));
-                }
-            }
-            (_, None) => break,
-        }
+    while let Some(frame) = dec.get_frame_float() {
+        out.extend(convert_short_interleaved(&frame.data, channels));
     }
-    if channels == 0 {
-        None
-    } else {
-        Some((channels, out))
+    Some((channels, out))
+}
+
+/// stb_vorbis_decode_filename: decode an entire file (first link,
+/// pull semantics) to native-channel interleaved shorts, returning
+/// `(channels, sample_rate, samples)`. stb collapses every open
+/// failure to -1; here the specific `StbError` is kept
+/// (`FileOpenFailure` for an unreadable path, the header code
+/// otherwise). stb's -2 (out of memory) has no counterpart: safe Rust
+/// allocation failure aborts rather than returning.
+pub fn decode_filename_short(
+    path: impl AsRef<std::path::Path>,
+) -> Result<(usize, u32, Vec<i16>), StbError> {
+    let mut dec = PullDecoder::try_open_filename(path)?;
+    let channels = dec.info().channels;
+    let sample_rate = dec.info().sample_rate;
+    let mut out = Vec::new();
+    while let Some(frame) = dec.get_frame_float() {
+        out.extend(convert_short_interleaved(&frame.data, channels));
     }
+    Ok((channels, sample_rate, out))
 }
 
 /// Whole-buffer decode via the float path, for equivalence checks against
@@ -680,7 +738,7 @@ pub fn decode_float_via_push(bytes: &[u8]) -> Option<Decoded> {
 
 // ---------------------------------------------------------------------------
 // Buffer-backed pull surface (stb_vorbis_open_memory / _open_file_section
-// semantics over a slice; file APIs stay with the host)
+// semantics over a slice, plus _open_filename over a path)
 // ---------------------------------------------------------------------------
 
 /// Pull decoder over an in-memory Ogg Vorbis stream (stb pull mode):
@@ -703,11 +761,39 @@ pub struct PullDecoder {
     frame_offsets: Vec<usize>,
     initial_offset: usize,
     file_offset: usize,
+    // Granule position of the first link's EOS page, when one was found
+    // with a granule other than -1: stb's stream length source (see
+    // `stream_length_in_samples`). `None` = not findable, as when the
+    // EOS page is missing or its granule is -1.
+    eos_granule: Option<u64>,
+    // Whether the CantFindLastPage error for a missing length has been
+    // reported yet: stb computes (and caches) the length on first use,
+    // setting the error only on that first computation.
+    length_error_reported: bool,
+}
+
+/// Granule position of the first end-of-stream page in `bytes` (the
+/// page stb's `stb_vorbis_stream_length_in_samples` stops at: the first
+/// page carrying the EOS flag, whatever its serial), or `None` when no
+/// such page exists or its granule is -1 (`u64::MAX`). Bad-CRC pages are
+/// skipped by the page reader, as in stb's `vorbis_find_page`.
+fn first_link_eos_granule(bytes: &[u8]) -> Option<u64> {
+    let mut reader = PageReader::new(bytes);
+    while let Some(page) = reader.next_page() {
+        if page.eos() {
+            return if page.granule == u64::MAX {
+                None
+            } else {
+                Some(page.granule)
+            };
+        }
+    }
+    None
 }
 
 fn decode_first_link_frames(
     bytes: &[u8],
-) -> Result<(PushInfo, Vec<PushFrame>, usize, Vec<usize>), StbError> {
+) -> Result<(PushInfo, Vec<PushFrame>, usize, Vec<usize>, Option<u64>), StbError> {
     let mut reader = PageReader::new(bytes);
     let page = reader.next_page().ok_or(StbError::UnexpectedEof)?;
     let mut stream = StreamState::new(page.serial);
@@ -731,6 +817,8 @@ fn decode_first_link_frames(
         bitrate_lower: dec.bitrate_lower,
         max_frame_size: dec.max_frame_size(),
         temp_memory_required: dec.temp_memory_required(),
+        setup_memory_required: dec.setup_memory_required(),
+        setup_temp_memory_required: dec.setup_temp_memory_required(),
         comment: dec.comment.clone(),
     };
     let after_headers = reader.position();
@@ -776,14 +864,21 @@ fn decode_first_link_frames(
     // just past that packet; a stream with no audio packet keeps the
     // position after the header pages.
     let initial_offset = first_audio_end.unwrap_or(after_headers);
-    Ok((info, frames, initial_offset, frame_offsets))
+    Ok((
+        info,
+        frames,
+        initial_offset,
+        frame_offsets,
+        first_link_eos_granule(bytes),
+    ))
 }
 
 impl PullDecoder {
     /// stb_vorbis_open_memory over a complete in-memory stream, with the
     /// stb error (`*error` out-param) on failure.
     pub fn try_open_memory(bytes: &[u8]) -> Result<Self, StbError> {
-        let (info, frames, initial_offset, frame_offsets) = decode_first_link_frames(bytes)?;
+        let (info, frames, initial_offset, frame_offsets, eos_granule) =
+            decode_first_link_frames(bytes)?;
         let mut starts = Vec::with_capacity(frames.len());
         let mut total = 0u64;
         for f in &frames {
@@ -802,6 +897,8 @@ impl PullDecoder {
             frame_offsets,
             initial_offset,
             file_offset: initial_offset,
+            eos_granule,
+            length_error_reported: false,
         })
     }
 
@@ -831,8 +928,30 @@ impl PullDecoder {
         Self::try_open_memory(&bytes[offset..end])
     }
 
+    /// stb_vorbis_open_filename: read the whole file, then open it as
+    /// memory. A file that cannot be opened or read sets
+    /// `VORBIS_file_open_failure` (stb's `*error` on `fopen` failure);
+    /// header failures carry the usual stb codes from
+    /// `try_open_memory`. (stb's FILE*-based `open_file`/
+    /// `open_file_section` have no direct counterpart: the Rust idiom
+    /// is to read the bytes — or the section — and use
+    /// `try_open_memory` / `try_open_section`.)
+    pub fn try_open_filename(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, StbError> {
+        let bytes = std::fs::read(path).map_err(|_| StbError::FileOpenFailure)?;
+        Self::try_open_memory(&bytes)
+    }
+
+    /// `try_open_filename` as an `Option`.
+    pub fn open_filename(path: impl AsRef<std::path::Path>) -> Option<Self> {
+        Self::try_open_filename(path).ok()
+    }
+
     /// stb_vorbis_get_error: the last error, clearing it. Failed seeks
-    /// (past the stream length) set `SeekInvalid`.
+    /// set `SeekInvalid` (past the length) or `SeekWithoutLength` (no
+    /// length known); the first length computation on a stream whose
+    /// length cannot be found sets `CantFindLastPage`.
     pub fn get_error(&mut self) -> StbError {
         std::mem::replace(&mut self.error, StbError::NoError)
     }
@@ -845,14 +964,32 @@ impl PullDecoder {
         &self.info.comment
     }
 
-    /// Total samples per channel of the (first-link) stream — stb's
-    /// last-page granule for well-formed streams.
-    pub fn stream_length_in_samples(&self) -> u64 {
-        self.total
+    /// stb_vorbis_stream_length_in_samples: the first link's last-page
+    /// (EOS page) granule position, saturating to `0xfffffffe` when the
+    /// granule's high word is nonzero, as stb does. When no EOS page
+    /// with a granule can be found it returns 0 and sets
+    /// `CantFindLastPage` — on the first computation only; stb caches
+    /// the unknown result and later calls return 0 silently. For
+    /// well-formed streams the granule equals the decoded sample count.
+    pub fn stream_length_in_samples(&mut self) -> u64 {
+        match self.eos_granule {
+            Some(g) if g > u32::MAX as u64 => 0xFFFF_FFFE,
+            // stb's SAMPLE_unknown sentinel collides with this one
+            // granule value: it is reported as 0, without an error.
+            Some(0xFFFF_FFFF) => 0,
+            Some(g) => g,
+            None => {
+                if !self.length_error_reported {
+                    self.length_error_reported = true;
+                    self.error = StbError::CantFindLastPage;
+                }
+                0
+            }
+        }
     }
 
-    pub fn stream_length_in_seconds(&self) -> f32 {
-        self.total as f32 / self.info.sample_rate.max(1) as f32
+    pub fn stream_length_in_seconds(&mut self) -> f32 {
+        self.stream_length_in_samples() as f32 / self.info.sample_rate.max(1) as f32
     }
 
     /// Absolute sample position (per channel) of the next sample to be
@@ -888,15 +1025,37 @@ impl PullDecoder {
     }
 
     /// stb_vorbis_seek_frame: position so the next `get_frame_*` returns the
-    /// frame containing `sample` (frame start <= sample). False (positioned
-    /// at end) when `sample` is past the last sample.
+    /// frame containing `sample` (frame start <= sample). Mirrors stb's
+    /// `seek_to_sample_coarse` validation: a stream with no known length
+    /// fails with `SeekWithoutLength`, a sample past the granule length
+    /// with `SeekInvalid`, both leaving the cursor untouched; a sample
+    /// exactly at the length lands on the last frame, as stb's linear
+    /// search does. (`SeekFailed` covers a nonzero granule length with
+    /// no decoded audio at all, which stb's pump would also fail on.)
     pub fn seek_frame(&mut self, sample: u64) -> bool {
-        if sample >= self.total {
-            self.error = StbError::SeekInvalid;
-            self.set_end();
+        let length = self.stream_length_in_samples();
+        if length == 0 {
+            self.error = StbError::SeekWithoutLength;
             return false;
         }
-        let i = self.starts.partition_point(|&s| s <= sample) - 1;
+        if sample > length {
+            self.error = StbError::SeekInvalid;
+            return false;
+        }
+        if self.frames.is_empty() {
+            self.error = StbError::SeekFailed;
+            return false;
+        }
+        if sample >= self.total && sample != length {
+            self.error = StbError::SeekFailed;
+            return false;
+        }
+        let effective = if sample >= self.total {
+            self.total - 1
+        } else {
+            sample
+        };
+        let i = self.starts.partition_point(|&s| s <= effective) - 1;
         self.frame_idx = i;
         self.pos_in_frame = 0;
         self.next_sample = self.starts[i];
@@ -910,29 +1069,44 @@ impl PullDecoder {
     }
 
     /// stb_vorbis_seek: next sample returned is exactly `sample`.
-    /// True when `sample <= length`.
+    /// True when `sample <= length` (and the length is known); failures
+    /// follow `seek_frame`'s errors and leave the cursor untouched.
+    /// `seek(length)` lands at the end; `seek(0)` keeps `seek_frame`'s
+    /// file offset, as stb's does (its coarse seek reaches sample 0 via
+    /// seek_start without reading a frame through).
     pub fn seek(&mut self, sample: u64) -> bool {
-        if sample > self.total {
-            self.error = StbError::SeekInvalid;
-            self.set_end();
+        if !self.seek_frame(sample) {
             return false;
         }
-        if sample == self.total {
+        let idx = self.frame_idx;
+        let frame_start = self.starts[idx];
+        let frame_len = self.frames[idx].samples() as u64;
+        if sample >= frame_start + frame_len {
+            // sample == length == (or beyond) the decoded total: at end.
             self.set_end();
             return true;
         }
-        let i = self.starts.partition_point(|&s| s <= sample) - 1;
-        self.frame_idx = i;
-        self.pos_in_frame = (sample - self.starts[i]) as usize;
+        if sample == 0 {
+            return true;
+        }
+        self.pos_in_frame = (sample - frame_start) as usize;
         self.next_sample = sample;
         // stb's exact seek reads the landed frame through get_frame_*.
-        self.file_offset = self.frame_offsets[i];
+        self.file_offset = self.frame_offsets[idx];
         true
     }
 
-    /// stb_vorbis_seek_start: equivalent to `seek(0)`.
+    /// stb_vorbis_seek_start: rewind to the first audio packet and pump
+    /// its frame. Unlike `seek(0)` it does not consult the stream
+    /// length (stb seeks even when the length is unknown), and it
+    /// fails — without setting an error — when there is no audio
+    /// packet to pump, again as stb's pump reports plain failure.
     pub fn seek_start(&mut self) -> bool {
-        self.seek(0)
+        self.frame_idx = 0;
+        self.pos_in_frame = 0;
+        self.next_sample = 0;
+        self.file_offset = self.initial_offset;
+        !self.frames.is_empty()
     }
 
     /// Next whole frame (stb_vorbis_get_frame_float). A cursor left mid-frame

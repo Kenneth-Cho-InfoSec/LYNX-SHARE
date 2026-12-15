@@ -125,6 +125,27 @@ pub fn in_use_message(file_name: &str) -> String {
     )
 }
 
+/// Puts the finished temporary file in `target`'s place (port of `replaceTarget`, round 162): the export is
+/// written next to its target under a temporary name and replaces it only once complete, so a cancelled or failed
+/// export leaves the old file as it was. When the replacement cannot be made, the error says whether another
+/// program holds the target (`inUseMessage`) or it simply could not be replaced.
+pub fn replace_target(temp: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let moved = std::fs::rename(temp, target)
+        // (Windows will not rename over an existing file: JUCE's overwrite deletes the target, then moves.)
+        .or_else(|_| {
+            if temp.exists() && target.is_file() {
+                std::fs::remove_file(target).and_then(|()| std::fs::rename(temp, target))
+            } else {
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "temporary file missing"))
+            }
+        });
+    match moved {
+        Ok(()) => Ok(()),
+        Err(_) if can_replace(target) => Err(format!("could not replace {}", target.display())),
+        Err(_) => Err(in_use_message(target.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or(""))),
+    }
+}
+
 /// The index of `kbps` in the encoder's quality options (else the third from the end, at least 0).
 /// Port of `oggQualityIndex` (`quality_options` = the options' integer values).
 pub fn ogg_quality_index(quality_options: &[i32], kbps: i32) -> usize {
@@ -1191,6 +1212,29 @@ mod tests {
             in_use_message("Song.wav"),
             "\"Song.wav\" is in use by another program (a media player, or a preview). Close it, or export with another name."
         );
+    }
+
+    #[test]
+    fn replace_target_only_replaces_when_complete() {
+        let dir = std::env::temp_dir();
+        let target = dir.join(format!("lynx-replace-target-{}.wav", std::process::id()));
+        let temp = dir.join(format!("lynx-replace-temp-{}.wav.tmp", std::process::id()));
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        replace_target(&temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!temp.exists()); // moved, not copied
+
+        // a missing temporary leaves the old file as it was (round 162), with the plain failure message
+        let missing = dir.join(format!("lynx-replace-missing-{}.tmp", std::process::id()));
+        let err = replace_target(&missing, &target).unwrap_err();
+        assert_eq!(err, format!("could not replace {}", target.display()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+        // a directory cannot be replaced: the in-use message names it
+        let err = replace_target(&temp, &dir).unwrap_err();
+        assert_eq!(err, in_use_message(dir.file_name().unwrap().to_str().unwrap()));
+        std::fs::remove_file(&target).ok();
     }
 
     #[test]

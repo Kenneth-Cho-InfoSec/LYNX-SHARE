@@ -6,10 +6,13 @@
 
 use lynx_core::flcurve;
 use lynx_core::song::automation::{
-    automation_curve_at, erase_automation_point, insert_automation_point, set_automation_segment_tension, Automation,
-    AutomationPoint,
+    automation_curve_at, erase_automation_point, insert_automation_point, set_automation_segment_tension, tempo_from_value,
+    Automation, AutomationLfo, AutomationPoint,
 };
 use lynx_core::song::clip::{Clip, ClipKind};
+use lynx_core::song::project::PlayMode;
+use lynx_core::song::Song;
+use lynx_platform::drag_song_watch::DragSongWatch;
 
 use crate::automation::{point_value_text, PointMemory};
 
@@ -241,6 +244,474 @@ pub fn toggle_frozen(flags: i32) -> i32 {
 /// The MUL light is lit when the LFO multiplies (`add` is off); pressing it toggles that.
 pub fn toggle_mul(add: bool) -> bool {
     !add
+}
+
+/// The paint loop's hovered-point text (in `AutomationEditor::paint`, distinct from `value_text`): a tempo target
+/// outside LFO mode shows `"{bpm:.1} BPM"`, everything else a whole percent. LFO mode therefore shows a plain
+/// percent here even though the hint bar says "LFO amplitude …%".
+pub fn hover_point_text(a: &Automation, v: f32) -> String {
+    use lynx_core::song::automation::AutomationTargetKind;
+    if a.target.kind == AutomationTargetKind::Tempo && !a.lfo.on {
+        format!("{:.1} BPM", tempo_from_value(v))
+    } else {
+        format!("{}%", (v * 100.0).round() as i32)
+    }
+}
+
+/// One knob of the editor's LFO panel (`AutomationEditor::buildLfoPanel`): its name, short name and range/default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LfoKnobSpec {
+    pub name: &'static str,
+    pub short_name: &'static str,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub default: f64,
+}
+
+/// The five LFO knobs in panel order. The clip's PHASE has no knob (FL shows none for it).
+pub const LFO_KNOBS: [LfoKnobSpec; 5] = [
+    LfoKnobSpec { name: "LFO speed", short_name: "SPD", minimum: 512.0, maximum: 65536.0, default: 45819.0 },
+    LfoKnobSpec { name: "LFO tension", short_name: "TNS", minimum: -128.0, maximum: 128.0, default: 0.0 },
+    LfoKnobSpec { name: "LFO skew", short_name: "SKEW", minimum: -128.0, maximum: 128.0, default: 0.0 },
+    LfoKnobSpec { name: "LFO pulse width", short_name: "PW", minimum: -112.0, maximum: 112.0, default: 0.0 },
+    LfoKnobSpec { name: "LFO amount", short_name: "AMNT", minimum: -128.0, maximum: 128.0, default: 64.0 },
+];
+
+/// A knob's plain text: the value truncated to an int (the C++ `String ((int) v)`).
+pub fn plain_lfo_knob_text(v: f64) -> String {
+    format!("{}", v as i32)
+}
+
+/// A knob's text by panel index: the speed knob speaks `lfo_speed_text`, the rest are plain ints. An out-of-range
+/// index is a plain int (the host only builds the five real knobs).
+pub fn lfo_knob_text(index: usize, v: f64) -> String {
+    if index == 0 {
+        crate::editor::lfo_speed_text(v as i32)
+    } else {
+        plain_lfo_knob_text(v)
+    }
+}
+
+/// A knob's current value from the LFO (0 for an unknown knob).
+pub fn lfo_knob_value(lfo: &AutomationLfo, index: usize) -> f64 {
+    match index {
+        0 => lfo.speed as f64,
+        1 => lfo.tension as f64,
+        2 => lfo.skew as f64,
+        3 => lfo.pulse_width as f64,
+        4 => lfo.level as f64,
+        _ => 0.0,
+    }
+}
+
+/// A knob turning writes its value truncated to an int into its field (`(int) v` in the C++ setters). An unknown
+/// knob writes nothing.
+pub fn set_lfo_knob(lfo: &mut AutomationLfo, index: usize, v: f64) {
+    let v = v as i32;
+    match index {
+        0 => lfo.speed = v,
+        1 => lfo.tension = v,
+        2 => lfo.skew = v,
+        3 => lfo.pulse_width = v,
+        4 => lfo.level = v,
+        _ => {}
+    }
+}
+
+/// The LFO panel's toggle states (`refreshLfoPanel`): whether the LFO is on (the knobs/MUL/options show), the LFO
+/// button lit, and the MUL light lit (`!add`). No clip: all off, and MUL reads off even though `!add` of a default
+/// would be on in C++ it guards on `a != nullptr` first.
+pub fn lfo_panel_state(a: Option<&Automation>) -> (bool, bool, bool) {
+    let on = a.is_some_and(|a| a.lfo.on);
+    let mul = a.is_some_and(|a| !a.lfo.add);
+    (on, on, mul)
+}
+
+/// The editor playhead's tick (`AutomationEditor::playheadStep`'s tick decision, without the repaint): -1 when none.
+/// Song mode: the song position (plus the host's advance) inside one of this automation's clips (the last such clip
+/// in the Playlist wins, as the C++ loop does not break). Otherwise, when the clip has note/step triggers, the
+/// trigger time in Pattern mode (transport position) as well as Song mode (`rackautomation::triggered_at`).
+pub fn editor_playhead_tick(
+    song: &Song,
+    automation: i32,
+    playing: bool,
+    showing: bool,
+    song_position: f64,
+    transport_position: f64,
+    advance: f64,
+) -> f64 {
+    let mut tick = -1.0;
+    if playing && showing && song.mode == PlayMode::Song {
+        let position = song_position + advance;
+        let mut found = -1.0;
+        for c in song.playlist.iter() {
+            if c.kind == ClipKind::Automation
+                && c.automation == automation
+                && position >= c.start as f64
+                && position < c.end() as f64
+            {
+                found = position - c.start as f64 + c.offset as f64;
+            }
+        }
+        tick = found;
+    }
+    if playing && showing && tick < 0.0 && lynx_core::rackautomation::has_triggers(song, automation) {
+        let base = if song.mode == PlayMode::Song { song_position } else { transport_position };
+        tick = lynx_core::rackautomation::triggered_at(song, automation, base + advance);
+    }
+    tick
+}
+
+/// The buttons / modifiers a press on the automation plot carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PressMods {
+    pub popup: bool,
+    pub middle: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl PressMods {
+    fn locks(&self) -> DragLocks {
+        DragLocks { shift: self.shift, ctrl: self.ctrl, alt: self.alt }
+    }
+}
+
+/// What a press on the plot decides (`AutomationEditor::mouseDown`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EditorDownAction {
+    /// Outside the plot (or no clip): nothing, and the drag watch is not armed.
+    None,
+    /// Middle-drag panning began from `pan_start` (the plot's scroll then).
+    Pan { pan_start: f64 },
+    /// Right-click on a point: its menu opens (nothing mutated).
+    PointMenu(i32),
+    /// Right-click on a tension handle: that segment is straightened and the remembered tension cleared.
+    StraightenSegment(i32),
+    /// A point was inserted (and is now the dragged point) at this index.
+    AddedPoint(i32),
+    /// Dragging the point at this index.
+    DragPoint(i32),
+    /// Dragging the tension of the segment starting at this point.
+    DragTension { segment: i32, start: f32, sign: f32 },
+}
+
+/// What a drag step did (`AutomationEditor::mouseDrag`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EditorDragAction {
+    None,
+    /// The view panned to this scroll.
+    Pan(f64),
+    /// The point moved (already written into the lane).
+    MovedPoint { index: i32, tick: i64, value: f32 },
+    /// The segment's tension was bent (already written, and remembered).
+    BentTension { segment: i32, tension: f32 },
+}
+
+fn in_plot(geom: &crate::editor::Geometry, x: i32, y: i32) -> bool {
+    let a = geom.area;
+    x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h
+}
+
+/// The automation editor's mouse state machine (`mouseDown` / `mouseDrag` / `mouseMove` / `mouseUp` and the
+/// 190rw held-points guard), without JUCE: the host passes geometry, pixel positions and the song stamp, and the
+/// gesture mutates the edited lane in place. `stamp` is the host song stamp the `DragSongWatch` arms/marks.
+#[derive(Clone, Debug, Default)]
+pub struct EditorGesture {
+    pub drag_point: i32,
+    pub tension_point: i32,
+    pub hover_point: i32,
+    pub hover_handle: i32,
+    pub panning: bool,
+    pub pan_start: f64,
+    pub tension_start: f32,
+    pub tension_sign: f32,
+    down_mods: DragLocks,
+    watch: DragSongWatch,
+    held_uid: u64,
+    held_count: usize,
+}
+
+impl EditorGesture {
+    pub fn new() -> Self {
+        Self { drag_point: -1, tension_point: -1, hover_point: -1, hover_handle: -1, tension_start: 0.0, tension_sign: 1.0, ..Default::default() }
+    }
+
+    fn note_held(&mut self, a: Option<&Automation>, stamp: u64, arm: bool) {
+        if arm {
+            self.watch.arm(stamp);
+        } else {
+            self.watch.mark(stamp);
+        }
+        self.held_uid = a.map(|a| a.uid).unwrap_or(0);
+        self.held_count = a.map(|a| edited_points(a).len()).unwrap_or(0);
+    }
+
+    /// `noteHeldPoints` / `heldPointsGone`: after a foreign song change the drag continues only on the same clip
+    /// (same uid) with the same number of edited points; otherwise it ends with no write. Returns true when gone.
+    pub fn held_points_gone(&mut self, a: Option<&Automation>, stamp: u64) -> bool {
+        if !self.watch.foreign(stamp) {
+            return false;
+        }
+        if a.is_some_and(|a| a.uid == self.held_uid && edited_points(a).len() == self.held_count) {
+            self.note_held(a, stamp, false);
+            return false;
+        }
+        self.drag_point = -1;
+        self.tension_point = -1;
+        self.watch.disarm();
+        true
+    }
+
+    fn begin_tension(&mut self, a: &Automation, segment: i32, memory: &mut PointMemory) -> EditorDownAction {
+        let p = &edited_points(a)[segment as usize];
+        remember_segment(memory, p);
+        self.tension_point = segment;
+        self.tension_start = p.tension;
+        self.tension_sign = crate::editor::tension_sign(edited_points(a), segment);
+        EditorDownAction::DragTension { segment, start: self.tension_start, sign: self.tension_sign }
+    }
+
+    fn add_and_drag(&mut self, a: &mut Automation, tick: i64, value: f32, memory: PointMemory) -> EditorDownAction {
+        let p = AutomationPoint { tick, value, ..Default::default() };
+        let added = insert_point_with_memory(edited_points_mut(a), p, memory);
+        self.drag_point = added;
+        if added >= 0 {
+            EditorDownAction::AddedPoint(added)
+        } else {
+            EditorDownAction::None
+        }
+    }
+
+    /// A press inside the plot. `pos` is the pixel position for hit tests; `x`/`y` the integer mouse point the
+    /// C++ takes ticks and values from.
+    pub fn mouse_down(
+        &mut self,
+        geom: &crate::editor::Geometry,
+        a: &mut Automation,
+        pos: (f32, f32),
+        x: i32,
+        y: i32,
+        mods: PressMods,
+        ticks_per_step: i64,
+        memory: &mut PointMemory,
+        stamp: u64,
+    ) -> EditorDownAction {
+        if !in_plot(geom, x, y) {
+            return EditorDownAction::None;
+        }
+        self.down_mods = mods.locks();
+        let action = self.decide_down(geom, a, pos, x, y, mods, ticks_per_step, memory);
+        // the C++ arms the watch as the press handler returns, after its own edits
+        self.note_held(Some(a), stamp, true);
+        action
+    }
+
+    fn decide_down(
+        &mut self,
+        geom: &crate::editor::Geometry,
+        a: &mut Automation,
+        pos: (f32, f32),
+        x: i32,
+        y: i32,
+        mods: PressMods,
+        ticks_per_step: i64,
+        memory: &mut PointMemory,
+    ) -> EditorDownAction {
+        if mods.middle {
+            self.panning = true;
+            self.pan_start = geom.scroll;
+            return EditorDownAction::Pan { pan_start: self.pan_start };
+        }
+        let hit = geom.point_at(edited_points(a), pos);
+        let handle = if hit < 0 { geom.handle_at(edited_points(a), pos) } else { -1 };
+        if mods.popup {
+            if hit >= 0 {
+                return EditorDownAction::PointMenu(hit);
+            }
+            if handle >= 0 {
+                memory.tension = 0.0;
+                set_automation_segment_tension(edited_points_mut(a), handle, 0.0);
+                return EditorDownAction::StraightenSegment(handle);
+            }
+            let tick = snap_menu_add(geom.x_to_tick(x as f64), mods.alt, ticks_per_step);
+            let value = if mods.shift { curve_at(a, tick as f64) } else { geom.y_to_value(y) };
+            return self.add_and_drag(a, tick, value, *memory);
+        }
+        if hit >= 0 && mods.alt {
+            self.drag_point = hit;
+            return EditorDownAction::DragPoint(hit);
+        }
+        if handle >= 0 {
+            return self.begin_tension(a, handle, memory);
+        }
+        if mods.alt {
+            let segment = segment_at(edited_points(a), geom.x_to_tick(x as f64));
+            if segment >= 0 {
+                return self.begin_tension(a, segment, memory);
+            }
+            return EditorDownAction::None;
+        }
+        if hit >= 0 {
+            self.drag_point = hit;
+            return EditorDownAction::DragPoint(hit);
+        }
+        let tick = snap_add(geom.x_to_tick(x as f64), mods.shift, ticks_per_step);
+        self.add_and_drag(a, tick, geom.y_to_value(y), *memory)
+    }
+
+    /// A drag step. A foreign song change ends it (see `held_points_gone`); the watch is marked as the step
+    /// returns, so the gesture's own writes are never foreign.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mouse_drag(
+        &mut self,
+        geom: &crate::editor::Geometry,
+        a: &mut Automation,
+        x: i32,
+        y: i32,
+        distance_x: f32,
+        distance_y: f32,
+        mods: PressMods,
+        ticks_per_step: i64,
+        memory: &mut PointMemory,
+        stamp: u64,
+    ) -> EditorDragAction {
+        if self.held_points_gone(Some(a), stamp) {
+            return EditorDragAction::None;
+        }
+        let action = self.decide_drag(geom, a, x, y, distance_x, distance_y, mods, ticks_per_step, memory);
+        self.note_held(Some(a), stamp, false);
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_drag(
+        &mut self,
+        geom: &crate::editor::Geometry,
+        a: &mut Automation,
+        x: i32,
+        y: i32,
+        distance_x: f32,
+        distance_y: f32,
+        mods: PressMods,
+        ticks_per_step: i64,
+        memory: &mut PointMemory,
+    ) -> EditorDragAction {
+        if self.panning {
+            return EditorDragAction::Pan(crate::editor::pan_scroll(self.pan_start, distance_x as f64, geom.pixels_per_tick));
+        }
+        if self.tension_point >= 0 && (self.tension_point as usize) < edited_points(a).len() {
+            let segment = self.tension_point;
+            let tension = drag_tension(memory, self.tension_start, self.tension_sign, distance_y, mods.ctrl);
+            set_automation_segment_tension(edited_points_mut(a), segment, tension);
+            return EditorDragAction::BentTension { segment, tension };
+        }
+        if self.drag_point < 0 || (self.drag_point as usize) >= edited_points(a).len() {
+            return EditorDragAction::None;
+        }
+        let index = self.drag_point;
+        let (tick, value) = drag_point(
+            edited_points(a),
+            index,
+            geom.x_to_tick(x as f64),
+            geom.y_to_value(y),
+            mods.locks(),
+            self.down_mods,
+            ticks_per_step,
+        );
+        let p = &mut edited_points_mut(a)[index as usize];
+        p.tick = tick;
+        p.value = value;
+        EditorDragAction::MovedPoint { index, tick, value }
+    }
+
+    /// The press ended (`mouseUp`): the drags and the pan end.
+    pub fn mouse_up(&mut self) {
+        self.drag_point = -1;
+        self.tension_point = -1;
+        self.panning = false;
+    }
+
+    /// Hover (`mouseMove`): the point/handle under `pos` and whether the hover lit changed (a repaint).
+    pub fn mouse_move(&mut self, geom: &crate::editor::Geometry, a: &Automation, pos: (f32, f32)) -> (bool, i32, i32) {
+        let hit = geom.point_at(edited_points(a), pos);
+        let handle = if hit < 0 { geom.handle_at(edited_points(a), pos) } else { -1 };
+        let changed = hit != self.hover_point || handle != self.hover_handle;
+        self.hover_point = hit;
+        self.hover_handle = handle;
+        (changed, hit, handle)
+    }
+
+    /// The cursor after a modifier change (`modifierKeysChanged`): nothing while a drag or pan is held.
+    pub fn modifier_cursor(&self, in_plot_now: bool, alt: bool) -> Option<crate::editor::Cursor> {
+        if self.drag_point >= 0 || self.tension_point >= 0 || self.panning {
+            return None;
+        }
+        Some(crate::editor::cursor_for(
+            in_plot_now,
+            self.hover_point >= 0,
+            alt,
+            self.hover_handle >= 0,
+            false,
+        ))
+    }
+}
+
+/// The hint bar's content at a plot position (`AutomationEditor::hintAt`): empty outside the plot, else the text for
+/// what a press would do, whether a menu is available, and the value under the mouse (or of the hovered point).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorHint {
+    pub text: String,
+    pub has_menu: bool,
+    pub value: String,
+}
+
+pub const HINT_POINT: &str = "Point: [LMB] drag moves, then [Shift] keeps time, [Ctrl] keeps value  [Alt] no snap  [RMB] menu";
+pub const HINT_HANDLE: &str = "Tension: [LMB] drag up / down bends the segment ([Ctrl] fine)  [RMB] straight";
+pub const HINT_ALT_SEGMENT: &str = "[Alt][LMB] drag up / down bends this segment";
+pub const HINT_EMPTY: &str = "[LMB] or [RMB] new point (hold and drag)  [Shift][RMB] point on the curve  [Alt][LMB] bend  [Ctrl][Wheel] zoom  [MMB] scroll";
+
+pub fn hint_at(
+    geom: &crate::editor::Geometry,
+    a: Option<&Automation>,
+    pos: (f32, f32),
+    x: i32,
+    y: i32,
+    alt: bool,
+) -> EditorHint {
+    if !in_plot(geom, x, y) {
+        return EditorHint { text: String::new(), has_menu: false, value: String::new() };
+    }
+    let (point, handle) = match a {
+        Some(a) => {
+            let p = geom.point_at(edited_points(a), pos);
+            let h = if p < 0 { geom.handle_at(edited_points(a), pos) } else { -1 };
+            (p, h)
+        }
+        None => (-1, -1),
+    };
+    let text = if point >= 0 {
+        HINT_POINT
+    } else if handle >= 0 {
+        HINT_HANDLE
+    } else if alt {
+        HINT_ALT_SEGMENT
+    } else {
+        HINT_EMPTY
+    };
+    let value = match a {
+        Some(a) => {
+            let v = if point >= 0 {
+                edited_points(a)[point as usize].value
+            } else {
+                geom.y_to_value(y)
+            };
+            value_text(a, v)
+        }
+        None => String::new(),
+    };
+    EditorHint { text: text.to_string(), has_menu: true, value }
 }
 
 #[cfg(test)]

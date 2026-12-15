@@ -1112,6 +1112,78 @@ pub fn effect_from_fl(plugin_name: &str, state: &[u8], bpm: f64) -> Option<Effec
             return Some(slot);
         }
     }
+    // Emphasizer (REA_rodada154): the exact engine's front end
+    if is("Emphasizer") {
+        if let Some(st) = crate::emphasis::emphasizer::parse(state) {
+            let mut slot = make_effect_slot(EffectKind::Emphasizer);
+            crate::emphasis::emphasizer::to_params(&st, &mut slot.params);
+            return Some(slot);
+        }
+    }
+    // Emphasis (REA_rodada167f): FL's own engine (an unreadable state keeps the limiter approximation below)
+    if is("Emphasis") {
+        if let Some(st) = crate::emphasis::parse(state) {
+            let mut slot = make_effect_slot(EffectKind::FlEmphasis);
+            crate::emphasis::to_params(&st, &mut slot.params);
+            return Some(slot);
+        }
+    }
+    // Fruity Mute 2 (round 165g): the switch and selector from FL's state
+    if is("Fruity Mute 2") {
+        let mut slot = make_effect_slot(EffectKind::FruityMute2);
+        crate::flextra::mute2::from_fl(state, &mut slot);
+        return Some(slot);
+    }
+    // Tuner (round 165g): reference, reactivity, bass and visual from FL's state
+    if is("Tuner") {
+        let mut slot = make_effect_slot(EffectKind::Tuner);
+        crate::flextra::tuner::from_fl(state, &mut slot);
+        return Some(slot);
+    }
+    // Fruity HTML NoteBook (round 165g): the slot's state is the page's address in LYNX's own layout
+    if is("Fruity HTML NoteBook") {
+        let mut slot = make_effect_slot(EffectKind::HtmlNotebook);
+        slot.state = CowVector::from_vec(crate::flextra::htmlnotebook::state_for(&crate::flextra::htmlnotebook::address(state)));
+        return Some(slot);
+    }
+    // Legacy Fruity Phase Inverter / Center / Bass Boost / 7 Band EQ / Delay (v1) (REA_rodada165k):
+    // FL's own engines on their exact kinds when the state is readable (generic approximations remain below)
+    if let Some(slot) = crate::fllegacy::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // Low Lifter (REA_rodada154 §5) and Frequency Shifter (REA_rodada154 §4): FL's own engines
+    // on their exact kinds when the state is readable (generic approximations remain below)
+    if let Some(slot) = crate::lowlifter::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    if let Some(slot) = crate::freqshifter::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // EQUO (REA_rodada61): FL's own engine, FL's state bytes kept in the slot
+    if let Some(slot) = crate::equo::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // The chorus family (REA_rodada59): the exact choruses; the generic chorus remains below
+    if let Some(slot) = crate::chorus::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // Fruity Fast Dist / Flangus / Flanger (REA_rodada55): FL's own engines from the saved
+    // controls; the approximations remain below for unreadable states
+    if let Some(slot) = crate::flangus::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // Fruity Phaser (REA_rodada105_phaser): the exact engine; the generic chorus otherwise
+    if let Some(slot) = crate::phaser::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // Pitch Shifter (REA_rodada61): the exact engines; the generic pitch shifter otherwise
+    if let Some(slot) = crate::pitchshifter::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
+    // Multiband Delay (REA_rodada71): FL's own engine, FL's state bytes kept in the slot
+    if let Some(slot) = crate::mbdelay::from_fl(plugin_name, state) {
+        return Some(slot);
+    }
     if is("Distructor") {
         if let Some(s) = distructor::parse(state) {
             let mut slot = make_effect_slot(EffectKind::Distructor);

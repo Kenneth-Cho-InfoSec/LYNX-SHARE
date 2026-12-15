@@ -12,12 +12,12 @@ use lynx_core::song::song::{fader_gain, fader_position};
 use lynx_core::song::Song;
 use lynx_platform::mixer_layout::{Layout, Spec};
 use lynx_platform::strip_inserts;
-use lynx_platform::value_control::{fader_spec, ValueSpec};
+use lynx_platform::value_control::{fader_spec, pan_spec, ValueSpec};
 use lynx_platform::window_places::Rect;
 
 use crate::geom::{bottom, contains, expanded, intersection, right, trimmed_left, with_width, with_y};
 use crate::mixer_component::{fl_insert_list, ARROW_ROW_HEIGHT, HIDDEN_X, ICON_PITCH, ICON_ROWS};
-use crate::mixer_helpers::fader_to_db;
+use crate::mixer_helpers::{fader_to_db, send_spec, stereo_from_text, stereo_text};
 
 /// The routing lane under the strips: the send switch, the send knob and the wires.
 pub const SWITCH_HEIGHT: i32 = 16;
@@ -717,6 +717,83 @@ pub fn vca_spec(song: &Song, i: i32, rail_height: i32) -> (ValueSpec, Automation
     let mut spec = fader_spec(&format!("{name} - VCA level"), UNITY_FADER as f64);
     spec.pixels_for_range = 60f64.max(rail_height as f64);
     (spec, AutomationTarget { kind: AutomationTargetKind::VcaLevel, index: i, slot: 0, param: 0 })
+}
+
+fn strip_track_name(song: &Song, t: i32) -> String {
+    if t >= 0 && t < song.mixer.size() as i32 {
+        song.mixer[t as usize].name.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// A strip control's contract and automation target (`MixerStrips::specFor`):
+/// pan (-1..1, 150 px sweep), stereo separation (-1..1, its text laws, no target), the send knob from
+/// `selected` into `t` (the fader curve, 120 px, `MixerSend` target), else the volume fader (its sweep the
+/// rail's height, at least 60 px; `rail_height` is the rail height of track `max(0, t)`, the host's geometry).
+pub fn strip_spec(song: &Song, selected: i32, part: Part, t: i32, rail_height: i32) -> (ValueSpec, Option<AutomationTarget>) {
+    let name = strip_track_name(song, t);
+    if part == Part::Pan {
+        let mut spec = pan_spec(&format!("{name} - Pan"));
+        spec.pixels_for_range = 150.0;
+        return (spec, Some(AutomationTarget { kind: AutomationTargetKind::MixerPan, index: t, slot: 0, param: 0 }));
+    }
+    if part == Part::Stereo {
+        // stereoSpec: -1 widest, 0 normal, +1 mono; no automation target is set in the C++
+        let mut spec = ValueSpec::new(&format!("{name} - Stereo separation"), -1.0, 1.0, 0.0);
+        spec.to_text = Some(stereo_text);
+        spec.from_text = Some(stereo_from_text);
+        return (spec, None);
+    }
+    if part == Part::Send {
+        let what = if t == 0 {
+            "Level to Master"
+        } else if song.send_pre(selected, t) {
+            "Send level (pre-fader)"
+        } else {
+            "Send level"
+        };
+        let from = strip_track_name(song, selected);
+        let spec = send_spec(&format!("{from} \u{2192} {name} - {what}"));
+        return (spec, Some(AutomationTarget { kind: AutomationTargetKind::MixerSend, index: selected, slot: t, param: 0 }));
+    }
+    let mut spec = fader_spec(&format!("{name} - Volume"), UNITY_FADER as f64);
+    spec.pixels_for_range = 60f64.max(rail_height as f64);
+    (spec, Some(AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: t, slot: 0, param: 0 }))
+}
+
+/// The value a strip control shows (`MixerStrips::valueOf`): pan, stereo or volume as stored; a send's level
+/// as its fader position. An out-of-range track shows 0 (the C++ indexes unchecked).
+pub fn strip_value_of(song: &Song, selected: i32, part: Part, t: i32) -> f64 {
+    if part == Part::Send {
+        return fader_position(song.route_level(selected, t)) as f64;
+    }
+    if t < 0 || t >= song.mixer.size() as i32 {
+        return 0.0;
+    }
+    let track = &song.mixer[t as usize];
+    match part {
+        Part::Pan => track.pan as f64,
+        Part::Stereo => track.stereo as f64,
+        _ => track.volume as f64,
+    }
+}
+
+/// The other selected strips' values while one is dragged (`MixerStrips::setValue`'s group move): each moves
+/// by the dragged control's delta from where the drag grabbed it (`grab`), pan clamped to -1..1 and the
+/// fader to 0..1. `group` is empty unless the drag is on its own track and part.
+pub fn group_move_values(part: Part, value: f32, grab: f32, group: &[(i32, f32)]) -> Vec<(i32, f32)> {
+    let delta = value - grab;
+    group
+        .iter()
+        .map(|&(other, start)| {
+            let v = match part {
+                Part::Pan => (start + delta).clamp(-1.0, 1.0),
+                _ => (start + delta).clamp(0.0, 1.0),
+            };
+            (other, v)
+        })
+        .collect()
 }
 
 /// Whether insert `t` is the mixer track of an audio Playlist track (the strip then shows FL's audio icon): the

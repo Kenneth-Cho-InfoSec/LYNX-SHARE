@@ -129,7 +129,22 @@ the global-LFO retime law, and direct tests of the filter-design helpers (`coef_
 `coef_svf` against the C++ formulas, `render_biquad` / `render_svf` against their difference
 equations and gains).
 
-`cargo test -p lynx-dsp-e`: green (126 tests). `FlVoiceBlock` adds C++-derived tests from
+`cargo test -p lynx-dsp-e`: green (141 tests).
+
+Later batches add the in-crate slices of the remaining attributed test files: `VoiceMatchTests123.inc`
+(the SSL E channel's EQ-response golden and compressor stairs through `echannel::Channel`, the de-esser
+stairs through the re-exported `deesser`, and the opto dial-law exact points);
+`Parity190mgRenTests.inc` (the Renaissance law's static stairs at four ratios, its release bursts and
+the limiter/mix/gain points, all through `progcomp::Renaissance` at the translated settings);
+`Vox148Tests.inc` (the 4K voicing's model-1 EQ response points and dynamics/mic-pre/VCA points — these
+exposed a real port bug: `echannel::k4::band` read the LF shelf table for the HF band too, now fixed
+to C++'s `lo ? lfShelf : hfShelf`); `Vocal190liTests.inc`'s detector slice (a sung line at formant
+730 Hz read by `analyse_pitch` at both the loose 0.3 and strict 0.15 thresholds; the NewtoneFx note
+segmentation, octave guard and native layout 4 are lynx-core-d's); `Parity190lfNs1Tests.inc` /
+`Parity190mgNs1Tests.inc` (Quell's zero law: amount 0 is the bare all-pass pair, the fade-in to 20 %
+and bit-identical above it, the NS1 engine's open pair and its steady-noise reduction);
+`Parity190hoTests.inc`'s VoiceShift revision-1 onset gate; and `Audit165zA2Tests.inc`'s metronome menu
+table and measured click levels (beat/downbeat gains, pitch, resampling and the retrigger cut). `FlVoiceBlock` adds C++-derived tests from
 `tests/Issue311ChannelControlsTests.inc` (the 3x Osc default: `has`, read-back byte-identical,
 the `pluck` volume envelope + Mod X = 160; DX10/Granulizer/BeepMap gain their block and keep
 `bytes()` identical; FLM 3x Osc and unusable states have no tab).

@@ -29,12 +29,27 @@ pub fn is_own(path: &str) -> bool {
     path.starts_with(SCHEME)
 }
 
-/// The own sets this crate knows: engine name → newest revision.
+/// The own sets of `NativeData.cpp`'s `ownSets` table: engine name → newest
+/// revision (every set is revision 1). Names are the C++ table's, keyed by
+/// string here as elsewhere in this module.
+pub const OWN_SETS: [(&str, i64); 13] = [
+    ("transistorbass", 1),
+    ("minisynth", 1),
+    ("sawer", 1),
+    ("bassdrum", 1),
+    ("gms", 1),
+    ("morphine", 1),
+    ("kepler", 1),
+    ("toxic", 1),
+    ("drumsynth", 1),
+    ("boobass", 1),
+    ("slayer", 1),
+    ("keplerexo", 1),
+    ("flkeys", 1),
+];
+
 fn own_revision_of(name: &str) -> i64 {
-    match name {
-        "bassdrum" | "drumsynth" => 1,
-        _ => 0,
-    }
+    OWN_SETS.iter().find(|(n, _)| *n == name).map(|&(_, r)| r).unwrap_or(0)
 }
 
 /// True when this crate has a native-data set for `engine`.
@@ -85,6 +100,10 @@ pub fn is_own_noise(name: &str) -> bool {
 }
 
 static FACTORY_DATA: Mutex<String> = Mutex::new(String::new());
+
+/// Serialises the tests that set the process-wide factory folder (`set_factory_data` above).
+#[cfg(test)]
+pub(crate) static FACTORY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn factory_lock() -> std::sync::MutexGuard<'static, String> {
     FACTORY_DATA.lock().unwrap_or_else(|e| e.into_inner())
@@ -562,10 +581,20 @@ mod tests {
         assert!(!is_own("C:\\drumsynth_eng_x64.dll"));
         assert!(has_own_set("drumsynth"));
         assert!(has_own_set("bassdrum"));
-        assert!(!has_own_set("morphine"));
+        // The full ownSets table of NativeData.cpp (all revision 1).
+        for (name, rev) in OWN_SETS {
+            assert!(has_own_set(name), "{name}");
+            assert_eq!(own_path(name), format!("lynxdata:{name}/{rev}"));
+            assert_eq!(own_revision(name, &format!("lynxdata:{name}/1")), rev);
+            assert_eq!(own_revision(name, &format!("lynxdata:{name}/9")), rev); // later = newest
+        }
+        assert!(!has_own_set("no-such-engine"));
+        assert_eq!(own_path("no-such-engine"), "");
+        assert_eq!(own_revision("no-such-engine", "lynxdata:no-such-engine/1"), 0);
         assert_eq!(own_path("drumsynth"), "lynxdata:drumsynth/1");
         assert_eq!(own_path("bassdrum"), "lynxdata:bassdrum/1");
-        assert_eq!(own_path("morphine"), "");
+        assert_eq!(own_path("morphine"), "lynxdata:morphine/1");
+        assert_eq!(own_path("keplerexo"), "lynxdata:keplerexo/1");
         assert_eq!(own_revision("drumsynth", "lynxdata:drumsynth/1"), 1);
         assert_eq!(own_revision("drumsynth", "lynxdata:drumsynth/9"), 1); // later counts as newest
         assert_eq!(own_revision("drumsynth", "lynxdata:bassdrum/1"), 0);
@@ -583,6 +612,7 @@ mod tests {
     /// installation, names ignoring case, and never outside it.
     #[test]
     fn fl_install_locating() {
+        let _guard = FACTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::fs;
         let tag = format!(
             "{}-{}",

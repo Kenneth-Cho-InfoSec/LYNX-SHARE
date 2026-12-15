@@ -60,6 +60,19 @@ pub fn update_weight_clip(weight: &mut i32, delta: i32, source: i32, result: i32
     }
 }
 
+/// `store_weight()` from `entropy_utils.c`: clip to ±1024, shrink
+/// positives by `(weight + 64) >> 7`, then quantize to signed 8-bit.
+/// Encoder-side pair of [`restore_weight`]; kept for parity (no encoder
+/// is ported, so nothing calls it yet).
+#[allow(dead_code)]
+pub fn store_weight(weight: i32) -> i8 {
+    let mut weight = weight.clamp(-1024, 1024);
+    if weight > 0 {
+        weight -= (weight + 64) >> 7;
+    }
+    ((weight + 4) >> 3) as i8
+}
+
 /// `restore_weight()` from `entropy_utils.c`.
 pub fn restore_weight(weight: i8) -> i32 {
     let mut result = weight as i32 * 8;
@@ -239,6 +252,31 @@ mod tests {
     fn restore_weight_roundtrips_positive() {
         assert_eq!(restore_weight(0), 0);
         assert!(restore_weight(10) > 0);
+    }
+
+    #[test]
+    fn store_weight_matches_entropy_utils() {
+        // Hand-computed from the C: clip, shrink positives, (w + 4) >> 3.
+        assert_eq!(store_weight(0), 0);
+        assert_eq!(store_weight(8), 1);
+        assert_eq!(store_weight(1024), 127);
+        assert_eq!(store_weight(-1024), -128);
+        // Out-of-range weights clip to ±1024 first.
+        assert_eq!(store_weight(2000), 127);
+        assert_eq!(store_weight(-2000), -128);
+        assert_eq!(store_weight(i32::MAX), 127);
+        assert_eq!(store_weight(i32::MIN), -128);
+    }
+
+    #[test]
+    fn store_restore_weight_roundtrip_all_bytes() {
+        for s in i8::MIN..=i8::MAX {
+            assert_eq!(store_weight(restore_weight(s)), s, "byte {s}");
+        }
+        // Canonical internal weights used by the decorr passes.
+        assert_eq!(restore_weight(store_weight(1024)), 1024);
+        assert_eq!(restore_weight(store_weight(-1024)), -1024);
+        assert_eq!(restore_weight(store_weight(0)), 0);
     }
 
     #[test]

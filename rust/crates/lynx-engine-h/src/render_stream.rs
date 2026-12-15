@@ -82,6 +82,21 @@ pub fn clip_overs(samples: &mut [f32]) {
     }
 }
 
+/// The previous soft clip, kept for reference and measurements only (port of `legacySoftClip` in
+/// `src/core/SoftClip.h`): below the 0.9 knee samples pass bit-exact; above it they bend along a tanh toward ±1,
+/// which is why it was replaced by [`clip_overs`]. NaN passes through (it is not above the knee).
+pub fn legacy_soft_clip(samples: &mut [f32]) {
+    const KNEE: f32 = 0.9;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    for s in samples.iter_mut() {
+        let x = *s;
+        let a = x.abs();
+        if a > KNEE {
+            *s = (KNEE + HEADROOM * ((a - KNEE) / HEADROOM).tanh()).copysign(x);
+        }
+    }
+}
+
 /// A block is quiet when its peak stays under `silence`, or when every channel is flat within `silence` (a DC offset).
 pub fn quiet_block(channels: &[&[f32]], n: usize, silence: f32) -> bool {
     if n == 0 || channels.is_empty() {
@@ -406,6 +421,28 @@ mod tests {
         assert!(out.lock().unwrap().is_empty()); // kept back
         s.set_total(4);
         assert_eq!(*out.lock().unwrap(), vec![1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn legacy_soft_clip_bends_only_above_the_knee() {
+        let mut v = vec![0.0f32, 0.5, -0.9, 0.95, -2.0, f32::INFINITY, f32::NAN];
+        legacy_soft_clip(&mut v);
+        assert_eq!(v[0], 0.0);
+        assert_eq!(v[1], 0.5);
+        assert_eq!(v[2], -0.9); // at the knee: not above it, untouched
+        // 0.9 + 0.1·tanh(0.5) ≈ 0.94621 (and the sign is kept)
+        assert!((v[3] - 0.946_211).abs() < 1e-6);
+        assert!((v[4] - -(0.9 + 0.1 * (11.0f32).tanh())).abs() < 1e-6);
+        assert!((v[4].abs() - 1.0).abs() < 1e-6); // asymptotically ±1, like the C++
+        assert_eq!(v[5], 1.0); // tanh(+∞) = 1: knee + headroom
+        assert!(v[6].is_nan()); // the C++ passes NaN through |x| > knee == false
+        // unlike clip_overs (bit-exact within ±1), the legacy curve audibly changed a −0.9 dBFS peak
+        let mut peak = vec![0.9f32];
+        legacy_soft_clip(&mut peak);
+        assert_eq!(peak[0], 0.9);
+        let mut over = vec![0.97f32];
+        legacy_soft_clip(&mut over);
+        assert!(over[0] < 0.97 && over[0] > 0.9);
     }
 
     #[test]

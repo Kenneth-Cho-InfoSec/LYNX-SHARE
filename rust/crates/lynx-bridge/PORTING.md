@@ -53,12 +53,20 @@ The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge
 - `remote.rs` + `base64.rs` — the parent proxy: `RemoteParameter` (value, default, steps, discrete, id,
   text), `RemotePlugin` (the opened reply, state ask / keep, set state, pending mode / reset, and
   `process_block` marshalling both ways), `buses_for` / `ChannelSet` / `BusesProperties`, and the
-  stand-in editor's show / hide state (`RemoteEditorState`, `EditorCommand`, the editor messages).
+  stand-in editor's show / hide state (`RemoteEditorState`, `EditorCommand`, the editor messages),
+  its `dialogOpen` predicate and destructor hide, and its `resized` geometry (`remote_editor_layout`:
+  380x96, the 220x28 button centred in the bottom strip of the 8-inset bounds).
   Base64 is JUCE's `MemoryBlock` encoding. A proxy built with `with_session` owns its `SandboxSession`,
   which grounds the C++ queries on an instance (`is_dead`, `hang_for_test` / `crash_for_test`,
   `set_editor_scaling`, `is_bridged32`, `process_id`, and the free `sandbox_group_of` /
   `is_sandboxed_plugin[_dead]` / `sandboxed_plugin_process_id` / `set_sandboxed_editor_scaling` /
   `hang|crash_sandboxed_plugin_for_test` helpers, with `None` for a plugin that is no proxy).
+- `plugin_host.rs` — the child host's format manager and `createRightInstance` (`engine/PluginHost.cpp`,
+  used by `sandboxhost::open`): a shell handing out another plugin than the one asked for is created
+  again (VST3 only, three retries, the wrong instances kept alive until the right one exists, the
+  `plugin_mismatch` trace lines via `create_right_instance_traced`); a non-VST3 mismatch is returned
+  as it came up, and a still-wrong VST3 fails with the C++ error string. An instance reports its name
+  through `AudioPluginInstance::instance_name` (`None` keeps the plain accept behaviour).
 - `xml.rs` + `plugin.rs` — `juce::XmlElement` / `parseXML` for the plugin XML (tags, attributes,
   entities, declaration, comments, CDATA, depth limit) and `PluginDescription` with JUCE's exact
   attribute names (`createXml` / `loadFromXml`), plus the scan's `<PLUGINS>` result file.
@@ -103,7 +111,7 @@ portable.
 
 ## Tests
 
-`cargo test -p lynx-bridge` → 215 passing. They cover:
+`cargo test -p lynx-bridge` → 222 passing. They cover:
 
 - message: every value type, nested children, the exact JUCE bytes (bool / int / int64 / negative
   compressed int), C++ getter conversions, malformed input, depth limit;
@@ -151,6 +159,9 @@ portable.
   boundary and launch error, the scan services' command-line gate and a failed result write;
 - editor / death prompt: the macOS follow poll (float/normal/above-LYNX, front-window pick), fresh
   death counts, group companions, log tails, prompt-result choices, `canAlwaysRunSeparately`;
+- plugin host: the format manager, the prepare rules, and `createRightInstance`'s shell retry (a
+  wrong VST3 name created again with the wrong ones kept alive, three retries then the C++ error, a
+  non-VST3 mismatch returned as-is, a failed retry propagated, a nameless instance accepted);
 - bridge: the re-exported state machine.
 - bridge32test (`Bridge32Test.cpp` over `TestBridge`): the fixed play head (137 BPM, playing, beat 8,
   3/4) the harness gives the first bridged instance, and the report's scan / open / render / automation

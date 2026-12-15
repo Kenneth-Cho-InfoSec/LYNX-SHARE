@@ -20,7 +20,8 @@ pub fn hash(data: &[u8]) -> u64 {
     xxh3::hash(data)
 }
 
-/// XXH3-64 over several blocks, the same value as [`hash`] of their concatenation (the streaming form is buffered).
+/// XXH3-64 over several blocks, the same value as [`hash`] of their concatenation (the reference streaming
+/// state: stripes are accumulated as they arrive, at most 256 bytes stay pending).
 #[derive(Default)]
 pub struct Hasher(xxh3::Hasher);
 

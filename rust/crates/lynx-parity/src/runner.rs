@@ -103,10 +103,22 @@ pub fn run_cargo(rust_dir: &Path, crate_name: &str, filter: &str) -> io::Result<
     capture(command)
 }
 
+/// Filter substring that no cargo test path can contain, used for an
+/// empty C++ filter group: `std::any_of` over an empty group is false,
+/// so `--filter ""` (or `--filter ,`, which `splitCommas` also makes
+/// empty) selects no test at all in the C++ runner. Cargo has no
+/// match-nothing filter, so this impossible substring stands in for it.
+pub const NO_MATCH_FILTER: &str = "\u{1}lynx-parity:no-match";
+
 /// The one substring `cargo test` can express for `options`: a single
-/// filter group with a single part. Anything else (`--exclude`, `--shard`,
-/// several groups) has no cargo equivalent and runs the whole crate.
+/// filter group with a single part, or [`NO_MATCH_FILTER`] when a
+/// filter group is empty (which matches nothing, as in the C++).
+/// Anything else (`--exclude`, `--shard`, several groups) has no cargo
+/// equivalent and runs the whole crate.
 pub fn cargo_filter(options: &RunnerOptions) -> Option<String> {
+    if options.filters.iter().any(|group| group.is_empty()) {
+        return Some(NO_MATCH_FILTER.to_owned());
+    }
     match options.filters.as_slice() {
         [group] => match group.as_slice() {
             [part] if !part.is_empty() => Some(part.clone()),
@@ -126,7 +138,17 @@ fn legacy_filter(options: &RunnerOptions) -> Option<String> {
         && options.folder.is_empty()
         && !options.list
         && options.times;
-    plain.then(|| cargo_filter(options)).flatten()
+    // Deliberately not `cargo_filter`: an empty group must reach the
+    // oracle as full runner argv (`--filter ""`), not as the sentinel
+    // substring above, which is only a cargo-side stand-in.
+    let part = match options.filters.as_slice() {
+        [group] => match group.as_slice() {
+            [part] if !part.is_empty() => Some(part.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    plain.then_some(part).flatten()
 }
 
 /// Run `cargo test -p <crate> -- <cargo_filter(options)>` when expressible.
@@ -209,7 +231,12 @@ pub fn run_and_store_with_options(
 ///
 /// When `record.options.times_file` is set, the C++ `--times` file is also
 /// written (path as given, as the C++ runner does) from the per-test times
-/// parsed out of the oracle output.
+/// parsed out of the oracle output. Under `--no-times` the output carries
+/// no per-test times, but the C++ runner still writes the file itself
+/// (its `took` list is filled either way), so an existing file from the
+/// oracle run is preserved instead of being overwritten with an empty
+/// one; only when the oracle wrote nothing is the (empty) parsed form
+/// written, as before.
 pub fn store(record: &RunRecord, out_dir: &Path) -> io::Result<()> {
     fs::create_dir_all(out_dir)?;
     fs::write(out_dir.join("oracle.stdout.txt"), &record.oracle.stdout)?;
@@ -219,7 +246,11 @@ pub fn store(record: &RunRecord, out_dir: &Path) -> io::Result<()> {
     fs::write(out_dir.join("summary.md"), summary(record))?;
     if !record.options.times_file.is_empty() {
         let parsed = parse_cpp_run_output(&record.oracle.stdout);
-        write_times_file(Path::new(&record.options.times_file), &test_timings(&parsed))?;
+        let timings = test_timings(&parsed);
+        let times_path = Path::new(&record.options.times_file);
+        if !timings.is_empty() || !times_path.exists() {
+            write_times_file(times_path, &timings)?;
+        }
     }
     Ok(())
 }
@@ -358,6 +389,44 @@ pub fn format_times_file(timings: &[TestTiming]) -> String {
 /// Write the `--times` file exactly as the C++ runner does.
 pub fn write_times_file(path: &Path, timings: &[TestTiming]) -> io::Result<()> {
     fs::write(path, format_times_file(timings))
+}
+
+/// The per-test output of the C++ runner's `main` loop, as printed to
+/// stdout: each test name on its own line, its `  FAILED ...` lines, and
+/// (with `options.times`) its `  time <ms> ms` line at `%.0f` precision,
+/// then the slowest-tests footer and the `<n> checks, <m> failures`
+/// line. This is the inverse of [`parse_cpp_run_output`] for outcomes
+/// whose times are integral; note the time line rounds half-to-even
+/// (`%.0f`), unlike the `--times` file's `llround` (see
+/// [`format_times_file`]).
+pub fn format_cpp_run_output(
+    tests: &[CppTestOutcome],
+    checks: usize,
+    failures: usize,
+    options: &RunnerOptions,
+) -> String {
+    let mut out = String::new();
+    for test in tests {
+        out.push_str(&test.name);
+        out.push('\n');
+        for failure in &test.failures {
+            out.push_str(&format!("  FAILED {failure}\n"));
+        }
+        if options.times {
+            if let Some(ms) = test.time_ms {
+                out.push_str(&format!("  time {ms:.0} ms\n"));
+            }
+        }
+    }
+    let timings: Vec<TestTiming> = tests
+        .iter()
+        .filter_map(|test| {
+            test.time_ms.map(|time_ms| TestTiming { name: test.name.clone(), time_ms })
+        })
+        .collect();
+    out.push_str(&format_slowest_footer(&timings, options));
+    out.push_str(&format!("\n{checks} checks, {failures} failures\n"));
+    out
 }
 
 /// The slowest-tests footer, as `tests/tests.cpp` prints it: nothing unless
@@ -585,13 +654,68 @@ pub fn runner_args(options: &RunnerOptions) -> Vec<String> {
     args
 }
 
-/// `i/n` with `1 <= i <= n`, the whole string consumed (the C++ `sscanf`
-/// must return exactly 2). Returns `(i, n)`.
+/// `i/n` with `1 <= i <= n`, exactly as the C++ `sscanf(spec, "%d/%d%c")`
+/// reads it (the C++ rejects unless `sscanf` returns exactly 2):
+///
+/// * each `%d` skips leading whitespace and accepts a sign, so `" 1/2"`,
+///   `"1/ 2"` and `"+1/+2"` pass;
+/// * the literal `/` must match the very next character, so `"1 /2"` fails
+///   (verified against libc `sscanf`);
+/// * the trailing `%c` consumes any remaining character, whitespace
+///   included, so `"1/2 "`, `"1/2x"` and `"1/2/3"` all fail.
+///
+/// `%d` overflow is undefined in C; the value is kept modulo 2^32 and
+/// reinterpreted as the `i32` the C++ stores, matching glibc `sscanf` for
+/// inputs up to 64 bits (`4294967297/2` reads as shard 1 there too).
+/// Returns `(i, n)`.
 fn parse_shard_spec(spec: &str) -> Option<(usize, usize)> {
-    let (left, right) = spec.trim().split_once('/')?;
-    let k: i64 = left.trim().parse().ok()?;
-    let n: i64 = right.trim().parse().ok()?;
-    (n >= 1 && k >= 1 && k <= n).then_some((k as usize, n as usize))
+    let bytes = spec.as_bytes();
+    let mut pos = 0;
+    let first = parse_sscanf_int(bytes, &mut pos)?;
+    if bytes.get(pos) != Some(&b'/') {
+        return None;
+    }
+    pos += 1;
+    let total = parse_sscanf_int(bytes, &mut pos)?;
+    if pos != bytes.len() {
+        return None; // (%c would have consumed the trailing character)
+    }
+    (total >= 1 && first >= 1 && first <= total)
+        .then_some((first as usize, total as usize))
+}
+
+/// One `%d` conversion at `pos`: skip C whitespace, read an optional sign
+/// and at least one digit. The magnitude accumulates with saturation and
+/// is truncated to `i32`, as a `%d` store does.
+fn parse_sscanf_int(bytes: &[u8], pos: &mut usize) -> Option<i32> {
+    while bytes.get(*pos).is_some_and(|b| b.is_ascii_whitespace()) {
+        *pos += 1;
+    }
+    let negative = match bytes.get(*pos) {
+        Some(b'-') => {
+            *pos += 1;
+            true
+        }
+        Some(b'+') => {
+            *pos += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut magnitude: u64 = 0;
+    let mut seen_digit = false;
+    while let Some(byte @ b'0'..=b'9') = bytes.get(*pos) {
+        seen_digit = true;
+        magnitude = magnitude
+            .saturating_mul(10)
+            .saturating_add(u64::from(byte - b'0'));
+        *pos += 1;
+    }
+    if !seen_digit {
+        return None;
+    }
+    let bits = if negative { magnitude.wrapping_neg() } else { magnitude };
+    Some(bits as u32 as i32)
 }
 
 /// Names selected by the filters/excludes, in registry order:
@@ -608,17 +732,111 @@ pub fn select_test_indices(names: &[&str], options: &RunnerOptions) -> Vec<usize
         .collect()
 }
 
-/// `<name> <ms>` lines (`--times` output): later lines overwrite earlier
-/// ones, a trailing unpaired word is dropped, as with `in >> name >> ms`.
+/// `<name> <ms>` lines (`--times` output), read exactly like the C++
+/// `while (in >> name >> ms) weight[name] = ms;` loop in `shardOf`:
+///
+/// * later lines overwrite earlier ones and a trailing unpaired name is
+///   dropped;
+/// * the first failed `>> ms` extraction ends the loop: that name is not
+///   inserted and nothing after it is read (`a 10 b xyz c 5` keeps only
+///   `a`);
+/// * `>> double` consumes the longest numeric prefix and leaves the rest
+///   in the stream, so `12abc` reads as `12` with `abc` the next name
+///   (and `0x10` as `0` with `x10` the next name);
+/// * an exponent with no digits (`1e`, `1e+`) fails the whole extraction
+///   rather than leaving the `e` behind, as does a finite literal that
+///   overflows `f64` (`1e999`); underflow to zero (`1e-999`) is fine;
+/// * `inf`/`nan` words fail the extraction in libstdc++'s `num_get`.
 pub fn parse_weights(text: &str) -> std::collections::BTreeMap<String, f64> {
-    let mut words = text.split_whitespace();
+    let bytes = text.as_bytes();
+    let mut pos = 0;
     let mut weights = std::collections::BTreeMap::new();
-    while let (Some(name), Some(ms)) = (words.next(), words.next()) {
-        if let Ok(ms) = ms.parse() {
-            weights.insert(name.to_owned(), ms);
+    loop {
+        skip_c_space(bytes, &mut pos);
+        let name_start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
         }
+        if name_start == pos {
+            break;
+        }
+        let name = &text[name_start..pos];
+        skip_c_space(bytes, &mut pos);
+        let Some(ms) = scan_stream_double(bytes, &mut pos) else {
+            break;
+        };
+        weights.insert(name.to_owned(), ms);
     }
     weights
+}
+
+/// Read a `--weights` file the way `shardOf` does: the `ifstream` is
+/// opened inside `shardOf`, so a file that cannot be read at all (the
+/// common case: no `--weights` file was ever written) leaves the weight
+/// map empty and sharding falls back to index modulo shards. A readable
+/// file goes through [`parse_weights`].
+pub fn read_weights_file(
+    path: &Path,
+) -> std::collections::BTreeMap<String, f64> {
+    match fs::read(path) {
+        Ok(bytes) => parse_weights(&String::from_utf8_lossy(&bytes)),
+        Err(_) => std::collections::BTreeMap::new(),
+    }
+}
+
+fn skip_c_space(bytes: &[u8], pos: &mut usize) {
+    while bytes.get(*pos).is_some_and(|b| b.is_ascii_whitespace()) {
+        *pos += 1;
+    }
+}
+
+/// One `>> double` extraction at `pos`, in the `num_get` shape the weights
+/// loop relies on: an optional sign, mantissa digits with at most one dot
+/// (at least one digit overall), and an optional exponent that must carry
+/// digits. On failure `pos` is left wherever the scan stopped; the caller
+/// treats any failure as the end of the stream. Only the consumed prefix
+/// is parsed, so a finite literal that overflows `f64` fails (the C++
+/// extraction sets `failbit`), while underflow to zero succeeds.
+fn scan_stream_double(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+    let start = *pos;
+    if matches!(bytes.get(*pos), Some(b'-' | b'+')) {
+        *pos += 1;
+    }
+    let mut digits = 0;
+    while bytes.get(*pos).is_some_and(|b| b.is_ascii_digit()) {
+        *pos += 1;
+        digits += 1;
+    }
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        while bytes.get(*pos).is_some_and(|b| b.is_ascii_digit()) {
+            *pos += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        let mut next = *pos + 1;
+        if matches!(bytes.get(next), Some(b'-' | b'+')) {
+            next += 1;
+        }
+        let exponent_start = next;
+        while bytes.get(next).is_some_and(|b| b.is_ascii_digit()) {
+            next += 1;
+        }
+        if next == exponent_start {
+            return None; // (a bare exponent fails the whole extraction)
+        }
+        *pos = next;
+    }
+    let prefix = std::str::from_utf8(&bytes[start..*pos]).ok()?;
+    let value: f64 = prefix.parse().ok()?;
+    if value.is_infinite() {
+        return None; // (finite digits, out of `f64` range: `failbit` set)
+    }
+    Some(value)
 }
 
 /// Port of `shardOf`: indices into `names` (the selected list) belonging to
@@ -655,6 +873,17 @@ pub fn shard_of(
         }
     }
     (0..names.len()).filter(|&k| owner[k] == options.shard).collect()
+}
+
+/// The `--list` output for `names`: one test name per line, exactly as
+/// the C++ runner prints the selected shard (`printf("%s\n", name)`).
+pub fn format_list_output(names: &[&str]) -> String {
+    let mut out = String::new();
+    for name in names {
+        out.push_str(name);
+        out.push('\n');
+    }
+    out
 }
 
 /// Selected test names for one shard, in registry order.
@@ -992,6 +1221,20 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         }
         let options = parse_runner_options(&cli_args(&["--shard", "3/3"]), None).unwrap();
         assert_eq!((options.shard, options.shards), (2, 3));
+        // The C++ `sscanf("%d/%d%c")` shape: each `%d` skips leading
+        // whitespace and takes a sign, the `/` must follow immediately,
+        // and any trailing character (the `%c`) sinks the parse.
+        for (spec, want) in [(" 1/2", (0, 2)), ("1/ 2", (0, 2)), ("+1/+2", (0, 2)), ("01/02", (0, 2))] {
+            let options = parse_runner_options(&cli_args(&["--shard", spec]), None).unwrap();
+            assert_eq!((options.shard, options.shards), want, "{spec}");
+        }
+        for spec in ["1 /2", "1/2 ", "1/2/3", " /2", "1/"] {
+            assert_eq!(
+                parse_runner_options(&cli_args(&["--shard", spec]), None),
+                Err(format!("lynx_tests: --shard wants i/n with 1 <= i <= n, not {spec}")),
+                "{spec}"
+            );
+        }
     }
 
     #[test]
@@ -1021,6 +1264,32 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(weights["slow_test"], 99.0);
         assert_eq!(weights["fast_test"], 3.0);
         assert!(parse_weights("").is_empty());
+    }
+
+    // The C++ loop is `while (in >> name >> ms)`, so a failed `>> ms`
+    // ends the read: the pair is dropped and the rest of the file with it.
+    #[test]
+    fn weights_stop_at_the_first_failed_extraction() {
+        assert_eq!(parse_weights("a 10 b xyz c 5"), [( "a".to_owned(), 10.0)].into());
+        assert!(parse_weights("a 1e999 b 5").is_empty(), "overflow sets failbit");
+        assert!(parse_weights("a 1e b 5").is_empty(), "a bare exponent fails");
+        assert!(parse_weights("a 1e+ b 5").is_empty());
+        assert!(parse_weights("a inf b 5").is_empty(), "num_get rejects inf");
+        assert!(parse_weights("a . b 5").is_empty());
+        // ...but underflow to zero is a successful extraction.
+        assert_eq!(parse_weights("a 1e-999 b 5")["a"], 0.0);
+    }
+
+    // `>> double` leaves the rest of the token in the stream, where the
+    // next `>> name` picks it up (`12abc` -> 12, then name `abc`).
+    #[test]
+    fn weights_consume_only_the_numeric_prefix() {
+        assert_eq!(parse_weights("a 12abc 5"), [("a".to_owned(), 12.0), ("abc".to_owned(), 5.0)].into());
+        assert_eq!(parse_weights("a 1..2 5")["a"], 1.0);
+        assert_eq!(parse_weights("a 1..2 5")[".2"], 5.0);
+        assert_eq!(parse_weights("a .5e2x 5")["a"], 50.0);
+        assert_eq!(parse_weights("a .5e2x 5")["x"], 5.0);
+        assert_eq!(parse_weights("a +.5 b -3")["b"], -3.0);
     }
 
     #[test]
@@ -1121,6 +1390,72 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(cargo_filter(&RunnerOptions::default()), None);
     }
 
+    // C++ `splitCommas("")` and `splitCommas(",")` are both empty, and
+    // `any_of` over an empty group is false: `--filter ""` runs nothing.
+    // Cargo gets the impossible-substring sentinel instead of the whole
+    // crate, while the oracle still receives the real empty `--filter`.
+    #[test]
+    fn empty_filter_group_matches_nothing_like_the_cpp_runner() {
+        let names = ["gap169k_picker_selection_like_fl", "other_case"];
+        for spec in ["", ","] {
+            let options = parse_runner_options(&cli_args(&["--filter", spec]), None).unwrap();
+            assert_eq!(options.filters, [Vec::<String>::new()], "{spec:?}");
+            assert!(select_test_indices(&names, &options).is_empty(), "{spec:?}");
+            assert_eq!(cargo_filter(&options).as_deref(), Some(NO_MATCH_FILTER), "{spec:?}");
+            assert_eq!(legacy_filter(&options), None, "{spec:?}");
+            assert_eq!(runner_args(&options), ["--filter".to_owned(), String::new()], "{spec:?}");
+        }
+        // An empty group sinks the whole selection even beside a good one.
+        let options = parse_runner_options(&cli_args(&["--filter", "picker", "--filter", ""]), None).unwrap();
+        assert!(select_test_indices(&names, &options).is_empty());
+        assert_eq!(cargo_filter(&options).as_deref(), Some(NO_MATCH_FILTER));
+        // LYNX_TEST="" is a group holding one empty part, not an empty
+        // group: `strstr(name, "")` always hits, so everything matches.
+        let options = parse_runner_options(&cli_args(&[]), Some("")).unwrap();
+        assert_eq!(select_test_indices(&names, &options), [0, 1]);
+        assert_eq!(cargo_filter(&options), None);
+    }
+
+    #[test]
+    fn weights_file_reads_like_shard_of_and_missing_is_empty() {
+        let dir = TempDir::new();
+        let missing = dir.path().join("no-such-weights.txt");
+        assert!(read_weights_file(&missing).is_empty());
+        // A directory cannot be extracted from either.
+        assert!(read_weights_file(dir.path()).is_empty());
+
+        let path = dir.path().join("weights.txt");
+        fs::write(&path, "t0 100\nt1 90\nt2 80\nt3 70\nt4 60\nt5 50\n").unwrap();
+        let weights = read_weights_file(&path);
+        let names = ["t0", "t1", "t2", "t3", "t4", "t5"];
+        let mut options = RunnerOptions::new();
+        options.shards = 3;
+        options.shard = 2;
+        assert_eq!(
+            selected_tests(&names, &options, &weights),
+            ["t2", "t3"],
+            "file weights balance longest-first, as in shardOf"
+        );
+        // With no readable weights file the same shard is index modulo 3.
+        let no_weights = read_weights_file(&missing);
+        assert_eq!(selected_tests(&names, &options, &no_weights), ["t2", "t5"]);
+    }
+
+    #[test]
+    fn list_output_is_one_name_per_line_and_round_trips() {
+        let names = ["gap169k_picker_selection_like_fl", "gap190og_crop_clip_keeps_only_the_loop"];
+        let text = format_list_output(&names);
+        assert_eq!(
+            text,
+            "gap169k_picker_selection_like_fl\ngap190og_crop_clip_keeps_only_the_loop\n"
+        );
+        assert_eq!(format_list_output(&[]), "");
+        let parsed = parse_cpp_run_output(&text);
+        let parsed_names: Vec<&str> = parsed.tests.iter().map(|test| test.name.as_str()).collect();
+        assert_eq!(parsed_names, names);
+        assert!(parsed.tests.iter().all(|test| test.time_ms.is_none() && test.failures.is_empty()));
+    }
+
     #[test]
     fn summary_shows_runner_options_when_set() {
         let mut record = RunRecord {
@@ -1219,6 +1554,74 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert!(!footer.contains(" s  t4\n"), "{footer}");
     }
 
+    // The C++ `main` print loop (tests/tests.cpp): name line, FAILED
+    // lines, `  time %.0f ms`, slowest footer, checks line. The `%.0f`
+    // time line rounds half-to-even (12.5 -> "12"), unlike the --times
+    // file's llround (12.5 -> 13, see format_times_file).
+    #[test]
+    fn cpp_run_output_reproduces_the_main_print_loop() {
+        let tests = [
+            CppTestOutcome {
+                name: "gap169k_picker_selection_like_fl".into(),
+                failures: vec!["tests/Gap169kTests.inc:42: s.items == expected".into()],
+                time_ms: Some(12.5),
+            },
+            CppTestOutcome {
+                name: "gap190og_crop_clip_keeps_only_the_loop".into(),
+                failures: Vec::new(),
+                time_ms: Some(3.0),
+            },
+        ];
+        let text = format_cpp_run_output(&tests, 7, 1, &RunnerOptions::default());
+        assert_eq!(
+            text,
+            "gap169k_picker_selection_like_fl\n\
+             \u{20} FAILED tests/Gap169kTests.inc:42: s.items == expected\n\
+             \u{20} time 12 ms\n\
+             gap190og_crop_clip_keeps_only_the_loop\n\
+             \u{20} time 3 ms\n\
+             \n\
+             \u{20} 2 tests in 0.0 s; slowest:\n\
+             \u{20}      0.0 s  gap169k_picker_selection_like_fl\n\
+             \u{20}      0.0 s  gap190og_crop_clip_keeps_only_the_loop\n\
+             \n\
+             7 checks, 1 failures\n"
+        );
+    }
+
+    #[test]
+    fn cpp_run_output_round_trips_and_honours_no_times() {
+        let tests = [
+            CppTestOutcome { name: "alpha_test".into(), failures: Vec::new(), time_ms: Some(2000.0) },
+            CppTestOutcome {
+                name: "beta_test".into(),
+                failures: vec!["tests/tests.cpp:1: cond".into()],
+                time_ms: Some(1000.0),
+            },
+        ];
+        let text = format_cpp_run_output(&tests, 9, 1, &RunnerOptions::default());
+        let parsed = parse_cpp_run_output(&text);
+        assert_eq!(parsed.tests, tests);
+        assert_eq!((parsed.checks, parsed.failures), (Some(9), Some(1)));
+        assert_eq!(parsed.footer_tests, Some(2));
+        assert_eq!(parsed.slowest.len(), 2);
+
+        // --no-times: no time lines and no footer, checks line remains.
+        let mut no_times = RunnerOptions::default();
+        no_times.times = false;
+        let text = format_cpp_run_output(&tests, 9, 1, &no_times);
+        assert!(!text.contains("time ") && !text.contains("slowest"), "{text}");
+        assert!(text.ends_with("\n9 checks, 1 failures\n"), "{text}");
+        let parsed = parse_cpp_run_output(&text);
+        assert!(parsed.tests.iter().all(|test| test.time_ms.is_none()));
+
+        // No tests ran: just the checks line, blank-line led as printed.
+        assert_eq!(
+            format_cpp_run_output(&[], 0, 0, &RunnerOptions::default()),
+            "\n0 checks, 0 failures\n"
+        );
+    }
+
     #[test]
     fn slowest_footer_round_trips_through_the_cpp_parser() {
         let timings = [timing("alpha_test", 2000.0), timing("beta_test", 1000.0), timing("gamma_test", 500.0)];
@@ -1279,6 +1682,45 @@ gap190og_crop_clip_keeps_only_the_loop\n\
         let summary = fs::read_to_string(dir.path().join("summary.md")).unwrap();
         assert!(summary.contains("2 tests in 0.0 s; slowest:"), "{summary}");
         assert!(summary.contains("gap169k_picker_selection_like_fl"), "{summary}");
+    }
+
+    // With --no-times the oracle output has no `time` lines to parse,
+    // but the C++ runner writes the --times file itself from its `took`
+    // list either way. `store` must not clobber that file with the empty
+    // parsed form; only a missing file gets the empty parsed form.
+    #[test]
+    fn store_preserves_the_oracle_times_file_under_no_times() {
+        let dir = TempDir::new();
+        let times_path = dir.path().join("times.txt");
+        fs::write(&times_path, "gap169k_picker_selection_like_fl 12\n").unwrap();
+        let mut record = RunRecord {
+            filter: String::new(),
+            options: parse_runner_options(
+                &cli_args(&["--no-times", "--times", times_path.to_str().unwrap()]),
+                None,
+            )
+            .unwrap(),
+            crate_name: "lynx-parity".into(),
+            oracle: result("./oracle.sh", true, 0),
+            rust: result("cargo", true, 0),
+        };
+        record.oracle.stdout = "gap169k_picker_selection_like_fl\n\n2 checks, 0 failures\n".into();
+        store(&record, dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&times_path).unwrap(),
+            "gap169k_picker_selection_like_fl 12\n",
+            "the oracle's own --times file survives --no-times"
+        );
+
+        // No oracle-written file: the parsed (timeless) form is written.
+        let fresh = dir.path().join("fresh-times.txt");
+        record.options = parse_runner_options(
+            &cli_args(&["--no-times", "--times", fresh.to_str().unwrap()]),
+            None,
+        )
+        .unwrap();
+        store(&record, dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "");
     }
 
     #[cfg(unix)]

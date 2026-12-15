@@ -69,7 +69,14 @@ engines are in this workspace, and the shared `AudioProcessorHost` the entries a
 - `bank/slayer.rs` — `src/core/SlayerBank.cpp` in full: the 18 FL Slayer presets on the version-1 29-integer state
   layout clamped to `PARAM_MAX`, and the state reader's version-0 (28 integers) and version-1 forms.
 - `bank/transistor_bass.rs` — `src/core/TransistorBassBank.cpp` in full: the 23 Transistor Bass presets (42 patch
-  floats, engine variant, and the two sequence presets' 16 steps).
+  floats, engine variant, and the two sequence presets' 16 steps), written with the engine's own state writer
+  (`transistorBassWriteState`, patch 60 renamed to the preset) and its front-end: the §2.2 parser behind
+  `state_usable` / `oversampling_of`, `param_offset`, the shown program (`program_info` / `select_program`), the
+  128-name bank with patch READ/WRITE (`bank_info` / `read_patch` / `write_patch`), renames, the sequence and
+  program-row parameters with the version-0 accent byte (`param_value` / `set_param_value`, `clear_sequence`,
+  `shift_sequence`), `sequence_notes` (the Copy-as-MIDI export) and `flm_state` / `is_flm` for FLM's module.
+  The voice engine is not in this workspace, so the front-end lives here as with SimSynth and Granulizer. This
+  replaces the earlier invented "SSLF" data form, which no engine reader could read.
 - `bank/beep_map.rs` — `src/core/BeepMapBank.cpp` in full: the 21 BeepMap presets, each drawing its picture
   (harmonics or log-scale notes) and encoding version 0, the 15 settings and a bottom-up 24-bit BMP stream.
 - `bank/fruit_kick.rs` — `src/core/DrumBanks.cpp`'s Fruit Kick bank and the Fruit Kick part of
@@ -139,7 +146,12 @@ Every file has a Rust home:
 
 ## Tests
 
-`cargo test -p lynx-plugin-c` → 176 passing. The Ogun bank adds 7 tests (every preset applies and reads back its
+`cargo test -p lynx-plugin-c` → 186 passing. The Transistor Bass front-end adds 7 tests (the writer/parser round
+trip at both oversamplings, the shared sequence following its key, renames keeping every value, READ/WRITE and
+the edited flag, the sequence parameters on version-0 and version-1 states including the accent byte, CLEAR and
+octave shift, the sequence-as-notes laws, and the FLM patch); the ARA host adds 2 (`ara_plugins` filtering and
+natural sort, `is_ara_instrument` recognition); the CLAP entry adds 1 (the extension dispatch, the params table
+and its value/text accessors, the GUI api rules). The Ogun bank adds 7 tests (every preset applies and reads back its
 parameter table, Iron Bell's design and trim, the neutral patch from `tests/Sytrus288_190suTests.inc`'s `ogunP`,
 the Impulse map, Autogun's +12 dB and sample-path rule, the delay and envelope switches, and both registrations);
 the Harmor bank adds 7 (every preset applies and reads back its table, both parts of Two Layers, the part layout,
@@ -165,7 +177,8 @@ one completeness test registers every factory in `LynxBankList.inc` and checks t
   and instrument sample-rate changes, plus audio access, content readers, model updates and playback requests. One
   end-to-end test walks sync → move → remove → tempo change → leave ARA and checks the in-memory model (regions,
   renderer sets, prepared state, maps, balanced edits) after each step.
-- CLAP: descriptors and features, events, pending parameters, audio routing, ports, transport, factory and entry.
+- CLAP: descriptors and features, events, pending parameters, audio routing, ports (with their flags and the
+  note port's dialects), the extension dispatch and the params/GUI tables, transport, factory and entry.
 - VST3 / LV2 entries and LV2 URIs.
 - DX10, BassDrum, DrumSynth, Morphine, PoiZone, BeepMap, Fruit Kick, FL Keys, Harmless and Toxic banks: every preset
   applies and reads back its parameter table, names are unique, a known preset's values are checked, and the

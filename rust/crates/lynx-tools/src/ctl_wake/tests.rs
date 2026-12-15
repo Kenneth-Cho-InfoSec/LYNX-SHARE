@@ -526,3 +526,381 @@ fn move_in_control_reads_sets_and_renders() {
     d.model_params.clear();
     assert_eq!(move_in_control(&control(None), &mut d, |_| 0.0), -300.0);
 }
+
+// --- hintsFor: expected values from a C++ probe compiled against tools/CtlWake.h (the probe's
+// controls were ctlaudit::editorControls of a fresh channel per engine; here the controls are
+// the synthetic name/index list those editor lists resolve the hints' sets through, in
+// hints_names.tsv, plus the apply-only names).
+
+const HINT_KINDS: &[(InstrumentKind, &str)] = &[
+    (InstrumentKind::Harmor, "harmor"),
+    (InstrumentKind::Ogun, "ogun"),
+    (InstrumentKind::Kepler, "kepler"),
+    (InstrumentKind::Slayer, "slayer"),
+    (InstrumentKind::Sawer, "sawer"),
+    (InstrumentKind::Toxic, "toxic"),
+    (InstrumentKind::Transistorbass, "transistorbass"),
+    (InstrumentKind::Drumaxx, "drumaxx"),
+    (InstrumentKind::KeplerExo, "keplerExo"),
+    (InstrumentKind::Sytrus, "sytrus"),
+    (InstrumentKind::Poizone, "poizone"),
+    (InstrumentKind::Granulizer, "granulizer"),
+    (InstrumentKind::Morphine, "morphine"),
+    (InstrumentKind::PocketSuperSaw, "pocketSuperSaw"),
+    (InstrumentKind::Tetra, "tetra"),
+    (InstrumentKind::Helix, "helix"),
+    (InstrumentKind::Braid, "braid"),
+    (InstrumentKind::Synth, "synth"),
+];
+
+fn hint_controls(probe_name: &str) -> Vec<Control> {
+    let mut out: Vec<Control> = Vec::new();
+    let push = |name: &str, index: i32, out: &mut Vec<Control>| {
+        if !out.iter().any(|c: &Control| c.name == name) {
+            out.push(Control {
+                index,
+                name: name.to_string(),
+                ..Default::default()
+            });
+        }
+    };
+    for line in include_str!("hints_names.tsv").lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() == 3 && f[0] == probe_name {
+            push(f[2], f[1].parse().unwrap(), &mut out);
+        }
+    }
+    // the apply-only names (the probe's editor lists carry them; no set names them)
+    let mut next = 20_000i32;
+    let mut extra = |name: String, out: &mut Vec<Control>| {
+        if !out.iter().any(|c| c.name == name) {
+            out.push(Control {
+                index: next,
+                name,
+                ..Default::default()
+            });
+            next += 1;
+        }
+    };
+    match probe_name {
+        "sawer" => {
+            for k in 1..=6 {
+                for part in ["source", "amount", "destination"] {
+                    extra(format!("Mod {k} {part}"), &mut out);
+                }
+            }
+        }
+        "transistorbass" => {
+            for i in 1..=16 {
+                for part in ["gate", "note", "accent"] {
+                    extra(format!("Step {i} {part}"), &mut out);
+                }
+            }
+        }
+        "toxic" => {
+            for i in 3..=64 {
+                extra(format!("Seq step {i}"), &mut out);
+            }
+            for k in 1..=8 {
+                for part in ["source", "destination", "amount"] {
+                    extra(format!("Mod {k} {part}"), &mut out);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[test]
+fn hints_for_matches_cpp_probe() {
+    let mut dump = String::new();
+    for &(kind, name) in HINT_KINDS {
+        let controls = hint_controls(name);
+        let hints = hints_for(kind, &controls, Some("/factory"));
+        dump += &format!("KIND {name} hints={}\n", hints.len());
+        for (i, h) in hints.iter().enumerate() {
+            dump += &format!(
+                "H {name} {i} note=\"{}\" pat=\"{}\" scope=\"{}\" apply={} sets=",
+                h.note,
+                h.pattern,
+                h.scope,
+                if h.apply.is_some() { 1 } else { 0 }
+            );
+            for &(idx, v) in &h.sets {
+                dump += &format!("[{idx}]={:08x}", v.to_bits());
+            }
+            dump += "\n";
+        }
+    }
+    assert_eq!(dump, include_str!("hints_expected.txt"));
+}
+
+#[test]
+fn hints_for_without_controls_keeps_pattern_hints() {
+    // named() keeps a hint with a pattern even when no set resolves
+    let ogun = hints_for(InstrumentKind::Ogun, &[], None);
+    assert_eq!(ogun.len(), 1);
+    assert_eq!(ogun[0].pattern, "pat:bpm");
+    assert!(ogun[0].sets.is_empty());
+    // no pattern and no sets: dropped
+    assert!(hints_for(InstrumentKind::Slayer, &[], None).is_empty());
+    assert!(hints_for(InstrumentKind::Synth, &[], None).is_empty());
+    assert_eq!(hints_for(InstrumentKind::Harmor, &[], None).len(), 1);
+}
+
+fn rec_control(name: &str, index: usize, low: f32, high: f32) -> Control {
+    use std::sync::Arc;
+    use lynx_core::song::channel::ChannelDef;
+    Control {
+        index: index as i32,
+        name: name.to_string(),
+        low,
+        high,
+        get: Some(Arc::new(move |d: &ChannelDef| {
+            d.model_params.get(index).copied()
+        })),
+        set: Some(Arc::new(move |d: &mut ChannelDef, v| {
+            if index >= d.model_params.len() {
+                d.model_params.resize(index + 1, 0.0);
+            }
+            d.model_params[index] = v;
+            true
+        })),
+        automatable: true,
+    }
+}
+
+fn hint_by_note<'a>(hints: &'a [Hint], note: &str) -> &'a Hint {
+    hints.iter().find(|h| h.note == note).unwrap_or_else(|| panic!("no hint {note:?}"))
+}
+
+#[test]
+fn hints_for_apply_toxic_sequencer_and_mod_slot() {
+    use lynx_core::song::channel::ChannelDef;
+    let mut controls = vec![rec_control("Seq play", 0, 0.0, 1.0)];
+    for i in 1..=64 {
+        controls.push(rec_control(&format!("Seq step {i}"), i, 0.0, 1.0));
+    }
+    let hints = hints_for(InstrumentKind::Toxic, &controls, None);
+    let mut d = ChannelDef::default();
+    d.model_params = vec![0.0; 65];
+    hint_by_note(&hints, "the sequencer playing 64 rising steps").apply(&mut d);
+    assert_eq!(d.model_params[0], 1.0);
+    assert_eq!(d.model_params[1], 31.0 / 50.0);
+    assert_eq!(d.model_params[64], 34.0 / 50.0);
+
+    let controls = vec![
+        rec_control("Mod 1 source", 0, 0.0, 127.0),
+        rec_control("Mod 1 destination", 1, 0.0, 127.0),
+        rec_control("Mod 1 amount", 2, 0.0, 1.0),
+        rec_control("Cutoff", 3, 0.0, 1.0),
+        rec_control("LFO 1 speed", 4, 0.0, 1.0),
+        rec_control("Resonance", 5, 0.0, 1.0),
+    ];
+    let hints = hints_for(InstrumentKind::Toxic, &controls, None);
+    let mut d = ChannelDef::default();
+    d.model_params = vec![0.0; 6];
+    hint_by_note(&hints, "Mod 1: LFO 1 on the cutoff").apply(&mut d);
+    assert_eq!(d.model_params, vec![2.0, 16.0, 1.0, 0.3, 0.5, 0.0]);
+}
+
+#[test]
+fn hints_for_apply_sawer_mod_slot() {
+    use lynx_core::song::channel::ChannelDef;
+    let controls = vec![
+        rec_control("Mod 3 amount", 0, 0.0, 1.0),
+        rec_control("Mod 3 destination", 1, 0.0, 127.0),
+        rec_control("Mod 3 source", 2, 0.0, 127.0),
+    ];
+    let hints = hints_for(InstrumentKind::Sawer, &controls, None);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].note, "Mod 3: velocity to the cutoff at full amount");
+    let mut d = ChannelDef::default();
+    d.model_params = vec![0.0; 3];
+    hints[0].apply(&mut d);
+    assert_eq!(d.model_params, vec![1.0, 27.0, 1.0]); // amount, destination, source
+}
+
+#[test]
+fn hints_for_apply_tetra_user_wave_matches_cpp() {
+    use lynx_core::song::channel::ChannelDef;
+    let controls = hint_controls("tetra");
+    let hints = hints_for(InstrumentKind::Tetra, &controls, None);
+    let mut d = ChannelDef::default();
+    hint_by_note(&hints, "every operator on, its user wave a saw").apply(&mut d);
+    // C++ probe: size=452 harm0=1 harm1=0x1p-1 harm63=0x1p-6 (harmonicsBase 196), alg=0, vol=0x1.013798p-2
+    assert_eq!(d.model_params.len(), 452);
+    assert_eq!(d.model_params[196], 1.0);
+    assert_eq!(d.model_params[197], 0.5);
+    assert_eq!(d.model_params[196 + 63], 1.0 / 64.0);
+    assert_eq!(d.model_params[3 * 64 + 196 + 63], 1.0 / 64.0);
+    assert_eq!(d.model_params[116], 0.0); // algorithm
+    assert_eq!(d.model_params[117], 0.251188643f32); // volume
+    assert_eq!(d.model_params[30], 0.00031622799f32); // operator B level: the -70 dB floor
+}
+
+#[test]
+fn hints_for_apply_helix_routed_and_samples_match_cpp() {
+    use lynx_core::song::channel::ChannelDef;
+    use lynx_core_g::wavetable as wt;
+    let controls = hint_controls("helix");
+    let hints = hints_for(InstrumentKind::Helix, &controls, None);
+
+    let mut d = ChannelDef::default();
+    hint_by_note(&hints, "Env 2 slow and shaped, on oscillator 1's pitch and filter 1").apply(&mut d);
+    // C++ probe: size=2157, both cells routed (0.3 / 0.5)
+    assert_eq!(d.model_params.len(), wt::STATE_SIZE as usize);
+    assert_eq!(d.model_params[wt::matrix_index(wt::tgt::OSC_PITCH, wt::src::ENV2) as usize], 0.3f32);
+    assert_eq!(d.model_params[wt::matrix_index(wt::tgt::FILTER_FREQ, wt::src::ENV2) as usize], 0.5f32);
+
+    // C++ probe: sample ps=26489, first bytes 484c58320100534d504c6b6700000000
+    let mut d = ChannelDef::default();
+    hint_by_note(&hints, "Helix+ 2: the sample on (a falling tone)").apply(&mut d);
+    let st = d.plugin_state.as_slice();
+    assert_eq!(st.len(), 26489);
+    assert_eq!(&st[..16], b"HLX2\x01\x00SMPLk\x67\x00\x00\x00\x00");
+
+    // C++ probe: rich ps=35309, first bytes 484c58320100534d504cdf8900000000
+    let mut d = ChannelDef::default();
+    hint_by_note(&hints, "Helix 3: the spectral oscillator on (a rich falling tone), a band of four partials")
+        .apply(&mut d);
+    let st = d.plugin_state.as_slice();
+    assert_eq!(st.len(), 35309);
+    assert_eq!(&st[..16], b"HLX2\x01\x00SMPL\xdf\x89\x00\x00\x00\x00");
+}
+
+#[test]
+fn hints_for_apply_braid_mod_cells_match_cpp() {
+    use lynx_core::song::channel::ChannelDef;
+    let controls = hint_controls("braid");
+    let hints = hints_for(InstrumentKind::Braid, &controls, None);
+    let mut d = ChannelDef::default();
+    hint_by_note(&hints, "A mod envelope slow and shaped, on its filter and pitch").apply(&mut d);
+    // C++ probe: size=1074, filter cell 0x1.333334p-1 (0.6), pitch cell 0x1.333334p-2 (0.3)
+    assert_eq!(d.model_params.len(), 1074);
+    let m = lynx_formats::als_devices::braid_matrix_index;
+    assert_eq!(d.model_params[m(5, 1)], 0.6f32);
+    assert_eq!(d.model_params[m(1, 1)], 0.3f32);
+    // the defaults the grow filled from (C++ braidDefaults spot values)
+    let def: Vec<f32> = lynx_formats::als_devices::braid_defaults().iter().map(|v| *v as f32).collect();
+    assert_eq!(def[m(1, 12)], 0.14583333f32); // pitch <- pitch bend
+    assert_eq!(def[m(24, 10)], 0.5f32); // volume <- velocity
+}
+
+#[test]
+fn hints_for_apply_granulizer_and_noop_states() {
+    use lynx_core::song::channel::ChannelDef;
+    let hints = hints_for(InstrumentKind::Granulizer, &[], None);
+    let mut d = ChannelDef::default();
+    hints[0].apply(&mut d);
+    assert_eq!(d.sampler.stretch_beats, 4.0);
+
+    // harmor part B / morphine noise on states that do not parse: no-ops, no panic
+    let mut d = ChannelDef::default();
+    hints_for(InstrumentKind::Harmor, &[], None)[0].apply(&mut d);
+    assert!(d.plugin_state.is_empty());
+    hints_for(InstrumentKind::Morphine, &[], Some("/factory"))[0].apply(&mut d);
+    assert!(d.plugin_state.is_empty());
+    assert!(d.sample_path.is_empty());
+    // no factory root (the null flAccess): also a no-op
+    hints_for(InstrumentKind::Morphine, &[], None)[0].apply(&mut d);
+    assert!(d.sample_path.is_empty());
+}
+
+fn tb_state() -> Vec<u8> {
+    // the C++ probe's synthetic state (wrapper 1, engine chunk, version 1) — program at byte 30
+    fn p32(b: &mut Vec<u8>, v: i32) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn pu32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn pu64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn pi16(b: &mut Vec<u8>, v: i16) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn pf32(b: &mut Vec<u8>, v: f32) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn pf64(b: &mut Vec<u8>, v: f64) { b.extend_from_slice(&v.to_le_bytes()); }
+    fn pstr(b: &mut Vec<u8>, s: &str) {
+        p32(b, s.len() as i32 + 1);
+        b.extend_from_slice(s.as_bytes());
+        b.push(0);
+    }
+    let mut body: Vec<u8> = Vec::new();
+    pi16(&mut body, 1);
+    p32(&mut body, 3);
+    p32(&mut body, 4);
+    body.push(0);
+    for k in 0..128 {
+        pi16(&mut body, 0);
+        pstr(&mut body, "p");
+        p32(&mut body, k % 128);
+        p32(&mut body, k % 128);
+        p32(&mut body, 0);
+    }
+    for _ in 0..128 {
+        for _ in 0..2 {
+            pstr(&mut body, "n");
+            for _ in 0..100 {
+                pf32(&mut body, 0.5);
+            }
+        }
+    }
+    for _ in 0..128 {
+        pi16(&mut body, 0);
+        pstr(&mut body, "s");
+        pi16(&mut body, 0);
+        p32(&mut body, 16);
+        for _ in 0..32 {
+            pi16(&mut body, 0);
+            body.push(0);
+            p32(&mut body, 60);
+            body.push(1);
+            pf64(&mut body, 0.25);
+            pf32(&mut body, 0.8);
+        }
+        pf64(&mut body, 125.0);
+        body.push(1);
+        pf64(&mut body, 0.0);
+    }
+    p32(&mut body, 0);
+    let mut payload: Vec<u8> = Vec::new();
+    pu32(&mut payload, 7);
+    pu64(&mut payload, body.len() as u64);
+    payload.extend_from_slice(&body);
+    let mut st: Vec<u8> = Vec::new();
+    pu32(&mut st, 1);
+    pu32(&mut st, 2);
+    pu64(&mut st, payload.len() as u64);
+    st.extend_from_slice(&payload);
+    st
+}
+
+#[test]
+fn hints_for_apply_transistor_bass_program_matches_cpp() {
+    use lynx_core::song::channel::ChannelDef;
+    // C++ probe on this state: programAt = 30, select(60) writes 60 at 30 and 34; truncated: refused
+    let mut controls = vec![rec_control("Sequencer", 0, 0.0, 1.0)];
+    for i in 1..=16 {
+        controls.push(rec_control(&format!("Step {i} gate"), i as usize, 0.0, 1.0));
+        controls.push(rec_control(&format!("Step {i} note"), 100 + i as usize, 0.0, 1.0));
+        controls.push(rec_control(&format!("Step {i} accent"), 200 + i as usize, 0.0, 1.0));
+    }
+    let hints = hints_for(InstrumentKind::Transistorbass, &controls, None);
+    let mut d = ChannelDef::default();
+    d.model_params = vec![0.0; 300];
+    d.plugin_state = tb_state().into();
+    hint_by_note(&hints, "the sequencer on, the edited program's 16 steps gated on rising notes")
+        .apply(&mut d);
+    let st = d.plugin_state.as_slice();
+    assert_eq!(i32::from_le_bytes(st[30..34].try_into().unwrap()), 60);
+    assert_eq!(i32::from_le_bytes(st[34..38].try_into().unwrap()), 60);
+    assert_eq!(d.model_params[0], 1.0); // Sequencer
+    assert_eq!(d.model_params[1], 1.0); // Step 1 gate
+    assert_eq!(d.model_params[101], (1.0f32 / 11.0) * 0.09f32); // Step 1 note, ranged
+
+    // truncated state: the selection is refused, the bytes stay
+    let mut d = ChannelDef::default();
+    d.model_params = vec![0.0; 300];
+    let mut truncated = tb_state();
+    truncated.truncate(truncated.len() - 10);
+    let before = truncated.clone();
+    d.plugin_state = truncated.into();
+    hint_by_note(&hints, "the sequencer on, the note playing the edited program").apply(&mut d);
+    assert_eq!(d.plugin_state.as_slice(), before.as_slice());
+}

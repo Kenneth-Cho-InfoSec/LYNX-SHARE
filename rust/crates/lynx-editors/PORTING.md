@@ -86,6 +86,51 @@ Ported: the pure-logic surface of FL Studio Mobile's GMSynth:
   sine/cosine use f64 where the C++ uses x87 extended precision (at most a float ulp apart). `gms_is_flm` stays
   in `gms.rs`.
 
+## slicexdecksnap.rs (src/core/SlicexDeckSnap.h)
+
+Ported: the deck Snap menu modes (`DeckSnap` grid/regions/samples/zero-crossing/pitch-period, count 5),
+`DeckWave` (mono sum of the channels), `crossesAt`/`nearestCrossing`, the autocorrelation
+`localPitchPeriod` (40 Hz…1 kHz over ~23 ms, every 2nd frame, 0 = no clear pitch) and `snapDeckFrame`
+(regions within 12 px, samples rounded, zero-crossing radius `max(8, 6·px)`, pitch-period rising-crossing
+search with the zero-crossing fallback). Tests are `Livefix190jdATests.inc`'s `livefix190jd_slicex_deck_snap_modes`
+(441 Hz sine, period 100 frames) plus crossing/edge, stereo-sum and fallback edges. The C++ raw pointers
+become slices; a slice shorter than `frames` reads 0 past its end instead of reading out of bounds.
+
+## simplesteps.rs (src/core/SimpleSteps.{h,cpp})
+
+Ported: `kitRows` (a Drums track's kit channels in channel order), `rowKey`/`rowForKey` (BandLab's
+A O F I E J K L), `letterPattern` (A by the track's name, else its first pattern clip; B…H by
+"<track> B"…), `lettersWithPattern`/`letterOf`, `ensureLetter` (made once, empty, as long as A, the
+track's colour), `addLetterClip` (BandLab's overwrite: left part kept, right part goes on with its
+content, covered clips go), `stepCount`/`lengthBars`/`setLengthBars`, `shade`, and `playingStep`
+(song-mode clip position, pattern-mode position). Tests are `Details190lrTests.inc`'s
+`details190lr_drum_machine_rows_letters_and_clips`.
+
+`core/SimpleTracks` has no `lynx-core` port yet, so the two readers this module needs — `kindOf`
+restricted to "is a Drums track?" (audio mode, a valid insert with instruments, no `simplePad` channels)
+and `insertOf` — are ported locally from `SimpleTracks.cpp`, as the other local views above. The C++
+test's drum song is built by hand to the same shape its `addTrack` produces.
+
+## polyedit.rs (src/core/PolyEdit.{h,cpp})
+
+Ported (the pure-logic surface; tests `PolyEdit190lkTests.inc` / `PolyEdit190loTests.inc`):
+
+- the saved model: `Edit` (with `pitchMoves`/`identity`), `Note` (`f0At`, `medianMidi`), `Model`
+  (`edited`, `frameSeconds`), `Detector`/`AnalyseOptions`;
+- the pitch split: `pitchParts` (centre, drift = 2×180 ms smoothing, modulation = 2×35 ms minus drift)
+  and `pitchCurveOf` (drift/modulation scales plus a drawn curve);
+- the engine note order: `analysisIndex` (active notes first, candidates after) and `activeNotes`;
+- the "LXPE" form: `write` (version 2, little-endian, identity edits dropped) and `parse` (versions 1
+  and 2, broken blobs rejected), `stateKey` (FNV-1a) and `sameNotes`;
+- the render cache and prepared-analysis store policies as generic local views (`RenderCache`:
+  6 entries, 2 states per key, ~400 MB, newest always kept, lookup promotes; `PreparedStore`:
+  4 entries / ~256 MB, `take` removes either way and returns the value only on full `notes`
+  equality) — the C++ `renderedFor`/`remember`/`clearCache` and `keepPrepared`/`takePrepared`/
+  `preparedCount`/`clearPrepared` over `SampleData` / `polyphonic::Analysis` payloads.
+
+Absent (not stubbed): everything needing PitchNet's engine and `SampleData`, neither of which has a
+port this crate may use — `analyse`, `toAnalysis`, `render`, `renderNote`, `prepareMasks`.
+
 ## Testing
 
 Pianoroll tests cover edge cases, round-tripped score/event-score (including the real FL 2026.1.7 event-score fixture

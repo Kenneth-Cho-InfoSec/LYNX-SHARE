@@ -310,7 +310,7 @@ const NAME_BYTES: usize = 128;
 const GROUP_BYTES: usize = 64;
 
 /// One reported death (`SandboxDeath`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Death {
     pub plugin: String,
     pub crashed: bool,
@@ -318,6 +318,13 @@ pub struct Death {
     pub group: String,
     /// The only plugin in its process when it died (else the others in it died with it).
     pub alone: bool,
+}
+
+impl Default for Death {
+    /// `SandboxDeath`'s defaults: `alone` is true, the rest empty / false.
+    fn default() -> Self {
+        Self { plugin: String::new(), crashed: false, bits32: false, group: String::new(), alone: true }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -331,7 +338,8 @@ struct DeathSlot {
 
 impl DeathSlot {
     const fn empty() -> Self {
-        Self { name: [0; NAME_BYTES], group: [0; GROUP_BYTES], crashed: false, bits32: false, alone: false }
+        // DeathSlot's default member initializers in the C++ (`alone = true` there too)
+        Self { name: [0; NAME_BYTES], group: [0; GROUP_BYTES], crashed: false, bits32: false, alone: true }
     }
 }
 
@@ -681,6 +689,16 @@ mod tests {
         child.wait().unwrap();
         watch.stop(); // the watcher already returned: the join is immediate
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_default_death_is_alone() {
+        // SandboxDeath (PluginSandbox.h): crashed/bits32 false, alone true, empty strings;
+        // DeathSlot carries the same defaults before any death is recorded into it
+        let death = Death::default();
+        assert!(death.plugin.is_empty() && death.group.is_empty());
+        assert!(!death.crashed && !death.bits32 && death.alone);
+        assert!(DeathSlot::empty().alone);
     }
 
     #[test]

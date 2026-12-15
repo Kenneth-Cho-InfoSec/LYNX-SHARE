@@ -334,6 +334,76 @@ pub fn push_s16le(out: &mut Vec<i16>, data: &[u8], carry: &mut Option<u8>) {
     }
 }
 
+/// The sound tracks' rate (`trackRate`): every decoded track is resampled to it.
+pub const TRACK_RATE: f64 = 48000.0;
+
+/// Which decoder `decodeTrack` uses for a path: the system decoder first (unless the probe came
+/// from ffmpeg), then ffmpeg. `native_track` says the system decoder produced a track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackDecodeSource {
+    /// The file does not exist.
+    NoFile,
+    /// The probe found no audio in the file.
+    NoAudio,
+    /// The system decoder's track.
+    Native,
+    /// The ffmpeg process (also the fallback when the system decoder yields no track).
+    Ffmpeg,
+}
+
+/// The `decodeTrack` decision given the probe of the file.
+pub fn track_decode_source(exists: bool, info_has_audio: bool, backend: &str, native_track: bool) -> TrackDecodeSource {
+    if !exists {
+        return TrackDecodeSource::NoFile;
+    }
+    if !info_has_audio {
+        return TrackDecodeSource::NoAudio;
+    }
+    if backend != "ffmpeg" && native_track {
+        return TrackDecodeSource::Native;
+    }
+    TrackDecodeSource::Ffmpeg
+}
+
+/// The sample count `decodeTrackWithFfmpeg` reserves for a duration: `duration * rate * 2 + 4096`
+/// (0 when the duration is not positive, as the C++ reserve is skipped then).
+pub fn decode_track_reserve(duration: f64) -> usize {
+    if duration > 0.0 {
+        (duration * TRACK_RATE * 2.0) as usize + 4096
+    } else {
+        0
+    }
+}
+
+/// The ffmpeg arguments of `decodeTrackWithFfmpeg`: the sound track as stereo s16le at
+/// [`TRACK_RATE`] on stdout.
+pub fn ffmpeg_decode_track_args(ffmpeg: &str, file: &str) -> Vec<String> {
+    [
+        ffmpeg, "-nostdin", "-v", "quiet", "-i", file, "-vn", "-sn", "-ac", "2", "-ar", "48000", "-f", "s16le", "-",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// Assembles the track `decodeTrackWithFfmpeg` reads from ffmpeg's stdout chunks: s16le samples
+/// stitched across chunk boundaries ([`push_s16le`]), a dangling half frame dropped, and no
+/// track at all when nothing was decoded. `duration` only sizes the reserve.
+pub fn track_from_s16le_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>, duration: f64) -> Option<AudioTrack> {
+    let mut samples = Vec::with_capacity(decode_track_reserve(duration));
+    let mut carry = None;
+    for chunk in chunks {
+        push_s16le(&mut samples, chunk, &mut carry);
+    }
+    if samples.len() % 2 != 0 {
+        samples.pop();
+    }
+    if samples.is_empty() {
+        return None;
+    }
+    Some(AudioTrack { rate: TRACK_RATE, samples })
+}
+
 /// A sound track as a 16-bit stereo PCM WAV (the native branch of `extractAudioToWav`).
 pub fn wav_from_track(track: &AudioTrack) -> Vec<u8> {
     let channels = 2u16;
@@ -1140,6 +1210,47 @@ mod tests {
         push_s16le(&mut out, &[0x03, 0x04, 0x05], &mut carry);
         assert_eq!(out, vec![1, 0x0302, 0x0504]);
         assert_eq!(carry, None);
+    }
+
+    #[test]
+    fn decode_track_decision_args_and_assembly() {
+        // decodeTrack: no file, then no audio, the system decoder unless the probe is ffmpeg's,
+        // and ffmpeg as the fallback when the system yields no track
+        assert_eq!(track_decode_source(false, true, "", true), TrackDecodeSource::NoFile);
+        assert_eq!(track_decode_source(false, false, "ffmpeg", false), TrackDecodeSource::NoFile);
+        assert_eq!(track_decode_source(true, false, "", true), TrackDecodeSource::NoAudio);
+        assert_eq!(track_decode_source(true, true, "Media Foundation", true), TrackDecodeSource::Native);
+        assert_eq!(track_decode_source(true, true, "ffmpeg", true), TrackDecodeSource::Ffmpeg);
+        assert_eq!(track_decode_source(true, true, "", false), TrackDecodeSource::Ffmpeg);
+        assert_eq!(track_decode_source(true, true, "AVFoundation", false), TrackDecodeSource::Ffmpeg);
+
+        // the reserve and the ffmpeg arguments of decodeTrackWithFfmpeg
+        assert_eq!(TRACK_RATE, 48000.0);
+        assert_eq!(decode_track_reserve(0.0), 0);
+        assert_eq!(decode_track_reserve(-3.0), 0);
+        assert_eq!(decode_track_reserve(1.5), (1.5 * 48000.0 * 2.0) as usize + 4096);
+        assert_eq!(
+            ffmpeg_decode_track_args("ffmpeg", "/v/a b.mp4"),
+            vec!["ffmpeg", "-nostdin", "-v", "quiet", "-i", "/v/a b.mp4", "-vn", "-sn", "-ac", "2", "-ar", "48000", "-f", "s16le", "-"]
+        );
+
+        // assembly: a sample split between chunks is stitched, the rate is trackRate
+        let chunks: [&[u8]; 3] = [&[0x01, 0x00, 0x02], &[0x00, 0x03, 0x00, 0x04, 0x00], &[0x05]];
+        let track = track_from_s16le_chunks(chunks, 1.0).expect("a track");
+        assert_eq!(track.rate, TRACK_RATE);
+        assert_eq!(track.samples, vec![1, 2, 3, 4]); // the last byte is a dangling half sample
+        assert!(track.samples.capacity() >= decode_track_reserve(1.0));
+        // a whole number of bytes but half a stereo frame: the stray sample is dropped
+        let track = track_from_s16le_chunks([&[1u8, 0, 2, 0, 3, 0][..]], 0.0).expect("a track");
+        assert_eq!(track.samples, vec![1, 2]);
+        // negative samples keep their sign through the stitching
+        let track = track_from_s16le_chunks([&[0xffu8, 0xff, 0x00, 0x80][..]], 0.0).expect("a track");
+        assert_eq!(track.samples, vec![-1, i16::MIN]);
+        // nothing decoded (or only a dangling byte drops to nothing): no track
+        assert_eq!(track_from_s16le_chunks([&[][..]], 0.0), None);
+        assert_eq!(track_from_s16le_chunks([&[0x07u8][..]], 2.0), None);
+        let empty: [&[u8]; 0] = [];
+        assert_eq!(track_from_s16le_chunks(empty, 0.0), None);
     }
 
     #[test]

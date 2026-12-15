@@ -12,7 +12,7 @@
 //! allocation happens in the callback proper (buffers are sized at publish); the take writer and the
 //! session drain run off-thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use lynx_core::song::scheduler::{EventBuffer, schedule_pattern_loop, schedule_so
 use lynx_core::song::project::PlayMode;
 use lynx_core::song::scheduler::{EventType, NoteEvent};
 use lynx_core::song::mixer::MixerTrack;
-use lynx_core::song::{ChannelDef, EffectSlot, RecordSource, Song};
+use lynx_core::song::{ChannelDef, EffectSlot, InstrumentKind, RecordSource, Song};
 
 use lynx_engine::audio_capture::{AudioCapture, INPUT};
 use lynx_engine::rack_render::{MixerGraph, apply_matrix, build_mixer_graph, mixer_matrix_stereo, pan_gains};
@@ -1790,6 +1790,284 @@ pub fn estimated_position_now(position_ticks: f64, playing: bool, elapsed_ms: f6
     tick
 }
 
+/// The audio file extensions `embeddedSampleFileName` recognises (lowercase, with the dot).
+const EMBEDDED_AUDIO_EXTENSIONS: [&str; 10] = [".wav", ".wave", ".flac", ".aif", ".aiff", ".mp3", ".ogg", ".wv", ".m4a", ".opus"];
+
+/// JUCE's `File::createLegalFileName`: characters no file name may hold become '_', and
+/// trailing dots / spaces go (the same rule `lynx-platform::cross_clipboard` ports).
+fn legal_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn last_char_index(text: &str, wanted: char) -> Option<usize> {
+    let mut found = None;
+    for (index, c) in text.chars().enumerate() {
+        if c == wanted {
+            found = Some(index);
+        }
+    }
+    found
+}
+
+fn char_prefix(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
+}
+
+fn char_suffix(text: &str, from: usize) -> String {
+    text.chars().skip(from).collect()
+}
+
+/// `embeddedSampleFileName` (AudioEngine.cpp, round 190rm / 190tg): the name an embedded
+/// sample is saved under, `"<name>-<hash>"` plus the extension its name gives when it is an
+/// audio type (a DAWproject embeds FLAC, AIFF, MP3...: "x.flac" must not be saved as
+/// "x.flac-<hash>.wav"); else ".wav" (FL's embedded samples have no extension). A sample
+/// that came from an earlier import keeps one hash, not one more per export -> import cycle
+/// ("Loop 90.wav-1012f59c-1012f59c" in round 190rj's corpus): an earlier "-<8 hex digits>"
+/// (and an audio type before it) goes, repeatedly. `hash` is the caller's hex digest text.
+pub fn embedded_sample_file_name(name: &str, hash: &str) -> String {
+    // juce::String::fromUTF8 (name.c_str()): the C string ends at the first NUL.
+    let mut stem = name.split('\0').next().unwrap_or("").to_string();
+    let mut ext = ".wav".to_string();
+    if let Some(dot) = last_char_index(&stem, '.') {
+        if dot > 0 {
+            let e = char_suffix(&stem, dot).to_lowercase();
+            if EMBEDDED_AUDIO_EXTENSIONS.contains(&e.as_str()) {
+                stem = char_prefix(&stem, dot);
+                ext = if e == ".wave" { ".wav".to_string() } else { e };
+            }
+        }
+    }
+    loop {
+        let Some(dash) = last_char_index(&stem, '-') else { break };
+        if dash == 0 || stem.chars().count() - dash != 9 {
+            break;
+        }
+        let hex: String = stem.chars().skip(dash + 1).collect();
+        if !hex.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+            break;
+        }
+        stem = char_prefix(&stem, dash);
+        if let Some(inner) = last_char_index(&stem, '.') {
+            if inner > 0 && EMBEDDED_AUDIO_EXTENSIONS.contains(&char_suffix(&stem, inner).to_lowercase().as_str()) {
+                stem = char_prefix(&stem, inner);
+            }
+        }
+    }
+    format!("{}-{}{}", legal_file_name(&stem), hash, ext)
+}
+
+/// `remoteFreshTargets` (AudioEngine.cpp): the instance ids a remote transaction's staged
+/// song (`after`) holds that `before` did not — fresh channels and fresh mixer effects.
+/// Ids only in `before` (removed by the edit) are not reported, and duplicates collapse.
+pub fn remote_fresh_targets(before: &Song, after: &Song) -> HashSet<u64> {
+    let mut existing: HashSet<u64> = HashSet::new();
+    for channel in before.channels.iter() {
+        existing.insert(channel.instance.id);
+    }
+    for track in before.mixer.iter() {
+        for effect in track.effects.iter() {
+            existing.insert(effect.instance.id);
+        }
+    }
+    let mut fresh: HashSet<u64> = HashSet::new();
+    for channel in after.channels.iter() {
+        if !existing.contains(&channel.instance.id) {
+            fresh.insert(channel.instance.id);
+        }
+    }
+    for track in after.mixer.iter() {
+        for effect in track.effects.iter() {
+            if !existing.contains(&effect.instance.id) {
+                fresh.insert(effect.instance.id);
+            }
+        }
+    }
+    fresh
+}
+
+/// `AudioEngine::RecordingSettings` (AudioEngine.h, round 163): the recording options saved in
+/// `<settings>/recording.txt` by `setRecordingSettings` and read back by `loadRecordingSettings`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingSettings {
+    pub format: SampleFormat,
+    pub track_take_names: bool,
+    pub manual_offset: i32,
+    pub use_measured: bool,
+    pub measured: BTreeMap<String, i32>,
+    pub ping_output: i32,
+    pub ping_input: i32,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        Self {
+            format: SampleFormat::Pcm24,
+            track_take_names: true,
+            manual_offset: 0,
+            use_measured: true,
+            measured: BTreeMap::new(),
+            ping_output: 0,
+            ping_input: 0,
+        }
+    }
+}
+
+/// `loadRecordingSettings` (AudioEngine.cpp): one `key=value` per line; unknown keys are
+/// ignored, a repeated `measured` key overwrites, and every numeric field goes through
+/// JUCE's `getIntValue` (leading int, 0 when there is none) with the C++'s clamps.
+pub fn parse_recording_settings(text: &str) -> RecordingSettings {
+    let mut settings = RecordingSettings::default();
+    for raw in text.lines() {
+        let (key, value) = match raw.find('=') {
+            Some(eq) => (raw[..eq].trim(), &raw[eq + 1..]),
+            // upTo/fromFirstOccurrenceOf ("=", ..., false): no '=' -> key and value are both ""
+            None => ("", ""),
+        };
+        match key {
+            "format" => {
+                settings.format = match value.trim() {
+                    "float32" => SampleFormat::Float32,
+                    "pcm16" => SampleFormat::Pcm16,
+                    _ => SampleFormat::Pcm24,
+                };
+            }
+            "trackTakeNames" => settings.track_take_names = leading_int(value) != 0,
+            "manualOffset" => settings.manual_offset = leading_int(value).clamp(-48000, 48000),
+            "useMeasured" => settings.use_measured = leading_int(value) != 0,
+            "pingOutput" => settings.ping_output = leading_int(value).clamp(0, 63),
+            "pingInput" => settings.ping_input = leading_int(value).clamp(0, 63),
+            // measured=<samples>\t<setup key>; without a tab both halves are ""
+            // (from/upToFirstOccurrenceOf with returnWholeStringIfNotFound=false), so the
+            // samples read as 0 under the empty setup key
+            "measured" => {
+                let (samples, setup_key) = match value.find('\t') {
+                    Some(tab) => (&value[..tab], &value[tab + 1..]),
+                    None => ("", ""),
+                };
+                settings.measured.insert(setup_key.to_string(), leading_int(samples));
+            }
+            _ => {}
+        }
+    }
+    settings
+}
+
+/// The `recording.txt` body `setRecordingSettings` writes: fixed field order, `measured`
+/// lines in setup-key order (the C++ `std::map`), every line `\n`-terminated, values as
+/// stored (the clamps above are a load-time rule, not applied here).
+pub fn recording_settings_text(settings: &RecordingSettings) -> String {
+    let mut text = String::new();
+    text.push_str("format=");
+    text.push_str(match settings.format {
+        SampleFormat::Float32 => "float32",
+        SampleFormat::Pcm16 => "pcm16",
+        SampleFormat::Pcm24 => "pcm24",
+    });
+    text.push_str("\ntrackTakeNames=");
+    text.push_str(if settings.track_take_names { "1" } else { "0" });
+    text.push_str("\nmanualOffset=");
+    text.push_str(&settings.manual_offset.to_string());
+    text.push_str("\nuseMeasured=");
+    text.push_str(if settings.use_measured { "1" } else { "0" });
+    text.push_str("\npingOutput=");
+    text.push_str(&settings.ping_output.to_string());
+    text.push_str("\npingInput=");
+    text.push_str(&settings.ping_input.to_string());
+    text.push('\n');
+    for (key, samples) in &settings.measured {
+        text.push_str("measured=");
+        text.push_str(&samples.to_string());
+        text.push('\t');
+        text.push_str(key);
+        text.push('\n');
+    }
+    text
+}
+
+/// `songSamplePaths` (AudioEngine.cpp): the sample files a song's channels and effects read
+/// — what the rack build asks the sample provider for, and what an import preloads in
+/// parallel (`decodeSamplesInParallel`). A channel's own `sample_path` counts only for the
+/// instruments that load their channel's sample (sampler, audio clip, granulizer,
+/// wavetraveller, fruityslicer, slicex, FL Keys, DirectWave); zone paths always count, as
+/// do effect sample paths. Empty paths are skipped and duplicates keep their first place.
+/// (Not `lynx-engine-d`'s export-packing list of the same name, which is channels only.)
+pub fn song_sample_paths(song: &Song) -> Vec<String> {
+    fn add_path(paths: &mut Vec<String>, path: &str) {
+        if !path.is_empty() && !paths.iter().any(|p| p == path) {
+            paths.push(path.to_string());
+        }
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for channel in song.channels.iter() {
+        if matches!(
+            channel.instrument,
+            InstrumentKind::Sampler
+                | InstrumentKind::AudioClip
+                | InstrumentKind::Granulizer
+                | InstrumentKind::Wavetraveller
+                | InstrumentKind::Fruityslicer
+                | InstrumentKind::Slicex
+                | InstrumentKind::Flkeys
+                | InstrumentKind::Directwave
+        ) {
+            add_path(&mut paths, &channel.sample_path);
+        }
+        for zone in &channel.zones {
+            add_path(&mut paths, &zone.path);
+        }
+    }
+    for track in song.mixer.iter() {
+        for effect in track.effects.iter() {
+            add_path(&mut paths, &effect.sample_path);
+        }
+    }
+    paths
+}
+
+/// `saveEmbeddedOnce` (AudioEngine.cpp, rounds 190rm/190tg): saves an embedded sample's
+/// bytes under `file` once. A file already holding exactly these bytes is used again; one
+/// that differs (a changed byte on disk, or another sample with the same start and size —
+/// the name only ever keyed a hash of the name, not the content) is left as it is, for the
+/// projects that already use it, and the new bytes go to a sibling named by their full
+/// XXH3 hash (`"<stem>-<16 hex><ext>"`, logged the first time through the cache-check log).
+/// Returns the file the bytes live in, or `None` when it could not be written
+/// (`safewrite::replaceWithData`'s temp-file-then-move, via `lynx-engine-d`).
+pub fn save_embedded_once(file: &Path, wav: &[u8]) -> Option<PathBuf> {
+    fn same_bytes(path: &Path, wav: &[u8]) -> bool {
+        std::fs::read(path).map(|existing| existing == wav).unwrap_or(false)
+    }
+    if !file.is_file() {
+        return lynx_engine_d::safe_write::write_data(file, wav).is_ok().then(|| file.to_path_buf());
+    }
+    if same_bytes(file, wav) {
+        return Some(file.to_path_buf());
+    }
+    // File::getFileNameWithoutExtension / getFileExtension: split at the file name's last '.'
+    let file_name = file.file_name()?.to_string_lossy().into_owned();
+    let (stem, ext) = match file_name.rfind('.') {
+        Some(dot) => (&file_name[..dot], &file_name[dot..]),
+        None => (file_name.as_str(), ""),
+    };
+    let own = file.with_file_name(format!("{}-{:016x}{}", stem, crate::cache_check::hash(wav), ext));
+    if own.is_file() && same_bytes(&own, wav) {
+        return Some(own);
+    }
+    let verdict = if std::fs::metadata(file).map(|m| m.len()).unwrap_or(u64::MAX) == wav.len() as u64 {
+        crate::cache_check::Verdict::Mismatch
+    } else {
+        crate::cache_check::Verdict::Truncated
+    };
+    crate::cache_check::report_rebuilt(&file.to_string_lossy(), verdict);
+    lynx_engine_d::safe_write::write_data(&own, wav).is_ok().then(|| own)
+}
+
 /// JUCE's `String::getIntValue`: the leading integer of the text, 0 when there is none.
 fn leading_int(text: &str) -> i32 {
     let text = text.trim_start();
@@ -2292,6 +2570,257 @@ mod tests {
         // capped at 100 ms, and never negative
         assert!((estimated_position_now(0.0, true, 500.0, 48000.0, 0.02) - 96.0).abs() < 1e-9);
         assert_eq!(estimated_position_now(1000.0, true, -50.0, 48000.0, 0.02), 1000.0);
+    }
+
+    #[test]
+    fn embedded_sample_file_name_keeps_the_audio_extension() {
+        use super::embedded_sample_file_name;
+        // round 190rm: a DAWproject's FLAC must not be saved as "x.flac-<hash>.wav"
+        assert_eq!(embedded_sample_file_name("x.flac", "abc123"), "x-abc123.flac");
+        assert_eq!(embedded_sample_file_name("x.MP3", "abc123"), "x-abc123.mp3");
+        assert_eq!(embedded_sample_file_name("x.aiff", "abc123"), "x-abc123.aiff");
+        assert_eq!(embedded_sample_file_name("x.wv", "abc123"), "x-abc123.wv");
+        // .wave is the one extension that normalises, to .wav
+        assert_eq!(embedded_sample_file_name("x.WAVE", "abc123"), "x-abc123.wav");
+        assert_eq!(embedded_sample_file_name("x.wav", "abc123"), "x-abc123.wav");
+        // no extension (FL's embedded samples have none) and a non-audio one both get .wav;
+        // a non-audio suffix stays part of the stem
+        assert_eq!(embedded_sample_file_name("Loop", "abc123"), "Loop-abc123.wav");
+        assert_eq!(embedded_sample_file_name("x.txt", "abc123"), "x.txt-abc123.wav");
+        // a dot at position 0 is not an extension separator (dot > 0 in the C++)
+        assert_eq!(embedded_sample_file_name(".flac", "abc123"), ".flac-abc123.wav");
+        assert_eq!(embedded_sample_file_name(".hidden", "abc123"), ".hidden-abc123.wav");
+    }
+
+    #[test]
+    fn embedded_sample_file_name_reuses_one_hash_per_export_import_cycle() {
+        use super::embedded_sample_file_name;
+        // round 190rj's corpus: "Loop 90.wav-1012f59c-1012f59c" must collapse to one hash
+        assert_eq!(embedded_sample_file_name("Loop 90.wav-1012f59c", "1012f59c"), "Loop 90-1012f59c.wav");
+        assert_eq!(embedded_sample_file_name("Loop 90-1012f59c", "1012f59c"), "Loop 90-1012f59c.wav");
+        assert_eq!(embedded_sample_file_name("x-11111111-22222222", "h"), "x-h.wav");
+        // the type before the old hash goes only when it is an audio type
+        assert_eq!(embedded_sample_file_name("x.flac-12345678", "h"), "x-h.wav");
+        assert_eq!(embedded_sample_file_name("x.txt-12345678", "h"), "x.txt-h.wav");
+        // not an earlier hash: wrong length, uppercase hex, or a dash at position 0
+        assert_eq!(embedded_sample_file_name("x-1234567", "h"), "x-1234567-h.wav");
+        assert_eq!(embedded_sample_file_name("x-123456789", "h"), "x-123456789-h.wav");
+        assert_eq!(embedded_sample_file_name("x-ABCDEF12", "h"), "x-ABCDEF12-h.wav");
+        assert_eq!(embedded_sample_file_name("-12345678", "h"), "-12345678-h.wav");
+        assert_eq!(embedded_sample_file_name("x-1234567g", "h"), "x-1234567g-h.wav");
+    }
+
+    #[test]
+    fn embedded_sample_file_name_sanitises_the_stem() {
+        use super::embedded_sample_file_name;
+        // JUCE createLegalFileName: illegal characters become '_', trailing dots/spaces go
+        assert_eq!(embedded_sample_file_name("a/b:c*d", "h"), "a_b_c_d-h.wav");
+        assert_eq!(embedded_sample_file_name("name...", "h"), "name-h.wav");
+        assert_eq!(embedded_sample_file_name("name ", "h"), "name-h.wav");
+        // the C string ends at the first NUL (String::fromUTF8 (name.c_str()))
+        assert_eq!(embedded_sample_file_name("Loop\0ignored", "h"), "Loop-h.wav");
+        assert_eq!(embedded_sample_file_name("", "h"), "-h.wav");
+    }
+
+    #[test]
+    fn remote_fresh_targets_are_the_new_channel_and_effect_ids() {
+        use super::remote_fresh_targets;
+        use lynx_core::song::{ChannelDef, EffectSlot, MixerTrack};
+        fn channel(id: u64) -> ChannelDef {
+            let mut channel = ChannelDef::default();
+            channel.instance.id = id;
+            channel
+        }
+        fn track_with_effects(ids: &[u64]) -> MixerTrack {
+            let mut track = MixerTrack::default();
+            for &id in ids {
+                let mut effect = EffectSlot::default();
+                effect.instance.id = id;
+                track.effects.push(effect);
+            }
+            track
+        }
+        let mut before = Song::default();
+        before.channels.push(channel(1));
+        before.channels.push(channel(2));
+        before.mixer.push(track_with_effects(&[10, 11]));
+        let mut after = before.clone();
+        // the staged edit keeps 1 and 10, drops 2 and 11, and adds channel 3 (twice) and effect 12
+        after.channels.clear();
+        after.channels.push(channel(1));
+        after.channels.push(channel(3));
+        after.channels.push(channel(3));
+        after.mixer.clear();
+        after.mixer.push(track_with_effects(&[10, 12]));
+        assert_eq!(remote_fresh_targets(&before, &after), std::collections::HashSet::from([3, 12]));
+        // an unchanged song has no fresh targets, and neither do two empty ones
+        assert!(remote_fresh_targets(&before, &before).is_empty());
+        assert!(remote_fresh_targets(&Song::default(), &Song::default()).is_empty());
+        // a channel id that only existed as an effect id in `before` is not fresh
+        let mut recycled = Song::default();
+        recycled.channels.push(channel(10));
+        assert!(remote_fresh_targets(&before, &recycled).is_empty());
+    }
+
+    #[test]
+    fn recording_settings_defaults_match_the_header() {
+        use super::RecordingSettings;
+        use lynx_engine::take_recording::SampleFormat;
+        let settings = RecordingSettings::default();
+        assert_eq!(settings.format, SampleFormat::Pcm24);
+        assert!(settings.track_take_names);
+        assert_eq!(settings.manual_offset, 0);
+        assert!(settings.use_measured);
+        assert!(settings.measured.is_empty());
+        assert_eq!(settings.ping_output, 0);
+        assert_eq!(settings.ping_input, 0);
+    }
+
+    #[test]
+    fn recording_settings_parse_the_saved_file() {
+        use super::{parse_recording_settings, recording_settings_text, RecordingSettings};
+        use lynx_engine::take_recording::SampleFormat;
+        let text = "format=float32\ntrackTakeNames=0\nmanualOffset=-250\nuseMeasured=1\npingOutput=2\npingInput=3\nmeasured=640\tdevice-a\n";
+        let settings = parse_recording_settings(text);
+        assert_eq!(settings.format, SampleFormat::Float32);
+        assert!(!settings.track_take_names);
+        assert_eq!(settings.manual_offset, -250);
+        assert!(settings.use_measured);
+        assert_eq!(settings.ping_output, 2);
+        assert_eq!(settings.ping_input, 3);
+        assert_eq!(settings.measured["device-a"], 640);
+        // and the same bytes come back out (the file setRecordingSettings writes)
+        assert_eq!(recording_settings_text(&settings), text);
+        assert_eq!(parse_recording_settings(&recording_settings_text(&settings)), settings);
+        // the default settings round-trip too
+        let defaults = RecordingSettings::default();
+        assert_eq!(parse_recording_settings(&recording_settings_text(&defaults)), defaults);
+    }
+
+    #[test]
+    fn recording_settings_parse_clamps_and_tolerates_junk() {
+        use super::parse_recording_settings;
+        use lynx_engine::take_recording::SampleFormat;
+        // an unknown format name falls back to pcm24, as the C++ ternary does
+        assert_eq!(parse_recording_settings("format=banana\n").format, SampleFormat::Pcm24);
+        assert_eq!(parse_recording_settings("format= pcm16 \n").format, SampleFormat::Pcm16);
+        // the clamps: manual offset +-48000, ping channels 0..63
+        let clamped = parse_recording_settings("manualOffset=999999\npingOutput=-2\npingInput=64\n");
+        assert_eq!(clamped.manual_offset, 48000);
+        assert_eq!(clamped.ping_output, 0);
+        assert_eq!(clamped.ping_input, 63);
+        assert_eq!(parse_recording_settings("manualOffset=-999999\n").manual_offset, -48000);
+        // getIntValue: non-numeric is 0 (so the booleans switch off), a leading int is read
+        let junk = parse_recording_settings("trackTakeNames=yes\nuseMeasured=\npingOutput=12ch\nmanualOffset= -40x\n");
+        assert!(!junk.track_take_names);
+        assert!(!junk.use_measured);
+        assert_eq!(junk.ping_output, 12);
+        assert_eq!(junk.manual_offset, -40);
+        // unknown keys, keyless lines and a line with no '=' at all change nothing
+        let untouched = parse_recording_settings("nonsense\nunknown=5\n=value\n\n");
+        assert_eq!(untouched, super::RecordingSettings::default());
+        // spaces around the key are trimmed; a repeated measured key overwrites
+        let spaced = parse_recording_settings(" measured =1\tsetup\nmeasured=2\tsetup\n");
+        assert_eq!(spaced.measured["setup"], 2);
+        // a measured line without a tab: both JUCE halves are "" (returnWholeStringIfNotFound=false),
+        // so it stores 0 under the empty setup key
+        let tabless = parse_recording_settings("measured=77\n");
+        assert_eq!(tabless.measured[""], 0);
+        // CRLF line endings parse the same (StringArray::fromLines)
+        assert_eq!(parse_recording_settings("pingInput=9\r\n").ping_input, 9);
+    }
+
+    #[test]
+    fn recording_settings_text_lists_measured_in_key_order() {
+        use super::{recording_settings_text, RecordingSettings};
+        let mut settings = RecordingSettings::default();
+        settings.measured.insert("b-setup".to_string(), 20);
+        settings.measured.insert("a-setup".to_string(), 10);
+        let text = recording_settings_text(&settings);
+        assert!(text.ends_with("measured=10\ta-setup\nmeasured=20\tb-setup\n"));
+    }
+
+    #[test]
+    fn song_sample_paths_follow_the_decode_list_rules() {
+        use super::song_sample_paths;
+        use lynx_core::song::mixer::MixerTrack;
+        use lynx_core::song::{ChannelDef, EffectSlot, InstrumentKind, SampleZone};
+        fn channel(kind: InstrumentKind, sample_path: &str) -> ChannelDef {
+            let mut channel = ChannelDef::default();
+            channel.instrument = kind;
+            channel.sample_path = sample_path.to_string();
+            channel
+        }
+        fn zone(path: &str) -> SampleZone {
+            let mut zone = SampleZone::default();
+            zone.path = path.to_string();
+            zone
+        }
+        let mut song = Song::default();
+        // a sampler's own sample counts; a synth's does not, but its zones always do
+        song.channels.push(channel(InstrumentKind::Sampler, "kick.wav"));
+        let mut synth = channel(InstrumentKind::Synth, "ignored.wav");
+        synth.zones.push(zone("zone-a.wav"));
+        synth.zones.push(zone("kick.wav")); // a duplicate keeps its first place
+        synth.zones.push(zone("")); // empty paths are skipped
+        song.channels.push(synth);
+        song.channels.push(channel(InstrumentKind::AudioClip, "clip.wav"));
+        song.channels.push(channel(InstrumentKind::Directwave, ""));
+        song.channels.push(channel(InstrumentKind::Slicex, "slice.wav"));
+        song.channels.push(channel(InstrumentKind::Sytrus, "also-ignored.wav"));
+        // effects contribute their sample path, duplicates dropped
+        let mut track = MixerTrack::default();
+        let mut effect = EffectSlot::default();
+        effect.sample_path = "fx.wav".to_string();
+        track.effects.push(effect);
+        let mut again = EffectSlot::default();
+        again.sample_path = "kick.wav".to_string();
+        track.effects.push(again);
+        song.mixer.push(track);
+        assert_eq!(song_sample_paths(&song), vec!["kick.wav", "zone-a.wav", "clip.wav", "slice.wav", "fx.wav"]);
+        assert!(song_sample_paths(&Song::default()).is_empty());
+    }
+
+    #[test]
+    fn save_embedded_once_writes_reuses_and_siblings_by_content() {
+        use super::save_embedded_once;
+        let dir = std::env::temp_dir().join(format!("lynx-engine-e-embedded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Loop.wav");
+        let wav: Vec<u8> = (0..256).map(|i| i as u8).collect();
+        // first save: written under the given name
+        assert_eq!(save_embedded_once(&file, &wav), Some(file.clone()));
+        assert_eq!(std::fs::read(&file).unwrap(), wav);
+        // the same bytes again: the same file, and no sibling appears
+        assert_eq!(save_embedded_once(&file, &wav), Some(file.clone()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // different bytes (same size): the original stays for its projects, the new bytes
+        // go to "Loop-<full hash>.wav"
+        let changed: Vec<u8> = wav.iter().map(|b| b.wrapping_add(1)).collect();
+        let saved = save_embedded_once(&file, &changed).unwrap();
+        let expected_name = format!("Loop-{:016x}.wav", crate::cache_check::hash(&changed));
+        assert_eq!(saved.file_name().unwrap().to_string_lossy(), expected_name);
+        assert_eq!(std::fs::read(&file).unwrap(), wav);
+        assert_eq!(std::fs::read(&saved).unwrap(), changed);
+        // and again: the sibling holding those bytes is reused, no third file
+        assert_eq!(save_embedded_once(&file, &changed), Some(saved.clone()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // a different size also goes to its own sibling (the verdict only differs in the log)
+        let longer = [changed.clone(), vec![7u8]].concat();
+        let saved_longer = save_embedded_once(&file, &longer).unwrap();
+        assert_ne!(saved_longer, saved);
+        assert_eq!(std::fs::read(&saved_longer).unwrap(), longer);
+        // a name without an extension keeps it that way in the sibling
+        let bare = dir.join("Bare");
+        std::fs::write(&bare, b"one").unwrap();
+        let saved_bare = save_embedded_once(&bare, b"two").unwrap();
+        assert_eq!(saved_bare.file_name().unwrap().to_string_lossy(), format!("Bare-{:016x}", crate::cache_check::hash(b"two")));
+        // an unwritable target (a regular file where the folder must go) reports failure
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert_eq!(save_embedded_once(&blocker.join("x.wav"), &wav), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

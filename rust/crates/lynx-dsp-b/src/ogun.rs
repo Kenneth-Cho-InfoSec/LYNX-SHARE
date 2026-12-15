@@ -10,12 +10,16 @@
 //! `ogunCurrentLayout` (a state below version 14 rewritten in version 14's
 //! layout), `ogunLinksVelocity` and the usability checks.
 //!
-//! The point-curve evaluator (`Curve::valueAt` and its shape laws) is ported
-//! as far as the reader needs it (the log-axis resampling); its sustain-level
-//! weights serve the engine render, which is not ported. Not ported either:
-//! `renderReference` (the inverse-FFT timbre engine) and `ogunFallbacks`
-//! beyond the state gate (its list comes from the derived `Patch`). See
-//! `PORTING.md`.
+//! The point-curve evaluator (`Curve`: build / shape laws / `valueAt` /
+//! `render` / `seqEval` / `isConstant`, with the sustain-level weights) and
+//! the derived `Patch` (`build_patch`: master/timbre/filter laws, the
+//! quality table, articulator curves and X/Y tables, the per-partial maps
+//! with their update span and phase seeds, the EQ bands and the chorus /
+//! delay / reverb coefficient derivations) plus `ogun_fallbacks`.
+//!
+//! Not ported: `renderReference` (the inverse-FFT timbre engine, its voice
+//! render and the FFT tables of `Fft::init`, which only that render reads)
+//! and the Autogun Magic Dust stage. See `PORTING.md`.
 
 // ---------------------------------------------------------------------------------------------------------------
 // zlib / DEFLATE (core/Inflate.{h,cpp})
@@ -624,21 +628,31 @@ fn drop_flat_points(pts: &mut Vec<Point>) {
     *pts = out;
 }
 
-/// The evaluator subset the reader needs (C++ `Curve`, without the `w` weights).
-struct Evaluator {
-    centre: f64,
-    dx: Vec<f64>,
-    y: Vec<f64>,
-    tt: Vec<f64>,
-    mode: Vec<i32>,
-    sign: Vec<i32>,
-    k: Vec<[f64; 3]>,
+/// The point-curve evaluator (C++ `Curve`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Evaluator {
+    pub centre: f64,
+    pub flags: i32,
+    pub enabled: i32,
+    pub decay: i32,
+    pub loop_: i32,
+    pub sus: i32,
+    pub cfg: i32,
+    pub rel: i32,
+    pub dx: Vec<f64>,
+    pub y: Vec<f64>,
+    pub tt: Vec<f64>,
+    pub w: Vec<f64>,
+    pub mode: Vec<i32>,
+    pub sign: Vec<i32>,
+    pub k: Vec<[f64; 3]>,
 }
 
 impl Evaluator {
     /// Build with the map normalised to total `length` (C++ `build(cd, length)`).
-    fn build(cd: &CurveData, length: f64) -> Self {
+    pub fn build(cd: &CurveData, length: f64) -> Self {
         let mut pts = cd.pts.clone();
+        let (mut decay, mut loop_, mut sus) = (cd.decay, cd.loop_, cd.sus);
         if length >= 0.0 {
             if pts.is_empty() {
                 pts.push(Point::default());
@@ -646,6 +660,11 @@ impl Evaluator {
                 let mut p0 = Point::default();
                 p0.y = pts[0].y;
                 pts.insert(0, p0);
+                for a in [&mut decay, &mut loop_, &mut sus] {
+                    if *a >= 0 {
+                        *a += 1;
+                    }
+                }
             }
             let mut tot = 0.0;
             for p in &pts {
@@ -667,9 +686,17 @@ impl Evaluator {
         }
         let mut ev = Evaluator {
             centre: cd.centre,
+            flags: cd.flags,
+            enabled: cd.enabled,
+            decay,
+            loop_,
+            sus,
+            cfg: cd.cfg,
+            rel: -1,
             dx: pts.iter().map(|p| p.dx).collect(),
             y: pts.iter().map(|p| f32r(p.y)).collect(),
             tt: pts.iter().map(|p| f32r(p.t)).collect(),
+            w: Vec::new(),
             mode: pts.iter().map(|p| p.mode).collect(),
             sign: Vec::new(),
             k: Vec::new(),
@@ -797,13 +824,54 @@ impl Evaluator {
             self.sign[i as usize] = s;
             self.k[i as usize] = [k14, k18, k1c];
         }
+        // per-point weights of the sustain-level offset
+        let i15 = self.decay.max(0);
+        let l80 = if self.sus >= 0 { self.sus } else { n - 1 };
+        let l7c = if self.loop_ >= 0 { self.loop_ } else { l80 };
+        let (mut l98, mut l90, mut l88) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..n {
+            if i <= i15 {
+                l98 += self.dx[i as usize];
+            } else if i <= l7c {
+                l90 += self.dx[i as usize];
+            }
+            if i > l80 {
+                l88 += self.dx[i as usize];
+            }
+        }
+        self.w = vec![0.0; n as usize];
+        let mut d = l98;
+        for i in 0..n {
+            let di = self.dx[i as usize];
+            if i > i15 {
+                self.w[i as usize] = 1.0;
+                if i > l80 {
+                    d -= di;
+                    self.w[i as usize] = if self.cfg & 0x80 == 0 { f32r(d / l88.max(1.52587890625e-05)) } else { 1.0 };
+                } else {
+                    if i <= l7c {
+                        self.w[i as usize] = f32r((d + di) / l90.max(1.52587890625e-05));
+                    }
+                    d += di;
+                    if i == l80 {
+                        d = l88;
+                    }
+                }
+            } else if i == i15 {
+                d = 0.0;
+            } else {
+                d -= di;
+                self.w[i as usize] = f32r(d / l98.max(1.52587890625e-05));
+            }
+        }
+        self.rel = if self.sus >= 0 { self.sus } else if self.loop_ >= 0 { n - 1 } else { -1 };
     }
 
-    fn size(&self) -> i32 {
+    pub fn size(&self) -> i32 {
         self.dx.len() as i32
     }
 
-    fn val(&self, i: i32) -> f64 {
+    pub fn val(&self, i: i32) -> f64 {
         if i < 0 || i >= self.size() {
             return 0.0;
         }
@@ -914,42 +982,100 @@ impl Evaluator {
         }
     }
 
-    /// Sequential stepping + free evaluation (C++ `valueAt(x, 1.0)`).
-    fn value_at(&self, x: f64) -> f64 {
-        // seqStart(1.0)
-        let mut idx = 0i32;
-        let (mut r, mut t) = if self.dx[0] == 0.0 { (1.0, 1.0) } else { (1.0 / self.dx[0], 0.0) };
-        let mut ys = self.val(0);
-        let mut dl = 0.0f64;
-        // seqStep(x)
-        t = t + x * r;
-        while t >= 1.0 {
-            let old = idx;
-            t = if r == 0.0 { x } else { (t - 1.0) / r };
-            ys = self.val(idx);
-            if idx < self.size() - 1 {
-                idx += 1;
+    /// Sequential stepping state (C++ `Curve::Seq`).
+    fn seq_start(&self, rate: f64) -> Seq {
+        let mut q = Seq { idx: 0, r: 0.0, t: 0.0, ys: 0.0, dl: 0.0 };
+        if self.dx[0] == 0.0 {
+            q.r = 1.0;
+            q.t = 1.0;
+        } else {
+            q.r = rate / self.dx[0];
+        }
+        q.ys = self.val(0);
+        q
+    }
+
+    fn seq_step(&self, q: &mut Seq, x: f64) {
+        let n = self.size();
+        q.t = q.t + x * q.r;
+        while q.t >= 1.0 {
+            let old = q.idx;
+            q.t = if q.r == 0.0 { x } else { (q.t - 1.0) / q.r };
+            q.ys = self.val(q.idx);
+            if q.idx < n - 1 {
+                q.idx += 1;
             }
-            dl = self.val(idx) - ys;
-            if old == idx {
-                t = 0.0;
-                r = 0.0;
+            q.dl = self.val(q.idx) - q.ys;
+            if old == q.idx {
+                q.t = 0.0;
+                q.r = 0.0;
             } else {
-                let d = self.dx[idx as usize];
+                let d = self.dx[q.idx as usize];
                 if d <= 0.0 {
-                    r = 1.0;
-                    t = t + 1.0;
+                    q.r = 1.0;
+                    q.t = q.t + 1.0;
                 } else {
-                    r = 1.0 / d;
-                    t = t * r;
+                    q.r = 1.0 / d;
+                    q.t = q.t * q.r;
                 }
             }
         }
-        if idx < 0 || idx >= self.size() {
+    }
+
+    /// Sequential stepping + free evaluation (C++ `valueAt(x, 1.0)`).
+    fn value_at(&self, x: f64) -> f64 {
+        let mut q = self.seq_start(1.0);
+        self.seq_step(&mut q, x);
+        if q.idx < 0 || q.idx >= self.size() {
             return 0.0;
         }
-        ys + self.shape(idx, t) * dl
+        q.ys + self.shape(q.idx, q.t) * q.dl
     }
+
+    /// Table render: `out[0]` is the start level, then one step per sample
+    /// (C++ `Curve::render`).
+    pub fn render(&self, n: i32, step: f64) -> Vec<f64> {
+        let mut out = vec![0.0; n.max(0) as usize];
+        if n <= 0 {
+            return out;
+        }
+        let mut q = self.seq_start(1.0);
+        out[0] = q.ys;
+        for j in 1..n {
+            self.seq_step(&mut q, step);
+            out[j as usize] = q.ys + self.shape(q.idx, q.t) * q.dl;
+        }
+        out
+    }
+
+    /// Stepping to increasing positions (C++ `Curve::seqEval`).
+    pub fn seq_eval(&self, xs: &[f64]) -> Vec<f64> {
+        let mut q = self.seq_start(1.0);
+        let mut prev = 0.0f64;
+        let mut out = Vec::with_capacity(xs.len());
+        for &x in xs {
+            let stp = x - prev;
+            prev = x;
+            self.seq_step(&mut q, stp);
+            out.push(q.ys + if q.dl != 0.0 { self.shape(q.idx, q.t) * q.dl } else { 0.0 });
+        }
+        out
+    }
+
+    pub fn is_constant(&self) -> bool {
+        self.y.iter().all(|&v| v == self.y[0])
+    }
+}
+
+/// Sequential stepping state used by the free evaluation, table rendering
+/// and per-partial sampling (C++ `Curve::Seq`).
+#[derive(Debug, Clone, Copy)]
+struct Seq {
+    idx: i32,
+    r: f64,
+    t: f64,
+    ys: f64,
+    dl: f64,
 }
 
 /// A per-partial map of a state older than version 6 on today's logarithmic
@@ -999,6 +1125,791 @@ fn log_axis_map(m: &mut CurveData, p52: i32) {
     drop_flat_points(&mut fresh);
     m.pts = fresh;
     m.ver = 3;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the derived patch (Ogun.cpp `Patch` / `buildPatch`) and `ogun_fallbacks`
+//
+// Everything here is immutable derivation from the parsed state at a host
+// rate: the master / timbre / filter laws, the quality table, the prepared
+// articulator curves and their 513-point X/Y tables, the per-partial maps
+// (forced / impulse / decay / release) with the update span, the phase
+// seeds, the three EQ bands and the chorus / delay / reverb coefficients.
+// The FFT tables of `Fft::init` only the unported render reads, so the
+// patch keeps the FFT size (`fft_n`) the C++ initialises it with.
+
+/// numpy's pairwise summation with float32 accumulators (C++ `pairwiseSum<float>`).
+fn pairwise_sum_f32(a: &[f32]) -> f32 {
+    if a.len() < 8 {
+        return a.iter().sum();
+    }
+    if a.len() <= 128 {
+        let mut r = [0.0f32; 8];
+        for j in 0..8 {
+            r[j] = a[j];
+        }
+        let mut i = 8;
+        while i < a.len() - (a.len() % 8) {
+            for j in 0..8 {
+                r[j] += a[i + j];
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < a.len() {
+            res += a[i];
+            i += 1;
+        }
+        return res;
+    }
+    let n2 = (a.len() / 2) - ((a.len() / 2) % 8);
+    pairwise_sum_f32(&a[..n2]) + pairwise_sum_f32(&a[n2..])
+}
+
+/// IPP-style uniform generator (C++ `rand32f`): `n` samples in `[lo, hi]`.
+pub fn rand32f(out: &mut [f32], lo: f32, hi: f32, seed: u32) {
+    const A: u32 = 69069;
+    const C: u32 = 0x3c6ef373;
+    let sc = (hi as f64 - lo as f64) * 2.3283064365386963e-10;
+    let of = (lo as f64 + hi as f64) * 0.5;
+    let mut e0 = (seed.wrapping_mul(A).wrapping_add(C)).wrapping_mul(A).wrapping_add(C);
+    let mut e1 = seed.wrapping_mul(A).wrapping_add(C);
+    let mut e2 = seed;
+    let mut l: u32 = 0x436cbae9;
+    let mut borrow: i64 = -1;
+    for slot in out.iter_mut() {
+        let mut v = e1 as i64 - e0 as i64 + borrow;
+        borrow = if v < 0 { -1 } else { 0 };
+        if v < 0 {
+            v -= 18;
+        }
+        e0 = e1;
+        e1 = e2;
+        e2 = v as u32;
+        l = l.wrapping_mul(A).wrapping_add(C);
+        *slot = (((v as u32).wrapping_add(l) as i32) as i64 as f64 * sc + of) as f32;
+    }
+}
+
+/// The seed mix of the timbre generator (C++ `mix32`).
+pub fn mix32(a0: i64, k1: u32) -> i64 {
+    let a = a0 as u32;
+    let u6 = (0u32.wrapping_sub(a).wrapping_sub(k1)) ^ (a << 8);
+    let u7 = (0x1eefu32.wrapping_sub(a).wrapping_sub(u6)) ^ (u6 >> 13);
+    let u5 = (a.wrapping_sub(u6).wrapping_sub(u7)) ^ (u7 >> 12);
+    let u6 = (u6.wrapping_sub(u7).wrapping_sub(u5)) ^ (u5 << 16);
+    let u7 = (u7.wrapping_sub(u6).wrapping_sub(u5)) ^ (u6 >> 5);
+    let u5 = (u5.wrapping_sub(u6).wrapping_sub(u7)) ^ (u7 >> 3);
+    let u6 = (u6.wrapping_sub(u7).wrapping_sub(u5)) ^ (u5 << 10);
+    let u6 = (u7.wrapping_sub(u5).wrapping_sub(u6)) ^ (u6 >> 15);
+    ((u6 as i32) as i64).abs()
+}
+
+/// A biquad's coefficients, normalised by a0 (C++ `Coef`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coef {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+impl Default for Coef {
+    fn default() -> Self {
+        Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+    }
+}
+
+/// The biquad designer (C++ `design`): peaking (6), high/low shelf (7), peaking-negated (8).
+pub fn design_coef(dtype: i32, a: f64, p3: f64, sn: f64, cs: f64) -> Coef {
+    let mut c = Coef::default();
+    if dtype == 6 {
+        let d2 = (a - 1.0) * cs;
+        let q = p3 * sn;
+        let n = 1.0 / (a + 1.0 + d2 + q);
+        c.a1 = n * ((a - 1.0) + (a + 1.0) * cs) * -2.0;
+        c.a2 = n * ((a + 1.0 + d2) - q);
+        c.b1 = n * a * 2.0 * ((a - 1.0) - (a + 1.0) * cs);
+        c.b0 = n * a * (((a + 1.0) - d2) + q);
+        c.b2 = n * a * (((a + 1.0) - d2) - q);
+    } else if dtype == 7 {
+        let n = 1.0 / (p3 / a + 1.0);
+        c.a1 = n * cs * -2.0;
+        c.a2 = n * (1.0 - p3 / a);
+        c.b1 = c.a1;
+        c.b0 = n * (p3 * a + 1.0);
+        c.b2 = n * (1.0 - p3 * a);
+    } else if dtype == 8 {
+        let d2 = (a - 1.0) * cs;
+        let q = p3 * sn;
+        let n = 1.0 / (((a + 1.0) - d2) + q);
+        c.a1 = n * ((a - 1.0) - (a + 1.0) * cs) * 2.0;
+        c.a2 = n * (((a + 1.0) - d2) - q);
+        c.b1 = n * a * -2.0 * ((a - 1.0) + (a + 1.0) * cs);
+        c.b0 = n * a * (a + 1.0 + d2 + q);
+        c.b2 = n * a * ((a + 1.0) + d2 - q);
+    }
+    c
+}
+
+/// One chorus tap (C++ `ChorusTap`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChorusTap {
+    pub ch: i32,
+    pub g_l: f32,
+    pub g_r: f32,
+    pub centre: f64,
+    pub s8: f64,
+    pub s9: f64,
+    pub s10: f64,
+    pub inc: u32,
+    pub ph0: u32,
+}
+
+/// Chorus jitter cycles, as bit patterns (C++ `chorusJitterBits`, DATA 0x8e2b7c).
+const CHORUS_JITTER_BITS: [u32; 20] = [
+    0x3f778d50, 0x3f84fdf4, 0x3f82b021, 0x3dcf7660, 0x3f7a1cac, 0x3f843958, 0x3f7f3b64, 0x3f789375, 0x3f87ced9, 0x3f726e98,
+    0x3f83f7cf, 0x3dcea4a9, 0x3f881062, 0x3f73f7cf, 0x3f7db22d, 0x3f8645a2, 0x3f7ba5e3, 0x3f86872b, 0x3f826e98, 0x3f88d4fe,
+];
+
+/// One prepared articulator of the patch (C++ `Art`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatchArt {
+    pub base: f64,
+    pub envamt: f64,
+    pub lfoamt: f64,
+    pub mode: i32,
+    pub env: Evaluator,
+    pub lfo: Evaluator,
+    pub key: Evaluator,
+    pub vel: Evaluator,
+    pub adsr: [i32; 4],
+    pub lfo_knobs: [i32; 4],
+    pub lfo_extra: i32,
+    pub xtab: Vec<f32>,
+    pub ytab: Vec<f32>,
+}
+
+/// One band of the plugin EQ (C++ `Patch::Band`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EqBand {
+    pub on: bool,
+    pub c: Coef,
+}
+
+/// Everything that depends on the state and the rate (C++ `Patch`).
+#[derive(Debug, Clone)]
+pub struct Patch {
+    pub state: StateData,
+    pub p: [i32; 64],
+    /// bytes at plug offsets +0x200..+0x227
+    pub fl: [u8; 0x28],
+    pub quality: i32,
+    pub interp: i32,
+    pub qt: i32,
+    pub osf: i32,
+    pub rich: i32,
+    pub n: i32,
+    pub m: i32,
+    pub hop: i32,
+    pub b: i32,
+    pub lmap: i32,
+    pub hop_ms: f64,
+    pub fs_host: f64,
+    pub fs: f64,
+    pub r588: f64,
+    pub xysmooth: f64,
+    pub tempo: f64,
+    pub env_rate: f64,
+    pub env_rate_tempo: f64,
+    pub oversample_filter: bool,
+    pub rate_limit: f64,
+    pub declick_len: f64,
+    pub master: f64,
+    pub master_cents: i32,
+    pub pre: f64,
+    pub dec: f64,
+    pub rel: f64,
+    pub full: f64,
+    pub morph: f64,
+    pub seed1: i64,
+    pub seed2: i64,
+    pub fcut: f64,
+    pub fres: f64,
+    pub ftype: i32,
+    pub forder: i32,
+    pub fflat: i32,
+    pub alt: bool,
+    pub norm: bool,
+    pub isqrt: bool,
+    pub logx: bool,
+    pub arts: Vec<PatchArt>,
+    pub has_forced: bool,
+    /// forced stored as 1 − F (length M); the others at least M (before trimming)
+    pub m_forced: Vec<f32>,
+    pub m_imp: Vec<f32>,
+    pub m_dec: Vec<f32>,
+    pub m_rel: Vec<f32>,
+    pub first: i32,
+    pub last: i32,
+    pub gnorm: f64,
+    pub ph_re: Vec<f32>,
+    pub ph_im: Vec<f32>,
+    /// the FFT size `Fft::init(N)` is called with
+    pub fft_n: i32,
+    pub speed_k: f64,
+    pub eq: [EqBand; 3],
+    pub chorus_on: bool,
+    pub chorus_dry: f32,
+    pub taps: Vec<ChorusTap>,
+    pub chorus_d: i32,
+    pub chorus_ring: i32,
+    pub delay_on: bool,
+    pub delay_size: i32,
+    pub delay_len: i32,
+    pub delay_off_l: i32,
+    pub delay_off_r: i32,
+    pub delay_mode: i32,
+    pub delay_fb: f64,
+    pub delay_wet: f64,
+    pub reverb_on: bool,
+    /// coefficients and line lengths (lines empty; the engine allocates its own)
+    pub reverb_proto: crate::plate_reverb::PlateReverb,
+    pub reverb_pre: i32,
+    pub reverb_wet: f32,
+    pub tail_len: i32,
+    pub max_block: i32,
+    pub fallbacks: Vec<String>,
+}
+
+impl Patch {
+    pub fn flag(&self, off: i32) -> u8 {
+        self.fl[(off - 0x200) as usize]
+    }
+}
+
+/// Master level and tuning from P[0…2] (FUN_0086a570).
+fn design_master(p: &mut Patch) {
+    let x = f32r(p.p[0] as f64 * 0.0078125);
+    p.master = if x == 1.0 {
+        1.0
+    } else {
+        f32r((f32r((x * f32r(3.0f64.ln())).exp() - 1.0)) * 0.5)
+    };
+    if p.state.autogun {
+        p.master = f32r(p.master * 0.25); // Autogun: the same law × 0.25
+    }
+    p.master_cents = p.p[1] * 100 + p.p[2];
+}
+
+/// The timbre generator's knobs P[5…11]: pre-decay, decay, release, fullness, morph, seeds.
+fn design_timbre(p: &mut Patch) {
+    p.pre = f32r(p.p[5] as f64 * f32r(0.001));
+    p.dec = if p.p[6] == 10000 { -1.0 } else { f32r(p.p[6] as f64 * 0.0001) };
+    p.rel = f32r(p.p[7] as f64 * 0.0001);
+    p.full = f32r(p.p[8] as f64 * f32r(0.001));
+    p.morph = f32r(p.p[9] as f64 * f32r(0.001));
+    p.seed1 = if p.p[10] - 1 < 0 { -1 } else { mix32(p.p[10] as i64 - 0x20cf, 0x1cfc) };
+    p.seed2 = if p.p[11] - 1 < 0 { -1 } else { mix32(p.p[11] as i64 - 0x20cf, 0x1cfc) };
+}
+
+/// The filter's cutoff / resonance knobs P[17], P[18].
+fn design_filter_knobs(p: &mut Patch) {
+    p.fcut = f32r(p.p[17] as f64 * 0.00390625);
+    p.fres = f32r(p.p[18] as f64 * 0.00390625);
+}
+
+/// One band of the plugin EQ from P[40+k], P[43+k], P[46+k] (FUN_0086a670).
+fn design_eq_band(p: &mut Patch, k: usize, report: bool) {
+    let pp = p.p;
+    let fs = p.fs;
+    let level = f32r(pp[40 + k] as f64 * f32r(0.01));
+    let mut fq = f32r(f32r((f32r(pp[43 + k] as f64 * 1.52587890625e-05) * 101.0f64.ln()).exp() - 1.0) * 159.9 + 10.0);
+    let width = f32r(pp[46 + k] as f64 * 1.52587890625e-05);
+    let dtype = p.state.eqtype[k] + 6;
+    let nyq = f32r(fs * 0.4999);
+    if fq > nyq {
+        fq = nyq;
+    }
+    let w = fq * (2.0 * K_PI / fs);
+    let (sn, cs) = (w.sin(), w.cos());
+    let (a, p3);
+    if dtype == 7 {
+        a = (level * 0.025 * 10.0f64.ln()).exp();
+        let f1 = f32r((width * 1001.0f64.ln()).exp() - 1.0);
+        p3 = sn / ((f1 * 0.0999 + 0.1) * 2.0);
+    } else {
+        a = (level * 0.025 * 10.0f64.ln()).exp();
+        p3 = ((a * a + 1.0) / (width * 1.9 + 0.1) - (a - 1.0) * (a - 1.0)).sqrt();
+    }
+    let on = level != 0.0 && (6..=8).contains(&dtype);
+    if report && level != 0.0 && !on {
+        p.fallbacks.push("unknown EQ band type (band off)".to_string());
+    }
+    p.eq[k].on = on;
+    if on {
+        p.eq[k].c = design_coef(dtype, a, p3, sn, cs);
+    }
+}
+
+/// The chorus taps from P[19…25] (FUN_0086a2d0).
+fn design_chorus(p: &mut Patch) {
+    let pp = p.p;
+    let fs = p.fs;
+    let max_block = p.max_block;
+    let osf = p.osf;
+    p.chorus_on = false;
+    p.taps.clear();
+    p.chorus_d = 0;
+    p.chorus_ring = 0;
+    p.chorus_dry = 1.0;
+    if pp[19] >= 1 {
+        p.chorus_on = true;
+        let order = pp[19].max(1);
+        let depth = f32r(pp[20] as f64 * 0.0009765625);
+        let speed = f32r(pp[21] as f64 * 0.0009765625);
+        let delay = ((pp[22] as f32) * 0.0078125f32) as f64;
+        let spread = ((pp[23] as f32) * 0.0078125f32) as f64;
+        let cross = ((pp[24] as f32) * 0.0078125f32) as f64;
+        let m = (((pp[25].abs()) as f32) * 0.0078125f32) as f64;
+        let ln11 = 11.0f64.ln();
+        let ln101 = 101.0f64.ln();
+        let ln1001 = 1001.0f64.ln();
+        let ln5 = 5.0f64.ln();
+        p.chorus_dry = 1.0f32 - (((m * ln5).exp() - 1.0) as f32) * 0.25f32;
+        let sg = if pp[25] == 0 { 0.0f32 } else if pp[25] > 0 { 1.0f32 } else { -1.0f32 };
+        let wet = sg * (1.0f32 - (((1.0f32 - m as f32) as f64 * ln5).exp() - 1.0) as f32 * 0.25f32);
+        let warp = |v: f64, scale: f64| -> f32 { (((v as f32) as f64 * ln11).exp() - 1.0) as f32 * ((scale as f32) / 10.0f32) };
+        let a_amp = warp(depth, 1092.5);
+        let r = f32r(((1.0f32 - speed as f32) as f64 * ln101).exp() - 1.0);
+        let k_big = (2147483648.0 / (r * 75000.0 + 50000.0)) * 500.0;
+        let bd = warp(delay, 4410.0);
+        let sp = (((spread * ln1001).exp() - 1.0) / 1000.0) as f32;
+        let fsr = (44100.0 / (fs as i32) as f64) as f32;
+        let cnt = 2 * order;
+        let mut maxd = 0.0f32;
+        let mut gsum = 0.0f32;
+        let mut taps: Vec<ChorusTap> = Vec::new();
+        for i in 0..cnt {
+            let (t, ch, mut ph0) = if i < order { (i as f32, 0i32, 0u32) } else { ((cnt - i - 1) as f32, 1i32, 0x8000_0000u32) };
+            let w = 1.0f32 - t / order as f32;
+            let jt = f32::from_bits(CHORUS_JITTER_BITS[(i % 20) as usize]);
+            // xmix(a, b) = a·sp + b·(1−sp), in double
+            let xmix = |x: f64, y: f64| x * sp as f64 + y * (1.0f32 - sp) as f64;
+            let jj = f32r(xmix((jt * jt) as f64, 1.0)) as f32;
+            let (mut gl, mut gr) = (1.0f32, cross as f32 * w);
+            if ch != 0 {
+                std::mem::swap(&mut gl, &mut gr);
+            }
+            gsum = (gsum as f64 + (gl as f64).abs() + (gr as f64).abs()) as f32;
+            let mut base = a_amp * w + 10.0f32;
+            let k0 = k_big / (a_amp as f64 + 10.0);
+            let k1 = k_big * jj as f64 / base as f64;
+            let kk = xmix(k1, k0);
+            let dmod = xmix(((bd * w) * jj) as f64, bd as f64) as f32;
+            let off = rnd((((w * sp) * 2147483648.0f32 / 256.0f32)) as f64);
+            ph0 = ph0.wrapping_add(((off as u64) << 8) as u32);
+            let inc = rnd(kk * fsr as f64) as i64 as u32;
+            base = base / fsr;
+            let mut qd = dmod / fsr;
+            if !(qd > 8.0f32) {
+                qd = 8.0f32;
+            }
+            let centre = base + qd;
+            let v = centre + base;
+            if !(maxd > v) {
+                maxd = v;
+            }
+            let sq = ((base * 4.0f32) as f64).sqrt();
+            taps.push(ChorusTap {
+                ch,
+                g_l: gl,
+                g_r: gr,
+                centre: centre as f64,
+                s8: f32r(sq / 2147483648.0),
+                s9: f32r(sq),
+                s10: f32r(sq / 2.0),
+                inc,
+                ph0,
+            });
+        }
+        let mut g = 1.0f32 - (((1.0f64 - 1.0 / gsum as f64) * ln1001).exp() - 1.0) as f32 / 1000.0f32;
+        g *= wet;
+        for tp in &mut taps {
+            tp.g_l *= g;
+            tp.g_r *= g;
+        }
+        p.taps = taps;
+        p.chorus_d = rnd(maxd as f64) as i32 + 8;
+        p.chorus_ring = max_block * osf + p.chorus_d;
+    }
+}
+
+/// The delay from P[26…30] and the tempo (FUN_00869dd0).
+fn design_delay(p: &mut Patch) {
+    let pp = p.p;
+    let fs = p.fs;
+    let max_block = p.max_block;
+    let osf = p.osf;
+    let tempo = p.tempo;
+    let b358 = p.state.b358;
+    p.delay_on = false;
+    if b358[1] != 0 {
+        p.delay_on = true;
+        let ifs = fs as i32;
+        let a = f32r(pp[28].abs() as f64 * 0.001953125);
+        let factor = f32r(f32r((a * 1001.0f64.ln()).exp() - 1.0) * 50.0);
+        let off = rnd((factor as f32 * ifs as f32 / 100000.0f32) as f64) as i32;
+        let d = if b358[0] != 0 {
+            (pp[27] as f64 * ifs as f64) * 0.3125 / f32r(tempo)
+        } else {
+            (pp[27] as f64 * ifs as f64) / 384.0
+        };
+        p.delay_len = (rnd(d) as i32).max(1);
+        p.delay_size = max_block * osf + off + p.delay_len;
+        p.delay_off_l = if pp[28] > 0 { 0 } else { off };
+        p.delay_off_r = if pp[28] > 0 { off } else { 0 };
+        p.delay_fb = f32r(pp[26] as f64 * 0.0078125);
+        let v = f32r(pp[29] as f64 * 0.0078125);
+        let av = f32r(v.abs());
+        let g = if av == 1.0 {
+            1.0
+        } else {
+            let e = (((av as f32) * 2.39789534f32) as f64).exp() - 1.0;
+            f32r(e * (0.1f32 as f64))
+        };
+        p.delay_wet = f32r(g * if v == 0.0 { 0.0 } else if v < 0.0 { -1.0 } else { 1.0 });
+        p.delay_mode = pp[30];
+    }
+}
+
+/// The reverb from P[31…39] and the tempo (FUN_0086a0a0).
+fn design_reverb(p: &mut Patch) {
+    let pp = p.p;
+    let fs = p.fs;
+    let tempo = p.tempo;
+    p.reverb_on = false;
+    if pp[53] & 0xff != 0 {
+        p.reverb_on = true;
+        let ifs = fs as i32;
+        let pd = if p.flag(0x201) != 0 {
+            (pp[33] as f64 * ifs as f64) * 0.3125 / f32r(tempo)
+        } else {
+            (pp[33] as f64 * ifs as f64) / 384.0
+        };
+        p.reverb_pre = (rnd(pd) as i32).max(1);
+        let decay = f32r((pp[36] as f64 * ifs as f64) / 10.0);
+        let lowcut = if pp[31] == 0x13 { 0.0 } else { pp[31] as f64 };
+        let highcut = if pp[32] == 0xdd { 0.0 } else { pp[32] as f64 };
+        let damp = if pp[37] == 0xdd { 0.0 } else { pp[37] as f64 };
+        let (room, diff, colour) = (pp[34], pp[35], pp[38]);
+        p.reverb_wet = (pp[39] as f32) * 0.00390625f32;
+        let inv = f32r(1.0 / ifs as f64);
+        let onepole = |f_in: f64| -> f32 {
+            if f_in == 0.0 {
+                return 1.0f32;
+            }
+            let mut f = f_in;
+            let h = f32r(ifs as f64 * 0.5);
+            if !(h > f) {
+                f = h;
+            }
+            let w = f * 628.3185307179587 * inv;
+            let b = f32r(2.0 - w.cos());
+            let bb = f32r(b * b);
+            (1.0 - (b - (bb - 1.0).sqrt())) as f32
+        };
+        let r = &mut p.reverb_proto;
+        if lowcut == 0.0 {
+            r.c_lc = 0.0;
+        } else {
+            let mut f = lowcut;
+            let h = f32r(ifs as f64 * 0.5);
+            if !(h > f) {
+                f = h;
+            }
+            let t = f32r((f * K_PI * inv).tan());
+            r.c_lc = ((t - 1.0) / (t + 1.0)) as f32;
+        }
+        r.c_hc = onepole(highcut);
+        let muldiv = |a: i64, b: i64, c: i64| -> i64 {
+            let pr = a * b;
+            let qq = pr.abs() / c.abs();
+            if (pr >= 0) == (c > 0) { qq } else { -qq }
+        };
+        let rr_room = muldiv(ifs as i64, room as i64 + 15, 0x73);
+        for i in 0..12 {
+            r.l[i] = muldiv(crate::plate_reverb::PlateReverb::LINES[i] as i64, rr_room, 20000).max(1) as i32;
+        }
+        for i in 0..7 {
+            r.tl[i] = muldiv(crate::plate_reverb::PlateReverb::TAPS_L[i] as i64, rr_room, 20000) as i32;
+            r.tr[i] = muldiv(crate::plate_reverb::PlateReverb::TAPS_R[i] as i64, rr_room, 20000) as i32;
+        }
+        let fd = f32r(diff as f64 * 0.01);
+        let hh = f32r(inv * 0.5);
+        let ln_1e3 = 0.001f64.ln();
+        if fd == 0.0 {
+            r.c_in = 0.0;
+            r.c1 = 0.0;
+            r.c2 = 0.0;
+        } else {
+            let gg = |a: i32, b: i32, kf: f64| -> f32 {
+                let xx = (((a + b) as f32) * (hh as f32)) as f64;
+                ((ln_1e3 * xx / (fd * kf)).exp()) as f32
+            };
+            r.c_in = gg(r.l[0], r.l[1], 0.07);
+            r.c1 = gg(r.l[4], r.l[8], 0.35);
+            r.c2 = gg(r.l[6], r.l[10], 0.51);
+        }
+        let ssum = ((r.l[5] + r.l[7] + r.l[9] + r.l[11]) as f32) as f64;
+        r.g = ((0.25 * (ln_1e3 * ssum / decay)).exp()) as f32;
+        r.c_damp = onepole(damp);
+        let kc = if (0..=4).contains(&colour) { crate::plate_reverb::PlateReverb::COLOUR_FACTOR[colour as usize] } else { 1.0 };
+        let d2 = f32r((0.25 * (ln_1e3 * ssum / f32r(decay * (kc as f32) as f64))).exp());
+        let mut rr = f32r(d2 / r.g as f64);
+        r.c48 = ((rr - 1.0) * 0.5) as f32;
+        if rr > 1.0 {
+            rr = 1.0;
+        }
+        let t = f32r((500.0 * K_PI * inv).tan());
+        r.c44 = (((t as f32) - (rr as f32)) / ((t as f32) + (rr as f32))) as f32;
+    }
+}
+
+/// The effects tail (100 ms at 44.1 kHz plus the chorus ring).
+fn tail_of(p: &Patch) -> i32 {
+    ((p.fs as i64 * 100 / 44100) as i32) + if p.chorus_on { p.chorus_ring } else { 0 }
+}
+
+/// Derive the patch for a parsed state (C++ `buildPatch`). `quality` below 0
+/// reads P[54]; the chorus ring is sized for blocks of `max_block`.
+pub fn build_patch(state: &StateData, fs_host: f64, quality: i32, tempo: f64, max_block: i32) -> Patch {
+    let mut p = Patch {
+        state: state.clone(),
+        p: state.p,
+        fl: [0; 0x28],
+        quality: 0, interp: 1, qt: 0, osf: 1, rich: 0, n: 0, m: 0, hop: 0, b: 0, lmap: 0,
+        hop_ms: 50.0, fs_host, fs: fs_host, r588: 1.0, xysmooth: 0.0, tempo, env_rate: 0.0, env_rate_tempo: 0.0,
+        oversample_filter: true, rate_limit: 0.0, declick_len: 0.0, master: 1.0, master_cents: 0,
+        pre: 0.0, dec: -1.0, rel: 0.0, full: 0.0, morph: 0.0, seed1: -1, seed2: -1, fcut: 0.0, fres: 0.0,
+        ftype: 0, forder: 0, fflat: 0, alt: false, norm: false, isqrt: false, logx: false,
+        arts: Vec::new(), has_forced: false, m_forced: Vec::new(), m_imp: Vec::new(), m_dec: Vec::new(), m_rel: Vec::new(),
+        first: 0, last: 0, gnorm: 1.0, ph_re: Vec::new(), ph_im: Vec::new(), fft_n: 0, speed_k: 0.0,
+        eq: [EqBand { on: false, c: Coef::default() }; 3],
+        chorus_on: false, chorus_dry: 1.0, taps: Vec::new(), chorus_d: 0, chorus_ring: 0,
+        delay_on: false, delay_size: 0, delay_len: 1, delay_off_l: 0, delay_off_r: 0, delay_mode: 0, delay_fb: 0.0, delay_wet: 0.0,
+        reverb_on: false, reverb_proto: crate::plate_reverb::PlateReverb::default(), reverb_pre: 1, reverb_wet: 0.0,
+        tail_len: 0, max_block, fallbacks: Vec::new(),
+    };
+    for o in 0x200..0x228 {
+        p.fl[(o - 0x200) as usize] = state.byte(o);
+    }
+    let pp = p.p;
+    let q = if quality >= 0 { quality } else { pp[54] }.clamp(0, 4);
+    p.quality = q;
+    const TAB: [[i32; 5]; 5] = [[1, 0, 50, 96, 0], [2, 0, 50, 96, 0], [2, 1, 50, 48, 1], [2, 2, 25, 24, 1], [6, 2, 25, 8, 1]];
+    p.interp = TAB[q as usize][0];
+    p.qt = TAB[q as usize][1];
+    p.hop_ms = TAB[q as usize][2] as f64;
+    let ctl = TAB[q as usize][3];
+    p.osf = if TAB[q as usize][4] != 0 { 2 } else { 1 };
+    p.fs = fs_host * p.osf as f64;
+    let fs = p.fs;
+    p.rich = pp[52].clamp(2, 16);
+    if p.rich != pp[52] {
+        p.fallbacks.push("richness out of range".to_string());
+    }
+    if p.rich < 10 && fs < 88200.0 && p.qt < 1 {
+        p.qt = 1;
+    }
+    p.n = 1 << (p.rich + p.qt);
+    p.m = (1 << (p.rich - 1)) - 1;
+    p.hop = rnd(p.hop_ms * 0.001 * fs) as i32;
+    let r588 = ctl as f64 * fs / 44100.0;
+    p.b = (rnd(r588 / 4.0) as i32 * 4).max(4);
+    p.r588 = (p.b as f64 * ctl as f64) / (r588 * 96.0);
+    p.xysmooth = f32r((0.01f64.ln() * p.r588 / 96.0).exp());
+    let d3 = (p.r588 * 96.0) / 44100.0;
+    p.env_rate = d3 * 2.0;
+    p.env_rate_tempo = d3 * tempo / 60.0;
+    p.oversample_filter = fs < 88200.0;
+    p.rate_limit = f32r(0.001 * 44100.0 / fs);
+    let r20 = 44100.0 / fs;
+    p.declick_len = f32r(96.0 / (r20 * r20));
+    design_master(&mut p);
+    design_timbre(&mut p);
+    design_filter_knobs(&mut p);
+    p.ftype = pp[49];
+    p.forder = pp[50];
+    p.fflat = pp[51];
+    if p.forder > 0 && !(0..=3).contains(&p.ftype) {
+        p.fallbacks.push("unknown filter type (filter off)".to_string());
+        p.forder = 0;
+    }
+    p.forder = p.forder.min(8);
+    p.alt = p.flag(0x224) != 0;
+    p.norm = p.flag(0x225) != 0;
+    p.isqrt = p.flag(0x226) != 0;
+    p.logx = p.flag(0x213) != 0;
+    // articulators
+    let mut arts: Vec<PatchArt> = Vec::with_capacity(13);
+    for (k, a) in state.arts.iter().enumerate() {
+        let mut pa = PatchArt {
+            base: a.base,
+            envamt: a.envamt,
+            lfoamt: a.lfoamt,
+            mode: a.mode,
+            env: Evaluator::build(&a.env, -1.0),
+            lfo: Evaluator::build(&a.lfo, -1.0),
+            key: Evaluator::build(&a.key, 1.0),
+            vel: Evaluator::build(&a.vel, 1.0),
+            adsr: a.adsr,
+            lfo_knobs: a.lfo_knobs,
+            lfo_extra: a.lfo_extra,
+            xtab: Vec::new(),
+            ytab: Vec::new(),
+        };
+        for (t, src) in [&a.x, &a.y].iter().enumerate() {
+            let c = Evaluator::build(src, 1.0);
+            let v = c.render(513, f32r(1.0 / 512.0));
+            let dst: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+            if t == 0 { pa.xtab = dst } else { pa.ytab = dst }
+        }
+        if k < 5 && a.lfo.enabled != 0 && (a.lfo.flags & 2) != 0 {
+            p.fallbacks.push("global LFO (runs per voice)".to_string());
+        }
+        arts.push(pa);
+    }
+    p.arts = arts;
+    // per-partial maps
+    let m = p.m;
+    let l = (m + m / 2).min(0x8000);
+    p.lmap = l;
+    let xs: Vec<f64> = (0..l).map(|i| (if p.logx { ((i + 1) as f64).log2() / 15.0 } else { i as f64 / 32767.0 }) + 5.960464477539063e-08).collect();
+    let ln3 = 3.0f64.ln();
+    for k in 13..=16usize {
+        let c = Evaluator::build(&state.maps[k - 13], 1.0);
+        let dst = match k { 13 => &mut p.m_forced, 14 => &mut p.m_imp, 15 => &mut p.m_dec, _ => &mut p.m_rel };
+        if k == 13 && c.is_constant() && c.y[0] == 0.0 {
+            p.has_forced = false;
+            continue;
+        }
+        if k == 13 {
+            p.has_forced = true;
+        }
+        let n = if k == 13 { m } else { l };
+        let tmp = c.seq_eval(&xs[..(n.min(l).max(0) as usize)]);
+        let mut v: Vec<f32> = tmp.iter().map(|&x| (x as f32).clamp(0.0, 1.0)).collect();
+        if k != 13 {
+            for e in &mut v {
+                // e·2·ln3 in float, then exp in double, halved (C++ order)
+                if *e * 2.0 == 1.0 { *e = 1.0 } else { let ex = (((*e * 2.0) * (ln3 as f32)) as f64).exp() - 1.0; *e = f32r(ex * 0.5) as f32; }
+            }
+        }
+        if p.isqrt && k <= 14 + if p.alt { 1 } else { 0 } {
+            for (i, e) in v.iter_mut().enumerate() {
+                *e *= (1.0 / ((i + 1) as f64).sqrt()) as f32;
+            }
+        }
+        let pat = pp[58 + (k - 13)];
+        if pat > 0 {
+            const FILL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+            for (i, e) in v.iter_mut().enumerate() {
+                let hit = if pat < 5 { (i as i32 % (pat + 1)) == pat } else { pat - 2 != 0 && (i as i32 % (pat - 2)) > 0 };
+                if hit {
+                    *e = FILL[k - 13];
+                }
+            }
+        }
+        let mut ln = v.len();
+        while ln > m as usize && ln >= 2 && v[ln - 1] == v[ln - 2] {
+            ln -= 1;
+        }
+        v.truncate(ln);
+        if k == 13 {
+            for e in &mut v {
+                *e = 1.0f32 - *e;
+            }
+        }
+        *dst = v;
+    }
+    // update span (a trimmed map is held at its last level past its end)
+    {
+        let hold = |v: &[f32], i: usize| -> f32 { if v.is_empty() { 0.0 } else { v[i.min(v.len() - 1)] } };
+        let (mut fi, mut la) = (-1i32, -1i32);
+        for i in 0..m as usize {
+            let nz = if p.alt {
+                (hold(&p.m_imp, i) as f64 - hold(&p.m_dec, i) as f64).abs() > TINY24
+            } else {
+                hold(&p.m_imp, i) as f64 > TINY24
+            };
+            if nz {
+                if fi < 0 { fi = i as i32 }
+                la = i as i32;
+            }
+        }
+        p.first = if fi >= 0 { fi } else { m };
+        p.last = if la >= 0 { la + 1 } else { m };
+        p.gnorm = 1.0;
+        if p.norm {
+            let rms_of = |v: &[f32]| -> f64 {
+                if v.is_empty() {
+                    return 0.0;
+                }
+                let sq: Vec<f32> = v.iter().map(|&x| x * x).collect();
+                let s = sq[0] + pairwise_sum_f32(&sq[1..]);
+                ((s as f64) / m as f64).sqrt()
+            };
+            let mut r = rms_of(&p.m_imp.clone());
+            if p.alt {
+                r = r.max(rms_of(&p.m_dec.clone()));
+            }
+            if r > TINY24 {
+                p.gnorm = f32r(0.5 / r);
+            }
+        }
+    }
+    // phases (seed 3)
+    {
+        let mut th = vec![0.0f32; m.max(0) as usize];
+        rand32f(&mut th, 0.0, 6.2831855f32, 3);
+        let s = 1.0 / (m as f64).sqrt();
+        let mut re = vec![0.0f32; th.len()];
+        let mut im = vec![0.0f32; th.len()];
+        for i in 0..th.len() {
+            let r = (s * (th[i] as f64).cos()) as f32;
+            let j = (s * (th[i] as f64).sin()) as f32;
+            re[i] = if (r as f64).abs() < TINY24 as f32 as f64 { 0.0 } else { r };
+            im[i] = if (j as f64).abs() < TINY24 as f32 as f64 { 0.0 } else { j };
+        }
+        p.ph_re = re;
+        p.ph_im = im;
+    }
+    p.fft_n = p.n; // Fft::init(N): its tables serve only the render
+    p.speed_k = f32r(f32r(33488.07421875) * (1i32 << p.qt) as f64);
+    for k in 0..3 {
+        design_eq_band(&mut p, k, true);
+    }
+    design_chorus(&mut p);
+    p.tail_len = tail_of(&p);
+    design_delay(&mut p);
+    design_reverb(&mut p);
+    p
+}
+
+/// The fallback list for a saved state (C++ `ogunFallbacks`): the patch's
+/// own list at 44.1 kHz, plus the per-instance Seed 2 counter.
+pub fn ogun_fallbacks(state: &[u8], autogun: bool) -> Vec<String> {
+    let s = match parse_state(state, autogun) {
+        Some(s) => s,
+        None => return vec!["state not usable".to_string()],
+    };
+    let mut f = build_patch(&s, 44100.0, -1, 140.0, 512).fallbacks;
+    if s.p[11] < 1 && s.p[9] != 0 {
+        f.push("Seed 2 random (fixed per-instance counter)".to_string());
+    }
+    f
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1711,5 +2622,317 @@ mod tests {
         assert_eq!(c0.pts[1].y, 0.5f32 as f64);
         assert_eq!(c0.pts[1].mode, 0);
         assert_eq!(c0.decay, -1); // the stored header value, kept under cfgEnv (0x2d & 12)
+    }
+
+    fn parsed_v18() -> StateData {
+        parse_state(&ogun_v18_state(), false).unwrap()
+    }
+
+    fn patch_of(s: &StateData) -> Patch {
+        build_patch(s, 44100.0, -1, 140.0, 512)
+    }
+
+    fn set_flag(s: &mut StateData, plug_off: i32, v: u8) {
+        s.body[(plug_off - 0x12c) as usize] = v;
+    }
+
+    #[test]
+    fn patch_quality_master_and_timbre_laws() {
+        // tests.cpp `ogun_engine` state (simplified): P[54]=0 (quality 0), P[52]=9
+        let p = patch_of(&parsed_v18());
+        assert_eq!((p.quality, p.interp, p.qt, p.osf), (0, 1, 1, 1)); // qt bumped: rich<10, fs<88200
+        assert_eq!((p.rich, p.n, p.m, p.fft_n), (9, 1024, 255, 1024));
+        assert_eq!(p.hop, 2205); // 50 ms at 44.1 kHz
+        assert_eq!(p.b, 96);
+        assert!((p.r588 - 1.0).abs() < 1e-12);
+        assert!((p.xysmooth - (0.01f64.ln() / 96.0).exp()).abs() < 1e-7);
+        assert!((p.env_rate - 2.0 * 96.0 / 44100.0).abs() < 1e-15);
+        assert!((p.env_rate_tempo - 96.0 / 44100.0 * 140.0 / 60.0).abs() < 1e-15);
+        assert!(p.oversample_filter);
+        assert_eq!(p.declick_len, 96.0);
+        assert_eq!(p.master, 1.0); // P[0]=128 → x=1
+        assert_eq!(p.master_cents, 0);
+        assert_eq!((p.pre, p.dec, p.rel, p.full, p.morph), (0.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!((p.seed1, p.seed2), (-1, -1)); // P[10]=P[11]=0
+        assert_eq!(p.fcut, 180.0 * 0.00390625);
+        assert_eq!(p.speed_k, 66976.1484375); // f32(33488.07421875 · 2^qt), qt=1
+        assert_eq!(p.tail_len, 100 + p.chorus_ring);
+        // master law at P[0]=64 and the Autogun quarter-level variant
+        let mut s = parsed_v18();
+        s.p[0] = 64;
+        s.p[1] = -3;
+        s.p[2] = 25;
+        let p2 = patch_of(&s);
+        let expect = ((0.5f64 * (3.0f64.ln() as f32 as f64)).exp() - 1.0) * 0.5;
+        assert!((p2.master - expect).abs() < 1e-7, "{} vs {expect}", p2.master);
+        assert_eq!(p2.master_cents, -275);
+        let mut sa = parse_state(&ogun_v18_state(), true).unwrap();
+        sa.p[0] = 64;
+        let pa = patch_of(&sa);
+        assert!((pa.master - expect * 0.25).abs() < 1e-7);
+        // seeds and the decay hold sentinel
+        let mut s3 = parsed_v18();
+        s3.p[6] = 10000;
+        s3.p[10] = 1;
+        s3.p[11] = 2;
+        let p3 = patch_of(&s3);
+        assert_eq!(p3.dec, -1.0);
+        assert_eq!(p3.seed1, 1959002099);
+        assert_eq!(p3.seed2, 292531208);
+        // quality table rows via an explicit quality (C++ tab[q])
+        let p4 = build_patch(&parsed_v18(), 48000.0, 4, 120.0, 256);
+        assert_eq!((p4.interp, p4.qt, p4.osf), (6, 2, 2));
+        assert_eq!(p4.fs, 96000.0);
+        assert_eq!(p4.n, 1 << (9 + 2));
+    }
+
+    #[test]
+    fn patch_fallback_strings_match_the_cpp() {
+        // tests.cpp `ogun_engine`: CHECK (lynx::ogunFallbacks (blob).empty())
+        assert!(ogun_fallbacks(&ogun_v18_state(), false).is_empty());
+        assert_eq!(ogun_fallbacks(&[1, 2, 3], false), vec!["state not usable".to_string()]);
+        // Seed 2 random: P[11] < 1 with P[9] != 0 (appended after the patch list)
+        let mut blob = ogun_v18_state();
+        assert!(ogun_set_param(&mut blob, 9, 5));
+        let f = ogun_fallbacks(&blob, false);
+        assert_eq!(f.last().map(|s| s.as_str()), Some("Seed 2 random (fixed per-instance counter)"));
+        // richness out of range
+        let mut s = parsed_v18();
+        s.p[52] = 20;
+        let p = patch_of(&s);
+        assert_eq!(p.rich, 16);
+        assert_eq!(p.n, 1 << 16);
+        assert!(p.fallbacks.iter().any(|x| x == "richness out of range"));
+        // unknown filter type (filter off), and the order clamp at 8
+        let mut s = parsed_v18();
+        s.p[49] = 9;
+        s.p[50] = 2;
+        let p = patch_of(&s);
+        assert_eq!(p.forder, 0);
+        assert!(p.fallbacks.iter().any(|x| x == "unknown filter type (filter off)"));
+        let mut s = parsed_v18();
+        s.p[49] = 1;
+        s.p[50] = 99;
+        let p = patch_of(&s);
+        assert_eq!(p.forder, 8);
+        assert!(!p.fallbacks.iter().any(|x| x.contains("filter")));
+        // unknown EQ band type reported only at a non-zero level
+        let mut s = parsed_v18();
+        s.p[40] = 50;
+        s.eqtype[0] = 5; // dtype 11
+        let p = patch_of(&s);
+        assert!(!p.eq[0].on);
+        assert!(p.fallbacks.iter().any(|x| x == "unknown EQ band type (band off)"));
+        let mut s = parsed_v18();
+        s.eqtype[0] = 5;
+        assert!(!patch_of(&s).fallbacks.iter().any(|x| x.contains("EQ")));
+        // a peaking band (eqtype 0 → dtype 6) is on with unity DC gain
+        let mut s = parsed_v18();
+        s.p[40] = 50;
+        s.eqtype[0] = 0;
+        s.p[43] = 32768;
+        let p = patch_of(&s);
+        assert!(p.eq[0].on);
+        let c = p.eq[0].c;
+        // the C++ `design` coefficients at A = e^(0.5·0.025·ln 10), p3 from width 0
+        assert!((c.b0 - 1.0095497997378482).abs() < 1e-12, "{}", c.b0);
+        assert!((c.b1 - -1.3454847542551358).abs() < 1e-12, "{}", c.b1);
+        assert!((c.b2 - 0.366329835538555).abs() < 1e-12, "{}", c.b2);
+        assert!((c.a1 - -1.3463348857599975).abs() < 1e-12, "{}", c.a1);
+        assert!((c.a2 - 0.37502950377154143).abs() < 1e-12, "{}", c.a2);
+        // global LFO: only articulators 0…4 count
+        let mut s = parsed_v18();
+        s.arts[1].lfo.enabled = -1;
+        s.arts[1].lfo.flags = 2;
+        s.arts[5].lfo.enabled = -1;
+        s.arts[5].lfo.flags = 2;
+        let p = patch_of(&s);
+        assert_eq!(p.fallbacks.iter().filter(|x| x.as_str() == "global LFO (runs per voice)").count(), 1);
+        s.arts[0].lfo.enabled = -1;
+        s.arts[0].lfo.flags = 2;
+        assert_eq!(patch_of(&s).fallbacks.iter().filter(|x| x.as_str() == "global LFO (runs per voice)").count(), 2);
+    }
+
+    #[test]
+    fn patch_maps_span_phases_and_norm() {
+        let p = patch_of(&parsed_v18());
+        assert_eq!(p.lmap, 382); // min(M + M/2, 0x8000), M=255
+        assert!(!p.has_forced); // the flat-zero forced map
+        assert!(p.m_forced.is_empty());
+        // impulse map: 0.6 at partial 1 → (3^(2·0.6) − 1)/2 through the float chain
+        let e = 0.6f32;
+        let arg = ((e * 2.0) * (3.0f64.ln() as f32)) as f64;
+        let expect = (((arg.exp() - 1.0) * 0.5) as f32) as f64;
+        assert!((p.m_imp[0] as f64 - expect).abs() < 1e-7, "{} vs {expect}", p.m_imp[0]);
+        // the flat 0.5 release map: the ×2=1 special case, trimmed to one point
+        assert_eq!(p.m_rel.len(), 255); // trimmed down to M, no further
+        assert!(p.m_rel.iter().all(|&x| x == 1.0));
+        assert_eq!((p.first, p.last), (0, 255));
+        assert_eq!(p.gnorm, 1.0); // norm flag (0x225) clear in this state
+        assert_eq!((p.ph_re.len(), p.ph_im.len()), (255, 255));
+        let power: f64 = p.ph_re.iter().zip(&p.ph_im).map(|(r, i)| (*r as f64).powi(2) + (*i as f64).powi(2)).sum();
+        assert!((power - 1.0).abs() < 2e-4, "phase power {power}");
+        // a non-zero constant forced map: held, then stored as 1 − F
+        let mut s = parsed_v18();
+        for pt in &mut s.maps[0].pts {
+            pt.y = 0.4;
+        }
+        let p = patch_of(&s);
+        assert!(p.has_forced);
+        assert_eq!(p.m_forced.len(), 255);
+        assert!(p.m_forced.iter().all(|&x| (x - 0.6f32).abs() < 1e-7));
+        // the pattern knob P[59]=1 zeroes odd impulse partials (fill 0 for k=14)
+        let mut s = parsed_v18();
+        s.p[59] = 1;
+        let p = patch_of(&s);
+        assert_eq!(p.m_imp[1], 0.0);
+        assert!(p.m_imp[2] > 0.0);
+        // norm (0x225): gnorm = f32(0.5 / rms(m_imp)) with the RMS over M
+        let mut s = parsed_v18();
+        set_flag(&mut s, 0x225, 1);
+        let p = patch_of(&s);
+        assert!(p.norm);
+        let sq: f64 = p.m_imp.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let expect = 0.5 / (sq / 255.0).sqrt();
+        assert!((p.gnorm - expect).abs() < expect * 1e-6, "{} vs {expect}", p.gnorm);
+        // isqrt (0x226, not alt): impulse partial i gains 1/sqrt(i+1)
+        let base = patch_of(&parsed_v18());
+        let mut s = parsed_v18();
+        set_flag(&mut s, 0x226, 1);
+        let p = patch_of(&s);
+        assert_eq!(p.m_imp[0], base.m_imp[0]);
+        assert!((p.m_imp[1] as f64 - base.m_imp[1] as f64 / 2f64.sqrt()).abs() < 1e-7);
+        assert!((p.m_imp[3] as f64 - base.m_imp[3] as f64 / 2.0).abs() < 1e-7);
+    }
+
+    #[test]
+    fn patch_articulator_tables() {
+        let p = patch_of(&parsed_v18());
+        assert_eq!(p.arts.len(), 13);
+        assert_eq!(p.arts[0].env.enabled, -1); // the volume envelope in the test state
+        assert_eq!(p.arts[1].env.enabled, 0);
+        assert_eq!((p.arts[0].mode, p.arts[1].mode), (0, 1));
+        assert!((p.arts[1].lfoamt - 0.3f32 as f64).abs() < 1e-9);
+        // flat X maps at 1: value 1 − centre (0 for k=0, 0.5 for k=1) across all 513
+        assert!(p.arts[0].xtab.iter().all(|&x| x == 1.0));
+        assert!(p.arts[1].xtab.iter().all(|&x| x == 0.5));
+        assert_eq!(p.arts[0].ytab.len(), 513);
+        // the evaluator's sustain weights and release point (C++ coeffs tail)
+        let ev = &p.arts[0].env;
+        assert_eq!(ev.w.len(), ev.dx.len());
+        assert_eq!(ev.rel, ev.sus);
+    }
+
+    #[test]
+    fn patch_chorus_laws() {
+        let p = patch_of(&parsed_v18()); // P[19]=2, the other chorus knobs 0 (wet 0)
+        assert!(p.chorus_on);
+        assert_eq!(p.taps.len(), 4); // 2 · order
+        assert_eq!(p.chorus_dry, 1.0);
+        assert_eq!(p.taps.iter().map(|t| t.ch).collect::<Vec<_>>(), vec![0, 0, 1, 1]);
+        assert!(p.taps[2].ph0 >= 0x8000_0000); // the right channel's half-turn start
+        assert!(p.taps.iter().all(|t| t.g_l == 0.0 && t.g_r == 0.0)); // wet = 0 when P[25]=0
+        assert!(p.chorus_d >= 8);
+        assert_eq!(p.chorus_ring, 512 + p.chorus_d); // maxBlock · osf + D
+        // with the mix knob up, taps 0 (L) and 3 (R) share the unit base gain
+        let mut s = parsed_v18();
+        for (i, v) in [(20, 400), (21, 300), (22, 144), (23, 64), (24, 64), (25, 64)] {
+            s.p[i] = v;
+        }
+        let p = patch_of(&s);
+        assert!(p.taps[0].g_l > 0.0);
+        assert_eq!(p.taps[3].g_r, p.taps[0].g_l);
+        assert!(p.chorus_dry < 1.0 && p.chorus_dry > 0.0);
+        // chorus off
+        let mut s = parsed_v18();
+        s.p[19] = 0;
+        let p = patch_of(&s);
+        assert!(!p.chorus_on && p.taps.is_empty() && p.chorus_dry == 1.0 && p.chorus_ring == 0);
+        assert_eq!(p.tail_len, 100);
+    }
+
+    #[test]
+    fn patch_delay_laws() {
+        let p = patch_of(&parsed_v18()); // b358 = [0,1,0]: on, not tempo-synced, knobs 0
+        assert!(p.delay_on);
+        assert_eq!((p.delay_len, p.delay_fb, p.delay_wet), (1, 0.0, 0.0));
+        assert_eq!(p.delay_size, 513); // 512·1 + off(0) + len(1)
+        // offsets follow the sign of P[28]; |P[28]|=512 gives a 22050-sample offset at 44.1 kHz
+        let mut s = parsed_v18();
+        s.p[27] = 384;
+        s.p[28] = -512;
+        s.p[29] = 64;
+        let p = patch_of(&s);
+        assert_eq!(p.delay_len, 44100); // 384 · 44100 / 384
+        assert_eq!((p.delay_off_l, p.delay_off_r), (22050, 0));
+        let av = 0.5f32;
+        let e = ((av * 2.39789534f32) as f64).exp() - 1.0;
+        let expect = ((e * (0.1f32 as f64)) as f32) as f64;
+        assert!((p.delay_wet - expect).abs() < 1e-7, "{} vs {expect}", p.delay_wet);
+        let mut s2 = parsed_v18();
+        s2.p[29] = -64;
+        assert!(patch_of(&s2).delay_wet < 0.0);
+        // tempo-synced: P[27] · fs · 0.3125 / tempo
+        let mut s = parsed_v18();
+        s.b358[0] = 1;
+        s.p[27] = 384;
+        assert_eq!(patch_of(&s).delay_len, 37800);
+        // off: the length keeps its Patch default of 1
+        let mut s = parsed_v18();
+        s.b358[1] = 0;
+        let p = patch_of(&s);
+        assert!(!p.delay_on && p.delay_len == 1);
+    }
+
+    #[test]
+    fn patch_reverb_laws() {
+        let p = patch_of(&parsed_v18()); // P[53]&0xff = 1, the other reverb knobs 0
+        assert!(p.reverb_on);
+        assert_eq!(p.reverb_wet, 0.0);
+        assert_eq!(p.reverb_pre, 1); // max(1, rnd(0))
+        assert_eq!(p.reverb_proto.g, 0.0); // decay 0 → exp(−inf)
+        assert_eq!(p.reverb_proto.c_lc, 0.0);
+        assert_eq!(p.reverb_proto.c_hc, 1.0); // onepole(0)
+        // room Rr = 44100·15/115 = 5752 (muldiv, truncating)
+        assert_eq!(p.reverb_proto.l[0], 40); // max(1, 142·5752/20000)
+        assert_eq!(p.reverb_proto.tl[0], 76); // 266·5752/20000
+        // a full knob set
+        let mut s = parsed_v18();
+        for (i, v) in [(31, 120), (32, 120), (33, 384), (34, 20), (35, 50), (36, 1000), (37, 100), (38, 2), (39, 60)] {
+            s.p[i] = v;
+        }
+        let p = patch_of(&s);
+        assert_eq!(p.reverb_wet, 0.234375); // 60 · 2^-8
+        assert_eq!(p.reverb_pre, 44100); // 384 · 44100 / 384 (flag 0x201 clear)
+        assert_eq!(p.reverb_proto.l[5], 2988); // muldiv(4453, 13421, 20000), Rr = 44100·35/115
+        assert!(p.reverb_proto.g > 0.0 && p.reverb_proto.g < 1.0);
+        assert!(p.reverb_proto.c_damp < p.reverb_proto.c_hc); // onepole rises with frequency
+        // the tempo-synced predelay (flag 0x201)
+        set_flag(&mut s, 0x201, 1);
+        assert_eq!(patch_of(&s).reverb_pre, 37800);
+        // P[31] = 0x13 is the "no low cut" sentinel
+        let mut s = parsed_v18();
+        s.p[31] = 0x13;
+        assert_eq!(patch_of(&s).reverb_proto.c_lc, 0.0);
+        // off
+        let mut s = parsed_v18();
+        s.p[53] = 0;
+        let p = patch_of(&s);
+        assert!(!p.reverb_on && p.reverb_wet == 0.0 && p.reverb_pre == 1);
+    }
+
+    #[test]
+    fn seed_mix_and_uniform_generator_literals() {
+        // mix32(P − 0x20cf, 0x1cfc) at the timbre seeds, and the seed-3 phase
+        // stream (rand32f over 0…2π), as the C++ computes them
+        assert_eq!(mix32(1 - 0x20cf, 0x1cfc), 1959002099);
+        assert_eq!(mix32(2 - 0x20cf, 0x1cfc), 292531208);
+        assert_eq!(mix32(10 - 0x20cf, 0x1cfc), 2108304296);
+        let mut th = [0.0f32; 4];
+        rand32f(&mut th, 0.0, 6.2831855, 3);
+        let expect = [4.202383041381836f32, 0.8175121545791626, 5.526564598083496, 4.619737148284912];
+        for (got, want) in th.iter().zip(expect) {
+            assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+        }
     }
 }

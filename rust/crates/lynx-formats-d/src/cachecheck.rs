@@ -109,17 +109,24 @@ fn log_line(line: &str) {
     let path = std::path::PathBuf::from(&log.0);
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > 64 * 1024 {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                let cut = text[text.len() / 2..].find('\n').map(|i| text.len() / 2 + i + 1);
-                if let Some(cut) = cut {
-                    let _ = std::fs::write(&path, &text[cut..]);
-                }
+            if let Ok(text) = std::fs::read(&path) {
+                let _ = std::fs::write(&path, trim_log(&text));
             }
         }
     }
     use std::io::Write;
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(file, "{line}");
+    }
+}
+
+/// A log kept under 64 KB (`logLine` in the C++): past the middle, everything up to the next newline
+/// is cut away (the newest half); no newline there at all leaves an empty log (the C++ truncates the
+/// file either way). Bytes, not text: log lines carry file paths, which need not be UTF-8.
+fn trim_log(text: &[u8]) -> &[u8] {
+    match text[text.len() / 2..].iter().position(|b| *b == b'\n') {
+        Some(at) => &text[text.len() / 2 + at + 1..],
+        None => &[],
     }
 }
 
@@ -596,5 +603,42 @@ mod tests {
         // a sidecar with the prefix but no size field cannot be called cut short: a mismatch
         let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(sidecar_matches("lynx-cache-check xxh3 deadbeef", &bytes), Verdict::Mismatch);
+    }
+
+    // the log line (CacheCheck190tgTests.inc's soundfont case uses the same three calls): a trimmed
+    // log keeps the newest lines, in bytes
+    #[test]
+    fn the_log_is_trimmed_to_its_newest_half_in_bytes() {
+        // past the middle, up to and including the next newline, goes
+        let mut text = vec![b'a'; 100];
+        text.push(b'\n');
+        text.extend_from_slice(b"newer\n");
+        assert_eq!(trim_log(&text), b"newer\n");
+        // no newline in the second half: the C++ truncates to empty
+        assert_eq!(trim_log(&[b'a'; 100]), b"");
+        assert_eq!(trim_log(b""), b"");
+        // a multi-byte character straddling the middle is not a panic (paths in log lines)
+        let mut text = vec![b'a'; 51];
+        text.extend_from_slice("é".as_bytes()); // bytes 51..53; the middle of 103 is inside it
+        text.extend_from_slice(b"\nnew\n");
+        assert_eq!(trim_log(&text), b"new\n");
+    }
+
+    #[test]
+    fn the_log_file_gets_one_line_per_report() {
+        let dir = std::env::temp_dir().join(format!("lynx-formats-d-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache-check.log");
+        set_log_file(path.to_str().unwrap());
+        let before = rebuilt_count();
+        report_rebuilt("soundfont-index.txt", Verdict::Mismatch);
+        report_damaged("x.pcm", Verdict::Truncated, "decoded again");
+        assert!(rebuilt_count() >= before + 2);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("cache file soundfont-index.txt failed its check (its content hash does not match: a changed byte) and was rebuilt"), "{log}");
+        assert!(log.contains("cache file x.pcm was damaged (its size does not match: cut short); decoded again"), "{log}");
+        set_log_file("");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

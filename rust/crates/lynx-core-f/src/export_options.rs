@@ -1737,4 +1737,20 @@ mod tests {
         assert_eq!(onto.len(), 1);
         assert_eq!(onto[0].options, b);
     }
+
+    // Rea139Tests.inc `rea139_last_exported_formats_like_fl` (the single-format entry):
+    // an FL File > Export > "<format> file..." entry opens with that format alone
+    #[test]
+    fn rea139_with_single_format_clears_the_rest() {
+        let mut both = Options::default();
+        both.format = Format::Wav;
+        both.more_formats = (1 << Format::Mp3 as u32) | (1 << Format::Flac as u32);
+        let single = with_single_format(both.clone(), Format::Mp3);
+        assert_eq!(single.format, Format::Mp3);
+        assert_eq!(single.more_formats, 0);
+        assert_eq!(formats_of(&single), vec![Format::Mp3]);
+        // every other field rides through untouched
+        assert_eq!(single.wav_bits, both.wav_bits);
+        assert_eq!(single.sample_rate, both.sample_rate);
+    }
 }

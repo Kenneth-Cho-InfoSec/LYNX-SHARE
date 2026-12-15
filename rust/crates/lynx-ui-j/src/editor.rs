@@ -225,6 +225,90 @@ impl std::fmt::Display for Beats {
     }
 }
 
+/// One vertical grid line of the editor's paint: its tick, its x pixel (the C++ casts the double to int), whether
+/// it is a bar line, and the bar number FL draws at the top of a bar line (1-based).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridLine {
+    pub tick: i64,
+    pub x: i32,
+    pub is_bar: bool,
+    pub label: Option<i64>,
+}
+
+impl Geometry {
+    /// The grid lines FL's paint draws: a line every beat from the beat at or before `scroll`, bar lines longer in
+    /// the sense that only they survive when a beat is narrower than 8 px. A non-positive bar length draws nothing
+    /// (the C++ assumes a valid song meter).
+    pub fn grid_lines(&self, bar_ticks: i64) -> Vec<GridLine> {
+        if bar_ticks <= 0 {
+            return Vec::new();
+        }
+        let beat_pixels = PPQ as f64 * self.pixels_per_tick;
+        let last_tick = self.x_to_tick((self.area.x + self.area.w) as f64) as i64;
+        let mut out = Vec::new();
+        let mut tick = (self.scroll / PPQ as f64).floor() as i64 * PPQ;
+        while tick <= last_tick {
+            let is_bar = tick % bar_ticks == 0;
+            if is_bar || beat_pixels >= 8.0 {
+                out.push(GridLine {
+                    tick,
+                    x: self.tick_to_x(tick as f64) as i32,
+                    is_bar,
+                    label: if is_bar { Some(tick / bar_ticks + 1) } else { None },
+                });
+            }
+            tick += PPQ;
+        }
+        out
+    }
+
+    /// The playhead's repaint column for tick `t`: the 5 px column at the tick, intersected with the plot area
+    /// expanded by 1 (empty when `t` is negative or off-plot).
+    pub fn playhead_column(&self, height: i32, t: f64) -> Rect {
+        if t < 0.0 || height <= 0 {
+            return Rect::default();
+        }
+        let col = Rect::new(self.tick_to_x(t) as i32 - 2, 0, 5, height);
+        let plot = Rect::new(self.area.x - 1, self.area.y - 1, (self.area.w + 2).max(0), (self.area.h + 2).max(0));
+        intersect(col, plot)
+    }
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    if right <= x || bottom <= y {
+        Rect::default()
+    } else {
+        Rect::new(x, y, right - x, bottom - y)
+    }
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+}
+
+/// FL's playhead repaint decision: when both the old and the new column are on the plot and at most 5 px apart,
+/// one union rect is repainted; otherwise each non-empty column on its own.
+pub fn playhead_repaint(before: Rect, after: Rect) -> Vec<Rect> {
+    if !before.is_empty() && !after.is_empty() && (before.x - after.x).abs() <= 5 {
+        vec![union(before, after)]
+    } else {
+        [before, after].into_iter().filter(|r| !r.is_empty()).collect()
+    }
+}
+
+/// The horizontal quarter lines of the grid (values 0.25, 0.5, 0.75).
+pub const QUARTER_VALUES: [f32; 3] = [0.25, 0.5, 0.75];
+
+pub fn quarter_line_ys(g: &Geometry) -> [i32; 3] {
+    QUARTER_VALUES.map(|v| g.value_to_y(v) as i32)
+}
+
 /// A modulator's rate text: "2 bar(s)" or "1/4".
 pub fn mod_rate_text(beats: f64) -> String {
     if beats >= 4.0 {
@@ -363,6 +447,47 @@ mod tests {
         assert_eq!(point_radius(true), 3.5);
         assert_eq!(HANDLE_RADIUS, 4.5);
         assert!(CURVE_WIDTH > LFO_CURVE_WIDTH && LFO_CURVE_WIDTH > AMP_CURVE_WIDTH);
+    }
+
+    #[test]
+    fn the_grid_keeps_beats_only_when_they_fit() {
+        // 400 px plot at 0.1 px/tick: a beat (960 ticks) is 96 px wide, so every beat line shows
+        let g = Geometry::new(Rect::new(0, 0, 400, 200), 0.0, 0.1);
+        let lines = g.grid_lines(3840);
+        assert_eq!(lines[0], GridLine { tick: 0, x: 0, is_bar: true, label: Some(1) });
+        assert!(lines.iter().any(|l| l.tick == 960 && !l.is_bar && l.label.is_none()));
+        assert_eq!(lines.last().unwrap().tick, 3840);
+        assert_eq!(lines.last().unwrap().label, Some(2));
+        // zoomed out so a beat is under 8 px (960 * 0.001 = 0.96): only bar lines survive
+        let g = Geometry::new(Rect::new(0, 0, 400, 200), 0.0, 0.001);
+        let lines = g.grid_lines(3840);
+        assert!(lines.iter().all(|l| l.is_bar));
+        assert_eq!(lines.len(), 105); // bars at 0, 3840, ... 399360 within 400000 ticks
+        // a scroll mid-beat starts at the beat before it, and bar numbers stay 1-based from the song start
+        let g = Geometry::new(Rect::new(0, 0, 400, 200), 1000.0, 0.1);
+        let lines = g.grid_lines(3840);
+        assert_eq!(lines[0].tick, 960);
+        assert!(g.grid_lines(0).is_empty());
+        // the quarter lines sit at 1/4, 1/2, 3/4 of the plot height (valueToY cast to int)
+        let g = Geometry::new(Rect::new(0, 20, 400, 200), 0.0, 0.1);
+        assert_eq!(quarter_line_ys(&g), [170, 120, 70]);
+    }
+
+    #[test]
+    fn the_playhead_columns_and_the_repaint_union() {
+        let g = Geometry::new(Rect::new(10, 20, 400, 200), 0.0, 0.5);
+        // tick 100 -> x 60, column [58, 63) clamped to the plot expanded by 1, full height
+        assert_eq!(g.playhead_column(330, 100.0), Rect::new(58, 19, 5, 202));
+        // off the left edge: the column is clipped to the expanded plot
+        assert_eq!(g.playhead_column(330, -20.0), Rect::default());
+        let c0 = g.playhead_column(330, 0.0);
+        assert_eq!(c0, Rect::new(9, 19, 4, 202));
+        // two columns a few px apart repaint as one union; further apart they rebuild separately
+        let near = g.playhead_column(330, 8.0);
+        assert_eq!(playhead_repaint(c0, near).len(), 1);
+        let far = g.playhead_column(330, 20.0);
+        assert_eq!(playhead_repaint(c0, far), vec![c0, far]);
+        assert!(playhead_repaint(Rect::default(), Rect::default()).is_empty());
     }
 
     #[test]

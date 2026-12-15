@@ -1506,6 +1506,65 @@ mod tests {
         assert!(a[2000..].iter().any(|v| *v != 0.0));
     }
 
+    // ---- tests/Vocal190liTests.inc: the sung-pitch slice that lives in this crate (the detector
+    // over a low voice with a strong first formant). The note segmentation / octave guard around
+    // it is NewtoneFx's (lynx-core-d); here the loose (0.3, NewtoneFx's voicing) and strict
+    // (0.15, the tuner's) detector thresholds must both read the sung notes' centres.
+    #[test]
+    fn sung_line_detector_reads_low_voices_round190li() {
+        // the C++ test's `line()`: harmonics of f0 through a resonance at `formant`, 20 ms fades
+        fn sung(spec: &[(f64, f64)], formant: f64) -> Vec<f32> {
+            let fs = 48000.0;
+            let mut ph = 0.0f64;
+            let mut out = Vec::new();
+            for &(midi, secs) in spec {
+                let n = (secs * fs) as usize;
+                let f0 = if midi > 0.0 { 440.0 * 2f64.powf((midi - 69.0) / 12.0) } else { 0.0 };
+                let ramp = (0.02 * fs) as usize;
+                for i in 0..n {
+                    let mut v = 0.0f32;
+                    if f0 > 0.0 {
+                        ph += 2.0 * PI * f0 / fs;
+                        let mut k = 1usize;
+                        while (k as f64) * f0 < 8000.0 {
+                            let fk = k as f64 * f0;
+                            let res = 1.0 / (1.0 + ((fk - formant) / 120.0).powi(2)).sqrt() + 0.1;
+                            v += (0.2 * res / (1.0 + fk / 400.0) * (k as f64 * ph).sin()) as f32;
+                            k += 1;
+                        }
+                        let fade = (i as f64 / ramp as f64).min((n - i) as f64 / ramp as f64).min(1.0);
+                        v *= fade as f32;
+                    }
+                    out.push(v);
+                }
+            }
+            out
+        }
+        fn median_midi(frames: &[PitchFrame], hop: i32, a: f64, b: f64, fs: f64) -> f64 {
+            let mut v: Vec<f64> = frames
+                .iter()
+                .enumerate()
+                .filter(|(k, f)| {
+                    let t = *k as f64 * hop as f64 / fs;
+                    t >= a && t < b && f.hz > 0.0
+                })
+                .map(|(_, f)| hz_to_note(f.hz, 440.0))
+                .collect();
+            assert!(!v.is_empty(), "no voiced frames in [{}, {})", a, b);
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            v[v.len() / 2]
+        }
+        let x = sung(&[(0.0, 0.2), (45.0, 0.6), (0.0, 0.15), (50.0, 0.6), (0.0, 0.2)], 730.0);
+        let n = x.len();
+        for threshold in [0.15f32, 0.3] {
+            let frames = analyse_pitch(&x, n, 48000.0, 128, 60.0, 1000.0, threshold);
+            let lo = median_midi(&frames, 128, 0.45, 0.70, 48000.0);
+            let hi = median_midi(&frames, 128, 1.15, 1.40, 48000.0);
+            assert!((lo - 45.0).abs() < 0.2, "threshold {}: note 45 reads {}", threshold, lo);
+            assert!((hi - 50.0).abs() < 0.2, "threshold {}: note 50 reads {}", threshold, hi);
+        }
+    }
+
     #[test]
     fn offline_analysis_reports_frames() {
         let n = 16384;

@@ -6,7 +6,7 @@
 
 use crate::tempo_map::TempoMap;
 use crate::video_player_view::first_free_track;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use lynx_core::song::video::{videotrack, VideoClip, VideoSettings, VideoTrack};
 use lynx_core::song::Song;
 use lynx_core::videotime::{nearest_rate, Rate};
@@ -239,6 +239,71 @@ pub fn thumb_at(interval: f64, valid: &[bool], file_seconds: f64) -> Option<usiz
         }
     }
     None
+}
+
+/// One file's thumbnail strip state (`ThumbStrip` in the C++): the decoded frames
+/// themselves stay with the host (they are JUCE images there), so this keeps only
+/// the strip's bookkeeping — the interval and size `makeThumbs` fills in, how many
+/// frames are ready, and whether the background pass has finished.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThumbStrip {
+    /// Seconds between thumbnails (1.0 until the probe has set the real spacing).
+    pub interval: f64,
+    pub width: i32,
+    pub height: i32,
+    pub ready: i32,
+    pub done: bool,
+}
+
+impl Default for ThumbStrip {
+    fn default() -> Self {
+        ThumbStrip { interval: 1.0, width: 0, height: 0, ready: 0, done: false }
+    }
+}
+
+/// The strips, cached per path (`strips` under `stripLock` in the C++: an ordered map,
+/// so paths always iterate in sorted order). The host owns the single background
+/// thumbnail thread; the cache only says whether a path is new.
+#[derive(Default)]
+pub struct ThumbStripCache {
+    strips: BTreeMap<String, ThumbStrip>,
+}
+
+impl ThumbStripCache {
+    /// `thumbsFor`: the path's strip, created on first use. The returned flag is that
+    /// creation — exactly when the C++ adds the `makeThumbs` job to the thread pool;
+    /// a cached strip is returned as-is and schedules nothing. The map's lock is the
+    /// caller's to hold across this call, as in the C++.
+    pub fn strip_for(&mut self, path: &str) -> (&ThumbStrip, bool) {
+        let created = !self.strips.contains_key(path);
+        let s = self.strips.entry(path.to_string()).or_default();
+        (s, created)
+    }
+
+    /// The cached strip for `path`, without creating one (`strips[path]` may be null
+    /// in the C++: a path never asked for has no strip).
+    pub fn get(&self, path: &str) -> Option<&ThumbStrip> {
+        self.strips.get(path)
+    }
+
+    /// The strip being filled in for a path the cache already holds (the `makeThumbs`
+    /// job's handle); `None` for a path that was never requested.
+    pub fn get_mut(&mut self, path: &str) -> Option<&mut ThumbStrip> {
+        self.strips.get_mut(path)
+    }
+
+    pub fn len(&self) -> usize {
+        self.strips.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.strips.is_empty()
+    }
+
+    /// The cached paths, in the C++ `std::map`'s sorted order.
+    pub fn paths(&self) -> Vec<&str> {
+        self.strips.keys().map(String::as_str).collect()
+    }
 }
 
 /// The ffmpeg arguments that decode the whole strip as raw BGRA frames.
@@ -699,6 +764,39 @@ pub fn mux_reencode_args(
         "-c:a".into(), "aac".into(), "-b:a".into(), "320k".into(), "-t".into(), seconds(plan.audio_length), out.into(),
     ]);
     a
+}
+
+/// What running the mux attempts came to (`muxWithVideo`'s tail).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MuxOutcome {
+    /// An attempt exited 0 and left the output file: the export is done (no error text).
+    Written,
+    /// Every attempt failed: the message for the user, the last attempt's trimmed log tail.
+    Failed(String),
+}
+
+/// The last 600 characters of ffmpeg's log, trimmed (`log.trim().getLastCharacters (600)`).
+pub fn mux_log_tail(log: &str) -> String {
+    let t = log.trim();
+    let chars: Vec<char> = t.chars().collect();
+    let from = chars.len().saturating_sub(600);
+    chars[from..].iter().collect()
+}
+
+/// Runs the mux attempts in order: the first that exits 0 and leaves the output file wins;
+/// otherwise the failure message carries the last attempt's log tail. The runner returns
+/// (exit code, output exists, log) per attempt; deleting the output before the attempts and
+/// after a failure stays with the host, as in the C++.
+pub fn run_mux_attempts(plan: &MuxPlan, mut run: impl FnMut(&MuxAttempt) -> (i32, bool, String)) -> MuxOutcome {
+    let mut log = String::new();
+    for attempt in &plan.attempts {
+        let (code, out_exists, l) = run(attempt);
+        log = l;
+        if code == 0 && out_exists {
+            return MuxOutcome::Written;
+        }
+    }
+    MuxOutcome::Failed(format!("FFmpeg could not write the video:\n{}", mux_log_tail(&log)))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1487,6 +1585,106 @@ pub fn lane_menu(
     out
 }
 
+/// The lane menu's clip actions (`showMenu`): split / move the clip at the play position
+/// (snapped to a frame), each only on a track that exists.
+pub fn split_clip_at_playhead(song: &mut Song, track: i32, clip: i32, playhead_seconds: f64) -> bool {
+    if track < 0 || track as usize >= song.video_tracks.len() {
+        return false;
+    }
+    let split = videotrack::snap_to_frame(&song.video, playhead_seconds);
+    let uid = lynx_core::song::session_ids::next(song);
+    videotrack::split_clip(&mut song.video_tracks[track as usize], clip, split, uid)
+}
+
+/// Move a clip's start to the play position (snapped to a frame); the moved clip's new index,
+/// or -1 without such a track/clip.
+pub fn move_clip_start_to_playhead(song: &mut Song, track: i32, clip: i32, playhead_seconds: f64) -> i32 {
+    if track < 0 || track as usize >= song.video_tracks.len() {
+        return -1;
+    }
+    let start = videotrack::snap_to_frame(&song.video, playhead_seconds);
+    videotrack::move_clip(&mut song.video_tracks[track as usize], clip, start)
+}
+
+/// The clip-start timecode box's initial text: the clip's start on the timecode clock.
+pub fn clip_start_timecode_text(settings: &VideoSettings, clip_start: f64) -> String {
+    lynx_core::videotime::format_seconds(videotrack::timecode_of(settings, clip_start), &settings.rate)
+}
+
+/// Accepting the clip-start timecode box: the typed timecode as a song time (never before 0)
+/// moves the clip; cancelled, unparseable, or a stale track/clip index: no edit.
+pub fn accept_clip_start_timecode(song: &mut Song, track: i32, clip: i32, typed: &str, ok: bool) -> bool {
+    if !ok {
+        return false;
+    }
+    let Some(tc) = lynx_core::videotime::parse_seconds(typed, &song.video.rate) else {
+        return false;
+    };
+    let start = videotrack::song_of(&song.video, tc).max(0.0);
+    if track < 0 || track as usize >= song.video_tracks.len() {
+        return false;
+    }
+    let t = &mut song.video_tracks[track as usize];
+    if clip < 0 || clip as usize >= t.clips.len() {
+        return false;
+    }
+    videotrack::move_clip(t, clip, start) >= 0
+}
+
+/// The lane menu's Delete: the clip removed from its track.
+pub fn delete_video_clip(song: &mut Song, track: i32, clip: i32) -> bool {
+    if track < 0 || track as usize >= song.video_tracks.len() {
+        return false;
+    }
+    let clips = &mut song.video_tracks[track as usize].clips;
+    if clip < 0 || clip as usize >= clips.len() {
+        return false;
+    }
+    clips.remove(clip as usize);
+    true
+}
+
+/// Add a video track (the lane menu's "Add a video track").
+pub fn add_video_track(song: &mut Song) {
+    song.video_tracks.push(VideoTrack::default());
+}
+
+/// The frame-rate menu: the chosen rate, no longer following the video's.
+pub fn set_frame_rate(settings: &mut VideoSettings, rate: Rate) {
+    settings.rate = rate;
+    settings.rate_from_video = false;
+}
+
+/// The start-timecode box's initial text: the song start's own timecode.
+pub fn start_timecode_text(settings: &VideoSettings) -> String {
+    lynx_core::videotime::format_seconds(settings.start_timecode, &settings.rate)
+}
+
+/// Accepting the start-timecode box: a parsed, non-negative timecode becomes the song start;
+/// cancelled, unparseable, or negative: no edit.
+pub fn accept_start_timecode(settings: &mut VideoSettings, typed: &str, ok: bool) -> bool {
+    if !ok {
+        return false;
+    }
+    match lynx_core::videotime::parse_seconds(typed, &settings.rate) {
+        Some(tc) if !(tc < 0.0) => {
+            settings.start_timecode = tc;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The timecode-ruler menu toggle.
+pub fn toggle_timecode_ruler(settings: &mut VideoSettings) {
+    settings.show_timecode_ruler = !settings.show_timecode_ruler;
+}
+
+/// The burn-in menu toggle.
+pub fn toggle_burn_in(settings: &mut VideoSettings) {
+    settings.burn_in = !settings.burn_in;
+}
+
 /// A hover hint (`hintAt`) as data: the text and the side text (track name / clip timecode).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HintData {
@@ -1887,6 +2085,35 @@ mod tests {
         assert_eq!(thumb_at(1.0, &[true, false, false], 100.0), Some(0)); // clamped, then earlier
         assert_eq!(thumb_at(1.0, &[false, false, true], 0.0), Some(2)); // later when nothing earlier
         assert_eq!(thumb_at(1.0, &[], 0.0), None);
+    }
+
+    #[test]
+    fn thumb_strip_cache_creates_once_per_path() {
+        // `thumbsFor`: first ask creates the strip (and schedules makeThumbs), later
+        // asks return the same strip and schedule nothing; a fresh strip starts at
+        // interval 1.0, no size, nothing ready, not done (the C++ defaults)
+        let mut cache = ThumbStripCache::default();
+        assert!(cache.is_empty());
+        assert_eq!(cache.get("/v/a.mp4"), None);
+        assert_eq!(cache.get_mut("/v/a.mp4"), None);
+        let (strip, created) = cache.strip_for("/v/a.mp4");
+        assert!(created);
+        assert_eq!(*strip, ThumbStrip { interval: 1.0, width: 0, height: 0, ready: 0, done: false });
+        let (strip, created) = cache.strip_for("/v/a.mp4");
+        assert!(!created);
+        assert_eq!(strip.interval, 1.0);
+        // the makeThumbs job's writes land in the cached strip, seen by the next ask
+        cache.get_mut("/v/a.mp4").unwrap().done = true;
+        let (strip, created) = cache.strip_for("/v/a.mp4");
+        assert!(!created && strip.done);
+        // each path gets its own strip; the map iterates in sorted (std::map) order
+        assert!(cache.strip_for("/v/c.mp4").1);
+        assert!(cache.strip_for("/v/b.mp4").1);
+        assert!(!cache.strip_for("/v/c.mp4").1);
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.is_empty());
+        assert_eq!(cache.paths(), ["/v/a.mp4", "/v/b.mp4", "/v/c.mp4"]);
+        assert_eq!(cache.get("/v/b.mp4").unwrap().interval, 1.0);
     }
 
     #[test]
@@ -2560,6 +2787,145 @@ mod tests {
                 "10.000000", "o.mp4",
             ]
         );
+    }
+
+    #[test]
+    fn mux_attempts_run_in_order_until_one_wins() {
+        let rate = Rate { num: 25, den: 1, drop: false };
+        let at0 = VideoClip { start: 0.0, offset: 0.0, ..clip(0.0, 5.0) };
+        let plan = mux_plan(Some(&at0), true, 0.0, 10.0, &rate).unwrap();
+        assert_eq!(plan.attempts, vec![MuxAttempt::Copy, MuxAttempt::Reencode("libx264"), MuxAttempt::Reencode("mpeg4")]);
+
+        // the copy wins at once: one attempt, no log reaches the user
+        let mut seen = Vec::new();
+        let out = run_mux_attempts(&plan, |a| {
+            seen.push(*a);
+            (0, true, "log".into())
+        });
+        assert_eq!(out, MuxOutcome::Written);
+        assert_eq!(seen, vec![MuxAttempt::Copy]);
+
+        // exit 0 without an output, and an output with a failing exit, both lose; the last log wins
+        let mut seen = Vec::new();
+        let out = run_mux_attempts(&plan, |a| {
+            seen.push(*a);
+            match a {
+                MuxAttempt::Copy => (0, false, "copy log".into()),
+                MuxAttempt::Reencode("libx264") => (1, true, "x264 log".into()),
+                _ => (-1, false, "  mpeg4 log  \n".into()),
+            }
+        });
+        assert_eq!(seen.len(), 3);
+        assert_eq!(out, MuxOutcome::Failed("FFmpeg could not write the video:\nmpeg4 log".into()));
+
+        // a later attempt can still win after failures
+        let out = run_mux_attempts(&plan, |a| match a {
+            MuxAttempt::Reencode("mpeg4") => (0, true, String::new()),
+            _ => (2, false, "no".into()),
+        });
+        assert_eq!(out, MuxOutcome::Written);
+
+        // no attempts: the failure message with an empty tail
+        let mut empty = plan.clone();
+        empty.attempts.clear();
+        assert_eq!(
+            run_mux_attempts(&empty, |_| (0, true, "unused".into())),
+            MuxOutcome::Failed("FFmpeg could not write the video:\n".into())
+        );
+
+        // the tail: trimmed first, then the last 600 characters (not bytes)
+        assert_eq!(mux_log_tail(""), "");
+        assert_eq!(mux_log_tail("  \n\t "), "");
+        assert_eq!(mux_log_tail("  abc  "), "abc");
+        let long = format!("{}END  ", "x".repeat(700));
+        let tail = mux_log_tail(&long);
+        assert_eq!(tail.chars().count(), 600);
+        assert!(tail.ends_with("END"));
+        assert_eq!(tail, format!("{}END", "x".repeat(597)));
+        let uni = "🎬".repeat(601);
+        let tail = mux_log_tail(&uni);
+        assert_eq!(tail.chars().count(), 600);
+        assert!(tail.chars().all(|c| c == '🎬'));
+    }
+
+    #[test]
+    fn lane_menu_clip_and_timecode_actions() {
+        let mut song = Song::default();
+        let mut c = clip(2.0, 5.0);
+        c.uid = 7;
+        c.offset = 1.0;
+        song.video_tracks = vec![track("V1", 60, vec![c])];
+
+        // split at the play position, snapped to the frame grid (3.01 s -> 3.0 s at 25 fps)
+        let before = song.next_uid;
+        assert!(split_clip_at_playhead(&mut song, 0, 0, 3.01));
+        assert_eq!(song.next_uid, before + 1);
+        let clips = &song.video_tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        assert_eq!((clips[0].start, clips[0].length, clips[0].uid), (2.0, 1.0, 7));
+        assert_eq!((clips[1].start, clips[1].length, clips[1].offset), (3.0, 4.0, 2.0));
+        assert_ne!(clips[1].uid, 7);
+        // a split outside the clip, or at a stale index on a real track, fails (the uid is
+        // still consumed, as the C++ argument is evaluated); a stale track consumes none
+        let before = song.next_uid;
+        assert!(!split_clip_at_playhead(&mut song, 0, 0, 2.0));
+        assert!(!split_clip_at_playhead(&mut song, 0, 9, 3.5));
+        assert_eq!(song.next_uid, before + 2);
+        assert!(!split_clip_at_playhead(&mut song, 4, 0, 3.5));
+        assert!(!split_clip_at_playhead(&mut song, -1, 0, 3.5));
+        assert_eq!(song.next_uid, before + 2);
+        assert_eq!(song.video_tracks[0].clips.len(), 2);
+
+        // move the clip's start to the play position: moving clip 0 onto clip 1's span
+        // clears under it (VideoTrack.cpp moveClip/clearUnder), splitting clip 1 into
+        // 3..4 and 5..7 pieces, so the moved clip sorts to index 1 and is returned there
+        assert_eq!(move_clip_start_to_playhead(&mut song, 0, 0, 4.02), 1);
+        assert_eq!(song.video_tracks[0].clips.len(), 3);
+        assert_eq!((song.video_tracks[0].clips[1].start, song.video_tracks[0].clips[1].uid), (4.0, 7));
+        assert_eq!(move_clip_start_to_playhead(&mut song, 3, 0, 0.0), -1);
+        assert_eq!(move_clip_start_to_playhead(&mut song, 0, 8, 0.0), -1);
+
+        // the clip-start timecode box: initial text, accept, cancel, garbage, stale index
+        assert_eq!(clip_start_timecode_text(&song.video, 4.0), "00:00:04:00");
+        assert!(accept_clip_start_timecode(&mut song, 0, 1, "00:00:06:00", true));
+        assert_eq!(song.video_tracks[0].clips[2].start, 6.0);
+        assert!(!accept_clip_start_timecode(&mut song, 0, 2, "00:00:01:00", false));
+        assert_eq!(song.video_tracks[0].clips[2].start, 6.0);
+        assert!(!accept_clip_start_timecode(&mut song, 0, 2, "not a timecode", true));
+        assert!(!accept_clip_start_timecode(&mut song, 0, 9, "00:00:01:00", true));
+        assert!(!accept_clip_start_timecode(&mut song, 9, 0, "00:00:01:00", true));
+        // a negative typed timecode clamps to the song's start (moveClip floors at 0)
+        assert!(accept_clip_start_timecode(&mut song, 0, 2, "-00:00:01:00", true));
+        assert_eq!(song.video_tracks[0].clips[0].start, 0.0);
+
+        // delete / add track
+        assert!(delete_video_clip(&mut song, 0, 1));
+        assert_eq!(song.video_tracks[0].clips.len(), 2);
+        assert!(!delete_video_clip(&mut song, 0, 2));
+        assert!(!delete_video_clip(&mut song, -1, 0));
+        add_video_track(&mut song);
+        assert_eq!(song.video_tracks.len(), 2);
+        assert!(song.video_tracks[1].clips.is_empty());
+
+        // frame rate / start timecode / toggles on the settings
+        let mut settings = VideoSettings::default();
+        settings.rate_from_video = true;
+        set_frame_rate(&mut settings, Rate { num: 30, den: 1, drop: false });
+        assert_eq!((settings.rate.num, settings.rate_from_video), (30, false));
+        assert_eq!(start_timecode_text(&settings), "00:00:00:00");
+        assert!(accept_start_timecode(&mut settings, "00:00:02:15", true)); // 75 frames at 30 fps
+        assert_eq!(settings.start_timecode, 2.5);
+        assert_eq!(start_timecode_text(&settings), "00:00:02:15");
+        assert!(!accept_start_timecode(&mut settings, "00:00:05:00", false));
+        assert!(!accept_start_timecode(&mut settings, "-00:00:01:00", true));
+        assert!(!accept_start_timecode(&mut settings, "junk", true));
+        assert_eq!(settings.start_timecode, 2.5);
+        toggle_timecode_ruler(&mut settings);
+        toggle_burn_in(&mut settings);
+        assert_eq!((settings.show_timecode_ruler, settings.burn_in), (false, true));
+        toggle_timecode_ruler(&mut settings);
+        toggle_burn_in(&mut settings);
+        assert_eq!((settings.show_timecode_ruler, settings.burn_in), (true, false));
     }
 
     fn win_input<'a>(track: Option<&'a VideoTrack>, seconds: f64, rate: &'a Rate) -> WindowTickInput<'a> {

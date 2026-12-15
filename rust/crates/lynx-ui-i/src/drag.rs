@@ -224,6 +224,265 @@ pub fn clip_gain(start_db: f64, start_y: i32, y: i32) -> f32 {
     clipops::clip_gain_from_db(start_db + (start_y - y) as f64 * CLIP_GAIN_DB_PER_PIXEL)
 }
 
+/// The gain handle's hint value (ClipOps.h `gainText`): plain dB, or -INF at the floor.
+pub fn clip_gain_text(gain: f32) -> String {
+    let db = clipops::clip_gain_to_db(gain);
+    if db <= clipops::CLIP_GAIN_MIN_DB + 1.0e-6 {
+        "-INF dB".to_string()
+    } else {
+        format!("{db:.1} dB")
+    }
+}
+
+/// The clip-gain drag (round 166e): on a selected clip every selected audio clip follows; the others
+/// are left alone. Each clip's gain at the press is remembered; a move sets them all by the same delta.
+#[derive(Clone, Debug, Default)]
+pub struct ClipGainDrag {
+    pub indices: Vec<usize>,
+    start_db: Vec<f64>,
+    start_y: i32,
+}
+
+impl ClipGainDrag {
+    /// The press on clip `hit` at `y`: the candidates are the selection when the hit clip is in it,
+    /// else just the hit clip; only audio clips take part.
+    pub fn start(playlist: &[Clip], hit: usize, selection: &[usize], hit_selected: bool, y: i32) -> Self {
+        let mut drag = Self { start_y: y, ..Self::default() };
+        let candidates: &[usize] = if hit_selected { selection } else { std::slice::from_ref(&hit) };
+        for &i in candidates {
+            if let Some(c) = playlist.get(i) {
+                if c.kind == lynx_core::song::clip::ClipKind::Audio {
+                    drag.indices.push(i);
+                    drag.start_db.push(clipops::clip_gain_to_db(c.gain));
+                }
+            }
+        }
+        drag
+    }
+
+    /// The gains a move to `y` sets: (clip, new gain), in press order.
+    pub fn gains_at(&self, y: i32) -> Vec<(usize, f32)> {
+        self.indices
+            .iter()
+            .zip(&self.start_db)
+            .map(|(&i, &db)| (i, clip_gain(db, self.start_y, y)))
+            .collect()
+    }
+
+    /// Apply a move to `y`.
+    pub fn apply(&self, playlist: &mut [Clip], y: i32) -> Vec<(usize, f32)> {
+        let gains = self.gains_at(y);
+        for &(i, g) in &gains {
+            if let Some(c) = playlist.get_mut(i) {
+                c.gain = g;
+            }
+        }
+        gains
+    }
+
+    /// The drag hint (`Clip gain: drag up / down (N clip(s))`, value `Gain: ...` of the dragged clip).
+    pub fn hint(&self, clip: &Clip) -> (String, String) {
+        (
+            format!("Clip gain: drag up / down ({} clip(s))", self.indices.len()),
+            format!("Gain: {}", clip_gain_text(clip.gain)),
+        )
+    }
+}
+
+// ---- take-lane swipe (`Drag::swipe`, round 177c; `Comping.h`'s swipe styles) ----
+
+use lynx_core::song::PlaylistTrack;
+
+/// How a take lane is comped (`comp::SwipeStyle`): a drag on a lane clip's body swipes, and/or a time
+/// selection on a lane goes to its comp. The user's choice (2026-11-07) is `Both`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwipeStyle {
+    QuickSwipe,
+    LiveSelectEnter,
+    #[default]
+    Both,
+}
+
+/// The song's swipe style (`comp::swipeStyle`).
+pub const SWIPE_STYLE: SwipeStyle = SwipeStyle::Both;
+
+/// Whether a drag swipes with this tool (`draw_tool`: the brush, Live's Draw mode; else the pencil).
+pub fn drag_swipes(style: SwipeStyle, draw_tool: bool) -> bool {
+    style != SwipeStyle::LiveSelectEnter || draw_tool
+}
+
+/// Whether a time selection can be sent to the comp under this style.
+pub fn selection_swipes(style: SwipeStyle) -> bool {
+    style != SwipeStyle::QuickSwipe
+}
+
+/// A comp group: the comp track and its lanes `[first, last]` (`comp::Group`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompGroup {
+    pub comp: i32,
+    pub first: i32,
+    pub last: i32,
+}
+
+impl CompGroup {
+    pub fn valid(self) -> bool {
+        self.comp >= 0 && self.first == self.comp + 1 && self.last >= self.first
+    }
+    pub fn is_lane(self, track: i32) -> bool {
+        self.valid() && track >= self.first && track <= self.last
+    }
+}
+
+/// The group `track` belongs to, from the tracks' grouped flags (`comp::groupOf`); invalid when the
+/// track has no lanes (or its header is itself grouped, which the walk still reports empty).
+pub fn comp_group_of(tracks: &[PlaylistTrack], track: i32) -> CompGroup {
+    let count = tracks.len() as i32;
+    if track < 0 || track >= count {
+        return CompGroup::default();
+    }
+    let mut header = track;
+    while header > 0 && tracks[header as usize].grouped {
+        header -= 1;
+    }
+    if tracks[header as usize].grouped {
+        return CompGroup::default();
+    }
+    let mut last = header;
+    while last + 1 < count && tracks[(last + 1) as usize].grouped {
+        last += 1;
+    }
+    let g = CompGroup { comp: header, first: header + 1, last };
+    if !g.valid() {
+        return CompGroup::default();
+    }
+    g
+}
+
+/// Whether `track` heads a comp (`comp::isComp`): a valid group whose header is marked a comp track.
+pub fn is_comp(tracks: &[PlaylistTrack], track: i32) -> bool {
+    let g = comp_group_of(tracks, track);
+    g.valid() && g.comp == track && tracks[track as usize].comp_track
+}
+
+/// Whether `track` is a lane of a comp track (`groupOf(track).isLane(track)` and `isComp(group.comp)`).
+pub fn is_comp_lane(tracks: &[PlaylistTrack], track: i32) -> bool {
+    let g = comp_group_of(tracks, track);
+    g.is_lane(track) && is_comp(tracks, g.comp)
+}
+
+/// The song's time selection exists (`exportopts::hasSelection`): `loopEnd > loopStart >= 0`.
+pub fn has_time_selection(loop_start: i64, loop_end: i64) -> bool {
+    loop_end > loop_start && loop_start >= 0
+}
+
+/// What a press on a clip body must satisfy for the swipe drag to start instead of a move
+/// (`mouseDown`, round 177c): a hit clip, neither edge, no Ctrl, this tool swipes, an audio clip on a
+/// comp lane, and below the clip's title (the title still moves it, the edges still resize).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwipePress {
+    pub hit: bool,
+    pub right_edge: bool,
+    pub left_edge: bool,
+    pub ctrl: bool,
+    pub draw_tool: bool,
+    pub audio: bool,
+    pub comp_lane: bool,
+    pub below_title: bool,
+}
+
+pub fn swipe_press_starts(press: &SwipePress, style: SwipeStyle) -> bool {
+    press.hit
+        && !press.right_edge
+        && !press.left_edge
+        && !press.ctrl
+        && drag_swipes(style, press.draw_tool)
+        && press.audio
+        && press.comp_lane
+        && press.below_title
+}
+
+/// The tick a swipe press/drag point snaps to: a half grid line is added first when snapping, so a
+/// press half-way into a cell lands in the next one (the component's `snap(xToTick + grid/2, snapOn)`).
+pub fn swipe_tick(tick: f64, snap_on: bool, grid_ticks: i64, snap: impl Fn(f64, bool) -> i64) -> i64 {
+    snap(tick + if snap_on { grid_ticks as f64 / 2.0 } else { 0.0 }, snap_on)
+}
+
+/// What releasing a swipe drag hands the host: `comp::swipe(song, lane, from, to)` (and `sortClips()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwipeOutcome {
+    pub lane: i32,
+    pub from: i64,
+    pub to: i64,
+}
+
+/// The swipe drag's state (`swipeLane` / `swipeAnchor` / `swipeEnd`): the press clears the clip
+/// selection (the host's), a move updates the end (held at 0, Alt unsnapped), and releasing swipes the
+/// normalized range when it moved. The comp edit itself stays with the host's `comp::swipe`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwipeEdit {
+    pub lane: i32,
+    pub anchor: i64,
+    pub end: i64,
+    pub active: bool,
+}
+
+impl SwipeEdit {
+    /// The press on lane `lane` at the already-snapped `anchor` tick (see [`swipe_tick`]).
+    pub fn start(lane: i32, anchor: i64) -> Self {
+        Self { lane, anchor, end: anchor, active: true }
+    }
+
+    /// One drag move to the (unsnapped) song `tick` at the pointer: snapped like the press, held at 0.
+    pub fn update(&mut self, tick: f64, snap_on: bool, grid_ticks: i64, snap: impl Fn(f64, bool) -> i64) {
+        if self.active {
+            self.end = swipe_tick(tick, snap_on, grid_ticks, snap).max(0);
+        }
+    }
+
+    /// The normalized `(from, to)` while dragging, or `None` when it has not moved (nothing is painted).
+    pub fn range(&self) -> Option<(i64, i64)> {
+        if self.active && self.lane >= 0 && self.end != self.anchor {
+            Some((self.anchor.min(self.end), self.anchor.max(self.end)))
+        } else {
+            None
+        }
+    }
+
+    /// The painted band's x span, from the range's ends through `tick_to_x`.
+    pub fn painted(&self, tick_to_x: impl Fn(i64) -> f32) -> Option<(f32, f32)> {
+        self.range().map(|(from, to)| (tick_to_x(from), tick_to_x(to)))
+    }
+
+    /// Releasing the drag: the swipe to apply, when the range moved; the lane is always cleared.
+    pub fn up(&mut self) -> Option<SwipeOutcome> {
+        let out = self.range().map(|(from, to)| SwipeOutcome { lane: self.lane, from, to });
+        *self = Self::default();
+        out
+    }
+
+    /// The drag hint.
+    pub fn hint(&self) -> &'static str {
+        "Swiping this range to the comp  [Alt] no snap"
+    }
+}
+
+/// "Send the time selection to the comp" (`swipeTimeSelectionToComp`): the `(lane, loopStart, loopEnd)`
+/// it swipes, when the style allows it, `lane` is a comp lane, and the song has a time selection.
+/// The host clears the clip selection and applies `comp::swipeSelection`.
+pub fn swipe_selection_target(
+    tracks: &[PlaylistTrack],
+    lane: i32,
+    loop_start: i64,
+    loop_end: i64,
+    style: SwipeStyle,
+) -> Option<SwipeOutcome> {
+    if selection_swipes(style) && is_comp_lane(tracks, lane) && has_time_selection(loop_start, loop_end) {
+        Some(SwipeOutcome { lane, from: loop_start, to: loop_end })
+    } else {
+        None
+    }
+}
+
 /// What the knife's line reads from the Playlist.
 pub trait SliceGeometry {
     fn clip_at(&self, x: i32, y: i32) -> Option<usize>;
@@ -732,6 +991,40 @@ mod tests {
         assert_eq!(clip_gain(0.0, 100, 100), clipops::clip_gain_from_db(0.0));
         assert!(clip_gain(0.0, 100, 50) > clip_gain(0.0, 100, 100));
         assert_eq!(clip_gain(30.0, 0, 1000), clipops::clip_gain_from_db(-20.0));
+    }
+
+    #[test]
+    fn clip_gain_drag_follows_every_selected_audio_clip() {
+        use lynx_core::song::clip::ClipKind;
+        let mut clips = vec![
+            Clip { kind: ClipKind::Audio, gain: 1.0, ..Default::default() },
+            Clip { kind: ClipKind::Audio, gain: clipops::clip_gain_from_db(-6.0), ..Default::default() },
+            Clip { kind: ClipKind::Pattern, gain: 1.0, ..Default::default() },
+            Clip { kind: ClipKind::Audio, gain: 1.0, ..Default::default() },
+        ];
+        // pressed on a selected clip: the selection's audio clips follow (the pattern clip does not)
+        let d = ClipGainDrag::start(&clips, 0, &[0, 1, 2], true, 100);
+        assert_eq!(d.indices, vec![0, 1]);
+        let gains = d.apply(&mut clips, 50); // 50 px up = +2.5 dB each
+        assert_eq!(gains.len(), 2);
+        assert!((clipops::clip_gain_to_db(clips[0].gain) - 2.5).abs() < 1e-5);
+        assert!((clipops::clip_gain_to_db(clips[1].gain) - (-3.5)).abs() < 1e-5);
+        assert_eq!(clips[2].gain, 1.0);
+        assert_eq!(clips[3].gain, 1.0); // not selected, untouched
+        // from the press each time, not cumulative
+        let gains = d.gains_at(100);
+        assert_eq!(gains[0].1, 1.0);
+        // pressed on an unselected clip: only it follows, however selected the others are
+        let d = ClipGainDrag::start(&clips, 3, &[0, 1], false, 100);
+        assert_eq!(d.indices, vec![3]);
+        // a pattern clip pressed: nothing to drag
+        let d = ClipGainDrag::start(&clips, 2, &[], false, 100);
+        assert!(d.indices.is_empty());
+        assert_eq!(d.hint(&clips[2]).0, "Clip gain: drag up / down (0 clip(s))");
+        // the hint text, and the floor
+        assert_eq!(clip_gain_text(1.0), "0.0 dB");
+        assert_eq!(clip_gain_text(0.0), "-INF dB");
+        assert_eq!(d.hint(&clips[0]).1, "Gain: 2.5 dB");
     }
 
     #[test]

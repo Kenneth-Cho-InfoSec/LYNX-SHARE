@@ -79,8 +79,8 @@ use lynx_fx::equo_fx;
 use lynx_fx::fl_legacy_fx::{BassBoostEngine, BassBoostState, Delay1Engine, Eq7Engine};
 use lynx_fx::multiband_delay_fx;
 use lynx_fx::{
-    mixsuite as fx_mixsuite, phaserfx, pocket_fx, pocket_fx_a, pocket_fx_b, pocket_fx_c, pocket_fx_d, pocket_fx_e,
-    pocket_multi_fx, pocket_reverb, pocket_super_saw,
+    flm_fx, mixsuite as fx_mixsuite, phaserfx, pocket_fx, pocket_fx_a, pocket_fx_b, pocket_fx_c, pocket_fx_d,
+    pocket_fx_e, pocket_multi_fx, pocket_reverb, pocket_super_saw,
 };
 use lynx_physmod::lynx_model as lm;
 
@@ -1533,6 +1533,183 @@ fn cases() -> Vec<Case> {
         out
     }));
 
+    // MixSuite Ridge strip (lynx-dsp::mixsuite_ridge, src/core/MixSuite.{h,cpp}):
+    // the EQ/dynamics knob laws and a default-voicing render (drive section on
+    // in the second half, as in the port's own golden settings).
+    v.push(case("dsp.mixsuite_ridge", 1e-6, || {
+        use lynx_dsp::mixsuite_ridge as rd;
+        let mut out = Vec::new();
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(rd::hpf_hz(v) as f32);
+            out.push(rd::lpf_hz(v) as f32);
+            out.push(rd::band_gain_db(v, false) as f32);
+            out.push(rd::band_gain_db(v, true) as f32);
+            out.push(rd::ratio(v) as f32);
+            out.push(rd::comp_threshold_db(v) as f32);
+            out.push(rd::trim_db(v) as f32);
+        }
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[rd::INPUT] = 0.6;
+        p[rd::HPF] = 0.5;
+        p[rd::LPF] = 0.5;
+        p[rd::LF_GAIN] = 0.6;
+        p[rd::LF_FREQ] = 0.5;
+        p[rd::LMF_GAIN] = 0.4;
+        p[rd::LMF_FREQ] = 0.5;
+        p[rd::LMF_Q] = 0.5;
+        p[rd::HMF_GAIN] = 0.3;
+        p[rd::HMF_FREQ] = 0.5;
+        p[rd::HMF_Q] = 0.5;
+        p[rd::HF_GAIN] = 0.6;
+        p[rd::HF_FREQ] = 0.5;
+        p[rd::HF_BELL] = 1.0;
+        p[rd::CURVE] = 1.0;
+        p[rd::EQ_ON] = 1.0;
+        p[rd::COMP_RATIO] = 0.5;
+        p[rd::COMP_THRESHOLD] = 0.4;
+        p[rd::COMP_RELEASE] = 0.5;
+        p[rd::COMP_FAST_ATTACK] = 1.0;
+        p[rd::GATE_RANGE] = 0.3;
+        p[rd::GATE_THRESHOLD] = 0.4;
+        p[rd::GATE_RELEASE] = 0.5;
+        p[rd::DYN_ON] = 1.0;
+        p[rd::OUTPUT] = 0.5;
+        p[rd::COMP_MIX] = 0.7;
+        p[rd::DRIVE_MODEL] = 0.2;
+        p[rd::DRIVE_AMOUNT] = 0.5;
+        p[rd::DRIVE_INPUT] = 0.5;
+        p[rd::DRIVE_TRIM] = 0.5;
+        p[rd::DRIVE_MIX] = 1.0;
+        let mut e = rd::make_ridge();
+        e.prepare(RATE);
+        out.push(e.latency_samples() as f32);
+        for drive in [0.0f32, 1.0] {
+            p[rd::DRIVE_ON] = drive;
+            let (mut l, mut r) = (probe(512), probe_r(512));
+            e.process(&mut l, &mut r, 512, &p);
+            out.extend(interleave(&l, &r));
+        }
+        out
+    }));
+
+    // MixSuite Omni engine (lynx-dsp::mixsuite_omni with the omni laws in
+    // lynx-dsp::mixsuite_ridge, src/core/MixSuite.{h,cpp}): the hidden omni
+    // law round trips and a render at the port's golden omni settings.
+    v.push(case("dsp.mixsuite_omni", 1e-6, || {
+        use lynx_dsp::mixsuite_omni as om;
+        use lynx_dsp::mixsuite_ridge as rd;
+        let mut out = Vec::new();
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(rd::omni_db(v) as f32);
+            out.push(rd::omni_db_value(rd::omni_db(v)));
+            out.push(rd::omni_hz(v) as f32);
+            out.push(rd::omni_hz_value(rd::omni_hz(v)));
+            out.push(rd::omni_q(v) as f32);
+            out.push(rd::omni_ms(v) as f32);
+            out.push(rd::omni_ratio(v) as f32);
+            out.push(rd::omni_index(v) as f32);
+        }
+        let order = rd::omni_order_of(0.5);
+        out.extend(order.iter().map(|m| *m as f32));
+        out.push(rd::omni_order_value(&order));
+        out.push(if rd::omni_law_on(&[0.0; 192]) { 1.0 } else { 0.0 });
+        let mut p = [0.0f32; 192];
+        p[om::OMNI_LAW] = 1.0;
+        p[om::OMNI_IN] = 0.6;
+        p[om::OMNI_OUT] = 0.5;
+        p[110] = 1.0; p[111] = 1.0; p[112] = 0.4; p[113] = 0.5; p[114] = 0.5;
+        p[115] = 1.0; p[116] = 0.6; p[117] = 0.5; p[118] = 0.5;
+        p[119] = 0.5; p[120] = 1.0; p[121] = 0.3; p[122] = 0.5;
+        p[125] = 0.0; p[126] = 0.5; p[127] = 0.3; p[128] = 0.4; p[129] = 0.3; p[130] = 0.4;
+        p[140] = 1.0; p[141] = 1.0; p[142] = 0.6; p[143] = 0.3; p[144] = 0.5; p[145] = 0.9;
+        p[146] = 1.0; p[147] = 0.6; p[148] = 0.6; p[149] = 0.5; p[150] = 0.9;
+        p[151] = 0.5; p[152] = 0.3; p[153] = 0.4;
+        p[155] = 1.0;
+        for b in 0..4 {
+            let base = 156 + 5 * b;
+            p[base] = 1.0; p[base + 1] = 0.3; p[base + 2] = 0.3 + 0.1 * b as f32; p[base + 3] = 0.6; p[base + 4] = 0.4;
+        }
+        p[176] = 1.0; p[177] = 0.3; p[178] = 0.5; p[179] = 0.3; p[180] = 0.4; p[181] = 0.7; p[182] = 1.0; p[183] = 0.5;
+        p[184] = 1.0; p[185] = 0.4; p[186] = 1.0; p[187] = 0.5; p[188] = 0.5;
+        p[106] = 1.0; p[107] = 0.6;
+        let mut e = om::OmniEngine::new();
+        e.prepare(RATE);
+        let (mut l, mut r) = (probe(512), probe_r(512));
+        e.process(&mut l, &mut r, 512, &p);
+        out.push(e.comp_gr_db());
+        out.push(e.gate_gr_db());
+        out.extend(interleave(&l, &r));
+        out
+    }));
+
+    // MixSuite Shell channel (lynx-dsp::mixsuite_shell, src/core/StripSuite.inc
+    // in MixSuite.cpp): the knob laws, the 120 module orders and a render at
+    // the port's golden shell settings.
+    v.push(case("dsp.mixsuite_shell", 1e-6, || {
+        use lynx_dsp::mixsuite_shell as sh;
+        let mut out = Vec::new();
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(sh::gain_db(v) as f32);
+            out.push(sh::attack_s(v) as f32);
+            out.push(sh::release_s(v) as f32);
+            out.push(sh::threshold_db(v) as f32);
+            out.push(sh::hf_hz(v) as f32);
+            out.push(sh::lf_hz(v) as f32);
+        }
+        for idx in [-1, 0, 1, 60, 119, 120] {
+            let order = sh::order_of(idx);
+            out.push(sh::index_of(&order) as f32);
+            out.extend(order.iter().map(|m| *m as f32));
+        }
+        for m in -1..=5 {
+            push_text(&mut out, sh::module_name(m));
+        }
+        push_text(&mut out, &sh::order_text(0));
+        push_text(&mut out, &sh::order_text(119));
+        out.push(sh::latency_samples(RATE) as f32);
+        out.push(sh::order_index(0.5) as f32);
+        out.push(sh::order_value(60));
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[..sh::S_PARAMS].copy_from_slice(&[
+            0.5, 0.0, 0.5, 0.0, 0.494949, 0.5, 0.2, 1.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.493109, 0.5, 0.0,
+            0.0, 0.496001, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.5, 1.0, 0.0,
+        ]);
+        p[sh::S_GATE_ON] = 1.0;
+        p[sh::S_GATE_OPEN] = 0.6;
+        p[sh::S_GATE_CLOSE] = 0.3;
+        p[sh::S_GATE_RANGE] = 0.7;
+        p[sh::S_GATE_ATTACK] = 0.4;
+        p[sh::S_GATE_HOLD] = 0.2;
+        p[sh::S_GATE_RELEASE] = 0.5;
+        p[sh::S_TS_ON] = 1.0;
+        p[sh::S_TS_GAIN] = 0.6;
+        p[sh::S_TS_SPEED] = 0.4;
+        p[sh::S_TS_AMOUNT] = 0.5;
+        p[sh::S_HF_ON] = 1.0;
+        p[sh::S_HF_AMOUNT] = 0.4;
+        p[sh::S_HF_FREQ] = 0.5;
+        p[sh::S_HF_DRIVE] = 0.6;
+        p[sh::S_LF_ON] = 1.0;
+        p[sh::S_LF_AMOUNT] = 0.5;
+        p[sh::S_LF_FREQ] = 0.5;
+        p[sh::S_LF_DRIVE] = 0.7;
+        p[sh::S_LMC_ON] = 1.0;
+        p[sh::S_LMC_COMP] = 0.5;
+        p[sh::S_LMC_MAKEUP] = 0.6;
+        p[sh::S_LMC_MIX] = 0.8;
+        p[sh::S_LMC_NARROW] = 1.0;
+        p[sh::S_OUTPUT] = 0.4;
+        p[sh::S_OUTPUT_MIX] = 0.9;
+        p[sh::S_PROCESS_ORDER] = 0.3;
+        let mut e = sh::make_shell();
+        e.prepare(RATE);
+        out.push(e.latency_samples() as f32);
+        let (mut l, mut r) = (probe(512), probe_r(512));
+        e.process(&mut l, &mut r, 512, &p);
+        out.extend(interleave(&l, &r));
+        out
+    }));
+
     v.push(case("tables.ildsp", 0.0, || {
         use lynx_dsp::ildsp_tables as t;
         let mut out = Vec::new();
@@ -2542,6 +2719,275 @@ fn cases() -> Vec<Case> {
         out
     }));
 
+    // API-560 graphic EQ (lynx-dsp::api560, src/core/Api560.h): the band
+    // map, the Kaiser FIR tap sums/symmetry, flat-delay and boosted renders.
+    v.push(case("dsp.api560", 1e-6, || {
+        use lynx_dsp::api560 as api;
+        let mut out = Vec::new();
+        out.push(api::LATENCY as f32);
+        for group in api::BAND_OF {
+            out.extend(group.iter().map(|b| *b as f32));
+        }
+        for gains in [[0.0f64; 10], {
+            let mut g = [0.0; 10];
+            g[5] = 6.0;
+            g[0] = -4.0;
+            g
+        }] {
+            let mut e = api::Engine::new();
+            e.prepare(RATE);
+            e.set(&gains);
+            out.push(e.latency() as f32);
+            out.push(e.oversample_factor() as f32);
+            out.push(if e.is_flat() { 1.0 } else { 0.0 });
+            out.push(if e.is_designed() { 1.0 } else { 0.0 });
+            let taps = e.taps();
+            out.push(taps.len() as f32);
+            out.push(taps.iter().sum::<f64>() as f32);
+            if let (Some(first), Some(last)) = (taps.first(), taps.last()) {
+                out.push(*first as f32);
+                out.push(*last as f32);
+            }
+            let (mut l, mut r) = (probe(512), probe_r(512));
+            e.process(&mut l, &mut r);
+            out.extend(interleave(&l, &r));
+        }
+        out
+    }));
+
+    // BusComp2500 (lynx-dsp::buscomp2500, src/core/BusComp2500.h): the fitted
+    // constants, the API-2500 settings renders (feed-forward, feedback,
+    // ratio-1 makeup/trim, dry mix) and the reported reduction.
+    v.push(case("dsp.buscomp2500", 1e-6, || {
+        use lynx_dsp::buscomp2500 as bc;
+        let mut out = Vec::new();
+        let fit = bc::Fit::default();
+        out.extend(
+            [fit.cal_db, fit.cal_slope, fit.attack_scale, fit.release_scale, fit.detect_ms, fit.thrust_hz, fit.makeup_k, fit.makeup_ref_db, fit.feedback_loop]
+                .iter()
+                .chain(fit.knee_db.iter())
+                .chain(fit.thrust.iter())
+                .map(|x| *x as f32),
+        );
+        let api = bc::Settings { threshold_db: -10.0, ratio: 4.0, attack_ms: 10.0, release_s: 0.2, knee: 1, thrust: 1, ..bc::Settings::default() };
+        for st in [
+            api,
+            bc::Settings { feedback: true, ..api },
+            bc::Settings { ratio: 1.0, makeup_db: 6.0, trim_db: -6.0, ..api },
+            bc::Settings { mix: 0.0, ..api },
+        ] {
+            let mut e = bc::Engine::new();
+            e.prepare(RATE);
+            let (mut l, mut r) = (probe(512), probe_r(512));
+            e.process(&mut l, &mut r, &st);
+            out.push(e.reduction_db());
+            out.extend(interleave(&l, &r));
+            e.reset();
+            out.push(e.reduction_db());
+        }
+        out
+    }));
+
+    // Spreader (lynx-dsp::spreader_engine, src/core/SpreaderEngine.h +
+    // StereoFx.cpp): the state/parameter laws, the low-bypass law and texts,
+    // and renders at the default and FL golden settings.
+    v.push(case("dsp.spreader_engine", 1e-6, || {
+        use lynx_dsp::spreader_engine as sp;
+        let mut out = Vec::new();
+        let dflt = sp::SpreaderState::default();
+        out.extend([dflt.width, dflt.separation, dflt.low_bypass, dflt.mono_bass, dflt.enable].iter().map(|v| *v as f32));
+        let mut p5 = [0.0f32; 5];
+        sp::spreader_to_params(&dflt, &mut p5);
+        out.extend(p5.iter().copied());
+        let back = sp::spreader_from_params(&p5);
+        out.extend([back.width, back.separation, back.low_bypass, back.mono_bass, back.enable].iter().map(|v| *v as f32));
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(sp::spreader_low_hz(v));
+        }
+        for param in [-1, 0, 1, 2, 3, 4, 9] {
+            for v in [0.0f32, 1.0] {
+                push_text(&mut out, &sp::spreader_param_text(param, v));
+            }
+        }
+        let mut bytes = Vec::new();
+        for w in [0x10003i32, 7861, 3215, 106000, 1, 1] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let s = sp::parse_spreader(&bytes).expect("spreader state parses");
+        out.extend([s.width, s.separation, s.low_bypass, s.mono_bass, s.enable].iter().map(|v| *v as f32));
+        out.push(if sp::parse_spreader(&bytes[..12]).is_some() { 1.0 } else { 0.0 });
+        let mut p: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        sp::spreader_to_params(&s, &mut p);
+        out.extend(p[..sp::SPREADER_PARAMS].iter().copied());
+        let mut e = sp::make_spreader();
+        e.prepare(RATE);
+        out.extend(render_effect(&mut e, &p, 512));
+        out
+    }));
+
+    // Frequency Splitter (lynx-dsp::frequency_splitter,
+    // src/core/FrequencySplitter.{h,cpp}): the FL default-preset info, the
+    // parameter texts, the saved-state mapping and summed/bus renders.
+    v.push(case("dsp.frequency_splitter", 1e-6, || {
+        use lynx_dsp::frequency_splitter as fs;
+        let mut out = Vec::new();
+        let info = fs::info();
+        push_text(&mut out, info.name);
+        out.extend(info.params.iter().map(|p| p.default_value));
+        for param in [-1, 0, 2, 4, 5, 6, 26] {
+            for v in [0.0f32, 0.5] {
+                push_text(&mut out, &fs::param_text(param, v));
+            }
+        }
+        let words: [i32; 17] = [19800, 48065, 3, 3, 0, 1, 2, 45820, 0, 0, 0, 300, -600, 0, 1, 2, 3];
+        let mut ints = vec![4i32];
+        ints.extend_from_slice(&words);
+        ints.extend_from_slice(&[0, 0, 0, 8]);
+        let mut bytes = Vec::new();
+        for w in &ints {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.push(0);
+        bytes.resize(bytes.len() + 24, 0);
+        let state = fs::parse_state(&bytes).expect("v4 state parses");
+        out.extend(state.words.iter().map(|w| *w as f32));
+        out.push(state.mute_bits as f32);
+        out.extend(state.params.iter().copied());
+        out.push(if fs::parse_state(&bytes[..40]).is_some() { 1.0 } else { 0.0 });
+        for bus in [0i32, 3] {
+            out.push(if fs::bus_used(&state, bus) { 1.0 } else { 0.0 });
+            let mut p: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+            fs::to_params(&state, &mut p, bus);
+            out.extend(p[..fs::SLOT_PARAMS].iter().copied());
+            let mut e = fs::make();
+            e.prepare(RATE);
+            out.extend(render_effect(&mut e, &p, 512));
+        }
+        out
+    }));
+
+    // Bass Harmonics (lynx-dsp::bass_harmonics, src/core/BassHarmonics.h): the
+    // fitted model defaults and renders at the default (MaxxBass, harmonics
+    // off), harmonics-on and reduced-original settings.
+    v.push(case("dsp.bass_harmonics", 1e-6, || {
+        use lynx_dsp::bass_harmonics as bh;
+        let mut out = Vec::new();
+        let fit = bh::Fit::default();
+        out.extend([
+            fit.pre as f32, fit.feedback as f32, fit.limit as f32, fit.level as f32, fit.floor1 as f32,
+            fit.pow1 as f32, fit.floor2 as f32, fit.pow2 as f32, fit.attack_ms as f32,
+            fit.release_ms as f32, fit.band_ratio as f32,
+        ]);
+        let dflt = bh::Settings::default();
+        out.extend([
+            dflt.freq_hz as f32, dflt.input_db as f32, dflt.orig_gain as f32, dflt.harm_db as f32,
+            dflt.out_db as f32,
+        ]);
+        for st in [
+            bh::Settings::default(),
+            bh::Settings { harm_db: 0.0, ..bh::Settings::default() },
+            bh::Settings { freq_hz: 100.0, orig_gain: 10f64.powf(-6.0 / 20.0), ..bh::Settings::default() },
+        ] {
+            let mut e = bh::Engine::new();
+            e.prepare(RATE);
+            let (mut l, mut r) = (probe(512), probe_r(512));
+            for off in (0..512).step_by(256) {
+                e.process(&mut l[off..off + 256], &mut r[off..off + 256], 256, &st);
+            }
+            out.extend(interleave(&l, &r));
+        }
+        out
+    }));
+
+    // Low Lifter FL (lynx-dsp::low_lifter_fl, src/core/LowLifterFl.{h,cpp}):
+    // the FL state round trip, engine-value and parameter-text laws, the bass
+    // law's level/frequency laws, and a lookahead render at the FL defaults
+    // with the Bass Harmonics law on.
+    v.push(case("dsp.low_lifter_fl", 1e-6, || {
+        use lynx_dsp::low_lifter_fl as llf;
+        let mut out = Vec::new();
+        let state = llf::State::default();
+        out.extend(state.raw.iter().map(|v| *v as f32));
+        let mut bytes = vec![0u8; 82];
+        bytes[0..4].copy_from_slice(&6i32.to_le_bytes());
+        for k in 0..llf::NUM_PARAMS {
+            bytes[4 + 4 * k..8 + 4 * k].copy_from_slice(&state.raw[k].to_le_bytes());
+        }
+        let parsed = llf::parse(&bytes).expect("v6 state parses");
+        out.extend(parsed.raw.iter().map(|v| *v as f32));
+        out.push(if llf::parse(&bytes[..63]).is_some() { 1.0 } else { 0.0 });
+        let mut p: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        llf::to_params(&state, &mut p);
+        out.extend(p[..llf::BASS_END].iter().copied());
+        for k in -1..=16 {
+            for raw in [0, 5000, 10000] {
+                out.push(llf::engine_value(k, raw));
+            }
+        }
+        for param in -1..llf::NUM_PARAMS as i32 {
+            for v in [0.0f32, 0.5, 1.0] {
+                push_text(&mut out, &llf::param_text(param, v));
+            }
+        }
+        for db in [-72.0f64, -6.0, 0.0, 24.0] {
+            out.push(llf::bass_level_value(db));
+            out.push(llf::bass_level_db(llf::bass_level_value(db)) as f32);
+        }
+        for hz in [16.0f64, 80.0, 1000.0] {
+            out.push(llf::bass_freq_value(hz));
+            out.push(llf::bass_freq_hz(llf::bass_freq_value(hz)) as f32);
+        }
+        p[llf::BASS_LAW] = 1.0;
+        p[llf::BASS_FREQ] = llf::bass_freq_value(80.0);
+        p[llf::BASS_INPUT] = llf::bass_level_value(0.0);
+        p[llf::BASS_ORIG] = 1.0;
+        p[llf::BASS_HARM] = 0.0;
+        p[llf::BASS_OUT] = llf::bass_level_value(0.0);
+        let mut e = llf::make(true);
+        e.prepare(RATE);
+        out.push(e.latency_samples() as f32);
+        out.extend(render_effect(&mut e, &p, 512));
+        out
+    }));
+
+    // FLM effects pure control laws (lynx-fx::flm_fx, src/core/FlmEffects.{h,cpp}):
+    // the Equalizer/Filter frequency and Q laws, the integer raw-control law,
+    // Tuned EQ's note/centre/bandwidth laws and Lynx Tune's retune law, swept
+    // over their endpoints and the knob values the C++ tests pin. The FLM module
+    // mapping (`flmfx::map`/`automate`) is not part of this ported slice.
+    v.push(case("fx.flm_fx", 0.0, || {
+        let mut out = Vec::new();
+        for v in [-0.5f32, 0.0, 0.07, 0.2863, 0.5, 0.75, 1.0, 1.5] {
+            out.push(flm_fx::equalizer_hz(v) as f32);
+            out.push(flm_fx::filter_hz(v) as f32);
+            out.push(flm_fx::filter_q(v) as f32);
+            out.push(flm_fx::tuned_eq_octaves(v) as f32);
+            out.push(flm_fx::tuned_eq_note(v) as f32);
+        }
+        for (v, lo, hi) in [
+            (0.0187f32, 19.0f32, 3000.0f32),
+            (0.16, 5.0, 221.0),
+            (0.068, 1.0, 200.0),
+            (0.2405, 25.0, 2000.0),
+            (0.0, -361.0, 60.0),
+            (0.5, -361.0, 60.0),
+            (1.0, 0.0, 10.0),
+            (2.0, 0.0, 10.0),
+            (-1.0, 0.0, 10.0),
+        ] {
+            out.push(flm_fx::raw_control(v, lo, hi) as f32);
+        }
+        for note in [0, 5, 9, 11] {
+            for band in 0..8 {
+                out.push(flm_fx::tuned_eq_hz(note, band) as f32);
+            }
+        }
+        for ms in [-10.0f64, 0.0, 25.0, 100.0, 400.0, 1000.0] {
+            out.push(flm_fx::retune_value(ms));
+        }
+        out
+    }));
+
     // Harmor resynthesis loader (lynx-dsp-b::harmor_resynth,
     // src/core/HarmorResynth.{h,cpp}): the plain RIFF/WAVE reader for every
     // sample width, stereo mixed as FL does, and the rejected headers.
@@ -2928,6 +3374,36 @@ fn physmod_utility_invariants() {
     e.note_off(60);
     e.all_notes_off();
 
+    // editor (lynx-physmod::editor): captions, tints, bar geometry, the
+    // page's channel-state edits and the knob position laws
+    {
+        use lynx_physmod::editor;
+        assert_eq!(editor::model_caption(lm::model::MARIMBA), "Marimba");
+        assert_eq!(editor::model_caption(lm::model::KALIMBA), lm::model_name(lm::model::KALIMBA));
+        assert_eq!(editor::material_tint(lm::model::MARIMBA), Some(0xffb0_703f));
+        assert_eq!(editor::material_tint(-1), None);
+        assert_eq!(editor::material_tint(99), None);
+        assert_eq!(editor::bar_height(lm::model::KALIMBA), 12.0);
+        assert_eq!(editor::bar_height(lm::model::TUBULAR_BELLS), 22.0);
+        assert_eq!(editor::bar_height(lm::model::MARIMBA), 26.0);
+        assert_eq!(editor::segment_for_x(0.0, 600.0), Some(0));
+        assert_eq!(editor::segment_for_x(100.0, 600.0), Some(1));
+        assert_eq!(editor::segment_for_x(600.0, 600.0), None);
+        assert_eq!(editor::segment_for_x(-1.0, 600.0), None);
+        assert!(editor::knob_position(0, 0.5).is_some());
+        assert_eq!(editor::knob_position(9999, 0.5), None);
+        assert_eq!(editor::knob_raw(9999, 0.5), None);
+        assert!(editor::knob_default(0, lm::model::MARIMBA).is_some());
+        let mut ech = banks::default_channel(kind, "Editor").expect("default channel");
+        assert_eq!(editor::page_model(Some(&ech)), lm::model::MARIMBA);
+        assert!(editor::set_value(&mut ech, lm::p::POSITION, 0.5));
+        assert_eq!(editor::page_value(Some(&ech), lm::p::POSITION), 0.5);
+        assert!(!editor::set_value(&mut ech, usize::MAX, 0.5));
+        assert!(editor::set_model(&mut ech, lm::model::KALIMBA));
+        assert_eq!(editor::page_model(Some(&ech)), lm::model::KALIMBA);
+        assert_eq!(editor::page_value(None, usize::MAX), 0.0);
+    }
+
     // tables: six non-empty LPM blobs with the "LPM1" magic
     assert_eq!(tables::BUILT_IN.len(), 6);
     for (i, t) in tables::BUILT_IN.iter().enumerate() {
@@ -3018,6 +3494,45 @@ fn anvil_knob_laws_match_cpp() {
     assert!((a::drive_gain_db(a::Type::Medium, 0.25) - 5.73).abs() < 1e-9);
     assert!((a::drive_gain_db(a::Type::Hard, 0.75) - (7.75 + 14.23) / 2.0).abs() < 1e-9);
     assert_eq!(a::drive_gain_db(a::Type::Hard, 0.0), 1.97);
+}
+
+/// FLM effect knob laws from `tests/FlmImport188fTests.inc`
+/// (`flm188f_effect_laws`) and the Tuned EQ laws from
+/// `tests/PocketFx190byTests.inc`, checked against the `lynx-fx::flm_fx` port
+/// (`src/core/FlmEffects.{h,cpp}`).
+#[test]
+fn flm_fx_laws_match_cpp() {
+    use lynx_fx::flm_fx as f;
+    assert!((f::equalizer_hz(0.07) - 50.1).abs() < 0.1);
+    assert!((f::equalizer_hz(0.2863) - 200.6).abs() < 0.2);
+    assert!((f::filter_hz(0.0) - 16.0).abs() < 1e-9);
+    assert!((f::filter_hz(1.0) - 2.0f64.powf(14.3)).abs() < 1e-6);
+    assert!((f::filter_q(0.5) - 1.3).abs() < 1e-9);
+    assert_eq!(f::raw_control(0.0187, 19.0, 3000.0), 75);
+    assert_eq!(f::raw_control(0.16, 5.0, 221.0), 40);
+    assert_eq!(f::raw_control(0.068, 1.0, 200.0), 15);
+    assert_eq!(f::raw_control(0.2405, 25.0, 2000.0), 500);
+    assert_eq!(f::raw_control(0.0, -361.0, 60.0), -361);
+    // the control is clamped to 0..1 before the law is applied
+    assert_eq!(f::raw_control(2.0, 0.0, 10.0), 10);
+    assert_eq!(f::raw_control(-1.0, 0.0, 10.0), 0);
+    assert_eq!(f::tuned_eq_note(0.0), 0);
+    assert_eq!(f::tuned_eq_note(9.0 / 11.0), 9);
+    assert_eq!(f::tuned_eq_note(1.0), 11);
+    assert_eq!(f::tuned_eq_note(0.5), 5);
+    assert!((f::tuned_eq_hz(9, 0) - 110.0).abs() < 1e-9);
+    assert!((f::tuned_eq_hz(9, 7) - 14080.0).abs() < 1e-6);
+    assert!((f::tuned_eq_hz(0, 2) - 261.6256).abs() < 1e-3);
+    assert!((f::tuned_eq_hz(11, 0) - 123.4708).abs() < 1e-3);
+    assert!((f::tuned_eq_octaves(0.6) - 2.26).abs() < 1e-6);
+    assert!((f::tuned_eq_octaves(0.0) - 0.1).abs() < 1e-9);
+    assert!((f::tuned_eq_octaves(1.0) - 10.1).abs() < 1e-6);
+    assert!((f::tuned_eq_octaves(-1.0) - 0.0001).abs() < 1e-9);
+    // retuneValue endpoints (FlmEffects.cpp): sqrt(clamp(ms, 0, 400) / 400)
+    assert_eq!(f::retune_value(0.0), 0.0);
+    assert_eq!(f::retune_value(400.0), 1.0);
+    assert_eq!(f::retune_value(1000.0), 1.0);
+    assert!((f::retune_value(100.0) - 0.5).abs() < 1e-6);
 }
 
 /// `lynx_dsp::limiter_law` constants must match `src/core/LimiterLaw.h`.

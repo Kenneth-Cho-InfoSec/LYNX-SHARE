@@ -367,6 +367,42 @@ pub fn signature_initial(beat: f64, numerator: i32, denominator: i32) -> Option<
     }
 }
 
+/// One time-signature marker `finishSignatures` adds (the non-initial points).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignatureMarker {
+    pub tick: i64,
+    pub numerator: i32,
+    pub denominator: i32,
+}
+
+/// The outcome of `Imp::finishSignatures` (C++ lines 2033-2050): `meter` is the song meter a
+/// beat-0 point set (`None` when no point qualified, so the song keeps its own), `markers` the
+/// time-signature markers the other points became, in list order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SignaturesFinish {
+    pub meter: Option<(i32, i32)>,
+    pub markers: Vec<SignatureMarker>,
+}
+
+/// `finishSignatures` over raw `(beat, numerator, denominator)` points: a qualifying beat-0 point
+/// sets the meter (the last one wins, as each assignment overwrites), every other point becomes a
+/// marker at its clamped tick with numerator clamped to 1..=32 and denominator `meter_unit`.
+pub fn finish_signatures(points: &[(f64, i32, i32)]) -> SignaturesFinish {
+    let mut out = SignaturesFinish::default();
+    for &(beat, n, d) in points {
+        if let Some(meter) = signature_initial(beat, n, d) {
+            out.meter = Some(meter);
+            continue;
+        }
+        out.markers.push(SignatureMarker {
+            tick: ticks_of(beat).max(0),
+            numerator: n.clamp(1, 32),
+            denominator: meter_unit(d),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +590,24 @@ mod tests {
         assert_eq!(signature_initial(0.0, 33, 4), None);
         assert_eq!(signature_initial(0.0, 0, 4), None);
         assert_eq!(signature_initial(14.0, 4, 4), None);
+    }
+
+    // Ported from Imp::finishSignatures (DawProject.cpp lines 2033-2050) with the handmade
+    // project's 7/8 initial meter and its 4/4 change at tick 13440 (14 beats).
+    #[test]
+    fn finish_signatures_meter_and_markers() {
+        let got = finish_signatures(&[(0.0, 7, 8), (14.0, 4, 4)]);
+        assert_eq!(got.meter, Some((7, 8)));
+        assert_eq!(got.markers, vec![SignatureMarker { tick: 13440, numerator: 4, denominator: 4 }]);
+        // no points: nothing changes
+        assert_eq!(finish_signatures(&[]), SignaturesFinish::default());
+        // a beat-0 point that does not qualify (denominator 3, numerator 40) becomes a clamped marker at tick 0
+        let got = finish_signatures(&[(0.0, 40, 3)]);
+        assert_eq!(got.meter, None);
+        assert_eq!(got.markers, vec![SignatureMarker { tick: 0, numerator: 32, denominator: 4 }]);
+        // numerator clamped below, denominator through meterUnit, negative beats at tick 0, last initial wins
+        let got = finish_signatures(&[(0.0, 5, 4), (-3.0, 0, 7), (0.0, 3, 8), (2.0, 6, 0)]);
+        assert_eq!(got.meter, Some((3, 8)));
+        assert_eq!(got.markers, vec![SignatureMarker { tick: 0, numerator: 1, denominator: 8 }, SignatureMarker { tick: 1920, numerator: 6, denominator: 4 }]);
     }
 }

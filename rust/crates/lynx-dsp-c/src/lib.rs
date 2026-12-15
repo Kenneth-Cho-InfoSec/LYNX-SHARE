@@ -18,6 +18,8 @@ pub mod effect_presets;
 pub mod effect_presets_tables;
 pub mod distructor_fx;
 pub mod distructor_engine;
+pub mod hardcore_fx;
 pub mod effector;
 pub mod effector_algorithms;
 pub mod visual_fx;
+pub mod maximus_fx;

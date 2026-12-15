@@ -10,29 +10,29 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 
 | # | C++ file | total | matched | unmatched | status | crate | module |
 | ---: | --- | ---: | ---: | ---: | --- | --- | --- |
-| 1 | `FxAudit173dTests.inc` | 121 | 1 | 120 | ported-partial | lynx-dsp-b | fx |
+| 1 | `FxAudit173dTests.inc` | 121 | 1 | 120 | ported-partial | lynx-tools | fx_audit |
 | 2 | `WorkflowP2Tests.inc` | 20 | 3 | 17 | not-ported | - | - |
 | 3 | `Vfx164Tests.inc` | 18 | 4 | 14 | ported-partial | lynx-dsp-c | vfx |
-| 4 | `CtlWake173dTests.inc` | 17 | 4 | 13 | not-ported | - | - |
-| 5 | `Layer164Tests.inc` | 16 | 3 | 13 | not-ported | - | - |
+| 4 | `CtlWake173dTests.inc` | 17 | 4 | 13 | ported-partial | lynx-tools | ctl_wake |
+| 5 | `Layer164Tests.inc` | 16 | 3 | 13 | ported-partial | lynx-ui-r | layer |
 | 6 | `Parity135fTests.inc` | 12 | 0 | 12 | not-ported | - | - |
 | 7 | `SoundFont158Tests.inc` | 12 | 0 | 12 | not-ported | - | - |
 | 8 | `AlsImport175aTests.inc` | 24 | 13 | 11 | ported-partial | lynx-formats | als_import |
 | 9 | `Tracker190nwTests.inc` | 13 | 2 | 11 | ported-partial | lynx-ui-i | track_ops |
-| 10 | `Helix190mlTests.inc` | 11 | 0 | 11 | not-ported | - | - |
+| 10 | `Helix190mlTests.inc` | 11 | 0 | 11 | ported-untested | lynx-plugin-c | helix |
 | 11 | `LiveBrowser190ceTests.inc` | 15 | 5 | 10 | ported-partial | lynx-ui-e | browser_tags_live |
 | 12 | `Rea167kTests.inc` | 13 | 3 | 10 | not-ported | - | - |
 | 13 | `SimpleTracks184aTests.inc` | 12 | 2 | 10 | ported-partial | lynx-ui-i | track_ops |
 | 14 | `UiFixTests.inc` | 12 | 2 | 10 | not-ported | - | - |
 | 15 | `PianoRollScript190Tests.inc` | 11 | 1 | 10 | ported-partial | lynx-platform-e | piano_roll |
 | 16 | `LiveScr190drTests.inc` | 18 | 9 | 9 | ported-partial | lynx-platform-e | live_grid |
-| 17 | `Rec168kTests.inc` | 13 | 4 | 9 | not-ported | - | - |
+| 17 | `Rec168kTests.inc` | 13 | 4 | 9 | ported-partial | lynx-core | one_click_rec |
 | 18 | `Hotfix01313Tests.inc` | 12 | 3 | 9 | not-ported | - | - |
 | 19 | `MixerLatency165Tests.inc` | 12 | 3 | 9 | ported-partial | lynx-ui-b | mix |
 | 20 | `Fled190eeTests.inc` | 11 | 2 | 9 | not-ported | - | - |
 | 21 | `Lmms190txTests.inc` | 11 | 2 | 9 | ported-partial | lynx-formats | lmms_import |
 | 22 | `MidiGenerate190fmTests.inc` | 11 | 2 | 9 | ported-partial | lynx-core | midiout |
-| 23 | `Rack165Tests.inc` | 11 | 2 | 9 | ported-partial | lynx-ui-b | rack |
+| 23 | `Rack165Tests.inc` | 11 | 2 | 9 | ported-partial | lynx-app | rack |
 | 24 | `SimpleNext190dsTests.inc` | 10 | 1 | 9 | ported-partial | lynx-ui-i | simple_auto |
 | 25 | `Vfx165cTests.inc` | 10 | 1 | 9 | ported-partial | lynx-dsp-c | vfx |
 | 26 | `Parity150Tests.inc` | 9 | 0 | 9 | not-ported | - | - |
@@ -47,7 +47,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 35 | `Quality160Tests.inc` | 11 | 3 | 8 | not-ported | - | - |
 | 36 | `DynamicsTests108.inc` | 10 | 2 | 8 | ported-partial | lynx-dsp | ren_dynamics |
 | 37 | `Q1b190rxTests.inc` | 10 | 2 | 8 | not-ported | - | - |
-| 38 | `Rec163Tests.inc` | 10 | 2 | 8 | not-ported | - | - |
+| 38 | `Rec163Tests.inc` | 10 | 2 | 8 | ported-partial | lynx-core | one_click_rec |
 | 39 | `Voices190ejTests.inc` | 10 | 2 | 8 | ported-partial | lynx-instruments | voice |
 | 40 | `Noflnatives190rhTests.inc` | 9 | 1 | 8 | not-ported | - | - |
 | 41 | `Parity137Tests.inc` | 9 | 1 | 8 | not-ported | - | - |
@@ -59,7 +59,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 47 | `MidiTools190oTests.inc` | 8 | 0 | 8 | ported-untested | lynx-core-h | midi_tools |
 | 48 | `SimpleFx190buTests.inc` | 8 | 0 | 8 | ported-untested | lynx-dsp-b | fx |
 | 49 | `Formats190sxTests.inc` | 14 | 7 | 7 | ported-partial | lynx-formats | flm_format |
-| 50 | `Rack183cTests.inc` | 11 | 4 | 7 | ported-partial | lynx-ui-b | rack |
+| 50 | `Rack183cTests.inc` | 11 | 4 | 7 | ported-partial | lynx-app | rack |
 | 51 | `RenderAhead190gqTests.inc` | 11 | 4 | 7 | ported-partial | lynx-engine | render_ahead |
 | 52 | `ApexFix190coTests.inc` | 10 | 3 | 7 | ported-partial | lynx-dsp | apex_limiter |
 | 53 | `AudioX190aqTests.inc` | 10 | 3 | 7 | ported-partial | lynx-bridge | audio |
@@ -67,7 +67,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 55 | `Link190glTests.inc` | 9 | 2 | 7 | ported-partial | lynx-core | links |
 | 56 | `PrChord190kdTests.inc` | 9 | 2 | 7 | ported-partial | lynx-platform | chord_lane |
 | 57 | `Visual164Tests.inc` | 9 | 2 | 7 | ported-partial | lynx-dsp-c | visual_fx |
-| 58 | `Helix190miTests.inc` | 8 | 1 | 7 | not-ported | - | - |
+| 58 | `Helix190miTests.inc` | 8 | 1 | 7 | ported-partial | lynx-plugin-c | helix |
 | 59 | `LiveWf190efDrawTests.inc` | 8 | 1 | 7 | ported-partial | lynx-platform-e | live_grid |
 | 60 | `Mod190doTests.inc` | 8 | 1 | 7 | not-ported | - | - |
 | 61 | `Rea167jTests.inc` | 8 | 1 | 7 | not-ported | - | - |
@@ -76,19 +76,19 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 64 | `Rea146bTests.inc` | 7 | 0 | 7 | not-ported | - | - |
 | 65 | `Rea167hTests.inc` | 7 | 0 | 7 | not-ported | - | - |
 | 66 | `Rea168jTests.inc` | 7 | 0 | 7 | not-ported | - | - |
-| 67 | `Speech168bTests.inc` | 7 | 0 | 7 | ported-untested | lynx-platform | speech_dialog |
+| 67 | `Speech168bTests.inc` | 7 | 0 | 7 | ported-untested | lynx-core | speech |
 | 68 | `DialogsTests84.inc` | 16 | 10 | 6 | ported-partial | lynx-ui-b | dialogs |
-| 69 | `RackAutomation190owTests.inc` | 13 | 7 | 6 | ported-partial | lynx-ui-c | auto_look |
+| 69 | `RackAutomation190owTests.inc` | 13 | 7 | 6 | ported-partial | lynx-ui-r | rack_auto_select |
 | 70 | `FlpExport171eTests.inc` | 12 | 6 | 6 | ported-partial | lynx-formats | flp_export |
 | 71 | `Repeats190pmTests.inc` | 12 | 6 | 6 | not-ported | - | - |
 | 72 | `LynxTuneTests95.inc` | 11 | 5 | 6 | ported-partial | lynx-fx | lynx_fx |
-| 73 | `Patch165Tests.inc` | 11 | 5 | 6 | not-ported | ?lynx-core-e | ?patcher |
+| 73 | `Patch165Tests.inc` | 11 | 5 | 6 | ported-partial | lynx-dsp-b | harmor_patch |
 | 74 | `Browser190izTests.inc` | 10 | 4 | 6 | ported-partial | lynx-ui-b | browser |
 | 75 | `Mod190oxTests.inc` | 10 | 4 | 6 | not-ported | - | - |
-| 76 | `Slicex190hTests.inc` | 10 | 4 | 6 | not-ported | ?lynx-ui-b | ?slice_extras |
+| 76 | `Slicex190hTests.inc` | 10 | 4 | 6 | ported-partial | lynx-editors | slicexdecksnap |
 | 77 | `VfxScript165Tests.inc` | 10 | 4 | 6 | ported-partial | lynx-ui-k | edison_script |
 | 78 | `AlsDevices190cfTests.inc` | 9 | 3 | 6 | ported-partial | lynx-formats | als_devices |
-| 79 | `DawProject190jfTests.inc` | 9 | 3 | 6 | ported-partial | lynx-core | project |
+| 79 | `DawProject190jfTests.inc` | 9 | 3 | 6 | ported-partial | lynx-ui-o | daw_project_export |
 | 80 | `Fix190eaTests.inc` | 9 | 3 | 6 | ported-partial | lynx-core | pattern |
 | 81 | `FlmImport190fnTests.inc` | 9 | 3 | 6 | ported-partial | lynx-formats | flm_import |
 | 82 | `Iss158Tests.inc` | 9 | 3 | 6 | not-ported | - | - |
@@ -107,14 +107,14 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 95 | `Echo190dlTests.inc` | 7 | 1 | 6 | not-ported | - | - |
 | 96 | `EvPane190fzTests.inc` | 7 | 1 | 6 | ported-partial | lynx-ui-c | event_pane |
 | 97 | `Fpc190qTests.inc` | 7 | 1 | 6 | ported-partial | lynx-core-d | fpc |
-| 98 | `Helix190mtTests.inc` | 7 | 1 | 6 | not-ported | - | - |
+| 98 | `Helix190mtTests.inc` | 7 | 1 | 6 | ported-partial | lynx-plugin-c | helix |
 | 99 | `Ntt167Tests.inc` | 7 | 1 | 6 | not-ported | - | - |
 | 100 | `Parity190lbTests.inc` | 7 | 1 | 6 | not-ported | - | - |
 | 101 | `Parity190mtTests.inc` | 7 | 1 | 6 | not-ported | - | - |
 | 102 | `PolyEdit190lkTests.inc` | 7 | 1 | 6 | ported-partial | lynx-ui-i | clip_edit |
 | 103 | `Rea149Tests.inc` | 7 | 1 | 6 | not-ported | - | - |
-| 104 | `AnvilBus190gxTests.inc` | 6 | 0 | 6 | not-ported | - | - |
-| 105 | `Helix190ocTests.inc` | 6 | 0 | 6 | not-ported | - | - |
+| 104 | `AnvilBus190gxTests.inc` | 6 | 0 | 6 | ported-untested | lynx-dsp | anvil_bus |
+| 105 | `Helix190ocTests.inc` | 6 | 0 | 6 | ported-untested | lynx-plugin-c | helix |
 | 106 | `Live190ahTests.inc` | 6 | 0 | 6 | ported-untested | lynx-platform-e | live_grid |
 | 107 | `Parity147aTests.inc` | 6 | 0 | 6 | not-ported | - | - |
 | 108 | `PocketEq190dwTests.inc` | 6 | 0 | 6 | ported-untested | lynx-fx | pocket_fx |
@@ -133,21 +133,21 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 121 | `Settings190bxTests.inc` | 10 | 5 | 5 | ported-partial | lynx-ui-g | settings |
 | 122 | `Tracker190omTests.inc` | 10 | 5 | 5 | ported-partial | lynx-ui-i | track_ops |
 | 123 | `Details190ihTests.inc` | 9 | 4 | 5 | ported-partial | lynx-ui-c | detail_view |
-| 124 | `Folders190jfTests.inc` | 9 | 4 | 5 | ported-partial | lynx-ui-b | user_folders |
+| 124 | `Folders190jfTests.inc` | 9 | 4 | 5 | ported-partial | lynx-core | folder_drag |
 | 125 | `Link190btTests.inc` | 9 | 4 | 5 | ported-partial | lynx-core | links |
 | 126 | `AutoTime190tkTests.inc` | 8 | 3 | 5 | ported-partial | lynx-ui-c | auto_look |
 | 127 | `ClipLaunch190kcTests.inc` | 8 | 3 | 5 | ported-partial | lynx-core-h | clip_launcher |
 | 128 | `DirectWave190hzTests.inc` | 8 | 3 | 5 | ported-partial | lynx-core-g | directwave |
 | 129 | `EchoSuiteTests101.inc` | 8 | 3 | 5 | ported-partial | lynx-dsp | dynamics_suite |
 | 130 | `EnvController162Tests.inc` | 8 | 3 | 5 | ported-partial | lynx-instruments | controller |
-| 131 | `Flm190jvTests.inc` | 8 | 3 | 5 | ported-partial | lynx-formats | flm_export |
+| 131 | `Flm190jvTests.inc` | 8 | 3 | 5 | ported-partial | lynx-fx | flm_fx |
 | 132 | `Merge180cTests.inc` | 8 | 3 | 5 | not-ported | - | - |
 | 133 | `Parity128cTests.inc` | 8 | 3 | 5 | not-ported | - | - |
 | 134 | `Rea153Tests.inc` | 8 | 3 | 5 | not-ported | - | - |
-| 135 | `AlsDevices190fmTests.inc` | 7 | 2 | 5 | ported-partial | lynx-formats | als_devices |
+| 135 | `AlsDevices190fmTests.inc` | 7 | 2 | 5 | ported-partial | lynx-formats | als_devices_fm |
 | 136 | `Community190riTests.inc` | 7 | 2 | 5 | not-ported | - | - |
-| 137 | `Eq166fTests.inc` | 7 | 2 | 5 | not-ported | ?lynx-dsp | ?parametric_eq_fl |
-| 138 | `FacetTests103.inc` | 7 | 2 | 5 | not-ported | - | - |
+| 137 | `Eq166fTests.inc` | 7 | 2 | 5 | not-ported | ?lynx-dsp | ?facet_eq |
+| 138 | `FacetTests103.inc` | 7 | 2 | 5 | ported-partial | lynx-dsp | facet_eq |
 | 139 | `FlPl190dxTests.inc` | 7 | 2 | 5 | not-ported | ?lynx-plugin-c | ?dx10 |
 | 140 | `Fpc190zTests.inc` | 7 | 2 | 5 | ported-partial | lynx-core-d | fpc |
 | 141 | `Issues190jzTests.inc` | 7 | 2 | 5 | not-ported | - | - |
@@ -161,23 +161,23 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 149 | `Rea139Tests.inc` | 7 | 2 | 5 | not-ported | - | - |
 | 150 | `Rollup030Tests.inc` | 7 | 2 | 5 | not-ported | ?lynx-platform-e | ?piano_roll |
 | 151 | `Round166eTests.inc` | 7 | 2 | 5 | not-ported | - | - |
-| 152 | `SafetyTests118.inc` | 7 | 2 | 5 | ported-partial | lynx-core-f | project_safety |
+| 152 | `SafetyTests118.inc` | 7 | 2 | 5 | ported-partial | lynx-app | project_safety |
 | 153 | `Sampler162Tests.inc` | 7 | 2 | 5 | ported-partial | lynx-instruments | sampler |
-| 154 | `Slicex190lTests.inc` | 7 | 2 | 5 | not-ported | ?lynx-ui-b | ?slice_extras |
+| 154 | `Slicex190lTests.inc` | 7 | 2 | 5 | ported-partial | lynx-editors | slicexdecksnap |
 | 155 | `Stab190rpTests.inc` | 7 | 2 | 5 | not-ported | - | - |
 | 156 | `Substitutes113Tests.inc` | 7 | 2 | 5 | ported-partial | lynx-plugin-d | substitutes_data |
 | 157 | `TrackAuto190gzTests.inc` | 7 | 2 | 5 | ported-partial | lynx-ui-c | auto_look |
 | 158 | `U190heLinkTests.inc` | 7 | 2 | 5 | ported-partial | lynx-core | links |
 | 159 | `Diptych190vkTests.inc` | 6 | 1 | 5 | ported-partial | lynx-dsp | diptych |
-| 160 | `FlParity190piTests.inc` | 6 | 1 | 5 | ported-partial | lynx-parity | lynx_parity |
+| 160 | `FlParity190piTests.inc` | 6 | 1 | 5 | not-ported | - | - |
 | 161 | `FlQ170i2Tests.inc` | 6 | 1 | 5 | not-ported | ?lynx-plugin-c | ?fl_keys |
-| 162 | `HwInsert164Tests.inc` | 6 | 1 | 5 | ported-partial | lynx-platform | strip_inserts |
+| 162 | `HwInsert164Tests.inc` | 6 | 1 | 5 | ported-partial | lynx-ui-c | insert_mark |
 | 163 | `LynxVerbTests100.inc` | 6 | 1 | 5 | ported-partial | lynx-fx | lynx_fx |
 | 164 | `MixerQol190qhTests.inc` | 6 | 1 | 5 | ported-partial | lynx-ui-b | mix |
 | 165 | `Nebula190caTests.inc` | 6 | 1 | 5 | not-ported | - | - |
 | 166 | `Parity165wTests.inc` | 6 | 1 | 5 | not-ported | - | - |
 | 167 | `Parity190mmDynTests.inc` | 6 | 1 | 5 | not-ported | - | - |
-| 168 | `PickerDrop190hmTests.inc` | 6 | 1 | 5 | ported-partial | lynx-ui-l | picker |
+| 168 | `PickerDrop190hmTests.inc` | 6 | 1 | 5 | ported-partial | lynx-ui-r | picker_drop |
 | 169 | `Poly2Midi190ljTests.inc` | 6 | 1 | 5 | ported-partial | lynx-core | midiout |
 | 170 | `Rea151Tests.inc` | 6 | 1 | 5 | not-ported | - | - |
 | 171 | `Dvs167Tests.inc` | 5 | 0 | 5 | ported-untested | lynx-engine-i | dvs |
@@ -187,9 +187,9 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 175 | `Parity190mmSchepsTests.inc` | 5 | 0 | 5 | not-ported | - | - |
 | 176 | `Parity190qzKhsTests.inc` | 5 | 0 | 5 | not-ported | - | - |
 | 177 | `Parity190vTests.inc` | 5 | 0 | 5 | not-ported | - | - |
-| 178 | `RecNoFold126Tests.inc` | 5 | 0 | 5 | not-ported | ?lynx-ui-b | ?user_folders |
+| 178 | `RecNoFold126Tests.inc` | 5 | 0 | 5 | ported-untested | lynx-core | one_click_rec |
 | 179 | `SimpleGate190dgTests.inc` | 5 | 0 | 5 | ported-untested | lynx-ui-i | simple_auto |
-| 180 | `Slicex190ajTests.inc` | 5 | 0 | 5 | not-ported | ?lynx-ui-b | ?slice_extras |
+| 180 | `Slicex190ajTests.inc` | 5 | 0 | 5 | ported-untested | lynx-editors | slicexdecksnap |
 | 181 | `Tp172dTests.inc` | 5 | 0 | 5 | not-ported | - | - |
 | 182 | `TuneBreath190bbTests.inc` | 5 | 0 | 5 | not-ported | ?lynx-platform | ?simple_tuner |
 | 183 | `ClipLauncher181aTests.inc` | 19 | 15 | 4 | ported-partial | lynx-core-h | clip_launcher |
@@ -201,7 +201,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 189 | `Issue12Tests.inc` | 10 | 6 | 4 | not-ported | - | - |
 | 190 | `ChordLane190pfTests.inc` | 9 | 5 | 4 | ported-partial | lynx-platform | chord_lane |
 | 191 | `Donate190fqTests.inc` | 9 | 5 | 4 | not-ported | - | - |
-| 192 | `Gaps190kfNativesTests.inc` | 9 | 5 | 4 | ported-partial | lynx-physmod | natives |
+| 192 | `Gaps190kfNativesTests.inc` | 9 | 5 | 4 | not-ported | - | - |
 | 193 | `Issue32Tests.inc` | 9 | 5 | 4 | not-ported | - | - |
 | 194 | `MixPre167qTests.inc` | 9 | 5 | 4 | ported-partial | lynx-ui-b | mix |
 | 195 | `Toxic169hTests.inc` | 9 | 5 | 4 | ported-partial | lynx-dsp-b | toxic |
@@ -209,9 +209,9 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 197 | `AlsDevices190bqTests.inc` | 8 | 4 | 4 | ported-partial | lynx-formats | als_devices |
 | 198 | `Audit173d3Tests.inc` | 8 | 4 | 4 | not-ported | - | - |
 | 199 | `Discord1124_190quTests.inc` | 8 | 4 | 4 | not-ported | - | - |
-| 200 | `FlParity190tcTests.inc` | 8 | 4 | 4 | ported-partial | lynx-parity | lynx_parity |
+| 200 | `FlParity190tcTests.inc` | 8 | 4 | 4 | not-ported | - | - |
 | 201 | `GrossBeat168mTests.inc` | 8 | 4 | 4 | ported-partial | lynx-engine-g | gross_beat |
-| 202 | `Helix190jaTests.inc` | 8 | 4 | 4 | not-ported | - | - |
+| 202 | `Helix190jaTests.inc` | 8 | 4 | 4 | ported-partial | lynx-plugin-c | helix |
 | 203 | `Issue208Tests.inc` | 8 | 4 | 4 | not-ported | - | - |
 | 204 | `Mpe190hyTests.inc` | 8 | 4 | 4 | ported-partial | lynx-ui-d | mpe |
 | 205 | `ParityTests129.inc` | 8 | 4 | 4 | not-ported | - | - |
@@ -230,18 +230,18 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 218 | `Slicer180cTests.inc` | 7 | 3 | 4 | ported-partial | lynx-instruments | slicer |
 | 219 | `WarpModes190fmTests.inc` | 7 | 3 | 4 | ported-partial | lynx-engine-g | warp_modes |
 | 220 | `Workflow190iuTests.inc` | 7 | 3 | 4 | not-ported | - | - |
-| 221 | `Anvil190fkTests.inc` | 6 | 2 | 4 | not-ported | - | - |
+| 221 | `Anvil190fkTests.inc` | 6 | 2 | 4 | ported-partial | lynx-dsp | anvil_bus |
 | 222 | `Design168rTests.inc` | 6 | 2 | 4 | not-ported | - | - |
 | 223 | `DetailView183aTests.inc` | 6 | 2 | 4 | ported-partial | lynx-ui-c | detail_view |
 | 224 | `Fl190bfTests.inc` | 6 | 2 | 4 | not-ported | ?lynx-plugin-c | ?fl_keys |
-| 225 | `FlScratch165Tests.inc` | 6 | 2 | 4 | not-ported | ?lynx-plugin-c | ?fl_keys |
+| 225 | `FlScratch165Tests.inc` | 6 | 2 | 4 | ported-partial | lynx-engine-i | scratcher |
 | 226 | `Hotfix190raTests.inc` | 6 | 2 | 4 | not-ported | - | - |
 | 227 | `Livefix190jdTests.inc` | 6 | 2 | 4 | not-ported | ?lynx-platform-e | ?live_grid |
 | 228 | `MidiOutHw190jlTests.inc` | 6 | 2 | 4 | ported-partial | lynx-midi | midi_out |
 | 229 | `Morphine399_190vdTests.inc` | 6 | 2 | 4 | ported-partial | lynx-dsp-b | morphine |
 | 230 | `Notes188gTests.inc` | 6 | 2 | 4 | ported-partial | lynx-core | note |
 | 231 | `Notes358_190tjTests.inc` | 6 | 2 | 4 | ported-partial | lynx-core | note |
-| 232 | `OsKeys190ukTests.inc` | 6 | 2 | 4 | ported-partial | lynx-platform | os_keys_ui |
+| 232 | `OsKeys190ukTests.inc` | 6 | 2 | 4 | ported-partial | lynx-core-h | os_keys |
 | 233 | `Parity150bTests.inc` | 6 | 2 | 4 | not-ported | - | - |
 | 234 | `Parity190lfVerbTests.inc` | 6 | 2 | 4 | not-ported | - | - |
 | 235 | `Parity190lpLgTests.inc` | 6 | 2 | 4 | not-ported | - | - |
@@ -253,8 +253,8 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 241 | `UiPolish2Tests.inc` | 6 | 2 | 4 | ported-partial | lynx-ui-d | polish |
 | 242 | `VoiceMatch136Tests.inc` | 6 | 2 | 4 | ported-partial | lynx-dsp-e | voice_match |
 | 243 | `Workflow163cTests.inc` | 6 | 2 | 4 | not-ported | - | - |
-| 244 | `Gap190ogTests.inc` | 5 | 1 | 4 | ported-partial | lynx-parity | gap |
-| 245 | `Gaps190kfTests.inc` | 5 | 1 | 4 | ported-partial | lynx-parity | gap |
+| 244 | `Gap190ogTests.inc` | 5 | 1 | 4 | not-ported | - | - |
+| 245 | `Gaps190kfTests.inc` | 5 | 1 | 4 | not-ported | - | - |
 | 246 | `MidiTools190aaTests.inc` | 5 | 1 | 4 | ported-partial | lynx-core-h | midi_tools |
 | 247 | `Mono168lTests.inc` | 5 | 1 | 4 | not-ported | - | - |
 | 248 | `Natives142Tests.inc` | 5 | 1 | 4 | ported-partial | lynx-physmod | natives |
@@ -268,7 +268,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 256 | `SmallBugs190srTests.inc` | 5 | 1 | 4 | not-ported | - | - |
 | 257 | `Startup190vuTests.inc` | 5 | 1 | 4 | ported-partial | lynx-ui-g | startup_guard |
 | 258 | `Tb169g2Tests.inc` | 5 | 1 | 4 | not-ported | - | - |
-| 259 | `TrialMark190qtTests.inc` | 5 | 1 | 4 | not-ported | ?lynx-core | ?marker |
+| 259 | `TrialMark190qtTests.inc` | 5 | 1 | 4 | ported-partial | lynx-ui-c | insert_mark |
 | 260 | `Tune166cTests.inc` | 5 | 1 | 4 | not-ported | ?lynx-platform | ?simple_tuner |
 | 261 | `UiFl115Tests.inc` | 5 | 1 | 4 | not-ported | ?lynx-ui-l | ?drop_ui |
 | 262 | `UxTracks190tpTests.inc` | 5 | 1 | 4 | ported-partial | lynx-ui-i | track_ops |
@@ -278,7 +278,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 266 | `EdisonScript167Tests.inc` | 4 | 0 | 4 | ported-untested | lynx-ui-k | edison_script |
 | 267 | `FlNewt165Tests.inc` | 4 | 0 | 4 | not-ported | ?lynx-plugin-c | ?fl_keys |
 | 268 | `FlmEngines190uTests.inc` | 4 | 0 | 4 | ported-untested | lynx-dsp-b | engine |
-| 269 | `FlmGmsynth190abTests.inc` | 4 | 0 | 4 | ported-untested | lynx-formats | flm_export |
+| 269 | `FlmGmsynth190abTests.inc` | 4 | 0 | 4 | ported-untested | lynx-fx | flm_fx |
 | 270 | `HwOut156Tests.inc` | 4 | 0 | 4 | ported-untested | lynx-midi | midi_out |
 | 271 | `Inst169hTests.inc` | 4 | 0 | 4 | ported-untested | lynx-dsp-b | instrument |
 | 272 | `Issue204Tests.inc` | 4 | 0 | 4 | not-ported | - | - |
@@ -302,12 +302,12 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 290 | `Patterns177dTests.inc` | 4 | 0 | 4 | ported-untested | lynx-core | pattern |
 | 291 | `Pedal187aTests.inc` | 4 | 0 | 4 | ported-untested | lynx-plugin-d | pedal_hold |
 | 292 | `PlugQ170cTests.inc` | 4 | 0 | 4 | not-ported | ?lynx-bridge | ?plugin |
-| 293 | `Rack190ncTests.inc` | 4 | 0 | 4 | ported-untested | lynx-ui-b | rack |
+| 293 | `Rack190ncTests.inc` | 4 | 0 | 4 | ported-untested | lynx-app | rack |
 | 294 | `Sched190lvTests.inc` | 4 | 0 | 4 | not-ported | ?lynx-plugin-c | ?lv2_entry |
 | 295 | `SimpleFl190ooTests.inc` | 4 | 0 | 4 | ported-untested | lynx-ui-i | simple_auto |
-| 296 | `Sytrus288_190suTests.inc` | 4 | 0 | 4 | not-ported | - | - |
+| 296 | `Sytrus288_190suTests.inc` | 4 | 0 | 4 | ported-untested | lynx-dsp-b | sytrus |
 | 297 | `ToolsGuide190vgTests.inc` | 4 | 0 | 4 | not-ported | - | - |
-| 298 | `Typing168tTests.inc` | 4 | 0 | 4 | not-ported | - | - |
+| 298 | `Typing168tTests.inc` | 4 | 0 | 4 | ported-untested | lynx-core-h | typing_piano |
 | 299 | `UiLook90Tests.inc` | 4 | 0 | 4 | ported-untested | lynx-platform | theme_look |
 | 300 | `Vocal190liTests.inc` | 4 | 0 | 4 | ported-untested | lynx-dsp-e | vocal_pitch |
 | 301 | `Vqe190dpTests.inc` | 4 | 0 | 4 | not-ported | - | - |
@@ -318,7 +318,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 306 | `PocketFx190byTests.inc` | 10 | 7 | 3 | ported-partial | lynx-fx | pocket_fx |
 | 307 | `LiveWf190efMapTests.inc` | 9 | 6 | 3 | ported-partial | lynx-plugin-c | beep_map |
 | 308 | `Patcher141Tests.inc` | 9 | 6 | 3 | ported-partial | lynx-core-e | patcher |
-| 309 | `Rec170dTests.inc` | 9 | 6 | 3 | not-ported | - | - |
+| 309 | `Rec170dTests.inc` | 9 | 6 | 3 | ported-partial | lynx-core | one_click_rec |
 | 310 | `Controller190awTests.inc` | 8 | 5 | 3 | ported-partial | lynx-instruments | controller |
 | 311 | `Details2_190tdTests.inc` | 8 | 5 | 3 | ported-partial | lynx-ui-c | detail_view |
 | 312 | `Feat133Tests.inc` | 8 | 5 | 3 | not-ported | - | - |
@@ -344,7 +344,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 332 | `Bug190ieTests.inc` | 6 | 3 | 3 | not-ported | - | - |
 | 333 | `Cliploop190ufTests.inc` | 6 | 3 | 3 | ported-partial | lynx-ui-d | cliploop |
 | 334 | `FlClip190dzTests.inc` | 6 | 3 | 3 | ported-partial | lynx-ui-m | fl_clip_menu |
-| 335 | `FlParity190prTests.inc` | 6 | 3 | 3 | ported-partial | lynx-parity | lynx_parity |
+| 335 | `FlParity190prTests.inc` | 6 | 3 | 3 | not-ported | - | - |
 | 336 | `FlQ170iTests.inc` | 6 | 3 | 3 | not-ported | ?lynx-plugin-c | ?fl_keys |
 | 337 | `FlmExport190ogTests.inc` | 6 | 3 | 3 | ported-partial | lynx-formats | flm_export |
 | 338 | `Issues190ngTests.inc` | 6 | 3 | 3 | not-ported | - | - |
@@ -357,7 +357,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 345 | `Browser162Tests.inc` | 5 | 2 | 3 | ported-partial | lynx-ui-b | browser |
 | 346 | `Details190mvTests.inc` | 5 | 2 | 3 | ported-partial | lynx-ui-c | detail_view |
 | 347 | `Export190kaTests.inc` | 5 | 2 | 3 | ported-partial | lynx-formats | als_export |
-| 348 | `FlmEffects190dwTests.inc` | 5 | 2 | 3 | ported-partial | lynx-dsp-c | flm_note_fx |
+| 348 | `FlmEffects190dwTests.inc` | 5 | 2 | 3 | ported-partial | lynx-fx | flm_fx |
 | 349 | `FlmImport182cTests.inc` | 5 | 2 | 3 | ported-partial | lynx-formats | flm_import |
 | 350 | `FlmImport188fTests.inc` | 5 | 2 | 3 | ported-partial | lynx-formats | flm_import |
 | 351 | `FlmImport190feTests.inc` | 5 | 2 | 3 | ported-partial | lynx-formats | flm_import |
@@ -374,7 +374,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 362 | `Q1a190rwTests.inc` | 5 | 2 | 3 | not-ported | - | - |
 | 363 | `QuickWins190vtTests.inc` | 5 | 2 | 3 | ported-partial | lynx-platform | quick_pick |
 | 364 | `Rea143Tests.inc` | 5 | 2 | 3 | not-ported | - | - |
-| 365 | `StemSplitTests.inc` | 5 | 2 | 3 | ported-partial | lynx-core-e | drum_split |
+| 365 | `StemSplitTests.inc` | 5 | 2 | 3 | ported-partial | lynx-engine-h | stem_split |
 | 366 | `Undo190mzTests.inc` | 5 | 2 | 3 | ported-partial | lynx-ui-b | undo_keys |
 | 367 | `ControllerProfiles190awTests.inc` | 4 | 1 | 3 | ported-partial | lynx-instruments | controller |
 | 368 | `Details190mkTests.inc` | 4 | 1 | 3 | ported-partial | lynx-ui-c | detail_view |
@@ -406,7 +406,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 394 | `Details190oaTests.inc` | 3 | 0 | 3 | ported-untested | lynx-ui-c | detail_view |
 | 395 | `FlGran165Tests.inc` | 3 | 0 | 3 | not-ported | ?lynx-plugin-c | ?fl_keys |
 | 396 | `KeyGuess184aTests.inc` | 3 | 0 | 3 | ported-untested | lynx-midi | keyregions |
-| 397 | `Layer190bTests.inc` | 3 | 0 | 3 | not-ported | - | - |
+| 397 | `Layer190bTests.inc` | 3 | 0 | 3 | ported-untested | lynx-ui-r | layer |
 | 398 | `Livefix190jdATests.inc` | 3 | 0 | 3 | not-ported | ?lynx-platform-e | ?live_grid |
 | 399 | `Livefix190jdBTests.inc` | 3 | 0 | 3 | not-ported | ?lynx-platform-e | ?live_grid |
 | 400 | `Parity190arFetTests.inc` | 3 | 0 | 3 | not-ported | - | - |
@@ -418,21 +418,21 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 406 | `Parity190mjHzTests.inc` | 3 | 0 | 3 | not-ported | - | - |
 | 407 | `Patcher164vTests.inc` | 3 | 0 | 3 | ported-untested | lynx-core-e | patcher |
 | 408 | `QaFix190bjATests.inc` | 3 | 0 | 3 | not-ported | - | - |
-| 409 | `Rec168xTests.inc` | 3 | 0 | 3 | not-ported | - | - |
+| 409 | `Rec168xTests.inc` | 3 | 0 | 3 | ported-untested | lynx-core | one_click_rec |
 | 410 | `Render186bTests.inc` | 3 | 0 | 3 | ported-untested | lynx-ui-b | render |
-| 411 | `Slicex190acTests.inc` | 3 | 0 | 3 | not-ported | ?lynx-ui-b | ?slice_extras |
-| 412 | `Snap190axTests.inc` | 3 | 0 | 3 | not-ported | - | - |
+| 411 | `Slicex190acTests.inc` | 3 | 0 | 3 | ported-untested | lynx-editors | slicexdecksnap |
+| 412 | `Snap190axTests.inc` | 3 | 0 | 3 | not-ported | ?lynx-engine | ?snapshot_exchange |
 | 413 | `Stems190jrTests.inc` | 3 | 0 | 3 | ported-untested | lynx-engine-h | stem_mixer |
 | 414 | `Tetra190ixTests.inc` | 3 | 0 | 3 | not-ported | - | - |
 | 415 | `VoiceMatchTests123.inc` | 3 | 0 | 3 | ported-untested | lynx-dsp-e | voice_match |
 | 416 | `Workflow163Tests.inc` | 3 | 0 | 3 | not-ported | - | - |
-| 417 | `Edison190cdTests.inc` | 19 | 17 | 2 | ported-partial | lynx-ui-k | edison_fx |
-| 418 | `Curves190bwTests.inc` | 13 | 11 | 2 | ported-partial | lynx-ui-j | curve_editor |
+| 417 | `Edison190cdTests.inc` | 19 | 17 | 2 | ported-partial | lynx-core-d | edison |
+| 418 | `Curves190bwTests.inc` | 13 | 11 | 2 | ported-partial | lynx-platform | note_curves |
 | 419 | `BandlabExtras190chTests.inc` | 11 | 9 | 2 | ported-partial | lynx-ui-g | extras |
 | 420 | `Als190kaTests.inc` | 10 | 8 | 2 | ported-partial | lynx-formats | als |
 | 421 | `Markers165Tests.inc` | 10 | 8 | 2 | ported-partial | lynx-core | marker |
 | 422 | `Playlist168fTests.inc` | 10 | 8 | 2 | ported-partial | lynx-core | playlist |
-| 423 | `ClipEnv190giTests.inc` | 9 | 7 | 2 | ported-partial | lynx-core | clip |
+| 423 | `ClipEnv190giTests.inc` | 9 | 7 | 2 | ported-partial | lynx-core-d | fpc_envelope |
 | 424 | `AnalyseSample190vjTests.inc` | 8 | 6 | 2 | ported-partial | lynx-platform | analyse_sample |
 | 425 | `Transporter167fTests.inc` | 8 | 6 | 2 | ported-partial | lynx-engine-e | transport |
 | 426 | `Community190hpTests.inc` | 7 | 5 | 2 | not-ported | - | - |
@@ -440,17 +440,17 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 428 | `Harrison190leTests.inc` | 7 | 5 | 2 | not-ported | - | - |
 | 429 | `Issues190lwTests.inc` | 7 | 5 | 2 | not-ported | - | - |
 | 430 | `Modal190mcTests.inc` | 7 | 5 | 2 | ported-partial | lynx-dsp | modal_bank |
-| 431 | `Rack170aTests.inc` | 7 | 5 | 2 | ported-partial | lynx-ui-b | rack |
+| 431 | `Rack170aTests.inc` | 7 | 5 | 2 | ported-partial | lynx-app | rack |
 | 432 | `Remote190aiTests.inc` | 7 | 5 | 2 | ported-partial | lynx-bridge | remote |
 | 433 | `Als181cTests.inc` | 6 | 4 | 2 | ported-partial | lynx-formats | als |
 | 434 | `Batch292Tests190sw.inc` | 6 | 4 | 2 | not-ported | - | - |
 | 435 | `Bugs190cTests.inc` | 6 | 4 | 2 | not-ported | - | - |
 | 436 | `Design168pTests.inc` | 6 | 4 | 2 | not-ported | - | - |
 | 437 | `DrumRack190elTests.inc` | 6 | 4 | 2 | ported-partial | lynx-ui-r | drum_rack |
-| 438 | `Fader171cTests.inc` | 6 | 4 | 2 | ported-partial | lynx-core-h | live_fader |
+| 438 | `Fader171cTests.inc` | 6 | 4 | 2 | ported-partial | lynx-core | live_fader |
 | 439 | `FlTails190gkTests.inc` | 6 | 4 | 2 | not-ported | ?lynx-plugin-c | ?fl_keys |
 | 440 | `Follow190fgTests.inc` | 6 | 4 | 2 | ported-partial | lynx-ui-e | key_follow |
-| 441 | `LoopAnalysis190kxTests.inc` | 6 | 4 | 2 | ported-partial | lynx-engine-g | wave_analysis |
+| 441 | `LoopAnalysis190kxTests.inc` | 6 | 4 | 2 | ported-partial | lynx-tools-d | loop_analysis |
 | 442 | `AlsDevices190ekTests.inc` | 5 | 3 | 2 | ported-partial | lynx-formats | als_devices |
 | 443 | `AudioEdit190stTests.inc` | 5 | 3 | 2 | ported-partial | lynx-engine | audio_edit |
 | 444 | `Bugs190irTests.inc` | 5 | 3 | 2 | not-ported | - | - |
@@ -482,7 +482,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 470 | `Hosting190jgTests.inc` | 4 | 2 | 2 | ported-partial | lynx-bridge-b | host |
 | 471 | `Issue14bugsTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 472 | `Lanes177bTests.inc` | 4 | 2 | 2 | ported-partial | lynx-platform | stacked_lanes |
-| 473 | `Latency356teTests.inc` | 4 | 2 | 2 | ported-partial | lynx-plugin-e | rack_latency |
+| 473 | `Latency356teTests.inc` | 4 | 2 | 2 | ported-partial | lynx-plugin-e | low_latency |
 | 474 | `Loudness190amTests.inc` | 4 | 2 | 2 | ported-partial | lynx-dsp | loudness |
 | 475 | `Maps190caTests.inc` | 4 | 2 | 2 | ported-partial | lynx-plugin-c | beep_map |
 | 476 | `MultiOut188dTests.inc` | 4 | 2 | 2 | ported-partial | lynx-fx | pocket_multi_fx |
@@ -495,12 +495,12 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 483 | `Parity190lpCrestTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 484 | `Pdc190hqTests.inc` | 4 | 2 | 2 | ported-partial | lynx-core | pdc |
 | 485 | `Pr190jvTests.inc` | 4 | 2 | 2 | not-ported | - | - |
-| 486 | `Rackmix190ioTests.inc` | 4 | 2 | 2 | not-ported | ?lynx-ui-b | ?rack |
+| 486 | `Rackmix190ioTests.inc` | 4 | 2 | 2 | not-ported | ?lynx-app | ?rack |
 | 487 | `Ram190gnTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 488 | `Rcfix190fcTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 489 | `Rea143aTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 490 | `Rea165fTests.inc` | 4 | 2 | 2 | not-ported | - | - |
-| 491 | `Slicex190hzTests.inc` | 4 | 2 | 2 | not-ported | ?lynx-ui-b | ?slice_extras |
+| 491 | `Slicex190hzTests.inc` | 4 | 2 | 2 | ported-partial | lynx-editors | slicexdecksnap |
 | 492 | `Spin190kbTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 493 | `Stoys190kvTests.inc` | 4 | 2 | 2 | not-ported | - | - |
 | 494 | `Stretch180dTests.inc` | 4 | 2 | 2 | ported-partial | lynx-engine-g | stretch_grip |
@@ -523,17 +523,17 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 511 | `InputTests.inc` | 3 | 1 | 2 | ported-partial | lynx-engine-e | input_drift |
 | 512 | `Issue11cTests.inc` | 3 | 1 | 2 | not-ported | - | - |
 | 513 | `Issue165Tests.inc` | 3 | 1 | 2 | not-ported | - | - |
-| 514 | `Issue309SamplerEnvelopeTests.inc` | 3 | 1 | 2 | ported-partial | lynx-instruments | sampler |
-| 515 | `Kepler165kTests.inc` | 3 | 1 | 2 | ported-partial | lynx-plugin-c | kepler |
-| 516 | `KeplerExo167dTests.inc` | 3 | 1 | 2 | ported-partial | lynx-plugin-c | kepler |
+| 514 | `Issue309SamplerEnvelopeTests.inc` | 3 | 1 | 2 | ported-partial | lynx-core-d | fpc_envelope |
+| 515 | `Kepler165kTests.inc` | 3 | 1 | 2 | ported-partial | lynx-dsp-b | kepler |
+| 516 | `KeplerExo167dTests.inc` | 3 | 1 | 2 | ported-partial | lynx-dsp-b | kepler |
 | 517 | `KeySheet190sjTests.inc` | 3 | 1 | 2 | ported-partial | lynx-platform | keys |
 | 518 | `Lanes190ooTests.inc` | 3 | 1 | 2 | ported-partial | lynx-platform | stacked_lanes |
 | 519 | `LinuxMouse165Tests.inc` | 3 | 1 | 2 | ported-partial | lynx-platform-b | linux_realtime |
 | 520 | `Maximus168xTests.inc` | 3 | 1 | 2 | ported-partial | lynx-ui-j | maximus_state |
 | 521 | `Mp3157Tests.inc` | 3 | 1 | 2 | not-ported | ?lynx-engine-host | ?mp3_format |
 | 522 | `Mute190yTests.inc` | 3 | 1 | 2 | ported-partial | lynx-ui-b | mute_keys |
-| 523 | `Newtone190ucTests.inc` | 3 | 1 | 2 | not-ported | - | - |
-| 524 | `OldSteps190ozTests.inc` | 3 | 1 | 2 | not-ported | ?lynx-core | ?stepslide |
+| 523 | `Newtone190ucTests.inc` | 3 | 1 | 2 | ported-partial | lynx-core-d | newtone |
+| 524 | `OldSteps190ozTests.inc` | 3 | 1 | 2 | ported-partial | lynx-ui-c | step_edit |
 | 525 | `Parity190lnTests.inc` | 3 | 1 | 2 | not-ported | - | - |
 | 526 | `Parity190mjTests.inc` | 3 | 1 | 2 | not-ported | - | - |
 | 527 | `Playlist189iTests.inc` | 3 | 1 | 2 | ported-partial | lynx-core | playlist |
@@ -545,7 +545,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 533 | `Sched190kzTests.inc` | 3 | 1 | 2 | not-ported | ?lynx-core | ?scheduler |
 | 534 | `Tempo190tvTests.inc` | 3 | 1 | 2 | ported-partial | lynx-core-j | tempo_map |
 | 535 | `TempoMarkers190hqTests.inc` | 3 | 1 | 2 | ported-partial | lynx-engine-i | tempo_markers |
-| 536 | `TypingPlace190bmTests.inc` | 3 | 1 | 2 | ported-partial | lynx-ui-b | paste_place |
+| 536 | `TypingPlace190bmTests.inc` | 3 | 1 | 2 | ported-partial | lynx-ui-b | places |
 | 537 | `Ui034_190vmTests.inc` | 3 | 1 | 2 | not-ported | ?lynx-ui-l | ?drop_ui |
 | 538 | `Undo190bTests.inc` | 3 | 1 | 2 | ported-partial | lynx-ui-b | undo_keys |
 | 539 | `Vocodex173d3Tests.inc` | 3 | 1 | 2 | ported-partial | lynx-dsp-e | vocodex |
@@ -556,7 +556,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 544 | `Design190ooTests.inc` | 2 | 0 | 2 | not-ported | - | - |
 | 545 | `Details190tbTests.inc` | 2 | 0 | 2 | ported-untested | lynx-ui-c | detail_view |
 | 546 | `Deverb167Tests.inc` | 2 | 0 | 2 | not-ported | - | - |
-| 547 | `Gap169kTests.inc` | 2 | 0 | 2 | ported-untested | lynx-parity | gap |
+| 547 | `Gap169kTests.inc` | 2 | 0 | 2 | not-ported | - | - |
 | 548 | `GuestNote190vzTests.inc` | 2 | 0 | 2 | ported-untested | lynx-core | note |
 | 549 | `Issue12cTests.inc` | 2 | 0 | 2 | not-ported | - | - |
 | 550 | `Issue258_190pvTests.inc` | 2 | 0 | 2 | not-ported | - | - |
@@ -573,7 +573,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 561 | `Pr268_190qmTests.inc` | 2 | 0 | 2 | not-ported | - | - |
 | 562 | `ProjectKey184aTests.inc` | 2 | 0 | 2 | ported-untested | lynx-engine-h | project_key |
 | 563 | `Sc177bTests.inc` | 2 | 0 | 2 | not-ported | - | - |
-| 564 | `Slicex190hgTests.inc` | 2 | 0 | 2 | not-ported | ?lynx-ui-b | ?slice_extras |
+| 564 | `Slicex190hgTests.inc` | 2 | 0 | 2 | ported-untested | lynx-editors | slicexdecksnap |
 | 565 | `SmartTails190gpTests.inc` | 2 | 0 | 2 | ported-untested | lynx-engine-i | smart_tempo |
 | 566 | `Startup190hdTests.inc` | 2 | 0 | 2 | ported-untested | lynx-ui-g | startup_guard |
 | 567 | `StemPass190gjTests.inc` | 2 | 0 | 2 | ported-untested | lynx-engine-h | stem_mixer |
@@ -615,11 +615,11 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 603 | `Fpc190mTests.inc` | 5 | 4 | 1 | ported-partial | lynx-core-d | fpc |
 | 604 | `Gen169lTests.inc` | 5 | 4 | 1 | not-ported | - | - |
 | 605 | `LiveDev190kkTests.inc` | 5 | 4 | 1 | ported-partial | lynx-platform-e | live_grid |
-| 606 | `LiveRack190hrTests.inc` | 5 | 4 | 1 | ported-partial | lynx-ui-b | rack |
+| 606 | `LiveRack190hrTests.inc` | 5 | 4 | 1 | ported-partial | lynx-app | rack |
 | 607 | `MixFx190toTests.inc` | 5 | 4 | 1 | ported-partial | lynx-dsp-b | fx |
 | 608 | `Mixer177aTests.inc` | 5 | 4 | 1 | ported-partial | lynx-ui-b | mix |
 | 609 | `Parity190kwTl3Tests.inc` | 5 | 4 | 1 | not-ported | - | - |
-| 610 | `Rec177dTests.inc` | 5 | 4 | 1 | not-ported | - | - |
+| 610 | `Rec177dTests.inc` | 5 | 4 | 1 | ported-partial | lynx-core | one_click_rec |
 | 611 | `Similar190asTests.inc` | 5 | 4 | 1 | ported-partial | lynx-core-g | similarity |
 | 612 | `Trial187bTests.inc` | 5 | 4 | 1 | not-ported | - | - |
 | 613 | `Versions190apTests.inc` | 5 | 4 | 1 | ported-partial | lynx-platform | versions_panel |
@@ -639,17 +639,17 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 627 | `Perf190pxTests.inc` | 4 | 3 | 1 | not-ported | ?lynx-ui-l | ?perfmon |
 | 628 | `PluginDrop190hfTests.inc` | 4 | 3 | 1 | ported-partial | lynx-ui-l | plugin_drop |
 | 629 | `Round190usTests.inc` | 4 | 3 | 1 | not-ported | - | - |
-| 630 | `Slicex190rTests.inc` | 4 | 3 | 1 | not-ported | ?lynx-ui-b | ?slice_extras |
+| 630 | `Slicex190rTests.inc` | 4 | 3 | 1 | ported-partial | lynx-editors | slicexdecksnap |
 | 631 | `Visual165Tests.inc` | 4 | 3 | 1 | ported-partial | lynx-dsp-c | visual_fx |
 | 632 | `VoiceToolsTests119.inc` | 4 | 3 | 1 | ported-partial | lynx-dsp-e | voice_tools |
 | 633 | `Crash13Tests.inc` | 3 | 2 | 1 | ported-partial | lynx-platform-b | crash_os |
-| 634 | `CtlAudit170i3Tests.inc` | 3 | 2 | 1 | ported-partial | lynx-parity | audit |
+| 634 | `CtlAudit170i3Tests.inc` | 3 | 2 | 1 | not-ported | - | - |
 | 635 | `D190jyTests.inc` | 3 | 2 | 1 | not-ported | - | - |
 | 636 | `Dance190baTests.inc` | 3 | 2 | 1 | ported-partial | lynx-platform | fruity_dance |
 | 637 | `Details190imTests.inc` | 3 | 2 | 1 | ported-partial | lynx-ui-c | detail_view |
 | 638 | `FixedBlockTests118.inc` | 3 | 2 | 1 | ported-partial | lynx-dsp | fixed_block |
 | 639 | `FlQ170i3Tests.inc` | 3 | 2 | 1 | not-ported | ?lynx-plugin-c | ?fl_keys |
-| 640 | `GoBack190hlTests.inc` | 3 | 2 | 1 | not-ported | - | - |
+| 640 | `GoBack190hlTests.inc` | 3 | 2 | 1 | not-ported | ?lynx-ui-d | ?backgroundwave |
 | 641 | `InsRec190ubTests.inc` | 3 | 2 | 1 | ported-partial | lynx-dsp-b | instrument |
 | 642 | `Iox190rmTests.inc` | 3 | 2 | 1 | not-ported | - | - |
 | 643 | `Issues173aTests.inc` | 3 | 2 | 1 | not-ported | - | - |
@@ -658,7 +658,7 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 646 | `Livefix190jdCTests.inc` | 3 | 2 | 1 | not-ported | ?lynx-platform-e | ?live_grid |
 | 647 | `Markers190svTests.inc` | 3 | 2 | 1 | ported-partial | lynx-core | marker |
 | 648 | `Parity190alTests.inc` | 3 | 2 | 1 | not-ported | - | - |
-| 649 | `Pin190aoTests.inc` | 3 | 2 | 1 | not-ported | - | - |
+| 649 | `Pin190aoTests.inc` | 3 | 2 | 1 | ported-partial | lynx-core | pin_on_top |
 | 650 | `PluginCatalogTests151.inc` | 3 | 2 | 1 | ported-partial | lynx-platform | plugin_catalog |
 | 651 | `Rea146Tests.inc` | 3 | 2 | 1 | not-ported | - | - |
 | 652 | `Relfix190fpTests.inc` | 3 | 2 | 1 | not-ported | - | - |
@@ -669,24 +669,24 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 657 | `BrowserView163Tests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-b | browser |
 | 658 | `ClipPitch164Tests.inc` | 2 | 1 | 1 | ported-partial | lynx-instruments | keep_pitch |
 | 659 | `ConvolverTests.inc` | 2 | 1 | 1 | ported-partial | lynx-fx | convolver_fx |
-| 660 | `Demo190bmTests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-q | demo_mode |
+| 660 | `Demo190bmTests.inc` | 2 | 1 | 1 | ported-partial | lynx-platform | demo_mode |
 | 661 | `Design190igTests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 662 | `Edit177dTests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-i | clip_edit |
 | 663 | `FlmImport187dTests.inc` | 2 | 1 | 1 | ported-partial | lynx-formats | flm_import |
 | 664 | `Harm190krTests.inc` | 2 | 1 | 1 | not-ported | ?lynx-dsp-b | ?harmor |
-| 665 | `HeldSteps190ozTests.inc` | 2 | 1 | 1 | ported-partial | lynx-core-h | held_notes |
+| 665 | `HeldSteps190ozTests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-c | step_edit |
 | 666 | `HelperDock190urTests.inc` | 2 | 1 | 1 | ported-partial | lynx-bridge | helper_dock |
 | 667 | `Hotfix190qpWfTests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 668 | `Issue11bTests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 669 | `Issue159Tests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 670 | `Issue15Tests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 671 | `Issue269_190qmTests.inc` | 2 | 1 | 1 | not-ported | - | - |
-| 672 | `Issue282TrialMarkTests.inc` | 2 | 1 | 1 | not-ported | ?lynx-core | ?marker |
+| 672 | `Issue282TrialMarkTests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-c | insert_mark |
 | 673 | `Issue353Tests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 674 | `Menus168zTests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-j | menus |
 | 675 | `MidiTools190sTests.inc` | 2 | 1 | 1 | ported-partial | lynx-core-h | midi_tools |
 | 676 | `Mixer221_190ngTests.inc` | 2 | 1 | 1 | ported-partial | lynx-ui-b | mix |
-| 677 | `Multilink177bTests.inc` | 2 | 1 | 1 | not-ported | ?lynx-fx | ?pocket_multi_fx |
+| 677 | `Multilink177bTests.inc` | 2 | 1 | 1 | ported-partial | lynx-core | multilink |
 | 678 | `Parity190arTranslateTests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 679 | `Parity190lgMbTests.inc` | 2 | 1 | 1 | not-ported | - | - |
 | 680 | `Parity190lgQ4Tests.inc` | 2 | 1 | 1 | not-ported | - | - |
@@ -704,14 +704,14 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 | 692 | `LuxeVerbTests.inc` | 1 | 0 | 1 | ported-untested | lynx-dsp | space_verb |
 | 693 | `Mpe190bbLiveTests.inc` | 1 | 0 | 1 | ported-untested | lynx-ui-d | mpe |
 | 694 | `Mute53fTests.inc` | 1 | 0 | 1 | ported-untested | lynx-ui-b | mute_keys |
-| 695 | `Offline190nxTests.inc` | 1 | 0 | 1 | not-ported | - | - |
+| 695 | `Offline190nxTests.inc` | 1 | 0 | 1 | ported-untested | lynx-core | offline |
 | 696 | `Perf190kgTests.inc` | 1 | 0 | 1 | not-ported | ?lynx-ui-l | ?perfmon |
 | 697 | `Plugsweep190rkTests.inc` | 1 | 0 | 1 | not-ported | - | - |
-| 698 | `QaFix190kqReportTests.inc` | 1 | 0 | 1 | ported-untested | lynx-parity | report |
+| 698 | `QaFix190kqReportTests.inc` | 1 | 0 | 1 | not-ported | - | - |
 | 699 | `RenderKhz392Tests.inc` | 1 | 0 | 1 | ported-untested | lynx-ui-b | render |
 | 700 | `Rollup031s6Tests.inc` | 1 | 0 | 1 | not-ported | ?lynx-platform-e | ?piano_roll |
 | 701 | `Rollup190meTests.inc` | 1 | 0 | 1 | not-ported | ?lynx-platform-e | ?piano_roll |
-| 702 | `SchedIndex190gpTests.inc` | 1 | 0 | 1 | ported-untested | lynx-parity | index |
+| 702 | `SchedIndex190gpTests.inc` | 1 | 0 | 1 | ported-untested | lynx-engine | scheduler |
 | 703 | `Score167Tests.inc` | 1 | 0 | 1 | not-ported | ?lynx-core | ?scorelog |
 | 704 | `Startup190goTests.inc` | 1 | 0 | 1 | ported-untested | lynx-ui-g | startup_guard |
 | 705 | `Surge190xTests.inc` | 1 | 0 | 1 | not-ported | - | - |
@@ -727,52 +727,54 @@ Ranked by unmatched C++ cases. A `?` marks the best heuristic module when it was
 
 | crate | files | total | matched | unmatched | ported-untested | not-ported |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| (none) | 342 | 1830 | 617 | 1213 | 0 | 342 |
+| (none) | 316 | 1656 | 576 | 1080 | 0 | 316 |
+| lynx-app | 6 | 45 | 17 | 28 | 1 | 0 |
 | lynx-bridge | 8 | 44 | 23 | 21 | 1 | 0 |
 | lynx-bridge-b | 4 | 37 | 22 | 15 | 0 | 0 |
-| lynx-core | 27 | 172 | 84 | 88 | 2 | 0 |
-| lynx-core-d | 4 | 20 | 7 | 13 | 1 | 0 |
-| lynx-core-e | 9 | 44 | 21 | 23 | 2 | 0 |
-| lynx-core-f | 2 | 14 | 6 | 8 | 0 | 0 |
+| lynx-core | 37 | 227 | 101 | 126 | 6 | 0 |
+| lynx-core-d | 8 | 54 | 33 | 21 | 1 | 0 |
+| lynx-core-e | 8 | 39 | 19 | 20 | 2 | 0 |
+| lynx-core-f | 1 | 7 | 4 | 3 | 0 | 0 |
 | lynx-core-g | 2 | 13 | 7 | 6 | 0 | 0 |
-| lynx-core-h | 10 | 66 | 32 | 34 | 2 | 0 |
+| lynx-core-h | 10 | 68 | 29 | 39 | 3 | 0 |
 | lynx-core-i | 3 | 6 | 1 | 5 | 2 | 0 |
 | lynx-core-j | 1 | 3 | 1 | 2 | 0 | 0 |
-| lynx-dsp | 19 | 87 | 26 | 61 | 7 | 0 |
-| lynx-dsp-b | 12 | 176 | 21 | 155 | 3 | 0 |
-| lynx-dsp-c | 6 | 51 | 15 | 36 | 0 | 0 |
+| lynx-dsp | 22 | 106 | 30 | 76 | 8 | 0 |
+| lynx-dsp-b | 15 | 76 | 27 | 49 | 4 | 0 |
+| lynx-dsp-c | 5 | 46 | 13 | 33 | 0 | 0 |
 | lynx-dsp-e | 6 | 27 | 10 | 17 | 2 | 0 |
 | lynx-dsp-f | 2 | 10 | 4 | 6 | 0 | 0 |
-| lynx-engine | 7 | 77 | 51 | 26 | 0 | 0 |
+| lynx-editors | 7 | 35 | 11 | 24 | 3 | 0 |
+| lynx-engine | 8 | 78 | 51 | 27 | 1 | 0 |
 | lynx-engine-e | 3 | 29 | 17 | 12 | 0 | 0 |
-| lynx-engine-g | 6 | 30 | 13 | 17 | 2 | 0 |
-| lynx-engine-h | 3 | 7 | 0 | 7 | 3 | 0 |
-| lynx-engine-i | 3 | 10 | 1 | 9 | 2 | 0 |
-| lynx-formats | 36 | 246 | 122 | 124 | 4 | 0 |
-| lynx-fx | 7 | 51 | 20 | 31 | 1 | 0 |
-| lynx-instruments | 10 | 55 | 19 | 36 | 1 | 0 |
+| lynx-engine-g | 5 | 24 | 9 | 15 | 2 | 0 |
+| lynx-engine-h | 4 | 12 | 2 | 10 | 3 | 0 |
+| lynx-engine-i | 4 | 16 | 3 | 13 | 2 | 0 |
+| lynx-formats | 34 | 234 | 119 | 115 | 3 | 0 |
+| lynx-fx | 10 | 68 | 25 | 43 | 2 | 0 |
+| lynx-instruments | 9 | 52 | 18 | 34 | 1 | 0 |
 | lynx-midi | 4 | 20 | 8 | 12 | 2 | 0 |
-| lynx-parity | 9 | 37 | 12 | 25 | 3 | 0 |
-| lynx-physmod | 3 | 23 | 14 | 9 | 0 | 0 |
-| lynx-platform | 22 | 132 | 62 | 70 | 2 | 0 |
+| lynx-physmod | 2 | 14 | 9 | 5 | 0 | 0 |
+| lynx-platform | 21 | 128 | 71 | 57 | 1 | 0 |
 | lynx-platform-b | 4 | 16 | 9 | 7 | 0 | 0 |
 | lynx-platform-e | 10 | 82 | 26 | 56 | 3 | 0 |
-| lynx-plugin-c | 6 | 32 | 14 | 18 | 0 | 0 |
+| lynx-plugin-c | 9 | 66 | 18 | 48 | 2 | 0 |
 | lynx-plugin-d | 3 | 17 | 4 | 13 | 1 | 0 |
 | lynx-plugin-e | 2 | 9 | 4 | 5 | 0 | 0 |
-| lynx-tools | 1 | 9 | 3 | 6 | 0 | 0 |
-| lynx-ui-b | 36 | 209 | 96 | 113 | 8 | 0 |
-| lynx-ui-c | 21 | 114 | 48 | 66 | 4 | 0 |
+| lynx-tools | 3 | 147 | 8 | 139 | 0 | 0 |
+| lynx-tools-d | 1 | 6 | 4 | 2 | 0 | 0 |
+| lynx-ui-b | 30 | 162 | 77 | 85 | 7 | 0 |
+| lynx-ui-c | 25 | 119 | 46 | 73 | 4 | 0 |
 | lynx-ui-d | 6 | 33 | 15 | 18 | 1 | 0 |
 | lynx-ui-e | 2 | 21 | 9 | 12 | 0 | 0 |
 | lynx-ui-g | 6 | 32 | 16 | 16 | 2 | 0 |
 | lynx-ui-h | 1 | 2 | 0 | 2 | 1 | 0 |
 | lynx-ui-i | 21 | 144 | 30 | 114 | 5 | 0 |
-| lynx-ui-j | 5 | 34 | 27 | 7 | 0 | 0 |
-| lynx-ui-k | 3 | 33 | 21 | 12 | 1 | 0 |
-| lynx-ui-l | 4 | 26 | 16 | 10 | 0 | 0 |
+| lynx-ui-j | 4 | 21 | 16 | 5 | 0 | 0 |
+| lynx-ui-k | 2 | 14 | 4 | 10 | 1 | 0 |
+| lynx-ui-l | 3 | 20 | 15 | 5 | 0 | 0 |
 | lynx-ui-m | 2 | 10 | 4 | 6 | 0 | 0 |
 | lynx-ui-n | 1 | 13 | 8 | 5 | 0 | 0 |
-| lynx-ui-o | 2 | 8 | 3 | 5 | 1 | 0 |
-| lynx-ui-q | 3 | 20 | 6 | 14 | 1 | 0 |
-| lynx-ui-r | 3 | 20 | 16 | 4 | 0 | 0 |
+| lynx-ui-o | 3 | 17 | 6 | 11 | 1 | 0 |
+| lynx-ui-q | 2 | 18 | 5 | 13 | 1 | 0 |
+| lynx-ui-r | 7 | 58 | 27 | 31 | 1 | 0 |

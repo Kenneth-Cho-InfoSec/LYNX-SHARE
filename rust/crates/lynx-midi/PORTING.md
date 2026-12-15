@@ -9,7 +9,7 @@ Port of the MIDI sources that need no UI, with the key and scale helpers they us
 | `src/midi_import.rs` | `src/core/MidiImport.{h,cpp}` | track / channel / controller selection, zero-velocity notes, JUCE-style note pairing, groups, MIDI Out import lanes, tempo lane, key markers, piano-roll and whole-file import |
 | `src/midi_file_io.rs` | `src/engine/MidiFileIo.{h,cpp}` | own SMF reader/writer (VLQ, running status, meta events, sysex / escape, all channel messages, tempo map, time and key signatures, track names), JUCE's track preparation, project and channel import, pattern/song export, arrangement notes |
 | `src/keyregions.rs` | `src/core/KeyRegions.h`, `src/core/ProjectKey.h`, `src/core/NoteTools` scale table, `src/core/FlpImport.cpp` / `FlpExport.cpp` key markers, `src/ui/PianoRollComponent.cpp` key menu / degree ghost state | FL reference scales, LYNX's own scale list, project key, key markers/regions/spans, MIDI key signatures and `Key: <name>` marker text, key changes and song key markers, FL mask fields, degree chords/numerals, grid clip keys, loop shift, clip retuning on a key change, `.flp` key-marker fields through `lynx-formats`' FLP model, key-menu and chord-ghost state, menu/stamp action state machine, and `KeyGuess.h` ("guess from notes": pitched-channel filter, length-weighted pitch-class histogram, scored candidates over the common scales) |
-| `src/notetools.rs` | `src/core/NoteTools.{h,cpp}` scale helpers | `inScale`, `snapToScale`, `stepOnScale`, `snapNotesToScale`, `moveKeysOnScale`, `KeyRows` (`keyRows`, `keyRowsOf`, `step`), `generalMidiDrumName`, `euclideanHit` |
+| `src/notetools.rs` | `src/core/NoteTools.{h,cpp}` (all of it) | `inScale`, `snapToScale`, `stepOnScale`, `snapNotesToScale`, `moveKeysOnScale`, `KeyRows` (`keyRows`, `keyRowsOf`, `step`), `generalMidiDrumName`, `euclideanHit`, the per-note levels and graph lanes (`levelValue`/`setLevelValue`, `levelText`, `graphValue`/`setGraphValue`, step-level names), `chordsOf`, `strum`, `arpeggiate`, `flip`, `randomise`, `scaleLevels` / `flLevelScale` (FL's Center/Tension law), `limit` with `limitRestrictions` / `limitAllowedKeys` (FL's `Chords.map` list), the `euclidean` writer, `humanize`, `repeatNotes`, and the Select-menu / group / chance-group helpers |
 | `src/midi_out.rs` | `src/core/MidiOut.cpp` `MidiOutDevice`, `makeInstrument`, `requestReset` | the engine-facing MIDI Out `Instrument` on `lynx-instruments`: knob / program / reset message generation, automation-forced controls, pan / volume / pitch levels, hardware-port note and controller queue |
 | `src/midigen.rs` | `src/core/MidiGenerate.{h,cpp}` pure logic | Rhythm (pattern count / unranking, accented, split and repeated hits), Seed (seeded random notes, voices, scale), Shape (level interpolation, rate, tie, density, jitter, scale snap), Stacks (chord bank, the LYNX bank, `.stacks` reader, degree keys, inversions, chord names, sequence playback), Euclidean, the tool chooser, and range replacement. The settings structs and their text encoding are `lynx-core::midigen` (`MidiGenerateOptions.h`). |
 | `src/safewrite.rs` | `src/engine/SafeWrite.h` | checked write: temporary file beside the target, every write checked, flush + fsync, size check, then the move; translated reasons; handed stream (`writeWithHandedStream`), `CheckedFileStream`, `copyFile`, `writeText` |
@@ -56,7 +56,7 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
 
 ## Tests
 
-`cargo test -p lynx-midi` runs 129 unit tests and 30 integration tests, all green:
+`cargo test -p lynx-midi` runs 136 unit tests and 30 integration tests, all green:
 
 - MIDI import: `midi_import_selection` (Rea146b), `midi_tempos_become_tempo_events`,
   `event_lane_takes_the_chosen_controller` (Issues178a), `midi_out_channels_fill_fls_lanes`
@@ -107,7 +107,13 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   `keyguess_random_invariants`, `keyguess_uniform_ties_are_stable`,
   `keyguess_extreme_keys_do_not_overflow` (160 seeded random songs: pitched channels, histogram
   keys/total recomputed from a snapshot, deterministic guesses, song unchanged, all 120 common
-  candidates with recounts and finite scores, stable tie order; uniform pitch classes; extreme keys)
+  candidates with recounts and finite scores, stable tie order; uniform pitch classes; extreme keys);
+  note tools: `p2_note_levels_roundtrip`, `p2_strum_and_flip_and_chords`, `p2_arpeggiate_directions`
+  (WorkflowP2), `p2_randomise_scale_levels_and_limit`, `curves_level_scaling_and_randomise_bipolar`
+  (Curves190bw: the exact `flLevelScale` cases, Mod X/Y + Release randomise draws, Bipolar-off),
+  `curves_limit_and_restrictions` (Curves190bw/190ct: the limiter's Above/Under/Alternate ties, wrap,
+  transpose folding, the 89-entry `Chords.map` list and its allowed keys), `rea143_euclidean_humanize_and_repeat`
+  (Rea143a: the Euclidean writer with per-cycle accents, chord-together humanize, the note repeater)
 - MIDI generators (round 190fm): `rhythm_patterns`, `rhythm_writes_the_pattern`,
   `seed_random_notes`, `shape_follows_the_levels`, `stacks_chords`, `stacks_user_chord_bank`,
   `euclid_and_generate`, `generate_replaces_the_range`, `generator_edge_clamps`,

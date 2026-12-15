@@ -1100,13 +1100,16 @@ fn pull_seek_frame_and_seek_match_decode_offsets() {
     assert_eq!(tail, vec![whole.data[0][12_345..12_445].to_vec()]);
     assert_eq!(p.sample_offset(), 12_445);
 
-    // seek past end: false, at end, reads empty; seek(length) true at end.
+    // Seek past end: false with the cursor untouched (stb returns
+    // VORBIS_seek_invalid before moving); seek(length) succeeds at
+    // end, and seek_frame(length) lands on the last frame.
     assert!(!p.seek(total + 1));
-    assert!(p.at_end());
-    assert!(p.get_samples_float(1, 10)[0].is_empty());
+    assert!(!p.at_end());
+    assert_eq!(p.sample_offset(), 12_445);
     assert!(p.seek(total));
     assert!(p.at_end());
-    assert!(!p.seek_frame(total));
+    assert!(p.seek_frame(total));
+    assert_eq!(p.sample_offset(), *starts.last().unwrap());
 
     // seek_start rewinds.
     assert!(p.seek_start());
@@ -1327,6 +1330,40 @@ fn pull_try_open_reports_stb_header_errors() {
 }
 
 #[test]
+fn skeleton_first_packet_reports_stb_skeleton_error() {
+    use lynx_codecs_b::PullDecoder;
+    // stb start_decoder: a 64-byte first packet starting "fishead\0"
+    // is an Ogg skeleton stream -> VORBIS_ogg_skeleton_not_supported
+    // (38); the same magic at any other length, or a wrong byte in
+    // the magic, is a plain invalid first page (34). Both codes
+    // verified against the compiled C decoder's open error.
+    let ranges = page_ranges(OGG);
+    let first = &OGG[ranges[0].0..ranges[0].0 + ranges[0].1];
+    let mut skeleton = b"fishead\0".to_vec();
+    skeleton.resize(64, 0);
+    let page = build_page(first, 0, 0x02, &lacing_for(skeleton.len()), &skeleton);
+    let err = |bytes: &[u8]| match PullDecoder::try_open_memory(bytes) {
+        Ok(_) => panic!("expected open failure"),
+        Err(e) => e,
+    };
+    assert_eq!(err(&page), StbError::OggSkeletonNotSupported);
+    match PushDecoder::open_pushdata(&page) {
+        Err(e) => assert_eq!(e, StbError::OggSkeletonNotSupported),
+        Ok(_) => panic!("push open must fail with the skeleton code"),
+    }
+
+    let mut short = skeleton.clone();
+    short.truncate(63);
+    let page = build_page(first, 0, 0x02, &lacing_for(short.len()), &short);
+    assert_eq!(err(&page), StbError::InvalidFirstPage);
+
+    let mut wrong = skeleton.clone();
+    wrong[6] = b'X';
+    let page = build_page(first, 0, 0x02, &lacing_for(wrong.len()), &wrong);
+    assert_eq!(err(&page), StbError::InvalidFirstPage);
+}
+
+#[test]
 fn pull_try_open_reports_comment_and_setup_errors() {
     use lynx_codecs_b::PullDecoder;
     let ranges = page_ranges(OGG);
@@ -1394,10 +1431,152 @@ fn pull_seek_past_end_sets_seek_invalid_and_clears() {
     assert!(!p.seek(11_026));
     assert_eq!(p.get_error(), StbError::SeekInvalid);
     assert_eq!(p.get_error(), StbError::NoError, "get_error clears");
-    assert!(!p.seek_frame(11_025));
-    assert_eq!(p.get_error(), StbError::SeekInvalid);
+    // seek_frame(length) succeeds on the last frame: stb oracle gives
+    // sample_offset 10624 / file_offset 4784, and a 401-sample frame.
+    assert!(p.seek_frame(11_025));
+    assert_eq!(p.sample_offset(), 10_624);
+    assert_eq!(p.file_offset(), 4_784);
+    assert_eq!(p.get_error(), StbError::NoError);
+    assert_eq!(p.get_frame_float().expect("last frame").samples(), 401);
     assert!(p.seek(0));
     assert_eq!(p.get_error(), StbError::NoError);
+}
+
+#[test]
+fn pull_unknown_length_reports_cant_find_last_page_and_seek_errors() {
+    use lynx_codecs_b::PullDecoder;
+    // stb oracle (compiled C decoder): a headers-only stream and a
+    // stream whose EOS page granule is -1 both report length 0 with
+    // VORBIS_cant_find_last_page (36) on the first computation (and
+    // silently 0 after, the result being cached); seek/seek_frame
+    // then fail with VORBIS_seek_without_length (7) at any sample,
+    // leaving the cursor untouched, while seek_start does not
+    // consult the length and still rewinds when audio exists.
+    let ranges = page_ranges(OGG);
+    let headers_only = OGG[..ranges[2].0].to_vec();
+    let mut neg = OGG.to_vec();
+    let (s, l) = *ranges.last().unwrap();
+    neg[s + 6..s + 14].copy_from_slice(&u64::MAX.to_le_bytes());
+    let mut page = neg[s..s + l].to_vec();
+    set_page_crc(&mut page);
+    neg[s..s + l].copy_from_slice(&page);
+
+    for bytes in [&headers_only, &neg] {
+        let mut p = PullDecoder::open_memory(bytes).expect("opens");
+        assert_eq!(p.get_error(), StbError::NoError);
+        assert_eq!(p.stream_length_in_samples(), 0);
+        assert_eq!(p.get_error(), StbError::CantFindLastPage);
+        assert_eq!(p.stream_length_in_samples(), 0);
+        assert_eq!(p.get_error(), StbError::NoError, "cached unknown length");
+        assert!(!p.seek(0));
+        assert_eq!(p.get_error(), StbError::SeekWithoutLength);
+        assert!(!p.seek_frame(0));
+        assert_eq!(p.get_error(), StbError::SeekWithoutLength);
+        // The length check precedes the past-end check in stb.
+        assert!(!p.seek(9_999));
+        assert_eq!(p.get_error(), StbError::SeekWithoutLength);
+    }
+
+    // Headers-only: seek_start finds no packet to pump (false, no
+    // error set) and sits just past the header pages.
+    let mut p = PullDecoder::open_memory(&headers_only).expect("opens");
+    assert!(!p.seek_start());
+    assert_eq!(p.get_error(), StbError::NoError);
+    assert_eq!(p.file_offset(), headers_only.len());
+    assert!(p.get_frame_float().is_none());
+
+    // Granule -1: audio still decodes, failed seeks keep the cursor,
+    // and seek_start rewinds to the pumped first packet (offset 3754
+    // in the C oracle, packet_end_offsets[3] here).
+    let mut p = PullDecoder::open_memory(&neg).expect("opens");
+    let first = p.get_frame_float().expect("first frame");
+    assert_eq!(first.samples(), 384);
+    assert_eq!(p.sample_offset(), 384);
+    assert!(!p.seek(0));
+    assert_eq!(p.get_error(), StbError::SeekWithoutLength);
+    assert_eq!(p.sample_offset(), 384, "failed seek keeps the cursor");
+    assert!(p.seek_start());
+    assert_eq!(p.sample_offset(), 0);
+    assert_eq!(p.file_offset(), packet_end_offsets(OGG)[3]);
+    assert_eq!(p.get_frame_float().expect("frame").data, first.data);
+}
+
+#[test]
+fn push_pull_only_apis_report_invalid_api_mixing() {
+    // stb push mode: stream_length_*/seek*/get_frame_float all fail
+    // with VORBIS_invalid_api_mixing (2) and return 0/false, verified
+    // against the compiled C decoder's pushdata open.
+    let mut dec = PushDecoder::new();
+    dec.push(OGG);
+    dec.finish();
+    let _ = dec.drain_frames();
+    assert_eq!(dec.get_error(), StbError::NoError);
+    assert_eq!(dec.stream_length_in_samples(), 0);
+    assert_eq!(dec.get_error(), StbError::InvalidApiMixing);
+    assert_eq!(dec.stream_length_in_seconds(), 0.0);
+    assert_eq!(dec.get_error(), StbError::InvalidApiMixing);
+    assert!(!dec.seek(0));
+    assert_eq!(dec.get_error(), StbError::InvalidApiMixing);
+    assert!(!dec.seek_frame(0));
+    assert_eq!(dec.get_error(), StbError::InvalidApiMixing);
+    assert!(!dec.seek_start());
+    assert_eq!(dec.get_error(), StbError::InvalidApiMixing);
+    assert_eq!(dec.get_error(), StbError::NoError, "get_error clears");
+    assert!(dec.is_done(), "the guards do not disturb the decoder");
+}
+
+#[test]
+fn decode_memory_short_is_first_link_only_like_stb() {
+    // stb_vorbis_decode_memory is pull-based: on a chained stream it
+    // stops at the first link's EOS (11025 samples for tone+tone,
+    // verified against the compiled C decoder), unlike crate::decode
+    // and the pushdata surface, which decode both links.
+    let mut chained = OGG.to_vec();
+    chained.extend_from_slice(OGG);
+    let (channels, shorts) = decode_memory_short(&chained).expect("decodes");
+    assert_eq!(channels, 2);
+    assert_eq!(shorts.len(), 11_025 * 2);
+    assert_eq!((channels, shorts), decode_memory_short(OGG).expect("decodes"));
+}
+
+#[test]
+fn pull_open_filename_and_decode_filename_short() {
+    use lynx_codecs_b::{PullDecoder, decode_filename_short};
+    use std::path::Path;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/tone.ogg");
+    let mut p = PullDecoder::try_open_filename(path).expect("opens");
+    assert_eq!(p.info().channels, 2);
+    assert_eq!(p.info().sample_rate, 22050);
+    assert_eq!(p.stream_length_in_samples(), 11_025);
+    assert!(PullDecoder::open_filename(path).is_some());
+
+    // Unreadable path: stb's *error is VORBIS_file_open_failure (6).
+    let missing = Path::new(path).with_file_name("no-such-fixture-xyz.ogg");
+    match PullDecoder::try_open_filename(&missing) {
+        Err(e) => assert_eq!(e, StbError::FileOpenFailure),
+        Ok(_) => panic!("missing file must fail to open"),
+    }
+    assert_eq!(decode_filename_short(&missing), Err(StbError::FileOpenFailure));
+    assert!(PullDecoder::open_filename(&missing).is_none());
+
+    // Whole-file shorts equal the in-memory decode (single link), and
+    // spot-check against the float decode's first sample.
+    let (channels, rate, shorts) = decode_filename_short(path).expect("decodes");
+    assert_eq!((channels, rate), (2, 22050));
+    assert_eq!(shorts.len(), 11_025 * 2);
+    let (mem_channels, mem_shorts) = decode_memory_short(OGG).expect("decodes");
+    assert_eq!((channels, &shorts), (mem_channels, &mem_shorts));
+    let whole = decode(OGG).expect("decodes");
+    assert_eq!(shorts[0], float_to_short(whole.data[0][0]));
+    assert_eq!(shorts[1], float_to_short(whole.data[1][0]));
+
+    // A readable non-Vorbis file carries the header error instead.
+    let garbage_path = std::env::temp_dir()
+        .join(format!("lynx-codecs-b-garbage-{}.bin", std::process::id()));
+    std::fs::write(&garbage_path, b"not ogg at all").expect("writes");
+    let result = decode_filename_short(&garbage_path);
+    let _ = std::fs::remove_file(&garbage_path);
+    assert_eq!(result, Err(StbError::UnexpectedEof));
 }
 
 #[test]
@@ -1491,8 +1670,10 @@ fn pull_file_offset_tracks_stb_stream_position() {
     // seek reads the landed frame through.
     assert!(p.seek(starts[5]));
     assert_eq!(p.file_offset(), audio[6]);
+    // seek(0) keeps seek_frame's offset (the pumped first packet):
+    // stb's seek(0) reaches 0 via seek_start and reads no frame through.
     assert!(p.seek(0));
-    assert_eq!(p.file_offset(), audio[1]);
+    assert_eq!(p.file_offset(), audio[0]);
     // Partial samples read: offset past the frame being consumed.
     let _ = p.get_samples_float(2, 10);
     assert_eq!(p.file_offset(), audio[1]);
@@ -1531,6 +1712,48 @@ fn info_temp_memory_required_matches_stb_formula_on_fixtures() {
         let _ = dec.drain_frames();
         assert_eq!(dec.info().expect("info").temp_memory_required, 2048);
     }
+}
+
+#[test]
+fn info_setup_memory_matches_stb_get_info_on_fixtures() {
+    use lynx_codecs_b::PullDecoder;
+    // Expected values are stb_vorbis_get_info's fields from the C
+    // decoder (third_party/stb_vorbis/stb_vorbis.c compiled on LP64,
+    // stb_vorbis_open_filename + stb_vorbis_get_info): tone
+    // setup_memory_required 148040 / setup_temp 7209, mono and long
+    // 169600 / 128. (floor0.ogg is refused by stb with
+    // VORBIS_feature_not_supported, so it has no C oracle values; this
+    // port implements floor 0 and only the push/pull agreement is
+    // pinned for it.)
+    let cases: [(&[u8], usize, usize); 3] = [
+        (OGG, 148_040, 7_209),
+        (MONO, 169_600, 128),
+        (LONG, 169_600, 128),
+    ];
+    for (bytes, setup_mem, setup_temp) in cases {
+        let pull = PullDecoder::open_memory(bytes).expect("opens");
+        assert_eq!(pull.info().setup_memory_required, setup_mem);
+        assert_eq!(pull.info().setup_temp_memory_required, setup_temp);
+        let mut dec = PushDecoder::new();
+        dec.push(bytes);
+        dec.finish();
+        let _ = dec.drain_frames();
+        let info = dec.info().expect("info");
+        assert_eq!(info.setup_memory_required, setup_mem);
+        assert_eq!(info.setup_temp_memory_required, setup_temp);
+    }
+    let pull = PullDecoder::open_memory(FLOOR0).expect("opens");
+    let mut dec = PushDecoder::new();
+    dec.push(FLOOR0);
+    dec.finish();
+    let _ = dec.drain_frames();
+    let info = dec.info().expect("info");
+    assert_eq!(info.setup_memory_required, pull.info().setup_memory_required);
+    assert_eq!(
+        info.setup_temp_memory_required,
+        pull.info().setup_temp_memory_required
+    );
+    assert!(info.setup_memory_required > 0);
 }
 
 #[test]

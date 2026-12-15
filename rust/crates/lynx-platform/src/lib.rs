@@ -63,6 +63,7 @@ pub mod plugin_host;
 pub use lynx_core::preferences;
 pub mod ruler_gestures;
 pub mod sample_analysis;
+pub mod script_panel;
 pub mod search_query;
 pub mod shot_scale;
 pub mod simple_look;

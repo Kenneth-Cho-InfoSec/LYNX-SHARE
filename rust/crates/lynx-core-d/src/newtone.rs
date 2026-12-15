@@ -504,6 +504,212 @@ pub fn param_text(param: usize, value: f32) -> String {
     }
 }
 
+// --- LYNX's native track ("LXNT") ------------------------------------------------------------------------------------
+
+pub const NATIVE_VERSION: u32 = 5; // 2: + the editor's knobs, the notes' pitch ramps and analysed smooth times;
+// 3: + each note's voiced end and analysed velocity; 4: + the engine revision, each note's
+// modulation / pitch drift; 5: + the analysis's "Separate close notes" (fineSplit)
+
+struct NativeReader<'a> {
+    d: &'a [u8],
+    at: usize,
+    ok: bool,
+}
+
+impl<'a> NativeReader<'a> {
+    fn take<T>(&mut self, n: usize, f: impl Fn(&[u8]) -> T, zero: T) -> T {
+        if self.at + n > self.d.len() {
+            self.ok = false;
+            return zero;
+        }
+        let v = f(&self.d[self.at..self.at + n]);
+        self.at += n;
+        v
+    }
+    fn get_u32(&mut self) -> u32 {
+        self.take(4, |b| u32::from_le_bytes(b.try_into().unwrap()), 0)
+    }
+    fn get_i32(&mut self) -> i32 {
+        self.take(4, |b| i32::from_le_bytes(b.try_into().unwrap()), 0)
+    }
+    fn get_i64(&mut self) -> i64 {
+        self.take(8, |b| i64::from_le_bytes(b.try_into().unwrap()), 0)
+    }
+    fn get_f64(&mut self) -> f64 {
+        self.take(8, |b| f64::from_le_bytes(b.try_into().unwrap()), 0.0)
+    }
+    fn get_u8(&mut self) -> u8 {
+        self.take(1, |b| b[0], 0)
+    }
+}
+
+fn put_f64(out: &mut Vec<u8>, v: f64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// A track that uses nothing of version 4 is written as version 3, byte for byte as before;
+/// version 5 only for a fine-split analysis.
+pub fn write_native(track: &Track) -> Vec<u8> {
+    let v4 = track.engine != 0
+        || track.pitches.iter().any(|p| p.modulation != 1.0 || p.pitch_drift != 1.0);
+    write_native_version(track, if track.fine_split { 5 } else if v4 { 4 } else { 3 })
+}
+
+/// The same in an older layout (clamped to 2…5: version 2 is what releases before round
+/// natives190kj read, for "Save a copy").
+pub fn write_native_version(track: &Track, version: u32) -> Vec<u8> {
+    let version = version.clamp(2, NATIVE_VERSION);
+    let mut out = b"LXNT".to_vec();
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&track.frames.to_le_bytes());
+    put_f64(&mut out, track.global_formant);
+    put_f64(&mut out, track.centre);
+    put_f64(&mut out, track.variation);
+    put_f64(&mut out, track.transition);
+    if version >= 3 {
+        out.extend_from_slice(&track.key.to_le_bytes());
+    }
+    if version >= 4 {
+        out.extend_from_slice(&track.engine.to_le_bytes());
+    }
+    if version >= 5 {
+        out.push(if track.fine_split { 1 } else { 0 });
+    }
+    out.extend_from_slice(&(track.pitches.len() as u32).to_le_bytes());
+    for p in &track.pitches {
+        for v in [p.orig_start, p.orig_end, p.cur_start, p.cur_end] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [
+            p.orig_pitch, p.shift, p.stretch, p.volume, p.formant, p.drift, p.smooth_in, p.smooth_out, p.fade_in_time,
+            p.fade_out_time, p.fade_in_gain, p.fade_out_gain, p.vib_period, p.vib_amp_start, p.vib_amp_end, p.trem_amp,
+        ] {
+            put_f64(&mut out, v);
+        }
+        out.push(if p.enabled { 1 } else { 0 });
+        put_f64(&mut out, p.ramp_in);
+        put_f64(&mut out, p.ramp_out);
+        put_f64(&mut out, p.orig_smooth_in);
+        put_f64(&mut out, p.orig_smooth_out);
+        if version >= 3 {
+            out.extend_from_slice(&p.valid_end.to_le_bytes());
+            put_f64(&mut out, p.velocity);
+        }
+        if version >= 4 {
+            put_f64(&mut out, p.modulation);
+            put_f64(&mut out, p.pitch_drift);
+            put_f64(&mut out, p.sung_pitch);
+        }
+    }
+    out
+}
+
+/// The layout version of a state ("LXNT"; 0: not one).
+pub fn native_version_of(state: &[u8]) -> u32 {
+    if state.len() >= 8 && &state[0..4] == b"LXNT" {
+        u32::from_le_bytes(state[4..8].try_into().unwrap())
+    } else {
+        0
+    }
+}
+
+pub fn parse_native(state: &[u8]) -> Option<Track> {
+    if state.len() < 8 || &state[0..4] != b"LXNT" {
+        return None;
+    }
+    let mut r = NativeReader { d: state, at: 4, ok: true };
+    let version = r.get_u32();
+    if !(1..=NATIVE_VERSION).contains(&version) {
+        return None;
+    }
+    let mut t = Track::default();
+    t.frames = r.get_i64();
+    t.global_formant = r.get_f64();
+    if version >= 2 {
+        t.centre = r.get_f64();
+        t.variation = r.get_f64();
+        t.transition = r.get_f64();
+    }
+    if version >= 3 {
+        t.key = r.get_i32();
+    }
+    if version >= 4 {
+        t.engine = r.get_i32();
+    }
+    if version >= 5 {
+        t.fine_split = r.get_u8() != 0;
+    }
+    let count = r.get_u32();
+    if !r.ok || count > 100000 {
+        return None;
+    }
+    for _ in 0..count {
+        if !r.ok {
+            break;
+        }
+        let mut p = Note::default();
+        p.orig_start = r.get_i64();
+        p.orig_end = r.get_i64();
+        p.cur_start = r.get_i64();
+        p.cur_end = r.get_i64();
+        p.orig_pitch = r.get_f64();
+        p.shift = r.get_f64();
+        p.stretch = r.get_f64();
+        p.volume = r.get_f64();
+        p.formant = r.get_f64();
+        p.drift = r.get_f64();
+        p.smooth_in = r.get_f64();
+        p.smooth_out = r.get_f64();
+        p.fade_in_time = r.get_f64();
+        p.fade_out_time = r.get_f64();
+        p.fade_in_gain = r.get_f64();
+        p.fade_out_gain = r.get_f64();
+        p.vib_period = r.get_f64();
+        p.vib_amp_start = r.get_f64();
+        p.vib_amp_end = r.get_f64();
+        p.trem_amp = r.get_f64();
+        p.enabled = r.get_u8() != 0;
+        if version >= 2 {
+            p.ramp_in = r.get_f64();
+            p.ramp_out = r.get_f64();
+            p.orig_smooth_in = r.get_f64();
+            p.orig_smooth_out = r.get_f64();
+        } else {
+            p.orig_smooth_in = p.smooth_in;
+            p.orig_smooth_out = p.smooth_out;
+        }
+        if version >= 3 {
+            p.valid_end = r.get_i64();
+            p.velocity = r.get_f64();
+        }
+        if version >= 4 {
+            p.modulation = r.get_f64();
+            p.pitch_drift = r.get_f64();
+            p.sung_pitch = r.get_f64();
+        }
+        t.pitches.push(p);
+    }
+    if !r.ok || r.at != state.len() {
+        return None;
+    }
+    t.notes = t.pitches.len() as i32;
+    t.edited = t.pitches.iter().any(|p| p.edited(t.global_formant));
+    Some(t)
+}
+
+/// The track a slot's state describes: LYNX's own, or the first Newtone track of FL's state.
+pub fn track_of(state: &[u8]) -> Option<Track> {
+    if let Some(t) = parse_native(state) {
+        return Some(t);
+    }
+    let s = parse(state)?;
+    let first = s.tracks.first()?;
+    if first.time_warp {
+        return None;
+    }
+    Some(first.clone())
+}
+
 // --- Newtime warp ("LXNW") -------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1228,6 +1434,135 @@ mod tests {
         assert_eq!(broken.kind, EffectKind::Newtone);
         assert_eq!(broken.params[0], 0.0);
         assert!(broken.state.as_slice().is_empty());
+    }
+
+    fn one_note_track() -> Track {
+        let mut p = Note::default();
+        p.orig_start = 0;
+        p.orig_end = 44100;
+        p.cur_start = 0;
+        p.cur_end = 44100;
+        p.orig_pitch = 57.0;
+        let mut t = Track::default();
+        t.frames = 44100;
+        t.pitches = vec![p];
+        t
+    }
+
+    // Derived from FlNewt165Tests.inc (flnewt165_newtone_fl_fields_and_native_v2),
+    // Natives190kjNewtoneTests.inc (natives190kj_newtone_native_v3_and_old_states),
+    // Newtone190lmTests.inc (layout selection) and Natives142Tests.inc (trackOf)
+    #[test]
+    fn native_lxnt_roundtrips_and_versions() {
+        let mut t = one_note_track();
+        t.centre = 0.5;
+        t.variation = 0.25;
+        t.transition = 1.5;
+        t.key = 9;
+        t.pitches[0].ramp_in = 2.0;
+        t.pitches[0].orig_smooth_in = 1234.0;
+        t.pitches[0].valid_end = 40000;
+        t.pitches[0].velocity = 0.8;
+
+        // a plain track is layout 3 and keeps the voiced end / velocity and the key
+        let bytes = write_native(&t);
+        assert_eq!(native_version_of(&bytes), 3);
+        let back = parse_native(&bytes).expect("v3 parses");
+        assert_eq!(back.centre, 0.5);
+        assert_eq!(back.variation, 0.25);
+        assert_eq!(back.transition, 1.5);
+        assert_eq!(back.key, 9);
+        assert_eq!(back.notes, 1);
+        assert_eq!(back.pitches[0].ramp_in, 2.0);
+        assert_eq!(back.pitches[0].orig_smooth_in, 1234.0);
+        assert_eq!(back.pitches[0].valid_end, 40000);
+        assert_eq!(back.pitches[0].velocity, 0.8);
+        assert_eq!(write_native(&back), bytes); // byte-exact round trip
+
+        // layout 2 (a down-version copy): knobs and ramps kept, the v3 fields back to defaults
+        let old = parse_native(&write_native_version(&t, 2)).expect("v2 parses");
+        assert_eq!(old.key, -1);
+        assert_eq!(old.centre, 0.5);
+        assert_eq!(old.pitches[0].ramp_in, 2.0);
+        assert_eq!(old.pitches[0].orig_smooth_in, 1234.0);
+        assert_eq!(old.pitches[0].valid_end, -1);
+        assert!(old.pitches[0].voiced());
+        assert_eq!(old.pitches[0].voiced_end(), old.pitches[0].orig_end);
+        assert_eq!(old.pitches[0].velocity, -1.0);
+        // the requested version is clamped to 2...
+        assert_eq!(native_version_of(&write_native_version(&t, 1)), 2);
+        assert_eq!(native_version_of(&write_native_version(&t, 99)), 5);
+
+        // version 4 with the natural engine, version 5 only for a fine-split analysis; the
+        // fine-split flag is not written into layout 4
+        let mut natural = t.clone();
+        natural.engine = LATEST_ENGINE;
+        assert_eq!(native_version_of(&write_native(&natural)), 4);
+        let nat4 = parse_native(&write_native(&natural)).unwrap();
+        assert_eq!(nat4.engine, LATEST_ENGINE);
+        assert!(!nat4.fine_split);
+        let mut flagged = natural.clone();
+        flagged.fine_split = true;
+        assert_eq!(write_native_version(&flagged, 4), write_native_version(&natural, 4));
+        assert_eq!(native_version_of(&write_native(&flagged)), 5);
+        let fresh = parse_native(&write_native(&flagged)).unwrap();
+        assert!(fresh.fine_split && fresh.engine == LATEST_ENGINE);
+        // a modulation / pitch-drift edit alone also takes layout 4
+        let mut drifted = t.clone();
+        drifted.pitches[0].pitch_drift = 0.5;
+        assert_eq!(native_version_of(&write_native(&drifted)), 4);
+
+        // trackOf reads LYNX's own state; trailing bytes are not ours
+        assert!(track_of(&bytes).is_some());
+        assert_eq!(native_version_of(b"LXNWxxxx"), 0);
+        assert_eq!(native_version_of(&[1, 2, 3]), 0);
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(parse_native(&trailing).is_none());
+
+        // broken states: bad magic, version 0 and 6, too many notes, truncated
+        assert!(parse_native(&[1, 2, 3]).is_none());
+        let mut v = bytes.clone();
+        v[4] = 0;
+        assert!(parse_native(&v).is_none());
+        v[4] = 6;
+        assert!(parse_native(&v).is_none());
+        let mut v = write_native(&t);
+        let count_at = 4 + 4 + 8 + 4 * 8 + 4; // magic, version, frames, the four doubles, the key
+        v[count_at..count_at + 4].copy_from_slice(&100001u32.to_le_bytes());
+        assert!(parse_native(&v).is_none());
+        let mut cut = bytes.clone();
+        cut.truncate(cut.len() - 1);
+        assert!(parse_native(&cut).is_none());
+    }
+
+    #[test]
+    fn native_lxnt_v1_loads_with_defaults() {
+        // FlNewt165Tests.inc: version 1 (rounds 142-165) still loads: no knobs, no ramps,
+        // the analysed times = the current ones
+        let mut d = b"LXNT".to_vec();
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&1000i64.to_le_bytes());
+        d.extend_from_slice(&1.0f64.to_le_bytes());
+        d.extend_from_slice(&1u32.to_le_bytes());
+        for v in [0i64, 1000, 0, 1000] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [60.0f64, 2.0, 1.0, 1.0, 1.0, 1.0, 700.0, 500.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.push(1);
+        let old = parse_native(&d).expect("v1 parses");
+        assert_eq!(old.pitches.len(), 1);
+        assert!(old.edited); // shift 2.0
+        assert_eq!(old.centre, 0.0);
+        assert_eq!(old.transition, 1.0);
+        assert_eq!(old.pitches[0].shift, 2.0);
+        assert_eq!(old.pitches[0].orig_smooth_in, 700.0);
+        assert_eq!(old.pitches[0].orig_smooth_out, 500.0);
+        assert_eq!(old.pitches[0].ramp_in, 0.0);
+        assert_eq!(old.pitches[0].valid_end, -1);
+        assert_eq!(old.pitches[0].modulation, 1.0);
     }
 
     // Derived from tests/tests.cpp TEST (newtone_state) defaults + Effects.cpp info

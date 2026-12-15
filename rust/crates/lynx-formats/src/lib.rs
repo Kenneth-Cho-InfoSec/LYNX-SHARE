@@ -3,7 +3,10 @@
 pub mod als;
 pub mod als_export;
 pub mod als_devices;
+pub mod als_devices_fm;
+pub mod als_devices_wt;
 pub mod als_import;
+pub mod als_skeleton;
 pub mod blx_import;
 pub mod band_format;
 pub mod band_import;

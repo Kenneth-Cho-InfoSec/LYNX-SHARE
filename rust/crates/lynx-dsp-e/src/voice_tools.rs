@@ -2467,4 +2467,181 @@ mod tests {
         assert_eq!(peak_at(&l, 0), 10 + 320);
         assert!((l[330] - 1.0).abs() < 1e-4);
     }
+
+    // ---- tests/Parity190lfNs1Tests.inc + tests/Parity190mgNs1Tests.inc, Quell slices: the zero
+    // law's bare all-pass pair and fade-in (190lf) and the NS1 engine's open pair and noise
+    // reduction (190mg/190mm). (C++ draws its noise from mt19937; any deterministic noise pins
+    // the same behaviour.)
+    fn run_at(sr: f64, p: &EffectParams, l: &mut [f32], r: &mut [f32]) {
+        let mut fx = quell::make(&quell::default_tuning());
+        fx.prepare(sr);
+        fx.reset();
+        for off in (0..l.len()).step_by(256) {
+            let m = 256.min(l.len() - off);
+            fx.process(&mut l[off..off + m], &mut r[off..off + m], m, p, 120.0);
+        }
+    }
+
+    fn quell_params(amount: f32, zero_law: bool, ns1_law: bool) -> EffectParams {
+        let mut p = params_of(quell_info());
+        p[quell::Param::Amount as usize] = amount;
+        p[quell::Param::Matched as usize] = 1.0;
+        p[quell::Param::ZeroLaw as usize] = if zero_law { 1.0 } else { 0.0 };
+        p[quell::Param::Ns1Law as usize] = if ns1_law { 1.0 } else { 0.0 };
+        p
+    }
+
+    fn det_noise(seed: &mut u64) -> f64 {
+        // xorshift64*, summed uniforms as a rough normal
+        let mut uni = || {
+            *seed ^= *seed >> 12;
+            *seed ^= *seed << 25;
+            *seed ^= *seed >> 27;
+            ((*seed).wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f64 / (1u64 << 24) as f64
+        };
+        (uni() + uni() + uni() + uni() - 2.0) * 0.5
+    }
+
+    fn all_pass_pair(x: &[f32], sr: f64) -> Vec<f64> {
+        let mut y: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+        for (f0, q) in [(60.0658, 0.9998), (16000.0, 0.8992)] {
+            let w = 2.0 * PI * f0 / sr;
+            let a = w.sin() / (2.0 * q);
+            let c = w.cos();
+            let (b0, b1, b2, a1, a2) = ((1.0 - a) / (1.0 + a), -2.0 * c / (1.0 + a), 1.0, -2.0 * c / (1.0 + a), (1.0 - a) / (1.0 + a));
+            let (mut z1, mut z2) = (0.0f64, 0.0f64);
+            for v in &mut y {
+                let inp = *v;
+                let out = b0 * inp + z1;
+                z1 = b1 * inp - a1 * out + z2;
+                z2 = b2 * inp - a2 * out;
+                *v = out;
+            }
+        }
+        y
+    }
+
+    fn distance_db(y: &[f32], reference: &[f64]) -> f64 {
+        let (mut e, mut s) = (0.0f64, 0.0f64);
+        for i in 0..y.len() {
+            let d = y[i] as f64 - reference[i];
+            e += d * d;
+            s += reference[i] * reference[i];
+        }
+        10.0 * (e / s + 1e-30).log10()
+    }
+
+    fn distance_db_f(y: &[f32], reference: &[f32]) -> f64 {
+        let (mut e, mut s) = (0.0f64, 0.0f64);
+        for i in 0..y.len() {
+            let d = y[i] as f64 - reference[i] as f64;
+            e += d * d;
+            s += reference[i] as f64 * reference[i] as f64;
+        }
+        10.0 * (e / s + 1e-30).log10()
+    }
+
+    #[test]
+    fn ns1_zero_amount_is_the_bare_all_pass_pair_round190lf() {
+        for sr in [44100.0, 48000.0, 96000.0] {
+            let n = sr as usize;
+            let mut seed = 190u64;
+            let mut x = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            for i in 0..n {
+                let t = i as f64 / sr;
+                let tone = 0.3 * (2.0 * PI * 220.0 * t).sin() + 0.05 * (2.0 * PI * 12000.0 * t).sin();
+                let lvl = if (i / 9600) % 2 == 1 { 0.003 } else { 0.03 };
+                x[i] = (tone + lvl * det_noise(&mut seed)) as f32;
+                r[i] = (0.8 * tone + lvl * det_noise(&mut seed)) as f32;
+            }
+            let reference = all_pass_pair(&x, sr);
+            let (mut l0, mut r0) = (x.clone(), r.clone());
+            run_at(sr, &quell_params(0.0, true, false), &mut l0, &mut r0);
+            assert!(distance_db(&l0, &reference) < -120.0, "sr {} zero law at 0 %%: {} dB", sr, distance_db(&l0, &reference));
+            // round 124's engine at 0 % is not the bare pair
+            let (mut l1, mut r1) = (x.clone(), r.clone());
+            run_at(sr, &quell_params(0.0, false, false), &mut l1, &mut r1);
+            assert!(distance_db(&l1, &reference) > -40.0, "sr {} no zero law at 0 %%: {} dB", sr, distance_db(&l1, &reference));
+        }
+    }
+
+    #[test]
+    fn ns1_zero_law_fades_in_and_leaves_20_percent_alone_round190lf() {
+        let sr = 48000.0;
+        let n = 48000usize;
+        let mut seed = 190u64;
+        let mut x = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr;
+            let tone = 0.3 * (2.0 * PI * 220.0 * t).sin() + 0.05 * (2.0 * PI * 12000.0 * t).sin();
+            let lvl = if (i / 9600) % 2 == 1 { 0.003 } else { 0.03 };
+            x[i] = (tone + lvl * det_noise(&mut seed)) as f32;
+            r[i] = (0.8 * tone + lvl * det_noise(&mut seed)) as f32;
+        }
+        let reference = all_pass_pair(&x, sr);
+        let mut prev = -1000.0f64;
+        for a in [0.05f32, 0.1, 0.15, 0.2] {
+            let (mut l, mut rr) = (x.clone(), r.clone());
+            run_at(sr, &quell_params(a, true, false), &mut l, &mut rr);
+            let d = distance_db(&l, &reference);
+            assert!(d > prev, "amount {}: {} dB not further than {}", a, d, prev);
+            prev = d;
+        }
+        for a in [0.2f32, 0.35, 0.5, 1.0] {
+            let (mut l1, mut r1) = (x.clone(), r.clone());
+            let (mut l2, mut r2) = (x.clone(), r.clone());
+            run_at(sr, &quell_params(a, true, false), &mut l1, &mut r1);
+            run_at(sr, &quell_params(a, false, false), &mut l2, &mut r2);
+            assert!(l1 == l2 && r1 == r2, "amount {}: zero law still audible", a);
+        }
+    }
+
+    #[test]
+    fn ns1_engine_open_pair_and_noise_reduction_round190mg() {
+        for sr in [44100.0, 48000.0, 96000.0] {
+            let n = sr as usize;
+            let mut seed = 1904u64;
+            let mut x = vec![0.0f32; n];
+            let mut r = vec![0.0f32; n];
+            for i in 0..n {
+                let t = i as f64 / sr;
+                let tone = if t >= 0.2 { 0.5 * (2.0 * PI * 1000.0 * t).sin() } else { 0.0 };
+                x[i] = (tone + 0.01 * det_noise(&mut seed)) as f32;
+                r[i] = (tone + 0.01 * det_noise(&mut seed)) as f32;
+            }
+            let (mut la, mut ra) = (x.clone(), r.clone());
+            let (mut lb, mut rb) = (x.clone(), r.clone());
+            let (mut lc, mut rc) = (x.clone(), r.clone());
+            run_at(sr, &quell_params(0.0, true, false), &mut la, &mut ra);
+            run_at(sr, &quell_params(0.0, true, true), &mut lb, &mut rb);
+            run_at(sr, &quell_params(1e-6, true, true), &mut lc, &mut rc);
+            assert!(la != lb || ra != rb, "sr {}: the two open pairs coincide", sr);
+            assert!(distance_db_f(&lb, &lc) < -60.0, "sr {}: 0 %% to 1e-6 distance {} dB", sr, distance_db_f(&lb, &lc));
+            assert!(distance_db_f(&lb, &la) < -45.0, "sr {}: pairs distance {} dB", sr, distance_db_f(&lb, &la));
+        }
+        // steady noise down, tone through (48000 only, the 8 s probe)
+        let sr = 48000.0;
+        let n = (8.0 * sr) as usize;
+        let mut seed = 1904u64;
+        let mut x = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for i in 0..n {
+            let t = i as f64 / sr;
+            let tone = if t >= 5.0 { 0.3 * (2.0 * PI * 1000.0 * t).sin() } else { 0.0 };
+            x[i] = (tone + 0.003 * det_noise(&mut seed)) as f32;
+            r[i] = (tone + 0.003 * det_noise(&mut seed)) as f32;
+        }
+        let s = sr as usize;
+        let (mut l1, mut r1) = (x.clone(), r.clone());
+        run_at(sr, &quell_params(1.0, true, true), &mut l1, &mut r1);
+        assert!(rms_db(&l1, 4 * s, 5 * s) < rms_db(&x, 4 * s, 5 * s) - 10.0, "noise {} -> {}", rms_db(&x, 4 * s, 5 * s), rms_db(&l1, 4 * s, 5 * s));
+        assert!(rms_db(&l1, 7 * s, 8 * s) > rms_db(&x, 7 * s, 8 * s) - 4.0, "tone {} -> {}", rms_db(&x, 7 * s, 8 * s), rms_db(&l1, 7 * s, 8 * s));
+        let mut pl = quell_params(1.0, true, true);
+        pl[quell::Param::Listen as usize] = 1.0;
+        let (mut l2, mut r2) = (x.clone(), r.clone());
+        run_at(sr, &pl, &mut l2, &mut r2);
+        assert!(rms_db(&l2, 4 * s, 5 * s) > rms_db(&l1, 4 * s, 5 * s), "listen plays what is taken away");
+    }
 }

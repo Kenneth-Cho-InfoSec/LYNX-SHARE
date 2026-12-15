@@ -95,8 +95,11 @@ impl Default for Instrument {
             nna: 0,
             dct: 0,
             dca: 0,
-            ifc: 0x80,
-            ifr: 0x80,
+            // C subinstruments are calloc'd: ifc/ifr start at 0, so the
+            // 0x80 "set" flag is clear and trigger leaves cutoff/resonance
+            // unchanged unless an IT v2 header supplied them.
+            ifc: 0,
+            ifr: 0,
             rvv: 0,
             dfp: -1,
             opl: false,
@@ -129,6 +132,24 @@ pub const SMP_FULL: u32 = 16;
 pub const SMP_SLOOP: u32 = 32;
 pub const SMP_SLOOP_BIDIR: u32 = 64;
 pub const SMP_STEREO: u32 = 128;
+
+/// IT MIDI macro configuration (`midi_macro_data` in common.h): 16
+/// parameterized SFx macros and 128 fixed Zxx macros, each a 32-char
+/// string (NUL-terminated at index 31 by the loader).
+#[derive(Clone, Debug)]
+pub struct MidiConfig {
+    pub param: [Vec<u8>; 16],
+    pub fixed: [Vec<u8>; 128],
+}
+
+impl Default for MidiConfig {
+    fn default() -> Self {
+        Self {
+            param: std::array::from_fn(|_| Vec::new()),
+            fixed: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Format {
@@ -174,6 +195,9 @@ pub struct Module {
     pub chan_surround: [bool; MAX_CHANNELS],
     pub chan_mute: [bool; MAX_CHANNELS],
     pub linear: bool,
+    /// IT MIDI macro configuration, present only when the file carries one
+    /// (header flags & 0x80 or special & 0x08, it_load.c load_it_midi_config).
+    pub midi: Option<MidiConfig>,
 }
 
 impl Default for Module {
@@ -204,6 +228,7 @@ impl Default for Module {
             chan_surround: [false; MAX_CHANNELS],
             chan_mute: [false; MAX_CHANNELS],
             linear: false,
+            midi: None,
         }
     }
 }

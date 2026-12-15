@@ -189,6 +189,88 @@ pub fn format_frame_lines(frames: &[usize], mut describe: impl FnMut(usize) -> S
     text
 }
 
+/// The most frames `moduleBacktrace` captures (`CrashGuard.cpp`: `void* raw[96]`).
+pub const MAX_MODULE_BACKTRACE: usize = 96;
+
+/// The frames `moduleBacktrace(skip)` reports from a raw capture of at most 96: the capture itself and the
+/// `skip` frames above it (the C++ drops `skip + 1` — `exceptionBacktrace` itself and `moduleBacktrace`).
+pub fn module_backtrace_frames(raw: &[usize], skip: i32) -> &[usize] {
+    let captured = &raw[..raw.len().min(MAX_MODULE_BACKTRACE)];
+    let drop = (skip.max(-1) + 1) as usize;
+    captured.get(drop..).unwrap_or(&[])
+}
+
+/// The signal names of `exceptionBacktrace`'s Unix header (`CrashGuard.cpp`'s ternary).
+pub fn signal_name(signal: i32) -> &'static str {
+    #[cfg(unix)]
+    {
+        match signal {
+            x if x == libc::SIGSEGV => "segmentation fault",
+            x if x == libc::SIGBUS => "bus error",
+            x if x == libc::SIGILL => "illegal instruction",
+            x if x == libc::SIGFPE => "floating-point exception",
+            x if x == libc::SIGABRT => "abort",
+            _ => "signal",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match signal {
+            11 => "segmentation fault",
+            7 => "bus error",
+            4 => "illegal instruction",
+            8 => "floating-point exception",
+            6 => "abort",
+            _ => "signal",
+        }
+    }
+}
+
+/// The Unix `exceptionBacktrace` header line: `signal <n> (<name>)`.
+pub fn signal_header(signal: i32) -> String {
+    format!("signal {signal} ({})\n", signal_name(signal))
+}
+
+/// The Windows `exceptionBacktrace` header: `exception 0x<08x> (<describe>) at <faulting instruction>`.
+pub fn exception_header(code: u32, faulting_instruction: &str) -> String {
+    format!("exception 0x{code:08x} ({}) at {faulting_instruction}\n", crate::crash_handlers::describe(code))
+}
+
+/// Where an unwalkable stack's frames end (`exceptionBacktrace`): the first frame from the second on that is in
+/// no module keeps itself and stops the list there (the walk stopped reading code addresses). `in_module`
+/// answers the C++ `RtlPcToFileHeader` test.
+pub fn unwalkable_frame_count(frames: &[usize], mut in_module: impl FnMut(usize) -> bool) -> usize {
+    for i in 1..frames.len() {
+        if !in_module(frames[i]) {
+            return i + 1;
+        }
+    }
+    frames.len()
+}
+
+/// The Windows `exceptionBacktrace` text: the header (when there is an exception record), the numbered frames
+/// (truncated where the walk stops when the stack could not be walked), and then the stack-word lines under
+/// their heading. The unwind (`unwind`), `describeAddress` and the stack words (`stack_words_in_modules`)
+/// are the caller's, as `formatFrames`' symbol lookup is.
+#[allow(clippy::too_many_arguments)]
+pub fn exception_backtrace_text(
+    header: Option<&str>,
+    frames: &[usize],
+    unwalkable: bool,
+    stack_words: &str,
+    mut describe: impl FnMut(usize) -> String,
+    mut in_module: impl FnMut(usize) -> bool,
+) -> String {
+    let mut text = header.unwrap_or_default().to_owned();
+    let shown = if unwalkable { &frames[..unwalkable_frame_count(frames, &mut in_module)] } else { frames };
+    text.push_str(&format_frame_lines(shown, &mut describe));
+    if unwalkable && !stack_words.is_empty() {
+        text.push_str("--- the stack could not be walked to the thread's first frame; the words on it that point into modules (the callers are among them)\n");
+        text.push_str(stack_words);
+    }
+    text
+}
+
 /// What `firstChance` decided for one fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnwalkableAction {
@@ -371,6 +453,49 @@ mod tests {
         });
         assert_eq!(text, "0: LYNX.exe+0x10\n1: ?\n2: ?\n");
         assert_eq!(format_frame_lines(&[], |_| String::new()), "");
+    }
+
+    #[test]
+    fn module_backtrace_skips_its_own_frames_and_caps_at_96() {
+        let raw: Vec<usize> = (0..120).collect();
+        assert_eq!(module_backtrace_frames(&raw, 0), &(1..96).collect::<Vec<_>>()[..]);
+        assert_eq!(module_backtrace_frames(&raw, 1), &(2..96).collect::<Vec<_>>()[..]);
+        assert_eq!(module_backtrace_frames(&[10, 20, 30], 0), &[20, 30][..]);
+        assert!(module_backtrace_frames(&[10, 20], 5).is_empty());
+        assert_eq!(module_backtrace_frames(&[10, 20], -1), &[10, 20][..]);
+    }
+
+    #[test]
+    fn exception_backtrace_headers_and_the_unwalkable_tail() {
+        #[cfg(unix)]
+        {
+            assert_eq!(signal_header(libc::SIGSEGV), "signal 11 (segmentation fault)\n");
+            assert_eq!(signal_header(libc::SIGABRT), "signal 6 (abort)\n");
+            assert_eq!(signal_name(999), "signal");
+        }
+        assert_eq!(
+            exception_header(0xC000_0005, "LYNX.exe+0x1234"),
+            "exception 0xc0000005 (access violation) at LYNX.exe+0x1234\n"
+        );
+        // an unwalkable stack stops at the first frame in no module (frame 0 is never tested)
+        let frames = [0x10usize, APP + 1, 0x9999, APP + 2];
+        let in_module = |a: usize| modules().module_of(a).is_some();
+        assert_eq!(unwalkable_frame_count(&frames, in_module), 3);
+        assert_eq!(unwalkable_frame_count(&frames[..2], in_module), 2);
+        assert_eq!(unwalkable_frame_count(&[], in_module), 0);
+        let describe = |a: usize| format!("mod+0x{a:x}");
+        let text = exception_backtrace_text(None, &frames, true, "rsp+0x0000  mod+0x1\n", describe, in_module);
+        assert_eq!(
+            text,
+            "0: mod+0x10\n1: mod+0x10001\n2: mod+0x9999\n--- the stack could not be walked to the thread's first frame; the words on it that point into modules (the callers are among them)\nrsp+0x0000  mod+0x1\n"
+        );
+        // a walkable stack: every frame, no stack words, whatever was passed
+        let text = exception_backtrace_text(Some("exception 0xc0000005 (access violation) at mod+0x10\n"), &frames, false, "rsp+0x0000  mod+0x1\n", describe, in_module);
+        assert_eq!(text.lines().count(), 5);
+        assert!(!text.contains("could not be walked"));
+        // unwalkable but no module words on the stack: no heading
+        let text = exception_backtrace_text(None, &frames, true, "", describe, in_module);
+        assert!(!text.contains("could not be walked"));
     }
 
     #[test]

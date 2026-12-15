@@ -168,6 +168,41 @@ g++ -std=c++20 -O2 -Isrc tools/vocodexrender.cpp build-cpp/liblynx_core.a \
     build-cpp/libvorbis_decoder.a -lpthread -ldl -o build-cpp/vocodexrender
 ```
 
+### `lynxtunelab` (`tools/lynxtunelab.cpp`)
+
+- `src/bin/lynxtunelab.rs` parses the same arguments (`retune=`, `humanize=`, `flex=`, `scale=` (0 =
+  chromatic), `key=`, `formant=`, `fshift=`, `natvib=`, `range=`, `low=`, `tracking=`, `mix=`, `block=`,
+  `rev=` (the hidden Waves-law revision), `ignorevib=`, `p<index>=`, `trace=`, `bench=`), reads the same
+  mono-mixed WAV (float32/16/24-bit), renders latency-compensated and prints the same JSON line
+  (`latency`, `samples`, `ns_per_sample`, `instructions_per_sample`). Exit codes are the C++ tool's:
+  1 for usage / unknown option, 2 for an unreadable input. The one divergence: `bench=` reports
+  `instructions_per_sample` as −1.00 (no perf-event counter in this port); the timing itself is real.
+- `src/lynx_tune.rs` is `core/LynxTune.{h,cpp}`'s engine half: the 96 named parameters (names,
+  defaults, texts), every value law (ranges, retune / speed tapers, throat, breathiness, scale
+  transpose, tolerances), the Group-Octaves key map and note-choice rules (`targetNote`,
+  `targetNoteKeys`, `noteStatus`), the shared-scale Send/Receive slot, and the `Engine` (YIN tracking
+  and TD-PSOLA via `lynx-dsp-e`'s `vocal_pitch`, target choice with hysteresis / tolerance /
+  flex-tune, humanize, natural and created vibrato, the make-up shelf, breath noise, the drive
+  stage, output trim, the MIDI reference tone and the hidden Waves pass-through law). The `Effect`
+  slot wrapper and the Song-traversing `sendScaleToAll` stay in the C++.
+- Tests (`tests/lynxtunelab.rs`): the exit codes (1 usage / unknown option — a bare word without `=`
+  is skipped, as in the C++ — and 2 unreadable input), the reported latency, the trace meters for a
+  note sung 40 cents sharp, silence-in/silence-out, determinism, and a cross-language parity test
+  against the C++ binary when one is available (`LYNXTUNELAB_CPP` or `build-cpp/lynxtunelab`; max
+  sample difference < 1e-5, float rounding). Unit tests (`src/lynx_tune.rs`) port the round-95
+  checks of `tests/LynxTuneTests95.inc` that concern the engine: correction to the scale (and
+  chromatic / note-off / key+reference / transpose variants), retune speed and humanize, formant
+  preserve / shift, MIDI targets, transparency and the exact dry mix, plus the parameter laws,
+  texts, key map and shared scale. (The inc's Newtone, editor-layout and Auto-Tune-substitute
+  cases belong to other crates.)
+
+To build the C++ oracle (standalone, per the tool's header):
+
+```sh
+g++ -std=c++20 -O2 -ffp-contract=off -Isrc tools/lynxtunelab.cpp src/core/LynxTune.cpp \
+    src/core/VocalPitch.cpp -o build-cpp/lynxtunelab
+```
+
 ## Already ported elsewhere
 
 `flpdump`, `comparewav`, `drumaxxrender`, `fruitkickrender` and `oggdecode` live in
@@ -178,8 +213,10 @@ g++ -std=c++20 -O2 -Isrc tools/vocodexrender.cpp build-cpp/liblynx_core.a \
 
 Each entry names the missing module that blocks the port. Re-checked
 2026-12-14 against the whole workspace: no blocked tool's engine set is
-fully ported yet, so none was ported this round (a partial port would not
-match the C++ tool's CLI/output).
+fully ported yet, so none was ported that round (a partial port would not
+match the C++ tool's CLI/output). Since then `lynxtunelab` was ported by
+carrying its engine here (`src/lynx_tune.rs`, as `dx10render`'s engine was);
+the entries below remain blocked on their engines.
 
 - `bankaudit` — `core/BankStates` is in `lynx-pluginmodel`
   (`bankstates::channel_for`) and the `core/Instruments` framework in
@@ -221,9 +258,6 @@ match the C++ tool's CLI/output).
   workspace `makeEffect` factory (`lynx-tools-e::effect_registry`)
   builds only 20 `EffectKind`s, so the audits could not cover the C++
   tools' effect/instrument sets.
-- `lynxtunelab` — `core/VocalPitch` is ported (`lynx-dsp-e::vocal_pitch`:
-  pitch detector, PSOLA, breath noise), but the LynxTune effect
-  (`lynxtune::info`/`make`) is not.
 - `newtonelab` — `core/NewtoneFx` (`analyseNotes`, `renderEdits`, the
   note edits) is not ported; `VocalPitch` alone does not make the tool.
 - `plugexporttest` — needs a VST3/CLAP host loading a real plugin binary

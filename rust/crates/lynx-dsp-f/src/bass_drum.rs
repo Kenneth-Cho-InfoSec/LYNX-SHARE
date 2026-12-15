@@ -270,13 +270,16 @@ pub fn own_table() -> Wave {
     Wave::new(&native_data::sine_cycle(1024))
 }
 
-/// The folder FL's files are read from through `provider`; "" = none.
+/// The folder FL's files are read from through `provider`; "" = none. As the C++ `dataFolder`: the
+/// saved path is located first (`nativedata::locate` — itself when it exists, else the same folder of
+/// this computer's FL installation), and the folder counts only when its `sounddata` table reads.
 pub fn data_folder(provider: &dyn FileProvider, saved: &str) -> String {
     if saved.is_empty() || is_own(saved) {
         return String::new();
     }
-    if file_provider::read_any_separator(provider, &file_provider::join_path(saved, "sounddata")).is_some() {
-        saved.to_string()
+    let folder = native_data::locate(saved);
+    if file_provider::read_any_separator(provider, &file_provider::join_path(&folder, "sounddata")).is_some() {
+        folder
     } else {
         String::new()
     }
@@ -1538,6 +1541,47 @@ mod tests {
         assert_eq!(noise.length, 3);
         assert!(noise_for(&files, "/kit", "missing.wav").is_none());
         assert!(table_for(&files, "/kit").is_some());
+    }
+
+    #[test]
+    fn data_folder_locates_the_fl_installation() {
+        // `dataFolder` in the C++ locates the saved path first: a channel saved with another
+        // computer's FL path finds its `sounddata` in this computer's installation.
+        let _guard = crate::native_data::FACTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::fs;
+        let tag = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("lynx-bassdrum-data-{tag}"));
+        let folder = root.join("Plugins").join("Fruity").join("Generators").join("BassDrum");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("sounddata"), wav_bytes(&[0, 1000, -1000])).unwrap();
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::native_data::set_factory_data(&self.0);
+            }
+        }
+        let _restore = Restore(crate::native_data::factory_data());
+        crate::native_data::set_factory_data(&root.to_string_lossy());
+        struct FsFiles;
+        impl crate::file_provider::FileProvider for FsFiles {
+            fn read(&self, path: &str) -> Option<Vec<u8>> {
+                fs::read(path).ok()
+            }
+        }
+        let saved = "D:\\Music\\FL Studio\\Plugins\\Fruity\\Generators\\BassDrum";
+        let found = data_folder(&FsFiles, saved);
+        assert_eq!(found, folder.to_string_lossy(), "the located installation folder (saved {saved})");
+        assert!(data_usable(&FsFiles, saved));
+        assert!(table_for(&FsFiles, &found).is_some());
+        // without an installation the same saved path has no data
+        crate::native_data::set_factory_data("");
+        assert_eq!(data_folder(&FsFiles, saved), "");
+        assert!(!data_usable(&FsFiles, saved));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

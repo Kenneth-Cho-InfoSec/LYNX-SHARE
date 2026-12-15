@@ -8,6 +8,7 @@ pub mod drum_param_ranges;
 pub mod drum_synth_live;
 pub mod drumaxx;
 pub mod file_provider;
+pub mod flangus_fast_dist;
 pub mod fruit_kick;
 pub mod host_shaper;
 pub mod lynx_drums;

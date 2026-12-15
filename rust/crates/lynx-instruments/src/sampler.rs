@@ -10,16 +10,25 @@
 //! note's own Mod X/Y filter offsets (`notemod`, issue #63), channel porta
 //! (gliding speed, or transposition for a keep-pitch voice), `slideTo` and the
 //! stretch-to-beats read rate (`baseRate`) are ported here; FL's native/FL-volume
-//! voices (`flVoice`/`flEnvelope`), the clip lanes and the host's stepped slides
-//! are not.
+//! voices (`flVoice`/`flEnvelope`) and the host's stepped slides are not.
+//! Also ported: the pitch wheel (`pitchBend`/`bendMul`), a sounding voice
+//! following the channel's live pitch (`setChannelPitchNow`, round 190ud),
+//! `voiceProperty` (VFX pitch/pan/velocity/Mod X/Y, issue #63),
+//! `longestVoiceSeconds`, the play-position locator over the whole region
+//! (`playPosition`/`publishPosition`, round 190w), FL Studio Mobile's pad
+//! envelope (`flmPad`, round 190bs; the slot laws are
+//! `lynx_formats::flm_pad`) and tempo-ratio following for warped samples
+//! (`setTempoRatio`, issue #187, plus the `setSongTempo` step of round
+//! 190hq when no renderer calls the hook).
 
 use std::sync::Arc;
 
 use lynx_core::song::samplerparam;
 use lynx_core::song::links::ClipEnvelope;
 use lynx_core::song::SamplerSettings;
+use lynx_formats::flm_pad::{self, attack_rate, decay_rate, rate_at, start_seconds as flm_start_seconds};
 
-use crate::instrument::{Instrument, NoteIdentity};
+use crate::instrument::{Instrument, NoteIdentity, Prop, ShifterStock};
 use crate::keep_pitch::KeepPitchShifter;
 use crate::modulation::{LfoCoefficients, LfoState, ModCoefficients, ModState, SvfCoefficients};
 use crate::sample::{sampler_gain, LoadedZone, SampleData};
@@ -137,6 +146,8 @@ fn audio_clip_unity() -> f32 {
 }
 
 const VOICES: usize = 16;
+/// Pitch shifters per channel (more transposed voices at once play resampled).
+const KEY_SHIFT_VOICES: i32 = 8;
 
 struct Voice {
     active: bool,
@@ -148,6 +159,31 @@ struct Voice {
     direction: f64,
     first: f64,
     last: f64,
+    /// The whole played region before the start offset (the locator's range).
+    region_first: f64,
+    region_last: f64,
+    /// The note's fine pitch in cents (a VFX may move it while it sounds).
+    cents: f32,
+    /// The channel pitch the voice started with (cents; NaN = does not follow
+    /// live moves) and how far a live move has taken it since (round 190ud).
+    live_ref: f32,
+    live_applied: f32,
+    /// Started before the rack first told the instrument the channel pitch:
+    /// the next live value becomes its reference instead (issue #375).
+    live_anchor: bool,
+    /// FLM pad envelope (`flmPad`): when `pad_env` the level below is the
+    /// voice's envelope (the ADSR stays held at 1) and `pad_delay` samples
+    /// of silence run first (a negative Sample Start).
+    pad_env: bool,
+    pad_level: f32,
+    pad_target: f32,
+    pad_rate: f32,
+    pad_count: i32,
+    pad_length: i32, // samples of the file at which Length's release starts (0 = never)
+    pad_delay: i32,
+    sliced: bool, // a Fruity Slicer/Slicex slice voice (original pitch)
+    cut_at_end: bool, // sliced and the table cuts at the slice's end
+    rate_bpm: f64, // round 190hq: the tempo `rate` was set for (0 = unset)
     loop_start: f64,
     loop_end: f64,
     looping: bool,
@@ -236,6 +272,22 @@ impl Default for Voice {
             direction: 1.0,
             first: 0.0,
             last: 0.0,
+            region_first: 0.0,
+            region_last: 0.0,
+            cents: 0.0,
+            live_ref: f32::NAN,
+            live_applied: 0.0,
+            live_anchor: false,
+            pad_env: false,
+            pad_level: 0.0,
+            pad_target: 0.0,
+            pad_rate: 1.0,
+            pad_count: 0,
+            pad_length: 0,
+            pad_delay: 0,
+            sliced: false,
+            cut_at_end: false,
+            rate_bpm: 0.0,
             loop_start: 0.0,
             loop_end: 0.0,
             looping: false,
@@ -332,6 +384,25 @@ pub struct SamplerInstrument {
     next_porta: bool,
     last_rate: f64,   // read speed of the last note (where porta starts from)
     last_factor: f64, // the last shifted note's transposition (its porta start)
+    bend_mul: f64,    // the pitch wheel's multiplier (`pitchBend`), audio thread
+    live_rest: f32,   // fine tune + main pitch of the current block (NaN until told)
+    warped_tempo: bool, // the channel is stretched to the tempo (TIME set)
+    // FLM pad (`flmPad`): the slot's envelope snapshot from `configure`
+    pad_attack: f32,
+    pad_decay: f32,
+    pad_sustain: f32,
+    pad_release: f32,
+    pad_length: f32,
+    pad_start: f32,
+    pad_hold: bool,
+    pad_on: bool,
+    // issue #187 (round 190ik): the playing tempo over the song's (1 unless
+    // the sample is warped), whether it can move, and whether the renderer
+    // drives it through `set_tempo_ratio` (which stands the 190hq step down)
+    tempo_c: f64,
+    tempo_moves: bool,
+    tempo_hooked: bool,
+    live_bpm: f64, // round 190hq: the tempo of the block about to render (0 = project's own)
     next_clip: [f32; 4], // elapsed, remaining, fade-in, fade-out for the next note
     next_clip_shape: u16,
     next_clip_tension: [f32; 2],
@@ -341,6 +412,21 @@ pub struct SamplerInstrument {
     next_clip_env_tick: f64,
     clip_envelopes: Vec<ClipEnvelope>,
     clip_env_tps: f64,
+    slicer: bool, // Fruity Slicer: the slice table comes from the plugin state
+    slice_starts: Vec<f32>,
+    slice_first_key: i32,
+    slice_keys: Vec<i32>, // the 125-key table, empty when not keyed
+    slices_to_end: bool,
+    slices_cut_at_end: bool,
+    // the pitch-shifter pool (`prepareKeyShift`, round 190gn): 8 slots;
+    // with the rack's stock only `shifters_now` are made up front and the
+    // rest fill from the stock as voices reach them
+    shifter_stock: Option<Arc<dyn ShifterStock>>,
+    shifters_now: i32,
+    held_shifters: i32,
+    pool_armed: bool,
+    clip_shift: bool,
+    shifter_kind: i32,
 }
 
 impl SamplerInstrument {
@@ -373,6 +459,21 @@ impl SamplerInstrument {
             next_porta: false,
             last_rate: 0.0,
             last_factor: 1.0,
+            bend_mul: 1.0,
+            live_rest: f32::NAN,
+            warped_tempo: false,
+            pad_attack: 0.0,
+            pad_decay: 1.0,
+            pad_sustain: 1.0,
+            pad_release: 1.0,
+            pad_length: 0.0,
+            pad_start: 0.5,
+            pad_hold: false,
+            pad_on: false,
+            tempo_c: 1.0,
+            tempo_moves: false,
+            tempo_hooked: false,
+            live_bpm: 0.0,
             next_clip: [0.0; 4],
             next_clip_shape: 0,
             next_clip_tension: [0.0; 2],
@@ -382,7 +483,27 @@ impl SamplerInstrument {
             next_clip_env_tick: 0.0,
             clip_envelopes: Vec::new(),
             clip_env_tps: 0.0,
+            slicer: false,
+            slice_starts: Vec::new(),
+            slice_first_key: 60,
+            slice_keys: Vec::new(),
+            slices_to_end: false,
+            slices_cut_at_end: false,
+            shifter_stock: None,
+            shifters_now: KEY_SHIFT_VOICES,
+            held_shifters: 0,
+            pool_armed: false,
+            clip_shift: false,
+            shifter_kind: 0,
         }
+    }
+
+    /// Fruity Slicer: `configure` then reads the slice table from the
+    /// channel's plugin state, as C++ (`makeInstrument`'s fruityslicer).
+    pub fn with_slicer(sample: Option<Arc<SampleData>>, slicer: bool) -> Self {
+        let mut s = Self::new(sample, false);
+        s.slicer = slicer;
+        s
     }
 
     /// Enables or disables the 2 ms fast declick on cut-group cuts.
@@ -477,6 +598,7 @@ impl SamplerInstrument {
         self.settings.keep_pitch = s.keep_pitch;
         // C stores 0 when "keep pitch" is on: the shifter transposes instead.
         self.settings.stretch_beats = if s.keep_pitch { 0.0 } else { s.stretch_beats.max(0.0) };
+        self.warped_tempo = s.stretch_beats > 0.0; // (issue #187: a warped sample follows the playing tempo)
         self.settings.declick_mode = s.declick_mode.clamp(0, 5);
         self.settings.precompute = s.precompute.clone();
         self.settings.region_start = s.region_start;
@@ -489,6 +611,22 @@ impl SamplerInstrument {
         self.settings.loop_end = s.loop_end;
         self.settings.filter_type = s.filter_type.clamp(0, 3);
         self.settings.clip_note_legacy = s.clip_note_legacy;
+        {
+            // FLM pad: only a full slot (`flmPad` of `flmpad::count` values)
+            // drives voices; otherwise the plain defaults above apply
+            let on = s.flm_pad.len() == flm_pad::COUNT;
+            let pad = |k: usize, fallback: f32| {
+                if on { s.flm_pad[k].clamp(0.0, 1.0) } else { fallback }
+            };
+            self.pad_attack = pad(flm_pad::ATTACK, 0.0);
+            self.pad_decay = pad(flm_pad::DECAY, 1.0);
+            self.pad_sustain = pad(flm_pad::SUSTAIN, 1.0);
+            self.pad_release = pad(flm_pad::RELEASE, 1.0);
+            self.pad_length = pad(flm_pad::LENGTH, 0.0);
+            self.pad_start = pad(flm_pad::START, 0.5);
+            self.pad_hold = pad(flm_pad::HOLD, 0.0) >= 0.5;
+            self.pad_on = on;
+        }
         self.settings.filter_env = s.filter_env.clone();
         self.settings.pitch_env = s.pitch_env.clone();
         self.settings.lfo = s.lfo.clone();
@@ -498,8 +636,46 @@ impl SamplerInstrument {
             self.settings.resonance = adjusted_resonance(s.resonance, channel.misc.levels.mod_y);
         }
         self.bpm = bpm.max(1.0);
+        // the slice table (C++ `SliceTable`): starts clamped into the
+        // sample, the 125-key table only when the channel carries one
+        let n = s.slices.len().min(128);
+        self.slice_starts = s.slices[..n].iter().map(|v| v.clamp(0.0, 1.0)).collect();
+        self.slice_first_key = s.slice_first_key;
+        self.slice_keys = if s.slice_keys.len() == 125 {
+            s.slice_keys.iter().map(|k| (*k).clamp(-1, 32767)).collect()
+        } else {
+            Vec::new()
+        };
+        self.slices_to_end = s.slices_to_end;
+        self.slices_cut_at_end = s.slices_cut_at_end;
         self.update_modulation();
         self.gain = sampler_gain(s.gain_db);
+    }
+
+    /// FLM pad envelope: one step of the level; reaching the top starts
+    /// the decay towards the sustain (`padStep`).
+    fn pad_step(v: &mut Voice, sustain: f32, decay_rate: f32) {
+        v.pad_level += (v.pad_target - v.pad_level) * v.pad_rate;
+        if v.pad_level > 1.0 {
+            v.pad_level = 1.0;
+            v.pad_target = sustain;
+            v.pad_rate = decay_rate;
+        }
+    }
+
+    /// After a sample: Length's release point, the voice's end (below
+    /// −80 dB on its way to 0), the next step (`padAdvance`).
+    fn pad_advance(v: &mut Voice, sustain: f32, decay_rate: f32, release_rate: f32) {
+        v.pad_count += 1;
+        if v.pad_count == v.pad_length {
+            v.pad_target = 0.0;
+            v.pad_rate = release_rate;
+        }
+        if v.pad_level < 0.0001 && v.pad_target == 0.0 {
+            v.pad_level = 0.0; // (ends the voice at the next sample)
+            return;
+        }
+        Self::pad_step(v, sustain, decay_rate);
     }
 
     fn start_cut(&mut self, vi: usize, by_cut: bool) {
@@ -736,13 +912,190 @@ impl Instrument for SamplerInstrument {
         self.song_ticks = ticks;
     }
 
+    fn pitch_bend(&mut self, semitones: f32) {
+        // the sampler's own wheel (round 162): no wheel for an audio clip, and
+        // a non-finite bend is unity; the multiplier moves a shifted voice's
+        // transposition, never its read speed (C++ `bendMul`)
+        self.bend_mul = if self.clip_mode || !semitones.is_finite() {
+            1.0
+        } else {
+            (semitones.clamp(-48.0, 48.0) as f64 / 12.0).exp2()
+        };
+        let bend_mul = self.bend_mul;
+        let tempo_c = self.tempo_c;
+        for v in &mut self.voices {
+            if let Some(sh) = v.shifter.as_mut() {
+                sh.set_ratio((v.shift_factor * v.pitch_mul * bend_mul / tempo_c).clamp(0.25, 4.0));
+            }
+        }
+    }
+
+    fn set_song_tempo(&mut self, bpm: f64) {
+        self.live_bpm = bpm;
+    }
+
+    // issue #187 (round 190ik): a warped sample follows the playing tempo.
+    // Sounding unshifted voices step their speed by this block's ratio
+    // (never a jump in read position); shifted ones read their source that
+    // much faster with the shifter compensating (see `render`).
+    fn set_tempo_ratio(&mut self, ratio: f64, moves: bool) {
+        self.tempo_hooked = true; // (the round 190hq step below stands down)
+        self.tempo_moves = moves;
+        let c = if self.warped_tempo && ratio.is_finite() && ratio > 0.0 { ratio.clamp(0.05, 20.0) } else { 1.0 };
+        if c == self.tempo_c {
+            return;
+        }
+        for v in &mut self.voices {
+            if v.active && v.shifter.is_none() {
+                v.rate *= c / self.tempo_c;
+            }
+        }
+        self.tempo_c = c;
+    }
+
+    // FL's channel PITCH knob is its pitch bend: a sounding note follows it,
+    // and the main pitch (round 167a / 190ud, issue #375). A voice keeping its
+    // length moves its transposition instead of its speed; a voice started
+    // before the first call takes that value as its reference (`liveAnchor`).
+    fn set_channel_pitch_now(&mut self, knob: f32, rest: f32) {
+        self.live_rest = rest;
+        let now = knob + rest;
+        if !now.is_finite() {
+            return;
+        }
+        let keep_pitch = self.settings.keep_pitch;
+        let bend_mul = self.bend_mul;
+        let tempo_c = self.tempo_c;
+        for v in &mut self.voices {
+            if !v.active {
+                continue;
+            }
+            if v.live_anchor {
+                v.live_anchor = false;
+                v.live_ref = now;
+                v.live_applied = 0.0;
+                continue;
+            }
+            if v.live_ref.is_nan() {
+                continue;
+            }
+            let want = now - v.live_ref;
+            if want != v.live_applied {
+                let ratio = ((want - v.live_applied) as f64 / 1200.0).exp2();
+                v.live_applied = want;
+                if v.shifter.is_some() && keep_pitch {
+                    v.shift_factor *= ratio;
+                    if let Some(sh) = v.shifter.as_mut() {
+                        sh.set_ratio((v.shift_factor * v.pitch_mul * bend_mul / tempo_c).clamp(0.25, 4.0));
+                    }
+                } else {
+                    v.rate *= ratio;
+                }
+            }
+        }
+    }
+
+    // a VFX changes a sounding note (round 164b): its fine pitch, pan, volume
+    // or Mod X/Y filter offsets (issue #63); a released voice is left alone
+    fn voice_property(&mut self, key: i32, prop: Prop, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let fl_law = self.settings.fl_velocity_law;
+        for v in &mut self.voices {
+            if !v.active || v.released || v.key != key {
+                continue;
+            }
+            match prop {
+                Prop::Pitch => {
+                    v.rate *= ((value - v.cents) as f64 / 1200.0).exp2();
+                    v.cents = value;
+                }
+                Prop::Pan => {
+                    v.base_pan = value.clamp(-1.0, 1.0);
+                    let (l, r) = voice_pan(v.base_pan);
+                    v.pan_l = l;
+                    v.pan_r = r;
+                }
+                // (FL's native voice also retakes its initial volume here;
+                // those voices are not ported, see the module docs)
+                Prop::Velocity => {
+                    v.velocity = if fl_law { fl_init_volume(value) } else { value.clamp(0.0, 1.0) };
+                }
+                Prop::ModX => v.note_cut = value.clamp(0.0, 1.0) * 2.0 - 1.0,
+                Prop::ModY => v.note_res = value.clamp(0.0, 1.0) * 2.0 - 1.0,
+            }
+        }
+    }
+
+    fn longest_voice_seconds(&self) -> f64 {
+        // a note plays its sample once to the end at most; a loop or zones (or
+        // an FL Mobile pad, not ported here) can hold a voice longer. The
+        // 0.25 s covers the end fade / slowest declicking release (200 ms).
+        let Some(data) = &self.sample else { return f64::INFINITY };
+        if !self.zones.is_empty() || self.pad_on || data.frames() < 2 || self.rate <= 0.0 {
+            return f64::INFINITY;
+        }
+        if self.settings.use_loop_points && data.loop_start >= 0 && data.loop_end > data.loop_start {
+            return f64::INFINITY;
+        }
+        let base = base_rate(data, self.settings.stretch_beats, self.bpm, self.rate);
+        if !(base > 0.0) {
+            return f64::INFINITY;
+        }
+        data.frames() as f64 / (base * self.rate) + 0.25
+    }
+
     // issue #63: the note's Mod X/Y (0..1, 0.5 = centre)
     fn set_next_note_modulation(&mut self, mod_x: f32, mod_y: f32) {
         self.next_mod_x = if mod_x.is_finite() { mod_x.clamp(0.0, 1.0) } else { 0.5 };
         self.next_mod_y = if mod_y.is_finite() { mod_y.clamp(0.0, 1.0) } else { 0.5 };
     }
 
+    fn prepare_key_shift(&mut self, sample_rate: f64) {
+        if !self.settings.keep_pitch && !self.clip_shift {
+            return;
+        }
+        // round 190gn: with the rack's stock (and its rate), only the
+        // shifters the song can use at once are made now, heldShifters
+        // counts them; without one, all 8 are made up front. (Rust's
+        // shifter primes itself, so no prime buffers are sized here.)
+        if let Some(stock) = &self.shifter_stock {
+            let rate = stock.sample_rate();
+            if rate > 0.0 && rate != sample_rate {
+                self.shifter_stock = None;
+            }
+        }
+        self.shifter_kind = crate::instrument::shifter_kind_of(self.settings.stretch_method);
+        self.held_shifters = if self.shifter_stock.is_some() { self.shifters_now } else { KEY_SHIFT_VOICES };
+        self.pool_armed = true;
+    }
+
+    fn use_shifter_stock(&mut self, stock: Option<Arc<dyn ShifterStock>>, make_now: i32) {
+        self.shifter_stock = stock;
+        self.shifters_now = make_now.clamp(0, KEY_SHIFT_VOICES);
+    }
+
+    fn pitch_shifters_held(&self) -> i32 {
+        self.held_shifters
+    }
+
+    fn set_clip_shift(&mut self, on: bool) {
+        self.clip_shift = on;
+    }
+
     fn configure(&mut self, channel: &lynx_core::song::ChannelDef, bpm: f64) {
+        // Fruity Slicer: the slice table (and its pitch wheel) comes from
+        // the plugin state on every configure, as C++ `configure` does
+        if self.slicer {
+            if let Some(state) = crate::fruity_slicer::parse(channel.plugin_state.as_slice()) {
+                let frames = self.sample.as_ref().map_or(0, |s| s.frames() as i64);
+                let mut def = channel.clone();
+                crate::fruity_slicer::configure_sampler(&mut def, &state, frames);
+                self.configure_channel(&def, bpm);
+                return;
+            }
+        }
         self.configure_channel(channel, bpm);
     }
 
@@ -857,6 +1210,23 @@ impl Instrument for SamplerInstrument {
         if data.frames() < 2 {
             return;
         }
+        // (the slice check comes before cut-self, as C++: a key with no
+        // slice does not sound and cuts nothing)
+        let sliced_index = if !as_clip && !self.slice_starts.is_empty() {
+            let index = if self.slice_keys.is_empty() {
+                key - self.slice_first_key
+            } else if (0..125).contains(&key) {
+                self.slice_keys[key as usize]
+            } else {
+                -1
+            };
+            if index < 0 || index as usize >= self.slice_starts.len() {
+                return;
+            }
+            index as usize
+        } else {
+            0
+        };
         if self.settings.cut {
             for vi in 0..VOICES {
                 if self.voices[vi].active {
@@ -877,14 +1247,30 @@ impl Instrument for SamplerInstrument {
         }
         let mut first = (total * knob_start).floor();
         let mut last = (total * knob_end).floor().max(first + 1.0);
-        let offset = self.settings.start_offset.clamp(0.0, 1.0) as f64;
-        if offset > 0.0 {
-            first += offset * (last - first + 1.0);
-        }
         if as_clip {
             // audio clips use the whole file: no region knobs, no start offset
             first = 0.0;
             last = total;
+        }
+        // (the locator counts over the whole region, from before the start offset; round 190w)
+        let (region_first, region_last) = (first, last);
+        let offset = self.settings.start_offset.clamp(0.0, 1.0) as f64;
+        if !as_clip && offset > 0.0 {
+            first += offset * (last - first + 1.0);
+        }
+        // sliced sample: each key from C5 up plays one slice, at the
+        // original pitch; Fruity Slicer: the slice FL's key table gives
+        // the key (issue #160). A key with no slice does not sound.
+        let mut sliced = false;
+        if !as_clip && !self.slice_starts.is_empty() {
+            let frames = data.frames() as f64;
+            first = total.min((frames * self.slice_starts[sliced_index] as f64).round());
+            last = if sliced_index + 1 < self.slice_starts.len() && !self.slices_to_end {
+                first.max((frames * self.slice_starts[sliced_index + 1] as f64).round() - 1.0)
+            } else {
+                total
+            };
+            sliced = true;
         }
         let mut start_frame = first + (start_seconds * self.rate).max(0.0);
         if as_clip {
@@ -919,6 +1305,8 @@ impl Instrument for SamplerInstrument {
         // an audio clip has no key: its channel pitch and fine tune transpose it
         let semitones = if as_clip {
             self.settings.pitch + self.next_cents / 100.0
+        } else if sliced {
+            tune + self.settings.pitch + self.next_cents / 100.0
         } else {
             (key - root) as f32 + tune + self.settings.pitch + self.next_cents / 100.0
         };
@@ -934,7 +1322,31 @@ impl Instrument for SamplerInstrument {
         let base_rate = base_rate(&data, self.settings.stretch_beats, self.bpm, self.rate) / clip_stretch;
         let transposed = 2.0f64.powf(semitones as f64 / 12.0);
         let shift_target = 2.0f64.powf(shift_semitones as f64 / 12.0);
-        let shifted = self.settings.keep_pitch && shift_semitones.abs() > 1.0e-6;
+        // (issue #187: while the tempo can move, a warped voice that keeps
+        // its pitch takes a shifter even untransposed, so a tempo change
+        // never changes its pitch)
+        let mut shifted = (self.settings.keep_pitch || (as_clip && self.clip_shift))
+            && (shift_semitones.abs() > 1.0e-6 || (self.tempo_moves && self.warped_tempo));
+        // the shifter pool (round 190gn): at most 8 shifted voices at once
+        // (more play resampled), and a slot the build left empty fills from
+        // the rack's stock the first time it is reached
+        if shifted && self.pool_armed {
+            let in_use = self.voices.iter().filter(|v| v.active && v.shifter.is_some()).count() as i32;
+            if in_use >= KEY_SHIFT_VOICES {
+                shifted = false;
+            } else if in_use >= self.held_shifters {
+                let took = self
+                    .shifter_stock
+                    .as_ref()
+                    .and_then(|stock| stock.take(self.shifter_kind))
+                    .is_some();
+                if took {
+                    self.held_shifters += 1;
+                } else {
+                    shifted = false;
+                }
+            }
+        }
         let mut rate = if shifted { base_rate } else { base_rate * transposed };
         // portamento (channel porta, inverted by the note): starts from the
         // previous note's read speed; a shifted voice's transposition glides
@@ -968,23 +1380,38 @@ impl Instrument for SamplerInstrument {
             self.last_rate = base_rate;
             let mut s = KeepPitchShifter::new();
             s.prepare(self.rate);
-            s.set_ratio(shift_factor);
+            s.set_ratio((shift_factor * self.bend_mul / self.tempo_c).clamp(0.25, 4.0));
             shifter = Some(Box::new(s));
         } else if self.settings.keep_pitch {
             self.last_factor = 1.0;
         }
         let backwards = self.settings.reverse;
+        // (round 190ud, issue #375: a clip stretched to the tempo in a stretch
+        // mode does not follow the channel's live pitch; others do)
+        let follows_live = !(as_clip && self.settings.keep_pitch && self.warped_tempo);
+        let live_ref = if follows_live { self.settings.pitch * 100.0 + self.live_rest } else { f32::NAN };
+        let live_anchor = follows_live && self.live_rest.is_nan();
         let (pan_l, pan_r) = voice_pan(self.next_pan);
         let mut v = Voice {
             active: true,
             key,
             note_id: self.starting_note_id(),
             age: self.age,
-            position: if backwards { last.min(start_frame) } else { start_frame },
+            // a reversed voice reads the region backwards: its reading
+            // coordinate starts mirrored (`first + last - startFrame`, C++)
+            position: if backwards { (first + last - start_frame).clamp(first, last) } else { start_frame },
             rate,
             direction: if backwards { -1.0 } else { 1.0 },
             first,
             last,
+            region_first,
+            region_last,
+            cents: if as_clip { 0.0 } else { self.next_cents },
+            live_ref,
+            live_applied: 0.0,
+            live_anchor,
+            sliced,
+            cut_at_end: sliced && self.slices_cut_at_end,
             released: false,
             // a clip plays at unity gain at FL's default channel volume
             velocity: if as_clip {
@@ -1031,6 +1458,43 @@ impl Instrument for SamplerInstrument {
             v.env.start(0.0, 0.0, 1.0, self.rate);
         } else {
             v.env.start(self.settings.attack, self.settings.decay, self.settings.sustain, self.rate);
+        }
+        // FLM pad (round 190bs): the level starts at 0 and takes its first
+        // step before the first sample; Sample Start moves the read
+        // position or delays the voice. An FLM audio clip takes it too.
+        if self.pad_on {
+            v.pad_env = true;
+            v.pad_level = 0.0;
+            v.pad_target = 5.0;
+            v.pad_rate = rate_at(attack_rate(self.pad_attack), self.rate);
+            v.pad_count = 0;
+            let decay_rate = rate_at(decay_rate(self.pad_decay), self.rate);
+            let file_rate = base_rate * self.rate; // the file's frames per second
+            v.pad_length = (data.frames() as f64 * self.pad_length as f64 * self.rate / file_rate.max(1.0)) as i32;
+            let seconds = flm_start_seconds(self.pad_start);
+            if seconds > 0.0 {
+                // C++ moves its play-order position; this voice's reading
+                // coordinate is mirrored when reversed, so move that one
+                if backwards {
+                    let play = v.first + v.last - v.position;
+                    let moved = (play - seconds * file_rate).max(v.first);
+                    v.position = (v.first + v.last - moved).clamp(v.first, v.last);
+                } else {
+                    v.position = (v.position + seconds * file_rate).min(v.last);
+                }
+            } else if seconds < 0.0 {
+                v.pad_delay = (-seconds * file_rate / v.rate.max(1.0e-6)) as i32;
+            }
+            Self::pad_step(&mut v, self.pad_sustain, decay_rate);
+            // the pad level is the envelope; keep the ADSR held so it never
+            // ends the voice on its own
+            v.env.start(0.0, 0.0, 1.0, self.rate);
+        }
+        // (issue #187: a warped voice that plays without a shifter reads at
+        // the playing tempo; a shifted one keeps its rate and its shifter
+        // takes the tempo)
+        if self.tempo_c != 1.0 && v.shifter.is_none() {
+            v.rate *= self.tempo_c;
         }
         // the loop: the knobs (when "use loop points") or the file's own
         let file_loop = if self.settings.use_loop_points {
@@ -1091,6 +1555,8 @@ impl Instrument for SamplerInstrument {
         let rate = self.rate;
         let release = self.settings.release;
         let mods = self.mod_env;
+        let pad_hold = self.pad_hold;
+        let pad_release_rate = rate_at(decay_rate(self.pad_release), rate);
         for v in &mut self.voices {
             if v.active && !v.released && v.key == key && (off == 0 || v.note_id == off) {
                 v.released = true;
@@ -1098,7 +1564,14 @@ impl Instrument for SamplerInstrument {
                 for e in 0..2 {
                     mods[e].release(&mut v.mod_state[e]);
                 }
-                if release > 0.0 {
+                if v.pad_env {
+                    // FLM pad: the note's end starts its release only on a
+                    // lane that holds its notes; a one-shot plays in full
+                    if pad_hold {
+                        v.pad_target = 0.0;
+                        v.pad_rate = pad_release_rate;
+                    }
+                } else if release > 0.0 {
                     v.env.release(release, rate);
                 }
             }
@@ -1144,6 +1617,30 @@ impl Instrument for SamplerInstrument {
     fn render(&mut self, left: &mut [f32], right: &mut [f32], n: usize, gain_left: f32, gain_right: f32) {
         let gain = self.gain;
         let rate = self.rate;
+        let bend_mul = self.bend_mul;
+        let tempo_c = self.tempo_c;
+        // FLM pad segment rates at this sample rate (attack was taken at note on)
+        let pad_sustain = self.pad_sustain;
+        let pad_decay_rate = rate_at(decay_rate(self.pad_decay), rate);
+        let pad_release_rate = rate_at(decay_rate(self.pad_release), rate);
+        // round 190hq: a channel stretched to beats in Resample mode lasts
+        // those beats at the tempo that plays now (only for a renderer that
+        // does not call `set_tempo_ratio`: tempofollow off, tests' A/B)
+        if self.live_bpm > 0.0 && !self.tempo_hooked && self.settings.stretch_beats > 0.0 {
+            let now = self.live_bpm;
+            let bpm = self.bpm;
+            for v in &mut self.voices {
+                if v.active {
+                    if !(v.rate_bpm > 0.0) {
+                        v.rate_bpm = bpm;
+                    }
+                    if v.rate_bpm > 0.0 && now != v.rate_bpm {
+                        v.rate *= now / v.rate_bpm;
+                        v.rate_bpm = now;
+                    }
+                }
+            }
+        }
         // channel filter (TPT SVF, same as the synth); off when open, without
         // resonance and without modulation
         let (fc, res, ftype) = (self.settings.cutoff, self.settings.resonance, self.settings.filter_type.clamp(0, 3));
@@ -1182,16 +1679,29 @@ impl Instrument for SamplerInstrument {
                     v.active = false;
                     break;
                 }
+                if v.pad_env && v.pad_level <= 0.0 {
+                    v.active = false; // (the pad envelope reached silence)
+                    break;
+                }
+                if v.pad_delay > 0 {
+                    // FLM's pad before its sample starts: silence, envelope running
+                    v.pad_delay -= 1;
+                    Self::pad_advance(v, pad_sustain, pad_decay_rate, pad_release_rate);
+                    continue;
+                }
                 // the pitch multiplier in force for this sample's read/advance;
                 // a shifted voice reads at its own speed (the multiplier moves its shift)
-                let read_mul = if v.shifter.is_some() { 1.0 } else { v.pitch_mul };
+                // a shifted voice reads its source `tempo_c` times faster and
+                // the shifter's ratio is divided by the same (its pitch is
+                // the transposition, its length follows the tempo)
+                let read_mul = if v.shifter.is_some() { tempo_c } else { v.pitch_mul * bend_mul };
                 let (mut l, mut r) = Self::read_frame(v, data, v.position);
                 // a shifted voice's transposition glides (porta/slide), never its speed
                 if v.shifter.is_some() && v.glide_left > 0 {
                     v.shift_factor *= v.glide_ratio;
                     v.glide_left -= 1;
                     if let Some(sh) = v.shifter.as_mut() {
-                        sh.set_ratio((v.shift_factor * v.pitch_mul).clamp(0.25, 4.0));
+                        sh.set_ratio((v.shift_factor * v.pitch_mul * bend_mul / tempo_c).clamp(0.25, 4.0));
                     }
                 }
                 if let Some(sh) = v.shifter.as_mut() {
@@ -1229,7 +1739,7 @@ impl Instrument for SamplerInstrument {
                         }
                         v.pitch_mul = if semitones != 0.0 { (semitones as f64 / 12.0).exp2() } else { 1.0 };
                         if let Some(sh) = v.shifter.as_mut() {
-                            sh.set_ratio((v.shift_factor * v.pitch_mul).clamp(0.25, 4.0));
+                            sh.set_ratio((v.shift_factor * v.pitch_mul * bend_mul / tempo_c).clamp(0.25, 4.0));
                         }
                         if filter_modulated {
                             v.filter.set(voice_fc as f64 * (octaves as f64).exp2(), voice_res, rate, ftype, false);
@@ -1244,7 +1754,7 @@ impl Instrument for SamplerInstrument {
                     r = f.process(r, &mut v.low_r, &mut v.band_r);
                 }
                 Self::clip_attack(v, &mut l, &mut r);
-                let env = v.env.next();
+                let env = if v.pad_env { v.pad_level } else { v.env.next() };
                 let mut s = env * v.velocity * v.zone_gain * gain * v.lfo_gain;
                 if v.fade_in > 0.0 || v.fade_out > 0.0 {
                     s *= clip_fade_gain(v.clip_elapsed, v.clip_remaining, v.fade_in, v.fade_out, v.fade_shape, v.fade_in_tension, v.fade_out_tension);
@@ -1266,6 +1776,9 @@ impl Instrument for SamplerInstrument {
                     v.rate *= v.glide_ratio;
                     v.glide_left -= 1;
                 }
+                if v.pad_env {
+                    Self::pad_advance(v, pad_sustain, pad_decay_rate, pad_release_rate);
+                }
                 if done {
                     v.active = false;
                     break;
@@ -1279,12 +1792,18 @@ impl Instrument for SamplerInstrument {
     }
 
     fn play_position(&self) -> f32 {
+        // `publishPosition` (round 190w): the newest voice's place in its whole
+        // region (before the start offset), counted in play order; a stolen
+        // (cutting) or finished voice reports none. This voice's reading
+        // coordinate runs backwards when reversed, so mirror it back into
+        // play order (`first + last - position`, as C++ reads it).
         let Some(i) = self.newest else { return -1.0 };
         let v = &self.voices[i];
-        if !v.active || v.last <= v.first {
+        if !v.active || v.cutting || v.region_last <= v.region_first {
             return -1.0;
         }
-        (((v.position - v.first) / (v.last - v.first)) as f32).clamp(0.0, 1.0)
+        let pos = if v.direction < 0.0 { v.first + v.last - v.position } else { v.position };
+        (((pos - v.region_first) / (v.region_last - v.region_first)) as f32).clamp(0.0, 1.0)
     }
 
     fn note_identity(&self) -> &NoteIdentity {

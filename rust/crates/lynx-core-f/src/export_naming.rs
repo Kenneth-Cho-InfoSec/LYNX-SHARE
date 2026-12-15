@@ -562,4 +562,18 @@ mod tests {
         assert_eq!(resolve("$project_$date", &c, false), "Song_2026-11-20");
         assert_eq!(resolve("", &c, false), "Song");
     }
+
+    // ExportNaming.h `splitFolders`: both separators split, empty parts are kept
+    // (a leading/trailing separator leaves an empty folder part, as in the C++)
+    #[test]
+    fn split_folders_matches_cpp() {
+        assert_eq!(split_folders("Song"), vec!["Song"]);
+        assert_eq!(split_folders("Stems/$project"), vec!["Stems", "$project"]);
+        assert_eq!(split_folders("Stems\\Mixes\\$project"), vec!["Stems", "Mixes", "$project"]);
+        assert_eq!(split_folders("a/b\\c"), vec!["a", "b", "c"]);
+        assert_eq!(split_folders("/$project"), vec!["", "$project"]);
+        assert_eq!(split_folders("$project/"), vec!["$project", ""]);
+        assert_eq!(split_folders(""), vec![""]);
+        assert_eq!(split_folders("a//b"), vec!["a", "", "b"]);
+    }
 }

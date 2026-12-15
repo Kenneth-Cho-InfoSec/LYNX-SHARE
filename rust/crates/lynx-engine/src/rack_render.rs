@@ -2590,7 +2590,7 @@ pub fn build_task_graph(song: &Song, g: &MixerGraph) -> TaskGraph {
     }
     // serial chains: an insert whose only successor is an insert fed by nothing else runs that insert itself
     out.graph_fused = vec![-1; tasks];
-    let chains_on = std::env::var("LYNX_CHAINS").map_or(true, |v| v.parse::<i32>().unwrap_or(0) != 0);
+    let chains_on = env_flag_on(std::env::var("LYNX_CHAINS").ok().as_deref()); // (LYNX_CHAINS: `atoi` semantics, as in the C++)
     if chains_on {
         for i in out.graph_channels as usize..tasks {
             if out.graph_next_start[i + 1] - out.graph_next_start[i] == 1 {
@@ -5321,6 +5321,9 @@ pub struct LiveInput<'a> {
     pub num_channels: i32,
     pub armed: Vec<bool>,
     pub recording: bool,
+    // `LiveInput::linearSong`: audio takes are recording in Song mode without a loop region: the song plays
+    // once, then silence (no start over at its end), so the take is one piece (round 163).
+    pub linear_song: bool,
 }
 
 impl<'a> LiveInput<'a> {
@@ -5566,3 +5569,710 @@ impl RackCore {
     }
 }
 
+// --- RackRenderer.cpp namespace helpers --------------------------------------------------------------------------------
+//
+// The small pure-logic helpers the renderer is built from, ported with their C++ arithmetic and comments.
+// `RackRenderer::maxChannels` is already here as `MAX_RENDER_CHANNELS` (1024).
+
+/// Issue #187 (round 190ik): warped samples follow the playing tempo (`Instrument::setTempoRatio`, every block).
+/// The switch exists for the tests' A/B (off = the renderer before 190ik); it is always on in the app.
+/// (`tempofollow` in `RackRenderer.h` / `.cpp`.)
+pub mod tempofollow {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ON: AtomicBool = AtomicBool::new(true);
+
+    pub fn enabled() -> bool {
+        ON.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(yes: bool) {
+        ON.store(yes, Ordering::Relaxed);
+    }
+}
+
+/// A hosted plugin is created again when its processing options change (fixed blocks, own process) or the options
+/// it gets at creation (`HostedOptions`: the wrapper's MIDI and reset options, which did nothing until a reload
+/// otherwise). (`samePluginProcessing`.)
+pub fn same_plugin_processing(a: &lynx_core::song::PluginRef, b: &lynx_core::song::PluginRef) -> bool {
+    a.fixed_buffers == b.fixed_buffers
+        && a.separate_process == b.separate_process
+        && a.max_size_buffers == b.max_size_buffers
+        && a.host_max_buffer == b.host_max_buffer
+        && a.bit_size == b.bit_size
+        && a.release_velocity == b.release_velocity
+        && a.send_bend_range == b.send_bend_range
+        && a.bend_range == b.bend_range
+        && a.mod_x_aftertouch == b.mod_x_aftertouch
+        && a.all_notes_off_on_stop == b.all_notes_off_on_stop
+        && a.reset_on_flush == b.reset_on_flush
+        && a.send_loop_position == b.send_loop_position
+        && a.mpe == b.mpe
+        && a.dpi_aware == b.dpi_aware // (FL: "DPI aware (requires reloading the plugin)", round 190oh)
+}
+
+/// What `sameHostedPlugin` reads off a channel / slot: its instance tag and its hosted plugin's saved state.
+/// (The C++ template reads `before.instance.id` and `before.plugin.state`.)
+pub trait HostedPluginUnit {
+    fn hosted_instance_id(&self) -> u64;
+    fn hosted_plugin_state(&self) -> &lynx_core::cowvector::CowString;
+}
+
+impl HostedPluginUnit for ChannelDef {
+    fn hosted_instance_id(&self) -> u64 {
+        self.instance.id
+    }
+    fn hosted_plugin_state(&self) -> &lynx_core::cowvector::CowString {
+        &self.plugin.state
+    }
+}
+
+impl HostedPluginUnit for lynx_core::song::mixer::EffectSlot {
+    fn hosted_instance_id(&self) -> u64 {
+        self.instance.id
+    }
+    fn hosted_plugin_state(&self) -> &lynx_core::cowvector::CowString {
+        &self.plugin.state
+    }
+}
+
+/// A hosted plugin's settings live in its running instance: the song only holds what was saved, and the instance
+/// is given that once, when it is created. So the running instance stays with its own channel / slot whatever the
+/// song says (an edit, an undo back to an older save: the instance tag is the same), but a channel / slot that
+/// merely sits where another one was (another project opened over this one, a session joined, a channel
+/// replaced) keeps the plugin running there only when it was saved with the same settings. Without this, a
+/// project opened over one with the same plugin in the same place played, and then saved, the first project's
+/// settings (round 190az). (`sameHostedPlugin`.)
+pub fn same_hosted_plugin<T: HostedPluginUnit>(before: &T, now: &T) -> bool {
+    before.hosted_instance_id() == now.hosted_instance_id() || before.hosted_plugin_state() == now.hosted_plugin_state()
+}
+
+/// What a state's blocks index the buffers by (`bufferNeeds`): channels < min (instruments, channels,
+/// `maxChannels`); inserts < max (1, mixer size), at most `maxMixerTracks`. A channel count below 1 still
+/// reserves one channel's buffer.
+pub fn buffer_needs(instruments: usize, channels: usize, mixer_tracks: usize) -> (i32, i32) {
+    let channels = instruments.min(channels).min(MAX_RENDER_CHANNELS) as i32;
+    let tracks = (mixer_tracks as i32).clamp(1, MAX_MIXER_TRACKS as i32);
+    (channels.max(1), tracks)
+}
+
+/// Inside FL's change ranges a piece is not cut at 128 samples, only at FL's ticks and the export blocks (FL's own
+/// blocks are its ticks): the values move per FL tick there anyway, and the 128 cuts would only add pieces.
+/// `LYNX_AUTOTIME_GRID=128` keeps them (measurements). (`RackRenderer::flTicksGrid`, read once.)
+fn fl_ticks_grid_from(env: Option<&str>) -> bool {
+    env != Some("128")
+}
+
+pub fn fl_ticks_grid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fl_ticks_grid_from(std::env::var("LYNX_AUTOTIME_GRID").ok().as_deref()))
+}
+
+/// Round 190gh (B7): where the song is for its automation and tempo: within the song (the transport wraps at its
+/// end), except while it plays on past its end (a real-time bounce, a linear recording: `liveInput`'s
+/// `linearSong`), where the values hold as the song ended them — as an export's tail does — instead of starting
+/// over from the song's start. (`linearSongTick`; a missing live input wraps, as a null pointer does.)
+pub fn linear_song_tick(live_input: Option<&LiveInput>, start_tick: f64, length: f64) -> f64 {
+    if live_input.is_some_and(|live| live.linear_song) {
+        return start_tick.max(0.0);
+    }
+    start_tick.max(0.0) % length
+}
+
+/// Round 190sp: whether both sides of a block are exactly silent. `!= 0.0` is true for a NaN, so a block holding
+/// one is not silent (the SIMD form in the C++ says the same). (`isSilentBlock`; `l` / `r` hold at least `n`
+/// samples, as the C++ pointers do.)
+pub fn is_silent_block(l: &[f32], r: &[f32], n: usize) -> bool {
+    (0..n).all(|i| l[i] == 0.0 && r[i] == 0.0)
+}
+
+/// Issue #144: a silenced insert (its mute, a solo elsewhere, a muted VCA) still shows its level, as in FL. Its
+/// effects run for that only when nothing else can hear them: no slot reaches outside the insert (hardware I/O,
+/// controllers that move other controls, sends into other inserts are cut below), so what comes out of LYNX stays
+/// the same. (`canMeterSilenced`.)
+pub fn can_meter_silenced(track: &MixerTrack) -> bool {
+    use lynx_core::song::EffectKind;
+    for slot in track.effects.iter() {
+        match slot.kind {
+            EffectKind::HardwareInsert
+            | EffectKind::FormulaController
+            | EffectKind::XyController
+            | EffectKind::XyzController
+            | EffectKind::ControlSurface
+            | EffectKind::PeakController => return false,
+            EffectKind::Patcher => {
+                if patcher_uses_hardware_io(&slot.patcher) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+// --- every unit's latency (`eachLatency` / `currentLatencies` / `latenciesDiffer`, round 190of) ---------------------
+//
+// The Rust `RackState` here is the PDC / hardware-route slice of the C++ `RackState`; the units themselves are the
+// caller's instruments / effects, each reduced to what the check reads: the latency it reports now, and its
+// `PluginRef` when the unit is a hosted plugin (a channel / slot of kind plugin), `None` otherwise.
+
+/// One unit whose reported latency the mixer polls: an instrument (in channel order) or an effect slot (per
+/// insert, in slot order).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LatencyUnit<'a> {
+    pub reported: i32,
+    /// `Some` only for a hosted-plugin unit: its manual latency (if set) replaces `reported`.
+    pub plugin: Option<&'a lynx_core::song::PluginRef>,
+}
+
+/// A hosted plugin's latency set by hand in its wrapper settings (round 149) replaces what it reports: no
+/// override (`latencyOverrideMs < 0`) keeps the reported latency.
+pub fn manual_plugin_latency(plugin: &lynx_core::song::PluginRef, reported: i32, sample_rate: f64) -> i32 {
+    if plugin.latency_override_ms >= 0.0 {
+        (plugin.latency_override_ms as f64 * 0.001 * sample_rate).round() as i32
+    } else {
+        reported
+    }
+}
+
+/// `lowlatency::bypassed`: bit `s` of `masks[track]` set, slot within `maxEffectSlots` (the `SlotMask` width).
+pub fn low_latency_bypassed(masks: &[u32], track: i32, slot: i32) -> bool {
+    track >= 0
+        && (track as usize) < masks.len()
+        && slot >= 0
+        && slot < lynx_core::song::mixer::MAX_EFFECT_SLOTS as i32
+        && ((masks[track as usize] >> slot) & 1) != 0
+}
+
+/// Every unit's latency in `currentLatencies` order (instruments, then each insert's slots); `take (value)`
+/// returns false to stop early (round 190of: shared by `currentLatencies` and `latenciesDiffer`). A slot
+/// bypassed for low-latency monitoring counts 0 (round 190aq: bypassed, nothing to compensate).
+pub fn each_latency(
+    channels: &[LatencyUnit],
+    tracks: &[&[LatencyUnit]],
+    low_latency_slots: &[u32],
+    sample_rate: f64,
+    take: &mut dyn FnMut(i32) -> bool,
+) {
+    for unit in channels {
+        let value = match unit.plugin {
+            Some(plugin) => manual_plugin_latency(plugin, unit.reported, sample_rate),
+            None => unit.reported,
+        };
+        if !take(value) {
+            return;
+        }
+    }
+    for (t, slots) in tracks.iter().enumerate() {
+        for (s, unit) in slots.iter().enumerate() {
+            if low_latency_bypassed(low_latency_slots, t as i32, s as i32) {
+                if !take(0) {
+                    return;
+                }
+                continue;
+            }
+            let value = match unit.plugin {
+                Some(plugin) => manual_plugin_latency(plugin, unit.reported, sample_rate),
+                None => unit.reported,
+            };
+            if !take(value) {
+                return;
+            }
+        }
+    }
+}
+
+/// `RackState::currentLatencies`: every unit's current latency, in `eachLatency` order.
+pub fn current_latencies(channels: &[LatencyUnit], tracks: &[&[LatencyUnit]], low_latency_slots: &[u32], sample_rate: f64) -> Vec<i32> {
+    let mut out = Vec::new();
+    each_latency(channels, tracks, low_latency_slots, sample_rate, &mut |latency| {
+        out.push(latency);
+        true
+    });
+    out
+}
+
+/// `RackState::latenciesDiffer`: whether the units' current latencies differ from `known` (the list the plan was
+/// made with), without making the list. Stops at the first difference; a `known` that runs out early, or has
+/// entries left over, also differs (Perf190ofTests).
+pub fn latencies_differ(channels: &[LatencyUnit], tracks: &[&[LatencyUnit]], low_latency_slots: &[u32], sample_rate: f64, known: &[i32]) -> bool {
+    let mut at = 0usize;
+    let mut differ = false;
+    each_latency(channels, tracks, low_latency_slots, sample_rate, &mut |latency| {
+        differ = at >= known.len() || known[at] != latency;
+        at += 1;
+        !differ
+    });
+    differ || at != known.len()
+}
+
+
+// --- low-latency monitoring (`core/LowLatency.h`, round 190aq) --------------------------------------------------------
+//
+// "Low latency while recording" (LYNX extra): while an insert carries a live input, the effects that add latency on
+// its way to the listener are bypassed, and the PDC plan is made without them, so the player hears the input without
+// the delay those effects (and the compensation for them) add. What is recorded never changes: an insert tapped
+// after its slots keeps them (see `low_latency_bypass_tracks`).
+
+/// The inserts audio leaving `from` passes through (`from` itself not included unless a cycle leads back;
+/// 0 = Master). (`lowlatency::reachOf`.)
+pub fn low_latency_reach_of(song: &Song, from: i32) -> Vec<u8> {
+    use lynx_core::song::mixer::slot_send_target;
+    let n = song.mixer.size() as i32;
+    let mut seen = vec![0u8; n.max(0) as usize];
+    if from < 0 || from >= n {
+        return seen;
+    }
+    let mut stack = vec![from];
+    while let Some(t) = stack.pop() {
+        if t == 0 {
+            continue; // the Master goes to the device
+        }
+        let track = &song.mixer[t as usize];
+        let mut visit = |x: i32, seen: &mut Vec<u8>, stack: &mut Vec<i32>| {
+            if x >= 0 && x < n && seen[x as usize] == 0 {
+                seen[x as usize] = 1;
+                stack.push(x);
+            }
+        };
+        if track.to_master {
+            visit(0, &mut seen, &mut stack);
+        }
+        for s in &track.sends {
+            if s.level > 0.0 {
+                // (a level-0 send is a side-chain link: it carries no sound)
+                visit(s.target, &mut seen, &mut stack);
+            }
+        }
+        for fx in track.effects.iter() {
+            if song.slot_active_on(track, fx) {
+                for o in 0..lynx_core::song::values::MAX_SLOT_SENDS {
+                    visit(slot_send_target(fx, o), &mut seen, &mut stack);
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// An insert that carries a live input: an audio input source, and armed or monitored "On".
+/// (`lowlatency::isLive`.)
+pub fn low_latency_is_live(song: &Song, track: i32, armed: &[i32]) -> bool {
+    use lynx_core::song::InputMonitor;
+    if track <= 0 || track >= song.mixer.size() as i32 {
+        return false;
+    }
+    let t = &song.mixer[track as usize];
+    if t.input_channel < 0 {
+        return false;
+    }
+    t.monitor == InputMonitor::On || armed.contains(&track)
+}
+
+/// [track] 1 = the latency-adding slots of this insert are bypassed now (empty: none, nothing is live).
+/// (`lowlatency::bypassTracks`.)
+pub fn low_latency_bypass_tracks(song: &Song, armed: &[i32]) -> Vec<u8> {
+    use lynx_core::song::mixer::RecordSource;
+    let n = song.mixer.size() as i32;
+    let mut path = vec![0u8; n.max(0) as usize];
+    let mut any = false;
+    for t in 1..n {
+        if low_latency_is_live(song, t, armed) {
+            any = true;
+            path[t as usize] = 1;
+            let reach = low_latency_reach_of(song, t);
+            for x in 0..n {
+                path[x as usize] = (path[x as usize] != 0 || reach[x as usize] != 0) as u8;
+            }
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    // what a take holds stays as it is: the inserts an armed insert records keep their slots
+    for &d in armed {
+        if d <= 0 || d >= n {
+            continue;
+        }
+        let source = song.mixer[d as usize].record_source;
+        if source != RecordSource::ExternalInput && source != RecordSource::ExternalAndMixer {
+            path[d as usize] = 0; // tapped after its own slots
+        }
+        if source == RecordSource::ExternalInput {
+            continue; // the device input alone: nothing routed into it is in the take
+        }
+        for x in 1..n {
+            if x != d && path[x as usize] != 0 && low_latency_reach_of(song, x)[d as usize] != 0 {
+                path[x as usize] = 0;
+            }
+        }
+    }
+    if path.iter().any(|&c| c != 0) {
+        path
+    } else {
+        Vec::new()
+    }
+}
+
+/// The slot masks `RackState::buildPdc` makes for "low latency while recording" (round 190aq): on the engine's
+/// live inserts (`low_latency_tracks[t] != 0`), the active slots with a latency are bypassed; the plan below is
+/// made without them. `all_latencies` is `currentLatencies()` made with no slot bypassed yet (the real
+/// latencies, instruments first), `effect_counts[t]` the slot count of insert `t`. Returns the masks and the
+/// bypassed slots' latencies, both empty when nothing is bypassed (the C++ clears both then).
+pub fn low_latency_slot_masks(song: &Song, low_latency_tracks: &[u8], all_latencies: &[i32], instruments: usize, effect_counts: &[usize]) -> (Vec<u32>, Vec<Vec<i32>>) {
+    let mut masks = vec![0u32; effect_counts.len()];
+    let mut saved: Vec<Vec<i32>> = effect_counts.iter().map(|&count| vec![0; count]).collect();
+    let mut any = false;
+    let mut next = instruments;
+    for t in 0..effect_counts.len() {
+        for s in 0..effect_counts[t] {
+            let latency = all_latencies[next];
+            next += 1;
+            if t < low_latency_tracks.len()
+                && low_latency_tracks[t] != 0
+                && s < lynx_core::song::mixer::MAX_EFFECT_SLOTS
+                && latency > 0
+                && t < song.mixer.size()
+                && s < song.mixer[t].effects.size()
+                && song.slot_active_on(&song.mixer[t], &song.mixer[t].effects[s])
+            {
+                masks[t] |= 1u32 << s;
+                saved[t][s] = latency;
+                any = true;
+            }
+        }
+    }
+    if any {
+        (masks, saved)
+    } else {
+        (Vec::new(), Vec::new())
+    }
+}
+
+// --- the renderer's environment switches (RackRenderer.cpp `getenv` reads) ---------------------------------------------
+//\
+// The A/B measurement switches: read once (`static const bool` in the C++), with `atoi` semantics where the C++
+// uses `std::atoi`. Each getter has its pure `_from` half so the law is testable without touching the process env.
+
+/// C `atoi`: leading whitespace and an optional sign, then the longest digit prefix; no digits is 0. (Overflow is
+/// undefined in C; here it saturates at the `i32` ends.)
+pub fn c_atoi(s: &str) -> i32 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let negative = matches!(bytes.get(i), Some(b'-'));
+    if matches!(bytes.get(i), Some(b'-') | Some(b'+')) {
+        i += 1;
+    }
+    let mut value: i64 = 0;
+    let mut any = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        any = true;
+        value = (value * 10 + (bytes[i] - b'0') as i64).min(i32::MAX as i64 + 1);
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    if negative {
+        if value >= i32::MAX as i64 + 1 {
+            i32::MIN
+        } else {
+            -(value as i32)
+        }
+    } else {
+        value.min(i32::MAX as i64) as i32
+    }
+}
+
+/// `getenv(name) == nullptr || std::atoi(getenv(name)) != 0`: unset is on, "0" (or anything `atoi` reads as 0)
+/// is off, every other number is on.
+pub fn env_flag_on(env: Option<&str>) -> bool {
+    env.map_or(true, |e| c_atoi(e) != 0)
+}
+
+/// LYNX_A7=0: the round 190ge dispatch (A/B measurements with one build, as LYNX_TASKGRAPH).
+/// (`adaptiveThreads`, read once.)
+pub fn adaptive_threads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag_on(std::env::var("LYNX_A7").ok().as_deref()))
+}
+
+/// LYNX_TASKGRAPH=0 turns the task graph off (the serial unit order instead). (`taskGraphEnabled`, read once;
+/// the same switch gates `runTaskGraph` and `buildUnitParams`.)
+pub fn task_graph_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag_on(std::env::var("LYNX_TASKGRAPH").ok().as_deref()))
+}
+
+/// LYNX_PARALLEL_KEYSHIFT: "0" prepares the key shifts one by one (A/B and the null test). The C++ reads it on
+/// every `prepareKeyShifts` call and checks only the first character (`off[0] == '0'`; an empty value is not
+/// "0", its first character is the terminator).
+pub fn parallel_keyshift_disabled_from(env: Option<&str>) -> bool {
+    env.is_some_and(|e| e.starts_with('0'))
+}
+
+pub fn parallel_keyshifts() -> bool {
+    !parallel_keyshift_disabled_from(std::env::var("LYNX_PARALLEL_KEYSHIFT").ok().as_deref())
+}
+
+/// LYNX_AUTOTIME_CLOCK=nearest: only the nearest FL tick starts the exact tick clock (round 190tk).
+/// (`nearestOnly` in `planPieces`, read once.)
+pub fn autotime_clock_nearest_from(env: Option<&str>) -> bool {
+    env == Some("nearest")
+}
+
+pub fn autotime_clock_nearest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| autotime_clock_nearest_from(std::env::var("LYNX_AUTOTIME_CLOCK").ok().as_deref()))
+}
+
+/// LYNX_PROFILE_CPU: diagnostics on a busy machine; set (to anything, even "0": the C++ checks presence only)
+/// each unit is measured in its thread's CPU time (renderwav). (`nowNs`, read once.)
+pub fn profile_thread_cpu_from(env: Option<&str>) -> bool {
+    env.is_some()
+}
+
+pub fn profile_thread_cpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| profile_thread_cpu_from(std::env::var("LYNX_PROFILE_CPU").ok().as_deref()))
+}
+
+// --- poly mode (`RackRenderer::polyMode`, `core/ChannelPoly.h` Mode) ---------------------------------------------------
+//
+// (the LYNX Synth plays its own Mono / Porta, the Sampler its own Porta: the layer leaves those to them)
+
+/// What the rack does for a channel's notes (`channelpoly::Mode`): the defaults are the C++ struct's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PolyMode {
+    pub mono: bool,        // the channel's Mono (handled here)
+    pub porta: bool,       // the channel's Porta (handled here)
+    pub porta_beats: f32,
+    pub arpeggiator: bool, // FL: no mono list, no glide with the arpeggiator on
+    pub echo: bool,        // FL: no glide with the echo delay's feedback up
+    pub slides: bool,      // the instrument can move a sounding voice's pitch (`Instrument::slideTo`)
+    pub glides_in: bool,   // the instrument's new voices can glide from another pitch (`Instrument::followsChannelPorta`)
+}
+
+impl Default for PolyMode {
+    fn default() -> Self {
+        Self { mono: false, porta: false, porta_beats: 0.125, arpeggiator: false, echo: false, slides: true, glides_in: true }
+    }
+}
+
+/// `RackRenderer::polyMode`. The two booleans are the instrument's own answers (`followsSlides()` /
+/// `followsChannelPorta()`), which the instrument engines (not this crate) provide.
+pub fn poly_mode(c: &ChannelDef, instrument_follows_slides: bool, instrument_follows_channel_porta: bool) -> PolyMode {
+    use lynx_core::song::InstrumentKind;
+    use lynx_core::song::rackops::{channel_mono, channel_portamento, channel_portamento_beats};
+    PolyMode {
+        mono: c.instrument != InstrumentKind::Synth && channel_mono(c),
+        porta: channel_portamento(c),
+        porta_beats: channel_portamento_beats(c),
+        arpeggiator: c.arp.direction != 0,
+        echo: c.misc.echo.feedback > 0.0,
+        slides: instrument_follows_slides,
+        glides_in: instrument_follows_channel_porta,
+    }
+}
+
+// --- Patcher hosted-plugin tests (`hostsPlugins` / `rebuildsInside`, rounds 190ap / #134) -------------------------
+
+/// Whether a Patcher graph holds a hosted plugin anywhere, nested Patchers included (`hostsPlugins`): such a
+/// Patcher is built from nothing at a new sample rate, because a kept hosted plugin would go on running at the
+/// rate it was made at (issue #134).
+pub fn hosts_plugins(doc: &lynx_core::song::PatcherDoc) -> bool {
+    doc.nodes.iter().any(|n| {
+        if n.generator {
+            n.channel.instrument == InstrumentKind::Plugin
+                || (n.channel.instrument == InstrumentKind::Patcher && hosts_plugins(&n.channel.patcher))
+        } else {
+            n.effect.kind == EffectKind::Plugin
+                || (n.effect.kind == EffectKind::Patcher && hosts_plugins(&n.effect.patcher))
+        }
+    })
+}
+
+/// `rebuilds (factories, ref)`: a plugin the build must create anew (`Factories::rebuildPlugin`), when the app
+/// gave such a factory at all.
+pub fn rebuilds(rebuild_plugin: Option<&dyn Fn(&lynx_core::song::PluginRef) -> bool>, reference: &lynx_core::song::PluginRef) -> bool {
+    rebuild_plugin.is_some_and(|rebuild| rebuild(reference))
+}
+
+/// Whether any hosted plugin inside a Patcher must be created anew (`rebuildsInside`, round 190ap): a plugin
+/// alone, or inside nested Patchers. Without a rebuild factory nothing rebuilds.
+pub fn rebuilds_inside(doc: &lynx_core::song::PatcherDoc, rebuild_plugin: Option<&dyn Fn(&lynx_core::song::PluginRef) -> bool>) -> bool {
+    if rebuild_plugin.is_none() {
+        return false;
+    }
+    doc.nodes.iter().any(|n| {
+        if n.generator {
+            (n.channel.instrument == InstrumentKind::Plugin && rebuilds(rebuild_plugin, &n.channel.plugin))
+                || (n.channel.instrument == InstrumentKind::Patcher && rebuilds_inside(&n.channel.patcher, rebuild_plugin))
+        } else {
+            (n.effect.kind == EffectKind::Plugin && rebuilds(rebuild_plugin, &n.effect.plugin))
+                || (n.effect.kind == EffectKind::Patcher && rebuilds_inside(&n.effect.patcher, rebuild_plugin))
+        }
+    })
+}
+
+// --- meter power / correlation accumulation (`meterPower`) ---------------------------------------------------------
+
+/// Feed a block's power and correlation sums to the meter bank, each only while a reader wants it (`meterPower`).
+/// `l` / `r` hold at least `n` samples, as the C++ pointers do.
+pub fn meter_power(meters: Option<&lynx_core::meters::MeterBank>, track: i32, l: &[f32], r: &[f32], n: usize) {
+    if let Some(meters) = meters {
+        if meters.power_wanted.load(std::sync::atomic::Ordering::Relaxed) {
+            meters.accumulate_power(track, squares_of(&l[..n]), squares_of(&r[..n]), n as i32);
+        }
+        if meters.correlation_wanted.load(std::sync::atomic::Ordering::Relaxed) {
+            meters.accumulate_correlation(track, products_of(&l[..n], &r[..n]), squares_of(&l[..n]), squares_of(&r[..n]));
+        }
+    }
+}
+
+// --- the deferred-stretch request key (`stretchRequestKey` / `stretchDeferrable`, round 190un) ---------------------
+//
+// Local ports of the two small pieces `stretchRequestKey` reads from other core modules, until those modules land
+// in `lynx-core` (the engine's only dependency): `precompute::variantKey` (`core/SamplePrecompute.h`) and
+// `polyedit::stateKey` (`core/PolyEdit.h` / `.cpp`). The `flmslicer::isChannel` / `flmdw::isChannel` tests are the
+// local `flmslicer_is_channel` / `flmdw_is_channel` above.
+
+/// `precompute::variantKey (const SamplerSettings& s, bool wholeRegion)`: what makes two precomputed spans of one
+/// file the same (the stretch cache's key for a stretched span). `std::to_string (double)` is `"%f"`: six decimals.
+pub fn variant_key(s: &lynx_core::song::SamplerSettings, whole_region: bool) -> String {
+    let p = &s.precompute;
+    let mut k = String::new();
+    fn add(k: &mut String, v: f64) {
+        k.push_str(&format!("{v:.6},"));
+    }
+    add(&mut k, if whole_region { 0.0 } else { s.region_start as f64 });
+    add(&mut k, if whole_region { 1.0 } else { s.region_end as f64 });
+    for v in [
+        s.reverse as i32,
+        s.use_loop_points as i32,
+        p.remove_dc as i32,
+        p.normalize as i32,
+        p.reverse_polarity as i32,
+        p.fade_stereo as i32,
+        p.swap_stereo as i32,
+        p.fade_in,
+        p.fade_out,
+        p.crossfade,
+        p.trim,
+        p.ping_pong as i32,
+        p.boost,
+        p.eq,
+        p.ring_mix,
+        p.ring_freq,
+        p.stereo_delay,
+        p.cutoff,
+        p.resonance,
+        p.reverb,
+        p.reverb_type,
+        p.pogo,
+        p.clip as i32,
+    ] {
+        add(&mut k, v as f64);
+    }
+    for &v in &s.fl_channel {
+        add(&mut k, v as f64);
+    }
+    if s.has_loop_override() {
+        // (round 190dh; absent otherwise, so the keys of older spans stay as they were)
+        k.push('L');
+        add(&mut k, s.loop_start as f64);
+        add(&mut k, s.loop_end as f64);
+    }
+    k
+}
+
+/// `polyedit::stateKey (const std::vector<std::uint8_t>& blob)`: "" for no edits, else `"pe"` + the FNV-1a hash of
+/// the blob in hex (`PolyEdit.cpp`'s `fnv`, whose starting value is the C++ code's own).
+pub fn polyedit_state_key(blob: &[u8]) -> String {
+    if blob.is_empty() {
+        return String::new();
+    }
+    let mut h: u64 = 1469598103934665603;
+    for &c in blob {
+        h = (h ^ c as u64).wrapping_mul(1099511628211);
+    }
+    format!("pe{h:016x}")
+}
+
+/// `stretchRequestKey (const ChannelDef& channel, double bpm)`: the key of a deferred stretch render — the sample
+/// path, then everything the stretch depends on (`|%.17g` each) and nothing else (the channel's name, volume…).
+/// Rust's `Display` for `f64` prints the shortest string that round-trips, which separates distinct values the
+/// same way `%.17g` does.
+pub fn stretch_request_key(channel: &ChannelDef, bpm: f64) -> String {
+    let s = &channel.sampler;
+    let mut key = channel.sample_path.clone();
+    let options_key = crate::time_stretch::stretch_options_key(&crate::time_stretch::stretch_options_of(s), s.stretch_method);
+    fn add(key: &mut String, v: f64) {
+        key.push_str(&format!("|{v}"));
+    }
+    add(&mut key, channel.instrument as i32 as f64);
+    add(&mut key, bpm);
+    add(&mut key, s.stretch_beats as f64);
+    add(&mut key, s.stretch_method as i32 as f64);
+    add(&mut key, s.stretch_pitch as f64);
+    add(&mut key, s.warp.len() as f64);
+    for w in &s.warp {
+        add(&mut key, w.seconds);
+        add(&mut key, w.beats);
+    }
+    key.push_str(&options_key);
+    // (the warp modes' every setting, not only those stretchOptionsKey keeps: a key a little too fine only costs a render)
+    let m = &s.warp_modes;
+    for v in [
+        m.warp_law as f64,
+        m.beats_law as f64,
+        m.beats_preserve as f64,
+        m.beats_loop as f64,
+        m.beats_envelope as f64,
+        m.tones_grain as f64,
+        m.texture_grain as f64,
+        m.texture_flux as f64,
+        m.complex_pro as i32 as f64,
+        m.pro_formants as f64,
+        m.pro_envelope as f64,
+    ] {
+        add(&mut key, v);
+    }
+    let mut span = s.clone();
+    if channel.instrument == InstrumentKind::AudioClip {
+        span.region_start = 0.0;
+        span.region_end = 1.0;
+    }
+    key.push('|');
+    key.push_str(&variant_key(&span, channel.instrument == InstrumentKind::AudioClip));
+    if channel.instrument == InstrumentKind::AudioClip {
+        key.push('|');
+        key.push_str(&polyedit_state_key(&channel.poly_edit));
+    }
+    key
+}
+
+/// `stretchDeferrable (const ChannelDef& before, const ChannelDef& now)` (round 190un): whether `now`'s stretch
+/// may render in the background while `before`'s instrument (its own stretch, or none) keeps playing. A
+/// single-file sampler / audio clip with no zones and no FLM module state, whose file and kind did not change.
+pub fn stretch_deferrable(before: &ChannelDef, now: &ChannelDef) -> bool {
+    fn sample_like(c: &ChannelDef) -> bool {
+        (c.instrument == InstrumentKind::Sampler || c.instrument == InstrumentKind::AudioClip)
+            && c.zones.is_empty()
+            && !c.sample_path.is_empty()
+            && !flmslicer_is_channel(c)
+            && !flmdw_is_channel(c)
+    }
+    // (before: its own stretch, or none — keep pitch turned on by Auto-warp or a stretch mode; now: a stretch to render)
+    sample_like(before)
+        && sample_like(now)
+        && now.sampler.keep_pitch
+        && now.sampler.stretch_beats > 0.0
+        && (!before.sampler.keep_pitch || before.sampler.stretch_beats > 0.0)
+        && before.instrument == now.instrument
+        && before.sample_path == now.sample_path
+}

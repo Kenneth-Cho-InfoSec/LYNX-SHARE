@@ -832,6 +832,42 @@ pub fn shift_clips_in_time(playlist: &mut [Clip], selection: &[i32], delta: i64)
     delta
 }
 
+// Playlist › Edit › "Nudge clips with mouse wheel" (Shift+wheel, round 189g; checked in FL 2026: the clips
+// stay, their content moves, "playlist shift clip"): the content of the chosen clips moves `delta` ticks
+// earlier (their offset grows; negative = later), held so that no offset goes below 0. Returns the shift applied.
+pub fn shift_clip_content(playlist: &mut [Clip], clips: &[i32], delta_in: i64) -> i64 {
+    let mut delta = delta_in;
+    for &i in clips {
+        if i >= 0 && (i as usize) < playlist.len() {
+            delta = delta.max(-playlist[i as usize].offset);
+        }
+    }
+    for &i in clips {
+        if i >= 0 && (i as usize) < playlist.len() {
+            playlist[i as usize].offset += delta;
+        }
+    }
+    delta
+}
+
+// Playlist › Edit › Shift up / down (Shift+Up / Shift+Down, round 189e): the selected clips move `tracks`
+// tracks (negative = up), held inside tracks 0..499. Returns the move applied.
+pub fn shift_clips_track(playlist: &mut [Clip], selection: &[i32], tracks_in: i32) -> i32 {
+    let mut tracks = tracks_in;
+    for &i in selection {
+        if i >= 0 && (i as usize) < playlist.len() {
+            let track = playlist[i as usize].track;
+            tracks = tracks.clamp(-track, 499 - track);
+        }
+    }
+    for &i in selection {
+        if i >= 0 && (i as usize) < playlist.len() {
+            playlist[i as usize].track += tracks;
+        }
+    }
+    tracks
+}
+
 // FL's fine step: one pixel's worth of ticks at the current zoom, never less than one tick.
 pub fn pixel_step_ticks(pixels_per_tick: f64) -> i64 {
     if pixels_per_tick > 0.0 { (1.0 / pixels_per_tick).round().max(1.0) as i64 } else { 1 }
@@ -1079,6 +1115,48 @@ mod tests {
         comp[1].fade_curve = 1;
         crossfades_of(&comp, true, &mut fade_in, &mut fade_out);
         assert_eq!(fade_out[0], 0);
+    }
+
+    fn shifted_clip(track: i32, start: i64, length: i64) -> Clip {
+        Clip { track, start, length, ..Default::default() }
+    }
+
+    #[test]
+    fn playlist189e_shift_clips_track_held_in_range() {
+        // From tests/Playlist189eTests.inc + tests/PlaylistKeys190agTests.inc.
+        let mut clips = vec![shifted_clip(0, 96, 100), shifted_clip(3, 400, 100), shifted_clip(5, 0, 100)];
+        assert_eq!(shift_clips_track(&mut clips, &[0, 1], 1), 1);
+        assert_eq!((clips[0].track, clips[1].track, clips[2].track), (1, 4, 5));
+        assert_eq!(shift_clips_track(&mut clips, &[0, 1], -3), -1);
+        assert_eq!((clips[0].track, clips[1].track), (0, 3)); // (not above track 0)
+        clips[2].track = 499;
+        assert_eq!(shift_clips_track(&mut clips, &[2], 1), 0);
+        assert_eq!(clips[2].track, 499);
+        // the selection stops together at the first and last track (190ag)
+        let mut clips = vec![shifted_clip(0, 0, 96), shifted_clip(2, 0, 96), shifted_clip(498, 0, 96)];
+        assert_eq!(shift_clips_track(&mut clips, &[0, 1], -1), 0);
+        assert_eq!((clips[0].track, clips[1].track), (0, 2));
+        assert_eq!(shift_clips_track(&mut clips, &[1], -1), -1);
+        assert_eq!(clips[1].track, 1);
+        assert_eq!(shift_clips_track(&mut clips, &[1, 2], 1), 1);
+        assert_eq!((clips[1].track, clips[2].track), (2, 499));
+        assert_eq!(shift_clips_track(&mut clips, &[1, 2], 1), 0);
+        assert_eq!((clips[1].track, clips[2].track), (2, 499));
+        assert!(clips.iter().all(|c| c.start == 0)); // a track shift never touches the time position
+    }
+
+    #[test]
+    fn playlist189g_wheel_nudge_shifts_the_content_not_the_clip() {
+        // From tests/Playlist189gTests.inc.
+        let mut clips = vec![shifted_clip(0, 384, 384), shifted_clip(0, 768, 384), shifted_clip(0, 0, 96)];
+        clips[0].offset = 10;
+        clips[1].offset = 50;
+        // up: the content moves earlier, the clips stay
+        assert_eq!(shift_clip_content(&mut clips, &[0, 1], 35), 35);
+        assert_eq!((clips[0].offset, clips[1].offset, clips[0].start, clips[1].start, clips[2].offset), (45, 85, 384, 768, 0));
+        // down: held at the first offset reaching 0
+        assert_eq!(shift_clip_content(&mut clips, &[0, 1], -100), -45);
+        assert_eq!((clips[0].offset, clips[1].offset), (0, 40));
     }
 
     #[test]

@@ -16,3 +16,5 @@ lynx-fx = { workspace = true }
 lynx-dsp-e = { workspace = true }
 lynx-engine-e = { workspace = true }
 lynx-core-h = { workspace = true }
+lynx-ui-b = { workspace = true }
+lynx-ui-d = { workspace = true }

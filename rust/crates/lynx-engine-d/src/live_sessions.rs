@@ -9,10 +9,15 @@
 //! `juce::Time` itself).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::json::Json;
-use crate::live_session::{clean_chat, follow, follow_default, FollowAction, HostTransport, Key, Permissions, CHAT_KEEP};
+use crate::live_session::{
+    clean_chat, copy_kept_local, follow, follow_default, kept_local_changes,
+    plugins_of_channel, plugins_of_mixer, to_render, Commit, FollowAction, HostTransport,
+    KeptLocal, Key, Kind, Patch, Permissions, Proposal, CHAT_KEEP,
+};
+use lynx_core::song::Song;
 use lynx_core::song::project::session::HOST_TAG;
 
 /// Where a session is (the C++ `LiveSessionManager::State`).
@@ -160,6 +165,791 @@ pub fn keys_from_value(v: &Json) -> BTreeSet<Key> {
         }
     }
     out
+}
+
+/// A `juce::var`'s `toString()` for the scalar shapes a wire reader meets: the string itself,
+/// a number's text, `true`/`false`; anything else (a missing value included) is empty.
+fn var_text(v: Option<&Json>) -> String {
+    match v {
+        Some(Json::String(s)) => s.clone(),
+        Some(other @ Json::Number(_)) => other.to_text(),
+        Some(Json::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn bool_at(j: &Json, name: &str) -> bool {
+    j.get(name).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// A participant's permissions on the wire (`permsToVar`): what they may do, and whether they
+/// keep their own settings when they merge a part.
+pub fn perms_to_value(p: &Permissions, keep_full: bool) -> Json {
+    let mut o = Json::object();
+    o.set("editEverything", Json::Bool(p.edit_everything));
+    o.set("listener", Json::Bool(p.listener));
+    o.set("settings", Json::Bool(p.settings));
+    o.set("keepFull", Json::Bool(keep_full));
+    o
+}
+
+/// The inverse read (the `onSnapshot` / guest-journal / welcome reads): a missing or non-bool
+/// field is `false`, as a JUCE `(bool) var` read of an absent key is.
+pub fn perms_from_value(v: &Json) -> (Permissions, bool) {
+    (
+        Permissions {
+            edit_everything: bool_at(v, "editEverything"),
+            listener: bool_at(v, "listener"),
+            settings: bool_at(v, "settings"),
+        },
+        bool_at(v, "keepFull"),
+    )
+}
+
+/// A patch on the wire (`patchToVar`): the changed and removed keys, and -- when anything
+/// changed -- the carrier song as project JSON text. `song_to_json` is the caller's
+/// `ProjectFile::toJson`; it is not called for a removals-only patch.
+pub fn patch_to_value(patch: &Patch, song_to_json: &dyn Fn(&Song) -> String) -> Json {
+    let mut o = Json::object();
+    o.set(
+        "set",
+        Json::Array(patch.changed.iter().map(|k| Json::String(k.to_wire())).collect()),
+    );
+    o.set(
+        "del",
+        Json::Array(patch.removed.iter().map(|k| Json::String(k.to_wire())).collect()),
+    );
+    if !patch.changed.is_empty() {
+        o.set("song", Json::String(song_to_json(&patch.carrier)));
+    }
+    o
+}
+
+/// The wire back to a patch (`patchFromVar`): unrecognised keys are skipped, and a carrier
+/// that does not load clears the changed list (a damaged carrier changes nothing) while the
+/// removals stand. `song_from_json` is the caller's `ProjectFile::fromJson`.
+pub fn patch_from_value(v: &Json, song_from_json: &dyn Fn(&str) -> Option<Song>) -> Patch {
+    let mut patch = Patch::default();
+    let keys = |name: &str, out: &mut Vec<Key>| {
+        if let Some(items) = v.get(name).and_then(|l| l.as_array()) {
+            for item in items {
+                if let Some(k) = Key::from_wire(&var_text(Some(item))) {
+                    out.push(k);
+                }
+            }
+        }
+    };
+    keys("set", &mut patch.changed);
+    keys("del", &mut patch.removed);
+    if !patch.changed.is_empty() {
+        match song_from_json(&var_text(v.get("song"))) {
+            Some(song) => patch.carrier = song,
+            None => patch.changed.clear(),
+        }
+    }
+    patch
+}
+
+/// A patch there and back (`roundTrip`): what every peer receives is what the host applies.
+pub fn patch_round_trip(
+    patch: &Patch,
+    song_to_json: &dyn Fn(&Song) -> String,
+    song_from_json: &dyn Fn(&str) -> Option<Song>,
+) -> Patch {
+    patch_from_value(&patch_to_value(patch, song_to_json), song_from_json)
+}
+
+/// A commit on the wire (`commitToVar`): the carrier's sample paths are tokenised first
+/// (`tokenize` is the caller's), so no participant's paths leak. Numbers ride this crate's
+/// JSON model (`f64`), as the journal reads do.
+pub fn commit_to_value(
+    c: &Commit,
+    song_to_json: &dyn Fn(&Song) -> String,
+    tokenize: &dyn Fn(&mut Song),
+) -> Json {
+    let mut patch = c.patch.clone();
+    tokenize(&mut patch.carrier);
+    let mut m = Json::object();
+    m.set("type", Json::String("commit".into()));
+    m.set("rev", Json::Number(c.rev as f64));
+    m.set("origin", Json::Number(c.origin as f64));
+    m.set("seq", Json::Number(c.seq as f64));
+    m.set("patch", patch_to_value(&patch, song_to_json));
+    m.set(
+        "rejected",
+        Json::Array(c.rejected.iter().map(|k| Json::String(k.to_wire())).collect()),
+    );
+    m.set("reason", Json::String(c.reason.clone()));
+    m
+}
+
+/// The wire back to a commit (`commitFromVar`): the carrier is detokenised for the sender
+/// (`detokenize` is the caller's) and the rejected keys are the ones that still read as keys.
+pub fn commit_from_value(
+    v: &Json,
+    from_peer: i32,
+    song_from_json: &dyn Fn(&str) -> Option<Song>,
+    detokenize: &dyn Fn(&mut Song, i32),
+) -> Commit {
+    let mut c = Commit::default();
+    c.rev = number_at(v, "rev") as i64 as u64;
+    c.origin = number_at(v, "origin") as i32 as u32;
+    c.seq = number_at(v, "seq") as i64 as u32;
+    c.patch = patch_from_value(v.get("patch").unwrap_or(&Json::Null), song_from_json);
+    detokenize(&mut c.patch.carrier, from_peer);
+    if let Some(items) = v.get("rejected").and_then(|a| a.as_array()) {
+        for item in items {
+            if let Some(k) = Key::from_wire(&var_text(Some(item))) {
+                c.rejected.push(k);
+            }
+        }
+    }
+    c.reason = var_text(v.get("reason"));
+    c
+}
+
+/// The token a sender's sample path travels as (`tokenPrefix` in the C++).
+pub const TOKEN_PREFIX: &str = "lynx-media:";
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn is_child_of(path: &Path, root: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+/// The sha a referenced path already carries: its file name without extension, when the file
+/// sits in the session media folder under a sha name (received, or still arriving -- it was
+/// checked against this hash). Shared by `tokenize` and `digest`.
+fn carried_sha(path: &Path, media_folder: &Path) -> Option<String> {
+    if !is_child_of(path, media_folder) {
+        return None;
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    is_sha(&stem).then_some(stem)
+}
+
+/// What `tokenize` builds from a song's referenced samples: each path's token
+/// (`lynx-media:<sha>/<file name>`; a path whose bytes cannot be hashed here gets none and
+/// keeps its path) and the `sha -> our file` map of the media this computer may serve.
+/// `sha_of` is the caller's cached `shaOf`. The caller applies the tokens with its
+/// `applyRelocations`.
+pub fn token_map(
+    referenced: &[String],
+    media_folder: &Path,
+    sha_of: &dyn Fn(&Path) -> String,
+) -> (BTreeMap<String, String>, BTreeMap<String, PathBuf>) {
+    let mut tokens = BTreeMap::new();
+    let mut served = BTreeMap::new();
+    for path in referenced {
+        let f = Path::new(path);
+        let sha = match carried_sha(f, media_folder) {
+            Some(sha) => sha,
+            None if f.is_file() => sha_of(f),
+            None => String::new(),
+        };
+        if sha.is_empty() {
+            continue;
+        }
+        if f.is_file() {
+            served.insert(sha.clone(), f.to_path_buf());
+        }
+        tokens.insert(path.clone(), format!("{TOKEN_PREFIX}{sha}/{}", file_name_of(f)));
+    }
+    (tokens, served)
+}
+
+/// What `detokenize` makes of a received song's paths before its confinement pass: for every
+/// `lynx-media:<sha>/<name>` path, where the bytes belong (`<media folder>/<sha><ext>`) and
+/// the name that sha arrived under. A token whose sha is not 64 lower-case hex digits is not
+/// a token (confine deals with it). The C++ substrings are by character; short ones clamp.
+pub fn detokenize_places(
+    referenced: &[String],
+    media_folder: &Path,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut places = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for path in referenced {
+        let Some(rest) = path.strip_prefix(TOKEN_PREFIX) else { continue };
+        let sha: String = rest.chars().take(64).collect();
+        if !is_sha(&sha) {
+            continue;
+        }
+        let name: String = rest.chars().skip(65).collect();
+        names.insert(sha.clone(), name.clone());
+        let placed = media_folder.join(format!("{sha}{}", safe_extension(&name)));
+        places.insert(path.clone(), placed.to_string_lossy().into_owned());
+    }
+    (places, names)
+}
+
+/// The fingerprint of the confirmed state (`digest`): hash every referenced sample (a
+/// missing one by the name it is missing under), relocate the paths to those tokens, zero
+/// this computer's participant tag, diff against the empty song and hash the patch's wire
+/// text -- its first 16 hex digits at the revision. `None` (no replica/authority) or a song
+/// whose samples are not all hashed yet (`ensure_hashed` false) gives an empty digest.
+/// `patch_text` is the caller's JSON writer over the patch wire form (the C++ writes it
+/// pretty-printed); `song_to_json` is its project serializer for the carrier.
+pub fn digest(
+    confirmed: Option<&Song>,
+    revision: u64,
+    media_folder: &Path,
+    referenced_samples: &dyn Fn(&Song) -> Vec<String>,
+    apply_relocations: &dyn Fn(&mut Song, &BTreeMap<String, String>),
+    sha_of: &dyn Fn(&Path) -> String,
+    ensure_hashed: &dyn Fn(&Song) -> bool,
+    song_to_json: &dyn Fn(&Song) -> String,
+    patch_text: &dyn Fn(&Json) -> String,
+) -> String {
+    let Some(confirmed) = confirmed else { return String::new() };
+    if !ensure_hashed(confirmed) {
+        return String::new();
+    }
+    let mut song = confirmed.clone();
+    let mut tokens = BTreeMap::new();
+    for path in referenced_samples(&song) {
+        let f = Path::new(&path);
+        let sha = match carried_sha(f, media_folder) {
+            Some(sha) => sha,
+            None if f.is_file() => sha_of(f),
+            None => String::new(),
+        };
+        let token = if sha.is_empty() {
+            format!("{TOKEN_PREFIX}missing/{}", file_name_of(f))
+        } else {
+            format!("{TOKEN_PREFIX}{sha}")
+        };
+        tokens.insert(path, token);
+    }
+    apply_relocations(&mut song, &tokens);
+    song.session.me = 0;
+    let mut all = crate::live_session::diff(&Song::default(), &song, None);
+    all.carrier.session.me = 0;
+    let text = patch_text(&patch_to_value(&all, song_to_json));
+    let hex = crate::remote_auth::sha256_hex(text.as_bytes());
+    format!("{}@{revision}", &hex[..16])
+}
+
+/// Whether any clip list references `automation` (an automation clip), over the Playlist, the
+/// stored arrangements', the clip grid's and the inactive track versions' lists
+/// (`Song::forEachClipList` with `hasClips`, `core/StandIns.cpp`).
+pub fn has_clips(song: &Song, automation: i32) -> bool {
+    let is_hit = |c: &lynx_core::song::Clip| {
+        c.kind == lynx_core::song::ClipKind::Automation && c.automation == automation
+    };
+    if song.playlist.iter().any(is_hit) {
+        return true;
+    }
+    for (i, a) in song.arrangements.iter().enumerate() {
+        if i as i32 != song.current_arrangement && a.clips.iter().any(is_hit) {
+            return true;
+        }
+    }
+    if let Some(grid) = &song.clip_grid {
+        if grid.clips.iter().any(is_hit) {
+            return true;
+        }
+    }
+    for t in &song.playlist_tracks {
+        for (v, version) in t.versions.iter().enumerate() {
+            if v as i32 != t.active_version && version.clips.iter().any(is_hit) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a channel's stand-in must be a timeline stem (`standins::needsTimeline`): a tempo or
+/// channel-parameter automation the channel plays through a clip drives it live, so pattern
+/// stems would miss what the clip does to the channel.
+pub fn needs_timeline(song: &Song, channel: i32) -> bool {
+    for a in 0..song.automations.size() {
+        let t = song.automations[a].target;
+        if (t.kind == lynx_core::song::AutomationTargetKind::Tempo
+            || (t.kind == lynx_core::song::AutomationTargetKind::ChannelParam && t.index == channel))
+            && has_clips(song, a as i32)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// What one `updateNeeds` pass decided (the message, when there is one, already built).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NeedsAction {
+    /// Nothing to send (throttled, unchanged, or no live route to the host).
+    None,
+    /// Host: broadcast this `needs` message to the guests.
+    Broadcast(Json),
+    /// Guest: send this `need` message to the host peer.
+    ToHost(i32, Json),
+}
+
+/// The `myNeed` / `allNeed` bookkeeping of `updateNeeds` / `broadcastNeeds`: at most one pass
+/// per 500 ms and only when the song changed, the host unions every accepted peer's need.
+#[derive(Clone, Debug, Default)]
+pub struct NeedsTracker {
+    need_stamp: u64,
+    last_need_ms: i64,
+    my_need: BTreeSet<Key>,
+    all_need: BTreeSet<Key>,
+}
+
+impl NeedsTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn my_need(&self) -> &BTreeSet<Key> {
+        &self.my_need
+    }
+
+    pub fn all_need(&self) -> &BTreeSet<Key> {
+        &self.all_need
+    }
+
+    /// One pass: `need` is this computer's freshly computed unplayable set, `peer_needs` the
+    /// accepted peers' sets (the host's union; a guest's are ignored).
+    pub fn update(
+        &mut self,
+        now_ms: i64,
+        song_stamp: u64,
+        need: BTreeSet<Key>,
+        host: bool,
+        host_peer: i32,
+        live: bool,
+        peer_needs: &[BTreeSet<Key>],
+    ) -> NeedsAction {
+        if song_stamp == self.need_stamp || now_ms - self.last_need_ms < 500 {
+            return NeedsAction::None;
+        }
+        self.last_need_ms = now_ms;
+        self.need_stamp = song_stamp;
+        if need == self.my_need {
+            return NeedsAction::None;
+        }
+        self.my_need = need;
+        if host {
+            return match self.broadcast(peer_needs) {
+                Some(m) => NeedsAction::Broadcast(m),
+                None => NeedsAction::None,
+            };
+        }
+        if host_peer != 0 && live {
+            let mut m = Json::object();
+            m.set("type", Json::String("need".into()));
+            m.set("keys", keys_to_value(&self.my_need));
+            return NeedsAction::ToHost(host_peer, m);
+        }
+        NeedsAction::None
+    }
+
+    /// The host's union (`broadcastNeeds`): `None` when the union is what the guests were last told.
+    fn broadcast(&mut self, peer_needs: &[BTreeSet<Key>]) -> Option<Json> {
+        let mut all = self.my_need.clone();
+        for need in peer_needs {
+            all.extend(need.iter().copied());
+        }
+        if all == self.all_need {
+            return None;
+        }
+        self.all_need = all;
+        let mut m = Json::object();
+        m.set("type", Json::String("needs".into()));
+        m.set("keys", keys_to_value(&self.all_need));
+        Some(m)
+    }
+}
+
+/// The people list as wire objects and its change digest (`sendPeople`): the tag, name and
+/// flags of each, the playhead position while playing bucketed by 96 ticks (a beat), and the
+/// permissions letters. The host is first; the caller sorts the rest by tag.
+pub fn people_wire(list: &[Person]) -> (Vec<Json>, String) {
+    let mut out = Vec::with_capacity(list.len());
+    let mut digest = String::new();
+    for p in list {
+        let mut o = Json::object();
+        o.set("tag", Json::Number(p.tag as f64));
+        o.set("name", Json::String(p.name.clone()));
+        o.set("colour", Json::Number(p.colour as f64));
+        o.set("host", Json::Bool(p.host));
+        o.set("online", Json::Bool(p.online));
+        o.set("playing", Json::Bool(p.playing));
+        o.set("recording", Json::Bool(p.recording));
+        o.set("pos", Json::Number(p.position.round()));
+        out.push(o);
+        digest.push_str(&p.tag.to_string());
+        digest.push_str(&p.name);
+        if p.online { digest.push('o'); }
+        if p.playing { digest.push('p'); }
+        if p.recording { digest.push('r'); }
+        if p.playing { digest.push_str(&((p.position / 96.0) as i64).to_string()); }
+        if p.permissions.edit_everything { digest.push('E'); }
+        if p.permissions.listener { digest.push('L'); }
+        if p.permissions.settings { digest.push('S'); }
+        if p.keep_full { digest.push('K'); }
+        digest.push(';');
+    }
+    (out, digest)
+}
+
+/// `sendPeople`'s send suppression: an unchanged list is re-sent at most every 5 s (a forced
+/// send always goes), and `onChange` fires only when the list itself changed.
+#[derive(Clone, Debug, Default)]
+pub struct PeopleBroadcaster {
+    last_digest: String,
+    last_ms: i64,
+    people: Vec<Person>,
+}
+
+impl PeopleBroadcaster {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn people(&self) -> &[Person] {
+        &self.people
+    }
+
+    /// Builds the list (host first, the rest by tag), keeps it, and returns the `people`
+    /// message plus whether the list changed -- or `None` when suppressed (or not the host
+    /// with an authority, in which case nothing is kept either).
+    pub fn update(
+        &mut self,
+        mut list: Vec<Person>,
+        force: bool,
+        now_ms: i64,
+        host: bool,
+        has_authority: bool,
+    ) -> Option<(Json, bool)> {
+        if !host || !has_authority {
+            return None;
+        }
+        if list.len() > 1 {
+            list[1..].sort_by(|a, b| a.tag.cmp(&b.tag));
+        }
+        let (wire, digest) = people_wire(&list);
+        self.people = list;
+        if !force && digest == self.last_digest && now_ms - self.last_ms < 5000 {
+            return None;
+        }
+        let changed = digest != self.last_digest;
+        self.last_digest = digest;
+        self.last_ms = now_ms;
+        let mut m = Json::object();
+        m.set("type", Json::String("people".into()));
+        m.set("list", Json::Array(wire));
+        Some((m, changed))
+    }
+}
+
+/// The rate live stand-ins render at (32-bit float WAV at 44.1 kHz) and how long after a
+/// part's last local change they render (`standInRate`, `Options::standInDelayMs`).
+pub const STAND_IN_RATE: f64 = 44100.0;
+pub const STAND_IN_DELAY_MS: i64 = 2000;
+
+/// `maybeRenderStandIns`'s gates: at most one check per 500 ms, never while rendering, not
+/// live, or with nothing needed -- and then only when this computer neither plays nor records
+/// and the last local change has settled for `delay_ms`. A passed first gate stamps the check
+/// time even when the second gate then refuses, as in the C++.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderGate {
+    last_check_ms: i64,
+}
+
+impl RenderGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn due(
+        &mut self,
+        rendering: bool,
+        has_renderer: bool,
+        live: bool,
+        need_empty: bool,
+        now_ms: i64,
+        playing: bool,
+        recording: bool,
+        last_local_change_ms: i64,
+        delay_ms: i64,
+    ) -> bool {
+        if rendering || !has_renderer || !live || need_empty || now_ms - self.last_check_ms < 500 {
+            return false;
+        }
+        self.last_check_ms = now_ms;
+        !(playing || recording || now_ms - last_local_change_ms < delay_ms)
+    }
+}
+
+/// The renders `maybeRenderStandIns` would post: for every needed part this computer renders
+/// (`live_session::to_render`), its render item and source signature -- a channel's timeline
+/// hash, or the `;`-joined hashes of the patterns it plays in; an insert's timeline hash.
+/// A channel with no notes anywhere and no stand-ins yet is skipped, as is a part whose
+/// signature is already rendered. `source_hash` binds the rate and the project serializer
+/// (the C++ `sessionpack::sourceHash` at `STAND_IN_RATE`). The caller posts the renders and
+/// records the signatures (on failure too: not again and again, at the next change).
+pub fn render_plan(
+    song: &Song,
+    needed: &BTreeSet<Key>,
+    me: u32,
+    missing: &dyn Fn(&lynx_core::song::PluginRef) -> bool,
+    source_hash: &dyn Fn(&Song, bool, i32, i32) -> String,
+    rendered_sig: &BTreeMap<Key, String>,
+) -> Vec<(Key, String, crate::session_pack::RenderItem)> {
+    let keys = to_render(song, needed, me, missing);
+    let mut out = Vec::new();
+    for k in keys {
+        let (item, sig, refs_names) = match k.kind {
+            Kind::Channel => {
+                let Some(index) = song.channels.iter().position(|c| c.uid == k.a) else { continue };
+                let c = &song.channels[index];
+                let timeline = needs_timeline(song, index as i32);
+                let sig = if timeline {
+                    source_hash(song, false, index as i32, -1)
+                } else {
+                    let mut sig = String::new();
+                    for (p, pat) in song.patterns.iter().enumerate() {
+                        if pat.notes.iter().any(|n| n.channel == index as i32) {
+                            sig.push_str(&source_hash(song, false, index as i32, p as i32));
+                            sig.push(';');
+                        }
+                    }
+                    sig
+                };
+                if sig.is_empty() && c.stand_ins.is_empty() {
+                    continue; // (no notes anywhere: nothing to play)
+                }
+                let mut refs = Vec::new();
+                plugins_of_channel(c, &mut refs);
+                (
+                    crate::session_pack::RenderItem {
+                        insert: false,
+                        index,
+                        timeline,
+                        name: c.name.clone(),
+                        plugins: String::new(),
+                    },
+                    sig,
+                    refs,
+                )
+            }
+            Kind::Insert => {
+                let t = k.a as i64;
+                if t <= 0 || t as usize >= song.mixer.size() {
+                    continue; // (the C++ indexes unchecked; an out-of-range key renders nothing)
+                }
+                let track = &song.mixer[t as usize];
+                let sig = source_hash(song, true, t as i32, -1);
+                let mut refs = Vec::new();
+                plugins_of_mixer(track, &mut refs);
+                (
+                    crate::session_pack::RenderItem {
+                        insert: true,
+                        index: t as usize,
+                        timeline: true,
+                        name: if track.name.is_empty() {
+                            format!("Insert {t}")
+                        } else {
+                            track.name.clone()
+                        },
+                        plugins: String::new(),
+                    },
+                    sig,
+                    refs,
+                )
+            }
+            _ => continue,
+        };
+        if rendered_sig.get(&k) == Some(&sig) {
+            continue;
+        }
+        let mut item = item;
+        let mut names: Vec<String> = Vec::new();
+        for r in refs_names {
+            if !names.contains(&r.name) {
+                names.push(r.name.clone());
+            }
+        }
+        item.plugins = names.join(", ");
+        out.push((k, sig, item));
+    }
+    out
+}
+
+/// The guest presence digest (`sendPresence`): playing / recording letters and the playhead
+/// bucketed by 96 ticks while playing.
+pub fn presence_digest(playing: bool, recording: bool, position: f64) -> String {
+    let mut d = String::new();
+    if playing { d.push('p'); }
+    if playing && recording { d.push('r'); }
+    if playing { d.push_str(&((position / 96.0) as i64).to_string()); }
+    d
+}
+
+/// A guest's presence sends (`sendPresence`): an unchanged digest is re-sent at most every 5 s.
+/// (The C++ shares the 5 s slot with `sendPeople`'s; a guest never sends people, so a slot of
+/// its own is the same behaviour.)
+#[derive(Clone, Debug, Default)]
+pub struct PresenceTracker {
+    last_digest: String,
+    last_ms: i64,
+}
+
+impl PresenceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The `presence` message to send the host, or `None` when the digest is unchanged and
+    /// fresh. `recording` is the raw recording state; only playing counts.
+    pub fn update(&mut self, playing: bool, recording: bool, position: f64, now_ms: i64) -> Option<Json> {
+        let recording = playing && recording;
+        let digest = presence_digest(playing, recording, position);
+        if digest == self.last_digest && now_ms - self.last_ms < 5000 {
+            return None;
+        }
+        self.last_digest = digest;
+        self.last_ms = now_ms;
+        let mut m = Json::object();
+        m.set("type", Json::String("presence".into()));
+        m.set("playing", Json::Bool(playing));
+        m.set("recording", Json::Bool(recording));
+        m.set("pos", Json::Number(position.round()));
+        Some(m)
+    }
+}
+
+/// `pollLocal`'s guards and stamps: a local edit is taken only when the song changed since the
+/// last poll, a guest has a live host to send to, and every sample it points at is hashed.
+/// Taking an edit stamps it and the local-change time (for the stand-in debounce).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollTracker {
+    last_stamp: u64,
+    last_local_change_ms: i64,
+}
+
+impl PollTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_stamp(&self) -> u64 {
+        self.last_stamp
+    }
+
+    pub fn last_local_change_ms(&self) -> i64 {
+        self.last_local_change_ms
+    }
+
+    /// Whether the edited song should now be polled (and stamps it when it should).
+    pub fn take(
+        &mut self,
+        now_ms: i64,
+        song_stamp: u64,
+        has_replica: bool,
+        host: bool,
+        host_peer: i32,
+        live: bool,
+        hashed: bool,
+    ) -> bool {
+        if !has_replica || song_stamp == self.last_stamp {
+            return false;
+        }
+        if !host && (host_peer == 0 || !live) {
+            return false; // (no host to send it to: it waits, nothing is lost)
+        }
+        if !hashed {
+            return false;
+        }
+        self.last_stamp = song_stamp;
+        self.last_local_change_ms = now_ms;
+        true
+    }
+}
+
+/// `noteKeptLocal`: the first sight of the song is remembered silently; after that, every
+/// kept-local item that changed is reported once (by the caller's hint), never twice.
+#[derive(Clone, Default)]
+pub struct KeptLocalNotifier {
+    seen: Option<Song>,
+    hinted: Vec<KeptLocal>,
+}
+
+impl KeptLocalNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The items to hint about now (empty on the first sight and when nothing new changed).
+    pub fn observe(&mut self, now: &Song) -> Vec<KeptLocal> {
+        let Some(seen) = &mut self.seen else {
+            let mut copy = Song::default();
+            copy_kept_local(now, &mut copy);
+            self.seen = Some(copy);
+            return Vec::new();
+        };
+        let changed = kept_local_changes(seen, now);
+        let fresh: Vec<KeptLocal> = changed.iter().copied()
+            .filter(|item| !self.hinted.contains(item)).collect();
+        self.hinted.extend(fresh.iter().copied());
+        copy_kept_local(now, seen);
+        fresh
+    }
+}
+
+/// The hint for an undone own edit (`applyUpdate`): the conflict and rate reasons have their
+/// own texts; otherwise the owner is named, or the host, when the owner is nobody here.
+/// `what` is the caller's `describe` of the first rejected key, `owner_name` its `nameOf`.
+pub fn rejection_hint(reason: &str, owner: u32, me: u32, what: &str, owner_name: &dyn Fn(u32) -> String) -> String {
+    if reason == "conflict" {
+        format!("{what} was changed by someone else at the same time: their change was kept")
+    } else if reason == "rate" {
+        "Too many parameter changes at once: the last ones were undone".to_string()
+    } else if owner != 0 && owner != me {
+        format!("{} belongs to {}: your change was undone", what, owner_name(owner))
+    } else {
+        format!("{what} can only be changed by the host: your change was undone")
+    }
+}
+
+/// Who receives a commit (`broadcastCommit`): every accepted peer, and -- for an empty patch
+/// (everything rejected) -- only the origin, whose edits were undone.
+pub fn commit_recipients<'a>(peers: impl Iterator<Item = (i32, bool, u32)>, commit: &Commit) -> Vec<i32> {
+    peers.filter(|(_, accepted, tag)| *accepted && (!commit.patch.empty() || commit.origin == *tag))
+        .map(|(peer, _, _)| peer).collect()
+}
+
+/// A guest's proposal off the wire (`onPropose`'s read): its seq, the revision it was based
+/// on, and the patch with its carrier detokenised for the sender (`detokenize` is the caller's).
+pub fn proposal_from_value(
+    v: &Json,
+    from_peer: i32,
+    song_from_json: &dyn Fn(&str) -> Option<Song>,
+    detokenize: &dyn Fn(&mut Song, i32),
+) -> Proposal {
+    let mut p = Proposal::default();
+    p.seq = number_at(v, "seq") as i64 as u32;
+    p.base_rev = number_at(v, "base") as i64 as u64;
+    p.patch = patch_from_value(v.get("patch").unwrap_or(&Json::Null), song_from_json);
+    detokenize(&mut p.patch.carrier, from_peer);
+    p
+}
+
+/// The refusal broadcast when a proposal is not admitted at all (`onPropose`'s rate path):
+/// the host revision stands, every key of the patch is rejected, the reason is `rate`.
+pub fn rate_refused_commit(revision: u64, origin: u32, seq: u32, patch: &Patch) -> Commit {
+    Commit {
+        rev: revision,
+        origin,
+        seq,
+        patch: Patch::default(),
+        rejected: patch.keys(),
+        reason: "rate".into(),
+    }
 }
 
 /// How long the relay keeps a room after its last connection; an older journal is not offered.
@@ -1312,6 +2102,460 @@ mod tests {
         let other = crate::live_crypto::Invite { room: "2syq75e66u".into(), ..next.clone() };
         assert_eq!(rekey_accept(&crate::live_crypto::format_code(&other), &current), None, "another room");
         assert_eq!(rekey_accept("nope", &current), None);
+    }
+
+    #[test]
+    fn patch_and_commit_wire_forms_round_trip() {
+        use crate::live_session::{Commit, Kind, Patch};
+        // the fake project serializer: the carrier's bpm is the whole "document"
+        let to_json = |song: &Song| format!("bpm={}", song.bpm);
+        let from_json = |text: &str| -> Option<Song> {
+            let mut song = Song::default();
+            song.bpm = text.strip_prefix("bpm=")?.parse().ok()?;
+            Some(song)
+        };
+        let mut carrier = Song::default();
+        carrier.bpm = 132.0;
+        let patch = Patch {
+            changed: vec![Key::new(Kind::Channel, 0x1000_0003, 0), Key::new(Kind::Globals, 0, 0)],
+            removed: vec![Key::new(Kind::Clip, 0x2000_0005, 0)],
+            carrier: carrier.clone(),
+        };
+        let wire = patch_to_value(&patch, &to_json);
+        assert_eq!(wire.get("set").unwrap().as_array().unwrap().len(), 2);
+        assert_eq!(wire.get("song").and_then(|v| v.as_str()), Some("bpm=132"));
+        let back = patch_from_value(&wire, &from_json);
+        assert_eq!(back.changed, patch.changed);
+        assert_eq!(back.removed, patch.removed);
+        assert_eq!(back.carrier.bpm, 132.0);
+        // a removals-only patch carries no song, and reading it never loads one
+        let removals = Patch { removed: patch.removed.clone(), ..Patch::default() };
+        let wire = patch_to_value(&removals, &to_json);
+        assert!(wire.get("song").is_none());
+        let calls = std::cell::Cell::new(0);
+        let counting = |text: &str| {
+            calls.set(calls.get() + 1);
+            from_json(text)
+        };
+        let back = patch_from_value(&wire, &counting);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(back.removed, patch.removed);
+        assert!(back.changed.is_empty());
+        // a damaged carrier changes nothing, but the removals stand
+        let mut damaged = patch_to_value(&patch, &to_json);
+        damaged.set("song", Json::String("not a project".into()));
+        let back = patch_from_value(&damaged, &from_json);
+        assert!(back.changed.is_empty(), "a damaged carrier changes nothing");
+        assert_eq!(back.removed, patch.removed);
+        // junk keys are skipped, on both lists
+        let mut junk = patch_to_value(&patch, &to_json);
+        if let Some(Json::Array(items)) = junk.get_mut("set") {
+            items.push(Json::String("junk".into()));
+            items.push(Json::Number(7.0));
+        }
+        assert_eq!(patch_from_value(&junk, &from_json).changed, patch.changed);
+        // roundTrip is the same there-and-back
+        let rt = patch_round_trip(&patch, &to_json, &from_json);
+        assert_eq!((rt.changed.clone(), rt.removed.clone()), (patch.changed.clone(), patch.removed.clone()));
+        assert_eq!(rt.carrier.bpm, 132.0);
+
+        // a commit: tokenize runs on a copy, detokenize on the way back in
+        let commit = Commit {
+            rev: 41,
+            origin: 3,
+            seq: 9,
+            patch: patch.clone(),
+            rejected: vec![Key::new(Kind::Row, 4, 0)],
+            reason: "owned".into(),
+        };
+        let tokenize = |song: &mut Song| song.bpm = 999.0;
+        let wire = commit_to_value(&commit, &to_json, &tokenize);
+        assert_eq!(wire.get("type").and_then(|v| v.as_str()), Some("commit"));
+        assert_eq!(wire.get("rev").and_then(|v| v.as_f64()), Some(41.0));
+        assert_eq!(wire.get("origin").and_then(|v| v.as_f64()), Some(3.0));
+        assert_eq!(wire.get("seq").and_then(|v| v.as_f64()), Some(9.0));
+        assert_eq!(wire.get("reason").and_then(|v| v.as_str()), Some("owned"));
+        assert_eq!(commit.patch.carrier.bpm, 132.0, "tokenize worked on the copy");
+        assert_eq!(
+            wire.get("patch").unwrap().get("song").and_then(|v| v.as_str()),
+            Some("bpm=999"),
+            "the wire carrier is tokenised"
+        );
+        let detokenize = |song: &mut Song, peer: i32| song.bpm = peer as f64;
+        let back = commit_from_value(&wire, 7, &from_json, &detokenize);
+        assert_eq!((back.rev, back.origin, back.seq), (41, 3, 9));
+        assert_eq!(back.patch.changed, patch.changed);
+        assert_eq!(back.patch.carrier.bpm, 7.0, "detokenised for the sender");
+        assert_eq!(back.rejected, commit.rejected);
+        assert_eq!(back.reason, "owned");
+        // a commit with a damaged carrier keeps its metadata and rejection, changes nothing
+        let mut damaged = commit_to_value(&commit, &to_json, &tokenize);
+        damaged.get_mut("patch").unwrap().set("song", Json::String("bad".into()));
+        if let Some(Json::Array(items)) = damaged.get_mut("rejected") {
+            items.push(Json::String("junk".into()));
+        }
+        let back = commit_from_value(&damaged, 7, &from_json, &detokenize);
+        assert!(back.patch.changed.is_empty());
+        assert_eq!(back.rejected, commit.rejected);
+        assert_eq!(back.rev, 41);
+    }
+
+    #[test]
+    fn perms_wire_form_round_trips_and_defaults() {
+        let p = Permissions { edit_everything: true, listener: false, settings: true };
+        let wire = perms_to_value(&p, true);
+        assert_eq!(wire.get("editEverything").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(wire.get("listener").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(wire.get("keepFull").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(perms_from_value(&wire), (p, true));
+        // absent (or unfitting) fields read as false, as a JUCE (bool) var does
+        assert_eq!(perms_from_value(&Json::object()), (Permissions::default(), false));
+        let partial = Json::from_text(r#"{"listener":true,"settings":"yes"}"#).unwrap();
+        assert_eq!(
+            perms_from_value(&partial),
+            (Permissions { listener: true, ..Permissions::default() }, false)
+        );
+    }
+
+    #[test]
+    fn media_tokens_and_places_follow_the_cpp_rules() {
+        let dir = std::env::temp_dir().join(format!("lynx_token_map_{}", std::process::id()));
+        let media = dir.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let sha = "a".repeat(64);
+        let carried = media.join(format!("{sha}.wav"));
+        std::fs::write(&carried, b"x").unwrap();
+        let local = dir.join("kick.wav");
+        std::fs::write(&local, b"x").unwrap();
+        let missing = dir.join("gone.wav");
+        let referenced: Vec<String> = [carried.clone(), local.clone(), missing.clone()]
+            .iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let sha_of = |_: &Path| "b".repeat(64);
+        let (tokens, served) = token_map(&referenced, &media, &sha_of);
+        assert_eq!(tokens[&referenced[0]], format!("lynx-media:{sha}/{sha}.wav"));
+        assert_eq!(tokens[&referenced[1]], format!("lynx-media:{}/kick.wav", "b".repeat(64)));
+        assert!(!tokens.contains_key(&referenced[2]));
+        assert_eq!(served[&sha], carried);
+        assert_eq!(served[&"b".repeat(64)], local);
+        let tokenised: Vec<String> = tokens.values().cloned().collect();
+        let (places, names) = detokenize_places(&tokenised, &media);
+        assert_eq!(names[&sha], format!("{sha}.wav"));
+        assert_eq!(places[&format!("lynx-media:{sha}/{sha}.wav")], media.join(format!("{sha}.wav")).to_string_lossy().into_owned());
+        assert_eq!(names[&"b".repeat(64)], "kick.wav");
+        let odd = vec![
+            format!("lynx-media:{sha}/weird.toolong"),
+            "lynx-media:short/kick.wav".to_string(),
+            format!("lynx-media:{}/kick.wav", "A".repeat(64)),
+            "/somewhere/else.wav".to_string(),
+        ];
+        let (places, names) = detokenize_places(&odd, &media);
+        assert_eq!(places.len(), 1);
+        assert!(places.values().next().unwrap().ends_with(&format!("{sha}.wav")));
+        assert_eq!(names.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_zeroes_me_and_names_missing_media() {
+        let media = Path::new("/nowhere/media");
+        let mut song = Song::default();
+        song.session.me = 7;
+        let ready = |_: &Song| true;
+        let refs = |_: &Song| vec!["/music/kick.wav".to_string()];
+        let reloc_none = |_: &mut Song, _: &BTreeMap<String, String>| {};
+        let sha_of = |_: &Path| "c".repeat(64);
+        let to_json = |_: &Song| "{}".to_string();
+        let text = |v: &Json| v.to_text();
+        assert_eq!(digest(None, 3, media, &refs, &reloc_none, &sha_of, &ready, &to_json, &text), "");
+        let not_ready = |_: &Song| false;
+        assert_eq!(digest(Some(&song), 3, media, &refs, &reloc_none, &sha_of, &not_ready, &to_json, &text), "");
+        let seen = std::sync::Mutex::new(BTreeMap::new());
+        let reloc = |_: &mut Song, map: &BTreeMap<String, String>| { *seen.lock().unwrap() = map.clone(); };
+        let d1 = digest(Some(&song), 3, media, &refs, &reloc, &sha_of, &ready, &to_json, &text);
+        assert_eq!(seen.lock().unwrap()["/music/kick.wav"], "lynx-media:missing/kick.wav");
+        assert!(d1.ends_with("@3") && d1.len() == 18, "{d1}");
+        song.session.me = 9;
+        let d2 = digest(Some(&song), 4, media, &refs, &reloc, &sha_of, &ready, &to_json, &text);
+        assert_eq!(&d1[..16], &d2[..16], "me is zeroed before the diff, so the participant does not count");
+        assert!(d2.ends_with("@4"));
+        assert_eq!(song.session.me, 9, "the caller's song is untouched");
+    }
+
+    #[test]
+    fn needs_tracker_throttles_unions_and_routes() {
+        let k = |a: u64| Key::new(Kind::Channel, a, 0);
+        let set = |keys: &[u64]| keys.iter().map(|a| k(*a)).collect::<BTreeSet<_>>();
+        let mut t = NeedsTracker::new();
+        // host: the broadcast is the union of mine and the accepted peers'
+        let action = t.update(1000, 1, set(&[1]), true, 0, true, &[set(&[2]), set(&[1, 3])]);
+        match &action {
+            NeedsAction::Broadcast(m) => {
+                assert_eq!(m.get("type").and_then(|v| v.as_str()), Some("needs"));
+                assert_eq!(keys_from_value(m.get("keys").unwrap()), set(&[1, 2, 3]));
+            }
+            other => panic!("expected a broadcast: {other:?}"),
+        }
+        // same song stamp: no pass, whatever the fresh computation says
+        assert_eq!(t.update(6000, 1, set(&[9]), true, 0, true, &[]), NeedsAction::None);
+        assert_eq!(t.my_need(), &set(&[1]));
+        // inside the 500 ms throttle: no pass, and the stamp is not taken either
+        assert_eq!(t.update(1400, 2, set(&[9]), true, 0, true, &[]), NeedsAction::None);
+        assert_eq!(t.my_need(), &set(&[1]));
+        // after the throttle the new stamp passes; the union is unchanged (the peers still
+        // need 1..3), so nothing is broadcast -- but my set is updated
+        assert_eq!(t.update(1600, 2, set(&[]), true, 0, true, &[set(&[1, 2, 3])]), NeedsAction::None);
+        assert!(t.my_need().is_empty());
+        assert_eq!(t.all_need(), &set(&[1, 2, 3]));
+        // unchanged need on a fresh stamp: no pass result at all
+        assert_eq!(t.update(3000, 3, set(&[]), true, 0, true, &[set(&[1, 2, 3])]), NeedsAction::None);
+        // guest: the need goes to the host peer, as a `need` message with only my keys
+        let mut g = NeedsTracker::new();
+        match g.update(1000, 1, set(&[4]), false, 5, true, &[set(&[8])]) {
+            NeedsAction::ToHost(peer, m) => {
+                assert_eq!(peer, 5);
+                assert_eq!(m.get("type").and_then(|v| v.as_str()), Some("need"));
+                assert_eq!(keys_from_value(m.get("keys").unwrap()), set(&[4]));
+            }
+            other => panic!("expected a host message: {other:?}"),
+        }
+        // guest with no host peer (or not live): stored, not sent
+        let mut g = NeedsTracker::new();
+        assert_eq!(g.update(1000, 1, set(&[4]), false, 0, true, &[]), NeedsAction::None);
+        assert_eq!(g.my_need(), &set(&[4]));
+        let mut g = NeedsTracker::new();
+        assert_eq!(g.update(1000, 1, set(&[4]), false, 5, false, &[]), NeedsAction::None);
+        assert_eq!(g.my_need(), &set(&[4]));
+    }
+
+    #[test]
+    fn people_broadcast_sorts_digests_and_suppresses() {
+        let person = |tag: u32, name: &str| Person {
+            tag,
+            name: name.into(),
+            colour: colour_of(tag),
+            online: true,
+            ..Default::default()
+        };
+        let mut host = person(HOST_TAG, "Ana");
+        host.host = true;
+        host.me = true;
+        host.playing = true;
+        host.position = 100.6;
+        let mut list = vec![host.clone(), person(4, "Dee"), person(2, "Bo")];
+        list.push(person(3, "Cid"));
+        let mut b = PeopleBroadcaster::new();
+        let (m, changed) = b.update(list.clone(), false, 10_000, true, true).unwrap();
+        assert!(changed);
+        assert_eq!(m.get("type").and_then(|v| v.as_str()), Some("people"));
+        let tags: Vec<f64> = m.get("list").unwrap().as_array().unwrap().iter()
+            .map(|p| p.get("tag").and_then(|v| v.as_f64()).unwrap()).collect();
+        assert_eq!(tags, [HOST_TAG as f64, 2.0, 3.0, 4.0], "the host first, the rest by tag");
+        assert_eq!(b.people().iter().map(|p| p.tag).collect::<Vec<_>>(), [HOST_TAG, 2, 3, 4]);
+        // the host's wire position is rounded
+        assert_eq!(m.get("list").unwrap().as_array().unwrap()[0].get("pos").and_then(|v| v.as_f64()), Some(101.0));
+        // unchanged within 5 s: suppressed; after 5 s: sent, but the list did not change
+        assert!(b.update(list.clone(), false, 11_000, true, true).is_none());
+        let (_, changed) = b.update(list.clone(), false, 16_000, true, true).unwrap();
+        assert!(!changed);
+        // a forced send always goes
+        assert!(b.update(list.clone(), true, 16_500, true, true).is_some());
+        // a changed name is a changed list, sent at once
+        let mut renamed = list.clone();
+        renamed[1].name = "Dee 2".into();
+        let (_, changed) = b.update(renamed, false, 17_000, true, true).unwrap();
+        assert!(changed);
+        // not the host (or no authority): nothing sent, nothing kept
+        let before = b.people().to_vec();
+        assert!(b.update(vec![person(9, "Zed")], true, 20_000, false, true).is_none());
+        assert!(b.update(vec![person(9, "Zed")], true, 20_000, true, false).is_none());
+        assert_eq!(b.people(), before.as_slice());
+        // the digest buckets a playing position by 96 ticks: 100 and 191 agree, 192 does not
+        let mut p = person(2, "Bo");
+        p.playing = true;
+        p.position = 100.0;
+        let (_, d1) = people_wire(std::slice::from_ref(&p));
+        p.position = 191.0;
+        let (_, d2) = people_wire(std::slice::from_ref(&p));
+        assert_eq!(d1, d2);
+        p.position = 192.0;
+        let (_, d3) = people_wire(std::slice::from_ref(&p));
+        assert_ne!(d1, d3);
+    }
+
+    #[test]
+    fn render_gate_and_plan_follow_the_cpp_decisions() {
+        use lynx_core::song::session_ids::make as make_uid;
+        use lynx_core::song::{Automation, AutomationTarget, ChannelDef, Clip, ClipKind, EffectKind, EffectSlot, InstrumentKind, MixerTrack, Note, PluginRef};
+        // the gate: a refused-by-settle check still stamps the 500 ms throttle
+        let mut gate = RenderGate::new();
+        assert!(!gate.due(false, true, true, false, 1000, false, false, 0, STAND_IN_DELAY_MS), "not settled");
+        assert!(!gate.due(false, true, true, false, 1200, false, false, -10_000, STAND_IN_DELAY_MS), "throttled");
+        assert!(gate.due(false, true, true, false, 1600, false, false, -10_000, STAND_IN_DELAY_MS));
+        assert!(!gate.due(true, true, true, false, 5000, false, false, -10_000, STAND_IN_DELAY_MS), "rendering");
+        assert!(!gate.due(false, false, true, false, 6000, false, false, -10_000, STAND_IN_DELAY_MS), "no renderer");
+        assert!(!gate.due(false, true, false, false, 7000, false, false, -10_000, STAND_IN_DELAY_MS), "not live");
+        assert!(!gate.due(false, true, true, true, 8000, false, false, -10_000, STAND_IN_DELAY_MS), "nothing needed");
+        assert!(!gate.due(false, true, true, false, 9000, true, false, -10_000, STAND_IN_DELAY_MS), "playing");
+        assert!(!gate.due(false, true, true, false, 11_000, false, true, -10_000, STAND_IN_DELAY_MS), "recording");
+        assert!(gate.due(false, true, true, false, 13_000, false, false, -10_000, STAND_IN_DELAY_MS));
+
+        // needs_timeline: a channel-param (or tempo) automation with a clip forces timeline stems
+        let target = |kind, index| AutomationTarget { kind, index, ..Default::default() };
+        let mut song = Song::default();
+        song.automations = lynx_core::cowvector::CowVector::from_vec(vec![Automation {
+            target: target(lynx_core::song::AutomationTargetKind::ChannelParam, 1),
+            ..Default::default()
+        }]);
+        assert!(!needs_timeline(&song, 1), "no clip plays the automation");
+        song.playlist = lynx_core::cowvector::CowVector::from_vec(vec![Clip {
+            kind: ClipKind::Automation,
+            automation: 0,
+            ..Default::default()
+        }]);
+        assert!(needs_timeline(&song, 1));
+        assert!(!needs_timeline(&song, 0), "another channel's automation");
+        song.automations.edit()[0].target = target(lynx_core::song::AutomationTargetKind::Tempo, 0);
+        assert!(needs_timeline(&song, 0), "tempo drives every channel");
+
+        // the plan: my channel with notes and my insert; the noteless channel is skipped
+        let plugin = |id: &str, name: &str| PluginRef { id: id.into(), name: name.into(), ..Default::default() };
+        let mut song = Song::default();
+        let mut c0 = ChannelDef::default();
+        c0.uid = make_uid(1, 1);
+        c0.name = "Lead".into();
+        c0.instrument = InstrumentKind::Plugin;
+        c0.plugin = plugin("VST3-A", "SynthA");
+        let mut c1 = ChannelDef::default();
+        c1.uid = make_uid(1, 2);
+        c1.name = "Silent".into();
+        c1.instrument = InstrumentKind::Plugin;
+        c1.plugin = plugin("VST3-B", "SynthB");
+        song.channels = lynx_core::cowvector::CowVector::from_vec(vec![c0, c1]);
+        let mut pat = lynx_core::song::pattern::Pattern::default();
+        pat.notes.push(Note { channel: 0, key: 48, length: 10, ..Default::default() });
+        song.patterns = vec![pat];
+        song.mixer = lynx_core::cowvector::CowVector::from_vec(Song::default_mixer(1));
+        let mut fx = EffectSlot::default();
+        fx.kind = EffectKind::Plugin;
+        fx.plugin = plugin("VST3-A", "SynthA");
+        song.mixer.edit()[1].effects = lynx_core::cowvector::CowVector::from_vec(vec![fx]);
+        song.mixer.edit()[1].name = String::new();
+        let needed: BTreeSet<Key> = [
+            Key::new(Kind::Channel, make_uid(1, 1), 0),
+            Key::new(Kind::Channel, make_uid(1, 2), 0),
+            Key::new(Kind::Insert, 1, 0),
+        ].into_iter().collect();
+        let installed = |_: &PluginRef| false;
+        let ser = |s: &Song| format!("bpm{} ch{} pat{}", s.bpm, s.channels.size(), s.patterns.len());
+        let source_hash = |s: &Song, ins: bool, idx: i32, p: i32| {
+            crate::session_pack::source_hash(s, ins, idx, p, STAND_IN_RATE, &ser)
+        };
+        let plan = render_plan(&song, &needed, HOST_TAG, &installed, &source_hash, &BTreeMap::new());
+        assert_eq!(plan.len(), 2, "the noteless channel has nothing to play");
+        let (k0, sig0, item0) = &plan[0];
+        assert_eq!(k0.kind, Kind::Channel);
+        assert!(!item0.insert && item0.index == 0 && !item0.timeline);
+        assert_eq!((item0.name.as_str(), item0.plugins.as_str()), ("Lead", "SynthA"));
+        assert!(sig0.ends_with(';') && sig0.matches(';').count() == 1, "one pattern stem: {sig0}");
+        let (_, _, item1) = &plan[1];
+        assert!(item1.insert && item1.index == 1 && item1.timeline);
+        assert_eq!((item1.name.as_str(), item1.plugins.as_str()), ("Insert 1", "SynthA"));
+        // a rendered signature is not rendered again
+        let rendered = BTreeMap::from([(*k0, sig0.clone())]);
+        let plan2 = render_plan(&song, &needed, HOST_TAG, &installed, &source_hash, &rendered);
+        assert_eq!(plan2.len(), 1);
+        assert_eq!(plan2[0].2.index, 1);
+        // with a clip automation on the channel, its stem is a timeline stem (no trailing ';')
+        song.automations = lynx_core::cowvector::CowVector::from_vec(vec![Automation {
+            target: target(lynx_core::song::AutomationTargetKind::ChannelParam, 0),
+            ..Default::default()
+        }]);
+        song.playlist = lynx_core::cowvector::CowVector::from_vec(vec![Clip {
+            kind: ClipKind::Automation,
+            automation: 0,
+            ..Default::default()
+        }]);
+        let plan3 = render_plan(&song, &needed, HOST_TAG, &installed, &source_hash, &BTreeMap::new());
+        assert!(plan3[0].2.timeline);
+        assert!(!plan3[0].1.ends_with(';'));
+        let _ = MixerTrack::default();
+    }
+
+    #[test]
+    fn presence_poll_and_kept_local_follow_the_cpp_guards() {
+        // presence: digest buckets, 5 s suppression, recording only while playing
+        let mut p = PresenceTracker::new();
+        let m = p.update(true, true, 100.6, 10_000).unwrap();
+        assert_eq!((m.get("playing").and_then(|v| v.as_bool()), m.get("recording").and_then(|v| v.as_bool())), (Some(true), Some(true)));
+        assert_eq!(m.get("pos").and_then(|v| v.as_f64()), Some(101.0));
+        assert!(p.update(true, true, 150.0, 11_000).is_none(), "same 96-tick bucket, still fresh");
+        assert!(p.update(true, true, 150.0, 16_000).is_some(), "re-sent after 5 s");
+        assert!(p.update(true, true, 200.0, 16_500).is_some(), "the bucket moved");
+        let m = p.update(false, true, 200.0, 17_000).unwrap();
+        assert_eq!(m.get("recording").and_then(|v| v.as_bool()), Some(false), "recording counts only while playing");
+        assert_eq!(presence_digest(false, true, 500.0), "");
+        assert_eq!(presence_digest(true, false, 191.0), "p1");
+
+        // poll: replica, stamp, guest route and hashing, in that order; taking stamps both clocks
+        let mut poll = PollTracker::new();
+        assert!(!poll.take(1000, 1, false, false, 5, true, true), "no replica");
+        assert!(!poll.take(1000, 1, true, false, 0, true, true), "a guest with no host peer waits");
+        assert!(!poll.take(1000, 1, true, false, 5, false, true), "a guest not live waits");
+        assert!(!poll.take(1000, 1, true, false, 5, true, false), "unhashed samples wait");
+        assert_eq!(poll.last_stamp(), 0, "none of the refusals stamped");
+        assert!(poll.take(1000, 1, true, false, 5, true, true));
+        assert_eq!((poll.last_stamp(), poll.last_local_change_ms()), (1, 1000));
+        assert!(!poll.take(2000, 1, true, false, 5, true, true), "the same stamp again");
+        assert!(poll.take(2000, 2, true, true, 0, false, true), "the host needs no peer or live state");
+
+        // kept-local: first sight is silent; each item is hinted once, ever
+        let mut notifier = KeptLocalNotifier::new();
+        let mut song = Song::default();
+        assert!(notifier.observe(&song).is_empty());
+        song.main_volume = 0.25;
+        assert_eq!(notifier.observe(&song), [KeptLocal::MainVolume]);
+        song.main_volume = 0.5;
+        assert!(notifier.observe(&song).is_empty(), "already hinted");
+        song.vcas.push(Default::default());
+        assert_eq!(notifier.observe(&song), [KeptLocal::Vcas]);
+    }
+
+    #[test]
+    fn commit_recipients_hints_and_proposal_reads() {
+        use crate::live_session::{Commit, Kind, Patch};
+        let peers = [(2, true, 2), (3, false, 3), (4, true, 4)];
+        let mut commit = Commit { origin: 4, patch: Patch { changed: vec![Key::new(Kind::Globals, 0, 0)], ..Default::default() }, ..Default::default() };
+        assert_eq!(commit_recipients(peers.iter().copied(), &commit), [2, 4], "accepted peers");
+        commit.patch = Patch::default();
+        assert_eq!(commit_recipients(peers.iter().copied(), &commit), [4], "an empty patch goes only to its origin");
+        commit.origin = 9;
+        assert!(commit_recipients(peers.iter().copied(), &commit).is_empty());
+
+        let name = |tag: u32| format!("user{tag}");
+        assert_eq!(
+            rejection_hint("conflict", 2, 4, "the lead", &name),
+            "the lead was changed by someone else at the same time: their change was kept"
+        );
+        assert_eq!(
+            rejection_hint("rate", 2, 4, "the lead", &name),
+            "Too many parameter changes at once: the last ones were undone"
+        );
+        assert_eq!(rejection_hint("owned", 2, 4, "the lead", &name), "the lead belongs to user2: your change was undone");
+        assert_eq!(rejection_hint("owned", 4, 4, "the lead", &name), "the lead can only be changed by the host: your change was undone");
+        assert_eq!(rejection_hint("", 0, 4, "the lead", &name), "the lead can only be changed by the host: your change was undone");
+
+        // the proposal read and the rate refusal built from it
+        let from_json = |text: &str| -> Option<Song> { (text == "carrier").then(Song::default) };
+        let detokenize = |_: &mut Song, _: i32| {};
+        let wire = Json::from_text(r#"{"seq":7,"base":41,"patch":{"set":["g"],"del":["m:3"],"song":"carrier"}}"#).unwrap();
+        let p = proposal_from_value(&wire, 5, &from_json, &detokenize);
+        assert_eq!((p.seq, p.base_rev), (7, 41));
+        assert_eq!(p.patch.changed, [Key::new(Kind::Globals, 0, 0)]);
+        assert_eq!(p.patch.removed, [Key::new(Kind::Insert, 3, 0)]);
+        let refused = rate_refused_commit(41, 2, p.seq, &p.patch);
+        assert_eq!((refused.rev, refused.origin, refused.seq, refused.reason.as_str()), (41, 2, 7, "rate"));
+        assert_eq!(refused.rejected, p.patch.keys());
+        assert!(refused.patch.empty());
     }
 
     #[test]

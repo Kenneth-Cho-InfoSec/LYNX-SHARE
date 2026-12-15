@@ -257,6 +257,176 @@ pub fn drum_name(kind: DrumKind) -> &'static str {
     }
 }
 
+/// The channel `InstrumentKind` of a drum (`core/ModelParams.h`'s tables are keyed by it).
+pub fn instrument_kind(kind: DrumKind) -> lynx_core::song::channel::InstrumentKind {
+    use lynx_core::song::channel::InstrumentKind as K;
+    match kind {
+        DrumKind::Kick => K::Kick,
+        DrumKind::Snare => K::Snare,
+        DrumKind::Clap => K::Clap,
+        DrumKind::Hat => K::Hat,
+    }
+}
+
+/// The drum of a channel kind, if it is one of the four.
+pub fn drum_kind(kind: lynx_core::song::channel::InstrumentKind) -> Option<DrumKind> {
+    use lynx_core::song::channel::InstrumentKind as K;
+    match kind {
+        K::Kick => Some(DrumKind::Kick),
+        K::Snare => Some(DrumKind::Snare),
+        K::Clap => Some(DrumKind::Clap),
+        K::Hat => Some(DrumKind::Hat),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The automation tables (core/ModelParams.h: `getDrum` / `setDrum` and the four `*ModelTable`s of
+// `LynxDrums.cpp`). The C++ table reads a `ChannelDef`; here the channel's `modelParams` is that storage.
+
+fn core_params(kind: DrumKind) -> Vec<lynx_core::song::engineparams::EngineParam> {
+    use lynx_core::song::engineparams::EngineParam as CoreParam;
+    params(kind)
+        .iter()
+        .map(|p| CoreParam { index: p.index as i32, name: p.name.to_owned(), low: p.low, high: p.high, stepped: p.stepped, ..CoreParam::default() })
+        .collect()
+}
+
+/// `getDrum`: the channel's value of `p` (its default when not set), or `None` when the channel is no
+/// drum or the drum has no such parameter (its default is NaN, which the C++ filters out).
+fn model_get(channel: &lynx_core::song::channel::ChannelDef, p: &lynx_core::song::engineparams::EngineParam) -> Option<f32> {
+    let kind = drum_kind(channel.instrument)?;
+    if p.index < 0 {
+        return None;
+    }
+    let v = value(&channel.model_params, kind, p.index as usize);
+    v.is_finite().then_some(v)
+}
+
+/// `setDrum`: set the channel's value of `p` (clamped, defaults filled in before it).
+fn model_set(channel: &mut lynx_core::song::channel::ChannelDef, p: &lynx_core::song::engineparams::EngineParam, raw: f32) -> bool {
+    let Some(kind) = drum_kind(channel.instrument) else { return false };
+    p.index >= 0 && set_value(&mut channel.model_params, kind, p.index as usize, raw)
+}
+
+fn model_table(kind: DrumKind) -> lynx_core::song::modelparams::Table {
+    lynx_core::song::modelparams::Table { params: core_params(kind), get: model_get, set: model_set }
+}
+
+/// `modelparams::kickModelTable`.
+pub fn kick_model_table() -> lynx_core::song::modelparams::Table {
+    model_table(DrumKind::Kick)
+}
+
+/// `modelparams::snareModelTable`.
+pub fn snare_model_table() -> lynx_core::song::modelparams::Table {
+    model_table(DrumKind::Snare)
+}
+
+/// `modelparams::clapModelTable`.
+pub fn clap_model_table() -> lynx_core::song::modelparams::Table {
+    model_table(DrumKind::Clap)
+}
+
+/// `modelparams::hatModelTable`.
+pub fn hat_model_table() -> lynx_core::song::modelparams::Table {
+    model_table(DrumKind::Hat)
+}
+
+/// The model table of a drum kind (`modelparams::kickModelTable` and siblings).
+pub fn model_table_of(kind: DrumKind) -> lynx_core::song::modelparams::Table {
+    model_table(kind)
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The preset banks (core/LynxBanks.h, the `*Bank` factories of `LynxDrums.cpp`): a few starts per drum,
+// LYNX's own; "Init" is the engine's defaults (no values, as a new channel).
+
+/// One preset of a drum bank: its name, menu category, search tags and the (index, raw value) pairs it
+/// sets. Applying it clears the channel's values first, exactly as the C++ `drum(...)` closure does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Preset {
+    pub kind: DrumKind,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub tags: &'static [&'static str],
+    pub values: &'static [(usize, f32)],
+}
+
+impl Preset {
+    /// Writes the preset's sound into a channel's `modelParams` (cleared first, so "Init" leaves none).
+    pub fn apply(&self, model: &mut Vec<f32>) {
+        model.clear();
+        for &(index, v) in self.values {
+            set_value(model, self.kind, index, v);
+        }
+    }
+}
+
+fn preset(kind: DrumKind, category: &'static str, name: &'static str, values: &'static [(usize, f32)], tags: &'static [&'static str]) -> Preset {
+    Preset { kind, name, category, tags, values }
+}
+
+/// `banks::kickBank`.
+pub fn kick_bank() -> Vec<Preset> {
+    use param::*;
+    vec![
+        preset(DrumKind::Kick, "Init", "Init", &[], &["kick"]),
+        preset(DrumKind::Kick, "Kick", "Long 808", &[(MAX_FREQ, 120.0), (MIN_FREQ, 42.0), (PITCH_DECAY, 110.0), (AMP_DECAY, 1800.0)], &["kick", "808", "sub"]),
+        preset(DrumKind::Kick, "Kick", "Punchy", &[(MAX_FREQ, 320.0), (MIN_FREQ, 55.0), (PITCH_DECAY, 40.0), (AMP_DECAY, 320.0), (LEVEL, 110.0)], &["kick", "punch"]),
+        preset(DrumKind::Kick, "Kick", "Tight", &[(MAX_FREQ, 220.0), (MIN_FREQ, 60.0), (PITCH_DECAY, 25.0), (AMP_DECAY, 170.0)], &["kick", "short"]),
+        preset(DrumKind::Kick, "Kick", "Deep", &[(MAX_FREQ, 110.0), (MIN_FREQ, 38.0), (PITCH_DECAY, 140.0), (AMP_DECAY, 900.0)], &["kick", "sub"]),
+        preset(DrumKind::Kick, "Perc", "Low Tom", &[(MAX_FREQ, 160.0), (MIN_FREQ, 95.0), (PITCH_DECAY, 160.0), (AMP_DECAY, 500.0)], &["tom"]),
+        preset(DrumKind::Kick, "Perc", "High Tom", &[(MAX_FREQ, 300.0), (MIN_FREQ, 180.0), (PITCH_DECAY, 150.0), (AMP_DECAY, 420.0)], &["tom"]),
+    ]
+}
+
+/// `banks::snareBank`.
+pub fn snare_bank() -> Vec<Preset> {
+    use param::*;
+    vec![
+        preset(DrumKind::Snare, "Init", "Init", &[], &["snare"]),
+        preset(DrumKind::Snare, "Snare", "Tight", &[(AMP_DECAY, 140.0), (PITCH_DECAY, 20.0), (SNAP, 80.0), (TONE, 25.0)], &["snare", "short"]),
+        preset(DrumKind::Snare, "Snare", "Fat", &[(MAX_FREQ, 200.0), (MIN_FREQ, 150.0), (PITCH_DECAY, 60.0), (AMP_DECAY, 320.0), (BODY, 75.0)], &["snare", "body"]),
+        preset(DrumKind::Snare, "Snare", "Noisy", &[(BODY, 25.0), (SNAP, 90.0), (AMP_DECAY, 260.0), (TONE, 30.0)], &["snare", "noise"]),
+        preset(DrumKind::Snare, "Snare", "Rim", &[(MAX_FREQ, 900.0), (MIN_FREQ, 700.0), (PITCH_DECAY, 12.0), (AMP_DECAY, 60.0), (BODY, 90.0), (SNAP, 20.0)], &["rim"]),
+    ]
+}
+
+/// `banks::clapBank`.
+pub fn clap_bank() -> Vec<Preset> {
+    use param::*;
+    vec![
+        preset(DrumKind::Clap, "Init", "Init", &[], &["clap"]),
+        preset(DrumKind::Clap, "Clap", "Wide", &[(SNAPS, 4.0), (SPREAD, 14.0), (AMP_DECAY, 380.0)], &["clap"]),
+        preset(DrumKind::Clap, "Clap", "Tight", &[(SNAPS, 2.0), (SPREAD, 6.0), (AMP_DECAY, 160.0), (TONE, 25.0)], &["clap", "short"]),
+        preset(DrumKind::Clap, "Clap", "Room", &[(SNAPS, 3.0), (SPREAD, 12.0), (AMP_DECAY, 900.0), (TONE, 10.0)], &["clap", "room"]),
+        preset(DrumKind::Clap, "Perc", "Snap", &[(SNAPS, 1.0), (AMP_DECAY, 90.0), (TONE, 40.0)], &["snap"]),
+    ]
+}
+
+/// `banks::hatBank`.
+pub fn hat_bank() -> Vec<Preset> {
+    use param::*;
+    vec![
+        preset(DrumKind::Hat, "Init", "Init", &[], &["hat"]),
+        preset(DrumKind::Hat, "Hat", "Open", &[(AMP_DECAY, 450.0)], &["hat", "open"]),
+        preset(DrumKind::Hat, "Hat", "Tick", &[(AMP_DECAY, 30.0), (TONE, 40.0)], &["hat", "closed"]),
+        preset(DrumKind::Hat, "Hat", "Dark", &[(AMP_DECAY, 90.0), (TONE, 5.0)], &["hat", "closed"]),
+        preset(DrumKind::Hat, "Cymbal", "Crash", &[(AMP_DECAY, 1400.0), (TONE, 10.0), (LEVEL, 80.0)], &["cymbal", "crash"]),
+    ]
+}
+
+/// The bank of a drum (`banks::kickBank` and siblings).
+pub fn bank_of(kind: DrumKind) -> Vec<Preset> {
+    match kind {
+        DrumKind::Kick => kick_bank(),
+        DrumKind::Snare => snare_bank(),
+        DrumKind::Clap => clap_bank(),
+        DrumKind::Hat => hat_bank(),
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------
 // The engine (core/Instruments.cpp's DrumInstrument)
 
@@ -931,5 +1101,96 @@ mod tests {
         l.fill(0.0);
         kick.render(&mut l, &mut r, 1.0, 1.0);
         assert!(l.iter().any(|&v| v != 0.0));
+    }
+
+    // ---- the model tables and preset banks of LynxDrums.cpp (tests/LynxDrums190syTests.inc:
+    //      tables_ranges_and_storage's table checks and drums190sy_banks)
+
+    #[test]
+    fn model_tables_match_the_parameter_tables() {
+        use lynx_core::song::channel::{ChannelDef, InstrumentKind};
+        use lynx_core::song::engineparams::EngineParam as CoreParam;
+        let tables = [kick_model_table(), snare_model_table(), clap_model_table(), hat_model_table()];
+        for (table, kind) in tables.iter().zip(DrumKind::ALL) {
+            assert_eq!(table.params.len(), params(kind).len(), "{}", drum_name(kind));
+            let mut channel = ChannelDef::default();
+            channel.instrument = instrument_kind(kind);
+            for (core, local) in table.params.iter().zip(params(kind)) {
+                assert_eq!(core.index as usize, local.index);
+                assert_eq!(core.name, local.name);
+                assert_eq!((core.low, core.high, core.stepped), (local.low, local.high, local.stepped));
+                // an unset channel reads the defaults through getDrum
+                assert_eq!((table.get)(&channel, core), Some(default_value(kind, local.index)));
+                assert!((table.set)(&mut channel, core, local.high * 10.0));
+                assert_eq!((table.get)(&channel, core), Some(local.high));
+            }
+            assert_eq!(channel.model_params.len(), PARAM_COUNT);
+            // a parameter the drum hasn't (Body on a kick): NaN default, so getDrum is nullopt, set refused
+            let alien = CoreParam { index: 5, ..CoreParam::default() };
+            match kind {
+                DrumKind::Kick | DrumKind::Clap | DrumKind::Hat => {
+                    assert_eq!((table.get)(&channel, &alien), None);
+                    assert!(!(table.set)(&mut channel, &alien, 1.0));
+                }
+                // (Body IS a snare parameter, and the loop above set it to its high, 100)
+                DrumKind::Snare => assert_eq!((table.get)(&channel, &alien), Some(100.0)),
+            }
+            assert_eq!(drum_kind(channel.instrument), Some(kind));
+        }
+        // a channel that is no drum: getDrum / setDrum refuse (the C++ isDrum check)
+        let mut synth = ChannelDef::default();
+        synth.instrument = InstrumentKind::Synth;
+        let p = &kick_model_table().params[0];
+        let table = kick_model_table();
+        assert_eq!((table.get)(&synth, p), None);
+        assert!(!(table.set)(&mut synth, p, 1.0));
+        assert_eq!(drum_kind(InstrumentKind::Synth), None);
+        assert_eq!(drum_name(DrumKind::Kick), "Kick");
+    }
+
+    #[test]
+    fn banks_apply_their_own_values() {
+        // drums190sy_banks: every bank has >= 5 presets, "Init" first leaving no values, and every
+        // preset its own sound (its parameter values read back through value()).
+        assert_eq!(kick_bank().len(), 7);
+        assert_eq!(snare_bank().len(), 5);
+        assert_eq!(clap_bank().len(), 5);
+        assert_eq!(hat_bank().len(), 5);
+        for kind in DrumKind::ALL {
+            let bank = bank_of(kind);
+            assert!(bank.len() >= 5);
+            assert_eq!(bank[0].name, "Init");
+            assert_eq!(bank[0].category, "Init");
+            let mut sounds: Vec<Vec<f32>> = Vec::new();
+            for preset in &bank {
+                assert_eq!(preset.kind, kind);
+                let mut model = vec![123.0f32; PARAM_COUNT]; // (stale values are cleared)
+                preset.apply(&mut model);
+                if preset.values.is_empty() {
+                    assert!(model.is_empty(), "{}: {}", drum_name(kind), preset.name);
+                } else {
+                    assert_eq!(model.len(), PARAM_COUNT, "{}: {}", drum_name(kind), preset.name);
+                    for &(index, v) in preset.values {
+                        assert_eq!(value(&model, kind, index), v, "{}: {} param {}", drum_name(kind), preset.name, index);
+                    }
+                }
+                let readback: Vec<f32> = params(kind).iter().map(|p| value(&model, kind, p.index)).collect();
+                assert!(!sounds.contains(&readback), "{}: {} duplicates a sound", drum_name(kind), preset.name);
+                sounds.push(readback);
+            }
+        }
+        // pins from the C++ bank definitions
+        let kick = kick_bank();
+        let long = kick.iter().find(|p| p.name == "Long 808").unwrap();
+        assert_eq!(long.category, "Kick");
+        assert_eq!(long.tags, &["kick", "808", "sub"]);
+        let mut model = Vec::new();
+        long.apply(&mut model);
+        assert_eq!(model[param::MAX_FREQ], 120.0);
+        assert_eq!(model[param::AMP_DECAY], 1800.0);
+        let hats = hat_bank();
+        let crash = hats.iter().find(|p| p.name == "Crash").unwrap();
+        assert_eq!(crash.category, "Cymbal");
+        assert_eq!(crash.values, &[(param::AMP_DECAY, 1400.0), (param::TONE, 10.0), (param::LEVEL, 80.0)]);
     }
 }

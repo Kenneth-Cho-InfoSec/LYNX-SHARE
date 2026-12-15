@@ -21,7 +21,7 @@ pub use comment::VorbisComment;
 pub use vorbis::IdHeader;
 pub use pushdata::{
     PullDecoder, PushDecoder, PushFrame, PushInfo, StbError, convert_short_interleaved,
-    convert_short_planar, decode_memory_short, float_to_short,
+    convert_short_planar, decode_filename_short, decode_memory_short, float_to_short,
 };
 
 use ogg::{Packet, PageReader, StreamState};

@@ -6,8 +6,13 @@
 //! parameter conversion (`FiltDef::build`, `Coefs`, `biquad_coefs`,
 //! `filter_coefs` for the 13 filter types).
 //!
-//! Not ported: the engine render (operators, voices, post chain) and the FFT
-//! band-limiting of the operator tables. The state reader is `sytrus.rs`.
+//! Also ported: the patch assembly (`Patch` / `parse_patch`: the prepared
+//! articulators, the filter waveshaper tables, and the operator wavetables
+//! with their band-limited spectra, built only for operators that can sound
+//! or are plucked).
+//!
+//! Not ported: the engine render (voices, post chain). The state reader is
+//! `sytrus.rs`.
 //! See `PORTING.md`.
 
 use crate::sytrus::{g_curve, EnvRaw, StateRaw, UnitRaw};
@@ -1071,9 +1076,9 @@ pub fn build_arts(s: &StateRaw) -> (Vec<ArtDef>, Vec<usize>) {
 
 /// A double complex number (C++ `std::complex<double>`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Cd {
-    re: f64,
-    im: f64,
+pub struct Cd {
+    pub re: f64,
+    pub im: f64,
 }
 
 impl Cd {
@@ -1144,7 +1149,7 @@ fn fft(a: &mut [Cd], inverse: bool) {
 }
 
 /// Real forward FFT (C++ `rfft`): n/2 + 1 bins.
-fn rfft(x: &[f64]) -> Vec<Cd> {
+pub fn rfft(x: &[f64]) -> Vec<Cd> {
     let n = x.len();
     let mut a: Vec<Cd> = x.iter().map(|&v| Cd::new(v, 0.0)).collect();
     fft(&mut a, false);
@@ -1284,6 +1289,104 @@ pub fn op_wave(u: &UnitRaw, gibbs: bool) -> Vec<f32> {
     }
     table[KN] = table[0];
     table
+}
+
+/// The built patch (C++ `Patch`): the parsed state, the operator wavetables
+/// and band-limited spectra, the prepared articulators, the filter
+/// waveshaper tables and the Gibbs flag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Patch {
+    pub state: StateRaw,
+    /// full 16 384 + 1 tables (empty: operator never sounds)
+    pub wave: [Vec<f32>; 6],
+    /// rfft of the table (band-limited operators)
+    pub spectrum: [Vec<Cd>; 6],
+    pub arts: Vec<ArtDef>,
+    /// filter waveshaper tables (int16 values as doubles)
+    pub shaper: [Vec<f64>; 3],
+    pub shaper_n: [i32; 3],
+    pub ws_on: [bool; 3],
+    pub ws_uni: [bool; 3],
+    /// articulators evaluated per tick: envelope or LFO on, or a Mod X/Y map in use
+    pub active_arts: Vec<usize>,
+    pub gibbs: bool,
+}
+
+/// Filter waveshaper table (§5.5 step 4), rasterised with the map evaluator
+/// (C++ `buildShaper`).
+fn build_shaper(p: &mut Patch, k: usize) {
+    let u = &p.state.units[6 + k];
+    let on = if u.f.len() >= 0x2c {
+        i32::from_le_bytes([u.f[0x28], u.f[0x29], u.f[0x2a], u.f[0x2b]])
+    } else {
+        0
+    };
+    p.ws_on[k] = on != 0;
+    p.ws_uni[k] = u.fbits > 0;
+    if !p.ws_on[k] {
+        return;
+    }
+    let uni = p.ws_uni[k];
+    let mut c = Curve::default();
+    c.build(&u.shape, if uni { 0.5 } else { 0.0 }, true);
+    let n = (if uni { 2 } else { 1 }) * 0x4000 - 1;
+    let sc = (if uni { 2 } else { 1 }) * 0x8000 - 1;
+    let dx = f(1.0 / n as f64);
+    let mut t = vec![0.0f64; (n + 2) as usize];
+    for (i, slot) in t.iter_mut().enumerate().take(n as usize + 1) {
+        let v = c.map_value(i as f64 * dx);
+        let prod = (f(v) as f32 * f(sc as f64) as f32) as f64;
+        *slot = rnd(prod).clamp(-32768, 32767) as f64;
+    }
+    t[(n + 1) as usize] = t[n as usize];
+    p.shaper[k] = t;
+    p.shaper_n[k] = n;
+}
+
+/// Parse a Sytrus state into the engine patch (C++ `parsePatch`): the
+/// wavetable of an operator is built only when it can sound (output, FX,
+/// filter input, FM/RM destination) or is plucked; a band-limited
+/// (pre-filtered, non-plucked) operator also gets its spectrum.
+pub fn parse_patch(state: &[u8]) -> Option<Patch> {
+    let s = crate::sytrus::parse_state(state)?;
+    let mut p = Patch {
+        gibbs: s.b4f6 != 0,
+        state: s,
+        wave: std::array::from_fn(|_| Vec::new()),
+        spectrum: std::array::from_fn(|_| Vec::new()),
+        arts: Vec::new(),
+        shaper: std::array::from_fn(|_| Vec::new()),
+        shaper_n: [0; 3],
+        ws_on: [false; 3],
+        ws_uni: [false; 3],
+        active_arts: Vec::new(),
+    };
+    let (arts, active) = build_arts(&p.state);
+    p.arts = arts;
+    p.active_arts = active;
+    for k in 0..3 {
+        build_shaper(&mut p, k);
+    }
+    for u in 0..6 {
+        let s = &p.state;
+        let mut used = s.cell(0, u as i32, 8) != 0 || s.cell(0, u as i32, 7) != 0;
+        for i in 0..6 {
+            used = used || s.cell(0, i, u as i32) != 0 || s.cell(1, i, u as i32) != 0;
+        }
+        for f in 6..9 {
+            used = used || s.cell(0, f, u as i32) != 0;
+        }
+        let opb = |off: usize| p.state.units[u].op.get(off).copied().unwrap_or(0);
+        if !used && opb(0x826) == 0 {
+            continue; // (plucked operators are built at every note-on, sounding or not)
+        }
+        p.wave[u] = op_wave(&p.state.units[u], p.gibbs);
+        if opb(0x827) != 0 && opb(0x826) == 0 {
+            let x: Vec<f64> = p.wave[u][..16384].iter().map(|&v| v as f64).collect();
+            p.spectrum[u] = rfft(&x);
+        }
+    }
+    Some(p)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -6232,5 +6335,68 @@ mod tests {
         assert!(active.contains(&1));
         // an art with no envelope and empty maps is still listed: an empty map is not the default map
         assert!(active.contains(&0));
+    }
+
+    #[test]
+    fn parse_patch_builds_tables_spectra_and_shapers() {
+        // C++ parsePatch: wavetables only for operators that can sound (or are
+        // plucked), spectra only for band-limited non-plucked ones, shapers
+        // rasterised per filter unit
+        assert!(parse_patch(&[1, 2, 3]).is_none());
+        let mut st = StateRaw::default();
+        st.main = vec![0u8; 962];
+        st.b4f6 = 1; // the Gibbs flag
+        for u in 0..10 {
+            st.units[u].art = (0..K_ARTS[u]).map(|_| ArtRaw::default()).collect();
+        }
+        let set_main = |s: &mut StateRaw, idx: usize, v: i32| s.main[4 * idx..4 * idx + 4].copy_from_slice(&v.to_le_bytes());
+        set_main(&mut st, 3 + 8, 256); // op 1 → OUT (cell layer 0, row 0, col 8)
+        // op 1: a plain sine operator, band-limited (0x827), not plucked
+        st.units[0].op = vec![0u8; 0x828];
+        st.units[0].op[0xc..0x10].copy_from_slice(&1.0f32.to_le_bytes());
+        st.units[0].op[0x827] = 1;
+        // op 2: plucked (0x826) — built although nothing routes to it, no spectrum
+        st.units[1].op = vec![0u8; 0x828];
+        st.units[1].op[0xc..0x10].copy_from_slice(&1.0f32.to_le_bytes());
+        st.units[1].op[0x826] = 1;
+        st.units[1].op[0x827] = 1;
+        // op 3: unused and not plucked — no table
+        st.units[2].op = vec![0u8; 0x828];
+        // an envelope that makes operator art 1 active
+        st.units[0].art[1].env = EnvRaw { pts: vec![pt(0.0, 0.0, 0.0, 0, 0), pt(0.1, 1.0, 0.0, 0, 0)], on: 1, ..EnvRaw::default() };
+        // filter 1: waveshaper on, unipolar, identity shape curve (0→0, 1→1 at offset 0.5 clamped 0…1)
+        st.units[6].f = vec![0u8; 0x2c];
+        st.units[6].f[0x28..0x2c].copy_from_slice(&1i32.to_le_bytes());
+        st.units[6].fbits = 1;
+        st.units[6].shape = EnvRaw { pts: vec![pt(0.0, 0.0, 0.0, 0, 0), pt(1.0, 1.0, 0.0, 0, 0)], ..EnvRaw::default() };
+        // filter 2: shaper off (also unipolar, but on=0); filter 3: bipolar flag clear, on=0
+        st.units[7].fbits = 1;
+        let blob = crate::sytrus::write_state(&st);
+        let p = parse_patch(&blob).expect("the written state parses");
+        assert!(p.gibbs);
+        assert_eq!(p.arts.len(), 62);
+        assert!(p.active_arts.contains(&1));
+        assert_eq!(p.wave[0].len(), 16385);
+        assert_eq!(p.wave[1].len(), 16385); // plucked: built despite no routing
+        assert!(p.wave[2].is_empty()); // unused, not plucked
+        assert_eq!(p.spectrum[0].len(), 8193); // rfft bins of the 16384 table
+        assert!(p.spectrum[1].is_empty()); // plucked operators get no spectrum
+        // spectrum DC bin = sum of the table (the unguarded 16384 points)
+        let sum: f64 = p.wave[0][..16384].iter().map(|&v| v as f64).sum();
+        assert!((p.spectrum[0][0].re - sum).abs() < 1e-6 * sum.abs().max(1.0), "{} vs {sum}", p.spectrum[0][0].re);
+        assert!(p.spectrum[0][1].im.abs() > 1.0); // a sine's first bin is imaginary-dominant
+        // shapers
+        assert!(p.ws_on[0] && p.ws_uni[0]);
+        assert_eq!(p.shaper_n[0], 32767); // unipolar: 2·0x4000 − 1
+        assert_eq!(p.shaper[0].len(), 32769);
+        assert_eq!(p.shaper[0][32768], p.shaper[0][32767]); // the duplicated guard point
+        // the identity shape at offset 0.5 rasterises −0.5…+0.5 onto the int16 range
+        assert_eq!(p.shaper[0][0], -32768.0);
+        assert_eq!(p.shaper[0][32767], 32767.0);
+        assert!(p.shaper[0][0] < p.shaper[0][16384] && p.shaper[0][16384] < p.shaper[0][32767]);
+        assert!((0..=32767).all(|i| (-32768.0..=32767.0).contains(&p.shaper[0][i])));
+        assert!(!p.ws_on[1] && p.shaper[1].is_empty() && p.shaper_n[1] == 0);
+        assert!(p.ws_uni[1]); // set even though the shaper is off
+        assert!(!p.ws_on[2]);
     }
 }

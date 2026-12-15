@@ -75,7 +75,8 @@ one copy of each header is the goal, not two.
   the self-test and "Render to audio"), `to_options` (format, bits, dither, rate, range, tail), `export_extension`,
   `tail_seconds_for`, `tail_ticks_for` (the render's music / loop ticks and the tail's ticks at the tempo there),
   `export_music_seconds`, `Options::realtime` (the options a real-time bounce changes), `formats_writable` (M4A needs
-  the system AAC encoder, passed in), `can_replace` / `in_use_message` (round 162, issue #9), `ogg_quality_index`,
+  the system AAC encoder, passed in), `can_replace` / `in_use_message` / `replace_target` (round 162, issue #9: a finished temporary file replaces
+  its target, or the old file stands), `ogg_quality_index`,
   `song_hosts_plugins` and `StemRunStats`; `ExportJob::new` clamps its options as the C++ constructor does. Also the
   pure orchestration of `runStemExport`: `run_stem_export` over a `StemRunHost` trait (caller-passed pass / job making
   and running), `StemJobRequest` and `stem_per_pass` (the 2 GB batching, streamed files unlimited): which targets share
@@ -101,15 +102,21 @@ one copy of each header is the goal, not two.
   `RenderAgainTest.cpp`: the `Audio` measures (RMS, audible, max difference, first sound), the dB text and "where two
   renders part", the kept playback file name and the keep / render-ahead switches, the 397 measured window, file tag,
   regression cases, −90 dB depth rule and result line, the render-again songs (exact notes, Song mode) and its
-  "again must be audible and equal" condition. Engines, devices, files and logs stay the app's.
+  "again must be audible and equal" condition, the tests' export options (`parity_options`,
+  `render_again_options`), the parity diagnosis switches (`LYNX_EXPORTPARITY_CHANNELS` / `_NOAUTO` /
+  `_ENGAGE_AT` / `_RELEASE_AT`, with JUCE's `getDoubleValue` prefix parsing), and the 397 report's measures
+  (`Export397Measure` over `EXPORT397_BAND_CENTRES`: the mid's Welch octave bands, side/mid, RMS and peak),
+  `best_lag`, `null_depth`, the aligned playback (`export397_aligned`) and its row/header text. Engines, devices,
+  files and logs stay the app's.
 - `export_done.rs` — `src/core/ExportDone.h`: the two LYNX extras and the chime hook.
 - `export_silence.rs` — `src/core/ExportSilence.h`: why an export came out silent.
 - `project_key.rs` — `src/core/ProjectKey.h` plus FL's reference scale table and LYNX's scale list from
   `src/core/NoteTools.cpp`: `get` / `set` over `Song::scale_highlight`, clip scales, intervals, `is_minor`,
   `loop_shift`, `retune_clip` / `retune_followers`, `lynx_scale`, `contains`, names and `common_first`.
 - `render_stream.rs` — `src/engine/RenderStream.h` with `src/core/Dither.h`, `src/core/SoftClip.h` and
-  `src/core/TailSilence.h`: the overs clamp, peak, dither, PDC trim, writer / capture, the held-back blocks and
-  `set_total`, and the half-second silence that ends the tail. JUCE's `AudioFormatWriter` is the `Writer` trait.
+  `src/core/TailSilence.h`: the overs clamp, the legacy tanh soft clip (reference only), peak, dither, PDC trim,
+  writer / capture, the held-back blocks and `set_total`, and the half-second silence that ends the tail. JUCE's
+  `AudioFormatWriter` is the `Writer` trait.
 
 ## Tests
 

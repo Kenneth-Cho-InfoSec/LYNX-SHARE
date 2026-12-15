@@ -490,6 +490,25 @@ pub struct PluginThreadFault {
     pub where_: String,
 }
 
+/// `pluginThreadFaults`' `where`: the blamed module's file name and the faulting frame's offset in it
+/// (`"file+0xoffset"`). The Unix list cuts at `/`; the Windows one at either separator.
+pub fn plugin_thread_fault_where(module: &str, offset: u64, windows: bool) -> String {
+    let name = if windows {
+        module.rsplit(['/', '\\']).next().unwrap_or(module)
+    } else {
+        module.rsplit('/').next().unwrap_or(module)
+    };
+    format!("{name}+0x{offset:x}")
+}
+
+impl PluginThreadFault {
+    /// A noted fault: `where` from the watched module path and the frame offset (`parkPluginThread`).
+    pub fn new(module: String, code: u32, offset: u64, windows: bool) -> Self {
+        let where_ = plugin_thread_fault_where(&module, offset, windows);
+        Self { module, code, where_ }
+    }
+}
+
 /// The watched plugin modules and the faults noted so far (the C++ statics).
 #[derive(Clone, Debug, Default)]
 pub struct PluginThreadWatch {
@@ -758,18 +777,35 @@ impl Watchdog {
     }
 
     /// Writes the heap-corruption file (no allocation of the project's data: the heap is broken) and returns its path.
-    pub fn write_heap_crash_file(&self, windows: bool, epoch_seconds: i64, code: u32) -> Option<PathBuf> {
+    /// `abort_message` and `frames_text` are the Unix file's `C library: …` line and frame lines (the C++ writes
+    /// `backtrace_symbols_fd` output there); the Windows file is the one exception line.
+    pub fn write_heap_crash_file(&self, windows: bool, epoch_seconds: i64, code: u32, abort_message: &str, frames_text: &str) -> Option<PathBuf> {
         let folder = self.folder.as_ref()?;
         std::fs::create_dir_all(folder).ok()?;
         let path = folder.join(self.heap_crash_file_name(windows, epoch_seconds));
-        let text = if windows {
-            format!("LYNX crashed: heap corruption (exception 0x{code:08x}). The emergency save was skipped: the heap is broken.\r\n")
-        } else {
-            format!("LYNX crashed: the C library's heap-corruption abort (signal {code}, abort). The emergency save was skipped: the heap is broken.\n")
-        };
-        std::fs::write(&path, text).ok()?;
+        std::fs::write(&path, heap_crash_file_text(windows, code, abort_message, frames_text)).ok()?;
         Some(path)
     }
+}
+
+/// The heap-corruption crash file's text (`CrashGuard.cpp` `writeHeapCrashFile`). Windows: the one exception
+/// line. Elsewhere: the abort line, the C library's own message when it said something (its line ends with a
+/// newline either way), then `--- frames` and the frames the caller sampled.
+pub fn heap_crash_file_text(windows: bool, code: u32, abort_message: &str, frames_text: &str) -> String {
+    if windows {
+        return format!("LYNX crashed: heap corruption (exception 0x{code:08x}). The emergency save was skipped: the heap is broken.\r\n");
+    }
+    let mut text = format!("LYNX crashed: the C library's heap-corruption abort (signal {code}, abort). The emergency save was skipped: the heap is broken.\n");
+    if !abort_message.is_empty() {
+        text.push_str("C library: ");
+        text.push_str(abort_message);
+        if !abort_message.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text.push_str("--- frames\n");
+    text.push_str(frames_text);
+    text
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1231,16 +1267,41 @@ mod tests {
         assert_eq!(w.seconds(), 30);
         assert_eq!(w.heap_crash_file_name(true, 0), "crash heap-corruption.txt");
         assert_eq!(w.heap_crash_file_name(false, 123), "crash heap-corruption 123.txt");
-        let path = w.write_heap_crash_file(false, 123, 6).unwrap();
+        let path = w.write_heap_crash_file(false, 123, 6, "free(): invalid pointer", "frame0\nframe1\n").unwrap();
         assert_eq!(path, dir.join("crash heap-corruption 123.txt"));
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("heap-corruption abort"));
-        assert!(text.contains("emergency save was skipped"));
-        let path = w.write_heap_crash_file(true, 0, 0xC000_0374).unwrap();
-        assert!(std::fs::read_to_string(path).unwrap().contains("0xc0000374"));
+        assert_eq!(
+            text,
+            "LYNX crashed: the C library's heap-corruption abort (signal 6, abort). The emergency save was skipped: the heap is broken.\nC library: free(): invalid pointer\n--- frames\nframe0\nframe1\n"
+        );
+        // no message from the C library: no such line, but the frames heading stays
+        let path = w.write_heap_crash_file(false, 124, 6, "", "").unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(!text.contains("C library:"));
+        assert!(text.contains("--- frames\n"));
+        // a message already ending in a newline does not gain a blank line
+        assert!(heap_crash_file_text(false, 6, "malloc(): corrupted top size\n", "").contains("top size\n--- frames"));
+        let path = w.write_heap_crash_file(true, 0, 0xC000_0374, "ignored", "ignored").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "LYNX crashed: heap corruption (exception 0xc0000374). The emergency save was skipped: the heap is broken.\r\n"
+        );
         // no folder: nothing written
-        assert!(Watchdog::new(None, 60).write_heap_crash_file(false, 0, 0).is_none());
+        assert!(Watchdog::new(None, 60).write_heap_crash_file(false, 0, 0, "", "").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plugin_thread_faults_where_names_the_file_and_offset() {
+        assert_eq!(plugin_thread_fault_where("/opt/VST3/Synth.vst3/Synth", 0x1234, false), "Synth+0x1234");
+        assert_eq!(plugin_thread_fault_where("Synth", 0, false), "Synth+0x0");
+        assert_eq!(plugin_thread_fault_where(r"C:\Program Files\VST\Synth.dll", 0xabc, true), "Synth.dll+0xabc");
+        assert_eq!(plugin_thread_fault_where("C:/VST/Synth.dll", 0x10, true), "Synth.dll+0x10");
+        // the Unix list cuts only at '/', a backslash stays part of the name
+        assert_eq!(plugin_thread_fault_where(r"C:\VST\Synth.dll", 0x10, false), r"C:\VST\Synth.dll+0x10");
+        let fault = PluginThreadFault::new("/lib/plug.so".into(), 0x4c59_000b, 0x40, false);
+        assert_eq!(fault.module, "/lib/plug.so");
+        assert_eq!(fault.where_, "plug.so+0x40");
     }
 
     #[cfg(unix)]

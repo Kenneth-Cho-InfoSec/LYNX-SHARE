@@ -9,3 +9,4 @@ lynx-core = { workspace = true }
 lynx-core-d = { workspace = true }
 lynx-plugin-d = { workspace = true }
 lynx-effect-registry = { path = "../lynx-effect-registry" }
+lynx-platform = { workspace = true }

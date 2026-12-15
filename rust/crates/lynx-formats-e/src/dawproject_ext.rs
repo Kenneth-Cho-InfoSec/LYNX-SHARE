@@ -429,21 +429,26 @@ pub fn effect_from_state_text(
 }
 
 /// A foreign plug-in's format, as the DAWproject XML names its element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ForeignFormat {
+    #[default]
+    None,
     Vst2,
     Vst3,
     Clap,
 }
 
 /// A foreign plug-in found in a DAWproject, at the boundary (the engine's `ForeignPlugin` lives elsewhere).
-#[derive(Clone, Debug, PartialEq)]
+/// `state` is in FL's record layout (a VST3's `.vstpreset` converted, a VST2's `.fxp` / `.fxb` converted;
+/// a CLAP's own stream kept raw), empty when the project carries none the import can use.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ForeignPlugin {
     pub name: String,
     pub format: ForeignFormat,
     pub vst2_id: u32,
     pub clap_id: String,
     pub class_id: Option<[u8; 16]>,
+    pub state: Vec<u8>,
 }
 
 /// A plug-in and whether the project uses it as an instrument (its `deviceRole`).
@@ -500,6 +505,294 @@ pub fn vst2_id_of(text: &str) -> u32 {
     }
 }
 
+/// What `Imp::pluginOf` found, with the report notes the C++ files under approximated / notReproduced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginOf {
+    pub plugin: ForeignPlugin,
+    pub approximated: Vec<String>,
+    pub not_reproduced: Vec<String>,
+}
+
+/// A device's `State` file bytes (`Imp::stateOf`): empty for no `State` child or an empty `path`, an
+/// external state is noted and dropped, otherwise the embedded entry the caller resolves (`embedded` is
+/// `Imp::embedded`'s boundary: path and the "what" it names). Notes go into `out` (notReproduced).
+pub fn plugin_state_of(
+    d: &lynx_formats::xml::Element<'_>,
+    embedded: &dyn Fn(&str, &str) -> Option<Vec<u8>>,
+    out: &mut PluginOf,
+) {
+    let st = d.child("State");
+    let Some(st) = st.filter(|st| !st.attr("path").is_empty()) else { return };
+    if crate::dawproject_helpers::flag(Some(&st), "external", false) {
+        out.not_reproduced.push("Plug-in state stored outside the project".into());
+        return;
+    }
+    out.plugin.state = embedded(&st.attr("path"), "Plug-in state").unwrap_or_default();
+}
+
+/// One foreign plug-in device element (`Imp::pluginOf`, C++ lines 814-883): the name (deviceName, else the
+/// device's own name), its ids, and its state file converted to FL's record layout. A VST3 `.vstpreset`
+/// also supplies the class id when `deviceID` holds none (a zero id in the file does not); a VST2 `.fxp`
+/// program chunk is noted as loaded as the plug-in's chunk. `None` for an element that is no plug-in.
+pub fn plugin_of(
+    d: &lynx_formats::xml::Element<'_>,
+    embedded: &dyn Fn(&str, &str) -> Option<Vec<u8>>,
+) -> Option<PluginOf> {
+    let tag = d.name();
+    if !matches!(tag, "Vst3Plugin" | "Vst2Plugin" | "ClapPlugin") {
+        return None;
+    }
+    let name = {
+        let n = d.attr("deviceName");
+        if n.is_empty() { d.attr("name") } else { n }
+    };
+    let id = d.attr("deviceID");
+    let mut out = PluginOf {
+        plugin: ForeignPlugin { name: name.clone(), ..Default::default() },
+        approximated: Vec::new(),
+        not_reproduced: Vec::new(),
+    };
+    match tag {
+        "Vst3Plugin" => {
+            out.plugin.format = ForeignFormat::Vst3;
+            out.plugin.class_id = vst3_class_id_from_text(&id);
+            plugin_state_of(d, embedded, &mut out);
+            if !out.plugin.state.is_empty() {
+                let bytes = std::mem::take(&mut out.plugin.state);
+                match read_vst_preset(&bytes) {
+                    Some((from_file, component, controller)) => {
+                        if out.plugin.class_id.is_none() && from_file != [0u8; 16] {
+                            out.plugin.class_id = Some(from_file);
+                        }
+                        out.plugin.state = fl_vst3_state(&component, &controller);
+                    }
+                    None => out.approximated.push(format!(
+                        "VST3 state that is not a .vstpreset (the plug-in starts at its defaults): {name}"
+                    )),
+                }
+            }
+        }
+        "Vst2Plugin" => {
+            out.plugin.format = ForeignFormat::Vst2;
+            out.plugin.vst2_id = vst2_id_of(&id);
+            plugin_state_of(d, embedded, &mut out);
+            if !out.plugin.state.is_empty() {
+                let bytes = out.plugin.state.clone();
+                match fl_vst2_state_from_fx(&bytes) {
+                    Some((state, from_file)) => {
+                        // FL's record has no program-chunk form: the chunk goes to the plug-in as its chunk
+                        if bytes.len() >= 12 && &bytes[8..12] == b"FPCh" {
+                            out.approximated.push(format!(
+                                "VST2 program chunk (.fxp) loaded as the plug-in's chunk: {name}"
+                            ));
+                        }
+                        if out.plugin.vst2_id == 0 {
+                            out.plugin.vst2_id = from_file;
+                        }
+                        out.plugin.state = state;
+                    }
+                    None => {
+                        out.plugin.state.clear();
+                        out.approximated.push(format!(
+                            "VST2 state that is not an .fxp / .fxb (the plug-in starts at its defaults): {name}"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {
+            out.plugin.format = ForeignFormat::Clap;
+            out.plugin.clap_id = id;
+            plugin_state_of(d, embedded, &mut out);
+        }
+    }
+    Some(out)
+}
+
+/// The export half of `Exp::pluginDevice`'s switch (DawProject.cpp lines 2393-2432): the element
+/// tag, `deviceID` text and state-file extension for a plug-in, with its state converted back to the
+/// file form (FL's VST3 record → `.vstpreset`, FL's VST2 record → `.fxp` / `.fxb`; a CLAP's stream raw).
+/// `vst3_slots` are the ParamIDs of FL record 4 (empty for other formats). `tag` is `None` (with the
+/// note) for a plug-in that is no VST2/VST3/CLAP, as the C++ leaves it out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginDeviceState {
+    pub tag: Option<&'static str>,
+    pub device_id: String,
+    pub ext: &'static str,
+    pub state: Vec<u8>,
+    pub vst3_slots: Vec<i32>,
+    pub notes: Vec<String>,
+}
+
+pub fn plugin_device_state(p: &ForeignPlugin, name: &str) -> PluginDeviceState {
+    let mut out = PluginDeviceState { tag: None, device_id: String::new(), ext: "", state: Vec::new(), vst3_slots: Vec::new(), notes: Vec::new() };
+    match p.format {
+        ForeignFormat::Vst3 => {
+            out.tag = Some("Vst3Plugin");
+            let class_id = p.class_id.unwrap_or_default();
+            out.device_id = vst3_class_id_text(class_id);
+            out.ext = ".vstpreset";
+            let (component, controller) = if p.state.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                match split_fl_vst3_state(&p.state) {
+                    Some(pair) => pair,
+                    None => {
+                        out.notes.push(format!("Plug-in state not carried over: {name}"));
+                        (Vec::new(), Vec::new())
+                    }
+                }
+            };
+            if !component.is_empty() || !controller.is_empty() {
+                out.state = write_vst_preset(class_id, &component, &controller);
+            }
+            out.vst3_slots = lynx_core_d::flwrapper::fl_vst3_param_slots(&p.state);
+        }
+        ForeignFormat::Vst2 => {
+            out.tag = Some("Vst2Plugin");
+            out.device_id = p.vst2_id.to_string();
+            out.ext = ".fxb";
+            out.state = fx_from_fl_vst2_state(&p.state, p.vst2_id);
+            if !out.state.is_empty() && out.state.len() >= 12 && (&out.state[8..12] == b"FxCk" || &out.state[8..12] == b"FPCh") {
+                out.ext = ".fxp";
+            }
+            if !p.state.is_empty() && out.state.is_empty() {
+                out.notes.push(format!("Plug-in state not carried over: {name}"));
+            }
+        }
+        ForeignFormat::Clap => {
+            out.tag = Some("ClapPlugin");
+            out.device_id = p.clap_id.clone();
+            out.ext = ".clap-preset";
+            out.state = p.state.clone();
+        }
+        ForeignFormat::None => {
+            out.notes.push(format!("Plug-in that is not a VST2, VST3 or CLAP (left out): {name}"));
+        }
+    }
+    out
+}
+
+/// `Exp::pluginDevice`'s parameter list (lines 2436-2453): each automated index `k` → its exported
+/// `parameterID` (a VST3's is its slot's ParamID; an index with no slot, or a negative slot, is noted
+/// and left out). Returns the kept `(k, parameterID)` pairs and the notes, in list order.
+pub fn plugin_device_parameters(automated: &[i32], format: ForeignFormat, vst3_slots: &[i32], name: &str) -> (Vec<(i32, i32)>, Vec<String>) {
+    let mut params = Vec::new();
+    let mut notes = Vec::new();
+    for &k in automated {
+        let mut param_id = k;
+        if format == ForeignFormat::Vst3 {
+            match vst3_slots.get(k as usize).copied() {
+                Some(slot) if k >= 0 && slot >= 0 => param_id = slot,
+                _ => {
+                    notes.push(format!("VST3 parameter automation without the parameter's id (left out): {name}"));
+                    continue;
+                }
+            }
+        }
+        params.push((k, param_id));
+    }
+    (params, notes)
+}
+
+/// Append FL's VST3 automation-slots record (record 4: count + the ParamIDs) to a plug-in state
+/// (`Imp::deviceParameters`' tail). A state shorter than the version word is replaced by the empty
+/// FL record that holds the slots, as the C++ does.
+pub fn append_vst3_param_slots(state: &mut Vec<u8>, slots: &[i32]) {
+    if state.len() < 4 {
+        *state = fl_vst3_state(&[], &[]);
+    }
+    put32le(state, 4);
+    put64le(state, (4 + 4 * slots.len()) as u64);
+    put32le(state, slots.len() as u32);
+    for s in slots {
+        put32le(state, *s as u32);
+    }
+}
+
+/// Whose parameter a device's automation lane drives (`AutomationTarget`'s channel/effect param kinds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceParamTarget {
+    Channel { channel: i32, param: i32 },
+    Effect { insert: i32, slot: i32, param: i32 },
+}
+
+/// One automatable device parameter (`Imp::deviceParameters`' `Target` under the `range` law).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceParameter {
+    pub id: String,
+    pub target: DeviceParamTarget,
+    pub min: f64,
+    pub max: f64,
+    pub unit: String,
+    pub name: String,
+    pub track: String,
+}
+
+/// A device's listed parameters (`Imp::deviceParameters`, C++ lines 885-933): each `Parameters` child with
+/// an `id` and a `parameterID` becomes a range-law target. A VST3's ParamID is mapped to its slot index
+/// (the slots, in list order, are appended to its state as FL record 4 when `vst3_state` is given —
+/// even a negative ParamID takes a slot, as in the C++). Parameters without a `parameterID`, and a
+/// device `Enabled` id, are returned as `explained` (id → why its automation is not kept), in list order.
+pub fn device_parameters(
+    d: &lynx_formats::xml::Element<'_>,
+    instrument: bool,
+    channel: i32,
+    insert: i32,
+    slot: i32,
+    track: &str,
+    vst3_state: Option<&mut Vec<u8>>,
+) -> (Vec<DeviceParameter>, Vec<(String, String)>) {
+    use crate::dawproject_helpers::num;
+    let mut params = Vec::new();
+    let mut explained: Vec<(String, String)> = Vec::new();
+    let mut slots: Vec<i32> = Vec::new();
+    if let Some(parameters) = d.child("Parameters") {
+        for p in parameters.children("") {
+            let id = p.attr("id");
+            if id.is_empty() {
+                continue;
+            }
+            if !p.has_attr("parameterID") {
+                explained.push((id, "Automation of a device parameter without an id".into()));
+                continue;
+            }
+            let mut param = num(Some(&p), "parameterID", -1.0) as i32;
+            if vst3_state.is_some() {
+                slots.push(param);
+                param = (slots.len() - 1) as i32;
+            }
+            if param < 0 {
+                continue;
+            }
+            let is_bool = p.name() == "BoolParameter";
+            let name = p.attr("name");
+            params.push(DeviceParameter {
+                id,
+                target: if instrument {
+                    DeviceParamTarget::Channel { channel, param }
+                } else {
+                    DeviceParamTarget::Effect { insert, slot, param }
+                },
+                min: if is_bool { 0.0 } else { num(Some(&p), "min", 0.0) },
+                max: if is_bool { 1.0 } else { num(Some(&p), "max", 1.0) },
+                unit: p.attr("unit"),
+                name: if name.is_empty() { format!("Parameter {param}") } else { name },
+                track: track.to_string(),
+            });
+        }
+    }
+    if let Some(state) = vst3_state {
+        if !slots.is_empty() {
+            append_vst3_param_slots(state, &slots);
+        }
+    }
+    if let Some(en) = d.child("Enabled").filter(|en| en.has_attr("id")) {
+        explained.push((en.attr("id"), "Device on / off automation".into()));
+    }
+    (params, explained)
+}
+
 fn collect_plugins(e: &lynx_formats::xml::Element<'_>, out: &mut Vec<PluginUse>) {
     for c in e.children("") {
         let name = c.name();
@@ -511,6 +804,7 @@ fn collect_plugins(e: &lynx_formats::xml::Element<'_>, out: &mut Vec<PluginUse>)
                 vst2_id: 0,
                 clap_id: String::new(),
                 class_id: None,
+                state: Vec::new(),
             };
             match name {
                 "Vst3Plugin" => {
@@ -970,5 +1264,166 @@ mod tests {
         assert!(near(rebuilt.pts[0].beat, 4.0));
         assert!(near(rebuilt.pts[1].beat, 8.0));
         assert!(near(rebuilt.pts[2].beat, 12.0));
+    }
+
+    fn device_of(xml: &str) -> lynx_formats::xml::Document {
+        let mut doc = lynx_formats::xml::Document::default();
+        doc.parse(xml.to_string()).unwrap();
+        doc
+    }
+
+    // Ported from Imp::pluginOf (DawProject.cpp lines 814-883) with the plugin_state_files cases of
+    // DawProject190jfTests.inc: a .vstpreset's class id fills a missing deviceID, the state becomes
+    // FL's record, and a .fxp program chunk is noted (the handmade project's VST2, 1415534897).
+    #[test]
+    fn plugin_of_converts_state_files() {
+        use crate::plugin_presets::{FxFile, FxKind, write_fx};
+        use lynx_core_d::flwrapper::parse_fl_vst2_state;
+        let cls = vst3_class_id([0x12345678, 0x9ABCDEF0u32 as i32, 0x0F1E2D3C, 0x4B5A6978]);
+        let preset = write_vst_preset(cls, &[1, 2, 3], &[4]);
+        let doc = device_of(r#"<Vst3Plugin deviceID="" name="Serum"><State path="plugins/Serum.vstpreset"/></Vst3Plugin>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|path, what| {
+            assert_eq!((path, what), ("plugins/Serum.vstpreset", "Plug-in state"));
+            Some(preset.clone())
+        }).unwrap();
+        assert_eq!(got.plugin.name, "Serum");
+        assert_eq!(got.plugin.class_id, Some(cls));
+        assert_eq!(got.plugin.state, fl_vst3_state(&[1, 2, 3], &[4]));
+        assert!(got.approximated.is_empty() && got.not_reproduced.is_empty());
+        // a deviceID in the XML wins over the file's; unreadable state is noted and dropped
+        let doc = device_of(r#"<Vst3Plugin deviceID="0000000000000000000000000000002A" deviceName="X"><State path="plugins/x"/></Vst3Plugin>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|_, _| Some(b"junk".to_vec())).unwrap();
+        assert_eq!(got.plugin.class_id, Some(vst3_class_id([0, 0, 0, 42])));
+        assert!(got.plugin.state.is_empty());
+        assert_eq!(got.approximated, vec!["VST3 state that is not a .vstpreset (the plug-in starts at its defaults): X"]);
+        // VST2 program chunk: noted, id from the file when the XML has none
+        let fx = FxFile { kind: FxKind::ChunkProgram, plugin_id: 1415534897, program_name: "Init".into(), chunk: vec![9, 8, 7], ..Default::default() };
+        let fxp = write_fx(&fx);
+        assert_eq!(&fxp[8..12], b"FPCh");
+        let doc = device_of(r#"<Vst2Plugin deviceID="" deviceName="Verb"><State path="plugins/Verb.fxp"/></Vst2Plugin>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|_, _| Some(fxp.clone())).unwrap();
+        assert_eq!(got.plugin.vst2_id, 1415534897);
+        assert_eq!(got.approximated, vec!["VST2 program chunk (.fxp) loaded as the plug-in's chunk: Verb"]);
+        let mut parsed = Default::default();
+        assert!(parse_fl_vst2_state(&got.plugin.state, &mut parsed));
+        assert_eq!(parsed.chunk, vec![9, 8, 7]);
+        // VST2 state that is not an .fxp / .fxb: noted, dropped; no State child: nothing asked
+        let doc = device_of(r#"<Vst2Plugin deviceID="7" deviceName="Verb"><State path="p"/></Vst2Plugin>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|_, _| Some(vec![1, 2, 3])).unwrap();
+        assert!(got.plugin.state.is_empty());
+        assert_eq!(got.approximated, vec!["VST2 state that is not an .fxp / .fxb (the plug-in starts at its defaults): Verb"]);
+        let doc = device_of(r#"<Vst2Plugin deviceID="7" deviceName="Verb"/>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|_, _| panic!("no State: embedded must not be asked")).unwrap();
+        assert!(got.plugin.state.is_empty() && got.approximated.is_empty());
+        // an external state is not reproduced (embedded never asked); CLAP keeps its stream raw
+        let doc = device_of(r#"<ClapPlugin deviceID="org.x" deviceName="C"><State path="/elsewhere/c" external="true"/></ClapPlugin>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|_, _| panic!("external: embedded must not be asked")).unwrap();
+        assert_eq!(got.plugin.clap_id, "org.x");
+        assert!(got.plugin.state.is_empty());
+        assert_eq!(got.not_reproduced, vec!["Plug-in state stored outside the project"]);
+        let doc = device_of(r#"<ClapPlugin deviceID="org.x"><State path="plugins/c.clap-preset"/></ClapPlugin>"#);
+        let got = plugin_of(&doc.root().unwrap(), &|_, _| Some(vec![5, 6])).unwrap();
+        assert_eq!(got.plugin.state, vec![5, 6]);
+        let doc = device_of(r#"<Compressor/>"#);
+        assert_eq!(plugin_of(&doc.root().unwrap(), &|_, _| None), None);
+    }
+
+    // Ported from Imp::deviceParameters (DawProject.cpp lines 885-933): targets by parameterID, a
+    // BoolParameter's forced 0..1, the explained list, and FL record 4 slot mapping for a VST3.
+    #[test]
+    fn device_parameters_map_and_slot_vst3() {
+        let doc = device_of(r#"<Vst3Plugin deviceName="S"><Parameters><RealParameter id="p1" parameterID="414" name="Gain" unit="normalized" min="0" max="1"/><BoolParameter id="p2" parameterID="7" name="" min="-5" max="9"/><RealParameter id="p3" name="NoId"/><RealParameter parameterID="3" name="NoElementId"/><RealParameter id="p4" parameterID="-2" name="Negative"/></Parameters><Enabled id="en"/></Vst3Plugin>"#);
+        let d = doc.root().unwrap();
+        let (params, explained) = device_parameters(&d, false, 0, 2, 1, "Track1", None);
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0].target, DeviceParamTarget::Effect { insert: 2, slot: 1, param: 414 });
+        assert_eq!((params[0].min, params[0].max, params[0].unit.as_str(), params[0].name.as_str(), params[0].track.as_str()), (0.0, 1.0, "normalized", "Gain", "Track1"));
+        assert_eq!(params[1].target, DeviceParamTarget::Effect { insert: 2, slot: 1, param: 7 });
+        assert_eq!((params[1].min, params[1].max), (0.0, 1.0));
+        assert_eq!(params[1].name, "Parameter 7");
+        assert_eq!(explained, vec![("p3".into(), "Automation of a device parameter without an id".into()), ("en".into(), "Device on / off automation".into())]);
+        let (params, _) = device_parameters(&d, true, 5, 0, 0, "", None);
+        assert_eq!(params[0].target, DeviceParamTarget::Channel { channel: 5, param: 414 });
+        // VST3: slot indexes; even a negative ParamID takes a slot; FL record 4 replaces a short state
+        let mut state: Vec<u8> = Vec::new();
+        let (params, _) = device_parameters(&d, false, 0, 1, 0, "", Some(&mut state));
+        assert_eq!(params.iter().map(|p| p.target).collect::<Vec<_>>(), vec![DeviceParamTarget::Effect { insert: 1, slot: 0, param: 0 }, DeviceParamTarget::Effect { insert: 1, slot: 0, param: 1 }, DeviceParamTarget::Effect { insert: 1, slot: 0, param: 2 }]);
+        assert_eq!(params[2].name, "Negative"); // a given name is kept
+        assert_eq!(params[1].name, "Parameter 1"); // no name: the default uses the slot index, not the ParamID
+        assert_eq!(lynx_core_d::flwrapper::fl_vst3_param_slots(&state), vec![414, 7, -2]);
+        // onto an existing state the record appends; with no parameters nothing is appended
+        let mut state = fl_vst3_state(&[1], &[2]);
+        let base = state.len();
+        append_vst3_param_slots(&mut state, &[9]);
+        assert_eq!(&state[..base], &fl_vst3_state(&[1], &[2]));
+        assert_eq!(lynx_core_d::flwrapper::fl_vst3_param_slots(&state), vec![9]);
+        let before = state.clone();
+        let doc2 = device_of(r#"<Vst3Plugin><Enabled id="e"/></Vst3Plugin>"#);
+        let (params, explained) = device_parameters(&doc2.root().unwrap(), false, 0, 0, 0, "", Some(&mut state));
+        assert!(params.is_empty());
+        assert_eq!(explained, vec![("e".into(), "Device on / off automation".into())]);
+        assert_eq!(state, before);
+    }
+
+    // Ported from Exp::pluginDevice (DawProject.cpp lines 2393-2453): the export state conversion is
+    // the inverse of plugin_of, which the round-trip test of DawProject190jfTests.inc checks.
+    #[test]
+    fn plugin_device_state_export_round_trip() {
+        use lynx_core_d::flwrapper::{FlVst2State, write_fl_vst2_state};
+        let cls = vst3_class_id([0x12345678, 0x9ABCDEF0u32 as i32, 0x0F1E2D3C, 0x4B5A6978]);
+        let mut state = fl_vst3_state(&[1, 2, 3], &[4]);
+        append_vst3_param_slots(&mut state, &[1, 414]);
+        let p = ForeignPlugin { name: "Serum".into(), format: ForeignFormat::Vst3, class_id: Some(cls), state, ..Default::default() };
+        let out = plugin_device_state(&p, "Serum");
+        assert_eq!(out.tag, Some("Vst3Plugin"));
+        assert_eq!(out.device_id, "123456789ABCDEF00F1E2D3C4B5A6978");
+        assert_eq!(out.ext, ".vstpreset");
+        assert_eq!(out.vst3_slots, vec![1, 414]);
+        assert_eq!(read_vst_preset(&out.state), Some((cls, vec![1, 2, 3], vec![4])));
+        assert!(out.notes.is_empty());
+        // automated slots map through record 4; a missing or negative slot is noted and left out
+        let (params, notes) = plugin_device_parameters(&[1, 0, 5], ForeignFormat::Vst3, &[1, 414], "Serum");
+        assert_eq!(params, vec![(1, 414), (0, 1)]);
+        assert_eq!(notes, vec!["VST3 parameter automation without the parameter's id (left out): Serum"]);
+        let (params, notes) = plugin_device_parameters(&[0], ForeignFormat::Vst3, &[-1], "Serum");
+        assert!(params.is_empty() && notes.len() == 1);
+        let (params, notes) = plugin_device_parameters(&[7], ForeignFormat::Vst2, &[], "Verb");
+        assert_eq!(params, vec![(7, 7)]);
+        assert!(notes.is_empty());
+        // an un-splittable VST3 state is not carried over (noted), and neither is a non-FX VST2 state
+        let p = ForeignPlugin { format: ForeignFormat::Vst3, state: vec![9, 9, 9, 9], ..Default::default() };
+        let out = plugin_device_state(&p, "X");
+        assert!(out.state.is_empty());
+        assert_eq!(out.notes, vec!["Plug-in state not carried over: X"]);
+        assert_eq!(out.device_id, "00000000000000000000000000000000"); // no class id: the zero id
+        // VST2: a bank chunk stays .fxb, a program chunk becomes .fxp
+        let bank = FlVst2State { flags: 8, current_program: 3, chunk: vec![9, 9, 8], ..Default::default() };
+        let p = ForeignPlugin { format: ForeignFormat::Vst2, vst2_id: 0x41424344, state: write_fl_vst2_state(&bank), ..Default::default() };
+        let out = plugin_device_state(&p, "Verb");
+        assert_eq!((out.tag, out.device_id.as_str(), out.ext), (Some("Vst2Plugin"), "1094861636", ".fxb"));
+        assert_eq!(&out.state[8..12], b"FBCh");
+        // a −6 program-chunk record (hand-built: lynx-core-d's writer always emits version −9, so a
+        // program chunk does not survive fl_vst2_state_from_fx → fx_from_fl_vst2_state today — see PORTING.md)
+        let mut prog_state = Vec::new();
+        prog_state.extend_from_slice(&(-6i32).to_le_bytes());
+        prog_state.push(8);
+        prog_state.extend_from_slice(&1i32.to_le_bytes());
+        prog_state.extend_from_slice(&0i32.to_le_bytes());
+        prog_state.push(1);
+        let p = ForeignPlugin { format: ForeignFormat::Vst2, vst2_id: 7, state: prog_state, ..Default::default() };
+        let out = plugin_device_state(&p, "Verb");
+        assert_eq!(out.ext, ".fxp");
+        assert_eq!(&out.state[8..12], b"FPCh");
+        let p = ForeignPlugin { format: ForeignFormat::Vst2, state: vec![1, 2, 3], ..Default::default() };
+        let out = plugin_device_state(&p, "Verb");
+        assert!(out.state.is_empty());
+        assert_eq!(out.notes, vec!["Plug-in state not carried over: Verb"]);
+        // CLAP keeps its stream; a plug-in of no known format is left out with its note
+        let p = ForeignPlugin { format: ForeignFormat::Clap, clap_id: "org.x".into(), state: vec![5], ..Default::default() };
+        let out = plugin_device_state(&p, "C");
+        assert_eq!((out.tag, out.device_id.as_str(), out.ext, out.state.as_slice()), (Some("ClapPlugin"), "org.x", ".clap-preset", &[5][..]));
+        let out = plugin_device_state(&ForeignPlugin::default(), "Mystery");
+        assert_eq!(out.tag, None);
+        assert_eq!(out.notes, vec!["Plug-in that is not a VST2, VST3 or CLAP (left out): Mystery"]);
     }
 }

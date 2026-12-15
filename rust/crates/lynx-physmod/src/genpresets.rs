@@ -92,8 +92,23 @@ fn float_list(v: &[f32]) -> String {
     v.iter().map(|&x| float_token(x)).collect::<Vec<_>>().join(" ")
 }
 
+/// `tokens` in the C++: an `istringstream >>` split, on the "C" locale's
+/// whitespace only (space, tab, newline, vertical tab, form feed, CR) —
+/// a non-breaking space stays inside its token there and fails the parse.
+fn tokens(value: &str) -> Vec<&str> {
+    value
+        .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 fn read_floats(value: &str) -> Option<Vec<f32>> {
-    value.split_whitespace().map(parse_float_token).collect()
+    tokens(value).into_iter().map(parse_float_token).collect()
+}
+
+/// `trim` in the C++: spaces, tabs and line endings only.
+fn trim(value: &str) -> &str {
+    value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
 
 fn looks_like_preset(text: &str) -> bool {
@@ -133,7 +148,7 @@ pub fn from_text(text: &str) -> Option<Preset> {
         match key {
             "name" => p.name = unescape(value),
             "generator" => {
-                let kind = kind_from_id(value.trim())?;
+                let kind = kind_from_id(trim(value))?;
                 p.kind = kind;
                 have_kind = true;
             }
@@ -170,5 +185,30 @@ mod tests {
         assert!(from_text(&format!("{HEADER}\nname: x\n")).is_none());
         assert!(from_text(&format!("{HEADER}\ngenerator: unknown\n")).is_none());
         assert!(from_text(&format!("{HEADER}\ngenerator: lynxmodel\nmodelParams: bad\n")).is_none());
+    }
+
+    #[test]
+    fn token_whitespace_matches_the_cpp_stream() {
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::LynxModel;
+        c.model_params = lm::preset(lm::model::MARIMBA);
+        // tabs and vertical tabs separate tokens, as in an istringstream
+        let mut manual = String::from(HEADER);
+        manual.push_str("\nname: T\ngenerator: \t lynxmodel \nmodelParams: \t");
+        manual.push_str(&c.model_params.iter().map(|v| float_token(*v)).collect::<Vec<_>>().join("\x0b"));
+        manual.push('\n');
+        let parsed = from_text(&manual).expect("tab/vt separated tokens parse");
+        assert_eq!(parsed.sound.model_params, c.model_params);
+        // a non-breaking space is not stream whitespace: it stays in the token
+        // and the float parse refuses the whole line
+        let nbsp = manual.replace('\x0b', "\u{00a0}");
+        assert!(from_text(&nbsp).is_none());
+        // the generator value is trimmed of spaces/tabs/line-endings only: a
+        // vertical tab (not in the C++ trim set) keeps the id unknown
+        let vt = manual.replace("lynxmodel", "\x0blynxmodel");
+        assert!(from_text(&vt).is_none());
+        // upper-case hex tokens parse, as parseFloatToken accepts A-F
+        let upper = manual.replace("3f", "3F");
+        assert!(from_text(&upper).is_some());
     }
 }

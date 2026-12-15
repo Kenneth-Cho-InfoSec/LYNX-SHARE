@@ -534,6 +534,446 @@ pub fn depth_text(v: f64) -> String {
     if iv > 0 { format!("+{iv}%") } else { format!("{iv}%") }
 }
 
+// ---------------------------------------------------------------------------
+// ModulatorRow / ModulatorsPanel: knob specs, row & panel layouts, scope geometry
+// (the rest of `AutomationUi.cpp`'s modulator window: msSpec/pctSpec at ~1908,
+// ModulatorRow at ~1983, paintScope at ~2349, ModulatorsPanel at ~2482).
+
+fn m_take_left(r: &mut Rect, w: i32) -> Rect {
+    let w = w.min(r.w).max(0);
+    let out = Rect::new(r.x, r.y, w, r.h);
+    r.x += w;
+    r.w -= w;
+    out
+}
+
+fn m_take_right(r: &mut Rect, w: i32) -> Rect {
+    let w = w.min(r.w).max(0);
+    let out = Rect::new(r.x + r.w - w, r.y, w, r.h);
+    r.w -= w;
+    out
+}
+
+fn m_take_top(r: &mut Rect, h: i32) -> Rect {
+    let h = h.min(r.h).max(0);
+    let out = Rect::new(r.x, r.y, r.w, h);
+    r.y += h;
+    r.h -= h;
+    out
+}
+
+fn m_reduced(r: Rect, dx: i32, dy: i32) -> Rect {
+    Rect::new(r.x + dx, r.y + dy, (r.w - 2 * dx).max(0), (r.h - 2 * dy).max(0))
+}
+
+fn m_centre(r: Rect, w: i32, h: i32) -> Rect {
+    Rect::new(r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h)
+}
+
+fn m_trimmed_right(r: Rect, dx: i32) -> Rect {
+    Rect::new(r.x, r.y, (r.w - dx).max(0), r.h)
+}
+
+/// One of `ModulatorRow`'s ten knobs (`msSpec` / `pctSpec` / the inline specs in its constructor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModKnob {
+    Hz,
+    Phase,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+    Gain,
+    Glide,
+    Smooth,
+    Macro,
+}
+
+/// A knob's spec as the C++ `ui::ValueSpec` literals state it. `pixels_for_range` is 200 only for the
+/// `msSpec` knobs, 0 elsewhere (the C++ leaves the default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModKnobSpec {
+    pub id: ModKnob,
+    pub name: &'static str,
+    pub minimum: f64,
+    pub maximum: f64,
+    pub default: f64,
+    pub interval: f64,
+    pub pixels_for_range: f64,
+}
+
+pub const MOD_KNOBS: [ModKnobSpec; 10] = [
+    ModKnobSpec { id: ModKnob::Hz, name: "Rate", minimum: 0.01, maximum: 20.0, default: 1.0, interval: 0.0, pixels_for_range: 0.0 },
+    ModKnobSpec { id: ModKnob::Phase, name: "Phase", minimum: 0.0, maximum: 359.0, default: 0.0, interval: 1.0, pixels_for_range: 0.0 },
+    ModKnobSpec { id: ModKnob::Attack, name: "Attack", minimum: 0.0, maximum: 2000.0, default: 10.0, interval: 0.0, pixels_for_range: 200.0 },
+    ModKnobSpec { id: ModKnob::Decay, name: "Decay", minimum: 0.0, maximum: 5000.0, default: 300.0, interval: 0.0, pixels_for_range: 200.0 },
+    ModKnobSpec { id: ModKnob::Sustain, name: "Sustain", minimum: 0.0, maximum: 100.0, default: 60.0, interval: 1.0, pixels_for_range: 0.0 },
+    ModKnobSpec { id: ModKnob::Release, name: "Release", minimum: 0.0, maximum: 5000.0, default: 250.0, interval: 0.0, pixels_for_range: 200.0 },
+    ModKnobSpec { id: ModKnob::Gain, name: "Gain", minimum: -24.0, maximum: 24.0, default: 0.0, interval: 0.0, pixels_for_range: 0.0 },
+    ModKnobSpec { id: ModKnob::Glide, name: "Glide", minimum: 0.0, maximum: 100.0, default: 0.0, interval: 1.0, pixels_for_range: 0.0 },
+    ModKnobSpec { id: ModKnob::Smooth, name: "Smooth", minimum: 0.0, maximum: 100.0, default: 0.0, interval: 1.0, pixels_for_range: 0.0 },
+    ModKnobSpec { id: ModKnob::Macro, name: "Macro", minimum: 0.0, maximum: 100.0, default: 0.0, interval: 0.0, pixels_for_range: 0.0 },
+];
+
+pub fn mod_knob_spec(id: ModKnob) -> ModKnobSpec {
+    MOD_KNOBS.iter().copied().find(|s| s.id == id).unwrap()
+}
+
+/// The knob's text for a display value (`toText` of its spec): Hz for Rate, degrees for Phase (truncated),
+/// `msSpec`'s text for the times, `pctSpec`'s rounded percent, and the signed dB for Gain.
+pub fn mod_knob_text(id: ModKnob, v: f64) -> String {
+    match id {
+        ModKnob::Hz => hz_text(v),
+        ModKnob::Phase => phase_text(v),
+        ModKnob::Attack | ModKnob::Decay | ModKnob::Release => ms_text(v),
+        ModKnob::Sustain | ModKnob::Glide | ModKnob::Smooth | ModKnob::Macro => pct_text(v),
+        ModKnob::Gain => gain_text(v),
+    }
+}
+
+/// The knob's display value of `m` (the C++ getters: phase in degrees, the percents scaled ×100).
+pub fn mod_knob_value(m: &Modulator, id: ModKnob) -> f64 {
+    match id {
+        ModKnob::Hz => m.hz,
+        ModKnob::Phase => m.phase as f64 * 360.0,
+        ModKnob::Attack => m.attack as f64,
+        ModKnob::Decay => m.decay as f64,
+        ModKnob::Sustain => m.sustain as f64 * 100.0,
+        ModKnob::Release => m.release as f64,
+        ModKnob::Gain => m.gain as f64,
+        ModKnob::Glide => m.glide as f64 * 100.0,
+        ModKnob::Smooth => m.smooth as f64 * 100.0,
+        ModKnob::Macro => m.macro_value as f64 * 100.0,
+    }
+}
+
+/// Writes a turned knob's display value into `m` (the C++ setters, cast back to `f32`).
+pub fn set_mod_knob_value(m: &mut Modulator, id: ModKnob, v: f64) {
+    match id {
+        ModKnob::Hz => m.hz = v,
+        ModKnob::Phase => m.phase = (v / 360.0) as f32,
+        ModKnob::Attack => m.attack = v as f32,
+        ModKnob::Decay => m.decay = v as f32,
+        ModKnob::Sustain => m.sustain = (v / 100.0) as f32,
+        ModKnob::Release => m.release = v as f32,
+        ModKnob::Gain => m.gain = v as f32,
+        ModKnob::Glide => m.glide = (v / 100.0) as f32,
+        ModKnob::Smooth => m.smooth = (v / 100.0) as f32,
+        ModKnob::Macro => m.macro_value = (v / 100.0) as f32,
+    }
+}
+
+/// The Macro knob's automatable target (`macroSpec.target`): this modulator's own macro, for its index.
+pub fn macro_knob_target(index: i32) -> AutomationTarget {
+    AutomationTarget { kind: AutomationTargetKind::ModulatorMacro, index, slot: 0, param: 0 }
+}
+
+/// A route's depth knob spec (`Depth`, −100…100 %, step 1, truncated-int text).
+pub const ROUTE_DEPTH_MIN: f64 = -100.0;
+pub const ROUTE_DEPTH_MAX: f64 = 100.0;
+/// A route's base knob: `pctSpec("Base", 50)` with its interval cleared.
+pub const ROUTE_BASE_DEFAULT: f64 = 50.0;
+
+/// A route depth knob's display value (`routes[r].depth * 100`, 0 when the route is gone).
+pub fn route_depth_value(m: &Modulator, r: usize) -> f64 {
+    m.routes.get(r).map_or(0.0, |route| route.depth as f64 * 100.0)
+}
+
+pub fn set_route_depth_value(m: &mut Modulator, r: usize, v: f64) {
+    if let Some(route) = m.routes.get_mut(r) {
+        route.depth = (v / 100.0) as f32;
+    }
+}
+
+/// A route base knob's display value (`max(0, base) * 100`, 0 when the route is gone).
+pub fn route_base_value(m: &Modulator, r: usize) -> f64 {
+    m.routes.get(r).map_or(0.0, |route| route.base.max(0.0) as f64 * 100.0)
+}
+
+pub fn set_route_base_value(m: &mut Modulator, r: usize, v: f64) {
+    if let Some(route) = m.routes.get_mut(r) {
+        route.base = (v / 100.0) as f32;
+    }
+}
+
+/// Whether a route's base knob shows (`routes[r].base >= 0`: only a hosted plugin's parameter has one).
+pub fn route_base_visible(m: &Modulator, r: usize) -> bool {
+    m.routes.get(r).is_some_and(|route| route.base >= 0.0)
+}
+
+/// The rate combo's selected id: `r + 1` for the rate within 1e-6 of `m.beats`, else 0 (nothing selected).
+pub fn rate_selected_id(m: &Modulator) -> i32 {
+    let mut id = 0;
+    for (r, rate) in RATES.iter().enumerate() {
+        if (rate - m.beats).abs() < 1.0e-6 {
+            id = r as i32 + 1;
+        }
+    }
+    id
+}
+
+/// `steps.resize (n, 0)` with `n` clamped to 1…32 (the step-count combo's change).
+pub fn resize_steps(m: &mut Modulator, n: i32) {
+    m.steps.resize(n.clamp(1, 32) as usize, 0.0);
+}
+
+/// The step-count combo's selected id: the step count clamped to 1…32.
+pub fn step_count_selected_id(m: &Modulator) -> i32 {
+    (m.steps.len() as i32).clamp(1, 32)
+}
+
+/// One route line of a `ModulatorRow`: its remove ×, depth knob and base knob rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModRouteLayout {
+    pub remove: Rect,
+    pub depth: Rect,
+    pub base: Rect,
+    pub base_visible: bool,
+}
+
+/// Every control rectangle of a `ModulatorRow` (`resized()`), from its local bounds. Invisible controls
+/// keep the default (empty) rect and consume no width, exactly as the C++ `box`/`dial` lambdas skip them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModRowLayout {
+    pub handle: Rect,
+    pub name: Rect,
+    pub kind_area: Rect,
+    pub host: Rect,
+    pub remove: Rect,
+    pub assign: Rect,
+    pub source: Rect,
+    pub shape: Rect,
+    pub step_count: Rect,
+    pub sync: Rect,
+    pub rate: Rect,
+    pub hz: Rect,
+    pub phase: Rect,
+    pub attack: Rect,
+    pub decay: Rect,
+    pub sustain: Rect,
+    pub release: Rect,
+    pub gain: Rect,
+    pub glide: Rect,
+    pub smooth: Rect,
+    pub macro_knob: Rect,
+    pub unipolar: Rect,
+    pub scope: Rect,
+    pub routes: Vec<ModRouteLayout>,
+}
+
+pub fn mod_row_layout(bounds: Rect, m: &Modulator) -> ModRowLayout {
+    let c = mod_row_controls(m);
+    let mut out = ModRowLayout {
+        handle: Rect::default(), name: Rect::default(), kind_area: Rect::default(), host: Rect::default(),
+        remove: Rect::default(), assign: Rect::default(), source: Rect::default(), shape: Rect::default(),
+        step_count: Rect::default(), sync: Rect::default(), rate: Rect::default(), hz: Rect::default(),
+        phase: Rect::default(), attack: Rect::default(), decay: Rect::default(), sustain: Rect::default(),
+        release: Rect::default(), gain: Rect::default(), glide: Rect::default(), smooth: Rect::default(),
+        macro_knob: Rect::default(), unipolar: Rect::default(), scope: Rect::default(), routes: Vec::new(),
+    };
+    // the head row
+    let mut head = m_reduced(m_take_top(&mut bounds.clone(), MOD_HEAD_HEIGHT), 6, 4);
+    out.handle = m_take_left(&mut head, 20);
+    m_take_left(&mut head, 4);
+    let name_box = m_take_left(&mut head, 96);
+    out.name = m_centre(name_box, 96, 24);
+    m_take_left(&mut head, 6);
+    out.kind_area = m_take_left(&mut head, 124);
+    m_take_left(&mut head, 6);
+    let host_box = m_take_left(&mut head, 150);
+    out.host = m_centre(host_box, 150, 24);
+    let remove_box = m_take_right(&mut head, 26);
+    out.remove = m_centre(remove_box, 26, 24);
+    m_take_right(&mut head, 6);
+    let assign_box = m_take_right(&mut head, 70);
+    out.assign = m_centre(assign_box, 70, 24);
+    // the control row: combos (height 24, centred), dials (52 wide, full height), 6/4 px gaps
+    let mut row = m_reduced(m_take_top(&mut bounds.clone(), MOD_HEAD_HEIGHT + MOD_CONTROL_HEIGHT), 6, 2);
+    // (bounds was cloned above for the head; recompute the control strip from the original)
+    let _ = &mut row;
+    let mut row = {
+        let mut b = bounds;
+        let mut top = m_take_top(&mut b, MOD_HEAD_HEIGHT);
+        let _ = &mut top;
+        m_reduced(m_take_top(&mut b, MOD_CONTROL_HEIGHT), 6, 2)
+    };
+    let mut bx = |r: &mut Rect, w: i32, visible: bool| -> Rect {
+        if !visible {
+            return Rect::default();
+        }
+        let taken = m_take_left(r, w);
+        let out = m_centre(taken, w, 24);
+        m_take_left(r, 6);
+        out
+    };
+    let mut dial = |r: &mut Rect, visible: bool| -> Rect {
+        if !visible {
+            return Rect::default();
+        }
+        let out = m_take_left(r, 52);
+        m_take_left(r, 4);
+        out
+    };
+    out.source = bx(&mut row, 150, c.source);
+    out.shape = bx(&mut row, 120, c.shape);
+    out.step_count = bx(&mut row, 56, c.step_count);
+    out.sync = bx(&mut row, 48, c.sync);
+    out.rate = bx(&mut row, 80, c.rate);
+    out.hz = dial(&mut row, c.hz);
+    out.phase = dial(&mut row, c.phase);
+    out.attack = dial(&mut row, c.attack);
+    out.decay = dial(&mut row, c.decay);
+    out.sustain = dial(&mut row, c.sustain);
+    out.release = dial(&mut row, c.release);
+    out.gain = dial(&mut row, c.gain);
+    out.glide = dial(&mut row, c.glide);
+    out.smooth = dial(&mut row, c.smooth);
+    out.macro_knob = dial(&mut row, c.macro_knob);
+    out.unipolar = bx(&mut row, 44, c.unipolar);
+    out.scope = m_reduced(row, 0, 4);
+    // the route lines
+    let mut routes_area = {
+        let mut b = bounds;
+        m_take_top(&mut b, MOD_HEAD_HEIGHT + MOD_CONTROL_HEIGHT);
+        m_reduced(b, 6, 0)
+    };
+    for r in 0..m.routes.len() {
+        let mut line = m_take_top(&mut routes_area, MOD_ROUTE_HEIGHT);
+        let remove_box = m_take_right(&mut line, 24);
+        let remove = m_centre(remove_box, 24, 20);
+        let depth = m_take_right(&mut line, 52);
+        let base_box = m_take_right(&mut line, 56);
+        let base = m_trimmed_right(base_box, 4);
+        out.routes.push(ModRouteLayout { remove, depth, base, base_visible: route_base_visible(m, r) });
+    }
+    out
+}
+
+/// The `ModulatorsPanel`'s default size.
+pub const MOD_PANEL_WIDTH: i32 = 860;
+pub const MOD_PANEL_HEIGHT: i32 = 420;
+/// The "+ Add modulator" button's size in the panel head.
+pub const MOD_PANEL_ADD_WIDTH: i32 = 160;
+pub const MOD_PANEL_ADD_HEIGHT: i32 = 28;
+
+/// The panel's boxes: the Add button (top-left of the 8 px-reduced bounds) and the viewport under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModPanelLayout {
+    pub add: Rect,
+    pub viewport: Rect,
+}
+
+pub fn mod_panel_layout(bounds: Rect) -> ModPanelLayout {
+    let mut area = m_reduced(bounds, 8, 8);
+    let add = m_take_left(&mut m_take_top(&mut area, MOD_PANEL_ADD_HEIGHT), MOD_PANEL_ADD_WIDTH);
+    m_take_top(&mut area, 6);
+    ModPanelLayout { add, viewport: area }
+}
+
+/// The empty panel's centred text area (`withTrimmedTop (44).reduced (16)`).
+pub fn mod_panel_empty_text(bounds: Rect) -> Rect {
+    let mut b = bounds;
+    m_take_top(&mut b, 44);
+    m_reduced(b, 16, 16)
+}
+
+/// `layoutList`: each row at the viewport width minus the scrollbar, stacked with a 6 px gap;
+/// returns the row rects and the list's total height.
+pub fn mod_panel_rows(viewport_width: i32, scrollbar_thickness: i32, heights: &[i32]) -> (Vec<Rect>, i32) {
+    let w = viewport_width - scrollbar_thickness;
+    let mut y = 0;
+    let mut rects = Vec::with_capacity(heights.len());
+    for &h in heights {
+        rects.push(Rect::new(0, y, w, h));
+        y += h + 6;
+    }
+    (rects, y)
+}
+
+/// `paintScope`'s `yOf`: an output value to a y inside the scope rect (3 px inset top and bottom;
+/// a unipolar 0..1 value maps straight, a bipolar −1..1 value is folded to 0..1 first).
+pub fn scope_y(scope: Rect, unipolar: bool, v: f32) -> f32 {
+    let bottom = (scope.y + scope.h) as f32;
+    let scaled = if unipolar { v } else { (v + 1.0) * 0.5 };
+    bottom - 3.0 - scaled * (scope.h as f32 - 6.0)
+}
+
+/// The LFO / Random scope polyline: one sample per pixel across the width, spanning 1 cycle (LFO) or
+/// 8 steps (Random). Each point is `(x, y)` in scope coordinates.
+pub fn scope_waveform_points(scope: Rect, m: &Modulator) -> Vec<(f32, f32)> {
+    let span = if m.kind == ModKind::Lfo { 1.0 } else { 8.0 };
+    let width = (scope.w as f32).max(1.0);
+    let mut out = Vec::new();
+    for x in 0..=(scope.w as i32) {
+        let at = span * x as f64 / width as f64;
+        let v = if m.kind == ModKind::Lfo { modulator_output(m, at) } else { step_output(m, at) };
+        out.push((scope.x as f32 + x as f32, scope_y(scope, m.unipolar, v)));
+    }
+    // the C++ loops `x <= (int) width`; a negative width never enters, so mirror that
+    if scope.w < 0 { out.clear(); }
+    out
+}
+
+/// One filled step column of the Steps scope drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopeStepBar {
+    pub rect: (f32, f32, f32, f32), // left, top, right, bottom
+    pub alpha: f32,
+}
+
+/// The Steps scope bars: each step's column from the zero line to its value (a unipolar step is first
+/// folded to 0..1, then `yOf` maps it again — the C++ does both), alternating alpha by group of four.
+pub fn scope_step_bars(scope: Rect, m: &Modulator) -> Vec<ScopeStepBar> {
+    if m.steps.is_empty() {
+        return Vec::new();
+    }
+    let count = m.steps.len() as f32;
+    let w = scope.w as f32 / count;
+    let zero = scope_y(scope, m.unipolar, 0.0);
+    let x0 = scope.x as f32;
+    m.steps.iter().enumerate().map(|(k, &step)| {
+        let v = if m.unipolar { (step + 1.0) * 0.5 } else { step };
+        let y = scope_y(scope, m.unipolar, v);
+        let left = x0 + w * k as f32 + 1.0;
+        let right = x0 + w * (k as f32 + 1.0) - 1.0;
+        ScopeStepBar { rect: (left, y.min(zero), right, y.max(zero) + 1.0), alpha: if (k / 4) % 2 == 0 { 0.75 } else { 0.5 } }
+    }).collect()
+}
+
+/// The ADSR scope path's anchor and control points (attack corner, decay corner, sustain hold,
+/// release corner), in scope coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopeEnvelope {
+    pub start: (f32, f32),
+    pub attack_top: (f32, f32),
+    pub decay_control: (f32, f32),
+    pub decay_end: (f32, f32),
+    pub hold_end: (f32, f32),
+    pub release_control: (f32, f32),
+    pub end: (f32, f32),
+}
+
+/// `paintScope`'s envelope geometry: total time scaled by 1.25, attack/decay proportional,
+/// a held stretch of 20 % of the width, then the release curve to the end.
+pub fn scope_envelope(scope: Rect, m: &Modulator) -> ScopeEnvelope {
+    let total = (m.attack + m.decay + m.release).max(1.0) * 1.25;
+    let x0 = scope.x as f32 + 3.0;
+    let w = scope.w as f32 - 6.0;
+    let xa = x0 + w * m.attack / total;
+    let xd = xa + w * m.decay / total;
+    let xs = xd + w * 0.2;
+    let y = |v: f32| scope_y(scope, m.unipolar, v);
+    ScopeEnvelope {
+        start: (x0, y(0.0)),
+        attack_top: (xa, y(1.0)),
+        decay_control: ((xa + xd) * 0.5, y(m.sustain)),
+        decay_end: (xd, y(m.sustain)),
+        hold_end: (xs, y(m.sustain)),
+        release_control: (xs + (x0 + w - xs) * 0.25, y(0.0)),
+        end: (x0 + w, y(0.0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

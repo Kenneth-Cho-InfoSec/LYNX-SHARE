@@ -1033,6 +1033,29 @@ const STEREO16_RIFF_HEADER: [u8; 44] = [
 ];
 
 #[test]
+fn mode_and_format_constants_match_wavpack_h() {
+    use lynx_codecs_c::*;
+    // OPEN_* values from wavpack.h.
+    assert_eq!(OPEN_FILE_UTF8, 0x80);
+    assert_eq!(OPEN_THREADS_SHFT, 12);
+    assert_eq!(OPEN_THREADS_MASK, 0xf000);
+    assert_eq!(OPEN_NO_CHECKSUM, 0x800);
+
+    // MODE_* bits line up with mode() on real fixtures.
+    let wv = std::fs::read(fixture("stereo16_fast.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_ne!(file.mode() & MODE_FAST, 0);
+    assert_ne!(file.mode() & MODE_LOSSLESS, 0);
+    assert_eq!(file.mode() & MODE_FLOAT, 0);
+    // No stored format: WP_FORMAT_WAV (0), as C's default.
+    assert_eq!(file.file_format(), WP_FORMAT_WAV);
+
+    let wv = std::fs::read(fixture("float32.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_ne!(file.mode() & MODE_FLOAT, 0);
+}
+
+#[test]
 fn wrapper_riff_header_requires_open_wrapper() {
     use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_WRAPPER};
     let wv = std::fs::read(fixture("stereo16.wv")).unwrap();
@@ -1052,6 +1075,92 @@ fn wrapper_riff_header_requires_open_wrapper() {
     assert_eq!(file.wrapper_bytes(), 0);
 }
 
+// --- WavpackCloseFile / free_tag (common_utils.c, tags.c) ------------------
+
+#[test]
+fn close_releases_wrapper_tag_and_streams() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_TAGS, OPEN_WRAPPER};
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let wv = with_ape_footer(&plain, &sample_tag_items(), 2);
+
+    let mut file = WavpackFile::open_with_flags(
+        &wv,
+        OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_TAGS | OPEN_WRAPPER,
+    )
+    .unwrap();
+    assert_eq!(file.wrapper_bytes(), 44);
+    assert_eq!(file.num_tag_items(false), 2);
+    assert_eq!(file.num_samples_in_frame() > 0, true);
+
+    file.close();
+    // Wrapper freed, APE tag data freed (free_tag), streams emptied.
+    assert!(file.wrapper_data().is_empty());
+    assert!(file.tag().ape_data.is_empty());
+    assert_eq!(file.num_tag_items(false), 0);
+    assert_eq!(file.get_tag_item(b"Title", false), None);
+    assert_eq!(file.num_samples_in_frame(), 0);
+    // C quirk: free_tag releases only the data buffer, so the header
+    // struct still reports a valid APE tag.
+    assert_eq!(file.valid_tag(), b'A');
+    // A closed file decodes nothing further.
+    let mut buffer = vec![0i32; 16];
+    assert_eq!(file.unpack_samples(&mut buffer, 8), 0);
+    // Idempotent: a second close (and the drop at scope exit) is a no-op.
+    file.close();
+}
+
+#[test]
+fn close_callback_fires_once_on_close_or_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn record(_file: &mut WavpackFile<'_>) {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    let wv = std::fs::read(fixture("stereo16.wv")).unwrap();
+
+    let mut file = WavpackFile::open(&wv).unwrap();
+    file.install_close_callback(Some(record));
+    file.close();
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    drop(file); // callback was taken by close(): not fired again
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+    {
+        let mut file = WavpackFile::open(&wv).unwrap();
+        file.install_close_callback(Some(record));
+        file.install_close_callback(None); // cleared before drop
+    }
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+    {
+        let mut file = WavpackFile::open(&wv).unwrap();
+        file.install_close_callback(Some(record));
+    } // drop runs close(), firing the callback
+    assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn free_tag_leaves_id3_and_header_intact() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_TAGS};
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let wv = with_id3(&plain, "Song");
+    let file =
+        WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_TAGS).unwrap();
+
+    let mut tag = *file.tag();
+    tag.free_tag();
+    // C frees only ape_tag_data: the ID3v1 struct is untouched.
+    assert_eq!(tag.valid_tag(), b'T');
+    assert!(tag.ape_data.is_empty());
+    assert_eq!(tag.id3.unwrap().title(), b"Song");
+    assert_eq!(tag.get_tag_item(b"Title", false), Some(b"Song".as_slice()));
+
+    // Freeing an empty tag is a no-op.
+    let mut empty = lynx_codecs_c::LoadedTag::default();
+    empty.free_tag();
+    assert_eq!(empty.valid_tag(), 0);
+}
+
 #[test]
 fn wrapper_trailer_and_alt_gating() {
     use lynx_codecs_c::{
@@ -1062,20 +1171,73 @@ fn wrapper_trailer_and_alt_gating() {
     let wv = append_meta_block(&plain, 0x22, b"TRAILER!");
     let wv = append_meta_block(&wv, 0x24, b"ALT!");
 
-    // ALT trailer needs a payload of even length handling: b"ALT!" is even.
-    let file =
+    // C timing: only the header is available at open; the trailer is
+    // picked up by WavpackSeekTrailingWrapper (seek_eof_information).
+    let mut file =
         WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
+    assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
+    file.seek_trailing_wrapper();
     let mut expected = STEREO16_RIFF_HEADER.to_vec();
     expected.extend(b"TRAILER!");
     assert_eq!(file.wrapper_data(), expected.as_slice());
 
-    let file = WavpackFile::open_with_flags(
+    // ALT trailer needs OPEN_ALT_TYPES, in both capture paths.
+    let mut file = WavpackFile::open_with_flags(
         &wv,
         OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER | OPEN_ALT_TYPES,
     )
     .unwrap();
+    assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
+    file.seek_trailing_wrapper();
     expected.extend(b"ALT!");
     assert_eq!(file.wrapper_data(), expected.as_slice());
+}
+
+#[test]
+fn wrapper_trailer_captured_on_decode_to_eof() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_WRAPPER};
+    let (full, channels, _, _) = decode_pcm("stereo16.wv");
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let wv = append_meta_block(&plain, 0x22, b"TRAILER!");
+
+    let mut file =
+        WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
+    assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
+    // Decoding into the trailing block runs read_wrapper_data on it.
+    assert_eq!(decode_rest(&mut file, channels as usize), full);
+    let mut expected = STEREO16_RIFF_HEADER.to_vec();
+    expected.extend(b"TRAILER!");
+    assert_eq!(file.wrapper_data(), expected.as_slice());
+}
+
+#[test]
+fn seek_trailing_wrapper_gating_and_position() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_WRAPPER};
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let wv = append_meta_block(&plain, 0x22, b"TRAILER!");
+
+    // Without OPEN_WRAPPER the seek collects nothing (C gate).
+    let mut file = WavpackFile::open(&wv).unwrap();
+    file.seek_trailing_wrapper();
+    assert!(file.wrapper_data().is_empty());
+
+    // With OPEN_WRAPPER it appends the trailer and restores position:
+    // decoding afterwards matches the sequential decode exactly.
+    let (full, channels, _, _) = decode_pcm("stereo16.wv");
+    let ch = channels as usize;
+    let mut file =
+        WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
+    let mut buffer = vec![0i32; 100 * ch];
+    assert_eq!(file.unpack_samples(&mut buffer, 100), 100);
+    let pos = file.sample_index();
+    file.seek_trailing_wrapper();
+    assert_eq!(file.sample_index(), pos);
+    let mut expected = STEREO16_RIFF_HEADER.to_vec();
+    expected.extend(b"TRAILER!");
+    assert_eq!(file.wrapper_data(), expected.as_slice());
+    let rest = decode_rest(&mut file, ch);
+    assert_eq!(rest.len() + 100 * ch, full.len());
+    assert_eq!(&full[100 * ch..], rest.as_slice());
 }
 
 #[test]
@@ -1085,10 +1247,13 @@ fn wrapper_scan_survives_truncated_trailing_block() {
     let mut wv = append_meta_block(&plain, 0x22, b"TRAILER!");
     wv.truncate(wv.len() - 3); // cut inside the trailer block
 
-    let file =
+    let mut file =
         WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
     // Header wrapper from the first block survives; the truncated trailer
-    // block contributes nothing and nothing panics.
+    // block contributes nothing (at open, on the EOF seek, or on decode)
+    // and nothing panics.
+    assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
+    file.seek_trailing_wrapper();
     assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
     assert_eq!(file.md5_sum(), None);
 }

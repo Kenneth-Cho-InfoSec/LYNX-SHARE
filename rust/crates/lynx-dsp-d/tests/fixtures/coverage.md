@@ -48,6 +48,9 @@
 | dsp.mixsuite_ember | regression | no C++ sample-vector tool for this module in this build |
 | dsp.mixsuite_fret | regression | no C++ sample-vector tool for this module in this build |
 | dsp.mixsuite_kiln | regression | no C++ sample-vector tool for this module in this build |
+| dsp.mixsuite_ridge | regression | no C++ sample-vector tool for this module in this build |
+| dsp.mixsuite_omni | regression | no C++ sample-vector tool for this module in this build |
+| dsp.mixsuite_shell | regression | no C++ sample-vector tool for this module in this build |
 | dspb.poi_zone | oracle |  |
 | fx.fl_legacy_eq7 | regression | no C++ sample-vector tool for this engine in this build |
 | fx.fl_legacy_delay1 | regression | no C++ sample-vector tool for this engine in this build |
@@ -139,6 +142,13 @@
 | dsp.vintage_phaser | regression | no C++ sample-vector tool for this engine in this build |
 | dspb.sytrus_engine | regression | no C++ sample-vector tool for this module in this build |
 | dspb.harmor_resynth | regression | no C++ sample-vector tool for this module in this build |
+| fx.flm_fx | regression | no C++ sample-vector tool for this module in this build |
+| dsp.bass_harmonics | regression | no C++ sample-vector tool for this module in this build |
+| dsp.frequency_splitter | regression | no C++ sample-vector tool for this module in this build |
+| dsp.spreader_engine | regression | no C++ sample-vector tool for this module in this build |
+| dsp.api560 | regression | no C++ sample-vector tool for this module in this build |
+| dsp.buscomp2500 | regression | no C++ sample-vector tool for this module in this build |
+| dsp.low_lifter_fl | regression | no C++ sample-vector tool for this module in this build |
 
 ## Module inventory (every `pub mod` in the four DSP crates)
 
@@ -215,6 +225,7 @@
 | lynx-fx::fl_legacy_fx | fx.fl_legacy_* |
 | lynx-physmod::banks | invariant: physmod_utility_invariants |
 | lynx-physmod::catalog | invariant: physmod_utility_invariants |
+| lynx-physmod::editor | invariant: physmod_utility_invariants |
 | lynx-physmod::fl_preset | invariant: physmod_utility_invariants |
 | lynx-physmod::genpresets | invariant: physmod_utility_invariants |
 | lynx-physmod::instrument | invariant: physmod_utility_invariants |
@@ -246,6 +257,13 @@
 | lynx-fx::pocket_reverb | fx.pocket_reverb |
 | lynx-fx::phaserfx | fx.phaserfx |
 | lynx-fx::mixsuite | fx.mixsuite |
+| lynx-fx::flm_fx | fx.flm_fx |
+| lynx-dsp::bass_harmonics | dsp.bass_harmonics |
+| lynx-dsp::frequency_splitter | dsp.frequency_splitter |
+| lynx-dsp::spreader_engine | dsp.spreader_engine |
+| lynx-dsp::api560 | dsp.api560 |
+| lynx-dsp::buscomp2500 | dsp.buscomp2500 |
+| lynx-dsp::low_lifter_fl | dsp.low_lifter_fl |
 | lynx-dsp-b::harmless_engine | dspb.harmless_front (engine driven through the front end) |
 | lynx-dsp-b::harmless_front | dspb.harmless_front |
 | lynx-dsp::delphi_math | dsp.delphi_math |

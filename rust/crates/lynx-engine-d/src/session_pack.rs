@@ -13,8 +13,13 @@ use std::path::{Path, PathBuf};
 use lynx_core::song::meter::PPQ;
 use lynx_core::song::project::SessionParticipant;
 use lynx_core::song::session_ids::tag_of;
+use lynx_core::cowvector::CowVector;
+use lynx_core::song::automation::leveladjust;
+use lynx_core::song::pattern::Pattern;
+use lynx_core::song::project::PlayMode;
 use lynx_core::song::{
-    ChannelDef, EffectKind, EffectSlot, InstrumentKind, PatcherDoc, PluginRef, Song, StandIn,
+    AutomationTargetKind, ChannelDef, ClipKind, EffectKind, EffectSlot, InstrumentKind,
+    MixerTrack, PatcherDoc, PluginRef, Song, StandIn,
 };
 use lynx_formats::zip::{self, NewEntry, Reader};
 
@@ -23,7 +28,7 @@ use crate::live_session::{
     channel_uses_plugin, insert_uses_plugin, plugins_of_channel, plugins_of_mixer,
 };
 use crate::project_package::{file_name, legal_file_name};
-use crate::remote_auth::Sha256Stream;
+use crate::remote_auth::{sha256_hex, Sha256Stream};
 use crate::safe_write;
 
 pub const EXTENSION: &str = ".lynxpack";
@@ -412,6 +417,322 @@ pub fn apply(song: &mut Song, rendered: &[Rendered]) {
             }
         }
     }
+}
+
+/// What a render of a stand-in source depends on (its JSON, notes, tempo, sample rate): a
+/// stand-in with another hash is out of date. `pattern` = -1: a timeline stem. Port of
+/// `sessionpack::sourceHash` (`SessionPack.cpp`); `to_json` is the caller's project serializer
+/// (the C++ `ProjectFile::toJson (mini, false)` without the version stamp).
+pub fn source_hash(
+    song: &Song,
+    insert: bool,
+    index: i32,
+    pattern: i32,
+    sample_rate: f64,
+    to_json: &dyn Fn(&Song) -> String,
+) -> String {
+    let mini = if !insert
+        && pattern >= 0
+        && index >= 0
+        && (index as usize) < song.channels.size()
+        && (pattern as usize) < song.patterns.len()
+    {
+        // a pattern stem: the channel (without what applies live), its notes in that pattern, the tempo and swing
+        let mut mini = Song::default();
+        mini.bpm = song.bpm;
+        mini.beats_per_bar = song.beats_per_bar;
+        mini.beat_unit = song.beat_unit;
+        mini.swing = song.swing;
+        mini.master_pitch = song.master_pitch;
+        let mut c = song.channels[index as usize].clone();
+        c.uid = 0;
+        c.stand_ins.clear();
+        c.name.clear();
+        c.colour = 0;
+        c.volume = 1.0;
+        c.pan = 0.0;
+        c.mixer_track = 0;
+        c.muted = false;
+        c.group = -1;
+        mini.channels = CowVector::from_vec(vec![c]);
+        let source = &song.patterns[pattern as usize];
+        let mut p = Pattern::default();
+        p.length_ticks = source.effective_length(song.meter());
+        p.loop_on = source.loop_on;
+        p.loop_mode = source.loop_mode;
+        for n in source.notes.iter() {
+            if n.channel == index {
+                let mut n = n.clone();
+                n.channel = 0;
+                p.notes.push(n);
+            }
+        }
+        for l in &source.channel_loops {
+            if l.channel == index {
+                p.channel_loops.push(lynx_core::song::pattern::ChannelLoop { channel: 0, ..*l });
+            }
+        }
+        for lane in &source.events {
+            if lane.target.kind == AutomationTargetKind::ChannelParam && lane.target.index == index {
+                let mut lane = lane.clone();
+                lane.target.index = 0;
+                p.events.push(lane);
+            }
+        }
+        mini.patterns = vec![p];
+        mini.mixer = CowVector::from_vec(Song::default_mixer(0));
+        mini
+    } else {
+        // a timeline stem depends on the whole song (what plays into the insert, tempo automation...)
+        let mut mini = song.clone();
+        for c in mini.channels.edit().iter_mut() {
+            c.stand_ins.clear();
+            c.name.clear();
+            c.colour = 0;
+        }
+        for t in mini.mixer.edit().iter_mut() {
+            t.stand_ins.clear();
+            t.colour = 0;
+        }
+        mini.session = Default::default();
+        mini.info = Default::default();
+        mini.project_id.clear();
+        mini.next_uid = 0;
+        mini.current_pattern = 0;
+        mini.mode = PlayMode::Song;
+        mini
+    };
+    // (JUCE's `String (sampleRate, 1)`: one decimal place)
+    let json = format!(
+        "{}|{}{}|{}|{:.1}",
+        to_json(&mini),
+        if insert { "insert " } else { "channel " },
+        index,
+        pattern,
+        sample_rate
+    );
+    sha256_hex(json.as_bytes())
+}
+
+/// Whether a channel freeze of this instrument holds its volume / pan in the stems
+/// (`freeze::levelsShapeSound`, `core/StandIns.cpp`): Harmless and Harmor shape their level
+/// inside, so the channel level must be part of what the freeze was rendered from.
+fn levels_shape_sound(kind: InstrumentKind) -> bool {
+    matches!(kind, InstrumentKind::Harmless | InstrumentKind::Harmor)
+}
+
+/// What a channel's freeze depends on (instrument and settings, notes, where its patterns play,
+/// the tempo, the sample rate): a `FreezeState` whose source has another value is out of date.
+/// The plugin's saved state counts by its size only (a frozen plugin is not loaded, and nothing
+/// can change it). Port of `sessionpack::freezeSource` (`SessionPack.cpp`).
+///
+/// `insert`: -1 = as the channel is frozen (`FreezeState::insert`), 0 = a channel freeze,
+/// > 0 = a track freeze through that insert (then the channel's volume / pan, the insert's
+/// effects, what drives them and whether the freeze still holds count too). `why_not_track` is
+/// the caller's `freeze::whyNotTrack` verdict (used only for a channel still on that insert).
+pub fn freeze_source(
+    song: &Song,
+    channel: i32,
+    sample_rate: f64,
+    insert: i32,
+    to_json: &dyn Fn(&Song) -> String,
+    why_not_track: &dyn Fn(&Song, i32) -> Option<String>,
+) -> String {
+    if channel < 0 || channel as usize >= song.channels.size() {
+        return String::new();
+    }
+    let source_channel = &song.channels[channel as usize];
+    // a levels freeze (FreezeState::levels): the channel's volume / pan are in the stems
+    let (insert, levels) = if insert < 0 {
+        (
+            source_channel.freeze.insert,
+            source_channel.freeze.insert == 0 && source_channel.freeze.levels,
+        )
+    } else {
+        (insert, insert == 0 && levels_shape_sound(source_channel.instrument))
+    };
+    // a track freeze: the volume / pan and the insert's effects are in the stems, and so is what drives them
+    let track = insert > 0 && (insert as usize) < song.mixer.size();
+    let is_level_target = |t: &lynx_core::song::AutomationTarget| {
+        (t.kind == AutomationTargetKind::ChannelVolume
+            || t.kind == AutomationTargetKind::ChannelPan
+            || (t.kind == AutomationTargetKind::ChannelAdjust
+                && (t.param == leveladjust::PAN || t.param == leveladjust::VOLUME)))
+            && t.index == channel
+    };
+    let drives_track = |t: &lynx_core::song::AutomationTarget| {
+        if levels {
+            return is_level_target(t);
+        }
+        if !track {
+            return false;
+        }
+        let effects = (t.kind == AutomationTargetKind::EffectParam
+            || t.kind == AutomationTargetKind::EffectMix)
+            && t.index == insert;
+        is_level_target(t) || effects
+    };
+    let remapped = |mut t: lynx_core::song::AutomationTarget| {
+        t.index = if t.index == insert
+            && (t.kind == AutomationTargetKind::EffectParam
+                || t.kind == AutomationTargetKind::EffectMix)
+        {
+            1
+        } else {
+            0
+        };
+        t
+    };
+    let mut mini = Song::default();
+    mini.bpm = song.bpm;
+    mini.beats_per_bar = song.beats_per_bar;
+    mini.beat_unit = song.beat_unit;
+    mini.swing = song.swing;
+    mini.master_pitch = song.master_pitch;
+    let mut c = source_channel.clone();
+    c.uid = 0;
+    c.stand_ins.clear();
+    c.freeze = Default::default();
+    c.name.clear();
+    c.colour = 0;
+    c.icon = 0;
+    if !track && !levels {
+        c.volume = 1.0; // (volume, pan, mute and the insert apply live)
+        c.pan = 0.0;
+    }
+    c.mixer_track = if track { 1 } else { 0 };
+    c.muted = false;
+    c.group = -1;
+    let state_bytes = c.plugin.state.size();
+    c.plugin.state.clear();
+    mini.channels = CowVector::from_vec(vec![c]);
+    // every pattern keeps its number (the clips refer to it), holding only what this channel plays in it
+    let mut plays = vec![false; song.patterns.len()];
+    for p in 0..song.patterns.len() {
+        let source = &song.patterns[p];
+        let mut q = Pattern::default();
+        for n in source.notes.iter() {
+            if n.channel == channel {
+                let mut n = n.clone();
+                n.channel = 0;
+                q.notes.push(n);
+            }
+        }
+        plays[p] = !q.notes.is_empty();
+        if plays[p] {
+            q.length_ticks = source.effective_length(song.meter());
+            q.loop_on = source.loop_on;
+            q.loop_mode = source.loop_mode;
+            for l in &source.channel_loops {
+                if l.channel == channel {
+                    q.channel_loops
+                        .push(lynx_core::song::pattern::ChannelLoop { channel: 0, ..*l });
+                }
+            }
+            for lane in &source.events {
+                if lane.target.kind == AutomationTargetKind::Tempo
+                    || (lane.target.kind == AutomationTargetKind::ChannelParam
+                        && lane.target.index == channel)
+                    || drives_track(&lane.target)
+                {
+                    let mut lane = lane.clone();
+                    lane.target = remapped(lane.target);
+                    q.events.push(lane);
+                }
+            }
+        }
+        mini.patterns.push(q);
+    }
+    // the automation that reaches the stem: the tempo and the instrument's own parameters
+    let mut kept = vec![-1i32; song.automations.size()];
+    for a in 0..song.automations.size() {
+        let t = song.automations[a].target;
+        if t.kind != AutomationTargetKind::Tempo
+            && !(t.kind == AutomationTargetKind::ChannelParam && t.index == channel)
+            && !drives_track(&t)
+        {
+            continue;
+        }
+        let mut copy = song.automations[a].clone();
+        copy.uid = 0;
+        copy.target = remapped(copy.target);
+        kept[a] = mini.automations.size() as i32;
+        mini.automations.push(copy);
+    }
+    let mut clips: Vec<lynx_core::song::Clip> = song.playlist.iter().cloned().collect();
+    for block in lynx_core::song::patternblocks::as_clips(song) {
+        clips.push(block); // (FL's legacy Pattern Blocks play as clips)
+    }
+    for mut clip in clips {
+        match clip.kind {
+            ClipKind::Pattern => {
+                if clip.pattern < 0
+                    || clip.pattern as usize >= plays.len()
+                    || !plays[clip.pattern as usize]
+                {
+                    continue;
+                }
+                clip.muted = clip.muted || song.is_track_muted(clip.track);
+            }
+            ClipKind::Automation => {
+                if clip.automation < 0
+                    || clip.automation as usize >= kept.len()
+                    || kept[clip.automation as usize] < 0
+                {
+                    continue;
+                }
+                clip.automation = kept[clip.automation as usize];
+            }
+            _ => continue,
+        }
+        clip.track = 0;
+        clip.uid = 0;
+        clip.grid_slot = -1;
+        mini.playlist.push(clip);
+    }
+    mini.playlist.edit().sort_by(|a, b| a.start.cmp(&b.start)); // (stable, as the C++)
+    // a Playlist clip may play through a groove of the pool; then the pool (its grooves and amount)
+    // is part of what the stems were rendered from, so editing it makes the audio out of date
+    if mini
+        .playlist
+        .iter()
+        .any(|clip| clip.kind == ClipKind::Pattern && clip.groove != 0)
+    {
+        mini.grooves = song.grooves.clone();
+    }
+    mini.mixer = CowVector::from_vec(Song::default_mixer(0));
+    let mut extra = String::new();
+    if track {
+        // the insert's effects (plugin states by their size, as the channel's: an unloaded plugin
+        // cannot change), and whether the freeze still holds (the channel on that insert, nothing
+        // else playing into it)
+        let mut t = MixerTrack::default();
+        t.effects = song.mixer[insert as usize].effects.clone();
+        for e in t.effects.edit().iter_mut() {
+            if e.kind == EffectKind::Plugin {
+                extra.push_str(&format!("{},", e.plugin.state.size()));
+                e.plugin.state.clear();
+            }
+        }
+        t.chain_blend = song.mixer[insert as usize].chain_blend;
+        let master = mini.mixer.iter().next().cloned().unwrap_or_default();
+        mini.mixer = CowVector::from_vec(vec![master, t]);
+        let taken = if source_channel.mixer_track != insert {
+            "moved".to_string()
+        } else {
+            why_not_track(song, channel).unwrap_or_else(|| "holds".to_string())
+        };
+        extra.push_str(&format!("|track {insert}|{taken}"));
+    }
+    let json = format!(
+        "{}|freeze|{}|{}|{:.1}{}",
+        to_json(&mini),
+        state_bytes,
+        song.song_length(),
+        sample_rate,
+        extra
+    );
+    sha256_hex(json.as_bytes())
 }
 
 /// A file's SHA-256 (64 lower-case hex digits; empty when it cannot be read), read in 1 MiB pieces.
@@ -1548,6 +1869,193 @@ mod tests {
             session_media_folder(None, &song, "a/b", docs),
             docs.join("LYNX/Session media/pid/a_b")
         );
+    }
+
+    /// A stand-in project serializer: every mini-song field the two hashes read, in order.
+    /// (The real `ProjectFile::toJson` lives in lynx-app; the hashes' own suffixes are real.)
+    fn fake_json(song: &Song) -> String {
+        let mut s = format!(
+            "bpm{}|bar{}|unit{}|swing{}|pitch{}|mode{:?}|cur{}|next{}",
+            song.bpm, song.beats_per_bar, song.beat_unit, song.swing, song.master_pitch, song.mode,
+            song.current_pattern, song.next_uid
+        );
+        for c in song.channels.iter() {
+            s.push_str(&format!(
+                "|ch{:?},{},{},{},{},{},{},{},{},st{}",
+                c.instrument, c.volume, c.pan, c.mixer_track, c.muted, c.group, c.uid, c.name,
+                c.colour, c.plugin.state.size()
+            ));
+        }
+        for p in &song.patterns {
+            s.push_str(&format!("|pat len{} loop{} {:?}", p.length_ticks, p.loop_on, p.loop_mode));
+            for n in p.notes.iter() {
+                s.push_str(&format!(" n{}:{}@{}", n.channel, n.key, n.start));
+            }
+            for l in &p.channel_loops {
+                s.push_str(&format!(" cl{}:{}", l.channel, l.setting));
+            }
+            for e in &p.events {
+                s.push_str(&format!(" ev{:?}:{}:{}", e.target.kind, e.target.index, e.target.param));
+            }
+        }
+        for a in song.automations.iter() {
+            s.push_str(&format!("|auto{:?}:{}:{}:{}", a.target.kind, a.target.index, a.target.param, a.uid));
+        }
+        for c in song.playlist.iter() {
+            s.push_str(&format!(
+                "|clip{:?} p{} a{} t{} @{}{} m{} g{}",
+                c.kind, c.pattern, c.automation, c.track, c.start, c.length, c.muted, c.groove
+            ));
+        }
+        s.push_str(&format!("|grooves{}", song.grooves.grooves.len()));
+        for t in song.mixer.iter() {
+            s.push_str(&format!("|mix blend{} fx", t.chain_blend));
+            for e in t.effects.iter() {
+                s.push_str(&format!(" {:?}/{}", e.kind, e.plugin.state.size()));
+            }
+            s.push_str(&format!(" si{}", t.stand_ins.len()));
+        }
+        s
+    }
+
+    fn hash_song() -> Song {
+        use lynx_core::song::{Clip, Note};
+        let mut song = Song::default();
+        let mut c0 = ChannelDef::default();
+        c0.name = "Lead".into();
+        c0.volume = 0.55;
+        c0.pan = -0.35;
+        c0.plugin.state = "state-bytes".into();
+        let mut c1 = ChannelDef::default();
+        c1.name = "Other".into();
+        c1.plugin.state = "other-data".into();
+        song.channels = CowVector::from_vec(vec![c0, c1]);
+        let mut p = Pattern::default();
+        p.notes.push(Note { start: 0, length: 10, channel: 0, key: 48, ..Default::default() });
+        p.notes.push(Note { start: 0, length: 10, channel: 1, key: 50, ..Default::default() });
+        song.patterns = vec![p];
+        song.mixer = CowVector::from_vec(Song::default_mixer(2));
+        song.playlist = CowVector::from_vec(vec![Clip {
+            pattern: 0,
+            track: 0,
+            start: 0,
+            length: 100,
+            ..Default::default()
+        }]);
+        song
+    }
+
+    #[test]
+    fn source_hash_distinguishes_pattern_and_timeline_stems() {
+        let song = hash_song();
+        let stem = source_hash(&song, false, 0, 0, 48000.0, &fake_json);
+        assert_eq!(stem.len(), 64);
+        assert_eq!(stem, source_hash(&song, false, 0, 0, 48000.0, &fake_json));
+        assert_ne!(stem, source_hash(&song, false, 1, 0, 48000.0, &fake_json));
+        assert_ne!(stem, source_hash(&song, true, 0, 0, 48000.0, &fake_json));
+        assert_ne!(stem, source_hash(&song, false, 0, -1, 48000.0, &fake_json));
+        assert_ne!(stem, source_hash(&song, false, 0, 0, 44100.0, &fake_json));
+        // pattern stem: the channel's live level/name do not count, its notes and the tempo do
+        let mut moved = song.clone();
+        moved.channels.edit()[0].volume = 0.9;
+        moved.channels.edit()[0].name = "Renamed".into();
+        assert_eq!(stem, source_hash(&moved, false, 0, 0, 48000.0, &fake_json));
+        let mut noted = song.clone();
+        noted.patterns[0].notes.edit()[0].key = 49;
+        assert_ne!(stem, source_hash(&noted, false, 0, 0, 48000.0, &fake_json));
+        let mut other_note = song.clone();
+        other_note.patterns[0].notes.edit()[1].key = 51;
+        assert_eq!(stem, source_hash(&other_note, false, 0, 0, 48000.0, &fake_json));
+        let mut tempo = song.clone();
+        tempo.bpm = 131.0;
+        assert_ne!(stem, source_hash(&tempo, false, 0, 0, 48000.0, &fake_json));
+    }
+
+    #[test]
+    fn freeze_source_levels_and_live_levels_match_the_cpp_checks() {
+        let no_track_verdict = |_: &Song, _: i32| -> Option<String> { None };
+        // plain channel (Stab190rpCheck.inc): volume/pan apply live, so they are not part of its freeze
+        let song = hash_song();
+        let plain = freeze_source(&song, 1, 48000.0, 0, &fake_json, &no_track_verdict);
+        assert!(!plain.is_empty());
+        let mut moved = song.clone();
+        moved.channels.edit()[1].volume = 0.2;
+        moved.channels.edit()[1].pan = 0.7;
+        assert_eq!(plain, freeze_source(&moved, 1, 48000.0, 0, &fake_json, &no_track_verdict));
+        // ...but its notes and the sample rate are part of it
+        let mut noted = song.clone();
+        noted.patterns[0].notes.edit()[1].key = 55;
+        assert_ne!(plain, freeze_source(&noted, 1, 48000.0, 0, &fake_json, &no_track_verdict));
+        assert_ne!(plain, freeze_source(&song, 1, 44100.0, 0, &fake_json, &no_track_verdict));
+        // the other channel's note is not part of this channel's freeze
+        let mut other = song.clone();
+        other.patterns[0].notes.edit()[0].key = 60;
+        assert_eq!(plain, freeze_source(&other, 1, 48000.0, 0, &fake_json, &no_track_verdict));
+        // name/colour/icon are cleared; the plugin state counts by size only
+        let mut dressed = song.clone();
+        dressed.channels.edit()[1].name = "New".into();
+        dressed.channels.edit()[1].colour = 0xFF00_00FF;
+        dressed.channels.edit()[1].icon = 7;
+        assert_eq!(plain, freeze_source(&dressed, 1, 48000.0, 0, &fake_json, &no_track_verdict));
+        let mut restated = song.clone();
+        restated.channels.edit()[1].plugin.state = "OTHER-DATA".into(); // same size, new bytes
+        assert_eq!(plain, freeze_source(&restated, 1, 48000.0, 0, &fake_json, &no_track_verdict));
+        let mut resized = song.clone();
+        resized.channels.edit()[1].plugin.state = "other-data!".into();
+        assert_ne!(plain, freeze_source(&resized, 1, 48000.0, 0, &fake_json, &no_track_verdict));
+        assert_eq!(freeze_source(&song, 9, 48000.0, 0, &fake_json, &no_track_verdict), "");
+        assert_eq!(freeze_source(&song, -1, 48000.0, 0, &fake_json, &no_track_verdict), "");
+        // Harmless (Stab190rpCheck.inc channel 0): a levels freeze holds volume/pan in the stems,
+        // so moving them puts the freeze out of date
+        let mut harmless = hash_song();
+        harmless.channels.edit()[0].instrument = InstrumentKind::Harmless;
+        let fresh = freeze_source(&harmless, 0, 48000.0, 0, &fake_json, &no_track_verdict);
+        let mut frozen = harmless.clone();
+        frozen.channels.edit()[0].freeze.levels = true;
+        assert_eq!(fresh, freeze_source(&frozen, 0, 48000.0, -1, &fake_json, &no_track_verdict));
+        let mut moved = harmless.clone();
+        moved.channels.edit()[0].volume = 0.7;
+        assert_ne!(fresh, freeze_source(&moved, 0, 48000.0, 0, &fake_json, &no_track_verdict));
+        let mut panned = harmless.clone();
+        panned.channels.edit()[0].pan = 0.2;
+        assert_ne!(fresh, freeze_source(&panned, 0, 48000.0, 0, &fake_json, &no_track_verdict));
+    }
+
+    #[test]
+    fn freeze_source_track_freeze_counts_the_insert_effects_and_holds() {
+        use lynx_core::song::{EffectSlot, MixerTrack};
+        let no_track_verdict = |_: &Song, _: i32| -> Option<String> { None };
+        let mut song = hash_song();
+        song.channels.edit()[0].mixer_track = 1;
+        let mut fx = EffectSlot::default();
+        fx.kind = EffectKind::Plugin;
+        fx.plugin.state = "fx-state".into();
+        song.mixer.edit()[1] = MixerTrack { effects: CowVector::from_vec(vec![fx]), ..Default::default() };
+        let holds = freeze_source(&song, 0, 48000.0, 1, &fake_json, &no_track_verdict);
+        assert!(!holds.is_empty());
+        // the channel moved off the insert: "moved" changes the source, and the verdict is not asked
+        let mut moved = song.clone();
+        moved.channels.edit()[0].mixer_track = 2;
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let guarded = |_: &Song, _: i32| {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some("taken".to_string())
+        };
+        assert_ne!(holds, freeze_source(&moved, 0, 48000.0, 1, &fake_json, &guarded));
+        assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+        // still on the insert, but the freeze no longer holds: the verdict counts
+        let refused = |_: &Song, _: i32| Some("taken".to_string());
+        assert_ne!(holds, freeze_source(&song, 0, 48000.0, 1, &fake_json, &refused));
+        // the insert effect's state counts by size only; a track volume move counts
+        let mut restated = song.clone();
+        restated.mixer.edit()[1].effects.edit()[0].plugin.state = "FX-STATE".into();
+        assert_eq!(holds, freeze_source(&restated, 0, 48000.0, 1, &fake_json, &no_track_verdict));
+        let mut resized = song.clone();
+        resized.mixer.edit()[1].effects.edit()[0].plugin.state = "fx-state!".into();
+        assert_ne!(holds, freeze_source(&resized, 0, 48000.0, 1, &fake_json, &no_track_verdict));
+        let mut levelled = song.clone();
+        levelled.channels.edit()[0].volume = 0.7;
+        assert_ne!(holds, freeze_source(&levelled, 0, 48000.0, 1, &fake_json, &no_track_verdict));
     }
 
     #[test]

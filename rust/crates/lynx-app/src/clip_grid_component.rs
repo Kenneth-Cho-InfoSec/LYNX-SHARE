@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use lynx_core::song::clip::{Clip, ClipKind};
-use lynx_core::song::cliplauncher::{clip_at, MAX_TRACKS};
+use lynx_core::song::cliplauncher::{clip_at, MAX_SCENES, MAX_TRACKS};
 use lynx_core::song::project::{
     ClipFollow, ClipGrid, ClipGridSlot, FollowKind, Groove, LaunchMode, LaunchQuant,
 };
@@ -313,6 +313,207 @@ impl GridGeometry {
     pub fn first_row(&self) -> i32 {
         (self.scroll_y / self.row_height.max(1)).max(0)
     }
+
+    /// The width of the cells area (its left edge is the window's).
+    pub fn cells_width(&self) -> i32 {
+        self.cells_right
+    }
+
+    /// The height of the cells area (below the header).
+    pub fn cells_height(&self) -> i32 {
+        self.cells_bottom - self.header_height
+    }
+
+    /// `clampScroll`: keeps the scroll inside the shown columns × `rows` for this cells area.
+    pub fn clamp_scroll(&mut self, map: &ColumnMap, rows: i32) {
+        self.scroll_x = self.scroll_x.clamp(0, (map.shown_columns() * self.column_width.max(1) - self.cells_width()).max(0));
+        self.scroll_y = self.scroll_y.clamp(0, (rows * self.row_height.max(1) - self.cells_height()).max(0));
+    }
+
+    /// `revealSelection`: scrolls so (track, scene) is on screen (a lane has no column to reveal), then clamps.
+    pub fn reveal_selection(&mut self, map: &ColumnMap, rows: i32, track: i32, scene: i32) {
+        if let Some(c) = (map.column_of_track(track) >= 0).then_some(map.column_of_track(track)) {
+            if self.x_of_column(c) < 0 {
+                self.scroll_x = c * self.column_width;
+            } else if self.x_of_column(c) + self.column_width > self.cells_right {
+                self.scroll_x = (c + 1) * self.column_width - self.cells_width();
+            }
+        }
+        if self.row_y(scene) < self.header_height {
+            self.scroll_y = scene * self.row_height;
+        } else if self.row_y(scene) + self.row_height > self.cells_bottom {
+            self.scroll_y = (scene + 1) * self.row_height - self.cells_height();
+        }
+        self.clamp_scroll(map, rows);
+    }
+
+    /// `cellForSnapshot`: kind 1 is a track's status cell, 2 the scene column's cell, anything else a slot cell.
+    pub fn cell_for_snapshot(&self, kind: i32, map: &ColumnMap, track: i32, scene: i32, scene_width: i32) -> Rect {
+        if kind == 1 {
+            Rect { x: self.column_x(map, track), y: self.cells_bottom, w: self.column_width, h: self.status_height }
+        } else if kind == 2 {
+            Rect { x: self.scene_x, y: self.row_y(scene), w: scene_width, h: self.row_height }
+        } else {
+            Rect { x: self.column_x(map, track), y: self.row_y(scene), w: self.column_width, h: self.row_height }
+        }
+    }
+
+    /// `hoverCell`: the cell a hover state repaints (an empty rect for no button).
+    pub fn hover_cell(&self, button: HoverButton, track: i32, scene: i32, map: &ColumnMap, scene_width: i32) -> Rect {
+        match button {
+            HoverButton::Slot => self.cell_for_snapshot(0, map, track, scene, scene_width),
+            HoverButton::TrackStop => self.cell_for_snapshot(1, map, track, 0, scene_width),
+            HoverButton::Scene => self.cell_for_snapshot(2, map, 0, scene, scene_width),
+            HoverButton::None => Rect::default(),
+        }
+    }
+
+    /// `sceneFieldAt`: the scene cell's field at a point — 1 tempo, 2 / 3 the time signature's
+    /// numerator / denominator (0: none, or the fields are off). `scene_width` is `sceneWidthNow()`.
+    pub fn scene_field_at(&self, map: &ColumnMap, x: i32, y: i32, scene: i32, fields_on: bool, scene_width: i32) -> i32 {
+        if !fields_on || scene < 0 {
+            return 0;
+        }
+        let r = self.cell_for_snapshot(2, map, 0, scene, scene_width);
+        if scene_field_box(r, 1).contains(x, y) {
+            return 1;
+        }
+        let b = scene_field_box(r, 2);
+        if b.contains(x, y) {
+            return if x < b.x + b.w / 2 { 2 } else { 3 };
+        }
+        0
+    }
+
+    /// `setDropCell`'s cell for a point: the hit cell when both track and scene are set, else no cell (−1, −1).
+    pub fn drop_cell(&self, map: &ColumnMap, x: i32, y: i32) -> Cell {
+        let hit = self.hit_test_cell(map, x, y);
+        if hit.track >= 0 && hit.scene >= 0 {
+            hit
+        } else {
+            Cell { track: -1, scene: -1 }
+        }
+    }
+}
+
+/// A cell rectangle in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    /// JUCE's `Rectangle::contains` for a point: [x, x+w) × [y, y+h).
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// `sceneFieldBox`: a scene cell's tempo box (field 1), or its time-signature box (fields 2 and 3 share
+/// one box), at the cell's right edge less 3 px.
+pub fn scene_field_box(r: Rect, field: i32) -> Rect {
+    let right = r.x + r.w - 3;
+    if field >= 2 {
+        Rect { x: right - SIGNATURE_FIELD_WIDTH, y: r.y, w: SIGNATURE_FIELD_WIDTH, h: r.h }
+    } else {
+        Rect { x: right - SIGNATURE_FIELD_WIDTH - 2 - TEMPO_FIELD_WIDTH, y: r.y, w: TEMPO_FIELD_WIDTH, h: r.h }
+    }
+}
+
+/// `filesDropped`'s walk down a track: the first scene at or below `scene` with no clip (past the last,
+/// `MAX_SCENES`, when the column is full) — where the next dropped file goes.
+pub fn first_free_scene(grid: &ClipGrid, track: i32, scene: i32) -> i32 {
+    let mut scene = scene;
+    while scene < MAX_SCENES && clip_at(grid, track, scene).is_some() {
+        scene += 1;
+    }
+    scene
+}
+
+/// The scene a track records into, or waits to (−1: none): its recording scene, else its pending one.
+pub fn recording_scene(recording: i32, record_pending: i32) -> i32 {
+    if recording >= 0 {
+        recording
+    } else {
+        record_pending
+    }
+}
+
+// --- the look's metrics and blink (ClipGridComponent.cpp's anonymous namespace) -------------------------------------------
+
+/// A size of the grid in LYNX's classic look and in Live's, read by which look is on (`LookMetric`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LookMetric {
+    pub classic: i32,
+    pub live: i32,
+}
+
+impl LookMetric {
+    pub fn now(&self, live_look: bool) -> i32 {
+        if live_look {
+            self.live
+        } else {
+            self.classic
+        }
+    }
+}
+
+pub const FOOTER_HEIGHT: i32 = 30;
+pub const HEADER_HEIGHT: LookMetric = LookMetric { classic: 26, live: 19 };
+pub const ROW_HEIGHT: LookMetric = LookMetric { classic: 24, live: 18 };
+pub const COLUMN_WIDTH: LookMetric = LookMetric { classic: 104, live: 76 };
+pub const LAUNCH_ZONE: LookMetric = LookMetric { classic: 20, live: 17 };
+pub const STATUS_HEIGHT: LookMetric = LookMetric { classic: 22, live: 19 };
+pub const ARM_WIDTH: i32 = 22;
+/// The fixed recording lengths, in bars.
+pub const FIXED_LENGTHS: [i32; 6] = [1, 2, 4, 8, 16, 32];
+pub const TEMPO_FIELD_WIDTH: i32 = 46;
+pub const SIGNATURE_FIELD_WIDTH: i32 = 42;
+pub const SCENE_FIELDS_WIDTH: i32 = TEMPO_FIELD_WIDTH + SIGNATURE_FIELD_WIDTH + 4;
+pub const LIVE_BLINK_PERIOD_MS: u32 = 400;
+pub const CLASSIC_BLINK_PHASE_MS: u32 = 150;
+/// Live 12.4.16's launch triangle of a scene without its own tempo / signature (#1E1E1E).
+pub const LIVE_SCENE_TRIANGLE: u32 = 0xff1e1e1e;
+
+/// `sceneBaseWidthNow`: the scene column's base width in this look.
+pub fn scene_base_width(live_look: bool) -> i32 {
+    if live_look {
+        86
+    } else {
+        128
+    }
+}
+
+/// `sceneWidthNow`: the scene column's width, grown by the tempo / signature fields when shown.
+pub fn scene_width(live_look: bool, scene_fields_on: bool) -> i32 {
+    scene_base_width(live_look) + if scene_fields_on { SCENE_FIELDS_WIDTH } else { 0 }
+}
+
+/// `blinkPhaseNow`: the classic look's 150 ms phase; Live's, the 33 ms frame counter (0 with animations off).
+pub fn blink_phase(now_ms: u32, live_look: bool, motion_enabled: bool) -> u32 {
+    if !live_look {
+        now_ms / CLASSIC_BLINK_PHASE_MS
+    } else if !motion_enabled {
+        0
+    } else {
+        now_ms / 33
+    }
+}
+
+/// `livePulse`: 0 (black) .. 1 (full colour) over the 400 ms pulse; a snapshot phase (1 lit, other dark) wins,
+/// and with animations off the lit still's 0.655.
+pub fn live_pulse(now_ms: u32, motion_enabled: bool, snapshot_phase: i32) -> f32 {
+    if snapshot_phase >= 0 {
+        return if snapshot_phase == 1 { 0.655 } else { 0.16 };
+    }
+    if !motion_enabled {
+        return 0.655;
+    }
+    let phase = (now_ms % LIVE_BLINK_PERIOD_MS) as f64 / LIVE_BLINK_PERIOD_MS as f64;
+    (0.5 - 0.5 * (std::f64::consts::TAU * phase).cos()) as f32
 }
 
 /// The button under the pointer (Live's look grows it by 2 px).
@@ -672,7 +873,8 @@ pub fn live_scene_menu_model(
 }
 
 /// The engine-side facts the ClipGrid menus read, kept explicit so the item models stay pure.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// `queued_scene` is −1 by default (the C++ `queuedScene = -1`: no scene launched here waits).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuContext {
     pub live_look: bool,
     pub can_paste: bool,
@@ -692,6 +894,30 @@ pub struct MenuContext {
     pub row_count: i32,
     /// The items the Session mixer's View menu adds.
     pub mixer_items: Vec<MenuItem>,
+}
+
+impl Default for MenuContext {
+    fn default() -> Self {
+        Self {
+            live_look: false,
+            can_paste: false,
+            select_on_launch: false,
+            scene_fields_on: false,
+            slot_record_bars: 0,
+            section_count: 0,
+            queued_scene: -1,
+            select_next_on_launch: false,
+            record_on_launch: false,
+            sample_loaded: false,
+            can_crop: false,
+            freeze_out_of_date: false,
+            frozen_audio_missing: false,
+            return_count: 0,
+            max_returns: 0,
+            row_count: 0,
+            mixer_items: Vec::new(),
+        }
+    }
 }
 
 fn slot_settings<'a>(grid: &'a ClipGrid, track: i32, scene: i32) -> Option<&'a ClipGridSlot> {
@@ -738,12 +964,37 @@ fn launch_options(slot: &ClipGridSlot) -> Vec<MenuItem> {
 }
 
 /// The groove submenu: None, the project's grooves, and the Groove Pool.
+/// The folders of LYNX's own grooves, as shown (`GroovePoolComponent.cpp`'s `folderNames`).
+pub const GROOVE_FOLDER_NAMES: [&str; 5] = ["Swing", "Classic swing", "Feel", "Accent", "Utility"];
+
+/// `addGrooveMenuItems` (the pure shape): one submenu per folder that has factory grooves, in folder
+/// order, then a separator and the groove-file import. The callbacks (adding the groove to the pool and
+/// the file chooser) belong to the engine/JUCE layer and are not part of the model.
+pub fn add_groove_menu_model() -> MenuModel {
+    let bank = lynx_core::song::groove::factory_bank();
+    let mut items = Vec::new();
+    for folder in GROOVE_FOLDER_NAMES {
+        let sub: Vec<MenuItem> = bank
+            .iter()
+            .filter(|e| e.folder == folder)
+            .map(|e| MenuItem::label(e.groove.name.clone()))
+            .collect();
+        if !sub.is_empty() {
+            items.push(MenuItem::submenu(folder, sub));
+        }
+    }
+    items.push(MenuItem::separator());
+    items.push(MenuItem::label("Import a groove file..."));
+    MenuModel { items }
+}
+
 fn groove_menu(grooves: &[Groove], current: u32) -> MenuModel {
     let mut items = vec![MenuItem::label("None").checked(current == 0)];
     for g in grooves {
         items.push(MenuItem::label(g.name.clone()).checked(current == g.id));
     }
     items.push(MenuItem::separator());
+    items.push(MenuItem::submenu("Add a groove", add_groove_menu_model().items));
     items.push(MenuItem::label("Show the Groove Pool"));
     MenuModel { items }
 }
@@ -817,7 +1068,7 @@ pub fn grid_options_menu(ctx: &MenuContext, grid: &ClipGrid) -> MenuModel {
         "Create scenes from sections".to_owned()
     };
     let fixed: Vec<MenuItem> = std::iter::once(MenuItem::label("Off").checked(ctx.slot_record_bars == 0))
-        .chain([1, 2, 4, 8, 16, 32].into_iter().map(|n| {
+        .chain(FIXED_LENGTHS.into_iter().map(|n| {
             MenuItem::label(if n == 1 { "1 bar".to_owned() } else { format!("{n} bars") }).checked(ctx.slot_record_bars == n)
         }))
         .collect();
@@ -1118,6 +1369,19 @@ impl ClipGridSelection {
         self.range_scene0 = -1;
     }
 
+    /// `selectRectangle`: the rectangle from (t0, s0), its end track clamped to the shown columns;
+    /// the clamped end (max, not min: a paste rectangle's end is its top-left plus its size) is selected.
+    pub fn select_rectangle(&mut self, t0: i32, s0: i32, t1: i32, s1: i32, column_count: i32) {
+        let t1 = t1.min(column_count - 1);
+        self.scene_selected = false;
+        self.title_selected = false;
+        self.range_track0 = t0;
+        self.range_scene0 = s0;
+        self.selected_track = t0.max(t1);
+        self.selected_scene = s1;
+        self.mark_range_end();
+    }
+
     pub fn select_range(&mut self, track0: i32, scene0: i32, track1: i32, scene1: i32) {
         self.scene_selected = false;
         self.title_selected = false;
@@ -1377,6 +1641,153 @@ mod tests {
         assert_eq!(scrolled.next_shown(&map, 1), 2);
         assert_eq!(scrolled.next_shown(&map, 7), 8);
         assert_eq!(scrolled.first_row(), 2);
+    }
+
+    // clampScroll / revealSelection / setDropCell, and the recording scene.
+    #[test]
+    fn scroll_clamp_reveal_and_drop_cell() {
+        let map = geometry_map(); // (8 shown columns)
+        let g = geometry(); // (400 wide, 180 high cells; 100 x 18)
+        assert_eq!(g.cells_width(), 400);
+        assert_eq!(g.cells_height(), 180);
+
+        // clamped to (8*100 - 400, 8*18 - 180) = (400, 0)
+        let mut s = GridGeometry { scroll_x: 999, scroll_y: 999, ..g };
+        s.clamp_scroll(&map, 8);
+        assert_eq!((s.scroll_x, s.scroll_y), (400, 0));
+        let mut s = GridGeometry { scroll_x: -5, scroll_y: -5, ..g };
+        s.clamp_scroll(&map, 8);
+        assert_eq!((s.scroll_x, s.scroll_y), (0, 0));
+        // more rows: (20*18 - 180) = 180 of vertical travel
+        let mut s = GridGeometry { scroll_x: 999, scroll_y: 999, ..g };
+        s.clamp_scroll(&map, 20);
+        assert_eq!((s.scroll_x, s.scroll_y), (400, 180));
+
+        // reveal a column off the right edge, then a row off the bottom
+        let mut s = g;
+        s.reveal_selection(&map, 20, 7, 0);
+        assert_eq!(s.scroll_x, 400); // ((7+1)*100 - 400)
+        let mut s = g;
+        s.reveal_selection(&map, 20, 0, 15);
+        assert_eq!(s.scroll_y, 16 * 18 - 180); // (row 15's bottom past the cells)
+        // reveal a column off the left edge
+        let mut s = GridGeometry { scroll_x: 250, ..g };
+        s.reveal_selection(&map, 20, 0, 0);
+        assert_eq!(s.scroll_x, 0);
+        // already visible: untouched (beyond the clamp)
+        let mut s = GridGeometry { scroll_x: 100, ..g };
+        s.reveal_selection(&map, 20, 2, 0);
+        assert_eq!(s.scroll_x, 100);
+        // a lane (no column) and a scene too far down: clamped back
+        let mut s = GridGeometry { scroll_x: 999, ..g };
+        s.reveal_selection(&map, 20, 99, 99);
+        assert_eq!(s.scroll_x, 400);
+        assert_eq!(s.scroll_y, 180);
+
+        // setDropCell: both coordinates or none
+        assert_eq!(g.drop_cell(&map, 350, 57), Cell { track: 3, scene: 2 });
+        assert_eq!(g.drop_cell(&map, 350, 181), Cell { track: -1, scene: -1 });
+        assert_eq!(g.drop_cell(&map, 450, 57), Cell { track: -1, scene: -1 });
+        assert_eq!(g.drop_cell(&map, 350, 10), Cell { track: -1, scene: -1 });
+
+        assert_eq!(recording_scene(2, 5), 2);
+        assert_eq!(recording_scene(-1, 5), 5);
+        assert_eq!(recording_scene(-1, -1), -1);
+    }
+
+    // cellForSnapshot / hoverCell rectangles, selectRectangle's clamp, and filesDropped's scene walk.
+    #[test]
+    fn cell_rects_rectangle_clamp_and_free_scene() {
+        let map = geometry_map();
+        let g = geometry(); // (cells 400 x 200 at y 20..200; columns 100 wide, rows 18)
+        assert_eq!(g.cell_for_snapshot(0, &map, 3, 2, 128), Rect { x: 300, y: 56, w: 100, h: 18 });
+        assert_eq!(g.cell_for_snapshot(1, &map, 3, 2, 128), Rect { x: 300, y: 200, w: 100, h: 19 });
+        assert_eq!(g.cell_for_snapshot(2, &map, 3, 2, 128), Rect { x: 500, y: 56, w: 128, h: 18 });
+        assert_eq!(g.hover_cell(HoverButton::Slot, 3, 2, &map, 128), g.cell_for_snapshot(0, &map, 3, 2, 128));
+        assert_eq!(g.hover_cell(HoverButton::TrackStop, 3, -1, &map, 128), g.cell_for_snapshot(1, &map, 3, 0, 128));
+        assert_eq!(g.hover_cell(HoverButton::Scene, -1, 2, &map, 128), g.cell_for_snapshot(2, &map, 0, 2, 128));
+        assert_eq!(g.hover_cell(HoverButton::None, 3, 2, &map, 128), Rect::default());
+
+        // selectRectangle: the end track clamps to the last column
+        let mut s = ClipGridSelection::new();
+        s.select_rectangle(1, 2, 99, 5, 8);
+        assert_eq!(s.selection(), (7, 5));
+        assert!(s.range_live());
+        assert!(s.in_range(1, 2) && s.in_range(7, 5) && !s.in_range(7, 6));
+        // a paste rectangle inside the columns selects its far corner
+        s.select_rectangle(2, 1, 3, 4, 8);
+        assert_eq!(s.selection(), (3, 4));
+        assert_eq!(s.range_around(3, 4), Some((2, 1, 3, 4)));
+
+        // filesDropped: clips at rows 1 and 2 of track 0 — the next file below row 1 lands at row 3
+        let song = slot_song();
+        let grid = song.clip_grid.clone().unwrap();
+        assert_eq!(first_free_scene(&grid, 0, 0), 0);
+        assert_eq!(first_free_scene(&grid, 0, 1), 3);
+        assert_eq!(first_free_scene(&grid, 0, 3), 3);
+        assert_eq!(first_free_scene(&grid, 1, 1), 1);
+        assert_eq!(first_free_scene(&grid, 0, MAX_SCENES), MAX_SCENES);
+    }
+
+    // sceneFieldBox / sceneFieldAt: the tempo and time-signature fields of a scene cell.
+    #[test]
+    fn scene_field_boxes_and_hits() {
+        let map = geometry_map();
+        let g = geometry(); // (scene column at x 500; row 2 at y 56..74)
+        let cell = Rect { x: 500, y: 56, w: 128, h: 18 };
+        assert_eq!(scene_field_box(cell, 1), Rect { x: 535, y: 56, w: 46, h: 18 });
+        assert_eq!(scene_field_box(cell, 2), Rect { x: 583, y: 56, w: 42, h: 18 });
+        assert_eq!(scene_field_box(cell, 3), scene_field_box(cell, 2)); // (2 and 3 share one box)
+
+        let at = |x: i32, y: i32| g.scene_field_at(&map, x, y, 2, true, 128);
+        assert_eq!(at(535, 56), 1);
+        assert_eq!(at(580, 73), 1);
+        assert_eq!(at(581, 60), 0); // (the 2 px gap)
+        assert_eq!(at(583, 60), 2); // (the numerator)
+        assert_eq!(at(603, 60), 2);
+        assert_eq!(at(604, 60), 3); // (the centre: the denominator)
+        assert_eq!(at(624, 60), 3);
+        assert_eq!(at(625, 60), 0); // (the 3 px right margin)
+        assert_eq!(at(510, 60), 0); // (the launch zone / name)
+        assert_eq!(at(550, 55), 0); // (another row)
+        assert_eq!(at(550, 74), 0);
+        assert_eq!(g.scene_field_at(&map, 550, 60, 2, false, 128), 0); // (fields off)
+        assert_eq!(g.scene_field_at(&map, 550, 60, -1, true, 128), 0);
+        // a narrower (Live) scene column moves both boxes left
+        assert_eq!(g.scene_field_at(&map, 500, 60, 2, true, 86), 1);
+        assert_eq!(g.scene_field_at(&map, 550, 60, 2, true, 86), 2);
+        assert_eq!(g.scene_field_at(&map, 583, 60, 2, true, 86), 0);
+    }
+
+    // The two looks' metrics, the scene column's width, and the waiting launch's pulse.
+    #[test]
+    fn look_metrics_scene_width_and_pulse() {
+        assert_eq!(HEADER_HEIGHT.now(false), 26);
+        assert_eq!(HEADER_HEIGHT.now(true), 19);
+        assert_eq!(ROW_HEIGHT.now(false), 24);
+        assert_eq!(COLUMN_WIDTH.now(true), 76);
+        assert_eq!(LAUNCH_ZONE.now(false), 20);
+        assert_eq!(STATUS_HEIGHT.now(true), 19);
+        assert_eq!(FIXED_LENGTHS, [1, 2, 4, 8, 16, 32]);
+        assert_eq!(SCENE_FIELDS_WIDTH, 46 + 42 + 4);
+        assert_eq!(scene_width(false, false), 128);
+        assert_eq!(scene_width(true, false), 86);
+        assert_eq!(scene_width(true, true), 86 + SCENE_FIELDS_WIDTH);
+        assert_eq!(scene_width(false, true), 128 + SCENE_FIELDS_WIDTH);
+
+        assert_eq!(blink_phase(299, false, true), 1); // (150 ms phases)
+        assert_eq!(blink_phase(300, false, true), 2);
+        assert_eq!(blink_phase(1_000_000, true, false), 0); // (animations off)
+        assert_eq!(blink_phase(66, true, true), 2); // (33 ms frames)
+
+        assert_eq!(live_pulse(0, true, -1), 0.0);
+        assert!((live_pulse(100, true, -1) - 0.5).abs() < 1e-6); // (a quarter of the 400 ms pulse)
+        assert!((live_pulse(200, true, -1) - 1.0).abs() < 1e-6);
+        assert!((live_pulse(300, true, -1) - 0.5).abs() < 1e-6);
+        assert_eq!(live_pulse(400, true, -1), 0.0); // (wraps)
+        assert_eq!(live_pulse(123, false, -1), 0.655); // (animations off: the lit still)
+        assert_eq!(live_pulse(123, true, 1), 0.655); // (a snapshot phase wins)
+        assert_eq!(live_pulse(123, true, 0), 0.16);
     }
 
     // Round 190lr: in Live's look the launch button under the pointer is hovered, nothing else.
@@ -1693,6 +2104,41 @@ mod tests {
         assert!(l.find("Legato (keep the position)").unwrap().checked);
     }
 
+    // addGrooveMenuItems + grooveMenu: the factory folders in order, then the import.
+    #[test]
+    fn groove_menu_add_a_groove_folders_and_import() {
+        let m = add_groove_menu_model();
+        let folders: Vec<&str> = m.items.iter().filter(|i| i.submenu.is_some()).map(|i| i.text.as_str()).collect();
+        assert_eq!(folders, GROOVE_FOLDER_NAMES);
+        let counts: Vec<usize> = m.items.iter().filter_map(|i| i.submenu.as_ref().map(|s| s.len())).collect();
+        assert_eq!(counts, vec![18, 27, 7, 8, 6]); // (the factory bank, by folder)
+        assert_eq!(m.items[0].submenu.as_ref().unwrap()[0].text, "Swing 8ths 54");
+        assert!(m.items[0].submenu.as_ref().unwrap().iter().any(|i| i.text == "Swing 32nds 75"));
+        assert!(m.items[1].submenu.as_ref().unwrap().iter().any(|i| i.text.ends_with('%'))); // (classic swing)
+        assert_eq!(m.items[4].submenu.as_ref().unwrap()[0].text, "Straight 1/4"); // (Utility, after Feel and Accent)
+        assert!(m.items[5].separator);
+        assert_eq!(m.items[6].text, "Import a groove file...");
+        assert_eq!(m.items.len(), 7);
+
+        // grooveMenu: None, the pool's grooves, a separator, Add a groove, Show the Groove Pool
+        let mut song = slot_song();
+        let first = song.grooves.grooves.len();
+        song.grooves.grooves.push(Groove { id: 7, name: "Mine".to_owned(), ..Groove::default() });
+        assert_eq!(first, 0);
+        let grid = song.clip_grid.clone().unwrap();
+        let sel = ClipGridSelection::new();
+        let m = slot_menu_model(&song, &grid, &sel, 0, 1, &MenuContext::default(), 4 * 960);
+        let groove = m.find("Groove").unwrap().submenu.as_ref().unwrap();
+        assert_eq!(groove[0].text, "None");
+        assert!(groove.iter().any(|i| i.text == "Mine"));
+        let add = groove.iter().find(|i| i.text == "Add a groove").unwrap();
+        assert_eq!(add.submenu.as_ref().unwrap().len(), 7);
+        assert_eq!(groove.last().unwrap().text, "Show the Groove Pool");
+        let sep = groove.iter().position(|i| i.separator).unwrap();
+        assert!(groove[..sep].iter().any(|i| i.text == "Mine"));
+        assert!(sep < groove.iter().position(|i| i.text == "Add a groove").unwrap());
+    }
+
     #[test]
     fn header_menu_items() {
         let mut song = slot_song();
@@ -1703,7 +2149,9 @@ mod tests {
         assert!(m.find("Insert Return Track").unwrap().enabled);
         assert!(m.find("Select Track Content").unwrap().enabled);
         assert!(m.find("Change color").unwrap().submenu.is_some());
-        assert!(!m.find("Assign Track Color to Clips").unwrap().enabled);
+        // (gridClips: track 0 holds grid clips in slot_song, so the item is on; track 1 holds none)
+        assert!(m.find("Assign Track Color to Clips").unwrap().enabled);
+        assert!(!header_menu_model(&song, 1, &ctx).find("Assign Track Color to Clips").unwrap().enabled);
         assert!(m.find("Hide Track").is_some());
         let full = header_menu_model(&song, 0, &MenuContext { return_count: 8, max_returns: 8, row_count: 0, ..MenuContext::default() });
         assert!(!full.find("Insert Return Track").unwrap().enabled);

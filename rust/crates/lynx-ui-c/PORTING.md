@@ -34,7 +34,7 @@ its own `DrawsTrackIcon` trait for the one glyph-drawing call.
 
 ## Tests
 
-`cargo test -p lynx-ui-c` → **264 passing**, 0 failing. They are derived from the matching C++ checks where those
+`cargo test -p lynx-ui-c` → **274 passing**, 0 failing. They are derived from the matching C++ checks where those
 exist (`Mixer168hTests.inc` for the icon mapping, `Issues190ngTests.inc` for the icon search, `Issues190odTests.inc`
 for the auto-look rules, `EvPane190fzTests.inc` for the event pane, `Details190lxTests.inc` for the graph lanes,
 `Curves190bwTests.inc` for FL's level scaling, `Rea143aTests.inc` for the Euclidean and humanize tools,
@@ -47,6 +47,13 @@ otherwise assert the ported laws directly (layout, clamping, drag values, state 
 logic used by the piano roll, kept here with it. `src/session_ring.rs` ports `core/SessionRing.h` (the
 controller pad matrix's ring: clamping, moving, paging, hit test and reveal). `src/insert_mark.rs` ports
 `core/InsertMark.h` (Live's insert marker pulse colour and its bars.beats.sixteenths / m:ss:ms texts).
+`src/smart_tempo.rs` ports the pure slice of `ui/SmartTempo190pf.h`: the preview graph's axis
+bounds (floored/ceiled ±2), plot rect, bar columns, smoothed line points and bar labels; the
+window's beats-per-bar clamp, downbeat shift and pulse tempo factors, Smooth slider/row layout,
+the replan text (blocked / no bars / BPM range, the 0.5 ms on-the-downbeat wording, the unwarp
+sentence) and Follow's enabled state; plus `smartTempoAudio`'s mono mix and clip guards. The
+analysis/plan is `lynx-engine-i`'s `smart_tempo` (arriving here as `PlanSummary`); the AlertWindow
+and sample loading stay host glue. Tests from `tests/ChordLane190pfTests.inc`'s Smart Tempo cases.
 
 ## Notes
 

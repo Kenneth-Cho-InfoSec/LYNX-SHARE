@@ -897,4 +897,35 @@ mod tests {
         assert_eq!(link_clip_launch_strips(&mut small, 16), 4);
         assert_eq!(autolink::linked_insert_of(&small, 4), -1);
     }
+
+    // PlugLevel190adTests.inc (the `adoptFlPluginLevels` part): a user's template without a
+    // hosted plugin takes FL's levels; one made under LYNX's law keeps its own
+    #[test]
+    fn plug190ad_adopt_fl_plugin_levels() {
+        use lynx_core::song::channel::{ChannelDef, ForeignPluginFormat, InstrumentKind};
+        // File > New and every built-in template: FL's levels (make_new_project adopts them)
+        assert!(make_new_project(-1).fl_plugin_levels);
+        for i in 0..template_names().len() as i32 {
+            let song = make_new_project(i);
+            assert!(song.fl_plugin_levels, "template {i}");
+            assert!(song.channels.iter().all(|c| c.instrument != InstrumentKind::Plugin));
+        }
+        // what a project saved before reads as (no key): LYNX's own law
+        assert!(!Song::make_default().fl_plugin_levels);
+        assert!(!Song::default().fl_plugin_levels);
+        let mut plain = Song::make_default();
+        assert!(adopt_fl_plugin_levels(&mut plain) && plain.fl_plugin_levels);
+        assert!(adopt_fl_plugin_levels(&mut plain)); // idempotent
+        let mut with_plugin = Song::make_default();
+        with_plugin.channels.edit().push(ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() });
+        with_plugin.channels.edit()[0].plugin.id = "x".into();
+        assert!(!adopt_fl_plugin_levels(&mut with_plugin) && !with_plugin.fl_plugin_levels);
+        // a plugin not installed here is still a hosted plugin's channel (the foreign format alone blocks adoption)
+        let mut missing = Song::make_default();
+        missing.channels.edit().push(ChannelDef::default());
+        missing.channels.edit()[0].plugin.foreign.format = ForeignPluginFormat::Vst3;
+        assert!(!adopt_fl_plugin_levels(&mut missing) && !missing.fl_plugin_levels);
+        with_plugin.fl_plugin_levels = true; // (a template saved from now on: already FL's)
+        assert!(adopt_fl_plugin_levels(&mut with_plugin) && with_plugin.fl_plugin_levels);
+    }
 }

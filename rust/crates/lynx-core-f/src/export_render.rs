@@ -2478,4 +2478,44 @@ mod tests {
         assert_eq!(master.mixer[0].effects[last].kind, EffectKind::Delay);
         assert!(master.mixer[c as usize].effects.is_empty());
     }
+
+    // ExportOptions.cpp `appendWavChunks`: empty chunks are a no-op (even for a missing
+    // file), a non-RIFF/missing file refuses, an odd-sized file is padded first, and
+    // the RIFF size is rewritten to the new length
+    #[test]
+    fn append_wav_chunks_file_law() {
+        let path = std::env::temp_dir().join(format!("lynx_append_chunks_{}.wav", std::process::id())).to_string_lossy().into_owned();
+        let riff_size = |b: &[u8]| u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+        let _ = std::fs::remove_file(&path);
+        assert!(append_wav_chunks(&path, &[])); // nothing to append: ok without a file
+        assert!(!append_wav_chunks(&path, b"JUNK1234")); // missing file
+        assert!(!append_wav_extras(&path, &WavExtras { loop_: true, music_frames: 2, ..Default::default() }, 44100.0));
+        std::fs::write(&path, b"not a wav file at all").unwrap();
+        assert!(!append_wav_chunks(&path, b"JUNK1234"));
+        // odd data size (3 bytes): total 47, one pad byte before the appended chunk
+        let mut w: Vec<u8> = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&39u32.to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&[0u8; 16]);
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&3u32.to_le_bytes());
+        w.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(w.len(), 47);
+        std::fs::write(&path, &w).unwrap();
+        assert!(append_wav_chunks(&path, b"JUNK\x04\x00\x00\x00abcd"));
+        let back = std::fs::read(&path).unwrap();
+        assert_eq!(back.len(), 47 + 1 + 12);
+        assert_eq!(back[47], 0); // the pad byte
+        assert_eq!(&back[48..52], b"JUNK");
+        assert_eq!(riff_size(&back), back.len() - 8);
+        // a second append to the now even-sized file needs no pad
+        assert!(append_wav_chunks(&path, b"XTRA"));
+        let back = std::fs::read(&path).unwrap();
+        assert_eq!(back.len(), 64);
+        assert_eq!(&back[60..64], b"XTRA");
+        assert_eq!(riff_size(&back), back.len() - 8);
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -8,7 +8,13 @@ use lynx_core_f::export_options::{
     Format, LastExport, Options, Preset, Range, Stems, clamped, clean_preset_name, extension, format_name,
     same_as_last_file, with_preset, with_preset_renamed, with_single_format, without_preset,
 };
+use lynx_core_f::quick_render::Result as ConsolidationResult;
+use lynx_platform::audio_clipboard::nonexistent_child;
 use std::path::{Path, PathBuf};
+
+use crate::file_names::legal_name;
+use lynx_core::song::mixer::{EffectKind, EffectSlot, MixerTrack, PatcherDoc};
+use lynx_core::song::{ChannelDef, InstrumentKind, PluginRef, Song};
 
 /// How many formats are offered: the six with an AAC encoder, else up to AIFF.
 pub fn offered_formats(aac_available: bool) -> i32 {
@@ -286,6 +292,211 @@ pub fn make_folders_for(file: &Path, base: &Path) -> Vec<PathBuf> {
         }
     }
     made
+}
+
+/// FL's default render folder (`renderFolder`): LYNX renders into `Music/LYNX/Renders`. The C++ creates it;
+/// the host does that here (this is the path it creates).
+pub fn render_folder(music_folder: &Path) -> PathBuf {
+    music_folder.join("LYNX").join("Renders")
+}
+
+/// `uniqueWav`: a WAV in `folder` under `name`'s legal file name that does not exist yet (`name.wav`,
+/// else `name1.wav`, `name2.wav`... as JUCE's `getNonexistentChildFile` numbers them).
+pub fn unique_wav(folder: &Path, name: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    nonexistent_child(folder, &legal_name(name), ".wav", exists)
+}
+
+/// `liveRenderFile`: the next free WAV for `name` in the folder beside the freeze folder (`<freeze>/../<folder>/`,
+/// as Live keeps them in `Samples/Processed/<folder>`). The C++ creates that folder; the host does that here.
+pub fn live_render_file(freeze_folder: &Path, folder: &str, name: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let dir = match freeze_folder.parent() {
+        Some(parent) => parent.join(folder),
+        None => PathBuf::from(folder),
+    };
+    unique_wav(&dir, name, exists)
+}
+
+/// The file one playlist track of "Export all playlist tracks" renders to: `uniqueWav` of its name, and when an
+/// earlier track of this export already took that file, `uniqueWav` of `"<name> (2)"`, `"<name> (3)"`... (two
+/// tracks of the same name get two files). `taken` is what this export has claimed so far.
+pub fn track_export_file(folder: &Path, file_name: &str, taken: &[PathBuf], exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let mut file = unique_wav(folder, file_name, &exists);
+    let mut k = 2;
+    while taken.contains(&file) {
+        file = unique_wav(folder, &format!("{file_name} ({k})"), &exists);
+        k += 1;
+    }
+    file
+}
+
+/// FL's message of a consolidation that cannot run (`explain`): the dialog title and text, or none where the C++
+/// stays silent (a successful plan).
+pub fn consolidation_refusal(result: ConsolidationResult) -> Option<(&'static str, &'static str)> {
+    match result {
+        ConsolidationResult::Empty => Some((
+            "Track is empty",
+            "This track doesn't produce audio (or is completely muted). There is nothing to consolidate.",
+        )),
+        ConsolidationResult::NothingSelected => Some((
+            "Nothing selected",
+            "There is no unmuted playlist selection to consolidate.",
+        )),
+        ConsolidationResult::TempoEvents => Some((
+            "Can't consolidate",
+            "One of the selected pattern clips contain tempo events and cannot be consolidated.",
+        )),
+        ConsolidationResult::Ok | ConsolidationResult::NoFreeTrack => None,
+    }
+}
+
+// --- freeze refusals (`whyNoFreeze` / `freezeRefusal` in ExportDialog.cpp, over core/StandIns' plugin walk) -------
+
+fn add_ref<'a>(plugin: &'a PluginRef, out: &mut Vec<&'a PluginRef>) {
+    // standins::addRef: an empty plugin is no plugin; the same (id, name) once
+    if plugin.id.is_empty() && plugin.name.is_empty() {
+        return;
+    }
+    if !out.iter().any(|r| r.id == plugin.id && r.name == plugin.name) {
+        out.push(plugin);
+    }
+}
+
+fn slot_plugin_refs<'a>(slot: &'a EffectSlot, out: &mut Vec<&'a PluginRef>) {
+    if slot.kind == EffectKind::Plugin {
+        add_ref(&slot.plugin, out);
+    }
+    for branch in &slot.branches {
+        for child in &branch.chain {
+            slot_plugin_refs(child, out);
+        }
+    }
+    doc_plugin_refs(&slot.patcher, out);
+}
+
+fn doc_plugin_refs<'a>(doc: &'a PatcherDoc, out: &mut Vec<&'a PluginRef>) {
+    for node in doc.nodes.iter() {
+        if node.generator {
+            channel_plugin_refs_into(&node.channel, out);
+        } else {
+            slot_plugin_refs(&node.effect, out);
+        }
+    }
+}
+
+fn channel_plugin_refs_into<'a>(channel: &'a ChannelDef, out: &mut Vec<&'a PluginRef>) {
+    if channel.instrument == InstrumentKind::Plugin {
+        add_ref(&channel.plugin, out);
+    }
+    if channel.instrument == InstrumentKind::Patcher {
+        doc_plugin_refs(&channel.patcher, out);
+    }
+}
+
+/// `standins::pluginsOf (ChannelDef)`: the plugins a channel plays through (its own, or a Patcher's graph),
+/// each (id, name) once, in walk order.
+pub fn channel_plugin_refs<'a>(channel: &'a ChannelDef) -> Vec<&'a PluginRef> {
+    let mut out = Vec::new();
+    channel_plugin_refs_into(channel, &mut out);
+    out
+}
+
+/// `standins::pluginsOf (MixerTrack)`: the plugins an insert's effects use, each (id, name) once, in walk order
+/// (branch chains and Patcher graphs included).
+pub fn insert_plugin_refs<'a>(track: &'a MixerTrack) -> Vec<&'a PluginRef> {
+    let mut out = Vec::new();
+    for slot in track.effects.iter() {
+        slot_plugin_refs(slot, &mut out);
+    }
+    out
+}
+
+/// `ExportDialog.cpp whyNoFreeze`'s decision, with the StandIns verdict (`why_not`: `freeze::whyNot` /
+/// `whyNotTrack`'s translated text, or none) and the host's installed check passed in: that verdict first,
+/// else the first plugin (the channel's, then for a track freeze its insert's effects) that is not installed.
+pub fn freeze_refusal(
+    why_not: Option<&str>,
+    refs: &[&PluginRef],
+    is_installed: impl Fn(&PluginRef) -> bool,
+    tr: impl Fn(&str, &[&str]) -> String,
+) -> String {
+    if let Some(why) = why_not {
+        return tr(why, &[]);
+    }
+    for plugin in refs {
+        if !is_installed(plugin) {
+            return tr("The plugin {0} is not installed on this PC: there is nothing to render.", &[&plugin.name]);
+        }
+    }
+    String::new()
+}
+
+/// `whyNoFreeze (engine, channel, track)` as data: the channel's plugins, plus (for a track freeze on an
+/// insert) that insert's effects, de-duplicated across both, checked best-first by [`freeze_refusal`].
+/// An out-of-range channel (or insert) contributes nothing, where the C++ indexes unchecked.
+pub fn freeze_refusal_for_song(
+    song: &Song,
+    channel: i32,
+    track: bool,
+    track_insert: i32,
+    why_not: Option<&str>,
+    is_installed: impl Fn(&PluginRef) -> bool,
+    tr: impl Fn(&str, &[&str]) -> String,
+) -> String {
+    let mut refs: Vec<&PluginRef> = Vec::new();
+    if channel >= 0 {
+        if let Some(c) = song.channels.get(channel as usize) {
+            channel_plugin_refs_into(c, &mut refs);
+        }
+    }
+    if track && track_insert > 0 {
+        if let Some(t) = song.mixer.get(track_insert as usize) {
+            for slot in t.effects.iter() {
+                slot_plugin_refs(slot, &mut refs);
+            }
+        }
+    }
+    freeze_refusal(why_not, &refs, is_installed, tr)
+}
+
+/// `ExportDialog.cpp trackName`: the channel's name, or "" out of range.
+pub fn freeze_channel_name(song: &Song, channel: i32) -> &str {
+    if channel < 0 {
+        return "";
+    }
+    song.channels.get(channel as usize).map(|c| c.name.as_str()).unwrap_or("")
+}
+
+/// The refusal alert's title (`freezeTrack` / `freezeChannel`): "Can't freeze {0}" with the channel's name,
+/// else "Can't freeze this track" / "Can't freeze this channel".
+pub fn freeze_refusal_title(name: &str, track: bool, tr: impl Fn(&str, &[&str]) -> String) -> String {
+    if !name.is_empty() {
+        tr("Can't freeze {0}", &[name])
+    } else if track {
+        tr("Can't freeze this track", &[])
+    } else {
+        tr("Can't freeze this channel", &[])
+    }
+}
+
+/// `ExportDialog.cpp freezeIsCurrent`'s decision: frozen, a track freeze still holding (or a plain freeze),
+/// its audio present and not out of date. Out of range or not frozen: never current.
+pub fn freeze_is_current(
+    song: &Song,
+    channel: i32,
+    track_freeze_holds: impl Fn(&Song, i32) -> bool,
+    frozen_audio_missing: impl Fn(i32) -> bool,
+    freeze_out_of_date: impl Fn(i32) -> bool,
+) -> bool {
+    if channel < 0 {
+        return false;
+    }
+    let Some(c) = song.channels.get(channel as usize) else { return false };
+    if !c.freeze.on() {
+        return false;
+    }
+    (c.freeze.insert == 0 || track_freeze_holds(song, channel))
+        && !frozen_audio_missing(channel)
+        && !freeze_out_of_date(channel)
 }
 
 /// Where the video written with the mix starts: the loop start (in seconds) for a time-selection export of a looping
@@ -1012,5 +1223,160 @@ mod tests {
 
         assert_eq!(done_hint_text("a.wav", "", tr), "Export complete: a.wav");
         assert_eq!(done_hint_text("a.wav", "info", tr), "Export complete: a.wav  info");
+    }
+
+    // ExportDialog.cpp `renderFolder`, `uniqueWav`, `liveRenderFile`, `explain` and the taken-file loop of
+    // `exportAllPlaylistTracks`
+    #[test]
+    fn renders_take_the_next_free_wav_name() {
+        assert_eq!(render_folder(Path::new("/music")), PathBuf::from("/music/LYNX/Renders"));
+
+        let free = |_: &Path| false;
+        assert_eq!(unique_wav(Path::new("/r"), "Kick", free), PathBuf::from("/r/Kick.wav"));
+        // the name is legalised first (JUCE `createLegalFileName`)
+        assert_eq!(unique_wav(Path::new("/r"), "a/b:c", free), PathBuf::from("/r/a_b_c.wav"));
+        // taken on disk: JUCE numbers the suffix (no separator)
+        let taken = |p: &Path| p == Path::new("/r/Kick.wav") || p == Path::new("/r/Kick1.wav");
+        assert_eq!(unique_wav(Path::new("/r"), "Kick", taken), PathBuf::from("/r/Kick2.wav"));
+
+        // beside the freeze folder, in its `folder` subfolder
+        assert_eq!(
+            live_render_file(Path::new("/p/Samples/Processed/Frozen"), "Bounces", "Loop", free),
+            PathBuf::from("/p/Samples/Processed/Bounces/Loop.wav")
+        );
+
+        // two tracks of the same name in one export: the second gets " (2)"
+        let first = track_export_file(Path::new("/r"), "Track", &[], free);
+        assert_eq!(first, PathBuf::from("/r/Track.wav"));
+        let second = track_export_file(Path::new("/r"), "Track", std::slice::from_ref(&first), free);
+        assert_eq!(second, PathBuf::from("/r/Track (2).wav"));
+        let third = track_export_file(Path::new("/r"), "Track", &[first.clone(), second.clone()], free);
+        assert_eq!(third, PathBuf::from("/r/Track (3).wav"));
+        // a merely taken " (2)" name still skips ahead when it is claimed too
+        assert_eq!(
+            track_export_file(Path::new("/r"), "Track", &[second], free),
+            PathBuf::from("/r/Track.wav")
+        );
+    }
+
+    // ExportDialog.cpp `whyNoFreeze` / `freezeRefusal` / `freezeIsCurrent` over StandIns' plugin walk
+    #[test]
+    fn freeze_refusals_name_the_first_missing_plugin() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::mixer::{EffectBranch, MixerTrack, PatchNode};
+        fn plugin(id: &str, name: &str) -> PluginRef {
+            let mut r = PluginRef::default();
+            r.id = id.into();
+            r.name = name.into();
+            r
+        }
+        fn slot(p: PluginRef) -> EffectSlot {
+            let mut s = EffectSlot::default();
+            s.kind = EffectKind::Plugin;
+            s.plugin = p;
+            s
+        }
+        let mut song = Song::default();
+        let mut ch = ChannelDef::default();
+        ch.name = "Pad".into();
+        ch.instrument = InstrumentKind::Plugin;
+        ch.plugin = plugin("VST3-pad", "PadSynth");
+        song.channels.push(ch);
+        // a Patcher channel: a generator plugin node and an effect node, an empty plugin skipped
+        let mut inner = ChannelDef::default();
+        inner.instrument = InstrumentKind::Plugin;
+        inner.plugin = plugin("VST3-gen", "GenSynth");
+        let mut rack = ChannelDef::default();
+        rack.name = "Rack".into();
+        rack.instrument = InstrumentKind::Patcher;
+        rack.patcher.nodes = CowVector::from_vec(vec![
+            PatchNode { generator: true, channel: inner, ..Default::default() },
+            PatchNode { effect: slot(plugin("VST3-fx", "RackVerb")), ..Default::default() },
+            PatchNode { effect: slot(PluginRef::default()), ..Default::default() },
+        ]);
+        song.channels.push(rack);
+        song.mixer = CowVector::from_vec(vec![MixerTrack::default(), MixerTrack::default()]);
+        let mut branchy = slot(plugin("VST3-pad", "PadSynth")); // same (id, name) as the channel's: de-duplicated
+        branchy.branches.push(EffectBranch { chain: vec![slot(plugin("VST3-ins", "InsDelay"))], gain: 1.0 });
+        song.mixer.edit()[1].effects.push(branchy);
+
+        let names = |refs: &[&PluginRef]| refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(&channel_plugin_refs(&song.channels[0])), vec!["PadSynth"]);
+        assert_eq!(names(&channel_plugin_refs(&song.channels[1])), vec!["GenSynth", "RackVerb"]);
+        assert_eq!(names(&insert_plugin_refs(&song.mixer[1])), vec!["PadSynth", "InsDelay"]);
+        assert!(channel_plugin_refs(&ChannelDef::default()).is_empty());
+
+        let installed = |r: &PluginRef| r.name != "InsDelay";
+        // a plain freeze never looks at the insert; a track freeze does (the channel's own plugin is installed)
+        assert_eq!(freeze_refusal_for_song(&song, 0, false, 1, None, installed, tr), "");
+        assert_eq!(
+            freeze_refusal_for_song(&song, 0, true, 1, None, installed, tr),
+            "The plugin InsDelay is not installed on this PC: there is nothing to render."
+        );
+        // the StandIns verdict wins over the installed check, translated as a template
+        assert_eq!(
+            freeze_refusal_for_song(&song, 0, true, 1, Some("It is playing in a clip"), installed, tr),
+            "It is playing in a clip"
+        );
+        // insert 0 (the master) and an out-of-range insert/channel add no plugins
+        assert_eq!(freeze_refusal_for_song(&song, 0, true, 0, None, installed, tr), "");
+        assert_eq!(freeze_refusal_for_song(&song, 9, true, 9, None, installed, tr), "");
+        assert_eq!(freeze_refusal_for_song(&song, -1, false, 0, None, |_| false, tr), "");
+    }
+
+    #[test]
+    fn freeze_titles_and_currency() {
+        use lynx_core::song::values::StandIn;
+        let mut song = Song::default();
+        let mut ch = ChannelDef::default();
+        ch.name = "Pad".into();
+        song.channels.push(ch);
+        song.channels.push(ChannelDef::default());
+
+        assert_eq!(freeze_channel_name(&song, 0), "Pad");
+        assert_eq!(freeze_channel_name(&song, 1), "");
+        assert_eq!(freeze_channel_name(&song, 2), "");
+        assert_eq!(freeze_channel_name(&song, -1), "");
+        assert_eq!(freeze_refusal_title("Pad", false, tr), "Can't freeze Pad");
+        assert_eq!(freeze_refusal_title("", true, tr), "Can't freeze this track");
+        assert_eq!(freeze_refusal_title("", false, tr), "Can't freeze this channel");
+
+        // not frozen: never current, whatever the predicates say
+        assert!(!freeze_is_current(&song, 0, |_, _| true, |_| false, |_| false));
+        song.channels[0].freeze.stems.push(StandIn::default());
+        // a plain freeze (insert 0): missing audio or out-of-date each spoil it
+        assert!(freeze_is_current(&song, 0, |_, _| false, |_| false, |_| false));
+        assert!(!freeze_is_current(&song, 0, |_, _| true, |_| true, |_| false));
+        assert!(!freeze_is_current(&song, 0, |_, _| true, |_| false, |_| true));
+        // a track freeze must still hold
+        song.channels[0].freeze.insert = 2;
+        assert!(!freeze_is_current(&song, 0, |_, _| false, |_| false, |_| false));
+        assert!(freeze_is_current(&song, 0, |_, c| c == 0, |_| false, |_| false));
+        assert!(!freeze_is_current(&song, -1, |_, _| true, |_| false, |_| false));
+        assert!(!freeze_is_current(&song, 5, |_, _| true, |_| false, |_| false));
+    }
+
+    #[test]
+    fn consolidation_refusals_say_what_fl_says() {
+        assert_eq!(consolidation_refusal(ConsolidationResult::Ok), None);
+        assert_eq!(consolidation_refusal(ConsolidationResult::NoFreeTrack), None);
+        assert_eq!(
+            consolidation_refusal(ConsolidationResult::Empty),
+            Some((
+                "Track is empty",
+                "This track doesn't produce audio (or is completely muted). There is nothing to consolidate.",
+            ))
+        );
+        assert_eq!(
+            consolidation_refusal(ConsolidationResult::NothingSelected),
+            Some(("Nothing selected", "There is no unmuted playlist selection to consolidate."))
+        );
+        assert_eq!(
+            consolidation_refusal(ConsolidationResult::TempoEvents),
+            Some((
+                "Can't consolidate",
+                "One of the selected pattern clips contain tempo events and cannot be consolidated.",
+            ))
+        );
     }
 }

@@ -289,6 +289,7 @@ dependencies = [
  "lynx-core",
  "lynx-core-d",
  "lynx-effect-registry",
+ "lynx-platform",
  "lynx-plugin-d",
 ]
 
@@ -298,6 +299,7 @@ version = "0.1.34"
 dependencies = [
  "lynx-core",
  "lynx-core-d",
+ "lynx-core-j",
  "lynx-dsp",
  "lynx-midi",
 ]
@@ -360,6 +362,7 @@ version = "0.1.34"
 name = "lynx-dsp-c"
 version = "0.1.34"
 dependencies = [
+ "lynx-codecs",
  "lynx-core",
  "lynx-dsp",
  "lynx-effect-registry",
@@ -411,6 +414,7 @@ name = "lynx-effect-registry"
 version = "0.1.34"
 dependencies = [
  "lynx-core",
+ "lynx-dsp",
  "lynx-dsp-e",
  "lynx-fx",
 ]
@@ -567,6 +571,7 @@ version = "0.1.34"
 dependencies = [
  "lynx-core",
  "lynx-dsp",
+ "lynx-formats",
 ]
 
 [[package]]
@@ -593,6 +598,8 @@ dependencies = [
  "lynx-formats",
  "lynx-fx",
  "lynx-platform",
+ "lynx-ui-b",
+ "lynx-ui-d",
 ]
 
 [[package]]
@@ -665,7 +672,9 @@ name = "lynx-plugin-d"
 version = "0.1.34"
 dependencies = [
  "lynx-core",
+ "lynx-core-d",
  "lynx-effect-registry",
+ "lynx-physmod",
  "lynx-platform",
 ]
 
@@ -695,6 +704,8 @@ version = "0.1.34"
 dependencies = [
  "lynx-codecs",
  "lynx-core",
+ "lynx-core-g",
+ "lynx-dsp-b",
  "lynx-dsp-f",
  "lynx-engine",
  "lynx-formats",
@@ -823,6 +834,7 @@ version = "0.1.34"
 dependencies = [
  "lynx-codecs",
  "lynx-core",
+ "lynx-core-g",
  "lynx-engine",
  "lynx-engine-e",
  "lynx-engine-g",

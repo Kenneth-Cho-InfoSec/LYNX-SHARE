@@ -1,0 +1,669 @@
+ogun	65	Delay on
+kepler	5	LFO rate
+kepler	6	LFO sync
+kepler	7	LFO delay
+kepler	8	LFO trig mode
+kepler	10	DCO LFO
+kepler	34	LFO retrig
+kepler	35	LFO phase
+slayer	27	Glissando
+slayer	28	Pitchbend 2
+toxic	6	Release
+toxic	12	LFO 2 to pitch
+toxic	13	LFO 1 speed
+toxic	14	LFO 2 speed
+toxic	15	Cutoff
+toxic	19	Filter attack
+toxic	21	Filter sustain
+toxic	23	Filter env amount
+toxic	24	Filter LFO 1 amount
+toxic	25	Osc 1 on
+toxic	26	Osc 2 on
+toxic	27	Osc 3 on
+toxic	28	Osc 4 on
+toxic	29	Osc 5 on
+toxic	30	Osc 6 on
+toxic	31	Osc 1 coarse
+toxic	32	Osc 2 coarse
+toxic	33	Osc 3 coarse
+toxic	34	Osc 4 coarse
+toxic	35	Osc 5 coarse
+toxic	36	Osc 6 coarse
+toxic	37	Osc 1 fine
+toxic	38	Osc 2 fine
+toxic	39	Osc 3 fine
+toxic	40	Osc 4 fine
+toxic	41	Osc 5 fine
+toxic	42	Osc 6 fine
+toxic	49	Osc 1 free run
+toxic	50	Osc 2 free run
+toxic	51	Osc 3 free run
+toxic	52	Osc 4 free run
+toxic	53	Osc 5 free run
+toxic	54	Osc 6 free run
+toxic	73	Osc 1 attack
+toxic	74	Osc 2 attack
+toxic	75	Osc 3 attack
+toxic	76	Osc 4 attack
+toxic	77	Osc 5 attack
+toxic	78	Osc 6 attack
+toxic	85	Osc 1 sustain
+toxic	86	Osc 2 sustain
+toxic	87	Osc 3 sustain
+toxic	88	Osc 4 sustain
+toxic	89	Osc 5 sustain
+toxic	90	Osc 6 sustain
+toxic	103	Osc 1 mix
+toxic	104	Osc 2 mix
+toxic	105	Osc 3 mix
+toxic	106	Osc 4 mix
+toxic	107	Osc 5 mix
+toxic	108	Osc 6 mix
+toxic	157	Seq play
+toxic	162	Seq steps
+toxic	163	Seq step 1
+toxic	164	Seq step 2
+toxic	236	FX 1 on
+toxic	237	FX 2 on
+toxic	240	FX 1 flanger feedback
+toxic	241	FX 2 flanger feedback
+toxic	246	FX 1 flanger mix
+toxic	247	FX 2 flanger mix
+toxic	268	FX 1 delay feedback
+toxic	269	FX 2 delay feedback
+toxic	276	FX 1 delay mix
+toxic	277	FX 2 delay mix
+toxic	304	FX 1 delay sync
+toxic	305	FX 2 delay sync
+toxic	314	FX 1 type
+toxic	315	FX 2 type
+transistorbass	32	Delay on
+transistorbass	101	Sequencer
+drumaxx	0	Pad 1 volume
+drumaxx	2	Pad 1 mute
+drumaxx	5	Pad 1 Mallet retrig
+drumaxx	7	Pad 1 Mallet amp
+drumaxx	9	Pad 1 Mallet noise
+drumaxx	18	Pad 1 Low freq
+drumaxx	22	Pad 1 SOF level
+drumaxx	24	Pad 1 Mid level
+drumaxx	26	Pad 1 Mid freq mod
+drumaxx	27	Pad 1 Mid level mod
+drumaxx	30	Pad 1 High level
+drumaxx	35	Pad 1 Vel mod 1 target
+drumaxx	36	Pad 1 Vel mod 2 target
+drumaxx	37	Pad 1 Vel mod 3 target
+drumaxx	38	Pad 1 Vel mod 4 target
+drumaxx	39	Pad 1 Vel mod 1 value
+drumaxx	40	Pad 1 Vel mod 2 value
+drumaxx	41	Pad 1 Vel mod 3 value
+drumaxx	42	Pad 1 Vel mod 4 value
+drumaxx	44	Pad 2 volume
+drumaxx	46	Pad 2 mute
+drumaxx	51	Pad 2 Mallet amp
+drumaxx	53	Pad 2 Mallet noise
+drumaxx	62	Pad 2 Low freq
+drumaxx	66	Pad 2 SOF level
+drumaxx	68	Pad 2 Mid level
+drumaxx	70	Pad 2 Mid freq mod
+drumaxx	71	Pad 2 Mid level mod
+drumaxx	74	Pad 2 High level
+drumaxx	79	Pad 2 Vel mod 1 target
+drumaxx	80	Pad 2 Vel mod 2 target
+drumaxx	81	Pad 2 Vel mod 3 target
+drumaxx	82	Pad 2 Vel mod 4 target
+drumaxx	83	Pad 2 Vel mod 1 value
+drumaxx	84	Pad 2 Vel mod 2 value
+drumaxx	85	Pad 2 Vel mod 3 value
+drumaxx	86	Pad 2 Vel mod 4 value
+drumaxx	88	Pad 3 volume
+drumaxx	90	Pad 3 mute
+drumaxx	95	Pad 3 Mallet amp
+drumaxx	97	Pad 3 Mallet noise
+drumaxx	106	Pad 3 Low freq
+drumaxx	110	Pad 3 SOF level
+drumaxx	112	Pad 3 Mid level
+drumaxx	114	Pad 3 Mid freq mod
+drumaxx	115	Pad 3 Mid level mod
+drumaxx	118	Pad 3 High level
+drumaxx	123	Pad 3 Vel mod 1 target
+drumaxx	124	Pad 3 Vel mod 2 target
+drumaxx	125	Pad 3 Vel mod 3 target
+drumaxx	126	Pad 3 Vel mod 4 target
+drumaxx	127	Pad 3 Vel mod 1 value
+drumaxx	128	Pad 3 Vel mod 2 value
+drumaxx	129	Pad 3 Vel mod 3 value
+drumaxx	130	Pad 3 Vel mod 4 value
+drumaxx	132	Pad 4 volume
+drumaxx	134	Pad 4 mute
+drumaxx	139	Pad 4 Mallet amp
+drumaxx	141	Pad 4 Mallet noise
+drumaxx	150	Pad 4 Low freq
+drumaxx	154	Pad 4 SOF level
+drumaxx	156	Pad 4 Mid level
+drumaxx	158	Pad 4 Mid freq mod
+drumaxx	159	Pad 4 Mid level mod
+drumaxx	162	Pad 4 High level
+drumaxx	167	Pad 4 Vel mod 1 target
+drumaxx	168	Pad 4 Vel mod 2 target
+drumaxx	169	Pad 4 Vel mod 3 target
+drumaxx	170	Pad 4 Vel mod 4 target
+drumaxx	171	Pad 4 Vel mod 1 value
+drumaxx	172	Pad 4 Vel mod 2 value
+drumaxx	173	Pad 4 Vel mod 3 value
+drumaxx	174	Pad 4 Vel mod 4 value
+drumaxx	176	Pad 5 volume
+drumaxx	178	Pad 5 mute
+drumaxx	183	Pad 5 Mallet amp
+drumaxx	185	Pad 5 Mallet noise
+drumaxx	194	Pad 5 Low freq
+drumaxx	198	Pad 5 SOF level
+drumaxx	200	Pad 5 Mid level
+drumaxx	202	Pad 5 Mid freq mod
+drumaxx	203	Pad 5 Mid level mod
+drumaxx	206	Pad 5 High level
+drumaxx	211	Pad 5 Vel mod 1 target
+drumaxx	212	Pad 5 Vel mod 2 target
+drumaxx	213	Pad 5 Vel mod 3 target
+drumaxx	214	Pad 5 Vel mod 4 target
+drumaxx	215	Pad 5 Vel mod 1 value
+drumaxx	216	Pad 5 Vel mod 2 value
+drumaxx	217	Pad 5 Vel mod 3 value
+drumaxx	218	Pad 5 Vel mod 4 value
+drumaxx	220	Pad 6 volume
+drumaxx	222	Pad 6 mute
+drumaxx	227	Pad 6 Mallet amp
+drumaxx	229	Pad 6 Mallet noise
+drumaxx	238	Pad 6 Low freq
+drumaxx	242	Pad 6 SOF level
+drumaxx	244	Pad 6 Mid level
+drumaxx	246	Pad 6 Mid freq mod
+drumaxx	247	Pad 6 Mid level mod
+drumaxx	250	Pad 6 High level
+drumaxx	255	Pad 6 Vel mod 1 target
+drumaxx	256	Pad 6 Vel mod 2 target
+drumaxx	257	Pad 6 Vel mod 3 target
+drumaxx	258	Pad 6 Vel mod 4 target
+drumaxx	259	Pad 6 Vel mod 1 value
+drumaxx	260	Pad 6 Vel mod 2 value
+drumaxx	261	Pad 6 Vel mod 3 value
+drumaxx	262	Pad 6 Vel mod 4 value
+drumaxx	264	Pad 7 volume
+drumaxx	266	Pad 7 mute
+drumaxx	271	Pad 7 Mallet amp
+drumaxx	273	Pad 7 Mallet noise
+drumaxx	282	Pad 7 Low freq
+drumaxx	286	Pad 7 SOF level
+drumaxx	288	Pad 7 Mid level
+drumaxx	290	Pad 7 Mid freq mod
+drumaxx	291	Pad 7 Mid level mod
+drumaxx	294	Pad 7 High level
+drumaxx	299	Pad 7 Vel mod 1 target
+drumaxx	300	Pad 7 Vel mod 2 target
+drumaxx	301	Pad 7 Vel mod 3 target
+drumaxx	302	Pad 7 Vel mod 4 target
+drumaxx	303	Pad 7 Vel mod 1 value
+drumaxx	304	Pad 7 Vel mod 2 value
+drumaxx	305	Pad 7 Vel mod 3 value
+drumaxx	306	Pad 7 Vel mod 4 value
+drumaxx	308	Pad 8 volume
+drumaxx	310	Pad 8 mute
+drumaxx	315	Pad 8 Mallet amp
+drumaxx	317	Pad 8 Mallet noise
+drumaxx	326	Pad 8 Low freq
+drumaxx	330	Pad 8 SOF level
+drumaxx	332	Pad 8 Mid level
+drumaxx	334	Pad 8 Mid freq mod
+drumaxx	335	Pad 8 Mid level mod
+drumaxx	338	Pad 8 High level
+drumaxx	343	Pad 8 Vel mod 1 target
+drumaxx	344	Pad 8 Vel mod 2 target
+drumaxx	345	Pad 8 Vel mod 3 target
+drumaxx	346	Pad 8 Vel mod 4 target
+drumaxx	347	Pad 8 Vel mod 1 value
+drumaxx	348	Pad 8 Vel mod 2 value
+drumaxx	349	Pad 8 Vel mod 3 value
+drumaxx	350	Pad 8 Vel mod 4 value
+drumaxx	352	Pad 9 volume
+drumaxx	354	Pad 9 mute
+drumaxx	359	Pad 9 Mallet amp
+drumaxx	361	Pad 9 Mallet noise
+drumaxx	370	Pad 9 Low freq
+drumaxx	374	Pad 9 SOF level
+drumaxx	376	Pad 9 Mid level
+drumaxx	378	Pad 9 Mid freq mod
+drumaxx	379	Pad 9 Mid level mod
+drumaxx	382	Pad 9 High level
+drumaxx	387	Pad 9 Vel mod 1 target
+drumaxx	388	Pad 9 Vel mod 2 target
+drumaxx	389	Pad 9 Vel mod 3 target
+drumaxx	390	Pad 9 Vel mod 4 target
+drumaxx	391	Pad 9 Vel mod 1 value
+drumaxx	392	Pad 9 Vel mod 2 value
+drumaxx	393	Pad 9 Vel mod 3 value
+drumaxx	394	Pad 9 Vel mod 4 value
+drumaxx	396	Pad 10 volume
+drumaxx	398	Pad 10 mute
+drumaxx	403	Pad 10 Mallet amp
+drumaxx	405	Pad 10 Mallet noise
+drumaxx	414	Pad 10 Low freq
+drumaxx	418	Pad 10 SOF level
+drumaxx	420	Pad 10 Mid level
+drumaxx	422	Pad 10 Mid freq mod
+drumaxx	423	Pad 10 Mid level mod
+drumaxx	426	Pad 10 High level
+drumaxx	431	Pad 10 Vel mod 1 target
+drumaxx	432	Pad 10 Vel mod 2 target
+drumaxx	433	Pad 10 Vel mod 3 target
+drumaxx	434	Pad 10 Vel mod 4 target
+drumaxx	435	Pad 10 Vel mod 1 value
+drumaxx	436	Pad 10 Vel mod 2 value
+drumaxx	437	Pad 10 Vel mod 3 value
+drumaxx	438	Pad 10 Vel mod 4 value
+drumaxx	440	Pad 11 volume
+drumaxx	442	Pad 11 mute
+drumaxx	447	Pad 11 Mallet amp
+drumaxx	449	Pad 11 Mallet noise
+drumaxx	458	Pad 11 Low freq
+drumaxx	462	Pad 11 SOF level
+drumaxx	464	Pad 11 Mid level
+drumaxx	466	Pad 11 Mid freq mod
+drumaxx	467	Pad 11 Mid level mod
+drumaxx	470	Pad 11 High level
+drumaxx	475	Pad 11 Vel mod 1 target
+drumaxx	476	Pad 11 Vel mod 2 target
+drumaxx	477	Pad 11 Vel mod 3 target
+drumaxx	478	Pad 11 Vel mod 4 target
+drumaxx	479	Pad 11 Vel mod 1 value
+drumaxx	480	Pad 11 Vel mod 2 value
+drumaxx	481	Pad 11 Vel mod 3 value
+drumaxx	482	Pad 11 Vel mod 4 value
+drumaxx	484	Pad 12 volume
+drumaxx	486	Pad 12 mute
+drumaxx	491	Pad 12 Mallet amp
+drumaxx	493	Pad 12 Mallet noise
+drumaxx	502	Pad 12 Low freq
+drumaxx	506	Pad 12 SOF level
+drumaxx	508	Pad 12 Mid level
+drumaxx	510	Pad 12 Mid freq mod
+drumaxx	511	Pad 12 Mid level mod
+drumaxx	514	Pad 12 High level
+drumaxx	519	Pad 12 Vel mod 1 target
+drumaxx	520	Pad 12 Vel mod 2 target
+drumaxx	521	Pad 12 Vel mod 3 target
+drumaxx	522	Pad 12 Vel mod 4 target
+drumaxx	523	Pad 12 Vel mod 1 value
+drumaxx	524	Pad 12 Vel mod 2 value
+drumaxx	525	Pad 12 Vel mod 3 value
+drumaxx	526	Pad 12 Vel mod 4 value
+drumaxx	528	Pad 13 volume
+drumaxx	530	Pad 13 mute
+drumaxx	535	Pad 13 Mallet amp
+drumaxx	537	Pad 13 Mallet noise
+drumaxx	546	Pad 13 Low freq
+drumaxx	550	Pad 13 SOF level
+drumaxx	552	Pad 13 Mid level
+drumaxx	554	Pad 13 Mid freq mod
+drumaxx	555	Pad 13 Mid level mod
+drumaxx	558	Pad 13 High level
+drumaxx	563	Pad 13 Vel mod 1 target
+drumaxx	564	Pad 13 Vel mod 2 target
+drumaxx	565	Pad 13 Vel mod 3 target
+drumaxx	566	Pad 13 Vel mod 4 target
+drumaxx	567	Pad 13 Vel mod 1 value
+drumaxx	568	Pad 13 Vel mod 2 value
+drumaxx	569	Pad 13 Vel mod 3 value
+drumaxx	570	Pad 13 Vel mod 4 value
+drumaxx	572	Pad 14 volume
+drumaxx	574	Pad 14 mute
+drumaxx	579	Pad 14 Mallet amp
+drumaxx	581	Pad 14 Mallet noise
+drumaxx	590	Pad 14 Low freq
+drumaxx	594	Pad 14 SOF level
+drumaxx	596	Pad 14 Mid level
+drumaxx	598	Pad 14 Mid freq mod
+drumaxx	599	Pad 14 Mid level mod
+drumaxx	602	Pad 14 High level
+drumaxx	607	Pad 14 Vel mod 1 target
+drumaxx	608	Pad 14 Vel mod 2 target
+drumaxx	609	Pad 14 Vel mod 3 target
+drumaxx	610	Pad 14 Vel mod 4 target
+drumaxx	611	Pad 14 Vel mod 1 value
+drumaxx	612	Pad 14 Vel mod 2 value
+drumaxx	613	Pad 14 Vel mod 3 value
+drumaxx	614	Pad 14 Vel mod 4 value
+drumaxx	616	Pad 15 volume
+drumaxx	618	Pad 15 mute
+drumaxx	623	Pad 15 Mallet amp
+drumaxx	625	Pad 15 Mallet noise
+drumaxx	634	Pad 15 Low freq
+drumaxx	638	Pad 15 SOF level
+drumaxx	640	Pad 15 Mid level
+drumaxx	642	Pad 15 Mid freq mod
+drumaxx	643	Pad 15 Mid level mod
+drumaxx	646	Pad 15 High level
+drumaxx	651	Pad 15 Vel mod 1 target
+drumaxx	652	Pad 15 Vel mod 2 target
+drumaxx	653	Pad 15 Vel mod 3 target
+drumaxx	654	Pad 15 Vel mod 4 target
+drumaxx	655	Pad 15 Vel mod 1 value
+drumaxx	656	Pad 15 Vel mod 2 value
+drumaxx	657	Pad 15 Vel mod 3 value
+drumaxx	658	Pad 15 Vel mod 4 value
+drumaxx	660	Pad 16 volume
+drumaxx	662	Pad 16 mute
+drumaxx	667	Pad 16 Mallet amp
+drumaxx	669	Pad 16 Mallet noise
+drumaxx	678	Pad 16 Low freq
+drumaxx	682	Pad 16 SOF level
+drumaxx	684	Pad 16 Mid level
+drumaxx	686	Pad 16 Mid freq mod
+drumaxx	687	Pad 16 Mid level mod
+drumaxx	690	Pad 16 High level
+drumaxx	695	Pad 16 Vel mod 1 target
+drumaxx	696	Pad 16 Vel mod 2 target
+drumaxx	697	Pad 16 Vel mod 3 target
+drumaxx	698	Pad 16 Vel mod 4 target
+drumaxx	699	Pad 16 Vel mod 1 value
+drumaxx	700	Pad 16 Vel mod 2 value
+drumaxx	701	Pad 16 Vel mod 3 value
+drumaxx	702	Pad 16 Vel mod 4 value
+drumaxx	705	Master
+drumaxx	707	EQ on
+drumaxx	708	EQ band 1
+drumaxx	712	EQ band 5
+drumaxx	716	Limiter on
+keplerExo	36	High-pass
+keplerExo	47	VCA source
+keplerExo	61	Env1 attack
+keplerExo	64	Env1 release
+keplerExo	75	Mono
+keplerExo	121	Reverb on
+keplerExo	134	Saturation on
+keplerExo	135	Saturation
+keplerExo	137	Hyper chorus on
+sytrus	42	Op 2 out
+sytrus	51	Op 3 out
+sytrus	60	Op 4 out
+sytrus	69	Op 5 out
+sytrus	78	Op 6 out
+sytrus	79	FM op 1 to filter 1
+sytrus	80	FM op 2 to filter 1
+sytrus	86	Filter 1 FX
+sytrus	87	Filter 1 out
+sytrus	88	FM op 1 to filter 2
+sytrus	89	FM op 2 to filter 2
+sytrus	95	Filter 2 FX
+sytrus	96	Filter 2 out
+sytrus	97	FM op 1 to filter 3
+sytrus	98	FM op 2 to filter 3
+sytrus	104	Filter 3 FX
+sytrus	105	Filter 3 out
+poizone	157	Mod wheel
+poizone	158	Pitch bend
+pocketSuperSaw	1	Osc pulse mode
+pocketSuperSaw	3	Osc unison
+pocketSuperSaw	7	Osc re-trig phases
+pocketSuperSaw	9	SuperSync mode
+pocketSuperSaw	10	Osc sync
+pocketSuperSaw	13	Osc sync decay
+pocketSuperSaw	14	Osc sync sustain
+pocketSuperSaw	16	Osc sync EG amount
+pocketSuperSaw	18	Filter cutoff
+pocketSuperSaw	22	Filter EG decay
+pocketSuperSaw	23	Filter EG sustain
+pocketSuperSaw	25	Filter EG amount
+pocketSuperSaw	29	Level EG sustain
+pocketSuperSaw	30	Level EG release
+pocketSuperSaw	34	Slide time
+pocketSuperSaw	39	LFO rate
+pocketSuperSaw	40	LFO mode
+pocketSuperSaw	43	LFO amount
+pocketSuperSaw	48	Arp mode
+pocketSuperSaw	55	Delay mix
+pocketSuperSaw	57	Mod wheel amount
+tetra	0	A On
+tetra	1	A Level
+tetra	5	A Fixed
+tetra	9	A Phase
+tetra	13	A LFO On
+tetra	14	A Pitch Env On
+tetra	15	A Env Attack
+tetra	16	A Env Initial
+tetra	18	A Env Decay
+tetra	19	A Env Peak
+tetra	21	A Env Sustain
+tetra	22	A Env Release
+tetra	23	A Env End
+tetra	25	A Env Loop Mode
+tetra	29	B On
+tetra	30	B Level
+tetra	34	B Fixed
+tetra	38	B Phase
+tetra	42	B LFO On
+tetra	43	B Pitch Env On
+tetra	44	B Env Attack
+tetra	45	B Env Initial
+tetra	47	B Env Decay
+tetra	48	B Env Peak
+tetra	50	B Env Sustain
+tetra	51	B Env Release
+tetra	52	B Env End
+tetra	54	B Env Loop Mode
+tetra	58	C On
+tetra	59	C Level
+tetra	63	C Fixed
+tetra	67	C Phase
+tetra	71	C LFO On
+tetra	72	C Pitch Env On
+tetra	73	C Env Attack
+tetra	74	C Env Initial
+tetra	76	C Env Decay
+tetra	77	C Env Peak
+tetra	79	C Env Sustain
+tetra	80	C Env Release
+tetra	81	C Env End
+tetra	83	C Env Loop Mode
+tetra	87	D On
+tetra	88	D Level
+tetra	92	D Fixed
+tetra	96	D Phase
+tetra	100	D LFO On
+tetra	101	D Pitch Env On
+tetra	102	D Env Attack
+tetra	103	D Env Initial
+tetra	105	D Env Decay
+tetra	106	D Env Peak
+tetra	108	D Env Sustain
+tetra	109	D Env Release
+tetra	110	D Env End
+tetra	112	D Env Loop Mode
+tetra	116	Algorithm
+tetra	124	Glide
+tetra	127	LFO On
+tetra	129	LFO Range
+tetra	130	LFO Rate
+tetra	133	LFO Amount
+tetra	135	LFO Filter On
+tetra	136	LFO Env Attack
+tetra	137	LFO Env Initial
+tetra	139	LFO Env Decay
+tetra	140	LFO Env Peak
+tetra	142	LFO Env Sustain
+tetra	143	LFO Env Release
+tetra	144	LFO Env End
+tetra	146	LFO Env Loop Mode
+tetra	150	Pitch Env On
+tetra	153	Pitch Env Attack
+tetra	154	Pitch Env Initial
+tetra	156	Pitch Env Decay
+tetra	157	Pitch Env Peak
+tetra	159	Pitch Env Sustain
+tetra	160	Pitch Env Release
+tetra	161	Pitch Env End
+tetra	163	Pitch Env Loop Mode
+tetra	167	Filter On
+tetra	168	Filter Type
+tetra	170	Filter Circuit
+tetra	172	Filter Freq
+tetra	173	Filter Res
+tetra	174	Filter Morph
+tetra	178	Filter Env Amount
+tetra	179	Filter Env Attack
+tetra	180	Filter Env Initial
+tetra	182	Filter Env Decay
+tetra	183	Filter Env Peak
+tetra	185	Filter Env Sustain
+tetra	186	Filter Env Release
+tetra	187	Filter Env End
+tetra	189	Filter Env Loop Mode
+tetra	193	Shaper
+tetra	194	Shaper Drive
+helix	5	Osc 1 Effect 1
+helix	6	Osc 1 Effect 2
+helix	9	Osc 2 On
+helix	10	Osc 2 Transpose
+helix	13	Osc 2 Effect Mode
+helix	14	Osc 2 Effect 1
+helix	15	Osc 2 Effect 2
+helix	17	Osc 2 Gain
+helix	18	Sub On
+helix	19	Sub Tone
+helix	20	Sub Gain
+helix	22	Filter 1 On
+helix	23	Filter 1 Type
+helix	24	Filter 1 Circuit
+helix	27	Filter 1 Freq
+helix	28	Filter 1 Res
+helix	29	Filter 1 Drive
+helix	31	Filter 2 On
+helix	32	Filter 2 Type
+helix	33	Filter 2 Circuit
+helix	36	Filter 2 Freq
+helix	37	Filter 2 Res
+helix	38	Filter 2 Drive
+helix	42	Amp Decay
+helix	47	Amp Sustain
+helix	48	Amp Loop Mode
+helix	49	Env 2 Attack
+helix	50	Env 2 Decay
+helix	51	Env 2 Release
+helix	55	Env 2 Sustain
+helix	56	Env 2 Loop Mode
+helix	57	Env 2 Initial
+helix	59	Env 2 Final
+helix	60	Env 3 Attack
+helix	61	Env 3 Decay
+helix	62	Env 3 Release
+helix	66	Env 3 Sustain
+helix	67	Env 3 Loop Mode
+helix	68	Env 3 Initial
+helix	70	Env 3 Final
+helix	76	LFO 1 Sync
+helix	77	LFO 1 Rate
+helix	79	LFO 1 Attack
+helix	85	LFO 2 Sync
+helix	86	LFO 2 Rate
+helix	88	LFO 2 Attack
+helix	91	Unison Mode
+helix	92	Unison Voices
+helix	93	Unison Amount
+helix	95	Glide
+helix	97	Poly
+helix	779	Osc 1 Warp 2
+helix	780	Osc 1 Warp 2 Amount
+helix	781	Osc 2 Warp 2
+helix	782	Osc 2 Warp 2 Amount
+helix	783	Noise On
+helix	784	Noise Level
+helix	785	Noise Color
+helix	798	Distortion On
+helix	800	Distortion Drive
+helix	801	Distortion Mix
+helix	802	Chorus On
+helix	806	Delay On
+helix	807	Delay Time
+helix	810	Delay Mix
+helix	811	Reverb On
+helix	1190	Osc 3 On
+helix	1191	Osc 3 Transpose
+helix	1194	Osc 3 Effect Mode
+helix	1195	Osc 3 Effect 1
+helix	1196	Osc 3 Effect 2
+helix	1198	Osc 3 Gain
+helix	1199	Osc 3 Warp 2
+helix	1200	Osc 3 Warp 2 Amount
+helix	1201	Sample On
+helix	1202	Sample Transpose
+helix	1208	Sample Warp 2
+helix	1209	Sample Warp 2 Amount
+helix	1215	Chaos 1 Rate
+helix	1216	Chaos 1 Amount
+helix	1218	Chaos 2 Rate
+helix	1219	Chaos 2 Amount
+helix	1220	Shift On
+helix	1221	Shift
+helix	1222	Shift Mix
+helix	1223	EQ On
+helix	1224	EQ Low
+helix	1226	EQ Mid
+helix	1227	EQ High
+helix	1228	Multiband On
+helix	1852	Grain On
+helix	1861	Spectral On
+helix	1867	Spectral Width
+helix	1868	Spectral Partials
+helix	2150	Grain Unison
+helix	2154	Spectral Unison
+braid	2	A Osc Macro 1
+braid	12	A Filter Freq
+braid	13	A Filter Macro 1
+braid	16	A LFO 1 Sync
+braid	18	A LFO 1 Rate
+braid	21	A LFO 1 Macro 1
+braid	24	A LFO 1 FX 1 Macro
+braid	25	A LFO 1 FX 2
+braid	26	A LFO 1 FX 2 Macro
+braid	28	A LFO 2 Sync
+braid	29	A LFO 2 Rate
+braid	31	A LFO 2 Retrigger
+braid	33	A Amp Attack
+braid	34	A Amp Decay
+braid	39	A Amp Sustain
+braid	40	A Amp Loop
+braid	41	A Mod Attack
+braid	42	A Mod Decay
+braid	43	A Mod Release
+braid	44	A Mod Initial
+braid	45	A Mod Peak
+braid	46	A Mod Sustain
+braid	47	A Mod Final
+braid	51	A Mod Loop
+braid	56	A Glide Time
+braid	59	B Osc Macro 1
+braid	69	B Filter Freq
+braid	70	B Filter Macro 1
+braid	73	B LFO 1 Sync
+braid	75	B LFO 1 Rate
+braid	78	B LFO 1 Macro 1
+braid	81	B LFO 1 FX 1 Macro
+braid	82	B LFO 1 FX 2
+braid	83	B LFO 1 FX 2 Macro
+braid	85	B LFO 2 Sync
+braid	86	B LFO 2 Rate
+braid	88	B LFO 2 Retrigger
+braid	90	B Amp Attack
+braid	91	B Amp Decay
+braid	96	B Amp Sustain
+braid	97	B Amp Loop
+braid	98	B Mod Attack
+braid	99	B Mod Decay
+braid	100	B Mod Release
+braid	101	B Mod Initial
+braid	102	B Mod Peak
+braid	103	B Mod Sustain
+braid	104	B Mod Final
+braid	108	B Mod Loop
+braid	113	B Glide Time
+braid	120	Poly
+braid	121	Legato

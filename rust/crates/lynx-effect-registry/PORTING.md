@@ -49,6 +49,12 @@ Rust port of the effect registry in `src/core/Effects.cpp` (`effectInfo` / `effe
 | `FruityFilters.cpp` `filterParamText` + mapping | `src/helpers.rs` `fruity_filter::*` | Fruity Filter texts wired into `format_effect_param`, plus `State`↔params mapping and the cutoff coefficient-to-Hz law. The engine and state parsing remain unported. |
 | `FrequencySplitter.cpp` `paramText` + derived laws | `src/helpers.rs` `frequency_splitter::*` | Frequency Splitter texts wired into `format_effect_param`, plus the frequency, slope, level, FFT size and quality-name laws. The engine and state parsing remain unported. |
 | `TransporterFl.cpp` `paramText` + `engineValue`/`rawOf` | `src/helpers.rs` `transporter::*` | Transporter texts wired into `format_effect_param`, plus FL's 25 raw ranges, `State`↔params mapping, engine values and note names. The engine and state parsing remain unported. |
+| `PitchShifterFl.cpp` `psfl::paramText` | `lynx-dsp-e` `pitch_shifter_fl::param_text` (existing dep, wired in `src/lib.rs`) | FL Pitch Shifter texts wired into `format_effect_param`. The engine lives in `lynx-dsp-e`; not duplicated here. |
+| `HardwareInsert.h` `hwinsert::paramText` + value laws | `src/helpers.rs` `hwinsert::*` | Hardware Insert texts wired into `format_effect_param`, plus dB/gain, channel and round-trip value laws, routing/mode checks and the `setup=` measured-setup state. The device engine, ping and `Song` routing scans remain unported. |
+| `Scratcher.cpp` `scratcher::paramText` + controls/state + `Dvs.cpp` combo/format tables | `src/helpers.rs` `scratcher::*`, `dvs::*` | Scratcher texts wired into `format_effect_param`, plus FL control ranges/raw↔value laws (Delphi ties-to-even rounding), defaults, `parse`/`toFl` FL state, `prepareSample`, RIAA coefficients, and the DVS combo list, format table and register step. The turntable engine and DVS decoder/`warm` remain unported. |
+| `LynxTune.cpp` `lynxtune::paramText` + value laws + `VocalPitch.cpp` scale half | `src/helpers.rs` `lynxtune::*`, `vocal::*` | LYNX Tune texts wired into `format_effect_param` for all 96 params, plus retune/formant/transpose/reference, speed/tolerance, throat/breath laws, `transposeInScaleNote`, the round-152 key map, `noteStatus`/`targetNoteKeys`/`targetNote`, latency, range presets, shared-scale capture/apply/publish, and vocal scale names/masks/`nearestNote`. The detector/shifter engines, breath stage and `sendScaleToAll` remain unported. |
+| `FlExtraFx.cpp` `flextra::mute2/bigclock/tuner/htmlnotebook` `paramText` + state + analyzer + HTML reader | `src/helpers.rs` `flextra::*` | Mute 2, Big Clock and Tuner texts wired into `format_effect_param`, plus Mute 2 channel laws/block muting and FL state, Big Clock display laws and pattern-mode/`clock_text_at` digit formatting (song-mode bar lookup left to caller), the Tuner YIN `Analyzer` and FL state, the HTML NoteBook `address`/`stateFor`/`isWebAddress`/`parse` reader (title, blocks, runs, entities, attributes) and `inertPluginNote`. The `Effect` wrappers, Big Clock/Tuner `Effect` process and song-mode `clockText` remain unported. |
+| `LovePhilter.cpp` `philter::paramText` | `lynx-dsp` `love_philter::param_text` (new dep, wired in `src/lib.rs`) | Fruity Love Philter texts wired into `format_effect_param`. The engine and state (de)serialisation live in `lynx-dsp`; not duplicated here. |
 
 ## Source of truth
 
@@ -95,11 +101,10 @@ occurrence in `param_from_name`; the round-trip test asserts that rule.
 - `formatEffectParam` base branches still on the sampled oracle texts (no law or helper in
   this crate yet): Fruity
   Distructor,
-  FL Pitch Shifter,
-  LynxTune, the Epoch/Atrium/Foil/Nebula/Halo/Horizon verbs,
+  the Epoch/Atrium/Foil/Nebula/Halo/Horizon verbs,
   Echoform/Spiral Echo/Orbit/Lattice Mod, Crest/Prism/Sentry, FL Frequency
-  Shifter, FL Low Lifter, Hardware Insert, Mute 2, Big Clock, Tuner, Scratcher,
-  WaveCandy, Visualizer, XY/XYZ Controller, Love Philter,
+  Shifter, FL Low Lifter,
+  WaveCandy, Visualizer, XY/XYZ Controller,
   the `mixsuite::paramText` kinds other than Ridge/Glow/Hush (Aether, Ember,
   Kiln, Fret, Shell, Strike Shaper, Anvil Bus, Corrode, Soundboard, Platter, Timeprism,
   Harmonia, Diptych).

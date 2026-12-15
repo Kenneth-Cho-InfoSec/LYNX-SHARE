@@ -2,8 +2,9 @@
 //!
 //! Only the seedless 64-bit entry point is needed by the cache headers, so only that path is here: the short-key
 //! paths (0…240 bytes) and the long-key accumulator loop. The scalar code is the reference C's, operation for
-//! operation. Streaming [`Hasher`] buffers its input (the C++ state machine is not ported): the cache files are
-//! verified whole in memory anyway, and text caches are small.
+//! operation. Streaming [`Hasher`] is the reference streaming state (the vendored C's `XXH3_64bits_reset` /
+//! `_update` / `_digest` for seed 0): stripes are accumulated as they arrive and at most 256 bytes are kept
+//! pending, so `value()` is the one-shot hash of everything added, at any point.
 
 const PRIME32_1: u64 = 0x9E37_79B1;
 const PRIME32_2: u64 = 0x85EB_CA77;
@@ -179,10 +180,21 @@ fn scramble(acc: &mut [u64; ACC_NB], secret: &[u8]) {
     }
 }
 
+fn initial_acc() -> [u64; ACC_NB] {
+    [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1]
+}
+
+fn merge_acc(acc: &[u64; ACC_NB], len: u64) -> u64 {
+    let mut result = len.wrapping_mul(PRIME64_1);
+    for i in 0..4 {
+        result = result.wrapping_add(mul128_fold64(acc[2 * i] ^ read64(&SECRET, 11 + 16 * i), acc[2 * i + 1] ^ read64(&SECRET, 19 + 16 * i)));
+    }
+    avalanche(result)
+}
+
 fn hash_long(input: &[u8]) -> u64 {
     let len = input.len();
-    let mut acc: [u64; ACC_NB] =
-        [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1];
+    let mut acc: [u64; ACC_NB] = initial_acc();
     let stripes_per_block = (SECRET.len() - STRIPE_LEN) / SECRET_CONSUME_RATE;
     let block_len = STRIPE_LEN * stripes_per_block;
     let blocks = (len - 1) / block_len;
@@ -194,11 +206,7 @@ fn hash_long(input: &[u8]) -> u64 {
     accumulate(&mut acc, &input[blocks * block_len..], &SECRET, stripes);
     // last stripe, not aligned on 8
     accumulate_512(&mut acc, &input[len - STRIPE_LEN..], &SECRET[SECRET.len() - STRIPE_LEN - 7..]);
-    let mut result = (len as u64).wrapping_mul(PRIME64_1);
-    for i in 0..4 {
-        result = result.wrapping_add(mul128_fold64(acc[2 * i] ^ read64(&SECRET, 11 + 16 * i), acc[2 * i + 1] ^ read64(&SECRET, 19 + 16 * i)));
-    }
-    avalanche(result)
+    merge_acc(&acc, len as u64)
 }
 
 /// XXH3-64 of `input` (seed 0), as `XXH3_64bits`.
@@ -211,21 +219,99 @@ pub fn hash(input: &[u8]) -> u64 {
     }
 }
 
-/// XXH3-64 over several blocks, the same value as [`hash`] of their concatenation.
-#[derive(Default)]
+/// The reference streaming state for seed 0: the accumulator over the stripes consumed so far, plus the
+/// pending tail (at most 256 bytes once `add` returns — the reference keeps the last 256 bytes so the
+/// digest can run the remaining regular stripes and the final, overlapping stripe). `value()` is
+/// [`hash`] of everything added, and does not disturb the state (the C's digest takes the state const).
 pub struct Hasher {
-    bytes: Vec<u8>,
+    acc: [u64; ACC_NB],
+    total: u64,
+    /// Stripes accumulated in the current block (0..=16; 16 means scramble before the next stripe).
+    stripes_in_block: usize,
+    /// Pending bytes not yet accumulated, from `start`.
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl Default for Hasher {
+    fn default() -> Self { Self::new() }
 }
 
 impl Hasher {
+    /// Bytes kept pending at most, as in the reference (`XXH3_INTERNALBUFFER_SIZE`).
+    const PENDING_MAX: usize = 256;
+    const STRIPES_PER_BLOCK: usize = (192 - STRIPE_LEN) / SECRET_CONSUME_RATE;
+
     pub fn new() -> Self {
-        Self::default()
+        Self { acc: initial_acc(), total: 0, stripes_in_block: 0, buf: Vec::new(), start: 0 }
     }
-    pub fn add(&mut self, data: &[u8]) {
-        self.bytes.extend_from_slice(data);
+
+    fn pending(&self) -> &[u8] {
+        &self.buf[self.start..]
     }
+
+    fn process_stripe(&mut self) {
+        debug_assert!(self.pending().len() >= STRIPE_LEN);
+        if self.stripes_in_block == Self::STRIPES_PER_BLOCK {
+            scramble(&mut self.acc, &SECRET[SECRET.len() - STRIPE_LEN..]);
+            self.stripes_in_block = 0;
+        }
+        let at = self.start;
+        accumulate_512(&mut self.acc, &self.buf[at..at + STRIPE_LEN], &SECRET[self.stripes_in_block * SECRET_CONSUME_RATE..]);
+        self.start += STRIPE_LEN;
+        self.stripes_in_block += 1;
+        if self.start >= 4096 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+    }
+
+    pub fn add(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        while !data.is_empty() {
+            // Top the pending tail up, then process stripes back down to at most PENDING_MAX, so a
+            // single huge `add` never has to buffer the whole chunk.
+            let room = Self::PENDING_MAX + STRIPE_LEN - self.pending().len();
+            let take = room.min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            while self.pending().len() > Self::PENDING_MAX {
+                self.process_stripe();
+            }
+        }
+    }
+
     pub fn value(&self) -> u64 {
-        hash(&self.bytes)
+        if self.total <= 240 {
+            // Nothing has been processed yet (processing needs >256 pending), so the pending tail
+            // is the whole input and the short paths apply.
+            debug_assert_eq!(self.pending().len() as u64, self.total);
+            return hash(self.pending());
+        }
+        let pending = self.pending();
+        debug_assert!(pending.len() > STRIPE_LEN);
+        let mut acc = self.acc;
+        let mut stripes = self.stripes_in_block;
+        // The remaining regular stripes: `(pending - 1) / 64` of them, so together with the stripes
+        // already accumulated that is `floor((total - 1) / 64)` — the one-shot count.
+        let regular = (pending.len() - 1) / STRIPE_LEN;
+        for i in 0..regular {
+            if stripes == Self::STRIPES_PER_BLOCK {
+                scramble(&mut acc, &SECRET[SECRET.len() - STRIPE_LEN..]);
+                stripes = 0;
+            }
+            accumulate_512(&mut acc, &pending[i * STRIPE_LEN..], &SECRET[stripes * SECRET_CONSUME_RATE..]);
+            stripes += 1;
+        }
+        // A block that ends exactly here is scrambled before the final stripe, as the one-shot
+        // loop scrambles after every full block (the lazy scramble above only fires before a
+        // following regular stripe, and there is none).
+        if stripes == Self::STRIPES_PER_BLOCK {
+            scramble(&mut acc, &SECRET[SECRET.len() - STRIPE_LEN..]);
+        }
+        // The final stripe, overlapping the last regular one as in the one-shot loop.
+        accumulate_512(&mut acc, &pending[pending.len() - STRIPE_LEN..], &SECRET[SECRET.len() - STRIPE_LEN - 7..]);
+        merge_acc(&acc, self.total)
     }
 }
 
@@ -249,5 +335,49 @@ mod tests {
         h.add(&long[1..240]);
         h.add(&long[240..]);
         assert_eq!(h.value(), hash(&long));
+    }
+
+    #[test]
+    fn streaming_matches_one_shot_at_every_length_and_chunking() {
+        // Deterministic pseudo-random bytes (an LCG), every length class of the one-shot paths:
+        // empty, the short middles, the 240/241 boundary, the pending-buffer bounds (256/257),
+        // whole 1024-byte blocks and beyond (scramble boundaries).
+        let mut state = 0x9E37_79B9u32;
+        let bytes: Vec<u8> = (0..20000).map(|_| { state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (state >> 24) as u8 }).collect();
+        for len in [0usize, 1, 3, 16, 17, 100, 128, 129, 240, 241, 255, 256, 257, 300, 1000, 1024, 1025, 5000, 10240, 10363, 20000] {
+            let input = &bytes[..len];
+            let want = hash(input);
+            // one byte at a time
+            let mut h = Hasher::new();
+            for &b in input { h.add(&[b]); }
+            assert_eq!(h.value(), want, "byte-wise len {len}");
+            // irregular deterministic chunk sizes, with mid-stream digests that must not disturb it
+            let mut h = Hasher::new();
+            let mut at = 0usize;
+            let mut chunk_state = 0x1234_5678u32 ^ len as u32;
+            while at < len {
+                chunk_state = chunk_state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let n = 1 + ((chunk_state >> 16) % 300) as usize;
+                let end = (at + n).min(len);
+                h.add(&input[at..end]);
+                at = end;
+                assert_eq!(h.value(), hash(&input[..at]), "mid-stream len {len} at {at}");
+            }
+            assert_eq!(h.value(), want, "chunked len {len}");
+            // a single huge add (the pending tail must not buffer it all to get the same value)
+            let mut h = Hasher::new();
+            h.add(input);
+            assert_eq!(h.value(), want, "single len {len}");
+            assert_eq!(h.value(), want, "digest is repeatable len {len}");
+        }
+    }
+
+    #[test]
+    fn streaming_known_long_vector_in_pieces() {
+        // The vendored C vector for 5000 bytes, fed in 7-byte pieces.
+        let long: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let mut h = Hasher::new();
+        for piece in long.chunks(7) { h.add(piece); }
+        assert_eq!(h.value(), 0xB418_500F_C423_20EE);
     }
 }

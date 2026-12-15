@@ -663,4 +663,62 @@ mod tests {
     fn rms(v: &[f32]) -> f64 {
         (v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>() / v.len() as f64).sqrt()
     }
+
+    // ---- tests/Parity190hoTests.inc: revision 1 keeps the onset out of the formant shift.
+    // At Formant -6 the start of each note, heard as unvoiced while the detector decides, was
+    // read at the formant factor (fundamental near 127 Hz); the energy under ~110 Hz in the
+    // 60 ms after each onset (+ latency) must drop by more than 3 dB under revision 1.
+    #[test]
+    fn revision1_keeps_onset_out_of_formant_shift_round190ho() {
+        let sr = 48000.0f64;
+        let n = (1.6 * sr) as usize;
+        let mut input = vec![0.0f32; n];
+        for t0 in [0.2f64, 1.0] {
+            for i in (t0 * sr) as usize..((t0 + 0.5) * sr) as usize {
+                let t = i as f64 / sr - t0;
+                let mut v = 0.0f64;
+                for h in 1..=8usize {
+                    v += (2.0 * std::f64::consts::PI * 180.0 * h as f64 * t).sin() / h as f64;
+                }
+                input[i] = (0.2 * v * (1.0f64).min(t / 0.005)) as f32;
+            }
+        }
+        let low_at_onsets = |revision: f32| -> f64 {
+            let mut p = params_with(true);
+            p[Param::Formant as usize] = 0.25;
+            p[REVISION] = revision;
+            let mut fx = Shifter::new();
+            fx.prepare(sr);
+            fx.reset();
+            let lat = fx.latency_samples() as usize;
+            let (mut l, mut r) = (input.clone(), input.clone());
+            for off in (0..n).step_by(256) {
+                let m = 256.min(n - off);
+                fx.process(&mut l[off..off + m], &mut r[off..off + m], m, &p, 120.0);
+            }
+            let a = 1.0 - (-2.0 * std::f64::consts::PI * 110.0 / sr).exp();
+            let mut z = [0.0f64; 4];
+            let mut low = vec![0.0f64; n];
+            for i in 0..n {
+                let mut x = l[i] as f64;
+                for q in &mut z {
+                    *q += a * (x - *q);
+                    x = *q;
+                }
+                low[i] = x;
+            }
+            let mut e = 0.0f64;
+            for t0 in [0.2f64, 1.0] {
+                for i in (t0 * sr) as usize + lat..((t0 + 0.06) * sr) as usize + lat {
+                    if i < n {
+                        e += low[i] * low[i];
+                    }
+                }
+            }
+            10.0 * (e + 1e-20).log10()
+        };
+        let r0 = low_at_onsets(0.0);
+        let r1 = low_at_onsets(1.0);
+        assert!(r1 < r0 - 3.0, "revision 0 {} dB, revision 1 {} dB", r0, r1);
+    }
 }

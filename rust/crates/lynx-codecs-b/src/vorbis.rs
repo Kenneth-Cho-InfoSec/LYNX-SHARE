@@ -315,6 +315,11 @@ struct Codebook {
     // list, and collapses sparse lengths, none of which is invertible.
     raw_lengths: Vec<u8>, // per entry, 0 = unused
     raw_ordered: bool,   // length coding was ordered in the stream
+    // The sparse flag and present-entry count as read from the stream,
+    // before stb's sparse->dense conversion below can clear `sparse`:
+    // both feed `setup_temp_memory_required` (see `Vorbis::setup_temp_memory_required`).
+    raw_sparse: bool,
+    raw_total: usize,
     raw_lookup_type: u8,
     q_min_bits: u32,
     q_delta_bits: u32,
@@ -1408,6 +1413,127 @@ pub struct Vorbis {
     longest_floorlist: usize,
 }
 
+// ---------------------------------------------------------------------------
+// C struct sizes for stb's setup-memory accounting
+// ---------------------------------------------------------------------------
+
+/// `sizeof` of a C struct laid out from its fields' `(size, align)`
+/// pairs, with the usual padding/alignment rules: each field starts at
+/// the next offset aligned to its alignment, and the struct size is
+/// rounded up to the largest field alignment. Sizes are parametric in
+/// the host pointer size (the only platform-dependent field kind here:
+/// `int`/`float`/`short` are 4/4/2 in both ILP32 and LP64), so the
+/// results track the C build this port mirrors. On LP64 they reproduce
+/// stb_vorbis.c's `sizeof` exactly (pinned by a unit test against the
+/// compiled C values: Codebook 2120, Floor 1596, Residue 32, Mapping
+/// 48, stb_vorbis 1904).
+fn c_layout(fields: &[(usize, usize)]) -> usize {
+    let (mut off, mut align) = (0usize, 1usize);
+    for &(sz, al) in fields {
+        align = align.max(al);
+        off = off.div_ceil(al) * al + sz;
+    }
+    off.div_ceil(align) * align
+}
+
+fn c_ptr() -> (usize, usize) {
+    let p = std::mem::size_of::<usize>();
+    (p, p)
+}
+
+/// `sizeof(Codebook)` (stb_vorbis.c): two ints, the codeword-lengths
+/// pointer, two floats, four flag bytes, lookup_values, two pointers,
+/// the `int16 fast_huffman[1 << STB_VORBIS_FAST_HUFFMAN_LENGTH]` table
+/// (the default `STB_VORBIS_FAST_HUFFMAN_SHORT`), then the sorted-table
+/// pointers and count.
+fn codebook_c_size() -> usize {
+    let ptr = c_ptr();
+    c_layout(&[
+        (4, 4),
+        (4, 4),
+        ptr,
+        (4, 4),
+        (4, 4),
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        (1, 1),
+        (4, 4),
+        ptr,
+        ptr,
+        (2 * FAST_HUFFMAN_TABLE_SIZE, 2),
+        ptr,
+        ptr,
+        (4, 4),
+    ])
+}
+
+/// `sizeof(Floor)` (the union): Floor1 dominates Floor0.
+fn floor_c_size() -> usize {
+    let floor0 = c_layout(&[(1, 1), (2, 2), (2, 2), (1, 1), (1, 1), (1, 1), (16, 1)]);
+    let floor1 = c_layout(&[
+        (1, 1),
+        (32, 1),
+        (16, 1),
+        (16, 1),
+        (16, 1),
+        (2 * 16 * 8, 2),
+        (2 * (31 * 8 + 2), 2),
+        (31 * 8 + 2, 1),
+        (2 * (31 * 8 + 2), 1),
+        (1, 1),
+        (1, 1),
+        (4, 4),
+    ]);
+    // Union alignment is the larger member alignment (Floor1's int).
+    floor0.max(floor1).div_ceil(4) * 4
+}
+
+/// `sizeof(Residue)`: three u32s, two bytes, two pointers.
+fn residue_c_size() -> usize {
+    let ptr = c_ptr();
+    c_layout(&[(4, 4), (4, 4), (4, 4), (1, 1), (1, 1), ptr, ptr])
+}
+
+/// `sizeof(Mapping)`: coupling count, channel pointer, submap count
+/// and the fixed submap_floor/submap_residue[15] arrays.
+fn mapping_c_size() -> usize {
+    let ptr = c_ptr();
+    c_layout(&[(2, 2), ptr, (1, 1), (15, 1), (15, 1)])
+}
+
+/// `sizeof(struct stb_vorbis)` with stb's default feature set (stdio,
+/// pushdata and pull APIs all compiled in, the deferred-floor path):
+/// the state `vorbis_alloc` allocates with `setup_malloc` at open.
+fn stb_vorbis_c_size() -> usize {
+    let ptr = c_ptr();
+    let p = std::mem::size_of::<usize>();
+    let i32f = (4, 4);
+    let u16_64 = (2 * 64, 2);
+    let ptr16 = (p * 16, p);
+    let mode64 = (c_layout(&[(1, 1), (1, 1), (2, 2), (2, 2)]) * 64, 2);
+    let probed = (c_layout(&[i32f, i32f, i32f]), 4);
+    let alloc = (c_layout(&[ptr, i32f]), p);
+    let crcscan4 = (c_layout(&[i32f, i32f, i32f, i32f, i32f]) * 4, 4);
+    c_layout(&[
+        i32f, i32f, i32f, i32f, i32f, // rate, channels, setup/temp mem fields
+        ptr, i32f, ptr, // vendor, comment count/list
+        ptr, i32f, i32f, // FILE*, f_start, close_on_free
+        ptr, ptr, ptr, i32f, (1, 1), i32f, // stream span, len, push_mode, first audio
+        probed, probed, // p_first, p_last
+        alloc, i32f, i32f, // alloc buffer descriptor, offsets
+        i32f, i32f, // eof, error
+        (8, 4), i32f, i32f, i32f, ptr, i32f, u16_64, ptr, i32f, u16_64, ptr, i32f,
+        ptr, i32f, mode64, i32f, // header info (blocksize..mode_config, total)
+        ptr16, ptr16, ptr16, i32f, ptr16, // channel buffers, outputs, prev window, finalY
+        i32f, i32f, // current_loc(+valid)
+        (p * 6, p), (2 * p, p), (2 * p, p), // A/B/C, window, bit_reverse
+        i32f, i32f, i32f, (255, 1), (1, 1), (1, 1), (1, 1), i32f, i32f, i32f, i32f,
+        i32f, i32f, i32f, i32f, i32f, i32f, i32f, // page/packet streaming state
+        i32f, crcscan4, i32f, i32f, // page_crc_tests, scan, channel buffer span
+    ])
+}
+
 impl Vorbis {
     pub fn new() -> Self {
         Self {
@@ -1478,11 +1604,12 @@ impl Vorbis {
     /// `max(blocksize_1 * sizeof(float) / 2, channels * (sizeof(void*) +
     /// max_part_read * sizeof(uint8*)))`, where `max_part_read` is the
     /// largest clamped residue read length divided by its part size.
-    /// Pointer sizes are the host's, as in the C build. (stb's
-    /// `setup_memory_required` / `setup_temp_memory_required` are sums
-    /// over its C allocation calls — sizes of stb's own structs — and
-    /// are not ported: safe Rust has no caller-supplied alloc buffer
-    /// for them to size.)
+    /// Pointer sizes are the host's, as in the C build. stb's other two
+    /// `get_info` memory fields, `setup_memory_required` and
+    /// `setup_temp_memory_required`, are ported below: they are pure
+    /// sums/maxima over stb's setup allocation calls, with each size
+    /// rounded up to 8 (`setup_malloc`) and the C struct sizes taken
+    /// from the field layouts above.
     pub fn temp_memory_required(&self) -> usize {
         let bs1 = self.blocksize[1];
         let actual = bs1 / 2;
@@ -1502,7 +1629,118 @@ impl Vorbis {
         classify_mem.max(imdct_mem)
     }
 
+    /// stb `stb_vorbis_get_info`'s `setup_memory_required`: the sum of
+    /// every `setup_malloc` size during setup (each rounded up to a
+    /// multiple of 8), in stb's accounting order: the comment strings,
+    /// the codebook array and per-book tables (codeword lengths and
+    /// codes for dense books, only the sorted-lengths slice for sparse
+    /// ones, plus the sorted tables and multiplicands when present),
+    /// the floor/residue/mapping arrays and their per-entry allocations,
+    /// the per-channel decode buffers, both blocksizes' MDCT/window/
+    /// bit-reversal tables, and finally the `stb_vorbis` state struct
+    /// itself (`vorbis_alloc`). Meaningful once the setup header has
+    /// been parsed, as with stb's `get_info` after a successful open.
+    /// The sum saturates instead of wrapping the C `unsigned int`:
+    /// valid streams stay far below either limit.
+    pub fn setup_memory_required(&self) -> usize {
+        let ptr = std::mem::size_of::<usize>();
+        let mut total = 0usize;
+        let mut add = |sz: usize| total = total.saturating_add(sz.div_ceil(8) * 8);
+        // Comment header: vendor and entries are NUL-terminated copies.
+        add(self.comment.vendor.len() + 1);
+        if !self.comment.comments.is_empty() {
+            add(ptr * self.comment.comments.len());
+            for c in &self.comment.comments {
+                add(c.len() + 1);
+            }
+        }
+        // Codebooks.
+        add(codebook_c_size() * self.codebooks.len());
+        for c in &self.codebooks {
+            if c.sparse {
+                if c.sorted_entries > 0 {
+                    add(c.sorted_entries);
+                }
+            } else {
+                add(c.entries);
+                add(4 * c.entries); // codewords (u32)
+            }
+            if c.sorted_entries > 0 {
+                add(4 * (c.sorted_entries + 1)); // sorted_codewords
+                add(4 * (c.sorted_entries + 1)); // sorted_values
+            }
+            add(4 * c.multiplicands.len()); // codetype == float
+        }
+        // Floors.
+        add(floor_c_size() * self.floor_config.len());
+        // Residues: books array, classdata pointer array, one row per
+        // classbook entry.
+        add(residue_c_size() * self.residue_config.len());
+        for r in &self.residue_config {
+            add(16 * r.residue_books.len()); // short[8] per classification
+            let entries = self
+                .codebooks
+                .get(r.classbook)
+                .map_or(0, |b| b.entries);
+            add(ptr * entries);
+            for row in &r.classdata {
+                add(row.len());
+            }
+        }
+        // Mappings: array plus one channel block per mapping.
+        add(mapping_c_size() * self.mapping.len());
+        for _ in &self.mapping {
+            add(3 * self.channels); // MappingChannel is 3 bytes
+        }
+        // Per-channel decode buffers (deferred-floor build).
+        for _ in 0..self.channels {
+            add(4 * self.blocksize[1]);
+            add(4 * (self.blocksize[1] / 2));
+            add(2 * self.longest_floorlist);
+        }
+        // init_blocksize for both blocksizes: A, B, C, window, bit_reverse.
+        for &n in &self.blocksize {
+            add(4 * (n / 2));
+            add(4 * (n / 2));
+            add(4 * (n / 4));
+            add(4 * (n / 2));
+            add(2 * (n / 8));
+        }
+        // vorbis_alloc: the stb_vorbis state struct itself.
+        add(stb_vorbis_c_size());
+        total
+    }
+
+    /// stb `get_info`'s `setup_temp_memory_required`: the largest
+    /// temporary allocation stb's setup accounting records, over two
+    /// `setup_temp_malloc` sites in `start_decoder`'s codebook loop:
+    /// a sparse book converted to dense records its `entries` count
+    /// (unrounded), and a book left sparse records
+    /// `entries + (sizeof(u32) + sizeof(u32)) * sorted_entries`.
+    /// 0 when no codebook takes either branch.
+    pub fn setup_temp_memory_required(&self) -> usize {
+        let mut required = 0usize;
+        for c in &self.codebooks {
+            if c.raw_sparse && c.raw_total >= (c.entries >> 2) {
+                required = required.max(c.entries);
+            }
+            if c.sparse {
+                required = required.max(
+                    c.entries
+                        .saturating_add(8usize.saturating_mul(c.sorted_entries)),
+                );
+            }
+        }
+        required
+    }
+
     pub fn read_id_header(&mut self, p: &[u8]) -> Result<()> {
+        // stb start_decoder: a first packet of exactly 64 bytes beginning
+        // "fishead\0" is an Ogg skeleton header, refined to
+        // VORBIS_ogg_skeleton_not_supported instead of invalid_first_page.
+        if p.len() == 64 && p.starts_with(b"fishead\0") {
+            return Err(StbError::OggSkeletonNotSupported);
+        }
         // stb start_decoder: id-packet failures are VORBIS_invalid_first_page,
         // except channels > STB_VORBIS_MAX_CHANNELS (16) and blocksize
         // range errors (VORBIS_invalid_setup, handled below).
@@ -1784,6 +2022,7 @@ impl Vorbis {
             return Err(StbError::InvalidSetup);
         }
 
+        c.raw_sparse = c.sparse;
         let mut lengths = vec![0u8; c.entries];
         let mut total = 0usize;
         if ordered {
@@ -1819,6 +2058,7 @@ impl Vorbis {
             }
         }
 
+        c.raw_total = total;
         if c.sparse && total >= c.entries >> 2 {
             c.codeword_lengths = lengths.clone();
             c.sparse = false;
@@ -2671,6 +2911,78 @@ mod tests {
         v.channels = 3;
         v.blocksize = [8, 16];
         assert_eq!(v.temp_memory_required(), 32.max(3 * ptr));
+    }
+
+    #[test]
+    fn c_struct_sizes_match_c_oracle_on_lp64() {
+        // sizeof values printed by compiling stb_vorbis.c itself on
+        // LP64 (gcc, x86_64): the layout helper must reproduce them.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(codebook_c_size(), 2120);
+            assert_eq!(floor_c_size(), 1596);
+            assert_eq!(residue_c_size(), 32);
+            assert_eq!(mapping_c_size(), 48);
+            assert_eq!(stb_vorbis_c_size(), 1904);
+        }
+        // Each size is a multiple of its struct alignment (the Floor
+        // union's alignment is 4, the rest carry a pointer on LP64).
+        assert_eq!(codebook_c_size() % 8, 0);
+        assert_eq!(floor_c_size() % 4, 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(residue_c_size() % 8, 0);
+            assert_eq!(mapping_c_size() % 8, 0);
+            assert_eq!(stb_vorbis_c_size() % 8, 0);
+        }
+    }
+
+    #[test]
+    fn setup_temp_memory_required_matches_stb_codebook_branches() {
+        // stb start_decoder codebook loop: a sparse book converted to
+        // dense (present >= entries/4) records `entries`; a book left
+        // sparse records `entries + 8 * sorted_entries`. Both are
+        // unrounded maxima over the books.
+        let book = |entries, sorted, sparse, raw_sparse, raw_total| Codebook {
+            entries,
+            sorted_entries: sorted,
+            sparse,
+            raw_sparse,
+            raw_total,
+            ..Default::default()
+        };
+        let mut v = Vorbis::new();
+        // Dense from the start: neither branch.
+        v.codebooks = vec![book(100, 0, false, false, 0)];
+        assert_eq!(v.setup_temp_memory_required(), 0);
+        // Sparse, few present (10 < 25): left sparse -> 100 + 8*10.
+        v.codebooks = vec![book(100, 10, true, true, 10)];
+        assert_eq!(v.setup_temp_memory_required(), 180);
+        // Sparse, dense enough (25 >= 25): converted -> entries.
+        v.codebooks = vec![book(100, 0, false, true, 25)];
+        assert_eq!(v.setup_temp_memory_required(), 100);
+        // The maximum across books wins.
+        v.codebooks.push(book(50, 40, true, true, 1));
+        assert_eq!(v.setup_temp_memory_required(), 370);
+    }
+
+    #[test]
+    fn setup_memory_required_rounds_each_allocation_to_8() {
+        // setup_malloc rounds every request up to a multiple of 8
+        // before adding it. With no setup parsed, the only terms are
+        // the (empty) vendor's 1 byte and the stb_vorbis state struct
+        // from vorbis_alloc.
+        let v = Vorbis::new();
+        assert_eq!(v.setup_memory_required(), 8 + stb_vorbis_c_size());
+        // Vendor "ab" (3 bytes -> 8) and one 1-byte comment
+        // (list pointer 8/4 + entry 2 -> 8): +16 over the empty case
+        // beyond the vendor term already counted.
+        let mut v = Vorbis::new();
+        v.comment.vendor = b"ab".to_vec();
+        v.comment.comments = vec![b"x".to_vec()];
+        let ptr = std::mem::size_of::<usize>();
+        let want = 8 + (ptr.div_ceil(8) * 8) + 8 + stb_vorbis_c_size();
+        assert_eq!(v.setup_memory_required(), want);
     }
 
     #[test]

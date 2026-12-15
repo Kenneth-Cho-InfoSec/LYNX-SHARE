@@ -985,6 +985,18 @@ pub fn edit_take(cue: Option<&AdrCue>, selected: i32, mut change: impl FnMut(&mu
     })
 }
 
+/// `editSettings`' suppression: the settings with `change` applied, or `None` when the change
+/// leaves them equal (the C++ then pushes no undo entry).
+pub fn edit_settings(settings: &AdrSettings, change: impl FnOnce(&mut AdrSettings)) -> Option<AdrSettings> {
+    let mut copy = settings.clone();
+    change(&mut copy);
+    if &copy == settings {
+        None
+    } else {
+        Some(copy)
+    }
+}
+
 /// `renameTake`'s dialog request: the selected take to rename and its current name. `None`
 /// without a current cue or a positive selected take number.
 #[derive(Clone, Debug, PartialEq)]
@@ -1063,6 +1075,74 @@ pub fn take_row_paint(cue: Option<&AdrCue>, row: i32, selected: bool) -> Option<
         text: if t.circled { format!("(o) {}", t.name) } else { t.name.clone() },
         stars: t.rating.max(0) as usize,
     })
+}
+
+/// A cue-table row's background (`paintRowBackground`'s colour choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CueRowBackground {
+    Selected,
+    Even,
+    Odd,
+}
+
+/// A cue-table row's paint decisions: the row background and the playhead bar at its left edge
+/// (drawn only on the cue the playhead is in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CueRowPaint {
+    pub background: CueRowBackground,
+    pub show_playhead_bar: bool,
+}
+
+pub fn cue_row_paint(cues: &[AdrCue], row: i32, selected: bool, seconds: f64) -> CueRowPaint {
+    // (unlike the takes list, the C++ fills the background without a row guard; a negative odd
+    // row is not even, so it takes the odd stripe)
+    let background = if selected {
+        CueRowBackground::Selected
+    } else if row % 2 == 0 {
+        CueRowBackground::Even
+    } else {
+        CueRowBackground::Odd
+    };
+    let show_playhead_bar = row >= 0 && (row as usize) < cues.len() && row == adr::cue_at(cues, seconds);
+    CueRowPaint { background, show_playhead_bar }
+}
+
+/// A cue-table cell's paint decisions (`paintCell`): its text and whether it is drawn in the
+/// disabled colour (an omitted cue's cells).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CueCellPaint {
+    pub text: String,
+    pub disabled: bool,
+}
+
+pub fn cue_cell_paint(
+    cues: &[AdrCue],
+    row: i32,
+    column: i32,
+    settings: &lynx_core::song::video::VideoSettings,
+) -> Option<CueCellPaint> {
+    if row < 0 || row as usize >= cues.len() {
+        return None;
+    }
+    let c = &cues[row as usize];
+    let text = match column {
+        1 => c.id.clone(),
+        2 => timecode_text(settings, c.r#in),
+        3 => timecode_text(settings, c.out),
+        4 => c.character.clone(),
+        // replaceCharacters ("\r\n", "  "): each carriage return / line feed becomes a space
+        5 => c.line.chars().map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch }).collect(),
+        6 => adr::status_name(c.status).to_string(),
+        7 => {
+            if c.takes.is_empty() {
+                String::new()
+            } else {
+                c.takes.len().to_string()
+            }
+        }
+        _ => String::new(),
+    };
+    Some(CueCellPaint { text, disabled: c.status == adr::Status::Omit })
 }
 
 /// One take's lane in the comp strip's paint (`CompStrip::paint`): its row, stripe, label and
@@ -2753,5 +2833,65 @@ mod tests {
             settings_forward(&st),
             SettingsForward { pre_roll_id: 3, post_roll_id: 2, beeps: true, streamer: false, punch: true, cycle: false }
         );
+    }
+
+    #[test]
+    fn adr_cue_table_paint_and_edit_settings() {
+        // editSettings: an unchanged edit is suppressed, a changed one is kept whole
+        let st = AdrSettings::default();
+        assert_eq!(edit_settings(&st, |s| s.pre_roll = s.pre_roll), None);
+        let changed = edit_settings(&st, |s| s.cycle = !s.cycle).expect("a change");
+        assert_eq!(changed.cycle, !st.cycle);
+        assert_eq!(changed.pre_roll, st.pre_roll);
+
+        // paintRowBackground: selected wins over the stripe; the playhead bar only on the cue
+        // at the playhead (in inclusive, out exclusive, as adr::cueAt)
+        let cues = vec![
+            AdrCue { r#in: 2.0, out: 4.0, ..Default::default() },
+            AdrCue { r#in: 5.0, out: 7.0, status: adr::Status::Omit, ..Default::default() },
+            AdrCue { r#in: 9.0, out: 11.0, ..Default::default() },
+        ];
+        assert_eq!(cue_row_paint(&cues, 0, true, 2.5), CueRowPaint { background: CueRowBackground::Selected, show_playhead_bar: true });
+        assert_eq!(cue_row_paint(&cues, 1, false, 2.5), CueRowPaint { background: CueRowBackground::Odd, show_playhead_bar: false });
+        assert_eq!(cue_row_paint(&cues, 2, false, 10.0), CueRowPaint { background: CueRowBackground::Even, show_playhead_bar: true });
+        assert!(!cue_row_paint(&cues, 0, false, 4.0).show_playhead_bar); // out is exclusive
+        assert!(!cue_row_paint(&cues, 1, false, 4.5).show_playhead_bar); // between cues: none
+        // no row guard in the C++ fill: odd negative / out-of-range rows still stripe, never bar
+        assert_eq!(cue_row_paint(&cues, -1, false, 2.5), CueRowPaint { background: CueRowBackground::Odd, show_playhead_bar: false });
+        assert_eq!(cue_row_paint(&cues, 3, false, 2.5), CueRowPaint { background: CueRowBackground::Odd, show_playhead_bar: false });
+        assert_eq!(cue_row_paint(&[], 0, false, 0.0), CueRowPaint { background: CueRowBackground::Even, show_playhead_bar: false });
+
+        // paintCell: the columns, the out-of-range row, and the omit colour
+        let settings = lynx_core::song::video::VideoSettings::default();
+        let cues = vec![AdrCue {
+            id: "C7".into(),
+            r#in: 2.0,
+            out: 4.5,
+            character: "ANA".into(),
+            line: "one\r\ntwo\nthree".into(),
+            status: adr::Status::Recorded,
+            takes: vec![AdrTake::default(), AdrTake::default()],
+            ..Default::default()
+        }];
+        assert_eq!(cue_cell_paint(&cues, -1, 1, &settings), None);
+        assert_eq!(cue_cell_paint(&cues, 1, 1, &settings), None);
+        assert_eq!(cue_cell_paint(&[], 0, 1, &settings), None);
+        let cell = |column| cue_cell_paint(&cues, 0, column, &settings).expect("row 0");
+        assert_eq!(cell(1).text, "C7");
+        assert_eq!(cell(2).text, "00:00:02:00");
+        assert_eq!(cell(3).text, "00:00:04:12"); // 4.5 s at 25 fps = frame 112 -> :12 frames
+        assert_eq!(cell(4).text, "ANA");
+        assert_eq!(cell(5).text, "one  two three"); // each of \r and \n becomes a space
+        assert_eq!(cell(6).text, "Recorded");
+        assert_eq!(cell(7).text, "2");
+        assert_eq!(cell(0).text, "");
+        assert_eq!(cell(8).text, "");
+        assert_eq!(cell(-1).text, "");
+        assert!(!cell(1).disabled);
+        // no takes: the count cell is empty; an omitted cue disables every cell's colour
+        let cues = vec![AdrCue { status: adr::Status::Omit, ..Default::default() }];
+        let p = cue_cell_paint(&cues, 0, 7, &settings).expect("row 0");
+        assert_eq!((p.text.as_str(), p.disabled), ("", true));
+        assert_eq!(cue_cell_paint(&cues, 0, 6, &settings).expect("row 0").text, "Omit");
     }
 }

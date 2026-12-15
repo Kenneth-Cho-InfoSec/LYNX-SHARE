@@ -38,6 +38,11 @@ pub const OPEN_DSD_NATIVE: u32 = 0x100;
 pub const OPEN_DSD_AS_PCM: u32 = 0x200;
 pub const OPEN_ALT_TYPES: u32 = 0x400;
 pub const OPEN_NO_CHECKSUM: u32 = 0x800;
+pub const OPEN_FILE_UTF8: u32 = 0x80;
+/// Worker-thread open flags: ignored here (this port decodes without
+/// threads, as in C with 0 worker threads).
+pub const OPEN_THREADS_SHFT: u32 = 12;
+pub const OPEN_THREADS_MASK: u32 = 0xf000;
 
 /// `MAX_WRAPPER_BYTES` (`wavpack_local.h`).
 pub const MAX_WRAPPER_BYTES: usize = 16777216;
@@ -202,17 +207,10 @@ impl Context {
     /// `streams[0].wphdr.version`, used by the pre-0x405 VERY_HIGH and
     /// 0x407+ DNS rules; `None` when there is no stream 0.
     pub fn mode(&self, stream0_version: Option<u16>) -> i32 {
-        const MODE_WVC: i32 = 0x1;
-        const MODE_LOSSLESS: i32 = 0x2;
-        const MODE_HYBRID: i32 = 0x4;
-        const MODE_FLOAT: i32 = 0x8;
-        const MODE_HIGH: i32 = 0x20;
-        const MODE_FAST: i32 = 0x40;
-        const MODE_EXTRA: i32 = 0x80;
-        const MODE_SFX: i32 = 0x200;
-        const MODE_VERY_HIGH: i32 = 0x400;
-        const MODE_MD5: i32 = 0x800;
-        const MODE_DNS: i32 = 0x8000;
+        use crate::config::{
+            MODE_DNS, MODE_EXTRA, MODE_FAST, MODE_FLOAT, MODE_HIGH, MODE_HYBRID, MODE_LOSSLESS,
+            MODE_MD5, MODE_SFX, MODE_VERY_HIGH, MODE_WVC,
+        };
         let mut mode = 0;
         if self.config_flags & CONFIG_HYBRID_FLAG != 0 {
             mode |= MODE_HYBRID;
@@ -801,6 +799,16 @@ fn store_md5(ctx: &mut Context, md: &Metadata) -> bool {
     true
 }
 
+/// `read_wrapper_data()` from `open_utils.c`.
+fn read_wrapper_data(ctx: &mut Context, data: &[u8]) {
+    if ctx.open_flags & OPEN_WRAPPER != 0
+        && ctx.wrapper_data.len() < MAX_WRAPPER_BYTES
+        && !data.is_empty()
+    {
+        ctx.wrapper_data.extend_from_slice(data);
+    }
+}
+
 fn process_metadata(ctx: &mut Context, s: &mut Stream, md: &Metadata) -> bool {
     match md.id {
         ID_DUMMY => true,
@@ -821,14 +829,25 @@ fn process_metadata(ctx: &mut Context, s: &mut Stream, md: &Metadata) -> bool {
         ID_WVC_BITSTREAM => init_wvc_bitstream(s, md),
         ID_WVX_BITSTREAM | ID_WVX_NEW_BITSTREAM => init_wvx_bitstream(s, md),
         ID_DSD_BLOCK => init_dsd_block(ctx, s, md.data),
-        ID_ALT_HEADER | ID_ALT_TRAILER => {
-            if ctx.open_flags & OPEN_ALT_TYPES == 0 {
-                true
-            } else {
-                true
+        // `read_wrapper_data()` (`open_utils.c`): append the payload when
+        // OPEN_WRAPPER was passed, the buffer is below MAX_WRAPPER_BYTES
+        // and the payload is non-empty. Header payloads are collected by
+        // the open-time scan in `file.rs` (all blocks, in file order);
+        // trailer payloads are captured here, when the block carrying
+        // them is processed for decoding (or at open for a trailer in a
+        // pre-audio block), exactly as in C. ALT trailers need
+        // OPEN_ALT_TYPES.
+        ID_ALT_TRAILER => {
+            if ctx.open_flags & OPEN_ALT_TYPES != 0 {
+                read_wrapper_data(ctx, md.data);
             }
+            true
         }
-        ID_RIFF_HEADER | ID_RIFF_TRAILER => true,
+        ID_RIFF_TRAILER => {
+            read_wrapper_data(ctx, md.data);
+            true
+        }
+        ID_ALT_HEADER | ID_RIFF_HEADER => true,
         ID_ALT_MD5_CHECKSUM => {
             if ctx.open_flags & OPEN_ALT_TYPES == 0 {
                 true

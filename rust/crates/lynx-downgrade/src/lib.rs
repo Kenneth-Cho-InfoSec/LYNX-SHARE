@@ -5192,59 +5192,15 @@ pub fn releases() -> Vec<&'static str> {
     STEPS.iter().map(|s| s.release).collect()
 }
 
-fn automation_uses(song: &lynx_core::song::song::Song, index: i32) -> i32 {
-    let mut uses = 0i32;
-    let count = |clips: &[lynx_core::song::clip::Clip], idx: i32| -> i32 {
-        clips.iter().filter(|c| c.kind == lynx_core::song::clip::ClipKind::Automation && c.automation == idx).count() as i32
-    };
-    uses += count(song.playlist.as_slice(), index);
-    for a in &song.arrangements {
-        uses += count(a.clips.as_slice(), index);
-    }
-    if let Some(grid) = &song.clip_grid {
-        uses += count(&grid.clips, index);
-    }
-    for t in &song.playlist_tracks {
-        uses += t.lanes.iter().filter(|l| l.automation == index).count() as i32;
-        for v in &t.versions {
-            uses += v.lanes.iter().filter(|l| l.automation == index).count() as i32;
-        }
-    }
-    uses
-}
-
-fn keep_active_only(song: &mut lynx_core::song::song::Song) -> i32 {
-    let mut dropped = 0i32;
-    let mut curves: Vec<i32> = Vec::new();
-    for t in &mut song.playlist_tracks {
-        if t.versions.is_empty() {
-            continue;
-        }
-        for (v, ver) in t.versions.iter().enumerate() {
-            if (v as i32) != t.active_version {
-                dropped += 1;
-                for l in &ver.lanes {
-                    curves.push(l.automation);
-                }
-            }
-        }
-        t.versions.clear();
-        t.active_version = 0;
-        t.version_arrangement = 0;
-    }
-    curves.sort();
-    curves.dedup();
-    curves.reverse();
-    for a in curves {
-        if a >= 0 && (a as usize) < song.automations.len()
-            && !song.automations[a as usize].is_live()
-            && automation_uses(song, a) == 0
-        {
-            song.remove_automation(a);
-        }
-    }
-    dropped
-}
+// The track-version pre-pass is `trackversions::keepActiveOnly` (core/
+// TrackVersions.cpp), ported in lynx-core as
+// `song::trackversions::keep_active_only` with `takecleanup::automationUses`
+// kept local there: it counts the Playlist, the stored arrangements other
+// than the current one (whose clips are the Playlist's), the clip grid and
+// the non-active versions' clips, plus every track's and version's lanes,
+// and removes a dropped lane's curve when nothing else plays it — with no
+// live-link exemption (unlike `unusedAutomations`, the C++ keepActiveOnly
+// has none). Delegated rather than copied so the two ports cannot drift.
 
 /// The copy of `project_json` for release `release` (one of `releases()`).
 pub fn copy_for_release_json(project_json: &str, release: &str) -> Copy {
@@ -5267,7 +5223,7 @@ pub fn copy_for_release_json(project_json: &str, release: &str) -> Copy {
     if has(&root, "playlistTrackVersions") {
         match lynx_app::project_file::from_json(project_json) {
             Ok(mut song) => {
-                let dropped = keep_active_only(&mut song);
+                let dropped = lynx_core::song::trackversions::keep_active_only(&mut song);
                 if dropped > 0 {
                     copy.lost.push(Loss {
                         text: "{0} track version(s) that are not active are left out: each track keeps the version it plays",
@@ -7129,4 +7085,734 @@ mod tests {
         assert_eq!(jnum(&ring_params[KHS_VALUE_PARAM]), khs_ring_hz_value(0.5 * 32768.0));
         assert_eq!(as_arr(fx[3].get("params").unwrap()).len(), KHS_LAW_PARAM);
     }
+
+    fn params_with(len: usize, settings: &[(usize, f64)]) -> Json {
+        let mut p = vec![n(0.0); len];
+        for &(i, v) in settings {
+            p[i] = n(v);
+        }
+        Json::Array(p)
+    }
+
+    fn fx_of(root: &Json) -> &Vec<Json> {
+        as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap())
+    }
+
+    fn loss_lines<'a>(lost: &'a [Loss], prefix: &str) -> Vec<&'a Loss> {
+        lost.iter().filter(|l| l.text.starts_with(prefix)).collect()
+    }
+
+    #[test]
+    fn to_0128_rollup_effect_revisions_and_hidden_laws() {
+        // Derived from ProjectDowngrade.cpp toRelease0128FromRollup030's effects
+        // block (round 190ho/190iq and rollup steps 3, 5, 8-13): each newer hidden
+        // law past the 0.1.28 count is cut (params truncated at the count) and named
+        // once per insert; conditions mirror the C++ >= 0.5f tests.
+        let fx = arr(vec![
+            obj(vec![("kind", s("voiceShift")), ("params", params_with(10, &[(VOICESHIFT_LAW, 1.0), (VOICESHIFT_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("ridgeStrip")), ("params", params_with(102, &[(RIDGE_K4PINK, 1.0), (RIDGE_K4GLAW, 1.0), (RIDGE_GEQ_LAW, 1.0), (RIDGE_OMNI_LAW, 1.0)]))]),
+            obj(vec![("kind", s("hushDeEsser")), ("params", params_with(30, &[(HUSH_ALLROUND, 1.0), (HUSH_TIMING, 1.0), (HUSH_ESS_LAW, 1.0)]))]),
+            obj(vec![("kind", s("hushDeEsser")), ("params", params_with(30, &[(HUSH_VOCAL_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("echoform")), ("params", params_with(117, &[(ECHO_VOICING, 1.0), (ECHO_REVISION, 1.0), (ECHO_LINE_LAW, 1.0), (ECHO_HYBRID_LAW, 1.0), (ECHO_VALHALLA_LAW, 1.0)]))]),
+            obj(vec![("kind", s("latticeMod")), ("params", params_with(38, &[(LATTICE_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("luxeVerb")), ("params", params_with(70, &[(LUXE_SPACE_FIRST, 1.0), (LUXE_SPACE_DUCKING, 0.25), (LUXE_SPACE_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("epochVerb")), ("params", params_with(19, &[(EPOCH_ENGINE_LAW, 1.0), (EPOCH_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("halo")), ("params", params_with(14, &[(HALO_ENGINE_LAW, 1.0), (HALO_REVISION, 1.0)]))]),
+        ]);
+        let track = obj(vec![("name", s("Main")), ("effects", fx)]);
+        let mut root = obj(vec![("mixer", arr(vec![track]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in [
+            "Voice Shift's Measured law",
+            "Ridge Strip's 4K Pink EQ",
+            "Ridge Strip's measured SSL 4K G",
+            "Ridge Strip's omni law",
+            "Ridge Strip's G-Channel EQ law",
+            "Hush De-esser's Allround mode",
+            "Hush De-esser's Single Vocal mode",
+            "Hush De-esser's Renaissance law",
+            "Echoform's echo voicings",
+            "Echoform's Timeless 3 line law",
+            "Echoform's H-Delay loop law",
+            "Echoform's ValhallaDelay loop law",
+            "Lattice Mod plays",
+            "LuxeVerb's Space engine",
+            "LuxeVerb's Space ducking",
+            "Epoch Verb, Atrium, Foil Plate and Halo",
+        ] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, "#0 \"Main\"", "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let effects = fx_of(&root);
+        let lens: Vec<usize> = effects.iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![VOICESHIFT_REVISION, RIDGE_K4PINK, HUSH_TIMING, HUSH_TIMING, ECHO_REVISION, LATTICE_REVISION, LUXE_SPACE_DUCKING, EPOCH_REVISION, HALO_REVISION]);
+    }
+    #[test]
+    fn to_0128_facet_crest_and_peak_hidden_laws() {
+        // Derived from the rollup's Facet EQ block (round 190jh, steps 9/11/12/13)
+        // and its Peak Controller / Crest block (rounds 190kl/190kt, steps 8/11):
+        // hidden params past the count are cut; the FET line takes precedence over
+        // the Crest-styles line (else-if in the C++).
+        let fx = arr(vec![
+            obj(vec![("kind", s("facetEq")), ("params", params_with(140, &[(FACET_AUTO0, 1.0), (FACET_DISPERSION_COUNT, 8.0 / 64.0), (FACET_PUIG_LAW, 1.0 / 16.0), (FACET_WAVES_LAW, 1.0), (FACET_API560_LAW, 1.0)]))]),
+            obj(vec![("kind", s("crestCompressor")), ("params", params_with(55, &[(CREST_BUS_LAW, 1.0), (CREST_FET_LAW, 0.5)]))]),
+            obj(vec![("kind", s("crestCompressor")), ("params", params_with(55, &[(CREST_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("peakController")), ("params", params_with(13, &[(PEAK_EXTRA_SHAPE, 3.0 / 64.0)]))]),
+            obj(vec![("kind", s("peakController")), ("params", params_with(13, &[]))]),
+        ]);
+        let track = obj(vec![("name", s("Main")), ("effects", fx)]);
+        let mut root = obj(vec![("mixer", arr(vec![track]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in [
+            "Facet EQ's automatic dynamic thresholds",
+            "Facet EQ's all-pass dispersion",
+            "Facet EQ's PuigTec law",
+            "Facet EQ's Waves design law",
+            "Facet EQ's API-560 law",
+            "Crest Compressor's console law",
+            "Crest Compressor's FET law",
+            "Crest Compressor's styles play their earlier laws",
+            "The Peak Controller's LYNX LFO shapes",
+        ] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, "#0 \"Main\"", "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let effects = fx_of(&root);
+        let lens: Vec<usize> = effects.iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![FACET_AUTO0, CREST_BUS_LAW, CREST_BUS_LAW, PEAK_EXTRA_SHAPE, PEAK_EXTRA_SHAPE]);
+    }
+
+    #[test]
+    fn to_0128_warp_engines_and_baked_pitch() {
+        // Derived from rollup step 3 (round 190ik): Beats pitch-aware law and the
+        // Texture / Complex Pro engines are named only on a marked project
+        // (warpLaw190ik), the 11th warpModes entry goes (a pitch-aware Beats law
+        // reads back as Measured = 1.0), and a baked transposition on a non-Beats
+        // channel moves to the Pitch knob, clamped to \u{00b1}24.
+        let warp_modes = || arr(vec![n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(1.0), n(2.0), n(1.0)]);
+        let beats = obj(vec![
+            ("name", s("Beats")),
+            ("samplerSettings", obj(vec![("stretchMethod", n(3.0)), ("stretchBeats", n(4.0)), ("keepPitch", b(true)), ("warpModes", warp_modes())])),
+        ]);
+        let complex = obj(vec![
+            ("name", s("Complex")),
+            ("samplerSettings", obj(vec![("stretchMethod", n(6.0)), ("stretchBeats", n(4.0)), ("keepPitch", b(true)), ("warpModes", warp_modes())])),
+        ]);
+        let texture = obj(vec![
+            ("name", s("Texture")),
+            ("samplerSettings", obj(vec![("stretchMethod", n(5.0)), ("stretchBeats", n(4.0)), ("keepPitch", b(true)), ("warpModes", warp_modes()), ("stretchPitch", n(3.0)), ("pitch", n(30.0))])),
+        ]);
+        let mut root = obj(vec![
+            ("warpLaw190ik", b(true)),
+            ("channels", arr(vec![beats, complex, texture])),
+            ("automations", arr(vec![obj(vec![("target", arr(vec![s("tempo")]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let pitch_aware = loss_lines(&lost, "Beats' pitch-aware cuts");
+        assert_eq!(pitch_aware.len(), 1);
+        assert_eq!(pitch_aware[0].detail, "\"Beats\"");
+        let engines = loss_lines(&lost, "Texture and Complex Pro play their earlier engine");
+        assert_eq!(engines.len(), 1);
+        assert_eq!(engines[0].detail, "\"Complex\", \"Texture\"");
+        let knob = loss_lines(&lost, "Complex Pro and Texture transpositions play through the Pitch knob");
+        assert_eq!(knob.len(), 1);
+        assert_eq!(knob[0].detail, "\"Texture\"");
+        assert_eq!(loss_lines(&lost, "Warped samples do not follow tempo changes").len(), 1);
+        let channels = as_arr(root.get("channels").unwrap());
+        let settings0 = channels[0].get("samplerSettings").unwrap();
+        let warp = as_arr(settings0.get("warpModes").unwrap());
+        assert_eq!(warp.len(), 10);
+        assert_eq!(jnum(&warp[9]), 1.0);
+        let settings2 = channels[2].get("samplerSettings").unwrap();
+        assert_eq!(jnum(settings2.get("pitch").unwrap()), 24.0);
+        assert!(settings2.get("stretchPitch").is_none());
+    }
+
+    #[test]
+    fn to_0128_tetra_helix_braid_and_flattened_imports() {
+        // Derived from the rollup's opening blocks (rounds 190kk/190ko, 190hs/
+        // 190ja): Live-import engines become switched-off Utilities (automation
+        // detached, nested Patcher slots counted once), and Tetra/Helix/Braid
+        // channels become empty Samplers keeping name and routing.
+        let degen = |name: &str, instrument: &str| {
+            obj(vec![
+                ("name", s(name)),
+                ("instrument", s(instrument)),
+                ("modelParams", s("1 2")),
+                ("pluginState", s("AA==")),
+                ("samplePath", s("x.wav")),
+            ])
+        };
+        let mut patcher = degen("Patch", "patcher");
+        set_key(&mut patcher, "chain", arr(vec![obj(vec![("kind", s("harmonia")), ("params", arr(vec![]))])]));
+        let mut root = obj(vec![
+            ("channels", arr(vec![degen("Tet", "tetra"), degen("Hel", "helix"), degen("Br", "braid"), patcher])),
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![obj(vec![("kind", s("corrode")), ("params", arr(vec![])), ("on", b(true))])])),
+            ])])),
+            ("automations", arr(vec![obj(vec![
+                ("name", s("Depth")),
+                ("target", arr(vec![s("effectParam"), n(0.0), n(0.0), n(0.0)])),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let channels = as_arr(root.get("channels").unwrap());
+        for ch in &channels[..3] {
+            assert_eq!(str_of(ch.get("instrument")), "sampler");
+            assert!(ch.get("modelParams").is_none());
+            assert!(ch.get("pluginState").is_none());
+            assert!(ch.get("samplePath").is_none());
+        }
+        for (prefix, detail) in [
+            ("Tetra is not in this release", "\"Tet\""),
+            ("Helix is not in this release", "\"Hel\""),
+            ("Braid is not in this release", "\"Br\""),
+            ("Corrode (an imported Live Erosion)", "#0 \"Main\" \u{203a} 1"),
+            ("Harmonia (an imported Live Spectral Resonator)", "1 \u{00d7} Patcher"),
+        ] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, detail, "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let fx = &fx_of(&root)[0];
+        assert_eq!(str_of(fx.get("kind")), "utility");
+        assert!(!jbool(fx.get("on").unwrap()));
+        assert!(fx.get("params").is_none());
+        let target = as_arr(as_arr(root.get("automations").unwrap())[0].get("target").unwrap());
+        assert_eq!(str_of(Some(&target[0])), "none");
+        let chain = as_arr(channels[3].get("chain").unwrap());
+        assert_eq!(str_of(chain[0].get("kind")), "utility");
+    }
+
+    #[test]
+    fn to_0131_rev5_slides_and_controller_first_value() {
+        // Derived from toRelease0131's round-190qo block (engineRev 5: slide
+        // velocity/pan, SoundFont curve, BooBass velocity; a note at FL's 100,
+        // 0.78125, names nothing) and round-190qz controller block (Peak slot
+        // engineRev 3 / Envelope channel engineRev 6 linked by an automation
+        // source; slots then written at 2, channels at 3).
+        let note = |channel: f64, velocity: f64, slide: bool| {
+            arr(vec![n(0.0), n(1.0), n(channel), n(60.0), n(velocity), n(0.0), n(0.0), n(0.0), b(slide)])
+        };
+        let mut root = obj(vec![
+            ("channels", arr(vec![
+                obj(vec![("name", s("Font")), ("instrument", s("soundfont")), ("engineRev", n(5.0))]),
+                obj(vec![("name", s("Bass")), ("instrument", s("boobass")), ("engineRev", n(5.0))]),
+                obj(vec![("name", s("Env")), ("instrument", s("controller")), ("engineRev", n(6.0))]),
+                obj(vec![("name", s("OldFont")), ("instrument", s("soundfont")), ("engineRev", n(4.0))]),
+            ])),
+            ("patterns", arr(vec![obj(vec![("notes", arr(vec![
+                note(0.0, 0.5, true),
+                note(1.0, 0.9, false),
+                note(1.0, 0.78125, true),
+                note(3.0, 0.5, true),
+            ]))])])),
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![obj(vec![("kind", s("peakController")), ("params", arr(vec![])), ("engineRev", n(3.0))])])),
+            ])])),
+            ("automations", arr(vec![
+                obj(vec![("name", s("Env link")), ("source", arr(vec![n(0.0), n(0.0), n(0.0), n(2.0)]))]),
+                obj(vec![("name", s("Peak link")), ("source", arr(vec![n(0.0), n(0.0), n(0.0), n(-1.0)]))]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0131(&mut root, &mut lost);
+        let slides = loss_lines(&lost, "Slide notes move only the pitch");
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].detail, "Font, Bass");
+        let fonts = loss_lines(&lost, "SoundFont channels play low velocities");
+        assert_eq!(fonts.len(), 1);
+        assert_eq!(fonts[0].detail, "Font");
+        let boobass = loss_lines(&lost, "BooBass plays every note at full level");
+        assert_eq!(boobass.len(), 1);
+        assert_eq!(boobass[0].detail, "Bass");
+        let controllers = loss_lines(&lost, "Peak and Envelope Controller links");
+        assert_eq!(controllers.len(), 1);
+        assert_eq!(controllers[0].detail, "\"Env\", #0 \"Main\"");
+        assert!(controllers[0].sound);
+        assert_eq!(jint(fx_of(&root)[0].get("engineRev").unwrap()), 2);
+        let channels = as_arr(root.get("channels").unwrap());
+        assert_eq!(jint(channels[0].get("engineRev").unwrap()), 3);
+        assert_eq!(jint(channels[2].get("engineRev").unwrap()), 3);
+        assert_eq!(jint(channels[3].get("engineRev").unwrap()), 3);
+    }
+
+    #[test]
+    fn to_0130_lynxmodel_effector_part2_and_grossbeat() {
+        // Derived from toRelease0130 (round 190ni LYNX Model -> empty Sampler;
+        // round 190nh/190oc/190py Effector codes >= 41 cut at [12], the older
+        // eighths codes 8..40 stay; round 190oa Gross Beat [8..] cut).
+        let effector = |law: KhsLaw| {
+            let mut params = vec![n(0.0); 14];
+            params[KHS_LAW_PARAM] = n(khs_law_value(law));
+            obj(vec![("kind", s("effector")), ("params", Json::Array(params))])
+        };
+        let mut gross = vec![n(0.0); 10];
+        gross[8] = n(0.5);
+        let mut root = obj(vec![
+            ("channels", arr(vec![obj(vec![
+                ("name", s("Model")),
+                ("instrument", s("lynxmodel")),
+                ("modelParams", s("1")),
+                ("samplePath", s("x.wav")),
+            ])])),
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![
+                    effector(KhsLaw::Comb),
+                    effector(KhsLaw::NonlinearFilter),
+                    effector(KhsLaw::DualDelay),
+                    effector(KhsLaw::RingMod),
+                    obj(vec![("kind", s("grossBeat")), ("params", Json::Array(gross))]),
+                ])),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0130(&mut root, &mut lost);
+        let model = loss_lines(&lost, "LYNX Model is not in this release");
+        assert_eq!(model.len(), 1);
+        assert_eq!(model[0].detail, "\"Model\"");
+        let channels = as_arr(root.get("channels").unwrap());
+        assert_eq!(str_of(channels[0].get("instrument")), "sampler");
+        assert!(channels[0].get("modelParams").is_none());
+        assert!(channels[0].get("samplePath").is_none());
+        for (prefix, detail) in [
+            ("Effector's newer Kilohearts laws (the Comb Filter", "#0 \"Main\""),
+            ("Effector's Kilohearts Nonlinear Filter law", "#0 \"Main\""),
+            ("Effector's Kilohearts Flanger and Dual Delay laws", "#0 \"Main\""),
+            ("Gross Beat's scratch offset", "#0 \"Main\""),
+        ] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, detail, "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let effects = fx_of(&root);
+        let lens: Vec<usize> = effects.iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![KHS_LAW_PARAM, KHS_LAW_PARAM, KHS_LAW_PARAM, 14, 8]);
+    }
+
+    #[test]
+    fn to_0130_helix_ext4_cut_and_export_skip_markers() {
+        // Derived from toRelease0130's round-190oc Helix block (a fourth state
+        // block past ext4Base is cut, the revision taken back to 3, a line only
+        // when unison/reverse grains actually play) and round-190pr export
+        // markers (action 2, or action 5 past bar 1; the key always goes).
+        let helix_params = |revision: &str, grain_unison: &str| {
+            let mut toks = vec!["0".to_owned(); 3450];
+            toks[WT_REVISION_INDEX] = revision.to_owned();
+            toks[WT_EXT4_BASE + WT_EXT4_GRAIN_UNISON] = grain_unison.to_owned();
+            toks.join(" ")
+        };
+        let mut root = obj(vec![
+            ("channels", arr(vec![
+                obj(vec![("name", s("Helix4")), ("instrument", s("helix")), ("modelParams", s(&helix_params("4", "3")))]),
+                obj(vec![("name", s("Helix3")), ("instrument", s("helix")), ("modelParams", s(&helix_params("3", "1")))]),
+            ])),
+            ("exportMarkers", b(true)),
+            ("arrangements", arr(vec![obj(vec![("markers", arr(vec![
+                arr(vec![n(0.0), s(""), n(0.0), n(4.0), n(5.0)]),
+                arr(vec![n(10.0), s("skip"), n(0.0), n(4.0), n(2.0)]),
+            ]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0130(&mut root, &mut lost);
+        let helix = loss_lines(&lost, "Helix's unison on the granular");
+        assert_eq!(helix.len(), 1);
+        assert_eq!(helix[0].detail, "\"Helix4\"");
+        assert_eq!(loss_lines(&lost, "The export plays the song straight through").len(), 1);
+        assert!(root.get("exportMarkers").is_none());
+        let channels = as_arr(root.get("channels").unwrap());
+        for ch in channels {
+            let toks: Vec<&str> = str_of(ch.get("modelParams")).split_whitespace().collect();
+            assert_eq!(toks.len(), WT_EXT4_BASE);
+            assert_eq!(toks[WT_REVISION_INDEX], "3");
+        }
+        // Only a Start marker at bar 1: key dropped, no line.
+        let mut root = obj(vec![
+            ("exportMarkers", b(true)),
+            ("arrangements", arr(vec![obj(vec![("markers", arr(vec![
+                arr(vec![n(0.0), s(""), n(0.0), n(4.0), n(5.0)]),
+            ]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0130(&mut root, &mut lost);
+        assert!(root.get("exportMarkers").is_none());
+        assert!(loss_lines(&lost, "The export plays the song straight through").is_empty());
+    }
+
+    #[test]
+    fn to_0130_slide_note_props_main_volume_and_simsynth() {
+        // Derived from toRelease0130's round-190od slide-of-note-properties
+        // block (a slide whose velocity/pan/Mod differs from a sounding note of
+        // its channel moves it; a slide over two keys of one colour counts as a
+        // chord slide), the 190pi Slide-arpeggio count, round 190oa main volume
+        // and SimSynth, and round 190nw the tracker view key.
+        let note = |start: f64, key: f64, velocity: f64, pan: f64, slide: bool| {
+            arr(vec![n(start), n(4.0), n(0.0), n(key), n(velocity), n(pan), n(0.0), n(0.0), b(slide), n(0.0), n(0.0), n(0.5), n(0.5), n(0.0)])
+        };
+        let mut root = obj(vec![
+            ("slideNoteProps", b(true)),
+            ("mainVolume", n(1.2)),
+            ("tracker", obj(vec![("rowsPerBeat", n(4.0))])),
+            ("channels", arr(vec![
+                obj(vec![("name", s("Synth")), ("instrument", s("synth")), ("arpFl", obj(vec![("slide", b(true))]))]),
+                obj(vec![("name", s("Sim")), ("instrument", s("simsynth")), ("engineRev", n(2.0))]),
+            ])),
+            ("patterns", arr(vec![obj(vec![("notes", arr(vec![
+                note(0.0, 60.0, 0.5, 0.0, false),
+                note(0.0, 64.0, 0.5, 0.0, false),
+                note(1.0, 62.0, 0.9, 0.3, true),
+            ]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0130(&mut root, &mut lost);
+        assert!(root.get("slideNoteProps").is_none());
+        let moving = loss_lines(&lost, "{0} slide note(s) move only the pitch");
+        assert_eq!(moving.len(), 1);
+        assert_eq!(moving[0].detail, "1");
+        let chords = loss_lines(&lost, "{0} slide note(s) over chords");
+        assert_eq!(chords.len(), 1);
+        assert_eq!(chords[0].detail, "1");
+        let arps = loss_lines(&lost, "{0} channel(s) with a Slide arpeggio");
+        assert_eq!(arps.len(), 1);
+        assert_eq!(arps[0].detail, "1");
+        let main = loss_lines(&lost, "The main (monitor) volume of the toolbar");
+        assert_eq!(main.len(), 1);
+        assert!(!main[0].sound);
+        assert!(root.get("mainVolume").is_none());
+        let sim = loss_lines(&lost, "SimSynth plays every note at full level");
+        assert_eq!(sim.len(), 1);
+        assert_eq!(sim[0].detail, "\"Sim\"");
+        let channels = as_arr(root.get("channels").unwrap());
+        assert_eq!(jint(channels[1].get("engineRev").unwrap()), 1);
+        assert_eq!(loss_lines(&lost, "The tracker's view settings").len(), 1);
+        assert!(root.get("tracker").is_none());
+    }
+
+    #[test]
+    fn to_0130_sections_chords_wrapper_gui_and_duck() {
+        // Derived from toRelease0130's round-190ol Sections lane and round-190pf
+        // Chord lane blocks (each becomes a plain Playlist marker at its start,
+        // a marker already there is not duplicated but still counts, markers end
+        // sorted by tick; followChords channels are named), round-190oh wrapper
+        // GUI keys anywhere in the document, and round-190ot "Duck under..."
+        // goal-9 limiters (a view line; engineRev 2 slots written at 1).
+        let mut root = obj(vec![
+            ("arrangements", arr(vec![
+                obj(vec![
+                    ("sections", arr(vec![
+                        arr(vec![n(192.0), n(192.0), s("Intro")]),
+                        arr(vec![n(0.0), n(192.0), s("Start")]),
+                    ])),
+                    ("markers", arr(vec![arr(vec![n(192.0), s("Intro"), n(0.0), n(4.0)])])),
+                ]),
+                obj(vec![
+                    ("chords", arr(vec![
+                        arr(vec![n(0.0), n(96.0), n(0.0), n(1.0)]),
+                        arr(vec![n(96.0), n(96.0), n(9.0), n(0.0), arr(vec![n(10.0), n(14.0)]), n(2.0)]),
+                    ])),
+                    ("markers", arr(vec![arr(vec![n(96.0), s("A9/D"), n(0.0), n(4.0)])])),
+                ]),
+            ])),
+            ("channels", arr(vec![obj(vec![
+                ("name", s("Keys")),
+                ("instrument", s("synth")),
+                ("followChords", b(true)),
+                ("smartDisable", b(true)),
+                ("plugin", obj(vec![("name", s("Verb")), ("dpiAware", b(false))])),
+            ])])),
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![
+                    obj(vec![("kind", s("fruityLimiter")), ("params", arr(vec![])), ("goal", n(9.0)), ("engineRev", n(2.0))]),
+                    obj(vec![("kind", s("utility")), ("params", arr(vec![])), ("plugin", obj(vec![("scaleEditorDimensions", b(true))]))]),
+                ])),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0130(&mut root, &mut lost);
+        let sections = loss_lines(&lost, "{0} song section(s) of the Sections lane");
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].detail, "2");
+        assert!(!sections[0].sound);
+        let chords = loss_lines(&lost, "{0} chord(s) of the Chord lane");
+        assert_eq!(chords.len(), 1);
+        assert_eq!(chords[0].detail, "2");
+        let following = loss_lines(&lost, "{0} channel(s) followed the Chord lane");
+        assert_eq!(following.len(), 1);
+        assert_eq!(following[0].detail, "1");
+        assert!(following[0].sound);
+        let arrangements = as_arr(root.get("arrangements").unwrap());
+        assert!(arrangements[0].get("sections").is_none());
+        assert!(arrangements[1].get("chords").is_none());
+        let first_markers = as_arr(arrangements[0].get("markers").unwrap());
+        assert_eq!(first_markers.len(), 2);
+        assert_eq!(jint(&as_arr(&first_markers[0])[0]), 0);
+        assert_eq!(str_of(Some(&as_arr(&first_markers[0])[1])), "Start");
+        assert_eq!(jint(&as_arr(&first_markers[1])[0]), 192);
+        let second_markers = as_arr(arrangements[1].get("markers").unwrap());
+        assert_eq!(second_markers.len(), 2);
+        assert_eq!(str_of(Some(&as_arr(&second_markers[0])[1])), "Cm");
+        assert_eq!(str_of(Some(&as_arr(&second_markers[1])[1])), "A9/D");
+        let channels = as_arr(root.get("channels").unwrap());
+        assert!(channels[0].get("followChords").is_none());
+        assert!(channels[0].get("smartDisable").is_none());
+        assert!(channels[0].get("plugin").unwrap().get("dpiAware").is_none());
+        let gui = loss_lines(&lost, "FL's wrapper GUI settings");
+        assert_eq!(gui.len(), 1);
+        assert_eq!(gui[0].detail, "Verb, ?");
+        assert!(!gui[0].sound);
+        let ducks = loss_lines(&lost, "{0} \"Duck under...\" effect(s)");
+        assert_eq!(ducks.len(), 1);
+        assert_eq!(ducks[0].detail, "1");
+        assert!(!ducks[0].sound);
+        let fx = &fx_of(&root)[0];
+        assert_eq!(jint(fx.get("engineRev").unwrap()), 1);
+        assert_eq!(jint(fx.get("goal").unwrap()), 9); // the goal stays in the copy
+    }
+
+    #[test]
+    fn track_versions_prepass_drops_inactive_and_prunes_only_their_curves() {
+        // Derived from forRelease's round-190pe pre-pass (ProjectDowngrade.cpp)
+        // delegating to trackversions::keepActiveOnly, and tracks190pe's
+        // older-copy check (Tracks190peShot.inc): a copy for 0.1.30 carries one
+        // track-version line, no "playlistTrackVersions" key, and the curve
+        // only the dropped version's lane used is gone with it (the curve a
+        // Playlist clip also plays, and an unrelated curve, stay). The window
+        // layout the Song does not hold survives the round trip for 0.1.30.
+        let project = r#"{"format":"lynx-project","version":1,"savedBy":"0.1.34","bpm":120,
+          "playlist":[[0,0,0,960,0,0,-1],[0,1,0,960,0,2,1]],
+          "playlistTracks":[[0,"Drums",false],[1,"Vox",false]],
+          "playlistTrackVersions":[{"track":0,"active":1,"arrangement":0,"versions":[
+            {"name":"old","clips":[[0,0,0,480,0,0,-1]],"lanes":[[0,40],[1,30]],"chain":[]},
+            {"name":"new"}]}],
+          "automations":[
+            {"name":"dropped lane curve","target":["mixerVolume",0,0,0],"points":[[0,0.5],[960,0.8]]},
+            {"name":"playlist clip curve","target":["mixerVolume",1,0,0],"points":[[0,0.5],[960,0.8]]},
+            {"name":"unrelated curve","target":["mixerVolume",2,0,0],"points":[[0,0.5],[960,0.8]]}],
+          "windowLayout":{"0":"rollup step 13"}}"#;
+        let c = copy_for_release_json(project, "0.1.30");
+        assert!(c.ok, "{}", c.error);
+        let lines: Vec<&Loss> = c.lost.iter().filter(|l| l.text.contains("track version")).collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].detail, "1");
+        assert!(!lines[0].sound);
+        let out = json_parse(&c.json).unwrap();
+        assert!(out.get("playlistTrackVersions").is_none());
+        assert!(out.get("windowLayout").is_some()); // (a 0.1.30 copy keeps it)
+        assert!(!c.lost.iter().any(|l| l.text.contains("window layout")));
+        assert_eq!(str_of(out.get("savedBy")), "0.1.30");
+        assert_eq!(str_of(out.get("copiedFrom")), "0.1.34");
+        let names: Vec<String> = as_arr(out.get("automations").unwrap())
+            .iter()
+            .map(|a| str_of(a.get("name")).to_owned())
+            .collect();
+        assert_eq!(names, vec!["playlist clip curve".to_owned(), "unrelated curve".to_owned()]);
+    }
+
+    #[test]
+    fn window_layout_line_only_on_the_0128_copy() {
+        // Derived from Main.cpp's rollup030 step-13 window-layout check and
+        // toRelease0128FromRollup030's step-13 block (round 190mr): a copy for
+        // 0.1.28 drops the saved window layout with one view line; a plain
+        // project (no layout, no track versions) reports neither loss.
+        let project = r#"{"format":"lynx-project","version":1,"savedBy":"0.1.34","bpm":120,
+          "windowLayout":{"0":"rollup step 13"}}"#;
+        let laid = copy_for_release_json(project, "0.1.28");
+        assert!(laid.ok, "{}", laid.error);
+        let out = json_parse(&laid.json).unwrap();
+        assert!(out.get("windowLayout").is_none());
+        let lines: Vec<&Loss> = laid.lost.iter().filter(|l| l.text.starts_with("The window layout saved")).collect();
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].sound);
+
+        let plain = copy_for_release_json(r#"{"format":"lynx-project","version":1,"bpm":120}"#, "0.1.28");
+        assert!(plain.ok, "{}", plain.error);
+        assert!(!plain.lost.iter().any(|l| l.text.contains("window layout") || l.text.contains("track version")));
+    }
+
+    #[test]
+    fn to_0128_rollup_step9_ember_prism_limiter_hidden_laws() {
+        // Derived from toRelease0128FromRollup030's step-9 block
+        // (ProjectDowngrade.cpp, rounds 190kw/190lg/190lf and step 11's
+        // 190mg C4/NS1 laws): hidden params past each slot's count are cut
+        // and named once per insert. Ember names only at revision >= 0.5
+        // (a lawRate alone changes nothing), the Limiter only at the L2
+        // value 1/16 (limiterlaw::isL2: >= 0.5/16), Prism's C4 law truncates
+        // to c4Law first so its Pro-MB cut then reads [revision .. c4Law],
+        // and the C6 floating bands name only on the C4 law with a band on.
+        let fx = arr(vec![
+            obj(vec![("kind", s("ember")), ("params", params_with(EMBER_REVISION + 1, &[(EMBER_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("prismMultiband")), ("params", params_with(160, &[(PRISM_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("prismMultiband")), ("params", params_with(PRISM_C6_FLOAT0 + 16, &[(PRISM_REVISION, 1.0), (PRISM_C4_LAW, 0.125), (prism_c6_param(0, PRISM_C6_ON), 1.0)]))]),
+            obj(vec![("kind", s("limiter")), ("params", params_with(LIMITER_LAW_PARAM + 1, &[(LIMITER_LAW_PARAM, 1.0 / 16.0)]))]),
+            obj(vec![("kind", s("glowLeveler")), ("params", params_with(GLOW_CELL_LAW + 1, &[(GLOW_CELL_LAW, 1.0)]))]),
+            obj(vec![("kind", s("reeverb2")), ("params", params_with(REEVERB2_DIRECT_LAW + 1, &[(REEVERB2_DIRECT_LAW, 1.0)]))]),
+            obj(vec![("kind", s("quellDenoiser")), ("params", params_with(QUELL_NS1_LAW + 1, &[(QUELL_ZERO_LAW, 1.0), (QUELL_NS1_LAW, 1.0)]))]),
+            obj(vec![("kind", s("quellDenoiser")), ("params", params_with(QUELL_NS1_LAW + 1, &[(QUELL_NS1_LAW, 1.0)]))]),
+        ]);
+        let mut root = obj(vec![("mixer", arr(vec![obj(vec![("name", s("Main")), ("effects", fx)])]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in [
+            "Ember's Saturn styles",
+            "Prism Multiband's Pro-MB band law",
+            "The Limiter's L2 law",
+            "Glow Leveler's cell law",
+            "Reeverb 2's measured direct sound",
+            "Quell's zero law",
+            "Prism Multiband's C4 law",
+            "Quell's NS1 law",
+            "Prism Multiband's floating bands",
+        ] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, "#0 \"Main\"", "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let lens: Vec<usize> = fx_of(&root).iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![EMBER_REVISION, PRISM_REVISION, PRISM_REVISION, LIMITER_LAW_PARAM, GLOW_CELL_LAW, REEVERB2_DIRECT_LAW, QUELL_ZERO_LAW, QUELL_ZERO_LAW]);
+        // Below-threshold / zero hidden laws are still cut, but name nothing:
+        // Ember at 0.25, the Limiter under isL2, a Prism with neither law
+        // set, and a Quell with zero and NS1 both 0.
+        let fx = arr(vec![
+            obj(vec![("kind", s("ember")), ("params", params_with(EMBER_REVISION + 1, &[(EMBER_REVISION, 0.25)]))]),
+            obj(vec![("kind", s("limiter")), ("params", params_with(LIMITER_LAW_PARAM + 1, &[(LIMITER_LAW_PARAM, 0.01)]))]),
+            obj(vec![("kind", s("prismMultiband")), ("params", params_with(160, &[]))]),
+            obj(vec![("kind", s("quellDenoiser")), ("params", params_with(QUELL_NS1_LAW + 1, &[]))]),
+        ]);
+        let mut root = obj(vec![("mixer", arr(vec![obj(vec![("name", s("Main")), ("effects", fx)])]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in ["Ember's Saturn styles", "Prism Multiband's Pro-MB band law", "The Limiter's L2 law", "Prism Multiband's C4 law", "Quell's zero law", "Quell's NS1 law", "Prism Multiband's floating bands"] {
+            assert!(loss_lines(&lost, prefix).is_empty(), "{prefix}");
+        }
+        let lens: Vec<usize> = fx_of(&root).iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![EMBER_REVISION, LIMITER_LAW_PARAM, PRISM_REVISION, QUELL_ZERO_LAW]);
+    }
+
+    #[test]
+    fn to_0128_rollup_step10_apex_sentry_spiral_revisions() {
+        // Derived from the step-10 block (round 190lp's Apex/Sentry revision
+        // 1, every new one; round 190ly's Spiral rate law, heard only with
+        // Law = Measured, i.e. both law and rateLaw >= 0.5): each hidden
+        // revision past the slot's count is cut and named once per insert.
+        let fx = arr(vec![
+            obj(vec![("kind", s("apexLimiter")), ("params", params_with(APEX_PREVISION + 1, &[(APEX_PREVISION, 1.0)]))]),
+            obj(vec![("kind", s("sentryGate")), ("params", params_with(SENTRY_REVISION + 1, &[(SENTRY_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("spiralEcho")), ("params", params_with(SPIRAL_RATE_LAW + 1, &[(SPIRAL_LAW, 1.0), (SPIRAL_RATE_LAW, 1.0)]))]),
+            obj(vec![("kind", s("spiralEcho")), ("params", params_with(SPIRAL_RATE_LAW + 1, &[(SPIRAL_LAW, 1.0)]))]),
+        ]);
+        let mut root = obj(vec![("mixer", arr(vec![obj(vec![("name", s("Main")), ("effects", fx)])]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in ["Apex Limiter's styles", "Sentry Gate plays its earlier measured gate", "Spiral Echo's Measured loop"] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, "#0 \"Main\"", "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let lens: Vec<usize> = fx_of(&root).iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![APEX_PREVISION, SENTRY_REVISION, SPIRAL_RATE_LAW, SPIRAL_RATE_LAW]);
+        // Revisions below 0.5, and a Spiral rate law without the Measured
+        // law (or the law without the rate law), are cut but name nothing.
+        let fx = arr(vec![
+            obj(vec![("kind", s("apexLimiter")), ("params", params_with(APEX_PREVISION + 1, &[(APEX_PREVISION, 0.25)]))]),
+            obj(vec![("kind", s("sentryGate")), ("params", params_with(SENTRY_REVISION + 1, &[]))]),
+            obj(vec![("kind", s("spiralEcho")), ("params", params_with(SPIRAL_RATE_LAW + 1, &[(SPIRAL_RATE_LAW, 1.0)]))]),
+            obj(vec![("kind", s("spiralEcho")), ("params", params_with(SPIRAL_RATE_LAW + 1, &[(SPIRAL_LAW, 1.0)]))]),
+        ]);
+        let mut root = obj(vec![("mixer", arr(vec![obj(vec![("name", s("Main")), ("effects", fx)])]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in ["Apex Limiter's styles", "Sentry Gate plays its earlier measured gate", "Spiral Echo's Measured loop"] {
+            assert!(loss_lines(&lost, prefix).is_empty(), "{prefix}");
+        }
+        let lens: Vec<usize> = fx_of(&root).iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![APEX_PREVISION, SENTRY_REVISION, SPIRAL_RATE_LAW, SPIRAL_RATE_LAW]);
+    }
+
+    #[test]
+    fn to_0128_rollup_step11_horizon_and_waves_hidden_laws() {
+        // Derived from the step-11 block (round 190mb/190mj's Horizon
+        // revision, heard only with its engine law on, Nebula's tone and
+        // Orbit's SpaceModulator laws; round 190mg's Waves laws on the
+        // Compressor/gemini/lynxTune and the step-12 LowLifter/Aether cuts
+        // in the same block): hidden params past each slot's count are cut
+        // and named once per insert.
+        let fx = arr(vec![
+            obj(vec![("kind", s("horizon")), ("params", params_with(HORIZON_REVISION + 1, &[(HORIZON_ENGINE_LAW, 1.0), (HORIZON_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("horizon")), ("params", params_with(HORIZON_REVISION + 1, &[(HORIZON_REVISION, 1.0)]))]),
+            obj(vec![("kind", s("nebula")), ("params", params_with(NEBULA_TONE_LAW + 1, &[(NEBULA_TONE_LAW, 1.0)]))]),
+            obj(vec![("kind", s("orbit")), ("params", params_with(ORBIT_SM_LAW + 2, &[(ORBIT_SM_LAW, 1.0), (ORBIT_SM_LAW + 1, 1.0)]))]),
+            obj(vec![("kind", s("compressor")), ("params", params_with(COMPRESSOR_REN_LAW + 1, &[(COMPRESSOR_REN_LAW, 1.0)]))]),
+            obj(vec![("kind", s("geminiDoubler")), ("params", params_with(GEMINI_SPLICE_LAW + 1, &[(GEMINI_SPLICE_LAW, 1.0)]))]),
+            obj(vec![("kind", s("lynxTune")), ("params", params_with(LYNXTUNE_WAVES_LAW + 1, &[(LYNXTUNE_WAVES_LAW, 1.0)]))]),
+            obj(vec![("kind", s("flLowLifter")), ("params", params_with(LOWLIFTER_BASS_LAW + 1, &[(LOWLIFTER_BASS_LAW, 1.0)]))]),
+            obj(vec![("kind", s("aether")), ("params", params_with(AETHER_VIT_LAW + 1, &[(AETHER_VIT_LAW, 1.0)]))]),
+        ]);
+        let mut root = obj(vec![("mixer", arr(vec![obj(vec![("name", s("Main")), ("effects", fx)])]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        for prefix in [
+            "Horizon plays its earlier reverb and echo modes",
+            "Nebula's classic modes",
+            "Orbit plays its own voices and levels",
+            "Compressor's Renaissance law",
+            "Gemini Doubler's splice law",
+            "LYNX Tune's Waves Tune Real-Time law",
+            "Low Lifter's bass law",
+            "Aether's Vitamin law",
+        ] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, "#0 \"Main\"", "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        for prefix in ["Compressor's Vox law", "Compressor's bus law", "Compressor's channel EQ", "Compressor's RVox type", "Compressor's gate"] {
+            assert!(loss_lines(&lost, prefix).is_empty(), "{prefix}");
+        }
+        let lens: Vec<usize> = fx_of(&root).iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![HORIZON_REVISION, HORIZON_REVISION, NEBULA_TONE_LAW, ORBIT_SM_LAW, COMPRESSOR_REN_LAW, GEMINI_SPLICE_LAW, LYNXTUNE_WAVES_LAW, LOWLIFTER_BASS_LAW, AETHER_VIT_LAW]);
+        // Compressor precedence (steps 12/13 in the same block): a Vox, API,
+        // RChannel EQ, RVox or gate law takes its own line and suppresses
+        // the Renaissance tail cut's line when the Renaissance law itself
+        // is off (the cut runs only on the law or when no other law is on);
+        // a Horizon whose engine law is off is cut silently.
+        let comp = |settings: &[(usize, f64)]| obj(vec![("kind", s("compressor")), ("params", params_with(COMPRESSOR_CHANNEL_LAW + 2, settings))]);
+        let fx = arr(vec![
+            obj(vec![("kind", s("horizon")), ("params", params_with(HORIZON_REVISION + 1, &[(HORIZON_REVISION, 1.0)]))]),
+            comp(&[(COMPRESSOR_VOX_LAW, 1.0), (COMPRESSOR_REN_LAW + 2, 1.0)]),
+            comp(&[(COMPRESSOR_API_LAW, 1.0)]),
+            comp(&[(COMPRESSOR_CHANNEL_LAW, 1.0)]),
+            comp(&[(COMPRESSOR_RVOX_TYPE, 1.0)]),
+            comp(&[(COMPRESSOR_RCH_GATE, 1.0)]),
+        ]);
+        let mut root = obj(vec![("mixer", arr(vec![obj(vec![("name", s("Main")), ("effects", fx)])]))]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        assert!(loss_lines(&lost, "Horizon plays its earlier reverb and echo modes").is_empty());
+        assert!(loss_lines(&lost, "Compressor's Renaissance law").is_empty());
+        for prefix in ["Compressor's Vox law", "Compressor's bus law", "Compressor's channel EQ", "Compressor's RVox type", "Compressor's gate"] {
+            let lines = loss_lines(&lost, prefix);
+            assert_eq!(lines.len(), 1, "{prefix}");
+            assert_eq!(lines[0].detail, "#0 \"Main\"", "{prefix}");
+            assert!(lines[0].sound, "{prefix}");
+        }
+        let lens: Vec<usize> = fx_of(&root).iter().map(|e| as_arr(e.get("params").unwrap()).len()).collect();
+        assert_eq!(lens, vec![HORIZON_REVISION, COMPRESSOR_REN_LAW, COMPRESSOR_REN_LAW, COMPRESSOR_REN_LAW, COMPRESSOR_REN_LAW, COMPRESSOR_REN_LAW]);
+    }
+
 }

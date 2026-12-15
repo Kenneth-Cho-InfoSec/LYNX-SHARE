@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use crate::mixer::{Interp, VoiceFilter, filter_coeffs, mix_channel, to_i16};
+use crate::mixer::{Interp, VoiceFilter, filter_active, filter_coeffs, mix_channel, to_i16};
 use crate::module::*;
 use crate::period::{note_to_period, period_to_step};
 
@@ -80,6 +80,10 @@ struct Channel {
     filt_env: i32,
     filt_can_disable: bool,
     filt: VoiceFilter,
+    // Virtual-voice filter state (mixer.c vi->filter.cutoff/resonance):
+    // updated only when process_frequency installs new coefficients.
+    filt_virt_cutoff: i32,
+    filt_virt_res: i32,
     ac: (f32, f32),
     ac_pending: bool,
     fade_fast: bool,
@@ -90,6 +94,15 @@ struct Channel {
     penv_pause: bool,
     fenv_pause: bool,
     macro_active: u8,
+    // IT MIDI macro state (player.c `struct midi_macro`): Zxx sets val,
+    // /xx slides val toward target; execution happens in update_channel.
+    macro_val: f32,
+    macro_target: f32,
+    macro_slide: f32,
+    macro_exec: bool, // TEST(MIDI_MACRO) for this row (Zxx or /xx seen)
+    macro_finalvol: i32, // previous frame's finalvol, for macro 'u'
+    macro_notepan: i32, // previous frame's notepan, for macro 'x'
+    info_finalpan: i32, // previous frame's final pan + 0x80, for macro 'y'
 }
 
 impl Default for Channel {
@@ -104,9 +117,15 @@ impl Default for Channel {
             pending: None, retrig: 0, retrig_count: 0, tremor_on: true,
             loop_row: 0, loop_count: 0, fxt: 0, fxp: 0, mix_arp: 0.0, old_left: 0.0, old_right: 0.0,
             cvol: 64.0, surround: false, rpv: 0, rvv: 0, gvl: 64, filt_cutoff: 255, filt_res: 0, filt_env: 256,
-            filt_can_disable: false, filt: VoiceFilter::default(), ac: (0.0, 0.0), ac_pending: false,
+            // Virtual voice starts bypassed (cutoff 0xff, res 0); C calloc
+            // would give 0, but the first process_frequency install on a
+            // fresh IT note (can_disable) sets the real coefficients
+            // before any mixing, and bypass avoids applying zero coeffs.
+            filt_can_disable: false, filt: VoiceFilter::default(), filt_virt_cutoff: 255, filt_virt_res: 0, ac: (0.0, 0.0), ac_pending: false,
             fade_fast: false, nna_override: None, dct_key: 0, dct_ins: 0,
             venv_pause: false, penv_pause: false, fenv_pause: false, macro_active: 0,
+            macro_val: 0.0, macro_target: 0.0, macro_slide: 0.0, macro_exec: false,
+            macro_finalvol: 0, macro_notepan: 128, info_finalpan: 128,
         }
     }
 }
@@ -277,7 +296,26 @@ impl Player {
         } else {
             (0, 0)
         };
+        // C set_effect_defaults (read_event.c): IT sub-instrument initial
+        // filter cutoff/resonance, when the 0x80 set-flag is present, are
+        // doubled into the channel filter; the filter envelope resets to
+        // 0x100 and a fresh (non-toneporta) note may disable the filter.
+        let (ifc, ifr) = if self.m.format == Format::It {
+            self.m.instruments.get(self.channels[c].ins).map(|i| (i.ifc, i.ifr)).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
         let ch = &mut self.channels[c];
+        if self.m.format == Format::It {
+            if ifc & 0x80 != 0 {
+                ch.filt_cutoff = (ifc - 0x80) * 2;
+            }
+            ch.filt_env = 0x100;
+            if ifr & 0x80 != 0 {
+                ch.filt_res = (ifr - 0x80) * 2;
+            }
+            ch.filt_can_disable = true;
+        }
         ch.gvl = gvl;
         ch.rvv = rvv;
         ch.rpv = rpv;
@@ -313,6 +351,9 @@ impl Player {
         let row = self.row;
         let chn = self.channels.len();
         for c in 0..chn {
+            // C read_event clears per-row channel flags (xc->flags = 0),
+            // including MIDI_MACRO, before the row's effects are read.
+            self.channels[c].macro_exec = false;
             self.channels[c].mix_arp = 0.0;
             self.channels[c].vib_delta = 0.0;
             self.channels[c].trem_delta = 0.0;
@@ -522,6 +563,18 @@ impl Player {
     }
 
     fn stm_effect0(&mut self, c: usize, fxt: u8, fxp: u8) {
+        // IT '/' smooth macro (FX_MACROSMOOTH, effects.c): only while the
+        // current macro value is still a parameterized (SFx) value (<0x80).
+        if fxt == b'/' {
+            if self.m.format == Format::It && self.speed > 0 && self.channels[c].macro_val < 0x80 {
+                let ch = &mut self.channels[c];
+                ch.macro_exec = true;
+                ch.macro_target = fxp as f32;
+                let speed = self.speed as f32;
+                ch.macro_slide = (fxp as f32 - ch.macro_val) / speed;
+            }
+            return;
+        }
         let ch = &mut self.channels[c];
         let letter = match fxt {
             1..=26 => fxt,
@@ -594,6 +647,14 @@ impl Player {
             17 => {
                 ch.retrig = fxp & 15;
             }
+            // Zxx fixed/parameterized macro (FX_MACRO, effects.c)
+            26 => {
+                if self.m.format == Format::It {
+                    ch.macro_exec = true;
+                    ch.macro_val = fxp as f32;
+                    ch.macro_slide = 0.0;
+                }
+            }
             // Y panbrello
             25 => {
                 if fxp >> 4 != 0 {
@@ -648,6 +709,12 @@ impl Player {
                 0xc => ch.cut_tick = (fxp & 15) as i32,
                 0xd => {}
                 0xe => self.pattern_delay = (fxp & 15) as usize,
+                // SFx set active parameterized macro (FX_MACRO_SET)
+                0xf => {
+                    if self.m.format == Format::It {
+                        ch.macro_active = fxp & 15;
+                    }
+                }
                 _ => {}
             },
             // T tempo
@@ -684,6 +751,10 @@ impl Player {
             }
             self.channels[c].delay_tick = -1;
         }
+        // C play_channel: IT MIDI macros update before process_frequency,
+        // regardless of the current voice state, so the filter install in
+        // update_filter below sees this frame's macro effect.
+        self.update_midi_macro(c);
         // retrigger
         let rt = self.channels[c].retrig as usize;
         if rt > 0 && tick > 0 && tick % rt == 0 {
@@ -704,6 +775,8 @@ impl Player {
         }
 
         self.update_envelope(c);
+        self.update_filter(c);
+        self.update_macro_state(c);
 
         // compute mixer step
         let Some(s) = self.channels[c].smp else { return };
@@ -863,6 +936,52 @@ impl Player {
         ch.env_frq = frq_value;
     }
 
+    /// C process_frequency filter section (player.c, IT only via
+    /// QUIRK_FILTER): a filter-type frequency envelope scales the cutoff
+    /// (`cutoff * envelope >> 8`, envelope values >= 0xfe are ignored so
+    /// the last value sticks), and new coefficients are installed only
+    /// when `cutoff < 0xfe || resonance > 0 || can_disable` — the last
+    /// clause lets a fresh note turn the filter off at cutoff 127/res 0
+    /// (OpenMPT filter-reset.it), after which can_disable clears.
+    fn update_filter(&mut self, c: usize) {
+        if self.m.format != Format::It {
+            return;
+        }
+        let fei = self.m.instruments.get(self.channels[c].ins).map(|i| i.fei).unwrap_or_default();
+        // C gates on `f_idx >= 0`; Rust tracks no envelope index, so an
+        // enabled, point-bearing filter envelope is the available proxy.
+        let is_filter_env = fei.flg & ENV_FLT != 0 && fei.flg & ENV_ON != 0 && fei.npt > 0;
+        let rate = self.rate;
+        let (cutoff, res) = {
+            let ch = &mut self.channels[c];
+            if is_filter_env {
+                let frq_envelope = ch.env_frq as i32;
+                if frq_envelope < 0xfe {
+                    ch.filt_env = frq_envelope;
+                }
+            }
+            let mut cutoff = if is_filter_env {
+                ch.filt_cutoff * ch.filt_env >> 8
+            } else {
+                ch.filt_cutoff
+            };
+            if cutoff > 0xff {
+                cutoff = 0xff;
+            }
+            (cutoff, ch.filt_res)
+        };
+        let ch = &mut self.channels[c];
+        if cutoff < 0xfe || res > 0 || ch.filt_can_disable {
+            let (a0, b0, b1) = filter_coeffs(rate, cutoff, res);
+            ch.filt.a0 = a0;
+            ch.filt.b0 = b0;
+            ch.filt.b1 = b1;
+            ch.filt_virt_cutoff = cutoff;
+            ch.filt_virt_res = res;
+            ch.filt_can_disable = false;
+        }
+    }
+
     pub fn play_frame(&mut self) -> i32 {
         if self.tick == 0 {
             self.jump = None;
@@ -927,7 +1046,9 @@ impl Player {
         let mut ac = ch.ac;
         let ac_in = if ch.ac_pending { ac } else { (0.0, 0.0) };
         let mut filt = ch.filt;
-        let use_filt = ch.filt_cutoff < 255 || ch.filt_res > 0;
+        // C: QUIRK_FILTER is IT-only (QUIRKS_IT); the mixer then bypasses
+        // the filter when the virtual voice's cutoff >= 0xfe, res == 0.
+        let use_filt = self.m.format == Format::It && filter_active(ch.filt_virt_cutoff, ch.filt_virt_res);
         let filt_opt = if use_filt { Some(&mut filt) } else { None };
         mix_channel(smp, &mut pos, ch.step, &mut dir, left, right, ch.old_left, ch.old_right, l, r, self.interp, filt_opt, ac_in, &mut ac);
         self.channels[c].pos = pos;

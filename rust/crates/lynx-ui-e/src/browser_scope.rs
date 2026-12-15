@@ -4,7 +4,7 @@
 //! excluded set and the collection store stay data in the host; a folder's being a directory on
 //! disk comes in as a predicate.
 
-use lynx_ui_b::browser::view::{ContentFilter, RootKind};
+use lynx_ui_b::browser::view::{ContentFilter, RootKind, View, PLUGINS_ROOT_ID, PROJECT_ROOT_ID};
 
 use crate::browser_collections::is_plugin_item;
 use crate::browser_places::{category_filter, category_shows_root, tab_filter, tab_shows_root, Category, Tab};
@@ -192,6 +192,81 @@ pub fn search_roots<'a>(input: &ScopeInput<'a>) -> Vec<&'a str> {
     with_merged(input.roots, input.root_also, input.excluded)
 }
 
+/// `BrowserComponent::firstSampleFolder`: where a file dialog for samples should start — FL's
+/// sample packs when FL Studio is installed, else the first folder the user added, else the
+/// Music folder. May not exist (`None`).
+pub fn first_sample_folder<'a>(all_roots: &[Root<'a>], is_directory: impl Fn(&str) -> bool) -> Option<&'a str> {
+    for wanted in [RootKind::FlSamples, RootKind::User, RootKind::Music] {
+        for root in all_roots {
+            if root.kind == wanted && is_directory(root.path) {
+                return Some(root.path);
+            }
+        }
+    }
+    None
+}
+
+/// `BrowserComponent::rootId`: the root's id (its path), empty if `folder` isn't a root.
+pub fn root_id<'a>(folder: &str, all_roots: &[Root<'a>]) -> &'a str {
+    all_roots.iter().find(|r| r.path == folder).map(|r| r.path).unwrap_or("")
+}
+
+/// One row of the "Show folders" window (`BrowserComponent::FolderEntry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub shown: bool,
+    pub user: bool,
+    /// Nothing in it is listed under the content filter.
+    pub empty: bool,
+}
+
+/// `BrowserComponent::folderEntries`: the Current-project and Plugin-database rows first, then
+/// one per root. `merged_groups[i]` is root `i` with its merged folders (`withMerged`), and
+/// `filter_hides` is `filterHides` — a root is empty when every folder of its group is hidden
+/// by the filter (`std::all_of`).
+pub fn folder_entries(
+    view: &View,
+    all_roots: &[Root<'_>],
+    root_names: &[String],
+    merged_groups: &[Vec<&str>],
+    filter_hides: impl Fn(&str) -> bool,
+) -> Vec<FolderEntry> {
+    let mut out = vec![
+        FolderEntry {
+            id: PROJECT_ROOT_ID.to_string(),
+            name: "Current project".to_string(),
+            path: "the project's patterns, channels, samples and history".to_string(),
+            shown: view.shows(PROJECT_ROOT_ID),
+            user: false,
+            empty: false,
+        },
+        FolderEntry {
+            id: PLUGINS_ROOT_ID.to_string(),
+            name: "Plugin database".to_string(),
+            path: "LYNX SHARE's, FL's and your installed plugins".to_string(),
+            shown: view.shows(PLUGINS_ROOT_ID),
+            user: false,
+            empty: false,
+        },
+    ];
+    for (i, root) in all_roots.iter().enumerate() {
+        let fallback = [root.path];
+        let group: &[&str] = merged_groups.get(i).map(|g| g.as_slice()).unwrap_or(&fallback);
+        out.push(FolderEntry {
+            id: root.path.to_string(),
+            name: root_names.get(i).cloned().unwrap_or_default(),
+            path: root.path.to_string(),
+            shown: view.shows(root.path),
+            user: root.kind == RootKind::User,
+            empty: group.iter().all(|f| filter_hides(f)),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +397,45 @@ mod tests {
         // Live's Templates entry adds the user's templates folder
         i.live_category = Category::Templates;
         assert_eq!(search_roots(&i), ["/templates"]);
+    }
+
+    #[test]
+    fn first_sample_folder_prefers_fl_packs_then_user_then_music() {
+        let roots = [
+            Root { path: "/music", kind: RootKind::Music },
+            Root { path: "/mine", kind: RootKind::User },
+            Root { path: "/fl", kind: RootKind::FlSamples },
+        ];
+        // only /mine and /music exist: the user's folder wins over Music
+        assert_eq!(first_sample_folder(&roots, |p| p != "/fl"), Some("/mine"));
+        assert_eq!(first_sample_folder(&roots, |_| true), Some("/fl"));
+        assert_eq!(first_sample_folder(&roots, |p| p == "/music"), Some("/music"));
+        assert_eq!(first_sample_folder(&roots, |_| false), None);
+        assert_eq!(root_id("/mine", &roots), "/mine");
+        assert_eq!(root_id("/elsewhere", &roots), "");
+    }
+
+    #[test]
+    fn folder_entries_put_project_and_plugins_first_and_mark_empty_roots() {
+        let mut view = View::default();
+        view.set_shown(PROJECT_ROOT_ID, false);
+        let roots = [
+            Root { path: "/packs", kind: RootKind::FlSamples },
+            Root { path: "/mine", kind: RootKind::User },
+        ];
+        let names = ["Packs".to_string(), "My sounds".to_string()];
+        // /packs merges /packs/extra; both are hidden by the filter, so the root is empty
+        let merged = [vec!["/packs", "/packs/extra"], vec!["/mine"]];
+        let entries = folder_entries(&view, &roots, &names, &merged, |p| p.starts_with("/packs"));
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].id, PROJECT_ROOT_ID);
+        assert!(!entries[0].shown && !entries[0].empty && !entries[0].user);
+        assert_eq!(entries[1].id, PLUGINS_ROOT_ID);
+        assert!(entries[1].shown);
+        assert_eq!(entries[2].name, "Packs");
+        assert!(entries[2].shown && entries[2].empty && !entries[2].user);
+        assert_eq!(entries[3].id, entries[3].path);
+        assert!(entries[3].user && !entries[3].empty);
     }
 
     #[test]

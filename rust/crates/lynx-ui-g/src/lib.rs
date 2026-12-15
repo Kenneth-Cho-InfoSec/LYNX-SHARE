@@ -16,6 +16,7 @@ pub mod fl_settings;
 pub mod installer;
 pub mod remote_control;
 pub mod settings;
+pub mod settings_options;
 pub mod settings_panel;
 pub mod splash;
 pub mod startup_guard;

@@ -188,12 +188,24 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
 - Boundary: installing an update is Windows installer/process work, and a live session needs the
   GUI, the audio engine and the network; both dispatch as explicit unsupported modes.
 
+### Clip grid pure half (`clip_grid_component.rs`, `src/ui/ClipGridComponent.cpp`)
+
+- drag descriptions and holds, the column map (take lanes / hidden tracks), cell geometry, hover and hint
+  models, the slot / header / scene / live-scene / follow / scene-field menus, grid options and selection
+  bookkeeping;
+- scroll clamping and reveal-selection, the drop cell, the recording scene, cell/hover rectangles, the
+  rectangle select's column clamp, `filesDropped`'s first free scene, and the scene tempo / time-signature
+  field boxes and hits;
+- the two looks' metrics (`LookMetric`, scene-column width) and the waiting launch's blink phase / pulse;
+- the groove menu's "Add a groove" submenu (`addGrooveMenuItems`: the factory bank by folder, then
+  "Import a groove file..."). The JUCE component itself is not ported.
+
 ### Formats
 
 Project import through `lynx-formats`: `.lynx` (the subset above), `.flm`, `.flp`, `.als`,
 `.dawproject`, `.blx`, `.lmms` / `.mmp` / `.mmpz`, `.mod` / `.xm` / `.s3m` / `.it`.
 
-Tests: `cargo test -p lynx-app` -> 75 tests (argument parsing, help/version text, mode
+Tests: `cargo test -p lynx-app` -> 120 tests (argument parsing, help/version text, mode
 dispatch, test profile/test mode, remote-control and event-test flags, hidden-flag recognition,
 updater/live dispatch and live-session state, paths/package/device reports, `.lynx` core round
 trip, sampler/synth/envelopes/LFOs, effects and sends, automation lanes, arrangements/sections/
@@ -207,7 +219,8 @@ project, import errors, RackDoc/bus-head/Misc-level round trips, the C++ playlis
 clip-note rows, the C++ clip-grid shape, ALSA enumeration parsers, a real remote-control
 handshake + status over the loopback socket with its discovery record, crash-handler install
 into a temp folder, and the updater's result file; the sample-path package plan / resolve and
-the C++ command-line file cases from `tests/SafetyTests118.inc`).
+the C++ command-line file cases from `tests/SafetyTests118.inc`; the clip-grid geometry, scroll/reveal,
+cell rectangles, scene fields, look metrics/pulse, menus (incl. Add-a-groove) and selection).
 
 ## Remaining
 

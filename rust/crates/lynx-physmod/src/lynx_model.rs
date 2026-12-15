@@ -8,9 +8,11 @@
 
 use std::sync::OnceLock;
 
-use lynx_dsp::physmod::modal_bank::{modal_energy, run_modes, ModalBank};
+use lynx_dsp::physmod::modal_bank::modal_energy;
 
-pub use lynx_dsp::physmod::modal_bank::{LANE_GROUP, MAX_BLOCK, MAX_MODES};
+pub use lynx_dsp::physmod::modal_bank::{
+    modes_use_avx, run_modes, run_modes_baseline, ModalBank, LANE_GROUP, MAX_BLOCK, MAX_MODES,
+};
 
 use crate::tables;
 
@@ -932,6 +934,14 @@ pub fn param_name(index: usize) -> &'static str {
 }
 
 fn fixed(v: f64, decimals: usize) -> String {
+    // the C++ formats with snprintf "%.*f": non-finite values print as
+    // lower-case `inf` / `nan` there, where Rust would print `inf` / `NaN`
+    if v.is_nan() {
+        return if v.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-inf" } else { "inf" }.to_string();
+    }
     format!("{:.*}", decimals, v)
 }
 
@@ -1696,6 +1706,31 @@ mod tests {
                 48, 27, 69, 55, 34, 62, 41, 0, 21, 49, 42, 91, 56, 7, 35, 63, 84, 28, 14, 70, 77
             ]
         );
+    }
+
+    #[test]
+    fn param_text_matches_snprintf_edges() {
+        use super::p::*;
+        assert_eq!(param_text(HARDNESS, 0.5), "50 %");
+        assert_eq!(param_text(MOTOR, 0.0), "Off");
+        assert_eq!(param_text(MOTOR, 5.5), "5.5 Hz");
+        assert_eq!(param_text(RELEASE, 1.0), "Ring");
+        assert_eq!(param_text(RELEASE, 0.0), "30 ms");
+        assert_eq!(param_text(TONE, 0.25), "+25 %");
+        assert_eq!(param_text(TONE, -0.25), "-25 %");
+        assert_eq!(param_text(VOLUME, 3.0), "+3.0 dB");
+        assert_eq!(param_text(VOLUME, -6.0), "-6.0 dB");
+        assert_eq!(param_text(NOISE, -40.0), "Off");
+        assert_eq!(param_text(NOISE, 12.0), "+12.0 dB");
+        assert_eq!(param_text(MODEL, 4.0), "Tubular Bells");
+        assert_eq!(param_text(MODEL, 99.0), "Kalimba");
+        // snprintf "%.*f" spellings for non-finite values (the C++ `fixed`)
+        assert_eq!(param_text(HARDNESS, f64::NAN), "nan %");
+        assert_eq!(param_text(VOLUME, f64::INFINITY), "+inf dB");
+        assert_eq!(param_text(VOLUME, f64::NEG_INFINITY), "-inf dB");
+        assert_eq!(param_text(MOTOR, f64::NAN), "nan Hz");
+        assert_eq!(param_text(RELEASE, f64::NAN), "nan s");
+        assert_eq!(param_text(TONE, f64::NAN), "nan %");
     }
 
     #[test]

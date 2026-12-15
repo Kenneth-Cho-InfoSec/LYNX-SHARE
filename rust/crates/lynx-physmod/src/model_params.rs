@@ -85,14 +85,17 @@ pub fn raw_value(channel: &ChannelDef, index: i32) -> Option<f32> {
     (t.get)(channel, p)
 }
 
-/// `lynx::modelparams::setRawValue`.
+/// `lynx::modelparams::setRawValue`: the value is stored through the
+/// parameter's normalised round trip (`p->raw (p->normalised (raw))` in the
+/// C++), so it is clamped to the parameter's range and stepped parameters
+/// (the Model selector) snap to their step.
 pub fn set_raw_value(channel: &mut ChannelDef, index: i32, raw: f32) -> bool {
     let Some(t) = table_of(channel.instrument) else { return false };
     let Some(p) = find_engine_param(t.params, index) else { return false };
     if !raw.is_finite() {
         return false;
     }
-    (t.set)(channel, p, raw)
+    (t.set)(channel, p, p.raw(p.normalised(raw)))
 }
 
 /// `lynx::modelparams::value01`: 0…1 over the parameter's range.
@@ -102,10 +105,71 @@ pub fn value01(channel: &ChannelDef, index: i32) -> Option<f32> {
     Some(p.normalised((t.get)(channel, p)?))
 }
 
-/// `lynx::modelparams::setValue01`.
+/// `lynx::modelparams::setValue01`: a non-finite value is refused (the C++
+/// checks `std::isfinite (value)`), and the raw value goes through
+/// [`set_raw_value`]'s round trip, as the C++ does.
 pub fn set_value01(channel: &mut ChannelDef, index: i32, value: f32) -> bool {
-    let Some(t) = table_of(channel.instrument) else { return false };
-    let Some(p) = find_engine_param(t.params, index) else { return false };
-    let raw = p.raw(value);
-    (t.set)(channel, p, raw)
+    let Some(p) = find(channel.instrument, index) else { return false };
+    if !value.is_finite() {
+        return false;
+    }
+    set_raw_value(channel, index, p.raw(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lynx_model as lm;
+
+    fn channel() -> ChannelDef {
+        let mut c = ChannelDef::default();
+        c.instrument = InstrumentKind::LynxModel;
+        c.model_params = lm::preset(lm::model::MARIMBA);
+        c
+    }
+
+    #[test]
+    fn set_raw_value_clamps_and_snaps_like_cpp() {
+        let mut c = channel();
+        // Volume is -40..+6 dB: an out-of-range raw value is clamped to the range.
+        assert!(set_raw_value(&mut c, lm::p::VOLUME as i32, 100.0));
+        assert_eq!(raw_value(&c, lm::p::VOLUME as i32), Some(6.0));
+        assert!(set_raw_value(&mut c, lm::p::VOLUME as i32, -100.0));
+        assert_eq!(raw_value(&c, lm::p::VOLUME as i32), Some(-40.0));
+        // Model is stepped: the stored value snaps to the nearest model.
+        assert!(set_raw_value(&mut c, lm::p::MODEL as i32, 2.6));
+        assert_eq!(raw_value(&c, lm::p::MODEL as i32), Some(3.0));
+        assert!(set_raw_value(&mut c, lm::p::MODEL as i32, 2.4));
+        assert_eq!(raw_value(&c, lm::p::MODEL as i32), Some(2.0));
+        assert!(set_raw_value(&mut c, lm::p::MODEL as i32, -3.0));
+        assert_eq!(raw_value(&c, lm::p::MODEL as i32), Some(0.0));
+        // a non-finite raw value is refused and leaves the state alone
+        let before = c.model_params.clone();
+        assert!(!set_raw_value(&mut c, lm::p::VOLUME as i32, f32::NAN));
+        assert!(!set_raw_value(&mut c, lm::p::VOLUME as i32, f32::INFINITY));
+        assert_eq!(c.model_params, before);
+    }
+
+    #[test]
+    fn set_value01_rejects_non_finite_and_round_trips() {
+        let mut c = channel();
+        let before = c.model_params.clone();
+        assert!(!set_value01(&mut c, lm::p::HARDNESS as i32, f32::NAN));
+        assert!(!set_value01(&mut c, lm::p::HARDNESS as i32, f32::INFINITY));
+        assert!(!set_value01(&mut c, lm::p::HARDNESS as i32, f32::NEG_INFINITY));
+        assert_eq!(c.model_params, before);
+        // 0.5 of the Model range is raw 2.5, which the stepped round trip snaps to 3
+        assert!(set_value01(&mut c, lm::p::MODEL as i32, 0.5));
+        assert_eq!(raw_value(&c, lm::p::MODEL as i32), Some(3.0));
+        // out-of-range normalised values clamp through EngineParam::raw
+        assert!(set_value01(&mut c, lm::p::HARDNESS as i32, 2.0));
+        assert_eq!(raw_value(&c, lm::p::HARDNESS as i32), Some(1.0));
+        assert!(set_value01(&mut c, lm::p::HARDNESS as i32, -1.0));
+        assert_eq!(raw_value(&c, lm::p::HARDNESS as i32), Some(0.0));
+        // an unknown index is refused by both entry points
+        assert!(!set_raw_value(&mut c, lm::PARAM_COUNT as i32, 0.0));
+        assert!(!set_value01(&mut c, -1, 0.0));
+        assert_eq!(raw_value(&c, lm::PARAM_COUNT as i32), None);
+        assert_eq!(value01(&c, -1), None);
+    }
 }

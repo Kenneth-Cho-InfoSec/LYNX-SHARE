@@ -67,6 +67,16 @@
   Repeated names (EQ's two "Mid") return the first, as C++ `paramNamed` does.
 - `src/core/BankStates.{h,cpp}` -> `src/bankstates.rs` (the drum / physical
   model preset-bank states and `channelFor`).
+- `src/core/EngineLayouts.{h,cpp}` -> `src/enginelayouts.rs`: the named
+  public builders (`keplerLayout`, `keplerExoLayout`, `sawerLayout`,
+  `transistorBassLayout`, `transistorBassMobileLayout`, `beepMapLayout`,
+  `granulizerLayout`, `waspLayout`) that `instrumentLayout` serves and the
+  C++ tests call by name. The tables are the captured layout data (see
+  below); `transistorBassMobileLayout`'s `erase_if` derivation from the
+  desktop page is ported as logic and checked against the captured FLM
+  layout. Also fixed here: `synthGroupLayout` serves Harmor (its switch has
+  the case) although `synthGroupLayoutKinds` omits it — `pluginlayout::
+  synth_group_layout` now matches.
 
 ## Audit of the Plugin*/Bank*/Preset*/NativeData*/FlPluginDb* group
 
@@ -142,6 +152,11 @@ are committed Rust source.
   must be idempotent, and the per-effect FNV-1a hash must equal the C++
   `stateparams::Table` dumper's (recomputed from `liblynx_core.a`).
 - `tests/generated_only.rs`: the generated-page switch in isolation.
+- `tests/enginelayouts.rs`: `EngineLayouts` adapted from
+  `tests/Design168qTests.inc` (`design168q_layouts_name_real_parameters`:
+  exact FL name/dimensions, C++ control-count floors, page bounds, parity
+  with `instrumentLayout`; the mobile erase and the Wasp placeholder), plus
+  `synthGroupLayout(Harmor)` served but unlisted.
 - `tests/layout_checksums.rs`: FNV-1a checksums of every effect, instrument and
   special layout against the values computed from the C++ reference dump.
 - `tests/state_registry.rs`: one test per `EffectKind` (156 in `lynx-core`

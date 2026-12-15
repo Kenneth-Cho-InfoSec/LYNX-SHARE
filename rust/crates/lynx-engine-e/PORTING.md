@@ -63,7 +63,16 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   (clear or set the Browser range; reuses `lynx-engine-d`'s `browser_range`). The held-key state is
   `HeldKeys`: per-channel press/release counts (saturating at 255), the 128-bit held mask, the merged
   `held_input_keys`, one channel's `held_input_key_bits` and the last hit key. Rest of `AudioEngine`
-  remains partial.
+  remains partial. Also ported from `AudioEngine.cpp`'s file-scope helpers: `embedded_sample_file_name`
+  (the `<name>-<hash><ext>` an embedded sample is saved under — audio extension kept, `.wave` -> `.wav`,
+  an earlier `-<8 lowercase hex>` and a type before it stripped so one export -> import cycle keeps one
+  hash), `save_embedded_once` (reuse by exact bytes, else a sibling named by the full `cache_check::hash`
+  with `report_rebuilt` logged, written through `lynx-engine-d`'s `safe_write`), `remote_fresh_targets`
+  (channel/effect instance ids a remote transaction's staged song adds), `song_sample_paths` (the
+  decode list: kind-filtered channel samples, all zone paths, effect sample paths, deduplicated — not
+  `lynx-engine-d`'s export list of the same name), and `RecordingSettings` with `parse_recording_settings`
+  / `recording_settings_text` for `recording.txt` (the C++ clamps; a tab-less `measured=` line stores 0
+  under the empty setup key, as JUCE's `from/upToFirstOccurrenceOf(..., false)` reads it).
 - `device_loss.rs` — `src/core/DeviceLoss.h`: `Device`, `Watch` (`update` / `reopened`, the user-choice and
   came-back-by-itself cases) and the reopen retry policy of `AudioEngine::watchAudioDevice` (one try every
   2 s, given up after 10). Tests for the lost / reopen / user-choice sequences and the retry.
@@ -71,11 +80,18 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   device-list state (`midiDeviceListVersion`, `lastMidiPorts`, the "first list gives no hint" rule) from
   `AudioEngine::enableAllMidiInputs`. Tests from `tests/Small190ghTests.inc` (open / close / reopen by name,
   gone listed once, the version + hint sequence of `MidiHotplugSelfTest`).
-- `media_pack.rs` — the read side of `engine/MediaPack.{h,cpp}`: `is_pack`, the PCM WAV layout parser
-  (`layout_of`, integer 16/24-bit, 1..8 channels, WAVE_FORMAT_EXTENSIBLE) and `unpack` (decodes the FLAC
-  payload via `lynx-codecs` and writes native samples back into the original WAV bytes). Tests: layout
-  parsing, magic detection, bad-pack rejection, and a byte-identical unpack roundtrip built from a real
-  FLAC fixture.
+- `media_pack.rs` — `engine/MediaPack.{h,cpp}` in full: `is_pack`, the PCM WAV layout parser
+  (`layout_of`, integer 16/24-bit, 1..8 channels, WAVE_FORMAT_EXTENSIBLE), `unpack` (decodes the FLAC
+  payload via `lynx-codecs` and writes native samples back into the original WAV bytes) and `pack`
+  (`pack_bytes` / `pack_file`): a minimal FLAC encoder in this module (fixed predictors orders 0-4 with a
+  searched Rice parameter, verbatim subframes when smaller; independent channels, one Rice partition,
+  STREAMINFO MD5 left zero/unset — no LPC or stereo decorrelation, so packs are larger than libFLAC
+  level 5 but lossless), kept only at >=10% smaller and when it unpacks byte-identical, with the C++
+  file gates (256 KiB minimum, 4 GiB maximum, `.wav` name) in `pack_file`. Tests: layout parsing, magic
+  detection, bad-pack rejection, a byte-identical unpack roundtrip built from a real FLAC fixture, the
+  `LiveTest.cpp` pack cases (s16 mono and s24 stereo sines pack; noise and float do not; a damaged pack
+  is refused), encoder roundtrips at both depths (extremes, constants, silence, multi-block), and the
+  file gates.
 - `audio_check.rs` — `core/AudioCheck.{h,cpp}`: the first-start audio check verdict (no device / not
   reached / reached but not heard / works, the -40 dBFS peak threshold) and the ordered alternatives to try
   (other devices of the same type first, then other driver types in the system's order). Tests from
@@ -103,8 +119,9 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   machine (started / done / taken / quick init / report / bounded wait that marks a driver hung). The DLL,
   COM and ASIO driver are behind `AsioFactory` / `AsioType` / `AsioDevice`.
 
-Tests: `cargo test -p lynx-engine-e` → 105 in the library + 9 integration
-(`tests/audio_device_end_to_end.rs`, `tests/audio_engine_end_to_end.rs`, `tests/midi_end_to_end.rs`) = 114 passing.
+Tests: `cargo test -p lynx-engine-e` → 119 in the library + 9 integration
+(`tests/audio_device_end_to_end.rs`, `tests/audio_engine_end_to_end.rs`, `tests/midi_end_to_end.rs`) = 128 passing
+(the library count also includes the `media_pack` pack-side tests ported alongside).
 
 ## Remaining
 
@@ -112,14 +129,10 @@ Tests: `cargo test -p lynx-engine-e` → 105 in the library + 9 integration
   are ported (render-ahead itself is in `lynx-engine`). The rest (the audio graph, the callback's rendering
   and recording, the take pipeline, project / plugin handling, and the session recording side) needs the
   whole engine and the many other crates it drives; it is not in this crate.
-- `MediaPack.{h,cpp}`: `pack` (FLAC encoding) is not ported — no FLAC encoder in the workspace. The
-  read side (`is_pack` / layout / `unpack`) is ported in `media_pack.rs`.
 - `SampleLibrary.{h,cpp}`: NCW decodes here through `lynx-formats-d`; M4A/AAC only decode when a
   `SystemAudioDecoder` is supplied (the app's system decoder, none on Linux) and `.speech` has no decoder in
   the tree. Decoded samples are still held in RAM: the disk cache avoids decoding, but `SampleData` has no
   memory-mapped variant, so the C++'s mapped playback is not reproduced.
-- `CacheCheck`'s SoundFont-index test: `core/SoundFontIndex` does not exist in the Rust tree, so it is not
-  ported.
 - `PipeWireDevice.cpp` stream / registry callbacks and `DllAsioDevice.cpp` COM / ASIO: real driver bodies.
   PipeWire's version / daemon probe is done; the stream creation and the registry listener are a much larger
   unsafe surface. ASIO is Windows-only: the `x86_64-pc-windows-gnu` target is installed, but the ASIO SDK's

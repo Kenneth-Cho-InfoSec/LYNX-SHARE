@@ -431,6 +431,10 @@ fn decode_frame(b: &mut Bits, info: &StreamInfo, out: &mut [Vec<i64>], corrupt: 
         8..=15 => 256 << (block_code - 8),
         _ => return None,
     };
+    // 15 is reserved (dr_flac's table has no rate for it either)
+    if rate_code == 15 {
+        return None;
+    }
     match rate_code {
         12 => {
             b.read(8)?;
@@ -440,6 +444,8 @@ fn decode_frame(b: &mut Bits, info: &StreamInfo, out: &mut [Vec<i64>], corrupt: 
         }
         _ => {}
     }
+    // (dr_flac's bits-per-sample table: 3 and 7 are reserved; a 32-bit stream says so in
+    // STREAMINFO and uses code 0 here)
     let bits = match size_code {
         0 => info.bits,
         1 => 8,
@@ -447,7 +453,6 @@ fn decode_frame(b: &mut Bits, info: &StreamInfo, out: &mut [Vec<i64>], corrupt: 
         4 => 16,
         5 => 20,
         6 => 24,
-        7 => 32,
         _ => return None,
     };
     let _ = blocking;
@@ -690,6 +695,64 @@ mod tests {
             include_bytes!("../tests/fixtures/tone24.flac"),
             include_bytes!("../tests/fixtures/tone24.wav"),
         );
+    }
+
+    // ffmpeg-made fixtures (distinct sine per channel): the format's channel count runs to
+    // 8 in STREAMINFO's 3 bits, independent per-channel subframes above two channels.
+    #[test]
+    fn decodes_six_channel_24_bit() {
+        round_trip(
+            include_bytes!("../tests/fixtures/multi6_24.flac"),
+            include_bytes!("../tests/fixtures/multi6_24.wav"),
+        );
+    }
+
+    #[test]
+    fn decodes_eight_channels() {
+        round_trip(
+            include_bytes!("../tests/fixtures/eight.flac"),
+            include_bytes!("../tests/fixtures/eight_ref.wav"),
+        );
+    }
+
+    // A 20-bit STREAMINFO stream (frame code 0 = the stream's depth): an odd depth no encoder
+    // here writes, so the fixture is a hand-built verbatim frame (CRC-8/16 and the STREAMINFO
+    // MD5 over 3-byte samples computed around it); ffmpeg decodes it as 20-bit too.
+    #[test]
+    fn decodes_20_bit_streaminfo_depth() {
+        let flac = include_bytes!("../tests/fixtures/tone20.flac");
+        let (_bits, _channels, expected) = wav_pcm(include_bytes!("../tests/fixtures/tone20_ref.wav"));
+        let d = decode(flac).expect("decodes");
+        assert_eq!(d.bits_per_sample, 20);
+        assert_eq!(d.num_channels(), 1);
+        assert_eq!(d.frames(), expected[0].len());
+        for i in 0..expected[0].len() {
+            assert!((d.channels[0][i] - expected[0][i]).abs() <= 1.0 / (1i64 << 19) as f32, "frame {i}");
+        }
+    }
+
+    // Reserved frame-header codes are refused (dr_flac's tables): sample-rate code 15 and
+    // bits-per-sample codes 3 and 7.
+    #[test]
+    fn refuses_reserved_frame_header_codes() {
+        let full = include_bytes!("../tests/fixtures/tone20.flac");
+        let frame = first_frame(full);
+        let reseal = |v: &mut Vec<u8>| {
+            // the CRC-8 sits after sync(2) blocksize/rate(1) assignment/bps(1) and the coded
+            // frame number (1 byte here: 0)
+            let crc_at = frame + 5;
+            v[crc_at] = crc8(&v[frame..crc_at]);
+        };
+        // bits-per-sample code 7 (byte 3, bits 3..1)
+        let mut v = full.to_vec();
+        v[frame + 3] = (v[frame + 3] & 0xF1) | (7 << 1);
+        reseal(&mut v);
+        assert!(decode(&v).is_none(), "bps code 7 is reserved");
+        // sample-rate code 15 (byte 2, low nibble)
+        let mut v = full.to_vec();
+        v[frame + 2] = (v[frame + 2] & 0xF0) | 15;
+        reseal(&mut v);
+        assert!(decode(&v).is_none(), "rate code 15 is reserved");
     }
 
     #[test]

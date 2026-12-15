@@ -7,8 +7,13 @@
 //! writes them back into an exported XML, keyed by the clip's sample path, and can apply them to a `SamplerSettings`
 //! (Live's mode mapping and offline-transposition rule, as in the C++ import). It belongs in `lynx-formats` once
 //! that crate carries the fields (only this crate may be edited here).
+//!
+//! The clip's warp markers (`WarpMarkers`/`WarpMarker` SecTime/BeatTime) are the same stopgap: formats does not
+//! carry them either, so `read_warp_markers` / `write_warp_markers` move them between the XML and a channel's
+//! `warp` points, and `export_warp_points` is the C++ export's point list (`src/core/AlsExport.cpp`).
 
-use lynx_core::song::{SamplerSettings, StretchMethod, WarpModeSettings};
+use lynx_core::song::{SamplerSettings, StretchMethod, WarpModeSettings, WarpPoint};
+use lynx_engine::time_stretch::{stretch_map_output, warp_stretch_map};
 use lynx_formats::xml::{Document, Element};
 
 /// One audio clip's warp mode as Live's XML has it.
@@ -174,4 +179,139 @@ pub fn apply(s: &mut SamplerSettings, f: &WarpModeFields) -> f32 {
     } else {
         transpose
     }
+}
+
+/// Every audio clip's warp markers (`WarpMarkers`/`WarpMarker` SecTime/BeatTime), keyed by sample path, in clip
+/// order, each clip's markers sorted by (seconds, beats) as the C++ import sorts them. A clip with no markers
+/// reads as an empty list.
+pub fn read_warp_markers(xml: &str) -> Vec<(String, Vec<WarpPoint>)> {
+    let mut doc = Document::default();
+    if doc.parse(xml.to_string()).is_err() {
+        return Vec::new();
+    }
+    let Some(root) = doc.root() else {
+        return Vec::new();
+    };
+    let mut clips = Vec::new();
+    audio_clips(root, &mut clips);
+    let mut out = Vec::new();
+    for clip in clips {
+        let path = clip_path(&clip);
+        let mut marks: Vec<WarpPoint> = Vec::new();
+        if let Some(markers) = clip.find("WarpMarkers") {
+            for m in markers.children("WarpMarker") {
+                let num = |attr: &str| m.attr(attr).trim().parse::<f64>().unwrap_or(0.0);
+                marks.push(WarpPoint { seconds: num("SecTime"), beats: num("BeatTime") });
+            }
+        }
+        marks.sort_by(|a, b| a.seconds.partial_cmp(&b.seconds).unwrap_or(std::cmp::Ordering::Equal).then(a.beats.partial_cmp(&b.beats).unwrap_or(std::cmp::Ordering::Equal)));
+        out.push((path, marks));
+    }
+    out
+}
+
+fn warp_markers_xml(points: &[WarpPoint]) -> String {
+    let mut s = String::from("<WarpMarkers>");
+    for (k, p) in points.iter().enumerate() {
+        s += &format!("<WarpMarker Id=\"{k}\" SecTime=\"{}\" BeatTime=\"{}\" />", p.seconds, p.beats);
+    }
+    s += "</WarpMarkers>";
+    s
+}
+
+/// The XML with each clip's warp markers written into its `AudioClip` (matched by sample path, first match wins):
+/// an existing `WarpMarkers` element is replaced, otherwise one is appended at the clip's end. Clips whose path is
+/// not in `markers` are left alone; an empty point list writes an empty element.
+pub fn write_warp_markers(xml: &str, markers: &[(String, &[WarpPoint])]) -> String {
+    // (share the clip walk with `write` by rebuilding with the same path matching)
+    let mut out = String::with_capacity(xml.len() + markers.len() * 128);
+    let mut rest = xml;
+    let mut used = vec![false; markers.len()];
+    while let Some(open) = rest.find("<AudioClip") {
+        let (before, from_open) = rest.split_at(open);
+        out.push_str(before);
+        let Some(tag_end) = from_open.find('>') else {
+            out.push_str(from_open);
+            return out;
+        };
+        let (open_tag, after) = from_open.split_at(tag_end + 1);
+        out.push_str(open_tag);
+        let Some(close) = after.find("</AudioClip>") else {
+            out.push_str(after);
+            return out;
+        };
+        let (body, rest_part) = after.split_at(close);
+        rest = &rest_part["</AudioClip>".len()..];
+        let mut doc = Document::default();
+        let path = doc
+            .parse(open_tag.to_string() + body + "</AudioClip>")
+            .ok()
+            .and_then(|_| doc.root())
+            .map(|root| {
+                let mut clips = Vec::new();
+                audio_clips(root, &mut clips);
+                clips.first().map(clip_path).unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let found = markers.iter().enumerate().position(|(k, (p, _))| !used[k] && *p == path);
+        let mut body = body.to_string();
+        if let Some(k) = found {
+            used[k] = true;
+            let replacement = warp_markers_xml(markers[k].1);
+            if let Some(start) = body.find("<WarpMarkers") {
+                if let Some(end) = body[start..].find("</WarpMarkers>") {
+                    body.replace_range(start..start + end + "</WarpMarkers>".len(), &replacement);
+                } else if let Some(end) = body[start..].find("/>") {
+                    body.replace_range(start..start + end + 2, &replacement);
+                } else {
+                    body.push_str(&replacement);
+                }
+            } else {
+                body.push_str(&replacement);
+            }
+        }
+        out.push_str(&body);
+        out.push_str("</AudioClip>");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The export's warp-marker points for a channel (`src/core/AlsExport.cpp`): the file's start and end, and in
+/// between the channel's warp markers when they bend the tempo, each at its content beat (the file spans
+/// `stretch_beats \u00b7 clip_stretch`). `seconds` is the file's length (0 or less: a 1 s span at the song tempo).
+pub fn export_warp_points(s: &SamplerSettings, seconds: f64, bpm: f64, clip_stretch: f64) -> Vec<WarpPoint> {
+    let span_seconds = if seconds > 0.0 { seconds } else { 1.0 };
+    let beats_per_second = (if s.keep_pitch && s.stretch_beats > 0.0 && seconds > 0.0 {
+        s.stretch_beats as f64 / seconds
+    } else {
+        bpm / 60.0
+    }) * clip_stretch;
+    let mut points = vec![
+        WarpPoint { seconds: 0.0, beats: 0.0 },
+        WarpPoint { seconds: span_seconds, beats: span_seconds * beats_per_second },
+    ];
+    if !(s.keep_pitch && s.stretch_beats > 0.0 && seconds > 0.0) || warp_stretch_map(&s.warp, seconds * 1000.0, 1000.0, s.stretch_beats as f64 * 1000.0).is_empty() {
+        return points;
+    }
+    let mut beats_of: Vec<(f64, f64)> = Vec::new();
+    for w in &s.warp {
+        if beats_of.last().is_none_or(|last: &(f64, f64)| w.seconds > last.0 + 1.0e-9 && w.beats > last.1 + 1.0e-9) {
+            beats_of.push((w.seconds, w.beats));
+        }
+    }
+    let b0 = stretch_map_output(&beats_of, 0.0);
+    let b1 = stretch_map_output(&beats_of, seconds);
+    if !(b1 > b0) {
+        return points;
+    }
+    let scale = s.stretch_beats as f64 * clip_stretch / (b1 - b0);
+    points = vec![WarpPoint { seconds: 0.0, beats: 0.0 }];
+    for (sec, beat) in &beats_of {
+        if *sec > 1.0e-6 && *sec < seconds - 1.0e-6 {
+            points.push(WarpPoint { seconds: *sec, beats: (beat - b0) * scale });
+        }
+    }
+    points.push(WarpPoint { seconds, beats: (b1 - b0) * scale });
+    points
 }

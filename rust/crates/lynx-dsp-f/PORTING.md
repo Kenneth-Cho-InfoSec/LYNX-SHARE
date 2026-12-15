@@ -110,6 +110,9 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
 - Tests: the curves' shape and clamping, odd symmetry, bounded output and the dry path; the Fast
   Dist state/parameter round-trip, level-law pins, gains law (defaults fully wet, mix 0 fully dry)
   and `process` identity/oddness at both kernels.
+- The `FastDistEffect` mixer wrapper (`make()`): slot parameters in, the live or render kernel per
+  the explicit `render_kernel` flag (the C++ reads the global `offlineRendering()` per block).
+  Test: the C++ test's live/render goldens through the wrapper.
 
 ### `drumaxx` (`Drumaxx.{h,cpp}`)
 
@@ -159,7 +162,9 @@ Live's engine sits behind its `Instrument` wrapper and LynxDrums' behind `DrumIn
 
 - `bass_pulse_cycles`, `falling_saw`, `saw_cycle`, `bass_string`, `guitar_pick`, `guitar_chord`,
   `glide_lengths`, `triangle_cycle`, `white_noise16`, `noise_layer` and `toxic_harmonic`, with the
-  level constants of `NativeData.h`. FL-install locating (`set_factory_data` / `factory_data` /
+  level constants of `NativeData.h`. The own-set registry is the full `ownSets` table of
+  `NativeData.cpp` (13 engines, all revision 1; `OWN_SETS` / `has_own_set` / `own_path` /
+  `own_revision`). FL-install locating (`set_factory_data` / `factory_data` /
   `locate` of `NativeData.cpp`): a path that does not exist is matched from `Plugins\Fruity\` under
   the installation, names ignoring case, and never outside it. Tests port the C++
   `noflnatives190rh_transistor_bass_pulse_cycles` checks (zero mean, RMS band, longest first), pin
@@ -168,14 +173,34 @@ Live's engine sits behind its `Instrument` wrapper and LynxDrums' behind `DrumIn
   missing name, a path outside the installation, no installation). `gms_wave` stays in
   `lynx-editors`.
 
+### `flangus_fast_dist` (`flangusfx` + `flangerfx` of `FlangusFastDist.cpp`)
+
+- Fruity Flangus: eight raw controls (order/depth/speed/delay/spread/cross/dry/wet), `parse`
+  (no version word), `to_params` / `from_params`, `param_name` / `param_text` (power-law
+  milliseconds, percent, signed dB with FL's `-+0.0 dB` at raw −128), `control_gain` (L11 law with
+  FL's sign rule), and the engine: voice set-up (spread factors, per-voice swept-delay law,
+  gain normalisation, framework gain ramps in 512-frame blocks), `prepare` / `set_param` /
+  `load` / `set_rate` / `set_block_size` / `flush`, and the interleaved render. The C++ voices run
+  on the x87 in 80-bit `long double` (truncated index); here `f64` — the documented approximation
+  `host_shaper` uses, absorbed by the C++ test's non-x86 tolerance (2e-4).
+- Fruity Flanger: twelve raw controls, `parse` (version word 1; ≥2 rejected, negative accepted),
+  `to_params` / `from_params`, `param_name` / `param_text` (law milliseconds/Hz, phase degrees,
+  on/off), `law`, and the engine: LFO shape table (triangle+sine blend, difference table, the
+  fixed-point phase accumulator), modulated stereo delay lines with damp/feedback/dry/wet/cross,
+  `prepare` / `set_param` / `load` / `enable`.
+- The mixer wrappers (`FlangusEffect` / `FlangerEffect`, `make()`): slot parameters fed through
+  `set_param` in control order when changed, Flangus flushing once after prepare/reset, renders
+  in FL's 512-frame engine calls.
+- Tests port the C++ `fruity_fast_dist_flangus_flanger` test (`tests/tests.cpp`): all three
+  Flangus states and both Flanger states at their golden samples (file-render Fast Dist goldens
+  ride along in `host_shaper`), the state→slot→wrapper render of Flanger's import state at
+  48 kHz, and Flangus's wrapper sounding (`l[2000] != 0`, the C++ check), plus parse/version,
+  parameter round-trips, text/gain pins, silence and flush/enable reset laws.
+
 ## Remaining work
 
 - LYNX's own BassDrum table / noise set and DrumSynth waves (`NativeData`) are implemented as the
   deterministic fallback in `native_data.rs` (not FL's installation data). A fuller bundled-data
   story (if ever needed) would live behind the file provider.
-- The Flangus and Flanger engines of `FlangusFastDist.cpp` are not ported here (`lynx-dsp-c`'s
-  `DistructorFx` lists the TU); only `hostShaper` and Fast Dist's control half live in this crate.
 
-`cargo test -p lynx-dsp-f`: 84 unit tests + 1 doc test (green).
-The shared working tree is currently blocked by concurrent edits in other crates (`lynx-dsp-e` at the
-last run), which are outside this crate.
+`cargo test -p lynx-dsp-f`: 92 unit tests + 1 doc test (green).

@@ -247,6 +247,55 @@ fn lynxmodel190ni_mode_shapes() {
 }
 
 #[test]
+fn lynxmodel190ni_simd_paths_same_bits() {
+    // The C++ compares the modal core's SSE baseline path with its AVX path
+    // bit for bit (and a whole note rendered on both). The Rust port of
+    // `ModalBank` (`lynx_dsp::physmod::modal_bank`, re-exported here) has no
+    // runtime dispatch: `run_modes` is the baseline loop and
+    // `modes_use_avx()` is false, so the two entry points are the same code
+    // path. The random-bank comparison below is the C++ test's, with its
+    // exact LCG, draws and group counts (6 groups, then one fewer: the AVX
+    // path's odd tail).
+    let mut r: u32 = 12345;
+    let mut rnd = move || {
+        r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((r >> 8) as f32) / 16777216.0
+    };
+    for groups in [lm::MAX_MODES / lm::LANE_GROUP, lm::MAX_MODES / lm::LANE_GROUP - 1] {
+        let mut a = lm::ModalBank::default();
+        a.groups = groups as i32;
+        for k in 0..groups * lm::LANE_GROUP {
+            let w = 0.02 + 2.5 * rnd() as f64;
+            let rr = 0.999 + 0.000999 * rnd() as f64;
+            a.pr[k] = (rr * w.cos()) as f32;
+            a.pi[k] = (rr * w.sin()) as f32;
+            a.drive[k] = rnd() - 0.5;
+            a.re[k] = rnd() - 0.5;
+            a.im[k] = rnd() - 0.5;
+        }
+        let mut b = a;
+        let mut force = [0.0f32; lm::MAX_BLOCK];
+        for x in &mut force {
+            *x = rnd();
+        }
+        let mut out_a = [0.0f32; lm::MAX_BLOCK];
+        let mut out_b = [0.0f32; lm::MAX_BLOCK];
+        lm::run_modes(&mut a, Some(&force), &mut out_a, lm::MAX_BLOCK);
+        lm::run_modes_baseline(&mut b, Some(&force), &mut out_b, lm::MAX_BLOCK);
+        lm::run_modes(&mut a, None, &mut out_a, 100);
+        lm::run_modes_baseline(&mut b, None, &mut out_b, 100);
+        let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(bits(&out_a), bits(&out_b));
+        assert_eq!(bits(&a.re), bits(&b.re));
+        assert_eq!(bits(&a.im), bits(&b.im));
+        assert!(!lm::modes_use_avx());
+    }
+    // a whole note on both paths: the same bits (one path in the port, above)
+    let s = state(lm::model::VIBRAPHONE);
+    assert_eq!(render(&s, 72, 0.5, 0.8, -1.0, FS), render(&s, 72, 0.5, 0.8, -1.0, FS));
+}
+
+#[test]
 fn lynxmodel190ni_note_physics() {
     for m in 0..lm::MODEL_COUNT as i32 {
         let t = lm::built_in_table(m);

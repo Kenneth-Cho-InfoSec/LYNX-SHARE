@@ -1,9 +1,12 @@
 //! The child-process pipe and its message thread (`juce::InterprocessConnection` /
 //! `juce::ChildProcessCoordinator` in the C++).
 //!
-//! JUCE frames every message with an 8-byte header: the magic number `0xf2b49e2c` and the payload size,
-//! both 32-bit little-endian (`InterprocessConnection::sendMessage` / `readNextMessage`). A Rust
-//! bridge that talks to a C++ LYNX writes exactly that; [`PipeChannel`] does, over a real OS transport:
+//! JUCE frames every message with an 8-byte header: a magic number and the payload size, both 32-bit
+//! little-endian (`InterprocessConnection::sendMessage` / `readNextMessage`). The sandbox pipe is a
+//! `ChildProcessCoordinator` / `ChildProcessWorker` connection, whose header magic is
+//! `magicCoordWorkerConnectionHeader` (`0x712baf04`, `juce_ConnectedChildProcess.cpp`), not the
+//! `InterprocessConnection` default. A Rust bridge that talks to a C++ LYNX writes exactly that;
+//! [`PipeChannel`] does, over a real OS transport:
 //! a `pipe(2)` pair on Unix (non-blocking, waited on with `poll`) and a named pipe on Windows
 //! (`CreateNamedPipe` / `CreateFile`, as JUCE's Windows `NamedPipe`). The framing is portable and the
 //! same tests run on every platform; only the transport differs.
@@ -18,8 +21,93 @@ use std::time::{Duration, Instant};
 
 use crate::worker::WorkerChannel;
 
-/// `InterprocessConnection`'s default message header magic.
-pub const MESSAGE_MAGIC: u32 = 0xf2b4_9e2c;
+/// `magicCoordWorkerConnectionHeader` (`juce_ConnectedChildProcess.cpp`): the header magic of a
+/// `ChildProcessCoordinator` / `ChildProcessWorker` connection, which is what the sandbox pipe is
+/// (`SandboxProcess` derives from the coordinator, `SandboxWorker` from the worker).
+pub const MESSAGE_MAGIC: u32 = 0x712b_af04;
+/// `InterprocessConnection`'s default message header magic: a plain pipe connection's, not the
+/// coordinator/worker's above, so the sandbox pipe never writes it.
+pub const DEFAULT_MESSAGE_MAGIC: u32 = 0xf2b4_9e2c;
+
+/// `specialMessageSize` (`juce_ConnectedChildProcess.cpp`): the start / kill / ping control messages
+/// are exactly this many bytes.
+pub const SPECIAL_MESSAGE_SIZE: usize = 8;
+/// `startMessage`: the coordinator sends it once the worker is connected (`handleConnectionMade`).
+pub const START_MESSAGE: [u8; SPECIAL_MESSAGE_SIZE] = *b"__ipc_st";
+/// `killMessage`: the coordinator sends it to end the worker (`handleConnectionLost`, the child quits).
+pub const KILL_MESSAGE: [u8; SPECIAL_MESSAGE_SIZE] = *b"__ipc_k_";
+/// `pingMessage`: each side sends it every second while the connection lives.
+pub const PING_MESSAGE: [u8; SPECIAL_MESSAGE_SIZE] = *b"__ipc_p_";
+/// `defaultTimeoutMs`: a ping timeout of 0 or less means this many milliseconds.
+pub const DEFAULT_PING_TIMEOUT_MS: i32 = 8000;
+
+/// The special message a payload is, by `MemoryBlock::matches` (an exact size and bytes match).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialMessage {
+    Start,
+    Kill,
+    Ping,
+}
+
+/// `isMessageType`: `data` is exactly one of the special messages (size included).
+pub fn special_message(data: &[u8]) -> Option<SpecialMessage> {
+    if data == START_MESSAGE {
+        Some(SpecialMessage::Start)
+    } else if data == KILL_MESSAGE {
+        Some(SpecialMessage::Kill)
+    } else if data == PING_MESSAGE {
+        Some(SpecialMessage::Ping)
+    } else {
+        None
+    }
+}
+
+/// The ping timeout both `Connection` constructors use: `timeoutMs <= 0 ? defaultTimeoutMs : timeoutMs`.
+/// LYNX passes 10000 on both sides.
+pub fn effective_ping_timeout_ms(timeout_ms: i32) -> i32 {
+    if timeout_ms <= 0 { DEFAULT_PING_TIMEOUT_MS } else { timeout_ms }
+}
+
+/// `ChildProcessPingThread`'s countdown, without the thread: it starts at `timeout/1000 + 1`, every
+/// message from the peer resets it ([`Self::ping_received`], the first thing both `messageReceived`
+/// overrides do), and each one-second tick decrements it first - reaching 0 declares the peer dead
+/// before that tick's ping is sent, as `run()` does. A tick that should send but whose send fails is
+/// dead too, in the caller, exactly as the `|| !sendPingMessage(...)` in `run()`.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct PingCountdown {
+    timeout_ms: i32,
+    countdown: i32,
+}
+
+impl PingCountdown {
+    /// The constructor's `pingReceived()`: a fresh countdown for `timeout_ms` (defaulted above).
+    pub fn new(timeout_ms: i32) -> Self {
+        let mut ping = Self { timeout_ms: effective_ping_timeout_ms(timeout_ms), countdown: 0 };
+        ping.ping_received();
+        ping
+    }
+
+    /// The effective timeout in milliseconds.
+    pub fn timeout_ms(&self) -> i32 {
+        self.timeout_ms
+    }
+
+    /// Seconds left before the peer is declared dead.
+    pub fn countdown(&self) -> i32 {
+        self.countdown
+    }
+
+    pub fn ping_received(&mut self) {
+        self.countdown = self.timeout_ms / 1000 + 1;
+    }
+
+    /// One tick of `run()`: true when this tick's ping should be sent, false when the countdown ran
+    /// out and the connection is lost (no ping goes out on that tick).
+    pub fn tick(&mut self) -> bool {
+        self.countdown -= 1;
+        self.countdown > 0
+    }
+}
 /// The magic and the size, little-endian.
 pub const HEADER_BYTES: usize = 8;
 /// The largest payload accepted (a hostile or corrupt length is refused).
@@ -88,6 +176,25 @@ impl FrameDecoder {
     pub fn buffered(&self) -> usize {
         self.buffer.len()
     }
+}
+
+/// One message from the coordinator to the worker, classified as JUCE's worker `Connection` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerInbound {
+    Message(Vec<u8>),
+    Ping,
+    Start,
+    Kill,
+    End,
+}
+
+/// One message from the worker to the coordinator, classified as JUCE's coordinator `Connection` does:
+/// only the ping is held back from the owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoordinatorInbound {
+    Message(Vec<u8>),
+    Ping,
+    End,
 }
 
 /// One end of a message pipe.
@@ -161,6 +268,34 @@ impl PipeChannel {
     /// The next message, blocking.
     pub fn receive(&mut self) -> Option<Vec<u8>> {
         self.receive_timeout(-1)
+    }
+
+    /// The worker side of a coordinator connection (`ChildProcessWorker::Connection::messageReceived`):
+    /// a ping only resets the peer-liveness countdown, a kill ends the worker (`handleConnectionLost`:
+    /// the child quits), the coordinator's one start message is `handleConnectionMade`, and anything
+    /// else is a message for the worker. `End` is a timeout or the peer going away. The caller resets
+    /// its [`PingCountdown`] on every event but `End`, as JUCE does on every message.
+    pub fn receive_worker(&mut self, timeout_ms: i32) -> WorkerInbound {
+        match self.receive_timeout(timeout_ms) {
+            None => WorkerInbound::End,
+            Some(data) => match special_message(&data) {
+                Some(SpecialMessage::Ping) => WorkerInbound::Ping,
+                Some(SpecialMessage::Kill) => WorkerInbound::Kill,
+                Some(SpecialMessage::Start) => WorkerInbound::Start,
+                None => WorkerInbound::Message(data),
+            },
+        }
+    }
+
+    /// The coordinator side (`ChildProcessCoordinator::Connection::messageReceived`): a ping only
+    /// resets the countdown and is never delivered; everything else - the kill and start bytes too,
+    /// should a worker ever send them - is a message for the coordinator.
+    pub fn receive_coordinator(&mut self, timeout_ms: i32) -> CoordinatorInbound {
+        match self.receive_timeout(timeout_ms) {
+            None => CoordinatorInbound::End,
+            Some(data) if special_message(&data) == Some(SpecialMessage::Ping) => CoordinatorInbound::Ping,
+            Some(data) => CoordinatorInbound::Message(data),
+        }
     }
 
     /// Closes the transport.
@@ -937,6 +1072,102 @@ mod tests {
         });
         assert_eq!(b.receive(), Some(b"late".to_vec()));
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn the_sandbox_pipe_writes_the_coordinator_magic() {
+        // juce_ConnectedChildProcess.cpp: both Connection classes pass magicCoordWorkerConnectionHeader
+        // (0x712baf04) to InterprocessConnection, not its default (0xf2b49e2c)
+        assert_eq!(MESSAGE_MAGIC, 0x712b_af04);
+        assert_eq!(DEFAULT_MESSAGE_MAGIC, 0xf2b4_9e2c);
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.send_message(b"x"));
+        let mut frame = [0u8; 9];
+        assert_eq!(b.raw_read(&mut frame, 1000), 9);
+        assert_eq!(&frame, &[0x04, 0xaf, 0x2b, 0x71, 1, 0, 0, 0, b'x']);
+        // and the old default magic is not accepted on this pipe
+        assert!(a.raw_write(&DEFAULT_MESSAGE_MAGIC.to_le_bytes()));
+        assert!(a.raw_write(&1u32.to_le_bytes()));
+        assert!(a.raw_write(b"y"));
+        assert_eq!(b.receive_timeout(1000), None);
+    }
+
+    #[test]
+    fn the_special_messages_are_exactly_eight_bytes() {
+        // isMessageType / MemoryBlock::matches: the size must match as well as the bytes
+        assert_eq!(START_MESSAGE, *b"__ipc_st");
+        assert_eq!(KILL_MESSAGE, *b"__ipc_k_");
+        assert_eq!(PING_MESSAGE, *b"__ipc_p_");
+        assert_eq!(special_message(&START_MESSAGE), Some(SpecialMessage::Start));
+        assert_eq!(special_message(&KILL_MESSAGE), Some(SpecialMessage::Kill));
+        assert_eq!(special_message(&PING_MESSAGE), Some(SpecialMessage::Ping));
+        assert_eq!(special_message(&PING_MESSAGE[..7]), None);
+        assert_eq!(special_message(b"__ipc_p_x"), None);
+        assert_eq!(special_message(b"12345678"), None);
+        assert_eq!(special_message(b""), None);
+    }
+
+    #[test]
+    fn the_ping_countdown_follows_the_ping_thread() {
+        // ChildProcessPingThread: countdown = timeout/1000 + 1, decrement first on each tick
+        assert_eq!(effective_ping_timeout_ms(0), 8000);
+        assert_eq!(effective_ping_timeout_ms(-1), 8000);
+        assert_eq!(effective_ping_timeout_ms(1), 1);
+        assert_eq!(effective_ping_timeout_ms(10000), 10000); // LYNX's timeout on both sides
+        let mut ping = PingCountdown::new(10000);
+        assert_eq!(ping.timeout_ms(), 10000);
+        assert_eq!(ping.countdown(), 11);
+        for left in (1..=10).rev() {
+            assert!(ping.tick(), "a ping goes out with {left} left");
+            assert_eq!(ping.countdown(), left);
+        }
+        assert!(!ping.tick()); // the eleventh tick: dead, and no ping is sent on it
+        assert_eq!(ping.countdown(), 0);
+        // any message from the peer resets it (messageReceived calls pingReceived first)
+        ping.ping_received();
+        assert_eq!(ping.countdown(), 11);
+        // the default timeout, and a sub-second one whose first tick already fails (1000 ms division)
+        assert_eq!(PingCountdown::new(0).countdown(), 9);
+        assert_eq!(PingCountdown::new(1999).countdown(), 2);
+        let mut impatient = PingCountdown::new(500);
+        assert_eq!(impatient.countdown(), 1);
+        assert!(!impatient.tick());
+    }
+
+    #[test]
+    fn the_worker_side_filters_the_control_messages() {
+        // ChildProcessWorker::Connection::messageReceived: ping held back, kill ends the worker,
+        // start is the connection-made, the rest is delivered
+        let (mut coordinator, mut worker) = PipeChannel::pair().unwrap();
+        assert!(coordinator.send_message(&START_MESSAGE));
+        assert_eq!(worker.receive_worker(1000), WorkerInbound::Start);
+        assert!(coordinator.send_message(&PING_MESSAGE));
+        assert_eq!(worker.receive_worker(1000), WorkerInbound::Ping);
+        assert!(coordinator.send_message(b"12345678")); // eight ordinary bytes are a message
+        assert_eq!(worker.receive_worker(1000), WorkerInbound::Message(b"12345678".to_vec()));
+        assert!(coordinator.send_message(b"hello"));
+        assert_eq!(worker.receive_worker(1000), WorkerInbound::Message(b"hello".to_vec()));
+        assert!(coordinator.send_message(&KILL_MESSAGE));
+        assert_eq!(worker.receive_worker(1000), WorkerInbound::Kill);
+        drop(coordinator);
+        assert_eq!(worker.receive_worker(1000), WorkerInbound::End);
+    }
+
+    #[test]
+    fn the_coordinator_side_holds_back_only_the_ping() {
+        // ChildProcessCoordinator::Connection::messageReceived: pingReceived, then deliver unless ping
+        let (mut coordinator, mut worker) = PipeChannel::pair().unwrap();
+        assert!(worker.send_message(&PING_MESSAGE));
+        assert_eq!(coordinator.receive_coordinator(1000), CoordinatorInbound::Ping);
+        // the kill and start bytes are ordinary messages this way round
+        assert!(worker.send_message(&KILL_MESSAGE));
+        assert_eq!(coordinator.receive_coordinator(1000), CoordinatorInbound::Message(KILL_MESSAGE.to_vec()));
+        assert!(worker.send_message(&START_MESSAGE));
+        assert_eq!(coordinator.receive_coordinator(1000), CoordinatorInbound::Message(START_MESSAGE.to_vec()));
+        assert!(worker.send_message(b"reply"));
+        assert_eq!(coordinator.receive_coordinator(1000), CoordinatorInbound::Message(b"reply".to_vec()));
+        drop(worker);
+        assert_eq!(coordinator.receive_coordinator(1000), CoordinatorInbound::End);
     }
 
     fn unique_pipe_name() -> String {

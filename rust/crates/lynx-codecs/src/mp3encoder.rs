@@ -1,6 +1,6 @@
 //! Port of the pure-logic parts of `src/core/Mp3Encoder.{h,cpp}`:
 //! `Mp3Scan`, `scan_mp3`, `plain_ascii`, and the decisions `Mp3Encoder::open`
-//! makes before handing settings to LAME (channel normalisation and the ID3
+//! makes before handing settings to LAME (channel normalisation and mode, the ID3
 //! title/artist gating), plus `encode`/`finish` output-buffer sizing and
 //! bookkeeping (`encode_output`/`finish_output`, the LAME call supplied by the
 //! caller). The `Mp3Encoder` class itself wraps `libmp3lame` and is not ported
@@ -28,11 +28,20 @@ pub const ENCODER_START_ERROR: &str = "the MP3 encoder could not start";
 /// Error `Mp3Encoder::open` reports when `lame_init_params` rejects the settings.
 pub const ENCODER_SETTINGS_ERROR: &str = "the MP3 encoder does not accept these settings";
 
+/// The LAME channel mode `Mp3Encoder::open` selects from the normalised
+/// channel count: `MONO` for one channel, `JOINT_STEREO` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderMode {
+    Mono,
+    JointStereo,
+}
+
 /// Settings `Mp3Encoder::open` passes to LAME, with its own decisions applied:
 /// anything but exactly one channel becomes two (`numChannels == 1 ? 1 : 2`,
-/// so LAME runs joint-stereo rather than mono), quality 2, and no VBR tag
-/// (constant bitrate). Rates and kbps pass through unchanged; whether LAME
-/// accepts them is `lame_init_params`' call, which this crate does not make.
+/// so LAME runs joint-stereo rather than mono), the matching mode (`MONO`
+/// vs `JOINT_STEREO`), quality 2, and no VBR tag (constant bitrate). Rates
+/// and kbps pass through unchanged; whether LAME accepts them is
+/// `lame_init_params`' call, which this crate does not make.
 /// `title`/`artist` hold the fields `open` puts in the ID3 tag: a field is
 /// kept only when it is non-empty and plain ASCII, each judged on its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +50,8 @@ pub struct EncoderConfig {
     pub output_rate: i32,
     /// Normalised channel count: 1 or 2.
     pub channels: i32,
+    /// `channels == 1 ? MONO : JOINT_STEREO`.
+    pub mode: EncoderMode,
     pub kbps: i32,
     /// LAME quality passed by `open` (near-best psychoacoustics).
     pub quality: i32,
@@ -55,6 +66,17 @@ impl EncoderConfig {
     /// is non-empty plain ASCII.
     pub fn writes_id3(&self) -> bool {
         self.title.is_some() || self.artist.is_some()
+    }
+
+    /// The right-channel samples `encode` hands to LAME: for mono (`MONO`)
+    /// it passes `left` again, ignoring `right` (`channels == 1 ? left :
+    /// right` in `Mp3Encoder::encode`); otherwise `right` itself.
+    pub fn right_channel<'a>(&self, left: &'a [f32], right: &'a [f32]) -> &'a [f32] {
+        if self.channels == 1 {
+            left
+        } else {
+            right
+        }
     }
 }
 
@@ -77,16 +99,49 @@ pub fn encoder_config(
     title: &str,
     artist: &str,
 ) -> EncoderConfig {
+    let channels = if num_channels == 1 { 1 } else { 2 };
     EncoderConfig {
         input_rate,
         output_rate,
-        channels: if num_channels == 1 { 1 } else { 2 },
+        channels,
+        mode: if channels == 1 {
+            EncoderMode::Mono
+        } else {
+            EncoderMode::JointStereo
+        },
         kbps,
         quality: 2,
         write_vbr_tag: false,
         title: id3_field(title),
         artist: id3_field(artist),
     }
+}
+
+/// `Mp3Encoder::open`'s control flow without LAME: if `init` (the
+/// `lame_init` call) fails, the start error and `params` is never called;
+/// otherwise `params` is `lame_init_params` on the config [`open`] built
+/// from the same arguments, and its failure is the settings error. On
+/// success the config is returned (the handle LAME owns stays caller's).
+///
+/// [`open`]: encoder_config
+pub fn open_encoder(
+    input_rate: i32,
+    output_rate: i32,
+    num_channels: i32,
+    kbps: i32,
+    title: &str,
+    artist: &str,
+    init: impl FnOnce() -> bool,
+    params: impl FnOnce(&EncoderConfig) -> bool,
+) -> Result<EncoderConfig, &'static str> {
+    if !init() {
+        return Err(ENCODER_START_ERROR);
+    }
+    let config = encoder_config(input_rate, output_rate, num_channels, kbps, title, artist);
+    if !params(&config) {
+        return Err(ENCODER_SETTINGS_ERROR);
+    }
+    Ok(config)
 }
 
 /// Output room `encode` reserves for `n` input frames:
@@ -122,6 +177,23 @@ pub fn encode_output(
     let written = write(&mut out[start..]);
     out.resize(start + written.max(0) as usize, 0);
     written >= 0
+}
+
+/// `Mp3Encoder::encode` with the channel choice made: `write` is the
+/// `lame_encode_buffer_ieee_float(left, channels == 1 ? left : right, n,
+/// room)` call for the `left.len()` frames, and the bookkeeping (room,
+/// keeping the written prefix, the negative-count error) is
+/// [`encode_output`]'s. Mono passes the left block again, ignoring `right`.
+pub fn encode_block(
+    out: &mut Vec<u8>,
+    config: &EncoderConfig,
+    left: &[f32],
+    right: &[f32],
+    handle_open: bool,
+    write: impl FnOnce(&[f32], &mut [u8]) -> i32,
+) -> bool {
+    let right = config.right_channel(left, right);
+    encode_output(out, left.len() as i32, handle_open, |room| write(right, room))
 }
 
 /// `Mp3Encoder::finish`'s output bookkeeping without LAME: `write` is the
@@ -459,6 +531,7 @@ mod tests {
                 input_rate: 44100,
                 output_rate: 44100,
                 channels: 2,
+                mode: EncoderMode::JointStereo,
                 kbps: 320,
                 quality: 2,
                 write_vbr_tag: false,
@@ -470,6 +543,7 @@ mod tests {
 
         let mono = encoder_config(48000, 48000, 1, 128, "Night Drive", "LYNX");
         assert_eq!(mono.channels, 1);
+        assert_eq!(mono.mode, EncoderMode::Mono);
         assert_eq!(mono.kbps, 128);
         assert!(mono.writes_id3());
 
@@ -507,6 +581,110 @@ mod tests {
         for n in [0, 2, 3, -1] {
             assert_eq!(encoder_config(44100, 44100, n, 128, "", "").channels, 2, "channels={n}");
         }
+    }
+
+    #[test]
+    fn encoder_mode_and_mono_right_alias_match_cpp_open_and_encode() {
+        // open(): lame_set_mode(gf, channels == 1 ? MONO : JOINT_STEREO) on the
+        // normalised count, so only exactly one input channel is mono.
+        assert_eq!(
+            encoder_config(44100, 44100, 1, 128, "", "").mode,
+            EncoderMode::Mono
+        );
+        for n in [0, 2, 3, -1] {
+            assert_eq!(
+                encoder_config(44100, 44100, n, 128, "", "").mode,
+                EncoderMode::JointStereo,
+                "channels={n}"
+            );
+        }
+
+        // encode(): lame_encode_buffer_ieee_float(..., left, channels == 1 ?
+        // left : right, ...) — mono passes the left block again and never
+        // reads the right one; stereo passes right through unchanged.
+        let left = [0.25f32, -0.5];
+        let right = [0.75f32, 1.0];
+        let mono = encoder_config(44100, 44100, 1, 128, "", "");
+        assert!(std::ptr::eq(mono.right_channel(&left, &right), &left));
+        assert_eq!(mono.right_channel(&left, &[]), left);
+        let stereo = encoder_config(44100, 44100, 2, 128, "", "");
+        assert!(std::ptr::eq(stereo.right_channel(&left, &right), &right));
+        assert_eq!(stereo.mode, EncoderMode::JointStereo);
+    }
+
+    #[test]
+    fn open_encoder_matches_cpp_open_control_flow() {
+        // lame_init fails: start error, lame_init_params never runs.
+        let err = open_encoder(44100, 44100, 2, 320, "Night Drive", "LYNX", || false, |_| {
+            panic!("params must not run when init failed")
+        });
+        assert_eq!(err, Err(ENCODER_START_ERROR));
+
+        // lame_init_params rejects: settings error, and it saw the config
+        // open() built (channels normalised, mode, quality, ID3 gating).
+        let err = open_encoder(
+            96000, 48000, 1, 256, "Night Drive", "Caf\u{e9}",
+            || true,
+            |cfg| {
+                assert_eq!(cfg.channels, 1);
+                assert_eq!(cfg.mode, EncoderMode::Mono);
+                assert_eq!(cfg.input_rate, 96000);
+                assert_eq!(cfg.output_rate, 48000);
+                assert_eq!(cfg.quality, 2);
+                assert!(!cfg.write_vbr_tag);
+                assert_eq!(cfg.title.as_deref(), Some("Night Drive"));
+                assert_eq!(cfg.artist, None);
+                false
+            },
+        );
+        assert_eq!(err, Err(ENCODER_SETTINGS_ERROR));
+
+        // both succeed: the config open() handed LAME
+        let cfg = open_encoder(44100, 44100, 2, 320, "", "", || true, |_| true).unwrap();
+        assert_eq!(cfg.channels, 2);
+        assert_eq!(cfg.mode, EncoderMode::JointStereo);
+        assert!(!cfg.writes_id3());
+    }
+
+    #[test]
+    fn encode_block_passes_the_cpp_channel_choice_to_lame() {
+        // Stereo: LAME gets (left, right); mono: (left, left), right unread.
+        let left = [0.1f32, 0.2, 0.3];
+        let right = [0.9f32, 0.8, 0.7];
+        let stereo = encoder_config(44100, 44100, 2, 128, "", "");
+        let mut out = vec![9u8];
+        let ok = encode_block(&mut out, &stereo, &left, &right, true, |r, room| {
+            assert!(std::ptr::eq(r, &right[..]));
+            assert_eq!(room.len(), encode_capacity(3));
+            room[0] = 5;
+            1
+        });
+        assert!(ok);
+        assert_eq!(out, [9, 5]);
+
+        let mono = encoder_config(44100, 44100, 1, 128, "", "");
+        let mut out = vec![9u8];
+        let ok = encode_block(&mut out, &mono, &left, &[], true, |r, _room| {
+            assert!(std::ptr::eq(r, &left[..]));
+            0
+        });
+        assert!(ok);
+        assert_eq!(out, [9]);
+
+        // No handle: false, nothing written (the C++ early return).
+        let mut out = vec![9u8];
+        assert!(!encode_block(&mut out, &stereo, &left, &right, false, |_, _| {
+            panic!("no handle writes nothing")
+        }));
+        assert_eq!(out, [9]);
+        // No frames with a handle: true, nothing written.
+        assert!(encode_block(&mut out, &stereo, &[], &[], true, |_, _| {
+            panic!("no frames write nothing")
+        }));
+        assert_eq!(out, [9]);
+        // A LAME error keeps none of the room.
+        assert!(!encode_block(&mut out, &stereo, &left, &right, true, |_, _| -1));
+        assert_eq!(out, [9]);
     }
 
     #[test]

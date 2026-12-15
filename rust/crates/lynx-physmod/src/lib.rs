@@ -7,6 +7,7 @@
 
 pub mod banks;
 pub mod catalog;
+pub mod editor;
 pub mod fl_preset;
 pub mod genpresets;
 pub mod instrument;

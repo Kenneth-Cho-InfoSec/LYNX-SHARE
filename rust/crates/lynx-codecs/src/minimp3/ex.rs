@@ -258,13 +258,34 @@ pub struct FileInfo {
 }
 
 /// Decodes a whole file held in memory (gapless, one ID3v2 tag), like
-/// `mp3dec_load_buf`. `None` mirrors a non-zero return code.
+/// `mp3dec_load_buf` with no progress callback. `None` mirrors a non-zero
+/// return code (see [`mp3dec_load_buf_with_progress`]).
 pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
+    let (ret, info) = mp3dec_load_buf_with_progress(dec, input, None);
+    if ret == 0 { Some(info) } else { None }
+}
+
+/// `mp3dec_load_buf` with its `MP3D_PROGRESS_CB`, returning the C status
+/// code and the filled `FileInfo` (zeroed on the early exits, as in C).
+/// In C this is `mp3dec_load_cb` with `io == NULL`: after each frame that
+/// produced samples, `progress` gets `(orig_buf_size, orig_buf_size -
+/// buf_size, &frame_info)` — the second argument is the byte offset
+/// consumed so far in the original input — and its non-zero return stops
+/// the decode with that code, keeping the samples decoded so far (after
+/// the usual padding cut and average-bitrate bookkeeping). A frame whose
+/// rate, layer or channel count disagrees with the first likewise stops
+/// with `MP3D_E_DECODE`, keeping the samples before it.
+pub fn mp3dec_load_buf_with_progress(
+    dec: &mut Mp3Dec,
+    input: &[u8],
+    mut progress: Option<&mut dyn FnMut(usize, u64, &FrameInfo) -> i32>,
+) -> (i32, FileInfo) {
+    let orig_buf_size = input.len();
     let mut to_skip: usize = 0;
     let mut detected_samples: u64 = 0;
     let (mut buf, mut buf_size) = skip_id3(input);
     if buf_size == 0 {
-        return None;
+        return (0, FileInfo::default());
     }
     mp3dec_init(dec);
     let mut frame_info = FrameInfo::default();
@@ -279,7 +300,7 @@ pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
             continue;
         }
         if frame_size == 0 {
-            return None;
+            return (0, FileInfo::default());
         }
         let hdr = buf;
         frame_info.channels = if hdr_is_mono(hdr) { 1 } else { 2 };
@@ -306,7 +327,7 @@ pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
                 detected_samples -= padding as u64;
             }
             if detected_samples == 0 {
-                return None;
+                return (0, FileInfo::default());
             }
         }
         if ret != 0 {
@@ -331,6 +352,7 @@ pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
     };
     let mut frames_count = 0u64;
     let mut avg_bitrate = 0u64;
+    let mut ret = 0i32;
 
     loop {
         if info.buffer.len() - info.samples < MAX_SAMPLES_PER_FRAME {
@@ -350,10 +372,12 @@ pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
         buf_size = buf_size.saturating_sub(frame_info.frame_bytes as usize);
         if s > 0 {
             if info.hz != frame_info.hz || info.layer != frame_info.layer {
-                return None;
+                ret = MP3D_E_DECODE;
+                break;
             }
             if info.channels != 0 && info.channels != frame_info.channels {
-                return None;
+                ret = MP3D_E_DECODE;
+                break;
             }
             s *= frame_info.channels;
             if to_skip != 0 {
@@ -365,6 +389,15 @@ pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
             info.samples += s as usize;
             avg_bitrate += frame_info.bitrate_kbps as u64;
             frames_count += 1;
+            if let Some(cb) = progress.as_deref_mut() {
+                // C's non-io branch has already advanced `buf_size` past
+                // this frame, so the offset is measured from the start of
+                // the original buffer.
+                ret = cb(orig_buf_size, (orig_buf_size - buf_size) as u64, &frame_info);
+                if ret != 0 {
+                    break;
+                }
+            }
         }
         if frame_info.frame_bytes == 0 {
             break;
@@ -377,7 +410,7 @@ pub fn mp3dec_load_buf(dec: &mut Mp3Dec, input: &[u8]) -> Option<FileInfo> {
     if frames_count != 0 {
         info.avg_bitrate_kbps = (avg_bitrate / frames_count) as u32;
     }
-    Some(info)
+    (ret, info)
 }
 
 /// Streaming IO for the `_cb` variants, mirroring `mp3dec_io_t`:
@@ -1801,6 +1834,66 @@ mod tests {
         let (ret4, info4) = mp3dec_load_cb(&mut dec4, &mut io4, &mut tiny, None);
         assert_eq!(ret4, MP3D_E_PARAM);
         assert_eq!(info4.samples, 0);
+    }
+
+    #[test]
+    fn load_buf_with_progress_matches_c_contract() {
+        // Full run: the callback sees (orig_size, consumed_offset, info)
+        // after every decoded frame, offsets strictly increasing to the
+        // end of the input, and the result is load_buf's.
+        let mut calls: Vec<(usize, u64, i32, i32, i32)> = Vec::new();
+        let mut dec = Mp3Dec::default();
+        let (ret, info) = mp3dec_load_buf_with_progress(
+            &mut dec,
+            CBR128,
+            Some(&mut |orig, off, fi| {
+                calls.push((orig, off, fi.channels, fi.hz, fi.layer));
+                0
+            }),
+        );
+        assert_eq!(ret, 0);
+        assert_eq!(info.samples, 22050);
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|c| c.0 == CBR128.len()));
+        assert!(calls.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(calls.last().unwrap().1, CBR128.len() as u64);
+        assert!(calls.iter().all(|c| c.2 == 2 && c.3 == 44100 && c.4 == 3));
+        let mut dec2 = Mp3Dec::default();
+        let direct = mp3dec_load_buf(&mut dec2, CBR128).expect("load_buf");
+        assert_eq!(info.buffer, direct.buffer);
+        assert_eq!(info.avg_bitrate_kbps, direct.avg_bitrate_kbps);
+
+        // A non-zero return stops on that frame: that code comes back, the
+        // samples kept are a prefix of the full decode, and the wrapper
+        // (load_buf, which passes no callback) is unaffected.
+        let mut seen = 0usize;
+        let mut dec3 = Mp3Dec::default();
+        let (ret3, info3) = mp3dec_load_buf_with_progress(
+            &mut dec3,
+            CBR128,
+            Some(&mut |_orig, _off, _fi| {
+                seen += 1;
+                if seen == 2 { -7 } else { 0 }
+            }),
+        );
+        assert_eq!(ret3, -7);
+        assert_eq!(seen, 2);
+        assert!(info3.samples > 0 && info3.samples < info.samples);
+        assert_eq!(info3.buffer, info.buffer[..info3.samples]);
+        // avg_bitrate is over the frames actually counted (C computes it
+        // after the loop regardless of the stop).
+        assert!(info3.avg_bitrate_kbps > 0);
+
+        // Early exits are C's `return 0` with a zeroed info, not an error:
+        // empty after the ID3 skip, and no frame at all.
+        let mut dec4 = Mp3Dec::default();
+        let (ret4, info4) = mp3dec_load_buf_with_progress(&mut dec4, b"ID3", None);
+        assert_eq!((ret4, info4.samples, info4.channels), (0, 0, 0));
+        let mut dec5 = Mp3Dec::default();
+        let (ret5, info5) =
+            mp3dec_load_buf_with_progress(&mut dec5, b"not an mp3 stream at all", None);
+        assert_eq!((ret5, info5.samples, info5.channels), (0, 0, 0));
+        assert!(info5.buffer.is_empty());
     }
 
     #[test]

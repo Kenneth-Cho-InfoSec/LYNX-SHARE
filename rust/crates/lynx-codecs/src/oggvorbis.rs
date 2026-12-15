@@ -45,6 +45,28 @@ pub fn is_ogg_stream(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && &bytes[..4] == b"OggS"
 }
 
+/// The last Ogg page's granule position (the stream's length in samples per
+/// channel for a stream that starts at 0), or 0 when there is none to trust
+/// (`lengthHint` in `core/OggVorbis.cpp`). The scan mirrors the C++ loop
+/// exactly: it starts at `len - 27` (or 0 when shorter) and pre-decrements,
+/// so the highest index examined is one below that start — a page header in
+/// the last 27 bytes is not seen, and the first match from the end wins even
+/// when its granule is untrusted (−1, or beyond 24 h at 384 kHz). In the C++
+/// wrapper this only reserves decode room (`hint + 8192`, shrunk afterwards
+/// when more than 16384 samples of slack remain); here it is exposed as the
+/// pure size hint itself.
+pub fn length_hint(bytes: &[u8]) -> usize {
+    let mut at = if bytes.len() >= 27 { bytes.len() - 27 } else { 0 };
+    while at > 0 {
+        at -= 1;
+        if &bytes[at..at + 5] == b"OggS\0" {
+            let g = u64::from_le_bytes(bytes[at + 6..at + 14].try_into().unwrap());
+            return if g == u64::MAX || g > 384_000 * 86_400 { 0 } else { g as usize };
+        }
+    }
+    0
+}
+
 /// Decodes an Ogg-in-WAV file or a plain Ogg Vorbis file (the whole file's
 /// bytes) as FL does. Only mono and stereo streams are accepted. `None` when
 /// no Vorbis stream could be decoded.
@@ -75,6 +97,57 @@ mod tests {
         assert!(is_ogg_stream(OGG));
         assert!(!is_ogg_stream(b"RIFF"));
         assert!(!is_ogg_stream(b""));
+    }
+
+    // A zeroed buffer with an OggS page header (version byte 0, granule at
+    // +6) planted at `at`.
+    fn page_at(total: usize, at: usize, granule: u64) -> Vec<u8> {
+        let mut v = vec![0u8; total];
+        v[at..at + 5].copy_from_slice(b"OggS\0");
+        v[at + 6..at + 14].copy_from_slice(&granule.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn length_hint_matches_the_cpp_scan() {
+        // The real fixture: the last page's granule is the sample count.
+        assert_eq!(length_hint(OGG), 11025);
+
+        // The last match wins; earlier pages are not consulted.
+        let mut v = page_at(200, 40, 111);
+        v[120..200].copy_from_slice(&page_at(80, 0, 222));
+        assert_eq!(length_hint(&v), 222);
+
+        // −1 (no packet ends on that page) and > 24 h at 384 kHz are not a
+        // length — and still win over an earlier trusted page.
+        let mut v = page_at(200, 40, 111);
+        v[120..200].copy_from_slice(&page_at(80, 0, u64::MAX));
+        assert_eq!(length_hint(&v), 0);
+        assert_eq!(length_hint(&page_at(200, 40, 384_000 * 86_400 + 1)), 0);
+        assert_eq!(length_hint(&page_at(200, 40, 384_000 * 86_400)), 384_000 * 86_400);
+        assert_eq!(length_hint(&page_at(200, 40, 0)), 0);
+
+        // No page, or a header whose version byte is not 0: no hint.
+        assert_eq!(length_hint(&vec![0u8; 200]), 0);
+        let mut v = page_at(200, 40, 111);
+        v[44] = 1;
+        assert_eq!(length_hint(&v), 0);
+    }
+
+    #[test]
+    fn length_hint_scan_bounds_match_the_cpp_loop() {
+        // size < 27: the loop never runs, even with OggS at 0.
+        assert_eq!(length_hint(&page_at(26, 0, 77)), 0);
+        // size == 27: at starts at 0 and the pre-decrement check fails at once.
+        assert_eq!(length_hint(&page_at(27, 0, 77)), 0);
+        // size == 28: index 0 is examined.
+        assert_eq!(length_hint(&page_at(28, 0, 77)), 77);
+        // A header in the last 27 bytes is above the scan start (len - 27,
+        // pre-decremented), so it is missed in favour of an earlier page.
+        let mut v = page_at(200, 40, 111);
+        v[180..186].copy_from_slice(b"OggS\0\0");
+        v[186..194].copy_from_slice(&999u64.to_le_bytes());
+        assert_eq!(length_hint(&v), 111);
     }
 
     #[test]

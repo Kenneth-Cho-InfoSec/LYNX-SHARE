@@ -200,3 +200,100 @@ fn golden_sequencer() {
     );
 }
 
+
+#[test]
+fn sha256_matches_standard_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn locate_block_requires_the_whole_block() {
+    // A block whose first 32 bytes are known: anchor = FNV-1a of them.
+    let mut block_bytes = vec![0u8; 64];
+    for (i, v) in block_bytes.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for k in 0..32 {
+        h = (h ^ block_bytes[k] as u64).wrapping_mul(0x100000001b3);
+    }
+    let sha = sha256_hex(&block_bytes);
+    let block = DataBlock { anchor: h, length: 64, sha256: Box::leak(sha.clone().into_boxed_str()) };
+    // Embedded at an odd offset: only 2-byte-aligned positions are tried.
+    let mut b = vec![0xAAu8; 200];
+    b[51..115].copy_from_slice(&block_bytes);
+    assert_eq!(locate_block(&b, &block), -1);
+    b[50..114].copy_from_slice(&block_bytes);
+    assert_eq!(locate_block(&b, &block), 50);
+    // Corrupting the tail breaks the whole-block SHA-256 even with the anchor intact.
+    b[50 + 63] ^= 0xFF;
+    assert_eq!(locate_block(&b, &block), -1);
+    // Shorter than the block / a too-short block never match.
+    assert_eq!(locate_block(&b[..40], &block), -1);
+    let tiny = DataBlock { anchor: h, length: 16, sha256: block.sha256 };
+    assert_eq!(locate_block(&b, &tiny), -1);
+}
+
+#[test]
+fn dll_extraction_needs_a_recognised_build() {
+    // Too small: the C++ only tries builds over 0x1000 bytes.
+    let small = builtin_spectra_from_dll(&vec![0u8; 0x1000]);
+    assert!(!small.from_dll && !small.usable);
+    assert_eq!(small.waves[1].amp[0], 1.0); // the sine is built without the DLL
+    // Unrecognised larger bytes: still sine-only.
+    let junk = builtin_spectra_from_dll(&vec![0x5Au8; 0x40000]);
+    assert!(!junk.from_dll && !junk.usable);
+    assert_eq!(junk.waves[1].amp[0], 1.0);
+    assert_eq!(junk.waves[2].amp[0], 0.0);
+}
+
+#[test]
+fn dll_extraction_via_located_block() {
+    assert_eq!(WAVE_CHUNKS.len(), 32);
+    assert!(WAVE_CHUNKS.iter().all(|row| row.len() == 64));
+    assert_eq!(WAVE_CHUNKS[0][0], 0x8b0e0);
+    assert_eq!(WAVE_CHUNKS[0][1], 0);
+    assert_eq!(WAVES_AT, 0x8b0c0);
+    assert_eq!(WAVES_BLOCK.length, 22688);
+    assert_eq!(WAVES_BLOCK.anchor, 0x545756f2b8941b3a);
+    // builtin_spectra on a missing path is the sine-only spectra.
+    let s = builtin_spectra("/nonexistent/Toxic Biohazard_x64.dll");
+    assert!(!s.from_dll && s.waves[1].amp[0] == 1.0);
+    assert!(!dll_usable("/nonexistent/Toxic Biohazard_x64.dll"));
+
+    // The extraction half at a relocated block (moved): chunk (1,0) sits at
+    // 0x8b0e0 - WAVES_AT + moved; chunk (1,1) is 0 (zeros); the phase half
+    // starts at chunk 32.
+    let moved = 0x10000usize;
+    let mut b = vec![0u8; moved + 0x10000];
+    let put4 = |b: &mut [u8], at: usize, v: [f32; 4]| {
+        for (i, x) in v.iter().enumerate() {
+            b[at + 4 * i..at + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    };
+    put4(&mut b, moved + (0x8b0e0 - WAVES_AT), [1.0, 2.0, 3.0, 4.0]); // wave 1 amp[0..4]
+    put4(&mut b, moved + (0x8ff70 - WAVES_AT), [9.0, 8.0, 7.0, 6.0]); // wave 3 amp[0..4]
+    let mut out = BuiltinSpectra::new();
+    extract_waves(&mut out, &b, moved);
+    assert!(out.from_dll && out.usable);
+    assert_eq!(out.waves[1].amp[0..4], [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(out.waves[1].amp[4..8], [0.0; 4]); // a 0 chunk reads as zeros
+    assert_eq!(out.waves[3].amp[0..4], [9.0, 8.0, 7.0, 6.0]);
+    assert_eq!(out.waves[1].phase[0..4], [0.0; 4]);
+
+    // A chunk that would land past the end of the buffer reads as zeros.
+    let mut out2 = BuiltinSpectra::new();
+    extract_waves(&mut out2, &b[..moved + 0x10], moved);
+    assert_eq!(out2.waves[1].amp[0..4], [0.0; 4]);
+}

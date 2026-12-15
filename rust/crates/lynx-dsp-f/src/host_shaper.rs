@@ -200,6 +200,45 @@ pub mod fast_dist {
         host_shaper(x, s.type_, s.threshold, g.dry, g.wet, g.drive, render);
     }
 
+    /// The mixer effect (`FastDistEffect` of `FlangusFastDist.cpp`): the slot
+    /// parameters carry FL's controls. The C++ reads the global
+    /// `offlineRendering()` per block to pick the kernel; here the host sets
+    /// `render_kernel` explicitly while exporting (live playback: `false`).
+    pub struct FastDistEffect {
+        pub render_kernel: bool,
+    }
+
+    impl Default for FastDistEffect {
+        fn default() -> Self {
+            Self { render_kernel: false }
+        }
+    }
+
+    impl lynx_dsp::effects::Effect for FastDistEffect {
+        fn prepare(&mut self, _sample_rate: f64) {}
+        fn reset(&mut self) {}
+        fn as_any(&self) -> &dyn std::any::Any { self }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+        fn process(
+            &mut self,
+            left: &mut [f32],
+            right: &mut [f32],
+            n: usize,
+            params: &lynx_dsp::effects::EffectParams,
+            _bpm: f64,
+        ) {
+            let s = from_params(params);
+            let render = self.render_kernel;
+            process(&mut left[..n], &s, render);
+            process(&mut right[..n], &s, render);
+        }
+    }
+
+    /// `fastdistfx::make()`.
+    pub fn make() -> FastDistEffect {
+        FastDistEffect::default()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -277,6 +316,34 @@ pub mod fast_dist {
             // everything at raw 0: silent gains
             let s0 = State { pre: 0, threshold: 1, type_: 0, mix: 0, post: 0 };
             assert_eq!(gains(&s0), Gains { dry: 0.0, wet: 0.0, drive: 0.0 });
+        }
+
+        #[test]
+        fn effect_wrapper_matches_the_cpp_goldens() {
+            use lynx_dsp::effects::Effect as _;
+            // `fruity_fast_dist_flangus_flanger` (tests/tests.cpp), live
+            // kernel: state {192, 4, 1, 77, 97} through the slot parameters
+            let s = State { pre: 192, threshold: 4, type_: 1, mix: 77, post: 97 };
+            let mut params = [0.0f32; 192];
+            params[..5].copy_from_slice(&to_params(&s));
+            assert_eq!(from_params(&params), s);
+            let inp: Vec<f32> = (0..4096).map(|n| (((n * 37) % 200 - 100) as f32) / 60.0).collect();
+            let inr: Vec<f32> = (0..4096).map(|n| (((n * 53) % 170 - 85) as f32) / 50.0).collect();
+            let mut fx = make();
+            fx.prepare(44100.0);
+            let (mut l, mut r) = (inp, inr);
+            fx.process(&mut l, &mut r, 4096, &params, 120.0);
+            let close = |a: f32, b: f32| (a - b).abs() <= 2.0e-4 * b.abs().max(1.0);
+            assert!(close(l[1000], -1.23000622) && close(r[4095], 0.549388587), "{} {}", l[1000], r[4095]);
+            assert!(close(l[100], 0.0) && close(r[100], -0.868428111));
+            // the render kernel (offline export) interpolates instead
+            let mut fx = make();
+            fx.render_kernel = true;
+            let inp: Vec<f32> = (0..4096).map(|n| (((n * 37) % 200 - 100) as f32) / 60.0).collect();
+            let inr: Vec<f32> = (0..4096).map(|n| (((n * 53) % 170 - 85) as f32) / 50.0).collect();
+            let (mut l, mut r) = (inp, inr);
+            fx.process(&mut l, &mut r, 4096, &params, 120.0);
+            assert!(close(l[2047], 0.58129245) && close(r[4095], 0.549388528), "{} {}", l[2047], r[4095]);
         }
 
         #[test]

@@ -14,6 +14,7 @@ The non-drawing logic of the `src/ui` files this crate owns: `Adr*`, `VideoTrack
 | `ui/AdrWindow.cpp` (record cycle) | `adr_cycle.rs` | Rehearse / Record / Play decisions, stop/finish timer, guide + beeps plan, fresh take clips, take alignment (resample → `lynx-engine-i`'s `DialogueAlign::align` → `warp`) |
 | `ui/AdrWindow.cpp` (engine side) | `adr_engine.rs` | `EngineCycle` applies the cycle behind `AudioEngine`; `SongEngine` is the concrete implementation over `lynx-core`'s `Song` + `AdrSession` (transport, record options, insert arming, loop/mode, guide routing, beeps channel and clips, restore); `collect_plan` groups fresh recorded clips into takes |
 | `ui/AdrWindow.cpp` (align thread) | `adr_align.rs` | the align job, the guide / take clip choice and its span, the aligned take's install plan, offline run, 24-bit mono WAV write/read, `beep_wav`, and `AlignWorker` (std::thread: spawn, progress channel, cancel flag, join) behind `AlignHost` |
+| `ui/AdrWindow.cpp` (`alignTake` file + refusal) | `adr_align.rs` | `align_refusal_text` ("Align to the guide": choose the guide insert first, else no guide clip over the cue — the C++ picks on the insert alone), `aligned_wav_folder` (recording folder, else the ADR cache), `aligned_wav_path` / `nonexistent_wav` (JUCE `getNonexistentChildFile`, unlegalised), `aligned_status_text` ("Aligned: {0}" / "The alignment failed") |
 | `ui/VideoTracks.cpp` (`VideoLanesView`) | `video_lanes.rs` | `contentHeight`, `laneHeight`, `laneTop`, `secondsAt`, `xOf`, `hitAt`, `hasVideo`, `videoFileFor` |
 | `ui/VideoTracks.cpp` (lanes) | `video_lanes_edit.rs` | import placement and project rate, move/trim/divider drag, delete, mute, track name/colour, hints, extracting a video's sound as a playlist audio clip |
 | `ui/VideoTracks.cpp` (export) | `video_export.rs` | export clip, stream-copy / H.264 / MPEG-4 attempts, ffmpeg arguments, `run_mux` behind `MuxProcessHost` / `MuxProcess` |
@@ -47,7 +48,7 @@ transport, sample library, threads and JUCE objects stay in the host.
 
 ## Tests
 
-`cargo test -p lynx-ui-p` (128 tests). From `tests/Video174dTests.inc`:
+`cargo test -p lynx-ui-p` (128 tests at the last full run, plus the `alignTake` refusal / WAV-path tests). From `tests/Video174dTests.inc`:
 `video174d_dialogue_alignment` (ADR align path, fake take-audio host) and
 `video174d_player_clock_follows_the_tempo` (`lynx-core-j` instrument, fake host song).
 `video174d_tempo_map`, and the `tests/VideoPlayer165Tests.inc` cases, are covered by

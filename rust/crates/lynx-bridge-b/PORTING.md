@@ -37,7 +37,9 @@ channel, process supervision and the worker lifecycle. Sources: `src/engine/Sand
     `CLOCK_REALTIME` deadline (same timeout, immune to a wall-clock jump only on the C++ side).
 - `wire.rs` - byte compatibility with JUCE's `ValueTree` stream (`SharedObject::writeToStream`,
   `var::writeToStream`): NUL-terminated type and property names, `writeCompressedInt`, and the var
-  markers (int, int64, bool, double, string, array, binary, undefined). `Tree` keeps properties in
+  markers (int, int64, bool, double, string, array, binary, undefined), plus `var`'s conversions
+  (`to_int` / `to_int64` / `to_double` / `to_bool` / `to_string` with JUCE's `atoi` / `atoll` /
+  `readDoubleValue` string parses, `serialiseDouble`, and the `MemoryBlock` base64). `Tree` keeps properties in
   insertion order like JUCE's `NamedValueSet`, so a C++ stream re-encodes to the same bytes. Decoding is
   bounds-checked (truncated data, lying lengths, trailing bytes and nesting past JUCE's 256 are refused).
 - `supervise.rs` -
@@ -57,21 +59,32 @@ channel, process supervision and the worker lifecycle. Sources: `src/engine/Sand
   the `"LYNX-sandbox-<pid>-<n>"` base name from the process-wide counter (first name `-1`, never reused;
   `SessionNameFactory` is the injectable counter, `next_session_name` the process-wide one), the exact
   failure strings (missing 32-bit bridge, child would not start, shared memory unavailable, no `open`
-  reply, the child's own `error`), `should_watch_child` (`info.isValid() && (fresh || pid == 0)`) and
+  reply, the child's own `error`), the timeouts (open 30000, state 10000, block 500 / 30000
+  non-realtime), the executable choice and missing-bridge rule, and `open_reply_error` (what a
+  valid/invalid `open` reply makes of the error), `should_watch_child` (`info.isValid() && (fresh || pid == 0)`) and
   `death_alone` (`sessions.size() == 1` for `SandboxProcess::markDead`). The session/process objects stay
   in `lynx-bridge::parent`, which takes the name as a parameter.
 - `sandbox_log.rs` - `SandboxShared.h`'s diagnostics: `processTag` (one random tag per process) and
   `trace` (one line per call in `$LYNX_SANDBOX_LOG.<tag>` with the millisecond counter; off when the
   variable is unset or empty).
-- `worker.rs` - the worker process lifecycle: `--<id>:<pipe>` parsing, the receive / decode /
+- `worker.rs` - the worker process lifecycle: JUCE's `initialiseFromCommandLine` parse of
+  `--<id>:<pipe>` (the trimmed line must start with the prefix; the pipe runs to the first space),
+  `runPluginSandboxWorker`'s entry decision (`worker_entry`: not a worker, malformed, or connect),
+  the coordinator's launch names (`coordinator_pipe_name`, `worker_launch_argument`), the receive /
+  decode /
   dispatch / send loop over a `WorkerChannel` and `MessageCodec`, and its ends (connection lost,
   `crash`, `quit`). `()` is the codec for `wire::Tree`, so the loop runs on the C++-compatible messages.
-- `pipe.rs` (Unix and Windows) - the JUCE child-process pipe: `InterprocessConnection`'s 8-byte frame
-  (magic `0xf2b49e2c` and the size, little-endian) over a real OS transport - a `pipe(2)` pair on Unix
+- `pipe.rs` (Unix and Windows) - the JUCE child-process pipe: the 8-byte frame the JUCE
+  `ChildProcess*Connection` classes use (magic `0x712baf04` and the size, little-endian - JUCE
+  overrides `InterprocessConnection`'s default magic for these) over a real OS transport - a `pipe(2)` pair on Unix
   (non-blocking, waited on with `poll`) and a named pipe on Windows (`CreateNamedPipeW` / `CreateFileW`,
   `PeekNamedPipe` for readability, documented unsafe). The framing, timeout, partial reads, bad /
   oversized headers and EOF are portable and the same tests run on both; it implements
-  `worker::WorkerChannel`, so `run_worker` runs the child's message loop on it. Each FIFO end
+  `worker::WorkerChannel`, so `run_worker` runs the child's message loop on it. The JUCE special
+  messages ride the same pipe (`__ipc_st` start, `__ipc_k_` kill, `__ipc_p_` ping, filtered by
+  `receive_worker` / `receive_coordinator`; the ping timeout defaults to 8000 ms when the caller
+  passes none, and `PingCountdown` is JUCE's decrement-first per-second countdown to a timeout).
+  Each FIFO end
   opens in one direction (`O_RDONLY` / `O_WRONLY`; the write end when the child reads), so a peer's
   close reads as EOF instead of being hidden by an `O_RDWR` end.
 
@@ -166,13 +179,37 @@ while this crate was written), so they are skipped, not re-ported:
   carries owner / DPI / scale flags, the widget applies them, hide keeps the window, the close button
   only hides, and the plugin going destroys it.
 
+### Seventh batch
+
+- `pipe.rs` - the frame magic is the one JUCE's `ChildProcessCoordinator` / `ChildProcessWorker`
+  connections actually use (`0x712baf04`, not `InterprocessConnection`'s default), and the JUCE
+  special messages on the same pipe: the start/kill/ping payloads, the 8000 ms default ping timeout
+  (`effective_ping_timeout_ms`), `PingCountdown` (one tick per second, decrement first, timeout
+  when it runs out), and the filtered receivers (`receive_worker` drops ping/start/kill,
+  `receive_coordinator` drops only ping - the coordinator answers every other message, kill
+  included, as data).
+- `worker.rs` - the command line is JUCE's parse, not a token search (the program name is not part
+  of the string the coordinator passes; a tab does not end the pipe name), `worker_entry` is
+  `runPluginSandboxWorker`'s decision before connecting, and the launch side (`coordinator_pipe_name`'s
+  `"p"` + hex, `worker_launch_argument`) round-trips through it.
+- `session.rs` - `createSandboxedPlugin`'s timeouts, executable choice, missing-bridge rule and
+  open-reply error reading.
+- `host.rs` - `SandboxSlot`'s empty-open-error fallback ("the plugin failed to open"), no window
+  for `showEditor` on a plugin with no editor, and `SandboxWindow`'s events on the widget plugin
+  (close button = hide only, keys forwarded as the `key` message when unused, Esc hides, the held
+  key's autorepeat dropped until it is released).
+- `supervise.rs` - a default `Death` / death slot is alone, as in the C++ (`alone = true`).
+- `wire.rs` - `var`'s conversions for every type, with JUCE's string parses (`atoi`, `atoll`,
+  `readDoubleValue`'s normalized buffer), `serialiseDouble` and the `MemoryBlock` base64 - checked
+  against JUCE 8.0.4's own `serialiseDouble` test table.
+
 All `src` modules with logic now have direct tests (`lib.rs` is only the module list and docs).
 
 ## Tests
 
-`cargo test -p lynx-bridge-b` -> 135 passing:
+`cargo test -p lynx-bridge-b` -> 154 passing:
 
-- unit tests (115) in `src`:
+- unit tests (134) in `src`:
   - shm: the POSIX layout against the C++ struct (offset 64, 555184 mapped on x86_64 Linux), create /
     drop unlinks, two views share the block and the doorbells, a wait times out, unlink is the parent's
     and happens once, a crashed owner's leftover name is replaced, a counting doorbell, a timeout that
@@ -181,7 +218,8 @@ All `src` modules with logic now have direct tests (`lib.rs` is only the module 
     (the int64 type and its marker kept), a marker-only var with extra payload bytes still leaving
     the next property readable, compressed ints at every width, empty / nested vars, an array's
     declared end, an unknown marker, a negative var length, malformed streams, the depth limit, a
-    repeated property name;
+    repeated property name, and `var`'s conversions for every type (the string parses, JUCE's own
+    `serialiseDouble` table, the memory-block base64);
   - bitness: PE headers on disk, VST3 bundle preference, the `plugin-bits.txt` round trip, cache
     hit / stale / refresh rules, the JUCE stamp parse, one refresh at a time and its bounded wait,
     the module-format-and-bridge rule of `isPlugin32Bit`, the mtime stamp, the once-only file load
@@ -192,19 +230,23 @@ All `src` modules with logic now have direct tests (`lib.rs` is only the module 
     death ring's last 16 in order and alerts off, a death name copied by whole characters, a teardown
     off the calling thread with its wait, one callback per watch, an empty / exact-fit name, a
     clamped wait counting two teardowns, a second stop and the drop after it, a watch stopped after
-    its child ended, and an idle teardown wait returning at once;
+    its child ended, an idle teardown wait returning at once, and a default death being alone;
   - lifecycle: mode text, group keys, bridge group, the bridge executable (`LYNX_BRIDGE32` or the
     sibling), both path separators, the separate list, the process registry, exact mode text, UNC /
     drive-relative / root paths, and a root-file vendor folder;
   - session: the `LYNX-sandbox-<pid>-<n>` name (counter from 1, unique under concurrency), the
     `createSandboxedPlugin` error strings, the watch-child truth table, `death_alone`, the whole-int
-    name format, and a negative pid not counting as unknown;
+    name format, a negative pid not counting as unknown, the open/block timeouts, the executable
+    choice, and the open-reply error table;
   - worker: dispatch and replies until the pipe closes, crash / quit, an undecodable message, a failed
-    send, the slot channel count, the worker command line, several ordered replies, exact command-line
-    id matching, and the channel count at the `i32` ends;
+    send, the slot channel count, the worker command line, several ordered replies, JUCE's
+    command-line parse and the worker-entry decision, the coordinator launch name round trip, and
+    the channel count at the `i32` ends;
   - host: the message/tree conversion, the widget host's open / show / hide over a fake window, and the
     second show (one window, new owner, new scaling) with an invalid state ignored, plus a failed open
-    making no window, the conversion refusing every var the protocol never sends, and the whole plugin
+    making no window, an empty open error becoming "the plugin failed to open", no window for an
+    editorless plugin, the window's close button and unused-key forwarding (Esc hides, autorepeat
+    dropped), the conversion refusing every var the protocol never sends, and the whole plugin
     worker over a real pipe: `setState` then `getState`, a closed slot answering without a state, junk
     dropped while the loop goes on, and a `crash` ending it as a crash;
   - pipe: a message across the pipe, messages framed apart, the JUCE header bytes, a partial message
@@ -212,7 +254,8 @@ All `src` modules with logic now have direct tests (`lib.rs` is only the module 
     an empty message skipped, a half header then a bad frame, a NUL in a pipe name, an empty frame
     alone consumed while the decoder waits, a payload delivered verbatim (magic / NUL bytes inside it
     are not scanned), the `MAX_MESSAGE` boundary with the magic checked before the size, and a
-    blocking receive waiting for a late message;
+    blocking receive waiting for a late message, the JUCE special messages (ping/start/kill
+    filtered per side, the ping timeout default and countdown);
   - sandbox_log: the process tag is stable and in range, one appended line per message in the tagged
     file, the millisecond counter does not go back and advances with time, an empty message still gets
     its line, a log in a missing directory fails quietly, an earlier log's text is kept, the tag is the

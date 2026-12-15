@@ -2921,6 +2921,12 @@ pub struct HarmorRack {
     mono: [f32; MAX_BLOCK],
 }
 
+impl std::fmt::Debug for HarmorRack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarmorRack").field("on", &self.on).field("fs", &self.fs).finish_non_exhaustive()
+    }
+}
+
 impl Default for HarmorRack {
     fn default() -> Self {
         Self::new()

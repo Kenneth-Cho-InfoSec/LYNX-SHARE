@@ -3,9 +3,9 @@
 //!
 //! Boundary: the device translators themselves (`eqEightToFacet`, `compressorToCrest`,
 //! `utilityToUtility`, `reverbToAtrium`, the lot-2 `*To*` functions, ...) write into `EffectSlot`
-//! (lynx-core's model, which depends on this crate, so it cannot be depended on back) and read Live XML
-//! through `readUtility`-style helpers. Those stay with the C++ / the Song-facing port; what is ported
-//! here is every scalar law they are built from, with the C++ tests' measured values as the oracle.
+//! (lynx-core's model, which depends on this crate, so it cannot be depended on back). What is ported
+//! here is every scalar law they are built from -- including the XML readers `readUtility` /
+//! `sideInputOf` and the slot-free Utility plan -- with the C++ tests' measured values as the oracle.
 //! Lot 3 (Drum Buss, Peak/Auto Filter modulation, Drift pitch) and the lot-4 pure laws (Hybrid
 //! pre-delay/EQ slope/Halo size, Roar shapers/drives, Auto Filter type plan) are ported below;
 //! the rack translators that write them into Song slots stay with the Song-facing port.
@@ -3350,6 +3350,292 @@ pub fn braid_param_text(index: usize, v: f64) -> String {
     }
 }
 
+// ---- XML readers: readUtility / sideInputOf / liveUtilityOf, Simpler region, Saturator fit -------------------------
+use crate::xml::Element;
+
+fn manual_of(device: &Element, path: &str, fallback: f64) -> f64 {
+    device.number(&format!("{path}/Manual"), fallback)
+}
+fn manual_bool_of(device: &Element, path: &str, fallback: bool) -> bool {
+    device.boolean(&format!("{path}/Manual"), fallback)
+}
+fn has_path(device: &Element, path: &str) -> bool {
+    device.path(path).is_some()
+}
+
+/// A side-chain input the device names: the set's track id (-1 = none or not a track), and whether
+/// Live taps it somewhere LYNX cannot (LYNX's side chain is the insert's post-fader output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SideInput {
+    pub on: bool,
+    pub track_id: i32,
+    pub other_tap: bool,
+}
+impl Default for SideInput {
+    fn default() -> Self {
+        Self { on: false, track_id: -1, other_tap: false }
+    }
+}
+
+/// The side-chain input of Compressor / Glue [DATA: SideChain/OnOff,
+/// RoutedInput/Routable/Target "AudioIn/Track.<id>/<tap>", "AudioIn/None"]: the tap is
+/// PreFxOut, PostFxOut, PostMixerOut or a device inside the track.
+pub fn side_input_of(device: &Element) -> SideInput {
+    let mut s = SideInput::default();
+    s.on = manual_bool_of(device, "SideChain/OnOff", false);
+    if !s.on {
+        return s;
+    }
+    let target = device.value("SideChain/RoutedInput/Routable/Target", "");
+    if let Some(rest) = target.strip_prefix("AudioIn/Track.") {
+        // strtol: an optional sign, then digits; no digits at all leaves the id untouched
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
+            i += 1;
+        }
+        let digits_start = i + usize::from(i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-'));
+        let mut j = digits_start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digits_start {
+            if let Ok(id) = rest[..j].trim().parse::<i32>() {
+                s.track_id = id;
+                s.other_tap = &rest[j..] != "/PostMixerOut";
+            }
+        }
+    }
+    s
+}
+
+/// A StereoGain (Utility) device as saved [DATA]. LegacyMode [DATA: false in every saved device]:
+/// the pre-Live-10 gain, in dB.
+pub fn read_utility(device: &Element) -> LiveUtility {
+    let mut u = LiveUtility::default();
+    u.gain = if device.boolean("LegacyMode", false) {
+        gain_of_db(manual_of(device, "LegacyGain", 0.0))
+    } else {
+        manual_of(device, "Gain", 1.0)
+    };
+    u.mute = manual_bool_of(device, "Mute", false);
+    u.phase_l = manual_bool_of(device, "PhaseInvertL", false);
+    u.phase_r = manual_bool_of(device, "PhaseInvertR", false);
+    u.mono = manual_bool_of(device, "Mono", false);
+    u.bass_mono = manual_bool_of(device, "BassMono", false);
+    u.dc_filter = manual_bool_of(device, "DcFilter", false);
+    u.channel_mode = (manual_of(device, "ChannelMode", 1.0) as i32).clamp(0, 3);
+    u.width = manual_of(device, "StereoWidth", 1.0);
+    u.mid_side_on = device.boolean("MidSideBalanceOn", false);
+    u.mid_side = manual_of(device, "MidSideBalance", 1.0);
+    u.balance = manual_of(device, "Balance", 0.0).clamp(-1.0, 1.0);
+    u
+}
+
+/// A Utility device on LYNX's Utility as data (`utilityToUtility`): the gain value (LYNX's
+/// +-24 dB, the bottom of the knob = mute), the centred balance, and the matrix coefficients
+/// mapped -2..2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UtilityPlan {
+    pub utility: LiveUtility,
+    pub gain_value: f32,
+    pub balance_value: f32,
+    pub matrix_values: [f32; 4], // ll, rl, lr, rr
+    pub approximated: Vec<String>,
+    pub dropped: Vec<String>,
+}
+pub fn utility_plan(device: &Element) -> Option<UtilityPlan> {
+    if !has_path(device, "Gain") && !has_path(device, "LegacyGain") {
+        return None;
+    }
+    let u = read_utility(device);
+    let mut approximated = Vec::new();
+    let mut dropped = Vec::new();
+    // Gain: LYNX's +-24 dB, the bottom of the knob = mute
+    let db = db_of_gain(u.gain);
+    let gain_value = if u.mute || u.gain <= 0.0 {
+        0.0
+    } else {
+        let v = lin_value(db, -24.0, 24.0).max(1.0e-4);
+        if db > 24.0 || db <= -24.0 {
+            approximated.push(format!("gain {db:.1} dB (Utility: -24 \u{2026} +24 dB)"));
+        }
+        v
+    };
+    // the balance is in the matrix (Live's constant-power law); LYNX's own balance stays centred
+    let m = utility_matrix(&u);
+    let fits = m.ll.abs() <= 2.0 && m.rl.abs() <= 2.0 && m.lr.abs() <= 2.0 && m.rr.abs() <= 2.0;
+    if !fits {
+        approximated.push(if u.balance.abs() > 1.0e-6 {
+            format!("width {:.0} % with a balance (Utility's matrix coefficients reach 2)", u.width * 100.0)
+        } else {
+            format!("width {:.0} % (Utility's matrix reaches 300 %)", u.width * 100.0)
+        });
+    }
+    if u.bass_mono {
+        dropped.push(format!("Bass Mono (below {:.0} Hz)", manual_of(device, "BassMonoFrequency", 120.0)));
+    }
+    if u.dc_filter {
+        dropped.push("DC filter".to_string());
+    }
+    Some(UtilityPlan {
+        utility: u,
+        gain_value,
+        balance_value: 0.5,
+        matrix_values: [lin_value(m.ll, -2.0, 2.0), lin_value(m.rl, -2.0, 2.0), lin_value(m.lr, -2.0, 2.0), lin_value(m.rr, -2.0, 2.0)],
+        approximated,
+        dropped,
+    })
+}
+
+/// The other way, for the export (decision D: only what is exact): a LYNX Utility slot's
+/// parameters [gain, balance, ll, rl, lr, rr] as Live's settings, None when it holds anything
+/// Live's device cannot say exactly (a balance, a free matrix).
+pub fn live_utility_of(params: &[f32]) -> Option<LiveUtility> {
+    let p = params;
+    if p.len() < 6 {
+        return None;
+    }
+    if (p[1] - 0.5).abs() > 1.0e-6 {
+        return None;
+    }
+    let mut u = LiveUtility::default();
+    if p[0] <= 0.0 {
+        u.mute = true;
+        u.gain = 1.0;
+    } else {
+        u.gain = gain_of_db(((p[0] as f64) - 0.5) * 48.0);
+    }
+    let near = |a: f64, b: f64| (a - b).abs() < 1.0e-6;
+    let (ll, rl, lr, rr) = ((p[2] * 4.0 - 2.0) as f64, (p[3] * 4.0 - 2.0) as f64, (p[4] * 4.0 - 2.0) as f64, (p[5] * 4.0 - 2.0) as f64);
+    for mode in 0..4 {
+        for mono in 0..2 {
+            for phase in 0..4 {
+                let mut c = u.clone();
+                c.channel_mode = mode;
+                c.mono = mono != 0;
+                c.phase_l = (phase & 1) != 0;
+                c.phase_r = (phase & 2) != 0;
+                if !utility_is_exact(&c) {
+                    continue;
+                }
+                let m = utility_matrix(&c);
+                if near(m.ll, ll) && near(m.rl, rl) && near(m.lr, lr) && near(m.rr, rr) {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The loop of Classic mode in frames: the part's region [sampleStart, sampleEnd), played from
+/// `start` for `length` of what is left, the last `loopLength` of that looping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimplerRegion {
+    pub start: f64,
+    pub end: f64,
+    pub loop_start: f64,
+}
+pub fn simpler_region(sample_start: f64, sample_end: f64, start: f64, length: f64, loop_length: f64) -> SimplerRegion {
+    let span = (sample_end - sample_start).max(0.0);
+    let start = sample_start + start.clamp(0.0, 1.0) * span;
+    let end = start + length.clamp(0.0, 1.0) * (sample_end - start);
+    let loop_start = end - loop_length.clamp(0.0, 1.0) * (end - start);
+    SimplerRegion { start, end, loop_start }
+}
+
+/// Saturator's curve type (Live's menu order) as Ember: its style (0 tube, 1 tape, 2 transistor)
+/// or character (1 .. 28, 0 = none), Ember's drive = Live's drive + driveDb, Ember's output =
+/// Live's output + outputDb. [MEASURED 190cz/190da: the fit with the least curve error that is
+/// no worse than the old mapping in any of its numbers at any drive 0 .. 12 dB.]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SaturatorFit {
+    pub name: &'static str,
+    pub style: i32,
+    pub character: i32,
+    pub drive_db: f64,
+    pub output_db: f64,
+}
+pub fn saturator_fit(kind: i32) -> SaturatorFit {
+    const FITS: [SaturatorFit; 8] = [
+        SaturatorFit { name: "Analog Clip", style: 2, character: 0, drive_db: 0.5, output_db: 0.2 },
+        SaturatorFit { name: "Soft Sine", style: 2, character: 0, drive_db: 4.0, output_db: 0.2 },
+        SaturatorFit { name: "Bass Shaper", style: 1, character: 0, drive_db: -1.5, output_db: 0.1 },
+        SaturatorFit { name: "Medium Curve", style: 2, character: 0, drive_db: 7.5, output_db: 0.1 },
+        SaturatorFit { name: "Hard Curve", style: 1, character: 0, drive_db: 17.0, output_db: 0.2 },
+        SaturatorFit { name: "Sinoid Fold", style: 0, character: 26, drive_db: -6.5, output_db: 9.9 },
+        SaturatorFit { name: "Digital Clip", style: 2, character: 0, drive_db: 0.0, output_db: 0.0 },
+        SaturatorFit { name: "Waveshaper", style: 1, character: 0, drive_db: 2.0, output_db: -2.0 },
+    ];
+    FITS[kind.clamp(0, 7) as usize]
+}
+
+/// A Saturator on Ember as data (`saturatorToEmber`, in dB terms before Ember's own parameter
+/// mapping): the fit's curve, Live's drive plus the fit offset onto Ember's 0..36 dB drive (what
+/// is under 0 dB is its input gain), the output offset onto -18..18 dB.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaturatorPlan {
+    pub fit: SaturatorFit,
+    pub style_value: f32,
+    pub character: i32,
+    pub pre_drive_db: f64,
+    pub drive_db: f64,
+    pub drive_value: f32,
+    pub input_gain_value: Option<f32>,
+    pub output_value: f32,
+    pub mix: f32,
+    pub approximated: Vec<String>,
+    pub dropped: Vec<String>,
+}
+pub fn saturator_plan(device: &Element) -> Option<SaturatorPlan> {
+    if !has_path(device, "PreDrive") || !has_path(device, "PostDrive") {
+        return None;
+    }
+    let fit = saturator_fit(manual_of(device, "Type", 0.0) as i32);
+    let mut approximated = Vec::new();
+    let mut dropped = Vec::new();
+    // [DATA 0 .. 7; the order seen in Live 12.4's menu, round 190cw]: the Ember curve and the
+    // drive / output offsets that fit Live's curve best (saturator_fit)
+    approximated.push(if fit.character > 0 {
+        format!("curve {} as Ember's {} character", fit.name, if fit.character == 26 { "Wavefold" } else { "unknown" })
+    } else {
+        format!("curve {} as Ember's {}", fit.name, ["tube", "tape", "transistor", "fuzz"][fit.style.clamp(0, 3) as usize])
+    });
+    // Drive [DATA -36 .. 36 dB; MEASURED 190cz: a gain in dB before the curve] + the type's offset
+    let pre_drive_db = manual_of(device, "PreDrive", 0.0);
+    let drive_db = pre_drive_db + fit.drive_db;
+    let input_gain_value = if drive_db < 0.0 { Some(lin_value(drive_db, -24.0, 24.0)) } else { None };
+    if manual_bool_of(device, "ColorOn", false) && (manual_of(device, "BaseDrive", 0.0).abs() > 0.05 || manual_of(device, "ColorDepth", 0.0).abs() > 0.05) {
+        dropped.push("Color (the two shaping filters)".to_string());
+    }
+    if manual_of(device, "PostClip", 0.0) as i32 != 0 {
+        dropped.push("output clip".to_string());
+    }
+    if manual_bool_of(device, "PreDcFilter", false) {
+        dropped.push("DC filter".to_string());
+    }
+    if drive_db < -24.0 {
+        approximated.push(format!("drive {:.1} dB (Ember's input: down to -24 dB)", pre_drive_db));
+    }
+    if drive_db > 36.0 {
+        approximated.push(format!("drive {:.1} dB (Ember's drive: up to {:.1} dB for this curve)", pre_drive_db, 36.0 - fit.drive_db));
+    }
+    Some(SaturatorPlan {
+        fit,
+        style_value: fit.style as f32 / 3.0,
+        character: fit.character,
+        pre_drive_db,
+        drive_db,
+        drive_value: lin_value(drive_db, 0.0, 36.0),
+        input_gain_value,
+        output_value: lin_value(manual_of(device, "PostDrive", 0.0) + fit.output_db, -18.0, 18.0),
+        mix: unit(manual_of(device, "DryWet", 1.0)),
+        approximated,
+        dropped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4641,5 +4927,191 @@ mod tests {
         // a file part rides along after the state
         let packed = convolver_pack_blob(b"state", b"file-bytes");
         assert_eq!(convolver_unpack_blob(&packed), Some((b"state".to_vec(), b"file-bytes".to_vec())));
+    }
+
+    fn parsed(xml: &str) -> crate::xml::Document {
+        let mut doc = crate::xml::Document::default();
+        doc.parse(xml.to_string()).expect("test XML parses");
+        doc
+    }
+    fn utility_xml(gain: f64, mute: bool, phase_l: bool, channel_mode: i32, width: f64, mono: bool, balance: f64, bass_mono: bool) -> String {
+        // AlsDevices190bqTests.inc's device(): parameters as Manual, flags as Manual booleans.
+        let b = |v: bool| if v { "true" } else { "false" };
+        format!(
+            "<StereoGain><Gain><Manual Value=\"{gain}\" /></Gain><Mute><Manual Value=\"{}\" /></Mute>\
+             <PhaseInvertL><Manual Value=\"{}\" /></PhaseInvertL><PhaseInvertR><Manual Value=\"false\" /></PhaseInvertR>\
+             <Mono><Manual Value=\"{}\" /></Mono><BassMono><Manual Value=\"{}\" /></BassMono>\
+             <ChannelMode><Manual Value=\"{channel_mode}\" /></ChannelMode><StereoWidth><Manual Value=\"{width}\" /></StereoWidth>\
+             <Balance><Manual Value=\"{balance}\" /></Balance></StereoGain>",
+            b(mute),
+            b(phase_l),
+            b(mono),
+            b(bass_mono)
+        )
+    }
+
+    // AlsDevices190bqTests.inc (round 190bq): readUtility / utilityToUtility / liveUtilityOf.
+    #[test]
+    fn utility_read_plan_and_back() {
+        // an exact case round-trips: the plan's parameters give the same settings back
+        let doc = parsed(&utility_xml(2.0, false, false, 0, 1.0, false, 0.0, false));
+        let live = read_utility(&doc.root().unwrap());
+        assert!(near(live.gain, 2.0, 1e-12) && live.channel_mode == 0 && !live.mono);
+        assert!(utility_is_exact(&live));
+        let plan = utility_plan(&doc.root().unwrap()).unwrap();
+        assert!(plan.approximated.is_empty() && plan.dropped.is_empty());
+        assert_eq!(plan.balance_value, 0.5);
+        let back = live_utility_of(&[plan.gain_value, plan.balance_value, plan.matrix_values[0], plan.matrix_values[1], plan.matrix_values[2], plan.matrix_values[3]]);
+        let back = back.expect("the exact case is exportable");
+        let (m, bm) = (utility_matrix(&live), utility_matrix(&back));
+        assert!(near(bm.ll, m.ll, 1e-6) && near(bm.rl, m.rl, 1e-6) && near(bm.lr, m.lr, 1e-6) && near(bm.rr, m.rr, 1e-6));
+        assert!((back.gain / live.gain - 1.0).abs() < 1e-5);
+
+        // outside the exact part: kept, and listed (190bq's cases)
+        let doc = parsed(&utility_xml(56.2341309, false, false, 1, 1.0, false, 0.0, false));
+        let plan = utility_plan(&doc.root().unwrap()).unwrap();
+        assert!(near(plan.gain_value as f64, 1.0, 1e-6)); // +35 dB clamped to the knob's top
+        assert!(plan.approximated.iter().any(|n| n.contains("gain 35.0 dB")), "{:?}", plan.approximated);
+        let doc = parsed(&utility_xml(0.01, false, false, 1, 1.0, false, 0.0, false));
+        let plan = utility_plan(&doc.root().unwrap()).unwrap();
+        assert!(plan.gain_value > 0.0); // never the knob's "mute"
+        assert!(plan.approximated.iter().any(|n| n.contains("gain -40.0 dB")), "{:?}", plan.approximated);
+        let doc = parsed(&utility_xml(1.0, false, false, 1, 4.0, false, -0.5, true));
+        let plan = utility_plan(&doc.root().unwrap()).unwrap();
+        assert!(plan.approximated.iter().any(|n| n.contains("width 400 % with a balance")), "{:?}", plan.approximated);
+        assert!(plan.dropped.iter().any(|n| n == "Bass Mono (below 120 Hz)"), "{:?}", plan.dropped);
+        // width 0.5: ll coefficient 0.75, rl 0.25 (190bq)
+        let doc = parsed(&utility_xml(1.0, false, false, 1, 0.5, false, 0.0, false));
+        let plan = utility_plan(&doc.root().unwrap()).unwrap();
+        assert!(plan.approximated.is_empty());
+        assert!(near(plan.matrix_values[0] as f64 * 4.0 - 2.0, 0.75, 1e-6));
+        assert!(near(plan.matrix_values[1] as f64 * 4.0 - 2.0, 0.25, 1e-6));
+
+        // a LYNX Utility with a balance or a free matrix has no exact Live form: not exported
+        assert!(live_utility_of(&[0.5, 0.5, 0.75, 0.5, 0.5, 0.75]).is_some());
+        assert!(live_utility_of(&[0.5, 0.7, 0.75, 0.5, 0.5, 0.75]).is_none());
+        assert!(live_utility_of(&[0.5, 0.5, 0.75, 0.6, 0.5, 0.75]).is_none());
+        assert!(live_utility_of(&[0.5, 0.5]).is_none());
+        // mute at the bottom of the knob comes back as mute
+        let muted = live_utility_of(&[0.0, 0.5, 0.75, 0.5, 0.5, 0.75]).unwrap();
+        assert!(muted.mute && near(muted.gain, 1.0, 1e-12));
+    }
+
+    #[test]
+    fn utility_legacy_gain_and_gate() {
+        // LegacyMode: the pre-Live-10 gain, in dB
+        let doc = parsed("<StereoGain><LegacyMode Value=\"true\" /><LegacyGain><Manual Value=\"6.0\" /></LegacyGain></StereoGain>");
+        let live = read_utility(&doc.root().unwrap());
+        assert!(near(live.gain, gain_of_db(6.0), 1e-15));
+        assert!(utility_plan(&doc.root().unwrap()).is_some());
+        // neither Gain nor LegacyGain: not a Utility device
+        let doc = parsed("<StereoGain><Mute><Manual Value=\"true\" /></Mute></StereoGain>");
+        assert!(utility_plan(&doc.root().unwrap()).is_none());
+        let defaults = read_utility(&parsed("<StereoGain />").root().unwrap());
+        assert_eq!(defaults, LiveUtility::default());
+    }
+
+    // AlsDevices190bqTests.inc als190bq_simpler_settings (the region law).
+    #[test]
+    fn simpler_region_and_voices() {
+        // start 25% of the part, length 50% of the rest, the last half of that looping
+        let r = simpler_region(1000.0, 9000.0, 0.25, 0.5, 0.5);
+        assert!(near(r.start, 3000.0, 1e-9) && near(r.end, 6000.0, 1e-9) && near(r.loop_start, 4500.0, 1e-9));
+        // every fraction clamps to 0..1; an empty span stays empty
+        let r = simpler_region(1000.0, 9000.0, 2.0, 2.0, 2.0);
+        assert!(near(r.start, 9000.0, 1e-9) && near(r.end, 9000.0, 1e-9) && near(r.loop_start, 9000.0, 1e-9));
+        let r = simpler_region(500.0, 400.0, 0.5, 0.5, 0.5);
+        assert!(near(r.start, 500.0, 1e-9));
+        assert_eq!(simpler_voices(0), 1);
+        assert_eq!(simpler_voices(5), 6);
+        assert_eq!(simpler_voices(8), 10);
+        assert_eq!(simpler_voices(11), 16);
+        assert_eq!(simpler_voices(14), 32);
+        assert_eq!(simpler_voices(99), 32);
+        assert_eq!(simpler_voices(-3), 1);
+    }
+
+    #[test]
+    fn saturator_fit_table() {
+        // AlsDevices190cfTests.inc (190da fits): name, style, character, drive offset, output offset
+        let want = [
+            ("Analog Clip", 2, 0, 0.5, 0.2),
+            ("Soft Sine", 2, 0, 4.0, 0.2),
+            ("Bass Shaper", 1, 0, -1.5, 0.1),
+            ("Medium Curve", 2, 0, 7.5, 0.1),
+            ("Hard Curve", 1, 0, 17.0, 0.2),
+            ("Sinoid Fold", 0, 26, -6.5, 9.9),
+            ("Digital Clip", 2, 0, 0.0, 0.0),
+            ("Waveshaper", 1, 0, 2.0, -2.0),
+        ];
+        for (i, (name, style, character, drive, output)) in want.iter().enumerate() {
+            let f = saturator_fit(i as i32);
+            assert_eq!((f.name, f.style, f.character), (*name, *style, *character), "type {i}");
+            assert!(near(f.drive_db, *drive, 1e-12) && near(f.output_db, *output, 1e-12), "type {i}");
+        }
+        assert_eq!(saturator_fit(-1).name, "Analog Clip");
+        assert_eq!(saturator_fit(99).name, "Waveshaper");
+    }
+
+    #[test]
+    fn side_input_laws() {
+        let side = |xml: &str| {
+            let doc = parsed(xml);
+            side_input_of(&doc.root().unwrap())
+        };
+        let on = |target: &str| format!("<Compressor2><SideChain><OnOff><Manual Value=\"true\" /></OnOff><RoutedInput><Routable><Target Value=\"{target}\" /></Routable></RoutedInput></SideChain></Compressor2>");
+        // PostMixerOut is the tap LYNX's side chain is (the insert's post-fader output)
+        assert_eq!(side(&on("AudioIn/Track.3/PostMixerOut")), SideInput { on: true, track_id: 3, other_tap: false });
+        assert_eq!(side(&on("AudioIn/Track.12/PreFxOut")), SideInput { on: true, track_id: 12, other_tap: true });
+        assert_eq!(side(&on("AudioIn/Track.1/SomeDevice")), SideInput { on: true, track_id: 1, other_tap: true });
+        // no track: the id stays -1, the tap flag stays false
+        assert_eq!(side(&on("AudioIn/None")), SideInput { on: true, track_id: -1, other_tap: false });
+        assert_eq!(side(&on("AudioIn/Track./PostMixerOut")), SideInput { on: true, track_id: -1, other_tap: false });
+        // switched off: nothing is read, even with a target present
+        let off = on("AudioIn/Track.3/PostMixerOut").replace("Value=\"true\"", "Value=\"false\"");
+        assert_eq!(side(&off), SideInput::default());
+        assert_eq!(side("<Compressor2 />"), SideInput::default());
+    }
+
+    // AlsDevices190cfTests.inc (190da): the Saturator curve table and the drive offsets.
+    #[test]
+    fn saturator_plan_laws() {
+        let curve_notes = [
+            "curve Analog Clip as Ember's transistor",
+            "curve Soft Sine as Ember's transistor",
+            "curve Bass Shaper as Ember's tape",
+            "curve Medium Curve as Ember's transistor",
+            "curve Hard Curve as Ember's tape",
+            "curve Sinoid Fold as Ember's Wavefold character",
+            "curve Digital Clip as Ember's transistor",
+            "curve Waveshaper as Ember's tape",
+        ];
+        let offsets = [0.5, 4.0, -1.5, 7.5, 17.0, -6.5, 0.0, 2.0];
+        for kind in 0..8 {
+            let xml = format!("<Saturator><PreDrive><Manual Value=\"12.0\" /></PreDrive><Type><Manual Value=\"{kind}\" /></Type><PostDrive><Manual Value=\"0.0\" /></PostDrive><DryWet><Manual Value=\"1.0\" /></DryWet></Saturator>");
+            let doc = parsed(&xml);
+            let plan = saturator_plan(&doc.root().unwrap()).expect("a Saturator");
+            assert!(plan.approximated.iter().any(|n| n == curve_notes[kind]), "type {kind}: {:?}", plan.approximated);
+            assert!(near(plan.drive_db, 12.0 + offsets[kind], 1e-12), "type {kind}");
+            assert_eq!(plan.character == 26, kind == 5, "type {kind}");
+        }
+        // a quiet drive goes under 0 dB onto Ember's input gain (190cf: -6 dB at type 0 -> -5.5 dB in)
+        let doc = parsed("<Saturator><PreDrive><Manual Value=\"-6.0\" /></PreDrive><Type><Manual Value=\"0\" /></Type><PostDrive><Manual Value=\"0.0\" /></PostDrive></Saturator>");
+        let plan = saturator_plan(&doc.root().unwrap()).unwrap();
+        assert!(near(plan.drive_db, -5.5, 1e-12));
+        assert_eq!(plan.drive_value, 0.0);
+        assert!(near(plan.input_gain_value.unwrap() as f64, (-5.5 + 24.0) / 48.0, 1e-6));
+        assert!(near(plan.mix as f64, 1.0, 1e-12)); // DryWet absent: the fallback is 1
+        // the gate: both drives must be carried
+        let doc = parsed("<Saturator><PreDrive><Manual Value=\"0\" /></PreDrive></Saturator>");
+        assert!(saturator_plan(&doc.root().unwrap()).is_none());
+        // out-of-range drive and output offsets, and the dropped settings (190cf's Hard Curve case)
+        let doc = parsed("<Saturator><PreDrive><Manual Value=\"30.0\" /></PreDrive><Type><Manual Value=\"4\" /></Type><PostDrive><Manual Value=\"-30.0\" /></PostDrive><PostClip><Manual Value=\"1\" /></PostClip><ColorOn><Manual Value=\"true\" /></ColorOn><BaseDrive><Manual Value=\"0.5\" /></BaseDrive></Saturator>");
+        let plan = saturator_plan(&doc.root().unwrap()).unwrap();
+        assert!(plan.approximated.iter().any(|n| n == "drive 30.0 dB (Ember's drive: up to 19.0 dB for this curve)"), "{:?}", plan.approximated);
+        assert!(plan.dropped.iter().any(|n| n == "output clip"));
+        assert!(plan.dropped.iter().any(|n| n == "Color (the two shaping filters)"));
+        assert!(near(plan.output_value as f64, 0.0, 1e-12)); // -30 dB + the fit's +0.2, clamped onto -18..18
+        assert!(near(plan.style_value as f64, 1.0 / 3.0, 1e-6)); // Hard Curve is tape (style 1 of 0..3)
     }
 }

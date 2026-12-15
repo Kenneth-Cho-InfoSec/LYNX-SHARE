@@ -22,6 +22,7 @@ pub mod pro_editors;
 pub mod render;
 pub mod sample_properties;
 pub mod session_mixer;
+pub mod smart_tempo;
 pub mod session_ring;
 pub mod settings_pages;
 pub mod step_edit;

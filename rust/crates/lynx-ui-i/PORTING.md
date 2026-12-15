@@ -5,7 +5,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 `src/ui/PlaylistPoints190lw.inc`, `src/ui/PlaylistRange190pa.inc` and
 `src/ui/PlaylistStretch190st.inc`. The JUCE component and the final `juce::Graphics` calls stay with the host.
 
-`cargo test -p lynx-ui-i` is green (128 tests).
+`cargo test -p lynx-ui-i` is green (139 tests).
 
 ## Checked first, not duplicated
 
@@ -84,6 +84,21 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
   rules / clear-and-pass-through), the band mouse-up decision (select point / select clip / keep band), the pen
   start distance and the C++-exact pen thinning tolerance (1.5 px of the body, clamped 0.4%..2%). Point maths
   stay in `lynx-platform`'s `playlist_points`.
+- `RangeEdit` (`range_state`): the draw/move drag itself — `begin` from the mouse-down decision, `drag_update`'s
+  draft, `up` (replay a plain click / commit the drawn range / apply `rangeedit::move_range`), and the range keys
+  and menu commands over the core `rangeedit` (copy/cut with the clipboard's newest flag and top track, clear,
+  paste through `paste_target` with its skipped-lane count, duplicate, split, render's clip list, deselect),
+  keyed with `lynx-platform`'s `range_key_command`. Tests from `tests/AutoModes190paTests.inc`.
+- `PointEdit` (`point_state`): the pen / band / group-move drags and the point keys — the pen starts 3 px from
+  the press, draws with `drawmode::draw_line` and thins on release over the stroke's tick span (a click toggles
+  the clip instead), the band selects through `playlist_points::band_selection` and releases to a point / clip /
+  kept band, the move re-applies `moved_points` from the press snapshot (Shift/Ctrl pressed after the click
+  constrain it), and Delete/Esc/Cmd+C/X/V edit through `autopoints` (the point clipboard, an incoming
+  cross-window clipboard on paste). The spot, tick/value mapping and repaint stay host. Tests from
+  `tests/Issues190lwTests.inc`.
+- `ClipGainDrag` (`src/drag.rs`): the gain handle's group drag — the candidates are the selection when the
+  pressed clip is in it (else just that clip), audio clips only, each from its press gain by one dB delta, plus
+  `clip_gain_text` (-INF at the floor) and the drag hint.
 
 ### Magic lasso (`src/core/MagicLasso.h`) - `src/magic_lasso.rs`
 - The mouse trail (loop closing, pauses, capture, the 250-point tail), the polygon tests, the clip's inset test
@@ -180,12 +195,13 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
   the popup menus, and the host sample-analysis wiring behind auto-warp / quantize (the commands themselves are
   ported behind `SampleAnalysis`). Once `lynx-engine-g` builds, move the duplicated warp laws (`beat_at`,
   `seconds_at`, `clip_tick_of_beat`, gaps, grip lengths) back to it.
-- The rest of `PlaylistComponent.h` / `.cpp`: the remaining drag kinds (paint, erase, mute sweep, knife
-  application, time selection / range move, clip gain), the track header menu flows and the painting stay
-  with the host. Some of it is in `lynx-ui-b`'s `PlaylistState` and `lynx-platform`'s `playlist_view` /
+- The rest of `PlaylistComponent.h` / `.cpp`: the other drag kinds (seek/listen, pan and the zooms, lane draw /
+  point / tension, swipe, perf-launch, markers), the track header menu flows and the painting stay with the host
+  (paint, erase, mute sweep, knife application, time selection / range move and clip gain are in `src/drag.rs` /
+  `range_state`). Some of it is in `lynx-ui-b`'s `PlaylistState` and `lynx-platform`'s `playlist_view` /
   `playlist_range`.
-- `PlaylistPoints190lw.inc` / `PlaylistRange190pa.inc`: the remaining point/range mouse/keyboard state machines
-  (the actual edit application, selection mutation, repaint/hint wiring) stay host glue; their pure down/up
-  decisions are in `range_state` / `point_state`, and the geometry/command maths are in `lynx-platform`'s
-  `playlist_points` / `playlist_range` (not duplicated).
+- `PlaylistPoints190lw.inc` / `PlaylistRange190pa.inc`: spot finding (`curveSpotAt`, `nearLaneLine` is in
+  `lynx-platform`), the cross-window clipboard publish/claim, the range menu's JUCE menu, and the repaint/hint
+  wiring stay host glue; the point/range drag and key state machines are `PointEdit` / `RangeEdit` above, and
+  the geometry/command maths are in `lynx-platform`'s `playlist_points` / `playlist_range` (not duplicated).
 - Key-map registration (`KeyMap`, actions and chords) is in the key-map port, not in this crate.

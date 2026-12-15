@@ -13,7 +13,7 @@
 use lynx_core::song::mixer::{EffectKind, EffectSlot, MAX_EFFECT_PARAMS};
 use lynx_core::song::{ForeignPlugin, ForeignPluginFormat};
 
-use crate::substitutes_data::{device_defaults_for, match_key, plugin_name_key, plugin_substitutes, Shape, Source, SubstituteEntry, SubstituteParamMap};
+use crate::substitutes_data::{device_defaults_for, match_key, plugin_substitutes, Shape, Source, SubstituteEntry, SubstituteParamMap};
 
 // What a substitute is matched on and translated from: the original plugin's identity and its own saved state.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -303,7 +303,7 @@ struct Vst2Params {
 
 fn vst2_params(state: &[u8]) -> Option<Vst2Params> {
     let mut pos = 0usize;
-    let mut i32v = |pos: &mut usize| -> Option<i32> {
+    let i32v = |pos: &mut usize| -> Option<i32> {
         if *pos + 4 > state.len() {
             return None;
         }
@@ -854,16 +854,18 @@ mod tests {
         assert_eq!(errors, 0);
         let e = &entries[0];
         let lin = &e.params[0];
-        assert!((map_value(lin, 50.0) - 0.5).abs() < 1e-6);
-        assert_eq!(map_value(lin, -50.0), 0.0); // clamped input: u=0 -> outLo clamped by callers' range here 0..1 curve? linear returns out_lo directly
+        // C++ `mapValue`, linear: u clamped to 0..1, returns outLo + u*(outHi-outLo) (not clamped to 0..1)
+        assert!((map_value(lin, 50.0) - (-10.0)).abs() < 1e-6);
+        assert_eq!(map_value(lin, -50.0), -20.0); // clamped input: u=0 -> out_lo
         assert!((map_value(lin, 150.0) - 0.0).abs() < 1e-6); // u clamped to 1 -> out_hi = 0
         let curve = &e.params[1];
         assert_eq!(map_value(curve, -5.0), 0.2);
         assert!((map_value(curve, 25.0) - 0.35).abs() < 1e-6);
         assert_eq!(map_value(curve, 500.0), 1.0);
         let steps = &e.params[2];
-        assert_eq!(map_value(steps, 0.9999995), 0.0);
-        assert_eq!(map_value(steps, 1.0 - 9e-7), 1.0); // within the 1e-6 tolerance of the step point
+        assert_eq!(map_value(steps, 0.9999985), 0.0); // more than 1e-6 below the step point at 1
+        assert_eq!(map_value(steps, 0.9999995), 1.0); // within the 1e-6 tolerance of the step point
+        assert_eq!(map_value(steps, 1.0 - 9e-7), 1.0);
         assert_eq!(map_value(steps, 2.0), 1.0);
     }
 
@@ -877,9 +879,7 @@ mod tests {
         assert_eq!(errors, 0, "{errors}");
 
         // by VST2 id (format vst2 or none only)
-        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst2, vst2_id: 0x53744542, name: "Some renamed plugin".into(), instrument: false, ..Default::default() };
-        let _ = &mut id;
-        id.instrument = false;
+        let id = PluginIdentity { format: ForeignPluginFormat::Vst2, vst2_id: 0x53744542, name: "Some renamed plugin".into(), ..Default::default() };
         assert_eq!(find_plugin_substitute_in(&entries, &id, false).map(|e| e.key.as_str()), Some("echo"));
         let mut as_vst3 = id.clone();
         as_vst3.format = ForeignPluginFormat::Vst3;
@@ -892,9 +892,9 @@ mod tests {
         // by CLAP id, by waves name from the state, by file name
         let clap = PluginIdentity { format: ForeignPluginFormat::Clap, clap_id: "org.example.geb".into(), ..Default::default() };
         assert_eq!(find_plugin_substitute_in(&entries, &clap, true).map(|e| e.key.as_str()), Some("geb"));
-        let mut shell = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 15.5_x64".into(), state: waves_component("RComp", "0"), ..Default::default() };
+        let mut shell = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 15.5_x64".into(), state: waves_component("RComp", "0", "SETUP_A"), ..Default::default() };
         assert_eq!(find_plugin_substitute_in(&entries, &shell, true).map(|e| e.key.as_str()), Some("geb"));
-        shell.state = waves_component("Vocal Rider", "0");
+        shell.state = waves_component("Vocal Rider", "0", "SETUP_A");
         assert_eq!(find_plugin_substitute_in(&entries, &shell, true), None); // shell file name must not match
         // by name, case and punctuation aside; unknown name: nothing
         let proq = PluginIdentity { name: "renamed thing!".into(), ..Default::default() };
@@ -967,7 +967,7 @@ mod tests {
         assert!((slot.params[12] - 0.5).abs() < 1e-6 && (slot.mix - 0.25).abs() < 1e-6);
 
         // unreadable state (a chunk state has no float parameters): defaults kept
-        t.state = b"chunk-bytes";
+        t.state = b"chunk-bytes".to_vec();
         let (slot, translated) = make_substitute_slot(entry, Some(&t));
         assert_eq!(translated, 0);
         assert_eq!(slot.mix, 1.0);
@@ -1062,7 +1062,7 @@ mod tests {
             format: ForeignPluginFormat::Vst3,
             name: "WaveShell1-VST3 15.5_x64".into(),
             path: "C:\\VST3\\WaveShell1-VST3 15.5_x64.vst3".into(),
-            state: waves_component("RComp", "160.31 -15 0 * * 0.5"),
+            state: waves_component("RComp", "160.31 -15 0 * * 0.5", "SETUP_A"),
             ..Default::default()
         };
         let entry = find_plugin_substitute(&shell, false).expect("rcomp entry");

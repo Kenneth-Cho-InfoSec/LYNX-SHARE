@@ -1,0 +1,321 @@
+KIND harmor hints=1
+H harmor 0 note="part B switched on" pat="" scope="" apply=1 sets=
+KIND ogun hints=1
+H ogun 0 note="the delay on at 97 BPM" pat="pat:bpm" scope="" apply=0 sets=[65]=3f800000
+KIND kepler hints=1
+H kepler 0 note="the LFO on the pitch, retriggered by a note after a gap" pat="pat:gap" scope="" apply=0 sets=[10]=3f800000[34]=3f800000[5]=3f19999a[35]=3f000000[6]=00000000[8]=00000000[7]=00000000
+KIND slayer hints=1
+H slayer 0 note="glissando on with Slayer's wheel up" pat="" scope="" apply=0 sets=[27]=3f800000[28]=42fe0000
+KIND sawer hints=6
+H sawer 0 note="Mod 1: velocity to the cutoff at full amount" pat="pat:vel:0.2" scope="" apply=1 sets=
+H sawer 1 note="Mod 2: velocity to the cutoff at full amount" pat="pat:vel:0.2" scope="" apply=1 sets=
+H sawer 2 note="Mod 3: velocity to the cutoff at full amount" pat="pat:vel:0.2" scope="" apply=1 sets=
+H sawer 3 note="Mod 4: velocity to the cutoff at full amount" pat="pat:vel:0.2" scope="" apply=1 sets=
+H sawer 4 note="Mod 5: velocity to the cutoff at full amount" pat="pat:vel:0.2" scope="" apply=1 sets=
+H sawer 5 note="Mod 6: velocity to the cutoff at full amount" pat="pat:vel:0.2" scope="" apply=1 sets=
+KIND toxic hints=44
+H toxic 0 note="FX 1 on as type 0" pat="pat:long+pat:bpm" scope="FX 1 " apply=0 sets=[236]=3f800000[314]=00000000
+H toxic 1 note="FX 1 on as type 1" pat="pat:long" scope="FX 1 " apply=0 sets=[236]=3f800000[314]=3f800000
+H toxic 2 note="FX 1 on as type 2" pat="pat:long" scope="FX 1 " apply=0 sets=[236]=3f800000[314]=40000000
+H toxic 3 note="FX 1 on as type 3" pat="pat:long" scope="FX 1 " apply=0 sets=[236]=3f800000[314]=40400000
+H toxic 4 note="FX 1 on as type 4" pat="pat:long" scope="FX 1 " apply=0 sets=[236]=3f800000[314]=40800000
+H toxic 5 note="FX 1 on as type 5" pat="pat:long" scope="FX 1 " apply=0 sets=[236]=3f800000[314]=40a00000
+H toxic 6 note="FX 2 on as type 0" pat="pat:long+pat:bpm" scope="FX 2 " apply=0 sets=[237]=3f800000[315]=00000000
+H toxic 7 note="FX 2 on as type 1" pat="pat:long" scope="FX 2 " apply=0 sets=[237]=3f800000[315]=3f800000
+H toxic 8 note="FX 2 on as type 2" pat="pat:long" scope="FX 2 " apply=0 sets=[237]=3f800000[315]=40000000
+H toxic 9 note="FX 2 on as type 3" pat="pat:long" scope="FX 2 " apply=0 sets=[237]=3f800000[315]=40400000
+H toxic 10 note="FX 2 on as type 4" pat="pat:long" scope="FX 2 " apply=0 sets=[237]=3f800000[315]=40800000
+H toxic 11 note="FX 2 on as type 5" pat="pat:long" scope="FX 2 " apply=0 sets=[237]=3f800000[315]=40a00000
+H toxic 12 note="FX 1 a flanger with feedback" pat="pat:long" scope="" apply=0 sets=[236]=3f800000[314]=40400000[240]=3f800000[246]=3f800000
+H toxic 13 note="FX 1 a free-running delay" pat="pat:long" scope="" apply=0 sets=[236]=3f800000[314]=00000000[304]=00000000[276]=3f800000[268]=3f000000
+H toxic 14 note="FX 2 a flanger with feedback" pat="pat:long" scope="" apply=0 sets=[237]=3f800000[315]=40400000[241]=3f800000[247]=3f800000
+H toxic 15 note="FX 2 a free-running delay" pat="pat:long" scope="" apply=0 sets=[237]=3f800000[315]=00000000[305]=00000000[277]=3f800000[269]=3f000000
+H toxic 16 note="the sequencer playing, step 1 a note" pat="pat:vlong" scope="" apply=0 sets=[157]=3f800000[163]=3f051eb8
+H toxic 17 note="the sequencer playing 64 steps, step 1 a note" pat="pat:vlong" scope="" apply=0 sets=[157]=3f800000[162]=3f800000[163]=3f051eb8
+H toxic 18 note="the sequencer playing, step 2 a note" pat="pat:vlong" scope="" apply=0 sets=[157]=3f800000[164]=3f051eb8
+H toxic 19 note="the sequencer playing 64 steps, step 2 a note" pat="pat:vlong" scope="" apply=0 sets=[157]=3f800000[162]=3f800000[164]=3f051eb8
+H toxic 20 note="the sequencer playing 64 rising steps" pat="pat:vlong" scope="" apply=1 sets=
+H toxic 21 note="Mod 1: LFO 1 on the cutoff" pat="pat:long" scope="Mod 1 " apply=1 sets=
+H toxic 22 note="Mod 2: LFO 1 on the cutoff" pat="pat:long" scope="Mod 2 " apply=1 sets=
+H toxic 23 note="Mod 3: LFO 1 on the cutoff" pat="pat:long" scope="Mod 3 " apply=1 sets=
+H toxic 24 note="Mod 4: LFO 1 on the cutoff" pat="pat:long" scope="Mod 4 " apply=1 sets=
+H toxic 25 note="Mod 5: LFO 1 on the cutoff" pat="pat:long" scope="Mod 5 " apply=1 sets=
+H toxic 26 note="Mod 6: LFO 1 on the cutoff" pat="pat:long" scope="Mod 6 " apply=1 sets=
+H toxic 27 note="Mod 7: LFO 1 on the cutoff" pat="pat:long" scope="Mod 7 " apply=1 sets=
+H toxic 28 note="Mod 8: LFO 1 on the cutoff" pat="pat:long" scope="Mod 8 " apply=1 sets=
+H toxic 29 note="Osc 1 sounding with Osc 2, both restarting their phase" pat="" scope="" apply=0 sets=[25]=3f800000[103]=3f800000[49]=00000000[26]=3f800000[104]=3f800000[50]=00000000[32]=3f000000[31]=3f000000[38]=3f000000[37]=3f000000
+H toxic 30 note="Osc 1 sounding, decaying to silence" pat="pat:long" scope="Osc 1 " apply=0 sets=[25]=3f800000[103]=3f800000[73]=00000000[85]=00000000
+H toxic 31 note="Osc 2 sounding with Osc 3, both restarting their phase" pat="" scope="" apply=0 sets=[26]=3f800000[104]=3f800000[50]=00000000[27]=3f800000[105]=3f800000[51]=00000000[33]=3f000000[32]=3f000000[39]=3f000000[38]=3f000000
+H toxic 32 note="Osc 2 sounding, decaying to silence" pat="pat:long" scope="Osc 2 " apply=0 sets=[26]=3f800000[104]=3f800000[74]=00000000[86]=00000000
+H toxic 33 note="Osc 3 sounding with Osc 4, both restarting their phase" pat="" scope="" apply=0 sets=[27]=3f800000[105]=3f800000[51]=00000000[28]=3f800000[106]=3f800000[52]=00000000[34]=3f000000[33]=3f000000[40]=3f000000[39]=3f000000
+H toxic 34 note="Osc 3 sounding, decaying to silence" pat="pat:long" scope="Osc 3 " apply=0 sets=[27]=3f800000[105]=3f800000[75]=00000000[87]=00000000
+H toxic 35 note="Osc 4 sounding with Osc 5, both restarting their phase" pat="" scope="" apply=0 sets=[28]=3f800000[106]=3f800000[52]=00000000[29]=3f800000[107]=3f800000[53]=00000000[35]=3f000000[34]=3f000000[41]=3f000000[40]=3f000000
+H toxic 36 note="Osc 4 sounding, decaying to silence" pat="pat:long" scope="Osc 4 " apply=0 sets=[28]=3f800000[106]=3f800000[76]=00000000[88]=00000000
+H toxic 37 note="Osc 5 sounding with Osc 6, both restarting their phase" pat="" scope="" apply=0 sets=[29]=3f800000[107]=3f800000[53]=00000000[30]=3f800000[108]=3f800000[54]=00000000[36]=3f000000[35]=3f000000[42]=3f000000[41]=3f000000
+H toxic 38 note="Osc 5 sounding, decaying to silence" pat="pat:long" scope="Osc 5 " apply=0 sets=[29]=3f800000[107]=3f800000[77]=00000000[89]=00000000
+H toxic 39 note="Osc 6 sounding with Osc 1, both restarting their phase" pat="" scope="" apply=0 sets=[30]=3f800000[108]=3f800000[54]=00000000[25]=3f800000[103]=3f800000[49]=00000000[31]=3f000000[36]=3f000000[37]=3f000000[42]=3f000000
+H toxic 40 note="Osc 6 sounding, decaying to silence" pat="pat:long" scope="Osc 6 " apply=0 sets=[30]=3f800000[108]=3f800000[78]=00000000[90]=00000000
+H toxic 41 note="the filter envelope decaying onto a low cutoff" pat="pat:long" scope="" apply=0 sets=[23]=3f800000[19]=00000000[21]=00000000[15]=3e4ccccd
+H toxic 42 note="LFO 1 on the cutoff, a note after a gap" pat="pat:gap" scope="" apply=0 sets=[24]=3f800000[13]=3f000000[6]=00000000
+H toxic 43 note="LFO 2 on the pitch, a note after a gap" pat="pat:gap" scope="" apply=0 sets=[12]=3f800000[14]=3f000000[6]=00000000
+KIND transistorbass hints=4
+H transistorbass 0 note="the sequencer on, the note playing the edited program" pat="pat:one+pat:long" scope="" apply=1 sets=
+H transistorbass 1 note="the sequencer on, the edited program's 16 steps gated on rising notes" pat="pat:one+pat:long" scope="" apply=1 sets=
+H transistorbass 2 note="the sequencer on, every step gated and accented" pat="pat:one+pat:long" scope="" apply=1 sets=
+H transistorbass 3 note="the delay on, the sequencer off" pat="pat:long" scope="" apply=0 sets=[101]=00000000[32]=3f800000
+KIND drumaxx hints=115
+H drumaxx 0 note="Pad 1's layers up" pat="pat:allkeys" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000
+H drumaxx 1 note="Pad 1's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000
+H drumaxx 2 note="Pad 1's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000[27]=3f800000[26]=3f800000[18]=3f000000[9]=3f800000[5]=3f800000
+H drumaxx 3 note="Pad 1's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000[35]=41e00000[39]=3f800000
+H drumaxx 4 note="Pad 1's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000[36]=41e00000[40]=3f800000
+H drumaxx 5 note="Pad 1's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000[37]=41e00000[41]=3f800000
+H drumaxx 6 note="Pad 1's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 1 " apply=0 sets=[0]=3f800000[2]=00000000[22]=3f800000[24]=3f800000[30]=3f800000[7]=3f800000[38]=41e00000[42]=3f800000
+H drumaxx 7 note="Pad 2's layers up" pat="pat:allkeys" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000
+H drumaxx 8 note="Pad 2's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000
+H drumaxx 9 note="Pad 2's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000[71]=3f800000[70]=3f800000[62]=3f000000[53]=3f800000[5]=3f800000
+H drumaxx 10 note="Pad 2's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000[79]=41e00000[83]=3f800000
+H drumaxx 11 note="Pad 2's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000[80]=41e00000[84]=3f800000
+H drumaxx 12 note="Pad 2's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000[81]=41e00000[85]=3f800000
+H drumaxx 13 note="Pad 2's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 2 " apply=0 sets=[44]=3f800000[46]=00000000[66]=3f800000[68]=3f800000[74]=3f800000[51]=3f800000[82]=41e00000[86]=3f800000
+H drumaxx 14 note="Pad 3's layers up" pat="pat:allkeys" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000
+H drumaxx 15 note="Pad 3's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000
+H drumaxx 16 note="Pad 3's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000[115]=3f800000[114]=3f800000[106]=3f000000[97]=3f800000[5]=3f800000
+H drumaxx 17 note="Pad 3's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000[123]=41e00000[127]=3f800000
+H drumaxx 18 note="Pad 3's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000[124]=41e00000[128]=3f800000
+H drumaxx 19 note="Pad 3's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000[125]=41e00000[129]=3f800000
+H drumaxx 20 note="Pad 3's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 3 " apply=0 sets=[88]=3f800000[90]=00000000[110]=3f800000[112]=3f800000[118]=3f800000[95]=3f800000[126]=41e00000[130]=3f800000
+H drumaxx 21 note="Pad 4's layers up" pat="pat:allkeys" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000
+H drumaxx 22 note="Pad 4's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000
+H drumaxx 23 note="Pad 4's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000[159]=3f800000[158]=3f800000[150]=3f000000[141]=3f800000[5]=3f800000
+H drumaxx 24 note="Pad 4's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000[167]=41e00000[171]=3f800000
+H drumaxx 25 note="Pad 4's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000[168]=41e00000[172]=3f800000
+H drumaxx 26 note="Pad 4's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000[169]=41e00000[173]=3f800000
+H drumaxx 27 note="Pad 4's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 4 " apply=0 sets=[132]=3f800000[134]=00000000[154]=3f800000[156]=3f800000[162]=3f800000[139]=3f800000[170]=41e00000[174]=3f800000
+H drumaxx 28 note="Pad 5's layers up" pat="pat:allkeys" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000
+H drumaxx 29 note="Pad 5's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000
+H drumaxx 30 note="Pad 5's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000[203]=3f800000[202]=3f800000[194]=3f000000[185]=3f800000[5]=3f800000
+H drumaxx 31 note="Pad 5's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000[211]=41e00000[215]=3f800000
+H drumaxx 32 note="Pad 5's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000[212]=41e00000[216]=3f800000
+H drumaxx 33 note="Pad 5's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000[213]=41e00000[217]=3f800000
+H drumaxx 34 note="Pad 5's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 5 " apply=0 sets=[176]=3f800000[178]=00000000[198]=3f800000[200]=3f800000[206]=3f800000[183]=3f800000[214]=41e00000[218]=3f800000
+H drumaxx 35 note="Pad 6's layers up" pat="pat:allkeys" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000
+H drumaxx 36 note="Pad 6's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000
+H drumaxx 37 note="Pad 6's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000[247]=3f800000[246]=3f800000[238]=3f000000[229]=3f800000[5]=3f800000
+H drumaxx 38 note="Pad 6's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000[255]=41e00000[259]=3f800000
+H drumaxx 39 note="Pad 6's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000[256]=41e00000[260]=3f800000
+H drumaxx 40 note="Pad 6's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000[257]=41e00000[261]=3f800000
+H drumaxx 41 note="Pad 6's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 6 " apply=0 sets=[220]=3f800000[222]=00000000[242]=3f800000[244]=3f800000[250]=3f800000[227]=3f800000[258]=41e00000[262]=3f800000
+H drumaxx 42 note="Pad 7's layers up" pat="pat:allkeys" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000
+H drumaxx 43 note="Pad 7's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000
+H drumaxx 44 note="Pad 7's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000[291]=3f800000[290]=3f800000[282]=3f000000[273]=3f800000[5]=3f800000
+H drumaxx 45 note="Pad 7's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000[299]=41e00000[303]=3f800000
+H drumaxx 46 note="Pad 7's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000[300]=41e00000[304]=3f800000
+H drumaxx 47 note="Pad 7's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000[301]=41e00000[305]=3f800000
+H drumaxx 48 note="Pad 7's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 7 " apply=0 sets=[264]=3f800000[266]=00000000[286]=3f800000[288]=3f800000[294]=3f800000[271]=3f800000[302]=41e00000[306]=3f800000
+H drumaxx 49 note="Pad 8's layers up" pat="pat:allkeys" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000
+H drumaxx 50 note="Pad 8's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000
+H drumaxx 51 note="Pad 8's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000[335]=3f800000[334]=3f800000[326]=3f000000[317]=3f800000[5]=3f800000
+H drumaxx 52 note="Pad 8's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000[343]=41e00000[347]=3f800000
+H drumaxx 53 note="Pad 8's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000[344]=41e00000[348]=3f800000
+H drumaxx 54 note="Pad 8's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000[345]=41e00000[349]=3f800000
+H drumaxx 55 note="Pad 8's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 8 " apply=0 sets=[308]=3f800000[310]=00000000[330]=3f800000[332]=3f800000[338]=3f800000[315]=3f800000[346]=41e00000[350]=3f800000
+H drumaxx 56 note="Pad 9's layers up" pat="pat:allkeys" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000
+H drumaxx 57 note="Pad 9's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000
+H drumaxx 58 note="Pad 9's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000[379]=3f800000[378]=3f800000[370]=3f000000[361]=3f800000[5]=3f800000
+H drumaxx 59 note="Pad 9's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000[387]=41e00000[391]=3f800000
+H drumaxx 60 note="Pad 9's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000[388]=41e00000[392]=3f800000
+H drumaxx 61 note="Pad 9's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000[389]=41e00000[393]=3f800000
+H drumaxx 62 note="Pad 9's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 9 " apply=0 sets=[352]=3f800000[354]=00000000[374]=3f800000[376]=3f800000[382]=3f800000[359]=3f800000[390]=41e00000[394]=3f800000
+H drumaxx 63 note="Pad 10's layers up" pat="pat:allkeys" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000
+H drumaxx 64 note="Pad 10's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000
+H drumaxx 65 note="Pad 10's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000[423]=3f800000[422]=3f800000[414]=3f000000[405]=3f800000[5]=3f800000
+H drumaxx 66 note="Pad 10's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000[431]=41e00000[435]=3f800000
+H drumaxx 67 note="Pad 10's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000[432]=41e00000[436]=3f800000
+H drumaxx 68 note="Pad 10's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000[433]=41e00000[437]=3f800000
+H drumaxx 69 note="Pad 10's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 10 " apply=0 sets=[396]=3f800000[398]=00000000[418]=3f800000[420]=3f800000[426]=3f800000[403]=3f800000[434]=41e00000[438]=3f800000
+H drumaxx 70 note="Pad 11's layers up" pat="pat:allkeys" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000
+H drumaxx 71 note="Pad 11's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000
+H drumaxx 72 note="Pad 11's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000[467]=3f800000[466]=3f800000[458]=3f000000[449]=3f800000[5]=3f800000
+H drumaxx 73 note="Pad 11's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000[475]=41e00000[479]=3f800000
+H drumaxx 74 note="Pad 11's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000[476]=41e00000[480]=3f800000
+H drumaxx 75 note="Pad 11's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000[477]=41e00000[481]=3f800000
+H drumaxx 76 note="Pad 11's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 11 " apply=0 sets=[440]=3f800000[442]=00000000[462]=3f800000[464]=3f800000[470]=3f800000[447]=3f800000[478]=41e00000[482]=3f800000
+H drumaxx 77 note="Pad 12's layers up" pat="pat:allkeys" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000
+H drumaxx 78 note="Pad 12's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000
+H drumaxx 79 note="Pad 12's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000[511]=3f800000[510]=3f800000[502]=3f000000[493]=3f800000[5]=3f800000
+H drumaxx 80 note="Pad 12's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000[519]=41e00000[523]=3f800000
+H drumaxx 81 note="Pad 12's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000[520]=41e00000[524]=3f800000
+H drumaxx 82 note="Pad 12's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000[521]=41e00000[525]=3f800000
+H drumaxx 83 note="Pad 12's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 12 " apply=0 sets=[484]=3f800000[486]=00000000[506]=3f800000[508]=3f800000[514]=3f800000[491]=3f800000[522]=41e00000[526]=3f800000
+H drumaxx 84 note="Pad 13's layers up" pat="pat:allkeys" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000
+H drumaxx 85 note="Pad 13's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000
+H drumaxx 86 note="Pad 13's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000[555]=3f800000[554]=3f800000[546]=3f000000[537]=3f800000[5]=3f800000
+H drumaxx 87 note="Pad 13's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000[563]=41e00000[567]=3f800000
+H drumaxx 88 note="Pad 13's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000[564]=41e00000[568]=3f800000
+H drumaxx 89 note="Pad 13's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000[565]=41e00000[569]=3f800000
+H drumaxx 90 note="Pad 13's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 13 " apply=0 sets=[528]=3f800000[530]=00000000[550]=3f800000[552]=3f800000[558]=3f800000[535]=3f800000[566]=41e00000[570]=3f800000
+H drumaxx 91 note="Pad 14's layers up" pat="pat:allkeys" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000
+H drumaxx 92 note="Pad 14's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000
+H drumaxx 93 note="Pad 14's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000[599]=3f800000[598]=3f800000[590]=3f000000[581]=3f800000[5]=3f800000
+H drumaxx 94 note="Pad 14's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000[607]=41e00000[611]=3f800000
+H drumaxx 95 note="Pad 14's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000[608]=41e00000[612]=3f800000
+H drumaxx 96 note="Pad 14's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000[609]=41e00000[613]=3f800000
+H drumaxx 97 note="Pad 14's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 14 " apply=0 sets=[572]=3f800000[574]=00000000[594]=3f800000[596]=3f800000[602]=3f800000[579]=3f800000[610]=41e00000[614]=3f800000
+H drumaxx 98 note="Pad 15's layers up" pat="pat:allkeys" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000
+H drumaxx 99 note="Pad 15's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000
+H drumaxx 100 note="Pad 15's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000[643]=3f800000[642]=3f800000[634]=3f000000[625]=3f800000[5]=3f800000
+H drumaxx 101 note="Pad 15's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000[651]=41e00000[655]=3f800000
+H drumaxx 102 note="Pad 15's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000[652]=41e00000[656]=3f800000
+H drumaxx 103 note="Pad 15's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000[653]=41e00000[657]=3f800000
+H drumaxx 104 note="Pad 15's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 15 " apply=0 sets=[616]=3f800000[618]=00000000[638]=3f800000[640]=3f800000[646]=3f800000[623]=3f800000[654]=41e00000[658]=3f800000
+H drumaxx 105 note="Pad 16's layers up" pat="pat:allkeys" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000
+H drumaxx 106 note="Pad 16's layers up, hit again" pat="pat:allkeys+pat:retrig" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000
+H drumaxx 107 note="Pad 16's layers up, its MID modulated, LOW on, the noise reseeded" pat="pat:allkeys" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000[687]=3f800000[686]=3f800000[678]=3f000000[669]=3f800000[5]=3f800000
+H drumaxx 108 note="Pad 16's velocity modulation 1 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000[695]=41e00000[699]=3f800000
+H drumaxx 109 note="Pad 16's velocity modulation 2 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000[696]=41e00000[700]=3f800000
+H drumaxx 110 note="Pad 16's velocity modulation 3 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000[697]=41e00000[701]=3f800000
+H drumaxx 111 note="Pad 16's velocity modulation 4 on its pitch" pat="pat:allkeys+pat:vel:0.2" scope="Pad 16 " apply=0 sets=[660]=3f800000[662]=00000000[682]=3f800000[684]=3f800000[690]=3f800000[667]=3f800000[698]=41e00000[702]=3f800000
+H drumaxx 112 note="the master EQ on with bands raised" pat="pat:allkeys" scope="" apply=0 sets=[707]=3f800000[708]=3f800000[712]=3f800000
+H drumaxx 113 note="the master EQ on" pat="pat:allkeys" scope="" apply=0 sets=[707]=3f800000
+H drumaxx 114 note="the limiter on, hit hard" pat="pat:allkeys+pat:vel:1" scope="" apply=0 sets=[716]=3f800000[705]=3f800000
+KIND keplerExo hints=6
+H keplerExo 0 note="mono on envelope 1 with a slow attack, a second note over the first" pat="pat:overlap" scope="" apply=0 sets=[75]=3f800000[47]=00000000[61]=3f000000
+H keplerExo 1 note="the saturation on and driven" pat="" scope="" apply=0 sets=[134]=3f800000[135]=3f800000
+H keplerExo 2 note="the saturation on and driven, the reverb and chorus on" pat="pat:long" scope="" apply=0 sets=[134]=3f800000[135]=3f800000[121]=3f800000[137]=3f800000
+H keplerExo 3 note="the saturation on and driven, high notes" pat="pat:high" scope="" apply=0 sets=[134]=3f800000[135]=3f800000
+H keplerExo 4 note="the amplifier on envelope 1, snapping" pat="pat:gap" scope="" apply=0 sets=[47]=00000000[61]=00000000[64]=00000000
+H keplerExo 5 note="the high-pass up" pat="" scope="" apply=0 sets=[36]=3f800000
+KIND sytrus hints=13
+H sytrus 0 note="operator 3 sent out" pat="" scope="" apply=0 sets=[51]=43800000
+H sytrus 1 note="operator 4 sent out" pat="" scope="" apply=0 sets=[60]=43800000
+H sytrus 2 note="operator 5 sent out" pat="" scope="" apply=0 sets=[69]=43800000
+H sytrus 3 note="operator 6 sent out" pat="" scope="" apply=0 sets=[78]=43800000
+H sytrus 4 note="operator 1 through filter 1, sent out" pat="" scope="" apply=0 sets=[79]=43800000[87]=43800000
+H sytrus 5 note="operator 2 through filter 1, sent out" pat="" scope="" apply=0 sets=[80]=43800000[42]=43800000[87]=43800000
+H sytrus 6 note="operator 1 through filter 1, sent out and to the FX" pat="" scope="" apply=0 sets=[79]=43800000[87]=43800000[86]=43800000
+H sytrus 7 note="operator 1 through filter 2, sent out" pat="" scope="" apply=0 sets=[88]=43800000[96]=43800000
+H sytrus 8 note="operator 2 through filter 2, sent out" pat="" scope="" apply=0 sets=[89]=43800000[42]=43800000[96]=43800000
+H sytrus 9 note="operator 1 through filter 2, sent out and to the FX" pat="" scope="" apply=0 sets=[88]=43800000[96]=43800000[95]=43800000
+H sytrus 10 note="operator 1 through filter 3, sent out" pat="" scope="" apply=0 sets=[97]=43800000[105]=43800000
+H sytrus 11 note="operator 2 through filter 3, sent out" pat="" scope="" apply=0 sets=[98]=43800000[42]=43800000[105]=43800000
+H sytrus 12 note="operator 1 through filter 3, sent out and to the FX" pat="" scope="" apply=0 sets=[97]=43800000[105]=43800000[104]=43800000
+KIND poizone hints=1
+H poizone 0 note="PoiZone's wheels up" pat="" scope="" apply=0 sets=[157]=3f800000[158]=3f800000
+KIND granulizer hints=1
+H granulizer 0 note="the sample's length set to 4 beats (Channel settings, Time)" pat="pat:bpm" scope="" apply=1 sets=
+KIND morphine hints=1
+H morphine 0 note="a noise sample loaded (Ambient Hit 1.wav)" pat="" scope="" apply=1 sets=
+KIND pocketSuperSaw hints=12
+H pocketSuperSaw 0 note="pulse mode on" pat="" scope="" apply=0 sets=[1]=3f800000
+H pocketSuperSaw 1 note="a stack of 12 oscillators" pat="" scope="" apply=0 sets=[3]=3f800000
+H pocketSuperSaw 2 note="a stack of 12 oscillators restarting their phases" pat="" scope="" apply=0 sets=[3]=3f800000[7]=3f800000
+H pocketSuperSaw 3 note="SuperSync on, its envelope at full amount decaying into a release" pat="" scope="" apply=0 sets=[9]=3f800000[10]=3e4ccccd[16]=3f800000[13]=3ecccccd[14]=3e99999a[30]=3f19999a
+H pocketSuperSaw 4 note="the filter closed to 30 %, its envelope at full amount decaying into a release" pat="" scope="" apply=0 sets=[18]=3e99999a[25]=3f800000[22]=3ecccccd[23]=3e4ccccd[30]=3f19999a
+H pocketSuperSaw 5 note="the level envelope's sustain at 30 %" pat="" scope="" apply=0 sets=[29]=3e99999a
+H pocketSuperSaw 6 note="a slide time of 160 ms" pat="" scope="" apply=0 sets=[34]=3f4ccccd
+H pocketSuperSaw 7 note="the LFO at full amount and 4 Hz, the filter half closed" pat="" scope="" apply=0 sets=[43]=3f800000[39]=3f4ccccd[18]=3f000000
+H pocketSuperSaw 8 note="the LFO at full amount and tempo-synced, the filter half closed" pat="" scope="" apply=0 sets=[43]=3f800000[40]=3f800000[18]=3f000000
+H pocketSuperSaw 9 note="the arpeggiator going up" pat="" scope="" apply=0 sets=[48]=3e99999a
+H pocketSuperSaw 10 note="the delay mixed in" pat="" scope="" apply=0 sets=[55]=3f333333
+H pocketSuperSaw 11 note="the mod wheel at full on a negative amount" pat="pat:mod" scope="" apply=0 sets=[57]=3e800000
+KIND tetra hints=20
+H tetra 0 note="every operator on at half level, in a chain" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000
+H tetra 1 note="every operator on at half level and heard (algorithm 11)" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[116]=41200000
+H tetra 2 note="every operator on at half level, at a fixed frequency" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[5]=3f800000[34]=3f800000[63]=3f800000[92]=3f800000
+H tetra 3 note="every operator on, the chord hit again" pat="pat:retrig" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[9]=41c80000[38]=41c80000[67]=41c80000[96]=41c80000
+H tetra 4 note="every operator on, the LFO at full on each" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[127]=3f800000[133]=3f800000[13]=3f800000[42]=3f800000[71]=3f800000[100]=3f800000
+H tetra 5 note="every operator on, the LFO at full on each, tempo-synced" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[127]=3f800000[133]=3f800000[129]=40000000
+H tetra 6 note="every operator on, the LFO at full on each, a note after a gap" pat="pat:gap" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[127]=3f800000[133]=3f800000[130]=42200000
+H tetra 7 note="the LFO at full on the filter" pat="" scope="" apply=0 sets=[127]=3f800000[133]=3f800000[135]=3f800000[167]=3f800000[172]=447a0000
+H tetra 8 note="every operator on, the pitch envelope on each from an octave up" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[150]=3f800000[154]=41400000[153]=43160000[14]=3f800000[43]=3f800000[72]=3f800000[101]=3f800000
+H tetra 9 note="every section on, every envelope slow and shaped" pat="" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[15]=43160000[16]=3f000000[18]=43160000[19]=3f800000[21]=3e99999a[22]=43160000[23]=3e4ccccd[25]=00000000[44]=43160000[45]=3f000000[47]=43160000[48]=3f800000[50]=3e99999a[51]=43160000[52]=3e4ccccd[54]=00000000[73]=43160000[74]=3f000000[76]=43160000[77]=3f800000[79]=3e99999a[80]=43160000[81]=3e4ccccd[83]=00000000[102]=43160000[103]=3f000000[105]=43160000[106]=3f800000[108]=3e99999a[109]=43160000[110]=3e4ccccd[112]=00000000[136]=43160000[137]=3f000000[139]=43160000[140]=3f800000[142]=3e99999a[143]=43160000[144]=3e4ccccd[146]=00000000[153]=43160000[154]=41400000[156]=43160000[157]=c1400000[159]=40e00000[160]=43160000[161]=c0e00000[163]=00000000[179]=43160000[180]=3f000000[182]=43160000[183]=3f800000[185]=3e99999a[186]=43160000[187]=3e4ccccd[189]=00000000[14]=3f800000[13]=3f800000[43]=3f800000[42]=3f800000[72]=3f800000[71]=3f800000[101]=3f800000[100]=3f800000[150]=3f800000[127]=3f800000[133]=3f000000[167]=3f800000[172]=44480000[178]=42100000[135]=3f800000
+H tetra 10 note="every section on, every envelope slow and shaped, looping" pat="pat:long" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[15]=43160000[16]=3f000000[18]=43160000[19]=3f800000[21]=3e99999a[22]=43160000[23]=3e4ccccd[25]=3f800000[44]=43160000[45]=3f000000[47]=43160000[48]=3f800000[50]=3e99999a[51]=43160000[52]=3e4ccccd[54]=3f800000[73]=43160000[74]=3f000000[76]=43160000[77]=3f800000[79]=3e99999a[80]=43160000[81]=3e4ccccd[83]=3f800000[102]=43160000[103]=3f000000[105]=43160000[106]=3f800000[108]=3e99999a[109]=43160000[110]=3e4ccccd[112]=3f800000[136]=43160000[137]=3f000000[139]=43160000[140]=3f800000[142]=3e99999a[143]=43160000[144]=3e4ccccd[146]=3f800000[153]=43160000[154]=41400000[156]=43160000[157]=c1400000[159]=40e00000[160]=43160000[161]=c0e00000[163]=3f800000[179]=43160000[180]=3f000000[182]=43160000[183]=3f800000[185]=3e99999a[186]=43160000[187]=3e4ccccd[189]=3f800000[14]=3f800000[13]=3f800000[43]=3f800000[42]=3f800000[72]=3f800000[71]=3f800000[101]=3f800000[100]=3f800000[150]=3f800000[127]=3f800000[133]=3f000000[167]=3f800000[172]=44480000[178]=42100000[135]=3f800000
+H tetra 11 note="every section on, every envelope slow and shaped, in Beat mode" pat="pat:long" scope="" apply=0 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000[15]=43160000[16]=3f000000[18]=43160000[19]=3f800000[21]=3e99999a[22]=43160000[23]=3e4ccccd[25]=40000000[44]=43160000[45]=3f000000[47]=43160000[48]=3f800000[50]=3e99999a[51]=43160000[52]=3e4ccccd[54]=40000000[73]=43160000[74]=3f000000[76]=43160000[77]=3f800000[79]=3e99999a[80]=43160000[81]=3e4ccccd[83]=40000000[102]=43160000[103]=3f000000[105]=43160000[106]=3f800000[108]=3e99999a[109]=43160000[110]=3e4ccccd[112]=40000000[136]=43160000[137]=3f000000[139]=43160000[140]=3f800000[142]=3e99999a[143]=43160000[144]=3e4ccccd[146]=40000000[153]=43160000[154]=41400000[156]=43160000[157]=c1400000[159]=40e00000[160]=43160000[161]=c0e00000[163]=40000000[179]=43160000[180]=3f000000[182]=43160000[183]=3f800000[185]=3e99999a[186]=43160000[187]=3e4ccccd[189]=40000000[14]=3f800000[13]=3f800000[43]=3f800000[42]=3f800000[72]=3f800000[71]=3f800000[101]=3f800000[100]=3f800000[150]=3f800000[127]=3f800000[133]=3f000000[167]=3f800000[172]=44480000[178]=42100000[135]=3f800000
+H tetra 12 note="the filter on as a band pass" pat="" scope="" apply=0 sets=[167]=3f800000[168]=40000000[172]=447a0000[173]=3f4ccccd
+H tetra 13 note="the filter on as a morph filter" pat="" scope="" apply=0 sets=[167]=3f800000[168]=40800000[172]=447a0000[173]=3f4ccccd
+H tetra 14 note="the filter on at 1 kHz, its envelope at full" pat="" scope="" apply=0 sets=[167]=3f800000[172]=447a0000[178]=42900000[179]=43160000
+H tetra 15 note="the filter on at 1 kHz, its morph at the high pass" pat="" scope="" apply=0 sets=[167]=3f800000[172]=447a0000[174]=3f000000
+H tetra 16 note="the filter on at 1 kHz, a driven circuit" pat="" scope="" apply=0 sets=[167]=3f800000[172]=447a0000[170]=3f800000[173]=3f000000
+H tetra 17 note="the filter on at 1 kHz with the shaper" pat="" scope="" apply=0 sets=[167]=3f800000[172]=447a0000[193]=3f800000[194]=41400000
+H tetra 18 note="glide on, a legato second note" pat="pat:mono" scope="" apply=0 sets=[124]=3f800000
+H tetra 19 note="every operator on, its user wave a saw" pat="" scope="" apply=1 sets=[0]=3f800000[1]=3f000000[29]=3f800000[30]=3f000000[58]=3f800000[59]=3f000000[87]=3f800000[88]=3f000000
+KIND helix hints=54
+H helix 0 note="oscillator 2 on, a fifth up" pat="" scope="" apply=0 sets=[9]=3f800000[10]=40e00000[17]=3f333333
+H helix 1 note="both oscillators' effects at half, oscillator 2 on" pat="" scope="" apply=0 sets=[5]=3f000000[6]=3f000000[9]=3f800000[13]=40400000[14]=3f000000[15]=3f000000
+H helix 2 note="the sub on" pat="" scope="" apply=0 sets=[18]=3f800000[20]=3f4ccccd[19]=3f000000
+H helix 3 note="filter 1 on at 1 kHz, resonant" pat="" scope="" apply=0 sets=[22]=3f800000[27]=447a0000[28]=3f4ccccd
+H helix 4 note="filter 1 on at 1 kHz as a morph filter" pat="" scope="" apply=0 sets=[22]=3f800000[27]=447a0000[28]=3f4ccccd[23]=40800000
+H helix 5 note="filter 1 on at 1 kHz as a band pass" pat="" scope="" apply=0 sets=[22]=3f800000[27]=447a0000[28]=3f4ccccd[23]=40000000
+H helix 6 note="filter 1 on at 1 kHz, a driven circuit" pat="" scope="" apply=0 sets=[22]=3f800000[27]=447a0000[28]=3f4ccccd[24]=3f800000[29]=41400000
+H helix 7 note="filter 2 on at 1 kHz, resonant" pat="" scope="" apply=0 sets=[31]=3f800000[36]=447a0000[37]=3f4ccccd
+H helix 8 note="filter 2 on at 1 kHz as a morph filter" pat="" scope="" apply=0 sets=[31]=3f800000[36]=447a0000[37]=3f4ccccd[32]=40800000
+H helix 9 note="filter 2 on at 1 kHz as a band pass" pat="" scope="" apply=0 sets=[31]=3f800000[36]=447a0000[37]=3f4ccccd[32]=40000000
+H helix 10 note="filter 2 on at 1 kHz, a driven circuit" pat="" scope="" apply=0 sets=[31]=3f800000[36]=447a0000[37]=3f4ccccd[33]=3f800000[38]=41400000
+H helix 11 note="both filters on at 1 kHz, filter 2 a high pass" pat="" scope="" apply=0 sets=[27]=447a0000[28]=3f4ccccd[31]=3f800000[32]=3f800000[36]=447a0000[37]=3f4ccccd
+H helix 12 note="Env 2 slow and shaped, on oscillator 1's pitch and filter 1" pat="" scope="" apply=1 sets=[49]=3e19999a[50]=3e19999a[51]=3e4ccccd[55]=3e99999a[57]=3e4ccccd[59]=3f000000[27]=447a0000[28]=3f000000
+H helix 13 note="Env 2 slow and shaped, on oscillator 1's pitch and filter 1, looping" pat="pat:long" scope="" apply=1 sets=[49]=3e19999a[50]=3e19999a[51]=3e4ccccd[55]=3e99999a[57]=3e4ccccd[59]=3f000000[27]=447a0000[28]=3f000000[56]=40000000
+H helix 14 note="Env 3 slow and shaped, on oscillator 1's pitch and filter 1" pat="" scope="" apply=1 sets=[60]=3e19999a[61]=3e19999a[62]=3e4ccccd[66]=3e99999a[68]=3e4ccccd[70]=3f000000[27]=447a0000[28]=3f000000
+H helix 15 note="Env 3 slow and shaped, on oscillator 1's pitch and filter 1, looping" pat="pat:long" scope="" apply=1 sets=[60]=3e19999a[61]=3e19999a[62]=3e4ccccd[66]=3e99999a[68]=3e4ccccd[70]=3f000000[27]=447a0000[28]=3f000000[67]=40000000
+H helix 16 note="LFO 1 at 4 Hz on oscillator 1's pitch and filter 1" pat="" scope="" apply=1 sets=[77]=40800000[79]=00000000[27]=447a0000
+H helix 17 note="LFO 1 tempo-synced on oscillator 1's pitch and filter 1" pat="" scope="" apply=1 sets=[76]=3f800000[27]=447a0000
+H helix 18 note="LFO 1 at 4 Hz on oscillator 1's pitch, a note after a gap" pat="pat:gap" scope="" apply=1 sets=[77]=40800000[79]=00000000[27]=447a0000
+H helix 19 note="LFO 1 at 4 Hz on oscillator 1's pitch, its attack slow" pat="" scope="" apply=1 sets=[77]=40800000[79]=3e99999a
+H helix 20 note="LFO 2 at 4 Hz on oscillator 1's pitch and filter 1" pat="" scope="" apply=1 sets=[86]=40800000[88]=00000000[27]=447a0000
+H helix 21 note="LFO 2 tempo-synced on oscillator 1's pitch and filter 1" pat="" scope="" apply=1 sets=[85]=3f800000[27]=447a0000
+H helix 22 note="LFO 2 at 4 Hz on oscillator 1's pitch, a note after a gap" pat="pat:gap" scope="" apply=1 sets=[86]=40800000[88]=00000000[27]=447a0000
+H helix 23 note="LFO 2 at 4 Hz on oscillator 1's pitch, its attack slow" pat="" scope="" apply=1 sets=[86]=40800000[88]=3e99999a
+H helix 24 note="unison on (Classic)" pat="" scope="" apply=0 sets=[91]=3f800000[93]=3f000000
+H helix 25 note="mono, a legato second note" pat="pat:mono" scope="" apply=0 sets=[97]=00000000[95]=3e99999a
+H helix 26 note="the amp envelope shaped, held long" pat="pat:long" scope="" apply=0 sets=[42]=3e19999a[47]=3e99999a[48]=40000000
+H helix 27 note="Helix+: both second warps Bend + at half, oscillator 2 on" pat="" scope="" apply=0 sets=[779]=40400000[780]=3f000000[9]=3f800000[17]=3f333333[781]=40400000[782]=3f000000
+H helix 28 note="Helix+: noise on, darker" pat="" scope="" apply=0 sets=[783]=3f800000[784]=3f000000[785]=3e99999a
+H helix 29 note="Helix+: unison Classic, 6 voices" pat="" scope="" apply=0 sets=[91]=3f800000[93]=3f000000[92]=40c00000
+H helix 30 note="Helix+: filter 2 on at 1 kHz, resonant" pat="" scope="" apply=0 sets=[31]=3f800000[36]=447a0000[37]=3f4ccccd
+H helix 31 note="Helix+: the four macros on oscillator 1's pitch" pat="" scope="" apply=1 sets=[27]=447a0000
+H helix 32 note="Helix+: LFO 1 at 4 Hz on oscillator 1's pitch" pat="" scope="" apply=1 sets=[77]=40800000[79]=00000000
+H helix 33 note="Helix+: LFO 2 at 4 Hz on oscillator 1's pitch" pat="" scope="" apply=1 sets=[86]=40800000[88]=00000000
+H helix 34 note="Helix+: distortion on" pat="" scope="" apply=0 sets=[798]=3f800000[800]=3f000000[801]=3f333333
+H helix 35 note="Helix+: chorus on" pat="" scope="" apply=0 sets=[802]=3f800000
+H helix 36 note="Helix+: delay on" pat="" scope="" apply=0 sets=[806]=3f800000[807]=40400000[810]=3f000000
+H helix 37 note="Helix+: reverb on" pat="" scope="" apply=0 sets=[811]=3f800000
+H helix 38 note="Helix+ 2: oscillator 3 on, a fifth up" pat="" scope="" apply=0 sets=[1190]=3f800000[1198]=3f333333[1191]=40e00000
+H helix 39 note="Helix+ 2: oscillator 3's effect at half" pat="" scope="" apply=0 sets=[1190]=3f800000[1198]=3f333333[1194]=40400000[1195]=3f000000[1196]=3f000000
+H helix 40 note="Helix+ 2: oscillator 3's second warp Bend + at half" pat="" scope="" apply=0 sets=[1190]=3f800000[1198]=3f333333[1199]=40400000[1200]=3f000000
+H helix 41 note="Helix+ 2: the sample on (a falling tone)" pat="" scope="" apply=1 sets=[1201]=3f800000
+H helix 42 note="Helix+ 2: the sample's second warp Sync at half" pat="" scope="" apply=1 sets=[1201]=3f800000[1208]=3f800000[1209]=3f000000
+H helix 43 note="Helix+ 2: macros 5 to 8 on oscillator 1's pitch" pat="" scope="" apply=1 sets=[27]=447a0000
+H helix 44 note="Helix+ 2: Chaos 1 at 4 Hz on oscillator 1's pitch" pat="" scope="" apply=1 sets=[1215]=40800000[1216]=3f800000
+H helix 45 note="Helix+ 2: Chaos 2 at 4 Hz on oscillator 1's pitch" pat="" scope="" apply=1 sets=[1218]=40800000[1219]=3f800000
+H helix 46 note="Helix+ 2: the shifter on" pat="" scope="" apply=0 sets=[1220]=3f800000[1221]=3e99999a[1222]=3f800000
+H helix 47 note="Helix+ 2: the EQ on, its bands moved" pat="" scope="" apply=0 sets=[1223]=3f800000[1224]=40c00000[1226]=c0c00000[1227]=40c00000
+H helix 48 note="Helix+ 2: the multiband on" pat="" scope="" apply=0 sets=[1228]=3f800000
+H helix 49 note="Helix 3: the grains on (a falling tone)" pat="" scope="" apply=1 sets=[1852]=3f800000
+H helix 50 note="Helix 3: the spectral oscillator on (a rich falling tone), a band of four partials" pat="" scope="" apply=1 sets=[1861]=3f800000[1867]=40000000[1868]=40800000
+H helix 51 note="Helix 3: the sample on an octave up (a rich falling tone)" pat="" scope="" apply=1 sets=[1201]=3f800000[1202]=41400000
+H helix 52 note="Helix 4: the grains on, five unison voices (a falling tone)" pat="" scope="" apply=1 sets=[1852]=3f800000[2150]=40a00000
+H helix 53 note="Helix 4: the spectral oscillator on, four unison voices (a rich falling tone)" pat="" scope="" apply=1 sets=[1861]=3f800000[2154]=40800000
+KIND braid hints=22
+H braid 0 note="A shaped near a square, its filter at 1 kHz" pat="" scope="" apply=0 sets=[2]=3f666666[12]=447a0000[13]=3f000000
+H braid 1 note="A shaped as a saw, mono, not legato, the chord hit again" pat="pat:retrig" scope="" apply=0 sets=[2]=3f19999a[120]=00000000[121]=00000000
+H braid 2 note="A amp envelope decaying to 0.3" pat="" scope="" apply=0 sets=[34]=3ecccccd[39]=3e99999a[33]=3d4ccccd
+H braid 3 note="A amp envelope decaying to 0.3, held long" pat="pat:long" scope="" apply=0 sets=[34]=3ecccccd[39]=3e99999a[33]=3d4ccccd[40]=3f800000
+H braid 4 note="A mod envelope slow and shaped, on its filter and pitch" pat="" scope="" apply=1 sets=[12]=447a0000[41]=3e19999a[42]=3e99999a[43]=3e99999a[44]=3dcccccd[45]=3f800000[46]=3e99999a[47]=3e4ccccd
+H braid 5 note="A mod envelope slow and shaped, on its filter and pitch, looping" pat="pat:long" scope="" apply=1 sets=[12]=447a0000[41]=3e19999a[42]=3e99999a[43]=3e99999a[44]=3dcccccd[45]=3f800000[46]=3e99999a[47]=3e4ccccd[51]=3f800000
+H braid 6 note="A LFO 1 / its FX / LFO 2 at 4 Hz on its filter and pitch" pat="" scope="" apply=1 sets=[12]=447a0000[13]=3ecccccd[18]=40400000[21]=3f666666[24]=3f000000[25]=41700000[26]=3f000000[29]=40400000[31]=3f800000
+H braid 7 note="A LFO 1 / its FX / LFO 2 tempo-synced on its filter and pitch" pat="" scope="" apply=1 sets=[12]=447a0000[13]=3ecccccd[18]=40400000[21]=3f666666[24]=3f000000[25]=41700000[26]=3f000000[29]=40400000[31]=3f800000[16]=3f800000[28]=3f800000
+H braid 8 note="A LFO 1 / its FX / LFO 2 at 4 Hz on its filter and pitch, a note after a gap" pat="pat:gap" scope="" apply=1 sets=[12]=447a0000[13]=3ecccccd[18]=40400000[21]=3f666666[24]=3f000000[25]=41700000[26]=3f000000[29]=40400000[31]=3f800000
+H braid 9 note="A glide over a legato second note" pat="pat:mono" scope="" apply=0 sets=[120]=00000000[56]=3e99999a
+H braid 10 note="B shaped near a square, its filter at 1 kHz" pat="" scope="" apply=0 sets=[59]=3f666666[69]=447a0000[70]=3f000000
+H braid 11 note="B shaped as a saw, mono, not legato, the chord hit again" pat="pat:retrig" scope="" apply=0 sets=[59]=3f19999a[120]=00000000[121]=00000000
+H braid 12 note="B amp envelope decaying to 0.3" pat="" scope="" apply=0 sets=[91]=3ecccccd[96]=3e99999a[90]=3d4ccccd
+H braid 13 note="B amp envelope decaying to 0.3, held long" pat="pat:long" scope="" apply=0 sets=[91]=3ecccccd[96]=3e99999a[90]=3d4ccccd[97]=3f800000
+H braid 14 note="B mod envelope slow and shaped, on its filter and pitch" pat="" scope="" apply=1 sets=[69]=447a0000[98]=3e19999a[99]=3e99999a[100]=3e99999a[101]=3dcccccd[102]=3f800000[103]=3e99999a[104]=3e4ccccd
+H braid 15 note="B mod envelope slow and shaped, on its filter and pitch, looping" pat="pat:long" scope="" apply=1 sets=[69]=447a0000[98]=3e19999a[99]=3e99999a[100]=3e99999a[101]=3dcccccd[102]=3f800000[103]=3e99999a[104]=3e4ccccd[108]=3f800000
+H braid 16 note="B LFO 1 / its FX / LFO 2 at 4 Hz on its filter and pitch" pat="" scope="" apply=1 sets=[69]=447a0000[70]=3ecccccd[75]=40400000[78]=3f666666[81]=3f000000[82]=41700000[83]=3f000000[86]=40400000[88]=3f800000
+H braid 17 note="B LFO 1 / its FX / LFO 2 tempo-synced on its filter and pitch" pat="" scope="" apply=1 sets=[69]=447a0000[70]=3ecccccd[75]=40400000[78]=3f666666[81]=3f000000[82]=41700000[83]=3f000000[86]=40400000[88]=3f800000[73]=3f800000[85]=3f800000
+H braid 18 note="B LFO 1 / its FX / LFO 2 at 4 Hz on its filter and pitch, a note after a gap" pat="pat:gap" scope="" apply=1 sets=[69]=447a0000[70]=3ecccccd[75]=40400000[78]=3f666666[81]=3f000000[82]=41700000[83]=3f000000[86]=40400000[88]=3f800000
+H braid 19 note="B glide over a legato second note" pat="pat:mono" scope="" apply=0 sets=[120]=00000000[113]=3e99999a
+H braid 20 note="mono, a second note over the first, a slow attack" pat="pat:mono" scope="" apply=0 sets=[120]=00000000[33]=3e4ccccd[90]=3e4ccccd
+H braid 21 note="engine B's own amp envelope slow" pat="" scope="" apply=0 sets=[90]=3f000000[96]=3e99999a[91]=3e99999a
+KIND synth hints=0

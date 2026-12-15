@@ -107,7 +107,33 @@ fn ogg_flac_to_native(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Skips any ID3v2 tags at the start of the stream, as dr_flac's open does:
+/// the synch-safe tag size, plus a 10-byte footer when flag 0x10 is set, in a
+/// loop. `None` when a tag header or body runs past the end.
+fn skip_id3v2_tags(data: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    while data.len() - pos >= 4 && &data[pos..pos + 3] == b"ID3" {
+        let header = data.get(pos..pos + 10)?;
+        let mut size = ((header[6] as usize & 0x7F) << 21)
+            | ((header[7] as usize & 0x7F) << 14)
+            | ((header[8] as usize & 0x7F) << 7)
+            | (header[9] as usize & 0x7F);
+        if header[5] & 0x10 != 0 {
+            size += 10; // the footer
+        }
+        pos = pos.checked_add(10)?.checked_add(size)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
 pub fn looks_like_flac(data: &[u8]) -> bool {
+    let Some(start) = skip_id3v2_tags(data) else {
+        return false;
+    };
+    let data = &data[start..];
     if data.len() >= 4 && &data[..4] == b"fLaC" {
         return true;
     }
@@ -388,6 +414,7 @@ fn read_metadata(data: &[u8]) -> Option<(StreamInfo, usize)> {
     }
     let mut pos = 4usize;
     let mut info: Option<StreamInfo> = None;
+    let mut first = true;
     loop {
         let header = *data.get(pos)?;
         let last = header & 0x80 != 0;
@@ -398,6 +425,12 @@ fn read_metadata(data: &[u8]) -> Option<(StreamInfo, usize)> {
         let len = ((*data.get(pos + 1)? as usize) << 16)
             | ((*data.get(pos + 2)? as usize) << 8)
             | (*data.get(pos + 3)? as usize);
+        // Strict mode (dr_flac's open from an unknown container, as ysfx does):
+        // the first block must be STREAMINFO, of exactly 34 bytes.
+        if first && (kind != 0 || len != 34) {
+            return None;
+        }
+        first = false;
         let body = data.get(pos + 4..pos + 4 + len)?;
         if kind == 0 {
             if info.is_some() {
@@ -453,6 +486,11 @@ fn decode_residual(
     }
     let param_bits = if method == 0 { 4 } else { 5 };
     let partition_order = br.read_bits(4)? as usize;
+    // From the FLAC spec (dr_flac enforces it): the Rice partition order
+    // must be less than or equal to 8.
+    if partition_order > 8 {
+        return None;
+    }
     let partitions = 1usize << partition_order;
     if block_size % partitions != 0 {
         return None;
@@ -596,39 +634,61 @@ fn decode_subframe(
     Some(())
 }
 
+/// Why a frame could not be decoded, split the way dr_flac splits it
+/// (`drflac__read_next_flac_frame_header` vs `drflac__decode_flac_frame`):
+/// an invalid header is skipped by searching for the next sync code, while a
+/// frame whose header was valid but whose contents are damaged is an error.
+enum FrameError {
+    /// Invalid header (reserved bit, block-size code 0, channel assignment
+    /// above 10, reserved sample-size code, rate code 15, a malformed
+    /// frame/sample number or a CRC-8 mismatch): resume the sync search
+    /// this many bytes after the frame start (at least 1).
+    Resync(usize),
+    /// The header passed but the frame is damaged (a channel count that
+    /// disagrees with STREAMINFO, a subframe error, a CRC-16 mismatch, or
+    /// the stream ends inside the frame).
+    Fatal,
+}
+
 fn decode_frame(
     data: &[u8],
     start: usize,
     info: &StreamInfo,
     channels: &mut [Vec<i64>],
-) -> Option<(usize, usize)> {
+) -> Result<(usize, usize), FrameError> {
     let mut br = BitReader::new(&data[start..]);
-    let b0 = br.read_bits(8)?;
-    let b1 = br.read_bits(8)?;
+    // Every header failure until the CRC-8 has passed is a dr_flac `continue`:
+    // the search for the next sync resumes at the byte alignment after the
+    // fields read so far.
+    let resync = |br: &BitReader| FrameError::Resync(br.byte_pos().max(1));
+    let b0 = br.read_bits(8).ok_or_else(|| resync(&br))?;
+    let b1 = br.read_bits(8).ok_or_else(|| resync(&br))?;
     if b0 != 0xFF || (b1 & 0xFE) != 0xF8 {
-        return None;
+        return Err(FrameError::Resync(1));
     }
     let _blocking = b1 & 1;
-    let b2 = br.read_bits(8)?;
-    let b3 = br.read_bits(8)?;
+    let b2 = br.read_bits(8).ok_or_else(|| resync(&br))?;
+    let b3 = br.read_bits(8).ok_or_else(|| resync(&br))?;
     if b3 & 1 != 0 {
-        return None;
+        return Err(resync(&br));
     }
     let block_code = (b2 >> 4) as usize;
     let rate_code = (b2 & 0x0F) as usize;
     let assignment = (b3 >> 4) as usize;
     let size_code = ((b3 >> 1) & 7) as usize;
+    if block_code == 0 || assignment > 10 || size_code == 3 || size_code == 7 {
+        return Err(resync(&br));
+    }
 
     // The frame/sample number (UTF-8) comes before the optional block-size
     // and sample-rate fields.
-    let _number = read_utf8(&mut br)?;
+    let _number = read_utf8(&mut br).ok_or_else(|| resync(&br))?;
 
     let block_size = match block_code {
-        0 => return None,
         1 => 192,
         2..=5 => 576 << (block_code - 2),
-        6 => br.read_bits(8)? as usize + 1,
-        7 => br.read_bits(16)? as usize + 1,
+        6 => br.read_bits(8).ok_or_else(|| resync(&br))? as usize + 1,
+        7 => br.read_bits(16).ok_or_else(|| resync(&br))? as usize + 1,
         _ => 256 << (block_code - 8),
     };
     let sample_rate = match rate_code {
@@ -643,14 +703,14 @@ fn decode_frame(
         8 => 32000,
         9 => 44100,
         10 => 48000,
-        12 => br.read_bits(8)? * 1000,
-        13 => br.read_bits(16)?,
-        14 => br.read_bits(16)? * 10,
+        12 => br.read_bits(8).ok_or_else(|| resync(&br))? * 1000,
+        13 => br.read_bits(16).ok_or_else(|| resync(&br))?,
+        14 => br.read_bits(16).ok_or_else(|| resync(&br))? * 10,
         11 => 96000,
-        _ => return None,
+        _ => return Err(resync(&br)), // 15 is reserved
     };
     if sample_rate == 0 {
-        return None;
+        return Err(FrameError::Fatal);
     }
     let bits = match size_code {
         0 => info.bits_per_sample,
@@ -659,23 +719,20 @@ fn decode_frame(
         4 => 16,
         5 => 20,
         6 => 24,
-        _ => return None, // 3 and 7 are reserved
+        _ => unreachable!(), // 3 and 7 were refused above, as dr_flac refuses them
     };
     if !(4..=32).contains(&bits) {
-        return None;
-    }
-    if assignment > 10 {
-        return None;
+        return Err(FrameError::Fatal);
     }
     let frame_channels = if assignment < 8 { assignment + 1 } else { 2 };
     if frame_channels != info.channels {
-        return None;
+        return Err(FrameError::Fatal);
     }
 
     let header_end = br.byte_pos();
-    let crc = br.read_bits(8)? as u8;
+    let crc = br.read_bits(8).ok_or_else(|| resync(&br))? as u8;
     if crc8(&data[start..start + header_end]) != crc {
-        return None;
+        return Err(FrameError::Resync(header_end + 1));
     }
 
     for ch in 0..frame_channels {
@@ -684,17 +741,17 @@ fn decode_frame(
             _ => bits,
         };
         if block_size > channels[ch].len() {
-            return None;
+            return Err(FrameError::Fatal);
         }
         if decode_subframe(&mut br, block_size, sub_bps, &mut channels[ch][..block_size]).is_none() {
-            return None;
+            return Err(FrameError::Fatal);
         }
     }
     br.align();
     let crc_pos = br.byte_pos();
-    let crc = br.read_bits(16)? as u16;
+    let crc = br.read_bits(16).ok_or(FrameError::Fatal)? as u16;
     if crc16(&data[start..start + crc_pos]) != crc {
-        return None;
+        return Err(FrameError::Fatal);
     }
 
     // stereo decorrelation (only the three 2-channel assignments)
@@ -728,12 +785,20 @@ fn decode_frame(
     }
     }
 
-    Some((br.byte_pos(), block_size))
+    Ok((br.byte_pos(), block_size))
+}
+
+/// The next byte-aligned 14-bit FLAC sync code at or after `from`, as in
+/// dr_flac's `drflac__find_and_seek_to_next_sync_code`.
+fn find_frame_sync(data: &[u8], from: usize) -> Option<usize> {
+    (from..data.len().saturating_sub(1)).find(|&i| data[i] == 0xFF && (data[i + 1] & 0xFE) == 0xF8)
 }
 
 /// Decodes a complete native FLAC stream, checking frame CRCs and the
 /// STREAMINFO MD5.
 pub fn decode(data: &[u8]) -> Option<Audio> {
+    // ID3v2 tags before the stream are skipped, as dr_flac's open does.
+    let data = &data[skip_id3v2_tags(data)?..];
     // Ogg-encapsulated FLAC: unwrap to the native stream first.
     let ogg;
     let data = if data.len() >= 4 && &data[..4] == b"OggS" {
@@ -753,11 +818,22 @@ pub fn decode(data: &[u8]) -> Option<Audio> {
     let bytes_per_sample = ((info.bits_per_sample + 7) / 8) as usize;
 
     while pos < data.len() {
-        // A FLAC frame starts on a byte boundary and with the 14-bit sync.
-        if data.len() - pos < 2 || data[pos] != 0xFF || (data[pos + 1] & 0xFE) != 0xF8 {
+        // Frames start on a byte boundary with the 14-bit sync; like dr_flac,
+        // junk between frames and frames with an invalid header are skipped
+        // by searching for the next sync, while a damaged frame whose header
+        // was valid fails the whole decode.
+        let Some(sync) = find_frame_sync(data, pos) else {
             break;
-        }
-        let (used, block) = decode_frame(data, pos, &info, &mut frame_buf)?;
+        };
+        pos = sync;
+        let (used, block) = match decode_frame(data, pos, &info, &mut frame_buf) {
+            Ok(ok) => ok,
+            Err(FrameError::Resync(at)) => {
+                pos += at.max(1);
+                continue;
+            }
+            Err(FrameError::Fatal) => return None,
+        };
         if used == 0 || block == 0 {
             return None;
         }
@@ -1181,7 +1257,7 @@ mod tests {
             let info = info(if assignment < 8 { assignment as usize + 1 } else { 2 });
             let mut channels: Vec<Vec<i64>> = (0..info.channels).map(|_| vec![0i64; block]).collect();
             let (used, decoded_block) =
-                decode_frame(&frame, 0, &info, &mut channels).unwrap_or_else(|| panic!("assignment {assignment}"));
+                decode_frame(&frame, 0, &info, &mut channels).unwrap_or_else(|_| panic!("assignment {assignment}"));
             assert_eq!((used, decoded_block), (frame.len(), block), "assignment {assignment}");
             assert_eq!(channels[0].len(), block);
             assert!(channels[0].iter().all(|&v| v == left[0]), "assignment {assignment} left");
@@ -1194,8 +1270,86 @@ mod tests {
         for size_code in [3u8, 7] {
             let frame = constant_frame(1, 1, 0, 192, &[100, 70], 32, size_code);
             let mut channels = vec![vec![0i64; 192], vec![0i64; 192]];
-            assert!(decode_frame(&frame, 0, &info(2), &mut channels).is_none(), "size code {size_code}");
+            assert!(
+                matches!(decode_frame(&frame, 0, &info(2), &mut channels), Err(FrameError::Resync(_))),
+                "size code {size_code}"
+            );
         }
+    }
+
+    // A mono stream with an unknown sample count and no MD5, so a skipped
+    // frame changes the decoded samples instead of failing the count/MD5 check.
+    fn resync_stream(parts: &[&[u8]]) -> Vec<u8> {
+        let mut stream = flac_stream(1, 16, 192);
+        stream[8 + 13] &= 0xF0;
+        stream[8 + 14..8 + 18].fill(0);
+        stream.truncate(42);
+        for part in parts {
+            stream.extend_from_slice(part);
+        }
+        stream
+    }
+
+    #[test]
+    fn junk_and_invalid_headers_resync_like_dr_flac() {
+        // dr_flac's header reader loops on an invalid header and its sync
+        // search skips bytes that are not a frame: junk before/between frames
+        // and a frame with a bad header (here: block-size code 0) are passed
+        // over, and the following frames still decode.
+        let f5 = constant_frame(0, 1, 0, 192, &[5], 16, 4);
+        let f7 = constant_frame(0, 1, 0, 192, &[7], 16, 4);
+        let junk: &[u8] = &[0x00, 0xFF, 0x00, 0x13, 0xFF, 0xF9, 0x00, 0x00, 0xFF, 0xFB];
+        let expected = [vec![5i32; 192], vec![7i32; 192]].concat();
+        for stream in [
+            resync_stream(&[&junk, &f5, &f7]),
+            resync_stream(&[&f5, &junk, &f7]),
+            resync_stream(&[&f5, &f7, &junk]),
+        ] {
+            assert_eq!(decode(&stream).expect("resyncs").samples, vec![expected.clone()]);
+        }
+
+        // A header whose CRC-8 was damaged (frame number byte flipped, fields
+        // otherwise valid) is skipped, not fatal.
+        let mut bad_crc8 = constant_frame(0, 1, 0, 192, &[6], 16, 4);
+        bad_crc8[4] ^= 0x01;
+        assert_eq!(
+            decode(&resync_stream(&[&f5, &bad_crc8, &f7])).expect("crc8 skip").samples,
+            vec![expected.clone()]
+        );
+
+        // Reserved sample-size codes (3, 7) and a channel assignment above 10
+        // are header failures in dr_flac: skipped the same way.
+        for bad in [
+            constant_frame(0, 1, 0, 192, &[6], 16, 3),
+            constant_frame(0, 1, 0, 192, &[6], 16, 7),
+            constant_frame(11, 1, 0, 192, &[6, 6], 16, 4),
+        ] {
+            assert_eq!(
+                decode(&resync_stream(&[&f5, &bad, &f7])).expect("header skip").samples,
+                vec![expected.clone()]
+            );
+        }
+
+        // A truncated would-be header at the end is passed over like junk:
+        // the frames before it are the whole (unknown-length) stream.
+        let tail: &[u8] = &[0xFF, 0xF9, 0x10];
+        assert_eq!(
+            decode(&resync_stream(&[&f5, tail])).expect("tail").samples,
+            vec![vec![5i32; 192]]
+        );
+    }
+
+    #[test]
+    fn damaged_frame_contents_stay_fatal_like_dr_flac() {
+        // The header passes (so no resync), but a flipped payload byte breaks
+        // the frame CRC-16: dr_flac's frame decode errors, and so does this
+        // decoder, even with an unknown sample count.
+        let f5 = constant_frame(0, 1, 0, 192, &[5], 16, 4);
+        let f7 = constant_frame(0, 1, 0, 192, &[7], 16, 4);
+        let mut bad_crc16 = constant_frame(0, 1, 0, 192, &[6], 16, 4);
+        let last_payload = bad_crc16.len() - 3;
+        bad_crc16[last_payload] ^= 0x01;
+        assert!(decode(&resync_stream(&[&f5, &bad_crc16, &f7])).is_none());
     }
 
     #[test]
@@ -1474,6 +1628,92 @@ mod tests {
         assert!(looks_like_flac(b"fLaCgarbage"));
         assert!(!looks_like_flac(b"fLa"));
         assert!(!looks_like_flac(b"OggS"));
+    }
+
+    fn id3v2_tag(payload: &[u8], footer: bool) -> Vec<u8> {
+        let mut tag = vec![b'I', b'D', b'3', 3, 0, if footer { 0x10 } else { 0 }];
+        let n = payload.len();
+        tag.extend_from_slice(&[
+            ((n >> 21) & 0x7F) as u8,
+            ((n >> 14) & 0x7F) as u8,
+            ((n >> 7) & 0x7F) as u8,
+            (n & 0x7F) as u8,
+        ]);
+        tag.extend_from_slice(payload);
+        if footer {
+            tag.extend_from_slice(b"3DI\x03\x00\x10\x00\x00\x00\x00");
+        }
+        tag
+    }
+
+    #[test]
+    fn id3v2_prefix_is_skipped_like_dr_flac() {
+        // dr_flac's open skips ID3v2 tags (synch-safe size, +10 for a footer,
+        // in a loop) before looking for the fLaC/OggS signature.
+        const FLAC: &[u8] = include_bytes!("../tests/fixtures/flac_s16_l5.flac");
+        let base = decode(FLAC).expect("base decodes");
+        for prefix in [
+            id3v2_tag(&[0u8; 20], false),
+            id3v2_tag(&[7u8; 300], true),
+            [
+                id3v2_tag(&[1u8; 10], true),
+                id3v2_tag(&[2u8; 5], false),
+            ]
+            .concat(),
+        ] {
+            let mut v = prefix.clone();
+            v.extend_from_slice(FLAC);
+            assert!(looks_like_flac(&v), "tag of {} bytes", prefix.len());
+            assert_eq!(decode(&v).expect("tagged decodes").samples, base.samples);
+        }
+        // the same skip applies before an Ogg FLAC stream
+        let ogg = ogg_flac(FLAC);
+        let mut v = id3v2_tag(&[9u8; 40], false);
+        v.extend_from_slice(&ogg);
+        assert!(looks_like_flac(&v));
+        assert_eq!(decode(&v).expect("tagged ogg decodes").samples, base.samples);
+
+        // a truncated tag, a tag whose size overruns the data, and a tag
+        // followed by something that is not FLAC are all refusals
+        assert!(!looks_like_flac(b"ID3\x03"));
+        assert!(decode(b"ID3\x03").is_none());
+        let mut overrun = id3v2_tag(&[0u8; 20], false);
+        overrun.truncate(15);
+        assert!(!looks_like_flac(&overrun));
+        assert!(decode(&overrun).is_none());
+        let mut junk = id3v2_tag(&[0u8; 4], false);
+        junk.extend_from_slice(b"fLaX");
+        assert!(!looks_like_flac(&junk));
+        assert!(decode(&junk).is_none());
+    }
+
+    #[test]
+    fn first_metadata_block_must_be_streaminfo_of_34_bytes() {
+        // Strict mode: a block before STREAMINFO, or a STREAMINFO of any
+        // other length, refuses the stream (dr_flac's native/Ogg init).
+        const FLAC: &[u8] = include_bytes!("../tests/fixtures/flac_s16_l5.flac");
+        assert!(decode(FLAC).is_some());
+
+        let mut padded = FLAC.to_vec();
+        padded.splice(4..4, [0x01u8, 0, 0, 4, 0, 0, 0, 0]);
+        assert!(decode(&padded).is_none());
+
+        let mut long = FLAC.to_vec();
+        long.splice(42..42, [0u8]);
+        long[7] = 35;
+        assert!(decode(&long).is_none());
+    }
+
+    #[test]
+    fn rice_partition_order_above_8_is_refused_like_dr_flac() {
+        let mut w = BitWriter::new();
+        w.put(0, 2); // method 0
+        w.put(9, 4); // partition order 9: above the spec/dr_flac maximum of 8
+        assert!(decode_residual(&mut BitReader::new(&w.bytes), 512, 0, &mut vec![0; 512]).is_none());
+        let mut w = BitWriter::new();
+        w.put(0, 2);
+        w.put(15, 4);
+        assert!(decode_residual(&mut BitReader::new(&w.bytes), 32768, 0, &mut vec![0; 32768]).is_none());
     }
 
     #[test]

@@ -4740,6 +4740,1079 @@ pub mod peq {
     }
 }
 
+/// DVS timecode list/format tables (`src/core/Dvs.h` / `Dvs.cpp`, the pure-logic half:
+/// the combo list, the five decoder formats and the register step; the position-table
+/// `warm` and the streaming `Decoder` are not ported here).
+pub mod dvs {
+    pub const COMBO_COUNT: i32 = 9;
+    pub const COMBO_NAMES: [&str; COMBO_COUNT as usize] = [
+        "Off",
+        "Serato Mk2, Side A",
+        "Serato Mk2, Side B",
+        "Serato CD",
+        "Traktor Skratch Mk1, Side A",
+        "Traktor Skratch Mk1, Side B",
+        "Traktor Skratch Mk2, Side A",
+        "Traktor Skratch Mk2, Side B",
+        "Timecode CD",
+    ];
+    /// One sine-and-amplitude decoder format (`Dvs.h` `Format`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Format {
+        pub bits: i32,
+        pub seed: u32,
+        pub taps: u32,
+        pub length: u32,
+        pub resolution: i32,
+        pub offset: f64,
+        pub flags: u8,
+    }
+    const SERATO_A: Format = Format { bits: 20, seed: 0xa5411, taps: 0xa786c, length: 710000, resolution: 1000, offset: 25.7, flags: 0x00 };
+    const SERATO_B: Format = Format { bits: 20, seed: 0xd76c6, taps: 0x9b0f2, length: 940000, resolution: 1000, offset: 8.5, flags: 0x00 };
+    const SERATO_CD: Format = Format { bits: 20, seed: 0x30aef, taps: 0x34d54, length: 982000, resolution: 1000, offset: 0.0, flags: 0x00 };
+    const TRAKTOR_A: Format = Format { bits: 23, seed: 0x759c41, taps: 0x410410, length: 1500001, resolution: 2000, offset: 0.0, flags: 0x70 };
+    const TRAKTOR_B: Format = Format { bits: 23, seed: 0x53e4f7, taps: 0x410410, length: 2109993, resolution: 2000, offset: 0.0, flags: 0x70 };
+    /// FL's list entry -> the state's timecode index (Off -> -1, Timecode CD -> 0).
+    pub fn state_of_combo(combo: i32) -> i32 {
+        if combo <= 0 || combo >= COMBO_COUNT { -1 } else if combo == COMBO_COUNT - 1 { 0 } else { combo }
+    }
+    pub fn combo_of_state(state: i32) -> i32 {
+        if state == 0 { COMBO_COUNT - 1 } else if state >= 1 && state < COMBO_COUNT - 1 { state } else { 0 }
+    }
+    pub fn combo_name(combo: i32) -> &'static str {
+        if combo >= 0 && combo < COMBO_COUNT { COMBO_NAMES[combo as usize] } else { COMBO_NAMES[0] }
+    }
+    /// The format of a state's timecode index (`None` when LYNX has no decoder for it).
+    pub fn format(state: i32) -> Option<Format> {
+        match state { 1 => Some(SERATO_A), 2 => Some(SERATO_B), 3 => Some(SERATO_CD), 4 => Some(TRAKTOR_A), 5 => Some(TRAKTOR_B), _ => None }
+    }
+    pub fn supported(state: i32) -> bool { format(state).is_some() }
+    fn parity(mut x: u32) -> u32 { let mut p = 0u32; while x != 0 { p ^= x & 1; x >>= 1; } p }
+    /// The register's next value (forwards), as the record spells it.
+    pub fn next_state(state: u32, f: &Format) -> u32 {
+        let mask = (1u32 << f.bits) - 1;
+        ((state << 1) & mask) | parity(state & f.taps)
+    }
+}
+
+/// Hardware insert texts and value laws (`src/core/HardwareInsert.h` `hwinsert::`,
+/// pure-logic half only; the device engine, ping and `Song`-based routing scans are
+/// not ported here).
+pub mod hwinsert {
+    pub const SEND: i32 = 0;
+    pub const RETURN_GAIN: i32 = 1;
+    pub const DRY_WET: i32 = 2;
+    pub const INVERT: i32 = 3;
+    pub const OUTPUT: i32 = 4;
+    pub const OUTPUT_MONO: i32 = 5;
+    pub const INPUT: i32 = 6;
+    pub const INPUT_STEREO: i32 = 7;
+    pub const ROUND_TRIP: i32 = 8;
+    pub const PING: i32 = 9;
+    pub const PARAM_COUNT: i32 = 10;
+    pub const MAX_CHANNEL: i32 = 126;
+    pub const MAX_ROUND_TRIP: i32 = 65535;
+    /// Meter outputs (`controlOutput` indices).
+    pub const SEND_PEAK: i32 = 2;
+    pub const RETURN_PEAK: i32 = 3;
+    pub const PING_STATE: i32 = 4;
+    pub const PING_SAMPLES: i32 = 5;
+    pub const PING_SERIAL: i32 = 6;
+    pub const STATUS: i32 = 7;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OutputMode { Stereo, MonoSum }
+    pub fn db_of(v: f32) -> f32 { -24.0f32 + 48.0f32 * v.clamp(0.0, 1.0) }
+    pub fn gain_of(v: f32) -> f32 { 10.0f32.powf(db_of(v) / 20.0) }
+    pub fn db_value(db: f32) -> f32 { ((db + 24.0f32) / 48.0f32).clamp(0.0, 1.0) }
+    pub fn channel_of(v: f32) -> i32 { ((v * 128.0f32).round() as i32).clamp(0, MAX_CHANNEL + 1) - 1 }
+    pub fn channel_value(channel: i32) -> f32 {
+        if channel < 0 { 0.0 } else { (channel.min(MAX_CHANNEL) + 1) as f32 / 128.0f32 }
+    }
+    pub fn round_trip_of(v: f32) -> i32 { ((v * 65536.0f32).round() as i32).clamp(0, MAX_ROUND_TRIP) }
+    pub fn round_trip_value(samples: i32) -> f32 { samples.clamp(0, MAX_ROUND_TRIP) as f32 / 65536.0f32 }
+    fn at(params: &[f32], i: i32) -> f32 { params.get(i as usize).copied().unwrap_or(0.0) }
+    /// Routed both ways (an output and an input chosen).
+    pub fn is_routed(params: &[f32]) -> bool { channel_of(at(params, OUTPUT)) >= 0 && channel_of(at(params, INPUT)) >= 0 }
+    pub fn output_mode_of(params: &[f32]) -> OutputMode {
+        if at(params, OUTPUT_MONO) >= 0.5 { OutputMode::MonoSum } else { OutputMode::Stereo }
+    }
+    /// The device setup key the round trip was measured for, kept in the slot's state bytes
+    /// (`setup=` prefix; empty when absent).
+    pub fn measured_setup(state: &[u8]) -> String {
+        match state.strip_prefix(b"setup=") { Some(rest) => String::from_utf8_lossy(rest).into_owned(), None => String::new() }
+    }
+    pub fn set_measured_setup(state: &mut Vec<u8>, key: &str) {
+        state.clear();
+        state.extend_from_slice(b"setup=");
+        state.extend_from_slice(key.as_bytes());
+    }
+    pub fn param_text(param: i32, v: f32) -> String {
+        match param {
+            SEND | RETURN_GAIN => format!("{:+.1} dB", db_of(v) as f64),
+            DRY_WET => format!("{}%", (v * 100.0f32).round() as i32),
+            INVERT => if v >= 0.5 { "Inverted" } else { "Normal" }.to_string(),
+            OUTPUT | INPUT => {
+                let c = channel_of(v);
+                if c >= 0 { format!("{} {}", if param == OUTPUT { "Out" } else { "In" }, c + 1) } else { "None".to_string() }
+            }
+            OUTPUT_MONO => if v >= 0.5 { "Mono" } else { "Stereo" }.to_string(),
+            INPUT_STEREO => if v >= 0.5 { "Stereo" } else { "Mono" }.to_string(),
+            ROUND_TRIP => format!("{} smp", round_trip_of(v)),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Fruity Scratcher texts, control laws, FL state and sample preparation
+/// (`src/core/Scratcher.cpp` `scratcher::`, pure-logic half only; the turntable
+/// engine and DVS decoder are not ported here).
+pub mod scratcher {
+    pub const WAVE_POS: i32 = 0;
+    pub const MUTE: i32 = 1;
+    pub const SPEED: i32 = 2;
+    pub const ACCEL: i32 = 3;
+    pub const PAN: i32 = 4;
+    pub const VOLUME: i32 = 5;
+    pub const HOLD: i32 = 6;
+    pub const SENSITIVITY: i32 = 7;
+    pub const TRANSPORT: i32 = 8;
+    pub const SMOOTH1: i32 = 9;
+    pub const SMOOTH2: i32 = 10;
+    pub const SMOOTH3: i32 = 11;
+    pub const SMOOTH4: i32 = 12;
+    pub const ROTATIONS: i32 = 13;
+    pub const COUNT: i32 = 14;
+    pub const TIMECODE_TYPE: i32 = 14;
+    pub const RIAA_PREAMP: i32 = 15;
+    pub const PARAM_COUNT: i32 = 16;
+    pub const RANGES: [(i32, i32); COUNT as usize] = [
+        (0, 30000), (0, 1), (0, 100), (0, 100), (-128, 128), (0, 255), (0, 1), (0, 100),
+        (-1, 1), (0, 1000), (0, 1000), (0, 1000), (0, 1000), (0, 18),
+    ];
+    fn delphi_round(x: f64) -> i64 { x.round_ties_even() as i64 }
+    pub fn control_range(param: i32) -> (i32, i32) {
+        if param >= 0 && param < COUNT { RANGES[param as usize] } else { (0, 1) }
+    }
+    pub fn value_of_raw(param: i32, raw: i32) -> f32 {
+        let (lo, hi) = control_range(param);
+        let raw = raw.clamp(lo, hi);
+        ((raw - lo) as f64 * (1.0 / (hi - lo) as f64)) as f32
+    }
+    pub fn raw_of_value(param: i32, value: f32) -> i32 {
+        let (lo, hi) = control_range(param);
+        let r = lo as i64 + delphi_round(value as f64 * (hi - lo) as f64);
+        r.clamp(lo as i64, hi as i64) as i32
+    }
+    pub fn quantize(param: i32, value: f32) -> f32 { value_of_raw(param, raw_of_value(param, value.clamp(0.0, 1.0))) }
+    pub fn transport_of(value: f32) -> i32 { raw_of_value(TRANSPORT, value) }
+    pub fn transport_value(direction: i32) -> f32 { value_of_raw(TRANSPORT, direction) }
+    pub fn rotations_of(value: f32) -> i32 { raw_of_value(ROTATIONS, value) }
+    pub fn defaults() -> [f32; COUNT as usize] {
+        let raw = [690, 0, 50, 25, 0, 199, 0, 50, 0, 500, 908, 999, 400, 9];
+        core::array::from_fn(|i| value_of_raw(i as i32, raw[i]))
+    }
+    pub fn timecode_of(value: f32) -> i32 {
+        super::dvs::state_of_combo((value.clamp(0.0, 1.0) * (super::dvs::COMBO_COUNT - 1) as f32).round() as i32)
+    }
+    pub fn timecode_value(state: i32) -> f32 { super::dvs::combo_of_state(state) as f32 / (super::dvs::COMBO_COUNT - 1) as f32 }
+    pub fn param_text(param: i32, value: f32) -> String {
+        if param == TIMECODE_TYPE { return super::dvs::combo_name(super::dvs::combo_of_state(timecode_of(value))).to_string(); }
+        if param == RIAA_PREAMP { return if value >= 0.5 { "On" } else { "Off" }.to_string(); }
+        let raw = raw_of_value(param, value);
+        match param {
+            WAVE_POS => format!("{:.1}%", 100.0 * raw as f64 / 30000.0),
+            MUTE | HOLD => if raw != 0 { "On" } else { "Off" }.to_string(),
+            SPEED => format!("{:.2}x", 2.0 * raw as f64 / 100.0),
+            ACCEL | SENSITIVITY => format!("{raw}%"),
+            PAN => {
+                if raw == 0 { "Centered".to_string() }
+                else { format!("{}% {}", (raw.abs() as f64 * 100.0 / 128.0).round() as i32, if raw < 0 { "left" } else { "right" }) }
+            }
+            VOLUME => {
+                let g = raw as f64 / 255.0;
+                if g <= 0.0 { "-inf dB".to_string() } else { format!("{:.1} dB", 20.0 * g.log10()) }
+            }
+            TRANSPORT => if raw < 0 { "Backwards" } else if raw > 0 { "Forwards" } else { "Stopped" }.to_string(),
+            SMOOTH1..=SMOOTH4 => format!("{:.1}%", raw as f64 / 10.0),
+            ROTATIONS => format!("{:+}", raw - 9),
+            _ => String::new(),
+        }
+    }
+    /// FL's RIAA preamp coefficients (poles 3180/75 us, zero 318 us, gain 20).
+    pub fn riaa_coefficients(sample_rate: f64) -> [f64; 4] {
+        let p1 = (-1.0 / (sample_rate * 0.00318)).exp();
+        let p2 = (-1.0 / (sample_rate * 7.5e-5)).exp();
+        let z1 = (-1.0 / (sample_rate * 3.18e-4)).exp();
+        [20.0, -20.0 * z1, -(p1 + p2), p1 * p2]
+    }
+    /// FL's saved state (record 0xD5) as `parse` reads it back.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct State { pub version: u32, pub values: [f32; COUNT as usize], pub sample_path: String, pub timecode: i32, pub riaa: bool }
+    fn u32_at(s: &[u8], at: usize) -> Option<u32> { s.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) }
+    pub fn parse(s: &[u8]) -> Option<State> {
+        let version = u32_at(s, 0)?;
+        if version < 0xF4628 || s.len() < 64 { return None; }
+        let mut st = State { version, values: [0.0; COUNT as usize], sample_path: String::new(), timecode: -1, riaa: false };
+        for i in 0..COUNT as usize {
+            let v = f32::from_le_bytes(s[4 + 4 * i..8 + 4 * i].try_into().unwrap());
+            st.values[i] = match i as i32 {
+                MUTE => if (v as i32) == 0 { 1.0 } else { 0.0 },
+                HOLD => if (v as i32) != 0 { 1.0 } else { 0.0 },
+                TRANSPORT | ROTATIONS => value_of_raw(i as i32, v as i32),
+                _ => value_of_raw(i as i32, raw_of_value(i as i32, v.clamp(0.0, 1.0))),
+            };
+        }
+        let mut at = 4 + COUNT as usize * 4;
+        let len = u32_at(s, at)? as i32;
+        at += 4;
+        if len > 0 {
+            if at + len as usize > s.len() { return None; }
+            st.sample_path = String::from_utf8_lossy(&s[at..at + len as usize]).into_owned();
+            at += len as usize;
+        }
+        if version > 0xF4628 { at += 1; }
+        if version >= 0xF462A {
+            if let Some(tc) = u32_at(s, at) {
+                st.timecode = (tc as i32).clamp(-1, super::dvs::COMBO_COUNT - 2);
+                if at + 4 < s.len() { st.riaa = s[at + 4] != 0; }
+            }
+        }
+        Some(st)
+    }
+    pub fn to_fl(values: &[f32; COUNT as usize], sample_path: &str, timecode: i32, riaa: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xF462Au32.to_le_bytes());
+        for i in 0..COUNT as usize {
+            let v = values[i];
+            let fl = match i as i32 {
+                MUTE => if raw_of_value(i as i32, v) != 0 { 0.0 } else { 1.0 },
+                HOLD | TRANSPORT | ROTATIONS => raw_of_value(i as i32, v) as f32,
+                _ => quantize(i as i32, v),
+            };
+            out.extend_from_slice(&fl.to_le_bytes());
+        }
+        out.extend_from_slice(&(sample_path.len() as i32).to_le_bytes());
+        out.extend_from_slice(sample_path.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&timecode.to_le_bytes());
+        out.push(if riaa { 1 } else { 0 });
+        out
+    }
+    /// The sample as FL's host hands it to the plugin: 16-bit stereo at 44.1 kHz,
+    /// with one extra frame repeating frame 0's right channel.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Turntable { pub frames: Vec<f32>, pub n: i32 }
+    pub fn prepare_sample(left: &[f32], right: Option<&[f32]>, sample_rate: f64) -> Option<Turntable> {
+        let frames = left.len();
+        if frames < 2 { return None; }
+        let right_slice: &[f32] = right.unwrap_or(left);
+        let at = |s: &[f32], i: usize| s.get(i).copied().unwrap_or(0.0);
+        let on_grid = (0..frames).all(|i| {
+            let a = left[i] as f64 * 32768.0;
+            let b = at(right_slice, i) as f64 * 32768.0;
+            a == a.floor() && b == b.floor() && a.abs() <= 32768.0 && b.abs() <= 32768.0
+        });
+        let to16 = |x: f32| -> f32 {
+            if on_grid { x } else { (((x as f64 * 32767.0).round() as i32).clamp(-32768, 32767) as f64 / 32768.0) as f32 }
+        };
+        let resample = sample_rate > 0.0 && (sample_rate - 44100.0).abs() > 0.5;
+        let n = if resample { (frames as f64 * 44100.0 / sample_rate).floor() as usize } else { frames };
+        if n < 2 || n > 0x3FFF_FFFF { return None; }
+        let mut out = vec![0.0f32; (n + 1) * 2];
+        for i in 0..n {
+            let (l, r) = if !resample { (left[i], at(right_slice, i)) } else {
+                let pos = i as f64 * sample_rate / 44100.0;
+                let k = (pos as usize).min(frames - 1);
+                let k1 = (k + 1).min(frames - 1);
+                let f = (pos - k as f64) as f32;
+                (left[k] + (left[k1] - left[k]) * f, at(right_slice, k) + (at(right_slice, k1) - at(right_slice, k)) * f)
+            };
+            out[2 * i] = to16(l);
+            out[2 * i + 1] = to16(r);
+        }
+        out[2 * n] = out[1];
+        out[2 * n + 1] = out[1];
+        Some(Turntable { frames: out, n: n as i32 })
+    }
+}
+
+/// Vocal pitch scale tables (`src/core/VocalPitch.h` / `VocalPitch.cpp`, the scale
+/// half only: names, masks, nearest note and note/hz conversion; the YIN detector
+/// and TD-PSOLA shifter are not ported here).
+pub mod vocal {
+    pub const SCALE_COUNT: i32 = 14;
+    pub const SCALE_COUNT_ALL: i32 = 16;
+    pub const CHROMATIC: i32 = 0;
+    pub const MAJOR: i32 = 1;
+    pub const MINOR: i32 = 2;
+    pub const HARMONIC_MINOR: i32 = 3;
+    pub const MELODIC_MINOR: i32 = 4;
+    pub const MAJOR_PENTATONIC: i32 = 5;
+    pub const MINOR_PENTATONIC: i32 = 6;
+    pub const BLUES: i32 = 7;
+    pub const DORIAN: i32 = 8;
+    pub const MIXOLYDIAN: i32 = 9;
+    pub const PHRYGIAN: i32 = 10;
+    pub const LYDIAN: i32 = 11;
+    pub const LOCRIAN: i32 = 12;
+    pub const CUSTOM: i32 = 13;
+    pub const WHOLE_TONE: i32 = 14;
+    pub const DIMINISHED: i32 = 15;
+    pub const SCALE_NAMES: [&str; SCALE_COUNT_ALL as usize] = [
+        "Chromatic", "Major", "Minor", "Harmonic minor", "Melodic minor", "Major pentatonic",
+        "Minor pentatonic", "Blues", "Dorian", "Mixolydian", "Phrygian", "Lydian", "Locrian",
+        "Custom", "Whole tone", "Diminished",
+    ];
+    pub fn scale_name(scale: i32) -> &'static str {
+        if scale >= 0 && scale < SCALE_COUNT_ALL { SCALE_NAMES[scale as usize] } else { SCALE_NAMES[0] }
+    }
+    fn bits(steps: &[i32]) -> u16 { steps.iter().fold(0u16, |m, &k| m | (1u16 << k)) }
+    pub fn scale_mask(scale: i32, key: i32, custom_mask: u16) -> u16 {
+        let rel: u16 = match scale {
+            CHROMATIC => return 0xfff,
+            CUSTOM => return custom_mask & 0xfff,
+            MAJOR => bits(&[0, 2, 4, 5, 7, 9, 11]),
+            MINOR => bits(&[0, 2, 3, 5, 7, 8, 10]),
+            HARMONIC_MINOR => bits(&[0, 2, 3, 5, 7, 8, 11]),
+            MELODIC_MINOR => bits(&[0, 2, 3, 5, 7, 9, 11]),
+            MAJOR_PENTATONIC => bits(&[0, 2, 4, 7, 9]),
+            MINOR_PENTATONIC => bits(&[0, 3, 5, 7, 10]),
+            BLUES => bits(&[0, 3, 5, 6, 7, 10]),
+            DORIAN => bits(&[0, 2, 3, 5, 7, 9, 10]),
+            MIXOLYDIAN => bits(&[0, 2, 4, 5, 7, 9, 10]),
+            PHRYGIAN => bits(&[0, 1, 3, 5, 7, 8, 10]),
+            LYDIAN => bits(&[0, 2, 4, 6, 7, 9, 11]),
+            LOCRIAN => bits(&[0, 1, 3, 5, 6, 8, 10]),
+            WHOLE_TONE => bits(&[0, 2, 4, 6, 8, 10]),
+            DIMINISHED => bits(&[0, 2, 3, 5, 6, 8, 9, 11]),
+            _ => 0xfff,
+        };
+        let key = ((key % 12) + 12) % 12;
+        let mut m = 0u16;
+        for k in 0..12 { if rel & (1u16 << k) != 0 { m |= 1u16 << ((k + key) % 12); } }
+        m
+    }
+    pub fn nearest_note(note: f64, mask_in: u16, current: i32, hysteresis: f64) -> i32 {
+        let mask = mask_in & 0xfff;
+        let allowed = |n: i32| mask == 0 || (mask & (1u16 << (((n % 12) + 12) % 12))) != 0;
+        if current >= 0 && allowed(current) && (note - current as f64).abs() < 0.5 + hysteresis { return current; }
+        let base = note.round() as i32;
+        let mut best = base;
+        let mut best_d = f64::MAX;
+        for d in -6..=6 {
+            let n = base + d;
+            if !allowed(n) { continue; }
+            let dist = (note - n as f64).abs();
+            if dist < best_d - 1e-12 { best_d = dist; best = n; }
+        }
+        best
+    }
+    pub fn hz_to_note(hz: f64, a4: f64) -> f64 { 69.0 + 12.0 * (hz / a4).log2() }
+    pub fn note_to_hz(note: f64, a4: f64) -> f64 { a4 * ((note - 69.0) / 12.0).exp2() }
+}
+
+/// LYNX Tune texts and value laws (`src/core/LynxTune.h` / `LynxTune.cpp`
+/// `lynxtune::`, pure-logic half only; the detector/shifter engine, the breath
+/// stage, `sendScaleToAll` (needs a `Song`) and the `Effect` wrapper are not
+/// ported here).
+pub mod lynxtune {
+    use std::sync::{Mutex, OnceLock};
+    pub const KEY: i32 = 0;
+    pub const SCALE: i32 = 1;
+    pub const RETUNE: i32 = 2;
+    pub const HUMANIZE: i32 = 3;
+    pub const FORMANT_PRESERVE: i32 = 4;
+    pub const FORMANT_SHIFT: i32 = 5;
+    pub const TRANSPOSE: i32 = 6;
+    pub const REFERENCE: i32 = 7;
+    pub const RANGE: i32 = 8;
+    pub const LOW_LATENCY: i32 = 9;
+    pub const MIDI_CHANNEL: i32 = 10;
+    pub const MIX: i32 = 11;
+    pub const TRACKING: i32 = 12;
+    pub const NOTE_C: i32 = 13;
+    pub const FLEX_TUNE: i32 = NOTE_C + 12;
+    pub const NATURAL_VIBRATO: i32 = 26;
+    pub const BYPASS_C: i32 = 27;
+    pub const IGNORE_VIBRATO: i32 = BYPASS_C + 12;
+    pub const VIBRATO_SHAPE: i32 = 40;
+    pub const VIBRATO_RATE: i32 = 41;
+    pub const VIBRATO_DEPTH: i32 = 42;
+    pub const VIBRATO_DELAY: i32 = 43;
+    pub const VIBRATO_ONSET: i32 = 44;
+    pub const MORE_SCALES: i32 = 45;
+    pub const LEARN_MIDI: i32 = 46;
+    pub const CLASSIC_MODE: i32 = 47;
+    pub const SPEED_LINK: i32 = 48;
+    pub const SPEED: i32 = 49;
+    pub const TOLERANCE_CENTS: i32 = 50;
+    pub const TOLERANCE_TIME: i32 = 51;
+    pub const KEEP_VIBRATO: i32 = 52;
+    pub const VIBRATO_AMOUNT: i32 = 53;
+    pub const CORRECTION: i32 = 54;
+    pub const DRIVE_STAGE: i32 = 55;
+    pub const DRIVE: i32 = 56;
+    pub const WIDE_FORMANT: i32 = 57;
+    pub const OUTPUT_TRIM: i32 = 58;
+    pub const NOTE_DIR_C: i32 = 59;
+    pub const RANGE_LOW: i32 = NOTE_DIR_C + 12;
+    pub const RANGE_HIGH: i32 = RANGE_LOW + 1;
+    pub const RECEIVE_SCALE: i32 = RANGE_HIGH + 1;
+    pub const GROUP_OCTAVES: i32 = RECEIVE_SCALE + 1;
+    pub const KEY_MAP1: i32 = GROUP_OCTAVES + 1;
+    pub const REFERENCE_TONE: i32 = KEY_MAP1 + 12;
+    pub const REFERENCE_TONE_LEVEL: i32 = REFERENCE_TONE + 1;
+    pub const THROAT_LENGTH: i32 = REFERENCE_TONE_LEVEL + 1;
+    pub const VIBRATO_AMPLITUDE: i32 = THROAT_LENGTH + 1;
+    pub const VIBRATO_FORMANT: i32 = VIBRATO_AMPLITUDE + 1;
+    pub const VIBRATO_VARIATION: i32 = VIBRATO_FORMANT + 1;
+    pub const TRANSPOSE_IN_SCALE: i32 = VIBRATO_VARIATION + 1;
+    pub const SCALE_TRANSPOSE: i32 = TRANSPOSE_IN_SCALE + 1;
+    pub const BREATHINESS: i32 = SCALE_TRANSPOSE + 1;
+    pub const PARAM_COUNT: i32 = BREATHINESS + 1;
+    pub const WAVES_LAW: i32 = PARAM_COUNT;
+    pub const BREATH_FULL: f64 = 2.0;
+    pub const VIBRATO_SHAPES: i32 = 4;
+    pub const RANGE_COUNT: i32 = 4;
+    pub const KEY_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    const RANGES: [(&str, f64, f64); RANGE_COUNT as usize] = [
+        ("Soprano", 150.0, 1200.0), ("Alto / Tenor", 80.0, 1000.0), ("Low male", 55.0, 700.0), ("Instrument", 40.0, 1200.0),
+    ];
+    pub fn stepped(v: f32, steps: i32) -> i32 { ((v.clamp(0.0, 1.0) * (steps - 1) as f32).round() as i32).clamp(0, steps - 1) }
+    pub fn range_name(r: i32) -> &'static str { RANGES[r.clamp(0, RANGE_COUNT - 1) as usize].0 }
+    pub fn range_min_hz(r: i32) -> f64 { RANGES[r.clamp(0, RANGE_COUNT - 1) as usize].1 }
+    pub fn range_max_hz(r: i32) -> f64 { RANGES[r.clamp(0, RANGE_COUNT - 1) as usize].2 }
+    pub fn range_index(v: f32) -> i32 { stepped(v, RANGE_COUNT) }
+    pub fn scale_index(v: f32) -> i32 { stepped(v, super::vocal::SCALE_COUNT) }
+    pub fn key_index(v: f32) -> i32 { stepped(v, 12) }
+    pub fn retune_ms(v: f32) -> f64 { 400.0 * v as f64 * v as f64 }
+    pub fn formant_semitones(v: f32) -> f64 { 14.0 * (v.clamp(0.0, 1.0) as f64 - 0.5) }
+    pub fn formant_semitones_wide(v: f32, wide: bool) -> f64 { (if wide { 24.0 } else { 14.0 }) * (v.clamp(0.0, 1.0) as f64 - 0.5) }
+    pub fn transpose_semitones(v: f32) -> i32 { stepped(v, 25) - 12 }
+    pub fn reference_hz(v: f32) -> f64 { 430.0 + 20.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn midi_channel_index(v: f32) -> i32 { let k = (v.clamp(0.0, 1.0) * 128.0f32).round() as i32; if k <= 0 { -1 } else { k - 1 } }
+    pub fn natural_vibrato_db(v: f32) -> f64 { 24.0 * (v.clamp(0.0, 1.0) as f64 - 0.5) }
+    pub fn vibrato_shape_index(v: f32) -> i32 { stepped(v, VIBRATO_SHAPES) }
+    pub fn vibrato_rate_hz(v: f32) -> f64 { 0.1 + 9.9 * v.clamp(0.0, 1.0) as f64 }
+    pub fn vibrato_depth_cents(v: f32) -> f64 { 100.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn vibrato_onset_ms(v: f32) -> f64 { 1500.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn throat_percent(v: f32) -> f64 {
+        let x = v.clamp(0.0, 1.0) as f64;
+        if x < 0.5 { 50.0 * (x / 0.5).exp2() } else { 100.0 * 1.8f64.powf((x - 0.5) / 0.5) }
+    }
+    pub fn throat_value(percent: f64) -> f32 {
+        let p = percent.clamp(50.0, 180.0);
+        (if p < 100.0 { 0.5 * (p / 50.0).log2() } else { 0.5 + 0.5 * (p / 100.0).ln() / 1.8f64.ln() }) as f32
+    }
+    pub fn throat_semitones(percent: f64) -> f64 {
+        let p = percent.clamp(50.0, 180.0);
+        let st = -12.0 * (p / 100.0).log2();
+        st * if p < 100.0 { 1.08 } else { 0.93 }
+    }
+    pub fn vibrato_amplitude_of(v: f32) -> f64 { 30.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn vibrato_amplitude_depth(amount: f64) -> f64 { amount.clamp(0.0, 30.0) / 100.0 }
+    pub fn breath_gain(v: f32) -> f64 { let x = v.clamp(0.0, 1.0) as f64; BREATH_FULL * x * x }
+    pub fn scale_transpose_steps(v: f32) -> i32 { stepped(v, 15) - 7 }
+    pub fn scale_transpose_value(steps: i32) -> f32 { (steps.clamp(-7, 7) + 7) as f32 / 14.0f32 }
+    pub fn transpose_in_scale_note(note: i32, mask_in: u16, steps: i32) -> i32 {
+        let mask = mask_in & 0xfff;
+        if mask == 0 || steps == 0 { return note; }
+        let is_in = |n: i32| (mask >> (((n % 12) + 12) % 12)) & 1 != 0;
+        let mut base = note;
+        for _ in 0..12 { if is_in(base) { break; } base -= 1; }
+        let mut out = base;
+        for _ in 0..steps.abs() { loop { out += if steps > 0 { 1 } else { -1 }; if is_in(out) { break; } } }
+        out + (note - base)
+    }
+    pub fn speed_ms(v: f32) -> f64 {
+        let x = v.clamp(0.0, 1.0) as f64;
+        if x <= 0.5 { 0.1 + 49.9 * x / 0.5 } else if x <= 2.0 / 3.0 { 50.0 + 70.0 * (x - 0.5) / (2.0 / 3.0 - 0.5) } else { 120.0 + 680.0 * (x - 2.0 / 3.0) / (1.0 / 3.0) }
+    }
+    pub fn speed_value(ms: f64) -> f32 {
+        let ms = ms.clamp(0.1, 800.0);
+        (if ms <= 50.0 { 0.5 * (ms - 0.1) / 49.9 } else if ms <= 120.0 { 0.5 + (2.0 / 3.0 - 0.5) * (ms - 50.0) / 70.0 } else { 2.0 / 3.0 + (ms - 120.0) / 680.0 / 3.0 }) as f32
+    }
+    pub fn tolerance_cents_of(v: f32) -> f64 { 40.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn tolerance_time_ms(v: f32) -> f64 { 300.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn vibrato_amount_of(v: f32) -> f64 { 2.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn effective_scale(scale_value: f32, more_scales_value: f32) -> i32 {
+        match stepped(more_scales_value, 3) { 1 => super::vocal::WHOLE_TONE, 2 => super::vocal::DIMINISHED, _ => scale_index(scale_value) }
+    }
+    pub fn latency_for(sample_rate: f64, range: i32, low_latency: bool) -> i32 {
+        let pmax = sample_rate / range_min_hz(range);
+        ((if low_latency { 0.5 } else { 2.0 }) * pmax).ceil() as i32 + 4
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NoteDir { Nearest, Up, Down }
+    pub fn note_dir(v: f32) -> NoteDir { match stepped(v, 3) { 1 => NoteDir::Up, 2 => NoteDir::Down, _ => NoteDir::Nearest } }
+    pub const KEY_MAP_FIRST: i32 = 24;
+    pub const KEY_MAP_PER_PARAM: i32 = 8;
+    pub const KEY_MAP_PARAMS: i32 = 12;
+    pub const KEY_MAP_KEYS: i32 = KEY_MAP_PER_PARAM * KEY_MAP_PARAMS;
+    pub const KEY_STATUSES: u32 = 6;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum KeyStatus { Follow = 0, Legal = 1, Removed = 2, RemovedUp = 3, RemovedDown = 4, Bypass = 5 }
+    impl KeyStatus { pub fn from_raw(v: u32) -> Self { match v % KEY_STATUSES { 1 => Self::Legal, 2 => Self::Removed, 3 => Self::RemovedUp, 4 => Self::RemovedDown, 5 => Self::Bypass, _ => Self::Follow } } }
+    const KEY_MAP_SCALE: f64 = 16777216.0;
+    fn at(params: &[f32], i: i32) -> f32 { params.get(i as usize).copied().unwrap_or(0.0) }
+    fn key_map_word(params: &[f32], i: i32) -> u32 { (at(params, KEY_MAP1 + i) as f64 * KEY_MAP_SCALE).round().clamp(0.0, 1679615.0) as u32 }
+    pub fn group_octaves_on(params: &[f32]) -> bool { at(params, GROUP_OCTAVES) >= 0.5 }
+    pub fn reference_tone_db(v: f32) -> f64 { -18.0 + 36.0 * v.clamp(0.0, 1.0) as f64 }
+    pub fn key_override(params: &[f32], note: i32) -> KeyStatus {
+        let k = note - KEY_MAP_FIRST;
+        if k < 0 || k >= KEY_MAP_KEYS { return KeyStatus::Follow; }
+        let mut w = key_map_word(params, k / KEY_MAP_PER_PARAM);
+        for _ in 0..k % KEY_MAP_PER_PARAM { w /= KEY_STATUSES; }
+        KeyStatus::from_raw(w % KEY_STATUSES)
+    }
+    pub fn set_key_override(params: &mut [f32], note: i32, status: KeyStatus) {
+        let k = note - KEY_MAP_FIRST;
+        if k < 0 || k >= KEY_MAP_KEYS { return; }
+        let i = k / KEY_MAP_PER_PARAM;
+        let idx = (KEY_MAP1 + i) as usize;
+        if idx >= params.len() { return; }
+        let mut digits = [0u32; KEY_MAP_PER_PARAM as usize];
+        let mut w = key_map_word(params, i);
+        for d in digits.iter_mut() { *d = w % KEY_STATUSES; w /= KEY_STATUSES; }
+        digits[(k % KEY_MAP_PER_PARAM) as usize] = status as u32;
+        let mut out = 0u32;
+        for j in (0..KEY_MAP_PER_PARAM).rev() { out = out * KEY_STATUSES + digits[j as usize]; }
+        params[idx] = (out as f64 / KEY_MAP_SCALE) as f32;
+    }
+    pub fn any_key_override(params: &[f32]) -> bool { (0..KEY_MAP_PARAMS).any(|i| key_map_word(params, i) != 0) }
+    pub fn clear_key_overrides(params: &mut [f32]) { for i in 0..KEY_MAP_PARAMS { let idx = (KEY_MAP1 + i) as usize; if idx < params.len() { params[idx] = 0.0; } } }
+    pub fn note_status(params: &[f32], note: i32, mask: u16) -> KeyStatus {
+        if !group_octaves_on(params) { let o = key_override(params, note); if o != KeyStatus::Follow { return o; } }
+        let pc = ((note % 12) + 12) % 12;
+        if (mask >> pc) & 1 == 0 {
+            return match note_dir(at(params, NOTE_DIR_C + pc)) { NoteDir::Up => KeyStatus::RemovedUp, NoteDir::Down => KeyStatus::RemovedDown, NoteDir::Nearest => KeyStatus::Removed };
+        }
+        if at(params, BYPASS_C + pc) >= 0.5 { KeyStatus::Bypass } else { KeyStatus::Legal }
+    }
+    pub fn target_note_keys(sung: f64, params: &[f32], mask: u16, previous: i32, hysteresis: f64) -> i32 {
+        let allowed = |n: i32| matches!(note_status(params, n, mask), KeyStatus::Legal | KeyStatus::Bypass);
+        if previous >= 0 && allowed(previous) && (sung - previous as f64).abs() < 0.5 + hysteresis { return previous; }
+        let base = sung.round() as i32;
+        let own = note_status(params, base, mask);
+        if own == KeyStatus::RemovedUp || own == KeyStatus::RemovedDown {
+            for k in 1..=24 { let n = base + if own == KeyStatus::RemovedUp { k } else { -k }; if allowed(n) { return n; } }
+        }
+        let mut best = -1; let mut best_d = 1e9;
+        for d in -12..=12 { let n = base + d; if allowed(n) && (sung - n as f64).abs() < best_d - 1e-12 { best_d = (sung - n as f64).abs(); best = n; } }
+        if best >= 0 { best } else { base }
+    }
+    pub fn next_remove_status(c: KeyStatus) -> KeyStatus {
+        match c { KeyStatus::Legal | KeyStatus::Bypass | KeyStatus::Follow => KeyStatus::Removed, KeyStatus::Removed => KeyStatus::RemovedUp, KeyStatus::RemovedUp => KeyStatus::RemovedDown, KeyStatus::RemovedDown => KeyStatus::Legal }
+    }
+    pub fn range_note(v: f32) -> i32 { ((v.clamp(0.0, 1.0) * 127.0f32).round() as i32).clamp(0, 127) }
+    pub fn range_note_value(note: i32) -> f32 { note.clamp(0, 127) as f32 / 127.0f32 }
+    pub const RANGE_PRESET_NAMES: [&str; 7] = ["Bass", "Baritone", "Tenor", "Alto", "Mezzo", "Soprano", "Generic"];
+    pub const RANGE_PRESETS_NOTES: [(i32, i32); 7] = [(36, 68), (41, 73), (44, 76), (49, 81), (53, 85), (56, 88), (0, 127)];
+    pub fn range_preset_name(k: i32) -> &'static str { RANGE_PRESET_NAMES[k.clamp(0, 6) as usize] }
+    pub fn range_preset_notes(k: i32) -> (i32, i32) { RANGE_PRESETS_NOTES[k.clamp(0, 6) as usize] }
+    pub fn target_note(sung: f64, legal_in: u16, previous: i32, hysteresis: f64, dirs: Option<&[NoteDir]>) -> i32 {
+        let t = super::vocal::nearest_note(sung, legal_in, previous, hysteresis);
+        let legal = legal_in & 0xfff;
+        let Some(dirs) = dirs else { return t };
+        if legal == 0 || t == previous { return t; }
+        let base = sung.round() as i32;
+        let pc = ((base % 12) + 12) % 12;
+        if (legal >> pc) & 1 != 0 { return t; }
+        let Some(&d) = dirs.get(pc as usize) else { return t };
+        if d == NoteDir::Nearest { return t; }
+        let step = if d == NoteDir::Up { 1 } else { -1 };
+        for k in 1..=12 { let n = base + step * k; if (legal >> (((n % 12) + 12) % 12)) & 1 != 0 { return n; } }
+        t
+    }
+    pub const SHARED_SCALE_PARAMS: usize = 54;
+    pub fn shared_scale_list() -> [i32; SHARED_SCALE_PARAMS] {
+        let mut l = [0i32; SHARED_SCALE_PARAMS]; let mut n = 0usize;
+        let mut push = |v: i32| { l[n] = v; n += 1; };
+        push(KEY); push(SCALE); push(MORE_SCALES);
+        for k in 0..12 { push(NOTE_C + k); }
+        for k in 0..12 { push(BYPASS_C + k); }
+        for k in 0..12 { push(NOTE_DIR_C + k); }
+        push(RANGE_LOW); push(RANGE_HIGH); push(GROUP_OCTAVES);
+        for k in 0..KEY_MAP_PARAMS { push(KEY_MAP1 + k); }
+        l
+    }
+    pub type SharedScale = [f32; SHARED_SCALE_PARAMS];
+    pub fn capture_scale(params: &[f32]) -> SharedScale { let list = shared_scale_list(); core::array::from_fn(|i| at(params, list[i])) }
+    pub fn apply_scale(params: &mut [f32], s: &SharedScale) {
+        let list = shared_scale_list();
+        for i in 0..SHARED_SCALE_PARAMS { let idx = list[i] as usize; if idx < params.len() { params[idx] = s[i].clamp(0.0, 1.0); } }
+    }
+    fn published_slot() -> &'static Mutex<Option<SharedScale>> { static SLOT: OnceLock<Mutex<Option<SharedScale>>> = OnceLock::new(); SLOT.get_or_init(|| Mutex::new(None)) }
+    pub fn publish_scale(s: &SharedScale) { *published_slot().lock().unwrap() = Some(*s); }
+    pub fn published_scale() -> Option<SharedScale> { *published_slot().lock().unwrap() }
+    pub fn clear_published_scale() { *published_slot().lock().unwrap() = None; }
+    pub fn param_text(param: i32, v: f32) -> String {
+        let on_off = || if v >= 0.5 { "On" } else { "Off" }.to_string();
+        match param {
+            KEY => return KEY_NAMES[key_index(v) as usize].to_string(),
+            SCALE => return super::vocal::scale_name(scale_index(v)).to_string(),
+            NATURAL_VIBRATO => return format!("{:+.1} dB", natural_vibrato_db(v)),
+            IGNORE_VIBRATO => return on_off(),
+            VIBRATO_SHAPE => return ["No vibrato", "Sine", "Square", "Sawtooth"][vibrato_shape_index(v) as usize].to_string(),
+            VIBRATO_RATE => return format!("{:.1} Hz", vibrato_rate_hz(v)),
+            VIBRATO_DEPTH => return format!("{:.0} c", vibrato_depth_cents(v)),
+            VIBRATO_DELAY | VIBRATO_ONSET => return format!("{:.0} ms", vibrato_onset_ms(v)),
+            MORE_SCALES => return ["Off", "Whole tone", "Diminished"][stepped(v, 3) as usize].to_string(),
+            SPEED_LINK | KEEP_VIBRATO => return on_off(),
+            SPEED => { let ms = speed_ms(v); return if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }; }
+            TOLERANCE_CENTS => { if v <= 0.0 { return "Off".to_string(); } return format!("{:.0} c", tolerance_cents_of(v)); }
+            TOLERANCE_TIME => { if v <= 0.0 { return "Off".to_string(); } return format!("{:.0} ms", tolerance_time_ms(v)); }
+            VIBRATO_AMOUNT => return format!("{:.0}%", 100.0 * vibrato_amount_of(v)),
+            CORRECTION => return format!("{:.0}%", 100.0 * v as f64),
+            RETUNE => return format!("{:.0} ms", retune_ms(v)),
+            HUMANIZE | FLEX_TUNE | MIX | TRACKING => return format!("{:.0}%", 100.0 * v as f64),
+            FORMANT_PRESERVE | LEARN_MIDI | CLASSIC_MODE | LOW_LATENCY => return on_off(),
+            FORMANT_SHIFT => return format!("{:+.1} st", formant_semitones(v)),
+            DRIVE_STAGE | WIDE_FORMANT => return on_off(),
+            DRIVE => return format!("{:.1}", 10.0 * v as f64),
+            OUTPUT_TRIM => return format!("{:+.1} dB", -24.0 + 48.0 * v as f64),
+            TRANSPOSE => return format!("{:+} st", transpose_semitones(v)),
+            REFERENCE => return format!("{:.1} Hz", reference_hz(v)),
+            RANGE => return range_name(range_index(v)).to_string(),
+            MIDI_CHANNEL => { let c = midi_channel_index(v); if c < 0 { return "Off".to_string(); } return format!("Channel {}", c + 1); }
+            _ => {}
+        }
+        if (NOTE_C..NOTE_C + 12).contains(&param) || (BYPASS_C..BYPASS_C + 12).contains(&param) { return on_off(); }
+        if (NOTE_DIR_C..NOTE_DIR_C + 12).contains(&param) { return ["Nearest", "Up", "Down"][note_dir(v) as usize].to_string(); }
+        if param == RECEIVE_SCALE || param == GROUP_OCTAVES || param == REFERENCE_TONE { return on_off(); }
+        if param == THROAT_LENGTH { return format!("{:.0}%", throat_percent(v)); }
+        if param == VIBRATO_AMPLITUDE { return format!("{:.1}", vibrato_amplitude_of(v)); }
+        if param == VIBRATO_FORMANT || param == VIBRATO_VARIATION || param == BREATHINESS { return format!("{:.0}%", 100.0 * v.clamp(0.0, 1.0) as f64); }
+        if param == TRANSPOSE_IN_SCALE { return if v >= 0.5 { "In scale" } else { "Ignoring scale" }.to_string(); }
+        if param == SCALE_TRANSPOSE { return format!("{:+} steps", scale_transpose_steps(v)); }
+        if param == REFERENCE_TONE_LEVEL { return format!("{:+.1} dB", reference_tone_db(v)); }
+        if (KEY_MAP1..KEY_MAP1 + KEY_MAP_PARAMS).contains(&param) {
+            let lo = KEY_MAP_FIRST + KEY_MAP_PER_PARAM * (param - KEY_MAP1);
+            return format!("keys {}-{}", lo, lo + KEY_MAP_PER_PARAM - 1);
+        }
+        if param == RANGE_LOW || param == RANGE_HIGH {
+            let k = range_note(v);
+            return format!("{}{}", KEY_NAMES[(k % 12) as usize], k / 12 - 1);
+        }
+        format!("{:.2}", v as f64)
+    }
+}
+
+/// Fruity Mute 2 / Big Clock / Tuner / HTML NoteBook (`src/core/FlExtraFx.cpp`
+/// `flextra::`, pure-logic half: param texts, FL state conversions, Mute 2 block
+/// muting, Big Clock digit formatting given the song position, the tuner YIN
+/// analyzer, and the forgiving HTML reader; the song-mode bar lookup in
+/// `clockText` is left to the caller (`clock_text_at`), as it needs a `Song`).
+pub mod flextra {
+    fn i32_at(s: &[u8], at: usize) -> Option<i32> { s.get(at..at + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())) }
+    pub mod mute2 {
+        use super::i32_at;
+        pub const MUTE: i32 = 0;
+        pub const CHANNEL: i32 = 1;
+        pub const PARAM_COUNT: i32 = 2;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(i32)]
+        pub enum Channel { Left = 0, Both = 1, Right = 2 }
+        pub fn sound_on(mute_value: f32) -> bool { !(mute_value < 0.5) }
+        pub fn channel_of(value: f32) -> Channel {
+            let k = (value / (1.0f32 / 3.0)).round_ties_even() as i32;
+            match k.clamp(0, 2) { 1 => Channel::Both, 2 => Channel::Right, _ => Channel::Left }
+        }
+        pub fn channel_value(c: Channel) -> f32 { c as i32 as f32 / 3.0f32 }
+        pub fn param_text(param: i32, value: f32) -> String {
+            if param == MUTE { return if sound_on(value) { "On" } else { "Off" }.to_string(); }
+            if param == CHANNEL {
+                return match channel_of(value) { Channel::Left => "L", Channel::Both => "L + R", Channel::Right => "R" }.to_string();
+            }
+            String::new()
+        }
+        /// FL state (i32 version <= 1, mute raw, channel raw) -> slot params.
+        pub fn from_fl(state: &[u8]) -> Option<[f32; 2]> {
+            let version = i32_at(state, 0)?;
+            let m = i32_at(state, 4)?;
+            let c = i32_at(state, 8)?;
+            if version > 1 { return None; }
+            Some([if m != 0 { 1.0 } else { 0.0 }, channel_value(match c.clamp(0, 2) { 1 => Channel::Both, 2 => Channel::Right, _ => Channel::Left })])
+        }
+        pub fn process_buffers(left: &mut [f32], right: &mut [f32], mute_value: f32, channel_val: f32) {
+            if sound_on(mute_value) { return; }
+            let c = channel_of(channel_val);
+            if c != Channel::Right { left.fill(0.0); }
+            if c != Channel::Left { right.fill(0.0); }
+        }
+    }
+    pub mod bigclock {
+        pub const DISPLAY: i32 = 0;
+        pub const PARAM_COUNT: i32 = 1;
+        pub const DISPLAYS: i32 = 3;
+        pub const PPQ: f64 = 960.0;
+        pub const TICKS_PER_STEP: f64 = 240.0;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(i32)]
+        pub enum Display { BarBeatTick = 0, MinSecHundredths = 1, BarStepTick = 2 }
+        pub fn display_of(value: f32) -> Display {
+            match ((value * (DISPLAYS - 1) as f32).round() as i32).clamp(0, DISPLAYS - 1) { 1 => Display::MinSecHundredths, 2 => Display::BarStepTick, _ => Display::BarBeatTick }
+        }
+        pub fn display_value(d: Display) -> f32 { d as i32 as f32 / (DISPLAYS - 1) as f32 }
+        pub fn display_name(d: Display) -> &'static str {
+            match d { Display::BarBeatTick => "Bar:Beat:Tick", Display::MinSecHundredths => "Min:Sec:Hundredths", Display::BarStepTick => "Bar:Step:Tick" }
+        }
+        pub fn param_text(param: i32, value: f32) -> String { if param == DISPLAY { display_name(display_of(value)).to_string() } else { String::new() } }
+        /// Format given the bar number and ticks into the bar (song mode supplies its
+        /// own bar lookup; `seconds` is only read for Min:Sec:Hundredths).
+        pub fn clock_text_at(bar: i64, into_bar: f64, seconds: f64, d: Display) -> String {
+            if d == Display::MinSecHundredths {
+                let whole = seconds as i64;
+                return format!("{}:{:02}:{:02}", whole / 60, whole % 60, (((seconds - whole as f64) * 100.0) as i32).clamp(0, 99));
+            }
+            let to_fl = 96.0 / PPQ;
+            if d == Display::BarBeatTick {
+                let beat = (into_bar / PPQ) as i64;
+                let tick = ((into_bar - beat as f64 * PPQ) * to_fl) as i64;
+                format!("{}:{:02}:{:02}", bar, beat + 1, tick)
+            } else {
+                let step = (into_bar / TICKS_PER_STEP) as i64;
+                let tick = ((into_bar - step as f64 * TICKS_PER_STEP) * to_fl) as i64;
+                format!("{}:{:02}:{:02}", bar, step + 1, tick)
+            }
+        }
+        /// Pattern-mode clock text (uniform meter): `per_bar_ticks` is one bar in LYNX ticks.
+        pub fn clock_text_pattern(ticks: f64, per_bar_ticks: f64, seconds: f64, d: Display) -> String {
+            let ticks = ticks.max(0.0);
+            if d == Display::MinSecHundredths { return clock_text_at(1, 0.0, seconds, d); }
+            let bar = (ticks / per_bar_ticks) as i64 + 1;
+            let into_bar = ticks % per_bar_ticks;
+            clock_text_at(bar, into_bar, seconds, d)
+        }
+    }
+    pub mod tuner {
+        use super::i32_at;
+        pub const REFERENCE: i32 = 0;
+        pub const REACTIVITY: i32 = 1;
+        pub const BASS: i32 = 2;
+        pub const VISUAL: i32 = 3;
+        pub const PARAM_COUNT: i32 = 4;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(i32)]
+        pub enum Visual { Basic = 0, Dial = 1 }
+        pub fn reference_hz(value: f32) -> f64 { 400.0 + 80.0 * value.clamp(0.0, 1.0) as f64 }
+        pub fn reference_value(hz: f64) -> f32 { ((hz - 400.0) / 80.0).clamp(0.0, 1.0) as f32 }
+        pub fn bass_on(value: f32) -> bool { value >= 0.5 }
+        pub fn visual_of(value: f32) -> Visual { if value >= 0.5 { Visual::Dial } else { Visual::Basic } }
+        pub fn param_text(param: i32, value: f32) -> String {
+            match param {
+                REFERENCE => format!("{:.1} Hz", reference_hz(value)),
+                REACTIVITY => {
+                    if (value - 0.5).abs() < 0.01 { "Average".to_string() }
+                    else { format!("{} {}%", if value < 0.5 { "Slow" } else { "Fast" }, (value - 0.5).abs() * 200.0) }
+                }
+                BASS => if bass_on(value) { "On" } else { "Off" }.to_string(),
+                VISUAL => if visual_of(value) == Visual::Dial { "Dial" } else { "Basic" }.to_string(),
+                _ => String::new(),
+            }
+        }
+        pub fn from_fl(state: &[u8]) -> Option<[f32; 4]> {
+            let version = i32_at(state, 0)?;
+            let rf = i32_at(state, 4)?;
+            let react = i32_at(state, 8)?;
+            let b = i32_at(state, 12)?;
+            let vis = i32_at(state, 16)?;
+            if version > 1 { return None; }
+            Some([
+                (rf as f32 / 6000.0).clamp(0.0, 1.0),
+                ((react as f32 + 1.0) * 0.5).clamp(0.0, 1.0),
+                if b != 0 { 1.0 } else { 0.0 },
+                if vis >= 2 { 1.0 } else { 0.0 },
+            ])
+        }
+        pub fn note_name(midi_note: i32) -> &'static str {
+            const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+            NAMES[(((midi_note % 12) + 12) % 12) as usize]
+        }
+        pub fn octave_of(midi_note: i32) -> i32 { (midi_note as f64 / 12.0).floor() as i32 - 1 }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Reading { pub valid: bool, pub hz: f64, pub note: i32, pub cents: f64, pub level: f32 }
+        impl Default for Reading { fn default() -> Self { Self { valid: false, hz: 0.0, note: 69, cents: 0.0, level: 0.0 } } }
+        /// The tuner's YIN detection on the slot's mono signal (`Analyzer::Impl`).
+        pub struct Analyzer {
+            sr: f64, a4: f64, react: f32, bass: bool,
+            ring: Vec<f32>, written: usize, since_last: usize,
+            frame: Vec<f32>, d: Vec<f32>,
+            smoothed_note: f64, unvoiced: i32, recent: [f64; 5], recent_count: usize,
+            shown: Reading,
+        }
+        impl Analyzer {
+            pub fn new() -> Self { let mut a = Self { sr: 48000.0, a4: 440.0, react: 1.0, bass: false, ring: Vec::new(), written: 0, since_last: 0, frame: Vec::new(), d: Vec::new(), smoothed_note: -1.0, unvoiced: 0, recent: [0.0; 5], recent_count: 0, shown: Reading::default() }; a.prepare(48000.0); a }
+            pub fn prepare(&mut self, sample_rate: f64) {
+                self.sr = if sample_rate > 0.0 { sample_rate } else { 48000.0 };
+                self.ring = vec![0.0f32; 1usize << 15];
+                self.written = 0; self.since_last = 0; self.smoothed_note = -1.0; self.recent_count = 0;
+                self.shown = Reading::default();
+            }
+            pub fn set_options(&mut self, reference_hz: f64, reactivity: f32, bass: bool) {
+                self.a4 = reference_hz; self.react = reactivity.clamp(0.0, 1.0); self.bass = bass;
+            }
+            pub fn reading(&self) -> Reading { self.shown }
+            fn fmin(&self) -> f64 { if self.bass { 21.83 } else { 43.65 } }
+            fn fmax(&self) -> f64 { 2637.0 * (8372.0f64 / 2637.0).powf(self.react as f64) }
+            fn hop(&self) -> usize { (self.sr * if self.bass { 0.1 } else { 0.0213 + 0.02 * (1.0 - self.react as f64) }).max(256.0) as usize }
+            pub fn push(&mut self, mono: &[f32]) {
+                let mask = self.ring.len() - 1;
+                for (i, &x) in mono.iter().enumerate() { self.ring[(self.written + i) & mask] = x; }
+                self.written += mono.len();
+                self.since_last += mono.len();
+                let hop = self.hop();
+                if self.since_last < hop { return; }
+                self.since_last = 0;
+                let tau_max = (((self.sr / self.fmin()).ceil() as i32) + 2).min((self.ring.len() / 2) as i32 - 4);
+                let tau_min = ((self.sr / self.fmax()).floor() as i32).max(2);
+                let window = tau_max.clamp(256, 1536);
+                let total = (window + tau_max + 2) as usize;
+                if self.written < total { return; }
+                self.frame.resize(total, 0.0);
+                for i in 0..total { self.frame[i] = self.ring[(self.written - total + i) & mask]; }
+                let mut energy = 0.0f64;
+                for j in 0..window as usize { let v = self.frame[j] as f64; energy += v * v; }
+                let rms = (energy / window as f64).sqrt() as f32;
+                self.d = vec![1.0f32; tau_max as usize + 2];
+                let mut running = 0.0f64;
+                let mut best = -1i32;
+                let mut best_value = 1.0f32;
+                for tau in 1..=tau_max + 1 {
+                    let mut sum = 0.0f64;
+                    for j in 0..window as usize { let diff = self.frame[j] as f64 - self.frame[j + tau as usize] as f64; sum += diff * diff; }
+                    running += sum;
+                    self.d[tau as usize] = if running > 0.0 { (sum * tau as f64 / running) as f32 } else { 1.0 };
+                }
+                let mut tau = tau_min;
+                while tau <= tau_max {
+                    if self.d[tau as usize] < 0.15 {
+                        while tau + 1 <= tau_max && self.d[(tau + 1) as usize] < self.d[tau as usize] { tau += 1; }
+                        best = tau; best_value = self.d[tau as usize]; break;
+                    }
+                    tau += 1;
+                }
+                if best < 0 {
+                    for t in tau_min..=tau_max { if self.d[t as usize] < best_value { best_value = self.d[t as usize]; best = t; } }
+                }
+                let voiced = best > 0 && best_value < 0.3 && rms > 0.0005;
+                if !voiced {
+                    self.unvoiced += 1;
+                    if self.unvoiced as f64 * hop as f64 / self.sr > 0.35 { self.shown.valid = false; self.smoothed_note = -1.0; self.recent_count = 0; }
+                    self.shown.level = rms;
+                    return;
+                }
+                self.unvoiced = 0;
+                let mut tau_f = best as f64;
+                if best > 1 && best < tau_max {
+                    let (s0, s1, s2) = (self.d[(best - 1) as usize] as f64, self.d[best as usize] as f64, self.d[(best + 1) as usize] as f64);
+                    let den = s0 + s2 - 2.0 * s1;
+                    if den.abs() > 1e-12 { tau_f += (0.5 * (s0 - s2) / den).clamp(-1.0, 1.0); }
+                }
+                if tau_f < 64.0 {
+                    let multiple = ((128.0 / tau_f) as i32).min(((tau_max - 2) as f64 / tau_f) as i32);
+                    if multiple >= 2 {
+                        let mut at = (tau_f * multiple as f64).round() as i32;
+                        for k in at - 2..=at + 2 { if k > 1 && k < tau_max && self.d[k as usize] < self.d[at as usize] { at = k; } }
+                        let (s0, s1, s2) = (self.d[(at - 1) as usize] as f64, self.d[at as usize] as f64, self.d[(at + 1) as usize] as f64);
+                        let den = s0 + s2 - 2.0 * s1;
+                        if s1 < 0.3 && den.abs() > 1e-12 { tau_f = ((at as f64 + (0.5 * (s0 - s2) / den).clamp(-1.0, 1.0)) / multiple as f64); }
+                    }
+                }
+                let hz = self.sr / tau_f;
+                let note = 69.0 + 12.0 * (hz / self.a4).log2();
+                self.recent[self.recent_count % 5] = note;
+                self.recent_count += 1;
+                let mut target = note;
+                if self.react < 0.5 && self.recent_count >= 3 {
+                    let count = self.recent_count.min(5);
+                    let mut sorted = self.recent;
+                    sorted[..count].sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    target = sorted[count / 2];
+                }
+                let time_constant = 0.03 + 0.27 * (1.0 - self.react as f64);
+                let alpha = 1.0 - (-(hop as f64) / (self.sr * time_constant)).exp();
+                if self.smoothed_note < 0.0 || (target - self.smoothed_note).abs() > 0.75 { self.smoothed_note = target; }
+                else { self.smoothed_note += alpha * (target - self.smoothed_note); }
+                self.shown.valid = true;
+                self.shown.note = self.smoothed_note.round() as i32;
+                self.shown.cents = ((self.smoothed_note - self.shown.note as f64) * 100.0).clamp(-50.0, 50.0);
+                self.shown.hz = self.a4 * 2.0f64.powf((self.smoothed_note - 69.0) / 12.0);
+                self.shown.level = rms;
+            }
+        }
+        impl Default for Analyzer { fn default() -> Self { Self::new() } }
+    }
+    pub mod htmlnotebook {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum BlockKind { Heading1, Heading2, Heading3, Paragraph, ListItem, Preformatted, Rule }
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub struct Run { pub text: String, pub bold: bool, pub italic: bool, pub link: String }
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Block { pub kind: BlockKind, pub runs: Vec<Run> }
+        impl Default for Block { fn default() -> Self { Self { kind: BlockKind::Paragraph, runs: Vec::new() } } }
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub struct Page { pub title: String, pub blocks: Vec<Block> }
+        pub fn address(state: &[u8]) -> String {
+            if state.len() < 5 { return String::new(); }
+            let n = state[4] as usize;
+            if 5 + n > state.len() { return String::new(); }
+            String::from_utf8_lossy(&state[5..5 + n]).into_owned()
+        }
+        pub fn state_for(text: &str) -> Vec<u8> {
+            let n = text.len().min(255);
+            let mut s = vec![1u8, 0, 0, 0, n as u8];
+            s.extend_from_slice(&text.as_bytes()[..n]);
+            s
+        }
+        pub fn is_web_address(a: &str) -> bool {
+            let lower = a.to_ascii_lowercase();
+            lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+        }
+        fn append_utf8(out: &mut String, cp: u32) {
+            if let Some(c) = char::from_u32(cp) { out.push(c); }
+        }
+        pub fn decode_entities(s: &str) -> String {
+            const NAMED: [(&str, u32); 15] = [
+                ("amp", '&' as u32), ("lt", '<' as u32), ("gt", '>' as u32), ("quot", '"' as u32), ("apos", '\'' as u32),
+                ("nbsp", 0xA0), ("copy", 0xA9), ("reg", 0xAE), ("trade", 0x2122), ("mdash", 0x2014),
+                ("ndash", 0x2013), ("hellip", 0x2026), ("laquo", 0xAB), ("raquo", 0xBB), ("bull", 0x2022),
+            ];
+            let bytes = s.as_bytes();
+            let mut out = String::new();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i] != b'&' { let ch_len = utf8_len(bytes[i]); let end = (i + ch_len).min(bytes.len()); out.push_str(&s[i..end]); i = end; continue; }
+                let end = match bytes[i..].iter().position(|&b| b == b';') { Some(p) => i + p, None => usize::MAX };
+                if end == usize::MAX || end - i > 10 { out.push('&'); i += 1; continue; }
+                let name = &s[i + 1..end];
+                let mut cp = 0u32;
+                if name.starts_with('#') {
+                    let (digits, radix) = if name.len() > 1 && (name.as_bytes()[1] == b'x' || name.as_bytes()[1] == b'X') { (&name[2..], 16) } else { (&name[1..], 10) };
+                    let take: String = digits.chars().take_while(|c| c.is_digit(radix)).collect();
+                    if !take.is_empty() { cp = u32::from_str_radix(&take, radix).unwrap_or(0); }
+                } else {
+                    for (n, c) in NAMED { if name == n { cp = c; } }
+                }
+                if cp == 0 { out.push('&'); i += 1; continue; }
+                append_utf8(&mut out, if cp == 0xA0 { ' ' as u32 } else { cp });
+                i = end + 1;
+            }
+            out
+        }
+        fn utf8_len(b: u8) -> usize { if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 } else if b >> 4 == 0b1110 { 3 } else { 4 } }
+        pub fn attribute(tag: &str, name: &str) -> String {
+            let lower = tag.to_ascii_lowercase();
+            let key = format!("{name}=");
+            let mut at = 0usize;
+            while let Some(rel) = lower[at..].find(&key) {
+                let at = at + rel;
+                #[allow(unused_assignments)] let mut at = at;
+                if !(at > 0 && !lower.as_bytes()[at - 1].is_ascii_whitespace()) {
+                    let v = at + key.len();
+                    if v >= tag.len() { return String::new(); }
+                    let q = tag.as_bytes()[v] as char;
+                    if q == '"' || q == '\'' {
+                        return match tag[v + 1..].find(q) { Some(e) => decode_entities(&tag[v + 1..v + 1 + e]), None => decode_entities(&tag[v + 1..]) };
+                    }
+                    let mut e = v;
+                    while e < tag.len() && !tag.as_bytes()[e].is_ascii_whitespace() && tag.as_bytes()[e] != b'>' { e += 1; }
+                    return decode_entities(&tag[v..e]);
+                }
+                at += 1;
+            }
+            String::new()
+        }
+        struct HtmlParser { page: Page, current: Block, bold: bool, italic: bool, pre: bool, in_title: bool, skip: bool, link: String }
+        impl HtmlParser {
+            fn flush(&mut self) {
+                if !self.pre {
+                    while !self.current.runs.is_empty() && (self.current.runs[0].text.is_empty() || self.current.runs[0].text == " ") { self.current.runs.remove(0); }
+                    if !self.current.runs.is_empty() && self.current.runs[0].text.starts_with(' ') { self.current.runs[0].text.remove(0); }
+                    while !self.current.runs.is_empty() && self.current.runs.last().unwrap().text.ends_with(' ') { self.current.runs.last_mut().unwrap().text.pop(); }
+                }
+                if !self.current.runs.is_empty() || self.current.kind == BlockKind::Rule { let cur = std::mem::take(&mut self.current); self.page.blocks.push(cur); }
+                self.current = Block::default();
+            }
+            fn add_text(&mut self, text_in: &str) {
+                if text_in.is_empty() { return; }
+                if self.in_title { self.page.title.push_str(&decode_entities(text_in)); return; }
+                if self.skip { return; }
+                let mut text = text_in.to_string();
+                if !self.pre {
+                    let mut collapsed = String::new();
+                    for c in text.chars() {
+                        if c == ' ' || c == '\n' || c == '\r' || c == '\t' { if collapsed.is_empty() || !collapsed.ends_with(' ') { collapsed.push(' '); } }
+                        else { collapsed.push(c); }
+                    }
+                    text = collapsed;
+                    let last_space = !self.current.runs.is_empty() && self.current.runs.last().unwrap().text.ends_with(' ');
+                    if (self.current.runs.is_empty() || last_space) && text.starts_with(' ') { text.remove(0); }
+                    if text.is_empty() { return; }
+                }
+                let text = decode_entities(&text);
+                if !self.current.runs.is_empty() { let last = self.current.runs.last().unwrap(); if last.bold == self.bold && last.italic == self.italic && last.link == self.link { self.current.runs.last_mut().unwrap().text.push_str(&text); return; } }
+                self.current.runs.push(Run { text, bold: self.bold, italic: self.italic, link: self.link.clone() });
+            }
+        }
+        pub fn parse(html: &str) -> Page {
+            let mut st = HtmlParser { page: Page::default(), current: Block::default(), bold: false, italic: false, pre: false, in_title: false, skip: false, link: String::new() };
+            let lower_all = html.to_ascii_lowercase();
+            let mut i = 0usize;
+            while i < html.len() {
+                let lt = match html[i..].find('<') { Some(p) => i + p, None => { st.add_text(&html[i..]); break; } };
+                st.add_text(&html[i..lt]);
+                if html[lt..].starts_with("<!--") {
+                    i = match html[lt + 4..].find("-->") { Some(p) => lt + 4 + p + 3, None => html.len() };
+                    continue;
+                }
+                let gt = match html[lt..].find('>') { Some(p) => lt + p, None => break };
+                let tag = &html[lt + 1..gt];
+                i = gt + 1;
+                let closing = tag.starts_with('/');
+                let raw_name = if closing { &tag[1..] } else { tag };
+                let name_full = raw_name.to_ascii_lowercase();
+                let name_end = name_full.find(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/').unwrap_or(name_full.len());
+                let name = &name_full[..name_end];
+                if name == "script" || name == "style" || name == "noscript" {
+                    if !closing {
+                        let needle = format!("</{name}");
+                        i = match lower_all[i..].find(&needle) { Some(p) => match html[i + p..].find('>') { Some(g) => i + p + g + 1, None => html.len() }, None => html.len() };
+                    }
+                    continue;
+                }
+                if name == "title" { st.in_title = !closing; continue; }
+                match name {
+                    "b" | "strong" => st.bold = !closing,
+                    "i" | "em" => st.italic = !closing,
+                    "a" => st.link = if closing { String::new() } else { attribute(tag, "href") },
+                    "br" => if st.pre { st.add_text("\n") } else { st.flush() },
+                    "hr" => { st.flush(); st.current.kind = BlockKind::Rule; st.flush(); }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { st.flush(); if !closing { st.current.kind = match name { "h1" => BlockKind::Heading1, "h2" => BlockKind::Heading2, _ => BlockKind::Heading3 }; } }
+                    "li" => { st.flush(); if !closing { st.current.kind = BlockKind::ListItem; } }
+                    "pre" => { st.flush(); st.pre = !closing; if st.pre { st.current.kind = BlockKind::Preformatted; } }
+                    "p" | "div" | "ul" | "ol" | "table" | "tr" | "blockquote" | "body" | "section" | "article" | "header" | "footer" | "center" | "dd" | "dt" => st.flush(),
+                    "td" | "th" => st.add_text(" "),
+                    "img" if !closing => { let alt = attribute(tag, "alt"); if !alt.is_empty() { st.add_text(&format!("[{alt}]")); } }
+                    _ => {}
+                }
+            }
+            st.flush();
+            st.page
+        }
+    }
+    pub fn inert_plugin_note(fl_plugin_name: &str) -> String {
+        match fl_plugin_name {
+            "Razer Chroma" => "Razer Chroma (keyboard / mouse lighting; not reproduced, the slot is left out)".to_string(),
+            "ReWired" => "ReWired (ReWire is discontinued; the channel is left silent)".to_string(),
+            "FL Studio Mobile Rack FX" => "FL Studio Mobile Rack FX (its modules are not reproduced; the slot is left out)".to_string(),
+            "FL Studio Mobile" | "FL Studio Mobile Rack" => format!("{fl_plugin_name} (its instruments are not reproduced; played with a LYNX SHARE synth preset)"),
+            _ => String::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6697,6 +7770,449 @@ mod tests {
             assert!(shown.contains(&t), "type {t} unreachable: {shown:?}");
         }
         assert_eq!(param_text(5, 0.5), "");
+    }
+
+    #[test]
+    fn hwinsert_cpp_cases() {
+        use hwinsert::*;
+        // tests/HwInsert164Tests.inc hw164_params_and_defaults
+        assert_eq!(PARAM_COUNT, 10);
+        for c in -1..=MAX_CHANNEL { assert_eq!(channel_of(channel_value(c)), c); }
+        for s in [0, 1, 64, 371, 4096, 65535] { assert_eq!(round_trip_of(round_trip_value(s)), s); }
+        assert_eq!(param_text(OUTPUT, channel_value(2)), "Out 3");
+        assert_eq!(param_text(INPUT, channel_value(0)), "In 1");
+        assert_eq!(param_text(SEND, db_value(-6.0)), "-6.0 dB");
+        assert_eq!(param_text(ROUND_TRIP, round_trip_value(512)), "512 smp");
+        // Laws and remaining branches (off-grid values derived from the C++ laws).
+        assert!((db_of(0.5)).abs() < 1e-6);
+        assert!((gain_of(db_value(-6.0)) - 10f32.powf(-0.3)).abs() < 1e-6);
+        assert_eq!(param_text(RETURN_GAIN, 0.3), "-9.6 dB");
+        assert_eq!(param_text(DRY_WET, 0.3), "30%");
+        assert_eq!(param_text(DRY_WET, 0.7), "70%");
+        assert_eq!(param_text(INVERT, 0.3), "Normal");
+        assert_eq!(param_text(INVERT, 0.7), "Inverted");
+        assert_eq!(param_text(OUTPUT, 0.0), "None");
+        assert_eq!(param_text(OUTPUT_MONO, 0.3), "Stereo");
+        assert_eq!(param_text(OUTPUT_MONO, 0.7), "Mono");
+        assert_eq!(param_text(INPUT_STEREO, 0.3), "Mono");
+        assert_eq!(param_text(INPUT_STEREO, 0.7), "Stereo");
+        assert_eq!(param_text(PING, 0.7), "");
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT, 0.5), "");
+        let mut p = [0.0f32; PARAM_COUNT as usize];
+        assert!(!is_routed(&p));
+        p[OUTPUT as usize] = channel_value(2);
+        p[INPUT as usize] = channel_value(0);
+        assert!(is_routed(&p));
+        assert_eq!(output_mode_of(&p), OutputMode::Stereo);
+        p[OUTPUT_MONO as usize] = 1.0;
+        assert_eq!(output_mode_of(&p), OutputMode::MonoSum);
+        let mut state = Vec::new();
+        set_measured_setup(&mut state, "driverX");
+        assert_eq!(measured_setup(&state), "driverX");
+        assert_eq!(measured_setup(b"nope"), "");
+    }
+
+    #[test]
+    fn scratcher_cpp_cases() {
+        use scratcher::*;
+        // tests/FlScratch165Tests.inc flscr165_controls_and_state + Dvs167Tests.inc dvs167_types_and_state
+        assert_eq!(control_range(WAVE_POS).1, 30000);
+        assert_eq!(control_range(PAN).0, -128);
+        assert_eq!(control_range(VOLUME).1, 255);
+        assert_eq!(raw_of_value(VOLUME, 0.78), 199);
+        assert_eq!(raw_of_value(WAVE_POS, 0.111), 3330);
+        assert_eq!(raw_of_value(PAN, 0.5), 0);
+        assert_eq!(value_of_raw(WAVE_POS, 30000), 1.0);
+        assert_eq!(value_of_raw(TRANSPORT, -1), 0.0);
+        assert_eq!(transport_of(0.0), -1);
+        assert_eq!(transport_of(0.5), 0);
+        assert_eq!(transport_of(1.0), 1);
+        assert_eq!(rotations_of(0.5), 9);
+        assert_eq!(quantize(SPEED, 0.504), value_of_raw(SPEED, 50));
+        let d = defaults();
+        assert_eq!(raw_of_value(WAVE_POS, d[WAVE_POS as usize]), 690);
+        assert_eq!(raw_of_value(VOLUME, d[VOLUME as usize]), 199);
+        assert_eq!(transport_of(d[TRANSPORT as usize]), 0);
+        assert_eq!(param_text(TRANSPORT, 1.0), "Forwards");
+        assert_eq!(param_text(TRANSPORT, 0.0), "Backwards");
+        assert_eq!(param_text(TRANSPORT, 0.5), "Stopped");
+        assert_eq!(param_text(SPEED, 0.5), "1.00x");
+        assert_eq!(param_text(ROTATIONS, 0.5), "+0");
+        assert_eq!(param_text(ROTATIONS, 0.0), "-9");
+        assert_eq!(param_text(WAVE_POS, 0.3), "30.0%");
+        assert_eq!(param_text(MUTE, 0.3), "Off");
+        assert_eq!(param_text(MUTE, 0.7), "On");
+        assert_eq!(param_text(ACCEL, 0.3), "30%");
+        assert_eq!(param_text(PAN, 0.5), "Centered");
+        assert_eq!(param_text(PAN, 0.0), "100% left");
+        assert_eq!(param_text(PAN, 1.0), "100% right");
+        assert_eq!(param_text(PAN, 0.75), "50% right");
+        assert_eq!(param_text(VOLUME, 0.0), "-inf dB");
+        assert_eq!(param_text(VOLUME, 1.0), "0.0 dB");
+        assert_eq!(param_text(SMOOTH1, 0.3), "30.0%");
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT, 0.5), "");
+        // DVS combo mapping (Dvs167Tests.inc)
+        use super::dvs::*;
+        assert_eq!(state_of_combo(0), -1);
+        assert_eq!(state_of_combo(1), 1);
+        assert_eq!(state_of_combo(7), 7);
+        assert_eq!(state_of_combo(8), 0);
+        for c in 0..COMBO_COUNT { assert_eq!(combo_of_state(state_of_combo(c)), c); }
+        assert_eq!(combo_name(3), "Serato CD");
+        assert_eq!(combo_name(8), "Timecode CD");
+        assert_eq!(combo_name(99), "Off");
+        assert!(supported(1) && supported(5) && !supported(0) && !supported(6) && !supported(-1));
+        let f1 = format(1).unwrap();
+        assert_eq!(f1.length, 710000);
+        assert_eq!(f1.offset, 25.7);
+        assert_eq!(format(4).unwrap().resolution, 2000);
+        assert_eq!(format(5).unwrap().bits, 23);
+        assert_eq!(format(5).unwrap().flags, 0x70);
+        assert_eq!(format(3).unwrap().taps, 0x34d54);
+        // Register maximal-length check (first 20000 states distinct, as in the C++ test).
+        let mut seen = std::collections::HashSet::new();
+        let mut s = f1.seed;
+        for _ in 0..20000 { seen.insert(s); s = next_state(s, &f1); }
+        assert_eq!(seen.len(), 20000);
+        for st in -1..=7 { assert_eq!(timecode_of(timecode_value(st)), st); }
+        assert_eq!(param_text(TIMECODE_TYPE, timecode_value(4)), "Traktor Skratch Mk1, Side A");
+        assert_eq!(param_text(RIAA_PREAMP, 1.0), "On");
+        assert_eq!(param_text(RIAA_PREAMP, 0.0), "Off");
+        // FL state round-trip (FlScratch165Tests.inc)
+        let blob = to_fl(&d, "x.wav", 2, true);
+        let st = parse(&blob).unwrap();
+        assert_eq!(st.version, 0xF462A);
+        assert_eq!(st.timecode, 2);
+        assert!(st.riaa);
+        assert_eq!(st.sample_path, "x.wav");
+        assert_eq!(st.values, d);
+        let off = parse(&to_fl(&d, "", -1, false)).unwrap();
+        assert_eq!(off.timecode, -1);
+        assert!(!off.riaa);
+        assert!(parse(&[1, 2, 3]).is_none());
+        // RIAA coefficients (Scratcher.cpp riaaCoefficients)
+        let c = riaa_coefficients(44100.0);
+        assert_eq!(c[0], 20.0);
+        assert!((c[2] + c[3].abs()).abs() < 1.0); // -(p1+p2), p1*p2 with both poles in (0,1)
+        assert!(c[1] < 0.0 && c[2] < 0.0 && c[3] > 0.0);
+    }
+
+    #[test]
+    fn scratcher_prepare_sample_cpp_cases() {
+        use scratcher::*;
+        // tests/FlScratch165Tests.inc flscr165_sample_as_fl_hosts_it
+        let l = [0.5f32, -0.25, 0.1];
+        let r = [0.125f32, 0.0, 0.3];
+        let t = prepare_sample(&l, Some(&r), 44100.0).unwrap();
+        assert_eq!(t.n, 3);
+        assert_eq!(t.frames.len(), 8);
+        assert_eq!(t.frames[0], (0.5f64 * 32767.0).round() as f32 / 32768.0);
+        assert_eq!(t.frames[1], (0.125f64 * 32767.0).round() as f32 / 32768.0);
+        assert_eq!(t.frames[6], t.frames[1]);
+        assert_eq!(t.frames[7], t.frames[1]);
+        let g = [16384.0f32 / 32768.0, -3.0f32 / 32768.0];
+        let grid = prepare_sample(&g, None, 44100.0).unwrap();
+        assert_eq!(grid.frames[0], g[0]);
+        assert_eq!(grid.frames[1], g[0]);
+        assert_eq!(grid.frames[2], g[1]);
+        assert_eq!(grid.frames[4], g[0]);
+        let long48 = vec![0.0f32; 48000];
+        assert_eq!(prepare_sample(&long48, None, 48000.0).unwrap().n, 44100);
+        assert!(prepare_sample(&[0.5], None, 44100.0).is_none());
+    }
+
+    #[test]
+    fn fl_pitch_shifter_offgrid_texts() {
+        // Derived from PitchShifterFl.cpp psfl::paramText laws (raw = min + lround(v*(max-min)))
+        // through the registry dispatch (lynx-dsp-e pitch_shifter_fl::param_text).
+        use crate::EffectKind;
+        let f = |p: usize, v: f32| crate::format_effect_param(EffectKind::FlPitchShifter, p, v, 120.0);
+        assert_eq!(f(0, 0.0), "-12.00 st");
+        assert_eq!(f(0, 0.3), "-4.80 st");
+        assert_eq!(f(0, 0.7), "+4.80 st");
+        assert_eq!(f(0, 1.0), "+12.00 st");
+        assert_eq!(f(2, 0.0), "left");
+        assert_eq!(f(2, 0.5), "right");
+        assert_eq!(f(2, 1.0), "left + right");
+        assert_eq!(f(3, 0.5), "50%");
+        assert_eq!(f(4, 0.5), "85 ms");
+        assert_eq!(f(5, 0.3), "220%");
+        assert_eq!(f(8, 0.0), "1 ms");
+        assert_eq!(f(8, 1.0), "1000 ms");
+        assert_eq!(f(10, 0.0), "off");
+        assert_eq!(f(10, 0.5), "pre");
+        assert_eq!(f(11, 1.0), "100%");
+        assert_eq!(f(12, 0.0), "relative");
+        assert_eq!(f(12, 1.0), "C6");
+        assert_eq!(f(13, 0.3), "FFT");
+        assert_eq!(f(13, 0.7), "granular");
+        assert_eq!(f(14, 0.7), "accurate");
+        assert_eq!(f(15, 0.3), "off");
+        assert_eq!(f(15, 0.7), "on");
+    }
+
+    #[test]
+    fn lynxtune_cpp_cases() {
+        use lynxtune::*;
+        // tests/LynxTuneTests95.inc (format texts) + Parity128c/135w/147b/150a/152 cases
+        assert_eq!(PARAM_COUNT, 96);
+        assert_eq!(crate::format_effect_param(crate::EffectKind::LynxTune, MIDI_CHANNEL as usize, 3.0 / 128.0, 120.0), "Channel 3");
+        assert_eq!(crate::format_effect_param(crate::EffectKind::LynxTune, MIDI_CHANNEL as usize, 0.0, 120.0), "Off");
+        assert_eq!(param_text(SCALE, 1.0 / 13.0), "Major");
+        assert_eq!(param_text(RETUNE, retune_value_for_test()), "20 ms");
+        assert_eq!(param_text(REFERENCE, 0.5), "440.0 Hz");
+        assert_eq!(param_text(RANGE, 1.0 / 3.0), "Alto / Tenor");
+        assert_eq!(param_text(TRANSPOSE, 1.0), "+12 st");
+        assert_eq!(param_text(NATURAL_VIBRATO, 0.75), "+6.0 dB");
+        assert_eq!(param_text(VIBRATO_SHAPE, 1.0 / 3.0), "Sine");
+        assert_eq!(param_text(MORE_SCALES, 1.0), "Diminished");
+        assert_eq!(param_text(MORE_SCALES, 0.5), "Whole tone");
+        assert_eq!(param_text(SPEED, speed_value(15.0)), "15 ms");
+        assert_eq!(param_text(TOLERANCE_CENTS, 0.0), "Off");
+        assert_eq!(param_text(TOLERANCE_TIME, 0.0), "Off");
+        assert_eq!(param_text(VIBRATO_AMOUNT, 0.5), "100%");
+        assert_eq!(param_text(RANGE_HIGH, range_note_value(60)), "C4");
+        assert_eq!(param_text(RANGE_LOW, range_note_value(60)), "C4");
+        assert_eq!(param_text(RANGE_LOW, 0.0), "C-1");
+        assert_eq!(param_text(NOTE_DIR_C + 3, 0.5), "Up");
+        assert_eq!(param_text(NOTE_DIR_C, 0.0), "Nearest");
+        assert_eq!(param_text(NOTE_DIR_C, 1.0), "Down");
+        assert_eq!(param_text(KEY, 0.0), "C");
+        assert_eq!(param_text(KEY, 4.0 / 11.0), "E");
+        assert_eq!(param_text(KEY_MAP1, 0.5), "keys 24-31");
+        assert_eq!(param_text(KEY_MAP1 + 11, 0.5), "keys 112-119");
+        assert_eq!(param_text(THROAT_LENGTH, 0.5), "100%");
+        assert_eq!(param_text(THROAT_LENGTH, 0.0), "50%");
+        assert_eq!(param_text(THROAT_LENGTH, 1.0), "180%");
+        assert_eq!(param_text(VIBRATO_AMPLITUDE, 0.5), "15.0");
+        assert_eq!(param_text(TRANSPOSE_IN_SCALE, 0.7), "In scale");
+        assert_eq!(param_text(TRANSPOSE_IN_SCALE, 0.3), "Ignoring scale");
+        assert_eq!(param_text(SCALE_TRANSPOSE, 0.5), "+0 steps");
+        assert_eq!(param_text(SCALE_TRANSPOSE, 1.0), "+7 steps");
+        assert_eq!(param_text(REFERENCE_TONE_LEVEL, 0.5), "+0.0 dB");
+        assert_eq!(param_text(BREATHINESS, 0.3), "30%");
+        assert_eq!(param_text(NOTE_C, 0.7), "On");
+        assert_eq!(param_text(BYPASS_C + 2, 0.3), "Off");
+        assert_eq!(param_text(999, 0.5), "0.50");
+        // Laws (LynxTune.cpp)
+        assert!((retune_ms(0.5) - 100.0).abs() < 1e-9);
+        assert!((speed_ms(0.5) - 50.0).abs() < 1e-9);
+        assert!((speed_ms(speed_value(15.0)) - 15.0).abs() < 1e-4);
+        assert!((speed_ms(speed_value(800.0)) - 800.0).abs() < 1e-3);
+        assert!((throat_percent(0.5) - 100.0).abs() < 1e-9);
+        assert!((throat_value(throat_percent(0.37)) - 0.37).abs() < 1e-6);
+        assert!((throat_semitones(200.0) + 12.0 * 1.8f64.log2() * 0.93).abs() < 1e-9); // clamped to 180%
+        assert_eq!(midi_channel_index(0.0), -1);
+        assert_eq!(midi_channel_index(3.0 / 128.0), 2);
+        assert_eq!(transpose_semitones(0.5), 0);
+        assert_eq!(effective_scale(1.0 / 13.0, 0.0), super::vocal::MAJOR);
+        assert_eq!(effective_scale(0.0, 0.5), super::vocal::WHOLE_TONE);
+        assert_eq!(effective_scale(0.0, 1.0), super::vocal::DIMINISHED);
+        assert!(latency_for(44100.0, 0, true) < latency_for(44100.0, 3, false));
+        assert_eq!(latency_for(48000.0, 1, true), ((0.5f64 * 48000.0 / 80.0).ceil() as i32) + 4);
+        assert_eq!(range_preset_notes(6), (0, 127));
+        assert_eq!(range_preset_name(0), "Bass");
+        // transposeInScaleNote: C major mask 0xAD5? (major from C) -- steps within scale
+        let cmaj = super::vocal::scale_mask(super::vocal::MAJOR, 0, 0xfff);
+        assert_eq!(transpose_in_scale_note(60, cmaj, 1), 62);
+        assert_eq!(transpose_in_scale_note(60, cmaj, -1), 59);
+        assert_eq!(transpose_in_scale_note(61, cmaj, 1), 63); // C# moves from C, +1 step to D, keeps distance
+        assert_eq!(transpose_in_scale_note(60, 0, 3), 60);
+        // Key map (round 152)
+        let mut p = [0.0f32; PARAM_COUNT as usize];
+        assert!(!any_key_override(&p));
+        set_key_override(&mut p, 24, KeyStatus::RemovedUp);
+        assert_eq!(key_override(&p, 24), KeyStatus::RemovedUp);
+        assert_eq!(key_override(&p, 25), KeyStatus::Follow);
+        assert_eq!(key_override(&p, 23), KeyStatus::Follow);
+        assert!(any_key_override(&p));
+        set_key_override(&mut p, 119, KeyStatus::Bypass);
+        assert_eq!(key_override(&p, 119), KeyStatus::Bypass);
+        clear_key_overrides(&mut p);
+        assert!(!any_key_override(&p));
+        // noteStatus / targetNoteKeys / targetNote
+        for i in 0..PARAM_COUNT as usize { p[i] = 1.0; }
+        p[GROUP_OCTAVES as usize] = 1.0;
+        assert_eq!(note_status(&p, 60, 0xfff), KeyStatus::Bypass); // all params 1.0: Bypass C is on
+        p[BYPASS_C as usize] = 0.0;
+        assert_eq!(note_status(&p, 60, 0xfff), KeyStatus::Legal);
+        p[NOTE_DIR_C as usize] = 0.5; // C up
+        assert_eq!(note_status(&p, 60, 0x0), KeyStatus::RemovedUp);
+        assert_eq!(next_remove_status(KeyStatus::Legal), KeyStatus::Removed);
+        assert_eq!(next_remove_status(KeyStatus::Removed), KeyStatus::RemovedUp);
+        assert_eq!(next_remove_status(KeyStatus::RemovedUp), KeyStatus::RemovedDown);
+        assert_eq!(next_remove_status(KeyStatus::RemovedDown), KeyStatus::Legal);
+        assert_eq!(next_remove_status(KeyStatus::Bypass), KeyStatus::Removed);
+        assert_eq!(target_note(60.4, 0xfff, -1, 0.0, None), 60);
+        assert_eq!(target_note(60.4, 0xfff, 61, 0.03, None), 60);
+        assert_eq!(target_note(60.6, 0xfff, 61, 0.03, None), 61); // hysteresis keeps current
+    }
+    fn retune_value_for_test() -> f32 { (20.0f64 / 400.0).sqrt() as f32 }
+
+    #[test]
+    fn flextra_mute2_cpp_cases() {
+        use flextra::mute2::*;
+        // tests/FlPlugins165Tests.inc fl165g_mute2_channels_and_switch
+        assert!(sound_on(0.5) && sound_on(1.0) && !sound_on(0.49) && !sound_on(0.0));
+        assert_eq!(channel_of(0.0), Channel::Left);
+        assert_eq!(channel_of(1.0 / 3.0), Channel::Both);
+        assert_eq!(channel_of(2.0 / 3.0), Channel::Right);
+        assert_eq!(channel_of(1.0), Channel::Right);
+        assert_eq!(channel_of(0.5), Channel::Right);
+        assert_eq!(channel_of(0.16), Channel::Left);
+        assert_eq!(param_text(MUTE, 1.0), "On");
+        assert_eq!(param_text(MUTE, 0.0), "Off");
+        assert_eq!(param_text(CHANNEL, 1.0 / 3.0), "L + R");
+        assert_eq!(param_text(CHANNEL, 0.0), "L");
+        assert_eq!(param_text(CHANNEL, 1.0), "R");
+        assert_eq!(param_text(2, 0.5), "");
+        for c in [Channel::Left, Channel::Both, Channel::Right] {
+            for m in [0.0f32, 1.0] {
+                let mut l = vec![0.5f32; 64];
+                let mut r = vec![-0.25f32; 64];
+                process_buffers(&mut l, &mut r, m, channel_value(c));
+                if m >= 0.5 { assert!(l[10] != 0.0 && r[10] != 0.0 && l[63] == 0.5 && r[0] == -0.25); }
+                else { assert_eq!(l[10] != 0.0, c == Channel::Right); assert_eq!(r[10] != 0.0, c == Channel::Left); }
+            }
+        }
+        let ints = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let p = from_fl(&ints(&[1, 1, 0])).unwrap();
+        assert!(sound_on(p[MUTE as usize]) && channel_of(p[CHANNEL as usize]) == Channel::Left);
+        let p = from_fl(&ints(&[1, 0, 2])).unwrap();
+        assert!(!sound_on(p[0]) && channel_of(p[1]) == Channel::Right);
+        assert!(from_fl(&ints(&[1, 0])).is_none());
+        assert!(from_fl(&ints(&[7, 0, 0])).is_none());
+    }
+
+    #[test]
+    fn flextra_bigclock_cpp_cases() {
+        use flextra::bigclock::*;
+        // tests/FlPlugins165Tests.inc fl165g_big_clock_text (pattern mode, 4/4: per-bar = 4*960)
+        let ticks = 11.0 * 4.0 * PPQ + 2.0 * PPQ + TICKS_PER_STEP + 170.0;
+        assert_eq!(clock_text_pattern(ticks, 4.0 * PPQ, 0.0, Display::BarBeatTick), "12:03:41");
+        assert_eq!(clock_text_pattern(ticks, 4.0 * PPQ, 0.0, Display::BarStepTick), "12:10:17");
+        assert_eq!(clock_text_pattern(0.0, 4.0 * PPQ, 0.0, Display::BarBeatTick), "1:01:00");
+        assert_eq!(clock_text_pattern(PPQ * 2.0 * 61.5, 4.0 * PPQ, 61.5, Display::MinSecHundredths), "1:01:50");
+        assert_eq!(clock_text_at(1, 0.0, 0.0, Display::BarBeatTick), "1:01:00");
+        assert_eq!(display_of(display_value(Display::MinSecHundredths)), Display::MinSecHundredths);
+        assert_eq!(display_of(0.0), Display::BarBeatTick);
+        assert_eq!(display_of(1.0), Display::BarStepTick);
+        assert_eq!(param_text(DISPLAY, 1.0), "Bar:Step:Tick");
+        assert_eq!(param_text(DISPLAY, 0.0), "Bar:Beat:Tick");
+        assert_eq!(param_text(1, 0.5), "");
+    }
+
+    #[test]
+    fn flextra_tuner_cpp_cases() {
+        use flextra::tuner::*;
+        // tests/FlPlugins165Tests.inc fl165g_tuner_state_and_detection (state + texts; detection below)
+        let ints = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let p = from_fl(&ints(&[1, 3000, 1, 0, 2])).unwrap();
+        assert!((reference_hz(p[REFERENCE as usize]) - 440.0).abs() < 1e-9);
+        assert_eq!(p[REACTIVITY as usize], 1.0);
+        assert!(!bass_on(p[BASS as usize]));
+        assert_eq!(visual_of(p[VISUAL as usize]), Visual::Dial);
+        let p = from_fl(&ints(&[1, 3000, 0, 1, 1])).unwrap();
+        assert_eq!(p[REACTIVITY as usize], 0.5);
+        assert!(bass_on(p[BASS as usize]));
+        assert_eq!(visual_of(p[VISUAL as usize]), Visual::Basic);
+        assert!(from_fl(&ints(&[2, 0, 0, 0, 0])).is_none());
+        assert_eq!(param_text(REFERENCE, 0.5), "440.0 Hz");
+        assert_eq!(param_text(REACTIVITY, 0.5), "Average");
+        assert_eq!(param_text(REACTIVITY, 1.0), "Fast 100%");
+        assert_eq!(param_text(REACTIVITY, 0.0), "Slow 100%");
+        assert_eq!(param_text(REACTIVITY, 0.25), "Slow 50%");
+        assert_eq!(param_text(VISUAL, 1.0), "Dial");
+        assert_eq!(param_text(VISUAL, 0.0), "Basic");
+        assert_eq!(param_text(BASS, 0.7), "On");
+        assert_eq!(note_name(61), "C#");
+        assert_eq!(octave_of(60), 4);
+        assert_eq!(octave_of(59), 3);
+        assert_eq!(octave_of(0), -1);
+        // Detection cases from the C++ test (tones with a harmonic, 2 s at 48 kHz)
+        let cases: [(f64, f32, bool, f64, i32, f64); 9] = [
+            (440.0, 1.0, false, 440.0, 69, 0.0), (442.3, 1.0, false, 440.0, 69, 9.0),
+            (82.41, 0.0, false, 440.0, 40, 0.0), (55.0, 0.5, false, 440.0, 33, 0.0),
+            (30.87, 1.0, true, 440.0, 23, 0.0), (2093.0, 0.0, false, 440.0, 96, 0.0),
+            (4186.0, 1.0, false, 440.0, 108, 0.0), (432.0, 1.0, false, 432.0, 69, 0.0),
+            (261.63, 0.3, false, 440.0, 60, 0.0),
+        ];
+        for (hz, react, bass, a4, note, cents) in cases {
+            let mut a = Analyzer::new();
+            a.prepare(48000.0);
+            a.set_options(a4, react, bass);
+            let mut phase = 0.0f64;
+            for _ in 0..48000 * 2 / 256 {
+                let block: Vec<f32> = (0..256).map(|_| { let x = (0.3 * phase.sin() + 0.1 * (2.0 * phase).sin()) as f32; phase += 2.0 * std::f64::consts::PI * hz / 48000.0; x }).collect();
+                a.push(&block);
+            }
+            let r = a.reading();
+            assert!(r.valid && r.note == note && (r.cents - cents).abs() < 2.0, "{hz} Hz: valid {} note {} cents {}", r.valid as i32, r.note, r.cents);
+        }
+        let mut a = Analyzer::new();
+        a.push(&vec![0.0f32; 48000]);
+        assert!(!a.reading().valid);
+    }
+
+    #[test]
+    fn flextra_htmlnotebook_cpp_cases() {
+        use flextra::htmlnotebook::*;
+        // tests/FlPlugins165Tests.inc fl165g_html_notebook + inert notes
+        let google = "http://www.google.com/";
+        let mut state = vec![1u8, 0, 0, 0, 22];
+        state.extend_from_slice(google.as_bytes());
+        assert_eq!(address(&state), google);
+        assert!(is_web_address(google));
+        assert!(!is_web_address("C:\\notes\\a.html"));
+        assert!(is_web_address("HTTPS://example.com"));
+        assert!(is_web_address("www.example.com"));
+        assert_eq!(address(&[1, 0, 0, 0, 0]), "");
+        assert_eq!(address(&[]), "");
+        assert_eq!(address(&[1, 0, 0, 0, 9, b'a']), "");
+        assert_eq!(state_for(google), state);
+        let page = parse("<html><head><title>My &amp; notes</title><style>p{color:red}</style><script>var a='<p>x</p>';</script></head><body><h1>Title</h1><p>Some   <b>bold</b>\n text &copy; <a href=\"x.html\">link</a></p><ul><li>one</li><li>two</li></ul><!-- hidden --><hr><pre>a  b\nc</pre></body></html>");
+        assert_eq!(page.title, "My & notes");
+        assert_eq!(page.blocks.len(), 6);
+        assert_eq!(page.blocks[0].kind, BlockKind::Heading1);
+        assert_eq!(page.blocks[0].runs[0].text, "Title");
+        let p = &page.blocks[1];
+        assert_eq!(p.kind, BlockKind::Paragraph);
+        assert_eq!(p.runs.len(), 4);
+        assert_eq!(p.runs[0].text, "Some ");
+        assert!(p.runs[1].bold && p.runs[1].text == "bold");
+        assert_eq!(p.runs[2].text, " text \u{00a9} ");
+        assert_eq!(p.runs[3].link, "x.html");
+        assert_eq!(p.runs[3].text, "link");
+        assert_eq!(page.blocks[2].kind, BlockKind::ListItem);
+        assert_eq!(page.blocks[3].kind, BlockKind::ListItem);
+        assert_eq!(page.blocks[3].runs[0].text, "two");
+        assert_eq!(page.blocks[4].kind, BlockKind::Rule);
+        assert_eq!(page.blocks[5].kind, BlockKind::Preformatted);
+        assert_eq!(page.blocks[5].runs[0].text, "a  b\nc");
+        assert!(!flextra::inert_plugin_note("Razer Chroma").is_empty());
+        assert!(!flextra::inert_plugin_note("ReWired").is_empty());
+        assert!(!flextra::inert_plugin_note("FL Studio Mobile Rack FX").is_empty());
+        assert_eq!(flextra::inert_plugin_note("Fruity Limiter"), "");
+        assert!(flextra::inert_plugin_note("FL Studio Mobile").contains("FL Studio Mobile"));
+    }
+
+    #[test]
+    fn love_philter_dispatch_matches_dep() {
+        // LovePhilter.cpp philter::paramText is ported in lynx-dsp (love_philter::param_text);
+        // the registry dispatch must forward every param/value (oracle-sample parity is
+        // covered by format_effect_param_samples).
+        use crate::EffectKind;
+        for param in [0usize, 1, 3, 5, 6, 11, 12, 48, 51, 53, 54, 90] {
+            for v in [0.0f32, 0.3, 0.5, 0.7, 1.0] {
+                assert_eq!(
+                    crate::format_effect_param(EffectKind::LovePhilter, param, v, 120.0),
+                    lynx_dsp::love_philter::param_text(param as i32, v),
+                    "param {param} v {v}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -98,7 +98,7 @@ fn check_commit<H: InstrumentHost>(
     }
     let revision = args.get("expectedRevision").and_then(Json::as_f64);
     if args.get("expectedProjectId").and_then(Json::as_str) != Some(host.song().project_id.as_str())
-        || !revision.is_some_and(|r| r >= 0.0 && r as u64 == host.song_stamp())
+        || !revision.is_some_and(|r| r >= 0.0 && r.fract() == 0.0 && r as u64 == host.song_stamp())
     {
         return invalid("The project changed while preparing the instrument; inspect it again");
     }
@@ -326,6 +326,12 @@ mod tests {
         )
         .unwrap();
         assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &stale, &|| false).is_err());
+        // C++ checkCommit requires an integer expectedRevision (isInt/isInt64):
+        // a fractional revision truncating to the stamp still refuses.
+        let mut fractional = host.guarded("instrument.replace", r#"{"args":{"instrumentId":"snare","channelIndex":0}}"#);
+        fractional.set("expectedRevision", Json::Number(host.stamp as f64 + 0.5));
+        let err = dispatch_remote_instrument(&mut host, "instrument.replace", &fractional, &|| false).unwrap_err();
+        assert!(err.message.contains("project changed while preparing"), "{err}");
         let cancelled = host.guarded("instrument.replace", r#"{"args":{"instrumentId":"snare","channelIndex":0}}"#);
         assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &cancelled, &|| true).is_err());
         host.playing = true;

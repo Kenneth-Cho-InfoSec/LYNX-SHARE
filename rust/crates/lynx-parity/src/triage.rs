@@ -52,6 +52,24 @@ pub const FILE_OVERRIDES: &[(&str, OverrideTarget)] = &[
     // `Parity`/`Audit` words used to pull them onto the tooling crate.
     ("Parity*", OverrideTarget::None),
     ("Audit*", OverrideTarget::None),
+    // FL-parity sweeps (Sytrus/Harmor parameters, FLP import, effect raw
+    // ranges, slide notes): cross-engine, and "parity" alone pulled them
+    // onto this crate's own `lynx_parity` module.
+    ("FlParity*", OverrideTarget::None),
+    // Coverage-gap rounds (`gap190og`, `gaps190kf`, ...): clip loops,
+    // picker selection, clip braces across the app; "gap" here is this
+    // crate's gap-report module only by coincidence of name.
+    ("Gap*", OverrideTarget::None),
+    // The controller audit (`tools/CtlAudit.h`): every FL-native
+    // generator's controls against its render, not this crate's source
+    // audit.
+    ("CtlAudit*", OverrideTarget::None),
+    // Playlist scheduling buckets are the engine scheduler's
+    // `ScheduleIndex`; "index" is not this crate's test index.
+    (
+        "SchedIndex190gpTests.inc",
+        OverrideTarget::Module { crate_name: "lynx-engine", module: "scheduler" },
+    ),
     // Crash reports belong to the platform crash handler, not to this crate's report.rs.
     (
         "CrashReport159Tests.inc",
@@ -88,6 +106,8 @@ pub const FILE_OVERRIDES: &[(&str, OverrideTarget)] = &[
     ("QaFix190bjTests.inc", OverrideTarget::None),
     ("QaFix190bjATests.inc", OverrideTarget::None),
     ("QaFix190kqTests.inc", OverrideTarget::None),
+    // The DAWproject import report's lists, not this crate's report.rs.
+    ("QaFix190kqReportTests.inc", OverrideTarget::None),
     // Mixed user-reported fixes across settings, piano roll and browser.
     ("UserFix190ibTests.inc", OverrideTarget::None),
     // FL compatibility fixes across sampler, slices and crossfades.
@@ -409,9 +429,30 @@ mod tests {
         let map = modules(&[
             ("lynx_parity", "lynx-parity"),
             ("report", "lynx-parity"),
+            ("gap", "lynx-parity"),
+            ("index", "lynx-parity"),
             ("crash_handler", "lynx-platform"),
         ]);
         assert_eq!(file_override("Parity135fTests.inc"), Some(OverrideTarget::None));
+        // Word collisions with this crate's own module names: the FL-parity
+        // and coverage-gap rounds are cross-cutting, the controller audit
+        // belongs to the tools, and the schedule index to the scheduler.
+        for file in [
+            "FlParity190piTests.inc",
+            "FlParity190prTests.inc",
+            "FlParity190tcTests.inc",
+            "Gap169kTests.inc",
+            "Gap190ogTests.inc",
+            "Gaps190kfTests.inc",
+            "CtlAudit170i3Tests.inc",
+            "QaFix190kqReportTests.inc",
+        ] {
+            assert_eq!(file_override(file), Some(OverrideTarget::None), "{file}");
+        }
+        assert_eq!(
+            file_override("SchedIndex190gpTests.inc"),
+            Some(OverrideTarget::Module { crate_name: "lynx-engine", module: "scheduler" })
+        );
         assert_eq!(
             file_override("CrashReport159Tests.inc"),
             Some(OverrideTarget::Module { crate_name: "lynx-platform", module: "crash_handler" })
@@ -421,6 +462,8 @@ mod tests {
         let cpp_tests = [
             cpp("Parity135fTests.inc", "parity_loudness_case"),
             cpp("CrashReport159Tests.inc", "crash_report_written"),
+            cpp("Gap190ogTests.inc", "gap190og_crop_clip_keeps_only_the_loop"),
+            cpp("SchedIndex190gpTests.inc", "s190gp_schedule_buckets_same_events"),
         ];
         let rust_tests: [RustTest; 0] = [];
         let result = map_tests(&cpp_tests, &rust_tests, &Rules::default());
@@ -435,6 +478,16 @@ mod tests {
         let crash = report.groups.iter().find(|g| g.file == "CrashReport159Tests.inc").unwrap();
         assert_eq!(crash.crate_name.as_deref(), Some("lynx-platform"));
         assert_eq!(crash.module.as_deref(), Some("crash_handler"));
+
+        // Even with a `gap` module present, a coverage-gap round is
+        // cross-cutting; the schedule index lands on the engine scheduler.
+        let gap = report.groups.iter().find(|g| g.file == "Gap190ogTests.inc").unwrap();
+        assert_eq!(gap.status, TriageStatus::NotPorted);
+        assert_eq!(gap.crate_name, None);
+        assert_eq!(gap.suggested_module, None);
+        let sched = report.groups.iter().find(|g| g.file == "SchedIndex190gpTests.inc").unwrap();
+        assert_eq!(sched.crate_name.as_deref(), Some("lynx-engine"));
+        assert_eq!(sched.module.as_deref(), Some("scheduler"));
     }
 
     #[test]

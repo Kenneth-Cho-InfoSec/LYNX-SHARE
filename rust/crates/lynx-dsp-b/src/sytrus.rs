@@ -6,8 +6,8 @@
 //! the modulation matrix), the RTF info-text conversion, the matrix cell and
 //! level-curve laws (`cell`, `g_curve`), and `automatable`.
 //!
-//! Not ported: `parsePatch`'s wavetables and the whole engine render
-//! (operators, articulators' runtime, filters, post chain). The zlib reader
+//! Not ported: the whole engine render (voices, post chain); `parsePatch`'s
+//! patch assembly is in `sytrus_engine.rs`. The zlib reader
 //! and stored writer are the crate's `ogun::inflate_zlib` / `zlib_stored`
 //! (`core/Inflate.{h,cpp}`). See `PORTING.md`.
 

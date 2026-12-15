@@ -347,6 +347,17 @@ pub fn page_scale(width: i32, height: i32, clip_channel: bool) -> f32 {
         .max(0.55)
 }
 
+/// The caption font size of the page: FL's 8.6 units scaled, clamped to 8…13.
+/// (The C++ `resized` takes `theme::font (jlimit (8.0f, 13.0f, scaled (8.6f)), true)`.)
+pub fn caption_font_size(scale: f32) -> f32 {
+    (8.6 * scale).clamp(8.0, 13.0)
+}
+
+/// The text font size of the page: FL's 12 units scaled, clamped to 9…17.
+pub fn text_font_size(scale: f32) -> f32 {
+    (12.0 * scale).clamp(9.0, 17.0)
+}
+
 /// The horizontal centring of the scaled page.
 pub fn page_offset_x(width: i32, scale: f32) -> i32 {
     (width - (DESIGN_WIDTH as f32 * scale).round() as i32).max(0) / 2
@@ -734,6 +745,13 @@ mod tests {
         assert_eq!(file_extra(0.0, 1.0), 0);
         assert_eq!(file_extra(12.5, 1.25), 10);
         assert_eq!(file_extra(1000.0, 1.0), 40);
+        // the resized() fonts: caption 8.6 scaled into 8…13, text 12 scaled into 9…17
+        assert_eq!(caption_font_size(1.0), 8.6);
+        assert_eq!(caption_font_size(0.55), 8.0);
+        assert_eq!(caption_font_size(2.0), 13.0);
+        assert_eq!(text_font_size(1.0), 12.0);
+        assert_eq!(text_font_size(0.55), 9.0);
+        assert_eq!(text_font_size(2.0), 17.0);
     }
 
     #[test]

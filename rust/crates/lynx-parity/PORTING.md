@@ -87,7 +87,22 @@ scene capture to `lynx-engine/clip_launcher`, performance mode to
 to `lynx-core-e/plugin_presets`, UI looks to `lynx-platform/theme_look`, key
 guessing to `lynx-midi/keyregions` and DirectWave to `lynx-core-d/flsamplers`.
 Mixed QA/user/FL/Qt/UI fix suites are marked as cross-cutting. Every table entry
-is exercised by a test.
+is exercised by a test. Files whose names collide with this crate's own modules
+are covered too: the FL-parity sweeps (`FlParity*`), the coverage-gap rounds
+(`Gap*`/`Gaps*`) and the controller audit (`CtlAudit*`, `tools/CtlAudit.h`)
+are cross-cutting, `QaFix190kqReportTests.inc` is the DAWproject import
+report, and `SchedIndex190gpTests.inc` goes to `lynx-engine/scheduler` (the
+`ScheduleIndex` buckets), so no C++ file is attributed to `lynx-parity`.
+The C++ runner's text formats are read the way the C++ reads them:
+`--shard` goes through `sscanf("%d/%d%c")` (each `%d` skips whitespace and
+takes a sign, the `/` must follow immediately, any trailing character
+fails) and the `--weights` file through `while (in >> name >> ms)` (`>>
+double` consumes only the numeric prefix, and the first failed extraction
+ends the read). The output side is the mirror pair: `format_list_output`
+for `--list` (one name per line) and `format_cpp_run_output` for the
+`main` print loop (name, `FAILED` lines, `time %.0f ms` — rounding
+half-to-even, unlike the `--times` file's `llround` — slowest footer,
+checks line), each round-tripping through `parse_cpp_run_output`.
 
 `rust/parity/TRIAGE.md` is the checked-in Markdown output (regenerate with
 `cargo run -p lynx-parity -- triage --rust-tests <file>`). The same data is
@@ -143,7 +158,8 @@ The message literal may start (and span) lines after the call.
 | `todo!`, `unimplemented!`, `panic!("not implemented")` | HIGH |
 | `pub fn` with an empty body | HIGH |
 | `unsafe` block/fn with no comment | HIGH |
-| `#[ignore]` test (also `ignore` inside `#[cfg_attr(...)]`) | MEDIUM |
+| `#[ignore]` test (whitespace inside `#[ ... ]` counts, lookalike
+custom attributes do not; also `ignore` inside `#[cfg_attr(...)]`) | MEDIUM |
 | `unsafe` with a comment | INFO |
 
 `unsafe` sites are `unsafe { ... }` blocks, `unsafe fn` definitions with a body,
@@ -217,12 +233,19 @@ public functions, 3 `#[ignore]` tests, and no
   the summed `test result:` totals (`parse_rust_run_output`). Parsing is
   line-based, so a test's own output that mimics those lines can confuse it.
   The cargo side only receives a plain single filter (`cargo_filter`);
-  `--exclude`/`--shard`/several groups run the whole crate there.
+  `--exclude`/`--shard`/several groups run the whole crate there. An
+  empty filter group (`--filter ""` or `--filter ,`) is the exception:
+  it matches nothing in the C++ runner, so cargo receives the
+  impossible-substring sentinel `NO_MATCH_FILTER` instead of the whole
+  crate (the oracle still gets the real empty `--filter` via full argv).
   `summary.md` re-renders the slowest-tests footer (`format_slowest_footer`,
   top 15) and `store` writes the `--times` file (`format_times_file`) when
   `--times <file>` is set, both from the parsed per-test times; with
-  `--no-times` the C++ runner still times its tests, but those times are
-  not in its output, so the written file then holds only timed tests.
+  `--no-times` the C++ runner still times its tests and writes the file
+  itself, so `store` preserves an existing oracle-written file rather
+  than overwriting it with the (timeless) parsed form. Weights files
+  are read through `read_weights_file`, mirroring `shardOf`'s open: an
+  unreadable file is an empty map (index-modulo sharding).
 - C++ tests have no crate, so C++-only tests are listed globally rather than per
   crate.
 - Alias and plural folding is a reviewed heuristic, not a dictionary: unusual

@@ -21,7 +21,8 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
   mid / side, float bit patterns, the frame bound, `to_wav` with a local port of the no-loop / no-root
   `msimport::wavFile`).
 - `ncw_format.rs` — `src/engine/NcwFormat.{h,cpp}`: the reader wrapper (signature, 2 GiB limit).
-- `wav.rs` — the RIFF WAVE reader: PCM 8 / 16 / 24 / 32-bit and IEEE float 32 / 64-bit (including
+- `wav.rs` — the RIFF WAVE reader (including the RF64 / BW64 spellings, with the `ds64` chunk's
+  64-bit data size): PCM 8 / 16 / 24 / 32-bit and IEEE float 32 / 64-bit (including
   `WAVE_FORMAT_EXTENSIBLE`), planarised into [`DecodedAudio`], plus `decode_smpl_loop` for the first
   `smpl` loop (`Loop0Start`, `Loop0End + 1`). FL's Ogg-in-WAV (fmt 0x674F/0x6750/0x6751) is refused
   here and decoded by `sample_io`'s Ogg path. An integer PCM depth with no decoder (12, 20, …) comes
@@ -98,8 +99,14 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
     type-checked by `--features os-typecheck` — a plain read elsewhere) with its pages locked where
     the system allows it (`mlock` on Unix; on Windows the C++ `lockedpages` working-set raise plus
     `VirtualLock` / `VirtualUnlock`, counted by `locked_bytes`; `LYNX_STRETCH_MAP=0` disables it);
-    WAV `smpl` loops and `cue `/`LIST`/`acid`/`strc` extras are populated on load, and
-    `prefetch_sample` touches mapped pages in a time range;
+    WAV `smpl` loops and `cue `/`LIST`/`acid`/`strc` extras are populated on load, an in-RAM copy is
+    capped at ten minutes as in `decode` (the streamed copy is not), streamed cache files are
+    stamped used on a hit (`markUsed`) and pruned once in the background, and `prefetch_sample`
+    touches mapped pages in a time range;
+  - the app's system decoders: `set_video_sound_decoder` / `set_sound_file_decoder` (the C++
+    `SampleLibrary::setVideoSoundDecoder` / `setSoundFileDecoder`) — a video's sound track and an
+    M4A / AAC load through the WAV the app's decoder wrote, keyed on the WAV / the M4A itself
+    respectively, and not at all without a decoder; `is_video_path` is `videotrack::isVideoPath`;
   - a process-wide cache: weak references by path, one decode per path across threads (loading set +
     condition variable), and content sharing;
   - disk streaming through [`cachecheck`]'s `LYNXPCM2` files, `.R.same` / `.R.diff` markers (a stereo
@@ -112,8 +119,11 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
     (`stretch_fingerprint`: a fixed test signal stretched by this build) plus Complex Pro's own
     separate fingerprint (`pro_fingerprint` / `pro_fingerprint_key`, the C++ `proFingerprintKey`:
     `|pf…` only for a Complex method that bakes pitch, appended after the options key), with memory
-    and `LYNXSTR2` disk caches, `prune_stretch_cache`, `find_loaded`, `forget` / `forget_shared` and
-    `memory_use`.
+    and `LYNXSTR2` disk caches (written through a sibling temp file and moved over whole, pruned
+    once before the first write, stale `*.str.*.tmp` cut short by quitting pruned with them;
+    `LYNX_STRETCH_DISK=0` keeps stretches in memory only, and a span read back from disk gets
+    `copySpanInfo`'s scaled loop and beats), `prune_stretch_cache`, `find_loaded`,
+    `forget` / `forget_shared` and `memory_use`.
   - `memory_use` counts a decoded copy shared by several paths once, and reports the stretched copies
     mapped from the disk cache separately (`stretched_mapped`, `stretched_mapped_bytes`).
   - `locked_stretched_bytes` (`SampleLibrary::lockedStretchedBytes` +
@@ -129,7 +139,7 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
 
 ## Tests
 
-`cargo test -p lynx-formats-d` → 92 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
+`cargo test -p lynx-formats-d` → 106 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
 type-check with `--features os-typecheck`.
 
 - `ncw`: the `Formats190iiTests.inc` NCW writer as a test helper; delta / raw / mid-side / float /
@@ -139,7 +149,9 @@ type-check with `--features os-typecheck`.
 - `aiff`: constructed PCM / `sowt` / float, real AIFF and AIFC fixtures, IMA4 against ffmpeg's decoded
   reference, unknown compressions, and MACE 3/6 + GSM refused (`REFUSED_COMPRESSIONS`).
 - `flac`: exact WAV round trips (16-bit stereo, 24-bit mono, LPC), CRC-8 / CRC-16 / MD5 failure
-  detection, truncation and mutation fuzz.
+  detection, truncation and mutation fuzz, 6-channel 24-bit and 8-channel fixtures, a hand-built
+  20-bit STREAMINFO (odd-depth) verbatim frame checked against ffmpeg's decode, and reserved
+  frame-header codes (rate 15, bits-per-sample 3/7) refused.
 - `cachecheck`: the reference XXH3 vector and streaming, every flipped byte of a `.str`, a `.pcm`, a
   sealed text and a sidecar, cuts, old formats, and a mismatched rate / length.
 - `sample_io`: Ogg-in-WAV extraction, extension helpers, MP3 mono / analysis reads, system-decoded
@@ -162,8 +174,10 @@ type-check with `--features os-typecheck`.
 
 - `CacheCheck`'s consumers outside this crate (FL's plugin database text cache, the SoundFont preset
   index) stay with their own crates; only the text / sidecar helpers are provided here.
-- FLAC: all common features are decoded; unusual encoders that use more than 8 channels or odd
-  bit depths are bounded by the STREAMINFO limits.
+- FLAC: more than 8 channels cannot occur (STREAMINFO's channel field is 3 bits); 6- and
+  8-channel streams and odd STREAMINFO depths (20-bit) are fixture-checked. A frame whose
+  header bit depth differs from STREAMINFO's is decoded at the frame's depth and scaled by
+  STREAMINFO's, as dr_flac does.
 - AIFF-C MACE 3/6 and GSM stay refused until a reference decoder is vendored in `third_party` to
   validate a port against (see `REFUSED_COMPRESSIONS` in `aiff.rs`).
 - Windows / macOS AAC encoding and the Windows mmap/`VirtualLock` path cannot be linked or run on

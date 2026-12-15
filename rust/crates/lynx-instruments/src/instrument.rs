@@ -34,8 +34,33 @@ pub trait NoteProcessor {
     fn control_output(&self, output: i32) -> f32;
 }
 
-/// The pitch-shifter pool of `core/TimeStretch.h`, as an opaque handle.
-pub trait ShifterStock: Send + Sync {}
+/// The pitch-shifter pool of `core/TimeStretch.h`: the rack's stock of
+/// fresh pitch shifters a keep-pitch sampler fills its pool slots from.
+/// (Rust's keep-pitch shifter is per-voice, so `take` only accounts the
+/// slot; the defaults keep other crates' stocks working unchanged.)
+pub trait ShifterStock: Send + Sync {
+    fn sample_rate(&self) -> f64 {
+        0.0
+    }
+    fn take(&self, _kind: i32) -> Option<Box<crate::keep_pitch::KeepPitchShifter>> {
+        None
+    }
+    fn max_prime_length(&self, _kind: i32) -> i32 {
+        0
+    }
+    fn max_clip_prime_length(&self, _kind: i32) -> i32 {
+        0
+    }
+}
+
+/// `ShifterStock::kindOf`: transients/beats take the kind-1 shifters.
+pub fn shifter_kind_of(method: lynx_core::song::values::StretchMethod) -> i32 {
+    use lynx_core::song::values::StretchMethod;
+    match method {
+        StretchMethod::Transients | StretchMethod::Beats => 1,
+        _ => 0,
+    }
+}
 
 /// A voice property (`vfx::Prop`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -330,6 +330,87 @@ mod tests {
         assert!(n2 < n1, "downbeat should finish sooner: {n2} vs {n1}");
     }
 
+    // ---- tests/Audit165zA2Tests.inc: the FL menu table and the measured click levels, exact.
+    #[test]
+    fn fl_menu_table_matches_audit165za2() {
+        assert_eq!(SOUND_COUNT, 5);
+        assert_eq!(DEFAULT_SOUND, 1);
+        let names: [&str; 5] = ["Hi-hat", "Tick", "Beep", "Cowbell", "Pulse"];
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(sound_name(i as i32), *n);
+        }
+        assert_eq!(sound_file_name(0), "Metronome.wav");
+        assert_eq!(sound_file_name(1), "Metronome2.wav");
+        assert_eq!(sound_file_name(4), "Metronome5.wav");
+        assert_eq!(clamp_sound(-1), DEFAULT_SOUND);
+        assert_eq!(clamp_sound(5), DEFAULT_SOUND);
+        assert_eq!(clamp_sound(3), 3);
+        assert_eq!(sound_from_legacy(0), 1);
+        assert_eq!(sound_from_legacy(1), 0);
+        assert_eq!(sound_from_legacy(2), 1);
+        assert_eq!(sound_from_legacy(3), 2);
+        assert_eq!(sound_from_legacy(4), 3);
+        assert_eq!(sound_from_legacy(5), 4);
+        assert_eq!(sound_from_legacy(9), 1);
+        assert_eq!(sound_from_legacy(-3), 1);
+        assert_eq!(target_track(0, 17), 0);
+        assert_eq!(target_track(5, 17), 5);
+        assert_eq!(target_track(17, 17), 0);
+        assert_eq!(target_track(-2, 17), 0);
+    }
+
+    #[test]
+    fn click_levels_measured_in_fl_audit165za2() {
+        // a ramp stands in for a sound: the output shows the gain, the pitch and the interpolation
+        let ramp: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+        let s = Sample { left: ramp.clone(), right: ramp, rate: 44100.0, from_fl: false };
+        let collect = |v: &mut Voice, level: f32| -> Vec<f32> {
+            let mut out = Vec::new();
+            let (mut a, mut b);
+            loop {
+                a = 0.0;
+                b = 0.0;
+                if !v.next_frame(level, &mut a, &mut b) {
+                    break;
+                }
+                out.push(a);
+            }
+            out
+        };
+        let mut v = Voice::new();
+        v.set_output_rate(44100.0);
+        v.trigger(Some(&s), false);
+        let l = collect(&mut v, 1.0);
+        assert_eq!(l.len(), 100);
+        assert!((l[50] - 0.6233f32 * 0.5).abs() < 1e-5, "beat {} ", l[50]);
+        // the downbeat: two semitones up x 0.9404
+        v.trigger(Some(&s), true);
+        let l = collect(&mut v, 1.0);
+        assert_eq!(l.len(), 90); // ceil(100 / 1.1225)
+        let want = 0.9404f32 * (40.0f32 * DOWNBEAT_PITCH as f32 / 100.0);
+        assert!((l[40] - want).abs() < 1e-4, "downbeat {} want {}", l[40], want);
+        // at 48 kHz the 44.1 kHz file keeps its pitch (and length in time)
+        v.set_output_rate(48000.0);
+        v.trigger(Some(&s), false);
+        assert_eq!(collect(&mut v, 0.5).len(), 109); // ceil(100 * 48000 / 44100)
+        // the volume trim scales it; a new click cuts the one before
+        v.set_output_rate(44100.0);
+        v.trigger(Some(&s), false);
+        let (mut a, mut b) = (0.0f32, 0.0f32);
+        for _ in 0..60 {
+            a = 0.0;
+            b = 0.0;
+            assert!(v.next_frame(0.5, &mut a, &mut b));
+        }
+        assert!((a - 0.5f32 * 0.6233 * 0.59).abs() < 1e-5, "trim {}", a);
+        v.trigger(Some(&s), false);
+        a = 0.0;
+        b = 0.0;
+        assert!(v.next_frame(1.0, &mut a, &mut b));
+        assert_eq!(a, 0.0);
+        assert!(v.playing());
+    }
+
     #[test]
     fn beat_at_basic_grid() {
         let base = Span { tick: 0, bar: 4, beat: 1 };

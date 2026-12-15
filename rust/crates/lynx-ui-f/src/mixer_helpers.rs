@@ -3,8 +3,11 @@
 //! Engine lookups (`natives::effectEngine`, the device's open channels, the PDC plan) arrive as plain values,
 //! as everywhere in this crate; the menus and dialogs built from them stay with the host.
 
+use lynx_core::meterscale::{self, Law as MeterLaw};
 use lynx_core::song::meter::UNITY_FADER;
 use lynx_core::song::mixer::{EffectKind, InputMonitor, MixerTrack, RecordSource, MAX_TRACK_LATENCY_MS};
+use lynx_core::song::mixerops::{is_current_track, room_for_inserts};
+use lynx_core::song::Song;
 use lynx_core::song::pdc::manual_latency_samples;
 use lynx_core::song::project::{OutputMode, OUTPUT_DEFAULT};
 use lynx_platform::value_control::{fader_spec, ValueSpec};
@@ -631,6 +634,151 @@ pub fn double_monitoring_message(name: &str) -> String {
     )
 }
 
+// ---- meter position (`meterPosition`, delegate to `core/MeterScale.h)'s current law) ----
+
+/// FL's meter height 0..1 for a gain, under a given law (the C++ `meterPosition` with that law current).
+pub fn meter_position_with_law(gain: f32, law: MeterLaw) -> f32 {
+    meterscale::position(gain, law)
+}
+
+/// `meterPosition`: the law the mixer meters use now (the alternate option, else the layout's).
+pub fn meter_position(gain: f32) -> f32 {
+    meterscale::position(gain, meterscale::current())
+}
+
+// ---- looping routes (`explainLoopingRoutes`, round 190rx) ----
+
+/// How many routes were refused as loops, and how many could change at all (`LoopCheck`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopCheck {
+    pub refused: i32,
+    pub asked: i32,
+}
+
+impl LoopCheck {
+    pub fn nothing_to_do(&self) -> bool {
+        self.refused > 0 && self.refused == self.asked
+    }
+}
+
+/// The inserts' display name in the loop notice: "Insert N", with the track's own name in brackets when it
+/// has a non-default one (the C++ `name` lambda of `explainLoopingRoutes`).
+pub fn insert_display_name(mixer: &[MixerTrack], t: i32) -> String {
+    let insert = format!("Insert {t}");
+    if t < 0 || t as usize >= mixer.len() {
+        return insert;
+    }
+    let own = mixer[t as usize].name.trim();
+    if own.is_empty() || own == insert {
+        insert
+    } else {
+        format!("{insert} ({own})")
+    }
+}
+
+/// The loop notice's text and detail for the looping `(from, to)` routes (the first is the one named;
+/// `notice.id = "mixer.routeLoop"` and the problem kind stay the host's). `None` when there are none.
+pub fn loop_notice_texts(mixer: &[MixerTrack], loops: &[(i32, i32)]) -> Option<(String, String)> {
+    let (f, t) = *loops.first()?;
+    let text = format!(
+        "{} can't be routed to {}: that would make a loop",
+        insert_display_name(mixer, f),
+        insert_display_name(mixer, t)
+    );
+    let mut detail = format!(
+        "The sound of {} already reaches {}.",
+        insert_display_name(mixer, t),
+        insert_display_name(mixer, f)
+    );
+    if loops.len() > 1 {
+        detail += &format!(" {} more route(s) would make a loop too.", loops.len() - 1);
+    }
+    Some((text, detail))
+}
+
+/// `explainLoopingRoutes` as data: `asked` counts the (from, to) pairs that are inserts, differ, and are not
+/// already routed; `refused` is the host's `mixerops::loopingRoutes` length (that law lives in
+/// `lynx-core-e`, which this crate does not depend on, so the pairs arrive as a plain value).
+pub fn explain_looping_routes(song: &Song, from: &[i32], to: &[i32], loops: &[(i32, i32)]) -> LoopCheck {
+    let count = song.mixer.size() as i32;
+    let mut asked = 0;
+    for &f in from {
+        for &t in to {
+            if f > 0 && f < count && t > 0 && t < count && f != t && !song.routes(f, t) {
+                asked += 1;
+            }
+        }
+    }
+    LoopCheck { refused: loops.len() as i32, asked }
+}
+
+// ---- "+" after the selected track (`canAddTrackAfterSelected`, round 190vt) ----
+
+/// Whether a blank insert can be added right after `selected`: not the Master or the Current track, and the
+/// mixer is not full.
+pub fn can_add_track_after_selected(song: &Song, selected: i32) -> bool {
+    selected > 0
+        && selected < song.mixer.size() as i32
+        && !is_current_track(song, selected)
+        && room_for_inserts(song) > 0
+}
+
+// ---- copy / paste mixer track states (round 190nz) ----
+
+/// The states a copy captures: the tracks sorted, the out-of-range ones dropped (the C++ sorts first, then
+/// keeps the in-range ones; it does not deduplicate).
+pub fn copy_track_state_indices(mixer_len: i32, tracks: &mut [i32]) -> Vec<i32> {
+    tracks.sort_unstable();
+    tracks.iter().copied().filter(|&t| t >= 0 && t < mixer_len).collect()
+}
+
+/// Where pasted states land, as (target track, state index) pairs: one state goes to every target; several go
+/// in order to the first target and the tracks after it, or to the selected targets when as many are selected
+/// (`pasteTrackStates`; `targets` is sorted in place, out-of-range targets dropped as the edit skips them).
+pub fn paste_track_assignments(state_count: usize, targets: &mut [i32], mixer_len: i32) -> Vec<(i32, usize)> {
+    targets.sort_unstable();
+    if state_count == 0 || targets.is_empty() {
+        return Vec::new();
+    }
+    let n = if state_count == 1 { targets.len() } else { state_count };
+    let mut out = Vec::new();
+    for i in 0..n {
+        let t = if state_count == 1 {
+            targets[i]
+        } else if targets.len() == state_count {
+            targets[i]
+        } else {
+            targets[0] + i as i32
+        };
+        if t >= 0 && t < mixer_len {
+            out.push((t, if state_count == 1 { 0 } else { i }));
+        }
+    }
+    out
+}
+
+// ---- mixer presets (`mixerpresets::isMixerPreset`, round 167q) ----
+
+/// LYNX's mixer track state extension (`ProjectFile::mixerTrackStateExtension`).
+pub const MIXER_TRACK_STATE_EXTENSION: &str = ".lynxtrack";
+
+/// Whether `file_name` is a mixer preset: a `.lynxtrack` state, or an `.fst` inside a "Mixer presets" folder
+/// (any parent, case-insensitive), or `bytes_look_like_preset` (`flp::looksLikeMixerPreset` over the file's
+/// bytes, the host's read). The C++ `isMixerPreset`.
+pub fn is_mixer_preset(file_name: &str, parent_names: &[&str], bytes_look_like_preset: bool) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(MIXER_TRACK_STATE_EXTENSION) {
+        return true;
+    }
+    if !lower.ends_with(".fst") {
+        return false;
+    }
+    if parent_names.iter().any(|p| p.eq_ignore_ascii_case("Mixer presets")) {
+        return true;
+    }
+    bytes_look_like_preset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,5 +1038,103 @@ mod tests {
         assert_eq!(meter_zone_colour(db(-6.0), 0.0, -10.0, colours), 3);
         // a gain above 1 clips too
         assert_eq!(meter_zone_colour(2.0, -6.0, 0.0, colours), 3);
+    }
+
+    #[test]
+    fn meter_position_follows_each_law() {
+        // from core/MeterScale.h via the fitted captures (Q1b / details190mf, details190lx):
+        // Straight: 0 dB (gain 1) sits 60/66 up; FL normal / alternate laws as in lynx-core's tests.
+        assert!((meter_position_with_law(1.0, MeterLaw::Straight) - 60.0 / 66.0).abs() < 1e-6);
+        assert_eq!(meter_position_with_law(0.0, MeterLaw::FlNormal), 0.0);
+        assert!((meter_position_with_law(1.0, MeterLaw::FlNormal) - 293.0 / 346.0).abs() < 0.004);
+        assert!((meter_position_with_law(1.0, MeterLaw::FlAlternate) - 293.0 / 346.0).abs() < 0.004);
+        // the current-law form agrees with whichever law is current
+        assert_eq!(meter_position(1.0), meterscale::position(1.0, meterscale::current()));
+    }
+
+    #[test]
+    fn loop_check_counts_asked_and_names_the_first_loop() {
+        // Q1b190rxTests.inc q1b190rx_looping_routes (the loops themselves are lynx-core-e's; here the
+        // asked count / notice of MixerComponent.cpp's explainLoopingRoutes over 2->4->5).
+        let mut song = Song::default();
+        // Song::default's mixer: Master + inserts; grow to 6 tracks (0..=5)
+        while song.mixer.size() < 6 {
+            let n = song.mixer.size();
+            song.mixer.push(MixerTrack { name: format!("Insert {n}"), ..Default::default() });
+        }
+        song.set_route(2, 4, true, 1.0);
+        let mixer: Vec<MixerTrack> = song.mixer.iter().cloned().collect();
+        // already routed 2->4: not asked; 4->2 and 5->2 are
+        let check = explain_looping_routes(&song, &[2, 4, 5], &[2], &[(4, 2)]);
+        assert_eq!(check.asked, 2);
+        assert_eq!(check.refused, 1);
+        assert!(!check.nothing_to_do());
+        let all = explain_looping_routes(&song, &[4], &[2], &[(4, 2), (4, 2)]);
+        assert_eq!(all, LoopCheck { refused: 2, asked: 1 });
+        assert!(!all.nothing_to_do());
+        let one = explain_looping_routes(&song, &[4], &[2], &[(4, 2)]);
+        assert!(one.nothing_to_do());
+        assert_eq!(explain_looping_routes(&song, &[0, 4], &[0, 99], &[]), LoopCheck::default());
+        // names: default insert, custom name (trimmed), out of range
+        assert_eq!(insert_display_name(&mixer, 4), "Insert 4");
+        let mut named = mixer.clone();
+        named[3].name = "  Keys ".to_string();
+        named[4].name = "Insert 4".to_string();
+        assert_eq!(insert_display_name(&named, 3), "Insert 3 (Keys)");
+        assert_eq!(insert_display_name(&named, 4), "Insert 4");
+        let (text, detail) = loop_notice_texts(&named, &[(3, 4), (5, 4)]).unwrap();
+        assert_eq!(text, "Insert 3 (Keys) can't be routed to Insert 4: that would make a loop");
+        assert_eq!(detail, "The sound of Insert 4 already reaches Insert 3 (Keys). 1 more route(s) would make a loop too.");
+        assert_eq!(loop_notice_texts(&named, &[]), None);
+    }
+
+    #[test]
+    fn add_after_selected_needs_an_insert_that_is_not_current() {
+        let mut song = Song::default();
+        while song.mixer.size() < 4 {
+            let n = song.mixer.size();
+            song.mixer.push(MixerTrack { name: format!("Insert {n}"), ..Default::default() });
+        }
+        assert!(can_add_track_after_selected(&song, 1));
+        assert!(!can_add_track_after_selected(&song, 0)); // the Master
+        assert!(!can_add_track_after_selected(&song, 4)); // past the end
+        assert!(!can_add_track_after_selected(&song, -1));
+        let last = song.mixer.size() as i32 - 1;
+        song.mixer.edit()[last as usize].current = true;
+        assert!(!can_add_track_after_selected(&song, last)); // the Current track
+    }
+
+    #[test]
+    fn paste_assignments_match_paste_track_states() {
+        // copy: sorted, in-range only, duplicates kept
+        let mut tracks = [5, 1, 99, 1, -2];
+        assert_eq!(copy_track_state_indices(6, &mut tracks), vec![1, 1, 5]);
+        // one state to every selected target (sorted)
+        let mut targets = [3, 1];
+        assert_eq!(paste_track_assignments(1, &mut targets, 6), vec![(1, 0), (3, 0)]);
+        // as many states as targets: in order
+        let mut targets = [4, 2];
+        assert_eq!(paste_track_assignments(2, &mut targets, 6), vec![(2, 0), (4, 1)]);
+        // more states than targets: from the first target onward, in range only
+        let mut targets = [4];
+        assert_eq!(paste_track_assignments(3, &mut targets, 6), vec![(4, 0), (5, 1)]);
+        let mut targets = [5];
+        assert_eq!(paste_track_assignments(3, &mut targets, 6), vec![(5, 0)]);
+        // nothing to paste / nowhere to paste
+        let mut targets = [1];
+        assert!(paste_track_assignments(0, &mut targets, 6).is_empty());
+        assert!(paste_track_assignments(1, &mut [], 6).is_empty());
+    }
+
+    #[test]
+    fn a_preset_is_a_lynxtrack_an_fst_in_mixer_presets_or_preset_bytes() {
+        assert!(is_mixer_preset("x.lynxtrack", &[], false));
+        assert!(is_mixer_preset("X.LYNXTRACK", &[], false));
+        assert!(!is_mixer_preset("x.fst", &[], false));
+        assert!(is_mixer_preset("x.fst", &["Presets", "mixer presets"], false));
+        assert!(is_mixer_preset("x.FST", &["Mixer Presets"], false));
+        assert!(is_mixer_preset("x.fst", &[], true));
+        assert!(!is_mixer_preset("x.wav", &["Mixer presets"], true));
+        assert!(!is_mixer_preset("x.lynxtrack.fst", &[], false));
     }
 }

@@ -109,18 +109,63 @@ pub fn slot_channels(ins: i32, outs: i32) -> i32 {
     ins.max(outs).max(2).min(MAX_SLOT_CHANNELS)
 }
 
-/// The pipe name of `--<worker id>:<pipe>` (JUCE's `ChildProcessWorker::initialiseFromCommandLine`);
-/// `None` for any other command line (a `--<id>` without ":<pipe>" is not a worker).
+/// `pluginSandboxId` (`engine/PluginSandbox.h`): the sandbox child's command-line id.
+pub const PLUGIN_SANDBOX_ID: &str = "lynx-plugin-host";
+
+/// `juce::String::trim`: space and the characters from tab to carriage return (9..=13).
+fn juce_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c))
+}
+
+/// The pipe of `--<id>:<pipe>`, JUCE's `ChildProcessWorker::initialiseFromCommandLine` parse:
+/// the trimmed command line must start with the prefix (`getCommandLinePrefix`), and the pipe is
+/// what follows it up to the first space, trimmed - a tab does not end it, and the program name
+/// is not part of the string (the coordinator launches the child with this as its only argument).
+/// `None` when it does not start with the prefix or the pipe is empty (JUCE then connects nothing).
 pub fn worker_pipe_from_command_line(command_line: &str, worker_id: &str) -> Option<String> {
     let prefix = format!("--{worker_id}:");
-    for token in lynx_platform::bridge::tokenize_command_line(command_line) {
-        if let Some(pipe) = token.strip_prefix(&prefix) {
-            if !pipe.is_empty() {
-                return Some(pipe.to_owned());
-            }
-        }
+    let rest = juce_trim(command_line).strip_prefix(&prefix)?;
+    // fromFirstOccurrenceOf(prefix, false).upToFirstOccurrenceOf(" ").trim()
+    let pipe = juce_trim(rest.split(' ').next().unwrap_or(""));
+    (!pipe.is_empty()).then(|| pipe.to_owned())
+}
+
+/// `runPluginSandboxWorker`'s decision (`engine/SandboxWorker.cpp`), before any connection is made:
+/// a command line without the id substring is not a worker at all; one with it makes the worker,
+/// and JUCE's parse (above) failing - or the pipe refusing the connection, which is not portable
+/// logic - resets it and answers false; a parsed pipe is the one to connect to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerEntry {
+    /// No trace of the id: `commandLine.contains (pluginSandboxId)` is false.
+    NotWorker,
+    /// The id is there but JUCE's parse finds no pipe: the worker is made, fails to initialise,
+    /// and is reset, so `runPluginSandboxWorker` still answers false.
+    Malformed,
+    /// Connect to this pipe (`initialiseFromCommandLine` with a 10000 ms ping timeout, LYNX's call).
+    Connect(String),
+}
+
+pub fn worker_entry(command_line: &str, worker_id: &str) -> WorkerEntry {
+    if !command_line.contains(worker_id) {
+        return WorkerEntry::NotWorker;
     }
-    None
+    match worker_pipe_from_command_line(command_line, worker_id) {
+        Some(pipe) => WorkerEntry::Connect(pipe),
+        None => WorkerEntry::Malformed,
+    }
+}
+
+/// `launchWorkerProcess`'s pipe name (JUCE `ChildProcessCoordinator`): `"p"` plus the random
+/// 64-bit id in hex (`String::toHexString` - lowercase, no padding, 0 is "0"), so the name is a
+/// plain token the pipe accepts.
+pub fn coordinator_pipe_name(random_id: i64) -> String {
+    format!("p{:x}", random_id as u64)
+}
+
+/// The coordinator's one launch argument (`getCommandLinePrefix + pipeName`): what
+/// [`worker_pipe_from_command_line`] reads back on the other side.
+pub fn worker_launch_argument(worker_id: &str, pipe_name: &str) -> String {
+    format!("--{worker_id}:{pipe_name}")
 }
 
 #[cfg(test)]
@@ -237,13 +282,43 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_command_line_matches_the_exact_id_token() {
+    fn the_worker_command_line_is_juces_parse_not_a_token_search() {
+        // ChildProcessWorker::initialiseFromCommandLine: the trimmed line must start with the
+        // prefix; the pipe runs to the first space (a tab does not end it), then is trimmed.
         let id = "lynx-plugin-host";
-        // a longer id is not this worker, even as a prefix
-        assert_eq!(worker_pipe_from_command_line("LYNX --lynx-plugin-host-extra:x --lynx-plugin-host:y", id).as_deref(), Some("y"));
-        // the first matching token wins, and whitespace / tabs around the line do not matter
         assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host:first --lynx-plugin-host:second", id).as_deref(), Some("first"));
-        assert_eq!(worker_pipe_from_command_line("  LYNX\t--lynx-plugin-host:p\t", id).as_deref(), Some("p"));
+        assert_eq!(worker_pipe_from_command_line("  --lynx-plugin-host:p\t", id).as_deref(), Some("p"));
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host:\tpipe", id).as_deref(), Some("pipe"));
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host:a\tb", id).as_deref(), Some("a\tb"));
+        // the program name is not part of the string JUCE passes: prefixed by anything, no parse
+        assert_eq!(worker_pipe_from_command_line("LYNX --lynx-plugin-host:p", id), None);
+        assert_eq!(worker_pipe_from_command_line("x--lynx-plugin-host:p", id), None);
+        // a longer id does not start with this prefix
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host-extra:p", id), None);
+        // a space right after the colon: the pipe up to it is empty
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host: pipe", id), None);
+    }
+
+    #[test]
+    fn the_worker_entry_follows_run_plugin_sandbox_worker() {
+        // SandboxWorker.cpp: contains(id) gates everything; then initialiseFromCommandLine decides
+        let id = PLUGIN_SANDBOX_ID;
+        assert_eq!(id, "lynx-plugin-host");
+        assert_eq!(worker_entry("", id), WorkerEntry::NotWorker);
+        assert_eq!(worker_entry("LYNX --scan-one VST a b", id), WorkerEntry::NotWorker);
+        assert_eq!(worker_entry("--lynx-plugin-host:p0a1b", id), WorkerEntry::Connect("p0a1b".to_owned()));
+        assert_eq!(worker_entry("  --lynx-plugin-host:p0a1b extra", id), WorkerEntry::Connect("p0a1b".to_owned()));
+        // the id is in there, so a worker is made - but JUCE's parse finds no pipe in these
+        for line in [
+            "--lynx-plugin-host",
+            "--lynx-plugin-host:",
+            "--lynx-plugin-host: ",
+            "LYNX.exe --lynx-plugin-host:p0a1b",
+            "--lynx-plugin-host-extra:p0a1b",
+            "\"--lynx-plugin-host:pipe name\"",
+        ] {
+            assert_eq!(worker_entry(line, id), WorkerEntry::Malformed, "{line}");
+        }
     }
 
     #[test]
@@ -255,11 +330,27 @@ mod tests {
     }
 
     #[test]
+    fn the_coordinator_pipe_name_and_launch_argument_round_trip() {
+        // launchWorkerProcess: "p" + toHexString(random.nextInt64()), launched as "--<id>:<pipe>"
+        assert_eq!(coordinator_pipe_name(0), "p0");
+        assert_eq!(coordinator_pipe_name(0xff), "pff");
+        assert_eq!(coordinator_pipe_name(0x0a1b), "pa1b");
+        assert_eq!(coordinator_pipe_name(-1), "pffffffffffffffff");
+        for id in [0i64, 1, 0x0a1b, i64::MAX, -1, -0x1234_5678] {
+            let pipe = coordinator_pipe_name(id);
+            let argument = worker_launch_argument(PLUGIN_SANDBOX_ID, &pipe);
+            assert_eq!(argument, format!("--lynx-plugin-host:{pipe}"));
+            assert_eq!(worker_pipe_from_command_line(&argument, PLUGIN_SANDBOX_ID).as_deref(), Some(pipe.as_str()));
+            assert_eq!(worker_entry(&argument, PLUGIN_SANDBOX_ID), WorkerEntry::Connect(pipe));
+        }
+    }
+
+    #[test]
     fn the_worker_command_line_carries_the_pipe_name() {
-        assert_eq!(worker_pipe_from_command_line("LYNX --lynx-plugin-host:lynx_0a1b", "lynx-plugin-host").as_deref(), Some("lynx_0a1b"));
-        assert_eq!(worker_pipe_from_command_line("LYNX.exe \"--lynx-plugin-host:pipe name\"", "lynx-plugin-host").as_deref(), Some("pipe name"));
-        assert_eq!(worker_pipe_from_command_line("LYNX --lynx-plugin-host", "lynx-plugin-host"), None);
-        assert_eq!(worker_pipe_from_command_line("LYNX --lynx-plugin-host:", "lynx-plugin-host"), None);
-        assert_eq!(worker_pipe_from_command_line("LYNX --scan-one VST a b", "lynx-plugin-host"), None);
+        // the coordinator's own launch: the one argument `--<id>:p<hex>` (launchWorkerProcess)
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host:p0a1b", "lynx-plugin-host").as_deref(), Some("p0a1b"));
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host", "lynx-plugin-host"), None);
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host:", "lynx-plugin-host"), None);
+        assert_eq!(worker_pipe_from_command_line("--scan-one VST a b", "lynx-plugin-host"), None);
     }
 }

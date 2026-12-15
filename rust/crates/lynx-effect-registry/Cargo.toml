@@ -8,3 +8,4 @@ license.workspace = true
 lynx-core = { workspace = true }
 lynx-dsp-e = { workspace = true }
 lynx-fx = { workspace = true }
+lynx-dsp = { workspace = true }

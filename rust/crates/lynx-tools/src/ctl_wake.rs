@@ -1,9 +1,9 @@
 //! Pure logic of `tools/CtlWake.h`: a hint's stable key, hint lookup, the context key splitter,
 //! the values a control is tried at, and the verdict record.
 //!
-//! The context builder and the wake search (`context`, `moveIn`, `wake`) need the instrument
-//! engines and are not here. The `Control` / `Hint` callback slots are ported as optional
-//! closures: the engine-specific callbacks that fill them are the engine half.
+//! The wake search (`wake`) needs the instrument engines and is not here. The
+//! `Control` / `Hint` callback slots are ported as optional closures: the engine-specific
+//! callbacks that fill them are the engine half. `hintsFor` is in `hints`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -481,6 +481,10 @@ where
         }
     })
 }
+
+mod hints;
+
+pub use hints::hints_for;
 
 #[cfg(test)]
 mod tests;

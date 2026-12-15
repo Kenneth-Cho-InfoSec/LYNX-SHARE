@@ -1780,6 +1780,45 @@ pub fn mp3dec_decode_frame(
     }
 }
 
+/// `mp3dec_f32_to_s16` (the `MINIMP3_FLOAT_OUTPUT` conversion): scales by
+/// 32768 and converts to `i16`.
+///
+/// The C build on x86-64 (the production build, as for the synthesis
+/// association in `mp3d_synth_granule`) converts the bulk of the samples
+/// through its SSE path: the scaled value is clamped to
+/// `[-32768, 32767]` (`_mm_min_ps`/`_mm_max_ps`, which also map a NaN input
+/// to 32767) and then rounded to nearest, ties to even
+/// (`_mm_cvtps_epi32`). It does that for groups of eight, so only the first
+/// `n & !7` samples take that path. The remaining tail (< 8 samples) is the
+/// C scalar loop, transcribed as-is: `>= 32766.5` saturates to 32767,
+/// `<= -32767.5` to -32768, otherwise `(sample + 0.5)` truncated toward
+/// zero, minus one when that result is negative (the C comment calls it
+/// "away from zero"; it rounds ties away from zero, and, as in C, scaled
+/// values in (-1.5, -0.5) land on 0). Where the C cast of a NaN tail sample
+/// is undefined, Rust's saturating cast yields 0.
+///
+/// Converts the first `min(input.len(), out.len())` samples.
+pub fn mp3dec_f32_to_s16(input: &[f32], out: &mut [i16]) {
+    let n = input.len().min(out.len());
+    let aligned = n & !7;
+    for i in 0..aligned {
+        let sample = input[i] * 32768.0;
+        let clamped = sample.min(32767.0).max(-32768.0);
+        out[i] = clamped.round_ties_even() as i16;
+    }
+    for i in aligned..n {
+        let sample = input[i] * 32768.0;
+        if sample >= 32766.5 {
+            out[i] = 32767;
+        } else if sample <= -32767.5 {
+            out[i] = -32768;
+        } else {
+            let s = (sample + 0.5) as i16;
+            out[i] = s - i16::from(s < 0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2076,5 +2115,62 @@ mod tests {
                 assert_eq!((hashf(&g), hashf(&o)), expected[ch][bt as usize], "ch{} bt{}", ch, bt);
             }
         }
+    }
+
+    #[test]
+    fn f32_to_s16_matches_c_sse_bulk_and_scalar_tail() {
+        // Samples are given as scaled/32768 values so `in * 32768` is exact.
+        let scaled = |v: f32| v / 32768.0;
+        // First eight: the SSE path (clamp, round ties to even).
+        // 2.5 -> 2 and -2.5 -> -2 (ties to even), 1.5 -> 2, 3.5 -> 4;
+        // clamping at both ends; -0.9 -> -1.
+        // 15 samples: eight through the bulk path, seven through the tail.
+        let mut out = [0i16; 15];
+        mp3dec_f32_to_s16(
+            &[
+                scaled(2.5),
+                scaled(-2.5),
+                scaled(1.5),
+                scaled(3.5),
+                scaled(40000.0),
+                scaled(-40000.0),
+                scaled(-0.9),
+                scaled(0.4),
+                // Tail (scalar loop): ties away from zero.
+                scaled(2.5),
+                scaled(-2.5),
+                scaled(32766.5),
+                scaled(-32767.5),
+                scaled(32766.4),
+                scaled(-32767.4),
+                // The C tail's (-1.5, -0.5) interval truncates to 0.
+                scaled(-0.9),
+            ],
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [2, -2, 2, 4, 32767, -32768, -1, 0, 3, -3, 32767, -32768, 32766, -32767, 0]
+        );
+
+        // Short inputs are all tail; a NaN in the bulk clamps to 32767
+        // (minps with the limit as second operand), in the tail it casts to 0.
+        let mut bulk = [0i16; 8];
+        mp3dec_f32_to_s16(
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, 1.0, -1.0, 0.25],
+            &mut bulk,
+        );
+        assert_eq!(bulk[..3], [32767, 32767, -32768]);
+        let mut short = [7i16; 3];
+        mp3dec_f32_to_s16(&[scaled(2.5), f32::NAN, scaled(-2.5)], &mut short);
+        assert_eq!(short, [3, 0, -3]);
+
+        // Only min(input, out) samples are converted; the rest is untouched.
+        let mut one = [9i16];
+        mp3dec_f32_to_s16(&[0.5, 0.5], &mut one);
+        assert_eq!(one, [16384]);
+        let mut three = [9i16; 3];
+        mp3dec_f32_to_s16(&[0.5], &mut three);
+        assert_eq!(three, [16384, 9, 9]);
     }
 }

@@ -855,7 +855,9 @@ pub fn decode_wav(bytes: &[u8]) -> Option<SampleData> {
                     }
                 }
             }
-            return Some(SampleData { sample_rate: rate, left, right, ..SampleData::default() });
+            let mut data = SampleData { sample_rate: rate, left, right, ..SampleData::default() };
+            apply_wav_extras(&mut data, bytes);
+            return Some(data);
         }
         at = body + size + (size & 1);
     }
@@ -1000,6 +1002,24 @@ fn from_channels(channels: Vec<Vec<f32>>, sample_rate: f64) -> Option<SampleData
         return None;
     }
     Some(SampleData { sample_rate, left, right, ..SampleData::default() })
+}
+
+/// The WAV extras the C++ `readWavExtras` puts on a decoded sample, as far as this `SampleData`
+/// carries them: the `smpl` loop (the C++ takes it from the reader's metadata, first loop, end
+/// inclusive; validated against the frames) and the ACID beat count. The cue / slice markers have
+/// no field on this `SampleData` view. The beats are stored as read, as `lynx-formats-d`'s port
+/// does: the "Read sample tempo information" gate (`flsettings::sampleTempoBeats`, in
+/// `lynx-ui-g`, not a dependency here) is not applied.
+fn apply_wav_extras(data: &mut SampleData, bytes: &[u8]) {
+    let frames = data.frames();
+    if frames <= 0 {
+        return;
+    }
+    if let Some((start, end)) = lynx_formats_d::wav::decode_smpl_loop(bytes, frames) {
+        data.loop_start = start;
+        data.loop_end = end;
+    }
+    data.acid_beats = lynx_formats_d::sample_io::read_wav_extras(bytes, frames).acid_beats;
 }
 
 /// Reads AIFF / AIFC (big-endian PCM 8/16/24/32, or AIFC float 32/64), the first two channels.
@@ -1173,6 +1193,56 @@ mod tests {
         // under the limit: nothing goes
         assert_eq!(SampleLibrary::prune_pcm_cache(&dir, 1000), 30);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wav_with_extras(loop_start: u32, loop_end_inclusive: u32, beats: u32) -> Vec<u8> {
+        // 1000 frames of 16-bit mono silence, then smpl (first loop) and acid chunks
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&0u32.to_le_bytes()); // size patched below
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&48000u32.to_le_bytes());
+        w.extend_from_slice(&96000u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&2000u32.to_le_bytes());
+        w.extend_from_slice(&vec![0u8; 2000]);
+        let mut smpl = vec![0u8; 60];
+        smpl[28..32].copy_from_slice(&1u32.to_le_bytes()); // one loop
+        smpl[44..48].copy_from_slice(&loop_start.to_le_bytes());
+        smpl[48..52].copy_from_slice(&loop_end_inclusive.to_le_bytes());
+        w.extend_from_slice(b"smpl");
+        w.extend_from_slice(&60u32.to_le_bytes());
+        w.extend_from_slice(&smpl);
+        let mut acid = vec![0u8; 24];
+        acid[12..16].copy_from_slice(&beats.to_le_bytes());
+        w.extend_from_slice(b"acid");
+        w.extend_from_slice(&24u32.to_le_bytes());
+        w.extend_from_slice(&acid);
+        let riff_size = (w.len() - 8) as u32;
+        w[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        w
+    }
+
+    #[test]
+    fn decode_wav_carries_the_smpl_loop_and_acid_beats() {
+        // readWavExtras + the decode loop metadata (SampleLibrary.cpp): the first smpl loop with
+        // its end frame inclusive, and the ACID beat count
+        let d = decode_wav(&wav_with_extras(100, 499, 8)).expect("wav");
+        assert_eq!(d.left.len(), 1000);
+        assert_eq!((d.loop_start, d.loop_end), (100, 500));
+        assert_eq!(d.acid_beats, 8.0);
+        // a loop running past the frames is no loop (end+1 > frames), as the C++ validation
+        let d = decode_wav(&wav_with_extras(100, 1000, 8)).expect("wav");
+        assert_eq!((d.loop_start, d.loop_end), (0, 0));
+        assert_eq!(d.acid_beats, 8.0);
+        // no extras chunks: the defaults stand
+        let plain = decode_wav(&wav_with_extras(0, 0, 0)).expect("wav");
+        assert_eq!(plain.acid_beats, 0.0);
     }
 
     fn set_modified(path: &Path, time: SystemTime) {

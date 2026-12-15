@@ -66,6 +66,12 @@ pub trait ControlHost {
     fn device_state_hash(&self) -> String {
         String::new()
     }
+    /// C++ `ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown()`:
+    /// a mutation must not land while the user is mid-gesture. The host app
+    /// owns the message thread, so this is its boundary (default: no gesture).
+    fn mouse_button_down(&self) -> bool {
+        false
+    }
 
     /// Edit a copy and commit it as one undo step. Returns whether anything changed.
     fn edit_song(
@@ -543,10 +549,16 @@ impl ServerState {
         if host.is_recording() {
             return Err(RemoteError::new("busy", "Stop recording before changing the project through remote control"));
         }
-        if let Some(expected) = args.get("expectedDeviceStateHash").and_then(Json::as_str) {
-            if (operation == "history.undo" || operation == "history.redo") && expected != host.device_state_hash() {
-                return Err(RemoteError::new("changed", "A device changed since the observed history fence; undo was refused"));
-            }
+        if host.mouse_button_down() {
+            return Err(RemoteError::new("busy", "Finish the current mouse gesture before remote editing or history changes"));
+        }
+        // C++: `hasProperty("expectedDeviceStateHash")` on undo/redo requires a
+        // string equal to the current hash; a non-string fence refuses too.
+        if args.get("expectedDeviceStateHash").is_some()
+            && (operation == "history.undo" || operation == "history.redo")
+            && args.get("expectedDeviceStateHash").and_then(Json::as_str) != Some(host.device_state_hash().as_str())
+        {
+            return Err(RemoteError::new("changed", "A device changed since the observed history fence; undo was refused"));
         }
         if let Some(result) = host.dispatch_project(operation, args, cancelled) {
             return result;
@@ -855,6 +867,7 @@ mod tests {
         stamp: u64,
         epoch: String,
         playing: bool,
+        mouse: bool,
     }
 
     impl ControlHost for FakeHost {
@@ -869,6 +882,7 @@ mod tests {
         fn can_undo(&self) -> bool { false }
         fn can_redo(&self) -> bool { false }
         fn device_state_hash(&self) -> String { "d".repeat(64) }
+        fn mouse_button_down(&self) -> bool { self.mouse }
         fn edit_song(&mut self, change: &mut dyn FnMut(&mut Song) -> Result<(), RemoteError>, cancelled: &dyn Fn() -> bool) -> Result<bool, RemoteError> {
             if cancelled() { return Err(RemoteError::invalid("cancelled")); }
             let mut next = self.song.clone();
@@ -887,7 +901,7 @@ mod tests {
         let mut song = Song::default();
         song.project_id = "p1".into();
         song.patterns.resize(1, Default::default());
-        FakeHost { song, stamp: 7, epoch: "e1".into(), playing: false }
+        FakeHost { song, stamp: 7, epoch: "e1".into(), playing: false, mouse: false }
     }
 
     fn object(fields: impl IntoIterator<Item = (&'static str, Json)>) -> Json {
@@ -1115,6 +1129,42 @@ mod tests {
         let unknown = Json::from_text(r#"{"op":"future.op","args":{}}"#).unwrap();
         let response = request(&mut state, &mut host, unknown.to_text().as_bytes());
         assert_eq!(response.get("code").and_then(Json::as_str), Some("invalid"));
+    }
+
+    // RemoteControl.cpp dispatch fences: the device-state hash fence on
+    // history refuses a non-string or mismatched hash (C++ requires a string),
+    // and a mutation during a mouse gesture is busy while transport.stop
+    // (the emergency stop) still works.
+    #[test]
+    fn history_device_fence_and_mouse_gesture_gate() {
+        let mut host = host();
+        let mut state = ServerState::new("e1");
+        for (hash, ok) in [
+            ("123".to_string(), false),
+            (format!("\"{}\"", "x".repeat(64)), false),
+            (format!("\"{}\"", "d".repeat(64)), true),
+        ] {
+            let args = Json::from_text(&format!(
+                r#"{{"op":"history.undo","args":{{"expectedProjectId":"p1","expectedEpoch":"e1","expectedRevision":7,"expectedDeviceStateHash":{hash}}}}}"#
+            ))
+            .unwrap();
+            let response = request(&mut state, &mut host, args.to_text().as_bytes());
+            assert_eq!(response.get("ok").and_then(Json::as_bool), Some(ok), "hash {hash}");
+            if !ok {
+                assert_eq!(response.get("code").and_then(Json::as_str), Some("changed"));
+            }
+        }
+        host.mouse = true;
+        host.playing = true;
+        let stop = Json::from_text(r#"{"op":"transport.stop","args":{}}"#).unwrap();
+        let response = request(&mut state, &mut host, stop.to_text().as_bytes());
+        assert_eq!(response.get("ok").and_then(Json::as_bool), Some(true));
+        assert!(!host.playing);
+        let guarded = Json::from_text(r#"{"op":"tempo.set","args":{"bpm":140,"expectedProjectId":"p1","expectedEpoch":"e1","expectedRevision":7}}"#).unwrap();
+        let response = request(&mut state, &mut host, guarded.to_text().as_bytes());
+        assert_eq!(response.get("code").and_then(Json::as_str), Some("busy"), "response");
+        assert!(response.get("error").and_then(Json::as_str).unwrap().contains("mouse gesture"));
+        assert_eq!(host.song.bpm, Song::default().bpm);
     }
     // End to end: the pattern wrapper is reached through the authenticated server.
     #[test]

@@ -19,6 +19,7 @@ pub mod low_latency;
 pub mod piece_plan;
 pub mod rack_latency;
 pub mod rack_reuse;
+pub mod stretch_key;
 pub mod voice_shifters;
 pub mod voices;
 

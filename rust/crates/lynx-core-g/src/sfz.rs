@@ -1,5 +1,6 @@
 //! Pure SFZ text parser and note-name helper, ported from `core/Sfz.{h,cpp}` (`parse`, `noteNumber`,
-//! `Parsed`, `ParsedRegion`). Audio decoding and SoundFont conversion stay outside this module.
+//! `Parsed`, `ParsedRegion`). Audio decoding and the SoundFont conversion (`loadText` / `loadFile`)
+//! are in [`crate::sfzload`].
 
 use std::collections::BTreeMap;
 
@@ -349,6 +350,65 @@ pub fn parse(text: &str, read_include: Option<&dyn Fn(&str) -> Option<String>>) 
     out
 }
 
+/// `isSfzPath`: more than four bytes and the last four, lower-cased, are `.sfz`.
+pub fn is_sfz_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".sfz")
+}
+
+/// What the preset browser and the Browser need without reading a sample (`sf::FontInfo`): valid when a region
+/// names a sample; one preset (bank 0, program 0) named after the file. `presets` holds `(name, bank, program)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanInfo {
+    pub valid: bool,
+    pub name: String,
+    pub presets: Vec<(String, i32, i32)>,
+}
+
+/// `scanFile` on text already read: valid when any region names a sample.
+pub fn scan_text(text: &str, name: &str, read_include: Option<&dyn Fn(&str) -> Option<String>>) -> ScanInfo {
+    let parsed = parse(text, read_include);
+    let mut info = ScanInfo::default();
+    if parsed.regions.iter().any(|r| !r.get("sample", "").is_empty()) {
+        info.valid = true;
+        info.name = name.to_string();
+        info.presets.push((info.name.clone(), 0, 0));
+    }
+    info
+}
+
+fn parent_path(path: &str) -> &str {
+    match path.rfind(['/', '\\']) {
+        Some(i) => &path[..i],
+        None => "",
+    }
+}
+
+fn stem_of(path: &str) -> String {
+    let file = match path.rfind(['/', '\\']) {
+        Some(i) => &path[i + 1..],
+        None => path,
+    };
+    // std::filesystem::path::stem: the filename without its last extension
+    match file.rfind('.') {
+        Some(0) | None => file.to_string(),
+        Some(i) => file[..i].to_string(),
+    }
+}
+
+/// `scanFile`: read the file through `read_text` (the host's reader, `None` = unreadable); `#include`s are read
+/// from the file's folder with `\\` turned to `/`, as the C++ does. An unreadable file scans invalid.
+pub fn scan_file(path: &str, read_text: &dyn Fn(&str) -> Option<String>) -> ScanInfo {
+    let Some(text) = read_text(path) else { return ScanInfo::default() };
+    let folder = parent_path(path).to_string();
+    let read_include = |file: &str| -> Option<String> {
+        let p = file.replace('\\', "/");
+        let full = if folder.is_empty() { p } else { format!("{folder}/{p}") };
+        read_text(&full)
+    };
+    scan_text(&text, &stem_of(path), Some(&read_include))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +586,53 @@ mod tests {
         assert_eq!(r.get("e", ""), "5");
         assert_eq!(r.get("f", ""), "6");
         assert_eq!(r.get("d", ""), "");
+    }
+
+    // Sfz.cpp isSfzPath / scanFile
+    #[test]
+    fn is_sfz_path_edges() {
+        assert!(is_sfz_path("kit.sfz"));
+        assert!(is_sfz_path("/dir/Kit.SFZ"));
+        assert!(is_sfz_path("a.sfz")); // five bytes: more than four
+        assert!(!is_sfz_path(".sfz")); // exactly four: the C++ wants size() > 4
+        assert!(!is_sfz_path("sfz"));
+        assert!(!is_sfz_path("kit.sfz "));
+        assert!(!is_sfz_path("kit.sf2"));
+        assert!(!is_sfz_path(""));
+    }
+
+    #[test]
+    fn scan_text_valid_when_a_region_names_a_sample() {
+        let info = scan_text("<region> sample=kick.wav key=36", "Kit", None);
+        assert!(info.valid);
+        assert_eq!(info.name, "Kit");
+        assert_eq!(info.presets, vec![("Kit".to_string(), 0, 0)]);
+        // a sample inherited from <global> counts; no region at all does not
+        let info = scan_text("<global> sample=kick.wav\n<region> key=36", "Kit", None);
+        assert!(info.valid);
+        let info = scan_text("<region> key=36", "Kit", None);
+        assert!(!info.valid && info.name.is_empty() && info.presets.is_empty());
+        let info = scan_text("", "Kit", None);
+        assert!(!info.valid);
+    }
+
+    #[test]
+    fn scan_file_reads_the_file_and_its_includes_from_its_folder() {
+        let files = |p: &str| match p {
+            "/kit/main.sfz" => Some("#include \"sub\\part.sfz\"".to_string()),
+            "/kit/sub/part.sfz" => Some("<region> sample=kick.wav".to_string()),
+            _ => None,
+        };
+        let info = scan_file("/kit/main.sfz", &files);
+        assert!(info.valid);
+        assert_eq!(info.name, "main");
+        assert_eq!(info.presets, vec![("main".to_string(), 0, 0)]);
+        // unreadable file: invalid, no name, no presets
+        let info = scan_file("/kit/missing.sfz", &files);
+        assert!(!info.valid && info.name.is_empty() && info.presets.is_empty());
+        // a stem with several dots keeps all but the last extension; a bare filename has no folder
+        let bare = |p: &str| (p == "my.kit.sfz").then(|| "<region> sample=x.wav".to_string());
+        let info = scan_file("my.kit.sfz", &bare);
+        assert!(info.valid && info.name == "my.kit");
     }
 }

@@ -941,7 +941,11 @@ pub fn instrument_layout_kinds() -> &'static [InstrumentKind] {
 }
 
 pub fn synth_group_layout(kind: InstrumentKind) -> Option<Layout> {
-    if synth_group_layout_kinds_data().contains(&kind) {
+    // PluginLayoutSynths.cpp's switch serves Harmor too ("listed with the first
+    // designed pages in instrumentLayoutKinds"), even though
+    // synthGroupLayoutKinds() does not list it; the kinds list alone is not
+    // the switch.
+    if kind == InstrumentKind::Harmor || synth_group_layout_kinds_data().contains(&kind) {
         instrument_layout_data(kind)
     } else {
         None

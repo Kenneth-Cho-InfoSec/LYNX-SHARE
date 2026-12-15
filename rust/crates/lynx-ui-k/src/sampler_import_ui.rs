@@ -55,6 +55,9 @@ pub struct Access {
     pub find_below: Box<dyn Fn(&str, &str) -> String>,
     /// This system's path separator.
     pub separator: char,
+    /// FL's path variables (.dwp zone paths), as the C++ `Access::roots` (`flStudioAccess().roots` in the UI);
+    /// the host fills these in, the disk access leaves them empty.
+    pub roots: lynx_core_g::samplerimport::FlPathRoots,
 }
 
 /// What the import could not bring over.
@@ -169,6 +172,7 @@ pub fn disk_access(source: &Path) -> Access {
         save_wav: Box::new(move |wav, name| save_wav(&folder, wav, name)),
         find_below: Box::new(|folder, name| find_below(folder, name, 20000)),
         separator: std::path::MAIN_SEPARATOR,
+        roots: lynx_core_g::samplerimport::FlPathRoots::default(),
     }
 }
 

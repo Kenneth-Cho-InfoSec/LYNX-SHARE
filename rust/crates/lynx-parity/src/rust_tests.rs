@@ -155,6 +155,12 @@ fn is_generic_module(name: &str) -> bool {
 }
 
 /// Read `name = "..."` from the `[package]` table of a manifest.
+///
+/// The value is a TOML string, so both spellings are read: a basic
+/// string (`"lynx-demo"`, trailing comment allowed) and a literal
+/// string (`'lynx-demo'`). Trimming quote characters off either end, as
+/// a first cut did, kept the quotes on the literal form and left
+/// trailing comment text attached to the basic form.
 fn package_name(manifest: &Path) -> Option<String> {
     let text = fs::read_to_string(manifest).ok()?;
     let mut in_package = false;
@@ -168,12 +174,37 @@ fn package_name(manifest: &Path) -> Option<String> {
             if let Some(rest) = line.strip_prefix("name") {
                 let rest = rest.trim_start();
                 if let Some(rest) = rest.strip_prefix('=') {
-                    return Some(rest.trim().trim_matches('"').to_owned());
+                    return toml_string_value(rest.trim());
                 }
             }
         }
     }
     None
+}
+
+/// The string in a TOML `key = <value>` tail: `"..."` basic (with
+/// backslash escapes) or `'...'` literal. Anything after the closing
+/// quote (a trailing comment) is ignored; a bare or unterminated value
+/// yields `None`, so the caller falls back to the directory name.
+fn toml_string_value(value: &str) -> Option<String> {
+    let mut chars = value.chars();
+    match chars.next()? {
+        '"' => {
+            let mut out = String::new();
+            loop {
+                match chars.next()? {
+                    '"' => return Some(out),
+                    '\\' => out.push(chars.next()?),
+                    c => out.push(c),
+                }
+            }
+        }
+        '\'' => {
+            let end = value[1..].find('\'')? + 1;
+            Some(value[1..end].to_owned())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +278,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn package_name_reads_both_toml_string_forms() {
+        let dir = TempDir::new();
+        let case = |text: &str| {
+            let path = dir.path().join("Cargo.toml");
+            fs::write(&path, text).unwrap();
+            package_name(&path)
+        };
+        assert_eq!(case("[package]\nname = \"lynx-demo\"\n").as_deref(), Some("lynx-demo"));
+        assert_eq!(case("[package]\nname='lynx-single'\n").as_deref(), Some("lynx-single"));
+        assert_eq!(
+            case("[package]\nname = \"lynx-commented\" # the demo crate\n").as_deref(),
+            Some("lynx-commented")
+        );
+        // Other tables and inherited keys are not the package name.
+        assert_eq!(case("[dependencies]\nfoo = { name = \"wrong\" }\n"), None);
+        assert_eq!(case("[package]\nname.workspace = true\n"), None);
+        assert_eq!(
+            case("[package]\nversion.workspace = true\nname = \"lynx-late\"\n").as_deref(),
+            Some("lynx-late")
+        );
+        // An unterminated string falls back (None), never a guess.
+        assert_eq!(case("[package]\nname = \"lynx-open\n"), None);
     }
 
     #[test]

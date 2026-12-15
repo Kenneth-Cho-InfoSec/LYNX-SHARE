@@ -59,6 +59,419 @@ impl Value {
             _ => None,
         }
     }
+
+    /// JUCE `var::toInt` (the VariantType `toInt` handler for the value's type): every type
+    /// answers - a double truncates toward zero (out-of-range saturates here where C++ casts are
+    /// undefined), a bool is 1/0, a string is `atoi`, and void/undefined/binary/array are 0.
+    /// Unlike [`Value::as_int`], this never fails: it is the conversion the C++ reads properties
+    /// with (`(int) info["..." ]`, `(bool) info["ok"]`).
+    pub fn to_int(&self) -> i32 {
+        match self {
+            Value::Int(v) | Value::Int64(v) => *v as i32,
+            Value::Double(v) => *v as i32,
+            Value::Bool(v) => i32::from(*v),
+            Value::String(v) => juce_atoi(v),
+            _ => 0,
+        }
+    }
+
+    /// JUCE `var::toInt64`: as [`Value::to_int`] but through `atoll` for strings and the full
+    /// 64-bit range for numbers.
+    pub fn to_int64(&self) -> i64 {
+        match self {
+            Value::Int(v) | Value::Int64(v) => *v,
+            Value::Double(v) => *v as i64,
+            Value::Bool(v) => i64::from(*v),
+            Value::String(v) => juce_atoll(v),
+            _ => 0,
+        }
+    }
+
+    /// JUCE `var::toDouble`: numbers widen, a bool is 1.0/0.0, a string is JUCE's own
+    /// `readDoubleValue` parse (see `juce_read_double`), and the rest are 0.0.
+    pub fn to_double(&self) -> f64 {
+        match self {
+            Value::Int(v) | Value::Int64(v) => *v as f64,
+            Value::Double(v) => *v,
+            Value::Bool(v) => f64::from(*v),
+            Value::String(v) => juce_read_double(v),
+            _ => 0.0,
+        }
+    }
+
+    /// JUCE `var::toBool`: numbers are `!= 0` (a double by `== 0.0`, so NaN is true), a string is
+    /// true when `atoi` of it is nonzero or its trim equals "true"/"yes" ignoring case, an array
+    /// is always true (a non-null object), and void/undefined/binary are false.
+    pub fn to_bool(&self) -> bool {
+        match self {
+            Value::Bool(v) => *v,
+            Value::Int(v) | Value::Int64(v) => *v != 0,
+            Value::Double(v) => *v != 0.0,
+            Value::String(v) => {
+                juce_atoi(v) != 0 || juce_trimmed_equals_word(v, "true") || juce_trimmed_equals_word(v, "yes")
+            }
+            Value::Array(_) => true,
+            _ => false,
+        }
+    }
+
+    /// JUCE `var::toString` (the `toString` handler): void is empty, undefined is "undefined",
+    /// a bool is "1"/"0" (a character, not a word), numbers are decimal (a double via
+    /// `serialiseDouble`), a binary is its `MemoryBlock` base64 (`"<size>.<data>"`, unpadded),
+    /// and an array is "[Array]".
+    pub fn to_string(&self) -> String {
+        match self {
+            Value::Void => String::new(),
+            Value::Undefined => "undefined".to_owned(),
+            Value::Bool(v) => if *v { "1" } else { "0" }.to_owned(),
+            Value::Int(v) => (*v as i32).to_string(),
+            Value::Int64(v) => v.to_string(),
+            Value::Double(v) => serialise_double(*v),
+            Value::String(v) => v.clone(),
+            Value::Binary(v) => juce_memory_block_base64(v),
+            Value::Array(_) => "[Array]".to_owned(),
+        }
+    }
+}
+
+/// JUCE's whitespace for its char-based parsing (`CharacterFunctions::isWhitespace`): the space
+/// ' ' and the characters 9..=13.
+fn juce_is_space(c: u8) -> bool {
+    c == b' ' || (9..=13).contains(&c)
+}
+
+fn juce_trimmed_equals_word(text: &str, word: &str) -> bool {
+    let trimmed = text.trim_matches(|c: char| c == ' ' || ('\t'..='\r').contains(&c));
+    trimmed.eq_ignore_ascii_case(word)
+}
+
+/// `String::getIntValue` for UTF-8 text is `atoi`: leading whitespace, an optional sign, then
+/// digits until the first non-digit (no digits is 0). Accumulation wraps in 32 bits, matching
+/// `(int) strtol` for everything the wide result can hold.
+fn juce_atoi(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && juce_is_space(bytes[i]) {
+        i += 1;
+    }
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'-') | Some(b'+')) {
+        i += 1;
+    }
+    let mut value: u32 = 0;
+    while let Some(&c) = bytes.get(i) {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        value = value.wrapping_mul(10).wrapping_add(u32::from(c - b'0'));
+        i += 1;
+    }
+    if negative { value.wrapping_neg() as i32 } else { value as i32 }
+}
+
+/// `String::getLargeIntValue` for UTF-8 text is `atoll`: as `atoi` but saturating at the int64
+/// limits (which is what `strtoll` does on overflow).
+fn juce_atoll(text: &str) -> i64 {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && juce_is_space(bytes[i]) {
+        i += 1;
+    }
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'-') | Some(b'+')) {
+        i += 1;
+    }
+    let limit: u64 = if negative { 1u64 << 63 } else { i64::MAX as u64 };
+    let mut value: u64 = 0;
+    while let Some(&c) = bytes.get(i) {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        value = value.saturating_mul(10).saturating_add(u64::from(c - b'0')).min(limit);
+        i += 1;
+    }
+    if negative {
+        if value == 1u64 << 63 { i64::MIN } else { -(value as i64) }
+    } else {
+        value as i64
+    }
+}
+
+/// `CharacterFunctions::readDoubleValue`: JUCE does not hand the text to `strtod` directly - it
+/// rebuilds a normalized buffer first (the sign, at most 18 significant digits with surplus
+/// integer digits folded into the exponent, leading integer zeros dropped, the decimal point
+/// where the input put it, a three-digit exponent), recognises a leading "nan"/"inf" word
+/// itself (a nan is positive whatever the sign), answers 0.0 when there are no digits at all,
+/// and stops at exponents past the double range. The buffer is then parsed here.
+fn juce_read_double(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && juce_is_space(bytes[i]) {
+        i += 1;
+    }
+    let mut negative = false;
+    match bytes.get(i) {
+        Some(b'-') => {
+            negative = true;
+            i += 1;
+        }
+        Some(b'+') => i += 1,
+        _ => {}
+    }
+    match bytes.get(i) {
+        Some(b'n' | b'N') => {
+            let is_nan_word = matches!(bytes.get(i + 1), Some(b'a' | b'A')) && matches!(bytes.get(i + 2), Some(b'n' | b'N'));
+            return if is_nan_word { f64::NAN } else { 0.0 };
+        }
+        Some(b'i' | b'I') => {
+            let is_inf_word = matches!(bytes.get(i + 1), Some(b'n' | b'N')) && matches!(bytes.get(i + 2), Some(b'f' | b'F'));
+            if is_inf_word {
+                return if negative { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            return 0.0;
+        }
+        _ => {}
+    }
+
+    const MAX_SIGNIFICANT_DIGITS: usize = 17 + 1;
+    let mut buffer: Vec<u8> = Vec::with_capacity(26);
+    if negative {
+        buffer.push(b'-');
+    }
+    let mut num_sig_figs = 0usize;
+    let mut extra_exponent: i32 = 0;
+    let mut decimal_point_found = false;
+    let mut leading_zeros = false;
+    loop {
+        match bytes.get(i) {
+            Some(&c) if c.is_ascii_digit() => {
+                i += 1;
+                let digit = c - b'0';
+                if decimal_point_found {
+                    if num_sig_figs >= MAX_SIGNIFICANT_DIGITS {
+                        continue;
+                    }
+                } else {
+                    if num_sig_figs >= MAX_SIGNIFICANT_DIGITS {
+                        extra_exponent += 1;
+                        continue;
+                    }
+                    if num_sig_figs == 0 && digit == 0 {
+                        leading_zeros = true;
+                        continue;
+                    }
+                }
+                buffer.push(b'0' + digit);
+                num_sig_figs += 1;
+            }
+            Some(b'.') if !decimal_point_found => {
+                i += 1;
+                buffer.push(b'.');
+                decimal_point_found = true;
+            }
+            _ => break,
+        }
+    }
+    if !leading_zeros && num_sig_figs == 0 {
+        return 0.0;
+    }
+
+    let write_exponent = |buffer: &mut Vec<u8>, exponent: i32| {
+        // JUCE's writeExponentDigits: for a three-digit exponent, exactly three digits
+        let abs = exponent.unsigned_abs();
+        buffer.push(b'0' + (abs / 100) as u8);
+        buffer.push(b'0' + ((abs / 10) % 10) as u8);
+        buffer.push(b'0' + (abs % 10) as u8);
+    };
+
+    match bytes.get(i) {
+        Some(b'e' | b'E') => {
+            buffer.push(b'e');
+            let mut j = i + 1;
+            let mut exponent_positive = true;
+            match bytes.get(j) {
+                Some(b'-') => {
+                    exponent_positive = false;
+                    j += 1;
+                }
+                Some(b'+') => j += 1,
+                _ => {}
+            }
+            let mut exponent: i32 = 0;
+            while let Some(&c) = bytes.get(j) {
+                if !c.is_ascii_digit() {
+                    break;
+                }
+                j += 1;
+                let digit = i32::from(c - b'0');
+                if digit != 0 || exponent != 0 {
+                    exponent = exponent.saturating_mul(10).saturating_add(digit);
+                }
+            }
+            exponent = extra_exponent + if exponent_positive { exponent } else { -exponent };
+            if exponent < 0 {
+                // std::numeric_limits<double>::min_exponent10 - 1
+                if exponent < -308 {
+                    return if negative { -0.0 } else { 0.0 };
+                }
+                buffer.push(b'-');
+                exponent = -exponent;
+            } else if exponent > 309 {
+                // std::numeric_limits<double>::max_exponent10 + 1
+                return if negative { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            write_exponent(&mut buffer, exponent);
+        }
+        _ if extra_exponent > 0 => {
+            buffer.push(b'e');
+            write_exponent(&mut buffer, extra_exponent);
+        }
+        _ => {}
+    }
+
+    match std::str::from_utf8(&buffer) {
+        Ok(text) => text.parse::<f64>().unwrap_or(if negative { -0.0 } else { 0.0 }),
+        Err(_) => 0.0,
+    }
+}
+
+/// `serialiseDouble` (the double `toString` handler): outside [1e-5, 1e6) it goes through the
+/// 15-digit scientific form, an exactly-integral value prints with one decimal, and anything
+/// else gets a magnitude-dependent number of decimal places - every form then has its trailing
+/// zeros (and a bare dot) trimmed by `reduceLengthOfFloatString`.
+fn serialise_double(input: f64) -> String {
+    if input.is_nan() {
+        return "nan".to_owned();
+    }
+    if input.is_infinite() {
+        return if input < 0.0 { "-inf" } else { "inf" }.to_owned();
+    }
+    let abs_input = input.abs();
+    if abs_input >= 1.0e6 || abs_input <= 1.0e-5 {
+        return reduce_length_of_float_string(&ostream_scientific(input, 15));
+    }
+    let int_input = input as i32;
+    if int_input as f64 == input {
+        return reduce_length_of_float_string(&format!("{input:.1}"));
+    }
+    let places = if abs_input < 1.0 {
+        if abs_input >= 1.0e-3 {
+            if abs_input >= 1.0e-1 { 16 } else if abs_input >= 1.0e-2 { 17 } else { 18 }
+        } else if abs_input >= 1.0e-4 {
+            19
+        } else {
+            20
+        }
+    } else if abs_input < 1.0e3 {
+        if abs_input < 1.0e1 { 15 } else if abs_input < 1.0e2 { 14 } else { 13 }
+    } else if abs_input < 1.0e4 {
+        12
+    } else if abs_input < 1.0e5 {
+        11
+    } else {
+        10
+    };
+    reduce_length_of_float_string(&format!("{input:.places$}"))
+}
+
+/// JUCE `String (double, places, true)`: an iostream scientific rendering - one digit, a point,
+/// `places` digits, then `e`, a sign and at least two exponent digits. Rust's LowerExp omits the
+/// sign and the zero pad, so the exponent is rebuilt here.
+fn ostream_scientific(input: f64, places: usize) -> String {
+    let rendered = format!("{input:.places$e}");
+    match rendered.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let exponent: i32 = exponent.parse().unwrap_or(0);
+            format!("{mantissa}e{}{:02}", if exponent < 0 { "-" } else { "+" }, exponent.abs())
+        }
+        None => rendered,
+    }
+}
+
+/// JUCE `reduceLengthOfFloatString`: scanning from the end, trailing zeros (keeping one after a
+/// point) and leading zeros in an exponent are cut; a cut exponent that was all zeros vanishes
+/// with its `e`. Byte-index port - its inputs are iostream number renderings, pure ASCII.
+fn reduce_length_of_float_string(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let end = bytes.len();
+    let mut trim_start = end;
+    let mut trim_end = end;
+    let mut exp_trim_start = end;
+    let mut exp_trim_end = end;
+    let mut current = 0u8;
+    let mut c = end as i32 - 1;
+    while c > 0 {
+        let idx = c as usize;
+        current = bytes[idx];
+        if current == b'0' && idx + 1 == trim_start {
+            trim_start -= 1;
+        } else if current == b'.' {
+            if trim_start == idx + 1 && trim_start != end && bytes[trim_start] == b'0' {
+                trim_start += 1;
+            }
+            break;
+        } else if current == b'e' || current == b'E' {
+            let mut c_next = idx + 1;
+            if c_next != end {
+                if bytes[c_next] == b'-' {
+                    c_next += 1;
+                }
+                exp_trim_start = c_next;
+                if c_next != end && bytes[c_next] == b'+' {
+                    c_next += 1;
+                }
+                exp_trim_end = c_next;
+            }
+            while c_next != end && bytes[c_next] == b'0' {
+                c_next += 1;
+                exp_trim_end = c_next;
+            }
+            if exp_trim_end == end {
+                exp_trim_start = idx;
+            }
+            trim_start = idx;
+            trim_end = idx;
+        }
+        c -= 1;
+    }
+    if (trim_start != trim_end && current == b'.') || exp_trim_start != exp_trim_end {
+        if trim_start == trim_end {
+            return format!("{}{}", &input[..exp_trim_start], &input[exp_trim_end..]);
+        }
+        if exp_trim_start == exp_trim_end {
+            return format!("{}{}", &input[..trim_start], &input[trim_end..]);
+        }
+        if trim_end == exp_trim_start {
+            return format!("{}{}", &input[..trim_start], &input[exp_trim_end..]);
+        }
+        return format!("{}{}{}", &input[..trim_start], &input[trim_end..exp_trim_start], &input[exp_trim_end..]);
+    }
+    input.to_owned()
+}
+
+/// `MemoryBlock::toBase64Encoding`: `"<size>."` followed by the unpadded base64 of the block
+/// (six bits at a time, MSB first, the tail zero-padded).
+fn juce_memory_block_base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let num_chars = ((data.len() << 3) + 5) / 6;
+    let mut out = String::with_capacity(data.len() + 8);
+    out.push_str(&data.len().to_string());
+    out.push('.');
+    let mut acc: u32 = 0;
+    let mut nbits: u32 = 0;
+    let mut produced = 0;
+    let mut next = data.iter();
+    while produced < num_chars {
+        if nbits < 6 {
+            acc = (acc << 8) | u32::from(*next.next().unwrap_or(&0));
+            nbits += 8;
+        }
+        nbits -= 6;
+        out.push(TABLE[((acc >> nbits) & 0x3f) as usize] as char);
+        acc &= (1u32 << nbits) - 1;
+        produced += 1;
+    }
+    out
 }
 
 impl From<bool> for Value {
@@ -668,6 +1081,140 @@ mod tests {
             Tree::decode(&tree.encode()).unwrap().properties().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             ["a", "b"]
         );
+    }
+
+    #[test]
+    fn the_juce_conversions_answer_for_every_type() {
+        // the VariantType handlers (juce_Variant.cpp): toInt / toInt64 / toDouble / toBool / toString
+        let cases: [(Value, i32, i64, f64, bool, &str); 13] = [
+            (Value::Void, 0, 0, 0.0, false, ""),
+            (Value::Undefined, 0, 0, 0.0, false, "undefined"),
+            (Value::Bool(true), 1, 1, 1.0, true, "1"),
+            (Value::Bool(false), 0, 0, 0.0, false, "0"),
+            (Value::Int(-42), -42, -42, -42.0, true, "-42"),
+            (Value::Int(0), 0, 0, 0.0, false, "0"),
+            (Value::Int64(1 << 40), 0, 1 << 40, 1099511627776.0, true, "1099511627776"),
+            (Value::Double(3.9), 3, 3, 3.9, true, "3.9"),
+            (Value::Double(-3.9), -3, -3, -3.9, true, "-3.9"),
+            (Value::Double(0.0), 0, 0, 0.0, false, "0.0"),
+            (Value::String("hello".to_owned()), 0, 0, 0.0, false, "hello"),
+            (Value::Binary(vec![1, 2]), 0, 0, 0.0, false, "2.AQI"),
+            (Value::Array(vec![]), 0, 0, 0.0, true, "[Array]"),
+        ];
+        for (value, int, int64, double, boolean, string) in cases {
+            assert_eq!(value.to_int(), int, "to_int {value:?}");
+            assert_eq!(value.to_int64(), int64, "to_int64 {value:?}");
+            assert_eq!(value.to_double(), double, "to_double {value:?}");
+            assert_eq!(value.to_bool(), boolean, "to_bool {value:?}");
+            assert_eq!(value.to_string(), string, "to_string {value:?}");
+        }
+        // an int64 truncates into an int; a NaN double is neither 0.0 nor equal to anything
+        assert_eq!(Value::Int64(0x1_0000_0001).to_int(), 1);
+        assert!(Value::Double(f64::NAN).to_bool());
+        assert_eq!(Value::Double(f64::INFINITY).to_string(), "inf");
+    }
+
+    #[test]
+    fn the_juce_string_number_parses_follow_atoi_and_read_double_value() {
+        // String::getIntValue/getLargeIntValue on UTF-8 text are atoi/atoll; getDoubleValue is
+        // CharacterFunctions::readDoubleValue with its normalized buffer
+        let int = |s: &str| Value::String(s.to_owned()).to_int();
+        assert_eq!(int("12345678"), 12345678);
+        assert_eq!(int("-1234"), -1234);
+        assert_eq!(int("  \t+42x"), 42);
+        assert_eq!(int("3.9"), 3);
+        assert_eq!(int("0x10"), 0);
+        assert_eq!(int("abc"), 0);
+        assert_eq!(int(""), 0);
+        assert_eq!(int("-"), 0);
+
+        let long = |s: &str| Value::String(s.to_owned()).to_int64();
+        assert_eq!(long("12345678"), 12345678);
+        assert_eq!(long("-1234"), -1234);
+        assert_eq!(long("9223372036854775807"), i64::MAX);
+        assert_eq!(long("99999999999999999999999"), i64::MAX);
+        assert_eq!(long("-99999999999999999999999"), i64::MIN);
+
+        let double = |s: &str| Value::String(s.to_owned()).to_double();
+        assert_eq!(double("12345678"), 12345678.0);
+        assert_eq!(double("-1234"), -1234.0);
+        assert_eq!(double("1.5e3"), 1500.0);
+        assert_eq!(double("  .25"), 0.25);
+        assert_eq!(double("0.00123"), 0.00123);
+        assert_eq!(double("2.5e-2"), 0.025);
+        assert_eq!(double("1e999"), f64::INFINITY);
+        assert_eq!(double("-1e999"), f64::NEG_INFINITY);
+        assert_eq!(double("1e-999"), 0.0);
+        assert_eq!(double("inf"), f64::INFINITY);
+        assert_eq!(double("-INF"), f64::NEG_INFINITY);
+        assert_eq!(double("infinity"), f64::INFINITY);
+        assert!(double("nan").is_nan() && !double("nan").is_sign_negative());
+        assert!(double("-nan").is_nan() && !double("-nan").is_sign_negative());
+        assert_eq!(double("nonsense"), 0.0);
+        assert_eq!(double("ninety"), 0.0);
+        assert_eq!(double(""), 0.0);
+        assert_eq!(double("-0").to_bits(), (-0.0f64).to_bits());
+        // digits past the 18th significant figure fold into the exponent
+        assert_eq!(double("123456789012345678901234567890"), "123456789012345678e12".parse::<f64>().unwrap());
+        assert_eq!(double("1.23456789012345678901"), "1.23456789012345678".parse::<f64>().unwrap());
+    }
+
+    #[test]
+    fn the_juce_string_to_bool_reads_numbers_true_and_yes() {
+        let boolean = |s: &str| Value::String(s.to_owned()).to_bool();
+        assert!(boolean("1"));
+        assert!(boolean("2x"));
+        assert!(boolean("true"));
+        assert!(boolean("  TRUE "));
+        assert!(boolean("Yes"));
+        assert!(!boolean("0"));
+        assert!(!boolean("false"));
+        assert!(!boolean(""));
+        assert!(!boolean("no"));
+    }
+
+    #[test]
+    fn the_double_to_string_is_juces_serialise_double() {
+        // JUCE's own serialiseDouble expectations (juce_String.cpp's test table)
+        let text = |v: f64| Value::Double(v).to_string();
+        let cases: [(f64, &str); 20] = [
+            (364.0, "364.0"),
+            (1e7, "1.0e7"),
+            (12345678901.0, "1.2345678901e10"),
+            (1234567890123456.7, "1.234567890123457e15"),
+            (12345678.901234567, "1.234567890123457e7"),
+            (1234567.8901234567, "1.234567890123457e6"),
+            (123456.78901234567, "123456.7890123457"),
+            (12345.678901234567, "12345.67890123457"),
+            (1234.5678901234567, "1234.567890123457"),
+            (123.45678901234567, "123.4567890123457"),
+            (12.345678901234567, "12.34567890123457"),
+            (1.2345678901234567, "1.234567890123457"),
+            (0.12345678901234567, "0.1234567890123457"),
+            (0.012345678901234567, "0.01234567890123457"),
+            (0.0012345678901234567, "0.001234567890123457"),
+            (0.00012345678901234567, "0.0001234567890123457"),
+            (0.000012345678901234567, "0.00001234567890123457"),
+            (0.0000012345678901234567, "1.234567890123457e-6"),
+            (0.00000012345678901234567, "1.234567890123457e-7"),
+            (4.567, "4.567"),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(text(value), expected, "serialiseDouble({value})");
+            assert_eq!(text(-value), format!("-{expected}"), "serialiseDouble({})", -value);
+        }
+        assert_eq!(text(0.0), "0.0");
+        assert_eq!(text(-0.0), "-0.0");
+        assert_eq!(text(1.0), "1.0");
+    }
+
+    #[test]
+    fn the_binary_to_string_is_the_memory_block_base64() {
+        // MemoryBlock::toBase64Encoding: "<size>." then unpadded base64, six bits at a time
+        assert_eq!(Value::Binary(vec![]).to_string(), "0.");
+        assert_eq!(Value::Binary(b"hi".to_vec()).to_string(), "2.aGk");
+        assert_eq!(Value::Binary(vec![0xfb, 0xff]).to_string(), "2.+/8");
+        assert_eq!(Value::Binary(vec![0x61]).to_string(), "1.YQ");
     }
 
     #[test]

@@ -634,6 +634,16 @@ impl<P: HostedInstance> PluginInstrument<P> {
         self.plugin.parameter_value(index)
     }
 
+    /// `midiControlValue`: a MIDI control's last value (delegates to the controls' state).
+    pub fn midi_control_value(&self, index: i32) -> f32 {
+        self.midi_controls.value(index)
+    }
+
+    /// `followsChannelPorta`.
+    pub fn follows_channel_porta(&self) -> bool {
+        true
+    }
+
     pub fn flush_midi_controls(&mut self) {
         let mut events = Vec::new();
         self.midi_controls.flush(0, |bytes| events.push(bytes.to_vec()));
@@ -1156,6 +1166,11 @@ impl<P: HostedInstance> PluginEffect<P> {
             return;
         }
         self.plugin.set_parameter(index, value);
+    }
+
+    /// `midiControlValue`: a MIDI control's last value (delegates to the controls' state).
+    pub fn midi_control_value(&self, index: i32) -> f32 {
+        self.midi_controls.value(index)
     }
 }
 
@@ -1719,6 +1734,11 @@ impl RenderState {
         }
     }
 
+    /// `auxOutputCount`: every extra output while any of them plays elsewhere, else none.
+    pub fn aux_output_count(&self) -> i32 {
+        if self.any_aux { self.outs.len() as i32 } else { 0 }
+    }
+
     /// The track an extra output plays on, -1 when it plays on the channel's own insert or is off.
     pub fn aux_output_track(&self, k: usize) -> i32 {
         if k >= self.outs.len() || !self.route_active[k] {
@@ -2069,6 +2089,35 @@ mod tests {
 
     fn instrument(options: HostedOptions) -> PluginInstrument<Fake> {
         PluginInstrument::new(Fake::new(), options)
+    }
+
+    #[test]
+    fn midi_control_values_porta_and_aux_count_follow_the_wrappers() {
+        // PluginHost.h: midiControlValue delegates to the MIDI controls' state on both wrappers,
+        // followsChannelPorta is true, and auxOutputCount is outs.size() only while anyAux.
+        let mut inst = instrument(HostedOptions::default());
+        assert!(inst.follows_channel_porta());
+        // A non-MIDI parameter reads 0; a CC set through the controls reads back quantised.
+        assert_eq!(inst.midi_control_value(3), 0.0);
+        assert!(inst.set_parameter_from_ui(0x1000 + 7, 1.0)); // CC 7
+        assert_eq!(inst.midi_control_value(0x1000 + 7), 1.0);
+
+        let mut fx = PluginEffect::new(Fake::new(), true);
+        assert_eq!(fx.midi_control_value(0x1000 + 7), fx.midi_controls.value(0x1000 + 7));
+        fx.set_parameter(0x1000 + 7, 0.0);
+        assert_eq!(fx.midi_control_value(0x1000 + 7), 0.0);
+
+        let outs = vec![
+            OutputInfo { channel: 0, channels: 2, active_by_default: true },
+            OutputInfo { channel: 2, channels: 2, active_by_default: true },
+        ];
+        let mut state = RenderState::new(4, 4, outs, None);
+        assert_eq!(state.aux_output_count(), 0); // no aux yet: anyAux false
+        state.configure(&[OutputRoute::default(), OutputRoute { offset: 2, active: None }], false, 5);
+        assert!(state.any_aux);
+        assert_eq!(state.aux_output_count(), 2);
+        state.configure(&[OutputRoute::default(), OutputRoute::default()], false, 5);
+        assert_eq!(state.aux_output_count(), 0);
     }
 
     #[test]

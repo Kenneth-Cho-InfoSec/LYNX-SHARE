@@ -67,6 +67,45 @@ pub fn wav_copy_target(samples: &Path, source_file_name: &str, exists: impl Fn(&
     nonexistent_child(samples, file_names::without_extension(source_file_name), ".wav", exists)
 }
 
+/// `core/OggVorbis.cpp isOggWav`: RIFF/WAVE whose fmt chunk carries one of FL's Ogg Vorbis format tags
+/// (0x674F..0x6751). Only RIFF (not RF64 / RIFX), as the C++ reads it.
+fn is_ogg_wav(head: &[u8]) -> bool {
+    if head.len() < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= head.len() {
+        let chunk = u32::from_le_bytes([head[pos + 4], head[pos + 5], head[pos + 6], head[pos + 7]]) as usize;
+        if &head[pos..pos + 4] == b"fmt " {
+            if pos + 10 > head.len() {
+                return false;
+            }
+            let tag = u16::from_le_bytes([head[pos + 8], head[pos + 9]]);
+            return tag == 0x674F || tag == 0x6750 || tag == 0x6751;
+        }
+        pos += 8 + chunk + (chunk & 1);
+    }
+    false
+}
+
+/// `core/AlsExport.cpp alsSampleNeedsWav` (via `AlsExportDialog.cpp needsWavForLive`): true when Live cannot
+/// read a sample as it is and it must be written as a plain WAV first. Live picks the decoder by extension,
+/// so a mismatch between name and content (raw Ogg named .wav, Ogg-in-WAV, a WAV named .ogg, WavPack, ...)
+/// needs conversion. `extension` is without the dot in C++ but a leading dot and any case are stripped here
+/// exactly as there; `head` is the start of the file (4 KB is plenty; empty never passes as WAV).
+pub fn sample_needs_wav(extension: &str, head: &[u8]) -> bool {
+    let ext: String = extension.chars().filter(|&c| c != '.').map(|c| c.to_ascii_lowercase()).collect();
+    let starts = |magic: &[u8], at: usize| head.len() >= at + magic.len() && &head[at..at + magic.len()] == magic;
+    let ogg = starts(b"OggS", 0);
+    let riff_wave = (starts(b"RIFF", 0) || starts(b"RF64", 0)) && starts(b"WAVE", 8);
+    match ext.as_str() {
+        "wav" | "wave" => !riff_wave || is_ogg_wav(head),
+        "ogg" => !ogg && riff_wave,
+        "aif" | "aiff" | "flac" | "mp3" => ogg || riff_wave,
+        _ => true,
+    }
+}
+
 /// `losslessFlacOf`'s integer sample: 32-bit left-justified, rounded. An over is refused before it.
 pub fn flac_sample_int(sample: f32) -> i32 {
     ((sample as f64) * 2_147_483_648.0).round() as i32
@@ -212,6 +251,53 @@ mod tests {
         assert_eq!(copy_target(samples, "snare.wav", 1, sizes), Path::new("/p/Samples/Imported/snare1.wav"));
         // nothing there: its own name
         assert_eq!(copy_target(samples, "hat.wav", 10, sizes), Path::new("/p/Samples/Imported/hat.wav"));
+    }
+
+    // tests/AlsImport175aTests.inc als182b: the content must match the name Live decodes by
+    #[test]
+    fn als182b_a_sample_whose_content_mismatches_its_name_needs_a_wav() {
+        let raw_ogg: &[u8] = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x91A\xf2!\x01\x1e\x01vorbis";
+        let pcm_wav: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00";
+        let float_wav: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x02\x00";
+        let ogg_in_wav: &[u8] = b"RIFF\x1e\x00\x00\x00WAVEfmt \x02\x00\x00\x00\x4f\x67";
+        let flac: &[u8] = b"fLaC\x00\x00\x00\x22";
+
+        // the case Live crashed on: an Ogg stream named .wav (any case / leading dot)
+        assert!(sample_needs_wav("wav", raw_ogg));
+        assert!(sample_needs_wav(".WAV", raw_ogg));
+        // Ogg inside RIFF/WAVE and WavPack convert; plain PCM / float WAVs do not
+        assert!(sample_needs_wav("wav", ogg_in_wav));
+        assert!(sample_needs_wav("wv", raw_ogg));
+        assert!(!sample_needs_wav("wav", pcm_wav));
+        assert!(!sample_needs_wav("wav", float_wav));
+        // types Live reads: kept when the content is what the name says
+        assert!(!sample_needs_wav("ogg", raw_ogg));
+        assert!(!sample_needs_wav("flac", flac));
+        assert!(sample_needs_wav("flac", raw_ogg));
+        assert!(sample_needs_wav("ogg", pcm_wav));
+        // an empty .wav is never passed through as a WAV
+        assert!(sample_needs_wav("wav", &[]));
+
+        // edges from alsSampleNeedsWav's branches
+        assert!(!sample_needs_wav("wave", pcm_wav));
+        assert!(sample_needs_wav("aif", pcm_wav)); // a WAV named .aif: content is not what the name says
+        assert!(!sample_needs_wav("aiff", b"FORM\x00\x00\x00\x00AIFF"));
+        assert!(sample_needs_wav("mp3", raw_ogg));
+        assert!(!sample_needs_wav("mp3", b"ID3\x03\x00"));
+        assert!(sample_needs_wav("", pcm_wav)); // no extension: every other type LYNX decodes
+        assert!(!sample_needs_wav("..WaV..", pcm_wav)); // dots stripped, case folded: a plain WAV
+        // RF64 counts as RIFF/WAVE in alsSampleNeedsWav (though not in isOggWav): a plain WAV, no conversion
+        assert!(!sample_needs_wav("wav", b"RF64\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00"));
+        // Ogg-in-WAV behind a junk chunk, tags 0x6750 / 0x6751 too; PCM tag stays
+        let mut junk_ogg = b"RIFF\x00\x00\x00\x00WAVEJUNK\x03\x00\x00\x00abc\x00fmt \x02\x00\x00\x00\x50\x67".to_vec();
+        assert!(sample_needs_wav("wav", &junk_ogg));
+        let ogg_wav_51: &[u8] = b"RIFF\x1e\x00\x00\x00WAVEfmt \x02\x00\x00\x00\x51\x67";
+        assert!(sample_needs_wav("wav", ogg_wav_51));
+        // a truncated fmt chunk (fewer than 10 bytes from its start) is not Ogg-in-WAV
+        assert!(!sample_needs_wav("wav", b"RIFF\x1e\x00\x00\x00WAVEfmt \x02"));
+        // a short head that only just starts RIFF/WAVE
+        assert!(sample_needs_wav("ogg", b"RIFF"));
+        assert!(!sample_needs_wav("flac", b"fLa"));
     }
 
     // AlsExportDialog.cpp `losslessFlacOf`: the integer samples

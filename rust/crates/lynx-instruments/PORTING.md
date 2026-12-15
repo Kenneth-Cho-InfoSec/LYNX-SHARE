@@ -123,9 +123,25 @@ its transposition, not its speed) and `slideTo` are ported too, against
 *unquantized* (steps straight from the beat knob, `SynthInstrument::glide`),
 pinned against `tests.cpp`'s `synth_porta_glides_and_am_modulates`.
 Remaining: the sampler's FL native / FL-volume voices (they need the `flvp`
-articulators of `lynx-dsp-e`, so they stay a boundary) and the host's stepped
+articulators of `lynx-dsp-e`, so they stay a boundary), the host's stepped
 slides, the synth's SIMD lanes (documented same samples), and the exotic
-engines above. The audio-clip volume/pan envelope lane (`setNextClipEnvelope` /
+engines above. The audio-clip
+volume/pan envelope lane (`setNextClipEnvelope` /
 `setClipEnvelopes`, 16-sample ramps) and the clip stretch lane
 (`setNextClipStretch`, the file read `stretch` times slower, compensated in
-keep-pitch mode) are ported in `src/sampler.rs`.
+keep-pitch mode) are ported in `src/sampler.rs`. Also ported there: the
+pitch wheel (`pitchBend`/`bendMul`, unity for clips), sounding voices
+following the channel's live pitch (`setChannelPitchNow`, round 190ud,
+with the pre-first-call anchor of issue #375), `voiceProperty` (VFX
+pitch/pan/velocity/Mod X/Y while a note sounds),
+`longestVoiceSeconds`, and the play-position locator over the whole
+region (`playPosition`, `tests/Locator190wTests.inc`); a reversed voice
+now starts mirrored at the region's end, as C++ reads it. The FLM pad
+envelope (`flmPad`, round 190bs, against
+`tests/FlmImport190bsTests.inc`'s sampler law: attack/decay/sustain,
+Length and hold-lane release, Sample Start) and tempo-ratio following
+for warped samples (`setTempoRatio`, issue #187, with the round 190hq
+`setSongTempo` step when no renderer calls the hook) are ported too, as
+is slice playback (`SliceTable` + the note-on slice selection with the
+125-key table, issue #160; the Fruity Slicer configure reads its table
+from the plugin state through `fruity_slicer::configure_sampler`).

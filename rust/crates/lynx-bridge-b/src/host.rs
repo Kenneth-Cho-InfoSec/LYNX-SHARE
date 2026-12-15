@@ -64,6 +64,40 @@ impl WidgetPlugin {
     pub fn title(&self) -> &str {
         &self.title
     }
+
+    /// The window's close button (`SandboxWindow::closeButtonPressed`): it only hides the window,
+    /// the plugin keeps its editor and the window for the next show.
+    pub fn close_button_pressed(&mut self) {
+        if let Some(window) = self.window.as_mut() {
+            self.widget.close_button_pressed(&mut **window);
+        }
+    }
+
+    /// A key in the plugin's window (`SandboxWindow::keyPressed`, always consumed): `Some` is a key
+    /// the editor left unused, to forward to the parent as a `key` message ([`unused_key_message`]);
+    /// `None` was consumed here (Esc hides the window, an autorepeat of the held key is dropped).
+    /// Before the first show there is no window and no key arrives, so nothing is forwarded.
+    pub fn window_key_pressed(&mut self, key: lynx_bridge::parent::KeyPress) -> Option<lynx_bridge::parent::KeyPress> {
+        match self.window.as_mut() {
+            Some(window) => self.widget.key_pressed(&mut **window, key),
+            None => None,
+        }
+    }
+
+    /// `SandboxWindow::keyStateChanged`: once the held key is no longer down, the next press of it
+    /// is a new one (holding Space must not toggle playback on and off).
+    pub fn window_key_released(&mut self, still_down: bool) {
+        self.widget.key_state_changed(still_down);
+    }
+}
+
+/// The `key` message an unused key goes to the parent in (`SandboxWindow`'s `onUnusedKey`):
+/// `code`, `mods` and `char`, in that order (`KeyPress::from_message` reads them back).
+pub fn unused_key_message(key: &lynx_bridge::parent::KeyPress) -> wire::Tree {
+    wire::Tree::new("key")
+        .with("code", key.code)
+        .with("mods", key.mods)
+        .with("char", key.character as i32)
 }
 
 impl Drop for WidgetPlugin {
@@ -107,7 +141,10 @@ impl SandboxHost for EditorWidgetHost {
             .filter(|d| !d.name.is_empty())
             .map(|d| d.name)
             .unwrap_or_else(|| "Plugin".to_owned());
-        let (hosted, opened) = self.inner.open(request)?;
+        // SandboxSlot::open: a failed open with no error of its own is "the plugin failed to open"
+        let (hosted, opened) = self.inner.open(request).map_err(|error| {
+            if error.is_empty() { "the plugin failed to open".to_owned() } else { error }
+        })?;
         Ok((WidgetPlugin { hosted, widget: EditorWidget::default(), window: None, title }, opened))
     }
 
@@ -124,6 +161,10 @@ impl SandboxHost for EditorWidgetHost {
     }
 
     fn show_editor(&mut self, plugin: &mut WidgetPlugin, owner: i64, dpi_aware: bool, scale_dims: bool) {
+        // SandboxSlot::handle: showEditor with no editor behind it does nothing - no window is made
+        if !self.inner.has_editor(&plugin.hosted) {
+            return;
+        }
         // the plugin's own editor (created once by the adapter), then the window frame around it
         self.inner.show_editor(&mut plugin.hosted, owner, dpi_aware, scale_dims);
         if plugin.window.is_none() {
@@ -574,6 +615,138 @@ mod tests {
         let xml = description.to_xml_string();
         let request = OpenRequest { shm: "", description: &xml, sample_rate: 48000.0, block_size: 512, state: "" };
         assert_eq!(widget_host.open(request).err().as_deref(), Some("the plugin failed to open"));
+    }
+
+    #[test]
+    fn an_empty_open_error_becomes_the_plugin_failed_to_open() {
+        // SandboxSlot::open: fail (error.isEmpty() ? "the plugin failed to open" : error)
+        use lynx_bridge::plugin_host::{AudioPluginInstance, PluginFormat};
+
+        struct SilentFormat;
+        impl PluginFormat for SilentFormat {
+            fn name(&self) -> &str { "Fake" }
+            fn find_all_types_for_file(&self, _f: &str, _found: &mut Vec<Description>) {}
+            fn create_plugin_instance(&self, _d: &Description, _r: f64, _b: i32) -> Result<Box<dyn AudioPluginInstance>, String> {
+                Err(String::new())
+            }
+        }
+
+        let mut host = lynx_bridge::plugin_host::PluginHost::new();
+        host.add_format(Box::new(SilentFormat));
+        let mut widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), || -> Box<dyn EditorHost> {
+            panic!("a failed open must not make a window")
+        });
+        let description = Description { name: "Synth".into(), plugin_format_name: "Fake".into(), file_or_identifier: "/x.dll".into(), ..Default::default() };
+        let xml = description.to_xml_string();
+        let request = OpenRequest { shm: "", description: &xml, sample_rate: 48000.0, block_size: 512, state: "" };
+        assert_eq!(widget_host.open(request).err().as_deref(), Some("the plugin failed to open"));
+    }
+
+    #[test]
+    fn show_editor_makes_no_window_for_a_plugin_without_an_editor() {
+        // SandboxSlot::handle: `showEditor && plugin != nullptr && plugin->hasEditor()`
+        use lynx_bridge::audio::{AudioBuffer, TimedParam};
+        use lynx_bridge::child::ParamInfo;
+        use lynx_bridge::plugin_host::{AudioPluginInstance, PluginFormat};
+        use lynx_bridge::remote::ChannelSet;
+        use lynx_bridge::shared::{Midi, PositionInfo};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct NoEditor;
+        impl PluginFormat for NoEditor {
+            fn name(&self) -> &str { "Fake" }
+            fn find_all_types_for_file(&self, _f: &str, _found: &mut Vec<Description>) {}
+            fn create_plugin_instance(&self, _d: &Description, _r: f64, _b: i32) -> Result<Box<dyn AudioPluginInstance>, String> {
+                struct Inst;
+                impl AudioPluginInstance for Inst {
+                    fn prepare_to_play(&mut self, _: f64, _: i32) {}
+                    fn release_resources(&mut self) {}
+                    fn process_block(&mut self, _: &mut AudioBuffer<'_>, _: &mut Vec<Midi>, _: &[TimedParam]) {}
+                    fn get_state_information(&self) -> Vec<u8> { Vec::new() }
+                    fn set_state_information(&mut self, _: &[u8]) {}
+                    fn get_latency_samples(&self) -> i32 { 0 }
+                    fn set_latency_samples(&mut self, _: i32) {}
+                    fn get_tail_length_seconds(&self) -> f64 { 0.0 }
+                    fn accepts_midi(&self) -> bool { false }
+                    fn produces_midi(&self) -> bool { false }
+                    fn total_num_input_channels(&self) -> i32 { 2 }
+                    fn total_num_output_channels(&self) -> i32 { 2 }
+                    fn parameter_count(&self) -> usize { 0 }
+                    fn parameter_info(&self, _i: usize) -> Option<ParamInfo> { None }
+                    fn set_parameter(&mut self, _: usize, _: f32) {}
+                    fn has_editor(&self) -> bool { false }
+                    fn create_editor(&mut self) -> Option<Box<dyn lynx_bridge::plugin_host::PluginEditor>> { None }
+                    fn buses_layout(&self) -> BusLayout { BusLayout { inputs: vec![ChannelSet::canonical(2)], outputs: vec![ChannelSet::canonical(2)] } }
+                    fn set_buses_layout(&mut self, _l: &BusLayout) -> bool { true }
+                    fn is_buses_layout_supported(&self, _l: &BusLayout) -> bool { true }
+                    fn enable_all_buses(&mut self) {}
+                    fn set_non_realtime(&mut self, _: bool) {}
+                    fn reset(&mut self) {}
+                    fn set_play_head(&mut self, _: Option<&PositionInfo>) {}
+                }
+                Ok(Box::new(Inst))
+            }
+        }
+
+        let windows = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&windows);
+        let mut host = lynx_bridge::plugin_host::PluginHost::new();
+        host.add_format(Box::new(NoEditor));
+        let mut widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            Box::new(FakeEditorHost::working()) as Box<dyn EditorHost>
+        });
+        let description = Description { name: "Synth".into(), plugin_format_name: "Fake".into(), file_or_identifier: "/x.dll".into(), ..Default::default() };
+        let xml = description.to_xml_string();
+        let request = OpenRequest { shm: "", description: &xml, sample_rate: 48000.0, block_size: 512, state: "" };
+        let (mut plugin, _) = widget_host.open(request).unwrap();
+        widget_host.show_editor(&mut plugin, 99, true, false);
+        assert_eq!(windows.load(Ordering::Acquire), 0);
+        assert!(!plugin.widget.created && !plugin.widget.visible && plugin.window.is_none());
+    }
+
+    #[test]
+    fn the_window_close_button_hides_and_unused_keys_are_forwarded() {
+        // SandboxWindow: closeButtonPressed hides (the window stays), keyPressed always consumed -
+        // Esc hides, an autorepeat of the held key is dropped, the rest goes to the parent as `key`
+        use lynx_bridge::parent::KeyPress;
+
+        let mut host = lynx_bridge::plugin_host::PluginHost::new();
+        host.add_format(Box::new(PipeFmt));
+        let mut widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), || Box::new(FakeEditorHost::working()));
+        let description = Description { name: "Synth".into(), plugin_format_name: "Fake".into(), file_or_identifier: "/x.dll".into(), ..Default::default() };
+        let xml = description.to_xml_string();
+        let request = OpenRequest { shm: "", description: &xml, sample_rate: 48000.0, block_size: 512, state: "" };
+        let (mut plugin, _) = widget_host.open(request).unwrap();
+        let space = KeyPress { code: 32, mods: 1, character: 32 };
+        // no window yet: nothing to press, nothing crashes
+        assert_eq!(plugin.window_key_pressed(space), None);
+        plugin.close_button_pressed();
+
+        widget_host.show_editor(&mut plugin, 7, true, false);
+        assert!(plugin.widget.created && plugin.widget.visible);
+        // Space: forwarded once, then held (autorepeat), then new again after it is released
+        assert_eq!(plugin.window_key_pressed(space), Some(space));
+        assert_eq!(plugin.window_key_pressed(space), None);
+        plugin.window_key_released(false);
+        assert_eq!(plugin.window_key_pressed(space), Some(space));
+        // the forwarded message is the C++ `key` tree, in code / mods / char order
+        let message = unused_key_message(&space);
+        assert_eq!(message.kind, "key");
+        assert_eq!(message.properties().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["code", "mods", "char"]);
+        assert_eq!(message.get_int("code"), Some(32));
+        assert_eq!(message.get_int("mods"), Some(1));
+        assert_eq!(message.get_int("char"), Some(32));
+        assert_eq!(lynx_bridge::parent::KeyPress::from_message(&tree_to_message(&message).unwrap()), Some(space));
+        // Esc hides like the close button; the window itself is kept either way
+        let escape = KeyPress { code: 27, mods: 0, character: 27 };
+        assert_eq!(plugin.window_key_pressed(escape), None);
+        assert!(!plugin.widget.visible && plugin.widget.created && plugin.window.is_some());
+        widget_host.show_editor(&mut plugin, 7, true, false);
+        assert!(plugin.widget.visible);
+        plugin.close_button_pressed();
+        assert!(!plugin.widget.visible && plugin.widget.created && plugin.window.is_some());
     }
 
     /// A fake format for the whole-plugin pipe tests: one stereo instance with an editor.

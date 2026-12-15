@@ -5,9 +5,11 @@
 //! laws) and the plugin-level `Patch` (`build_patch` / `apply_fl_param`),
 //! plus `harmor_fallbacks` for a plain saved state.
 //!
-//! Not ported: the effects rack in the patch (distortion/chorus/delay/
-//! reverb/compressor processing — `build_patch` mirrors the empty-compState
-//! path: a compressor preset reads as not available) and resynthesis planes:
+//! The effects rack is prepared from the state (distortion / chorus / delay /
+//! reverb / compressor through `crate::harmless_fx::HarmorRack`, the port of
+//! `hlfx::HarmorRack`) and kept on the patch when any unit is on, as the C++
+//! keeps its `FxHook`; `build_patch` passes an empty compressor state, as
+//! the C++ default does. Not ported: resynthesis planes:
 //! a resynthesis-mode image reports the sample-not-found fallback and the
 //! part plays its timbres, because `analyseResynthesis` needs FL's
 //! `FlResampler`, which is not in this crate. The voice `Record`/`Engine`
@@ -1751,7 +1753,7 @@ fn apply_xyz_coef(p: &mut Part, s: &StateData, fs: f64, b: i32) {
 // ---------------------------------------------------------------------------------------------------------------
 // Plugin-level patch: both parts plus the global settings
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Patch {
     pub fs: f64,
     pub bpm: f64,
@@ -1777,6 +1779,9 @@ pub struct Patch {
     pub act_count: i32,
     pub declick: Vec<f32>,
     pub fallbacks: Vec<String>,
+    /// the prepared effects rack (C++ `Patch::rack`, a shared `FxHook`):
+    /// present only when at least one unit is on
+    pub rack: Option<std::sync::Arc<std::sync::Mutex<crate::harmless_fx::HarmorRack>>>,
 }
 
 impl Default for Patch {
@@ -1794,6 +1799,7 @@ impl Default for Patch {
             act_count: 0,
             declick: Vec::new(),
             fallbacks: Vec::new(),
+            rack: None,
         }
     }
 }
@@ -1822,11 +1828,18 @@ pub fn apply_fl_param(patch: &mut Patch, k: i32, raw: i32) {
     fl.knob = (fl.lo + raw as f64 * 0.0001220703125 * fl.span) as f32 as f64;
 }
 
-/// Build the plugin patch from a parsed state (C++ `buildPatch` without a
-/// compressor state or the effects rack: `engine_rev` is the channel's
-/// revision, 1 by default). A compressor preset therefore reads as not
-/// available, exactly as the C++ does with an empty compressor state.
+/// Build the plugin patch from a parsed state (C++ `buildPatch` with an
+/// empty compressor state: `engine_rev` is the channel's revision, 1 by
+/// default). A compressor preset therefore reads as not available, exactly
+/// as the C++ does with an empty compressor state.
 pub fn build_patch(s: &StateData, fs: f64, bpm: f64, engine_rev: i32) -> Patch {
+    build_patch_with_comp(s, fs, bpm, engine_rev, &[])
+}
+
+/// `buildPatch` with the channel's compressor state (the Maximus preset
+/// bytes the rack loads when global misc +52 selects one, with globals
+/// 49–52 written into its parameters 5, 8, 21 and 34 first).
+pub fn build_patch_with_comp(s: &StateData, fs: f64, bpm: f64, engine_rev: i32, comp_state: &[u8]) -> Patch {
     let mut patch = Patch { fs, bpm, ..Patch::default() };
     let cr = s.gi(24);
     patch.b = ((rndi(cr as f64 * 0.01 * 0.001 * fs * 0.25) as i32) * 4).max(4);
@@ -1906,8 +1919,37 @@ pub fn build_patch(s: &StateData, fs: f64, bpm: f64, engine_rev: i32) -> Patch {
             }
         }
     }
-    if s.gi(52) > 0 {
-        patch.fallbacks.push(format!("compressor preset {} not available (off)", s.gi(52)));
+    // the effects rack (REA_rodada38): distortion, chorus, delay, reverb,
+    // compressor in the state's order; kept only when a unit is on
+    {
+        use crate::harmless_fx::{make_maximus_preset, with_maximus_params, HarmorRack, HarmorRackSettings};
+        let mut rs = HarmorRackSettings {
+            g: s.g,
+            order: s.order,
+            distortion: s.gi(48),
+            precision: patch.prec,
+            fs,
+            bpm,
+            comp: None,
+            comp_mix: 1000,
+        };
+        if s.gi(52) > 0 {
+            if !comp_state.is_empty() {
+                rs.comp = make_maximus_preset(&with_maximus_params(
+                    comp_state.to_vec(),
+                    &[(5, s.g[49]), (8, s.g[50]), (21, s.g[51]), (34, s.g[52])],
+                ));
+            }
+            rs.comp_mix = s.g[49];
+            if rs.comp.is_none() {
+                patch.fallbacks.push(format!("compressor preset {} not available (off)", s.gi(52)));
+            }
+        }
+        let mut rack = HarmorRack::new();
+        rack.prepare(&rs);
+        if rack.enabled() {
+            patch.rack = Some(std::sync::Arc::new(std::sync::Mutex::new(rack)));
+        }
     }
     patch
 }
@@ -2139,5 +2181,37 @@ mod tests {
         apply_fl_param(&mut patch, 386 + 64, 4096);
         let fl = &patch.parts[1].filt[1];
         assert!((fl.knob - f32d(fl.lo + 0.5 * fl.span)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rack_is_prepared_from_the_state_and_kept_only_when_on() {
+        // the default state has every rack unit off: no rack, no compressor fallback
+        let s = base_state();
+        let patch = build_patch(&s, 44100.0, 120.0, 1);
+        assert!(patch.rack.is_none());
+        // distortion type (global misc +48) turns the rack on
+        let mut s = base_state();
+        set_i32(&mut s.gmisc, 48, 1);
+        let patch = build_patch(&s, 44100.0, 120.0, 1);
+        let rack = patch.rack.as_ref().expect("rack kept when distortion is on");
+        assert!(rack.lock().unwrap().enabled());
+        // chorus (g[32]) and delay (g[39]) likewise
+        let mut s = base_state();
+        s.g[32] = 1;
+        assert!(build_patch(&s, 44100.0, 120.0, 1).rack.is_some());
+        let mut s = base_state();
+        s.g[39] = 1;
+        assert!(build_patch(&s, 44100.0, 120.0, 1).rack.is_some());
+        // a compressor preset with no usable state still reads as not available,
+        // and the rack stays absent when nothing else is on
+        let mut s = base_state();
+        set_i32(&mut s.gmisc, 52, 3);
+        let patch = build_patch_with_comp(&s, 44100.0, 120.0, 1, &[0u8; 600]);
+        assert!(patch.fallbacks.iter().any(|f| f == "compressor preset 3 not available (off)"));
+        assert!(patch.rack.is_none());
+        // and with no preset selected the compressor state is ignored entirely
+        let s = base_state();
+        let patch = build_patch_with_comp(&s, 44100.0, 120.0, 1, &[0u8; 600]);
+        assert!(!patch.fallbacks.iter().any(|f| f.contains("compressor")));
     }
 }

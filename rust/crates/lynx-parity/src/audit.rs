@@ -230,7 +230,7 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
             });
         }
         if ignore_attribute(&code_lines, index) {
-            let test = next_fn_name(&code_lines, index + 1).unwrap_or_else(|| "(unknown)".to_owned());
+            let test = next_fn_name(&code_lines, index).unwrap_or_else(|| "(unknown)".to_owned());
             findings.push(Finding {
                 kind: FindingKind::IgnoredTest,
                 severity: Severity::Medium,
@@ -329,9 +329,34 @@ fn contains_macro_call(line: &str, name: &str) -> bool {
 
 /// `#[ignore]` / `#[ignore = "why"]`, or `ignore` among the attribute arguments
 /// of a `#[cfg_attr(...)]` (which may span lines).
+/// `#[ignore]` with only whitespace between `#[` and the word, and the
+/// word at an identifier boundary: `#[ignore_something]` and
+/// `#[myignore]` are different (custom) attributes, not ignored tests.
+fn has_ignore_attribute(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'#' && bytes[index + 1] == b'[' {
+            let mut cursor = index + 2;
+            while bytes.get(cursor).is_some_and(|byte| byte.is_ascii_whitespace()) {
+                cursor += 1;
+            }
+            if line[cursor..].starts_with("ignore")
+                && !bytes.get(cursor + "ignore".len()).is_some_and(|byte| is_ident_byte(*byte))
+            {
+                return true;
+            }
+            index = cursor;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
 fn ignore_attribute(code_lines: &[&str], index: usize) -> bool {
     let line = code_lines[index];
-    if line.contains("#[ignore") {
+    if has_ignore_attribute(line) {
         return true;
     }
     if !line.contains("cfg_attr") {
@@ -1163,6 +1188,33 @@ fn another() {}
         assert!(ignored[0].detail.contains("slow_test"));
         assert!(ignored[1].detail.contains("another"));
         assert!(ignored.iter().all(|f| f.severity == Severity::Medium));
+    }
+
+    // Whitespace inside `#[ ... ]` is still the ignore attribute, and
+    // an attribute sharing the fn's line names that fn; lookalike
+    // custom attributes (`#[ignore_something]`, `#[ignored]`) are not.
+    #[test]
+    fn spaced_ignore_counts_but_lookalike_attributes_do_not() {
+        let report = audit(
+            r#"
+#[ ignore ]
+#[test]
+fn spaced() {}
+
+#[ignore_something]
+#[test]
+fn custom() {}
+
+#[ignored]
+fn also_custom() {}
+
+#[test] #[ignore] fn same_line() {}
+"#,
+        );
+        let ignored: Vec<_> = report.of_kind(FindingKind::IgnoredTest).collect();
+        assert_eq!(ignored.len(), 2, "{:?}", report.findings);
+        assert!(ignored[0].detail.contains("spaced"), "{:?}", ignored[0].detail);
+        assert!(ignored[1].detail.contains("same_line"), "{:?}", ignored[1].detail);
     }
 
     #[test]

@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 lynx-core = { workspace = true }
 lynx-core-d = { workspace = true }
+lynx-core-j = { workspace = true }
 lynx-dsp = { workspace = true }
 lynx-midi = { workspace = true }

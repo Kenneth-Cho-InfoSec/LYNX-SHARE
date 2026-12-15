@@ -140,8 +140,8 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   resynthesis path trimming, column interpolation goldens per interp curve, pixel/gain laws,
   loop setup modes, `ImagePos` modes, pitch-track sanity on a flat plane, zero-shift formant
   identity, WAV conversions per bit depth and stereo-mean mixing.
-- Remaining (in `harmor_patch`, see below): the voice `Record`/`Engine` render, the effects
-  rack in the patch, and resynthesis itself: `analyseResynthesis` needs FL's resampler
+- Remaining (in `harmor_patch`, see below): the voice `Record`/`Engine` render and
+  resynthesis itself (the rack derivation in the patch is done): `analyseResynthesis` needs FL's resampler
   (`FlResampler`, quality-6 windowed sinc — ported in `lynx-engine-d`, not a dependency of
   this crate) and the loader's Ogg/WavPack branches. `harmorUsesResynthesis` is ported
   (uses `parse_image`).
@@ -158,15 +158,22 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   chain with `firstF`/`b69`, phaser (incl. custom curves 209/210), prism table, pluck
   tables, harmonizer distance/mask, and the stored-image build — a resynthesis-mode
   image reports the sample-not-found fallback and plays its timbres, no `FlResampler`
-  here), and `Patch` (`build_patch` without a compressor state or rack: block size,
-  both-part gains and active parts, declick, note laws, `apply_fl_param`), plus
-  `harmor_fallbacks` for a plain saved state (`"state not usable"` when unreadable).
-- Tests (6): shape/phaser/mask/global-EQ table laws; a hand-built default part (ratio,
+  here), and `Patch` (block size, both-part gains and active parts, declick, note
+  laws, `apply_fl_param`, and the prepared effects rack: `build_patch_with_comp`
+  builds `HarmorRackSettings` from the state (order, distortion = GI(48),
+  precision, fs/bpm, the compressor preset via `make_maximus_preset` on
+  `with_maximus_params` with globals 49–52 → parameters 5/8/21/34), prepares the
+  rack and keeps it on the patch (`Option<Arc<Mutex<HarmorRack>>>`, the C++ shared
+  `FxHook`) only when a unit is on; `build_patch` passes an empty compressor
+  state, as the C++ default), plus `harmor_fallbacks` for a plain saved state
+  (`"state not usable"` when unreadable).
+- Tests (7): shape/phaser/mask/global-EQ table laws; a hand-built default part (ratio,
   timbre/local-EQ values, pluck/protection/clip tables, filter edges, chain defaults,
   declick); the fallback strings for unknown filter/resonance/clip/blend/phaser codes
   and an unavailable compressor preset; the module chain order with both parts enabled
   and the two-part gain law; the timbre blend modes; `apply_fl_param` for Mod X/Z and
-  both filter knobs.
+  both filter knobs; the rack derivation (absent when all units are off, kept for
+  distortion/chorus/delay, compressor fallback with an unusable comp state).
 
 ### `kepler` (Kepler.{h,cpp}, pure-logic surface)
 
@@ -218,20 +225,31 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   to today's image, both comment forms, Autogun's version ≥ 19 seed, the 13 articulators
   with unstaged ones reset to `default_articulator`, the 4 per-partial maps with the
   pre-version-5 Forced default, and the version < 6 log-axis resampling — the point-curve
-  evaluator's build/shape/`valueAt` laws ported for it, minus the engine-only sustain
-  weights), `ogun_links_velocity`, the raw accessors (`ogun_param` / `ogun_set_param`:
+  evaluator (`Evaluator`: build with the decay/loop/sus point shift, the segment shape
+  laws, the sustain-level weights, `valueAt`/`render`/`seqEval`/`isConstant`),
+  `ogun_links_velocity`, the raw accessors (`ogun_param` / `ogun_set_param`:
   indices 64/65 the delay switches after P, 53 the reverb's low byte, the state re-wrapped
-  with its version word kept), and `ogun_current_layout` (version < 14 rewritten in
-  version 14's layout, curves as version-3 records).
-- Not ported: `renderReference` (the inverse-FFT timbre engine and its Patch) and
-  `ogunFallbacks` beyond the state gate (its list is built by the Patch).
+  with its version word kept), `ogun_current_layout` (version < 14 rewritten in
+  version 14's layout, curves as version-3 records), and the derived Patch
+  (`build_patch`: the quality table, master/timbre/filter-knob laws incl. `mix32`
+  seeds, the 13 prepared articulators with their 513-point X/Y tables, the per-partial
+  maps with pattern/isqrt laws, the update span and `gnorm`, seed-3 phases via
+  `rand32f`, the EQ bands (`design_coef`), and the chorus / delay / reverb
+  coefficient derivations onto `plate_reverb::PlateReverb`) plus `ogun_fallbacks`
+  (the patch list at 44.1 kHz plus the Seed-2-random entry).
+- Not ported: `renderReference` (the inverse-FFT timbre engine and its voices; the
+  `Fft::init` tables serve only it, so the patch carries just `fft_n`) and the
+  Autogun Magic Dust stage.
 - Tests: stored + dynamic-Huffman inflate vectors and refusals; the version-18 state
   cases from `tests.cpp ogun_engine` (params 17/52, delay indices, truncation and
   version-13 refusals, link-velocity byte) and the set-param round trips; the
   `Sytrus288_190suTests.inc` old-version sweep (versions 0…9 usable, upgraded header and
   P-block/loader bytes, log-axis flag, idempotent current layout, cut-state passthrough,
   Autogun refusing v9, flat-vs-ramp Decay map resampling, loader-default articulators);
-  the version-word gate; curve-reader NaN and version-0 record rules.
+  the version-word gate; curve-reader NaN and version-0 record rules; and the Patch
+  laws (quality/qt bump, master incl. the Autogun quarter level, seed literals, each
+  fallback string, map transform/trim/pattern/isqrt/norm, X/Y tables, chorus tap
+  gains, delay offsets and wet law, reverb lines/wet/predelay sentinels).
 
 ### `sytrus` (SytrusEngine.{h,cpp}, pure-logic surface) + `sytrus_engine`
 
@@ -304,6 +322,13 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   note-on volume, reset), the noise-sequence jump (`lcg_jump`) and the block's
   assembly laws (`assign_noise_sequences`: reverse voice order, skipped finished
   voices; `idle_fast_path`: empty active list and over 2 s of silence).
+- Also ported there: the patch assembly (`Patch` / `parse_patch`: prepared arts
+  via `build_arts`, the three filter waveshaper tables (`build_shaper`, uni/bipolar
+  rasterisation through `Curve::map_value` with int16 clamping), and the operator
+  wavetables (`op_wave`) with their `rfft` spectra for band-limited non-plucked
+  operators, built only when the operator can sound or is plucked (cell routing
+  or op byte 0x826); `Cd` and `rfft` are now public). Test:
+  `parse_patch_builds_tables_spectra_and_shapers`.
 - Not ported: the rest of `Engine::Impl` (voice batch rendering, effect routing,
   the post chain's assembly) and the `Voice` filter-block calls; the state
   reader is `sytrus.rs`.
@@ -402,15 +427,20 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   mapping (`nativedata`) belongs with the front-end.
 - Toxic's built-in wave spectra 2…32 live inside FL's `Toxic Biohazard_x64.dll`; only the sine and the
   state's drawn spectra are available here, so states that select the others render empty (as the C++ does
-  when the DLL is absent). The SHA-256 check and the `locateBlock` fallback for other DLL builds are not
-  ported; `builtin_spectra` returns the sine only.
+  when the DLL is absent). **Update:** the DLL-bytes half is now ported in `toxic/mod.rs` — `sha256_hex`
+  (`core/Sha256.h`), `locate_block`/`DataBlock` (`core/DataLocator.h`), `WAVES_AT`/`WAVES_BLOCK` and
+  `builtin_spectra_from_dll` (whole-file SHA-256 for the exact build, located-block relocation for other
+  builds, chunk extraction through `toxic/wave_chunks.rs` generated from `core/ToxicWaves.inc`), and
+  `builtin_spectra(saved)` reads the file at `saved`. Still not ported: the `nativedata` path policy
+  (`isOwn`/`locate`/`isFlFile`) and LYNX's own spectra fallback (`ownSpectra`/`toxicHarmonic`), which
+  belong with the front-end; with no readable recognised DLL, `builtin_spectra` returns the sine only.
 
 ## Remaining engines
 
 Harmor (+ HarmorResynth), SytrusEngine's render, Kepler's engine render (needs the analysed DLL's
 tables; its pure-logic surface is done, see `kepler`), Slayer's engine render (needs the
 analysed DLL's tables; its pure-logic surface is done, see `slayer`), Ogun's engine render
-and Patch fallbacks (its state reader is done, see `ogun`). Each is thousands of C++
+(its state reader, derived Patch and fallbacks are done, see `ogun`). Each is thousands of C++
 lines; they are ported one per batch. Harmor (7 100 lines) also needs the 3 000-line shared FX rack and,
 through `HarmorResynth`, the x87-extended `FlResampler`, so it needs a dedicated multi-file batch.
 Its pure-logic surface, modulation core, image core and derived Part/Patch are done

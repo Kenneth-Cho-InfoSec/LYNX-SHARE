@@ -15,6 +15,7 @@ extension.
 | `src/core/WarpView.h` | `src/warp_view.rs` |
 | `src/core/ClipWarp.h` | `src/clip_warp.rs` |
 | `src/core/ClipSample.h` | `src/clip_sample.rs` (the warp switch stays in `clip_warp.rs`) |
+| FL stretch panel + TIME stem (`src/core/FlpImport.cpp`, stopgap like the ALS extension) | `src/clip_sample.rs`: `apply_fl_stretch_panel`, `apply_fl_stretch_time` |
 | `src/core/AutoWarp.h/.cpp` | `src/auto_warp.rs` |
 | `src/core/TempoDetect.h/.cpp` (onset curve and tempo detect) | `src/tempo_detect.rs` |
 | `src/core/WaveAnalysis.h/.cpp` | `src/wave_analysis.rs` |
@@ -35,7 +36,9 @@ extension.
 `GranularityTexture`, `FluctuationTexture`, `TransientResolution`, `TransientLoopMode`, `TransientEnvelope`,
 `ComplexProFormants` and `ComplexProEnvelope`. `src/als_warp_modes.rs` reads those fields from the ALS XML into
 `WarpModeSettings` and writes them back into an exported XML, keyed by sample path. It is a documented stopgap: it
-belongs in `lynx-formats` once that crate carries the fields (only `lynx-engine-g` may be edited here).
+belongs in `lynx-formats` once that crate carries the fields (only `lynx-engine-g` may be edited here). The same
+stopgap now carries the clip warp markers (`WarpMarkers` SecTime/BeatTime): `read_warp_markers`,
+`write_warp_markers` and `export_warp_points` (the C++ export's point list) in the same module.
 
 ## Skipped: already ported elsewhere
 
@@ -53,9 +56,10 @@ belongs in `lynx-formats` once that crate carries the fields (only `lynx-engine-
 `src/tests.rs` and `src/onset_bank.rs` hold the directly matching cases from `AudioEdit190stTests.inc`,
 `Warp190dbTests.inc`, `Warp190cgTests.inc`, `WarpModes190fmTests.inc`, `WaveAnalysisTests.inc`,
 `AlsImport175aTests.inc`, `Warp190ikTests.inc`, `WarpLive190gxTests.inc`, `LiveScr190drTests.inc`,
-`ClipEnv190giTests.inc` and `Als190ugTests.inc`.
+`ClipEnv190giTests.inc`, `Als190ugTests.inc`, `ClipPitch164Tests.inc` (the stretch-panel/TIME rows) and
+`BeatsLaw190gxTests.inc`.
 
-`cargo test -p lynx-engine-g`: 79 passed, 0 failed. (`Livefix190jdTests.inc`'s locator case is in
+`cargo test -p lynx-engine-g`: 88 passed, 0 failed. (`Livefix190jdTests.inc`'s locator case is in
 `src/gross_beat_locator.rs`; `Issue32Tests.inc`'s fit-to-tempo case is in `src/tempo_detect.rs`.)
 
 The Texture pitch readouts use a phasor recurrence instead of a trigonometric DFT per sample, so the grain test runs
@@ -64,12 +68,13 @@ about a minute in a debug build; it is one test, so the rest of the suite runs a
 
 ## Remaining work
 
-- `Warp190ikTests` not ported: the ALS/clip-view transposition tests (they need the warp-mode fields inside
-  `lynx-formats`), the render-ahead test (`RenderAhead`'s `RackRenderer` half is not ported: `lynx-engine` has only
-  the transport model) and the `issue187` tempo-ramp tests (`RackState` / `RackRenderer`, `tempofollow` and the song
-  renderer are not ported).
-- Render-ahead warp cases: not portable for the same reason (`render_ahead.rs` documents that the `RackRenderer` part
-  is left to that port).
+- `Warp190ikTests`: the ALS/clip-view transposition cases run through the `als_warp_modes` stopgap (read/apply/
+  write plus `export_als`), and the texture Classic-law and Beats-law cache keys are pinned in `src/tests.rs`.
+  Still blocked on `lynx-formats` carrying the fields natively: `warp190cg_als_keeps_signature_changes_loop_range_and_tempo_view`
+  (signature-change envelope, loop switch and tempo view in ALS import/export) and the native `als175a` warp-marker
+  import/export (the stopgap's `read_warp_markers`/`write_warp_markers` cover the quantized-markers round trip).
+- The render-ahead and `issue187` tempo-ramp warp cases run against `src/fake_rack.rs`'s transport model; the real
+  `RackState` / `RackRenderer` / song-renderer halves are not ported (`lynx-engine` has only the transport model).
 - `GrossBeat`: the pure-logic layer is ported (`src/gross_beat.rs`: state read/write, factory bank, envelope
   preparation and player, point editing, envelope files, the point clipboard, parameter mapping, slot names and
   MIDI slot selection), as are the DSP `Engine`, the `Effect` wrapper (`make`, `slot_from_fl`) and the MIDI-pick

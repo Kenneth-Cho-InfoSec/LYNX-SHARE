@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lynx_core::cowvector::CowVector;
 use lynx_core::preferences::is_backup_of as prefs_is_backup_of;
-use lynx_core::song::channel::InstrumentKind;
+use lynx_core::song::channel::{ChannelDef, InstrumentKind};
+use lynx_core::song::mixer::{EffectSlot, PatcherDoc};
 use lynx_core::song::song::Song;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,10 +199,12 @@ pub fn parse_session_marker(text: &str, out: &mut SessionMarker) -> bool {
     let Some(start) = value("start=").and_then(leading_i64) else {
         return false;
     };
+    // C++ writes startMs into `out` before the pid parse can throw: a marker with a good
+    // start but no usable pid still reports its start (with the default pid) on failure.
+    out.start_ms = start;
     let Some(pid) = value("pid=").and_then(leading_u64) else {
         return false;
     };
-    out.start_ms = start;
     out.pid = pid as u32;
     // C++: a missing or empty processStart is 0, but a present unparsable one throws (false,
     // with startMs/pid already written into out).
@@ -552,10 +556,25 @@ pub fn unused_recordings(recorded: &[String], referenced: &[String]) -> Vec<Stri
 }
 
 fn path_file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
+    // MissingFiles.cpp `pathFileName`: trailing separators go first ("dir/" names "dir")
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(at) => &trimmed[at + 1..],
+        None => trimmed,
+    }
 }
 
-fn plays_sample_file(kind: InstrumentKind) -> bool {
+/// Two spellings of the same path compare equal: lower-case, one kind of separator, no trailing
+/// separator (MissingFiles.cpp `pathKey`).
+fn path_key(path: &str) -> String {
+    let mut key: String = path.chars().map(|c| if c == '\\' || c == '/' { '/' } else { c.to_ascii_lowercase() }).collect();
+    while key.len() > 1 && key.ends_with('/') {
+        key.pop();
+    }
+    key
+}
+
+fn uses_channel_sample(kind: InstrumentKind) -> bool {
     matches!(
         kind,
         InstrumentKind::Sampler
@@ -564,34 +583,105 @@ fn plays_sample_file(kind: InstrumentKind) -> bool {
             | InstrumentKind::Wavetraveller
             | InstrumentKind::Fruityslicer
             | InstrumentKind::Slicex
+            | InstrumentKind::Threeosc
+            | InstrumentKind::Soundfont
     )
 }
 
-/// Every user sample file `song` references, once each, in project order.
-pub fn referenced_samples(song: &Song) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut add = |path: &str| {
-        if !path.is_empty() && !paths.iter().any(|p| p == path) {
-            paths.push(path.to_string());
+// The walk over every user sample of a song, also inside parallel branches and Patcher graphs
+// (any depth): MissingFiles.cpp `forEachSample`. Templates so one walk serves collecting the
+// paths (`referenced_samples`) and relinking them (`apply_relocations`).
+fn slot_samples(slot: &mut EffectSlot, f: &mut impl FnMut(&mut String)) {
+    f(&mut slot.sample_path);
+    for branch in &mut slot.branches {
+        for child in &mut branch.chain {
+            slot_samples(child, f);
         }
-    };
-    for ch in song.channels.iter() {
-        if !plays_sample_file(ch.instrument) {
-            continue;
+    }
+    doc_samples(&mut slot.patcher, f);
+}
+
+fn channel_samples(c: &mut ChannelDef, f: &mut impl FnMut(&mut String)) {
+    if uses_channel_sample(c.instrument) {
+        f(&mut c.sample_path);
+    }
+    if c.instrument != InstrumentKind::Flkeys {
+        for z in &mut c.zones {
+            f(&mut z.path);
         }
-        if ch.zones.is_empty() {
-            add(&ch.sample_path);
-        } else {
-            for z in &ch.zones {
-                add(&z.path);
+    }
+    for s in &mut c.stand_ins {
+        // Online Sessions' renders (round 168a)
+        f(&mut s.path);
+    }
+    for s in &mut c.freeze.stems {
+        // a frozen channel's audio (round 190ay)
+        f(&mut s.path);
+    }
+    // the Video Player's video (its path is inside FL's state, round 190rw)
+    if c.instrument == InstrumentKind::Videoplayer {
+        if let Some(mut vs) = lynx_core_j::video_player::read(c.plugin_state.vec()) {
+            if !vs.path.is_empty() {
+                let mut path = vs.path.clone();
+                f(&mut path);
+                if path != vs.path {
+                    vs.path = path;
+                    c.plugin_state = CowVector::from(lynx_core_j::video_player::write(&vs));
+                }
             }
         }
     }
-    for track in song.mixer.iter() {
-        for slot in track.effects.iter() {
-            add(&slot.sample_path);
+    doc_samples(&mut c.patcher, f);
+}
+
+fn doc_samples(doc: &mut PatcherDoc, f: &mut impl FnMut(&mut String)) {
+    for n in doc.nodes.edit() {
+        if n.generator {
+            channel_samples(&mut n.channel, f);
+        } else {
+            slot_samples(&mut n.effect, f);
+        }
+        for h in &mut n.bus_heads {
+            if let Some(head) = &mut h.head {
+                slot_samples(head, f);
+            }
         }
     }
+}
+
+fn for_each_sample(song: &mut Song, f: &mut impl FnMut(&mut String)) {
+    for c in song.channels.edit() {
+        channel_samples(c, f);
+    }
+    for t in &mut song.video_tracks {
+        // the video tracks' files (round 190rw)
+        for clip in &mut t.clips {
+            f(&mut clip.path);
+        }
+    }
+    for track in song.mixer.edit() {
+        for s in &mut track.stand_ins {
+            f(&mut s.path);
+        }
+        for slot in track.effects.edit() {
+            slot_samples(slot, f);
+        }
+    }
+}
+
+/// Every user sample file `song` references, once each (two spellings of one path are one
+/// entry), in project order: channels (sample-path instruments, zones, stand-ins, frozen
+/// audio, the Video Player's video, Patcher graphs), the video tracks' clips, then the mixer
+/// (stand-ins and effects, branches and Patchers included).
+pub fn referenced_samples(song: &Song) -> Vec<String> {
+    // the walk relinks as it goes (the Video Player's path): a copy keeps the caller's song
+    let mut copy = song.clone();
+    let mut paths: Vec<String> = Vec::new();
+    for_each_sample(&mut copy, &mut |path| {
+        if !path.is_empty() && !paths.iter().any(|p| path_key(p) == path_key(path)) {
+            paths.push(path.clone());
+        }
+    });
     paths
 }
 
@@ -617,28 +707,23 @@ pub fn package_plan(song: &Song, subfolder: &str) -> BTreeMap<String, String> {
     plan
 }
 
-/// Applies `moves` to every sample reference; returns how many references changed.
+/// Applies `moves` to every sample reference (original path -> found path, case and separators
+/// ignored), also inside Patchers, branches, stand-ins, frozen audio and the video tracks;
+/// returns how many references changed.
 pub fn apply_relocations(song: &mut Song, moves: &BTreeMap<String, String>) -> i32 {
+    let by_key: BTreeMap<String, String> = moves.iter().map(|(from, to)| (path_key(from), to.clone())).collect();
     let mut changed = 0;
-    let mut relocate = |path: &mut String| {
-        if let Some(to) = moves.get(path) {
-            if to != path {
+    for_each_sample(song, &mut |path| {
+        if path.is_empty() {
+            return;
+        }
+        if let Some(to) = by_key.get(&path_key(path)) {
+            if *to != *path {
                 *path = to.clone();
                 changed += 1;
             }
         }
-    };
-    for ch in song.channels.edit() {
-        relocate(&mut ch.sample_path);
-        for z in &mut ch.zones {
-            relocate(&mut z.path);
-        }
-    }
-    for track in song.mixer.edit() {
-        for slot in track.effects.edit() {
-            relocate(&mut slot.sample_path);
-        }
-    }
+    });
     changed
 }
 
@@ -1172,5 +1257,180 @@ mod tests {
         assert_eq!((ago_value(3600, &mut unit), unit), (1, 1));
         assert_eq!((ago_value(47 * 3600, &mut unit), unit), (47, 1));
         assert_eq!((ago_value(48 * 3600, &mut unit), unit), (2, 2));
+    }
+
+    // Rea134Tests.inc `rea134_recording_names_like_fl`
+    #[test]
+    fn rea134_recording_names_like_fl() {
+        assert_eq!(recording_name("Night Drive", 2026, 2, 1, 21, 59, 7, "Insert 9"), "Night Drive_2026-02-01 21-59-07_Insert 9");
+        assert_eq!(recording_name("", 2026, 10, 23, 8, 5, 0, "Vocal"), "untitled_2026-10-23 08-05-00_Vocal");
+        assert_eq!(recording_name("Song", 2026, 10, 23, 8, 5, 0, ""), "Song_2026-10-23 08-05-00");
+        assert_eq!(RECORDED_SUBFOLDER, "Audio/Recorded");
+    }
+
+    // MissingFiles.cpp `forEachSample`, the walk `referencedSamples` is built on: every user
+    // sample of the song, once each by path key, in walk order; `applyRelocations` relinks
+    // them all (case and separators ignored).
+    #[test]
+    fn referenced_samples_walks_the_whole_song_like_missing_files() {
+        use lynx_core::song::channel::SampleZone;
+        use lynx_core::song::mixer::{BusHead, EffectBranch, PatchNode};
+        use lynx_core::song::values::StandIn;
+        use lynx_core::song::video::{VideoClip, VideoTrack};
+
+        let zone = |path: &str| SampleZone { path: path.into(), ..Default::default() };
+        let slot = |path: &str| EffectSlot { sample_path: path.into(), ..Default::default() };
+
+        let mut song = Song::default();
+        // a sample-path instrument: its samplePath and its zones (samplePath first)
+        song.channels.push(ChannelDef {
+            instrument: InstrumentKind::Soundfont,
+            sample_path: "/s/font.sf2".into(),
+            zones: vec![zone("/s/zone.wav"), zone("/S/ZONE.WAV")], // one path key: once
+            ..Default::default()
+        });
+        // a synth's samplePath is not a sample user, but its zones are; FLKeys zones are not
+        let mut synth = ChannelDef { instrument: InstrumentKind::Synth, sample_path: "/s/ignored.wav".into(), ..Default::default() };
+        synth.zones.push(zone("/s/synth-zone.wav"));
+        song.channels.push(synth);
+        let mut flkeys = ChannelDef { instrument: InstrumentKind::Flkeys, ..Default::default() };
+        flkeys.zones.push(zone("/s/flkeys-zone.wav"));
+        song.channels.push(flkeys);
+        // stand-ins and frozen audio
+        let mut frozen = ChannelDef { instrument: InstrumentKind::Sampler, ..Default::default() };
+        frozen.stand_ins.push(StandIn { path: "/s/standin.wav".into(), ..Default::default() });
+        frozen.freeze.stems.push(StandIn { path: "/s/frozen.wav".into(), ..Default::default() });
+        song.channels.push(frozen);
+        // the Video Player's video (inside FL's state)
+        let mut player = ChannelDef { instrument: InstrumentKind::Videoplayer, ..Default::default() };
+        let settings = lynx_core_j::video_player::Settings { path: "/v/clip.mp4".into(), ..Default::default() };
+        player.plugin_state = CowVector::from(lynx_core_j::video_player::write(&settings));
+        song.channels.push(player);
+        // a Patcher graph: a generator channel, an effect node and a bus head, all nested
+        let mut patcher_channel = ChannelDef { instrument: InstrumentKind::AudioClip, sample_path: "/s/patch-chan.wav".into(), ..Default::default() };
+        patcher_channel.patcher.nodes.push(PatchNode { generator: false, effect: slot("/s/patch-fx.wav"), ..Default::default() });
+        let mut host = ChannelDef { instrument: InstrumentKind::Patcher, ..Default::default() };
+        host.patcher.nodes.push(PatchNode {
+            generator: true,
+            channel: patcher_channel,
+            bus_heads: vec![BusHead { bus: 0, head: Some(slot("/s/bus-head.wav")), gain: 1.0 }],
+            ..Default::default()
+        });
+        song.channels.push(host);
+        // the video tracks' clips
+        song.video_tracks.push(VideoTrack {
+            clips: vec![VideoClip { path: "/v/track.mp4".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        // the mixer: a track stand-in, then effects with a parallel branch child
+        song.mixer.resize(1, Default::default());
+        song.mixer.edit()[0].stand_ins.push(StandIn { path: "/s/mix-standin.wav".into(), ..Default::default() });
+        let mut fx = slot("D:\\fx.wav");
+        fx.branches.push(EffectBranch { chain: vec![slot("/s/branch.wav")], gain: 1.0 });
+        song.mixer.edit()[0].effects.push(fx);
+        // the same file spelled with the other separators/case: the same path key
+        song.mixer.edit()[0].effects.push(slot("d:/FX.WAV"));
+
+        let referenced = referenced_samples(&song);
+        assert_eq!(
+            referenced,
+            vec![
+                "/s/font.sf2",
+                "/s/zone.wav",
+                "/s/synth-zone.wav",
+                "/s/standin.wav",
+                "/s/frozen.wav",
+                "/v/clip.mp4",
+                "/s/patch-chan.wav",
+                "/s/patch-fx.wav",
+                "/s/bus-head.wav",
+                "/v/track.mp4",
+                "/s/mix-standin.wav",
+                "D:\\fx.wav",
+                "/s/branch.wav",
+            ]
+        );
+
+        // relinking reaches every corner of the walk, by path key
+        let mut moves: BTreeMap<String, String> = BTreeMap::new();
+        moves.insert("/S/ZONE.WAV".into(), "/new/zone.wav".into()); // also hits "/s/zone.wav" (first spelling kept above)
+        moves.insert("/s/patch-chan.wav".into(), "/new/patch-chan.wav".into());
+        moves.insert("/s/bus-head.wav".into(), "/new/bus-head.wav".into());
+        moves.insert("/s/branch.wav".into(), "/new/branch.wav".into());
+        moves.insert("/v/track.mp4".into(), "/new/track.mp4".into());
+        moves.insert("/v/clip.mp4".into(), "/new/clip.mp4".into());
+        moves.insert("/s/mix-standin.wav".into(), "/new/mix-standin.wav".into());
+        moves.insert("d:/fx.wav".into(), "/new/fx.wav".into()); // both spellings of the fx path
+        // the song before relinking: the clone `referenced_samples` walks must not have mutated it
+        assert_eq!(lynx_core_j::video_player::read(song.channels[4].plugin_state.vec()).unwrap().path, "/v/clip.mp4");
+        assert_eq!(apply_relocations(&mut song, &moves), 10); // both zone spellings, both fx spellings, and one each of the rest
+        assert_eq!(song.channels[0].zones[0].path, "/new/zone.wav");
+        assert_eq!(song.channels[0].zones[1].path, "/new/zone.wav");
+        assert_eq!(song.channels[5].patcher.nodes[0].channel.sample_path, "/new/patch-chan.wav");
+        assert_eq!(song.channels[5].patcher.nodes[0].channel.patcher.nodes[0].effect.sample_path, "/s/patch-fx.wav");
+        assert_eq!(song.channels[5].patcher.nodes[0].bus_heads[0].head.as_ref().unwrap().sample_path, "/new/bus-head.wav");
+        assert_eq!(song.video_tracks[0].clips[0].path, "/new/track.mp4");
+        assert_eq!(song.mixer[0].stand_ins[0].path, "/new/mix-standin.wav");
+        assert_eq!(song.mixer[0].effects[0].sample_path, "/new/fx.wav");
+        assert_eq!(song.mixer[0].effects[0].branches[0].chain[0].sample_path, "/new/branch.wav");
+        assert_eq!(song.mixer[0].effects[1].sample_path, "/new/fx.wav");
+        // the Video Player's state was rewritten with the new path
+        assert_eq!(lynx_core_j::video_player::read(song.channels[4].plugin_state.vec()).unwrap().path, "/new/clip.mp4");
+
+        // C++ writes startMs before the pid parse can throw (parseSessionMarker)
+        let mut marker = SessionMarker { start_ms: 7, pid: 9, ..Default::default() };
+        assert!(!parse_session_marker("start=4242\n", &mut marker));
+        assert_eq!((marker.start_ms, marker.pid, marker.process_start), (4242, 0, 0));
+        // ... and an unparsable processStart fails after start and pid were written
+        assert!(!parse_session_marker("start=1\npid=2\nprocessStart=x\n", &mut marker));
+        assert_eq!((marker.start_ms, marker.pid), (1, 2));
+    }
+
+    // Rea134Tests.inc `rea134_unused_recordings` (the threaded-processing half is engine-side)
+    #[test]
+    fn rea134_unused_recordings() {
+        assert!(same_path("C:\\Music\\a.wav", "c:/music/A.WAV"));
+        assert!(!same_path("a.wav", "b.wav") && !same_path("a.wav", "a.wav2"));
+        let recorded: Vec<String> = ["/p/Audio/Recorded/s_1.wav", "/p/Audio/Recorded/s_2.wav", "/p/Audio/Recorded/s_1.wav", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let unused = unused_recordings(&recorded, &["/p/Audio/Recorded/s_2.wav".into(), "/samples/kick.wav".into()]);
+        assert_eq!(unused, vec!["/p/Audio/Recorded/s_1.wav".to_string()]);
+        assert_eq!(unused_recordings(&recorded, &[]).len(), 2);
+        // the audio clip a take became counts as a reference
+        let mut song = Song::default();
+        song.channels.edit().push(ChannelDef {
+            instrument: InstrumentKind::AudioClip,
+            sample_path: "/p/Audio/Recorded/s_1.wav".into(),
+            ..Default::default()
+        });
+        let referenced = referenced_samples(&song);
+        assert_eq!(unused_recordings(&recorded, &referenced), vec!["/p/Audio/Recorded/s_2.wav".to_string()]);
+        // case/separator-insensitive dedupe: the same file spelled two ways is used once
+        assert_eq!(unused_recordings(&["/P/Audio/Recorded/S_1.WAV".into(), "/p\\audio\\recorded\\s_1.wav".into()], &[]).len(), 1);
+    }
+
+    // Stab190rpTests.inc `stab190rp_session_markers_per_process` (pure half; the
+    // MainComponent.cpp source-text checks stay with the UI port)
+    #[test]
+    fn stab190rp_session_markers_per_process() {
+        assert_eq!(session_marker_text(1000, 41, 7), "start=1000\npid=41\nprocessStart=7\n");
+        let (mut a, mut b, mut legacy, mut broken) = (SessionMarker::default(), SessionMarker::default(), SessionMarker::default(), SessionMarker::default());
+        assert!(parse_session_marker(&session_marker_text(1000, 41, 7), &mut a));
+        assert_eq!((a.start_ms, a.pid, a.process_start, a.legacy), (1000, 41, 7, false));
+        assert!(parse_session_marker(&session_marker_text(2000, 42, 0), &mut b) && b.pid == 42);
+        assert!(parse_session_marker("1795700000000\n", &mut legacy) && legacy.legacy && legacy.start_ms == 1795700000000);
+        assert!(!parse_session_marker("nothing here", &mut broken));
+        assert!(!parse_session_marker("", &mut broken));
+        let alive = |pid: u32, _ps: u64| pid == 41; // (41 runs, 42 crashed)
+        assert_eq!(newest_ended_session(&[a.clone(), b.clone()], Some(&alive)), 2000);
+        assert_eq!(newest_ended_session(&[a.clone()], Some(&alive)), -1);
+        assert_eq!(newest_ended_session(&[a, b, legacy], Some(&alive)), 1795700000000);
+        assert_eq!(newest_ended_session(&[], Some(&alive)), -1);
+        // no liveness oracle: every marker counts as ended (the enum default in the C++ walk)
+        let mut c = SessionMarker::default();
+        assert!(parse_session_marker(&session_marker_text(3000, 41, 7), &mut c));
+        assert_eq!(newest_ended_session(&[c], None), 3000);
     }
 }

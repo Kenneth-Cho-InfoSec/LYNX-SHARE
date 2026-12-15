@@ -460,6 +460,21 @@ pub fn scan_files(entries: &[(String, bool, bool, Vec<u8>, u64)]) -> Vec<String>
 /// `JsfxPluginFormat::formatName`.
 pub const FORMAT_NAME: &str = "JSFX";
 
+/// `JsfxPluginFormat::canScanForPlugins`.
+pub fn can_scan_for_plugins() -> bool {
+    true
+}
+
+/// `JsfxPluginFormat::isTrivialToScan`: true, because PluginHost scans these in its own process.
+pub fn is_trivial_to_scan() -> bool {
+    true
+}
+
+/// `JsfxPluginFormat::requiresUnblockedMessageThreadDuringCreation`.
+pub fn requires_unblocked_message_thread_during_creation() -> bool {
+    false
+}
+
 fn path_file_name(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);
     trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
@@ -857,9 +872,24 @@ fn lowest_bit(mut bits: u64) -> usize {
     n
 }
 
+/// One `.rpl` bank preset beside the script (`bank->presets[i]`): its name and saved state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BankPreset {
+    pub name: String,
+    pub state: RuntimeState,
+}
+
+/// A `.rpl` bank loaded beside the script: the script's programs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bank {
+    pub presets: Vec<BankPreset>,
+}
+
 /// The C++ `jsfx::Instance` without the JUCE `AudioPluginInstance` adapter.
 pub struct Instance<R: JsfxRuntime> {
     pub runtime: R,
+    pub bank: Option<Bank>,
+    pub program: i32,
     pub slider_list: Vec<Slider>,
     pub values: Vec<f64>,
     pub changed: bool,
@@ -876,6 +906,8 @@ impl<R: JsfxRuntime> Instance<R> {
         let gfx = runtime.has_gfx();
         let mut this = Self {
             runtime,
+            bank: None,
+            program: 0,
             slider_list: Vec::new(),
             values: vec![0.0; MAX_SLIDERS],
             changed: false,
@@ -1073,6 +1105,83 @@ impl<R: JsfxRuntime> Instance<R> {
 
     pub fn script_author(&self) -> String {
         self.runtime.author()
+    }
+
+    /// `scriptChanged`: the script's source changed since the state it was loaded with.
+    pub fn script_changed(&self) -> bool {
+        self.changed
+    }
+
+    /// `hasGfx`: the script has a `@gfx` section.
+    pub fn instance_has_gfx(&self) -> bool {
+        self.gfx
+    }
+
+    /// `latency`: the delay the script currently reports, in samples.
+    pub fn latency(&self) -> i32 {
+        self.latency_now
+    }
+
+    /// `getNumPrograms`: the bank's preset count (at least 1), and 1 without a bank.
+    pub fn num_programs(&self) -> i32 {
+        self.bank.as_ref().map_or(1, |bank| (bank.presets.len() as i32).max(1))
+    }
+
+    /// `getCurrentProgram`: the loaded bank preset's index (0 until one is set).
+    pub fn current_program(&self) -> i32 {
+        self.program
+    }
+
+    /// `getProgramName`: the bank preset's name, empty without a bank or out of range.
+    pub fn program_name(&self, index: i32) -> String {
+        match &self.bank {
+            Some(bank) if index >= 0 && (index as usize) < bank.presets.len() => bank.presets[index as usize].name.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// `setCurrentProgram`: load the bank preset's state and read the sliders back, remembering
+    /// the index; nothing happens without a bank or out of range. (The C++ then notifies its
+    /// JUCE parameters; that notification is the JUCE adapter's.) `changeProgramName` is a no-op.
+    pub fn set_current_program(&mut self, index: i32) -> bool {
+        let state = match &self.bank {
+            Some(bank) if index >= 0 && (index as usize) < bank.presets.len() => bank.presets[index as usize].state.clone(),
+            _ => return false,
+        };
+        self.runtime.load_state(&state);
+        self.read_back_sliders(false);
+        self.program = index;
+        true
+    }
+
+    /// `getTailLengthSeconds`: a JSFX has no tail.
+    pub fn tail_length_seconds(&self) -> f64 {
+        0.0
+    }
+
+    /// `acceptsMidi` / `producesMidi`: a JSFX instance takes and sends MIDI.
+    pub fn accepts_midi(&self) -> bool {
+        true
+    }
+
+    /// `producesMidi` (see `accepts_midi`).
+    pub fn produces_midi(&self) -> bool {
+        true
+    }
+
+    /// `setSliderValue`: through the slider's parameter (`toNormalised`, then the parameter's
+    /// `setValue` queues the plain value), so out-of-range values clamp to the slider's range.
+    /// An index the script does not have (no parameter) is ignored.
+    pub fn set_slider_value(&mut self, index: i32, value: f64) {
+        if index < 0 || index as usize >= MAX_SLIDERS {
+            return;
+        }
+        if !self.slider_list.iter().any(|s| s.index == index) {
+            return;
+        }
+        let curve = self.runtime.slider_curve(index as u32);
+        let plain = to_plain(to_normalised(value, &curve) as f64, &curve);
+        self.queue_slider(index, plain);
     }
 }
 
@@ -1379,6 +1488,15 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn the_jsfx_format_flags_match_the_cxx() {
+        // JsfxFormat.h: can scan, trivial to scan (PluginHost scans in its own process), no
+        // unblocked message thread needed.
+        assert!(can_scan_for_plugins());
+        assert!(is_trivial_to_scan());
+        assert!(!requires_unblocked_message_thread_during_creation());
+    }
+
     // jsfx190pj_paths_and_ids
     #[test]
     fn paths_and_ids() {
@@ -1674,6 +1792,70 @@ mod tests {
         }
         fn pdc_delay(&self) -> f64 { self.pdc }
         fn author(&self) -> String { "test".into() }
+    }
+
+    #[test]
+    fn the_panel_reads_and_slider_value_follow_the_cxx() {
+        // JsfxFormat.cpp: scriptChanged / hasGfx / latency reads, and setSliderValue through the
+        // slider's parameter (the fake's curve is the identity range 0..1).
+        let mut instance = Instance::new(Fake::new(&[(0, 0.0), (1, 0.5)]));
+        assert!(!instance.script_changed());
+        assert!(!instance.instance_has_gfx());
+        assert_eq!(instance.latency(), 0);
+        instance.latency_now = 23;
+        assert_eq!(instance.latency(), 23);
+
+        instance.set_slider_value(1, 0.75);
+        assert_eq!(instance.slider_value(1), 0.75);
+        instance.set_slider_value(1, 2.0); // clamps through toNormalised
+        assert_eq!(instance.slider_value(1), 1.0);
+        instance.set_slider_value(1, -1.0);
+        assert_eq!(instance.slider_value(1), 0.0);
+        // No such slider (no parameter) and out-of-range indexes are ignored.
+        instance.set_slider_value(7, 0.5);
+        assert_eq!(instance.slider_value(7), 0.0);
+        instance.set_slider_value(-1, 0.5);
+        instance.set_slider_value(MAX_SLIDERS as i32, 0.5);
+        instance.prepare_to_play(48000.0, 512);
+        assert_eq!(instance.runtime.slider_get_value(1), 0.0);
+        assert!(!instance.runtime.sliders.contains_key(&7));
+    }
+
+    #[test]
+    fn bank_programs_load_their_state_as_the_cxx() {
+        // No bank: one unnamed program, setting one does nothing.
+        let mut instance = Instance::new(Fake::new(&[(0, 0.0), (1, 0.5)]));
+        assert_eq!(instance.num_programs(), 1);
+        assert_eq!(instance.current_program(), 0);
+        assert_eq!(instance.program_name(0), "");
+        assert!(!instance.set_current_program(0));
+        assert_eq!(instance.tail_length_seconds(), 0.0);
+        assert!(instance.accepts_midi() && instance.produces_midi());
+        // A bank beside the script: its presets are the programs.
+        instance.bank = Some(Bank {
+            presets: vec![
+                BankPreset { name: "Quiet".into(), state: RuntimeState { sliders: vec![(1, 0.25)], data: Vec::new() } },
+                BankPreset { name: "Loud".into(), state: RuntimeState { sliders: vec![(1, 1.0)], data: b"loud".to_vec() } },
+            ],
+        });
+        assert_eq!(instance.num_programs(), 2);
+        assert_eq!(instance.program_name(0), "Quiet");
+        assert_eq!(instance.program_name(1), "Loud");
+        assert_eq!(instance.program_name(2), "");
+        assert_eq!(instance.program_name(-1), "");
+        assert!(instance.set_current_program(1));
+        assert_eq!(instance.current_program(), 1);
+        assert_eq!(instance.runtime.slider_get_value(1), 1.0);
+        assert_eq!(instance.slider_value(1), 1.0);
+        assert!(instance.set_current_program(0));
+        assert_eq!(instance.slider_value(1), 0.25);
+        assert!(!instance.set_current_program(2));
+        assert!(!instance.set_current_program(-1));
+        assert_eq!(instance.current_program(), 0);
+        // An empty bank still reports one program.
+        instance.bank = Some(Bank::default());
+        assert_eq!(instance.num_programs(), 1);
+        assert!(!instance.set_current_program(0));
     }
 
     #[test]

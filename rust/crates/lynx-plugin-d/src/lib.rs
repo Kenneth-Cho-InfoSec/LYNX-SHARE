@@ -8,6 +8,8 @@
 pub mod ara_host;
 pub mod auto_scan;
 pub mod bank_bassdrum;
+pub mod bank_flkeys;
+pub mod bank_lynx_model;
 pub mod bank_minisynth;
 pub mod bank_slayer;
 pub mod bank_states;
@@ -23,6 +25,7 @@ pub mod native_data;
 pub mod param_help;
 pub mod pedal_hold;
 pub mod plugin_db_folder;
+pub mod plugin_drop;
 pub mod plugin_folders;
 pub mod plugin_help;
 pub mod plugin_hold;
@@ -34,6 +37,7 @@ pub mod preset_cycle;
 pub mod preset_mix;
 pub mod scan_policy;
 pub mod substitutes_data;
+pub mod substitutes_match;
 pub mod synth_presets;
 
 pub use ara_host::{any_ara_channel, is_ara_channel, AraBackend, AraHost, PluginDescription};

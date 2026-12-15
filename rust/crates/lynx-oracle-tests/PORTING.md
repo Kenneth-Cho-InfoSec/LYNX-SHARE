@@ -30,6 +30,19 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
 | `link_sync_oracle.rs` | `Link190glTests.inc` | quantum/phase/phase-error/next-beat and toggle text read from the C++ source; `follow`, the four tempo-arbiter rules, network-tempo identity (`60e6/545455`) and the MidiPrefs link round trip, mirroring the C++ CHECKs |
 | `render_ahead_plan.rs` | `RenderAhead190gqTests.inc` | sub-block plan (loop wrap, song end, pattern mode, marker/pending jumps), expected numbers read from the C++ CHECK lines |
 | `tracker_grid.rs` | `Tracker190nwTests.inc` | the editor-model cases: lossless layout, chord / legato / short-note columns, key entry and OFF values, value entry and row insert/delete, selection copy / paste / transpose / interpolate / erase, the text clipboard round trip |
+| `true_peak190am.rs` | `TruePeak190amTests.inc` | `extras190am_true_peak_clears_to_silence` (the seeded loud run, `clear()`, then silence) |
+| `typeahead170b.rs` | `Typeahead170bTests.inc` | `typeahead170b_letters_step_through_the_items_starting_with_them` (`next_type_ahead` over a categorized menu) |
+| `wheel190vy.rs` | `Wheel190vyTests.inc` | `issue437_a_wheel_gesture_begins_after_a_pause` (`WheelGestureLatch` 300 ms rule, incl. the clock-back case) |
+| `layout_style184a.rs` | `LayoutStyle184aTests.inc` | all three cases (ids/combo round trip with the exact strings and empty/unknown defaults, workspace files, settings-reader key order) |
+| `gain_reduction177d.rs` | `Mixer177dTests.inc` | `pain177d_gain_reduction_meter_only_for_lynx_dynamics` (`reports_gain_reduction` kind lists) |
+| `meter_peak_hold.rs` | `UiRackMixerTests.inc` | `meter_peak_hold` (bar fall, hold line, louder-restart, clip latch/reset, negative-as-silence; C++ tick defaults passed explicitly) |
+| `keys117.rs` | `Keys117Tests.inc` | `keys117_typing_piano_plays_from_lynx_windows_unless_a_text_field_types` (secondary-window predicate + 'z'/'a' layout handover) |
+| `als_colours190ig.rs` | `AlsColours190igTests.inc` | `als190ig_live_colour_table` (the 13 measured swatches, chooser-row greys, 0..70 round trip through `colour_index`) |
+| `pdc_current190my.rs` | `Details190myTests.inc` | `details190my_current_track_pdc` (Current track's latency under no source, a selected insert, the Master, C itself, and bypassed) |
+| `pin190ao.rs` | `Pin190aoTests.inc` | all three cases (`to_raise` empty/covered/loop-free, `PluginRef::pinned` off by default and part of equality) |
+| `browser190vh.rs` | `Browser190vhTests.inc` | the browser-listing, file-types-menu Audio group and chooser wildcard/list cases (every sample extension listed, M4A/AAC included) |
+| `hwheel254.rs` | `HWheel254Tests.inc` | `hwheel254_notches_of_the_horizontal_wheel_only` (Windows/X11 notch signs, non-notch rejections, piece/whole path through `normalise_wheel`, 1.5 beats) |
+| `keymap_views.rs` | `Gap169kAlignTests.inc`, `LiveLook190jnTests.inc` | `gap169k_align_channel_editors_key` (Shift/Ctrl/plain F12 window actions) and `livelook190jn_info_view_key_is_free_and_global` (Shift+/ in every focus, plain / unbound) |
 
 ## Not translated (needs something the Rust side does not expose)
 
@@ -91,3 +104,6 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
 - `Link190glTests.inc`: `link190gl_toolbar_group_hidden_in_fl_layout_first_in_order` needs `lynx-ui-n`'s
   `toolbar_layout`; it is already a unit test there, so it is not duplicated here.
 - `RenderAhead190gqTests.inc`: the partition and bit-exactness cases need a built `RackState` and renderer.
+- `AlsColours190igTests.inc`: `als190ig_import_colours_follow_the_layout` needs the C++ rich-set fixture builder and a full `.als` import; the `alsColour` approximation-palette leg of the table case has no Rust port (`lynx-formats` exposes only Live's table).
+- `Browser190vhTests.inc`: `browser190vh_the_simple_folder_plan_keeps_m4a_and_aac_audio` needs `simpletracks::folderPlan`, which is not ported yet.
+- `TruePeak190amTests.inc` / `LayoutStyle184aTests.inc` / `HWheel254Tests.inc` / `Keys117Tests.inc`: the parts of these cases already pinned by the owning crates' unit tests (loudness gate bound and bit-exact vectors, layout ids round trip, wheel notch signs, two `secondary_window_plays_note` rows) are not duplicated beyond what the translations above add.

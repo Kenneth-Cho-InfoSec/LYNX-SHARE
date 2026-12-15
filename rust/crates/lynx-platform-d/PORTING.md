@@ -26,7 +26,7 @@ Every other `src/platform` / `src/plugin` stem was already claimed (`crash_guard
 | Rust module | C++ source | Notes |
 |---|---|---|
 | `src/os_clipboard_files.rs` | `src/platform/OsClipboardFiles.{h,cpp}` (all of it) | See below. |
-| `src/juce_lv2_defines.rs` | `src/plugin/lv2/JuceLV2Defines.h` | `CLAP_ID_PREFIX`, `LV2_URI_PREFIX`, `lv2_suffix`, `lv2_uri` (`None` = the header's `#error`). Same terms as `lynx-platform-b::lv2_defines`; the catalog-uniqueness test is repeated here because the name is this crate's claim on the file. Plus the cmake pass's other LV2 laws (`cmake/LynxPlugins.cmake`): `lv2_class` (round 190pk: the effect class from the VST3 category, first of EQ/Dynamics/Reverb/Delay/Pitch starting a `\|`-segment, `None` = `JucePlugin_LV2Class` undefined so JUCE writes `lv2:Plugin`) and `lv2_bundle_name` (round 190ov: non-`[A-Za-z0-9]` → `-`). |
+| `src/juce_lv2_defines.rs` | `src/plugin/lv2/JuceLV2Defines.h` | `CLAP_ID_PREFIX`, `LV2_URI_PREFIX`, `lv2_suffix`, `lv2_uri` (`None` = the header's `#error`). Same terms as `lynx-platform-b::lv2_defines`; the catalog-uniqueness test is repeated here because the name is this crate's claim on the file. Plus the cmake pass's other LV2 laws (`cmake/LynxPlugins.cmake`): `lv2_class` (round 190pk: the effect class from the VST3 category, first of EQ/Dynamics/Reverb/Delay/Pitch starting a `\|`-segment, `None` = `JucePlugin_LV2Class` undefined so JUCE writes `lv2:Plugin`) and `lv2_bundle_name` (round 190ov: non-`[A-Za-z0-9]` → `-`). Plus the pass's reading of `src/plugin/plugins.def` itself: `is_cmake_built_line` (the `file(STRINGS ... REGEX "^LYNX_PLUGIN .*, [12][)]$")` filter — `built == 0`/comment/malformed lines are skipped, never fatal), `parse_cmake_plugin_line` (the parse regex — `[01]` instrument, `0x[0-9a-f]+` lowercase-only code, quoted name/CLAP id/category, `[12]` built — with cmake's `src/plugin/plugins.def: can't read: <line>` fatal as the error), `lv2_id_from_cmake_line` (the `lv2_id` REGEX REPLACE run first; on no match cmake's replace passes the whole line through, and so does this — a non-LYNX CLAP id therefore builds its URI from the line, unlike the strict `lv2_uri`), and `lv2_plan_for_line`/`lv2_plans` (the whole loop: export index counts the built (`1`/`2`) lines only, only `built == 2` gets a plan — `lynx_lv2_<index>` target, `<bundle>.lv2` directory, URI, class). |
 
 ### OsClipboardFiles: what `lynx-platform::clipboard` had and had not done
 
@@ -38,7 +38,8 @@ faithfully here:
   and reads only text; the C++ reads X11 selections, `CF_HDROP` and NSPasteboard directly. Here:
   - Linux/BSD: real X11 selection requests (`XConvertSelection` → `SelectionNotify` →
     `XGetWindowProperty`, 62 tries × 4 ms, property `LYNX_FILES_SEL`, targets `text/uri-list` then
-    `x-special/gnome-copied-files`), over libX11 loaded at run time with `dlopen`/`dlsym` — the way
+    `x-special/gnome-copied-files`; the returned bytes become text at the first NUL, as JUCE's
+    `String::fromUTF8 (data, numItems)` does), over libX11 loaded at run time with `dlopen`/`dlsym` — the way
     JUCE's `X11Symbols` loads it, so no link-time `-lX11` (absent on this machine). Each read opens its
     own connection/requestor window instead of sharing JUCE's message window. The `XEvent` union is read
     at its LP64 word offsets (32-bit: no X11, the C++'s empty result). All `unsafe` is `cfg(linux/bsd)`
@@ -81,10 +82,13 @@ the `enabled` switch — `core/OsPaste.h`, already ported there), `paths::test_m
 
 ## Tests
 
-`cargo test -p lynx-platform-d` — 20 tests: green.
+`cargo test -p lynx-platform-d` — 28 tests: green.
 
 - `os_clipboard_files`: HDROP self-test + decode edges (short/header-only/out-of-range `pFiles`, wide
-  beyond ASCII, unterminated last name, odd `pFiles` offset, lone surrogate, one-byte wide list); `existing_only`; the text fallback incl. all-or-nothing, the
+  beyond ASCII, unterminated last name — including the C++ walk's final one-wchar name at the block end,
+  which the earlier loop dropped —, odd `pFiles` offset, lone surrogate, one-byte wide list); X11 selection
+  text stops at the first NUL (JUCE's `String::fromUTF8 (data, n)` range constructor, `x11::text_of_bytes`);
+  `existing_only`; the text fallback incl. all-or-nothing, the
   duplicate quirk, the 1 MiB cap, and against real temp files; the paste-source table from
   `tests/UxTracks190tpTests.inc` (`uxtracks190tp_paste_source`) through `files_to_paste_from`; the
   `may_read`/test-run rules; the FNV hash constants; `fake_reply`/`fake_owner_skip_reason` tables; the
@@ -96,7 +100,13 @@ the `enabled` switch — `core/OsPaste.h`, already ported there), `paths::test_m
 - `juce_lv2_defines`: URI derivation + every catalog entry has a unique URI; the cmake LV2 class law
   (pair order, segment-prefix and case rules, the synth and no-match `None`s, and the whole
   `plugins.def` table counted: EQ 6, Dynamics 8, Reverb 6, Delay 4, Pitch 2, none 19) and the
-  bundle-name replacement (with catalog-wide uniqueness).
+  bundle-name replacement (with catalog-wide uniqueness); and the cmake reading of `plugins.def`
+  (STRINGS filter table incl. built-0/3, spacing, comment and trailing-space lines; the parse regex
+  reading a line field-by-field and rejecting uppercase `0x`/hex, empty quoted fields, `[01]`/`[12]`
+  violations and inexact separators with the exact `can't read` text; the `lv2_id` REPLACE passthrough
+  on a foreign/empty-suffix id; the loop's index counting built lines only with broken built-0 lines
+  skipped and broken built-2 lines fatal; and the real `plugins.def` planned end-to-end — 11 LV2
+  bundles, cross-checked against `export_catalog`'s independent parse).
 
 ## Not ported / unverifiable here
 
