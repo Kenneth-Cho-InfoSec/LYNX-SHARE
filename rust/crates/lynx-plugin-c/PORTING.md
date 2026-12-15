@@ -89,6 +89,27 @@ engines are in this workspace, and the shared `AudioProcessorHost` the entries a
   16 presets as 114 values in the first 114 of 146 model parameters.
 - `bank/drumaxx.rs`, `bank/lynx_drums.rs` — also present (the Drumaxx kits of `DrumBanks.cpp` / `BankStates.cpp` and
   the LYNX drums banks), not listed in older copies of this note.
+- `bank/ogun.rs` — `src/core/OgunBank.cpp` in full: the 24 Ogun presets and the 24 Autogun presets (the same state
+  written 12 dB louder, as far as the level knob goes, keeping the channel's sample path). The state is written
+  from the documented layout: the 64-int parameter block with its switches, the delay / EQ bytes, 13 articulators
+  with their envelopes and maps, the four shaping maps, zlib stored blocks and version 18. The level knob's law
+  `(3^(v/128) - 1) / 2` folds in each preset's `BankTrims` value.
+- `bank/harmor.rs` — `src/core/HarmorBank.cpp` in full: the 24 Harmor presets on the documented state layout (two
+  parts of 386 parameters, 43 articulators, 26 shaping curves, the global block and an empty image), their timbre
+  curves, unison / filter / effect helpers and the registry hook. The engine's own patch builder reads every state.
+- `bank/helix.rs` — `src/core/HelixBank.cpp` in full: the 27 Helix presets (Init through the round-3/4 granular and
+  spectral banks), the patch-over-`helixDefaults` design, the table-name registry, the formula language, cycle →
+  partials, the LYNX-made vowel / hit / glass samples and the spectral analysis, with user data encoded through
+  `lynx-core-g`'s `HLX2` writer.
+- `bank/sim_synth.rs` — `src/core/SimSynthBank.cpp` in full: the 15 SimSynth presets, each from the plugin's new
+  instance state with FL's host-parameter laws. The state reader / writer (`defaultState`, `hostParam`,
+  `setHostParam`) is ported here from `src/core/SimSynth.cpp`'s front-end because the engine is not in this
+  workspace.
+- `bank/sytrus.rs` — `src/core/SytrusBank.cpp` in full: the 24 Sytrus presets (operators, filters, FM / ring
+  matrix, unison, effects), the version-25 state writer with zlib stored blocks, and the level knob's trim law.
+- `bank/granulizer.rs` — `src/core/GranulizerBank.cpp` in full: the 12 Fruity Granulizer presets as settings-only
+  states (the channel keeps its sample and snapshot), with the version-1…7 state reader / normaliser and the knob /
+  mode writers from `src/core/Granulizer.cpp`'s front-end.
 - `bank/bank_states.rs` — `src/core/BankStates.{h,cpp}` itself: `fruitKickState`, `pluckedState`, the full
   `drumaxxState` (pad names, mute, master/limiter/EQ), and `channelFor`'s kind dispatch. The bank `make` helpers
   above inline the same encoders, as `DrumBanks.cpp` does via `channelFor`.
@@ -113,15 +134,24 @@ Every file has a Rust home:
 - The JUCE plugin adapters themselves (audio callback into the engine, editor, host parameter gestures) and the ARA
   document / instance objects of `AraHost.cpp`; the state machine they drive is ported here behind `AraBackend`.
 - LYNX Model's bank: ported with its engine in `lynx-physmod` (`src/banks.rs`), not duplicated here.
-- The other bank factories (`Harmor`, `Helix`, `Ogun`, `SimSynth`, `Sytrus`, `FruityDelay`, `Granulizer`): their
-  presets are encoded with engine-specific state writers whose engines are not ported in `lynx-dsp` /
-  `lynx-dsp-b` / `lynx-dsp-f` / `lynx-fx` / `lynx-physmod` yet (SimSynth's `defaultState` / `setHostParam`
-  helpers are not in the workspace either).
+- `FruityDelay`: not a generator bank in `LynxBankList.inc`. Its engine / state is `lynx-dsp::fruity_delay_bank`
+  and its LYNX effect presets are in `lynx-dsp-c::effect_presets`, so nothing is duplicated here.
 
 ## Tests
 
-`cargo test -p lynx-plugin-c` → 80 passing before this batch; the Fruit Kick bank adds 3 tests (validated in a
-scratch crate while the workspace's shared crates are mid-port by other owners):
+`cargo test -p lynx-plugin-c` → 151 passing. The Ogun bank adds 7 tests (every preset applies and reads back its
+parameter table, Iron Bell's design and trim, the neutral patch from `tests/Sytrus288_190suTests.inc`'s `ogunP`,
+the Impulse map, Autogun's +12 dB and sample-path rule, the delay and envelope switches, and both registrations);
+the Harmor bank adds 7 (every preset applies and reads back its table, both parts of Two Layers, the part layout,
+the filter helper's knob / amount / envelope, the timbre curve, the engine's patch builder on every state, and the
+registry); the Helix bank adds 8 (the C++ preset order, Init = `helixDefaults`, named knobs, the table registry,
+the encoded user tables and samples, the sample / spectral analysis, the formula language and the registry); the
+SimSynth bank adds 7 (the front-end default state, the host-parameter law, the wave selector, every preset's table,
+Init Pulse's values, coarse pitch and the registry); the Sytrus bank adds 7 (every preset's main block, Pure Sine's
+routing, Nine Saws' unison, a filter preset's cutoff and routing, the delay / reverb switches, an additive
+operator table and the registry); the Granulizer bank adds 8 (the version-7 default state, the short-state reader,
+knob / mode clamping, snapshot keeping, every preset's table, Init Grains, the special presets and the registry);
+one completeness test registers every factory in `LynxBankList.inc` and checks the platform registry has each of the 32 kinds (LYNX Model excepted, ported in `lynx-physmod`):
 
 - ARA regions (`tests/Ara190kxTests.inc`): regions follow the clips (muted clips, clip-grid clips, other channels
   and muted Playlist tracks left out), regions end with the sample, stretched clips, ids, tempo entries, seconds per

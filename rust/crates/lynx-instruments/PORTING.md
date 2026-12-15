@@ -92,7 +92,8 @@ defaults, defaults render bit-identical across triggers, every parameter
 moves the sound, Level 0 silences, longer decay rings longer, live
 automation), `EnvController162Tests.inc` (velocity input, LFO rate/wave,
 maps and modes, ADSR knobs, LYEC v1/v2 round-trip), `Sampler162Tests.inc`
-(transpose/fine-tune by measured frequency, zones, gain), plus synth
+(transpose/fine-tune by measured frequency, zones, gain, channel filter /
+filter+pitch envelopes / LFOs / note Mod X-Y), plus synth
 pitch/bend, the spectral oscillator (configured harmonic, Nyquist band
 limiting, evolving-spectrum decay) and the generator dispatch.
 
@@ -105,6 +106,17 @@ pitch shifter) and the synth's remaining modulation / SIMD lanes remain
 engine boundaries, as documented in `src/sampler.rs` / `src/synth.rs`.
 The synth's chorus is ported (`KeplerChorus`). The per-voice modulation
 coefficients are ported (`src/modulation.rs`: linear/Toxic mod envelopes,
-channel LFOs, TPT SVF + ladder, tested in `tests/synth_mod.rs`); wiring them
-into `SynthInstrument`'s control tick (16-sample) in place of its current
-biquad/LFO approximation, and the AM/FM/tremolo/bands paths, remain.
+channel LFOs, TPT SVF + ladder, tested in `tests/synth_mod.rs`) and wired into
+both `SynthInstrument`'s and the generic sampler voice's 16-sample control
+tick (the sampler: channel SVF with open-bypass, cutoff/pitch envelopes,
+channel LFOs, a note's own Mod X/Y filter offsets via `notemod`, tested
+against `tests.cpp`'s `sampler_channel_filter_darkens_and_bypasses_when_open`).
+The sampler's channel porta (quantized FL ticks; a keep-pitch voice glides
+its transposition, not its speed) and `slideTo` are ported too, against
+`sampler_porta_glides_from_previous_note` /
+`slide_notes_glide_without_retrigger`. The synth's own porta is deliberately
+*unquantized* (steps straight from the beat knob, `SynthInstrument::glide`),
+pinned against `tests.cpp`'s `synth_porta_glides_and_am_modulates`.
+Remaining: the sampler's FL native / FL-volume voices, clip lanes and the
+host's stepped slides, the synth's SIMD lanes (documented same samples),
+and the exotic engines above.

@@ -914,6 +914,167 @@ mod tests {
     }
 
     #[test]
+    fn sine_table_and_declick_edges() {
+        let t = sine_table();
+        assert_eq!(t.len(), 16384);
+        assert_eq!(t[0], 0.0);
+        assert!((t[4096] - 1.0).abs() < 1e-6);
+        assert!(t[8192].abs() < 1e-6);
+        assert!((t[12288] + 1.0).abs() < 1e-6);
+        assert!((t[2048] + t[14336]).abs() < 1e-6); // sin(pi/4) and sin(7pi/4)
+        // all zeros: nothing to walk, nothing changes
+        let mut x = [0.0f32; 4];
+        declick_edge(&mut x, 0, 1, 4, 2, 44100.0);
+        assert_eq!(x, [0.0; 4]);
+        // leading zeros are skipped; the window is applied from the edge inward
+        let mut x = [0.0f32, 0.0, 1.0, 1.0, 1.0];
+        declick_edge(&mut x, 0, 1, 5, 3, 44100.0);
+        assert_eq!((x[0], x[1]), (0.0, 0.0));
+        assert!(x[2].abs() < 0.01, "{}", x[2]);
+        assert!(x[3] > 0.4 && x[3] < 0.55, "{}", x[3]);
+        assert!(x[4] > 0.8 && x[4] < 0.86, "{}", x[4]);
+        // a length longer than the frames left is clamped; rate 44100 makes the window one frame
+        let mut x = [0.0f32, 1.0];
+        declick_edge(&mut x, 0, 1, 2, 5, 44100.0);
+        assert!(x[1].abs() < 1e-6, "{}", x[1]);
+        // backwards from the end
+        let mut x = [1.0f32, 1.0, 0.0, 0.0];
+        declick_edge(&mut x, 3, -1, 4, 2, 44100.0);
+        assert_eq!((x[2], x[3]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn needed_loop_and_span_helpers() {
+        let input = tone(100);
+        let mut s = SamplerSettings::default();
+        assert!(!needed(&s));
+        assert_eq!(loop_of(&input, &s), (input.loop_start, input.loop_end));
+        s.precompute.fade_in = 1;
+        assert!(needed(&s));
+        s.precompute.fade_in = 0;
+        // a narrower region needs the precompute only for an FL sampler channel
+        s.region_start = 0.2; s.region_end = 0.8;
+        assert!(!needed(&s));
+        s.fl_channel = vec![0];
+        assert!(needed(&s));
+        s.fl_channel.clear();
+        // loop knobs: overridden points need "use loop points"
+        s.region_start = 0.0; s.region_end = 1.0;
+        s.loop_start = 10; s.loop_end = 20;
+        assert!(needed(&s));
+        s.use_loop_points = false;
+        assert!(!needed(&s));
+        assert_eq!(loop_of(&input, &s), (10, 21));
+        s.loop_end = 200;
+        assert_eq!(loop_of(&input, &s), (10, 100)); // end clamps to the last frame + 1
+        s.loop_start = 150;
+        assert_eq!(loop_of(&input, &s), (99, 100));
+        s.loop_start = 10; s.loop_end = 10;
+        assert_eq!(loop_of(&input, &s), (10, 11));
+        s.use_loop_points = true;
+        let mut looped = input.clone();
+        looped.loop_start = 5; looped.loop_end = 50;
+        s = SamplerSettings::default();
+        assert_eq!(loop_of(&looped, &s), (5, 50)); // the file's own loop
+
+        // span of a length alone
+        let s = SamplerSettings::default();
+        assert_eq!(played_span_of_length(1, &s, false), Some(PlayedSpan { first: 0, frames: 1 }));
+        let mut r = s.clone();
+        r.region_start = 0.25; r.region_end = 0.75;
+        assert_eq!(played_span_of_length(1000, &r, false), Some(PlayedSpan { first: 250, frames: 501 }));
+        assert_eq!(played_span_of_length(1000, &r, true), Some(PlayedSpan { first: 0, frames: 1000 }));
+        let mut inv = s.clone();
+        inv.region_start = 0.5; inv.region_end = 0.2;
+        assert_eq!(played_span_of_length(1000, &inv, false), Some(PlayedSpan { first: 200, frames: 1 }));
+        let mut fade = r.clone();
+        fade.precompute.fade_in = 1;
+        assert_eq!(played_span_of_length(1000, &fade, false), None);
+        assert_eq!(played_span_of_length(1000, &fade, true), None);
+        // played_span agrees without effects, and wholeRegion widens it
+        assert_eq!(played_span(&tone(1000), &r, false), PlayedSpan { first: 250, frames: 501 });
+        assert_eq!(played_span(&tone(1000), &r, true), PlayedSpan { first: 0, frames: 1000 });
+        assert_eq!(played_span(&tone(1), &fade, false), PlayedSpan { first: 0, frames: 1 });
+
+        // variant keys: region, channel, loop override
+        let base = variant_key(&s, false);
+        assert_eq!(base, variant_key(&s, false));
+        assert_ne!(base, variant_key(&r, false));
+        assert_ne!(variant_key(&r, false), variant_key(&r, true));
+        let mut ch = s.clone();
+        ch.fl_channel = vec![1, 2];
+        assert_ne!(base, variant_key(&ch, false));
+        let mut lp = s.clone();
+        assert!(!variant_key(&lp, false).contains('L'));
+        lp.loop_start = 9; lp.loop_end = 30;
+        assert!(variant_key(&lp, false).contains('L'));
+        // crop fractions -> frame indices and back
+        assert_eq!(crop_frame(0.0, 100), 0);
+        assert_eq!(crop_frame(1.0, 100), 99);
+        assert_eq!(crop_frame(0.5, 100), 50); // 49.5, ties to even
+        assert_eq!(crop_frame(0.5, 1), 0);
+        assert_eq!(crop_fraction(50, 100), 50.0 / 99.0);
+        assert_eq!(crop_fraction(0, 1), 0.0);
+    }
+
+    #[test]
+    fn region_growth_and_simple_effects() {
+        // a region shorter than 41 frames grows by 41 from the far side when it can
+        let input = tone(1000);
+        let mut s = SamplerSettings::default();
+        s.region_start = 0.999; s.region_end = 1.0;
+        s.precompute.normalize = true;
+        assert_eq!(apply(&input, &s).unwrap().frames(), 43);
+        s.region_start = 0.0; s.region_end = 0.001;
+        assert_eq!(apply(&input, &s).unwrap().frames(), 43);
+        s.region_start = 0.5; s.region_end = 0.501;
+        assert_eq!(apply(&input, &s).unwrap().frames(), 43);
+
+        // remove DC, reverse polarity, normalize, swap stereo
+        let mut d = SampleData::default();
+        d.sample_rate = 44100.0;
+        d.left = vec![1.0, 2.0, 3.0];
+        d.right = vec![3.0, 2.0, 1.0];
+        let mut s = SamplerSettings::default();
+        s.precompute.remove_dc = true;
+        let out = apply(&d, &s).unwrap();
+        assert_eq!((out.left.clone(), out.right.clone()), (vec![-1.0, 0.0, 1.0], vec![1.0, 0.0, -1.0]));
+        s.precompute.remove_dc = false; s.precompute.reverse_polarity = true;
+        let out = apply(&d, &s).unwrap();
+        assert_eq!((out.left[0], out.right[2]), (-1.0, -1.0));
+        s.precompute.reverse_polarity = false; s.precompute.normalize = true;
+        let out = apply(&d, &s).unwrap();
+        assert_eq!((out.left[2], out.right[0]), (1.0, 1.0));
+        s.precompute.normalize = false; s.precompute.swap_stereo = true;
+        let out = apply(&d, &s).unwrap();
+        assert_eq!((out.left[0], out.right[0]), (3.0, 1.0));
+
+        // fade stereo on a mono sample makes it stereo and crosses the fades
+        let mut m = SampleData::default();
+        m.sample_rate = 44100.0;
+        m.left = vec![1.0, 1.0, 1.0];
+        let mut s = SamplerSettings::default();
+        s.precompute.fade_stereo = true;
+        let out = apply(&m, &s).unwrap();
+        assert_eq!(out.left.len(), 3);
+        assert_eq!(out.right.len(), 3);
+        let a = 1.5707963267948966 / 2.0;
+        for i in 0..3 {
+            assert!((out.left[i] - (i as f64 * a).cos() as f32).abs() < 1e-6);
+            assert!((out.right[i] - ((2 - i) as f64 * a).cos() as f32).abs() < 1e-6);
+        }
+
+        // trim scans from both ends with the threshold, staying inside the loop
+        let mut t = SampleData::default();
+        t.sample_rate = 44100.0;
+        t.left = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        let mut s = SamplerSettings::default();
+        s.precompute.trim = 1;
+        let out = apply(&t, &s).unwrap();
+        assert_eq!(out.left, vec![1.0, 1.0]);
+    }
+
+    #[test]
     fn crop_follows_the_cpp_fractions() {
         // the region starts at 25 % of a 1000-frame file: s0 = round(0.25 · 999) = 250
         let input = tone(1000);

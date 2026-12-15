@@ -56,6 +56,8 @@ pub enum EditTool {
     Lasso,
     Zoom,
     Listen,
+    /// Playlist only: drag inside a clip to move its content under it.
+    Slip,
 }
 
 impl EditTool {
@@ -70,6 +72,7 @@ impl EditTool {
             EditTool::Lasso => "lasso",
             EditTool::Zoom => "zoom",
             EditTool::Listen => "listen",
+            EditTool::Slip => "slip",
         }
     }
 
@@ -84,6 +87,7 @@ impl EditTool {
             EditTool::Lasso,
             EditTool::Zoom,
             EditTool::Listen,
+            EditTool::Slip,
         ]
         .into_iter()
         .find(|t| t.id() == id)
@@ -386,6 +390,10 @@ pub struct PianoRoll {
     pub pixels_per_tick: f64,
     pub scroll_y: i32,
     pub row_height: i32,
+    /// Docked in the Clip-launch detail view: the keys fit the notes and the lane is short.
+    pub docked: bool,
+    /// The key height to come back to when the docked editor goes home.
+    pub undocked_row_height: i32,
 
     pub rows: KeyRows,
     pub pad_rows: Vec<i32>,
@@ -517,6 +525,8 @@ impl PianoRoll {
             pixels_per_tick: 0.1,
             scroll_y: 0,
             row_height: 18,
+            docked: false,
+            undocked_row_height: 18,
             rows: KeyRows::all(),
             pad_rows: Vec::new(),
             scale_root: 0,
@@ -1736,6 +1746,8 @@ impl PianoRoll {
                 return;
             }
             EditTool::Pencil | EditTool::Brush | EditTool::DrumPaint | EditTool::Lasso => {}
+            // Slip is the Playlist's tool; this editor never arms it.
+            EditTool::Slip => return,
         }
 
         if let Some(h) = hit {
@@ -2743,6 +2755,18 @@ impl PianoRoll {
         self.scroll_ticks = (tick - (anchor_x - KEYBOARD_WIDTH) as f64 / self.pixels_per_tick).max(0.0);
     }
 
+    /// FL opens the Piano roll with the whole pattern across the view (at least one bar), between
+    /// 4 and 64 px a step.
+    pub fn fit_pattern_horizontal(&mut self, song: &Song) {
+        let width = self.grid_area().w as f64;
+        if width <= 0.0 {
+            return;
+        }
+        let step = lynx_core::song::meter::TICKS_PER_STEP as f64;
+        let length = (song.bar_ticks() as f64).max(song.active_pattern().effective_length(song.meter()) as f64);
+        self.pixels_per_tick = (width / length).clamp(4.0 / step, 64.0 / step);
+    }
+
     pub fn centre_on_tick(&mut self, tick: f64, at: f64) {
         self.scroll_ticks = (tick - self.grid_area().w as f64 * at / self.pixels_per_tick).max(0.0);
     }
@@ -3714,5 +3738,35 @@ mod tests {
         r.set_scale(0, 1); // C major, C# not shown
         let y_c = r.key_to_y(60);
         assert_eq!(r.keyboard_key_at(BLACK_KEY_WIDTH, y_c), 60);
+    }
+
+    // src/ui/PianoRollComponent.cpp scrollToNotes(): fitPattern spans at least one bar, 4..64 px a step.
+    #[test]
+    fn fit_pattern_puts_the_whole_pattern_in_view() {
+        let step = lynx_core::song::meter::TICKS_PER_STEP as f64;
+        let mut r = PianoRoll::new();
+        r.set_size(900, 600);
+        let mut s = Song::default();
+        let bar = s.bar_ticks();
+        r.fit_pattern_horizontal(&s);
+        let width = r.grid_area().w as f64;
+        assert_eq!(r.pixels_per_tick, (width / bar as f64).clamp(4.0 / step, 64.0 / step));
+
+        // a long pattern: the minimum
+        s.active_pattern_mut().length_ticks = 100 * bar;
+        r.fit_pattern_horizontal(&s);
+        assert_eq!(r.pixels_per_tick, 4.0 / step);
+
+        // a wide view: the maximum
+        r.set_size(20000, 600);
+        s.active_pattern_mut().length_ticks = 0;
+        r.fit_pattern_horizontal(&s);
+        assert_eq!(r.pixels_per_tick, 64.0 / step);
+
+        // no grid width: nothing changes
+        r.set_size(KEYBOARD_WIDTH + SCROLLBAR_SIZE, 600);
+        r.pixels_per_tick = 0.123;
+        r.fit_pattern_horizontal(&s);
+        assert_eq!(r.pixels_per_tick, 0.123);
     }
 }

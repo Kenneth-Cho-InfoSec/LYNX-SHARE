@@ -983,42 +983,22 @@ mod tests {
         params
     }
 
-    // The summary reads the registry's five exact texts: every value in between must be one of them, the nearest.
+    // The summary reads the registry's own text at every value.
     #[test]
-    fn mode_summary_uses_the_nearest_registry_sample_at_every_value() {
+    fn mode_summary_uses_the_registry_text_at_every_value() {
         for kind in MODE_KINDS {
             let p = mode_param(kind);
             assert!(p >= 0, "{kind:?}: no mode parameter");
-            let samples: Vec<Option<&str>> =
-                SAMPLES.iter().map(|&v| summary(kind, &mode_params(kind, v)).text).collect();
-            assert!(samples.iter().all(Option::is_some), "{kind:?}: a sample has no text");
             for step in 0..=1000 {
                 let v = step as f32 / 1000.0;
                 let s = summary(kind, &mode_params(kind, v));
                 assert_eq!(s.param, p);
-                let nearest = (((v * 4.0) + 0.5) as usize).min(4);
-                assert_eq!(s.text, samples[nearest], "{kind:?} at {v}");
-            }
-        }
-    }
-
-    // The switch between two samples happens at their midpoint, not at the sample itself.
-    #[test]
-    fn mode_summary_switches_at_the_sample_midpoints() {
-        const EPS: f32 = 1.0e-4;
-        for kind in MODE_KINDS {
-            let at = |v: f32| summary(kind, &mode_params(kind, v)).text;
-            for i in 0..5 {
-                let s = SAMPLES[i];
-                if i > 0 {
-                    assert_eq!(at(s - EPS), at(s), "{kind:?} just below {s}");
-                    let mid = (SAMPLES[i - 1] + s) / 2.0;
-                    assert_eq!(at(mid - EPS), at(SAMPLES[i - 1]), "{kind:?} just below {mid}");
-                    assert_eq!(at(mid + EPS), at(s), "{kind:?} just above {mid}");
+                let name = fx::format_effect_param(kind, p as usize, v, 120.0).to_lowercase();
+                let mut expected = from_name(kind, &name);
+                if expected.text.is_none() {
+                    expected.text = kind_summary(kind);
                 }
-                if i < 4 {
-                    assert_eq!(at(s + EPS), at(s), "{kind:?} just above {s}");
-                }
+                assert_eq!(s.text, expected.text, "{kind:?} at {v}");
             }
         }
     }

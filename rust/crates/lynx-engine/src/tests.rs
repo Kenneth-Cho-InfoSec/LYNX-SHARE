@@ -4013,6 +4013,126 @@ mod rack_analysis_tests {
         assert_eq!(rr::notes_by_channel(&[q])[0], vec![(0, 0), (0, 1)]);
     }
 
+    // tests/Ram190gnTests.inc `song_analysis_bounds_the_voices`: a short note per bar holds 1-2 shifters, none
+    // holds none, a looping sample (infinite voice) holds all 8, and a Layer's chord counts for its child.
+    #[test]
+    fn voice_bound_follows_the_song_analysis() {
+        use lynx_core::song::project::{PatternBlock, PlayMode};
+        use lynx_core::song::PPQ as TICKS;
+        // r190gn::song(1, {62}, ppq/4, 4): one sampler, one note per 4-beat bar, a 4-bar pattern clip, 128 BPM
+        let make = || {
+            let mut song = Song::default();
+            song.bpm = 128.0;
+            song.mode = PlayMode::Song;
+            song.channels.push(ChannelDef {
+                instrument: InstrumentKind::Sampler,
+                sample_path: "tone.wav".to_string(),
+                ..Default::default()
+            });
+            song.channels[0].sampler.keep_pitch = true;
+            let mut p = Pattern::default();
+            p.length_ticks = TICKS * 4;
+            p.notes.push(Note { start: 0, length: TICKS / 4, channel: 0, key: 62, ..Default::default() });
+            song.patterns.push(p);
+            song.playlist.push(Clip {
+                kind: ClipKind::Pattern,
+                pattern: 0,
+                start: 0,
+                length: TICKS * 4 * 4,
+                ..Default::default()
+            });
+            song
+        };
+        // plan: fastest tempo 128 BPM, no Pattern Blocks to expand
+        let song = make();
+        let plan = rr::voice_plan(&song);
+        assert_eq!(plan.ticks_per_second, 128.0 * TICKS as f64 / 60.0);
+        assert!(plan.expanded.is_none());
+        assert_eq!(plan.song_notes, rr::notes_by_channel(&song.patterns));
+        // ~1.9 s voices (0.2 s sample stretched over 4 beats) a bar apart: at most 2 at once
+        let held = rr::voices_at_once(&song, &plan, 0, 1.9);
+        assert!((1..=2).contains(&held), "held {held}");
+        assert_eq!(held, 2);
+        // no notes: none held (the live reserve is the stock's, not the plan's)
+        let mut quiet = make();
+        quiet.patterns[0].notes.clear();
+        let plan = rr::voice_plan(&quiet);
+        assert_eq!(rr::voices_at_once(&quiet, &plan, 0, 1.9), 0);
+        // a looping sample has no known end: all 8
+        assert_eq!(rr::voices_at_once(&song, &rr::voice_plan(&song), 0, f64::INFINITY), 8);
+        assert_eq!(rr::voices_at_once(&song, &rr::voice_plan(&song), 0, f64::NAN), 8);
+        // a Layer plays the channel: its 6-note chord counts for the child
+        let mut layered = make();
+        layered.patterns[0].notes[0].channel = 1;
+        let mut layer = ChannelDef { instrument: InstrumentKind::Layer, ..Default::default() };
+        layer.layer.children = vec![0];
+        layered.channels.push(layer);
+        for k in [64, 65, 67, 69, 71] {
+            layered.patterns[0].notes.push(Note { start: 0, length: TICKS / 4, channel: 1, key: k, ..Default::default() });
+        }
+        let plan = rr::voice_plan(&layered);
+        assert!(rr::voices_at_once(&layered, &plan, 0, 1.9) >= 6);
+        // ...unless the Layer arpeggiates (its notes can come from elsewhere)
+        layered.channels[1].arp.direction = 1;
+        let plan = rr::voice_plan(&layered);
+        assert_eq!(rr::voices_at_once(&layered, &plan, 0, 1.9), 8);
+        // an arpeggiator on the channel itself, and a VFX channel anywhere, also keep all 8
+        let mut arped = make();
+        arped.channels[0].arp.direction = 1;
+        assert_eq!(rr::voices_at_once(&arped, &rr::voice_plan(&arped), 0, 1.9), 8);
+        let mut vfx = make();
+        vfx.channels.push(ChannelDef { instrument: InstrumentKind::Vfx, ..Default::default() });
+        assert_eq!(rr::voices_at_once(&vfx, &rr::voice_plan(&vfx), 0, 1.9), 8);
+        // bounds: no such channel, or a plan that knows no tempo
+        assert_eq!(rr::voices_at_once(&song, &rr::voice_plan(&song), 9, 1.9), 8);
+        assert_eq!(rr::voices_at_once(&song, &rr::VoicePlan::default(), 0, 1.9), 8);
+        // slide notes do not held a voice of their own
+        let mut slid = make();
+        slid.patterns[0].notes[0].slide = true;
+        assert_eq!(rr::voices_at_once(&slid, &rr::voice_plan(&slid), 0, 1.9), 0);
+        // a chord of short voices: exactly the chord's size
+        let mut chord = make();
+        for k in [65, 67] {
+            chord.patterns[0].notes.push(Note { start: 0, length: TICKS / 4, channel: 0, key: k, ..Default::default() });
+        }
+        assert_eq!(rr::voices_at_once(&chord, &rr::voice_plan(&chord), 0, 0.1), 3);
+        // echo repeats held voices of their own: note + 2 echoes, all overlapping within the slack
+        let mut echoed = make();
+        echoed.channels[0].misc.echo.feedback = 0.5;
+        echoed.channels[0].misc.echo.echoes = 2;
+        echoed.channels[0].misc.echo.time_beats = 0.25;
+        assert_eq!(rr::voices_at_once(&echoed, &rr::voice_plan(&echoed), 0, 0.01), 3);
+        // an audio clip of the channel held one voice, with no notes at all
+        let mut clipped = make();
+        clipped.patterns[0].notes.clear();
+        clipped.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, start: 0, length: TICKS, ..Default::default() });
+        assert_eq!(rr::voices_at_once(&clipped, &rr::voice_plan(&clipped), 0, 1.9), 1);
+        // Pattern Blocks expand into the plan's played song (the pattern becomes a clip at the block's bar)
+        let mut blocked = make();
+        blocked.pattern_blocks_on = true;
+        blocked.blocks = vec![PatternBlock { pattern: 0, start: TICKS * 4, muted: false }];
+        let plan = rr::voice_plan(&blocked);
+        let expanded = plan.expanded.as_ref().unwrap();
+        assert!(expanded.playlist.iter().any(|c| c.kind == ClipKind::Pattern && c.start == TICKS * 4));
+        assert_eq!(plan.played_notes.len(), expanded.patterns.len());
+        // the block clip overlaps the arranged clip: at the block's bar the previous voice still sounds
+        // alongside both clips' notes there
+        assert_eq!(rr::voices_at_once(&blocked, &plan, 0, 1.9), 3);
+        // pattern mode with its own tempo lane: the plan knows no tempo (ticks stay 0)
+        use lynx_core::song::automation::{PatternEvent, PatternEvents};
+        use lynx_core::song::{AutomationTarget, AutomationTargetKind};
+        let mut pat = make();
+        pat.mode = PlayMode::Pattern;
+        pat.current_pattern = 0;
+        pat.patterns[0].events.push(PatternEvents {
+            target: AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() },
+            events: vec![PatternEvent { tick: 0, value: 0.5 }],
+        });
+        let plan = rr::voice_plan(&pat);
+        assert_eq!(plan.ticks_per_second, 0.0);
+        assert_eq!(rr::voices_at_once(&pat, &plan, 0, 1.9), 8);
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Item {
         instance: u64,
@@ -4037,6 +4157,406 @@ mod rack_analysis_tests {
     }
 }
 
+
+// ---------------------------------------------------------------- RackRenderer MIDI routes / trigger clips / automation links
+
+mod rack_midi_trigger_link_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::pattern::Pattern;
+    use lynx_core::song::{
+        Automation, AutomationLink, AutomationPoint, AutomationTarget, AutomationTargetKind, ChannelDef, Clip, ClipKind, EffectKind,
+        EffectSlot, InstrumentKind, Note, Song, PPQ,
+    };
+
+    fn pt(tick: i64, value: f32) -> AutomationPoint {
+        AutomationPoint { tick, value, tension: 0.0, mode: 0 }
+    }
+    fn fader(track: i32) -> AutomationTarget {
+        AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: track, slot: 0, param: 0 }
+    }
+    fn held(target: AutomationTarget, value: f32, length: i64) -> Automation {
+        let mut a = Automation { target, ..Default::default() };
+        a.points.push(pt(0, value));
+        a.points.push(pt(length, value));
+        a
+    }
+
+    // tests/RackAutomation190owTests.inc's rig: automation 0 (0 -> 1 over two beats), pattern 0 of 16 beats with
+    // one pattern clip; a step at beat 4 of no length.
+    fn trigger_song() -> Song {
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(2));
+        let mut a = Automation { target: fader(0), ..Default::default() };
+        a.points.push(pt(0, 0.0));
+        a.points.push(pt(2 * PPQ, 1.0));
+        song.automations.push(a);
+        let mut p = Pattern::default();
+        p.length_ticks = 16 * PPQ;
+        p.auto_notes.push(Note { start: 4 * PPQ, length: 0, channel: 0, ..Default::default() });
+        song.patterns.push(p);
+        song.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, start: 0, length: 16 * PPQ, ..Default::default() });
+        song
+    }
+
+    #[test]
+    fn trigger_clips_follow_the_pattern_clip() {
+        // the step plays at beat 4 for the clip's own length (a step of no length: to its last point)
+        let song = trigger_song();
+        let out = rr::build_trigger_clips(&song, 1);
+        assert!(out.pattern_triggers);
+        assert_eq!(out.triggered[0], 1);
+        assert_eq!(out.clips[0].len(), 1);
+        assert_eq!(out.clips[0][0].start, 4 * PPQ);
+        assert_eq!(out.clips[0][0].length, 2 * PPQ);
+        assert_eq!(out.clips[0][0].kind, ClipKind::Automation);
+        assert_eq!(rr::trigger_length(&song.automations[0], &Note { length: PPQ, ..Default::default() }), PPQ);
+
+        // rackauto190ow_the_pattern_clip_decides_where_its_steps_play: offset clip from beat 8, cut at beat 11
+        let mut song = trigger_song();
+        song.playlist[0].start = 8 * PPQ;
+        song.playlist[0].offset = 2 * PPQ;
+        song.playlist[0].length = 4 * PPQ;
+        let out = rr::build_trigger_clips(&song, 1);
+        assert_eq!(out.clips[0][0].start, 10 * PPQ); // 8 - 2 + 4
+        let empty_groups = vec![Vec::new()];
+        let no_clips: Vec<Vec<usize>> = vec![Vec::new()];
+        let at = |tick: f64| rr::automation_value_at(&song, 0, tick, -1.0, &empty_groups, &no_clips, &out.clips);
+        assert!(at(9.5 * PPQ as f64).is_nan());
+        assert!((at(10.5 * PPQ as f64) - 0.25).abs() < 1e-6);
+        assert!((at(11.5 * PPQ as f64) - 0.75).abs() < 1e-6); // plays on past the clip's end (beat 12)
+        // a muted pattern clip starts nothing (but the automation stays triggered)
+        song.playlist[0].muted = true;
+        let out = rr::build_trigger_clips(&song, 1);
+        assert!(out.clips[0].is_empty());
+        assert_eq!(out.triggered[0], 1);
+    }
+
+    #[test]
+    fn a_trigger_and_a_playlist_clip_the_later_start_wins() {
+        // rackauto190ow_a_trigger_and_a_playlist_clip_the_later_start_wins
+        let mut song = trigger_song();
+        song.playlist.clear();
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 2 * PPQ, length: 2 * PPQ, ..Default::default() });
+        let clips = vec![vec![0usize]];
+        let triggers = vec![vec![Clip { kind: ClipKind::Automation, automation: 0, start: 3 * PPQ, length: 2 * PPQ, ..Default::default() }]];
+        let groups = vec![Vec::new()];
+        let at = |beat: f64| rr::automation_value_at(&song, 0, beat * PPQ as f64, -1.0, &groups, &clips, &triggers);
+        assert!((at(3.0) - 0.0).abs() < 1e-6); // the step starts exactly here (the C++ checks beat 3 before adding it)
+        assert!((at(3.5) - 0.25).abs() < 1e-6); // the step started later: it plays
+        assert!((at(2.5) - 0.25).abs() < 1e-6); // before it, the clip
+        assert!((at(4.5) - 0.75).abs() < 1e-6); // the Playlist clip ended; the trigger plays on
+        assert!(at(1.0).is_nan());
+        // eval_tick reads the playing clip one tick on, capped at its end (round 190tk)
+        let v = rr::automation_value_at(&song, 0, 2.5 * PPQ as f64, 3.0 * PPQ as f64, &groups, &clips, &triggers);
+        assert!((v - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn groups_and_link_slots_follow_the_clip_that_plays() {
+        // autolinks190ov_a_shared_control_follows_the_clip_that_plays + issue #97's grouping
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(3));
+        song.automations.push(held(fader(1), 0.3, 2 * PPQ));
+        let mut linked = held(fader(1), 0.8, 2 * PPQ);
+        linked.links = vec![
+            AutomationLink { target: fader(1), formula: String::new(), scale: Vec::new() },
+            AutomationLink { target: fader(2), formula: String::new(), scale: vec![0.2, 0.6] },
+        ];
+        song.automations.push(linked);
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: 2 * PPQ, ..Default::default() });
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 1, start: 2 * PPQ, length: 2 * PPQ, ..Default::default() });
+        let clips = vec![vec![0usize], vec![1usize]];
+        let triggers: Vec<Vec<Clip>> = vec![Vec::new(), Vec::new()];
+        let zone = vec![0u8, 0];
+        let triggered = vec![0u8, 0];
+
+        // the plain automation is not grouped (its peer carries links, so it plays no clips of its own slot)
+        let mut groups = rr::automation_groups(&song, 2, &zone, &triggered, &clips, &triggers);
+        assert_eq!(groups.followers, vec![0, 0]);
+        assert!(groups.groups.iter().all(|g| g.is_empty()));
+
+        let (slots, next) = rr::build_link_slots(&song, 2, &zone, &triggered, &clips, &triggers, &mut groups, 2, 1024);
+        assert_eq!(next, 4);
+        assert_eq!(slots.len(), 2);
+        // fader 1: shared slot (the plain clip + the linked clip), the plain automation became a follower
+        assert_eq!(slots[0].automation, -1);
+        assert_eq!(slots[0].slot, 2);
+        let members: Vec<(i32, i32)> = slots[0].members.iter().map(|m| (m.automation, m.link)).collect();
+        assert_eq!(members, vec![(0, -1), (1, 0)]);
+        assert_eq!(groups.followers[0], 1);
+        // fader 2: the linked clip's second link alone, with its scale
+        assert_eq!(slots[1].automation, 1);
+        assert_eq!(slots[1].slot, 3);
+        assert_eq!(slots[1].scale, vec![0.2f32, 0.6]);
+        assert!(slots[1].members.is_empty());
+
+        // the shared slot follows the clip that plays: 0.3 before beat 2, 0.8 after, 0.8 held after the end
+        let at = |tick: f64| rr::link_group_value_at(&song, &clips, &slots[0], tick, -1.0);
+        assert!((at(PPQ as f64) - 0.3).abs() < 1e-6);
+        assert!((at(3.0 * PPQ as f64) - 0.8).abs() < 1e-6);
+        assert!((at(5.0 * PPQ as f64) - 0.8).abs() < 1e-6);
+        assert!(at(-1.0).is_nan());
+
+        // linkScaled (AutoLinks190ov's scale checks): straight lines between points, clamped
+        assert!((rr::link_scaled(&[0.0, 1.0, 0.5], 0.25) - 0.5).abs() < 1e-6);
+        assert!((rr::link_scaled(&[0.0, 1.0, 0.5], 0.75) - 0.75).abs() < 1e-6);
+        assert_eq!(rr::link_scaled(&[0.0, 1.0, 0.5], 2.0), 0.5);
+        assert_eq!(rr::link_scaled(&[], 0.3), 0.3);
+    }
+
+    #[test]
+    fn several_clips_on_one_target_share_a_slot_lowest_keeps_a_tie() {
+        // issue #97: two plain clips on fader 1 group into the later automation's slot
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(3));
+        song.automations.push(held(fader(1), 0.3, 2 * PPQ));
+        song.automations.push(held(fader(1), 0.8, 2 * PPQ));
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: 2 * PPQ, ..Default::default() });
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 1, start: PPQ, length: 2 * PPQ, ..Default::default() });
+        let clips = vec![vec![0usize], vec![1usize]];
+        let triggers: Vec<Vec<Clip>> = vec![Vec::new(), Vec::new()];
+        let zone = vec![0u8, 0];
+        let triggered = vec![0u8, 0];
+        let groups = rr::automation_groups(&song, 2, &zone, &triggered, &clips, &triggers);
+        assert_eq!(groups.groups[1], vec![0, 1]);
+        assert_eq!(groups.followers, vec![1, 0]);
+        assert!(groups.groups[0].is_empty());
+        // triggerSlot: the follower's value goes to its holder's slot
+        assert_eq!(rr::trigger_slots(2, &groups.followers, &groups.groups, false, true), vec![1, 1]);
+        assert_eq!(rr::trigger_slots(2, &groups.followers, &groups.groups, false, false), vec![-1, -1]);
+        // at a tie (both started) the lower automation keeps it; a later start wins
+        let at = |tick: f64| rr::automation_value_at(&song, 1, tick, -1.0, &groups.groups, &clips, &triggers);
+        assert!((at(0.5 * PPQ as f64) - 0.3).abs() < 1e-6);
+        assert!((at(1.5 * PPQ as f64) - 0.8).abs() < 1e-6);
+        assert!((at(2.5 * PPQ as f64) - 0.8).abs() < 1e-6); // only the second still plays
+    }
+
+    #[test]
+    fn midi_routes_reach_plugins_patchers_and_slots_on_the_port() {
+        // patcher_midi_out_channel_reaches_patchers_on_its_port (Patcher162Tests.inc) over fake Patcher sources:
+        // a MIDI Out on port 4 / channel 2 -> a Patcher taking port 4 (passing it on to port 6, channel 9), a
+        // plugin on port 4, a plugin on port 6, and a mixer-slot Patcher on insert 2 taking port 4.
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(3));
+        let mut midi_out = ChannelDef { instrument: InstrumentKind::MidiOut, ..Default::default() };
+        let mut st = lynx_core::midiout::State::new();
+        st.port = 4;
+        st.channel = 2;
+        midi_out.plugin_state = lynx_core::cowvector::CowVector::from_vec(lynx_core::midiout::write(&st));
+        song.channels.push(midi_out);
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Patcher, ..Default::default() });
+        let mut plug6 = ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() };
+        plug6.plugin.midi_in_port = 6;
+        song.channels.push(plug6);
+        let mut plug4 = ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() };
+        plug4.plugin.midi_in_port = 4;
+        song.channels.push(plug4);
+        let mut plug_out = ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() };
+        plug_out.plugin.midi_out_port = 7;
+        song.channels.push(plug_out);
+        let mut plug_in = ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() };
+        plug_in.plugin.midi_in_port = 7;
+        song.channels.push(plug_in);
+        song.mixer[2].effects.push(EffectSlot { kind: EffectKind::Patcher, ..Default::default() });
+
+        let src = rr::MidiRouteSources {
+            patcher_input_ports: &|_| vec![4],
+            patcher_outputs_of: &|_doc, pin| {
+                if pin == lynx_core::song::values::patch_midi_port_pin(4) {
+                    vec![rr::MidiPortRoute { port: 6, midi_channel: 9 }]
+                } else {
+                    Vec::new()
+                }
+            },
+            patcher_vfx_host_ports: &|_| Vec::new(),
+            patcher_midi_effect_rack: &|_| None,
+            vfx_state: &|_| None,
+            effect_midi_in_port: &|_| -1,
+        };
+        let routes = rr::build_midi_routes(&song, &src);
+        let out = &routes.midi_routes_out[0];
+        assert!(out.contains(&rr::MidiRoute { other: 1, port: 4, midi_channel: 2, port_only: false }));
+        assert!(out.contains(&rr::MidiRoute { other: 3, port: 4, midi_channel: 2, port_only: false }));
+        // the Patcher passes port 4 on to port 6 on channel 9: the plugin there is a target too
+        assert!(out.contains(&rr::MidiRoute { other: 2, port: 6, midi_channel: 9, port_only: false }));
+        assert_eq!(routes.midi_targets[0], vec![2, 3]); // plugins only (the Patcher is not one)
+        assert!(routes.midi_sources[2].contains(&0));
+        assert!(routes.has_midi_routes);
+        assert_eq!(routes.midi_out_channel[0], 2);
+        assert_eq!(routes.dashboard_channels, vec![0]);
+        assert_eq!(routes.hardware_midi_port[0], 4);
+        assert!(routes.hardware_midi_channels.contains(&0));
+        // the mixer-slot Patcher on insert 2 takes port 4
+        assert!(routes.has_effect_midi_routes);
+        assert_eq!(routes.effect_midi_routes[0], vec![rr::EffectMidiRoute { track: 2, slot: 0, port: 4, midi_channel: 2, port_only: false }]);
+        // a plugin's own output port: the plugin whose input port it is, and its hardware port
+        assert_eq!(routes.midi_out_targets[4], vec![5]);
+        assert!(routes.has_midi_outputs);
+        assert_eq!(routes.hardware_midi_port[4], 7);
+    }
+
+    #[test]
+    fn automation_clips_sort_and_lanes_take_their_clips() {
+        use lynx_core::song::links::AutomationLane;
+        use lynx_core::song::playlist::PlaylistTrack;
+        // round 177b lanes: a lane automation's own clips don't play as clips; a muted automation's do not either
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(2));
+        song.automations.push(held(fader(1), 0.5, PPQ)); // 0: lane automation, has points
+        song.automations.push(held(fader(1), 0.8, PPQ)); // 1: plain peer on the same target
+        let mut muted = held(fader(2), 0.2, PPQ);
+        muted.muted = true;
+        song.automations.push(muted); // 2
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 2 * PPQ, length: PPQ, ..Default::default() }); // 0
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: PPQ, ..Default::default() }); // 1
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 5 * PPQ, length: PPQ, muted: true, ..Default::default() }); // 2: muted clip
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 2, start: 0, length: PPQ, ..Default::default() }); // 3
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 1, start: 0, length: PPQ, ..Default::default() }); // 4
+
+        let (clips, zone) = rr::build_automation_clips(&song, 3);
+        assert_eq!(clips[0], vec![1, 0]); // sorted by start, the muted clip excluded
+        assert_eq!(clips[2], vec![3]);
+        assert_eq!(zone, vec![0, 0, 0]);
+
+        let mut song = song;
+        song.playlist_tracks.push(PlaylistTrack { lanes: vec![AutomationLane { automation: 0, height: 1 }], ..Default::default() });
+        let tables = rr::build_automation_tables(&song, 3);
+        assert!(tables.clips[0].is_empty()); // the lane took its clips
+        assert!(tables.clips[2].is_empty()); // the muted automation drives nothing
+        assert_eq!(tables.clips[1], vec![4]);
+        assert_eq!(tables.lanes.len(), 1);
+        assert_eq!(tables.lanes[0].automation, 0);
+        assert_eq!(tables.lanes[0].clip_peers, vec![1]); // the same-target automation that still has clips
+        assert!(tables.live.is_empty());
+        assert!(!tables.triggers.pattern_triggers);
+    }
+
+    #[test]
+    fn a_lane_takes_its_follower_peers_holder_slot() {
+        // (2496-2506): a lane's peer that is a follower reads the slot that holds its group
+        use lynx_core::song::links::AutomationLane;
+        use lynx_core::song::playlist::PlaylistTrack;
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(3));
+        song.automations.push(held(fader(1), 0.3, 2 * PPQ));
+        song.automations.push(held(fader(1), 0.8, 2 * PPQ));
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: 2 * PPQ, ..Default::default() });
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 1, start: PPQ, length: 2 * PPQ, ..Default::default() });
+        let triggers: Vec<Vec<Clip>> = vec![Vec::new(), Vec::new()];
+        let zone = vec![0u8, 0];
+        let triggered = vec![0u8, 0];
+        let mut clips = vec![vec![0usize], vec![1usize]];
+        let groups = rr::automation_groups(&song, 2, &zone, &triggered, &clips, &triggers);
+        assert_eq!(groups.groups[1], vec![0, 1]); // automation 1 holds the slot, 0 is the follower
+
+        song.playlist_tracks.push(PlaylistTrack { lanes: vec![AutomationLane { automation: 1, height: 1 }], ..Default::default() });
+        let mut triggers2 = triggers.clone();
+        let mut triggered2 = triggered.clone();
+        let mut lanes = rr::lane_automations(&song, 2, &mut clips, &mut triggers2, &mut triggered2);
+        assert_eq!(lanes[0].clip_peers, vec![0]);
+        rr::lane_clip_slots(&mut lanes, &groups);
+        assert_eq!(lanes[0].clip_slots, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn binds_drive_their_targets_last_wins() {
+        use lynx_core::song::links::{ModKind, Modulator};
+        use lynx_core::song::mixer::Vca;
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(3));
+        song.channels.push(ChannelDef::default()); // 0: Synth
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() }); // 1
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Sampler, ..Default::default() }); // 2
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Sytrus, ..Default::default() }); // 3
+        song.mixer[1].effects.push(EffectSlot { kind: EffectKind::Plugin, ..Default::default() });
+        song.mixer[2].effects.push(EffectSlot::default());
+        song.vcas.push(Vca::default());
+        song.modulators.push(Modulator { kind: ModKind::Macro, ..Default::default() });
+        let tgt = |kind: AutomationTargetKind, index: i32, slot: i32, param: i32| AutomationTarget { kind, index, slot, param };
+        let mut binds = rr::AutomationBinds::new(&song);
+
+        assert!(rr::bind_automation_target(&song, &mut binds, 5, &tgt(AutomationTargetKind::ChannelVolume, 0, 0, 0)));
+        assert!(rr::bind_automation_target(&song, &mut binds, 6, &tgt(AutomationTargetKind::ChannelVolume, 0, 0, 0)));
+        assert_eq!(rr::bound_slot(&song, &binds, &tgt(AutomationTargetKind::ChannelVolume, 0, 0, 0)), 6); // last wins
+        assert!(!rr::bind_automation_target(&song, &mut binds, 7, &tgt(AutomationTargetKind::ChannelVolume, 9, 0, 0)));
+        assert!(rr::bind_automation_target(&song, &mut binds, 8, &tgt(AutomationTargetKind::ChannelAdjust, 1, 0, 1)));
+        assert_eq!(binds.channel_adjust[1], [ -1, 8 ]);
+        assert!(!rr::bind_automation_target(&song, &mut binds, 9, &tgt(AutomationTargetKind::ChannelAdjust, 1, 0, 3))); // Mod X offset: not automatable
+        assert!(rr::bind_automation_target(&song, &mut binds, 10, &tgt(AutomationTargetKind::MixerVolume, 2, 0, 0)));
+        assert!(rr::bind_automation_target(&song, &mut binds, 11, &tgt(AutomationTargetKind::EffectParam, 1, 0, 3)));
+        assert_eq!(rr::hosted_slot(&binds, &tgt(AutomationTargetKind::EffectParam, 1, 0, 3)), 11); // a plugin slot's parameter
+        assert!(rr::bind_automation_target(&song, &mut binds, 12, &tgt(AutomationTargetKind::EffectParam, 2, 0, 3)));
+        assert_eq!(rr::bound_slot(&song, &binds, &tgt(AutomationTargetKind::EffectParam, 2, 0, 3)), 12);
+        assert!(rr::bind_automation_target(&song, &mut binds, 13, &tgt(AutomationTargetKind::EffectMix, 1, 0, 0)));
+        assert_eq!(binds.effect_mix[1][0], 13);
+        assert!(rr::bind_automation_target(&song, &mut binds, 14, &tgt(AutomationTargetKind::Tempo, 0, 0, 0)));
+        assert_eq!(binds.tempo_automation, 14);
+        // a route's level: the last bind of the same route wins, in place
+        assert!(rr::bind_automation_target(&song, &mut binds, 15, &tgt(AutomationTargetKind::MixerSend, 1, 0, 0)));
+        assert!(rr::bind_automation_target(&song, &mut binds, 16, &tgt(AutomationTargetKind::MixerSend, 1, 0, 0)));
+        assert_eq!(binds.route_autos.len(), 1);
+        assert_eq!(rr::bound_slot(&song, &binds, &tgt(AutomationTargetKind::MixerSend, 1, 0, 0)), 16);
+        // channelParam: the pitch knob binds the channel's pitch; engines take their own parameters
+        assert!(rr::bind_automation_target(&song, &mut binds, 17, &tgt(AutomationTargetKind::ChannelParam, 0, 0, rr::CHANNEL_PITCH_PARAM)));
+        assert_eq!(binds.channel_pitch[0], 17);
+        assert_eq!(rr::bound_slot(&song, &binds, &tgt(AutomationTargetKind::ChannelParam, 0, 0, rr::CHANNEL_PITCH_PARAM)), 17);
+        assert!(rr::bind_automation_target(&song, &mut binds, 18, &tgt(AutomationTargetKind::ChannelParam, 1, 0, 42)));
+        assert_eq!(rr::hosted_slot(&binds, &tgt(AutomationTargetKind::ChannelParam, 1, 0, 42)), 18);
+        assert!(rr::bind_automation_target(&song, &mut binds, 19, &tgt(AutomationTargetKind::ChannelParam, 2, 0, 3))); // Sampler knob 3
+        assert!(rr::bind_automation_target(&song, &mut binds, 20, &tgt(AutomationTargetKind::ChannelParam, 3, 0, 18))); // Sytrus main page
+        assert!(rr::bind_automation_target(&song, &mut binds, 21, &tgt(AutomationTargetKind::ChannelParam, 0, 0, 0x2800))); // LYNX Synth knob 0
+        assert!(!rr::bind_automation_target(&song, &mut binds, 22, &tgt(AutomationTargetKind::ChannelParam, 0, 0, 9999)));
+        assert!(rr::bind_automation_target(&song, &mut binds, 23, &tgt(AutomationTargetKind::VcaLevel, 0, 0, 0)));
+        assert_eq!(binds.vca_level[0], 23);
+        assert!(rr::bind_automation_target(&song, &mut binds, 24, &tgt(AutomationTargetKind::ModulatorMacro, 0, 0, 0)));
+        assert_eq!(binds.mod_feed_macro[0], 24);
+        assert!(!rr::bind_automation_target(&song, &mut binds, 25, &tgt(AutomationTargetKind::None, 0, 0, 0)));
+        assert!(binds.has_automation);
+    }
+
+    #[test]
+    fn event_lanes_skip_tempo_and_share_by_target() {
+        use lynx_core::song::automation::{PatternEvent, PatternEvents};
+        let lane = |target: AutomationTarget, events: Vec<(i64, f32)>| PatternEvents {
+            target,
+            events: events.into_iter().map(|(tick, value)| PatternEvent { tick, value }).collect(),
+        };
+        let mut song = Song::default();
+        song.mixer.assign(Song::default_mixer(3));
+        let mut p0 = Pattern::default();
+        p0.events = vec![
+            lane(fader(1), vec![(0, 0.5)]),
+            lane(AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() }, vec![(0, 0.5)]), // tempo: not driven by events
+            lane(fader(1), vec![(0, 1.0)]),
+        ];
+        let mut p1 = Pattern::default();
+        p1.events = vec![
+            lane(fader(1), vec![(0, 0.25)]),
+            lane(AutomationTarget { kind: AutomationTargetKind::ChannelVolume, index: 0, ..Default::default() }, vec![(0, 0.75)]),
+            lane(fader(2), vec![]), // empty: skipped
+        ];
+        song.patterns = vec![p0, p1];
+        song.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, start: 2 * PPQ, length: PPQ, ..Default::default() }); // 0
+        song.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, start: 0, length: PPQ, ..Default::default() }); // 1
+        song.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 1, start: 0, length: PPQ, muted: true, ..Default::default() }); // 2: muted
+
+        assert_eq!(rr::pattern_clips(&song), vec![vec![1, 0], vec![]]);
+
+        let (lanes, shared, next) = rr::event_lanes(&song, 10, 1024);
+        assert_eq!(next, 14);
+        let got: Vec<(i32, i32, i32, i32)> = lanes.iter().map(|l| (l.pattern, l.lane, l.slot, l.shared)).collect();
+        // round 190om: the three fader-1 lanes share the last one's slot (12); the channel-volume lane is unshared
+        assert_eq!(got, vec![(0, 0, 10, 12), (0, 2, 11, 12), (1, 0, 12, 12), (1, 1, 13, -1)]);
+        assert_eq!(shared, vec![vec![2, 1, 0]]);
+
+        // slots run out at maxAutomations (the two lanes within the cap still share)
+        let (lanes, shared, next) = rr::event_lanes(&song, 10, 12);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(shared, vec![vec![1, 0]]);
+        assert_eq!(lanes[0].shared, 11);
+        assert_eq!(next, 12);
+    }
+}
 
 // ---------------------------------------------------------------- Instruments.cpp switches and gain
 
@@ -5295,6 +5815,276 @@ fn render_ahead_plans_blocks_as_the_callback_does() {
     assert!(h.samples == 4 && h.last);
 }
 
+// RenderAhead.cpp `prepare` / `producing` / the tweak hold (tests/RenderAhead190gqTests.inc's rig: prepare at
+// 44100/2048, the window defaulting to about 23 ms when the caller never set one)
+#[test]
+fn render_ahead_prepare_producing_and_tweak_hold() {
+    use crate::render_ahead::renderahead::{transport_tps, Partition, SubBlock};
+    use crate::render_ahead::RenderAhead;
+    use crate::rack_render::SplitBlock;
+
+    let mut a = RenderAhead::default();
+    a.set_window_samples(0);
+    a.prepare(44100.0, 32);
+    assert_eq!(a.window_samples(), 1023); // lround(0.0232 * 44100)
+    assert_eq!(a.max_block(), 64); // prepare's floor
+    assert_eq!(a.sample_rate(), 44100.0);
+    assert!(!a.halted() && !a.is_running() && !a.engaged());
+
+    assert!(a.engage(Partition::default(), 64, 512));
+    assert_eq!(a.entry_count(), 64); // min(maxEntries, poolSamples / stride)
+    assert_eq!(a.target_fill(), 16); // ceil(1023 / 64)
+    assert!(a.model_stop()); // engage: nothing past the last planned block is foreseen
+    a.set_running(true);
+    assert!(!a.producing()); // modelStop alone blocks the thread
+    let sb = SubBlock { start: 0.0, samples: 64, next: 64.0 * transport_tps(120.0, 44100.0), last: false };
+    a.advance_thread_model(&sb, 64);
+    assert!(!a.model_stop());
+    assert_eq!(a.next_done(), 0); // a whole device block wraps to 0
+    assert!(a.producing()); // fill 0 < target 16
+
+    for i in 0..16 {
+        assert!(a.produce(i as f64 * 64.0, 64, true, &mut |l, _| {
+            l.fill(1.0);
+            SplitBlock::new(64)
+        }));
+    }
+    assert_eq!(a.ring_fill(), 16);
+    assert!(!a.producing()); // the window is full
+
+    // the tweak hold: 250 ms at 44.1 kHz = 11025 samples, the target drops to one block
+    a.tweak_tick(7, 64);
+    assert_eq!(a.tweak_hold_samples(), 11025); // a changed count re-arms; that block does not count down
+    assert_eq!(a.effective_target_fill(), 1);
+    a.tweak_tick(7, 1025);
+    assert_eq!(a.tweak_hold_samples(), 10000);
+    a.tweak_tick(8, 10000);
+    assert_eq!(a.tweak_hold_samples(), 11025); // a new tweak re-arms again
+    a.tweak_tick(8, 20000);
+    assert_eq!(a.tweak_hold_samples(), 0);
+    assert_eq!(a.effective_target_fill(), 16);
+
+    a.set_drain(true);
+    assert!(!a.producing());
+    a.set_drain(false);
+    a.halt();
+    assert!(a.halted() && !a.producing() && !a.engaged());
+    a.resume();
+    assert!(!a.halted());
+
+    // prepare while engaged drops the ring and resets it; a set window survives, an unset one recomputes
+    assert!(a.engage(Partition::default(), 64, 512));
+    assert!(a.produce(0.0, 64, true, &mut |_, _| SplitBlock::new(64)));
+    assert_eq!(a.ring_fill(), 1);
+    a.prepare(48000.0, 512);
+    assert!(!a.engaged());
+    assert_eq!(a.ring_fill(), 0);
+    assert_eq!(a.entry_count(), 0);
+    assert_eq!(a.window_samples(), 1023);
+    assert_eq!(a.sample_rate(), 48000.0);
+    a.set_window_samples(0);
+    a.prepare(48000.0, 512);
+    assert_eq!(a.window_samples(), 1114); // lround(0.0232 * 48000)
+}
+
+// RenderAhead.cpp threadLoop job choice + the inline sync point (processBlock's `planSubBlock` there)
+#[test]
+fn render_ahead_thread_model_worker_choice_and_pacing() {
+    use crate::render_ahead::renderahead::{plan_sub_block, transport_tps, Partition, TransportModel};
+    use crate::render_ahead::RenderAhead;
+
+    let mut a = RenderAhead::default();
+    a.prepare(44100.0, 512);
+    assert!(a.engage(Partition::default(), 64, 512)); // target fill 16 at the default window
+    let mut m = TransportModel::new();
+    m.device_block = 64;
+    m.song_mode = true;
+    m.loop_start = 960.0;
+    m.loop_end = 1920.0;
+    a.adopt_thread_model(m.clone());
+    assert!(a.model_stop());
+    a.set_running(true);
+    let tps = transport_tps(120.0, 44100.0);
+    assert!(a.plan_thread_job(tps).is_none()); // modelStop: nothing is foreseen yet
+
+    // the callback renders one block inline and the thread goes on after it, exactly as planned
+    let inline = plan_sub_block(&m, 1000.0, 0, tps);
+    assert!(a.sync_model_after_inline(&inline, 1000.0, 64, 0, 64));
+    assert!(!a.model_stop());
+    assert_eq!(a.next_done(), 0);
+    assert!((a.next_position() - (1000.0 + 64.0 * tps)).abs() < 1e-9);
+    let tj = a.plan_thread_job(tps).expect("producing after the inline sync");
+    assert_eq!(tj.start, 1000.0 + 64.0 * tps);
+    assert_eq!(tj.samples, 64);
+    a.advance_thread_model(&tj, 64);
+    // a block the model did not plan stops the thread again
+    assert!(!a.sync_model_after_inline(&inline, 1000.0, 32, 0, 64));
+    assert!(a.model_stop());
+
+    // the worker choice: thin window -> workers; comfortable -> serial; starving -> workers only near dry
+    let d = a.thread_job_decision(0, true, false, false);
+    assert!(d.use_workers && !d.park_after);
+    assert!(!a.thread_job_decision(10, true, false, false).use_workers);
+    assert!(!a.thread_job_decision(0, false, false, false).use_workers); // no pool
+    assert!(a.thread_job_decision(1, true, true, false).use_workers);
+    assert!(!a.thread_job_decision(2, true, true, false).use_workers);
+    assert!(a.thread_job_decision(0, true, false, true).park_after); // last block: park the workers
+
+    // a serial load of 0.8 (job time / block time, EMA 0.1): heavy, the workers take part for good...
+    let job_ns = 0.8 * 512.0 / 44100.0 * 1.0e9;
+    for _ in 0..64 {
+        a.note_thread_job(false, job_ns, 512, 44100.0);
+    }
+    assert!(a.serial_load() >= 0.7);
+    assert_eq!(a.jobs_since_serial(), 0);
+    assert!((a.serial_load_seen() - a.serial_load() as f32).abs() < 1e-6);
+    assert!(a.thread_job_decision(10, true, false, false).use_workers);
+    // ...except one serial measure every 256 worker jobs while the window is at least half full
+    for _ in 0..256 {
+        a.note_thread_job(true, 0.0, 512, 44100.0);
+    }
+    assert_eq!(a.jobs_since_serial(), 256);
+    assert!(!a.thread_job_decision(10, true, false, false).use_workers);
+    assert!(!a.thread_job_decision(10, true, true, false).use_workers); // starving ignores heavy
+
+    // pacing while the UI starves: as long as the block took, clamped to 0.5..4 ms
+    assert_eq!(a.pace_ms(2.0e6, true, 1, false), Some(2.0));
+    assert_eq!(a.pace_ms(100.0e6, true, 5, false), Some(4.0));
+    assert_eq!(a.pace_ms(1000.0, true, 1, false), Some(0.5));
+    assert_eq!(a.pace_ms(2.0e6, false, 1, false), None);
+    assert_eq!(a.pace_ms(2.0e6, true, 1, true), None);
+    assert_eq!(a.pace_ms(2.0e6, true, 0, false), None);
+}
+
+// RenderAhead.cpp processBlock decisions: `want` / `hardStop` / steady block size / editor poll / engage-blocked,
+// and routeLiveEvents' promotion (the live note into the part rendered ahead joins the live part)
+#[test]
+fn render_ahead_want_steady_blocked_and_live_routing() {
+    use crate::render_ahead::renderahead::{Block, Partition, TransportModel};
+    use crate::render_ahead::{LiveRoute, RenderAhead};
+    use std::sync::atomic::Ordering;
+
+    let mut a = RenderAhead::default();
+    a.prepare(44100.0, 512);
+    let mut m = TransportModel::new();
+    m.device_block = 64;
+    let mut block = Block::new();
+    block.playing = true;
+    block.samples = 64;
+    assert!(a.want(true, Some(&m), &block, false));
+    assert!(!a.want(false, Some(&m), &block, false)); // the option is off
+    assert!(!a.want(true, None, &block, false));
+    let mut bad = m.clone();
+    bad.predictable = false;
+    assert!(!a.want(true, Some(&bad), &block, false));
+    let mut b2 = block;
+    b2.metering = false;
+    assert!(!a.want(true, Some(&m), &b2, false));
+    let mut b2 = block;
+    b2.tempo_override = 120.0;
+    assert!(!a.want(true, Some(&m), &b2, false));
+    let mut b2 = block;
+    b2.samples = 0;
+    assert!(!a.want(true, Some(&m), &b2, false));
+    let mut big = m.clone();
+    big.device_block = 1024; // over prepare's max block
+    assert!(!a.want(true, Some(&big), &block, false));
+    assert!(!a.want(true, Some(&m), &block, true)); // no audio pool yet
+
+    assert!(a.engage(Partition::default(), 64, 512));
+    assert!(!a.hard_stop(Some(&m), &block, false));
+    let mut stopped = block;
+    stopped.playing = false;
+    assert!(a.hard_stop(Some(&m), &stopped, false));
+    assert!(a.hard_stop(Some(&m), &b2, false)); // b2 has 0 samples here
+    let mut b2 = block;
+    b2.tempo_override = 120.0;
+    assert!(a.hard_stop(Some(&m), &b2, false));
+    let mut other = m.clone();
+    other.device_block = 128; // not the engaged stride
+    assert!(a.hard_stop(Some(&other), &block, false));
+    assert!(a.hard_stop(Some(&m), &block, true));
+
+    // steady: with an engagement made, the block size must hold for half a second
+    assert!(!a.steady());
+    a.note_block_size(64, 22050);
+    assert_eq!(a.stable_samples(), 0); // first sighting resets
+    assert!(!a.steady());
+    a.note_block_size(64, 22050);
+    assert_eq!(a.stable_samples(), 22050);
+    assert!(a.steady());
+    a.note_block_size(128, 22050);
+    assert_eq!(a.stable_samples(), 0);
+    assert!(!a.steady());
+
+    // the editors are polled every 2048 samples
+    assert!(!a.editor_poll_tick(1024));
+    assert!(a.editor_poll_tick(1024));
+    assert!(a.editor_poll_tick(2048));
+
+    // a failed engage blocks re-trying for the same serial, targets and live seed
+    assert!(!a.engage_blocked_for(7, 3, 0));
+    a.record_engage_attempt(false, 7, 3, 0);
+    assert!(a.engage_blocked_for(7, 3, 0));
+    assert!(!a.engage_blocked_for(8, 3, 0));
+    assert!(!a.engage_blocked_for(7, 4, 0));
+    assert!(!a.engage_blocked_for(7, 3, 1));
+    a.record_engage_attempt(true, 7, 3, 0);
+    assert!(!a.engage_blocked_for(7, 3, 0));
+    assert!(a.sticky_on());
+    a.on_not_playing();
+    assert!(!a.sticky_on());
+
+    // live-note routing on a partition with channels 0 and 2 ahead
+    let mut a = RenderAhead::default();
+    a.prepare(44100.0, 512);
+    let mut p = Partition::default();
+    p.ahead_channel = vec![1, 0, 1];
+    assert!(a.engage(p, 64, 512));
+    assert_eq!(a.route_live_event(0), LiveRoute::ForwardNewPromotion);
+    assert_eq!(a.promoted_count(), 1);
+    assert!(a.promotion_pending());
+    assert_eq!(a.stats.promoted.load(Ordering::Relaxed), 1);
+    assert_eq!(a.route_live_event(0), LiveRoute::ForwardKnown);
+    assert_eq!(a.stats.promoted.load(Ordering::Relaxed), 1);
+    assert_eq!(a.route_live_event(1), LiveRoute::Local);
+    assert_eq!(a.route_live_event(5), LiveRoute::Local);
+    assert_eq!(a.route_live_event(-1), LiveRoute::Both);
+    assert_eq!(a.route_live_event(2000), LiveRoute::Local); // past maxChannels
+    assert!(a.partition_changed_tick(3));
+    assert!(!a.promotion_pending());
+    assert!(!a.partition_changed_tick(3));
+    assert!(a.partition_changed_tick(4));
+    a.on_not_playing();
+    assert_eq!(a.promoted_count(), 0);
+    assert_eq!(a.route_live_event(2), LiveRoute::ForwardNewPromotion);
+
+    // the jobs' transport options: any change waits for a sync
+    let mut a = RenderAhead::default();
+    let m = TransportModel::new();
+    a.adopt_thread_model(m.clone());
+    let jb = Block::new();
+    a.set_job_options(&jb, false, false, -1.0);
+    assert!(!a.job_options_changed(false, false, -1.0, &jb, &m));
+    assert!(a.job_options_changed(true, false, -1.0, &jb, &m)); // recording flipped
+    let mut jb2 = jb;
+    jb2.play_truncated = false;
+    assert!(a.job_options_changed(false, false, -1.0, &jb2, &m));
+    let mut m2 = m.clone();
+    m2.song_end = 3840.0;
+    assert!(a.job_options_changed(false, false, -1.0, &jb, &m2));
+
+    // the renderer claim: the thread's one attempt, then the callback's spin
+    assert!(a.try_claim_for_thread());
+    assert!(!a.try_claim_for_thread());
+    assert_eq!(a.owner(), 1);
+    a.release_claim();
+    assert!(a.claim_for_callback());
+    assert_eq!(a.owner(), 2);
+    a.release_claim();
+    assert_eq!(a.owner(), 0);
+}
+
 // ---------------------------------------------------------------- SnapshotExchange (tests.cpp, Issue32Tests.inc, Bugs190cTests.inc)
 
 mod snapshot_exchange_tests {
@@ -5515,5 +6305,742 @@ mod rt_stats_tests {
         stats.reset();
         let s = stats.snapshot();
         assert!(s.last_over_slowest == 0 && s.last_over_load == 0.0);
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp batched-block plans (buildUnitParams / buildLivePlan)
+
+mod rack_batch_plan_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{
+        Automation, AutomationLiveSource, ChannelDef, InstrumentKind, MixerTrack, Song,
+    };
+
+    fn channels(n: usize) -> Vec<ChannelDef> {
+        vec![ChannelDef::default(); n]
+    }
+
+    fn live_automation(channel: i32) -> Automation {
+        Automation { source: AutomationLiveSource { channel, ..Default::default() }, ..Default::default() }
+    }
+
+    fn binding(automation: i32, channel: i32, track: i32, slot: i32, param: i32) -> rr::PluginParamBinding {
+        rr::PluginParamBinding { automation, channel, track, slot, param }
+    }
+
+    // RackRenderer.cpp buildUnitParams: each binding's unit as applyPluginParam reaches it, in binding order.
+    #[test]
+    fn unit_params_groups_bindings_by_unit_in_order() {
+        let kinds = [InstrumentKind::Plugin, InstrumentKind::Plugin];
+        let present = [true, true];
+        let effects = vec![Vec::new(), vec![rr::EffectUnit::default()]];
+        let params = [binding(0, 1, 0, 0, 10), binding(1, -1, 1, 0, 20), binding(2, 0, 0, 0, 30), binding(3, 1, 0, 0, 40)];
+        let state = rr::UnitParamsState {
+            channel_kinds: &kinds,
+            instruments_present: &present,
+            mixer_tracks: 2,
+            effects: &effects,
+            plugin_params: &params,
+            ..Default::default()
+        };
+        let plan = rr::build_unit_params(&state);
+        assert!(plan.ok);
+        let t1 = rr::MAX_RENDER_CHANNELS + 1;
+        assert_eq!(&plan.start[0..3], &[0, 1, 3]);
+        assert_eq!(&plan.start[t1..t1 + 2], &[3, 4]);
+        assert_eq!(plan.params, vec![2, 0, 3, 1]);
+    }
+
+    // RackRenderer.cpp buildUnitParams: -2 (another unit) refuses the whole batch; -1 (sets nothing) is skipped.
+    #[test]
+    fn unit_params_refuses_cross_unit_bindings() {
+        let kinds = [InstrumentKind::MidiOut, InstrumentKind::Plugin];
+        let present = [true, true];
+        let midi = [true, false];
+        let params = [binding(0, 0, 0, 0, lynx_core::midicontrols::CC_BASE)];
+        let state = rr::UnitParamsState {
+            channel_kinds: &kinds,
+            instruments_present: &present,
+            midi_targets_nonempty: &midi,
+            plugin_params: &params,
+            ..Default::default()
+        };
+        assert!(!rr::build_unit_params(&state).ok);
+
+        // a pitch bend on a Layer reaches its children
+        let kinds = [InstrumentKind::Layer];
+        let params = [binding(0, 0, 0, 0, lynx_core::midicontrols::PITCH_BEND_BASE)];
+        let state = rr::UnitParamsState { channel_kinds: &kinds, instruments_present: &present[..1], plugin_params: &params, ..Default::default() };
+        let plan = rr::build_unit_params(&state);
+        assert!(!plan.ok && !plan.bend);
+
+        // a track binding past the effects sets nothing (-1) when it names a slot
+        let effects = vec![Vec::new()];
+        let params = [binding(0, -1, 0, 3, 0)];
+        let state = rr::UnitParamsState { effects: &effects, plugin_params: &params, ..Default::default() };
+        let plan = rr::build_unit_params(&state);
+        assert!(plan.ok && plan.params.is_empty());
+
+        // a negative slot reaches another unit (-2)
+        let params = [binding(0, -1, 0, -1, 0)];
+        let state = rr::UnitParamsState { effects: &effects, plugin_params: &params, ..Default::default() };
+        assert!(!rr::build_unit_params(&state).ok);
+    }
+
+    // RackRenderer.cpp buildUnitParams: the bend and timed flags, and follow-held-notes slots.
+    #[test]
+    fn unit_params_marks_bend_timed_and_held() {
+        let kinds = [InstrumentKind::Synth];
+        let present = [true];
+        let timed = [true];
+        let params = [binding(0, 0, 0, 0, 10)];
+        let state = rr::UnitParamsState {
+            channel_kinds: &kinds,
+            instruments_present: &present,
+            instrument_takes_timed: &timed,
+            plugin_params: &params,
+            ..Default::default()
+        };
+        let plan = rr::build_unit_params(&state);
+        assert!(plan.ok && plan.timed && !plan.bend);
+        // a pitch bend returns before the timed check (applyLiveControl handles it)
+        let params = [binding(0, 0, 0, 0, lynx_core::midicontrols::PITCH_BEND_BASE)];
+        let state = rr::UnitParamsState { plugin_params: &params, channel_kinds: &kinds, instruments_present: &present, ..Default::default() };
+        let plan = rr::build_unit_params(&state);
+        assert!(plan.ok && plan.bend && !plan.timed);
+
+        // an automated held-note follower is refused; a plain one with static settings is not
+        let effects = vec![vec![
+            rr::EffectUnit { follows_held_notes: true, ..Default::default() },
+            rr::EffectUnit { follows_held_notes: true, follows_held_notes_with_params: true, ..Default::default() },
+        ]];
+        let auto = vec![vec![[0; lynx_core::song::mixer::MAX_EFFECT_PARAMS], [-1; lynx_core::song::mixer::MAX_EFFECT_PARAMS]]];
+        let state = rr::UnitParamsState { effects: &effects, effect_param_auto: &auto, ..Default::default() };
+        assert!(rr::build_unit_params(&state).held);
+        let plain = vec![vec![effects[0][0]]];
+        let state = rr::UnitParamsState { effects: &plain, ..Default::default() };
+        assert!(!rr::build_unit_params(&state).held);
+        let effects = vec![vec![rr::EffectUnit { follows_held_notes: true, follows_held_notes_with_params: true, ..Default::default() }]];
+        let state = rr::UnitParamsState { effects: &effects, ..Default::default() };
+        assert!(rr::build_unit_params(&state).held);
+    }
+
+    fn plan_song() -> Song {
+        let mut song = Song::default();
+        song.channels.assign(channels(3));
+        song.mixer.assign(vec![MixerTrack::default(); 2]);
+        song.automations.push(live_automation(1));
+        song
+    }
+
+    // RackRenderer.cpp buildLivePlan: the source's upstream closure is round A, the rest round B.
+    #[test]
+    fn live_plan_splits_the_rounds() {
+        let song = plan_song();
+        let present = [true, true, true];
+        let next_start = [0, 1, 2, 2, 2];
+        let next = [1, 3];
+        let fused = [-1, -1, -1, -1];
+        let indegree = [0, 1, 0, 2];
+        let live = [0];
+        let state = rr::LivePlanState {
+            instruments_present: &present,
+            live_automations: &live,
+            graph_next_start: &next_start,
+            graph_next: &next,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            ..Default::default()
+        };
+        let plan = rr::build_live_plan(&song, &state);
+        assert!(plan.ok && plan.why.is_empty());
+        assert_eq!(plan.in_a, vec![true, true, false, false]);
+        assert_eq!(plan.roots_a, vec![0]);
+        assert_eq!(plan.roots_b, vec![2]);
+        assert_eq!((plan.count_a, plan.count_b), (2, 2));
+        assert_eq!(plan.source_start, vec![0, 0, 1, 1, 1]);
+        assert_eq!(plan.sources, vec![0]);
+    }
+
+    // RackRenderer.cpp buildLivePlan: a round-A unit that reads a live value from a source it cannot have seen.
+    #[test]
+    fn live_plan_refuses_a_late_read() {
+        let song = plan_song();
+        let present = [true, true, true];
+        let next_start = [0, 1, 2, 2, 2];
+        let next = [1, 3];
+        let fused = [-1, -1, -1, -1];
+        let indegree = [0, 1, 0, 2];
+        let live = [0];
+        let volume = [0, -1, -1]; // channel 0 reads automation 0, whose source is channel 1
+        let state = rr::LivePlanState {
+            instruments_present: &present,
+            live_automations: &live,
+            graph_next_start: &next_start,
+            graph_next: &next,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            channel_volume_auto: &volume,
+            ..Default::default()
+        };
+        let plan = rr::build_live_plan(&song, &state);
+        assert!(!plan.ok);
+        assert_eq!(plan.why, "a round-A channel reads a live value its source may not have written yet");
+    }
+
+    // RackRenderer.cpp buildLivePlan: every other reader or writer of a live slot refuses the two rounds.
+    #[test]
+    fn live_plan_refuses_other_readers_and_writers() {
+        use rr::ModRoutePlay;
+        let song = plan_song();
+        let present = [true, true, true];
+        let next_start = [0, 0, 0, 0, 0];
+        let fused = [-1, -1, -1, -1];
+        let indegree = [0, 0, 0, 0];
+        let live = [0];
+        let base = rr::LivePlanState {
+            instruments_present: &present,
+            live_automations: &live,
+            graph_next_start: &next_start,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            ..Default::default()
+        };
+        // a zone clip on the live automation
+        let zone = [1u8];
+        let state = rr::LivePlanState { zone_automations: &zone, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "clips, zone, tempo or crossfader on a live automation");
+        // the tempo and the crossfader
+        let state = rr::LivePlanState { tempo_automation: 0, ..base };
+        assert!(!rr::build_live_plan(&song, &state).ok);
+        let state = rr::LivePlanState { crossfader_automation: 0, ..base };
+        assert!(!rr::build_live_plan(&song, &state).ok);
+        // a VCA level
+        let vca = [0];
+        let state = rr::LivePlanState { vca_level_auto: &vca, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "a live VCA level");
+        // a lane, its peer, a link, a modulator route, a pattern event lane
+        let lane = [rr::LanePlay { automation: 0, ..Default::default() }];
+        let state = rr::LivePlanState { lane_automations: &lane, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "a live automation's lane");
+        let lane = [rr::LanePlay { automation: -1, clip_peers: vec![0], ..Default::default() }];
+        let state = rr::LivePlanState { lane_automations: &lane, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "a live lane peer");
+        let link = [rr::LinkSlot { automation: -1, slot: 0, formula: Default::default(), scale: Vec::new(), members: Vec::new() }];
+        let state = rr::LivePlanState { link_slots: &link, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "a link on a live slot");
+        let routes = [ModRoutePlay { slot: 0, source: -1 }];
+        let state = rr::LivePlanState { mod_routes: &routes, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "a modulator on a live slot");
+        let events = [rr::EventLane { slot: 0, ..Default::default() }];
+        let state = rr::LivePlanState { event_lanes: &events, ..base };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "pattern events on a live slot");
+    }
+
+    // RackRenderer.cpp buildLivePlan: the live index must exist; a source must be a task; no round A refuses.
+    #[test]
+    fn live_plan_refuses_bad_indices_and_sources() {
+        let mut song = Song::default();
+        song.channels.assign(channels(2));
+        song.mixer.assign(vec![MixerTrack::default()]);
+        let present = [true, true];
+        let next_start = [0, 0, 0];
+        let fused = [-1, -1];
+        let indegree = [0, 0];
+        let live = [0];
+        // no automation 0 in the song
+        let state = rr::LivePlanState {
+            instruments_present: &present,
+            live_automations: &live,
+            graph_next_start: &next_start,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            ..Default::default()
+        };
+        assert_eq!(rr::build_live_plan(&song, &state).why, "automation index");
+        // the Master is not a task
+        song.automations.push(Automation { source: AutomationLiveSource { track: 0, ..Default::default() }, ..Default::default() });
+        let plan = rr::build_live_plan(&song, &state);
+        assert!(!plan.ok);
+        assert_eq!(plan.why, "a source that is not a task (the Master, an empty slot, a channel past the graph)");
+        // a channel past the graph
+        song.automations[0] = live_automation(2);
+        assert_eq!(rr::build_live_plan(&song, &state).why, "a source that is not a task (the Master, an empty slot, a channel past the graph)");
+        // all of round A fused into itself: no round A
+        song.automations[0] = live_automation(0);
+        song.automations.push(live_automation(1));
+        let live = [0, 1];
+        let fused = [1, 0];
+        let state = rr::LivePlanState {
+            instruments_present: &present,
+            live_automations: &live,
+            graph_next_start: &next_start,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            ..Default::default()
+        };
+        let plan = rr::build_live_plan(&song, &state);
+        assert!(!plan.ok);
+        assert_eq!(plan.why, "no round A");
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp batchable (round 190kz / 190lv)
+
+mod rack_batchable_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{Automation, AutomationLiveSource, ChannelDef, InstrumentKind, MixerTrack, Song};
+
+    struct Fixture {
+        song: Song,
+        present: Vec<bool>,
+        kinds: Vec<InstrumentKind>,
+        next_start: Vec<i32>,
+        next: Vec<i32>,
+        fused: Vec<i32>,
+        indegree: Vec<i32>,
+        aux: Vec<usize>,
+        live: Vec<i32>,
+    }
+
+    impl Fixture {
+        fn new(channels: usize, tracks: usize) -> Self {
+            let mut song = Song::default();
+            song.channels.assign(vec![ChannelDef::default(); channels]);
+            song.mixer.assign(vec![MixerTrack::default(); tracks]);
+            let tasks = channels + tracks - 1;
+            Self {
+                song,
+                present: vec![true; channels],
+                kinds: vec![InstrumentKind::Plugin; channels],
+                next_start: vec![0; tasks + 1],
+                next: Vec::new(),
+                fused: vec![-1; tasks],
+                indegree: vec![0; tasks],
+                aux: vec![0; channels],
+                live: Vec::new(),
+            }
+        }
+
+        fn state(&self) -> rr::BatchableState<'_> {
+            rr::BatchableState {
+                block_rounds: true,
+                has_workers: true,
+                worker_count: 1,
+                has_buffers: true,
+                task_graph_enabled: true,
+                graph_ok: true,
+                multithread_generators: true,
+                multithread_mixer: true,
+                chunk_capacity: rr::CHUNK_CAPACITY as i32,
+                buffer_frames: rr::CHUNK_CAPACITY as i32,
+                zero_block_len: rr::CHUNK_CAPACITY as i32,
+                live_rounds: true,
+                graph_channels: self.present.len() as i32,
+                aux_output_channels: &self.aux,
+                unit: rr::UnitParamsState {
+                    channel_kinds: &self.kinds,
+                    instruments_present: &self.present,
+                    mixer_tracks: self.song.mixer.size(),
+                    ..Default::default()
+                },
+                live: rr::LivePlanState {
+                    instruments_present: &self.present,
+                    live_automations: &self.live,
+                    graph_next_start: &self.next_start,
+                    graph_next: &self.next,
+                    graph_fused: &self.fused,
+                    graph_indegree: &self.indegree,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+    }
+
+    fn plain() -> Fixture {
+        Fixture::new(3, 2)
+    }
+
+    // RackRenderer.cpp batchable: the plain case is batched.
+    #[test]
+    fn batchable_accepts_a_plain_state() {
+        let f = plain();
+        let d = rr::batchable(&f.song, 256, &f.state());
+        assert!(d.accepted && d.refusal.is_none() && !d.live_batch && d.unit_params_ok);
+    }
+
+    // RackRenderer.cpp batchable: the environment and task-graph refusals, in order.
+    #[test]
+    fn batchable_refuses_off_graph_and_big_blocks() {
+        let f = plain();
+        let mut s = f.state();
+        s.block_rounds = false;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::SwitchedOff));
+        let graph_cases: [fn(&mut rr::BatchableState); 9] = [
+            |s| s.has_workers = false,
+            |s| s.worker_count = 0,
+            |s| s.split = true,
+            |s| s.own_timeline = true,
+            |s| s.has_buffers = false,
+            |s| s.task_graph_enabled = false,
+            |s| s.graph_ok = false,
+            |s| s.multithread_generators = false,
+            |s| s.multithread_mixer = false,
+        ];
+        for (i, bad) in graph_cases.iter().enumerate() {
+            let mut s = f.state();
+            bad(&mut s);
+            assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::NoGraph), "graph case {i}");
+        }
+        // more samples than a mixer buffer holds
+        assert_eq!(rr::batchable(&f.song, rr::CHUNK_CAPACITY as i32 + 1, &f.state()).refusal, Some(rr::BatchRefusal::BigBlock));
+        let mut s = f.state();
+        s.buffer_frames = 64;
+        assert_eq!(rr::batchable(&f.song, 128, &s).refusal, Some(rr::BatchRefusal::BigBlock));
+        // the graph's own shape
+        let mut s = f.state();
+        s.graph_channels = 2;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::NoGraph));
+        let mut s = f.state();
+        s.live.graph_indegree = &[];
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::NoGraph));
+        let mut s = f.state();
+        s.live.graph_capacity = 1;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::NoGraph));
+        let mut f = plain();
+        f.aux[1] = 1;
+        assert_eq!(rr::batchable(&f.song, 256, &f.state()).refusal, Some(rr::BatchRefusal::NoGraph));
+    }
+
+    // RackRenderer.cpp batchable: MIDI between units, own notes, the PDC switch, launchers.
+    #[test]
+    fn batchable_refuses_midi_launchers_and_bypass() {
+        let f = plain();
+        let midi_cases: [fn(&mut rr::BatchableState); 6] = [
+            |s| s.has_midi_outputs = true,
+            |s| s.port_event_channels = 1,
+            |s| s.dashboard_channels = 1,
+            |s| s.vfx_channels = 1,
+            |s| s.has_effect_midi_routes = true,
+            |s| s.hardware_midi_channels = 1,
+        ];
+        for (i, bad) in midi_cases.iter().enumerate() {
+            let mut s = f.state();
+            bad(&mut s);
+            assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::MidiBetweenUnits), "midi case {i}");
+        }
+        let mut s = f.state();
+        s.own_any_on = true;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::MidiBetweenUnits));
+        let mut s = f.state();
+        s.own_wanted_any = true;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::MidiBetweenUnits));
+        let mut s = f.state();
+        s.any_bypass_when_idle = true;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::Other));
+        let launcher_cases: [fn(&mut rr::BatchableState); 6] = [
+            |s| s.launchers = true,
+            |s| s.launchers_running = true,
+            |s| s.running_launcher = true,
+            |s| s.performance_zone = 1,
+            |s| s.perf_running = true,
+            |s| s.perf_live_any_playing = true,
+        ];
+        for (i, bad) in launcher_cases.iter().enumerate() {
+            let mut s = f.state();
+            bad(&mut s);
+            assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::Launchers), "launcher case {i}");
+        }
+    }
+
+    // RackRenderer.cpp batchable: the unit-parameter refusals (bindings, held notes, timed parameters).
+    #[test]
+    fn batchable_refuses_unit_parameter_cases() {
+        let f = plain();
+        // a binding that reaches another unit
+        let midi = [true, false, false];
+        let params = [rr::PluginParamBinding { automation: 0, channel: 0, track: 0, slot: 0, param: lynx_core::midicontrols::CC_BASE }];
+        let mut s = f.state();
+        s.unit.midi_targets_nonempty = &midi;
+        s.unit.plugin_params = &params;
+        let d = rr::batchable(&f.song, 256, &s);
+        assert_eq!(d.refusal, Some(rr::BatchRefusal::Bindings));
+        assert!(!d.unit_params_ok);
+
+        // an effect that follows the held notes, automated
+        let effects = vec![vec![rr::EffectUnit { follows_held_notes: true, ..Default::default() }], Vec::new()];
+        let auto = vec![vec![[0; lynx_core::song::mixer::MAX_EFFECT_PARAMS]], Vec::new()];
+        let mut s = f.state();
+        s.unit.effects = &effects;
+        s.unit.effect_param_auto = &auto;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::HeldNotes));
+
+        // an editor previewing that slot's settings
+        let mut s = f.state();
+        s.unit.effects = &effects;
+        s.override_params = true;
+        s.override_track = 0;
+        s.override_slot = 0;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::HeldNotes));
+
+        // a bound instrument with sample-accurate parameters
+        let timed = [true, false, false];
+        let params = [rr::PluginParamBinding { automation: 0, channel: 0, track: 0, slot: 0, param: 10 }];
+        let mut s = f.state();
+        s.unit.instrument_takes_timed = &timed;
+        s.unit.plugin_params = &params;
+        s.sample_accurate_automation = true;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::TimedParams));
+        s.sample_accurate_automation = false;
+        assert!(rr::batchable(&f.song, 256, &s).accepted);
+    }
+
+    // RackRenderer.cpp batchable: live controllers only in two rounds the live plan proves exact.
+    #[test]
+    fn batchable_handles_live_controllers() {
+        let mut f = plain();
+        f.song.automations.push(Automation { source: AutomationLiveSource { channel: 0, ..Default::default() }, ..Default::default() });
+        let live = [0];
+        let mut s = f.state();
+        s.live.live_automations = &live;
+        s.live_rounds = false;
+        assert_eq!(rr::batchable(&f.song, 256, &s).refusal, Some(rr::BatchRefusal::LiveControllers));
+        s.live_rounds = true;
+        let d = rr::batchable(&f.song, 256, &s);
+        assert!(d.accepted && d.live_batch && d.live_plan_ok && d.live_plan_why.is_empty());
+        // a source that is not a task: the plan refuses it
+        f.song.automations[0] = Automation { source: AutomationLiveSource { track: 0, ..Default::default() }, ..Default::default() };
+        let mut s = f.state();
+        s.live.live_automations = &live;
+        let d = rr::batchable(&f.song, 256, &s);
+        assert_eq!(d.refusal, Some(rr::BatchRefusal::LiveControllers));
+        assert!(!d.live_plan_ok);
+        assert_eq!(d.live_plan_why, "a source that is not a task (the Master, an empty slot, a channel past the graph)");
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp plan cache / runtime plan application
+
+mod rack_batch_apply_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{Automation, AutomationLiveSource, ChannelDef, InstrumentKind, MixerTrack, Song};
+
+    fn song() -> Song {
+        let mut song = Song::default();
+        song.channels.assign(vec![ChannelDef::default(); 3]);
+        song.mixer.assign(vec![MixerTrack::default(); 2]);
+        song
+    }
+
+    // RackRenderer.cpp batchable: unitParamsOk / livePlanOk are rebuilt only when the state's serial changes.
+    #[test]
+    fn plan_cache_rebuilds_only_on_a_new_serial() {
+        let song = song();
+        let present = [true, true, true];
+        let kinds = [InstrumentKind::Plugin; 3];
+        let next_start = vec![0; 5];
+        let next: Vec<i32> = Vec::new();
+        let fused = vec![-1; 4];
+        let indegree = vec![0; 4];
+        let unit = rr::UnitParamsState { channel_kinds: &kinds, instruments_present: &present, mixer_tracks: 2, ..Default::default() };
+        let live = rr::LivePlanState {
+            instruments_present: &present,
+            graph_next_start: &next_start,
+            graph_next: &next,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            ..Default::default()
+        };
+        let mut cache = rr::BatchPlanCache::default();
+        assert!(cache.ensure(7, &song, &unit, &live));
+        assert!(cache.unit_params_ok && !cache.live_plan_ok && cache.live_plan.is_none());
+        assert!(cache.unit_params.params.is_empty());
+        // the same serial with other inputs: the plans stay
+        let params = [rr::PluginParamBinding { automation: 0, channel: 0, track: 0, slot: 0, param: 10 }];
+        let changed = rr::UnitParamsState { plugin_params: &params, ..unit };
+        assert!(!cache.ensure(7, &song, &changed, &live));
+        assert!(cache.unit_params.params.is_empty());
+        // a new serial rebuilds
+        assert!(cache.ensure(8, &song, &changed, &live));
+        assert_eq!(cache.unit_params.params.len(), 1);
+    }
+
+    // RackRenderer.cpp batchable: a live state keeps the live plan in the cache, one without live sources does not.
+    #[test]
+    fn plan_cache_keeps_the_live_plan() {
+        let mut song = song();
+        song.automations.push(Automation { source: AutomationLiveSource { channel: 0, ..Default::default() }, ..Default::default() });
+        let present = [true, true, true];
+        let kinds = [InstrumentKind::Plugin; 3];
+        let next_start = vec![0; 5];
+        let next: Vec<i32> = Vec::new();
+        let fused = vec![-1; 4];
+        let indegree = vec![0; 4];
+        let live_slots = [0];
+        let unit = rr::UnitParamsState { channel_kinds: &kinds, instruments_present: &present, mixer_tracks: 2, ..Default::default() };
+        let live = rr::LivePlanState {
+            instruments_present: &present,
+            live_automations: &live_slots,
+            graph_next_start: &next_start,
+            graph_next: &next,
+            graph_fused: &fused,
+            graph_indegree: &indegree,
+            ..Default::default()
+        };
+        let mut cache = rr::BatchPlanCache::default();
+        assert!(cache.ensure(1, &song, &unit, &live));
+        assert!(cache.live_plan_ok);
+        assert!(cache.live_plan.as_ref().is_some_and(|p| p.ok && p.in_a[0]));
+    }
+
+    // RackRenderer.cpp applyUnitParams: a piece's unit applies its own bindings, in order, only when it has them.
+    #[test]
+    fn apply_unit_params_selects_the_units_bindings() {
+        let present = [true, true];
+        let kinds = [InstrumentKind::Plugin, InstrumentKind::Plugin];
+        let effects = vec![Vec::new(), vec![rr::EffectUnit::default()]];
+        let params = [
+            rr::PluginParamBinding { automation: 0, channel: 1, track: 0, slot: 0, param: 0 },
+            rr::PluginParamBinding { automation: 1, channel: -1, track: 1, slot: 0, param: 0 },
+            rr::PluginParamBinding { automation: 2, channel: 0, track: 0, slot: 0, param: 0 },
+            rr::PluginParamBinding { automation: 3, channel: 1, track: 0, slot: 0, param: 0 },
+        ];
+        let state = rr::UnitParamsState {
+            channel_kinds: &kinds,
+            instruments_present: &present,
+            mixer_tracks: 2,
+            effects: &effects,
+            plugin_params: &params,
+            ..Default::default()
+        };
+        let plan = rr::build_unit_params(&state);
+        assert_eq!(rr::apply_unit_params(&plan, 0, true), &[2]);
+        assert_eq!(rr::apply_unit_params(&plan, 1, true), &[0, 3]);
+        assert_eq!(rr::apply_unit_params(&plan, rr::MAX_RENDER_CHANNELS as i32 + 1, true), &[1]);
+        assert!(rr::apply_unit_params(&plan, 1, false).is_empty());
+        assert!(rr::apply_unit_params(&plan, -1, true).is_empty());
+        assert!(rr::apply_unit_params(&plan, 10_000, true).is_empty());
+    }
+
+    // RackRenderer.cpp writeLiveValue: an unsent control writes NaN, a sent one the mapped output, and a NaN slot
+    // (the control's own value) is left alone.
+    #[test]
+    fn write_live_value_follows_the_source_view() {
+        let mut automation = Automation::default();
+        let mut value = 0.25f32;
+        rr::write_live_value(&mut value, &automation, true, 0.8);
+        assert!((value - 0.8).abs() < 1e-6);
+        rr::write_live_value(&mut value, &automation, false, 0.8);
+        assert!(value.is_nan());
+        value = f32::NAN;
+        rr::write_live_value(&mut value, &automation, true, 0.5);
+        assert!(value.is_nan());
+        // the automation's curve maps the output
+        automation.curve = vec![0.0, 0.5, 1.0];
+        value = 0.0;
+        rr::write_live_value(&mut value, &automation, true, 0.25);
+        assert!((value - 0.25).abs() < 1e-6);
+    }
+}
+
+// ---------------------------------------------------------------- RackRenderer.cpp automation PDC compensation
+
+mod rack_compensation_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{Automation, AutomationPoint, Clip, ClipKind, Song};
+
+    fn ramp_song() -> Song {
+        let mut song = Song::default();
+        song.automations.push(Automation {
+            points: vec![
+                AutomationPoint { tick: 0, value: 0.2, ..Default::default() },
+                AutomationPoint { tick: 100, value: 0.8, ..Default::default() },
+            ]
+            .into(),
+            ..Default::default()
+        });
+        song.playlist.push(Clip { kind: ClipKind::Automation, automation: 0, start: 0, length: 200, ..Default::default() });
+        song
+    }
+
+    fn view<'a>(clips: &'a [Vec<usize>], triggers: &'a [Vec<Clip>]) -> rr::AutomationClipsView<'a> {
+        rr::AutomationClipsView { groups: &[], automation_clips: clips, trigger_clips: triggers }
+    }
+
+    // RackRenderer.cpp compensatedAutomation: the value at the tick the insert's input was played.
+    #[test]
+    fn compensated_automation_reads_the_earlier_tick() {
+        let song = ramp_song();
+        let clips = vec![vec![0usize]];
+        let triggers = vec![Vec::new()];
+        let v = view(&clips, &triggers);
+        let slot_input = vec![vec![10]];
+        let level_lag = [10];
+        let values = [0.5];
+        let c = rr::Compensation { ticks_per_sample: 1.0, tick: 100.0, slot_input: &slot_input, level_lag: &level_lag, values: &values };
+        let expected = rr::automation_value_at(&song, 0, 90.0, -1.0, &[], &clips, &triggers);
+        let got = rr::compensated_automation(&song, &c, &v, 0, 0, 0, 0.9);
+        assert!((got - expected).abs() < 1e-6);
+        assert!(got < 0.9); // the later part of the ramp is higher
+    }
+
+    // RackRenderer.cpp compensatedAutomation: every guard returns `current`.
+    #[test]
+    fn compensated_automation_keeps_current_when_it_cannot_compensate() {
+        let song = ramp_song();
+        let clips = vec![vec![0usize]];
+        let triggers = vec![Vec::new()];
+        let v = view(&clips, &triggers);
+        let slot_input = vec![vec![10]];
+        let level_lag = [10];
+        let values = [0.5];
+        let c = rr::Compensation { ticks_per_sample: 1.0, tick: 100.0, slot_input: &slot_input, level_lag: &level_lag, values: &values };
+        assert_eq!(rr::compensated_automation(&song, &c, &v, -1, 0, 0, 0.9), 0.9);
+        assert!(rr::compensated_automation(&song, &c, &v, 0, 0, 0, f32::NAN).is_nan());
+        // no positional clip
+        let empty: Vec<Vec<usize>> = vec![Vec::new()];
+        let no = view(&empty, &triggers);
+        assert_eq!(rr::compensated_automation(&song, &c, &no, 0, 0, 0, 0.9), 0.9);
+        // no lag, a stopped clock, no rate
+        let zero = vec![vec![0]];
+        let c0 = rr::Compensation { slot_input: &zero, ..c };
+        assert_eq!(rr::compensated_automation(&song, &c0, &v, 0, 0, 0, 0.9), 0.9);
+        let c1 = rr::Compensation { tick: -1.0, ..c };
+        assert_eq!(rr::compensated_automation(&song, &c1, &v, 0, 0, 0, 0.9), 0.9);
+        let c2 = rr::Compensation { ticks_per_sample: 0.0, ..c };
+        assert_eq!(rr::compensated_automation(&song, &c2, &v, 0, 0, 0, 0.9), 0.9);
+        // the slot's value was never evaluated
+        let nan_values = [f32::NAN];
+        let c3 = rr::Compensation { values: &nan_values, ..c };
+        assert_eq!(rr::compensated_automation(&song, &c3, &v, 0, 0, 0, 0.9), 0.9);
+        // track / slot out of range
+        assert_eq!(rr::compensated_automation(&song, &c, &v, 0, 1, 0, 0.9), 0.9);
+        assert_eq!(rr::compensated_automation(&song, &c, &v, 0, 0, 1, 0.9), 0.9);
+    }
+
+    // RackRenderer.cpp automatedLevel: the mixer level lag only with "compensate mixer levels".
+    #[test]
+    fn automated_level_uses_the_level_lag_with_the_option() {
+        let song = ramp_song();
+        let clips = vec![vec![0usize]];
+        let triggers = vec![Vec::new()];
+        let v = view(&clips, &triggers);
+        let slot_input = vec![vec![0]];
+        let level_lag = [10];
+        let values = [0.5];
+        let c = rr::Compensation { ticks_per_sample: 1.0, tick: 100.0, slot_input: &slot_input, level_lag: &level_lag, values: &values };
+        let expected = rr::automation_value_at(&song, 0, 90.0, -1.0, &[], &clips, &triggers);
+        assert!((rr::automated_level(&song, &c, &v, 0, 0.1, 0) - expected).abs() < 1e-6);
+        // no option: the plain automated value
+        let mut plain = song.clone();
+        plain.compensate_mixer_levels = false;
+        assert_eq!(rr::automated_level(&plain, &c, &v, 0, 0.1, 0), 0.5);
+        // no lag for the track
+        let no_lag = [0];
+        let c0 = rr::Compensation { level_lag: &no_lag, ..c };
+        assert_eq!(rr::automated_level(&song, &c0, &v, 0, 0.1, 0), 0.5);
+        // a track past the lag table
+        assert_eq!(rr::automated_level(&song, &c, &v, 0, 0.1, 1), 0.5);
     }
 }

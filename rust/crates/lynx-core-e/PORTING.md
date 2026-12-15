@@ -20,7 +20,8 @@ This crate depends on `lynx-core`, `lynx-core-d` and `lynx-plugin-d`.
 | `plugin_db_folder.rs` | `PluginDbFolder.{h,cpp}` | `safeFileName`, `kindFolder`, `folderOnDisk`, entry text format / parse, and the tree: `refresh`, `apply`, `entryFile`, `groupFolder`, `Installed`, `database.index`, migration and the `FileSystem` trait (`StdFileSystem` + `MemoryFileSystem`) |
 | `foreign_state.rs` | `PluginSubstitutes.cpp` (state readers) | `xmlUnescape`, JUCE XML attributes, Waves `<PluginName>` / `<Parameters>` / RealWorld values |
 | `plugin_presets.rs` | `PluginPresets.{h,cpp}` | preset text file, folder names, VST2 `.fxp` / `.fxb` parse / write, audition rule |
-| `plugin_substitutes.rs` | `PluginSubstitutes.{h,cpp}` (model + table/matcher/translation) | entry / parameter-map / identity types, table parser, built-in table + global registry (`plugin_substitutes` / `register_plugin_substitutes` / `find_plugin_substitute`), `map_value`, `plugin_identity` (via `lynx-core-d`), matching by VST2/VST3/CLAP/Waves-shell name and by names, `make_substitute_slot` (VST2/XML/Waves param maps + replaced/default presets), substitute/restore, lossless `foreign_to_text`/`foreign_from_text`, `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `VocalScale` / `vocal_scale_mask`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext` / `substitute_context_of` / `substitute_effect_slot_with_context` |
+| `plugin_substitutes.rs` | `PluginSubstitutes.{h,cpp}` (model + table/matcher/translation) | entry / parameter-map / identity types, table parser, built-in table + global registry (`plugin_substitutes` / `register_plugin_substitutes` / `find_plugin_substitute`), `map_value`, `plugin_identity` (via `lynx-core-d`), matching by VST2/VST3/CLAP/Waves-shell name and by names, `make_substitute_slot` (VST2/XML/Waves param maps + replaced/default presets), substitute/restore, lossless `foreign_to_text`/`foreign_from_text`, `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `VocalScale` / `vocal_scale_mask`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext` / `substitute_context_of` / `substitute_effect_slot_with_context`, and the Waves Renaissance Compressor / DeEsser / CLA-2A / L2 / SSLComp (+ Crest bus) translators (`translate_waves_rcomp`, `translate_waves_deesser`, `translate_waves_cla_2a`, `translate_waves_l2`, `translate_waves_sslcomp`, `translate_waves_sslcomp_bus`, rounds 113/190jh/190kt) |
+| `soundtoys.rs` (+ `soundtoys_tables.rs`) | `PluginSubstitutes.cpp` Soundtoys sections | round-135 known states, round-136 Decapitator/PanMan/AlterBoy/EchoBoy translators, round-190kv factory-preset tables |
 | `plugin_scan_policy.rs` | `PluginScanPolicy.h` | scan timeouts, `ChildWatch`, failed-row format, LV2 stamp |
 
 ## Duplicates skipped (already in `lynx-core`)
@@ -63,7 +64,7 @@ This crate depends on `lynx-core`, `lynx-core-d` and `lynx-plugin-d`.
 
 ## Tests
 
-Each test carries the name of the C++ case it comes from. `cargo test -p lynx-core-e`: 88 passed.
+Each test carries the name of the C++ case it comes from. `cargo test -p lynx-core-e`: 96 passed.
 
 Cases left out because their dependency is not in this crate:
 - `Patcher141Tests.inc` graph / render cases (the DSP is in the dsp crates).
@@ -76,7 +77,7 @@ Cases left out because their dependency is not in this crate:
 
 ## Remaining work
 
-- `PluginSubstitutes.{h,cpp}`: named state translators (`entry.translator`, FabFilter/Soundtoys/Waves special cases) are not run (no Rust translator registry); the Soundtoys known-state and factory-preset tables are not ported (the fingerprint and widget readers are: `soundtoys_fingerprint`, `soundtoys_widget`). Pure readers & context ported: `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext`, `substitute_context_of`.
+- `PluginSubstitutes.{h,cpp}`: most named state translators (`entry.translator`) are known to the parser but not run yet — the remaining Waves translators, the FabFilter registry, and the fitted-map / Slim EQ translators need their DSP parameter laws. Run so far: the Soundtoys family (`soundtoys.rs`, incl. known-state and factory tables), `fresh-air`, `auto-tune-pro`, `waves-tune`, `waves-rcomp`, `waves-deesser`, `waves-cla-2a`, `waves-l2`, `waves-sslcomp`, `waves-sslcomp-bus`. Pure readers & context ported: `fresh_air_amounts`, `auto_tune_pro_params`, `soundtoys_preset_hash`, `soundtoys_state_hash`, `auto_tune_pro_key`, `auto_tune_pro_note_edits`, `waves_tune_scale`, `pitch_corrector_scale`, `SubstituteContext`, `substitute_context_of`.
 - `Patcher` graph runtime and VFX routing: needs the dsp crates' `Effect` / `Instrument` traits.
   A Script node's control outputs need `script::describe` (the Python thread).
 - Render / `.flp` import tests (engine / importer dev-dependencies).

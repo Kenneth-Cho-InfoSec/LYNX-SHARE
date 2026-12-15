@@ -14,7 +14,9 @@ The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge
   can therefore exchange messages; property order is canonical (sorted) where JUCE keeps insertion
   order, which its reader does not care about.
 - `shared.rs` — `engine/SandboxShared.h`: `SharedBlock`, `Midi`, `Param`, `Transport` (flag bits and
-  `write_transport` / `read_transport`), and the multi-producer `ParamQueue`. The layout matches the
+  `write_transport` / `read_transport`), the multi-producer `ParamQueue`, and the diagnostics
+  (`processTag` / `trace`: `LYNX_SANDBOX_LOG` appends `<ms> <what>` lines to `<path>.<tag>`, wired into
+  the parent's and child's steps). The layout matches the
   C++: `transport` at 40, `Transport` 64 bytes, `midi` at 104, `Midi` / `Param` 8 bytes, the whole
   block 555120 bytes (also on 32-bit x86).
 - `channel.rs` — the doorbell trait (`request` parent -> child, `response` child -> parent) and an
@@ -67,8 +69,14 @@ The 32-bit plugin bridge and the plugin sandbox's worker IPC: `src/bridge/Bridge
 - `sandbox.rs` — `PluginSandbox.cpp` pure-logic policy & state: `SandboxMode` (`sandbox.txt`),
   `sandbox_group_for` (`perPlugin`, `perVendor` with folder fallback, `perPluginType`, `allTogether`),
   `separate-process.txt` (`parse_separate_list`, `format_separate_list`, `plugin_always_separate`,
-  `set_plugin_always_separate`), `BitsCache` (`plugin-bits.txt`), and the 16-slot `DeathLog` /
-  `SandboxDeath` (`plugin_sandbox_death_count`, `plugin_sandbox_deaths`, `set_plugin_sandbox_alerts`).
+  `set_plugin_always_separate`), `BitsCache` (`plugin-bits.txt`), the 16-slot `DeathLog` /
+  `SandboxDeath` (`plugin_sandbox_death_count`, `plugin_sandbox_deaths`, `set_plugin_sandbox_alerts`),
+  and the death-prompt decisions over those records (`can_always_run_separately`,
+  `fresh_sandbox_death_count`, `sandbox_death_companions`, `sandbox_death_log_tail`,
+  `sandbox_death_choice`, `crash_prompt_choice` — MainComponent's prompt, minus its window).
+- `editor.rs`'s macOS follow decisions (`SandboxWorker.cpp`'s `followLynx` poll): `lynx_front_window`
+  (the parent's frontmost normal window) and `mac_follow_decision` (float while LYNX or the child is
+  frontmost, else drop just above LYNX's window); the NSWorkspace/CGWindowList/objc glue is macOS-only.
 - `parent.rs`'s `ProcessGroups` / `Retirements` — the round-190jg group registry (a plugin joins its
   group's live process; the key is `32|<group>` for a 32-bit plugin; ended entries are pruned;
   `sandboxProcessCount`) and the issue-#159 session retirements (`retireSession` on a named thread,
@@ -89,35 +97,52 @@ portable.
 - `src/platform/HelperDock` is in `helper_dock` here (policy table, `for_args`, tokenizing, macOS
   activation policy). The same portable policy is also in `lynx-platform-b`; it is kept here because
   this crate must build on its own while that crate has an unrelated compile error.
-  `HelperDock190urTests.inc`'s policy checks run here.
+  `HelperDock190urTests.inc`'s policy checks run here, plus the argument-order precedence, the exact
+  sandbox prefix and the tokenizer's quote / escape edges.
 - `lynx-engine-host` has no sandbox / bridge module, so nothing there was skipped.
 
 ## Tests
 
-`cargo test -p lynx-bridge` → 164 passing. They cover:
+`cargo test -p lynx-bridge` → 204 passing. They cover:
 
 - message: every value type, nested children, the exact JUCE bytes (bool / int / int64 / negative
   compressed int), C++ getter conversions, malformed input, depth limit;
-- shared: C++ layout and size, transport round trip and flags, parameter queue order / bounds;
+- shared: C++ layout and size, transport round trip and flags, parameter queue order / bounds, the
+  `LYNX_SANDBOX_LOG` trace file (tag, path, timestamped appends);
 - channel / os_channel: kept signals, a waiting side woken, timeout, a real `/dev/shm` channel shared by
   parent and child handles (block contents and both doorbells), a missing channel;
 - child: open reply and parameters, failed open, get / set state, unopened slot answers, close, hang,
-  editor show / hide, crash / lost connection, command-line check;
+  editor show / hide, crash / lost connection, command-line check (the C++ substring match), the
+  block-size clamp at both ends and its default, a reopen replacing its slot (a failed one keeping
+  it), a missing `slot` property as slot 0, unknown messages never answered, editor defaults and the
+  per-slot flags, each reply's own sequence, and a modeled random message stream;
 - audio: one block's parameters / MIDI / timed changes / audio / output / latency, mode and reset, frame
   clamping, the audio loop;
 - parent (fake pipe): sequence matching (a stale reply is ignored), timeout marks the process dead,
   connection loss wakes a request, `key` goes to the UI, block response / timeout, death propagation,
   `close` on session drop, slot on requests, the launcher boundary, watching the child,
-  `create_sandboxed_plugin` (group join without a second child, the 32-bit bridge as its own group,
-  the C++ error strings), session naming, and the death records (a group's crash vs one plugin's hang);
+  `create_sandboxed_plugin` (group join without a second child, a joined process adopting the reply's
+  pid, the 32-bit bridge as its own group, the C++ error strings), session naming, and the death
+  records (a group's crash vs one plugin's hang, `alone` after the other session ended, `closing`
+  suppressing the record but not the wake-up), the message reader taking the pipe once, a dead
+  process never signalling a block, the sequence wrapping like the C++ int, concurrent group starts
+  creating one process, and the process controls without an exit watch;
 - process (real child, `cat`): a message echoed through the pipe, the process watched to its exit, the
   launcher's incoming side, the worker launch spec;
 - remote: the opened reply, parameter values / text, state ask / keep / set, a full block both ways,
-  a missed block, bus layouts, the stand-in editor, and a session-owning proxy's queries;
+  a missed block, bus layouts, the stand-in editor, and a session-owning proxy's queries; the
+  processBlock edges: an empty block, the frame / channel clamp, MIDI and parameter indices out of
+  range, a timed change's offset and index, the one-block mode / reset / parameter queue, an empty
+  state, and the parameter / channel-set edges;
 - base64: RFC 4648 vectors and every byte;
 - xml / plugin: element round trip, declaration / comments / CDATA, entities, hex / bool attributes,
   malformed XML, the JUCE attribute names, empty strings, the scan result;
-- entry: scan, plugin host success / failure, an incomplete `--scan-one`, the float-mode call;
+- entry: scan, plugin host success / failure, an incomplete `--scan-one`, the float-mode call; and the
+  application lifecycle (`Bridge32Application`): `initialise` once, `shutdown` without it, the worker
+  runner only for its command line (stopping on crash or a closed pipe), `start_worker`'s incoming-side
+  boundary and launch error, the scan services' command-line gate and a failed result write;
+- editor / death prompt: the macOS follow poll (float/normal/above-LYNX, front-window pick), fresh
+  death counts, group companions, log tails, prompt-result choices, `canAlwaysRunSeparately`;
 - bridge: the re-exported state machine.
 
 ## Remaining (adapters and other OS branches)

@@ -9,7 +9,7 @@ use lynx_dsp_b::toxic::{RefNote, render_reference};
 /// C `atoi`/`atof`: numeric prefix of the string (0 when there is none).
 fn atoi(s: &str) -> i32 {
     let v = conv_i64(s).unwrap_or(0);
-    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    v as i32
 }
 
 fn atof(s: &str) -> f64 {
@@ -27,7 +27,10 @@ fn conv_i64(s: &str) -> Option<i64> {
     if end == start {
         None
     } else {
-        t[..end].parse().ok()
+        t[..end].parse().ok().or_else(|| {
+            // beyond i64: strtol's LONG clamp, as scan_i_at does
+            if t.starts_with('-') { Some(i64::MIN) } else { Some(i64::MAX) }
+        })
     }
 }
 
@@ -70,6 +73,84 @@ fn scan_f_at(s: &str, pos: &mut usize) -> Option<f64> {
     if let Some(word) = ["infinity", "inf", "nan"].iter().find(|w| body.starts_with(**w)) {
         *pos = p + (lower.len() - body.len()) + word.len();
         return Some(sign * if *word == "nan" { f64::NAN } else { f64::INFINITY });
+    }
+    // strtod hex float (after the optional sign): 0x<hex>[.<hex>][p<exp>].
+    // glibc scanf fails the whole conversion when there is no hex digit
+    // after 0x, or a 'p' with no exponent digits.
+    {
+        let hex_start = if p < b.len() && (b[p] == b'-' || b[p] == b'+') { p + 1 } else { p };
+        if hex_start + 1 < b.len() && b[hex_start] == b'0' && (b[hex_start + 1] == b'x' || b[hex_start + 1] == b'X') {
+            let mut q = hex_start + 2;
+            let mut acc: u128 = 0;
+            let mut exp2: i64 = 0;
+            let mut any = false;
+            // Integer hex digits: past u128 capacity a digit only bumps the exponent.
+            while q < b.len() && (b[q] as char).is_ascii_hexdigit() {
+                let d = (b[q] as char).to_digit(16).unwrap() as u128;
+                if acc <= (u128::MAX - d) / 16 {
+                    acc = acc * 16 + d;
+                } else {
+                    exp2 += 4;
+                }
+                any = true;
+                q += 1;
+            }
+            if q < b.len() && b[q] == b'.' {
+                q += 1;
+                while q < b.len() && (b[q] as char).is_ascii_hexdigit() {
+                    let d = (b[q] as char).to_digit(16).unwrap() as u128;
+                    if acc <= (u128::MAX - d) / 16 {
+                        acc = acc * 16 + d;
+                        exp2 -= 4;
+                    }
+                    any = true;
+                    q += 1;
+                }
+            }
+            if !any {
+                return None;
+            }
+            if q < b.len() && (b[q] == b'p' || b[q] == b'P') {
+                let mut e = q + 1;
+                let mut esign: i64 = 1;
+                if e < b.len() && (b[e] == b'-' || b[e] == b'+') {
+                    if b[e] == b'-' {
+                        esign = -1;
+                    }
+                    e += 1;
+                }
+                let ds = e;
+                let mut ev: i64 = 0;
+                while e < b.len() && b[e].is_ascii_digit() {
+                    ev = ev.saturating_mul(10).saturating_add((b[e] - b'0') as i64);
+                    e += 1;
+                }
+                if e == ds {
+                    return None;
+                }
+                exp2 += esign * ev;
+                q = e;
+            }
+            *pos = q;
+            let mut v = acc as f64;
+            while exp2 > 0 {
+                let step = exp2.min(512);
+                v *= f64::powi(2.0, step as i32);
+                exp2 -= step;
+                if !v.is_finite() {
+                    break;
+                }
+            }
+            while exp2 < 0 {
+                let step = exp2.max(-512);
+                v *= f64::powi(2.0, step as i32);
+                exp2 -= step;
+                if v == 0.0 {
+                    break;
+                }
+            }
+            return Some(sign * v);
+        }
     }
     if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
         p += 1;
@@ -148,13 +229,13 @@ fn parse_note(v: &str) -> Option<RefNote> {
         }
     }
     Some(RefNote {
-        start: start.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        key: key.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        start: start as i32,
+        key: key as i32,
         init_vol,
         final_vol,
         final_pan,
         pitch_cents,
-        release: release.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        release: release as i32,
     })
 }
 

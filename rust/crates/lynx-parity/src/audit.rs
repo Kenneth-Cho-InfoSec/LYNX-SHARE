@@ -5,7 +5,7 @@
 //! * `todo!`, `unimplemented!` and `panic!("not implemented")`,
 //! * public functions with an empty body,
 //! * `#[ignore]` tests,
-//! * `unsafe` blocks and `unsafe fn`s, together with the comment that justifies them.
+//! * `unsafe` blocks, `unsafe fn`s, `unsafe impl`s and `unsafe extern` blocks, together with the comment that justifies them.
 //!
 //! Comments and string literals are blanked before scanning, so a `todo!` mentioned
 //! in documentation or a string does not count.
@@ -207,7 +207,7 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
         let source_line = source_lines.get(index).copied().unwrap_or("");
         let excerpt = truncate(source_line.trim(), 120);
 
-        if code_line.contains("todo!") {
+        if contains_macro_call(code_line, "todo!") {
             findings.push(Finding {
                 kind: FindingKind::Todo,
                 severity: Severity::High,
@@ -218,7 +218,7 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
                 justification: None,
             });
         }
-        if code_line.contains("unimplemented!") {
+        if contains_macro_call(code_line, "unimplemented!") {
             findings.push(Finding {
                 kind: FindingKind::Unimplemented,
                 severity: Severity::High,
@@ -229,20 +229,7 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
                 justification: None,
             });
         }
-        if code_line.contains("panic!")
-            && source_line.to_ascii_lowercase().contains("not implemented")
-        {
-            findings.push(Finding {
-                kind: FindingKind::PanicNotImplemented,
-                severity: Severity::High,
-                crate_name: crate_name.to_owned(),
-                file: relative.to_owned(),
-                line,
-                detail: excerpt,
-                justification: None,
-            });
-        }
-        if code_line.contains("#[ignore") {
+        if ignore_attribute(&code_lines, index) {
             let test = next_fn_name(&code_lines, index + 1).unwrap_or_else(|| "(unknown)".to_owned());
             findings.push(Finding {
                 kind: FindingKind::IgnoredTest,
@@ -251,6 +238,32 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
                 file: relative.to_owned(),
                 line,
                 detail: format!("ignored test {test}"),
+                justification: None,
+            });
+        }
+    }
+
+    // `panic!` is scanned whole-file: its message literal may start lines
+    // after the call. Call sites come from the blanked code (so a `panic!`
+    // in a comment or string does not count); messages from the source at
+    // the same byte offsets, which `code_only` preserves.
+    let source_bytes = source.as_bytes();
+    for at in macro_call_offsets(&code, "panic!") {
+        let say_not_implemented = panic_message(source_bytes, at + "panic!".len())
+            .is_some_and(|message| message.to_ascii_lowercase().contains("not implemented"));
+        if say_not_implemented {
+            let line = lines.line_of(at);
+            let excerpt = truncate(
+                source_lines.get(line - 1).copied().unwrap_or("").trim(),
+                120,
+            );
+            findings.push(Finding {
+                kind: FindingKind::PanicNotImplemented,
+                severity: Severity::High,
+                crate_name: crate_name.to_owned(),
+                file: relative.to_owned(),
+                line,
+                detail: excerpt,
                 justification: None,
             });
         }
@@ -268,11 +281,11 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
         });
     }
 
-    for (line, column, is_fn) in unsafe_sites(&code) {
+    for (line, column, kind) in unsafe_sites(&code) {
         let justification = justification_for(&source_lines, line - 1, column);
         let documented = justification.as_ref().is_some_and(|text| !text.trim().is_empty());
         let source_line = source_lines.get(line - 1).copied().unwrap_or("");
-        let what = if is_fn { "unsafe fn" } else { "unsafe block" };
+        let what = kind.label();
         findings.push(Finding {
             kind: if documented {
                 FindingKind::UnsafeDocumented
@@ -286,6 +299,186 @@ fn audit_file(source: &str, relative: &Path, crate_name: &str, findings: &mut Ve
             detail: format!("{what}: {}", truncate(source_line.trim(), 100)),
             justification,
         });
+    }
+}
+
+/// Byte offsets of `name!` macro calls in `line`: the name must start at an
+/// identifier boundary, so `mytodo!()` or `x_unimplemented!()` are not stubs
+/// (a path prefix such as `std::todo!` still counts).
+fn macro_call_offsets(line: &str, name: &str) -> Vec<usize> {
+    let bytes = line.as_bytes();
+    let needle = name.as_bytes();
+    let mut offsets = Vec::new();
+    let mut index = 0;
+    while index + needle.len() <= bytes.len() {
+        if &bytes[index..index + needle.len()] == needle
+            && (index == 0 || !is_ident_byte(bytes[index - 1]))
+        {
+            offsets.push(index);
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    offsets
+}
+
+fn contains_macro_call(line: &str, name: &str) -> bool {
+    !macro_call_offsets(line, name).is_empty()
+}
+
+/// `#[ignore]` / `#[ignore = "why"]`, or `ignore` among the attribute arguments
+/// of a `#[cfg_attr(...)]` (which may span lines).
+fn ignore_attribute(code_lines: &[&str], index: usize) -> bool {
+    let line = code_lines[index];
+    if line.contains("#[ignore") {
+        return true;
+    }
+    if !line.contains("cfg_attr") {
+        return false;
+    }
+    let mut text = line.to_owned();
+    let start = line.find("cfg_attr").map_or(0, |at| at + "cfg_attr".len());
+    let mut depth = paren_depth_until_closed(line, start, 0);
+    let mut next = index + 1;
+    while depth > 0 && next < code_lines.len() {
+        text.push('\n');
+        text.push_str(code_lines[next]);
+        depth = paren_depth_until_closed(code_lines[next], 0, depth);
+        next += 1;
+    }
+    cfg_attr_ignores(&text)
+}
+
+/// Add parentheses from `start`, stopping once the count returns to zero.
+fn paren_depth_until_closed(text: &str, start: usize, mut depth: i32) -> i32 {
+    for byte in text[start..].bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => continue,
+        }
+        if depth == 0 {
+            return 0;
+        }
+    }
+    depth
+}
+
+fn cfg_attr_ignores(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut search = 0;
+    while let Some(found) = text[search..].find("cfg_attr") {
+        let start = search + found;
+        search = start + 1;
+        if start > 0 && is_ident_byte(bytes[start - 1]) {
+            continue;
+        }
+        let end = start + "cfg_attr".len();
+        if bytes.get(end).is_some_and(|byte| is_ident_byte(*byte)) {
+            continue;
+        }
+        let mut open = end;
+        while matches!(bytes.get(open), Some(b' ') | Some(b'\t')) {
+            open += 1;
+        }
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = open;
+        while close < bytes.len() {
+            match bytes[close] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            close += 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        // Arguments after the leading cfg predicate: a top-level `ignore`
+        // word there is the ignore attribute.
+        let inner = &text[open + 1..close];
+        let mut depth = 0usize;
+        let mut first_comma = None;
+        for (at, byte) in inner.bytes().enumerate() {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    first_comma = Some(at);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(at) = first_comma
+            && contains_ident(&inner[at + 1..], "ignore")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_ident(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = word.as_bytes();
+    let mut index = 0;
+    while index + needle.len() <= bytes.len() {
+        if &bytes[index..index + needle.len()] == needle
+            && (index == 0 || !is_ident_byte(bytes[index - 1]))
+            && !bytes
+                .get(index + needle.len())
+                .is_some_and(|byte| is_ident_byte(*byte))
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The string literal right after `panic!`, if any: whitespace and opening
+/// parens may span lines, and a plain literal may itself span lines.
+fn panic_message(bytes: &[u8], mut cursor: usize) -> Option<String> {
+    while matches!(bytes.get(cursor), Some(b'(')) || bytes.get(cursor).is_some_and(|b| b.is_ascii_whitespace()) {
+        cursor += 1;
+    }
+    match bytes.get(cursor) {
+        Some(b'"') => {
+            let mut end = cursor + 1;
+            while end < bytes.len() {
+                match bytes[end] {
+                    b'\\' => end += 1,
+                    b'"' => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            Some(String::from_utf8_lossy(&bytes[cursor + 1..end.min(bytes.len())]).into_owned())
+        }
+        Some(b'b')
+            if matches!(bytes.get(cursor + 1), Some(b'"') | Some(b'r')) =>
+        {
+            // `b"..."` byte string, or `br"..."`/`br#"..."#` raw byte string:
+            // recurse so the quote/raw arms above handle the content.
+            panic_message(bytes, cursor + 1)
+        }
+        Some(b'r') => {
+            let (hashes, content) = raw_string_start(bytes, cursor)?;
+            let end = skip_raw_string(bytes, content, hashes);
+            let stop = end.saturating_sub(1 + hashes).max(content);
+            Some(String::from_utf8_lossy(&bytes[content..stop]).into_owned())
+        }
+        _ => None,
     }
 }
 
@@ -332,6 +525,19 @@ fn code_only(source: &str) -> String {
         if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
             block_depth = 1;
             index += 2;
+            continue;
+        }
+        // Raw byte/C string `br#"..."#` / `cr#"..."#` (or without hashes): at
+        // the prefix letter (the `r` arm below cannot fire, its preceding byte
+        // is the identifier byte `b`/`c`).
+        if matches!(byte, b'b' | b'c')
+            && bytes.get(index + 1) == Some(&b'r')
+            && bytes.get(index.wrapping_sub(1)).is_none_or(|b| !is_ident_byte(*b))
+            && let Some((hashes, content)) = raw_string_start(bytes, index + 1)
+        {
+            let next = skip_raw_string(bytes, content, hashes);
+            placeholder(&mut out, index, next);
+            index = next;
             continue;
         }
         if byte == b'r'
@@ -530,6 +736,15 @@ fn empty_public_fns(code: &str, lines: &LineIndex) -> Vec<(usize, String)> {
                 cursor += 1;
                 continue;
             }
+            // A blanked string literal (the ABI name in `extern "C"`) is a
+            // run of placeholder `x`s; skip it like the unsafe-site scan
+            // does, instead of reading it as an unknown word and giving up.
+            if bytes[cursor] == b'x' {
+                while cursor < bytes.len() && (bytes[cursor] == b'x' || bytes[cursor] == b'\n') {
+                    cursor += 1;
+                }
+                continue;
+            }
             if let Some((start, end)) = next_word(bytes, cursor) {
                 match &code[start..end] {
                     "fn" => {
@@ -601,8 +816,29 @@ fn fn_has_body(code: &str, after_fn: usize) -> bool {
     false
 }
 
-/// `(line, column, is_fn)` for every `unsafe` block or `unsafe fn`.
-fn unsafe_sites(code: &str) -> Vec<(usize, usize, bool)> {
+/// What kind of `unsafe` site was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsafeSite {
+    Block,
+    Fn,
+    Impl,
+    Extern,
+}
+
+impl UnsafeSite {
+    fn label(self) -> &'static str {
+        match self {
+            UnsafeSite::Block => "unsafe block",
+            UnsafeSite::Fn => "unsafe fn",
+            UnsafeSite::Impl => "unsafe impl",
+            UnsafeSite::Extern => "unsafe extern",
+        }
+    }
+}
+
+/// `(line, column, kind)` for every `unsafe` block, `unsafe fn`, `unsafe impl`
+/// or `unsafe extern` block.
+fn unsafe_sites(code: &str) -> Vec<(usize, usize, UnsafeSite)> {
     let bytes = code.as_bytes();
     let lines = LineIndex::new(code);
     let mut sites = Vec::new();
@@ -612,8 +848,8 @@ fn unsafe_sites(code: &str) -> Vec<(usize, usize, bool)> {
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
-        let is_fn = if bytes.get(cursor) == Some(&b'{') {
-            false
+        let kind = if bytes.get(cursor) == Some(&b'{') {
+            UnsafeSite::Block
         } else if let Some((start, end)) = next_word(bytes, cursor) {
             match &code[start..end] {
                 "fn" => {
@@ -621,28 +857,47 @@ fn unsafe_sites(code: &str) -> Vec<(usize, usize, bool)> {
                         search = position + "unsafe".len();
                         continue;
                     }
-                    true
+                    UnsafeSite::Fn
                 }
+                "impl" => UnsafeSite::Impl,
                 "extern" => {
-                    // unsafe extern "C" fn ...
+                    // `unsafe extern "C" { ... }` is one site; otherwise
+                    // `unsafe extern "C" fn ...` counts only with a body.
                     let mut look = end;
-                    let mut found = false;
-                    while look < bytes.len() && bytes[look] != b'{' && bytes[look] != b';' {
-                        if let Some((s, e)) = next_word(bytes, look) {
-                            if &code[s..e] == "fn" {
-                                found = fn_has_body(code, e);
-                                break;
-                            }
-                            look = e;
-                        } else {
+                    while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                        look += 1;
+                    }
+                    if bytes.get(look) == Some(&b'x') {
+                        while look < bytes.len()
+                            && (bytes[look] == b'x' || bytes[look] == b'\n')
+                        {
+                            look += 1;
+                        }
+                        while look < bytes.len() && bytes[look].is_ascii_whitespace() {
                             look += 1;
                         }
                     }
-                    if !found {
-                        search = position + "unsafe".len();
-                        continue;
+                    if bytes.get(look) == Some(&b'{') {
+                        UnsafeSite::Extern
+                    } else {
+                        let mut found = false;
+                        while look < bytes.len() && bytes[look] != b'{' && bytes[look] != b';' {
+                            if let Some((s, e)) = next_word(bytes, look) {
+                                if &code[s..e] == "fn" {
+                                    found = fn_has_body(code, e);
+                                    break;
+                                }
+                                look = e;
+                            } else {
+                                look += 1;
+                            }
+                        }
+                        if !found {
+                            search = position + "unsafe".len();
+                            continue;
+                        }
+                        UnsafeSite::Fn
                     }
-                    true
                 }
                 _ => {
                     search = position + "unsafe".len();
@@ -655,7 +910,7 @@ fn unsafe_sites(code: &str) -> Vec<(usize, usize, bool)> {
         };
         let line = lines.line_of(position);
         let line_start = code[..position].rfind('\n').map(|n| n + 1).unwrap_or(0);
-        sites.push((line, position - line_start, is_fn));
+        sites.push((line, position - line_start, kind));
         search = position + "unsafe".len();
     }
     sites
@@ -770,6 +1025,89 @@ pub fn d() { panic!("not implemented") }
     }
 
     #[test]
+    fn stub_macro_names_need_an_identifier_boundary() {
+        let report = audit(
+            r#"
+pub fn a() { mytodo!() }
+pub fn b() { x_unimplemented!() }
+pub fn c() { mypanic!("not implemented") }
+pub fn d() { std::todo!() }
+"#,
+        );
+        assert_eq!(report.of_kind(FindingKind::Todo).count(), 1, "only std::todo! counts");
+        assert_eq!(report.of_kind(FindingKind::Unimplemented).count(), 0);
+        assert_eq!(report.of_kind(FindingKind::PanicNotImplemented).count(), 0);
+    }
+
+    #[test]
+    fn panic_message_itself_must_say_not_implemented() {
+        let report = audit(
+            r#"
+pub fn a() { panic!("boom") } // not implemented
+pub fn b() { let s = "not implemented"; panic!("boom"); }
+pub fn c() { panic!("still not implemented here") }
+pub fn d() { panic!(r"not implemented") }
+pub fn e() { panic!(message) }
+"#,
+        );
+        let hits: Vec<_> = report.of_kind(FindingKind::PanicNotImplemented).collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|f| f.line == 4 || f.line == 5));
+    }
+
+    #[test]
+    fn reads_raw_byte_string_panic_messages() {
+        let report = audit(
+            r##"
+pub fn a() { panic!(br"not implemented") }
+pub fn b() { panic!(br#"not implemented
+still going"#) }
+pub fn c() { panic!(br"boom") }
+pub fn d() { panic!(b"not implemented") }
+"##,
+        );
+        let hits: Vec<_> = report.of_kind(FindingKind::PanicNotImplemented).collect();
+        let lines: Vec<usize> = hits.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [2, 3, 6], "{hits:?}");
+    }
+
+    #[test]
+    fn detects_multiline_panic_messages() {
+        let report = audit(
+            r#"
+pub fn a() {
+    panic!(
+        "not implemented"
+    )
+}
+pub fn b() { panic!(
+    "still not implemented", x) }
+pub fn c() {
+    panic!(
+        "boom" // not implemented
+    )
+}
+pub fn d() {
+    panic!(
+        r"not implemented
+        still going"
+    )
+}
+pub fn e() {
+    let s = "panic!";
+    panic!(
+        "boom"
+    )
+}
+"#,
+        );
+        let hits: Vec<_> = report.of_kind(FindingKind::PanicNotImplemented).collect();
+        let lines: Vec<usize> = hits.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [3, 7, 15], "{hits:?}");
+        assert!(hits.iter().all(|f| f.severity == Severity::High));
+    }
+
+    #[test]
     fn finds_empty_public_functions_only() {
         let report = audit(
             r#"
@@ -792,6 +1130,22 @@ fn private_empty() {}
     }
 
     #[test]
+    fn finds_empty_public_extern_fns() {
+        let report = audit(
+            r#"
+pub extern "C" fn empty_abi() {}
+pub extern "system" fn declared_abi();
+pub unsafe extern "C" fn empty_unsafe_abi() {}
+pub extern "C" fn full_abi() { let _ = 1; }
+"#,
+        );
+        let empties: Vec<_> = report.of_kind(FindingKind::EmptyPublicFn).collect();
+        assert_eq!(empties.len(), 2, "{empties:?}");
+        assert!(empties.iter().any(|f| f.detail.contains("empty_abi")));
+        assert!(empties.iter().any(|f| f.detail.contains("empty_unsafe_abi")));
+    }
+
+    #[test]
     fn attributes_ignored_tests_to_the_function() {
         let report = audit(
             r#"
@@ -809,6 +1163,36 @@ fn another() {}
         assert!(ignored[0].detail.contains("slow_test"));
         assert!(ignored[1].detail.contains("another"));
         assert!(ignored.iter().all(|f| f.severity == Severity::Medium));
+    }
+
+    #[test]
+    fn counts_cfg_attr_ignore_as_an_ignored_test() {
+        let report = audit(
+            r#"
+#[cfg_attr(feature = "slow", ignore)]
+#[test]
+fn conditional() {}
+
+#[cfg_attr(
+    feature = "slow",
+    ignore = "later"
+)]
+#[test]
+fn multiline() {}
+
+#[cfg_attr(feature = "slow", doc = "ignore")]
+#[test]
+fn documented() {}
+
+#[cfg_attr(feature = "ignore", allow(dead_code))]
+#[test]
+fn predicate() {}
+"#,
+        );
+        let ignored: Vec<_> = report.of_kind(FindingKind::IgnoredTest).collect();
+        assert_eq!(ignored.len(), 2, "{:?}", report.findings);
+        assert!(ignored[0].detail.contains("conditional"));
+        assert!(ignored[1].detail.contains("multiline"));
     }
 
     #[test]
@@ -833,6 +1217,49 @@ fn c() {
         assert_eq!(documented.len(), 2);
         assert_eq!(undocumented.len(), 1);
         assert!(documented[0].justification.as_deref().unwrap().contains("SAFETY"));
+        assert_eq!(undocumented[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn counts_unsafe_extern_block_as_a_site() {
+        let report = audit(
+            r#"
+// SAFETY: the declarations take valid handles only.
+unsafe extern "C" {
+    fn documented();
+}
+unsafe extern "system" {
+    fn undocumented();
+}
+unsafe extern "C" fn declared_only(x: i32);
+"#,
+        );
+        let documented: Vec<_> = report.of_kind(FindingKind::UnsafeDocumented).collect();
+        let undocumented: Vec<_> = report.of_kind(FindingKind::UnsafeUndocumented).collect();
+        assert_eq!(documented.len(), 1, "{:?}", report.findings);
+        assert_eq!(undocumented.len(), 1, "{:?}", report.findings);
+        assert!(documented[0].detail.starts_with("unsafe extern"));
+        assert!(undocumented[0].detail.starts_with("unsafe extern"));
+        assert_eq!(undocumented[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn counts_unsafe_impl_as_a_site() {
+        let report = audit(
+            r#"
+struct A;
+// SAFETY: A holds only a plain integer.
+unsafe impl Send for A {}
+struct B;
+unsafe impl Sync for B {}
+"#,
+        );
+        let documented: Vec<_> = report.of_kind(FindingKind::UnsafeDocumented).collect();
+        let undocumented: Vec<_> = report.of_kind(FindingKind::UnsafeUndocumented).collect();
+        assert_eq!(documented.len(), 1);
+        assert_eq!(undocumented.len(), 1);
+        assert!(documented[0].detail.starts_with("unsafe impl"));
+        assert!(undocumented[0].detail.starts_with("unsafe impl"));
         assert_eq!(undocumented[0].severity, Severity::High);
     }
 
@@ -862,6 +1289,55 @@ pub fn empty() {}
         assert!(!code.contains("todo!"));
         assert!(code.contains("let b = 1;"));
         assert_eq!(code.len(), source.len());
+    }
+
+    #[test]
+    fn code_only_blanks_raw_byte_strings_as_one_literal() {
+        let source = r####"let a = br#"todo! " still literal todo! "#;
+let b = br"todo!";
+let c = br###"has "## inside"###;
+let d = br##"hash " # still todo! literal"##;
+pub fn f() { todo!() }
+"####;
+        let code = code_only(source);
+        assert_eq!(code.matches("todo!").count(), 1, "only the real call remains:\n{code}");
+        assert!(!code.lines().next().unwrap().contains('"'), "embedded quote leaked: {code}");
+        assert!(code.contains("pub fn f()"));
+        assert_eq!(code.len(), source.len());
+
+        // Audit level: a `todo!` inside either literal is not a stub, and a
+        // body holding only a raw byte string is not an empty function.
+        let report = audit(
+            r###"
+pub fn f() { let _ = br#"todo! " quoted todo! "#; }
+pub fn g() { let _ = br"todo!"; }
+"###,
+        );
+        assert_eq!(report.of_kind(FindingKind::Todo).count(), 0, "{:?}", report.findings);
+        assert_eq!(report.of_kind(FindingKind::EmptyPublicFn).count(), 0);
+    }
+
+    #[test]
+    fn code_only_blanks_raw_c_strings_as_one_literal() {
+        let source = r####"let a = cr#"todo! " still literal todo! "#;
+let b = cr"todo!";
+let c = cr##"has " # inside"##;
+pub fn f() { todo!() }
+"####;
+        let code = code_only(source);
+        assert_eq!(code.matches("todo!").count(), 1, "only the real call remains:\n{code}");
+        assert!(!code.lines().next().unwrap().contains('"'), "embedded quote leaked: {code}");
+        assert!(code.contains("pub fn f()"));
+        assert_eq!(code.len(), source.len());
+
+        let report = audit(
+            r###"
+pub fn f() { let _ = cr#"todo! " quoted todo! "#; }
+pub fn g() { let _ = cr"todo!"; }
+"###,
+        );
+        assert_eq!(report.of_kind(FindingKind::Todo).count(), 0, "{:?}", report.findings);
+        assert_eq!(report.of_kind(FindingKind::EmptyPublicFn).count(), 0);
     }
 
     #[test]

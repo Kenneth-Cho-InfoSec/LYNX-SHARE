@@ -231,6 +231,18 @@ fn drumaxx_state(seed: u64) -> Vec<u8> {
         (20, 0.5),
         (21, 0.5),
         (22, 0.5),
+        // the MID/HIGH section at its neutral 0.5: left at 0 these are the
+        // -16 dB / -18 dB extremes (and a fast-decaying mid envelope), which
+        // attenuate the hit below audibility (peak ~3e-5)
+        (23, 0.5),
+        (24, 0.5),
+        (25, 0.5),
+        (26, 0.5),
+        (27, 0.5),
+        (28, 0.5),
+        (29, 0.5),
+        (30, 0.5),
+        (31, 0.5),
     ] {
         drumaxx_set_param(&mut s, j as i64, v);
     }

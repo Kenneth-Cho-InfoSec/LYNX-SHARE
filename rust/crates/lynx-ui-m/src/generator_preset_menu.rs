@@ -16,6 +16,14 @@ pub fn folder_for(root: &Path, generators_folder: &str, instrument_folder: &str)
     root.join(generators_folder).join(instrument_folder)
 }
 
+/// `juce::File::hasFileExtension`: the extension matches without regard to case.
+fn has_preset_extension(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION))
+}
+
 /// A candidate file: the right extension, it exists, and its first bytes look like a preset (`looksLikePreset`).
 pub fn is_preset_file(
     file_name: &str,
@@ -23,14 +31,12 @@ pub fn is_preset_file(
     first_bytes: &str,
     looks_like_preset: impl FnOnce(&str) -> bool,
 ) -> bool {
-    Path::new(file_name).extension().and_then(|e| e.to_str()) == Some(EXTENSION)
-        && exists_as_file
-        && looks_like_preset(first_bytes)
+    has_preset_extension(file_name) && exists_as_file && looks_like_preset(first_bytes)
 }
 
 /// Whether `read` opens the file: the right extension and at most [`MAX_PRESET_BYTES`].
 pub fn readable(file_name: &str, size: u64) -> bool {
-    Path::new(file_name).extension().and_then(|e| e.to_str()) == Some(EXTENSION) && size <= MAX_PRESET_BYTES
+    has_preset_extension(file_name) && size <= MAX_PRESET_BYTES
 }
 
 /// The preset's name: the one in the file, or the file's name when it has none.
@@ -100,5 +106,42 @@ mod tests {
         assert_eq!(load_check(true, "Synth", "Synth"), LoadCheck::Ok);
         assert_eq!(load_check(false, "Synth", "Synth"), LoadCheck::NoChannel);
         assert_eq!(load_check(true, "Synth", "Sampler"), LoadCheck::WrongKind);
+        // the channel is checked first: a missing one is not reported as another engine
+        assert_eq!(load_check(false, "Synth", "Sampler"), LoadCheck::NoChannel);
+    }
+
+    /// `tests/GenPreset190fsTests.inc` `genpreset190fs_other_files_are_told_apart`: a preset is recognised
+    /// from its first bytes alone (`looksLikePreset (text.substr (0, 30))`).
+    #[test]
+    fn genpreset190fs_first_bytes_are_enough() {
+        let text = "LYNX GENERATOR PRESET\nname: Mine\ngenerator: dx10\npluginState: 090807\n";
+        let looks = |b: &str| b.starts_with("LYNX GENERATOR PRESET");
+        assert!(is_preset_file("Mine.lynxpreset", true, &text[..30], looks));
+        assert!(!is_preset_file("Mine.lynxpreset", true, "not a preset", looks));
+        assert!(!is_preset_file("Mine.lynxpreset", false, text, looks));
+        assert!(!is_preset_file("Mine.wav", true, text, looks));
+    }
+
+    /// `juce::File::hasFileExtension` ignores case; the 256 MiB read limit is inclusive, as `getSize() > limit`.
+    #[test]
+    fn extension_case_and_the_size_boundary() {
+        assert!(readable("Pad.LYNXPRESET", 1));
+        assert!(readable("Pad.LynxPreset", 1));
+        assert!(is_preset_file("Pad.LYNXPRESET", true, "", |_| true));
+        assert!(!readable("Pad.lynxpreset.bak", 1));
+        assert!(!readable("Pad", 1));
+        assert!(readable("Pad.lynxpreset", 0));
+        assert!(readable("Pad.lynxpreset", MAX_PRESET_BYTES - 1));
+        assert!(readable("Pad.lynxpreset", MAX_PRESET_BYTES));
+        assert!(!readable("Pad.lynxpreset", MAX_PRESET_BYTES + 1));
+    }
+
+    /// `read` names a preset by its file only when the parsed name is empty (not when it is blank).
+    #[test]
+    fn display_name_falls_back_only_on_an_empty_name() {
+        assert_eq!(display_name(None, "file"), "file");
+        assert_eq!(display_name(Some(""), "file"), "file");
+        assert_eq!(display_name(Some(" "), "file"), " ");
+        assert_eq!(display_name(Some("Bell"), "file"), "Bell");
     }
 }

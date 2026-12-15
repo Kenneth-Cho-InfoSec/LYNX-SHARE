@@ -311,7 +311,7 @@ pub mod renderahead {
         }
     }
 
-    // RenderAhead's probe constants (the class itself is not ported yet).
+    // RenderAhead's probe constants.
     pub const PROBE_OVERRUN_GAIN: f64 = 0.8;
     pub const PROBE_CPU_GAIN: f64 = 0.9;
     pub const PROBE_CPU_MARGIN: f64 = 1.02;
@@ -802,6 +802,30 @@ pub enum ProbeState {
 pub const MAX_ENTRIES: usize = 64;
 /// Samples per boundary slot and side for all the ring's entries (`poolSamples`).
 pub const POOL_SAMPLES: usize = 4096;
+/// How often the open editors' live meters are looked at, in samples (`editorPollSamples`).
+pub const EDITOR_POLL_SAMPLES: i32 = 2048;
+/// The tweak hold while edits keep coming, in ms (`tweakHoldMs`).
+pub const TWEAK_HOLD_MS: i32 = 250;
+
+/// Where a live note is played (`RenderAhead::routeLiveEvents`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveRoute {
+    /// The live renderer's own queue.
+    Local,
+    /// A channel of the part rendered ahead, already promoted to the live part.
+    ForwardKnown,
+    /// A channel of the part rendered ahead, joining the live part now.
+    ForwardNewPromotion,
+    /// Channel < 0 (panic, Stop sound): both parts.
+    Both,
+}
+
+/// The thread's worker choice for one job (`threadLoop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadJobDecision {
+    pub use_workers: bool,
+    pub park_after: bool,
+}
 
 /// One rendered-ahead block in the ring (`RenderAhead::Entry`): its boundary block, where it starts, and (in this
 /// port) the master audio it rendered, which the callback plays back.
@@ -869,6 +893,37 @@ pub struct RenderAhead {
     backoff_left: f64,
     backoff_state: u64,
     backoff_pending: bool,
+    // the scheduling decisions (`RenderAhead::prepare` / `producing` / threadLoop's job choice, `processBlock`'s
+    // want / steady / tweak hold / editor poll / promotion routing): the thread itself stays the engine's choice
+    running: AtomicBool,
+    model_stop: AtomicBool,
+    tweak_hold_samples: AtomicI32,
+    max_block: i32,
+    next_position: f64,
+    next_done: i32,
+    serial_load: f64,
+    serial_load_seen: AtomicU32,
+    jobs_since_serial: i32,
+    owner: AtomicI32,
+    thread_model: Option<renderahead::TransportModel>,
+    last_model: Option<renderahead::TransportModel>,
+    job_block: renderahead::Block,
+    job_recording: bool,
+    job_linear: bool,
+    job_pattern_origin: f64,
+    last_tweaks: u32,
+    last_block_size: i32,
+    stable_samples: i32,
+    editor_poll: i32,
+    engage_blocked: bool,
+    blocked_serial: u64,
+    blocked_targets: u32,
+    blocked_live_seed: i32,
+    sticky_on: bool,
+    promoted_channels: [i32; 64],
+    promoted_count: i32,
+    promotion_pending: bool,
+    partition_targets: u32,
 }
 
 impl Default for RenderAhead {
@@ -934,6 +989,35 @@ impl RenderAhead {
             backoff_left: 0.0,
             backoff_state: 0,
             backoff_pending: false,
+            running: AtomicBool::new(false),
+            model_stop: AtomicBool::new(true),
+            tweak_hold_samples: AtomicI32::new(0),
+            max_block: 0,
+            next_position: 0.0,
+            next_done: 0,
+            serial_load: 0.0,
+            serial_load_seen: AtomicU32::new(0),
+            jobs_since_serial: 0,
+            owner: AtomicI32::new(0),
+            thread_model: None,
+            last_model: None,
+            job_block: renderahead::Block::new(),
+            job_recording: false,
+            job_linear: false,
+            job_pattern_origin: -1.0,
+            last_tweaks: 0,
+            last_block_size: 0,
+            stable_samples: 0,
+            editor_poll: 0,
+            engage_blocked: false,
+            blocked_serial: 0,
+            blocked_targets: u32::MAX,
+            blocked_live_seed: 0,
+            sticky_on: false,
+            promoted_channels: [0; 64],
+            promoted_count: 0,
+            promotion_pending: false,
+            partition_targets: u32::MAX,
         }
     }
 
@@ -997,6 +1081,11 @@ impl RenderAhead {
         self.stats.engagements.fetch_add(1, Ordering::Relaxed);
         self.stats.engaged.store(true, Ordering::Relaxed);
         // (the back-off rules start counting afresh; the thread is idle)
+        self.serial_load = 0.0;
+        self.serial_load_seen.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.jobs_since_serial = 0;
+        self.model_stop.store(true, Ordering::Release);
+        self.running.store(false, Ordering::Relaxed);
         self.heavy_for = 0.0;
         self.window_seconds = 0.0;
         self.window_blocks = 0;
@@ -1015,6 +1104,7 @@ impl RenderAhead {
         if dropped && self.entries_ready() > 0 {
             self.stats.flushes.fetch_add(1, Ordering::Relaxed);
         }
+        self.running.store(false, Ordering::SeqCst);
         self.engaged.store(false, Ordering::Release);
         self.stats.engaged.store(false, Ordering::Relaxed);
         self.drain.store(false, Ordering::Relaxed);
@@ -1147,10 +1237,343 @@ impl RenderAhead {
     pub fn check_idle(&mut self) -> bool {
         if !self.always_engage && self.idle_for >= IDLE_SECONDS && !self.drain.load(Ordering::Relaxed) {
             self.idle_for = 0.0;
+            self.sticky_on = false;
+            self.engage_blocked = false;
             self.drain.store(true, Ordering::Release); // (disengaged cleanly at the next sync)
             return true;
         }
         false
+    }
+
+    // --- the scheduling decisions (RenderAhead.cpp `prepare` / `producing` / threadLoop job choice / `processBlock`'s
+    //     want, steady block size, tweak hold, editor poll and live-note routing) -----------------------------
+
+    /// `RenderAhead::prepare`: (re)size for a device rate/block (no callback runs the rack now). A window the caller
+    /// never set becomes about 23 ms (`lround (0.0232 * rate)`); an engaged ring is dropped first.
+    pub fn prepare(&mut self, rate: f64, max_block_size: i32) {
+        self.running.store(false, Ordering::SeqCst);
+        if self.engaged.load(Ordering::Relaxed) {
+            let dropped = self.ring_fill() != 0;
+            self.disengage(dropped);
+        }
+        self.sample_rate = rate;
+        self.max_block = max_block_size.max(64);
+        self.halted.store(false, Ordering::SeqCst);
+        if self.window_samples <= 0 {
+            self.window_samples = (0.0232 * rate).round() as i32;
+        }
+        self.entry_count = 0;
+        self.read_index = 0;
+        self.write_index = 0;
+    }
+    pub fn max_block(&self) -> i32 {
+        self.max_block
+    }
+    pub fn window_samples(&self) -> i32 {
+        self.window_samples
+    }
+    pub fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+    /// Blocks written but not yet played (`writeIndex - readIndex`).
+    pub fn ring_fill(&self) -> i32 {
+        self.write_index.saturating_sub(self.read_index) as i32
+    }
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::Release);
+    }
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+    pub fn set_drain(&self, drain: bool) {
+        self.drain.store(drain, Ordering::Release);
+    }
+    pub fn model_stop(&self) -> bool {
+        self.model_stop.load(Ordering::Acquire)
+    }
+
+    /// The tweak hold's length in samples: 250 ms at the sample rate, truncated as the C++ cast.
+    pub fn tweak_hold_length(&self) -> i32 {
+        (self.sample_rate * TWEAK_HOLD_MS as f64 / 1000.0) as i32
+    }
+    pub fn tweak_hold_samples(&self) -> i32 {
+        self.tweak_hold_samples.load(Ordering::Relaxed)
+    }
+    /// A tweak (or a new snapshot): the window holds at one block for the hold.
+    pub fn hold_tweak_window(&self) {
+        self.tweak_hold_samples.store(self.tweak_hold_length(), Ordering::Relaxed);
+    }
+    /// `processBlock`'s tweak hold per block: a changed tweak count re-arms it (that block does not count down),
+    /// otherwise it counts down by the block's samples.
+    pub fn tweak_tick(&mut self, tweak_count: u32, samples: i32) {
+        if tweak_count != self.last_tweaks {
+            self.last_tweaks = tweak_count;
+            self.hold_tweak_window();
+        } else {
+            let hold = self.tweak_hold_samples.load(Ordering::Relaxed);
+            if hold > 0 {
+                self.tweak_hold_samples.store((hold - samples).max(0), Ordering::Relaxed);
+            }
+        }
+    }
+    /// The fill the thread works to: one block while the tweak hold runs, else the window's.
+    pub fn effective_target_fill(&self) -> i32 {
+        if self.tweak_hold_samples.load(Ordering::Relaxed) > 0 { 1 } else { self.target_fill }
+    }
+
+    /// `RenderAhead::producing`: the thread may render into the ring.
+    pub fn producing(&self) -> bool {
+        if !self.running.load(Ordering::Acquire)
+            || self.drain.load(Ordering::Acquire)
+            || self.model_stop.load(Ordering::Acquire)
+            || self.halted.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let fill = self.ring_fill();
+        fill < self.effective_target_fill() && fill < self.entry_count as i32 - 1
+    }
+
+    /// The callback's tail (`processBlock`'s end): the thread runs again unless draining, and it is woken when the
+    /// callback claimed the renderer or the fill fell to half the (effective) target. True: wake it.
+    pub fn callback_tail(&self, claimed: bool) -> bool {
+        if !self.drain.load(Ordering::Relaxed) {
+            self.running.store(true, Ordering::Release);
+        }
+        claimed || self.ring_fill() <= self.effective_target_fill() / 2
+    }
+
+    /// The block-size stability (`processBlock`'s head): a changed device block resets the count.
+    pub fn note_block_size(&mut self, device_block: i32, samples: i32) {
+        if device_block != self.last_block_size {
+            self.last_block_size = device_block;
+            self.stable_samples = 0;
+        } else {
+            self.stable_samples = (self.stable_samples + samples).min(1 << 30);
+        }
+    }
+    pub fn stable_samples(&self) -> i32 {
+        self.stable_samples
+    }
+    /// Render-ahead waits for a steady block size (or starts freely before the first engagement).
+    pub fn steady(&self) -> bool {
+        self.stable_samples >= (self.sample_rate * 0.5) as i32
+            || self.stats.engagements.load(Ordering::Relaxed) == 0
+    }
+
+    /// `processBlock`'s `want`: every condition for having render-ahead at all this block.
+    pub fn want(&self, option_on: bool, model: Option<&renderahead::TransportModel>, block: &renderahead::Block, audio_pool_empty: bool) -> bool {
+        option_on
+            && model.is_some_and(|m| m.predictable && block.playing && m.device_block > 0 && m.device_block <= self.max_block)
+            && block.metering
+            && block.tempo_override <= 0.0
+            && block.samples > 0
+            && !audio_pool_empty
+    }
+    /// `processBlock`'s `hardStop`: drop what was rendered ahead and render everything live.
+    pub fn hard_stop(&self, model: Option<&renderahead::TransportModel>, block: &renderahead::Block, audio_pool_empty: bool) -> bool {
+        !block.playing
+            || model.is_none_or(|m| !m.predictable || m.device_block != self.stride)
+            || !block.metering
+            || block.tempo_override > 0.0
+            || block.samples <= 0
+            || audio_pool_empty
+    }
+
+    /// The open editors are re-polled every 2048 samples (`editorPollSamples`): true when this block polls.
+    pub fn editor_poll_tick(&mut self, samples: i32) -> bool {
+        self.editor_poll += samples;
+        if self.editor_poll >= EDITOR_POLL_SAMPLES {
+            self.editor_poll = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A state with nothing to render ahead is not looked at again until it, the targets, or the live seed change.
+    pub fn engage_blocked_for(&self, serial: u64, target_version: u32, promoted_count: i32) -> bool {
+        self.engage_blocked && self.blocked_serial == serial && self.blocked_targets == target_version && self.blocked_live_seed == promoted_count
+    }
+    /// Records an engage attempt (`stickyOn` follows a success; the blocked key is the values just tried).
+    pub fn record_engage_attempt(&mut self, engaged: bool, serial: u64, target_version: u32, promoted_count: i32) {
+        self.sticky_on = self.sticky_on || engaged;
+        self.engage_blocked = !engaged;
+        self.blocked_serial = serial;
+        self.blocked_targets = target_version;
+        self.blocked_live_seed = promoted_count;
+    }
+    pub fn sticky_on(&self) -> bool {
+        self.sticky_on
+    }
+    /// Playback stopped: the channels played live leave the live part, and stickiness ends.
+    pub fn on_not_playing(&mut self) {
+        self.promoted_count = 0;
+        self.sticky_on = false;
+    }
+    pub fn promoted_count(&self) -> i32 {
+        self.promoted_count
+    }
+    pub fn promotion_pending(&self) -> bool {
+        self.promotion_pending
+    }
+    /// `partitionTargets` change detection (`processBlock`): a promotion or a new target version asks for a new
+    /// partition at the next sync. True: changed (and the pending flags are consumed).
+    pub fn partition_changed_tick(&mut self, target_version: u32) -> bool {
+        if self.promotion_pending || target_version != self.partition_targets {
+            self.promotion_pending = false;
+            self.partition_targets = target_version;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `routeLiveEvents` for one note: where it is played, and whether its channel joins the live part.
+    pub fn route_live_event(&mut self, channel: i32) -> LiveRoute {
+        if channel < 0 {
+            return LiveRoute::Both; // panic, Stop sound: both parts
+        }
+        let ahead = channel < crate::rack_render::MAX_RENDER_CHANNELS as i32
+            && self.current.as_ref().is_some_and(|p| p.ahead_channel.get(channel as usize).copied().unwrap_or(0) != 0);
+        if !ahead {
+            return LiveRoute::Local;
+        }
+        if self.promoted_channels[..self.promoted_count.max(0) as usize].contains(&channel) {
+            return LiveRoute::ForwardKnown;
+        }
+        if self.promoted_count < self.promoted_channels.len() as i32 {
+            self.promoted_channels[self.promoted_count as usize] = channel;
+            self.promoted_count += 1;
+            self.promotion_pending = true;
+            self.stats.promoted.fetch_add(1, Ordering::Relaxed);
+            return LiveRoute::ForwardNewPromotion;
+        }
+        LiveRoute::ForwardKnown
+    }
+
+    /// Who works the ahead renderer: 0 nobody, 1 the render-ahead thread, 2 the audio callback.
+    pub fn owner(&self) -> i32 {
+        self.owner.load(Ordering::Acquire)
+    }
+    /// The thread's one attempt to take the renderer (`threadLoop`).
+    pub fn try_claim_for_thread(&self) -> bool {
+        self.owner.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    /// The callback spins until the thread finishes its block, then holds the renderer (`claimForCallback`).
+    pub fn claim_for_callback(&self) -> bool {
+        let mut spins: u32 = 0;
+        loop {
+            if self.owner.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return true;
+            }
+            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins & 1023 == 1023 {
+                std::thread::yield_now();
+            }
+        }
+    }
+    pub fn release_claim(&self) {
+        self.owner.store(0, Ordering::Release);
+    }
+
+    /// `engage`'s transport copy: the thread's model and the last model are this one, and nothing past the last
+    /// planned block can be foreseen until the callback renders one here.
+    pub fn adopt_thread_model(&mut self, model: renderahead::TransportModel) {
+        self.last_model = Some(model.clone());
+        self.thread_model = Some(model);
+        self.model_stop.store(true, Ordering::Release);
+    }
+    /// The jobs' transport options (`engage`'s `jobBlock` and the live input's flags).
+    pub fn set_job_options(&mut self, block: &renderahead::Block, recording: bool, linear: bool, origin: f64) {
+        self.job_block = *block;
+        self.job_recording = recording;
+        self.job_linear = linear;
+        self.job_pattern_origin = origin;
+    }
+    /// `processBlock`'s options check: any change waits for a sync (drain).
+    pub fn job_options_changed(&self, recording: bool, linear: bool, origin: f64, block: &renderahead::Block, model: &renderahead::TransportModel) -> bool {
+        recording != self.job_recording
+            || linear != self.job_linear
+            || origin != self.job_pattern_origin
+            || block.play_truncated != self.job_block.play_truncated
+            || block.reset_plugins != self.job_block.reset_plugins
+            || self.last_model.as_ref().is_none_or(|m| m != model)
+    }
+
+    /// The thread's next block (`threadLoop`): only while producing, planned from where the last job ended.
+    pub fn plan_thread_job(&self, tps: f64) -> Option<renderahead::SubBlock> {
+        let model = self.thread_model.as_ref()?;
+        if !self.producing() {
+            return None;
+        }
+        Some(renderahead::plan_sub_block(model, self.next_position, self.next_done, tps))
+    }
+    /// After a thread job (`threadLoop`'s tail): where the next block starts, and whether anything past it is foreseen.
+    pub fn advance_thread_model(&mut self, sb: &renderahead::SubBlock, device_block: i32) {
+        self.next_position = sb.next;
+        self.next_done = if self.next_done + sb.samples >= device_block { 0 } else { self.next_done + sb.samples };
+        self.model_stop.store(sb.last, Ordering::Release);
+    }
+    /// After an inline job (`processBlock`'s sync point): the thread goes on after this block only when the model
+    /// planned exactly the block the callback played. True: matched.
+    pub fn sync_model_after_inline(&mut self, sb: &renderahead::SubBlock, start_tick: f64, samples: i32, offset: i32, device_block: i32) -> bool {
+        if sb.start == start_tick && sb.samples == samples {
+            self.next_position = sb.next;
+            self.next_done = if offset + samples >= device_block { 0 } else { offset + samples };
+            self.model_stop.store(sb.last, Ordering::Release);
+            true
+        } else {
+            self.model_stop.store(true, Ordering::Release);
+            false
+        }
+    }
+    pub fn next_position(&self) -> f64 {
+        self.next_position
+    }
+    pub fn next_done(&self) -> i32 {
+        self.next_done
+    }
+
+    /// `threadLoop`'s worker choice: serial while the window is comfortable, the workers when it runs thin, for
+    /// good while one thread cannot keep up (a serial block now and then re-measures), and while the UI starves
+    /// the workers only when the ring is about to run dry. `park_after`: the window is full, the workers sleep.
+    pub fn thread_job_decision(&self, fill: i32, pool_present: bool, starving: bool, last: bool) -> ThreadJobDecision {
+        let target = self.target_fill;
+        let heavy = self.serial_load >= SERIAL_LIMIT && !(self.jobs_since_serial >= 256 && fill >= target / 2);
+        let use_workers = pool_present && if starving { fill < 2 } else { fill < (target / 3).max(1) || heavy };
+        ThreadJobDecision { use_workers, park_after: use_workers && (fill + 1 >= target || last) }
+    }
+    /// `threadLoop`'s bookkeeping: a worker job counts toward the next serial measure; a serial job re-measures
+    /// the serial load (an EMA over job time / block time) and resets that count.
+    pub fn note_thread_job(&mut self, use_workers: bool, job_ns: f64, samples: i32, sample_rate: f64) {
+        if use_workers {
+            self.jobs_since_serial += 1;
+        } else if samples > 0 && sample_rate > 0.0 {
+            let load = job_ns * 1.0e-9 * sample_rate / samples as f64;
+            self.serial_load += 0.1 * (load - self.serial_load);
+            self.serial_load_seen.store((self.serial_load as f32).to_bits(), Ordering::Relaxed);
+            self.jobs_since_serial = 0;
+        }
+    }
+    pub fn serial_load(&self) -> f64 {
+        self.serial_load
+    }
+    pub fn serial_load_seen(&self) -> f32 {
+        f32::from_bits(self.serial_load_seen.load(Ordering::Relaxed))
+    }
+    pub fn jobs_since_serial(&self) -> i32 {
+        self.jobs_since_serial
+    }
+    /// While the UI starves and two or more blocks wait in the ring, the thread gives the screen as long as the
+    /// block took (0.5..4 ms). None: no pacing.
+    pub fn pace_ms(&self, job_ns: f64, starving: bool, fill: i32, last: bool) -> Option<f64> {
+        if starving && fill + 1 >= 2 && !last {
+            Some((job_ns * 1.0e-6).clamp(0.5, 4.0))
+        } else {
+            None
+        }
     }
 
     /// `RenderAhead::account`: the probe the engine runs with render-ahead off the always-engage path.
@@ -1344,6 +1767,7 @@ impl RenderAhead {
     /// The render-ahead thread renders nothing more (the engine is going away); `prepare`/`resume` lets it work again.
     pub fn halt(&mut self) {
         self.halted.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
         if self.engaged.load(Ordering::Relaxed) {
             self.disengage(self.entries_ready() > 0);
         }

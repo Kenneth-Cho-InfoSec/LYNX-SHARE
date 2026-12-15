@@ -2,7 +2,9 @@
 //! (`third_party/wavpack`) and the LYNX SHARE wrapper `src/core/WavPack.cpp`.
 
 mod bitstream;
+mod config;
 mod decorr;
+mod endian;
 mod dsd;
 mod entropy;
 mod file;
@@ -18,6 +20,34 @@ pub use stream::{
     OPEN_ALT_TYPES, OPEN_TAGS, OPEN_WRAPPER,
 };
 pub use tags::{ApeItem, ApeTagHeader, Id3Tag, LoadedTag, parse_ape_items};
+
+pub use config::{
+    CONFIG_BITRATE_KBPS, CONFIG_CALC_NOISE, CONFIG_COMPATIBLE_WRITE, CONFIG_CREATE_EXE,
+    CONFIG_CREATE_WVC, CONFIG_CROSS_DECORR, CONFIG_DYNAMIC_SHAPING, CONFIG_EXTRA_MODE,
+    CONFIG_FAST_FLAG, CONFIG_HIGH_FLAG, CONFIG_HYBRID_FLAG, CONFIG_HYBRID_SHAPE,
+    CONFIG_JOINT_OVERRIDE, CONFIG_JOINT_STEREO, CONFIG_MD5_CHECKSUM, CONFIG_MERGE_BLOCKS,
+    CONFIG_OPTIMIZE_32BIT, CONFIG_OPTIMIZE_MONO, CONFIG_OPTIMIZE_WVC, CONFIG_PAIR_UNDEF_CHANS,
+    CONFIG_SHAPE_OVERRIDE, CONFIG_SKIP_WVX, CONFIG_VERY_HIGH_FLAG, MAX_WAVPACK_SAMPLES,
+    QMODE_ADOBE_MODE, QMODE_BIG_ENDIAN, QMODE_CHANS_UNASSIGNED, QMODE_DSD_AUDIO,
+    QMODE_DSD_IN_BLOCKS, QMODE_DSD_LSB_FIRST, QMODE_DSD_MSB_FIRST, QMODE_EVEN_BYTE_DEPTH,
+    QMODE_IGNORE_LENGTH, QMODE_NO_STORE_WRAPPER, QMODE_RAW_PCM, QMODE_REORDERED_CHANS,
+    QMODE_SIGNED_BYTES, QMODE_UNSIGNED_WORDS, WAVPACK_MAX_CLI_CHANS, WavpackConfig,
+};
+
+pub use endian::{
+    big_endian_to_native, little_endian_to_native, native_to_big_endian, native_to_little_endian,
+};
+
+/// `WavpackGetLibraryVersion()` (`wavpack_version.h` of the vendored tree):
+/// `(major << 16) | (minor << 8) | micro`.
+pub fn library_version() -> u32 {
+    (5 << 16) | (7 << 8) | 0
+}
+
+/// `WavpackGetLibraryVersionString()`.
+pub fn library_version_string() -> &'static str {
+    "5.7.0"
+}
 
 /// Decoded audio, matching the C++ `lynx::DecodedAudio`.
 #[derive(Clone, Debug, Default)]

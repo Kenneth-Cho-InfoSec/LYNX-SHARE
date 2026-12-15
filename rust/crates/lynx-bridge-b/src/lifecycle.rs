@@ -47,6 +47,11 @@ impl SandboxMode {
     pub fn enabled(self) -> bool {
         self != Self::InProcess
     }
+
+    /// `setPluginSandboxEnabled`: on is per-plugin, off is in-process.
+    pub fn for_enabled(enabled: bool) -> Self {
+        if enabled { Self::PerPlugin } else { Self::InProcess }
+    }
 }
 
 /// The parts of a plugin description the group key needs (`juce::PluginDescription`).
@@ -232,6 +237,9 @@ mod tests {
         }
         assert!(!SandboxMode::InProcess.enabled());
         assert!(SandboxMode::PerPlugin.enabled());
+        // setPluginSandboxEnabled: on is per-plugin, off is in-process
+        assert_eq!(SandboxMode::for_enabled(true), SandboxMode::PerPlugin);
+        assert_eq!(SandboxMode::for_enabled(false).to_settings(), "0");
     }
 
     #[test]
@@ -327,5 +335,33 @@ mod tests {
         drop(third);
         registry.prune();
         assert_eq!(registry.alive_count(|p| p.dead.load(Ordering::Acquire)), 0);
+    }
+
+    #[test]
+    fn the_mode_text_is_exact() {
+        // pluginSandboxMode compares the trimmed text exactly: other case is in-process
+        assert_eq!(SandboxMode::from_settings(" Vendor "), SandboxMode::InProcess);
+        assert_eq!(SandboxMode::from_settings("ALL"), SandboxMode::InProcess);
+        assert_eq!(SandboxMode::from_settings(" vendor\n"), SandboxMode::PerVendor);
+        assert_eq!(SandboxMode::from_settings("type\r\n"), SandboxMode::PerPluginType);
+    }
+
+    #[test]
+    fn paths_cover_unc_drive_relative_and_roots() {
+        assert!(is_absolute_path("\\\\server\\share\\x.dll"));
+        assert!(is_absolute_path("\\server"));
+        assert!(!is_absolute_path(""));
+        assert!(!is_absolute_path("C:foo")); // a drive-relative path has no separator after the colon
+        assert_eq!(parent_directory("/a/b/").as_deref(), Some("/a"));
+        assert_eq!(parent_directory("C:\\a\\").as_deref(), Some("C:\\"));
+        assert_eq!(parent_directory("a/b").as_deref(), Some("a"));
+        assert_eq!(parent_directory("b").as_deref(), None);
+    }
+
+    #[test]
+    fn a_vendorless_plugin_at_a_drive_root_groups_by_the_root() {
+        // sandboxGroupFor: File(file).getParentDirectory().getFullPathName() - "/Synth.dll" is "/"
+        let plugin = PluginId { manufacturer: "", file_or_identifier: "/Synth.dll", format: "VST3", unique_id: 1 };
+        assert_eq!(sandbox_group_for(&plugin, SandboxMode::PerVendor), "vendor:folder:/");
     }
 }

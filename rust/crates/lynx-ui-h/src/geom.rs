@@ -127,4 +127,70 @@ mod tests {
         assert!(!f.contains(5.0, 2.5));
         assert_eq!(RectF::default(), RectF::new(0.0, 0.0, 0.0, 0.0));
     }
+
+    #[test]
+    fn every_cut_partitions_its_area() {
+        // JUCE's Rectangle::removeFromLeft / Right / Top / Bottom: the piece plus what is left is the
+        // original, and an oversized cut takes the whole area.
+        for w in 0..7 {
+            for h in 0..5 {
+                for amount in -2..9 {
+                    let original = Rect::new(3, 4, w, h);
+
+                    let mut r = original;
+                    let piece = cut_left(&mut r, amount);
+                    assert_eq!((piece.x, piece.y, piece.h), (original.x, original.y, original.h));
+                    assert_eq!(piece.w + r.w, original.w);
+                    assert_eq!(r.x, original.x + piece.w);
+                    assert!(piece.w >= 0 && r.w >= 0 && piece.w <= original.w);
+
+                    let mut r = original;
+                    let piece = cut_right(&mut r, amount);
+                    assert_eq!((r.x, r.y, piece.y, piece.h), (original.x, original.y, original.y, original.h));
+                    assert_eq!(piece.x + piece.w, original.x + original.w);
+                    assert_eq!(piece.w + r.w, original.w);
+                    assert!(piece.w >= 0 && r.w >= 0 && piece.w <= original.w);
+
+                    let mut r = original;
+                    let piece = cut_top(&mut r, amount);
+                    assert_eq!((piece.x, piece.y, piece.w), (original.x, original.y, original.w));
+                    assert_eq!(piece.h + r.h, original.h);
+                    assert_eq!(r.y, original.y + piece.h);
+                    assert!(piece.h >= 0 && r.h >= 0 && piece.h <= original.h);
+
+                    let mut r = original;
+                    let piece = cut_bottom(&mut r, amount);
+                    assert_eq!((r.x, r.y, piece.x, piece.w), (original.x, original.y, original.x, original.w));
+                    assert_eq!(piece.y + piece.h, original.y + original.h);
+                    assert_eq!(piece.h + r.h, original.h);
+                    assert!(piece.h >= 0 && r.h >= 0 && piece.h <= original.h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn centred_clips_but_always_stays_inside() {
+        for aw in 0..10 {
+            for ah in 0..7 {
+                for w in -2..12 {
+                    for h in -2..9 {
+                        let area = Rect::new(5, 6, aw, ah);
+                        let c = centred(area, w, h);
+                        assert!(c.w >= 0 && c.h >= 0 && c.w <= aw && c.h <= ah);
+                        assert!(c.x >= area.x && c.x + c.w <= area.x + aw);
+                        assert!(c.y >= area.y && c.y + c.h <= area.y + ah);
+                        if (0..=aw).contains(&w) {
+                            assert_eq!(c.w, w);
+                            assert_eq!(c.x, area.x + (aw - w) / 2);
+                        }
+                        if (0..=ah).contains(&h) {
+                            assert_eq!(c.h, h);
+                            assert_eq!(c.y, area.y + (ah - h) / 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

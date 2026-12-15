@@ -549,4 +549,107 @@ mod tests {
         assert_eq!(m[1], Chord::new(5, &[0, 3, 7]));
         assert_eq!(m[2], Chord::new(7, &[0, 4, 7]));
     }
+
+    // PianoRollTools.cpp pitchClass(): the pitch class wraps both ways.
+    #[test]
+    fn pitch_class_wraps() {
+        assert_eq!(pitch_class(0), 0);
+        assert_eq!(pitch_class(12), 0);
+        assert_eq!(pitch_class(13), 1);
+        assert_eq!(pitch_class(-1), 11);
+        assert_eq!(pitch_class(-12), 0);
+        assert_eq!(pitch_class(-13), 11);
+    }
+
+    // parseChordSymbol(): accidentals, extensions that imply the seventh, sus / dim / half-dim.
+    #[test]
+    fn progression_extensions_and_qualities() {
+        let one = |t: &str| parse_progression(t, 0, false).unwrap()[0].clone();
+        assert_eq!(one("bVI"), Chord::new(8, &[0, 4, 7]));
+        assert_eq!(one("#iv"), Chord::new(6, &[0, 3, 7]));
+        assert_eq!(one("IV/\u{266D}VII"), Chord { bass: 10, ..Chord::new(5, &[0, 4, 7]) });
+        assert_eq!(one("V7"), Chord::new(7, &[0, 4, 7, 10]));
+        assert_eq!(one("V\u{2206}"), Chord::new(7, &[0, 4, 7, 11]));
+        assert_eq!(one("V9"), Chord::new(7, &[0, 4, 7, 10, 14])); // 9 implies the seventh
+        assert_eq!(one("Vadd9"), Chord::new(7, &[0, 4, 7, 14])); // add9 does not
+        assert_eq!(one("V11"), Chord::new(7, &[0, 4, 7, 10, 17]));
+        assert_eq!(one("V13"), Chord::new(7, &[0, 4, 7, 10, 21]));
+        assert_eq!(one("V6"), Chord::new(7, &[0, 4, 7, 9]));
+        assert_eq!(one("V4"), Chord::new(7, &[0, 4, 5, 7]));
+        assert_eq!(one("V2"), Chord::new(7, &[0, 2, 4, 7]));
+        assert_eq!(one("Isus4"), Chord::new(0, &[0, 5, 7]));
+        assert_eq!(one("I\u{B0}"), Chord::new(0, &[0, 3, 6]));
+        assert_eq!(one("i\u{B0}7"), Chord::new(0, &[0, 3, 6, 9]));
+        assert_eq!(one("viib5"), Chord::new(11, &[0, 3, 6]));
+        // a note symbol needs a numeral; mixed case is neither all upper nor all lower
+        assert_eq!(parse_progression("I/", 0, false), None);
+        assert_eq!(parse_progression("VIII", 0, false), None);
+        assert_eq!(parse_progression("Iv", 0, false), None);
+    }
+
+    // parseProgression(): separators, spaces around qualities and a comment after ':'.
+    #[test]
+    fn progression_separators() {
+        assert_eq!(parse_progression("I--V", 0, false).unwrap().len(), 2);
+        assert_eq!(parse_progression(" I , V ", 0, false).unwrap().len(), 2);
+        assert_eq!(parse_progression("I V", 0, false).unwrap().len(), 2);
+        assert_eq!(parse_progression("ii 7", 0, false).unwrap()[0], Chord::new(2, &[0, 3, 7, 10]));
+        assert_eq!(parse_progression("vi /bVI", 0, false).unwrap()[0].bass, 8);
+        assert_eq!(parse_progression("I-V: V-I", 0, false).unwrap().len(), 2);
+        assert_eq!(parse_progression(" ", 0, false), None); // no chord at all
+    }
+
+    // chordName(): every suffix family and the pitch-class wrap.
+    #[test]
+    fn chord_names_cover_every_template() {
+        let name = |root: i32, intervals: &[i32]| chord_name(&Chord::new(root, intervals));
+        assert_eq!(name(0, &[0, 3, 6]), "Cdim");
+        assert_eq!(name(0, &[0, 3, 6, 9]), "Cdim7");
+        assert_eq!(name(0, &[0, 3, 6, 10]), "Cm7b5");
+        assert_eq!(name(0, &[0, 4, 7, 11]), "Cmaj7");
+        assert_eq!(name(0, &[0, 4, 7, 10]), "C7");
+        assert_eq!(name(0, &[0, 2, 7]), "Csus2");
+        assert_eq!(name(0, &[0, 5, 7]), "Csus4");
+        assert_eq!(name(0, &[0, 4, 7, 14]), "Cadd9");
+        assert_eq!(name(0, &[0, 4, 7, 10, 14]), "C7(9)");
+        assert_eq!(name(12, &[0, 4, 7]), "C"); // pitch class wraps
+        assert_eq!(name(-1, &[0, 4, 7]), "B");
+        assert_eq!(chord_name(&Chord { bass: 0, ..Chord::new(0, &[0, 4, 7]) }), "C"); // bass is the root
+    }
+
+    // detectChord(): range filter, sort / dedup, the 10-key limit, fifth-less templates and flats.
+    #[test]
+    fn detect_chord_filters_and_template_fallbacks() {
+        let name = |keys: &[i32], flats: bool| detect_chord(keys.to_vec(), flats).map(|c| c.name).unwrap_or_else(|| "-".to_owned());
+        assert_eq!(name(&[67, 60, 64], false), "C"); // unsorted
+        assert_eq!(name(&[128, -1, 60, 64, 67], false), "C"); // out of MIDI range
+        assert_eq!(name(&[60, 60, 64, 67, 72], false), "C"); // doubled notes / octaves
+        // only the first 10 sorted keys are read
+        let eleven = [60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77];
+        assert_eq!(detect_chord(eleven.to_vec(), false), detect_chord(eleven[..10].to_vec(), false));
+        // templates without the fifth
+        assert_eq!(name(&[60, 64, 70], false), "C7");
+        assert_eq!(name(&[60, 64, 71], false), "Cmaj7");
+        assert_eq!(name(&[60, 63, 70], false), "Cm7");
+        assert_eq!(name(&[60, 67], false), "C5");
+        // the lowest key is the root when a template fits it, else the chord is written over it
+        assert_eq!(name(&[60, 64, 68], false), "Caug");
+        assert_eq!(name(&[61, 65, 68], true), "Db");
+        assert_eq!(name(&[61, 65, 68], false), "C#");
+    }
+
+    // toNumerals(): flats, the minor third's case, slash basses and a read-back round trip.
+    #[test]
+    fn numerals_flats_slashes_and_round_trip() {
+        assert_eq!(to_numerals(&[Chord::new(8, &[0, 4, 7])], 0), "bVI");
+        assert_eq!(to_numerals(&[Chord::new(8, &[0, 3, 7])], 0), "bvi"); // "b" keeps its case
+        assert_eq!(to_numerals(&[Chord::new(2, &[0, 3, 7, 10])], 0), "ii7");
+        assert_eq!(to_numerals(&[Chord::new(0, &[0, 4, 7, 14])], 0), "Iadd9");
+        assert_eq!(to_numerals(&[Chord { bass: 4, ..Chord::new(0, &[0, 4, 7]) }], 0), "I/III");
+        for text in ["I-V-vi-IV", "ii7 V7 I\u{2206}", "IV/bVII", "Isus2 add9"] {
+            let chords = parse_progression(text, 0, false).unwrap();
+            let numerals = to_numerals(&chords, 0);
+            assert_eq!(parse_progression(&numerals, 0, false), Some(chords), "{text} -> {numerals}");
+        }
+    }
 }

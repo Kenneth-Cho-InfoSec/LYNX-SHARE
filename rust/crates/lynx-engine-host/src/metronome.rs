@@ -552,6 +552,51 @@ mod tests {
         assert_eq!(beat_at(3840.0, &spans, base), Beat { start: 3840, downbeat: true });
     }
 
+    // Port of tests/Follow190fgTests.inc `follow190fg_metronome_clicks_the_meters_beats`
+    // (the meter-length and FLP/ALS/MIDI cases are lynx-core's / the formats crates').
+    #[test]
+    fn follow190fg_metronome_clicks_the_meters_beats() {
+        let clicks = |base: Span, spans: &[Span], from: f64, to: f64| {
+            let mut out: Vec<Beat> = Vec::new();
+            let mut t = from;
+            while t < to {
+                let b = beat_at(t, spans, base);
+                if out.last().is_none_or(|last| last.start != b.start) {
+                    out.push(b);
+                }
+                t += 7.0;
+            }
+            out
+        };
+        let six = clicks(Span { tick: 0, bar: 3 * 960, beat: 480 }, &[], 0.0, 6.0 * 960.0);
+        assert_eq!(six.len(), 12);
+        for (i, b) in six.iter().enumerate() {
+            assert_eq!(b.start, i as i64 * 960 / 2);
+            assert_eq!(b.downbeat, i % 6 == 0);
+        }
+        let four = clicks(Span { tick: 0, bar: 4 * 960, beat: 960 }, &[], 0.0, 8.0 * 960.0);
+        assert_eq!(four.len(), 8);
+        for (i, b) in four.iter().enumerate() {
+            assert_eq!(b.start, i as i64 * 960);
+            assert_eq!(b.downbeat, i % 4 == 0);
+        }
+        // song mode: 6/8 from 0, 4/4 from beat 6 (spans as the engine's signature table)
+        let spans = [
+            Span { tick: 0, bar: 3 * 960, beat: 480 },
+            Span { tick: 6 * 960, bar: 4 * 960, beat: 960 },
+        ];
+        let mixed = clicks(Span { tick: 0, bar: 4 * 960, beat: 960 }, &spans, 0.0, 10.0 * 960.0);
+        assert_eq!(mixed.len(), 16);
+        assert_eq!(mixed[12], Beat { start: 6 * 960, downbeat: true });
+        assert_eq!(mixed[13], Beat { start: 7 * 960, downbeat: false });
+        assert!(mixed[6].downbeat);
+        // a one-bar count-in before 0 in 6/8: six clicks, the first the downbeat
+        let count_in = clicks(Span { tick: 0, bar: 3 * 960, beat: 480 }, &[], -3.0 * 960.0, 0.0);
+        assert_eq!(count_in.len(), 6);
+        assert_eq!(count_in[0], Beat { start: -3 * 960, downbeat: true });
+        assert!(!count_in[1].downbeat);
+    }
+
     #[test]
     fn a_voice_resamples_and_ends() {
         let s = Sample { left: vec![1.0, 1.0, 1.0, 1.0], right: vec![1.0, 1.0, 1.0, 1.0], rate: 44100.0, from_fl: false };

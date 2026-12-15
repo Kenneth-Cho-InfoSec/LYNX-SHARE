@@ -603,6 +603,37 @@ mod tests {
         assert!(s.fm > 0.0);
         assert_eq!(s.osc[2].wave, Waveform::Sine);
     }
+
+    // Derived from FlSynths.cpp: the version/count boundary and short-state rejects; extreme
+    // fields stay finite.
+    #[test]
+    fn synth_state_edges_reject_and_clamp() {
+        // Harmless: versions below 9 read 99 parameters, 9 and up 100, plus the 7 combo words.
+        for version in [4i32, 8, 9, 12] {
+            let count = if version < 9 { 99 } else { 100 };
+            let mut d = version.to_le_bytes().to_vec();
+            for _ in 0..count + 7 {
+                d.extend_from_slice(&0i32.to_le_bytes());
+            }
+            let mut s = SynthSettings::default();
+            let mut g = 0.0;
+            assert!(synth_from_harmless(&d, 120.0, &mut s, &mut g), "harmless v{version}");
+            assert!(!synth_from_harmless(&d[..d.len() - 1], 120.0, &mut s, &mut g));
+        }
+
+        let mut s = SynthSettings::default();
+        assert!(!synth_from_fruit_kick(&2i32.to_le_bytes(), &mut s)); // only versions 0…1
+        assert!(!synth_from_fruit_kick(&[0u8; 27], &mut s));
+        let mut d = 1i32.to_le_bytes().to_vec();
+        for _ in 0..6 {
+            d.extend_from_slice(&i32::MAX.to_le_bytes());
+        }
+        assert!(synth_from_fruit_kick(&d, &mut s));
+        assert!(s.decay.is_finite() && s.pitch_env.decay.is_finite() && s.pitch_env.amount.is_finite());
+
+        assert!(!synth_from_dx10(&0i32.to_le_bytes(), &mut s)); // only versions 1…2
+        assert!(!synth_from_dx10(&[0u8; 4 + 22 * 4 - 1], &mut s));
+    }
 }
 
 // --------------------------------------------------------------------------------------------- Love Philter

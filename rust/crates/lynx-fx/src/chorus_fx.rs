@@ -5,8 +5,11 @@
 //! denormals-are-zero, and round toward zero for the Hyper Chorus's parameter changes), so the
 //! output matches the C++ bit for bit on x86-64.
 //!
-//! Not ported here: the FL import glue (`chorusFromFl`, `numberChorusInstances`) that builds
-//! `EffectSlot`s from a `Song` - it belongs with the engine crate's song model.
+//! The FL import glue is ported as its pure parts: `chorus_from_fl` returns the
+//! chorus kind and slot parameters for an FL plugin name and saved state (the
+//! `EffectSlot` construction itself belongs with the engine crate's song model),
+//! and `number_chorus_instances` numbers Hyper/Vintage instance states over a
+//! minimal slot view mirroring the song's mixer chains.
 
 use std::any::Any;
 use std::sync::OnceLock;
@@ -1729,6 +1732,84 @@ pub fn chorus_controls(plugin_name: &str) -> i32 {
     }
 }
 
+/// Which exact chorus an FL plugin name, or a slot in a numbered chain, is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChorusKind {
+    Fruity,
+    Hyper,
+    Vintage,
+    /// Any other effect: `chorus_from_fl` never returns it; the numbering
+    /// walk only recurses through such a slot's branches.
+    #[default]
+    Other,
+}
+
+/// The exact chorus effect for an FL plugin name and saved state (C++
+/// `chorusFromFl`): the kind with its slot parameters, or `None` for other
+/// plugins and for states that cannot be read. The caller drops the
+/// parameters into its slot (the C++ builds the `EffectSlot` itself).
+pub fn chorus_from_fl(plugin_name: &str, state: &[u8]) -> Option<(ChorusKind, Vec<f32>)> {
+    match plugin_name {
+        "Fruity Chorus" => {
+            let s = fruitychorusfx::parse(state)?;
+            let mut p = vec![0.0f32; fruitychorusfx::PARAMS];
+            fruitychorusfx::to_params(&s, &mut p);
+            Some((ChorusKind::Fruity, p))
+        }
+        "Hyper Chorus" => {
+            let s = hyperchorusfx::parse(state)?;
+            let mut p = vec![0.0f32; hyperchorusfx::PARAMS];
+            hyperchorusfx::to_params(&s, &mut p);
+            Some((ChorusKind::Hyper, p))
+        }
+        "Vintage Chorus" => {
+            let s = vintagechorusfx::parse(state)?;
+            let mut p = vec![0.0f32; vintagechorusfx::PARAMS];
+            vintagechorusfx::to_params(&s, &mut p);
+            Some((ChorusKind::Vintage, p))
+        }
+        _ => None,
+    }
+}
+
+/// The minimal slot view `number_chorus_instances` walks: a chorus kind (or
+/// `Other`), the slot state, and the branch chains within the slot.
+#[derive(Clone, Debug, Default)]
+pub struct ChorusSlotView {
+    pub kind: ChorusKind,
+    pub state: Vec<u8>,
+    pub branches: Vec<Vec<ChorusSlotView>>,
+}
+
+/// Numbers the Hyper Chorus and Vintage Chorus slots in mixer order
+/// (C++ `numberChorusInstances`): each chain, then its branches depth-first;
+/// Hyper and Vintage count separately, both through
+/// `hyperchorusfx::instance_state`; other slots keep their state.
+pub fn number_chorus_instances(chains: &mut [Vec<ChorusSlotView>]) {
+    fn walk(chain: &mut [ChorusSlotView], next_hyper: &mut i32, next_vintage: &mut i32) {
+        for fx in chain {
+            match fx.kind {
+                ChorusKind::Hyper => {
+                    fx.state = hyperchorusfx::instance_state(*next_hyper);
+                    *next_hyper += 1;
+                }
+                ChorusKind::Vintage => {
+                    fx.state = hyperchorusfx::instance_state(*next_vintage);
+                    *next_vintage += 1;
+                }
+                _ => {}
+            }
+            for branch in &mut fx.branches {
+                walk(branch, next_hyper, next_vintage);
+            }
+        }
+    }
+    let (mut next_hyper, mut next_vintage) = (0, 0);
+    for chain in chains {
+        walk(chain, &mut next_hyper, &mut next_vintage);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1839,6 +1920,75 @@ mod tests {
         assert_eq!(hyperchorusfx::param_text(8, 0.0), "off");
         assert_eq!(vintagechorusfx::param_text(0, 0.9), "custom");
         assert_eq!(vintagechorusfx::param_text(13, 0.5), "-65.0 dB");
+    }
+
+    fn fl_state(version: i32, raw: &[i32]) -> Vec<u8> {
+        let mut v = version.to_le_bytes().to_vec();
+        for r in raw {
+            v.extend_from_slice(&r.to_le_bytes());
+        }
+        v
+    }
+
+    // ChorusFx.cpp's FL import: exact chorus for name + saved state.
+    #[test]
+    fn chorus_from_fl_import() {
+        let (kind, p) = chorus_from_fl("Fruity Chorus", &fl_state(1, &fruitychorusfx::DEFAULTS)).unwrap();
+        assert_eq!(kind, ChorusKind::Fruity);
+        assert_eq!(bits(&p), FRUITY_PARAMS);
+
+        let (kind, p) = chorus_from_fl("Hyper Chorus", &fl_state(1, &hyperchorusfx::DEFAULTS)).unwrap();
+        assert_eq!(kind, ChorusKind::Hyper);
+        assert_eq!(p.len(), hyperchorusfx::PARAMS);
+        assert!((p[0] - 0.4).abs() < 1e-7); // delay 400 of 0…1000
+        assert_eq!(p[7], 1.0); // low-pass 22000 at its top
+
+        let (kind, p) = chorus_from_fl("Vintage Chorus", &fl_state(1, &vintagechorusfx::DEFAULTS)).unwrap();
+        assert_eq!(kind, ChorusKind::Vintage);
+        assert_eq!(p.len(), vintagechorusfx::PARAMS);
+        assert_eq!(vintagechorusfx::from_params(&p), vintagechorusfx::DEFAULTS);
+
+        // unreadable states and other plugins import as nothing
+        assert!(chorus_from_fl("Fruity Chorus", &fl_state(2, &fruitychorusfx::DEFAULTS)).is_none());
+        assert!(chorus_from_fl("Hyper Chorus", &fl_state(3, &hyperchorusfx::DEFAULTS)).is_none());
+        assert!(chorus_from_fl("Vintage Chorus", &fl_state(2, &vintagechorusfx::DEFAULTS)).is_none());
+        assert!(chorus_from_fl("Fruity Chorus", &[1, 0]).is_none());
+        assert!(chorus_from_fl("fruity chorus", &fl_state(1, &fruitychorusfx::DEFAULTS)).is_none());
+        assert!(chorus_from_fl("Other", &fl_state(1, &fruitychorusfx::DEFAULTS)).is_none());
+    }
+
+    #[test]
+    fn number_chorus_instances_walk() {
+        let slot = |kind: ChorusKind, branches: Vec<Vec<ChorusSlotView>>| ChorusSlotView {
+            kind,
+            state: vec![0xEE],
+            branches,
+        };
+        let mut chains = vec![
+            vec![
+                slot(ChorusKind::Hyper, vec![]),
+                slot(ChorusKind::Fruity, vec![]),
+                slot(
+                    ChorusKind::Vintage,
+                    vec![vec![slot(ChorusKind::Hyper, vec![]), slot(ChorusKind::Vintage, vec![])]],
+                ),
+            ],
+            vec![
+                slot(ChorusKind::Vintage, vec![]),
+                slot(ChorusKind::Other, vec![vec![slot(ChorusKind::Hyper, vec![])]]),
+            ],
+        ];
+        number_chorus_instances(&mut chains);
+        let inst = hyperchorusfx::instance_of;
+        // Hyper and Vintage count separately, in walk order across tracks.
+        assert_eq!(inst(&chains[0][0].state), 0);
+        assert_eq!(chains[0][1].state, vec![0xEE]); // Fruity untouched
+        assert_eq!(inst(&chains[0][2].state), 0); // first Vintage
+        assert_eq!(inst(&chains[0][2].branches[0][0].state), 1); // branch Hyper
+        assert_eq!(inst(&chains[0][2].branches[0][1].state), 1); // branch Vintage
+        assert_eq!(inst(&chains[1][0].state), 2); // second track's Vintage
+        assert_eq!(inst(&chains[1][1].branches[0][0].state), 2); // Hyper through Other
+        assert_eq!(chains[0][0].state, hyperchorusfx::instance_state(0));
     }
 
 }

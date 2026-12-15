@@ -56,13 +56,23 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
 
 ## Tests
 
-`cargo test -p lynx-midi` runs 83 unit tests and 23 integration tests, all green:
+`cargo test -p lynx-midi` runs 119 unit tests and 30 integration tests, all green:
 
 - MIDI import: `midi_import_selection` (Rea146b), `midi_tempos_become_tempo_events`,
   `event_lane_takes_the_chosen_controller` (Issues178a), `midi_out_channels_fill_fls_lanes`
   (MidiOut167i), `meter_round_trips_through_midi` (Follow190fg),
   `midi_import_makes_key_markers` (KeyRegions190nu), `midi_signatures`,
-  `markers_keep_their_key_name_and_state`
+  `markers_keep_their_key_name_and_state`;
+  C++ edge cases: `note_pairing_is_fifo_per_key_track_and_channel`,
+  `zero_velocity_notes_open_and_close_like_the_cpp`,
+  `controller_lane_needs_a_note_group_and_keeps_one_event_per_tick`,
+  `controller_events_realign_to_the_first_note_or_event`,
+  `tempo_conversion_clamps_bad_input`, `import_meter_skips_units_fl_cannot_name`,
+  `import_realign_moves_by_the_first_note_only`,
+  `channel_import_merges_the_controller_lane_in_tick_order`,
+  `midi_out_lanes_keep_one_event_per_tick_and_split_targets`,
+  `key_markers_skip_invalid_scales_and_keep_the_project_key`,
+  `import_reports_an_empty_selection_and_a_missing_channel`
 - SMF: `parses_meta_running_status_and_channel_messages`,
   `writes_and_reads_tempo_meter_and_notes`, `pattern_round_trips_through_a_file`,
   `every_channel_message_parses_after_a_write`, `running_status_survives_meta_and_sysex`,
@@ -86,6 +96,8 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   `flp_project_lookup_and_project_key`, `flp_key_markers_round_trip_through_the_reader_and_writer`,
   `key_menu_state`, `degree_ghost_state`, `select_root_and_scale`, `snap_toggle_and_apply`,
   `scale_snap_and_steps`, `snapping_notes_uses_valid_sorted_indices`, `key_rows_fold_and_step`,
+  `scale_and_snap_cover_every_key`, `key_rows_step_edges`, `move_keys_on_scale_originals_and_bounds`,
+  `select_helpers_ties_and_boundaries`, `group_and_chance_edges`, `euclidean_hits_wrap_and_clamp`,
   `song_key_markers_follow_the_clips` (KeyRegions190nu),
   `keyguess_major_minor_modes`, `keyguess_edges`, `keyguess_short_names` (KeyGuess184a: C major /
   A minor / D Dorian / G Mixolydian / E harmonic minor tops, drums-only and wrong-note edges,
@@ -96,9 +108,17 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   candidates with recounts and finite scores, stable tie order; uniform pitch classes; extreme keys)
 - MIDI generators (round 190fm): `rhythm_patterns`, `rhythm_writes_the_pattern`,
   `seed_random_notes`, `shape_follows_the_levels`, `stacks_chords`, `stacks_user_chord_bank`,
-  `euclid_and_generate`, `generate_replaces_the_range`, `defaults_match_the_cpp_oracle` (the
+  `euclid_and_generate`, `generate_replaces_the_range`, `generator_edge_clamps`,
+  `read_chord_bank_errors_and_limits`, `stack_keys_inversion_cycles_and_root_clamps`,
+  `defaults_match_the_cpp_oracle` (the
   exact notes of the defaults, dumped from the C++ build: seed, shape, stacks, euclid, rhythm
-  and the C chord name)
+  and the C chord name); C++ edge cases: `rhythm_split_accent_and_shift_edges`,
+  `seed_clamps_voices_duration_and_scale`, `shape_tie_needs_a_note_and_ends_at_the_range`,
+  `stack_degrees_wrap_and_the_octave_clamps`,
+  `stack_keys_dedupes_the_scale_and_names_unknown_chords`,
+  `read_chord_bank_prefixes_and_adjacent_numbers`,
+  `stacks_empty_sequence_and_offset_clamp`,
+  `write_generated_clamps_and_maps_duplicates`
 - SafeWrite: `reasons_are_translated`, `a_good_write_replaces_the_target`,
   `a_failed_write_leaves_the_target_untouched`, `an_unwritable_folder_is_reported`,
   `text_line_endings_follow_juce`, `a_handed_writer_may_seek_back_to_its_header`,
@@ -110,7 +130,10 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   `a_preset_folder_round_trips_through_fst` (a synthetic preset folder; FL's real one needs
   the installed FL resources)
 - MIDI Out device (`src/midi_out.rs`): `a_new_instrument_sends_its_setup_and_knob_changes`,
-  `hardware_notes_pair_each_off_with_its_on`
+  `hardware_notes_pair_each_off_with_its_on`; C++ edge cases in `tests/midi_out_device.rs`:
+  `pre_configure_inputs_wait_for_the_state`,
+  `colour_is_consumed_by_rejected_notes_and_release_order`,
+  `hardware_toggle_keeps_or_resets_the_chunk_position`
 
 ## Remaining
 

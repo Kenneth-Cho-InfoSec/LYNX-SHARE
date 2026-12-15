@@ -288,6 +288,96 @@ pub fn plugin_sandbox_deaths() -> Vec<SandboxDeath> {
     global_death_log().deaths()
 }
 
+/// `canAlwaysRunSeparately` (`ui/PluginWindow.cpp`): the "Always run … in a separate process" offer —
+/// a named plugin ("?" is the unknown name), not when every plugin already runs separately
+/// (`pluginSandboxEnabled`), and not when it is already on the separate list.
+pub fn can_always_run_separately(plugin: &str, sandbox_enabled: bool, separate_list: &[String]) -> bool {
+    !plugin.is_empty() && plugin != "?" && !sandbox_enabled && !plugin_always_separate(separate_list, plugin)
+}
+
+/// MainComponent's sandbox-death watch (`pluginSandboxDeathCount() != sandboxDeathsSeen`): a prompt
+/// is due when the count moved, and `fresh` is how many deaths arrived since `seen` — at least 1,
+/// as its `jmax(1, deaths - seen)`.
+pub fn fresh_sandbox_death_count(total: usize, seen: usize) -> Option<usize> {
+    (total != seen).then(|| total.saturating_sub(seen).max(1))
+}
+
+/// The other plugins that died with the last death (`withIt` in MainComponent): same process group,
+/// another name, among the last `fresh` records, deduped in order. Empty when the last death was
+/// alone in its process.
+pub fn sandbox_death_companions(deaths: &[SandboxDeath], fresh: usize) -> Vec<String> {
+    let Some(last) = deaths.last() else { return Vec::new() };
+    if last.alone {
+        return Vec::new();
+    }
+    let start = deaths.len().saturating_sub(fresh);
+    let mut out: Vec<String> = Vec::new();
+    for death in &deaths[start..deaths.len() - 1] {
+        if death.group == last.group && death.plugin != last.plugin && !out.contains(&death.plugin) {
+            out.push(death.plugin.clone());
+        }
+    }
+    out
+}
+
+/// The tail of a sandbox death's `plugin-crashes.log` line, after `<time>  <plugin>  `
+/// (MainComponent): crashed or stopped responding, where it ran, and ", with …" for its group.
+pub fn sandbox_death_log_tail(death: &SandboxDeath, with_it: &[String]) -> String {
+    let mut tail = if death.crashed { "crashed".to_string() } else { "stopped responding".to_string() };
+    if death.bits32 {
+        tail.push_str(" (32-bit bridge)");
+    } else if !death.group.is_empty() {
+        tail.push_str(&format!(" (process group {})", death.group));
+    } else {
+        tail.push_str(" (separate process)");
+    }
+    if !with_it.is_empty() {
+        tail.push_str(&format!(", with {}", with_it.join(", ")));
+    }
+    tail
+}
+
+/// What the separate-process death prompt's answer does (MainComponent's
+/// `announceSeparateProcessCrash`; JUCE: first button 1, the last 0): Reload (the whole group when
+/// it came down together, else that plugin), Save as…, or nothing (Close).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxDeathChoice {
+    ReloadAll,
+    ReloadPlugin,
+    SaveAsNew,
+    Nothing,
+}
+
+/// Maps the prompt's result: 1 Reload, 2 Save as…, anything else (Close is 0) nothing.
+pub fn sandbox_death_choice(result: i32, whole_group_down: bool) -> SandboxDeathChoice {
+    match result {
+        1 if whole_group_down => SandboxDeathChoice::ReloadAll,
+        1 => SandboxDeathChoice::ReloadPlugin,
+        2 => SandboxDeathChoice::SaveAsNew,
+        _ => SandboxDeathChoice::Nothing,
+    }
+}
+
+/// What the in-process crash prompt's answer does (MainComponent; JUCE: first button 1, last 0):
+/// 1 is Reload when offered, and the separate-process button is then 2, else 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashPromptChoice {
+    Reload,
+    RunSeparately,
+    Nothing,
+}
+
+/// Maps the prompt's result given its buttons: `reload` offered, `separate` offered.
+pub fn crash_prompt_choice(result: i32, reload: bool, separate: bool) -> CrashPromptChoice {
+    if result == 1 && reload {
+        CrashPromptChoice::Reload
+    } else if separate && result == if reload { 2 } else { 1 } {
+        CrashPromptChoice::RunSeparately
+    } else {
+        CrashPromptChoice::Nothing
+    }
+}
+
 /// True for plugin formats backed by a native module file (`"VST"` or `"VST3"`).
 pub fn has_module_file(description: &PluginDescription) -> bool {
     description.plugin_format_name == "VST" || description.plugin_format_name == "VST3"
@@ -862,6 +952,83 @@ mod tests {
     }
 
     #[test]
+    fn death_prompt_decisions_follow_main_component() {
+        // fresh count: due only when the count moved, at least 1 however it moved
+        assert_eq!(fresh_sandbox_death_count(10, 10), None);
+        assert_eq!(fresh_sandbox_death_count(13, 10), Some(3));
+        assert_eq!(fresh_sandbox_death_count(5, 10), Some(1));
+
+        let death = |plugin: &str, group: &str, alone: bool| SandboxDeath {
+            plugin: plugin.to_string(),
+            group: group.to_string(),
+            crashed: true,
+            alone,
+            ..Default::default()
+        };
+        let deaths = vec![
+            death("Old", "vendor:acme", false),
+            death("Alpha", "vendor:acme", false),
+            death("Beta", "vendor:other", false),
+            death("Gamma", "vendor:acme", false),
+            death("Alpha", "vendor:acme", false), // a second instance: deduped
+            death("Delta", "vendor:acme", false),
+        ];
+        // the last death's companions: its group, other names, newest first window, each once
+        assert_eq!(sandbox_death_companions(&deaths, 6), vec!["Old".to_string(), "Alpha".to_string(), "Gamma".to_string()]);
+        assert_eq!(sandbox_death_companions(&deaths, 3), vec!["Gamma".to_string(), "Alpha".to_string()]);
+        assert_eq!(sandbox_death_companions(&deaths, 1), Vec::<String>::new()); // only itself arrived
+        assert_eq!(sandbox_death_companions(&deaths, 99), sandbox_death_companions(&deaths, 6));
+        assert_eq!(sandbox_death_companions(&[], 4), Vec::<String>::new());
+        // alone in its process: nobody went with it, whatever the group says
+        let mut alone = deaths.clone();
+        alone.last_mut().unwrap().alone = true;
+        assert_eq!(sandbox_death_companions(&alone, 6), Vec::<String>::new());
+
+        // the choices: 1 Reload (all when the group came down), 2 Save as…, 0 Close
+        use SandboxDeathChoice as S;
+        assert_eq!(sandbox_death_choice(1, true), S::ReloadAll);
+        assert_eq!(sandbox_death_choice(1, false), S::ReloadPlugin);
+        assert_eq!(sandbox_death_choice(2, true), S::SaveAsNew);
+        assert_eq!(sandbox_death_choice(2, false), S::SaveAsNew);
+        assert_eq!(sandbox_death_choice(0, true), S::Nothing);
+        assert_eq!(sandbox_death_choice(3, false), S::Nothing);
+        assert_eq!(sandbox_death_choice(-1, false), S::Nothing);
+    }
+
+    #[test]
+    fn death_log_tail_and_crash_prompt_choices_match_the_cpp() {
+        let mut d = SandboxDeath { plugin: "Serum".into(), crashed: true, bits32: true, ..Default::default() };
+        assert_eq!(sandbox_death_log_tail(&d, &[]), "crashed (32-bit bridge)");
+        d = SandboxDeath { plugin: "Serum".into(), crashed: false, group: "vendor:acme".into(), ..Default::default() };
+        assert_eq!(
+            sandbox_death_log_tail(&d, &["Alpha".into(), "Beta".into()]),
+            "stopped responding (process group vendor:acme), with Alpha, Beta"
+        );
+        d = SandboxDeath { plugin: "Serum".into(), crashed: true, ..Default::default() };
+        assert_eq!(sandbox_death_log_tail(&d, &[]), "crashed (separate process)");
+
+        // canAlwaysRunSeparately: named, not "?", sandbox off, not already listed (case-insensitive)
+        let list = vec!["Serum".to_string(), "Diva".to_string()];
+        assert!(can_always_run_separately("Vital", false, &list));
+        assert!(!can_always_run_separately("", false, &list));
+        assert!(!can_always_run_separately("?", false, &list));
+        assert!(!can_always_run_separately("Vital", true, &list));
+        assert!(!can_always_run_separately("serum", false, &list));
+        assert!(!can_always_run_separately(" DIVA ", false, &list));
+
+        // in-process crash prompt: Reload is 1 when offered; Separate is then 2, else 1; Close is 0
+        use CrashPromptChoice as C;
+        assert_eq!(crash_prompt_choice(1, true, true), C::Reload);
+        assert_eq!(crash_prompt_choice(2, true, true), C::RunSeparately);
+        assert_eq!(crash_prompt_choice(1, false, true), C::RunSeparately);
+        assert_eq!(crash_prompt_choice(2, false, true), C::Nothing); // no such button: Close is 0
+        assert_eq!(crash_prompt_choice(1, true, false), C::Reload);
+        assert_eq!(crash_prompt_choice(2, true, false), C::Nothing);
+        assert_eq!(crash_prompt_choice(0, true, true), C::Nothing);
+        assert_eq!(crash_prompt_choice(0, false, false), C::Nothing);
+    }
+
+    #[test]
     fn bits_cache_stamp_parsing_matches_juce_large_int() {
         let mut cache = BitsCache::new();
         cache.load_from_str(concat!(
@@ -1066,12 +1233,18 @@ mod tests {
     }
 
     fn pe_bytes(machine: u16) -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x100];
+        pe_bytes_at(machine, 0x80)
+    }
+
+    // tests/Bridge176aTests.inc's peHeader: MZ, e_lfanew at 0x3c, PE\0\0 and the machine at e_lfanew + 4
+    fn pe_bytes_at(machine: u16, at: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; at as usize + 64];
         bytes[0] = b'M';
         bytes[1] = b'Z';
-        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
-        bytes[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        bytes[0x3c..0x40].copy_from_slice(&at.to_le_bytes());
+        bytes[at as usize..at as usize + 4].copy_from_slice(b"PE\0\0");
+        bytes[at as usize + 4] = (machine & 0xff) as u8;
+        bytes[at as usize + 5] = (machine >> 8) as u8;
         bytes
     }
 
@@ -1149,6 +1322,54 @@ mod tests {
         let empty = dir.join("Empty.vst3");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(module_arch(empty.to_str().unwrap()), pearch::Arch::Unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // tests/Bridge176aTests.inc through PluginSandbox.cpp's fileArch/moduleArch: the PE header far
+    // into the file, ARM64EC, another machine, and what is not a PE file at all.
+    #[test]
+    fn module_arch_follows_the_bridge176a_pe_cases() {
+        let dir = temp_dir("arch176a");
+        let write_at = |name: &str, machine: u16, at: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, pe_bytes_at(machine, at)).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        // the PE header far into the file (some linkers put a long DOS stub first)
+        assert_eq!(module_arch(&write_at("far.dll", 0x014c, 0xe00)), pearch::Arch::X86);
+        assert_eq!(module_arch(&write_at("arm64ec.dll", 0xa641, 0x80)), pearch::Arch::Arm64);
+        // other machines (IA-64 0x0200) are not x86
+        assert_eq!(module_arch(&write_at("ia64.dll", 0x0200, 0x80)), pearch::Arch::Other);
+
+        // cut short, no MZ, no PE signature, e_lfanew past the end, an ELF: all unknown
+        let write_bytes = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        assert_eq!(module_arch(&write_bytes("truncated.dll", &pe_bytes(0x014c)[..0x82])), pearch::Arch::Unknown);
+        let mut bad = pe_bytes(0x014c);
+        bad[0] = b'Z';
+        assert_eq!(module_arch(&write_bytes("bad.dll", &bad)), pearch::Arch::Unknown);
+        let mut no_pe = pe_bytes(0x014c);
+        no_pe[0x81] = b'X';
+        assert_eq!(module_arch(&write_bytes("nope.dll", &no_pe)), pearch::Arch::Unknown);
+        let mut huge = pe_bytes(0x014c);
+        huge[0x3c..0x40].copy_from_slice(&0xfffffff0u32.to_le_bytes());
+        assert_eq!(module_arch(&write_bytes("huge.dll", &huge)), pearch::Arch::Unknown);
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        assert_eq!(module_arch(&write_bytes("elf.dll", &elf)), pearch::Arch::Unknown);
+
+        // A bundle with only arm64 and x86 modules answers arm64 (x64, then arm64, then x86 is probed).
+        let bundle = dir.join("Arm.vst3");
+        let arm_dir = bundle.join("Contents").join("arm64-win");
+        let x86_dir = bundle.join("Contents").join("x86-win");
+        std::fs::create_dir_all(&arm_dir).unwrap();
+        std::fs::create_dir_all(&x86_dir).unwrap();
+        std::fs::write(arm_dir.join("Arm.vst3"), pe_bytes(0xaa64)).unwrap();
+        std::fs::write(x86_dir.join("Arm.vst3"), pe_bytes(0x014c)).unwrap();
+        assert_eq!(module_arch(bundle.to_str().unwrap()), pearch::Arch::Arm64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

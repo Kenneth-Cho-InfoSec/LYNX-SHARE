@@ -205,6 +205,8 @@ pub struct DescribedPlugin {
     pub version: String,
     pub file_or_identifier: String,
     pub unique_id: i32,
+    /// JUCE's `deprecatedUid`: the same as `unique_id` for a plain plugin, the shell sub-plugin id for a shell.
+    pub deprecated_uid: i32,
     pub is_instrument: bool,
     pub category: String,
     pub num_input_channels: i32,
@@ -235,12 +237,41 @@ pub fn describe(info: &EffectInfo, names: &EffectNames, file: &str, shell_name: 
         version: names.vendor_version.to_string(),
         file_or_identifier: file.to_string(),
         unique_id: info.unique_id,
+        deprecated_uid: info.unique_id,
         is_instrument,
         category: if is_instrument { "Synth".into() } else { "Effect".into() },
         num_input_channels: info.num_inputs,
         num_output_channels: info.num_outputs,
         has_shared_container: shared,
     }
+}
+
+/// The most sub-plugins a shell is asked for (`findAllTypesForFile`'s guard).
+pub const SHELL_GUARD: usize = 4096;
+
+/// A shell's sub-plugins: `next` is `shellGetNextPlugin` (it fills the name buffer and returns the id, 0 at
+/// the end). Stops at the first 0 or after [`SHELL_GUARD`], and trims each UTF-8 name.
+pub fn shell_entries(mut next: impl FnMut(&mut [u8]) -> i32) -> Vec<(i32, String)> {
+    let mut entries = Vec::new();
+    for _ in 0..SHELL_GUARD {
+        let mut name = [0u8; 256];
+        let id = next(&mut name);
+        if id == 0 {
+            break;
+        }
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        entries.push((id, String::from_utf8_lossy(&name[..end]).trim().to_string()));
+    }
+    entries
+}
+
+/// One shell sub-plugin's description: [`describe`] as a shared-container plugin named by the shell, with
+/// the sub-plugin's own id in both JUCE id fields.
+pub fn describe_shell_plugin(info: &EffectInfo, names: &EffectNames, file: &str, shell_name: &str, id: i32) -> DescribedPlugin {
+    let mut d = describe(info, names, file, shell_name, true);
+    d.unique_id = id;
+    d.deprecated_uid = id;
+    d
 }
 
 /// The texts a plugin reports through its dispatcher.
@@ -280,6 +311,44 @@ pub fn file_might_contain_vst2(path: &str, platform: Platform, exists: bool) -> 
         }
         Platform::Other => false,
     }
+}
+
+/// `searchPathsForPlugins`: the listed files that may hold a VST2, in order and once each. The directory walk
+/// (matching `*.dll` / `*.so`, recursive or not) is the filesystem boundary; `candidates` is what it found, and
+/// `exists` says whether one is still a file.
+pub fn search_paths_for_vst2(candidates: &[String], platform: Platform, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut found = Vec::new();
+    for path in candidates {
+        if file_might_contain_vst2(path, platform, exists(path)) && !found.contains(path) {
+            found.push(path.clone());
+        }
+    }
+    found
+}
+
+/// `getNameOfPluginFromIdentifier`: the file name without its extension.
+pub fn name_of_plugin_from_identifier(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// `pluginNeedsRescanning`: the file's modification time differs from the description's.
+pub fn plugin_needs_rescanning(file_stamp_ms: i64, described_stamp_ms: i64) -> bool {
+    file_stamp_ms != described_stamp_ms
+}
+
+/// `doesPluginStillExist`: the described file is still there.
+pub fn does_plugin_still_exist(path: &str, exists: impl FnOnce(&str) -> bool) -> bool {
+    exists(path)
+}
+
+/// `createPluginInstance`'s identity check: a shell's sub-plugin is opened by id, so only a plain plugin must
+/// report the id it was described with.
+pub fn unique_id_matches(effect_unique_id: i32, described_unique_id: i32, shared_container: bool) -> bool {
+    shared_container || effect_unique_id == described_unique_id
 }
 
 /// `getDefaultLocationsToSearch`
@@ -540,6 +609,26 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_lists_its_sub_plugins_by_id() {
+        let mut ids = vec![(101, "Sub A"), (102, " Sub B "), (0, "end"), (103, "never")].into_iter();
+        let entries = shell_entries(|name| {
+            let (id, text) = ids.next().unwrap();
+            name[..text.len()].copy_from_slice(text.as_bytes());
+            id
+        });
+        assert_eq!(entries, vec![(101, "Sub A".to_string()), (102, "Sub B".to_string())]);
+        assert_eq!(shell_entries(|_| 7).len(), SHELL_GUARD);
+
+        let names = EffectNames { effect: "Sub".into(), vendor: "Acme".into(), vendor_version: 3, ..EffectNames::default() };
+        let d = describe_shell_plugin(&effect_info(), &names, "/p/shell.dll", "Shell Name", 102);
+        assert_eq!(d.name, "Shell Name");
+        assert!(d.has_shared_container);
+        assert_eq!((d.unique_id, d.deprecated_uid), (102, 102));
+        let plain = describe(&effect_info(), &names, "/p/plain.dll", "", false);
+        assert_eq!((plain.unique_id, plain.deprecated_uid), (0x1234, 0x1234));
+    }
+
+    #[test]
     fn pins_fall_back_to_their_pair_number() {
         assert_eq!(pin_name(0, false, None), ("Output 1".to_string(), true));
         assert_eq!(pin_name(2, true, None), ("Input 2".to_string(), true));
@@ -575,6 +664,36 @@ mod tests {
         assert!(default_locations(Platform::Other, "", "").is_empty());
         assert!(host_can_do("sendVstMidiEvent"));
         assert!(!host_can_do("somethingElse"));
+    }
+
+    #[test]
+    fn scan_paths_are_filtered_named_and_rescanned() {
+        let candidates: Vec<String> = ["/p/a.dll", "/p/a.dll", "/p/b.vst3/c.dll", "/p/d.clap/e.dll", "/p/f.txt", "/p/g.dll"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let found = search_paths_for_vst2(&candidates, Platform::Windows, |p| p != "/p/g.dll");
+        assert_eq!(found, vec!["/p/a.dll"]);
+        let linux: Vec<String> = ["/p/a.so", "/p/b.vst3/c.so", "/p/d.clap/e.so", "/p/f.lv2/g.so", "/p/h.so"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(search_paths_for_vst2(&linux, Platform::Linux, |_| true), vec!["/p/a.so", "/p/h.so"]);
+        assert!(search_paths_for_vst2(&linux, Platform::Other, |_| true).is_empty());
+
+        assert_eq!(name_of_plugin_from_identifier("/p/My Verb.dll"), "My Verb");
+        assert_eq!(name_of_plugin_from_identifier("C:\\p\\a.b.so"), "a.b");
+        assert_eq!(name_of_plugin_from_identifier("/p/.hidden"), ".hidden");
+        assert_eq!(name_of_plugin_from_identifier("/p/plain"), "plain");
+
+        assert!(!plugin_needs_rescanning(10, 10));
+        assert!(plugin_needs_rescanning(11, 10));
+        assert!(does_plugin_still_exist("/p/a.dll", |p| p == "/p/a.dll"));
+        assert!(!does_plugin_still_exist("/p/b.dll", |p| p == "/p/a.dll"));
+
+        assert!(unique_id_matches(7, 7, false));
+        assert!(!unique_id_matches(7, 8, false));
+        assert!(unique_id_matches(7, 8, true));
     }
 
     #[test]

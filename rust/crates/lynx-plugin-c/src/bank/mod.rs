@@ -25,16 +25,22 @@ pub mod dx10;
 pub mod fl_keys;
 pub mod fruit_kick;
 pub mod gms;
+pub mod granulizer;
 pub mod harmless;
+pub mod harmor;
+pub mod helix;
 pub mod kepler;
 pub mod lynx_drums;
 pub mod mini_synth;
 pub mod morphine;
+pub mod ogun;
 pub mod plucked;
 pub mod poi_zone;
 pub mod sakura;
 pub mod sawer;
+pub mod sim_synth;
 pub mod slayer;
+pub mod sytrus;
 pub mod toxic;
 pub mod transistor_bass;
 pub mod trims;
@@ -278,6 +284,49 @@ mod tests {
         (bank[0].apply)(&mut mine);
         assert_eq!(mine.plugin_state.vec().len(), 4 + 4 * 6);
         assert_eq!(def.plugin_state.vec(), mine.plugin_state.vec());
+    }
+
+    #[test]
+    fn every_cpp_generator_bank_has_a_rust_registration() {
+        // core/LynxBankList.inc: one line per engine (LYNX Model is ported with its engine in lynx-physmod).
+        use lynx_core::song::InstrumentKind as K;
+        toxic::register();
+        poi_zone::register();
+        fruit_kick::register();
+        plucked::register();
+        drumpad::register();
+        sakura::register();
+        drumaxx::register();
+        drum_synth::register();
+        harmless::register();
+        dx10::register();
+        sim_synth::register();
+        beep_map::register();
+        granulizer::register();
+        helix::register();
+        mini_synth::register();
+        sawer::register();
+        bass_drum::register();
+        gms::register();
+        sytrus::register();
+        ogun::register();
+        ogun::register_autogun();
+        morphine::register();
+        kepler::register();
+        kepler::register_exo();
+        harmor::register();
+        slayer::register();
+        transistor_bass::register();
+        fl_keys::register();
+        lynx_drums::register();
+        for kind in [
+            K::Toxic, K::Poizone, K::Fruitkick, K::Plucked, K::Drumpad, K::Sakura, K::Drumaxx, K::Drumsynth,
+            K::Harmless, K::Dx10, K::Simsynth, K::Beepmap, K::Granulizer, K::Helix, K::Minisynth, K::Sawer,
+            K::Bassdrum, K::Gms, K::Sytrus, K::Ogun, K::Autogun, K::Morphine, K::Kepler, K::KeplerExo,
+            K::Harmor, K::Slayer, K::Transistorbass, K::Flkeys, K::Kick, K::Snare, K::Clap, K::Hat,
+        ] {
+            assert!(lynx_banks::has_bank(kind), "{kind:?}");
+        }
     }
 
     #[test]

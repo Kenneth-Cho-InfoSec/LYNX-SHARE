@@ -31,6 +31,27 @@ Assigned: `src/core` `Json*`, `Xml*`, `Zip*`, `Gzip*` and the deeper `DawProject
   parameter count and a kind check).
 - `daw_project_foreign_plugins` / `collectPlugins` over local `ForeignPlugin` / `PluginUse` boundary types.
 
+### `dawproject_files` (`Imp::locateFile`'s external-file lookup)
+
+- `external_file_candidates`: the C++ order - the saved relocation, the path itself, the path under
+  the project (when relative), then the bare file name under the project.
+- `locate_external_file`: the first candidate that exists, with the C++'s "relocated" flag only for
+  the bare name (and only when it differs from the path).
+- `FileResolver::resolve`: `resolveFile`'s once-per-path cache (`"x|"` / `"e|"` + path), the embedded
+  file saved through the caller's `save_embedded` (or a `notReproduced` note), and `FileReport`
+  (`missing_samples`, `relocated_samples`, `missing_files` with their users, `relocated_files`).
+  `add_missing_file` is `MissingFiles.cpp`'s path-keyed list. The ZIP extraction itself stays at the
+  caller (`Imp::embedded`).
+- `embedded_file`: `Imp::embedded`'s pure part over `lynx_formats::zip::Reader` - an entry by its full
+  name (an existing empty entry is not missing), or a `notReproduced` note naming the file kind and
+  path when it is missing or unreadable. The caller still owns the ZIP bytes.
+- `import_daw_project_with_files`: the whole real import
+  (`lynx_formats::dawproject::import_daw_project_into`) with every sample's `<File path external>`
+  reference resolved through the resolver: external files by relocation / project folder / bare name,
+  embedded ones read from the ZIP and saved; an unresolved sample keeps no path and no data (the
+  C++ channel has no sample). Missing / relocated counters go into the returned `FileReport` and the
+  `FlpImportReport`.
+
 ### `dawproject_helpers` (the rest of `DawProject.cpp`'s anonymous namespace)
 
 - `ticks_of`, `number_of` (strtod's prefix read, decimal and hexadecimal floats), `num`, `flag`,
@@ -99,7 +120,8 @@ placement, output). Each device has its own mapping test against the C++ formula
 
 - Tempo and time-signature automation: `TempoPoint`, `SignaturePoint` and their `timeUnit`s,
   read from `Arrangement/TempoAutomation` and `TimeSignatureAutomation` and written back inside
-  `Arrangement`.
+  `Arrangement`. Injected before `<LynxExtras>`, so the project's own `<Arrangement>` is the one
+  found, never LYNX's extras arrangement.
 
 ## Outside this crate: exact owning modules
 
@@ -133,7 +155,14 @@ automation, device mapping), including a deterministic fixed-seed fuzz round tri
 floats checked bit-for-bit against C strtod over 50,000 generated strings, to_chars number text
 checked against the C++ build over 199,902 doubles, special characters and unicode, empty
 attributes, 400-level nesting, malformed XML) and the colour text / hex parse edges.
-`cargo test -p lynx-formats-e` is green (59 tests: 56 unit + golden laws + tempo-map oracle + windows oracle).
+`cargo test -p lynx-formats-e` is green (70 tests: 66 unit + golden laws + tempo-map oracle + windows oracle + DAWproject parity).
+The parity test exports a saved `MemoryProject`, injects LYNX's extras (VCA, alternate arrangement, pattern blocks, song loop, tempo / meter automation), reads them back and imports the project: the model's title, artist, tempo, track, pattern notes, clip and marker survive. It found that tempo automation injected after `<LynxExtras>` landed in LYNX's extras `<Arrangement>` instead of the project's; injection is now ordered before the extension element.
+The external-file lookup and report follow `DawProject190jfTests.inc`: an embedded file is saved under
+its bare name (or noted when there is nowhere to save it), a relative file found under the project is
+not counted as relocated, a missing one is listed once with every user, and a saved relocation is tried
+first; the embedded extraction reads its entry from the project ZIP and notes only a missing one. A
+whole import is checked end to end on a one-clip container: embedded saved, external found under the
+project, missing left without path / data and reported, and a saved relocation.
 The window geometry is checked against `DawProject190jfTests.inc`'s handmade looped clip (the four
 passes' start/length/offset ticks), its units (the `mapValue` laws) and the `finishSignatures` 7/8
 initial point, plus computed cases for the warp cleaning and the audio/pattern clip trims.

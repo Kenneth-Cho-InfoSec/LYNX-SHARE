@@ -4,7 +4,7 @@ The C++ UI components this crate owns are about 64,000 lines together (with thei
 painting, window management and engine wiring. This crate ports their non-drawing decisions; the JUCE component and
 the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
 
-`cargo test -p lynx-ui-b` is green (188 tests).
+`cargo test -p lynx-ui-b` is green (198 tests).
 
 ## Ported
 
@@ -52,6 +52,12 @@ the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
 - `playlist::PlaylistState`: the view (pixels per tick, scroll, track mapping via `lynx-platform`'s
   `playlist_view`), clip selection, pattern-clip selection, zoom to ticks / all / selection, time selection.
 - `picker_selection` from `core/PickerSelection.h`: the Playlist picker's multi-selection (plain / Ctrl-toggle / Shift-range left clicks, right-click rules, clamping to live patterns) and FL's multi-pattern render plan with its skipped-pattern warnings. Tests from `tests/Gap169kTests.inc` (the plan/warning half; the `QuickRender` apply half stays with its own crate).
+- `folder_drag` from `core/FolderDrag.h` and the `moveFolder` edit of `core/NoteEdit.cpp`: the Alt+drag drop place and
+  level of a Playlist track with its folder, and the move itself with the clips following. Tests from
+  `tests/Folders190jfTests.inc`.
+- `folder_edit` from `core/NoteEdit.cpp` (nested folders' collapse, group with above / ungroup, nest / unnest), `core/ArrangeOps.h` (`groupOf`) and
+  `core/PlaylistTrackOps.cpp` (`setAllGroupsCollapsed`), plus a clone wrapper over `lynx-core`'s `pltracks::cloneTracks`.
+  Tests from `tests/Folders190jfTests.inc`.
 - `playlist::DragState` / `DragMode` / `DragResult`: the clip drag set against `playlist_view` and the real `Clip`s:
   move, resize, trim left, slip, stretch, band select, lasso, zoom range, fade in / out, crossfade, duplicate and
   clone (Alt / Ctrl), paint, knife, erase and mute.

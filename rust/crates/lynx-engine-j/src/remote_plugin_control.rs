@@ -692,7 +692,7 @@ fn load<H: PluginEngine>(host: &mut H, args: &Json, cancelled: &dyn Fn() -> bool
     fields(args, &["mixerIndex", "effectId", "effectIndex", "expectedProjectId", "expectedRevision", "expectedEpoch"])?;
     let mixer = index(args, "mixerIndex", host.song().mixer.size())? as i32;
     let size = host.song().mixer[mixer as usize].effects.size();
-    if size >= 128 {
+    if size >= lynx_core::song::mixer::MAX_EFFECT_SLOTS {
         return invalid("The mixer effect chain is full");
     }
     let at = paging(args, "effectIndex", size as i64, 0, size as i64)? as i32;
@@ -820,6 +820,65 @@ mod tests {
                         "parameters":[{"index":1,"value":0.8,"expectedValue":0.25}]}}"#,
         );
         assert!(dispatch_remote_plugin(&mut host, "plugin.parameters_set", &read_only, &|| false).is_err());
+    }
+
+    // RemotePluginControl.cpp `load`: a chain already holding
+    // maxEffectSlots effects refuses a new one.
+    #[test]
+    fn effect_load_refuses_full_chain() {
+        let mut host = TestHost::new();
+        while host.song.mixer[0].effects.size() < lynx_core::song::mixer::MAX_EFFECT_SLOTS {
+            host.song.mixer.edit()[0].effects.push(EffectSlot { kind: EffectKind::Eq, ..Default::default() });
+        }
+        let guarded = host.guarded(
+            "effect.load",
+            r#"{"args":{"mixerIndex":0,"effectId":"native:0","effectIndex":0}}"#,
+        );
+        let err = dispatch_remote_plugin(&mut host, "effect.load", &guarded, &|| false).unwrap_err();
+        assert!(err.message.contains("full"), "{err}");
+    }
+
+    // RemotePluginControl.cpp: effect removal keeps the other rows, and parameter
+    // changes are fenced by the observed value, playback and cancellation.
+    #[test]
+    fn effect_remove_and_parameter_fences() {
+        let mut host = TestHost::new();
+        let remove = host.guarded("effect.remove", r#"{"args":{"mixerIndex":0,"effectIndex":1}}"#);
+        let result = dispatch_remote_plugin(&mut host, "effect.remove", &remove, &|| false).unwrap();
+        assert_eq!(result.get("removed").and_then(Json::as_bool), Some(true));
+        assert_eq!(host.song.mixer[0].effects.size(), 1);
+        assert_eq!(host.song.mixer[0].effects[0].kind, EffectKind::Eq);
+        let missing = host.guarded("effect.remove", r#"{"args":{"mixerIndex":0,"effectIndex":5}}"#);
+        assert!(dispatch_remote_plugin(&mut host, "effect.remove", &missing, &|| false).is_err());
+
+        let current = host.song.mixer[0].effects[0].params[0];
+        let wrong = if current > 0.5 { 0.0 } else { 1.0 };
+        let mismatched = host.guarded(
+            "plugin.parameters_set",
+            &format!(
+                r#"{{"args":{{"target":{{"kind":"effect","mixerIndex":0,"effectIndex":0}},
+                    "parameters":[{{"index":0,"value":0.5,"expectedValue":{wrong}}}]}}}}"#
+            ),
+        );
+        assert!(dispatch_remote_plugin(&mut host, "plugin.parameters_set", &mismatched, &|| false).is_err());
+        let repeated = host.guarded(
+            "plugin.parameters_set",
+            r#"{"args":{"target":{"kind":"effect","mixerIndex":0,"effectIndex":0},
+                "parameters":[{"index":0,"value":0.5,"expectedValue":0.0},
+                              {"index":0,"value":0.5,"expectedValue":0.0}]}}"#,
+        );
+        assert!(dispatch_remote_plugin(&mut host, "plugin.parameters_set", &repeated, &|| false).is_err());
+        let bad_target = host.guarded(
+            "plugin.parameters_set",
+            r#"{"args":{"target":{"kind":"instrument","channelIndex":9},
+                "parameters":[{"index":0,"value":0.5,"expectedValue":0.0}]}}"#,
+        );
+        assert!(dispatch_remote_plugin(&mut host, "plugin.parameters_set", &bad_target, &|| false).is_err());
+
+        let cancelled = host.guarded("effect.remove", r#"{"args":{"mixerIndex":0,"effectIndex":0}}"#);
+        assert!(dispatch_remote_plugin(&mut host, "effect.remove", &cancelled, &|| true).is_err());
+        host.playing = true;
+        assert!(dispatch_remote_plugin(&mut host, "effect.remove", &cancelled, &|| false).is_err());
     }
 
     #[test]

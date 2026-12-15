@@ -205,20 +205,8 @@ pub fn remap_insert_references(song: &mut Song, map: impl Fn(i32) -> i32) {
     }
     song.initial_values.retain(|iv| iv.target.kind != AutomationTargetKind::None);
 
-    // mix snapshots
-    for snap in song.mix_snapshots.iter_mut() {
-        for ins in snap.inserts.iter_mut() {
-            if ins.track >= 0 {
-                ins.track = map(ins.track);
-            }
-            for s in ins.sends.iter_mut() {
-                if s.target > 0 {
-                    s.target = map(s.target);
-                }
-            }
-            ins.sends.retain(|s| s.target > 0);
-        }
-    }
+    // mix snapshots (MixSnapshots.h remap: deleted inserts and their sends go, order by track)
+    super::mixsnapshots::remap(song, &map);
 }
 
 fn renumber_default_names(song: &mut Song, from: i32, delta: i32) {

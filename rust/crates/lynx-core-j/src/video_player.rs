@@ -1280,6 +1280,115 @@ mod tests {
     }
 
     #[test]
+    fn fl_state_read_edges() {
+        // the version and param-count gates, and truncation
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[0, 0, 0, 0]), None); // version 0
+        assert_eq!(read(&[4, 0, 0, 0]), None); // version 4
+        let mut b = 3i32.to_le_bytes().to_vec();
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes()); // time display
+        b.extend_from_slice(&17i32.to_le_bytes()); // count: too many
+        assert_eq!(read(&b), None);
+        b[12..16].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(read(&b), None);
+        b[12..16].copy_from_slice(&3i32.to_le_bytes()); // three params promised, none there
+        assert_eq!(read(&b), None);
+
+        let v3 = |time_display: i32, count: i32, params: &[i32], path: &str, width: i32, height: i32, start: i64, end: i64, delay: Option<i64>| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&3i32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // flags
+            b.extend_from_slice(&time_display.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            for &v in params {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            let w: Vec<u16> = path.encode_utf16().collect();
+            if w.len() < 0xff {
+                b.push(w.len() as u8);
+            } else {
+                b.push(0xff);
+                b.extend_from_slice(&(w.len() as u32).to_le_bytes());
+            }
+            for c in w {
+                b.extend_from_slice(&c.to_le_bytes());
+            }
+            b.extend_from_slice(&width.to_le_bytes());
+            b.extend_from_slice(&height.to_le_bytes());
+            if !path.is_empty() {
+                b.extend_from_slice(&start.to_le_bytes());
+                b.extend_from_slice(&end.to_le_bytes());
+            }
+            b.extend_from_slice(b"LYNXvp1\0");
+            b.extend_from_slice(&delay.unwrap_or(0).to_le_bytes());
+            b
+        };
+
+        // the time display and volume clamps; mute / play are any non-zero
+        let s = read(&v3(99, 3, &[999, 7, -1], "", 10, 20, 0, 0, None)).expect("clamped state");
+        assert_eq!(s.time_display, TIME_DISPLAY_COUNT - 1);
+        assert_eq!((s.volume, s.mute, s.play), (127, true, true));
+        let s = read(&v3(-3, 1, &[-5], "", 0, 0, 0, 0, None)).expect("clamped low");
+        assert_eq!((s.time_display, s.volume), (0, 0));
+
+        // a long path: the 0xFF length and its u32, read back; negative times clamp at 0
+        let long = "x".repeat(300);
+        let s = read(&v3(0, 3, &[100, 0, 0], &long, 1, 2, -5, -7, Some(42))).expect("long path");
+        assert_eq!(s.path, long);
+        assert_eq!((s.start, s.end, s.delay), (0, 0, 42));
+        let bytes = write(&s);
+        assert_eq!(bytes[28], 0xff);
+        assert_eq!(u32::from_le_bytes(bytes[29..33].try_into().unwrap()), 300);
+        assert_eq!(read(&bytes), Some(s));
+
+        // a path longer than the reader allows
+        let mut b = 3i32.to_le_bytes().to_vec();
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes()); // no params
+        b.push(0xff);
+        b.extend_from_slice(&32769u32.to_le_bytes());
+        assert_eq!(read(&b), None);
+
+        // version 1: no time display, two params, an ANSI path, no size while the path is empty
+        let mut b = 1i32.to_le_bytes().to_vec();
+        b.extend_from_slice(&0x10u32.to_le_bytes()); // enable audio
+        b.extend_from_slice(&50i32.to_le_bytes());
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.push(0); // an empty ANSI path
+        b.extend_from_slice(b"LYNXvp1\0");
+        b.extend_from_slice(&7i64.to_le_bytes());
+        let s = read(&b).expect("a version 1 state");
+        assert_eq!((s.volume, s.mute, s.path.as_str()), (50, true, ""));
+        assert!(s.enable_audio && s.slave); // slaved by default before version 3
+        assert_eq!((s.width, s.height, s.delay), (375, 0, 7)); // the size keeps its default
+
+        // version 2: an ANSI path, then the size and the times
+        let mut b = 2i32.to_le_bytes().to_vec();
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&11i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&[2, b'h', b'i']);
+        b.extend_from_slice(&640i32.to_le_bytes());
+        b.extend_from_slice(&480i32.to_le_bytes());
+        b.extend_from_slice(&9i64.to_le_bytes());
+        b.extend_from_slice(&10i64.to_le_bytes());
+        let s = read(&b).expect("a version 2 state");
+        assert_eq!((s.path.as_str(), s.width, s.height, s.start, s.end), ("hi", 640, 480, 9, 10));
+        assert!(s.slave && s.delay == 0);
+
+        // trailing bytes are ignored; the tag's delay needs its whole 8 bytes
+        let mut b = v3(0, 0, &[], "", 0, 0, 0, 0, None);
+        let s = read(&b).expect("a bare state");
+        b.extend_from_slice(&[9; 64]);
+        assert_eq!(read(&b), Some(s));
+        let mut b = v3(0, 0, &[], "", 0, 0, 0, 0, None);
+        b.truncate(b.len() - 4); // the tag, but only half the delay
+        assert_eq!(read(&b).map(|s| s.delay), Some(0));
+    }
+
+    #[test]
     fn time_display_formats() {
         use time_display::*;
         assert_eq!(format_time(0.0, HMS, 0.0), "0:00:00:000");

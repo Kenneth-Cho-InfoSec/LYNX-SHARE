@@ -1,8 +1,8 @@
 //! Safe Rust port of minimp3's decoder core (`third_party/minimp3/minimp3.h`, CC0).
 //!
 //! The C source is the reference: same functions, same order of floating point
-//! operations, same tables. Only MPEG audio layer III is decoded here; layers I
-//! and II (minimp3's `L12_*` path) are not ported, see `PORTING.md`.
+//! operations, same tables. Layer III decodes through the main path; layers I
+//! and II (minimp3's `L12_*` path) through the `l12_*` functions below.
 
 use super::tables::*;
 

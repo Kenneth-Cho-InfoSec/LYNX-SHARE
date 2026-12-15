@@ -1,19 +1,130 @@
 //! Small layout helpers for the Piano roll's MPE tab (stacked lanes) and lane id mapping.
 //! Pure layout math; no JUCE. Used by `mpe`.
 
+use crate::editorfeel;
 use crate::mpe::{self, LANE_MPE_PITCH, LANE_MPE_PRESSURE, LANE_MPE_SLIDE, LANE_RELEASE, LANE_VELOCITY};
-use crate::pianoroll::{LaneProperty, PianoRoll, DEFAULT_VELOCITY_HEIGHT, HEADER_HEIGHT};
+use crate::pianoroll::{LaneProperty, PianoRoll, DEFAULT_VELOCITY_HEIGHT, HEADER_HEIGHT, KEYBOARD_WIDTH};
+use lynx_platform::stacked_lanes;
 use lynx_platform::window_places::Rect;
 
 /// Live: a 1 px #242424 line + 17 px of #363636 (capture y 977..994).
 pub const LIVE_FOOTER_BAR: i32 = 18;
 
+/// Docked in the Clip-launch detail view: Live's short lane (the reference's ~30 px).
+pub const COMPACT_VELOCITY_HEIGHT: i32 = 30;
+
 /// Switches the MPE tab. Leaving it restores the compact lane height.
 pub fn set_mpe_view(pr: &mut PianoRoll, on: bool) {
     pr.mpe_view = on;
     if !on {
-        pr.velocity_height = DEFAULT_VELOCITY_HEIGHT;
+        pr.velocity_height = if pr.docked { COMPACT_VELOCITY_HEIGHT } else { DEFAULT_VELOCITY_HEIGHT };
     }
+}
+
+/// Docks the Piano roll in the Clip-launch detail view (or sends it home). Docked, it keeps
+/// Live's short lane and fits the keys to the notes; going home brings the key height back.
+pub fn set_docked(pr: &mut PianoRoll, docked: bool) {
+    if pr.docked == docked {
+        return;
+    }
+    pr.docked = docked;
+    if !docked {
+        pr.mpe_view = false; // (the MPE tab's stacked lanes are the dock's)
+    }
+    pr.velocity_height = if docked { COMPACT_VELOCITY_HEIGHT } else { DEFAULT_VELOCITY_HEIGHT };
+    if docked {
+        pr.undocked_row_height = pr.row_height;
+    } else {
+        pr.row_height = pr.undocked_row_height;
+    }
+}
+
+/// The docked editor's lane area: the MPE tab's stacked lanes, else the added controller lanes
+/// (40 px each, at most half the dock), else the short lane. No divider is laid out in the dock.
+pub fn layout_event_pane(pr: &mut PianoRoll, stacked_lanes: usize, live_notes: bool) {
+    if !pr.docked {
+        return;
+    }
+    let available = (pr.height - HEADER_HEIGHT).max(0);
+    if pr.mpe_view {
+        pr.velocity_height = mpe::area_height(mpe::count_of(pr.mpe_shown_lanes), available);
+    } else if stacked_lanes > 0 {
+        pr.velocity_height = (40 * (stacked_lanes as i32 + 1))
+            .clamp(COMPACT_VELOCITY_HEIGHT, (available / 2).max(COMPACT_VELOCITY_HEIGHT));
+    }
+    pr.live_footer = live_footer_height(live_notes, pr.mpe_view, pr.velocity_height, pr.lane == LaneProperty::Velocity);
+    pr.event_pane_bar = 0;
+}
+
+/// The event-editor divider's area: none in the dock, else the bar over the lane.
+pub fn event_pane_bar_area(pr: &PianoRoll) -> Option<Rect> {
+    if pr.docked {
+        return None;
+    }
+    let top = pr.height - pr.velocity_height - pr.event_pane_bar - pr.live_footer;
+    Some(Rect::new(0, top, pr.width, pr.event_pane_bar))
+}
+
+/// The event editor's lanes: the bottom lane alone, or every stacked lane (added ones on top, then
+/// the bottom lane) sharing the pane's height by their weights.
+pub fn lane_areas(pr: &PianoRoll, weights: &[f32]) -> Vec<Rect> {
+    let pane = pr.event_pane_area();
+    if weights.is_empty() {
+        return vec![pane];
+    }
+    let mut y = pane.y;
+    stacked_lanes::heights(weights, pane.h, 0)
+        .into_iter()
+        .map(|h| {
+            let r = Rect::new(pane.x, y, pane.w, h);
+            y += h;
+            r
+        })
+        .collect()
+}
+
+/// The stacked lane under a point (the bottom lane is not a stacked one): −1 = none.
+pub fn stacked_lane_at(pr: &PianoRoll, weights: &[f32], x: i32, y: i32) -> i32 {
+    if weights.is_empty() {
+        return -1;
+    }
+    let areas = lane_areas(pr, weights);
+    for (i, a) in areas.iter().take(areas.len() - 1).enumerate() {
+        // (the C++ test widens the lane over the keyboard: x from 0 to its right)
+        if x >= 0 && x < a.x + a.w && y >= a.y && y < a.y + a.h {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+/// The line between stacked lane `k` and `k + 1` under a point (within 2 px of it, right of the
+/// keyboard): k, else −1.
+pub fn lane_boundary_at(pr: &PianoRoll, weights: &[f32], x: i32, y: i32) -> i32 {
+    if weights.is_empty() || x < KEYBOARD_WIDTH {
+        return -1;
+    }
+    let areas = lane_areas(pr, weights);
+    for (i, a) in areas.iter().take(areas.len() - 1).enumerate() {
+        if (y - (a.y + a.h)).abs() <= 2 && a.x + a.w > x {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+/// The docked editor's key height: every note's row fits the short view, as far as the key height
+/// allows, then the view centres on the notes and goes back to the start in time.
+pub fn fit_keys_row_height(pr: &mut PianoRoll, low: i32, high: i32) {
+    let grid_height = pr.grid_area().h;
+    if !pr.docked || high < 0 || grid_height <= 0 {
+        return;
+    }
+    let span = (pr.row_for(low) - pr.row_for(high)).abs() + 3;
+    pr.row_height = (grid_height / span.max(1)).clamp(editorfeel::MIN_KEY_HEIGHT, pr.undocked_row_height);
+    let centre_key = (low + high) / 2;
+    pr.scroll_y = pr.row_for(centre_key) * pr.row_height - grid_height / 2;
+    pr.scroll_ticks = 0.0;
 }
 
 /// The lanes shown now: (top, height, lane id) stacked over the footer. Empty outside the MPE tab.
@@ -161,6 +272,115 @@ mod tests {
         assert_eq!(live_footer_height(true, true, 72, true), 0);  // MPE stacked
         assert_eq!(live_footer_height(true, false, 20, true), 0); // too small
         assert_eq!(live_footer_height(true, false, 72, false), 0); // other lane
+    }
+
+    // src/ui/PianoRollComponent.h setDocked(): the dock keeps Live's short lane and the key height comes back.
+    #[test]
+    fn docked_keeps_the_short_lane_and_restores_the_key_height() {
+        let mut pr = PianoRoll::new();
+        set_docked(&mut pr, true);
+        assert!(pr.docked);
+        assert_eq!(pr.velocity_height, COMPACT_VELOCITY_HEIGHT);
+        assert_eq!(pr.undocked_row_height, 18);
+        pr.row_height = 40;
+        pr.mpe_view = true;
+        set_docked(&mut pr, false);
+        assert!(!pr.docked);
+        assert!(!pr.mpe_view); // the MPE tab's lanes are the dock's
+        assert_eq!(pr.velocity_height, DEFAULT_VELOCITY_HEIGHT);
+        assert_eq!(pr.row_height, 18);
+        pr.row_height = 25;
+        set_docked(&mut pr, true);
+        assert_eq!(pr.undocked_row_height, 25);
+        set_docked(&mut pr, false);
+        assert_eq!(pr.row_height, 25);
+        // the same dock state changes nothing
+        pr.velocity_height = 55;
+        set_docked(&mut pr, false);
+        assert_eq!(pr.velocity_height, 55);
+    }
+
+    // src/ui/PianoRollComponent.cpp layoutEventPane(), eventPaneBarArea() and liveFooterHeight().
+    #[test]
+    fn docked_event_pane_follows_the_mpe_tab_and_stacked_lanes() {
+        let mut pr = PianoRoll::new();
+        pr.set_size(900, 600);
+        set_docked(&mut pr, true);
+        pr.set_mpe_lanes(mpe::DEFAULT_LANES);
+        set_mpe_view(&mut pr, true);
+        layout_event_pane(&mut pr, 0, false);
+        assert_eq!(pr.velocity_height, mpe::area_height(2, 600 - HEADER_HEIGHT));
+        assert_eq!(pr.event_pane_bar, 0);
+        assert_eq!(pr.live_footer, 0); // the MPE tab has no Live velocity footer
+        assert!(event_pane_bar_area(&pr).is_none());
+
+        set_mpe_view(&mut pr, false);
+        assert_eq!(pr.velocity_height, COMPACT_VELOCITY_HEIGHT);
+        pr.lane = LaneProperty::Velocity;
+        layout_event_pane(&mut pr, 2, true);
+        assert_eq!(pr.velocity_height, 120); // (2 + 1) lanes of 40 px
+        assert_eq!(pr.live_footer, LIVE_FOOTER_BAR);
+        let grid = pr.grid_area();
+        assert_eq!(grid.h, 600 - HEADER_HEIGHT - 120 - pr.live_footer);
+        // the Velocity lane gone: no footer
+        pr.lane = LaneProperty::Pan;
+        layout_event_pane(&mut pr, 2, true);
+        assert_eq!(pr.live_footer, 0);
+    }
+
+    // src/ui/PianoRollComponent.cpp scrollToNotes(): the docked key height fits every note's row.
+    #[test]
+    fn docked_keys_fit_the_notes() {
+        let mut pr = PianoRoll::new();
+        pr.set_size(900, 600);
+        set_docked(&mut pr, true);
+        layout_event_pane(&mut pr, 0, false);
+        let grid_height = pr.grid_area().h;
+        fit_keys_row_height(&mut pr, 60, 127);
+        let span = (pr.row_for(60) - pr.row_for(127)).abs() + 3;
+        assert_eq!(pr.row_height, (grid_height / span).clamp(editorfeel::MIN_KEY_HEIGHT, 18));
+        assert_eq!(pr.row_height, 7);
+        assert_eq!(pr.scroll_y, pr.row_for(93) * 7 - grid_height / 2);
+        assert_eq!(pr.scroll_ticks, 0.0);
+
+        // no notes: nothing changes
+        pr.row_height = 18;
+        fit_keys_row_height(&mut pr, 60, -1);
+        assert_eq!(pr.row_height, 18);
+        // not docked: the floating panel keeps its zoom
+        set_docked(&mut pr, false);
+        fit_keys_row_height(&mut pr, 60, 127);
+        assert_eq!(pr.row_height, 18);
+    }
+
+    // src/ui/PianoRollComponent.cpp laneAreas(), stackedLaneAt() and laneBoundaryAt().
+    #[test]
+    fn stacked_lane_areas_and_hits() {
+        let mut pr = PianoRoll::new();
+        pr.set_size(900, 600);
+        pr.velocity_height = 100;
+        pr.event_pane_bar = 0;
+        pr.live_footer = 0;
+        let pane = pr.event_pane_area();
+        let one = lane_areas(&pr, &[]);
+        assert_eq!(one, vec![pane]);
+        assert_eq!(stacked_lane_at(&pr, &[], pane.x, pane.y), -1);
+
+        let areas = lane_areas(&pr, &[1.0, 1.0]);
+        assert_eq!(areas.len(), 2);
+        assert_eq!((areas[0].x, areas[0].y, areas[0].h), (pane.x, pane.y, 50));
+        assert_eq!((areas[1].y, areas[1].h), (pane.y + 50, 50));
+        assert_eq!(areas[0].y + areas[0].h, areas[1].y); // contiguous, the pane filled
+        assert_eq!(areas[1].y + areas[1].h, pane.y + pane.h);
+
+        // the bottom lane is not a stacked one
+        assert_eq!(stacked_lane_at(&pr, &[1.0, 1.0], pane.x + 1, pane.y + 1), 0);
+        assert_eq!(stacked_lane_at(&pr, &[1.0, 1.0], pane.x + 1, pane.y + 75), -1);
+        // the boundary line needs the keyboard's right and a point near it
+        let line = areas[0].y + areas[0].h;
+        assert_eq!(lane_boundary_at(&pr, &[1.0, 1.0], KEYBOARD_WIDTH + 1, line + 1), 0);
+        assert_eq!(lane_boundary_at(&pr, &[1.0, 1.0], KEYBOARD_WIDTH - 1, line), -1);
+        assert_eq!(lane_boundary_at(&pr, &[1.0, 1.0], KEYBOARD_WIDTH + 1, line + 3), -1);
     }
 
     #[test]

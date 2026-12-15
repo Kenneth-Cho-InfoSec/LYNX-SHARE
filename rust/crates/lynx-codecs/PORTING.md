@@ -128,5 +128,13 @@ non-Ogg WAV tags, and malformed/truncated input never panics.
 `src/mp3encoder.rs` ports the pure-logic parts of `core/Mp3Encoder.{h,cpp}`:
 `Mp3Scan`, `scan_mp3` (ID3v2 synch-safe tag skipping + MPEG-1 Layer III frame
 header scan for frame count, constant/mixed bitrate, sample rate, and
-channels), and `plain_ascii`. The `Mp3Encoder` class itself wraps `libmp3lame`
-(`third_party/lame`) and is not ported in this pure-Rust crate.
+channels), `plain_ascii`, and the decisions `Mp3Encoder::open` makes before
+calling LAME — `encoder_config`/`EncoderConfig` (channels normalised to
+`1` only for exactly one input channel, else `2`; quality 2; VBR tag off;
+each ID3 title/artist field kept only when non-empty plain ASCII, judged
+individually, with `writes_id3` when either survives), the two `open` error
+strings, and the `encode`/`finish` output-room sizing (`encode_capacity`,
+`finish_capacity`). The `Mp3Encoder` class itself wraps `libmp3lame`
+(`third_party/lame`) and is not ported in this pure-Rust crate; whether LAME
+accepts a rate/kbps pair (`lame_init_params`) is therefore not decided here
+either.

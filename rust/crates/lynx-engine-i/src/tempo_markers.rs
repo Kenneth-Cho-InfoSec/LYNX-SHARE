@@ -576,4 +576,43 @@ mod tests {
         assert!(s.automations.is_empty() && s.playlist.is_empty());
         assert!((s.bpm - 120.0).abs() < 0.01); // the start tempo stays on the song
     }
+
+    // The pure setup of tempomarkers190hq_resampled_audio_stays_on_the_beat: markers at beat 2
+    // (150) and beat 5 (100) over a 120 BPM song. Without glide each tempo holds until the next
+    // marker, so the stretched clip's beats land in the right tempo regions.
+    #[test]
+    fn markers_hold_their_tempo_between_points() {
+        let mut s = Song::default();
+        s.bpm = 120.0;
+        s.mode = PlayMode::Song;
+        add(&mut s, 2 * PPQ, 150.0, false);
+        add(&mut s, 5 * PPQ, 100.0, false);
+        assert!((start_tempo(&s) - 120.0).abs() < 0.01);
+        assert_eq!(list(&s).len(), 2);
+        assert!((s.tempo_at(0.0) - 120.0).abs() < 0.01);
+        assert!((s.tempo_at(1.5 * PPQ as f64) - 120.0).abs() < 0.01);
+        assert!((s.tempo_at(2.0 * PPQ as f64) - 150.0).abs() < 0.01);
+        assert!((s.tempo_at(4.0 * PPQ as f64) - 150.0).abs() < 0.01);
+        assert!((s.tempo_at(5.0 * PPQ as f64) - 100.0).abs() < 0.01);
+        assert!((s.tempo_at(8.0 * PPQ as f64) - 100.0).abs() < 0.01);
+        assert!(tempomap::active(&s));
+    }
+
+    // The pure setup of tempomarkers190hq_a_launched_scene_tempo_holds_the_markers: a marker at
+    // tick 0 is the start tempo, not a list marker; the marker at bar 1 then rules the map.
+    #[test]
+    fn a_marker_at_zero_sets_the_start_tempo() {
+        let mut s = Song::default();
+        s.bpm = 120.0;
+        s.mode = PlayMode::Song;
+        assert_eq!(add(&mut s, 0, 120.0, false), -1);
+        assert_eq!(add(&mut s, PPQ, 90.0, false), 0);
+        let marks = list(&s);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].tick, PPQ);
+        assert!((start_tempo(&s) - 120.0).abs() < 0.01);
+        assert!((s.tempo_at(0.0) - 120.0).abs() < 0.01);
+        assert!((s.tempo_at(PPQ as f64) - 90.0).abs() < 0.01);
+        assert!((s.tempo_at(2.0 * PPQ as f64) - 90.0).abs() < 0.01);
+    }
 }

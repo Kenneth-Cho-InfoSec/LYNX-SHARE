@@ -18,7 +18,9 @@ const FAST_HUFFMAN_LENGTH: usize = 10;
 const FAST_HUFFMAN_TABLE_SIZE: usize = 1 << FAST_HUFFMAN_LENGTH;
 const FAST_HUFFMAN_TABLE_MASK: u32 = FAST_HUFFMAN_TABLE_SIZE as u32 - 1;
 
-type Result<T> = std::result::Result<T, ()>;
+type Result<T> = std::result::Result<T, crate::pushdata::StbError>;
+
+use crate::pushdata::StbError;
 
 fn vorbis_validate(data: &[u8]) -> bool {
     data.len() >= 6 && &data[..6] == b"vorbis"
@@ -146,6 +148,154 @@ impl<'a> Bits<'a> {
 // Codebook
 // ---------------------------------------------------------------------------
 
+/// LSB-first bit writer (libvorbis `oggpack_write`), the exact inverse
+/// of [`Bits`]: values are emitted low-bit first into bytes low-bit
+/// first, zero-padded at the end.
+#[derive(Default)]
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+    total_bits: usize,
+}
+
+impl BitWriter {
+    fn write(&mut self, value: u32, bits: u32) {
+        let mut value = value;
+        let mut bits = bits;
+        while bits > 0 {
+            let take = bits.min(32 - self.nbits);
+            let mask = if take == 32 { u32::MAX } else { (1u64 << take) as u32 - 1 };
+            self.acc |= (value & mask) << self.nbits;
+            self.nbits += take;
+            value >>= take;
+            bits -= take;
+            self.total_bits += take as usize;
+            if self.nbits == 32 {
+                self.out.extend_from_slice(&self.acc.to_le_bytes());
+                self.acc = 0;
+                self.nbits = 0;
+            }
+        }
+    }
+
+    /// Flushes the partial byte (zero-padded) and returns the bytes and
+    /// the total bit count written.
+    fn finish(mut self) -> (Vec<u8>, usize) {
+        while self.nbits > 0 {
+            let take = self.nbits.min(8);
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= take;
+            self.nbits -= take;
+        }
+        (self.out, self.total_bits)
+    }
+}
+
+/// Writes one codebook exactly as libvorbis `vorbis_staticbook_pack`
+/// (`third_party/vorbis/src/codebook.c`) does: magic, dimensions,
+/// entries, ordered/unordered length coding (chosen by the lengths,
+/// not preserved from the source), map type, and for mapped books the
+/// packed float32 min/delta, quant bits, sequence flag, and quantized
+/// values. Returns `None` where the C function returns -1 (no
+/// quantlist, unknown map type) or the retained raw fields are absent.
+fn pack_codebook_into(c: &Codebook, w: &mut BitWriter) -> Option<()> {
+    if c.entries == 0 || c.raw_lengths.len() != c.entries {
+        return None;
+    }
+    let lengths = &c.raw_lengths;
+    w.write(0x564342, 24);
+    w.write(c.dimensions as u32, 16);
+    w.write(c.entries as u32, 24);
+
+    let mut ordered = true;
+    for i in 1..c.entries {
+        if lengths[i - 1] == 0 || lengths[i] < lengths[i - 1] {
+            ordered = false;
+            break;
+        }
+    }
+    if ordered {
+        if lengths[0] == 0 {
+            return None;
+        }
+        w.write(1, 1);
+        w.write((lengths[0] - 1) as u32, 5);
+        let mut count = 0usize;
+        for i in 1..c.entries {
+            let (this, last) = (lengths[i], lengths[i - 1]);
+            if this > last {
+                for _ in last..this {
+                    w.write((i - count) as u32, ilog((c.entries - count) as i32) as u32);
+                    count = i;
+                }
+            }
+        }
+        w.write(
+            (c.entries - count) as u32,
+            ilog((c.entries - count) as i32) as u32,
+        );
+    } else {
+        w.write(0, 1);
+        if lengths.iter().all(|&l| l != 0) {
+            w.write(0, 1);
+            for &l in lengths {
+                w.write((l - 1) as u32, 5);
+            }
+        } else {
+            w.write(1, 1);
+            for &l in lengths {
+                if l == 0 {
+                    w.write(0, 1);
+                } else {
+                    w.write(1, 1);
+                    w.write((l - 1) as u32, 5);
+                }
+            }
+        }
+    }
+
+    let maptype = c.raw_lookup_type;
+    w.write(maptype as u32, 4);
+    match maptype {
+        0 => {}
+        1 | 2 => {
+            if c.quantlist.is_empty() || c.value_bits == 0 {
+                return None;
+            }
+            w.write(c.q_min_bits, 32);
+            w.write(c.q_delta_bits, 32);
+            w.write((c.value_bits - 1) as u32, 4);
+            w.write(c.sequence_p as u32, 1);
+            let quantvals: usize = if maptype == 1 {
+                let v = lookup1_values(c.entries as i32, c.dimensions as i32);
+                if v < 0 {
+                    return None;
+                }
+                v as usize
+            } else {
+                c.entries.checked_mul(c.dimensions)?
+            };
+            if c.quantlist.len() < quantvals {
+                return None;
+            }
+            for &q in &c.quantlist[..quantvals] {
+                w.write(q, c.value_bits as u32);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// `vorbis_staticbook_pack` for one codebook: the packed bytes
+/// (zero-padded to a byte boundary) and the exact bit count.
+fn pack_codebook(c: &Codebook) -> Option<(Vec<u8>, usize)> {
+    let mut w = BitWriter::default();
+    pack_codebook_into(c, &mut w)?;
+    Some(w.finish())
+}
+
 #[derive(Default)]
 struct Codebook {
     dimensions: usize,
@@ -164,6 +314,15 @@ struct Codebook {
     sorted_values: Vec<i32>,
     sorted_entries: usize,
     fast_huffman: Vec<i16>,
+    // Raw fields as read from the bitstream, retained for
+    // `pack_codebook` (libvorbis `vorbis_staticbook_pack`): the parse
+    // above destructively expands lookup type 1, dequantizes the value
+    // list, and collapses sparse lengths, none of which is invertible.
+    raw_lengths: Vec<u8>, // per entry, 0 = unused
+    raw_lookup_type: u8,
+    q_min_bits: u32,
+    q_delta_bits: u32,
+    quantlist: Vec<u32>,
 }
 
 fn add_entry(
@@ -576,6 +735,43 @@ enum Floor {
     Floor1(Floor1),
 }
 
+/// Writes one floor-1 configuration exactly as libvorbis `floor1_pack`
+/// (`third_party/vorbis/src/floor1.c`) does: partitions and their classes,
+/// the class table, the multiplier, range bits and the post list.
+fn pack_floor1_into(g: &Floor1, w: &mut BitWriter) {
+    w.write(g.partitions as u32, 5);
+    let mut maxclass: i32 = -1;
+    for &pc in &g.partition_class_list {
+        w.write(pc as u32, 4);
+        if pc as i32 > maxclass {
+            maxclass = pc as i32;
+        }
+    }
+    for j in 0..(maxclass + 1) as usize {
+        w.write(g.class_dimensions[j] as u32 - 1, 3);
+        w.write(g.class_subclasses[j] as u32, 2);
+        if g.class_subclasses[j] != 0 {
+            w.write(g.class_masterbooks[j] as u32, 8);
+        }
+        for k in 0..(1usize << g.class_subclasses[j]) {
+            w.write((g.subclass_books[j][k] + 1) as u32, 8);
+        }
+    }
+    w.write(g.floor1_multiplier as u32 - 1, 2);
+    let maxposit = g.xlist[1] as i32;
+    let rangebits = ilog(maxposit - 1) as u32;
+    w.write(rangebits, 4);
+    let mut count = 0usize;
+    let mut k = 0usize;
+    for j in 0..g.partitions {
+        count += g.class_dimensions[g.partition_class_list[j] as usize] as usize;
+        while k < count {
+            w.write(g.xlist[k + 2] as u32, rangebits);
+            k += 1;
+        }
+    }
+}
+
 struct Residue {
     begin: u32,
     end: u32,
@@ -583,6 +779,40 @@ struct Residue {
     classbook: usize,
     classdata: Vec<Vec<u8>>,
     residue_books: Vec<[i16; 8]>,
+}
+
+/// Writes one residue configuration exactly as libvorbis `res0_pack`
+/// (`third_party/vorbis/src/res0.c`, shared by residue types 0, 1 and 2)
+/// does: begin/end, grouping, partition count, group book, the per-class
+/// stage bitmask and the stage book list.
+fn pack_residue_into(r: &Residue, w: &mut BitWriter) {
+    w.write(r.begin, 24);
+    w.write(r.end, 24);
+    w.write(r.part_size - 1, 24);
+    w.write(r.residue_books.len() as u32 - 1, 6);
+    w.write(r.classbook as u32, 8);
+    for books in &r.residue_books {
+        let mut secondstages = 0u32;
+        for (k, &b) in books.iter().enumerate() {
+            if b != -1 {
+                secondstages |= 1 << k;
+            }
+        }
+        if ilog(secondstages as i32) > 3 {
+            w.write(secondstages, 3);
+            w.write(1, 1);
+            w.write(secondstages >> 3, 5);
+        } else {
+            w.write(secondstages, 4);
+        }
+    }
+    for books in &r.residue_books {
+        for &b in books.iter() {
+            if b != -1 {
+                w.write(b as u32, 8);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -601,10 +831,56 @@ struct Mapping {
     submap_residue: Vec<u8>,
 }
 
+/// Writes one mapping exactly as libvorbis `mapping0_pack`
+/// (`third_party/vorbis/src/mapping0.c`) does: submap and coupling flags,
+/// coupling mag/angle pairs, reserved bits, channel mux list (only with
+/// several submaps) and each submap's floor/residue indices.
+fn pack_mapping_into(m: &Mapping, w: &mut BitWriter) {
+    if m.submaps > 1 {
+        w.write(1, 1);
+        w.write(m.submaps as u32 - 1, 4);
+    } else {
+        w.write(0, 1);
+    }
+    if m.coupling_steps > 0 {
+        w.write(1, 1);
+        w.write(m.coupling_steps as u32 - 1, 8);
+        let bits = ilog(m.chan.len() as i32 - 1) as u32;
+        for c in &m.chan[..m.coupling_steps] {
+            w.write(c.magnitude as u32, bits);
+            w.write(c.angle as u32, bits);
+        }
+    } else {
+        w.write(0, 1);
+    }
+    w.write(0, 2); // reserved
+    if m.submaps > 1 {
+        for c in &m.chan {
+            w.write(c.mux as u32, 4);
+        }
+    }
+    for j in 0..m.submaps {
+        w.write(0, 8); // time submap unused
+        w.write(m.submap_floor[j] as u32, 8);
+        w.write(m.submap_residue[j] as u32, 8);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Mode {
     blockflag: bool,
     mapping: usize,
+}
+
+/// Writes one mode exactly as libvorbis `_vorbis_pack_books`
+/// (`third_party/vorbis/src/info.c`) does: block flag, window type,
+/// transform type and mapping index. The parser only accepts window and
+/// transform type 0, so those are what a parsed mode holds.
+fn pack_mode_into(m: &Mode, w: &mut BitWriter) {
+    w.write(m.blockflag as u32, 1);
+    w.write(0, 16); // windowtype
+    w.write(0, 16); // transformtype
+    w.write(m.mapping as u32, 8);
 }
 
 fn neighbors(x: &[u16], n: usize) -> (i32, i32) {
@@ -1040,6 +1316,46 @@ fn decode_residue(
 // Decoder
 // ---------------------------------------------------------------------------
 
+/// Identification-header fields (libvorbis `vorbis_info` subset), as
+/// packed by `_vorbis_pack_info` in `third_party/vorbis/src/info.c`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IdHeader {
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub bitrate_upper: i32,
+    pub bitrate_nominal: i32,
+    pub bitrate_lower: i32,
+    pub blocksize0: u32,
+    pub blocksize1: u32,
+}
+
+impl IdHeader {
+    /// `_vorbis_pack_info`: type byte 1, "vorbis", version 0, channels,
+    /// rate, the three signed bitrates, blocksize logs
+    /// (`ilog(blocksize-1)`, 4 bits each), framing bit. Returns `None`
+    /// where libvorbis fails with `OV_EFAULT`: blocksize0 below 64 or
+    /// blocksize1 below blocksize0.
+    pub fn pack(&self) -> Option<Vec<u8>> {
+        if self.blocksize0 < 64 || self.blocksize1 < self.blocksize0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(30);
+        out.push(1);
+        out.extend_from_slice(b"vorbis");
+        out.extend_from_slice(&0u32.to_le_bytes()); // version
+        out.push(self.channels);
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&self.bitrate_upper.to_le_bytes());
+        out.extend_from_slice(&self.bitrate_nominal.to_le_bytes());
+        out.extend_from_slice(&self.bitrate_lower.to_le_bytes());
+        let log0 = ilog(self.blocksize0 as i32 - 1) as u8;
+        let log1 = ilog(self.blocksize1 as i32 - 1) as u8;
+        out.push(log0 | (log1 << 4));
+        out.push(1); // framing bit, zero-padded to the byte boundary
+        Some(out)
+    }
+}
+
 pub struct Vorbis {
     pub sample_rate: u32,
     pub channels: usize,
@@ -1125,21 +1441,76 @@ impl Vorbis {
         self.sample_rate
     }
 
+    /// The parsed id-header fields (`_vorbis_pack_info`'s input), for
+    /// re-packing the identification packet.
+    pub fn id_header(&self) -> IdHeader {
+        IdHeader {
+            channels: self.channels as u8,
+            sample_rate: self.sample_rate,
+            bitrate_upper: self.bitrate_upper,
+            bitrate_nominal: self.bitrate_nominal,
+            bitrate_lower: self.bitrate_lower,
+            blocksize0: self.blocksize[0] as u32,
+            blocksize1: self.blocksize[1] as u32,
+        }
+    }
+
+    /// stb `stb_vorbis_get_info`'s `max_frame_size`: `blocksize_1 >> 1`
+    /// (0 before the id header sets the block sizes).
+    pub fn max_frame_size(&self) -> usize {
+        self.blocksize[1] >> 1
+    }
+
+    /// stb `stb_vorbis_get_info`'s `temp_memory_required`, the one memory
+    /// field stb computes as a pure formula from the setup data:
+    /// `max(blocksize_1 * sizeof(float) / 2, channels * (sizeof(void*) +
+    /// max_part_read * sizeof(uint8*)))`, where `max_part_read` is the
+    /// largest clamped residue read length divided by its part size.
+    /// Pointer sizes are the host's, as in the C build. (stb's
+    /// `setup_memory_required` / `setup_temp_memory_required` are sums
+    /// over its C allocation calls — sizes of stb's own structs — and
+    /// are not ported: safe Rust has no caller-supplied alloc buffer
+    /// for them to size.)
+    pub fn temp_memory_required(&self) -> usize {
+        let bs1 = self.blocksize[1];
+        let actual = bs1 / 2;
+        let mut max_part_read = 0usize;
+        for r in &self.residue_config {
+            if r.part_size == 0 {
+                continue;
+            }
+            let begin = (r.begin as usize).min(actual);
+            let end = (r.end as usize).min(actual);
+            let n_read = end.saturating_sub(begin);
+            max_part_read = max_part_read.max(n_read / r.part_size as usize);
+        }
+        let ptr = std::mem::size_of::<usize>();
+        let classify_mem = self.channels * (ptr + max_part_read * ptr);
+        let imdct_mem = bs1 * std::mem::size_of::<f32>() / 2;
+        classify_mem.max(imdct_mem)
+    }
+
     pub fn read_id_header(&mut self, p: &[u8]) -> Result<()> {
+        // stb start_decoder: id-packet failures are VORBIS_invalid_first_page,
+        // except channels > STB_VORBIS_MAX_CHANNELS (16) and blocksize
+        // range errors (VORBIS_invalid_setup, handled below).
         if p.len() < 30 || p[0] != 1 || !vorbis_validate(&p[1..]) {
-            return Err(());
+            return Err(StbError::InvalidFirstPage);
         }
         let version = u32::from_le_bytes(p[7..11].try_into().unwrap());
         if version != 0 {
-            return Err(());
+            return Err(StbError::InvalidFirstPage);
         }
         let channels = p[11] as usize;
-        if channels == 0 || channels > 16 {
-            return Err(());
+        if channels == 0 {
+            return Err(StbError::InvalidFirstPage);
+        }
+        if channels > 16 {
+            return Err(StbError::TooManyChannels);
         }
         let rate = u32::from_le_bytes(p[12..16].try_into().unwrap());
         if rate == 0 {
-            return Err(());
+            return Err(StbError::InvalidFirstPage);
         }
         // libvorbis `_vorbis_unpack_info`: bitrate fields are signed, packet
         // order upper / nominal / lower, no range validation (0 = unset).
@@ -1150,10 +1521,10 @@ impl Vorbis {
         let log0 = x & 15;
         let log1 = x >> 4;
         if !(6..=13).contains(&log0) || !(6..=13).contains(&log1) || log0 > log1 {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         if p[29] & 1 == 0 {
-            return Err(());
+            return Err(StbError::InvalidFirstPage);
         }
         self.channels = channels;
         self.sample_rate = rate;
@@ -1165,18 +1536,20 @@ impl Vorbis {
     }
 
     pub fn read_comment_header(&mut self, p: &[u8]) -> Result<()> {
+        // stb: comment-packet failures are VORBIS_invalid_setup.
         if p.len() < 7 || p[0] != 3 || !vorbis_validate(&p[1..]) {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         // libvorbis `_vorbis_unpack_comment`, kept (not just framing-checked)
         // so callers can query vendor/tags as `vorbis_comment_query` does.
-        self.comment = crate::comment::parse(p)?;
+        self.comment = crate::comment::parse(p).map_err(|_| StbError::InvalidSetup)?;
         Ok(())
     }
 
     pub fn read_setup_header(&mut self, p: &[u8]) -> Result<()> {
+        // stb: setup-packet failures are VORBIS_invalid_setup.
         if p.len() < 7 || p[0] != 5 || !vorbis_validate(&p[1..]) {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         let mut br = Bits::new(&p[7..]);
         self.parse_setup(&mut br)?;
@@ -1188,7 +1561,7 @@ impl Vorbis {
         // codebooks
         let codebook_count = br.get_bits(8) as usize + 1;
         if codebook_count > 256 {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         self.codebooks = Vec::with_capacity(codebook_count);
         for _ in 0..codebook_count {
@@ -1200,7 +1573,7 @@ impl Vorbis {
         let x = br.get_bits(6) + 1;
         for _ in 0..x {
             if br.get_bits(16) != 0 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
         }
 
@@ -1209,7 +1582,7 @@ impl Vorbis {
         for _ in 0..floor_count {
             let t = br.get_bits(16);
             if t > 1 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             if t == 0 {
                 let g = self.parse_floor0(br)?;
@@ -1228,19 +1601,19 @@ impl Vorbis {
         for _ in 0..residue_count {
             let t = br.get_bits(16);
             if t > 2 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             self.residue_types.push(t as u16);
             let begin = br.get_bits(24);
             let end = br.get_bits(24);
             if end < begin {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             let part_size = br.get_bits(24) + 1;
             let classifications = br.get_bits(6) + 1;
             let classbook = br.get_bits(8) as usize;
             if classbook >= self.codebooks.len() {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             let mut cascade = vec![0u8; classifications as usize];
             for c in cascade.iter_mut() {
@@ -1258,7 +1631,7 @@ impl Vorbis {
                     if cascade_j & (1 << k) != 0 {
                         let b = br.get_bits(8) as i16;
                         if b as usize >= self.codebooks.len() {
-                            return Err(());
+                            return Err(StbError::InvalidSetup);
                         }
                         residue_books[j][k] = b;
                     }
@@ -1267,7 +1640,7 @@ impl Vorbis {
             let classwords = self.codebooks[classbook].dimensions;
             let entries = self.codebooks[classbook].entries;
             if entries.checked_mul(classwords).map_or(true, |v| v > (1 << 24)) {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             let mut classdata = Vec::with_capacity(entries);
             for j in 0..entries {
@@ -1294,7 +1667,7 @@ impl Vorbis {
         for _ in 0..mapping_count {
             let mapping_type = br.get_bits(16);
             if mapping_type != 0 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             let mut chan = vec![MappingChannel::default(); self.channels];
             let submaps = if br.get_bits(1) == 1 {
@@ -1305,7 +1678,7 @@ impl Vorbis {
             let coupling_steps = if br.get_bits(1) == 1 {
                 let cs = br.get_bits(8) as usize + 1;
                 if cs > self.channels {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
                 for k in 0..cs {
                     let mag = br.get_bits(ilog(self.channels as i32 - 1));
@@ -1314,7 +1687,7 @@ impl Vorbis {
                         || ang as usize >= self.channels
                         || mag == ang
                     {
-                        return Err(());
+                        return Err(StbError::InvalidSetup);
                     }
                     chan[k].magnitude = mag as u8;
                     chan[k].angle = ang as u8;
@@ -1324,13 +1697,13 @@ impl Vorbis {
                 0
             };
             if br.get_bits(2) != 0 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             if submaps > 1 {
                 for c in chan.iter_mut() {
                     c.mux = br.get_bits(4) as u8;
                     if c.mux as usize >= submaps {
-                        return Err(());
+                        return Err(StbError::InvalidSetup);
                     }
                 }
             } else {
@@ -1347,7 +1720,7 @@ impl Vorbis {
                 if submap_floor[j] as usize >= self.floor_config.len()
                     || submap_residue[j] as usize >= self.residue_config.len()
                 {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
             }
             self.mapping.push(Mapping {
@@ -1367,7 +1740,7 @@ impl Vorbis {
             let transformtype = br.get_bits(16);
             let mapping = br.get_bits(8) as usize;
             if windowtype != 0 || transformtype != 0 || mapping >= self.mapping.len() {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             self.mode_config.push(Mode { blockflag, mapping });
         }
@@ -1378,7 +1751,7 @@ impl Vorbis {
     fn parse_codebook(&self, br: &mut Bits) -> Result<Codebook> {
         let mut c = Codebook::default();
         if br.get_bits(8) != 0x42 || br.get_bits(8) != 0x43 || br.get_bits(8) != 0x56 {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         let x = br.get_bits(8);
         c.dimensions = ((br.get_bits(8) << 8) + x) as usize;
@@ -1392,10 +1765,10 @@ impl Vorbis {
             br.get_bits(1) == 1
         };
         if c.dimensions == 0 && c.entries != 0 {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         if c.entries > (1 << 24) {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
 
         let mut lengths = vec![0u8; c.entries];
@@ -1407,10 +1780,10 @@ impl Vorbis {
                 let limit = c.entries - current_entry;
                 let n = br.get_bits(ilog(limit as i32)) as usize;
                 if current_length >= 32 {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
                 if current_entry + n > c.entries {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
                 for l in lengths[current_entry..current_entry + n].iter_mut() {
                     *l = current_length as u8;
@@ -1425,7 +1798,7 @@ impl Vorbis {
                     lengths[j] = br.get_bits(5) as u8 + 1;
                     total += 1;
                     if lengths[j] == 32 {
-                        return Err(());
+                        return Err(StbError::InvalidSetup);
                     }
                 } else {
                     lengths[j] = NO_CODE;
@@ -1440,6 +1813,10 @@ impl Vorbis {
         if !c.sparse {
             c.codeword_lengths = lengths.clone();
         }
+        c.raw_lengths = lengths
+            .iter()
+            .map(|&l| if l == NO_CODE { 0 } else { l })
+            .collect();
 
         let sorted_count = if c.sparse {
             total
@@ -1462,7 +1839,7 @@ impl Vorbis {
 
         let entries = c.entries;
         if !compute_codewords(&mut c, &lengths, entries, &mut values) {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
 
         if c.sorted_entries > 0 {
@@ -1478,45 +1855,49 @@ impl Vorbis {
         compute_accelerated_huffman(&mut c);
 
         c.lookup_type = br.get_bits(4) as u8;
+        c.raw_lookup_type = c.lookup_type;
         if c.lookup_type > 2 {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         if c.lookup_type > 0 {
-            c.minimum_value = float32_unpack(br.get_bits(32));
-            c.delta_value = float32_unpack(br.get_bits(32));
+            c.q_min_bits = br.get_bits(32);
+            c.minimum_value = float32_unpack(c.q_min_bits);
+            c.q_delta_bits = br.get_bits(32);
+            c.delta_value = float32_unpack(c.q_delta_bits);
             c.value_bits = br.get_bits(4) as u8 + 1;
             c.sequence_p = br.get_bits(1) == 1;
             if c.lookup_type == 1 {
                 let v = lookup1_values(c.entries as i32, c.dimensions as i32);
                 if v < 0 {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
                 c.lookup_values = v as u32;
             } else {
                 c.lookup_values = (c.entries as u64)
                     .checked_mul(c.dimensions as u64)
                     .filter(|&v| v <= u32::MAX as u64)
-                    .ok_or(())? as u32;
+                    .ok_or(StbError::InvalidSetup)? as u32;
             }
             if c.lookup_values == 0 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             // Bound the multiplicand table so a malformed header cannot ask
             // for gigabytes of memory.
             if c.lookup_values > (1 << 24) {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
             let mut mults = vec![0u16; c.lookup_values as usize];
             for m in mults.iter_mut() {
                 *m = br.get_bits(c.value_bits as i32) as u16;
             }
+            c.quantlist = mults.iter().map(|&m| m as u32).collect();
 
             if c.lookup_type == 1 {
                 let sparse = c.sparse;
                 let mut last = 0.0f32;
                 let len = if sparse { c.sorted_entries } else { c.entries };
                 if len.checked_mul(c.dimensions).map_or(true, |v| v > (1 << 24)) {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
                 if !(sparse && c.sorted_entries == 0) {
                     c.multiplicands = vec![0.0f32; len * c.dimensions];
@@ -1532,7 +1913,7 @@ impl Vorbis {
                             }
                             if k + 1 < c.dimensions {
                                 if div > u32::MAX / c.lookup_values {
-                                    return Err(());
+                                    return Err(StbError::InvalidSetup);
                                 }
                                 div *= c.lookup_values;
                             }
@@ -1566,7 +1947,7 @@ impl Vorbis {
         if order == 0 || rate == 0 || bark_map_size == 0 || amplitude_bits == 0
             || amplitude_bits > 24
         {
-            return Err(());
+            return Err(StbError::InvalidSetup);
         }
         let mut book_list = vec![0u8; number_of_books];
         for b in book_list.iter_mut() {
@@ -1574,7 +1955,7 @@ impl Vorbis {
             let book = &self.codebooks[*b as usize];
             // floor 0 needs a vector codebook with a value mapping
             if book.lookup_type == 0 || book.dimensions == 0 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
         }
         let mut linearmap = [Vec::new(), Vec::new()];
@@ -1613,14 +1994,14 @@ impl Vorbis {
             if class_subclasses[j] != 0 {
                 class_masterbooks[j] = br.get_bits(8) as u8;
                 if class_masterbooks[j] as usize >= self.codebooks.len() {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
             }
             for k in 0..(1usize << class_subclasses[j]) {
                 let b = br.get_bits(8) as i32 - 1;
                 subclass_books[j][k] = b as i16;
                 if b >= self.codebooks.len() as i32 {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
             }
         }
@@ -1634,7 +2015,7 @@ impl Vorbis {
             let c = partition_class_list[j] as usize;
             for _ in 0..class_dimensions[c] {
                 if values >= xlist.len() {
-                    return Err(());
+                    return Err(StbError::InvalidSetup);
                 }
                 xlist[values] = br.get_bits(rangebits as i32) as u16;
                 values += 1;
@@ -1644,7 +2025,7 @@ impl Vorbis {
         order.sort_by_key(|&(x, _)| x);
         for j in 0..values.saturating_sub(1) {
             if order[j].0 == order[j + 1].0 {
-                return Err(());
+                return Err(StbError::InvalidSetup);
             }
         }
         let mut sorted_order = vec![0u8; values];
@@ -2227,6 +2608,57 @@ mod tests {
     }
 
     #[test]
+    fn temp_memory_required_matches_stb_formula() {
+        // stb start_decoder: max(imdct_mem, classify_mem) with
+        // imdct_mem = blocksize_1 * sizeof(float) / 2 and
+        // classify_mem = channels * (sizeof(void*) + max_part_read *
+        // sizeof(uint8*)); part_read uses begin/end clamped to
+        // blocksize_1/2. Pointer size is the host's.
+        let ptr = std::mem::size_of::<usize>();
+        let residue = |begin, end, part_size| Residue {
+            begin,
+            end,
+            part_size,
+            classbook: 0,
+            classdata: Vec::new(),
+            residue_books: Vec::new(),
+        };
+
+        // IMDCT branch dominates: bs1=1024 -> 2048; classify would be
+        // 1 * (ptr + 16*ptr).
+        let mut v = Vorbis::new();
+        v.channels = 1;
+        v.blocksize = [512, 1024];
+        v.residue_config = vec![residue(0, 512, 32)];
+        assert_eq!(v.temp_memory_required(), 2048);
+
+        // Classify branch dominates: bs1=64 -> imdct 128; channels=2,
+        // part_read = 32/1 = 32 -> 2 * (ptr + 32*ptr).
+        let mut v = Vorbis::new();
+        v.channels = 2;
+        v.blocksize = [32, 64];
+        v.residue_config = vec![residue(0, 32, 1)];
+        assert_eq!(v.temp_memory_required(), 2 * (ptr + 32 * ptr));
+
+        // Clamping: begin/end past bs1/2 clamp; the wider residue wins.
+        let mut v = Vorbis::new();
+        v.channels = 1;
+        v.blocksize = [512, 1024];
+        v.residue_config = vec![residue(600, 2000, 1), residue(400, 900, 10)];
+        // part_reads: 0 and (512-400)/10 = 11 -> classify = ptr + 11*ptr.
+        assert_eq!(v.temp_memory_required(), 2048);
+        v.blocksize = [16, 32];
+        // imdct = 64; clamped reads: (16-16)/1=0, (16-16)/10=0 -> ptr.
+        assert_eq!(v.temp_memory_required(), 64.max(ptr));
+
+        // No residues: max_part_read = 0.
+        let mut v = Vorbis::new();
+        v.channels = 3;
+        v.blocksize = [8, 16];
+        assert_eq!(v.temp_memory_required(), 32.max(3 * ptr));
+    }
+
+    #[test]
     fn codebook_reads_low_bits_first() {
         let books = [simple_codebook()];
         let mut br = Bits::new(&[0x2f]);
@@ -2301,6 +2733,491 @@ mod tests {
         let mut v = Vorbis::new();
         v.read_id_header(&id_header(1, 44100)).unwrap();
         assert_eq!((v.bitrate_upper, v.bitrate_nominal, v.bitrate_lower), (0, 0, 0));
+    }
+
+    #[test]
+    fn pack_id_header_matches_libvorbis_layout() {
+        // Hand-derived from _vorbis_pack_info: 1, "vorbis", version,
+        // channels, rate, bitrates (signed LE, upper/nominal/lower),
+        // blocksize byte (ilog(511)=9 | ilog(1023)=10<<4), framing.
+        let h = IdHeader {
+            channels: 2,
+            sample_rate: 44100,
+            bitrate_upper: -1,
+            bitrate_nominal: 77_333,
+            bitrate_lower: i32::MIN,
+            blocksize0: 512,
+            blocksize1: 1024,
+        };
+        let mut want = vec![1u8];
+        want.extend_from_slice(b"vorbis");
+        want.extend_from_slice(&0u32.to_le_bytes());
+        want.push(2);
+        want.extend_from_slice(&44100u32.to_le_bytes());
+        want.extend_from_slice(&(-1i32).to_le_bytes());
+        want.extend_from_slice(&77_333i32.to_le_bytes());
+        want.extend_from_slice(&i32::MIN.to_le_bytes());
+        want.push(0xa9); // log0=9, log1=10
+        want.push(1);
+        assert_eq!(h.pack().unwrap(), want);
+
+        // Round trip through the parser.
+        let mut v = Vorbis::new();
+        v.read_id_header(&h.pack().unwrap()).unwrap();
+        assert_eq!(v.id_header(), h);
+    }
+
+    fn raw_codebook(
+        dimensions: usize,
+        lengths: &[u8],
+        lookup_type: u8,
+    ) -> Codebook {
+        Codebook {
+            dimensions,
+            entries: lengths.len(),
+            raw_lengths: lengths.to_vec(),
+            raw_lookup_type: lookup_type,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bit_writer_inverts_bit_reader() {
+        let mut w = BitWriter::default();
+        let cases: [(u32, u32); 8] = [
+            (0x564342, 24),
+            (5, 5),
+            (31, 5),
+            (0xdeadbeef, 32),
+            (1, 1),
+            (0, 7),
+            (3, 2),
+            (0xffff, 16),
+        ];
+        for &(v, b) in &cases {
+            w.write(v, b);
+        }
+        let (bytes, total) = w.finish();
+        assert_eq!(total, 92);
+        let mut br = Bits::new(&bytes);
+        for &(v, b) in &cases {
+            assert_eq!(br.get_bits(b as i32), v, "bits={b}");
+        }
+    }
+
+    #[test]
+    fn pack_codebook_round_trips_through_parse() {
+        let parse_pack = |c: &Codebook| {
+            let (bytes, _bits) = pack_codebook(c).expect("packs");
+            Vorbis::new().parse_codebook(&mut Bits::new(&bytes)).expect("parses")
+        };
+
+        // Ordered lengths, no mapping.
+        let c = raw_codebook(2, &[1, 2, 3, 3], 0);
+        let back = parse_pack(&c);
+        assert_eq!(back.raw_lengths, c.raw_lengths);
+        assert_eq!((back.dimensions, back.entries), (2, 4));
+        assert_eq!(back.raw_lookup_type, 0);
+
+        // Unordered, no unused entries.
+        let c = raw_codebook(1, &[2, 1, 3, 3], 0);
+        let back = parse_pack(&c);
+        assert_eq!(back.raw_lengths, c.raw_lengths);
+
+        // Unordered with unused entries (sparse tag in the stream).
+        let c = raw_codebook(1, &[0, 1, 2, 2], 0);
+        let back = parse_pack(&c);
+        assert_eq!(back.raw_lengths, c.raw_lengths);
+
+        // Map type 1: quantvals = lookup1_values(8, 2) = 2.
+        let mut c = raw_codebook(2, &[3; 8], 1);
+        c.q_min_bits = 0x1234_5678;
+        c.q_delta_bits = 0x0fed_cba9;
+        c.value_bits = 4;
+        c.sequence_p = true;
+        c.quantlist = vec![5, 9];
+        let back = parse_pack(&c);
+        assert_eq!(back.raw_lengths, c.raw_lengths);
+        assert_eq!(back.raw_lookup_type, 1);
+        assert_eq!((back.q_min_bits, back.q_delta_bits), (c.q_min_bits, c.q_delta_bits));
+        assert_eq!((back.value_bits, back.sequence_p), (4, true));
+        assert_eq!(back.quantlist, c.quantlist);
+
+        // Map type 2: quantvals = entries * dim = 4.
+        let mut c = raw_codebook(2, &[1, 1], 2);
+        c.q_min_bits = 0x8000_0001;
+        c.q_delta_bits = 0x7fff_ffff;
+        c.value_bits = 3;
+        c.quantlist = vec![0, 7, 3, 5];
+        let back = parse_pack(&c);
+        assert_eq!(back.raw_lookup_type, 2);
+        assert_eq!(back.quantlist, c.quantlist);
+
+        // C returns -1: unknown map type, mapped book without quantlist.
+        assert!(pack_codebook(&raw_codebook(1, &[1], 3)).is_none());
+        let mut c = raw_codebook(1, &[1], 1);
+        c.value_bits = 4;
+        assert!(pack_codebook(&c).is_none());
+    }
+
+    #[test]
+    fn pack_codebooks_reproduces_fixture_setup_bits() {
+        // Oracle: the fixtures' setup packets (encoded by libvorbis).
+        // Packing every parsed codebook back must reproduce the setup
+        // packet's codebook section bit for bit (the bytes after it are
+        // the times/floors/residues/maps/modes sections).
+        for fixture in [
+            include_bytes!("../tests/data/tone.ogg").as_slice(),
+            include_bytes!("../tests/data/mono.ogg").as_slice(),
+        ] {
+            let mut reader = crate::ogg::PageReader::new(fixture);
+            let first = reader.next_page().unwrap();
+            let mut stream = crate::ogg::StreamState::new(first.serial);
+            stream.pagein(&first);
+            let mut v = Vorbis::new();
+            let setup = loop {
+                match stream.packetout() {
+                    Some(crate::ogg::Packet::Data(p, _)) => {
+                        if p.first() == Some(&1) {
+                            v.read_id_header(&p).unwrap();
+                        } else if p.first() == Some(&5) {
+                            break p;
+                        }
+                    }
+                    Some(crate::ogg::Packet::Hole) => panic!("hole in headers"),
+                    None => {
+                        let p = reader.next_page().unwrap();
+                        stream.pagein(&p);
+                    }
+                }
+            };
+            v.read_setup_header(&setup).unwrap();
+            assert!(!v.codebooks.is_empty());
+
+            let mut w = BitWriter::default();
+            for c in &v.codebooks {
+                pack_codebook_into(c, &mut w).expect("fixture codebook packs");
+            }
+            let (bytes, bits) = w.finish();
+            // setup[7] is the codebook count byte (written by parse_setup,
+            // not by vorbis_staticbook_pack); the codebook section starts at 8.
+            let want = &setup[8..];
+            assert!(want.len() >= bytes.len(), "packed codebooks overrun setup packet");
+            for (i, &b) in bytes.iter().enumerate() {
+                if i + 1 == bytes.len() && bits % 8 != 0 {
+                    let mask = (1u8 << (bits % 8)) - 1;
+                    assert_eq!(b & mask, want[i] & mask, "byte {i}");
+                } else {
+                    assert_eq!(b, want[i], "byte {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_floor1_reproduces_fixture_setup_bits() {
+        // Oracle: the fixtures' setup packets (encoded by libvorbis).
+        // Packing every parsed floor-1 configuration back must reproduce
+        // the floor section bit for bit.
+        for fixture in [
+            include_bytes!("../tests/data/tone.ogg").as_slice(),
+            include_bytes!("../tests/data/mono.ogg").as_slice(),
+        ] {
+            let mut reader = crate::ogg::PageReader::new(fixture);
+            let first = reader.next_page().unwrap();
+            let mut stream = crate::ogg::StreamState::new(first.serial);
+            stream.pagein(&first);
+            let mut id = Vec::new();
+            let setup = loop {
+                match stream.packetout() {
+                    Some(crate::ogg::Packet::Data(p, _)) => {
+                        if p.first() == Some(&1) {
+                            id = p;
+                        } else if p.first() == Some(&5) {
+                            break p;
+                        }
+                    }
+                    Some(crate::ogg::Packet::Hole) => panic!("hole in headers"),
+                    None => {
+                        let p = reader.next_page().unwrap();
+                        stream.pagein(&p);
+                    }
+                }
+            };
+            let mut v = Vorbis::new();
+            v.read_id_header(&id).unwrap();
+            v.read_setup_header(&setup).unwrap();
+
+            // Walk the oracle setup packet to the floor section.
+            let mut br = Bits::new(&setup[7..]);
+            let codebook_count = br.get_bits(8) as usize + 1;
+            for _ in 0..codebook_count {
+                v.parse_codebook(&mut br).unwrap();
+            }
+            let x = br.get_bits(6) + 1; // time domain transfers
+            for _ in 0..x {
+                br.get_bits(16);
+            }
+            let floor_count = br.get_bits(6);
+            assert_eq!(floor_count as usize + 1, v.floor_config.len());
+
+            let mut w = BitWriter::default();
+            for f in &v.floor_config {
+                match f {
+                    Floor::Floor1(g) => {
+                        w.write(1, 16);
+                        pack_floor1_into(g, &mut w);
+                    }
+                    Floor::Floor0(_) => panic!("fixture has floor 0"),
+                }
+            }
+            let (bytes, bits) = w.finish();
+            let mut packed = Bits::new(&bytes);
+            for i in 0..bits {
+                assert_eq!(packed.get_bits(1), br.get_bits(1), "bit {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn pack_residue_reproduces_fixture_setup_bits() {
+        // Oracle: the fixtures' setup packets (encoded by libvorbis).
+        // Packing every parsed residue configuration back must reproduce
+        // the residue section bit for bit.
+        for fixture in [
+            include_bytes!("../tests/data/tone.ogg").as_slice(),
+            include_bytes!("../tests/data/mono.ogg").as_slice(),
+        ] {
+            let mut reader = crate::ogg::PageReader::new(fixture);
+            let first = reader.next_page().unwrap();
+            let mut stream = crate::ogg::StreamState::new(first.serial);
+            stream.pagein(&first);
+            let mut id = Vec::new();
+            let setup = loop {
+                match stream.packetout() {
+                    Some(crate::ogg::Packet::Data(p, _)) => {
+                        if p.first() == Some(&1) {
+                            id = p;
+                        } else if p.first() == Some(&5) {
+                            break p;
+                        }
+                    }
+                    Some(crate::ogg::Packet::Hole) => panic!("hole in headers"),
+                    None => {
+                        let p = reader.next_page().unwrap();
+                        stream.pagein(&p);
+                    }
+                }
+            };
+            let mut v = Vorbis::new();
+            v.read_id_header(&id).unwrap();
+            v.read_setup_header(&setup).unwrap();
+
+            // Walk the oracle setup packet to the residue section.
+            let mut br = Bits::new(&setup[7..]);
+            let codebook_count = br.get_bits(8) as usize + 1;
+            for _ in 0..codebook_count {
+                v.parse_codebook(&mut br).unwrap();
+            }
+            let x = br.get_bits(6) + 1; // time domain transfers
+            for _ in 0..x {
+                br.get_bits(16);
+            }
+            let floor_count = br.get_bits(6) as usize + 1;
+            for _ in 0..floor_count {
+                assert_eq!(br.get_bits(16), 1, "fixture has floor 0");
+                v.parse_floor1(&mut br).unwrap();
+            }
+            let residue_count = br.get_bits(6) as usize + 1;
+            assert_eq!(residue_count, v.residue_config.len());
+
+            for r in &v.residue_config {
+                let t = br.get_bits(16);
+                assert!(t <= 2);
+                let mut w = BitWriter::default();
+                pack_residue_into(r, &mut w);
+                let (bytes, bits) = w.finish();
+                let mut packed = Bits::new(&bytes);
+                for i in 0..bits {
+                    assert_eq!(packed.get_bits(1), br.get_bits(1), "bit {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_mapping_reproduces_fixture_setup_bits() {
+        // Oracle: the fixtures' setup packets (encoded by libvorbis).
+        // Packing every parsed mapping back must reproduce the mapping
+        // section bit for bit.
+        for fixture in [
+            include_bytes!("../tests/data/tone.ogg").as_slice(),
+            include_bytes!("../tests/data/mono.ogg").as_slice(),
+        ] {
+            let mut reader = crate::ogg::PageReader::new(fixture);
+            let first = reader.next_page().unwrap();
+            let mut stream = crate::ogg::StreamState::new(first.serial);
+            stream.pagein(&first);
+            let mut id = Vec::new();
+            let setup = loop {
+                match stream.packetout() {
+                    Some(crate::ogg::Packet::Data(p, _)) => {
+                        if p.first() == Some(&1) {
+                            id = p;
+                        } else if p.first() == Some(&5) {
+                            break p;
+                        }
+                    }
+                    Some(crate::ogg::Packet::Hole) => panic!("hole in headers"),
+                    None => {
+                        let p = reader.next_page().unwrap();
+                        stream.pagein(&p);
+                    }
+                }
+            };
+            let mut v = Vorbis::new();
+            v.read_id_header(&id).unwrap();
+            v.read_setup_header(&setup).unwrap();
+
+            // Walk the oracle setup packet to the mapping section.
+            let mut br = Bits::new(&setup[7..]);
+            let codebook_count = br.get_bits(8) as usize + 1;
+            for _ in 0..codebook_count {
+                v.parse_codebook(&mut br).unwrap();
+            }
+            let x = br.get_bits(6) + 1; // time domain transfers
+            for _ in 0..x {
+                br.get_bits(16);
+            }
+            let floor_count = br.get_bits(6) as usize + 1;
+            for _ in 0..floor_count {
+                assert_eq!(br.get_bits(16), 1, "fixture has floor 0");
+                v.parse_floor1(&mut br).unwrap();
+            }
+            let residue_count = br.get_bits(6) as usize + 1;
+            for i in 0..residue_count {
+                assert!(br.get_bits(16) <= 2);
+                let mut rw = BitWriter::default();
+                pack_residue_into(&v.residue_config[i], &mut rw);
+                let mut left = rw.finish().1;
+                while left > 0 {
+                    let n = left.min(24);
+                    br.get_bits(n as i32);
+                    left -= n;
+                }
+            }
+            let mapping_count = br.get_bits(6) as usize + 1;
+            assert_eq!(mapping_count, v.mapping.len());
+
+            for m in &v.mapping {
+                assert_eq!(br.get_bits(16), 0);
+                let mut w = BitWriter::default();
+                pack_mapping_into(m, &mut w);
+                let (bytes, bits) = w.finish();
+                let mut packed = Bits::new(&bytes);
+                for i in 0..bits {
+                    assert_eq!(packed.get_bits(1), br.get_bits(1), "bit {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_setup_reproduces_fixture_packet() {
+        // Oracle: the fixtures' setup packets (encoded by libvorbis).
+        // Reassembling the whole setup payload from the parsed state must
+        // reproduce the packet byte for byte (floor 1 fixtures only).
+        for fixture in [
+            include_bytes!("../tests/data/tone.ogg").as_slice(),
+            include_bytes!("../tests/data/mono.ogg").as_slice(),
+        ] {
+            let mut reader = crate::ogg::PageReader::new(fixture);
+            let first = reader.next_page().unwrap();
+            let mut stream = crate::ogg::StreamState::new(first.serial);
+            stream.pagein(&first);
+            let mut id = Vec::new();
+            let setup = loop {
+                match stream.packetout() {
+                    Some(crate::ogg::Packet::Data(p, _)) => {
+                        if p.first() == Some(&1) {
+                            id = p;
+                        } else if p.first() == Some(&5) {
+                            break p;
+                        }
+                    }
+                    Some(crate::ogg::Packet::Hole) => panic!("hole in headers"),
+                    None => {
+                        let p = reader.next_page().unwrap();
+                        stream.pagein(&p);
+                    }
+                }
+            };
+            let mut v = Vorbis::new();
+            v.read_id_header(&id).unwrap();
+            v.read_setup_header(&setup).unwrap();
+
+            let mut w = BitWriter::default();
+            w.write(v.codebooks.len() as u32 - 1, 8);
+            for c in &v.codebooks {
+                pack_codebook_into(c, &mut w).expect("fixture codebook packs");
+            }
+            w.write(0, 6); // time domain transfers
+            w.write(0, 16);
+            w.write(v.floor_config.len() as u32 - 1, 6);
+            for f in &v.floor_config {
+                match f {
+                    Floor::Floor1(g) => {
+                        w.write(1, 16);
+                        pack_floor1_into(g, &mut w);
+                    }
+                    Floor::Floor0(_) => panic!("fixture has floor 0"),
+                }
+            }
+            w.write(v.residue_config.len() as u32 - 1, 6);
+            for (i, r) in v.residue_config.iter().enumerate() {
+                w.write(v.residue_types[i] as u32, 16);
+                pack_residue_into(r, &mut w);
+            }
+            w.write(v.mapping.len() as u32 - 1, 6);
+            for m in &v.mapping {
+                w.write(0, 16); // mapping type
+                pack_mapping_into(m, &mut w);
+            }
+            w.write(v.mode_config.len() as u32 - 1, 6);
+            for m in &v.mode_config {
+                pack_mode_into(m, &mut w);
+            }
+            w.write(1, 1); // framing bit
+            let (bytes, bits) = w.finish();
+
+            let want = &setup[7..];
+            assert_eq!(bytes.len(), want.len(), "setup length");
+            for (i, &b) in bytes.iter().enumerate() {
+                if i + 1 == bytes.len() && bits % 8 != 0 {
+                    let mask = (1u8 << (bits % 8)) - 1;
+                    assert_eq!(b & mask, want[i] & mask, "byte {i}");
+                } else {
+                    assert_eq!(b, want[i], "byte {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_id_header_mirrors_ov_efault_preconditions() {
+        // _vorbis_pack_info fails when blocksizes[0] < 64 or
+        // blocksizes[1] < blocksizes[0].
+        let base = IdHeader {
+            channels: 1,
+            sample_rate: 8000,
+            blocksize0: 64,
+            blocksize1: 64,
+            ..Default::default()
+        };
+        assert!(base.pack().is_some());
+        assert_eq!(IdHeader { blocksize0: 32, ..base }.pack(), None);
+        assert_eq!(IdHeader { blocksize1: 32, ..base }.pack(), None);
+        assert_eq!(IdHeader { blocksize0: 0, blocksize1: 0, ..base }.pack(), None);
     }
 
     #[test]

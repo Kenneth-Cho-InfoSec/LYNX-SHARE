@@ -1124,6 +1124,61 @@ mod tests {
         assert!(patch_gain(64) > 0.0 && patch_gain(64) < 1.0);
     }
 
+    /// `morphFraction` of the C++ (Delphi's `Round` is applied later, in `engine_params`): the
+    /// two-segment curve, its low branch, and 0 / 1 at the ends.
+    #[test]
+    fn morph_fraction_curve() {
+        assert_eq!(morph_fraction(0), 0.0);
+        assert!((morph_fraction(16) - 0.05).abs() < 1e-6); // m·0.4 (the low branch)
+        assert!((morph_fraction(32) - 0.1).abs() < 1e-6); // exactly 0.1: not the low branch
+        assert!((morph_fraction(64) - 0.5).abs() < 1e-6);
+        assert!((morph_fraction(96) - 0.9).abs() < 1e-6); // exactly 0.9: the first segment
+        assert!((morph_fraction(104) - 0.925).abs() < 1e-6); // above 0.9: the second segment
+        assert_eq!(morph_fraction(128), 1.0);
+        assert_eq!(morph_fraction(255), 1.0); // clamped at 128
+    }
+
+    /// Morph in `engineParams` (the C++): a full morph takes the target's values, a half morph
+    /// rounds half to even as Delphi does, and the wave (15) and the second (24) are never morphed.
+    #[test]
+    fn engine_params_morph_rounds_half_to_even() {
+        let mut patches = [0i32; DRUM_SYNTH_PATCHES * DRUM_SYNTH_PATCH_PARAMS];
+        let (s, d) = (0usize, DRUM_SYNTH_PATCH_PARAMS * 12);
+        patches[s + 2] = 10;
+        patches[s + 3] = 0;
+        patches[s + 4] = 0;
+        patches[s + 15] = -1;
+        patches[s + 24] = 7;
+        patches[s + 34] = 60; // the target key (slot 12)
+        patches[s + 37] = 128; // morph fully
+        patches[d + 2] = 20;
+        patches[d + 3] = 1;
+        patches[d + 4] = 3;
+        patches[d + 15] = 5;
+        patches[d + 24] = 9;
+        let p = engine_params(&patches, 48);
+        assert_eq!(p[0], 45000);
+        assert_eq!(p[2], 20);
+        assert_eq!(p[3], 1);
+        assert_eq!(p[4], 3);
+        assert_eq!(p[15], 0x80); // −1 means wave 128, and the target's wave is ignored
+        assert_eq!(p[24], 7); // the second is kept from the source
+
+        patches[s + 37] = 64; // m = 0.5 → f = 0.5: 0.5 → 0, 1.5 → 2
+        let p = engine_params(&patches, 48);
+        assert_eq!(p[3], 0);
+        assert_eq!(p[4], 2);
+
+        patches[s + 34] = 200; // no target patch: no morph, and 24 is left at 0
+        patches[s + 24] = 7;
+        let p = engine_params(&patches, 48);
+        assert_eq!(p[2], 10);
+        assert_eq!(p[3], 0);
+        assert_eq!(p[24], 0);
+        assert_eq!(engine_params(&patches, 120)[0], 45000); // no slot
+        assert!(engine_params(&patches, 120)[2..].iter().all(|&v| v == 0));
+    }
+
     #[test]
     fn live_params_reads_a_version_four_state() {
         let mut state = Vec::new();

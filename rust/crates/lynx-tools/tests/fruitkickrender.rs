@@ -102,3 +102,30 @@ fn options_change_the_render() {
     assert_eq!(base, render(&["blk=128", "note=0,60,1,0,0,-1"]));
     let _ = std::fs::remove_file(&state);
 }
+
+#[test]
+fn c_numeric_prefixes_match_cpp() {
+    // C atoi/atof/sscanf read the longest valid numeric prefix: "48000abc" is 48000 and a
+    // pitch field ".5e1junk" is 5 (verified byte-for-byte against the C++ tool).
+    let state = temp("state.bin");
+    std::fs::write(&state, make_state()).unwrap();
+    let run_args = |rate: &str, extra: &[&str]| {
+        let out_path = temp("o.f32");
+        let mut args = vec![state.to_str().unwrap(), out_path.to_str().unwrap(), "4800", rate];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let data = std::fs::read(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        data
+    };
+    let base = run_args("48000", &["note=0,60,1,0,0,-1"]);
+    assert_eq!(base, run_args("48000abc", &["note=0,60,1,0,0,-1"]));
+    assert_eq!(base, run_args("48000", &["tempo=140abc", "note=0,60,1,0,0,-1"]));
+    assert_eq!(
+        run_args("48000", &["note=0,60,1,0,5,-1"]),
+        run_args("48000", &["note=0,60,1,0,.5e1junk,-1"])
+    );
+    assert_eq!(base, run_args("48000", &["tick=0,1200x", "note=0,60,1,0,0,-1"]));
+    let _ = std::fs::remove_file(&state);
+}

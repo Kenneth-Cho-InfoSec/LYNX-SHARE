@@ -64,6 +64,8 @@ The panel's non-drawing logic and the pure `core/LoopKeywords` helpers it calls:
   near-key filter, the analysis fill, the keyword counts, the matching rows with their details, the unread
   Simple lengths and the list's message / item line), over `lynx-ui-e::loop_keywords`' `LoopInfo`,
   `Filter`, `matches` and `keywordCounts`.
+- `loop_places`: the places the view lists (the SOUNDS tab's roots plus FL's Scores, in root order).
+- `loop_lengths_arrived`: the Simple rows updated in place when a loop length arrives.
 - `cell_centre`, `keyword_centre`, `num_loops_shown`.
 
 Not ported: painting (icons, colours, fonts), popup menus, prefs, the Browser's search service, the
@@ -119,8 +121,8 @@ broadcaster and the audio format reader.
 
 ```
 $ cargo test -p lynx-ui-q
-running 78 tests
-test result: ok. 78 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 80 tests
+test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 ## Remaining work

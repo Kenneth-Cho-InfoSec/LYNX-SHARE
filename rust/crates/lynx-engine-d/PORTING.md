@@ -45,9 +45,13 @@ stubs.
 
 ### Project and media I/O
 
-- `safe_write.rs` — `SafeWrite.h`: `write_with`, `write_data`, `write_text` / `write_text_with`.
-  Temporary file beside the target, every write checked, `fsync`, size check, then rename; the
-  target is untouched on failure.
+- `safe_write.rs` — `SafeWrite.h`: `write_with`, `write_with_handed_stream` (the `BorrowedStream`
+  furthest-end rule), `write_data`, `write_text` / `write_text_with`, `copy_file` (4 MiB blocks,
+  byte count checked), `reason_of` / `reason_of_short_write` (the C++ error-text classification),
+  and `CheckedFileStream` / `StreamState`. Temporary file beside the target, every write checked,
+  `fsync`, size check, then rename; the target is untouched on failure. Tests include the handed
+  stream cases of `src/Iox190rmCheck.inc` §6. One boundary: std has no free-space probe here, so
+  a short copy with no error reports the generic reason instead of the disk-full one.
 - `file_sort.rs` — `FileSort.h`: `by_time` (time read once, deterministic path-order ties).
 - `project_package.rs` — `ProjectPackage.{h,cpp}`: `package_plan`, `unique_name`, `export_zip`,
   `collect_samples`, `copy_data_files`, `collect_into_project`, `extract_zip`,
@@ -60,6 +64,22 @@ stubs.
   10% rule and the byte-exact unpack self-check. Boundary: `FlacCodec` is JUCE's
   `FlacAudioFormat`; no FLAC codec exists in this workspace, so the tests use a run-length
   stand-in that exercises the same container and validation.
+
+- `flstudio.rs` — the pure decisions of `FlStudio.{h,cpp}`: `FlStudioInstall` (`found`, `name`,
+  `pluginDatabase`), `hasData` (the case-insensitive check outside Windows), `existingFolder`,
+  the platform candidate folders (Program Files, macOS app bundles, Wine drives), `probeFlStudio`'s
+  precedence (`LYNX_FL_INSTALL` > setting > registry > newest detected folder; `LYNX_NO_FL`),
+  FL's user/shared data fallbacks, its VST folders, `detectFlFolders`, `flFolderVariable`,
+  `flQuestion` and `same`. `FlEnv` carries the environment/registry/setting answers and
+  `FlFiles` the file system, as in the C++ tests. Boundary: the worker thread and answer cache of
+  `findFlStudio`, the registry itself, the settings file and the mounted-drive scan are the
+  caller's.
+- `flstudio_export.rs` — `FlStudioExport.{h,cpp}`: `optionsFor`'s decisions (`LynxOnly`,
+  `fl_factory_data`, `folder_exists`, `sample_seconds` over a caller probe, `PluginRecordCache`
+  for the song overload's `(id, state, instrument)` snapshot), the package writing
+  (`write_package`, `read_samples`, `song_sample_paths`, `legal_file_name`,
+  `unique_sample_name`) and `report_text`. Boundary: `exportProject`'s render plan and the
+  host/FL-install/format machinery behind the C++ lambdas (see Remaining).
 
 ### Live sessions
 
@@ -95,11 +115,12 @@ stubs.
 
 ## Tests
 
-`cargo test -p lynx-engine-d` → 47 passing. Cases come from the matching C++ tests where one
+`cargo test -p lynx-engine-d` → 140 passing. Cases come from the matching C++ tests where one
 exists: `tests/RemoteProjectControlTests.cpp` (`patchSemantics`, `discoveryCleanup`),
 `tests/RemoteInstrumentEditsTests.cpp` (`jsonNesting`, `jsonUtf8`, `authentication`),
-`tests/RemoteNotesTests.inc` (`remoteNotesRoundtrip`) and `tests/Remote190aiTests.inc`
-(`remote190ai_values_and_what_arrives_are_bounded`); the SHA-256/HMAC vectors are RFC 4231 and
+`tests/RemoteNotesTests.inc` (`remoteNotesRoundtrip`), `tests/Remote190aiTests.inc`
+(`remote190ai_values_and_what_arrives_are_bounded`) and `src/NoFl190rhCheck.inc` (the FL Studio
+folder precedence and the gone folder that is passed over); the SHA-256/HMAC vectors are RFC 4231 and
 the proof vectors are pinned in the C++ test. The remote-control handshake is tested with a fake
 TCP client (right token, wrong token, malformed requests), and the package, media and file
 modules have direct tests. The Windows branch is checked with
@@ -127,8 +148,14 @@ modules have direct tests. The Windows branch is checked with
   machinery and the session transport.
 - The `LiveLink` HTTP request helper (the system libcurl / WinHTTP transport) and
   `LiveRemotePlugins`' running-instance half (`runningAt`, the hosted editor window).
-- `FlStudioExport` / `FlStudio`: they need the plugin host and the instrument/effect graph.
-  `Exporter`/`ExportJob` proper also needs `AudioEngine`.
+- `FlStudioExport`'s `exportProject` render plan: it needs the plugin host and the
+  instrument/effect graph. `optionsFor`'s decisions are ported in `flstudio_export.rs`
+  (`fl_factory_data`, `folder_exists`, `sample_seconds`, `LynxOnly`, `PluginRecordCache`); the
+  host lookup, the JUCE format probe and the install-dir search stay caller-supplied
+  closures/parameters. `Exporter`/`ExportJob` proper also needs `AudioEngine`.
+- `FlStudio`'s `findFlStudio` worker and answer cache, `readFlPluginDatabase` (it needs
+  `lynx-core-d`'s `FlPluginDb` and `lynx-formats-d`'s cache seal) and `setFlFolderSetting`
+  (writing the settings file): the decisions they wrap are in `flstudio.rs`.
 - `GeneratorCatalog`: the core instrument constructors (`natives::instrumentEngines`,
   `vfx::allKinds`, `rack::makeRack`, …) are still not in the Rust core.
 - `PreviewPlayer`: the FL resampler kernel (`core/FlResampler`) is not ported, and it needs the

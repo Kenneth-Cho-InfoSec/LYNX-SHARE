@@ -4,6 +4,10 @@
 
 use std::collections::VecDeque;
 
+use lynx_platform::playlist_view::Zone;
+
+use crate::pianoroll::{EditTool, Mods};
+
 // --- edge auto-scroll -------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -335,6 +339,334 @@ impl Glide {
 
     pub fn done(&self, now_ms: f64) -> bool {
         !self.running || now_ms - self.start_ms >= self.duration_ms
+    }
+}
+
+// --- mouse grammar (core/EditorGestures.h) ---------------------------------------------------
+
+/// What is under the mouse in an editor's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Background.
+    Empty,
+    /// Body of a note / clip.
+    Item,
+    LeftEdge,
+    RightEdge,
+    /// Playlist: fade handle of an audio clip.
+    FadeHandle,
+    /// Playlist: the tension handle on an audio clip's fade.
+    FadeTension,
+    /// Playlist: an audio clip's gain handle.
+    GainHandle,
+    /// Playlist: a point of an inline automation curve.
+    AutoPoint,
+    /// Playlist: on an automation curve (a click adds a point).
+    AutoCurve,
+    /// Playlist: the tension handle between two automation points.
+    AutoTension,
+    /// Playlist: the menu button in a clip's title strip.
+    ClipMenu,
+}
+
+/// The target a hit zone names.
+pub fn target_for(zone: Zone) -> Target {
+    match zone {
+        Zone::Body => Target::Item,
+        Zone::LeftEdge => Target::LeftEdge,
+        Zone::RightEdge => Target::RightEdge,
+        Zone::Outside => Target::Empty,
+    }
+}
+
+/// What a left press does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    /// Draws a new note / places a clip and drags it.
+    Create,
+    /// Brush: lays a run while dragging.
+    Paint,
+    /// Drags the item (and the selection it belongs to).
+    Move,
+    /// Shift: drags a copy.
+    CopyMove,
+    /// Drags the end.
+    ResizeRight,
+    /// Drags the start (Playlist: trims, keeping the content in place).
+    ResizeLeft,
+    /// Moves a clip's content under it.
+    SlipContent,
+    /// Ctrl+click: adds / removes from the selection.
+    ToggleSelect,
+    /// Draws a selection box.
+    BoxSelect,
+    Erase,
+    ToggleMute,
+    Slice,
+    ZoomRange,
+    Listen,
+    /// Drags an audio fade.
+    Fade,
+    /// Drags an audio fade's tension up / down.
+    FadeTension,
+    /// Drags an audio clip's gain up / down.
+    ClipGain,
+    /// Drags an automation point.
+    MovePoint,
+    /// Adds an automation point on the curve.
+    AddPoint,
+    /// Drags an automation segment's tension handle.
+    BendSegment,
+    /// Opens the clip menu.
+    OpenMenu,
+}
+
+static SELECT_TOOL_RESIZES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The LYNX extra "editing.selectToolResizes" (off by default): the Select tool resizes from its
+/// edges, as the Pencil does. FL-exact keeps it off.
+pub fn select_tool_resizes() -> bool {
+    SELECT_TOOL_RESIZES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_select_tool_resizes(on: bool) {
+    SELECT_TOOL_RESIZES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The Select tool's press on an item's edge resizes it (the extra on, no Shift / Ctrl).
+pub fn select_resizes_at(tool: EditTool, extra_on: bool, on_edge: bool, shift: bool, ctrl: bool) -> bool {
+    tool == EditTool::Lasso && extra_on && on_edge && !shift && !ctrl
+}
+
+/// The action of a left press with `tool` on `target`. `playlist` selects the Playlist's extras
+/// (slip, fades, inline automation, clip menu).
+pub fn left_action(tool: EditTool, target: Target, mods: Mods, playlist: bool) -> Action {
+    let on_item = target != Target::Empty;
+    if target == Target::ClipMenu {
+        return Action::OpenMenu;
+    }
+    // every tool: Ctrl+press draws a selection box, on an item too; Ctrl+Shift+click toggles it
+    if mods.ctrl {
+        return if on_item && mods.shift { Action::ToggleSelect } else { Action::BoxSelect };
+    }
+    let painter = matches!(tool, EditTool::Brush | EditTool::DrumPaint);
+    if select_resizes_at(tool, select_tool_resizes(), matches!(target, Target::RightEdge | Target::LeftEdge), mods.shift, mods.ctrl) {
+        return if target == Target::RightEdge { Action::ResizeRight } else { Action::ResizeLeft };
+    }
+    // the Playlist's Shift on empty space with the Draw tool paints, with the Slice tool slices
+    if playlist && !on_item && mods.shift && tool == EditTool::Pencil {
+        return Action::Paint;
+    }
+    if tool == EditTool::Lasso || (!on_item && mods.shift && !painter && !(playlist && tool == EditTool::Knife)) {
+        return Action::BoxSelect;
+    }
+    match tool {
+        EditTool::Eraser => return Action::Erase,
+        EditTool::Mute => return Action::ToggleMute,
+        EditTool::Knife => return Action::Slice,
+        EditTool::Zoom => return Action::ZoomRange,
+        EditTool::Listen => return Action::Listen,
+        EditTool::Slip => return if playlist && on_item { Action::SlipContent } else { Action::None },
+        EditTool::Pencil | EditTool::Brush | EditTool::DrumPaint | EditTool::Lasso => {}
+    }
+    if playlist {
+        if target == Target::AutoPoint && !mods.shift {
+            return Action::MovePoint;
+        }
+        if target == Target::AutoTension && !mods.shift {
+            return Action::BendSegment;
+        }
+        if target == Target::AutoCurve && !mods.shift {
+            return Action::AddPoint;
+        }
+        if target == Target::FadeHandle {
+            return Action::Fade;
+        }
+        if target == Target::FadeTension {
+            return Action::FadeTension;
+        }
+        if target == Target::GainHandle {
+            return Action::ClipGain;
+        }
+        if mods.alt && mods.shift && target == Target::Item {
+            return Action::SlipContent;
+        }
+    }
+    match target {
+        Target::Item | Target::AutoPoint | Target::AutoCurve | Target::AutoTension | Target::FadeHandle | Target::FadeTension | Target::GainHandle => {
+            if mods.shift { Action::CopyMove } else { Action::Move }
+        }
+        Target::RightEdge => Action::ResizeRight,
+        Target::LeftEdge => Action::ResizeLeft,
+        Target::Empty => {
+            if painter { Action::Paint } else { Action::Create }
+        }
+        Target::ClipMenu => Action::None, // handled above
+    }
+}
+
+/// The cursor a press action shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Normal,
+    /// Pencil.
+    Draw,
+    /// Brush.
+    Paint,
+    /// Four-way: moving an item.
+    Move,
+    /// Moving a copy.
+    Copy,
+    /// Left-right: an edge.
+    ResizeH,
+    /// Up-down: a gain handle.
+    ResizeV,
+    Erase,
+    Mute,
+    Slice,
+    /// Crosshair: box selection.
+    Select,
+    Zoom,
+    Listen,
+    Slip,
+    /// Pointing hand: a handle or a button.
+    Point,
+    /// Grabbing hand: middle-drag.
+    Pan,
+}
+
+pub fn cursor_for(action: Action, tool: EditTool) -> Cursor {
+    match action {
+        Action::Create => return Cursor::Draw,
+        Action::Paint => return Cursor::Paint,
+        Action::Move => return Cursor::Move,
+        Action::CopyMove => return Cursor::Copy,
+        Action::ResizeRight | Action::ResizeLeft | Action::Fade => return Cursor::ResizeH,
+        Action::ClipGain | Action::FadeTension => return Cursor::ResizeV,
+        Action::SlipContent => return Cursor::Slip,
+        Action::ToggleSelect | Action::BoxSelect => return Cursor::Select,
+        Action::Erase => return Cursor::Erase,
+        Action::ToggleMute => return Cursor::Mute,
+        Action::Slice => return Cursor::Slice,
+        Action::ZoomRange => return Cursor::Zoom,
+        Action::Listen => return Cursor::Listen,
+        Action::MovePoint | Action::AddPoint | Action::BendSegment | Action::OpenMenu => {
+            return Cursor::Point
+        }
+        Action::None => {}
+    }
+    if tool == EditTool::Slip { Cursor::Slip } else { Cursor::Normal }
+}
+
+/// Zoom factor of one wheel event. Notched wheels step by 1.2 per notch; smooth wheels zoom in
+/// proportion to the delta.
+pub fn wheel_zoom_factor(delta_y: f64, smooth: bool) -> f64 {
+    if delta_y == 0.0 {
+        return 1.0;
+    }
+    if !smooth {
+        return if delta_y > 0.0 { 1.2 } else { 1.0 / 1.2 };
+    }
+    1.2f64.powf(delta_y.clamp(-1.0, 1.0) * 7.0)
+}
+
+/// Scroll distance in pixels of one wheel event (notched: ~3 rows per notch; smooth: proportional).
+pub fn wheel_scroll_pixels(delta: f64, smooth: bool, pixels_per_notch: f64) -> f64 {
+    if delta == 0.0 {
+        return 0.0;
+    }
+    if !smooth {
+        return if delta > 0.0 { -1.0 } else { 1.0 } * pixels_per_notch;
+    }
+    -delta * pixels_per_notch * 7.0
+}
+
+/// One Windows precision-touchpad wheel piece, in JUCE's units (0.5 x 120 / 256 of a notch).
+pub const WINDOWS_WHEEL_NOTCH: f64 = 60.0 / 256.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelDelta {
+    pub x: f64,
+    pub y: f64,
+    pub smooth: bool,
+}
+
+/// A sub-notch Windows wheel piece becomes a smooth delta of the same size (one notch = 1/7 in the
+/// smooth formulas), so a pinch zooms as far as the fingers move. Notched wheels are unchanged.
+pub fn normalise_wheel(delta_x: f64, delta_y: f64, smooth: bool, windows: bool) -> WheelDelta {
+    let piece = |d: f64| d != 0.0 && d.abs() < 0.75 * WINDOWS_WHEEL_NOTCH;
+    if smooth || !windows || !(piece(delta_x) || piece(delta_y)) {
+        return WheelDelta { x: delta_x, y: delta_y, smooth };
+    }
+    WheelDelta { x: delta_x / WINDOWS_WHEEL_NOTCH / 7.0, y: delta_y / WINDOWS_WHEEL_NOTCH / 7.0, smooth: true }
+}
+
+/// +1 = a notch to the right, -1 to the left, 0 = not a horizontal wheel's notch.
+pub fn horizontal_wheel_notch(delta_x: f64, _delta_y: f64, smooth: bool, shift: bool) -> i32 {
+    if smooth || shift || _delta_y != 0.0 || delta_x == 0.0 {
+        return 0;
+    }
+    if delta_x < 0.0 { 1 } else { -1 }
+}
+
+/// A notch of the horizontal wheel moves the view this many beats, whatever the zoom.
+pub const HORIZONTAL_WHEEL_BEATS: f64 = 1.5;
+
+/// The zoom factor of one trackpad pinch event, limited so one event never jumps more than x2.
+pub fn pinch_zoom_factor(scale: f64) -> f64 {
+    if !(scale > 0.0) || !scale.is_finite() {
+        return 1.0;
+    }
+    scale.clamp(0.5, 2.0)
+}
+
+/// The Piano roll's zoom-wheel level for a key height (level 1 = [`MIN_KEY_HEIGHT`] px, +2 px each).
+pub fn zoom_level(key_height: i32) -> i32 {
+    let h = key_height.clamp(MIN_KEY_HEIGHT, MAX_KEY_HEIGHT);
+    (h - MIN_KEY_HEIGHT) / 2 + 1
+}
+
+/// The key the zoom wheel zooms around: the middle of `keys_in_view`, or the middle of the view
+/// (`top`..`bottom`) when it shows no notes.
+pub fn zoom_wheel_anchor(keys_in_view: &[i32], top: i32, bottom: i32) -> i32 {
+    let (mut lo, mut hi) = (128, -1);
+    for &key in keys_in_view {
+        lo = lo.min(key);
+        hi = hi.max(key);
+    }
+    if hi < 0 { (top + bottom) / 2 } else { (lo + hi) / 2 }
+}
+
+/// A scalar value that glides towards its target (smooth wheel scrolling): the C++
+/// `gesture::Glide` ([`Glide`] above glides views).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScalarGlide {
+    pub current: f64,
+    pub target: f64,
+}
+
+impl ScalarGlide {
+    pub fn jump_to(&mut self, v: f64) {
+        self.current = v;
+        self.target = v;
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.current != self.target
+    }
+
+    /// One 60 Hz frame: covers ~45% of the remaining distance, snaps the last half pixel.
+    pub fn step(&mut self) -> f64 {
+        self.step_with(0.45, 0.5)
+    }
+
+    pub fn step_with(&mut self, fraction: f64, settle: f64) -> f64 {
+        self.current += (self.target - self.current) * fraction;
+        if (self.target - self.current).abs() < settle {
+            self.current = self.target;
+        }
+        self.current
     }
 }
 
@@ -722,6 +1054,139 @@ mod tests {
         let new = 2.0;
         let scroll = scroll_for(100.0, old, new, 200.0);
         assert!((scroll + 200.0 / new - (100.0 + 200.0 / old)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gesture_left_press_actions_match_cpp_test() {
+        // EditorGestureTests.inc gesture_left_press_actions
+        let none = Mods::default();
+        let shift = Mods { shift: true, ..Default::default() };
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        let alt = Mods { alt: true, ..Default::default() };
+        let alt_shift = Mods { shift: true, alt: true, ..Default::default() };
+        let ctrl_shift = Mods { shift: true, ctrl: true, ..Default::default() };
+
+        // Pencil: draws on empty space, moves bodies, resizes edges, Shift copies, Alt is only "no snap"
+        assert_eq!(left_action(EditTool::Pencil, Target::Empty, none, false), Action::Create);
+        assert_eq!(left_action(EditTool::Pencil, Target::Empty, alt, false), Action::Create);
+        assert_eq!(left_action(EditTool::Pencil, Target::Item, none, false), Action::Move);
+        assert_eq!(left_action(EditTool::Pencil, Target::Item, shift, false), Action::CopyMove);
+        assert_eq!(left_action(EditTool::Pencil, Target::RightEdge, shift, false), Action::ResizeRight);
+        assert_eq!(left_action(EditTool::Pencil, Target::LeftEdge, none, false), Action::ResizeLeft);
+        // every tool: Ctrl selects
+        for tool in [EditTool::Pencil, EditTool::Brush, EditTool::Eraser, EditTool::Knife, EditTool::Zoom] {
+            assert_eq!(left_action(tool, Target::Item, ctrl, false), Action::BoxSelect, "{tool:?}");
+            assert_eq!(left_action(tool, Target::Item, ctrl, true), Action::BoxSelect, "{tool:?}");
+            assert_eq!(left_action(tool, Target::Item, ctrl_shift, true), Action::ToggleSelect, "{tool:?}");
+            assert_eq!(left_action(tool, Target::Empty, ctrl, true), Action::BoxSelect, "{tool:?}");
+        }
+        // the Playlist's Shift on empty space: the Draw tool paints, the Slice tool slices, no box
+        assert_eq!(left_action(EditTool::Pencil, Target::Empty, shift, true), Action::Paint);
+        assert_eq!(left_action(EditTool::Knife, Target::Empty, shift, true), Action::Slice);
+        assert_eq!(left_action(EditTool::Eraser, Target::Empty, shift, true), Action::BoxSelect);
+        // Shift on empty space selects, except with the Brush (monophonic paint)
+        assert_eq!(left_action(EditTool::Pencil, Target::Empty, shift, false), Action::BoxSelect);
+        assert_eq!(left_action(EditTool::Brush, Target::Empty, shift, false), Action::Paint);
+        // the other tools
+        assert_eq!(left_action(EditTool::Eraser, Target::Item, none, false), Action::Erase);
+        assert_eq!(left_action(EditTool::Mute, Target::Empty, none, false), Action::ToggleMute);
+        assert_eq!(left_action(EditTool::Knife, Target::Item, none, true), Action::Slice);
+        assert_eq!(left_action(EditTool::Lasso, Target::Item, none, false), Action::BoxSelect);
+        assert_eq!(left_action(EditTool::Listen, Target::Empty, none, true), Action::Listen);
+        assert_eq!(left_action(EditTool::Slip, Target::Item, none, true), Action::SlipContent);
+        assert_eq!(left_action(EditTool::Slip, Target::Empty, none, true), Action::None);
+        // Playlist extras
+        assert_eq!(left_action(EditTool::Pencil, Target::Item, alt_shift, true), Action::SlipContent);
+        assert_eq!(left_action(EditTool::Pencil, Target::Item, alt_shift, false), Action::CopyMove);
+        assert_eq!(left_action(EditTool::Pencil, Target::FadeHandle, none, true), Action::Fade);
+        assert_eq!(left_action(EditTool::Pencil, Target::AutoPoint, none, true), Action::MovePoint);
+        assert_eq!(left_action(EditTool::Brush, Target::AutoCurve, none, true), Action::AddPoint);
+        assert_eq!(left_action(EditTool::Pencil, Target::AutoCurve, shift, true), Action::CopyMove);
+        assert_eq!(left_action(EditTool::Pencil, Target::AutoPoint, alt, true), Action::MovePoint);
+        assert_eq!(left_action(EditTool::Pencil, Target::AutoTension, none, true), Action::BendSegment);
+        assert_eq!(left_action(EditTool::Eraser, Target::ClipMenu, none, true), Action::OpenMenu);
+        // the LYNX extra: the Select tool resizes from its edges only while it is on
+        assert!(!select_tool_resizes());
+        assert_eq!(left_action(EditTool::Lasso, Target::RightEdge, none, false), Action::BoxSelect);
+        set_select_tool_resizes(true);
+        assert_eq!(left_action(EditTool::Lasso, Target::RightEdge, none, false), Action::ResizeRight);
+        assert_eq!(left_action(EditTool::Lasso, Target::LeftEdge, none, false), Action::ResizeLeft);
+        assert_eq!(left_action(EditTool::Lasso, Target::RightEdge, shift, false), Action::BoxSelect);
+        set_select_tool_resizes(false);
+    }
+
+    #[test]
+    fn gesture_cursors_match_cpp_test() {
+        // EditorGestureTests.inc gesture_cursors (zones themselves live in lynx-platform's zone_at)
+        assert_eq!(cursor_for(Action::Create, EditTool::Pencil), Cursor::Draw);
+        assert_eq!(cursor_for(Action::Paint, EditTool::Brush), Cursor::Paint);
+        assert_eq!(cursor_for(Action::Move, EditTool::Pencil), Cursor::Move);
+        assert_eq!(cursor_for(Action::CopyMove, EditTool::Pencil), Cursor::Copy);
+        assert_eq!(cursor_for(Action::ResizeLeft, EditTool::Pencil), Cursor::ResizeH);
+        assert_eq!(cursor_for(Action::ResizeRight, EditTool::Pencil), Cursor::ResizeH);
+        assert_eq!(cursor_for(Action::Erase, EditTool::Eraser), Cursor::Erase);
+        assert_eq!(cursor_for(Action::Slice, EditTool::Knife), Cursor::Slice);
+        assert_eq!(cursor_for(Action::BoxSelect, EditTool::Lasso), Cursor::Select);
+        assert_eq!(cursor_for(Action::None, EditTool::Slip), Cursor::Slip);
+        assert_eq!(cursor_for(Action::None, EditTool::Pencil), Cursor::Normal);
+        // the same press always shows the cursor of what it will do
+        use lynx_platform::playlist_view::{zone_at, EdgeRules};
+        let at = |x: f64| cursor_for(left_action(EditTool::Pencil, target_for(zone_at(x, 100.0, 200.0, EdgeRules::default())), Mods::default(), false), EditTool::Pencil);
+        assert_eq!(at(195.0), Cursor::ResizeH);
+        assert_eq!(at(150.0), Cursor::Move);
+        assert_eq!(at(250.0), Cursor::Draw);
+    }
+
+    #[test]
+    fn gesture_view_maths_match_cpp_test() {
+        // EditorGestureTests.inc gesture_view_maths (the wheel/pinch/glide parts; zoomAnchored is scroll_for)
+        assert_eq!(wheel_zoom_factor(0.14, false), 1.2);
+        assert!((wheel_zoom_factor(-0.5, false) - 1.0 / 1.2).abs() < 1e-12);
+        assert_eq!(wheel_zoom_factor(0.0, true), 1.0);
+        assert!(wheel_zoom_factor(0.02, true) > 1.0 && wheel_zoom_factor(0.02, true) < 1.2);
+        assert_eq!(wheel_scroll_pixels(0.14, false, 42.0), -42.0);
+        assert_eq!(wheel_scroll_pixels(-0.6, false, 42.0), 42.0);
+        assert!(wheel_scroll_pixels(0.01, true, 42.0) < 0.0 && wheel_scroll_pixels(0.01, true, 42.0) > -42.0);
+        assert_eq!(wheel_scroll_pixels(0.0, true, 42.0), 0.0);
+
+        // Windows precision-touchpad pieces become smooth deltas; a real notch is unchanged
+        let piece = normalise_wheel(0.1, 0.0, false, true);
+        assert!(piece.smooth && (piece.x - 0.1 / WINDOWS_WHEEL_NOTCH / 7.0).abs() < 1e-12);
+        assert_eq!(normalise_wheel(1.0, 0.0, false, true), WheelDelta { x: 1.0, y: 0.0, smooth: false });
+        assert_eq!(normalise_wheel(0.1, 0.0, true, true), WheelDelta { x: 0.1, y: 0.0, smooth: true });
+        assert_eq!(normalise_wheel(0.1, 0.0, false, false), WheelDelta { x: 0.1, y: 0.0, smooth: false });
+
+        assert_eq!(horizontal_wheel_notch(-1.0, 0.0, false, false), 1);
+        assert_eq!(horizontal_wheel_notch(1.0, 0.0, false, false), -1);
+        assert_eq!(horizontal_wheel_notch(-1.0, 0.5, false, false), 0);
+        assert_eq!(horizontal_wheel_notch(-1.0, 0.0, true, false), 0);
+        assert_eq!(horizontal_wheel_notch(-1.0, 0.0, false, true), 0);
+        assert_eq!(pinch_zoom_factor(1.3), 1.3);
+        assert_eq!(pinch_zoom_factor(5.0), 2.0);
+        assert_eq!(pinch_zoom_factor(0.1), 0.5);
+        assert_eq!(pinch_zoom_factor(0.0), 1.0);
+        assert_eq!(pinch_zoom_factor(f64::NAN), 1.0);
+
+        assert_eq!(zoom_level(6), 1);
+        assert_eq!(zoom_level(18), 7);
+        assert_eq!(zoom_level(116), 56);
+        assert_eq!(zoom_level(1000), 56);
+        assert_eq!(zoom_wheel_anchor(&[60, 72, 65], 40, 80), 66); // middle of the notes in view
+        assert_eq!(zoom_wheel_anchor(&[], 40, 80), 60); // no notes: middle of the view
+
+        // the glide reaches its target in a few frames and stops exactly there
+        let mut glide = ScalarGlide::default();
+        glide.jump_to(0.0);
+        glide.target = 300.0;
+        let mut frames = 0;
+        while glide.is_moving() && frames < 100 {
+            let before = glide.current;
+            glide.step();
+            assert!(glide.current > before && glide.current <= 300.0);
+            frames += 1;
+        }
+        assert_eq!(glide.current, 300.0);
+        assert!(frames > 3 && frames < 20);
     }
 
     #[test]

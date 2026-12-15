@@ -1,7 +1,7 @@
 //! FL Studio's own saved state written from LYNX slot parameters.
 //! Port of `src/core/FlStateWrite.h` (pure logic, no JUCE).
 
-use crate::fl_exact::{fldyn, flmb, flshape, stereofx};
+use crate::fl_exact::{fldyn, flmb, flshape, peqfl, stereofx};
 
 fn put_i32(d: &mut Vec<u8>, at: usize, v: i32) {
     if d.len() < at + 4 {
@@ -72,10 +72,41 @@ pub fn multiband(params: &[f32]) -> Vec<u8> {
     d
 }
 
+/// Fruity Parametric EQ 2: a fresh FL instance's state (`base`, version 8, 354 bytes) with the 36 controls at
+/// 0x04, HQ / design at 0x124, FFT quality (0x135), cross-fade (0x139), the linear-phase and external-HQ bits of
+/// 0x13D and the band mask at 0x13E. The A/B copy (0x94) and the display settings stay as `base` has them.
+pub fn parametric_eq2(params: &[f32], mut base: Vec<u8>) -> Vec<u8> {
+    if base.len() < 0x142 {
+        base.resize(0x142, 0);
+    }
+    let s = peqfl::from_params(params);
+    for b in 0..7 {
+        put_i32(&mut base, 4 + 4 * b, s.gain[b]);
+        put_i32(&mut base, 4 + 4 * (7 + b), s.freq[b]);
+        put_i32(&mut base, 4 + 4 * (14 + b), s.width[b]);
+        put_i32(&mut base, 4 + 4 * (21 + b), s.kind[b]);
+        put_i32(&mut base, 4 + 4 * (28 + b), s.order[b]);
+    }
+    put_i32(&mut base, 4 + 4 * 35, s.main);
+    let hq = s.processing != peqfl::Processing::Plain;
+    put_i32(&mut base, 0x124, i32::from(hq) | if s.processing == peqfl::Processing::HqAlternative { 2 } else { 0 });
+    put_i32(&mut base, 0x135, s.linear_quality);
+    put_i32(&mut base, 0x139, s.linear_fade);
+    base[0x13D] = (base[0x13D] & !3u8)
+        | u8::from(s.linear_phase)
+        | if s.processing == peqfl::Processing::HqExternal { 2 } else { 0 };
+    let mask = base[0x13E] as u32
+        | (base[0x13F] as u32) << 8
+        | (base[0x140] as u32) << 16
+        | (base[0x141] as u32) << 24;
+    put_i32(&mut base, 0x13E, ((mask & !0x7F) | (s.mask & 0x7F)) as i32);
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fl_exact::{fldyn, flmb, flshape, stereofx};
+    use crate::fl_exact::{fldyn, flmb, flshape, peqfl, stereofx};
 
     // Derived from tests/FlStateWrite184aTests.inc (simple184a_flstate_soft_clipper_enhancer)
     #[test]
@@ -184,5 +215,76 @@ mod tests {
             assert_eq!(back.version, 0);
             assert_eq!(back.c, s.c);
         }
+    }
+
+    // Derived from tests/MasterLooks189kTests.inc (simple189k_peq2_writer_round_trip), with a synthetic base
+    // (the C++ test's default state comes from FlpExport, outside this crate).
+    #[test]
+    fn simple189k_peq2_writer_round_trip() {
+        let mut base = vec![0u8; 354];
+        base[0..4].copy_from_slice(&8i32.to_le_bytes()); // a fresh instance's version
+        base[0x94] = 0xA7; // the A/B copy: not written
+        base[0x130] = 0x5C; // display settings: not written
+        base[0x13E..0x142].copy_from_slice(&0x8000_0055u32.to_le_bytes()); // mask: only its low 7 bits change
+
+        let mut s = peqfl::Settings::default();
+        for b in 0..7 {
+            s.gain[b] = -1800 + 517 * b as i32;
+            s.freq[b] = 3000 + 9000 * b as i32;
+            s.width[b] = 65536 - 8000 * b as i32;
+            s.kind[b] = b as i32 % 8;
+            s.order[b] = b as i32 - 3;
+        }
+        s.main = -1234;
+        s.mask = 0x55;
+        for proc in [
+            peqfl::Processing::Plain,
+            peqfl::Processing::Hq,
+            peqfl::Processing::HqExternal,
+            peqfl::Processing::HqAlternative,
+        ] {
+            for lin in [false, true] {
+                s.processing = proc;
+                s.linear_phase = lin;
+                s.linear_quality = if lin { 5 } else { 2 };
+                s.linear_fade = if lin { 3 } else { 0 };
+                let mut p = vec![0.0f32; 48];
+                peqfl::to_params(&s, &mut p);
+                let d = parametric_eq2(&p, base.clone());
+                assert_eq!(d.len(), base.len());
+                assert_eq!(d[0x94], 0xA7);
+                assert_eq!(d[0x130], 0x5C);
+                let back = peqfl::parse_peq2(&d).expect("parse peq2");
+                assert_eq!(back.gain, s.gain);
+                assert_eq!(back.freq, s.freq);
+                assert_eq!(back.width, s.width);
+                assert_eq!(back.kind, s.kind);
+                assert_eq!(back.order, s.order);
+                assert_eq!(back.main, s.main);
+                assert_eq!(back.mask, s.mask);
+                assert_eq!(back.processing, s.processing);
+                assert_eq!(back.linear_phase, s.linear_phase);
+                assert_eq!(back.linear_quality, s.linear_quality);
+                assert_eq!(back.linear_fade, s.linear_fade);
+            }
+        }
+    }
+
+    // Derived from ParametricEqFl.cpp lawOf: 0.5 is PEQ 2, 1 PEQ 1, anything else LYNX's.
+    #[test]
+    fn peq_law_of_and_from_params() {
+        let mut p = vec![0.0f32; 48];
+        assert_eq!(peqfl::law_of(&p), peqfl::Law::Lynx);
+        p[peqfl::LAW_PARAM] = 0.5;
+        assert_eq!(peqfl::law_of(&p), peqfl::Law::Peq2);
+        p[peqfl::LAW_PARAM] = 1.0;
+        assert_eq!(peqfl::law_of(&p), peqfl::Law::Peq1);
+        p[peqfl::PROCESSING_PARAM] = 1.0;
+        p[peqfl::MASK_PARAM] = 1.0;
+        let s = peqfl::from_params(&p);
+        assert_eq!(s.law, peqfl::Law::Peq1);
+        assert_eq!(s.processing, peqfl::Processing::HqAlternative);
+        assert_eq!(s.mask, 0x7F);
+        assert!(s.order.iter().all(|&o| o == 0));
     }
 }

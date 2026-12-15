@@ -497,6 +497,12 @@ const DBANK_CONTROLS: usize = 16;
 const DBANK_STATE_CONTROLS: usize = 133;
 const DBANK_AUTOMATABLE: usize = 131;
 
+/// `StateParams.cpp` `bankControl`: bank `bank`'s (0…7) control name, e.g.
+/// `bank_control(0, "Time")` = `"B1 Time"`.
+pub fn bank_control(bank: i32, control: &str) -> String {
+    format!("B{} {control}", bank + 1)
+}
+
 fn dbank_control_of(index: usize) -> Option<usize> {
     if index >= DBANK_PER_BANK * DBANK_BANKS {
         return None;

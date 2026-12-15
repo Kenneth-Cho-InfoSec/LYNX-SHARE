@@ -21,6 +21,18 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
   would deliver) and the C++ entry's multiple-instances-allowed behaviour (no lock file);
 - unknown flags are ignored, like the C++ entry's `args.contains (...)` checks.
 
+### Sample paths (`project_safety`, `src/core/ProjectSafety.cpp` + `src/core/MissingFiles.cpp`)
+
+- `referenced_samples` (every user sample once each, by path key, in project order: channel
+  sample kinds, zones except FL Keys, stand-ins, freeze stems, the Video Player's video from its
+  plugin state via `lynx-core-j`, Patcher graphs at any depth, video tracks, mixer effects and
+  their branches), `package_plan` (each file -> `samples/<name>`, names uniquified
+  case-insensitively), `resolve_project_samples` (relative paths are rooted at the project folder;
+  missing files are searched in the folder, `samples`, `Samples`, `Audio`, `Audio/Recorded`),
+  `apply_relocations` and `path_file_name` from `MissingFiles.cpp`, and `RECORDED_SUBFOLDER`;
+- `files_in_command_line` now keeps a lone first token, matching the C++ (the macOS command-line
+  string carries no program name).
+
 ### Native project (`project_file.rs`, `src/engine/ProjectFile.cpp`)
 
 - the versioned JSON document: `format` (`lynx-project`, and the older `daw-project`),
@@ -181,7 +193,7 @@ The application entry point: `src/Main.cpp` (`LynxApplication`) without the GUI.
 Project import through `lynx-formats`: `.lynx` (the subset above), `.flm`, `.flp`, `.als`,
 `.dawproject`, `.blx`, `.lmms` / `.mmp` / `.mmpz`, `.mod` / `.xm` / `.s3m` / `.it`.
 
-Tests: `cargo test -p lynx-app` -> 58 tests (argument parsing, help/version text, mode
+Tests: `cargo test -p lynx-app` -> 75 tests (argument parsing, help/version text, mode
 dispatch, test profile/test mode, remote-control and event-test flags, hidden-flag recognition,
 updater/live dispatch and live-session state, paths/package/device reports, `.lynx` core round
 trip, sampler/synth/envelopes/LFOs, effects and sends, automation lanes, arrangements/sections/
@@ -194,7 +206,8 @@ headless imports of an FLM project written by `flm_export::export_flm` and a nat
 project, import errors, RackDoc/bus-head/Misc-level round trips, the C++ playlist-version and
 clip-note rows, the C++ clip-grid shape, ALSA enumeration parsers, a real remote-control
 handshake + status over the loopback socket with its discovery record, crash-handler install
-into a temp folder, and the updater's result file).
+into a temp folder, and the updater's result file; the sample-path package plan / resolve and
+the C++ command-line file cases from `tests/SafetyTests118.inc`).
 
 ## Remaining
 

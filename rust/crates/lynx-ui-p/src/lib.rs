@@ -8,9 +8,11 @@
 //! alignment is in `lynx-engine-i`. This crate uses those instead of porting them again.
 
 pub mod adr_align;
+pub mod adr_comp_strip;
 pub mod adr_cycle;
 pub mod adr_engine;
 pub mod adr_panel;
+pub mod adr_takes;
 pub mod video_editor_ui;
 pub mod video_export;
 pub mod video_ffmpeg;

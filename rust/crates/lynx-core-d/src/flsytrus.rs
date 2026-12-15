@@ -1469,12 +1469,18 @@ pub fn default_keyboard_controller() -> Vec<u8> {
 
 pub fn write_keyboard_controller(data: &KeyboardControllerData, state: &mut Vec<u8>) {
     if parse_keyboard_controller(state).is_none() {
-        *state = default_keyboard_controller();
+        // FL's fresh block: version 3, smoothing 32 for attack and release
+        *state = vec![0u8; 554];
+        state[0..4].copy_from_slice(&3u32.to_le_bytes());
+        state[4..8].copy_from_slice(&32i32.to_le_bytes());
+        state[8..12].copy_from_slice(&32i32.to_le_bytes());
     }
     for i in 0..132 {
-        state[12 + 4 * i..12 + 4 * i + 4].copy_from_slice(&data.keys[i].to_le_bytes());
+        let v = if data.keys[i].is_finite() { data.keys[i].clamp(0.0, 1.0) } else { 0.0 };
+        state[12 + 4 * i..12 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
-    state[548..552].copy_from_slice(&data.note_off_value.to_le_bytes());
+    let off = if data.note_off_value.is_finite() { data.note_off_value.clamp(0.0, 1.0) } else { 0.0 };
+    state[548..552].copy_from_slice(&off.to_le_bytes());
     state[552] = if data.auto_release { 1 } else { 0 };
 }
 
@@ -1501,6 +1507,57 @@ mod tests {
             v.extend_from_slice(&empty_env());
         }
         v
+    }
+
+    fn harmor_part() -> Vec<u8> {
+        let mut part = Vec::new();
+        for _ in 0..385 {
+            part.extend_from_slice(&0i32.to_le_bytes());
+        }
+        let set = |part: &mut Vec<u8>, i: usize, v: i32| part[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        set(&mut part, 40, 10000);
+        set(&mut part, 41, 1);
+        set(&mut part, 11, 1000);
+        set(&mut part, 12, 1000);
+        part.extend_from_slice(&[0u8; 0x30]);
+        part.extend_from_slice(&[0u8; 0x4B]);
+        part
+    }
+
+    // An old Sytrus state (v1-v4): raw body, the 0xE7 operator block and the i32 info-text length.
+    // The main block shrinks before v1/v2, and only v>2 has the extra word and EQ bytes.
+    fn sytrus_layout_state(version: u32) -> Vec<u8> {
+        let v = version as i32;
+        let main_size = 962 - if v < 1 { 9 } else { 0 } - if v < 2 { 162 } else { 0 };
+        let mut body = vec![0u8; main_size];
+        body[0..4].copy_from_slice(&128i32.to_le_bytes()); // main gain
+        if v > 3 {
+            body.extend_from_slice(&0i32.to_le_bytes());
+        }
+        body.extend_from_slice(&[0u8; 3 * 23]);
+        if v > 2 {
+            body.extend_from_slice(&0i32.to_le_bytes());
+            body.extend_from_slice(&[0u8; 3 * 4 * 3]);
+        }
+        body.extend_from_slice(&0i32.to_le_bytes()); // v<0x17: info text length
+        for u in 0..10 {
+            for _ in 0..10 {
+                body.extend_from_slice(&0i32.to_le_bytes());
+            }
+            if u < 6 {
+                body.extend_from_slice(&[0u8; 0xE7]); // the old operator block
+            } else if u < 9 {
+                body.extend_from_slice(&[0u8; 0x29]);
+                body.extend_from_slice(&empty_env());
+            }
+            let nart = if u < 6 { 6 } else if u < 9 { 8 } else { 2 };
+            for _ in 0..nart {
+                body.extend_from_slice(&articulator());
+            }
+        }
+        let mut blob = version.to_le_bytes().to_vec(); // v<5: the body is not zlib
+        blob.extend_from_slice(&body);
+        blob
     }
 
     fn sytrus_state() -> Vec<u8> {
@@ -1601,5 +1658,120 @@ mod tests {
         edited.keys[10] = 0.25;
         write_keyboard_controller(&edited, &mut st);
         assert_eq!(parse_keyboard_controller(&st).unwrap().keys[10], 0.25);
+    }
+
+    // Derived from FlSytrus.cpp parseKeyboardController / writeKeyboardController.
+    #[test]
+    fn keyboard_controller_clamps_and_writes_fls_fresh_block() {
+        assert!(parse_keyboard_controller(&[]).is_none());
+        let mut old = default_keyboard_controller();
+        old[0..4].copy_from_slice(&1u32.to_le_bytes()); // v0/v1 have another layout
+        assert!(parse_keyboard_controller(&old).is_none());
+
+        let mut d = default_keyboard_controller();
+        d[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        d[16..20].copy_from_slice(&(-2.0f32).to_le_bytes());
+        d[20..24].copy_from_slice(&3.0f32.to_le_bytes());
+        d[548..552].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        d[552] = 2;
+        let p = parse_keyboard_controller(&d).unwrap();
+        assert_eq!((p.keys[0], p.keys[1], p.keys[2]), (0.0, 0.0, 1.0)); // non-finite -> 0, clamped
+        assert_eq!(p.note_off_value, 0.0);
+        assert!(p.auto_release);
+
+        let mut fresh = vec![9u8; 3];
+        write_keyboard_controller(&p, &mut fresh);
+        assert_eq!(fresh.len(), 554); // FL's fresh block is one byte longer
+        assert_eq!(u32::from_le_bytes(fresh[0..4].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(fresh[4..8].try_into().unwrap()), 32);
+        assert_eq!(i32::from_le_bytes(fresh[8..12].try_into().unwrap()), 32);
+
+        let mut valid = default_keyboard_controller();
+        write_keyboard_controller(&p, &mut valid);
+        assert_eq!(valid.len(), 553); // a readable block keeps its length
+    }
+
+    // Derived from FlSytrus.cpp Harmor's version word: a high word is dropped, then 11…32 is accepted,
+    // and a mask without part 0 reads nothing.
+    #[test]
+    fn harmor_version_word_and_range() {
+        let part = harmor_part();
+        let make = |version: u32| {
+            let mut state = version.to_le_bytes().to_vec();
+            state.extend_from_slice(&1i32.to_le_bytes()); // mask: part 0
+            state.extend_from_slice(&(part.len() as i32).to_le_bytes());
+            state.extend_from_slice(&part);
+            state
+        };
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        assert!(synth_from_harmor(&make(11), &mut s, &mut g));
+        assert!(synth_from_harmor(&make(0x000B_0000), &mut s, &mut g)); // the high word is dropped
+        assert!(!synth_from_harmor(&make(10), &mut s, &mut g));
+        assert!(!synth_from_harmor(&make(33), &mut s, &mut g));
+        let mut no_part = make(11);
+        no_part[4..8].copy_from_slice(&4i32.to_le_bytes()); // only the globals mask
+        assert!(!synth_from_harmor(&no_part, &mut s, &mut g));
+    }
+
+    // Two Harmor parts (mask 3): both reach the oscillators.
+    #[test]
+    fn harmor_two_parts_both_sound() {
+        let part = harmor_part();
+        let mut state = 11u32.to_le_bytes().to_vec();
+        state.extend_from_slice(&3i32.to_le_bytes());
+        for _ in 0..2 {
+            state.extend_from_slice(&(part.len() as i32).to_le_bytes());
+            state.extend_from_slice(&part);
+        }
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        assert!(synth_from_harmor(&state, &mut s, &mut g));
+        assert!(s.osc[0].level > 0.0 && s.osc[1].level > 0.0);
+        assert!(!synth_from_harmor(&state[..state.len() - 1], &mut s, &mut g));
+    }
+
+    // Old Sytrus states (v1-v4) are read, and a cut one is not.
+    #[test]
+    fn sytrus_old_layout_reads() {
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        for version in [1u32, 2, 3, 4] {
+            let blob = sytrus_layout_state(version);
+            assert!(synth_from_sytrus(&blob, 120.0, &mut s, &mut g), "sytrus v{version}");
+            assert!(!synth_from_sytrus(&blob[..blob.len() - 1], 120.0, &mut s, &mut g), "cut v{version}");
+        }
+    }
+
+    // Harmor globals (mask 4): the main pitch and A/B mix come from the 53-word block.
+    #[test]
+    fn harmor_globals_mask() {
+        let part = harmor_part();
+        let mut state = 11u32.to_le_bytes().to_vec();
+        state.extend_from_slice(&5i32.to_le_bytes()); // part 0 + globals
+        state.extend_from_slice(&(part.len() as i32).to_le_bytes());
+        state.extend_from_slice(&part);
+        let mut g = [0i32; 53];
+        g[10] = 1000; // A/B mix
+        g[14] = 1200; // main pitch: +12 semitones
+        for v in g {
+            state.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut s = SynthSettings::default();
+        let mut gain = 0.0;
+        assert!(synth_from_harmor(&state, &mut s, &mut gain));
+        assert_eq!(s.osc[0].octave, 1);
+        assert_eq!(s.osc[0].semitones, 0);
+    }
+
+    // The reader must reject a cut state, not index past it.
+    #[test]
+    fn sytrus_truncated_states_are_rejected() {
+        let blob = sytrus_state();
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        for n in [0, 4, 8, blob.len() / 2] {
+            assert!(!synth_from_sytrus(&blob[..n], 120.0, &mut s, &mut g), "prefix {n}");
+        }
     }
 }

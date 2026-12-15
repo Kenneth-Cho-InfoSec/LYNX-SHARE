@@ -395,4 +395,136 @@ mod tests {
         assert_eq!(parsed.regions[1].get("sample", ""), "from inc.wav");
         assert_eq!(parsed.regions[1].get("key", ""), "c4");
     }
+
+    #[test]
+    fn note_number_edge_cases_follow_the_cpp() {
+        // toInt reads the leading integer and ignores the rest.
+        assert_eq!(note_number(" 60abc"), 60);
+        assert_eq!(note_number("60 61"), 60);
+        assert_eq!(note_number("c4x"), 60);
+        // '+' is not a numeric start in the C++ (only a digit or '-').
+        assert_eq!(note_number("+60"), -1);
+        // a letter needs an octave, and only a-g are notes.
+        assert_eq!(note_number("c"), -1);
+        assert_eq!(note_number("b"), -1);
+        assert_eq!(note_number("h4"), -1);
+        // a flat needs a following '-' or digit, and shifts the note down.
+        assert_eq!(note_number("cb4"), 59);
+        assert_eq!(note_number("ab4"), 68);
+        assert_eq!(note_number("db-1"), 1);
+        assert_eq!(note_number("  C#4 "), 61);
+        assert_eq!(note_number("x4"), -1);
+    }
+
+    #[test]
+    fn globals_masters_groups_and_regions_merge_in_order() {
+        // opcodes before any header are global ...
+        let parsed = parse("amp=1\n<region> r=1\n", None);
+        assert_eq!(parsed.regions[0].get("amp", ""), "1");
+        // ... and a later <global> clears them.
+        let parsed = parse(concat!(
+            "amp=1\n",
+            "<global> g=1 shared=g\n",
+            "<master> m=1 shared=m\n",
+            "<group> gr=1 shared=gr\n",
+            "<region> r=1 shared=r\n",
+            "<region> second=1\n",
+        ), None);
+        assert_eq!(parsed.regions.len(), 2);
+        let r0 = &parsed.regions[0];
+        assert_eq!(r0.get("amp", ""), "");
+        for (k, v) in [("g", "1"), ("m", "1"), ("gr", "1"), ("r", "1"), ("shared", "r")] {
+            assert_eq!(r0.get(k, ""), v, "{k}");
+        }
+        // a group stays in force for later regions; the region map is cleared per region
+        let r1 = &parsed.regions[1];
+        for (k, v) in [("g", "1"), ("m", "1"), ("gr", "1"), ("shared", "gr"), ("second", "1")] {
+            assert_eq!(r1.get(k, ""), v, "{k}");
+        }
+        assert_eq!(r1.get("r", ""), "");
+    }
+
+    #[test]
+    fn values_keep_spaces_until_the_next_opcode_or_header() {
+        let parsed = parse("<region> sample=my kick.wav key=36 <group> gx=1\n", None);
+        assert_eq!(parsed.regions.len(), 1);
+        assert_eq!(parsed.regions[0].get("sample", ""), "my kick.wav");
+        assert_eq!(parsed.regions[0].get("key", ""), "36");
+        // the inline header ends the region and starts the group
+        assert_eq!(parsed.regions[0].get("gx", ""), "");
+        // keys are lowercased, both sides trimmed; a value keeps "  =x" (no name before '=')
+        let parsed = parse("<REGION> KEY = 60  =x pan=-1\n", None);
+        assert_eq!(parsed.regions[0].get("key", ""), "60  =x");
+        assert_eq!(parsed.regions[0].get("pan", ""), "-1");
+        // an opcode with an empty key is skipped
+        let parsed = parse("<region> =x pan=-1\n", None);
+        assert_eq!(parsed.regions[0].get("pan", ""), "-1");
+        assert_eq!(parsed.regions[0].opcodes.len(), 1);
+    }
+
+    #[test]
+    fn control_copies_only_the_three_region_keys() {
+        let parsed = parse(concat!(
+            "<control> default_path=s/ note_offset=2 octave_offset=-1 other=9\n",
+            "<region> key=60\n",
+        ), None);
+        assert_eq!(parsed.control.get("other").map(String::as_str), Some("9"));
+        let r = &parsed.regions[0];
+        assert_eq!(r.get("__default_path", ""), "s/");
+        assert_eq!(r.get("__note_offset", ""), "2");
+        assert_eq!(r.get("__octave_offset", ""), "-1");
+        assert_eq!(r.get("__other", ""), "");
+    }
+
+    #[test]
+    fn comments_defines_and_includes_expand_like_the_cpp() {
+        let read = |p: &str| -> Option<String> {
+            match p {
+                "i.sfz" => Some("<region> sample=inc.wav key=$INC\n".to_string()),
+                _ => None,
+            }
+        };
+        let parsed = parse(concat!(
+            "#define $AB 12\n",
+            "#define $A 3\n",
+            "#define $INC c4\n",
+            "<region> key=$AB // $A after a line comment\n",
+            "pan=$A /* block\ncomment */ tune=$A\n",
+            "#include \"i.sfz\"\n",
+            "#include \"missing.sfz\"\n",
+            "#include no-quotes.sfz\n",
+        ), Some(&read));
+        // $AB expands before $A (longest name first); the comment is gone.
+        assert_eq!(parsed.regions[0].get("key", ""), "12");
+        // the block comment keeps its newline, so the next line still parses.
+        assert_eq!(parsed.regions[0].get("pan", ""), "3");
+        assert_eq!(parsed.regions[0].get("tune", ""), "3");
+        // the include reuses the defines, and its <region> closes the first one.
+        assert_eq!(parsed.regions[1].get("sample", ""), "inc.wav");
+        assert_eq!(parsed.regions[1].get("key", ""), "c4");
+        assert_eq!(parsed.regions.len(), 2);
+    }
+
+    #[test]
+    fn headers_reset_their_children_and_unknown_headers_count() {
+        let parsed = parse(concat!(
+            "<foo> a=1\n",
+            "<region> b=2\n",
+            "<GLOBAL> c=3\n",
+            "<group> d=4\n",
+            "<master> e=5\n",
+            "<region> f=6\n",
+        ), None);
+        assert_eq!(parsed.unknown_headers, 1);
+        assert_eq!(parsed.regions.len(), 2);
+        // opcodes under an unknown header are dropped
+        assert_eq!(parsed.regions[0].get("a", ""), "");
+        assert_eq!(parsed.regions[0].get("b", ""), "2");
+        // <master> clears the group, <global> cleared the earlier maps
+        let r = &parsed.regions[1];
+        assert_eq!(r.get("c", ""), "3");
+        assert_eq!(r.get("e", ""), "5");
+        assert_eq!(r.get("f", ""), "6");
+        assert_eq!(r.get("d", ""), "");
+    }
 }

@@ -72,6 +72,9 @@ struct Channel {
     old_right: f32,
     cvol: f64, // channel/track volume (IT M/N), 0..64, independent of vol
     surround: bool,
+    rpv: i32, // IT random pan variation, applied as +rpv*4 in process_pan
+    rvv: i32, // IT random volume variation 0..100, applied as *(100-rvv)/100
+    gvl: i32, // sub-instrument global volume (IT INSVOL factor, from sample)
     filt_cutoff: i32,
     filt_res: i32,
     filt_env: i32,
@@ -100,7 +103,7 @@ impl Default for Channel {
             porta_mem: 0, offset_mem: 0, cut_tick: -1, delay_tick: -1,
             pending: None, retrig: 0, retrig_count: 0, tremor_on: true,
             loop_row: 0, loop_count: 0, fxt: 0, fxp: 0, mix_arp: 0.0, old_left: 0.0, old_right: 0.0,
-            cvol: 64.0, surround: false, filt_cutoff: 255, filt_res: 0, filt_env: 256,
+            cvol: 64.0, surround: false, rpv: 0, rvv: 0, gvl: 64, filt_cutoff: 255, filt_res: 0, filt_env: 256,
             filt_can_disable: false, filt: VoiceFilter::default(), ac: (0.0, 0.0), ac_pending: false,
             fade_fast: false, nna_override: None, dct_key: 0, dct_ins: 0,
             venv_pause: false, penv_pause: false, fenv_pause: false, macro_active: 0,
@@ -143,6 +146,17 @@ pub struct Player {
     buffer: Vec<i16>,
     pub total_time: f64,
     pub ended: bool,
+    /// XMP_FORMAT_MONO output: pan deviation forced to 0 (C process_pan).
+    pub mono: bool,
+    /// Global player volume 0..200 (C `p->master_vol`, XMP_PLAYER_VOLUME).
+    pub master_vol: i32,
+    /// Per-channel volume 0..100 (C `p->channel_vol[]`, xmp_channel_vol),
+    /// reset to 100 at every start (C xmp_start_player init).
+    pub channel_vol: [i32; MAX_CHANNELS],
+    /// Amplification 0..3 (C `s->amplify`, XMP_PLAYER_AMP), reset to the
+    /// default 1 at every start (C mixer init).
+    pub amp: i32,
+    rng_state: u32,
 }
 
 impl Player {
@@ -171,9 +185,23 @@ impl Player {
             interp,
             mix,
             loop_count: 0,
+            mono: false,
+            master_vol: 100,
+            channel_vol: [100; MAX_CHANNELS],
+            amp: 1,
+            rng_state: rng_seed(),
         };
+        // C libxmp_init_random (rng.c): time seed, then three discarded draws.
+        for _ in 0..3 {
+            p.get_random(0);
+        }
         for c in 0..chn {
             p.channels[c].pan = p.m.chan_pan[c] as f64;
+            // C init (player.c:730): mastervol (track volume) from the loader
+            // channel volume; Rust cvol is the same variable (IT M/N effects).
+            p.channels[c].cvol = p.m.chan_vol[c] as f64;
+            // C init: channel surround flag from the loader (player.c:757).
+            p.channels[c].surround = p.m.chan_surround[c];
         }
         p.visited.insert(0);
         p
@@ -218,6 +246,12 @@ impl Player {
         inst.samples.get(local as usize).copied()
     }
 
+    /// C `libxmp_get_random` (rng.c): one xorshift32 step, `(range * state) >> 32`.
+    fn get_random(&mut self, range: u32) -> i32 {
+        self.rng_state = rng_step(self.rng_state);
+        ((range as u64 * self.rng_state as u64) >> 32) as i32
+    }
+
     fn trigger(&mut self, c: usize, note: u8, ins_change: bool) {
         let d = (note as f64) - 1.0;
         let smp = if ins_change || self.channels[c].smp.is_none() {
@@ -228,7 +262,25 @@ impl Player {
         let Some(smp) = smp else { return };
         let period = note_to_period(self.m.period_mode, d, 0.0);
         let svol = self.m.samples[smp].vol as f64;
+        // C set_effect_defaults (read_event.c:128): xc->gvl = sub->gvl.
+        let gvl = self.m.samples[smp].gvl;
+        // C read_event (IT), in order: volume swing draw from the rv byte
+        // (`get_random(rv+1)`, 0..100), then pan swing from rp (0..64) as
+        // `get_random(rp+1) - rp/2`.
+        let (rvv, rpv) = if self.m.format == Format::It {
+            let packed = self.m.instruments.get(self.channels[c].ins).map(|i| i.rvv).unwrap_or(0);
+            let rv = (packed & 0xff).clamp(0, 100);
+            let vol_draw = if rv > 0 { self.get_random(rv as u32 + 1) } else { 0 };
+            let rp = ((packed >> 8) & 0xff).clamp(0, 64);
+            let pan_draw = if rp > 0 { self.get_random(rp as u32 + 1) - rp / 2 } else { 0 };
+            (vol_draw, pan_draw)
+        } else {
+            (0, 0)
+        };
         let ch = &mut self.channels[c];
+        ch.gvl = gvl;
+        ch.rvv = rvv;
+        ch.rpv = rpv;
         ch.smp = Some(smp);
         ch.note = d;
         ch.period = period;
@@ -428,7 +480,12 @@ impl Player {
                         }
                     }
                 }
-                0x8 => ch.pan = (((fxp & 15) * 17) as f64).min(255.0),
+                0x8 => {
+                    // XM E8x set pan (C FX_SETPAN): clears surround and rpv.
+                    ch.pan = (((fxp & 15) * 17) as f64).min(255.0);
+                    ch.surround = false;
+                    ch.rpv = 0;
+                }
                 0x9 => ch.retrig = fxp & 15,
                 0xa => ch.vol = (ch.vol + (fxp & 15) as f64).min(64.0),
                 0xb => ch.vol = (ch.vol - (fxp & 15) as f64).max(0.0),
@@ -559,7 +616,18 @@ impl Player {
             19 => match fxp >> 4 {
                 0x3 => ch.vib_wave = fxp & 15,
                 0x4 => ch.trem_wave = fxp & 15,
-                0x8 => ch.pan = ((fxp & 15) * 17) as f64,
+                // S8x set pan (C FX_SETPAN): also clears surround and rpv.
+                0x8 => {
+                    ch.pan = ((fxp & 15) * 17) as f64;
+                    ch.surround = false;
+                    ch.rpv = 0;
+                }
+                // S9x surround (C it_load: only l=0/1 reach FX_SURROUND).
+                0x9 => match fxp & 15 {
+                    0 => ch.surround = false,
+                    1 => ch.surround = true,
+                    _ => {}
+                },
                 0xb => {
                     if fxp & 15 == 0 {
                         ch.loop_row = self.row;
@@ -590,8 +658,17 @@ impl Player {
             }
             // V global volume
             22 => self.gvol = (fxp.min(64)) as f64,
-            // X pan
-            24 => ch.pan = fxp as f64,
+            // X pan (C FX_SETPAN; S3M XA4 is surround per s3m_load.c — there
+            // FX_SURROUND sets surround only, leaving pan and rpv alone).
+            24 => {
+                if self.m.format == Format::S3m && fxp == 0xa4 {
+                    ch.surround = true;
+                } else {
+                    ch.pan = fxp as f64;
+                    ch.surround = false;
+                    ch.rpv = 0;
+                }
+            }
             _ => {}
         }
     }
@@ -771,8 +848,11 @@ impl Player {
         let (env_pos, env_value) = step_env(&env, self.channels[c].env_pos, key_on);
         let (pan_pos, pan_value) = step_env(&pei, self.channels[c].env_pos_pan, key_on);
         let (frq_pos, frq_value) = step_env(&fei, self.channels[c].env_pos_frq, key_on);
-        let pan_value = if pei.flg & ENV_ON == 0 { 32.0 } else { pan_value };
-        let frq_value = if fei.flg & ENV_ON == 0 { 32.0 } else { frq_value };
+        // C get_envelope defaults (player.c): volume 64, pan 32, frequency 0,
+        // returned when the envelope is off or has no points. step_env yields
+        // 64 in both cases, which is only right for the volume envelope.
+        let pan_value = if pei.flg & ENV_ON == 0 || pei.npt == 0 { 32.0 } else { pan_value };
+        let frq_value = if fei.flg & ENV_ON == 0 || fei.npt == 0 { 0.0 } else { frq_value };
         let ch = &mut self.channels[c];
         ch.fadeout = fadeout;
         ch.env_pos = env_pos;
@@ -822,22 +902,26 @@ impl Player {
         }
         let Some(si) = ch.smp else { return };
         let Some(smp) = self.m.samples.get(si) else { return };
-        let inst_vol = self.m.instruments.get(ch.ins).map(|i| i.vol).unwrap_or(64) as f64;
+        let inst_vol = self.m.instruments.get(ch.ins).map(|i| i.vol).unwrap_or(64);
         let gv = if self.m.gvolbase > 0 { self.gvol / self.m.gvolbase as f64 } else { 1.0 };
         let trem = ch.trem_delta;
         let gate = if ch.tremor_on { 1.0 } else { 0.0 };
         let v = ((ch.svol + trem).clamp(0.0, 64.0) / 64.0)
             * (ch.vol / 64.0)
             * (ch.cvol / 64.0)
-            * (inst_vol / 64.0)
+            * ins_vol_factor(inst_vol, ch.gvl, self.m.format == Format::It)
             * gv
-            * (self.mix as f64 / 100.0)
+            * (self.master_vol as f64 / 100.0)
+            * (self.channel_vol[c] as f64 / 100.0)
+            * amp_factor(self.amp)
+            * vol_swing_factor(ch.rvv, self.m.format == Format::It)
             * (ch.env_value / 64.0)
             * (ch.fadeout / 65536.0)
             * gate;
-        let p = (ch.pan + ch.panb_delta + (ch.env_pan - 32.0) * 4.0).clamp(0.0, 255.0) - 128.0;
-        let left = (v * (128.0 - p) / 128.0) as f32 * 0.5;
-        let right = (v * (128.0 + p) / 128.0) as f32 * 0.5;
+        // C process_pan (player.c): finalpan is clamped to 0..255, then the
+        // deviation from centre is scaled by mix/100 — mix never touches volume.
+        let raw_pan = final_pan_raw(ch.pan, ch.panb_delta, ch.env_pan, ch.rpv, self.m.format == Format::It);
+        let (left, right) = pan_gains(v, raw_pan, self.mix, ch.surround, self.mono);
         let mut pos = ch.pos;
         let mut dir = ch.dir;
         let mut ac = ch.ac;
@@ -965,6 +1049,95 @@ fn wave(w: u8, pos: f64) -> f64 {
     }
 }
 
+/// C downmix amplification (mixer.c downmix_int_16bit): shift is
+/// DOWNMIX_SHIFT-amp, so each amp step doubles the output relative to the
+/// amp=1 default the *0.25 pan compression was derived against.
+fn amp_factor(amp: i32) -> f64 {
+    (2.0f64).powi(amp - 1)
+}
+
+/// C process_volume INSVOL factor (player.c:1103), IT only (QUIRK_INSVOL,
+/// set solely by it_load.c): `(finalvol * instrument->vol * xc->gvl) >> 12`.
+/// Other formats skip it entirely (load_helpers then forces vol/gvl to
+/// volbase, which would be a no-op factor anyway).
+fn ins_vol_factor(inst_vol: i32, gvl: i32, is_it: bool) -> f64 {
+    if is_it {
+        inst_vol as f64 * gvl as f64 / 4096.0
+    } else {
+        1.0
+    }
+}
+
+/// C process_volume (player.c), IT only:
+/// `finalvol = volume * (100 - rvv) / 100` before tremolo.
+fn vol_swing_factor(rvv: i32, is_it: bool) -> f64 {
+    if is_it {
+        (100 - rvv) as f64 / 100.0
+    } else {
+        1.0
+    }
+}
+
+/// C `libxmp_random_step_xorshift32` (rng.c).
+fn rng_step(mut state: u32) -> u32 {
+    if state == 0 {
+        state = 1;
+    }
+    state ^= state << 13;
+    state ^= state >> 17;
+    state << 5
+}
+
+/// C `libxmp_init_random` seed: `time(NULL)` seconds.
+fn rng_seed() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(1)
+}
+
+/// C process_pan tail (player.c): clamp the absolute pan to 0..255, then
+/// scale its deviation from centre (0x80) by mix/100.
+fn final_pan_deviation(raw_pan: f64, mix: i32) -> f64 {
+    (raw_pan.clamp(0.0, 255.0) - 128.0) * mix as f64 / 100.0
+}
+
+/// C process_pan raw sum (player.c): channel pan + panbrello + pan-envelope
+/// term, plus `rpv * 4` for IT modules only (before the 0..255 clamp).
+fn final_pan_raw(pan: f64, panb_delta: f64, env_pan: f64, rpv: i32, is_it: bool) -> f64 {
+    pan + panb_delta
+        + pan_env_term(env_pan, pan)
+        + if is_it { rpv as f64 * 4.0 } else { 0.0 }
+}
+
+/// Per-channel gains from C process_pan + the mixer pan law.
+///
+/// Gain chain at defaults: finalvol=1024, vol_l = vol*(0x80-pan) passed as
+/// vol_l>>8 into smix, downmix shifts >>11 (DOWNMIX_SHIFT-amp, amp=1), i.e.
+/// per-channel (128∓pan)/512 of the i16 sample; v is the same product of
+/// ratios, so the pan factor is (128∓dev)/128 * 0.25. Surround (PAN_SURROUND,
+/// mixer.c): vol_l = vol*0x80, vol_r = -vol*0x80 → ±v*0.25. Mono output
+/// (XMP_FORMAT_MONO): deviation forced to 0, equal gains.
+fn pan_gains(v: f64, raw_pan: f64, mix: i32, surround: bool, mono: bool) -> (f32, f32) {
+    if surround {
+        let g = (v * 0.25) as f32;
+        return (g, -g);
+    }
+    let dev = if mono { 0.0 } else { final_pan_deviation(raw_pan, mix) };
+    (
+        ((v * (128.0 - dev) / 128.0) * 0.25) as f32,
+        ((v * (128.0 + dev) / 128.0) * 0.25) as f32,
+    )
+}
+
+/// C process_pan envelope term (player.c):
+/// `(pan_envelope - 32) * (128 - abs(pan.val - 128)) / 32` — the envelope's
+/// leverage is full (×4) at centre pan and vanishes at hard left/right.
+/// Takes the absolute channel pan (`pan.val`, 0..255), not the final pan.
+fn pan_env_term(env_pan: f64, pan: f64) -> f64 {
+    (env_pan - 32.0) * (128.0 - (pan - 128.0).abs()) / 32.0
+}
+
 fn env_at(e: &Envelope, pos: f64) -> f64 {
     if e.npt == 0 {
         return 64.0;
@@ -984,4 +1157,269 @@ fn env_at(e: &Envelope, pos: f64) -> f64 {
     }
     let _ = x;
     e.data[e.npt - 1].1 as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player_with(ins: Instrument) -> Player {
+        let mut m = Module::default();
+        m.chn = 1;
+        m.instruments = vec![ins];
+        Player::new(m, 44100, Interp::Linear, 100)
+    }
+
+    fn envelope(flg: u32, points: &[(i16, i16)]) -> Envelope {
+        let mut e = Envelope::default();
+        e.flg = flg;
+        e.npt = points.len();
+        for (i, p) in points.iter().enumerate() {
+            e.data[i] = *p;
+        }
+        e
+    }
+
+    /// C `get_envelope(env, x, def)` (player.c:90) defaults: volume 64,
+    /// pan 32, frequency 0 — returned when the envelope is off or point-less.
+    /// The frequency default matters: 32 here would pitch every note up by
+    /// 32/100 semitones (the pitch envelope feeds `frq_envelope * 128` into a
+    /// 12800-per-octave bend, player.c process_frequency).
+    #[test]
+    fn envelope_defaults_match_c_get_envelope() {
+        // Off envelopes (all flags clear, no points — the MOD case).
+        let p = player_with(Instrument::default());
+        let mut p = p;
+        p.update_envelope(0);
+        assert_eq!(p.channels[0].env_value, 64.0);
+        assert_eq!(p.channels[0].env_pan, 32.0);
+        assert_eq!(p.channels[0].env_frq, 0.0);
+
+        // On but point-less: same defaults (C: `env->npt <= 0` returns def).
+        let mut ins = Instrument::default();
+        ins.aei.flg = ENV_ON;
+        ins.pei.flg = ENV_ON;
+        ins.fei.flg = ENV_ON;
+        let mut p = player_with(ins);
+        p.update_envelope(0);
+        assert_eq!(p.channels[0].env_value, 64.0);
+        assert_eq!(p.channels[0].env_pan, 32.0);
+        assert_eq!(p.channels[0].env_frq, 0.0);
+    }
+
+    /// C process_pan (player.c): `finalpan = (finalpan - 0x80) * mix / 100`
+    /// after clamping to 0..255. Mix scales pan deviation only, never volume.
+    #[test]
+    fn mix_scales_pan_deviation_only() {
+        assert_eq!(final_pan_deviation(128.0, 100), 0.0);
+        assert_eq!(final_pan_deviation(255.0, 100), 127.0);
+        assert_eq!(final_pan_deviation(0.0, 100), -128.0);
+        assert_eq!(final_pan_deviation(255.0, 0), 0.0);
+        assert_eq!(final_pan_deviation(255.0, 50), 63.5);
+        assert_eq!(final_pan_deviation(0.0, 50), -64.0);
+        // Clamp happens before scaling, as in C.
+        assert_eq!(final_pan_deviation(300.0, 50), 63.5);
+        assert_eq!(final_pan_deviation(-10.0, 50), -64.0);
+    }
+
+    /// C process_pan (player.c): `(pan_envelope - 32) * (128 - abs(pan.val - 128)) / 32`
+    /// — envelope leverage ×4 at centre pan, vanishing at the extremes.
+    #[test]
+    fn pan_env_term_scales_with_channel_pan() {
+        // Centre pan: full leverage, matching the old constant ×4.
+        assert_eq!(pan_env_term(64.0, 128.0), 128.0);
+        assert_eq!(pan_env_term(0.0, 128.0), -128.0);
+        assert_eq!(pan_env_term(32.0, 128.0), 0.0);
+        // Hard left: no leverage. Hard right (255): (128-127)/32 of the deviation.
+        assert_eq!(pan_env_term(64.0, 0.0), 0.0);
+        assert_eq!(pan_env_term(64.0, 255.0), 1.0);
+        // Quarter positions halve the leverage.
+        assert_eq!(pan_env_term(48.0, 192.0), 32.0);
+        assert_eq!(pan_env_term(48.0, 64.0), 32.0);
+        assert_eq!(pan_env_term(16.0, 192.0), -32.0);
+    }
+
+    /// C process_pan (player.c): IT adds `rpv * 4` before clamping.
+    #[test]
+    fn final_pan_raw_adds_rpv_for_it_only() {
+        // Centre pan, env neutral (32): raw = pan + panb + 0 + rpv*4 (IT only).
+        assert_eq!(final_pan_raw(128.0, 0.0, 32.0, 10, true), 168.0);
+        assert_eq!(final_pan_raw(128.0, 0.0, 32.0, -32, true), 0.0);
+        assert_eq!(final_pan_raw(128.0, 0.0, 32.0, 10, false), 128.0);
+        assert_eq!(final_pan_raw(128.0, 0.0, 32.0, 0, true), 128.0);
+    }
+
+    /// C pan law (player.c process_pan + mixer.c PAN_SURROUND): surround
+    /// ignores pan/mix/mono and negates the right gain; mono forces the
+    /// deviation to 0 (equal gains); normal pan scales the deviation by mix.
+    #[test]
+    fn pan_gains_surround_mono_and_normal() {
+        let v = 1.0;
+        // Surround: ±v/4 regardless of raw pan, mix, or mono.
+        assert_eq!(pan_gains(v, 255.0, 100, true, false), (0.25, -0.25));
+        assert_eq!(pan_gains(v, 255.0, 0, true, true), (0.25, -0.25));
+        // Mono: deviation 0 → equal centre gains.
+        assert_eq!(pan_gains(v, 255.0, 100, false, true), (0.25, 0.25));
+        assert_eq!(pan_gains(v, 0.0, 100, false, true), (0.25, 0.25));
+        // Normal: hard right (deviation 127 at mix 100), hard left (-128).
+        let (l, r) = pan_gains(v, 255.0, 100, false, false);
+        assert!((l - 0.001953125).abs() < 1e-9 && (r - 0.498046875).abs() < 1e-9, "{l} {r}");
+        let (l, r) = pan_gains(v, 128.0, 100, false, false);
+        assert_eq!((l, r), (0.25, 0.25));
+        // Mix 0 centres any pan.
+        assert_eq!(pan_gains(v, 255.0, 0, false, false), (0.25, 0.25));
+    }
+
+    /// C rng.c: xorshift32 step (`s^=s<<13; s^=s>>17; s<<=5`, 0 treated as 1)
+    /// and `(range * state) >> 32` draws.
+    #[test]
+    fn rng_step_matches_c_xorshift32() {
+        assert_eq!(rng_step(1), 262_176);
+        assert_eq!(rng_step(0), 262_176);
+        let mut p = player_with(Instrument::default());
+        p.rng_state = 123_456_789;
+        for _ in 0..1000 {
+            let d = p.get_random(65);
+            assert!((0..65).contains(&d), "draw {d}");
+        }
+        assert_eq!(p.get_random(0), 0);
+    }
+
+    /// C process_volume (player.c), IT only: `volume * (100 - rvv) / 100`.
+    #[test]
+    fn vol_swing_factor_matches_c() {
+        assert_eq!(vol_swing_factor(0, true), 1.0);
+        assert_eq!(vol_swing_factor(25, true), 0.75);
+        assert_eq!(vol_swing_factor(100, true), 0.0);
+        assert_eq!(vol_swing_factor(25, false), 1.0);
+        assert_eq!(vol_swing_factor(100, false), 1.0);
+    }
+
+    /// C read_event (IT): trigger draws volume swing `get_random(rv+1)` then
+    /// pan swing `get_random(rp+1) - rp/2`; non-IT formats draw nothing.
+    #[test]
+    fn trigger_draws_it_volume_and_pan_swing() {
+        let build = |format: Format| {
+            let mut m = Module::default();
+            m.format = format;
+            m.chn = 1;
+            let mut smp = Sample::default();
+            smp.len = 128;
+            smp.vol = 64;
+            smp.data = vec![0; 128];
+            m.samples = vec![smp];
+            let mut ins = Instrument::default();
+            ins.samples = vec![0];
+            ins.map = [0; MAX_KEYS];
+            ins.rvv = (32 << 8) | 50; // rp=32, rv=50
+            m.instruments = vec![ins];
+            let mut p = Player::new(m, 44100, Interp::Linear, 100);
+            p.rng_state = 12345;
+            p
+        };
+
+        let mut p = build(Format::It);
+        p.trigger(0, 49, true);
+        let (rvv1, rpv1) = (p.channels[0].rvv, p.channels[0].rpv);
+        assert!((0..=50).contains(&rvv1), "rvv {rvv1}");
+        assert!((-16..=16).contains(&rpv1), "rpv {rpv1}");
+
+        // Same seed, same draws (C rng.c sequence).
+        p.rng_state = 12345;
+        p.trigger(0, 49, true);
+        assert_eq!((p.channels[0].rvv, p.channels[0].rpv), (rvv1, rpv1));
+
+        // Non-IT: no draws, both stay 0.
+        let mut p = build(Format::Mod);
+        p.trigger(0, 49, true);
+        assert_eq!((p.channels[0].rvv, p.channels[0].rpv), (0, 0));
+    }
+
+    /// C downmix (mixer.c): shift DOWNMIX_SHIFT-amp, each step doubles output
+    /// relative to the amp=1 default.
+    #[test]
+    fn amp_factor_doubles_per_step() {
+        assert_eq!(amp_factor(0), 0.5);
+        assert_eq!(amp_factor(1), 1.0);
+        assert_eq!(amp_factor(2), 2.0);
+        assert_eq!(amp_factor(3), 4.0);
+        // Default at construction (C DEFAULT_AMPLIFY, mixer init at start).
+        let p = Player::new(Module::default(), 44100, Interp::Linear, 100);
+        assert_eq!(p.amp, 1);
+    }
+
+    /// C process_volume INSVOL (player.c:1103, QUIRK_INSVOL is IT-only):
+    /// `(finalvol * instrument->vol * gvl) >> 12`; other formats skip it.
+    #[test]
+    fn ins_vol_factor_matches_c() {
+        assert_eq!(ins_vol_factor(64, 64, true), 1.0);
+        assert_eq!(ins_vol_factor(32, 64, true), 0.5);
+        assert_eq!(ins_vol_factor(64, 32, true), 0.5);
+        assert_eq!(ins_vol_factor(32, 32, true), 0.25);
+        assert_eq!(ins_vol_factor(0, 64, true), 0.0);
+        assert_eq!(ins_vol_factor(32, 32, false), 1.0);
+        assert_eq!(ins_vol_factor(0, 0, false), 1.0);
+    }
+
+    /// C set_effect_defaults (read_event.c:128): trigger copies the sample's
+    /// gvl into the channel.
+    #[test]
+    fn trigger_copies_sample_gvl() {
+        let mut m = Module::default();
+        m.format = Format::It;
+        m.chn = 1;
+        let mut smp = Sample::default();
+        smp.len = 128;
+        smp.vol = 64;
+        smp.gvl = 48;
+        smp.data = vec![0; 128];
+        m.samples = vec![smp];
+        let mut ins = Instrument::default();
+        ins.samples = vec![0];
+        ins.map = [0; MAX_KEYS];
+        m.instruments = vec![ins];
+        let mut p = Player::new(m, 44100, Interp::Linear, 100);
+        p.trigger(0, 49, true);
+        assert_eq!(p.channels[0].gvl, 48);
+    }
+
+    /// C init (player.c:757): channel surround comes from the loader flag.
+    #[test]
+    fn player_init_copies_channel_surround() {
+        let mut m = Module::default();
+        m.chn = 2;
+        m.chan_surround[1] = true;
+        let p = Player::new(m, 44100, Interp::Linear, 100);
+        assert!(!p.channels[0].surround);
+        assert!(p.channels[1].surround);
+        assert!(!p.mono);
+    }
+
+    /// C init (player.c:730): mastervol starts at the loader channel volume;
+    /// master_vol (XMP_PLAYER_VOLUME) defaults to 100 (player.c:1976).
+    #[test]
+    fn player_init_copies_channel_volume() {
+        let mut m = Module::default();
+        m.chn = 2;
+        m.chan_vol[0] = 32;
+        let p = Player::new(m, 44100, Interp::Linear, 100);
+        assert_eq!(p.channels[0].cvol, 32.0);
+        assert_eq!(p.channels[1].cvol, 64.0);
+        assert_eq!(p.master_vol, 100);
+    }
+
+    #[test]
+    fn active_envelopes_still_step() {
+        let mut ins = Instrument::default();
+        ins.fei = envelope(ENV_ON, &[(0, 0), (10, 100)]);
+        ins.pei = envelope(ENV_ON, &[(0, 32), (10, 42)]);
+        ins.aei = envelope(ENV_ON, &[(0, 64), (10, 54)]);
+        let mut p = player_with(ins);
+        p.update_envelope(0);
+        // One tick in: pos advances to 1 and values interpolate (C update_envelope).
+        assert_eq!(p.channels[0].env_pos_frq, 1.0);
+        assert_eq!(p.channels[0].env_frq, 10.0);
+        assert_eq!(p.channels[0].env_pan, 33.0);
+        assert_eq!(p.channels[0].env_value, 63.0);
+    }
 }

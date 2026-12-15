@@ -816,4 +816,41 @@ mod tests {
         let zones = fl_keys_zones(raw_wti, "W", &raw[..4], Some(|_: &[u8], _: &str| "saved".to_string()));
         assert!(zones.is_empty());
     }
+
+    // Derived from FlSamplers.cpp wavCuePoints / directWaveProgram: short chunks and bad versions.
+    #[test]
+    fn sampler_state_edges() {
+        let mut w = b"RIFF".to_vec();
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(b"WAVE");
+        w.extend_from_slice(b"fmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&[0u8; 10]);
+        w.extend_from_slice(&4u16.to_le_bytes()); // block align
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&[0u8; 16]);
+        w.extend_from_slice(b"cue ");
+        w.extend_from_slice(&(4u32 + 2 * 24).to_le_bytes());
+        w.extend_from_slice(&2u32.to_le_bytes());
+        for off in [7u32, 3] {
+            w.extend_from_slice(&[0u8; 20]);
+            w.extend_from_slice(&off.to_le_bytes());
+        }
+        let mut frames = 0;
+        assert_eq!(wav_cue_points(&w, &mut frames), vec![3, 7]);
+        assert_eq!(frames, 4);
+        assert_eq!(wav_cue_points(&w[..w.len() - 24], &mut frames), vec![7]); // the cut cue is skipped
+        assert_eq!(wav_cue_points(b"nope", &mut frames), Vec::<i64>::new());
+        assert_eq!(frames, 0);
+
+        assert!(direct_wave_program(&[]).is_none());
+        let mut d = 35u32.to_le_bytes().to_vec();
+        d.extend_from_slice(&[0u8; 12]);
+        assert!(direct_wave_program(&d).is_none()); // version 35 is not read
+        d[0..4].copy_from_slice(&36u32.to_le_bytes());
+        assert!(direct_wave_program(&d).is_none()); // no program chunk
+    }
 }

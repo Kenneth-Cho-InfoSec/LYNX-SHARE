@@ -815,4 +815,86 @@ mod tests {
         assert_eq!(song.mixer.size(), 9);
         assert_eq!(song.mixer[1].name, "Insert 1");
     }
+
+    // Workflow163Tests.inc `workflow163_new_project_defaults`
+    #[test]
+    fn workflow163_new_project_defaults() {
+        // as before: 16 inserts and LYNX's limiter on the Master
+        let mut song = Song::make_default();
+        apply_new_project_defaults(&mut song, &NewProjectDefaults::default());
+        assert_eq!(song.mixer.size(), 17);
+        assert_eq!(song.mixer[0].effects.size(), 1);
+        assert_eq!(song.mixer[0].effects[0].kind, EffectKind::Limiter);
+        assert!(!song.clean_mixer);
+
+        // no inserts, nothing on the Master, clean: the template's channels go to the Master
+        let bare = NewProjectDefaults { inserts: 0, master: MasterChain::Empty, clean_mixer: true, ..Default::default() };
+        let mut song = Song::make_default();
+        apply_new_project_defaults(&mut song, &bare);
+        assert_eq!(song.mixer.size(), 1);
+        assert!(song.mixer[0].effects.is_empty() && song.clean_mixer);
+        assert!(song.channels.iter().all(|c| c.mixer_track == 0));
+        assert_eq!(song.claim_free_insert(), 1);
+        assert_eq!(song.mixer.size(), 2);
+
+        // a clipper only, 4 inserts: the 5th channel goes to the Master, the others keep theirs
+        let clip = NewProjectDefaults { inserts: 4, master: MasterChain::Clipper, ..Default::default() };
+        let mut song = Song::make_default();
+        apply_new_project_defaults(&mut song, &clip);
+        assert_eq!(song.mixer.size(), 5);
+        assert_eq!(song.mixer[0].effects.size(), 1);
+        assert_eq!(song.mixer[0].effects[0].kind, EffectKind::FruitySoftClipper);
+        assert_eq!(song.channels[0].mixer_track, 1);
+        assert_eq!(song.channels[3].mixer_track, 4);
+        assert_eq!(song.channels[4].mixer_track, 0);
+
+        // many inserts
+        let many = NewProjectDefaults { inserts: 125, ..Default::default() };
+        let mut song = make_template(2);
+        apply_new_project_defaults(&mut song, &many);
+        assert_eq!(song.mixer.size(), 126);
+        assert_eq!(song.mixer[125].name, "Insert 125");
+    }
+
+    // Design190ooTests.inc `design190oo_cliplaunch_strips_option`
+    #[test]
+    fn design190oo_cliplaunch_strips_option() {
+        let mut d = NewProjectDefaults::default();
+        assert!(d.clip_launch_strips && d.to_text().contains("newClipLaunchStrips=1"));
+        assert!(NewProjectDefaults::owns_key("newClipLaunchStrips"));
+        d.read_key("newClipLaunchStrips", "0");
+        assert!(!d.clip_launch_strips);
+        let mut d = NewProjectDefaults::default();
+        d.clip_launch_strips = false;
+        assert!(d.to_text().contains("newClipLaunchStrips=0"));
+
+        let mut song = make_new_project(-1);
+        apply_new_project_defaults(&mut song, &NewProjectDefaults::default());
+        let mixer_size = song.mixer.size();
+        let channel_tracks: Vec<i32> = song.channels.iter().map(|c| c.mixer_track).collect();
+        assert_eq!(link_clip_launch_strips(&mut song, 16), 16);
+        assert!(song.link_tracks_to_mixer);
+        for t in 0..16 {
+            assert_eq!(autolink::linked_insert_of(&song, t), t + 1, "track {t}");
+            if (t as usize) < song.channels.size() {
+                let track = &song.playlist_tracks[t as usize];
+                assert_eq!(track.mode, PlaylistTrackMode::Instrument, "track {t}");
+                assert_eq!(track.channel, t, "track {t}");
+                assert_eq!(track.name, song.channels[t as usize].name, "track {t}");
+            } else {
+                assert_eq!(song.playlist_tracks[t as usize].mode, PlaylistTrackMode::Audio, "track {t}");
+            }
+        }
+        // nothing is routed differently: same channels on same inserts, same number of inserts
+        assert_eq!(song.mixer.size(), mixer_size);
+        assert_eq!(channel_tracks, song.channels.iter().map(|c| c.mixer_track).collect::<Vec<_>>());
+        // a second call links nothing more; fewer inserts than tracks: only as many as inserts
+        assert_eq!(link_clip_launch_strips(&mut song, 16), 0);
+        let mut small = make_template(0);
+        let mut four = NewProjectDefaults::default();
+        four.inserts = 4;
+        apply_new_project_defaults(&mut small, &four);
+        assert_eq!(link_clip_launch_strips(&mut small, 16), 4);
+        assert_eq!(autolink::linked_insert_of(&small, 4), -1);
+    }
 }

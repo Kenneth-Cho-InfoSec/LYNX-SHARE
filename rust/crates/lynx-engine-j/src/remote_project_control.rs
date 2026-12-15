@@ -412,6 +412,65 @@ mod tests {
         assert_eq!(stale.unwrap_err().code, "changed");
     }
 
+    // RemoteProjectControl.cpp: at most four snapshots are held; an evicted one is
+    // "changed", continuations need their exact hash, and pages stay bounded.
+    #[test]
+    fn snapshot_ring_is_bounded_and_continuations_are_fenced() {
+        let mut engine = engine();
+        let mut control = RemoteProjectControl::new(Codec);
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let read = control
+                .dispatch(&mut engine, "project.read", &args(r#"{"offset":0,"limit":8}"#), &|| false)
+                .unwrap();
+            held.push((
+                read.get("snapshotId").and_then(Json::as_str).unwrap().to_owned(),
+                read.get("documentHash").and_then(Json::as_str).unwrap().to_owned(),
+            ));
+        }
+        let stale = control.dispatch(
+            &mut engine,
+            "project.read",
+            &args(&format!(
+                r#"{{"snapshotId":"{}","expectedDocumentHash":"{}","offset":0,"limit":8}}"#,
+                held[0].0, held[0].1
+            )),
+            &|| false,
+        );
+        assert_eq!(stale.unwrap_err().code, "changed");
+        let live = control.dispatch(
+            &mut engine,
+            "project.read",
+            &args(&format!(
+                r#"{{"snapshotId":"{}","expectedDocumentHash":"{}","offset":0,"limit":8}}"#,
+                held[4].0, held[4].1
+            )),
+            &|| false,
+        );
+        assert!(live.is_ok());
+        let wrong_hash = control.dispatch(
+            &mut engine,
+            "project.read",
+            &args(&format!(
+                r#"{{"snapshotId":"{}","expectedDocumentHash":"{}","offset":0,"limit":8}}"#,
+                held[4].0,
+                "0".repeat(64)
+            )),
+            &|| false,
+        );
+        assert_eq!(wrong_hash.unwrap_err().code, "changed");
+        for bad in [
+            r#"{"limit":0}"#.to_owned(),
+            r#"{"offset":100000}"#.to_owned(),
+            r#"{"offset":1}"#.to_owned(),
+            r#"{"future":1}"#.to_owned(),
+            format!(r#"{{"snapshotId":"{}","offset":0,"limit":8}}"#, held[4].0),
+        ] {
+            assert!(control.dispatch(&mut engine, "project.read", &args(&bad), &|| false).is_err(), "{bad}");
+        }
+        assert!(control.dispatch(&mut engine, "project.read", &args("{}"), &|| true).is_err());
+    }
+
     #[test]
     fn busy_and_cancelled() {
         let mut engine = engine();

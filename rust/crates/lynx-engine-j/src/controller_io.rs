@@ -534,4 +534,45 @@ mod tests {
         }
         assert!(!midi.take("Other", &[0x90, 60, 100], [0, 0]));
     }
+
+    // ControllerIo.cpp / Controller190awTests.inc: the MIDI-thread gate takes claimed
+    // notes and CCs, keeps hand-linked CCs out, and drops claims when they are cleared.
+    #[test]
+    fn midi_claims_take_notes_ccs_and_linked_controllers() {
+        use lynx_core::controllerprofile::{Binding, MessageKind, MessageRange};
+
+        let midi = MidiInput::new();
+        let mut profile = Profile::default();
+        profile.bindings.push(Binding {
+            message: MessageRange { kind: MessageKind::Note, channel: 0, number: 60, count: 1, channel_range: false },
+            ..Default::default()
+        });
+        profile.bindings.push(Binding {
+            message: MessageRange { kind: MessageKind::Cc, channel: 0, number: 1, count: 1, channel_range: false },
+            ..Default::default()
+        });
+        let claims = Claims::new(&profile);
+        midi.publish_claims(vec![
+            Claimed { input: "A".into(), claims: claims.clone() },
+            Claimed { input: "B".into(), claims },
+        ]);
+        assert!(midi.has_claims());
+        assert!(!midi.take("C", &[0x90, 60, 100], [0, 0]));
+        assert!(!midi.take("A", &[0x90], [0, 0]));
+        assert!(!midi.take("A", &[0x90, 60, 100, 0], [0, 0]));
+        assert!(midi.take("B", &[0x90, 60, 100], [0, 0]));
+        let (_, device, bytes, size) = midi.pop().unwrap();
+        assert_eq!(device, 1);
+        assert_eq!(&bytes[..size], &[0x90, 60, 100]);
+        assert!(midi.take("A", &[0x80, 60, 0], [0, 0]));
+        assert!(midi.pop().is_some());
+        assert!(midi.take("A", &[0xB0, 1, 0], [0, 0]));
+        assert!(midi.pop().is_some());
+        assert!(!midi.take("A", &[0xB0, 1, 0], [2, 0]));
+        let generation = midi.generation();
+        midi.publish_claims(Vec::new());
+        assert!(!midi.has_claims());
+        assert!(!midi.take("A", &[0x90, 60, 100], [0, 0]));
+        assert_eq!(midi.generation(), generation + 1);
+    }
 }

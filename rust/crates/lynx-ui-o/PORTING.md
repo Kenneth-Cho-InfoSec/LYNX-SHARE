@@ -9,6 +9,7 @@ This crate owns the project, file, export and save windows of `src/ui`:
 | `FileChoosers.h` | 230 | `file_chooser` |
 | `ExportDialog.cpp` / `.h` | 3333 | `export_naming`, `export_dialog` |
 | `SaveProjectDialog.cpp` / `.h` | 474 | `save_project`, `project_names` |
+| `NewProjectDialog.cpp` / `.h` | 772 | `new_project` |
 | `MissingFiles.cpp` / `.h` | 475 | `missing_files` |
 | `MissingFilesDialog.cpp` / `.h` | 884 | `missing_files_dialog` |
 | `SaveExtras.h` | 45 | `save_extras` |
@@ -63,6 +64,15 @@ currently does not compile, so the four `module_warmup` tests were run standalon
   range, dither, normalize, "also export" toggles, WAV-only marker options), preset state management (`PresetState`,
   `PresetControls`: apply, modified detection, save, update, rename preserving current choices, delete), `fitted_options`,
   `clip_render_options`, `export_audio_now_options`, and `same_as_last_target`.
+
+### A new project (`NewProjectDialog.cpp`)
+- `new_project`: the window's remembered settings (`new-project.txt`: show, folder as a settings path, author, folder
+  switch, default template, start-up project) and their exact text; the templates folder (a chosen absolute folder, else
+  `<Documents>/LYNX/Templates`) and what to write for it; the template list (FL's Default row, the built-in templates
+  with the first four descriptions, the two sample rows, or the user's `.lynx` files sorted naturally), each row's
+  template choice, the available choices and the choice name / file; the window's fields as data (the setup they make,
+  the filled-in name that follows the folder until typed, the path note under it) and the row the list picks first.
+  The window, its widgets and painting stay with the host.
 
 ### Saving a project (`SaveProjectDialog.cpp`)
 - `project_names` from `core/Templates.cpp`: `legalProjectName` (with Windows' device names),
@@ -126,7 +136,10 @@ ported elsewhere: `engine/ProjectFile.*` in `lynx-app`, `engine/ProjectPackage.*
   registry dropped while its thread still loads).
 - `tests/Q1b190rxTests.inc`: the file-dialog test's pure decisions (the platform gate, forced values, program choice,
   PATH search, upper-case filters, save flags, quick-fail watch). Its source-text checks are for the C++ tree.
-- `tests/DialogsTests84.inc`: `legalProjectName`, `newProjectPath`, `freeProjectName`, `projectFolderSavePath`.
+- `tests/DialogsTests84.inc`: `legalProjectName`, `newProjectPath`, `freeProjectName`, `projectFolderSavePath`;
+  `TemplateChoice` / `StartupProject` round trips (also in `lynx-core-f`'s `templates`). `new_project`'s remembered
+  settings, template rows, available choices, names / files and natural order come from `NewProjectDialog.cpp`'s own
+  edge cases (no matching `*Tests.inc` test).
 - `tests/Issue159Tests.inc`: the streaming missing-file search, the re-placement from its hits and the cancel.
 - `tests/Q1c190rzTests.inc`: `listsFailure` lists a plugin once.
 - `tests/Q1a190rwTests.inc`: the missing-file half (the walk finds the Video Player's video and the video clip, and

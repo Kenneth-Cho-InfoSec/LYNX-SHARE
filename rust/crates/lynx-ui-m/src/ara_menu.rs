@@ -174,4 +174,82 @@ mod tests {
         let files = ara_rescan_files(&types, |p| p.file != "e.vst3");
         assert_eq!(files, vec!["a.vst3", "c.vst3"]);
     }
+
+    /// `declaresAra` (std::search): the exact class text, anywhere, case-sensitively; a truncated one is no
+    /// match. The bundle folder picks the first architecture that applies.
+    #[test]
+    fn the_class_text_is_exact_and_at_any_offset() {
+        let needle = ARA_FACTORY_CLASS.as_bytes();
+        assert!(declares_ara(needle));
+        assert!(declares_ara(&[needle, b"tail"].concat()));
+        assert!(declares_ara(&[b"head", needle].concat()));
+        assert!(!declares_ara(b""));
+        assert!(!declares_ara(&needle[..needle.len() - 1]));
+        assert!(!declares_ara(b"ara main factory class"));
+        assert_eq!(bundle_arch(true, true, true), "x86_64-win");
+        assert_eq!(bundle_arch(false, true, true), "MacOS");
+    }
+
+    /// The insert / default checks at their edges: a clip index exactly at the end is out, slot 0 is an ARA
+    /// slot, and any negative ARA insert slot counts as "none".
+    #[test]
+    fn slot_and_default_edges() {
+        assert!(!editor_clip_valid(0, 0));
+        assert!(editor_clip_valid(0, 1) && editor_clip_valid(1, 2));
+        assert!(!editor_clip_valid(2, 2) && !editor_clip_valid(i32::MAX, 2));
+        assert!(is_ara_slot(true, 0, 0));
+        assert!(!is_ara_slot(true, 0, 1));
+        assert!(!is_ara_slot(true, -1, -1)); // no slot is no ARA slot
+        assert!(ara_by_default(true, 1, false, true, 1, -2)); // any negative slot: no ARA insert yet
+        assert!(!ara_by_default(true, 0, false, true, 1, -2)); // the Master
+        assert!(!ara_by_default(true, -1, false, true, 1, -2));
+    }
+
+    /// `forClip`'s order and shapes: plugins, separator, insert lines, channel lines, then Find.
+    #[test]
+    fn clip_menu_order_and_shapes() {
+        let empty = clip_menu(true, true, true, &[], None, 0, None);
+        assert_eq!(empty.len(), 3);
+        assert_eq!(empty[0], AraItem::disabled("No ARA plugin found"));
+        assert_eq!(empty[1], AraItem { text: String::new(), enabled: false, ticked: false });
+        assert_eq!(empty[2], AraItem::item("Find ARA plugins"));
+
+        // no hosting: only the notice, even when plugins were passed
+        let plugins = [("Melodyne".to_string(), true)];
+        assert_eq!(clip_menu(true, true, false, &plugins, None, 0, None), vec![AraItem::disabled("This build has no ARA hosting")]);
+
+        let menu = clip_menu(true, true, true, &plugins, Some("Melodyne"), 3, Some("Melodyne"));
+        let texts: Vec<&str> = menu.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Melodyne",
+                "",
+                "Edited in Melodyne on mixer track 3 (ARA insert)",
+                "Open Melodyne editor",
+                "Open Melodyne editor",
+                "Stop editing in Melodyne",
+                "Find ARA plugins",
+            ]
+        );
+        assert_eq!(menu[0], AraItem { text: "Melodyne".into(), enabled: true, ticked: true });
+        assert_eq!(menu[2], AraItem { text: "Edited in Melodyne on mixer track 3 (ARA insert)".into(), enabled: false, ticked: true });
+    }
+
+    /// `findAraPlugins`: an already-ARA type is skipped but does not hide a later non-ARA type of the same file;
+    /// the format name is exact, and a declaration is needed.
+    #[test]
+    fn rescan_rules_are_exact() {
+        let t = |file: &str, is_ara: bool, format: &str| PluginType { file: file.into(), is_ara, format: format.into() };
+        let types = [
+            t("a.vst3", true, "VST3"),
+            t("a.vst3", false, "VST3"),
+            t("b.vst3", false, "vst3"),
+            t("c.vst3", false, "VST3"),
+            t("c.vst3", false, "VST3"),
+        ];
+        assert_eq!(ara_rescan_files(&types, |_| true), vec!["a.vst3", "c.vst3"]);
+        assert_eq!(ara_rescan_files(&[t("d.vst3", false, "VST3")], |_| false), Vec::<String>::new());
+        assert!(ara_rescan_files(&[], |_| true).is_empty());
+    }
 }

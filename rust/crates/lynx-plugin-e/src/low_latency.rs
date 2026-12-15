@@ -120,8 +120,9 @@ mod tests {
     use lynx_core::song::mixer::{EffectKind, EffectSlot, MixerSend, MixerTrack};
 
     fn song_with_tracks(n: usize) -> Song {
+        // `default_mixer` takes the number of inserts: Master plus inserts 1..n-1 for n tracks.
         let mut s = Song::default();
-        s.mixer = Song::default_mixer(n as i32).into();
+        s.mixer = Song::default_mixer(n as i32 - 1).into();
         s
     }
 
@@ -223,10 +224,55 @@ mod tests {
         s.mixer[1].sends.push(MixerSend { target: 2, level: 1.0, ..MixerSend::default() });
         // a side-chain (level 0) does not count
         s.mixer[1].sends.push(MixerSend { target: 3, level: 0.0, ..MixerSend::default() });
-        assert_eq!(reach_of(&s, 1), vec![false, false, true, false]);
+        // insert 1 -> insert 2 -> Master (2 keeps its default route to the Master)
+        assert_eq!(reach_of(&s, 1), vec![true, false, true, false]);
         // master goes nowhere
         assert_eq!(reach_of(&s, 0), vec![false, false, false, false]);
         // out of range
         assert_eq!(reach_of(&s, 9), vec![false, false, false, false]);
+    }
+
+    #[test]
+    fn a_send_cycle_leads_back_to_its_start_and_stops() {
+        // LowLatency.h: "`from` itself not included unless a cycle leads back"
+        let mut s = song_with_tracks(3);
+        s.mixer[1].to_master = false;
+        s.mixer[2].to_master = false;
+        s.mixer[1].sends.push(MixerSend { target: 2, level: 1.0, ..MixerSend::default() });
+        s.mixer[2].sends.push(MixerSend { target: 1, level: 1.0, ..MixerSend::default() });
+        assert_eq!(reach_of(&s, 1), vec![false, true, true]);
+        assert_eq!(reach_of(&s, 2), vec![false, true, true]);
+
+        // a live insert in the cycle: the bypass walk terminates and covers both inserts
+        s.mixer[1].input_channel = 0;
+        s.mixer[1].monitor = InputMonitor::On;
+        assert_eq!(bypass_tracks(&s, &[]), tracks(&[0, 1, 1]));
+        // an armed take through the cycle holds both inserts, so nothing is bypassed
+        assert!(bypass_tracks(&s, &[1]).is_empty());
+    }
+
+    #[test]
+    fn a_live_input_needs_an_input_and_arm_or_monitor_on() {
+        let mut s = song_with_tracks(3);
+        assert!(!is_live(&s, 1, &[1])); // no audio input
+        s.mixer[1].input_channel = 0;
+        assert!(!is_live(&s, 1, &[])); // "when armed", not armed
+        assert!(is_live(&s, 1, &[1]));
+        s.mixer[1].monitor = InputMonitor::On;
+        assert!(is_live(&s, 1, &[]));
+        // the Master and out-of-range inserts are never live
+        s.mixer[0].input_channel = 0;
+        assert!(!is_live(&s, 0, &[0]) && !is_live(&s, 9, &[9]));
+        // an armed insert without an input is not a live path
+        let mut s = song_with_tracks(3);
+        assert!(bypass_tracks(&s, &[2]).is_empty());
+    }
+
+    #[test]
+    fn a_slot_mask_is_read_only_inside_its_bounds() {
+        assert!(!bypassed(&[], 0, 0));
+        assert!(!bypassed(&[!0u32], -1, 0) && !bypassed(&[!0u32], 0, -1));
+        assert!(!bypassed(&[!0u32], 1, 0)); // no mask for that track
+        assert!(bypassed(&[1], 0, 0) && !bypassed(&[1], 0, 1));
     }
 }

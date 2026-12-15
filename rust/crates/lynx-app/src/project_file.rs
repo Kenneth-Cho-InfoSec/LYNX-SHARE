@@ -3921,17 +3921,18 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
     let surface_outputs = d.surface_outputs();
     d.wires.retain(|w| !(w.from == PATCH_SURFACE && w.from_port >= surface_outputs));
     if let Some(rack) = get(v, "rack") {
-        // Boundary: the saved nodes/wires are kept as written. The C++ recompiles its cables,
-        // Surface and published parameters from the RackDoc (`rack::compile`); that recompile is
-        // not ported — `patcher_from_json_checked` refuses such a document with an explicit error.
+        // The saved nodes/wires are kept as written by this lenient loader; the strict loader
+        // (`patcher_from_json_checked`) recompiles cables/Surface/published from the RackDoc
+        // (`crate::rack::compile`, the C++ `rack::compile`).
         d.rack.push(rack_from_json(rack, d.nodes.size() as i32));
     }
     d
 }
 
 /// Strict patcher load: the document must be an object with array members where present, and a
-/// RackDoc document is refused explicitly (its cables would be recompiled from the RackDoc,
-/// which is not ported; the lenient `patcher_from_json` keeps the saved nodes/wires instead).
+/// RackDoc document's cables, Surface and published parameters are recompiled from the RackDoc
+/// (`crate::rack::compile`, the C++ `rack::compile` on load); the lenient `patcher_from_json`
+/// keeps the saved nodes/wires instead.
 pub fn patcher_from_json_checked(v: &Json) -> Result<PatcherDoc, String> {
     if !v.is_object() {
         return Err("patcher document is not an object".into());
@@ -3943,10 +3944,11 @@ pub fn patcher_from_json_checked(v: &Json) -> Result<PatcherDoc, String> {
             }
         }
     }
-    if present(v, "rack") {
-        return Err("patcher rack document needs RackDoc cable recompilation, which is not ported; the saved nodes and wires are kept on load".into());
+    let mut doc = patcher_from_json(v);
+    if !doc.rack.is_empty() {
+        crate::rack::compile(&mut doc);
     }
-    Ok(patcher_from_json(v))
+    Ok(doc)
 }
 
 fn echo_to_json(e: &lynx_core::song::values::EchoSettings) -> Json {
@@ -6627,14 +6629,16 @@ mod tests {
         use lynx_core::song::mixer::{EffectKind, PatchNode};
         use lynx_core::song::values::{PatchParam, PatchWire, SurfaceControl};
 
-        // The strict loader: plain documents parse, a RackDoc document is an explicit error
-        // (cable recompilation is not ported), malformed shapes name the member at fault.
+        // The strict loader: plain documents parse, a RackDoc document's cables/Surface/published
+        // are recompiled from the RackDoc, malformed shapes name the member at fault.
         let plain = parse(r#"{"nodes":[],"wires":[]}"#).unwrap();
         assert!(patcher_from_json_checked(&plain).is_ok());
         let rack = parse(r#"{"nodes":[],"rack":{"kind":"chain"}}"#).unwrap();
-        let err = patcher_from_json_checked(&rack).unwrap_err();
-        assert!(err.contains("not ported"), "{err}");
-        assert!(err.contains("recompilation"), "{err}");
+        let compiled = patcher_from_json_checked(&rack).unwrap();
+        assert_eq!(compiled.rack.len(), 1);
+        assert_eq!(compiled.surface.len(), crate::rack::SURFACE_OUTPUTS);
+        assert_eq!(compiled.published.len(), crate::rack::SURFACE_OUTPUTS);
+        assert_eq!(compiled.surface[crate::rack::SELECTOR_OUTPUT as usize].name, "Chain Selector");
         assert!(patcher_from_json_checked(&parse("3").unwrap()).is_err());
         let err = patcher_from_json_checked(&parse(r#"{"nodes":{}}"#).unwrap()).unwrap_err();
         assert!(err.contains("nodes"), "{err}");

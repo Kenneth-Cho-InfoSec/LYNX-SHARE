@@ -15,7 +15,9 @@ not in `lynx-engine` / `lynx-platform`.
   - one click `Voice` (beat / downbeat gains, downbeat two semitones up, linear resampling, a new click
     cuts the old one);
   - `beatAt` / `Span` / `Beat`: the meter's beat grid, a 6/8 bar clicked in eighths, the count-in running
-    the first span's grid backwards;
+    the first span's grid backwards; tests include `Follow190fgTests.inc`'s
+    `follow190fg_metronome_clicks_the_meters_beats` enumeration (added while `cargo test` was blocked by
+    dep compile errors, unverified by a run at the time);
   - `Metronome`: `prepare` and `render` (count-in, metronome / only-while-recording switches, the
     Playlist signature table's seqlock version check, the volume law from `lynx_platform::value_math`).
   - Boundaries: the transport atomics are a `TransportState` snapshot; reading FL's WAV files is the
@@ -62,11 +64,16 @@ not in `lynx-engine` / `lynx-platform`.
   `Mp3Format.*`, `WavPackFormat.*`: the format-reader logic (signature look, whole-file read, size cap,
   stream rewind on failure, metadata, channel reading with the last channel repeated and zeros past the
   end). The decoders (`core/Ncw.h`, `core/Mp3Decoder.h`, `core/WavPack.h`) are behind the `NcwDecoder` /
-  `Mp3Decoder` / `WavPackDecoder` traits: `lynx-codecs` is empty, so no decoder is bound here.
+  `Mp3Decoder` / `WavPackDecoder` traits: `lynx-codecs` is empty, so no decoder is bound here. Failure
+  paths match the C++ `fail()` exactly: every failure (signature, decode, empty) rewinds to 0 when
+  `deleteStreamIfOpeningFails` is false (the MP3/NCW ports originally rewound to the look's start on
+  signature failure and not at all on decode failure; fixed with tests for all three readers).
 - `aac_encoder.rs` — `src/engine/AacEncoder.{h,cpp}`: the Linux / BSD branch (no system AAC encoder:
   `available()` false, the reason, `encode` fails with it) with the encoder behind `AacBackend`.
 - `cv_wait.rs` — `src/platform/CvWait.h`: the timed condition-variable waits and the Windows rounding-up
-  rule (`rounded_up_millis`).
+  rule (`rounded_up_millis`). Tests include the three `Lighter190laTests.inc` cases (predicate already
+  true, timeout never early incl. a fractional 2.5 ms, notify wakes) — added while `cargo test` was
+  blocked by `lynx-fx` compile errors in deps, so unverified by a run at the time.
 - `prefault_memory.rs` — `src/platform/PrefaultMemory.h`: `/proc/self/maps` parsing and the
   new-or-grown anonymous region selection with the per-region / total caps; the populate call
   (`madvise`) is a closure.
@@ -75,7 +82,9 @@ not in `lynx-engine` / `lynx-platform`.
   elsewhere).
 - `helper_dock.rs` — `src/platform/HelperDock.h` + the helper policy of `src/core/HelperDock.h`: command
   line tokenizing, the accessory / prohibited / regular decision, applying the policy through `DockHost`
-  (macOS `NSApp`; `NoDock` elsewhere) and reading another process's policy.
+  (macOS `NSApp`; `NoDock` elsewhere) and reading another process's policy. Tests include the exact argv
+  lists of `HelperDock190urTests.inc`'s `helperdock190ur_helpers_are_not_regular_apps` (same blockage
+  note as the metronome enumeration).
 - `thread_instructions.rs` — `src/platform/ThreadInstructions.h`: the counter wrapper and the
   difference, with `perf_event_open` behind `InstructionCounter` (`Unavailable` elsewhere).
 

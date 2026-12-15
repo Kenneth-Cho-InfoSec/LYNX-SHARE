@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 lynx-core = { workspace = true }
+lynx-core-e = { workspace = true }
+lynx-core-j = { workspace = true }
 lynx-formats = { workspace = true }
 lynx-engine = { workspace = true }
 lynx-dsp = { workspace = true }

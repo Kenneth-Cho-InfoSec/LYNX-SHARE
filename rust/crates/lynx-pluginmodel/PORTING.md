@@ -41,8 +41,9 @@
 - `StateParams.cpp`'s `Table::with` (writing a control back into the state) ->
   `src/pluginlayout_state.rs`, exposed as `effectstate::state_with` /
   `pluginlayout::state_with` (with `state_read` as the matching `Table::get`):
-  Maximus, Multiband Delay, EQUO, Convolver, Vocodex and Love Philter. Love
-  Philter also gained C++'s `Doc` setters and `writeDoc` (the document is
+  Maximus, Multiband Delay, EQUO, Convolver, Vocodex and Love Philter.
+  `StateParams.cpp`'s `bankControl` is `pluginlayout::bank_control`.
+  Love Philter also gained C++'s `Doc` setters and `writeDoc` (the document is
   re-serialised as stored-block zlib through `lynx-formats`). Fruity Delay
   Bank's write side is in `pluginlayout.rs` (`delay_bank_with`, with the
   `fldbank::parse`/`serialise` pair it needs, version 15 times rescaled).

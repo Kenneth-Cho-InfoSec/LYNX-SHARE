@@ -1608,7 +1608,7 @@ mod tests {
         let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0x9104, 0x10000, |_| panic!("must not read"));
         assert_eq!(frames, vec![0x8000]);
         // fp + 16 past the stack top: no record is read
-        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0xFFF0, 0x10000, |_| panic!("must not read"));
+        let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0xFFF0, 0xFFFF, |_| panic!("must not read"));
         assert_eq!(frames, vec![0x8000]);
         // fp + 16 exactly at the top: the record is read
         let frames = aarch64_vdso_frames(0x8000, 0, 0x9000, 0xFFF0, 0x10000, |fp| {

@@ -34,6 +34,8 @@ No C++ files or other crates were touched. The port is safe Rust with no
 | `src/stream.rs` | `open_utils.c` metadata parsing / `unpack_init`, `unpack.c`, `fixup_samples` |
 | `src/file.rs` | `open_utils.c` open path, `unpack_utils.c` sample loop, `unpack_seek.c` (`WavpackSeekSample64`, including the DSD decimation warm-up) |
 | `src/tags.rs` | `tags.c` (`load_tag`, `valid_tag`, `editable_tag`), APE/ID3 structs in `wavpack_local.h` |
+| `src/endian.rs` | `common_utils.c` (`WavpackLittleEndianToNative`, `WavpackNativeToLittleEndian`, `WavpackBigEndianToNative`, `WavpackNativeToBigEndian`) |
+| `src/config.rs` | `wavpack.h` (`WavpackConfig`, `CONFIG_*`, `QMODE_*`), decode-side config fill in `open_utils.c` |
 
 ## Supported
 
@@ -78,6 +80,37 @@ No C++ files or other crates were touched. The port is safe Rust with no
   `OPEN_EDIT_TAGS` rejects begins-file tags with C's error text. The
   vendored tree lacks `tag_utils.c`, so the `WavpackGetTagItem*` buffer
   semantics are expressed as slices instead.
+- **Information getters** (`common_utils.c`): `channel_mask`,
+  `reduced_channels`, `float_norm_exp`, `version`, `file_format`,
+  `file_extension`, `qualify_mode`, `error_message`, `lossy_blocks`,
+  `num_samples` / `sample_index32` (32-bit truncations), `file_size` /
+  `file_size64`, `ratio`, `average_bitrate(count_wvc)`, `instant_bitrate`,
+  `channel_layout(reorder)`, `channel_identities`, plus
+  `library_version` / `library_version_string` in `lib.rs`. `mode()` now
+  carries every `WavpackGetMode` bit (HIGH/VERY_HIGH pre-0x405 rule, FAST,
+  EXTRA with xmode, SFX, DNS 0x407+ rule, qmode in the top byte), backed by
+  the `xmode`, `ID_ALT_EXTENSION`, channel-identity and channel-reordering
+  storage in `process_metadata` (first identities block wins; reordering
+  entries >= channel count clamp to 0, missing entries fill with identity).
+- **Endian conversions** (`endian.rs`, re-exported at the crate root):
+  `D`/`L`/`S` words, digit skips, unknown tokens ignored, as in C. A
+  truncated tail (format demands more bytes than remain) is left untouched
+  instead of walking off the buffer as C does.
+- **Tag item getters** (`WavpackFile::num_tag_items` / `get_tag_item` /
+  `get_tag_item_indexed`, also on `LoadedTag`): slice semantics for the
+  `WavpackGetTagItem*` family, derived from the in-repo layouts since
+  `tag_utils.c` is not vendored — APE items split into text/binary classes
+  by `APE_TAG_TYPE_BINARY`, counts follow the parsed items; ID3v1 tags
+  expose the non-empty struct fields as Title/Artist/Album/Year/Comment
+  items in struct order (genre byte excluded: no in-repo name table).
+- **Config snapshot + samples-in-frame**: `WavpackFile::config()` returns
+  the decode-filled `WavpackConfig` (flags, channels/mask, bits/bytes,
+  stored float norm exp, raw sample rate, xmode, qmode, MD5 state;
+  encode-only fields zero), and `num_samples_in_frame()` returns the
+  current block's `block_samples` (no in-repo call site or vendored impl;
+  semantics forced by the name and the single candidate header field).
+  The encoder side (`WavpackSetConfiguration` validation, packing) is in
+  `pack_utils.c`, not vendored, and is not ported.
 - **RIFF wrapper retrieval** (`WavpackFile::wrapper_data` / `wrapper_bytes` /
   `free_wrapper`): `ID_RIFF_HEADER`/`ID_RIFF_TRAILER` payloads concatenated
   in file order, `ID_ALT_HEADER`/`ID_ALT_TRAILER` only with
@@ -93,10 +126,14 @@ No C++ files or other crates were touched. The port is safe Rust with no
   "deprecated" error as the C build without `ENABLE_LEGACY`.
 - Wrapper re-export on decode (writing `.wv` files): the decoder only
   retrieves stored wrapper bytes (below); it never emits WavPack data.
+- `WavpackGetTagItem*` C buffer semantics (`tag_utils.c`, absent from the
+  vendored tree): exposed as slices instead (see Supported). Likewise
+  `WavpackSeekTrailingWrapper` is unneeded here: the trailer is collected
+  at open (see above).
 
 ## Tests
 
-`cargo test -p lynx-codecs-c` -> **30 unit + 58 fixture tests, all passing**
+`cargo test -p lynx-codecs-c` -> **41 unit + 75 fixture tests, all passing**
 (16 of the fixture tests cover `seek_sample64`: fixed targets, random seek
 sequences (deterministic LCG) checked against sequential decoding and the
 reference `.raw` dumps, and position/progress invariants).
@@ -135,5 +172,20 @@ Also tested:
 - wrapper retrieval: `OPEN_WRAPPER` gating, byte-exact RIFF header from a
   fixture, synthesized trailer + ALT gating, truncated trailing block;
   MD5 multi-entry (last wins) and bad-length entries ignored.
+- information getters: mode bits for fast/high/very-high/float/hybrid/DNS/DSD
+  fixtures, channel masks and identities (mono/stereo/6-channel), ratio and
+  file-size formulas, average bitrate on the >0.1 s multi-block fixture,
+  instant bitrate from the loaded block, DSD qualify mode/extension/format,
+  plus synthesized trailing `ID_ALT_EXTENSION` (alphanumeric filter) and
+  `ID_NEW_CONFIG_BLOCK` (format/qmode/layout/reordering clamp) blocks;
+- tag item getters: text/binary class split, per-class indexed order and
+  key lookup on synthesized APE tags, ID3v1 field items in struct order,
+  empty without `OPEN_TAGS`;
+- endian conversions: LE/BE/native word values checked against `to_ne_bytes`
+  of the same integers, round-trip identity, digit skips/unknown tokens,
+  truncated tails left untouched;
+- config snapshot and `num_samples_in_frame`: header-derived fields on
+  stereo/very-high/DSD/float/hybrid fixtures, frame size tracking block
+  boundaries in the multi-block fixture;
 - the 2-channel wrapper rejects >2 channels and DSD;
 - multichannel decoding matches the reference for all 6 channels.

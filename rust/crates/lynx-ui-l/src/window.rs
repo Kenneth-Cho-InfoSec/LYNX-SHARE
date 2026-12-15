@@ -1,5 +1,7 @@
 //! Port of the JUCE-free logic of `src/ui/PluginWindow.cpp`: the crash prompt's text and buttons,
-//! the separate-process hint and rule, and the parameter targets "Link all parameters..." queues.
+//! the separate-process hint and rule, the parameter targets "Link all parameters..." queues,
+//! the wrapper settings page's tabs, the Processing menu, and the small window decisions
+//! (module ownership, the build text, the latency line, MIDI port ids).
 //! Opening windows, docking and the plugin host itself are host glue.
 
 use lynx_core::midicontrols::CC_BASE;
@@ -48,6 +50,209 @@ pub fn crash_prompt(plugin: &str, on_load: bool, can_separate: bool) -> CrashPro
     }
     p.buttons.push("Close".to_owned());
     p
+}
+
+/// The module path belongs to this plugin: its file, or a file inside its bundle (a .vst3 / .clap
+/// folder). The C++ compares on Windows paths, ignoring case.
+pub fn module_of_plugin(module: &str, file: &str) -> bool {
+    if file.is_empty() {
+        return false;
+    }
+    let module = module.to_lowercase();
+    let file = file.to_lowercase();
+    module == file || module.starts_with(&format!("{}\\", file.trim_end_matches(['\\', '/'])))
+}
+
+/// FL's Info › Type build text: "" where 32-bit plugins do not run, else the build and how it runs.
+pub fn bits_text(bridge32_supported: bool, bridged32: bool, sandboxed_or_dead: bool) -> String {
+    if !bridge32_supported {
+        return String::new();
+    }
+    if bridged32 {
+        return "  (32bit - bridged)".to_owned();
+    }
+    let how = if sandboxed_or_dead { "64bit - bridged" } else { "64bit - native" };
+    format!("  ({how})")
+}
+
+/// A wrapper option row is hidden when it is "Make bridged" and the plugin is a 32-bit one
+/// (a 32-bit plugin always runs bridged).
+pub fn hidden_option(is_separate_process_option: bool, bridged32: bool) -> bool {
+    is_separate_process_option && bridged32
+}
+
+/// The id a MIDI port shows in its combo box: the em dash is 1, port 0 is 2, … (-1: no port).
+pub fn port_combo_id(port: i32) -> i32 {
+    port + 2
+}
+
+/// The latency line of the wrapper's Settings page: a hand-set value, the plugin's report, or "none".
+pub fn latency_text(override_ms: f32, reported_samples: i32, sample_rate: f64) -> String {
+    let text = if override_ms >= 0.0 {
+        format!("{} ms (set by hand)", decimals(override_ms as f64, 2))
+    } else if reported_samples > 0 {
+        format!(
+            "{} samples ({} ms)",
+            reported_samples,
+            decimals(reported_samples as f64 * 1000.0 / sample_rate, 1)
+        )
+    } else {
+        "none".to_owned()
+    };
+    text + "  \u{25be}"
+}
+
+/// A value with `digits` places, as JUCE's String(value, digits) rounds it.
+fn decimals(value: f64, digits: u32) -> String {
+    let scale = 10f64.powi(digits as i32);
+    format!("{:.1$}", (value * scale).round() / scale, digits as usize)
+}
+
+/// One entry of the wrapper's Processing menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessingNode {
+    Item {
+        text: String,
+        enabled: bool,
+        ticked: bool,
+        action: Option<ProcessingAction>,
+    },
+    Sub {
+        text: String,
+        items: Vec<ProcessingNode>,
+    },
+}
+
+/// What a Processing menu entry changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessingAction {
+    FixedBuffers,
+    MaxSizeBuffers,
+    HostMaxBuffer,
+    SeparateProcess,
+    AlwaysSeparate,
+    Threaded,
+    AllowSmartDisable,
+    MidiInPort(i32),
+}
+
+/// The plugin fields `pluginProcessingMenu` reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessingState {
+    pub name: String,
+    pub fixed_buffers: bool,
+    pub max_size_buffers: bool,
+    pub host_max_buffer: bool,
+    pub separate_process: bool,
+    pub threaded: bool,
+    pub allow_smart_disable: bool,
+    pub midi_in_port: i32,
+}
+
+impl Default for ProcessingState {
+    fn default() -> Self {
+        // FL's defaults: threaded and smart disable allowed, no MIDI input port.
+        Self {
+            name: String::new(),
+            fixed_buffers: false,
+            max_size_buffers: false,
+            host_max_buffer: false,
+            separate_process: false,
+            threaded: true,
+            allow_smart_disable: true,
+            midi_in_port: -1,
+        }
+    }
+}
+
+fn processing_item(text: String, enabled: bool, ticked: bool, action: ProcessingAction) -> ProcessingNode {
+    ProcessingNode::Item { text, enabled, ticked, action: Some(action) }
+}
+
+/// The wrapper's Processing menu: the buffer options (the sub-options need fixed buffers), the
+/// separate-process choices, and the MIDI input port. `sandbox_all`: Options runs every plugin in
+/// a separate process; `bridged32`: this plugin is a 32-bit one; `always_separate`: the plugin is
+/// on "always in its own process" in every project.
+pub fn processing_menu(
+    state: &ProcessingState,
+    sandbox_all: bool,
+    bridged32: bool,
+    always_separate: bool,
+) -> Vec<ProcessingNode> {
+    let mut menu = Vec::new();
+    menu.push(processing_item(
+        "Use fixed size buffers (adds latency)".to_owned(),
+        true,
+        state.fixed_buffers,
+        ProcessingAction::FixedBuffers,
+    ));
+    menu.push(processing_item(
+        "Process maximum size buffers (more latency, only when necessary)".to_owned(),
+        state.fixed_buffers,
+        state.fixed_buffers && state.max_size_buffers,
+        ProcessingAction::MaxSizeBuffers,
+    ));
+    menu.push(processing_item(
+        "Use maximum buffer size from host".to_owned(),
+        state.fixed_buffers,
+        state.fixed_buffers && state.host_max_buffer,
+        ProcessingAction::HostMaxBuffer,
+    ));
+    if !bridged32 {
+        menu.push(processing_item(
+            if sandbox_all {
+                "Run in a separate process (on for all plugins in Options)".to_owned()
+            } else {
+                "Run in a separate process".to_owned()
+            },
+            !sandbox_all,
+            sandbox_all || state.separate_process,
+            ProcessingAction::SeparateProcess,
+        ));
+    }
+    if !sandbox_all && !bridged32 && !state.name.is_empty() {
+        menu.push(processing_item(
+            format!("Always run {} in a separate process", state.name),
+            true,
+            always_separate,
+            ProcessingAction::AlwaysSeparate,
+        ));
+    }
+    menu.push(processing_item(
+        "Allow threaded processing".to_owned(),
+        true,
+        state.threaded,
+        ProcessingAction::Threaded,
+    ));
+    menu.push(processing_item(
+        "Allow smart disable".to_owned(),
+        true,
+        state.allow_smart_disable,
+        ProcessingAction::AllowSmartDisable,
+    ));
+    let mut ports = vec![processing_item(
+        "None".to_owned(),
+        true,
+        state.midi_in_port < 0,
+        ProcessingAction::MidiInPort(-1),
+    )];
+    for port in 0..32 {
+        ports.push(processing_item(
+            format!("Port {port}"),
+            true,
+            state.midi_in_port == port,
+            ProcessingAction::MidiInPort(port),
+        ));
+    }
+    menu.push(ProcessingNode::Sub {
+        text: if state.midi_in_port >= 0 {
+            format!("MIDI input port ({})", state.midi_in_port)
+        } else {
+            "MIDI input port".to_owned()
+        },
+        items: ports,
+    });
+    menu
 }
 
 /// Every parameter of a plugin as an automation target (FL: every parameter of the plugin):
@@ -149,5 +354,105 @@ mod tests {
         // a target that is not a parameter gets nothing
         let none = AutomationTarget { kind: AutomationTargetKind::MixerVolume, ..base };
         assert!(all_parameter_targets(none, 5).is_empty());
+    }
+
+    /// Derived from `PluginWindow.cpp`'s `moduleOfPlugin`: the plugin's file, or a file in its bundle.
+    #[test]
+    fn a_module_belongs_to_its_plugin_file_or_bundle() {
+        assert!(module_of_plugin("C:\\Plugins\\Serum.vst3", "C:\\Plugins\\Serum.vst3"));
+        assert!(module_of_plugin("c:\\plugins\\serum.VST3", "C:\\Plugins\\Serum.vst3")); // case differs
+        assert!(!module_of_plugin("C:/Plugins/Serum.vst3", "C:\\Plugins\\Serum.vst3")); // the C++ compares the path text as it is
+        assert!(module_of_plugin("C:\\Plugins\\Serum.vst3\\Contents\\x64\\Serum.dll", "C:\\Plugins\\Serum.vst3\\"));
+        assert!(!module_of_plugin("C:\\Plugins\\Serum2.vst3", "C:\\Plugins\\Serum.vst3")); // not a prefix of another name
+        assert!(!module_of_plugin("C:\\Plugins\\Serum.vst3x\\a.dll", "C:\\Plugins\\Serum.vst3"));
+        assert!(!module_of_plugin("C:\\Plugins\\Serum.vst3", "")); // no file: nothing belongs to it
+    }
+
+    /// Derived from the wrapper Settings page's `bitsText`.
+    #[test]
+    fn the_build_text_says_how_the_plugin_runs() {
+        assert_eq!(bits_text(false, false, false), "");
+        assert_eq!(bits_text(true, true, false), "  (32bit - bridged)");
+        assert_eq!(bits_text(true, false, false), "  (64bit - native)");
+        assert_eq!(bits_text(true, false, true), "  (64bit - bridged)");
+        assert!(hidden_option(true, true));
+        assert!(!hidden_option(true, false));
+        assert!(!hidden_option(false, true));
+    }
+
+    /// Derived from `inPort.setSelectedId (ref->midiInPort + 2)`.
+    #[test]
+    fn midi_ports_map_to_combo_ids() {
+        assert_eq!(port_combo_id(-1), 1);
+        assert_eq!(port_combo_id(0), 2);
+        assert_eq!(port_combo_id(31), 33);
+    }
+
+    /// Derived from the Settings page's latency line.
+    #[test]
+    fn latency_text_prefers_a_hand_set_value() {
+        assert_eq!(latency_text(-1.0, 480, 48000.0), "480 samples (10.0 ms)  \u{25be}");
+        assert_eq!(latency_text(12.5, 480, 48000.0), "12.50 ms (set by hand)  \u{25be}");
+        assert_eq!(latency_text(-1.0, 0, 48000.0), "none  \u{25be}");
+        assert_eq!(latency_text(0.0, 0, 48000.0), "0.00 ms (set by hand)  \u{25be}");
+    }
+
+    fn item_text(n: &ProcessingNode) -> &str {
+        match n {
+            ProcessingNode::Item { text, .. } | ProcessingNode::Sub { text, .. } => text,
+        }
+    }
+
+    /// Derived from `pluginProcessingMenu` in `PluginWindow.cpp`.
+    #[test]
+    fn processing_menu_follows_the_plugin_options() {
+        let s = ProcessingState::default();
+        let menu = processing_menu(&s, false, false, false);
+        assert_eq!(menu.len(), 7);
+        assert_eq!(item_text(&menu[0]), "Use fixed size buffers (adds latency)");
+        // the buffer sub-options need fixed buffers
+        for i in 1..=2 {
+            assert!(matches!(menu[i], ProcessingNode::Item { enabled: false, ticked: false, .. }));
+        }
+        assert!(matches!(menu[3], ProcessingNode::Item { enabled: true, ticked: false, .. }));
+        // no "Always run" for an unnamed plugin
+        assert_eq!(item_text(&menu[4]), "Allow threaded processing");
+        assert!(matches!(menu[4], ProcessingNode::Item { ticked: true, .. }));
+        assert_eq!(item_text(&menu[5]), "Allow smart disable");
+
+        let mut fixed = s.clone();
+        fixed.fixed_buffers = true;
+        fixed.max_size_buffers = true;
+        let menu = processing_menu(&fixed, false, false, false);
+        assert!(matches!(menu[1], ProcessingNode::Item { enabled: true, ticked: true, .. }));
+        assert!(matches!(menu[2], ProcessingNode::Item { enabled: true, ticked: false, .. }));
+
+        // Options runs every plugin in a separate process: the item says so and cannot be changed
+        let menu = processing_menu(&s, true, false, false);
+        assert!(matches!(&menu[3], ProcessingNode::Item { text, enabled: false, ticked: true, .. }
+            if text == "Run in a separate process (on for all plugins in Options)"));
+
+        // a named plugin, always separate: its own item, ticked
+        let mut named = s.clone();
+        named.name = "Serum".into();
+        let menu = processing_menu(&named, false, false, true);
+        assert_eq!(item_text(&menu[4]), "Always run Serum in a separate process");
+        assert!(matches!(menu[4], ProcessingNode::Item { ticked: true, .. }));
+
+        // a 32-bit plugin always runs bridged: neither separate-process item
+        let menu = processing_menu(&named, false, true, true);
+        assert!(!menu.iter().any(|n| item_text(n).starts_with("Run in a separate")));
+        assert!(!menu.iter().any(|n| item_text(n).starts_with("Always run")));
+        assert_eq!(menu.len(), 6);
+
+        // the MIDI port submenu: None and 32 ports, the current one ticked
+        let mut port = s.clone();
+        port.midi_in_port = 5;
+        let menu = processing_menu(&port, false, false, false);
+        let Some(ProcessingNode::Sub { text, items }) = menu.last() else { panic!("no port submenu") };
+        assert_eq!(text, "MIDI input port (5)");
+        assert_eq!(items.len(), 33);
+        assert!(matches!(&items[0], ProcessingNode::Item { text, ticked: false, .. } if text == "None"));
+        assert!(matches!(&items[6], ProcessingNode::Item { text, ticked: true, .. } if text == "Port 5"));
     }
 }

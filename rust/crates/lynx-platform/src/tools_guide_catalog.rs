@@ -287,4 +287,22 @@ mod tests {
         assert!(PLUGINS.len() >= 200);
         assert!(other_ids <= 1, "{other_ids}");
     }
+
+    // src/core/PluginHelp.h slug(): lower case ASCII alphanumerics, every run of other bytes one "-",
+    // no leading or trailing dash.
+    #[test]
+    fn plugin_slug_follows_plugin_help() {
+        assert_eq!(plugin_slug(""), "");
+        assert_eq!(plugin_slug("---"), ""); // a trailing run adds nothing
+        assert_eq!(plugin_slug("Aether"), "aether");
+        assert_eq!(plugin_slug("  Aether  "), "aether"); // leading / trailing separators dropped
+        assert_eq!(plugin_slug("A--B__C"), "a-b-c"); // a run of any bytes is one dash
+        assert_eq!(plugin_slug("Fruity 7 Band EQ"), "fruity-7-band-eq");
+        assert_eq!(plugin_slug("X-Y Controller"), "x-y-controller");
+        assert_eq!(plugin_slug("3x Osc"), "3x-osc"); // digits are kept
+        assert_eq!(plugin_slug("GMSynth (FLM)"), "gmsynth-flm");
+        assert_eq!(plugin_slug("Reverb 2"), "reverb-2");
+        // non-ASCII bytes are separators (the C++ checks isalnum only below 128)
+        assert_eq!(plugin_slug("Café"), "caf");
+    }
 }

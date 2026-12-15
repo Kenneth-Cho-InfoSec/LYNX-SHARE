@@ -39,9 +39,26 @@ pub trait TestPlugin {
     fn set_parameter(&self, index: usize, value: f32);
     fn note_on(&mut self, key: i32, velocity: f32);
     fn render(&mut self, left: &mut [f32], right: &mut [f32], frames: usize);
+    /// The host's position for the block (`setPlayHead`): `FixedHead` below.
+    fn set_play_head(&mut self, position: Option<&PlayHeadInfo>);
     fn state(&self) -> Vec<u8>;
     fn is_dead(&self) -> bool;
     fn bridged32(&self) -> bool;
+}
+
+/// A play head position (`juce::AudioPlayHead::PositionInfo`) as the bridge test sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlayHeadInfo {
+    pub bpm: Option<f64>,
+    pub ppq: Option<f64>,
+    pub is_playing: bool,
+    pub time_signature: Option<(i32, i32)>,
+}
+
+/// `FixedHead`: a fixed position (137 BPM, playing, beat 8, 3/4) so the test plugin reports the tempo it
+/// read through `audioMasterGetTime` in its state.
+pub fn fixed_head() -> PlayHeadInfo {
+    PlayHeadInfo { bpm: Some(137.0), ppq: Some(8.0), is_playing: true, time_signature: Some((3, 4)) }
 }
 
 /// The test plugin's chunk inside a saved state: `'LXV2'`, gain, tempo / 1000.
@@ -250,6 +267,8 @@ pub fn run(host: &mut dyn TestBridge, plugin_arg: &str, report_path: &str, compa
     // 3. play a note (1 s, 512-sample blocks as the audio device would ask), timed per block
     let mut left = vec![0.0f32; 96000];
     let mut right = vec![0.0f32; 96000];
+    let head = fixed_head();
+    remote.set_play_head(Some(&head));
     remote.note_on(69, 1.0);
     let child_cpu0 = host.cpu_ms(pid);
     let own_cpu0 = thread_cpu_ms();
@@ -425,11 +444,12 @@ mod tests {
         death_after: Option<usize>,
         renders: usize,
         bridged32: bool,
+        play_head: Option<PlayHeadInfo>,
     }
 
     impl FakePlugin {
         fn new(pid: i32, rate: f64, hz: f64, gain: Arc<Mutex<f32>>, dead: Arc<AtomicBool>, death_after: Option<usize>, bridged32: bool) -> Self {
-            Self { pid, rate, hz, phase: 0.0, gain, dead, death_after, renders: 0, bridged32 }
+            Self { pid, rate, hz, phase: 0.0, gain, dead, death_after, renders: 0, bridged32, play_head: None }
         }
     }
 
@@ -459,6 +479,9 @@ mod tests {
             }
         }
         fn note_on(&mut self, _key: i32, _velocity: f32) {}
+        fn set_play_head(&mut self, position: Option<&PlayHeadInfo>) {
+            self.play_head = position.copied();
+        }
         fn render(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
             self.renders += 1;
             if self.death_after.is_some_and(|n| self.renders >= n) {
@@ -480,7 +503,9 @@ mod tests {
         fn state(&self) -> Vec<u8> {
             let mut state = b"LXV2".to_vec();
             state.extend_from_slice(&self.gain.lock().unwrap().to_le_bytes());
-            state.extend_from_slice(&0.137f32.to_le_bytes());
+            // the tempo the plugin read from its play head, as the test plugin's chunk keeps it (tempo / 1000)
+            let tempo = self.play_head.and_then(|head| head.bpm).unwrap_or(0.0) as f32 / 1000.0;
+            state.extend_from_slice(&tempo.to_le_bytes());
             state
         }
         fn is_dead(&self) -> bool {
@@ -581,6 +606,16 @@ mod tests {
 
     fn report_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("lynx-bridge32test-{}-{name}.txt", std::process::id()))
+    }
+
+    #[test]
+    fn the_fixed_play_head_is_the_cpp_position() {
+        // Bridge32Test.cpp FixedHead: 137 BPM, playing, beat 8, 3/4
+        let head = fixed_head();
+        assert_eq!(head.bpm, Some(137.0));
+        assert_eq!(head.ppq, Some(8.0));
+        assert!(head.is_playing);
+        assert_eq!(head.time_signature, Some((3, 4)));
     }
 
     #[test]

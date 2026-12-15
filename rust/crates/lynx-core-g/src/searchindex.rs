@@ -586,6 +586,87 @@ mod tests {
     }
 
     #[test]
+    fn folder_matches_and_text_edges() {
+        // Some wins when a folder is in both sets
+        let mut fm = FolderMatches::default();
+        assert_eq!(fm.of("/x"), Contents::Unknown);
+        fm.none.insert("/x".into());
+        assert_eq!(fm.of("/x"), Contents::None);
+        fm.some.insert("/x".into());
+        assert_eq!(fm.of("/x"), Contents::Some);
+
+        let mut index = Index::default();
+        let text = "LYNX browser index 1\r\n\
+            D\t5\t/a\r\n\
+            F\tx.wav\r\n\
+            S\tb\r\n\
+            D\t6\t/a/b\r\n\
+            F\ty.txt\r\n\
+            D\t7\t/a/c\r\n\
+            R\t/a\r\n";
+        assert!(index.from_text(text));
+        let m = index.folder_matches(&|n: &str| n.ends_with(".wav"));
+        assert_eq!((m.of("/a"), m.of("/a/b"), m.of("/a/c"), m.of("/other")), (Contents::Some, Contents::None, Contents::None, Contents::Unknown));
+        let m = index.folder_matches(&|n: &str| n.ends_with(".txt"));
+        assert_eq!((m.of("/a"), m.of("/a/b")), (Contents::Some, Contents::Some));
+
+        // a bad header clears and fails; odd lines are ignored or end the current folder
+        assert!(!index.from_text("nope"));
+        assert_eq!(index.folder_count(), 0);
+        let text = "LYNX browser index 1\n\
+            D\t5\t/x\n\
+            F\ta.wav\n\
+            S\tsub\n\
+            bad line\n\
+            F\tbefore\n\
+            D\tno-tab\n\
+            F\tafter\n\
+            D\tnotanumber\t/y\n\
+            F\tb.wav\n\
+            Q\tignored\n\
+            R\t/x\n";
+        assert!(index.from_text(text));
+        assert_eq!(index.folders.get("/x").unwrap().time, 5);
+        assert_eq!(index.folders.get("/x").unwrap().files, vec!["a.wav".to_string(), "before".to_string()]);
+        assert_eq!(index.folders.get("/x").unwrap().subfolders, vec!["sub".to_string()]);
+        assert_eq!(index.folders.get("/y").unwrap().time, 0);
+        assert_eq!(index.folders.get("/y").unwrap().files, vec!["b.wav".to_string()]);
+        assert!(index.is_complete("/x"));
+        let out = index.to_text();
+        assert!(out.starts_with("LYNX browser index 1\nR\t/x\n"));
+    }
+
+    #[test]
+    fn adopt_find_limits_and_sweep() {
+        let mut older = Index::default();
+        assert!(older.from_text("LYNX browser index 1\nR\t/a\nD\t1\t/a\nF\ta.wav\nD\t1\t/a/gone\nD\t1\t/keep\nF\tk.wav\n"));
+        let mut newer = Index::default();
+        assert!(newer.from_text("LYNX browser index 1\nR\t/a\nD\t2\t/a\nF\tnew.wav\nD\t2\t/new\nF\tn.wav\n"));
+        older.adopt(&newer);
+        assert_eq!(older.folders.get("/a").unwrap().files, vec!["new.wav".to_string()]);
+        assert!(!older.contains("/a/gone")); // the newer tree is complete and lost it
+        assert!(older.contains("/new")); // the newer index had no complete tree here
+        assert!(older.contains("/keep")); // this index's own complete tree stays
+        assert!(older.is_complete("/a/b"));
+
+        // find: no roots, no query hits, and max 0
+        assert!(older.find("wav", &[], 10).0.is_empty());
+        assert_eq!(older.find("zzz", &["/a".to_string()], 10), (Vec::<String>::new(), false));
+        assert_eq!(older.find("wav", &["/a".to_string()], 0), (Vec::<String>::new(), true));
+        let (found, truncated) = older.find("wav", &["/a".to_string()], 10);
+        assert_eq!(found, vec!["/a/new.wav".to_string()]);
+        assert!(!truncated);
+
+        // a rebuild mark: only folders reached since it stay
+        let mark = older.begin_rebuild();
+        older.folders.get_mut("/keep").unwrap().seen_in = mark;
+        older.sweep(mark);
+        assert_eq!(older.folder_count(), 1);
+        assert!(older.contains("/keep"));
+        assert!(!older.is_complete("/a")); // the complete root is gone with its folder
+    }
+
+    #[test]
     fn text_round_trip_and_sweep() {
         let mut index = Index::default();
         index.folders.insert(

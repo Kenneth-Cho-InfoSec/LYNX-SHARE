@@ -136,6 +136,157 @@ pub fn scan_font(bytes: &[u8]) -> (bool, Vec<PresetInfo>) {
     (true, out)
 }
 
+/// One preset of a generated test font (`sf::TestPreset`, `core/SoundFont.h`).
+#[derive(Clone, Debug)]
+pub struct TestPreset {
+    pub name: String,
+    pub bank: i32,
+    pub program: i32,
+    pub exclusive_class: i32,
+    pub loop_: bool,
+}
+
+impl Default for TestPreset {
+    fn default() -> Self {
+        Self { name: String::new(), bank: 0, program: 0, exclusive_class: 0, loop_: true }
+    }
+}
+
+/// Writes a tiny valid SF2 into bytes: one preset per entry (name, bank, program), each with
+/// `layers` velocity layers over two key zones, sampled from generated sines; `loop` adds loop
+/// points. Port of `sf::makeTestFont` (`core/SoundFontLoad.cpp`), for tests and the editor's demo.
+pub fn make_test_font(presets: &[TestPreset], layers: i32, sample_rate: i32) -> Vec<u8> {
+    struct Writer { b: Vec<u8> }
+    impl Writer {
+        fn new() -> Self { Self { b: Vec::new() } }
+        fn w16(&mut self, v: u32) { self.b.push(v as u8); self.b.push((v >> 8) as u8); }
+        fn w32(&mut self, v: u32) { self.w16(v & 0xffff); self.w16(v >> 16); }
+        fn id(&mut self, s: &[u8; 4]) { self.b.extend_from_slice(s); }
+        fn name20(&mut self, s: &str) {
+            let mut n = [0u8; 20];
+            let src = s.as_bytes();
+            n[..src.len().min(19)].copy_from_slice(&src[..src.len().min(19)]);
+            self.b.extend_from_slice(&n);
+        }
+        fn chunk(&mut self, cid: &[u8; 4], body: &[u8]) {
+            self.id(cid);
+            self.w32(body.len() as u32);
+            self.b.extend_from_slice(body);
+            if body.len() & 1 == 1 { self.b.push(0); }
+        }
+    }
+    // `std::lrint`: nearest integer, ties to even.
+    let lrint = |x: f64| x.round_ties_even() as i64;
+
+    let layers = layers.clamp(1, 4);
+    // samples: per preset, per key zone (low / high), per layer: 0.25 s of a sine whose amplitude
+    // encodes the layer, with a loop over whole periods
+    struct S { start: u32, end: u32, loop_start: u32, loop_end: u32, root: i32 }
+    let mut pcm: Vec<i16> = Vec::new();
+    let mut shdrs: Vec<S> = Vec::new();
+    let mut sample_names: Vec<String> = Vec::new();
+    let len = sample_rate / 4;
+    for (p, _preset) in presets.iter().enumerate() {
+        for zone in 0..2 {
+            for layer in 0..layers {
+                let root = if zone == 0 { 48 } else { 72 };
+                let hz = 440.0 * (2.0f64).powf((root - 69) as f64 / 12.0);
+                let amp = (0.2 + 0.6 * (layer + 1) as f64 / layers as f64) / (1.0 + p as f64);
+                let start = pcm.len() as u32;
+                for i in 0..len {
+                    let v = lrint(32767.0 * amp * (2.0 * 3.14159265358979 * hz * i as f64 / sample_rate as f64).sin());
+                    pcm.push(v.clamp(i16::MIN as i64, i16::MAX as i64) as i16);
+                }
+                let end = pcm.len() as u32;
+                let period = sample_rate as f64 / hz;
+                let periods = ((len as f64 * 0.5) / period).floor();
+                let loop_start = start as i64 + lrint(period * 4.0);
+                let loop_end = loop_start + lrint(period * periods);
+                for _ in 0..46 { pcm.push(0); } // SF2: 46 zero frames after each sample
+                shdrs.push(S { start, end, loop_start: loop_start as u32, loop_end: loop_end as u32, root });
+                sample_names.push(format!("s{}", shdrs.len()));
+            }
+        }
+    }
+
+    let mut pdta = Writer::new();
+    pdta.id(b"pdta");
+    // instruments: one per preset; zones = 2 keys x layers velocity
+    let (mut phdr, mut pbag, mut pmod, mut pgen, mut inst, mut ibag, mut imod, mut igen, mut shdr) =
+        (Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new());
+    let (mut pgen_count, mut igen_count, mut ibag_count) = (0usize, 0usize, 0usize);
+    fn gen_op(w: &mut Writer, op: u32, amount: i32) { w.w16(op); w.w16((amount & 0xffff) as u32); }
+    fn range(w: &mut Writer, op: u32, lo: u8, hi: u8) { w.w16(op); w.b.push(lo); w.b.push(hi); }
+    for (p, preset) in presets.iter().enumerate() {
+        phdr.name20(&preset.name);
+        phdr.w16(preset.program as u32);
+        phdr.w16(preset.bank as u32);
+        phdr.w16(p as u32);
+        phdr.w32(0); phdr.w32(0); phdr.w32(0);
+        pbag.w16(pgen_count as u32); pbag.w16(0);
+        gen_op(&mut pgen, 41, p as i32); pgen_count += 1;
+        inst.name20(&format!("i{p}")); inst.w16(ibag_count as u32);
+        for zone in 0..2usize {
+            for layer in 0..layers as usize {
+                ibag.w16(igen_count as u32); ibag.w16(0); ibag_count += 1;
+                range(&mut igen, 43, if zone == 0 { 0 } else { 60 }, if zone == 0 { 59 } else { 127 }); igen_count += 1;
+                range(&mut igen, 44, (layer * 128 / layers as usize) as u8, ((layer + 1) * 128 / layers as usize - 1) as u8); igen_count += 1;
+                gen_op(&mut igen, 34, -7973); igen_count += 1; // attack 10 ms
+                gen_op(&mut igen, 38, -3986); igen_count += 1; // release 100 ms
+                if preset.exclusive_class != 0 {
+                    gen_op(&mut igen, 57, preset.exclusive_class); igen_count += 1;
+                }
+                gen_op(&mut igen, 54, if preset.loop_ { 1 } else { 0 }); igen_count += 1;
+                gen_op(&mut igen, 53, (p * 2 * layers as usize + zone * layers as usize + layer) as i32); igen_count += 1;
+            }
+        }
+    }
+    phdr.name20("EOP"); phdr.w16(0); phdr.w16(0); phdr.w16(presets.len() as u32); phdr.w32(0); phdr.w32(0); phdr.w32(0);
+    pbag.w16(pgen_count as u32); pbag.w16(0);
+    pmod.b = vec![0; 10];
+    gen_op(&mut pgen, 0, 0);
+    inst.name20("EOI"); inst.w16(ibag_count as u32);
+    ibag.w16(igen_count as u32); ibag.w16(0);
+    imod.b = vec![0; 10];
+    gen_op(&mut igen, 0, 0);
+    for (i, s) in shdrs.iter().enumerate() {
+        shdr.name20(&sample_names[i]);
+        shdr.w32(s.start); shdr.w32(s.end); shdr.w32(s.loop_start); shdr.w32(s.loop_end);
+        shdr.w32(sample_rate as u32); shdr.b.push(s.root as u8); shdr.b.push(0); shdr.w16(0); shdr.w16(1);
+    }
+    shdr.name20("EOS"); shdr.w32(0); shdr.w32(0); shdr.w32(0); shdr.w32(0); shdr.w32(0);
+    shdr.b.push(0); shdr.b.push(0); shdr.w16(0); shdr.w16(0);
+    pdta.chunk(b"phdr", &phdr.b); pdta.chunk(b"pbag", &pbag.b); pdta.chunk(b"pmod", &pmod.b); pdta.chunk(b"pgen", &pgen.b);
+    pdta.chunk(b"inst", &inst.b); pdta.chunk(b"ibag", &ibag.b); pdta.chunk(b"imod", &imod.b); pdta.chunk(b"igen", &igen.b); pdta.chunk(b"shdr", &shdr.b);
+
+    let mut info = Writer::new();
+    info.id(b"INFO");
+    {
+        let mut v = Writer::new();
+        v.w16(2); v.w16(1);
+        info.chunk(b"ifil", &v.b);
+        let mut z = b"LYNX test font".to_vec();
+        z.push(0);
+        info.chunk(b"INAM", &z);
+    }
+    let mut sdta = Writer::new();
+    sdta.id(b"sdta");
+    {
+        let mut raw = Vec::with_capacity(pcm.len() * 2);
+        for v in &pcm { raw.extend_from_slice(&v.to_le_bytes()); }
+        sdta.chunk(b"smpl", &raw);
+    }
+
+    let mut out = Writer::new();
+    out.id(b"RIFF");
+    out.w32((4 + 8 + info.b.len() + 8 + sdta.b.len() + 8 + pdta.b.len()) as u32);
+    out.id(b"sfbk");
+    out.chunk(b"LIST", &info.b);
+    out.chunk(b"LIST", &sdta.b);
+    out.chunk(b"LIST", &pdta.b);
+    out.b
+}
+
 pub fn preset_names(path: &str, a: &dyn Access) -> Vec<String> {
     let bytes = read_all(path, a);
     let (valid, presets) = scan_font(&bytes);
@@ -758,6 +909,48 @@ mod tests {
     }
 
     #[test]
+    fn laws_labels_and_scan_rejections() {
+        assert_eq!(hertz_of_cents(0.0), 8.176);
+        assert!((hertz_of_cents(6900.0) - 440.0).abs() < 0.1);
+        assert_eq!(seconds_of_timecents(1200.0), 2.0);
+        assert_eq!(seconds_of_timecents(-1200.0), 0.5);
+        // the resonance clamps its input to 0..960 centibels and grows with it
+        assert_eq!(resonance_value(-10.0), resonance_value(0.0));
+        assert_eq!(resonance_value(1000.0), resonance_value(960.0));
+        let mut prev = -1.0;
+        for c in [0.0, 120.0, 240.0, 480.0, 720.0, 960.0] {
+            let v = resonance_value(c);
+            assert!((0.0..=1.0).contains(&v) && v >= prev, "{c} {v}");
+            prev = v;
+        }
+        // bank / program are clamped for the display
+        assert_eq!(label(-1, 1000, "X"), "000:999 X");
+        assert_eq!(label(5, 20, "Y"), "005:020 Y");
+        // a 20-byte name: NUL ends it, unprintable bytes become '?', trailing spaces go
+        assert_eq!(clean20(b"abc\0def", 0), "abc");
+        assert_eq!(clean20(b"a\x01b  ", 0), "a?b");
+        assert_eq!(clean20(b"a", 0), "a");
+        assert_eq!(clean20(&[], 0), "");
+        // a drum kit asked for when no kit exists: the first preset
+        let p = |bank: i32, program: i32| Preset { name: String::new(), bank, program, regions: Vec::new() };
+        assert_eq!(find_preset(&[p(0, 1)], 128, 7), 0);
+
+        // damaged fonts: bad magic, no sample chunk, an out-of-range hydra index, truncated
+        let f = make_test_font(&[tp("A", 0, 0)], 1, 22050);
+        assert!(scan_font(&f).0);
+        assert!(!scan_font(b"RIFF\x00\x00\x00\x00WAVE").0);
+        let mut no_smpl = f.clone();
+        let at = no_smpl.windows(4).position(|w| w == b"smpl").expect("smpl");
+        no_smpl[at..at + 4].copy_from_slice(b"xxxx");
+        assert!(!scan_font(&no_smpl).0);
+        let mut bad_index = f.clone();
+        let at = bad_index.windows(4).position(|w| w == b"phdr").expect("phdr") + 8;
+        bad_index[at + 24..at + 26].copy_from_slice(&999u16.to_le_bytes());
+        assert!(!scan_font(&bad_index).0);
+        assert!(!scan_font(&f[..100]).0);
+    }
+
+    #[test]
     fn reads_preset_zones() {
         let m = Mem { files: RefCell::new(HashMap::new()), saved: RefCell::new(0) };
         let f = test_font();
@@ -786,5 +979,81 @@ mod tests {
         let mut r = Report::default();
         assert!(read_preset("/z.sf2", &m, 0, &mut r).is_none());
         assert!(preset_names("/z.sf2", &m).is_empty());
+    }
+
+    fn tp(name: &str, bank: i32, program: i32) -> TestPreset {
+        TestPreset { name: name.into(), bank, program, ..Default::default() }
+    }
+
+    /// `soundfont158_parse_generated_font` (`tests/SoundFont158Tests.inc`): the generated font
+    /// parses back through the scan and the zone reader with the same presets and regions.
+    #[test]
+    fn generated_font_round_trips() {
+        let presets = [tp("Grand Piano", 0, 0), tp("808 Kit", 128, 0), tp("Warm Pad", 0, 89)];
+        let bytes = make_test_font(&presets, 3, 22050);
+        assert_eq!(bytes, make_test_font(&presets, 3, 22050)); // deterministic
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"sfbk");
+
+        let (valid, infos) = scan_font(&bytes);
+        assert!(valid);
+        assert_eq!(
+            infos.iter().map(|p| (p.name.as_str(), p.bank, p.program)).collect::<Vec<_>>(),
+            vec![("Grand Piano", 0, 0), ("808 Kit", 128, 0), ("Warm Pad", 0, 89)]
+        );
+
+        let m = Mem { files: RefCell::new(HashMap::new()), saved: RefCell::new(0) };
+        m.files.borrow_mut().insert("/gen.sf2".into(), bytes.clone());
+        assert_eq!(
+            preset_names("/gen.sf2", &m),
+            vec!["000:000 Grand Piano".to_string(), "128:000 808 Kit".to_string(), "000:089 Warm Pad".to_string()]
+        );
+        for index in 0..3 {
+            let mut rep = Report::default();
+            let prog = read_preset("/gen.sf2", &m, index, &mut rep).expect("preset");
+            assert_eq!(prog.zones.len(), 6, "preset {index}"); // 2 key zones x 3 velocity layers
+        }
+        let mut rep = Report::default();
+        let prog = read_preset("/gen.sf2", &m, 0, &mut rep).expect("preset");
+        assert_eq!(prog.name, "Grand Piano");
+        let r = &prog.zones[0];
+        assert_eq!((r.low_key, r.high_key, r.low_vel, r.high_vel), (0, 59, 0, 41));
+        assert_eq!(r.loop_mode, 2); // continuous
+        assert!(r.loop_end > r.loop_start && r.loop_end <= r.frames, "{}..{} of {}", r.loop_start, r.loop_end, r.frames);
+        assert_eq!((r.root, r.rate), (48, 22050.0));
+        assert!((r.attack - 0.01).abs() < 0.001, "attack {}", r.attack);
+        assert!((r.release - 0.1).abs() < 0.005, "release {}", r.release);
+        let r1 = &prog.zones[3]; // second key zone, first layer
+        assert_eq!((r1.low_key, r1.high_key, r1.root), (60, 127, 72));
+        let r2 = &prog.zones[2]; // third velocity layer of the low zone: 85..127
+        assert_eq!((r2.low_vel, r2.high_vel), (85, 127));
+    }
+
+    /// `makeTestFont` edges: layers clamp to 1..4, a loop-less preset has no loop, an exclusive
+    /// class lands on the zones, and no presets make a font the scan rejects (the C++ writes the
+    /// same single terminal phdr record).
+    #[test]
+    fn generated_font_edges() {
+        let m = Mem { files: RefCell::new(HashMap::new()), saved: RefCell::new(0) };
+        let read = |bytes: &[u8], index: i32| {
+            m.files.borrow_mut().insert("/g.sf2".into(), bytes.to_vec());
+            let mut rep = Report::default();
+            read_preset("/g.sf2", &m, index, &mut rep)
+        };
+
+        let one = [tp("A", 0, 0)];
+        assert_eq!(read(&make_test_font(&one, 0, 22050), 0).expect("p").zones.len(), 2); // clamped to 1 layer
+        assert_eq!(read(&make_test_font(&one, 99, 22050), 0).expect("p").zones.len(), 8); // clamped to 4 layers
+        assert_eq!(read(&make_test_font(&one, 2, 22050), 0).expect("p").zones.len(), 4);
+
+        let mut silent = tp("Dry", 0, 3);
+        silent.loop_ = false;
+        silent.exclusive_class = 7;
+        let prog = read(&make_test_font(&[silent], 1, 22050), 0).expect("p");
+        assert!(prog.zones.iter().all(|z| z.loop_mode == 0 && z.exclusive_group == 7));
+
+        let empty = make_test_font(&[], 2, 22050);
+        assert!(!scan_font(&empty).0);
+        assert!(read(&empty, 0).is_none());
     }
 }

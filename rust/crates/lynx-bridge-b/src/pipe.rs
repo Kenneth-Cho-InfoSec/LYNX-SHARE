@@ -850,6 +850,29 @@ mod tests {
         assert_eq!(encode_frame(&vec![0u8; MAX_MESSAGE + 1]), None);
     }
 
+    #[test]
+    fn an_empty_message_is_skipped_like_juce() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        assert!(a.send_message(b"")); // the header goes, with size 0
+        assert!(a.send_message(b"x"));
+        assert_eq!(b.receive_timeout(1000), Some(b"x".to_vec())); // the empty one was not delivered
+        assert_eq!(b.receive_timeout(5), None);
+    }
+
+    #[test]
+    fn a_half_header_waits_and_a_bad_frame_stops_after_the_good_one() {
+        let mut decoder = FrameDecoder::default();
+        decoder.push(&MESSAGE_MAGIC.to_le_bytes());
+        assert_eq!(decoder.next_message(), Ok(None)); // the size is still missing
+        assert_eq!(decoder.buffered(), 4);
+        decoder.push(&1u32.to_le_bytes());
+        decoder.push(b"a");
+        decoder.push(&0x1234_5678u32.to_le_bytes());
+        decoder.push(&1u32.to_le_bytes());
+        assert_eq!(decoder.next_message(), Ok(Some(b"a".to_vec())));
+        assert_eq!(decoder.next_message(), Err(FrameError::BadMagic(0x1234_5678)));
+    }
+
     fn unique_pipe_name() -> String {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -873,7 +896,7 @@ mod tests {
 
     #[test]
     fn a_pipe_name_is_a_plain_token() {
-        for bad in ["", "a/b", "a\\b", "../pipe"] {
+        for bad in ["", "a/b", "a\\b", "../pipe", "a\0b"] {
             assert!(matches!(PipeChannel::create_named(bad), Err(e) if e.kind() == io::ErrorKind::InvalidInput), "{bad:?}");
             assert!(matches!(PipeChannel::open_named(bad), Err(e) if e.kind() == io::ErrorKind::InvalidInput), "{bad:?}");
         }

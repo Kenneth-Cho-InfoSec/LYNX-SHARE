@@ -30,24 +30,118 @@ fn atoi(s: &str) -> i32 {
     (sign * v) as i32
 }
 
+/// `sscanf` `%d` at `pos`: leading whitespace, optional sign, digits (clamped on overflow).
+fn scan_i(s: &str, pos: &mut usize) -> Option<i64> {
+    let b = s.as_bytes();
+    let mut p = *pos;
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
+        p += 1;
+    }
+    let digits = p;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
+    }
+    if p == digits {
+        return None;
+    }
+    *pos = p;
+    s[start..p].parse::<i64>().ok().or_else(|| Some(if s[start..].starts_with('-') { i64::MIN } else { i64::MAX }))
+}
+
+/// `strtod` longest valid prefix at `pos` (decimal, or inf/nan), as sscanf `%lf` reads it.
+fn scan_f(s: &str, pos: &mut usize) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut p = *pos;
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    let rest = s[p..].to_ascii_lowercase();
+    let neg = rest.starts_with('-');
+    let body = rest.strip_prefix(['-', '+']).unwrap_or(&rest);
+    for word in ["infinity", "inf", "nan"] {
+        if body.starts_with(word) {
+            *pos = p + (rest.len() - body.len()) + word.len();
+            return Some(if neg { -1.0 } else { 1.0 } * if word == "nan" { f64::NAN } else { f64::INFINITY });
+        }
+    }
+    if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
+        p += 1;
+    }
+    let mut digit = false;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
+        digit = true;
+    }
+    if p < b.len() && b[p] == b'.' {
+        p += 1;
+        while p < b.len() && b[p].is_ascii_digit() {
+            p += 1;
+            digit = true;
+        }
+    }
+    if !digit {
+        return None;
+    }
+    if p < b.len() && (b[p] == b'e' || b[p] == b'E') {
+        let mut e = p + 1;
+        if e < b.len() && (b[e] == b'-' || b[e] == b'+') {
+            e += 1;
+        }
+        let ds = e;
+        while e < b.len() && b[e].is_ascii_digit() {
+            e += 1;
+        }
+        if e > ds {
+            p = e;
+        }
+    }
+    *pos = p;
+    s[start..p].parse::<f64>().ok()
+}
+
+fn comma(s: &str, pos: &mut usize) -> bool {
+    if s.as_bytes().get(*pos) == Some(&b',') {
+        *pos += 1;
+        true
+    } else {
+        false
+    }
+}
+
 fn atof(s: &str) -> f64 {
-    s.trim().parse().unwrap_or(0.0)
+    let mut p = 0;
+    scan_f(s, &mut p).unwrap_or(0.0)
 }
 
 fn parse_note(s: &str) -> Option<RefNote> {
-    // sscanf("%d,%d,%lf,%lf,%lf,%d") >= 5: the first five fields must parse, release defaults to -1 (held)
-    let f: Vec<&str> = s.split(',').collect();
-    if f.len() < 5 {
+    // sscanf("%d,%d,%lf,%lf,%lf,%d") >= 5: the first five conversions (with their literal
+    // commas) must match; the release is the sixth when it matches, else -1 (held)
+    let mut p = 0;
+    let mut n = RefNote::default();
+    n.start = scan_i(s, &mut p)? as usize;
+    if !comma(s, &mut p) {
         return None;
     }
-    let mut n = RefNote::default();
-    n.start = f[0].trim().parse::<i64>().ok()? as usize;
-    n.key = f[1].trim().parse().ok()?;
-    n.final_vol = f[2].trim().parse().ok()?;
-    n.final_pan = f[3].trim().parse().ok()?;
-    n.pitch_cents = f[4].trim().parse().ok()?;
-    if let Some(r) = f.get(5) {
-        if let Ok(release) = r.trim().parse() {
+    n.key = scan_i(s, &mut p)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    if !comma(s, &mut p) {
+        return None;
+    }
+    n.final_vol = scan_f(s, &mut p)?;
+    if !comma(s, &mut p) {
+        return None;
+    }
+    n.final_pan = scan_f(s, &mut p)?;
+    if !comma(s, &mut p) {
+        return None;
+    }
+    n.pitch_cents = scan_f(s, &mut p)?;
+    if comma(s, &mut p) {
+        if let Some(release) = scan_i(s, &mut p) {
             n.release = release;
         }
     }
@@ -76,17 +170,17 @@ fn main() {
         } else if let Some(v) = a.strip_prefix("tempo=") {
             tempo = atof(v);
         } else if let Some(v) = a.strip_prefix("tick=") {
-            let f: Vec<&str> = v.split(',').collect();
-            if f.len() >= 2 {
-                if let (Ok(first), Ok(period)) = (f[0].trim().parse::<i64>(), f[1].trim().parse::<i64>()) {
-                    if period > 0 {
-                        let mut t = first;
-                        while t < length as i64 {
-                            if t >= 0 {
-                                ticks.push(t as usize);
-                            }
-                            t += period;
+            // sscanf("tick=%d,%d") == 2
+            let mut p = 0;
+            let scanned = scan_i(v, &mut p).filter(|_| comma(v, &mut p)).map(|first| (first, scan_i(v, &mut p)));
+            if let Some((first, Some(period))) = scanned {
+                if period > 0 {
+                    let mut t = first;
+                    while t < length as i64 {
+                        if t >= 0 {
+                            ticks.push(t as usize);
                         }
+                        t += period;
                     }
                 }
             }

@@ -5,7 +5,7 @@
 //! mapped through OS shared memory (`SandboxChannel` in the C++); that mapping is platform glue, but the
 //! layout and the read / write helpers are portable and are ported here.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub const MAX_CHANNELS: usize = 32;
 pub const MAX_FRAMES: usize = 4096; // PluginHost::maxBlockSize
@@ -13,6 +13,68 @@ pub const MAX_MIDI: usize = 1024;
 pub const MAX_PARAMS: usize = 512;
 pub const MAX_TIMED: usize = 512;
 pub const MAGIC: u32 = 0x4C59_4E58; // "LYNX"
+
+/// The diagnostics environment variable (`LYNX_SANDBOX_LOG=file` logs the steps, one file per process).
+pub const TRACE_ENV: &str = "LYNX_SANDBOX_LOG";
+
+/// `processTag()` in `SandboxShared.h`: one random tag per process, in `[0, 1_000_000)`, so the log
+/// files of the parent and its children do not collide (`<path>.<tag>`).
+pub fn process_tag() -> i32 {
+    static TAG: OnceLock<i32> = OnceLock::new();
+    *TAG.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        // splitmix64 over the clock and pid: a process-unique-ish tag, as the system random gives.
+        let mut state = nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % 1_000_000) as i32
+    })
+}
+
+/// The log file for `base` in this process (`path + "." + processTag()`).
+pub fn trace_path_for(base: &str, tag: i32) -> String {
+    format!("{base}.{tag}")
+}
+
+/// One log line (`<millisecond counter> <what>\n`).
+pub fn trace_line(millisecond_counter: u64, what: &str) -> String {
+    format!("{millisecond_counter} {what}\n")
+}
+
+/// Appends one trace line to `base`'s per-process file; false when `base` is empty or the write fails
+/// (the C++ `appendText` reports nothing either).
+pub fn trace_append_to(base: &str, tag: i32, millisecond_counter: u64, what: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    use std::io::Write;
+    let line = trace_line(millisecond_counter, what);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trace_path_for(base, tag))
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+        .is_ok()
+}
+
+/// `trace()` in `SandboxShared.h`: when `LYNX_SANDBOX_LOG` names a file, appends a timestamped line to
+/// this process's log; otherwise does nothing.
+pub fn trace(what: &str) {
+    let Ok(base) = std::env::var(TRACE_ENV) else { return };
+    if base.is_empty() {
+        return;
+    }
+    let counter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = trace_append_to(&base, process_tag(), counter, what);
+}
 
 /// One MIDI event of a block (`SharedBlock::Midi`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -313,6 +375,34 @@ mod tests {
         let mut first = [Param::default(); 1];
         queue.drain(&mut first);
         assert_eq!(first[0].index, 0);
+    }
+
+    #[test]
+    fn trace_tags_one_file_per_process_and_appends_timestamped_lines() {
+        // SandboxShared.h: processTag() is one tag a process, in [0, 1_000_000); trace() writes
+        // "<millisecond counter> <what>\n" to "<path>.<tag>" (LYNX_SANDBOX_LOG).
+        let tag = process_tag();
+        assert!((0..1_000_000).contains(&tag));
+        assert_eq!(process_tag(), tag);
+        assert_eq!(trace_path_for("/tmp/lynx-sandbox", 42), "/tmp/lynx-sandbox.42");
+        assert_eq!(trace_line(123, "parent: session"), "123 parent: session\n");
+
+        let dir = std::env::temp_dir().join(format!("lynx-bridge-trace-{}-{}", std::process::id(), tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("sandbox.log");
+        let base = base.to_str().unwrap();
+        let _ = std::fs::remove_file(trace_path_for(base, tag));
+        assert!(trace_append_to(base, tag, 100, "parent: session"));
+        assert!(trace_append_to(base, tag, 250, "child: message open slot 0"));
+        assert_eq!(
+            std::fs::read_to_string(trace_path_for(base, tag)).unwrap(),
+            "100 parent: session\n250 child: message open slot 0\n"
+        );
+        assert!(!trace_append_to("", tag, 0, "nothing"));
+        let _ = std::fs::remove_file(trace_path_for(base, tag));
+        let _ = std::fs::remove_dir(&dir);
+
+        trace("parent: session"); // no LYNX_SANDBOX_LOG in the test env: a no-op
     }
 
     #[test]

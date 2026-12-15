@@ -223,6 +223,8 @@ name = "lynx-app"
 version = "0.1.34"
 dependencies = [
  "lynx-core",
+ "lynx-core-e",
+ "lynx-core-j",
  "lynx-dsp",
  "lynx-engine",
  "lynx-engine-j",
@@ -306,11 +308,13 @@ version = "0.1.34"
 dependencies = [
  "lynx-codecs-b",
  "lynx-core",
+ "lynx-core-i",
  "lynx-dsp",
  "lynx-engine",
  "lynx-formats",
  "lynx-formats-d",
  "lynx-platform",
+ "lynx-plugin-d",
 ]
 
 [[package]]
@@ -358,6 +362,7 @@ version = "0.1.34"
 dependencies = [
  "lynx-core",
  "lynx-dsp",
+ "lynx-effect-registry",
  "lynx-formats",
  "lynx-fx",
  "lynx-instruments",
@@ -503,9 +508,18 @@ name = "lynx-engine-j"
 version = "0.1.34"
 dependencies = [
  "lynx-core",
+ "lynx-core-d",
+ "lynx-core-g",
  "lynx-core-h",
+ "lynx-core-i",
+ "lynx-core-j",
+ "lynx-dsp-b",
+ "lynx-dsp-c",
+ "lynx-dsp-f",
+ "lynx-editors",
  "lynx-effect-registry",
  "lynx-engine",
+ "lynx-engine-i",
 ]
 
 [[package]]
@@ -635,7 +649,9 @@ version = "0.1.34"
 dependencies = [
  "lynx-core",
  "lynx-core-d",
+ "lynx-core-g",
  "lynx-dsp-b",
+ "lynx-dsp-e",
  "lynx-dsp-f",
  "lynx-platform",
 ]
@@ -674,6 +690,7 @@ name = "lynx-tools"
 version = "0.1.34"
 dependencies = [
  "lynx-codecs",
+ "lynx-core",
  "lynx-dsp-f",
  "lynx-engine",
  "lynx-formats",
@@ -688,6 +705,8 @@ dependencies = [
  "lynx-dsp-e",
  "lynx-editors",
  "lynx-engine",
+ "lynx-engine-g",
+ "lynx-ui-e",
  "lynx-ui-k",
  "lynx-xmp",
 ]

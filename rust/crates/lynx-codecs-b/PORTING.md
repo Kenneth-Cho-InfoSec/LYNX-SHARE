@@ -13,20 +13,47 @@ Port of the Ogg Vorbis loader in `src/core/OggVorbis.{h,cpp}` and its decoder.
 | `third_party/stb_vorbis/stb_vorbis.c` (setup, codebooks, floor 1, residues, coupling, MDCT, windowing) | `src/vorbis.rs` |
 | stb's optimised `inverse_mdct` and twiddle/window/bit-reversal tables | `src/mdct.rs` |
 | Floor 0 (`floor0`/`lsp` from the Vorbis spec, as implemented by libvorbis) | `src/vorbis.rs` |
+| libvorbis `_vorbis_pack_info` / `_vorbis_pack_comment` (`info.c`, encode side) | `IdHeader::pack` in `src/vorbis.rs`, `VorbisComment::pack` in `src/comment.rs` |
 
 The public API is `is_ogg_wav`, `is_ogg_stream`, `decode`, plus the seeking
 helpers `find_seek_page` and `decode_from`. `decode` returns a
 `Decoded { sample_rate, channels, data }` with one `Vec<f32>` per channel.
 
 Pushdata (`PushDecoder`): bytes are buffered internally (`push` in any
-chunking, partial pages held unconsumed); `decode_frame` returns
+chunking, partial pages held unconsumed); `open_pushdata(bytes)` mirrors
+stb's open: it drives the header parse and returns the decoder plus the
+consumed count (offset just past the setup packet), or the stb error —
+`NeedMoreData` when the block ends before the headers complete (retry
+with a larger block, as stb's contract requires), else the header
+packet's code. The whole block stays buffered, so bytes past the
+consumed count decode without re-feeding. `decode_frame` returns
 `(consumed, Option<PushFrame>)` — consumed counts garbage scanned + pages
 delivered during the call, `None` frame means need-more/finished, and the
 first packet of a link returns a 0-sample frame as stb does. `finish()`
 drops an incomplete tail page instead of awaiting it; `flush()` mirrors
 `stb_vorbis_flush_pushdata` (setup kept, window state reset via
 `Vorbis::reset_stream`, resync at the next valid page). `info()` gives the
-first link's rate/channels/bitrates/comment once headers parse. Concatenated
+first link's rate/channels/bitrates/comment once headers parse, plus stb
+`get_info`'s `max_frame_size` (`blocksize_1 >> 1`) and
+`temp_memory_required` (stb's pure formula over the setup data:
+`max(blocksize_1 * 2, channels * (ptr + max_part_read * ptr))` with
+begin/end clamped to `blocksize_1/2`). stb's `setup_memory_required` /
+`setup_temp_memory_required` are deliberately not ported: they sum the
+sizes of stb's own C allocation calls (its struct layouts) to size a
+caller-supplied stb alloc buffer, which this safe-Rust port never
+needs. `sample_offset()` is
+`stb_vorbis_get_sample_offset` in push mode: `None` before the first audio
+frame and after a flush until resync delivers again, then the samples
+delivered since the current link's setup (restarting per link; stb
+re-anchors at absolute granule positions after a flush, this port counts
+delivery since the flush instead). `get_error()` (both decoders) returns
+and clears the last stb error (`StbError`, the `STBVorbisError` values):
+header failures carry stb's codes (id packet → `InvalidFirstPage` /
+`TooManyChannels` past 16 / blocksize → `InvalidSetup`; comment and setup
+packets → `InvalidSetup`; a hole in the headers → `InvalidStream`; input
+ending mid-headers in pull mode → `UnexpectedEof`), and a pull seek past
+the stream length sets `SeekInvalid`. `PullDecoder::try_open_memory` /
+`try_open_section` return that error instead of `None`. Concatenated
 frames equal `decode()` bit-for-bit at any chunk size, chained links
 included. Shorts: `float_to_short` is stb's fast magic-number conversion
 (the C++ build never defines `STB_VORBIS_NO_FAST_SCALED_FLOAT`);
@@ -51,7 +78,13 @@ with coercion). `seek_frame(s)` lands on the frame containing `s`,
 false positioned at end (`seek(length)` itself succeeds at end).
 `sample_offset()` is the next sample's absolute position;
 `stream_length_in_samples()` is the first link's total (its last granule
-for well-formed streams).
+for well-formed streams). `file_offset()` is stb's `get_file_offset` over
+the slice (section-relative for `open_section`): the byte offset just
+past the last packet the cursor consumed — at open, the first audio
+packet stb pumps; `seek_frame` leaves it past the pumped previous
+packet, `seek` past the landed frame's packet. Packet end offsets are
+tracked in the Ogg layer (`StreamState::last_packet_end`). Push mode
+returns 0, as stb's push mode does.
 
 The id header's bitrate fields are kept too: signed LE at bytes 16..28 in
 libvorbis `_vorbis_unpack_info` order (upper/nominal/lower, 0 = unset, no
@@ -62,7 +95,9 @@ on `Decoded` (first link, like `sample_rate`). Fixtures: `tone.ogg` nominal
 The comment header is kept, not discarded: `src/comment.rs` ports libvorbis'
 `_vorbis_unpack_comment` (`info.c`) plus `vorbis_comment_add` / `add_tag` /
 `query` / `query_count` (case-insensitive tag match, the `tag=` prefix must
-fit inside the comment). `comment(bytes)` returns the first link's
+fit inside the comment) and `_vorbis_pack_comment` as `VorbisComment::pack`
+(comment packet bytes; like libvorbis encode, the vendor written is always
+`ENCODE_VENDOR_STRING`, not the parsed vendor). `comment(bytes)` returns the first link's
 `VorbisComment { vendor, comments }` without decoding audio; `decode` and
 `decode_from` carry it on `Decoded::comment` (first link, like the sample
 rate). Fields are raw bytes, as libvorbis' `char*` strings are.
@@ -133,16 +168,39 @@ the specification. Both implement the Vorbis specification, but:
 
 `cargo test -p lynx-codecs-b`
 
-- `src/ogg.rs`: page parsing, packet spanning pages, sequence holes, bad CRC.
+- `src/ogg.rs`: page parsing, packet spanning pages, sequence holes, bad CRC,
+  per-packet end offsets.
 - `src/mdct.rs`: `ilog`, `bit_reverse`, optimised MDCT vs the C golden vector,
   finite output, and a timing comparison with a documented bound
   (`n=1024`: reference ~63 ms, optimised ~11 ms for 200 blocks in debug).
 - `src/vorbis.rs`: floor 0 Bark map, LSP/amplitude decoding, unused floor,
-  curve application, codebook bit order.
+  curve application, codebook bit order, `temp_memory_required` formula
+  (both branches, clamping, no residues), `IdHeader::pack` layout,
+  round trip, and `OV_EFAULT` preconditions.
+- `tests/decode.rs`: repacked id headers byte-identical to the fixtures'
+  raw id packets.
 - `src/comment.rs`: packet parsing (framing bit, length/count bounds as in
-  libvorbis), add/add_tag, case-insensitive indexed query and query_count.
+  libvorbis), add/add_tag, case-insensitive indexed query and query_count,
+  `pack` byte layout (hand-derived) and pack/parse round trip.
+- `tests/decode.rs`: packed comment packet vs the fixtures' raw comment
+  packets — identical after the vendor field, vendor replaced by
+  `ENCODE_VENDOR_STRING`.
 - `src/pushdata.rs`: `float_to_short` magic-number values (hand-worked),
   mono-sum / stereo-duplicate / 3-4ch position coercion, copy+zero fallback.
+- `tests/decode.rs`: `PushInfo::max_frame_size` vs each fixture's id-header
+  blocksize byte (stb `get_info`), `temp_memory_required` = 2048 on all
+  fixtures (blocksize_1 1024 → imdct branch),
+- `tests/decode.rs`: `open_pushdata` consumed count vs setup packet end,
+  truncated blocks → `NeedMoreData`, invalid headers → stb codes, frames
+  after open equal whole-buffer decode; push `sample_offset` tracking delivered
+  samples, invalid after flush, restarting at a chained link.
+- `tests/decode.rs`: pull `file_offset` vs packet end offsets derived from
+  the fixture page/segment layout (open pump, frame reads, seek_frame/seek,
+  section-relative), push `file_offset` = 0.
+- `tests/decode.rs`: `StbError` codes vs the C enum; pull `try_open_*`
+  header failures (truncated, channel count 0/17, blocksize logs, framing
+  bit, packet types, comment framing, setup type) mapped to stb's codes;
+  push/pull `get_error` clearing; pull seek-past-end → `SeekInvalid`.
 - `tests/decode.rs`: pushdata at chunk sizes 1..whole equals `decode()`
   exactly (stereo/mono/long/floor0/chained) with total consumed == input
   length, partial-input waiting, flush resync (first frame empty), short

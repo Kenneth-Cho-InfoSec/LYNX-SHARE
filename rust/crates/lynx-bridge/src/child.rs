@@ -136,6 +136,11 @@ impl<H: SandboxHost> Worker<H> {
 
     /// The C++ `handleMessageFromCoordinator` + `handle`: one message from the parent.
     pub fn handle(&mut self, message: Message) -> Control {
+        crate::shared::trace(&format!(
+            "child: message {} slot {}",
+            message.kind,
+            message.get_int("slot").map_or(String::new(), |slot| slot.to_string())
+        ));
         crate::entry::apply_float_mode(); // `handle` does, before any plugin call (32-bit x86 x87 word)
         let slot = message.get_int("slot").unwrap_or(0) as i32;
         match message.kind.as_str() {
@@ -154,6 +159,7 @@ impl<H: SandboxHost> Worker<H> {
 
     /// `handleConnectionLost`.
     pub fn connection_lost(&self) -> Control {
+        crate::shared::trace("child: connection lost");
         Control::Quit
     }
 
@@ -270,6 +276,8 @@ mod tests {
     struct FakeHost {
         opened: usize,
         last_show: Option<(i64, bool, bool)>,
+        last_block_size: Option<i32>,
+        show_count: usize,
     }
 
     impl SandboxHost for FakeHost {
@@ -280,6 +288,7 @@ mod tests {
                 return Err("invalid plugin description".to_owned());
             }
             self.opened += 1;
+            self.last_block_size = Some(request.block_size);
             let editor = request.description != "no-editor";
             let plugin = FakePlugin { state: request.state.to_owned(), editor, shown: false };
             Ok((
@@ -317,6 +326,7 @@ mod tests {
         fn show_editor(&mut self, plugin: &mut Self::Plugin, owner: i64, dpi_aware: bool, scale_dims: bool) {
             plugin.shown = true;
             self.last_show = Some((owner, dpi_aware, scale_dims));
+            self.show_count += 1;
         }
 
         fn hide_editor(&mut self, plugin: &mut Self::Plugin) {
@@ -440,5 +450,164 @@ mod tests {
         assert!(is_worker_command_line("LYNX-bridge32.exe --lynx-plugin-host:lynx_0a1b"));
         assert!(!is_worker_command_line("LYNX-bridge32.exe --scan-one VST a b"));
         assert!(!is_worker_command_line("LYNX.exe"));
+        // the C++ checks `commandLine.contains (pluginSandboxId)`, not a token or a prefix
+        assert!(is_worker_command_line("x --lynx-plugin-host:pipe y"));
+        assert!(!is_worker_command_line("--lynx-plugin-ho:pipe"));
+        assert!(!is_worker_command_line(""));
+    }
+
+    fn open_with_block(slot: i32, block_size: Option<i32>) -> Message {
+        let mut message = Message::new("open").with("slot", slot).with("seq", 1).with("description", "<PLUGIN/>");
+        if let Some(size) = block_size {
+            message.set("blockSize", size);
+        }
+        message
+    }
+
+    #[test]
+    fn the_block_size_is_clamped_to_the_cpp_range() {
+        // SandboxSlot::open: juce::jlimit (16, SharedBlock::maxFrames, (int) message["blockSize"]).
+        let mut worker = Worker::new(FakeHost::default());
+        for (slot, size, expected) in [
+            (0, Some(0), MIN_BLOCK_SIZE),
+            (1, Some(-100), MIN_BLOCK_SIZE),
+            (2, Some(MIN_BLOCK_SIZE), MIN_BLOCK_SIZE),
+            (3, Some(17), 17),
+            (4, Some(MAX_BLOCK_SIZE), MAX_BLOCK_SIZE),
+            (5, None, MIN_BLOCK_SIZE), // a missing property reads as 0
+        ] {
+            worker.handle(open_with_block(slot, size));
+            assert_eq!(worker.host().last_block_size, Some(expected), "block size {size:?}");
+        }
+    }
+
+    #[test]
+    fn a_reopen_replaces_the_slot_and_a_failed_one_keeps_it() {
+        // handle(): slots[slot] = move (created) only when answer["ok"].
+        let mut worker = Worker::new(FakeHost::default());
+        worker.handle(open_message(0, 1));
+        worker.take_outgoing();
+        let mut second = open_message(0, 2);
+        second.set("state", "second");
+        worker.handle(second);
+        assert_eq!(worker.slot(0).unwrap().plugin.state, "second");
+        assert_eq!(worker.host().opened, 2);
+        worker.take_outgoing();
+
+        let mut bad = open_message(0, 3);
+        bad.set("description", "bad");
+        worker.handle(bad);
+        assert_eq!(worker.slot(0).unwrap().plugin.state, "second"); // the failed one is destroyed
+        assert_eq!(worker.host().opened, 2);
+        assert_eq!(worker.take_outgoing().len(), 1); // the failed opened reply
+    }
+
+    #[test]
+    fn a_missing_slot_property_is_slot_zero() {
+        // handle(): (int) message.getProperty ("slot", 0).
+        let mut worker = Worker::new(FakeHost::default());
+        worker.handle(Message::new("open").with("seq", 1));
+        assert!(worker.slot(0).is_some());
+        worker.take_outgoing();
+        worker.handle(Message::new("getState").with("seq", 2));
+        assert_eq!(worker.take_outgoing().remove(0).kind, "state");
+        worker.handle(Message::new("close"));
+        assert!(worker.slot(0).is_none());
+    }
+
+    #[test]
+    fn an_unknown_message_is_never_answered() {
+        // handle(): an unknown type with no slot is dropped; with a slot it reaches SandboxSlot::handle,
+        // which has no branch for it.
+        let mut worker = Worker::new(FakeHost::default());
+        worker.handle(Message::new("mystery"));
+        worker.handle(Message::new("hang").with("slot", 5));
+        assert!(worker.take_outgoing().is_empty());
+        worker.handle(open_message(0, 1));
+        worker.take_outgoing();
+        worker.handle(Message::new("mystery").with("slot", 0));
+        assert!(worker.take_outgoing().is_empty());
+        assert!(!worker.slot(0).unwrap().hang);
+    }
+
+    #[test]
+    fn the_editor_needs_one_and_uses_the_cpp_defaults() {
+        // SandboxSlot::handle: showEditor only when plugin->hasEditor(); getProperty defaults are
+        // owner 0, dpiAware true, scaleDims false. Flags are per slot.
+        let mut worker = Worker::new(FakeHost::default());
+        let mut no_editor = open_message(0, 1);
+        no_editor.set("description", "no-editor");
+        worker.handle(no_editor);
+        worker.handle(Message::new("showEditor").with("slot", 0).with("owner", 5));
+        assert!(!worker.slot(0).unwrap().editor_shown);
+        assert_eq!(worker.host().last_show, None);
+        assert_eq!(worker.host().show_count, 0);
+
+        worker.handle(open_message(1, 2));
+        worker.handle(Message::new("showEditor").with("slot", 1));
+        assert_eq!(worker.host().last_show, Some((0, true, false)));
+        assert_eq!(worker.host().show_count, 1);
+        // hidden, then shown again: the host is asked again (the window is reused, the editor re-shown)
+        worker.handle(Message::new("hideEditor").with("slot", 1));
+        worker.handle(Message::new("showEditor").with("slot", 1).with("owner", 7));
+        assert_eq!(worker.host().last_show, Some((7, true, false)));
+        assert_eq!(worker.host().show_count, 2);
+
+        worker.handle(Message::new("hang").with("slot", 0));
+        assert!(worker.slot(0).unwrap().hang);
+        assert!(!worker.slot(1).unwrap().hang);
+        assert!(!worker.slot(0).unwrap().editor_shown);
+        assert!(worker.slot(1).unwrap().editor_shown);
+    }
+
+    #[test]
+    fn every_reply_carries_its_own_requests_sequence() {
+        // reply(): message.setProperty ("seq", request["seq"]); a request without one gets no seq back.
+        let mut worker = Worker::new(FakeHost::default());
+        worker.handle(open_message(0, 10));
+        worker.handle(open_message(1, 20));
+        worker.handle(Message::new("getState").with("slot", 0).with("seq", 11));
+        worker.handle(Message::new("getState").with("slot", 0));
+        let seqs: Vec<_> = worker.take_outgoing().iter().map(|message| message.get_int("seq")).collect();
+        assert_eq!(seqs, vec![Some(10), Some(20), Some(11), None]);
+    }
+
+    #[test]
+    fn a_random_message_stream_keeps_the_slot_model() {
+        // A model of handle(): a successful open sets the slot (replacing it), a failed open leaves it,
+        // close erases it, everything else changes the map not at all.
+        let mut worker = Worker::new(FakeHost::default());
+        let mut model: BTreeMap<i32, String> = BTreeMap::new();
+        let mut seed: u64 = 0x5eed;
+        let kinds = ["open", "open", "close", "getState", "setState", "hang", "showEditor", "hideEditor", "mystery"];
+        for step in 0..300 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let slot = ((seed >> 33) % 4) as i32;
+            let kind = kinds[((seed >> 20) % kinds.len() as u64) as usize];
+            let mut message = Message::new(kind).with("slot", slot).with("seq", step);
+            if kind == "open" {
+                if (seed >> 8) % 5 == 0 {
+                    message.set("description", "bad");
+                } else {
+                    let state = format!("state-{step}");
+                    message.set("state", state.clone());
+                    model.insert(slot, state);
+                }
+            } else if kind == "setState" {
+                let state = format!("set-{step}");
+                message.set("state", state.clone());
+                if let Some(current) = model.get_mut(&slot) {
+                    *current = state; // the host applies it to the open slot only
+                }
+            } else if kind == "close" {
+                model.remove(&slot);
+            }
+            worker.handle(message);
+            let slots: Vec<_> = worker.slots.keys().copied().collect();
+            assert_eq!(slots, model.keys().copied().collect::<Vec<_>>(), "step {step}");
+            for (index, state) in &model {
+                assert_eq!(&worker.slot(*index).unwrap().plugin.state, state, "step {step}");
+            }
+        }
     }
 }

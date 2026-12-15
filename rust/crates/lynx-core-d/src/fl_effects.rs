@@ -52,10 +52,26 @@ fn q_from_octaves(octaves: f64) -> f64 {
     1.0 / (2.0 * (2.0f64.ln() / 2.0 * octaves.max(0.01)).sinh())
 }
 
+/// C++ `makeEffectSlot`: the kind's default parameters (and its hidden-parameter
+/// switches), a Patcher their one pass-through wire, a Visualizer its default scene.
 pub fn make_effect_slot(kind: EffectKind) -> EffectSlot {
     let mut slot = EffectSlot::default();
     slot.kind = kind;
     slot.enabled = true;
+    for (i, p) in crate::effectinfo::effect_info(kind).params.iter().enumerate().take(slot.params.len()) {
+        slot.params[i] = p.default_value;
+    }
+    for &(k, i, v) in crate::effectinfo::SLOT_OVERRIDES {
+        if k == kind && i < slot.params.len() {
+            slot.params[i] = v;
+        }
+    }
+    if kind == EffectKind::Patcher {
+        slot.patcher.wires.push(Default::default());
+    }
+    if kind == EffectKind::Visualizer {
+        slot.state = CowVector::from_vec(crate::visualfx::scene::to_state(&crate::visualfx::scene::default_scene()));
+    }
     slot
 }
 
@@ -886,6 +902,11 @@ const FL_EFFECT_TABLE: &[(&str, EffectKind)] = &[
     ("Fruity HTML NoteBook", EffectKind::HtmlNotebook),
     ("Fruity Scratcher", EffectKind::Scratcher),
     ("Transmitter", EffectKind::Transmitter),
+    ("Edison", EffectKind::Edison),
+    ("Newtone", EffectKind::Newtone),
+    ("Newtime", EffectKind::Newtime),
+    ("Fruity dB Meter", EffectKind::WaveCandy),
+    ("Fruity Spectroman", EffectKind::WaveCandy),
 ];
 
 // --- the public conversions ----------------------------------------------------
@@ -927,6 +948,50 @@ pub fn effect_from_fl(plugin_name: &str, state: &[u8], bpm: f64) -> Option<Effec
             slot.state = CowVector::from_vec(state.to_vec());
             return Some(slot);
         }
+    }
+
+    // Edison (round 190cd): the slot stays an Edison with its switches; its audio is the WAV image in the state
+    if is("Edison") {
+        let mut slot = make_effect_slot(EffectKind::Edison);
+        if let Some(parsed) = crate::edison::parse_fl_state(state) {
+            crate::edison::to_params(&parsed, &mut slot.params);
+            slot.state = CowVector::from_vec(state.to_vec());
+        }
+        return Some(slot);
+    }
+
+    // Newtone / Newtime (REA_rodada73): FL's state kept as it is; the source sample is resolved by the project import
+    if is("Newtone") || is("Newtime") {
+        let mut slot = make_effect_slot(if is("Newtone") { EffectKind::Newtone } else { EffectKind::Newtime });
+        if let Some(parsed) = crate::newtone::parse(state) {
+            crate::newtone::to_params(&parsed, &mut slot.params);
+            slot.state = CowVector::from_vec(state.to_vec());
+        }
+        return Some(slot);
+    }
+
+    // Wave Candy / legacy meters (REA_rodada164c/167f): LYNX's analyser in its role, in the display mode FL's state shows
+    if is("Wave Candy") {
+        let mut slot = make_effect_slot(EffectKind::WaveCandy);
+        crate::visualfx::wavecandy::from_fl(state, &mut slot.params);
+        return Some(slot);
+    }
+    if is("Fruity dB Meter") || is("Fruity Spectroman") {
+        let mut slot = make_effect_slot(EffectKind::WaveCandy);
+        slot.params[0] = crate::visualfx::wavecandy::mode_value(if is("Fruity dB Meter") {
+            crate::visualfx::wavecandy::Mode::PeakMeter
+        } else {
+            crate::visualfx::wavecandy::Mode::Spectrum
+        });
+        return Some(slot);
+    }
+    // ZGameEditor Visualizer (REA_rodada164c): its layers mapped to LYNX Visualizer layers
+    if is("ZGameEditor Visualizer") {
+        let mut slot = make_effect_slot(EffectKind::Visualizer);
+        if let Some(scene) = crate::visualfx::scene::from_zge(state, None) {
+            slot.state = CowVector::from_vec(crate::visualfx::scene::to_state(&scene));
+        }
+        return Some(slot);
     }
 
     // FL's own engines (REA_rodada 48-63): the exact state parsers, when the state is readable
@@ -1624,6 +1689,7 @@ pub fn fl_plugins_for_effect(kind: EffectKind) -> Vec<&'static str> {
         EffectKind::HtmlNotebook => vec!["Fruity HTML NoteBook"],
         EffectKind::Scratcher => vec!["Fruity Scratcher"],
         EffectKind::Transmitter => vec!["Transmitter"],
+        EffectKind::Edison => vec!["Edison"],
         EffectKind::FlTransporter => vec!["Transporter"],
         EffectKind::Visualizer => vec!["ZGameEditor Visualizer"],
         EffectKind::XyController => vec!["Fruity X-Y Controller"],

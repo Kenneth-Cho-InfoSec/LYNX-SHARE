@@ -19,6 +19,9 @@ pub enum Value {
     Void,
     Bool(bool),
     Int(i64),
+    /// A `var` that was an int64, even when the number also fits an int (JUCE keeps the two types
+    /// apart, so a decoded stream re-encodes with the same marker).
+    Int64(i64),
     Double(f64),
     String(String),
     Binary(Vec<u8>),
@@ -37,7 +40,7 @@ impl Value {
 
     pub fn as_int(&self) -> Option<i64> {
         match self {
-            Value::Int(v) => Some(*v),
+            Value::Int(v) | Value::Int64(v) => Some(*v),
             _ => None,
         }
     }
@@ -45,7 +48,7 @@ impl Value {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Double(v) => Some(*v),
-            Value::Int(v) => Some(*v as f64),
+            Value::Int(v) | Value::Int64(v) => Some(*v as f64),
             _ => None,
         }
     }
@@ -72,7 +75,12 @@ impl From<i32> for Value {
 
 impl From<i64> for Value {
     fn from(v: i64) -> Self {
-        Value::Int(v)
+        // JUCE's var holds an int when it fits, an int64 otherwise (the stream's marker follows)
+        if i32::try_from(v).is_ok() {
+            Value::Int(v)
+        } else {
+            Value::Int64(v)
+        }
     }
 }
 
@@ -239,6 +247,11 @@ fn write_value(out: &mut Vec<u8>, value: &Value) {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         },
+        Value::Int64(v) => {
+            write_compressed_int(out, 9);
+            out.push(VAR_INT64);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
         Value::Double(v) => {
             write_compressed_int(out, 9);
             out.push(VAR_DOUBLE);
@@ -365,10 +378,16 @@ fn read_value(reader: &mut Reader<'_>) -> Option<Value> {
             }
             let v = reader.i64()?;
             reader.take(payload - 8)?;
-            Some(Value::Int(v))
+            Some(Value::Int64(v))
         }
-        VAR_BOOL_TRUE => Some(Value::Bool(true)),
-        VAR_BOOL_FALSE => Some(Value::Bool(false)),
+        VAR_BOOL_TRUE => {
+            reader.take(payload)?;
+            Some(Value::Bool(true))
+        }
+        VAR_BOOL_FALSE => {
+            reader.take(payload)?;
+            Some(Value::Bool(false))
+        }
         VAR_DOUBLE => {
             if payload < 8 {
                 return None;
@@ -396,7 +415,10 @@ fn read_value(reader: &mut Reader<'_>) -> Option<Value> {
             reader.at = end;
             Some(Value::Array(items))
         }
-        VAR_UNDEFINED => Some(Value::Undefined),
+        VAR_UNDEFINED => {
+            reader.take(payload)?;
+            Some(Value::Undefined)
+        }
         _ => None,
     }
 }
@@ -419,7 +441,8 @@ fn read_tree(reader: &mut Reader<'_>, depth: usize) -> Option<Tree> {
         if key.is_empty() {
             return None;
         }
-        tree.properties.push((key, read_value(reader)?));
+        // JUCE reads into a NamedValueSet: a repeated name replaces the earlier value in place
+        tree.set(key, read_value(reader)?);
     }
     let child_count = reader.compressed_int()?;
     if child_count < 0 {
@@ -492,8 +515,9 @@ mod tests {
             Value::Int(0),
             Value::Int(-1),
             Value::Int(i32::MAX as i64),
-            Value::Int(i32::MAX as i64 + 1),
-            Value::Int(i64::MIN),
+            Value::Int64(i32::MAX as i64 + 1),
+            Value::Int64(i64::MIN),
+            Value::Int64(5), // a small int64 keeps its marker
             Value::Double(-2.25),
             Value::String(String::new()),
             Value::String("héllo\u{1F600}".to_owned()),
@@ -515,6 +539,93 @@ mod tests {
     }
 
     #[test]
+    fn an_int64_keeps_its_marker() {
+        // JUCE's var keeps int and int64 apart: a small int64 writes marker 6 and reads back as one
+        let bytes: &[u8] = &[b't', 0, 1, 1, b'v', 0, 1, 9, VAR_INT64, 5, 0, 0, 0, 0, 0, 0, 0, 0];
+        let tree = Tree::decode(bytes).unwrap();
+        assert_eq!(tree.get("v"), Some(&Value::Int64(5)));
+        assert_eq!(tree.get_int("v"), Some(5));
+        assert_eq!(tree.encode(), bytes);
+        // From<i64> picks the type by range, as JUCE does
+        assert_eq!(Value::from(5i64), Value::Int(5));
+        assert_eq!(Value::from(i64::from(i32::MAX) + 1), Value::Int64(i64::from(i32::MAX) + 1));
+    }
+
+    #[test]
+    fn a_var_payload_is_skipped_to_its_declared_end() {
+        // var::readFromStream sets the stream position to the declared end: a marker-only type with
+        // extra bytes still leaves the next property readable (JUCE ignores them)
+        let bytes: &[u8] = &[
+            b't', 0, 1, 2, // type, 2 properties
+            b'v', 0, 1, 3, VAR_BOOL_TRUE, 0xaa, 0xbb, // bool with two extra payload bytes
+            b'w', 0, 1, 5, VAR_INT, 7, 0, 0, 0, // then a normal int
+            0, // no children
+        ];
+        let tree = Tree::decode(bytes).unwrap();
+        assert_eq!(tree.get_bool("v"), Some(true));
+        assert_eq!(tree.get_int("w"), Some(7));
+        // undefined with an extra byte, likewise
+        let undefined: &[u8] = &[b't', 0, 1, 1, b'v', 0, 1, 2, VAR_UNDEFINED, 0xee, 0];
+        assert_eq!(Tree::decode(undefined).unwrap().get("v"), Some(&Value::Undefined));
+    }
+
+    #[test]
+    fn compressed_ints_round_trip_at_every_width() {
+        // OutputStream::writeCompressedInt / InputStream::readCompressedInt: a length byte, then the
+        // little-endian magnitude, 0x80 in the length byte for a negative value
+        for value in [0, 1, 127, 128, 255, 256, 300, -1, -300, i32::MAX, i32::MIN] {
+            let mut bytes = Vec::new();
+            write_compressed_int(&mut bytes, value);
+            let mut reader = Reader { data: &bytes, at: 0 };
+            assert_eq!(reader.compressed_int(), Some(value), "{value}");
+            assert_eq!(reader.at, bytes.len()); // nothing left over
+        }
+    }
+
+    #[test]
+    fn empty_and_nested_vars_round_trip() {
+        let values = [
+            Value::Array(vec![]),
+            Value::Binary(vec![]),
+            Value::Array(vec![Value::Array(vec![Value::Undefined, Value::Bool(false)]), Value::Void]),
+        ];
+        for (i, value) in values.iter().enumerate() {
+            let tree = Tree::new("t").with(format!("p{i}"), value.clone());
+            assert_eq!(Tree::decode(&tree.encode()).as_ref(), Some(&tree), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn an_array_payload_ends_where_it_says() {
+        // var::readFromStream reads the items, then sets the position to the declared end: extra bytes
+        // inside an array's payload are skipped, so the next property still reads
+        let mut array = Vec::new();
+        write_compressed_int(&mut array, 1); // one item
+        write_value(&mut array, &Value::Int(5));
+        array.push(0xaa); // not an item: padding inside the payload
+        let mut bytes = Vec::new();
+        write_str(&mut bytes, "t");
+        write_compressed_int(&mut bytes, 2); // two properties
+        write_str(&mut bytes, "a");
+        write_compressed_int(&mut bytes, (array.len() + 1) as i32);
+        bytes.push(VAR_ARRAY);
+        bytes.extend_from_slice(&array);
+        write_str(&mut bytes, "b");
+        write_value(&mut bytes, &Value::Int(7));
+        write_compressed_int(&mut bytes, 0); // no children
+        let tree = Tree::decode(&bytes).unwrap();
+        assert_eq!(tree.get("a"), Some(&Value::Array(vec![Value::Int(5)])));
+        assert_eq!(tree.get_int("b"), Some(7));
+    }
+
+    #[test]
+    fn an_unknown_var_marker_is_refused() {
+        // a marker JUCE never writes: this port refuses it rather than guessing a var
+        let bytes: &[u8] = &[b't', 0, 1, 1, b'v', 0, 1, 2, 99, 0xff, 0];
+        assert_eq!(Tree::decode(bytes), None);
+    }
+
+    #[test]
     fn malformed_streams_are_refused() {
         let good = Tree::new("ok").with("seq", 1i32).encode();
         assert_eq!(Tree::decode(&[]), None);
@@ -529,8 +640,34 @@ mod tests {
         // a var length past the end
         let short_var = [b'x', 0, 1, b'p', 0, 5, VAR_INT];
         assert_eq!(Tree::decode(&short_var), None);
+        // a negative var length
+        assert_eq!(Tree::decode(&[b'x', 0, 1, b'p', 0, 0x81, 0x01]), None);
         // a negative property count, even i32::MIN, is refused without panicking
         assert_eq!(Tree::decode(&[b't', 0, 0x84, 0, 0, 0, 0x80]), None);
+    }
+
+    #[test]
+    fn a_repeated_property_replaces_the_earlier_value_in_place() {
+        // JUCE's NamedValueSet holds each name once: a stream naming "a" twice reads as one
+        // "a" (the later value) at the first name's place, and re-encodes without the repeat
+        let int_var = |v: i32| -> Vec<u8> { vec![1, 5, VAR_INT, v as u8, 0, 0, 0] };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"t\0");
+        bytes.extend_from_slice(&[1, 3]); // compressed 3 properties
+        bytes.extend_from_slice(b"a\0");
+        bytes.extend_from_slice(&int_var(1));
+        bytes.extend_from_slice(b"b\0");
+        bytes.extend_from_slice(&int_var(2));
+        bytes.extend_from_slice(b"a\0");
+        bytes.extend_from_slice(&int_var(3));
+        bytes.push(0); // no children
+        let tree = Tree::decode(&bytes).unwrap();
+        assert_eq!(tree.properties().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(tree.get_int("a"), Some(3));
+        assert_eq!(
+            Tree::decode(&tree.encode()).unwrap().properties().iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
     }
 
     #[test]

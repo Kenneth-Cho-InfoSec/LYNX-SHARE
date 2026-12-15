@@ -1227,6 +1227,124 @@ mod tests {
         assert!(chunks.windows(4).any(|w| w == b"labl"));
     }
 
+    // Port of tests/Rea167lTests.inc `rea167l_export_wav_extras_match_fl`.
+    #[test]
+    fn rea167l_export_wav_extras_match_fl() {
+        let fl = concat!(
+            "736d706c3c0000000000000000000000945800003c000000000000000000000000000000010000000000000000000200000400000000000089e43b000000",
+            "0000000000006163696418000000040000003c00800000000000b2000000040004000000f042637565204c000000030000000000010010b10200646174",
+            "61000000000000000010b1020001000100206205006461746100000000000000002062050002000100fc170a00646174610000000000000000fc170a00",
+            "4c495354400000006164746c6c61626c0a000000000001005665727365006c61626c0d000000010001004d61726b6572203100006c61626c0b00000002",
+            "00010044726f7020410000746c73744c0000000300000063756520ffff000001000000ff3c90000000000000000000637565200000010001000000ff3d",
+            "90000000000000000000637565200100010001000000ff3e90000000000000000000"
+        );
+        let want: Vec<u8> = (0..fl.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&fl[i..i + 2], 16).unwrap())
+            .collect();
+        let x = WavExtras {
+            loop_: true,
+            music_frames: 3925130, // (FL's loop end 3925129 = the last frame of the music)
+            acid: true,
+            tempo: 120.0,
+            markers: vec![
+                Cue { frame: 176400, name: "Verse".into() },
+                Cue { frame: 352800, name: String::new() },
+                Cue { frame: 661500, name: "Drop A".into() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(wav_extra_chunks(&x, 44100.0, 3925359), want);
+
+        // from a song: the plain markers only, at their time; tempo and meter
+        let mut song = Song::make_default();
+        song.bpm = 120.0;
+        song.beats_per_bar = 3;
+        song.markers().clear();
+        song.add_marker(Marker { tick: 8 * lynx_core::song::meter::PPQ, name: "Verse".into(), ..Default::default() });
+        song.add_marker(Marker {
+            tick: 12 * lynx_core::song::meter::PPQ,
+            numerator: 7,
+            action: Marker::TIME_SIGNATURE,
+            ..Default::default()
+        });
+        song.add_marker(Marker { tick: 14 * lynx_core::song::meter::PPQ, action: Marker::MARKER_LOOP, ..Default::default() });
+        let mut o = Options::default();
+        o.range = Range::Pattern;
+        let e = wav_extras(&song, &o, 44100.0);
+        assert!(e.loop_ && !e.acid && e.numerator == 3 && e.denominator == 4 && e.tempo == 120.0);
+        o.save_tempo = true;
+        o.loop_markers = false;
+        o.playlist_markers = false;
+        let e = wav_extras(&song, &o, 44100.0);
+        assert!(e.acid && !e.loop_ && e.markers.is_empty());
+        // the defaults are FL's (tempo off, loop and playlist markers on) and survive the settings text
+        let d = Options::default();
+        assert!(!d.save_tempo && d.loop_markers && d.playlist_markers);
+        assert_eq!(crate::export_options::from_text(&crate::export_options::to_text(&o)), o);
+        assert!(wav_extra_chunks(&WavExtras::default(), 44100.0, 100).is_empty());
+    }
+
+    // Port of tests/Rea167lTests.inc `rea167l_export_wav_extras_song_markers`.
+    #[test]
+    fn rea167l_export_wav_extras_song_markers() {
+        use lynx_core::song::project::PlayMode;
+        let ppq = lynx_core::song::meter::PPQ;
+        let mut song = Song::make_default();
+        song.bpm = 120.0;
+        song.markers().clear();
+        song.add_marker(Marker { tick: 2 * ppq, name: "A".into(), ..Default::default() });
+        song.add_marker(Marker { tick: 6 * ppq, ..Default::default() });
+        // the song as the range: a clip of 16 beats so both markers are inside
+        song.mode = PlayMode::Song;
+        song.playlist.clear();
+        song.playlist.push(Clip { pattern: 0, start: 0, length: 16 * ppq, ..Default::default() });
+        let mut o = Options::default();
+        let e = wav_extras(&song, &o, 44100.0);
+        assert_eq!(e.markers.len(), 2);
+        assert_eq!((e.markers[0].frame, e.markers[0].name.as_str(), e.markers[1].frame), (44100, "A", 132300));
+        assert!(e.markers[1].name.is_empty());
+        // a selection from beat 4: the second marker 1 s in, the first left out
+        song.loop_start = 4 * ppq;
+        song.loop_end = 12 * ppq;
+        o.range = Range::Selection;
+        let s = wav_extras(&song, &o, 44100.0);
+        assert_eq!(s.markers.len(), 1);
+        assert_eq!(s.markers[0].frame, 44100);
+
+        // appended to a WAV file: the RIFF size follows, the frames are read back
+        let path = std::env::temp_dir()
+            .join(format!("lynx_rea167l_extras_{}.wav", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let mut w: Vec<u8> = Vec::new();
+        let put = |w: &mut Vec<u8>, t: &[u8; 4]| w.extend_from_slice(t);
+        let u32_ = |w: &mut Vec<u8>, v: u32| w.extend_from_slice(&v.to_le_bytes());
+        put(&mut w, b"RIFF");
+        u32_(&mut w, 4 + 24 + 8 + 10);
+        put(&mut w, b"WAVE");
+        put(&mut w, b"fmt ");
+        u32_(&mut w, 16);
+        u32_(&mut w, 0x0002_0001);
+        u32_(&mut w, 44100);
+        u32_(&mut w, 176400);
+        u32_(&mut w, 0x0010_0004);
+        put(&mut w, b"data");
+        u32_(&mut w, 10);
+        w.extend(std::iter::repeat_n(0u8, 10));
+        std::fs::write(&path, &w).unwrap();
+        assert_eq!(wav_data_frames(&path), 2);
+        let x = WavExtras { markers: vec![Cue { frame: 1, name: "m".into() }], ..Default::default() };
+        assert!(append_wav_extras(&path, &x, 44100.0));
+        let back = std::fs::read(&path).unwrap();
+        assert!(back.len() > 54);
+        let riff = u32::from_le_bytes([back[4], back[5], back[6], back[7]]);
+        assert_eq!(riff as usize, back.len() - 8);
+        assert_eq!(&back[54..58], b"cue ");
+        assert_eq!(wav_data_frames(&path), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn fpc_pad_outputs_feed_stem_tracks() {
         use lynx_core::cowvector::CowVector;
@@ -1553,6 +1671,241 @@ mod tests {
         assert!(!exports_sections(&song, &master));
         song.markers().clear();
         assert!(!exports_sections(&song, &o));
+    }
+
+    // Port of tests/Markers190svTests.inc `markers190sv_export_range` (the =START / =END export range).
+    #[test]
+    fn markers190sv_export_range() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::pattern::Pattern;
+        let bar = |n: i64| (n - 1) * 4 * PPQ;
+        let song = |marks: &[(i64, i32, &str)]| {
+            let mut s = Song::default();
+            s.patterns.push(Pattern { name: "P".into(), ..Default::default() });
+            s.playlist.push(Clip { pattern: 0, start: 0, length: 8 * 4 * PPQ, ..Default::default() });
+            s.mode = PlayMode::Song;
+            for &(tick, action, name) in marks {
+                s.markers().push(Marker { tick, action, name: name.into(), ..Default::default() });
+            }
+            s
+        };
+
+        // =START at bar 2, =END at bar 6: the song's export is bars 2-5
+        let s = song(&[(bar(2), Marker::NONE, "=START"), (bar(6), Marker::NONE, "=end")]);
+        assert_eq!(markers::range_marker_start(&s), bar(2));
+        assert_eq!(markers::range_marker_end(&s), bar(6));
+        assert_eq!(export_spans(&s), vec![(bar(2), bar(6))]);
+        let mut o = Options::default();
+        o.range = Range::Song;
+        let (_, music, _) = make_render_song(&s, &o, 0);
+        assert_eq!(music, bar(6) - bar(2));
+        // =END alone; =END after the song's end (the render goes on to it)
+        assert_eq!(export_spans(&song(&[(bar(5), Marker::NONE, "=END")])), vec![(0, bar(5))]);
+        let spans = export_spans(&song(&[(bar(11), Marker::NONE, "=END")]));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].1, bar(11));
+        // the command markers are not in the export (it plays straight through)
+        let mut s = song(&[(bar(3), Marker::NONE, "!goto 7")]);
+        s.export_markers = true;
+        assert_eq!(export_spans(&s), vec![(0, bar(9))]);
+        // with FL's Start marker and a Marker skip (exportMarkers on): cut to =START / =END after FL's spans
+        let mut s = song(&[
+            (bar(2), Marker::NONE, "=START"),
+            (bar(3), Marker::MARKER_SKIP, ""),
+            (bar(5), Marker::NONE, "Here"),
+            (bar(7), Marker::NONE, "=END"),
+        ]);
+        s.export_markers = true;
+        assert_eq!(export_spans(&s), vec![(bar(2), bar(3)), (bar(5), bar(7))]);
+        // the switch off: the whole song, as before
+        markers::set_range_markers_on(false);
+        let spans = export_spans(&song(&[(bar(2), Marker::NONE, "=START")]));
+        markers::set_range_markers_on(true);
+        assert_eq!(spans, vec![(0, bar(9))]);
+        // no such markers: unchanged
+        assert_eq!(export_spans(&song(&[(bar(2), Marker::NONE, "Verse")])), vec![(0, bar(9))]);
+    }
+
+    // Port of tests/Rea139Tests.inc `rea139_midi_export_notes_follow_the_playlist`.
+    #[test]
+    fn rea139_midi_export_notes_follow_the_playlist() {
+        use lynx_core::song::pattern::Pattern;
+        let note = |start: i64, length: i64, key: i32| Note {
+            start,
+            length,
+            channel: 0,
+            key,
+            velocity: 0.8,
+            ..Default::default()
+        };
+        let mut song = Song::make_default();
+        song.patterns.push(Pattern::default());
+        song.patterns[0].notes = vec![note(0, 96, 60), note(384, 96, 62), note(768, 96, 64)].into();
+        song.patterns[1].notes = vec![note(0, 2000, 48)].into();
+        song.mode = PlayMode::Song;
+        song.playlist.clear();
+        let a = Clip { pattern: 0, start: 1536, length: 768, ..Default::default() };
+        song.playlist.push(a.clone());
+        song.playlist.push(Clip { offset: 384, start: 4000, length: 384, ..a.clone() });
+        song.playlist.push(Clip { pattern: 1, start: 0, length: 500, ..a.clone() });
+        song.playlist.push(Clip { start: 9000, muted: true, ..a.clone() });
+        let notes = midi_export_notes(&song);
+        assert_eq!(notes.len(), 4);
+        assert_eq!((notes[0].start, notes[0].key, notes[0].length), (0, 48, 500));
+        assert_eq!(notes[1].start, 1536);
+        assert_eq!(notes[2].start, 1920);
+        assert_eq!((notes[3].start, notes[3].key), (4000, 62));
+        song.mode = PlayMode::Pattern;
+        song.current_pattern = 0;
+        assert_eq!(midi_export_notes(&song).len(), 3);
+    }
+
+    // Port of tests/FlParity190prTests.inc `flparity190pr_export_follows_start_skip_and_pause_markers`.
+    #[test]
+    fn flparity190pr_export_follows_start_skip_and_pause_markers() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::pattern::Pattern;
+        let bar = |n: i64| (n - 1) * 4 * PPQ;
+        let eight_bars = |marks: &[(i64, i32, &str)]| {
+            let mut s = Song::default();
+            s.patterns.push(Pattern { name: "P".into(), ..Default::default() });
+            s.playlist.push(Clip { pattern: 0, start: 0, length: 8 * 4 * PPQ, ..Default::default() });
+            s.mode = PlayMode::Song;
+            for &(tick, action, name) in marks {
+                s.markers().push(Marker { tick, action, name: name.into(), ..Default::default() });
+            }
+            s
+        };
+        let mut song = eight_bars(&[
+            (bar(2), Marker::START, "Start"),
+            (bar(3), Marker::MARKER_SKIP, "Skip"),
+            (bar(5), Marker::NONE, "Here"),
+            (bar(6), Marker::MARKER_LOOP, "Loop"),
+            (bar(7), Marker::MARKER_PAUSE, "Pause"),
+        ]);
+        // off (a project saved before 0.1.32): the whole song, straight through, as before
+        assert_eq!(export_spans(&song), vec![(0, bar(9))]);
+        let (before, music, _) = make_render_song(&song, &Options::default(), 0);
+        assert_eq!(music, song.song_length());
+        assert!(!before.playlist.is_empty());
+        // on: bars 2-3, then 5 to the end (the marker loop at 6 and the pause at 7 are not followed)
+        song.export_markers = true;
+        assert_eq!(export_spans(&song), vec![(bar(2), bar(3)), (bar(5), bar(9))]);
+        let (render, music, _) = make_render_song(&song, &Options::default(), 0);
+        assert_eq!(music, bar(2) + bar(5) - bar(1)); // 1 + 4 bars
+        assert!(render.playlist.iter().any(|c| c.start == 0 && c.offset == bar(2)));
+        assert!(render.playlist.iter().any(|c| c.start == bar(2) && c.offset == bar(5)));
+        assert_eq!(make_marker_plan(&render, false).count, 0);
+        // skips chain: a skip that lands on another skip marker follows it too
+        let chained = eight_bars(&[
+            (bar(2), Marker::MARKER_SKIP, "S1"),
+            (bar(3), Marker::MARKER_SKIP, "S2"),
+            (bar(5), Marker::NONE, "Here"),
+        ]);
+        let mut chained = chained;
+        chained.export_markers = true;
+        assert_eq!(export_spans(&chained), vec![(0, bar(2)), (bar(5), bar(9))]);
+        // a Start marker alone: from there to the end; none: the whole song
+        let mut start = eight_bars(&[(bar(4), Marker::START, "Start")]);
+        start.export_markers = true;
+        assert_eq!(export_spans(&start), vec![(bar(4), bar(9))]);
+        let mut plain = eight_bars(&[(bar(4), Marker::NONE, "Here")]);
+        plain.export_markers = true;
+        assert_eq!(export_spans(&plain), vec![(0, bar(9))]);
+        assert!(!Song::default().export_markers);
+    }
+
+    // Port of tests/Markers165Tests.inc `markers165_export_plays_straight_through_like_fl`.
+    #[test]
+    fn markers165_export_plays_straight_through_like_fl() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::pattern::Pattern;
+        let bar = |n: i64| (n - 1) * 4 * PPQ;
+        let mut song = Song::default();
+        song.patterns.push(Pattern { name: "P".into(), ..Default::default() });
+        song.playlist.push(Clip { pattern: 0, start: 0, length: 8 * 4 * PPQ, ..Default::default() });
+        song.mode = PlayMode::Song;
+        for &(tick, action) in &[
+            (bar(2), Marker::MARKER_SKIP),
+            (bar(4), Marker::MARKER_LOOP),
+            (bar(5), Marker::MARKER_PAUSE),
+            (bar(6), Marker::START),
+            (bar(7), Marker::SONG_LOOP),
+            (bar(7), Marker::PUNCH_IN),
+        ] {
+            song.markers().push(Marker { tick, action, ..Default::default() });
+        }
+        assert_eq!(make_marker_plan(&song, false).count, 3);
+        // FL's renders of projects with every marker action equal the plain song: the export song
+        // keeps the markers but drops their playback actions
+        let (mut render, music, _) = make_render_song(&song, &Options::default(), 0);
+        let plan = make_marker_plan(&render, false);
+        assert_eq!(plan.count, 0);
+        assert!(plan.start < 0 && plan.wrap_to == 0);
+        assert_eq!(render.markers().len(), 6);
+        assert_eq!(music, song.song_length());
+    }
+
+    // Port of the export-spans part of tests/Community190riTests.inc `community190ri_marker_skips_chain`
+    // (the playback beats are MarkerPlan's, in lynx-core).
+    #[test]
+    fn community190ri_marker_skips_chain_export_spans() {
+        use lynx_core::song::meter::PPQ;
+        use lynx_core::song::pattern::Pattern;
+        let bar = |n: i64| (n - 1) * 4 * PPQ;
+        let mut song = Song::default();
+        song.patterns.push(Pattern { name: "P".into(), ..Default::default() });
+        song.playlist.push(Clip { pattern: 0, start: 0, length: 24 * 4 * PPQ, ..Default::default() });
+        song.mode = PlayMode::Song;
+        for &(tick, action) in &[
+            (bar(3), Marker::MARKER_SKIP),
+            (bar(5), Marker::MARKER_SKIP),
+            (bar(7), Marker::NONE),
+            (bar(9), Marker::MARKER_SKIP),
+            (bar(11), Marker::MARKER_PAUSE),
+            (bar(13), Marker::NONE),
+            (bar(15), Marker::MARKER_SKIP),
+            (bar(17), Marker::MARKER_LOOP),
+            (bar(19), Marker::NONE),
+        ] {
+            song.markers().push(Marker { tick, action, ..Default::default() });
+        }
+        // the render: the same sections, straight through (FL's render plays no pause or loop)
+        song.export_markers = true;
+        assert_eq!(
+            export_spans(&song),
+            vec![(0, bar(3)), (bar(7), bar(9)), (bar(11), bar(15)), (bar(17), bar(25))]
+        );
+    }
+
+    // Port of tests/Edit177dTests.inc `pain177d_instruments_only_channel_stems`.
+    #[test]
+    fn pain177d_instruments_only_channel_stems() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::channel::ChannelDef;
+        use lynx_core::song::values::MixerSend;
+        let mut s = Song::default();
+        s.channels = CowVector::from_vec(vec![ChannelDef::default(), ChannelDef::default()]);
+        s.mixer = CowVector::from_vec(Song::default_mixer(3));
+        s.channels.edit()[0].mixer_track = 1;
+        s.channels.edit()[1].mixer_track = 0;
+        // insert 1 goes only to the bus on insert 2, and sends to the reverb on 3
+        s.mixer.edit()[1].to_master = false;
+        s.mixer.edit()[1].sends = vec![
+            MixerSend { target: 2, level: 1.0, pre: false },
+            MixerSend { target: 3, level: 0.5, pre: false },
+        ];
+        let wet = make_channel_stem_song(&s, 0, false);
+        assert!(wet.channels[1].muted && !wet.channels[0].muted);
+        assert_eq!(wet.mixer[1].sends.len(), 2);
+        assert!(!wet.mixer[1].to_master); // the mixer stays as it is
+        let dry = make_channel_stem_song(&s, 0, true);
+        assert!(dry.channels[1].muted);
+        assert!(dry.mixer[1].sends.is_empty() && dry.mixer[1].to_master);
+        assert_eq!(s.mixer[1].sends.len(), 2); // the song itself is untouched
+        // a channel on the Master: nothing to strip
+        let master = make_channel_stem_song(&s, 1, true);
+        assert_eq!(master.mixer[1].sends.len(), 2);
     }
 
     // Port of tests/ExportSections190apTests.inc (file names and counts).

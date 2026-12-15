@@ -1389,6 +1389,206 @@ mod tests {
         assert!(MAX_INDEXED_FILES * 330 < 64 * 1024 * 1024);
     }
 
+    #[test]
+    fn percent_index_mutations_and_prune() {
+        assert_eq!(percent(0.0), 100);
+        assert_eq!(percent(-1.0), 0);
+        assert_eq!(percent(f32::NAN), 0);
+        assert_eq!(percent(1000.0), 0);
+        assert!(percent(1.0) > percent(2.0) && percent(2.0) > percent(3.0));
+        assert_eq!(percent(3.0), 37); // 100 e^-1, rounded
+        assert_eq!(percent(0.01), 100);
+
+        let entry = |path: &str, valid: bool| Entry { path: path.into(), valid, ..Default::default() };
+        let mut index = Index::default();
+        assert!(index.put(entry("/a", true)));
+        assert!(index.put(entry("/b", false)));
+        assert!(index.put(entry("/c", true)));
+        assert_eq!((index.size(), index.valid_count()), (3, 2));
+        // replacing keeps the count right in both directions
+        assert!(index.put(entry("/a", false)));
+        assert_eq!((index.size(), index.valid_count()), (3, 1));
+        assert!(index.put(entry("/a", true)));
+        assert_eq!(index.valid_count(), 2);
+        // remove swaps the last entry into the hole and re-points it
+        assert!(index.remove("/a"));
+        assert!(index.find("/a").is_none());
+        assert!(index.find("/c").is_some());
+        assert_eq!(index.valid_count(), 1);
+        assert!(index.remove("/b"));
+        assert_eq!((index.size(), index.valid_count()), (1, 1));
+        assert!(index.remove("/c"));
+        assert_eq!((index.size(), index.valid_count()), (0, 0));
+        assert!(!index.remove("/c"));
+
+        // prune only the folder's own files, never subfolders or the folder itself
+        for p in ["/lib", "/lib/x.wav", "/lib/z.wav", "/lib/sub/y.wav", "/other/x.wav"] {
+            index.put(entry(p, true));
+        }
+        assert_eq!(index.prune("/lib/", &["x.wav".to_string()], '/'), 1);
+        assert!(index.find("/lib/z.wav").is_none());
+        for p in ["/lib", "/lib/x.wav", "/lib/sub/y.wav", "/other/x.wav"] {
+            assert!(index.find(p).is_some(), "{p}");
+        }
+        assert_eq!(index.prune("/lib", &[], '\\'), 0); // another separator: no match
+        index.clear();
+        assert_eq!((index.size(), index.valid_count()), (0, 0));
+    }
+
+    #[test]
+    fn index_file_edges() {
+        fn put32(v: &mut Vec<u8>, n: u32) { v.extend_from_slice(&n.to_le_bytes()); }
+        fn put64(v: &mut Vec<u8>, n: u64) { v.extend_from_slice(&n.to_le_bytes()); }
+        // a failed read clears whatever the index held
+        let mut index = Index::default();
+        index.put(Entry { path: "/x".into(), valid: true, ..Default::default() });
+        assert!(!index.from_bytes(b"junk"));
+        assert_eq!(index.size(), 0);
+        assert!(!index.from_bytes(b""));
+        // an unusable entry stores no features
+        let mut bad = Entry::default();
+        bad.path = "/bad".into();
+        bad.size = -1;
+        bad.time = 2;
+        index.put(bad);
+        let bytes = index.to_bytes();
+        assert_eq!(bytes.len(), 16 + 4 + 4 + 8 + 8 + 1);
+        let mut read = Index::default();
+        assert!(read.from_bytes(&bytes));
+        let e = read.find("/bad").unwrap();
+        assert!(!e.valid && e.size == -1 && e.time == 2);
+        // magic + feature count, then a count larger than the data: the whole entries stay
+        let mut b = b"LYNXSIM1".to_vec();
+        put32(&mut b, FEATURE_COUNT as u32);
+        put32(&mut b, 2);
+        put32(&mut b, 2);
+        b.extend_from_slice(b"/a");
+        put64(&mut b, 0);
+        put64(&mut b, 0);
+        b.push(0);
+        let mut read = Index::default();
+        assert!(read.from_bytes(&b));
+        assert_eq!(read.size(), 1);
+        // a path longer than 32768 stops the read
+        let mut b = b"LYNXSIM1".to_vec();
+        put32(&mut b, FEATURE_COUNT as u32);
+        put32(&mut b, 1);
+        put32(&mut b, 32769);
+        let mut read = Index::default();
+        assert!(read.from_bytes(&b));
+        assert_eq!(read.size(), 0);
+        // a non-finite feature stops the read before the entry is added
+        let mut b = b"LYNXSIM1".to_vec();
+        put32(&mut b, FEATURE_COUNT as u32);
+        put32(&mut b, 1);
+        put32(&mut b, 2);
+        b.extend_from_slice(b"/a");
+        put64(&mut b, 0);
+        put64(&mut b, 0);
+        b.push(1);
+        put32(&mut b, f32::NAN.to_bits());
+        let mut read = Index::default();
+        assert!(read.from_bytes(&b));
+        assert_eq!(read.size(), 0);
+    }
+
+    #[test]
+    fn rank_excludes_invalids_and_uses_roots() {
+        let mut index = Index::default();
+        let f = features_of('k', 2, 44100.0, 0.8, 0.0);
+        let g = features_of('h', 2, 44100.0, 0.8, 0.0);
+        let mut add = |path: &str, features: Features, valid: bool| {
+            index.put(Entry { path: path.into(), valid, features, ..Default::default() });
+        };
+        add("/lib/x/b.wav", f, true);
+        add("/lib/x/a.wav", f, true);
+        add("/lib/xy/c.wav", f, true);
+        add("/other/d.wav", g, true);
+        add("/lib/x/bad.wav", g, false);
+        let m = index.rank(&f, "/lib/x/a.wav", &[], 10);
+        assert_eq!(m.len(), 3); // a excluded, bad invalid
+        assert_eq!(m[0].path, "/lib/x/b.wav"); // equal distance: path order
+        assert_eq!(m[1].path, "/lib/xy/c.wav");
+        assert_eq!(m[2].path, "/other/d.wav");
+        assert!(index.rank(&f, "", &[], 0).is_empty());
+        let under = index.rank(&f, "", &["/lib/x".to_string()], 10);
+        assert_eq!(under.len(), 2);
+        assert_eq!((under[0].path.as_str(), under[1].path.as_str()), ("/lib/x/a.wav", "/lib/x/b.wav"));
+        // a trailing separator matches the same, a sibling's prefix does not
+        assert_eq!(index.rank(&f, "", &["/lib/x/".to_string()], 10).len(), 2);
+        assert_eq!(index.rank(&f, "", &["/lib".to_string()], 10).len(), 3);
+    }
+
+    #[test]
+    fn analysis_drops_silence_and_honours_frames() {
+        let sig = sound('k', 2, 44100.0, 0.8, 0.0);
+        let (mut a, mut b) = ([0.0f32; FEATURE_COUNT], [0.0f32; FEATURE_COUNT]);
+        assert!(analyse(Some(&sig), sig.len(), 44100.0, &mut a));
+        // the leading silence only moves the start: the features are the same
+        let mut late = vec![0.0f32; 13230];
+        late.extend_from_slice(&sig);
+        assert!(analyse(Some(&late), late.len(), 44100.0, &mut b));
+        assert_eq!(a, b);
+        // only `frames` of the buffer are read
+        let (mut c, mut d) = ([0.0f32; FEATURE_COUNT], [0.0f32; FEATURE_COUNT]);
+        assert!(analyse(Some(&sig), 4096, 44100.0, &mut c));
+        assert!(analyse(Some(&sig[..4096]), 4096, 44100.0, &mut d));
+        assert_eq!(c, d);
+        // the chroma shares sum to 1 and the tonal feature is the strongest one
+        let sum: f32 = (F_CHROMA..F_CHROMA + 12).map(|i| a[i]).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "{sum}");
+        let top = (F_CHROMA..F_CHROMA + 12).map(|i| a[i]).fold(0.0f32, f32::max);
+        assert!((a[F_TONAL] - top).abs() < 1e-6);
+    }
+
+    #[test]
+    fn index_scale_floor_and_empty_file() {
+        // an empty index: no matches, a header-only file
+        let mut index = Index::default();
+        assert!(index.rank(&[0.0; FEATURE_COUNT], "", &[], 10).is_empty());
+        let bytes = index.to_bytes();
+        assert_eq!(&bytes[..8], b"LYNXSIM1");
+        assert_eq!(bytes.len(), 16);
+        let mut read = Index::default();
+        assert!(read.from_bytes(&bytes));
+        assert_eq!(read.size(), 0);
+        // one entry: its own vector is at distance 0 (100 %)
+        assert!(index.put(Entry { path: "/a".into(), valid: true, ..Default::default() }));
+        let m = index.rank(&[0.0; FEATURE_COUNT], "", &[], 10);
+        assert_eq!((m.len(), m[0].distance, percent(m[0].distance)), (1, 0.0, 100));
+        // a spread of 0 is floored at 1e-3: a 0.001 move on one dimension costs its weight
+        let mut q = [0.0; FEATURE_COUNT];
+        q[0] = 0.001;
+        let d = index.rank(&q, "", &[], 10)[0].distance;
+        assert!((d - 1.0 / 12.0).abs() < 1e-7, "{d}");
+        // a second entry with the same vector: excluded by path, still found
+        assert!(index.put(Entry { path: "/b".into(), valid: true, ..Default::default() }));
+        let m = index.rank(&[0.0; FEATURE_COUNT], "/a", &[], 1);
+        assert_eq!((m.len(), m[0].path.as_str(), m[0].distance), (1, "/b", 0.0));
+    }
+
+    #[test]
+    fn analysis_edges() {
+        let mut out = [7.0f32; FEATURE_COUNT];
+        assert!(!analyse(None, 0, 44100.0, &mut out));
+        assert_eq!(out, [0.0; FEATURE_COUNT]); // a failure clears it
+        let mut click = vec![0.0f32; 32];
+        click[3] = 1.0;
+        click[20] = -0.5;
+        assert!(analyse(Some(&click), click.len(), 8000.0, &mut out));
+        assert!(!analyse(Some(&click), click.len(), 768001.0, &mut out));
+        let (mut a, mut b) = ([0.0f32; FEATURE_COUNT], [0.0f32; FEATURE_COUNT]);
+        assert!(analyse(Some(&click), click.len(), 44100.0, &mut a));
+        assert!(analyse(Some(&click), click.len(), 44100.0, &mut b));
+        assert_eq!(a, b);
+        // the peak threshold is 1e-4
+        assert!(!analyse(Some(&vec![0.9e-4f32; 16]), 16, 44100.0, &mut out));
+        assert!(analyse(Some(&vec![1.0e-4f32; 16]), 16, 44100.0, &mut out));
+        // only `frames` of a longer buffer are read
+        assert!(analyse(Some(&click), 24, 8000.0, &mut out));
+        assert!(!analyse(Some(&click), 8, 8000.0, &mut out)); // too short after the last sound
+    }
+
     // --- the worker -------------------------------------------------------------------------------------------------
 
     use std::collections::HashMap;

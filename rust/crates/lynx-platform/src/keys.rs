@@ -226,4 +226,78 @@ mod tests {
         assert_eq!(parse_chord("F13"), None);
         assert_eq!(parse_chord("del"), Some(Chord::new(key::DEL, NONE)));
     }
+
+    // KeyMap.cpp letterOfKeyCode(): printable ASCII only, letters upper-cased.
+    #[test]
+    fn letter_of_key_code_bounds() {
+        assert_eq!(letter_of_key_code('a' as i32), 'A' as i32);
+        assert_eq!(letter_of_key_code('z' as i32), 'Z' as i32);
+        assert_eq!(letter_of_key_code('A' as i32), 'A' as i32);
+        assert_eq!(letter_of_key_code('0' as i32), '0' as i32);
+        assert_eq!(letter_of_key_code('!' as i32), '!' as i32);
+        assert_eq!(letter_of_key_code(0x7e), 0x7e);
+        assert_eq!(letter_of_key_code(' ' as i32), 0); // Space is not printable here
+        assert_eq!(letter_of_key_code(0x7f), 0); // the limit is exclusive
+        assert_eq!(letter_of_key_code(key::F1), 0);
+    }
+
+    #[test]
+    fn chord_validity_and_printability() {
+        assert!(!Chord::default().is_valid());
+        assert!(Chord::new('A' as i32, NONE).is_valid());
+        assert!(!Chord::new(' ' as i32, NONE).is_printable()); // Space is a named key
+        assert!(Chord::new('!' as i32, NONE).is_printable());
+        assert!(Chord::new(0x7e, NONE).is_printable());
+        assert!(!Chord::new(0x7f, NONE).is_printable());
+        assert!(!Chord::new(key::F1, NONE).is_printable());
+    }
+
+    // KeyMap.cpp toString(): fixed modifier order, F keys, named keys, printable keys, "?" otherwise.
+    #[test]
+    fn chord_texts_cover_every_branch() {
+        let text = |k: i32, m: u8| to_string(&Chord::new(k, m));
+        assert_eq!(text('F' as i32, CTRL | SHIFT | ALT), "Ctrl+Shift+Alt+F");
+        assert_eq!(text('F' as i32, SHIFT | CTRL), "Ctrl+Shift+F"); // the order does not depend on the bits
+        assert_eq!(text(key::F1, NONE), "F1");
+        assert_eq!(text(key::F12, CTRL), "Ctrl+F12");
+        assert_eq!(text(key::ENTER, NONE), "Enter");
+        assert_eq!(text(key::ESCAPE, NONE), "Esc");
+        assert_eq!(text(key::BACKSPACE, NONE), "Backspace");
+        assert_eq!(text(key::DEL, NONE), "Delete");
+        assert_eq!(text(key::PAGE_DOWN, ALT), "Alt+PageDown");
+        assert_eq!(text(key::NUMPAD9, NONE), "Numpad 9");
+        assert_eq!(text(' ' as i32, NONE), "Space");
+        assert_eq!(text(';' as i32, NONE), ";");
+        assert_eq!(text('f' as i32, NONE), "f"); // printable keys keep their case here
+        assert_eq!(text(0, NONE), "?"); // no name and not printable
+        assert_eq!(text(0x7f, NONE), "?");
+        assert_eq!(text(key::F1, 8), "F1"); // unknown modifier bits are ignored
+    }
+
+    // KeyMap.cpp parseChord(): case-insensitive modifiers, key aliases and the rejects.
+    #[test]
+    fn chord_parsing_edge_cases() {
+        let none = NONE;
+        assert_eq!(parse_chord(" ctrl+SHIFT+f "), Some(Chord::new('F' as i32, CTRL | SHIFT)));
+        assert_eq!(parse_chord("Alt+Ctrl+Shift+X"), Some(Chord::new('X' as i32, CTRL | SHIFT | ALT)));
+        assert_eq!(parse_chord("Ctrl+Ctrl+F"), Some(Chord::new('F' as i32, CTRL))); // repeated modifier
+        assert_eq!(parse_chord("F01"), Some(Chord::new(key::F1, none))); // leading zeros still parse
+        assert_eq!(parse_chord("F"), Some(Chord::new('F' as i32, none))); // the single letter, not a function key
+        assert_eq!(parse_chord("a"), Some(Chord::new('A' as i32, none))); // a lone key is upper-cased
+        assert_eq!(parse_chord("5"), Some(Chord::new('5' as i32, none)));
+        assert_eq!(parse_chord("+"), Some(Chord::new('+' as i32, none))); // plain plus is the character
+        assert_eq!(parse_chord("Ctrl++"), Some(Chord::new('+' as i32, CTRL)));
+        assert_eq!(parse_chord("Numpad +"), Some(Chord::new(key::NUMPAD_PLUS, none)));
+        assert_eq!(parse_chord("escape"), Some(Chord::new(key::ESCAPE, none)));
+        assert_eq!(parse_chord("return"), Some(Chord::new(key::ENTER, none)));
+        assert_eq!(parse_chord("ins"), Some(Chord::new(key::INSERT, none)));
+        assert_eq!(parse_chord("Delete"), Some(Chord::new(key::DEL, none)));
+        assert_eq!(parse_chord("   "), None);
+        assert_eq!(parse_chord("Ctrl+"), None); // a modifier without a key
+        assert_eq!(parse_chord("Ctrl + F"), None); // the space breaks the modifier prefix
+        assert_eq!(parse_chord("Numpad+"), None); // the key's name has a space
+        assert_eq!(parse_chord("ab"), None);
+        assert_eq!(parse_chord("\u{e9}"), None); // two UTF-8 bytes: not one key
+        assert_eq!(parse_chord("F0"), None);
+    }
 }

@@ -373,6 +373,204 @@ mod tests {
         let _ = FakeEditorHost::working(); // the trait's own fake, for callers that prefer it
     }
 
+    #[test]
+    fn a_second_show_reuses_the_window_and_the_owner_follows() {
+        use lynx_bridge::audio::{AudioBuffer, TimedParam};
+        use lynx_bridge::child::ParamInfo;
+        use lynx_bridge::plugin_host::{AudioPluginInstance, BusLayout, PluginEditor, PluginFormat};
+        use lynx_bridge::remote::ChannelSet;
+        use lynx_bridge::shared::{Midi, PositionInfo};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Ed {
+            visible: bool,
+        }
+        impl PluginEditor for Ed {
+            fn size(&self) -> (i32, i32) {
+                (300, 80)
+            }
+            fn set_size(&mut self, _w: i32, _h: i32) {}
+            fn set_visible(&mut self, v: bool) {
+                self.visible = v;
+            }
+            fn is_visible(&self) -> bool {
+                self.visible
+            }
+        }
+        struct Inst {
+            state: Vec<u8>,
+        }
+        impl AudioPluginInstance for Inst {
+            fn prepare_to_play(&mut self, _r: f64, _b: i32) {}
+            fn release_resources(&mut self) {}
+            fn process_block(&mut self, _a: &mut AudioBuffer<'_>, _m: &mut Vec<Midi>, _t: &[TimedParam]) {}
+            fn get_state_information(&self) -> Vec<u8> {
+                self.state.clone()
+            }
+            fn set_state_information(&mut self, d: &[u8]) {
+                self.state = d.to_vec();
+            }
+            fn get_latency_samples(&self) -> i32 {
+                0
+            }
+            fn set_latency_samples(&mut self, _s: i32) {}
+            fn get_tail_length_seconds(&self) -> f64 {
+                0.0
+            }
+            fn accepts_midi(&self) -> bool {
+                false
+            }
+            fn produces_midi(&self) -> bool {
+                false
+            }
+            fn total_num_input_channels(&self) -> i32 {
+                2
+            }
+            fn total_num_output_channels(&self) -> i32 {
+                2
+            }
+            fn parameter_count(&self) -> usize {
+                0
+            }
+            fn parameter_info(&self, _i: usize) -> Option<ParamInfo> {
+                None
+            }
+            fn set_parameter(&mut self, _i: usize, _v: f32) {}
+            fn has_editor(&self) -> bool {
+                true
+            }
+            fn create_editor(&mut self) -> Option<Box<dyn PluginEditor>> {
+                Some(Box::new(Ed::default()))
+            }
+            fn buses_layout(&self) -> BusLayout {
+                BusLayout { inputs: vec![ChannelSet::canonical(2)], outputs: vec![ChannelSet::canonical(2)] }
+            }
+            fn set_buses_layout(&mut self, _l: &BusLayout) -> bool {
+                true
+            }
+            fn is_buses_layout_supported(&self, _l: &BusLayout) -> bool {
+                true
+            }
+            fn enable_all_buses(&mut self) {}
+            fn set_non_realtime(&mut self, _o: bool) {}
+            fn reset(&mut self) {}
+            fn set_play_head(&mut self, _p: Option<&PositionInfo>) {}
+        }
+        struct Fmt;
+        impl PluginFormat for Fmt {
+            fn name(&self) -> &str {
+                "Fake"
+            }
+            fn find_all_types_for_file(&self, _f: &str, _found: &mut Vec<Description>) {}
+            fn create_plugin_instance(&self, _d: &Description, _r: f64, _b: i32) -> Result<Box<dyn AudioPluginInstance>, String> {
+                Ok(Box::new(Inst { state: b"saved".to_vec() }))
+            }
+        }
+
+        struct LogHost {
+            log: Arc<Mutex<Vec<String>>>,
+        }
+        impl EditorHost for LogHost {
+            fn create_window(&mut self, title: &str, size: (i32, i32)) -> bool {
+                self.log.lock().unwrap().push(format!("create {title} {}x{}", size.0, size.1));
+                true
+            }
+            fn set_owner(&mut self, owner: i64) -> bool {
+                self.log.lock().unwrap().push(format!("owner {owner}"));
+                true
+            }
+            fn set_scaling(&mut self, dpi: bool, scale: bool) {
+                self.log.lock().unwrap().push(format!("scaling {dpi} {scale}"));
+            }
+            fn set_always_on_top(&mut self, on_top: bool) {
+                self.log.lock().unwrap().push(format!("on_top {on_top}"));
+            }
+            fn set_visible(&mut self, visible: bool) {
+                self.log.lock().unwrap().push(format!("visible {visible}"));
+            }
+            fn to_front(&mut self) {
+                self.log.lock().unwrap().push("front".to_owned());
+            }
+            fn close(&mut self) {
+                self.log.lock().unwrap().push("close".to_owned());
+            }
+            fn window_visible(&self) -> bool {
+                false
+            }
+            fn window_size(&self) -> (i32, i32) {
+                (0, 0)
+            }
+        }
+
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let windows = Arc::new(AtomicUsize::new(0));
+        let window_calls = Arc::clone(&calls);
+        let window_count = Arc::clone(&windows);
+        let mut host = lynx_bridge::plugin_host::PluginHost::new();
+        host.add_format(Box::new(Fmt));
+        let mut widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), move || {
+            window_count.fetch_add(1, Ordering::AcqRel);
+            Box::new(LogHost { log: Arc::clone(&window_calls) }) as Box<dyn EditorHost>
+        });
+
+        let description = Description { name: "Synth".into(), plugin_format_name: "Fake".into(), file_or_identifier: "/x.dll".into(), ..Default::default() };
+        let xml = description.to_xml_string();
+        // an invalid base64 state is ignored, as `MemoryBlock::fromBase64Encoding` failing is in the C++
+        let request = OpenRequest { shm: "", description: &xml, sample_rate: 48000.0, block_size: 512, state: "not base64!" };
+        let (mut plugin, opened) = widget_host.open(request).unwrap();
+        assert_eq!(plugin.hosted.instance.get_state_information(), b"saved");
+        assert_eq!(opened.state, lynx_bridge::base64::encode(b"saved"));
+
+        // showEditor: the window is created once; every show sets its owner / scaling, shows and raises it
+        widget_host.show_editor(&mut plugin, 10, true, false);
+        widget_host.show_editor(&mut plugin, 20, false, true);
+        assert_eq!(windows.load(Ordering::Acquire), 1);
+        let log = calls.lock().unwrap().clone();
+        assert_eq!(log.iter().filter(|c| c.starts_with("create")).count(), 1, "{log:?}");
+        assert!(log.contains(&"owner 10".to_owned()), "{log:?}");
+        assert!(log.contains(&"owner 20".to_owned()), "{log:?}");
+        assert!(log.contains(&"scaling true false".to_owned()), "{log:?}");
+        assert!(log.contains(&"scaling false true".to_owned()), "{log:?}");
+        assert_eq!(plugin.widget.owner, Some(20));
+        assert!(!plugin.widget.dpi_aware && plugin.widget.scale_dimensions);
+        assert_eq!(log.iter().filter(|c| **c == "front").count(), 2, "{log:?}");
+
+        // hideEditor twice: the second is a no-op (the window is already hidden)
+        widget_host.hide_editor(&mut plugin);
+        widget_host.hide_editor(&mut plugin);
+        assert_eq!(calls.lock().unwrap().iter().filter(|c| **c == "visible false").count(), 1);
+        drop(plugin);
+        assert_eq!(calls.lock().unwrap().iter().filter(|c| **c == "close").count(), 1);
+    }
+
+    #[test]
+    fn a_failed_open_leaves_no_window() {
+        use lynx_bridge::plugin_host::{AudioPluginInstance, PluginFormat};
+
+        struct FailingFormat;
+        impl PluginFormat for FailingFormat {
+            fn name(&self) -> &str {
+                "Fake"
+            }
+            fn find_all_types_for_file(&self, _f: &str, _found: &mut Vec<Description>) {}
+            fn create_plugin_instance(&self, _d: &Description, _r: f64, _b: i32) -> Result<Box<dyn AudioPluginInstance>, String> {
+                Err("the plugin failed to open".to_owned())
+            }
+        }
+
+        let mut host = lynx_bridge::plugin_host::PluginHost::new();
+        host.add_format(Box::new(FailingFormat));
+        let mut widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), || -> Box<dyn EditorHost> {
+            panic!("a failed open must not make a window")
+        });
+        let description = Description { name: "Synth".into(), plugin_format_name: "Fake".into(), file_or_identifier: "/x.dll".into(), ..Default::default() };
+        let xml = description.to_xml_string();
+        let request = OpenRequest { shm: "", description: &xml, sample_rate: 48000.0, block_size: 512, state: "" };
+        assert_eq!(widget_host.open(request).err().as_deref(), Some("the plugin failed to open"));
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn run_plugin_worker_drives_the_child_loop_over_a_real_pipe() {

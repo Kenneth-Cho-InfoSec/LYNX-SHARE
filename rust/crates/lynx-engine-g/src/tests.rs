@@ -2199,3 +2199,117 @@ fn s190gp_schedule_buckets_same_events() {
     assert!(with_events > 1000, "with_events={with_events}");
     assert_eq!(mismatches, 0, "mismatches={mismatches} in {blocks} blocks");
 }
+
+// ---- ALS warp-mode extension edges (als_warp_modes) ---------------------------------------------------------
+
+#[test]
+fn als_warp_modes_read_defaults_paths_and_malformed() {
+    use crate::als_warp_modes::read;
+    let xml = r#"<Ableton><LiveSet><Tracks><AudioTrack><DeviceChain><MainSequencer><Sample><ArrangerAutomation><Events>
+     <AudioClip Id="0"><FileRef><Path Value="a.wav"/></FileRef></AudioClip>
+     <AudioClip Id="1"><WarpMode Value="6"/><FileRef><RelativePath Value="rel/b.wav"/></FileRef></AudioClip>
+    </Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack></Tracks></LiveSet></Ableton>"#;
+    let fields = read(xml);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].0, "a.wav");
+    assert_eq!(fields[0].1.warp_mode, 0);
+    assert_eq!(fields[0].1.settings, WarpModeSettings::default(), "omitted fields take warpModesOf's defaults");
+    assert_eq!(fields[0].1.pitch_coarse, 0.0);
+    assert_eq!(fields[1].0, "rel/b.wav", "RelativePath when Path is absent");
+    assert!(fields[1].1.warp_mode == 6 && fields[1].1.settings.complex_pro);
+
+    assert!(read("not xml <<<").is_empty());
+    assert!(read("").is_empty());
+    assert!(read("<Ableton><LiveSet/></Ableton>").is_empty());
+}
+
+#[test]
+fn als_warp_modes_apply_clamps_maps_and_bakes() {
+    use crate::als_warp_modes::{WarpModeFields, apply};
+    let fields = |warp_mode: i32, pitch_coarse: f32, pitch_fine: f32, settings: WarpModeSettings| WarpModeFields {
+        warp_mode,
+        settings,
+        pitch_coarse,
+        pitch_fine,
+    };
+    let wild = WarpModeSettings {
+        beats_preserve: 200,
+        beats_loop: 9,
+        beats_envelope: 150.0,
+        tones_grain: 5.0,
+        texture_grain: 1000.0,
+        texture_flux: -5.0,
+        pro_formants: 150.0,
+        pro_envelope: 4.0,
+        ..Default::default()
+    };
+
+    // Re-Pitch (3): resamples, keep_pitch off, the clip keeps its transposition
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(3, 3.0, 50.0, wild.clone())), 3.5);
+    assert!(!s.keep_pitch && s.stretch_method == StretchMethod::Complex && s.stretch_pitch == 0.0);
+    // every kept setting clamped to what LYNX keeps (warpModesOf)
+    assert_eq!(s.warp_modes.beats_preserve, 6);
+    assert_eq!(s.warp_modes.beats_loop, 2);
+    assert_eq!(s.warp_modes.beats_envelope, 100.0);
+    assert_eq!(s.warp_modes.tones_grain, 12.0);
+    assert_eq!(s.warp_modes.texture_grain, 263.0);
+    assert_eq!(s.warp_modes.texture_flux, 0.0);
+    assert_eq!(s.warp_modes.pro_formants, 100.0);
+    assert_eq!(s.warp_modes.pro_envelope, 8.0);
+
+    // Beats bakes the transposition offline; the clip's own pitch comes back 0
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(0, 2.0, 25.0, WarpModeSettings::default())), 0.0);
+    assert!(s.keep_pitch && s.stretch_method == StretchMethod::Beats && s.stretch_pitch == 2.25);
+
+    // Tones never bakes: the transposition stays on the clip
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(1, 2.0, 25.0, WarpModeSettings::default())), 2.25);
+    assert_eq!(s.stretch_pitch, 0.0);
+
+    // Texture bakes only under the Measured law
+    let mut classic = WarpModeSettings::default();
+    classic.warp_law = WarpModeSettings::WARP_LAW_CLASSIC;
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(2, 2.0, 25.0, classic)), 2.25);
+    assert_eq!(s.stretch_pitch, 0.0);
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(2, 2.0, 25.0, WarpModeSettings::default())), 0.0);
+    assert_eq!(s.stretch_pitch, 2.25);
+
+    // an unknown mode number maps to Complex (applyWarpMode's fallthrough), transposition clamped to +-48
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(99, 60.0, 0.0, WarpModeSettings::default())), 48.0);
+    assert!(s.stretch_method == StretchMethod::Complex && !s.warp_modes.complex_pro);
+    let mut s = SamplerSettings::default();
+    assert_eq!(apply(&mut s, &fields(6, -60.0, 0.0, WarpModeSettings::default())), 0.0);
+    assert!(s.warp_modes.complex_pro && s.stretch_pitch == -48.0);
+}
+
+#[test]
+fn als_warp_modes_write_matches_once_and_leaves_the_rest() {
+    use crate::als_warp_modes::{WarpModeFields, write};
+    let f = WarpModeFields { warp_mode: 6, settings: WarpModeSettings::default(), pitch_coarse: 2.0, pitch_fine: 25.0 };
+    let clip = r#"<AudioClip Id="0"><FileRef><Path Value="a.wav"/></FileRef></AudioClip>"#;
+    let xml = format!("<Ableton>{clip}{clip}</Ableton>");
+
+    // no matching path: the XML is byte-identical
+    assert_eq!(write(&xml, &[("nope.wav".to_string(), f.clone())]), xml);
+
+    // one entry writes one clip (the first with that path); the second is left alone
+    let out = write(&xml, &[("a.wav".to_string(), f)]);
+    assert_eq!(out.matches("<WarpMode").count(), 1);
+    assert!(out.contains("<PitchCoarse Value=\"2\" />") && out.contains("<PitchFine Value=\"25\" />"));
+
+    // an empty path matches the first clip that has none
+    let pathless = "<Ableton><AudioClip Id=\"0\"></AudioClip></Ableton>".to_string();
+    let out = write(&pathless, &[("".to_string(), WarpModeFields { warp_mode: 0, settings: WarpModeSettings::default(), pitch_coarse: 0.0, pitch_fine: 0.0 })]);
+    assert!(out.contains("<WarpMode Value=\"0\" />"), "{out}");
+
+    // unterminated clips are preserved verbatim, not duplicated or dropped
+    for broken in ["<Ableton><AudioClip", "<Ableton><AudioClip Id=\"0\"><FileRef>"] {
+        assert_eq!(write(broken, &[("a.wav".to_string(), WarpModeFields { warp_mode: 0, settings: WarpModeSettings::default(), pitch_coarse: 0.0, pitch_fine: 0.0 })]), broken);
+    }
+    assert_eq!(write("<Ableton/>", &[]), "<Ableton/>");
+}

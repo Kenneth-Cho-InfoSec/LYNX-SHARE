@@ -135,4 +135,69 @@ mod tests {
         assert!(latencies_differ(&units, 44100.0, &[9, 2, 3]));
         assert!(!latencies_differ(&units, 44100.0, &[1, 2, 3]));
     }
+
+    #[test]
+    fn a_manual_override_and_a_bypass_are_in_the_list() {
+        // RackRenderer.cpp eachLatency: a hosted plugin's wrapper setting replaces its latency; a bypassed slot is 0
+        let p = plugin(10.0);
+        let units = vec![plain(5), LatencyUnit { reported: 7, plugin: Some(&p), bypassed: false }, LatencyUnit { reported: 9, plugin: None, bypassed: true }];
+        let list = current_latencies(&units, 44100.0);
+        assert_eq!(list, vec![5, 441, 0]);
+        assert!(!latencies_differ(&units, 44100.0, &list));
+        // the override moved: differs
+        assert!(latencies_differ(&units, 44100.0, &[5, 7, 0]));
+        // the bypass went away: differs
+        assert!(latencies_differ(&units, 44100.0, &[5, 441, 9]));
+        // a shorter or longer known list differs too
+        assert!(latencies_differ(&units, 44100.0, &[5, 441]));
+        assert!(latencies_differ(&units, 44100.0, &[5, 441, 0, 0]));
+    }
+
+    #[test]
+    fn a_reported_latency_is_kept_unless_bypassed_or_overridden() {
+        assert_eq!(unit_latency(&plain(-3), 44100.0), -3);
+        assert_eq!(unit_latency(&LatencyUnit { reported: -3, plugin: None, bypassed: true }, 44100.0), 0);
+        let no_override = plugin(-1.0);
+        assert_eq!(unit_latency(&LatencyUnit { reported: -3, plugin: Some(&no_override), bypassed: false }, 44100.0), -3);
+        let zero = plugin(0.0);
+        assert_eq!(unit_latency(&LatencyUnit { reported: -3, plugin: Some(&zero), bypassed: false }, 44100.0), 0);
+        // rounding is per sample rate
+        let p = plugin(1.0);
+        assert_eq!(manual_latency(&p, 0, 48000.0), 48);
+        assert_eq!(manual_latency(&p, 0, 0.0), 0);
+    }
+
+    #[test]
+    fn a_bypassed_hidden_slot_is_zero_and_an_empty_rack_matches_an_empty_list() {
+        // bypass wins over a hosted override: eachLatency takes 0 before it reads the plugin
+        let p = plugin(10.0);
+        let unit = LatencyUnit { reported: 123, plugin: Some(&p), bypassed: true };
+        assert_eq!(unit_latency(&unit, 44100.0), 0);
+        assert_eq!(current_latencies(&[], 44100.0), Vec::<i32>::new());
+        assert!(!latencies_differ(&[], 44100.0, &[]));
+        assert!(latencies_differ(&[unit], 44100.0, &[]));
+    }
+
+    #[test]
+    fn the_override_rounds_half_away_from_zero_and_minus_zero_counts() {
+        // std::lround: half away from zero
+        assert_eq!(manual_latency(&plugin(0.5), 0, 1000.0), 1);
+        assert_eq!(manual_latency(&plugin(1.5), 0, 1000.0), 2);
+        // -0.0 >= 0.0: an override of none
+        assert_eq!(manual_latency(&plugin(-0.0), 123, 44100.0), 0);
+    }
+
+    #[test]
+    fn the_list_is_in_unit_order_so_swapping_two_units_differs() {
+        // eachLatency walks the instruments then every insert's slots in order
+        let p = plugin(10.0);
+        let a = plain(5);
+        let b = LatencyUnit { reported: 7, plugin: Some(&p), bypassed: false };
+        let c = plain(9);
+        let list = current_latencies(&[a, b, c], 44100.0);
+        assert_eq!(list, vec![5, 441, 9]);
+        assert!(!latencies_differ(&[a, b, c], 44100.0, &list));
+        // the same latencies in another order are another rack
+        assert!(latencies_differ(&[a, c, b], 44100.0, &list));
+    }
 }

@@ -98,7 +98,7 @@ impl Default for Voice {
 
 /// `Song.h` `adjustedCutoff`: the cutoff with the Mod X offset applied on its
 /// 20 Hz · 1000^position travel. No offset = the value itself.
-fn adjusted_cutoff(hz: f32, offset: f32) -> f32 {
+pub(crate) fn adjusted_cutoff(hz: f32, offset: f32) -> f32 {
     if offset == 0.0 {
         return hz;
     }
@@ -107,7 +107,7 @@ fn adjusted_cutoff(hz: f32, offset: f32) -> f32 {
 }
 
 /// `Song.h` `adjustedResonance`.
-fn adjusted_resonance(resonance: f32, offset: f32) -> f32 {
+pub(crate) fn adjusted_resonance(resonance: f32, offset: f32) -> f32 {
     if offset == 0.0 { resonance } else { (resonance + offset).clamp(0.0, 1.0) }
 }
 
@@ -705,6 +705,9 @@ impl SynthInstrument {
         self.tone_coeff = [(1.0f64).min(0.025 * 44100.0 / self.rate) as f32, (1.0f64).min(0.155 * 44100.0 / self.rate) as f32];
     }
 
+    // the synth's own porta (C++ `SynthInstrument::glide`): steps straight
+    // from the beat knob, NOT the rack's quantized FL ticks (those are the
+    // sampler's own porta and the channelpoly layer's, cf. `sampler.rs`)
     fn glide(&self, v: &mut Voice, from: f64, to: f64) {
         let steps = (self.settings.porta_beats as f64 * 60.0 / self.bpm * self.rate) as i32;
         let on = self.settings.porta != self.next_porta;

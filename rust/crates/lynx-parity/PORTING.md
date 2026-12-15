@@ -18,7 +18,7 @@ This crate is tooling, not a port of a C++ translation unit.
 | `src/diff.rs` | per-crate C++-only / Rust-only listing |
 | `src/audit.rs` | scans the crates for unfinished work, ignored tests and `unsafe` |
 | `src/report.rs` | text/Markdown/JSON rendering |
-| `src/runner.rs` | runs the oracle and `cargo test` and stores both results |
+| `src/runner.rs` | runs the oracle and `cargo test`, stores and parses both results; C++ runner `--filter`/`--shard`/`--weights` selection |
 | `src/main.rs` | the CLI |
 
 ## Parity mapping rules
@@ -132,18 +132,23 @@ keys: counts, pair/group arrays and per-crate maps.
 ## Audit rules
 
 Comments and string/char literals are blanked before scanning, so a `todo!` in
-documentation or a string does not count.
+documentation or a string does not count. Stub macro names must start at an
+identifier boundary (`mytodo!` is not a stub; `std::todo!` is), and a
+`panic!` counts only when its own string message says "not implemented" --
+the phrase in a trailing comment or an earlier string on the line does not.
+The message literal may start (and span) lines after the call.
 
 | finding | severity |
 | --- | --- |
 | `todo!`, `unimplemented!`, `panic!("not implemented")` | HIGH |
 | `pub fn` with an empty body | HIGH |
 | `unsafe` block/fn with no comment | HIGH |
-| `#[ignore]` test | MEDIUM |
+| `#[ignore]` test (also `ignore` inside `#[cfg_attr(...)]`) | MEDIUM |
 | `unsafe` with a comment | INFO |
 
-`unsafe` sites are `unsafe { ... }` blocks and `unsafe fn` definitions with a body;
-function-pointer types such as `unsafe extern "C" fn(i32)` are not counted. The
+`unsafe` sites are `unsafe { ... }` blocks, `unsafe fn` definitions with a body,
+`unsafe impl` items and `unsafe extern` blocks; function-pointer types such as
+`unsafe extern "C" fn(i32)` are not counted. The
 justification is the contiguous comment above the site (block comments included,
 attributes skipped) plus a trailing comment on the same line.
 
@@ -172,14 +177,25 @@ cargo run -p lynx-parity -- triage --rust-tests /tmp/rust-tests.txt --json --out
 # run both suites for one filter and keep the logs side by side
 cargo run -p lynx-parity -- run --crate lynx-core --filter video174d --out parity-logs
 
+# C++ runner options pass through (--filter/--exclude repeatable, --shard i/n,
+# --weights/--times <file>, --no-times, --list, positional FL Data folder;
+# LYNX_TEST adds a filter group). Richer-than-plain-filter options reach the
+# oracle as full runner argv, so the oracle script must forward "$@" (the
+# checked-in scripts/oracle.sh joins its arguments into one --filter value
+# and only accepts the plain single-filter form). The Rust side receives
+# the single plain filter when there is one, else the whole crate's tests.
+cargo run -p lynx-parity -- run --crate lynx-core --filter video174d --shard 1/2 --out parity-logs
+
 # source audit
 cargo run -p lynx-parity -- audit
 cargo run -p lynx-parity -- audit --format markdown
 ```
 
 `report` and `triage` also accept `--index`, `--crates-dir`, `--min-score` and
-`--min-shared`. `triage` accepts `--out`. `run` accepts `--oracle` and
-`--rust-dir`. `--rust-tests -` reads stdin.
+`--min-shared`. `triage` accepts `--out`. `run` accepts `--oracle`,
+`--rust-dir` and the C++ runner options above (parsed by
+`parse_runner_options`, errors match the C++ harness). `--rust-tests -`
+reads stdin.
 
 ## Snapshot (2026-12-13)
 
@@ -194,8 +210,19 @@ public functions, 3 `#[ignore]` tests, and no
 
 - The audit is a lightweight source scanner, not a compiler; it does not resolve
   macros or types.
-- `run` stores the raw stdout/stderr of both suites plus `summary.md`; it does not
-  parse individual test results.
+- `run` stores the raw stdout/stderr of both suites plus `summary.md`.
+  `summary.md` also carries the parsed per-test counts: C++ test names,
+  their `FAILED` lines, times and the `<n> checks, <m> failures` footer
+  (`parse_cpp_run_output`), and the Rust `... ok/FAILED/ignored` lines with
+  the summed `test result:` totals (`parse_rust_run_output`). Parsing is
+  line-based, so a test's own output that mimics those lines can confuse it.
+  The cargo side only receives a plain single filter (`cargo_filter`);
+  `--exclude`/`--shard`/several groups run the whole crate there.
+  `summary.md` re-renders the slowest-tests footer (`format_slowest_footer`,
+  top 15) and `store` writes the `--times` file (`format_times_file`) when
+  `--times <file>` is set, both from the parsed per-test times; with
+  `--no-times` the C++ runner still times its tests, but those times are
+  not in its output, so the written file then holds only timed tests.
 - C++ tests have no crate, so C++-only tests are listed globally rather than per
   crate.
 - Alias and plural folding is a reviewed heuristic, not a dictionary: unusual

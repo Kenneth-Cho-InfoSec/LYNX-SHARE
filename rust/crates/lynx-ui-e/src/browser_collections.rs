@@ -2,7 +2,12 @@
 //! the item bit masks, the collection search and the settings file. Used by `src/ui/BrowserComponent.h`;
 //! the colours' drawing stays the host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use lynx_ui_b::browser::view::ContentFilter;
+
+use crate::browser_qol::user_hides;
+use crate::browser_rows::lists;
 
 pub const COUNT: usize = 7;
 const PLUGIN_PREFIX: &str = "plugin:";
@@ -282,6 +287,47 @@ impl Store {
     }
 }
 
+/// The Browser's view state a collection search filters with (`BrowserComponent::collectionMatches`).
+#[derive(Clone, Copy)]
+pub struct CollectionQuery<'a> {
+    pub query: &'a str,
+    /// The collection names as the user sees them (`collectionName`).
+    pub names: &'a [String; COUNT],
+    /// The tab's / Live entry's filter (`activeFilter`).
+    pub filter: ContentFilter,
+    /// The user's chosen file types (`view.types`).
+    pub types: &'a BTreeSet<String>,
+    pub hidden_folder_names: &'a [String],
+    /// The Browser's top-level folders, for the hidden-folder lookup (`userHides`).
+    pub roots: &'a [String],
+}
+
+/// `BrowserComponent::collectionMatches`: the files found through the name of a collection they
+/// are in, less the Plugin database entries, the files that are gone, the ones the filter or the
+/// chosen types drop, and the hidden ones. `exists` is `juce::File (item).existsAsFile()`.
+pub fn collection_matches(store: &Store, q: &CollectionQuery<'_>, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in store.search(q.query, Some(q.names)) {
+        if is_plugin_item(&item) || !exists(&item) {
+            continue;
+        }
+        let name = file_name(&item);
+        if q.filter != ContentFilter::All && !lists(name, false, q.filter, q.types) {
+            continue;
+        }
+        if user_hides(name, &item, false, q.types, q.hidden_folder_names, q.roots) {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
+/// `juce::File::getFileName`: after the last separator (either slash).
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +463,51 @@ mod tests {
         names[0] = "Favoritos".to_string();
         assert_eq!(s.search("favoritos", Some(&names)).len(), 2);
         assert!(s.search("starred", Some(&names)).is_empty());
+    }
+
+    /// `BrowserComponent::collectionMatches` with `Browser190izTests.inc`'s send / listing rules:
+    /// a collection's search results still pass the file test, the filter, the chosen types and
+    /// the hidden-folder test; Plugin database entries and gone files never do.
+    #[test]
+    fn browser190iz_collection_matches_follow_the_browser_filters() {
+        let mut s = Store::default();
+        s.set("/music/Kick.wav", 0, true);
+        s.set("/music/notes.txt", 0, true);
+        s.set("/music/Song.flp", 0, true);
+        s.set("/music/Secret/Snare.wav", 0, true);
+        s.set("/music/Gone.wav", 0, true);
+        s.set(&plugin_item("lynx:fx:Reverb"), 0, true);
+        let names: [String; COUNT] = std::array::from_fn(|c| s.name(c as i32));
+        let exists = |p: &str| p != "/music/Gone.wav" && !is_plugin_item(p);
+        let none = BTreeSet::new();
+        let roots = ["/music".to_string()];
+        let base = CollectionQuery {
+            query: "starred",
+            names: &names,
+            filter: ContentFilter::All,
+            types: &none,
+            hidden_folder_names: &[],
+            roots: &roots,
+        };
+        let sorted = |store: &Store, q: &CollectionQuery<'_>| {
+            let mut got = collection_matches(store, q, &exists);
+            got.sort();
+            got
+        };
+        assert_eq!(
+            sorted(&s, &base),
+            ["/music/Kick.wav", "/music/Secret/Snare.wav", "/music/Song.flp", "/music/notes.txt"]
+        );
+        // the tab's filter
+        let audio = CollectionQuery { filter: ContentFilter::Audio, ..base };
+        assert_eq!(sorted(&s, &audio), ["/music/Kick.wav", "/music/Secret/Snare.wav"]);
+        // the user's chosen types
+        let wav: BTreeSet<String> = ["wav".to_string()].into();
+        let only_wav = CollectionQuery { types: &wav, ..audio };
+        assert_eq!(sorted(&s, &only_wav), ["/music/Kick.wav", "/music/Secret/Snare.wav"]);
+        // a hidden folder name
+        let hidden = ["Secret".to_string()];
+        let hiding = CollectionQuery { hidden_folder_names: &hidden, ..base };
+        assert_eq!(sorted(&s, &hiding), ["/music/Kick.wav", "/music/Song.flp", "/music/notes.txt"]);
     }
 }

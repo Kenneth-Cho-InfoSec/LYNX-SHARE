@@ -455,6 +455,15 @@ pub fn file_might_contain_clap(path: &str, exists: bool) -> bool {
 
 /// `getNameOfPluginFromIdentifier`: the file name without its extension (JUCE: from the last `.`
 /// that is not the name's first character).
+/// `clapPluginId`: the descriptor id whose hash is the description's unique id, for a CLAP description.
+/// Descriptors are in the module's factory order; the first match wins.
+pub fn plugin_id_for_unique_id(format_name: &str, unique_id: i32, descriptor_ids: &[String]) -> Option<String> {
+    if format_name != FORMAT_NAME {
+        return None;
+    }
+    descriptor_ids.iter().find(|id| id_hash(id) == unique_id).cloned()
+}
+
 pub fn name_of_plugin_from_identifier(path: &str) -> String {
     let name = file_name(path);
     match name.rfind('.') {
@@ -820,6 +829,15 @@ mod tests {
             default_locations_clap(&folders),
             vec!["/usr/lib/clap", "/usr/lib/CLAP", "/home/me/.clap", "/opt/Clap/"]
         );
+    }
+
+    #[test]
+    fn a_clap_description_finds_its_descriptor_id_by_hash() {
+        let ids = vec!["com.a.one".to_string(), "com.a.two".to_string(), "com.a.two".to_string()];
+        assert_eq!(plugin_id_for_unique_id("CLAP", id_hash("com.a.two"), &ids).as_deref(), Some("com.a.two"));
+        assert_eq!(plugin_id_for_unique_id("CLAP", id_hash("com.a.three"), &ids), None);
+        assert_eq!(plugin_id_for_unique_id("VST3", id_hash("com.a.one"), &ids), None);
+        assert_eq!(plugin_id_for_unique_id("CLAP", id_hash("com.a.one"), &[]), None);
     }
 
     #[test]

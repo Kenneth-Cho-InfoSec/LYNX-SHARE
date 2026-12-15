@@ -171,7 +171,10 @@ fn malformed_events_and_sample_files_match_the_cpp_tool() {
     let (_, held) = run("held", &sample, &["on=0,60,1.0,0.0,0.0"]);
     assert_eq!(oor, held);
     let (_, junkoff) = run("junkoff", &sample, &["on=0,60,1.0,0.0,0.0", "off=100,0junk"]);
-    assert_eq!(junkoff, held, "junk off= id must be dropped");
+    // sscanf's last %d reads 0 and stops at the junk: the release is applied, as in the C++ tool
+    let (_, released) = run("released", &sample, &["on=0,60,1.0,0.0,0.0", "off=100,0"]);
+    assert_eq!(junkoff, released, "junk after sscanf's last %d is ignored");
+    assert_ne!(junkoff, held);
 
     // a short sample file is a hard error (the C++ fread check), exit 1
     let short = tmp("short.f32");
@@ -212,6 +215,25 @@ fn malformed_events_and_sample_files_match_the_cpp_tool() {
     }
 
     for p in [state, sample] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn hex_float_event_volume_matches_decimal() {
+    // C strtod: 0x1.8p-1 is a finalVol of 0.75, as sscanf("%f") parses it.
+    let bin = Path::new(env!("CARGO_BIN_EXE_wavetravellerrender"));
+    let (state, sample) = (state_file(), sample_file());
+    let run = |out: &Path, vol: &str| -> i32 {
+        let mut a = args(&state, &sample, out);
+        a[9] = format!("on=0,60,{vol},0.0,0.0");
+        Command::new(bin).args(&a).output().unwrap().status.code().unwrap_or(-1)
+    };
+    let (a, b) = (tmp("hex.f32"), tmp("dec.f32"));
+    assert_eq!(run(&a, "0x1.8p-1"), 0);
+    assert_eq!(run(&b, "0.75"), 0);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    for p in [state, sample, a, b] {
         let _ = std::fs::remove_file(p);
     }
 }

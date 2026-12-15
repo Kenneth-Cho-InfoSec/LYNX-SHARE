@@ -255,7 +255,8 @@ pub fn file_stem(path: &str) -> String {
     name
 }
 
-fn path_file_name(path: &str) -> String {
+/// The last component of a path, for either separator (`pathFileName`).
+pub fn path_file_name(path: &str) -> String {
     let sep = |c: char| c == '/' || c == '\\';
     let end = path.trim_end_matches(sep);
     let start = end.rfind(sep).map(|i| i + 1).unwrap_or(0);

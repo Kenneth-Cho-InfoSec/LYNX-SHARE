@@ -453,6 +453,64 @@ pub fn is_video_drop(path: &str) -> bool {
     DROP_EXTENSIONS.contains(&ext.as_str())
 }
 
+/// The one file a drop loads (`isInterestedInFileDrag` + `filesDropped`): exactly one video file.
+pub fn video_drop_target<'a>(files: &[&'a str]) -> Option<&'a str> {
+    match files {
+        [only] if is_video_drop(only) => Some(only),
+        _ => None,
+    }
+}
+
+/// The load chooser (`chooseFile`): its title, the settings video's folder, and the video filter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChooseFileRequest {
+    pub title: &'static str,
+    pub directory: String,
+    pub filter: String,
+}
+
+pub fn choose_file_request(resolved_path: &str) -> ChooseFileRequest {
+    let directory = match resolved_path.rfind(['/', '\\']) {
+        Some(0) => resolved_path[..1].to_string(),
+        Some(i) => resolved_path[..i].to_string(),
+        None => String::new(),
+    };
+    let filter = DROP_EXTENSIONS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+    ChooseFileRequest { title: "Load video file...", directory, filter }
+}
+
+/// The chooser's result gate (`chooseFile`'s callback): only an existing chosen file loads.
+pub fn chosen_file(chosen: Option<&str>, exists_as_file: bool) -> Option<String> {
+    match chosen {
+        Some(path) if exists_as_file => Some(path.to_string()),
+        _ => None,
+    }
+}
+
+/// The ffmpeg chooser's filter (`chooseFfmpeg`): the executable on Windows, anything elsewhere.
+pub fn ffmpeg_chooser_filter() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "ffmpeg.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "*"
+    }
+}
+
+/// The locate-ffmpeg chooser (`chooseFfmpeg`): no starting folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocateFfmpegRequest {
+    pub title: &'static str,
+    pub directory: &'static str,
+    pub filter: &'static str,
+}
+
+pub fn locate_ffmpeg_request() -> LocateFfmpegRequest {
+    LocateFfmpegRequest { title: "Locate ffmpeg", directory: "", filter: ffmpeg_chooser_filter() }
+}
+
 /// The audio clip `addClip` / `extractAudio` puts on the Playlist: its length in ticks.
 pub fn audio_clip_ticks(frames: i64, rate: f64, bpm: f64, ppq: f64) -> i64 {
     let from_frames = (frames as f64 / rate.max(1.0) * bpm.max(1.0) / 60.0 * ppq).round() as i64;
@@ -505,6 +563,87 @@ pub fn audio_clip_insert(
     let track = first_free_track(occupied, start, length);
     let clip = Clip { kind: ClipKind::Audio, track, start, length, ..Default::default() };
     AudioClipInsert { channel, clip, track, play_mode: PlayMode::Song }
+}
+
+/// The "Send audio to playlist" cache folder and status text (`sendAudioToPlaylist`).
+pub const SEND_AUDIO_FOLDER: &str = "video-audio";
+pub const SEND_AUDIO_STATUS: &str = "Extracting the sound...";
+
+/// What extracting the sound track starts (`sendAudioToPlaylist`): the cached WAV's name in
+/// [`SEND_AUDIO_FOLDER`] (the host creates the folder, extracts unless the WAV is already there,
+/// and shows the status; the delay is captured now).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendAudioRequest {
+    pub wav_name: String,
+    pub folder: &'static str,
+    pub delay_seconds: f64,
+    pub status: &'static str,
+}
+
+/// The extraction gate: the resolved video must exist and have sound.
+pub fn send_audio_request(
+    settings: &Settings,
+    info: &Info,
+    exists_as_file: bool,
+    resolved_path: &str,
+    mtime_ms: i64,
+) -> Option<SendAudioRequest> {
+    if !exists_as_file || !info.has_audio {
+        return None;
+    }
+    let name = resolved_path.rsplit(['/', '\\']).next().unwrap_or(resolved_path);
+    let stem = match name.rfind('.') {
+        Some(dot) => &name[..dot],
+        None => name,
+    };
+    let wav_name = crate::video_tracks::extract_audio_wav_name(stem, resolved_path, mtime_ms);
+    Some(SendAudioRequest { wav_name, folder: SEND_AUDIO_FOLDER, delay_seconds: seconds(settings.delay), status: SEND_AUDIO_STATUS })
+}
+
+/// The decoded sound track `addClip` needs (the host loads the sample: frames / rate, the WAV's
+/// name and path, and the Playlist's occupied spans).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendAudioSample {
+    pub frames: i64,
+    pub rate: f64,
+    pub bpm: f64,
+    pub ppq: f64,
+    pub name: String,
+    pub path: String,
+    pub occupied: Vec<(i32, i64, i64)>,
+}
+
+/// What the extraction thread's completion does (`sendAudioToPlaylist`'s callback).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SendAudioOutcome {
+    /// The editor is gone: nothing, not even a refresh.
+    Gone,
+    /// Refresh the controls only (extraction failed, or the sample would not load).
+    RefreshOnly,
+    /// Insert the audio clip (then refresh).
+    AddClip(AudioClipInsert),
+}
+
+/// The completion decision: a kept (existing or extracted) WAV whose sample loads becomes the
+/// audio clip at the delay; anything else refreshes.
+pub fn send_audio_finished(
+    alive: bool,
+    wav_exists: bool,
+    extract_ok: bool,
+    delay_seconds: f64,
+    sample: Option<&SendAudioSample>,
+) -> SendAudioOutcome {
+    if !alive {
+        return SendAudioOutcome::Gone;
+    }
+    if wav_exists || extract_ok {
+        if let Some(s) = sample {
+            let length = audio_clip_ticks(s.frames, s.rate, s.bpm, s.ppq);
+            let start = delay_ticks(delay_seconds, s.bpm, s.ppq);
+            return SendAudioOutcome::AddClip(audio_clip_insert(&s.name, &s.path, start, length, &s.occupied));
+        }
+    }
+    SendAudioOutcome::RefreshOnly
 }
 
 /// FL's time-display menu order (72 before 60 before Auto).
@@ -626,6 +765,416 @@ pub fn decode_request(model: &EditorModel, transport_moving: bool) -> (f64, bool
         && model.now_time >= 0.0
         && (model.settings.looping || model.now_time < model.end_time() - 1e-3);
     (shown, moving)
+}
+
+/// Which time label's in-place type-in is open (`openTypeIn`: 0 start, 1 end, anything else now).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeInKind {
+    Start,
+    End,
+    Now,
+}
+
+impl TypeInKind {
+    pub fn from_which(which: i32) -> Self {
+        match which {
+            0 => TypeInKind::Start,
+            1 => TypeInKind::End,
+            _ => TypeInKind::Now,
+        }
+    }
+}
+
+/// The in-place type-in box over a time label (`typeTime` / `typeNow`): its caption and the label's
+/// current text in the time display, which the box starts with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeInBox {
+    pub kind: TypeInKind,
+    pub caption: &'static str,
+    pub initial: String,
+}
+
+/// Opens the type-in for `which` (`openTypeIn`): `None` while a box is already open (the C++
+/// keeps one at a time).
+pub fn open_type_in(model: &EditorModel, which: i32, already_open: bool) -> Option<TypeInBox> {
+    if already_open {
+        return None;
+    }
+    let kind = TypeInKind::from_which(which);
+    let frames = model.settings.time_display != time_display::HMS;
+    let caption = match (kind, frames) {
+        (TypeInKind::Start, true) => "Start time (H:M:S:Frame)",
+        (TypeInKind::Start, false) => "Start time (H:M:S:MS)",
+        (TypeInKind::End, true) => "End time (H:M:S:Frame)",
+        (TypeInKind::End, false) => "End time (H:M:S:MS)",
+        (TypeInKind::Now, true) => "Current time (H:M:S:Frame)",
+        (TypeInKind::Now, false) => "Current time (H:M:S:MS)",
+    };
+    let value = match kind {
+        TypeInKind::Start => seconds(model.settings.start),
+        TypeInKind::End => model.end_time(),
+        TypeInKind::Now => model.now_time.max(0.0),
+    };
+    let initial = crate::video_player::format_time(value, model.settings.time_display, model.info.fps);
+    Some(TypeInBox { kind, caption, initial })
+}
+
+/// What accepting the type-in does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TypeInEffect {
+    /// Not a time: nothing changes.
+    None,
+    /// The start or end was set (`setRange` of the typed time, never before 0).
+    Range,
+    /// The current time was typed: seek there (`seekVideo`).
+    Seek(SeekAction),
+}
+
+/// Accepts the typed text of a time label's type-in (`typeTime` / `typeNow`'s callbacks).
+pub fn accept_type_in(
+    model: &mut EditorModel,
+    kind: TypeInKind,
+    typed: &str,
+    bpm: f64,
+    ppq: f64,
+    player_running: bool,
+) -> TypeInEffect {
+    let Some(t) = parse_time(typed, model.settings.time_display, model.info.fps) else {
+        return TypeInEffect::None;
+    };
+    match kind {
+        TypeInKind::Start => {
+            model.set_range(true, t.max(0.0));
+            TypeInEffect::Range
+        }
+        TypeInKind::End => {
+            model.set_range(false, t.max(0.0));
+            TypeInEffect::Range
+        }
+        TypeInKind::Now => {
+            let t = if model.info.duration > 0.0 {
+                t.clamp(0.0, model.info.duration)
+            } else {
+                t.max(0.0)
+            };
+            TypeInEffect::Seek(model.seek(t, bpm, ppq, player_running))
+        }
+    }
+}
+
+/// The delay box's title and text (`typeDelay`).
+pub const DELAY_BOX_TITLE: &str = "Delay playback (H:M:S:MS)";
+pub const DELAY_BOX_MESSAGE: &str = "The video starts when the song reaches this time.";
+
+/// The delay box's initial text: the delay in H:M:S:MS.
+pub fn delay_box_initial(settings: &Settings, info: &Info) -> String {
+    crate::video_player::format_time(seconds(settings.delay), time_display::HMS, info.fps)
+}
+
+/// Accepts the delay box (`typeDelay`'s OK): the typed H:M:S:MS becomes the delay. True when the
+/// delay changes (an unchanged edit does nothing, as `edit` suppresses it); false on Cancel or a
+/// text that is not a time.
+pub fn accept_delay(settings: &mut Settings, typed: &str, ok: bool) -> bool {
+    if !ok {
+        return false;
+    }
+    let Some(t) = parse_time(typed, time_display::HMS, 0.0) else {
+        return false;
+    };
+    let delay = units(t);
+    let changed = delay != settings.delay;
+    settings.delay = delay;
+    changed
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The editor's own state across its timer, reloads and the detached window (`loadedPath`,
+// `lastState`, `frames`, the window, `rail.now`, `panelBack.overlay`): the decisions of
+// `timerCallback`, `refreshControls`, `reload` / `changeListenerCallback` and `detach` / `attach`
+// as data. The widgets, the decoder and the probes stay with the host.
+
+/// The main surface's message while its picture is in the detached window (`timerCallback`).
+pub const DETACHED_MAIN_MESSAGE: &str = "The video is in its own window";
+
+/// What `showStill` does to the surface and the locate button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StillEffect {
+    pub locate_visible: bool,
+    pub repaint: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlayerViewState {
+    loaded_path: String,
+    last_state: Vec<u8>,
+    frames: i64,
+    detached: bool,
+    rail_now: f64,
+    panel_overlay: bool,
+    still_shown: bool,
+}
+
+impl Default for PlayerViewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayerViewState {
+    pub fn new() -> Self {
+        Self {
+            loaded_path: String::new(),
+            last_state: Vec::new(),
+            frames: -1,
+            detached: false,
+            rail_now: 0.0,
+            panel_overlay: false,
+            still_shown: false,
+        }
+    }
+
+    pub fn loaded_path(&self) -> &str {
+        &self.loaded_path
+    }
+
+    pub fn frames(&self) -> i64 {
+        self.frames
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.detached
+    }
+
+    pub fn rail_now(&self) -> f64 {
+        self.rail_now
+    }
+
+    pub fn panel_overlay(&self) -> bool {
+        self.panel_overlay
+    }
+
+    pub fn still_shown(&self) -> bool {
+        self.still_shown
+    }
+
+    /// `showStill`: the host puts the still on the surface; the locate button hides (until the
+    /// next `refreshControls`, whose [`surface_state`] decides again) and the surface repaints.
+    pub fn show_still(&mut self) -> StillEffect {
+        self.still_shown = true;
+        StillEffect { locate_visible: false, repaint: true }
+    }
+
+    /// `resized`: the panel backdrop overlays the picture unless the panel is docked.
+    pub fn note_resized(&mut self, dock: bool) {
+        self.panel_overlay = !dock;
+    }
+
+    /// `changeListenerCallback`: the channel's plugin state changed since last time (and the
+    /// caller reloads). False with no channel, or an unchanged state.
+    pub fn plugin_state_changed(&mut self, present: bool, state: &[u8]) -> bool {
+        if !present || state == self.last_state.as_slice() {
+            return false;
+        }
+        self.last_state = state.to_vec();
+        true
+    }
+
+    /// `reload` after the settings were re-read: `resolved_path` is the resolved settings path and
+    /// `info` its probe (the host probes an empty path as no info). `None` when the path is the
+    /// one already loaded; the effect tells the host the decoder's new source (`""` without
+    /// video) and whether to size the decoder (only while docked), and resets `frames`.
+    pub fn reload(&mut self, resolved_path: &str, info: &Info) -> Option<ReloadEffect> {
+        if resolved_path == self.loaded_path {
+            return None;
+        }
+        self.loaded_path = resolved_path.to_string();
+        self.frames = -1;
+        Some(ReloadEffect {
+            source_path: if info.has_video { resolved_path.to_string() } else { String::new() },
+            size_decoder: !self.detached,
+        })
+    }
+
+    /// `detach`: front the window when it is open, nothing without a video, else open it (named
+    /// for the settings path's file) and reset `frames`.
+    pub fn detach(&mut self, info: &Info, settings_path: &str) -> DetachAction {
+        if self.detached {
+            return DetachAction::Front;
+        }
+        if !info.has_video {
+            return DetachAction::NoVideo;
+        }
+        self.detached = true;
+        self.frames = -1;
+        let name = settings_path.rsplit(['/', '\\']).next().unwrap_or(settings_path).to_string();
+        DetachAction::Open { window_name: name }
+    }
+
+    /// `attach`: the window closes (the host untoggles detach, clears the surface message, sizes
+    /// the decoder and refreshes the controls) and `frames` resets.
+    pub fn attach(&mut self) {
+        self.detached = false;
+        self.frames = -1;
+    }
+
+    /// `chooseFfmpeg`'s completion: a gone editor or a result that is no existing file changes
+    /// nothing. A located ffmpeg sets the location (the host), clears the media caches, forgets
+    /// the loaded path and reloads — `resolved_path` / `info` are that reload's (the host re-reads
+    /// the settings, resolves and probes; `present` is whether a channel def was found, without
+    /// which the reload does nothing) — then touches the song without undoing (the instrument
+    /// asks for its sound track again).
+    pub fn ffmpeg_chosen(
+        &mut self,
+        alive: bool,
+        chosen: Option<&str>,
+        exists_as_file: bool,
+        present: bool,
+        resolved_path: &str,
+        info: &Info,
+    ) -> FfmpegChoice {
+        if !alive {
+            return FfmpegChoice::Gone;
+        }
+        let Some(location) = chosen.filter(|_| exists_as_file) else {
+            return FfmpegChoice::NotAFile;
+        };
+        self.loaded_path.clear();
+        let reload = if present { self.reload(resolved_path, info) } else { None };
+        FfmpegChoice::Located(FfmpegLocated {
+            location: location.to_string(),
+            clear_caches: true,
+            reload,
+            edit_song_noop: true,
+        })
+    }
+
+    /// One `timerCallback` frame decision: publish the decoded frame to the surface it belongs to
+    /// when its pixels or the decoder's frame count changed (the host copies the frame and sets
+    /// that surface's keep-aspect from the settings), clear the main surface picture to
+    /// [`DETACHED_MAIN_MESSAGE`] while detached, and the play icon / rail repaint / now label.
+    pub fn timer_frame(
+        &mut self,
+        model: &EditorModel,
+        moving: bool,
+        image_changed: bool,
+        frame_count: u64,
+        main_image_valid: bool,
+    ) -> TimerFrame {
+        let publish = image_changed || self.frames != frame_count as i64;
+        if publish {
+            self.frames = frame_count as i64;
+        }
+        let rail_repaint = (self.rail_now - model.now_time).abs() > 1e-4;
+        if rail_repaint {
+            self.rail_now = model.now_time;
+        }
+        TimerFrame {
+            target_detached: self.detached,
+            publish,
+            clear_main_image: self.detached && main_image_valid,
+            play_pause_icon: moving,
+            rail_repaint,
+            now_label: crate::video_player::format_time(model.now_time, model.settings.time_display, model.info.fps),
+        }
+    }
+
+    /// `refreshControls`' widget state from the settings and info.
+    pub fn controls_state(&self, settings: &Settings, info: &Info) -> ControlsState {
+        ControlsState {
+            loop_toggled: settings.looping,
+            slave_toggled: settings.slave,
+            sound_icon_muted: settings.mute,
+            sound_toggled: settings.mute,
+            keep_aspect: settings.keep_aspect,
+            controls_enabled: info.has_video,
+            rail_duration: info.duration,
+            rail_start: seconds(settings.start),
+            rail_end: if settings.end > 0 { seconds(settings.end) } else { 0.0 },
+            start_label: crate::video_player::format_time(seconds(settings.start), settings.time_display, info.fps),
+            end_label: crate::video_player::format_time(
+                if settings.end > 0 { seconds(settings.end) } else { info.duration },
+                settings.time_display,
+                info.fps,
+            ),
+            needs_resize: self.panel_overlay == settings.dock,
+        }
+    }
+}
+
+/// What `reload` changed for the decoder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadEffect {
+    /// The decoder's new source path (empty without a video).
+    pub source_path: String,
+    /// Size the decoder for the docked surface (not while detached).
+    pub size_decoder: bool,
+}
+
+/// What `detach` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetachAction {
+    /// The window is open: bring it to front.
+    Front,
+    /// No video: nothing.
+    NoVideo,
+    /// Open the detached window, named for the video file.
+    Open { window_name: String },
+}
+
+/// One timer tick's frame, icon and rail decisions (`timerCallback`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimerFrame {
+    /// The frame belongs on the detached surface (else the panel's surface).
+    pub target_detached: bool,
+    pub publish: bool,
+    /// Detached with a picture still on the main surface: clear it (its message is
+    /// [`DETACHED_MAIN_MESSAGE`]).
+    pub clear_main_image: bool,
+    /// The play button shows pause while moving, play otherwise.
+    pub play_pause_icon: bool,
+    pub rail_repaint: bool,
+    pub now_label: String,
+}
+
+/// The panel widgets' state (`refreshControls`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlsState {
+    pub loop_toggled: bool,
+    pub slave_toggled: bool,
+    /// The sound button's icon is mute when true, sound otherwise.
+    pub sound_icon_muted: bool,
+    pub sound_toggled: bool,
+    pub keep_aspect: bool,
+    /// The start / end / loop / play / stop controls are enabled with a video.
+    pub controls_enabled: bool,
+    pub rail_duration: f64,
+    pub rail_start: f64,
+    /// 0 when no end is set (the rail then runs to the duration).
+    pub rail_end: f64,
+    pub start_label: String,
+    pub end_label: String,
+    /// The backdrop overlay is stale against the dock setting: layout again.
+    pub needs_resize: bool,
+}
+
+/// A located ffmpeg (`chooseFfmpeg`'s callback): the host sets the location, clears the media
+/// caches, applies the reload effect, and touches the song without an undo entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FfmpegLocated {
+    pub location: String,
+    pub clear_caches: bool,
+    pub reload: Option<ReloadEffect>,
+    pub edit_song_noop: bool,
+}
+
+/// What locating ffmpeg does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FfmpegChoice {
+    /// The editor is gone.
+    Gone,
+    /// Cancelled, or the result is no existing file.
+    NotAFile,
+    Located(FfmpegLocated),
 }
 
 #[cfg(test)]
@@ -928,5 +1477,467 @@ mod tests {
         m.settings.start = 0;
         m.now_time = -1.0;
         assert_eq!(decode_shown_time(m.now_time, seconds(m.settings.start)), 0.0);
+    }
+
+    #[test]
+    fn type_in_boxes_match_the_labels() {
+        let mut m = EditorModel {
+            info: Info { duration: 125.0, fps: 25.0, ..Default::default() },
+            settings: Settings { start: units(62.0), end: units(125.0), ..Default::default() },
+            now_time: 30.25,
+        };
+        // H:M:S:MS captions, and the label's text as the box starts with it
+        assert_eq!(
+            open_type_in(&m, 0, false),
+            Some(TypeInBox { kind: TypeInKind::Start, caption: "Start time (H:M:S:MS)", initial: "0:01:02:000".into() })
+        );
+        assert_eq!(open_type_in(&m, 1, false).unwrap().caption, "End time (H:M:S:MS)");
+        assert_eq!(open_type_in(&m, 1, false).unwrap().initial, "0:02:05:000");
+        assert_eq!(open_type_in(&m, 2, false).unwrap().kind, TypeInKind::Now);
+        assert_eq!(open_type_in(&m, 2, false).unwrap().caption, "Current time (H:M:S:MS)");
+        assert_eq!(open_type_in(&m, 2, false).unwrap().initial, "0:00:30:250");
+        // anything but 0 / 1 is the current time; an open box blocks the next one
+        assert_eq!(open_type_in(&m, 99, false).unwrap().kind, TypeInKind::Now);
+        assert_eq!(open_type_in(&m, -1, false).unwrap().kind, TypeInKind::Now);
+        assert_eq!(open_type_in(&m, 0, true), None);
+        // an unset end shows the video's end; a negative now shows 0
+        m.settings.end = 0;
+        assert_eq!(open_type_in(&m, 1, false).unwrap().initial, "0:02:05:000");
+        m.now_time = -3.0;
+        assert_eq!(open_type_in(&m, 2, false).unwrap().initial, "0:00:00:000");
+        // SMPTE modes take the frame captions
+        m.settings.time_display = time_display::SMPTE25;
+        m.settings.start = units(62.0);
+        m.now_time = 30.25;
+        let b = open_type_in(&m, 0, false).unwrap();
+        assert_eq!(b.caption, "Start time (H:M:S:Frame)");
+        assert_eq!(b.initial, "0:01:02:00");
+        assert_eq!(open_type_in(&m, 1, false).unwrap().caption, "End time (H:M:S:Frame)");
+        assert_eq!(open_type_in(&m, 2, false).unwrap().caption, "Current time (H:M:S:Frame)");
+    }
+
+    #[test]
+    fn type_in_accept_edits_range_and_seeks() {
+        let mut m = EditorModel { info: Info { duration: 30.0, ..Default::default() }, ..Default::default() };
+        // the range: typed, clamped at duration, never negative
+        assert_eq!(accept_type_in(&mut m, TypeInKind::Start, "0:00:10:500", 120.0, 960.0, false), TypeInEffect::Range);
+        assert_eq!(seconds(m.settings.start), 10.5);
+        assert_eq!(accept_type_in(&mut m, TypeInKind::End, "20", 120.0, 960.0, false), TypeInEffect::Range);
+        assert_eq!(seconds(m.settings.end), 20.0);
+        assert_eq!(accept_type_in(&mut m, TypeInKind::End, "100", 120.0, 960.0, false), TypeInEffect::Range);
+        assert_eq!(seconds(m.settings.end), 30.0); // the video's end
+        assert_eq!(accept_type_in(&mut m, TypeInKind::Start, "-5", 120.0, 960.0, false), TypeInEffect::Range);
+        assert_eq!(m.settings.start, 0);
+        // not a time: nothing changes, whatever the label
+        for (kind, typed) in [(TypeInKind::Start, ""), (TypeInKind::End, "abc"), (TypeInKind::Now, "1:2:3:4:5"), (TypeInKind::Now, "1.5")] {
+            let (settings, now) = (m.settings.clone(), m.now_time);
+            assert_eq!(accept_type_in(&mut m, kind, typed, 120.0, 960.0, false), TypeInEffect::None, "{typed:?}");
+            assert_eq!((m.settings.clone(), m.now_time), (settings, now), "{typed:?}");
+        }
+        // the current time, slaved: song ticks from start - delay, clamped to the video
+        m.settings.start = 0;
+        m.settings.delay = units(0.5);
+        assert_eq!(
+            accept_type_in(&mut m, TypeInKind::Now, "0:00:03:000", 120.0, 960.0, false),
+            TypeInEffect::Seek(SeekAction::SongTicks(3.5 * 2.0 * 960.0))
+        );
+        assert_eq!(m.now_time, 3.0);
+        assert_eq!(
+            accept_type_in(&mut m, TypeInKind::Now, "100", 120.0, 960.0, false),
+            TypeInEffect::Seek(SeekAction::SongTicks(30.5 * 2.0 * 960.0))
+        );
+        assert_eq!(accept_type_in(&mut m, TypeInKind::Now, "-10", 120.0, 960.0, false), TypeInEffect::Seek(SeekAction::SongTicks(0.5 * 2.0 * 960.0)));
+        assert_eq!(m.now_time, 0.0);
+        // not slaved: own play, paused after when the player was not running
+        m.settings.slave = false;
+        assert_eq!(
+            accept_type_in(&mut m, TypeInKind::Now, "3", 120.0, 960.0, true),
+            TypeInEffect::Seek(SeekAction::OwnPlay { seconds: 3.0, then_pause: false })
+        );
+        assert_eq!(
+            accept_type_in(&mut m, TypeInKind::Now, "4", 120.0, 960.0, false),
+            TypeInEffect::Seek(SeekAction::OwnPlay { seconds: 4.0, then_pause: true })
+        );
+        // no duration: the seek lands on 0
+        let mut empty = EditorModel::default();
+        assert_eq!(accept_type_in(&mut empty, TypeInKind::Now, "5", 120.0, 960.0, false), TypeInEffect::Seek(SeekAction::SongTicks(0.0)));
+        assert_eq!(empty.now_time, 0.0);
+    }
+
+    #[test]
+    fn type_in_accept_property_and_delay_box() {
+        use crate::test_util::Rng;
+        let mut rng = Rng::new(0x71e5_1a11);
+        for _ in 0..300 {
+            let (h, min, s, ms) = (rng.below(3), rng.below(60), rng.below(60), rng.below(1000));
+            let typed = format!("{h}:{min}:{s}:{ms}");
+            let t = ((h as f64 * 60.0 + min as f64) * 60.0 + s as f64) + ms as f64 / 1000.0;
+            let mut m = EditorModel {
+                info: Info { duration: 1.0e9, ..Default::default() },
+                ..Default::default()
+            };
+            m.settings.slave = false;
+            match [TypeInKind::Start, TypeInKind::End, TypeInKind::Now][rng.usize_below(3)] {
+                TypeInKind::Start => {
+                    assert_eq!(accept_type_in(&mut m, TypeInKind::Start, &typed, 120.0, 960.0, false), TypeInEffect::Range, "{typed}");
+                    assert!((seconds(m.settings.start) - t).abs() < 1e-6, "{typed}");
+                }
+                TypeInKind::End => {
+                    assert_eq!(accept_type_in(&mut m, TypeInKind::End, &typed, 120.0, 960.0, false), TypeInEffect::Range, "{typed}");
+                    assert!((seconds(m.settings.end) - t).abs() < 1e-6, "{typed}");
+                }
+                TypeInKind::Now => {
+                    assert_eq!(
+                        accept_type_in(&mut m, TypeInKind::Now, &typed, 120.0, 960.0, false),
+                        TypeInEffect::Seek(SeekAction::OwnPlay { seconds: t, then_pause: true }),
+                        "{typed}"
+                    );
+                    assert_eq!(m.now_time, t, "{typed}");
+                }
+            }
+        }
+        // random text: the model changes exactly when the text parses as a time in the model's display
+        for _ in 0..300 {
+            let mut m = EditorModel { info: Info { duration: 30.0, fps: 25.0, ..Default::default() }, ..Default::default() };
+            m.settings.time_display = time_display::SMPTE25;
+            let (settings, now) = (m.settings.clone(), m.now_time);
+            let typed = rng.string(8);
+            let effect = accept_type_in(&mut m, TypeInKind::Now, &typed, 120.0, 960.0, false);
+            assert_eq!(effect == TypeInEffect::None, parse_time(&typed, time_display::SMPTE25, 25.0).is_none(), "{typed:?}");
+            if effect == TypeInEffect::None {
+                assert_eq!((m.settings, m.now_time), (settings, now), "{typed:?}");
+            }
+        }
+        // the delay box: H:M:S:MS in and out, Cancel and garbage change nothing, an unchanged
+        // value is no edit
+        assert_eq!(DELAY_BOX_TITLE, "Delay playback (H:M:S:MS)");
+        assert_eq!(DELAY_BOX_MESSAGE, "The video starts when the song reaches this time.");
+        let mut settings = Settings { delay: units(2.5), ..Default::default() };
+        let info = Info { fps: 25.0, ..Default::default() };
+        assert_eq!(delay_box_initial(&settings, &info), "0:00:02:500");
+        assert!(!accept_delay(&mut settings, "3", false));
+        assert_eq!(settings.delay, units(2.5));
+        assert!(!accept_delay(&mut settings, "garbage", true));
+        assert_eq!(settings.delay, units(2.5));
+        assert!(accept_delay(&mut settings, "0:00:03:250", true));
+        assert_eq!(settings.delay, units(3.25));
+        assert!(!accept_delay(&mut settings, "0:00:03:250", true));
+        assert!(accept_delay(&mut settings, "-5", true));
+        assert_eq!(settings.delay, 0);
+    }
+
+    #[test]
+    fn controls_state_matches_refresh_controls() {
+        let mut state = PlayerViewState::new();
+        let info = Info { duration: 30.0, fps: 25.0, has_video: true, ..Default::default() };
+        let settings = Settings {
+            looping: true,
+            slave: false,
+            mute: true,
+            keep_aspect: false,
+            dock: true,
+            start: units(2.0),
+            end: units(8.0),
+            ..Default::default()
+        };
+        let c = state.controls_state(&settings, &info);
+        assert_eq!((c.loop_toggled, c.slave_toggled, c.sound_icon_muted, c.sound_toggled), (true, false, true, true));
+        assert!(!c.keep_aspect && c.controls_enabled);
+        assert_eq!((c.rail_duration, c.rail_start, c.rail_end), (30.0, 2.0, 8.0));
+        assert_eq!((c.start_label.as_str(), c.end_label.as_str()), ("0:00:02:000", "0:00:08:000"));
+        // the backdrop overlay starts false; docked needs a relayout until resized sets it
+        assert!(c.needs_resize == (state.panel_overlay() == settings.dock));
+        state.note_resized(true);
+        assert!(!state.panel_overlay());
+        assert!(!state.controls_state(&settings, &info).needs_resize);
+        // an unset end: rail end 0, label at the video's end; no video disables the controls
+        let settings = Settings { end: 0, dock: false, ..Default::default() };
+        let c = state.controls_state(&settings, &info);
+        assert_eq!(c.rail_end, 0.0);
+        assert_eq!(c.end_label, "0:00:30:000");
+        assert!(!state.controls_state(&settings, &Info::default()).controls_enabled);
+    }
+
+    #[test]
+    fn timer_frame_publishes_on_change_and_repaints_the_rail_past_the_epsilon() {
+        let mut state = PlayerViewState::new();
+        assert_eq!(state.frames(), -1);
+        let mut m = EditorModel { info: Info { duration: 30.0, ..Default::default() }, ..Default::default() };
+        m.now_time = 5.0;
+        // frame count -1 -> 0 publishes even with unchanged pixels; then steady state does not
+        let f = state.timer_frame(&m, true, false, 0, true);
+        assert!(f.publish && !f.target_detached && !f.clear_main_image && f.play_pause_icon);
+        assert_eq!(f.now_label, "0:00:05:000");
+        assert_eq!(state.frames(), 0);
+        assert!(f.rail_repaint && state.rail_now() == 5.0);
+        assert!(!state.timer_frame(&m, true, false, 0, true).publish);
+        // changed pixels publish at the same count, and advance the count when it moves
+        assert!(state.timer_frame(&m, true, true, 0, true).publish);
+        assert!(state.timer_frame(&m, false, false, 7, true).publish);
+        assert_eq!(state.frames(), 7);
+        let f = state.timer_frame(&m, false, false, 7, false);
+        assert!(!f.publish && !f.play_pause_icon);
+        // the rail repaints only past 1e-4, and only then moves
+        m.now_time = 5.00005;
+        assert!(!state.timer_frame(&m, false, false, 7, false).rail_repaint);
+        assert_eq!(state.rail_now(), 5.0);
+        m.now_time = 5.0002;
+        assert!(state.timer_frame(&m, false, false, 7, false).rail_repaint);
+        assert_eq!(state.rail_now(), 5.0002);
+        // a negative now labels with its sign
+        m.now_time = -0.5;
+        assert_eq!(state.timer_frame(&m, false, false, 7, false).now_label, "-0:00:00:500");
+        // detached: frames go to the detached surface and a stale main picture is cleared
+        let info = Info { has_video: true, ..Default::default() };
+        assert_eq!(state.detach(&info, "/v/a.mp4"), DetachAction::Open { window_name: "a.mp4".into() });
+        let f = state.timer_frame(&m, true, true, 8, true);
+        assert!(f.target_detached && f.publish && f.clear_main_image);
+        assert_eq!(DETACHED_MAIN_MESSAGE, "The video is in its own window");
+        assert!(!state.timer_frame(&m, true, false, 8, false).clear_main_image);
+    }
+
+    #[test]
+    fn reload_detach_attach_and_plugin_state_decisions() {
+        use crate::test_util::Rng;
+        let mut state = PlayerViewState::new();
+        // the plugin state: absent channel or unchanged state is no reload
+        assert!(!state.plugin_state_changed(false, &[1]));
+        assert!(state.plugin_state_changed(true, &[1]));
+        assert!(!state.plugin_state_changed(true, &[1]));
+        assert!(state.plugin_state_changed(true, &[2, 0]));
+        assert!(!state.plugin_state_changed(false, &[3]));
+        // reload: a new path probes and sources the decoder, the same path does nothing
+        let video = Info { has_video: true, ..Default::default() };
+        assert_eq!(
+            state.reload("/v/a.mp4", &video),
+            Some(ReloadEffect { source_path: "/v/a.mp4".into(), size_decoder: true })
+        );
+        assert_eq!(state.loaded_path(), "/v/a.mp4");
+        assert_eq!(state.frames(), -1);
+        assert_eq!(state.reload("/v/a.mp4", &video), None);
+        // no video in the new file: the decoder source empties
+        assert_eq!(
+            state.reload("/v/b.mp4", &Info::default()),
+            Some(ReloadEffect { source_path: String::new(), size_decoder: true })
+        );
+        // detach needs a video; while detached, reload does not size the docked decoder
+        assert_eq!(state.detach(&Info::default(), "/v/b.mp4"), DetachAction::NoVideo);
+        assert!(!state.is_detached());
+        assert_eq!(state.detach(&video, "/v/b.mp4"), DetachAction::Open { window_name: "b.mp4".into() });
+        assert_eq!(state.detach(&Info::default(), "/v/b.mp4"), DetachAction::Front);
+        assert_eq!(
+            state.reload("/v/c.mp4", &video),
+            Some(ReloadEffect { source_path: "/v/c.mp4".into(), size_decoder: false })
+        );
+        // give frames a value, then attach resets them and docks again
+        let m = EditorModel::default();
+        state.timer_frame(&m, false, true, 9, false);
+        assert_eq!(state.frames(), 9);
+        state.attach();
+        assert!(!state.is_detached() && state.frames() == -1);
+        assert_eq!(
+            state.reload("", &Info::default()),
+            Some(ReloadEffect { source_path: String::new(), size_decoder: true })
+        );
+        // property: reload is idempotent per path, needs_resize tracks overlay == dock,
+        // and the rail following is a strict 1e-4 threshold walk
+        let mut rng = Rng::new(0x5eed_1905);
+        let mut state = PlayerViewState::new();
+        for _ in 0..300 {
+            let path = format!("/v/{}.mp4", rng.below(4));
+            let was = state.loaded_path().to_string();
+            let changed = state.reload(&path, &video).is_some();
+            assert_eq!(changed, was != path);
+            assert_eq!(state.reload(&path, &video), None);
+            let dock = rng.below(2) == 0;
+            state.note_resized(dock);
+            let settings = Settings { dock, ..Default::default() };
+            assert_eq!(state.controls_state(&settings, &info()).needs_resize, state.panel_overlay() == dock);
+            let mut m = EditorModel::default();
+            m.now_time = state.rail_now() + rng.f64_in(0.0, 3e-4);
+            let before = state.rail_now();
+            let f = state.timer_frame(&m, false, false, 0, false);
+            assert_eq!(f.rail_repaint, (m.now_time - before).abs() > 1e-4);
+            assert_eq!(state.rail_now(), if f.rail_repaint { m.now_time } else { before });
+        }
+        fn info() -> Info {
+            Info::default()
+        }
+    }
+
+    #[test]
+    fn still_and_file_choice_gates() {
+        let mut state = PlayerViewState::new();
+        assert!(!state.still_shown());
+        assert_eq!(state.show_still(), StillEffect { locate_visible: false, repaint: true });
+        assert!(state.still_shown());
+
+        // the chooser starts in the settings video's folder with the video filter
+        let req = choose_file_request("/media/My Movies/clip.mp4");
+        assert_eq!(req.title, "Load video file...");
+        assert_eq!(req.directory, "/media/My Movies");
+        assert_eq!(req.filter, "*.mp4;*.m4v;*.mov;*.avi;*.mkv;*.webm;*.wmv;*.flv;*.mpg;*.mpeg;*.ts;*.gif;*.ogv;*.3gp");
+        assert_eq!(choose_file_request("clip.mp4").directory, "");
+        assert_eq!(choose_file_request("/clip.mp4").directory, "/");
+        assert_eq!(choose_file_request("C:\\v\\a.mkv").directory, "C:\\v");
+        // only an existing chosen file loads
+        assert_eq!(chosen_file(None, true), None);
+        assert_eq!(chosen_file(Some("/v/a.mp4"), false), None);
+        assert_eq!(chosen_file(Some("/v/a.mp4"), true), Some("/v/a.mp4".into()));
+        // a drop loads exactly one video file
+        assert_eq!(video_drop_target(&[]), None);
+        assert_eq!(video_drop_target(&["/v/a.mp4"]), Some("/v/a.mp4"));
+        assert_eq!(video_drop_target(&["/v/A.MP4"]), Some("/v/A.MP4"));
+        assert_eq!(video_drop_target(&["/v/a.mp4", "/v/b.mp4"]), None);
+        assert_eq!(video_drop_target(&["/v/a.mp3"]), None);
+    }
+
+    #[test]
+    fn send_audio_gates_and_completion() {
+        use crate::test_util::Rng;
+        let settings = Settings { delay: units(1.5), ..Default::default() };
+        let silent = Info { has_video: true, ..Default::default() };
+        let sounding = Info { has_audio: true, ..Default::default() };
+        // the gate: the file must exist and have sound
+        assert_eq!(send_audio_request(&settings, &sounding, false, "/v/hero take.mp4", 1000), None);
+        assert_eq!(send_audio_request(&settings, &silent, true, "/v/hero take.mp4", 1000), None);
+        let req = send_audio_request(&settings, &sounding, true, "/v/hero take.mp4", 1000).expect("extracts");
+        assert_eq!(req.wav_name, crate::video_tracks::extract_audio_wav_name("hero take", "/v/hero take.mp4", 1000));
+        assert!(req.wav_name.starts_with("hero take (audio) ") && req.wav_name.ends_with(".wav"));
+        assert_eq!((req.folder, req.status), (SEND_AUDIO_FOLDER, SEND_AUDIO_STATUS));
+        assert_eq!((req.folder, req.status), ("video-audio", "Extracting the sound..."));
+        assert_eq!(req.delay_seconds, 1.5);
+
+        let sample = SendAudioSample {
+            frames: 96000,
+            rate: 48000.0,
+            bpm: 120.0,
+            ppq: 960.0,
+            name: "hero take (audio) abc".into(),
+            path: "video-audio/hero take (audio) abc.wav".into(),
+            occupied: vec![],
+        };
+        // the editor is gone: nothing happens, however the extraction went
+        assert_eq!(send_audio_finished(false, true, true, 1.5, Some(&sample)), SendAudioOutcome::Gone);
+        // a failed extraction refreshes only; so does a kept WAV whose sample will not load
+        assert_eq!(send_audio_finished(true, false, false, 1.5, Some(&sample)), SendAudioOutcome::RefreshOnly);
+        assert_eq!(send_audio_finished(true, true, false, 1.5, None), SendAudioOutcome::RefreshOnly);
+        // kept or extracted with a loaded sample: the clip lands at the delay
+        for (exists, ok) in [(true, false), (false, true), (true, true)] {
+            match send_audio_finished(true, exists, ok, 1.5, Some(&sample)) {
+                SendAudioOutcome::AddClip(ins) => {
+                    assert_eq!((ins.clip.start, ins.clip.length, ins.track), (2880, 3840, 0));
+                    assert_eq!(ins.channel.name, "hero take (audio) abc");
+                    assert_eq!(ins.channel.sample_path, "video-audio/hero take (audio) abc.wav");
+                    assert_eq!(ins.play_mode, PlayMode::Song);
+                }
+                other => panic!("expected AddClip, got {other:?}"),
+            }
+        }
+        // an occupied span at the delay pushes the clip to the next free track
+        let busy = SendAudioSample { occupied: vec![(0, 0, 3000)], ..sample.clone() };
+        match send_audio_finished(true, true, false, 1.5, Some(&busy)) {
+            SendAudioOutcome::AddClip(ins) => assert_eq!(ins.track, 1),
+            other => panic!("expected AddClip, got {other:?}"),
+        }
+        // property: the outcome is the C++ rule written out over random flags
+        let mut rng = Rng::new(0x5aa0_1905);
+        for _ in 0..300 {
+            let (alive, exists, ok, loaded) = (rng.below(2) == 0, rng.below(2) == 0, rng.below(2) == 0, rng.below(3) != 0);
+            let delay = rng.f64_in(0.0, 10.0);
+            let got = send_audio_finished(alive, exists, ok, delay, if loaded { Some(&sample) } else { None });
+            let want_clip = alive && (exists || ok) && loaded;
+            match got {
+                SendAudioOutcome::Gone => assert!(!alive && !want_clip),
+                SendAudioOutcome::RefreshOnly => assert!(alive && !want_clip),
+                SendAudioOutcome::AddClip(ins) => {
+                    assert!(want_clip);
+                    assert_eq!(ins.clip.start, delay_ticks(delay, 120.0, 960.0));
+                    assert_eq!(ins.clip.length, audio_clip_ticks(96000, 48000.0, 120.0, 960.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locate_ffmpeg_request_and_completion() {
+        use crate::test_util::Rng;
+        let req = locate_ffmpeg_request();
+        assert_eq!((req.title, req.directory), ("Locate ffmpeg", ""));
+        #[cfg(target_os = "windows")]
+        assert_eq!(req.filter, "ffmpeg.exe");
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(req.filter, "*");
+
+        let video = Info { has_video: true, has_audio: true, ..Default::default() };
+        let mut state = PlayerViewState::new();
+        state.reload("/v/a.mp4", &video);
+        // gone editor, cancelled and non-file results change nothing
+        assert_eq!(state.ffmpeg_chosen(false, Some("/opt/ffmpeg"), true, true, "/v/a.mp4", &video), FfmpegChoice::Gone);
+        assert_eq!(state.ffmpeg_chosen(true, None, true, true, "/v/a.mp4", &video), FfmpegChoice::NotAFile);
+        assert_eq!(state.ffmpeg_chosen(true, Some("/opt/ffmpeg"), false, true, "/v/a.mp4", &video), FfmpegChoice::NotAFile);
+        assert_eq!(state.loaded_path(), "/v/a.mp4");
+        // located: caches cleared, the loaded path forgotten and reloaded (frames reset by reload)
+        let m = EditorModel::default();
+        state.timer_frame(&m, false, true, 7, false);
+        assert_eq!(state.frames(), 7);
+        assert_eq!(
+            state.ffmpeg_chosen(true, Some("/opt/ffmpeg"), true, true, "/v/a.mp4", &video),
+            FfmpegChoice::Located(FfmpegLocated {
+                location: "/opt/ffmpeg".into(),
+                clear_caches: true,
+                reload: Some(ReloadEffect { source_path: "/v/a.mp4".into(), size_decoder: true }),
+                edit_song_noop: true,
+            })
+        );
+        assert_eq!((state.loaded_path(), state.frames()), ("/v/a.mp4", -1));
+        // no channel def: the location still lands and the loaded path still clears, no reload
+        assert_eq!(
+            state.ffmpeg_chosen(true, Some("/opt/ff2"), true, false, "/v/b.mp4", &video),
+            FfmpegChoice::Located(FfmpegLocated { location: "/opt/ff2".into(), clear_caches: true, reload: None, edit_song_noop: true })
+        );
+        assert_eq!(state.loaded_path(), "");
+        // an empty resolved path reloads to nothing (cleared == resolved); detached does not size
+        assert_eq!(
+            state.ffmpeg_chosen(true, Some("/opt/ff3"), true, true, "", &Info::default()),
+            FfmpegChoice::Located(FfmpegLocated { location: "/opt/ff3".into(), clear_caches: true, reload: None, edit_song_noop: true })
+        );
+        state.detach(&video, "/v/a.mp4");
+        match state.ffmpeg_chosen(true, Some("/opt/ff4"), true, true, "/v/a.mp4", &video) {
+            FfmpegChoice::Located(l) => {
+                assert_eq!(l.reload, Some(ReloadEffect { source_path: "/v/a.mp4".into(), size_decoder: false }));
+            }
+            other => panic!("expected Located, got {other:?}"),
+        }
+        // property: the C++ rule over random flags and paths
+        let mut rng = Rng::new(0xff19_1905);
+        let mut state = PlayerViewState::new();
+        for _ in 0..300 {
+            let (alive, exists, present) = (rng.below(2) == 0, rng.below(2) == 0, rng.below(2) == 0);
+            let chosen = ["", "/opt/ffmpeg", "/v/a.mp4"][rng.usize_below(3)];
+            let chosen = if rng.below(3) == 0 { None } else { Some(chosen) };
+            let resolved = ["", "/v/a.mp4", "/v/b.mp4"][rng.usize_below(3)];
+            let was_loaded = state.loaded_path().to_string();
+            let got = state.ffmpeg_chosen(alive, chosen, exists, present, resolved, &video);
+            let located = alive && chosen.is_some() && exists;
+            match got {
+                FfmpegChoice::Gone => {
+                    assert!(!alive);
+                    assert_eq!(state.loaded_path(), was_loaded);
+                }
+                FfmpegChoice::NotAFile => {
+                    assert!(alive && !located);
+                    assert_eq!(state.loaded_path(), was_loaded);
+                }
+                FfmpegChoice::Located(l) => {
+                    assert!(located);
+                    assert_eq!(l.location, chosen.unwrap());
+                    assert!(l.clear_caches && l.edit_song_noop);
+                    let want_reload = present && !resolved.is_empty();
+                    assert_eq!(l.reload.is_some(), want_reload);
+                    assert_eq!(state.loaded_path(), if present { resolved } else { "" });
+                }
+            }
+        }
     }
 }

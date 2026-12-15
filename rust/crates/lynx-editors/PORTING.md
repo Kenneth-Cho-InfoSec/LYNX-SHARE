@@ -32,7 +32,19 @@ Ported (`cargo test -p lynx-editors`; see report for current workspace build sta
   cells, bass note, new-note indices after sorting);
 - the riff machine: `RiffOptions`, built-in progression/chord patterns (`builtInRiffProgression/Chord` +
   counts), and `riffMachine` (the FL step chain: prog/chord chop, arp, mirror, levels, articulate, groove
-  quantize, fit/limit; on existing notes or generating `bars`).
+  quantize, fit/limit; on existing notes or generating `bars`);
+- the NoteTools key-row view (src/core/NoteTools.{h,cpp}, the same local-view section as the select/arp/limit
+  helpers below): `KeyRows` (`shown`/`step`), `key_rows` (Fold to scale), `key_rows_of`, `step_on_scale`,
+  `move_keys_on_scale`, and the now-public `chords_of`; plus the script-like tools `strum`, `euclidean_hit` /
+  `euclidean`, `humanize` and `repeat_notes` (with their options structs); the level scaling law
+  (`level_value`/`level_default`/`level_is_bipolar`, `scale_levels`, `fl_level_scale`,
+  `scale_levels_with_tension` — the C++ second overload); FL's reference scales
+  (`fl_reference_scales`, `scale_for_fl_reference`, `fl_menu_scale_index`); and the note group tools
+  (`group_notes`/`ungroup_notes`/`group_of`/`regroup`, `group_chance`/`ungroup_chance`/
+  `spread_group_chance`, `limit_restriction_index`); and the Channel Rack graph lanes (`Level::NotePitch`/`Shift`/`Repeat`,
+  `level_name`, `step_level`/`step_level_name`, `graph_lane_name`, `graph_value`/`set_graph_value`,
+  `graph_default`/`graph_is_bipolar`, `level_text`, plus the note-repeat rates
+  `repeat_rate_name`/`repeat_interval`).
 
 `Level` / `setLevel` are this crate's documented view of `notetools::Level` / `setLevelValue`: velocity and
 release are 0..1, pan −1..1, pitch ±120 cents around 0.5, Mod X / Y 0..1. lynx-core has no NoteTools port.
@@ -79,7 +91,7 @@ Ported: the pure-logic surface of FL Studio Mobile's GMSynth:
 Pianoroll tests cover edge cases, round-tripped score/event-score (including the real FL 2026.1.7 event-score fixture
 from `Issues178aTests.inc`), riff-machine checks, and C++-derived parity tests from `tests.cpp` (`prtools_*`),
 `Round190vqTests.inc` (`round190vq_chopper_group_notes`), and `Rea153Tests.inc` (`rea153_chord_detection_matrix`):
-28/28 `pianorolltools` tests pass. GMS tests cover state parsing/offsets and a reference render against golden samples
+46/46 `pianorolltools` tests pass. GMS tests cover state parsing/offsets and a reference render against golden samples
 of the round-39 model: 3/3 pass (the render is exact; the earlier 2e-5 difference at index 5000 was the cutoff table's
 float rounding, `(float)pow(2, e) * 0.0005f`, not `(pow(2, e) * 0.0005)` in double). `gms_mobile` tests are derived from
 `tests/FlmGmsynth190abTests.inc` (defaults and kinds, wave names, state checks, the laws with their exact float bits,

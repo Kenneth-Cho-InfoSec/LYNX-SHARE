@@ -391,6 +391,44 @@ mod tests {
         assert_eq!(patterns(&song)[0].slot, -1);
     }
 
+    // ProjectContents.cpp `insertName` / `playsSampleFile` / `pluginWindowTakesSample`: every branch and bound.
+    #[test]
+    fn insert_name_and_sample_kinds_match_cpp() {
+        let mut song = Song::default();
+        song.mixer = CowVector::from_vec(vec![MixerTrack::default(); 3]);
+        song.mixer.edit()[0].name = "MASTER FX".into();
+        song.mixer.edit()[2].name = "VOCALS".into();
+        assert_eq!(insert_name(&song, 0), "MASTER FX");
+        assert_eq!(insert_name(&song, 2), "VOCALS");
+        song.mixer.edit()[0].name.clear();
+        assert_eq!(insert_name(&song, 0), "Master"); // track 0 unnamed
+        assert_eq!(insert_name(&song, 1), "Insert 1");
+        assert_eq!(insert_name(&song, 3), "Insert 3"); // past the mixer
+        assert_eq!(insert_name(&song, -1), "Insert -1"); // negative
+
+        // playsSampleFile: the six instruments that play ChannelDef::samplePath as audio
+        for kind in [
+            InstrumentKind::Sampler,
+            InstrumentKind::AudioClip,
+            InstrumentKind::Granulizer,
+            InstrumentKind::Wavetraveller,
+            InstrumentKind::Fruityslicer,
+            InstrumentKind::Slicex,
+        ] {
+            assert!(plays_sample_file(kind), "{kind:?}");
+        }
+        for kind in [InstrumentKind::Slayer, InstrumentKind::Harmor, InstrumentKind::Synth, InstrumentKind::Plugin] {
+            assert!(!plays_sample_file(kind), "{kind:?}");
+        }
+        // pluginWindowTakesSample: the Granulizer, Wavetraveller and Fruity Slicer only
+        for kind in [InstrumentKind::Granulizer, InstrumentKind::Wavetraveller, InstrumentKind::Fruityslicer] {
+            assert!(plugin_window_takes_sample(kind), "{kind:?}");
+        }
+        for kind in [InstrumentKind::Sampler, InstrumentKind::Slicex, InstrumentKind::AudioClip, InstrumentKind::Harmor] {
+            assert!(!plugin_window_takes_sample(kind), "{kind:?}");
+        }
+    }
+
     #[test]
     fn grandrop165_granulizer_window_takes_a_dropped_sample() {
         assert!(plugin_window_takes_sample(InstrumentKind::Granulizer));

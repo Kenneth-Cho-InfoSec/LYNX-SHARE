@@ -68,4 +68,36 @@ mod tests {
         assert!(big == vec![0, 1] || big == vec![0]);
         assert!(!big.is_empty() && big[0] == 0);
     }
+
+    // CacheBudget.h edge cases: nothing to do at or under the limit, and every entry is
+    // considered even when its own size is past the limit.
+    #[test]
+    fn nothing_goes_at_exactly_the_limit_and_a_lone_big_entry_still_goes() {
+        assert!(to_prune(&[], 1000).is_empty());
+        let exact = [Entry { bytes: 400, last_used: 2 }, Entry { bytes: 600, last_used: 1 }];
+        assert!(to_prune(&exact, 1000).is_empty()); // total <= limitBytes: no sort, no delete
+        let big = [Entry { bytes: 1200, last_used: 7 }];
+        assert_eq!(to_prune(&big, 1000), vec![0]);
+        // an odd limit: the target is integer 3/4 (limitBytes / 4 * 3), as in the C++
+        let odd = [Entry { bytes: 1500, last_used: 0 }];
+        assert_eq!(to_prune(&odd, 1001), vec![0]);
+    }
+
+    // std::stable_sort keeps equal lastUsed values in index order; the output is in that
+    // age order, not in index order.
+    #[test]
+    fn equal_ages_keep_their_index_order_and_output_is_oldest_first() {
+        let tied = [
+            Entry { bytes: 100, last_used: 5 },
+            Entry { bytes: 100, last_used: 5 },
+            Entry { bytes: 100, last_used: 5 },
+        ];
+        assert_eq!(to_prune(&tied, 200), vec![0, 1]); // 300 -> 200 (stop, <= 150? no) -> 100
+        let mixed = [
+            Entry { bytes: 100, last_used: 9 },
+            Entry { bytes: 100, last_used: 1 },
+            Entry { bytes: 100, last_used: 4 },
+        ];
+        assert_eq!(to_prune(&mixed, 150), vec![1, 2]); // 300 -> 200 -> 100 (<= 111)
+    }
 }

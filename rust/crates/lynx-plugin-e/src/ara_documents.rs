@@ -575,7 +575,8 @@ mod tests {
             }
             let disjoint = |a: &[u64], b: &[u64]| a.iter().all(|x| !b.contains(x));
             assert!(disjoint(&plan.kept, &plan.created) && disjoint(&plan.kept, &plan.removed) && disjoint(&plan.created, &plan.removed));
-            assert_eq!(plan.kept.len() + plan.created.iter().filter(|u| !before.contains_key(u)).count(), want.len(), "kept + newly created covers wanted");
+            // a reset channel is both created again and was there before, so count every created one
+            assert_eq!(plan.kept.len() + plan.created.len(), want.len(), "kept + created covers wanted");
             for uid in &plan.reset {
                 assert!(plan.created.contains(uid), "a reset channel is created again");
                 assert_ne!(before[uid], want[uid], "a reset channel changed its sample path");

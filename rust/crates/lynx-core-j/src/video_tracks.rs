@@ -777,6 +777,301 @@ pub fn window_size_menu(info_w: i32, info_h: i32, dpi: f64, pct: i32) -> (i32, i
     )
 }
 
+/// One `VideoWindow::timerCallback` tick's inputs. The host resolves clip paths, probes files
+/// (`info_has_video` is the probe of the showing clip's path, ignored while the path is empty or
+/// unchanged), and reads the decoder.
+#[derive(Clone)]
+pub struct WindowTickInput<'a> {
+    /// The window's track, if it still exists.
+    pub track: Option<&'a VideoTrack>,
+    /// The playhead in song seconds (`playheadSeconds`).
+    pub seconds: f64,
+    /// A cue overlay is installed (`overlay()`).
+    pub overlay: bool,
+    pub track_title: &'a str,
+    /// `platform::localFile(path).getFullPathName()` for a clip path.
+    pub resolve_path: &'a dyn Fn(&str) -> String,
+    pub info_has_video: bool,
+    pub path_exists: bool,
+    pub cannot_read: &'a str,
+    /// The window's current name.
+    pub current_title: &'a str,
+    pub playing: bool,
+    /// The decoded frame's pixels differ from the surface image's.
+    pub image_changed: bool,
+    pub frame_count: u64,
+    pub burn_in: bool,
+    /// `videotrack::timecodeOf(video, seconds)`.
+    pub burn_in_seconds: f64,
+    pub rate: &'a Rate,
+}
+
+/// One tick's decisions (`VideoWindow::timerCallback`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum WindowTick {
+    /// The track is gone: close the window and stop the timer; no state changed.
+    Close,
+    Tick(WindowTickEffects),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowTickEffects {
+    /// An overlay is installed and the playhead moved past 1e-6 s since the last tick.
+    pub overlay_repaint: bool,
+    pub source_changed: bool,
+    /// The decoder's new source when it changed (empty without a video).
+    pub source_path: String,
+    /// Size the decoder (on a source change).
+    pub size_decoder: bool,
+    /// Ask the decoder for this file time, with the transport playing state (a showing video).
+    pub request: Option<(f64, bool)>,
+    /// Copy the decoded frame to the surface (its pixels or the frame count changed).
+    pub publish: bool,
+    /// No picture: the surface image was valid or the message changed — the image is cleared
+    /// and `message` set.
+    pub clear_image: bool,
+    /// The surface message after the tick (empty with a picture).
+    pub message: String,
+    pub title: String,
+    pub rename: bool,
+    pub burn_in: String,
+    pub burn_in_repaint: bool,
+}
+
+/// `VideoWindow`'s timer state (`surface.seconds`, `shownPath`, `frames`, the surface image /
+/// message / burn-in text): one tick's decisions as data. The window, decoder and probe stay
+/// with the host.
+#[derive(Clone, Debug)]
+pub struct VideoWindowTimer {
+    seconds: f64,
+    shown_path: String,
+    info_has_video: bool,
+    frames: i64,
+    image_valid: bool,
+    message: String,
+    timecode: String,
+}
+
+impl Default for VideoWindowTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VideoWindowTimer {
+    pub fn new() -> Self {
+        Self {
+            seconds: 0.0,
+            shown_path: String::new(),
+            info_has_video: false,
+            frames: -1,
+            image_valid: false,
+            message: String::new(),
+            timecode: String::new(),
+        }
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.seconds
+    }
+
+    pub fn shown_path(&self) -> &str {
+        &self.shown_path
+    }
+
+    pub fn info_has_video(&self) -> bool {
+        self.info_has_video
+    }
+
+    pub fn frames(&self) -> i64 {
+        self.frames
+    }
+
+    pub fn image_valid(&self) -> bool {
+        self.image_valid
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn tick(&mut self, input: &WindowTickInput<'_>) -> WindowTick {
+        let Some(track) = input.track else {
+            return WindowTick::Close;
+        };
+        let overlay_repaint = input.overlay && (input.seconds - self.seconds).abs() > 1e-6;
+        self.seconds = input.seconds;
+        let showing = videotrack::showing(track, input.seconds);
+        let path = showing.map_or_else(String::new, |s| (input.resolve_path)(&track.clips[s.clip as usize].path));
+        let source_changed = path != self.shown_path;
+        if source_changed {
+            self.shown_path = path.clone();
+            self.info_has_video = !path.is_empty() && input.info_has_video;
+            self.frames = -1;
+        }
+        let title = window_title(input.track_title, showing.map(|_| path.as_str()));
+        let rename = title != input.current_title;
+        let (request, publish, clear_image) = if showing.is_some() && self.info_has_video {
+            let publish = input.image_changed || self.frames != input.frame_count as i64;
+            if publish {
+                self.frames = input.frame_count as i64;
+                self.image_valid = true;
+            }
+            self.message.clear();
+            (Some((showing.unwrap().file_seconds, input.playing)), publish, false)
+        } else {
+            let msg = window_message(showing.is_some(), track.muted, input.path_exists, &path, input.cannot_read);
+            let clear_image = self.image_valid || msg != self.message;
+            if clear_image {
+                self.image_valid = false;
+                self.message = msg;
+            }
+            (None, false, clear_image)
+        };
+        let burn_in = if input.burn_in {
+            lynx_core::videotime::format_seconds(input.burn_in_seconds, input.rate)
+        } else {
+            String::new()
+        };
+        let burn_in_repaint = burn_in != self.timecode;
+        self.timecode = burn_in.clone();
+        WindowTick::Tick(WindowTickEffects {
+            overlay_repaint,
+            source_changed,
+            source_path: if source_changed && self.info_has_video { path } else { String::new() },
+            size_decoder: source_changed,
+            request,
+            publish,
+            clear_image,
+            message: self.message.clone(),
+            title,
+            rename,
+            burn_in,
+            burn_in_repaint,
+        })
+    }
+}
+
+// The video window's own state and menu (`VideoWindow::showMenu`, the surface's mouse): the
+// keep-aspect flag, always-on-top and full-screen toggles, and the size entries. The window
+// dressing (border and title bar in the size) stays with the host behind [`window_size_menu`].
+
+/// What applying a video-window menu entry does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowMenuEffect {
+    /// Nothing (a label, a separator, a disabled size entry, another menu's action).
+    None,
+    /// Flip the song's burn-in timecode (the host edits the song).
+    ToggleBurnIn,
+    /// Keep-aspect-ratio is now this (the host repaints the surface).
+    KeepAspect(bool),
+    /// Always-on-top is now this.
+    AlwaysOnTop(bool),
+    /// Full screen is now this.
+    FullScreen(bool),
+    /// Leave full screen (if in it) and size the window's content to this.
+    Resize { content: (i32, i32), exit_full_screen: bool },
+}
+
+/// The video window's toggle state (`surface.keepAspect`, the window's always-on-top and
+/// full-screen flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoWindowState {
+    keep_aspect: bool,
+    always_on_top: bool,
+    full_screen: bool,
+}
+
+impl Default for VideoWindowState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VideoWindowState {
+    pub fn new() -> Self {
+        Self { keep_aspect: true, always_on_top: false, full_screen: false }
+    }
+
+    pub fn keep_aspect(&self) -> bool {
+        self.keep_aspect
+    }
+
+    pub fn always_on_top(&self) -> bool {
+        self.always_on_top
+    }
+
+    pub fn full_screen(&self) -> bool {
+        self.full_screen
+    }
+
+    /// The window's menu (`showMenu`) as data: `burn_in` is the song's, the size entries are
+    /// enabled with a known video width.
+    pub fn menu(&self, burn_in: bool, info_w: i32) -> Vec<MenuEntry> {
+        let mut out = vec![
+            MenuEntry { label: "Burn-in timecode".into(), action: MenuAction::ToggleBurnIn, ticked: burn_in, enabled: true },
+            MenuEntry { label: "Keep aspect ratio".into(), action: MenuAction::ToggleKeepAspect, ticked: self.keep_aspect, enabled: true },
+            MenuEntry { label: "Always on top".into(), action: MenuAction::ToggleAlwaysOnTop, ticked: self.always_on_top, enabled: true },
+            MenuEntry { label: "Full screen".into(), action: MenuAction::ToggleFullScreen, ticked: self.full_screen, enabled: true },
+            entry("", MenuAction::Separator),
+        ];
+        for pct in [50, 100, 200] {
+            out.push(MenuEntry {
+                label: format!("Video size {pct}%"),
+                action: MenuAction::SetVideoSize(pct),
+                ticked: false,
+                enabled: info_w > 0,
+            });
+        }
+        out
+    }
+
+    /// Applies a menu entry (`showMenu`'s lambdas): the toggles flip, a size entry leaves full
+    /// screen and reports the content size.
+    pub fn apply_menu_action(&mut self, action: &MenuAction, info_w: i32, info_h: i32, dpi: f64) -> WindowMenuEffect {
+        match action {
+            MenuAction::ToggleBurnIn => WindowMenuEffect::ToggleBurnIn,
+            MenuAction::ToggleKeepAspect => {
+                self.keep_aspect = !self.keep_aspect;
+                WindowMenuEffect::KeepAspect(self.keep_aspect)
+            }
+            MenuAction::ToggleAlwaysOnTop => {
+                self.always_on_top = !self.always_on_top;
+                WindowMenuEffect::AlwaysOnTop(self.always_on_top)
+            }
+            MenuAction::ToggleFullScreen => {
+                self.full_screen = !self.full_screen;
+                WindowMenuEffect::FullScreen(self.full_screen)
+            }
+            MenuAction::SetVideoSize(pct) => {
+                if info_w <= 0 {
+                    return WindowMenuEffect::None;
+                }
+                let exit_full_screen = self.full_screen;
+                self.full_screen = false;
+                WindowMenuEffect::Resize { content: window_size_menu(info_w, info_h, dpi, *pct), exit_full_screen }
+            }
+            _ => WindowMenuEffect::None,
+        }
+    }
+
+    /// The surface's double-click (`Surface::mouseDoubleClick`): toggles full screen when the
+    /// surface has its window; the new state, or `None` without an owner.
+    pub fn surface_double_click(&mut self, owner_present: bool) -> Option<bool> {
+        if !owner_present {
+            return None;
+        }
+        self.full_screen = !self.full_screen;
+        Some(self.full_screen)
+    }
+}
+
+/// The surface's mouse press (`Surface::mouseDown`): a popup press with an owner shows the
+/// window's menu.
+pub fn window_surface_show_menu(owner_present: bool, popup_menu: bool) -> bool {
+    owner_present && popup_menu
+}
+
 /// The timecode ruler's label spacing: the first step (frames, then seconds, then minutes) whose
 /// on-screen width is at least 90 px; an hour when none is.
 pub fn timecode_label_step(px_per_second: f64, fps: f64) -> f64 {
@@ -977,6 +1272,85 @@ pub fn drag_edit(
     }
 }
 
+/// The lanes' in-flight drag (`drag`, `dragTrack`, `dragClip`, `dragStartHeight`, `grabOffset`):
+/// a press clears the drag first, a drag action starts its drag, and `mouseUp` clears the drag
+/// and both indices. `mouseDrag`'s edits stay in [`drag_edit`]; a clip move's new index comes
+/// back through [`LanesDrag::drag_moved_clip`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LanesDrag {
+    drag: Drag,
+    track: i32,
+    clip: i32,
+    start_height: i32,
+    grab_offset: f64,
+}
+
+impl Default for LanesDrag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LanesDrag {
+    pub fn new() -> Self {
+        Self { drag: Drag::None, track: -1, clip: -1, start_height: 0, grab_offset: 0.0 }
+    }
+
+    pub fn drag(&self) -> Drag {
+        self.drag
+    }
+
+    pub fn track(&self) -> i32 {
+        self.track
+    }
+
+    pub fn clip(&self) -> i32 {
+        self.clip
+    }
+
+    pub fn start_height(&self) -> i32 {
+        self.start_height
+    }
+
+    pub fn grab_offset(&self) -> f64 {
+        self.grab_offset
+    }
+
+    /// `mouseDown`'s drag state for its decision: the drag clears, then a divider drag takes the
+    /// view height and a clip drag its track, clip and grab offset. Other actions start no drag
+    /// (the track and clip stay stale, as in the C++).
+    pub fn press(&mut self, action: &MouseAction) {
+        self.drag = Drag::None;
+        match action {
+            MouseAction::BeginDividerDrag { start_height } => {
+                self.drag = Drag::Divider;
+                self.start_height = *start_height;
+            }
+            MouseAction::BeginDrag { drag, track, clip, grab_offset } => {
+                self.drag = *drag;
+                self.track = *track;
+                self.clip = *clip;
+                self.grab_offset = *grab_offset;
+            }
+            _ => {}
+        }
+    }
+
+    /// `mouseDrag`'s move result: a non-negative new clip index becomes the drag clip.
+    pub fn drag_moved_clip(&mut self, new_index: i32) {
+        if new_index >= 0 {
+            self.clip = new_index;
+        }
+    }
+
+    /// `mouseUp`: no drag, no track, no clip.
+    pub fn mouse_up(&mut self) {
+        self.drag = Drag::None;
+        self.track = -1;
+        self.clip = -1;
+    }
+}
+
 /// What a double-click on the lanes means (`mouseDoubleClick`): fit the lanes / header menu /
 /// the track's video window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1030,6 +1404,13 @@ pub enum MenuAction {
     StartTimecode,
     ToggleTimecodeRuler,
     ToggleBurnIn,
+    /// A menu separator: shown, never runs.
+    Separator,
+    ToggleKeepAspect,
+    ToggleAlwaysOnTop,
+    ToggleFullScreen,
+    /// A "Video size N%" entry (the percentage).
+    SetVideoSize(i32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1844,7 +2225,7 @@ mod tests {
             host.source(&source);
             host.meta.insert(source.clone(), (mtime, size));
             match pre {
-                1 => host.put(&wav, &data[..=rng.usize_below(45)]),
+                1 => host.put(&wav, &data[..rng.usize_below(45)]),
                 7 => host.put(&wav, b""),
                 2..=6 => host.put(&wav, &data),
                 _ => {}
@@ -2179,6 +2560,324 @@ mod tests {
                 "10.000000", "o.mp4",
             ]
         );
+    }
+
+    fn win_input<'a>(track: Option<&'a VideoTrack>, seconds: f64, rate: &'a Rate) -> WindowTickInput<'a> {
+        fn identity(p: &str) -> String {
+            p.to_string()
+        }
+        WindowTickInput {
+            track,
+            seconds,
+            overlay: false,
+            track_title: "Video 1",
+            resolve_path: &identity,
+            info_has_video: true,
+            path_exists: true,
+            cannot_read: "cannot read",
+            current_title: "Video",
+            playing: true,
+            image_changed: false,
+            frame_count: 3,
+            burn_in: false,
+            burn_in_seconds: seconds,
+            rate,
+        }
+    }
+
+    #[test]
+    fn video_window_timer_close_source_and_publish() {
+        let rate = Rate { num: 25, den: 1, drop: false };
+        let track = track(
+            "hero",
+            60,
+            vec![VideoClip { path: "/v/a.mp4".into(), start: 0.0, offset: 2.0, length: 10.0, ..Default::default() }],
+        );
+        let mut timer = VideoWindowTimer::new();
+        // a gone track closes the window and stops the timer, changing nothing
+        assert_eq!(timer.tick(&win_input(None, 100.0, &rate)), WindowTick::Close);
+        assert_eq!(timer.seconds(), 0.0);
+        // first showing tick: the source loads, frames reset, then the still--1 count publishes
+        let WindowTick::Tick(e) = timer.tick(&win_input(Some(&track), 5.0, &rate)) else { panic!("tick") };
+        assert!(e.source_changed && e.size_decoder);
+        assert_eq!(e.source_path, "/v/a.mp4");
+        assert_eq!(e.request, Some((7.0, true))); // clip offset 2 + 5 s in
+        assert!(e.publish && !e.clear_image && e.message.is_empty());
+        assert_eq!(e.title, "Video 1 - a.mp4");
+        assert!(e.rename);
+        assert_eq!((timer.frames(), timer.image_valid(), timer.shown_path()), (3, true, "/v/a.mp4"));
+        // steady state: no source change, no publish, no rename under the window's own name
+        let mut input = win_input(Some(&track), 5.0, &rate);
+        input.current_title = "Video 1 - a.mp4";
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(!e.source_changed && e.source_path.is_empty() && !e.publish && !e.rename);
+        assert_eq!(e.request, Some((7.0, true)));
+        // changed pixels publish at the same count; a moved count publishes alone
+        let mut input = win_input(Some(&track), 5.0, &rate);
+        input.image_changed = true;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(e.publish);
+        let mut input = win_input(Some(&track), 9.0, &rate);
+        input.frame_count = 4;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(e.publish && timer.frames() == 4);
+        assert_eq!(e.request, Some((11.0, true)));
+        // the overlay repaint needs an installed overlay and a move past 1e-6 s
+        let mut input = win_input(Some(&track), 9.0000005, &rate);
+        input.overlay = true;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(!e.overlay_repaint);
+        let mut input = win_input(Some(&track), 9.000002, &rate);
+        input.overlay = true;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(e.overlay_repaint);
+        // a Close tick does not advance the stored seconds (the return comes first)
+        assert_eq!(timer.tick(&win_input(None, 100.0, &rate)), WindowTick::Close);
+        let mut input = win_input(Some(&track), 9.0000025, &rate);
+        input.overlay = true;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(!e.overlay_repaint); // 5e-7 from the last real tick, not from 100
+    }
+
+    #[test]
+    fn video_window_timer_messages_and_burn_in() {
+        let rate = Rate { num: 25, den: 1, drop: false };
+        let track = track(
+            "hero",
+            60,
+            vec![VideoClip { path: "/v/a.mp4".into(), start: 0.0, offset: 0.0, length: 10.0, ..Default::default() }],
+        );
+        let mut timer = VideoWindowTimer::new();
+        // showing but unreadable: the decoder source stays empty and the message shows once
+        let mut input = win_input(Some(&track), 5.0, &rate);
+        input.info_has_video = false;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(e.source_changed && e.source_path.is_empty() && e.request.is_none() && !e.publish);
+        assert!(e.clear_image && e.message == "cannot read");
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(!e.clear_image && e.message == "cannot read");
+        // a missing file says so, with its path
+        let mut input = win_input(Some(&track), 5.0, &rate);
+        input.info_has_video = false;
+        input.path_exists = false;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(e.clear_image && e.message == "The video was not found:\n/v/a.mp4");
+        // past the clip: no showing, the source unloads, the title drops the file name
+        let WindowTick::Tick(e) = timer.tick(&win_input(Some(&track), 20.0, &rate)) else { panic!("tick") };
+        assert!(e.source_changed && e.source_path.is_empty() && e.request.is_none());
+        assert_eq!(e.title, "Video 1");
+        assert_eq!(e.message, "No video at this position");
+        assert!(e.clear_image);
+        // a muted track shows nothing (its message is the mute one)
+        let mut muted = track.clone();
+        muted.muted = true;
+        let WindowTick::Tick(e) = timer.tick(&win_input(Some(&muted), 5.0, &rate)) else { panic!("tick") };
+        assert_eq!(e.message, "This video track is muted");
+        assert_eq!(e.title, "Video 1");
+        // burn-in: formatted timecode while on (repaint on change), empty while off
+        let mut timer = VideoWindowTimer::new();
+        let mut input = win_input(Some(&track), 5.0, &rate);
+        input.burn_in = true;
+        input.burn_in_seconds = 61.5;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert_eq!(e.burn_in, "00:01:01:12");
+        assert!(e.burn_in_repaint);
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(!e.burn_in_repaint);
+        input.burn_in = false;
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(e.burn_in.is_empty() && e.burn_in_repaint);
+        let WindowTick::Tick(e) = timer.tick(&input) else { panic!("tick") };
+        assert!(!e.burn_in_repaint);
+    }
+
+    #[test]
+    fn video_window_menu_toggles_and_surface_mouse() {
+        use crate::test_util::Rng;
+        let mut state = VideoWindowState::new();
+        assert_eq!((state.keep_aspect(), state.always_on_top(), state.full_screen()), (true, false, false));
+        // the menu as data: order, labels, ticks, and the size entries' enablement
+        let menu = state.menu(true, 1920);
+        let got: Vec<(&str, MenuAction, bool, bool)> =
+            menu.iter().map(|e| (e.label.as_str(), e.action.clone(), e.ticked, e.enabled)).collect();
+        assert_eq!(
+            got,
+            [
+                ("Burn-in timecode", MenuAction::ToggleBurnIn, true, true),
+                ("Keep aspect ratio", MenuAction::ToggleKeepAspect, true, true),
+                ("Always on top", MenuAction::ToggleAlwaysOnTop, false, true),
+                ("Full screen", MenuAction::ToggleFullScreen, false, true),
+                ("", MenuAction::Separator, false, true),
+                ("Video size 50%", MenuAction::SetVideoSize(50), false, true),
+                ("Video size 100%", MenuAction::SetVideoSize(100), false, true),
+                ("Video size 200%", MenuAction::SetVideoSize(200), false, true),
+            ]
+        );
+        assert!(state.menu(false, 0).iter().filter(|e| matches!(e.action, MenuAction::SetVideoSize(_))).all(|e| !e.enabled));
+        assert!(!state.menu(false, 0)[0].ticked);
+
+        // burn-in belongs to the song: applying it changes no window state
+        assert_eq!(state.apply_menu_action(&MenuAction::ToggleBurnIn, 1920, 1080, 1.0), WindowMenuEffect::ToggleBurnIn);
+        assert_eq!((state.keep_aspect(), state.always_on_top(), state.full_screen()), (true, false, false));
+        // the toggles flip and report their new state
+        assert_eq!(state.apply_menu_action(&MenuAction::ToggleKeepAspect, 1920, 1080, 1.0), WindowMenuEffect::KeepAspect(false));
+        assert_eq!(state.apply_menu_action(&MenuAction::ToggleKeepAspect, 1920, 1080, 1.0), WindowMenuEffect::KeepAspect(true));
+        assert_eq!(state.apply_menu_action(&MenuAction::ToggleAlwaysOnTop, 1920, 1080, 1.0), WindowMenuEffect::AlwaysOnTop(true));
+        assert_eq!(state.apply_menu_action(&MenuAction::ToggleFullScreen, 1920, 1080, 1.0), WindowMenuEffect::FullScreen(true));
+        assert!(state.menu(false, 1920)[3].ticked);
+        // a size entry leaves full screen and sizes the content; a second one is already out
+        assert_eq!(
+            state.apply_menu_action(&MenuAction::SetVideoSize(50), 1920, 1080, 1.0),
+            WindowMenuEffect::Resize { content: (960, 540), exit_full_screen: true }
+        );
+        assert!(!state.full_screen());
+        assert_eq!(
+            state.apply_menu_action(&MenuAction::SetVideoSize(200), 1920, 1080, 2.0),
+            WindowMenuEffect::Resize { content: (1920, 1080), exit_full_screen: false }
+        );
+        // a disabled size entry (no known width) does nothing, full screen included
+        state.apply_menu_action(&MenuAction::ToggleFullScreen, 1920, 1080, 1.0);
+        assert_eq!(state.apply_menu_action(&MenuAction::SetVideoSize(100), 0, 1080, 1.0), WindowMenuEffect::None);
+        assert!(state.full_screen());
+        // other menus' actions are not this window's business
+        assert_eq!(state.apply_menu_action(&MenuAction::ToggleMute, 1920, 1080, 1.0), WindowMenuEffect::None);
+        assert_eq!(state.apply_menu_action(&MenuAction::Separator, 1920, 1080, 1.0), WindowMenuEffect::None);
+
+        // the surface: double-click toggles full screen only with an owner; popup press shows the menu
+        assert_eq!(state.surface_double_click(false), None);
+        assert!(state.full_screen());
+        assert_eq!(state.surface_double_click(true), Some(false));
+        assert_eq!(state.surface_double_click(true), Some(true));
+        assert_eq!(
+            [
+                window_surface_show_menu(false, false),
+                window_surface_show_menu(false, true),
+                window_surface_show_menu(true, false),
+                window_surface_show_menu(true, true),
+            ],
+            [false, false, false, true]
+        );
+
+        // property: random entries against the rules written out
+        let mut rng = Rng::new(0xae11_1905);
+        let mut state = VideoWindowState::new();
+        let (mut keep, mut always, mut full) = (true, false, false);
+        for _ in 0..300 {
+            let action = match rng.below(6) {
+                0 => MenuAction::ToggleBurnIn,
+                1 => MenuAction::ToggleKeepAspect,
+                2 => MenuAction::ToggleAlwaysOnTop,
+                3 => MenuAction::ToggleFullScreen,
+                4 => MenuAction::SetVideoSize([50, 100, 200][rng.usize_below(3)]),
+                _ => MenuAction::ToggleMute,
+            };
+            let w = if rng.below(4) == 0 { 0 } else { 1920 };
+            let effect = state.apply_menu_action(&action, w, 1080, 1.0);
+            match action {
+                MenuAction::ToggleBurnIn => assert_eq!(effect, WindowMenuEffect::ToggleBurnIn),
+                MenuAction::ToggleKeepAspect => {
+                    keep = !keep;
+                    assert_eq!(effect, WindowMenuEffect::KeepAspect(keep));
+                }
+                MenuAction::ToggleAlwaysOnTop => {
+                    always = !always;
+                    assert_eq!(effect, WindowMenuEffect::AlwaysOnTop(always));
+                }
+                MenuAction::ToggleFullScreen => {
+                    full = !full;
+                    assert_eq!(effect, WindowMenuEffect::FullScreen(full));
+                }
+                MenuAction::SetVideoSize(pct) => {
+                    if w > 0 {
+                        assert_eq!(effect, WindowMenuEffect::Resize { content: window_size_menu(w, 1080, 1.0, pct), exit_full_screen: full });
+                        full = false;
+                    } else {
+                        assert_eq!(effect, WindowMenuEffect::None);
+                    }
+                }
+                _ => assert_eq!(effect, WindowMenuEffect::None),
+            }
+            assert_eq!((state.keep_aspect(), state.always_on_top(), state.full_screen()), (keep, always, full));
+            let menu = state.menu(true, w);
+            assert_eq!(menu[1].ticked, keep);
+            assert_eq!(menu[2].ticked, always);
+            assert_eq!(menu[3].ticked, full);
+        }
+    }
+
+    #[test]
+    fn lanes_drag_press_move_and_mouse_up() {
+        use crate::test_util::Rng;
+        let mut drag = LanesDrag::new();
+        assert_eq!((drag.drag(), drag.track(), drag.clip()), (Drag::None, -1, -1));
+        drag.press(&MouseAction::BeginDrag { drag: Drag::Move, track: 2, clip: 3, grab_offset: 0.25 });
+        assert_eq!((drag.drag(), drag.track(), drag.clip(), drag.grab_offset()), (Drag::Move, 2, 3, 0.25));
+        drag.drag_moved_clip(5);
+        assert_eq!(drag.clip(), 5);
+        drag.drag_moved_clip(-1); // a failed move keeps the clip
+        assert_eq!(drag.clip(), 5);
+        // a press with no drag clears the drag only: track and clip stay stale, as in the C++
+        drag.press(&MouseAction::SeekAtX);
+        assert_eq!((drag.drag(), drag.track(), drag.clip()), (Drag::None, 2, 5));
+        drag.press(&MouseAction::BeginDividerDrag { start_height: 200 });
+        assert_eq!((drag.drag(), drag.track(), drag.clip(), drag.start_height()), (Drag::Divider, 2, 5, 200));
+        drag.press(&MouseAction::BeginDrag { drag: Drag::Head, track: 0, clip: 1, grab_offset: 0.0 });
+        assert_eq!((drag.drag(), drag.track(), drag.clip()), (Drag::Head, 0, 1));
+        // mouseUp clears the drag and both indices
+        drag.mouse_up();
+        assert_eq!((drag.drag(), drag.track(), drag.clip()), (Drag::None, -1, -1));
+        // property: presses, move results and releases against the C++ rules written out
+        let mut rng = Rng::new(0xd12a_1905);
+        let mut drag = LanesDrag::new();
+        let (mut want_drag, mut want_track, mut want_clip, mut want_height) = (Drag::None, -1, -1, 0);
+        for _ in 0..300 {
+            match rng.below(5) {
+                0 => {
+                    drag.mouse_up();
+                    want_drag = Drag::None;
+                    want_track = -1;
+                    want_clip = -1;
+                }
+                1 => {
+                    let new_index = rng.below(6) as i32 - 1;
+                    drag.drag_moved_clip(new_index);
+                    if new_index >= 0 {
+                        want_clip = new_index;
+                    }
+                }
+                _ => {
+                    let action = match rng.below(4) {
+                        0 => MouseAction::BeginDrag {
+                            drag: [Drag::Move, Drag::Head, Drag::Tail][rng.usize_below(3)],
+                            track: rng.below(4) as i32,
+                            clip: rng.below(4) as i32,
+                            grab_offset: 0.0,
+                        },
+                        1 => MouseAction::BeginDividerDrag { start_height: rng.below(300) as i32 },
+                        2 => MouseAction::SeekAtX,
+                        _ => MouseAction::ToggleMute(rng.below(4) as i32),
+                    };
+                    drag.press(&action);
+                    want_drag = Drag::None;
+                    match action {
+                        MouseAction::BeginDividerDrag { start_height } => {
+                            want_drag = Drag::Divider;
+                            want_height = start_height;
+                        }
+                        MouseAction::BeginDrag { drag: d, track: t, clip: c, .. } => {
+                            want_drag = d;
+                            want_track = t;
+                            want_clip = c;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(
+                (drag.drag(), drag.track(), drag.clip(), drag.start_height()),
+                (want_drag, want_track, want_clip, want_height)
+            );
+        }
     }
 
     #[test]

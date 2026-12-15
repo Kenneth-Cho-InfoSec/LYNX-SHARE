@@ -121,6 +121,59 @@ pub const ITEMS: &[Item] = &[
     Item { id: "midi.gamepad", section: "Controllers", title: "Use a game controller", note: "A game controller plays the transport and can be linked to any control like a MIDI controller. Also on the MIDI page.", settings_key: "midi-settings.txt:gamepad" },
 ];
 
+// --- the Extras page's grouping and previews (round 190qx) --------------------------------------
+
+/// The areas the Extras page shows, in this order. The list above is in the order the extras
+/// landed, so one area's items are spread over it. A section missing here goes last.
+pub const SECTION_ORDER: &[&str] = &[
+    "Windows", "Appearance", "Toolbar", "Editing", "Transport", "Playlist", "Channel Rack",
+    "Piano Roll", "Mixer", "Audio editor", "Recording", "Export", "Files", "Browser", "Plugins",
+    "Device view", "Clip-launch workflow", "Simple workflow", "Controllers",
+];
+
+/// The place of `section` in [`SECTION_ORDER`]; a section not in it sorts after every one that is.
+pub fn section_rank(section: &str) -> usize {
+    SECTION_ORDER
+        .iter()
+        .position(|s| *s == section)
+        .unwrap_or(SECTION_ORDER.len())
+}
+
+/// The extras that only change what you see: the page draws a small picture beside each switch.
+pub const VISUAL_IDS: &[&str] = &[
+    "mixer.loudness",
+    "mixer.stripInserts",
+    "playlist.trackInserts",
+    "playlist.sectionsLane",
+    "playlist.chordLane",
+    "playlist.shadeFadedAudio",
+    "pianoRoll.chordHighlight",
+    "simple.projectName",
+    "controlBar.liveScale",
+    "general.hoverValues",
+    "pianoRoll.songBarsRuler",
+    "mixer.peakValues",
+    "mixer.correlation",
+    "playlist.dimUnselectedTracks",
+    "playlist.darkenMutedTracks",
+    "toolbar.grouped",
+    "playlist.sliceHoverLine",
+    "playlist.stretchSpeeds",
+];
+
+pub fn is_visual(id: &str) -> bool {
+    VISUAL_IDS.contains(&id)
+}
+
+/// The switch's caption without LYNX's own mark: a trailing " (LYNX)" goes (ExtrasPage).
+pub fn without_lynx_mark(caption: &str) -> String {
+    let text = caption.trim_end();
+    match text.strip_suffix("(LYNX)") {
+        Some(rest) => rest.trim_end().to_string(),
+        None => text.to_string(),
+    }
+}
+
 // --- the defaults -------------------------------------------------------------------------------
 
 /// On by default since 0.1.32 (visual only, no gesture, file or sound change).
@@ -515,5 +568,38 @@ mod tests {
             .collect();
         follow_defaults(&mut chosen, &mut set);
         assert_eq!(chosen[0], "darkenMutedTracks=1");
+    }
+
+    // Optionsux190qx.inc: every extra's area is in the page's order; the visual ids are extras.
+    #[test]
+    fn optionsux190qx_extras_grouped_by_area_and_previewed() {
+        for item in ITEMS {
+            assert!(section_rank(item.section) < SECTION_ORDER.len(), "area missing for {}", item.id);
+        }
+        assert_eq!(section_rank("Mixer"), 8);
+        assert!(section_rank("Playlist") < section_rank("Mixer"));
+        assert_eq!(section_rank("Not an area"), SECTION_ORDER.len());
+        for id in VISUAL_IDS {
+            assert!(ITEMS.iter().any(|i| i.id == *id), "visual id not an extra: {id}");
+        }
+        assert_eq!(VISUAL_IDS.len(), 18);
+    }
+
+    // UxTracks190tpTests.inc, AudioEdit190stTests.inc
+    #[test]
+    fn uxtracks190tp_and_audioedit190st_visual_extras() {
+        assert!(!is_visual("playlist.dragMovesTracks") && !is_visual("editing.pasteOsFiles"));
+        assert!(is_visual("playlist.sliceHoverLine") && !is_visual("playlist.sliceEscape"));
+    }
+
+    // SettingsPages.cpp ExtrasPage::withoutLynxMark
+    #[test]
+    fn the_extras_caption_drops_lynxs_mark() {
+        assert_eq!(without_lynx_mark("Loudness meter beside the Master (LYNX)"), "Loudness meter beside the Master");
+        assert_eq!(without_lynx_mark("Sections lane (LYNX)   "), "Sections lane");
+        assert_eq!(without_lynx_mark("(LYNX)"), "");
+        assert_eq!(without_lynx_mark("Keep existing pattern names when cloning"), "Keep existing pattern names when cloning");
+        assert_eq!(without_lynx_mark("A (LYNX) B"), "A (LYNX) B");
+        assert_eq!(without_lynx_mark("lowercase (lynx)"), "lowercase (lynx)");
     }
 }

@@ -451,4 +451,41 @@ mod tests {
         s.modules[0].version = 1;
         let _ = s;
     }
+
+    // Derived from DistructorFx.cpp parse / parseModule: version and count ranges, truncation,
+    // and the field clamps.
+    #[test]
+    fn distructor_edges_clamp_and_reject() {
+        let s = State { version: 5, modules: vec![default_module(0)], clip: true, order: [0, 1, 2, 3] };
+        let bytes = serialize(&s);
+        assert_eq!(parse(&bytes).unwrap().modules.len(), 1);
+
+        for version in [0i32, 6] {
+            let mut v = bytes.clone();
+            v[0..4].copy_from_slice(&version.to_le_bytes());
+            assert!(parse(&v).is_none());
+        }
+        for n in [-1, MAX_MODULES as i32 + 1] {
+            let mut v = bytes.clone();
+            v[4..8].copy_from_slice(&n.to_le_bytes());
+            assert!(parse(&v).is_none());
+        }
+        assert!(parse(&bytes[..8 + 20]).is_none()); // module cut before its parameters
+        let mut mv = bytes.clone();
+        mv[8..12].copy_from_slice(&0i32.to_le_bytes()); // module version
+        assert!(parse(&mv).is_none());
+
+        let mut v = bytes.clone();
+        for (at, value) in [(12usize, 99i32), (16, 99), (20, 99), (26, 99), (31, 99)] {
+            v[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let m = parse(&v).unwrap().modules[0].clone();
+        assert_eq!((m.ty, m.algorithm, m.oversample), (3, 17, 4));
+        assert_eq!((m.filter_type, m.impulse), (21, 58));
+
+        let mut blob = b"LXDT".to_vec();
+        blob.extend_from_slice(&1i32.to_le_bytes());
+        blob.extend_from_slice(&999i32.to_le_bytes()); // more FL state than follows
+        assert!(parse_blob(&blob).is_none());
+    }
 }

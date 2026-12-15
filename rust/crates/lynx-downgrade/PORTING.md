@@ -14,6 +14,10 @@ document downgrade steps, "Save a copy for an older LYNX").
 - Track-version pre-pass for copies (`playlistTrackVersions`): inactive versions
   are dropped via a local `keep_active_only` on `lynx_core::Song` (mirrors
   `trackversions::keepActiveOnly`) before the step chain runs.
+- Ogun/Autogun link-velocity probe (`ogun_links_velocity`): full
+  `parseState` validation (known-mismatch hashes, pre-14 image, comment
+  forms, Autogun seed, all 13 articulators and 4 maps via curve-version
+  point sizes); a corrupt curve now suppresses the loss line, as in C++.
 - Harmor resynthesis probe (`harmor_uses_resynthesis`): current-layout states
   (version >= 16) are walked in full, and old-layout states (11..15) go
   through a port of `upgradeOldState` (385 params with the articulator-33

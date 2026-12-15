@@ -258,10 +258,115 @@ fn fruitkickrender_matches_cpp_byte_for_byte() {
         vec!["note=0,60,1,0,0,-1"],
         vec!["blk=128", "tick=0,1200", "tempo=120", "note=100,60,0.8,0.2,50,2400"],
         vec!["render", "note=0,72,1,0,0,4800"],
+        vec!["tempo=120abc", "tick=0,1200x", "note=0,60,1,0,.5e1junk,-1"],
     ] {
         let (co, ro) = (temp("cpp.f32"), temp("rust.f32"));
         let mut ca = vec![state.to_str().unwrap(), co.to_str().unwrap(), "24000", "48000"];
         let mut ra = vec![state.to_str().unwrap(), ro.to_str().unwrap(), "24000", "48000"];
+        ca.extend_from_slice(&extra);
+        ra.extend_from_slice(&extra);
+        let (cs, ce, cc) = run(&cpp, &ca);
+        let (rs, re, rc) = run(&rust, &ra);
+        assert_eq!((cs, ce, cc), (rs, re, rc), "extra {extra:?}");
+        assert_eq!(cc, Some(0));
+        assert_eq!(std::fs::read(&co).unwrap(), std::fs::read(&ro).unwrap(), "extra {extra:?}");
+        let _ = std::fs::remove_file(&co);
+        let _ = std::fs::remove_file(&ro);
+    }
+    let _ = std::fs::remove_file(&cpp);
+    let _ = std::fs::remove_file(&state);
+}
+
+/// The playing state of tests/drumaxxrender.rs (lynx-dsp-f's drumaxx test kit state).
+fn make_dx_state() -> Vec<u8> {
+    use lynx_dsp_f::drumaxx::set_param;
+    const PARAM_COUNT: usize = 720;
+    const PAD_COUNT: usize = 16;
+    let size = 4 + 0x100 + 4 * PARAM_COUNT + PAD_COUNT * 0x402 + 0x800 + PAD_COUNT;
+    let mut s = Vec::with_capacity(8 + size);
+    s.extend_from_slice(b"SSLF");
+    s.extend_from_slice(&(size as u32).to_le_bytes());
+    s.extend_from_slice(&0x444d5333u32.to_le_bytes());
+    let mut n = [0u8; 0x100];
+    n[..3].copy_from_slice(b"Kit");
+    s.extend_from_slice(&n);
+    for i in 0..PARAM_COUNT {
+        s.extend_from_slice(&(i as f32).to_le_bytes());
+    }
+    s.resize(8 + size, 0);
+    let set = |s: &mut Vec<u8>, pad: usize, j: i64, v: f32| set_param(s, (44 * pad) as i64 + j, v);
+    for pad in 0..PAD_COUNT {
+        set(&mut s, pad, 0, 0.0);
+        set(&mut s, pad, 4, 0.0);
+    }
+    for (j, v) in [
+        (0, 0.5),
+        (1, 0.5),
+        (2, 0.0),
+        (4, 36.0),
+        (7, 0.5),
+        (8, 0.5),
+        (9, 0.5),
+        (11, 0.5),
+        (12, 0.5),
+        (13, 0.5),
+        (14, 0.5),
+        (15, 0.5),
+        (16, 0.5),
+        (17, 0.5),
+        (20, 0.5),
+        (21, 0.5),
+        (22, 0.5),
+    ] {
+        set(&mut s, 0, j, v);
+    }
+    set_param(&mut s, 0x2c1, 0.5);
+    set_param(&mut s, 0x2c3, 1.0);
+    for b in 0..8 {
+        set_param(&mut s, 0x2c4 + b, 0.5);
+    }
+    set_param(&mut s, 0x2cc, 1.0);
+    set_param(&mut s, 0x2cd, 0.5);
+    set_param(&mut s, 0x2ce, 0.5);
+    s
+}
+
+#[test]
+fn drumaxxrender_matches_cpp_byte_for_byte() {
+    let r = root();
+    let Some(cpp) = compile(
+        "drumaxxrender",
+        vec![
+            "-std=c++20".into(), inc(&r, "src"),
+            r.join("tools/drumaxxrender.cpp").display().to_string(),
+            r.join("build-cpp/liblynx_core.a").display().to_string(),
+            "-lpthread".into(),
+            "-ldl".into(),
+        ],
+        "build-cpp/liblynx_core.a",
+    ) else {
+        eprintln!("skipped: liblynx_core.a not built");
+        return;
+    };
+    let rust = PathBuf::from(env!("CARGO_BIN_EXE_drumaxxrender"));
+
+    let (cs, ce, cc) = run(&cpp, &[]);
+    let (rs, re, rc) = run(&rust, &[]);
+    assert_eq!((cs, ce, cc), (rs, re, rc));
+    let (cs, ce, cc) = run(&cpp, &["/nonexistent/state.bin", "x.f32", "100", "48000"]);
+    let (rs, re, rc) = run(&rust, &["/nonexistent/state.bin", "x.f32", "100", "48000"]);
+    assert_eq!((cs, ce, cc), (rs, re, rc));
+
+    let state = temp("dxstate.bin");
+    std::fs::write(&state, make_dx_state()).unwrap();
+    for extra in [
+        vec!["note=0,36,1,1,0"],
+        vec!["blk=128", "note=100,36,1,1,1200"],
+        vec!["note=0,36,1,1,.5e1junk"],
+    ] {
+        let (co, ro) = (temp("cpp.f32"), temp("rust.f32"));
+        let mut ca = vec![state.to_str().unwrap(), co.to_str().unwrap(), "4800", "48000"];
+        let mut ra = vec![state.to_str().unwrap(), ro.to_str().unwrap(), "4800", "48000"];
         ca.extend_from_slice(&extra);
         ra.extend_from_slice(&extra);
         let (cs, ce, cc) = run(&cpp, &ca);

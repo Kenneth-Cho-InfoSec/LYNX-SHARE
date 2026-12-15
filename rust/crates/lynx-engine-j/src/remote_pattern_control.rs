@@ -162,4 +162,44 @@ mod tests {
             "invalid"
         );
     }
+
+    // RemotePatternControl.cpp: a no-op set does not commit, clone stages a copy, and the
+    // parser rejects malformed names, lengths and indices before the commit fence.
+    #[test]
+    fn set_noop_clone_and_parser_rejects() {
+        let mut host = TestHost::new();
+        let length = host.song.patterns[0].set_length();
+        let stamp = host.stamp;
+        let noop = host.guarded(
+            "pattern.set",
+            &format!(r#"{{"args":{{"index":0,"name":"Lead","lengthTicks":{length}}}}}"#),
+        );
+        let result = dispatch_remote_pattern(&mut host, "pattern.set", &noop, &|| false).unwrap();
+        assert_eq!(result.get("changed").and_then(Json::as_bool), Some(false));
+        assert_eq!(host.stamp, stamp);
+
+        let clone = host.guarded("pattern.clone", r#"{"args":{"index":0,"name":"Copy"}}"#);
+        let result = dispatch_remote_pattern(&mut host, "pattern.clone", &clone, &|| false).unwrap();
+        assert_eq!(result.get("changed").and_then(Json::as_bool), Some(true));
+        assert_eq!(host.song.patterns.len(), 2);
+        assert_eq!(host.song.patterns[1].name, "Copy");
+
+        for bad in [
+            r#"{"index":3,"name":"X"}"#.to_owned(),
+            r#"{"index":0,"name":"   "}"#.to_owned(),
+            format!(r#"{{"index":0,"name":"{}"}}"#, "x".repeat(257)),
+            r#"{"index":0,"name":"bad\u0001"}"#.to_owned(),
+            r#"{"index":0,"name":5}"#.to_owned(),
+            r#"{"index":0,"lengthTicks":-1}"#.to_owned(),
+            r#"{"index":0,"lengthTicks":1.5}"#.to_owned(),
+            r#"{"index":0,"future":1}"#.to_owned(),
+        ] {
+            let args = host.guarded("pattern.set", &format!(r#"{{"args":{bad}}}"#));
+            assert!(dispatch_remote_pattern(&mut host, "pattern.set", &args, &|| false).is_err(), "{bad}");
+        }
+        let cancelled = host.guarded("pattern.set", r#"{"args":{"index":0,"name":"Other"}}"#);
+        assert!(dispatch_remote_pattern(&mut host, "pattern.set", &cancelled, &|| true).is_err());
+        host.playing = true;
+        assert!(dispatch_remote_pattern(&mut host, "pattern.set", &cancelled, &|| false).is_err());
+    }
 }

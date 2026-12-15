@@ -237,4 +237,88 @@ mod tests {
         assert_eq!(selected_genre(Some(1), &["a".into(), "b".into()], "a"), "b");
         assert_eq!(selected_genre(None, &[], "a"), "a");
     }
+
+    /// `categoriesFor`: the genre's kit in its own order (repeats and all), then every fallback category not
+    /// already there.
+    #[test]
+    fn the_genre_kit_comes_first_then_the_missing_fallbacks() {
+        let kit = vec!["snare".to_string(), "cowbell".to_string(), "snare".to_string()];
+        let list = categories_for(&kit);
+        assert_eq!(&list[..kit.len()], &kit[..]);
+        for c in FALLBACK_CATEGORIES {
+            let wanted = kit.iter().filter(|k| k.as_str() == c).count() + usize::from(!kit.iter().any(|k| k == c));
+            assert_eq!(list.iter().filter(|x| x.as_str() == c).count(), wanted, "{c}");
+        }
+        assert!(list.iter().all(|c| kit.contains(c) || FALLBACK_CATEGORIES.contains(&c.as_str())));
+        for c in FALLBACK_CATEGORIES {
+            assert!(!category_label(c).is_empty());
+        }
+        assert_eq!(category_label("mystery"), "mystery");
+    }
+
+    /// `recentPush`: at most `block` paths, no repeats, newest last, empty paths ignored.
+    #[test]
+    fn recent_samples_stay_bounded_unique_and_newest_last() {
+        let mut recent = Vec::new();
+        for p in ["a", "b", "a", "c", "d", "b"] {
+            recent_push(&mut recent, p, 3);
+            assert!(recent.len() <= 3);
+            let mut sorted = recent.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), recent.len());
+        }
+        assert_eq!(recent, vec!["b", "c", "d"]);
+        recent_push(&mut recent, "", 3);
+        assert_eq!(recent, vec!["b", "c", "d"]);
+        recent_push(&mut recent, "e", 1);
+        assert_eq!(recent, vec!["e"]);
+        recent_push(&mut recent, "f", 0);
+        assert!(recent.is_empty());
+    }
+
+    /// The selection rules: the dice takes the selected ones among the loop's, else all of them; a replace of
+    /// several channels leaves the locked ones; a job needs a channel whose pattern exists.
+    #[test]
+    fn selections_stay_inside_the_loop_and_respect_locks() {
+        let mut song = loop_song();
+        let p = current_loop_pattern(&song);
+        assert_eq!(dice_selection(&[0, 1], &[1, 9]), vec![1]);
+        assert_eq!(dice_selection(&[0, 1], &[9]), vec![0, 1]);
+        assert_eq!(dice_selection(&[], &[1]), Vec::<i32>::new());
+
+        assert_eq!(replace_candidates(&song, &[1, 0], true), vec![0]);
+        assert_eq!(replace_candidates(&song, &[1, 0], false), vec![1, 0]);
+        // a channel of no loop, or none at all, is never touched
+        song.channels.edit()[2].loop_starter_pattern = -1;
+        assert_eq!(replace_candidates(&song, &[2, -1, 99], false), Vec::<i32>::new());
+
+        assert_eq!(generate_jobs(&song, &[1, 0, 2]).len(), 2);
+        song.channels.edit()[0].loop_starter_pattern = song.patterns.len() as i32;
+        assert!(generate_jobs(&song, &[0]).is_empty());
+        assert!(can_set_category(&song, 1) && !can_set_category(&song, 2));
+        assert_eq!(channels_here(&song, p), vec![1]);
+        assert!(channels_here(&song, -1).is_empty());
+    }
+
+    /// Lookups of a missing channel or pattern give nothing; the panel's height has a two-row floor.
+    #[test]
+    fn missing_channels_and_patterns_and_the_height_floor() {
+        let mut song = loop_song();
+        assert_eq!(genre_of(&song, -1), "");
+        assert_eq!(genre_of(&song, 99), "");
+        song.channels.edit()[0].loop_starter_pattern = 999;
+        assert_eq!(genre_of(&song, 0), "");
+        song.current_pattern = 999;
+        assert_eq!(current_loop_pattern(&song), -1);
+        song.current_pattern = 0;
+        if song.patterns[0].loop_starter_genre.is_empty() {
+            assert_eq!(current_loop_pattern(&song), -1);
+        }
+
+        assert_eq!(ideal_height(0), ideal_height(1));
+        assert_eq!(ideal_height(1), ideal_height(2));
+        assert_eq!(ideal_height(3), ideal_height(2) + 29);
+        assert_eq!(selected_genre(Some(9), &["a".into()], "d"), "d");
+    }
 }

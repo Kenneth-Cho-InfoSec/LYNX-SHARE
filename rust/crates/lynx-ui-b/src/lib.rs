@@ -6,6 +6,8 @@ pub mod auto_scan_policy;
 pub mod browser;
 pub mod channel_rack;
 pub mod esc_close;
+pub mod folder_drag;
+pub mod folder_edit;
 pub mod geom;
 pub mod hover_readout;
 pub mod knob_wheel;

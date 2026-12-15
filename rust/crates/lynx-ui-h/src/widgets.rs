@@ -488,6 +488,39 @@ mod tests {
     }
 
     #[test]
+    fn precompute_page_odd_width_keeps_juce_integer_remainders() {
+        // PrecomputePanel::resized at an odd width: integer division leaves the last pixels unused.
+        let t = precompute_page(501, 560);
+        assert_eq!(t.get("removeDc").unwrap().rect.w, 238); // (501 - 24) / 2
+        assert_eq!(t.get("swapStereo").unwrap().rect.x, 12 + 238);
+        assert_eq!(t.get("swapStereo").unwrap().rect.w, 239);
+        assert_eq!(t.get("fadeIn").unwrap().rect.w, 119); // 477 / 4
+        assert_eq!(t.get("trim").unwrap().rect.x + t.get("trim").unwrap().rect.w, 12 + 4 * 119); // 1 px unused
+        assert_eq!(t.get("boost").unwrap().rect.w, 95); // 477 / 5
+        assert_eq!(t.get("pogo").unwrap().rect.x + t.get("pogo").unwrap().rect.w, 12 + 5 * 95); // 2 px unused
+        assert_eq!(t.get("reverbType").unwrap().rect.x, 396); // 12 + 4 * 95 + 4
+        assert_eq!(t.get("reverbType").unwrap().rect.w, 89); // 477 - 4 * 95 - 8
+        assert_eq!(t.get("clip").unwrap().rect, Rect::new(396, 464, 89, 24));
+    }
+
+    #[test]
+    fn hit_is_half_open_and_ignores_hidden_or_empty() {
+        // JUCE's Rectangle::contains: the left / top edge is inside, the right / bottom edge is not.
+        let mut t = WidgetTree::new();
+        t.push(Widget::new("under", WidgetKind::Group, Rect::new(0, 0, 10, 10)));
+        t.push(Widget::new("top", WidgetKind::Knob, Rect::new(10, 10, 20, 20)));
+        t.push(Widget::new("empty", WidgetKind::Knob, Rect::new(15, 15, 0, 0)));
+        assert_eq!(t.hit(10, 10).unwrap().id, "top");
+        assert_eq!(t.hit(29, 29).unwrap().id, "top");
+        assert_eq!(t.hit(30, 30), None);
+        assert_eq!(t.hit(9, 9).unwrap().id, "under");
+        assert_eq!(t.hit(15, 15).unwrap().id, "top"); // an empty rectangle never wins
+        t.set_visible("top", false);
+        assert_eq!(t.hit(10, 10), None); // "under" ends at 10, exclusive
+        assert_eq!(t.hit(9, 9).unwrap().id, "under");
+    }
+
+    #[test]
     fn an_audio_clip_hides_the_playback_and_extra_controls() {
         let mut t = WidgetTree::new();
         for id in ["startOffsetKnob", "gain", "modulationButton", "keepOnDisk"] {

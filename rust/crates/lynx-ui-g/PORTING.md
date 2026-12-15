@@ -38,7 +38,7 @@ and `installer::InstallerOs` (the Windows installer calls; `installer::WindowsIn
 implements it under `#[cfg(windows)]`). `download.rs` returns `DownloadAction`s for the host to
 run, and `run_download_stream` runs them over a `ByteStream` directly.
 
-`cargo test -p lynx-ui-g`: 148 passed.
+`cargo test -p lynx-ui-g`: 159 passed.
 
 ## Already ported elsewhere (skipped here)
 

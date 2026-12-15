@@ -1,45 +1,47 @@
 # Porting status
 
-## Audit note (2026-12-14, 17:05Z)
+## Audit note (2026-12-15)
 
 - Ran `rust/scripts/coverage.sh` (from `rust/`):
 
 ```
 area                  files        lines coverage
-src/core         679/1017   330415/489731      67%
+src/core         723/1017   354922/489731      72%
 src/engine        88/149    51036/78937       64%
-src/ui           205/426    170148/487233      34%
+src/ui           207/426    170551/487233      35%
 src/platform      25/25      6324/6324       100%
 src/plugin         8/8       1393/1393       100%
 src/bridge         1/1        145/145        100%
 src/flp            4/4       3534/3534       100%
-TOTAL           1010/1630   562995/1067297      52%
+TOTAL           1056/1630   587905/1067297      55%
 ```
 
-- Totals: 1010/1630 C++ files (62%), 562995/1067297 lines (52%); up from 955/1630 files and 50% lines in the previous note. Unported lines by area: `src/ui` 317085, `src/core` 159316, `src/engine` 27901. `src/bridge` is now 1/1.
+- Totals: 1056/1630 C++ files (65%), 587905/1067297 lines (55%); up from 1010/1630 files and 52% lines in the previous note. (Coverage moved 1023 → 1056 files during these audits — concurrent edits.) Unported lines by area: `src/ui` 316682, `src/core` 134809, `src/engine` 27901.
+- Re-verified 2026-12-15T16:12Z: coverage unchanged (1056/1630 files, 587905/1067297 lines, 55%).
 - Stub audit (grep of `todo!()`, `unimplemented!()`, `panic!("not implemented")`, `TODO`, `FIXME`, `stub` over `crates/**/*.rs|toml|md`): **0 real stubs**. 46 raw marker hits, all prose or test material:
   - `lynx-engine-d` 16: the local variable `stub` in `live_session.rs` entity pruning (not a stub).
   - `lynx-parity` 11: the audit's own detector and its test fixtures (`audit.rs` deliberately contains `todo!()` etc. as scan input).
   - `lynx-core-g` 3, `lynx-ui-d` 2, `lynx-instruments` 2, `lynx-engine-j` 2, `lynx-engine-i` 2, `lynx-editors` 2, `lynx-engine-h` 1, `lynx-dsp-d` 1, `lynx-dsp-c` 1, `lynx-core-j` 1, `lynx-core-i` 1, `lynx-codecs-c` 1: `PORTING.md` prose or comments.
   - A case-insensitive second pass added only false positives: BFS-stack variables named `todo` (`lynx-core-e`), `AdrStatus::Todo` / `Status::Todo` enum values, and parity-audit internals.
-- Compile blockers: workspace is red. Per-crate sweep (`cargo test --no-run -p <crate>`, all 70 workspace members, 17:00-17:05Z): **31 OK, 39 FAIL**. Only 4 crates have errors in their own code; the other 35 fail through dependencies:
-  - `lynx-fx`: `E0689` x2 (`crates/lynx-fx/src/mixsuite.rs:350`).
-  - `lynx-effect-registry`: `E0425` (`crates/lynx-effect-registry/src/lib.rs:3774`, missing `vocoder_param_text`).
-  - `lynx-platform`: `E0308` (`crates/lynx-platform/src/speech_dialog.rs:171`).
-  - `lynx-codecs-b`: `E0308` x2 (`crates/lynx-codecs-b/src/lib.rs:456`).
-- Caveat: another session is editing `rust/crates` and `Cargo.toml` concurrently (member count moved 69 → 70 during this audit, `lynx-downgrade` added). An earlier sweep 30 minutes before this one gave 49 OK / 20 FAIL with a different root set (`lynx-tools`, `lynx-engine-host`, `lynx-dsp-b`, `lynx-physmod`, `lynx-ui-d`, `lynx-ui-o`, `lynx-core-f`, `lynx-engine-h`, `lynx-dsp-d`, `lynx-plugin-d`, ...). Treat any blocker list as a snapshot and re-run before acting.
-- Next 10 highest-value unported targets (unported C++ by line count, excluding pure data tables such as `src/ui/i18n/*.h` and `LogoData.h`):
-  1. `src/ui/PlaylistComponent.cpp` (20036 lines)
-  2. `src/ui/PianoRollComponent.cpp` (9244)
-  3. `src/core/RackRenderer.cpp` (9236)
-  4. `src/ui/BrowserComponent.cpp` (8218)
-  5. `src/core/Harmor.cpp` (7134)
-  6. `src/core/SytrusEngine.cpp` (5723)
-  7. `src/ui/ChannelRackComponent.cpp` (5360)
-  8. `src/core/WavetableSynth.cpp` (4617)
-  9. `src/ui/ClipGridComponent.cpp` (4484)
-  10. `src/core/Ogun.cpp` (4469)
-  Runners-up: `src/ui/SlicexEditor.cpp` (4170), `src/core/EchoSuite.cpp` (4153), `src/ui/Toolbar.cpp` (4135), `src/ui/RackEditor.cpp` (4090), `src/core/LynxVerbs.cpp` (3930).
+- Known failing tests (synctest logs 2026-12-15 15:27-15:28Z: 2648 passed, 9 failed; since-fixed entries pruned as they are verified). Seven since fixed 2026-12-15 and excluded: `lynx-core-j` `video_tracks::tests::wav_cache_decisions_property`; `lynx-dsp-f` `property_tests::drumaxx::channel_laws`; `lynx-tools` `modrender_matches_cpp_modrender` (full suite green); `lynx-fx` `pocket_super_saw::tests::engine_slide_modwheel_bend_and_porta` (100 passed); `lynx-instruments` both `wired_synth_*` tests (27 passed, C++ oracle assertions); `lynx-editors` `gms_mobile::tests::property_transpose_law_matches_pitch` (**re-verified 2026-12-15T15:42Z**: `test gms_mobile::tests::property_transpose_law_matches_pitch ... ok` / `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.64s`). Remaining **2 unverified** (re-runs 2026-12-15T15:42Z codecs-b-blocked, 15:46-15:47Z dsp-e-blocked after codecs-b went green; retried once each — see Compile note):
+  - `lynx-engine-host` `preview_player::tests::loops_and_applies_browser_volume_and_range_fade` (`crates/lynx-engine-host/src/preview_player.rs:314`): left 0.15 right 0.5 (synctest2).
+  - `lynx-engine-host` `sample_library::tests::wav_decodes_by_extension_and_signature_and_caches` (`crates/lynx-engine-host/src/sample_library.rs:84`): attempt to multiply with overflow (synctest2).
+- Workspace compile state (2026-12-15T16:16:01Z, `TMPDIR=/home/kenneth/.cache/tmp cargo check --workspace`): **FAIL**, 1 crate. `lynx-app` (2 errors, both `crates/lynx-app/src/rack.rs`): E0502 cannot borrow `r` as immutable because it is also borrowed as mutable at :572:44 and :583:52 (mutable borrow from :413 `let c = &mut r.chains[ci];`). Unchanged from 16:15Z. Log: `/home/kenneth/.cache/tmp/cargo-check-audit-161603.txt`. `cargo test --workspace --no-run` not run (workspace not green).
+- Compile note (dated, **stale**, superseded by the workspace check above): direct re-runs 2026-12-15T15:40-15:42Z — `cargo test -p lynx-engine-host` failed to compile twice (retry once): attempt 1 `could not compile lynx-codecs-b (lib) due to 46 previous errors` (E0308 mismatched types, E0425/E0433 `StbError`, E0277); attempt 2 `lynx-codecs-b` 44 errors + `lynx-core` 2 errors (E0599 `assign`, e.g. `crates/lynx-core/src/song/trackstates.rs:303`). No engine-host test ran. Follow-up `cargo check -p lynx-codecs-b` 2026-12-15T15:43Z: still red, now **2 errors** — E0600 `crates/lynx-codecs-b/src/pushdata.rs:605` (cannot apply `!` to `Result<(), StbError>`), E0277 `crates/lynx-codecs-b/src/vorbis.rs:1515` (``?`` couldn't convert `()` to `StbError`); engine-host tests not re-run per gate. Re-checks: 15:44:35Z **1 error** (E0277 `vorbis.rs:1515` only, E0600 fixed); **15:46:17Z `cargo check -p lynx-codecs-b` GREEN** (`Finished dev profile`). Engine-host targeted re-run 15:46-15:47Z then blocked by `lynx-dsp-e`: 2× E0308 `crates/lynx-dsp-e/src/vocodex.rs:3385,3386` (chained assignment), retried once still red — no engine-host test ran. Follow-ups: `cargo check -p lynx-dsp-e` 15:48-15:51Z — `vocodex.rs:3385,3386` E0308s fixed; `cargo check -p lynx-codecs-b` **GREEN 2026-12-15T15:52:38Z** (`Finished dev profile`, 13.00s). Engine-host targeted re-runs 15:53-15:55Z then blocked successively by mid-edit deps: `lynx-engine` 9→4 errors (own check green 15:54:32Z), `lynx-core-g` 4 errors (`gen` keyword/`assign`), `lynx-fx` 2 errors (`cast cannot be followed by a method call`, `crates/lynx-fx/src/pocket_multi_fx.rs:122,127` at 15:55:18Z). Re-checks `cargo check -p lynx-fx` 15:56:15-15:56:56Z unchanged (2 cast errors), then **GREEN 2026-12-15T15:57:44Z** (`Finished dev profile`, 10.26s). Engine-host targeted runs 15:57:44-15:58:38Z blocked by `lynx-core-g`: 2× E0599 `no method named assign for Vec<u8>` at `crates/lynx-core-g/src/soundfont_program.rs:246,250` (retried once, still red; re-checked 15:58:54Z). Engine-host test fixes applied by owning session remain unverified — no engine-host test ran. Re-check `cargo check -p lynx-core-g` 2026-12-15T15:59:57Z: red via dependency `lynx-dsp` — `could not compile lynx-dsp (lib) due to 18 previous errors`, all in `crates/lynx-dsp/src/fruity_delay_bank.rs` (E0499 ×15, E0502 ×2, E0308 at 617); core-g's own soundfont errors not reached. Chain re-check: `cargo check -p lynx-dsp` **GREEN 2026-12-15T16:01:39Z** (35.96s); `cargo check -p lynx-core-g` 16:02:00Z blocked by `lynx-engine` — 4 errors, all `crates/lynx-engine/src/rack_render.rs` (E0428 :3926, E0433 :2010, E0308 :2029, E0004 :2046). Chain re-check: `cargo check -p lynx-engine` **GREEN 2026-12-15T16:02:50Z** (2.95s); `cargo check -p lynx-core-g` 16:02:51Z red on its own errors — 2× E0599 `assign` at `crates/lynx-core-g/src/soundfont_program.rs:246,250`. Re-checks blocked by dependency `lynx-core`: 16:03:59Z 3 errors (E0583 `crates/lynx-core/src/lib.rs:10`, E0432 `crates/lynx-core/src/extrasdefaults.rs:12`, E0308 `extrasdefaults.rs:165`); **16:05:12-16:06:00Z 2 errors** (E0308 fixed; E0583 + E0432 unchanged); **16:07:39Z 1 error** (E0583 fixed; E0432 `extrasdefaults.rs:12` remained), then `cargo check -p lynx-core` **GREEN 2026-12-15T16:09:14Z** (31.27s); `cargo check -p lynx-core-g` 16:09:44Z blocked by `lynx-core-d` — E0277 `[f64]` indexed by `i32` at `crates/lynx-core-d/src/newtone.rs:925:15` (1 error). Tests not run (gate). Core-g own status not reached. Tests not run (gate). Earlier `/home/kenneth/.cache/tmp/fulltest-sweep.txt` (15:37Z) showed only a `lynx-dsp` syntax error and no test-result lines. Workspace state unverified until a fresh run.
+- Superseded: the 2026-12-14 per-crate `cargo test --no-run` sweep (**31 OK, 39 FAIL**; roots `lynx-fx` E0689 `mixsuite.rs:350`, `lynx-effect-registry` E0425 `lib.rs:3774`, `lynx-platform` E0308 `speech_dialog.rs:171`, `lynx-codecs-b` E0308 x2 `lib.rs:456`) — none of those errors appear in the 2026-12-15 logs.
+- Caveat: another session is editing `rust/crates` concurrently (coverage moved 1023 → 1056 files during these audits). Treat any blocker/failure list as a snapshot and re-run before acting.
+- Next 10 highest-value unported targets (2026-12-15; unported C++ by line count, excluding pure data tables such as `src/ui/i18n/*.h`, `LogoData.h`, `JsfxPackData.h`; `PlaylistComponent.cpp` and `Harmor.cpp` are now ported):
+  1. `src/ui/PianoRollComponent.cpp` (9244)
+  2. `src/core/RackRenderer.cpp` (9236)
+  3. `src/ui/BrowserComponent.cpp` (8218)
+  4. `src/core/SytrusEngine.cpp` (5723)
+  5. `src/ui/ChannelRackComponent.cpp` (5360)
+  6. `src/core/WavetableSynth.cpp` (4617)
+  7. `src/ui/ClipGridComponent.cpp` (4484)
+  8. `src/ui/SlicexEditor.cpp` (4170)
+  9. `src/core/EchoSuite.cpp` (4153)
+  10. `src/ui/Toolbar.cpp` (4135)
+  Runners-up: `src/ui/RackEditor.cpp` (4090), `src/core/LynxVerbs.cpp` (3930), `src/ui/SimpleDock.cpp` (3860), `src/ui/VisualEditors.cpp` (3822), `src/ui/NewtoneEditor.cpp` (3481). (`Ogun.cpp` now ported.)
 
 ## lynx-formats
 

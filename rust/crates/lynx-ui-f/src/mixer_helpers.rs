@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(latency_value_in_unit(&t, 0, 48000.0, 120.0), "10.00");
         assert_eq!(latency_value_in_unit(&t, 1, 48000.0, 120.0), "480");
         assert_eq!(latency_value_in_unit(&t, 2, 48000.0, 120.0), "0.020000");
-        assert_eq!(latency_value_in_unit(&t, 7, 48000.0, 0.0), "0.020000"); // beats; bpm clamped to 1
+        assert_eq!(latency_value_in_unit(&t, 7, 48000.0, 0.0), "0.000167"); // beats; bpm clamped to 1
         assert_eq!(latency_unit_label(0), "Latency (ms)");
         assert_eq!(latency_unit_label(9), "Latency (beats)");
         assert_eq!(latency_ms_from_unit_value(10.0, 0, 48000.0, 120.0), 10.0);

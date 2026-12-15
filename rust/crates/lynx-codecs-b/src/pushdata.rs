@@ -22,6 +22,67 @@ use crate::ogg::{PageAttempt, PageReader, Packet, StreamState};
 use crate::vorbis::Vorbis;
 use crate::{Decoded, VorbisComment};
 
+/// stb_vorbis error codes (`enum STBVorbisError` in `stb_vorbis.c`),
+/// reported by `get_error` on both decoders. Values are the C enum's.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum StbError {
+    #[default]
+    NoError = 0,
+    NeedMoreData = 1,
+    InvalidApiMixing = 2,
+    OutOfMem = 3,
+    FeatureNotSupported = 4,
+    TooManyChannels = 5,
+    FileOpenFailure = 6,
+    SeekWithoutLength = 7,
+    UnexpectedEof = 10,
+    SeekInvalid = 11,
+    InvalidSetup = 20,
+    InvalidStream = 21,
+    MissingCapturePattern = 30,
+    InvalidStreamStructureVersion = 31,
+    ContinuedPacketFlagInvalid = 32,
+    IncorrectStreamSerialNumber = 33,
+    InvalidFirstPage = 34,
+    BadPacketType = 35,
+    CantFindLastPage = 36,
+    SeekFailed = 37,
+    OggSkeletonNotSupported = 38,
+}
+
+impl StbError {
+    /// The C enum value (`stb_vorbis_get_error`'s return).
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Byte offset just past the third (setup) packet in `bytes`, scanning
+/// pages/packets over the slice — stb open_pushdata's `data_used`.
+fn setup_packet_end(bytes: &[u8]) -> Option<usize> {
+    let mut reader = PageReader::new(bytes);
+    let page = reader.next_page()?;
+    let mut stream = StreamState::new(page.serial);
+    stream.pagein(&page);
+    let mut packets = 0;
+    loop {
+        match stream.packetout() {
+            Some(Packet::Data(_, _)) => {
+                packets += 1;
+                if packets == 3 {
+                    return Some(stream.last_packet_end());
+                }
+            }
+            Some(Packet::Hole) => return None,
+            None => match reader.next_page() {
+                Some(p) => stream.pagein(&p),
+                None => return None,
+            },
+        }
+    }
+}
+
 /// One decoded audio packet's samples, planar (one vec per channel).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PushFrame {
@@ -46,6 +107,15 @@ pub struct PushInfo {
     pub bitrate_upper: i32,
     pub bitrate_nominal: i32,
     pub bitrate_lower: i32,
+    /// stb `stb_vorbis_get_info`'s `max_frame_size` (`blocksize_1 >> 1`):
+    /// the most samples one frame can deliver per channel.
+    pub max_frame_size: usize,
+    /// stb `get_info`'s `temp_memory_required`: the pure formula over the
+    /// setup data (see `Vorbis::temp_memory_required`). stb's
+    /// `setup_memory_required` / `setup_temp_memory_required` are not
+    /// ported — they sum stb's C allocation sizes, which size a
+    /// caller-supplied stb alloc buffer this safe-Rust port never needs.
+    pub temp_memory_required: usize,
     pub comment: VorbisComment,
 }
 
@@ -64,6 +134,15 @@ pub struct PushDecoder {
     // Cursor for the samples-spanning short reader.
     pending: Option<Vec<Vec<f32>>>,
     pending_pos: usize,
+    // Frame decoded by open_pushdata's header drive, handed back first.
+    queued: Option<PushFrame>,
+    // stb_vorbis_get_sample_offset state: samples delivered since the
+    // current link's setup (or the last flush), valid once the first audio
+    // frame of the link has been delivered.
+    delivered: u64,
+    offset_valid: bool,
+    // Last stb error (stb_vorbis_get_error): set on header failure.
+    error: StbError,
 }
 
 impl Default for PushDecoder {
@@ -86,6 +165,57 @@ impl PushDecoder {
             eof: false,
             pending: None,
             pending_pos: 0,
+            queued: None,
+            delivered: 0,
+            offset_valid: false,
+            error: StbError::NoError,
+        }
+    }
+
+    /// stb_vorbis_open_pushdata over an initial block: parses the three
+    /// header packets out of `bytes` and returns the decoder plus the
+    /// consumed count — the byte offset just past the setup packet
+    /// (`f->stream - data` in stb). The decoder keeps a buffered copy of
+    /// the whole block (this port's push adaptation), so bytes past the
+    /// consumed count are already queued for `decode_frame`.
+    ///
+    /// Errors mirror stb's `*error` out-param: `NeedMoreData` when the
+    /// block ends before the headers complete (stb's contract: re-present
+    /// a larger block from the start — here, just call again with more),
+    /// otherwise the header packet's stb code (`InvalidFirstPage`,
+    /// `TooManyChannels`, `InvalidSetup`, `InvalidStream` for a hole).
+    /// A 3–16 channel stream sets up in stb but is refused by this
+    /// port's mono/stereo surface, reported as `TooManyChannels`.
+    pub fn open_pushdata(bytes: &[u8]) -> Result<(Self, usize), StbError> {
+        let mut dec = Self::new();
+        dec.push(bytes);
+        loop {
+            if dec.done {
+                return Err(if dec.error == StbError::NoError {
+                    StbError::TooManyChannels
+                } else {
+                    dec.error
+                });
+            }
+            if dec.have_setup {
+                let consumed = setup_packet_end(bytes).unwrap_or(bytes.len());
+                return Ok((dec, consumed));
+            }
+            let (consumed, frame) = dec.decode_frame();
+            if dec.have_setup && !dec.done {
+                // decode_frame ran past the setup packet into the first
+                // audio packet; stb's open stops at setup, so hand that
+                // frame back as the first decode_frame result.
+                dec.queued = frame;
+                let consumed = setup_packet_end(bytes).unwrap_or(bytes.len());
+                return Ok((dec, consumed));
+            }
+            if dec.done {
+                continue;
+            }
+            if consumed == 0 {
+                return Err(StbError::NeedMoreData);
+            }
         }
     }
 
@@ -105,9 +235,35 @@ impl PushDecoder {
         self.done
     }
 
+    /// stb_vorbis_get_error: the last error, clearing it. Header failures
+    /// set it (id/comment/setup packet codes); needing more data in push
+    /// mode is not an error here, mirroring pushdata resync.
+    pub fn get_error(&mut self) -> StbError {
+        std::mem::replace(&mut self.error, StbError::NoError)
+    }
+
     /// Stream info, once the first link's headers are parsed.
     pub fn info(&self) -> Option<&PushInfo> {
         self.first_info.as_ref()
+    }
+
+    /// stb_vorbis_get_sample_offset (push mode): samples delivered by
+    /// `decode_frame` since the current link's setup (or the last
+    /// `flush`), or `None` while unknown — before the first audio frame
+    /// and after a flush, until the resynced stream delivers again.
+    /// One adaptation: stb re-anchors at absolute granule positions after
+    /// a flush; here delivery counts restart at the flush.
+    pub fn sample_offset(&self) -> Option<i64> {
+        if self.offset_valid {
+            Some(self.delivered as i64)
+        } else {
+            None
+        }
+    }
+
+    /// stb_vorbis_get_file_offset in push mode: always 0.
+    pub fn file_offset(&self) -> usize {
+        0
     }
 
     /// Signal end of input: an incomplete trailing page is dropped rather
@@ -125,6 +281,9 @@ impl PushDecoder {
         self.stream = None;
         self.pending = None;
         self.pending_pos = 0;
+        self.queued = None;
+        self.delivered = 0;
+        self.offset_valid = false;
         self.done = false;
         if self.have_setup {
             if let Some(dec) = &mut self.dec {
@@ -175,6 +334,9 @@ impl PushDecoder {
     /// with 0 samples is returned for the first packet of a link, mirroring
     /// stb's always-empty first pushdata frame.
     pub fn decode_frame(&mut self) -> (usize, Option<PushFrame>) {
+        if let Some(f) = self.queued.take() {
+            return (0, Some(f));
+        }
         let mut consumed = 0usize;
         loop {
             if self.done {
@@ -191,6 +353,7 @@ impl PushDecoder {
             match packet {
                 Some(Packet::Hole) => {
                     if self.headers_read < 3 {
+                        self.error = StbError::InvalidStream;
                         self.done = true;
                         return (consumed, None);
                     }
@@ -207,7 +370,8 @@ impl PushDecoder {
                             1 => dec.read_comment_header(&pkt),
                             _ => dec.read_setup_header(&pkt),
                         };
-                        if r.is_err() {
+                        if let Err(e) = r {
+                            self.error = e;
                             self.done = true;
                             return (consumed, None);
                         }
@@ -223,6 +387,9 @@ impl PushDecoder {
                                 self.done = true;
                                 return (consumed, None);
                             }
+                            // A new link restarts sample delivery.
+                            self.delivered = 0;
+                            self.offset_valid = false;
                             if self.first_channels.is_none() {
                                 self.first_channels = Some(channels);
                                 self.first_info = Some(PushInfo {
@@ -231,6 +398,8 @@ impl PushDecoder {
                                     bitrate_upper: dec.bitrate_upper,
                                     bitrate_nominal: dec.bitrate_nominal,
                                     bitrate_lower: dec.bitrate_lower,
+                                    max_frame_size: dec.max_frame_size(),
+                                    temp_memory_required: dec.temp_memory_required(),
                                     comment: dec.comment.clone(),
                                 });
                             }
@@ -253,6 +422,8 @@ impl PushDecoder {
                                 .expect("dec")
                                 .read_samples(left, produced, &mut data);
                         }
+                        self.delivered = self.delivered.saturating_add(produced as u64);
+                        self.offset_valid = true;
                         return (consumed, Some(PushFrame { data }));
                     }
                     // Undecodable packet: skipped, as `decode` skips it.
@@ -526,20 +697,31 @@ pub struct PullDecoder {
     frame_idx: usize,
     pos_in_frame: usize,
     next_sample: u64,
+    error: StbError,
+    // stb_vorbis_get_file_offset state: byte offset (section-relative)
+    // just past the last packet the cursor has consumed; see file_offset.
+    frame_offsets: Vec<usize>,
+    initial_offset: usize,
+    file_offset: usize,
 }
 
-fn decode_first_link_frames(bytes: &[u8]) -> Option<(PushInfo, Vec<PushFrame>)> {
+fn decode_first_link_frames(
+    bytes: &[u8],
+) -> Result<(PushInfo, Vec<PushFrame>, usize, Vec<usize>), StbError> {
     let mut reader = PageReader::new(bytes);
-    let page = reader.next_page()?;
+    let page = reader.next_page().ok_or(StbError::UnexpectedEof)?;
     let mut stream = StreamState::new(page.serial);
     stream.pagein(&page);
     let mut dec = Vorbis::new();
-    if !crate::read_headers(&mut reader, &mut stream, &mut dec) {
-        return None;
-    }
+    crate::read_headers(&mut reader, &mut stream, &mut dec)?;
     let channels = dec.channels();
-    if channels == 0 || channels > 2 {
-        return None;
+    if channels == 0 {
+        return Err(StbError::InvalidFirstPage);
+    }
+    if channels > 2 {
+        // This port's pull surface accepts mono/stereo only (stb's own
+        // limit is 16 channels, enforced in the id-header check).
+        return Err(StbError::TooManyChannels);
     }
     let info = PushInfo {
         sample_rate: dec.sample_rate(),
@@ -547,14 +729,23 @@ fn decode_first_link_frames(bytes: &[u8]) -> Option<(PushInfo, Vec<PushFrame>)> 
         bitrate_upper: dec.bitrate_upper,
         bitrate_nominal: dec.bitrate_nominal,
         bitrate_lower: dec.bitrate_lower,
+        max_frame_size: dec.max_frame_size(),
+        temp_memory_required: dec.temp_memory_required(),
         comment: dec.comment.clone(),
     };
+    let after_headers = reader.position();
     let mut frames = Vec::new();
+    let mut frame_offsets = Vec::new();
+    let mut first_audio_end: Option<usize> = None;
     let mut raw_eos = stream.eos();
     loop {
         loop {
             match stream.packetout() {
                 Some(Packet::Data(pkt, granule)) => {
+                    let pkt_end = stream.last_packet_end();
+                    if first_audio_end.is_none() {
+                        first_audio_end = Some(pkt_end);
+                    }
                     if let Some((len, left, right)) = dec.decode_audio_packet(&pkt) {
                         let (left, produced) =
                             dec.finish_frame(len, left, right, granule, stream.eos());
@@ -562,6 +753,7 @@ fn decode_first_link_frames(bytes: &[u8]) -> Option<(PushInfo, Vec<PushFrame>)> 
                             let mut data = vec![Vec::new(); channels];
                             dec.read_samples(left, produced, &mut data);
                             frames.push(PushFrame { data });
+                            frame_offsets.push(pkt_end);
                         }
                     }
                 }
@@ -580,20 +772,25 @@ fn decode_first_link_frames(bytes: &[u8]) -> Option<(PushInfo, Vec<PushFrame>)> 
             None => break,
         }
     }
-    Some((info, frames))
+    // stb pumps the first audio packet at open, so the initial offset is
+    // just past that packet; a stream with no audio packet keeps the
+    // position after the header pages.
+    let initial_offset = first_audio_end.unwrap_or(after_headers);
+    Ok((info, frames, initial_offset, frame_offsets))
 }
 
 impl PullDecoder {
-    /// stb_vorbis_open_memory over a complete in-memory stream.
-    pub fn open_memory(bytes: &[u8]) -> Option<Self> {
-        let (info, frames) = decode_first_link_frames(bytes)?;
+    /// stb_vorbis_open_memory over a complete in-memory stream, with the
+    /// stb error (`*error` out-param) on failure.
+    pub fn try_open_memory(bytes: &[u8]) -> Result<Self, StbError> {
+        let (info, frames, initial_offset, frame_offsets) = decode_first_link_frames(bytes)?;
         let mut starts = Vec::with_capacity(frames.len());
         let mut total = 0u64;
         for f in &frames {
             starts.push(total);
             total += f.samples() as u64;
         }
-        Some(Self {
+        Ok(Self {
             info,
             frames,
             starts,
@@ -601,18 +798,43 @@ impl PullDecoder {
             frame_idx: 0,
             pos_in_frame: 0,
             next_sample: 0,
+            error: StbError::NoError,
+            frame_offsets,
+            initial_offset,
+            file_offset: initial_offset,
         })
+    }
+
+    /// stb_vorbis_open_memory over a complete in-memory stream.
+    pub fn open_memory(bytes: &[u8]) -> Option<Self> {
+        Self::try_open_memory(bytes).ok()
     }
 
     /// stb_vorbis_open_file_section over a slice: only
     /// `bytes[offset..offset+len]` (clamped to the slice) is the stream;
     /// sample positions are relative to the section start.
     pub fn open_section(bytes: &[u8], offset: usize, len: usize) -> Option<Self> {
+        Self::try_open_section(bytes, offset, len).ok()
+    }
+
+    /// `open_section` with the stb error on failure: an empty or
+    /// out-of-range section is `UnexpectedEof`, as with `try_open_memory`.
+    pub fn try_open_section(
+        bytes: &[u8],
+        offset: usize,
+        len: usize,
+    ) -> Result<Self, StbError> {
         if len == 0 || offset >= bytes.len() {
-            return None;
+            return Err(StbError::UnexpectedEof);
         }
         let end = offset.saturating_add(len).min(bytes.len());
-        Self::open_memory(&bytes[offset..end])
+        Self::try_open_memory(&bytes[offset..end])
+    }
+
+    /// stb_vorbis_get_error: the last error, clearing it. Failed seeks
+    /// (past the stream length) set `SeekInvalid`.
+    pub fn get_error(&mut self) -> StbError {
+        std::mem::replace(&mut self.error, StbError::NoError)
     }
 
     pub fn info(&self) -> &PushInfo {
@@ -643,10 +865,26 @@ impl PullDecoder {
         self.frame_idx >= self.frames.len()
     }
 
+    /// stb_vorbis_get_file_offset (pull mode): byte offset from the start
+    /// of the stream (the section start for `open_section`) just past the
+    /// last packet the cursor consumed. At open that is the first audio
+    /// packet stb pumps; reads advance it frame by frame; `seek_frame`
+    /// leaves it past the pumped previous packet, `seek` past the landed
+    /// frame's packet. In push mode stb returns 0 (see
+    /// [`PushDecoder::file_offset`]).
+    pub fn file_offset(&self) -> usize {
+        self.file_offset
+    }
+
     fn set_end(&mut self) {
         self.frame_idx = self.frames.len();
         self.pos_in_frame = 0;
         self.next_sample = self.total;
+        self.file_offset = self
+            .frame_offsets
+            .last()
+            .copied()
+            .unwrap_or(self.initial_offset);
     }
 
     /// stb_vorbis_seek_frame: position so the next `get_frame_*` returns the
@@ -654,6 +892,7 @@ impl PullDecoder {
     /// at end) when `sample` is past the last sample.
     pub fn seek_frame(&mut self, sample: u64) -> bool {
         if sample >= self.total {
+            self.error = StbError::SeekInvalid;
             self.set_end();
             return false;
         }
@@ -661,6 +900,12 @@ impl PullDecoder {
         self.frame_idx = i;
         self.pos_in_frame = 0;
         self.next_sample = self.starts[i];
+        // stb's coarse seek pumps the previous packet into the window.
+        self.file_offset = if i == 0 {
+            self.initial_offset
+        } else {
+            self.frame_offsets[i - 1]
+        };
         true
     }
 
@@ -668,6 +913,7 @@ impl PullDecoder {
     /// True when `sample <= length`.
     pub fn seek(&mut self, sample: u64) -> bool {
         if sample > self.total {
+            self.error = StbError::SeekInvalid;
             self.set_end();
             return false;
         }
@@ -679,6 +925,8 @@ impl PullDecoder {
         self.frame_idx = i;
         self.pos_in_frame = (sample - self.starts[i]) as usize;
         self.next_sample = sample;
+        // stb's exact seek reads the landed frame through get_frame_*.
+        self.file_offset = self.frame_offsets[i];
         true
     }
 
@@ -695,8 +943,10 @@ impl PullDecoder {
             self.frame_idx += 1;
             self.pos_in_frame = 0;
         }
-        let f = self.frames.get(self.frame_idx)?.clone();
+        let idx = self.frame_idx;
+        let f = self.frames.get(idx)?.clone();
         self.frame_idx += 1;
+        self.file_offset = self.frame_offsets[idx];
         self.next_sample = if self.frame_idx < self.frames.len() {
             self.starts[self.frame_idx]
         } else {
@@ -726,6 +976,7 @@ impl PullDecoder {
             self.pos_in_frame += take;
             taken += take;
             self.next_sample += take as u64;
+            self.file_offset = self.frame_offsets[self.frame_idx];
             if self.pos_in_frame >= frame.samples() {
                 self.frame_idx += 1;
                 self.pos_in_frame = 0;

@@ -2,6 +2,7 @@
 
 pub mod appimage;
 pub mod clap_entry;
+pub mod crash_dispatch;
 pub mod crash_handlers;
 pub mod crash_os;
 pub mod crash_profiler;

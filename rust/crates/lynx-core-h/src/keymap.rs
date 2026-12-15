@@ -1,8 +1,10 @@
-//! Port (defaults-table slice) of `core/KeyMap.{h,cpp}`: the built-in actions with LYNX's default chords
-//! (`makeActions()` in KeyMap.cpp) and `findAction`. The chord types and key codes are the chord part of
-//! KeyMap, already ported in `lynx-platform::keys`; `Context` is defined here (the platform module has
-//! none). Not ported here: the remappable `KeyMap` class (user chords, JSON, platform/shortcut-set moves),
-//! the typing-piano layouts and the F1 shortcut sheet — those stay with their other ports.
+//! Port of `core/KeyMap.{h,cpp}`: the built-in actions with LYNX's default chords (`makeActions()`)
+//! and `findAction`, the remappable `KeyMap` class (user chords, JSON, platform defaults via
+//! `crate::os_keys`, shortcut-set and FL File-key moves, conflicts, function-key bindings) and the
+//! F1 shortcut sheet (`sheet`). The chord types and key codes are the chord part of KeyMap, already
+//! ported in `lynx-platform::keys`; `Context` is defined here (the platform module has none); the
+//! chord text for the screen is `lynx_platform::keytext`. The typing-piano layouts and scan-code
+//! places are in `crate::typing_piano`.
 //!
 //! Each action: stable id, English description (for tr()), its context, its default chords, `while_piano`
 //! (a plain printable key that keeps working while the typing piano is on) and `before_piano` (the focused
@@ -502,3 +504,905 @@ pub fn find_action(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|a| a.id == id)
 }
 
+// --- the remappable KeyMap class (core/KeyMap.{h,cpp}) -----------------------------------------------------
+
+use crate::os_keys;
+use crate::typing_piano;
+use lynx_platform::keytext;
+use lynx_platform::modmap::Os;
+use lynx_platform::os_keys_ui::Platform;
+use lynx_platform::shortcut_manager::{self, ShortcutSet};
+
+pub const FILE_VERSION: i32 = 2; // keys.json's "$keymap" (round 190uk)
+
+pub fn shortcut_set_id(set: ShortcutSet) -> &'static str {
+    shortcut_manager::shortcut_set_id(set)
+}
+
+pub fn shortcut_set_from_id(id: &str) -> ShortcutSet {
+    shortcut_manager::shortcut_set_from_id(id)
+}
+
+pub fn shortcut_set_name(set: ShortcutSet) -> &'static str {
+    shortcut_manager::shortcut_set_name(set)
+}
+
+fn contexts_meet(a: Context, b: Context) -> bool {
+    a == b || a == Context::Global || b == Context::Global
+}
+
+fn context_index(c: Context) -> usize {
+    match c {
+        Context::Global => 0,
+        Context::ChannelRack => 1,
+        Context::PianoRoll => 2,
+        Context::Playlist => 3,
+        Context::Mixer => 4,
+        Context::Browser => 5,
+    }
+}
+
+// tiny JSON reader for {"id": "chord" | ["chord", ...], ...}
+struct Json {
+    chars: Vec<char>,
+    i: usize,
+}
+
+impl Json {
+    fn new(s: &str) -> Self {
+        Self { chars: s.chars().collect(), i: 0 }
+    }
+
+    fn skip(&mut self) {
+        while self.i < self.chars.len() && self.chars[self.i].is_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        self.skip();
+        if self.i < self.chars.len() && self.chars[self.i] == c {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.skip();
+        if self.i >= self.chars.len() || self.chars[self.i] != '"' {
+            return None;
+        }
+        let mut out = String::new();
+        self.i += 1;
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            self.i += 1;
+            if c == '"' {
+                return Some(out);
+            }
+            if c == '\\' && self.i < self.chars.len() {
+                let n = self.chars[self.i];
+                self.i += 1;
+                out.push(match n {
+                    'n' => '\n',
+                    't' => '\t',
+                    other => other,
+                });
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub chord: Chord,
+    pub action_id: String,
+    pub context: Context,
+}
+
+/// The remappable key map: every action's current chords, its platform's defaults, and which
+/// actions the user set himself. `KeyMap::new()` is FL's reference platform (the app sets the
+/// platform it runs on); `with_platform` builds another platform's defaults.
+pub struct KeyMap {
+    plat: Platform,
+    plat_defaults: Vec<Vec<Chord>>, // parallel to ACTIONS: FL's defaults on this platform
+    moved_taken: Vec<Chord>,        // keys moved here for this platform that one of the user's own bindings already uses
+    chords: Vec<Vec<Chord>>,        // parallel to ACTIONS
+    user_set: Vec<bool>,            // parallel to ACTIONS: set by set_chords / load_json (the user's own keys)
+    fl_file: bool,
+    key_set: ShortcutSet,
+    ctrl_n_taken_by_user: bool, // (set by set_fl_file_keys: one of the user's own bindings uses Ctrl+N)
+    loading: bool,
+}
+
+impl KeyMap {
+    pub fn new() -> Self {
+        Self::with_platform(Platform::fl_reference())
+    }
+
+    pub fn with_platform(p: Platform) -> Self {
+        let all: Vec<(&str, Context, &[Chord])> = ACTIONS.iter().map(|a| (a.id, a.context, a.defaults)).collect();
+        let plat_defaults = os_keys::platform_defaults(&all, p);
+        let mut map = Self {
+            plat: p,
+            plat_defaults,
+            moved_taken: Vec::new(),
+            chords: Vec::new(),
+            user_set: Vec::new(),
+            fl_file: false,
+            key_set: ShortcutSet::Fl,
+            ctrl_n_taken_by_user: false,
+            loading: false,
+        };
+        map.reset_to_defaults();
+        map
+    }
+
+    pub fn platform(&self) -> Platform {
+        self.plat
+    }
+
+    fn index_of(&self, action_id: &str) -> Option<usize> {
+        ACTIONS.iter().position(|a| a.id == action_id)
+    }
+
+    pub fn reset_to_defaults(&mut self) {
+        self.ctrl_n_taken_by_user = false;
+        self.moved_taken.clear();
+        self.user_set = vec![false; ACTIONS.len()];
+        self.chords = (0..ACTIONS.len()).map(|i| self.default_chords(i)).collect();
+    }
+
+    // Round 190uk: a key this platform moved to an action that one of the user's own bindings already
+    // uses in a place that meets the action's stays the user's: the action's default goes without it.
+    fn refresh_moved(&mut self) {
+        let mut taken: Vec<Chord> = Vec::new();
+        for i in 0..ACTIONS.len() {
+            for &c in &self.plat_defaults[i] {
+                if ACTIONS[i].defaults.contains(&c) {
+                    continue;
+                }
+                for u in 0..ACTIONS.len() {
+                    if u != i
+                        && self.user_set[u]
+                        && contexts_meet(ACTIONS[u].context, ACTIONS[i].context)
+                        && self.chords[u].contains(&c)
+                        && !taken.contains(&c)
+                    {
+                        taken.push(c);
+                    }
+                }
+            }
+        }
+        if taken == self.moved_taken {
+            return;
+        }
+        let at_default: Vec<bool> = (0..ACTIONS.len())
+            .map(|i| !self.user_set[i] && self.chords[i] == self.default_chords(i))
+            .collect();
+        self.moved_taken = taken;
+        for i in 0..ACTIONS.len() {
+            if at_default[i] {
+                self.chords[i] = self.default_chords(i);
+            }
+        }
+    }
+
+    /// A key of the user's own (not a default) on any action, in any place.
+    pub fn user_binds(&self, c: &Chord) -> bool {
+        if !c.is_valid() {
+            return false;
+        }
+        (0..ACTIONS.len()).any(|i| {
+            self.user_set[i] && self.chords[i].contains(c) && !self.default_chords(i).contains(c)
+        })
+    }
+
+    pub fn fl_new_project_chords() -> Vec<Chord> {
+        Vec::new() // FL 2026's File › New has no key of its own (live check, round 190rs)
+    }
+
+    /// The default chords of an action under the current layout's rule (the Shortcut manager's "Reset to default").
+    pub fn defaults_for(&self, action_id: &str) -> Vec<Chord> {
+        self.index_of(action_id).map(|i| self.default_chords(i)).unwrap_or_default()
+    }
+
+    fn fl_default_chords(&self, index: usize) -> Vec<Chord> {
+        let a = &ACTIONS[index];
+        let mut base: Vec<Chord> = self.plat_defaults[index]
+            .iter()
+            .filter(|c| !(self.moved_taken.contains(c) && !a.defaults.contains(c)))
+            .copied()
+            .collect();
+        if !self.fl_file {
+            return base;
+        }
+        if a.id == "file.new" {
+            return Self::fl_new_project_chords();
+        }
+        if a.id == "file.saveNewVersion" && !self.ctrl_n_taken_by_user {
+            base.insert(0, Chord::new('N' as i32, keys::CTRL));
+        }
+        base
+    }
+
+    // The "Live / Reaper style" set's moves over FL's defaults (issue #412, round 190vq).
+    fn default_chords(&self, index: usize) -> Vec<Chord> {
+        let mut out = self.fl_default_chords(index);
+        if self.key_set != ShortcutSet::LiveReaper {
+            return out;
+        }
+        let ctrl_d = Chord::new('D' as i32, keys::CTRL);
+        let ctrl_b = Chord::new('B' as i32, keys::CTRL);
+        match ACTIONS[index].id {
+            "pianoRoll.duplicate" | "playlist.duplicate" => {
+                if out.contains(&ctrl_b) && !out.contains(&ctrl_d) {
+                    out.insert(0, ctrl_d); // (Ctrl+D first: the menus and the F1 sheet show it; Ctrl+B still works)
+                }
+            }
+            "pianoRoll.deselect" | "playlist.deselect" => {
+                for c in &mut out {
+                    if *c == ctrl_d {
+                        *c = Chord::new('A' as i32, keys::CTRL | keys::SHIFT);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn set_shortcut_set(&mut self, set: ShortcutSet) {
+        if set == self.key_set {
+            return;
+        }
+        let at_default: Vec<bool> = (0..ACTIONS.len())
+            .map(|i| !self.user_set[i] && self.chords[i] == self.default_chords(i))
+            .collect();
+        self.key_set = set;
+        for i in 0..ACTIONS.len() {
+            if at_default[i] {
+                self.chords[i] = self.default_chords(i);
+            }
+        }
+    }
+
+    pub fn shortcut_set(&self) -> ShortcutSet {
+        self.key_set
+    }
+
+    pub fn fl_file_keys(&self) -> bool {
+        self.fl_file
+    }
+
+    // Round 190rs: in the Pattern layout (FL's) the defaults follow FL: Save new version gets Ctrl+N
+    // (and keeps Ctrl+Alt+S) and New project takes fl_new_project_chords(). Only the actions still at
+    // their defaults move; a key the user set himself stays, and Save new version doesn't take Ctrl+N
+    // while one of the user's own bindings uses it.
+    pub fn set_fl_file_keys(&mut self, on: bool) {
+        if on == self.fl_file {
+            return;
+        }
+        let at_default: Vec<bool> = (0..ACTIONS.len())
+            .map(|i| !self.user_set[i] && self.chords[i] == self.default_chords(i))
+            .collect();
+        self.fl_file = on;
+        let ctrl_n = Chord::new('N' as i32, keys::CTRL);
+        self.ctrl_n_taken_by_user =
+            (0..ACTIONS.len()).any(|i| !at_default[i] && self.chords[i].contains(&ctrl_n));
+        for i in 0..ACTIONS.len() {
+            if at_default[i] {
+                self.chords[i] = self.default_chords(i);
+            }
+        }
+    }
+
+    /// True when the chord plays a note (piano on, unmodified, mapped key).
+    pub fn plays_note(c: &Chord, typing_piano: bool) -> bool {
+        typing_piano
+            && (c.mods & (keys::CTRL | keys::ALT | keys::SHIFT)) == 0
+            && typing_piano::typing_piano_note(c.key, typing_piano::DEFAULT_OCTAVE, 0) >= 0
+    }
+
+    fn find_before_piano_str(&self, c: &Chord, focus: Context) -> String {
+        if focus == Context::Global {
+            return String::new();
+        }
+        for (i, a) in ACTIONS.iter().enumerate() {
+            if a.before_piano && a.context == focus && self.chords[i].contains(c) {
+                return a.id.to_string();
+            }
+        }
+        String::new()
+    }
+
+    /// The action triggered by `c` with `focus` focused; "" for none. `typing_piano`: the piano is on.
+    pub fn find(&self, c: &Chord, focus: Context, typing_piano: bool) -> String {
+        if !c.is_valid() {
+            return String::new();
+        }
+        if typing_piano {
+            let first = self.find_before_piano_str(c, focus);
+            if !first.is_empty() {
+                return first;
+            }
+        }
+        if Self::plays_note(c, typing_piano) {
+            return String::new();
+        }
+        let plain_printable = c.is_printable() && (c.mods & (keys::CTRL | keys::ALT)) == 0;
+        let mut global_match: Option<&str> = None;
+        for (i, a) in ACTIONS.iter().enumerate() {
+            if a.context != Context::Global && a.context != focus {
+                continue;
+            }
+            if !self.chords[i].contains(c) {
+                continue;
+            }
+            if typing_piano && plain_printable && !a.while_piano {
+                continue;
+            }
+            if a.context == focus && focus != Context::Global {
+                return a.id.to_string(); // the focused panel wins
+            }
+            if global_match.is_none() {
+                global_match = Some(a.id);
+            }
+        }
+        global_match.unwrap_or("").to_string()
+    }
+
+    /// Like find(), but only an action the user gave `c` himself (not one of its default keys).
+    pub fn find_user_bound(&self, c: &Chord, focus: Context, typing_piano: bool) -> String {
+        if !c.is_valid() {
+            return String::new();
+        }
+        if typing_piano && !self.find_before_piano_str(c, focus).is_empty() {
+            return String::new(); // (round 190so: find() gives it to the panel before the typing piano)
+        }
+        if Self::plays_note(c, typing_piano) {
+            return String::new();
+        }
+        let plain_printable = c.is_printable() && (c.mods & (keys::CTRL | keys::ALT)) == 0;
+        let mut global_match: Option<&str> = None;
+        for (i, a) in ACTIONS.iter().enumerate() {
+            let defaults = self.default_chords(i);
+            if (a.context != Context::Global && a.context != focus) || self.chords[i] == defaults {
+                continue;
+            }
+            if !self.chords[i].contains(c) || defaults.contains(c) {
+                continue; // (a default key keeps its usual priority)
+            }
+            if typing_piano && plain_printable && !a.while_piano {
+                continue;
+            }
+            if a.context == focus && focus != Context::Global {
+                return a.id.to_string();
+            }
+            if global_match.is_none() {
+                global_match = Some(a.id);
+            }
+        }
+        global_match.unwrap_or("").to_string()
+    }
+
+    /// The focused panel's action marked beforePiano that has `c` ("" = none).
+    pub fn find_before_piano(&self, c: &Chord, focus: Context) -> String {
+        self.find_before_piano_str(c, focus)
+    }
+
+    /// While the typing keyboard is on, Alt + a tool's letter picks the tool in the Playlist and the
+    /// Piano roll, unless that Alt key has a job there. Off, Alt + the letter does nothing.
+    pub fn find_tool_with_alt(&self, c: &Chord, focus: Context, typing_piano: bool) -> String {
+        if !typing_piano
+            || (c.mods & (keys::CTRL | keys::SHIFT | keys::ALT)) != keys::ALT
+            || !('A' as i32..='Z' as i32).contains(&c.key)
+            || !self.find(c, focus, typing_piano).is_empty()
+        {
+            return String::new();
+        }
+        let plain = Chord::new(c.key, keys::NONE);
+        let id = self.find(&plain, focus, false);
+        if id.starts_with("playlist.tool.") || id.starts_with("pianoRoll.tool.") {
+            id
+        } else {
+            String::new()
+        }
+    }
+
+    /// A key a secondary window did not use: the global action it runs there, or "".
+    pub fn find_from_secondary_window(&self, c: &Chord, typing_into_text: bool, typing_piano: bool) -> String {
+        if !c.is_valid() || c.key == key::ESCAPE {
+            return String::new(); // (Esc closes the window)
+        }
+        let editing_key = c.is_printable()
+            || c.key == key::SPACE
+            || c.key == key::ENTER
+            || c.key == key::TAB
+            || c.key == key::BACKSPACE
+            || c.key == key::DEL
+            || c.key == key::INSERT
+            || (c.key >= key::UP && c.key <= key::END);
+        if typing_into_text && editing_key && (c.mods & (keys::CTRL | keys::ALT)) == 0 {
+            return String::new();
+        }
+        let own = self.find_user_bound(c, Context::Global, typing_piano);
+        if !own.is_empty() {
+            return own;
+        }
+        self.find(c, Context::Global, typing_piano)
+    }
+
+    /// A key the typing piano takes plays its note from a secondary window too, unless a focused text field keeps it.
+    pub fn secondary_window_plays_note(piano_takes: bool, typing_into_text: bool) -> bool {
+        piano_takes && !typing_into_text
+    }
+
+    /// The actions of the other places bound to `c` too.
+    pub fn shadowed_by(&self, c: &Chord, action_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(owner) = find_action(action_id) else {
+            return out;
+        };
+        if !c.is_valid() {
+            return out;
+        }
+        for (i, a) in ACTIONS.iter().enumerate() {
+            if action_id == a.id || a.context == owner.context {
+                continue;
+            }
+            if owner.context != Context::Global && a.context != Context::Global {
+                continue; // two different panels never meet
+            }
+            if self.chords[i].contains(c) {
+                out.push(a.id.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn chords_for(&self, action_id: &str) -> &[Chord] {
+        self.index_of(action_id).map(|i| &self.chords[i][..]).unwrap_or(&[])
+    }
+
+    pub fn set_chords(&mut self, action_id: &str, new_chords: Vec<Chord>) {
+        if let Some(i) = self.index_of(action_id) {
+            self.chords[i] = new_chords;
+            self.user_set[i] = true;
+        }
+        if !self.loading {
+            self.refresh_moved();
+        }
+    }
+
+    /// Overrides from a JSON object {"action.id": "Ctrl+L", "other.id": ["F4", "Shift+F4"], "x": ""}.
+    /// Unknown ids and unreadable chords are reported in `errors` and skipped. Returns false if the
+    /// text is not a JSON object. A file without "$keymap" (version 2) that gives an action exactly
+    /// FL's default keys where this platform's defaults differ leaves that action at this platform's defaults.
+    pub fn load_json(&mut self, json: &str, errors: &mut Vec<String>) -> bool {
+        let mut p = Json::new(json);
+        let fail = |errors: &mut Vec<String>, message: String| errors.push(message);
+        if !p.eat('{') {
+            return false;
+        }
+        if p.eat('}') {
+            return true;
+        }
+        let mut version: i32 = 1;
+        let mut entries: Vec<(String, Vec<Chord>)> = Vec::new();
+        loop {
+            let Some(id) = p.string() else { return false };
+            if !p.eat(':') {
+                return false;
+            }
+            let mut values: Vec<String> = Vec::new();
+            if p.eat('[') {
+                if !p.eat(']') {
+                    loop {
+                        let Some(v) = p.string() else { return false };
+                        values.push(v);
+                        if p.eat(']') {
+                            break;
+                        }
+                        if !p.eat(',') {
+                            return false;
+                        }
+                    }
+                }
+            } else if let Some(v) = p.string() {
+                if !v.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')).is_empty() {
+                    values.push(v);
+                }
+            } else {
+                return false;
+            }
+
+            if id == "$keymap" {
+                version = values.first().map(|v| atoi_prefix(v)).unwrap_or(0);
+            } else if find_action(&id).is_none() {
+                fail(errors, format!("unknown action: {id}"));
+            } else {
+                let mut parsed = Vec::new();
+                for v in &values {
+                    match keys::parse_chord(v) {
+                        Some(c) => parsed.push(c),
+                        None => fail(errors, format!("unreadable key for {id}: {v}")),
+                    }
+                }
+                entries.push((id, parsed));
+            }
+
+            if p.eat('}') {
+                break;
+            }
+            if !p.eat(',') {
+                return false;
+            }
+        }
+
+        self.loading = true;
+        for (id, parsed) in entries {
+            if version < FILE_VERSION {
+                if let Some(a) = find_action(&id) {
+                    if parsed == a.defaults && self.defaults_for(&id) != a.defaults {
+                        continue;
+                    }
+                }
+            }
+            self.set_chords(&id, parsed);
+        }
+        self.loading = false;
+        self.refresh_moved();
+        true
+    }
+
+    /// Every action with its current chords.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\n");
+        for (i, a) in ACTIONS.iter().enumerate() {
+            out += &format!("  \"{}\": [", a.id);
+            for (k, c) in self.chords[i].iter().enumerate() {
+                out += &(if k > 0 { ", \"" } else { "\"" }).to_string();
+                out += &keys::to_string(c);
+                out.push('"');
+            }
+            out += if i + 1 < ACTIONS.len() { "],\n" } else { "]\n" };
+        }
+        out + "}\n"
+    }
+
+    /// Only the actions whose chords differ from the defaults, as load_json reads them.
+    pub fn overrides_json(&self) -> String {
+        let mut out = String::from("{\n");
+        let mut first = true;
+        for (i, a) in ACTIONS.iter().enumerate() {
+            if self.chords[i] == self.default_chords(i) {
+                continue;
+            }
+            if first {
+                out += &format!("  \"$keymap\": \"{FILE_VERSION}\",\n");
+            } else {
+                out += ",\n";
+            }
+            first = false;
+            out += &format!("  \"{}\": [", a.id);
+            for (k, c) in self.chords[i].iter().enumerate() {
+                out += &(if k > 0 { ", \"" } else { "\"" }).to_string();
+                out += &keys::to_string(c);
+                out.push('"');
+            }
+            out.push(']');
+        }
+        out + if first { "}\n" } else { "\n}\n" }
+    }
+
+    /// Pairs of actions bound to the same chord in overlapping contexts.
+    pub fn conflicts(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for a in 0..ACTIONS.len() {
+            for b in a + 1..ACTIONS.len() {
+                if ACTIONS[a].context != ACTIONS[b].context {
+                    continue;
+                }
+                if self.chords[a].iter().any(|c| self.chords[b].contains(c)) {
+                    out.push((ACTIONS[a].id.to_string(), ACTIONS[b].id.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The actions other than `except` that `c` triggers in `context` (same context only).
+    pub fn actions_with(&self, chord: &Chord, context: Context, except: &str) -> Vec<String> {
+        ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| a.context == context && except != a.id && self.chords[*i].contains(chord))
+            .map(|(_, a)| a.id.to_string())
+            .collect()
+    }
+
+    pub fn is_default(&self, action_id: &str) -> bool {
+        self.index_of(action_id).map(|i| self.chords[i] == self.default_chords(i)).unwrap_or(true)
+    }
+
+    /// Every binding on F1…F12 (any context, the user's own keys included), ordered F1 → F12 and per
+    /// key plain, Shift, Ctrl, Alt, then the combinations; global before a panel's own.
+    pub fn function_key_bindings(&self) -> Vec<Binding> {
+        let mut out: Vec<Binding> = Vec::new();
+        for (i, a) in ACTIONS.iter().enumerate() {
+            for &c in &self.chords[i] {
+                if (key::F1..=key::F12).contains(&c.key) {
+                    out.push(Binding { chord: c, action_id: a.id.to_string(), context: a.context });
+                }
+            }
+        }
+        fn mod_rank(m: u8) -> i32 {
+            match m {
+                keys::NONE => 0,
+                keys::SHIFT => 1,
+                keys::CTRL => 2,
+                keys::ALT => 3,
+                other => 4 + other as i32,
+            }
+        }
+        out.sort_by(|a, b| {
+            a.chord
+                .key
+                .cmp(&b.chord.key)
+                .then_with(|| mod_rank(a.chord.mods).cmp(&mod_rank(b.chord.mods)))
+                .then_with(|| context_index(a.context).cmp(&context_index(b.context)))
+        });
+        out
+    }
+}
+
+impl Default for KeyMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn atoi_prefix(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut p = 0usize;
+    let neg = if p < b.len() && b[p] == b'-' {
+        p += 1;
+        true
+    } else {
+        false
+    };
+    let mut n: i32 = 0;
+    while p < b.len() && b[p].is_ascii_digit() {
+        n = n * 10 + (b[p] - b'0') as i32;
+        p += 1;
+    }
+    if neg { -n } else { n }
+}
+
+/// F10 / F11 (MIDI settings / Project info), FL's rule: when the Settings window is open on the asked
+/// page the key closes it; open on another page it switches to the asked one; closed, it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKey {
+    Open,
+    SwitchPage,
+    Close,
+}
+
+pub const fn settings_key_press(window_open: bool, shown_page: i32, asked_page: i32) -> SettingsKey {
+    if !window_open {
+        SettingsKey::Open
+    } else if shown_page == asked_page {
+        SettingsKey::Close
+    } else {
+        SettingsKey::SwitchPage
+    }
+}
+
+/// displayString for the screen: chordLabel in lynx-platform::keytext (macOS ⌘/⌥ style).
+pub fn display_string(c: &Chord, os: Os) -> String {
+    keytext::chord_label(c, os)
+}
+
+// --- the F1 shortcut sheet (issue #327, round 190sj) ---------------------------------------------------------
+
+pub mod sheet {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Section {
+        General,
+        Workspace,
+        ChannelRackMixer,
+        PianoRoll,
+        Playlist,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Row {
+        pub section: Section,
+        pub gesture: &'static str, // a mouse gesture or a place, shown before the keys; "" for none
+        pub actions: &'static [&'static str], // the key-map actions of the row's keys (none: a mouse row)
+        pub description: &'static str, // English (translated by the UI)
+        pub typing_keys: bool,        // the typing keyboard's note keys
+    }
+
+    pub fn rows() -> &'static [Row] {
+        &[
+        Row { section: Section::General, gesture: "", actions: &["transport.playStop"], description: "Play / stop (back to where playback started)", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["transport.pause"], description: "Play / pause", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["edit.undo", "edit.redo"], description: "Undo / redo", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["file.new", "file.open"], description: "New project / open", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["file.save", "file.saveAs"], description: "Save / save as", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["file.export"], description: "Export audio", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["panel.maximisePlaylist"], description: "Maximize or restore the Playlist", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["transport.toggleMode"], description: "Pattern / song mode", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["view.typingPiano"], description: "Typing keyboard to piano on/off", typing_keys: false },
+        Row { section: Section::General, gesture: "Z..M  Q..P", actions: &[], description: "PC keyboard as a piano (selected channels)", typing_keys: true },
+        Row { section: Section::General, gesture: "", actions: &["pattern.next", "pattern.previous"], description: "Next / previous pattern", typing_keys: false },
+        Row { section: Section::General, gesture: "", actions: &["pattern.insert"], description: "Insert an empty pattern before the current one", typing_keys: false },
+        Row { section: Section::Workspace, gesture: "Drag a panel title", actions: &[], description: "Move (snaps; Alt: free)", typing_keys: false },
+        Row { section: Section::Workspace, gesture: "Double-click a title", actions: &[], description: "Maximize / restore", typing_keys: false },
+        Row { section: Section::Workspace, gesture: "Title buttons", actions: &[], description: "Detach into a window, maximize, close", typing_keys: false },
+        Row { section: Section::Workspace, gesture: "View menu", actions: &[], description: "Reset, save and load layouts", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Click the name", actions: &[], description: "Open/close the editor (Alt keeps others open)", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Ctrl+click the name", actions: &[], description: "Audition the channel", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Selector", actions: &["rack.selectPrevious", "rack.selectNext"], description: "Select (Ctrl: add, Shift: range)", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "", actions: &["rack.moveUp", "rack.moveDown"], description: "Move the selected channels", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "", actions: &["rack.clone", "rack.deleteSelected"], description: "Clone / delete the selected channels", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "", actions: &["rack.sendToInserts"], description: "Route to free mixer track", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "", actions: &["rack.mute1", "rack.mute2", "rack.mute3", "rack.mute4", "rack.mute5", "rack.mute6", "rack.mute7", "rack.mute8", "rack.mute9", "rack.mute10", "rack.solo1", "rack.solo2", "rack.solo3", "rack.solo4", "rack.solo5", "rack.solo6", "rack.solo7", "rack.solo8", "rack.solo9", "rack.solo10"], description: "Mute / solo channels 1-10 (typing piano off)", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Knobs and faders", actions: &[], description: "Drag (Ctrl: fine), wheel, Alt+click or middle-click resets", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Right-click a knob/fader", actions: &[], description: "Type value, reset, automation, MIDI link", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Right-click Pattern / Song", actions: &[], description: "Show the Channel Rack / Playlist", typing_keys: false },
+        Row { section: Section::ChannelRackMixer, gesture: "Double-click Stop", actions: &[], description: "All notes off", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "Click", actions: &[], description: "Create a note (or chord, via the selector)", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "Drag", actions: &[], description: "Move; the right edge changes the length", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "Right-click", actions: &[], description: "Delete", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "Ctrl+drag", actions: &[], description: "Select (Ctrl+click adds to the selection)", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "Shift+drag", actions: &[], description: "Copy", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "", actions: &["pianoRoll.selectAll", "pianoRoll.copy", "pianoRoll.cut", "pianoRoll.paste"], description: "Select all, copy, cut, paste", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "", actions: &["pianoRoll.duplicate", "pianoRoll.quickQuantize"], description: "Duplicate / quantize", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "", actions: &["pianoRoll.muteNotes", "pianoRoll.unmuteNotes"], description: "Mute / unmute", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "", actions: &["pianoRoll.portamento", "pianoRoll.deselect"], description: "Portamento / deselect", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "", actions: &["pianoRoll.transposeUp", "pianoRoll.transposeDown", "pianoRoll.shiftLeft", "pianoRoll.shiftRight"], description: "Transpose a semitone / move by the grid", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "", actions: &["pianoRoll.octaveUp", "pianoRoll.octaveDown"], description: "Transpose an octave", typing_keys: false },
+        Row { section: Section::PianoRoll, gesture: "Alt / Ctrl+wheel", actions: &[], description: "Disable snap / zoom", typing_keys: false },
+        Row { section: Section::Playlist, gesture: "Click", actions: &[], description: "Paint the current pattern", typing_keys: false },
+        Row { section: Section::Playlist, gesture: "Drag on the ruler", actions: &[], description: "Set the loop (right-click clears)", typing_keys: false },
+        Row { section: Section::Playlist, gesture: "Right-click a clip name", actions: &[], description: "Split, make unique...", typing_keys: false },
+        Row { section: Section::Playlist, gesture: "Track LED", actions: &[], description: "Mute the track", typing_keys: false },
+        Row { section: Section::Playlist, gesture: "Drag a track header", actions: &["playlist.moveTrackUp", "playlist.moveTrackDown"], description: "Move the track (also with the keys)", typing_keys: false },
+        Row { section: Section::Playlist, gesture: "", actions: &["playlist.selectAll", "playlist.copy", "playlist.cut", "playlist.paste", "playlist.duplicate"], description: "Edit and duplicate", typing_keys: false },
+        ]
+    }
+
+    pub fn section_title(section: Section) -> &'static str {
+        match section {
+            Section::General => "General",
+            Section::Workspace => "Workspace",
+            Section::ChannelRackMixer => "Channel Rack and Mixer",
+            Section::PianoRoll => "Piano roll",
+            Section::Playlist => "Playlist",
+        }
+    }
+
+    pub fn section_context(section: Section) -> Context {
+        match section {
+            Section::ChannelRackMixer => Context::ChannelRack,
+            Section::PianoRoll => Context::PianoRoll,
+            Section::Playlist => Context::Playlist,
+            Section::General | Section::Workspace => Context::Global,
+        }
+    }
+
+    // Pattern layout with FL's File keys, Ctrl+N still Save new version's
+    fn new_is_save_version(map: &KeyMap) -> bool {
+        if !map.fl_file_keys() {
+            return false;
+        }
+        let defaults = map.defaults_for("file.saveNewVersion");
+        map.chords_for("file.saveNewVersion") == &defaults[..]
+    }
+
+    // the panels where the row's (global) action's first key runs another action
+    fn key_taken_in_editors(row: &Row, map: &KeyMap) -> bool {
+        if row.actions.len() != 1 || row.actions[0] != "view.typingPiano" {
+            return false;
+        }
+        let chords = map.chords_for(row.actions[0]);
+        if chords.is_empty() {
+            return false;
+        }
+        for c in [Context::Playlist, Context::PianoRoll] {
+            let other = map.find(&chords[0], c, false);
+            if !other.is_empty() && other != row.actions[0] {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn shown_actions(row: &Row, map: &KeyMap) -> Vec<String> {
+        let mut out: Vec<String> = row.actions.iter().map(|s| s.to_string()).collect();
+        if new_is_save_version(map) {
+            for id in &mut out {
+                if id == "file.new" {
+                    *id = "file.saveNewVersion".to_string();
+                }
+            }
+        }
+        out
+    }
+
+    pub fn description(row: &Row, map: &KeyMap) -> &'static str {
+        if new_is_save_version(map) && row.actions.contains(&"file.new") {
+            return "Save new version / open";
+        }
+        if key_taken_in_editors(row, map) {
+            return "Typing keyboard to piano on/off (with the Playlist or Piano roll focused: a time marker, as in FL)";
+        }
+        row.description
+    }
+
+    pub fn keys_text(row: &Row, map: &KeyMap, os: Os, gesture: Option<&str>) -> String {
+        // each action's first key, grouped by modifiers in order of appearance
+        let mut groups: Vec<(u8, Vec<String>)> = Vec::new();
+        for id in shown_actions(row, map) {
+            let chords = map.chords_for(&id);
+            if chords.is_empty() {
+                continue;
+            }
+            let c = chords[0];
+            let name = keytext::key_name(c.key, os);
+            match groups.iter_mut().find(|(mods, _)| *mods == c.mods) {
+                Some((_, names)) => names.push(name),
+                None => groups.push((c.mods, vec![name])),
+            }
+        }
+
+        // the gesture with the platform's names (issue #393: macOS's ⌘ / ⌥)
+        let mut out = keytext::platform_text(row.gesture, gesture.unwrap_or(row.gesture), os);
+        for (mods, names) in &groups {
+            let mut prefix = keytext::chord_label(&Chord::new('X' as i32, *mods), os);
+            prefix.pop(); // ("Ctrl+X" -> "Ctrl+", "⌘X" -> "⌘")
+            let keys = if names.len() >= 4
+                && names.iter().all(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+            {
+                format!("{}..{}", names.first().unwrap(), names.last().unwrap()) // ("1..0")
+            } else {
+                // a word the names share ("Numpad +", "Numpad -"): once
+                let mut common = "";
+                if names.len() > 1 {
+                    if let Some(space) = names[0].find(' ') {
+                        common = &names[0][..space + 1];
+                        if names.iter().any(|n| !n.starts_with(common)) {
+                            common = "";
+                        }
+                    }
+                }
+                let mut keys = String::new();
+                for (i, n) in names.iter().enumerate() {
+                    if i == 0 {
+                        keys += n;
+                    } else {
+                        keys += "/";
+                        keys += &n[common.len()..];
+                    }
+                }
+                keys
+            };
+            if !out.is_empty() {
+                out += " / ";
+            }
+            out += &prefix;
+            out += &keys;
+        }
+        out
+    }
+}

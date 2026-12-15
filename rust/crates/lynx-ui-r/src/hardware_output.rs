@@ -522,7 +522,7 @@ mod tests {
         // the cap cuts the Master's own pair off the end of the file: masterFirst = -1
         let mut s = Song::default();
         s.mixer = CowVector::from_vec(Song::default_mixer(2));
-        s.mixer.edit()[0].output_channel = 6; // outputs 7-8
+        s.mixer.edit()[0].output_channel = 8; // output 9: past the cap
         s.mixer.edit()[1].output_channel = 9; // output 10
         let l = hardware_export_layout_with_max(&s, 8);
         assert_eq!(l.channels, 8);

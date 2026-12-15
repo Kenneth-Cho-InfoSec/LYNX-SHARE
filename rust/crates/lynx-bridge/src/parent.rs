@@ -295,6 +295,7 @@ impl SandboxProcess {
         if sequence != ask.awaited {
             return; // the reply to a request that already timed out
         }
+        crate::shared::trace(&format!("parent: reply received {}", message.kind));
         if let Some(sender) = ask.sender.take() {
             let _ = sender.send(message);
         }
@@ -302,6 +303,7 @@ impl SandboxProcess {
 
     /// `handleConnectionLost`: the pipe is gone.
     pub fn handle_connection_lost(&self) {
+        crate::shared::trace("parent: connection lost");
         self.mark_dead(true);
     }
 
@@ -630,6 +632,7 @@ pub fn create_sandboxed_plugin<K>(
 where
     K: FnMut(KeyPress) + Send + 'static,
 {
+    crate::shared::trace("parent: session");
     // a 32-bit plugin: the 32-bit bridge; every other plugin: LYNX.exe itself in child mode
     if request.bridged32 && !request.bridge_executable.is_file() {
         return Err("a 32-bit plugin, and the 32-bit bridge (LYNX-bridge32.exe) is missing".to_owned());
@@ -642,9 +645,14 @@ where
         "could not start the plugin process"
     };
     let (process, fresh) = groups.join_or_start(&key, || {
+        crate::shared::trace(&format!(
+            "parent: starting child {}",
+            executable.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
+        ));
         let spec = LaunchSpec::worker(executable, crate::sandbox::PLUGIN_SANDBOX_ID);
-        launcher
-            .launch(&spec)
+        let launched = launcher.launch(&spec);
+        crate::shared::trace(&format!("parent: child launched {} group {key}", launched.is_ok() as i32));
+        launched
             .map(|launched| Arc::new(SandboxProcess::from_launched(key.clone(), request.bridged32, launched)))
             .map_err(|_| start_error.to_owned())
     })?;
@@ -661,7 +669,9 @@ where
         .with("sampleRate", request.sample_rate)
         .with("blockSize", request.block_size)
         .with("state", request.state_base64);
+    crate::shared::trace("parent: open");
     let info = session.ask(open, Duration::from_secs(30));
+    crate::shared::trace(&format!("parent: reply {}", info.is_some() as i32));
     session.child_attached();
     if let Some(info) = &info {
         if fresh || process.pid() == 0 {
@@ -675,6 +685,7 @@ where
     if info.get_bool("ok") != Some(true) {
         return Err(info.get_str("error").unwrap_or("").to_owned());
     }
+    crate::shared::trace("parent: proxy ready");
     Ok(RemotePlugin::with_session(session, &info))
 }
 
@@ -958,6 +969,43 @@ mod tests {
         let map = groups.groups.lock().unwrap();
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("new"));
+    }
+
+    /// A link whose sends can be switched to failing; records every attempt's sequence number.
+    #[derive(Clone, Default)]
+    struct FailingLink {
+        attempts: Arc<(Mutex<Vec<i32>>, Condvar)>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        sent: Arc<(Mutex<Vec<Vec<u8>>>, Condvar)>,
+    }
+
+    impl FailingLink {
+        fn attempt_seqs(&self) -> Vec<i32> {
+            self.attempts.0.lock().unwrap().clone()
+        }
+
+        fn wait_sent(&self) -> Vec<u8> {
+            let (lock, cv) = &*self.sent;
+            let mut queue = lock.lock().unwrap();
+            while queue.is_empty() {
+                queue = cv.wait(queue).unwrap();
+            }
+            queue.remove(0)
+        }
+    }
+
+    impl MessageLink for FailingLink {
+        fn send(&self, data: Vec<u8>) -> bool {
+            let seq = Message::decode(&data).unwrap().get_int("seq").unwrap_or(0) as i32;
+            self.attempts.0.lock().unwrap().push(seq);
+            if self.fail.load(Ordering::Acquire) {
+                return false;
+            }
+            let (lock, cv) = &*self.sent;
+            lock.lock().unwrap().push(data);
+            cv.notify_all();
+            true
+        }
     }
 
     struct SlowDrop {
@@ -1261,5 +1309,314 @@ mod tests {
         // a second death of the same session is not recorded again
         session.mark_dead();
         assert_eq!(crate::sandbox::plugin_sandbox_deaths().iter().filter(|d| d.plugin == "TimeoutDeath Test Synth").count(), 1);
+    }
+
+    #[test]
+    fn slots_are_never_reused_and_the_live_count_tracks_sessions() {
+        // SandboxProcess::nextSlot is a plain counter: a dropped session's slot stays dropped.
+        let link = FakeLink::default();
+        let process = process(&link);
+        let first = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "a");
+        let second = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "b");
+        let third = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "c");
+        assert_eq!((first.slot(), second.slot(), third.slot()), (0, 1, 2));
+        assert_eq!(process.plugin_count(), 3);
+
+        drop(second);
+        assert_eq!(process.plugin_count(), 2);
+        let closes: Vec<_> = link.sent().iter().map(|d| Message::decode(d).unwrap()).filter(|m| m.kind == "close").collect();
+        assert_eq!(closes.len(), 1);
+        assert_eq!(closes[0].get_int("slot"), Some(1));
+
+        let fourth = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "d");
+        assert_eq!(fourth.slot(), 3); // not 1: slots are never recycled
+        assert_eq!(process.plugin_count(), 3);
+
+        // a dead process's sessions neither ask nor tell
+        process.mark_dead(true);
+        let sent_before = link.sent().len();
+        assert!(first.is_dead() && fourth.is_dead());
+        assert_eq!(first.ask(Message::new("getState"), Duration::from_secs(1)), None);
+        first.tell(Message::new("hang"));
+        assert_eq!(link.sent().len(), sent_before);
+    }
+
+    #[test]
+    fn a_failed_send_consumes_a_sequence_but_kills_nothing() {
+        // SandboxProcess::ask: ++sequence happens before the send; a failed send returns {} and
+        // marks nothing dead (only a timeout does).
+        let link = FailingLink::default();
+        link.fail.store(true, Ordering::Release);
+        let process = Arc::new(SandboxProcess::new("g", false, Box::new(link.clone())));
+        assert_eq!(process.ask(Message::new("open"), Duration::from_secs(5)), None);
+        assert!(!process.is_dead());
+        assert_eq!(link.attempt_seqs(), vec![1]);
+
+        link.fail.store(false, Ordering::Release);
+        let responder = {
+            let process = Arc::clone(&process);
+            let link = link.clone();
+            thread::spawn(move || {
+                let request = Message::decode(&link.wait_sent()).unwrap();
+                let seq = request.get_int("seq").unwrap();
+                process.handle_message(Message::new("opened").with("seq", seq).with("ok", true), &mut |_| {});
+            })
+        };
+        let reply = process.ask(Message::new("open"), Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.get_bool("ok"), Some(true));
+        responder.join().unwrap();
+        assert_eq!(link.attempt_seqs(), vec![1, 2]); // the failed attempt kept its sequence
+        assert!(!process.is_dead());
+
+        // a dead process asks nothing at all: no send, no sequence spent
+        process.mark_dead(true);
+        assert_eq!(process.ask(Message::new("open"), Duration::from_secs(5)), None);
+        assert_eq!(link.attempt_seqs(), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_reply_without_a_sequence_is_never_taken_for_the_waiting_request() {
+        let link = FakeLink::default();
+        let process = process(&link);
+        let responder = {
+            let process = Arc::clone(&process);
+            let link = link.clone();
+            thread::spawn(move || {
+                let request = Message::decode(&link.wait_sent()).unwrap();
+                let seq = request.get_int("seq").unwrap();
+                process.handle_message(Message::new("opened"), &mut |_| {}); // no seq at all
+                process.handle_message(Message::new("opened").with("seq", seq).with("ok", true), &mut |_| {});
+            })
+        };
+        let reply = process.ask(Message::new("open"), Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.get_bool("ok"), Some(true));
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn closing_suppresses_the_death_record_but_not_the_death() {
+        // SandboxProcess::markDead while closing: the reply waiters wake, the sessions are not
+        // marked or recorded (the destructor is already ending them).
+        let link = FakeLink::default();
+        let process = process(&link);
+        let session = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "n");
+        session.set_plugin_name("ClosingDeath Test Synth");
+        process.set_closing();
+        process.mark_dead(true);
+        assert!(process.is_dead());
+        assert!(session.is_dead()); // through its process
+        assert_eq!(
+            crate::sandbox::plugin_sandbox_deaths().iter().filter(|d| d.plugin == "ClosingDeath Test Synth").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_failed_group_start_registers_nothing_and_keeps_the_old_entry() {
+        // createSandboxedPlugin: a failed start returns the error before the group is registered
+        // or the ended entries pruned; a held dead process still answers get() but counts nowhere.
+        let groups = ProcessGroups::new();
+        let failed = groups.join_or_start("g", || Err("could not start the plugin process".to_owned()));
+        assert_eq!(failed.err().unwrap(), "could not start the plugin process");
+        assert!(groups.get("g").is_none());
+        assert_eq!(groups.process_count(), 0);
+        assert_eq!(groups.groups.lock().unwrap().len(), 0);
+
+        let make = || Arc::new(SandboxProcess::new("g", false, Box::new(FakeLink::default())));
+        let (old, _) = groups.join_or_create("g", make);
+        old.mark_dead(true);
+        assert!(Arc::ptr_eq(&groups.get("g").unwrap(), &old)); // held, though dead
+        assert_eq!(groups.process_count(), 0);
+
+        let failed = groups.join_or_start("g", || Err("could not start the plugin process".to_owned()));
+        assert!(failed.is_err());
+        assert!(Arc::ptr_eq(&groups.get("g").unwrap(), &old)); // the old entry survives a failed start
+
+        let (new, fresh) = groups.join_or_create("g", make);
+        assert!(fresh);
+        assert!(!Arc::ptr_eq(&new, &old));
+        assert_eq!(groups.process_count(), 1);
+    }
+
+    #[test]
+    fn the_message_reader_delivers_replies_and_keys_and_takes_the_pipe_once() {
+        // SandboxProcess::readMessages: the worker's messages on a thread of its own; a key goes to the
+        // UI, a reply completes its request, and the incoming side is taken (one reader only).
+        let link = FakeLink::default();
+        let process = process(&link);
+        let (incoming_tx, incoming_rx) = mpsc::channel();
+        *process.incoming.lock().unwrap() = Some(incoming_rx);
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&keys);
+        let reader = process.read_messages(move |key| seen.lock().unwrap().push(key)).unwrap();
+
+        let responder = {
+            let link = link.clone();
+            let incoming_tx = incoming_tx.clone();
+            thread::spawn(move || {
+                let request = Message::decode(&link.wait_sent()).unwrap();
+                let seq = request.get_int("seq").unwrap();
+                incoming_tx.send(Message::new("key").with("code", 32).with("mods", 0).with("char", 65)).unwrap();
+                incoming_tx.send(Message::new("opened").with("seq", seq).with("ok", true)).unwrap();
+            })
+        };
+        let reply = process.ask(Message::new("open"), Duration::from_secs(5)).unwrap();
+        assert_eq!(reply.get_bool("ok"), Some(true));
+        responder.join().unwrap();
+        assert_eq!(*keys.lock().unwrap(), vec![KeyPress { code: 32, mods: 0, character: 65 }]);
+
+        // the pipe is taken: no second reader; the first ends when the child's side closes
+        assert!(process.read_messages(|_| {}).is_none());
+        drop(incoming_tx);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn alone_counts_only_the_sessions_still_in_the_process() {
+        // SandboxProcess::markDead passes `sessions.size() == 1`; a session that already ended is
+        // removed by its destructor, so the last one left is recorded as alone.
+        let link = FakeLink::default();
+        let process = process(&link);
+        let kept = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "n");
+        kept.set_plugin_name("AloneAfterDrop Test Synth");
+        let dropped = SandboxSession::new(Arc::clone(&process), Box::new(FakeDoorbells::default()), "n");
+        dropped.set_plugin_name("AloneAfterDrop Other Synth");
+        assert_eq!(process.plugin_count(), 2);
+        drop(dropped);
+        assert_eq!(process.plugin_count(), 1);
+
+        process.mark_dead(true);
+        let deaths: Vec<_> = crate::sandbox::plugin_sandbox_deaths()
+            .into_iter()
+            .filter(|d| d.plugin == "AloneAfterDrop Test Synth")
+            .collect();
+        assert_eq!(deaths.len(), 1);
+        assert!(deaths[0].alone && deaths[0].crashed);
+        assert!(crate::sandbox::plugin_sandbox_deaths().iter().all(|d| d.plugin != "AloneAfterDrop Other Synth"));
+    }
+
+    #[test]
+    fn a_session_of_a_dead_process_never_signals_a_block() {
+        // SandboxSession::runBlock: a dead session returns before channel.signalRequest().
+        let link = FakeLink::default();
+        let process = process(&link);
+        let doorbells = Arc::new(FakeDoorbells::default());
+        let session = SandboxSession::new(Arc::clone(&process), Box::new(Arc::clone(&doorbells)), "n");
+        process.mark_dead(true);
+        assert!(!session.run_block(1));
+        assert!(!doorbells.wait_request(1));
+    }
+
+    #[test]
+    fn a_closing_death_still_wakes_a_waiting_request() {
+        // SandboxProcess::markDead signals the reply wait before it checks `closing` (the destructor
+        // suppresses the death record, not the wake-up).
+        let link = FakeLink::default();
+        let process = process(&link);
+        process.set_closing();
+        let waiter = {
+            let process = Arc::clone(&process);
+            thread::spawn(move || process.ask(Message::new("open"), Duration::from_secs(30)))
+        };
+        let _request = link.wait_sent();
+        let start = std::time::Instant::now();
+        process.mark_dead(true);
+        assert_eq!(waiter.join().unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_sequence_wraps_like_the_cpp_int_counter() {
+        // `++sequence` on the C++ int: the wrapped value is still matched exactly, never confused with
+        // the previous request.
+        let link = FakeLink::default();
+        let process = process(&link);
+        process.ask.lock().unwrap().sequence = i32::MAX;
+        let responder = {
+            let process = Arc::clone(&process);
+            let link = link.clone();
+            thread::spawn(move || {
+                let request = Message::decode(&link.wait_sent()).unwrap();
+                assert_eq!(request.get_int("seq"), Some(i32::MIN as i64));
+                let seq = request.get_int("seq").unwrap();
+                process.handle_message(Message::new("opened").with("seq", seq), &mut |_| {});
+            })
+        };
+        assert_eq!(process.ask(Message::new("open"), Duration::from_secs(5)).unwrap().kind, "opened");
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn a_joined_process_without_a_pid_adopts_the_reply_pid() {
+        // createSandboxedPlugin: `info.isValid() && (fresh || process->pid == 0)` starts the watch;
+        // a joined process that never had a pid gets the child's.
+        let link = FakeLink::default();
+        let groups = ProcessGroups::new();
+        let (process, fresh) =
+            groups.join_or_create("join:pid", || Arc::new(SandboxProcess::new("join:pid", false, Box::new(link.clone()))));
+        assert!(fresh);
+        assert_eq!(process.pid(), 0);
+        let (incoming_tx, incoming_rx) = mpsc::channel();
+        *process.incoming.lock().unwrap() = Some(incoming_rx);
+        let reader = process.read_messages(|_| {}).unwrap();
+        let responder = {
+            let link = link.clone();
+            thread::spawn(move || {
+                let request = Message::decode(&link.wait_sent()).unwrap();
+                let seq = request.get_int("seq").unwrap();
+                incoming_tx.send(opened_template(true).with("seq", seq)).unwrap(); // pid 777
+            })
+        };
+        let (launcher, _, launches, _) = create_launcher(mpsc::channel().1);
+        let description = test_description("JoinedPid Test Synth");
+        let current = Path::new("/bin/lynx");
+        let plugin =
+            create_sandboxed_plugin(&request(&description, "join:pid", false, current, current), &groups, &launcher, make_session, |_| {})
+                .unwrap();
+        responder.join().unwrap();
+        assert_eq!(launches.load(Ordering::Acquire), 0); // joined: no second child
+        assert_eq!(process.pid(), 777);
+        assert_eq!(plugin.process_id(), 777);
+        assert_eq!(plugin.session().unwrap().slot(), 0);
+        process.mark_dead(true);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_group_started_by_many_threads_is_created_once() {
+        // groupsLock in the C++: exactly one start per key, and every caller gets that process.
+        let groups = Arc::new(ProcessGroups::new());
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let groups = Arc::clone(&groups);
+                let starts = Arc::clone(&starts);
+                thread::spawn(move || {
+                    groups.join_or_create("shared", || {
+                        starts.fetch_add(1, Ordering::AcqRel);
+                        Arc::new(SandboxProcess::new("shared", false, Box::new(FakeLink::default())))
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+        assert_eq!(results.iter().filter(|(_, fresh)| *fresh).count(), 1);
+        let first = &results[0].0;
+        assert!(results.iter().all(|(process, _)| Arc::ptr_eq(process, first)));
+        assert_eq!(groups.process_count(), 1);
+    }
+
+    #[test]
+    fn without_an_exit_watch_the_process_controls_are_no_ops() {
+        // The portable side of SandboxProcess's process handle: no watch means no pid from it, no wait
+        // and nothing to kill; the pid it was told stays.
+        let link = FakeLink::default();
+        let process = Arc::new(SandboxProcess::new("g", false, Box::new(link)));
+        process.set_pid(55);
+        assert_eq!(process.pid(), 55);
+        assert_eq!(process.try_wait(), None);
+        assert!(process.kill().is_ok());
+        assert!(process.watch_exit().is_none());
     }
 }

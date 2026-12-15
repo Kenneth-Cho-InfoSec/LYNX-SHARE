@@ -8,11 +8,13 @@
 //! the one-pass stem decision). No production renderer is included: `lynx-engine` has no offline-render entry point
 //! yet, so the app wires its engine to the trait when it lands one.
 
+use lynx_core::song::channel::InstrumentKind;
 use lynx_core::song::meter::PPQ;
+use lynx_core::song::mixer::EffectKind;
 use lynx_core::song::song::Song;
 
 use crate::export_options::{
-    DitherMode, Format as FileFormat, Options, Range, Stems, TailMode, apply_tail, extension as options_extension,
+    DitherMode, Format as FileFormat, Options, Range, Stems, TailMode, apply_tail, clamped, extension as options_extension,
     formats_of, normalize_gain, section_base_name, section_options, stem_file_name, to_channels,
 };
 use crate::export_song::{
@@ -92,6 +94,43 @@ pub fn export_extension(format: Format) -> &'static str {
         Format::Ogg => ".ogg",
         _ => ".wav",
     }
+}
+
+/// Whether every format the options ask for can be written on this machine: M4A needs a system AAC encoder
+/// (`aac_available` / `aac_reason`; the encoder itself is the app's). Port of `formatsWritable`.
+pub fn formats_writable(o: &Options, aac_available: bool, aac_reason: &str) -> Result<(), String> {
+    for f in formats_of(o) {
+        if f == FileFormat::Aac && !aac_available {
+            return Err(aac_reason.to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Whether an export may replace `target`: nothing there, or a file (a directory, or a file another program holds
+/// open, no). Port of `canReplace` (round 162, issue #9).
+pub fn can_replace(target: &std::path::Path) -> bool {
+    match std::fs::metadata(target) {
+        Err(_) => true,
+        Ok(m) if m.is_dir() => false,
+        Ok(_) => std::fs::OpenOptions::new().write(true).open(target).is_ok(),
+    }
+}
+
+/// The message for a target another program holds open. Port of `inUseMessage` (the UI translates the English).
+pub fn in_use_message(file_name: &str) -> String {
+    format!(
+        "\"{file_name}\" is in use by another program (a media player, or a preview). Close it, or export with another name."
+    )
+}
+
+/// The index of `kbps` in the encoder's quality options (else the third from the end, at least 0).
+/// Port of `oggQualityIndex` (`quality_options` = the options' integer values).
+pub fn ogg_quality_index(quality_options: &[i32], kbps: i32) -> usize {
+    if let Some(i) = quality_options.iter().position(|v| *v == kbps) {
+        return i;
+    }
+    (quality_options.len() as i32 - 3).max(0) as usize
 }
 
 /// The tail's length in ticks for the render of `song`: the music's ticks (all loops) and one pass's.
@@ -250,6 +289,17 @@ fn base_name(base: &str) -> &str {
     }
 }
 
+/// Whether the song hosts plugins (a plugin or Patcher channel, or such an effect): only then is a live hold useful.
+/// Port of `songHostsPlugins`.
+pub fn song_hosts_plugins(song: &Song) -> bool {
+    if song.channels.iter().any(|c| c.instrument == InstrumentKind::Plugin || c.instrument == InstrumentKind::Patcher) {
+        return true;
+    }
+    song.mixer.iter().any(|m| {
+        m.effects.iter().any(|fx| fx.kind == EffectKind::Plugin || fx.kind == EffectKind::Patcher)
+    })
+}
+
 // --- LiveExportHold ---------------------------------------------------------------------------
 
 /// A live plugin instance the hold lent to an export (its state as it was, restored on release).
@@ -374,6 +424,7 @@ pub struct ExportJob {
 impl ExportJob {
     /// A real-time bounce's job is planned from the live song: same planning, `options.realtime`'s changes.
     pub fn new(song: Song, options: Options, output: String) -> Self {
+        let options = clamped(options); // (the C++ ExportJob constructor clamps)
         let (render, music_ticks, _loop_ticks) = make_render_song(&song, &options, 0);
         let seconds = render.seconds_for_ticks(music_ticks);
         Self {
@@ -637,6 +688,20 @@ pub enum StemResult {
     Failed,
 }
 
+/// What a stem export run did. Port of `StemRunStats`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StemRunStats {
+    /// renders shared, files made by them, files rendered alone
+    pub passes: i32,
+    pub in_pass: i32,
+    pub alone: i32,
+    /// making the engines (plugins), and rendering + writing
+    pub make_ms: f64,
+    pub render_ms: f64,
+    /// why files were rendered alone
+    pub why: Vec<String>,
+}
+
 /// One target of a [`StemPass`]: an insert (its stem), or 0 = the song's own mix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StemTarget {
@@ -817,6 +882,70 @@ impl StemPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lynx_core::song::mixer::EffectSlot;
+
+    #[test]
+    fn formats_writable_needs_the_aac_encoder() {
+        assert!(formats_writable(&Options::default(), false, "no AAC encoder").is_ok());
+        let aac = Options { format: FileFormat::Aac, ..Options::default() };
+        assert_eq!(formats_writable(&aac, false, "no AAC encoder"), Err("no AAC encoder".to_owned()));
+        assert!(formats_writable(&aac, true, "no AAC encoder").is_ok());
+        // a format asked for through "more formats" counts too
+        let more = Options { more_formats: 1u32 << FileFormat::Aac as i32, ..Options::default() };
+        assert!(formats_writable(&more, false, "x").is_err());
+    }
+
+    #[test]
+    fn target_replacement_and_messages() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("lynx-missing-{}.wav", std::process::id()));
+        assert!(can_replace(&missing)); // nothing there
+        assert!(!can_replace(&dir)); // a directory
+        let file = dir.join(format!("lynx-can-replace-{}.wav", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        assert!(can_replace(&file));
+        std::fs::remove_file(&file).ok();
+        assert_eq!(
+            in_use_message("Song.wav"),
+            "\"Song.wav\" is in use by another program (a media player, or a preview). Close it, or export with another name."
+        );
+    }
+
+    #[test]
+    fn ogg_quality_index_follows_the_encoder_options() {
+        let options = [64, 96, 128, 192, 256, 320];
+        assert_eq!(ogg_quality_index(&options, 256), 4);
+        assert_eq!(ogg_quality_index(&options, 100), 3); // third from the end
+        assert_eq!(ogg_quality_index(&[128], 128), 0);
+        assert_eq!(ogg_quality_index(&[128], 64), 0);
+        assert_eq!(ogg_quality_index(&[], 256), 0);
+    }
+
+    #[test]
+    fn song_hosts_plugins_scans_channels_and_effects() {
+        let mut song = Song::make_default();
+        assert!(!song_hosts_plugins(&song));
+        song.channels.edit()[0].instrument = InstrumentKind::Plugin;
+        assert!(song_hosts_plugins(&song));
+        song.channels.edit()[0].instrument = InstrumentKind::Kick;
+        assert!(!song_hosts_plugins(&song));
+        song.mixer.edit()[0].effects.push(EffectSlot { kind: EffectKind::Patcher, ..EffectSlot::default() });
+        assert!(song_hosts_plugins(&song));
+        song.mixer.edit()[0].effects.clear();
+        song.mixer.edit()[2].effects.push(EffectSlot { kind: EffectKind::Plugin, ..EffectSlot::default() });
+        assert!(song_hosts_plugins(&song));
+    }
+
+    #[test]
+    fn export_job_clamps_its_options() {
+        let o = Options { wav_bits: 7, loops: 99, ..Options::default() };
+        let job = ExportJob::new(Song::make_default(), o, "/out/x.wav".into());
+        assert_eq!(job.options().wav_bits, 24);
+        assert_eq!(job.options().loops, 16);
+        let stats = StemRunStats::default();
+        assert_eq!((stats.passes, stats.in_pass, stats.alone), (0, 0, 0));
+        assert!(stats.why.is_empty() && stats.make_ms == 0.0 && stats.render_ms == 0.0);
+    }
 
     #[test]
     fn settings_to_options() {

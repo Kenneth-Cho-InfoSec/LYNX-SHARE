@@ -35,6 +35,8 @@ use lynx_dsp::ember_classic;
 use lynx_dsp::ember_tape::Hysteresis;
 use lynx_dsp::fast_math;
 use lynx_dsp::fixed_block::FixedBlock;
+use lynx_dsp::fruity_dynamics;
+use lynx_dsp::love_philter;
 use lynx_dsp::half_band_block::Stage as HalfBandStage;
 use lynx_dsp::harmonia;
 use lynx_dsp::ildsp_math;
@@ -52,20 +54,26 @@ use lynx_dsp::soft_clip;
 use lynx_dsp::soundboard;
 use lynx_dsp::spectral_core::{Fft, Stft};
 use lynx_dsp::strike_shaper::Shaper;
+use lynx_dsp::vintage_phaser;
 use lynx_dsp::vitamin_law;
 use lynx_dsp::vox_strip;
 use lynx_dsp_b::harmless;
 use lynx_dsp_b::harmless_fx;
+use lynx_dsp_b::harmor_patch;
+use lynx_dsp_b::harmor_resynth;
 use lynx_dsp_b::host_slide;
 use lynx_dsp_b::il_fx_kit;
 use lynx_dsp_b::morphine;
 use lynx_dsp_b::poi_zone;
 use lynx_dsp_b::sawer;
+use lynx_dsp_b::sytrus;
+use lynx_dsp_b::sytrus_engine;
 use lynx_dsp_b::toxic;
 
 use lynx_fx::channel_misc_fx;
 use lynx_fx::chorus_fx::{fruitychorusfx, hyperchorusfx, vintagechorusfx};
 use lynx_fx::delphi_math;
+use lynx_fx::effect_response;
 use lynx_fx::emphasizer_fx;
 use lynx_fx::equo_fx;
 use lynx_fx::fl_legacy_fx::{BassBoostEngine, BassBoostState, Delay1Engine, Eq7Engine};
@@ -1566,6 +1574,720 @@ fn cases() -> Vec<Case> {
         out
     }));
 
+    // Anvil Bus (lynx-dsp::anvil_bus, src/core/AnvilBus.h): knob laws + texts
+    // (Anvil190fkTests.inc) and a default-parameter render of the Effect.
+    v.push(case("dsp.anvil_bus", 1e-6, || {
+        use lynx_dsp::anvil_bus as a;
+        let mut out = Vec::new();
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(a::damp_hz(v) as f32);
+            out.push(a::damp_value(a::damp_hz(v)));
+            out.push(a::trim_db(v) as f32);
+            out.push(a::output_db(v) as f32);
+            out.push(a::boom_hz(v) as f32);
+            out.push(a::transients_amount(v) as f32);
+            for p in 0..a::param::COUNT {
+                push_text(&mut out, &a::anvil_param_text(p, v));
+            }
+        }
+        for t in [a::Type::Soft, a::Type::Medium, a::Type::Hard] {
+            for amt in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                out.push(a::drive_gain_db(t, amt) as f32);
+            }
+        }
+        let mut e = a::make_anvil();
+        e.prepare(RATE);
+        out.extend(render_effect(e.as_mut(), &default_params(&a::anvil_info()), 256));
+        out
+    }));
+
+    // FacetEq static slice (lynx-dsp::facet_eq, src/core/FacetEq.h): the
+    // parameter laws and the magnitude-matched section design per shape.
+    v.push(case("dsp.facet_eq", 1e-5, || {
+        use lynx_dsp::facet_eq as f;
+        let mut out = Vec::new();
+        for hz in [10.0, 100.0, 1000.0, 20000.0] {
+            out.push(f::hz(f::hz_value(hz)) as f32);
+        }
+        for db in [-30.0, -6.0, 0.0, 12.0, 30.0] {
+            out.push(f::gain_db(f::gain_value(db)) as f32);
+        }
+        for qq in [0.025, 0.5, 1.0, 10.0, 40.0] {
+            out.push(f::q(f::q_value(qq)) as f32);
+        }
+        for s in [6, 12, 24, 48, 96] {
+            out.push(f::slope_db(f::slope_value(s)) as f32);
+        }
+        let shapes = [
+            f::Shape::Bell,
+            f::Shape::LowShelf,
+            f::Shape::HighShelf,
+            f::Shape::LowCut,
+            f::Shape::HighCut,
+            f::Shape::Notch,
+            f::Shape::BandPass,
+            f::Shape::TiltShelf,
+            f::Shape::FlatTilt,
+            f::Shape::AllPass,
+            f::Shape::Off,
+        ];
+        for shape in shapes {
+            out.push(f::shape(f::shape_value(shape)) as i32 as f32);
+            let mut p: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+            p[f::SCALE_PARAM] = 0.5;
+            p[f::param(0, 0)] = f::shape_value(shape);
+            p[f::param(0, 1)] = f::hz_value(1000.0);
+            p[f::param(0, 2)] = f::gain_value(12.0);
+            p[f::param(0, 3)] = f::q_value(1.0);
+            p[f::param(0, 4)] = f::slope_value(24);
+            let mut sections = [f::Section::default(); f::MAX_SECTIONS];
+            let n = f::design(&p, 0, RATE, &mut sections, 0.0);
+            out.push(n as f32);
+            for s in &sections[..n] {
+                out.extend([s.b0 as f32, s.b1 as f32, s.b2 as f32, s.a1 as f32, s.a2 as f32]);
+            }
+            for fr in [20.0, 100.0, 1000.0, 10000.0] {
+                out.push(f::analog_db(&p, 0, fr, 0.0) as f32);
+            }
+            out.push(if f::band_power(&p, 0) { 1.0 } else { 0.0 });
+        }
+        out
+    }));
+
+    // ChorusFx (lynx-dsp::chorus_fx, src/core/ChorusFx.{h,cpp}): the three
+    // engine Effects at their default parameters.
+    v.push(case("dsp.chorus_fx", 1e-6, || {
+        use lynx_dsp::chorus_fx::{fruity, hyper, vintage};
+        let mut out = Vec::new();
+        let mut e = fruity::make();
+        e.prepare(RATE);
+        out.extend(render_effect(e.as_mut(), &default_params(&fruity::info()), 256));
+        let mut e = hyper::make_default();
+        e.prepare(RATE);
+        out.extend(render_effect(e.as_mut(), &default_params(&hyper::info()), 256));
+        let mut e = vintage::make_default();
+        e.prepare(RATE);
+        out.extend(render_effect(e.as_mut(), &default_params(&vintage::info()), 256));
+        out
+    }));
+
+    // Fruity Phaser (lynx-dsp::fruity_phaser, src/core/FruityPhaser.{h,cpp}):
+    // state laws/texts and a default-state render of the Effect wrapper.
+    v.push(case("dsp.fruity_phaser", 1e-6, || {
+        use lynx_dsp::fruity_phaser as fp;
+        let mut out = Vec::new();
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        fp::to_params(&fp::DEFAULTS, &mut p);
+        out.extend(fp::from_params(&p).iter().map(|v| *v as f32));
+        let bytes = fp::serialize(&fp::DEFAULTS);
+        out.push(fp::parse(&bytes).expect("state round trip")[8] as f32);
+        for s in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(fp::sweep_hz(s, false));
+            out.push(fp::sweep_hz(s, true));
+            push_text(&mut out, &fp::sweep_text(s, false));
+            for prm in 0..fp::PARAMS as i32 {
+                push_text(&mut out, fp::param_name(prm));
+                push_text(&mut out, &fp::param_text(prm, s));
+            }
+        }
+        let mut e = fp::make();
+        e.prepare(RATE);
+        out.extend(render_effect(&mut e, &p, 256));
+        out
+    }));
+
+    // Kepler pure-logic surface (lynx-dsp-b::kepler, src/core/Kepler.{h,cpp}):
+    // the 11-point law tables, the panel map, the defaults and the
+    // automatable-parameter lists. The engine render itself needs runtime
+    // DLL tables and is not ported, so there is no render case.
+    v.push(case("dspb.kepler", 0.0, || {
+        use lynx_dsp_b::kepler as k;
+        let mut out = Vec::new();
+        out.push(k::PARAM_COUNT as f32);
+        for table in [
+            &k::T_DCO_LFO[..],
+            &k::T_CUTOFF_LOG2[..],
+            &k::T_DECAY[..],
+            &k::T_RELEASE[..],
+            &k::T_LFO_CUTOFF[..],
+            &k::T_ATTACK[..],
+            &k::T_SUB_VOL[..],
+            &k::T_ENV_CUTOFF[..],
+            &k::T_LFO_DELAY[..],
+            &k::T_LFO_RATE[..],
+            &k::T_ARP_RATE[..],
+        ] {
+            for x in [0.0f32, 0.25, 0.5, 0.75, 1.0, -0.5, 1.5] {
+                let t: &[f32; 11] = table.try_into().unwrap();
+                out.push(k::table(t, x));
+            }
+        }
+        for v in k::T_ARP_SYNC {
+            out.push(v as f32);
+        }
+        for i in -2..40 {
+            out.push(k::panel_to_internal(i) as f32);
+        }
+        for i in [0, 3, 8, 11, 14, 0x36, 0x46, 0x71, 0x9a, 0x100, 0x101, -1, 999] {
+            out.push(k::default_param(i));
+            out.push(k::exo_default_param(i));
+            out.push(k::kepler_exo_default(i));
+        }
+        for (index, name) in k::kepler_params().iter().chain(k::kepler_exo_params().iter()) {
+            out.push(*index as f32);
+            push_text(&mut out, name);
+        }
+        let empty: &[u8] = &[];
+        out.push(if k::kepler_state_usable(empty) { 1.0 } else { 0.0 });
+        out.push(if k::kepler_exo_state(empty) { 1.0 } else { 0.0 });
+        out.push(if k::kepler_exo_in_fl_wrapper(empty) { 1.0 } else { 0.0 });
+        out.push(k::kepler_panel_offset(empty, 0) as f32);
+        out.push(k::kepler_value(empty, 0, false).unwrap_or(-1.0));
+        out
+    }));
+
+    // Frequency Shifter (lynx-dsp::freq_shifter_fl, src/core/FreqShifterFl.{h,cpp}):
+    // state laws/texts and a default-state render of the Effect wrapper.
+    v.push(case("dsp.freq_shifter_fl", 1e-6, || {
+        use lynx_dsp::freq_shifter_fl as fs;
+        let mut out = Vec::new();
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        fs::to_params(&fs::State::default(), &mut p);
+        out.extend(fs::State::default().raw.iter().map(|v| *v as f32));
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            for prm in -1..fs::NUM_PARAMS as i32 {
+                push_text(&mut out, &fs::param_text(prm, v));
+            }
+        }
+        let mut e = fs::make();
+        e.prepare(RATE);
+        out.extend(render_effect(&mut e, &p, 256));
+        out
+    }));
+
+    // Ogun pure-logic surface (lynx-dsp-b::ogun, src/core/Ogun.{h,cpp}): the
+    // zlib stored-block round trip and the raw parameter accessors on a
+    // synthetic version-14 state. The render engine is not ported there.
+    v.push(case("dspb.ogun", 0.0, || {
+        use lynx_dsp_b::ogun as o;
+        let mut out = Vec::new();
+        let body: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let stored = o::zlib_stored(&body);
+        let back = o::inflate_zlib(&stored, false, 4096).expect("stored round trip");
+        out.push(back.len() as f32);
+        out.extend(back.iter().step_by(37).map(|b| *b as f32));
+        out.push(o::inflate_zlib(&stored, false, 16).map(|v| v.len()).unwrap_or(999) as f32);
+        let mut state = 14u32.to_le_bytes().to_vec();
+        state.extend_from_slice(&stored);
+        for i in [0, 1, 53, 63, 64, 65, -1, 66] {
+            out.push(o::ogun_param(&state, i).unwrap_or(-999) as f32);
+        }
+        out.push(o::ogun_set_param(&mut state, 3, 0x1234_5678) as i32 as f32);
+        out.push(o::ogun_param(&state, 3).unwrap_or(-999) as f32);
+        out.push(o::ogun_current_layout(&state).len() as f32);
+        out.push(o::ogun_current_layout(&[]).len() as f32);
+        out.push(if o::ogun_state_usable(&[]) { 1.0 } else { 0.0 });
+        out.push(if o::autogun_state_usable(&[]) { 1.0 } else { 0.0 });
+        out.push(if o::ogun_links_velocity(&[], false) { 1.0 } else { 0.0 });
+        out.push(o::OGUN_REVERB_ON_INDEX as f32);
+        out.push(o::OGUN_DELAY_TEMPO_INDEX as f32);
+        out.push(o::OGUN_DELAY_ON_INDEX as f32);
+        out
+    }));
+
+    // Slayer pure-logic surface (lynx-dsp-b::slayer, src/core/Slayer.{h,cpp}):
+    // the state reader, control maxima and the host-level laws. The render
+    // engine needs runtime DLL tables and is not ported there.
+    v.push(case("dspb.slayer", 0.0, || {
+        use lynx_dsp_b::slayer as s;
+        let mut out = Vec::new();
+        out.push(s::PARAM_COUNT as f32);
+        for i in -2..32 {
+            out.push(s::slayer_param_max(i) as f32);
+        }
+        for version in [0i32, 1, 2] {
+            let mut state = version.to_le_bytes().to_vec();
+            for i in 0..29i32 {
+                state.extend_from_slice(&(i * 37 - 100).to_le_bytes());
+            }
+            out.push(if s::slayer_state_usable(&state) { 1.0 } else { 0.0 });
+            out.extend(s::slayer_state_params(&state).iter().step_by(7).map(|v| *v as f32));
+        }
+        out.push(if s::slayer_state_usable(&[]) { 1.0 } else { 0.0 });
+        for v in [0.0, 0.1, 0.5, 1.0, 2.0] {
+            out.push(s::midi_velocity(v) as f32);
+        }
+        for p in [0.0f32, 5900.0, 6000.0, 6100.0, 20000.0] {
+            out.push(s::key_from_pitch(p) as f32);
+        }
+        for c in [-2400, -1200, -100, 0, 100, 1200, 2400] {
+            out.push(s::pitch_bend(c) as f32);
+        }
+        for pan in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+            out.push(s::midi_pan(pan) as f32);
+            let (l, r) = s::pan_law(pan as f32, 0.8);
+            out.push(l);
+            out.push(r);
+            let (l, r) = s::host_gains(s::midi_pan(pan), 0.4);
+            out.push(l);
+            out.push(r);
+        }
+        out
+    }));
+
+    // Fruity Delay Bank (lynx-dsp::fruity_delay_bank, src/core/FruityDelayBank.{h,cpp}):
+    // the state round trip, control/global texts and a default render.
+    v.push(case("dsp.fruity_delay_bank", 1e-6, || {
+        use lynx_dsp::fruity_delay_bank as db;
+        let mut out = Vec::new();
+        let state = db::default_state();
+        out.push(state.version as f32);
+        let bytes = db::serialise(&state);
+        out.push(bytes.len() as f32);
+        let back = db::parse(&bytes).expect("state round trip");
+        out.extend(back.p.iter().step_by(17).map(|v| *v as f32));
+        for i in [-1, 0, 1, 4, 20, 130, 131, 132, 133] {
+            push_text(&mut out, db::control_name(i));
+            out.push(db::control_min(i) as f32);
+            out.push(db::control_max(i) as f32);
+            push_text(&mut out, &db::control_text(&state, i, 64));
+        }
+        for i in [-1, 0, 1, 2, 3, 4] {
+            push_text(&mut out, db::global_name(i));
+            push_text(&mut out, &db::global_text(i, 0.5));
+        }
+        let mut e = db::make(&bytes);
+        e.prepare(RATE);
+        let p = [0.5f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        out.extend(render_effect(&mut e, &p, 256));
+        out
+    }));
+
+    // Fruity Dynamics (lynx-dsp::fruity_dynamics, src/core/FruityDynamics.{h,cpp}):
+    // a limiter state through parse/to_params/text laws, then the engine render
+    // sampled across the whole buffer.
+    v.push(case("dsp.fruity_dynamics", 1e-6, || {
+        let mut out = Vec::new();
+        let mut state = Vec::new();
+        state.extend_from_slice(&7i32.to_le_bytes());
+        for x in [1300i32, 1000, 800, 1115, 3, 5000, 3, 2882, 1000, 0, 0, 0, 6666, 1, 650, 1000, 0, 4187] {
+            state.extend_from_slice(&x.to_le_bytes());
+        }
+        state.resize(0xA4, 0);
+        state.extend_from_slice(&0i32.to_le_bytes());
+        state.push(0);
+        let parsed = fruity_dynamics::parse_limiter(&state).expect("limiter state parses");
+        let mut params: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        fruity_dynamics::limiter_to_params(&parsed, &mut params);
+        for i in 0..fruity_dynamics::LIMITER_CONTROLS {
+            push_text(&mut out, fruity_dynamics::limiter_param_name(i as i32));
+            push_text(&mut out, &fruity_dynamics::limiter_param_text(i as i32, params[i]));
+        }
+        out.push(fruity_dynamics::limiter_comp_transfer(&params, 0.25));
+        out.push(fruity_dynamics::normalised(500, 0, 1000));
+        out.push(fruity_dynamics::raw(0.5, 0, 1000) as f32);
+        let (mut l, mut r) = (probe(2048), probe_r(2048));
+        let mut fx = fruity_dynamics::make_limiter(Some(&params));
+        fx.prepare(44100.0);
+        out.push(fx.latency_samples() as f32);
+        for s in (0..2048).step_by(512) {
+            fx.process(&mut l[s..s + 512], &mut r[s..s + 512], 512, &params, 120.0);
+        }
+        for i in (0..2048).step_by(32) {
+            out.push(l[i]);
+            out.push(r[i]);
+        }
+        out
+    }));
+
+    // Love Philter (lynx-dsp::love_philter, src/core/LovePhilter.{h,cpp}): the
+    // parameter index map and texts, the stored-block zlib round trip, and the
+    // envelope flattening on a synthetic document envelope.
+    v.push(case("dsp.love_philter", 1e-6, || {
+        let mut out = Vec::new();
+        for i in [0i32, 6, 8, 48, 102] {
+            out.push(love_philter::fl_index_of(i) as f32);
+            out.push(love_philter::param_of_fl_index(love_philter::fl_index_of(i)) as f32);
+            push_text(&mut out, &love_philter::param_text(i, 0.5));
+        }
+        push_text(&mut out, love_philter::type_short_name(3));
+        let data: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let stored = love_philter::zlib_stored(&data);
+        out.push(stored.len() as f32);
+        let back = love_philter::inflate_zlib(&stored, 1 << 20).expect("stored block inflates");
+        out.extend(back.iter().step_by(53).map(|b| *b as f32));
+        let mut env = love_philter::DocEnv::default();
+        env.pts = vec![
+            love_philter::DocPoint { dt: 0.0, y: 0.0, tension: 0.0, mode: 0, pad: [0; 3] },
+            love_philter::DocPoint { dt: 0.1, y: 1.0, tension: 0.4, mode: 1, pad: [0; 3] },
+            love_philter::DocPoint { dt: 0.2, y: 0.25, tension: -0.5, mode: 0, pad: [0; 3] },
+            love_philter::DocPoint { dt: 0.3, y: 0.0, tension: 0.0, mode: 2, pad: [0; 3] },
+        ];
+        out.extend(love_philter::curve_shape(&env, false, 48, 1.0));
+        out.extend(love_philter::curve_shape(&env, true, 48, 1.0));
+        out
+    }));
+
+    // Harmor patch tables (lynx-dsp-b::harmor_patch, src/core/Harmor.cpp): the
+    // g3 law, numpy-style pairwise sums and the phaser type tables.
+    v.push(case("dspb.harmor_patch", 1e-6, || {
+        let mut out = Vec::new();
+        for x in [-2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0] {
+            out.push(harmor_patch::g3(x) as f32);
+        }
+        for n in [0usize, 1, 7, 8, 9, 31, 127, 128, 129, 300] {
+            let a: Vec<f64> = (0..n).map(|i| ((i * 37 % 101) as f64 - 50.0) / 7.0).collect();
+            out.push(harmor_patch::pairwise_sum_f64(&a) as f32);
+        }
+        for code in [199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210] {
+            let info = harmor_patch::phaser_info(code);
+            out.push(info.n as f32);
+            out.push(info.f18 as f32);
+            out.push(info.f1c as f32);
+            let t = harmor_patch::phaser_table(code);
+            out.push(t.len() as f32);
+            let step = (t.len() / 16).max(1);
+            out.extend(t.iter().step_by(step).take(16));
+        }
+        out
+    }));
+
+    // Sytrus state logic (lynx-dsp-b::sytrus, src/core/Sytrus.cpp): the raw
+    // accessors, the state round trip, the RTF text, the gain curve and the
+    // settings page.
+    v.push(case("dspb.sytrus", 1e-6, || {
+        let mut out = Vec::new();
+        let mut st = sytrus::StateRaw::default();
+        st.ver = 25;
+        st.main = vec![0u8; 962];
+        for (i, x) in [128i32, -3, 256, 77, 1000].into_iter().enumerate() {
+            st.main[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+        st.b4f6 = 1;
+        st.b4f7 = vec![3, 1, 4, 1, 5];
+        st.units[0].op = (0..64u8).collect();
+        for (u, unit) in st.units.iter_mut().enumerate() {
+            unit.art = (0..sytrus::K_ARTS[u]).map(|_| sytrus::ArtRaw::default()).collect();
+        }
+        out.push(st.mget(0) as f32);
+        out.push(st.mget(4) as f32);
+        out.push(st.mget(-1) as f32);
+        out.push(st.cell(0, 1, 2) as f32);
+        out.push(st.b4f7at(2) as f32);
+        out.push(st.b4f7at(20) as f32);
+        out.push(if st.gibbs() { 1.0 } else { 0.0 });
+        out.push(sytrus::op_int(&st.units[0], 4) as f32);
+        out.push(sytrus::op_int(&st.units[0], 80) as f32);
+        let bytes = sytrus::write_state(&st);
+        out.push(bytes.len() as f32);
+        let back = sytrus::parse_state(&bytes).expect("state round trip");
+        out.push(back.ver as f32);
+        out.push(back.b500 as f32);
+        out.push(back.mget(3) as f32);
+        let rtf = b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}\\f0 Hello\\tab | LYNX\\r\n\\par Line two\\'e9\\r\n\\par }";
+        out.extend(sytrus::rtf_plain_text(rtf).iter().map(|c| *c as f32));
+        for v in [-256, -128, -1, 0, 1, 64, 128, 256] {
+            out.push(sytrus::g_curve(v, 256));
+        }
+        for s in sytrus::settings().iter().take(6) {
+            push_text(&mut out, &s.name);
+            out.push(s.index as f32);
+            out.push(s.low as f32);
+            out.push(s.high as f32);
+        }
+        for i in [-1, 0, 1, 2, 500] {
+            out.push(if sytrus::automatable(i) { 1.0 } else { 0.0 });
+        }
+        out
+    }));
+
+    // Harmor control tables (lynx-dsp-b::harmor, src/core/Harmor.cpp): the
+    // channel-window control list, FL's parameter slot/range/state laws and
+    // the IPP 11-bit exp/ln models.
+    v.push(case("dspb.harmor", 1e-6, || {
+        use lynx_dsp_b::harmor as h;
+        let mut out = Vec::new();
+        out.push(h::PART_PARAM_COUNT as f32);
+        out.push(h::GLOBAL_PARAM_COUNT as f32);
+        out.push(h::FL_PARAM_COUNT as f32);
+        let cs = h::controls();
+        out.push(cs.len() as f32);
+        for c in cs.iter().step_by(7) {
+            out.push(c.part as f32);
+            out.push(c.index as f32);
+            out.push(c.low as f32);
+            out.push(c.high as f32);
+            out.push(if c.invert { 1.0 } else { 0.0 });
+            push_text(&mut out, &c.name);
+        }
+        for k in [-1i32, 0, 1, 2, 50, 385, 386, 400, 500, 824, 825] {
+            match h::fl_param_slot(k) {
+                Some((p, i)) => {
+                    out.push(p as f32);
+                    out.push(i as f32);
+                }
+                None => out.push(-999.0),
+            }
+            match h::fl_param_range(k) {
+                Some((lo, hi)) => {
+                    out.push(lo as f32);
+                    out.push(hi as f32);
+                }
+                None => out.push(-999.0),
+            }
+            out.push(if h::fl_param_in_state(k) { 1.0 } else { 0.0 });
+            out.push(if h::automatable(k) { 1.0 } else { 0.0 });
+            out.push(h::fl_raw_of(k, 0.5) as f32);
+        }
+        for x in [-90.0f32, -10.0, -1.0, 0.0, 0.5, 1.0, 10.0, 90.0] {
+            let e = h::ipp_exp_a11_model(x);
+            out.push(e);
+            out.push(h::ipp_ln_a11_model(e));
+        }
+        for (p, i) in [(-1, 0), (0, 0), (0, 1), (1, 4), (0, 81), (0, 999)] {
+            match h::control_name(p, i) {
+                Some(n) => {
+                    out.push(1.0);
+                    push_text(&mut out, &n);
+                }
+                None => out.push(0.0),
+            }
+        }
+        out
+    }));
+
+    // Harmor image (lynx-dsp-b::harmor_image, src/core/Harmor.cpp): the stored
+    // image object, the plane sampler with its interpolation curves, pixel/gain
+    // laws, loop setup and the position state.
+    v.push(case("dspb.harmor_image", 1e-6, || {
+        use lynx_dsp_b::harmor_image as hi;
+        fn put_i32(b: &mut Vec<u8>, v: i32) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_f32(b: &mut Vec<u8>, v: f32) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_f64(b: &mut Vec<u8>, v: f64) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        let mut b = Vec::new();
+        put_i32(&mut b, 0);
+        put_i32(&mut b, 0);
+        put_i32(&mut b, 1);
+        put_f32(&mut b, 0.25);
+        put_f64(&mut b, -1.0);
+        put_f64(&mut b, -1.0);
+        put_f64(&mut b, 0.0);
+        put_i32(&mut b, 2);
+        put_i32(&mut b, 3);
+        put_i32(&mut b, 1);
+        for v in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            put_f32(&mut b, v);
+        }
+        put_i32(&mut b, 1);
+        for i in 0..6 {
+            put_f32(&mut b, 0.5 + i as f32 * 0.25);
+        }
+        put_i32(&mut b, 0);
+        let d = hi::parse_image(&b);
+        out.push(if d.usable { 1.0 } else { 0.0 });
+        out.push(d.cols as f32);
+        out.push(d.rows as f32);
+        out.push(d.stride as f32);
+        out.push(d.loop_mode as f32);
+        out.push(d.f100);
+        out.extend(d.gain.iter().take(16));
+        out.extend(d.freq.iter().take(16));
+        out.push(if hi::parse_image(&b[..20]).usable { 1.0 } else { 0.0 });
+
+        let mut im = hi::Image::default();
+        im.cols = 4;
+        im.rows = 1;
+        im.stride = 8;
+        im.gain = (0..32).map(|i| (i % 8) as f32 * 10.0).collect();
+        im.freq = vec![0.0; 32];
+        for pos in [-1.0, 0.0, 0.5, 1.0, 1.5, 2.25, 3.0, 4.0, 9.0] {
+            out.push(im.colidx(pos as i64) as f32);
+        }
+        let mut col = [0.0f32; 1];
+        for interp in [0i32, 1, 2, 3, 4, 5, 6] {
+            im.column1(&im.gain.clone(), 1.5, interp, 1, &mut col);
+            out.push(col[0]);
+        }
+        let mut pix = [0.0f32; 3];
+        im.stride = 3;
+        im.pix2amp(&[0.0, 127.5, 255.0], &mut pix);
+        out.extend(pix);
+        im.k38 = 2.0;
+        im.set_gain_scale(0.0);
+        out.push(im.k30);
+        out.push(im.k34);
+        im.set_gain_scale(100.0);
+        out.push(im.k30);
+        out.push(im.k34);
+
+        im.cols = 10;
+        im.stride = 1;
+        let d0 = hi::ImageData { loop_mode: 0, e8: 2.0, f0: 8.0, f8: 0.0, ..Default::default() };
+        let mut why = String::new();
+        out.push(if im.loop_setup(&d0, &mut why) { 1.0 } else { 0.0 });
+        for x in [im.s60, im.s68, im.s70, im.s88, im.k90 as f64, im.k94 as f64] {
+            out.push(x as f32);
+        }
+        let d2 = hi::ImageData { loop_mode: 2, e8: 2.0, f0: 8.0, f8: 0.0, ..Default::default() };
+        out.push(if im.loop_setup(&d2, &mut why) { 1.0 } else { 0.0 });
+        for x in [im.s88, im.s70, im.s68] {
+            out.push(x as f32);
+        }
+        let d3 = hi::ImageData { loop_mode: 0, f100: 1.0, ..Default::default() };
+        out.push(if im.loop_setup(&d3, &mut why) { 1.0 } else { 0.0 });
+        out.push(why.len() as f32);
+
+        im.lm = 0;
+        im.s68 = 4.0;
+        let mut p = hi::ImagePos::new();
+        p.step(&im, 0.25, 0.0, false, 1.0, 0.0);
+        out.push(p.pos as f32);
+        out.push(if p.ended { 1.0 } else { 0.0 });
+        p.step(&im, 1.0, 0.0, false, 1.0, 0.0);
+        out.push(p.pos as f32);
+        out.push(if p.ended { 1.0 } else { 0.0 });
+        im.lm = 1;
+        im.s60 = 1.0;
+        im.s70 = 2.0;
+        im.k5c = 0;
+        let mut p2 = hi::ImagePos::new();
+        p2.acc = 5.0;
+        p2.step(&im, 0.0, 0.0, false, 1.0, 0.0);
+        out.push(p2.pos as f32);
+        out
+    }));
+
+    // Effect response (lynx-fx::effect_response, src/core/EffectResponse.h):
+    // the magnitude response and the input -> output transfer cycle of a
+    // default Bass Boost instance.
+    v.push(case("fx.effect_response", 1e-4, || {
+        let mut out = Vec::new();
+        let mut fx = lynx_fx::fl_legacy_fx::make_bass_boost();
+        let mut p: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[0] = 0.5;
+        p[1] = 0.75;
+        out.extend(effect_response::response_db(&mut *fx, &p, &[20.0, 100.0, 1000.0, 10000.0]));
+        out.extend(effect_response::transfer_cycle(&mut *fx, &p, 48));
+        out
+    }));
+
+    // Vintage Phaser (lynx-dsp::vintage_phaser, src/core/VintagePhaser.{h,cpp}):
+    // the LYNX effect at its constructor defaults, rendering the probe pair in
+    // stereo so both channels and the oversampled feedback path are covered.
+    v.push(case("dsp.vintage_phaser", 1e-6, || {
+        let mut fx = vintage_phaser::make();
+        fx.prepare(RATE);
+        let mut p: EffectParams = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[0] = 0.4375;
+        p[1] = f32::from_bits(0x3f469efc);
+        p[2] = 0.5;
+        p[4] = 0.5;
+        p[5] = 0.5;
+        p[6] = 0.5;
+        p[15] = 0.5;
+        p[21] = 0.5;
+        p[30] = 1.0;
+        p[31] = 1.0;
+        p[33] = 1.0;
+        render_effect(&mut fx, &p, 512)
+    }));
+
+    // Sytrus engine curves and coefficients (lynx-dsp-b::sytrus_engine,
+    // src/core/Sytrus.cpp): the shape split, one period of the base waveform,
+    // the tension warp, FL's gain curve and the biquad coefficient codes.
+    v.push(case("dspb.sytrus_engine", 1e-6, || {
+        let mut out = Vec::new();
+        for s in [-256i32, -64, 0, 64, 128, 160, 256, 320, 384, 512] {
+            let sp = sytrus_engine::shape_params(s);
+            out.push(sp.m as f32);
+            out.push(sp.a0 as f32);
+            out.push(sp.t as f32);
+            out.push(sp.p as f32);
+            for i in 0..8 {
+                out.push(sytrus_engine::base_shape(i as f64 / 8.0, &sp) as f32);
+            }
+        }
+        for k in [-1.0f64, -0.5, 0.0, 0.5, 1.0] {
+            let c = sytrus_engine::TensionCurve::new(k);
+            for i in 0..8 {
+                out.push(c.at(i as f64 / 8.0) as f32);
+            }
+        }
+        for x in [-1.0f64, 0.0, 0.5, 1.0, 2.0] {
+            out.push(sytrus_engine::g11(x) as f32);
+        }
+        for code in [1i32, 2, 3, 4, 5, 6, 8] {
+            let mut o = [0.0f64; 5];
+            sytrus_engine::biquad_coefs(code, 1.7, 0.4, 0.6, 0.8, &mut o);
+            out.extend(o.iter().map(|x| *x as f32));
+        }
+        out
+    }));
+
+    // Harmor resynthesis loader (lynx-dsp-b::harmor_resynth,
+    // src/core/HarmorResynth.{h,cpp}): the plain RIFF/WAVE reader for every
+    // sample width, stereo mixed as FL does, and the rejected headers.
+    v.push(case("dspb.harmor_resynth", 1e-6, || {
+        fn wav(fmt: u16, ch: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            let u32p = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+            let u16p = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
+            b.extend_from_slice(b"RIFF");
+            u32p(&mut b, 36 + data.len() as u32);
+            b.extend_from_slice(b"WAVEfmt ");
+            u32p(&mut b, 16);
+            u16p(&mut b, fmt);
+            u16p(&mut b, ch);
+            u32p(&mut b, rate);
+            u32p(&mut b, rate * ch as u32 * (bits as u32 / 8));
+            u16p(&mut b, ch * (bits / 8));
+            u16p(&mut b, bits);
+            b.extend_from_slice(b"data");
+            u32p(&mut b, data.len() as u32);
+            b.extend_from_slice(data);
+            b
+        }
+        let d16: Vec<u8> = [16384i16, -32768, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d32 = (1i32 << 30).to_le_bytes();
+        let dfloat = (-0.25f32).to_le_bytes();
+        let mut dstereo = Vec::new();
+        for v in [10000i16, -20000, 30000] {
+            dstereo.extend_from_slice(&v.to_le_bytes());
+            dstereo.extend_from_slice(&(v / 2).to_le_bytes());
+        }
+        let inputs = [
+            wav(1, 1, 44100, 16, &d16),
+            wav(1, 1, 8000, 8, &[255, 128, 0]),
+            wav(1, 1, 8000, 24, &[0x00, 0x00, 0x40]),
+            wav(1, 1, 8000, 32, &d32),
+            wav(3, 1, 48000, 32, &dfloat),
+            wav(1, 2, 44100, 16, &dstereo),
+        ];
+        let mut out = Vec::new();
+        for bytes in &inputs {
+            match harmor_resynth::read_wav_mono(bytes) {
+                Some(s) => {
+                    out.push(1.0);
+                    out.push(s.rate as f32);
+                    out.push(s.mono.len() as f32);
+                    out.extend_from_slice(&s.mono);
+                }
+                None => out.push(-1.0),
+            }
+        }
+        for bad in [&b"RIFF"[..], &[][..], &b"wvpk-not-decoded-here"[..]] {
+            out.push(if harmor_resynth::read_wav_mono(bad).is_some() { 1.0 } else { 0.0 });
+        }
+        out
+    }));
+
     v
 }
 
@@ -1959,6 +2681,33 @@ fn coverage_manifest_is_complete() {
         }
     }
 } 
+
+/// Anvil Bus knob laws and measured drive gains from
+/// `tests/Anvil190fkTests.inc` (`anvil190fk_knob_laws_round_trip`), checked
+/// against the `lynx-dsp` port (`src/core/AnvilBus.h`).
+#[test]
+fn anvil_knob_laws_match_cpp() {
+    use lynx_dsp::anvil_bus as a;
+    assert!((a::damp_hz(a::damp_value(1000.0)) - 1000.0).abs() < 0.01);
+    assert!((a::damp_hz(0.0) - 500.0).abs() < 1e-9);
+    assert!((a::damp_hz(1.0) - 20000.0).abs() < 1e-6);
+    assert!((a::trim_db(a::trim_value(-12.0)) + 12.0).abs() < 1e-4);
+    assert_eq!(a::trim_db(1.0), 0.0);
+    assert!((a::trim_db(0.0) + 70.0).abs() < 1e-9);
+    assert!(a::output_db(a::output_value(0.0)).abs() < 1e-5);
+    assert!((a::output_db(1.0) - 12.0).abs() < 1e-9);
+    assert!((a::output_db(0.0) + 40.0).abs() < 1e-9);
+    assert!((a::transients_amount(a::transients_value(-0.5)) + 0.5).abs() < 1e-6);
+    assert_eq!(a::transients_amount(0.5), 0.0);
+    assert!((a::boom_hz(a::boom_hz_value(80.0)) - 80.0).abs() < 1e-4);
+    for t in [a::Type::Soft, a::Type::Medium, a::Type::Hard] {
+        assert_eq!(a::type_of(a::type_value(t)), t);
+    }
+    assert!((a::drive_gain_db(a::Type::Soft, 1.0) - 11.52).abs() < 1e-9);
+    assert!((a::drive_gain_db(a::Type::Medium, 0.25) - 5.73).abs() < 1e-9);
+    assert!((a::drive_gain_db(a::Type::Hard, 0.75) - (7.75 + 14.23) / 2.0).abs() < 1e-9);
+    assert_eq!(a::drive_gain_db(a::Type::Hard, 0.0), 1.97);
+}
 
 /// `lynx_dsp::limiter_law` constants must match `src/core/LimiterLaw.h`.
 #[test]

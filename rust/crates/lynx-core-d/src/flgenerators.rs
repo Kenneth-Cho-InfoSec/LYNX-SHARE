@@ -1516,4 +1516,198 @@ mod tests {
         spec[0] = 1.0;
         assert_eq!(wave_from_spectrum(&spec), Waveform::Sine);
     }
+
+    // Derived from FlGenerators.cpp Sakura: the parameter reader rejects a non-finite
+    // control while the synth clamps it, and both need the full tag and size.
+    #[test]
+    fn sakura_rejects_nonfinite_but_synth_clamps() {
+        let base = sslf(b"1rkS", 12, &[0.2f32; 146]);
+        assert!(sakura_params(&base).is_some());
+        let mut bad = base.clone();
+        bad[12 + 4 * 50..12 + 4 * 51].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(sakura_params(&bad).is_none());
+        let mut s = SynthSettings::default();
+        assert!(synth_from_sakura(&bad, &mut s)); // the synth clamps instead
+        assert!(sakura_params(&base[..12 + 146 * 4 - 1]).is_none());
+        let mut tag = base.clone();
+        tag[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(sakura_params(&tag).is_none());
+    }
+
+    // Derived from FlGenerators.cpp GMS: the Syn3 tag reads its parameters at 0xE04, and
+    // "digital" is a square an octave up while "smooth sub" / "string" are triangles.
+    #[test]
+    fn gms_syn3_and_wave_names() {
+        let size = 0xE04 + 212 * 4;
+        let mut d = vec![0u8; 8 + size];
+        d[0..4].copy_from_slice(b"SSLF");
+        d[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        d[8..12].copy_from_slice(&0x53796E33u32.to_le_bytes()); // Syn3
+        for (k, name) in ["digital.wav", "smooth sub.wav", "string.wav"].iter().enumerate() {
+            let at = 8 + 4 + 512 * k;
+            d[at..at + name.len()].copy_from_slice(name.as_bytes());
+        }
+        for i in 0..212 {
+            let at = 8 + 0xE04 + 4 * i;
+            d[at..at + 4].copy_from_slice(&0.5f32.to_le_bytes());
+        }
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        assert!(synth_from_gms(&d, 120.0, &mut s, &mut g));
+        assert_eq!(s.osc[0].wave, Waveform::Square);
+        assert_eq!((s.osc[1].wave, s.osc[2].wave), (Waveform::Triangle, Waveform::Triangle));
+        assert_eq!((s.osc[0].octave, s.osc[1].octave), (1, 0)); // digital goes up an octave
+    }
+
+    // Derived from FlGenerators.cpp synthResonanceForQ / ogunUniform: both ends clamp, a
+    // negative count is empty, lo == hi is flat, and the seed decides the sequence.
+    #[test]
+    fn resonance_and_uniform_edges() {
+        assert_eq!(synth_resonance_for_q(0.0), synth_resonance_for_q(1e-3));
+        assert_eq!(synth_resonance_for_q(0.0), 0.0); // the lower clamp
+        assert_eq!(synth_resonance_for_q(1e9), 1.0); // the upper clamp
+        assert!((synth_resonance_for_q(1.0) - ((2.0 - 1.0) / 1.9) as f32).abs() < 1e-6);
+        assert!(synth_resonance_for_q(-1.0).is_finite());
+
+        assert!(ogun_uniform(-3, 0.0, 1.0, 7).is_empty());
+        assert!(ogun_uniform(5, 0.5, 0.5, 7).iter().all(|&v| v == 0.5));
+        assert_eq!(ogun_uniform(4, 0.0, 1.0, 42), ogun_uniform(4, 0.0, 1.0, 42));
+        assert_ne!(ogun_uniform(4, 0.0, 1.0, 42), ogun_uniform(4, 0.0, 1.0, 43));
+    }
+
+    // Derived from FlGenerators.cpp Kepler: the "Kepler-1" signature, count 34…64, and the
+    // state long enough for that many parameters.
+    #[test]
+    fn kepler_count_and_signature_branches() {
+        let header = |count: i32, sig: &[u8; 8]| {
+            let mut kd = vec![0u8; 0x21];
+            kd[12..16].copy_from_slice(&9u32.to_le_bytes());
+            kd[16..24].copy_from_slice(sig);
+            kd[0x1D..0x21].copy_from_slice(&count.to_le_bytes());
+            kd
+        };
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        assert!(!synth_from_kepler(&header(33, b"Kepler-1"), &mut s, &mut g));
+        assert!(!synth_from_kepler(&header(65, b"Kepler-1"), &mut s, &mut g));
+        assert!(!synth_from_kepler(&header(34, b"Kepler-1"), &mut s, &mut g)); // no parameters yet
+        assert!(!synth_from_kepler(&header(34, b"Kepler-2"), &mut s, &mut g));
+        let mut ok = header(34, b"Kepler-1");
+        ok.extend_from_slice(&[0u8; 34 * 4]);
+        assert!(synth_from_kepler(&ok, &mut s, &mut g));
+    }
+
+    // Derived from FlGenerators.cpp Ogun's segment modes and the envelope lookup ends.
+    #[test]
+    fn ogun_segment_modes() {
+        assert_eq!(ogun_segment(0.5, 0, 0.0), 0.5);
+        assert!(ogun_segment(0.5, 0, 5.0) > 0.5 && ogun_segment(0.5, 0, -5.0) < 0.5);
+        assert_eq!(ogun_segment(0.3, 2, 5.0), 0.0); // stairs mode: flat
+        assert_eq!((ogun_segment(0.1, 5, 0.0), ogun_segment(0.5, 5, 0.0)), (0.0, 1.0));
+        assert_eq!(ogun_segment(0.3, 6, 1.0), 0.3); // count 0, positive: the plain ramp
+        assert!((0.0..=1.0).contains(&ogun_segment(0.4, 6, -1.0)));
+        assert!((ogun_segment(0.5, 7, 2.0) - 1.46875).abs() < 1e-12);
+        assert_eq!(ogun_segment(0.25, 9, 0.0), 0.25); // unknown mode: the ramp
+
+        assert_eq!(ogun_envelope_at(&[], 0.5), 0.0);
+        let env = vec![
+            OgunPoint { dx: 0.0, y: 0.2, tension: 0.0, mode: 0 },
+            OgunPoint { dx: 1.0, y: 1.0, tension: 0.0, mode: 0 },
+        ];
+        assert_eq!(ogun_envelope_at(&env, 0.0), 0.2);
+        assert_eq!(ogun_envelope_at(&env, 2.0), 1.0);
+    }
+
+    // Derived from FlGenerators.cpp drumSynthLiveSound: versions 3…8, indices below 120, and
+    // the index-th length-prefixed name.
+    #[test]
+    fn drum_synth_live_sound_branches() {
+        let state = |version: u32, index: u32, names: &[&str]| {
+            let mut d = version.to_le_bytes().to_vec();
+            d.extend_from_slice(&index.to_le_bytes());
+            for n in names {
+                d.push(n.len() as u8);
+                d.extend_from_slice(n.as_bytes());
+            }
+            d
+        };
+        assert_eq!(drum_synth_live_sound(&state(3, 0, &["Kick"])), Some("Kick".to_string()));
+        assert_eq!(drum_synth_live_sound(&state(8, 1, &["Kick", "Snare"])), Some("Snare".to_string()));
+        assert_eq!(drum_synth_live_sound(&state(2, 0, &["Kick"])), None);
+        assert_eq!(drum_synth_live_sound(&state(9, 0, &["Kick"])), None);
+        assert_eq!(drum_synth_live_sound(&state(3, 120, &["Kick"])), None);
+        assert_eq!(drum_synth_live_sound(&[3, 0, 0, 0, 0, 0, 0, 0]), None); // no name
+        let mut cut = state(3, 0, &["Kick"]);
+        cut.pop();
+        assert_eq!(drum_synth_live_sound(&cut), None); // name past the end
+        assert_eq!(drum_synth_live_sound(&state(3, 0, &[""])), None);
+    }
+
+    // Derived from FlGenerators.cpp Toxic's filter-mode switch: 0 is off, 1/2/3 map to the
+    // three filter types; a non-finite mode reads as 0.
+    #[test]
+    fn toxic_filter_mode_branches() {
+        let build = |mode: f32| {
+            let mut tf = vec![0.0f32; 301];
+            tf[25] = 1.0; // carrier 0
+            tf[103] = 0.8;
+            tf[15] = 0.5; // cutoff
+            tf[17] = 0.5; // key track
+            tf[300] = mode;
+            sslf(b"2iBT", 0x204C, &tf)
+        };
+        let mut s = SynthSettings::default();
+        let mut g = 0.0;
+        assert!(synth_from_toxic(&build(2.0), &mut s, &mut g));
+        assert_eq!(s.filter_type, 1);
+        assert!(s.ladder);
+        assert!(synth_from_toxic(&build(3.0), &mut s, &mut g));
+        assert_eq!(s.filter_type, 2);
+        let mut s = SynthSettings::default();
+        assert!(synth_from_toxic(&build(f32::NAN), &mut s, &mut g));
+        assert_eq!((s.filter_type, s.cutoff, s.ladder), (0, 20000.0, false));
+    }
+
+    // Derived from tests.cpp plugin_state_decoders_survive_garbage: random blobs must not crash,
+    // and whatever a generator accepts must give finite settings.
+    #[test]
+    fn garbage_states_never_panic() {
+        fn next(seed: &mut u32) -> u32 {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *seed >> 8
+        }
+        let mut seed = 77u32;
+        for _ in 0..200 {
+            let n = (next(&mut seed) % 600) as usize;
+            let blob: Vec<u8> = (0..n).map(|_| (next(&mut seed) & 0xFF) as u8).collect();
+            let mut s = SynthSettings::default();
+            let mut g = 0.0;
+            if synth_from_gms(&blob, 120.0, &mut s, &mut g) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite() && g.is_finite());
+            }
+            if synth_from_ogun(&blob, &mut s, &mut g) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite() && g.is_finite());
+            }
+            if synth_from_sakura(&blob, &mut s) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite());
+            }
+            if synth_from_poi_zone(&blob, &mut s, &mut g) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite() && g.is_finite());
+            }
+            if synth_from_bass_drum(&blob, &mut s, &mut g) {
+                assert!(s.decay.is_finite() && s.pitch_env.amount.is_finite() && g.is_finite());
+            }
+            if synth_from_toxic(&blob, &mut s, &mut g) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite() && g.is_finite());
+            }
+            if synth_from_kepler(&blob, &mut s, &mut g) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite() && g.is_finite());
+            }
+            if synth_from_morphine(&blob, &mut s, &mut g) {
+                assert!(s.cutoff.is_finite() && s.attack.is_finite() && g.is_finite());
+            }
+            // the lenient probes only need to survive
+            let _ = sakura_params(&blob);
+        }
+    }
 }

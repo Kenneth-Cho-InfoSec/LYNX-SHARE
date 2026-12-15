@@ -14,6 +14,7 @@ pub mod ara_documents;
 pub mod ara_sdk;
 pub mod clap_ext;
 pub mod clap_gui;
+pub mod latency_transport;
 pub mod low_latency;
 pub mod piece_plan;
 pub mod rack_latency;

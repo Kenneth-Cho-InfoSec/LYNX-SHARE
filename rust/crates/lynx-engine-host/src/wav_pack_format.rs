@@ -77,5 +77,9 @@ mod tests {
         let mut s = MemoryStream::new(data);
         assert!(create_reader_for(Some(&mut s), false, &Decoder).is_none());
         assert_eq!(s.position(), 0);
+        // with delete-if-fails the caller owns the stream: no rewind
+        let mut s = MemoryStream::new(data);
+        assert!(create_reader_for(Some(&mut s), true, &Decoder).is_none());
+        assert_eq!(s.position(), data.len() as u64);
     }
 }

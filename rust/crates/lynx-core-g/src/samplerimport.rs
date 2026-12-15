@@ -797,6 +797,165 @@ mod tests {
     }
 
     #[test]
+    fn path_helpers_match_the_cpp() {
+        assert_eq!(without_extension("a/b.c"), "a/b");
+        assert_eq!(without_extension("a.b/c"), "a.b/c"); // a dot in a folder is not an extension
+        assert_eq!(without_extension("noext"), "noext");
+        assert_eq!(without_extension("/x/.hidden"), "/x/");
+        assert_eq!(folder_of("a/b"), "a");
+        assert_eq!(folder_of("/b"), "");
+        assert_eq!(folder_of("b"), "");
+        assert_eq!(folder_of("a\\b/c"), "a\\b");
+        assert_eq!(join("", "n", '/'), "n");
+        assert_eq!(join("a/", "n", '\\'), "a/n");
+        assert_eq!(join("a\\", "n", '/'), "a\\n");
+        assert_eq!(join("a", "n", '/'), "a/n");
+        assert_eq!(file_name_of("a/b\\c.wav"), "c.wav");
+        assert_eq!(file_name_of("a/b/"), "");
+        assert_eq!(file_name_of("c.wav"), "c.wav");
+        assert_eq!(extension_of("A/B.WAV"), "wav");
+        assert_eq!(extension_of("a.b/c"), "");
+        assert_eq!(extension_of(".hidden"), "hidden");
+        assert_eq!(extension_of("a."), "");
+        assert!(handles("DWP") && handles("nki") && !handles("sf2"));
+        assert!(opens_as_program("SF2") && opens_as_program("sf3") && opens_as_program("gig"));
+        assert!(!opens_as_program("wav"));
+    }
+
+    #[test]
+    fn wav_file_edges_and_probing() {
+        // an empty payload is still a valid WAV
+        let w = wav_file(&[], 1, 16, 44100.0, -1, -1, -1);
+        assert_eq!(w.len(), 44);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 0);
+        // invalid channels / bits / rate give nothing
+        for (ch, bits, rate) in [(0, 16, 44100.0), (9, 16, 44100.0), (1, 0, 44100.0), (1, 40, 44100.0), (1, 16, 999.0), (1, 16, 768001.0)] {
+            assert!(wav_file(&[0; 8], ch, bits, rate, -1, -1, -1).is_empty(), "{ch} {bits} {rate}");
+        }
+        // 8-bit odd payload: padded to even, data size keeps the odd length
+        let w = wav_file(&[1, 2, 3], 1, 8, 44100.0, -1, -1, -1);
+        assert_eq!(w.len(), 44 + 3 + 1);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 3);
+        assert_eq!(w[47], 0);
+        // the smpl chunk: root only, then a loop (end inclusive)
+        let w = wav_file(&[0; 2], 1, 16, 44100.0, -1, -1, 200);
+        assert_eq!(&w[36..40], b"smpl");
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 36);
+        assert_eq!(u32::from_le_bytes(w[56..60].try_into().unwrap()), 127);
+        let w = wav_file(&[0; 2], 1, 16, 44100.0, 10, 50, 60);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 60);
+        assert_eq!(u32::from_le_bytes(w[72..76].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(w[88..92].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(w[92..96].try_into().unwrap()), 49);
+
+        // probe a real WAV: 8-bit stays 16-bit in the plugin, 24-bit becomes 32-bit
+        let mut z = Zone::default();
+        let w = wav_file(&[0; 10], 1, 8, 44100.0, -1, -1, -1);
+        assert!(probe_format(&w, w.len() as u64, &mut z));
+        assert_eq!((z.frames, z.channels, z.bits), (10, 1, 16));
+        let w = wav_file(&[0; 9], 1, 24, 48000.0, -1, -1, -1);
+        assert!(probe_format(&w, w.len() as u64, &mut z));
+        assert_eq!((z.frames, z.bits, z.rate as i32), (3, 32, 48000));
+        // the data chunk is bounded by the file size when it is smaller than the header says
+        let w = wav_file(&[0; 2], 1, 16, 44100.0, -1, -1, -1);
+        assert!(!probe_format(&w, 45, &mut z)); // one byte of PCM
+        assert!(probe_format(&w, 46, &mut z)); // both
+        // NCW: needs the 120-byte header and positive channels / frames
+        let mut ncw = vec![0u8; 120];
+        ncw[..8].copy_from_slice(&[0x01, 0xA8, 0x9E, 0xD6, 0x31, 0x01, 0x00, 0x00]);
+        ncw[8..10].copy_from_slice(&1u16.to_le_bytes());
+        ncw[10..12].copy_from_slice(&16u16.to_le_bytes());
+        ncw[12..16].copy_from_slice(&44100u32.to_le_bytes());
+        ncw[16..20].copy_from_slice(&100u32.to_le_bytes());
+        assert!(probe_format(&ncw, ncw.len() as u64, &mut z));
+        assert_eq!((z.channels, z.bits, z.frames), (1, 16, 100));
+        ncw[16..20].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!probe_format(&ncw, ncw.len() as u64, &mut z));
+        assert!(!probe_format(&ncw[..20], 20, &mut z));
+    }
+
+    #[test]
+    fn aiff_probe_and_state_file_checks() {
+        fn be16(v: u16) -> [u8; 2] { v.to_be_bytes() }
+        fn be32(v: u32) -> [u8; 4] { v.to_be_bytes() }
+        // FORM AIFF with one COMM chunk: 2 channels, 1000 frames, 16 bits, 44100 Hz (80-bit extended)
+        let mut comm = Vec::new();
+        comm.extend_from_slice(b"COMM");
+        comm.extend_from_slice(&be32(18));
+        comm.extend_from_slice(&be16(2));
+        comm.extend_from_slice(&be32(1000));
+        comm.extend_from_slice(&be16(16));
+        comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        let mut aiff = b"FORM".to_vec();
+        aiff.extend_from_slice(&be32((4 + comm.len()) as u32));
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend_from_slice(&comm);
+        let mut z = Zone::default();
+        assert!(probe_format(&aiff, aiff.len() as u64, &mut z));
+        assert_eq!((z.channels, z.frames, z.bits), (2, 1000, 16));
+        assert!((z.rate - 44100.0).abs() < 1e-6);
+        aiff[26..28].copy_from_slice(&be16(24)); // COMM bit depth 24 -> 32
+        assert!(probe_format(&aiff, aiff.len() as u64, &mut z));
+        assert_eq!(z.bits, 32);
+        // .dwp/.dwb wrapping: magic + version 36..38
+        let state = build_state(&Program { name: "P".into(), zones: vec![Zone { path: "/s/a.wav".into(), ..Default::default() }], groups: vec![] });
+        let mut file = b"DwBk".to_vec();
+        file.extend_from_slice(&36u32.to_le_bytes());
+        file.extend_from_slice(&state[4..]);
+        assert!(state_of_file(&file).is_some());
+        assert!(state_of_file(b"DwPr").is_none());
+        assert!(state_of_file(b"XwPr\x26\0\0\0").is_none());
+        let mut bad = b"DwPr".to_vec();
+        bad.extend_from_slice(&38u32.to_le_bytes());
+        bad.extend_from_slice(&[1, 2, 3]); // a tail shorter than a chunk header is ignored
+        assert!(state_of_file(&bad).is_some());
+        let mut short = b"DwPr".to_vec();
+        short.extend_from_slice(&38u32.to_le_bytes());
+        short.extend_from_slice(&1u32.to_le_bytes());
+        short.extend_from_slice(&100u64.to_le_bytes()); // a chunk longer than the file
+        assert!(state_of_file(&short).is_none());
+    }
+
+    #[test]
+    fn find_zone_sample_fallbacks() {
+        let m = mem();
+        assert_eq!(find_zone_sample("", "/p/x.dwp", &m), "");
+        assert_eq!(find_zone_sample("gone.wav", "", &m), "");
+        // %USERPROFILE% is replaced from the roots
+        let roots = FlPathRoots { home: "/home/u".into(), ..Default::default() };
+        assert_eq!(resolve_fl_path("%USERPROFILE%\\a.wav", &roots), "/home/u\\a.wav");
+        // DirectWave's folder named after the program
+        m.files.borrow_mut().insert("/prog/x/n.wav".into(), vec![0]);
+        assert_eq!(find_zone_sample("gone\\n.wav", "/prog/x.dwp", &m), "/prog/x/n.wav");
+        // the saved path's own folder, inside the program's folder
+        m.files.borrow_mut().insert("/prog/dir/m.wav".into(), vec![0]);
+        assert_eq!(find_zone_sample("old/dir/m.wav", "/prog/x.dwp", &m), "/prog/dir/m.wav");
+        // below the program's folder, then DirectWave's shared content library
+        m.files.borrow_mut().insert("/prog/deep/q.wav".into(), vec![0]);
+        assert_eq!(find_zone_sample("none\\q.wav", "/prog/x.dwp", &m), "/prog/deep/q.wav");
+        let m2 = mem();
+        m2.files.borrow_mut().insert("/docs/Image-Line/DirectWave/n.wav".into(), vec![0]);
+        assert_eq!(find_zone_sample("none\\n.wav", "/prog/x.dwp", &m2), "/docs/Image-Line/DirectWave/n.wav");
+    }
+
+    #[test]
+    fn store_samples_probes_a_path_and_fills_the_zone() {
+        let m = mem();
+        let wav = wav_file(&[0; 20], 2, 16, 48000.0, -1, -1, -1);
+        m.files.borrow_mut().insert("/s/x.wav".into(), wav);
+        let mut prog = Program {
+            name: "P".into(),
+            zones: vec![Zone { path: "/s/x.wav".into(), frames: 0, wav: Vec::new(), ..Default::default() }],
+            groups: vec![],
+        };
+        let mut rep = Report::default();
+        assert!(store_samples(&mut prog, &m, &mut rep));
+        assert_eq!((prog.zones[0].frames, prog.zones[0].channels, prog.zones[0].bits, prog.zones[0].rate as i32), (5, 2, 16, 48000));
+        assert!(prog.zones[0].wav.is_empty());
+    }
+
+    #[test]
     fn flp_wiring_finds_directwave_channel() {
         use lynx_formats::model::*;
         let mut m = mem();

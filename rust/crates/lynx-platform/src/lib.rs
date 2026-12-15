@@ -117,3 +117,8 @@ pub mod reference_match_panel;
 pub mod first_song_tour;
 pub mod os_keys_ui;
 pub mod file_choosers;
+pub mod touch_input;
+pub mod editor_tools;
+pub mod demo_mode;
+pub mod slot_watch;
+pub mod tools_guide_catalog;

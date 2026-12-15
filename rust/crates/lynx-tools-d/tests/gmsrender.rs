@@ -225,3 +225,39 @@ fn malformed_notes_and_bad_paths_match_the_cpp_tool() {
     assert_eq!(out.status.code(), Some(1));
     let _ = std::fs::remove_file(state);
 }
+
+#[test]
+fn hex_float_note_matches_decimal() {
+    // C strtod: 0x1.8p-1 is an initVol of 0.75, as sscanf("%lf") parses it.
+    let bin = Path::new(env!("CARGO_BIN_EXE_gmsrender"));
+    let state = state_file();
+    let run = |out: &Path, note: &str| -> i32 {
+        Command::new(bin)
+            .args([
+                state.to_str().unwrap(),
+                out.to_str().unwrap(),
+                "2048",
+                "44100",
+                "",
+                "blk=256",
+                "bpm=120",
+                "maxpoly=4",
+                "songpos=2.0",
+                "nofx",
+                note,
+            ])
+            .output()
+            .unwrap()
+            .status
+            .code()
+            .unwrap_or(-1)
+    };
+    let (a, b) = (tmp("hex.f32"), tmp("dec.f32"));
+    assert_eq!(run(&a, "note=0,60,0x1.8p-1,1.0,0.0,0.0"), 0);
+    assert_eq!(run(&b, "note=0,60,0.75,1.0,0.0,0.0"), 0);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    assert_eq!(std::fs::read(&a).unwrap().len(), 2048 * 2 * 4);
+    for p in [a, b, state] {
+        let _ = std::fs::remove_file(p);
+    }
+}

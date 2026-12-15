@@ -14,6 +14,8 @@ The MIDI / controller slice of `src/core` that had no home in `lynx-core`, `lynx
 | `core/OwnNotes.h` | `src/own_notes.rs` | whole file: `EchoGuard`, `ECHO_SECONDS` |
 | `core/LiveNote.h` | `src/live_note.rs` | whole file: `pack`, `key`, `velocity`, `on` |
 | `core/LiveKeys.h` | `src/live_keys.rs` | whole file: `Command`, `command_for`, `menu_key`; `Chord` from `lynx-platform::keys`, `Style` from `lynx-core::layoutstyle` |
+| `core/KeyMap.{h,cpp}` (typing-piano part) | `src/typing_piano.rs` | `typingPianoNote` + octave/root clamps, FL's 31 layouts and LYNX's generated `+ Chords`/`Chordmap` layouts (22), `parseScr`/`setUserLayouts` (thread-local registry), `chordRuleCheck`, scan-code places (`usKeyOfScanCode`/`scanCodeOfUsKey`/`physicalKey`) |
+| `core/KeyMap.{h,cpp}` (rest: the remappable class and the F1 sheet) | `src/keymap.rs` | the whole pure slice: `makeActions()` + `findAction`, `KeyMap` (defaults, user chords, JSON load/save, conflicts, shadowing, shortcut sets, FL File keys, function-key bindings), `displayString`, `settingsKeyPress`, `sheet::rows`/`keysText`; platform defaults in `src/os_keys.rs` |
 | `core/SessionKeys.h` | `src/session_keys.rs` | whole file: `Command`, `ALL`, `default_key_acts` (+ `_current`), `menu_key` (+ `_current`, `menu_key_on_os` for the Mac ⌘M branch); `Style`/`current` from `lynx-core::layoutstyle`, `Os`/`host_os` from `lynx-platform::modmap`. The dispatch of the keys (panel handlers in the grid / audio editor) stays app side, as in `LiveKeys` |
 | `core/NoteTools.{h,cpp}` (part) | `src/note_tools.rs` | only what `MidiTools` uses: `scales`, `inScale`, `snapToScale`, `stepOnScale` |
 | `core/MidiDrop.h` | `src/midi_drop.rs` | whole file; `MidiImport` groups come from `lynx-midi`, `TrackOnly` from `lynx-core` (`song::trackclips::trackonly`) |
@@ -88,12 +90,15 @@ Ported from the matching `tests/*Tests.inc`:
 | `tests/midi_drop.rs` | `tests/Workflow190iuTests.inc` (both MidiDrop tests) |
 | `tests/remote_plugins.rs` | `tests/Remote190aiTests.inc` (the pure parts; fake `LiveSession`/`StandIns`/`SessionParts` from `src/online.rs`) |
 | `tests/live_scales_als.rs` | `tests/MidiTools190oTests.inc` (`mt190o_live_scales_and_the_project_key_in_als`, .als half at snippet level: model → XML → model, Live 12 set/clip + Live 11 forms) |
-| `tests/live_keys.rs` | `tests/Details190ihTests.inc`, `tests/Details190ldTests.inc`, `tests/Ui034_190vmTests.inc`, `tests/QuickWins190vtTests.inc` (the `LiveKeys.h` checks; the `findAction` checks need the full key map and stay unported — rechecked: no dep of this crate has it, `lynx-platform::keys` is the chord part only, "The full key map (actions, defaults, JSON) is not part of this crate yet"). Hardening: exact `menu_key` for every command in all layouts, lowercase folding in every modifier group, and nearby/superset chords (Ctrl+Shift+Alt+…) staying `None` |
+| `tests/live_keys.rs` | `tests/Details190ihTests.inc`, `tests/Details190ldTests.inc`, `tests/Ui034_190vmTests.inc`, `tests/QuickWins190vtTests.inc` (the `LiveKeys.h` checks; the `findAction` halves are covered by `tests/keymap.rs` and `tests/keymap_class.rs`). Hardening: exact `menu_key` for every command in all layouts, lowercase folding in every modifier group, and nearby/superset chords (Ctrl+Shift+Alt+…) staying `None` |
 | `tests/session_keys.rs` | `tests/Rollup027Tests.inc` (`rollup027_ableton_style_keys_...`), `tests/Details190imTests.inc` (0 / Ctrl+E), `tests/Q5fix190rsTests.inc` (track keys) — the `SessionKeys.h` parts; the key-map halves of those tests stay with the key map. Every command's menu key and the Mac MIDI-Map branch (round 190uk) come from the header's switch |
 | `tests/support_note.rs` | `tests/Donate190fqTests.inc` (the `SupportNote.h` rules: 7 tests; the app / file / menu / Ko-fi checks stay in C++) |
 | `tests/live_record_view.rs` | `tests/Rec177dTests.inc` (the `liverec::audioSpan` and `liverec::LivePeaks` checks; the `takes::place` comparison needs the C++ takes module, not in this crate) |
 | `tests/live_fader.rs` | the measurements in `core/LiveFader.h` (used by `tests/Als190kaTests.inc`; no direct C++ test): the numbers come from the C++ header |
 | `tests/item_notes.rs` | `tests/Notes358_190tjTests.inc` (the pure `ItemNotes.h` checks: 4 tests; the window, the .lynx round trip and the 0.1.32 copy stay in C++) |
+| `tests/typing_piano.rs` | `tests/Typing168tTests.inc` (notes/layouts; the `KeyMap` `part`/`playsNote` checks are in `tests/keymap_class.rs`), `tests/TypingPlace190bmTests.inc` (all 3), `tests/Issues190qoTests.inc` (the two typing tests) |
+| `tests/keymap.rs` | the `findAction` checks in `tests/Details190ihTests.inc`, `tests/Details190ldTests.inc`, `tests/Feat132Tests.inc`, plus the defaults-table shape / no-conflicts checks |
+| `tests/keymap_class.rs` | `tests/OsKeys190ukTests.inc` (platform defaults, reserved keys, keys.json migration), `tests/KeySheet190sjTests.inc` (the F1 sheet), `tests/Round190vqTests.inc` (shortcut set), `tests/Q5fix190rsTests.inc` (FL File keys), `tests/Issue12Tests.inc` (user keys win, secondary windows), `tests/Issues167oTests.inc` (issue23), `tests/PrefsTests.inc` (shortcut-manager helpers), the KeyMap checks of `tests/Typing168tTests.inc`; the conflicts / shadowedBy / actionsWith edge laws follow `core/KeyMap.cpp` directly |
 
 Not ported from those files:
 
@@ -106,12 +111,15 @@ Not ported from those files:
   `MidiTools190oTests.inc`: the same tools with Live's exact notes are ported from
   `MidiTools190aaTests.inc`.
 
-`cargo test -p lynx-core-h`: all green (98 tests: 9 unit, 8 controller, 7 HeldNotes, 7 LiveKeys, 9 SessionKeys, 3 LiveScales/.als snippet,
-2 LiveRecordView, 3 MidiDrop, 5 + 4 + 4 + 2 MIDI-tool, 1 OwnNotes, 3 LiveNote, 12 RemotePlugins, 7 SupportNote,
-8 LiveFader, 4 ItemNotes). The LiveFader tests include the law's properties: monotone position → dB/gain, the
+`cargo test -p lynx-core-h`: all green (134 tests: 9 unit, 8 controller, 7 HeldNotes, 7 LiveKeys, 9 SessionKeys,
+7 KeyMap defaults, 20 KeyMap class/sheet/platform, 8 TypingPiano, 3 LiveScales/.als snippet, 2 LiveRecordView,
+3 MidiDrop, 5 + 4 + 4 + 2 MIDI-tool, 1 OwnNotes, 3 LiveNote, 12 RemotePlugins, 7 SupportNote, 8 LiveFader,
+4 ItemNotes). The LiveFader tests include the law's properties: monotone position → dB/gain, the
 `position_of_gain(gain_at(p))` round trip, and the table endpoints; the RemotePlugins ones include the exact
-C++ bound, limiter and outbox cases.
+C++ bound, limiter and outbox cases; the KeyMap class tests include the conflicts / shadowedBy / actionsWith
+context laws.
 
 ## Remaining core headers
 
-None in this slice: every header listed above is ported or already lives in another crate.
+* `core/NoteTools.{h,cpp}` (rest): levels, strum/arpeggiate/flip/randomise, limit, selection
+  helpers — the Piano Roll part is in `lynx-ui-c/src/note_tools.rs`; not used by this crate.

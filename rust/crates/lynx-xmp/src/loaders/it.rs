@@ -309,6 +309,8 @@ pub fn load(b: &[u8]) -> Option<Module> {
         let mut data_ptr = 0usize;
         let mut c5spd = 8363u32;
         if sp + 80 <= b.len() && &b[sp..sp + 4] == b"IMPS" {
+            // C ish.gvl = buf[17], sub->gvl = MIN(ish.gvl, 64).
+            smp.gvl = (b[sp + 17] as i32).min(64);
             flags = b[sp + 18];
             smp.vol = (b[sp + 19] as i32 * 64 / 64).min(64);
             smp.name = cstr(&b[sp + 20..sp + 46]);
@@ -401,6 +403,8 @@ pub fn load(b: &[u8]) -> Option<Module> {
                 ins.dfp = if b[ip + 25] & 0x80 != 0 { -1 } else { (b[ip + 25] as i32) * 4 };
                 ins.ifc = b[ip + 58] as i32;
                 ins.ifr = b[ip + 59] as i32;
+                // rv/rp at 26/27 (C i2h.rv/rp): sub->rvv = (rp<<8)|rv for every zone.
+                ins.rvv = ((b[ip + 27] as i32) << 8) | b[ip + 26] as i32;
                 // envelopes at ip+304: volume, pan, pitch/filter, 82 bytes each
                 let mut fei_is_filter = false;
                 for (k, env) in [0usize, 1, 2].into_iter().enumerate() {
@@ -434,6 +438,8 @@ pub fn load(b: &[u8]) -> Option<Module> {
                 // v1: flags 17, vls/vle/sls/sle 18..21, fadeout u16 at 24 (<<7),
                 // nna 26, dnc 27; keys at 64, epoints 304..503 (ignored by C),
                 // enodes at 504..553: 25 (tick,value) byte pairs, 0xff tick ends.
+                // C load_old_it_instrument has no rv/rp fields (bytes 22/23 are
+                // unused, 26/27 are nna/dnc), so sub->rvv stays 0: ins.rvv = 0.
                 ins.rls = (u16le(b, ip + 24) as i32) << 7;
                 ins.nna = b[ip + 26] as i32;
                 ins.dct = if b[ip + 27] != 0 { 1 } else { 0 };

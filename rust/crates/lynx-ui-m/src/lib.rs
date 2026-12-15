@@ -4,6 +4,7 @@
 pub mod adr_rules;
 pub mod adr_window;
 pub mod ara_menu;
+pub mod clean_voice_menu;
 pub mod control_menu;
 pub mod dock_stack;
 pub mod docking_policy;

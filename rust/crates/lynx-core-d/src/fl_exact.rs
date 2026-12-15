@@ -188,6 +188,71 @@ pub mod peqfl {
     }
 
     const LYNX_OF_FL: [usize; 8] = [0, 5, 6, 4, 7, 2, 1, 3];
+    const FL_OF_LYNX: [i32; 8] = [0, 6, 5, 7, 3, 1, 2, 4];
+
+    fn from_raw01(p: f32, range: f64) -> i32 {
+        (p as f64 * range).round() as i32
+    }
+
+    /// The law the parameters belong to: `law_param` 0.5 = PEQ 2, 1 = PEQ 1, else LYNX's.
+    pub fn law_of(params: &[f32]) -> Law {
+        match (params[LAW_PARAM] * 2.0).round() as i32 {
+            1 => Law::Peq2,
+            2 => Law::Peq1,
+            _ => Law::Lynx,
+        }
+    }
+
+    /// The inverse of [`to_params`] (the law must not be [`Law::Lynx`]).
+    pub fn from_params(params: &[f32]) -> Settings {
+        let mut s = Settings::default();
+        s.law = if law_of(params) == Law::Peq1 { Law::Peq1 } else { Law::Peq2 };
+        for b in 0..7 {
+            let lt = ((params[4 * b] * 7.0).round() as i32).clamp(0, 7) as usize;
+            s.kind[b] = FL_OF_LYNX[lt];
+            s.gain[b] = (((params[4 * b + 2] as f64) - 0.5) * 3600.0).round() as i32;
+            s.width[b] = from_raw01(params[4 * b + 3], 65536.0);
+            s.order[b] = ((params[29 + b] * 6.0).round() as i32 - 3).clamp(-3, 3);
+            let f = params[4 * b + 1];
+            if s.law == Law::Peq2 {
+                s.freq[b] = from_raw01(f, 65536.0);
+            } else {
+                // FL's own value while the band has not been moved in the editor; else the nearest v1 value
+                let raw = from_raw01(params[V1_FREQ_PARAM + b], 65536.0);
+                if lynx_hz_value(peq1_hz(raw)) == f {
+                    s.freq[b] = raw;
+                } else {
+                    let hz = 20.0 * 1000.0f64.powf((f as f64).clamp(0.0, 1.0));
+                    let x = (((hz.clamp(10.0, 16000.0) - 10.0) / 159.9 + 1.0).ln()) / 101.0f64.ln();
+                    s.freq[b] = ((x * 65536.0).round() as i32).clamp(0, 65536);
+                }
+                s.order[b] = 0;
+            }
+        }
+        if s.law == Law::Peq2 {
+            s.main = (((params[28] as f64) - 0.5) * 3600.0).round() as i32;
+            s.linear_quality = (params[LINEAR_QUALITY_PARAM] * 7.0).round() as i32;
+            s.linear_fade = (params[LINEAR_FADE_PARAM] * 3.0).round() as i32;
+        } else {
+            let raw = from_raw01(params[V1_MAIN_PARAM], 256.0);
+            if gain_param(peq1_main_db(raw)) == params[28] {
+                s.main = raw;
+            } else {
+                // nearest raw level to the edited dB value: gain = (11^(raw/128) - 1)/10
+                let g = 10.0f64.powf(((params[28] as f64) - 0.5) * 36.0 / 20.0);
+                s.main = ((128.0 * (g * 10.0 + 1.0).ln() / 11.0f64.ln()).round() as i32).clamp(0, 256);
+            }
+        }
+        s.processing = match ((params[PROCESSING_PARAM] * 3.0).round() as i32).clamp(0, 3) {
+            0 => Processing::Plain,
+            1 => Processing::Hq,
+            2 => Processing::HqExternal,
+            _ => Processing::HqAlternative,
+        };
+        s.linear_phase = params[LINEAR_PARAM] >= 0.5;
+        s.mask = ((params[MASK_PARAM] * 127.0).round() as i32).clamp(0, 127) as u32;
+        s
+    }
 
     pub fn to_params(s: &Settings, params: &mut [f32]) {
         for b in 0..7 {

@@ -48,6 +48,91 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn GetProcessWorkingSetSize(process: Handle, least: *mut usize, most: *mut usize) -> Bool;
     fn SetProcessWorkingSetSize(process: Handle, least: usize, most: usize) -> Bool;
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const u8) -> *mut c_void;
+    fn GetSystemInfo(info: *mut SystemInfo);
+}
+
+#[repr(C)]
+struct SystemInfo {
+    processor_architecture: u16,
+    reserved: u16,
+    page_size: u32,
+    minimum_application_address: *mut c_void,
+    maximum_application_address: *mut c_void,
+    active_processor_mask: usize,
+    number_of_processors: u32,
+    processor_type: u32,
+    allocation_granularity: u32,
+    processor_level: u16,
+    processor_revision: u16,
+}
+
+/// One `PSAPI_WORKING_SET_EX_INFORMATION` block (flags bit 0 Valid, bit 22 Locked).
+#[repr(C)]
+struct WorkingSetBlock {
+    virtual_address: *mut c_void,
+    flags: usize,
+}
+
+type QueryWorkingSetEx = unsafe extern "system" fn(Handle, *mut WorkingSetBlock, u32) -> Bool;
+
+/// `lockedpages::lockedBytes()` (Windows branch): resident+locked bytes of
+/// `[ptr, ptr+len)`, page-rounded and capped at `len`; -1 when the query
+/// API is unavailable or fails.
+pub(super) fn locked_bytes_at(ptr: *const u8, len: usize) -> i64 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: all pointers below are to live stack values or the caller's mapping.
+    unsafe {
+        let module = GetModuleHandleW(b"kernel32.dll\0".iter().map(|&b| b as u16).chain(std::iter::once(0)).collect::<Vec<_>>().as_ptr());
+        if module.is_null() {
+            return -1;
+        }
+        let proc = GetProcAddress(module, b"K32QueryWorkingSetEx\0".as_ptr());
+        if proc.is_null() {
+            return -1;
+        }
+        let query: QueryWorkingSetEx = std::mem::transmute(proc);
+        let mut info = SystemInfo {
+            processor_architecture: 0,
+            reserved: 0,
+            page_size: 0,
+            minimum_application_address: std::ptr::null_mut(),
+            maximum_application_address: std::ptr::null_mut(),
+            active_processor_mask: 0,
+            number_of_processors: 0,
+            processor_type: 0,
+            allocation_granularity: 0,
+            processor_level: 0,
+            processor_revision: 0,
+        };
+        GetSystemInfo(&mut info);
+        let page = info.page_size as usize;
+        if page == 0 {
+            return -1;
+        }
+        let addr = ptr as usize;
+        let first = addr / page * page;
+        let pages = (addr + len - first + page - 1) / page;
+        let mut blocks: Vec<WorkingSetBlock> = (0..pages)
+            .map(|i| WorkingSetBlock {
+                virtual_address: (first + i * page) as *mut c_void,
+                flags: 0,
+            })
+            .collect();
+        if query(GetCurrentProcess(), blocks.as_mut_ptr(), (blocks.len() * std::mem::size_of::<WorkingSetBlock>()) as u32) == 0 {
+            return -1;
+        }
+        let mut total: i64 = 0;
+        for block in &blocks {
+            if block.flags & 1 != 0 && block.flags & (1 << 22) != 0 {
+                total += page as i64;
+            }
+        }
+        total.min(len as i64)
+    }
 }
 
 fn budget() -> &'static Mutex<()> {

@@ -49,6 +49,12 @@ impl RemoteParameter {
         &self.name
     }
 
+    /// `getName (maximumLength)`: the name cut to at most `maximumLength` characters (JUCE's
+    /// `substring (0, maximumLength)`; the child asks with 128 when it describes the plugin).
+    pub fn name_limited(&self, maximum_length: usize) -> String {
+        self.name.chars().take(maximum_length).collect()
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -76,8 +82,9 @@ impl RemoteParameter {
     }
 
     pub fn num_steps(&self) -> i32 {
-        // JUCE's default getNumSteps() for a parameter that does not say
-        if self.steps > 0 { self.steps } else { 100 }
+        // AudioProcessorParameter::getNumSteps(): AudioProcessor::getDefaultNumParameterSteps()
+        // (0x7fffffff) for a parameter that does not say
+        if self.steps > 0 { self.steps } else { 0x7fffffff }
     }
 
     pub fn is_discrete(&self) -> bool {
@@ -85,12 +92,60 @@ impl RemoteParameter {
     }
 
     pub fn value_for_text(&self, text: &str) -> f32 {
-        text.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0)
+        // JUCE's getFloatValue(): the leading number only, 0 when there is none, then jlimit.
+        juce_float_value(text).clamp(0.0, 1.0)
     }
 
     pub fn text(&self, value: f32) -> String {
         format!("{value:.3}")
     }
+}
+
+/// JUCE's `String::getFloatValue`: skip leading whitespace, read an optional sign, digits, an
+/// optional fraction and exponent, and stop at the first other character; `0` when no number starts
+/// there ("0.5 dB" is 0.5, "dB" is 0).
+fn juce_float_value(text: &str) -> f32 {
+    let t = text.trim_start();
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut saw_digit = i > digits_start;
+    if i < b.len() && b[i] == b'.' {
+        let fraction_start = i + 1;
+        let mut j = fraction_start;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > fraction_start {
+            saw_digit = true;
+            i = j;
+        } else if saw_digit {
+            i = j; // "5." keeps the dot with its digits
+        }
+    }
+    if !saw_digit {
+        return 0.0;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let exponent_start = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exponent_start {
+            i = j;
+        }
+    }
+    t[..i].parse().unwrap_or(0.0)
 }
 
 /// One bus of the proxy's layout.
@@ -388,7 +443,8 @@ impl RemotePlugin {
     ) -> bool {
         let frames = buffer.frames().min(MAX_FRAMES);
         let channels = buffer.channels().min(MAX_CHANNELS);
-        if frames == 0 {
+        // the C++: a dead session, no shared block or no frames clears the block and touches nothing
+        if self.is_dead() || frames == 0 {
             buffer.clear();
             midi.clear();
             return false;
@@ -396,7 +452,7 @@ impl RemotePlugin {
         shared.frames = frames as i32;
         shared.channels = channels as i32;
         for c in 0..channels {
-            shared.audio[c][..frames].copy_from_slice(buffer.channel(c));
+            shared.audio[c][..frames].copy_from_slice(&buffer.channel(c)[..frames]);
         }
         let mut count = 0;
         for event in midi.iter() {
@@ -418,8 +474,10 @@ impl RemotePlugin {
                 shared.timed[timed_count] = Param { index: change.index, value: change.value };
                 shared.timed_offsets[timed_count] = change.offset;
                 timed_count += 1;
-                if let Some(parameter) = self.params.get(change.index.max(0) as usize) {
-                    parameter.set_locally(change.value);
+                if change.index >= 0 {
+                    if let Some(parameter) = self.params.get(change.index as usize) {
+                        parameter.set_locally(change.value);
+                    }
                 }
             }
         }
@@ -435,10 +493,10 @@ impl RemotePlugin {
         }
 
         for c in 0..channels {
-            buffer.channel_mut(c).copy_from_slice(&shared.audio[c][..frames]);
+            buffer.channel_mut(c)[..frames].copy_from_slice(&shared.audio[c][..frames]);
         }
         for c in channels..buffer.channels() {
-            buffer.channel_mut(c).fill(0.0);
+            buffer.channel_mut(c)[..frames].fill(0.0); // buffer.clear (c, 0, frames)
         }
         midi.clear();
         for i in 0..shared.midi_out_count.clamp(0, MAX_MIDI as i32) as usize {
@@ -453,8 +511,10 @@ impl RemotePlugin {
         }
         for i in 0..shared.param_out_count.clamp(0, MAX_PARAMS as i32) as usize {
             let change = shared.params_out[i];
-            if let Some(parameter) = self.params.get(change.index.max(0) as usize) {
-                parameter.set_from_worker(change.value);
+            if change.index >= 0 {
+                if let Some(parameter) = self.params.get(change.index as usize) {
+                    parameter.set_from_worker(change.value);
+                }
             }
         }
         if shared.latency != self.latency() {
@@ -576,7 +636,7 @@ mod tests {
         assert_eq!(plugin.parameter(0).unwrap().name(), "Gain");
         assert_eq!(plugin.parameter(0).unwrap().default_value(), 0.5);
         assert_eq!(plugin.parameter(0).unwrap().value(), 0.75);
-        assert_eq!(plugin.parameter(0).unwrap().num_steps(), 100); // JUCE's default
+        assert_eq!(plugin.parameter(0).unwrap().num_steps(), 0x7fffffff); // JUCE's default
         assert_eq!(plugin.parameter(1).unwrap().num_steps(), 2);
         assert!(plugin.parameter(1).unwrap().is_discrete());
     }
@@ -590,6 +650,20 @@ mod tests {
         assert_eq!(gain.value_for_text("0.5"), 0.5);
         assert_eq!(gain.value_for_text(" 2 "), 1.0); // clamped
         assert_eq!(gain.value_for_text("zz"), 0.0);
+        // JUCE getFloatValue reads the leading number and stops: trailing text is ignored
+        assert_eq!(gain.value_for_text("0.25 dB"), 0.25);
+        assert_eq!(gain.value_for_text(".5"), 0.5);
+        assert_eq!(gain.value_for_text("5."), 1.0); // 5, clamped
+        assert_eq!(gain.value_for_text("1e-1"), 0.1);
+        assert_eq!(gain.value_for_text("1e"), 1.0); // a bare exponent is not part of the number
+        assert_eq!(gain.value_for_text("-0.5"), 0.0); // clamped below
+        assert_eq!(gain.value_for_text("."), 0.0);
+        assert_eq!(gain.value_for_text("+"), 0.0);
+        // getName (maximumLength): cut in characters, as the child's 128 cap and JUCE's substring do
+        let long = RemoteParameter::from_message(&Message::new("p").with("name", "é".repeat(200)));
+        assert_eq!(long.name_limited(128).chars().count(), 128);
+        assert_eq!(long.name_limited(0), "");
+        assert_eq!(gain.name_limited(128), "Gain");
         assert_eq!(gain.text(0.25), "0.250");
         plugin.set_parameter(0, 0.125);
         assert_eq!(gain.value(), 0.125);
@@ -763,6 +837,38 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_session_refuses_the_block_before_it_is_written() {
+        // RemotePlugin::processBlock: session->isDead() clears the buffer and the MIDI, and the child is
+        // never asked
+        let link = RecordingLink::default();
+        let process = Arc::new(crate::parent::SandboxProcess::new("group", false, Box::new(link)));
+        let session = Arc::new(crate::parent::SandboxSession::new(
+            Arc::clone(&process),
+            Box::new(crate::channel::FakeDoorbells::default()),
+            "LYNX-sandbox-1-2",
+        ));
+        let plugin = RemotePlugin::with_session(session, &opened());
+        process.mark_dead(true);
+
+        let mut shared = SharedBlock::new();
+        let mut data = stereo(4);
+        for row in &mut data {
+            row.fill(1.0);
+        }
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), 4);
+        let mut midi = vec![Midi { offset: 0, size: 3, bytes: [0x90, 60, 1] }];
+        let ran = std::cell::Cell::new(false);
+        assert!(!plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |_, _| {
+            ran.set(true);
+            true
+        }));
+        assert!(!ran.get());
+        assert!(midi.is_empty());
+        assert!(data.iter().all(|row| row.iter().all(|sample| *sample == 0.0)));
+        assert_eq!(shared.frames, 0); // nothing was written into the block
+    }
+
+    #[test]
     fn a_proxy_without_a_session_is_never_dead_and_tells_nothing() {
         let plugin = plugin();
         assert!(plugin.session().is_none());
@@ -771,5 +877,178 @@ mod tests {
         plugin.crash_for_test();
         assert!(plugin.is_bridged32());
         assert_eq!(plugin.process_id(), 123);
+    }
+
+    #[test]
+    fn an_empty_block_is_refused_before_the_child_runs() {
+        // processBlock: frames <= 0 clears the buffer and the MIDI and returns; nothing is marshalled.
+        let plugin = plugin();
+        let mut shared = SharedBlock::new();
+        let mut data = vec![vec![1.0f32; 0]; 2];
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), 0);
+        let mut midi = vec![Midi { offset: 0, size: 3, bytes: [0x90, 60, 100] }];
+        let mut ran = false;
+        assert!(!plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |_, _| {
+            ran = true;
+            true
+        }));
+        assert!(!ran);
+        assert!(midi.is_empty());
+        assert_eq!(shared.frames, 0);
+    }
+
+    #[test]
+    fn a_block_is_clamped_to_the_shared_buffers() {
+        // processBlock: min (buffer size, maxFrames / maxChannels); the channels beyond the parent's are
+        // cleared afterwards.
+        let plugin = plugin();
+        let mut shared = SharedBlock::new();
+        let frames = MAX_FRAMES + 5;
+        let mut data = vec![vec![1.0f32; frames]; MAX_CHANNELS + 1];
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), frames);
+        let mut midi = Vec::new();
+        assert!(plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |shared, timeout| {
+            assert_eq!(timeout, 500);
+            assert_eq!(shared.frames, MAX_FRAMES as i32);
+            assert_eq!(shared.channels, MAX_CHANNELS as i32);
+            shared.audio[0][0] = 42.0;
+            true
+        }));
+        assert_eq!(audio.channel(0)[0], 42.0);
+        assert_eq!(audio.channel(0)[MAX_FRAMES], 1.0); // past the block: not written back
+        assert!(audio.channel(MAX_CHANNELS)[..MAX_FRAMES].iter().all(|sample| *sample == 0.0)); // the extra channel is cleared
+        assert_eq!(audio.channel(MAX_CHANNELS)[MAX_FRAMES], 1.0); // only the block's frames (buffer.clear (c, 0, frames))
+    }
+
+    #[test]
+    fn midi_and_output_indices_out_of_range_are_dropped() {
+        let plugin = plugin();
+        let mut shared = SharedBlock::new();
+        let mut data = stereo(4);
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), 4);
+        let mut midi = vec![
+            Midi { offset: -5, size: 3, bytes: [0x90, 60, 100] }, // kept, offset clamped
+            Midi { offset: 999, size: 0, bytes: [0; 3] },        // no bytes: dropped
+            Midi { offset: 999, size: 4, bytes: [0; 3] },        // too long: dropped
+        ];
+        for _ in 0..MAX_MIDI + 2 {
+            midi.push(Midi { offset: 0, size: 1, bytes: [1, 0, 0] });
+        }
+        assert!(plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |shared, _| {
+            assert_eq!(shared.midi_count, MAX_MIDI as i32);
+            assert_eq!(shared.midi[0].offset, 0);
+            // the child's output: bad sizes dropped, a past-the-end offset clamped, bad indices ignored
+            shared.midi_out_count = 3;
+            shared.midi_out[0] = Midi { offset: 1, size: 0, bytes: [0; 3] };
+            shared.midi_out[1] = Midi { offset: 1, size: 4, bytes: [0; 3] };
+            shared.midi_out[2] = Midi { offset: 999, size: 2, bytes: [0x80, 60, 0] };
+            shared.param_out_count = 3;
+            shared.params_out[0] = Param { index: -1, value: 0.9 };
+            shared.params_out[1] = Param { index: 99, value: 0.8 };
+            shared.params_out[2] = Param { index: 1, value: 0.4 };
+            true
+        }));
+        assert_eq!(midi.len(), 1);
+        assert_eq!(midi[0].offset, 3); // frames - 1
+        assert_eq!(plugin.parameter(0).unwrap().value(), 0.75); // -1 is not parameter 0
+        assert_eq!(plugin.parameter(1).unwrap().value(), 0.4);
+    }
+
+    #[test]
+    fn a_timed_change_needs_a_valid_offset_and_index_for_the_local_value() {
+        // processBlock: the offset must be inside the block to be sent; the local set needs a valid index
+        // (the C++ copies the index to the shared block as it is).
+        let plugin = plugin();
+        let mut shared = SharedBlock::new();
+        let mut data = stereo(4);
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), 4);
+        let mut midi = Vec::new();
+        let timed = [
+            TimedParam { index: -1, value: 0.9, offset: 1 },
+            TimedParam { index: 0, value: 0.4, offset: -1 },
+            TimedParam { index: 0, value: 0.3, offset: 4 },
+            TimedParam { index: 1, value: 0.125, offset: 3 },
+        ];
+        assert!(plugin.process_block(&mut shared, &mut audio, &mut midi, &timed, None, false, |_, _| true));
+        assert_eq!(shared.timed_count, 2);
+        assert_eq!(shared.timed[0].index, -1);
+        assert_eq!(shared.timed_offsets[1], 3);
+        assert_eq!(plugin.parameter(0).unwrap().value(), 0.75); // the invalid index never touched it
+        assert_eq!(plugin.parameter(1).unwrap().value(), 0.125);
+    }
+
+    #[test]
+    fn the_pending_mode_reset_and_parameters_apply_to_one_block_only() {
+        let plugin = plugin();
+        let mut shared = SharedBlock::new();
+        let mut data = stereo(2);
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), 2);
+        let mut midi = Vec::new();
+        plugin.set_non_realtime(true);
+        plugin.reset();
+        plugin.queue_parameter(0, 0.5);
+        assert!(plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |shared, _| {
+            assert_eq!(shared.mode, 2);
+            assert_eq!(shared.reset_first, 1);
+            assert_eq!(shared.param_count, 1);
+            true
+        }));
+        // the second block takes nothing: the C++ exchanges them with 0
+        assert!(plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |shared, _| {
+            assert_eq!(shared.mode, 0);
+            assert_eq!(shared.reset_first, 0);
+            assert_eq!(shared.param_count, 0);
+            true
+        }));
+    }
+
+    #[test]
+    fn an_empty_state_is_sent_and_read_back_as_no_bytes() {
+        // setStateInformation: an empty block encodes to "" and stays the last state; a timeout reads it back.
+        let plugin = plugin();
+        plugin.set_state(&[], |message, _| {
+            assert_eq!(message.kind, "setState");
+            assert_eq!(message.get_str("state"), Some(""));
+            None
+        });
+        assert_eq!(plugin.get_state(|_, _| None), Vec::<u8>::new());
+        // an answer that is not base64 decodes to no bytes
+        assert_eq!(plugin.get_state(|_, _| Some(Message::new("state").with("state", "!!!!"))), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn parameter_and_channel_set_edges_match_juce() {
+        let plugin = plugin();
+        let gain = plugin.parameter(0).unwrap();
+        assert_eq!(gain.value_for_text("1.2.3"), 1.0); // 1.2, clamped
+        assert_eq!(gain.value_for_text("0x10"), 0.0); // the number stops at x
+        assert_eq!(gain.value_for_text("  +.5"), 0.5);
+        assert_eq!(gain.value_for_text("1e+"), 1.0); // a bare exponent sign is not part of it
+        assert_eq!(gain.value_for_text("--5"), 0.0);
+
+        // a parameter that does not say its steps gets JUCE's default
+        assert_eq!(RemoteParameter::from_message(&Message::new("p").with("steps", -5)).num_steps(), 0x7fffffff);
+        assert_eq!(RemoteParameter::from_message(&Message::new("p")).id(), "");
+
+        // setParameter on an index that does not exist: nothing kept, nothing queued
+        plugin.set_parameter(99, 0.5);
+        let mut shared = SharedBlock::new();
+        let mut data = stereo(2);
+        let mut audio = AudioBuffer::from_rows(rows(&mut data), 2);
+        let mut midi = Vec::new();
+        assert!(plugin.process_block(&mut shared, &mut audio, &mut midi, &[], None, false, |shared, _| {
+            assert_eq!(shared.param_count, 0);
+            true
+        }));
+
+        // the channel sets the proxy meets
+        assert_eq!(ChannelSet::for_count(0), ChannelSet::canonical(0));
+        assert_eq!(ChannelSet::for_count(0).name(), "disabled");
+        assert_eq!(ChannelSet::canonical(3).name(), "LCR");
+        assert_eq!(ChannelSet::for_count(8).name(), "7.1");
+        assert_eq!(ChannelSet::for_count(9), ChannelSet::discrete(9));
+        assert_eq!(ChannelSet::for_count(9).name(), "discrete");
+        assert_eq!(ChannelSet::discrete(2).name(), "discrete");
+        assert_eq!(buses_for(0, 0), BusesProperties::default());
     }
 }

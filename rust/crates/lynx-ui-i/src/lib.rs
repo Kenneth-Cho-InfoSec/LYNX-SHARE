@@ -12,6 +12,8 @@ pub mod point_state;
 pub mod range_state;
 pub mod rows;
 pub mod simple_auto;
+pub mod strip_silence;
+pub mod time_nav;
 pub mod track_header;
 pub mod track_header_layout;
 pub mod track_icon_scale;

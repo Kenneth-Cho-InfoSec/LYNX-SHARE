@@ -868,6 +868,7 @@ mod tests {
         fn position_ticks(&self) -> i64 { 0 }
         fn can_undo(&self) -> bool { false }
         fn can_redo(&self) -> bool { false }
+        fn device_state_hash(&self) -> String { "d".repeat(64) }
         fn edit_song(&mut self, change: &mut dyn FnMut(&mut Song) -> Result<(), RemoteError>, cancelled: &dyn Fn() -> bool) -> Result<bool, RemoteError> {
             if cancelled() { return Err(RemoteError::invalid("cancelled")); }
             let mut next = self.song.clone();
@@ -913,6 +914,47 @@ mod tests {
         let result = page.get("result").unwrap();
         assert_eq!(result.get("changes").and_then(Json::as_array).map(|a| a.len()), Some(1));
         assert_eq!(result.get("hasMore").and_then(Json::as_bool), Some(true));
+    }
+
+    // RemoteControl.cpp: status and api.describe expose the same capabilities, changes
+    // validates its page, and device.state is the host hash.
+    #[test]
+    fn status_describe_changes_and_device_state() {
+        let mut host = host();
+        let mut state = ServerState::new("e1");
+        let status = request(&mut state, &mut host, br#"{"op":"status","args":{}}"#);
+        let status = status.get("result").unwrap();
+        assert_eq!(status.get("project").unwrap().get("id").and_then(Json::as_str), Some("p1"));
+        assert_eq!(status.get("bpm").and_then(Json::as_f64), Some(130.0));
+        assert_eq!(status.get("patternCount").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(status.get("channelCount").and_then(Json::as_f64), Some(0.0));
+        let capabilities = status.get("capabilities").unwrap();
+        for key in [
+            "pluginParameters", "effects", "playlist", "instruments", "patterns", "projectDocument",
+            "projectTransactions", "deviceStateHash", "changePolling",
+        ] {
+            assert_eq!(capabilities.get(key).and_then(Json::as_bool), Some(true), "{key}");
+        }
+
+        let describe = request(&mut state, &mut host, br#"{"op":"api.describe","args":{}}"#);
+        let describe = describe.get("result").unwrap();
+        assert_eq!(describe.get("protocol").and_then(Json::as_str), Some("lynx-control/1"));
+        assert_eq!(describe.get("maxRequestBytes").and_then(Json::as_f64), Some(1_048_576.0));
+        assert_eq!(describe.get("authentication").and_then(Json::as_str), Some("hmac-sha256-mutual"));
+        let operations = describe.get("operations").and_then(Json::as_array).unwrap();
+        for op in ["status", "changes", "session.inspect", "device.state", "project.read", "project.edit", "history.undo", "history.redo"] {
+            assert!(operations.iter().any(|o| o.as_str() == Some(op)), "{op}");
+        }
+
+        let gap = request(&mut state, &mut host, br#"{"op":"changes","args":{"fromRevision":0}}"#);
+        assert_eq!(gap.get("result").unwrap().get("gap").and_then(Json::as_bool), Some(true));
+        for bad in [r#"{"limit":0}"#, r#"{"limit":129}"#, r#"{"limit":1.5}"#, r#"{"future":1}"#] {
+            let response = request(&mut state, &mut host, format!(r#"{{"op":"changes","args":{bad}}}"#).as_bytes());
+            assert_eq!(response.get("code").and_then(Json::as_str), Some("invalid"), "{bad}");
+        }
+        let device = request(&mut state, &mut host, br#"{"op":"device.state","args":{}}"#);
+        let hash = device.get("result").unwrap().get("deviceStateHash").and_then(Json::as_str).unwrap();
+        assert_eq!(hash.len(), 64);
     }
 
     fn read_line(reader: &mut BufReader<TcpStream>) -> Json {

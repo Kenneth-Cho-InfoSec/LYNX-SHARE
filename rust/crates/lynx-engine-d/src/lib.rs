@@ -2,6 +2,7 @@
 
 pub mod file_sort;
 pub mod flresampler;
+pub mod flstudio;
 pub mod flstudio_export;
 pub mod generator_catalog;
 pub mod json;

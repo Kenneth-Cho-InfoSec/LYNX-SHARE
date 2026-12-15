@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use lynx_xmp::{
-    Context, XMP_INTERP_LINEAR, XMP_PLAYER_INTERP, XMP_PLAYER_MIX, load_module_from_memory,
+    Context, XMP_ERROR_INVALID, XMP_ERROR_STATE, XMP_INTERP_LINEAR, XMP_PLAYER_AMP,
+    XMP_PLAYER_INTERP, XMP_PLAYER_MIX, XMP_PLAYER_VOLUME, load_module_from_memory,
 };
 
 /// A small 4-channel ProTracker module: one looping square sample, a C-3 note
@@ -246,9 +247,130 @@ fn matches_the_c_modrender() {
     assert!(corr > 0.9, "correlation {corr}");
     let spec = spectrum_similarity(&spectrum(&rust_pcm), &spectrum(&cpp_pcm));
     assert!(spec > 0.95, "spectrum similarity {spec}");
+    // Gain parity: C finalvol chain vs Rust product-of-ratios (was 2.005x).
+    let ratio = rms(&rust_pcm) / rms(&cpp_pcm);
+    assert!((0.9..1.1).contains(&ratio), "rms ratio {ratio}");
     let _ = std::fs::remove_file(mod_path);
     let _ = std::fs::remove_file(wav_path);
     let _ = std::fs::remove_file(cpp);
+}
+
+/// C xmp_set_player (control.c): MIX accepts -100..100 (negative inverts pan),
+/// VOLUME (master_vol) accepts 0..200, both require the playing state;
+/// out-of-range values are rejected, not clamped.
+#[test]
+fn set_player_ranges_and_state_match_c() {
+    let mut ctx = Context::create();
+    ctx.load_module_from_memory(&make_mod()).unwrap();
+    assert_eq!(ctx.set_player(XMP_PLAYER_MIX, 100), XMP_ERROR_STATE);
+    assert_eq!(ctx.set_player(XMP_PLAYER_VOLUME, 100), XMP_ERROR_STATE);
+    ctx.start_player(44100, 0).unwrap();
+    assert_eq!(ctx.set_player(XMP_PLAYER_MIX, -100), 0);
+    assert_eq!(ctx.set_player(XMP_PLAYER_MIX, 100), 0);
+    assert_eq!(ctx.set_player(XMP_PLAYER_MIX, 101), XMP_ERROR_INVALID);
+    assert_eq!(ctx.set_player(XMP_PLAYER_MIX, -101), XMP_ERROR_INVALID);
+    assert_eq!(ctx.set_player(XMP_PLAYER_VOLUME, 0), 0);
+    assert_eq!(ctx.set_player(XMP_PLAYER_VOLUME, 200), 0);
+    assert_eq!(ctx.set_player(XMP_PLAYER_VOLUME, 201), XMP_ERROR_INVALID);
+    assert_eq!(ctx.set_player(XMP_PLAYER_VOLUME, -1), XMP_ERROR_INVALID);
+    assert_eq!(ctx.set_player(XMP_PLAYER_INTERP, 3), XMP_ERROR_INVALID);
+    assert_eq!(ctx.set_player(XMP_PLAYER_INTERP, XMP_INTERP_LINEAR), 0);
+}
+
+/// C process_volume: `finalvol * master_vol / 100` — VOLUME=50 halves the gain.
+#[test]
+fn master_volume_scales_gain() {
+    let render_vol = |vol: i32| {
+        let mut ctx = Context::create();
+        ctx.load_module_from_memory(&make_mod()).unwrap();
+        ctx.start_player(44100, 0).unwrap();
+        assert_eq!(ctx.set_player(XMP_PLAYER_VOLUME, vol), 0);
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            ctx.play_frame();
+            out.extend_from_slice(&ctx.get_frame_info().unwrap().buffer);
+        }
+        rms(&out)
+    };
+    let full = render_vol(100);
+    let half = render_vol(50);
+    let ratio = half / full;
+    assert!((0.45..0.55).contains(&ratio), "ratio {ratio} (full {full}, half {half})");
+    assert_eq!(render_vol(0), 0.0);
+}
+
+/// C xmp_channel_vol (control.c): returns the previous value, defaults to
+/// 100 at start, rejects bad channels, out-of-range vol leaves it unchanged.
+#[test]
+fn channel_vol_api_matches_c() {
+    let mut ctx = Context::create();
+    ctx.load_module_from_memory(&make_mod()).unwrap();
+    assert_eq!(ctx.channel_vol(0, 50), XMP_ERROR_STATE);
+    ctx.start_player(44100, 0).unwrap();
+    assert_eq!(ctx.channel_vol(-1, 50), XMP_ERROR_INVALID);
+    assert_eq!(ctx.channel_vol(64, 50), XMP_ERROR_INVALID);
+    assert_eq!(ctx.channel_vol(0, 50), 100); // previous default
+    assert_eq!(ctx.channel_vol(0, 101), 50); // out of range: unchanged, prev returned
+    assert_eq!(ctx.channel_vol(0, -1), 50); // query form
+    assert_eq!(ctx.channel_vol(0, 0), 50);
+    assert_eq!(ctx.channel_vol(1, 30), 100); // other channels untouched
+}
+
+/// C process_volume: `finalvol * channel_vol / 100` per channel.
+#[test]
+fn channel_vol_scales_gain() {
+    let render_chvol = |chn: i32, vol: i32| {
+        let mut ctx = Context::create();
+        ctx.load_module_from_memory(&make_mod()).unwrap();
+        ctx.start_player(44100, 0).unwrap();
+        ctx.channel_vol(chn, vol);
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            ctx.play_frame();
+            out.extend_from_slice(&ctx.get_frame_info().unwrap().buffer);
+        }
+        rms(&out)
+    };
+    let full = render_chvol(0, 100);
+    let half = render_chvol(0, 50);
+    let ratio = half / full;
+    assert!((0.45..0.55).contains(&ratio), "ratio {ratio} (full {full}, half {half})");
+    // make_mod sounds only on channel 0: muting another channel changes nothing.
+    assert_eq!(render_chvol(1, 0), full);
+    assert_eq!(render_chvol(0, 0), 0.0);
+}
+
+/// C xmp_set_player AMP (control.c): 0..3 accepted while playing, others
+/// rejected; C downmix doubles output per amp step (shift 12-amp).
+#[test]
+fn amp_scales_gain_and_validates() {
+    let render_amp = |amp: i32| {
+        let mut ctx = Context::create();
+        ctx.load_module_from_memory(&make_mod()).unwrap();
+        assert_eq!(ctx.set_player(XMP_PLAYER_AMP, amp), XMP_ERROR_STATE);
+        ctx.start_player(44100, 0).unwrap();
+        assert_eq!(ctx.set_player(XMP_PLAYER_AMP, amp), 0);
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            ctx.play_frame();
+            out.extend_from_slice(&ctx.get_frame_info().unwrap().buffer);
+        }
+        rms(&out)
+    };
+    let r1 = render_amp(1);
+    let r0 = render_amp(0);
+    assert!((0.45..0.55).contains(&(r0 / r1)), "amp0 ratio {}", r0 / r1);
+    let r2 = render_amp(2);
+    assert!((1.9..2.1).contains(&(r2 / r1)), "amp2 ratio {}", r2 / r1);
+    // Amp 3 is 4x but the square peaks clip at full scale (amp1 peak ≈0.31 FS).
+    let r3 = render_amp(3);
+    assert!((2.8..4.01).contains(&(r3 / r1)), "amp3 ratio {}", r3 / r1);
+
+    let mut ctx = Context::create();
+    ctx.load_module_from_memory(&make_mod()).unwrap();
+    ctx.start_player(44100, 0).unwrap();
+    assert_eq!(ctx.set_player(XMP_PLAYER_AMP, -1), XMP_ERROR_INVALID);
+    assert_eq!(ctx.set_player(XMP_PLAYER_AMP, 4), XMP_ERROR_INVALID);
 }
 
 #[test]

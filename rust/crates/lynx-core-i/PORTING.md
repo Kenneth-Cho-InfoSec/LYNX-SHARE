@@ -15,6 +15,7 @@ plus the pure decisions of `src/ui/LabelFont.h` / `src/ui/Theme.cpp` (round 190j
 | `src/ui/LabelFont.h` + `labelFont` / `setCondensedLabels` / `savedCondensedLabels` / `saveCondensedLabels` in `src/ui/Theme.cpp` (round 190je; no C++ test) | `src/label_font.rs` (`label_font_choice`, `CondensedLabels`, `saved_condensed_labels`, `condensed_labels_file_text`, `startup_condensed_labels`) | `label_font::tests`: `off_keeps_the_size_and_the_plain_or_bold_kind`, `on_scales_by_1_15_and_takes_the_condensed_kinds`, `saved_choice_is_the_trimmed_text_1`, `setting_the_same_value_changes_nothing`, `startup_is_the_flag_or_the_saved_choice`, `arbitrary_saved_text_and_sizes_never_panic_and_agree_with_the_cpp_rule` |
 | `tests/TextFit190ulTests.inc` (lint) | `tests/text_fit_190ul.rs` (scans the C++ tree read-only, same rules) | `textfit190ul_the_finder_sees_a_squeeze`, `textfit190ul_no_text_is_squeezed_to_fit` |
 | `src/ui/UndoNameText.h` (`undoStepName`, round 190td; no C++ test of the wrapper -- `inLayout` is `lynx-core`'s `undonames`) | `src/undo_name_text.rs` (`undo_step_name`: non-empty layout name wins, else the translator runs on `(label.text, label.arg)`) | `undo_name_text::tests`: `layout_name_wins_and_the_fallback_never_runs`, `empty_layout_name_falls_back_to_the_translated_text`, `whitespace_layout_name_is_non_empty_and_wins`, `fallback_gets_text_and_arg_verbatim_including_unicode`, `arbitrary_names_never_panic_and_match_the_cpp_choice` |
+| `src/core/SoundFont.h/.cpp` pure settings (round 158): `paramInfo`/`readParams`/`defaultParams`/`automatable`/`normalise`/`denormalise`/`displayValue`, the FL Player state (`parseFlPlayerState`/`flParamRange`/`paramFromFl`/`automationFromFl`/`paramsFromFl`), plus the velocity-gain laws (`velocityGain01`/`velocityGain`/`flVelocityGain`, round 190qo) | `src/soundfont_params.rs` (`Param`/`param_info`/`read_params`/`default_params`/`automatable`/`normalise`/`denormalise`/`display_value`/`parse_fl_player_state`/`fl_param_range`/`param_from_fl`/`automation_from_fl`/`params_from_fl`/`velocity_gain01`/`velocity_gain`/`fl_velocity_gain`) | `soundfont_params::tests` (8): `params_roundtrip_like_the_cpp_test`, `automatable_excludes_bank_program_and_send_tracks`, `fl_state_import_like_the_cpp_test`, `fl_automation_half_way_on_attack_displays_297_s`, `velocity_gains_match_the_cpp_laws`, `display_value_covers_every_branch`, `normalise_denormalise_and_read_params_edges`, `extreme_fl_values_never_panic` - derived from `SoundFont158Tests.inc` (`soundfont158_params_roundtrip`, the pure part of `soundfont158_fl_state_import`, the FL-law ratio in `soundfont158_velocity_layers_and_presets`). Font parsing/categories/`findPreset` already live in `lynx-core-g`; the voice engine, `FontLibrary` and `makeChannel`'s `ChannelDef` stay with their owners. |
 
 Property tests (no proptest dependency: a small LCG generates the cases):
 
@@ -86,6 +87,9 @@ Property tests (no proptest dependency: a small LCG generates the cases):
   `text_fit::tests::caption_fit_agrees_with_the_frame_knob_split_rule` - cross-crate duplicate pins
   (see Duplicate audit): the inline toolbar formula and FrameKnob's split caption rule agree with
   the canonical ports on generated finite inputs, including the exact-fit boundary.
+- `soundfont_params::tests::extreme_fl_values_never_panic` - FL raw values at `i32::MIN`/`i32::MAX` never panic
+  (regression: `raw * 1000` overflowed i32 in `param_from_fl`'s LFO-amount case; computed in i64 now), and
+  non-finite parameter values read as the defaults.
 - `text_fit_190ul::arbitrary_unicode_never_panics_the_finder` /
   `unterminated_calls_are_not_flagged_and_never_panic` - 2000 generated strings splicing finder keywords,
   quotes, escapes, comments and arbitrary Unicode never panic the lint helpers; an unterminated
@@ -175,7 +179,7 @@ fields, or the intended layering, in decreasing drift risk:
 
 ## Status
 
-`cargo test -p lynx-core-i`: 53 passed, 0 failed (44 unit, 2 differential, 7 lint), 0 doc-tests. No `todo!()` or stubs (grep-verified
+`cargo test -p lynx-core-i`: 62 passed, 0 failed (52 unit, 3 differential, 7 lint), 0 doc-tests. No `todo!()` or stubs (grep-verified
 outside the pre-existing PORTING.md mention). The crate has no dependencies (the unused `lynx-core`
 dependency was removed). Set `TMPDIR` outside `/tmp` if the host's temp quota makes rustdoc fail to write its
 argument file; that is an environment limit, not a test failure.

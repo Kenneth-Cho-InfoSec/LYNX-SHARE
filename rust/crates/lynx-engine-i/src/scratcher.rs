@@ -348,10 +348,7 @@ pub fn riaa_coefficients(sample_rate: f64) -> [f64; 4] {
 
 fn frame_index(x: f32) -> i32 {
     let y = (x - 0.5f32) as f64;
-    let i = y as i32; // trunc toward zero like C cast
-    // but C cast of negative differs in some cases; y can be slightly negative? x >= 0 in our use.
-    // Use trunc behavior:
-    let i = y.trunc() as i32;
+    let i = y.trunc() as i32; // trunc toward zero, like C's cast
     if y - (i as f64) > 0.5 { i + 1 } else { i }
 }
 
@@ -576,9 +573,9 @@ impl Engine {
             let p = self.playing.as_ref().unwrap();
             (p.frames.as_slice(), p.n as i64)
         };
-        let mut fade = |this: &mut Engine| {
-            this.dvs_out_l = if (this.dvs_out_l as f64).abs() <= 1e-6 { 0.0 } else { this.dvs_out_l * this.hold_decay };
-            this.dvs_out_r = if (this.dvs_out_r as f64).abs() <= 1e-6 { 0.0 } else { this.dvs_out_r * this.hold_decay };
+        let fade = |this_l: &mut f32, this_r: &mut f32, decay: f32| {
+            *this_l = if (*this_l as f64).abs() <= 1e-6 { 0.0 } else { *this_l * decay };
+            *this_r = if (*this_r as f64).abs() <= 1e-6 { 0.0 } else { *this_r * decay };
         };
         for i in 0..n {
             self.decoder.process(left[i], right[i]);
@@ -597,12 +594,12 @@ impl Engine {
                     self.dvs_out_r = (buf[2 * a + 1] as f64 * (1.0 - f as f64) + (buf[2 * b + 1] as f64 * f as f64)) as f32;
                     self.last_pos = (a as f64 / frames as f64) as f32;
                 } else {
-                    fade(self);
+                    fade(&mut self.dvs_out_l, &mut self.dvs_out_r, self.hold_decay);
                 }
                 self.dvs_last = place;
             } else {
                 self.dvs_stuck = 0;
-                fade(self);
+                fade(&mut self.dvs_out_l, &mut self.dvs_out_r, self.hold_decay);
                 self.dvs_last = 0.0;
             }
             left[i] = self.dvs_out_l;
@@ -611,18 +608,9 @@ impl Engine {
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], n: usize) {
-        if n == 0 {
-            return;
-        }
-        if self.playing.is_some() && self.timecode != -1 {
+        if self.playing.is_some() && n > 0 && self.timecode != -1 {
             self.process_dvs(left, right, n);
-            // swap still happens? in C++ the swap is after the motor/hold block only when not in dvs branch?
-            // Look: in C++: if (playing != nullptr && n > 0 && timecode != -1) processDvs(...);
-            // else if (playing != nullptr && n > 0) { ... motor/hold ... wavePosUsed=... panTarget=... volTarget=...; if (swapPending) {...} }
-            // So DVS branch does NOT do the end-of-block copy/swap. That matches C++.
-            return;
-        }
-        if self.playing.is_some() {
+        } else if self.playing.is_some() && n > 0 {
             let playing = self.playing.clone().unwrap();
             let buf: &[f32] = &playing.frames;
 
@@ -678,7 +666,7 @@ impl Engine {
                 let c2 = (self.smooth[1] as f64 * 0.0099 + 0.99) as f32;
                 let c3 = (self.smooth[2] as f64 * 0.00999 + 0.99) as f32;
                 let s4 = self.smooth[3];
-                let gain = ((1.0 - c2 as f64) / (n1 + 250) as f64) as f32;
+                let gain = (1.0 - c2) / (n1 + 250) as f32;
                 let direct = 1.0 - c3;
                 let rest = 1.0 - s4;
                 let turns = (self.rotation_count - 9) as f32;
@@ -694,24 +682,461 @@ impl Engine {
                     emit(self, i, sl, sr);
                 }
             }
-
-            self.wave_pos_used = self.wave_pos_in;
-            self.pan_target = self.pan_set;
-            self.vol_target = if self.audible { self.vol_set } else { 0.0 };
-            if self.swap_pending {
-                self.swap_pending = false;
-                self.playing = self.pending.take();
-                if let Some(p) = &self.playing {
-                    self.span = p.n as i32 - 1;
-                    self.inv_span = (1.0 / self.span as f64) as f32;
-                    self.motor_scale = self.inv_span * 2.0;
-                } else {
-                    self.span = 0;
-                    self.inv_span = 0.0;
-                    self.motor_scale = 0.0;
-                }
-                self.vol_target = 0.0;
-            }
         }
+
+        // the end of FL's block: Wave position, Pan and Volume (or 0 when muted) become the next block's
+        self.wave_pos_used = self.wave_pos_in;
+        self.pan_target = self.pan_set;
+        self.vol_target = if self.audible { self.vol_set } else { 0.0 };
+        if self.swap_pending {
+            self.swap_pending = false;
+            self.playing = self.pending.take();
+            if let Some(p) = &self.playing {
+                self.span = p.n as i32 - 1;
+                self.inv_span = (1.0 / self.span as f64) as f32;
+                self.motor_scale = self.inv_span * 2.0;
+            } else {
+                self.span = 0;
+                self.inv_span = 0.0;
+                self.motor_scale = 0.0;
+            }
+            self.vol_target = 0.0;
+        }
+    }
+}
+
+/// Whether a file dropped on the editor (an OS file drop or a drag from LYNX's Browser) is loaded
+/// onto the platter: LYNX's sample files (`core/SampleFiles.h`, the list `SampleLibrary::isSampleFile`
+/// and the Browser use), by extension.
+pub fn loads_dropped_file(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(dot) if dot + 1 < name.len() => lynx_core::samplefiles::is_sample_extension(&name[dot + 1..]),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dvs::{self, next_state, warm, Format};
+    use lynx_engine::time_stretch::SampleData;
+
+    // tests/FlScratch165Tests.inc: FL's state as the installation's render test holds it
+    fn fl_state(version: u32, values: &[f32], path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&version.to_le_bytes());
+        for v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(path.len() as i32).to_le_bytes());
+        out.extend_from_slice(path.as_bytes());
+        out
+    }
+
+    // a stereo sine of `cycles` periods over `frames` frames, on the 16-bit grid
+    fn sine(frames: usize, cycles: usize, amp: f32) -> SampleData {
+        let mut s = SampleData::default();
+        s.sample_rate = 44100.0;
+        s.left = (0..frames)
+            .map(|i| {
+                let v = (amp as f64 * 32767.0 * (2.0 * std::f64::consts::PI * cycles as f64 * i as f64 / frames as f64).sin()).round();
+                (v / 32768.0) as f32
+            })
+            .collect();
+        s.right = s.left.clone();
+        s
+    }
+
+    // zero crossings (rising) per second of a block
+    fn rising_per_second(x: &[f32], rate: f64) -> f64 {
+        let mut n = 0;
+        for i in 1..x.len() {
+            n += (x[i - 1] < 0.0 && x[i] >= 0.0) as i32;
+        }
+        n as f64 * rate / x.len() as f64
+    }
+
+    fn rms(x: &[f32]) -> f64 {
+        let s: f64 = x.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+        if x.is_empty() { 0.0 } else { (s / x.len() as f64).sqrt() }
+    }
+
+    // runs the engine for `blocks` blocks of 256 on a silent input, setting `params` each block;
+    // returns the last `keep` samples (left, right)
+    fn run(e: &mut Engine, params: &[(usize, f32)], blocks: usize, keep: usize) -> (Vec<f32>, Vec<f32>) {
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for _ in 0..blocks {
+            let (mut bl, mut br) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            for &(k, v) in params {
+                e.set_param(k, v);
+            }
+            e.process(&mut bl, &mut br, 256);
+            l.extend_from_slice(&bl);
+            r.extend_from_slice(&br);
+        }
+        let from = l.len() - keep.min(l.len());
+        (l[from..].to_vec(), r[from..].to_vec())
+    }
+
+    // makes an engine with the sample, at 44.1 kHz
+    fn engine(sample: Option<&SampleData>) -> Engine {
+        let mut e = Engine::new();
+        e.set_sample_rate(44100.0);
+        if let Some(s) = sample {
+            e.set_sample(prepare_sample(s));
+        }
+        e
+    }
+
+    // flscr165_controls_and_state (the Effect slot's checks belong to the host)
+    #[test]
+    fn controls_and_state() {
+        // FL's control ranges (the editor's DFM) and their steps
+        assert_eq!(control_range(WAVE_POS).hi, 30000);
+        assert_eq!(control_range(PAN).lo, -128);
+        assert_eq!(control_range(VOLUME).hi, 255);
+        assert_eq!(raw_of_value(VOLUME, 0.78), 199);
+        assert_eq!(raw_of_value(WAVE_POS, 0.111), 3330);
+        assert_eq!(raw_of_value(PAN, 0.5), 0);
+        assert_eq!(value_of_raw(WAVE_POS, 30000), 1.0);
+        assert_eq!(value_of_raw(TRANSPORT, -1), 0.0);
+        assert_eq!(value_of_raw(TRANSPORT, 1), 1.0);
+        assert_eq!(transport_of(0.0), -1);
+        assert_eq!(transport_of(0.5), 0);
+        assert_eq!(transport_of(1.0), 1);
+        assert_eq!(rotations_of(0.5), 9);
+        assert_eq!(quantize(SPEED, 0.504), value_of_raw(SPEED, 50));
+        let d = defaults();
+        assert_eq!(raw_of_value(WAVE_POS, d[WAVE_POS]), 690);
+        assert_eq!(raw_of_value(VOLUME, d[VOLUME]), 199);
+        assert_eq!(transport_of(d[TRANSPORT]), 0);
+        assert_eq!(param_text(TRANSPORT, 1.0), "Forwards");
+        assert_eq!(param_text(SPEED, 0.5), "1.00x");
+        assert_eq!(param_text(ROTATIONS, 0.5), "+0");
+
+        // the render test's state: Wave position 0.111, sound on (1), Hold on, transport stopped,
+        // Rotations 9
+        let path = "%FLStudioFactoryData%\\Data\\Patches\\Packs\\Loops\\DL Breaker.wav";
+        let blob = fl_state(
+            0xF4628,
+            &[0.111, 1.0, 0.5, 0.25, 0.5, 0.78, 1.0, 0.5, 0.0, 0.5, 0.908, 0.999, 0.4, 9.0],
+            path,
+        );
+        let st = parse(&blob).expect("the render test's state");
+        assert_eq!(st.values[WAVE_POS], value_of_raw(WAVE_POS, 3330));
+        assert_eq!(st.values[MUTE], 0.0);
+        assert_eq!(st.values[HOLD], 1.0);
+        assert_eq!(st.values[VOLUME], value_of_raw(VOLUME, 199));
+        assert_eq!(transport_of(st.values[TRANSPORT]), 0);
+        assert_eq!(rotations_of(st.values[ROTATIONS]), 9);
+        assert_eq!(st.sample_path, path);
+        assert_eq!(st.timecode, -1);
+        // LYNX writes FL 2026's version; reading it back gives the same values
+        let again = parse(&to_fl(&st.values, &st.sample_path, -1, false)).expect("written state reads back");
+        assert_eq!(again.values, st.values);
+        assert_eq!(again.sample_path, st.sample_path);
+        assert_eq!(again.version, 0xF462A);
+
+        // FL's sound flag 0 = muted; unknown versions are refused
+        let muted = parse(&fl_state(
+            0xF4628,
+            &[0.0, 0.0, 0.5, 0.25, 0.5, 0.78, 0.0, 0.5, 1.0, 0.5, 0.908, 0.999, 0.4, 9.0],
+            "",
+        ))
+        .expect("muted state");
+        assert_eq!(muted.values[MUTE], 1.0);
+        assert_eq!(transport_of(muted.values[TRANSPORT]), 1);
+        assert!(muted.sample_path.is_empty());
+        assert!(parse(&fl_state(0xF4627, &[], "")).is_none());
+        assert!(parse(&[1, 2, 3]).is_none());
+    }
+
+    // flscr165_sample_as_fl_hosts_it
+    #[test]
+    fn sample_as_fl_hosts_it() {
+        // 16-bit values stay; others are rounded as round(x · 32767) / 32768; the extra frame is
+        // frame 0's right side
+        let (l, r) = ([0.5f32, -0.25, 0.1], [0.125f32, 0.0, 0.3]);
+        let t = prepare_sample_channels(&l, Some(&r), 3, 44100.0).expect("turntable");
+        assert_eq!(t.n, 3);
+        assert_eq!(t.frames.len(), 8);
+        assert_eq!(t.frames[0], ((0.5f64 * 32767.0).round() / 32768.0) as f32);
+        assert_eq!(t.frames[1], ((0.125f64 * 32767.0).round() / 32768.0) as f32);
+        assert_eq!(t.frames[6], t.frames[1]);
+        assert_eq!(t.frames[7], t.frames[1]);
+        let g = [16384.0f32 / 32768.0, -3.0 / 32768.0];
+        let grid = prepare_sample_channels(&g, None, 2, 44100.0).expect("on the grid");
+        assert_eq!(grid.frames[0], g[0]);
+        assert_eq!(grid.frames[1], g[0]);
+        assert_eq!(grid.frames[2], g[1]);
+        assert_eq!(grid.frames[4], g[0]);
+        // another rate: resampled to 44.1 kHz
+        let long48 = vec![0.0f32; 48000];
+        let r48 = prepare_sample_channels(&long48, None, long48.len(), 48000.0).expect("resampled");
+        assert_eq!(r48.n, 44100);
+    }
+
+    // flscr165_motor_mode
+    #[test]
+    fn motor_mode() {
+        // a 441 Hz sine: Speed 0.5 = 1×, Speed 1 = 2× (2 · Speed / (n − 1) turns per sample)
+        let smp = sine(44100, 441, 0.5);
+        for (spd, want) in [(0.5f32, 441.0), (1.0, 882.0), (0.25, 220.5)] {
+            let mut e = engine(Some(&smp));
+            let params = [(TRANSPORT, 1.0), (SPEED, spd), (ACCEL, 1.0), (VOLUME, 1.0)];
+            let (l, r) = run(&mut e, &params, 600, 44100); // the inertia (≈ 2000 samples at Acceleration 1) has settled
+            let hz = rising_per_second(&l, 44100.0);
+            assert!((hz - want).abs() < 2.0, "motor speed {spd}: {hz:.2} Hz (want {want:.2})");
+            assert!(rms(&l) > 0.3 && (rms(&l) - rms(&r)).abs() < 1e-6); // centred
+        }
+        // backwards: the position runs down (or stays near 0); stopped: silence once the DC blocker
+        // has settled
+        {
+            let mut e = engine(Some(&smp));
+            let p = [(TRANSPORT, 0.0), (ACCEL, 1.0)];
+            run(&mut e, &p, 40, 16);
+            let a = e.position();
+            run(&mut e, &p, 4, 16);
+            let b = e.position();
+            assert!(a != b && (b < a || a < 0.05));
+            let mut s = engine(Some(&smp));
+            let (l, _) = run(&mut s, &[], 400, 4096);
+            assert!(rms(&l) < 1e-6);
+        }
+        // the input passes with gain 1; without a sample nothing is added
+        {
+            let mut e = engine(None);
+            let (mut l, mut r) = (vec![0.25f32; 64], vec![-0.5f32; 64]);
+            e.set_param(TRANSPORT, 1.0);
+            e.process(&mut l, &mut r, 64);
+            assert_eq!(l[10], 0.25);
+            assert_eq!(r[63], -0.5);
+        }
+        // like FL, the sample takes over at the end of the first block: that block adds nothing
+        {
+            let mut e = engine(Some(&smp));
+            let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            e.set_param(TRANSPORT, 1.0);
+            e.set_param(ACCEL, 1.0);
+            e.process(&mut l, &mut r, 256);
+            assert_eq!(rms(&l), 0.0);
+            assert!(e.loaded()); // and it did take over
+        }
+    }
+
+    // Scratcher.cpp `Engine::process`: the end of the block runs even for n == 0, so the pending
+    // sample (and the block's parameter copies) apply on the next block
+    #[test]
+    fn empty_block_still_ends_the_block() {
+        let smp = sine(44100, 441, 0.5);
+        let mut e = engine(Some(&smp));
+        e.process(&mut [], &mut [], 0);
+        assert!(e.loaded()); // the sample took over at the end of the empty block
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        e.set_param(TRANSPORT, 1.0);
+        e.set_param(ACCEL, 1.0);
+        e.process(&mut l, &mut r, 256);
+        assert!(rms(&l) > 0.0); // it plays in the first non-empty block, not after it
+    }
+
+    // flscr165_hold_mute_pan
+    #[test]
+    fn hold_mute_pan() {
+        let smp = sine(44100, 441, 0.5);
+        // Hold: a still platter is silent (DC blocker); moving Wave position plays the sample
+        {
+            let mut e = engine(Some(&smp));
+            let still = [(HOLD, 1.0), (WAVE_POS, 0.3), (VOLUME, 1.0)];
+            let (l, _) = run(&mut e, &still, 2000, 4096); // the smoother converges within ~2 s
+            assert!(rms(&l) < 1e-3);
+            let mut moving = 0.0f64;
+            for b in 0..400 {
+                let p = [(HOLD, 1.0), (WAVE_POS, 0.3 + 0.2 * b as f32 / 400.0), (VOLUME, 1.0)];
+                let (ml, _) = run(&mut e, &p, 1, 256);
+                moving = moving.max(rms(&ml));
+            }
+            assert!(moving > 0.05);
+        }
+        // Mute: the gain glides to 0; Pan fully right: the left side is silent (linear balance)
+        {
+            let mut e = engine(Some(&smp));
+            let (l, r) = run(&mut e, &[(TRANSPORT, 1.0), (ACCEL, 1.0), (MUTE, 1.0)], 300, 4096);
+            assert!(rms(&l) < 1e-6 && rms(&r) < 1e-6);
+            let mut p = engine(Some(&smp));
+            let (pl, pr) = run(&mut p, &[(TRANSPORT, 1.0), (ACCEL, 1.0), (PAN, 1.0)], 300, 4096);
+            assert!(rms(&pl) < 1e-6 && rms(&pr) > 0.2);
+        }
+    }
+
+    // flscr165_editor_takes_sample_drops: the editor loads a dropped sample (OS drop or LYNX's
+    // Browser) instead of letting it fall to the Playlist: the same list as
+    // SampleLibrary::isSampleFile (core/SampleFiles.h), FL's .wv packs included, any case
+    #[test]
+    fn editor_takes_sample_drops() {
+        for ok in ["C:\\Samples\\DL Breaker.wav", "/home/u/loop.WAV", "kick.aiff", "pad.flac", "x.ogg", "y.mp3", "C:\\FL\\Packs\\a.wv", "b.aif"] {
+            assert!(loads_dropped_file(ok), "{ok}");
+        }
+        for no in ["song.flp", "beat.mid", "C:\\dir.wav\\readme", "noext", "trailing.", "preset.fst", ""] {
+            assert!(!loads_dropped_file(no), "{no}");
+        }
+    }
+
+    // dvs167_types_and_state (the Scratcher's part)
+    #[test]
+    fn timecode_type_and_state() {
+        // the Timecode type parameter ↔ the state's index
+        for st in -1..=7 {
+            assert_eq!(timecode_of(timecode_value(st)), st, "state {st}");
+        }
+        assert_eq!(param_text(TIMECODE_TYPE, timecode_value(4)), "Traktor Skratch Mk1, Side A");
+        assert_eq!(param_text(RIAA_PREAMP, 1.0), "On");
+
+        // FL's state keeps the type and the RIAA byte (version 0xF462A)
+        let d = defaults();
+        let blob = to_fl(&d, "x.wav", 2, true);
+        let st = parse(&blob).expect("state");
+        assert_eq!((st.timecode, st.riaa, st.sample_path.as_str()), (2, true, "x.wav"));
+        let off = parse(&to_fl(&d, "", -1, false)).expect("off");
+        assert_eq!((off.timecode, off.riaa), (-1, false));
+    }
+
+    // tests/DvsSignal.h: a generated control record, copied from dvs.rs's tests
+    struct Signal {
+        left: Vec<f32>,
+        right: Vec<f32>,
+        place: Vec<f64>, // the record's place under the needle at each frame
+    }
+
+    fn make_signal(f: &Format, start: f64, frames: usize, rate: f64) -> Signal {
+        let (amp, quiet) = (0.5f64, 0.7f64);
+        let mut c = (start + f.offset) * f.resolution as f64;
+        let (mut lo, mut hi) = (c, c);
+        for _ in 0..frames {
+            c += f.resolution as f64 / rate;
+            lo = lo.min(c);
+            hi = hi.max(c);
+        }
+        let first = (0.0f64).max(lo.floor() - 2.0) as i64;
+        let last = hi.ceil() as i64 + 2;
+        let mut bits = vec![0u8; (last - first + 1) as usize];
+        let mut s = f.seed;
+        for i in 0..=last {
+            if i >= first {
+                bits[(i - first) as usize] = (s & 1) as u8;
+            }
+            s = next_state(s, f);
+        }
+        let mut c = (start + f.offset) * f.resolution as f64;
+        let mut out = Signal { left: vec![0.0; frames], right: vec![0.0; frames], place: vec![0.0; frames] };
+        let flip = (f.flags & 0x10) != 0;
+        let left_primary = (f.flags & 0x40) != 0;
+        for i in 0..frames {
+            let cycle = c.floor() as i64;
+            let phase = 2.0 * std::f64::consts::PI * (c - cycle as f64);
+            let bit = if (first..=last).contains(&cycle) { bits[(cycle - first) as usize] } else { 0 };
+            let a = amp * if bit != 0 { 1.0 } else { quiet };
+            let primary = (a * phase.sin()) as f32;
+            let secondary = (a * if flip { phase.cos() } else { -phase.cos() }) as f32;
+            out.left[i] = if left_primary { primary } else { secondary };
+            out.right[i] = if left_primary { secondary } else { primary };
+            out.place[i] = c / f.resolution as f64 - f.offset;
+            c += f.resolution as f64 / rate;
+        }
+        out
+    }
+
+    // dvs167_scratcher_plays_the_record
+    #[test]
+    fn scratcher_plays_the_record() {
+        // a sample whose frame k holds k / n (a ramp), so the output names the frame played
+        let n = 44100usize;
+        let ramp: Vec<f32> = (0..n).map(|i| ((i as f64 / n as f64 * 32767.0).round() / 32768.0) as f32).collect();
+        let table = prepare_sample_channels(&ramp, Some(&ramp), n, 44100.0).expect("turntable");
+        let mut eng = Engine::new();
+        eng.set_sample(Some(table));
+        eng.set_sample_rate(44100.0);
+        warm(1, true);
+        eng.set_timecode(1, false);
+        let (mut zl, mut zr) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        eng.process(&mut zl, &mut zr, 256); // (the sample takes over at the end of the first block)
+
+        // 2 s of record from 10.25 s: the output is the sample at the record's place (looping every
+        // second)
+        let sig = make_signal(dvs::format(1).unwrap(), 10.25, 44100 * 2, 44100.0);
+        let (mut l, mut r) = (sig.left.clone(), sig.right.clone());
+        let mut at = 0;
+        while at < l.len() {
+            let m = 256.min(l.len() - at);
+            eng.process(&mut l[at..at + m], &mut r[at..at + m], m);
+            at += m;
+        }
+        let mut worst = 0.0f64;
+        for i in (44100..l.len()).step_by(97) {
+            let want = sig.place[i].rem_euclid(1.0);
+            let mut diff = (l[i] as f64 - want).abs();
+            diff = diff.min(1.0 - diff); // (the loop's seam)
+            worst = worst.max(diff);
+            assert_eq!(l[i], r[i]); // the sample only: the timecode input is not passed
+        }
+        assert!(worst < 0.003, "worst {worst}");
+        let back = sig.place.last().unwrap().rem_euclid(1.0);
+        assert!((eng.position() as f64 - back).abs() < 0.003);
+
+        // the needle lifts (silence): the place stops, the last frame holds 0.1 s then fades to
+        // nothing in ~0.3 s
+        let (mut sl, mut sr) = (vec![0.0f32; 44100], vec![0.0f32; 44100]);
+        let mut at = 0;
+        while at < 44100 {
+            let m = 256.min(44100 - at);
+            eng.process(&mut sl[at..at + m], &mut sr[at..at + m], m);
+            at += m;
+        }
+        assert!(sl[100].abs() > 0.0);
+        assert_eq!(sl[30000], 0.0);
+    }
+
+    // dvs167_riaa_preamp
+    #[test]
+    fn riaa_preamp() {
+        // FL's RIAA preamp: y = 20 x − 20 z₁ x₋₁ + (p₁ + p₂) y₋₁ − p₁ p₂ y₋₂ (an impulse shows it)
+        let rate = 44100.0f64;
+        let p1 = (-1.0 / (rate * 0.00318)).exp();
+        let p2 = (-1.0 / (rate * 7.5e-5)).exp();
+        let z1 = (-1.0 / (rate * 3.18e-4)).exp();
+        let mut eng = Engine::new();
+        let ramp = vec![0.0f32; 1000];
+        eng.set_sample(prepare_sample_channels(&ramp, Some(&ramp), ramp.len(), 44100.0));
+        eng.set_sample_rate(rate);
+        eng.set_timecode(6, true); // (a type LYNX does not decode: the preamp still runs, the platter stays silent)
+        let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+        eng.process(&mut l, &mut r, 64);
+        let mut x = vec![0.0f32; 64];
+        let mut y = vec![0.0f32; 64];
+        x[0] = 0.001;
+        eng.process(&mut x, &mut y, 64);
+        assert_eq!(x[0], 0.0); // the output is the (silent) platter, never the input
+        // the filter: RIAA playback, about +19.3 dB at 20 Hz and −19.6 dB at 20 kHz around 0 dB at
+        // 1 kHz
+        let c = riaa_coefficients(rate);
+        assert_eq!(c[0], 20.0);
+        assert!((c[1] + 20.0 * z1).abs() < 1e-12);
+        assert!((c[2] + p1 + p2).abs() < 1e-12);
+        assert!((c[3] - p1 * p2).abs() < 1e-12);
+        let gain_db = |hz: f64| {
+            let zr = (-2.0 * std::f64::consts::PI * hz / rate).cos();
+            let zi = (-2.0 * std::f64::consts::PI * hz / rate).sin();
+            // (c0 + c1 z) / (1 + c2 z + c3 z²) with z on the unit circle
+            let (nr, ni) = (c[0] + c[1] * zr, c[1] * zi);
+            let z2r = zr * zr - zi * zi;
+            let z2i = 2.0 * zr * zi;
+            let (dr, di) = (1.0 + c[2] * zr + c[3] * z2r, c[2] * zi + c[3] * z2i);
+            let num = (nr * nr + ni * ni).sqrt();
+            let den = (dr * dr + di * di).sqrt();
+            20.0 * (num / den).log10()
+        };
+        let reference = gain_db(1000.0);
+        assert!((gain_db(20.0) - reference - 19.3).abs() < 0.5);
+        assert!(gain_db(10000.0) - reference < -12.0);
     }
 }

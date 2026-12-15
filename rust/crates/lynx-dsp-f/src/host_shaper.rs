@@ -1,4 +1,5 @@
-//! Port of FL's host waveshaper (`hostShaper` of `src/core/FlangusFastDist.cpp`).
+//! Port of FL's host waveshaper (`hostShaper` of `src/core/FlangusFastDist.cpp`) and the pure-logic
+//! half of Fruity Fast Dist (`fastdistfx`: state, gains, parameter text and the in-place render).
 //!
 //! FL's host curve tables (set 0 / 1, curves 1…10, entries 0…8192) rebuilt from their formula, and the two
 //! kernels a plugin gets: the live one (index rounded to nearest, no interpolation) and the file-render one
@@ -59,6 +60,254 @@ pub fn host_shaper(x: &mut [f32], set: i32, curve_index: i32, dry: f32, wet: f32
         kernel_render(x, t, dry, wet, drive);
     } else {
         kernel_live(x, t, dry, wet, drive);
+    }
+}
+
+/// Fruity Fast Dist's control half (`fastdistfx` of `FlangusFastDist.{h,cpp}`): FL's saved state is
+/// five i32 raw controls (pre amp 64…192, threshold 1…10, type A/B, mix and post 0…128), which become
+/// the slot parameters `value = (raw − min) / (max − min)`.
+pub mod fast_dist {
+    use super::host_shaper;
+
+    /// FL's raw controls (a new instance's defaults: pre 128, threshold 10, type A, mix/post 128).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub pre: i32,
+        pub threshold: i32,
+        pub type_: i32,
+        pub mix: i32,
+        pub post: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self { pre: 128, threshold: 10, type_: 0, mix: 128, post: 128 }
+        }
+    }
+
+    /// The three gains `process` drives the shaper with.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Gains {
+        pub dry: f32,
+        pub wet: f32,
+        pub drive: f32,
+    }
+
+    fn i32_at(d: &[u8], o: usize) -> i32 {
+        i32::from_le_bytes(d[o..o + 4].try_into().unwrap())
+    }
+
+    fn norm(raw: i32, lo: i32, hi: i32) -> f32 {
+        ((raw - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0)
+    }
+
+    fn raw_from(v01: f32, lo: i32, hi: i32) -> i32 {
+        // std::lround: half away from zero (f64::round does the same)
+        lo + ((v01 as f64).clamp(0.0, 1.0) * (hi - lo) as f64).round() as i32
+    }
+
+    /// FL's "L11" level law of a control (float steps, the exp in double; ln 11 as a float).
+    fn level_law(n: f32) -> f32 {
+        if n == 1.0 {
+            return 1.0;
+        }
+        let e = ((n * 2.39789534f32) as f64).exp() - 1.0;
+        (e * 0.1f32 as f64) as f32
+    }
+
+    fn db_text(g: f32) -> String {
+        if g <= 0.0 {
+            "-inf dB".to_string()
+        } else {
+            format!("{:+.1} dB", 20.0 * (g as f64).log10())
+        }
+    }
+
+    /// FL's saved state: five i32 in control order, no version; `None` below 20 bytes.
+    pub fn parse(state: &[u8]) -> Option<State> {
+        if state.len() < 20 {
+            return None;
+        }
+        Some(State {
+            pre: i32_at(state, 0),
+            threshold: i32_at(state, 4),
+            type_: i32_at(state, 8),
+            mix: i32_at(state, 12),
+            post: i32_at(state, 16),
+        })
+    }
+
+    /// The slot parameters (0…1) of the raw controls.
+    pub fn to_params(s: &State) -> [f32; 5] {
+        [
+            norm(s.pre, 64, 192),
+            norm(s.threshold, 1, 10),
+            norm(s.type_, 0, 1),
+            norm(s.mix, 0, 128),
+            norm(s.post, 0, 128),
+        ]
+    }
+
+    /// The raw controls of slot parameters (missing entries read as 0).
+    pub fn from_params(p: &[f32]) -> State {
+        let v = |i: usize| p.get(i).copied().unwrap_or(0.0);
+        State {
+            pre: raw_from(v(0), 64, 192),
+            threshold: raw_from(v(1), 1, 10),
+            type_: raw_from(v(2), 0, 1),
+            mix: raw_from(v(3), 0, 128),
+            post: raw_from(v(4), 0, 128),
+        }
+    }
+
+    pub fn param_name(param: i32) -> &'static str {
+        match param {
+            0 => "Pre amp",
+            1 => "Threshold",
+            2 => "Type",
+            3 => "Mix",
+            4 => "Post gain",
+            _ => "",
+        }
+    }
+
+    /// The control's display text at slot value `v` (0…1).
+    pub fn param_text(param: i32, v: f32) -> String {
+        match param {
+            0 => db_text(level_law(raw_from(v, 64, 192) as f32 * 0.0078125)),
+            1 => raw_from(v, 1, 10).to_string(),
+            2 => {
+                if raw_from(v, 0, 1) != 0 { "B".into() } else { "A".into() }
+            }
+            3 => format!("{}%", (100.0 * raw_from(v, 0, 128) as f64 / 128.0).round() as i32),
+            4 => db_text(level_law(raw_from(v, 0, 128) as f32 * 0.0078125)),
+            _ => String::new(),
+        }
+    }
+
+    /// Post gain enters the dry path twice, as in FL: `dry = ((post − wet) · pre) · post`.
+    pub fn gains(s: &State) -> Gains {
+        let pre = level_law(s.pre as f32 * 0.0078125);
+        let post = level_law(s.post as f32 * 0.0078125);
+        let mix = level_law(s.mix as f32 * 0.0078125);
+        let wet = mix * post;
+        Gains { dry: ((post - wet) * pre) * post, wet, drive: pre }
+    }
+
+    /// One channel, in place; `render` = FL's file-render kernel (interpolated).
+    pub fn process(x: &mut [f32], s: &State, render: bool) {
+        let g = gains(s);
+        host_shaper(x, s.type_, s.threshold, g.dry, g.wet, g.drive, render);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn state_bytes(s: &State) -> Vec<u8> {
+            [s.pre, s.threshold, s.type_, s.mix, s.post]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        }
+
+        #[test]
+        fn state_parse_and_params_round_trip() {
+            let s = State { pre: 100, threshold: 4, type_: 1, mix: 64, post: 32 };
+            assert_eq!(parse(&state_bytes(&s)), Some(s));
+            assert_eq!(parse(&state_bytes(&s)[..19]), None);
+            assert_eq!(parse(&[]), None);
+            // trailing bytes are ignored, as in FL
+            let mut long = state_bytes(&s);
+            long.extend_from_slice(&[9, 9, 9]);
+            assert_eq!(parse(&long), Some(s));
+            for s in [
+                State::default(),
+                State { pre: 64, threshold: 1, type_: 0, mix: 0, post: 0 },
+                State { pre: 192, threshold: 10, type_: 1, mix: 128, post: 128 },
+                s,
+            ] {
+                assert_eq!(from_params(&to_params(&s)), s, "{s:?}");
+            }
+            // a new instance's defaults: pre midway, the rest at the top / A
+            assert_eq!(to_params(&State::default()), [0.5, 1.0, 0.0, 1.0, 1.0]);
+            // slot values outside 0…1 clamp through raw_from
+            assert_eq!(from_params(&[-1.0, 2.0, 0.0, 0.0, 0.0]).pre, 64);
+            assert_eq!(from_params(&[-1.0, 2.0, 0.0, 0.0, 0.0]).threshold, 10);
+        }
+
+        #[test]
+        fn param_names_and_texts() {
+            let names: Vec<&str> = (0..5).map(param_name).collect();
+            assert_eq!(names, ["Pre amp", "Threshold", "Type", "Mix", "Post gain"]);
+            assert_eq!(param_name(-1), "");
+            assert_eq!(param_name(5), "");
+            assert_eq!(param_text(2, 0.0), "A");
+            assert_eq!(param_text(2, 1.0), "B");
+            assert_eq!(param_text(1, 0.0), "1");
+            assert_eq!(param_text(1, 1.0), "10");
+            assert_eq!(param_text(3, 0.0), "0%");
+            assert_eq!(param_text(3, 1.0), "100%");
+            assert_eq!(param_text(3, 0.5), "50%");
+            // raw 128 → level law 1 → +0.0 dB; raw 0 → level law 0 → −inf dB
+            assert_eq!(param_text(0, 0.5), "+0.0 dB");
+            assert_eq!(param_text(4, 1.0), "+0.0 dB");
+            assert_eq!(param_text(4, 0.0), "-inf dB");
+            // pre at raw 96: level_law(0.75) = 0.50401… → −5.95… dB
+            assert_eq!(param_text(0, 0.25), "-6.0 dB");
+            assert_eq!(param_text(9, 0.5), "");
+        }
+
+        #[test]
+        fn level_law_pins() {
+            assert_eq!(level_law(1.0), 1.0);
+            assert_eq!(level_law(0.0), 0.0);
+            assert!((level_law(0.5) - 0.2316625).abs() < 1e-7, "{}", level_law(0.5));
+            assert!((level_law(0.25) - 0.08211603).abs() < 1e-7, "{}", level_law(0.25));
+        }
+
+        #[test]
+        fn gains_law() {
+            // defaults: pre = post = mix = 1 (level law at raw 128)
+            let g = gains(&State::default());
+            assert_eq!(g, Gains { dry: 0.0, wet: 1.0, drive: 1.0 });
+            // mix 0: all dry, through pre and post twice
+            let s = State { pre: 128, threshold: 10, type_: 0, mix: 0, post: 128 };
+            assert_eq!(gains(&s), Gains { dry: 1.0, wet: 0.0, drive: 1.0 });
+            // everything at raw 0: silent gains
+            let s0 = State { pre: 0, threshold: 1, type_: 0, mix: 0, post: 0 };
+            assert_eq!(gains(&s0), Gains { dry: 0.0, wet: 0.0, drive: 0.0 });
+        }
+
+        #[test]
+        fn process_is_the_shaper_at_the_state_gains() {
+            let input = [0.0f32, 0.25, -0.25, 0.5, -1.0, 2.0];
+            // mix 0 with pre/post at unity gain: dry path is the identity
+            let dry = State { mix: 0, ..State::default() };
+            for render in [false, true] {
+                let mut x = input;
+                process(&mut x, &dry, render);
+                assert_eq!(x, input, "render {render}");
+            }
+            // defaults (fully wet): silence stays silent, the curve is odd, all finite
+            for render in [false, true] {
+                let mut x = input;
+                process(&mut x, &State::default(), render);
+                assert_eq!(x[0], 0.0);
+                assert!((x[1] + x[2]).abs() < 1e-6, "render {render}: {x:?}");
+                assert!(x.iter().all(|v| v.is_finite()), "render {render}: {x:?}");
+            }
+            // an empty block is a no-op
+            process(&mut [], &State::default(), false);
+            // out-of-range raw controls clamp through the curve selection, as in FL
+            let wild = State { pre: 128, threshold: 99, type_: -3, mix: 128, post: 128 };
+            let mut a = input;
+            process(&mut a, &wild, false);
+            let clamped = State { pre: 128, threshold: 10, type_: 0, mix: 128, post: 128 };
+            let mut b = input;
+            process(&mut b, &clamped, false);
+            assert_eq!(a, b);
+        }
     }
 }
 

@@ -117,6 +117,16 @@ engine's per-channel note-strike counter (`strikes`), `sounding`, and the animat
 nothing). Tests from `tests/Details190ihTests.inc`
 (`details190ih_rack_activity_light_lights_dims_and_fades`) plus small edge cases.
 
+### `src/core/Layer.{h,cpp}` -> `layer.rs`
+FL's Layer channel on `lynx-core`'s `Song` / `ChannelDef` / `LayerSettings`: `valid_children` (valid child
+channels, no self, no other Layers, no duplicates), `level_gain` (the channel gain curve), `crossfade_gain`
+(FL's triangle per child, the Fade itself for one child), `pitch_cents` (the PITCH knob minus the root's
+distance from C5), `pick` (every taking child, or one by Random / Sequential, skipping key regions and
+zero-level children), `set_children` (sorted, deduped, non-children dropped), `set_root_note` (a sampler's
+pitch compensates the root move within ±24), `split_children` / `reset_children` (one key per child, or the
+whole keyboard back) with their `*_of` forms for scattered children, and `parents_of`. Tests from
+`tests/Layer164Tests.inc` (the pure parts; playback through the renderer stays with `lynx-engine`).
+
 ### Test corrections
 Three stale assertions now follow the C++ source: Drumaxx's control count (`38 + 4 × 16 + 13`, not
 `16 × 42 + 13`), a bank preset writing the sound only (the channel's instrument kind stays as it was), and

@@ -436,6 +436,15 @@ impl AudioEngine {
         self.transport.song_end.store(self.song.song_length() as f64, RELAXED);
         let plan = make_marker_plan(&self.song, true);
         self.transport.publish_markers(&plan);
+        // the metronome's time-signature table: the song's meter, then each signature marker
+        let changes: Vec<(i64, i32, i32)> = self
+            .song
+            .markers_ref()
+            .iter()
+            .filter(|m| m.is_signature())
+            .map(|m| (m.tick, m.numerator, m.denominator))
+            .collect();
+        self.transport.publish_signatures(self.song.bar_ticks(), self.song.beat_ticks(), &changes);
         self.marker_plan = plan;
         self.graph = build_mixer_graph(&self.song, &[]);
         self.rebuild_instruments();
@@ -1376,11 +1385,242 @@ impl AudioEngine {
         let c = (std::f64::consts::FRAC_PI_2 * (left / total).clamp(0.0, 1.0)).cos();
         (0.01 + 0.99 * c.powf(18.0)) as f32
     }
+
+    /// `songRunsOnPastEnd`: a live engine lets the Clip-launch layout play past the arranged song's
+    /// end (`songwrap::playsOnPastEnd`). An export engine has no device and keeps the old wrap.
+    pub fn song_runs_on_past_end(song: &Song, clip_launch_layout: bool, live_device: bool) -> bool {
+        live_device && lynx_core::song::songwrap::plays_on_past_end(song, clip_launch_layout)
+    }
+
+    /// `songPlayheadTicks`: the position the playhead shows. It runs on unwrapped while the loop
+    /// region plays, while the song is linear (a recording / bounce / Clip-launch playback) and in
+    /// the Clip-launch layout with nothing arranged; otherwise it wraps at the song's length.
+    pub fn song_playhead_ticks(position_ticks: f64, song: &Song, clip_launch_layout: bool, linear_song: bool) -> f64 {
+        let tick = position_ticks.max(0.0);
+        if song.loop_plays() || linear_song {
+            return tick;
+        }
+        // round 190uq: with nothing arranged the transport runs on in the Clip-launch layout
+        if !lynx_core::song::songwrap::arranged(song) && clip_launch_layout {
+            return tick;
+        }
+        tick % (song.song_length().max(1) as f64)
+    }
+
+    /// `playheadAdvanceTicks`: how far the shown playhead moves past the last block, from the time
+    /// since it started, capped at one block. 0 while stopped or without a running clock.
+    pub fn playhead_advance_ticks(playing: bool, clock_running: bool, since_ms: f64, block_duration_ms: f64, ticks_per_ms: f64) -> f64 {
+        if !playing || !clock_running {
+            return 0.0;
+        }
+        since_ms.clamp(0.0, block_duration_ms.max(0.0)) * ticks_per_ms
+    }
+
+    /// `shownTempo`: the Link session's tempo when Link is on and the session has one, else the song's.
+    pub fn shown_tempo(link_enabled: bool, session_tempo: f64, song_bpm: f64) -> f64 {
+        let session = if link_enabled { session_tempo } else { 0.0 };
+        if session > 0.0 { session } else { song_bpm }
+    }
+
+    /// `workerCount`: `LYNX_WORKERS=n` fixes it (0..31); else one worker per performance core beyond
+    /// the audio thread (at most 7), or, with no known topology, logical CPUs − 2 (at most 7).
+    pub fn worker_count(forced: Option<&str>, performance_cores: i32, hardware_threads: i32) -> i32 {
+        if let Some(forced) = forced {
+            if !forced.is_empty() {
+                return leading_int(forced).clamp(0, 31);
+            }
+        }
+        if performance_cores > 0 {
+            return (performance_cores - 1).clamp(0, 7);
+        }
+        (hardware_threads - 2).clamp(0, 7)
+    }
+}
+
+// Windows process priority classes (the values of `winbase.h`).
+pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+pub const REALTIME_PRIORITY_CLASS: u32 = 0x0000_0100;
+
+/// `priorityClassName`: the diagnostic name of a Windows process priority class. Unknown values
+/// are JUCE hex text (lowercase, no leading zeros); 0 is "not seen".
+pub fn priority_class_name(c: u32) -> String {
+    match c {
+        IDLE_PRIORITY_CLASS => "idle".into(),
+        BELOW_NORMAL_PRIORITY_CLASS => "below normal".into(),
+        NORMAL_PRIORITY_CLASS => "normal".into(),
+        ABOVE_NORMAL_PRIORITY_CLASS => "above normal".into(),
+        HIGH_PRIORITY_CLASS => "high".into(),
+        REALTIME_PRIORITY_CLASS => "realtime".into(),
+        0 => "not seen".into(),
+        other => format!("{:x}", other as i64),
+    }
+}
+
+/// What `choosePriorityClass` keeps: the class first found (not overwritten by ABOVE_NORMAL) and
+/// the class now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PriorityClassState {
+    pub found: u32,
+    pub now: u32,
+}
+
+/// `choosePriorityClass`: `LYNX_PRIORITY_CLASS=above` makes a process not already ABOVE_NORMAL ask
+/// for it (FL asks ABOVE_NORMAL); by default Windows' class is left as it is. `found` is the class
+/// now and `set_class` asks for one, returning the class after the request (GetPriorityClass's
+/// answer, so a refused request keeps the old class).
+pub fn choose_priority_class(state: &mut PriorityClassState, env: Option<&str>, found: u32, set_class: &mut dyn FnMut(u32) -> u32) {
+    let ask = env.unwrap_or("") == "above";
+    if state.found == 0 || found != ABOVE_NORMAL_PRIORITY_CLASS {
+        state.found = found;
+    }
+    state.now = if ask && found != ABOVE_NORMAL_PRIORITY_CLASS {
+        set_class(ABOVE_NORMAL_PRIORITY_CLASS)
+    } else {
+        found
+    };
+}
+
+/// One CPU's topology as `/sys/devices/system/cpu/cpuN` reports it: the CPU number, its
+/// `topology/core_id` (`None` when the file is empty or missing) and `topology/physical_package_id`
+/// (JUCE's `getIntValue`: 0 when empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTopology {
+    pub cpu: i32,
+    pub core_id: Option<i32>,
+    pub package_id: i32,
+}
+
+/// `performanceCores` (Windows): the physical cores in the fastest efficiency class. Higher
+/// classes are faster, so the P cores of a hybrid CPU win; all classes equal (a non-hybrid CPU)
+/// counts them all. Empty = unknown (0). Mirrors the C++ loop, including a first class of -1.
+pub fn performance_cores_from_efficiency_classes(classes: &[i32]) -> i32 {
+    let mut best = -1i32;
+    let mut count = 0i32;
+    for &class in classes {
+        if class > best {
+            best = class;
+            count = 0;
+        }
+        if class == best {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// `performanceCores` (macOS): `hw.perflevel0.physicalcpu` when it is positive, else
+/// `hw.physicalcpu` (both 0 when unread).
+pub fn performance_cores_apple(perf_level0: i32, physical: i32) -> i32 {
+    if perf_level0 > 0 { perf_level0 } else { physical }
+}
+
+/// Whether `cpu` is in the hybrid performance set `/sys/devices/cpu_core/cpus` (`"0-15,32-47"`).
+/// Empty = every CPU. Each comma token is `from` or `from-to`, parsed with JUCE's `getIntValue`,
+/// so a token with no number is the range 0-0.
+pub fn hybrid_cpu_in_set(spec: &str, cpu: i32) -> bool {
+    if spec.is_empty() {
+        return true;
+    }
+    for range in spec.split(',') {
+        let from = leading_int(range);
+        let to = match range.split_once('-') {
+            Some((_, rest)) => leading_int(rest),
+            None => from,
+        };
+        if cpu >= from && cpu <= to {
+            return true;
+        }
+    }
+    false
+}
+
+/// `performanceCores` (Linux): the unique (package, core) pairs among the hybrid set's CPUs.
+/// A CPU without a core id is skipped; the package id groups the same core number on two sockets.
+pub fn performance_cores_linux(cpus: &[CpuTopology], hybrid_cpus: &str) -> i32 {
+    let mut cores: Vec<(i32, i32)> = Vec::new();
+    for cpu in cpus {
+        let Some(core) = cpu.core_id else { continue };
+        if !hybrid_cpu_in_set(hybrid_cpus, cpu.cpu) {
+            continue;
+        }
+        let id = (cpu.package_id, core);
+        if !cores.contains(&id) {
+            cores.push(id);
+        }
+    }
+    cores.len() as i32
+}
+
+/// What a position jump does: seek at once, or wait for the next quantized tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JumpPlan {
+    Seek(f64),
+    Wait { at: f64, to: f64 },
+}
+
+/// `jumpTo`: the tick clamps at 0. Stopped, unquantized, or outside Song mode it seeks at once;
+/// playing in Song mode with "Quantize song jumps" it waits for the next beat / bar(s), which the
+/// audio thread applies at `at`.
+pub fn plan_jump(tick: f64, playing: bool, quantize: i32, song_mode: bool, song: &Song, position_ticks: f64) -> JumpPlan {
+    let tick = tick.max(0.0);
+    if !playing || quantize <= 0 || !song_mode {
+        return JumpPlan::Seek(tick);
+    }
+    let at = lynx_core::song::markerplan::markers::quantized_jump_tick(song, position_ticks, quantize) as f64;
+    JumpPlan::Wait { at, to: tick }
+}
+
+/// `jumpToNextMarker`: the marker a next / previous jump goes to from `here` (the position, or
+/// where a waiting quantized jump is going). A marker must be over half a tick away; forward
+/// takes the first one, backward the last. `None` = no marker that way.
+pub fn next_marker_index(marker_ticks: &[i64], here: f64, forward: bool) -> Option<usize> {
+    let mut best = None;
+    for (i, &tick) in marker_ticks.iter().enumerate() {
+        let tick = tick as f64;
+        let past = if forward { tick > here + 0.5 } else { tick < here - 0.5 };
+        if past {
+            if forward {
+                return Some(i);
+            }
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// `estimatedPositionNow`: the position only moves block by block, so the shown playhead is
+/// interpolated by the time since the last block (at most 100 ms), while the transport plays.
+pub fn estimated_position_now(position_ticks: f64, playing: bool, elapsed_ms: f64, sample_rate: f64, ticks_per_sample: f64) -> f64 {
+    let mut tick = position_ticks;
+    if playing {
+        tick += elapsed_ms.clamp(0.0, 100.0) * 0.001 * sample_rate * ticks_per_sample;
+    }
+    tick
+}
+
+/// JUCE's `String::getIntValue`: the leading integer of the text, 0 when there is none.
+fn leading_int(text: &str) -> i32 {
+    let text = text.trim_start();
+    let (sign, digits) = match text.as_bytes().first() {
+        Some(b'-') => (-1i64, &text[1..]),
+        Some(b'+') => (1i64, &text[1..]),
+        _ => (1i64, text),
+    };
+    let digits: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 0;
+    }
+    let value = digits.parse::<i64>().unwrap_or(i64::MAX);
+    (sign * value).clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AudioEngine;
+    use super::{AudioEngine, Song};
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1.0e-6, "{a} != {b}");
@@ -1413,6 +1653,299 @@ mod tests {
             let g = AudioEngine::tapper_mute_gain(i as f64 / 20.0, 1.0);
             assert!((0.01..=1.0 + 1.0e-6).contains(&g), "{g}");
         }
+    }
+
+    #[test]
+    fn publishing_a_song_publishes_its_signature_table() {
+        use crate::transport::{Signature, MAX_SIGNATURES};
+        // a fresh engine publishes the default song: slot 0 is its 4/4 meter (4·PPQ ticks, PPQ-tick beats)
+        let engine = AudioEngine::default();
+        let mut out = [Signature::default(); MAX_SIGNATURES];
+        let mut version = 0;
+        assert_eq!(engine.transport.read_signatures(&mut out, &mut version), Some(1));
+        assert_eq!(out[0], Signature { tick: 0, length: 3840, beat: 960 });
+        assert_eq!(engine.transport.read_signatures(&mut out, &mut version), None);
+    }
+
+    #[test]
+    fn worker_count_follows_topology_and_the_override() {
+        // no override: one worker per performance core beyond the audio thread, at most 7
+        assert_eq!(AudioEngine::worker_count(None, 6, 12), 5);
+        assert_eq!(AudioEngine::worker_count(None, 1, 4), 0);
+        assert_eq!(AudioEngine::worker_count(None, 16, 32), 7);
+        // unknown topology: logical CPUs - 2, at most 7
+        assert_eq!(AudioEngine::worker_count(None, 0, 12), 7);
+        assert_eq!(AudioEngine::worker_count(None, 0, 4), 2);
+        assert_eq!(AudioEngine::worker_count(None, 0, 2), 0);
+        assert_eq!(AudioEngine::worker_count(None, 0, 1), 0);
+        // LYNX_WORKERS wins, clamped to 0..31; empty means unset
+        assert_eq!(AudioEngine::worker_count(Some("3"), 6, 12), 3);
+        assert_eq!(AudioEngine::worker_count(Some("99"), 6, 12), 31);
+        assert_eq!(AudioEngine::worker_count(Some("-4"), 6, 12), 0);
+        assert_eq!(AudioEngine::worker_count(Some("abc"), 6, 12), 0);
+        assert_eq!(AudioEngine::worker_count(Some("12x"), 6, 12), 12);
+        assert_eq!(AudioEngine::worker_count(Some(""), 6, 12), 5);
+    }
+
+    #[test]
+    fn playhead_wraps_unless_the_song_runs_on() {
+        use lynx_core::song::clip::Clip;
+
+        let mut song = Song::default();
+        let len = song.song_length().max(1) as f64;
+        // the position is never shown negative
+        assert_eq!(AudioEngine::song_playhead_ticks(-5.0, &song, false, false), 0.0);
+        // nothing arranged, Pattern layout: wraps at the current pattern's length
+        assert_eq!(AudioEngine::song_playhead_ticks(len + 3.0, &song, false, false), 3.0);
+        // the Clip-launch layout runs on with nothing arranged
+        assert_eq!(AudioEngine::song_playhead_ticks(len + 3.0, &song, true, false), len + 3.0);
+        // a linear song (recording / bounce) runs on
+        assert_eq!(AudioEngine::song_playhead_ticks(len + 3.0, &song, false, true), len + 3.0);
+        // a playing loop region runs on
+        song.loop_start = 0;
+        song.loop_end = 100;
+        assert_eq!(AudioEngine::song_playhead_ticks(len + 3.0, &song, false, false), len + 3.0);
+        // arranged, no loop: wraps at the arranged end, not the bar
+        let mut song = Song::default();
+        song.playlist.push(Clip { length: 1000, ..Default::default() });
+        assert_eq!(song.song_length(), 1000);
+        assert_eq!(AudioEngine::song_playhead_ticks(2500.0, &song, false, false), 500.0);
+        // ... and the Clip-launch run-on needs nothing arranged
+        assert_eq!(AudioEngine::song_playhead_ticks(2500.0, &song, true, false), 500.0);
+    }
+
+    #[test]
+    fn song_runs_on_past_end_needs_a_live_device() {
+        use lynx_core::song::project::PlayMode;
+
+        let mut song = Song::default();
+        song.mode = PlayMode::Song;
+        assert!(AudioEngine::song_runs_on_past_end(&song, true, true));
+        assert!(!AudioEngine::song_runs_on_past_end(&song, true, false)); // an export engine wraps
+        assert!(!AudioEngine::song_runs_on_past_end(&song, false, true));
+        song.loop_start = 0;
+        song.loop_end = 10;
+        assert!(!AudioEngine::song_runs_on_past_end(&song, true, true));
+        song.loop_off = true;
+        assert!(AudioEngine::song_runs_on_past_end(&song, true, true));
+        song.performance_mode = true;
+        assert!(!AudioEngine::song_runs_on_past_end(&song, true, true));
+    }
+
+    #[test]
+    fn playhead_advance_is_capped_by_the_block() {
+        assert_eq!(AudioEngine::playhead_advance_ticks(false, true, 5.0, 10.0, 2.0), 0.0);
+        assert_eq!(AudioEngine::playhead_advance_ticks(true, false, 5.0, 10.0, 2.0), 0.0);
+        assert_eq!(AudioEngine::playhead_advance_ticks(true, true, 5.0, 10.0, 2.0), 10.0);
+        // more time than a block advances at most one block
+        assert_eq!(AudioEngine::playhead_advance_ticks(true, true, 50.0, 10.0, 2.0), 20.0);
+        assert_eq!(AudioEngine::playhead_advance_ticks(true, true, -5.0, 10.0, 2.0), 0.0);
+        assert_eq!(AudioEngine::playhead_advance_ticks(true, true, 5.0, -10.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn shown_tempo_prefers_the_link_session() {
+        assert_eq!(AudioEngine::shown_tempo(true, 97.0, 120.0), 97.0);
+        assert_eq!(AudioEngine::shown_tempo(false, 97.0, 120.0), 120.0);
+        assert_eq!(AudioEngine::shown_tempo(true, 0.0, 120.0), 120.0);
+    }
+
+    #[test]
+    fn priority_class_names_match_the_windows_constants() {
+        use super::*;
+        assert_eq!(priority_class_name(IDLE_PRIORITY_CLASS), "idle");
+        assert_eq!(priority_class_name(BELOW_NORMAL_PRIORITY_CLASS), "below normal");
+        assert_eq!(priority_class_name(NORMAL_PRIORITY_CLASS), "normal");
+        assert_eq!(priority_class_name(ABOVE_NORMAL_PRIORITY_CLASS), "above normal");
+        assert_eq!(priority_class_name(HIGH_PRIORITY_CLASS), "high");
+        assert_eq!(priority_class_name(REALTIME_PRIORITY_CLASS), "realtime");
+        // 0 = no priority class was seen; unknown values are JUCE's hex text
+        assert_eq!(priority_class_name(0), "not seen");
+        assert_eq!(priority_class_name(0x1234_abcd), "1234abcd");
+        assert_eq!(priority_class_name(0xdead_beef), "deadbeef");
+        assert_eq!(priority_class_name(7), "7"); // no leading zeros
+    }
+
+    #[test]
+    fn priority_class_asks_for_above_normal_unless_told_above() {
+        use super::{
+            ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PriorityClassState, choose_priority_class,
+        };
+
+        // no LYNX_PRIORITY_CLASS: Windows' class is left as it is
+        let mut st = PriorityClassState::default();
+        let mut class = NORMAL_PRIORITY_CLASS;
+        {
+            let mut set = |c: u32| {
+                class = c;
+                class
+            };
+            choose_priority_class(&mut st, None, NORMAL_PRIORITY_CLASS, &mut set);
+        }
+        assert_eq!((st.found, st.now, class), (NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS));
+
+        // LYNX_PRIORITY_CLASS=above asks for ABOVE_NORMAL
+        let mut st = PriorityClassState::default();
+        let mut class = NORMAL_PRIORITY_CLASS;
+        {
+            let mut set = |c: u32| {
+                class = c;
+                class
+            };
+            choose_priority_class(&mut st, Some("above"), NORMAL_PRIORITY_CLASS, &mut set);
+        }
+        assert_eq!((st.found, st.now, class), (NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS));
+
+        // already ABOVE_NORMAL: nothing is asked
+        let mut st = PriorityClassState::default();
+        let mut asked = 0;
+        {
+            let mut set = |_c: u32| {
+                asked += 1;
+                ABOVE_NORMAL_PRIORITY_CLASS
+            };
+            choose_priority_class(&mut st, Some("above"), ABOVE_NORMAL_PRIORITY_CLASS, &mut set);
+        }
+        assert_eq!(asked, 0);
+        assert_eq!((st.found, st.now), (ABOVE_NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS));
+
+        // the first class found survives a later ABOVE_NORMAL sighting...
+        let mut st = PriorityClassState { found: HIGH_PRIORITY_CLASS, now: HIGH_PRIORITY_CLASS };
+        let mut set = |c: u32| c;
+        choose_priority_class(&mut st, Some("above"), ABOVE_NORMAL_PRIORITY_CLASS, &mut set);
+        assert_eq!(st.found, HIGH_PRIORITY_CLASS);
+        // ...but any other class replaces it (and the request is made from it)
+        choose_priority_class(&mut st, Some("above"), NORMAL_PRIORITY_CLASS, &mut set);
+        assert_eq!((st.found, st.now), (NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS));
+
+        // a refused request keeps the class the process had
+        let mut st = PriorityClassState::default();
+        let mut set = |_c: u32| NORMAL_PRIORITY_CLASS;
+        choose_priority_class(&mut st, Some("above"), NORMAL_PRIORITY_CLASS, &mut set);
+        assert_eq!((st.found, st.now), (NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS));
+
+        // the environment comparison is exact: "Above" does not ask for anything
+        let mut st = PriorityClassState::default();
+        let mut class = NORMAL_PRIORITY_CLASS;
+        {
+            let mut set = |c: u32| {
+                class = c;
+                class
+            };
+            choose_priority_class(&mut st, Some("Above"), NORMAL_PRIORITY_CLASS, &mut set);
+        }
+        assert_eq!(class, NORMAL_PRIORITY_CLASS);
+    }
+
+    #[test]
+    fn performance_cores_count_the_fastest_efficiency_class() {
+        use super::performance_cores_from_efficiency_classes as cores;
+        assert_eq!(cores(&[]), 0);
+        // non-hybrid: all cores share the class
+        assert_eq!(cores(&[0, 0, 0, 0]), 4);
+        // hybrid: only the higher class (P cores) counts
+        assert_eq!(cores(&[0, 0, 1, 1, 1]), 3);
+        assert_eq!(cores(&[1, 0, 1, 0]), 2);
+        // the C++ loop starts at -1: a lone -1 core counts until a higher class appears
+        assert_eq!(cores(&[-1]), 1);
+        assert_eq!(cores(&[-1, -1]), 2);
+        assert_eq!(cores(&[-1, 0]), 1);
+    }
+
+    #[test]
+    fn apple_performance_cores_prefer_perflevel0() {
+        use super::performance_cores_apple as cores;
+        assert_eq!(cores(8, 12), 8);
+        assert_eq!(cores(0, 12), 12);
+        assert_eq!(cores(-1, 12), 12); // unread perflevel0
+        assert_eq!(cores(8, 0), 8);
+        assert_eq!(cores(0, 0), 0); // nothing read
+    }
+
+    #[test]
+    fn hybrid_cpu_set_parses_juce_ranges() {
+        use super::hybrid_cpu_in_set as hit;
+        // empty = every CPU is a performance one
+        assert!(hit("", 0));
+        assert!(hit("", 200));
+        assert!(hit("0-15", 0) && hit("0-15", 15));
+        assert!(!hit("0-15", 16));
+        assert!(hit("0-15,32-47", 32) && hit("0-15,32-47", 47));
+        assert!(!hit("0-15,32-47", 31));
+        assert!(hit("5", 5) && !hit("5", 4));
+        // JUCE getIntValue: no number = 0, so "-5" is 0-5 and "abc" is 0-0
+        assert!(hit("-5", 0) && hit("-5", 5) && !hit("-5", 6));
+        assert!(hit("abc", 0) && !hit("abc", 1));
+    }
+
+    #[test]
+    fn linux_performance_cores_are_unique_package_core_pairs() {
+        use super::{CpuTopology, performance_cores_linux as cores};
+
+        let cpu = |cpu, core_id, package_id| CpuTopology { cpu, core_id, package_id };
+        // SMT siblings share one core
+        assert_eq!(cores(&[cpu(0, Some(0), 0), cpu(1, Some(0), 0)], ""), 1);
+        // the same core number on two sockets is two cores
+        assert_eq!(cores(&[cpu(0, Some(0), 0), cpu(8, Some(0), 1)], ""), 2);
+        // a CPU without a core id is skipped
+        assert_eq!(cores(&[cpu(0, None, 0), cpu(1, Some(1), 0)], ""), 1);
+        // only the hybrid set counts: CPUs 0-3 are cores 0,0,1,1 and CPU 4 is core 2
+        let cpus = [
+            cpu(0, Some(0), 0),
+            cpu(1, Some(0), 0),
+            cpu(2, Some(1), 0),
+            cpu(3, Some(1), 0),
+            cpu(4, Some(2), 0),
+        ];
+        assert_eq!(cores(&cpus, "0-3"), 2);
+        assert_eq!(cores(&cpus, ""), 3);
+        assert_eq!(cores(&cpus, "4"), 1);
+        // a repeated pair later in the list is not counted again
+        assert_eq!(cores(&[cpu(0, Some(0), 0), cpu(5, Some(0), 0)], ""), 1);
+    }
+
+    #[test]
+    fn jump_plans_seek_or_wait_for_the_quantized_tick() {
+        use super::{JumpPlan, plan_jump};
+        let song = Song::default();
+        // negative ticks clamp at 0; a stopped transport seeks
+        assert_eq!(plan_jump(-5.0, false, 2, true, &song, 0.0), JumpPlan::Seek(0.0));
+        // no quantize, or not Song mode: seek at once
+        assert_eq!(plan_jump(500.0, true, 0, true, &song, 0.0), JumpPlan::Seek(500.0));
+        assert_eq!(plan_jump(500.0, true, 2, false, &song, 0.0), JumpPlan::Seek(500.0));
+        // playing in Song mode with quantize: wait for the next bar (default 4/4, at 0)
+        assert_eq!(plan_jump(500.0, true, 2, true, &song, 0.0), JumpPlan::Wait { at: 3840.0, to: 500.0 });
+        // asked inside a bar: the next one
+        assert_eq!(plan_jump(500.0, true, 2, true, &song, 1000.0), JumpPlan::Wait { at: 3840.0, to: 500.0 });
+    }
+
+    #[test]
+    fn next_marker_takes_the_first_forward_and_the_last_backward() {
+        use super::next_marker_index;
+        let ticks = [100, 500, 900];
+        assert_eq!(next_marker_index(&ticks, 0.0, true), Some(0));
+        assert_eq!(next_marker_index(&ticks, 500.0, true), Some(2));
+        assert_eq!(next_marker_index(&ticks, 500.0, false), Some(0));
+        assert_eq!(next_marker_index(&ticks, 950.0, true), None);
+        assert_eq!(next_marker_index(&ticks, 50.0, false), None);
+        assert_eq!(next_marker_index(&[], 0.0, true), None);
+        // half a tick of tolerance: a marker at 500 is skipped from 499.6, taken from 499.4
+        assert_eq!(next_marker_index(&[500], 499.6, true), None);
+        assert_eq!(next_marker_index(&[500], 499.4, true), Some(0));
+        assert_eq!(next_marker_index(&[500], 500.4, false), None);
+        assert_eq!(next_marker_index(&[500], 500.6, false), Some(0));
+    }
+
+    #[test]
+    fn estimated_position_interpolates_at_most_a_hundred_ms() {
+        use super::estimated_position_now;
+        // stopped: the block's position
+        assert_eq!(estimated_position_now(1000.0, false, 50.0, 48000.0, 0.02), 1000.0);
+        // playing: 50 ms at 48 kHz and 0.02 ticks per sample
+        assert!((estimated_position_now(1000.0, true, 50.0, 48000.0, 0.02) - 1048.0).abs() < 1e-9);
+        // capped at 100 ms, and never negative
+        assert!((estimated_position_now(0.0, true, 500.0, 48000.0, 0.02) - 96.0).abs() < 1e-9);
+        assert_eq!(estimated_position_now(1000.0, true, -50.0, 48000.0, 0.02), 1000.0);
     }
 }
 

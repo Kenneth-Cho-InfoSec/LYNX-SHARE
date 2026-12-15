@@ -461,7 +461,11 @@ impl<'a> WavpackFile<'a> {
     }
 
     pub fn is_float(&self) -> bool {
-        self.ctx.mode() & 0x8 != 0
+        self.mode() & 0x8 != 0
+    }
+
+    fn stream0_version(&self) -> Option<u16> {
+        self.streams.first().map(|s| s.wphdr.version)
     }
 
     pub fn is_dsd(&self) -> bool {
@@ -481,7 +485,7 @@ impl<'a> WavpackFile<'a> {
 
     pub fn mode(&self) -> i32 {
         // `WavpackGetMode` tag bits: MODE_VALID_TAG 0x10, MODE_APETAG 0x100.
-        let mut mode = self.ctx.mode();
+        let mut mode = self.ctx.mode(self.stream0_version());
         match self.tag.valid_tag() {
             b'A' => mode |= 0x10 | 0x100,
             b'T' => mode |= 0x10,
@@ -504,6 +508,23 @@ impl<'a> WavpackFile<'a> {
     /// `editable_tag()`: false only for a tag found at the start of file.
     pub fn editable_tag(&self) -> bool {
         self.tag.editable_tag()
+    }
+
+    /// `WavpackGetNumTagItems` / `WavpackGetNumBinaryTagItems` (slice
+    /// semantics, see `LoadedTag::num_tag_items`).
+    pub fn num_tag_items(&self, binary: bool) -> usize {
+        self.tag.num_tag_items(binary)
+    }
+
+    /// `WavpackGetTagItem` / `WavpackGetBinaryTagItem` (slice semantics).
+    pub fn get_tag_item(&self, key: &[u8], binary: bool) -> Option<&'a [u8]> {
+        self.tag.get_tag_item(key, binary)
+    }
+
+    /// `WavpackGetTagItemIndexed` / `WavpackGetBinaryTagItemIndexed`
+    /// (slice semantics).
+    pub fn get_tag_item_indexed(&self, index: usize, binary: bool) -> Option<crate::tags::ApeItem<'a>> {
+        self.tag.get_tag_item_indexed(index, binary)
     }
 
     pub fn num_errors(&self) -> u32 {
@@ -554,6 +575,227 @@ impl<'a> WavpackFile<'a> {
         } else {
             -1.0
         }
+    }
+
+    /// `WavpackGetChannelMask()`: standard Microsoft channel mask, 0 when
+    /// the file carries no speaker assignment.
+    pub fn channel_mask(&self) -> i32 {
+        self.ctx.channel_mask as i32
+    }
+
+    /// `WavpackGetReducedChannels()`: channels actually decoded (honours
+    /// `OPEN_2CH_MAX`), which may differ from `num_channels()`.
+    pub fn reduced_channels(&self) -> i32 {
+        if self.ctx.reduced_channels != 0 {
+            self.ctx.reduced_channels
+        } else {
+            self.ctx.num_channels
+        }
+    }
+
+    /// `WavpackGetFloatNormExp()`: 127 means +/-1.0 range; with
+    /// `OPEN_NORMALIZE` the normalized value is returned, as in C.
+    pub fn float_norm_exp(&self) -> i32 {
+        if self.ctx.open_flags & OPEN_NORMALIZE != 0 {
+            127 + self.ctx.norm_offset
+        } else {
+            self.ctx.float_norm_exp
+        }
+    }
+
+    /// `WavpackGetVersion()`: major WavPack version that created the file.
+    pub fn version(&self) -> i32 {
+        if self.ctx.version_five { 5 } else { 4 }
+    }
+
+    /// `WavpackGetFileFormat()`: format byte from the new-config block, 0
+    /// (`WP_FORMAT_WAV`) for files that carry none.
+    pub fn file_format(&self) -> u8 {
+        self.ctx.file_format
+    }
+
+    /// `WavpackGetFileExtension()`: stored `ID_ALT_EXTENSION` (alphanumeric
+    /// bytes only, < 8 bytes), or `"wav"` when none is stored.
+    pub fn file_extension(&self) -> &str {
+        if self.ctx.file_extension.is_empty() {
+            "wav"
+        } else {
+            &self.ctx.file_extension
+        }
+    }
+
+    /// `WavpackGetQualifyMode()`: low 8 bits of the qualify mode.
+    pub fn qualify_mode(&self) -> i32 {
+        self.ctx.qmode & 0xff
+    }
+
+    /// `WavpackGetErrorMessage()`: last error generated while decoding.
+    pub fn error_message(&self) -> &str {
+        &self.ctx.error_message
+    }
+
+    /// `WavpackLossyBlocks()`: any uncorrected lossy blocks read so far.
+    pub fn lossy_blocks(&self) -> bool {
+        self.ctx.lossy_blocks
+    }
+
+    /// `WavpackGetNumSamples()`: 32-bit truncation of `total_samples()`
+    /// (`u32::MAX` when the total is unknown, as in C).
+    pub fn num_samples(&self) -> u32 {
+        self.total_samples() as u32
+    }
+
+    /// `WavpackGetNumSamplesInFrame()`: samples in the current block
+    /// (`streams[0].wphdr.block_samples`), 0 when no block is loaded.
+    /// No in-repo call site exists; the semantics are forced by the name
+    /// and the single candidate field, the same one `instant_bitrate`
+    /// uses for the current block.
+    pub fn num_samples_in_frame(&self) -> u32 {
+        self.streams.first().map(|s| s.wphdr.block_samples).unwrap_or(0)
+    }
+
+    /// The decode-side `WavpackConfig` snapshot, filled as in
+    /// `open_utils.c` at open: header/config flags, channel count and
+    /// mask, bytes/bits per sample, stored float norm exponent, raw
+    /// (non-DSD-multiplied) sample rate, xmode, qmode and MD5 state.
+    /// Encode-only fields stay zero, as in C.
+    pub fn config(&self) -> crate::config::WavpackConfig {
+        crate::config::WavpackConfig {
+            bits_per_sample: self.ctx.bits_per_sample,
+            bytes_per_sample: self.ctx.bytes_per_sample,
+            qmode: self.ctx.qmode,
+            flags: self.ctx.config_flags,
+            xmode: self.ctx.xmode as i32,
+            num_channels: self.ctx.num_channels,
+            float_norm_exp: self.ctx.float_norm_exp,
+            sample_rate: self.ctx.sample_rate as i32,
+            channel_mask: self.ctx.channel_mask as i32,
+            md5_checksum: self.ctx.md5_checksum,
+            md5_read: if self.ctx.md5_read { 1 } else { 0 },
+            ..Default::default()
+        }
+    }
+
+    /// `WavpackGetSampleIndex()`: 32-bit truncation of `sample_index()`.
+    pub fn sample_index32(&self) -> u32 {
+        self.sample_index() as u32
+    }
+
+    /// `WavpackGetFileSize64()`: `.wv` plus `.wvc` byte lengths.
+    pub fn file_size64(&self) -> i64 {
+        (self.data.len() + self.corr.len()) as i64
+    }
+
+    /// `WavpackGetFileSize()`: 32-bit truncation of `file_size64()`.
+    pub fn file_size(&self) -> u32 {
+        self.file_size64() as u32
+    }
+
+    /// `WavpackGetRatio()`: compressed/uncompressed size ratio, 0.0 when
+    /// it cannot be determined.
+    pub fn ratio(&self) -> f64 {
+        if self.ctx.total_samples != -1 && !self.data.is_empty() {
+            let output_size = self.ctx.total_samples as f64
+                * self.ctx.num_channels as f64
+                * self.ctx.bytes_per_sample as f64;
+            let input_size = (self.data.len() + self.corr.len()) as f64;
+            if output_size >= 1.0 && input_size >= 1.0 {
+                return input_size / output_size;
+            }
+        }
+        0.0
+    }
+
+    /// `WavpackGetAverageBitrate(count_wvc)`: bits per second over the
+    /// whole file, 0.0 when undeterminable.
+    pub fn average_bitrate(&self, count_wvc: bool) -> f64 {
+        let rate = self.sample_rate();
+        if self.ctx.total_samples != -1 && !self.data.is_empty() && rate != 0 {
+            let output_time = self.ctx.total_samples as f64 / rate as f64;
+            let input_size =
+                self.data.len() as f64 + if count_wvc { self.corr.len() as f64 } else { 0.0 };
+            if output_time >= 0.1 && input_size >= 1.0 {
+                return input_size * 8.0 / output_time;
+            }
+        }
+        0.0
+    }
+
+    /// `WavpackGetInstantBitrate()`: bitrate of the current block from the
+    /// loaded block buffers (`ckSize` fields), 0.0 when undeterminable.
+    pub fn instant_bitrate(&self) -> f64 {
+        let rate = self.sample_rate();
+        let Some(s0) = self.streams.first() else {
+            return 0.0;
+        };
+        if s0.wphdr.block_samples == 0 || rate == 0 {
+            return 0.0;
+        }
+        let output_time = s0.wphdr.block_samples as f64 / rate as f64;
+        let mut input_size = 0.0f64;
+        for s in &self.streams {
+            if s.blockbuff.len() >= 8 {
+                input_size +=
+                    u32::from_le_bytes([s.blockbuff[4], s.blockbuff[5], s.blockbuff[6], s.blockbuff[7]])
+                        as f64;
+            }
+            if let Some(b2) = &s.block2buff {
+                if b2.len() >= 8 {
+                    input_size +=
+                        u32::from_le_bytes([b2[4], b2[5], b2[6], b2[7]]) as f64;
+                }
+            }
+        }
+        if output_time > 0.0 && input_size >= 1.0 {
+            input_size * 8.0 / output_time
+        } else {
+            0.0
+        }
+    }
+
+    /// `WavpackGetChannelLayout(reorder)`: CAF channel layout tag; copies
+    /// the stored reordering string into `reorder` (truncated to the slice
+    /// and the stored string, unlike C's unchecked `memcpy`). Returns the
+    /// layout word, whose low byte is the layout channel count.
+    pub fn channel_layout(&self, reorder: &mut [u8]) -> u32 {
+        let n = (self.ctx.channel_layout & 0xff) as usize;
+        if n != 0 && !self.ctx.channel_reordering.is_empty() {
+            let copy = n.min(reorder.len()).min(self.ctx.channel_reordering.len());
+            reorder[..copy].copy_from_slice(&self.ctx.channel_reordering[..copy]);
+        }
+        self.ctx.channel_layout
+    }
+
+    /// `WavpackGetChannelIdentities()`: identities of all channels
+    /// (Microsoft channels 1-18 from the mask first, then stored
+    /// non-Microsoft identities, 0xFF for unknown), NUL-terminated as in C,
+    /// so the result has `num_channels() + 1` bytes.
+    pub fn channel_identities(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut num_channels = self.ctx.num_channels;
+        let mut index: u32 = 1;
+        let mut channel_mask = self.ctx.channel_mask;
+        let src = self.ctx.channel_identities.as_deref().unwrap_or(&[]);
+        let mut src_pos = 0usize;
+        while num_channels > 0 {
+            num_channels -= 1;
+            if channel_mask != 0 {
+                while channel_mask & 1 == 0 {
+                    channel_mask >>= 1;
+                    index += 1;
+                }
+                out.push(index as u8);
+                index += 1;
+                channel_mask >>= 1;
+            } else if src_pos < src.len() && src[src_pos] != 0 {
+                out.push(src[src_pos]);
+                src_pos += 1;
+            } else {
+                out.push(0xff);
+            }
+        }
+        out.push(0);
+        out
     }
 
     /// `read_wvc_block()`: fetch the correction block matching stream

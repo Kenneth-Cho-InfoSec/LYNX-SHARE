@@ -631,6 +631,27 @@ mod tests {
     }
 
     #[test]
+    fn band_mix_weights_and_defaults() {
+        // silence (or negative levels) is the neutral mid mix
+        assert_eq!(band_mix(0.0, 0.0, 0.0), BandMix { low: 0.0, mid: 1.0, high: 0.0 });
+        assert_eq!(band_mix(-1.0, -1.0, -1.0), band_mix(0.0, 0.0, 0.0));
+        // the weights are low^1.5, (mid*1.6)^1.5, (high*3.2)^1.5, normalised
+        let l = band_mix(1.0, 0.0, 0.0);
+        assert_eq!((l.low, l.mid, l.high), (1.0, 0.0, 0.0));
+        let h = band_mix(0.0, 0.0, 1.0);
+        assert!((h.high - 1.0).abs() < 1e-6);
+        let m = band_mix(0.0, 1.0, 0.0);
+        assert!((m.mid - 1.0).abs() < 1e-6);
+        for (a, b, c) in [(0.1, 0.2, 0.3), (1.0, 1.0, 1.0)] {
+            let x = band_mix(a, b, c);
+            assert!((x.low + x.mid + x.high - 1.0).abs() < 1e-6);
+        }
+        // an all-zero mix is black; the point helper is the mix of its bands
+        assert_eq!(spectral_colour(BandMix::default()), Rgb::default());
+        assert_eq!(spectral_colour_of(Point::default()), spectral_colour(band_mix(0.0, 0.0, 0.0)));
+    }
+
+    #[test]
     fn spectral_colours_are_warm_to_cool() {
         let warm = spectral_colour(BandMix { low: 1.0, mid: 0.0, high: 0.0 });
         let neutral = spectral_colour(BandMix { low: 0.0, mid: 1.0, high: 0.0 });
@@ -717,6 +738,47 @@ mod tests {
         // cancelled: empty
         let cancel = AtomicBool::new(true);
         assert!(analyse(Some(&loud), None, frames, 44100.0, Some(&cancel)).levels.is_empty());
+    }
+
+    #[test]
+    fn deserialise_rejects_bad_headers() {
+        let col = Column { lo: [1, -2], hi: [3, -4], rms: [5, 6], band: [7, 8, 9] };
+        let valid = || Summary {
+            frames: 64, bucket: MIN_BUCKET, channels: 1, sample_rate: 44100.0,
+            scale: 1.0, peak: 0.5, levels: vec![vec![col], vec![col]],
+        };
+        let mut back = Summary::default();
+        assert!(deserialise(&serialise(&valid()), &mut back));
+        assert_eq!(back.levels, vec![vec![col], vec![col]]);
+        assert_eq!(back.bucket_of(2), MIN_BUCKET * 16);
+        assert!(back.memory_bytes() > 2 * std::mem::size_of::<Column>());
+
+        let mut bad = Vec::new();
+        let mut push = |f: &dyn Fn(&mut Summary)| {
+            let mut s = valid();
+            f(&mut s);
+            bad.push(serialise(&s));
+        };
+        push(&|s| s.frames = 0);
+        push(&|s| s.channels = 0);
+        push(&|s| s.channels = 3);
+        push(&|s| s.bucket = MIN_BUCKET / 2);
+        push(&|s| s.bucket = MIN_BUCKET + 1); // not a power of two
+        push(&|s| s.sample_rate = 0.0);
+        push(&|s| s.sample_rate = 1.0e7);
+        push(&|s| s.scale = 0.5);
+        push(&|s| s.scale = f32::NAN);
+        push(&|s| s.peak = f32::INFINITY);
+        push(&|s| s.levels.clear());
+        push(&|s| s.levels = vec![vec![col]; 65]);
+        push(&|s| s.frames = 128); // level 0 should hold 2 columns
+        push(&|s| { s.frames = 256; s.levels = vec![vec![col; 4]]; }); // the last level must be one column
+        let kept = valid();
+        for b in &bad {
+            let mut out = kept.clone();
+            assert!(!deserialise(b, &mut out));
+            assert_eq!(serialise(&out), serialise(&kept)); // untouched on failure
+        }
     }
 
     #[test]

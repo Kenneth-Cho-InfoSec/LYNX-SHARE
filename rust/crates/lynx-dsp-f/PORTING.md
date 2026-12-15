@@ -32,8 +32,10 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
   them the engine runs as FL does with no waves.
 - State: `key_to_slot`, `patch_gain`, `morph_fraction`, `engine_params`, `live_params` (the 0xD5
   state → modelParams, versions 2…4).
-- Tests: the key mapping, a patch on its key, `patch_gain` at 128, a version-4 state parse and the
-  version-1 rejection, a version-3 state (send track −1 → 0), and a triggered voice that plays and decays.
+- Tests: the key mapping, a patch on its key, `patch_gain` at 128, the morph fraction's two segments
+  and ends, morphing in `engine_params` (full, and the half-to-even tie rounding), a version-4
+  state parse and the version-1 rejection, a version-3 state (send track −1 → 0), and a triggered
+  voice that plays and decays.
   `drumsynth_live_engine_from_the_cpp_reference` ports the C++ `drumsynth_live_engine` test
   (`tests/tests.cpp`): the version-3 state, the golden samples of the reference model at 48 kHz (tolerance
   1e-5 instead of the C++ test's 2e-6 because the Rust libm differs from the C++ CRT in the last bits;
@@ -98,11 +100,16 @@ Checked for duplicates first: none of these engines exists in `lynx-dsp` or `lyn
   The engines take these instead of opening files themselves; nothing of the installation is
   bundled. Test: path joining and the separator fallback.
 
-### `host_shaper` (`hostShaper` of `FlangusFastDist.cpp`)
+### `host_shaper` (`hostShaper` + `fastdistfx` of `FlangusFastDist.cpp`)
 
 - FL's host curve tables (set 0/1, curves 1…10, entries 0…8192), the live kernel (rounded index, no
   interpolation) and the file-render kernel (truncated index, linear interpolation), in place.
-- Tests: the curves' shape and clamping, odd symmetry, bounded output and the dry path.
+- Fruity Fast Dist's control half (`fast_dist`): `State` (five raw i32s), `parse`, `to_params` /
+  `from_params`, `param_name` / `param_text` (the L11 level law and dB text), `gains` (post gain in
+  the dry path twice) and the in-place `process` over the kernels above.
+- Tests: the curves' shape and clamping, odd symmetry, bounded output and the dry path; the Fast
+  Dist state/parameter round-trip, level-law pins, gains law (defaults fully wet, mix 0 fully dry)
+  and `process` identity/oddness at both kernels.
 
 ### `drumaxx` (`Drumaxx.{h,cpp}`)
 
@@ -148,12 +155,27 @@ Live's engine sits behind its `Instrument` wrapper and LynxDrums' behind `DrumIn
 `Instruments.h` framework. LynxDrums is instead checked bit-for-bit against the pre-190sy engine
 (itself the reference) at three rates.
 
+### `native_data` generators (`NativeDataSets.cpp` + `toxicHarmonic` of `NativeWavesGms.cpp`)
+
+- `bass_pulse_cycles`, `falling_saw`, `saw_cycle`, `bass_string`, `guitar_pick`, `guitar_chord`,
+  `glide_lengths`, `triangle_cycle`, `white_noise16`, `noise_layer` and `toxic_harmonic`, with the
+  level constants of `NativeData.h`. FL-install locating (`set_factory_data` / `factory_data` /
+  `locate` of `NativeData.cpp`): a path that does not exist is matched from `Plugins\Fruity\` under
+  the installation, names ignoring case, and never outside it. Tests port the C++
+  `noflnatives190rh_transistor_bass_pulse_cycles` checks (zero mean, RMS band, longest first), pin
+  the saw peak, the white-noise seed steps and the Toxic wave-2 gain, and port
+  `noflnatives190rh_paths`' locate checks (case-insensitive match, existing path, own/empty paths,
+  missing name, a path outside the installation, no installation). `gms_wave` stays in
+  `lynx-editors`.
+
 ## Remaining work
 
 - LYNX's own BassDrum table / noise set and DrumSynth waves (`NativeData`) are implemented as the
   deterministic fallback in `native_data.rs` (not FL's installation data). A fuller bundled-data
   story (if ever needed) would live behind the file provider.
+- The Flangus and Flanger engines of `FlangusFastDist.cpp` are not ported here (`lynx-dsp-c`'s
+  `DistructorFx` lists the TU); only `hostShaper` and Fast Dist's control half live in this crate.
 
-`cargo test -p lynx-dsp-f`: 51 unit tests + 1 doc test (green in a clean worktree of the checkpoint).
+`cargo test -p lynx-dsp-f`: 84 unit tests + 1 doc test (green).
 The shared working tree is currently blocked by concurrent edits in other crates (`lynx-dsp-e` at the
 last run), which are outside this crate.

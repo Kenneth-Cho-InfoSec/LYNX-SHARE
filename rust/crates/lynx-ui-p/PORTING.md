@@ -8,6 +8,8 @@ The non-drawing logic of the `src/ui` files this crate owns: `Adr*`, `VideoTrack
 | C++ | Rust | What |
 | --- | --- | --- |
 | `ui/AdrWindow.cpp` (panel actions) | `adr_panel.rs` | add cue, set in/out, delete cue, CSV import merge, use / delete / add / collect takes, comp strip time ↔ x |
+| `ui/AdrWindow.cpp` (take rows) | `adr_takes.rs` | the selected row's take, edit one take, Circle (toggle), Rate (0-5 then none), Rename (trimmed name on the take and its clip's channel) |
+| `ui/AdrWindow.cpp` (comp strip mouse) | `adr_comp_strip.rs` | drag on a take's lane (lane from y, range from x, clamped), the chosen range on mouse-up (ordered, over 0.01 s, handler), the playhead line's x and the empty state |
 | `ui/AdrWindow.cpp` (record cycle) | `adr_cycle.rs` | Rehearse / Record / Play decisions, stop/finish timer, guide + beeps plan, fresh take clips, take alignment (resample → `lynx-engine-i`'s `DialogueAlign::align` → `warp`) |
 | `ui/AdrWindow.cpp` (engine side) | `adr_engine.rs` | `EngineCycle` applies the cycle behind `AudioEngine`; `SongEngine` is the concrete implementation over `lynx-core`'s `Song` + `AdrSession` (transport, record options, insert arming, loop/mode, guide routing, beeps channel and clips, restore); `collect_plan` groups fresh recorded clips into takes |
 | `ui/AdrWindow.cpp` (align thread) | `adr_align.rs` | the align job, the guide / take clip choice and its span, the aligned take's install plan, offline run, 24-bit mono WAV write/read, `beep_wav`, and `AlignWorker` (std::thread: spawn, progress channel, cancel flag, join) behind `AlignHost` |
@@ -44,7 +46,7 @@ transport, sample library, threads and JUCE objects stay in the host.
 
 ## Tests
 
-`cargo test -p lynx-ui-p` (87 tests). From `tests/Video174dTests.inc`:
+`cargo test -p lynx-ui-p` (95 tests). From `tests/Video174dTests.inc`:
 `video174d_dialogue_alignment` (ADR align path, fake take-audio host) and
 `video174d_player_clock_follows_the_tempo` (`lynx-core-j` instrument, fake host song).
 `video174d_tempo_map`, and the `tests/VideoPlayer165Tests.inc` cases, are covered by

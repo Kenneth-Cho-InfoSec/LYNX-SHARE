@@ -459,6 +459,126 @@ pub fn scan_failure_format(path: &str) -> &'static str {
     scan_policy::format_of_file(path)
 }
 
+/// How many one-time blacklist retries older scans have done (`scan-retry.txt`).
+pub const BLACKLIST_RETRIES: i32 = 3;
+
+/// Whether files blacklisted by older scans get another try (`scan-retry.txt` is below 3). The caller clears the
+/// blacklist (if not empty) and writes [`blacklist_retry_text`].
+pub fn should_retry_blacklisted(done: i32) -> bool {
+    done < BLACKLIST_RETRIES
+}
+
+pub fn blacklist_retry_text() -> &'static str {
+    "3\n"
+}
+
+/// Whether `scanFiles` scans a file now: its format can scan and knows the file, its listing is not up to date, no
+/// known plugin is listed inside it, and it is not a remembered empty scan.
+pub fn needs_scan(
+    can_scan: bool,
+    file_might_contain: bool,
+    listing_up_to_date: bool,
+    listed_inside: bool,
+    empty_scan_current: bool,
+) -> bool {
+    can_scan && file_might_contain && !listing_up_to_date && !listed_inside && !empty_scan_current
+}
+
+/// `File::isAChildOf`: a path inside another (not equal), by whole components. Case-insensitive where the file
+/// system is.
+fn is_child_path(child: &str, parent: &str, case_insensitive: bool) -> bool {
+    let (c, p) = if case_insensitive {
+        (child.to_lowercase(), parent.to_lowercase())
+    } else {
+        (child.to_string(), parent.to_string())
+    };
+    if c.len() <= p.len() || !c.starts_with(&p) {
+        return false;
+    }
+    p.ends_with(['/', '\\']) || matches!(c.as_bytes()[p.len()], b'/' | b'\\')
+}
+
+/// One entry of the plugin list for [`listed_inside`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListedPlugin {
+    pub format_name: String,
+    pub file_or_identifier: String,
+    /// Its format says the file changed since it was described.
+    pub needs_rescanning: bool,
+}
+
+/// `listedInside`: `file` is an absolute bundle folder and some listed plugin of `format_name` is inside it and
+/// up to date. A listed plugin inside it that needs rescanning makes it false (the bundle is scanned again).
+pub fn listed_inside(format_name: &str, file: &str, file_is_directory: bool, known: &[ListedPlugin]) -> bool {
+    if !is_absolute_path(file) || !file_is_directory {
+        return false;
+    }
+    let mut any = false;
+    for d in known {
+        if d.format_name != format_name
+            || !is_absolute_path(&d.file_or_identifier)
+            || !is_child_path(&d.file_or_identifier, file, cfg!(windows))
+        {
+            continue;
+        }
+        if d.needs_rescanning {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// `PluginHost::sameModule`: the description's file is the file, or a module inside it when it is a folder.
+pub fn same_module_file(described_file: &str, file: &str, file_is_directory: bool) -> bool {
+    described_file == file
+        || (is_absolute_path(file)
+            && is_absolute_path(described_file)
+            && file_is_directory
+            && is_child_path(described_file, file, cfg!(windows)))
+}
+
+/// The `scan-lv2.txt` stamp: the bundle stamp and how many LV2 plugins are listed (a lost list is not "nothing
+/// changed").
+pub fn lv2_scan_stamp(stamp: &str, listed: usize) -> String {
+    format!("{stamp}{listed}")
+}
+
+/// Whether the saved LV2 stamp is still current.
+pub fn lv2_scan_is_current(saved: &str, stamp: &str, listed: usize) -> bool {
+    saved == lv2_scan_stamp(stamp, listed)
+}
+
+/// The file extensions `filesToScanFor` treats as a hosted plugin, case-insensitive.
+pub fn hosted_plugin_file(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [".vst3", ".clap", ".dll", ".component", ".lv2"].iter().any(|e| p.ends_with(e))
+}
+
+/// `PluginHost::filesToScanFor`'s filter: the candidate paths worth loading, in order, once each
+/// (case-insensitive), without blacklisted files, at most 32 (a project rarely needs more; the rest waits for
+/// the background scan). The directory walk and the plugin database match are the caller's.
+pub fn scan_files_worth_loading(
+    candidates: &[String],
+    windows: bool,
+    exists: impl Fn(&str) -> bool,
+    blacklisted: &[String],
+) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for candidate in candidates {
+        let path = if windows { candidate.replace('/', "\\") } else { candidate.clone() };
+        if path.is_empty() || !is_absolute_path(&path) || !hosted_plugin_file(&path) || !exists(&path) {
+            continue;
+        }
+        if !files.iter().any(|f| f.eq_ignore_ascii_case(&path)) {
+            files.push(path);
+        }
+    }
+    files.retain(|f| !blacklisted.contains(f));
+    files.truncate(32);
+    files
+}
+
 /// The file of a scan-empty.txt line ("<date>|<file>", "|bridge32" after it for a 32-bit module the bridge
 /// described).
 pub fn empty_scan_file(line: &str) -> &str {
@@ -605,6 +725,37 @@ impl KnownPlugin {
     pub fn key(&self) -> String {
         format!("{}|{:x}|{}", self.format_name, self.unique_id as u32, self.name)
     }
+}
+
+/// The plugin list as the scan result XML (`<PLUGINS>`), through the bridge's `PluginDescription` codec.
+pub fn plugin_list_xml(plugins: &[KnownPlugin]) -> String {
+    let descriptions: Vec<BridgeDescription> = plugins
+        .iter()
+        .map(|p| BridgeDescription {
+            name: p.name.clone(),
+            plugin_format_name: p.format_name.clone(),
+            unique_id: p.unique_id as u32,
+            file_or_identifier: p.file_or_identifier.clone(),
+            ..BridgeDescription::default()
+        })
+        .collect();
+    lynx_bridge::plugin::scan_result_xml(&descriptions)
+}
+
+/// Reads [`plugin_list_xml`] back; entries keep the fields [`KnownPlugin`] has. `None` when the text is not a
+/// `<PLUGINS>` tree.
+pub fn parse_plugin_list_xml(text: &str) -> Option<Vec<KnownPlugin>> {
+    lynx_bridge::plugin::parse_scan_result(text).map(|descriptions| {
+        descriptions
+            .into_iter()
+            .map(|d| KnownPlugin {
+                format_name: d.plugin_format_name,
+                unique_id: d.unique_id as i32,
+                name: d.name,
+                file_or_identifier: d.file_or_identifier,
+            })
+            .collect()
+    })
 }
 
 /// The plugin of another build (32 / 64-bit) with the same key, if any.
@@ -1332,6 +1483,29 @@ mod tests {
     }
 
     #[test]
+    fn scan_candidates_are_hosted_absolute_existing_unique_and_capped() {
+        assert!(hosted_plugin_file("/p/a.VST3"));
+        assert!(hosted_plugin_file("/p/a.component"));
+        assert!(!hosted_plugin_file("/p/a.txt"));
+        let candidates: Vec<String> =
+            ["C:/p/a.dll", "C:/p/A.DLL", "p/relative.dll", "C:/p/b.vst3", "C:/p/c.txt", "C:/p/gone.clap"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let blacklisted = vec!["C:\\p\\b.vst3".to_string()];
+        let worth = scan_files_worth_loading(&candidates, true, |p| p != "C:\\p\\gone.clap", &blacklisted);
+        assert_eq!(worth, vec!["C:\\p\\a.dll"]);
+        // On Linux the path keeps its slashes; the cap keeps the first 32.
+        let many: Vec<String> = (0..40).map(|i| format!("/p/{i}.dll")).collect();
+        let mut linux = many.clone();
+        linux.insert(0, "/p/x.clap".into());
+        let kept = scan_files_worth_loading(&linux, false, |_| true, &[]);
+        assert_eq!(kept.len(), 32);
+        assert_eq!(kept[0], "/p/x.clap");
+        assert_eq!(kept[1], "/p/0.dll");
+    }
+
+    #[test]
     fn empty_scans_are_keyed_by_date_and_bitness() {
         let mut lines = Vec::new();
         remember_empty_scan(&mut lines, "/p/a.dll", 100, false);
@@ -1348,6 +1522,61 @@ mod tests {
         forget_file_from_empty_scan(&mut lines, "/p/a.dll");
         assert!(!empty_scan_is_current(&lines, "/p/a.dll", 300, false));
         assert_eq!(empty_scan_file("100|/p/a.dll|bridge32"), "/p/a.dll");
+    }
+
+    #[test]
+    fn blacklist_scan_and_lv2_stamp_decisions() {
+        // The blacklist retry happens below 3 and is recorded as 3.
+        assert!(should_retry_blacklisted(0));
+        assert!(should_retry_blacklisted(2));
+        assert!(!should_retry_blacklisted(3));
+        assert!(!should_retry_blacklisted(4));
+        assert_eq!(blacklist_retry_text(), "3\n");
+
+        // A file is scanned only when every condition holds.
+        assert!(needs_scan(true, true, false, false, false));
+        assert!(!needs_scan(false, true, false, false, false));
+        assert!(!needs_scan(true, false, false, false, false));
+        assert!(!needs_scan(true, true, true, false, false));
+        assert!(!needs_scan(true, true, false, true, false));
+        assert!(!needs_scan(true, true, false, false, true));
+
+        // The LV2 stamp carries the listed count.
+        assert_eq!(lv2_scan_stamp("bundles", 2), "bundles2");
+        assert!(lv2_scan_is_current("bundles2", "bundles", 2));
+        assert!(!lv2_scan_is_current("bundles2", "bundles", 3));
+        assert!(!lv2_scan_is_current("bundles1", "bundles", 2));
+    }
+
+    #[test]
+    fn listed_plugins_inside_a_bundle_are_recognised() {
+        let entry = |format: &str, file: &str, needs: bool| ListedPlugin {
+            format_name: format.into(),
+            file_or_identifier: file.into(),
+            needs_rescanning: needs,
+        };
+        let child = entry("VST3", "/p/bundle.vst3/Contents/x.vst3", false);
+        assert!(listed_inside("VST3", "/p/bundle.vst3", true, std::slice::from_ref(&child)));
+        assert!(!listed_inside("VST3", "/p/bundle.vst3", false, std::slice::from_ref(&child)));
+        assert!(!listed_inside("VST3", "p/bundle.vst3", true, std::slice::from_ref(&child)));
+        assert!(!listed_inside("CLAP", "/p/bundle.vst3", true, std::slice::from_ref(&child)));
+        assert!(!listed_inside("VST3", "/p/bundle.vst3", true, &[]));
+        // A sibling is not inside, a relative listed file is ignored, and one needing a rescan clears it.
+        assert!(!listed_inside("VST3", "/p/bundle.vst3", true, &[entry("VST3", "/p/bundle2/x.vst3", false)]));
+        assert!(!listed_inside("VST3", "/p/bundle.vst3", true, &[entry("VST3", "p/bundle.vst3/x.vst3", false)]));
+        assert!(!listed_inside("VST3", "/p/bundle.vst3", true, &[child.clone(), entry("VST3", "/p/bundle.vst3/y.vst3", true)]));
+
+        assert!(is_child_path("/a/b", "/", false));
+        assert!(is_child_path("/a/b", "/a", false));
+        assert!(!is_child_path("/ab", "/a", false));
+        assert!(!is_child_path("/a", "/a", false));
+        assert!(is_child_path("C:\\A\\b.dll", "c:\\a", true));
+        assert!(!is_child_path("C:\\A\\b.dll", "c:\\a", false));
+
+        assert!(same_module_file("/p/a.dll", "/p/a.dll", false));
+        assert!(same_module_file("/p/bundle/x.vst3", "/p/bundle", true));
+        assert!(!same_module_file("/p/bundle/x.vst3", "/p/bundle", false));
+        assert!(!same_module_file("bundle/x.vst3", "/p/bundle", true));
     }
 
     #[test]
@@ -1387,6 +1616,24 @@ mod tests {
         let found = other_build(&plugins, &plugins[0], is32).unwrap();
         assert_eq!(found.file_or_identifier, "/p/x86/synth.vst3");
         assert!(other_build(&plugins, &plugins[2], is32).is_none());
+    }
+
+    #[test]
+    fn the_plugin_list_round_trips_through_its_xml() {
+        let list = vec![
+            KnownPlugin { format_name: "VST".into(), unique_id: 0x1234, name: "Verb".into(), file_or_identifier: "/p/verb.dll".into() },
+            KnownPlugin { format_name: "CLAP".into(), unique_id: -2, name: "Synth".into(), file_or_identifier: "/p/synth.clap".into() },
+        ];
+        let xml = plugin_list_xml(&list);
+        assert!(xml.starts_with("<PLUGINS"));
+        assert_eq!(parse_plugin_list_xml(&xml), Some(list));
+        assert_eq!(parse_plugin_list_xml("<OTHER/>"), None);
+        // A child that is not a PLUGIN is skipped; attributes the list does not keep are ignored.
+        let mixed = "<PLUGINS><NOTPLUGIN/><PLUGIN name=\"A\" format=\"VST\" uniqueId=\"7\" file=\"/p/a.dll\" numInputs=\"2\"/></PLUGINS>";
+        assert_eq!(
+            parse_plugin_list_xml(mixed),
+            Some(vec![KnownPlugin { format_name: "VST".into(), unique_id: 7, name: "A".into(), file_or_identifier: "/p/a.dll".into() }])
+        );
     }
 
     /// A scripted scan child and its files, shared: each wait advances the clock and plays the next

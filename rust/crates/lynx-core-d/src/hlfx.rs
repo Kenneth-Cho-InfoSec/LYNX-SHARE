@@ -753,4 +753,129 @@ mod tests {
         let second = 4 + 0x18 + 4 + 0xD0 + 0x18;
         assert_eq!(i32_at(&v3, second), 0x8000);
     }
+
+    // Derived from HarmlessFx.cpp: only curve types 0 and 7 are played; bad input leaves the state as it is.
+    #[test]
+    fn maximus_curve_and_param_edges() {
+        assert!(maximus_curve_type_supported(0) && maximus_curve_type_supported(7));
+        for ty in [1, 2, 6, 8, -1] {
+            assert!(!maximus_curve_type_supported(ty));
+        }
+
+        let d = state_with_curves();
+        assert!(maximus_curve(&d, 8).is_empty()); // only 8 envelopes (0…7)
+        assert!(maximus_curve(&[], 0).is_empty());
+        let mut pts = maximus_curve(&d, 0);
+        assert_eq!(maximus_curve_shape(&pts, 4).len(), 5);
+        pts[1].ty = 1; // a segment type the engine does not play
+        assert!(maximus_curve_shape(&pts, 4).is_empty());
+        assert!(maximus_curve_shape(&[], 4).is_empty());
+        assert!(maximus_curve_shape(&maximus_curve(&d, 0), 0).is_empty());
+
+        assert_eq!(with_maximus_curve(&d, 0, &[]), d); // no points: unchanged
+        assert_eq!(with_maximus_curve(&d, 8, &maximus_curve(&d, 0)), d); // bad envelope: unchanged
+
+        let mut p = d.clone();
+        p[4..8].copy_from_slice(&42i32.to_le_bytes());
+        assert_eq!(i32_at(&with_maximus_params(p.clone(), &[(0, 9)]), 4), 9);
+        assert_eq!(with_maximus_params(p.clone(), &[(-1, 9), (59, 9), (99, 9)]), p); // only 0…58 exist
+
+        // a v1 state too short for its layout stays as it is
+        let short = 1i32.to_le_bytes().to_vec();
+        assert_eq!(maximus_state_as_v3(&short), short);
+        // no FL data chunk
+        let mut fst = b"FLhd".to_vec();
+        fst.extend_from_slice(&0i32.to_le_bytes());
+        fst.extend_from_slice(&[0u8; 10]);
+        assert!(maximus_state_from_fst(&fst).is_none());
+    }
+
+    // Derived from HarmlessFx.cpp maximusCurveShape: the first point's type is not checked,
+    // later ones are; a short state keeps its bytes.
+    #[test]
+    fn maximus_shape_first_point_and_short_state() {
+        let d = state_with_curves();
+        let mut pts = maximus_curve(&d, 0);
+        pts[0].ty = 3; // the first point is the start: no segment type check
+        assert_eq!(maximus_curve_shape(&pts, 4).len(), 5);
+        assert_eq!(maximus_curve_shape(&pts, 1).len(), 2);
+        pts[1].ty = 3;
+        assert!(maximus_curve_shape(&pts, 4).is_empty());
+
+        let short = vec![0u8; 6];
+        assert_eq!(with_maximus_params(short.clone(), &[(0, 9)]), short);
+
+        let mut fst = b"FLhd".to_vec();
+        fst.extend_from_slice(&999i32.to_le_bytes()); // data chunk offset past the end
+        fst.extend_from_slice(&[0u8; 14]);
+        assert!(maximus_state_from_fst(&fst).is_none());
+    }
+
+    // Derived from HarmlessFx.cpp pre_v3_as_v3 / read_curve: v2 converts without the extra
+    // padding byte, v3 is unchanged, old versions have no envelopes, bad point values read as 0.
+    #[test]
+    fn maximus_v2_conversion_and_curve_sanitising() {
+        let mut d = 2i32.to_le_bytes().to_vec();
+        d.extend_from_slice(&[0x11u8; 0x18]);
+        d.extend_from_slice(&[0u8; 0xD0 + 0x18]);
+        d.extend_from_slice(&[0x22u8; 0xE6]);
+        d.extend_from_slice(&[0x33u8; 16]);
+        let v3 = maximus_state_as_v3(&d);
+        assert_eq!(i32_at(&v3, 0), 3);
+        assert_eq!(v3.len(), d.len() + 8); // v2 has no padding byte
+        assert_eq!(i32_at(&v3, 4 + 0x18), 0x8000);
+        assert_eq!(i32_at(&v3, 4 + 0x18 + 4 + 0xD0 + 0x18), 0x8000);
+
+        let state = state_with_curves();
+        assert_eq!(maximus_state_as_v3(&state), state);
+        let mut old = state.clone();
+        old[0..4].copy_from_slice(&2i32.to_le_bytes());
+        assert!(maximus_envelopes(&old).is_empty());
+        assert!(maximus_envelopes(&[]).is_empty());
+
+        let at = 4 + 0x1EE + 12; // the first point of the first curve
+        let mut bad = state.clone();
+        bad[at..at + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+        bad[at + 8..at + 16].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        bad[at + 16..at + 20].copy_from_slice(&f32::NAN.to_le_bytes());
+        let curve = maximus_curve(&bad, 0);
+        let p = &curve[0];
+        assert_eq!((p.dx, p.y, p.tension), (0.0, 0.0, 0.0));
+    }
+
+    // Derived from HarmlessFx.cpp: one-point curves keep the trailer, a new point adds its
+    // record, the id 128…191 records use a 4-byte length, and Soundgoodizer rejects v>13.
+    #[test]
+    fn maximus_curve_edit_and_fst_lengths() {
+        let d = state_with_curves();
+        let curve = maximus_curve(&d, 0);
+        let one = with_maximus_curve(&d, 0, &curve[..1]);
+        assert_eq!(maximus_curve(&one, 0).len(), 1);
+        assert_eq!(one.len(), d.len() - 24); // one point fewer, the trailer kept
+
+        let mut np = curve[1].clone();
+        np.dx = 0.5;
+        np.y = 0.9;
+        np.ty = 7;
+        let grown = with_maximus_curve(&d, 0, &[curve[0].clone(), np]);
+        assert_eq!(maximus_curve(&grown, 0).len(), 2);
+        assert_eq!(grown.len(), d.len());
+
+        let mut v14 = d.clone();
+        v14[0..4].copy_from_slice(&14i32.to_le_bytes());
+        assert!(make_maximus_preset(&v14, MaximusBuild::Soundgoodizer).is_none());
+
+        let mut fst = b"FLhd".to_vec();
+        fst.extend_from_slice(&0i32.to_le_bytes());
+        fst.extend_from_slice(b"FLdt");
+        fst.extend_from_slice(&[0u8; 4]);
+        fst.push(128); // id 128…191: a 4-byte length
+        fst.extend_from_slice(&4u32.to_le_bytes());
+        fst.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(maximus_state_from_fst(&fst).is_none()); // no 0xD5 record
+        fst.push(0xD5); // id >= 192: a varint length
+        fst.push(2);
+        fst.extend_from_slice(&[7, 8]);
+        assert_eq!(maximus_state_from_fst(&fst), Some(vec![7, 8]));
+    }
 }

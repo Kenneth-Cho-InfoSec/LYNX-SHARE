@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(lv2_bundle_name("😀"), "----");
         assert_eq!(lv2_bundle_name("café_x"), "caf---x");
         assert_eq!(lv2_bundle_name("🎛 Delay"), "-----Delay"); // 4 bytes + the space
-        assert_eq!(lv2_bundle_name("A\r\nB\tC"), "A---B-C");
+        assert_eq!(lv2_bundle_name("A\r\nB\tC"), "A--B-C");
         let long = lv2_bundle_name(&"é".repeat(5_000));
         assert_eq!(long.len(), 10_000);
         assert!(long.bytes().all(|b| b == b'-'));

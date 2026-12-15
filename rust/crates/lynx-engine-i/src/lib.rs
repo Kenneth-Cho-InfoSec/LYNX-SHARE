@@ -14,6 +14,7 @@ pub use lynx_core_j::{adr_cycle, tempo_map, video_media, video_media_os, video_p
 pub mod dialogue_align;
 pub mod dvs;
 pub mod preview_tempo;
+pub mod scratcher;
 pub mod smart_tempo;
 pub mod tempo_dialog;
 pub mod tempo_markers;

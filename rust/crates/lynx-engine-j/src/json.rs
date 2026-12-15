@@ -435,4 +435,28 @@ mod tests {
         let v = Json::from_text(r#""\ud83c\udfb5""#).unwrap();
         assert_eq!(v, Json::String("🎵".into()));
     }
+
+    // The C++ JSON reader: every escape, member order, and malformed strings and
+    // containers are refused rather than read loosely.
+    #[test]
+    fn escapes_order_and_malformed_input() {
+        let escaped = Json::from_text(r#""\"\\\/\b\f\n\r\t""#).unwrap();
+        assert_eq!(escaped, Json::String("\"\\/\u{8}\u{c}\n\r\t".into()));
+        let controls = Json::from_text(r#""\u0000\u001f\u007f""#).unwrap();
+        assert_eq!(controls, Json::String("\u{0}\u{1f}\u{7f}".into()));
+        let ordered = Json::from_text(r#"{"b":1,"a":2}"#).unwrap();
+        let keys: Vec<&str> = ordered.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["b", "a"]);
+        let written = Json::String("\u{1}\u{8}\u{c}".into()).to_text();
+        assert!(written.contains("\\u0001") && written.contains("\\b") && written.contains("\\f"));
+        assert_eq!(Json::from_text(&written).unwrap(), Json::String("\u{1}\u{8}\u{c}".into()));
+
+        for text in [
+            r#""\x""#, r#""\u12""#, r#""\ud800""#, r#""\udc00""#, r#""\ud800\u0041""#,
+            "\"a\u{1}b\"", r#"{"a":1,}"#, "[1,]", r#"{"a" 1}"#, r#"{"a":1 "b":2}"#,
+            "nul", "truex", r#"{"a":1"#, r#"[1"#,
+        ] {
+            assert!(Json::from_text(text).is_err(), "{text:?}");
+        }
+    }
 }

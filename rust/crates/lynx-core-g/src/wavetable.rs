@@ -971,6 +971,151 @@ mod tests {
     }
 
     #[test]
+    fn law_clamps_and_lookup_tables() {
+        // filter: clamped ends and a round trip
+        assert_eq!(filter_hz(-1.0), 20.0);
+        assert_eq!(filter_hz(2.0), 20480.0);
+        assert_eq!(filter_norm(0.0), 0.0);
+        assert_eq!(filter_norm(1.0e9), 1.0);
+        assert!((filter_norm(filter_hz(0.37)) - 0.37).abs() < 1e-9);
+        // sync bars, voices, FM / sync ratios
+        assert_eq!(lfo_sync_beats(-1), 32.0);
+        assert_eq!(lfo_sync_beats(100), 0.0625);
+        assert_eq!(poly_voice_count(-5), 2);
+        assert_eq!(poly_voice_count(100), 8);
+        assert_eq!(fm_ratio(-2.0), 0.25);
+        assert_eq!(fm_ratio(2.0), 4.0);
+        assert_eq!(sync_ratio(-1.0), 1.0);
+        assert_eq!(sync_ratio(2.0), 4.0);
+        assert_eq!(unison_cents(UNISON_NONE, 1.0), 0.0);
+        assert_eq!(unison_cents(UNISON_POSITION_SPREAD, 1.0), 5.0);
+        assert_eq!(unison_cents(UNISON_CLASSIC, 1.0), 50.0);
+        // segment: endpoints and monotonicity
+        assert_eq!(segment(-1.0, 0.5), 0.0);
+        assert_eq!(segment(2.0, 0.5), 1.0);
+        assert_eq!(segment(0.3, 0.0), 0.3);
+        let mut prev = -1.0;
+        for i in 0..=20 {
+            let v = segment(i as f32 / 20.0, 0.7);
+            assert!(v >= prev, "{i}");
+            prev = v;
+        }
+        // warp: OFF is the identity; phase stays below 1 and stretch in 1..=64
+        assert_eq!(warp_phase(warp::OFF, 0.5, 0.31), 0.31);
+        assert_eq!(warp_stretch(warp::OFF, 0.5, 1.0), 1.0);
+        for mode in 0..warp::COUNT {
+            for a in [0.0, 0.5, 1.0] {
+                let st = warp_stretch(mode, a, 2.0);
+                assert!((1.0..=64.0).contains(&st), "{mode} {a} {st}");
+                let ph = warp_phase(mode, a, 0.999);
+                assert!((0.0..=1.0).contains(&ph), "{mode} {a} {ph}");
+            }
+        }
+        assert_eq!(warp_phase(warp::MIRROR, 0.5, 0.25), 0.5);
+        // unison stack, delay beats, formants, shifts
+        assert_eq!(unison_stack_semis(-1, 0), 0);
+        assert_eq!(unison_stack_semis(100, 5), 0);
+        assert_eq!(unison_stack_semis(6, -3), 0);
+        assert_eq!(delay_beats(-1), 0.25);
+        assert_eq!(delay_beats(100), 4.0);
+        assert_eq!(formant_hz(0.0), [800.0, 1150.0, 2800.0]);
+        assert_eq!(formant_hz(1.0), [330.0, 750.0, 2400.0]);
+        assert_eq!(formant_hz(-1.0), formant_hz(0.0));
+        assert_eq!(formant_hz(2.0), formant_hz(1.0));
+        assert_eq!(shift_hz(1.0), 5000.0);
+        assert_eq!(shift_hz(-2.0), -5000.0);
+        assert_eq!(spectral_shift_hz(1.0), 2000.0);
+        assert_eq!(spectral_exponent(-2.0), 0.5);
+        assert_eq!(spectral_exponent(2.0), 1.5);
+        // unison spread and spectral stride
+        assert_eq!(osc_unison_spread(0, 1), 0.0);
+        assert_eq!(osc_unison_spread(0, 3), -1.0);
+        assert_eq!(osc_unison_spread(1, 3), 0.0);
+        assert_eq!(osc_unison_spread(9, 3), 1.0);
+        assert_eq!(spectral_unison_stride(1), 64);
+        assert_eq!(spectral_unison_stride(3), 40);
+        assert_eq!(spectral_unison_stride(8), 16);
+        assert_eq!(spectral_unison_stride(100), 16);
+        // sample level: none at or below 1.2, then one per octave-ish step
+        assert_eq!(sample_level_for(1.2), 0);
+        assert_eq!(sample_level_for(0.5), 0);
+        assert!(sample_level_for(1.21) >= 1);
+        // grain window: 0 at the ends, 1 in the middle
+        assert_eq!(grain_window(0.0), 0.0);
+        assert!(grain_window(1.0).abs() < 1e-12);
+        assert!((grain_window(0.5) - 1.0).abs() < 1e-6);
+        assert_eq!(grain_window(-1.0), 0.0);
+    }
+
+    #[test]
+    fn state_values_and_padding() {
+        let d = defaults();
+        let v = state_values(&[f64::NAN, f64::INFINITY, 0.0]);
+        assert_eq!((v[0], v[1], v[2]), (d[0], d[1], 0.0));
+        assert_eq!(v.len(), STATE_SIZE as usize);
+        let mut ch = ChannelDef::default();
+        ch.model_params = vec![0.25];
+        pad_helix_state(&mut ch, false);
+        assert_eq!(ch.model_params.len(), STATE_SIZE as usize);
+        assert_eq!(ch.model_params[0], 0.25);
+        assert_eq!(ch.model_params[(EXT_BASE + ext::REVISION) as usize], 0.0);
+        ch.model_params[(EXT_BASE + ext::REVISION) as usize] = (CURRENT_REVISION + 1) as f32;
+        pad_helix_state(&mut ch, true);
+        assert_eq!(ch.model_params[(EXT_BASE + ext::REVISION) as usize], (CURRENT_REVISION + 1) as f32);
+        ch.model_params[(EXT_BASE + ext::REVISION) as usize] = 0.0;
+        pad_helix_state(&mut ch, true);
+        assert_eq!(ch.model_params[(EXT_BASE + ext::REVISION) as usize], CURRENT_REVISION as f32);
+        // helix_state reads finite params and keeps defaults elsewhere
+        ch.model_params[0] = f32::NAN;
+        ch.model_params[1] = 0.5;
+        let s = helix_state(&ch);
+        assert_eq!((s[0], s[1]), (d[0], 0.5));
+    }
+
+    #[test]
+    fn cell_index_branches_and_automatable_bounds() {
+        assert_eq!(cell_index(0, 0), matrix_index(0, 0));
+        assert_eq!(cell_index(0, SOURCE_COUNT), EXT_BASE + ext::MACRO_CELLS);
+        assert_eq!(cell_index(TARGET_COUNT, 0), EXT_BASE + ext::EXT_CELLS);
+        assert_eq!(
+            cell_index(0, PLUS_SOURCE_COUNT + 2),
+            EXT2_BASE + ext2::CELLS_A + 0 * NEW_SOURCE_COUNT + 2
+        );
+        assert_eq!(cell_index(PLUS_TARGET_COUNT, 0), EXT2_BASE + ext2::CELLS_B);
+        assert_eq!(cell_index(REV2_TARGET_COUNT, 0), EXT3_BASE + ext3::CELLS);
+        // automatable excludes each ext block's RESERVED and the end, includes the rest
+        assert!(automatable(0));
+        assert!(automatable(PARAM_COUNT - 1));
+        assert!(!automatable(PARAM_COUNT));
+        assert!(!automatable(EXT_BASE + ext::REVISION));
+        assert!(automatable(EXT_BASE + ext::REVISION + 1));
+        assert!(automatable(EXT_BASE + ext::AUTO_END - 1));
+        assert!(!automatable(EXT_BASE + ext::AUTO_END));
+        assert!(!automatable(EXT2_BASE + ext2::RESERVED));
+        assert!(automatable(EXT2_BASE + ext2::RESERVED + 1));
+        assert!(!automatable(EXT3_BASE + ext3::RESERVED));
+        assert!(automatable(EXT4_BASE + ext4::RESERVED + 1));
+        assert!(!automatable(-1));
+    }
+
+    #[test]
+    fn chaos_is_deterministic() {
+        let mut a = ChaosState::default();
+        a.start(7);
+        let mut b = ChaosState::default();
+        b.start(7);
+        for i in 0..50 {
+            let mode = i % 3;
+            assert_eq!(chaos_step(mode, &mut a, 0.25), chaos_step(mode, &mut b, 0.25));
+        }
+        let mut c = ChaosState::default();
+        c.start(8);
+        let mut d = ChaosState::default();
+        d.start(7);
+        assert_ne!(chaos_step(0, &mut c, 0.25), chaos_step(0, &mut d, 0.25));
+    }
+
+    #[test]
     fn chaos_stays_bounded() {
         let mut c = ChaosState::default();
         c.start(7);

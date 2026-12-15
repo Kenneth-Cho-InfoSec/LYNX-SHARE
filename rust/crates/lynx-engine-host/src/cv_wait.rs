@@ -67,4 +67,55 @@ mod tests {
         wait_for_timeout(cv, lock.lock().unwrap(), Duration::from_millis(10));
         assert!(start.elapsed() >= Duration::from_millis(8));
     }
+
+    // Port of tests/Lighter190laTests.inc `lighter190la_cvwait_predicate_already_true`
+    // (the C++ also checks the lock is still owned; the Rust guard is consumed by the wait).
+    #[test]
+    fn lighter190la_cvwait_predicate_already_true() {
+        let pair = (std::sync::Mutex::new(()), Condvar::new());
+        let start = Instant::now();
+        assert!(wait_for(&pair.1, pair.0.lock().unwrap(), Duration::from_millis(500), || true));
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    // Port of tests/Lighter190laTests.inc `lighter190la_cvwait_times_out_never_early`.
+    #[test]
+    fn lighter190la_cvwait_times_out_never_early() {
+        let pair = (std::sync::Mutex::new(()), Condvar::new());
+        for ms in [1, 3, 17] {
+            let start = Instant::now();
+            assert!(!wait_for(&pair.1, pair.0.lock().unwrap(), Duration::from_millis(ms), || false));
+            assert!(start.elapsed() >= Duration::from_millis(ms), "{ms} ms wait returned after {:?}", start.elapsed());
+        }
+        // (a fractional timeout too: the SampleSimilarity pause)
+        let start = Instant::now();
+        assert!(!wait_for(&pair.1, pair.0.lock().unwrap(), Duration::from_micros(2500), || false));
+        assert!(start.elapsed() >= Duration::from_micros(2500), "2.5 ms wait returned after {:?}", start.elapsed());
+    }
+
+    // Port of tests/Lighter190laTests.inc `lighter190la_cvwait_notify_wakes_it`
+    // (ready is an atomic here, where the C++ reads it under the lock).
+    #[test]
+    fn lighter190la_cvwait_notify_wakes_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ready = Arc::new(AtomicBool::new(false));
+        let pair = Arc::new((std::sync::Mutex::new(()), Condvar::new()));
+        let p = pair.clone();
+        let r = ready.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            r.store(true, Ordering::SeqCst);
+            p.1.notify_all();
+        });
+        let (lock, cv) = &*pair;
+        let start = Instant::now();
+        let r = ready.clone();
+        assert!(wait_for(cv, lock.lock().unwrap(), Duration::from_secs(10), move || r.load(Ordering::SeqCst)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        handle.join().unwrap();
+        // the overload without a predicate returns after at most its timeout (it may return early, as std's may)
+        let start = Instant::now();
+        wait_for_timeout(cv, lock.lock().unwrap(), Duration::from_millis(5));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }

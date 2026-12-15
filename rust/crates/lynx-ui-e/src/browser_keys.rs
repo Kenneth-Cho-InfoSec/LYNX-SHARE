@@ -437,7 +437,7 @@ mod tests {
         let tagged = SearchInput { tag_filter_active: true, ..input() };
         assert_eq!(search_plan(tagged).route, SearchRoute::TagFilter);
         // a query with no scope, on the PROJECT tab and off it
-        let asked = SearchInput { effective_query_empty: false, ..input() };
+        let asked = SearchInput { effective_query_empty: false, scope_empty: true, ..input() };
         assert_eq!(search_plan(asked).route, SearchRoute::Collections);
         let project = SearchInput { shown_tab_project: true, ..asked };
         assert_eq!(search_plan(project).route, SearchRoute::Project);

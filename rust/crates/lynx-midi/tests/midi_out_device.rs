@@ -1305,3 +1305,87 @@ fn property_reset_message_sets_random_states() {
         assert_eq!(build(4096, true), expected, "seed {seed} zero-length takes first");
     }
 }
+
+// MidiOut.cpp setParameter / requestReset / transportStarted: inputs before the first configure are
+// kept or dropped as the C++ does, and a transport start resets plainly.
+#[test]
+fn pre_configure_inputs_wait_for_the_state() {
+    let mut inst = make_instrument();
+    let mut buf = [0u32; 8];
+    assert_eq!(inst.take_midi_messages(&mut buf, 8), 0);
+    inst.set_parameter(1, 1.0); // no state yet: dropped
+    inst.set_live_pitch(1200.0);
+    inst.request_reset(true);
+    approx(inst.parameter_value(1), 0.0); // the default control reads as its zero
+    approx(inst.parameter_value(0), 0.0);
+
+    let mut s = State::new();
+    s.channel = 3;
+    s.reset_flags = midiout::RESET_ALL;
+    inst.configure(&channel_with(&s, 0.0, 0.78), 48000.0);
+    let first = drain_msgs(&mut inst, 64);
+    assert_eq!(first[0], pack(0xB3, 121, 0)); // the reset asked for before configure is still due
+    assert!(first.contains(&pack(0xB3, 101, 0)));
+    assert!(!first.iter().any(|m| m >> 8 & 0x7f == 1)); // the dropped automation left nothing
+
+    inst.request_reset(true);
+    inst.transport_started(); // a start resets plainly: no "all controllers first"
+    let msgs = drain_msgs(&mut inst, 64);
+    assert!(!msgs.contains(&pack(0xB3, 121, 0)));
+    assert_eq!(msgs[0], pack(0xB3, 101, 0));
+
+    // non-finite parameter values are rejected; the control keeps its value
+    s.controls[0] = ctrl(74, Type::Cc, 0, 127);
+    s.values[0] = 40;
+    inst.configure(&channel_with(&s, 0.0, 0.78), 48000.0);
+    let _ = drain_msgs(&mut inst, 64);
+    inst.set_parameter(1, f32::NAN);
+    inst.set_parameter(1, f32::INFINITY);
+    assert!(drain_msgs(&mut inst, 64).is_empty());
+    approx(inst.parameter_value(1), 40.0 / 127.0);
+}
+
+// MidiOut.cpp noteOn / noteOff: the next-note colour is exchanged before any check, so a
+// rejected note still consumes it; allNotesOff releases by ascending key.
+#[test]
+fn colour_is_consumed_by_rejected_notes_and_release_order() {
+    let mut s = State::new();
+    s.channel = 2;
+    s.map_note_colour = true;
+    let mut inst = hw_instrument(&s);
+    inst.set_next_note_colour(5);
+    inst.note_on(200, 1.0); // invalid: no note, the colour is gone
+    inst.note_on(60, 1.0);
+    inst.set_next_note_colour(6);
+    inst.note_off(999); // an invalid note off still clears the pending colour
+    inst.note_on(61, 1.0);
+    assert_eq!(statuses(&drain_hw(&mut inst, 16)), vec![[0x92, 60, 127], [0x92, 61, 127]]);
+
+    inst.note_on(100, 1.0);
+    inst.note_on(50, 1.0);
+    let _ = drain_hw(&mut inst, 16);
+    inst.set_hardware_midi(false);
+    assert_eq!(statuses(&drain_hw(&mut inst, 16)), vec![[0x82, 50, 0], [0x82, 60, 0], [0x82, 61, 0], [0x82, 100, 0]]);
+    inst.set_next_note_colour(7);
+    inst.note_on(62, 1.0); // no hardware: dropped, colour consumed
+    inst.set_hardware_midi(true);
+    inst.note_on(63, 1.0);
+    assert_eq!(statuses(&drain_hw(&mut inst, 16)), vec![[0x92, 63, 127]]);
+}
+
+// MidiOut.cpp setHardwareMidi: on while on keeps the chunk position; off then on starts at 0.
+#[test]
+fn hardware_toggle_keeps_or_resets_the_chunk_position() {
+    let mut inst = hw_instrument(&State::new());
+    inst.begin_chunk(64);
+    let (mut l, mut r) = ([0f32; 8], [0f32; 8]);
+    inst.render(&mut l, &mut r, 10, 1.0, 1.0);
+    inst.set_hardware_midi(true); // already on: the position stays
+    inst.note_on(60, 1.0);
+    inst.set_hardware_midi(false); // releases the held note first
+    inst.set_hardware_midi(true); // off -> on starts a new chunk
+    inst.note_on(61, 1.0);
+    let out = drain_hw(&mut inst, 8);
+    let got: Vec<(i32, [u8; 3])> = out.iter().map(|m| (m.sample, m.bytes)).collect();
+    assert_eq!(got, vec![(10, [0x90, 60, 127]), (10, [0x80, 60, 0]), (0, [0x90, 61, 127])]);
+}

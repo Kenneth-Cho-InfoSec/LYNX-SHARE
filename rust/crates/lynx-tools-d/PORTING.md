@@ -93,6 +93,57 @@ g++ -std=c++20 -O2 -Isrc tools/wavetravellerrender.cpp build-cpp/liblynx_core.a 
     -o build-cpp/wavetravellerrender
 ```
 
+### `dx10render` (`tools/dx10render.cpp`)
+
+- `src/bin/dx10render.rs` parses the same arguments (`blk=`, `maxpoly=`, `tick=`, `ppq=`,
+  `tempo=`, `note=start,key,initVol,finalVol,finalPan,pitchOffset[,release]`) and writes
+  interleaved stereo float32 samples.
+- `src/dx10.rs` is the reference engine half of `core/Dx10.cpp`: the 22 raw parameters, the
+  per-voice FM pair and envelope, voice stealing, the plugin voice processor
+  (`lynx-dsp-e`'s `fl_voice_processor`), and `render_reference`. The `Instrument` wrapper, the
+  mailbox and the live pitch / slide paths stay in the C++.
+- Tests (`tests/dx10render.rs`): the usage (2) and unusable-state (1) exit codes, determinism
+  with event / tick splitting, a golden of the C++ reference model's first samples, and a
+  byte-for-byte parity test against the C++ binary when one is available
+  (`DX10RENDER_CPP` or `build-cpp/dx10render`).
+
+To build the C++ oracle:
+
+```sh
+g++ -std=c++20 -O2 -Isrc tools/dx10render.cpp build-cpp/liblynx_core.a \
+    -lpthread -ldl -o build-cpp/dx10render
+```
+
+### `loop_accuracy` (`tools/loop_accuracy.cpp`)
+
+- `src/bin/loop_accuracy.rs` keeps the tool's options (`--legacy`, `--list`, `--filter=`,
+  `--sweep`, `--tempo-sweep`), its per-item lines and its KEY / TEMPO / WHOLE BEATS tables.
+- `src/loop_analysis.rs` is `core/LoopAnalysis.cpp`: the tempo detector (band flux, pulse
+  comb, loop-length candidates, backbeat octave walk, refinement), the key detector
+  (8192-point spectra, HPSS, chroma / bass / start profiles, key profiles and the tonic
+  decision), `analyse` and the result text, the `Cache` (stamp keys, insertion order, oldest-half
+  trim), the one-line text form, and the worker `Service` (request ordering, queue cap, cache
+  hits, pause / throttle) with its `ServiceCallbacks` trait for stat / decode / analysed /
+  should-pause. `lynx-platform::loop_info` has the Browser's separate display view.
+- `src/loop_corpus.rs` is `tests/LoopCorpus190kx.h`: the deterministic synthetic loops with
+  known tempo and key.
+- Uses `lynx-ui-e`'s `key_follow`, `preview_tempo` and `lynx-engine-g`'s `tempo_detect` for the
+  legacy detectors, as the C++ tool does.
+- Unit tests (`src/loop_analysis.rs`): cache stamps and trimming, text round trip, and the
+  Service's request order, cache hit, missing file, decode failure and pause.
+- Tests (`tests/loop_accuracy.rs`): the C++ round-190kx accuracy checks (tempo beats the old
+  detector in every class, key beats it and drums get no key, name / ACID first, long files
+  left alone, a take that is not a whole number of beats, a one-shot), and an oracle parity
+  test of the `--list` output against the C++ binary when one is available
+  (`LOOP_ACCURACY_CPP` or `build-cpp/loop_accuracy`).
+
+To build the C++ oracle:
+
+```sh
+g++ -std=c++20 -O2 -Isrc -Itests tools/loop_accuracy.cpp build-cpp/liblynx_core.a \
+    -lpthread -ldl -o build-cpp/loop_accuracy
+```
+
 ### `vocodexrender` (`tools/vocodexrender.cpp`)
 
 - `src/bin/vocodexrender.rs` parses the same arguments (`state.bin`, `mod.f32`,
@@ -143,7 +194,7 @@ match the C++ tool's CLI/output).
   graph: instrument/effect instances from a `Song`) and effect-slot DSP
   in `process_track` are not ported, and most instrument engines are
   missing (above). The ALS/FLP importers are ported.
-- `bankrender`, `dx10render`, `flkeysrender`, `granulizerrender`,
+- `bankrender`, `flkeysrender`, `granulizerrender`,
   `harmorrender`, `keplerrender`, `minisynthrender`, `ogunrender`,
   `simsynthrender`, `slayerrender`, `tbassrender`, `threeoscrender` — the
   matching instrument engine is not ported. Only state/bank tables exist
@@ -167,12 +218,6 @@ match the C++ tool's CLI/output).
   workspace `makeEffect` factory (`lynx-tools-e::effect_registry`)
   builds only 20 `EffectKind`s, so the audits could not cover the C++
   tools' effect/instrument sets.
-- `loop_accuracy` — `KeyFollow` is in `lynx-ui-e` (`key_follow::
-  detect_key`) and `TempoDetect` in `lynx-engine-g` (`tempo_detect::
-  detect`), but `LoopAnalysis::analyse`/`detectKey`/`detectTempo` and
-  its key/tempo options are not ported anywhere (only the display
-  helpers and result view in `lynx-platform::loop_info`), and the
-  synthetic corpus (`tests/LoopCorpus190kx.h`) has no Rust port.
 - `lynxtunelab` — `core/VocalPitch` is ported (`lynx-dsp-e::vocal_pitch`:
   pitch detector, PSOLA, breath noise), but the LynxTune effect
   (`lynxtune::info`/`make`) is not.

@@ -311,7 +311,11 @@ mod tests {
         let mut l = [0f32; 3];
         let mut r = [0f32; 3];
         p.render_block(&mut [&mut l, &mut r]);
-        assert_eq!(l[0], 0.5);
+        // at 1000 Hz the 10 ms fade is 10 samples, so the whole 3-sample range sits inside the
+        // fade window: fadeGain((3, 2, 1), 10) * volume 0.5, as in the C++
+        assert!((l[0] - 0.15).abs() < 1e-6, "l[0]={}", l[0]);
+        assert!((l[1] - 0.10).abs() < 1e-6, "l[1]={}", l[1]);
+        assert!((l[2] - 0.05).abs() < 1e-6, "l[2]={}", l[2]);
         assert!(l[2] < l[1] && l[2] > 0.0); // fading into the capped end
         // loop wraps
         let mut p = PreviewPlayer::new();

@@ -427,4 +427,39 @@ mod tests {
         refuses(r#"[{"op":"remove","path":"/x","value":0}]"#);
         refuses(r#"[{"op":"replace","path":"/x","value":0,"extra":1}]"#);
     }
+
+    // RemoteJsonPatch.h: array inserts at an index and "-", object members, a root
+    // replace and test, and the patch bounds.
+    #[test]
+    fn patch_root_array_and_bounds_edges() {
+        let source = json(r#"{"list":[1,2,3],"o":{"a":1}}"#);
+        let result = apply(
+            &source,
+            &json(
+                r#"[
+                {"op":"test","path":"/o","value":{"a":1}},
+                {"op":"add","path":"/list/0","value":0},
+                {"op":"add","path":"/list/-","value":4},
+                {"op":"replace","path":"/o/a","value":2},
+                {"op":"test","path":"/o","value":{"a":2}},
+                {"op":"remove","path":"/list/1"}
+            ]"#,
+            ),
+        )
+        .unwrap();
+        assert!(equal(&result, &json(r#"{"list":[0,2,3,4],"o":{"a":2}}"#), false));
+        let root = apply(&source, &json(r#"[{"op":"test","path":"","value":{"list":[1,2,3],"o":{"a":1}}},
+                                          {"op":"replace","path":"","value":{"root":1}}]"#)).unwrap();
+        assert!(equal(&root, &json(r#"{"root":1}"#), false));
+
+        let refuses = |patch: &str| assert!(apply(&source, &json(patch)).is_err(), "{patch}");
+        refuses(r#"[]"#);
+        refuses(r#"{}"#);
+        refuses(r#"[{"op":"test","path":"/o","value":{"a":1,"b":2}}]"#);
+        refuses(r#"[{"op":"add","path":"/o/a/b","value":1}]"#);
+        refuses(r#"[{"op":"add","path":"/list/5","value":1}]"#);
+        refuses(r#"[{"op":"add","path":"/list/01","value":1}]"#);
+        let too_many = format!(r#"[{}]"#, vec![r#"{"op":"test","path":"/o","value":{"a":1}}"#; 129].join(","));
+        refuses(&too_many);
+    }
 }

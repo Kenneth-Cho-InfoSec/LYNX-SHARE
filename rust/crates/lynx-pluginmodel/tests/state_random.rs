@@ -246,7 +246,7 @@ fn sweep(kind: EffectKind, state: &[u8], seed: u64, label: &str, failures: &mut 
                         failures.push(format!("{label} idx={index} ord={ordinal} raw={raw}: get={g} != clamped {clamped}"));
                     }
                     if first_text.is_some() {
-                        let before = pl::state_text_in_state(kind, param, state, raw);
+                        let before = pl::state_text_in_state(kind, param, state, clamped);
                         if before != text {
                             failures.push(format!("{label} idx={index} ord={ordinal} raw={raw}: text {before:?} != {text:?}"));
                         }
@@ -280,7 +280,7 @@ fn randomized_states_match_the_cpp_reference() {
     let cases: [(EffectKind, u64, u64); 7] = [
         (EffectKind::Maximus, 0xa297_5e6f_59b5_6882, 0xf709_478e_2fe3_820a),
         (EffectKind::FruityDelayBank, 0xf217_d9a1_7352_9f2f, 0xcd7b_d2f3_8f89_fcae),
-        (EffectKind::MultibandDelay, 0x8f87_929e_6db9_04a, 0xce75_e104_ad7d_b53b),
+        (EffectKind::MultibandDelay, 0x8f87_929e_6db9_a04a, 0xce75_e104_ad7d_b53b),
         (EffectKind::Equo, 0x7b47_5c14_cd3b_53a9, 0xab4c_0200_b19f_e733),
         (EffectKind::Convolver, 0x9379_71d5_6534_1a93, 0xa147_1850_8a16_23bf),
         (EffectKind::Vocodex, 0xd4d6_2173_67cf_88da, 0x0994_f51d_8ddb_b3d1),

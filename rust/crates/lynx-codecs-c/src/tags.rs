@@ -177,6 +177,73 @@ impl<'a> LoadedTag<'a> {
             .find(|item| item.key.eq_ignore_ascii_case(key))
             .map(|item| item.value)
     }
+
+    // --- Slice semantics for `WavpackGetTagItem*` family (`tag_utils.c`,
+    // absent from the vendored tree). Derived from the in-repo layouts:
+    // APEv2 item flags (`APE_TAG_TYPE_BINARY` in `wavpack_local.h`) split
+    // items into text/binary classes, and the ID3v1 struct fields map to
+    // the canonical keys Title/Artist/Album/Year/Comment in struct order
+    // (empty fields skipped; the genre byte has no in-repo name table, so
+    // it is not exposed as an item). Counts follow the parsed items, not
+    // the header `item_count`, matching a slice walk over the tag data.
+
+    fn id3_items(&self) -> Vec<ApeItem<'a>> {
+        let Some(id3) = self.id3 else {
+            return Vec::new();
+        };
+        let fields: [(&'static [u8], &'a [u8]); 5] = [
+            (b"Title", id3.title()),
+            (b"Artist", id3.artist()),
+            (b"Album", id3.album()),
+            (b"Year", id3.year()),
+            (b"Comment", id3.comment()),
+        ];
+        fields
+            .into_iter()
+            .filter(|&(_, value)| !value.is_empty())
+            .map(|(key, value)| ApeItem {
+                key,
+                flags: 0,
+                value,
+            })
+            .collect()
+    }
+
+    /// Items of one class (`binary` = `APE_TAG_TYPE_BINARY` items), in
+    /// file order. For ID3v1 tags the text class is the struct fields.
+    pub fn items_in_class(&self, binary: bool) -> Vec<ApeItem<'a>> {
+        if self.ape_header.is_some() {
+            self.items()
+                .into_iter()
+                .filter(|item| (item.flags & APE_TAG_TYPE_BINARY != 0) == binary)
+                .collect()
+        } else if binary {
+            Vec::new()
+        } else {
+            self.id3_items()
+        }
+    }
+
+    /// `WavpackGetNumTagItems` (`binary=false`) /
+    /// `WavpackGetNumBinaryTagItems` (`binary=true`).
+    pub fn num_tag_items(&self, binary: bool) -> usize {
+        self.items_in_class(binary).len()
+    }
+
+    /// `WavpackGetTagItem` / `WavpackGetBinaryTagItem`: first value in the
+    /// class whose key matches (ASCII case-insensitive).
+    pub fn get_tag_item(&self, key: &[u8], binary: bool) -> Option<&'a [u8]> {
+        self.items_in_class(binary)
+            .into_iter()
+            .find(|item| item.key.eq_ignore_ascii_case(key))
+            .map(|item| item.value)
+    }
+
+    /// `WavpackGetTagItemIndexed` / `WavpackGetBinaryTagItemIndexed`:
+    /// the `index`-th item (0-based) of the class, in file order.
+    pub fn get_tag_item_indexed(&self, index: usize, binary: bool) -> Option<ApeItem<'a>> {
+        self.items_in_class(binary).into_iter().nth(index)
+    }
 }
 
 enum ApeOutcome<'a> {
@@ -578,6 +645,65 @@ mod tests {
         assert!(tag.id3.is_none());
         assert_eq!(tag.ape_data.len(), 128);
         assert_eq!(&tag.ape_data[0..3], b"TAG");
+    }
+
+    #[test]
+    fn tag_item_classes_split_text_and_binary() {
+        // Title(text), Cover(binary), Artist(text), Cover2(binary):
+        // class counts, indexed order within class, key lookup per class.
+        let mut items = ape_item(b"Title", 0, b"Hello");
+        items.extend(ape_item(b"Cover", APE_TAG_TYPE_BINARY, &[0, 1, 2]));
+        items.extend(ape_item(b"Artist", 0, b"Someone"));
+        items.extend(ape_item(b"Cover2", APE_TAG_TYPE_BINARY, &[9]));
+        let data = footer_tag(b"audio", &items, 4, 0, false);
+        let tag = load_tag(&data).unwrap();
+
+        assert_eq!(tag.num_tag_items(false), 2);
+        assert_eq!(tag.num_tag_items(true), 2);
+        assert_eq!(tag.get_tag_item(b"title", false), Some(b"Hello".as_slice()));
+        assert_eq!(tag.get_tag_item(b"Cover", false), None);
+        assert_eq!(
+            tag.get_tag_item(b"cover", true),
+            Some([0u8, 1, 2].as_slice())
+        );
+        assert_eq!(tag.get_tag_item(b"Artist", true), None);
+
+        let first = tag.get_tag_item_indexed(0, false).unwrap();
+        assert_eq!(first.key, b"Title");
+        let second = tag.get_tag_item_indexed(1, false).unwrap();
+        assert_eq!(second.key, b"Artist");
+        assert_eq!(second.value, b"Someone");
+        assert_eq!(tag.get_tag_item_indexed(2, false), None);
+        let bin = tag.get_tag_item_indexed(1, true).unwrap();
+        assert_eq!(bin.key, b"Cover2");
+        assert_eq!(bin.flags & APE_TAG_TYPE_BINARY, APE_TAG_TYPE_BINARY);
+        assert_eq!(tag.get_tag_item_indexed(2, true), None);
+        assert_eq!(tag.get_tag_item_indexed(usize::MAX, false), None);
+    }
+
+    #[test]
+    fn tag_item_api_on_id3_and_empty_tags() {
+        // ID3v1: non-empty struct fields only, in struct order; no binary.
+        let mut data = b"audio".to_vec();
+        data.extend(id3_tag("Song")); // also sets year 1999, genre 17
+        let tag = load_tag(&data).unwrap();
+        assert_eq!(tag.num_tag_items(false), 2);
+        assert_eq!(tag.num_tag_items(true), 0);
+        assert_eq!(tag.get_tag_item(b"TITLE", false), Some(b"Song".as_slice()));
+        assert_eq!(tag.get_tag_item(b"Year", false), Some(b"1999".as_slice()));
+        assert_eq!(tag.get_tag_item(b"Artist", false), None);
+        assert_eq!(tag.get_tag_item(b"Genre", false), None); // no in-repo table
+        assert_eq!(tag.get_tag_item(b"Title", true), None);
+        let item = tag.get_tag_item_indexed(1, false).unwrap();
+        assert_eq!(item.key, b"Year");
+        assert_eq!(item.flags, 0);
+        assert_eq!(tag.get_tag_item_indexed(2, false), None);
+
+        let tag = LoadedTag::default();
+        assert_eq!(tag.num_tag_items(false), 0);
+        assert_eq!(tag.num_tag_items(true), 0);
+        assert_eq!(tag.get_tag_item(b"Title", false), None);
+        assert_eq!(tag.get_tag_item_indexed(0, true), None);
     }
 
     #[test]

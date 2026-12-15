@@ -9,10 +9,10 @@ each SDK call site is a documented host trait or a documented input.
 |-----|------|----------------|
 | `JsfxFormat.cpp`, `core/Jsfx.cpp` (its pure logic) | `jsfx` | identity (normalise, locate, unique id, source hash), header detection, roots, file policy, scanning, the scanned-script description build (`Header::from_reported` trimming / file-stem name fallback, `find_all_types_for_file`: category from first tag else parent folder, manufacturer else "JSFX", per-role unique id, effect-then-generator listings, `name_of_plugin_from_identifier`, `plugin_needs_rescanning`), saved state, slider curves / text / steps, the `Instance` queue / read-back / state / latency, and the `--selftest` reference render (`test_input`, `hash_floats`, `compare_render`) |
 | `PluginSandbox.cpp` | `plugin_sandbox` | sandbox mode, process groups, the always-separate list, the 32-bit module cache, the PE architecture reader, the death log, the running group registry, the teardown-thread bookkeeping and process-death marking |
-| `PluginHost.cpp` | `plugin_host` | crash log, module identity, VST3 class-id hashes, `HostedParameterChanges`, `TimedParameterQueue`, FL's fixed block size and `FixedBlock`, the session-wide fixed-block setting (`setFixedPluginBlock` / `fixedPluginBlock`), the scan decision, `scan-empty.txt` / `scan-misses.txt` persistence, `other_build` / `build_for`, `played_elsewhere` / `is_installed`, `portable_identity` / `find_by_identity`, `apply_values` / `read_values`, `find_foreign`, and CLAP FL wrapper state conversion |
-| `PluginHost.cpp` (`PluginInstrument` / `PluginEffect`) | `plugin_instance` | note/pitch laws (`HostNotePitch.h`), MPE laws (`Mpe.h`), sent-key and note-tag bookkeeping, MPE member channels, the bounded MIDI queue and its recovery, pitch bend / slides, note expressions, MIDI / own-note / hardware output collection, effect tail and parameters |
-| `ClapFormat.cpp` | `clap_format` | descriptor identity (JUCE hash and description), the state-context scope, remote pages (parameter-id -> index, 64-page cap, failed `get` skipped) / voice info (extension + message-thread + successful `get`), the probed-extension list and the `--clapext` description text, the format's file / folder / rescan decisions (`fileMightContainThisPluginType`, `findAllTypesForFile`, `searchPathsForPlugins`, `getDefaultLocationsToSearch`, `getNameOfPluginFromIdentifier`, `pluginNeedsRescanning`), the deferred teardown queue, preset file filtering |
-| `Vst2Format.cpp` | `vst2_format` | ABI constants and MIDI event, describing a plugin, pin names, file filtering and default folders, FL wrapper state capture / restore, preset chunk access |
+| `PluginHost.cpp` | `plugin_host` | crash log, module identity, VST3 class-id hashes, `HostedParameterChanges`, `TimedParameterQueue`, FL's fixed block size and `FixedBlock`, the session-wide fixed-block setting (`setFixedPluginBlock` / `fixedPluginBlock`), the scan decision, the blacklist retry / needs-scan / LV2-stamp decisions, the listed-inside-bundle and module-file decisions, `scan-empty.txt` / `scan-misses.txt` persistence, the scan candidate filter, the plugin list XML round-trip (through `lynx-bridge`'s `PluginDescription` codec), `other_build` / `build_for`, `played_elsewhere` / `is_installed`, `portable_identity` / `find_by_identity`, `apply_values` / `read_values`, `find_foreign`, and CLAP FL wrapper state conversion |
+| `PluginHost.cpp` (`PluginInstrument` / `PluginEffect`) | `plugin_instance` | note/pitch laws (`HostNotePitch.h`), MPE laws (`Mpe.h`), sent-key and note-tag bookkeeping, MPE member channels, the bounded MIDI queue and its recovery, pitch bend / slides, note expressions, MIDI / own-note / hardware output collection, effect latency / tail and parameters |
+| `ClapFormat.cpp` | `clap_format` | descriptor identity (JUCE hash and description), the description's descriptor-id lookup, the state-context scope, remote pages (parameter-id -> index, 64-page cap, failed `get` skipped) / voice info (extension + message-thread + successful `get`), the probed-extension list and the `--clapext` description text, the format's file / folder / rescan decisions (`fileMightContainThisPluginType`, `findAllTypesForFile`, `searchPathsForPlugins`, `getDefaultLocationsToSearch`, `getNameOfPluginFromIdentifier`, `pluginNeedsRescanning`), the deferred teardown queue, preset file filtering |
+| `Vst2Format.cpp` | `vst2_format` | ABI constants and MIDI event, describing a plugin, pin names, file filtering and default folders, the scan path filter / identifier name / rescan and still-exist decisions, the shell sub-plugin enumeration and description, the instance id check, FL wrapper state capture / restore, preset chunk access |
 | `AraHost.cpp` | `ara_host` | ARA plugin list, channel grouping, pending archives, region diff, playback-region properties, sample clipping, cleanup, editor view selections and archive merging |
 | `SandboxWorker.cpp`, `PluginSandbox.cpp` (the proxy / child loop) | `sandbox_proxy` | the group pool (join or launch, prune), the parent proxy (open, state, parameters, block handshake, death, retirement) and the child side (slots, message loop over the bridge-b wire) |
 
@@ -54,17 +54,18 @@ Already ported elsewhere, not repeated:
 
 ## Tests
 
-`cargo test -p lynx-engine-f` -> 119 passing.
+`cargo test -p lynx-engine-f` -> 127 passing.
 
 - From `tests/Jsfx190pjTests.inc`: `jsfx190pj_paths_and_ids`, `jsfx190pj_headers_and_roles`,
   `jsfx190pj_saved_state` (the bundled-pack and ysfx-runtime cases need the embedded pack / ysfx).
 - From `tests/Ara190kxTests.inc`: the region-set rules (diff, stretch flags, clipping, grouping), plus the
   ported document lifecycle with a recording backend.
 - From `tests/Bridge176aTests.inc`: PE header architecture detection, non-PE rejection, and Steinberg VST3 bundle folder names.
+- From `Vst2Format.cpp`'s format class: the search-path filter (bundles excluded, once each), the identifier name, the rescan and still-exist decisions, the shell sub-plugin enumeration (guard, trimmed UTF-8 names, shared description with the sub-plugin id), and the instance id check (a shell's sub-plugin is exempt).
 - Fake-host tests for every new piece: the JSFX slider curves and instance queue, the reference render, the
-  sandbox settings / bitness cache / group registry / teardown threads / death marking, the scan decision and
-  persistence, the VST2 wrapper state, the CLAP state context and teardown queue, and the plugin
-  instrument / effect MIDI state machine.
+  sandbox settings / bitness cache / group registry / teardown threads / death marking, the scan decision,
+  blacklist retry / needs-scan / LV2 stamp / listed-inside / module file, candidate filter and persistence, the plugin list XML round-trip, the VST2 wrapper state, the CLAP state context and teardown queue, and the plugin
+  instrument / effect MIDI state machine, the effect latency / declared-tail law and the connection modes.
 - From `JsfxFormat.cpp`'s `--selftest` scan checks: the bundled soft clipper's id and fields, the MIDI
   chord trigger listed as effect and generator, the test-signal generator only, the hand-written
   gain/synth scripts' manufacturer/category fallbacks, and the extensionless REAPER-style file.

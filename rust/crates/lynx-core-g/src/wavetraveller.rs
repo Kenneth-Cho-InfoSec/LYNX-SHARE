@@ -91,15 +91,13 @@ pub fn build_table(pts: &[Point], table: &mut [f32], n_out: &mut i32) {
                 }
             }
             2 => {
-                if cnt > 1 {
-                    let d = PI_D / (cnt - 1) as f64;
-                    let dy = ((y1 - y0) * 0.5) as f64;
-                    let mut ph = 0.0f32; let mut y = y0;
-                    for _ in 0..cnt {
-                        put(table, &mut w, clamp01(y));
-                        ph += d as f32;
-                        y = (y0 as f64 + dy * ((ph as f64 + PI_D).cos() + 1.0)) as f32;
-                    }
+                let d = PI_D / (cnt - 1) as f64;
+                let dy = ((y1 - y0) * 0.5) as f64;
+                let mut ph = 0.0f32; let mut y = y0;
+                for _ in 0..cnt {
+                    put(table, &mut w, clamp01(y));
+                    ph += d as f32;
+                    y = (y0 as f64 + dy * ((ph as f64 + PI_D).cos() + 1.0)) as f32;
                 }
             }
             3 => {
@@ -137,25 +135,21 @@ pub fn build_table(pts: &[Point], table: &mut [f32], n_out: &mut i32) {
                 }
             }
             4 => {
-                if cnt > 1 {
-                    let d = HALF_PI_D / (cnt - 1) as f64;
-                    let mut ph = 0.0f32; let mut y = y0;
-                    for _ in 0..cnt {
-                        put(table, &mut w, clamp01(y));
-                        ph += d as f32;
-                        y = (y0 as f64 + (y1 - y0) as f64 * (ph as f64).sin()) as f32;
-                    }
+                let d = HALF_PI_D / (cnt - 1) as f64;
+                let mut ph = 0.0f32; let mut y = y0;
+                for _ in 0..cnt {
+                    put(table, &mut w, clamp01(y));
+                    ph += d as f32;
+                    y = (y0 as f64 + (y1 - y0) as f64 * (ph as f64).sin()) as f32;
                 }
             }
             5 => {
-                if cnt > 1 {
-                    let d = HALF_PI_D / (cnt - 1) as f64;
-                    let mut ph = 0.0f32; let mut y = y0;
-                    for _ in 0..cnt {
-                        put(table, &mut w, clamp01(y));
-                        ph += d as f32;
-                        y = (y0 as f64 + (y1 - y0) as f64 * 0.5 * ((ph as f64 + PI_D).cos() + 1.0)) as f32;
-                    }
+                let d = HALF_PI_D / (cnt - 1) as f64;
+                let mut ph = 0.0f32; let mut y = y0;
+                for _ in 0..cnt {
+                    put(table, &mut w, clamp01(y));
+                    ph += d as f32;
+                    y = (y0 as f64 + (y1 - y0) as f64 * 0.5 * ((ph as f64 + PI_D).cos() + 1.0)) as f32;
                 }
             }
             6 => {
@@ -164,9 +158,9 @@ pub fn build_table(pts: &[Point], table: &mut [f32], n_out: &mut i32) {
                 if (tn as f64) == 0.5 {
                     for _ in 0..cnt {
                         put(table, &mut w, clamp01(y));
-                        if cnt > 1 { y += (y1 - y0) / (cnt - 2).max(1) as f32; }
+                        y += (y1 - y0) / (cnt - 2) as f32;
                     }
-                } else if cnt > 1 {
+                } else {
                     let a = (1.0f32 - tn * 2.0) / (tn * tn);
                     let d = 1.0 / (cnt - 1) as f64;
                     let lg = ((a + 1.0) as f64).ln();
@@ -423,6 +417,145 @@ mod tests {
         assert!(patch.wave_n > 0);
         let before = patch.clone();
         assert!(!apply_preset(b"junk", &mut patch));
+        assert_eq!(patch, before);
+    }
+
+    fn segment(typ: i32, x1: f32, y0: f32, y1: f32) -> Vec<Point> {
+        let mut a = Point::default();
+        a.typ = typ; a.x = 0.0; a.y = y0; a.tension = 0.5;
+        let mut b = Point::default();
+        b.x = x1; b.y = y1;
+        vec![a, b]
+    }
+
+    #[test]
+    fn table_builder_one_step_segments() {
+        // round((x1 - x0) * 1023) == 1: every type writes its first value, even when the step count is 1
+        let one = 1.0f32 / 1023.0;
+        for typ in [1i32, 2, 4, 5, 6] {
+            let mut t = vec![9.0f32; TABLE_CAPACITY];
+            let mut n = 0;
+            build_table(&segment(typ, one, 0.25, 0.75), &mut t, &mut n);
+            assert_eq!(t[0], 0.25, "type {typ}");
+            assert_eq!(n, 0); // one value written, w - 1 is 0
+        }
+        // tension 0.5 with two values: the C++ divides by (cnt - 2) = 0, so the second value clamps inf to 1
+        let mut t = vec![9.0f32; TABLE_CAPACITY];
+        let mut n = 0;
+        build_table(&segment(6, 2.0 / 1023.0, 0.0, 0.4), &mut t, &mut n);
+        assert_eq!((t[0], t[1]), (0.0, 1.0));
+        // the full segment: the cosine and sine quarters end on y1; the ease-in quarter ends halfway
+        for typ in [2i32, 4] {
+            let mut t = vec![0.0f32; TABLE_CAPACITY];
+            let mut n = 0;
+            build_table(&segment(typ, 1.0, 0.2, 0.8), &mut t, &mut n);
+            assert_eq!(n, 1022);
+            assert!((t[1022] - 0.8).abs() < 1e-5, "type {typ}: {}", t[1022]);
+        }
+        let mut t = vec![0.0f32; TABLE_CAPACITY];
+        let mut n = 0;
+        build_table(&segment(5, 1.0, 0.2, 0.8), &mut t, &mut n);
+        assert!((t[1022] - 0.5).abs() < 1e-5, "type 5: {}", t[1022]);
+        // silence writes zeros; type 0 writes nothing
+        let mut t = vec![9.0f32; TABLE_CAPACITY];
+        let mut n = 0;
+        build_table(&segment(8, 1.0, 0.5, 0.5), &mut t, &mut n);
+        assert!(t[..1023].iter().all(|&v| v == 0.0));
+        let mut t2 = vec![9.0f32; TABLE_CAPACITY];
+        build_table(&segment(0, 1.0, 0.5, 0.5), &mut t2, &mut n);
+        assert_eq!(n, 0);
+        assert!(t2.iter().all(|&v| v == 9.0));
+    }
+
+    fn header(version: i32, selected: i32, path: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&1000i32.to_le_bytes());
+        v.extend_from_slice(&((path.len() + 12) as i32).to_le_bytes());
+        v.extend_from_slice(&version.to_le_bytes());
+        v.extend_from_slice(&selected.to_le_bytes());
+        v.extend_from_slice(&(path.len() as i32).to_le_bytes());
+        v.extend_from_slice(path);
+        v
+    }
+
+    #[test]
+    fn state_records_and_bad_sizes() {
+        // the version word is dropped: an older 1000001 header reads the same
+        for version in [1000001i32, 1000005] {
+            let mut b = header(version, 42, b"a\0b");
+            b.extend_from_slice(&3000i32.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            let s = parse_state(&b).unwrap();
+            assert_eq!((s.selected_key, s.sample_path.as_str()), (42, "a"));
+        }
+        // no 3000 terminator is still a state once the header was read
+        assert!(parse_state(&header(1000005, 1, b"x")).is_some());
+        // 3000 before the header: none
+        assert!(parse_state(&[0xD8, 0x0B, 0, 0, 0, 0, 0, 0]).is_none());
+        // a negative path length (as usize: huge) fails
+        let mut b = header(1000005, 0, b"");
+        b[16..20].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(parse_state(&b).is_none());
+        // a zone key outside 0..119 fails
+        for key in [-1i32, 120] {
+            let mut b = header(1000005, 0, b"");
+            b.extend_from_slice(&2000i32.to_le_bytes());
+            b.extend_from_slice(&0i32.to_le_bytes());
+            b.extend_from_slice(&key.to_le_bytes());
+            b.extend_from_slice(&[0u8; 32]);
+            assert!(parse_state(&b).is_none(), "key {key}");
+        }
+        // an unknown tag with a negative or oversized size fails
+        let mut b = header(1000005, 0, b"");
+        b.extend_from_slice(&9999i32.to_le_bytes());
+        b.extend_from_slice(&(-1i32).to_le_bytes());
+        assert!(parse_state(&b).is_none());
+        let mut b = header(1000005, 0, b"");
+        b.extend_from_slice(&9999i32.to_le_bytes());
+        b.extend_from_slice(&100i32.to_le_bytes());
+        assert!(parse_state(&b).is_none());
+        // a zero size is skipped
+        let mut b = header(1000005, 0, b"");
+        b.extend_from_slice(&9999i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.extend_from_slice(&3000i32.to_le_bytes());
+        b.extend_from_slice(&0i32.to_le_bytes());
+        assert!(parse_state(&b).is_some());
+    }
+
+    #[test]
+    fn preset_fields_and_fallbacks() {
+        let mut patch = Patch::default();
+        patch.mutes = vec![Mute { on: false, at: 0.5 }];
+        assert!(!apply_preset(&[], &mut patch));
+        let mut wrong = 4001i32.to_le_bytes().to_vec();
+        wrong.extend_from_slice(&[0u8; 40]);
+        assert!(!apply_preset(&wrong, &mut patch));
+        // a valid header, one wave and one volume point, no mute list: the mutes are cleared
+        let mut spln = Vec::new();
+        spln.extend_from_slice(&4000i32.to_le_bytes());
+        spln.extend_from_slice(&0i32.to_le_bytes());
+        spln.extend_from_slice(&2i32.to_le_bytes()); // spline type
+        for k in [0.0f32, 1.0, 0.0, 1.0, 0.25, 0.75] { spln.extend_from_slice(&k.to_le_bytes()); }
+        let mut pts = Vec::new();
+        pts.extend_from_slice(&1i32.to_le_bytes());
+        write_record(&mut pts, &new_point(0.0, 0.5));
+        spln.extend_from_slice(&pts);
+        spln.extend_from_slice(&pts);
+        let mut p = patch.clone();
+        assert!(apply_preset(&spln, &mut p));
+        assert!(p.mutes.is_empty());
+        assert_eq!(p.spline_type, 2);
+        // knob 0 / 1 map to the C++ ends
+        assert_eq!((speed_from_knob(0.0, false), speed_from_knob(1.0, false)), (0.125, 8.0));
+        assert_eq!((speed_from_knob(0.0, true), speed_from_knob(1.0, true)), (0.25, 4.0));
+        assert_eq!((attack_from_knob(0.0), attack_from_knob(1.0)), (1.0, 500.0));
+        assert_eq!((release_from_knob(0.0), release_from_knob(1.0)), (1.0, 1000.0));
+        // a truncated point list leaves the patch untouched
+        let before = patch.clone();
+        let mut short = spln.clone();
+        short.truncate(spln.len() - 61);
+        assert!(!apply_preset(&short, &mut patch));
         assert_eq!(patch, before);
     }
 

@@ -18,8 +18,9 @@ mod ogg;
 mod vorbis;
 
 pub use comment::VorbisComment;
+pub use vorbis::IdHeader;
 pub use pushdata::{
-    PullDecoder, PushDecoder, PushFrame, PushInfo, convert_short_interleaved,
+    PullDecoder, PushDecoder, PushFrame, PushInfo, StbError, convert_short_interleaved,
     convert_short_planar, decode_memory_short, float_to_short,
 };
 
@@ -133,8 +134,14 @@ pub fn comment(bytes: &[u8]) -> Option<VorbisComment> {
 }
 
 /// Reads the three Vorbis header packets from `stream`, fetching pages from
-/// `reader` as needed. Returns false when the link has no valid headers.
-fn read_headers(reader: &mut PageReader<'_>, stream: &mut StreamState, dec: &mut Vorbis) -> bool {
+/// `reader` as needed. Err carries the stb error for the failure: the
+/// packet's own code, `InvalidStream` for a hole, `UnexpectedEof` when the
+/// input ends before the headers complete.
+fn read_headers(
+    reader: &mut PageReader<'_>,
+    stream: &mut StreamState,
+    dec: &mut Vorbis,
+) -> Result<(), StbError> {
     let mut headers = 0;
     while headers < 3 {
         match stream.packetout() {
@@ -144,26 +151,24 @@ fn read_headers(reader: &mut PageReader<'_>, stream: &mut StreamState, dec: &mut
                     1 => dec.read_comment_header(&pkt),
                     _ => dec.read_setup_header(&pkt),
                 };
-                if r.is_err() {
-                    return false;
-                }
+                r?;
                 headers += 1;
             }
             // A hole in the header packets means a page was lost: the
             // wrapper gives up on the link (`r < 0` fails its header loop).
-            Some(Packet::Hole) => return false,
+            Some(Packet::Hole) => return Err(StbError::InvalidStream),
             None => {
                 if headers == 0 {
-                    return false;
+                    return Err(StbError::UnexpectedEof);
                 }
                 match reader.next_page() {
                     Some(p) => stream.pagein(&p),
-                    None => return false,
+                    None => return Err(StbError::UnexpectedEof),
                 }
             }
         }
     }
-    true
+    Ok(())
 }
 
 /// Round 190px (perf 7): the last Ogg page's granule position (the stream's
@@ -202,7 +207,7 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         stream.pagein(&page);
         let mut dec = Vorbis::new();
 
-        if !read_headers(&mut reader, &mut stream, &mut dec) {
+        if read_headers(&mut reader, &mut stream, &mut dec).is_err() {
             break;
         }
 
@@ -315,7 +320,7 @@ fn open_headers_at(bytes: &[u8], link: &LinkSpan) -> Option<(Vorbis, usize, u64)
     let mut stream = StreamState::new(page.serial);
     stream.pagein(&page);
     let mut dec = Vorbis::new();
-    if !read_headers(&mut reader, &mut stream, &mut dec) {
+    if read_headers(&mut reader, &mut stream, &mut dec).is_err() {
         return None;
     }
     let granule = match stream.last_granule() {
@@ -511,7 +516,7 @@ fn decode_link_full(out: &mut Decoded, bytes: &[u8], link: &LinkSpan) -> Option<
     let mut stream = StreamState::new(link.serial);
     stream.pagein(&page);
     let mut dec = Vorbis::new();
-    if !read_headers(&mut reader, &mut stream, &mut dec) {
+    if read_headers(&mut reader, &mut stream, &mut dec).is_err() {
         return None;
     }
     let channels = dec.channels();

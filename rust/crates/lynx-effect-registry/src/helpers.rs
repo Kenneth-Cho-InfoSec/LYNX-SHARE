@@ -571,6 +571,3692 @@ pub mod grossbeat {
     }
 }
 
+/// Fruity Pan-O-Matic / Balance / Send / Blood Overdrive parameter laws and texts
+/// (`src/core/FruityBasicFx.cpp` `namespace flbasic`, param-text half only; engines not ported here).
+pub mod flbasic {
+    pub const PAN_O_MATIC_PARAMS: usize = 6;
+    pub const BALANCE_PARAMS: usize = 2;
+    pub const BLOOD_OVERDRIVE_PARAMS: usize = 6;
+    pub const SEND_PARAMS: usize = 4;
+    /// `maxMixerTracks` (`Song.h`): Send's "Send to" spans 0..500 (0 = none).
+    pub const MAX_MIXER_TRACKS: i32 = 501;
+    /// Span of pre-round-166d files (issue #14: 500 inserts).
+    pub const LEGACY_SEND_SPAN: i32 = 127;
+
+    const POM_LO: [i32; PAN_O_MATIC_PARAMS] = [0; PAN_O_MATIC_PARAMS];
+    const POM_HI: [i32; PAN_O_MATIC_PARAMS] = [256, 320, 2, 2, 128, 55000];
+
+    /// 0..1 -> FL raw control (`rawFrom`): `lo + lround(clamp(v, 0, 1) * (hi - lo))`.
+    pub fn raw_from_param(v: f32, lo: i32, hi: i32) -> i32 {
+        lo + ((v as f64).clamp(0.0, 1.0) * (hi - lo) as f64).round() as i32
+    }
+
+    /// FL raw control -> 0..1 (`norm`).
+    pub fn param_from_raw(raw: i32, lo: i32, hi: i32) -> f32 {
+        (((raw - lo) as f64 / (hi - lo) as f64).clamp(0.0, 1.0)) as f32
+    }
+
+    /// FL's level law L11 (volume 0..320, 256 = unity; `volumeGain`).
+    pub fn volume_gain(raw: i32) -> f32 {
+        let f = raw as f32 * 0.003_906_25f32;
+        if f == 1.0 {
+            return f;
+        }
+        ((((f * 2.397_895_34f32) as f64).exp() - 1.0) * 0.1f32 as f64) as f32
+    }
+
+    fn db_text(g: f32) -> String {
+        if g <= 0.0 {
+            "-inf dB".to_string()
+        } else {
+            format!("{:+.1} dB", 20.0 * (g as f64).log10())
+        }
+    }
+
+    fn pan_text(v: i32, centre: i32, half: i32) -> String {
+        if v == centre {
+            "Centre".to_string()
+        } else {
+            format!(
+                "{}% {}",
+                ((v - centre).abs() as f64 * 100.0 / half as f64).round() as i32,
+                if v < centre { "L" } else { "R" }
+            )
+        }
+    }
+
+    /// Pan-O-Matic LFO period in seconds at 44.1 kHz (`lfoPeriodSeconds`).
+    pub fn lfo_period_seconds(speed: i32) -> f64 {
+        let s = 65536 - speed;
+        let x = ((s as f64 / 65536.0) as f32 as f64) * 50001.0f64.ln();
+        let per = (((x.exp() - 1.0) as f32 * s as f32) * (2048.0 / 44100.0) as f32) as f64;
+        per.round() / 44100.0
+    }
+
+    /// `panOMaticParamText`.
+    pub fn pan_o_matic_param_text(param: i32, v: f32) -> String {
+        if !(0..PAN_O_MATIC_PARAMS as i32).contains(&param) {
+            return String::new();
+        }
+        let p = param as usize;
+        let raw = raw_from_param(v, POM_LO[p], POM_HI[p]);
+        match param {
+            0 => pan_text(raw, 128, 128),
+            1 => db_text(volume_gain(raw)),
+            2 => match raw {
+                0 => "Sine".to_string(),
+                1 => "Triangle".to_string(),
+                _ => "Square".to_string(),
+            },
+            3 => match raw {
+                0 => "Off".to_string(),
+                1 => "Pan".to_string(),
+                _ => "Volume".to_string(),
+            },
+            4 => format!("{}%", (raw as f64 * 100.0 / 128.0).round() as i32),
+            _ => format!("{:.2} s", lfo_period_seconds(raw)),
+        }
+    }
+
+    /// `balanceParamText` (any parameter other than 0 is the volume).
+    pub fn balance_param_text(param: i32, v: f32) -> String {
+        if param == 0 {
+            pan_text(raw_from_param(v, -128, 128), 0, 128)
+        } else {
+            db_text(volume_gain(raw_from_param(v, 0, 320)))
+        }
+    }
+
+    /// `sendTrackValue`: the insert (0 = none) as a 0..1 parameter over today's span.
+    pub fn send_track_value(track: i32) -> f32 {
+        param_from_raw(track.clamp(0, MAX_MIXER_TRACKS - 1), 0, MAX_MIXER_TRACKS - 1)
+    }
+
+    /// `sendTrack`: back to the insert number.
+    pub fn send_track(value: f32) -> i32 {
+        raw_from_param(value, 0, MAX_MIXER_TRACKS - 1)
+    }
+
+    /// `rescaleSendTrackValue`: a legacy-span value onto today's span (same insert).
+    pub fn rescale_send_track_value(value: f32, saved_span: i32) -> f32 {
+        if saved_span <= 0 || saved_span == MAX_MIXER_TRACKS - 1 {
+            value
+        } else {
+            send_track_value(raw_from_param(value, 0, saved_span))
+        }
+    }
+
+    /// `sendTrackValueInSpan`: today's value written over `span`.
+    pub fn send_track_value_in_span(value: f32, span: i32) -> f32 {
+        if span <= 0 || span == MAX_MIXER_TRACKS - 1 {
+            value
+        } else {
+            param_from_raw(send_track(value).clamp(0, span), 0, span)
+        }
+    }
+
+    /// `saveSendSpanOf` over a value range: today's span iff some value's insert passes the legacy span.
+    pub fn save_send_span(values: &[f32]) -> i32 {
+        if values.iter().any(|&v| send_track(v) > LEGACY_SEND_SPAN) {
+            MAX_MIXER_TRACKS - 1
+        } else {
+            LEGACY_SEND_SPAN
+        }
+    }
+
+    /// `sendParamText`.
+    pub fn send_param_text(param: i32, v: f32) -> String {
+        match param {
+            0 => pan_text(raw_from_param(v, -128, 128), 0, 128),
+            1 => db_text(volume_gain(raw_from_param(v, 0, 320))),
+            2 => format!("{:.0}%", raw_from_param(v, 0, 256) as f64 * 100.0 / 256.0),
+            3 => {
+                let track = send_track(v);
+                if track <= 0 {
+                    "None".to_string()
+                } else {
+                    format!("Insert {track}")
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// `bloodOverdriveParamText`.
+    pub fn blood_overdrive_param_text(param: i32, v: f32) -> String {
+        if param == 3 {
+            if v >= 0.5 {
+                "On".to_string()
+            } else {
+                "Off".to_string()
+            }
+        } else {
+            format!("{:.0}%", (v as f64).clamp(0.0, 1.0) * 100.0)
+        }
+    }
+}
+
+/// Edison parameters, record-mode and maximum-time laws, and texts
+/// (`src/core/EdisonFx.h` / `EdisonFx.cpp` `namespace edisonfx`, param-text half only;
+/// Gate/Processor/Session and FL-state parsing are not ported here).
+pub mod edison {
+    pub const RECORD_MODE: usize = 0;
+    pub const APPEND: usize = 1;
+    pub const MUTE_INPUT: usize = 2;
+    pub const SLAVE: usize = 3;
+    pub const LOOP_PLAY: usize = 4;
+    pub const MAX_TIME: usize = 5;
+    pub const NOISE_THRESHOLD: usize = 6;
+    pub const IGNORE_OWN_SELECTION: usize = 7;
+    pub const PARAM_COUNT: usize = 8;
+
+    pub const MODE_COUNT: usize = 4;
+    /// Maximum recording time choices in minutes, 0 = forever (`maxMinutes`).
+    pub const MAX_MINUTES: [i32; 7] = [0, 1, 3, 5, 10, 30, 60];
+    pub const MAX_TIME_COUNT: usize = 7;
+    pub const DEFAULT_NOISE_THRESHOLD: f32 = 0.02;
+
+    /// Record mode (`Mode`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Now = 0,
+        OnInput = 1,
+        Input = 2,
+        OnPlay = 3,
+    }
+
+    pub fn mode_name(mode: Mode) -> &'static str {
+        match mode {
+            Mode::Now => "Now",
+            Mode::OnInput => "On input",
+            Mode::Input => "Input",
+            Mode::OnPlay => "On play",
+        }
+    }
+
+    pub fn mode_hint(mode: Mode) -> &'static str {
+        match mode {
+            Mode::Now => "Recording starts at once",
+            Mode::OnInput => "Recording starts with the first sound above the threshold",
+            Mode::Input => "Records only while there is sound above the threshold",
+            Mode::OnPlay => "Records only while the song is playing",
+        }
+    }
+
+    /// Record mode of a raw 0..1 value (`modeOf` on a one-parameter view).
+    pub fn mode_of_value(v: f32) -> Mode {
+        match (v * 3.0).round() as i32 {
+            0 => Mode::Now,
+            1 => Mode::OnInput,
+            2 => Mode::Input,
+            _ => Mode::OnPlay,
+        }
+    }
+
+    /// Record mode of a slot's parameters (`modeOf`).
+    pub fn mode_of(params: &[f32]) -> Mode {
+        mode_of_value(params.get(RECORD_MODE).copied().unwrap_or(0.0))
+    }
+
+    /// The 0..1 value of a record mode (`modeValue`).
+    pub fn mode_value(mode: Mode) -> f32 {
+        mode as i32 as f32 / 3.0
+    }
+
+    /// FL's "Open audio editor and record" settings (`setOpenAndRecord`): On play, 5 min,
+    /// Append off, Slave on; every other parameter stays as it was.
+    pub fn set_open_and_record(params: &mut [f32]) {
+        let set = |params: &mut [f32], index: usize, v: f32| {
+            if let Some(slot) = params.get_mut(index) {
+                *slot = v;
+            }
+        };
+        set(params, RECORD_MODE, mode_value(Mode::OnPlay));
+        set(params, MAX_TIME, 3.0 / (MAX_TIME_COUNT - 1) as f32);
+        set(params, APPEND, 0.0);
+        set(params, SLAVE, 1.0);
+    }
+
+    /// Index into [`MAX_MINUTES`] of a raw 0..1 value (`maxTimeIndexOf` on a one-parameter view).
+    pub fn max_time_index_of_value(v: f32) -> usize {
+        ((v * (MAX_TIME_COUNT - 1) as f32).round() as i32).clamp(0, (MAX_TIME_COUNT - 1) as i32)
+            as usize
+    }
+
+    /// Index into [`MAX_MINUTES`] of a slot's parameters (`maxTimeIndexOf`).
+    pub fn max_time_index_of(params: &[f32]) -> usize {
+        max_time_index_of_value(params.get(MAX_TIME).copied().unwrap_or(0.0))
+    }
+
+    /// Frames a take may hold at `sample_rate`, 0 = no limit (`maxFramesOf`).
+    pub fn max_frames_of(params: &[f32], sample_rate: f64) -> i64 {
+        (MAX_MINUTES[max_time_index_of(params)] as f64 * 60.0 * sample_rate).round() as i64
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        match param {
+            x if x == RECORD_MODE as i32 => mode_name(mode_of_value(v)).to_string(),
+            x if x == MAX_TIME as i32 => {
+                let minutes = MAX_MINUTES[max_time_index_of_value(v)];
+                if minutes == 0 {
+                    "Forever".to_string()
+                } else {
+                    format!("{minutes} min")
+                }
+            }
+            x if x == NOISE_THRESHOLD as i32 => {
+                if v <= 0.0 {
+                    "-inf dB".to_string()
+                } else {
+                    format!("{:.1} dB", 20.0 * (v as f64).log10())
+                }
+            }
+            x if x == APPEND as i32
+                || x == MUTE_INPUT as i32
+                || x == SLAVE as i32
+                || x == LOOP_PLAY as i32
+                || x == IGNORE_OWN_SELECTION as i32 =>
+            {
+                if v >= 0.5 {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Effector's algorithm type, mod-rate and modulation laws, and texts
+/// (`src/core/Effector.h` / `Effector.cpp` `namespace effector`, param-text half only;
+/// the 12 algorithm engines and the Kilohearts laws are not ported here).
+pub mod effector {
+    pub const TYPE: usize = 0;
+    pub const BYPASS: usize = 1;
+    pub const WET_MIX: usize = 2;
+    pub const PARAM_X: usize = 3;
+    pub const PARAM_Y: usize = 4;
+    pub const MOD_RATE: usize = 5;
+    pub const TEMPO_REDUCE: usize = 6;
+    pub const MOD_X: usize = 7;
+    pub const MOD_Y: usize = 8;
+    pub const MOD_SHAPE: usize = 9;
+    pub const INPUT_LEVEL: usize = 10;
+    pub const OUTPUT_GAIN: usize = 11;
+    pub const PARAM_COUNT: usize = 12;
+
+    pub const TYPE_COUNT: usize = 12;
+    pub const TYPE_NAMES: [&str; TYPE_COUNT] = [
+        "Distort",
+        "Lo-fi",
+        "Flanger",
+        "Phaser",
+        "Filter",
+        "Delay",
+        "Reverb",
+        "Stereo",
+        "Trancer",
+        "Stutter",
+        "Vowel",
+        "Ring",
+    ];
+
+    /// Mod-rate choices in beats (`rates`).
+    pub const RATES: [f64; 9] = [0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0];
+    pub const RATE_NAMES: [&str; 9] = ["1/8", "1/4", "3/8", "1/2", "3/4", "1/1", "2/1", "4/1", "8/1"];
+    pub const SHAPES: [&str; 3] = ["Sine", "Saw", "Square"];
+
+    /// Algorithm of a raw value: `clamp(trunc(11v + 0.5), 0, 11)` (`typeOf`).
+    pub fn type_of(v: f32) -> usize {
+        ((11.0f32 * v + 0.5) as i32).clamp(0, (TYPE_COUNT - 1) as i32) as usize
+    }
+
+    /// Algorithm name, clamped (`typeName`).
+    pub fn type_name(t: i32) -> &'static str {
+        TYPE_NAMES[t.clamp(0, (TYPE_COUNT - 1) as i32) as usize]
+    }
+
+    /// Mod-rate choice of a raw value: `clamp(trunc(8v + 0.5), 0, 8)` (`rateIndex`).
+    pub fn rate_index(v: f32) -> usize {
+        ((8.0f32 * v + 0.5) as i32).clamp(0, 8) as usize
+    }
+
+    /// Modulation amount: `sign(2v - 1) * (2v - 1)^2` (`modAmount`).
+    pub fn mod_amount(v: f32) -> f32 {
+        let m = 2.0f32 * v - 1.0;
+        if m < 0.0 {
+            -m * m
+        } else {
+            m * m
+        }
+    }
+
+    /// LFO period in beats (`rateBeats`): the rate squared down by the tempo-reduce amount.
+    pub fn rate_beats(mod_rate: f32, tempo_reduce: f32) -> f64 {
+        let reduce = 1.0 - tempo_reduce.clamp(0.0, 1.0) as f64;
+        (RATES[rate_index(mod_rate)] * reduce * reduce).max(1e-3)
+    }
+
+    /// `formatParam` (raw port: `bpm` is floored at 20 here, as in the C++; the registry
+    /// dispatch normalizes a bad tempo before calling).
+    pub fn format_param(param: i32, v: f32, bpm: f64) -> String {
+        match param {
+            x if x == TYPE as i32 => type_name(type_of(v) as i32).to_string(),
+            x if x == BYPASS as i32 => {
+                if v != 0.0 {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            x if x == MOD_RATE as i32 => {
+                let index = rate_index(v);
+                format!(
+                    "{} ({:.0} ms)",
+                    RATE_NAMES[index],
+                    RATES[index] * 60000.0 / bpm.max(20.0)
+                )
+            }
+            x if x == MOD_X as i32 || x == MOD_Y as i32 => {
+                format!("{:+.0}%", mod_amount(v) * 100.0)
+            }
+            x if x == MOD_SHAPE as i32 => {
+                SHAPES[((2.0f32 * v + 0.5) as i32).clamp(0, 2) as usize].to_string()
+            }
+            x if x == INPUT_LEVEL as i32 => {
+                format!("{:.1} dB", 40.0 * v.max(1e-4).log10() as f64)
+            }
+            x if x == OUTPUT_GAIN as i32 => format!("{:+.1} dB", (v - 0.5) * 48.0),
+            _ => format!("{:.0}%", v * 100.0),
+        }
+    }
+}
+
+/// Fruity Reeverb 2 / Fruity Reeverb texts and raw-parameter mappings
+/// (`src/core/Reeverb2.h` / `Reeverb2.cpp`, param-text half only; plate engines and
+/// FL-state parsing are not ported here).
+pub mod reeverb {
+    /// Fruity Reeverb 2 (`reeverb2ParamText`, `reeverb2::fromParams/toParams`).
+    pub mod v2 {
+        pub const PARAM_COUNT: usize = 17;
+        /// Hidden direct-path law switch (`reeverb2DirectLaw`, saved while non-zero).
+        pub const DIRECT_LAW: usize = PARAM_COUNT;
+        /// FL control ranges (`ranges`): 15 controls plus the two option bytes.
+        pub const RANGES: [(i32, i32); PARAM_COUNT] = [
+            (19, 3000),
+            (5, 221),
+            (0, 384),
+            (1, 100),
+            (0, 100),
+            (1, 200),
+            (5, 221),
+            (20, 300),
+            (25, 2000),
+            (-64, 64),
+            (0, 160),
+            (0, 160),
+            (0, 160),
+            (0, 2048),
+            (0, 2048),
+            (0, 1),
+            (0, 1),
+        ];
+
+        /// FL's controls and option flags (`Settings`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Settings {
+            pub p: [i32; 15],
+            pub tempo_predelay: bool,
+            pub mid_side: bool,
+        }
+
+        impl Default for Settings {
+            fn default() -> Self {
+                Settings {
+                    p: [75, 40, 0, 50, 100, 15, 40, 100, 500, 0, 128, 64, 64, 684, 0],
+                    tempo_predelay: false,
+                    mid_side: false,
+                }
+            }
+        }
+
+        /// `fromParams`: 0..1 -> FL integers (`nearbyint`, ties to even).
+        pub fn from_params(params: &[f32]) -> Settings {
+            let raw = |k: usize| {
+                let (lo, hi) = RANGES[k];
+                lo + (params.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+                    * (hi - lo) as f32)
+                    .round_ties_even() as i32
+            };
+            let mut p = [0i32; 15];
+            for (k, slot) in p.iter_mut().enumerate() {
+                *slot = raw(k);
+            }
+            Settings {
+                p,
+                tempo_predelay: raw(15) != 0,
+                mid_side: raw(16) != 0,
+            }
+        }
+
+        /// `toParams`: FL integers -> 0..1.
+        pub fn to_params(settings: &Settings, params: &mut [f32]) {
+            let mut put = |k: usize, v: i32, params: &mut [f32]| {
+                let (lo, hi) = RANGES[k];
+                if let Some(slot) = params.get_mut(k) {
+                    *slot = (v.clamp(lo, hi) - lo) as f32 / (hi - lo) as f32;
+                }
+            };
+            for k in 0..15 {
+                put(k, settings.p[k], params);
+            }
+            put(15, settings.tempo_predelay as i32, params);
+            put(16, settings.mid_side as i32, params);
+        }
+
+        /// `reeverb2ParamText` (raw value via `lround`, unlike `from_params`).
+        pub fn param_text(param: i32, value01: f32) -> String {
+            let (lo, hi) = RANGES[param.clamp(0, (PARAM_COUNT - 1) as i32) as usize];
+            let v = lo
+                + (value01.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i32;
+            match param {
+                0 => {
+                    if v < 20 {
+                        "off".to_string()
+                    } else {
+                        format!("{v} Hz")
+                    }
+                }
+                1 | 6 => {
+                    if v >= 221 {
+                        "off".to_string()
+                    } else {
+                        format!("{:.1} kHz", v as f64 / 10.0)
+                    }
+                }
+                2 => format!("{} ms / {}:{:02} beats", v * 1000 / 384, v / 48, v % 48),
+                3 | 4 => format!("{v}"),
+                5 => format!("{:.1} s", v as f64 / 10.0),
+                7 => format!("x{:.2}", v as f64 / 100.0),
+                8 => format!("{v} Hz"),
+                9 => format!("{v}"),
+                10 | 11 | 12 => format!("{:.0}%", v as f64 / 1.28),
+                13 | 14 => format!("{:.0}%", v as f64 / 20.48),
+                _ => {
+                    if v != 0 {
+                        "on".to_string()
+                    } else {
+                        "off".to_string()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fruity Reeverb, first version (`reeverb1ParamText`, `reeverb1::fromParams`).
+    pub mod v1 {
+        pub const PARAM_COUNT: usize = 10;
+        /// FL's control maxima (all start at 0; `reeverb1::maxima`).
+        pub const MAXIMA: [i32; PARAM_COUNT] =
+            [65536, 65536, 250, 65536, 65536, 40, 65536, 65536, 65536, 65536];
+        pub const COLOR_NAMES: [&str; 5] = ["Brighter", "Bright", "Flat", "Warm", "Warmer"];
+
+        /// `fromParams`: 0..1 -> FL integers (`nearbyint`, ties to even).
+        pub fn from_params(params: &[f32]) -> [i32; PARAM_COUNT] {
+            let mut raw = [0i32; PARAM_COUNT];
+            for (k, slot) in raw.iter_mut().enumerate() {
+                *slot = (params.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+                    * MAXIMA[k] as f32)
+                    .round_ties_even() as i32;
+            }
+            raw
+        }
+
+        /// FL integer -> 0..1 for a control (`raw / maxima`, clamped; the engine's `x(k)` law).
+        pub fn param_from_raw(index: usize, raw: i32) -> f32 {
+            match MAXIMA.get(index) {
+                Some(&max) => (raw as f64 / max as f64).clamp(0.0, 1.0) as f32,
+                None => 0.0,
+            }
+        }
+
+        /// `reeverb1ParamText`.
+        pub fn param_text(param: i32, value01: f32) -> String {
+            let v = value01.clamp(0.0, 1.0);
+            match param {
+                0 => {
+                    let hz = (v * 2981.0f32 + 19.0) as i32;
+                    if hz <= 19 {
+                        "off".to_string()
+                    } else {
+                        format!("{hz} Hz")
+                    }
+                }
+                1 | 7 => {
+                    let k = (v * 216.0f32 + 5.0) as i32;
+                    if k >= 221 {
+                        "off".to_string()
+                    } else {
+                        format!("{:.1} kHz", k as f64 / 10.0)
+                    }
+                }
+                2 => format!("{} ms", (v * 250.0f32).round_ties_even() as i32),
+                3 => format!("{}", (v * 99.0f32 + 1.0) as i32),
+                4 => format!("{}", (v * 100.0f32) as i32),
+                5 => {
+                    let c = ((v * 40.0f32).round_ties_even() * 0.1f32).round_ties_even() as i32;
+                    COLOR_NAMES.get(c as usize).copied().unwrap_or("Flat").to_string()
+                }
+                6 => format!("{:.1} s", (v * 199.0f32 + 1.0) as i32 as f64 / 10.0),
+                _ => format!("{:.0}%", 100.0 * v as f64),
+            }
+        }
+    }
+}
+
+/// LuxeVerb texts, engine-value mapping and the Space engine's parameter laws
+/// (`src/core/LuxeVerb.h` / `LuxeVerb.cpp` `namespace luxeverb`, param-text half only;
+/// engines, FL-state parsing and the hidden Space ducking/revision laws are not ported here).
+pub mod luxeverb {
+    pub const CONTROL_COUNT: usize = 49;
+    pub const PARAM_COUNT: usize = CONTROL_COUNT + 4; // + sync switches
+    pub const SPACE_FIRST: usize = PARAM_COUNT;
+    pub const SPACE_COUNT: usize = 15;
+    pub const ALL_PARAM_COUNT: usize = SPACE_FIRST + SPACE_COUNT;
+    /// Hidden Space parameters (`luxeVerbSpaceDucking` and following).
+    pub const SPACE_DUCKING: usize = ALL_PARAM_COUNT;
+    pub const SPACE_REVISION: usize = SPACE_DUCKING + 1;
+    pub const SPACE_WIDTH_EXT: usize = SPACE_DUCKING + 2;
+
+    /// FL control ranges (`ranges`).
+    pub const RANGES: [(i32, i32); CONTROL_COUNT] = [
+        (-600, 1500),
+        (40, 20000),
+        (20, 5000),
+        (0, 1),
+        (250, 20000),
+        (0, 5000),
+        (1, 768),
+        (0, 1000),
+        (0, 100),
+        (1, 100),
+        (0, 1000),
+        (0, 100),
+        (0, 1000),
+        (0, 2),
+        (0, 1),
+        (0, 1),
+        (-120, 120),
+        (10, 5000),
+        (1, 768),
+        (0, 1000),
+        (20, 5000),
+        (20, 5000),
+        (0, 1000),
+        (-1000, 1000),
+        (-6000, 0),
+        (50, 1000),
+        (50, 1000),
+        (0, 100),
+        (0, 2),
+        (0, 1),
+        (20, 2000),
+        (10, 1000),
+        (-600, 1500),
+        (-600, 1500),
+        (40, 10000),
+        (-1800, 1800),
+        (25, 5000),
+        (0, 200),
+        (0, 1),
+        (0, 1),
+        (0, 1000),
+        (-24, 24),
+        (-24, 24),
+        (0, 1000),
+        (0, 1000),
+        (10, 5000),
+        (1, 768),
+        (0, 1000),
+        (1, 768),
+    ];
+
+    /// Control names (`names`).
+    pub const NAMES: [&str; PARAM_COUNT] = [
+        "Input wet gain",
+        "Input high cut",
+        "Input low cut",
+        "Reverb",
+        "Decay",
+        "Pre-delay",
+        "Pre-delay (sync)",
+        "Brightness",
+        "Character",
+        "Size",
+        "Mod frequency",
+        "Mod amount",
+        "Diffusion",
+        "Freeze mode",
+        "High quality",
+        "Feedback",
+        "Feedback pitch",
+        "Feedback delay",
+        "Feedback delay (sync)",
+        "Feedback gain",
+        "Feedback high cut",
+        "Feedback low cut",
+        "Feedback reverb mix",
+        "Envelope scale",
+        "Envelope threshold",
+        "Envelope attack",
+        "Envelope decay",
+        "Envelope offset",
+        "Envelope mode",
+        "Envelope sidechain",
+        "Envelope low cut",
+        "Envelope smoothing",
+        "Dry level",
+        "Wet level",
+        "Peak frequency",
+        "Peak gain",
+        "Peak Q",
+        "Stereo width",
+        "Limiter",
+        "Pitch type",
+        "Feed-forward unpitched",
+        "Feed-forward pitch 1",
+        "Feed-forward pitch 2",
+        "Feed-forward amount 1",
+        "Feed-forward amount 2",
+        "Feed-forward delay 1",
+        "Feed-forward delay 1 (sync)",
+        "Feed-forward delay 2",
+        "Feed-forward delay 2 (sync)",
+        "Pre-delay sync",
+        "Feedback delay sync",
+        "Feed-forward delay 1 sync",
+        "Feed-forward delay 2 sync",
+    ];
+
+    /// A new plugin's control values (`defaultRaw`).
+    pub const DEFAULT_RAW: [i32; CONTROL_COUNT] = [
+        746, 12991, 20, 1, 13105, 1, 192, 850, 50, 20, 100, 10, 1000, 0, 1, 1, 0, 1000, 192, 700, 1719,
+        20, 1000, 0, -4000, 50, 400, 50, 1, 0, 301, 10, 746, 746, 7726, 0, 1859, 125, 1, 0, 0, 0, 20,
+        0, 20, 1000, 192, 1000, 192,
+    ];
+
+    /// FL's controls and sync switches (`Settings`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Settings {
+        pub raw: [i32; CONTROL_COUNT],
+        pub sync: [bool; 4], // predelay, feedback delay, feed-forward delay 1, feed-forward delay 2
+    }
+
+    impl Default for Settings {
+        fn default() -> Self {
+            Settings { raw: DEFAULT_RAW, sync: [false; 4] }
+        }
+    }
+
+    /// `fromParams`: 0..1 -> FL integers (`lround`).
+    pub fn from_params(params: &[f32]) -> Settings {
+        let mut raw = [0i32; CONTROL_COUNT];
+        for (k, slot) in raw.iter_mut().enumerate() {
+            let (lo, hi) = RANGES[k];
+            *slot = lo
+                + (params.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0) * (hi - lo) as f32).round()
+                    as i32;
+        }
+        let mut sync = [false; 4];
+        for (j, slot) in sync.iter_mut().enumerate() {
+            *slot = params.get(CONTROL_COUNT + j).copied().unwrap_or(0.0) >= 0.5;
+        }
+        Settings { raw, sync }
+    }
+
+    /// `toParams`: FL integers -> 0..1.
+    pub fn to_params(settings: &Settings, params: &mut [f32]) {
+        for (k, slot) in params.iter_mut().take(CONTROL_COUNT).enumerate() {
+            let (lo, hi) = RANGES[k];
+            *slot = (settings.raw[k].clamp(lo, hi) - lo) as f32 / (hi - lo) as f32;
+        }
+        for (j, slot) in params.iter_mut().skip(CONTROL_COUNT).take(4).enumerate() {
+            *slot = if settings.sync[j] { 1.0 } else { 0.0 };
+        }
+    }
+
+    fn curve(x: f32, lo: f64, hi: f64, k: f64) -> f32 {
+        let v = if x > 0.0 { ((x as f64).ln() / k).exp() } else { 0.0 };
+        (lo + (hi - lo) * v) as f32
+    }
+
+    /// The plugin's mapping of a control's integer to the engine parameter it sends (`engineValue`).
+    pub fn engine_value(k: i32, v: i32) -> f32 {
+        if !(0..CONTROL_COUNT as i32).contains(&k) {
+            return 0.0;
+        }
+        let (lo, hi) = RANGES[k as usize];
+        let scale = if k == 13 || k == 28 {
+            0.0
+        } else {
+            1.0 / (hi - lo) as f64
+        };
+        let x = ((v - lo) as f64 * scale).clamp(0.0, 1.0) as f32;
+        match k {
+            0 | 32 | 33 => curve(x, -60.0, 15.0, 2.0),
+            1 => curve(x, lo as f64, hi as f64, 1.5),
+            2 | 20 | 21 | 30 | 34 => curve(x, lo as f64, hi as f64, 0.5),
+            4 => curve(x, 0.25, 20.0, 0.4),
+            5 => curve(x, 0.0, 500.0, 0.5),
+            6 | 18 | 46 | 48 => x * 16.0,
+            8 | 11 => (v as f64 * 0.01) as f32,
+            9 | 31 => x * 99.0 + 1.0,
+            13 | 28 => (v + 1) as f32,
+            16 => (((x as f64) - 0.5) * 24.0) as f32,
+            17 | 45 | 47 => x * 499.0 + 1.0,
+            23 => x * 2.0 - 1.0,
+            24 | 35 | 37 => v as f32 * 0.01f32,
+            25 | 26 | 38 | 41 | 42 => v as f32,
+            27 => ((x as f64) - 0.5) as f32,
+            36 => ((x as f64) * 4.75 + 0.25) as f32,
+            _ => x,
+        }
+    }
+
+    /// `luxeVerbParamText`.
+    pub fn param_text(param: i32, value01: f32) -> String {
+        if param >= SPACE_FIRST as i32 {
+            return sp::text(param - SPACE_FIRST as i32, value01);
+        }
+        if param >= CONTROL_COUNT as i32 {
+            return if value01 >= 0.5 {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            };
+        }
+        if param < 0 {
+            return String::new();
+        }
+        let (lo, hi) = RANGES[param as usize];
+        let raw = lo
+            + (value01.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i32;
+        let v = engine_value(param, raw);
+        match param {
+            0 | 32 | 33 => format!("{v:.1} dB"),
+            1 | 2 | 20 | 21 | 30 | 34 => format!("{v:.0} Hz"),
+            4 => format!("{v:.2} s"),
+            5 | 17 | 45 | 47 => format!("{v:.1} ms"),
+            31 => format!("{v:.1} ms"),
+            6 | 18 | 46 | 48 => format!("{v:.2} / 16"),
+            9 => format!("{v:.0} m"),
+            10 => format!("{v:.2} Hz"),
+            13 => match raw {
+                0 => "normal".to_string(),
+                1 => "freeze".to_string(),
+                _ => "sustain".to_string(),
+            },
+            28 => match raw {
+                0 => "env → off".to_string(),
+                1 => "env → wet".to_string(),
+                _ => "env → decay".to_string(),
+            },
+            16 | 41 | 42 => format!("{v:+.1} st"),
+            24 => format!("{v:.2} dB"),
+            25 | 26 => format!("{v:.0} ms"),
+            3 | 14 | 15 | 29 | 38 => {
+                if raw != 0 {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            39 => {
+                if raw != 0 {
+                    "feed-forward".to_string()
+                } else {
+                    "feedback".to_string()
+                }
+            }
+            _ => format!("{v:.2}"),
+        }
+    }
+
+    /// The Space engine's parameters and laws (`namespace luxeverb::sp`).
+    pub mod sp {
+        use super::SPACE_COUNT;
+
+        pub const ENGINE: i32 = 0;
+        pub const STYLE: i32 = 1;
+        pub const SPACE: i32 = 2;
+        pub const RATE: i32 = 3;
+        pub const DISTANCE: i32 = 4;
+        pub const BRIGHTNESS: i32 = 5;
+        pub const CHARACTER: i32 = 6;
+        pub const THICKNESS: i32 = 7;
+        pub const WIDTH: i32 = 8;
+        pub const PREDELAY: i32 = 9;
+        pub const MIX: i32 = 10;
+        pub const LOW_MULT: i32 = 11;
+        pub const LOW_FREQ: i32 = 12;
+        pub const HIGH_MULT: i32 = 13;
+        pub const HIGH_FREQ: i32 = 14;
+
+        pub const NAMES: [&str; SPACE_COUNT] = [
+            "Space engine",
+            "Space style",
+            "Space",
+            "Decay rate",
+            "Distance",
+            "Space brightness",
+            "Space character",
+            "Thickness",
+            "Space width",
+            "Space pre-delay",
+            "Space mix",
+            "Low decay",
+            "Low decay freq.",
+            "High decay",
+            "High decay freq.",
+        ];
+
+        /// The reference's defaults (Space off).
+        pub const DEFAULTS: [f32; SPACE_COUNT] = [
+            0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.3, 0.5, 0.7, 0.0, 0.3, 0.5, 0.5, 0.5, 0.563_70,
+        ];
+
+        const KNOTS: [(f64, f64); 7] = [
+            (0.0, 0.3),
+            (0.1286, 0.5),
+            (0.25, 1.0),
+            (0.5, 2.5),
+            (0.7, 4.0),
+            (0.8444, 6.0),
+            (1.0, 10.0),
+        ];
+
+        /// "Space" knob -> seconds (`decaySeconds`, piecewise linear through the reference's knots).
+        pub fn decay_seconds(v: f32) -> f64 {
+            let x = (v as f64).clamp(0.0, 1.0);
+            for i in 1..KNOTS.len() {
+                if x <= KNOTS[i].0 {
+                    let (x0, y0) = KNOTS[i - 1];
+                    let (x1, y1) = KNOTS[i];
+                    return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+                }
+            }
+            KNOTS[KNOTS.len() - 1].1
+        }
+
+        /// Seconds -> "Space" knob (`decayValue`).
+        pub fn decay_value(seconds: f64) -> f32 {
+            let y = seconds.clamp(KNOTS[0].1, KNOTS[KNOTS.len() - 1].1);
+            for i in 1..KNOTS.len() {
+                if y <= KNOTS[i].1 {
+                    let (x0, y0) = KNOTS[i - 1];
+                    let (x1, y1) = KNOTS[i];
+                    return (x0 + (x1 - x0) * (y - y0) / (y1 - y0)) as f32;
+                }
+            }
+            1.0
+        }
+
+        /// Decay-rate law: 25..400 % (`rateOf`, also `multOf`).
+        pub fn rate_of(v: f32) -> f64 {
+            4.0f64.powf(2.0 * (v as f64).clamp(0.0, 1.0) - 1.0)
+        }
+
+        pub fn mult_of(v: f32) -> f64 {
+            rate_of(v)
+        }
+
+        /// Space pre-delay: 0..500 ms, cubic (`predelayMs`).
+        pub fn predelay_ms(v: f32) -> f64 {
+            let x = (v as f64).clamp(0.0, 1.0);
+            500.0 * x * x * x
+        }
+
+        /// Low-band frequency: 20..2000 Hz (`lowHz`).
+        pub fn low_hz(v: f32) -> f64 {
+            20.0 * 100.0f64.powf((v as f64).clamp(0.0, 1.0))
+        }
+
+        /// High-band frequency: 500..20000 Hz (`highHz`).
+        pub fn high_hz(v: f32) -> f64 {
+            500.0 * 40.0f64.powf((v as f64).clamp(0.0, 1.0))
+        }
+
+        /// Space parameter text (`sp::text`).
+        pub fn text(index: i32, v: f32) -> String {
+            let pct = |x: f64| format!("{x:.0}%");
+            match index {
+                x if x == ENGINE => {
+                    if v >= 0.5 {
+                        "Space".to_string()
+                    } else {
+                        "LuxeVerb".to_string()
+                    }
+                }
+                x if x == STYLE => {
+                    if v < 0.25 {
+                        "Modern".to_string()
+                    } else if v < 0.75 {
+                        "Vintage".to_string()
+                    } else {
+                        "Plate".to_string()
+                    }
+                }
+                x if x == SPACE => format!("{:.2} s", decay_seconds(v)),
+                x if x == RATE => pct(100.0 * rate_of(v)),
+                x if x == DISTANCE || x == CHARACTER || x == WIDTH || x == MIX => {
+                    pct(100.0 * v.clamp(0.0, 1.0) as f64)
+                }
+                x if x == BRIGHTNESS || x == THICKNESS => {
+                    pct(100.0 * (2.0 * v.clamp(0.0, 1.0) as f64 - 1.0))
+                }
+                x if x == PREDELAY => {
+                    let ms = predelay_ms(v);
+                    if ms < 10.0 {
+                        format!("{ms:.1} ms")
+                    } else {
+                        format!("{ms:.0} ms")
+                    }
+                }
+                x if x == LOW_MULT || x == HIGH_MULT => format!("x{:.2}", mult_of(v)),
+                x if x == LOW_FREQ => format!("{:.0} Hz", low_hz(v)),
+                x if x == HIGH_FREQ => {
+                    let hz = high_hz(v);
+                    if hz < 1000.0 {
+                        format!("{hz:.0} Hz")
+                    } else {
+                        format!("{:.1} kHz", hz / 1000.0)
+                    }
+                }
+                _ => String::new(),
+            }
+        }
+    }
+}
+
+/// Fruity Fast Dist texts, control mapping and gains
+/// (`src/core/FlangusFastDist.h` / `FlangusFastDist.cpp` `namespace fastdistfx`, param-text
+/// half only; waveshaper curves/kernels and state parsing are not ported here).
+pub mod fastdist {
+    pub const PARAM_COUNT: usize = 5;
+    /// FL control ranges (pre amp, threshold, type A/B, mix, post).
+    pub const RANGES: [(i32, i32); PARAM_COUNT] = [(64, 192), (1, 10), (0, 1), (0, 128), (0, 128)];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = ["Pre amp", "Threshold", "Type", "Mix", "Post gain"];
+
+    /// FL's raw controls (`State`; defaults are a new instance's).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub pre: i32,
+        pub threshold: i32,
+        pub ty: i32,
+        pub mix: i32,
+        pub post: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { pre: 128, threshold: 10, ty: 0, mix: 128, post: 128 }
+        }
+    }
+
+    /// Dry/wet/drive gains of a state (`Gains`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Gains {
+        pub dry: f32,
+        pub wet: f32,
+        pub drive: f32,
+    }
+
+    /// 0..1 -> FL raw control (`rawFrom`): `lo + lround(clamp(v, 0, 1) * (hi - lo))` in double.
+    pub fn raw_from_param(v: f32, lo: i32, hi: i32) -> i32 {
+        lo + ((v as f64).clamp(0.0, 1.0) * (hi - lo) as f64).round() as i32
+    }
+
+    fn value_from_raw(raw: i32, lo: i32, hi: i32) -> f32 {
+        ((raw - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0)
+    }
+
+    /// `toParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        let raw = [state.pre, state.threshold, state.ty, state.mix, state.post];
+        for (k, slot) in params.iter_mut().take(PARAM_COUNT).enumerate() {
+            *slot = value_from_raw(raw[k], RANGES[k].0, RANGES[k].1);
+        }
+    }
+
+    /// `fromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let raw = |k: usize| {
+            raw_from_param(params.get(k).copied().unwrap_or(0.0), RANGES[k].0, RANGES[k].1)
+        };
+        State {
+            pre: raw(0),
+            threshold: raw(1),
+            ty: raw(2),
+            mix: raw(3),
+            post: raw(4),
+        }
+    }
+
+    /// `paramName` ("" outside the controls).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// FL's "L11" level law of a normalized control (`levelLaw`).
+    pub fn level_law(n: f32) -> f32 {
+        if n == 1.0 {
+            return 1.0;
+        }
+        ((((n * 2.397_895_34f32) as f64).exp() - 1.0) * 0.1f32 as f64) as f32
+    }
+
+    /// Dry/wet/drive gains of a state (`gains`; post enters the dry path twice, as in FL).
+    pub fn gains(state: &State) -> Gains {
+        let pre = level_law(state.pre as f32 * 0.007_812_5f32);
+        let post = level_law(state.post as f32 * 0.007_812_5f32);
+        let mix = level_law(state.mix as f32 * 0.007_812_5f32);
+        let wet = mix * post;
+        Gains {
+            dry: ((post - wet) * pre) * post,
+            wet,
+            drive: pre,
+        }
+    }
+
+    pub(crate) fn db_text(g: f64) -> String {
+        if g <= 0.0 {
+            "-inf dB".to_string()
+        } else {
+            format!("{:+.1} dB", 20.0 * g.log10())
+        }
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        match param {
+            0 => db_text(level_law(raw_from_param(v, 64, 192) as f32 * 0.007_812_5f32) as f64),
+            1 => format!("{}", raw_from_param(v, 1, 10)),
+            2 => {
+                if raw_from_param(v, 0, 1) != 0 {
+                    "B".to_string()
+                } else {
+                    "A".to_string()
+                }
+            }
+            3 => format!("{}%", (100.0 * raw_from_param(v, 0, 128) as f64 / 128.0).round() as i32),
+            4 => db_text(level_law(raw_from_param(v, 0, 128) as f32 * 0.007_812_5f32) as f64),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Fruity Flangus texts and control mapping
+/// (`src/core/FlangusFastDist.h` / `FlangusFastDist.cpp` `namespace flangusfx`, param-text
+/// half only; the engine is not ported here).
+pub mod flangus {
+    pub const PARAM_COUNT: usize = 8;
+    pub const MAX_ORDER: i32 = 9;
+    pub const DEFAULTS: [i32; PARAM_COUNT] = [4, 512, 768, 8, 128, -32, 96, 96];
+    pub const RAW_MIN: [i32; PARAM_COUNT] = [1, 0, 0, 0, 0, -128, -128, -128];
+    pub const RAW_MAX: [i32; PARAM_COUNT] = [9, 1024, 1024, 128, 128, 128, 128, 128];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] =
+        ["Order", "Depth", "Speed", "Delay", "Spread", "Cross", "Dry", "Wet"];
+
+    pub type State = [i32; PARAM_COUNT];
+
+    /// 0..1 -> FL raw control (`rawFrom`): `lo + lround(clamp(v, 0, 1) * (hi - lo))` in double.
+    pub fn raw_from_param(v: f32, lo: i32, hi: i32) -> i32 {
+        lo + ((v as f64).clamp(0.0, 1.0) * (hi - lo) as f64).round() as i32
+    }
+
+    /// FL raw control -> 0..1 (`norm`).
+    pub fn param_from_raw(raw: i32, lo: i32, hi: i32) -> f32 {
+        ((raw - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0)
+    }
+
+    /// `toParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for (k, slot) in params.iter_mut().take(PARAM_COUNT).enumerate() {
+            *slot = param_from_raw(state[k], RAW_MIN[k], RAW_MAX[k]);
+        }
+    }
+
+    /// `fromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = [0; PARAM_COUNT];
+        for (k, slot) in state.iter_mut().enumerate() {
+            *slot = raw_from_param(
+                params.get(k).copied().unwrap_or(0.0),
+                RAW_MIN[k],
+                RAW_MAX[k],
+            );
+        }
+        state
+    }
+
+    /// `paramName` ("" outside the controls).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `controlGain`: the L11 level law of |x| with FL's sign rule (signed zero reads as 0).
+    pub fn control_gain(raw: i32) -> f32 {
+        let x = raw as f32 * 0.007_812_5f32;
+        let g = super::fastdist::level_law((x as f64).abs() as f32);
+        let b = x.to_bits();
+        let sign = if b << 1 == 0 {
+            0
+        } else if b >> 31 != 0 {
+            -1
+        } else {
+            1
+        };
+        g * sign as f32
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let p = param.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        let raw = raw_from_param(v, RAW_MIN[p], RAW_MAX[p]);
+        match param {
+            0 => format!("{raw}"),
+            1 => format!(
+                "{:.1} ms",
+                (11.0f64.powf(raw as f64 / 1024.0) - 1.0) * 109.25 / 44.1
+            ),
+            3 => format!(
+                "{:.1} ms",
+                (11.0f64.powf(raw as f64 / 128.0) - 1.0) * 441.0 / 44.1
+            ),
+            6 | 7 => {
+                let g = control_gain(raw);
+                format!(
+                    "{}{}",
+                    if g < 0.0 { "-" } else { "" },
+                    super::fastdist::db_text(g.abs() as f64)
+                )
+            }
+            2 => format!("{}%", (100.0 * raw as f64 / 1024.0).round() as i32),
+            _ => format!("{}%", (100.0 * raw as f64 / 128.0).round() as i32),
+        }
+    }
+}
+
+/// Fruity Flanger texts and control mapping
+/// (`src/core/FlangusFastDist.h` / `FlangusFastDist.cpp` `namespace flangerfx`, param-text
+/// half only; the engine is not ported here).
+pub mod flanger {
+    pub const PARAM_COUNT: usize = 12;
+    /// A new instance's raw controls (all from 0).
+    pub const DEFAULTS: [i32; PARAM_COUNT] =
+        [0, 2000, 2000, 118, 0, 0, 23, 0, 1024, 3500, 3000, 2500];
+    pub const RAW_MAX: [i32; PARAM_COUNT] =
+        [1024, 5000, 5000, 360, 5000, 1024, 100, 1024, 1024, 5000, 5000, 5000];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
+        "Delay",
+        "Depth",
+        "Rate",
+        "Phase",
+        "Damp",
+        "Shape",
+        "Feed",
+        "Invert feed",
+        "Invert wet",
+        "Dry",
+        "Wet",
+        "Cross",
+    ];
+
+    pub type State = [i32; PARAM_COUNT];
+
+    /// 0..1 -> FL raw control (`rawFrom`): `lo + lround(clamp(v, 0, 1) * (hi - lo))` in double.
+    pub fn raw_from_param(v: f32, lo: i32, hi: i32) -> i32 {
+        lo + ((v as f64).clamp(0.0, 1.0) * (hi - lo) as f64).round() as i32
+    }
+
+    /// FL raw control -> 0..1 (`norm`).
+    pub fn param_from_raw(raw: i32, lo: i32, hi: i32) -> f32 {
+        ((raw - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0)
+    }
+
+    /// The plugin's curve of a normalised control: `((k + 1)·v) / (k·v + 1)`.
+    pub fn law(v: f32, k: f32) -> f32 {
+        (((k as f64 + 1.0) * v as f64) / ((k * v) as f64 + 1.0)) as f32
+    }
+
+    /// `toParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for (k, slot) in params.iter_mut().take(PARAM_COUNT).enumerate() {
+            *slot = param_from_raw(state[k], 0, RAW_MAX[k]);
+        }
+    }
+
+    /// `fromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = [0; PARAM_COUNT];
+        for (k, slot) in state.iter_mut().enumerate() {
+            *slot = raw_from_param(params.get(k).copied().unwrap_or(0.0), 0, RAW_MAX[k]);
+        }
+        state
+    }
+
+    /// `paramName` ("" outside the controls).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let p = param.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        let raw = raw_from_param(v, 0, RAW_MAX[p]);
+        let x = (raw as f64 / RAW_MAX[p] as f64) as f32;
+        match param {
+            0 | 1 => format!("{:.2} ms", (law(x, -0.8) * 20.0) as f64),
+            2 => format!("{:.3} Hz", (law(x, -0.9) * 5.0) as f64),
+            3 => format!("{raw}°"),
+            7 | 8 => {
+                if x > 0.5 {
+                    "on".to_string()
+                } else {
+                    "off".to_string()
+                }
+            }
+            _ => format!("{}%", (100.0 * x as f64).round() as i32),
+        }
+    }
+}
+
+/// Fruity Free Filter texts (`src/core/FruityFilters.cpp` `flfilter::freeFilterParamText`,
+/// text half only; the engine is not ported here).
+pub mod free_filter {
+    pub const PARAM_COUNT: usize = 5;
+    /// The seven filter types, in FL's control order.
+    pub const TYPES: [&str; 7] =
+        ["Low pass", "Band pass", "High pass", "Notch", "Low shelf", "Peaking", "High shelf"];
+
+    /// `freeFreqHz`.
+    pub fn freq_hz(x: f32) -> f32 {
+        let e = ((x as f64) * 101.0f64.ln()).exp();
+        (((e - 1.0) as f32) as f64 * 159.9 + 10.0) as f32
+    }
+
+    /// `freeFilterParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let x = v.clamp(0.0, 1.0);
+        match param {
+            0 => {
+                let t = (((x * 7.0) as f64 - 0.5).round_ties_even() as i32 + 1).clamp(1, 7);
+                TYPES[(t - 1) as usize].to_string()
+            }
+            1 => format!("{} Hz", (freq_hz(x) as f64).round() as i32),
+            2 => format!("{}%", ((x * 100.0) as f64).round() as i32),
+            3 => format!("{:+.1} dB", (x * 36.0 - 18.0) as f64),
+            4 => {
+                if x >= 0.5 {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Fruity Limiter texts and control mapping
+/// (`src/core/FruityDynamics.h` / `FruityDynamics.cpp` `namespace fldyn`, param-text half only;
+/// the engine is not ported here).
+pub mod limiter {
+    pub const CONTROLS: usize = 18;
+    /// The 18 controls plus the "ceiling exactly" menu option.
+    pub const PARAM_COUNT: usize = CONTROLS + 1;
+    pub const MIN: [i32; CONTROLS] =
+        [0, 0, 0, 0, 1, 0, 1, 0, 0, -1000, -1000, 0, 0, 1, 0, 0, 0, 0];
+    pub const MAX: [i32; CONTROLS] =
+        [2000, 1000, 2000, 10000, 8, 10000, 8, 10000, 1000, 1000, 1000, 10000, 10000, 8, 10000, 1000, 1000, 10000];
+    pub const DEFAULTS: [i32; CONTROLS] =
+        [1000, 1000, 1000, 1115, 3, 5000, 3, 2882, 1000, 0, 0, 0, 6666, 1, 650, 1000, 0, 4187];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
+        "Gain",
+        "Saturation",
+        "Ceiling",
+        "Attack",
+        "Attack curve",
+        "Release",
+        "Release curve",
+        "Sustain",
+        "Comp. threshold",
+        "Ratio",
+        "Knee",
+        "Comp. attack",
+        "Comp. release",
+        "Comp. curve",
+        "RMS window",
+        "Gate gain",
+        "Gate threshold",
+        "Gate release",
+        "Exact ceiling",
+    ];
+
+    /// FL's raw controls plus the "ceiling exactly" option.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub p: [i32; CONTROLS],
+        pub exact_ceiling: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { p: DEFAULTS, exact_ceiling: false }
+        }
+    }
+
+    /// FL raw control -> 0..1 (`normalised`).
+    pub fn normalised(raw: i32, min: i32, max: i32) -> f32 {
+        if max > min {
+            (raw.clamp(min, max) - min) as f32 / (max - min) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// 0..1 -> FL raw control (`raw`): `min + lround(clamp(v, 0, 1) * (max - min))`.
+    pub fn raw(v: f32, min: i32, max: i32) -> i32 {
+        min + ((v as f64).clamp(0.0, 1.0) * (max - min) as f64).round() as i32
+    }
+
+    /// `limiterToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..CONTROLS {
+            params[k] = normalised(state.p[k], MIN[k], MAX[k]);
+        }
+        params[CONTROLS] = if state.exact_ceiling { 1.0 } else { 0.0 };
+    }
+
+    /// The slot parameters back to a state (`readLimiter`).
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.p.iter_mut().enumerate() {
+            *slot = raw(params.get(k).copied().unwrap_or(0.0), MIN[k], MAX[k]);
+        }
+        state.exact_ceiling = params.get(CONTROLS).copied().unwrap_or(0.0) >= 0.5;
+        state
+    }
+
+    /// `limiterParamName` ("" outside the parameters).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// FL's normalised exponential law on a raw control (scale 1000), base 7 (`law7`).
+    pub fn law7(v: i32) -> f32 {
+        let x = v as f32 * 0.001f32;
+        if x == 1.0 {
+            return 1.0;
+        }
+        let ln7 = (7.0f64).ln() as f32;
+        ((((x * ln7) as f64).exp() - 1.0) * (1.0f32 / 6.0) as f64) as f32
+    }
+
+    /// Same law with base 3 (`law3`).
+    pub fn law3(v: i32) -> f32 {
+        let x = v as f32 * 0.001f32;
+        if x == 1.0 {
+            return 1.0;
+        }
+        let ln3 = (3.0f64).ln() as f32;
+        ((((x * ln3) as f64).exp() - 1.0) * 0.5f32 as f64) as f32
+    }
+
+    fn db_text(g: f32) -> String {
+        if g <= 0.0 {
+            "-inf dB".to_string()
+        } else {
+            format!("{:+.1} dB", 20.0 * (g as f64).log10())
+        }
+    }
+
+    /// `limiterParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param == CONTROLS as i32 {
+            return if v >= 0.5 { "on" } else { "off" }.to_string();
+        }
+        if param < 0 || param > CONTROLS as i32 {
+            return String::new();
+        }
+        let r = raw(v, MIN[param as usize], MAX[param as usize]);
+        let ms = |factor: f64| factor * 2.0 * (501.0f64.powf(r as f64 / 10000.0) - 1.0);
+        match param {
+            0 | 8 | 15 | 16 => db_text(law7(r)),
+            1 | 2 => db_text(law3(r)),
+            3 | 7 | 11 | 14 => format!("{:.1} ms", ms(1.0)),
+            5 | 12 | 17 => format!("{:.1} ms", ms(2.0)),
+            4 | 6 | 13 => format!("{r}"),
+            9 if r > 0 => format!("{:.1}:1", 1.0 + 0.38 * (51.0f64.powf(r as f64 / 1000.0) - 1.0)),
+            9 => format!("1:{:.2}", 1.0 + 0.06 * (51.0f64.powf(-r as f64 / 1000.0) - 1.0)),
+            10 => format!("{:.1}%", r as f64 / 10.0),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Fruity Compressor texts and control mapping
+/// (`src/core/FruityDynamics.h` / `FruityDynamics.cpp` `namespace fldyn`, param-text half only;
+/// the engine is not ported here).
+pub mod compressor {
+    use super::limiter::{normalised, raw};
+
+    pub const CONTROLS: usize = 6;
+    /// The 6 controls plus the look-ahead flag (latency report only).
+    pub const PARAM_COUNT: usize = CONTROLS + 1;
+    pub const MIN: [i32; CONTROLS] = [-600, 4, -300, 0, 1, 0];
+    pub const MAX: [i32; CONTROLS] = [0, 300, 300, 4000, 4000, 7];
+    pub const DEFAULTS: [i32; CONTROLS] = [0, 10, 0, 150, 200, 0];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] =
+        ["Threshold", "Ratio", "Gain", "Attack", "Release", "Type", "Look-ahead"];
+    /// The eight release modes of `Type`.
+    pub const TYPES: [&str; 8] =
+        ["Hard", "Medium", "Vintage", "Soft", "Hard/R", "Medium/R", "Vintage/R", "Soft/R"];
+
+    /// FL's raw controls plus the look-ahead flag.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub p: [i32; CONTROLS],
+        pub lookahead: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { p: DEFAULTS, lookahead: true }
+        }
+    }
+
+    /// `compressorToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..CONTROLS {
+            params[k] = normalised(state.p[k], MIN[k], MAX[k]);
+        }
+        params[CONTROLS] = if state.lookahead { 1.0 } else { 0.0 };
+    }
+
+    /// The slot parameters back to a state (the engine's read path).
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.p.iter_mut().enumerate() {
+            *slot = raw(params.get(k).copied().unwrap_or(0.0), MIN[k], MAX[k]);
+        }
+        state.lookahead = params.get(CONTROLS).copied().unwrap_or(0.0) >= 0.5;
+        state
+    }
+
+    /// `compressorParamName` ("" outside the parameters).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `compressorParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param == CONTROLS as i32 {
+            return if v >= 0.5 { "on" } else { "off" }.to_string();
+        }
+        if param < 0 || param > CONTROLS as i32 {
+            return String::new();
+        }
+        let r = raw(v, MIN[param as usize], MAX[param as usize]);
+        match param {
+            0 | 2 => format!("{:+.1} dB", r as f64 / 10.0),
+            1 => format!("{:.1}:1", r as f64 / 10.0),
+            3 => format!("{:.1} ms", r as f64 / 10.0),
+            4 => format!("{r} ms"),
+            5 => TYPES[r.clamp(0, 7) as usize].to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Fruity WaveShaper texts and control mapping
+/// (`src/core/FruityShapers.h` / `FruityShapers.cpp` `namespace flshape`, param-text half
+/// only; the curve table and engine are not ported here).
+pub mod wave_shaper {
+    use super::limiter::{normalised, raw};
+
+    pub const PARAM_COUNT: usize = 8;
+    /// FL control ranges of the first four parameters (the rest are switches).
+    pub const RANGES: [(i32, i32); 4] = [(64, 192), (0, 128), (0, 128), (0, 4)];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
+        "Pre amp",
+        "Mix",
+        "Post gain",
+        "Oversampling",
+        "HQ",
+        "Smooth",
+        "Center",
+        "Unipolar",
+    ];
+
+    /// FL's raw controls of the four knobs plus the four switches.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub p: [i32; 4],
+        pub hq: bool,
+        pub smooth: bool,
+        pub center: bool,
+        pub unipolar: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { p: [128, 128, 128, 0], hq: false, smooth: false, center: false, unipolar: false }
+        }
+    }
+
+    /// `waveShaperToParams` (the curve's points are not part of the controls).
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..4 {
+            params[k] = normalised(state.p[k], RANGES[k].0, RANGES[k].1);
+        }
+        params[4] = if state.hq { 1.0 } else { 0.0 };
+        params[5] = if state.smooth { 1.0 } else { 0.0 };
+        params[6] = if state.center { 1.0 } else { 0.0 };
+        params[7] = if state.unipolar { 1.0 } else { 0.0 };
+    }
+
+    /// The slot parameters back to a state.
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.p.iter_mut().enumerate() {
+            *slot = raw(params.get(k).copied().unwrap_or(0.0), RANGES[k].0, RANGES[k].1);
+        }
+        let on = |k: usize| params.get(k).copied().unwrap_or(0.0) >= 0.5;
+        state.hq = on(4);
+        state.smooth = on(5);
+        state.center = on(6);
+        state.unipolar = on(7);
+        state
+    }
+
+    /// `waveShaperParamName` ("" outside the parameters).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `waveShaperParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        match param {
+            0 => {
+                let s0 = raw(v, 64, 192) as f32 * 0.007_812_5f32;
+                let g = (((s0 as f64) * 4.0f64.ln()).exp() - 1.0) / 3.0;
+                format!("{:+.1} dB", 20.0 * g.log10())
+            }
+            1 => format!("{}%", (raw(v, 0, 128) as f64 * 100.0 / 128.0).round() as i32),
+            2 => {
+                let g = super::fastdist::level_law(raw(v, 0, 128) as f32 * 0.007_812_5f32);
+                if g <= 0.0 {
+                    "-inf dB".to_string()
+                } else {
+                    format!("{:+.1} dB", 20.0 * (g as f64).log10())
+                }
+            }
+            3 => {
+                let k = raw(v, 0, 4);
+                if k == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("x{}", 1 << k)
+                }
+            }
+            _ => {
+                if v >= 0.5 {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                }
+            }
+        }
+    }
+}
+
+/// Fruity Soft Clipper texts and control mapping
+/// (`src/core/FruityShapers.h` / `FruityShapers.cpp` `namespace flshape`, param-text half
+/// only; the engine is not ported here).
+pub mod soft_clipper {
+    use super::limiter::{normalised, raw};
+
+    pub const PARAM_COUNT: usize = 2;
+    pub const RANGES: [(i32, i32); PARAM_COUNT] = [(1, 127), (0, 160)];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = ["Threshold", "Post"];
+
+    /// FL's raw controls (defaults of a new instance).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub threshold: i32,
+        pub post: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { threshold: 100, post: 128 }
+        }
+    }
+
+    /// `softClipperToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        params[0] = normalised(state.threshold, RANGES[0].0, RANGES[0].1);
+        params[1] = normalised(state.post, RANGES[1].0, RANGES[1].1);
+    }
+
+    /// `softClipperFromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        State {
+            threshold: raw(params.first().copied().unwrap_or(0.0), RANGES[0].0, RANGES[0].1),
+            post: raw(params.get(1).copied().unwrap_or(0.0), RANGES[1].0, RANGES[1].1),
+        }
+    }
+
+    /// `softClipperParamName` ("" outside the parameters).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `softClipperParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param == 0 {
+            let r = raw(v, RANGES[0].0, RANGES[0].1);
+            format!("{:.1} dB", 20.0 * (r as f64 / 128.0).log10())
+        } else {
+            let g = super::fastdist::level_law(raw(v, RANGES[1].0, RANGES[1].1) as f32 * 0.007_812_5f32);
+            if g <= 0.0 {
+                "-inf dB".to_string()
+            } else {
+                format!("{:+.1} dB", 20.0 * (g as f64).log10())
+            }
+        }
+    }
+}
+
+/// Fruity Multiband Compressor texts and control mapping
+/// (`src/core/FruityMultiband.h` / `FruityMultiband.cpp` `namespace flmb`, param-text half
+/// only; the engine is not ported here).
+pub mod multiband {
+    use super::limiter::{normalised, raw};
+
+    pub const PARAM_COUNT: usize = 28;
+    pub const MIN: [i32; PARAM_COUNT] = [
+        0, 0, 0, 0, 20, 0, 0, 0, 1, 100, 0, 0, 20, 20, 0, 0, 0, 1, 100, 0, 0, 20, 0, 0, 0, 1, 100, 0,
+    ];
+    pub const MAX: [i32; PARAM_COUNT] = [
+        65536, 1, 1, 2, 20000, 65536, 65536, 65536, 1000, 10000, 65536, 2, 20000, 20000, 65536, 65536,
+        65536, 1000, 10000, 65536, 2, 20000, 65536, 65536, 65536, 1000, 10000, 65536,
+    ];
+    pub const DEFAULTS: [i32; PARAM_COUNT] = [
+        32768, 0, 0, 0, 17000, 21845, 45875, 32768, 100, 1000, 52429, 0, 17000, 6500, 21845, 48875,
+        32768, 100, 1000, 52429, 0, 6500, 21845, 45875, 32768, 100, 1000, 52429,
+    ];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
+        "Output gain", "Limiter", "Linear phase",
+        "High mode", "High crossover", "High gain", "High threshold", "High ratio",
+        "High attack", "High release", "High knee",
+        "Mid mode", "Mid upper crossover", "Mid lower crossover", "Mid gain",
+        "Mid threshold", "Mid ratio", "Mid attack", "Mid release", "Mid knee",
+        "Low mode", "Low crossover", "Low gain", "Low threshold", "Low ratio",
+        "Low attack", "Low release", "Low knee",
+    ];
+
+    /// FL's 28 raw controls.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub c: [i32; PARAM_COUNT],
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { c: DEFAULTS }
+        }
+    }
+
+    /// `toParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..PARAM_COUNT {
+            params[k] = normalised(state.c[k], MIN[k], MAX[k]);
+        }
+    }
+
+    /// The slot parameters back to a state.
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.c.iter_mut().enumerate() {
+            *slot = raw(params.get(k).copied().unwrap_or(0.0), MIN[k], MAX[k]);
+        }
+        state
+    }
+
+    /// `paramName` ("" outside the parameters).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    fn db_text(g: f64) -> String {
+        if g <= 0.0 {
+            "-inf dB".to_string()
+        } else {
+            format!("{:+.1} dB", 20.0 * g.log10())
+        }
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param < 0 || param >= PARAM_COUNT as i32 {
+            return String::new();
+        }
+        let r = raw(v, MIN[param as usize], MAX[param as usize]);
+        let x = (r - MIN[param as usize]) as f64 / (MAX[param as usize] - MIN[param as usize]) as f64;
+        match param {
+            0 => db_text(4.0f64.powf(x) - 1.0),
+            1 | 2 => if r != 0 { "on" } else { "off" }.to_string(),
+            3 | 11 | 20 => match r {
+                0 => "compress",
+                1 => "off",
+                _ => "bypass",
+            }
+            .to_string(),
+            4 | 12 | 13 | 21 => format!("{:.0} Hz", 19981.0f64.powf(x.sqrt()) + 19.0),
+            5 | 14 | 22 => db_text(8.0f64.powf(x) - 1.0),
+            6 | 15 | 23 => format!("{:.1} dB", 60.0 * x - 60.0),
+            7 | 16 | 24 => format!("{:.0}%", 100.0 * x),
+            8 | 17 | 25 => format!("{:.1} ms", 1000.0 * (x * 0.1 + 5.882_352_941_176_471e-05)),
+            9 | 18 | 26 => format!("{:.0} ms", 1000.0 * (x * 0.99 + 0.01)),
+            10 | 19 | 27 => format!("{:.0}%", 100.0 * x),
+            _ => String::new(),
+        }
+    }
+
+    /// The "Output gain" text alone: FL's `db(4^v − 1)` law.
+    pub fn output_gain_text(v: f32) -> String {
+        param_text(0, v)
+    }
+}
+
+/// Fruity Delay Bank global-control texts
+/// (`src/core/FruityDelayBank.h` / `FruityDelayBank.cpp` `namespace fldbank`,
+/// `globalText` half only; the banks' state controls and the engine are not ported here).
+pub mod delay_bank {
+    pub const PARAM_COUNT: usize = 4;
+    pub const RAW_MAX: i32 = 128;
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = ["Dry", "Output", "Input", "Feedback"];
+
+    /// FL's four global raw controls.
+    pub type State = [i32; PARAM_COUNT];
+
+    /// 0..1 -> FL raw control: `clamp(lround(v * 128), 0, 128)`.
+    pub fn raw_from_param(v: f32) -> i32 {
+        ((v * 128.0).round() as i32).clamp(0, RAW_MAX)
+    }
+
+    /// FL raw control -> 0..1 (the slot stores `raw / 128`).
+    pub fn param_from_raw(raw: i32) -> f32 {
+        raw.clamp(0, RAW_MAX) as f32 / RAW_MAX as f32
+    }
+
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for (k, slot) in params.iter_mut().take(PARAM_COUNT).enumerate() {
+            *slot = param_from_raw(state[k]);
+        }
+    }
+
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = [0; PARAM_COUNT];
+        for (k, slot) in state.iter_mut().enumerate() {
+            *slot = raw_from_param(params.get(k).copied().unwrap_or(0.0));
+        }
+        state
+    }
+
+    /// `globalName` ("" outside the four controls).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// FL's volume law: the L11 level law at `raw / 128`.
+    pub fn volume(raw: i32) -> f32 {
+        super::fastdist::level_law(raw as f32 * 0.007_812_5f32)
+    }
+
+    /// `globalText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let raw = raw_from_param(v);
+        if param == 3 {
+            format!("{}%", (raw as f64 * 100.0 / 128.0).round() as i32)
+        } else {
+            let g = volume(raw);
+            if g <= 0.0 {
+                "-inf dB".to_string()
+            } else {
+                format!("{:.1} dB", 20.0 * (g as f64).log10())
+            }
+        }
+    }
+}
+
+/// Hardcore texts and slot mapping
+/// (`src/core/HardcoreFx.h` / `HardcoreFx.cpp` `namespace hardcore`, param-text half only;
+/// pedals, cabinet and engine are not ported here).
+pub mod hardcore {
+    pub const PARAM_COUNT: usize = 50;
+    pub const NUM_BOXES: usize = 5;
+    pub const PARAMS_PER_BOX: usize = 5;
+    pub const NUM_CABINETS: i32 = 20;
+    pub const NUM_PEDAL_TYPES: i32 = 11;
+    pub const P_IN_LEVEL: i32 = 0;
+    pub const P_OUT_LEVEL: i32 = 1;
+    pub const P_EQ_ON: i32 = 2;
+    pub const P_EQ_BAND: i32 = 3;
+    pub const P_CABINET: i32 = 11;
+    pub const P_BOX_PARAM: i32 = 13;
+    pub const P_BOX_ON: i32 = 39;
+    pub const P_BOX_TYPE: i32 = 45;
+    pub const PEDAL_NAMES: [&str; 12] = [
+        "Empty",
+        "Distortion",
+        "Chorus",
+        "Flanger",
+        "Phaser",
+        "Reverb",
+        "Delay",
+        "Noise Gate",
+        "Equalizer",
+        "Compressor",
+        "Modulator",
+        "Tubedrive",
+    ];
+
+    /// `pedalName`.
+    pub fn pedal_name(ty: i32) -> &'static str {
+        if (0..=11).contains(&ty) {
+            PEDAL_NAMES[ty as usize]
+        } else {
+            "Empty"
+        }
+    }
+
+    /// FL's raw value -> the slot parameter (`toSlot`).
+    pub fn to_slot(param: i32, raw: f32) -> f32 {
+        if param == P_CABINET {
+            ((raw as i32) as f32 / NUM_CABINETS as f32).clamp(0.0, 1.0)
+        } else if (P_BOX_TYPE..P_BOX_TYPE + NUM_BOXES as i32).contains(&param) {
+            ((raw as i32) as f32 / NUM_PEDAL_TYPES as f32).clamp(0.0, 1.0)
+        } else {
+            raw.clamp(0.0, 1.0)
+        }
+    }
+
+    /// The slot parameter -> FL's raw value (`fromSlot`).
+    pub fn from_slot(param: i32, v: f32) -> f32 {
+        if param == P_CABINET {
+            (v.clamp(0.0, 1.0) * NUM_CABINETS as f32).round()
+        } else if (P_BOX_TYPE..P_BOX_TYPE + NUM_BOXES as i32).contains(&param) {
+            (v.clamp(0.0, 1.0) * NUM_PEDAL_TYPES as f32).round()
+        } else {
+            v
+        }
+    }
+
+    /// `paramName`.
+    pub fn param_name(param: i32) -> String {
+        if param == P_IN_LEVEL {
+            "Input level".to_string()
+        } else if param == P_OUT_LEVEL {
+            "Output level".to_string()
+        } else if param == P_EQ_ON {
+            "EQ on".to_string()
+        } else if (P_EQ_BAND..P_EQ_BAND + 8).contains(&param) {
+            format!("EQ band {}", param - P_EQ_BAND + 1)
+        } else if param == P_CABINET {
+            "Cabinet".to_string()
+        } else if (P_BOX_PARAM..P_BOX_PARAM + (NUM_BOXES * PARAMS_PER_BOX) as i32).contains(&param) {
+            format!(
+                "Box {} knob {}",
+                (param - P_BOX_PARAM) / PARAMS_PER_BOX as i32 + 1,
+                (param - P_BOX_PARAM) % PARAMS_PER_BOX as i32 + 1
+            )
+        } else if (P_BOX_ON..P_BOX_ON + NUM_BOXES as i32).contains(&param) {
+            format!("Box {} on", param - P_BOX_ON + 1)
+        } else if (P_BOX_TYPE..P_BOX_TYPE + NUM_BOXES as i32).contains(&param) {
+            format!("Box {} pedal", param - P_BOX_TYPE + 1)
+        } else {
+            format!("(unused {param})")
+        }
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let raw = from_slot(param, v);
+        if param == P_IN_LEVEL || param == P_OUT_LEVEL {
+            format!("{:+.1} dB", 48.0 * raw as f64 - 24.0)
+        } else if (P_EQ_BAND..P_EQ_BAND + 8).contains(&param) {
+            let y = (raw as f64 - 0.5) * 2.0;
+            format!("{:+.1} dB", (if y < 0.0 { -y * y } else { y * y }) * 18.0)
+        } else if param == P_EQ_ON || (P_BOX_ON..P_BOX_ON + NUM_BOXES as i32).contains(&param) {
+            if raw != 0.0 { "On" } else { "Off" }.to_string()
+        } else if param == P_CABINET {
+            let c = raw as i32;
+            if c <= 0 {
+                "None".to_string()
+            } else {
+                format!("Model {}", (b'A' + (c - 1) as u8) as char)
+            }
+        } else if (P_BOX_TYPE..P_BOX_TYPE + NUM_BOXES as i32).contains(&param) {
+            pedal_name(raw as i32).to_string()
+        } else {
+            format!("{:.0}%", raw as f64 * 100.0)
+        }
+    }
+}
+
+/// Emphasis texts, raw mapping and engine values
+/// (`src/core/EmphasisFx.h` / `EmphasisFx.cpp` `namespace emphasis`, param-text half only;
+/// the limiter engine is not ported here).
+pub mod emphasis {
+    pub const PARAM_COUNT: usize = 16;
+    pub const RAW_MIN: [i32; PARAM_COUNT] = [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    pub const RAW_MAX: [i32; PARAM_COUNT] =
+        [1, 1, 4, 1, 1, 3, 10000, 10000, 10000, 10000, 1, 4, 9, 1, 1, 1];
+    /// FL's "Default" preset.
+    pub const RAW_DEFAULT: [i32; PARAM_COUNT] =
+        [0, 0, 1, 0, 0, 0, 0, 10000, 10000, 9912, 0, 2, 7, 0, 1, 1];
+    pub const MODES: [&str; 4] = ["Versatile", "Loud", "Transient", "Steady"];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub raw: [i32; PARAM_COUNT],
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { raw: RAW_DEFAULT }
+        }
+    }
+
+    /// `rawValue`: the parameter's raw control, clamped to its range.
+    pub fn raw_value(param: i32, v: f32) -> i32 {
+        let k = param.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        RAW_MIN[k] + (v.clamp(0.0, 1.0) * (RAW_MAX[k] - RAW_MIN[k]) as f32).round() as i32
+    }
+
+    /// `toParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..PARAM_COUNT {
+            let (lo, hi) = (RAW_MIN[k], RAW_MAX[k]);
+            params[k] = (((state.raw[k] - lo) as f64 / (hi - lo) as f64).clamp(0.0, 1.0)) as f32;
+        }
+    }
+
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.raw.iter_mut().enumerate() {
+            *slot = raw_value(k as i32, params.get(k).copied().unwrap_or(0.0));
+        }
+        state
+    }
+
+    /// `engineValue`: what the front end sends to the engine for control `k` at raw `raw`.
+    pub fn engine_value(k: i32, raw: i32) -> f32 {
+        let k = k.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        let raw = raw.clamp(RAW_MIN[k], RAW_MAX[k]);
+        let x = (raw as f64 * (1.0 / 10000.0)) as f32;
+        match k {
+            2 => (raw - 1) as f32,
+            6 => (x as f64 * 24.0) as f32,
+            7 | 8 => x,
+            9 => {
+                let v = if x == 1.0 {
+                    1.0
+                } else {
+                    ((((x * 2.397_895_34f32) as f64).exp() - 1.0) * 0.1f32 as f64) as f32
+                };
+                if !(v > 0.0) {
+                    f32::NEG_INFINITY
+                } else {
+                    ((v as f64).ln() * 0.434_294_481_903_251_8 * 20.0) as f32
+                }
+            }
+            _ => raw as f32,
+        }
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let raw = raw_value(param, v);
+        match param {
+            0 | 1 | 3 | 10 | 13 | 14 | 15 => {
+                if raw != 0 { "On" } else { "Off" }.to_string()
+            }
+            2 | 12 => format!("{raw}"),
+            4 => if raw != 0 { "M/S" } else { "L/R" }.to_string(),
+            5 => MODES[raw.clamp(0, 3) as usize].to_string(),
+            6 => format!("{:+.1} dB", engine_value(6, raw) as f64),
+            7 => format!("{:.0}%", raw as f64 / 100.0),
+            8 => {
+                if raw == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("{:.0}%", raw as f64 / 100.0)
+                }
+            }
+            9 => {
+                let db = engine_value(9, raw);
+                if !db.is_finite() {
+                    "-inf dB".to_string()
+                } else {
+                    format!("{:.2} dB", db as f64)
+                }
+            }
+            11 => {
+                if raw == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("{}x", 1 << raw)
+                }
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Transmitter texts, raw mapping and engine values
+/// (`src/core/Transmitter.h` / `Transmitter.cpp` `namespace transmitter`, param-text half
+/// only; the engine is not ported here).
+pub mod transmitter {
+    pub const PARAM_COUNT: usize = 42;
+    // FL's parameter indices.
+    pub const SENSITIVITY: i32 = 0;
+    pub const HOLD: i32 = 1;
+    pub const RELEASE: i32 = 2;
+    pub const TRANSIENT_LEVEL: i32 = 3;
+    pub const SUSTAIN_LEVEL: i32 = 4;
+    pub const TRANSIENT_TILT: i32 = 5;
+    pub const SUSTAIN_TILT: i32 = 6;
+    pub const T_DIFF_MIX: i32 = 7;
+    pub const T_DIFF_FEEDBACK: i32 = 8;
+    pub const T_DIFF_DELAY: i32 = 9;
+    pub const S_DIFF_MIX: i32 = 10;
+    pub const S_DIFF_FEEDBACK: i32 = 11;
+    pub const S_DIFF_DELAY: i32 = 12;
+    pub const T_SAT_MIX: i32 = 13;
+    pub const T_SAT_DRIVE: i32 = 14;
+    pub const T_SAT_WARMTH: i32 = 15;
+    pub const S_SAT_MIX: i32 = 16;
+    pub const S_SAT_DRIVE: i32 = 17;
+    pub const S_SAT_WARMTH: i32 = 18;
+    pub const T_BOUNCE_MIX: i32 = 19;
+    pub const T_BOUNCE_AMP_CURVE: i32 = 20;
+    pub const T_BOUNCE_DELAY_CURVE: i32 = 21;
+    pub const S_BOUNCE_MIX: i32 = 22;
+    pub const S_BOUNCE_AMP_CURVE: i32 = 23;
+    pub const S_BOUNCE_DELAY_CURVE: i32 = 24;
+    pub const T_DELAY_MIX: i32 = 25;
+    pub const T_DELAY_TIME: i32 = 26;
+    pub const T_DELAY_SYNCED: i32 = 27;
+    pub const T_DELAY_FEEDBACK: i32 = 28;
+    pub const S_DELAY_MIX: i32 = 29;
+    pub const S_DELAY_TIME: i32 = 30;
+    pub const S_DELAY_SYNCED: i32 = 31;
+    pub const S_DELAY_FEEDBACK: i32 = 32;
+    pub const LOOKAHEAD: i32 = 33;
+    pub const STEREO_LINK: i32 = 34;
+    pub const MODE: i32 = 35;
+    pub const TRANSIENT_ON: i32 = 36;
+    pub const SUSTAIN_ON: i32 = 37;
+    pub const TRANSIENT_EFFECT: i32 = 38;
+    pub const SUSTAIN_EFFECT: i32 = 39;
+    pub const T_DELAY_SYNC: i32 = 40;
+    pub const S_DELAY_SYNC: i32 = 41;
+
+    pub const RAW_DEFAULTS: [i32; PARAM_COUNT] = [
+        7475, 1968, 1968, 8743, 8743, 5000, 5000, 10000, 9112, 0, 5000, 5051, 5000, 10000, 3333, 0,
+        10000, 3342, 0, 10000, 5320, 5275, 10000, 4443, 4642, 10000, 3531, 144, 0, 10000, 3156, 240,
+        0, 1, 1, 1, 1, 1, 0, 2, 0, 0,
+    ];
+    pub const SECTIONS: [&str; 6] = ["Saturation", "Bounce", "Diffusion", "Blur", "Delay", "Off"];
+    pub const MODES: [&str; 3] = ["Smooth", "Balanced", "Dense"];
+
+    /// `controlRange`: FL's raw range of control `k`.
+    pub fn control_range(k: i32) -> (i32, i32) {
+        if k < LOOKAHEAD {
+            (0, 10000)
+        } else if k == MODE {
+            (0, 2)
+        } else if k == TRANSIENT_EFFECT || k == SUSTAIN_EFFECT {
+            (0, 5)
+        } else {
+            (0, 1)
+        }
+    }
+
+    /// `rawFromParam`: LYNX 0..1 -> FL's raw control.
+    pub fn raw_from_param(k: i32, v: f32) -> i32 {
+        let (lo, hi) = control_range(k);
+        lo + (v.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i32
+    }
+
+    /// `paramFromRaw`: FL's raw control -> LYNX 0..1.
+    pub fn param_from_raw(k: i32, raw: i32) -> f32 {
+        let (lo, hi) = control_range(k);
+        (raw.clamp(lo, hi) - lo) as f32 / (hi - lo) as f32
+    }
+
+    fn curve(x: f64, lo: f64, hi: f64, c: f64) -> f64 {
+        if x <= 0.0 {
+            lo
+        } else {
+            lo + (hi - lo) * (x.ln() / c).exp()
+        }
+    }
+
+    /// `engineValue`: FL's front-end mapping from a raw control to the engine's value.
+    pub fn engine_value(k: i32, raw: i32) -> f32 {
+        if k >= LOOKAHEAD {
+            return raw as f32;
+        }
+        let x = raw.clamp(0, 10000) as f64 * 0.0001;
+        match k {
+            HOLD | RELEASE => curve(x, 1.0, 250.0, 1.0) as f32,
+            TRANSIENT_LEVEL | SUSTAIN_LEVEL => curve(x, -120.0, 12.0, 4.0) as f32,
+            TRANSIENT_TILT | SUSTAIN_TILT => curve(x, -6.0, 6.0, 1.0) as f32,
+            T_DIFF_FEEDBACK | S_DIFF_FEEDBACK => curve(x, 0.0, 0.99, 1.0) as f32,
+            T_DIFF_DELAY | S_DIFF_DELAY => 10.0f64.powf(x * 2.0 - 1.0) as f32,
+            T_SAT_DRIVE | S_SAT_DRIVE => curve(x, 0.0, 18.0, 1.0) as f32,
+            T_BOUNCE_AMP_CURVE | T_BOUNCE_DELAY_CURVE | S_BOUNCE_AMP_CURVE | S_BOUNCE_DELAY_CURVE => {
+                curve(x, -1.0, 1.0, 1.0) as f32
+            }
+            T_DELAY_TIME | S_DELAY_TIME => curve(x, 0.001, 2.0, 0.5) as f32,
+            T_DELAY_SYNCED | S_DELAY_SYNCED => (x * 16.0) as f32,
+            _ => x as f32,
+        }
+    }
+
+    /// FL's Default preset as slot parameters.
+    pub fn defaults() -> [f32; PARAM_COUNT] {
+        let mut p = [0.0f32; PARAM_COUNT];
+        for (k, slot) in p.iter_mut().enumerate() {
+            *slot = param_from_raw(k as i32, RAW_DEFAULTS[k]);
+        }
+        p
+    }
+
+    /// `syncedText`: the tempo-synced delay time as `steps:ticks`.
+    pub fn synced_text(raw: i32) -> String {
+        let x = raw.clamp(0, 10000) as f64 * 0.0001;
+        let i = (x * 767.0 + 0.5).floor() as i32 + 1;
+        format!("{}:{}", i / 48, i % 48)
+    }
+
+    /// `paramText`.
+    pub fn param_text(k: i32, v: f32) -> String {
+        let raw = raw_from_param(k, v);
+        let e = engine_value(k, raw);
+        match k {
+            HOLD | RELEASE => format!("{:.1} ms", e),
+            TRANSIENT_LEVEL | SUSTAIN_LEVEL | TRANSIENT_TILT | SUSTAIN_TILT | T_SAT_DRIVE
+            | S_SAT_DRIVE => format!("{:.1} dB", e),
+            T_DIFF_DELAY | S_DIFF_DELAY => format!("{:.2} s", e),
+            T_DELAY_TIME | S_DELAY_TIME => format!("{:.3} s", e),
+            T_DELAY_SYNCED | S_DELAY_SYNCED => synced_text(raw),
+            MODE => MODES[raw.clamp(0, 2) as usize].to_string(),
+            TRANSIENT_EFFECT | SUSTAIN_EFFECT => SECTIONS[raw.clamp(0, 5) as usize].to_string(),
+            LOOKAHEAD | STEREO_LINK | TRANSIENT_ON | SUSTAIN_ON | T_DELAY_SYNC | S_DELAY_SYNC => {
+                if raw != 0 { "On" } else { "Off" }.to_string()
+            }
+            _ => format!("{}%", (e as f64 * 100.0).round() as i32),
+        }
+    }
+}
+
+/// Fruity Delay 2 texts and control mapping
+/// (`src/core/FruityDelay.h` / `FruityDelay.cpp` `namespace fldelay`, param-text half
+/// only; the engine and state parsing are not ported here).
+pub mod delay2 {
+    pub const PARAM_COUNT: usize = 8;
+    pub const MIN: [i32; PARAM_COUNT] = [-128, 0, 0, 0, 1, -512, 0, 0];
+    pub const MAX: [i32; PARAM_COUNT] = [128, 160, 160, 127, 768, 512, 2, 128];
+    pub const DEFAULTS: [i32; PARAM_COUNT] = [0, 128, 128, 64, 144, 0, 0, 128];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
+        "Input pan",
+        "Input volume",
+        "Dry",
+        "Feedback",
+        "Time",
+        "Stereo offset",
+        "Mode",
+        "Cutoff",
+    ];
+
+    /// FL's raw controls.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub v: [i32; PARAM_COUNT],
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { v: DEFAULTS }
+        }
+    }
+
+    /// `rawOf`: 0..1 -> FL's raw control, rounded then clamped.
+    pub fn raw_of(v: f32, lo: i32, hi: i32) -> i32 {
+        ((v as f64 * (hi - lo) as f64 + lo as f64).round() as i32).clamp(lo, hi)
+    }
+
+    /// `delay2ToParams` (a plain range division, no clamp).
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..PARAM_COUNT {
+            params[k] = (state.v[k] - MIN[k]) as f32 / (MAX[k] - MIN[k]) as f32;
+        }
+    }
+
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.v.iter_mut().enumerate() {
+            *slot = raw_of(params.get(k).copied().unwrap_or(0.0), MIN[k], MAX[k]);
+        }
+        state
+    }
+
+    /// `delay2ParamName` ("" outside the controls).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `delay2ParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let k = param.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        let raw = raw_of(v, MIN[k], MAX[k]);
+        match param {
+            0 | 7 => format!("{}%", (raw as f64 / 1.28).round() as i32),
+            1 | 2 => format!("{}%", (raw as f64 / 1.6 * 1.25).round() as i32),
+            3 => format!("{}%", (raw as f64 / 1.27).round() as i32),
+            4 => format!("{}:{:02}", raw / 48, raw % 48),
+            5 => format!(
+                "{:.1} ms",
+                0.5 * (1001.0f64.powf(raw.abs() as f64 / 512.0) - 1.0)
+                    * if raw < 0 { -1.0 } else { 1.0 }
+            ),
+            6 => match raw {
+                0 => "Normal".to_string(),
+                1 => "Invert".to_string(),
+                _ => "Ping pong".to_string(),
+            },
+            _ => String::new(),
+        }
+    }
+}
+
+/// Frequency Splitter texts and derived control laws
+/// (`src/core/FrequencySplitter.h` / `FrequencySplitter.cpp` `namespace fsplit`,
+/// param-text half only; the engine and state parsing are not ported here).
+pub mod frequency_splitter {
+    pub const ENGINE_PARAMS: usize = 26;
+    pub const OUTPUT_LOW: usize = 26;
+    pub const OUTPUT_MID: usize = 27;
+    pub const OUTPUT_HIGH: usize = 28;
+    pub const SLOT_PARAMS: usize = 29;
+    pub const SLOPES: [i32; 8] = [6, 12, 18, 24, 36, 48, 72, 96];
+    pub const FFT_QUALITY_NAMES: [&str; 6] =
+        ["Lowest", "Low", "Medium", "High", "Higher", "Highest"];
+
+    /// `frequencyOf`: 30·2^(9.0589·v) Hz.
+    pub fn frequency_of(v: f32) -> f32 {
+        (2.0f64.powf((v * 9.058_894_157f32) as f64) as f32) * 30.0
+    }
+
+    /// `slopeOf`: the first 0.125 step above `v`, else 96 dB/oct.
+    pub fn slope_of(v: f32) -> i32 {
+        let mut edge = 0.0f32;
+        for slope in SLOPES {
+            edge += 0.125;
+            if v < edge {
+                return slope;
+            }
+        }
+        96
+    }
+
+    /// `levelOf`: 0.5 = unity, 1 = +18 dB.
+    pub fn level_of(v: f32) -> f32 {
+        if v < 0.5 { v + v } else { (v - 0.5) * 13.886_564_255 + 1.0 }
+    }
+
+    /// `fftSize`.
+    pub fn fft_size(quality: i32, rate: f32) -> i32 {
+        let base = 512i32 << quality.clamp(0, 7);
+        if rate < 44100.0 {
+            return base / 2;
+        }
+        let e = ((rate as f64 * 2.267_573_696_145_124_8e-05).ln() * 1.442_695_040_888_963_4
+            + 0.5) as i32;
+        (base << e.clamp(0, 7)).min(65536)
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param == 0 || param == 1 {
+            format!("{:.1} Hz", frequency_of(v))
+        } else if param == 2 || param == 3 {
+            format!("{} dB/oct", slope_of(v))
+        } else if param == 4 {
+            if (v * 1.998) as i32 == 0 { "Normal" } else { "FFT" }.to_string()
+        } else if param == 5 {
+            if v < 0.5 { "2" } else { "3" }.to_string()
+        } else if param == 6 {
+            let q = ((v * 5.994) as i32).clamp(0, 5);
+            format!("{} ({} samples)", FFT_QUALITY_NAMES[q as usize], fft_size(q, 44100.0))
+        } else if param == 7 {
+            format!("{:.1} ms", (10.0f32.powf(v + v) * 2.0f32) as f64)
+        } else if (8..14).contains(&param) {
+            let g = level_of(v);
+            if g == 0.0 {
+                "-inf dB".to_string()
+            } else {
+                format!("{:.1} dB", 20.0 * (g as f64).log10())
+            }
+        } else {
+            if v >= 0.5 { "On" } else { "Off" }.to_string()
+        }
+    }
+}
+
+/// Transporter texts, raw mapping and engine values
+/// (`src/core/TransporterFl.h` / `TransporterFl.cpp` `namespace transporter`, param-text
+/// half only; the engine and state parsing are not ported here).
+pub mod transporter {
+    pub const NUM_CONTROLS: usize = 22;
+    pub const PARAM_COUNT: usize = 25;
+    pub const SOURCE_PARAM: i32 = 22;
+    pub const STEREO_PARAM: i32 = 23;
+    pub const SEND_PARAM: i32 = 24;
+    pub const RAW_MIN: [i32; PARAM_COUNT] =
+        [0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    pub const RAW_MAX: [i32; PARAM_COUNT] = [
+        12800, 12800, 12800, 10000, 10000, 10000, 1024, 2000, 36, 1024, 1024, 1, 1, 3, 1, 1, 1, 1,
+        1, 20, 21, 10000, 2, 1, 500,
+    ];
+    pub const NOTE_NAMES: [&str; 22] = [
+        "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/1 dotted", "1/2 dotted", "1/4 dotted",
+        "1/8 dotted", "1/16 dotted", "1/1 triplet", "1/2 triplet", "1/4 triplet", "1/8 triplet",
+        "1/16 triplet", "1/1 quint.", "1/2 quint.", "1/4 quint.", "1/8 quint.", "1/16 quint.", "Off",
+    ];
+
+    /// FL's 22 controls plus the state's source, stereo and send settings.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub raw: [i32; NUM_CONTROLS],
+        pub source: i32,
+        pub stereo: i32,
+        pub send_track: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State {
+                raw: [12800, 12800, 12800, 0, 0, 0, 512, 500, 8, 512, 512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 0],
+                source: 2,
+                stereo: 1,
+                send_track: 0,
+            }
+        }
+    }
+
+    /// `toParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        let put = |k: usize, raw: i32, params: &mut [f32]| {
+            params[k] = ((raw - RAW_MIN[k]) as f64 / (RAW_MAX[k] - RAW_MIN[k]) as f64) as f32;
+        };
+        for k in 0..NUM_CONTROLS {
+            put(k, state.raw[k], params);
+        }
+        put(SOURCE_PARAM as usize, state.source, params);
+        put(STEREO_PARAM as usize, state.stereo, params);
+        put(SEND_PARAM as usize, state.send_track.clamp(0, RAW_MAX[SEND_PARAM as usize]), params);
+    }
+
+    /// `rawOf`: 0..1 -> FL's raw control.
+    pub fn raw_of(param: i32, v: f32) -> i32 {
+        let k = param.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        RAW_MIN[k] + (v.clamp(0.0, 1.0) * (RAW_MAX[k] - RAW_MIN[k]) as f32).round() as i32
+    }
+
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.raw.iter_mut().enumerate() {
+            *slot = raw_of(k as i32, params.get(k).copied().unwrap_or(0.0));
+        }
+        state.source = raw_of(SOURCE_PARAM, params.get(22).copied().unwrap_or(0.0));
+        state.stereo = raw_of(STEREO_PARAM, params.get(23).copied().unwrap_or(0.0));
+        state.send_track = raw_of(SEND_PARAM, params.get(24).copied().unwrap_or(0.0));
+        state
+    }
+
+    /// `engineValue`.
+    pub fn engine_value(k: i32, raw: i32) -> f32 {
+        let i = k.clamp(0, PARAM_COUNT as i32 - 1) as usize;
+        let (lo, hi) = (RAW_MIN[i], RAW_MAX[i]);
+        let norm =
+            (((raw - lo) as f64 * (1.0 / (hi - lo) as f64)).clamp(0.0, 1.0)) as f32;
+        match k {
+            0..=2 => {
+                if norm == 1.0 {
+                    return 0.0;
+                }
+                let c = (((norm * 2.397_895_3f32) as f64).exp() - 1.0) * 0.1f32 as f64;
+                if c <= 0.0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (c.log10() * 20.0) as f32
+                }
+            }
+            3..=5 | 9 | 21 => norm,
+            6 | 10 => ((norm as f64 - 0.5) * 2.0) as f32,
+            7 => (norm as f64 * 1.98 + 0.02) as f32,
+            8 => norm * 9.0 + 1.0,
+            _ => raw as f32,
+        }
+    }
+
+    /// `paramText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let raw = raw_of(param, v);
+        match param {
+            0..=2 => {
+                let db = engine_value(param, raw);
+                if db.is_infinite() {
+                    "-inf".to_string()
+                } else {
+                    format!("{:.1} dB", db)
+                }
+            }
+            3..=5 | 9 | 21 => format!("{:.0}%", engine_value(param, raw) as f64 * 100.0),
+            6 => {
+                let x = engine_value(param, raw);
+                if x < 0.0 {
+                    format!("Auto-pan {:.0}%", x.abs() as f64 * 100.0)
+                } else {
+                    format!("{:.0}%", x.abs() as f64 * 100.0)
+                }
+            }
+            7 => format!("{:.0} ms", engine_value(param, raw) as f64 * 1000.0),
+            8 | 10 => format!("{:.2}", engine_value(param, raw)),
+            13 => {
+                const MODES: [&str; 4] = ["Auto", "Bouncing", "Adaptive", "Tempo"];
+                MODES[raw.clamp(0, 3) as usize].to_string()
+            }
+            18 => if raw != 0 { "Deterministic" } else { "Probabilistic" }.to_string(),
+            19 | 20 => NOTE_NAMES[raw.clamp(0, 21) as usize].to_string(),
+            22 => {
+                const SOURCES: [&str; 3] = ["Left", "Right", "Left + right"];
+                SOURCES[raw.clamp(0, 2) as usize].to_string()
+            }
+            23 => if raw != 0 { "Stereo" } else { "Mono" }.to_string(),
+            24 => {
+                if raw <= 0 {
+                    "None".to_string()
+                } else {
+                    format!("Insert {raw}")
+                }
+            }
+            _ => if raw != 0 { "On" } else { "Off" }.to_string(),
+        }
+    }
+}
+
+/// Fruity Fast LP texts and control mapping
+/// (`src/core/FruityFilters.h` / `FruityFilters.cpp` `namespace flfilter`, param-text half
+/// only; the engine and state parsing are not ported here).
+pub mod fast_lp {
+    pub const PARAM_COUNT: usize = 2;
+    pub const RAW_MAX: i32 = 1024;
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = ["Cutoff", "Resonance"];
+
+    /// FL's raw controls (a new instance: fully open, no resonance).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub cutoff: i32,
+        pub reso: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { cutoff: 1024, reso: 0 }
+        }
+    }
+
+    /// `fastLPToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        params[0] = (state.cutoff.clamp(0, RAW_MAX) as f64 / RAW_MAX as f64) as f32;
+        params[1] = (state.reso.clamp(0, RAW_MAX) as f64 / RAW_MAX as f64) as f32;
+    }
+
+    /// `fastLPFromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let raw = |v: f32| (v.clamp(0.0, 1.0) as f64 * RAW_MAX as f64).round() as i32;
+        State {
+            cutoff: raw(params.first().copied().unwrap_or(0.0)),
+            reso: raw(params.get(1).copied().unwrap_or(0.0)),
+        }
+    }
+
+    /// `fastLPParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param == 0 || param == 1 {
+            format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32)
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Fruity Delay 3 texts, engine values and control mapping
+/// (`src/core/FruityDelay.h` / `FruityDelay.cpp` `namespace fldelay`, param-text half
+/// only; the engine and state parsing are not ported here).
+pub mod delay3 {
+    pub const PARAM_COUNT: usize = 26;
+    pub const MIN: [i32; PARAM_COUNT] =
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -3000, 0];
+    pub const MAX: [i32; PARAM_COUNT] = [
+        6000, 3, 1, 1, 768, 6000, 1000, 6000, 6000, 6000, 6000, 6000, 6000, 1, 6000, 3, 6000,
+        6000, 6000, 6000, 6000, 60000, 6000, 6000, 3000, 6000,
+    ];
+    pub const DEFAULTS: [i32; PARAM_COUNT] = [
+        6000, 1, 1, 0, 192, 3000, 500, 6000, 3000, 0, 0, 0, 0, 1, 3000, 0, 6000, 0, 0, 0, 0,
+        60000, 6000, 6000, 0, 6000,
+    ];
+    pub const PARAM_NAMES: [&str; PARAM_COUNT] = [
+        "Send", "Delay type", "Tempo sync", "Keep pitch", "Time", "Time R / pan", "Time smoothing",
+        "Stereo spread", "Mod rate", "Mod amount", "Cutoff mod", "Diffusion", "Diffusion spread",
+        "Saturation type", "Feedback", "Filter mode", "Cutoff", "Resonance", "Distortion", "Hardness",
+        "Symmetry", "Rate reduce", "Bit reduce", "Wet", "Colour", "Dry",
+    ];
+
+    /// FL's raw controls.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub v: [i32; PARAM_COUNT],
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { v: DEFAULTS }
+        }
+    }
+
+    /// `delay3EngineValue`: 0..1, except controls 2, 3 and 13, which go through raw.
+    pub fn engine_value(control: i32, raw: i32) -> f32 {
+        if control == 2 || control == 3 || control == 13 {
+            return raw as f32;
+        }
+        if !(0..PARAM_COUNT as i32).contains(&control) {
+            return 0.0;
+        }
+        let k = control as usize;
+        let u = (raw - MIN[k]) as f64 * (1.0 / (MAX[k] - MIN[k]) as f64);
+        u.clamp(0.0, 1.0) as f32
+    }
+
+    /// `delay3ToParams` (the raw control is clamped first).
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..PARAM_COUNT {
+            params[k] = (state.v[k].clamp(MIN[k], MAX[k]) - MIN[k]) as f32
+                / (MAX[k] - MIN[k]) as f32;
+        }
+    }
+
+    pub fn from_params(params: &[f32]) -> State {
+        let mut state = State::default();
+        for (k, slot) in state.v.iter_mut().enumerate() {
+            *slot = super::delay2::raw_of(
+                params.get(k).copied().unwrap_or(0.0),
+                MIN[k],
+                MAX[k],
+            );
+        }
+        state
+    }
+
+    /// `delay3ParamName` ("" outside the controls).
+    pub fn param_name(param: i32) -> &'static str {
+        if (0..PARAM_COUNT as i32).contains(&param) {
+            PARAM_NAMES[param as usize]
+        } else {
+            ""
+        }
+    }
+
+    /// `delay3ParamText` (the bpm argument is unused).
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param < 0 || param >= PARAM_COUNT as i32 {
+            return String::new();
+        }
+        let raw = super::delay2::raw_of(v, MIN[param as usize], MAX[param as usize]);
+        let u = engine_value(param, raw) as f64;
+        match param {
+            1 => match raw {
+                0 => "Fake stereo".to_string(),
+                1 => "True stereo".to_string(),
+                2 => "Ping pong".to_string(),
+                _ => "Off".to_string(),
+            },
+            2 | 3 => if raw != 0 { "On" } else { "Off" }.to_string(),
+            4 => {
+                let x = u * 0.94 + 0.06;
+                let ms = ((x * x * x - 0.000216) * 1.000_216_046_666_079_9 * 0.999 + 0.001)
+                    * 1000.0;
+                let n = (767.0 * u + 0.5) as i32 + 1;
+                format!("{}:{:02} ({:.0} ms unsynced)", n / 48, n % 48, ms)
+            }
+            13 => if raw != 0 { "Saturate" } else { "Limit" }.to_string(),
+            15 => match raw {
+                0 => "Low pass".to_string(),
+                1 => "High pass".to_string(),
+                2 => "Band pass".to_string(),
+                _ => "Off".to_string(),
+            },
+            24 => format!("{:.0}%", u * 200.0 - 100.0),
+            _ => format!("{:.0}%", u * 100.0),
+        }
+    }
+}
+
+/// Stereo Shaper texts and control mapping
+/// (`src/core/StereoFx.h` / `StereoFx.cpp` `namespace stereofx`, param-text half only;
+/// the engine and state parsing are not ported here).
+pub mod stereo_shaper {
+    pub const PARAM_COUNT: usize = 8;
+    pub const MATRIX_RANGE: (i32, i32) = (-25600, 25600);
+    pub const DELAY_RANGE: (i32, i32) = (-4096, 4096);
+
+    /// FL's raw controls (a new instance).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub v: [i32; PARAM_COUNT],
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { v: [0, 12800, 12800, 0, 0, 0, 0, 0] }
+        }
+    }
+
+    /// `toUnit`: clamp to the range, then divide.
+    pub fn to_unit(raw: i32, lo: i32, hi: i32) -> f32 {
+        (raw.clamp(lo, hi) - lo) as f32 / (hi - lo) as f32
+    }
+
+    /// `fromUnit`: clamp 0..1, scale, round.
+    pub fn from_unit(v: f32, lo: i32, hi: i32) -> i32 {
+        lo + ((v as f64).clamp(0.0, 1.0) * (hi - lo) as f64).round() as i32
+    }
+
+    /// The knob law of the matrix gains: |g| = (3^|x| − 1)/2, exactly 1 at |x| = 1, with x's sign.
+    pub fn matrix_gain(raw: i32) -> f32 {
+        let x = (raw as f64 * 7.8125e-05) as f32;
+        let a = x.abs();
+        let g = if a != 1.0 {
+            let ln3 = (3.0f64).ln() as f32;
+            ((((a * ln3) as f64).exp() - 1.0) * 0.5f32 as f64) as f32
+        } else {
+            a
+        };
+        let s = if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
+        g * s
+    }
+
+    /// The shared delay knob law: time in units of 10 µs, (1001^x − 1)·50.
+    pub fn delay_units(x: f64) -> f32 {
+        let xf = x as f32;
+        let e = (((xf as f64) * 1001.0f64.ln()).exp() - 1.0) as f32;
+        (e as f64 * 50.0) as f32
+    }
+
+    /// `shaperDelayUnits`.
+    pub fn shaper_delay_units(raw: i32) -> f32 {
+        delay_units(raw.abs() as f64 * 0.000_244_140_625)
+    }
+
+    /// `shaperPhaseHz`: all-pass frequency, 22 kHz … 10 Hz.
+    pub fn shaper_phase_hz(raw: i32) -> f32 {
+        let x = (1.0 - raw.abs() as f64 * 0.000_244_140_625) as f32;
+        let e = (((x as f64) * 5001.0f64.ln()).exp() - 1.0) as f32;
+        (e as f64 * 4.398 + 10.0) as f32
+    }
+
+    /// `stereoShaperToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..4 {
+            params[k] = to_unit(state.v[k], MATRIX_RANGE.0, MATRIX_RANGE.1);
+        }
+        for k in 4..6 {
+            params[k] = to_unit(state.v[k], DELAY_RANGE.0, DELAY_RANGE.1);
+        }
+        params[6] = if state.v[7] > 0 { 1.0 } else { 0.0 };
+        params[7] = 0.0;
+    }
+
+    /// `stereoShaperFromParams` (the send control has no slot parameter).
+    pub fn from_params(params: &[f32]) -> State {
+        let get = |k: usize| params.get(k).copied().unwrap_or(0.0);
+        let mut v = [0; PARAM_COUNT];
+        for (k, slot) in v.iter_mut().take(4).enumerate() {
+            *slot = from_unit(get(k), MATRIX_RANGE.0, MATRIX_RANGE.1);
+        }
+        for k in 4..6 {
+            v[k] = from_unit(get(k), DELAY_RANGE.0, DELAY_RANGE.1);
+        }
+        v[7] = if get(6) >= 0.5 { 1 } else { 0 };
+        State { v }
+    }
+
+    /// `stereoShaperParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let s = from_params(&[v; PARAM_COUNT]);
+        match param {
+            0..=3 => {
+                let raw = s.v[param as usize];
+                format!("{}%", (matrix_gain(raw) * 100.0).round() as i32)
+            }
+            4 => {
+                if s.v[4] == 0 {
+                    "off".to_string()
+                } else {
+                    format!(
+                        "{} {:.1} ms",
+                        if s.v[4] > 0 { "R" } else { "L" },
+                        shaper_delay_units(s.v[4]) / 100.0
+                    )
+                }
+            }
+            5 => {
+                if s.v[5] == 0 {
+                    "off".to_string()
+                } else {
+                    format!(
+                        "{} {:.0} Hz",
+                        if s.v[5] > 0 { "R" } else { "L" },
+                        shaper_phase_hz(s.v[5])
+                    )
+                }
+            }
+            6 => if s.v[7] != 0 { "post" } else { "pre" }.to_string(),
+            7 => if v >= 0.5 { "difference" } else { "output" }.to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Stereo Enhancer texts and control mapping
+/// (`src/core/StereoFx.h` / `StereoFx.cpp` `namespace stereofx`, param-text half only;
+/// the engine and state parsing are not ported here).
+pub mod stereo_enhancer {
+    use super::stereo_shaper::{delay_units, from_unit, to_unit};
+
+    pub const PARAM_COUNT: usize = 6;
+
+    /// FL's raw controls (a new instance).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub pan: i32,
+        pub volume: i32,
+        pub separation: i32,
+        pub delay: i32,
+        pub post: i32,
+        pub invert: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { pan: 0, volume: 256, separation: 0, delay: 0, post: 1, invert: 0 }
+        }
+    }
+
+    /// `stereoEnhancerToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        params[0] = to_unit(state.pan, -128, 128);
+        params[1] = to_unit(state.volume, 0, 320);
+        params[2] = to_unit(state.separation, -96, 96);
+        params[3] = to_unit(state.delay, -512, 512);
+        params[4] = if state.post > 0 { 1.0 } else { 0.0 };
+        params[5] = to_unit(state.invert, 0, 2);
+    }
+
+    /// `stereoEnhancerFromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let get = |k: usize| params.get(k).copied().unwrap_or(0.0);
+        State {
+            pan: from_unit(get(0), -128, 128),
+            volume: from_unit(get(1), 0, 320),
+            separation: from_unit(get(2), -96, 96),
+            delay: from_unit(get(3), -512, 512),
+            post: if get(4) >= 0.5 { 1 } else { 0 },
+            invert: from_unit(get(5), 0, 2),
+        }
+    }
+
+    /// The volume knob law: L11 at `raw / 256`, exactly 1 at the top.
+    pub fn enhancer_volume(raw: i32) -> f32 {
+        let x = raw as f32 * 0.003_906_25f32;
+        if x == 1.0 {
+            1.0
+        } else {
+            ((((x * 2.397_895_34f32) as f64).exp() - 1.0) * 0.1f32 as f64) as f32
+        }
+    }
+
+    /// `enhancerDelayUnits`.
+    pub fn enhancer_delay_units(raw: i32) -> f32 {
+        delay_units(raw.abs() as f64 * 0.001_953_125)
+    }
+
+    /// `stereoEnhancerParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let s = from_params(&[v; PARAM_COUNT]);
+        match param {
+            0 => format!(
+                "{}% {}",
+                s.pan.abs() * 100 / 128,
+                if s.pan < 0 { "L" } else if s.pan > 0 { "R" } else { "" }
+            ),
+            1 => format!(
+                "{:.1} dB",
+                20.0 * (enhancer_volume(s.volume).max(1e-9f32) as f64).log10()
+            ),
+            2 => format!("{}%", s.separation * 100 / 96),
+            3 => {
+                if s.delay == 0 {
+                    "off".to_string()
+                } else {
+                    format!(
+                        "{} {:.1} ms",
+                        if s.delay > 0 { "R" } else { "L" },
+                        enhancer_delay_units(s.delay) / 100.0
+                    )
+                }
+            }
+            4 => if s.post != 0 { "post" } else { "pre" }.to_string(),
+            5 => match s.invert {
+                1 => "invert L".to_string(),
+                2 => "invert R".to_string(),
+                _ => "none".to_string(),
+            },
+            _ => String::new(),
+        }
+    }
+}
+
+/// Transient Processor texts and control mapping
+/// (`src/core/StereoFx.h` / `StereoFx.cpp` `namespace stereofx`, param-text half only;
+/// the engine and state parsing are not ported here).
+pub mod transient_processor {
+    use super::stereo_shaper::{from_unit, to_unit};
+
+    pub const PARAM_COUNT: usize = 9;
+    pub const MAX: [i32; PARAM_COUNT] = [160, 160, 160, 160, 2, 2, 160, 160, 1];
+
+    /// FL's raw controls (a new instance).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub attack: i32,
+        pub drive: i32,
+        pub release: i32,
+        pub gain: i32,
+        pub attack_shape: i32,
+        pub release_shape: i32,
+        pub split: i32,
+        pub balance: i32,
+        pub on: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State {
+                attack: 80,
+                drive: 0,
+                release: 80,
+                gain: 80,
+                attack_shape: 1,
+                release_shape: 1,
+                split: 80,
+                balance: 80,
+                on: 1,
+            }
+        }
+    }
+
+    impl State {
+        pub fn raw(&self) -> [i32; PARAM_COUNT] {
+            [
+                self.attack,
+                self.drive,
+                self.release,
+                self.gain,
+                self.attack_shape,
+                self.release_shape,
+                self.split,
+                self.balance,
+                self.on,
+            ]
+        }
+    }
+
+    /// `transientProcessorToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for (k, raw) in state.raw().into_iter().enumerate() {
+            params[k] = to_unit(raw, 0, MAX[k]);
+        }
+    }
+
+    /// `transientProcessorFromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let raw = |k: usize| from_unit(params.get(k).copied().unwrap_or(0.0), 0, MAX[k]);
+        State {
+            attack: raw(0),
+            drive: raw(1),
+            release: raw(2),
+            gain: raw(3),
+            attack_shape: raw(4),
+            release_shape: raw(5),
+            split: raw(6),
+            balance: raw(7),
+            on: raw(8),
+        }
+    }
+
+    /// `transientProcessorParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param < 0 || param > 8 {
+            return String::new();
+        }
+        let k = param as usize;
+        let raw = from_unit(v, 0, MAX[k]);
+        let x = (raw as f64 / MAX[k] as f64) as f32 as f64;
+        match param {
+            0 | 2 => format!("{:.1}%", x * 200.0 - 100.0),
+            1 => format!("{:.1} %", x * 100.0),
+            3 => format!("{:.1} dB", (x - 0.5) * 18.0),
+            4 | 5 => match raw {
+                0 => "Sharp".to_string(),
+                1 => "Mid".to_string(),
+                _ => "Slow".to_string(),
+            },
+            6 => format!("{:.1} Hz", x * x * 995.0 + 5.0),
+            7 => {
+                let dry = (2.0 * (1.0 - x)).min(1.0);
+                let wet = (2.0 * x).min(1.0);
+                format!("{}% Dry/{}% Wet", (dry * 100.0) as i32, (wet * 100.0) as i32)
+            }
+            8 => if raw != 0 { "on" } else { "off" }.to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// Spreader texts and control mapping
+/// (`src/core/StereoFx.h` / `StereoFx.cpp` `namespace stereofx`, param-text half only;
+/// the engine and state parsing are not ported here).
+pub mod spreader {
+    use super::stereo_shaper::{from_unit, to_unit};
+
+    pub const PARAM_COUNT: usize = 5;
+    pub const LO: [i32; PARAM_COUNT] = [0, -10000, 1000, 0, 0];
+    pub const HI: [i32; PARAM_COUNT] = [10000, 10000, 1000000, 1, 1];
+
+    /// FL's raw controls (a new instance).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub width: i32,
+        pub separation: i32,
+        pub low_bypass: i32,
+        pub mono_bass: i32,
+        pub enable: i32,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { width: 5000, separation: 0, low_bypass: 10990, mono_bass: 0, enable: 1 }
+        }
+    }
+
+    impl State {
+        pub fn raw(&self) -> [i32; PARAM_COUNT] {
+            [self.width, self.separation, self.low_bypass, self.mono_bass, self.enable]
+        }
+    }
+
+    /// FL's normalised control value (double, clamped).
+    pub fn spreader_unit(raw: i32, i: usize) -> f64 {
+        ((raw - LO[i]) as f64 * (1.0 / (HI[i] - LO[i]) as f64)).clamp(0.0, 1.0)
+    }
+
+    /// The low-bypass control in Hz: 0…500 Hz over the first half, 500 Hz…10 kHz over the second, at least 10 Hz.
+    pub fn spreader_low_hz(unit: f32) -> f32 {
+        let mut x = unit as f64;
+        let (mut lo, mut hi) = (0.0, 1000.0);
+        if !(0.5 >= x) {
+            x = (x - 0.5) * 2.0;
+            lo = 500.0;
+            hi = 10000.0;
+        }
+        let v = if x > 0.0 { x.ln().exp() } else { 0.0 };
+        let hz = (lo + (hi - lo) * v) as f32;
+        if hz.is_nan() || hz < 10.0 { 10.0 } else { hz }
+    }
+
+    /// `spreaderToParams`.
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for (k, raw) in state.raw().into_iter().enumerate() {
+            params[k] = to_unit(raw, LO[k], HI[k]);
+        }
+    }
+
+    /// `spreaderFromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let raw = |k: usize| from_unit(params.get(k).copied().unwrap_or(0.0), LO[k], HI[k]);
+        State {
+            width: raw(0),
+            separation: raw(1),
+            low_bypass: raw(2),
+            mono_bass: raw(3),
+            enable: raw(4),
+        }
+    }
+
+    /// `spreaderParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param < 0 || param > 4 {
+            return String::new();
+        }
+        let k = param as usize;
+        let raw = from_unit(v, LO[k], HI[k]);
+        match param {
+            0 | 1 => format!("{:.0}%", raw as f64 / 100.0),
+            2 => format!("{:.0} Hz", spreader_low_hz(spreader_unit(raw, 2) as f32) as f64),
+            _ => if raw != 0 { "on" } else { "off" }.to_string(),
+        }
+    }
+}
+
+/// Facet EQ texts and value laws
+/// (`src/core/FacetEq.h` / `FacetEq.cpp` `namespace facet`, param-text half only; the
+/// engine and state parsing are not ported here).
+pub mod facet {
+    pub const BANDS: i32 = 8;
+    pub const FIELDS_PER_BAND: i32 = 5;
+    pub const OUTPUT_PARAM: i32 = 40;
+    pub const SCALE_PARAM: i32 = 41;
+    pub const RANGE_PARAM0: i32 = 42;
+    pub const THRESHOLD_PARAM0: i32 = 50;
+    pub const ATTACK_PARAM: i32 = 58;
+    pub const RELEASE_PARAM: i32 = 59;
+    pub const PHASE_PARAM: i32 = 60;
+    pub const SOLO_PARAM: i32 = 61;
+    pub const DETECTOR_PARAM: i32 = 62;
+    pub const ANALYZER_PARAM: i32 = 63;
+    pub const POWER_PARAM0: i32 = 64;
+    pub const PLACEMENT_PARAM0: i32 = 72;
+    pub const AUTO_GAIN_PARAM: i32 = 80;
+    pub const INVERT_PARAM: i32 = 81;
+    pub const PAN_PARAM: i32 = 82;
+    pub const PAN_MODE_PARAM: i32 = 83;
+    pub const SPEC_RANGE_PARAM: i32 = 84;
+    pub const SPEC_SPEED_PARAM: i32 = 85;
+    pub const SPEC_TILT_PARAM: i32 = 86;
+    pub const DISPLAY_RANGE_PARAM: i32 = 87;
+    pub const CHARACTER_PARAM: i32 = 88;
+    pub const RESOLUTION_PARAM: i32 = 89;
+    pub const SPECTRAL_PARAM0: i32 = 90;
+    pub const DENSITY_PARAM0: i32 = 98;
+    pub const SPECTRAL_TILT_PARAM0: i32 = 106;
+    pub const LISTEN_PARAM: i32 = 114;
+    pub const TARGET_LEVEL_PARAM: i32 = 115;
+    pub const CUT_LAW_PARAM: i32 = 116;
+    pub const PARAM_COUNT: i32 = 117;
+
+    pub const SHAPE_NAMES: [&str; 11] = [
+        "Off", "Bell", "Low Shelf", "High Shelf", "Low Cut", "High Cut", "Notch", "Band Pass",
+        "Tilt Shelf", "Flat Tilt", "All Pass",
+    ];
+    pub const SLOPES: [i32; 9] = [6, 12, 18, 24, 30, 36, 48, 72, 96];
+    pub const PHASE_NAMES: [&str; 3] = ["Zero Latency", "Natural Phase", "Linear Phase"];
+    pub const PLACEMENT_NAMES: [&str; 5] = ["Stereo", "Left", "Right", "Mid", "Side"];
+    pub const RESOLUTION_NAMES: [&str; 5] = ["Low", "Medium", "High", "Very High", "Maximum"];
+    pub const CHARACTER_NAMES: [&str; 3] = ["Clean", "Subtle", "Warm"];
+    pub const ANALYZER_NAMES: [&str; 4] = ["Off", "Pre", "Post", "Pre + Post"];
+    pub const SPEED_NAMES: [&str; 5] = ["Very slow", "Slow", "Medium", "Fast", "Very fast"];
+
+    /// The band parameter index (`param`).
+    pub fn param(band: i32, field: i32) -> i32 {
+        band * FIELDS_PER_BAND + field
+    }
+
+    /// The shape index 0…10 (`shape`).
+    pub fn shape_index(v: f32) -> usize {
+        let k = (v * 16.0).round().clamp(0.0, 16.0) as i32;
+        if k % 2 == 0 {
+            return (k / 2) as usize;
+        }
+        if k == 1 && (v - 1.0 / 16.0).abs() < 0.02 {
+            return 9;
+        }
+        if k == 3 && (v - 3.0 / 16.0).abs() < 0.02 {
+            return 10;
+        }
+        (v * 8.0).round().clamp(0.0, 8.0) as usize
+    }
+
+    pub fn shape_name(v: f32) -> &'static str {
+        SHAPE_NAMES[shape_index(v)]
+    }
+
+    pub fn hz(v: f32) -> f64 {
+        10.0 * 3000.0f64.powf(v.clamp(0.0, 1.0) as f64)
+    }
+
+    pub fn gain_db(v: f32) -> f64 {
+        (v as f64 - 0.5) * 60.0
+    }
+
+    pub fn q(v: f32) -> f64 {
+        0.025 * 1600.0f64.powf(v.clamp(0.0, 1.0) as f64)
+    }
+
+    pub fn slope_db(v: f32) -> i32 {
+        SLOPES[(v * 8.0).round().clamp(0.0, 8.0) as usize]
+    }
+
+    pub fn output_db(v: f32) -> f64 {
+        (v as f64 - 0.5) * 48.0
+    }
+
+    pub fn gain_scale(v: f32) -> f64 {
+        v as f64 * 2.0
+    }
+
+    pub fn range_db(v: f32) -> f64 {
+        (v.clamp(0.0, 1.0) as f64 - 0.5) * 60.0
+    }
+
+    pub fn threshold_db(v: f32) -> f64 {
+        -80.0 + 80.0 * v.clamp(0.0, 1.0) as f64
+    }
+
+    pub fn attack_ms(v: f32) -> f64 {
+        0.25 * 200.0f64.powf(v.clamp(0.0, 1.0) as f64)
+    }
+
+    pub fn release_ms(v: f32) -> f64 {
+        20.0 * 200.0f64.powf(v.clamp(0.0, 1.0) as f64)
+    }
+
+    pub fn phase_name(v: f32) -> &'static str {
+        PHASE_NAMES[((v * 2.0).round() as i32).clamp(0, 2) as usize]
+    }
+
+    pub fn solo_band(v: f32) -> i32 {
+        ((v * BANDS as f32).round() as i32).clamp(0, BANDS) - 1
+    }
+
+    pub fn placement_name(v: f32) -> &'static str {
+        PLACEMENT_NAMES[((v * 4.0).round() as i32).clamp(0, 4) as usize]
+    }
+
+    pub fn pan_amount(v: f32) -> f64 {
+        (v as f64 * 2.0 - 1.0).clamp(-1.0, 1.0)
+    }
+
+    pub fn analyzer_range_db(v: f32) -> f64 {
+        60.0 + 30.0 * ((v * 2.0).round() as i32).clamp(0, 2) as f64
+    }
+
+    pub fn analyzer_speed(v: f32) -> i32 {
+        ((v * 4.0).round() as i32).clamp(0, 4)
+    }
+
+    pub fn analyzer_tilt_db(v: f32) -> f64 {
+        1.5 * ((v * 4.0).round() as i32).clamp(0, 4) as f64
+    }
+
+    pub fn display_range_db(v: f32) -> f64 {
+        [3.0, 6.0, 12.0, 30.0][((v * 3.0).round() as i32).clamp(0, 3) as usize]
+    }
+
+    pub fn character_name(v: f32) -> &'static str {
+        CHARACTER_NAMES[((v * 2.0).round() as i32).clamp(0, 2) as usize]
+    }
+
+    pub fn resolution_name(v: f32) -> &'static str {
+        RESOLUTION_NAMES[((v.clamp(0.0, 1.0) * 4.0).round() as i32).clamp(0, 4) as usize]
+    }
+
+    pub fn listen_name(v: f32) -> &'static str {
+        if v < 0.25 { "EQ" } else if v < 0.75 { "Source" } else { "Target" }
+    }
+
+    pub fn density(v: f32) -> f64 {
+        (v as f64).clamp(0.0, 1.0)
+    }
+
+    /// `paramText`.
+    pub fn param_text(p: i32, v: f32) -> String {
+        if p == OUTPUT_PARAM {
+            return format!("{:+.2} dB", output_db(v));
+        }
+        if p == SCALE_PARAM {
+            return format!("{:.0}%", gain_scale(v) * 100.0);
+        }
+        if (RANGE_PARAM0..RANGE_PARAM0 + BANDS).contains(&p) {
+            return format!("{:+.2} dB", range_db(v));
+        }
+        if (THRESHOLD_PARAM0..THRESHOLD_PARAM0 + BANDS).contains(&p) {
+            return format!("{:.1} dB", threshold_db(v));
+        }
+        if p == ATTACK_PARAM {
+            let ms = attack_ms(v);
+            return if ms < 10.0 {
+                format!("{ms:.2} ms")
+            } else {
+                format!("{ms:.1} ms")
+            };
+        }
+        if p == RELEASE_PARAM {
+            let ms = release_ms(v);
+            return if ms < 1000.0 {
+                format!("{ms:.0} ms")
+            } else {
+                format!("{:.2} s", ms / 1000.0)
+            };
+        }
+        if p == PHASE_PARAM {
+            return phase_name(v).to_string();
+        }
+        if p == SOLO_PARAM {
+            let b = solo_band(v);
+            return if b < 0 { "Off".to_string() } else { format!("Band {}", b + 1) };
+        }
+        if p == DETECTOR_PARAM {
+            return if v >= 0.5 { "Sidechain" } else { "Input" }.to_string();
+        }
+        if p == ANALYZER_PARAM {
+            return ANALYZER_NAMES[((v * 3.0).round() as i32).clamp(0, 3) as usize].to_string();
+        }
+        if (POWER_PARAM0..POWER_PARAM0 + BANDS).contains(&p) {
+            return if v >= 0.5 { "Off" } else { "On" }.to_string();
+        }
+        if (PLACEMENT_PARAM0..PLACEMENT_PARAM0 + BANDS).contains(&p) {
+            return placement_name(v).to_string();
+        }
+        if p == AUTO_GAIN_PARAM {
+            return if v >= 0.5 { "On" } else { "Off" }.to_string();
+        }
+        if p == INVERT_PARAM {
+            return if v >= 0.5 { "Inverted" } else { "Normal" }.to_string();
+        }
+        if p == PAN_PARAM {
+            let a = pan_amount(v);
+            return if a.abs() < 0.005 {
+                "Centre".to_string()
+            } else {
+                format!("{} {:.0}%", if a < 0.0 { "L" } else { "R" }, a.abs() * 100.0)
+            };
+        }
+        if p == PAN_MODE_PARAM {
+            return if v >= 0.5 { "Mid/Side" } else { "Left/Right" }.to_string();
+        }
+        if p == SPEC_RANGE_PARAM {
+            return format!("{:.0} dB", analyzer_range_db(v));
+        }
+        if p == SPEC_SPEED_PARAM {
+            return SPEED_NAMES[analyzer_speed(v) as usize].to_string();
+        }
+        if p == SPEC_TILT_PARAM {
+            return format!("{:.1} dB/oct", analyzer_tilt_db(v));
+        }
+        if p == DISPLAY_RANGE_PARAM {
+            return format!("{:.0} dB", display_range_db(v));
+        }
+        if p == CHARACTER_PARAM {
+            return character_name(v).to_string();
+        }
+        if p == RESOLUTION_PARAM {
+            return resolution_name(v).to_string();
+        }
+        if (SPECTRAL_PARAM0..SPECTRAL_PARAM0 + BANDS).contains(&p) {
+            return if v >= 0.5 { "Spectral" } else { "Off" }.to_string();
+        }
+        if (DENSITY_PARAM0..DENSITY_PARAM0 + BANDS).contains(&p) {
+            return format!("{:.0}%", density(v) * 100.0);
+        }
+        if (SPECTRAL_TILT_PARAM0..SPECTRAL_TILT_PARAM0 + BANDS).contains(&p) {
+            return if v >= 0.5 { "On" } else { "Off" }.to_string();
+        }
+        if p == LISTEN_PARAM {
+            return listen_name(v).to_string();
+        }
+        if p == TARGET_LEVEL_PARAM {
+            return if v >= 0.5 { "Matched" } else { "As is" }.to_string();
+        }
+        if p == CUT_LAW_PARAM {
+            return if v >= 0.5 { "All sections" } else { "Top section" }.to_string();
+        }
+        match p % FIELDS_PER_BAND {
+            0 => shape_name(v).to_string(),
+            1 => {
+                let f = hz(v);
+                if f < 1000.0 {
+                    format!("{f:.1} Hz")
+                } else {
+                    format!("{:.2} kHz", f / 1000.0)
+                }
+            }
+            2 => format!("{:+.2} dB", gain_db(v)),
+            3 => format!("{:.3}", q(v)),
+            _ => format!("{} dB/oct", slope_db(v)),
+        }
+    }
+}
+
+/// Apex Limiter texts and value laws
+/// (`src/core/ApexLimiter.h` / `ApexLimiter.cpp` `namespace apex`, param-text half only;
+/// the limiter engine is not ported here).
+pub mod apex {
+    pub const PARAM_COUNT: i32 = 24;
+    pub const P_GAIN: i32 = 0;
+    pub const P_CEILING: i32 = 1;
+    pub const P_LOOKAHEAD: i32 = 2;
+    pub const P_RELEASE: i32 = 3;
+    pub const P_STYLE: i32 = 4;
+    pub const P_TRUE_PEAK: i32 = 5;
+    pub const P_LINK: i32 = 6;
+    pub const P_ATTACK: i32 = 7;
+    pub const P_LINK_RELEASE: i32 = 8;
+    pub const P_DITHER: i32 = 9;
+    pub const P_SHAPING: i32 = 10;
+    pub const P_UNITY: i32 = 11;
+    pub const P_AUDITION: i32 = 12;
+    pub const P_DC_FILTER: i32 = 13;
+    pub const P_METER_SCALE: i32 = 14;
+    pub const P_OVERSAMPLING: i32 = 15;
+    pub const P_PEAK_METER: i32 = 16;
+    pub const P_DISPLAY_MODE: i32 = 17;
+    pub const P_LOUDNESS_RESET: i32 = 18;
+    pub const P_SIDECHAIN: i32 = 19;
+    pub const P_LOUDNESS_SHOWN: i32 = 20;
+    pub const P_LOUDNESS_TARGET: i32 = 21;
+    pub const P_LEVEL_THRESHOLD: i32 = 22;
+    pub const P_LEVEL_ATTACK: i32 = 23;
+    pub const MAX_LOOKAHEAD_MS: f64 = 5.0;
+    pub const STYLE_NAMES: [&str; 8] =
+        ["Clean", "Glue", "Punch", "Dynamic", "Dense", "Loud", "Bus", "Safe"];
+    pub const DISPLAY_NAMES: [&str; 5] = ["Fast", "Slow", "Slow down", "Infinite", "Off"];
+    pub const SHAPING_NAMES: [&str; 4] = ["None", "Basic", "Optimized", "Weighted"];
+    pub const METER_SCALE_NAMES: [&str; 6] =
+        ["-16 dB", "-32 dB", "-48 dB", "K-12", "K-14", "K-20"];
+
+    pub fn gain_db(v: f32) -> f64 {
+        v.clamp(0.0, 1.0) as f64 * 30.0
+    }
+
+    pub fn ceiling_db(v: f32) -> f64 {
+        (v.clamp(0.0, 1.0) as f64 - 1.0) * 30.0
+    }
+
+    pub fn lookahead_ms(v: f32) -> f64 {
+        v.clamp(0.0, 1.0) as f64 * MAX_LOOKAHEAD_MS
+    }
+
+    pub fn release_ms(v: f32) -> f64 {
+        1000.0f64.powf(v.clamp(0.0, 1.0) as f64)
+    }
+
+    pub fn release_value(ms: f64) -> f32 {
+        (ms.ln() / 1000.0f64.ln()).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn style_name(v: f32) -> &'static str {
+        STYLE_NAMES[((v * 7.0).round() as i32).clamp(0, 7) as usize]
+    }
+
+    pub fn attack_ms(v: f32) -> f64 {
+        let x = v.clamp(0.0, 1.0) as f64;
+        10000.0 * x * x * x * x
+    }
+
+    pub fn level_threshold_db(v: f32) -> f64 {
+        -36.0 * v.clamp(0.0, 1.0) as f64
+    }
+
+    pub fn level_attack_ms(v: f32) -> f64 {
+        0.1 * 1000.0f64.powf(v.clamp(0.0, 1.0) as f64)
+    }
+
+    pub fn dither_bits(v: f32) -> i32 {
+        [0, 16, 18, 20, 22, 24][((v * 5.0).round() as i32).clamp(0, 5) as usize]
+    }
+
+    pub fn noise_shaping(v: f32) -> i32 {
+        ((v * 3.0).round() as i32).clamp(0, 3)
+    }
+
+    pub fn meter_scale(v: f32) -> i32 {
+        ((v * 5.0).round() as i32).clamp(0, 5)
+    }
+
+    pub fn oversampling_factor(v: f32) -> i32 {
+        1 << ((v * 3.0).round() as i32).clamp(0, 3)
+    }
+
+    pub fn display_mode(v: f32) -> i32 {
+        ((v * 4.0).round() as i32).clamp(0, 4)
+    }
+
+    pub fn loudness_target(v: f32) -> f64 {
+        [-23.0, -18.0, -16.0, -14.0, -11.0, -9.0]
+            [((v * 5.0).round() as i32).clamp(0, 5) as usize]
+    }
+
+    /// `paramText`.
+    pub fn param_text(p: i32, v: f32) -> String {
+        match p {
+            P_GAIN => format!("+{:.1} dB", gain_db(v)),
+            P_CEILING => format!("{:.1} dB", ceiling_db(v)),
+            P_LOOKAHEAD => format!("{:.2} ms", lookahead_ms(v)),
+            P_RELEASE => {
+                let ms = release_ms(v);
+                if ms >= 999.5 {
+                    format!("{:.2} s", ms / 1000.0)
+                } else if ms < 100.0 {
+                    format!("{ms:.1} ms")
+                } else {
+                    format!("{ms:.0} ms")
+                }
+            }
+            P_STYLE => style_name(v).to_string(),
+            P_TRUE_PEAK | P_UNITY | P_AUDITION | P_DC_FILTER | P_SIDECHAIN | P_LOUDNESS_SHOWN => {
+                if v >= 0.5 { "On" } else { "Off" }.to_string()
+            }
+            P_OVERSAMPLING => {
+                let f = oversampling_factor(v);
+                if f == 1 { "Off".to_string() } else { format!("{f}x") }
+            }
+            P_PEAK_METER => if v >= 0.5 { "True peak" } else { "Sample peak" }.to_string(),
+            P_DISPLAY_MODE => DISPLAY_NAMES[display_mode(v) as usize].to_string(),
+            P_LOUDNESS_RESET => "Reset".to_string(),
+            P_LOUDNESS_TARGET => format!("{:.0} LUFS", loudness_target(v)),
+            P_LEVEL_THRESHOLD => {
+                let db = level_threshold_db(v);
+                if db > -0.05 { "Off".to_string() } else { format!("{db:.1} dB") }
+            }
+            P_LEVEL_ATTACK => {
+                let ms = level_attack_ms(v);
+                if ms < 10.0 { format!("{ms:.2} ms") } else { format!("{ms:.1} ms") }
+            }
+            P_ATTACK => {
+                let ms = attack_ms(v);
+                if ms < 0.05 {
+                    "0 ms".to_string()
+                } else if ms < 10.0 {
+                    format!("{ms:.2} ms")
+                } else if ms < 1000.0 {
+                    format!("{ms:.0} ms")
+                } else {
+                    format!("{:.2} s", ms / 1000.0)
+                }
+            }
+            P_DITHER => {
+                let bits = dither_bits(v);
+                if bits == 0 { "Off".to_string() } else { format!("{bits} bits") }
+            }
+            P_SHAPING => SHAPING_NAMES[noise_shaping(v) as usize].to_string(),
+            P_METER_SCALE => METER_SCALE_NAMES[meter_scale(v) as usize].to_string(),
+            _ => format!("{:.0}%", v * 100.0),
+        }
+    }
+}
+
+/// Newtone / Newtime parameter text
+/// (`src/core/NewtoneFx.h` / `NewtoneFx.cpp` `namespace newtonefx`, param-text half only;
+/// the editors and engines are not ported here).
+pub mod newtone {
+    pub const PARAM_COUNT: usize = 1;
+
+    /// `paramText`: [0] slave to host playback, on/off; "" outside.
+    pub fn param_text(param: i32, v: f32) -> String {
+        if param == 0 {
+            if v >= 0.5 { "on" } else { "off" }.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// `toParams`: the slave switch as the slot value.
+    pub fn to_param(slave: bool) -> f32 {
+        if slave { 1.0 } else { 0.0 }
+    }
+
+    pub fn from_param(v: f32) -> bool {
+        v >= 0.5
+    }
+}
+
+/// Fruity Filter texts and control mapping
+/// (`src/core/FruityFilters.h` / `FruityFilters.cpp` `namespace flfilter`, param-text half
+/// only; the engine and state parsing are not ported here).
+pub mod fruity_filter {
+    pub const PARAM_COUNT: usize = 7;
+
+    /// FL's raw controls plus the CENTER option.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub raw: [i32; 6],
+        pub center: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            State { raw: [1024, 205, 1024, 0, 512, 0], center: false }
+        }
+    }
+
+    /// `filterToParams` (raw -> 0..1, no clamp beyond the stored range).
+    pub fn to_params(state: &State, params: &mut [f32]) {
+        for k in 0..5 {
+            params[k] = (state.raw[k].clamp(0, 1024) as f64 / 1024.0) as f32;
+        }
+        params[5] = if state.raw[5] == 1 { 1.0 } else { 0.0 };
+        params[6] = if state.center { 1.0 } else { 0.0 };
+    }
+
+    /// `filterFromParams`.
+    pub fn from_params(params: &[f32]) -> State {
+        let raw = |k: usize| {
+            ((params.get(k).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f64) * 1024.0).round() as i32
+        };
+        State {
+            raw: [
+                raw(0),
+                raw(1),
+                raw(2),
+                raw(3),
+                raw(4),
+                if params.get(5).copied().unwrap_or(0.0) >= 0.5 { 1 } else { 0 },
+            ],
+            center: params.get(6).copied().unwrap_or(0.0) >= 0.5,
+        }
+    }
+
+    /// `filterParamText`.
+    pub fn param_text(param: i32, v: f32) -> String {
+        let x = v.clamp(0.0, 1.0);
+        if param == 0 {
+            // the SVF coefficient f gives fc = fs/π · asin(f/2), shown at 44.1 kHz
+            let a = ((x as f64 * 26.0f64.ln()).exp() - 1.0) as f32;
+            let f = (a as f64 * 0.04) as f32 as f64;
+            let hz = (44100.0 / std::f64::consts::PI * (f / 2.0).min(1.0).asin()).round() as i32;
+            return format!("{hz} Hz");
+        }
+        if param == 1 || (2..=4).contains(&param) {
+            return format!("{}%", (x * 100.0).round() as i32);
+        }
+        if param == 5 || param == 6 {
+            return if x >= 0.5 { "On" } else { "Off" }.to_string();
+        }
+        String::new()
+    }
+}
+
 /// Fruity Squeeze: maximum of each raw control (`Effects.h` / `Effects.cpp` `squeezeMax`).
 pub const SQUEEZE_MAX: [f32; 12] = [
     160.0, 128.0, 32768.0, 1.0, 4.0, 65536.0, 65536.0, 1.0, 3.0, 44100.0, 44100.0, 65536.0,
@@ -1680,6 +5366,1337 @@ mod tests {
         }
         assert_eq!(raw_from_param(9, 0.5), 0);
         assert_eq!(param_from_raw(-1, 5), 0.0);
+    }
+
+    #[test]
+    fn flbasic_send_track_and_span_laws() {
+        use flbasic::*;
+        // tests/FruitySendTests105.inc:79-85 (volume at unity raw 256, Insert 2 / None)
+        assert_eq!(send_param_text(1, param_from_raw(256, 0, 320)), "+0.0 dB");
+        assert_eq!(send_param_text(3, send_track_value(2)), "Insert 2");
+        assert_eq!(send_param_text(3, 0.0), "None");
+        // tests/Left167Tests.inc:28-53 and Feat166dTests.inc:141-154: span round-trips
+        assert_eq!(save_send_span(&[send_track_value(127)]), LEGACY_SEND_SPAN);
+        assert_eq!(save_send_span(&[send_track_value(128)]), MAX_MIXER_TRACKS - 1);
+        assert_eq!(save_send_span(&[]), LEGACY_SEND_SPAN);
+        for track in 0..=LEGACY_SEND_SPAN {
+            assert_eq!(send_track(send_track_value(track)), track);
+            let saved = (send_track_value_in_span(send_track_value(track), LEGACY_SEND_SPAN) as f64
+                * 10000.0)
+                .round()
+                / 10000.0;
+            assert_eq!(send_track(rescale_send_track_value(saved as f32, LEGACY_SEND_SPAN)), track);
+        }
+        assert_eq!(send_track(send_track_value(500)), 500);
+        assert_eq!(rescale_send_track_value(0.25, MAX_MIXER_TRACKS - 1), 0.25);
+        // Pan-O-Matic volume bay (tests/tests.cpp:12359-12360): shape raw 1, volume unity
+        assert_eq!(pan_o_matic_param_text(2, param_from_raw(1, 0, 2)), "Triangle");
+        assert_eq!(pan_o_matic_param_text(1, param_from_raw(256, 0, 320)), "+0.0 dB");
+        assert_eq!(volume_gain(256), 1.0);
+        assert_eq!(volume_gain(0), 0.0);
+    }
+
+    #[test]
+    fn edison_mode_and_max_time_laws() {
+        use edison::*;
+        // tests/Edison190cdTests.inc:92-118 (fresh slot: On input, 30 min, threshold 0.02)
+        let mut params = [0.0f32; PARAM_COUNT];
+        params[RECORD_MODE] = mode_value(Mode::OnInput);
+        params[APPEND] = 1.0;
+        params[MAX_TIME] = 5.0 / 6.0;
+        params[NOISE_THRESHOLD] = DEFAULT_NOISE_THRESHOLD;
+        assert_eq!(mode_of(&params), Mode::OnInput);
+        assert_eq!(max_time_index_of(&params), 5);
+        assert_eq!(MAX_MINUTES[5], 30);
+        assert_eq!(max_frames_of(&params, 48000.0), 30 * 60 * 48000);
+        let mut forever = params;
+        forever[MAX_TIME] = 0.0;
+        assert_eq!(max_frames_of(&forever, 48000.0), 0);
+        assert_eq!(mode_name(Mode::Now), "Now");
+        assert_eq!(mode_name(Mode::OnInput), "On input");
+        assert_eq!(mode_name(Mode::Input), "Input");
+        assert_eq!(mode_name(Mode::OnPlay), "On play");
+        for mode in [Mode::Now, Mode::OnInput, Mode::Input, Mode::OnPlay] {
+            assert_eq!(mode_of_value(mode_value(mode)), mode);
+        }
+        // tests/Edison190cdTests.inc:390 (1 min at 1 kHz) and :750 (fresh max-time text)
+        let mut one_minute = params;
+        one_minute[MAX_TIME] = 1.0 / 6.0;
+        assert_eq!(max_frames_of(&one_minute, 1000.0), 60000);
+        assert_eq!(param_text(MAX_TIME as i32, params[MAX_TIME]), "30 min");
+        // tests/Edison190cdTests.inc:741-748 (open-and-record preset; rest stays fresh)
+        let mut armed = params;
+        set_open_and_record(&mut armed);
+        assert_eq!(mode_of(&armed), Mode::OnPlay);
+        assert_eq!(max_time_index_of(&armed), 3);
+        assert_eq!(MAX_MINUTES[3], 5);
+        assert!(armed[APPEND] < 0.5 && armed[SLAVE] >= 0.5);
+        for index in [MUTE_INPUT, LOOP_PLAY, NOISE_THRESHOLD, IGNORE_OWN_SELECTION] {
+            assert_eq!(armed[index], params[index], "param {index} must stay fresh");
+        }
+        // a slot saved before (5 min, the earlier default) keeps its value
+        let mut old = params;
+        old[MAX_TIME] = 3.0 / 6.0;
+        assert_eq!(max_time_index_of(&old), 3);
+    }
+
+    #[test]
+    fn effector_type_and_rate_laws() {
+        use effector::*;
+        // tests/tests.cpp:7875-7878
+        assert_eq!(type_of(8.0f32 / 11.0), 8);
+        assert_eq!(type_name(11), "Ring");
+        assert!((rate_beats(0.5, 0.0) - 0.75).abs() < 1e-9); // trunc(8*0.5 + 0.5) = 4 -> 3/4
+        assert!((rate_beats(1.0, 0.5) - 2.0).abs() < 1e-9); // 8 * (1 - 0.5)^2
+        assert_eq!(type_name(-1), "Distort");
+        assert_eq!(type_name(99), "Ring");
+        assert_eq!(rate_index(0.0), 0);
+        assert_eq!(rate_index(1.0), 8);
+        assert_eq!(mod_amount(0.0), -1.0);
+        assert_eq!(mod_amount(0.5), 0.0);
+        assert_eq!(mod_amount(1.0), 1.0);
+        assert!((mod_amount(0.3) + 0.16).abs() < 1e-6);
+        // tempo reduce at its maximum floors the period at 1e-3 beats
+        assert_eq!(rate_beats(1.0, 1.0), 1e-3);
+    }
+
+    #[test]
+    fn reeverb_settings_round_trip() {
+        use reeverb::{v1, v2};
+        // tests/tests.cpp:11467-11475 (extreme settings map back to FL's integers)
+        let settings = v2::Settings {
+            p: [3000, 5, 384, 1, 0, 200, 221, 20, 2000, -64, 160, 0, 160, 2048, 1],
+            tempo_predelay: true,
+            mid_side: false,
+        };
+        let mut params = [0.0f32; v2::PARAM_COUNT];
+        v2::to_params(&settings, &mut params);
+        assert_eq!(v2::from_params(&params), settings);
+        assert_eq!(v2::param_text(0, 0.0), "off");
+        assert_eq!(v2::param_text(5, 1.0), "20.0 s");
+        // tests/tests.cpp:11501 (Reeverb 1 texts)
+        assert_eq!(v1::param_text(5, 0.0), "Brighter");
+        assert_eq!(v1::param_text(0, 0.0), "off");
+        // Reeverb 1 raw mapping extremes
+        let mut raw_params = [0.0f32; v1::PARAM_COUNT];
+        raw_params[2] = 1.0;
+        raw_params[5] = 1.0;
+        let raw = v1::from_params(&raw_params);
+        assert_eq!(raw[2], 250);
+        assert_eq!(raw[5], 40);
+        assert_eq!(v1::param_from_raw(2, 250), 1.0);
+        assert_eq!(v1::param_from_raw(2, 0), 0.0);
+        assert_eq!(v2::Settings::default().p[0], 75);
+        assert_eq!(v2::Settings::default().p[13], 684);
+    }
+
+    #[test]
+    fn luxeverb_engine_value_and_settings() {
+        use luxeverb::*;
+        // tests/LuxeVerbTests.inc:58-72 (DLL bit patterns for the control -> engine mapping)
+        let cases: [(i32, i32, u32); 37] = [
+            (0, -600, 0xc270_0000),
+            (0, 703, 0xbf6c_19af),
+            (0, 1500, 0x4170_0000),
+            (1, 40, 0x4220_0000),
+            (1, 12996, 0x466a_6e22),
+            (1, 20000, 0x469c_4000),
+            (4, 250, 0x3e80_0000),
+            (4, 5757, 0x3f87_c9b8),
+            (4, 20000, 0x41a0_0000),
+            (5, 156, 0x3ef9_335c),
+            (5, 5000, 0x43fa_0000),
+            (6, 192, 0x407e_ffab),
+            (6, 768, 0x4180_0000),
+            (8, 35, 0x3eb3_3333),
+            (9, 32, 0x41ff_ffff),
+            (9, 100, 0x42c8_0000),
+            (16, -120, 0xc140_0000),
+            (16, 120, 0x4140_0000),
+            (17, 2989, 0x4395_7333),
+            (23, -1000, 0xbf80_0000),
+            (23, 300, 0x3e99_9998),
+            (24, -4002, 0xc220_147b),
+            (27, 50, 0x0000_0000),
+            (30, 301, 0x426f_8466),
+            (31, 10, 0x3f80_0000),
+            (31, 1000, 0x42c8_0000),
+            (34, 2970, 0x4461_7c03),
+            (35, 258, 0x4025_1eb8),
+            (36, 486, 0x3f30_adb8),
+            (36, 5000, 0x40a0_0000),
+            (37, 120, 0x3f99_9999),
+            (41, -24, 0xc1c0_0000),
+            (41, 7, 0x40e0_0000),
+            (13, 2, 0x4040_0000),
+            (28, 1, 0x4000_0000),
+            (0, -601, 0xc270_0000),
+            (49, 100, 0x0000_0000),
+        ];
+        for &(k, v, bits) in &cases {
+            assert_eq!(engine_value(k, v).to_bits(), bits, "engineValue({k}, {v})");
+        }
+        assert_eq!(engine_value(49, 100), 0.0); // out of range control: 0 (header guard)
+        // tests/LuxeVerbTests.inc:93-99 (settings round-trip and texts)
+        let mut settings = Settings::default();
+        settings.raw[0] = -600;
+        settings.raw[16] = -84;
+        settings.raw[24] = -4000;
+        settings.raw[35] = 1800;
+        settings.sync = [true, false, true, false];
+        let mut params = [0.0f32; ALL_PARAM_COUNT];
+        to_params(&settings, &mut params);
+        assert_eq!(from_params(&params), settings);
+        assert_eq!(param_text(0, 0.0), "-60.0 dB");
+        assert_eq!(param_text(13, 0.5), "freeze");
+        assert_eq!(param_text(49, 1.0), "on");
+        assert_eq!(param_text(16, 1.0), "+12.0 st");
+        // tests/Parity172bTests.inc:163-165 (Space texts and decay round-trip)
+        assert_eq!(param_text((SPACE_FIRST + sp::SPACE as usize) as i32, 0.5), "2.50 s");
+        assert_eq!(param_text((SPACE_FIRST + sp::STYLE as usize) as i32, 1.0), "Plate");
+        assert!((sp::decay_seconds(sp::decay_value(4.0)) - 4.0).abs() < 1e-6);
+        assert_eq!(Settings::default().raw[0], 746);
+        assert_eq!(sp::DEFAULTS[sp::SPACE as usize], 0.5);
+    }
+
+    #[test]
+    fn fastdist_state_mapping_and_gains() {
+        use fastdist::*;
+        // tests/tests.cpp:14343-14351 (an imported FL state becomes these controls/params)
+        let state = State { pre: 192, threshold: 4, ty: 1, mix: 77, post: 97 };
+        let mut params = [0.0f32; PARAM_COUNT];
+        to_params(&state, &mut params);
+        assert_eq!(from_params(&params), state);
+        assert_eq!(params, [1.0, 1.0 / 3.0, 1.0, 0.601_562_5, 0.757_812_5]);
+        assert_eq!(param_name(0), "Pre amp");
+        assert_eq!(param_name(4), "Post gain");
+        assert_eq!(param_name(5), "");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(level_law(1.0), 1.0);
+        assert_eq!(level_law(0.0), 0.0);
+        // default instance: gains at unity dry-off (oracle dump of fastdistfx::gains)
+        assert_eq!(gains(&State::default()), Gains { dry: 0.0, wet: 1.0, drive: 1.0 });
+        let g = gains(&state);
+        assert!((g.dry - 0.638_079_1).abs() < 1e-6, "dry={}", g.dry);
+        assert!((g.wet - 0.166_546_17).abs() < 1e-6, "wet={}", g.wet);
+        assert!((g.drive - 3.548_287_6).abs() < 1e-6, "drive={}", g.drive);
+        assert_eq!(param_text(4, 0.0), "-inf dB");
+        assert_eq!(param_text(2, 0.0), "A");
+        assert_eq!(param_text(2, 1.0), "B");
+    }
+
+    #[test]
+    fn fastdist_oracle_texts_and_laws() {
+        use fastdist::*;
+        // Oracle dump of fastdistfx::paramText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-12.7 dB", "-9.8 dB", "-6.0 dB", "-4.8 dB", "+0.0 dB", "+4.6 dB", "+5.6 dB", "+8.8 dB", "+11.0 dB"],
+            ["1", "2", "3", "4", "6", "7", "8", "9", "10"],
+            ["A", "A", "A", "A", "B", "B", "B", "B", "B"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["-inf dB", "-31.2 dB", "-21.7 dB", "-19.7 dB", "-12.7 dB", "-7.1 dB", "-6.0 dB", "-2.4 dB", "+0.0 dB"],
+        ];
+        for v in [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0] {
+            let k = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0]
+                .iter()
+                .position(|&x| x.to_bits() == v.to_bits())
+                .unwrap();
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of fastdistfx::{toParams,gains,fromParams} for raw states.
+        let states = [
+            State::default(),
+            State { pre: 64, threshold: 1, ty: 0, mix: 0, post: 0 },
+            State { pre: 192, threshold: 10, ty: 1, mix: 128, post: 128 },
+            State { pre: 192, threshold: 4, ty: 1, mix: 77, post: 97 },
+            State { pre: 100, threshold: 7, ty: 0, mix: 40, post: 60 },
+            State { pre: 128, threshold: 5, ty: 0, mix: 64, post: 100 },
+        ];
+        let params: [[u32; PARAM_COUNT]; 6] = [
+            [0x3f00_0000, 0x3f80_0000, 0x0000_0000, 0x3f80_0000, 0x3f80_0000],
+            [0, 0, 0, 0, 0],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3f80_0000, 0x3eaa_aaab, 0x3f80_0000, 0x3f1a_0000, 0x3f42_0000],
+            [0x3e90_0000, 0x3f2a_aaab, 0x0000_0000, 0x3ea0_0000, 0x3ef0_0000],
+            [0x3f00_0000, 0x3ee3_8e39, 0x0000_0000, 0x3f00_0000, 0x3f48_0000],
+        ];
+        let gains_bits: [[u32; 3]; 6] = [
+            [0x0000_0000, 0x3f80_0000, 0x3f80_0000],
+            [0x0000_0000, 0x0000_0000, 0x3e6d_38ef],
+            [0x0000_0000, 0x3f80_0000, 0x4063_1725],
+            [0x3f23_5927, 0x3e2a_8b14, 0x4063_1725],
+            [0x3cad_081e, 0x3cbd_d5b1, 0x3f0d_0f08],
+            [0x3e6e_e02c, 0x3e02_b649, 0x3f80_0000],
+        ];
+        for (s, (want_p, want_g)) in states.iter().zip(params.iter().zip(gains_bits.iter())) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want_p, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+            let g = gains(s);
+            assert_eq!([g.dry.to_bits(), g.wet.to_bits(), g.drive.to_bits()], *want_g, "gains({s:?})");
+        }
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+        assert_eq!(raw_from_param(-1.0, 64, 192), 64);
+        assert_eq!(raw_from_param(2.0, 64, 192), 192);
+        assert_eq!(level_law(1.0), 1.0);
+        assert_eq!(level_law(0.0), 0.0);
+    }
+
+    #[test]
+    fn flangus_oracle_texts_and_mapping() {
+        use flangus::*;
+        // Oracle dump of flangusfx::paramText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["1", "2", "3", "3", "5", "7", "7", "8", "9"],
+            ["0.0 ms", "0.7 ms", "2.0 ms", "2.6 ms", "5.7 ms", "10.8 ms", "12.5 ms", "19.0 ms", "24.8 ms"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0.0 ms", "2.8 ms", "8.2 ms", "10.4 ms", "23.2 ms", "44.0 ms", "50.4 ms", "76.2 ms", "100.0 ms"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["-100%", "-80%", "-50%", "-40%", "0%", "40%", "50%", "80%", "100%"],
+            ["-+0.0 dB", "--4.8 dB", "--12.7 dB", "--15.9 dB", "-inf dB", "-15.9 dB", "-12.7 dB", "-4.8 dB", "+0.0 dB"],
+            ["-+0.0 dB", "--4.8 dB", "--12.7 dB", "--15.9 dB", "-inf dB", "-15.9 dB", "-12.7 dB", "-4.8 dB", "+0.0 dB"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of flangusfx::{toParams,fromParams} for raw states.
+        let states: [State; 4] = [
+            DEFAULTS,
+            [1, 0, 0, 0, 0, -128, -128, -128],
+            [9, 1024, 1024, 128, 128, 128, 128, 128],
+            [5, 333, 700, 40, 80, -20, 50, 90],
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3ec0_0000, 0x3f00_0000, 0x3f40_0000, 0x3d80_0000, 0x3f80_0000, 0x3ec0_0000, 0x3f60_0000, 0x3f60_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3f00_0000, 0x3ea6_8000, 0x3f2f_0000, 0x3ea0_0000, 0x3f20_0000, 0x3ed8_0000, 0x3f32_0000, 0x3f5a_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(param_name(0), "Order");
+        assert_eq!(param_name(7), "Wet");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+        assert_eq!(control_gain(0), 0.0);
+        assert_eq!(control_gain(-128), -1.0);
+        assert_eq!(control_gain(128), 1.0);
+    }
+
+    #[test]
+    fn flanger_oracle_texts_and_mapping() {
+        use flanger::*;
+        // Oracle dump of flangerfx::paramText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["0.00 ms", "0.43 ms", "1.25 ms", "1.58 ms", "3.33 ms", "6.37 ms", "7.50 ms", "12.88 ms", "20.00 ms"],
+            ["0.00 ms", "0.43 ms", "1.25 ms", "1.58 ms", "3.33 ms", "6.36 ms", "7.50 ms", "12.86 ms", "20.00 ms"],
+            ["0.000 Hz", "0.055 Hz", "0.161 Hz", "0.205 Hz", "0.455 Hz", "0.946 Hz", "1.154 Hz", "2.368 Hz", "5.000 Hz"],
+            ["0°", "36°", "90°", "108°", "180°", "252°", "270°", "324°", "360°"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["off", "off", "off", "off", "off", "on", "on", "on", "on"],
+            ["off", "off", "off", "off", "off", "on", "on", "on", "on"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of flangerfx::{toParams,fromParams} for raw states.
+        let states: [State; 4] = [
+            DEFAULTS,
+            [0; PARAM_COUNT],
+            RAW_MAX,
+            [123, 4321, 777, 200, 1234, 321, 45, 512, 256, 4567, 2345, 4321],
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x0000_0000, 0x3ecc_cccd, 0x3ecc_cccd, 0x3ea7_d27d, 0x0000_0000, 0x0000_0000, 0x3e6b_851f, 0x0000_0000, 0x3f80_0000, 0x3f33_3333, 0x3f19_999a, 0x3f00_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3df6_0000, 0x3f5d_3c36, 0x3e1f_212d, 0x3f0e_38e4, 0x3e7c_b924, 0x3ea0_8000, 0x3ee6_6666, 0x3f00_0000, 0x3e80_0000, 0x3f69_d495, 0x3ef0_20c5, 0x3f5d_3c36],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(param_name(0), "Delay");
+        assert_eq!(param_name(11), "Cross");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+        assert_eq!(law(0.0, -0.8), 0.0);
+        assert_eq!(law(1.0, -0.8), 1.0);
+    }
+
+    #[test]
+    fn limiter_oracle_texts_and_mapping() {
+        use limiter::*;
+        // Oracle dump of fldyn::limiterParamText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-inf dB", "-22.0 dB", "-11.2 dB", "-8.7 dB", "+0.0 dB", "+7.5 dB", "+9.3 dB", "+14.6 dB", "+18.1 dB"],
+            ["-inf dB", "-24.7 dB", "-16.0 dB", "-14.2 dB", "-8.7 dB", "-4.7 dB", "-3.9 dB", "-1.5 dB", "+0.0 dB"],
+            ["-inf dB", "-18.2 dB", "-8.7 dB", "-6.6 dB", "+0.0 dB", "+5.2 dB", "+6.4 dB", "+9.9 dB", "+12.0 dB"],
+            ["0.0 ms", "1.7 ms", "7.5 ms", "10.9 ms", "42.8 ms", "153.2 ms", "209.8 ms", "536.1 ms", "1000.0 ms"],
+            ["1", "2", "3", "3", "5", "6", "6", "7", "8"],
+            ["0.0 ms", "3.4 ms", "14.9 ms", "21.8 ms", "85.5 ms", "306.4 ms", "419.6 ms", "1072.3 ms", "2000.0 ms"],
+            ["1", "2", "3", "3", "5", "6", "6", "7", "8"],
+            ["0.0 ms", "1.7 ms", "7.5 ms", "10.9 ms", "42.8 ms", "153.2 ms", "209.8 ms", "536.1 ms", "1000.0 ms"],
+            ["-inf dB", "-28.9 dB", "-19.6 dB", "-17.6 dB", "-11.2 dB", "-6.3 dB", "-5.2 dB", "-2.0 dB", "+0.0 dB"],
+            ["1:4.00", "1:2.33", "1:1.37", "1:1.23", "1:1.00", "2.5:1", "3.3:1", "9.4:1", "20.0:1"],
+            ["-100.0%", "-80.0%", "-50.0%", "-40.0%", "0.0%", "40.0%", "50.0%", "80.0%", "100.0%"],
+            ["0.0 ms", "1.7 ms", "7.5 ms", "10.9 ms", "42.8 ms", "153.2 ms", "209.8 ms", "536.1 ms", "1000.0 ms"],
+            ["0.0 ms", "3.4 ms", "14.9 ms", "21.8 ms", "85.5 ms", "306.4 ms", "419.6 ms", "1072.3 ms", "2000.0 ms"],
+            ["1", "2", "3", "3", "5", "6", "6", "7", "8"],
+            ["0.0 ms", "1.7 ms", "7.5 ms", "10.9 ms", "42.8 ms", "153.2 ms", "209.8 ms", "536.1 ms", "1000.0 ms"],
+            ["-inf dB", "-28.9 dB", "-19.6 dB", "-17.6 dB", "-11.2 dB", "-6.3 dB", "-5.2 dB", "-2.0 dB", "+0.0 dB"],
+            ["-inf dB", "-28.9 dB", "-19.6 dB", "-17.6 dB", "-11.2 dB", "-6.3 dB", "-5.2 dB", "-2.0 dB", "+0.0 dB"],
+            ["0.0 ms", "3.4 ms", "14.9 ms", "21.8 ms", "85.5 ms", "306.4 ms", "419.6 ms", "1072.3 ms", "2000.0 ms"],
+            ["off", "off", "off", "off", "on", "on", "on", "on", "on"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of fldyn::limiterToParams for raw states.
+        let states: [State; 4] = [
+            State::default(),
+            State { p: MIN, exact_ceiling: false },
+            State { p: MAX, exact_ceiling: true },
+            State {
+                p: [1234, 432, 777, 2000, 5, 3210, 6, 5555, 400, 321, -500, 4321, 2222, 4, 9876, 750, 250, 3333],
+                exact_ceiling: true,
+            },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f00_0000, 0x3f80_0000, 0x3f00_0000, 0x3de4_5a1d, 0x3e92_4925, 0x3f00_0000, 0x3e92_4925, 0x3e93_8ef3, 0x3f80_0000, 0x3f00_0000, 0x3f00_0000, 0x0000_0000, 0x3f2a_a64c, 0x0000_0000, 0x3d85_1eb8, 0x3f80_0000, 0x0000_0000, 0x3ed6_5fd9, 0x0000_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3f1d_f3b6, 0x3edd_2f1b, 0x3ec6_e979, 0x3e4c_cccd, 0x3f12_4925, 0x3ea4_5a1d, 0x3f36_db6e, 0x3f0e_353f, 0x3ecc_cccd, 0x3f29_1687, 0x3e80_0000, 0x3edd_3c36, 0x3e63_8866, 0x3edb_6db7, 0x3f7c_d35b, 0x3f40_0000, 0x3e80_0000, 0x3eaa_a64c, 0x3f80_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(param_name(0), "Gain");
+        assert_eq!(param_name(18), "Exact ceiling");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+        assert_eq!(law7(1000), 1.0);
+        assert_eq!(law3(1000), 1.0);
+        assert_eq!(law7(0), 0.0);
+        assert_eq!(law3(0), 0.0);
+    }
+
+    #[test]
+    fn compressor_oracle_texts_and_mapping() {
+        use compressor::*;
+        // Oracle dump of fldyn::compressorParamText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-60.0 dB", "-54.0 dB", "-45.0 dB", "-42.0 dB", "-30.0 dB", "-18.0 dB", "-15.0 dB", "-6.0 dB", "+0.0 dB"],
+            ["0.4:1", "3.4:1", "7.8:1", "9.3:1", "15.2:1", "21.1:1", "22.6:1", "27.0:1", "30.0:1"],
+            ["-30.0 dB", "-24.0 dB", "-15.0 dB", "-12.0 dB", "+0.0 dB", "+12.0 dB", "+15.0 dB", "+24.0 dB", "+30.0 dB"],
+            ["0.0 ms", "40.0 ms", "100.0 ms", "120.0 ms", "200.0 ms", "280.0 ms", "300.0 ms", "360.0 ms", "400.0 ms"],
+            ["1 ms", "401 ms", "1001 ms", "1201 ms", "2001 ms", "2800 ms", "3000 ms", "3600 ms", "4000 ms"],
+            ["Hard", "Medium", "Vintage", "Vintage", "Hard/R", "Medium/R", "Medium/R", "Vintage/R", "Soft/R"],
+            ["off", "off", "off", "off", "on", "on", "on", "on", "on"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of fldyn::compressorToParams for raw states.
+        let states: [State; 4] = [
+            State::default(),
+            State { p: MIN, lookahead: false },
+            State { p: MAX, lookahead: true },
+            State { p: [-321, 45, 123, 2500, 3333, 4], lookahead: true },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f80_0000, 0x3ca6_0dd6, 0x3f00_0000, 0x3d19_999a, 0x3d4b_d3b3, 0x0000_0000, 0x3f80_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3eee_147b, 0x3e0d_d67d, 0x3f34_7ae1, 0x3f20_0000, 0x3f55_4d24, 0x3f12_4925, 0x3f80_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(param_name(0), "Threshold");
+        assert_eq!(param_name(6), "Look-ahead");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn wave_shaper_oracle_texts_and_mapping() {
+        use wave_shaper::*;
+        // Oracle dump of flshape::waveShaperParamText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-9.5 dB", "-7.2 dB", "-4.3 dB", "-3.4 dB", "+0.0 dB", "+3.1 dB", "+3.8 dB", "+5.9 dB", "+7.4 dB"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["-inf dB", "-31.2 dB", "-21.7 dB", "-19.7 dB", "-12.7 dB", "-7.1 dB", "-6.0 dB", "-2.4 dB", "+0.0 dB"],
+            ["Off", "Off", "x2", "x2", "x4", "x8", "x8", "x16", "x16"],
+            ["Off", "Off", "Off", "Off", "On", "On", "On", "On", "On"],
+            ["Off", "Off", "Off", "Off", "On", "On", "On", "On", "On"],
+            ["Off", "Off", "Off", "Off", "On", "On", "On", "On", "On"],
+            ["Off", "Off", "Off", "Off", "On", "On", "On", "On", "On"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of flshape::waveShaperToParams.
+        let states: [State; 2] = [
+            State::default(),
+            State { p: [100, 40, 120, 3], hq: true, center: true, ..State::default() },
+        ];
+        let params: [[u32; PARAM_COUNT]; 2] = [
+            [0x3f00_0000, 0x3f80_0000, 0x3f80_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000],
+            [0x3e90_0000, 0x3ea0_0000, 0x3f70_0000, 0x3f40_0000, 0x3f80_0000, 0x0000_0000, 0x3f80_0000, 0x0000_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(param_name(0), "Pre amp");
+        assert_eq!(param_name(7), "Unipolar");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn soft_clipper_oracle_texts_and_mapping() {
+        use soft_clipper::*;
+        // Oracle dump of flshape::softClipperParamText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-42.1 dB", "-19.2 dB", "-11.8 dB", "-10.3 dB", "-6.0 dB", "-3.2 dB", "-2.5 dB", "-1.0 dB", "-0.1 dB"],
+            ["-inf dB", "-29.1 dB", "-19.0 dB", "-16.7 dB", "-9.2 dB", "-2.9 dB", "-1.4 dB", "+2.8 dB", "+5.6 dB"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Oracle dump of flshape::softClipperToParams / softClipperFromParams.
+        let states: [State; 4] = [
+            State::default(),
+            State { threshold: 1, post: 0 },
+            State { threshold: 127, post: 160 },
+            State { threshold: 77, post: 97 },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f49_2492, 0x3f4c_cccd],
+            [0x0000_0000, 0x0000_0000],
+            [0x3f80_0000, 0x3f80_0000],
+            [0x3f1a_69a7, 0x3f1b_3333],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(param_name(0), "Threshold");
+        assert_eq!(param_name(1), "Post");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn multiband_oracle_texts_and_output_gain_law() {
+        use multiband::*;
+        // Oracle dump of flmb::paramText from liblynx_core.a at the preset value 0.587.
+        let at_587 = [
+            "+2.0 dB", "on", "on", "off", "1991 Hz", "+7.6 dB", "-24.8 dB", "59%", "58.7 ms",
+            "591 ms", "59%", "off", "1991 Hz", "1991 Hz", "+7.6 dB", "-24.8 dB", "59%", "58.7 ms",
+            "591 ms", "59%", "off", "1991 Hz", "+7.6 dB", "-24.8 dB", "59%", "58.7 ms", "591 ms",
+            "59%",
+        ];
+        for (p, want) in at_587.iter().enumerate() {
+            assert_eq!(param_text(p as i32, 0.587), *want, "paramText({p}, 0.587)");
+        }
+        // Output gain: FL's db(4^v − 1), the full oracle series.
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.587, 0.7, 0.75, 0.9, 1.0];
+        let gain = [
+            "-inf dB", "-16.6 dB", "-7.7 dB", "-5.8 dB", "+0.0 dB", "+2.0 dB", "+4.3 dB", "+5.2 dB",
+            "+7.9 dB", "+9.5 dB",
+        ];
+        for (&v, &want) in values.iter().zip(gain.iter()) {
+            assert_eq!(output_gain_text(v), want, "Output gain at {v}");
+        }
+        // Oracle dump of flmb::toParams for FL's defaults.
+        let mut got = [0.0f32; PARAM_COUNT];
+        to_params(&State::default(), &mut got);
+        let want: [u32; PARAM_COUNT] = [
+            0x3f00_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x3f59_8fc2, 0x3eaa_aa00, 0x3f33_3300,
+            0x3f00_0000, 0x3dca_f478, 0x3dba_2e8c, 0x3f4c_cd00, 0x0000_0000, 0x3f59_8fc2, 0x3ea6_0dd6,
+            0x3eaa_aa00, 0x3f3e_eb00, 0x3f00_0000, 0x3dca_f478, 0x3dba_2e8c, 0x3f4c_cd00, 0x0000_0000,
+            0x3ea6_0dd6, 0x3eaa_aa00, 0x3f33_3300, 0x3f00_0000, 0x3dca_f478, 0x3dba_2e8c, 0x3f4c_cd00,
+        ];
+        assert_eq!(got.map(f32::to_bits), want);
+        assert_eq!(param_name(0), "Output gain");
+        assert_eq!(param_name(27), "Low knee");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn delay_bank_oracle_global_texts() {
+        use delay_bank::*;
+        // Oracle dump of fldbank::globalText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-inf dB", "-31.2 dB", "-21.7 dB", "-19.7 dB", "-12.7 dB", "-7.1 dB", "-6.0 dB", "-2.4 dB", "0.0 dB"],
+            ["-inf dB", "-31.2 dB", "-21.7 dB", "-19.7 dB", "-12.7 dB", "-7.1 dB", "-6.0 dB", "-2.4 dB", "0.0 dB"],
+            ["-inf dB", "-31.2 dB", "-21.7 dB", "-19.7 dB", "-12.7 dB", "-7.1 dB", "-6.0 dB", "-2.4 dB", "0.0 dB"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "globalText({p}, {v})");
+            }
+        }
+        for raw in [0, 1, 64, 127, 128] {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(&[raw; PARAM_COUNT], &mut got);
+            assert_eq!(from_params(&got), [raw; PARAM_COUNT]);
+        }
+        assert_eq!(param_name(0), "Dry");
+        assert_eq!(param_name(3), "Feedback");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn hardcore_oracle_texts_and_mapping() {
+        use hardcore::*;
+        // Oracle dump of hardcore::paramText from liblynx_core.a at the edges.
+        assert_eq!(param_text(0, 0.0), "-24.0 dB");
+        assert_eq!(param_text(0, 1.0), "+24.0 dB");
+        assert_eq!(param_text(1, 0.5), "+0.0 dB");
+        assert_eq!(param_text(3, 0.0), "-18.0 dB");
+        assert_eq!(param_text(3, 0.5), "+0.0 dB");
+        assert_eq!(param_text(3, 1.0), "+18.0 dB");
+        assert_eq!(param_text(2, 0.0), "Off");
+        assert_eq!(param_text(2, 1.0), "On");
+        assert_eq!(param_text(11, 0.0), "None");
+        assert_eq!(param_text(11, 0.5), "Model J");
+        assert_eq!(param_text(11, 1.0), "Model T");
+        assert_eq!(param_text(45, 0.0), "Empty");
+        assert_eq!(param_text(45, 0.5), "Delay");
+        assert_eq!(param_text(45, 1.0), "Tubedrive");
+        assert_eq!(param_text(12, 0.5), "50%");
+        // FL's truncating slot mapping for the cabinet and the box types.
+        assert_eq!(from_slot(11, 0.5), 10.0);
+        assert_eq!(to_slot(11, 10.9), 0.5);
+        assert_eq!(to_slot(11, 20.0), 1.0);
+        assert_eq!(from_slot(45, 0.5), 6.0);
+        assert_eq!(to_slot(45, 5.9), 5.0 / 11.0);
+        assert_eq!(to_slot(0, 2.0), 1.0);
+        // Names come from HardcoreFx.cpp's paramName.
+        assert_eq!(param_name(0), "Input level");
+        assert_eq!(param_name(2), "EQ on");
+        assert_eq!(param_name(3), "EQ band 1");
+        assert_eq!(param_name(10), "EQ band 8");
+        assert_eq!(param_name(11), "Cabinet");
+        assert_eq!(param_name(12), "(unused 12)");
+        assert_eq!(param_name(13), "Box 1 knob 1");
+        assert_eq!(param_name(38), "(unused 38)");
+        assert_eq!(param_name(39), "Box 1 on");
+        assert_eq!(param_name(44), "(unused 44)");
+        assert_eq!(param_name(45), "Box 1 pedal");
+        assert_eq!(param_name(49), "Box 5 pedal");
+        assert_eq!(pedal_name(1), "Distortion");
+        assert_eq!(pedal_name(11), "Tubedrive");
+        assert_eq!(pedal_name(-1), "Empty");
+        assert_eq!(pedal_name(12), "Empty");
+    }
+
+    #[test]
+    fn emphasis_oracle_texts_and_mapping() {
+        use emphasis::*;
+        // Oracle dump of emphasis::paramText from liblynx_core.a: the ceiling row, v = 0…1.
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        let ceiling = ["-inf dB", "-31.34 dB", "-21.71 dB", "-19.55 dB", "-12.70 dB", "-7.21 dB", "-5.95 dB", "-2.32 dB", "0.00 dB"];
+        for (&v, &want) in values.iter().zip(ceiling.iter()) {
+            assert_eq!(param_text(9, v), want, "Ceiling at {v}");
+        }
+        // The reported preset value: FL's default ceiling raw 9912 is −0.20 dB.
+        assert_eq!(param_text(9, 9912.0 / 10000.0), "-0.20 dB");
+        assert_eq!(param_text(9, 0.5), "-12.70 dB");
+        assert_eq!(param_text(6, 0.5), "+12.0 dB");
+        assert_eq!(param_text(8, 0.0), "Off");
+        assert_eq!(param_text(11, 0.5), "4x");
+        assert_eq!(param_text(5, 1.0), "Steady");
+        // Oracle dump of emphasis::{rawValue,engineValue} at the range ends and defaults.
+        assert_eq!(raw_value(2, 0.0), 1);
+        assert_eq!(raw_value(2, 1.0), 4);
+        assert_eq!(raw_value(11, 1.0), 4);
+        assert_eq!(engine_value(2, 4), 3.0);
+        assert_eq!(engine_value(6, 10000), 24.0);
+        assert_eq!(engine_value(7, 10000), 1.0);
+        assert_eq!(engine_value(9, 0), f32::NEG_INFINITY);
+        assert_eq!(engine_value(9, 10000), 0.0);
+        assert_eq!(engine_value(11, 4), 4.0);
+        assert_eq!(engine_value(12, 9), 9.0);
+        // The default state round-trips through the slot mapping.
+        let mut params = [0.0f32; PARAM_COUNT];
+        to_params(&State::default(), &mut params);
+        assert_eq!(from_params(&params), State::default());
+    }
+
+    #[test]
+    fn transmitter_oracle_texts_and_mapping() {
+        use transmitter::*;
+        // The reported preset value: sustain effect = Diffusion.
+        assert_eq!(param_text(SUSTAIN_EFFECT, 0.3), "Diffusion");
+        assert_eq!(param_text(SUSTAIN_EFFECT, 0.0), "Saturation");
+        assert_eq!(param_text(SUSTAIN_EFFECT, 1.0), "Off");
+        assert_eq!(param_text(MODE, 0.0), "Smooth");
+        assert_eq!(param_text(MODE, 1.0), "Dense");
+        assert_eq!(param_text(HOLD, 0.0), "1.0 ms");
+        assert_eq!(param_text(HOLD, 1.0), "250.0 ms");
+        assert_eq!(param_text(TRANSIENT_LEVEL, 1.0), "12.0 dB");
+        // Oracle dump of the synced delay text and the engine values.
+        assert_eq!(synced_text(0), "0:1");
+        assert_eq!(synced_text(3000), "4:39");
+        assert_eq!(synced_text(7000), "11:10");
+        assert_eq!(synced_text(10000), "16:0");
+        assert_eq!(engine_value(HOLD, 0), 1.0);
+        assert_eq!(engine_value(HOLD, 10000), 250.0);
+        assert_eq!(engine_value(TRANSIENT_LEVEL, 10000), 12.0);
+        assert_eq!(engine_value(TRANSIENT_TILT, 0), -6.0);
+        assert_eq!(engine_value(TRANSIENT_TILT, 10000), 6.0);
+        assert_eq!(engine_value(T_DIFF_DELAY, 5000), 1.0);
+        assert_eq!(engine_value(T_DELAY_TIME, 0), 0.001);
+        assert_eq!(engine_value(LOOKAHEAD, 1), 1.0);
+        // FL's raw ranges and their 0..1 mapping.
+        assert_eq!(control_range(0), (0, 10000));
+        assert_eq!(control_range(LOOKAHEAD), (0, 1));
+        assert_eq!(control_range(MODE), (0, 2));
+        assert_eq!(control_range(TRANSIENT_EFFECT), (0, 5));
+        assert_eq!(control_range(PARAM_COUNT as i32), (0, 1));
+        for k in 0..PARAM_COUNT as i32 {
+            let (lo, hi) = control_range(k);
+            assert_eq!(raw_from_param(k, 0.0), lo);
+            assert_eq!(raw_from_param(k, 1.0), hi);
+            assert_eq!(param_from_raw(k, lo), 0.0);
+            assert_eq!(param_from_raw(k, hi), 1.0);
+        }
+        // FL's Default preset, from the C++ dump.
+        let d = defaults();
+        assert_eq!(d[0].to_bits(), 0x3f3f_5c29);
+        assert_eq!(d[3].to_bits(), 0x3f5f_d220);
+        assert_eq!(d[27].to_bits(), 0x3c6b_edfa);
+        assert_eq!(d[38].to_bits(), 0x0000_0000);
+        assert_eq!(d[39].to_bits(), 0x3ecc_cccd);
+        assert_eq!(d[41].to_bits(), 0x0000_0000);
+    }
+
+    #[test]
+    fn delay2_oracle_texts_and_mapping() {
+        use delay2::*;
+        // Oracle dump of fldelay::delay2ParamText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["-100%", "-80%", "-50%", "-40%", "0%", "40%", "50%", "80%", "100%"],
+            ["0%", "13%", "31%", "38%", "63%", "88%", "94%", "113%", "125%"],
+            ["0%", "13%", "31%", "38%", "63%", "88%", "94%", "113%", "125%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0:01", "1:30", "4:01", "4:39", "8:01", "11:10", "12:00", "14:19", "16:00"],
+            ["-500.0 ms", "-125.9 ms", "-15.3 ms", "-7.4 ms", "0.0 ms", "7.4 ms", "15.3 ms", "125.9 ms", "500.0 ms"],
+            ["Normal", "Normal", "Invert", "Invert", "Invert", "Invert", "Ping pong", "Ping pong", "Ping pong"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "delay2ParamText({p}, {v})");
+            }
+        }
+        // The reported preset value: Time = 1:00.
+        assert_eq!(param_text(4, 0.0613), "1:00");
+        // Oracle dump of fldelay::delay2ToParams for raw states.
+        let states: [State; 4] = [
+            State { v: [0; PARAM_COUNT] },
+            State { v: MIN },
+            State { v: MAX },
+            State { v: [-30, 77, 97, 40, 48, -200, 1, 64] },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f00_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0xbaaa_e3a1, 0x3f00_0000, 0x0000_0000, 0x0000_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3ec4_0000, 0x3ef6_6666, 0x3f1b_3333, 0x3ea1_4285, 0x3d7a_fe55, 0x3e9c_0000, 0x3f00_0000, 0x3f00_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+        }
+        for s in [State::default(), State { v: MIN }, State { v: MAX }, states[3]] {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(&s, &mut got);
+            assert_eq!(from_params(&got), s);
+        }
+        assert_eq!(param_name(0), "Input pan");
+        assert_eq!(param_name(7), "Cutoff");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn frequency_splitter_oracle_texts_and_laws() {
+        use frequency_splitter::*;
+        // Oracle dump of fsplit::paramText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.0), "30.0 Hz");
+        assert_eq!(param_text(0, 0.3), "197.3 Hz");
+        assert_eq!(param_text(0, 0.7), "2432.3 Hz");
+        assert_eq!(param_text(0, 1.0), "16000.0 Hz");
+        assert_eq!(param_text(2, 0.0), "6 dB/oct");
+        assert_eq!(param_text(2, 0.3), "18 dB/oct");
+        assert_eq!(param_text(2, 0.7), "48 dB/oct");
+        assert_eq!(param_text(2, 1.0), "96 dB/oct");
+        assert_eq!(param_text(4, 0.3), "Normal");
+        assert_eq!(param_text(4, 0.7), "FFT");
+        assert_eq!(param_text(5, 0.3), "2");
+        assert_eq!(param_text(5, 0.7), "3");
+        assert_eq!(param_text(6, 0.0), "Lowest (512 samples)");
+        assert_eq!(param_text(6, 0.3), "Low (1024 samples)");
+        assert_eq!(param_text(6, 0.7), "Higher (8192 samples)");
+        assert_eq!(param_text(6, 1.0), "Highest (16384 samples)");
+        assert_eq!(param_text(7, 0.0), "2.0 ms");
+        assert_eq!(param_text(7, 0.7), "50.2 ms");
+        assert_eq!(param_text(8, 0.0), "-inf dB");
+        assert_eq!(param_text(8, 0.3), "-4.4 dB");
+        assert_eq!(param_text(8, 0.7), "11.5 dB");
+        assert_eq!(param_text(8, 1.0), "18.0 dB");
+        assert_eq!(param_text(14, 0.3), "Off");
+        assert_eq!(param_text(14, 0.7), "On");
+        assert_eq!(param_text(28, 0.3), "Off");
+        assert_eq!(param_text(28, 0.7), "On");
+        // The level law gives the preset's 3 dB at a v inside its run (the display is "3.0 dB").
+        assert_eq!(param_text(11, 0.53), "3.0 dB");
+        // The derived laws and the FFT sizes.
+        assert_eq!(frequency_of(0.0), 30.0);
+        assert_eq!(format!("{:.1}", frequency_of(1.0)), "16000.0");
+        assert_eq!(level_of(0.0), 0.0);
+        assert_eq!(level_of(0.5), 1.0);
+        assert!((level_of(1.0) - 7.943_282).abs() < 1e-5);
+        assert_eq!(slope_of(0.0), 6);
+        assert_eq!(slope_of(0.125), 12);
+        assert_eq!(slope_of(1.0), 96);
+        assert_eq!(fft_size(0, 44100.0), 512);
+        assert_eq!(fft_size(5, 44100.0), 16384);
+        assert_eq!(fft_size(0, 22050.0), 256);
+    }
+
+    #[test]
+    fn transporter_oracle_texts_and_mapping() {
+        use transporter::*;
+        // Oracle dump of transporter::paramText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.3), "-19.6 dB");
+        assert_eq!(param_text(0, 0.7), "-7.2 dB");
+        assert_eq!(param_text(0, 0.0), "-inf");
+        assert_eq!(param_text(0, 1.0), "0.0 dB");
+        assert_eq!(param_text(6, 0.3), "Auto-pan 40%");
+        assert_eq!(param_text(6, 0.7), "40%");
+        // The reported preset value: Spread / auto-pan = 75 %.
+        assert_eq!(param_text(6, 0.875), "75%");
+        assert_eq!(param_text(7, 0.3), "614 ms");
+        assert_eq!(param_text(8, 0.3), "3.75");
+        assert_eq!(param_text(10, 0.3), "-0.40");
+        assert_eq!(param_text(13, 0.3), "Bouncing");
+        assert_eq!(param_text(13, 0.7), "Adaptive");
+        assert_eq!(param_text(18, 0.3), "Probabilistic");
+        assert_eq!(param_text(18, 0.7), "Deterministic");
+        assert_eq!(param_text(19, 0.3), "1/1 dotted");
+        assert_eq!(param_text(20, 0.7), "1/16 triplet");
+        assert_eq!(param_text(22, 0.0), "Left");
+        assert_eq!(param_text(22, 0.5), "Right");
+        assert_eq!(param_text(22, 1.0), "Left + right");
+        assert_eq!(param_text(23, 0.3), "Mono");
+        assert_eq!(param_text(23, 0.7), "Stereo");
+        assert_eq!(param_text(24, 0.0), "None");
+        assert_eq!(param_text(24, 0.3), "Insert 150");
+        // Oracle dump of transporter::toParams for FL's defaults.
+        let mut got = [0.0f32; PARAM_COUNT];
+        to_params(&State::default(), &mut got);
+        let want: [u32; PARAM_COUNT] = [
+            0x3f80_0000, 0x3f80_0000, 0x3f80_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x3f00_0000,
+            0x3e78_3e10, 0x3e63_8e39, 0x3f00_0000, 0x3f00_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000,
+            0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x3f80_0000,
+            0x0000_0000, 0x3f80_0000, 0x3f80_0000, 0x0000_0000,
+        ];
+        assert_eq!(got.map(f32::to_bits), want);
+        assert_eq!(from_params(&got), State::default());
+    }
+
+    #[test]
+    fn fast_lp_oracle_texts_and_mapping() {
+        use fast_lp::*;
+        // Oracle dump of flfilter::fastLPParamText from liblynx_core.a.
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        let texts = ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[k], "fastLPParamText({p}, {v})");
+            }
+        }
+        assert_eq!(param_text(2, 0.5), "");
+        // Oracle dump of flfilter::{fastLPToParams,fastLPFromParams}.
+        let states: [State; 4] = [
+            State::default(),
+            State { cutoff: 0, reso: 0 },
+            State { cutoff: 1024, reso: 1024 },
+            State { cutoff: 333, reso: 700 },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f80_0000, 0x0000_0000],
+            [0x0000_0000, 0x0000_0000],
+            [0x3f80_0000, 0x3f80_0000],
+            [0x3ea6_8000, 0x3f2f_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+        assert_eq!(PARAM_NAMES[0], "Cutoff");
+        assert_eq!(PARAM_NAMES[1], "Resonance");
+    }
+
+    #[test]
+    fn delay3_oracle_texts_and_mapping() {
+        use delay3::*;
+        // Oracle dump of fldelay::delay3ParamText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.3), "30%");
+        assert_eq!(param_text(1, 0.3), "True stereo");
+        assert_eq!(param_text(1, 0.7), "Ping pong");
+        assert_eq!(param_text(2, 0.3), "Off");
+        assert_eq!(param_text(2, 0.7), "On");
+        assert_eq!(param_text(4, 0.3), "4:39 (41 ms unsynced)");
+        assert_eq!(param_text(4, 0.7), "11:10 (371 ms unsynced)");
+        assert_eq!(param_text(13, 0.3), "Limit");
+        assert_eq!(param_text(13, 0.7), "Saturate");
+        assert_eq!(param_text(15, 0.3), "High pass");
+        assert_eq!(param_text(15, 0.7), "Band pass");
+        assert_eq!(param_text(24, 0.0), "-100%");
+        assert_eq!(param_text(24, 0.5), "0%");
+        assert_eq!(param_text(24, 1.0), "100%");
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT as i32, 0.5), "");
+        // Controls 2, 3 and 13 bypass the normalisation.
+        assert_eq!(engine_value(2, 7), 7.0);
+        assert_eq!(engine_value(3, 7), 7.0);
+        assert_eq!(engine_value(13, 7), 7.0);
+        assert_eq!(engine_value(0, 0), 0.0);
+        assert_eq!(engine_value(0, 6000), 1.0);
+        // Oracle dump of fldelay::delay3ToParams.
+        let states: [State; 4] = [
+            State { v: [0; PARAM_COUNT] },
+            State { v: MIN },
+            State { v: MAX },
+            State { v: [3000, 2, 0, 1, 48, 2000, 300, 1000, 2000, 3000, 4000, 5000, 1000, 0, 2500, 1, 500, 2000, 1000, 4, 2000, 20000, 3000, 2000, -1500, 4000] },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000, 0x3f00_0000, 0x0000_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3f00_0000, 0x3f2a_aaab, 0x0000_0000, 0x3f80_0000, 0x3d7a_fe55, 0x3eaa_aaab, 0x3e99_999a, 0x3e2a_aaab, 0x3eaa_aaab, 0x3f00_0000, 0x3f2a_aaab, 0x3f55_5555, 0x3e2a_aaab, 0x0000_0000, 0x3ed5_5555, 0x3eaa_aaab, 0x3daa_aaab, 0x3eaa_aaab, 0x3e2a_aaab, 0x3a2e_c33e, 0x3eaa_aaab, 0x3eaa_aaab, 0x3f00_0000, 0x3eaa_aaab, 0x3e80_0000, 0x3f2a_aaab],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+        }
+        for s in [State::default(), State { v: MIN }, State { v: MAX }, states[3]] {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(&s, &mut got);
+            assert_eq!(from_params(&got), s);
+        }
+        assert_eq!(param_name(0), "Send");
+        assert_eq!(param_name(25), "Dry");
+        assert_eq!(param_name(-1), "");
+        assert_eq!(param_name(PARAM_COUNT as i32), "");
+    }
+
+    #[test]
+    fn stereo_shaper_oracle_texts_and_mapping() {
+        use stereo_shaper::*;
+        // Oracle dump of stereofx::stereoShaperParamText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.0), "-400%");
+        assert_eq!(param_text(0, 0.3), "-70%");
+        assert_eq!(param_text(0, 0.5), "0%");
+        assert_eq!(param_text(0, 0.7), "70%");
+        assert_eq!(param_text(0, 1.0), "400%");
+        assert_eq!(param_text(1, 0.3), "-70%");
+        assert_eq!(param_text(2, 0.3), "-70%");
+        assert_eq!(param_text(3, 0.3), "-70%");
+        assert_eq!(param_text(4, 0.0), "L 500.0 ms");
+        assert_eq!(param_text(4, 0.3), "L 7.4 ms");
+        assert_eq!(param_text(4, 0.5), "off");
+        assert_eq!(param_text(4, 0.7), "R 7.4 ms");
+        assert_eq!(param_text(4, 1.0), "R 500.0 ms");
+        assert_eq!(param_text(5, 0.0), "L 10 Hz");
+        assert_eq!(param_text(5, 0.3), "L 735 Hz");
+        assert_eq!(param_text(5, 0.5), "off");
+        assert_eq!(param_text(5, 0.7), "R 735 Hz");
+        assert_eq!(param_text(5, 1.0), "R 10 Hz");
+        assert_eq!(param_text(6, 0.3), "pre");
+        assert_eq!(param_text(6, 0.5), "post");
+        assert_eq!(param_text(7, 0.3), "output");
+        assert_eq!(param_text(7, 0.5), "difference");
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT as i32, 0.5), "");
+        assert_eq!(matrix_gain(0), 0.0);
+        assert_eq!(matrix_gain(12800), 1.0);
+        assert_eq!(matrix_gain(-12800), -1.0);
+        // Oracle dump of stereofx::stereoShaperToParams.
+        let states: [State; 2] = [
+            State::default(),
+            State { v: [6400, 3200, -3200, -6400, 1024, -2048, 1, 0] },
+        ];
+        let params: [[u32; PARAM_COUNT]; 2] = [
+            [0x3f00_0000, 0x3f40_0000, 0x3f40_0000, 0x3f00_0000, 0x3f00_0000, 0x3f00_0000, 0x0000_0000, 0x0000_0000],
+            [0x3f20_0000, 0x3f10_0000, 0x3ee0_0000, 0x3ec0_0000, 0x3f20_0000, 0x3e80_0000, 0x0000_0000, 0x0000_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+        }
+        assert_eq!(from_params(&params[0].map(f32::from_bits)), states[0]);
+        assert_eq!(
+            from_params(&params[1].map(f32::from_bits)),
+            State { v: [6400, 3200, -3200, -6400, 1024, -2048, 0, 0] }
+        );
+    }
+
+    #[test]
+    fn stereo_enhancer_oracle_texts_and_mapping() {
+        use stereo_enhancer::*;
+        // Oracle dump of stereofx::stereoEnhancerParamText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.0), "100% L");
+        assert_eq!(param_text(0, 0.3), "39% L");
+        assert_eq!(param_text(0, 0.5), "0% ");
+        assert_eq!(param_text(0, 0.7), "39% R");
+        assert_eq!(param_text(0, 1.0), "100% R");
+        assert_eq!(param_text(1, 0.0), "-180.0 dB");
+        assert_eq!(param_text(1, 0.3), "-16.7 dB");
+        assert_eq!(param_text(1, 0.7), "-2.9 dB");
+        assert_eq!(param_text(1, 1.0), "5.6 dB");
+        assert_eq!(param_text(2, 0.3), "-39%");
+        assert_eq!(param_text(2, 0.7), "39%");
+        assert_eq!(param_text(3, 0.0), "L 500.0 ms");
+        assert_eq!(param_text(3, 0.3), "L 7.4 ms");
+        assert_eq!(param_text(3, 0.5), "off");
+        assert_eq!(param_text(3, 0.7), "R 7.4 ms");
+        assert_eq!(param_text(4, 0.3), "pre");
+        assert_eq!(param_text(4, 0.7), "post");
+        assert_eq!(param_text(5, 0.3), "invert L");
+        assert_eq!(param_text(5, 0.75), "invert R");
+        assert_eq!(param_text(5, 0.0), "none");
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT as i32, 0.5), "");
+        // Oracle dump of stereofx::stereoEnhancerToParams.
+        let states: [State; 4] = [
+            State::default(),
+            State { pan: -128, volume: 0, separation: -96, delay: -512, post: 0, invert: 0 },
+            State { pan: 128, volume: 320, separation: 96, delay: 512, post: 1, invert: 2 },
+            State { pan: -40, volume: 200, separation: 30, delay: 100, post: 1, invert: 1 },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f00_0000, 0x3f4c_cccd, 0x3f00_0000, 0x3f00_0000, 0x3f80_0000, 0x0000_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3eb0_0000, 0x3f20_0000, 0x3f28_0000, 0x3f19_0000, 0x3f80_0000, 0x3f00_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+    }
+
+    #[test]
+    fn transient_processor_oracle_texts_and_mapping() {
+        use transient_processor::*;
+        // Oracle dump of stereofx::transientProcessorParamText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.0), "-100.0%");
+        assert_eq!(param_text(0, 0.3), "-40.0%");
+        assert_eq!(param_text(0, 0.5), "0.0%");
+        assert_eq!(param_text(0, 0.7), "40.0%");
+        assert_eq!(param_text(0, 1.0), "100.0%");
+        assert_eq!(param_text(1, 0.3), "30.0 %");
+        assert_eq!(param_text(1, 0.7), "70.0 %");
+        assert_eq!(param_text(2, 0.3), "-40.0%");
+        assert_eq!(param_text(3, 0.3), "-3.6 dB");
+        assert_eq!(param_text(3, 0.7), "3.6 dB");
+        assert_eq!(param_text(4, 0.25), "Mid");
+        assert_eq!(param_text(4, 0.75), "Slow");
+        assert_eq!(param_text(5, 0.0), "Sharp");
+        assert_eq!(param_text(6, 0.3), "94.6 Hz");
+        assert_eq!(param_text(6, 0.7), "492.5 Hz");
+        assert_eq!(param_text(7, 0.0), "100% Dry/0% Wet");
+        assert_eq!(param_text(7, 0.3), "100% Dry/60% Wet");
+        assert_eq!(param_text(7, 0.7), "60% Dry/100% Wet");
+        assert_eq!(param_text(7, 1.0), "0% Dry/100% Wet");
+        assert_eq!(param_text(8, 0.3), "off");
+        assert_eq!(param_text(8, 0.7), "on");
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT as i32, 0.5), "");
+        // Oracle dump of stereofx::transientProcessorToParams.
+        let states: [State; 4] = [
+            State::default(),
+            State { attack: 0, drive: 0, release: 0, gain: 0, attack_shape: 0, release_shape: 0, split: 0, balance: 0, on: 0 },
+            State { attack: 160, drive: 160, release: 160, gain: 160, attack_shape: 2, release_shape: 2, split: 160, balance: 160, on: 1 },
+            State { attack: 40, drive: 100, release: 120, gain: 60, attack_shape: 2, release_shape: 0, split: 33, balance: 140, on: 1 },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f00_0000, 0x0000_0000, 0x3f00_0000, 0x3f00_0000, 0x3f00_0000, 0x3f00_0000, 0x3f00_0000, 0x3f00_0000, 0x3f80_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3e80_0000, 0x3f20_0000, 0x3f40_0000, 0x3ec0_0000, 0x3f80_0000, 0x0000_0000, 0x3e53_3333, 0x3f60_0000, 0x3f80_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+    }
+
+    #[test]
+    fn spreader_oracle_texts_and_mapping() {
+        use spreader::*;
+        // Oracle dump of stereofx::spreaderParamText from liblynx_core.a.
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        let width = ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"];
+        let separation = ["-100%", "-80%", "-50%", "-40%", "0%", "40%", "50%", "80%", "100%"];
+        let low = ["10 Hz", "100 Hz", "250 Hz", "300 Hz", "500 Hz", "4300 Hz", "5250 Hz", "8100 Hz", "10000 Hz"];
+        let switch = ["off", "off", "off", "off", "on", "on", "on", "on", "on"];
+        for (k, &v) in values.iter().enumerate() {
+            assert_eq!(param_text(0, v), width[k]);
+            assert_eq!(param_text(1, v), separation[k]);
+            assert_eq!(param_text(2, v), low[k]);
+            assert_eq!(param_text(3, v), switch[k]);
+            assert_eq!(param_text(4, v), switch[k]);
+        }
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT as i32, 0.5), "");
+        // Oracle dump of stereofx::spreaderToParams.
+        let states: [State; 4] = [
+            State::default(),
+            State { width: 0, separation: -10000, low_bypass: 1000, mono_bass: 0, enable: 0 },
+            State { width: 10000, separation: 10000, low_bypass: 1000000, mono_bass: 1, enable: 1 },
+            State { width: 3000, separation: 2000, low_bypass: 400000, mono_bass: 1, enable: 0 },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f00_0000, 0x3f00_0000, 0x3c23_d70a, 0x0000_0000, 0x3f80_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3e99_999a, 0x3f19_999a, 0x3ecc_7e14, 0x3f80_0000, 0x0000_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+    }
+
+    #[test]
+    fn facet_eq_oracle_laws() {
+        use facet::*;
+        // The shape law's special slots and the even grid.
+        assert_eq!(shape_name(0.0), "Off");
+        assert_eq!(shape_name(0.5), "Low Cut");
+        assert_eq!(shape_name(1.0), "Tilt Shelf");
+        assert_eq!(shape_name(1.0 / 16.0), "Flat Tilt");
+        assert_eq!(shape_name(3.0 / 16.0), "All Pass");
+        // The value laws behind the texts.
+        assert_eq!(hz(0.0), 10.0);
+        assert!((hz(1.0) - 30000.0).abs() < 1e-6);
+        assert!((gain_db(0.3) + 12.0).abs() < 1e-5);
+        assert!((q(0.5) - 1.0).abs() < 1e-12);
+        assert_eq!(slope_db(0.0), 6);
+        assert_eq!(slope_db(1.0), 96);
+        assert!((output_db(0.3) + 9.6).abs() < 1e-5);
+        assert!((gain_scale(0.3) - 0.6).abs() < 1e-6);
+        assert!((range_db(0.3) + 12.0).abs() < 1e-5);
+        assert!((threshold_db(0.3) + 56.0).abs() < 1e-5);
+        assert_eq!(phase_name(0.3), "Natural Phase");
+        assert_eq!(solo_band(0.3), 1);
+        assert_eq!(placement_name(0.3), "Left");
+        assert!((pan_amount(0.3) + 0.4).abs() < 1e-6);
+        assert_eq!(analyzer_range_db(0.3), 90.0);
+        assert_eq!(analyzer_speed(0.3), 1);
+        assert_eq!(analyzer_tilt_db(0.3), 1.5);
+        assert_eq!(display_range_db(0.3), 6.0);
+        assert_eq!(character_name(0.3), "Subtle");
+        assert_eq!(resolution_name(0.3), "Medium");
+        assert_eq!(listen_name(0.3), "Source");
+        assert_eq!(listen_name(0.8), "Target");
+        assert_eq!(param(0, 0), 0);
+        assert_eq!(param(7, 4), 39);
+    }
+
+    #[test]
+    fn apex_limiter_oracle_texts_and_laws() {
+        use apex::*;
+        // Oracle dump of apex::paramText from liblynx_core.a.
+        assert_eq!(param_text(P_GAIN, 0.3), "+9.0 dB");
+        assert_eq!(param_text(P_GAIN, 0.7), "+21.0 dB");
+        assert_eq!(param_text(P_CEILING, 0.3), "-21.0 dB");
+        assert_eq!(param_text(P_LOOKAHEAD, 0.3), "1.50 ms");
+        assert_eq!(param_text(P_RELEASE, 0.3), "7.9 ms");
+        assert_eq!(param_text(P_RELEASE, 0.7), "126 ms");
+        assert_eq!(param_text(P_RELEASE, 1.0), "1.00 s");
+        assert_eq!(param_text(P_STYLE, 0.3), "Punch");
+        assert_eq!(param_text(P_STYLE, 0.7), "Loud");
+        assert_eq!(param_text(P_ATTACK, 0.3), "81 ms");
+        assert_eq!(param_text(P_ATTACK, 0.7), "2.40 s");
+        assert_eq!(param_text(P_DITHER, 0.3), "18 bits");
+        assert_eq!(param_text(P_DITHER, 0.0), "Off");
+        assert_eq!(param_text(P_OVERSAMPLING, 0.0), "Off");
+        assert_eq!(param_text(P_OVERSAMPLING, 0.3), "2x");
+        assert_eq!(param_text(P_OVERSAMPLING, 0.7), "4x");
+        assert_eq!(param_text(P_DISPLAY_MODE, 0.3), "Slow");
+        assert_eq!(param_text(P_LOUDNESS_TARGET, 0.3), "-16 LUFS");
+        assert_eq!(param_text(P_LEVEL_THRESHOLD, 0.3), "-10.8 dB");
+        assert_eq!(param_text(P_LEVEL_THRESHOLD, 0.0), "Off");
+        assert_eq!(param_text(P_LEVEL_ATTACK, 0.3), "0.79 ms");
+        // The laws behind the texts.
+        assert!((gain_db(0.3) - 9.0).abs() < 1e-6);
+        assert!((ceiling_db(0.3) + 21.0).abs() < 1e-6);
+        assert!((lookahead_ms(0.3) - 1.5).abs() < 1e-6);
+        assert!((release_value(release_ms(0.3)) - 0.3).abs() < 1e-6);
+        assert!((attack_ms(0.3) - 81.0).abs() < 1e-4);
+        assert!((level_threshold_db(0.3) + 10.8).abs() < 1e-6);
+        assert_eq!(dither_bits(0.7), 22);
+        assert_eq!(noise_shaping(0.3), 1);
+        assert_eq!(meter_scale(0.3), 2);
+        assert_eq!(oversampling_factor(0.7), 4);
+        assert_eq!(display_mode(0.7), 3);
+        assert_eq!(loudness_target(0.7), -11.0);
+    }
+
+    #[test]
+    fn newtone_oracle_text() {
+        use newtone::*;
+        // Oracle dump of newtonefx::paramText from liblynx_core.a.
+        assert_eq!(param_text(0, 0.0), "off");
+        assert_eq!(param_text(0, 0.3), "off");
+        assert_eq!(param_text(0, 0.5), "on");
+        assert_eq!(param_text(0, 0.7), "on");
+        assert_eq!(param_text(0, 1.0), "on");
+        assert_eq!(param_text(1, 0.5), "");
+        assert_eq!(to_param(false), 0.0);
+        assert_eq!(to_param(true), 1.0);
+        assert!(!from_param(0.3));
+        assert!(from_param(0.5));
+    }
+
+    #[test]
+    fn fruity_filter_oracle_texts_and_mapping() {
+        use fruity_filter::*;
+        // Oracle dump of flfilter::filterParamText from liblynx_core.a (v = 0, .1, .25, .3, .5, .7, .75, .9, 1).
+        let texts: [[&str; 9]; PARAM_COUNT] = [
+            ["0 Hz", "108 Hz", "353 Hz", "465 Hz", "1152 Hz", "2479 Hz", "2974 Hz", "5101 Hz", "7350 Hz"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["0%", "10%", "25%", "30%", "50%", "70%", "75%", "90%", "100%"],
+            ["Off", "Off", "Off", "Off", "On", "On", "On", "On", "On"],
+            ["Off", "Off", "Off", "Off", "On", "On", "On", "On", "On"],
+        ];
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.5, 0.7, 0.75, 0.9, 1.0];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "filterParamText({p}, {v})");
+            }
+        }
+        assert_eq!(param_text(-1, 0.5), "");
+        assert_eq!(param_text(PARAM_COUNT as i32, 0.5), "");
+        // Oracle dump of flfilter::filterToParams.
+        let states: [State; 4] = [
+            State::default(),
+            State { raw: [0; 6], center: false },
+            State { raw: [1024, 1024, 1024, 1024, 1024, 1], center: true },
+            State { raw: [333, 700, 512, 256, 900, 1], center: false },
+        ];
+        let params: [[u32; PARAM_COUNT]; 4] = [
+            [0x3f80_0000, 0x3e4d_0000, 0x3f80_0000, 0x0000_0000, 0x3f00_0000, 0x0000_0000, 0x0000_0000],
+            [0; PARAM_COUNT],
+            [0x3f80_0000; PARAM_COUNT],
+            [0x3ea6_8000, 0x3f2f_0000, 0x3f00_0000, 0x3e80_0000, 0x3f61_0000, 0x3f80_0000, 0x0000_0000],
+        ];
+        for (s, want) in states.iter().zip(params.iter()) {
+            let mut got = [0.0f32; PARAM_COUNT];
+            to_params(s, &mut got);
+            assert_eq!(got.map(f32::to_bits), *want, "toParams({s:?})");
+            assert_eq!(from_params(&got), *s);
+        }
+    }
+
+    #[test]
+    fn free_filter_oracle_texts() {
+        use free_filter::*;
+        // Oracle dump of flfilter::freeFilterParamText from liblynx_core.a.
+        let values = [0.0f32, 0.1, 0.25, 0.3, 0.35, 0.5, 0.6, 0.65, 0.7, 0.75, 0.9, 1.0];
+        let texts: [[&str; 12]; PARAM_COUNT] = [
+            ["Low pass", "Low pass", "Band pass", "High pass", "High pass", "Notch", "Low shelf", "Low shelf", "Low shelf", "Peaking", "High shelf", "High shelf"],
+            ["10 Hz", "104 Hz", "357 Hz", "489 Hz", "654 Hz", "1457 Hz", "2400 Hz", "3061 Hz", "3895 Hz", "4944 Hz", "10030 Hz", "16000 Hz"],
+            ["0%", "10%", "25%", "30%", "35%", "50%", "60%", "65%", "70%", "75%", "90%", "100%"],
+            ["-18.0 dB", "-14.4 dB", "-9.0 dB", "-7.2 dB", "-5.4 dB", "+0.0 dB", "+3.6 dB", "+5.4 dB", "+7.2 dB", "+9.0 dB", "+14.4 dB", "+18.0 dB"],
+            ["Off", "Off", "Off", "Off", "Off", "On", "On", "On", "On", "On", "On", "On"],
+        ];
+        for (k, &v) in values.iter().enumerate() {
+            for p in 0..PARAM_COUNT as i32 {
+                assert_eq!(param_text(p, v), texts[p as usize][k], "paramText({p}, {v})");
+            }
+        }
+        // Every FL type is reachable, including the two the sampled oracle grid never shows.
+        let shown: Vec<&str> = [0.0f32, 0.2, 0.3, 0.5, 0.6, 0.75, 1.0]
+            .iter()
+            .map(|&v| TYPES.iter().find(|&&t| t == param_text(0, v)).copied().unwrap())
+            .collect();
+        for t in TYPES {
+            assert!(shown.contains(&t), "type {t} unreachable: {shown:?}");
+        }
+        assert_eq!(param_text(5, 0.5), "");
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod emphasizer_fx;
 pub mod equo_fx;
 pub mod multiband_delay_fx;
 pub mod sse_mode;
+pub mod effect_response;
 pub mod fl_legacy_fx;
 pub mod convolver_fx;
 pub mod channel_misc_fx;

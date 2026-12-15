@@ -716,4 +716,196 @@ mod tests {
         assert!(!euclidean_hit(i32::MAX, 1, i32::MIN, i32::MAX));
         assert!(!euclidean_hit(0, 1, 0, 0) && !euclidean_hit(-4, 1, 0, 0));
     }
+
+    // NoteTools.cpp inScale / snapToScale / stepOnScale over every key of every scale.
+    #[test]
+    fn scale_and_snap_cover_every_key() {
+        let n = scales().len() as i32;
+        for scale in 0..=n {
+            for root in [-1, 0, 5, 11] {
+                for key in 0..128 {
+                    let snapped = snap_to_scale(key, root, scale);
+                    assert!((0..128).contains(&snapped));
+                    if scale > 0 && scale < n {
+                        assert!(in_scale(snapped, root, scale), "key {key} root {root} scale {scale}");
+                        assert!((snapped - key).abs() <= 11);
+                    } else {
+                        assert_eq!(snapped, key);
+                    }
+                    let up = step_on_scale(key, 1, root, scale);
+                    let down = step_on_scale(key, -1, root, scale);
+                    assert!((0..128).contains(&up) && (0..128).contains(&down));
+                    if scale <= 0 || scale >= n {
+                        assert_eq!(up, (key + 1).min(127));
+                        assert_eq!(down, (key - 1).max(0));
+                    } else {
+                        assert!(up == key || in_scale(up, root, scale));
+                        assert!(down == key || in_scale(down, root, scale));
+                    }
+                }
+            }
+        }
+        assert!(in_scale(61, 0, -1) && in_scale(61, 0, 99));
+        // direction 0 returns the key unchanged, even out of range
+        assert_eq!(step_on_scale(200, 0, 0, 1), 200);
+        assert_eq!(step_on_scale(-5, 0, 0, 1), -5);
+        assert_eq!(step_on_scale(127, 1, 0, 1), 127);
+        assert_eq!(step_on_scale(0, -1, 0, 1), 0);
+        // names are exact and case-sensitive
+        assert_eq!(scale_named("Major"), 1);
+        assert_eq!(scale_named("major"), 0);
+        assert_eq!(scale_named(""), 0);
+    }
+
+    // NoteTools.cpp KeyRows::step: the folded key between rows, rows past the ends, an empty list.
+    #[test]
+    fn key_rows_step_edges() {
+        let all = key_rows(0, 0, false);
+        assert_eq!(all.step(60, 1000), 127);
+        assert_eq!(all.step(60, -1000), 0);
+        let none = KeyRows { key_of_row: [0; 128], row_of_key: [-1; 128], count: 0 };
+        assert_eq!(none.step(60, 5), 60);
+        assert_eq!(none.step(-5, -5), 0);
+        let picked = key_rows_of(&[36, 38, 40, 200, -1, 36]);
+        assert_eq!(picked.count, 3);
+        assert_eq!(picked.step(37, 1), 38); // one step reaches the shown key above
+        assert_eq!(picked.step(37, 2), 40);
+        assert_eq!(picked.step(37, 0), 38);
+        assert_eq!(picked.step(37, -1), 36);
+        assert_eq!(picked.step(127, 1), 40); // above the top row
+        assert_eq!(picked.step(127, -1), 40);
+        assert_eq!(picked.step(0, 0), 36); // below the bottom row
+        assert_eq!(picked.step(0, 1), 36);
+        // no scale with Fold to scale: every key stays
+        assert_eq!(key_rows(0, 0, true).count, 128);
+        assert_eq!(key_rows(0, 99, true).count, 128);
+    }
+
+    // NoteTools.cpp moveKeysOnScale: originals pair by position, bad indices are skipped, +delta clamps.
+    #[test]
+    fn move_keys_on_scale_originals_and_bounds() {
+        let major = scale_named("Major");
+        let mut p = pattern(&[10, 125, 60]);
+        let originals = vec![Note { key: 0, ..Default::default() }, Note { key: 126, ..Default::default() }];
+        move_keys_on_scale(&mut p, &[1, 2, 0], &originals, 10, 0, major);
+        assert_eq!(p.notes[0].key, 10); // no original left
+        assert_eq!(p.notes[1].key, 9); // 0 + 10
+        assert_eq!(p.notes[2].key, 127); // 126 + 10 clamps to 127
+        move_keys_on_scale(&mut p, &[-1, 99], &originals, 5, 0, major);
+        assert_eq!([p.notes[0].key, p.notes[1].key, p.notes[2].key], [10, 9, 127]);
+        move_keys_on_scale(&mut p, &[0], &originals, 0, 0, major);
+        assert_eq!(p.notes[0].key, 10);
+    }
+
+    // NoteTools.cpp selection: time-order ties, the overlap boundary, same-start nesting,
+    // the velocity tolerance, fraction clamps and the random draw order.
+    #[test]
+    fn select_helpers_ties_and_boundaries() {
+        let mut p = Pattern::default();
+        p.notes = vec![
+            n153(0, 10, 60, 3, false),
+            n153(10, 5, 60, 0, false),
+            n153(9, 1, 60, 0, false),
+            n153(0, 5, 61, 1, false),
+            n153(0, 10, 65, 1, false),
+            n153(0, 5, 60, 1, false),
+        ]
+        .into();
+        // a tie on (start, key) keeps the pattern order: [0, 5, 4], every other one
+        assert_eq!(select_odd(&p, &[0, 4, 5]), vec![0, 4]);
+        assert_eq!(select_overlapping(&p, &[0, 1, 2, 3]), vec![2]);
+        assert_eq!(select_stacked(&p, &[0, 5]), vec![5]); // the shorter note inside the longer one
+        // the 1e-6 tolerance of selectByVelocity
+        p.notes[0].velocity = 0.5;
+        assert_eq!(select_by_velocity(&p, &[0], 0.4999995, 0.5000005), vec![0]);
+        assert!(select_by_velocity(&p, &[0], 0.500002, 1.0).is_empty());
+        assert!(select_by_velocity(&p, &[0], 0.0, 0.499998).is_empty());
+        // loudest keeps at least one, clamps the fraction, and ties keep the lower index
+        let mut v = Pattern::default();
+        for vel in [0.5f32, 0.5, 0.9] {
+            v.notes.push(Note { velocity: vel, ..Default::default() });
+        }
+        assert_eq!(select_loudest(&v, &[0, 1, 2], 0.0, true), vec![2]);
+        assert_eq!(select_loudest(&v, &[0, 1, 2], 0.5, true), vec![0, 2]);
+        assert_eq!(select_loudest(&v, &[0, 1, 2], 0.5, false), vec![0, 1]);
+        assert_eq!(select_loudest(&v, &[0, 1, 2], 2.0, true), vec![0, 1, 2]);
+        // random: fraction clamps and invalid indices use no draw
+        let all = vec![0, 1, 2, 3, 4, 5];
+        let half = select_random(&p, &all, 0.5, 7);
+        assert_eq!(select_random(&p, &[0, 1, 2, 3, 4, 5, 99, -1], 0.5, 7), half);
+        assert_eq!(select_random(&p, &all, 2.0, 7), all);
+        assert!(select_random(&p, &all, -1.0, 7).is_empty());
+        // invert: selected values outside `all` are ignored
+        assert_eq!(invert_selection(&[0, 1], &[1, 5]), vec![0]);
+        assert_eq!(invert_selection(&[2, 0, 2], &[0, 0]), vec![2]);
+        let mut q = pattern(&[60]);
+        set_colour(&mut q, &[0], i32::MIN);
+        assert_eq!(q.notes[0].colour, 0);
+        set_colour(&mut q, &[0], i32::MAX);
+        assert_eq!(q.notes[0].colour, NOTE_COLOUR_COUNT - 1);
+    }
+
+    // NoteTools.cpp groups / chance groups: ids count past the highest, a new chance group
+    // plays at 100 %, ungroup keeps the chance, regroup renames chance-only notes.
+    #[test]
+    fn group_and_chance_edges() {
+        let mut p = Pattern::default();
+        p.notes = vec![Note::default(); 6].into();
+        p.notes[0].chance = 0.25;
+        group_chance(&mut p, &[0, 1], true);
+        assert_eq!((p.notes[0].chance_group, p.notes[0].chance_one, p.notes[0].chance), (1, true, 1.0));
+        group_chance(&mut p, &[2, 3], false);
+        assert_eq!((p.notes[2].chance_group, p.notes[2].chance_one), (2, false));
+        p.notes[0].chance = 0.4;
+        ungroup_chance(&mut p, &[0]);
+        assert_eq!((p.notes[0].chance_group, p.notes[0].chance_one, p.notes[0].chance), (0, false, 0.4));
+        // chance-only notes are renamed too
+        p.notes[4].chance_group = 2;
+        p.notes[5].chance_group = 2;
+        regroup(&mut p, &[4, 5]);
+        assert_eq!((p.notes[4].chance_group, p.notes[5].chance_group), (3, 3));
+        assert_eq!(p.notes[2].chance_group, 2); // not edited: keeps its id
+        // spread copies the edited note's chance inside its chance group
+        p.notes[2].chance_group = 10;
+        p.notes[3].chance_group = 10;
+        p.notes[2].chance = 0.3;
+        spread_group_chance(&mut p, &[2]);
+        assert_eq!(p.notes[3].chance, 0.3);
+        p.notes[2].chance_group = 0;
+        p.notes[2].chance = 0.9;
+        spread_group_chance(&mut p, &[2]);
+        assert_eq!(p.notes[2].chance, 0.9);
+        // a group id counts past the highest one
+        p.notes[1].group = 5;
+        group_notes(&mut p, &[2, 3]);
+        assert_eq!(p.notes[2].group, 6);
+        group_notes(&mut p, &[0, 0]); // one unique index is no group
+        assert_eq!(p.notes[0].group, 0);
+        assert!(group_of(&p, -1).is_empty());
+        assert_eq!(group_of(&p, 2), vec![2, 3]);
+    }
+
+    // NoteTools.cpp euclideanHit: a full cycle has min(pulses, steps) hits, rotation is a phase.
+    #[test]
+    fn euclidean_hits_wrap_and_clamp() {
+        for s in -8..16 {
+            assert_eq!(euclidean_hit(8, 3, 0, s), euclidean_hit(8, 3, 0, (s % 8 + 8) % 8));
+        }
+        for s in 0..4 {
+            assert!(euclidean_hit(4, 9, 0, s));
+        }
+        for steps in 1..=32 {
+            for pulses in 0..=steps + 2 {
+                for rotation in [-33, -1, 0, 1, 32] {
+                    let hits = (0..steps).filter(|&s| euclidean_hit(steps, pulses, rotation, s)).count() as i32;
+                    assert_eq!(hits, pulses.min(steps), "steps {steps} pulses {pulses} rot {rotation}");
+                }
+            }
+        }
+        for rot in -40..=40 {
+            for s in 0..8 {
+                assert_eq!(euclidean_hit(8, 3, rot, s), euclidean_hit(8, 3, 0, s + rot));
+            }
+        }
+    }
 }

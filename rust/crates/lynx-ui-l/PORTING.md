@@ -78,7 +78,9 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
 - `preset_io.rs`: the preset bar's file I/O through `PresetStore` and `HostedPlugin` (read, header
   and size checks, state save/load, write) over `preset_container`.
 - `window.rs` ← `PluginWindow.cpp`: `crashPrompt`, `alwaysSeparateHint`,
-  `canAlwaysRunSeparately`, `allPluginParameterTargets` and the wrapper settings pages.
+  `canAlwaysRunSeparately`, `allPluginParameterTargets`, the wrapper settings pages, the Processing
+  menu (buffer options, separate-process choices, MIDI input port), `moduleOfPlugin`, `bitsText`,
+  the latency line and the MIDI port combo ids.
 - `monitor.rs` ← `PluginMonitorWindow.cpp`: the dropout sentence (over `dropouts::DropoutInfo`),
   millisecond read-outs and load bands.
 - `off_panel.rs` ← `PluginsOffPanel.cpp`: row state tag, failure reason, row line, button rules,
@@ -113,13 +115,13 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
 
 ## Tests
 
-`cargo test -p lynx-ui-l`: 132 tests (static count). They cover the ported core models (art ids,
+`cargo test -p lynx-ui-l`: 137 tests (static count). They cover the ported core models (art ids,
 preset mix, natural order and merged preset listing, the detail chain, plugin drop), the preset
 bar and file I/O, the `.lynxpreset` container and VST2 `.fxp/.fxb` format, the perfmon model, the
 PNG decoder and picker scaling, the off-panel controller, the monitor filter, FL's tile packing,
 tab font size and list columns, PNG headers and the picture-loading decisions, the manager's table
-interactions, the wrapper pages, the dropout sentences, the scripted key-test run, the header
-title's fitting and two-line layout, and the Glow/Neon/Hardware/Vivid knob geometry.
+interactions, the wrapper pages and Processing menu, the dropout sentences, the scripted key-test
+run, the header title's fitting and two-line layout, and the Glow/Neon/Hardware/Vivid knob geometry.
 
 No matching `tests/*Tests.inc` covers these helpers directly. The core tests that do exist
 (`PluginDrop190hfTests.inc`, `PluginPresets162Tests.inc`, …) target the C++ core and are the

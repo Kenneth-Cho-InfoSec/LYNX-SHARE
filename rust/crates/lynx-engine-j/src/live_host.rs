@@ -505,6 +505,39 @@ mod tests {
     use super::*;
     use crate::remote_control::ServerState;
 
+    // RemoteHistory.h: undo and redo move one bounded stack; a new edit drops the redo
+    // side and a cancelled step changes nothing.
+    #[test]
+    fn history_undo_redo_is_bounded() {
+        fn set(host: &mut LiveHost, bpm: f64) {
+            host.edit_song(&mut |song| { song.bpm = bpm; Ok(()) }, &|| false).unwrap();
+        }
+
+        let mut host = LiveHost::new(Song::default(), "epoch");
+        set(&mut host, 140.0);
+        assert!(host.can_undo());
+        assert!(!host.can_redo());
+        host.undo(&|| false).unwrap();
+        assert_eq!(host.song.bpm, 130.0);
+        assert!(host.can_redo());
+        host.redo(&|| false).unwrap();
+        assert_eq!(host.song.bpm, 140.0);
+        set(&mut host, 150.0);
+        assert!(!host.can_redo());
+        assert!(host.undo(&|| true).is_err());
+        assert_eq!(host.song.bpm, 150.0);
+
+        let mut deep = LiveHost::new(Song::default(), "epoch");
+        for i in 0..130 {
+            set(&mut deep, 1000.0 + i as f64);
+        }
+        for _ in 0..128 {
+            deep.undo(&|| false).unwrap();
+        }
+        assert!(!deep.can_undo());
+        assert_eq!(deep.song.bpm, 1001.0);
+    }
+
     #[test]
     fn live_host_guarded_project_edit_over_loopback() {
         let mut song = Song::default();

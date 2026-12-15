@@ -27,21 +27,120 @@ fn atoi(s: &str) -> i32 {
     (sign * v) as i32
 }
 
+/// `sscanf` `%d` at `pos`: leading whitespace, optional sign, digits (clamped on overflow).
+fn scan_i(s: &str, pos: &mut usize) -> Option<i64> {
+    let b = s.as_bytes();
+    let mut p = *pos;
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
+        p += 1;
+    }
+    let digits = p;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
+    }
+    if p == digits {
+        return None;
+    }
+    *pos = p;
+    s[start..p].parse::<i64>().ok().or_else(|| Some(if s[start..].starts_with('-') { i64::MIN } else { i64::MAX }))
+}
+
+/// `strtod` longest valid prefix at `pos` (decimal, or inf/nan), as sscanf `%lf` reads it.
+fn scan_f(s: &str, pos: &mut usize) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut p = *pos;
+    while p < b.len() && b[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let start = p;
+    let rest = s[p..].to_ascii_lowercase();
+    let neg = rest.starts_with('-');
+    let body = rest.strip_prefix(['-', '+']).unwrap_or(&rest);
+    for word in ["infinity", "inf", "nan"] {
+        if body.starts_with(word) {
+            *pos = p + (rest.len() - body.len()) + word.len();
+            return Some(if neg { -1.0 } else { 1.0 } * if word == "nan" { f64::NAN } else { f64::INFINITY });
+        }
+    }
+    if p < b.len() && (b[p] == b'-' || b[p] == b'+') {
+        p += 1;
+    }
+    let mut digit = false;
+    while p < b.len() && b[p].is_ascii_digit() {
+        p += 1;
+        digit = true;
+    }
+    if p < b.len() && b[p] == b'.' {
+        p += 1;
+        while p < b.len() && b[p].is_ascii_digit() {
+            p += 1;
+            digit = true;
+        }
+    }
+    if !digit {
+        return None;
+    }
+    if p < b.len() && (b[p] == b'e' || b[p] == b'E') {
+        let mut e = p + 1;
+        if e < b.len() && (b[e] == b'-' || b[e] == b'+') {
+            e += 1;
+        }
+        let ds = e;
+        while e < b.len() && b[e].is_ascii_digit() {
+            e += 1;
+        }
+        if e > ds {
+            p = e;
+        }
+    }
+    *pos = p;
+    s[start..p].parse::<f64>().ok()
+}
+
+fn comma(s: &str, pos: &mut usize) -> bool {
+    if s.as_bytes().get(*pos) == Some(&b',') {
+        *pos += 1;
+        true
+    } else {
+        false
+    }
+}
+
 fn atof(s: &str) -> f64 {
-    s.trim().parse().unwrap_or(0.0)
+    let mut p = 0;
+    scan_f(s, &mut p).unwrap_or(0.0)
 }
 
 fn parse_note(s: &str) -> Option<RefNote> {
-    let f: Vec<&str> = s.split(',').collect();
-    if f.len() < 5 {
+    // sscanf("%d,%d,%lf,%lf,%lf") == 5
+    let mut p = 0;
+    let start = scan_i(s, &mut p)?;
+    if !comma(s, &mut p) {
         return None;
     }
+    let key = scan_i(s, &mut p)?;
+    if !comma(s, &mut p) {
+        return None;
+    }
+    let init_vol = scan_f(s, &mut p)?;
+    if !comma(s, &mut p) {
+        return None;
+    }
+    let final_vol = scan_f(s, &mut p)?;
+    if !comma(s, &mut p) {
+        return None;
+    }
+    let pitch_offset = scan_f(s, &mut p)?;
     Some(RefNote {
-        start: f[0].trim().parse().ok()?,
-        key: f[1].trim().parse().ok()?,
-        init_vol: f[2].trim().parse().ok()?,
-        final_vol: f[3].trim().parse().ok()?,
-        pitch_offset: f[4].trim().parse().ok()?,
+        start: start.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        key: key.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        init_vol,
+        final_vol,
+        pitch_offset,
     })
 }
 

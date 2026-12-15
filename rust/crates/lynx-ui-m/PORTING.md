@@ -5,7 +5,7 @@ The C++ sources this crate owns are the `Window*`, `Menu*`, `Popup*`, `Hint*`, `
 window management, painting and engine wiring; this crate ports the non-drawing decisions. The JUCE components and the
 final `juce::Graphics` calls stay as host glue.
 
-`cargo test -p lynx-ui-m` is green (145 tests).
+`cargo test -p lynx-ui-m` is green (186 tests).
 
 ## Ported
 
@@ -27,6 +27,7 @@ final `juce::Graphics` calls stay as host glue.
 | `plugin_preset_menu.rs` | `ui/PluginPresetMenu.cpp` | Preset file kinds and the 64 MiB read limit, the VST2 `.fxp` / `.fxb` load decision (other plugin, chunk needs in-process, parameter mismatch, bank), the preset list and current entry, and the preset menu's structure (programs in a submenu past 32, user presets, delete only inside the root, instrument-only audition). Own tests. |
 | `generator_preset_menu.rs` | `ui/GeneratorPresetMenu.cpp` | Generator preset file rules (extension, exists, looks like a preset; 256 MiB read limit), the display name fallback, the saved file name, the folder path and whether a preset fits a channel's engine. Own tests. |
 | `ara_menu.rs` | `ui/AraMenu.cpp` | The ARA class text in a binary, the bundle's architecture folder, clip / slot validity, `araByDefault`, the clip menu's items (plugins, insert or channel editing in use, find plugins) and the unique VST3 files to rescan. The song-side ARA rules are in `lynx-plugin-c`. Own tests. |
+| `clean_voice_menu.rs` | `ui/CleanVoiceMenu.h` | The "Clean voice" menu model shared by the Simple layout's track menu and the Mixer's: the two Apply lines (enabled only for a real insert, the chain in use ticked) and Remove (only when the chain is there), plus the chain's slot count (4, or 5 with noise reduction) the no-room warning names. The chain itself is `lynx-dsp-e::clean_voice`; the `PopupMenu` and warning box are host glue. Sizes from `tests/BandlabExtras190chTests.inc`. |
 | `loop_starter_window.rs` | `ui/LoopStarterWindow.cpp` | On lynx-core's `Song`: the one-shot category labels and list, the genre of a Loop Starter channel, applying a sample, the current loop pattern and its channels, which channels a dice / steps action touches (locked ones only when several), the recent-sample window, generation jobs, category eligibility, the dice selection, the selected genre and the panel height. Own tests. |
 | `adr_rules.rs` | `ui/AdrWindow.cpp` | The lifecycle decisions as data: transport start/stop action, record options, finish effects, fresh-take clip detection, insert choices and cue-button enablement. Own tests. |
 | `adr_window.rs` | `ui/AdrWindow.cpp` | On lynx-core's `Song` and video models: song time to ticks, timecode text and back, clip index by uid, and take resampling. The ADR session model is `lynx-core::adr`. Own tests. |

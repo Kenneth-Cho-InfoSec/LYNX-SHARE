@@ -631,5 +631,64 @@ mod tests {
         let s = from_utf8("héllo ✓");
         assert_eq!(to_utf8(&s), "héllo ✓");
         assert_eq!(to_utf8(&from_utf8("")), "");
+        // a surrogate pair (Fpc.cpp toUtf8)
+        assert_eq!(from_utf8("😀"), vec![0xD83D, 0xDE00]);
+        assert_eq!(to_utf8(&[0xD83D, 0xDE00]), "😀");
+    }
+
+    // Derived from Fpc.h pad flags and the envelope record: bits and points survive.
+    #[test]
+    fn pad_flags_and_envelope_points() {
+        let mut p = Pad::default();
+        assert!(!p.muted() && !p.soloed() && !p.one_layer_at_a_time());
+        p.flags = 1 | 2 | 8;
+        assert!(p.muted() && p.soloed() && p.one_layer_at_a_time());
+        p.flags = 4;
+        assert!(!p.muted() && !p.soloed() && !p.one_layer_at_a_time());
+
+        let mut kit = empty_kit();
+        kit.pads[3].envelopes[0].points.push(EnvelopePoint { time: 2.0, value: 0.25, tension: -0.5, kind: 0x8000_0001 });
+        let back = read(&write(&kit)).unwrap();
+        assert_eq!(back.pads[3].envelopes[0], kit.pads[3].envelopes[0]);
+    }
+
+    // Derived from Fpc.cpp read: only the first of a known chunk is read; later ones stay raw in place.
+    #[test]
+    fn duplicate_known_chunks_become_extra() {
+        let wide = wide_text(NEWEST_VERSION);
+        let items = vec![
+            Item { id: ID_LOOP, body: text_bytes(&from_utf8("first"), wide) },
+            Item { id: ID_LOOP, body: text_bytes(&from_utf8("second"), wide) },
+            Item { id: ID_OPTION3, body: vec![1] },
+            Item { id: ID_OPTION3, body: vec![2] },
+        ];
+        let mut bytes = NEWEST_VERSION.to_le_bytes().to_vec();
+        bytes.extend(container(items, &[]));
+        let kit = read(&bytes).unwrap();
+        assert_eq!(kit.midi_loop, Some(from_utf8("first")));
+        assert_eq!(kit.option_3, Some(vec![1]));
+        assert_eq!(kit.extra.iter().map(|c| c.id).collect::<Vec<_>>(), vec![ID_LOOP, ID_OPTION3]);
+        let once = write(&kit);
+        let twice = write(&read(&once).unwrap());
+        assert_eq!(once, twice); // the raw chunks reach a fixed place
+    }
+
+    // Pad and layer fields keep their values through the file.
+    #[test]
+    fn pad_and_layer_fields_roundtrip() {
+        let mut kit = empty_kit();
+        let pad = &mut kit.pads[5];
+        pad.name = from_utf8("Snare ✓");
+        pad.volume = -3;
+        pad.flags = 1 | 8;
+        pad.trigger[7] = 9;
+        pad.more_params = vec![11, 22];
+        pad.layers[0].path = from_utf8("C:\\x.wav");
+        pad.layers[0].velocity_low = 10;
+        pad.layers[0].velocity_high = 100;
+        pad.layers[0].more_params = vec![1, 2];
+        let back = read(&write(&kit)).unwrap();
+        assert_eq!(back.pads[5], kit.pads[5]);
+        assert!(back.pads[5].muted() && back.pads[5].one_layer_at_a_time());
     }
 }

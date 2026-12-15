@@ -5,6 +5,14 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use lynx_core::cowvector::CowVector;
+use lynx_core::song::channel::{ChannelDef, InstrumentKind};
+use lynx_core::song::mixer::{EffectSlot, PatcherDoc};
+use lynx_core::song::Song;
+
+/// FL's project-data recording folder, relative to the project file's folder.
+pub const RECORDED_SUBFOLDER: &str = "Audio/Recorded";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupKind {
     Autosaved,
@@ -349,6 +357,285 @@ pub fn unused_recordings(recorded: &[String], referenced: &[String]) -> Vec<Stri
     unused
 }
 
+// --- sample paths (`referencedSamples` / `packagePlan` / `resolveProjectSamples`, ProjectSafety.cpp) ---
+// The walk over a song's samples is `MissingFiles.cpp`'s `forEachSample` (channels, zones, stand-ins,
+// freeze stems, the Video Player's video, Patcher graphs, video tracks, mixer effects); the Video
+// Player's path lives inside its plugin state, read/written via `lynx-core-j`'s video_player.
+
+fn uses_channel_sample(kind: InstrumentKind) -> bool {
+    matches!(
+        kind,
+        InstrumentKind::Sampler
+            | InstrumentKind::AudioClip
+            | InstrumentKind::Granulizer
+            | InstrumentKind::Wavetraveller
+            | InstrumentKind::Fruityslicer
+            | InstrumentKind::Slicex
+            | InstrumentKind::Threeosc
+            | InstrumentKind::Soundfont
+    )
+}
+
+/// Lower-case, one kind of separator, no trailing separator: two spellings of the same path compare equal.
+fn path_key(path: &str) -> String {
+    let mut key: String = path
+        .chars()
+        .map(|c| if c == '\\' || c == '/' { '/' } else { c.to_ascii_lowercase() })
+        .collect();
+    while key.len() > 1 && key.ends_with('/') {
+        key.pop();
+    }
+    key
+}
+
+/// The last component of a path ('\\' and '/' both separate; trailing separators dropped).
+pub fn path_file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        Some(at) => &trimmed[at + 1..],
+        None => trimmed,
+    }
+}
+
+fn collect_channel(c: &ChannelDef, out: &mut Vec<String>) {
+    if uses_channel_sample(c.instrument) && !c.sample_path.is_empty() {
+        out.push(c.sample_path.clone());
+    }
+    if c.instrument != InstrumentKind::Flkeys {
+        for z in &c.zones {
+            if !z.path.is_empty() {
+                out.push(z.path.clone());
+            }
+        }
+    }
+    for s in &c.stand_ins {
+        if !s.path.is_empty() {
+            out.push(s.path.clone());
+        }
+    }
+    for s in &c.freeze.stems {
+        if !s.path.is_empty() {
+            out.push(s.path.clone());
+        }
+    }
+    if c.instrument == InstrumentKind::Videoplayer {
+        if let Some(vs) = lynx_core_j::video_player::read(c.plugin_state.vec()) {
+            if !vs.path.is_empty() {
+                out.push(vs.path);
+            }
+        }
+    }
+    collect_doc(&c.patcher, out);
+}
+
+fn collect_slot(slot: &EffectSlot, out: &mut Vec<String>) {
+    if !slot.sample_path.is_empty() {
+        out.push(slot.sample_path.clone());
+    }
+    for branch in &slot.branches {
+        for child in &branch.chain {
+            collect_slot(child, out);
+        }
+    }
+    collect_doc(&slot.patcher, out);
+}
+
+fn collect_doc(doc: &PatcherDoc, out: &mut Vec<String>) {
+    for n in doc.nodes.vec() {
+        if n.generator {
+            collect_channel(&n.channel, out);
+        } else {
+            collect_slot(&n.effect, out);
+        }
+        for h in &n.bus_heads {
+            if let Some(head) = &h.head {
+                collect_slot(head, out);
+            }
+        }
+    }
+}
+
+fn for_each_sample_mut(song: &mut Song, f: &mut dyn FnMut(&mut String)) {
+    fn channel_mut(c: &mut ChannelDef, f: &mut dyn FnMut(&mut String)) {
+        if uses_channel_sample(c.instrument) {
+            f(&mut c.sample_path);
+        }
+        if c.instrument != InstrumentKind::Flkeys {
+            for z in &mut c.zones {
+                f(&mut z.path);
+            }
+        }
+        for s in &mut c.stand_ins {
+            f(&mut s.path);
+        }
+        for s in &mut c.freeze.stems {
+            f(&mut s.path);
+        }
+        if c.instrument == InstrumentKind::Videoplayer {
+            if let Some(mut vs) = lynx_core_j::video_player::read(c.plugin_state.vec()) {
+                if !vs.path.is_empty() {
+                    let mut path = vs.path.clone();
+                    f(&mut path);
+                    if path != vs.path {
+                        vs.path = path;
+                        c.plugin_state = CowVector::from(lynx_core_j::video_player::write(&vs));
+                    }
+                }
+            }
+        }
+        doc_mut(&mut c.patcher, f);
+    }
+    fn slot_mut(slot: &mut EffectSlot, f: &mut dyn FnMut(&mut String)) {
+        f(&mut slot.sample_path);
+        for branch in &mut slot.branches {
+            for child in &mut branch.chain {
+                slot_mut(child, f);
+            }
+        }
+        doc_mut(&mut slot.patcher, f);
+    }
+    fn doc_mut(doc: &mut PatcherDoc, f: &mut dyn FnMut(&mut String)) {
+        for n in doc.nodes.edit() {
+            if n.generator {
+                channel_mut(&mut n.channel, f);
+            } else {
+                slot_mut(&mut n.effect, f);
+            }
+            for h in &mut n.bus_heads {
+                if let Some(head) = &mut h.head {
+                    slot_mut(head, f);
+                }
+            }
+        }
+    }
+    for c in song.channels.edit() {
+        channel_mut(c, f);
+    }
+    for track in &mut song.video_tracks {
+        for clip in &mut track.clips {
+            f(&mut clip.path);
+        }
+    }
+    for track in song.mixer.edit() {
+        for s in &mut track.stand_ins {
+            f(&mut s.path);
+        }
+        for slot in track.effects.edit() {
+            slot_mut(slot, f);
+        }
+    }
+}
+
+/// Every user sample file `song` references, once each (by path key), in project order.
+pub fn referenced_samples(song: &Song) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for c in song.channels.vec() {
+        collect_channel(c, &mut all);
+    }
+    for track in &song.video_tracks {
+        for clip in &track.clips {
+            if !clip.path.is_empty() {
+                all.push(clip.path.clone());
+            }
+        }
+    }
+    for track in song.mixer.vec() {
+        for s in &track.stand_ins {
+            if !s.path.is_empty() {
+                all.push(s.path.clone());
+            }
+        }
+        for slot in track.effects.vec() {
+            collect_slot(slot, &mut all);
+        }
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for p in all {
+        if !paths.iter().any(|q| path_key(q) == path_key(&p)) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+/// Points the song's samples to their place in a package: each referenced file -> "<subfolder>/<file name>",
+/// file names made unique ("kick.wav", "kick_2.wav") when different files share one (case-insensitively).
+pub fn package_plan(song: &Song, subfolder: &str) -> BTreeMap<String, String> {
+    let mut plan = BTreeMap::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for path in referenced_samples(song) {
+        let file = path_file_name(&path);
+        if file.is_empty() {
+            continue;
+        }
+        let dot = file.rfind('.');
+        let (stem, ext) = match dot {
+            Some(d) if d > 0 => (&file[..d], &file[d..]),
+            _ => (file, ""),
+        };
+        let taken = |s: &str| used.contains(&lower(&format!("{s}{ext}")));
+        let name = format!("{}{ext}", unique_name(stem, &taken));
+        used.insert(lower(&name));
+        plan.insert(path, if subfolder.is_empty() { name } else { format!("{subfolder}/{name}") });
+    }
+    plan
+}
+
+/// Points the song's samples at their found copies: original path -> found path (case and separators
+/// ignored). Returns how many references changed. (`MissingFiles.cpp`'s `applyRelocations`.)
+pub fn apply_relocations(song: &mut Song, relocations: &BTreeMap<String, String>) -> i32 {
+    if relocations.is_empty() {
+        return 0;
+    }
+    let by_key: BTreeMap<String, String> =
+        relocations.iter().map(|(from, to)| (path_key(from), to.clone())).collect();
+    let mut changed = 0;
+    for_each_sample_mut(song, &mut |path| {
+        if path.is_empty() {
+            return;
+        }
+        if let Some(to) = by_key.get(&path_key(path)) {
+            if *to != *path {
+                *path = to.clone();
+                changed += 1;
+            }
+        }
+    });
+    changed
+}
+
+/// After loading a project from `project_folder`: relative sample paths become paths inside that folder,
+/// and samples missing where the project saved them are looked for next to the project (the folder itself,
+/// then "samples", "Samples", "Audio", "Audio/Recorded") by file name. Returns how many references changed.
+pub fn resolve_project_samples(song: &mut Song, project_folder: &str, file_exists: &dyn Fn(&str) -> bool) -> i32 {
+    if project_folder.is_empty() {
+        return 0;
+    }
+    let mut moves: BTreeMap<String, String> = BTreeMap::new();
+    for path in referenced_samples(song) {
+        if is_relative_path(&path) {
+            moves.insert(path.clone(), join_path(project_folder, &path));
+            continue;
+        }
+        if file_exists(&path) {
+            continue;
+        }
+        let file = path_file_name(&path);
+        if file.is_empty() {
+            continue;
+        }
+        for sub in ["", "samples", "Samples", "Audio", "Audio/Recorded"] {
+            let folder = if sub.is_empty() { project_folder.to_string() } else { join_path(project_folder, sub) };
+            let candidate = join_path(&folder, file);
+            if file_exists(&candidate) {
+                moves.insert(path.clone(), candidate);
+                break;
+            }
+        }
+    }
+    if moves.is_empty() { 0 } else { apply_relocations(song, &moves) }
+}
+
 pub fn compare_versions(a: &str, b: &str) -> i32 {
     fn numbers(v: &str) -> Vec<i64> {
         let mut parts: Vec<i64> = Vec::new();
@@ -442,16 +729,12 @@ pub fn files_in_command_line(command_line: &str) -> Vec<String> {
     let mut in_token = false;
     let chars: Vec<char> = command_line.chars().collect();
     let mut i: usize = 0;
-    let mut first = true;
     let mut finish = |token: &mut String, in_token: &mut bool, files: &mut Vec<String>| {
-        if *in_token && !first && is_file_argument(token) {
+        if *in_token && is_file_argument(token) {
             files.push(token.clone());
         }
         token.clear();
         *in_token = false;
-        if first {
-            first = false;
-        }
     };
     while i < chars.len() {
         let c = chars[i];
@@ -840,7 +1123,7 @@ mod tests {
         assert!(is_file_argument("song.lynx"));
         assert!(!is_file_argument("--headless"));
         assert_eq!(startup_file_argument(&["%F".into(), "song.lynx".into()]), 1);
-        assert_eq!(files_in_command_line("lynx \"a b.lynx\" c.lynx --flag"), vec!["a b.lynx".to_string(), "c.lynx".to_string()]);
+        assert_eq!(files_in_command_line("\"a b.lynx\" c.lynx --flag"), vec!["a b.lynx".to_string(), "c.lynx".to_string()]);
         assert_eq!(file_argument_path("x%%20.lynx", &|p| p == "x%20.lynx"), "x%20.lynx");
     }
 
@@ -876,5 +1159,132 @@ mod tests {
         assert_eq!(list[0].name, "Song_2 (autosaved on 2026-01-01 at 00h01)");
         assert!(list.iter().any(|e| e.current && e.name == "Song_2"));
         assert!(list.iter().any(|e| e.number == 1 && e.name == "Song"));
+    }
+
+    // tests/SafetyTests118.inc: safety_paths_and_package_plan
+    #[test]
+    fn safety_paths_and_package_plan() {
+        use lynx_core::song::channel::InstrumentKind;
+        assert!(is_relative_path("samples/kick.wav") && !is_relative_path("C:\\x\\kick.wav") && !is_relative_path("/home/a.wav"));
+        assert!(!is_relative_path("\\\\server\\a.wav") && !is_relative_path(""));
+        assert_eq!(join_path("C:\\Projects\\Beat", "samples/kick.wav"), "C:\\Projects\\Beat\\samples\\kick.wav");
+        assert_eq!(join_path("/home/u/Beat/", "samples/kick.wav"), "/home/u/Beat/samples/kick.wav");
+
+        let mut song = Song::default();
+        let mut add = |kind: InstrumentKind, path: &str| {
+            let mut c = ChannelDef::default();
+            c.instrument = kind;
+            c.sample_path = path.to_owned();
+            song.channels.push(c);
+        };
+        add(InstrumentKind::Sampler, "D:\\Drums\\Kick.wav");
+        add(InstrumentKind::Sampler, "E:\\Other\\kick.wav"); // same file name, another file
+        add(InstrumentKind::AudioClip, "D:\\Vox\\lead.flac");
+        add(InstrumentKind::Sampler, "D:\\Drums\\Kick.wav"); // used twice: one entry
+        add(InstrumentKind::Synth, "D:\\ignored.wav"); // not a sample user
+        assert_eq!(referenced_samples(&song).len(), 3);
+
+        let plan = package_plan(&song, "samples");
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan["D:\\Drums\\Kick.wav"], "samples/Kick.wav");
+        assert_eq!(plan["E:\\Other\\kick.wav"], "samples/kick_2.wav");
+        assert_eq!(plan["D:\\Vox\\lead.flac"], "samples/lead.flac");
+
+        // a package opened in /x/Beat: relative paths go inside it; a moved sample is found next to the project
+        assert_eq!(apply_relocations(&mut song, &plan), 4);
+        song.channels.edit()[2].sample_path = "C:\\Old place\\lead.flac".into();
+        let disk = |p: &str| p == "/x/Beat/samples/Kick.wav" || p == "/x/Beat/Audio/lead.flac";
+        assert_eq!(resolve_project_samples(&mut song, "/x/Beat", &disk), 4);
+        assert_eq!(song.channels[0].sample_path, "/x/Beat/samples/Kick.wav");
+        assert_eq!(song.channels[3].sample_path, "/x/Beat/samples/Kick.wav");
+        // not on disk: still a full path for the Missing files dialog
+        assert_eq!(song.channels[1].sample_path, "/x/Beat/samples/kick_2.wav");
+        assert_eq!(song.channels[2].sample_path, "/x/Beat/Audio/lead.flac");
+        assert_eq!(resolve_project_samples(&mut song, "/x/Beat", &disk), 0);
+        assert_eq!(resolve_project_samples(&mut song, "", &disk), 0);
+    }
+
+    // The walk also covers zones (except FL Keys), effect slots/branches, Patcher nodes,
+    // stand-ins, freeze stems, video tracks and the Video Player's video (MissingFiles.cpp).
+    #[test]
+    fn referenced_samples_walk_covers_zones_effects_and_video() {
+        use lynx_core::song::channel::{InstrumentKind, SampleZone};
+        use lynx_core::song::mixer::{EffectBranch, MixerTrack, PatchNode};
+        use lynx_core::song::{VideoClip, VideoTrack};
+
+        let mut song = Song::default();
+        let mut ch = ChannelDef::default();
+        ch.instrument = InstrumentKind::Sampler;
+        ch.sample_path = "C:\\gone\\kick.wav".into();
+        ch.zones.push(SampleZone { path: "C:\\gone\\piano.wav".into(), ..Default::default() });
+        song.channels.push(ch);
+        let mut keys = ChannelDef::default();
+        keys.instrument = InstrumentKind::Flkeys;
+        keys.zones.push(SampleZone { path: "C:\\gone\\flkeys.wav".into(), ..Default::default() });
+        song.channels.push(keys);
+        let mut fx = EffectSlot::default();
+        fx.sample_path = "C:\\gone\\tune.wav".into();
+        let mut parallel = EffectSlot::default();
+        parallel.branches.push(EffectBranch { chain: vec![fx], gain: 1.0 });
+        let mut gen_node = PatchNode::default();
+        gen_node.generator = true;
+        gen_node.channel.instrument = InstrumentKind::Sampler;
+        gen_node.channel.sample_path = "C:\\gone\\inpatcher.wav".into();
+        parallel.patcher.nodes.push(gen_node);
+        song.mixer = CowVector::from_vec(vec![MixerTrack::default()]);
+        song.mixer.edit()[0].effects.push(parallel);
+        let mut track = VideoTrack::default();
+        track.clips.push(VideoClip { path: "C:\\gone\\scene.mov".into(), ..Default::default() });
+        song.video_tracks.push(track);
+
+        let refs = referenced_samples(&song);
+        for want in ["C:\\gone\\kick.wav", "C:\\gone\\piano.wav", "C:\\gone\\tune.wav", "C:\\gone\\inpatcher.wav", "C:\\gone\\scene.mov"] {
+            assert!(refs.iter().any(|p| p == want), "missing {want}: {refs:?}");
+        }
+        assert!(!refs.iter().any(|p| p.contains("flkeys")), "{refs:?}");
+
+        let moves: BTreeMap<String, String> =
+            refs.iter().map(|p| (p.clone(), format!("/here/{}", path_file_name(p)))).collect();
+        assert_eq!(apply_relocations(&mut song, &moves), 5);
+        assert_eq!(apply_relocations(&mut song, &moves), 0);
+    }
+
+    // tests/SafetyTests118.inc: safety_project_extension_and_open_requests + safety_desktop_field_codes_190sq (file-arg half)
+    #[test]
+    fn safety_project_extension_and_open_requests() {
+        assert_eq!(with_project_extension("beat", ".lynx"), "beat.lynx");
+        assert_eq!(with_project_extension("beat.v2", ".lynx"), "beat.v2.lynx");
+        assert_eq!(with_project_extension("beat.lynx", ".lynx"), "beat.lynx");
+        assert_eq!(with_project_extension("BEAT.LYNX", ".lynx"), "BEAT.LYNX");
+        assert_eq!(with_project_extension("lynx", ".lynx"), "lynx.lynx");
+
+        assert!(is_file_argument("beat.lynx") && is_file_argument("/x/beat.lynx") && is_file_argument("C:\\x\\beat.lynx"));
+        assert!(!is_file_argument("") && !is_file_argument("--lang") && !is_file_argument("-psn_0_123"));
+
+        assert_eq!(files_in_command_line(""), Vec::<String>::new());
+        assert_eq!(files_in_command_line("/x/beat.lynx"), vec!["/x/beat.lynx".to_string()]);
+        assert_eq!(files_in_command_line("\"/My Beats/a b.lynx\""), vec!["/My Beats/a b.lynx".to_string()]);
+        assert_eq!(files_in_command_line("\"/a b/c.lynx\" /d.lynx"), vec!["/a b/c.lynx".to_string(), "/d.lynx".to_string()]);
+        assert_eq!(files_in_command_line("/say\\\"hi\\\".lynx"), vec!["/say\"hi\".lynx".to_string()]);
+        assert_eq!(files_in_command_line("-psn_0_123 /x/música.lynx"), vec!["/x/música.lynx".to_string()]);
+
+        for code in ["%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"] {
+            assert!(is_desktop_field_code(code) && !is_file_argument(code), "{code}");
+        }
+        for name in ["%%", "%x", "%", "%FF", "a%F", "%F.lynx", "100%.lynx", "beat.lynx"] {
+            assert!(!is_desktop_field_code(name), "{name}");
+        }
+        assert_eq!(startup_file_argument(&[]), -1);
+        assert_eq!(startup_file_argument(&["%F".into()]), -1);
+        assert_eq!(startup_file_argument(&["%U".into(), "%i".into(), "/x/beat.lynx".into()]), 2);
+        assert_eq!(startup_file_argument(&["beat.lynx".into(), "%F".into()]), 0);
+        assert_eq!(files_in_command_line("%F"), Vec::<String>::new());
+        assert_eq!(files_in_command_line("%U /x/a.lynx %i"), vec!["/x/a.lynx".to_string()]);
+
+        let exists = |p: &str| p == "/x/100% beat.lynx" || p == "/y/a%%b.lynx";
+        assert_eq!(file_argument_path("/x/100%% beat.lynx", &exists), "/x/100% beat.lynx");
+        assert_eq!(file_argument_path("/y/a%%b.lynx", &exists), "/y/a%%b.lynx");
+        assert_eq!(file_argument_path("/z/none%%.lynx", &exists), "/z/none%%.lynx");
+        assert_eq!(file_argument_path("/x/plain.lynx", &exists), "/x/plain.lynx");
     }
 }

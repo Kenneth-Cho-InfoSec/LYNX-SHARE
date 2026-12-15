@@ -16,8 +16,11 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use lynx_core::song::automation::{AutomationTarget, AutomationTargetKind};
 use lynx_core::song::channel::InstrumentKind;
-use lynx_core::song::Song;
+use lynx_core::song::clip::ClipKind;
+use lynx_core::song::mixer::MixerTrack;
+use lynx_core::song::{trackstates, Song};
 use lynx_engine::clip_launcher::{clip_at, MAX_SCENES, MAX_TRACKS};
 
 use crate::preview_player::{BeatSource, PreviewPlayer};
@@ -86,6 +89,7 @@ pub struct SlotTake {
     pub track: i32,
     pub scene: i32,
     pub channel: i32, // -1: audio input take
+    pub insert: i32,  // the armed insert of an audio take (-1: none)
     pub audio: bool,
     pub known: bool,
 }
@@ -101,6 +105,68 @@ pub fn takes_notes(song: &Song, channel: i32) -> bool {
     channel >= 0
         && (channel as usize) < song.channels.len()
         && song.channels[channel as usize].instrument != InstrumentKind::AudioClip
+}
+
+/// Device input channels an insert's source uses: `{ first, count }` (`count` 0 = none or not
+/// available) — `core/LiveInput.h inputChannelsOf`.
+pub fn input_channels_of(track: &MixerTrack, device_channels: i32) -> (i32, i32) {
+    if track.input_channel < 0 || track.input_channel >= device_channels {
+        return (0, 0);
+    }
+    let count = if track.input_stereo && track.input_channel + 1 < device_channels { 2 } else { 1 };
+    (track.input_channel, count)
+}
+
+/// The clip launcher state the session decisions read (the C++ `clipLauncher` plus the live clock).
+/// The caller owns the real launcher; this view keeps the decisions pure.
+pub trait LauncherView {
+    /// The launcher's musical clock now, in ticks.
+    fn clock_now(&self) -> f64;
+    /// How far the playhead moved since the last audio block (0 when stopped) — `playheadAdvanceTicks`.
+    fn playhead_advance_ticks(&self) -> f64;
+    /// The scene playing on `track` (-1: none).
+    fn playing(&self, track: i32) -> i32;
+    /// The tick where that track's playing clip started (`anchor`).
+    fn anchor(&self, track: i32) -> f64;
+    /// The clip-launch layout is current (`layoutstyle::current() == clipLaunch`).
+    fn clip_launch_layout(&self) -> bool;
+}
+
+/// The launcher's clock plus the playhead's advance since the last block (`slotClockNow`).
+pub fn slot_clock_now(launcher: &dyn LauncherView) -> f64 {
+    launcher.clock_now() + launcher.playhead_advance_ticks()
+}
+
+/// A playing pattern clip under the automation target (`sessionClipOf`'s out values).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SessionClip {
+    pub pattern: i32,
+    /// Ticks into the pattern (`clip.offset + at`).
+    pub local: f64,
+    /// The clip's end in pattern ticks (`clip.offset + clip.length`).
+    pub end: i64,
+}
+
+/// `detailchain::holds`: the target is a control of what the chain holds (one of its channels' or
+/// one of its inserts'). The Master is no track's.
+pub fn chain_holds(chain: &trackstates::Chain, target: &AutomationTarget) -> bool {
+    let has = |list: &[i32], v: i32| list.contains(&v);
+    match target.kind {
+        AutomationTargetKind::ChannelVolume
+        | AutomationTargetKind::ChannelPan
+        | AutomationTargetKind::ChannelParam
+        | AutomationTargetKind::ChannelAdjust => {
+            target.index >= 0 && (chain.channel == target.index || has(&chain.channels, target.index))
+        }
+        AutomationTargetKind::MixerVolume
+        | AutomationTargetKind::MixerPan
+        | AutomationTargetKind::EffectParam
+        | AutomationTargetKind::EffectMix
+        | AutomationTargetKind::MixerSend => {
+            target.index > 0 && (chain.insert == target.index || has(&chain.inserts, target.index))
+        }
+        _ => false,
+    }
 }
 
 /// The host engine.
@@ -124,6 +190,11 @@ pub struct AudioEngine {
     session_overdub: bool,
     armed_inserts: Vec<i32>,
     last_hit_key: i32,
+    device_input_channels: i32,
+    selected_channel: i32,
+    selected_channels: Vec<i32>,
+    overdub_has_undo_step: bool,
+    slot_taking: bool,
 }
 
 impl Default for AudioEngine {
@@ -154,6 +225,11 @@ impl AudioEngine {
             session_overdub: false,
             armed_inserts: Vec::new(),
             last_hit_key: 0,
+            device_input_channels: 0,
+            selected_channel: 0,
+            selected_channels: vec![0],
+            overdub_has_undo_step: false,
+            slot_taking: false,
         }
     }
 
@@ -345,27 +421,72 @@ impl AudioEngine {
 
     // --- clip-grid session recording (AudioEngineSession.cpp) -------------------------------------
 
-    /// The channel a playlist track plays through (its first clip's channel, -1 when none set it).
-    fn track_channel(&self, track: i32) -> i32 {
-        self.song.playlist.iter().find(|c| c.track == track).map(|c| c.channel).unwrap_or(-1)
+    /// The device's input channel count (JUCE's `getInputChannelNames().size()`).
+    pub fn set_device_input_channels(&mut self, channels: i32) {
+        self.device_input_channels = channels.max(0);
     }
 
-    /// `gridTrackInput`: a note channel records MIDI; an audio-clip channel with an armed insert
-    /// input records audio. The Song model carries no device input names, so audio needs an
-    /// explicit insert arming (see `set_insert_armed`).
+    /// `gridTrackInput`: a note channel records MIDI; a track that plays through an insert with an
+    /// audio input records that input.
     pub fn grid_track_input(&self, track: i32) -> GridInput {
-        let channel = self.track_channel(track);
-        if takes_notes(&self.song, channel) {
+        let chain = trackstates::for_track(&self.song, track);
+        if takes_notes(&self.song, chain.channel) {
             return GridInput::Midi;
         }
-        if channel < 0 && !self.armed_inserts.is_empty() {
+        if chain.insert > 0
+            && self.song.mixer.get(chain.insert as usize).is_some_and(|t| {
+                chain.channel < 0 && input_channels_of(t, self.device_input_channels).1 > 0
+            })
+        {
             return GridInput::Audio;
         }
         GridInput::Midi
     }
 
+    /// The insert an audio-input track records from (`insertOf` in `setGridTrackArmed`).
+    fn insert_of(&self, track: i32) -> i32 {
+        if self.grid_track_input(track) == GridInput::Audio {
+            trackstates::for_track(&self.song, track).insert
+        } else {
+            -1
+        }
+    }
+
     pub fn is_grid_track_armed(&self, track: i32) -> bool {
         self.grid_armed.contains(&track)
+    }
+
+    /// The channel selected in the Channel Rack (the Piano Roll / keyboard target).
+    pub fn selected_channel(&self) -> i32 {
+        self.selected_channel
+    }
+
+    /// The multi-selection, sorted (every one receives live MIDI input).
+    pub fn selected_channels(&self) -> &[i32] {
+        &self.selected_channels
+    }
+
+    /// `setSelectedChannel`: selects only this channel (clamped to the song's channels).
+    pub fn set_selected_channel(&mut self, channel: i32) {
+        let channel = channel.clamp(0, (self.song.channels.size() as i32 - 1).max(0));
+        self.set_channel_selection(vec![channel], channel);
+    }
+
+    /// `setChannelSelection`'s pure part: sorted, unique, in range, with `primary` among them.
+    /// (The C++ then publishes the selection to the transport and the MIDI inputs; that is outside
+    /// this slice, which owns no live-input atomics.)
+    pub fn set_channel_selection(&mut self, mut channels: Vec<i32>, mut primary: i32) {
+        let count = self.song.channels.size() as i32;
+        channels.sort_unstable();
+        channels.dedup();
+        channels.retain(|c| *c >= 0 && *c < count);
+        primary = primary.clamp(0, (count - 1).max(0));
+        if !channels.contains(&primary) {
+            let at = channels.partition_point(|c| *c < primary);
+            channels.insert(at, primary);
+        }
+        self.selected_channels = channels;
+        self.selected_channel = primary;
     }
 
     /// `setGridTrackArmed`: exclusive by default; arming an audio-input track arms its insert.
@@ -386,18 +507,27 @@ impl AudioEngine {
         }
         if armed {
             self.grid_armed.push(track);
-            if self.grid_track_input(track) == GridInput::Audio {
-                if let Some(insert) = self.track_channel(track).checked_sub(0).filter(|_| false) {
-                    self.set_insert_armed(insert, true);
-                }
+            let insert = self.insert_of(track);
+            let channel = trackstates::for_track(&self.song, track).channel;
+            if insert > 0 {
+                self.set_insert_armed(insert, true);
+            } else if takes_notes(&self.song, channel) {
+                self.set_selected_channel(channel); // what is played goes to the armed track's instrument
             }
         } else {
             self.end_slot_recording(track, false);
             self.grid_armed.retain(|t| *t != track);
+            let insert = self.insert_of(track);
+            if insert > 0 {
+                self.set_insert_armed(insert, false);
+            }
         }
     }
 
     pub fn set_insert_armed(&mut self, track: i32, armed: bool) {
+        if track < 0 {
+            return;
+        }
         if armed {
             if !self.armed_inserts.contains(&track) {
                 self.armed_inserts.push(track);
@@ -424,6 +554,44 @@ impl AudioEngine {
     }
     pub fn slot_takes(&self) -> &[SlotTake] {
         &self.slot_takes
+    }
+    pub fn has_undo_step_for_overdub(&self) -> bool {
+        self.overdub_has_undo_step
+    }
+    pub fn is_slot_taking(&self) -> bool {
+        self.slot_taking
+    }
+
+    /// `sessionClipOf`: the playing pattern clip of a track whose chain holds `target`, and where
+    /// inside the pattern the launcher's clock is now.
+    pub fn session_clip_of(&self, target: &AutomationTarget, launcher: &dyn LauncherView) -> Option<SessionClip> {
+        if !launcher.clip_launch_layout() {
+            return None;
+        }
+        let grid = self.song.clip_grid.as_ref()?;
+        let now = slot_clock_now(launcher);
+        for track in 0..MAX_TRACKS {
+            let scene = launcher.playing(track);
+            if scene < 0 {
+                continue;
+            }
+            let Some(clip) = clip_at(grid, track, scene) else { continue };
+            if clip.kind != ClipKind::Pattern
+                || clip.pattern < 0
+                || (clip.pattern as usize) >= self.song.patterns.len()
+                || clip.length <= 0
+                || !chain_holds(&trackstates::for_track(&self.song, track), target)
+            {
+                continue;
+            }
+            let at = (now - launcher.anchor(track)).rem_euclid(clip.length as f64);
+            return Some(SessionClip {
+                pattern: clip.pattern,
+                local: clip.offset as f64 + at,
+                end: clip.offset + clip.length,
+            });
+        }
+        None
     }
 
     /// `recordSlot`: the C++ guards — armed, in range, slot empty, no duplicate take, at most two
@@ -453,15 +621,37 @@ impl AudioEngine {
         if self.transport.recording.load(RELAXED) {
             self.transport.recording.store(false, RELAXED);
         }
-        let channel = self.track_channel(track);
-        self.slot_takes.push(SlotTake {
+        let chain = trackstates::for_track(&self.song, track);
+        let audio = self.grid_track_input(track) == GridInput::Audio;
+        let take = SlotTake {
             track,
             scene,
-            channel: if takes_notes(&self.song, channel) { channel } else { -1 },
-            audio: self.grid_track_input(track) == GridInput::Audio,
+            channel: if takes_notes(&self.song, chain.channel) { chain.channel } else { -1 },
+            insert: if audio { chain.insert } else { -1 },
+            audio,
             known: false,
-        });
+        };
+        if take.audio && !self.is_insert_armed(take.insert) {
+            self.set_insert_armed(take.insert, true);
+        }
+        self.slot_takes.push(take);
         true
+    }
+
+    /// `slotRecordingName`: the track's name as the grid shows it (an unnamed track: "Track N"),
+    /// then the first free numbered take name (`session::recordedClipName`).
+    pub fn slot_recording_name(&self, track: i32) -> String {
+        let mut name = self
+            .song
+            .playlist_tracks
+            .get(track.max(0) as usize)
+            .filter(|_| track >= 0)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        if name.is_empty() {
+            name = format!("Track {}", track + 1);
+        }
+        lynx_core::song::sessionops::recorded_clip_name(&self.song, &name)
     }
 
     /// `endSlotRecording`: drops the track's takes (they become known clips elsewhere); returns how many ended.
@@ -484,16 +674,36 @@ impl AudioEngine {
         n
     }
 
-    /// `toggleSessionRecord`: recording a scene toggles overdub recording into its armed slots.
-    pub fn toggle_session_record(&mut self, scene: i32) {
-        if self.session_overdub {
+    /// `toggleSessionRecord`: recording a scene starts takes in its armed slots; a track whose clip
+    /// already plays keeps playing it and gets overdub instead. Toggling again ends the unknown takes.
+    pub fn toggle_session_record(&mut self, scene: i32, launcher: &dyn LauncherView) {
+        if self.is_session_recording() {
+            for t in self.slot_takes.clone() {
+                if !t.known {
+                    self.end_slot_recording(t.track, true);
+                }
+            }
             self.session_overdub = false;
-            self.end_all_slot_recordings(false);
             return;
         }
-        self.session_overdub = true;
+        let mut any = false;
         for track in self.grid_armed.clone() {
-            self.record_slot(track, scene);
+            if launcher.playing(track) >= 0 && self.is_playing() {
+                any = any || self.grid_track_input(track) == GridInput::Midi;
+                continue;
+            }
+            if self.record_slot(track, scene) {
+                any = true;
+            }
+        }
+        if any && self.is_playing() {
+            for track in self.grid_armed.clone() {
+                if launcher.playing(track) >= 0 && self.grid_track_input(track) == GridInput::Midi {
+                    self.session_overdub = true;
+                    self.overdub_has_undo_step = false;
+                    self.slot_taking = true;
+                }
+            }
         }
     }
 }
@@ -502,6 +712,8 @@ impl AudioEngine {
 mod tests {
     use super::*;
     use lynx_core::song::channel::ChannelDef;
+    use lynx_core::song::links::PlaylistTrackMode;
+    use lynx_core::song::PlaylistTrack;
 
     fn song_with_channel(kind: InstrumentKind) -> Song {
         let mut s = Song::default();
@@ -568,6 +780,193 @@ mod tests {
         let s = song_with_channel(InstrumentKind::AudioClip);
         assert!(!takes_notes(&s, 0));
         assert!(takes_notes(&song_with_channel(InstrumentKind::Synth), 0));
+    }
+
+    // Port of the arming rule in AudioEngineSession.cpp `setGridTrackArmed` / `recordSlot`:
+    // a track that plays through an insert with an audio input arms that insert.
+    #[test]
+    fn audio_input_tracks_arm_their_insert_and_note_tracks_do_not() {
+        let mut e = AudioEngine::new();
+        e.song = song_with_channel(InstrumentKind::Synth);
+        e.song.mixer.push(MixerTrack::default());
+        e.song.mixer.push(MixerTrack { input_channel: 0, input_stereo: false, ..Default::default() });
+        e.song.playlist_tracks.push(PlaylistTrack {
+            mode: PlaylistTrackMode::Audio,
+            mixer_track: 1,
+            ..Default::default()
+        });
+        e.set_device_input_channels(2);
+        assert_eq!(e.grid_track_input(0), GridInput::Audio);
+        e.set_grid_track_armed(0, true, true);
+        assert!(e.is_insert_armed(1));
+        assert!(e.record_slot(0, 0));
+        assert_eq!(e.slot_takes()[0].insert, 1);
+        assert_eq!(e.slot_takes()[0].channel, -1);
+        e.set_grid_track_armed(0, false, false);
+        assert!(!e.is_insert_armed(1));
+
+        // no input channel on the device: the same track is a MIDI track
+        e.set_device_input_channels(0);
+        assert_eq!(e.grid_track_input(0), GridInput::Midi);
+        e.set_grid_track_armed(0, true, false);
+        assert!(!e.is_insert_armed(1));
+
+        // a note track never arms an insert
+        e.set_device_input_channels(2);
+        e.song.playlist_tracks[0].mode = PlaylistTrackMode::Instrument;
+        e.song.playlist_tracks[0].channel = 0;
+        assert_eq!(e.grid_track_input(0), GridInput::Midi);
+        e.set_grid_track_armed(0, false, false);
+        e.set_grid_track_armed(0, true, false);
+        assert!(!e.is_insert_armed(1));
+    }
+
+    // Port of AudioEngine.cpp `setSelectedChannel` / `setChannelSelection` (the pure part).
+    #[test]
+    fn selection_is_clamped_sorted_unique_and_primary_is_one_of_them() {
+        let mut e = AudioEngine::new();
+        e.song = song_with_channel(InstrumentKind::Synth);
+        e.song.channels.push(ChannelDef { instrument: InstrumentKind::Kick, ..Default::default() });
+        e.song.channels.push(ChannelDef { instrument: InstrumentKind::Snare, ..Default::default() });
+
+        e.set_channel_selection(vec![2, 0, 2, -1, 5], 1);
+        assert_eq!(e.selected_channels(), [0, 1, 2]);
+        assert_eq!(e.selected_channel(), 1);
+        // the primary is inserted in order when the list lacks it
+        e.set_channel_selection(vec![2], 1);
+        assert_eq!(e.selected_channels(), [1, 2]);
+        assert_eq!(e.selected_channel(), 1);
+        // one channel clamps to the song's range
+        e.set_selected_channel(-5);
+        assert_eq!((e.selected_channel(), e.selected_channels()), (0, &[0][..]));
+        e.set_selected_channel(99);
+        assert_eq!((e.selected_channel(), e.selected_channels()), (2, &[2][..]));
+    }
+
+    // Port of the else-if in `setGridTrackArmed`: a note track selects its instrument's channel.
+    #[test]
+    fn arming_a_note_track_selects_its_channel() {
+        let mut e = AudioEngine::new();
+        e.song = song_with_channel(InstrumentKind::Synth);
+        e.song.channels.push(ChannelDef { instrument: InstrumentKind::Kick, ..Default::default() });
+        e.song.playlist_tracks.push(PlaylistTrack {
+            mode: PlaylistTrackMode::Instrument,
+            channel: 0,
+            ..Default::default()
+        });
+        e.set_selected_channel(1);
+        e.set_grid_track_armed(0, true, false);
+        assert_eq!(e.selected_channel(), 0);
+    }
+
+    // Port of AudioEngineSession.cpp `slotRecordingName`.
+    #[test]
+    fn slot_recording_names_use_the_track_name_or_its_number_and_a_free_index() {
+        let mut e = AudioEngine::new();
+        e.song.playlist_tracks.push(PlaylistTrack { name: "Drums".into(), ..Default::default() });
+        assert_eq!(e.slot_recording_name(0), "Drums 1");
+        e.song.patterns.push(lynx_core::song::pattern::Pattern { name: "Drums 1".into(), ..Default::default() });
+        assert_eq!(e.slot_recording_name(0), "Drums 2");
+        // an unnamed (or missing) track: "Track N", numbered from 1
+        assert_eq!(e.slot_recording_name(1), "Track 2 1");
+        assert_eq!(e.slot_recording_name(-3), "Track -2 1");
+    }
+
+    #[derive(Clone)]
+    struct FakeLauncher {
+        clock: f64,
+        advance: f64,
+        playing: Vec<i32>,
+        anchors: Vec<f64>,
+        layout: bool,
+    }
+
+    impl Default for FakeLauncher {
+        fn default() -> Self {
+            Self { clock: 0.0, advance: 0.0, playing: Vec::new(), anchors: Vec::new(), layout: true }
+        }
+    }
+
+    impl LauncherView for FakeLauncher {
+        fn clock_now(&self) -> f64 {
+            self.clock
+        }
+        fn playhead_advance_ticks(&self) -> f64 {
+            self.advance
+        }
+        fn playing(&self, track: i32) -> i32 {
+            self.playing.get(track as usize).copied().unwrap_or(-1)
+        }
+        fn anchor(&self, track: i32) -> f64 {
+            self.anchors.get(track as usize).copied().unwrap_or(0.0)
+        }
+        fn clip_launch_layout(&self) -> bool {
+            self.layout
+        }
+    }
+
+    // Port of AudioEngineSession.cpp `sessionClipOf` (with the caller-passed launcher view).
+    #[test]
+    fn session_clip_of_finds_the_playing_clip_under_the_target() {
+        let mut e = AudioEngine::new();
+        e.song = song_with_channel(InstrumentKind::Synth);
+        e.song.playlist_tracks.push(PlaylistTrack {
+            mode: PlaylistTrackMode::Instrument,
+            channel: 0,
+            ..Default::default()
+        });
+        e.song.patterns.push(lynx_core::song::pattern::Pattern::default());
+        let clip = lynx_core::song::clip::Clip {
+            kind: ClipKind::Pattern,
+            pattern: 0,
+            length: 960,
+            offset: 10,
+            ..Default::default()
+        };
+        assert!(lynx_engine::clip_launcher::set_clip(&mut e.song, 0, 0, clip) >= 0);
+
+        let launcher = FakeLauncher { clock: 100.0, advance: 5.0, playing: vec![0], anchors: vec![45.0], ..Default::default() };
+        assert_eq!(slot_clock_now(&launcher), 105.0);
+        let target = AutomationTarget { kind: AutomationTargetKind::ChannelVolume, index: 0, ..Default::default() };
+        assert_eq!(
+            e.session_clip_of(&target, &launcher),
+            Some(SessionClip { pattern: 0, local: 70.0, end: 970 }) // at = (105 - 45) % 960 = 60
+        );
+        // not the clip-launch layout
+        assert!(e.session_clip_of(&target, &FakeLauncher { layout: false, ..launcher.clone() }).is_none());
+        // a target the track's chain does not hold
+        let mixer = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 1, ..Default::default() };
+        assert!(e.session_clip_of(&mixer, &launcher).is_none());
+        assert!(chain_holds(&trackstates::for_track(&e.song, 0), &target));
+    }
+
+    // Port of AudioEngineSession.cpp `toggleSessionRecord`'s take / overdub decisions.
+    #[test]
+    fn session_record_toggles_takes_then_overdub() {
+        let mut e = AudioEngine::new();
+        e.song = song_with_channel(InstrumentKind::Synth);
+        e.song.playlist_tracks.push(PlaylistTrack {
+            mode: PlaylistTrackMode::Instrument,
+            channel: 0,
+            ..Default::default()
+        });
+        e.set_grid_track_armed(0, true, true);
+        let idle = FakeLauncher::default();
+        e.toggle_session_record(0, &idle);
+        assert_eq!(e.slot_takes().len(), 1);
+        assert!(!e.is_session_overdubbing());
+        e.toggle_session_record(0, &idle);
+        assert!(e.slot_takes().is_empty());
+        assert!(!e.is_session_recording());
+
+        // a track whose clip plays keeps playing it: MIDI goes into the clip (overdub)
+        e.transport.playing.store(true, RELAXED);
+        let playing = FakeLauncher { playing: vec![0], ..Default::default() };
+        e.toggle_session_record(0, &playing);
+        assert!(e.is_session_overdubbing() && e.is_slot_taking() && !e.has_undo_step_for_overdub());
+        assert!(e.slot_takes().is_empty());
+        e.toggle_session_record(0, &playing);
+        assert!(!e.is_session_overdubbing());
     }
 
     #[test]

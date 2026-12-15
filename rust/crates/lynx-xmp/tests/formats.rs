@@ -364,6 +364,20 @@ fn it_loads_and_plays() {
     check("it", &it_file(), Format::It);
 }
 
+/// IT sample header byte 17 is gvl (C ish.gvl), clamped to 64 for subs.
+#[test]
+fn it_sample_gvl_parsed_and_clamped() {
+    let mut b = it_file();
+    let at = b.windows(4).position(|w| w == b"IMPS").expect("IMPS header");
+    b[at + 17] = 48;
+    let m = load_module_from_memory(&b).expect("loads");
+    assert_eq!(m.samples[0].gvl, 48);
+
+    b[at + 17] = 200;
+    let m = load_module_from_memory(&b).expect("loads");
+    assert_eq!(m.samples[0].gvl, 64);
+}
+
 #[test]
 fn all_interpolation_modes_work() {
     for mode in [lynx_xmp::XMP_INTERP_NEAREST, lynx_xmp::XMP_INTERP_LINEAR, lynx_xmp::XMP_INTERP_SPLINE] {

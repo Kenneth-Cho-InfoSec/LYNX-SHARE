@@ -362,6 +362,23 @@ pub fn page_rect(x: i32, y: i32, w: i32, h: i32, scale: f32, offset_x: i32) -> R
     )
 }
 
+/// A knob and its caption in the page's form units (the C++ `place`): the knob is `size` square at
+/// `(x, y)`, the caption 13 units high at `(label_x, y + size − 1)`.
+pub fn knob_and_label(
+    x: i32,
+    y: i32,
+    label_x: i32,
+    label_w: i32,
+    size: i32,
+    scale: f32,
+    offset_x: i32,
+) -> (Rect, Rect) {
+    (
+        page_rect(x, y, size, size, scale, offset_x),
+        page_rect(label_x, y + size - 1, label_w, 13, scale, offset_x),
+    )
+}
+
 /// The waveform's loop lines as 0…1 of the shown sample: −1 for a line that is off (no loop, loop
 /// points not used). No shown sample: both off.
 pub fn wave_loop_fraction(s: &SamplerSettings, file_loop: (i64, i64), frames: i64) -> (f32, f32) {
@@ -717,6 +734,13 @@ mod tests {
         assert_eq!(file_extra(0.0, 1.0), 0);
         assert_eq!(file_extra(12.5, 1.25), 10);
         assert_eq!(file_extra(1000.0, 1.0), 40);
+    }
+
+    #[test]
+    fn a_knob_and_its_caption_are_placed_in_form_units() {
+        // the C++ place(): a 34 px knob, its caption 13 units high under it
+        assert_eq!(knob_and_label(26, 194, 9, 68, 34, 1.0, 0), (Rect::new(26, 194, 34, 34), Rect::new(9, 227, 68, 13)));
+        assert_eq!(knob_and_label(26, 194, 9, 68, 34, 1.25, 5), (Rect::new(38, 243, 43, 43), Rect::new(16, 284, 85, 16)));
     }
 
     #[test]

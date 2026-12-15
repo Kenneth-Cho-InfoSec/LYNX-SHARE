@@ -60,7 +60,9 @@ fn run_bin(args: &[&str]) -> std::process::Output {
 }
 
 fn presets_file(text: &str) -> std::path::PathBuf {
-    let p = std::env::temp_dir().join(format!("bankaudit-presets-{}.txt", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("bankaudit-presets-{}-{n}.txt", std::process::id()));
     std::fs::write(&p, text).unwrap();
     p
 }

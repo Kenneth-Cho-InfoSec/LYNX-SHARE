@@ -608,6 +608,83 @@ mod tests {
     }
 
     #[test]
+    fn the_parameter_helpers_follow_juce() {
+        // the constructor clamps to the range
+        let p = PluginParameter::new(ParameterMetadata::new("x", "", 0.0, 10.0, 5.0), 99.0, |v| format!("{v}"));
+        assert_eq!(p.value, 10.0);
+        // the unit metadata: label empty, 0..1, default in the middle
+        assert_eq!(ParameterMetadata::unit("Gain"), ParameterMetadata::new("Gain", "", 0.0, 1.0, 0.5));
+        // a gesture is active between begin and end
+        assert!(Gesture::Begun.active() && Gesture::Changed.active());
+        assert!(!Gesture::Idle.active() && !Gesture::Ended.active());
+        // the decibel and raw text laws
+        let db = PluginParameter::decibels("Gain", 1.0, 12.0);
+        assert_eq!(db.text_at(0.0), "-12.0 dB");
+        assert_eq!(db.text_at(0.5), "+0.0 dB");
+        assert_eq!(db.text_at(1.0), "+12.0 dB");
+        let raw = PluginParameter::raw("Cutoff", "Hz", -100.0, 100.0, 0.25);
+        assert_eq!(raw.metadata.label, "Hz");
+        assert_eq!(raw.text_at(0.0), "-100.00");
+        assert_eq!(raw.text_at(0.25), "-50.00");
+        assert_eq!(raw.text_at(1.0), "100.00");
+    }
+
+    #[test]
+    fn parameter_lookup_and_state_edges() {
+        let kind = EffectKind::FruityLimiter;
+        let mut inst = PluginInstance::for_effect(kind);
+        assert!(inst.parameter(&target(0)).is_some());
+        assert!(inst.parameter(&target(-1)).is_none());
+        assert!(inst.parameter(&target(9999)).is_none());
+        assert!(inst.parameter_mut(&target(-1)).is_none());
+        assert_eq!(inst.reference(3), crate::notifications::ParameterRef { effect: Some(kind), index: 3 });
+        // a state read feeds every parameter; with no effect it is kept but changes none
+        let count = pluginlayout::param_count(kind) as usize;
+        let state = vec![0u8; 4 + 4 * count];
+        inst.set_state(&state);
+        assert_eq!(inst.state, state);
+        assert_eq!(inst.parameter_state(0), Some(pluginlayout::state_raw(kind, 0, inst.parameters[0].value)));
+        let mut plain = PluginInstance::new(vec![PluginParameter::percent("Volume", 0.25)]);
+        plain.set_state(&state);
+        assert_eq!(plain.state, state);
+        assert_eq!(plain.parameter_state(0), None); // no effect to read raw values from
+        assert_eq!(plain.parameter(&target(0)).unwrap().value, 0.25); // untouched
+    }
+
+    #[test]
+    fn gesture_notifications_only_for_real_moves() {
+        use crate::notifications::FakeNotificationHost;
+        let mut inst = PluginInstance::new(vec![PluginParameter::percent("Volume", 0.25)]);
+        let mut host = FakeNotificationHost::default();
+        // an unchanged value is silent
+        assert!(!inst.set_value_notifying(0, 0.25, &mut host));
+        assert!(host.values.is_empty());
+        // begin: one broadcast; a second begin while open is not a new gesture to the host
+        assert_eq!(inst.begin_gesture_notifying(0, &mut host), Some(0.25));
+        assert_eq!(host.gestures, vec![(inst.reference(0), Gesture::Begun)]);
+        assert_eq!(inst.begin_gesture_notifying(0, &mut host), Some(0.25));
+        assert_eq!(host.gestures.len(), 1);
+        // a plain set during a gesture reports the value, not the gesture
+        assert!(inst.set_value_notifying(0, 0.4, &mut host));
+        assert_eq!(host.values.last().unwrap().1, 0.4);
+        assert_eq!(host.gestures.len(), 1);
+        // a gesture change reports both
+        assert_eq!(inst.change_gesture_notifying(0, 0.5, &mut host), Some(true));
+        assert_eq!(host.values.last().unwrap().1, 0.5);
+        assert_eq!(host.gestures.last().unwrap().1, Gesture::Changed);
+        // end: the span, then no open gesture
+        assert_eq!(inst.end_gesture_notifying(0, &mut host), Some(Some((0.25, 0.5))));
+        assert_eq!(host.gestures.last().unwrap().1, Gesture::Ended);
+        assert_eq!(inst.change_gesture_notifying(0, 0.75, &mut host), None);
+        assert_eq!(inst.end_gesture_notifying(0, &mut host), Some(None));
+        assert_eq!(host.gestures.len(), 3);
+        // no such parameter
+        assert_eq!(inst.begin_gesture_notifying(-1, &mut host), None);
+        assert_eq!(inst.end_gesture_notifying(99, &mut host), None);
+        assert!(!inst.set_value_notifying(-1, 0.1, &mut host));
+    }
+
+    #[test]
     fn instances_clone() {
         let inst = PluginInstance::for_effect(EffectKind::PeakController);
         let copy = inst.clone();

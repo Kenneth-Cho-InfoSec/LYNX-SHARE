@@ -57,9 +57,17 @@ media module re-exported from `lynx-engine-host`. No stubs, no `todo!()`.
   life) and `Decoder` (the hysteresis zero crossings, the direction rule, the loud/quiet peak bits,
   the speed tracker and the register lock). Traktor Mk2 and Timecode CD stay unsupported, as in the
   C++ (`supported` says so, the decoder reports no signal). The Fruity Scratcher engine that
-  consumes it (`src/core/Scratcher.{h,cpp}`) is not ported yet, so the two `dvs167` cases that play
-  a record through the Scratcher (`dvs167_scratcher_plays_the_record`, `dvs167_riaa_preamp`) and
-  the Scratcher-state checks of `dvs167_types_and_state` wait with it.
+  consumes it is ported (`scratcher`), with its `dvs167` cases (`dvs167_scratcher_plays_the_record`,
+  `dvs167_riaa_preamp`, the Scratcher-state checks of `dvs167_types_and_state`) in that module's tests.
+
+- `scratcher` (`src/core/Scratcher.{h,cpp}`, rounds 165g / 167c): the engine and its pure logic, no
+  stubs. `param`, `Range` / `control_range`, `value_of_raw` / `raw_of_value` / `quantize`,
+  `transport_of` / `transport_value`, `rotations_of`, `timecode_of` / `timecode_value`, `param_text`,
+  `defaults`, `State` / `parse` / `to_fl`, `Turntable` / `prepare_sample`, the RIAA coefficients,
+  `Engine` (the motor and Hold platters, FL's 2nd-order smoother, the DC blocker, the smoothed gain
+  and pan, the end-of-block copy and sample swap, and the DVS playback of the record) and
+  `loads_dropped_file`. The slot wrapper (`make` / `ScratcherEffect`) is not ported: it is the
+  host's `Effect` glue.
 
 ## Remaining `src/engine` files in this batch
 
@@ -77,14 +85,16 @@ already ported in `lynx-engine-host/src/media_pack.rs`, so it is re-exported her
 - `dialogue_align_reexport_aligns_identical_signals`
 - `media_pack_reexport_reads_a_wav_layout`
 
-`tempo_markers` adds 7 more: the first case of `TempoMarkers190hqTests.inc`
+`tempo_markers` adds 9 more: the first case of `TempoMarkers190hqTests.inc`
 (`edit_the_tempo_map`, line for line) plus focused cases for the header's remaining
 logic: `start_tempo_clamps_and_remove_keeps_the_last_tempo`,
 `glide_segments_toggle_the_ramp_before_a_marker`, `clip_fit_follows_the_last_marker`,
-`nearest_marker_respects_slack_and_ties`, `tempo_text_drops_trailing_zeros` and
-`move_and_remove_edges`. The two remaining C++ cases
-(`resampled_audio_stays_on_the_beat`, `a_launched_scene_tempo_holds_the_markers`) need
-`RackState` / `RackRenderer`, so they stay out of this crate's logic-only scope.
+`nearest_marker_respects_slack_and_ties`, `tempo_text_drops_trailing_zeros`,
+`move_and_remove_edges`, and the pure setups of the two renderer cases
+(`markers_hold_their_tempo_between_points` from `resampled_audio_stays_on_the_beat`,
+`a_marker_at_zero_sets_the_start_tempo` from `a_launched_scene_tempo_holds_the_markers`).
+Those two cases still need `RackState` / `RackRenderer` for their rendered checks, so they
+stay out of this crate's logic-only scope.
 All 7 were verified in an isolated harness against `lynx-core` (7 passed) because the
 workspace build was red at the time: `lynx-engine-host` and `lynx-fx` are compile
 blockers owned by other crates. Re-run `cargo test -p lynx-engine-i` once those are green.
@@ -107,8 +117,20 @@ and the format constants), `register_and_table` (20 000 register states without 
 decoded from its own start locks onto its place) and `decoder_follows_the_record` (every format at
 speeds 1 / 0.5 / 1.5 / −1: pitch within 0.005, direction, forward lock onto the place, the backward
 lag, Serato CD's backwards non-lock, a scratch turn, and an unsupported type decoding nothing).
-`cargo test -p lynx-engine-i` -> 23 passed (20 before this change, plus these 3); the module also
-passed 3/3 in an isolated harness while other crates were red under concurrent edit.
+`cargo test -p lynx-engine-i` -> 34 passed (23 before the Scratcher port, plus its 9 tests and 2 tempo-marker edge tests).
+
+`scratcher` adds 9 tests, from `tests/FlScratch165Tests.inc` and `tests/Dvs167Tests.inc`:
+`controls_and_state` (ranges, steps and text, the state's parse and round-trip, the refused
+versions), `sample_as_fl_hosts_it` (the 16-bit rounding, the extra frame, the 48 kHz resample),
+`motor_mode` (441 Hz at Speed 0.5, 882 at 1, 220.5 at 0.25, backwards, stopped silence, the input
+passing, the sample taking over at the end of the first block), `hold_mute_pan`,
+`editor_takes_sample_drops` (`loads_dropped_file`), `timecode_type_and_state`,
+`scratcher_plays_the_record` (2 s of record from 10.25 s: the output names the record's place
+within 0.003, the needle lift holds then fades), `riaa_preamp` (the coefficients and the
++19.3 dB at 20 Hz / −12 dB at 10 kHz response) and `empty_block_still_ends_the_block` (the
+end-of-block copy and sample swap also run for an empty block, as in C++). The C++ cases that
+drive the effect through `Effect` (`flscr165_motor_mode`'s slot, `flscr165_render_test_import`)
+are out of this crate's logic-only scope.
 
 `preview_tempo` and `tempo_dialog` add 7 more tests: the three C++ cases of
 `tests/AudioX190aqTests.inc` (`preview_tempo_from_the_name`,

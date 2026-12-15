@@ -131,6 +131,64 @@ mod tests {
     }
 
     #[test]
+    fn events_do_nothing_in_the_wrong_dialog() {
+        // the C++ widgets only answer their own events: a submit outside Save preset, a pick outside Scaling
+        let mut m = DialogMachine::new();
+        assert_eq!(m.handle(DialogEvent::SubmitPresetName), DialogOutcome::None);
+        assert_eq!(m.handle(DialogEvent::PickScale(120)), DialogOutcome::None);
+        assert_eq!(m.handle(DialogEvent::Saved { error: None }), DialogOutcome::None);
+        assert_eq!(m.state, DialogState::None);
+
+        m.handle(DialogEvent::OpenScaling { stored: 150 });
+        let scaling = m.state.clone();
+        assert_eq!(m.handle(DialogEvent::SubmitPresetName), DialogOutcome::None);
+        assert_eq!(m.handle(DialogEvent::Saved { error: Some("x".into()) }), DialogOutcome::None);
+        assert_eq!(m.state, scaling);
+
+        m.handle(DialogEvent::OpenSavePreset { default_name: "A".into() });
+        let save = m.state.clone();
+        assert_eq!(m.handle(DialogEvent::PickScale(100)), DialogOutcome::None);
+        assert_eq!(m.state, save);
+
+        m.handle(DialogEvent::OpenMessage { title: "T".into(), text: "X".into() });
+        let message = m.state.clone();
+        assert_eq!(m.handle(DialogEvent::Saved { error: None }), DialogOutcome::None);
+        assert_eq!(m.state, message);
+    }
+
+    #[test]
+    fn openings_replace_each_other_and_cancel_closes_any_dialog() {
+        let opens = [
+            DialogEvent::OpenSavePreset { default_name: "Kick".into() },
+            DialogEvent::OpenScaling { stored: 100 },
+            DialogEvent::OpenMessage { title: "T".into(), text: "X".into() },
+        ];
+        for open in opens {
+            let mut m = DialogMachine::new();
+            m.handle(open.clone());
+            assert_ne!(m.state, DialogState::None);
+            m.handle(DialogEvent::OpenScaling { stored: 250 }); // the last one opened is the state
+            assert_eq!(m.state, DialogState::Scaling { selected: 250 });
+            m.handle(DialogEvent::Cancel);
+            assert_eq!(m.state, DialogState::None);
+            assert_eq!(m.handle(DialogEvent::Cancel), DialogOutcome::None);
+        }
+
+        // a failed save keeps its error until cancel, then the state is clean
+        let mut m = DialogMachine::new();
+        m.handle(DialogEvent::OpenSavePreset { default_name: "   ".into() });
+        assert_eq!(m.handle(DialogEvent::SubmitPresetName), DialogOutcome::Error("The preset needs a name".into()));
+        m.handle(DialogEvent::Saved { error: Some("disk full".into()) });
+        m.handle(DialogEvent::Cancel);
+        assert_eq!(m.state, DialogState::None);
+
+        // the name is trimmed on submit
+        m.handle(DialogEvent::OpenSavePreset { default_name: "  Pad  ".into() });
+        assert_eq!(m.handle(DialogEvent::SubmitPresetName), DialogOutcome::SavePreset("Pad".into()));
+        assert_eq!(m.state, DialogState::None);
+    }
+
+    #[test]
     fn cancel_and_messages() {
         let mut m = DialogMachine::new();
         m.handle(DialogEvent::OpenMessage { title: "Save preset".into(), text: "No room".into() });

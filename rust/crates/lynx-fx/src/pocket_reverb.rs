@@ -1,8 +1,12 @@
 //! The parameter texts of `src/core/PocketReverb.cpp`: Pocket Reverb Classic,
-//! Pocket Reverb 2 and Pocket Reverb.
+//! Pocket Reverb 2 and Pocket Reverb, plus the modules' pure routing laws.
 //!
 //! The C++ shares one integer control table per plug-in and formats the values in
 //! FLM's units; this port keeps the tables, the control quantisation and the texts.
+//! Also ported here: each module's parameter → plate setter-id map (`*_target`),
+//! the DECAY shaping, Reverb 2's tempo-synced DELAY law, and the plate's
+//! `idControl` / `scaled` helpers. The plate `Plate`/`Gate` audio engines
+//! themselves are not ported here.
 
 /// A control's range (C++ `Range`): only the ends are used by the texts.
 struct Range {
@@ -150,6 +154,88 @@ pub fn reverb_param_text(param: i32, v: f32) -> String {
     }
 }
 
+// -----------------------------------------------------------------------------------------------------
+// The modules' routing laws (the `Base` subclasses in PocketReverb.cpp): module
+// parameter k (FLM's k + 1) → plate setter id; −1 = the module uses it itself.
+
+// Parameter counts (PocketFx.h `reverbClassicParams` / `reverb2Params` / `reverbParams`).
+pub const CLASSIC_PARAMS: i32 = 20;
+pub const REVERB2_PARAMS: i32 = 18;
+pub const REVERB_PARAMS: i32 = 15;
+
+/// Inner setter id → control (ids 0…9 and 14…17 are the control itself; 10 dry,
+/// 11 early reflections, 12 wet, 13 width/separation). Ids 18 (mod amount) and
+/// 19 (mod speed) are not controls and map to themselves.
+pub fn id_control(id: i32) -> i32 {
+    match id {
+        10 => DRY as i32,
+        11 => EARLY as i32,
+        12 => WET as i32,
+        13 => SEPARATION as i32,
+        _ => id,
+    }
+}
+
+/// Inner setter ids that reach the plate's modulation, not a control.
+pub const ID_MOD_AMOUNT: i32 = 18;
+pub const ID_MOD_SPEED: i32 = 19;
+
+/// A room length × one of FLM's line / tap constants / 20000, in 64 bits (at
+/// device rates above ~480 kHz the 32-bit product wrapped; round 190eb).
+pub fn scaled(room: i32, n: i32) -> i32 {
+    (room as i64 * n as i64 / 20000) as i32
+}
+
+/// Reverb Classic (module 12): FLM 1 DECAY … 20 MOD AMOUNT → plate ids
+/// (21 is unused, hence the trailing −1).
+pub fn classic_target(k: i32) -> i32 {
+    const IDS: [i32; 21] = [8, 9, 12, 3, 4, 5, 13, 1, 2, 0, 11, 10, 14, 15, 16, 17, 6, 7, 19, 18, -1];
+    if (0..21).contains(&k) { IDS[k as usize] } else { -1 }
+}
+
+/// Reverb 2 (module 35): 1 HIGH CUT, 2 LOW CUT, 3 SIZE, 4 DECAY, 5 DIFFUSION,
+/// 6 DAMPING, 13 MOD, 14 BASS, 16 SPEED, 17 CROSS reach the plate; 7 DRY, 8 ER,
+/// 9 WET, 10 SIDE, 12 TEMPO, 15 SEPARATION, 18 PAN are the module's; 11 DELAY
+/// is set by `synced_delay`.
+pub fn reverb2_target(k: i32) -> i32 {
+    const IDS: [i32; 18] = [2, 1, 4, 8, 5, 9, -1, -1, -1, -1, -1, -1, 18, 6, -1, 19, 7, -1];
+    if (0..18).contains(&k) { IDS[k as usize] } else { -1 }
+}
+
+/// Reverb (module 32): 1 DECAY, 2 HIGH DAMP, 6 PREDELAY, 7 ROOM, 8 DIFFUSION,
+/// 9 WIDTH, 10 LO-CUT, 11 HI-CUT, 12 MOD SPEED, 13 MOD AMOUNT reach the plate;
+/// 3 MIX, 4 PAN, 5 EARLY REFL., 14 wet level, 15 dry level are the module's.
+pub fn reverb_target(k: i32) -> i32 {
+    const IDS: [i32; 15] = [8, 9, -1, -1, -1, 3, 4, 5, 13, 1, 2, 19, 18, -1, -1];
+    if (0..15).contains(&k) { IDS[k as usize] } else { -1 }
+}
+
+/// Reverb Classic/Reverb shaping: DECAY (k = 0) is cubed, everything else passes.
+pub fn classic_shape(k: i32, v: f32) -> f32 {
+    if k == 0 { v * v * v } else { v }
+}
+
+/// Reverb (32) shaping: DECAY (k = 0) is cubed, everything else passes.
+pub fn reverb_shape(k: i32, v: f32) -> f32 {
+    if k == 0 { v * v * v } else { v }
+}
+
+/// Reverb 2's DELAY with TEMPO: a whole number of 1/16 beats (`delay` × 16,
+/// rounded), shortened until it fits in 1000 ms. Returns seconds.
+pub fn synced_delay(delay: f32, bpm: f64) -> f32 {
+    let mut steps = (delay * 16.0).round();
+    let mut v = 0.0f32;
+    loop {
+        v = (1.0f32 / 16.0) * steps;
+        steps -= 1.0;
+        v = ((v as f64) * (1.0 / bpm) * (1.0 / 1000.0) * 60000.0) as f32;
+        if v <= 1.0 || steps < 0.0 {
+            break;
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +277,57 @@ mod tests {
         ] {
             assert_eq!(reverb_param_text(p, v), want, "param {p} at {v}");
         }
+    }
+
+    // Routing laws, from PocketReverb.cpp's Base subclasses and
+    // PocketReverb190dwTests.inc (param counts, the decay law, tempo delay).
+    #[test]
+    fn routing_target_maps() {
+        assert_eq!((CLASSIC_PARAMS, REVERB2_PARAMS, REVERB_PARAMS), (20, 18, 15));
+        let classic: Vec<i32> = (0..21).map(classic_target).collect();
+        assert_eq!(classic, [8, 9, 12, 3, 4, 5, 13, 1, 2, 0, 11, 10, 14, 15, 16, 17, 6, 7, 19, 18, -1]);
+        let reverb2: Vec<i32> = (0..18).map(reverb2_target).collect();
+        assert_eq!(reverb2, [2, 1, 4, 8, 5, 9, -1, -1, -1, -1, -1, -1, 18, 6, -1, 19, 7, -1]);
+        let reverb: Vec<i32> = (0..15).map(reverb_target).collect();
+        assert_eq!(reverb, [8, 9, -1, -1, -1, 3, 4, 5, 13, 1, 2, 19, 18, -1, -1]);
+        assert_eq!((classic_target(-1), classic_target(21), reverb2_target(18), reverb_target(15)), (-1, -1, -1, -1));
+    }
+
+    #[test]
+    fn decay_is_cubed() {
+        assert_eq!(classic_shape(0, 0.5), 0.125);
+        assert_eq!(reverb_shape(0, 0.5), 0.125);
+        assert_eq!(classic_shape(1, 0.5), 0.5);
+        assert_eq!(reverb_shape(14, 0.25), 0.25);
+        // PocketReverb190dwTests.inc: DECAY ∛(19/199) → control 20 = 2.0 s.
+        let dec = (19.0f32 / 199.0).cbrt();
+        assert!((reverb_shape(0, dec) - 19.0 / 199.0).abs() < 1e-6);
+        assert_eq!(reverb_param_text(0, dec), "2.0 s");
+    }
+
+    #[test]
+    fn tempo_synced_delay_law() {
+        // 4/16 beat at 120 BPM = 125 ms (the test's synced == free 0.125).
+        assert!((synced_delay(0.25, 120.0) - 0.125).abs() < 1e-6);
+        // 16/16 beat at 30 BPM = 2000 ms → shortened to 8/16 = 1000 ms.
+        assert!((synced_delay(1.0, 30.0) - 1.0).abs() < 1e-6);
+        assert_eq!(synced_delay(0.0, 120.0), 0.0);
+        assert!((synced_delay(0.125, 120.0) - 0.0625).abs() < 1e-6);
+        assert!((synced_delay(1.0, 120.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plate_id_and_room_helpers() {
+        assert_eq!(id_control(10), DRY as i32);
+        assert_eq!(id_control(11), EARLY as i32);
+        assert_eq!(id_control(12), WET as i32);
+        assert_eq!(id_control(13), SEPARATION as i32);
+        assert_eq!((id_control(0), id_control(9), id_control(18)), (0, 9, ID_MOD_AMOUNT));
+        // PocketReverb190dwTests.inc: room 51 at 48 kHz → rs = 66·48000/115 = 27547;
+        // the first tank lines rs·142/107/379/277 / 20000.
+        let rs = (66 * 48000) / 115;
+        assert_eq!(rs, 27547);
+        assert_eq!([scaled(rs, 142), scaled(rs, 107), scaled(rs, 379), scaled(rs, 277)], [195, 147, 522, 381]);
+        assert_eq!(scaled(768000, 9263), 355699); // 64-bit product, no i32 wrap
     }
 }

@@ -116,6 +116,9 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
     `memory_use`.
   - `memory_use` counts a decoded copy shared by several paths once, and reports the stretched copies
     mapped from the disk cache separately (`stretched_mapped`, `stretched_mapped_bytes`).
+  - `locked_stretched_bytes` (`SampleLibrary::lockedStretchedBytes` +
+    `lockedpages::lockedBytes`): a weak registry of the live mapped stretched copies, queried with
+    `mincore` on Unix / `K32QueryWorkingSetEx` on Windows, -1 when the system will not say.
   - The C++ keeps the source's bit depth / float flag beside the mapped audio; a cache hit here reports
     32-bit float data (the audio is float either way).
 
@@ -126,7 +129,7 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
 
 ## Tests
 
-`cargo test -p lynx-formats-d` → 82 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
+`cargo test -p lynx-formats-d` → 85 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
 type-check with `--features os-typecheck`.
 
 - `ncw`: the `Formats190iiTests.inc` NCW writer as a test helper; delta / raw / mid-side / float /
@@ -152,6 +155,8 @@ type-check with `--features os-typecheck`.
   copies differing only by their `smpl` loop are not shared (identical ones still are).
 - `sample_library`: a decoded copy shared by two paths is counted once by `memory_use`.
 - `aac`: the platform availability, channel / rate / bitrate preparation.
+- `locked_stretched_bytes`: `mincore` resident-page counts on touched pages,
+  null/empty ranges, and the stretched-copy weak registry lifecycle.
 
 ## Remaining
 

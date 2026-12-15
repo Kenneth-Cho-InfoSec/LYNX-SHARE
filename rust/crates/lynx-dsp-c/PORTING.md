@@ -33,11 +33,16 @@ Floating point keeps the C++ types (`f32` / `f64`) and operation order; no FMA c
 | `src/vfx.rs` | `core/Vfx.h`, `core/Vfx.cpp` (the shared types, settings and helpers) | The shared VFX types (voices, events, the event list, transport, processor and monitor interfaces), FL's `MapCurve` and its byte form, the settings of every VFX kind (Key Mapper, Color Mapper, Level Scaler, Keyboard Splitter, Envelope) with their FL state parse / write, the Level Scaler curve, the splitter gain and Manual mapping, the node / channel state (`State`, `readState` / `writeState`, `makeChannel`, `kindOf`, output counts and names), LYNX's built-in presets, FL preset extraction (`stateFromFlPreset`) and VFX Script's INI text. |
 | `src/vfx_processors.rs` | `core/Vfx.cpp` (the processors) | Key Mapper (rows, base key, offset, the five multimodes, pitch slide), Color Mapper, Level Scaler (held-note updates, the 36 parameters, the editor's monitor), Keyboard Splitter (zones, random pick with FL's zone-1 fallback, Manual mapping) and Envelope (articulators, envelopes, LFOs, loop points, release), plus the voice table they share and the factory `makeProcessor`. The VFX Script runtime is `VfxScript.cpp`, outside this crate. |
 | `src/vfx_sequencer.rs` | `core/VfxSequencer.cpp` | VFX Sequencer (FL's port of BlueARP): the full 128-program bank state (FL's chunk container, `fixp` / `fpgp` / chains / programs / lanes / unknown chunks kept), FL's parameter lookup and Pattern shift, LYNX's default bank, and the engine (held-note order, 38 chord shapes with force-scale detection, chains and their quantize, program changes, swing, wrap, rests / ties / chords / random steps, gate and velocity lanes, polyphonic octaves, smart bend, free-run clock). |
-| `src/visual_fx.rs` | `core/VisualFx.{h,cpp}` (Tap/Capture, analysis, Wave Candy, Visualizer knobs) | The lock-free tap ring (atomic sample/param storage, newest-N read with zero padding), the pass-through `VisualEffect` with the video-export `Capture` (records only while playing, stops on overflow, raw armed pointer as in the C++), `isVisualKind`; the analysis namespace (radix-2 FFT, Hann `spectrumDb`, `logBands` with tilt, `triggerPoint`, the `Meter` ballistics with BS.1770 K-weighting); Wave Candy's mode/meter laws, display texts and `fromFl` state scan; the Visualizer's parameter texts. The `scene` (write/parse/state, presets, `fromZge`), `FrameAnalyzer` and `ParticleField` parts are not ported yet. |
+| `src/distructor_fx.rs` | `core/DistructorFx.{h,cpp}`, the pure state / parameter slice and the self-contained engine helpers | The module and whole-plugin state (`parse` / `parseModule` / `serialize`), the slot blob with the cabinet impulse files (`packBlob` / `parseBlob`), the impulse table and `impulsesUsed` / `impulsePath`, `toParams`, `paramText`, `defaultModule` and `moduleName`; plus `pow2AtLeast`, FL's gain matrix, the ramped matrix apply, the soft clipper and the slot control rounding. The audio engine (`Module` / `Engine` / `make`, the distortion / filter / chorus / cabinet processors) is the documented boundary. |
+| `src/effector.rs` | `core/Effector.{h,cpp}`, the pure control-law slice | The 12 effect types and names (`typeOf` / `typeName`), the Mod Rate table and LFO period in beats (`rateBeats`, with the tempo-reduce square), the modulation-amount law, every parameter text (`formatParam`), and the algorithms' control laws (Distort's cascade and make-up, Lo-fi's hold / step, Flanger speed / feedback, Phaser target / feedback / coefficient, Filter shape / coefficient / resonance, Delay time / feedback / echo filter, Stereo pan / Haas / gains, Trancer shape / depth / step, Stutter step, Vowel sets / bands, Ring carrier). The per-sample processing, the reverb tank and the Kilohearts snap-in laws are the documented boundary. |
+| `src/effector_algorithms.rs` | `core/Effector.cpp`, the per-algorithm processing and the `Effect` wrapper | Distort, Lo-fi, Flanger, Phaser, Filter, Delay, Reverb, Stereo, Trancer, Stutter, Vowel and Ring as standalone engines, with the C++ state, operation order and `f32`/`f64` types. `Wet` is the shared Wet Mix smoother. `Effector` is the `Effect`: the per-block mapping (`BlockParams`), the dispatch by `typeOf`, the input / output gains, the song-locked LFO, and the Kilohearts path through `lynx-dsp::kilohearts_dsp` (latency from `law_latency`). |
+| `src/flm_effects.rs` | `core/FlmEffects.{h,cpp}`, the pure law slice | FL Studio Mobile's band design helpers (`bandwidthTerm`, `peakQ`, `shelfSlope`), the Tuned EQ note / centre / bandwidth laws, the Equalizer / Filter frequency and Q laws, `rawControl` rounding and the retune time value. The module → `EffectSlot` mapping (`map` / `automate`) needs FLM's `Module` and LYNX Tune's parameter indices and is the boundary. |
+| `src/distructor_engine.rs` | `core/DistructorFx.cpp`, the self-contained engine building blocks | The block-rate `Glide` smoother, the x2 half-band oversampler stage (`up` / `down` / `flush`), the Harmor-shape `Biquad`, `gainLaw`, Delphi's `Int` / `Tanh` / `Power`, the half-sine shaper table, the complete wave-folder (14), aperture (15) and crusher (17) algorithms with the sample-and-hold, and Blood overdrive (0) with its coefficient update, the soft clipper (2) and Abrasive (16) with the plugin's `MT19937` and noise SVF. Fast dist (1) waits for `FlangusFastDist`'s curve; the Harmor shaping processors (3–13, their parameter update is ported), the filter, chorus and cabinet are the boundary. |
+| `src/visual_fx.rs` | `core/VisualFx.{h,cpp}` (Tap/Capture, analysis, Wave Candy, Visualizer knobs, scene, frames) | The lock-free tap ring (atomic sample/param storage, newest-N read with zero padding), the pass-through `VisualEffect` with the video-export `Capture` (records only while playing, stops on overflow, raw armed pointer as in the C++), `isVisualKind`; the analysis namespace (radix-2 FFT, Hann `spectrumDb`, `logBands` with tilt, `triggerPoint`, the `Meter` ballistics with BS.1770 K-weighting); Wave Candy's mode/meter laws, display texts and `fromFl` state scan; the Visualizer's parameter texts; the `scene` namespace (layer types, blend/band ids, the shader-layer effect tables and `shaderLayer` defaults, the `LYNX visualizer 1` text write/parse with C++ default float formatting and clamped fields, `toState`/`fromState`, the 13 built-in presets, and the ZGameEditor INI import with its unmapped list and default-scene fallback); and `Frame`/`FrameAnalyzer` (64 log bands, smoothed level/bass/mid/high, beat detection, triggered waveform with automatic gain) and the deterministic `ParticleField`. |
 
 ## Tests
 
-`cargo test -p lynx-dsp-c` runs 68 tests, all green:
+`cargo test -p lynx-dsp-c` runs 73 tests, all green:
 
 - `vfx`: `map_curve_reads_flat_holds_and_tension` covers `MapCurve`'s flat curve, hold segment and tension
   bend; `script_keeps_fl_scripts_as_they_are` is `vfx_script_keeps_fl_scripts_as_they_are`
@@ -68,11 +73,42 @@ Floating point keeps the C++ types (`f32` / `f64`) and operation order; no FMA c
   and the arpeggiator's determinism.
 - `fruity_basic_fx`: state parse and parameter round trips, the send spans, the texts, and every
   engine running finite.
+- `distructor_fx`: `state_round_trips_through_fl_layout` (the 15 module states of `tests/DistructorTests.inc`
+  through `serialize` / `parse`), `blob_keeps_state_and_impulses` (the blob with an impulse file, `impulsesUsed`,
+  `impulsePath`, `toParams`), `parse_rejects_bad_states`, `module_parse_reports_the_bytes_used`,
+  `bare_fl_state_goes_through_parse_blob`, `param_texts`, and the edge cases `module_versions_have_their_own_lengths`
+  (versions 1..4, the clamps, one byte short), `order_and_clip_round_trip`,
+  `old_state_versions_do_not_read_the_order_block` and `truncated_blob_and_impulse_edges`. The engine goldens of
+  the `.inc` need the audio engine, which is the boundary. `engine_helpers_match_cpp` and
+  `apply_matrix_and_soft_clip_match_cpp` compare the power-of-two, gain matrix, ramp, matrix apply,
+  soft clipper and control rounding with the C++ values.
+- `effect_presets`: `equo_bank_matches_cpp_curves` compares EQUO's seven generated bands with the C++ curves, and
+  `distructor_bank_keeps_its_state` checks LYNX's six Distructor presets (names, folders, module types, cabinet
+  impulses, resolved values and the packed blob).
+- `distructor_engine`: `glide_matches_cpp`, `halfband_matches_cpp` (up then down, FNV hashes),
+  `biquad_matches_cpp`, `delphi_math_matches_cpp`, `half_sine_matches_cpp` and
+  `wave_folder_aperture_crusher_match_cpp`, `blood_soft_clip_abrasive_match_cpp` and
+  `harmor_update_matches_cpp` and `add_bias_gates_like_cpp` against C++ values / FNV hashes.
+- `effector`: `type_dispatch_table` (the type index and its clamped names), `rate_table_and_modulation_amount`
+  (Mod Rate index, the signed square law, beats with tempo reduce), `parameter_texts` (all 12 controls) and
+  `algorithm_control_laws_match_cpp` (the 11 algorithms' control laws against values printed by the C++).
+- `effector_algorithms`: one test per algorithm (`distort_matches_cpp`, `lofi_matches_cpp`,
+  `flanger_matches_cpp`, `phaser_matches_cpp`, `filter_matches_cpp`, `echo_matches_cpp`,
+  `stereo_matches_cpp`, `trancer_matches_cpp`, `stutter_matches_cpp`, `vowel_matches_cpp`,
+  `ring_matches_cpp`, `reverb_matches_cpp`): the FNV-1a hash of every output bit equals the C++ engine's
+  on the same input and parameters; `block_params_match_cpp` pins the per-block mapping against the
+  C++ formulas; `dispatch_routes_to_the_algorithm` compares the wrapper's Distort and Ring output
+  with the direct engines; `kilohearts_law_wiring` checks `law_of` / `law_latency` and the hidden-law path.
+- `flm_effects`: `band_design_helpers_match_cpp`, `tuned_eq_laws_match_cpp` and
+  `equalizer_filter_and_control_laws_match_cpp` compare every law with values printed by the C++.
 - `visual_fx`: `visual164_tap_ring_and_pass_through`, `visual164_capture_records_only_while_playing`,
   `visual164_spectrum_and_trigger`, `visual164_meter_modes` and the parameter/`fromFl` parts of
   `visual164_wave_candy_params_and_fl_state` (`tests/Visual164Tests.inc`), without the Song-side
-  effect factories. The scene round-trip, ZGE and frame cases of Visual164/165 wait for the
-  unported scene half.
+  effect factories; `scene_text_round_trip` and `zgameeditor_state` are the scene/ZGE cases of
+  Visual164 without the `makeEffectSlot`/`effectFromFl` factory parts; `shader_layers_round_trip`
+  and `zgameeditor_gpu_mapping` are the Visual165 scene cases; and `frames_and_beats` is
+  `visual164_frames_and_beats` (kick-train beat count, silence, waveform automatic gain, and
+  deterministic particles with a beat burst).
 
 No `tests/*Tests.inc` matches StereoFx, ToxicFx, FlmNoteFx or FruityBasicFx, so those tests are
 written from the headers' laws and the engines' edge cases (Jsfx's come from its `.inc`).
@@ -98,9 +134,9 @@ headers (`Song.h`, `Instruments.h`, `Scheduler.h`, `Simd.h`, `DelphiMath.h`, `Wa
 crate does not depend on; they need their own batches.
 
 - Effect front ends / engines: `DistructorFx`, `EdisonFx`, `HardcoreFx`, `HarmlessFx`,
-  `MaximusFx` (on the Harmless engine), `NewtoneFx`, and the rest of `VisualFx` (the `scene`
-  namespace, `FrameAnalyzer`, `ParticleField`; the tap/analysis/Wave Candy half is ported).
-- `DistructorFx` (`Utf8Path`, `FlangusFastDist`, `FruityDelay`, `WavPack`, `NativeCabinets`),
+  `MaximusFx` (on the Harmless engine), `NewtoneFx`. (`VisualFx` is now ported in full: tap/analysis,
+  Wave Candy, the `scene` namespace, `FrameAnalyzer` and `ParticleField`.)
+- `DistructorFx`'s audio engine (`Module` / `Engine` / `make`; `Utf8Path`, `FlangusFastDist`, `FruityDelay`, `WavPack`, `NativeCabinets`),
   `EdisonFx` / `NewtoneFx` (`Instruments`, `Song`, `Scheduler`, `VocalPitch`, `AudioEdit`),
   `HardcoreFx` (`Song`, `NativeCabinets`, `Simd`), `VisualFx` (`Song` for `fromFl`):
   each needs further core headers or crates that this crate does not depend on.
@@ -108,7 +144,8 @@ crate does not depend on; they need their own batches.
 - Within `Vfx.cpp`: the other VFX settings (Key Mapper, Color Mapper, Level Scaler, Keyboard Splitter,
   Envelope) and their processors (the Sequencer is ported), the node / channel helpers and the built-in
   presets. `VfxScript.cpp`'s Python runtime waits for `pocketpy`.
-- Engine / dispatcher files: `Effects.cpp`, `Effector.cpp`, `FlEffects.cpp`, `FlmEffects.cpp`,
+- Engine / dispatcher files: `Effects.cpp`, `FlEffects.cpp`, `FlmEffects.cpp` (the module →
+  `EffectSlot` mapping and automation; the pure laws are in `src/flm_effects.rs`),
   `EffectPresets.cpp`, `Vfx.cpp` (the parts above), `VfxScript.cpp`.
 - `ToxicFx`'s master-gain and chunking glue: `ToxicFxRack` deliberately excludes the post-rack master
   gain, and the caller does the ≤ 64-sample chunking, as in the C++ class.

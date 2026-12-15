@@ -7,6 +7,7 @@ Source: the voice DSP in `src/core` (LYNX SHARE).
 | C++ source | Rust port | Status |
 | --- | --- | --- |
 | `ChannelPoly.h` | `src/channel_poly.rs` | ported |
+| `CleanVoice.h` | `src/clean_voice.rs` | ported: the chain preset (Quell / Facet high-pass / Sentry expander / Hush / Crest) with slots at `makeEffectSlot` defaults (incl. the hidden revision params a new slot carries, then the chain's own revision-0 overrides), `isCleanSlot` / `slotsOf` / `present` / `hasNoiseReduction` / `remove` / `freeSlots` / `apply` (front insertion via a local `moveEffectSlot` over `Song::swapEffectSlots`, since `lynx-core`'s `mixerops` has no slot-reorder op); the small `dyn::crest` index/law subset is crate-local (see the module doc) |
 | `FlVoiceProcessor.h` | `src/fl_voice_processor.rs` | ported |
 | `FlVoiceSettings.h` | `src/fl_voice_settings.rs` | ported |
 | `FlVoiceBlock.h` | `src/fl_voice_block.rs` | ported: `offsetIn` / `has` / `bytes` / `read` / `setBytes` / `write` over `ChannelDef`, with the four generators' usable-state checks and normalised-state builders (`ThreeOsc.cpp` / `Dx10.cpp` / `Granulizer.cpp` / `BeepMap.cpp` parse + `*NormalisedState` / `dx10StateWithSnapshot`) as crate-local helpers |
@@ -20,7 +21,8 @@ Source: the voice DSP in `src/core` (LYNX SHARE).
 | `VoiceShift.h` / `VoiceShift.cpp` | `src/voice_shift.rs` | ported |
 | `VoiceMatch.h` / `VoiceMatch.cpp` | `src/voice_match.rs` + `src/voice_match_tables.rs` + `src/voice_match_tables2.rs` | slices 1-2 (see below) |
 | `PitcherDsp.h` | already `lynx-dsp` `src/pitcher.rs` | skipped (duplicate) |
-| `Vocodex.h` / `Vocodex.cpp` | `src/vocodex.rs` | ported: state, maps, engine, install data, control laws (the `Effect` wrapper + internal carrier remain, see below) |
+| `PitchShifterFl.h` / `PitchShifterFl.cpp` | `src/pitch_shifter_fl.rs` | ported: state (`parsePitchShifter`, 75/69-byte v7/v6), raw ranges + `normalised`, slot params (`toParams`/`fromParams`), `paramText`, the CRT `tanhf` (`tanhfCrt`), both engines behind `Engine` (pitch-synchronous PSOLA with the spectral detector and formant correction, the granular shifter, and the shared delay/feedback section), and the `Effect` wrapper (`PitchShifterEffect` / `make`) |
+| `Vocodex.h` / `Vocodex.cpp` | `src/vocodex.rs` | ported: state, maps, engine, install data, control laws, and the `Effect` wrapper's pure slice (`VocodexEffect` / `make` / `make_with_params`: 2048-frame chunked routing own/side/LR, live-control following, `acceptState` hand-over). The internal Sytrus carrier and the Soundgoodizer stage stay absent — FL's behaviour without their install data (see below) |
 
 `FlVoiceProcessor` is header-only and self-contained; its IPP cosine dependency
 (`core/IppCos.h`) is its own module, `ipp_cos.rs`: the two `ippsCos_32f_A11` paths
@@ -88,7 +90,28 @@ tests from `tests/Mono168lTests.inc` (`fl_glide_time`, `channel_layer_mono_and_p
 RMS and sample values from FL's DLL), the Draft latency / pass-through and tail / noise tests of
 `tests/tests.cpp`, and `Harm190krTests.inc`'s sliding-maximum comparison with the monotonic queue.
 
-`cargo test -p lynx-dsp-e`: green (92 tests). `FlVoiceBlock` adds C++-derived tests from
+`CleanVoice` adds the settings and insert-placement tests of
+`tests/BandlabExtras190chTests.inc` (`bl190ch_clean_voice_chain_settings`,
+`bl190ch_clean_voice_goes_first_on_the_insert_and_comes_off_cleanly`), minus the
+Facet-response / Crest-static-gain read-backs (not in the `lynx-dsp` slices) and
+the run-the-chain audio test (the hosted effect registry is not a dependency here).
+
+`VocodexEffect` adds wrapper tests derived from
+`patcherxyz190pt_vocodex_follows_its_controls` (live vs state-only renders on a
+built FL state: identical until a control moves, then different; finite),
+plus hand-derived routing/handover cases (invalid state no-op, modulator
+pass-through with no internal carrier, unresolved side input = silence,
+own-input sidechain fallback, `acceptState` layout/trailer/pending rules,
+Draft latency).
+
+`PitchShifterFl` adds tests from `pitch_shifter_exact` (`tests/tests.cpp`): both
+REA_rodada61 states parse field-for-field, ranges/`normalised` clamps,
+params round-trip, parameter texts (incl. the `+6.00 st` golden), `tanhfCrt`
+against `tanh`, and the DLL audio goldens of both engines on odd host blocks
+(700/333), sample-exact. Edge tests derived from the C++ add block-size
+independence, the PSOLA/granular latency rule, and the mix-zero dry paths.
+
+`cargo test -p lynx-dsp-e`: green (109 tests). `FlVoiceBlock` adds C++-derived tests from
 `tests/Issue311ChannelControlsTests.inc` (the 3x Osc default: `has`, read-back byte-identical,
 the `pluck` volume envelope + Mod X = 160; DX10/Granulizer/BeepMap gain their block and keep
 `bytes()` identical; FLM 3x Osc and unusable states have no tab).
@@ -98,12 +121,15 @@ the `pluck` volume envelope + Mod X = 160; DX10/Granulizer/BeepMap gain their bl
 - `VoiceMatch.cpp`: complete except `Vocodex` (below). The opto/deesser/vocalds
   implementations live in `lynx-dsp::voicematch` and are re-exported.
 - `Vocodex.cpp`: the pure logic is ported (`State` parsing, FL's map reader and every curve
-  mode, map editing in FL's layout, the install-data trailer, the control ranges, and the whole
+  mode, map editing in FL's layout, the install-data trailer, the control ranges, the whole
   band vocoder `Engine` with its followers, half-band multirate, saturation table and gain
-  ramps). What remains is the `Effect` wrapper (it binds `lynx_dsp::Effect` / `EffectSlot` and
-  the hosted Soundgoodizer stage) and the internal Sytrus carrier: `sytrus::Engine` /
-  `parsePatch` are not ported. Both are outside this crate's DSP scope, so `make` and
-  `makeInternalCarrier` are not defined here.
+  ramps, and the `Effect` wrapper's routing / live controls / `acceptState` hand-over). What
+  remains is only the hosted stages inside the wrapper: the internal Sytrus carrier
+  (`sytrus::Engine` / `parsePatch` are not ported, so no carrier is ever built and an
+  internal-carrier state passes the modulator, as FL does without the preset file) and the
+  Soundgoodizer stage (no Maximus preset / approximation effects available here, so it never
+  runs, as FL without `SG.dat` falls back to an approximation this crate cannot instantiate).
+  `makeInternalCarrier` is therefore not defined here.
 - `FlVoiceBlock.h`: ported (`src/fl_voice_block.rs`) over `lynx_core::song::channel::ChannelDef`.
   The per-instrument state helpers it needs (`threeOscStateUsable` / `threeOscNormalisedState` /
   `threeOscIsFlm`, `dx10StateUsable` / `dx10StateWithSnapshot`, `granulizerStateUsable` /

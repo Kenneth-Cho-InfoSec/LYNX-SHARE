@@ -178,6 +178,10 @@ pub struct StreamState {
     next_page: Option<u32>,
     partial: Vec<u8>,
     queue: VecDeque<Packet>,
+    // Byte offset just past each queued packet's last segment (parallel
+    // to `queue`; stb pull's stream pointer after reading that packet).
+    ends: VecDeque<usize>,
+    last_end: usize,
     last_granule: u64,
     eos: bool,
 }
@@ -189,6 +193,8 @@ impl StreamState {
             next_page: None,
             partial: Vec::new(),
             queue: VecDeque::new(),
+            ends: VecDeque::new(),
+            last_end: 0,
             last_granule: u64::MAX,
             eos: false,
         }
@@ -200,7 +206,8 @@ impl StreamState {
         if page.serial != self.serial {
             return;
         }
-        let mut completed: Vec<Vec<u8>> = Vec::new();
+        let mut completed: Vec<(Vec<u8>, usize)> = Vec::new();
+        let body_start = page.offset + HEADER_SIZE + page.segments.len();
 
         // Detect a gap in the page sequence: the partial packet is lost and
         // the reader is told about a hole once.
@@ -208,6 +215,7 @@ impl StreamState {
             if page.sequence != expected {
                 self.partial.clear();
                 self.queue.push_back(Packet::Hole);
+                self.ends.push_back(body_start);
             }
         }
         self.next_page = Some(page.sequence.wrapping_add(1));
@@ -243,20 +251,23 @@ impl StreamState {
             self.partial.extend_from_slice(&page.body[body..end]);
             body = end;
             if len < 255 {
-                completed.push(std::mem::take(&mut self.partial));
+                completed.push((std::mem::take(&mut self.partial), body_start + body));
             }
         }
 
-        if let Some(pkt) = completed.pop() {
+        if let Some((pkt, pkt_end)) = completed.pop() {
             // The page granule belongs to the last packet that completed.
             let granule = page.granule;
-            for p in completed {
+            for (p, e) in completed {
                 self.queue.push_back(Packet::Data(p, u64::MAX));
+                self.ends.push_back(e);
             }
             self.queue.push_back(Packet::Data(pkt, granule));
+            self.ends.push_back(pkt_end);
         } else {
-            for p in completed {
+            for (p, e) in completed {
                 self.queue.push_back(Packet::Data(p, u64::MAX));
+                self.ends.push_back(e);
             }
         }
 
@@ -269,7 +280,17 @@ impl StreamState {
     }
 
     pub fn packetout(&mut self) -> Option<Packet> {
+        if let Some(e) = self.ends.pop_front() {
+            self.last_end = e;
+        }
         self.queue.pop_front()
+    }
+
+    /// Byte offset just past the last `packetout` packet's final segment
+    /// (stb pull's file offset after reading that packet; for a hole, the
+    /// start of the page that revealed it). 0 before any packet.
+    pub fn last_packet_end(&self) -> usize {
+        self.last_end
     }
 
     /// Whether a completed packet (or hole) is waiting.
@@ -324,7 +345,10 @@ mod tests {
         let mut stream = StreamState::new(7);
         stream.pagein(&p);
         assert_eq!(stream.packetout(), Some(Packet::Data(b"abc".to_vec(), u64::MAX)));
+        // 27-byte header + 2 segment bytes; "abc" ends at 29+3.
+        assert_eq!(stream.last_packet_end(), 32);
         assert_eq!(stream.packetout(), Some(Packet::Data(b"de".to_vec(), 1234)));
+        assert_eq!(stream.last_packet_end(), 34);
         assert_eq!(stream.packetout(), None);
         assert_eq!(stream.last_granule(), 1234);
     }

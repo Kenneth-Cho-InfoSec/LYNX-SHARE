@@ -63,14 +63,21 @@ one copy of each header is the goal, not two.
   `extract`, `merge` / `MergeReport` and `keep_only_part`, plus `owner_of_channel`. A part is the participant's own
   channels/patterns/notes/automations/clips/inserts/rows plus stubs of referenced host entities; merge replaces that
   area by uid and moves reserved inserts/rows when the host used them meanwhile.
+- `stem_split.rs` — `src/core/StemSplit.h` ("Extract stems from sample", issue #27): the segment constants, the
+  `Model` / `WhenDone` / `Options` form state with its text round trip, the pinned model files, `wanted_stems` /
+  `passes_for` / `download_bytes`, the thread count (and Limit CPU / Safe mode), `num_segments`, the overlap-add
+  separation (`separate_into` / `separate`, a graph is a closure) and `add_stem_clips` (stems on new Playlist tracks
+  with their channels, grouping, new inserts and the source mute). The ONNX graph itself is the UI's.
 - `stem_mixer.rs` — `StemTap` / `StemMixer` / `plan_stem_tap` of `src/core/ExportOptions.{h,cpp}`: the Master a stem
   render adds up (its own channels, then each tapped insert at its route level through its delay) reproduced from the
   shared render's taps, block by block, over `lynx-core`'s `DelayLine`.
 - `exporter.rs` — slice of `src/engine/Exporter.{h,cpp}`: `ExportSettings` (the short form of the command line,
   the self-test and "Render to audio"), `to_options` (format, bits, dither, rate, range, tail), `export_extension`,
   `tail_seconds_for`, `tail_ticks_for` (the render's music / loop ticks and the tail's ticks at the tempo there),
-  `export_music_seconds` and `Options::realtime` (the options a real-time bounce changes). The render job, the
-  live-plugin hold and the stem passes are not here.
+  `export_music_seconds`, `Options::realtime` (the options a real-time bounce changes), `formats_writable` (M4A needs
+  the system AAC encoder, passed in), `can_replace` / `in_use_message` (round 162, issue #9), `ogg_quality_index`,
+  `song_hosts_plugins` and `StemRunStats`; `ExportJob::new` clamps its options as the C++ constructor does. The render
+  job, the live-plugin hold and the stem passes are not here.
 - `project_downgrade.rs` — `src/engine/ProjectDowngrade.cpp`: a `Json` document value (parse, serialize,
   object order kept), `RELEASES`, `Loss` / `Copy` and `copy_name`, `to_release_0133` (Diptych flattening and target
   detachment), `to_release_0132` (`own_data_sets`, `draftLength`, `playlistTracksPinned`, clip index 26, slot `title`,
@@ -106,9 +113,12 @@ module's tests pass in a scratch crate against `lynx-core`. They come from the m
 `tests/Export190kaTests.inc` (formats, settings round trip, size estimate and FL mask, AAC rates, decimation),
 `tests/ExportSections190apTests.inc` (markers cut the song, each section renders as a selection, file names and
 counts), `tests/ProjectKey184aTests.inc` (get/set, scales), `tests/Rea139Tests.inc` (MIDI export notes follow the
-Playlist) and `tests/Rea167lTests.inc` (WAV extras byte for byte against FL's render, song markers, appending to a
-file). `export_done`, `export_silence`, `render_stream`, `session_pack` and the `exporter` / `ProjectDowngrade` slices (there
-is no matching .inc for those) have small direct tests; the downgrade tests run on generated project documents and the
+Playlist), `tests/Rea167lTests.inc` (WAV extras byte for byte against FL's render, song markers, appending to a
+file), `tests/StemSplitTests.inc` (overlap-add rebuilds the signal, cancel stops at the segment, the clips land on
+aligned new tracks, the thread count leaves cores for audio) and `tests/Stems190jrTests.inc` (passes and downloads,
+the options text, six outputs and the placement options). `export_done`, `export_silence`, `render_stream`, `session_pack` and the `exporter` / `ProjectDowngrade` slices (there
+is no matching .inc for those) have small direct tests (the exporter's: format writability, target replacement and
+its message, OGG quality index, plugin hosting, option clamping); the downgrade tests run on generated project documents and the
 package tests pack and unpack a real ZIP. The ZIP layout test checks the entry names and order against the C++
   writer: media stored first, then project.lynx and manifest.json; `lynx-formats`' writer stores every entry, while the
   C++ writer deflates the two JSON entries (compression level 9) - the only difference. A fixture ZIP with JUCE's

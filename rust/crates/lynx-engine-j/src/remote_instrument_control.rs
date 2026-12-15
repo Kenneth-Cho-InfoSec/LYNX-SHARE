@@ -277,4 +277,58 @@ mod tests {
         .unwrap();
         assert!(dispatch_remote_instrument(&mut host, "channel.create", &unavailable, &|| false).is_err());
     }
+
+    // RemoteInstrumentControl.cpp: catalog paging and the replace path's parsing and
+    // commit fences.
+    #[test]
+    fn replace_catalog_paging_and_fences() {
+        let mut host = TestHost::new();
+        let page = dispatch_remote_instrument(
+            &mut host,
+            "instrument.catalog",
+            &Json::from_text(r#"{"offset":0,"limit":1}"#).unwrap(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(page.get("count").and_then(Json::as_f64), Some(2.0));
+        assert_eq!(page.get("instruments").and_then(Json::as_array).map(|a| a.len()), Some(1));
+        assert_eq!(page.get("nextOffset").and_then(Json::as_f64), Some(1.0));
+        for bad in [r#"{"limit":0}"#, r#"{"limit":513}"#, r#"{"offset":1.5}"#, r#"{"future":1}"#, r#"{"query":"\u0001"}"#] {
+            assert!(dispatch_remote_instrument(&mut host, "instrument.catalog", &Json::from_text(bad).unwrap(), &|| false).is_err());
+        }
+
+        let replace = host.guarded(
+            "instrument.replace",
+            r#"{"args":{"instrumentId":"snare","channelIndex":0,"name":"Renamed"}}"#,
+        );
+        let result = dispatch_remote_instrument(&mut host, "instrument.replace", &replace, &|| false).unwrap();
+        assert_eq!(result.get("channelIndex").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(result.get("name").and_then(Json::as_str), Some("Renamed"));
+        assert_eq!(host.song.channels[0].instrument, InstrumentKind::Snare);
+        assert_eq!(host.song.channels.size(), 1);
+
+        let out_of_range = host.guarded(
+            "instrument.replace",
+            r#"{"args":{"instrumentId":"snare","channelIndex":5}}"#,
+        );
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &out_of_range, &|| false).is_err());
+        let unknown = host.guarded("instrument.replace", r#"{"args":{"instrumentId":"future","channelIndex":0}}"#);
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &unknown, &|| false).is_err());
+        let empty_name = host.guarded("instrument.replace", r#"{"args":{"instrumentId":"snare","channelIndex":0,"name":""}}"#);
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &empty_name, &|| false).is_err());
+        let mixer_field = host.guarded(
+            "instrument.replace",
+            r#"{"args":{"instrumentId":"snare","channelIndex":0,"mixerIndex":0}}"#,
+        );
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &mixer_field, &|| false).is_err());
+        let stale = Json::from_text(
+            r#"{"instrumentId":"snare","channelIndex":0,"expectedProjectId":"project","expectedRevision":1,"expectedEpoch":"epoch"}"#,
+        )
+        .unwrap();
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &stale, &|| false).is_err());
+        let cancelled = host.guarded("instrument.replace", r#"{"args":{"instrumentId":"snare","channelIndex":0}}"#);
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &cancelled, &|| true).is_err());
+        host.playing = true;
+        assert!(dispatch_remote_instrument(&mut host, "instrument.replace", &cancelled, &|| false).is_err());
+    }
 }

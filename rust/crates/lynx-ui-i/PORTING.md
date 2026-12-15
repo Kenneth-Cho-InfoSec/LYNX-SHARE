@@ -5,7 +5,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 `src/ui/PlaylistPoints190lw.inc`, `src/ui/PlaylistRange190pa.inc` and
 `src/ui/PlaylistStretch190st.inc`. The JUCE component and the final `juce::Graphics` calls stay with the host.
 
-`cargo test -p lynx-ui-i` is green (108 tests).
+`cargo test -p lynx-ui-i` is green (118 tests).
 
 ## Checked first, not duplicated
 
@@ -132,6 +132,21 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 - `grip_active` (the STRETCH switch and layout, a forward audio clip of a real channel), `grip_band` (under the title),
   `grip_press` (inside the band, not on a flag, grab >= 1 tick), `grip_drag_length` (the drag target, the grid snap
   unless Shift / Alt, the stretch law), `grip_text_values` and `grip_wheel` (Ctrl / Shift are the host's, Alt is fine).
+
+### Split at silence (`src/core/StripSilence.h`, the Playlist's audio clip menu) - `src/strip_silence.rs`
+- `Options`, `Span`, `kept_spans`: the parts of a clip's frames to keep (5 ms peak windows, the threshold, the minimum
+  silence that stays inside, pre-roll / post-roll, joining spans).
+- `split_clip`: the clip becomes its pieces (start and offset move together, the first / last piece keeps the fade in /
+  out, automatic crossfades are cleared). Tests from `tests/Community190hpTests.inc`.
+
+### Time navigation (`PlaylistComponent.cpp`) - `src/time_nav.rs`
+- `marker_add_tick` / `loop_place_tick` (and `bar_near`): the bar line nearest the view's left edge, the song position
+  when it is in view (Add one... / Add key marker), and the time selection's start first (FL FUN_01229d20 / FUN_0122bb80).
+- `time_around_selection`: the time selection spans the selected clips, or the view, and toggles off.
+- `move_time_selection`: the selection moves by its own length, not before the song's start (FL FUN_00e43ea0).
+- `marker_label` / `marker_tag_at`: the ruler tag's text (the signature fraction, the action's symbol or name, the key
+  marker's note, `*`) and the tag hit test (the band, the later tag on top, the text's width). C++-derived tests; the
+  transport / view application and drawing stay host.
 
 ### Gestures (`src/core/EditorGestures.h`) - `src/gesture.rs`
 - `zone_at` (edge hit testing with `EdgeRules`), `Target` / `target_for`, the left-press `Action` with

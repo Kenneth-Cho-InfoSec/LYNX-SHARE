@@ -134,13 +134,13 @@ The other C++ tools do not give a usable vector reference here:
 - `fxrender` is not a configured target in `build-cpp` (it would also need the
   FabFilter substitute machinery outside these crates).
 
-## Engines covered (113 cases)
+## Engines covered (131 cases)
 
 | Crate | Cases |
 | --- | --- |
-| `lynx-dsp` | `biquad`, `dither`, `corrode`, `diptych`, `timeprism`, `platter`, `soundboard`, `harmonia`, `ember_classic`, `vox_strip`, `strike_shaper`, `ember_tape`, `mixsuite`, `lr_crossover`, `block_convolver`, `physmod::modal_bank`, `spectral_core::Fft`, `spectral_core::Stft`, `soft_clip`, `fast_math`, `crossfader`, `meter_scale`, `peak_shapes`, `half_band_block`, `fixed_block`, `minphase`, `plate_reverb`, `ildsp_math`, `layout_style`, `apex_limiter`, `pitcher`, `ren_dynamics`, `loudness`, `oversampler`, `crossfader_tables`, `ildsp_tables`, `space_verb`, `vitamin_law`, `meter_ballistics`, `aether`, `glow`, `hush`, `fruity_multiband`, `dynamics_suite` (Sentry Gate), `emphasis` (fx + engine), `voicematch` (opto, split de-esser, vocal de-esser) |
-| `lynx-dsp-b` | `morphine`, `host_slide`, `poi_zone` synth / Gate path / `Plugin` slots, `poi_zone` FX (`Tape`, `Chorus`, `Delay`), `sawer`, `harmless`, `harmless_front` (driving `harmless_engine`), `il_fx_kit`, `toxic`, `harmless_fx`, `plate_reverb` |
-| `lynx-fx` | `fl_legacy_fx` (`Eq7Engine`, `Delay1Engine`, `CenterEngine`, `BassBoostEngine`), `chorus_fx` (fruity, hyper and vintage engines), `convolver_fx`, `pocket_fx` (distortion, limiter classic, limiter, leveller, gate, trance delay, tape delay), `pocket_fx_a` (autoduck, chorus, spacer, stereoizer), `pocket_fx_b` (wow & flutter, phaser, flanger, tremolo), `pocket_fx_c` (waveshaper, compressor, spreader), `pocket_fx_d` (comb, multiband, tape stop), `pocket_fx_e` (eq, graphic EQ, filter), `pocket_multi_fx`, `pocket_reverb`, `phaserfx`, `pocket_super_saw`, `mixsuite`, `equo_fx`, `emphasizer_fx`, `multiband_delay_fx`, `delphi_math`, `channel_misc_fx` |
+| `lynx-dsp` | `biquad`, `dither`, `corrode`, `diptych`, `timeprism`, `platter`, `soundboard`, `harmonia`, `ember_classic`, `vox_strip`, `strike_shaper`, `ember_tape`, `mixsuite`, `lr_crossover`, `block_convolver`, `physmod::modal_bank`, `spectral_core::Fft`, `spectral_core::Stft`, `soft_clip`, `fast_math`, `crossfader`, `meter_scale`, `peak_shapes`, `half_band_block`, `fixed_block`, `minphase`, `plate_reverb`, `ildsp_math`, `layout_style`, `apex_limiter`, `pitcher`, `ren_dynamics`, `loudness`, `oversampler`, `crossfader_tables`, `ildsp_tables`, `space_verb`, `vitamin_law`, `meter_ballistics`, `aether`, `glow`, `hush`, `fruity_multiband`, `dynamics_suite` (Sentry Gate), `emphasis` (fx + engine), `voicematch` (opto, split de-esser, vocal de-esser), `fruity_dynamics`, `love_philter`, `vintage_phaser` |
+| `lynx-dsp-b` | `morphine`, `host_slide`, `poi_zone` synth / Gate path / `Plugin` slots, `poi_zone` FX (`Tape`, `Chorus`, `Delay`), `sawer`, `harmless`, `harmless_front` (driving `harmless_engine`), `il_fx_kit`, `toxic`, `harmless_fx`, `plate_reverb`, `harmor_patch`, `sytrus`, `harmor`, `harmor_image` |
+| `lynx-fx` | `fl_legacy_fx` (`Eq7Engine`, `Delay1Engine`, `CenterEngine`, `BassBoostEngine`), `chorus_fx` (fruity, hyper and vintage engines), `convolver_fx`, `pocket_fx` (distortion, limiter classic, limiter, leveller, gate, trance delay, tape delay), `pocket_fx_a` (autoduck, chorus, spacer, stereoizer), `pocket_fx_b` (wow & flutter, phaser, flanger, tremolo), `pocket_fx_c` (waveshaper, compressor, spreader), `pocket_fx_d` (comb, multiband, tape stop), `pocket_fx_e` (eq, graphic EQ, filter), `pocket_multi_fx`, `pocket_reverb`, `phaserfx`, `pocket_super_saw`, `mixsuite`, `equo_fx`, `emphasizer_fx`, `multiband_delay_fx`, `delphi_math`, `channel_misc_fx`, `effect_response` |
 | `lynx-physmod` | `lynx_model` for marimba, vibraphone, xylophone, glockenspiel, tubular bells and kalimba |
 
 `coverage.md` is the per-case manifest; `report.md` is the per-case measured
@@ -193,6 +193,17 @@ assertion stops casting the index.
 - `voicematch` (opto / deesser / vocalds), `sawer` and `harmless` have
   regression vectors: their C++ entry points are internal to the engines or
   the instrument wrapper, not a public render function of `liblynx_core.a`.
+- `anvil_bus`, `facet_eq`, `chorus_fx`, `fruity_phaser`, `freq_shifter_fl`,
+  `fruity_delay_bank` and `kepler` (the `lynx-dsp` ports of `AnvilBus.h`, the
+  FacetEq static slice, `ChorusFx.{h,cpp}`, `FruityPhaser.{h,cpp}`,
+  `FreqShifterFl.{h,cpp}` and `FruityDelayBank.{h,cpp}`, and the `lynx-dsp-b`
+  pure-logic surfaces of `Kepler.{h,cpp}`, `Ogun.{h,cpp}` and
+  `Slayer.{h,cpp}`) likewise have regression vectors (`dsp.anvil_bus`,
+  `dsp.facet_eq`, `dsp.chorus_fx`, `dsp.fruity_phaser`, `dsp.freq_shifter_fl`,
+  `dsp.fruity_delay_bank`, `dspb.kepler`, `dspb.ogun`, `dspb.slayer`); the
+  Anvil knob laws
+  are additionally checked against `Anvil190fkTests.inc` in
+  `anvil_knob_laws_match_cpp`.
 - `sse_mode` has no public API (`pub(crate)` only): it is exercised through
   the engines that set the SSE mode, and stays documented in `coverage.md`.
 - `lynx-fx::mixsuite` (strip texts / Ridge compressor laws) and

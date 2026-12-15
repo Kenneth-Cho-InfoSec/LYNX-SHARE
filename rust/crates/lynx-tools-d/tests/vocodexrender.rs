@@ -271,3 +271,38 @@ fn option_prefixes_dash_inputs_and_bad_files_match_the_cpp_tool() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+#[test]
+fn wrapping_draft_value_matches_state_default() {
+    // C sscanf("%d") wraps modulo 2^32: draft=4294967296 is draft=0, i.e.
+    // the value is read as 0... draft >= 0 in the tool then forces draft
+    // off, which for this state (Draft off) is the same render as no arg.
+    // A saturating parse would give a nonzero draft and a different render.
+    let bin = Path::new(env!("CARGO_BIN_EXE_vocodexrender"));
+    let f = files();
+    let (a, b) = (tmp("base.f32"), tmp("wrap.f32"));
+    assert_eq!(run(bin, &f, &a), 0);
+    let code = Command::new(bin)
+        .args([
+            f.state.to_str().unwrap(),
+            f.modul.to_str().unwrap(),
+            f.carrier.to_str().unwrap(),
+            f.own.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "48000",
+            "512",
+            "modk=1",
+            "cark=2",
+            "draft=4294967296",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .code()
+        .unwrap_or(-1);
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    for p in [a, b, f.state, f.modul, f.carrier, f.own] {
+        let _ = std::fs::remove_file(p);
+    }
+}

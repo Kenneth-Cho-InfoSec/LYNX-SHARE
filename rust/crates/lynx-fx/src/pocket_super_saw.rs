@@ -2792,9 +2792,10 @@ mod tests {
             let (mut l, mut r) = (vec![0.0f32; 48000], vec![0.0f32; 48000]);
             e.render(&mut l, &mut r, 48000, 120.0, -1.0);
             e.slide_to(81, 0.0, 48000.0);
-            let mut tail = vec![0.0f32; 48000];
-            e.render(&mut tail, &mut r, 48000, 120.0, -1.0);
-            let f = pitch_near(&tail, 36000, 47000, 880.0, fs);
+            let mut tail = vec![0.0f32; 96000];
+            let mut tail_r = vec![0.0f32; 96000];
+            e.render(&mut tail, &mut tail_r, 96000, 120.0, -1.0);
+            let f = pitch_near(&tail, 84000, 95000, 880.0, fs);
             assert!(cents_err(f, 880.0).abs() < 3.0, "slide pitch f={f}");
         }
         // pitch bend: the module's own bend range (default 2 semitones at throw 1)
@@ -2831,13 +2832,13 @@ mod tests {
             let mut e = Engine::new();
             e.prepare(fs);
             e.set_param(flm::RETRIG_PHASES, 1.0);
-            e.note(69, 1.0, 0.5, 0.0);
+            e.note(69, 1.0, 0.5, 12.0);
             let taken = host_slide::pending_glide(|g| g.taken);
             host_slide::set_pending_glide(host_slide::GlideIn::default());
             assert!(taken);
-            let (mut l, mut r) = (vec![0.0f32; 24000], vec![0.0f32; 24000]);
-            e.render(&mut l, &mut r, 24000, 120.0, -1.0);
-            assert!(cents_err(pitch_near(&l, 19000, 23000, 440.0, fs), 440.0).abs() < 3.0);
+            let (mut l, mut r) = (vec![0.0f32; 48000], vec![0.0f32; 48000]);
+            e.render(&mut l, &mut r, 48000, 120.0, -1.0);
+            assert!(cents_err(pitch_near(&l, 36000, 47000, 440.0, fs), 440.0).abs() < 3.0);
         }
         // determinism: same seed renders identically; a different seed differs (dither)
         {

@@ -468,4 +468,64 @@ mod tests {
         }
         assert!(on_time);
     }
+
+    #[test]
+    fn dialogue_align_edges() {
+        // Map::takeAt: empty, one point, clamped ends, interpolation
+        let empty = Map::default();
+        assert_eq!(empty.take_at(2.5), 2.5);
+        assert!(empty.is_empty());
+        let one = Map { points: vec![(0.5, 1.5)] };
+        assert!(one.is_empty()); // one point is not a map yet
+        assert_eq!(one.take_at(0.0), 1.0);
+        assert_eq!(one.take_at(2.0), 3.0);
+        let m = Map { points: vec![(1.0, 2.0), (3.0, 6.0)] };
+        assert!(!m.is_empty());
+        assert_eq!((m.take_at(0.0), m.take_at(1.0)), (1.0, 2.0));
+        assert_eq!(m.take_at(2.0), 4.0);
+        assert_eq!((m.take_at(3.0), m.take_at(4.0)), (6.0, 7.0));
+
+        // features: one frame under the window length, then one per hop; every frame has 24 bands
+        let f = features(&[], 16000.0);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].len(), 24);
+        assert_eq!(features(&vec![0.1; 399], 16000.0).len(), 1);
+        assert_eq!(features(&vec![0.1; 400], 16000.0).len(), 1);
+        assert_eq!(features(&vec![0.1; 560], 16000.0).len(), 2);
+        let tiny = features(&vec![0.2; 40], 100.0); // a hop of 1 sample, a 16-sample window
+        assert_eq!(tiny.len(), 25);
+        assert!(tiny.iter().all(|fr| fr.len() == 24 && fr.iter().all(|v| v.is_finite())));
+
+        // warp: empty take / zero length, and a constant take stays constant inside
+        assert_eq!(warp(&[], 16000.0, &m, 8), vec![0.0; 8]);
+        assert!(warp(&[1.0; 10], 16000.0, &m, 0).is_empty());
+        let identity = Map { points: vec![(0.0, 0.0), (2.0, 2.0)] };
+        let out = warp(&vec![1.0; 16000], 16000.0, &identity, 16000);
+        assert_eq!(out.len(), 16000);
+        assert_eq!(out[0], 0.0); // the window is zero at the edge
+        assert!(out[10..15990].iter().all(|&v| (v - 1.0).abs() < 1e-6));
+
+        // align: too few frames gives no map
+        const SR: f64 = 16000.0;
+        assert!(align(&[], &[], SR, &Options::default()).is_empty());
+        assert!(align(&[0.0], &[0.0], SR, &Options::default()).is_empty());
+
+        let tone = |f: f64| -> Vec<f32> {
+            (0..(SR * 0.5) as usize).map(|i| (2.0 * PI * f * i as f64 / SR).sin() as f32).collect()
+        };
+        let guide = tone(200.0);
+        let take = tone(220.0);
+        // strength 0: the identity map
+        let id = align(&guide, &take, SR, &Options { strength: 0.0, ..Options::default() });
+        assert!(!id.is_empty());
+        for (k, p) in id.points.iter().enumerate() {
+            assert!((p.0 - k as f64 * HOP_SECONDS).abs() < 1e-12 && (p.1 - p.0).abs() < 1e-12);
+        }
+        // maxRate 1 locks the path's slope to 1: one constant offset, increasing in both
+        let locked = align(&guide, &take, SR, &Options { max_rate: 1.0, ..Options::default() });
+        assert!(!locked.is_empty());
+        let off = locked.points[0].1 - locked.points[0].0;
+        assert!(locked.points.iter().all(|p| (p.1 - p.0 - off).abs() < 1e-9));
+        assert!(locked.points.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1));
+    }
 }

@@ -362,4 +362,66 @@ mod tests {
         assert!(apply(&song, &[]).is_err());
         assert!(apply(&song, &vec![move_; 129]).is_err());
     }
+
+    // RemotePlaylistEdits.h: add, update, duplicate and remove in one transaction; each
+    // action's own refusals.
+    #[test]
+    fn combined_edits_and_action_refusals() {
+        let song = fixture();
+        let source = song.playlist[0].clone();
+        let add = Edit {
+            action: Action::Add,
+            kind: ClipKind::Pattern,
+            source: 0,
+            patch: Patch { track: Some(0), start: Some(0), length: Some(960), ..Default::default() },
+            ..Default::default()
+        };
+        let first = apply(&song, &[add.clone()]).unwrap();
+        let new_uid = first.created[0];
+        let update = Edit {
+            action: Action::Update,
+            clip_id: new_uid,
+            patch: Patch { start: Some(480), ..Default::default() },
+            ..Default::default()
+        };
+        let duplicate = Edit {
+            action: Action::Duplicate,
+            clip_id: source.uid,
+            patch: Patch { track: Some(2), ..Default::default() },
+            ..Default::default()
+        };
+        let remove = Edit { action: Action::Remove, clip_id: source.uid, ..Default::default() };
+        let all = apply(&song, &[add, update, duplicate, remove]).unwrap();
+        assert_eq!(all.song.playlist.size(), 2);
+        assert_eq!(all.song.playlist[0].uid, new_uid);
+        assert_eq!(all.song.playlist[0].start, 480);
+        assert_eq!(all.song.playlist[1].track, 2);
+        assert_eq!(all.song.playlist[1].pan, source.pan);
+        assert_eq!(all.created.len(), 2);
+        assert_eq!(all.created[0], new_uid);
+        assert_eq!(all.updated, 1);
+        assert_eq!(all.removed, 1);
+
+        let empty_update = Edit { action: Action::Update, clip_id: source.uid, ..Default::default() };
+        assert!(apply(&song, &[empty_update]).is_err());
+        let remove_with_patch = Edit {
+            action: Action::Remove,
+            clip_id: source.uid,
+            patch: Patch { start: Some(1), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(apply(&song, &[remove_with_patch]).is_err());
+        let add_without_fields = Edit { action: Action::Add, kind: ClipKind::Pattern, source: 0, ..Default::default() };
+        assert!(apply(&song, &[add_without_fields]).is_err());
+        let unknown = Edit {
+            action: Action::Update,
+            clip_id: 999,
+            patch: Patch { start: Some(0), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(apply(&song, &[unknown]).is_err());
+        let mut locked = song.clone();
+        locked.playlist_tracks[2].locked_to_content = true;
+        assert!(apply(&locked, &[Edit { action: Action::Duplicate, clip_id: source.uid, patch: Patch { track: Some(2), ..Default::default() }, ..Default::default() }]).is_err());
+    }
 }

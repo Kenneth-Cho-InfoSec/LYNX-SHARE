@@ -117,6 +117,32 @@ mod tests {
         song
     }
 
+    // tests/RemoteInstrumentEditsTests.cpp: instrumentEdits, the automation and pattern-event
+    // references the insertion remaps.
+    #[test]
+    fn insert_remaps_automation_and_pattern_events() {
+        use lynx_core::song::automation::{
+            Automation, AutomationLiveSource, AutomationTarget, PatternEvent, PatternEvents,
+        };
+
+        let mut original = fixture();
+        original.automations.push(Automation {
+            target: AutomationTarget { kind: lynx_core::song::automation::AutomationTargetKind::ChannelVolume, index: 1, ..Default::default() },
+            source: AutomationLiveSource { channel: 1, ..Default::default() },
+            ..Default::default()
+        });
+        original.patterns[0].events.push(PatternEvents {
+            target: AutomationTarget { kind: lynx_core::song::automation::AutomationTargetKind::ChannelVolume, index: 1, ..Default::default() },
+            events: vec![PatternEvent { tick: 0, value: 0.25 }],
+        });
+        let generator = ChannelDef { instrument: InstrumentKind::Snare, name: "New Snare".into(), ..Default::default() };
+        let inserted = create(&original, generator, Some(1), Some(3)).unwrap();
+        assert_eq!(inserted.song.automations[0].target.index, 2);
+        assert_eq!(inserted.song.automations[0].source.channel, 2);
+        assert_eq!(inserted.song.patterns[0].events[0].target.index, 2);
+        assert_eq!(inserted.song.patterns[0].events[0].events, original.patterns[0].events[0].events);
+    }
+
     // tests/RemoteInstrumentEditsTests.cpp: instrumentEdits
     #[test]
     fn instrument_edits() {

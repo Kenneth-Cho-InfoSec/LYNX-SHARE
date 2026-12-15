@@ -115,12 +115,39 @@
 | dspb.harmless_front | regression | no C++ sample-vector tool for this module in this build |
 | dsp.emphasis | regression | no C++ sample-vector tool for this module in this build |
 | fx.pocket_super_saw | regression | no C++ sample-vector tool for this module in this build |
+| dsp.anvil_bus | regression | no C++ sample-vector tool for this module in this build |
+| dsp.facet_eq | regression | no C++ sample-vector tool for this module in this build |
+| dsp.chorus_fx | regression | no C++ sample-vector tool for this module in this build |
+| dsp.fruity_phaser | regression | no C++ sample-vector tool for this module in this build |
+| dspb.kepler | regression | no C++ sample-vector tool for this module in this build |
+| dsp.freq_shifter_fl | regression | no C++ sample-vector tool for this module in this build |
+| dspb.ogun | regression | no C++ sample-vector tool for this module in this build |
+| dspb.slayer | regression | no C++ sample-vector tool for this module in this build |
+| dsp.fruity_delay_bank | regression | no C++ sample-vector tool for this module in this build |
+| dsp.fruity_dynamics | regression | no C++ sample-vector tool for this module in this build |
+| dsp.love_philter | regression | no C++ sample-vector tool for this module in this build |
+| dspb.harmor_patch | regression | no C++ sample-vector tool for this module in this build |
+| dspb.harmor | regression | no C++ sample-vector tool for this module in this build |
+| dspb.harmor_image | regression | no C++ sample-vector tool for this module in this build |
+| dspb.sytrus | regression | no C++ sample-vector tool for this module in this build |
+| fx.effect_response | regression | no C++ sample-vector tool for this module in this build |
+| dsp.vintage_phaser | regression | no C++ sample-vector tool for this engine in this build |
+| dspb.sytrus_engine | regression | no C++ sample-vector tool for this module in this build |
+| dspb.harmor_resynth | regression | no C++ sample-vector tool for this module in this build |
 
 ## Module inventory (every `pub mod` in the four DSP crates)
 
 | module | entry |
 | --- | --- |
 | lynx-dsp::aether | dsp.aether |
+| lynx-dsp::anvil_bus | dsp.anvil_bus |
+| lynx-dsp::chorus_fx | dsp.chorus_fx |
+| lynx-dsp::facet_eq | dsp.facet_eq |
+| lynx-dsp::fruity_phaser | dsp.fruity_phaser |
+| lynx-dsp::freq_shifter_fl | dsp.freq_shifter_fl |
+| lynx-dsp::fruity_delay_bank | dsp.fruity_delay_bank |
+| lynx-dsp::fruity_dynamics | dsp.fruity_dynamics |
+| lynx-dsp::love_philter | dsp.love_philter |
 | lynx-dsp::apex_limiter | dsp.apex_limiter |
 | lynx-dsp::biquad | dsp.biquad |
 | lynx-dsp::block_convolver | dsp.block_convolver |
@@ -191,6 +218,12 @@
 | lynx-physmod::natives | invariant: physmod_utility_invariants |
 | lynx-physmod::tables | invariant: physmod_utility_invariants |
 | lynx-dsp-b::il_fx_kit | dspb.il_fx_kit |
+| lynx-dsp-b::harmor_patch | dspb.harmor_patch |
+| lynx-dsp-b::sytrus | dspb.sytrus |
+| lynx-dsp-b::sytrus_engine | dspb.sytrus_engine |
+| lynx-dsp-b::kepler | dspb.kepler |
+| lynx-dsp-b::ogun | dspb.ogun |
+| lynx-dsp-b::slayer | dspb.slayer |
 | lynx-dsp-b::toxic | dspb.toxic |
 | lynx-dsp-b::harmless_fx | dspb.harmless_fx |
 | lynx-dsp-b::plate_reverb | dspb.plate_reverb |
@@ -202,6 +235,7 @@
 | lynx-fx::pocket_fx_c | fx.pocket_fx_c_* |
 | lynx-fx::pocket_fx_d | fx.pocket_fx_d_* |
 | lynx-fx::pocket_fx_e | fx.pocket_fx_e_* |
+| lynx-fx::effect_response | fx.effect_response |
 | lynx-fx::sse_mode | documented: no public API (pub(crate) only); exercised through the engines that set the SSE mode |
 | lynx-fx::pocket_multi_fx | fx.pocket_multi_fx |
 | lynx-fx::pocket_reverb | fx.pocket_reverb |
@@ -210,10 +244,22 @@
 | lynx-dsp-b::harmless_engine | dspb.harmless_front (engine driven through the front end) |
 | lynx-dsp-b::harmless_front | dspb.harmless_front |
 | lynx-dsp::delphi_math | dsp.delphi_math |
+| lynx-dsp::ember_tables | dsp.ember |
 | lynx-dsp::emphasis_engine | dsp.emphasis (engine driven through the effect) |
 | lynx-dsp::emphasis_fx | dsp.emphasis |
-| lynx-dsp-b::harmor | documented: state/control tables only, no render entry in this build |
+| lynx-dsp::kilohearts_dsp | dsp.kilohearts |
+| lynx-dsp-b::harmor | dspb.harmor |
 | lynx-dsp-b::harmor_engine | documented: state/control tables only, no render entry in this build |
-| lynx-dsp-b::harmor_image | documented: state/control tables only, no render entry in this build |
-| lynx-dsp-b::harmor_resynth | documented: state/control tables only, no render entry in this build |
+| lynx-dsp-b::harmor_image | dspb.harmor_image |
+| lynx-dsp-b::harmor_resynth | dspb.harmor_resynth |
 | lynx-fx::pocket_super_saw | fx.pocket_super_saw |
+| lynx-dsp::vintage_phaser | dsp.vintage_phaser |
+| lynx-dsp::mixsuite_ember | dsp.mixsuite_ember |
+| lynx-dsp::mixsuite_fret | dsp.mixsuite_fret |
+| lynx-dsp::mixsuite_kiln | dsp.mixsuite_kiln |
+| lynx-dsp::mixsuite_omni | dsp.mixsuite_omni |
+| lynx-dsp::mixsuite_ridge | dsp.mixsuite_ridge |
+| lynx-dsp::mixsuite_shell | dsp.mixsuite_shell |
+| lynx-dsp-b::harmless_bank | dspb.harmless_bank |
+| lynx-dsp-b::harmless_times | dspb.harmless_times |
+| lynx-dsp-b::harmless_params | dspb.harmless_params |

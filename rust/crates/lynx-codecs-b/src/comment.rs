@@ -1,9 +1,9 @@
 //! Vorbis comment header, ported from libvorbis (`third_party/vorbis/src/info.c`:
-//! `_vorbis_unpack_comment`, `vorbis_comment_add` / `add_tag`, `vorbis_comment_query` /
-//! `query_count`). The C++ wrapper builds one of these per link via
-//! `vorbis_synthesis_headerin`; the audio path never read it back, so the port
-//! kept only the framing-bit check. Fields are raw bytes: libvorbis stores
-//! `char*` strings and never validates UTF-8.
+//! `_vorbis_unpack_comment`, `_vorbis_pack_comment`, `vorbis_comment_add` /
+//! `add_tag`, `vorbis_comment_query` / `query_count`). The C++ wrapper builds
+//! one of these per link via `vorbis_synthesis_headerin`; the audio path never
+//! read it back, so the port kept only the framing-bit check. Fields are raw
+//! bytes: libvorbis stores `char*` strings and never validates UTF-8.
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VorbisComment {
@@ -74,7 +74,38 @@ impl VorbisComment {
         self.vendor.clear();
         self.comments.clear();
     }
+
+    /// Serializes the comment-header packet, as `_vorbis_pack_comment`
+    /// (via `vorbis_commentheader_out`) does: type byte 3, "vorbis",
+    /// vendor, comment count, each comment length-prefixed, framing bit.
+    /// Like libvorbis, the vendor written is [`ENCODE_VENDOR_STRING`],
+    /// not `self.vendor` — encode always writes libvorbis' own string,
+    /// so a pack/parse round trip replaces the vendor. (The packet
+    /// metadata `vorbis_commentheader_out` fills in — packetno 1, no
+    /// BOS/EOS — has no counterpart in a bare byte vector.)
+    pub fn pack(&self) -> Vec<u8> {
+        fn len32(n: usize) -> [u8; 4] {
+            u32::try_from(n).expect("field length exceeds u32").to_le_bytes()
+        }
+        let mut out = Vec::new();
+        out.push(3);
+        out.extend_from_slice(b"vorbis");
+        out.extend_from_slice(&len32(ENCODE_VENDOR_STRING.len()));
+        out.extend_from_slice(ENCODE_VENDOR_STRING);
+        out.extend_from_slice(&len32(self.comments.len()));
+        for c in &self.comments {
+            out.extend_from_slice(&len32(c.len()));
+            out.extend_from_slice(c);
+        }
+        out.push(1); // framing bit, zero-padded to the byte boundary
+        out
+    }
 }
+
+/// libvorbis' encode-time vendor string (`ENCODE_VENDOR_STRING` in
+/// `third_party/vorbis/src/info.c`), written by `_vorbis_pack_comment`
+/// regardless of the comment's own vendor.
+pub const ENCODE_VENDOR_STRING: &[u8] = b"Xiph.Org libVorbis I 20200704 (Reducing Environment)";
 
 /// Parses a comment-header packet (type byte 3, "vorbis", vendor, comments,
 /// framing bit), as `_vorbis_unpack_comment` does. The caller has already
@@ -179,6 +210,45 @@ mod tests {
         assert_eq!(c.query(b"K", 0), Some(b"v=with=equals".as_slice()));
         c.clear();
         assert!(c.vendor.is_empty() && c.comments.is_empty());
+    }
+
+    #[test]
+    fn pack_matches_libvorbis_layout() {
+        // Hand-derived from _vorbis_pack_comment: 3, "vorbis", u32 vendor
+        // length, vendor, u32 count, per-comment u32 length + bytes, 0x01.
+        let mut c = VorbisComment::new();
+        let mut want = vec![3u8];
+        want.extend_from_slice(b"vorbis");
+        want.extend_from_slice(&(ENCODE_VENDOR_STRING.len() as u32).to_le_bytes());
+        want.extend_from_slice(ENCODE_VENDOR_STRING);
+        want.extend_from_slice(&0u32.to_le_bytes()); // count
+        want.push(1); // framing bit
+        assert_eq!(c.pack(), want);
+
+        c.add_tag(b"title", b"one");
+        c.add(b"rawbytes");
+        want.truncate(want.len() - 1); // drop count+framing, rebuild below
+        want.truncate(want.len() - 4);
+        want.extend_from_slice(&2u32.to_le_bytes());
+        want.extend_from_slice(&(b"title=one".len() as u32).to_le_bytes());
+        want.extend_from_slice(b"title=one");
+        want.extend_from_slice(&(b"rawbytes".len() as u32).to_le_bytes());
+        want.extend_from_slice(b"rawbytes");
+        want.push(1);
+        assert_eq!(c.pack(), want);
+    }
+
+    #[test]
+    fn pack_parse_round_trip_replaces_vendor_like_libvorbis() {
+        let mut c = VorbisComment::new();
+        c.vendor = b"someone else".to_vec();
+        c.add_tag(b"encoder", b"test");
+        c.clear();
+        c.add_tag(b"encoder", b"test");
+        let back = parse(&c.pack()).unwrap();
+        assert_eq!(back.vendor, ENCODE_VENDOR_STRING);
+        assert_eq!(back.comments, c.comments);
+        assert_eq!(back.query(b"ENCODER", 0), Some(b"test".as_slice()));
     }
 
     #[test]

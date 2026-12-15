@@ -443,6 +443,164 @@ mod tests {
     }
 
     #[test]
+    fn stretch_laws_and_modes() {
+        assert_eq!(mul_factor(0), 1.0);
+        assert_eq!(mul_factor(10000), 2.0);
+        assert_eq!(mul_factor(-10000), 0.5);
+        assert_eq!(mul_factor(20001), 4.0);
+        assert_eq!(mul_factor(-20001), 0.25);
+        assert_eq!(mul_text(0), "100.00%");
+        assert_eq!(mul_text(10000), "200.00%");
+
+        let mut s = settings();
+        assert_eq!(stretch_time(&s), 0.0);
+        set_stretch_time(&mut s, 2.0);
+        assert_eq!(s.stretch_beats, 2.0);
+        s.stretch_mul = 10000;
+        set_stretch_time(&mut s, 2.0);
+        assert_eq!(s.stretch_beats, 4.0);
+        assert!((stretch_time(&s) - 2.0).abs() < 1e-6);
+        // no TIME: the sample's own length times the factor
+        s.stretch_beats = 0.0; s.stretch_mul = 0;
+        set_stretch_mul(&mut s, 10000, 3.0);
+        assert_eq!(s.stretch_beats, 6.0);
+        // MUL back: TIME stays, so the length follows the factor
+        set_stretch_mul(&mut s, 0, 3.0);
+        assert_eq!(s.stretch_beats, 3.0);
+        s.stretch_beats = 0.0;
+        set_stretch_mul(&mut s, 0, 3.0);
+        assert_eq!(s.stretch_beats, 0.0);
+        s.stretch_mul = 20000;
+        set_stretch_time(&mut s, 4096.0);
+        assert_eq!(s.stretch_beats, 4096.0);
+
+        // the mode list: headers and out-of-range entries do nothing
+        let mut s = settings();
+        assert_eq!(mode_index(&s), 1); // Resample
+        s.keep_pitch = true; s.stretch_method = StretchMethod::General;
+        assert_eq!(mode_index(&s), 3);
+        s.stretch_method = StretchMethod::Beats;
+        assert_eq!(mode_index(&s), 7);
+        let before = s.clone();
+        select_mode(&mut s, 0);
+        select_mode(&mut s, 99);
+        select_mode(&mut s, -1);
+        assert_eq!(s, before);
+        select_mode(&mut s, 1); // Resample: the method is kept
+        assert!(!s.keep_pitch);
+        assert_eq!(s.stretch_method, StretchMethod::Beats);
+        s.keep_pitch = true;
+        select_mode(&mut s, 4);
+        assert_eq!(s.stretch_method, StretchMethod::Transients);
+    }
+
+    #[test]
+    fn length_and_crossfade_laws() {
+        let mut s = settings();
+        assert_eq!(length_of(&s), 1.0);
+        s.region_start = 0.25; s.region_end = 0.75;
+        assert!((length_of(&s) - 2.0 / 3.0).abs() < 1e-6);
+        s.region_start = 0.8; s.region_end = 0.2;
+        assert_eq!(length_of(&s), 0.0);
+        s.region_start = 1.0; s.region_end = 1.0;
+        assert_eq!(length_of(&s), 1.0);
+        s.region_start = 0.25; s.region_end = 0.75;
+        set_length(&mut s, 0.5);
+        assert!((length_of(&s) - 0.5).abs() < 1e-6);
+        assert!((s.region_end - 0.625).abs() < 1e-6);
+        set_length(&mut s, 2.0);
+        assert_eq!(s.region_end, 1.0);
+        set_length(&mut s, -1.0);
+        assert_eq!(s.region_end, s.region_start);
+        // SMP START keeps the relative LENGTH
+        s.region_start = 0.25; s.region_end = 0.75;
+        let length = length_of(&s);
+        set_smp_start(&mut s, 0.5);
+        assert_eq!(s.region_start, 0.5);
+        assert!((length_of(&s) - length).abs() < 1e-6);
+
+        // CROSSFADE
+        let mut s = settings();
+        s.use_loop_points = false;
+        turn_crossfade(&mut s, 0, 100, -1, -1);
+        assert_eq!(s.precompute.crossfade, 0);
+        assert!(!s.use_loop_points);
+        turn_crossfade(&mut s, 3000, 100, -1, -1);
+        assert_eq!(s.precompute.crossfade, 2048);
+        assert!(s.use_loop_points);
+        assert_eq!((s.loop_start, s.loop_end), (0, 99));
+        let mut s = settings();
+        s.use_loop_points = false;
+        turn_crossfade(&mut s, 1, 100, 10, 20); // a file loop: no loop is made
+        assert!(s.use_loop_points);
+        assert_eq!((s.loop_start, s.loop_end), (-1, -1));
+        let mut s = settings();
+        s.use_loop_points = false;
+        turn_crossfade(&mut s, 1, 0, -1, -1); // unknown length
+        assert_eq!((s.loop_start, s.loop_end), (-1, -1));
+    }
+
+    #[test]
+    fn content_summary_and_channel_names() {
+        let mut s = settings();
+        s.resample_on_load = true; s.load_regions = false; s.load_slice_markers = true;
+        s.use_loop_points = false; s.keep_on_disk = true;
+        assert_eq!(content_flags(&s), 1 | 4 | 0x100);
+        let mut t = settings();
+        set_content_flags(&mut t, 0xFFFF);
+        assert!(t.resample_on_load && t.load_regions && t.load_slice_markers && t.use_loop_points && t.keep_on_disk);
+        set_content_flags(&mut t, 0);
+        assert!(!t.resample_on_load && !t.load_regions && !t.load_slice_markers && !t.use_loop_points && !t.keep_on_disk);
+
+        assert!(!resample_available(false, 48000.0, 44100.0));
+        assert!(resample_available(true, 48000.0, 44100.0));
+        assert!(!resample_available(true, 44100.0, 44100.0));
+        assert!(!resample_available(true, 44100.4, 44100.0));
+        assert!(resample_available(true, 44100.6, 44100.0));
+        assert!(!resample_available(true, 0.0, 44100.0));
+        assert!(!resample_available(true, 48000.0, 0.0));
+        assert!(load_regions_available(true, true) && !load_regions_available(true, false));
+        assert!(load_slice_markers_available(true, true) && !load_slice_markers_available(false, true));
+        assert_eq!(bit_depth_shown(16, false), 16);
+        assert_eq!(bit_depth_shown(16, true), 32);
+        assert_eq!(bit_depth_shown(-3, false), 0);
+        assert_eq!(bit_depth_shown(24, false), 24);
+
+        assert_eq!(sample_summary(44100.4, 16, false, true, 0.9995, false), "44100Hz, 16Bit int stereo, 1:000, in RAM");
+        assert_eq!(sample_summary(48000.0, 24, true, false, -1.0, true), "48000Hz, 24Bit float mono, 0:000, on disk");
+
+        let mut d = ChannelDef::default();
+        d.sample_path = "/s.wav".into();
+        d.zones = vec![lynx_core::song::SampleZone::default()];
+        d.sampler.slices = vec![1.0];
+        d.sampler.loop_start = 1; d.sampler.loop_end = 2;
+        d.name = "X".into();
+        remove_sample(&mut d);
+        assert!(d.sample_path.is_empty() && d.zones.is_empty() && d.sampler.slices.is_empty());
+        assert_eq!((d.sampler.loop_start, d.sampler.loop_end, d.name.as_str()), (-1, -1, "Sampler"));
+
+        let mut song = Song::default();
+        assert_eq!(open_in_new_channel_name(&song, "Kick.wav"), "Kick.wav");
+        song.channels.push(ChannelDef { name: "Kick.wav".into(), ..Default::default() });
+        assert_eq!(open_in_new_channel_name(&song, "Kick.wav"), "Kick.wav #2");
+        song.channels.push(ChannelDef { name: "Kick.wav #2".into(), ..Default::default() });
+        assert_eq!(open_in_new_channel_name(&song, "Kick.wav"), "Kick.wav #3");
+        song.channels.push(ChannelDef { name: "Snare #9".into(), ..Default::default() });
+        assert_eq!(open_in_new_channel_name(&song, "Snare #9"), "Snare #10");
+        song.channels.push(ChannelDef { name: "X #0".into(), ..Default::default() });
+        assert_eq!(open_in_new_channel_name(&song, "X #0"), "X #0 #2");
+
+        let mut s = settings();
+        // use_loop_points defaults on: a loop in the sample greys it, none does not
+        assert!(!keep_on_disk_available(&s, true));
+        assert!(keep_on_disk_available(&s, false));
+        s.loop_start = 0; s.loop_end = 1;
+        assert!(!keep_on_disk_available(&s, false)); // the knob's own loop
+        s.use_loop_points = false;
+        assert!(keep_on_disk_available(&s, true));
+    }
+
+    #[test]
     fn loop_knobs() {
         let mut s = settings();
         assert_eq!(shown_loop(&s, -1, -1), (-1, -1));
@@ -609,6 +767,27 @@ mod tests {
     }
 
     #[test]
+    fn wave_menu_exact_order_and_have_flags() {
+        let menu = wave_menu();
+        let texts: Vec<Option<&str>> = menu.iter().map(|e| e.text).collect();
+        assert_eq!(texts, vec![
+            Some("Reload"), Some("Save as..."), Some("Locate file"),
+            Some("Copy audio to clipboard"), Some("Paste audio from clipboard"), None,
+            Some("Edit in audio editor"), Some("Edit in pitch corrector"), Some("Edit in time warper"), None,
+            Some("Open in new sampler channel"), Some("Open in new Fruity Granulizer channel"),
+            Some("Open in new Fruity Slicer channel"), Some("Open in new Fruity Slicer 2 channel"),
+            Some("Open in new Slicex channel"), None,
+            Some("Detect tempo"), Some("Get properties"), None,
+            Some("Spectrum view"), Some("Multichannel waveform view"),
+        ]);
+        assert_eq!(menu.iter().filter(|e| e.text.is_none()).count(), 4);
+        let shortcut = |t: &str| menu.iter().find(|e| e.text == Some(t)).unwrap().shortcut;
+        assert_eq!((shortcut("Copy audio to clipboard"), shortcut("Paste audio from clipboard"), shortcut("Edit in audio editor")),
+                   ("Ctrl+C", "Ctrl+V", "Ctrl+E"));
+        assert!(menu.iter().filter(|e| e.text.is_some() && e.shortcut.is_empty()).count() > 0);
+    }
+
+    #[test]
     fn new_channel_names_follow_the_sample() {
         let mut song = Song::make_default();
         song.channels.clear();
@@ -621,6 +800,56 @@ mod tests {
         c2.name = "Kick #2".to_string();
         song.channels.push(c2);
         assert_eq!(open_in_new_channel_name(&song, "Kick"), "Kick #3");
+    }
+
+    #[test]
+    fn pitch_release_and_copy_number_edges() {
+        // release switches Resample to Auto only when the pitch is away from 0
+        let mut s = settings();
+        release_stretch_pitch(&mut s);
+        assert!(!s.keep_pitch);
+        s.fl_stretch_pitch = 100;
+        release_stretch_pitch(&mut s);
+        assert!(s.keep_pitch && s.stretch_method == StretchMethod::General && s.fl_stretch_mode == 5);
+        // already in a stretch mode: kept
+        let mut s = settings();
+        s.keep_pitch = true;
+        s.stretch_method = StretchMethod::Mono;
+        s.fl_stretch_pitch = 100;
+        release_stretch_pitch(&mut s);
+        assert!(s.keep_pitch && s.stretch_method == StretchMethod::Mono && s.fl_stretch_mode == 0);
+        // while the wheel is dragged the mode stays; letting go switches
+        let mut s = settings();
+        turn_stretch_pitch(&mut s, 300, false);
+        assert!(!s.keep_pitch);
+        assert_eq!(s.fl_stretch_pitch, 300);
+        assert!((s.pitch - 3.0).abs() < 1e-6);
+        turn_stretch_pitch(&mut s, 300, true);
+        assert!(s.keep_pitch && s.fl_stretch_mode == 5);
+        // the channel's ±24 st clamp limits what the stretch pitch takes
+        let mut s = settings();
+        s.pitch = 23.9;
+        turn_stretch_pitch(&mut s, 1200, false);
+        assert_eq!(s.pitch, 24.0);
+        assert!(s.fl_stretch_pitch > 0 && s.fl_stretch_pitch <= 10);
+
+        // "#n" suffixes: only 1..6 digits after " #" count
+        let mut song = Song::default();
+        song.channels.clear();
+        for name in ["X #0", "X #1234567", "X #12a", "X#5", "Y #2", "Y #3"] {
+            song.channels.push(ChannelDef { name: name.into(), ..Default::default() });
+        }
+        assert_eq!(open_in_new_channel_name(&song, "X #0"), "X #0 #2");
+        assert_eq!(open_in_new_channel_name(&song, "X #1234567"), "X #1234567 #2");
+        assert_eq!(open_in_new_channel_name(&song, "X #12a"), "X #12a #2");
+        assert_eq!(open_in_new_channel_name(&song, "X#5"), "X#5 #2");
+        assert_eq!(open_in_new_channel_name(&song, "Y #2"), "Y #4");
+
+        // the two view switches are independent
+        let views = wave_views();
+        views.lock().unwrap().multichannel = true;
+        assert!(wave_views().lock().unwrap().multichannel);
+        views.lock().unwrap().multichannel = false;
     }
 
     #[test]

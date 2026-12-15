@@ -154,6 +154,7 @@ mod tests {
             (true, true, 55, true), // fresh: watched even though a pid is known
             (true, false, 0, true), // joining: watched until a pid is known
             (true, false, 55, false), // joining a watched process: not watched twice
+            (true, false, -1, false), // only pid 0 is "not known yet"
             (false, true, 0, false),
             (false, false, 0, false),
         ] {
@@ -162,9 +163,27 @@ mod tests {
     }
 
     #[test]
+    fn the_counter_wraps_past_i32_max_and_stays_distinct() {
+        // documented deviation: the C++ ++counter is signed-overflow UB there; wrapping keeps
+        // every name distinct instead of panicking in a debug build
+        let factory = SessionNameFactory::new();
+        factory.counter.store(i32::MAX, Ordering::Release);
+        assert_eq!(factory.next_for_pid(7), "LYNX-sandbox-7--2147483648");
+        assert_eq!(factory.next_for_pid(7), "LYNX-sandbox-7--2147483647");
+    }
+
+    #[test]
     fn a_death_is_alone_only_for_the_processes_only_plugin() {
         assert!(!death_alone(0));
         assert!(death_alone(1)); // sessions.size() == 1
         assert!(!death_alone(2));
+    }
+
+    #[test]
+    fn names_format_the_whole_int_range() {
+        // juce::String (int) is the exact decimal, sign included
+        assert_eq!(session_base_name(i32::MIN, i32::MAX), "LYNX-sandbox--2147483648-2147483647");
+        assert_eq!(session_base_name(-1, -1), "LYNX-sandbox--1--1");
+        assert_eq!(session_base_name(i32::MAX, 0), "LYNX-sandbox-2147483647-0");
     }
 }

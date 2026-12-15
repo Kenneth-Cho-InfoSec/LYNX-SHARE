@@ -114,6 +114,8 @@ unsafe extern "C" {
     fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
     fn mlock(addr: *const std::ffi::c_void, len: usize) -> i32;
     fn munlock(addr: *const std::ffi::c_void, len: usize) -> i32;
+    fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    fn sysconf(name: i32) -> i64;
 }
 
 #[cfg(unix)]
@@ -127,6 +129,116 @@ static LOCKED_BYTES: AtomicI64 = AtomicI64::new(0);
 /// The bytes of cache pages locked in RAM right now (0 when the system's limit refused the lock).
 pub fn locked_bytes() -> i64 {
     LOCKED_BYTES.load(Ordering::Relaxed)
+}
+
+/// `lockedpages::lockedBytes()`: the bytes of `[ptr, ptr+len)` that are
+/// resident (and locked) now — page-rounded, then capped at `len`; -1 when
+/// the system will not say. Never queries a range the caller did not lock.
+#[cfg(unix)]
+fn locked_bytes_at(ptr: *const u8, len: usize) -> i64 {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    // `_SC_PAGESIZE` per OS; unknown hosts report -1 instead of guessing.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SC_PAGE_SIZE: i32 = 30;
+    #[cfg(target_os = "macos")]
+    const SC_PAGE_SIZE: i32 = 8;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )))]
+    const SC_PAGE_SIZE: i32 = -1;
+    if SC_PAGE_SIZE < 0 {
+        return -1;
+    }
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { sysconf(SC_PAGE_SIZE) };
+    if page <= 0 || !(page as u64).is_power_of_two() {
+        return -1;
+    }
+    let page = page as usize;
+    let addr = ptr as usize;
+    let first = addr / page * page;
+    let pages = (addr + len - first + page - 1) / page;
+    let mut resident = vec![0u8; pages];
+    // SAFETY: [first, first+pages*page) covers the caller's locked mapping.
+    let rc = unsafe {
+        mincore(
+            first as *mut std::ffi::c_void,
+            pages * page,
+            resident.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return -1;
+    }
+    let mut total: i64 = 0;
+    for r in resident {
+        if r & 1 != 0 {
+            total += page as i64;
+        }
+    }
+    total.min(len as i64)
+}
+
+#[cfg(windows)]
+fn locked_bytes_at(ptr: *const u8, len: usize) -> i64 {
+    mmap_windows::locked_bytes_at(ptr, len)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn locked_bytes_at(_ptr: *const u8, _len: usize) -> i64 {
+    -1
+}
+
+/// Live stretched mapped copies, as the C++ `lockedCopies()` weak list:
+/// registered when a stretched copy is mapped and locked, pruned when dead.
+fn locked_copies() -> &'static Mutex<Vec<Weak<Mapped>>> {
+    static COPIES: OnceLock<Mutex<Vec<Weak<Mapped>>>> = OnceLock::new();
+    COPIES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_locked_copy(copy: &Arc<Mapped>) {
+    if copy.locked == 0 {
+        return;
+    }
+    let mut list = lock(locked_copies());
+    list.retain(|w| w.upgrade().is_some());
+    list.push(Arc::downgrade(copy));
+}
+
+/// `SampleLibrary::lockedStretchedBytes()`: the bytes of the mapped
+/// stretched copies that are resident and locked right now (-1 when the
+/// system will not say for some live copy).
+pub fn locked_stretched_bytes() -> i64 {
+    let live: Vec<Arc<Mapped>> = {
+        let mut list = lock(locked_copies());
+        locked_copies_list_prune(&mut list)
+    };
+    let mut total: i64 = 0;
+    for copy in &live {
+        let (ptr, len) = copy.locked_range();
+        let n = locked_bytes_at(ptr, len);
+        if n < 0 {
+            return -1;
+        }
+        total += n;
+    }
+    total
+}
+
+fn locked_copies_list_prune(list: &mut Vec<Weak<Mapped>>) -> Vec<Arc<Mapped>> {
+    let mut live = Vec::new();
+    list.retain(|w| match w.upgrade() {
+        Some(copy) => {
+            live.push(copy);
+            true
+        }
+        None => false,
+    });
+    live
 }
 
 #[cfg(unix)]
@@ -250,6 +362,20 @@ impl Mapped {
         #[cfg(not(any(unix, windows)))]
         {
             &self.data
+        }
+    }
+
+    /// The locked part of this channel: its mapping pointer and the byte
+    /// count the lock accepted (0 where locking is unavailable/refused).
+    fn locked_range(&self) -> (*const u8, usize) {
+        #[cfg(any(unix, windows))]
+        {
+            // SAFETY: same bounds-checked offset/length as as_slice.
+            (unsafe { self.file.ptr.add(self.offset) }, self.locked)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            (std::ptr::null(), self.locked)
         }
     }
 }
@@ -595,13 +721,14 @@ fn read_stretch_cache(path: &Path) -> Option<Sample> {
     }
     let frames = info.frames as usize;
     let left = Mapped::from_file(path, cachecheck::str::HEADER_BYTES, frames)?;
+    register_locked_copy(&left);
     let right = match info.channels {
         cachecheck::str::STEREO_SAME => Some(Channel::Mapped(left.clone())),
-        2 => Some(Channel::Mapped(Mapped::from_file(
-            path,
-            cachecheck::str::HEADER_BYTES + frames * 4,
-            frames,
-        )?)),
+        2 => {
+            let right = Mapped::from_file(path, cachecheck::str::HEADER_BYTES + frames * 4, frames)?;
+            register_locked_copy(&right);
+            Some(Channel::Mapped(right))
+        }
         _ => None,
     };
     Some(Sample {
@@ -720,6 +847,11 @@ struct Shared {
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| Shared { state: Mutex::new(State::default()), done: Condvar::new() })
+}
+
+/// Drops the stretched copies whose key is under `prefix` (the C++ `forgetShared` loop).
+fn forget_stretched_under(state: &mut State, prefix: &str) {
+    state.stretched.retain(|key, _| !key.starts_with(prefix));
 }
 
 /// What the process's caches hold now.
@@ -1121,7 +1253,11 @@ impl SampleLibrary {
 
     pub fn forget_shared(path: &Path) {
         if let Ok(canon) = std::fs::canonicalize(path) {
-            lock(&shared().state).samples.remove(&canon);
+            let mut state = lock(&shared().state);
+            state.samples.remove(&canon);
+            // the C++ forgetShared also drops every stretched copy keyed on this file
+            // (the key starts with the source's full path and a '|').
+            forget_stretched_under(&mut state, &format!("{}|", canon.to_string_lossy()));
         }
     }
 
@@ -1267,6 +1403,12 @@ impl SampleLibrary {
         Some(out)
     }
 
+    /// `SampleLibrary::lockedStretchedBytes()`: resident+locked bytes of
+    /// the stretched copies mapped right now (-1: can't tell).
+    pub fn locked_stretched_bytes() -> i64 {
+        locked_stretched_bytes()
+    }
+
     /// What the process's caches hold now.
     pub fn memory_use() -> MemoryUse {
         let state = lock(&shared().state);
@@ -1410,6 +1552,22 @@ mod tests {
         library.forget(&path);
         assert!(library.find_loaded(&path).is_none());
         assert!(library.load(&path).is_some());
+    }
+
+    // SampleLibrary::forgetShared: the decoded entry and every stretched copy keyed on the
+    // file's path (its key starts with the full path and a '|') go; another file's stays.
+    #[test]
+    fn forgetting_a_path_drops_its_stretched_copies() {
+        let sample = Arc::new(bare_sample(vec![0.25; 32], None));
+        let mut state = State::default();
+        state.stretched.insert("/music/a.wav|1|2".into(), sample.clone());
+        state.stretched.insert("/music/a.wav|9".into(), sample.clone());
+        state.stretched.insert("/music/ab.wav|1".into(), sample.clone());
+        state.stretched.insert("span|1234".into(), sample);
+        forget_stretched_under(&mut state, "/music/a.wav|");
+        let mut keys: Vec<&str> = state.stretched.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["/music/ab.wav|1", "span|1234"]);
     }
 
     #[test]
@@ -1863,5 +2021,65 @@ mod tests {
         assert_eq!(sample.loop_start, 12);
         assert_eq!(sample.loop_end, 80);
         assert_eq!(sample.acid_beats, 4.0);
+    }
+
+    // `lockedpages::lockedBytes` / `SampleLibrary::lockedStretchedBytes`.
+    #[test]
+    fn locked_bytes_at_null_and_empty_are_zero() {
+        assert_eq!(locked_bytes_at(std::ptr::null(), 0), 0);
+        assert_eq!(locked_bytes_at(std::ptr::null(), 4096), 0);
+        let byte = 1u8;
+        assert_eq!(locked_bytes_at(&raw const byte, 0), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locked_bytes_at_counts_resident_pages() {
+        // Two fully touched anonymous pages: mincore reports both resident,
+        // capped at the requested length (the C++ formula).
+        let mut data = vec![0u8; 8192];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        assert_eq!(locked_bytes_at(data.as_ptr(), data.len()), 8192);
+        assert_eq!(locked_bytes_at(data.as_ptr(), 4096), 4096);
+    }
+
+    #[test]
+    fn locked_stretched_registry_lifecycle() {
+        let temp = Temp::new();
+        let file = temp.cache().join("reg.str");
+        std::fs::create_dir_all(temp.cache()).unwrap();
+        let source = bare_sample(vec![0.25f32; 2048], Some(vec![-0.25f32; 2048]));
+        write_stretch_cache(&file, &source).unwrap();
+
+        // A mapped stretched copy read back from disk registers its locked
+        // channels; dropping it prunes the weak entries on the next query.
+        let mapped = read_stretch_cache(&file).expect("reads stretch cache");
+        let (ptr, len) = match &mapped.left {
+            Channel::Mapped(m) => m.locked_range(),
+            Channel::Memory(_) => panic!("stretch cache maps its channels"),
+        };
+        if len > 0 {
+            let registered = lock(locked_copies())
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|copy| copy.locked_range().0 == ptr);
+            assert!(registered, "locked stretched copy is registered");
+            let total = locked_stretched_bytes();
+            assert!(total == -1 || (total > 0 && total <= 2 * len as i64), "total {total}");
+        }
+        drop(mapped);
+        let _ = locked_stretched_bytes(); // prunes expired weaks
+        let still = lock(locked_copies())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|copy| copy.locked_range().0 == ptr && copy.locked > 0);
+        // The pointer may be reused by another test's mapping only after
+        // this one's unmap; a live entry at the same address is possible in
+        // principle, so only assert when the range was never locked.
+        if len == 0 {
+            assert!(!still);
+        }
     }
 }

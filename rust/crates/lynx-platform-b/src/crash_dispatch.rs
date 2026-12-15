@@ -1,0 +1,350 @@
+//! The exception-dispatch decisions of `src/platform/CrashGuard.cpp` (`stackWordsInModules`,
+//! `insideExceptionDispatch`, `faultIsTheApps`), moved out of the Windows-only block so they are testable
+//! everywhere. The SEH frame, `NtCurrentTeb` and the unwind adapter stay OS glue; these functions take the
+//! stack words and the module lookup as inputs.
+
+use crate::crash_handlers::{ModuleId, ModuleTable};
+use crate::crash_os::{frame_text, on_own_stack};
+
+/// A resolved address: the module's base, its file path and the nearest symbol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressInfo {
+    pub base: usize,
+    pub file: String,
+    pub symbol: Option<String>,
+}
+
+/// The words of the calling thread's stack above `rsp` that point into loaded modules, as
+/// `rsp+0x… module+0x…` lines (`CrashGuard.cpp` `stackWordsInModules`): at most 96 lines, the nearest
+/// 32 KiB, skipping words below 0x10000 and words no module holds.
+pub fn stack_words_in_modules(
+    rsp: u64,
+    stack_low: u64,
+    stack_high: u64,
+    mut read_word: impl FnMut(u64) -> u64,
+    mut resolve: impl FnMut(usize) -> Option<AddressInfo>,
+) -> String {
+    if !on_own_stack(rsp, stack_low, stack_high) {
+        return String::new();
+    }
+    let end = stack_high.min(rsp.saturating_add(32768));
+    let mut text = String::new();
+    let mut lines = 0;
+    let mut at = rsp;
+    while at.saturating_add(8) <= end && lines < 96 {
+        let word = read_word(at);
+        if word >= 0x10000 {
+            if let Some(info) = resolve(word as usize) {
+                text.push_str(&format!(
+                    "rsp+0x{:04x}  {}\n",
+                    at - rsp,
+                    frame_text(Some(&info.file), info.base, info.symbol.as_deref(), word as usize)
+                ));
+                lines += 1;
+            }
+        }
+        at += 8;
+    }
+    text
+}
+
+/// Whether `frames` (an unwind of the faulting thread, innermost first) shows Windows' own exception dispatch
+/// under the fault: the fault is in `ntdll` and one of the nearest frames is `KiUserExceptionDispatcher`
+/// (the dispatch of an earlier exception of this thread is under it). `dispatcher` is that function's
+/// address, `ntdll` its module.
+pub fn inside_exception_dispatch(
+    faulting_instruction: usize,
+    frames: &[usize],
+    ntdll: ModuleId,
+    dispatcher: usize,
+    modules: &dyn ModuleTable,
+) -> bool {
+    if dispatcher == 0 || modules.module_of(faulting_instruction) != Some(ntdll) {
+        return false;
+    }
+    frames
+        .iter()
+        .take(8)
+        .skip(1)
+        .any(|&frame| frame >= dispatcher && frame < dispatcher.saturating_add(0x100))
+}
+
+/// Whether a fault on a stack that does not walk is the app's own: the first of the fault address and the
+/// nearest stack words that is in a module outside Windows' folder is in the app's executable
+/// (`CrashGuard.cpp` `faultIsTheApps`). A fault in a plugin's module, or in code no module holds, is not.
+///
+/// `stack_words` are the words at `rsp`, `rsp + 8`, ...; `stack_high` is the thread's stack base.
+pub fn fault_is_the_apps(
+    faulting_instruction: usize,
+    rsp: u64,
+    stack_high: u64,
+    stack_words: &[usize],
+    modules: &dyn ModuleTable,
+) -> bool {
+    let mut address = faulting_instruction;
+    let mut at = rsp;
+    let mut next_word = 0;
+    let mut candidates = 0;
+    while candidates < 5 {
+        match modules.module_of(address).filter(|_| address >= 0x10000) {
+            Some(module) => {
+                candidates += 1;
+                if modules.is_lynx_executable(module) {
+                    return true;
+                }
+                if !modules.is_system(module) {
+                    return false;
+                }
+            }
+            None if candidates == 0 => return false,
+            None => {}
+        }
+        if at.saturating_add(8) > stack_high || at > rsp.saturating_add(512) {
+            return false;
+        }
+        let Some(&word) = stack_words.get(next_word) else { return false };
+        address = word;
+        at += 8;
+        next_word += 1;
+    }
+    false
+}
+
+/// Windows' `watchedModuleOf`: the watched module that holds `path`, comparing case-insensitively with both
+/// separators equal, and only at a path boundary (the exact file or a file inside its folder).
+pub fn watched_module_of_windows(watched: &[&str], path: &str) -> Option<usize> {
+    fn same(a: char, b: char) -> bool {
+        let normal = |c: char| if c == '/' { '\\' } else { c };
+        let (a, b) = (normal(a), normal(b));
+        a == b || a.eq_ignore_ascii_case(&b)
+    }
+    watched.iter().position(|watched| {
+        let mut w = watched.chars();
+        let mut p = path.chars();
+        loop {
+            match (w.next(), p.next()) {
+                (Some(a), Some(b)) if same(a, b) => {}
+                (Some(_), _) => return false,
+                (None, None) => return true,
+                (None, Some(b)) => return b == '\\' || b == '/',
+            }
+        }
+    })
+}
+
+/// A parked Windows plugin-thread fault: the watched module, the blamed frame and its module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsPark {
+    pub watched: usize,
+    pub blamed_frame: usize,
+    pub blamed_module: ModuleId,
+}
+
+/// The blame walk of `parkWindowsPluginThread`: from the faulting frame outwards, the first module that is not
+/// a system module is blamed; it must be a watched module, and no LYNX frame may appear anywhere. A frame in no
+/// module before anything is blamed ends the walk (nobody to blame); after it, such frames are skipped.
+/// `walks_to_thread_start` and `window_fault_catchable` are checked before this.
+pub fn windows_park_decision(frames: &[usize], modules: &dyn ModuleTable, watched: &[&str]) -> Option<WindowsPark> {
+    let mut watched_index = None;
+    let mut blamed = None;
+    for (i, &address) in frames.iter().enumerate() {
+        let Some(module) = modules.module_of(address) else {
+            if blamed.is_none() {
+                break;
+            }
+            continue;
+        };
+        if modules.is_lynx_executable(module) {
+            watched_index = None; // a LYNX frame anywhere: LYNX's own thread (or a LYNX call), a crash
+            blamed = Some(frames.len());
+            break;
+        }
+        let Some(path) = modules.name(module) else { continue };
+        if blamed.is_none() && !modules.is_system(module) {
+            blamed = Some(i);
+            watched_index = watched_module_of_windows(watched, path);
+            if watched_index.is_none() {
+                break; // a module nobody watches: the crash handler
+            }
+        }
+    }
+    let blamed_frame = blamed?;
+    if blamed_frame >= frames.len() {
+        return None;
+    }
+    Some(WindowsPark {
+        watched: watched_index?,
+        blamed_frame,
+        blamed_module: modules.module_of(frames[blamed_frame])?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const APP: usize = 0x1_0000;
+    const SYSTEM: usize = 0x2_0000;
+    const PLUGIN: usize = 0x3_0000;
+    const NTDLL: usize = 0x4_0000;
+
+    struct Modules(Vec<ModuleId>);
+
+    impl ModuleTable for Modules {
+        fn module_of(&self, address: usize) -> Option<ModuleId> {
+            self.0.iter().copied().find(|m| address >= m.0 && address < m.0 + 0x1000)
+        }
+        fn is_system(&self, module: ModuleId) -> bool {
+            module.0 == SYSTEM || module.0 == NTDLL
+        }
+        fn is_lynx_executable(&self, module: ModuleId) -> bool {
+            module.0 == APP
+        }
+        fn name(&self, _module: ModuleId) -> Option<&str> {
+            None
+        }
+    }
+
+    fn modules() -> Modules {
+        Modules(vec![ModuleId(APP), ModuleId(SYSTEM), ModuleId(PLUGIN), ModuleId(NTDLL)])
+    }
+
+    #[test]
+    fn stack_words_show_only_module_words_with_four_hex_offset_digits() {
+        let memory: HashMap<u64, u64> = [
+            (0x100, 0x1234),          // (below 0x10000: skipped)
+            (0x108, 0x3_0010),        // the plugin at +0x10
+            (0x110, 0x9999),          // (no module)
+            (0x118, 0x2_0020),        // the system module at +0x20
+        ]
+        .into_iter()
+        .collect();
+        let info = |address: usize| match modules().module_of(address) {
+            Some(m) => Some(AddressInfo { base: m.0, file: format!("/lib/mod{}.dll", m.0), symbol: (m.0 == PLUGIN).then(|| "thing".to_string()) }),
+            None => None,
+        };
+        let text = stack_words_in_modules(0x100, 0x0, 0x1000, |at| memory.get(&at).copied().unwrap_or(0), info);
+        assert_eq!(text, "rsp+0x0008  mod196608.dll+0x10  (thing)\nrsp+0x0018  mod131072.dll+0x20\n");
+    }
+
+    #[test]
+    fn stack_words_need_the_threads_own_stack_and_stop_at_the_caps() {
+        assert!(on_own_stack(0x100, 0, 0x1000));
+        let read = |_: u64| 0x3_0010u64;
+        let info = |_address: usize| Some(AddressInfo { base: PLUGIN, file: "p.dll".into(), symbol: None });
+        assert_eq!(stack_words_in_modules(0x100, 0x108, 0x1000, read, info), ""); // (rsp below stack low)
+        assert_eq!(stack_words_in_modules(0x102, 0x0, 0x1000, read, info), ""); // (not 8-aligned)
+        // 100 module words: only the nearest 96 make a line
+        let text = stack_words_in_modules(0x100, 0x0, 0x1000, read, info);
+        assert_eq!(text.lines().count(), 96);
+        // the 32 KiB bound: only a word at rsp + 32768 would resolve, and that one is past the end
+        let far = |at: u64| if at == 0x100 + 32768 { 0x3_0010 } else { 0 };
+        assert_eq!(stack_words_in_modules(0x100, 0x0, 0x100000, far, info), "");
+        let near = |at: u64| if at == 0x100 + 32760 { 0x3_0010 } else { 0 };
+        assert_eq!(stack_words_in_modules(0x100, 0x0, 0x100000, near, info).lines().count(), 1);
+    }
+
+    #[test]
+    fn dispatch_is_recognised_only_in_ntdll_and_under_the_dispatcher() {
+        let m = modules();
+        let d = NTDLL + 0x100;
+        assert!(inside_exception_dispatch(NTDLL + 0x10, &[NTDLL + 0x10, NTDLL + 0x110, APP], ModuleId(NTDLL), d, &m));
+        assert!(!inside_exception_dispatch(NTDLL + 0x10, &[NTDLL + 0x10, NTDLL + 0x200], ModuleId(NTDLL), d, &m));
+        assert!(!inside_exception_dispatch(NTDLL + 0x10, &[NTDLL + 0x10, d + 0x100], ModuleId(NTDLL), d, &m)); // (exclusive)
+        assert!(!inside_exception_dispatch(NTDLL + 0x10, &[d + 0x10], ModuleId(NTDLL), d, &m)); // (frame 0 is the fault)
+        assert!(!inside_exception_dispatch(APP + 0x10, &[APP + 0x10, d + 0x10], ModuleId(NTDLL), d, &m));
+        assert!(!inside_exception_dispatch(NTDLL + 0x10, &[NTDLL + 0x10, d + 0x10], ModuleId(NTDLL), 0, &m));
+    }
+
+    #[test]
+    fn a_fault_belongs_to_the_app_only_when_the_first_module_is_lynx() {
+        let m = modules();
+        let high = 0x1000;
+        assert!(fault_is_the_apps(APP + 0x10, 0x100, high, &[], &m));
+        assert!(!fault_is_the_apps(PLUGIN + 0x10, 0x100, high, &[], &m));
+        assert!(!fault_is_the_apps(0x10, 0x100, high, &[], &m)); // (no module at all)
+        // a system frame is skipped: the app under it wins
+        assert!(fault_is_the_apps(SYSTEM + 0x10, 0x100, high, &[APP + 0x20], &m));
+        // a plugin under it does not
+        assert!(!fault_is_the_apps(SYSTEM + 0x10, 0x100, high, &[PLUGIN + 0x20], &m));
+        // a word no module holds keeps looking
+        assert!(fault_is_the_apps(SYSTEM + 0x10, 0x100, high, &[0x9999, APP + 0x20], &m));
+        // five system candidates and no app: not the app's
+        let system_words = [SYSTEM, SYSTEM + 0x10, SYSTEM + 0x20, SYSTEM + 0x30, SYSTEM + 0x40];
+        assert!(!fault_is_the_apps(SYSTEM, 0x100, high, &system_words, &m));
+    }
+
+    #[test]
+    fn windows_watched_paths_match_case_and_separator_insensitively_at_a_boundary() {
+        let watched = ["C:\\Program Files\\VST\\Plug.dll", "/opt/plug.vst3"];
+        assert_eq!(watched_module_of_windows(&watched, "C:\\Program Files\\VST\\Plug.dll"), Some(0));
+        assert_eq!(watched_module_of_windows(&watched, "c:/program files/vst/PLUG.DLL"), Some(0));
+        assert_eq!(watched_module_of_windows(&watched, "C:\\Program Files\\VST\\Plug.dll\\inner.dll"), Some(0));
+        assert_eq!(watched_module_of_windows(&watched, "C:\\Program Files\\VST\\Plug.dllx"), None);
+        assert_eq!(watched_module_of_windows(&watched, "C:\\Program Files\\VST"), None);
+        assert_eq!(watched_module_of_windows(&watched, "/opt/plug.vst3"), Some(1));
+        assert_eq!(watched_module_of_windows(&watched, "/opt/plug.vst3/"), Some(1)); // (a separator is a boundary)
+        assert_eq!(watched_module_of_windows(&watched, "/opt/plug.vst3x"), None);
+        assert_eq!(watched_module_of_windows(&[], "/opt/plug.vst3"), None);
+    }
+
+    #[test]
+    fn a_windows_plugin_thread_is_parked_only_when_the_blamed_module_is_watched() {
+        const LYNX: usize = 0x1_0000;
+        const SYS: usize = 0x2_0000;
+        const PLUG: usize = 0x3_0000;
+        const OTHER: usize = 0x4_0000;
+        const UNNAMED: usize = 0x5_0000;
+        struct Named;
+        impl ModuleTable for Named {
+            fn module_of(&self, address: usize) -> Option<ModuleId> {
+                [LYNX, SYS, PLUG, OTHER, UNNAMED].into_iter().find(|m| address >= *m && address < m + 0x1000).map(ModuleId)
+            }
+            fn is_system(&self, module: ModuleId) -> bool {
+                module.0 == SYS
+            }
+            fn is_lynx_executable(&self, module: ModuleId) -> bool {
+                module.0 == LYNX
+            }
+            fn name(&self, module: ModuleId) -> Option<&str> {
+                match module.0 {
+                    LYNX => Some("C:\\LYNX\\LYNX.exe"),
+                    SYS => Some("C:\\Windows\\System32\\ntdll.dll"),
+                    PLUG => Some("C:\\Plugins\\a.vst3"),
+                    OTHER => Some("C:\\Other\\b.dll"),
+                    _ => None,
+                }
+            }
+        }
+        let m = Named;
+        let watched = ["C:\\Plugins\\a.vst3"];
+        let park = windows_park_decision(&[PLUG + 0x10], &m, &watched).expect("watched plugin");
+        assert_eq!(park, WindowsPark { watched: 0, blamed_frame: 0, blamed_module: ModuleId(PLUG) });
+        // a system frame is skipped: the plugin under it is blamed
+        assert_eq!(windows_park_decision(&[SYS, PLUG + 0x10], &m, &watched).unwrap().blamed_frame, 1);
+        // LYNX anywhere means the thread is not the plugin's
+        assert_eq!(windows_park_decision(&[LYNX], &m, &watched), None);
+        assert_eq!(windows_park_decision(&[PLUG, LYNX], &m, &watched), None);
+        // the first non-system module must be watched
+        assert_eq!(windows_park_decision(&[OTHER], &m, &watched), None);
+        // a module-less frame before anything is blamed ends the walk; after it, it is skipped
+        assert_eq!(windows_park_decision(&[0x9999, PLUG], &m, &watched), None);
+        assert!(windows_park_decision(&[PLUG, 0x9999], &m, &watched).is_some());
+        // nothing blamed at all
+        assert_eq!(windows_park_decision(&[SYS, SYS], &m, &watched), None);
+        assert_eq!(windows_park_decision(&[], &m, &watched), None);
+        // an unnamed module is skipped, the next non-system one is blamed
+        assert_eq!(windows_park_decision(&[UNNAMED, PLUG], &m, &watched).unwrap().blamed_frame, 1);
+        // the watched path comparison is Windows'
+        assert!(windows_park_decision(&[PLUG], &m, &["c:/plugins/A.VST3"]).is_some());
+    }
+
+    #[test]
+    fn the_stack_scan_stops_at_its_bounds() {
+        let m = modules();
+        assert!(!fault_is_the_apps(SYSTEM, 0x100, 0x104, &[APP], &m)); // (at + 8 > stack base)
+        assert!(!fault_is_the_apps(SYSTEM, 0x100, 0x1000, &[0; 65], &m)); // (past rsp + 512)
+        assert!(fault_is_the_apps(SYSTEM, 0x100, 0x1000, &[0; 63].iter().copied().chain([APP]).collect::<Vec<_>>(), &m));
+    }
+}

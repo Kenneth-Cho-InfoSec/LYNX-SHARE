@@ -1120,4 +1120,113 @@ mod tests {
         let mut no_seed = Inputs::default();
         assert_eq!(program.evaluate(&mut no_seed), 1.0);
     }
+
+    // From tests/Feat133Tests.inc formula_controller_language_follows_fl: further functions and
+    // the case-insensitive variable names.
+    #[test]
+    fn functions_and_case_branches() {
+        let e = |f: &str| eval(f, 0.0, 0.0, 0.0, 0.0);
+        assert!(near(e("LOG2(8)"), 3.0));
+        assert!(near(e("Pow(2,5)"), 32.0));
+        assert!(near(e("IntPower(2,10)"), 1024.0));
+        assert!(near(e("Atan2(1,1)*4"), PI));
+        assert!(near(e("DegToRad(180)"), PI));
+        assert!(near(e("RadToDeg(pi)"), 180.0));
+        assert!(near(e("ArcSinh(0)+ArcCosh(1)+ArcTanh(0)"), 0.0));
+        assert!(near(e("CTg(pi/4)"), 1.0));
+        assert!((e("Sec(pi/4)") - 2.0f64.sqrt()).abs() < 1e-9);
+        assert!((e("CoSec(pi/2)") - 1.0).abs() < 1e-9);
+        assert!(near(eval("A+B", 0.1, 0.2, 0.0, 0.0), 0.3));
+
+        for bad in ["sin()", "sin(1,2)", "2+*3", "((1)"] {
+            assert!(Program::compile(bad).is_err(), "{bad}");
+        }
+    }
+
+    // From FormulaController.cpp's Inter / If / Case branches: Inter swaps an inverted
+    // range, InterNoSwap does not, and any non-zero condition is true.
+    #[test]
+    fn conditional_and_inter_edges() {
+        let e = |f: &str| eval(f, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(e("Inter(0.5,0.6,0.4)"), 1.0); // the range is reversed: inside
+        assert_eq!(e("Inter(0.3,0.6,0.4)"), 0.0); // below both
+        assert_eq!(e("Inter(0.7,0.6,0.4)"), 0.0); // above both
+        assert_eq!(e("InterNoSwap(0.5,0.6,0.4)"), 0.0); // no reversal
+        assert_eq!(e("Inter(0.7,0.4,0.6)"), 0.0); // normal range, outside
+        assert_eq!(e("If(-1,2,3)"), 2.0); // non-zero is true
+        assert_eq!(e("Case(0,2,3)"), 3.0);
+    }
+
+    // From FormulaController.cpp's arithmetic branches: a zero divisor gives 0, integer
+    // division truncates, shift counts are masked to 6 bits, shr is unsigned.
+    #[test]
+    fn arithmetic_edge_branches() {
+        let e = |f: &str| eval(f, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!((e("1 div 0"), e("1 mod 0"), e("1 fmod 0")), (0.0, 0.0, 0.0));
+        assert_eq!((e("-7 div 2"), e("-7 mod 4")), (-3.0, -3.0));
+        assert_eq!(e("5 shl 65"), e("5 shl 1"));
+        assert_eq!(e("-1 shr 1"), i64::MAX as f64);
+        assert_eq!((e("2>1"), e("1>=1"), e("1<=1"), e("1<2")), (1.0, 1.0, 1.0, 1.0));
+        assert_eq!((e("1=1"), e("1<>2")), (1.0, 1.0));
+        assert_eq!((e("1=2"), e("1<>1")), (0.0, 0.0));
+    }
+
+    // From FormulaController.cpp's precedence: and/or/xor/shl/shr share one level and run
+    // left to right, `not` binds tighter than them, unary minus tighter than `^`.
+    #[test]
+    fn operator_precedence_branches() {
+        let e = |f: &str| eval(f, 0.0, 0.0, 0.0, 0.0);
+        assert!(near(e("1 or 0 and 0"), 0.0)); // (1 or 0) and 0
+        assert!(near(e("not 1 or 1"), 1.0)); // (not 1) or 1
+        assert!(near(e("1 or 1 shl 2"), 4.0)); // (1 or 1) shl 2
+        assert!(near(e("1 xor 3 xor 2"), 0.0)); // left to right
+        assert!(near(e("-2*-3"), 6.0));
+        assert!(near(e("2^-1"), 0.5));
+    }
+
+    // From FormulaController.cpp's variable branches: tempo, system time, date and mouse position.
+    #[test]
+    fn environment_variables() {
+        let program = Program::compile("GetTempo+Time/1000+Date+MouseX+MouseY").unwrap();
+        let mut input = Inputs {
+            tempo: 120.0,
+            time_ms: 2000.0,
+            date: 45000.0,
+            mouse_x: 0.25,
+            mouse_y: 0.75,
+            ..Inputs::default()
+        };
+        assert_eq!(program.evaluate(&mut input), 120.0 + 2.0 + 45000.0 + 1.0);
+        assert!(near(eval("Gettempo", 0.0, 0.0, 0.0, 0.0), 120.0)); // case-insensitive, the default tempo
+    }
+
+    // Derived from FormulaController.cpp parseState / writeState: knobs clamp to 0…1, the text to 255
+    // bytes, and versions outside 0…64 are rejected.
+    #[test]
+    fn state_edges_clamp_and_reject() {
+        let s = State { a: -1.0, b: 2.0, c: 0.5, formula: "x".repeat(300), ..State::default() };
+        let bytes = write_state(&s);
+        assert_eq!(bytes[16], 255);
+        let back = parse_state(&bytes).unwrap();
+        assert_eq!((back.a, back.b, back.c), (0.0, 1.0, 0.5));
+        assert_eq!(back.formula.len(), 255);
+
+        let mut v = bytes.clone();
+        for version in [0i32, 64] {
+            v[0..4].copy_from_slice(&version.to_le_bytes());
+            assert!(parse_state(&v).is_some());
+        }
+        for version in [-1i32, 65] {
+            v[0..4].copy_from_slice(&version.to_le_bytes());
+            assert!(parse_state(&v).is_none());
+        }
+
+        let mut cut = bytes.clone();
+        cut[16] = 200;
+        cut.truncate(17 + 199); // one byte short of the text
+        assert!(parse_state(&cut).is_none());
+        assert!(parse_state(&[0u8; 16]).is_none());
+        assert_eq!(formula_of(&cut), "a+b+c");
+        assert_eq!(parse_state(&write_state(&State { formula: String::new(), ..State::default() })).unwrap().formula, "");
+    }
 }

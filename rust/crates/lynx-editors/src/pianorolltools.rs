@@ -772,7 +772,8 @@ fn floor(v: f64) -> f64 {
     v.floor()
 }
 
-/// The note levels the tools can set.
+/// The note levels the tools can set. The Channel Rack graph editor's own lanes were added last:
+/// `NotePitch`, `Shift`, `Repeat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Velocity,
@@ -781,6 +782,38 @@ pub enum Level {
     Pitch,
     ModX,
     ModY,
+    NotePitch,
+    Shift,
+    Repeat,
+}
+
+/// The level's lane index (FL's graph lane ids are the enum values).
+pub fn level_index(level: Level) -> i32 {
+    match level {
+        Level::Velocity => 0,
+        Level::Pan => 1,
+        Level::Release => 2,
+        Level::Pitch => 3,
+        Level::ModX => 4,
+        Level::ModY => 5,
+        Level::NotePitch => 6,
+        Level::Shift => 7,
+        Level::Repeat => 8,
+    }
+}
+
+fn level_from_lane(lane: i32) -> Level {
+    match lane.clamp(0, 8) {
+        0 => Level::Velocity,
+        1 => Level::Pan,
+        2 => Level::Release,
+        3 => Level::Pitch,
+        4 => Level::ModX,
+        5 => Level::ModY,
+        6 => Level::NotePitch,
+        7 => Level::Shift,
+        _ => Level::Repeat,
+    }
 }
 
 /// Sets one level of a note from a tool value (0..1). The mapping is this crate's documented view: velocity
@@ -794,6 +827,218 @@ pub fn set_level(n: &mut Note, level: Level, value: f32) {
         Level::Pitch => n.fine_pitch = (v - 0.5) * 240.0,
         Level::ModX => n.mod_x = v,
         Level::ModY => n.mod_y = v,
+        Level::NotePitch => n.key = (v * 127.0).round() as i32,
+        Level::Shift => {
+            // the note stays in its step: FL's 100 % is the step's last tick (never the next step)
+            let step = n.start - n.start.rem_euclid(TICKS_PER_STEP);
+            n.start = step + ((v as f64 * 0.99 * TICKS_PER_STEP as f64).round() as i64).min(TICKS_PER_STEP - 1);
+        }
+        Level::Repeat => n.repeat = (v * REPEAT_RATE_COUNT as f32).round() as i32,
+    }
+}
+
+/// The note's normalised (0..1) value of `level` (the inverse of [`set_level`]).
+pub fn level_value(n: &Note, level: Level) -> f32 {
+    match level {
+        Level::Velocity => n.velocity,
+        Level::Pan => (n.pan + 1.0) * 0.5,
+        Level::Release => n.release,
+        Level::Pitch => (n.fine_pitch + 120.0) / 240.0,
+        Level::ModX => n.mod_x,
+        Level::ModY => n.mod_y,
+        Level::NotePitch => n.key.clamp(0, 127) as f32 / 127.0,
+        Level::Shift => ((n.start.rem_euclid(TICKS_PER_STEP) as f64 / (0.99 * TICKS_PER_STEP as f64)) as f32).clamp(0.0, 1.0),
+        Level::Repeat => n.repeat.clamp(0, REPEAT_RATE_COUNT) as f32 / REPEAT_RATE_COUNT as f32,
+    }
+}
+
+/// The normalised value of a fresh note.
+pub fn level_default(level: Level) -> f32 {
+    level_value(&Note::default(), level)
+}
+
+/// Drawn from the centre line (pan, fine pitch).
+pub fn level_is_bipolar(level: Level) -> bool {
+    matches!(level, Level::Pan | Level::Pitch)
+}
+
+/// The level's name (English).
+pub fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Velocity => "Velocity",
+        Level::Pan => "Pan",
+        Level::Release => "Release",
+        Level::Pitch => "Fine pitch",
+        Level::ModX => "Mod X",
+        Level::ModY => "Mod Y",
+        Level::NotePitch => "Note pitch",
+        Level::Shift => "Shift",
+        Level::Repeat => "Repeat",
+    }
+}
+
+pub const LEVEL_COUNT: i32 = 6;
+pub const STEP_LEVEL_COUNT: i32 = 9;
+pub const GRAPH_LANE_COUNT: i32 = STEP_LEVEL_COUNT;
+pub const GRAPH_NOTE: i32 = 6;
+pub const GRAPH_SHIFT: i32 = 7;
+pub const GRAPH_REPEAT: i32 = 8;
+/// The Channel Rack graph editor's lanes in FL's tab order (lane ids are [`Level`] values).
+pub const GRAPH_TAB_ORDER: [i32; 9] = [GRAPH_NOTE, 0, 2, 3, 1, 4, 5, GRAPH_SHIFT, GRAPH_REPEAT];
+
+/// The level of graph tab `tab` (clamped to the tabs).
+pub fn step_level(tab: i32) -> Level {
+    const ORDER: [Level; 9] = [Level::NotePitch, Level::Velocity, Level::Release, Level::Pitch, Level::Pan, Level::ModX, Level::ModY, Level::Shift, Level::Repeat];
+    ORDER[tab.clamp(0, STEP_LEVEL_COUNT - 1) as usize]
+}
+
+/// FL's tab names: `size` 2 = full ("Release velocity"), 1 = medium ("Release", "Repeats"),
+/// 0 = short ("Rel", "Rep").
+pub fn step_level_name(tab: i32, size: i32) -> &'static str {
+    const FULL: [&str; 9] = ["Note pitch", "Velocity", "Release velocity", "Fine pitch", "Panning", "Mod X", "Mod Y", "Shift", "Repeat"];
+    const MEDIUM: [&str; 9] = ["Note pitch", "Velocity", "Release", "Fine pitch", "Pan", "Mod X", "Mod Y", "Shift", "Repeats"];
+    const BRIEF: [&str; 9] = ["Note", "Vel", "Rel", "Fine", "Pan", "X", "Y", "Shift", "Rep"];
+    let tab = tab.clamp(0, STEP_LEVEL_COUNT - 1) as usize;
+    if size >= 2 { FULL[tab] } else if size == 1 { MEDIUM[tab] } else { BRIEF[tab] }
+}
+
+/// FL's full tab name for a graph lane; "" when `lane` is no level.
+pub fn graph_lane_name(lane: i32) -> &'static str {
+    for tab in 0..GRAPH_LANE_COUNT {
+        if level_index(step_level(tab)) == lane {
+            return step_level_name(tab, 2);
+        }
+    }
+    ""
+}
+
+/// FL's note-repeat rates (index 0 = no repeat).
+pub const REPEAT_RATE_COUNT: i32 = 14;
+
+/// FL's rate names, as its hint bar shows them; "" outside the table.
+pub fn repeat_rate_name(index: i32) -> &'static str {
+    const NAMES: [&str; 15] = ["No repeat", "1/4 (Beat)", "1/8 dotted", "1/4 triplet", "1/8", "1/16 dotted", "1/8 triplet", "1/16 (Step)", "1/32 dotted", "1/16 triplet", "1/32 (Half step)", "1/64 dotted", "1/32 triplet", "1/64 (Quarter step)", "1/64 triplet"];
+    if (0..=REPEAT_RATE_COUNT).contains(&index) { NAMES[index as usize] } else { "" }
+}
+
+/// The time between two strikes, in ticks: 0 for no repeat.
+pub fn repeat_interval(index: i32) -> i64 {
+    const TICKS_960: [i64; 14] = [960, 720, 640, 480, 360, 320, 240, 180, 160, 120, 90, 80, 60, 40];
+    if (1..=REPEAT_RATE_COUNT).contains(&index) { PPQ * TICKS_960[(index - 1) as usize] / 960 } else { 0 }
+}
+
+/// FL's hint-bar value of the graph editor's own lanes; "" for the other lanes.
+pub fn level_text(level: Level, value: f32) -> String {
+    let v = value.clamp(0.0, 1.0);
+    match level {
+        Level::NotePitch => {
+            const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+            let key = (v * 127.0).round() as i32;
+            format!("{}{}", NAMES[(key % 12) as usize], key / 12)
+        }
+        Level::Shift => format!("{v:.2}"),
+        Level::Repeat => repeat_rate_name((v * REPEAT_RATE_COUNT as f32).round() as i32).to_string(),
+        _ => String::new(), // (the other lanes: the caller's percent)
+    }
+}
+
+/// The note's normalised value on graph `lane` (the Shift lane reads against `step_ticks`).
+pub fn graph_value(n: &Note, lane: i32, step_ticks: i64) -> f32 {
+    if lane == GRAPH_SHIFT && step_ticks != TICKS_PER_STEP && step_ticks > 0 {
+        return ((n.start.rem_euclid(step_ticks) as f64 / (0.99 * step_ticks as f64)) as f32).clamp(0.0, 1.0);
+    }
+    level_value(n, level_from_lane(lane))
+}
+
+/// Sets the note's normalised value on graph `lane` (the Shift lane moves the note in its step).
+pub fn set_graph_value(n: &mut Note, lane: i32, value: f32, step_ticks: i64) {
+    if lane == GRAPH_SHIFT && step_ticks != TICKS_PER_STEP && step_ticks > 0 {
+        let base = n.start - n.start.rem_euclid(step_ticks);
+        n.start = base + (value.clamp(0.0, 1.0) as f64 * 0.99 * step_ticks as f64).round() as i64;
+        return;
+    }
+    set_level(n, level_from_lane(lane), value);
+}
+
+/// The normalised value of a fresh note on graph `lane`.
+pub fn graph_default(lane: i32) -> f32 {
+    level_default(level_from_lane(lane))
+}
+
+/// Drawn from the centre line (pan, fine pitch).
+pub fn graph_is_bipolar(lane: i32) -> bool {
+    level_is_bipolar(level_from_lane(lane))
+}
+
+fn level_span(pattern: &Pattern, targets: &[i32]) -> (i64, i64) {
+    let (mut first, mut last) = (i64::MAX, i64::MIN);
+    for &i in targets {
+        let s = pattern.notes[i as usize].start;
+        first = first.min(s);
+        last = last.max(s);
+    }
+    (first, last)
+}
+
+fn level_t(first: i64, last: i64, start: i64) -> f32 {
+    if last > first { (start - first) as f32 / (last - first) as f32 } else { 0.0 }
+}
+
+/// Each value becomes `centre + (value − centre) · scale + offset`, where `scale` ramps from
+/// `scale_start` (first note) to `scale_end` (last note) through time: a fade in or out. The centre
+/// is the level's centre line (0.5 for pan / fine pitch, else 0). The tension form is
+/// [`scale_levels_with_tension`].
+pub fn scale_levels(pattern: &mut Pattern, indices: &[i32], level: Level, scale_start: f32, scale_end: f32, offset: f32) {
+    let targets = valid_sorted(pattern, indices);
+    if targets.is_empty() {
+        return;
+    }
+    let centre = if level_is_bipolar(level) { 0.5 } else { 0.0 };
+    let (first, last) = level_span(pattern, &targets);
+    let notes = pattern.notes.edit();
+    for &i in &targets {
+        let n = &mut notes[i as usize];
+        let t = level_t(first, last, n.start);
+        let scale = scale_start + (scale_end - scale_start) * t;
+        let v = centre + (level_value(n, level) - centre) * scale + offset;
+        set_level(n, level, v);
+    }
+}
+
+/// FL's level scaling law on a normalised value x (0…1): centre 0…1, multiply, offset, tension
+/// −1…1 (with tension 0 this is `(x − center) · multiply + center + offset`).
+pub fn fl_level_scale(x: f64, center: f64, multiply: f64, offset: f64, tension: f64) -> f64 {
+    let center = center.clamp(0.0, 1.0);
+    let reach = center.max(1.0 - center);
+    let delta = (x - center) as f32; // FL takes the side from the single-precision difference
+    let side = if delta > 0.0 { 1.0 } else if delta < 0.0 { -1.0 } else { 0.0 };
+    let mut f = (x - center).abs() / reach;
+    // the bend: single-precision parameters, as FL keeps them
+    let amount = tension.clamp(-1.0, 1.0).abs();
+    let p = ((amount * 1001.0f64.ln()).exp() - 1.0) as f32;
+    if p != 0.0 {
+        let inverse = (1.0 / p as f64) as f32 as f64;
+        let log = ((p as f64 + 1.0).ln()) as f32 as f64;
+        f = if tension > 0.0 { 1.0 - (((1.0 - f) * log).exp() - 1.0) * inverse } else { ((f * log).exp() - 1.0) * inverse };
+    }
+    (side * f * (multiply * reach) + (offset + center)).clamp(0.0, 1.0)
+}
+
+/// The same tool with FL's Center and Tension; the multiplier still ramps from `scale_start` to
+/// `scale_end` through time (LYNX's own extra: FL has one Multiply for all notes).
+pub fn scale_levels_with_tension(pattern: &mut Pattern, indices: &[i32], level: Level, scale_start: f32, scale_end: f32, offset: f32, center: f32, tension: f32) {
+    let targets = valid_sorted(pattern, indices);
+    if targets.is_empty() {
+        return;
+    }
+    let (first, last) = level_span(pattern, &targets);
+    let notes = pattern.notes.edit();
+    for &i in &targets {
+        let n = &mut notes[i as usize];
+        let t = level_t(first, last, n.start);
+        let scale = scale_start + (scale_end - scale_start) * t;
+        let v = fl_level_scale(level_value(n, level) as f64, center as f64, scale as f64, offset as f64, tension as f64) as f32;
+        set_level(n, level, v);
     }
 }
 
@@ -2109,6 +2354,16 @@ pub fn limit_restrictions() -> &'static [LimitRestriction] {
     LIST
 }
 
+/// The index of the entry with this name and kind; 0 when there is none.
+pub fn limit_restriction_index(name: &str, kind: LimitKind) -> i32 {
+    for (i, entry) in limit_restrictions().iter().enumerate().skip(1) {
+        if entry.kind == kind && entry.name == name {
+            return i as i32;
+        }
+    }
+    0
+}
+
 pub fn limit_allowed_keys(root: i32, restriction: i32) -> [bool; 132] {
     let mut allowed = [false; 132];
     let list = limit_restrictions();
@@ -2147,6 +2402,78 @@ pub fn scales() -> &'static [(&'static str, &'static [i32])] {
     ]
 }
 
+/// FL Studio's Piano Roll reference scales, in FL's order (the index is what FL saves in .flp event 0xF3).
+pub fn fl_reference_scales() -> &'static [(&'static str, &'static [i32])] {
+    &[
+        ("Major (Ionian)", &[0, 2, 4, 5, 7, 9, 11]),
+        ("Major Bebop", &[0, 2, 4, 5, 7, 8, 9, 11]),
+        ("Major Bulgarian", &[0, 2, 5, 6, 8, 9, 11]),
+        ("Major Hexatonic", &[0, 2, 4, 5, 7, 9]),
+        ("Major Pentatonic", &[0, 2, 4, 7, 9]),
+        ("Major Persian", &[0, 1, 4, 5, 6, 8, 11]),
+        ("Major Polymode", &[0, 2, 3, 5, 6, 8, 10, 11]),
+        ("Minor Harmonic", &[0, 2, 3, 5, 7, 8, 11]),
+        ("Minor Hungarian", &[0, 2, 3, 6, 7, 8, 11]),
+        ("Minor Melodic", &[0, 2, 3, 5, 7, 9, 11]),
+        ("Minor Natural (Aeolian)", &[0, 2, 3, 5, 7, 8, 10]),
+        ("Minor Neapolitan", &[0, 1, 3, 5, 7, 8, 11]),
+        ("Minor Pentatonic", &[0, 3, 5, 7, 10]),
+        ("Minor Polymode", &[0, 1, 2, 4, 5, 7, 8, 10]),
+        ("Minor Romanian", &[0, 2, 3, 6, 7, 9, 10]),
+        ("Other Arabic", &[0, 1, 4, 5, 7, 8, 11]),
+        ("Other Bebop Dominant", &[0, 2, 4, 5, 7, 9, 10, 11]),
+        ("Other Blues Nonatonic", &[0, 2, 3, 4, 5, 6, 7, 9, 10]),
+        ("Other Blues", &[0, 3, 5, 6, 7, 10]),
+        ("Other Diminished", &[0, 2, 3, 5, 6, 8, 9, 11]),
+        ("Other Dorian", &[0, 2, 3, 5, 7, 9, 10]),
+        ("Other Eastern", &[0, 2, 3, 5, 7, 8, 10, 11]),
+        ("Other Egyptian", &[0, 2, 5, 7, 10]),
+        ("Other Enigmatic", &[0, 1, 4, 6, 8, 10, 11]),
+        ("Other Hirajoshi", &[0, 2, 3, 7, 8]),
+        ("Other Iwato", &[0, 1, 5, 6, 10]),
+        ("Other Japanese Insen", &[0, 1, 5, 7, 10]),
+        ("Other Locrian Super", &[0, 1, 3, 4, 6, 8, 10]),
+        ("Other Locrian", &[0, 1, 3, 5, 6, 8, 10]),
+        ("Other Lydian", &[0, 2, 4, 6, 7, 9, 11]),
+        ("Other Mixolydian", &[0, 2, 4, 5, 7, 9, 10]),
+        ("Other Neapolitan", &[0, 1, 3, 5, 7, 9, 11]),
+        ("Other Phrygian Dominant", &[0, 1, 4, 5, 7, 8, 10]),
+        ("Other Phrygian", &[0, 1, 3, 5, 7, 8, 10]),
+        ("Other Piongio", &[0, 2, 5, 7, 9, 10]),
+        ("Other Prometheus", &[0, 2, 4, 6, 9, 10]),
+        ("Other Whole Tone", &[0, 2, 4, 6, 8, 10]),
+    ]
+}
+
+/// The `scales()` index with the same degrees as FL's reference scale `fl_index`; 0 = none.
+pub fn scale_for_fl_reference(fl_index: i32) -> i32 {
+    let list = fl_reference_scales();
+    if fl_index < 0 || fl_index as usize >= list.len() {
+        return 0;
+    }
+    let intervals = list[fl_index as usize].1;
+    for (s, scale) in scales().iter().enumerate().skip(1) {
+        if scale.1 == intervals {
+            return s as i32;
+        }
+    }
+    0
+}
+
+/// FL's own index of a reference scale (its menus' order) for an index of [`fl_reference_scales`],
+/// and back (the same swap both ways; anything else unchanged).
+pub fn fl_menu_scale_index(index: i32) -> i32 {
+    match index {
+        17 => 18,
+        18 => 17,
+        27 => 28,
+        28 => 27,
+        32 => 33,
+        33 => 32,
+        other => other,
+    }
+}
+
 pub fn in_scale(key: i32, root: i32, scale: i32) -> bool {
     let list = scales();
     if scale <= 0 || scale as usize >= list.len() {
@@ -2180,7 +2507,130 @@ pub fn snap_notes_to_scale(pattern: &mut Pattern, indices: &[i32], root: i32, sc
     }
 }
 
-fn chords_of(pattern: &Pattern, indices: &[i32]) -> Vec<Vec<i32>> {
+/// Snap to scale while moving notes: every moved note goes to the in-scale key nearest to its own
+/// key (`originals`, same order as `indices`) plus `delta_keys`; no move (0) leaves the pitch alone.
+pub fn move_keys_on_scale(pattern: &mut Pattern, indices: &[i32], originals: &[Note], delta_keys: i32, root: i32, scale: i32) {
+    if delta_keys == 0 {
+        return;
+    }
+    let mut targets = Vec::new();
+    for j in 0..indices.len().min(originals.len()) {
+        let i = indices[j];
+        if i < 0 || i as usize >= pattern.notes.size() {
+            continue;
+        }
+        targets.push((i as usize, snap_to_scale((originals[j].key + delta_keys).clamp(0, 127), root, scale)));
+    }
+    let notes = pattern.notes.edit();
+    for (i, key) in targets {
+        notes[i].key = key;
+    }
+}
+
+/// The keyboard's up / down by one: with a scale, the next in-scale key in that direction.
+pub fn step_on_scale(key: i32, direction: i32, root: i32, scale: i32) -> i32 {
+    if direction == 0 {
+        return key;
+    }
+    let step = if direction > 0 { 1 } else { -1 };
+    let mut k = key + step;
+    while (0..=127).contains(&k) {
+        if scale <= 0 || in_scale(k, root, scale) {
+            return k;
+        }
+        k += step;
+    }
+    key
+}
+
+/// The Piano Roll's key rows, top to bottom (C++ `KeyRows`).
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRows {
+    /// The first `count` rows.
+    pub key_of_row: [i32; 128],
+    /// −1 = folded away.
+    pub row_of_key: [i32; 128],
+    pub count: i32,
+}
+
+impl Default for KeyRows {
+    fn default() -> Self {
+        Self { key_of_row: [0; 128], row_of_key: [0; 128], count: 128 }
+    }
+}
+
+impl KeyRows {
+    pub fn shown(&self, key: i32) -> bool {
+        (0..128).contains(&key) && self.row_of_key[key as usize] >= 0
+    }
+
+    /// The key `rows` rows above (+) or below (−) `key` (the nearest shown key for a folded one),
+    /// clamped to the rows.
+    pub fn step(&self, key: i32, rows: i32) -> i32 {
+        let key = key.clamp(0, 127);
+        if self.count <= 0 {
+            return key;
+        }
+        let mut row = self.row_of_key[key as usize];
+        let mut rows = rows;
+        if row < 0 {
+            // a folded key sits between two rows: one step reaches the shown key above or below it
+            let mut above = key;
+            while above < 127 && self.row_of_key[above as usize] < 0 {
+                above += 1;
+            }
+            row = if self.row_of_key[above as usize] >= 0 { self.row_of_key[above as usize] } else { -1 };
+            if rows > 0 {
+                rows -= 1;
+            } else if rows == 0 {
+                row = row.max(0);
+            }
+        }
+        self.key_of_row[(row - rows).clamp(0, self.count - 1) as usize]
+    }
+}
+
+/// All 128 keys, or only the in-scale ones when `fold` ("Fold to scale").
+pub fn key_rows(root: i32, scale: i32, fold: bool) -> KeyRows {
+    let mut rows = KeyRows::default();
+    rows.count = 0;
+    for key in (0..=127).rev() {
+        let shown = !fold || scale <= 0 || in_scale(key, root, scale);
+        rows.row_of_key[key as usize] = if shown { rows.count } else { -1 };
+        if shown {
+            rows.key_of_row[rows.count as usize] = key;
+            rows.count += 1;
+        }
+    }
+    rows
+}
+
+/// Rows of these keys only, highest at the top; every key when `keys` is empty.
+pub fn key_rows_of(keys: &[i32]) -> KeyRows {
+    if keys.is_empty() {
+        return key_rows(0, 0, false);
+    }
+    let mut shown = [false; 128];
+    for &k in keys {
+        if (0..128).contains(&k) {
+            shown[k as usize] = true;
+        }
+    }
+    let mut rows = KeyRows::default();
+    rows.count = 0;
+    for key in (0..=127).rev() {
+        rows.row_of_key[key as usize] = if shown[key as usize] { rows.count } else { -1 };
+        if shown[key as usize] {
+            rows.key_of_row[rows.count as usize] = key;
+            rows.count += 1;
+        }
+    }
+    rows
+}
+
+/// Groups the notes into chords: same channel and same start. Each group is sorted by key (low
+/// first); the groups are in start order.
+pub fn chords_of(pattern: &Pattern, indices: &[i32]) -> Vec<Vec<i32>> {
     let mut groups: Vec<((i64, i32), Vec<i32>)> = Vec::new();
     for i in valid_sorted(pattern, indices) {
         let n = &pattern.notes[i as usize];
@@ -2194,6 +2644,60 @@ fn chords_of(pattern: &Pattern, indices: &[i32]) -> Vec<Vec<i32>> {
         g.sort_by_key(|&i| pattern.notes[i as usize].key);
     }
     groups.into_iter().map(|(_, g)| g).collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StrumOptions {
+    /// Ticks from one chord note to the next.
+    pub spread: i64,
+    /// −1..1: < 0 the strum speeds up, > 0 it slows down.
+    pub curve: f32,
+    /// Added to each successive note's velocity (−0.25..0.25).
+    pub velocity_step: f32,
+    /// High note first.
+    pub downward: bool,
+    /// Every other chord strums the other way.
+    pub alternate: bool,
+    /// Notes keep their end (they get shorter); otherwise they keep their length.
+    pub keep_ends: bool,
+}
+
+impl Default for StrumOptions {
+    fn default() -> Self {
+        Self { spread: 40, curve: 0.0, velocity_step: 0.0, downward: false, alternate: false, keep_ends: true }
+    }
+}
+
+/// Spreads each chord's notes in time (low to high, unless `downward`), curved by `curve`.
+pub fn strum(pattern: &mut Pattern, indices: &[i32], o: &StrumOptions) {
+    let chords = chords_of(pattern, indices);
+    let mut chord_number = 0i32;
+    let exponent = 2.0f64.powf(o.curve.clamp(-1.0, 1.0) as f64 * 2.0);
+    let notes = pattern.notes.edit();
+    for chord in &chords {
+        if chord.len() < 2 {
+            continue;
+        }
+        let mut downward = o.downward;
+        if o.alternate && chord_number % 2 == 1 {
+            downward = !downward;
+        }
+        chord_number += 1;
+        let count = chord.len() as i32;
+        let total = o.spread as f64 * (count - 1) as f64;
+        for k in 0..count {
+            let n = &mut notes[chord[if downward { count - 1 - k } else { k } as usize] as usize];
+            let x = k as f64 / (count - 1) as f64;
+            let offset = (total * x.powf(exponent)).round() as i64;
+            let offset = offset.max(0);
+            let end = n.start + n.length;
+            n.start += offset;
+            if o.keep_ends {
+                n.length = n.length.min(10).max(end - n.start);
+            }
+            n.velocity = (n.velocity + o.velocity_step * k as f32).clamp(0.0, 1.0);
+        }
+    }
 }
 
 /// Replaces each chord (and, with more than one octave, each single note) by a run over its length.
@@ -2631,6 +3135,184 @@ pub fn riff_machine(pattern: &mut Pattern, indices: &[i32], o: &RiffOptions, met
 }
 
 
+// ------------------------------------------------------------------------------------------------- script-like tools
+
+/// True at a step that hits in the Euclidean (Bjorklund) rhythm.
+pub fn euclidean_hit(steps: i32, pulses: i32, rotation: i32, step: i32) -> bool {
+    if steps <= 0 || pulses <= 0 {
+        return false;
+    }
+    let pulses = pulses.min(steps);
+    let s = (step + rotation).rem_euclid(steps);
+    (s * pulses) % steps < pulses
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EuclideanOptions {
+    pub steps: i32,
+    pub pulses: i32,
+    pub rotation: i32,
+    pub step_ticks: i64,
+    pub start: i64,
+    pub length: i64,
+    pub channel: i32,
+    pub key: i32,
+    pub velocity: f32,
+    /// Note length as a fraction of a step.
+    pub gate: f32,
+    /// Extra velocity on the first hit of each cycle.
+    pub accent: f32,
+}
+
+impl Default for EuclideanOptions {
+    fn default() -> Self {
+        Self { steps: 16, pulses: 5, rotation: 0, step_ticks: TICKS_PER_STEP, start: 0, length: 4 * 4 * TICKS_PER_STEP, channel: 0, key: 60, velocity: 0.78, gate: 1.0, accent: 0.0 }
+    }
+}
+
+/// Removes `replace` (note indices) and writes the rhythm; returns the new notes' indices.
+pub fn euclidean(pattern: &mut Pattern, replace: &[i32], o: &EuclideanOptions) -> Vec<i32> {
+    let step_ticks = o.step_ticks.max(1);
+    let count = (o.length.max(0) / step_ticks) as i32;
+    let mut added: Vec<Note> = Vec::new();
+    let mut first = true;
+    for step in 0..count {
+        if step % o.steps.max(1) == 0 {
+            first = true;
+        }
+        if !euclidean_hit(o.steps, o.pulses, o.rotation, step) {
+            continue;
+        }
+        added.push(Note {
+            start: o.start + step as i64 * step_ticks,
+            length: ((step_ticks as f64 * o.gate.clamp(0.05, 1.0) as f64).round() as i64).max(1),
+            channel: o.channel,
+            key: o.key.clamp(0, 127),
+            velocity: (o.velocity + if first { o.accent } else { 0.0 }).clamp(0.0, 1.0),
+            ..Default::default()
+        });
+        first = false;
+    }
+    let doomed = valid_sorted(pattern, replace);
+    let notes = pattern.notes.edit();
+    for &i in doomed.iter().rev() {
+        notes.remove(i as usize);
+    }
+    let base = notes.len() as i32;
+    let added_count = added.len() as i32;
+    notes.extend(added);
+    (0..added_count).map(|k| base + k).collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HumanizeOptions {
+    /// Maximum timing shift in ticks (both ways, never before 0).
+    pub timing: i64,
+    pub velocity: f32,
+    /// Maximum relative length change.
+    pub length: f32,
+    pub softer_offbeats: bool,
+    pub seed: u32,
+}
+
+impl Default for HumanizeOptions {
+    fn default() -> Self {
+        Self { timing: 6, velocity: 0.08, length: 0.05, softer_offbeats: true, seed: 1 }
+    }
+}
+
+/// Small, musical irregularities; notes of one chord (same start) move together.
+pub fn humanize(pattern: &mut Pattern, indices: &[i32], o: &HumanizeOptions) {
+    let mut random = XorRandom::new(o.seed);
+    let targets = valid_sorted(pattern, indices);
+    // Draws first, in the C++ order (two per timing/velocity, one for length, every note).
+    let draws: Vec<(f32, f32, f32)> = targets.iter().map(|_| {
+        let rt = (random.bipolar(true) + random.bipolar(true)) * 0.5;
+        let rv = (random.bipolar(true) + random.bipolar(true)) * 0.5;
+        let rl = random.bipolar(true);
+        (rt, rv, rl)
+    }).collect();
+    let mut chord_shift: Vec<(i64, i64)> = Vec::new();
+    let notes = pattern.notes.edit();
+    for (idx, &i) in targets.iter().enumerate() {
+        let (rt, rv, rl) = draws[idx];
+        let n = &mut notes[i as usize];
+        if o.timing > 0 {
+            let shift = match chord_shift.iter().find(|(s, _)| *s == n.start) {
+                Some((_, shift)) => *shift,
+                None => {
+                    let shift = (o.timing as f64 * rt as f64).round() as i64;
+                    chord_shift.push((n.start, shift));
+                    shift
+                }
+            };
+            n.start = (n.start + shift).max(0);
+        }
+        let mut v = n.velocity + o.velocity * rv;
+        if o.softer_offbeats && n.start % PPQ != 0 {
+            v -= o.velocity * 0.5;
+        }
+        n.velocity = v.clamp(0.0, 1.0);
+        if o.length > 0.0 {
+            n.length = ((n.length as f64 * (1.0 + o.length as f64 * rl as f64)).round() as i64).max(1);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RepeatOptions {
+    pub rate: i64,
+    pub gate: f32,
+    pub decay: f32,
+    /// Semitones added at each repeat (0 = same key).
+    pub pitch_step: i32,
+}
+
+impl Default for RepeatOptions {
+    fn default() -> Self {
+        Self { rate: TICKS_PER_STEP, gate: 0.5, decay: 0.9, pitch_step: 0 }
+    }
+}
+
+/// Each note becomes repeats every `rate` ticks over its length (gate = repeat length / rate), the
+/// velocity multiplied by `decay` at each repeat. Returns the indices of all the resulting notes.
+pub fn repeat_notes(pattern: &mut Pattern, indices: &[i32], o: &RepeatOptions) -> Vec<i32> {
+    let rate = o.rate.max(1);
+    let targets = valid_sorted(pattern, indices);
+    let gate = ((rate as f64 * o.gate.clamp(0.05, 1.0) as f64).round() as i64).max(1);
+    let mut added: Vec<Note> = Vec::new();
+    let mut shrinks: Vec<(usize, i64)> = Vec::new();
+    for &i in &targets {
+        let base_note = pattern.notes[i as usize].clone();
+        let end = base_note.start + base_note.length;
+        let mut velocity = base_note.velocity;
+        let mut k = 1i32;
+        let mut t = base_note.start + rate;
+        while t < end {
+            velocity *= o.decay.clamp(0.0, 1.5);
+            let mut copy = base_note.clone();
+            copy.start = t;
+            copy.length = gate.min(end - t);
+            copy.velocity = velocity.clamp(0.0, 1.0);
+            copy.key = (base_note.key + k * o.pitch_step).clamp(0, 127);
+            added.push(copy);
+            t += rate;
+            k += 1;
+        }
+        shrinks.push((i as usize, gate.min(base_note.length)));
+    }
+    let notes = pattern.notes.edit();
+    for (i, length) in shrinks {
+        notes[i].length = length;
+    }
+    let base = notes.len() as i32;
+    let added_count = added.len() as i32;
+    notes.extend(added);
+    let mut out = targets;
+    out.extend((0..added_count).map(|k| base + k));
+    out
+}
+
 // ------------------------------------------------------------------------------------------------- selection / colour
 
 fn in_time_order(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
@@ -2780,6 +3462,125 @@ pub fn select_stacked(pattern: &Pattern, indices: &[i32]) -> Vec<i32> {
     }
     out.sort_unstable();
     out
+}
+
+fn next_group(pattern: &Pattern) -> i32 {
+    pattern.notes.iter().fold(0, |top, n| top.max(n.group)) + 1
+}
+
+/// Grouping gives the notes a new group number (FL's Group Shift+G; one note is no group).
+pub fn group_notes(pattern: &mut Pattern, indices: &[i32]) {
+    let list = valid_sorted(pattern, indices);
+    if list.len() < 2 {
+        return;
+    }
+    let id = next_group(pattern);
+    let notes = pattern.notes.edit();
+    for i in list {
+        notes[i as usize].group = id;
+    }
+}
+
+/// Ungrouping clears the group number.
+pub fn ungroup_notes(pattern: &mut Pattern, indices: &[i32]) {
+    let list = valid_sorted(pattern, indices);
+    let notes = pattern.notes.edit();
+    for i in list {
+        notes[i as usize].group = 0;
+    }
+}
+
+/// The notes become one probability group that draws together, "Play one" (`play_one`) or "Play
+/// all", at 100 % as in Live (one Chance marker per group; one note is no group).
+pub fn group_chance(pattern: &mut Pattern, indices: &[i32], play_one: bool) {
+    let list = valid_sorted(pattern, indices);
+    if list.len() < 2 {
+        return;
+    }
+    let id = pattern.notes.iter().fold(1, |id, n| id.max(n.chance_group + 1));
+    let notes = pattern.notes.edit();
+    for i in list {
+        let n = &mut notes[i as usize];
+        n.chance_group = id;
+        n.chance_one = play_one;
+        n.chance = 1.0; // a new group plays at 100 %
+    }
+}
+
+/// Ungrouping keeps each note's chance.
+pub fn ungroup_chance(pattern: &mut Pattern, indices: &[i32]) {
+    let list = valid_sorted(pattern, indices);
+    let notes = pattern.notes.edit();
+    for i in list {
+        let n = &mut notes[i as usize];
+        n.chance_group = 0;
+        n.chance_one = false;
+    }
+}
+
+/// The notes of the same channel in `index`'s group (just `index` when it has none; empty when
+/// `index` is not a note).
+pub fn group_of(pattern: &Pattern, index: i32) -> Vec<i32> {
+    if index < 0 || index as usize >= pattern.notes.size() {
+        return Vec::new();
+    }
+    let n = &pattern.notes[index as usize];
+    if n.group == 0 {
+        return vec![index];
+    }
+    let (group, channel) = (n.group, n.channel);
+    pattern.notes.iter().enumerate().filter(|(_, m)| m.group == group && m.channel == channel).map(|(i, _)| i as i32).collect()
+}
+
+/// Notes just pasted get new group numbers (each group of the copies its own), so copies never
+/// join the originals' groups — probability groups too.
+pub fn regroup(pattern: &mut Pattern, indices: &[i32]) {
+    let list = valid_sorted(pattern, indices);
+    let mut renamed: Vec<(i32, i32)> = Vec::new();
+    let mut next = next_group(pattern);
+    let mut renamed_chance: Vec<(i32, i32)> = Vec::new();
+    let mut next_chance = pattern.notes.iter().fold(1, |id, n| id.max(n.chance_group + 1));
+    let notes = pattern.notes.edit();
+    for &i in &list {
+        let n = &mut notes[i as usize];
+        if n.group != 0 {
+            match renamed.iter().find(|(old, _)| *old == n.group) {
+                Some(&(_, new)) => n.group = new,
+                None => {
+                    renamed.push((n.group, next));
+                    n.group = next;
+                    next += 1;
+                }
+            }
+        }
+        if n.chance_group != 0 {
+            match renamed_chance.iter().find(|(old, _)| *old == n.chance_group) {
+                Some(&(_, new)) => n.chance_group = new,
+                None => {
+                    renamed_chance.push((n.chance_group, next_chance));
+                    n.chance_group = next_chance;
+                    next_chance += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The groups of the `edited` notes take their chance (a group has one Chance marker, as in Live).
+pub fn spread_group_chance(pattern: &mut Pattern, edited: &[i32]) {
+    let list = valid_sorted(pattern, edited);
+    let notes = pattern.notes.edit();
+    for &i in &list {
+        let (group, chance) = (notes[i as usize].chance_group, notes[i as usize].chance);
+        if group == 0 {
+            continue;
+        }
+        for n in notes.iter_mut() {
+            if n.chance_group == group {
+                n.chance = chance;
+            }
+        }
+    }
 }
 
 /// General MIDI percussion name for a drum key (35..=81), or None.
@@ -3260,6 +4061,548 @@ mod tests {
         assert_eq!(snap_to_scale(61, 0, 1), 60);
         assert_eq!(limit_restrictions().len(), 89);
         assert_eq!(limit_restrictions()[67].name, "Major");
+    }
+
+    fn major_scale() -> i32 {
+        scales().iter().position(|(name, _)| *name == "Major").unwrap() as i32
+    }
+
+    #[test]
+    fn fold_to_scale_rows_match_cpp_test() {
+        // Feat166dTests.inc s166d_fold_to_scale_rows
+        let major = major_scale();
+        assert!(major > 0);
+        let all = key_rows(0, major, false);
+        assert_eq!(all.count, 128);
+        assert_eq!(all.key_of_row[0], 127);
+        assert_eq!(all.row_of_key[60], 67);
+        assert_eq!(key_rows(0, 0, true).count, 128); // no scale chosen: nothing folds
+
+        let c = key_rows(0, major, true); // C major: 7 of every 12 keys
+        assert_eq!(c.count, 75); // 10 full octaves (70) + 120..127 has C D E F G (5)
+        for r in 1..c.count as usize {
+            assert!(c.key_of_row[r] < c.key_of_row[r - 1]);
+        }
+        for k in 0..128 {
+            assert_eq!(c.shown(k), in_scale(k, 0, major));
+        }
+        assert_eq!(c.key_of_row[c.row_of_key[64] as usize], 64);
+        // steps go through the scale: E +1 = F, F +1 = G, B +1 = C, C -1 = B
+        assert_eq!(c.step(64, 1), 65);
+        assert_eq!(c.step(65, 1), 67);
+        assert_eq!(c.step(71, 1), 72);
+        assert_eq!(c.step(72, -1), 71);
+        assert_eq!(c.step(60, 7), 72);
+        assert_eq!(c.step(60, -7), 48);
+        // from a folded key (C#): one step up is D, one step down is C, no step is the key above
+        assert_eq!(c.step(61, 1), 62);
+        assert_eq!(c.step(61, -1), 60);
+        assert_eq!(c.step(61, 0), 62);
+        assert_eq!(c.step(127, 3), 127); // clamped to the rows
+        assert_eq!(c.step(0, -3), 0);
+        assert_eq!(c.step(127, -1), 125); // G (127) is in C major; the next shown key down is F (125)
+
+        let a = key_rows(9, major, true); // A major: G# is in, G is not
+        assert!(a.shown(68) && !a.shown(67) && a.shown(69));
+    }
+
+    #[test]
+    fn key_rows_of_match_cpp_test() {
+        // DrumRack190elTests.inc: a Drum Rack's filled pads, highest first
+        let rows = key_rows_of(&[36, 42, 38]);
+        assert_eq!(rows.count, 3);
+        assert_eq!(rows.key_of_row[0], 42);
+        assert_eq!(rows.key_of_row[2], 36);
+        assert_eq!(rows.row_of_key[38], 1);
+        assert!(!rows.shown(40) && rows.shown(36));
+        assert_eq!(key_rows_of(&[]).count, 128);
+        // duplicates and out-of-range keys are ignored, as in the C++
+        let one = key_rows_of(&[-1, 200, 36, 36]);
+        assert_eq!(one.count, 1);
+        assert_eq!(one.key_of_row[0], 36);
+    }
+
+    #[test]
+    fn issue14_snap_to_scale_moves_every_note() {
+        // Issue14bugsTests.inc issue14_snap_to_scale_moves_every_note_onto_the_scale
+        let major = major_scale();
+        assert!(major > 0);
+        let mut p = Pattern::default();
+        for key in [60, 64, 67] {
+            // C E G, C major
+            p.notes.edit().push(Note { key, ..Default::default() });
+        }
+        let originals: Vec<Note> = p.notes.vec().to_vec();
+        // the mouse moved two semitones up: each note goes to the scale near its own key + 2
+        move_keys_on_scale(&mut p, &[0, 1, 2], &originals, 2, 0, major);
+        assert_eq!(p.notes.vec()[0].key, 62); // F# -> F: a tie goes down
+        assert_eq!(p.notes.vec()[1].key, 65);
+        assert_eq!(p.notes.vec()[2].key, 69);
+        for n in p.notes.vec() {
+            assert!(in_scale(n.key, 0, major));
+        }
+        move_keys_on_scale(&mut p, &[0, 1, 2], &originals, 0, 0, major); // no vertical move: left alone
+        assert_eq!(p.notes.vec()[0].key, 62);
+        // the keyboard's up / down: one scale step
+        assert_eq!(step_on_scale(64, 1, 0, major), 65);
+        assert_eq!(step_on_scale(65, -1, 0, major), 64);
+        assert_eq!(step_on_scale(60, 1, 0, major), 62);
+        assert_eq!(step_on_scale(61, -1, 0, major), 60);
+        assert_eq!(step_on_scale(60, 1, 0, 0), 61);
+        assert_eq!(step_on_scale(127, 1, 0, major), 127);
+        assert_eq!(step_on_scale(60, 0, 0, major), 60);
+    }
+
+    #[test]
+    fn chords_of_groups_by_start_and_channel() {
+        let mut p = Pattern::default();
+        p.notes.edit().push(Note { start: 0, channel: 0, key: 67, ..Default::default() });
+        p.notes.edit().push(Note { start: 0, channel: 0, key: 60, ..Default::default() });
+        p.notes.edit().push(Note { start: 0, channel: 1, key: 62, ..Default::default() });
+        p.notes.edit().push(Note { start: PPQ, channel: 0, key: 65, ..Default::default() });
+        // same start + channel, sorted low first; groups in start order
+        assert_eq!(chords_of(&p, &[0, 1, 2, 3]), vec![vec![1, 0], vec![2], vec![3]]);
+        assert_eq!(chords_of(&p, &[]), Vec::<Vec<i32>>::new());
+    }
+
+    fn note_at(start: i64, key: i32, length: i64) -> Note {
+        Note { start, key, length, velocity: 0.78, ..Default::default() }
+    }
+
+    #[test]
+    fn p2_strum_match_cpp_test() {
+        // WorkflowP2Tests.inc p2_strum
+        let mut p = Pattern::default();
+        p.notes.edit().push(note_at(0, 64, 960));
+        p.notes.edit().push(note_at(0, 60, 960));
+        p.notes.edit().push(note_at(0, 67, 960));
+        p.notes.edit().push(note_at(960, 72, 480));
+        let all: Vec<i32> = (0..p.notes.size() as i32).collect();
+        let mut o = StrumOptions::default();
+        o.spread = 30;
+        o.velocity_step = 0.05;
+        strum(&mut p, &all, &o);
+        // low to high: 60 at 0, 64 at 30, 67 at 60; the ends stay at 960
+        assert_eq!(p.notes.vec()[1].start, 0);
+        assert_eq!(p.notes.vec()[0].start, 30);
+        assert_eq!(p.notes.vec()[2].start, 60);
+        assert_eq!(p.notes.vec()[0].start + p.notes.vec()[0].length, 960);
+        assert_eq!(p.notes.vec()[2].length, 900);
+        assert!((p.notes.vec()[2].velocity - 0.88).abs() < 1e-5);
+        assert_eq!(p.notes.vec()[3].start, 960); // a single note is not a chord
+
+        let mut q = Pattern::default();
+        q.notes.edit().push(note_at(0, 60, TICKS_PER_STEP));
+        q.notes.edit().push(note_at(0, 64, TICKS_PER_STEP));
+        q.notes.edit().push(note_at(480, 60, TICKS_PER_STEP));
+        q.notes.edit().push(note_at(480, 64, TICKS_PER_STEP));
+        let all: Vec<i32> = (0..q.notes.size() as i32).collect();
+        o.alternate = true;
+        o.velocity_step = 0.0;
+        o.keep_ends = false;
+        strum(&mut q, &all, &o);
+        assert_eq!(q.notes.vec()[0].start, 0); // first chord: up
+        assert_eq!(q.notes.vec()[1].start, 30);
+        assert_eq!(q.notes.vec()[3].start, 480); // second chord: down
+        assert_eq!(q.notes.vec()[2].start, 510);
+        assert_eq!(q.notes.vec()[2].length, TICKS_PER_STEP); // lengths kept
+
+        // downward: the high note first
+        let mut down = Pattern::default();
+        down.notes.edit().push(note_at(0, 60, 960));
+        down.notes.edit().push(note_at(0, 64, 960));
+        down.notes.edit().push(note_at(0, 67, 960));
+        let o = StrumOptions { spread: 30, downward: true, ..Default::default() };
+        strum(&mut down, &[0, 1, 2], &o);
+        assert_eq!(down.notes.vec()[2].start, 0);
+        assert_eq!(down.notes.vec()[1].start, 30);
+        assert_eq!(down.notes.vec()[0].start, 60);
+    }
+
+    #[test]
+    fn rea143_euclidean_humanize_repeat_match_cpp_test() {
+        // Rea143aTests.inc rea143_euclidean_humanize_repeat_and_select_by_velocity (euclidean/humanize/repeat part)
+        // the Euclidean rhythm: E(3,8) = x..x..x. ; E(5,16) has 5 hits; rotation moves the pattern
+        let e38: String = (0..8).map(|s| if euclidean_hit(8, 3, 0, s) { 'x' } else { '.' }).collect();
+        assert_eq!(e38, "x..x..x.");
+        let hits = (0..16).filter(|&s| euclidean_hit(16, 5, 0, s)).count();
+        assert_eq!(hits, 5);
+        assert!(!euclidean_hit(8, 0, 0, 0)); // no pulses: silence
+        assert!(euclidean_hit(4, 9, 0, 3)); // pulses > steps: every step
+        assert!(euclidean_hit(8, 3, 1, 2) && !euclidean_hit(8, 3, 1, 0));
+
+        let mut p = Pattern::default();
+        p.notes.edit().push(Note { channel: 2, key: 38, ..Default::default() });
+        let o = EuclideanOptions { steps: 8, pulses: 3, step_ticks: TICKS_PER_STEP, length: 16 * TICKS_PER_STEP, channel: 2, key: 38, accent: 0.2, ..Default::default() };
+        let made = euclidean(&mut p, &[0], &o);
+        assert_eq!(made.len(), 6);
+        assert_eq!(p.notes.size(), 6); // the replaced note is gone
+        assert_eq!(made, (0..6).collect::<Vec<i32>>());
+        assert_eq!(p.notes.vec()[0].start, 0);
+        assert_eq!(p.notes.vec()[1].start, 3 * TICKS_PER_STEP);
+        assert_eq!(p.notes.vec()[3].start, 8 * TICKS_PER_STEP);
+        assert!(p.notes.vec()[0].velocity > p.notes.vec()[1].velocity); // accent per cycle
+        assert!(p.notes.vec()[3].velocity > p.notes.vec()[4].velocity);
+        assert_eq!(p.notes.vec()[2].key, 38);
+        assert_eq!(p.notes.vec()[2].channel, 2);
+        assert_eq!(p.notes.vec()[2].length, TICKS_PER_STEP);
+
+        // humanize: a chord moves together, never before 0, velocities stay in range; same seed, same result
+        let make = || {
+            let mut h = Pattern::default();
+            for key in [60, 64, 67] {
+                h.notes.edit().push(note_at(PPQ, key, TICKS_PER_STEP));
+            }
+            h
+        };
+        let mut h = make();
+        let mut h2 = make();
+        let ho = HumanizeOptions { timing: 40, velocity: 0.3, ..Default::default() };
+        humanize(&mut h, &[0, 1, 2], &ho);
+        humanize(&mut h2, &[0, 1, 2], &ho);
+        assert_eq!(h.notes.vec()[0].start, h.notes.vec()[1].start);
+        assert_eq!(h.notes.vec()[1].start, h.notes.vec()[2].start);
+        assert!((h.notes.vec()[0].start - PPQ).abs() <= 40);
+        assert_eq!(h.notes.vec()[0].start, h2.notes.vec()[0].start);
+        assert_eq!(h.notes.vec()[2].velocity, h2.notes.vec()[2].velocity);
+
+        // note repeater: a beat-long note at 1/16 becomes four, each softer
+        let mut r = Pattern::default();
+        r.notes.edit().push(Note { length: PPQ, velocity: 1.0, ..Default::default() });
+        let ro = RepeatOptions { rate: PPQ / 4, decay: 0.5, pitch_step: 1, ..Default::default() };
+        let all = repeat_notes(&mut r, &[0], &ro);
+        assert_eq!(all.len(), 4);
+        assert_eq!(r.notes.size(), 4);
+        assert_eq!(r.notes.vec()[0].length, PPQ / 8);
+        assert_eq!(r.notes.vec()[3].start, 3 * PPQ / 4);
+        assert!((r.notes.vec()[3].velocity - 0.125).abs() < 1e-6);
+        assert_eq!(r.notes.vec()[3].key, 63);
+        assert_eq!(all, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn level_values_roundtrip_match_cpp_test() {
+        // WorkflowP2Tests.inc p2_note_levels_roundtrip, for this crate's six levels
+        for level in [Level::Velocity, Level::Pan, Level::Release, Level::Pitch, Level::ModX, Level::ModY] {
+            assert!((level_value(&Note::default(), level) - level_default(level)).abs() < 1e-6);
+            let mut n = Note::default();
+            set_level(&mut n, level, 0.25);
+            assert!((level_value(&n, level) - 0.25).abs() < 1e-5, "{level:?}");
+        }
+        let mut n = Note::default();
+        set_level(&mut n, Level::Pan, 0.25);
+        set_level(&mut n, Level::Pitch, 0.25);
+        assert!((n.pan + 0.5).abs() < 1e-5 && (n.fine_pitch + 60.0).abs() < 1e-3);
+        set_level(&mut n, Level::Velocity, 3.0); // clamped
+        assert_eq!(n.velocity, 1.0);
+        assert!(level_is_bipolar(Level::Pan) && level_is_bipolar(Level::Pitch) && !level_is_bipolar(Level::Velocity));
+    }
+
+    #[test]
+    fn curves190bw_level_scaling_follows_fls_law() {
+        // Curves190bwTests.inc curves190bw_level_scaling_follows_fls_law
+        let cases = [
+            (0.25, 0.0, 1.0, 0.0, 0.0, 0.25),                 // FL's defaults change nothing
+            (0.5, 0.0, 1.0, 0.0, 0.5, 0.8490524701655657),    // tension up
+            (0.5, 0.0, 1.0, 0.0, -0.5, 0.15094752983443427),  // tension down: the mirror image
+            (0.25, 0.0, 1.0, 0.0, 1.0, 0.8230387047047818),
+            (0.8, 0.5, 0.5, 0.0, 0.0, 0.65),                  // halved around the centre
+            (0.2, 0.5, 1.0, 0.1, 0.3, 0.1929459259302101),    // below the centre: bent away from it, plus the offset
+            (0.9, 0.25, 2.0, -0.2, -0.7, 0.8314339767072285), // the reach is the longer side (0.75)
+            (0.6, 1.0, 1.0, 0.0, 0.4, 0.28604890907218294),   // centre at the top
+            (0.3, 0.5, -1.0, 0.0, 0.0, 0.7),                  // a negative multiplier mirrors around the centre
+            (0.5, 0.5, 2.0, 0.0, 0.9, 0.5),                   // a value on the centre stays there
+            (0.1, 0.0, 2.0, 0.9, 0.0, 1.0),                   // limited to the range
+        ];
+        for (x, center, multiply, offset, tension, expected) in cases {
+            assert!((fl_level_scale(x, center, multiply, offset, tension) - expected).abs() < 2e-6, "x={x} c={center} m={multiply} o={offset} t={tension}");
+        }
+
+        // on the notes: velocity with tension, the multiplier ramping through time (LYNX's extra)
+        let mut p = Pattern::default();
+        for i in 0..3 {
+            p.notes.edit().push(Note { start: i * 96, velocity: 0.5, ..Default::default() });
+        }
+        scale_levels_with_tension(&mut p, &[0, 1, 2], Level::Velocity, 1.0, 0.0, 0.0, 0.0, 0.5);
+        assert!((p.notes.vec()[0].velocity - 0.8490525).abs() < 1e-5);
+        assert!((p.notes.vec()[1].velocity - 0.8490525 * 0.5).abs() < 1e-5);
+        assert_eq!(p.notes.vec()[2].velocity, 0.0);
+
+        // without tension and with the centre on the level's centre line it is the tool as it always was
+        let make = || {
+            let mut p = Pattern::default();
+            for i in 0..4 {
+                p.notes.edit().push(Note { start: i * 48, pan: -0.6 + 0.4 * i as f32, ..Default::default() });
+            }
+            p
+        };
+        let mut a = make();
+        let mut b = make();
+        scale_levels(&mut a, &[0, 1, 2, 3], Level::Pan, 0.5, 1.5, 0.05);
+        scale_levels_with_tension(&mut b, &[0, 1, 2, 3], Level::Pan, 0.5, 1.5, 0.05, 0.5, 0.0);
+        for i in 0..4 {
+            assert!((a.notes.vec()[i as usize].pan - b.notes.vec()[i as usize].pan).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn p2_scale_levels_match_cpp_test() {
+        // WorkflowP2Tests.inc p2_scale_levels_and_limit (scaleLevels part)
+        let mut p = Pattern::default();
+        for start in [0, 480, 960] {
+            p.notes.edit().push(note_at(start, 60, 240));
+            p.notes.edit().last_mut().unwrap().velocity = 0.8;
+        }
+        scale_levels(&mut p, &[0, 1, 2], Level::Velocity, 1.0, 0.0, 0.0); // fade out
+        assert!((p.notes.vec()[0].velocity - 0.8).abs() < 1e-5);
+        assert!((p.notes.vec()[1].velocity - 0.4).abs() < 1e-5);
+        assert_eq!(p.notes.vec()[2].velocity, 0.0);
+        p.notes.edit()[0].pan = 0.5;
+        scale_levels(&mut p, &[0], Level::Pan, 0.5, 0.5, 0.0); // pan scales around the centre
+        assert!((p.notes.vec()[0].pan - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rea168j_reference_scales_match_cpp_test() {
+        // Rea168jTests.inc rea168j_reference_scales
+        let fl = fl_reference_scales();
+        assert_eq!(fl.len(), 37);
+        assert_eq!(fl[10].0, "Minor Natural (Aeolian)");
+        assert_eq!(scales()[scale_for_fl_reference(0) as usize].1, fl[0].1); // Major
+        assert_eq!(scales()[scale_for_fl_reference(10) as usize].0, "Natural minor");
+        assert_eq!(scales()[scale_for_fl_reference(7) as usize].0, "Harmonic minor");
+        assert_eq!(scales()[scale_for_fl_reference(12) as usize].0, "Minor pentatonic");
+        assert_eq!(scale_for_fl_reference(-2), 0);
+        assert_eq!(scale_for_fl_reference(-1), 0);
+        assert_eq!(scale_for_fl_reference(37), 0);
+        assert_eq!(scale_for_fl_reference(2), 0); // Major Bulgarian: not in LYNX's list
+        for s in fl {
+            assert!(!s.1.is_empty() && s.1[0] == 0 && s.1.windows(2).all(|w| w[0] < w[1]), "{}", s.0);
+        }
+    }
+
+    #[test]
+    fn fl_menu_scale_index_swaps_match_cpp_test() {
+        // KeyRegions190nuTests.inc rollup031s3_fl_scale_index_order (the index law)
+        let list = fl_reference_scales();
+        for (index, name) in [(17, "Other Blues"), (18, "Other Blues Nonatonic"), (27, "Other Locrian"), (28, "Other Locrian Super"), (32, "Other Phrygian"), (33, "Other Phrygian Dominant"), (7, "Minor Harmonic"), (4, "Major Pentatonic"), (20, "Other Dorian")] {
+            assert_eq!(list[fl_menu_scale_index(index) as usize].0, name, "index {index}");
+        }
+        for i in -3..list.len() as i32 {
+            assert_eq!(fl_menu_scale_index(fl_menu_scale_index(i)), i);
+        }
+    }
+
+    #[test]
+    fn rea153_note_groups_match_cpp_test() {
+        // Rea153Tests.inc rea153_note_groups (the group tools part)
+        let mut p = Pattern::default();
+        p.notes.edit().push(Note { start: 0, length: 96, key: 60, ..Default::default() });
+        p.notes.edit().push(Note { start: 0, length: 96, key: 64, ..Default::default() });
+        p.notes.edit().push(Note { start: 96, length: 96, key: 67, ..Default::default() });
+        p.notes.edit().push(Note { start: 192, length: 96, key: 60, channel: 1, ..Default::default() });
+        group_notes(&mut p, &[0, 1]);
+        assert_eq!(p.notes.vec()[0].group, 1);
+        assert_eq!(p.notes.vec()[1].group, 1);
+        assert_eq!(p.notes.vec()[2].group, 0);
+        assert_eq!(group_of(&p, 0), vec![0, 1]);
+        assert_eq!(group_of(&p, 2), vec![2]);
+        assert_eq!(group_of(&p, 99), Vec::<i32>::new()); // no such note
+        group_notes(&mut p, &[2]); // one note is no group
+        assert_eq!(p.notes.vec()[2].group, 0);
+        group_notes(&mut p, &[2, 3]);
+        assert_eq!(p.notes.vec()[2].group, 2);
+        assert_eq!(group_of(&p, 2), vec![2]); // groups never span channels
+        // copies of the group form a group of their own
+        let c0 = p.notes.vec()[0].clone();
+        let c1 = p.notes.vec()[1].clone();
+        p.notes.edit().push(c0);
+        p.notes.edit().push(c1);
+        regroup(&mut p, &[4, 5]);
+        assert_eq!(p.notes.vec()[4].group, 3);
+        assert_eq!(p.notes.vec()[5].group, 3);
+        assert_eq!(p.notes.vec()[0].group, 1);
+        ungroup_notes(&mut p, &[0, 1]);
+        assert_eq!(p.notes.vec()[0].group, 0);
+        assert_eq!(p.notes.vec()[1].group, 0);
+    }
+
+    #[test]
+    fn nc187c_group_tools_match_cpp_test() {
+        // NoteChance187cTests.inc nc187c_group_tools
+        let mut p = Pattern::default();
+        p.notes.edit().push(Note { start: 0, length: PPQ / 4, key: 60, velocity: 0.5, chance: 0.4, ..Default::default() });
+        p.notes.edit().push(Note { start: 0, length: PPQ / 4, key: 64, velocity: 0.5, chance: 0.9, ..Default::default() });
+        p.notes.edit().push(Note { start: 0, length: PPQ / 4, key: 67, velocity: 0.5, ..Default::default() });
+        p.notes.edit().push(Note { start: PPQ, length: PPQ / 4, key: 60, velocity: 0.5, ..Default::default() });
+        group_chance(&mut p, &[0, 1, 2], true);
+        assert_eq!(p.notes.vec()[0].chance_group, 1);
+        assert_eq!(p.notes.vec()[1].chance_group, 1);
+        assert_eq!(p.notes.vec()[2].chance_group, 1);
+        assert_eq!(p.notes.vec()[3].chance_group, 0);
+        assert_eq!(p.notes.vec()[0].chance, 1.0); // a new group is at 100 % (Live)
+        assert_eq!(p.notes.vec()[1].chance, 1.0);
+        assert!(p.notes.vec()[2].chance_one);
+        p.notes.edit()[2].chance = 0.75;
+        spread_group_chance(&mut p, &[2]);
+        assert_eq!(p.notes.vec()[0].chance, 0.75);
+        assert_eq!(p.notes.vec()[1].chance, 0.75);
+        assert_eq!(p.notes.vec()[3].chance, 1.0);
+        group_chance(&mut p, &[3], false); // one note: no group
+        assert_eq!(p.notes.vec()[3].chance_group, 0);
+        // pasted copies of a group form a group of their own
+        let c0 = p.notes.vec()[0].clone();
+        let c1 = p.notes.vec()[1].clone();
+        p.notes.edit().push(c0);
+        p.notes.edit().push(c1);
+        regroup(&mut p, &[4, 5]);
+        assert_eq!(p.notes.vec()[4].chance_group, 2);
+        assert_eq!(p.notes.vec()[5].chance_group, 2);
+        assert_eq!(p.notes.vec()[0].chance_group, 1);
+        ungroup_chance(&mut p, &[0, 1, 2]);
+        assert_eq!(p.notes.vec()[0].chance_group, 0);
+        assert!(!p.notes.vec()[2].chance_one);
+        assert_eq!(p.notes.vec()[0].chance, 0.75); // ungrouping keeps each note's chance
+    }
+
+    #[test]
+    fn i208_graph_lanes_in_fls_order() {
+        // Issue208Tests.inc i208_graph_lanes_in_fls_order
+        let fl = [Level::NotePitch, Level::Velocity, Level::Release, Level::Pitch, Level::Pan, Level::ModX, Level::ModY, Level::Shift, Level::Repeat];
+        for tab in 0..STEP_LEVEL_COUNT {
+            assert_eq!(step_level(tab), fl[tab as usize]);
+        }
+        assert_eq!(step_level_name(0, 2), "Note pitch");
+        assert_eq!(step_level_name(2, 2), "Release velocity");
+        assert_eq!(step_level_name(4, 2), "Panning");
+        assert_eq!(step_level_name(8, 2), "Repeat");
+        assert_eq!(step_level_name(2, 1), "Release");
+        assert_eq!(step_level_name(8, 1), "Repeats");
+        assert_eq!(step_level_name(0, 0), "Note");
+        assert_eq!(step_level_name(8, 0), "Rep");
+        assert_eq!(step_level_name(5, 0), "X");
+        // round 190lx's lane ids and order (its Channel Rack code reads these)
+        assert_eq!(GRAPH_NOTE, 6);
+        assert_eq!(GRAPH_SHIFT, 7);
+        assert_eq!(GRAPH_REPEAT, 8);
+        assert_eq!(GRAPH_LANE_COUNT, 9);
+        for tab in 0..GRAPH_LANE_COUNT {
+            assert_eq!(GRAPH_TAB_ORDER[tab as usize], level_index(step_level(tab)));
+        }
+        let mut n = Note::default();
+        set_graph_value(&mut n, GRAPH_SHIFT, 0.5, TICKS_PER_STEP);
+        assert!((graph_value(&n, GRAPH_SHIFT, TICKS_PER_STEP) - 0.5).abs() < 0.01);
+        assert_eq!(graph_default(GRAPH_SHIFT), 0.0);
+        assert!(!graph_is_bipolar(GRAPH_SHIFT));
+        assert_eq!(graph_lane_name(GRAPH_REPEAT), "Repeat");
+        assert_eq!(graph_lane_name(99), "");
+        assert_eq!(level_name(Level::Pitch), "Fine pitch");
+        assert_eq!(level_name(Level::NotePitch), "Note pitch");
+        assert_eq!(level_name(Level::Repeat), "Repeat");
+    }
+
+    #[test]
+    fn i208_note_pitch_shift_and_repeat_levels() {
+        // Issue208Tests.inc i208_note_pitch_shift_and_repeat_levels
+        let mut n = Note { start: 5 * TICKS_PER_STEP, ..Default::default() };
+        // Note pitch: the key
+        set_level(&mut n, Level::NotePitch, 72.0 / 127.0);
+        assert_eq!(n.key, 72);
+        assert!((level_value(&n, Level::NotePitch) - 72.0 / 127.0).abs() < 1e-6);
+        assert_eq!(level_text(Level::NotePitch, 60.0 / 127.0), "C5"); // (FL's C5 = 60)
+        // Shift: the note moves inside its step, never into the next one
+        set_level(&mut n, Level::Shift, 0.5);
+        assert_eq!(n.start, 5 * TICKS_PER_STEP + (0.5 * 0.99 * TICKS_PER_STEP as f64).round() as i64);
+        set_level(&mut n, Level::Shift, 1.0);
+        assert_eq!(n.start, 5 * TICKS_PER_STEP + (0.99 * TICKS_PER_STEP as f64).round() as i64);
+        assert!(n.start < 6 * TICKS_PER_STEP);
+        assert!((level_value(&n, Level::Shift) - 1.0).abs() < 1e-3);
+        set_level(&mut n, Level::Shift, 0.0);
+        assert_eq!(n.start, 5 * TICKS_PER_STEP);
+        assert_eq!(level_default(Level::Shift), 0.0);
+        assert_eq!(level_text(Level::Shift, 0.25), "0.25");
+        // Repeat: FL's rate index
+        set_level(&mut n, Level::Repeat, 12.0 / 14.0);
+        assert_eq!(n.repeat, 12);
+        assert_eq!(level_text(Level::Repeat, 12.0 / 14.0), "1/32 triplet");
+        assert_eq!(level_default(Level::Repeat), 0.0);
+        assert_eq!(level_text(Level::Repeat, 0.0), "No repeat");
+        assert_eq!(level_text(Level::Velocity, 0.5), ""); // (the other lanes: the caller's own text)
+    }
+
+    #[test]
+    fn details190lx_graph_note_and_shift_lanes() {
+        // Details190lxTests.inc details190lx_graph_note_and_shift_lanes
+        let mut n = Note { start: 3 * TICKS_PER_STEP, key: 60, ..Default::default() };
+        assert!((graph_value(&n, GRAPH_NOTE, TICKS_PER_STEP) - 60.0 / 127.0).abs() < 1e-5);
+        set_graph_value(&mut n, GRAPH_NOTE, 1.0, TICKS_PER_STEP);
+        assert_eq!(n.key, 127);
+        assert_eq!(graph_value(&n, GRAPH_SHIFT, TICKS_PER_STEP), 0.0);
+        set_graph_value(&mut n, GRAPH_SHIFT, 1.0, TICKS_PER_STEP);
+        assert!(n.start > 3 * TICKS_PER_STEP && n.start < 4 * TICKS_PER_STEP);
+        assert!((graph_value(&n, GRAPH_SHIFT, TICKS_PER_STEP) - 1.0).abs() < 0.01);
+        set_graph_value(&mut n, GRAPH_SHIFT, 0.0, TICKS_PER_STEP);
+        assert_eq!(n.start, 3 * TICKS_PER_STEP);
+        set_graph_value(&mut n, level_index(Level::Velocity), 0.25, TICKS_PER_STEP);
+        assert!((n.velocity - 0.25).abs() < 1e-6 && (graph_value(&n, level_index(Level::Velocity), TICKS_PER_STEP) - 0.25).abs() < 1e-6);
+        assert!(graph_is_bipolar(level_index(Level::Pan)) && !graph_is_bipolar(GRAPH_NOTE) && !graph_is_bipolar(GRAPH_SHIFT));
+        assert_eq!(graph_default(GRAPH_SHIFT), 0.0);
+        assert!((graph_default(GRAPH_NOTE) - 60.0 / 127.0).abs() < 1e-5);
+        // (rollup 0.1.30 step 11: round 190ma's lanes — FL's ninth, Repeat, after Shift)
+        assert_eq!(GRAPH_TAB_ORDER[0], GRAPH_NOTE);
+        assert_eq!(GRAPH_TAB_ORDER[(GRAPH_LANE_COUNT - 2) as usize], GRAPH_SHIFT);
+        assert_eq!(GRAPH_TAB_ORDER[(GRAPH_LANE_COUNT - 1) as usize], GRAPH_REPEAT);
+        // a custom step size reads and writes the Shift lane against that step (setGraphValue's own law)
+        let mut m = Note { start: 100, ..Default::default() };
+        set_graph_value(&mut m, GRAPH_SHIFT, 0.5, 480);
+        assert_eq!(m.start, (0.5f64 * 0.99 * 480.0).round() as i64);
+        assert!((graph_value(&m, GRAPH_SHIFT, 480) - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn i208_repeat_rates_are_fls_table() {
+        // Issue208Tests.inc i208_repeat_rates_are_fls_table (names and intervals)
+        assert_eq!(repeat_rate_name(0), "No repeat");
+        assert_eq!(repeat_rate_name(1), "1/4 (Beat)");
+        assert_eq!(repeat_rate_name(7), "1/16 (Step)");
+        assert_eq!(repeat_rate_name(10), "1/32 (Half step)");
+        assert_eq!(repeat_rate_name(14), "1/64 triplet");
+        assert_eq!(repeat_rate_name(15), "");
+        assert_eq!(repeat_rate_name(-1), "");
+        assert_eq!(repeat_interval(0), 0);
+        assert_eq!(repeat_interval(1), PPQ);
+        assert_eq!(repeat_interval(4), PPQ / 2);
+        assert_eq!(repeat_interval(7), TICKS_PER_STEP);
+        assert_eq!(repeat_interval(10), TICKS_PER_STEP / 2);
+        assert_eq!(repeat_interval(13), TICKS_PER_STEP / 4);
+        assert_eq!(repeat_interval(2), PPQ * 3 / 4);
+        assert_eq!(repeat_interval(3), PPQ * 2 / 3);
+        assert_eq!(repeat_interval(14), PPQ / 24);
+        assert_eq!(repeat_interval(15), 0);
+    }
+
+    #[test]
+    fn curves190ct_limit_restriction_index_match_cpp_test() {
+        // Curves190bwTests.inc curves190ct_limit_list_is_fls_chords_and_scales (the index law)
+        let fl_scales = ["Major", "Major pentatonic", "Major bebop", "Minor Harmonic", "Minor Melodic", "Minor pentatonic", "Minor Natural (Aeolian)", "Minor Neapolitan", "Minor Hungarian", "Whole tone", "Diminished", "Dominant bebop", "Jap in sen", "Blues", "Arabic", "Enigmatic", "Neapolitan", "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian"];
+        for (i, name) in fl_scales.iter().enumerate() {
+            assert_eq!(limit_restriction_index(name, LimitKind::Scale), 67 + i as i32, "{name}");
+        }
+        assert_eq!(limit_restriction_index("Major", LimitKind::Chord), 1);
+        assert_eq!(limit_restriction_index("nope", LimitKind::Chord), 0);
+        // the kind must match, and the search starts past "(none)" (index 0)
+        assert_eq!(limit_restriction_index("Major", LimitKind::None), 0);
+        assert_eq!(limit_restriction_index("(none)", LimitKind::None), 0);
+        assert_eq!(limit_restriction_index("m-Maj13", LimitKind::Chord), 66);
+        // the keys the found restrictions allow (the same test's pitch classes, away from the ends)
+        let pcs = |root: i32, index: i32| -> std::collections::BTreeSet<i32> {
+            let allowed = limit_allowed_keys(root, index);
+            (24..120).filter(|&k| allowed[k as usize]).map(|k| k % 12).collect()
+        };
+        assert_eq!(pcs(0, limit_restriction_index("Major", LimitKind::Scale)), [0, 2, 4, 5, 7, 9, 11].into_iter().collect());
+        assert_eq!(pcs(0, limit_restriction_index("Major", LimitKind::Chord)), [0, 4, 7].into_iter().collect());
+        assert_eq!(pcs(2, limit_restriction_index("9", LimitKind::Chord)), [2, 6, 9, 0, 4].into_iter().collect()); // D 9th
+        assert_eq!(pcs(0, limit_restriction_index("Jap in sen", LimitKind::Scale)), [0, 1, 5, 7, 10].into_iter().collect());
     }
 
     #[test]

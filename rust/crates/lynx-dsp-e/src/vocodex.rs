@@ -6,9 +6,13 @@
 //! install-data trailer and the control ranges are ported here, with the band
 //! vocoder engine (`Engine`).
 //!
-//! Not ported yet: the `Effect` wrapper and the internal Sytrus carrier. Both
-//! bind to engines outside this crate (`SytrusEngine`, the Soundgoodizer build
-//! of `HarmlessFx`); the pure engine, the maps and the state are complete.
+//! The `Effect` wrapper (`VocodexEffect`, `make` / `make_with_params`) is ported
+//! with its input routing, live-control following and state hand-over. The two
+//! hosted stages it binds to are not, so they stay absent exactly as in FL when
+//! their install data is missing: the internal Sytrus carrier is never built
+//! (`makeInternalCarrier` without a preset is null, so an internal-carrier
+//! state passes the modulator through) and the Soundgoodizer stage never runs
+//! (no Maximus preset / approximation effects), whatever the SG control says.
 
 use std::array;
 use std::cmp::Ordering;
@@ -3163,6 +3167,328 @@ pub fn sliding_max_for_test(window: i32, input: &[f32], block: usize) -> Vec<f32
     x
 }
 
+// --- the Effect wrapper (`VocodexEffect`, Vocodex.cpp) -----------------------------------------------
+
+/// the `sg` control index (the Soundgoodizer stage is built with the effect and never followed live)
+const SG_PARAM: usize = 1;
+/// `VocodexEffect::chunk`: `process` re-blocks at this many frames
+const EFFECT_CHUNK: usize = 2048;
+
+fn raw_of(k: usize, v: f32) -> i32 {
+    let (lo, hi) = control_range(k as i32);
+    lo + ((v.clamp(0.0, 1.0) as f64) * (hi - lo) as f64).round_ties_even() as i32
+}
+
+struct Running {
+    st: State,
+    engine: Engine,
+    spare: Option<Engine>, // (round 190pt: liveControls only)
+}
+
+/// FL's Vocodex as an `Effect`: the band engine with own / side / internal-carrier
+/// routing in 2048-frame chunks, the live parameter→control following and the
+/// off-audio-thread state hand-over. The internal Sytrus carrier and the
+/// Soundgoodizer stage are absent (see the module doc), which is FL's behaviour
+/// without their install data: `runs_engine` is then false for an
+/// internal-carrier state and the modulator passes through.
+pub struct VocodexEffect {
+    cur: Option<Running>,
+    pending: Option<Running>, // set up by accept_state, taken by process
+    retired: Option<Running>, // replaced by process, freed by accept_state / prepare
+    accepted: State,          // the last state taken
+    trailer: Vec<u8>,         // the install data the (absent) carrier / SG stage were built from
+    rate: f64,
+    side: [Option<(Option<Vec<f32>>, Option<Vec<f32>>)>; 2],
+    use_side: [bool; 2],
+    live: bool, // the slot's parameters drive the controls
+    last_raw: [i32; PARAM_COUNT],
+    own_buf: Vec<f32>,
+    mod_buf: Vec<f32>,
+    car_buf: Vec<f32>,
+    out_buf: Vec<f32>,
+    zeros: Vec<f32>,
+}
+
+impl VocodexEffect {
+    fn new(slot_state: &[u8], live_params: Option<&lynx_dsp::effects::EffectParams>) -> Self {
+        let mut fx = Self {
+            cur: None,
+            pending: None,
+            retired: None,
+            accepted: State::default(),
+            trailer: Vec::new(),
+            rate: 0.0,
+            side: [None, None],
+            use_side: [false, false],
+            live: false,
+            last_raw: [0; PARAM_COUNT],
+            own_buf: vec![0.0; 2 * EFFECT_CHUNK],
+            mod_buf: vec![0.0; 2 * EFFECT_CHUNK],
+            car_buf: vec![0.0; 2 * EFFECT_CHUNK],
+            out_buf: vec![0.0; 2 * EFFECT_CHUNK],
+            zeros: vec![0.0; 2 * EFFECT_CHUNK],
+        };
+        let (raw, _data) = split_install_data(slot_state);
+        if let Some(parsed) = parse_state(&raw) {
+            fx.accepted = parsed.clone();
+            fx.trailer = slot_state[raw.len()..].to_vec();
+            // the parameters' controls as they are now are where the effect starts from
+            fx.live = live_params.is_some();
+            fx.last_raw = parsed.params;
+            if let Some(p) = live_params {
+                for k in 0..PARAM_COUNT {
+                    fx.last_raw[k] = raw_of(k, p[k]);
+                }
+            }
+            fx.cur = Some(Running { st: parsed, engine: Engine::new(), spare: None });
+        }
+        fx
+    }
+
+    fn runs_engine(&self) -> bool {
+        // (no internal carrier is ever built: see the module doc)
+        matches!(&self.cur, Some(c) if !c.st.internal_carrier())
+    }
+}
+
+/// `vocodex::make(state)`: the effect from its state alone.
+pub fn make(slot_state: &[u8]) -> VocodexEffect {
+    VocodexEffect::new(slot_state, None)
+}
+
+/// `vocodex::make(state, params)`: with `liveControls` set, the parameters drive the controls.
+pub fn make_with_params(slot_state: &[u8], params: &lynx_dsp::effects::EffectParams) -> VocodexEffect {
+    VocodexEffect::new(slot_state, (params[LIVE_CONTROLS] >= 0.5).then_some(params))
+}
+
+fn interleave_pair(a: &[f32], a_at: usize, b: &[f32], b_at: usize, to: &mut [f32], len: usize) {
+    for k in 0..len {
+        to[2 * k] = a.get(a_at + k).copied().unwrap_or(0.0);
+        to[2 * k + 1] = b.get(b_at + k).copied().unwrap_or(0.0);
+    }
+}
+
+/// Where a routed input comes from in one chunk (FL's `input` lambda).
+#[derive(Clone, Copy)]
+enum InputSource {
+    Own,
+    Zeros,
+    Side(usize),
+}
+
+fn resolve_input<'a>(
+    src: InputSource,
+    own: &'a [f32],
+    zeros: &'a [f32],
+    to: &'a mut [f32],
+    sides: &'a [Option<(Option<Vec<f32>>, Option<Vec<f32>>)>; 2],
+    done: usize,
+    len: usize,
+) -> &'a [f32] {
+    match src {
+        InputSource::Own => own,
+        InputSource::Zeros => zeros,
+        InputSource::Side(usize::MAX) => to, // lrEncoding: already filled by the caller
+        InputSource::Side(w) => {
+            let (l, r) = sides[w].as_ref().unwrap();
+            interleave_pair(l.as_deref().unwrap(), done, r.as_deref().unwrap(), done, to, len);
+            to
+        }
+    }
+}
+
+fn input_source(index: i32, which: usize, used: &[bool; 2], sides: &[Option<(Option<Vec<f32>>, Option<Vec<f32>>)>; 2]) -> InputSource {
+    if index == 0 || !used[which] {
+        return InputSource::Own;
+    }
+    match &sides[which] {
+        Some((Some(_), Some(_))) => InputSource::Side(which),
+        _ => InputSource::Zeros, // a routed side input with a missing channel is silence
+    }
+}
+
+impl lynx_dsp::effects::Effect for VocodexEffect {
+    fn prepare(&mut self, sr: f64) {
+        self.pending = None; // (set up for the previous rate)
+        self.retired = None;
+        self.rate = sr;
+        if self.runs_engine() {
+            let cur = self.cur.as_mut().unwrap();
+            cur.engine.prepare(&cur.st, sr, EFFECT_CHUNK, cur.st.draft());
+            if self.live {
+                // (the engine a control change is set up in)
+                let mut spare = Engine::new();
+                spare.prepare(&cur.st, sr, EFFECT_CHUNK, cur.st.draft());
+                cur.spare = Some(spare);
+            }
+        }
+        // no carrier and no SG stage to prepare (see the module doc)
+    }
+
+    fn reset(&mut self) {
+        if self.runs_engine() {
+            self.cur.as_mut().unwrap().engine.flush();
+        }
+    }
+
+    fn latency_samples(&self) -> i32 {
+        if !self.runs_engine() {
+            return 0;
+        }
+        self.cur.as_ref().unwrap().engine.latency_samples() as i32
+    }
+
+    fn set_sidechain(&mut self, left: Option<&[f32]>, right: Option<&[f32]>) {
+        self.side[0] = Some((left.map(|s| s.to_vec()), right.map(|s| s.to_vec())));
+        self.use_side[0] = true;
+    }
+
+    fn set_sidechain2(&mut self, left: Option<&[f32]>, right: Option<&[f32]>) {
+        self.side[1] = Some((left.map(|s| s.to_vec()), right.map(|s| s.to_vec())));
+        self.use_side[1] = true;
+    }
+
+    fn process(&mut self, left: &mut [f32], right: &mut [f32], n: usize, params: &lynx_dsp::effects::EffectParams, bpm: f64) {
+        let _ = bpm; // only the (absent) Sytrus carrier reads the tempo
+        let sides = std::mem::take(&mut self.side);
+        let used = std::mem::replace(&mut self.use_side, [false, false]);
+        if self.cur.is_none() {
+            return;
+        }
+        // an edited state set up off the audio thread: it continues the running signal
+        if self.retired.is_none() {
+            if let Some(mut next) = self.pending.take() {
+                next.engine.take_over(&self.cur.as_ref().unwrap().engine);
+                let old = std::mem::replace(&mut self.cur, Some(next));
+                self.retired = old;
+            }
+        }
+        // FL's automation of the controls (liveControls): a control whose parameter moved is FL's
+        // ProcessParam, then FL's band set-up on the running signal
+        if self.live && self.runs_engine() {
+            let cur = self.cur.as_mut().unwrap();
+            if let Some(spare) = cur.spare.as_mut() {
+                let mut changed = false;
+                for k in 0..PARAM_COUNT {
+                    if k == SG_PARAM {
+                        continue; // (the SG stage is built with the effect: not followed)
+                    }
+                    let raw = raw_of(k, params[k]);
+                    if raw == self.last_raw[k] {
+                        continue;
+                    }
+                    self.last_raw[k] = raw;
+                    if cur.st.params[k] != raw {
+                        cur.st.params[k] = raw;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    spare.reconfigure(&cur.st);
+                    spare.take_over_in_place(&cur.engine);
+                    std::mem::swap(&mut cur.engine, spare);
+                }
+            }
+        }
+
+        let VocodexEffect { cur, own_buf, mod_buf, car_buf, out_buf, zeros, .. } = self;
+        let cur = cur.as_mut().unwrap();
+        let (lr_encoding, mod_in, car_in) = (cur.st.lr_encoding, cur.st.mod_in, cur.st.car_in);
+
+        let mut done = 0usize;
+        while done < n {
+            let len = EFFECT_CHUNK.min(n - done);
+            interleave_pair(left, done, right, done, own_buf, len);
+
+            let (mod_src, car_src) = if lr_encoding {
+                // own input L → modulator, R → carrier (both channels)
+                for k in 0..len {
+                    mod_buf[2 * k] = left[done + k];
+                    mod_buf[2 * k + 1] = left[done + k];
+                    car_buf[2 * k] = right[done + k];
+                    car_buf[2 * k + 1] = right[done + k];
+                }
+                (InputSource::Side(usize::MAX), InputSource::Side(usize::MAX))
+            } else {
+                let m = input_source(mod_in, 0, &used, &sides);
+                if car_in < 0 {
+                    // no internal carrier: the modulator passes
+                    let mono: &[f32] = match m {
+                        InputSource::Own => own_buf,
+                        InputSource::Zeros => zeros,
+                        InputSource::Side(w) => {
+                            let (l, r) = sides[w].as_ref().unwrap();
+                            interleave_pair(l.as_deref().unwrap(), done, r.as_deref().unwrap(), done, mod_buf, len);
+                            mod_buf
+                        }
+                    };
+                    for k in 0..len {
+                        left[done + k] = mono[2 * k];
+                        right[done + k] = mono[2 * k + 1];
+                    }
+                    done += len;
+                    continue;
+                }
+                (m, input_source(car_in, 1, &used, &sides))
+            };
+
+            let mod_slice: &[f32] = resolve_input(mod_src, own_buf, zeros, mod_buf, &sides, done, len);
+            let car_slice: &[f32] = resolve_input(car_src, own_buf, zeros, car_buf, &sides, done, len);
+            cur.engine.process(own_buf, mod_slice, car_slice, out_buf, len);
+            for k in 0..len {
+                left[done + k] = out_buf[2 * k];
+                right[done + k] = out_buf[2 * k + 1];
+            }
+            done += len;
+        }
+        // no SG stage to run on the output (see the module doc)
+    }
+
+    fn accept_state(&mut self, slot_state: &[u8]) -> bool {
+        if self.cur.is_none() || self.rate <= 0.0 || !self.runs_engine() {
+            return false;
+        }
+        self.retired = None;
+        if self.pending.is_some() {
+            return false;
+        }
+        let (raw, _data) = split_install_data(slot_state);
+        let Some(s) = parse_state(&raw) else { return false };
+        if slot_state.len() < raw.len() || slot_state[raw.len()..] != self.trailer[..] {
+            return false;
+        }
+        let a = &self.accepted;
+        if s.draft() != a.draft()
+            || s.bands != a.bands
+            || s.order != a.order
+            || s.unison != a.unison
+            || s.hold_mode != a.hold_mode
+            || s.internal_carrier() != a.internal_carrier()
+            || s.params[SG_PARAM] != a.params[SG_PARAM]
+            || (s.internal_carrier() && (s.tone != a.tone || s.notes != a.notes))
+        {
+            return false;
+        }
+        let mut next = Running { st: s.clone(), engine: Engine::new(), spare: None };
+        next.engine.prepare(&next.st, self.rate, EFFECT_CHUNK, next.st.draft());
+        if self.live {
+            let mut spare = Engine::new();
+            spare.prepare(&next.st, self.rate, EFFECT_CHUNK, next.st.draft());
+            next.spare = Some(spare);
+        }
+        self.pending = Some(next);
+        self.accepted = s;
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3758,4 +4084,168 @@ mod tests {
         assert_eq!(same, cases);
     }
 
+    // --- the Effect wrapper (Vocodex.cpp `VocodexEffect`; the live-controls test is
+    // `patcherxyz190pt_vocodex_follows_its_controls` on the FL demo state, here on `fl_state()`) ---
+
+    use lynx_dsp::effects::Effect as _;
+
+    fn render_wrapper(live: bool, move_controls: bool) -> Vec<f32> {
+        let state = fl_state();
+        let parsed = parse_state(&state).unwrap();
+        let mut params = [0.0f32; 192];
+        if live {
+            controls_to_params(&parsed, &mut params[..PARAM_COUNT + 1]);
+        }
+        let mut fx = make_with_params(&state, &params);
+        fx.prepare(44100.0);
+        let mut out = Vec::new();
+        for b in 0..120 {
+            if move_controls && b == 40 {
+                params[11] = 0.4764; // release
+                params[17] = 0.25; // modulator pitch: -600 of -1200..1200
+            }
+            let mut l = vec![0.0f32; 512];
+            let mut r = vec![0.0f32; 512];
+            let mut ml = vec![0.0f32; 512];
+            let mut mr = vec![0.0f32; 512];
+            for i in 0..512 {
+                let t = (b * 512 + i) as f32;
+                let saw = 0.2 * (2.0 * (t * 130.81 / 44100.0).fract() - 1.0);
+                l[i] = saw;
+                r[i] = saw;
+                let pulse = if (b * 512 + i) % 300 == 0 { 0.8 } else { 0.0 };
+                ml[i] = pulse;
+                mr[i] = pulse;
+            }
+            fx.set_sidechain(Some(&ml), Some(&mr));
+            // carrier on side input 2 is the own input's saw shape, routed explicitly
+            let cl: Vec<f32> = l.iter().copied().collect();
+            let cr: Vec<f32> = r.iter().copied().collect();
+            fx.set_sidechain2(Some(&cl), Some(&cr));
+            fx.process(&mut l, &mut r, 512, &params, 120.0);
+            out.extend_from_slice(&l);
+        }
+        out
+    }
+
+    #[test]
+    fn wrapper_follows_its_controls_live() {
+        let state_path = render_wrapper(false, false);
+        let live_still = render_wrapper(true, false);
+        let live_moved = render_wrapper(true, true);
+        let old_moved = render_wrapper(false, true);
+        assert_eq!(state_path, live_still, "nothing moved: the same samples");
+        assert_eq!(state_path, old_moved, "without liveControls the parameters are ignored");
+        assert_ne!(live_moved, state_path);
+        assert_eq!(live_moved[..40 * 512], state_path[..40 * 512], "identical until the change");
+        assert!(live_moved.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn wrapper_rejects_invalid_state_and_passes_modulator_without_carrier() {
+        let mut fx = make(&[1, 2, 3]);
+        fx.prepare(44100.0);
+        let mut l = vec![0.5f32; 64];
+        let mut r = vec![-0.25f32; 64];
+        let before = (l.clone(), r.clone());
+        fx.process(&mut l, &mut r, 64, &[0.0; 192], 120.0);
+        assert_eq!((l, r), before);
+        assert_eq!(fx.latency_samples(), 0);
+        assert!(!fx.accept_state(&fl_state()));
+
+        // CarIn < 0 with no Sytrus carrier built: the modulator (own input) passes
+        let mut d = fl_state();
+        let at = parse_state(&d).unwrap().params_at + 80 + 24;
+        d[at..at + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        let mut fx = make(&d);
+        fx.prepare(44100.0);
+        assert_eq!(fx.latency_samples(), 0);
+        let own_l: Vec<f32> = (0..64).map(|i| i as f32 * 0.01).collect();
+        let own_r: Vec<f32> = (0..64).map(|i| -i as f32 * 0.02).collect();
+        let mut l = own_l.clone();
+        let mut r = own_r.clone();
+        fx.process(&mut l, &mut r, 64, &[0.0; 192], 120.0);
+        assert_eq!(l, own_l);
+        assert_eq!(r, own_r);
+        assert!(!fx.accept_state(&d)); // runsEngine() false: no hand-over
+    }
+
+    #[test]
+    fn wrapper_sidechain_fallback_and_silence() {
+        // modIn = 1 (side input 1), carIn = 2 (side input 2) in `fl_state()`
+        let run = |mode: u8| -> Vec<f32> {
+            let mut fx = make(&fl_state());
+            fx.prepare(44100.0);
+            let mut l = vec![0.3f32; 512];
+            let mut r = vec![0.3f32; 512];
+            let pulse: Vec<f32> = (0..512).map(|i| if i % 97 == 0 { 0.8 } else { 0.0 }).collect();
+            let car: Vec<f32> = (0..512).map(|i| (i as f32 * 0.01).sin() * 0.4).collect();
+            match mode {
+                0 => {} // no sidechain set: modulator falls back to the own input
+                1 => {
+                    fx.set_sidechain(Some(&pulse), Some(&pulse));
+                }
+                2 => {
+                    fx.set_sidechain(None, None); // routed but silent
+                }
+                _ => {
+                    fx.set_sidechain(Some(&vec![0.0; 512]), Some(&vec![0.0; 512]));
+                }
+            }
+            fx.set_sidechain2(Some(&car), Some(&car));
+            fx.process(&mut l, &mut r, 512, &[0.0; 192], 120.0);
+            assert!(l.iter().all(|v| v.is_finite()));
+            l
+        };
+        assert_ne!(run(0), run(1), "the routed modulator differs from the own-input fallback");
+        assert_eq!(run(2), run(3), "an unresolved side input is silence");
+    }
+
+    #[test]
+    fn wrapper_accept_state_handover_rules() {
+        let state = fl_state();
+        let mut fx = make(&state);
+        assert!(!fx.accept_state(&state), "not prepared yet (rate 0)");
+        fx.prepare(44100.0);
+
+        // a map edit (same layout) is taken, but only one pending hand-over at a time
+        let edited = with_map(&state, 3, &[MapPoint::new(0.0, 0.1), MapPoint::new(1.0, 0.9)]);
+        assert!(fx.accept_state(&edited));
+        assert!(!fx.accept_state(&edited), "previous one not taken yet");
+        let mut l = vec![0.0f32; 128];
+        let mut r = vec![0.0f32; 128];
+        fx.process(&mut l, &mut r, 128, &[0.0; 192], 120.0); // takes the pending state
+
+        // a layout change (band count) rebuilds: refused
+        let mut d = edited.clone();
+        let at = parse_state(&d).unwrap().params_at + 80 + 12;
+        d[at..at + 4].copy_from_slice(&25i32.to_le_bytes());
+        assert!(!fx.accept_state(&d));
+
+        // a different install-data trailer is refused
+        let other = append_install_data(state.clone(), &InstallData { sg_dat: vec![9], carrier_state: vec![] });
+        assert!(!fx.accept_state(&other));
+
+        // garbage is refused
+        assert!(!fx.accept_state(&[1, 2, 3]));
+
+        // an option-byte change (same layout) is taken
+        let s = parse_state(&edited).unwrap();
+        let mut d = edited.clone();
+        d[s.params_at + 80 + 32] = 0; // subtractiveGate off
+        assert!(fx.accept_state(&d));
+    }
+
+    #[test]
+    fn wrapper_latency_follows_draft() {
+        let mut fx = make(&fl_state());
+        fx.prepare(44100.0);
+        assert_eq!(fx.latency_samples(), 0);
+        let mut d = fl_state();
+        let at = parse_state(&d).unwrap().params_at + 80 + 16;
+        d[at..at + 4].copy_from_slice(&0i32.to_le_bytes()); // Draft on
+        let mut fx = make(&d);
+        fx.prepare(44100.0);
+        assert_eq!(fx.latency_samples(), 16);
+    }
 }

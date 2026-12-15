@@ -52,6 +52,12 @@ Crate for the ARA 2 host bookkeeping and the CLAP plugin extensions that were no
   scheduling edge cases are modelled: no drift (periodic from the due time), a capped catch-up after a stall (the
   rest dropped and recorded), at most 16 messages per tick even with a queue that keeps refilling, and a message
   that asks for another tick is counted and deferred, never run re-entrantly.
+- `latency_transport.rs` - `src/core/LatencyTransport.h` (round 190te, issue #356): the two switches
+  (`patternOn` off by default, `otherOn` on; the layout picks one), `slotLate` (a slot's lag is the PDC plan's
+  `slotInput` with automatic PDC, else the active slots before it on the insert; never below 0), and the per-slot
+  walk of `RackRenderer::runEffects` (`slotPositions`: each slot's lag and the position LYNX's synced effects are
+  told, floored at the song's start). The renderer that sets the lag and the hosted play head
+  (`lynx-instruments::host`) stay the engine's.
 - `rack_reuse.rs` - the plugin-instance reuse decisions of `RackState::build` in `src/core/RackRenderer.cpp`
   (rounds 168s / 190az): `match_by_instance`, `same_plugin_processing`, `same_hosted_plugin`, the forced-rebuild
   hook, and the channel / effect-slot keep-or-create verdict against `lynx-core`'s `ChannelDef` / `EffectSlot`. A
@@ -116,7 +122,7 @@ host should stay in one crate.
 
 ## Tests
 
-`cargo test -p lynx-plugin-e` -> 89 passing:
+`cargo test -p lynx-plugin-e` -> 124 passing:
 
 - ARA model / archives (9): base64 round trip and failures, archive restore with the archive-id fallback,
   pending-archive merge / replace / output, stretched region properties, region add / update / remove, channel
@@ -129,6 +135,11 @@ host should stay in one crate.
 - CLAP (13): audio ports, note ports, parameter metadata / text, latency, state save / load, activation, the
   processor listener; GUI state; timer registration; burst limit; drift / catch-up; deferred re-entrancy; an
   unstarted timer and a backwards clock; per-callback burst during catch-up; restart from now.
+- Latency transport (5, from `tests/Latency356teTests.inc`): the layout picking the switch, a slot's lag with and
+  without automatic PDC, the two extras' defaults, each slot's lag through the chain (summed, bypassed, probe first),
+  and a synced effect's position never below the song's start.
+- Low latency (6, from `tests/AudioX190aqTests.inc`): the live path, a send cycle leading back to its start, a live
+  input needing an input and arm or monitor "On", and the slot-mask bounds.
 - Rack reuse (15): instance-tag matching (and the build's fresh-instance override), the processing options,
   running-instance / saved-state rules, the channel / slot verdicts, the fake-rack build sequence, a Patcher
   hosting a plugin (nested included) at a new sample rate, a forced rebuild reaching a Patcher's plugins,

@@ -693,6 +693,44 @@ mod tests {
         assert!(child.wait_response(1000));
     }
 
+    // POSIX semaphores (and the macOS FIFO's bytes) count: each signal is one wait. The Windows
+    // events are auto-reset, so two SetEvent calls before a wait would collapse into one.
+    #[cfg(unix)]
+    #[test]
+    fn two_signals_are_two_waits() {
+        let name = unique_name();
+        let channel = SandboxChannel::<FakeBlock>::create(&name).unwrap();
+        channel.signal_request();
+        channel.signal_request();
+        assert!(channel.wait_request(1000));
+        assert!(channel.wait_request(1000));
+        assert!(!channel.wait_request(5));
+    }
+
+    #[test]
+    fn a_timed_out_wait_does_not_consume_a_later_signal() {
+        let name = unique_name();
+        let channel = SandboxChannel::<FakeBlock>::create(&name).unwrap();
+        assert!(!channel.wait_response(5));
+        channel.signal_response();
+        assert!(channel.wait_response(1000));
+    }
+
+    #[test]
+    fn a_child_end_does_not_unlink_the_parents_name() {
+        let name = unique_name();
+        let mut parent = SandboxChannel::<FakeBlock>::create(&name).unwrap();
+        let child = SandboxChannel::<FakeBlock>::open(&name).unwrap();
+        // unlinkName is the owner's only: the child's call does nothing
+        let mut child = child;
+        child.unlink_name();
+        drop(child);
+        // the name is still there for another child, and the parent still owns it
+        let grandchild = SandboxChannel::<FakeBlock>::open(&name).unwrap();
+        parent.block_mut().counter = 9;
+        assert_eq!(grandchild.block().counter, 9);
+    }
+
     #[test]
     fn a_wait_times_out() {
         let name = unique_name();
@@ -700,6 +738,21 @@ mod tests {
         let start = Instant::now();
         assert!(!channel.wait_response(10));
         assert!(start.elapsed() >= std::time::Duration::from_millis(10));
+    }
+
+    // SandboxShared.h's POSIX wait builds the deadline as now + timeoutMs: a negative timeout is
+    // already past, so it answers at once (a posted doorbell still answers). Linux/BSD only: the
+    // macOS FIFO poll treats a negative timeout as infinite, as the C++ does there too.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_negative_wait_is_immediate_and_a_posted_doorbell_still_answers() {
+        let name = unique_name();
+        let channel = SandboxChannel::<FakeBlock>::create(&name).unwrap();
+        let start = Instant::now();
+        assert!(!channel.wait_response(-100));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        channel.signal_response();
+        assert!(channel.wait_response(-100));
     }
 
     #[test]

@@ -4,7 +4,7 @@ The C++ this crate owns is `src/ui/AutomationUi.cpp` (2,993 lines), `src/ui/Auto
 `src/ui/EventEditor.cpp/.h` and `src/ui/MaximusCurveEditor.inc` (393 lines). Most of it is JUCE components, menus,
 windows, knobs and painting; this crate ports the decisions they make. The JUCE pieces stay host glue.
 
-`cargo test -p lynx-ui-j` is green (129 tests).
+`cargo test -p lynx-ui-j` is green (140 tests).
 
 ## Ported
 
@@ -46,6 +46,8 @@ windows, knobs and painting; this crate ports the decisions they make. The JUCE 
 - `Geometry`: tick ↔ x, value ↔ y, point positions, the tension handle (hidden under 20 px), point and handle hit
   tests.
 - `snap`, `clamp_drag_tick`, `tension_sign`, `dragged_tension`, `zoom_limits`, `zoom_anchored`.
+- `zoom_at`, `wheel_scroll`, `pan_scroll`: Ctrl+wheel / pinch zoom at the pointer within the limits, plain wheel scroll and
+  middle-drag pan (the editor's view gestures).
 - `lfo_speed_text`, `mod_rate_text`: the LFO speed and modulator rate knob texts.
 
 ### Target links panel (`TargetLinksPanel`, `target_links` module)

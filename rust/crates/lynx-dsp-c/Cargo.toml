@@ -10,3 +10,4 @@ lynx-formats = { workspace = true }
 lynx-instruments = { workspace = true }
 lynx-dsp = { workspace = true }
 lynx-fx = { workspace = true }
+lynx-effect-registry = { workspace = true }

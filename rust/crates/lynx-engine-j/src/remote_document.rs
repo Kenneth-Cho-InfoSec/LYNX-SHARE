@@ -601,9 +601,16 @@ fn collect_plugin(value: &lynx_core::song::channel::PluginRef, result: &mut IoRe
     }
 }
 
+fn native_resource(result: &mut IoReferences, role: &str, value: &str) {
+    if !value.is_empty() {
+        result.native_resources.insert((role.to_owned(), value.to_owned()));
+    }
+}
+
 fn collect_channel(value: &lynx_core::song::channel::ChannelDef, result: &mut IoReferences) {
     let mut path = |p: &str| {
-        if !p.is_empty() {
+        // LYNX's own data sets are no files (nativedata::isOwn).
+        if !p.is_empty() && !lynx_dsp_f::native_data::is_own(p) {
             result.assets.insert(p.to_owned());
         }
     };
@@ -616,6 +623,44 @@ fn collect_channel(value: &lynx_core::song::channel::ChannelDef, result: &mut Io
     }
     if value.instrument == InstrumentKind::Plugin {
         collect_plugin(&value.plugin, result);
+    }
+    // Known native encoded state is not an opaque vendor blob: inspect the
+    // resource fields the native runtime/editors know how to open. Roles are
+    // separate so a sample path cannot become a launcher URL.
+    let state = value.plugin_state.as_slice();
+    if value.instrument == InstrumentKind::Videoplayer {
+        if let Some(player) = lynx_core_j::video_player::read(state) {
+            native_resource(result, "video", &player.path);
+        }
+    }
+    if value.instrument == InstrumentKind::Wavetraveller {
+        if let Some(state) = lynx_core_g::wavetraveller::parse_state(state) {
+            native_resource(result, "wave-traveller", &state.sample_path);
+        }
+    }
+    if value.instrument == InstrumentKind::Soundfont {
+        let mut parsed = lynx_core_i::soundfont_params::FlPlayerState::default();
+        if lynx_core_i::soundfont_params::parse_fl_player_state(state, &mut parsed) {
+            native_resource(result, "soundfont", &parsed.path);
+        }
+    }
+    if value.instrument == InstrumentKind::Gms {
+        for name in lynx_editors::gms::gms_wave_names(state) {
+            native_resource(result, "gms-wave", &name);
+        }
+    }
+    if value.instrument == InstrumentKind::Bassdrum {
+        native_resource(result, "bassdrum-noise", &lynx_dsp_f::bass_drum::noise_name(state));
+    }
+    if value.instrument == InstrumentKind::Morphine {
+        native_resource(result, "morphine-noise", &lynx_dsp_b::morphine::noise_name(state));
+    }
+    if value.instrument == InstrumentKind::Vfx {
+        if let Some(parsed) = lynx_dsp_c::vfx::read_state(state) {
+            if parsed.kind == lynx_dsp_c::vfx::Kind::Script {
+                result.scripts.insert(remote_auth::sha256_hex(state));
+            }
+        }
     }
     for node in value.patcher.nodes.iter() {
         if node.generator {
@@ -632,8 +677,28 @@ fn collect_channel(value: &lynx_core::song::channel::ChannelDef, result: &mut Io
 }
 
 fn collect_effect(value: &lynx_core::song::mixer::EffectSlot, result: &mut IoReferences) {
-    if !value.sample_path.is_empty() {
+    if !value.sample_path.is_empty() && !lynx_dsp_f::native_data::is_own(&value.sample_path) {
         result.assets.insert(value.sample_path.clone());
+    }
+    let state = value.state.as_slice();
+    if value.kind == lynx_core::song::mixer::EffectKind::HtmlNotebook {
+        native_resource(
+            result,
+            "html-notebook",
+            &lynx_dsp_c::fl_extra_fx::htmlnotebook::address(state),
+        );
+    }
+    if value.kind == lynx_core::song::mixer::EffectKind::Visualizer {
+        if let Some(scene) = lynx_core_d::visualfx::scene::from_state(state) {
+            for layer in &scene.layers {
+                native_resource(result, "visualizer", &layer.path);
+            }
+        }
+    }
+    if value.kind == lynx_core::song::mixer::EffectKind::Scratcher {
+        if let Some(parsed) = lynx_engine_i::scratcher::parse(state) {
+            native_resource(result, "scratcher", &parsed.sample_path);
+        }
     }
     if value.kind == lynx_core::song::mixer::EffectKind::Plugin {
         collect_plugin(&value.plugin, result);
@@ -667,7 +732,7 @@ pub fn io_references(song: &Song) -> IoReferences {
     }
     for track in song.mixer.iter() {
         for stand_in in &track.stand_ins {
-            if !stand_in.path.is_empty() {
+            if !stand_in.path.is_empty() && !lynx_dsp_f::native_data::is_own(&stand_in.path) {
                 result.assets.insert(stand_in.path.clone());
             }
         }
@@ -804,6 +869,46 @@ mod tests {
         assert!(hosted_state_policy(&before, &renamed).is_ok());
     }
 
+    // tests/RemoteProjectControlTests.cpp: hostedStateClearIsRejectedBeforeCommit — a
+    // cleared, swapped or newly named hosted state is refused; a reorder by stable identity
+    // keeps it.
+    #[test]
+    fn hosted_state_clear_swap_and_reorder() {
+        let before = json(
+            r#"{"channels":[{"uid":"1","plugin":{"id":"p","foreign":"","state":"AA"}},
+                             {"uid":"2","plugin":{"id":"p","foreign":"","state":""}}],
+                "mixer":[{"effects":[{"substituteFor":{"id":"s","foreign":"","state":"CC"}}]}]}"#,
+        );
+        // reordering the channels by their stable uids is not a new device
+        let reordered = json(
+            r#"{"channels":[{"uid":"2","plugin":{"id":"p","foreign":"","state":""}},
+                             {"uid":"1","plugin":{"id":"p","foreign":"","state":"AA"}}],
+                "mixer":[{"effects":[{"substituteFor":{"id":"s","foreign":"","state":"CC"}}]}]}"#,
+        );
+        assert!(hosted_state_policy(&before, &reordered).is_ok());
+        // clearing a state is a change
+        let cleared = json(
+            r#"{"channels":[{"uid":"1","plugin":{"id":"p","foreign":"","state":""}},
+                             {"uid":"2","plugin":{"id":"p","foreign":"","state":""}}],
+                "mixer":[{"effects":[{"substituteFor":{"id":"s","foreign":"","state":"CC"}}]}]}"#,
+        );
+        assert!(hosted_state_policy(&before, &cleared).is_err());
+        // two devices with the same plugin id do not exchange their states
+        let swapped = json(
+            r#"{"channels":[{"uid":"1","plugin":{"id":"p","foreign":"","state":""}},
+                             {"uid":"2","plugin":{"id":"p","foreign":"","state":"AA"}}],
+                "mixer":[{"effects":[{"substituteFor":{"id":"s","foreign":"","state":"CC"}}]}]}"#,
+        );
+        assert!(hosted_state_policy(&before, &swapped).is_err());
+        // the substitute device's saved state is read-only too
+        let substitute = json(
+            r#"{"channels":[{"uid":"1","plugin":{"id":"p","foreign":"","state":"AA"}},
+                             {"uid":"2","plugin":{"id":"p","foreign":"","state":""}}],
+                "mixer":[{"effects":[{"substituteFor":{"id":"s","foreign":"","state":"DD"}}]}]}"#,
+        );
+        assert!(hosted_state_policy(&before, &substitute).is_err());
+    }
+
     #[test]
     fn hash_is_sha256() {
         assert_eq!(hash(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -898,6 +1003,308 @@ mod native_codec_tests {
         assert_eq!(staged.project_id, source.project_id);
         assert_eq!(staged.next_uid, source.next_uid);
         assert_eq!(source.bpm, 130.12345678901235);
+    }
+
+    // tests/RemoteProjectControlTests.cpp: currentModelDocuments — a metadata edit
+    // preserves clip fades, LFOs, modulator routes, track lanes, grid clips and video.
+    #[test]
+    fn metadata_edit_preserves_current_model_lists() {
+        let mut song = fixture();
+        song.playlist.edit()[0].fade_in_tension = 0.123456791;
+        song.playlist.edit()[0].fade_out_tension = -0.234567896;
+        song.playlist.edit()[0].linear_fades = 1;
+        song.playlist.edit()[0].fl_fade_flags = 0x12345678;
+        song.playlist.edit()[0].fade_curve = 2;
+        song.automations.push(lynx_core::song::automation::Automation {
+            lfo: lynx_core::song::automation::AutomationLfo {
+                on: true,
+                range: 0.345678925,
+                amp: vec![
+                    lynx_core::song::automation::AutomationPoint { tick: 0, value: 0.456789017, tension: -0.123456791, mode: 0 },
+                    lynx_core::song::automation::AutomationPoint { tick: 960, value: 0.765432119, tension: 0.234567896, mode: 0 },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        song.modulators.push(lynx_core::song::links::Modulator {
+            name: "Preserve LFO".into(),
+            routes: vec![lynx_core::song::links::ModRoute {
+                target: lynx_core::song::automation::AutomationTarget {
+                    kind: lynx_core::song::automation::AutomationTargetKind::MixerPan,
+                    index: 1,
+                    ..Default::default()
+                },
+                depth: 0.234567896,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        song.playlist_tracks.push(Default::default());
+        song.playlist_tracks[0].lanes.push(lynx_core::song::links::AutomationLane { automation: 0, height: 72 });
+        song.playlist_tracks[0].lanes_folded = true;
+        let mut grid_clip = song.playlist[0].clone();
+        grid_clip.uid = 0;
+        grid_clip.start = 0;
+        grid_clip.grid_slot = 0;
+        song.clip_grid = Some(lynx_core::song::project::ClipGrid {
+            scenes: vec![Default::default()],
+            slots: vec![Default::default()],
+            clips: vec![grid_clip],
+            ..Default::default()
+        });
+        song.video_tracks.push(lynx_core::song::video::VideoTrack {
+            name: "Picture".into(),
+            clips: vec![lynx_core::song::video::VideoClip {
+                path: "/videos/existing.mp4".into(),
+                start: 0.123456789012345,
+                offset: 0.234567890123456,
+                length: 3.345678901234567,
+                duration: 10.0,
+                uid: 99,
+            }],
+            ..Default::default()
+        });
+        lynx_core::song::session_ids::normalize(&mut song);
+
+        let changed = stage(
+            &codec(),
+            &song,
+            &Json::from_text(r#"[{"op":"replace","path":"/patterns/0/name","value":"Preserved"}]"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(changed.patterns[0].name, "Preserved");
+        assert_eq!(changed.playlist, song.playlist);
+        assert_eq!(changed.automations, song.automations);
+        assert_eq!(changed.modulators, song.modulators);
+        assert_eq!(changed.playlist_tracks, song.playlist_tracks);
+        assert_eq!(changed.clip_grid, song.clip_grid);
+        assert_eq!(changed.video_tracks, song.video_tracks);
+    }
+
+    fn b64(data: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+            out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+            out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        }
+        out
+    }
+
+    fn replace_value(path: &str, value: &str) -> Json {
+        Json::from_text(&format!(r#"[{{"op":"replace","path":"{}","value":"{}"}}]"#, path, value)).unwrap()
+    }
+
+    // tests/RemoteProjectControlTests.cpp: knownNativeStatePolicy — a staged
+    // edit may not introduce a new native resource (notebook page, video,
+    // visualizer image) or a VFX Script payload, but may keep the existing one.
+    #[test]
+    fn known_native_state_policy() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::mixer::{EffectKind, EffectSlot};
+
+        let mut song = fixture();
+        let html_state = lynx_dsp_c::fl_extra_fx::htmlnotebook::state_for("/pages/existing.html");
+        song.mixer.edit()[1].effects.push(EffectSlot {
+            kind: EffectKind::HtmlNotebook,
+            state: CowVector::from_vec(html_state.clone()),
+            ..Default::default()
+        });
+        for address in ["\\\\server\\share\\page.html", "/tmp/program.exe", "https://example.invalid/page"] {
+            let state = lynx_dsp_c::fl_extra_fx::htmlnotebook::state_for(address);
+            let err = stage(&codec(), &song, &replace_value("/mixer/1/effects/0/state", &b64(&state))).unwrap_err();
+            assert!(err.message.contains("native media, page or resource locations"), "{address}: {err}");
+        }
+        let renamed = stage(
+            &codec(),
+            &song,
+            &Json::from_text(r#"[{"op":"replace","path":"/patterns/0/name","value":"Same page"}]"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(renamed.mixer[1].effects[0].state.as_slice(), html_state.as_slice());
+
+        let mut player = fixture();
+        player.channels.edit()[0].instrument = InstrumentKind::Videoplayer;
+        let mut settings = lynx_core_j::video_player::Settings::default();
+        settings.path = "/videos/existing.mp4".into();
+        player.channels.edit()[0].plugin_state =
+            CowVector::from_vec(lynx_core_j::video_player::write(&settings));
+        let mut incoming = settings.clone();
+        incoming.path = "\\\\server\\share\\video.mp4".into();
+        let err = stage(
+            &codec(),
+            &player,
+            &replace_value("/channels/0/pluginState", &b64(&lynx_core_j::video_player::write(&incoming))),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("native media, page or resource locations"), "{err}");
+        let mut volume_only = settings.clone();
+        volume_only.volume = 64;
+        let adjusted = stage(
+            &codec(),
+            &player,
+            &replace_value("/channels/0/pluginState", &b64(&lynx_core_j::video_player::write(&volume_only))),
+        )
+        .unwrap();
+        let read = lynx_core_j::video_player::read_or_default(adjusted.channels[0].plugin_state.as_slice());
+        assert_eq!(read.volume, 64);
+        assert_eq!(read.path, "/videos/existing.mp4");
+
+        let mut visualizer = fixture();
+        let mut scene = lynx_core_d::visualfx::scene::Scene::default();
+        scene.layers = vec![lynx_core_d::visualfx::scene::Layer {
+            ty: lynx_core_d::visualfx::scene::LayerType::Image,
+            path: "/images/existing.png".into(),
+            ..Default::default()
+        }];
+        visualizer.mixer.edit()[1].effects.push(EffectSlot {
+            kind: EffectKind::Visualizer,
+            state: CowVector::from_vec(lynx_core_d::visualfx::scene::to_state(&scene)),
+            ..Default::default()
+        });
+        scene.layers[0].path = "\\\\server\\share\\image.png".into();
+        let err = stage(
+            &codec(),
+            &visualizer,
+            &replace_value("/mixer/1/effects/0/state", &b64(&lynx_core_d::visualfx::scene::to_state(&scene))),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("native media, page or resource locations"), "{err}");
+
+        let mut note_processor = fixture();
+        note_processor.channels.edit()[0].instrument = InstrumentKind::Vfx;
+        note_processor.channels.edit()[0].plugin_state = CowVector::from_vec(lynx_dsp_c::vfx::write_state(
+            &lynx_dsp_c::vfx::State { kind: lynx_dsp_c::vfx::Kind::KeyMapper, port: 0, fl: Vec::new(), tag: 0 },
+        ));
+        let payload = lynx_dsp_c::vfx::write_state(&lynx_dsp_c::vfx::State {
+            kind: lynx_dsp_c::vfx::Kind::Script,
+            port: 0,
+            fl: b"while True:\n    pass\n".to_vec(),
+            tag: 0,
+        });
+        let err = stage(&codec(), &note_processor, &replace_value("/channels/0/pluginState", &b64(&payload))).unwrap_err();
+        assert!(err.message.contains("VFX Script payloads"), "{err}");
+    }
+
+    fn gms_test_state() -> Vec<u8> {
+        // tests.cpp gmsTestState() layout: "Syn4", seven 512-byte wave slots.
+        let mut preset = Vec::new();
+        preset.extend_from_slice(b"4nyS");
+        for path in ["NoSuchDir\\NoWave A.wav", "NoSuchDir\\NoWave B.wav", "NoSuchDir\\NoWave C.wav", "", "", "", ""] {
+            preset.extend_from_slice(path.as_bytes());
+            preset.resize(preset.len() + (512 - path.len()), 0);
+        }
+        preset.resize(preset.len() + 12, 0);
+        preset.resize(preset.len() + 4 * 212, 0);
+        let mut state = Vec::new();
+        state.extend_from_slice(b"SSLF");
+        state.extend_from_slice(&(preset.len() as u32).to_le_bytes());
+        state.extend_from_slice(&preset);
+        state
+    }
+
+    fn bassdrum_test_state(noise: &str) -> Vec<u8> {
+        let mut state = vec![0u8; 0x50C + 23 * 4];
+        state[..4].copy_from_slice(b"SSLF");
+        state[8..12].copy_from_slice(&0x4b69_6b31i32.to_le_bytes());
+        state[12 + 256..12 + 256 + noise.len()].copy_from_slice(noise.as_bytes());
+        state
+    }
+
+    fn soundfont_test_state(path: &str) -> Vec<u8> {
+        let mut state = Vec::new();
+        state.extend_from_slice(&2i32.to_le_bytes());
+        state.resize(4 + 52, 0);
+        state.push(path.len() as u8);
+        state.extend_from_slice(path.as_bytes());
+        state.resize(state.len() + 11, 0);
+        state
+    }
+
+    // RemoteProjectDocument.cpp ioReferences: every native-encoded resource
+    // role is collected, VFX scripts by payload hash; `lynxdata:` paths are
+    // not assets.
+    #[test]
+    fn io_references_collect_native_state_resources() {
+        use lynx_core::cowvector::CowVector;
+        use lynx_core::song::mixer::{EffectKind, EffectSlot};
+
+        fn channel(instrument: InstrumentKind, state: Vec<u8>) -> ChannelDef {
+            let mut c = ChannelDef::default();
+            c.instrument = instrument;
+            c.plugin_state = CowVector::from_vec(state);
+            c
+        }
+
+        let mut song = fixture();
+        song.channels.edit().push(channel(InstrumentKind::Soundfont, soundfont_test_state("/fonts/existing.sf2")));
+        let mut traveller = lynx_core_g::wavetraveller::default_state();
+        traveller.sample_path = "/samples/wt.wav".into();
+        song.channels.edit().push(channel(
+            InstrumentKind::Wavetraveller,
+            lynx_core_g::wavetraveller::write_state(&traveller),
+        ));
+        song.channels.edit().push(channel(InstrumentKind::Gms, gms_test_state()));
+        song.channels.edit().push(channel(InstrumentKind::Bassdrum, bassdrum_test_state("kick.wav")));
+        let mut morphine = include_bytes!("../../lynx-dsp-b/tests/data/morphine_default.bin").to_vec();
+        let at = lynx_dsp_b::morphine::param_offset(&morphine, 0);
+        assert!(at >= 0);
+        // param_offset(0) is the first global parameter (block start + 4); the noise name is at
+        // block offset 172 in the same block.
+        let noise_at = at as usize - 4 + 172;
+        morphine[noise_at..noise_at + 8].copy_from_slice(b"evil.wav");
+        song.channels.edit().push(channel(InstrumentKind::Morphine, morphine));
+        let script_payload = lynx_dsp_c::vfx::write_state(&lynx_dsp_c::vfx::State {
+            kind: lynx_dsp_c::vfx::Kind::Script,
+            port: 0,
+            fl: b"while True:\n    pass\n".to_vec(),
+            tag: 7,
+        });
+        song.channels.edit().push(channel(InstrumentKind::Vfx, script_payload.clone()));
+        let mut own = channel(InstrumentKind::Synth, Vec::new());
+        own.sample_path = "lynxdata:bassdrum/1".into();
+        song.channels.edit().push(own);
+        song.mixer.edit()[1].effects.push(EffectSlot {
+            kind: EffectKind::Scratcher,
+            state: CowVector::from_vec(lynx_engine_i::scratcher::to_fl(
+                &lynx_engine_i::scratcher::defaults(),
+                "/records/existing.wav",
+                -1,
+                false,
+            )),
+            ..Default::default()
+        });
+        song.mixer.edit()[1].effects.push(EffectSlot {
+            kind: EffectKind::HtmlNotebook,
+            state: CowVector::from_vec(lynx_dsp_c::fl_extra_fx::htmlnotebook::state_for("/pages/existing.html")),
+            ..Default::default()
+        });
+
+        let refs = io_references(&song);
+        for expected in [
+            ("soundfont", "/fonts/existing.sf2"),
+            ("wave-traveller", "/samples/wt.wav"),
+            ("gms-wave", "NoWave A"),
+            ("gms-wave", "NoWave B"),
+            ("gms-wave", "NoWave C"),
+            ("bassdrum-noise", "kick.wav"),
+            ("morphine-noise", "evil.wav"),
+            ("scratcher", "/records/existing.wav"),
+            ("html-notebook", "/pages/existing.html"),
+        ] {
+            assert!(
+                refs.native_resources.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "missing {expected:?} in {:?}",
+                refs.native_resources
+            );
+        }
+        assert!(refs.scripts.contains(&remote_auth::sha256_hex(&script_payload)));
+        assert!(!refs.assets.contains("lynxdata:bassdrum/1"));
     }
 
     // tests/RemoteProjectControlTests.cpp: transactionValidation

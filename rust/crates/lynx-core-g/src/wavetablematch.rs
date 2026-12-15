@@ -283,4 +283,66 @@ mod tests {
         assert_eq!(match_live_table("").table, "Shapes");
         assert!(match_live_table("").hint.is_empty());
     }
+
+    #[test]
+    fn every_pair_round_trips() {
+        // The C++ walks `pairs` in order for both directions.
+        for p in PAIRS {
+            assert_eq!(match_live_table(p.0).table, p.1, "{}", p.0);
+        }
+        for p in PAIRS {
+            let first = PAIRS.iter().find(|q| q.1 == p.1).unwrap().0;
+            assert_eq!(live_table_for(p.1), first, "{}", p.1);
+        }
+    }
+
+    #[test]
+    fn repeated_lynx_names_take_the_first_live_name() {
+        // "Pink Noise" appears many times; the C++ returns the first pair in table order.
+        assert_eq!(live_table_for("Pink Noise"), "Beating 2");
+        assert_eq!(live_table_for("Saw Width"), "Pulse PW");
+        assert_eq!(live_table_for("Octave Saws"), "Beating 1");
+    }
+
+    #[test]
+    fn hints_match_the_cpp_text() {
+        let m = match_live_table("5th Brutal");
+        assert_eq!(m.hint, "Live's \"5th Brutal\" -> LYNX table \"Analog Square\" (LYNX's own table; its frames differ)");
+        let m = match_live_table("Crazy Sync Thing");
+        assert_eq!(m.table, "Sync Sweep");
+        assert_eq!(m.hint, "Live's \"Crazy Sync Thing\" -> LYNX table \"Sync Sweep\" (by name; LYNX's own table, it sounds different)");
+    }
+
+    #[test]
+    fn keyword_order_follows_the_cpp_chain() {
+        // Each branch is an `else if`: the earlier keyword wins.
+        assert_eq!(match_live_table("Noise Sync FM Fold").table, "Pink Noise");
+        assert_eq!(match_live_table("Sync FM Fold").table, "Sync Sweep");
+        assert_eq!(match_live_table("FM Fold Vowel").table, "FM Sweep");
+        assert_eq!(match_live_table("Fold Vowel Sine").table, "Fold");
+        assert_eq!(match_live_table("Vowel Sine Pulse").table, "Vowels");
+        assert_eq!(match_live_table("Sine Pulse Saw").table, "Sine Steps");
+        assert_eq!(match_live_table("Pulse Saw Harmonic").table, "Pulse Width");
+        assert_eq!(match_live_table("Saw Harmonic Sweep").table, "Analog Saw");
+        assert_eq!(match_live_table("Harmonic Sweep").table, "Harmonic Ladder");
+        assert_eq!(match_live_table("Sweep").table, "Lowpass Saw");
+        // "Rain", "Vinyl" and "Junk" are noise words too.
+        assert_eq!(match_live_table("Rain").table, "Pink Noise");
+        assert_eq!(match_live_table("Vinyl").table, "Pink Noise");
+        assert_eq!(match_live_table("Junk").table, "Pink Noise");
+        // "Form", "Vox" and "Voice" are vowel words.
+        assert_eq!(match_live_table("Form").table, "Vowels");
+        assert_eq!(match_live_table("Vox").table, "Vowels");
+        assert_eq!(match_live_table("Voice").table, "Vowels");
+    }
+
+    #[test]
+    fn matching_is_case_sensitive_and_defaults_to_shapes() {
+        // The C++ uses std::string::find: no case folding.
+        assert_eq!(match_live_table("noise").table, "Shapes");
+        assert_eq!(match_live_table("saw").table, "Shapes");
+        let m = match_live_table("Mystery");
+        assert_eq!(m.table, "Shapes");
+        assert_eq!(m.hint, "Live's \"Mystery\" -> LYNX table \"Shapes\" (by name; LYNX's own table, it sounds different)");
+    }
 }

@@ -113,6 +113,32 @@ fn delay_bank_state_values() {
 }
 
 #[test]
+fn delay_bank_state_table_round_trip_from_cpp() {
+    // PanelsTests105: state_params_delay_bank_round_trip.
+    let kind = EffectKind::FruityDelayBank;
+    assert_eq!(pl::bank_control(0, "Time"), "B1 Time");
+    assert_eq!(pl::bank_control(7, "Unused"), "B8 Unused");
+
+    let time = pl::param_index(kind, "B1 Time");
+    assert_eq!(pl::state_index(kind, time), 8);
+    assert_eq!(pl::state_read(kind, time, &[]), Some(1440)); // a new instance's default
+    let edited = pl::state_with(kind, time, &[], 960).unwrap();
+    assert_eq!(pl::state_read(kind, time, &edited), Some(960));
+    assert_eq!(pl::state_read(kind, time, &pl::state_with(kind, time, &[], 99999).unwrap()), Some(7680));
+    assert_eq!(pl::state_text_in_state(kind, time, &edited, 1920), Some("4.00 steps".to_string()));
+
+    let mode = pl::param_index(kind, "B2 Mode");
+    assert_eq!(pl::state_index(kind, mode), 27 + 16 + 5);
+    let mode_state = pl::state_with(kind, mode, &[], 3).unwrap();
+    assert_eq!(pl::state_read(kind, mode, &mode_state), Some(3));
+    assert_eq!(pl::state_text_in_state(kind, mode, &[], 3), Some("Ping-pong".to_string()));
+
+    assert_eq!(pl::state_text_in_state(kind, pl::param_index(kind, "Solo"), &[], -1), Some("None".to_string()));
+    assert_eq!(pl::state_text_in_state(kind, pl::param_index(kind, "B1 Input pan"), &[], -64), Some("50% left".to_string()));
+    assert_eq!(pl::state_text_in_state(kind, pl::param_index(kind, "B1 Filter 1 gain"), &[], 128), Some("+0.0 dB".to_string()));
+}
+
+#[test]
 fn options_and_ranges() {
     let item = pl::LayoutItem {
         type_: pl::Item::Radio,

@@ -489,4 +489,65 @@ mod tests {
         // zones stop at the shorter list
         assert_eq!(zones(&p, &["only".to_string()]).len(), 1);
     }
+
+    #[test]
+    fn autosampler_more_cpp_edges() {
+        // seconds <-> ticks: ceil, and a bpm floor of 1 when converting back
+        assert_eq!(seconds_to_ticks(0.0, 120.0), 0);
+        assert_eq!(seconds_to_ticks(1.0, 120.0), 2 * PPQ);
+        assert_eq!(seconds_to_ticks(0.001, 120.0), (0.001 * 120.0 / 60.0 * PPQ as f64).ceil() as i64);
+        assert!((ticks_to_seconds(2 * PPQ, 120.0) - 1.0).abs() < 1e-12);
+        assert_eq!(ticks_to_seconds(PPQ, 0.0), 60.0);
+
+        // the last zone is cut at high_key; the root stays inside it
+        let p = plan(&Options::default(), 120.0);
+        assert_eq!((p.takes[11].key, p.takes[11].low_key, p.takes[11].high_key), (82, 80, 83));
+        // one zone wider than the range: root offset clamps to the zone's keys
+        let p = plan(&Options { low_key: 60, high_key: 61, keys_per_zone: 4, root_offset: 3, ..Default::default() }, 120.0);
+        assert_eq!(p.takes.len(), 1);
+        assert_eq!((p.takes[0].key, p.takes[0].low_key, p.takes[0].high_key), (61, 60, 61));
+
+        // velocity layers round and split [0, 127] with no gap
+        let p = plan(&Options { low_key: 60, high_key: 60, velocity_layers: 3, max_velocity: 100, ..Default::default() }, 120.0);
+        let v: Vec<_> = p.takes.iter().map(|t| (t.velocity, t.low_velocity, t.high_velocity)).collect();
+        assert_eq!(v, [(33, 0, 33), (67, 34, 67), (100, 68, 127)]);
+
+        // declick ramps: 2 ms in, 10 ms out at 1 kHz
+        let left = vec![1.0f32; 10000];
+        let o = Options { low_key: 60, high_key: 60, hold_seconds: 0.05, max_seconds: 0.05, stop_on_silence: false, declick_in: true, ..Default::default() };
+        let p = plan(&o, 120.0);
+        let c = &cut_takes(&left, None, left.len() as i32, 1000.0, &p, &o)[0].left;
+        assert_eq!((c[0], c[1], c[2], c[3]), (0.0, 0.5, 1.0, 1.0));
+        let n = c.len();
+        assert_eq!((c[n - 1], c[n - 2], c[n - 11], c[n - 12]), (0.0, 0.1, 1.0, 1.0));
+
+        // mono merge, and a right channel shorter than the left bounds the render
+        let o = Options { low_key: 60, high_key: 60, hold_seconds: 0.05, max_seconds: 0.05, channels: 1, declick_out: false, ..Default::default() };
+        let p = plan(&o, 120.0);
+        let c = cut_takes(&[1.0], Some(&[3.0]), 1, 1000.0, &p, &o);
+        assert_eq!(c[0].left[0], 2.0);
+        assert!(c[0].right.is_empty());
+        let short = cut_takes(&left, Some(&[0.0; 10]), left.len() as i32, 1000.0, &p, &o);
+        assert!(short[0].left.len() <= 10);
+        // no right channel: the left is used for both
+        let c = cut_takes(&left, None, left.len() as i32, 1000.0, &p, &o);
+        assert_eq!(c[0].left[0], 1.0);
+
+        // more paths than takes: only one zone per take
+        assert_eq!(zones(&p, &["a".to_string(), "b".to_string(), "c".to_string()]).len(), 1);
+
+        // sampler channel: the insert is kept only when the takes were dry; empty zones
+        let src = ChannelDef { name: "S".into(), volume: 0.3, pan: -0.2, colour: 7, group: 4, mixer_track: 5, ..Default::default() };
+        let c = make_sampler_channel(&src, Vec::new(), &Options { insert_effects: true, ..Default::default() });
+        assert_eq!((c.mixer_track, c.sample_path.as_str(), c.zones.len()), (0, "", 0));
+        assert_eq!((c.volume, c.pan, c.colour, c.group), (0.3, -0.2, 7, 4));
+        let c = make_sampler_channel(&src, zones(&p, &["x".to_string()]), &Options::default());
+        assert_eq!((c.mixer_track, c.sample_path.as_str()), (5, "x"));
+
+        // file names: keys clamp to 0..127; a base of only separators is kept as underscores
+        assert_eq!(take_file_name("x", &Take { key: -1, ..Default::default() }), "x C0 v100.wav");
+        assert_eq!(take_file_name("x", &Take { key: 127, ..Default::default() }), "x G10 v100.wav");
+        assert_eq!(take_file_name("a\u{1}b", &Take::default()), "a_b C5 v100.wav");
+        assert_eq!(take_file_name("///", &Take::default()), "___ C5 v100.wav");
+    }
 }

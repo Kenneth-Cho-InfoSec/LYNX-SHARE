@@ -170,4 +170,81 @@ mod tests {
         let taken = 3;
         assert_eq!(plan.set[0] - taken, LIVE_RESERVE - taken);
     }
+
+    #[test]
+    fn a_fresh_channel_marks_its_kind_used_beside_a_running_one() {
+        // the fresh one reserves nothing, but its kind still keeps the live chord
+        let plan = plan_shifter_reserve(&[use_(0, 3, 0, true), use_(0, 5, 2, false)]);
+        assert_eq!(plan.reserve, [3, 0]);
+        assert_eq!(plan.set, [LIVE_RESERVE + 3, 0]);
+        let plan = plan_shifter_reserve(&[use_(1, 3, 0, true)]);
+        assert_eq!(plan.reserve, [0, 0]);
+        assert_eq!(plan.set, [0, LIVE_RESERVE]);
+    }
+
+    #[test]
+    fn a_deficit_never_goes_below_zero() {
+        // max(0, need - held): holding more than the song wants adds nothing...
+        let plan = plan_shifter_reserve(&[use_(0, 1, 9, false)]);
+        assert_eq!(plan.reserve, [0, 0]);
+        // ...and a channel that needs less than nothing is no deficit either
+        let plan = plan_shifter_reserve(&[use_(0, -2, 0, false)]);
+        assert_eq!(plan.reserve, [0, 0]);
+        // a held count below zero is a deficit like any other
+        let plan = plan_shifter_reserve(&[use_(0, 1, -3, false)]);
+        assert_eq!(plan.reserve, [4, 0]);
+    }
+
+    #[test]
+    fn a_pitched_clip_of_another_channel_does_not_shift() {
+        let mut song = Song::default();
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, ..ChannelDef::default() });
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, ..ChannelDef::default() });
+        song.playlist.push(Clip { kind: ClipKind::Audio, channel: 1, pitch: 2.0, ..Clip::default() });
+        assert!(!shifts(&song, 0));
+        assert!(shifts(&song, 1));
+        // an unpitched clip shifts nothing, and keep pitch wins over the clip
+        song.playlist[0].pitch = 0.0;
+        assert!(!shifts(&song, 1));
+        song.channels.edit()[1].sampler.keep_pitch = true;
+        assert!(shifts(&song, 1));
+    }
+
+    #[test]
+    fn a_sampler_does_not_take_the_clip_pitch_route() {
+        // clipShiftWanted needs an audio clip channel: a sampler's pitched clip is not it
+        let mut song = Song::default();
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Sampler, ..ChannelDef::default() });
+        song.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, pitch: 2.0, ..Clip::default() });
+        assert!(!shifts(&song, 0));
+        song.channels.edit()[0].sampler.keep_pitch = true;
+        assert!(shifts(&song, 0));
+    }
+
+    #[test]
+    fn keep_pitch_and_the_clip_route_are_separate_reasons() {
+        let mut song = Song::default();
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, ..ChannelDef::default() });
+        song.playlist.push(Clip { kind: ClipKind::Audio, channel: 0, pitch: 2.0, ..Clip::default() });
+        assert!(shifts(&song, 0) && clip_shift_wanted(&song, 0));
+        // keep pitch alone still shifts, but the clip route is off
+        song.channels.edit()[0].sampler.keep_pitch = true;
+        assert!(shifts(&song, 0) && !clip_shift_wanted(&song, 0));
+        // a pattern clip's pitch is not the clip route (only an audio clip's is)
+        song.channels.edit()[0].sampler.keep_pitch = false;
+        song.playlist[0].kind = ClipKind::Pattern;
+        assert!(!clip_shift_wanted(&song, 0) && !shifts(&song, 0));
+    }
+
+    #[test]
+    fn a_fresh_channel_never_reserves_whatever_it_holds() {
+        // the fresh branch gives it `need` now and skips the reserve, held or not
+        let plan = plan_shifter_reserve(&[use_(0, 5, 2, true), use_(0, 3, 0, true)]);
+        assert_eq!(plan.reserve, [0, 0]);
+        assert_eq!(plan.set, [LIVE_RESERVE, 0]);
+        // a running one next to them still reserves its own deficit
+        let plan = plan_shifter_reserve(&[use_(0, 5, 2, true), use_(0, 4, 1, false)]);
+        assert_eq!(plan.reserve, [3, 0]);
+        assert_eq!(plan.set, [LIVE_RESERVE + 3, 0]);
+    }
 }

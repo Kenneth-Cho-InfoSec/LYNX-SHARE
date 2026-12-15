@@ -191,7 +191,8 @@ pub fn timbre_of_mod_x(mod_x: f32) -> i32 {
 }
 
 pub fn pressure_of_mod_y(mod_y: f32) -> f32 {
-    if mod_y.is_finite() { (mod_y - 0.5) * 2.0 } else { 0.0 }.clamp(0.0, 1.0)
+    let v = if mod_y.is_finite() { (mod_y - 0.5) * 2.0 } else { 0.0 };
+    v.clamp(0.0, 1.0)
 }
 
 // ---- lane values (the component's mpe* helpers) ------------------------------------------------
@@ -400,6 +401,491 @@ impl PianoRoll {
     }
 }
 
+// ---- MPE input / output (core/Mpe.h) ----------------------------------------------------------
+
+/// The controller side of MPE: a member channel's MIDI in, one member channel per note out, and the
+/// laws between MIDI values and the piano roll's per-note data.
+pub mod input {
+    pub const MAX_MEMBERS: i32 = 15;
+    /// Semitones, the specification's default for member channels.
+    pub const DEFAULT_BEND_RANGE: f32 = 48.0;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Zone {
+        pub on: bool,
+        /// Member channels 2 … 1 + members.
+        pub members: i32,
+        /// Per-note pitch bend range (semitones).
+        pub bend_range: f32,
+    }
+
+    impl Default for Zone {
+        fn default() -> Self {
+            Self { on: false, members: MAX_MEMBERS, bend_range: DEFAULT_BEND_RANGE }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Expr {
+        Pitch,
+        Timbre,
+        Pressure,
+    }
+
+    // ---- the laws ----
+
+    pub fn bend_cents(bend14: i32, range_semitones: f32) -> f32 {
+        let v = bend14.clamp(0, 16383) - 8192;
+        // (the top of the wheel is 8191: it reaches the full range, as the bottom does)
+        (if v >= 0 { v as f32 / 8191.0 } else { v as f32 / 8192.0 }) * range_semitones * 100.0
+    }
+
+    pub fn bend_value(cents: f32, range_semitones: f32) -> i32 {
+        if !cents.is_finite() || range_semitones <= 0.0 {
+            return 8192;
+        }
+        let x = (cents / (range_semitones * 100.0)).clamp(-1.0, 1.0);
+        8192 + (if x >= 0.0 { x * 8191.0 } else { x * 8192.0 }).round() as i32
+    }
+
+    /// CC 74: 64 is the centre, Mod X 0.5.
+    pub fn mod_x_of_timbre(cc: i32) -> f32 {
+        let v = cc.clamp(0, 127);
+        if v >= 64 { 0.5 + (v - 64) as f32 / 126.0 } else { v as f32 / 128.0 }
+    }
+
+    /// Pressure 0..1 <-> Mod Y 0.5..1 (a note nobody pressed keeps the neutral Mod Y).
+    pub fn mod_y_of_pressure(pressure: f32) -> f32 {
+        0.5 + 0.5 * pressure.clamp(0.0, 1.0)
+    }
+
+    /// The piano roll's fine pitch holds −120 … +120 cents.
+    pub fn fine_pitch_of_cents(cents: f32) -> f32 {
+        if cents.is_finite() { cents.clamp(-120.0, 120.0) } else { 0.0 }
+    }
+
+    pub use super::{pressure_of_mod_y, timbre_of_mod_x};
+
+    // ---- input ----
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum InEventType {
+        /// Not the zone's per-note data: handle the message as an ordinary one.
+        Plain,
+        NoteOn,
+        NoteOff,
+        /// A sounding note's expression changed.
+        Expr,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct InEvent {
+        pub kind: InEventType,
+        /// The MIDI channel, 0-based.
+        pub channel: i32,
+        pub key: i32,
+        /// The note's velocity, or its release velocity.
+        pub velocity: f32,
+        pub expr: Expr,
+        pub value: f32,
+        pub cents: f32,
+        pub timbre: f32,
+        pub pressure: f32,
+    }
+
+    impl Default for InEvent {
+        fn default() -> Self {
+            Self {
+                kind: InEventType::Plain,
+                channel: 0,
+                key: 60,
+                velocity: 0.0,
+                expr: Expr::Pitch,
+                value: 0.0,
+                cents: 0.0,
+                timbre: 0.5,
+                pressure: 0.0,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Sounding {
+        key: u8,
+        cents: f32,
+        timbre: f32,
+        peak: f32,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Channel {
+        bend: u16,
+        timbre: f32,
+        pressure: f32,
+        rpn_msb: u8,
+        rpn_lsb: u8,
+        count: i32,
+        notes: [Sounding; Input::MAX_PER_CHANNEL],
+    }
+
+    impl Default for Channel {
+        fn default() -> Self {
+            Self {
+                bend: 8192,
+                timbre: 0.5,
+                pressure: 0.0,
+                rpn_msb: 127,
+                rpn_lsb: 127,
+                count: 0,
+                notes: [Sounding { key: 0, cents: 0.0, timbre: 0.5, peak: 0.0 }; Input::MAX_PER_CHANNEL],
+            }
+        }
+    }
+
+    /// A controller's MIDI -> note ons / offs with their expression, and expression changes per
+    /// sounding note.
+    #[derive(Clone, Debug, Default)]
+    pub struct Input {
+        zone: Zone,
+        channels: [Channel; 16],
+    }
+
+    impl Input {
+        /// Notes sounding on one member channel.
+        pub const MAX_PER_CHANNEL: usize = 8;
+
+        pub fn set_zone(&mut self, z: Zone) {
+            self.zone = z;
+            self.zone.members = self.zone.members.clamp(1, MAX_MEMBERS);
+            self.zone.bend_range = self.zone.bend_range.clamp(1.0, 96.0);
+        }
+
+        pub fn current_zone(&self) -> Zone {
+            self.zone
+        }
+
+        pub fn reset(&mut self) {
+            self.channels = [Channel::default(); 16];
+        }
+
+        fn member(&self, ch: i32) -> bool {
+            ch >= 1 && ch <= self.zone.members
+        }
+
+        fn plain() -> Vec<InEvent> {
+            vec![InEvent::default()]
+        }
+
+        fn cents(c: &Channel, zone: &Zone) -> f32 {
+            bend_cents(c.bend as i32, zone.bend_range)
+        }
+
+        /// The RPN messages the zone reads: 6 on the master channel = its member count, 0 on a member
+        /// channel = the per-note bend range. `Some` = handled (possibly with no event).
+        fn rpn(&mut self, ch: usize, d1: i32, d2: i32) -> Option<Vec<InEvent>> {
+            let member = self.member(ch as i32);
+            let c = &mut self.channels[ch];
+            let (mut msb, mut lsb) = (c.rpn_msb, c.rpn_lsb);
+            match d1 {
+                101 => {
+                    msb = d2 as u8;
+                    c.rpn_msb = msb;
+                }
+                100 => {
+                    lsb = d2 as u8;
+                    c.rpn_lsb = lsb;
+                }
+                _ => {}
+            }
+            if d1 == 6 && msb == 0 && lsb == 6 && ch == 0 {
+                if d2 >= 1 && d2 <= MAX_MEMBERS {
+                    self.zone.members = d2;
+                }
+                return Some(Vec::new());
+            }
+            if d1 == 6 && msb == 0 && lsb == 0 && member {
+                if d2 >= 1 {
+                    self.zone.bend_range = d2.min(96) as f32;
+                }
+                return Some(Vec::new());
+            }
+            if member || (ch == 0 && msb == 0 && lsb == 6) {
+                return Some(Vec::new());
+            }
+            Some(Self::plain())
+        }
+
+        fn remove(c: &mut Channel, key: i32) {
+            for i in 0..c.count as usize {
+                if c.notes[i].key as i32 == key {
+                    for k in i + 1..c.count as usize {
+                        c.notes[k - 1] = c.notes[k];
+                    }
+                    c.count -= 1;
+                    return;
+                }
+            }
+        }
+
+        fn each(c: &mut Channel, ch: i32, expr: Expr, value: f32, only_key: i32) -> Vec<InEvent> {
+            let mut out = Vec::new();
+            for i in 0..c.count as usize {
+                let s = &mut c.notes[i];
+                if only_key >= 0 && s.key as i32 != only_key {
+                    continue;
+                }
+                if expr == Expr::Pressure {
+                    s.peak = s.peak.max(value);
+                }
+                out.push(InEvent {
+                    kind: InEventType::Expr,
+                    channel: ch,
+                    key: s.key as i32,
+                    expr,
+                    value,
+                    ..InEvent::default()
+                });
+            }
+            out
+        }
+
+        /// One channel voice message (status + data). An empty result = the message was the zone's
+        /// own configuration, or changed nothing that sounds.
+        pub fn feed(&mut self, bytes: &[u8]) -> Vec<InEvent> {
+            if bytes.len() < 2 || bytes[0] < 0x80 || bytes[0] >= 0xf0 {
+                return Self::plain();
+            }
+            let status = bytes[0] & 0xf0;
+            let ch = (bytes[0] & 0x0f) as usize;
+            let d1 = (bytes[1] & 0x7f) as i32;
+            let d2 = if bytes.len() > 2 { (bytes[2] & 0x7f) as i32 } else { 0 };
+            if !self.zone.on {
+                return Self::plain();
+            }
+            if status == 0xb0 && matches!(d1, 101 | 100 | 6 | 38) {
+                if let Some(events) = self.rpn(ch, d1, d2) {
+                    return events;
+                }
+            }
+            if !self.member(ch as i32) {
+                return Self::plain();
+            }
+            let zone = self.zone;
+            let c = &mut self.channels[ch];
+            match status {
+                0x90 if d2 > 0 => {
+                    Self::remove(c, d1); // (a note struck again without its off)
+                    if c.count as usize == Self::MAX_PER_CHANNEL {
+                        let key = c.notes[0].key as i32;
+                        Self::remove(c, key);
+                    }
+                    let n = Sounding { key: d1 as u8, cents: Self::cents(c, &zone), timbre: c.timbre, peak: c.pressure };
+                    c.notes[c.count as usize] = n;
+                    c.count += 1;
+                    vec![InEvent {
+                        kind: InEventType::NoteOn,
+                        channel: ch as i32,
+                        key: d1,
+                        velocity: d2 as f32 / 127.0,
+                        cents: n.cents,
+                        timbre: n.timbre,
+                        pressure: n.peak,
+                        ..InEvent::default()
+                    }]
+                }
+                0x90 | 0x80 => {
+                    let mut e = InEvent {
+                        kind: InEventType::NoteOff,
+                        channel: ch as i32,
+                        key: d1,
+                        velocity: if status == 0x80 { d2 as f32 / 127.0 } else { 0.0 },
+                        ..InEvent::default()
+                    };
+                    for i in 0..c.count as usize {
+                        if c.notes[i].key as i32 == d1 {
+                            e.cents = c.notes[i].cents;
+                            e.timbre = c.notes[i].timbre;
+                            e.pressure = c.notes[i].peak;
+                        }
+                    }
+                    Self::remove(c, d1);
+                    vec![e]
+                }
+                0xe0 => {
+                    c.bend = (d1 | (d2 << 7)) as u16;
+                    let value = Self::cents(c, &zone);
+                    Self::each(c, ch as i32, Expr::Pitch, value, -1)
+                }
+                0xd0 => {
+                    c.pressure = d1 as f32 / 127.0;
+                    let value = c.pressure;
+                    Self::each(c, ch as i32, Expr::Pressure, value, -1)
+                }
+                0xa0 => {
+                    // (polyphonic key pressure: that key alone)
+                    Self::each(c, ch as i32, Expr::Pressure, d2 as f32 / 127.0, d1)
+                }
+                0xb0 if d1 == 74 => {
+                    c.timbre = mod_x_of_timbre(d2);
+                    let value = c.timbre;
+                    Self::each(c, ch as i32, Expr::Timbre, value, -1)
+                }
+                _ => Self::plain(),
+            }
+        }
+    }
+
+    // ---- output: one member channel per note ----
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Key {
+        channels: [u8; 4],
+        count: i32,
+    }
+
+    /// Notes going out to a hosted plugin: one member channel per note (channel rotation).
+    #[derive(Clone, Debug)]
+    pub struct Allocator {
+        members: i32,
+        counts: [i32; 16],
+        released: [u32; 16],
+        keys: [Key; 128],
+        clock: u32,
+    }
+
+    impl Default for Allocator {
+        fn default() -> Self {
+            Self { members: MAX_MEMBERS, counts: [0; 16], released: [0; 16], keys: [Key::default(); 128], clock: 0 }
+        }
+    }
+
+    impl Allocator {
+        pub fn set_members(&mut self, n: i32) {
+            self.members = n.clamp(1, MAX_MEMBERS);
+        }
+
+        pub fn reset(&mut self) {
+            self.counts = [0; 16];
+            self.released = [0; 16];
+            self.keys = [Key::default(); 128];
+            self.clock = 0;
+        }
+
+        /// The member channel (1 … members, 0-based MIDI channel) the note goes out on: a free one, the
+        /// longest released first; with every channel busy, the one with the fewest notes.
+        pub fn note_on(&mut self, key: i32) -> i32 {
+            let mut best = 1;
+            for ch in 2..=self.members as usize {
+                let a = self.counts[ch];
+                let b = self.counts[best as usize];
+                if a < b || (a == b && self.released[ch] < self.released[best as usize]) {
+                    best = ch as i32;
+                }
+            }
+            self.counts[best as usize] += 1;
+            self.clock = self.clock.wrapping_add(1);
+            self.released[best as usize] = self.clock; // (a busy channel counts as just used)
+            let k = &mut self.keys[key.clamp(0, 127) as usize];
+            if (k.count as usize) < k.channels.len() {
+                k.channels[k.count as usize] = best as u8;
+                k.count += 1;
+            }
+            best
+        }
+
+        /// The channel the key's oldest note went out on (−1 = none sounds): its note off goes there.
+        pub fn note_off(&mut self, key: i32) -> i32 {
+            let k = &mut self.keys[key.clamp(0, 127) as usize];
+            if k.count == 0 {
+                return -1;
+            }
+            let ch = k.channels[0] as i32;
+            for i in 1..k.count as usize {
+                k.channels[i - 1] = k.channels[i];
+            }
+            k.count -= 1;
+            self.counts[ch as usize] = (self.counts[ch as usize] - 1).max(0);
+            self.clock = self.clock.wrapping_add(1);
+            self.released[ch as usize] = self.clock;
+            ch
+        }
+
+        /// The channel of the key's newest sounding note (−1 = none).
+        pub fn channel_of(&self, key: i32) -> i32 {
+            let k = &self.keys[key.clamp(0, 127) as usize];
+            if k.count > 0 { k.channels[k.count as usize - 1] as i32 } else { -1 }
+        }
+
+        pub fn sounding(&self, channel: i32) -> i32 {
+            self.counts[channel.clamp(0, 15) as usize]
+        }
+    }
+
+    /// The messages that tell a plugin about the zone, before its first note: the MPE Configuration
+    /// Message on the master channel, then the per-note bend range (RPN 0) on each member channel.
+    pub fn zone_setup(members: i32, bend_range: i32, mut emit: impl FnMut(i32, i32, i32)) {
+        let members = members.clamp(1, MAX_MEMBERS);
+        let bend_range = bend_range.clamp(1, 96);
+        emit(0xb0, 101, 0);
+        emit(0xb0, 100, 6);
+        emit(0xb0, 6, members);
+        for ch in 1..=members {
+            emit(0xb0 | ch, 101, 0);
+            emit(0xb0 | ch, 100, 0);
+            emit(0xb0 | ch, 6, bend_range);
+            emit(0xb0 | ch, 38, 0);
+        }
+    }
+
+    /// A member channel's MIDI as a note expression for every note on it (CLAP: tuning in
+    /// semitones, brightness 0..1, pressure 0..1).
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct NoteExpression {
+        pub expr: Expr,
+        pub channel: i32,
+        /// Pitch: semitones.
+        pub value: f64,
+    }
+
+    impl Default for Expr {
+        fn default() -> Self {
+            Expr::Pitch
+        }
+    }
+
+    pub fn to_note_expression(bytes: &[u8], bend_range: f32) -> Option<NoteExpression> {
+        if bytes.len() < 2 || bytes[0] & 0x0f == 0 {
+            return None;
+        }
+        let mut out = NoteExpression { channel: (bytes[0] & 0x0f) as i32, ..Default::default() };
+        match bytes[0] & 0xf0 {
+            0xe0 => {
+                if bytes.len() < 3 {
+                    return None;
+                }
+                out.expr = Expr::Pitch;
+                let bend = (bytes[1] & 0x7f) as i32 | ((bytes[2] & 0x7f) as i32) << 7;
+                out.value = bend_cents(bend, bend_range) as f64 / 100.0;
+                Some(out)
+            }
+            0xd0 => {
+                out.expr = Expr::Pressure;
+                out.value = (bytes[1] & 0x7f) as f64 / 127.0;
+                Some(out)
+            }
+            0xb0 => {
+                if bytes.len() < 3 || bytes[1] & 0x7f != 74 {
+                    return None;
+                }
+                out.expr = Expr::Timbre;
+                out.value = (bytes[2] & 0x7f) as f64 / 127.0;
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +1025,230 @@ mod tests {
         let pitch = add_lane_point(&mut p, 2, CL::Pressure, 30.0, 0.75);
         assert!(pitch >= 0);
         assert_eq!(p.notes[2].curves.get().unwrap().value_at(CL::Pressure, 30.0, 0.0), 0.75);
+    }
+
+    fn near(a: f32, b: f32, tolerance: f32) -> bool {
+        (a - b).abs() <= tolerance
+    }
+
+    // tests/Mpe190bbTests.inc: mpe190bb_laws_bend_timbre_pressure
+    #[test]
+    fn mpe_laws_bend_timbre_pressure() {
+        use input::{bend_cents, bend_value, fine_pitch_of_cents, mod_x_of_timbre, mod_y_of_pressure, timbre_of_mod_x};
+        assert_eq!(bend_cents(8192, 48.0), 0.0);
+        assert!(near(bend_cents(16383, 48.0), 4800.0, 0.01) && near(bend_cents(0, 48.0), -4800.0, 0.01));
+        assert!(near(bend_cents(16383, 2.0), 200.0, 0.01));
+        for cents in [-4800.0f32, -1234.0, -50.0, 0.0, 33.0, 700.0, 4800.0] {
+            assert!(near(bend_cents(bend_value(cents, 48.0), 48.0), cents, 0.6)); // (14 bits over 96 semitones: 0.59 c steps)
+        }
+        assert_eq!(bend_value(99999.0, 48.0), 16383);
+        assert_eq!(bend_value(-99999.0, 48.0), 0);
+        assert_eq!(bend_value(f32::NAN, 48.0), 8192);
+        // CC 74: 64 is the centre = Mod X 0.5 (a note nobody touched keeps the piano roll's default)
+        assert_eq!(mod_x_of_timbre(64), 0.5);
+        assert_eq!(mod_x_of_timbre(0), 0.0);
+        assert_eq!(mod_x_of_timbre(127), 1.0);
+        for cc in 0..128 {
+            assert_eq!(timbre_of_mod_x(mod_x_of_timbre(cc)), cc);
+        }
+        assert_eq!(timbre_of_mod_x(0.5), 64);
+        // pressure: none = Mod Y 0.5 (the default), full = 1; Mod Y under 0.5 sends none
+        assert_eq!(mod_y_of_pressure(0.0), 0.5);
+        assert_eq!(mod_y_of_pressure(1.0), 1.0);
+        assert_eq!(pressure_of_mod_y(0.5), 0.0);
+        assert_eq!(pressure_of_mod_y(0.2), 0.0);
+        assert!(near(pressure_of_mod_y(mod_y_of_pressure(0.37)), 0.37, 1.0e-6));
+        assert_eq!(fine_pitch_of_cents(700.0), 120.0);
+        assert_eq!(fine_pitch_of_cents(-700.0), -120.0);
+        assert_eq!(fine_pitch_of_cents(35.0), 35.0);
+    }
+
+    fn feed(inp: &mut input::Input, bytes: &[u8]) -> Vec<input::InEvent> {
+        inp.feed(bytes)
+    }
+
+    // tests/Mpe190bbTests.inc: mpe190bb_input_decodes_a_member_channels_notes
+    #[test]
+    fn mpe_input_decodes_a_member_channels_notes() {
+        use input::{Expr, InEventType};
+        let mut inp = input::Input::default();
+        // off: every message is an ordinary one
+        assert_eq!(feed(&mut inp, &[0x91, 60, 100])[0].kind, InEventType::Plain);
+        inp.set_zone(input::Zone { on: true, members: 15, bend_range: 48.0 });
+
+        // channel 2: the bend and the timbre come before the note on (as the specification asks), then the note
+        assert!(feed(&mut inp, &[0xe1, 0x00, 0x50]).is_empty()); // 10240: +2048 of 8191 -> +1200.1 cents; nothing sounds yet
+        assert!(feed(&mut inp, &[0xb1, 74, 127]).is_empty());
+        let on = feed(&mut inp, &[0x91, 60, 100]);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].kind, InEventType::NoteOn);
+        assert_eq!((on[0].key, on[0].channel), (60, 1));
+        assert!(near(on[0].velocity, 100.0 / 127.0, 1e-6) && near(on[0].cents, 1200.15, 0.1));
+        assert_eq!((on[0].timbre, on[0].pressure), (1.0, 0.0));
+
+        // channel 3: another note with nothing sent before it: centre values
+        let on = feed(&mut inp, &[0x92, 64, 80]);
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].kind, InEventType::NoteOn);
+        assert_eq!(on[0].cents, 0.0);
+        assert_eq!(on[0].timbre, 0.5);
+
+        // channel 2's pressure and bend move its note only
+        let x = feed(&mut inp, &[0xd1, 96]);
+        assert_eq!(x.len(), 1);
+        assert_eq!((x[0].kind, x[0].expr, x[0].key), (InEventType::Expr, Expr::Pressure, 60));
+        assert!(near(x[0].value, 96.0 / 127.0, 1e-6));
+        feed(&mut inp, &[0xd1, 40]); // (the pressure falls again: the peak stays for the note's Mod Y)
+        let x = feed(&mut inp, &[0xe1, 0x00, 0x30]); // 6144: −2048 / 8192 → −1200 cents
+        assert_eq!(x.len(), 1);
+        assert_eq!((x[0].expr, x[0].key), (Expr::Pitch, 60));
+        assert!(near(x[0].value, -1200.0, 0.1));
+        let x = feed(&mut inp, &[0xb2, 74, 0]);
+        assert_eq!(x.len(), 1);
+        assert_eq!((x[0].expr, x[0].key, x[0].value), (Expr::Timbre, 64, 0.0));
+
+        // the master channel and other controllers are ordinary messages
+        assert_eq!(feed(&mut inp, &[0xe0, 0x00, 0x60])[0].kind, InEventType::Plain);
+        assert_eq!(feed(&mut inp, &[0x90, 48, 90])[0].kind, InEventType::Plain);
+        assert_eq!(feed(&mut inp, &[0xb1, 1, 50])[0].kind, InEventType::Plain);
+        assert_eq!(feed(&mut inp, &[0xb1, 64, 127])[0].kind, InEventType::Plain);
+
+        // the note off carries what the note started with and its peak pressure
+        let off = feed(&mut inp, &[0x81, 60, 64]);
+        assert_eq!(off.len(), 1);
+        assert_eq!((off[0].kind, off[0].key), (InEventType::NoteOff, 60));
+        assert!(near(off[0].cents, 1200.15, 0.1) && off[0].timbre == 1.0 && near(off[0].pressure, 96.0 / 127.0, 1e-6));
+        assert!(near(off[0].velocity, 64.0 / 127.0, 1e-6));
+        let off = feed(&mut inp, &[0x92, 64, 0]); // (a note on with velocity 0 is a note off)
+        assert_eq!(off.len(), 1);
+        assert_eq!((off[0].kind, off[0].key, off[0].timbre), (InEventType::NoteOff, 64, 0.5));
+        assert!(feed(&mut inp, &[0xd1, 100]).is_empty()); // nothing sounds on the channel any more
+
+        // two notes on one channel share its bend; polyphonic key pressure is one key's
+        feed(&mut inp, &[0xe4, 0x00, 0x40]);
+        feed(&mut inp, &[0x94, 50, 100]);
+        feed(&mut inp, &[0x94, 53, 100]);
+        let x = feed(&mut inp, &[0xe4, 0x7f, 0x7f]);
+        assert_eq!(x.len(), 2);
+        assert_eq!((x[0].key, x[1].key), (50, 53));
+        assert!(near(x[1].value, 4800.0, 0.1));
+        let x = feed(&mut inp, &[0xa4, 53, 127]);
+        assert_eq!(x.len(), 1);
+        assert_eq!((x[0].key, x[0].expr, x[0].value), (53, Expr::Pressure, 1.0));
+        assert_eq!(feed(&mut inp, &[0x84, 50, 0])[0].pressure, 0.0);
+        assert_eq!(feed(&mut inp, &[0x84, 53, 0])[0].pressure, 1.0);
+    }
+
+    // tests/Mpe190bbTests.inc: mpe190bb_input_follows_the_zone_configuration
+    #[test]
+    fn mpe_input_follows_the_zone_configuration() {
+        let mut inp = input::Input::default();
+        inp.set_zone(input::Zone { on: true, members: 15, bend_range: 48.0 });
+        // the per-note bend range (RPN 0 on a member channel): 24 semitones
+        assert!(feed(&mut inp, &[0xb1, 101, 0]).is_empty());
+        assert!(feed(&mut inp, &[0xb1, 100, 0]).is_empty());
+        assert!(feed(&mut inp, &[0xb1, 6, 24]).is_empty());
+        assert!(feed(&mut inp, &[0xb1, 38, 0]).is_empty());
+        assert_eq!(inp.current_zone().bend_range, 24.0);
+        feed(&mut inp, &[0xe3, 0x7f, 0x7f]);
+        assert!(near(feed(&mut inp, &[0x93, 60, 100])[0].cents, 2400.0, 0.1));
+        // the MPE Configuration Message on the master channel: 3 member channels (2 … 4)
+        feed(&mut inp, &[0xb0, 101, 0]);
+        assert!(feed(&mut inp, &[0xb0, 100, 6]).is_empty());
+        assert!(feed(&mut inp, &[0xb0, 6, 3]).is_empty());
+        assert_eq!(inp.current_zone().members, 3);
+        assert_eq!(feed(&mut inp, &[0x93, 62, 100])[0].kind, input::InEventType::NoteOn);
+        assert_eq!(feed(&mut inp, &[0x94, 62, 100])[0].kind, input::InEventType::Plain); // channel 5 is outside the zone now
+        assert_eq!(feed(&mut inp, &[0xe4, 0, 0])[0].kind, input::InEventType::Plain);
+        // the settings clamp
+        inp.set_zone(input::Zone { on: true, members: 40, bend_range: 500.0 });
+        assert_eq!(inp.current_zone().members, 15);
+        assert_eq!(inp.current_zone().bend_range, 96.0);
+        // malformed input never reads past what it was given
+        let e = feed(&mut inp, &[0x91]);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].kind, input::InEventType::Plain);
+        let e = feed(&mut inp, &[0xf8]);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].kind, input::InEventType::Plain);
+    }
+
+    // tests/Mpe190bbTests.inc: mpe190bb_allocator_gives_each_note_its_channel
+    #[test]
+    fn mpe_allocator_gives_each_note_its_channel() {
+        use std::collections::BTreeSet;
+        let mut a = input::Allocator::default();
+        let mut used = BTreeSet::new();
+        for k in 0..15 {
+            used.insert(a.note_on(40 + k));
+        }
+        assert_eq!(used.len(), 15);
+        assert_eq!(*used.iter().next().unwrap(), 1);
+        assert_eq!(*used.iter().next_back().unwrap(), 15); // never the master channel (0)
+        let shared = a.note_on(70); // a 16th note shares a channel
+        assert!((1..=15).contains(&shared));
+        assert_eq!(a.sounding(shared), 2);
+        assert_eq!(a.note_off(70), shared);
+        assert_eq!(a.sounding(shared), 1);
+        // a note off goes to the channel its note on took; the channel released longest ago is taken first
+        let c45 = a.channel_of(45);
+        let c41 = a.channel_of(41);
+        assert_eq!(a.note_off(45), c45);
+        assert_eq!(a.note_off(41), c41);
+        assert_eq!(a.channel_of(45), -1);
+        assert_eq!(a.note_off(45), -1);
+        assert_eq!(a.note_on(80), c45);
+        assert_eq!(a.note_on(81), c41);
+        // the same key twice: two channels, released oldest first
+        a.reset();
+        let first = a.note_on(60);
+        let second = a.note_on(60);
+        assert!(first != second);
+        assert_eq!(a.channel_of(60), second);
+        assert_eq!(a.note_off(60), first);
+        assert_eq!(a.note_off(60), second);
+        a.set_members(2);
+        a.reset();
+        assert_eq!(a.note_on(1), 1);
+        assert_eq!(a.note_on(2), 2);
+        assert_eq!(a.note_on(3), 1);
+    }
+
+    // tests/Mpe190bbTests.inc: mpe190bb_member_channel_messages_as_note_expressions
+    #[test]
+    fn mpe_member_channel_messages_as_note_expressions() {
+        use input::{to_note_expression, Expr};
+        let bend = [0xe2u8, 0x7f, 0x7f];
+        let timbre = [0xb3u8, 74, 127];
+        let pressure = [0xd4u8, 64];
+        let x = to_note_expression(&bend, 48.0).unwrap();
+        assert_eq!((x.expr, x.channel), (Expr::Pitch, 2));
+        assert!((x.value - 48.0).abs() < 1.0e-3);
+        let x = to_note_expression(&timbre, 48.0).unwrap();
+        assert_eq!((x.expr, x.channel, x.value), (Expr::Timbre, 3, 1.0));
+        let x = to_note_expression(&pressure, 48.0).unwrap();
+        assert_eq!((x.expr, x.channel), (Expr::Pressure, 4));
+        assert!((x.value - 64.0 / 127.0).abs() < 1.0e-9);
+        // the master channel's and everything else stay MIDI
+        assert!(to_note_expression(&[0xe0, 0, 0x40], 48.0).is_none());
+        assert!(to_note_expression(&[0xb2, 1, 5], 48.0).is_none());
+        assert!(to_note_expression(&[0x92, 60, 100], 48.0).is_none());
+        // the zone's setup: the configuration message, then the bend range on each member channel
+        let mut sent: Vec<[i32; 3]> = Vec::new();
+        input::zone_setup(15, 48, |s, a, b| sent.push([s, a, b]));
+        assert_eq!(sent.len(), 3 + 15 * 4);
+        assert_eq!(sent[0], [0xb0, 101, 0]);
+        assert_eq!(sent[1], [0xb0, 100, 6]);
+        assert_eq!(sent[2], [0xb0, 6, 15]);
+        assert_eq!(sent[5], [0xb1, 6, 48]);
+        assert_eq!(*sent.last().unwrap(), [0xbf, 38, 0]);
+        // … which an MPE input reads back
+        let mut inp = input::Input::default();
+        inp.set_zone(input::Zone { on: true, members: 4, bend_range: 12.0 });
+        for m in &sent {
+            feed(&mut inp, &[m[0] as u8, m[1] as u8, m[2] as u8]);
+        }
+        assert_eq!(inp.current_zone().members, 15);
+        assert_eq!(inp.current_zone().bend_range, 48.0);
     }
 }

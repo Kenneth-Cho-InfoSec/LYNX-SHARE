@@ -91,12 +91,14 @@ pub fn aspect_bounds(page: (i32, i32), bounds: Rect, border: (i32, i32), limits:
     let new_h = (page.1 as f64 * factor).round() as i32 + border.1;
     let mut out = bounds;
     if edges.left {
-        out.x = bounds.x + bounds.w - new_w;
+        out.x = bounds.x + bounds.w - new_w; // (setLeft: the right edge stays, the width shrinks)
+        out.w = new_w;
     } else {
         out.w = new_w;
     }
     if edges.top {
-        out.y = bounds.y + bounds.h - new_h;
+        out.y = bounds.y + bounds.h - new_h; // (setTop: the bottom edge stays)
+        out.h = new_h;
     } else {
         out.h = new_h;
     }
@@ -436,6 +438,26 @@ mod tests {
         // no edge means no aspect work at all
         assert!(!Edges::default().any());
         assert!(Edges { bottom: true, ..Edges::default() }.any());
+    }
+
+    #[test]
+    fn aspect_bounds_from_the_left_and_top_keep_the_far_edge() {
+        // JUCE's bounds.setLeft() / setTop(): the opposite edge stays, so the width / height becomes the
+        // constrained one (PageAspectConstrainer::checkBounds).
+        let page = (100, 50);
+        let limits = Rect::new(0, 0, 2000, 2000);
+        let out = aspect_bounds(page, Rect::new(100, 100, 400, 125), (0, 0), limits, Edges { left: true, ..Edges::default() });
+        assert_eq!((out.x, out.w), (180, 320)); // 400 % maximum: right edge 500 kept
+        assert_eq!(out.x + out.w, 500);
+        let out = aspect_bounds(page, Rect::new(100, 100, 250, 300), (0, 0), limits, Edges { top: true, ..Edges::default() });
+        assert_eq!((out.y, out.h), (240, 160)); // bottom edge 400 kept
+        assert_eq!(out.y + out.h, 400);
+        // the border is outside the page: a right drag of 250 x 125 with a 20 x 10 border is already exact
+        let out = aspect_bounds(page, Rect::new(0, 0, 250, 125), (20, 10), limits, Edges { right: true, ..Edges::default() });
+        assert_eq!((out.w, out.h), (250, 125));
+        // both axes: the larger factor wins, then the maximum clamps
+        let out = aspect_bounds(page, Rect::new(0, 0, 400, 125), (0, 0), limits, Edges { right: true, bottom: true, ..Edges::default() });
+        assert_eq!((out.w, out.h), (320, 160));
     }
 
     #[test]

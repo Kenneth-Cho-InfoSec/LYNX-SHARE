@@ -3,8 +3,9 @@
 //! proxy reads the result back. Each half is unit-tested in `lynx-bridge`; this is the whole loop.
 
 use lynx_bridge::audio::{self, AudioBuffer, SandboxPlugin, TimedParam};
+use lynx_bridge::editor::{EditorHost as _, EditorWidget, FakeEditorHost};
 use lynx_bridge::message::Message;
-use lynx_bridge::remote::{EditorCommand, RemoteEditorState, RemotePlugin, buses_for};
+use lynx_bridge::remote::{EditorCommand, RemoteEditorState, RemotePlugin, buses_for, hide_editor_message, show_editor_message};
 use lynx_bridge::shared::{Midi, Param, ParamQueue, PositionInfo, SharedBlock};
 
 fn opened() -> Message {
@@ -139,6 +140,64 @@ fn a_missed_block_clears_the_proxy_buffers() {
 }
 
 #[test]
+fn a_block_filters_bad_midi_and_out_of_range_timed_changes() {
+    let remote = RemotePlugin::new(&opened(), false, "");
+    let mut shared = Box::new(SharedBlock::new());
+    let mut data = vec![vec![1.0f32; 4], vec![2.0f32; 4], vec![3.0f32; 4]];
+    let mut audio = AudioBuffer::from_rows(rows(&mut data), 4);
+    let mut midi = vec![
+        Midi { offset: 0, size: 0, bytes: [0x90, 60, 100] }, // no status byte: dropped
+        Midi { offset: 0, size: 4, bytes: [0x90, 60, 100] }, // too long: dropped
+        Midi { offset: 9, size: 2, bytes: [0xB0, 7, 100] },
+    ];
+    let timed = [
+        TimedParam { index: 0, value: 0.125, offset: -1 }, // before the block: dropped
+        TimedParam { index: 0, value: 0.25, offset: 1 },
+        TimedParam { index: 0, value: 0.5, offset: 4 }, // past the last frame: dropped
+    ];
+    let mut child = FakePlugin { gain: 1.0, ..Default::default() };
+    let ran = remote.process_block(&mut shared, &mut audio, &mut midi, &timed, None, false, |shared, _| {
+        assert_eq!(shared.midi_count, 1);
+        assert_eq!(shared.timed_count, 1);
+        assert_eq!(shared.timed_offsets[0], 1);
+        assert_eq!(shared.timed[0].value, 0.25);
+        audio::process_block(shared, &mut child, 48_000.0, 4096, 2, &ParamQueue::default(), false);
+        true
+    });
+    assert!(ran);
+    // the proxy copies back every channel it sent: the child slot processed two, so the third
+    // keeps what the parent put there (the C++ only zeroes a channel past shared->channels)
+    assert_eq!(audio.channel(2), &[3.0; 4]);
+    // an in-range timed change updates the parameter the parent shows
+    assert_eq!(remote.parameter(0).unwrap().value(), 0.25);
+}
+
+#[test]
+fn the_state_handoff_keeps_the_last_state_across_a_timeout() {
+    let remote = RemotePlugin::new(&opened(), false, "");
+    let mut asked: Vec<(String, Option<String>, std::time::Duration)> = Vec::new();
+    remote.set_state(b"first", |message, timeout| {
+        asked.push((message.kind.clone(), message.get_str("state").map(str::to_owned), timeout));
+        Some(Message::new("ok"))
+    });
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "setState");
+    assert_eq!(asked[0].1.as_deref(), Some(lynx_bridge::base64::encode(b"first").as_str()));
+    assert_eq!(asked[0].2, std::time::Duration::from_millis(10_000));
+
+    // a timed-out getState keeps the last state (the C++ keeps lastState)
+    assert_eq!(remote.get_state(|message, timeout| {
+        asked.push((message.kind.clone(), None, timeout));
+        None
+    }), b"first");
+    // a reply without a state property also keeps it
+    assert_eq!(remote.get_state(|_, _| Some(Message::new("state"))), b"first");
+    // a valid reply replaces it, and is decoded from base64
+    assert_eq!(remote.get_state(|_, _| Some(Message::new("state").with("state", lynx_bridge::base64::encode(b"second")))), b"second");
+    assert_eq!(asked[1].0, "getState");
+}
+
+#[test]
 fn the_editor_state_machine_follows_the_stand_in() {
     let mut editor = RemoteEditorState::default();
     assert_eq!(editor.follow(true, false, 42), Some(EditorCommand::Show { owner: 42 }));
@@ -147,6 +206,44 @@ fn the_editor_state_machine_follows_the_stand_in() {
     assert_eq!(editor.follow(true, false, 42), Some(EditorCommand::Show { owner: 42 }));
     assert_eq!(editor.follow(false, false, 42), Some(EditorCommand::Hide)); // the stand-in left the screen
     assert!(!editor.shown());
+}
+
+#[test]
+fn the_editor_show_hide_round_trip_applies_the_flags_and_hides_on_close() {
+    // the messages the proxy sends carry the wrapper's GUI flags
+    let show = show_editor_message(77, false, true);
+    assert_eq!(show.kind, "showEditor");
+    assert_eq!(show.get_int("owner"), Some(77));
+    assert_eq!(show.get_bool("dpiAware"), Some(false));
+    assert_eq!(show.get_bool("scaleDims"), Some(true));
+    assert_eq!(hide_editor_message().kind, "hideEditor");
+
+    // the widget's window behind the fake platform host
+    let mut host = FakeEditorHost::working();
+    let mut widget = EditorWidget::default();
+    assert!(widget.show(&mut host, "Synth", (400, 300), 77, false, true));
+    assert!(widget.created && widget.visible);
+    assert_eq!(widget.owner, Some(77));
+    assert!(!widget.dpi_aware && widget.scale_dimensions);
+    assert!(host.window_visible());
+    assert_eq!(host.window_title(), "Synth");
+    assert_eq!(host.window_size(), (400, 300));
+
+    // hideEditor hides it; the window is kept for the next show
+    widget.hide(&mut host);
+    assert!(!widget.visible && !host.window_visible());
+    assert!(widget.created);
+    assert!(widget.show(&mut host, "Synth", (400, 300), 77, true, false));
+    assert!(widget.dpi_aware && !widget.scale_dimensions);
+
+    // the window's close button only hides it, as SandboxWindow::closeButtonPressed
+    widget.close_button_pressed(&mut host);
+    assert!(!widget.visible && !host.window_visible());
+    assert!(widget.created);
+
+    // the plugin going destroys it
+    widget.close(&mut host);
+    assert!(!widget.created);
 }
 
 #[test]

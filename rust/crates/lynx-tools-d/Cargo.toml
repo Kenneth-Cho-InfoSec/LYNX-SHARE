@@ -4,10 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+# No doc examples in this crate; the rustdoc harness also cannot link the
+# workspace's unified dependency rlibs reliably, so its empty doctest pass is skipped.
+doctest = false
+
 [dependencies]
 lynx-dsp-b = { workspace = true }
 lynx-dsp-e = { workspace = true }
 lynx-editors = { workspace = true }
 lynx-engine = { workspace = true }
+lynx-engine-g = { workspace = true }
+lynx-ui-e = { workspace = true }
 lynx-ui-k = { workspace = true }
 lynx-xmp = { workspace = true }

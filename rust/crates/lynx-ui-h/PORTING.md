@@ -142,14 +142,15 @@ The next pure-logic gaps of the three big ChannelSettings.cpp members:
   names, the stepper's texts (unit text first, oversampling orders, "... note", Transistor Bass's program /
   sequence / patch numbers), a stepper drag's units, the DrumSynth patch / send / morph texts and a Drumaxx
   pad's key name.
-- `settings_panel`: the page's scale and centring in FL's form units, the waveform's loop lines as fractions
-  of the shown sample, the scroll bar's view, a translated File caption's extra width, the Sampler window's
-  title, the Sample history menu, and the waveform menu's plan (FL's order and groups, each item's enabled /
-  checked state and action, Get properties only where the system has it).
+- `settings_panel`: the page's scale and centring in FL's form units, a knob with its caption (`place`), the
+  waveform's loop lines as fractions of the shown sample, the scroll bar's view, a translated File caption's
+  extra width, the Sampler window's title, the Sample history menu, and the waveform menu's plan (FL's order
+  and groups, each item's enabled / checked state and action, Get properties only where the system has it).
 - `preset_bar`: whether the bar shows, the list's FL / bank / user composition, stepping that passes over
   unreadable presets, keeping a user preset selected by path after a disk refresh, relisting after a save or
-  delete, the Save dialog's default name, and the preset menu plan (folder submenus in first-appearance
-  order, the root's items flat, the empty-list message, the user section, Save, Delete and Show folder).
+  delete, the Save dialog's default name, the preset menu plan (folder submenus in first-appearance
+  order, the root's items flat, the empty-list message, the user section, Save, Delete and Show folder),
+  and the mouse-release decision (the pressed part only, undragged and armed).
 
 ## Fifth batch
 
@@ -171,7 +172,7 @@ The next pure-logic gaps of the three big ChannelSettings.cpp members:
 
 ## Tests
 
-- `cargo test -p lynx-ui-h`: 196 passed.
+- `cargo test -p lynx-ui-h`: 209 passed.
 - The tests are unit tests next to each module, written from the C++ behaviour (FL's laws and the notes in the
   source).
 - Matching `tests/*Tests.inc`: `PatternBlocks170fTests.inc` is already ported with `lynx-platform`'s

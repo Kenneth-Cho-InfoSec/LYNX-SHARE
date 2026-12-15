@@ -669,4 +669,31 @@ mod tests {
         assert_eq!(with_fl_detached(FL_DETACHED_FLAG, false), 0);
         assert!(fl_trial_saved(FL_TRIAL_SAVED_FLAG));
     }
+
+    // Derived from FlWrapper.cpp: VST2 version/size/count checks and VST3 slot matching.
+    #[test]
+    fn wrapper_state_edges() {
+        let mut out = FlVst2State::default();
+        let good = write_fl_vst2_state(&FlVst2State::default());
+        assert!(parse_fl_vst2_state(&good, &mut out));
+        for version in [0i32, 1, 123456, -10] {
+            let mut b = good.clone();
+            b[0..4].copy_from_slice(&version.to_le_bytes());
+            assert!(!parse_fl_vst2_state(&b, &mut out), "version {version}");
+        }
+        assert!(!parse_fl_vst2_state(&good[..2], &mut out));
+        let chunked = write_fl_vst2_state(&FlVst2State { chunk: vec![1, 2, 3], ..Default::default() });
+        assert!(!parse_fl_vst2_state(&chunked[..chunked.len() - 1], &mut out)); // chunk past the end
+        let mut b = good.clone();
+        b[21..25].copy_from_slice(&(-1i32).to_le_bytes()); // parameter count
+        assert!(!parse_fl_vst2_state(&b, &mut out));
+        b[21..25].copy_from_slice(&1000i32.to_le_bytes());
+        assert!(!parse_fl_vst2_state(&b, &mut out));
+
+        assert_eq!(fl_vst3_slot_positions(&[5, 5], &[5]), vec![0, -1]); // one slot per parameter
+        assert_eq!(fl_vst3_slot_positions(&[], &[3, 4]), vec![0, 1]);
+        let (mut component, mut controller) = (vec![9], vec![9]);
+        assert!(!split_fl_vst3_state(&1u32.to_le_bytes(), &mut component, &mut controller));
+        assert!(component.is_empty() && controller.is_empty());
+    }
 }

@@ -2,7 +2,10 @@
 //! which files the Browser lists, a row's icon and hint, the Current-project sections and the
 //! top-level folders' colours. JUCE drawing stays in the host.
 
+use std::collections::BTreeSet;
+
 use lynx_core::samplefiles::is_sample_extension;
+use lynx_ui_b::browser::view::{listed, type_chosen, ContentFilter};
 
 /// Extensions the ALL tab's file listing takes besides audio (`isListed` in the C++).
 const LISTED_EXTENSIONS: &[&str] =
@@ -29,6 +32,12 @@ pub fn is_audio(file_name: &str) -> bool {
 /// opens (`isListed` in the C++).
 pub fn is_listed(file_name: &str) -> bool {
     is_audio(file_name) || has_extension(file_name, LISTED_EXTENSIONS)
+}
+
+/// `BrowserComponent::lists`: a file the tab's / Live entry's filter lists and the user's
+/// chosen file types keep; folders are always listed.
+pub fn lists(file_name: &str, is_directory: bool, filter: ContentFilter, types: &BTreeSet<String>) -> bool {
+    is_directory || (listed(file_name, filter) && type_chosen(file_name, types))
 }
 
 /// The row / entry icon (`Icon` in the C++), by name.
@@ -241,6 +250,25 @@ mod tests {
         // the extension is the last dot's, any case
         assert!(is_listed("kick.WAV"));
         assert!(!is_listed("wav.txt"));
+    }
+
+    /// `BrowserComponent::lists` over `tests/Browser190vhTests.inc`'s single extension list:
+    /// the filter and the chosen types both apply, a folder always passes.
+    #[test]
+    fn browser190vh_lists_applies_the_filter_and_the_chosen_types() {
+        let none = BTreeSet::new();
+        assert!(lists("kick.m4a", false, ContentFilter::Audio, &none));
+        assert!(lists("kick.AAC", false, ContentFilter::All, &none));
+        assert!(!lists("notes.txt", false, ContentFilter::All, &none));
+        assert!(!lists("song.flp", false, ContentFilter::Audio, &none));
+        assert!(lists("song.flp", false, ContentFilter::Projects, &none));
+        // a chosen type list drops the rest (none chosen = every type)
+        let wav: BTreeSet<String> = ["wav".to_string()].into();
+        assert!(lists("kick.wav", false, ContentFilter::Audio, &wav));
+        assert!(!lists("kick.m4a", false, ContentFilter::Audio, &wav));
+        // folders stay, whatever their name and the filters say
+        assert!(lists("Drums", true, ContentFilter::Projects, &wav));
+        assert!(lists("notes.txt", true, ContentFilter::Audio, &wav));
     }
 
     #[test]

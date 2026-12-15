@@ -5,7 +5,7 @@
 //! Ordinary-save rounding is not offered here: remote snapshots are always exact.
 
 use lynx_core::adr::{AdrCue, AdrSession, AdrTake, Status as AdrStatus};
-use lynx_core::song::automation::{Automation, AutomationLink, AutomationPoint, AutomationTarget, AutomationTargetKind, PatternEvents};
+use lynx_core::song::automation::{Automation, AutomationLink, AutomationLfo, AutomationPoint, AutomationTarget, AutomationTargetKind, PatternEvents};
 use lynx_core::song::channel::{AraDocumentArchive, ChannelDef, InstrumentKind, PluginRef, SamplerSettings, SampleZone, SynthSettings};
 use lynx_core::song::clip::{Clip, ClipKind};
 use lynx_core::song::links::{
@@ -444,6 +444,9 @@ fn sampler_to_json(s: &SamplerSettings) -> Json {
         ("pitchEnv", envelope_to_json(&s.pitch_env)),
         ("lfo", lfos_to_json(&s.lfo)),
     ];
+    if s.clip_note_legacy {
+        o.push(("clipNoteLegacy", flag(true)));
+    }
     if !s.warp.is_empty() {
         let mut points = Vec::new();
         for p in &s.warp {
@@ -485,6 +488,7 @@ fn sampler_from_json(v: &Json, s: &mut SamplerSettings) {
     s.slices_to_end = as_bool(get(v, "slicesToEnd"), s.slices_to_end);
     s.slices_cut_at_end = as_bool(get(v, "slicesCutAtEnd"), s.slices_cut_at_end);
     s.use_loop_points = as_bool(get(v, "useLoopPoints"), s.use_loop_points);
+    s.clip_note_legacy = as_bool(get(v, "clipNoteLegacy"), s.clip_note_legacy);
     s.filter_env = envelope_from_json(get(v, "filterEnv"), 10.0);
     s.pitch_env = envelope_from_json(get(v, "pitchEnv"), 48.0);
     lfos_from_json(get(v, "lfo"), &mut s.lfo);
@@ -560,6 +564,10 @@ fn synth_to_json(s: &SynthSettings) -> Json {
         ("fm", number(s.fm as f64)),
         ("fmDecay", number(s.fm_decay as f64)),
         ("fmSustain", number(s.fm_sustain as f64)),
+        ("spectrum", floats_to_json(&s.spectrum)),
+        ("spectrumPhase", floats_to_json(&s.spectrum_phase)),
+        ("spectrumDecay", floats_to_json(&s.spectrum_decay)),
+        ("spectrumTarget", floats_to_json(&s.spectrum_target)),
     ])
 }
 
@@ -603,6 +611,10 @@ fn synth_from_json(v: &Json, s: &mut SynthSettings) {
     s.fm = as_f64(get(v, "fm"), s.fm as f64) as f32;
     s.fm_decay = as_f64(get(v, "fmDecay"), s.fm_decay as f64) as f32;
     s.fm_sustain = as_f64(get(v, "fmSustain"), s.fm_sustain as f64) as f32;
+    read_floats(get(v, "spectrum"), &mut s.spectrum);
+    read_floats(get(v, "spectrumPhase"), &mut s.spectrum_phase);
+    read_floats(get(v, "spectrumDecay"), &mut s.spectrum_decay);
+    read_floats(get(v, "spectrumTarget"), &mut s.spectrum_target);
 }
 
 // --- effects --------------------------------------------------------------------------------------
@@ -913,6 +925,34 @@ fn automation_to_json(a: &Automation) -> Json {
     if a.muted {
         o.push(("muted", flag(true)));
     }
+    if !a.lfo.is_default() {
+        let amp: Vec<Json> = a.lfo.amp.iter().map(curve_point_to_json).collect();
+        o.push((
+            "lfo",
+            arr(vec![
+                flag(a.lfo.on),
+                integer(a.lfo.level as i64),
+                flag(a.lfo.add),
+                integer(a.lfo.flags as i64),
+                integer(a.lfo.speed as i64),
+                integer(a.lfo.tension as i64),
+                integer(a.lfo.skew as i64),
+                integer(a.lfo.pulse_width as i64),
+                integer(a.lfo.phase as i64),
+                number(a.lfo.range as f64),
+                arr(amp),
+            ]),
+        ));
+        if a.lfo.fl.present {
+            let mut fl = vec![integer(a.lfo.fl.main_flags as i64), integer(a.lfo.fl.main_enabled as i64)];
+            fl.extend(a.lfo.fl.main_loop.iter().map(|v| integer(*v as i64)));
+            fl.extend(a.lfo.fl.adsr.iter().map(|v| integer(*v as i64)));
+            fl.extend(a.lfo.fl.lfo_loop.iter().map(|v| integer(*v as i64)));
+            let raw = if a.lfo.amp == a.lfo.fl.raw_amp { base64_encode(&a.lfo.fl.raw_points) } else { String::new() };
+            fl.push(text(&raw));
+            o.push(("lfoFl", arr(fl)));
+        }
+    }
     obj(o)
 }
 
@@ -920,6 +960,7 @@ fn automation_from_json(v: &Json) -> Automation {
     let mut a = Automation::default();
     a.name = as_str(get(v, "name"));
     a.target = target_from_json(get(v, "target"));
+    a.uid = uid_from_json(get(v, "uid"));
     if let Some(Json::Array(points)) = get(v, "points") {
         for p in points {
             let Json::Array(values) = p else { continue };
@@ -957,7 +998,7 @@ fn automation_from_json(v: &Json) -> Automation {
         }
     }
     a.tempo_markers = as_bool(get(v, "tempoMarkers"), false);
-    a.colour = 0xFF00_0000 | (as_i64(get(v, "colour"), 0) as u32 & 0xFFFFFF);
+    a.colour = as_i64(get(v, "colour"), 0) as u32;
     a.rack_slot = as_i64(get(v, "rackSlot"), -1) as i32;
     if let Some(Json::Array(r)) = get(v, "range") {
         if r.len() == 4 {
@@ -968,6 +1009,49 @@ fn automation_from_json(v: &Json) -> Automation {
         }
     }
     a.muted = as_bool(get(v, "muted"), false);
+    if let Json::Array(l) = get(v, "lfo").cloned().unwrap_or(Json::Null) {
+        if l.len() >= 11 {
+            let mut lfo = AutomationLfo::default();
+            lfo.on = l[0].loose_bool();
+            lfo.level = clamp(l[1].loose_f64(), -128.0, 128.0) as i32;
+            lfo.add = l[2].loose_bool();
+            lfo.flags = l[3].loose_f64() as i32;
+            lfo.speed = clamp(l[4].loose_f64(), 512.0, 65536.0) as i32;
+            lfo.tension = clamp(l[5].loose_f64(), -128.0, 128.0) as i32;
+            lfo.skew = clamp(l[6].loose_f64(), -128.0, 128.0) as i32;
+            lfo.pulse_width = clamp(l[7].loose_f64(), -112.0, 112.0) as i32;
+            lfo.phase = l[8].loose_f64() as i64 as u32;
+            lfo.range = clamp(l[9].loose_f64(), 0.0, 1.0) as f32;
+            lfo.amp = list(Some(&l[10])).iter().filter_map(curve_point_from_json).collect();
+            if lfo.amp.is_empty() {
+                lfo.amp.push(AutomationPoint { tick: 0, value: 1.0, tension: 0.0, mode: 0 });
+            }
+            if let Json::Array(f) = get(v, "lfoFl").cloned().unwrap_or(Json::Null) {
+                if f.len() >= 13 {
+                    lfo.fl.present = true;
+                    lfo.fl.main_flags = f[0].loose_f64() as i32;
+                    lfo.fl.main_enabled = f[1].loose_f64() as i32;
+                    for k in 0..3 {
+                        lfo.fl.main_loop[k] = f[2 + k].loose_f64() as i32;
+                    }
+                    for k in 0..4 {
+                        lfo.fl.adsr[k] = f[5 + k].loose_f64() as i32;
+                    }
+                    for k in 0..3 {
+                        lfo.fl.lfo_loop[k] = f[9 + k].loose_f64() as i32;
+                    }
+                    let raw = f[12].loose_str();
+                    if !raw.is_empty() {
+                        if let Some(points) = base64_decode(&raw) {
+                            lfo.fl.raw_points = points;
+                            lfo.fl.raw_amp = lfo.amp.clone();
+                        }
+                    }
+                }
+            }
+            a.lfo = lfo;
+        }
+    }
     a
 }
 
@@ -3175,6 +3259,8 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     if stamp_version {
         root.push(("savedBy", text(SAVED_BY)));
     }
+    // Audio clip channels without "clipNoteLegacy" play notes on FL's law (round 190lq).
+    root.push(("clipNotes190lq", flag(true)));
     root.push(("bpm", number(song.bpm)));
     root.push(("beatsPerBar", integer(song.beats_per_bar as i64)));
     root.push(("beatUnit", integer(song.beat_unit as i64)));
@@ -3361,18 +3447,13 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     if c.group >= 0 {
         o.push(("group", integer(c.group as i64)));
     }
-    o.push(("sampler", sampler_to_json(&c.sampler)));
-    o.push(("synth", synth_to_json(&c.synth)));
+    o.push(("samplerSettings", sampler_to_json(&c.sampler)));
+    o.push(("synthSettings", synth_to_json(&c.synth)));
     if !c.zones.is_empty() {
         o.push(("zones", zones_to_json(&c.zones)));
     }
     o.push(("arp", arp_to_json(&c.arp)));
     o.push(("misc", misc_to_json(&c.misc)));
-    o.push(("echo", echo_to_json(&c.misc.echo)));
-    o.push((
-        "miscTracking",
-        obj(vec![("velocity", tracking_to_json(&c.misc.velocity)), ("key", tracking_to_json(&c.misc.key))]),
-    ));
     if !c.layer.children.is_empty() || c.layer.random || c.layer.crossfade || c.layer.sequential || c.layer.fade != 0.0 {
         o.push((
             "layer",
@@ -3413,10 +3494,6 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     if !c.sampler.flm_pad.is_empty() {
         o.push(("flmPad", floats_to_json(&c.sampler.flm_pad)));
     }
-    o.push(("spectrum", floats_to_json(&c.synth.spectrum)));
-    o.push(("spectrumPhase", floats_to_json(&c.synth.spectrum_phase)));
-    o.push(("spectrumDecay", floats_to_json(&c.synth.spectrum_decay)));
-    o.push(("spectrumTarget", floats_to_json(&c.synth.spectrum_target)));
     o.push(("plugin", plugin_to_json(&c.plugin)));
     obj(o)
 }
@@ -3450,10 +3527,10 @@ fn channel_from_json(v: &Json) -> ChannelDef {
     c.engine_rev = as_i64(get(v, "engineRev"), 0) as i32;
     c.swing_mix = clamp(as_f64(get(v, "swingMix"), 1.0), 0.0, 1.0) as f32;
     c.group = as_i64(get(v, "group"), -1) as i32;
-    if let Some(s) = get(v, "sampler") {
+    if let Some(s) = get(v, "samplerSettings") {
         sampler_from_json(s, &mut c.sampler);
     }
-    if let Some(s) = get(v, "synth") {
+    if let Some(s) = get(v, "synthSettings") {
         synth_from_json(s, &mut c.synth);
     }
     c.zones = zones_from_json(get(v, "zones"));
@@ -3495,10 +3572,6 @@ fn channel_from_json(v: &Json) -> ChannelDef {
     read_ints(get(v, "flChannel"), &mut c.sampler.fl_channel);
     read_ints(get(v, "flVolumeEnvelope"), &mut c.sampler.fl_volume_envelope);
     c.sampler.flm_pad = read_float_vec(get(v, "flmPad"));
-    read_floats(get(v, "spectrum"), &mut c.synth.spectrum);
-    read_floats(get(v, "spectrumPhase"), &mut c.synth.spectrum_phase);
-    read_floats(get(v, "spectrumDecay"), &mut c.synth.spectrum_decay);
-    read_floats(get(v, "spectrumTarget"), &mut c.synth.spectrum_target);
     if let Some(p) = get(v, "plugin") {
         c.plugin = plugin_from_json(p);
     }
@@ -4226,6 +4299,16 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
             }
         }
     }
+    // Round 190lq: a project saved before FL's law for the notes of an audio clip channel keeps
+    // LYNX's earlier one on its audio clip channels (each note cut at its end, every key at the
+    // clip's own pitch).
+    if !as_bool(get(&root, "clipNotes190lq"), false) {
+        for c in song.channels.edit() {
+            if c.instrument == InstrumentKind::AudioClip {
+                c.sampler.clip_note_legacy = true;
+            }
+        }
+    }
     Ok((song, saved_by))
 }
 
@@ -4353,6 +4436,121 @@ mod codec_tests {
         assert_eq!(loaded.channels.get(0).unwrap().sampler.loop_end, -1);
     }
 
+    // tests/RemoteProjectControlTests.cpp: audioClipNoteLaw190lq — a save writes the
+    // "clipNotes190lq" mark; an older project (no mark) puts its audio clip channels on
+    // LYNX's earlier note law and leaves other channels alone.
+    #[test]
+    fn audio_clip_note_law_mark_and_legacy_projects() {
+        let mut song = Song::default();
+        song.channels.edit().push(ChannelDef { instrument: InstrumentKind::AudioClip, name: "Clip".into(), ..Default::default() });
+        song.channels.edit().push(ChannelDef { instrument: InstrumentKind::Sampler, name: "Sampler".into(), ..Default::default() });
+        assert!(!song.channels[0].sampler.clip_note_legacy);
+
+        let saved = to_json(&song, false);
+        assert!(saved.contains("\"clipNotes190lq\""));
+        assert!(!saved.contains("clipNoteLegacy"));
+        let reopened = from_json(&saved).unwrap();
+        assert!(!reopened.channels[0].sampler.clip_note_legacy);
+
+        let old = saved.replace("\"clipNotes190lq\"", "\"someOtherMark\"");
+        let legacy = from_json(&old).unwrap();
+        assert!(legacy.channels[0].sampler.clip_note_legacy);
+        assert!(!legacy.channels[1].sampler.clip_note_legacy);
+
+        let resaved = to_json(&legacy, false);
+        assert!(resaved.contains("\"clipNotes190lq\""));
+        assert!(resaved.contains("\"clipNoteLegacy\""));
+        let again = from_json(&resaved).unwrap();
+        assert!(again.channels[0].sampler.clip_note_legacy);
+        assert!(!again.channels[1].sampler.clip_note_legacy);
+    }
+
+    // tests/RemoteProjectControlTests.cpp: noteCurvesDocuments — a note's MPE curves save in
+    // the 20th element, load back, and leave notes without curves in their shorter form.
+    #[test]
+    fn note_curves_documents() {
+        use lynx_core::notecurves::{NoteCurveLane, NoteCurves, NoteCurvePoint};
+
+        let mut song = Song::default();
+        song.channels.edit().push(ChannelDef::default());
+        let mut pattern = Pattern::default();
+        pattern.notes.push(Note::default());
+        let mut curved = Note::default();
+        curved.repeat = 0;
+        let mut curves = NoteCurves::default();
+        curves.lane_mut(NoteCurveLane::Pitch).extend([
+            NoteCurvePoint { tick: 0.0, value: -12.3456 },
+            NoteCurvePoint { tick: 480.25, value: 1200.0 },
+            NoteCurvePoint { tick: 960.0, value: -4800.0 },
+        ]);
+        curves.lane_mut(NoteCurveLane::Timbre).push(NoteCurvePoint { tick: 10.0, value: 0.123456 });
+        curves.lane_mut(NoteCurveLane::Pressure).extend([
+            NoteCurvePoint { tick: 0.0, value: 0.0 },
+            NoteCurvePoint { tick: 333.33, value: 1.0 },
+        ]);
+        curved.curves.set(curves.clone());
+        pattern.notes.push(curved);
+        song.patterns.push(pattern);
+
+        let ordinary = from_json(&to_json(&song, false)).unwrap();
+        assert!(ordinary.patterns[0].notes[1].curves.has());
+        assert!(!ordinary.patterns[0].notes[0].curves.has());
+        let loaded = ordinary.patterns[0].notes[1].curves.get().unwrap();
+        for lane in [NoteCurveLane::Pitch, NoteCurveLane::Timbre, NoteCurveLane::Pressure] {
+            let a = curves.lane(lane);
+            let b = loaded.lane(lane);
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b) {
+                assert!((x.tick - y.tick).abs() <= 0.005);
+                assert!((x.value - y.value).abs() <= if lane == NoteCurveLane::Pitch { 0.005 } else { 0.00005 });
+            }
+        }
+        let exact = from_json(&to_json_exact(&song)).unwrap();
+        assert_eq!(exact.patterns, song.patterns);
+
+        let document = Json::from_text(&to_json(&song, false)).unwrap();
+        let patterns = list(get(&document, "patterns"));
+        let notes = list(get(&patterns[0], "notes"));
+        assert!(notes[0].as_array().unwrap().len() < 20);
+        assert_eq!(notes[1].as_array().unwrap().len(), 20);
+    }
+
+    // tests/RemoteProjectControlTests.cpp: noteRepeatDocuments — a repeat is saved after the
+    // curves slot (null without curves) and loads back beside curves.
+    #[test]
+    fn note_repeat_documents() {
+        let mut song = Song::default();
+        song.channels.edit().push(ChannelDef::default());
+        let mut pattern = Pattern::default();
+        pattern.notes.push(Note::default());
+        pattern.notes.push(Note { repeat: 12, ..Default::default() });
+        song.patterns.push(pattern);
+
+        let ordinary = from_json(&to_json(&song, false)).unwrap();
+        assert_eq!(ordinary.patterns[0].notes[1].repeat, 12);
+        assert_eq!(ordinary.patterns[0].notes[0].repeat, 0);
+
+        let document = Json::from_text(&to_json(&song, false)).unwrap();
+        let patterns = list(get(&document, "patterns"));
+        let notes = list(get(&patterns[0], "notes"));
+        let repeated = notes[1].as_array().unwrap();
+        assert_eq!(repeated.len(), 21);
+        assert!(matches!(repeated[19], Json::Null));
+        assert_eq!(repeated[20].loose_f64() as i64, 12);
+        assert!(notes[0].as_array().unwrap().len() < 20);
+
+        song.patterns[0].notes[1].curves.edit().lanes[0].push(
+            lynx_core::notecurves::NoteCurvePoint { tick: 0.0, value: 100.0 },
+        );
+        song.patterns[0].notes[1].curves.edit().lanes[0].push(
+            lynx_core::notecurves::NoteCurvePoint { tick: 240.0, value: 0.0 },
+        );
+        song.patterns[0].notes[1].curves.tidy();
+        let both = from_json(&to_json(&song, false)).unwrap();
+        assert_eq!(both.patterns[0].notes[1].repeat, 12);
+        assert!(both.patterns[0].notes[1].curves.has());
+    }
+
     fn audio_clip(envelope: i32) -> Clip {
         Clip {
             kind: ClipKind::Audio,
@@ -4398,6 +4596,214 @@ mod codec_tests {
         assert_eq!(to_json_exact(&loaded), exact);
         assert_eq!(loaded.playlist_tracks.get(0).unwrap().versions[1].clips[0].envelope, 1);
         assert_eq!(loaded.clip_grid.as_ref().unwrap().clips[0].envelope, 0);
+    }
+
+    // tests/RemoteProjectControlTests.cpp: currentModelDocuments, the clip fade fields and
+    // an automation's LFO amplitude curve through the exact codec.
+    #[test]
+    fn clip_fades_and_automation_lfo_round_trip() {
+        let mut song = fixture();
+        {
+            let clip = &mut song.playlist.edit()[0];
+            clip.fade_in_tension = 0.123456791;
+            clip.fade_out_tension = -0.234567896;
+            clip.linear_fades = 1;
+            clip.fl_fade_flags = 0x12345678;
+            clip.fade_curve = 2;
+        }
+        song.automations.push(Automation {
+            name: "LFO".into(),
+            lfo: lynx_core::song::automation::AutomationLfo {
+                on: true,
+                range: 0.345678925,
+                amp: vec![
+                    AutomationPoint { tick: 0, value: 0.456789017, tension: -0.123456791, mode: 0 },
+                    AutomationPoint { tick: 960, value: 0.765432119, tension: 0.234567896, mode: 0 },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let loaded = from_json(&to_json_exact(&song)).unwrap();
+        assert_eq!(loaded.playlist[0].fade_in_tension, song.playlist[0].fade_in_tension);
+        assert_eq!(loaded.playlist[0].fade_out_tension, song.playlist[0].fade_out_tension);
+        assert_eq!(loaded.playlist[0].linear_fades, 1);
+        assert_eq!(loaded.playlist[0].fl_fade_flags, 0x12345678);
+        assert_eq!(loaded.playlist[0].fade_curve, 2);
+        assert_eq!(loaded.automations[0].lfo, song.automations[0].lfo);
+    }
+
+    // tests/RemoteProjectControlTests.cpp: currentModelDocuments, the secondary lists a
+    // metadata edit must preserve: modulator routes, track lanes, the clip grid and video.
+    #[test]
+    fn current_model_secondary_lists_round_trip() {
+        let mut song = fixture();
+        song.modulators.push(Modulator {
+            name: "Preserve LFO".into(),
+            routes: vec![ModRoute {
+                target: AutomationTarget { kind: AutomationTargetKind::MixerPan, index: 1, ..Default::default() },
+                depth: 0.234567896,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        song.playlist_tracks.push(PlaylistTrack::default());
+        song.playlist_tracks[0].lanes.push(AutomationLane { automation: 0, height: 72 });
+        song.playlist_tracks[0].lanes_folded = true;
+        let mut grid_clip = song.playlist[0].clone();
+        grid_clip.uid = 0;
+        grid_clip.start = 0;
+        grid_clip.grid_slot = 0;
+        song.clip_grid = Some(ClipGrid {
+            scenes: vec![ClipGridScene::default()],
+            slots: vec![ClipGridSlot::default()],
+            clips: vec![grid_clip],
+            ..Default::default()
+        });
+        song.video_tracks.push(VideoTrack {
+            name: "Picture".into(),
+            clips: vec![VideoClip {
+                path: "/videos/existing.mp4".into(),
+                start: 0.123456789012345,
+                offset: 0.234567890123456,
+                length: 3.345678901234567,
+                duration: 10.0,
+                uid: 99,
+            }],
+            ..Default::default()
+        });
+
+        let loaded = from_json(&to_json_exact(&song)).unwrap();
+        assert_eq!(loaded.modulators[0], song.modulators[0]);
+        assert_eq!(loaded.playlist_tracks[0].lanes, song.playlist_tracks[0].lanes);
+        assert!(loaded.playlist_tracks[0].lanes_folded);
+        let loaded_grid = loaded.clip_grid.as_ref().unwrap();
+        let source_grid = song.clip_grid.as_ref().unwrap();
+        assert_eq!(loaded_grid.clips[0], source_grid.clips[0]);
+        assert_eq!(loaded_grid.scenes.len(), 1);
+        assert_eq!(loaded_grid.slots.len(), 1);
+        assert_eq!(loaded.video_tracks[0], song.video_tracks[0]);
+    }
+
+    // `clipsToVar`: the `used` ladder writes only up to its last non-default value, and
+    // ghosts, the envelope and the uid each raise it to their own index.
+    #[test]
+    fn clip_writer_used_ladder() {
+        let mut song = Song::default();
+        song.clip_envelopes.push(lynx_core::song::links::ClipEnvelope::default());
+        song.playlist.push(Clip { length: 960, ..Default::default() });
+        song.playlist.push(Clip { length: 960, muted: true, ..Default::default() });
+        song.playlist.push(Clip { length: 960, groove: 5, ..Default::default() });
+        song.playlist.push(Clip { length: 960, uid: 0x1122334455667788, ..Default::default() });
+        song.playlist.push(Clip { length: 960, kind: ClipKind::Audio, envelope: 0, ..Default::default() });
+        song.playlist.push(Clip { length: 960, ghosts_hidden: true, ..Default::default() });
+
+        let document = Json::from_text(&to_json(&song, false)).unwrap();
+        let rows = list(get(&document, "playlist"));
+        let row = |i: usize| rows[i].as_array().unwrap();
+        assert_eq!(row(0).len(), 7);
+        assert_eq!(row(1).len(), 11);
+        assert!(row(1)[10].loose_bool());
+        assert_eq!(row(2).len(), 25);
+        assert_eq!(row(2)[24].loose_f64() as i64, 5);
+        assert_eq!(row(3).len(), 17);
+        assert_eq!(row(3)[16].loose_str(), "1122334455667788");
+        assert_eq!(row(4).len(), 26);
+        assert_eq!(row(4)[25].loose_f64() as i64, 0);
+        assert_eq!(row(5).len(), 27);
+        assert!(row(5)[26].loose_bool());
+    }
+
+    // The C++ root rows for track versions, locks, own clips and track notes fill the
+    // Playlist tracks when the `playlistTracks` objects do not carry them.
+    #[test]
+    fn playlist_track_root_rows_are_read() {
+        let doc = concat!(
+            "{\"format\":\"lynx-project\",\"version\":1,\"patterns\":[{}],",
+            "\"playlistTrackVersions\":[{\"track\":0,\"active\":0,\"arrangement\":2,\"versions\":[",
+            "{\"name\":\"active\"},{\"name\":\"alt\",\"clips\":[[0,0,0,960,0,0,0]],",
+            "\"playlistClipNotes\":[[0,\"alt note\"]],\"lanes\":[[0,72]],\"chain\":[]}]}],",
+            "\"playlistTrackLocks\":[[0,1,144]],\"playlistOwnClips\":[0],",
+            "\"playlistTrackNotes\":[[0,\"track note\"]]}"
+        );
+        let loaded = from_json(doc).unwrap();
+        let track = &loaded.playlist_tracks[0];
+        assert_eq!(track.versions.len(), 2);
+        assert_eq!(track.active_version, 0);
+        assert_eq!(track.version_arrangement, 2);
+        assert_eq!(track.versions[1].clips[0].track, 0);
+        assert_eq!(track.versions[1].clips[0].note, 1);
+        assert_eq!(loaded.clip_notes, vec!["alt note".to_owned()]);
+        assert_eq!(track.versions[1].lanes[0], AutomationLane { automation: 0, height: 72 });
+        assert!(track.locked_to_content);
+        assert_eq!(track.locked_height, 144);
+        assert!(track.own_clips);
+        assert_eq!(track.notes, "track note");
+    }
+
+    // tests/RemoteProjectControlTests.cpp: documentFieldsOfNewProjects, the arrangement's
+    // sections and chords a 0.1.31 project carries.
+    #[test]
+    fn arrangement_sections_and_chords_round_trip() {
+        let mut song = fixture();
+        song.arrangements.push(Default::default());
+        song.arrangements[0].sections.push(SongSection {
+            start: 0,
+            length: 3840,
+            name: "Verse".into(),
+            colour: 0x112233,
+            uid: 1,
+        });
+        song.arrangements[0].chords.push(SongChord {
+            start: 0,
+            length: 3840,
+            root: 3,
+            quality: 2,
+            extensions: vec![7, 9],
+            bass: 1,
+            uid: 2,
+        });
+
+        let loaded = from_json(&to_json_exact(&song)).unwrap();
+        assert_eq!(loaded.arrangements[0].sections[0], song.arrangements[0].sections[0]);
+        assert_eq!(loaded.arrangements[0].chords[0], song.arrangements[0].chords[0]);
+    }
+
+    // `clipsFromVar`: every trailer field is clamped to the C++ range, the uid is read
+    // as hex and the envelope index needs an existing entry.
+    #[test]
+    fn clip_list_reading_clamps_its_trailer() {
+        let doc = concat!(
+            "{\"format\":\"lynx-project\",\"version\":1,\"patterns\":[{}],\"clipEnvelopes\":[{}],\"clipFadesPerClip\":true,",
+            "\"playlist\":[[0,-5,-7,960,-9,0,99,-4,-8,999,true,2.0,3.0,99,true,0.0,",
+            "\"ffffffffffffffff\",0.5,-0.5,7,4294967295,9,true,99,5,0,true]]}"
+        );
+        let loaded = from_json(doc).unwrap();
+        let c = &loaded.playlist[0];
+        assert_eq!(c.track, 0);
+        assert_eq!(c.start, 0);
+        assert_eq!(c.offset, 0);
+        assert_eq!(c.fade_in, 0);
+        assert_eq!(c.fade_out, 0);
+        assert!((c.gain - 63.1).abs() < 1.0e-5);
+        assert!(c.muted);
+        assert!((c.offset_fraction - 0.5).abs() < 1.0e-6);
+        assert!((c.pan - 1.0).abs() < 1.0e-6);
+        assert!((c.pitch - 48.0).abs() < 1.0e-6);
+        assert!(c.reversed);
+        assert!((c.stretch - 0.01).abs() < 1.0e-9);
+        assert_eq!(c.uid, u64::MAX);
+        assert!((c.fade_in_tension - 0.5).abs() < 1.0e-6);
+        assert!((c.fade_out_tension + 0.5).abs() < 1.0e-6);
+        assert_eq!(c.linear_fades, 3);
+        assert_eq!(c.fl_fade_flags, u32::MAX);
+        assert_eq!(c.fade_curve, 3);
+        assert!(c.follow_key);
+        assert_eq!(c.key_shift, 12);
+        assert_eq!(c.groove, 5);
+        assert_eq!(c.envelope, 0);
+        assert!(c.ghosts_hidden);
     }
 
     // `clipsFromVar`: a saved clip whose kind index is outside its table (or with

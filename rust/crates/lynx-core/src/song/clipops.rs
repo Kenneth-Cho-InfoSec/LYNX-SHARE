@@ -1223,6 +1223,31 @@ mod tests {
         assert!(!reverse_audio_clips(&mut s, &[1], |_| 1000));
     }
 
+    // playlistview190so_incremental_pitch_moves_each_audio_clip_one_semitone_more
+    #[test]
+    fn incremental_pitch_moves_each_audio_clip_one_semitone_more() {
+        let mut s = Song::default();
+        for i in 0..5 {
+            let mut c = Clip::default();
+            c.kind = if i == 2 { ClipKind::Pattern } else { ClipKind::Audio };
+            c.track = i;
+            s.playlist.push(c);
+        }
+        // (selection order differs from the clip order: FL walks its clip list)
+        assert!(pitch_audio_clips(&mut s, vec![4, 0, 1, 2], -1, true));
+        assert_eq!(s.playlist[0].pitch, -1.0);
+        assert_eq!(s.playlist[1].pitch, -2.0);
+        assert_eq!(s.playlist[2].pitch, 0.0); // a pattern clip has no pitch
+        assert_eq!(s.playlist[4].pitch, -3.0);
+        assert_eq!(s.playlist[3].pitch, 0.0); // not selected
+        assert!(pitch_audio_clips(&mut s, vec![0, 1], 1, false)); // plain: one semitone each
+        assert_eq!((s.playlist[0].pitch, s.playlist[1].pitch), (0.0, -1.0));
+        for _ in 0..20 {
+            pitch_audio_clips(&mut s, vec![0, 1, 3, 4], 1, true);
+        }
+        assert_eq!(s.playlist[4].pitch, 12.0); // clamped to +12
+    }
+
     #[test]
     fn normalize_and_group_gain() {
         assert!((normalize_gain(0.5, 1.0) - 2.0).abs() < 1e-6);

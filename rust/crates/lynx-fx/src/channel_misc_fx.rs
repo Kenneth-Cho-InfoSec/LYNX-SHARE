@@ -5,7 +5,10 @@
 //! `ChannelMisc`, `EchoSettings` and `NoteEvent` live with the song model in C++
 //! (`Song.h` / `Scheduler.h`); here they are the minimal views the DSP reads, in the
 //! same spirit as `lynx_dsp::effects`' minimal `SlotConnections`. Field defaults and
-//! ranges follow `Song.h`.
+//! ranges follow `Song.h`. The song-side Misc laws that are pure functions of the
+//! view — the Levels adjustment gain, its value text, the adjusted pan/mod/
+//! cutoff/resonance and the channel gain curve — are ported here too; the rack
+//! sites that apply them to scheduled notes stay with the song model.
 
 pub const PPQ: f64 = 960.0;
 
@@ -55,16 +58,117 @@ impl EchoSettings {
     }
 }
 
+/// FL's Misc › "Levels adjustment" offsets (Song.h `ChannelMisc::LevelAdjust`):
+/// on top of the channel's own Pan / Volume / Mod X / Mod Y. Neutral = defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelAdjust {
+    pub pan: f32,
+    pub volume: f32,
+    pub mod_x: f32,
+    pub mod_y: f32,
+}
+impl Default for LevelAdjust {
+    fn default() -> Self {
+        Self { pan: 0.0, volume: 1.0, mod_x: 0.0, mod_y: 0.0 }
+    }
+}
+impl LevelAdjust {
+    pub fn neutral(&self) -> bool {
+        self.pan == 0.0 && self.volume == 1.0 && self.mod_x == 0.0 && self.mod_y == 0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChannelMisc {
+    pub shift_beats: f32,
+    pub gate_beats: f32,
+    pub full_porta: bool,
+    pub mono: bool,
+    pub porta: bool,
+    pub porta_beats: f32,
+    pub echo: EchoSettings,
     pub velocity: NoteTracking,
     pub key: NoteTracking,
-    pub echo: EchoSettings,
+    pub pitch_range: i32,
+    pub main_pitch: bool,
+    pub root_note: i32,
+    pub add_to_key: bool,
+    pub fine_tune: f32,
+    pub levels: LevelAdjust,
 }
 impl Default for ChannelMisc {
     fn default() -> Self {
-        Self { velocity: NoteTracking::new(100), key: NoteTracking::new(60), echo: EchoSettings::default() }
+        Self {
+            shift_beats: 0.0,
+            gate_beats: 0.0,
+            full_porta: true,
+            mono: false,
+            porta: false,
+            porta_beats: 0.125,
+            echo: EchoSettings::default(),
+            velocity: NoteTracking::new(100),
+            key: NoteTracking::new(60),
+            pitch_range: 2,
+            main_pitch: true,
+            root_note: 60,
+            add_to_key: false,
+            fine_tune: 0.0,
+            levels: LevelAdjust::default(),
+        }
     }
+}
+
+/// The channel volume curve (Song.cpp `channelGain`): clamp 0…1, then
+/// (11^v − 1)/10.
+pub fn channel_gain(volume: f32) -> f32 {
+    let v = volume.clamp(0.0, 1.0);
+    ((11.0f32).powf(v) - 1.0) / 10.0
+}
+
+/// The Levels adjustment Volume multiplier's gain (Song.cpp
+/// `levelAdjustGain`): clamp 0…2 (FL's travel), 1 at x = 1, else (11^x − 1)/10.
+pub fn level_adjust_gain(multiplier: f32) -> f32 {
+    let x = multiplier.clamp(0.0, 2.0);
+    if x == 1.0 { 1.0 } else { ((11.0f32).powf(x) - 1.0) / 10.0 }
+}
+
+/// The volume multiplier's value text as FL's hint writes it ("147%  10.3dB
+/// 3.28"): percent, gain in dB and the gain, two spaces apart.
+pub fn level_volume_text(multiplier: f32) -> String {
+    let x = multiplier.clamp(0.0, 2.0);
+    let gain = level_adjust_gain(x);
+    let pct = (x * 100.0).round() as i32;
+    if gain <= 1.0e-6 {
+        format!("{pct}%  -INF dB  0.00")
+    } else {
+        format!("{pct}%  {:.1}dB  {:.2}", 20.0 * (gain as f64).log10(), gain as f64)
+    }
+}
+
+/// The channel's pan with its Levels adjustment, kept in −1…1.
+pub fn adjusted_pan(pan: f32, offset: f32) -> f32 {
+    (pan + offset).clamp(-1.0, 1.0)
+}
+
+/// A Mod X / Mod Y knob position (0…1) with its offset, kept in 0…1.
+pub fn adjusted_mod(position: f32, offset: f32) -> f32 {
+    (position + offset).clamp(0.0, 1.0)
+}
+
+/// The Sampler/Synth filter cutoff (20 Hz · 1000^position on the Mod X knob's
+/// travel) with the Mod X offset; no offset = the value bit for bit.
+pub fn adjusted_cutoff(hz: f32, offset: f32) -> f32 {
+    if offset == 0.0 {
+        return hz;
+    }
+    let position = (hz.max(1.0e-3) / 20.0).ln() / (1000.0f32).ln();
+    let position = position.clamp(0.0, 1.0);
+    20.0 * (1000.0f32).powf(adjusted_mod(position, offset))
+}
+
+/// The resonance (Mod Y, 0…1) with the Mod Y offset.
+pub fn adjusted_resonance(resonance: f32, offset: f32) -> f32 {
+    if offset == 0.0 { resonance } else { adjusted_mod(resonance, offset) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,5 +552,47 @@ mod tests {
         let n = ne.process(0, &input, 0.0, 1.0, 128, &s, &mut out, &mut gains);
         assert_eq!(n, 1);
         assert_eq!(gains[0], 1.0);
+    }
+
+    // FlClip190dzTests.inc `flclip190dz_level_adjustment_math` and
+    // FlFix190eyTests.inc's level-volume texts (Song.h/Song.cpp laws).
+    #[test]
+    fn level_adjustment_math() {
+        assert_eq!(level_adjust_gain(1.0), 1.0);
+        assert_eq!(level_adjust_gain(0.0), 0.0);
+        assert!((level_adjust_gain(0.5) - ((11.0f32).sqrt() - 1.0) / 10.0).abs() < 1e-6);
+        assert!((level_adjust_gain(2.0) - 12.0).abs() < 1e-4); // 200 %: +21.6 dB
+        assert!((level_adjust_gain(5.0) - 12.0).abs() < 1e-4); // clamped to FL's travel
+        assert!((level_adjust_gain(0.5) - channel_gain(0.5)).abs() < 1e-7);
+        assert!((20.0 * level_adjust_gain(7286.0 / 12800.0).log10() + 10.7).abs() < 0.05);
+
+        assert_eq!(adjusted_pan(0.25, -0.5), -0.25);
+        assert_eq!(adjusted_pan(0.75, 0.5), 1.0);
+        assert_eq!(adjusted_pan(-0.75, -0.5), -1.0);
+        assert_eq!(adjusted_mod(0.25, -0.5), 0.0);
+
+        assert_eq!(adjusted_cutoff(1234.5, 0.0), 1234.5); // no offset: bit for bit
+        assert_eq!(adjusted_resonance(0.3, 0.0), 0.3);
+        let at_quarter = 20.0 * (1000.0f32).powf(0.25);
+        assert!((adjusted_cutoff(at_quarter, 0.25) - 20.0 * (1000.0f32).powf(0.5)).abs() < 0.05);
+        assert!((adjusted_cutoff(632.0, 1.0) - 20000.0).abs() < 1.0);
+        assert!(adjusted_resonance(0.3, -0.5).abs() < 1e-7);
+
+        assert!(ChannelMisc::default().levels.neutral());
+        assert_eq!(LevelAdjust::default().volume, 1.0);
+        // the rest of the view's Song.h defaults
+        let m = ChannelMisc::default();
+        assert!(m.full_porta && !m.mono && !m.porta && m.main_pitch && !m.add_to_key);
+        assert_eq!((m.porta_beats, m.pitch_range, m.root_note), (0.125, 2, 60));
+    }
+
+    #[test]
+    fn level_volume_texts() {
+        assert_eq!(level_volume_text(1.468), "147%  10.3dB  3.28");
+        assert_eq!(level_volume_text(1.0), "100%  0.0dB  1.00");
+        assert_eq!(level_volume_text(1.063), "106%  1.4dB  1.18");
+        assert_eq!(level_volume_text(0.0), "0%  -INF dB  0.00");
+        assert!(level_volume_text(2.0).starts_with("200%  "));
+        assert!(level_volume_text(9.0).starts_with("200%  ")); // clamped
     }
 }

@@ -150,6 +150,10 @@ pub struct Context {
     pub qmode: i32,
     pub channel_layout: u32,
     pub dsd_multiplier: u32,
+    pub xmode: u8,
+    pub file_extension: String,
+    pub channel_identities: Option<Vec<u8>>,
+    pub channel_reordering: Vec<u8>,
     pub error_message: String,
     pub md5_checksum: [u8; 16],
     pub md5_read: bool,
@@ -180,6 +184,10 @@ impl Default for Context {
             qmode: 0,
             channel_layout: 0,
             dsd_multiplier: 0,
+            xmode: 0,
+            file_extension: String::new(),
+            channel_identities: None,
+            channel_reordering: Vec::new(),
             error_message: String::new(),
             md5_checksum: [0; 16],
             md5_read: false,
@@ -189,12 +197,22 @@ impl Default for Context {
 }
 
 impl Context {
-    pub fn mode(&self) -> i32 {
+    /// `WavpackGetMode()` (`common_utils.c`), without the tag bits (the
+    /// caller adds `MODE_VALID_TAG`/`MODE_APETAG`). `stream0_version` is
+    /// `streams[0].wphdr.version`, used by the pre-0x405 VERY_HIGH and
+    /// 0x407+ DNS rules; `None` when there is no stream 0.
+    pub fn mode(&self, stream0_version: Option<u16>) -> i32 {
         const MODE_WVC: i32 = 0x1;
         const MODE_LOSSLESS: i32 = 0x2;
         const MODE_HYBRID: i32 = 0x4;
         const MODE_FLOAT: i32 = 0x8;
+        const MODE_HIGH: i32 = 0x20;
+        const MODE_FAST: i32 = 0x40;
+        const MODE_EXTRA: i32 = 0x80;
+        const MODE_SFX: i32 = 0x200;
+        const MODE_VERY_HIGH: i32 = 0x400;
         const MODE_MD5: i32 = 0x800;
+        const MODE_DNS: i32 = 0x8000;
         let mut mode = 0;
         if self.config_flags & CONFIG_HYBRID_FLAG != 0 {
             mode |= MODE_HYBRID;
@@ -210,9 +228,33 @@ impl Context {
         if self.config_flags & CONFIG_FLOAT_DATA != 0 {
             mode |= MODE_FLOAT;
         }
+        if self.config_flags & (CONFIG_HIGH_FLAG | CONFIG_VERY_HIGH_FLAG) != 0 {
+            mode |= MODE_HIGH;
+            if self.config_flags & CONFIG_VERY_HIGH_FLAG != 0
+                || stream0_version.map(|v| v < 0x405).unwrap_or(false)
+            {
+                mode |= MODE_VERY_HIGH;
+            }
+        }
+        if self.config_flags & CONFIG_FAST_FLAG != 0 {
+            mode |= MODE_FAST;
+        }
+        if self.config_flags & CONFIG_EXTRA_MODE != 0 {
+            mode |= MODE_EXTRA | ((self.xmode as i32) << 12);
+        }
+        if self.config_flags & CONFIG_CREATE_EXE != 0 {
+            mode |= MODE_SFX;
+        }
         if self.config_flags & CONFIG_MD5_CHECKSUM != 0 {
             mode |= MODE_MD5;
         }
+        if self.config_flags & CONFIG_HYBRID_FLAG != 0
+            && self.config_flags & CONFIG_DYNAMIC_SHAPING != 0
+            && stream0_version.map(|v| v >= 0x407).unwrap_or(false)
+        {
+            mode |= MODE_DNS;
+        }
+        mode |= (self.qmode << 16) & 0xff_0000;
         mode
     }
 }
@@ -397,11 +439,16 @@ fn read_channel_info(ctx: &mut Context, md: &Metadata) -> bool {
     true
 }
 
-fn read_channel_identities(md: &Metadata) -> bool {
-    if md.data.is_empty() {
+/// `read_channel_identities()`: non-empty, no zero byte; only the first
+/// block is stored (C stores into `channel_identities` only when unset).
+fn read_channel_identities(ctx: &mut Context, md: &Metadata) -> bool {
+    if md.data.is_empty() || md.data.iter().any(|&b| b == 0) {
         return false;
     }
-    md.data.iter().all(|&b| b != 0)
+    if ctx.channel_identities.is_none() {
+        ctx.channel_identities = Some(md.data.to_vec());
+    }
+    true
 }
 
 fn read_config_info(ctx: &mut Context, md: &Metadata) -> bool {
@@ -416,6 +463,7 @@ fn read_config_info(ctx: &mut Context, md: &Metadata) -> bool {
         let mut p = 3;
 
         if bytecnt != 0 && ctx.config_flags & CONFIG_EXTRA_MODE != 0 {
+            ctx.xmode = md.data[p];
             p += 1;
             bytecnt -= 1;
         }
@@ -434,6 +482,7 @@ fn read_new_config_info(ctx: &mut Context, md: &Metadata) -> bool {
     ctx.file_format = 0;
     ctx.qmode = 0;
     ctx.channel_layout = 0;
+    ctx.channel_reordering.clear();
 
     if md.data.len() >= 2 {
         ctx.file_format = md.data[0];
@@ -456,13 +505,21 @@ fn read_new_config_info(ctx: &mut Context, md: &Metadata) -> bool {
                     if bytecnt as i32 > nchans {
                         return false;
                     }
-                    for _ in 0..nchans {
+                    // Redundant reordering is not stored by the encoder, so
+                    // fill the rest with the identity; out-of-range entries
+                    // are clamped to 0, as in C.
+                    let mut reordering = Vec::with_capacity(nchans.max(0) as usize);
+                    for i in 0..nchans.max(0) {
                         if bytecnt != 0 {
-                            let _idx = md.data[p];
+                            let idx = md.data[p];
+                            reordering.push(if idx as i32 >= nchans { 0 } else { idx });
                             p += 1;
                             bytecnt -= 1;
+                        } else {
+                            reordering.push(i as u8);
                         }
                     }
+                    ctx.channel_reordering = reordering;
                 }
             } else {
                 ctx.channel_layout += ctx.num_channels as u32;
@@ -756,7 +813,7 @@ fn process_metadata(ctx: &mut Context, s: &mut Stream, md: &Metadata) -> bool {
         ID_FLOAT_INFO => read_float_info(s, md),
         ID_INT32_INFO => read_int32_info(s, md),
         ID_CHANNEL_INFO => read_channel_info(ctx, md),
-        ID_CHANNEL_IDENTITIES => read_channel_identities(md),
+        ID_CHANNEL_IDENTITIES => read_channel_identities(ctx, md),
         ID_CONFIG_BLOCK => read_config_info(ctx, md),
         ID_NEW_CONFIG_BLOCK => read_new_config_info(ctx, md),
         ID_SAMPLE_RATE => read_sample_rate(ctx, md),
@@ -780,7 +837,19 @@ fn process_metadata(ctx: &mut Context, s: &mut Stream, md: &Metadata) -> bool {
             }
         }
         ID_MD5_CHECKSUM => store_md5(ctx, md),
-        ID_ALT_EXTENSION => true,
+        // `ID_ALT_EXTENSION`: payload shorter than the 8-byte C buffer,
+        // alphanumeric bytes only (C `isalnum`).
+        ID_ALT_EXTENSION => {
+            if !md.data.is_empty() && md.data.len() < 8 {
+                ctx.file_extension = md
+                    .data
+                    .iter()
+                    .filter(|b| b.is_ascii_alphanumeric())
+                    .map(|&b| b as char)
+                    .collect();
+            }
+            true
+        }
         ID_BLOCK_CHECKSUM => {
             ctx.version_five = true;
             true
@@ -1632,7 +1701,7 @@ mod tests {
         assert!(ctx.md5_read);
         assert_eq!(ctx.md5_checksum, sum);
         assert_ne!(ctx.config_flags & CONFIG_MD5_CHECKSUM, 0);
-        assert_ne!(ctx.mode() & 0x800, 0); // MODE_MD5
+        assert_ne!(ctx.mode(None) & 0x800, 0); // MODE_MD5
 
         // Wrong length is ignored, as in C.
         let mut ctx = Context::default();

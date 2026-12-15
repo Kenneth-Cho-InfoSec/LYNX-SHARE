@@ -73,7 +73,8 @@ pub fn from_detected_pitch(semitones: f64) -> Option<(i32, i32)> {
         return None;
     }
     let cents = fl_round((semitones as f32 * 100.0f32) as f64) as i32;
-    Some((cents / 100, cents % 100))
+    // (the C++ clamps the note; the cents keep the remainder)
+    Some(((cents / 100).clamp(0, 127), cents % 100))
 }
 
 /// The rate FL accepts (below 1: 1, above 100 000 000: that).
@@ -301,6 +302,109 @@ mod tests {
         assert_eq!(note_name(60), "C5");
         assert_eq!(note_name(69), "A5");
         assert_eq!(note_name(61), "C#5");
+    }
+
+    #[test]
+    fn props_more_cpp_edges() {
+        // zero rate / frames / non-finite input
+        assert_eq!(beats_of(120.0, 100.0, 0.0), 0.0);
+        assert_eq!(tempo_of(4.0, -1.0, 44100.0), 0.0);
+        assert_eq!(clamp_typed_tempo(f64::NAN), 0.0);
+        assert_eq!(clamp_typed_tempo(f64::INFINITY), 100000.0);
+        assert_eq!(accepted_rate(f64::NAN), 1.0);
+        assert_eq!(accepted_tempo(f64::NAN), 0.0);
+
+        // quick estimation: one bar is 2 s at 120 BPM and 44.1 kHz
+        assert_eq!(quick_beats(0.75 * 88200.0, 44100.0, 120.0).0, 4);
+        assert_eq!(quick_beats(0.75 * 88200.0 - 1.0, 44100.0, 120.0).0, 2);
+        // banker's rounding of the bars: 2.5 bars -> 2 -> 8 beats
+        assert_eq!(quick_beats(2.5 * 88200.0, 44100.0, 120.0).0, 8);
+        // a zero project tempo is floored at 1e-9: a very long bar, so 2 beats
+        assert_eq!(quick_beats(44100.0, 44100.0, 0.0), (2, 120.0));
+
+        // limit: no range for low <= 0; the [low, 2 low] window
+        assert_eq!(limit_tempo(280.0, 0), 280.0);
+        assert_eq!(limit_tempo(100.0, 50), 100.0);
+        assert_eq!(limit_tempo(25.0, 50), 50.0);
+        assert_eq!(limit_tempo(400.0, 50), 100.0);
+
+        // round: ties to even, then clamp
+        let (mut n, mut f) = (60, 50.0);
+        round_pitch(&mut n, &mut f);
+        assert_eq!((n, f), (60, 0.0));
+        let (mut n, mut f) = (60, 150.0);
+        round_pitch(&mut n, &mut f);
+        assert_eq!(n, 62);
+        let (mut n, mut f) = (60, -50.0);
+        round_pitch(&mut n, &mut f);
+        assert_eq!(n, 60);
+        let (mut n, mut f) = (60, -150.0);
+        round_pitch(&mut n, &mut f);
+        assert_eq!(n, 58);
+        let (mut n, mut f) = (0, -1000.0);
+        round_pitch(&mut n, &mut f);
+        assert_eq!(n, 0);
+
+        // detected pitch: the note is clamped, the cents are the remainder
+        assert_eq!(from_detected_pitch(0.0), Some((0, 0)));
+        assert_eq!(from_detected_pitch(127.99), Some((127, 99)));
+        assert_eq!(from_detected_pitch(128.0), Some((127, 0)));
+        assert_eq!(from_detected_pitch(200.0), Some((127, 0)));
+        assert_eq!(from_detected_pitch(f64::NAN), None);
+
+        // note names clamp to 0..127
+        assert_eq!(note_name(-5), "C0");
+        assert_eq!(note_name(0), "C0");
+        assert_eq!(note_name(127), "G10");
+        assert_eq!(note_name(200), "G10");
+    }
+
+    #[test]
+    fn props_document_edges() {
+        // mono -> Stereo doubles; the mono items do nothing to a mono document
+        let mut d = sine_doc(0.01, 44100.0, 440.0, 1);
+        let before = d.audio.channels[0].clone();
+        set_channels(&mut d, Channels::MonoLeft);
+        assert_eq!(d.audio.num_channels(), 1);
+        set_channels(&mut d, Channels::Stereo);
+        assert_eq!(d.audio.num_channels(), 2);
+        assert_eq!(d.audio.channels[0], before);
+        assert_eq!(d.audio.channels[1], before);
+
+        // stereo -> left / right / merged
+        let stereo = || {
+            let mut d = sine_doc(0.01, 44100.0, 440.0, 2);
+            d.audio.channels[0] = vec![1.0, 2.0, 3.0];
+            d.audio.channels[1] = vec![10.0, 20.0, 30.0];
+            d
+        };
+        let mut d = stereo();
+        set_channels(&mut d, Channels::MonoLeft);
+        assert_eq!(d.audio.channels[0], vec![1.0, 2.0, 3.0]);
+        let mut d = stereo();
+        set_channels(&mut d, Channels::MonoRight);
+        assert_eq!(d.audio.channels[0], vec![10.0, 20.0, 30.0]);
+        let mut d = stereo();
+        set_channels(&mut d, Channels::MonoMerged);
+        assert_eq!(d.audio.channels[0], vec![5.5, 11.0, 16.5]);
+
+        // the 16-bit grid: bring a peak above 0 dB to 0 dB, clamp, round
+        let mut d = Document::new();
+        d.audio.channels = vec![vec![-2.0, 0.5, 1.0, 0.0]];
+        to_int16(&mut d);
+        let want = |v: f64| (v.round_ties_even() / 32767.0) as f32;
+        assert_eq!(d.audio.channels[0], vec![want(-32767.0), want(8191.75), want(16383.5), 0.0]);
+        assert!(d.props.int16);
+
+        // accept: an unchanged rate is not a change; the note bounds clamp independently
+        let mut d = sine_doc(0.01, 44100.0, 440.0, 1);
+        let mut f = form_of(&d, "x");
+        assert!(!accept(&mut d, &f));
+        f.low_note = 200;
+        f.high_note = -5;
+        f.tempo = -3.0;
+        accept(&mut d, &f);
+        assert_eq!((d.props.low_note, d.props.high_note, d.props.tempo), (127, 0, 0.0));
     }
 
     fn sine_doc(seconds: f64, rate: f64, hz: f64, channels: usize) -> Document {

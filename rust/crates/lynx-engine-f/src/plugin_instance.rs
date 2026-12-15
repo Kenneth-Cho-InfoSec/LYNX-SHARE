@@ -444,6 +444,10 @@ pub trait HostedInstance {
     }
     fn reset(&mut self);
     fn tail_seconds(&self) -> f64;
+    /// The plugin's reported PDC latency.
+    fn latency_samples(&self) -> i32 {
+        0
+    }
 }
 
 /// FL's wrapper options a hosted plugin follows while it runs.
@@ -1078,16 +1082,26 @@ impl<P: HostedInstance> PluginEffect<P> {
         on == (state.side_channel >= 0)
     }
 
-    /// -1: no tail announced.
+    /// `latencySamples`: 0 after a crash, else the plugin's latency and the fixed block's.
+    pub fn latency_samples(&self) -> i32 {
+        if self.crashed {
+            return 0;
+        }
+        self.plugin.latency_samples() + self.render.as_ref().map_or(0, |r| r.fixed_latency() as i32)
+    }
+
+    /// -1: no tail announced (or an infinite / absurd one, over an hour).
     pub fn tail_samples(&self) -> i32 {
         if !self.declares_tail || self.crashed {
             return -1;
         }
         let seconds = self.plugin.tail_seconds();
-        if seconds <= 0.0 {
+        if !seconds.is_finite() || seconds < 0.0 || seconds > 3600.0 {
             return -1;
         }
-        (seconds * self.plugin.sample_rate()) as i32
+        let rate = self.plugin.sample_rate();
+        let rate = if rate > 0.0 { rate } else { 44100.0 };
+        (seconds * rate).ceil() as i32 + self.latency_samples()
     }
 
     pub fn parameter_value(&mut self, index: i32) -> f32 {
@@ -1285,14 +1299,17 @@ impl EffectRenderState {
         self.fixed.as_ref().map_or(0, FixedBlock::latency)
     }
 
-    /// `setConnections`: the modes (missing entries stay the insert, extra ones are dropped).
+    /// `setConnections`: the modes when routed (otherwise every pair is the insert; missing entries stay the
+    /// insert, extra ones are dropped).
     pub fn set_connections(&mut self, routed: bool, modes: &[i32]) {
         self.routed = routed;
         for a in &mut self.output_mode {
             *a = MODE_INSERT;
         }
-        for (k, m) in modes.iter().take(self.output_mode.len()).enumerate() {
-            self.output_mode[k] = *m;
+        if routed {
+            for (k, m) in modes.iter().take(self.output_mode.len()).enumerate() {
+                self.output_mode[k] = *m;
+            }
         }
     }
 
@@ -1949,12 +1966,13 @@ mod tests {
         output: Vec<MidiEvent>,
         resets: usize,
         tail: f64,
+        latency: i32,
         render_value: f32,
         render_numbered: bool,
     }
     impl Fake {
         fn new() -> Self {
-            Self { rate: 48000.0, block: 64, params: vec![0.0, 0.5], processed: Vec::new(), output: Vec::new(), resets: 0, tail: 2.0, render_value: 0.0, render_numbered: false }
+            Self { rate: 48000.0, block: 64, params: vec![0.0, 0.5], processed: Vec::new(), output: Vec::new(), resets: 0, tail: 2.0, latency: 0, render_value: 0.0, render_numbered: false }
         }
     }
     impl HostedInstance for Fake {
@@ -1989,6 +2007,9 @@ mod tests {
         }
         fn tail_seconds(&self) -> f64 {
             self.tail
+        }
+        fn latency_samples(&self) -> i32 {
+            self.latency
         }
     }
 
@@ -2658,8 +2679,9 @@ mod tests {
         assert_eq!(right, [4.0; 4]);
         assert_eq!(fx.render.as_ref().unwrap().extra_output_data(0, 0).unwrap()[..4], [0.0; 4]);
 
-        // Not routed: the first pair only, as before Connections.
+        // Not routed: the first pair only, as before Connections (the modes are not kept).
         fx.render.as_mut().unwrap().set_connections(false, &[MODE_INSERT, 3]);
+        assert_eq!(fx.render.as_ref().unwrap().mode_of(1), MODE_INSERT);
         let mut left = [0.0f32; 4];
         let mut right = [0.0f32; 4];
         fx.process_render(&mut left, &mut right, 4, EffectInputs::default(), &[]);
@@ -2748,5 +2770,37 @@ mod tests {
         assert_eq!(no_tail.tail_samples(), -1);
         no_tail.plugin.tail = 0.0;
         assert_eq!(no_tail.tail_samples(), -1);
+    }
+
+    #[test]
+    fn a_declared_tail_is_finite_capped_ceiled_and_latency_compensated() {
+        let mut tailed = PluginEffect::new(Fake::new(), true);
+        tailed.plugin.tail = 0.0;
+        assert_eq!(tailed.tail_samples(), 0);
+        tailed.plugin.latency = 100;
+        assert_eq!(tailed.latency_samples(), 100);
+        tailed.set_effect_render(EffectRenderState::new(
+            64,
+            2,
+            vec![OutputInfo { channel: 0, channels: 2, active_by_default: true }],
+            false,
+            -1,
+            0,
+            Some(64),
+        ));
+        assert_eq!(tailed.latency_samples(), 164);
+        tailed.plugin.tail = 2.0;
+        assert_eq!(tailed.tail_samples(), 96_164); // ceil (2.0 * 48000) + 164
+        tailed.plugin.rate = 0.0;
+        assert_eq!(tailed.tail_samples(), 88_364); // 44100 when the rate is unknown
+        tailed.plugin.rate = 48000.0;
+        for bad in [-1.0, f64::NAN, f64::INFINITY, 3601.0] {
+            tailed.plugin.tail = bad;
+            assert_eq!(tailed.tail_samples(), -1, "tail {bad}");
+        }
+        tailed.plugin.tail = 3600.0;
+        assert_eq!(tailed.tail_samples(), 3600 * 48000 + 164);
+        tailed.crashed = true;
+        assert_eq!((tailed.tail_samples(), tailed.latency_samples()), (-1, 0));
     }
 }

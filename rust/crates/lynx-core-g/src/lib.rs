@@ -14,6 +14,7 @@ pub mod samplerpage;
 pub mod searchindex;
 pub mod sfz;
 pub mod similarity;
+pub mod soundlib;
 pub mod soundfont_index;
 pub mod soundfont_program;
 pub mod waveanalysis;

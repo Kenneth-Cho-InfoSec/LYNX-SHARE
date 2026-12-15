@@ -617,6 +617,17 @@ pub fn raw_translator_named(name: &str) -> Option<RawTranslator> {
         "auto-tune-pro" => translate_auto_tune_pro,
         "waves-tune" => translate_waves_tune,
         "fresh-air" => translate_fresh_air,
+        "waves-rcomp" => translate_waves_rcomp,
+        "waves-deesser" => translate_waves_deesser,
+        "waves-cla-2a" => translate_waves_cla_2a,
+        "waves-l2" => translate_waves_l2,
+        "waves-sslcomp" => translate_waves_sslcomp,
+        "waves-sslcomp-bus" => translate_waves_sslcomp_bus,
+        "waves-ssl-channel" => translate_waves_ssl_channel,
+        "waves-ssl-g-channel" => translate_waves_ssl_g,
+        "waves-c4" => translate_waves_c4,
+        "waves-q10" => translate_waves_q10,
+        "waves-req" => translate_waves_req,
         _ => return None,
     })
 }
@@ -702,6 +713,640 @@ pub fn translate_fresh_air(state: &[u8], slot: &mut EffectSlot) -> i32 {
 
 fn waves_value(rw: &[f64], i: usize) -> Option<f64> {
     rw.get(i).copied().filter(|v| v.is_finite())
+}
+
+fn log_norm(v: f64, lo: f64, hi: f64) -> f32 {
+    ((v / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0) as f32
+}
+
+fn lin_norm(v: f64, lo: f64, hi: f64) -> f32 {
+    ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+}
+
+// Renaissance Compressor (28 RealWorld values): 0 release ms, 1 threshold dB, 2 gain dB,
+// 8 attack ms, 9 ratio, 17 ARC/manual, 26 mix %, 27 trim dB. Compressor's "vintage program"
+// voicing takes them as they are; the hidden RComp ranges / Renaissance law follow.
+// (C++ translateWavesRComp; Effects.h compressorRenLaw = 20)
+pub fn translate_waves_rcomp(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    let (Some(threshold), Some(ratio)) = (waves_value(&rw, 1), waves_value(&rw, 9)) else { return 0 };
+    if slot.kind != EffectKind::Compressor {
+        return 0;
+    }
+    let v = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let p = &mut slot.params;
+    p[0] = lin_norm(threshold, -60.0, 0.0);
+    p[1] = lin_norm(ratio, 1.0, 20.0);
+    p[2] = log_norm(v(8, 0.5), 0.1, 100.0);
+    p[3] = log_norm(v(0, 160.0), 10.0, 1000.0);
+    p[4] = lin_norm(v(2, 0.0), 0.0, 24.0);
+    p[5] = 0.0;
+    p[6] = (v(26, 100.0) / 100.0).clamp(0.0, 1.0) as f32; // mix %
+    p[7] = lin_norm(v(27, 0.0), -18.0, 18.0); // trim dB
+    p[8] = 1.0; // vintage voicing
+    p[9] = if v(17, 0.0) >= 0.5 { 1.0 } else { 0.0 };
+    p[10] = if v(22, 0.0) >= 0.5 { 1.0 } else { 0.0 };
+    p[11] = if v(16, 0.0) >= 0.5 { 1.0 } else { 0.0 };
+    p[12] = 1.0; // output limiter
+    // the reference's own ranges: ratio 0.5..50, gain -30..+30 dB, attack 0.5..500 ms, release 5..5000 ms
+    let r = ratio.clamp(0.5, 50.0);
+    p[13] = 1.0;
+    p[14] = (if r >= 1.0 { 0.625 * (1.0 - r.ln() / 50.0f64.ln()) } else { 0.625 + 0.375 * r.ln() / 0.5f64.ln() }) as f32;
+    p[15] = lin_norm(v(2, 0.0), -30.0, 30.0);
+    p[16] = log_norm(v(8, 16.0), 0.5, 500.0);
+    p[17] = log_norm(v(0, 160.0), 5.0, 5000.0);
+    p[20] = 1.0; // compressorRenLaw
+    6
+}
+
+// Waves DeEsser: frequency (0), threshold dB (2), monitor/listen (10), side-chain filter (13),
+// split/wideband mode (14) from its RealWorld list, on Hush's classic split voicing.
+// (C++ translateWavesDeEsser; MixSuite.h hush::Param frequency=0, threshold=1, mode=3,
+// detector=4, listen=5, output=8, voicing=9)
+pub fn translate_waves_deesser(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    let Some(hz) = waves_value(&rw, 0) else { return 0 };
+    if slot.kind != EffectKind::HushDeEsser {
+        return 0;
+    }
+    let p = &mut slot.params;
+    p[9] = 1.0; // voicing: classic split
+    p[0] = log_norm(hz, 2000.0, 16000.0); // frequency
+    p[8] = 0.5; // output
+    let mut n = 1;
+    if let Some(t) = waves_value(&rw, 2) {
+        p[1] = lin_norm(t, -80.0, 0.0); // threshold (classic law)
+        n += 1;
+    }
+    if let Some(m) = waves_value(&rw, 14) {
+        p[3] = if m >= 0.5 { 1.0 } else { 0.0 }; // mode
+        n += 1;
+    }
+    if let Some(d) = waves_value(&rw, 13) {
+        // 17.1 trial stores HighPass 1 / BandPass 0; 2 = band-pass as before
+        p[4] = if d < 0.5 || d >= 1.5 { 1.0 } else { 0.0 }; // detector
+        n += 1;
+    }
+    if let Some(l) = waves_value(&rw, 10) {
+        p[5] = if l >= 0.5 { 1.0 } else { 0.0 }; // listen
+        n += 1;
+    }
+    n
+}
+
+// CLA-2A (208 RealWorld values): 38 gain, 74 peak reduction, 112 comp(0)/limit, 153 Hi Freq,
+// 206 trim dB, 204 mix %, 207 auto makeup, 140 analog, 17 VU display. Glow Leveler's "opto
+// classic" voicing reads the dials 0..100 one to one. (C++ translateWavesCla2a; MixSuite.h
+// glow::Param peakReduction=0, gain=1, mode=2, emphasis=3, mix=4, trim=5, autoMakeup=6,
+// voicing=7, optoLaw=8, analog=9, releaseLaw=10, makeupRef=11, vuDisplay=12, cellLaw=15)
+pub fn translate_waves_cla_2a(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    let (Some(gain), Some(reduction)) = (waves_value(&rw, 38), waves_value(&rw, 74)) else { return 0 };
+    if slot.kind != EffectKind::GlowLeveler {
+        return 0;
+    }
+    let v = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let p = &mut slot.params;
+    p[7] = 1.0; // voicing: opto classic
+    p[1] = (gain / 100.0).clamp(0.0, 1.0) as f32;
+    p[0] = (reduction / 100.0).clamp(0.0, 1.0) as f32;
+    p[2] = if v(112, 0.0) >= 0.5 { 1.0 } else { 0.0 }; // mode: limit
+    p[3] = (v(153, 50.0) / 100.0).clamp(0.0, 1.0) as f32; // emphasis (Hi Freq)
+    p[5] = lin_norm(v(206, 0.0), -18.0, 18.0); // trim dB
+    p[4] = (v(204, 100.0) / 100.0).clamp(0.0, 1.0) as f32; // mix %
+    p[6] = if v(207, 0.0) >= 0.5 { 1.0 } else { 0.0 }; // auto makeup
+    p[9] = match v(140, 2.0).round() as i64 { 0 => 0.5, 1 => 1.0, _ => 0.0 }; // analog: 50 Hz / 60 Hz / off
+    p[8] = 1.0; // optoLaw
+    p[10] = 1.0; // releaseLaw (round 165w measured release)
+    p[11] = p[0]; // makeupRef: the peak-reduction dial (round 165x)
+    p[12] = match v(17, 1.0).round() as i64 { 0 => 0.5, 2 => 1.0, _ => 0.0 }; // vuDisplay: GR / Out / In
+    p[15] = 1.0; // cellLaw (round 190lf)
+    8
+}
+
+// Waves L2 (16 RealWorld values): 0 release ms, 1 threshold dB, 2 ceiling dB, 8 quantize,
+// 11 IDR dither, 12 IDR shaping, 13 ARC. Limiter's L2 law: Gain = ceiling - threshold (the
+// make-up/limiting), Ceiling = ceiling, ARC = its programme-dependent release.
+// (C++ translateWavesL2; LimiterLaw.h lawParam=3 = 1/16, arcParam=4, trimParam=5,
+// ditherBitsParam=6, ditherTypeParam=7, ditherShapeParam=8)
+pub fn translate_waves_l2(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    let (Some(threshold), Some(ceiling)) = (waves_value(&rw, 1), waves_value(&rw, 2)) else { return 0 };
+    if slot.kind != EffectKind::Limiter || foreign_state::waves_plugin_name(state) != "L2" {
+        return 0; // L1 / L3 / L4: their own lists
+    }
+    let arc = waves_value(&rw, 13).unwrap_or(1.0) >= 0.5;
+    let release_ms = waves_value(&rw, 0).unwrap_or(10.0).clamp(10.0, 1000.0);
+    let ceiling_db = ceiling.clamp(-12.0, 0.0);
+    let gain_db = ceiling_db - threshold.clamp(-30.0, 0.0);
+    let p = &mut slot.params;
+    p[0] = lin_norm(ceiling_db, -12.0, 0.0);
+    p[1] = lin_norm(gain_db.max(0.0), 0.0, 24.0);
+    p[2] = log_norm(release_ms, 10.0, 1000.0);
+    p[3] = 1.0 / 16.0; // l2LawValue
+    p[4] = if arc { 1.0 } else { 0.0 };
+    p[5] = ((-gain_db).max(0.0) / 24.0) as f32; // trim: max(-gainDb, 0) / 24
+    // IDR requantizer (round 190mg): 8 Quantize 0..4 = 24/22/20/18/16 bits, 11 dither, 12 shaping
+    let quantize = waves_value(&rw, 8).unwrap_or(0.0).round().clamp(0.0, 4.0) as i64;
+    p[6] = ((24 - 2 * quantize) as f32) / 32.0;
+    p[7] = ((waves_value(&rw, 11).unwrap_or(1.0).round().clamp(0.0, 2.0) as i64 + 1) as f32) / 4.0;
+    p[8] = ((waves_value(&rw, 12).unwrap_or(2.0).round().clamp(0.0, 3.0) as i64 + 1) as f32) / 8.0;
+    6
+}
+
+// SSLComp (22 RealWorld values): 0 threshold (console dB), 1 ratio step, 3 attack step,
+// 4 release step, 5 make-up dB, 19 mix %. Compressor's classic voicing: threshold moved by
+// -23 dB to dBFS, Auto release = 600 ms. (C++ translateWavesSslComp, round 190jh)
+pub fn translate_waves_sslcomp(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    let (Some(threshold), Some(_ratio)) = (waves_value(&rw, 0), waves_value(&rw, 1)) else { return 0 };
+    if slot.kind != EffectKind::Compressor || foreign_state::waves_plugin_name(state) != "SSLComp" {
+        return 0;
+    }
+    const RATIOS: [f64; 3] = [2.0, 4.0, 10.0];
+    const ATTACKS: [f64; 6] = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0];
+    const RELEASES: [f64; 5] = [100.0, 300.0, 600.0, 1200.0, 600.0]; // last: Auto
+    let pick = |i: usize, fallback: f64, count: i64| waves_value(&rw, i).unwrap_or(fallback).round().clamp(0.0, (count - 1) as f64) as usize;
+    let p = &mut slot.params;
+    p[0] = lin_norm(threshold - 23.0, -60.0, 0.0);
+    p[1] = lin_norm(RATIOS[pick(1, 1.0, 3)], 1.0, 20.0);
+    p[2] = log_norm(ATTACKS[pick(3, 2.0, 6)], 0.1, 100.0);
+    p[3] = log_norm(RELEASES[pick(4, 3.0, 5)], 10.0, 1000.0);
+    p[4] = lin_norm(waves_value(&rw, 5).unwrap_or(0.0), 0.0, 24.0);
+    p[5] = 0.0;
+    p[6] = (waves_value(&rw, 19).unwrap_or(100.0) / 100.0).clamp(0.0, 1.0) as f32;
+    7
+}
+
+// SSLComp -> Crest Compressor's Bus style with the console law (round 190kt; plus 8 IN on,
+// 20 trim dB, 21 side-chain high-pass Hz). Per ratio step: threshold = knob + cubic(knob),
+// loop gain and knee linear in the knob (fitted on demo probes). (C++ translateWavesSslCompBus;
+// DynamicsSuite.h dyn::crest Param style=0, threshold=1, ratio=2, knee=3, range=4, attack=5,
+// release=6, autoRelease=7, hold=8, lookahead=9, maxLookahead=10, character=11, stereoLink=16,
+// sc1Shape=18 (+5/band), oversampling=33, autoGain=34, mix=35, input=36, output=37,
+// autoThreshold=39, linkMode=40, voicing=50, busLaw=52)
+pub fn translate_waves_sslcomp_bus(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    let (Some(threshold), Some(ratio)) = (waves_value(&rw, 0), waves_value(&rw, 1)) else { return 0 };
+    if slot.kind != EffectKind::CrestCompressor || foreign_state::waves_plugin_name(state) != "SSLComp" {
+        return 0;
+    }
+    // (off, q1, q2, q3, loop, loopT, knee, kneeT) per ratio step 2:1 / 4:1 / 10:1
+    const FITS: [[f64; 8]; 3] = [
+        [-35.4220, 0.2569, -0.0006, -0.2269, 2.6844, -0.0974, 10.0000, 0.6599],
+        [-26.5435, 0.4816, 0.0122, -0.2725, 4.3253, -0.5199, 2.7142, -0.9498],
+        [-22.0192, 0.4841, -0.0060, -0.2320, 14.5155, 0.1545, 1.5414, 0.3730],
+    ];
+    const ATTACK_MS: [f64; 6] = [0.047, 0.988, 1.645, 8.435, 30.81, 111.0];
+    const RELEASE_MS: [f64; 5] = [85.8, 127.6, 264.3, 560.5, 26.66]; // last: Auto's fast capacitor
+    let pick = |i: usize, fallback: f64, count: i64| waves_value(&rw, i).unwrap_or(fallback).round().clamp(0.0, (count - 1) as f64) as usize;
+    let f = &FITS[pick(1, 1.0, 3)];
+    let t = threshold.clamp(-15.0, 15.0);
+    let u = t / 15.0;
+    let thr = t + f[0] + f[1] * t + f[2] * t * u + f[3] * t * u * u;
+    let compression_in = waves_value(&rw, 8).unwrap_or(1.0) >= 0.5;
+    let release = pick(4, 3.0, 5);
+    let ratio_value = |r: f64| ((r.max(1.0).ln() / 100.0f64.ln()).powf(1.0 / 2.2)).clamp(0.0, 1.0) as f32; // crest::ratioLawValue
+    let p = &mut slot.params;
+    p[0] = 9.0 / 10.0; // style: bus (Style::bus = 9 of 11 styles)
+    p[50] = 0.0; // voicing
+    p[52] = 1.0; // busLaw (console law)
+    p[1] = ((thr + 60.0) / 60.0).clamp(0.0, 1.0) as f32;
+    p[2] = if compression_in { ratio_value(1.0 + f[4] * (1.0 + f[5] * u)) } else { 0.0 };
+    p[3] = (f[6] * (1.0 + f[7] * u) * 8.685889638065035 / 2.0 / 72.0).clamp(0.0, 1.0) as f32; // knee: nepers -> knob
+    p[4] = 1.0; // range
+    p[5] = log_norm(ATTACK_MS[pick(3, 2.0, 6)], 0.005, 250.0); // crest::attackValue
+    p[6] = log_norm(RELEASE_MS[release], 10.0, 2500.0); // crest::releaseValue
+    p[7] = if release == 4 { 1.0 } else { 0.0 }; // autoRelease
+    p[8] = 0.0; // hold
+    p[9] = 0.0; // lookahead
+    p[10] = 0.0; // maxLookahead
+    p[11] = 0.0; // character
+    p[33] = 0.0; // oversampling
+    p[34] = 0.0; // autoGain
+    p[39] = 0.0; // autoThreshold
+    p[16] = 1.0; // stereoLink
+    p[40] = 0.0; // linkMode: stereo (0 of 5)
+    // consoleMix: make-up on the compressed path only, blended at mix, then trim on both
+    let mix = (waves_value(&rw, 19).unwrap_or(100.0) / 100.0).clamp(0.0, 1.0);
+    let makeup_db = waves_value(&rw, 5).unwrap_or(0.0);
+    let trim_db = waves_value(&rw, 20).unwrap_or(0.0);
+    let mk = 10f64.powf(makeup_db / 20.0);
+    let sum = (1.0 - mix) + mk * mix;
+    p[35] = (mk * mix / sum) as f32; // mix
+    p[36] = 0.5; // input
+    p[37] = ((trim_db + 20.0 * sum.log10() + 36.0) / 72.0).clamp(0.0, 1.0) as f32; // output
+    for b in 0..3 {
+        p[18 + b * 5] = 0.0; // scShape: off (facet::Shape::off = 0)
+    }
+    let hp = waves_value(&rw, 21).unwrap_or(20.0);
+    if hp > 20.5 {
+        p[18] = 0.5; // sc1Shape: lowCut (facet enum 4 / 8)
+        p[19] = ((hp / 10.0).ln() / 3000.0f64.ln()).clamp(0.0, 1.0) as f32; // sc1Freq: facet::hzValue
+        p[22] = 0.125; // sc1Slope: 12 dB/oct (facet slopes[1] / 8)
+    }
+    22
+}
+
+// The E-channel mid-band Q dial from its Q value (VoiceMatch.cpp echannel::dialFromQ over
+// VoiceMatchTables.inc qText[21]: 3.5 at dial 0 .. 0.1 at dial 1, piecewise linear).
+fn dial_from_q(q: f64) -> f64 {
+    const Q_TEXT: [f64; 21] = [
+        3.5, 3.25, 3.0, 2.75, 2.5, 2.25, 2.0, 1.88, 1.75, 1.63, 1.5, 1.37, 1.25, 1.13, 1.0, 0.88, 0.75, 0.62, 0.5, 0.3, 0.1,
+    ];
+    let q = q.clamp(Q_TEXT[20], Q_TEXT[0]);
+    for i in 0..20 {
+        if q <= Q_TEXT[i] && q >= Q_TEXT[i + 1] {
+            return (i as f64 + (Q_TEXT[i] - q) / (Q_TEXT[i] - Q_TEXT[i + 1])) / 20.0;
+        }
+    }
+    1.0
+}
+
+// SSL E-Channel (57 RealWorld values) -> Ridge Strip's "E" voicing, the console's dials one to
+// one in the strip's units. (C++ translateWavesSslChannel; MixSuite.h ridge::Param input=0,
+// hpf=1, lpf=2, lfGain=3, lfFreq=4, lfBell=5, lmfGain=6, lmfFreq=7, lmfQ=8, hmfGain=9,
+// hmfFreq=10, hmfQ=11, hfGain=12, hfFreq=13, hfBell=14, curve=15, eqOn=16, compRatio=17,
+// compThreshold=18, compRelease=19, compFastAttack=20, gateRange=21, gateThreshold=22,
+// gateRelease=23, gateFastAttack=24, expander=25, dynOn=26, order=27, filtersToSidechain=28,
+// output=29, phase=30, compMix=31, voicing=32, filterSplit=33, analog=69, eqToSidechain=75)
+pub fn translate_waves_ssl_channel(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    if slot.kind != EffectKind::RidgeStrip || rw.len() < 31 {
+        return 0;
+    }
+    let at = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let gain = |db: f64| lin_norm(db, -15.0, 15.0);
+    let p = &mut slot.params;
+    p[32] = 1.0; // voicing: E
+    p[15] = 0.0; // curve
+    p[0] = lin_norm(at(40, 0.0), -20.0, 20.0); // input
+    p[29] = lin_norm(at(30, 0.0), -20.0, 20.0); // output
+    p[30] = if at(39, 0.0) > 0.5 { 1.0 } else { 0.0 }; // phase
+    let hp = at(27, 0.0);
+    p[1] = if hp >= 16.5 { log_norm(hp.min(350.0), 16.0, 350.0).max(1e-4) } else { 0.0 }; // hpf
+    let lpk = at(28, 30.0);
+    // Ridge's low-pass law runs 22 kHz (dial 0) .. 3 kHz (dial 1), log
+    p[2] = if lpk < 25.0 { ((22000.0 / (lpk * 1000.0)).ln() / (22000.0_f64 / 3000.0).ln()).clamp(0.0, 1.0).max(1e-4) as f32 } else { 0.0 };
+    p[3] = gain(at(14, 0.0)); // lfGain
+    p[4] = log_norm(at(15, 60.0), 30.0, 450.0); // lfFreq
+    p[5] = if at(13, 0.0) > 0.5 { 1.0 } else { 0.0 }; // lfBell
+    p[6] = gain(at(16, 0.0)); // lmfGain
+    p[7] = log_norm(at(17, 0.5) * 1000.0, 200.0, 2500.0); // lmfFreq
+    p[8] = (1.0 - dial_from_q(at(18, 2.5))) as f32; // lmfQ
+    p[9] = gain(at(19, 0.0)); // hmfGain
+    p[10] = log_norm(at(20, 3.5) * 1000.0, 600.0, 7000.0); // hmfFreq
+    p[11] = (1.0 - dial_from_q(at(21, 1.5))) as f32; // hmfQ
+    p[12] = gain(at(23, 0.0)); // hfGain
+    p[13] = log_norm(at(24, 8.0) * 1000.0, 1500.0, 16000.0); // hfFreq
+    p[14] = if at(22, 0.0) > 0.5 { 1.0 } else { 0.0 }; // hfBell
+    p[16] = if at(25, 0.0) > 0.5 { 0.0 } else { 1.0 }; // eqOn
+    let ratio = at(1, 1.0).max(1.0);
+    p[17] = if ratio >= 99.0 { 1.0 } else { ((ratio - 1.0) / 19.0).clamp(0.0, 0.998).sqrt() as f32 }; // compRatio
+    p[18] = lin_norm(at(0, 0.0), -20.0, 10.0); // compThreshold
+    p[19] = log_norm(at(3, 0.4).clamp(0.1, 4.0), 0.1, 4.0); // compRelease
+    p[20] = if at(2, 2.0) == 1.0 { 1.0 } else { 0.0 }; // compFastAttack
+    p[21] = lin_norm(at(6, 0.0), 0.0, 40.0); // gateRange
+    p[22] = lin_norm(at(5, -30.0), -30.0, 10.0); // gateThreshold
+    p[23] = log_norm(at(9, 0.2).clamp(0.1, 4.0), 0.1, 4.0); // gateRelease
+    p[24] = if at(8, 0.0) > 0.5 { 1.0 } else { 0.0 }; // gateFastAttack
+    p[25] = if at(7, 0.0) > 0.5 { 0.0 } else { 1.0 }; // expander
+    p[26] = if at(11, 0.0) > 0.5 { 0.0 } else { 1.0 }; // dynOn
+    p[27] = if at(12, 0.0) > 0.5 { 0.0 } else { 1.0 }; // order: on = dynamics before EQ
+    p[33] = if at(29, 1.0) == 1.0 { 1.0 } else { 0.0 }; // filterSplit
+    p[28] = 0.0; // filtersToSidechain
+    p[31] = 1.0; // compMix
+    p[69] = if at(31, 0.0) > 0.5 { 1.0 } else { 0.0 }; // analog
+    p[75] = if at(26, 0.0) > 0.5 { 1.0 } else { 0.0 }; // eqToSidechain (Dyn S.C.)
+    32
+}
+
+// Ridge's G-channel law indices (MixSuite.h ridge::Param): gEqLaw 93, gLfGain … gHmfGain 94 … 99,
+// gLmfDiv3 / gHmfX3 108 / 109, gHmfKHz … gHfKHz 136 … 139.
+const G_EQ_LAW: usize = 93;
+const G_LF_GAIN: usize = 94;
+const G_LF_HZ: usize = 95;
+const G_LMF_GAIN: usize = 96;
+const G_LMF_KHZ: usize = 97;
+const G_LMF_Q: usize = 98;
+const G_HMF_GAIN: usize = 99;
+const G_LMF_DIV3: usize = 108;
+const G_HMF_X3: usize = 109;
+const G_HMF_KHZ: usize = 136;
+const G_HMF_Q: usize = 137;
+const G_HF_GAIN: usize = 138;
+const G_HF_KHZ: usize = 139;
+
+// The G-channel band scales (MixSuite.cpp gch::): linear dB over ±20, log over each band's range,
+// Q linear 0.1 … 3.5.
+fn gch_gain_value(db: f64) -> f32 {
+    lin_norm(db, -20.0, 20.0)
+}
+fn gch_q_value(q: f64) -> f32 {
+    ((q - 0.1) / 3.4).clamp(0.0, 1.0) as f32
+}
+
+// SSL G-Channel (57 RealWorld values) -> Ridge Strip. Runs the E-Channel translation first (its
+// E fields stay), then clears the LF / HF bell switches, applies the ÷3 / ×3 mid-band switches
+// and sets the G law's own bands. (C++ translateWavesSslG, round 190mm / 190mt)
+pub fn translate_waves_ssl_g(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let n = translate_waves_ssl_channel(state, slot);
+    if n == 0 {
+        return 0;
+    }
+    let rw = foreign_state::waves_real_world_params(state);
+    let at = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let p = &mut slot.params;
+    p[5] = 0.0; // lfBell
+    p[14] = 0.0; // hfBell
+    if at(55, 0.0) > 0.5 {
+        p[7] = log_norm(at(17, 0.5) * 1000.0 / 3.0, 200.0, 2500.0); // lmfFreq ÷3
+    }
+    if at(56, 0.0) > 0.5 {
+        p[10] = log_norm(at(20, 3.5) * 3000.0, 600.0, 7000.0); // hmfFreq ×3
+    }
+    let div3 = at(55, 0.0) > 0.5;
+    let x3 = at(56, 0.0) > 0.5;
+    p[G_EQ_LAW] = 1.0;
+    p[G_LF_GAIN] = gch_gain_value(at(14, 0.0));
+    p[G_LF_HZ] = log_norm(at(15, 60.0), 30.0, 450.0);
+    p[G_LMF_GAIN] = gch_gain_value(at(16, 0.0));
+    p[G_LMF_KHZ] = log_norm(at(17, 0.5), 0.2, 2.5);
+    p[G_LMF_Q] = gch_q_value(at(18, 2.5));
+    p[G_HMF_GAIN] = gch_gain_value(at(19, 0.0));
+    p[G_HMF_KHZ] = log_norm(at(20, 3.5), 0.6, 7.0);
+    p[G_HMF_Q] = gch_q_value(at(21, 1.5));
+    p[G_HF_GAIN] = gch_gain_value(at(23, 0.0));
+    p[G_HF_KHZ] = log_norm(at(24, 8.0), 1.5, 16.0);
+    p[G_LMF_DIV3] = if div3 { 1.0 } else { 0.0 };
+    p[G_HMF_X3] = if x3 { 1.0 } else { 0.0 };
+    n + 2
+}
+
+// Prism Multiband's parameter layout (DynamicsSuite.h dyn::prism::Global / Field): four legacy bands
+// of 10 fields, then the globals. Only the C4 translation's indices are transcribed here.
+const PRISM_MIX: usize = 45;
+const PRISM_INPUT: usize = 46;
+const PRISM_OUTPUT: usize = 47;
+const PRISM_BAND_COUNT: usize = 76;
+const PRISM_BAND_LAYOUT: usize = 123;
+const PRISM_C4_LAW: usize = 159;
+const PRISM_C4_Q: usize = 160;
+const PRISM_XOVER0: usize = 40;
+const PRISM_F_THRESHOLD: usize = 0;
+const PRISM_F_RANGE: usize = 2;
+const PRISM_F_MODE: usize = 3;
+const PRISM_F_KNEE: usize = 4;
+const PRISM_F_ATTACK: usize = 5;
+const PRISM_F_RELEASE: usize = 6;
+const PRISM_F_LEVEL: usize = 7;
+const PRISM_F_ENABLED: usize = 8;
+const PRISM_F_SOLO: usize = 9;
+const PRISM_FIELDS_PER_BAND: usize = 10;
+
+fn prism_param(band: usize, field: usize) -> usize {
+    band * PRISM_FIELDS_PER_BAND + field
+}
+
+// Prism's value laws (DynamicsSuite.cpp prism::), transcribed for the C4 translation.
+fn prism_threshold_value(db: f64) -> f32 {
+    let u = 1.0 - (-db / 90.0).clamp(0.0, 1.0);
+    (u * u) as f32
+}
+fn prism_crossover_value(hz: f64) -> f32 {
+    log_norm(hz.clamp(30.0, 18000.0), 30.0, 18000.0)
+}
+fn prism_band_count_value(n: i32) -> f32 {
+    ((n.clamp(1, 6) - 1) as f64 / 5.0) as f32
+}
+fn prism_c4_attack_value(ms: f64) -> f32 {
+    ((ms.max(0.5) / 0.5).ln() / 1000f64.ln()).clamp(0.0, 1.0) as f32
+}
+fn prism_c4_release_value(ms: f64) -> f32 {
+    ((ms.max(5.0) / 5.0).ln() / 1000f64.ln()).clamp(0.0, 1.0) as f32
+}
+fn prism_c4_law_value(opto: bool) -> f32 {
+    if opto { 0.25 } else { 0.125 }
+}
+fn prism_c4_q_value(q: f64) -> f32 {
+    ((q - 0.1) / 0.65).clamp(0.0, 1.0) as f32
+}
+
+// Waves C4 (70 RealWorld values: 0 / 1 / 2 crossovers Hz, 3 crossover Q, 7 output dB; band b at
+// 14 + 14 b: +2 solo, +3 bypass, +4 gain dB, +5 threshold dB, +6 range dB, +7 knee, +8 attack ms,
+// +9 release ms, +11 behaviour) -> Prism Multiband's four bands, with the hidden C4 law.
+// (C++ translateWavesC4, round 190mg)
+pub fn translate_waves_c4(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    if slot.kind != EffectKind::PrismMultiband || rw.len() < 70 || waves_value(&rw, 0).is_none() || waves_value(&rw, 19).is_none() {
+        return 0;
+    }
+    let v = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let set = |p: &mut [f32], k: usize, x: f32| p[k] = x.clamp(0.0, 1.0);
+    {
+        let p = &mut slot.params;
+        set(p, PRISM_BAND_LAYOUT, 0.0);
+        set(p, PRISM_BAND_COUNT, prism_band_count_value(4));
+        const DEFAULTS_HZ: [f64; 3] = [92.0, 4000.0, 11071.0];
+        for k in 0..3 {
+            set(p, PRISM_XOVER0 + k, prism_crossover_value(v(k, DEFAULTS_HZ[k])));
+        }
+    }
+    let mut opto = false;
+    for b in 0..4 {
+        let at = |f: usize, fallback: f64| v(14 + 14 * b + f, fallback);
+        let p = &mut slot.params;
+        set(p, prism_param(b, PRISM_F_THRESHOLD), prism_threshold_value(at(5, -30.0).clamp(-90.0, 0.0)));
+        set(p, prism_param(b, PRISM_F_RANGE), ((at(6, -8.0).clamp(-30.0, 30.0) + 30.0) / 60.0) as f32);
+        set(p, prism_param(b, PRISM_F_KNEE), (at(7, 0.5).clamp(0.0, 0.75) * 64.0 / 48.0) as f32);
+        set(p, prism_param(b, PRISM_F_ATTACK), prism_c4_attack_value(at(8, 10.0)));
+        set(p, prism_param(b, PRISM_F_RELEASE), prism_c4_release_value(at(9, 50.0)));
+        set(p, prism_param(b, PRISM_F_LEVEL), ((at(4, 0.0).clamp(-30.0, 30.0) + 30.0) / 60.0) as f32);
+        set(p, prism_param(b, PRISM_F_MODE), 0.0);
+        set(p, prism_param(b, PRISM_F_ENABLED), if at(3, 0.0) >= 0.5 { 0.0 } else { 1.0 });
+        set(p, prism_param(b, PRISM_F_SOLO), if at(2, 0.0) >= 0.5 { 1.0 } else { 0.0 });
+        opto = opto || at(11, 0.0) >= 0.5;
+    }
+    let p = &mut slot.params;
+    set(p, PRISM_MIX, 1.0);
+    set(p, PRISM_INPUT, 0.5);
+    set(p, PRISM_OUTPUT, ((v(7, 0.0).clamp(-36.0, 36.0) + 36.0) / 72.0) as f32);
+    p[PRISM_C4_LAW] = prism_c4_law_value(opto);
+    p[PRISM_C4_Q] = prism_c4_q_value(v(3, 0.6));
+    40
+}
+
+// Facet EQ's layout (FacetEq.h facet::) and value laws, transcribed for the Waves EQ translations.
+const FACET_BANDS: usize = 8;
+const FACET_FIELDS_PER_BAND: usize = 5;
+const FACET_OUTPUT: usize = 40;
+const FACET_WAVES_LAW: usize = 130;
+const FACET_WAVES_BAND0: usize = 131;
+// facet::Shape
+const FACET_SHAPE_OFF: i32 = 0;
+const FACET_SHAPE_BELL: i32 = 1;
+const FACET_SHAPE_LOW_SHELF: i32 = 2;
+const FACET_SHAPE_HIGH_SHELF: i32 = 3;
+const FACET_SHAPE_LOW_CUT: i32 = 4;
+const FACET_SHAPE_HIGH_CUT: i32 = 5;
+// facet::WaveCode
+const FACET_WAVE_LOW_SHELF1: i32 = 10;
+const FACET_WAVE_HIGH_SHELF1: i32 = 11;
+const FACET_WAVE_BUTTER_HIGH_PASS: i32 = 12;
+const FACET_WAVE_BUTTER_LOW_PASS: i32 = 13;
+const FACET_WAVE_Q10_BELL_TAN: i32 = 14;
+const FACET_WAVE_Q10_PQ_BELL_X: i32 = 15;
+const FACET_WAVE_REQ_BELL: i32 = 1;
+const FACET_WAVE_REQ_LOW_SHELF: i32 = 4;
+const FACET_WAVE_REQ_HIGH_SHELF: i32 = 5;
+const FACET_WAVE_RBJ_LOW_SHELF: i32 = 6;
+const FACET_WAVE_RBJ_HIGH_SHELF: i32 = 7;
+const FACET_WAVE_REQ_HIGH_PASS: i32 = 8;
+const FACET_WAVE_REQ_LOW_PASS: i32 = 9;
+
+fn facet_param(band: usize, field: usize) -> usize {
+    band * FACET_FIELDS_PER_BAND + field
+}
+fn facet_shape_value(shape: i32) -> f32 {
+    shape as f32 / 8.0
+}
+fn facet_hz_value(hz: f64) -> f32 {
+    ((hz / 10.0).ln() / 3000f64.ln()).clamp(0.0, 1.0) as f32
+}
+fn facet_gain_value(db: f64) -> f32 {
+    (db / 60.0 + 0.5).clamp(0.0, 1.0) as f32
+}
+fn facet_q_value(q: f64) -> f32 {
+    ((q / 0.025).ln() / 1600f64.ln()).clamp(0.0, 1.0) as f32
+}
+fn facet_slope_value(db_per_oct: i32) -> f32 {
+    const SLOPES: [i32; 9] = [6, 12, 18, 24, 30, 36, 48, 72, 96];
+    for (i, &s) in SLOPES.iter().enumerate() {
+        if s >= db_per_oct {
+            return i as f32 / 8.0;
+        }
+    }
+    1.0
+}
+fn facet_wave_code_value(code: i32) -> f32 {
+    code.clamp(0, 15) as f32 / 64.0
+}
+fn facet_set_band(p: &mut [f32], b: usize, shape: i32, code: i32, hz: f64, db: f64, q: f64, slope: i32) {
+    p[facet_param(b, 0)] = facet_shape_value(shape);
+    p[facet_param(b, 1)] = facet_hz_value(hz);
+    p[facet_param(b, 2)] = facet_gain_value(db);
+    p[facet_param(b, 3)] = facet_q_value(q);
+    p[facet_param(b, 4)] = facet_slope_value(slope);
+    p[FACET_WAVES_BAND0 + b] = facet_wave_code_value(code);
+}
+fn facet_off_band(p: &mut [f32], b: usize) {
+    p[facet_param(b, 0)] = facet_shape_value(FACET_SHAPE_OFF);
+    p[FACET_WAVES_BAND0 + b] = 0.0;
+}
+
+// Waves Q10 (122 RealWorld values: band k at 5 k: in, type (0 bell, 1 low shelf, 2 high shelf, 3 low pass,
+// 4 high pass, 5 PQ bell), gain dB, frequency Hz, Q; 100 / 102 input / output gain) -> Facet EQ's eight
+// bands, the eight with the largest effect kept (cuts first, then by |gain|), on the Waves design law.
+// (C++ translateWavesQ10, round 190mm / 190mt)
+pub fn translate_waves_q10(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    if slot.kind != EffectKind::FacetEq || rw.len() < 103 || waves_value(&rw, 3).is_none() || waves_value(&rw, 48).is_none() {
+        return 0;
+    }
+    let v = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    struct Band {
+        kind: i64,
+        db: f64,
+        hz: f64,
+        q: f64,
+        weight: f64,
+    }
+    let mut bands_in: Vec<Band> = Vec::new();
+    for k in 0..10 {
+        let i = 5 * k;
+        if v(i, 0.0) < 0.5 {
+            continue;
+        }
+        let kind = v(i + 1, 0.0).round() as i64;
+        let db = v(i + 2, 0.0).clamp(-18.0, 18.0);
+        let hz = v(i + 3, 1000.0).clamp(10.0, 22000.0);
+        let q = v(i + 4, 7.0).clamp(0.5, 100.0);
+        let weight = if kind == 3 || kind == 4 { 1e9 } else { db.abs() };
+        bands_in.push(Band { kind, db, hz, q, weight });
+    }
+    bands_in.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap_or(std::cmp::Ordering::Equal));
+    bands_in.truncate(FACET_BANDS);
+    for k in 0..FACET_BANDS {
+        let Some(b) = bands_in.get(k) else {
+            slot.params[facet_param(k, 0)] = facet_shape_value(FACET_SHAPE_OFF);
+            slot.params[FACET_WAVES_BAND0 + k] = 0.0;
+            continue;
+        };
+        // shape, design code, Q, slope (the C++ switch: type 1/2 shelves, 3/4 cuts, 5 PQ bell, else bell)
+        let (shape, code, q, slope) = match b.kind {
+            1 => (FACET_SHAPE_LOW_SHELF, FACET_WAVE_LOW_SHELF1, 0.7071, 6),
+            2 => (FACET_SHAPE_HIGH_SHELF, FACET_WAVE_HIGH_SHELF1, 0.7071, 6),
+            3 => (FACET_SHAPE_HIGH_CUT, FACET_WAVE_BUTTER_LOW_PASS, 1.0, 12),
+            4 => (FACET_SHAPE_LOW_CUT, FACET_WAVE_BUTTER_HIGH_PASS, 1.0, 12),
+            5 => (FACET_SHAPE_BELL, FACET_WAVE_Q10_PQ_BELL_X, b.q / 4.0, 12),
+            _ => (FACET_SHAPE_BELL, FACET_WAVE_Q10_BELL_TAN, b.q / 4.0, 12),
+        };
+        slot.params[facet_param(k, 0)] = facet_shape_value(shape);
+        slot.params[facet_param(k, 1)] = facet_hz_value(b.hz);
+        slot.params[facet_param(k, 2)] = facet_gain_value(b.db);
+        slot.params[facet_param(k, 3)] = facet_q_value(q);
+        slot.params[facet_param(k, 4)] = facet_slope_value(slope);
+        slot.params[FACET_WAVES_BAND0 + k] = facet_wave_code_value(code);
+    }
+    slot.params[FACET_OUTPUT] = ((v(100, 0.0) + v(102, 0.0)) / 48.0 + 0.5).clamp(0.0, 1.0) as f32;
+    slot.params[FACET_WAVES_LAW] = 1.0;
+    3 + 5 * bands_in.len() as i32
+}
+
+// Waves Renaissance EQ (REQ 2 / 4 / 6, one layout, 140 RealWorld values: band k at 5 k: on, type, gain dB,
+// frequency Hz, Q; 60 / 61 output gain left / right) -> Facet EQ's bands 0 … 5 on the Waves design law,
+// bands 6 / 7 off. Types: 0 bell; 2 high pass (band 0) / low pass (band 5); 3 resonant shelf (band 0 low,
+// band 5 high); 1 low shelf on bands 0 … 2, high shelf on 3 … 5. (C++ translateWavesReq, round 190mm)
+pub fn translate_waves_req(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    if slot.kind != EffectKind::FacetEq || rw.len() < 62 || waves_value(&rw, 3).is_none() || waves_value(&rw, 28).is_none() {
+        return 0;
+    }
+    let v = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let mut n = 0;
+    for k in 0..6 {
+        let i = 5 * k;
+        if v(i, 0.0) < 0.5 {
+            facet_off_band(&mut slot.params, k);
+            continue;
+        }
+        n += 1;
+        let kind = v(i + 1, 0.0).round() as i64;
+        let db = v(i + 2, 0.0).clamp(-18.0, 18.0);
+        let hz = v(i + 3, 1000.0).clamp(10.0, 22000.0);
+        let q = v(i + 4, 1.0).clamp(0.1, 10.0);
+        let (shape, code, gain, q, slope) = if kind == 0 {
+            (FACET_SHAPE_BELL, FACET_WAVE_REQ_BELL, db, q, 12)
+        } else if k == 0 && kind == 2 {
+            (FACET_SHAPE_LOW_CUT, FACET_WAVE_REQ_HIGH_PASS, 0.0, q, 18)
+        } else if k == 5 && kind == 2 {
+            (FACET_SHAPE_HIGH_CUT, FACET_WAVE_REQ_LOW_PASS, 0.0, q, 18)
+        } else if k == 0 && kind == 3 {
+            (FACET_SHAPE_LOW_SHELF, FACET_WAVE_RBJ_LOW_SHELF, db, q, 12)
+        } else if k == 5 && kind == 3 {
+            (FACET_SHAPE_HIGH_SHELF, FACET_WAVE_RBJ_HIGH_SHELF, db, q, 12)
+        } else if k <= 2 {
+            (FACET_SHAPE_LOW_SHELF, FACET_WAVE_REQ_LOW_SHELF, db, q, 12)
+        } else {
+            (FACET_SHAPE_HIGH_SHELF, FACET_WAVE_REQ_HIGH_SHELF, db, q, 12)
+        };
+        facet_set_band(&mut slot.params, k, shape, code, hz, gain, q, slope);
+    }
+    facet_off_band(&mut slot.params, 6);
+    facet_off_band(&mut slot.params, 7);
+    slot.params[FACET_OUTPUT] = (v(60, 0.0) / 48.0 + 0.5).clamp(0.0, 1.0) as f32;
+    slot.params[FACET_WAVES_LAW] = 1.0;
+    2 + 5 * n
 }
 
 // Waves Tune Real-Time: key/scale and note switches from its state, Note Transition (RealWorld
@@ -3980,7 +4625,17 @@ mod tests {
         assert!(raw_translator_named("auto-tune-pro").is_some());
         assert!(raw_translator_named("waves-tune").is_some());
         assert!(raw_translator_named("soundtoys-echoboy").is_some());
-        assert!(raw_translator_named("waves-rcomp").is_none()); // known, not applied yet
+        assert!(raw_translator_named("waves-rcomp").is_some());
+        assert!(raw_translator_named("waves-deesser").is_some());
+        assert!(raw_translator_named("waves-cla-2a").is_some());
+        assert!(raw_translator_named("waves-l2").is_some());
+        assert!(raw_translator_named("waves-sslcomp").is_some());
+        assert!(raw_translator_named("waves-sslcomp-bus").is_some());
+        assert!(raw_translator_named("waves-ssl-channel").is_some());
+        assert!(raw_translator_named("waves-ssl-g-channel").is_some());
+        assert!(raw_translator_named("waves-c4").is_some());
+        assert!(raw_translator_named("waves-q10").is_some());
+        assert!(raw_translator_named("waves-req").is_some());
         let (entries, errors) = parse_substitute_table(
             "[a]\nlynx = Aether\ntranslate = fresh-air\n[b]\nlynx = Aether\ntranslate = bogus-translator\n[c]\nlynx = Aether\ntranslate = pro-q4\n",
         );
@@ -4051,5 +4706,634 @@ mod tests {
         let before = plain.params;
         assert_eq!(translate_auto_tune_pro(b"nothing", &mut plain), 0);
         assert_eq!(plain.params, before);
+    }
+
+    // tests/Substitutes113Tests.inc: waves_vocal_states_translated_round113 (RComp) +
+    // gentle_defaults_of_unreadable_vocal_substitutes_round113 (RComp part)
+    #[test]
+    fn waves_rcomp_translator_round113() {
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component(
+            "RComp",
+            "160.31 -15 0 * * * * * 0.5 2.96 56.23 10 0 0 149.62 120 0 0 1 0.4 0 1.5 0 * * * 100 0",
+            "SETUP_A",
+        ));
+        let entry = find_plugin_substitute(&id, false).expect("waves-rcomp entry");
+        assert_eq!(entry.key, "waves-rcomp");
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 6);
+        assert_eq!(slot.kind, EffectKind::Compressor);
+        assert_eq!(slot.params[8], 1.0); // vintage voicing
+        assert!((slot.params[0] - 0.75).abs() < 1e-4); // threshold -15 dB of -60..0
+        assert!((slot.params[1] - (2.96 - 1.0) / 19.0).abs() < 1e-6); // ratio 2.96 of 1..20
+        assert_eq!(slot.params[6], 1.0); // mix 100 %
+        assert_eq!(slot.params[9], 0.0); // ARC off (value 17 = 0)
+        assert_eq!(slot.params[20], 1.0); // compressorRenLaw
+        let r = 2.96f64;
+        assert!((slot.params[14] as f64 - 0.625 * (1.0 - r.ln() / 50.0f64.ln())).abs() < 1e-6);
+
+        // unreadable state: the entry's gentle default preset (2:1 above -15 dBFS, auto gain)
+        let (plain, _n) = make_substitute_slot(&entry, None);
+        assert!((plain.params[0] - 0.75).abs() < 1e-6 && (plain.params[1] - 0.0526).abs() < 1e-6 && plain.params[5] >= 0.5);
+
+        // missing ratio (value 9 = "*"): nothing translated; wrong kind: unchanged
+        let mut blind = PluginIdentity { state: fl_vst3_state(&waves_component("RComp", "160 -15 0", "SETUP_A")), ..Default::default() };
+        let mut comp = make_effect_slot(EffectKind::Compressor);
+        let before = comp.params;
+        assert_eq!(translate_waves_rcomp(&blind.state, &mut comp), 0);
+        assert_eq!(comp.params, before);
+        blind.state = fl_vst3_state(&waves_component(
+            "RComp",
+            "160.31 -15 0 * * * * * 0.5 2.96",
+            "SETUP_A",
+        ));
+        let mut other = make_effect_slot(EffectKind::Aether);
+        let before = other.params;
+        assert_eq!(translate_waves_rcomp(&blind.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Substitutes113Tests.inc: waves_vocal_states_translated_round113 (DeEsser part) +
+    // gentle_defaults_of_unreadable_vocal_substitutes_round113 (DeEsser part)
+    #[test]
+    fn waves_deesser_translator_round113() {
+        // her DeEsser: 5506 Hz, -24.2 dB, high-pass side chain, split, output -> 5 translated
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component("DeEsser", "5506 2 -24.2 7 0.5 10 * * * * 0 3.98 32 1 0", "SETUP_A"));
+        let entry = find_plugin_substitute(&id, false).expect("waves-deesser entry");
+        assert_eq!(entry.key, "waves-deesser");
+        assert_eq!(entry.effect, EffectKind::HushDeEsser);
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 5);
+        assert_eq!(slot.kind, EffectKind::HushDeEsser);
+        assert_eq!(slot.params[9], 1.0); // voicing: classic split
+        // hush::hz: logMap(v, 2000, 16000); classicThresholdDb: lin(v, -80, 0)
+        let hz = 2000.0 * 8f64.powf(slot.params[0] as f64);
+        assert!((hz - 5506.0).abs() < 1.0, "hz={hz}");
+        assert!((slot.params[1] as f64 * 80.0 - 80.0 + 24.2).abs() < 0.01);
+        assert_eq!(slot.params[3], 0.0); // mode (value 14 = 0)
+        assert_eq!(slot.params[4], 0.0); // detector (value 13 = 1: high-pass)
+        assert_eq!(slot.params[5], 0.0); // listen (value 10 = 0)
+        assert_eq!(slot.params[8], 0.5); // output
+
+        // short state "8000 2 -24.2 7": frequency + threshold only -> 2 translated
+        let mut short = PluginIdentity { format: ForeignPluginFormat::Vst3, ..Default::default() };
+        short.state = fl_vst3_state(&waves_component("DeEsser", "8000 2 -24.2 7", "SETUP_A"));
+        let (slot, n) = make_substitute_slot(&entry, Some(&short));
+        assert_eq!(n, 2);
+        let hz = 2000.0 * 8f64.powf(slot.params[0] as f64);
+        assert!((hz - 8000.0).abs() < 1.0, "hz={hz}");
+        assert!((slot.params[1] as f64 * 80.0 - 80.0 + 24.2).abs() < 0.01);
+        assert_eq!(slot.params[9], 1.0);
+
+        // unreadable state: the entry's gentle preset (5.5 kHz extended, -20 dBFS, at most 4 dB)
+        let (plain, _n) = make_substitute_slot(&entry, None);
+        assert!((plain.params[0] - 0.4393).abs() < 1e-6 && (plain.params[1] - 0.667).abs() < 1e-6 && (plain.params[2] - 0.167).abs() < 1e-6);
+        assert!((2000.0 * 10f64.powf(plain.params[0] as f64) - 5500.0).abs() < 60.0); // extended hpHz law
+        assert!((plain.params[1] as f64 * 60.0 - 60.0 + 20.0).abs() < 0.1); // thresholdDb lin(-60,0)
+        assert!((plain.params[2] as f64 * 24.0 - 4.0).abs() < 0.1); // rangeDb lin(0,24)
+
+        // no frequency value (value 0 = "*"): nothing; wrong kind: unchanged
+        let mut comp = make_effect_slot(EffectKind::HushDeEsser);
+        let before = comp.params;
+        let blind = fl_vst3_state(&waves_component("DeEsser", "* 2 -24.2", "SETUP_A"));
+        assert_eq!(translate_waves_deesser(&blind, &mut comp), 0);
+        assert_eq!(comp.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_deesser(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Substitutes113Tests.inc: waves_vocal_states_translated_round113 (CLA-2A part)
+    #[test]
+    fn waves_cla_2a_translator_round113() {
+        let mut values = String::new();
+        for i in 0..208 {
+            values.push_str(match i {
+                38 => "48.96 ",
+                74 => "62.6 ",
+                204 => "100 ",
+                140 => "2 ",
+                _ => "0 ",
+            });
+        }
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component("CLA-2A", &values, "SETUP_A"));
+        let entry = find_plugin_substitute(&id, false).expect("waves-cla-2a entry");
+        assert_eq!(entry.key, "waves-cla-2a");
+        assert_eq!(entry.effect, EffectKind::GlowLeveler);
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 8);
+        assert_eq!(slot.kind, EffectKind::GlowLeveler);
+        assert_eq!(slot.params[7], 1.0); // voicing: opto classic
+        assert_eq!(slot.params[2], 0.0); // mode: compress (value 112 = 0)
+        assert!((slot.params[1] - 0.4896).abs() < 1e-6); // gain 48.96 / 100
+        assert!((slot.params[0] - 0.626).abs() < 1e-6); // peak reduction 62.6 / 100
+        assert_eq!(slot.params[4], 1.0); // mix 100 %
+        assert_eq!(slot.params[9], 0.0); // analog off (value 140 = 2)
+        assert_eq!(slot.params[3], 0.0); // emphasis (value 153 = 0)
+        assert!((slot.params[5] - 0.5).abs() < 1e-6); // trim 0 dB of -18..18
+        assert_eq!(slot.params[8], 1.0); // optoLaw
+        assert_eq!(slot.params[10], 1.0); // releaseLaw
+        assert!((slot.params[11] - 0.626).abs() < 1e-6); // makeupRef = peakReduction
+        assert!((slot.params[12] - 0.5).abs() < 1e-6); // vuDisplay GR (value 17 = 0)
+        assert_eq!(slot.params[15], 1.0); // cellLaw
+
+        // unreadable state: the entry preset (light leveling)
+        let (plain, _n) = make_substitute_slot(&entry, None);
+        assert!((plain.params[0] - 0.30).abs() < 1e-6 && (plain.params[1] - 0.067).abs() < 1e-6);
+
+        // missing reduction (value 74 = "*"): nothing; wrong kind: unchanged
+        let blind = fl_vst3_state(&waves_component("CLA-2A", &values.replacen("62.6", "*", 1), "SETUP_A"));
+        let mut glow = make_effect_slot(EffectKind::GlowLeveler);
+        let before = glow.params;
+        assert_eq!(translate_waves_cla_2a(&blind, &mut glow), 0);
+        assert_eq!(glow.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_cla_2a(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190jhTests.inc: parity190jh_waves_l2_sslcomp_supertap_are_translated (L2 part)
+    #[test]
+    fn waves_l2_translator_round190jh() {
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component("L2", "100 -6 -1 * * * * * 0 0 0 1 2 0 0 0.1", "SETUP_A"));
+        let entry = find_plugin_substitute(&id, false).expect("waves-l2 entry");
+        assert_eq!(entry.key, "waves-l-series");
+        assert_eq!(entry.effect, EffectKind::Limiter);
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 6);
+        assert_eq!(slot.kind, EffectKind::Limiter);
+        assert!((slot.params[0] - 11.0 / 12.0).abs() < 1e-5); // ceiling -1 dB of -12..0
+        assert!((slot.params[1] - 5.0 / 24.0).abs() < 1e-5); // gain = ceiling - threshold = 5 dB
+        assert!((slot.params[2] - 0.5).abs() < 1e-6); // release 100 ms of 10..1000 log
+        assert!((slot.params[3] - 1.0 / 16.0).abs() < 1e-6); // l2LawValue
+        assert_eq!(slot.params[4], 0.0); // ARC off (value 13 = 0)
+        assert_eq!(slot.params[5], 0.0); // trim (--gainDb < 0)
+        assert!((slot.params[6] - 24.0 / 32.0).abs() < 1e-6); // IDR bits: quantize 0 = 24 bits
+        assert!((slot.params[7] - 0.5).abs() < 1e-6); // dither Type 1 (value 11 = 1)
+        assert!((slot.params[8] - 3.0 / 8.0).abs() < 1e-6); // shaping normal (value 12 = 2)
+
+        // ARC on, 1 ms dial (clamped to the 10 ms floor -> release 0)
+        let mut arc_id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: id.name.clone(), ..Default::default() };
+        arc_id.state = fl_vst3_state(&waves_component("L2", "1 -3 -0.3 * * * * * 0 0 0 1 2 1 0 0.1", "SETUP_A"));
+        let (arc, n) = make_substitute_slot(&entry, Some(&arc_id));
+        assert_eq!(n, 6);
+        assert_eq!(arc.params[2], 0.0);
+        assert_eq!(arc.params[4], 1.0); // ARC on
+
+        // threshold above ceiling: gain clamps to 0, trim takes the negative gain
+        let mut above_id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: id.name.clone(), ..Default::default() };
+        above_id.state = fl_vst3_state(&waves_component("L2", "10 -1 -6 * * * * * 0 0 0 1 2 0 0 0.1", "SETUP_A"));
+        let (above, _n) = make_substitute_slot(&entry, Some(&above_id));
+        assert_eq!(above.params[1], 0.0); // gainDb = -5 -> clamped
+        assert!((above.params[5] - 5.0 / 24.0).abs() < 1e-6); // trim = 5/24
+
+        // L3: not translated (its own list), slot unchanged
+        let l3 = fl_vst3_state(&waves_component("L3", "1 -3 -0.3 * * * * * 0 0 0 1 2 1 0 0.1", "SETUP_A"));
+        let mut lim = make_effect_slot(EffectKind::Limiter);
+        let before = lim.params;
+        assert_eq!(translate_waves_l2(&l3, &mut lim), 0);
+        assert_eq!(lim.params, before);
+        // wrong kind: unchanged
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_l2(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190jhTests.inc: parity190jh_waves_l2_sslcomp_supertap_are_translated (SSLComp part,
+    // Crest bus entry) + tests/Parity190ktTests.inc: parity190kt_waves_sslcomp_translates_onto_crest_console_law;
+    // classic Compressor translator (waves-sslcomp) values derived from translateWavesSslComp.
+    #[test]
+    fn waves_sslcomp_translators_round190jh_190kt() {
+        fn list22(set: &[(usize, &str)]) -> String {
+            let mut v = vec!["0"; 22];
+            for &(i, s) in set {
+                v[i] = s;
+            }
+            v.join(" ")
+        }
+        let ratio_of = |v: f32| (100.0f64.ln() * (v as f64).powf(2.2)).exp(); // crest::ratioLaw
+
+        // --- waves-sslcomp-bus via the [waves-sslcomp] Crest entry (Parity190jh/190kt case) ---
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component("SSLComp", &list22(&[(0, "4"), (1, "0"), (3, "5"), (4, "4"), (5, "2"), (8, "1"), (19, "100"), (21, "100")]), "SETUP_A"));
+        let entry = find_plugin_substitute(&id, false).expect("waves-sslcomp entry");
+        assert_eq!(entry.key, "waves-sslcomp");
+        assert_eq!(entry.effect, EffectKind::CrestCompressor);
+        assert_eq!(entry.translator, "waves-sslcomp-bus");
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 22);
+        assert_eq!(slot.kind, EffectKind::CrestCompressor);
+        assert_eq!(slot.params[52], 1.0); // busLaw: console law
+        assert!((slot.params[0] - 0.9).abs() < 1e-6); // style: bus (9 of 11)
+        assert_eq!(slot.params[7], 1.0); // autoRelease (release step 4 = Auto)
+        assert_eq!(slot.params[34], 0.0); // autoGain
+        let attack_ms = 0.005 * 50000f64.powf(slot.params[5] as f64); // crest::attackMs logMap(0.005, 250)
+        assert!((attack_ms - 111.0).abs() < 0.5, "attack={attack_ms}");
+        assert!((slot.params[37] as f64 * 72.0 - 36.0 - 2.0).abs() < 0.01); // trimDb(output) = make-up 2 dB
+        let r = ratio_of(slot.params[2]);
+        assert!(r > 2.0 && r < 5.0, "ratio={r}");
+        assert!((slot.params[18] - 0.5).abs() < 1e-6); // sc1Shape: lowCut (facet enum 4/8)
+
+        // IN off: slope 1:1 (nothing reduced)
+        let mut off_id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: id.name.clone(), ..Default::default() };
+        off_id.state = fl_vst3_state(&waves_component("SSLComp", &list22(&[(0, "-15"), (1, "2"), (8, "0"), (19, "100")]), "SETUP_A"));
+        let (off, _n) = make_substitute_slot(&entry, Some(&off_id));
+        assert_eq!(off.params[2], 0.0);
+        assert!(ratio_of(off.params[2]) < 1.001);
+
+        // ratios order 2:1 < 4:1 < 10:1 at the same knob
+        let mut last = 1.0;
+        for step in ["0", "1", "2"] {
+            let mut t_id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: id.name.clone(), ..Default::default() };
+            t_id.state = fl_vst3_state(&waves_component("SSLComp", &list22(&[(0, "-5"), (1, step), (8, "1"), (19, "100")]), "SETUP_A"));
+            let (t, _n) = make_substitute_slot(&entry, Some(&t_id));
+            let ratio = ratio_of(t.params[2]);
+            assert!(ratio > last, "step {step} ratio {ratio} <= {last}");
+            last = ratio;
+        }
+
+        // --- waves-sslcomp classic (Compressor): threshold +4-23, 2:1, attack 30 ms, Auto 600 ms, make-up 2, mix 100% ---
+        let classic_state = fl_vst3_state(&waves_component("SSLComp", &list22(&[(0, "4"), (1, "0"), (3, "5"), (4, "4"), (5, "2"), (19, "100")]), "SETUP_A"));
+        let mut comp = make_effect_slot(EffectKind::Compressor);
+        assert_eq!(translate_waves_sslcomp(&classic_state, &mut comp), 7);
+        assert!((comp.params[0] - 41.0 / 60.0).abs() < 1e-6); // linNorm(4-23, -60, 0)
+        assert!((comp.params[1] - 1.0 / 19.0).abs() < 1e-6); // linNorm(2, 1, 20)
+        assert!((comp.params[2] - (300.0f64.ln() / 1000.0f64.ln()) as f32).abs() < 1e-6); // logNorm(30, 0.1, 100)
+        assert!((comp.params[3] - (60.0f64.ln() / 100.0f64.ln()) as f32).abs() < 1e-6); // logNorm(600 Auto, 10, 1000)
+        assert!((comp.params[4] - 2.0 / 24.0).abs() < 1e-6);
+        assert_eq!(comp.params[5], 0.0);
+        assert_eq!(comp.params[6], 1.0);
+        // wrong kind / wrong plug-in name: unchanged
+        let mut crest = make_effect_slot(EffectKind::CrestCompressor);
+        let before = crest.params;
+        assert_eq!(translate_waves_sslcomp(&classic_state, &mut crest), 0);
+        assert_eq!(crest.params, before);
+        let l2_state = fl_vst3_state(&waves_component("L2", &list22(&[(0, "4"), (1, "0")]), "SETUP_A"));
+        let mut comp2 = make_effect_slot(EffectKind::Compressor);
+        let before = comp2.params;
+        assert_eq!(translate_waves_sslcomp(&l2_state, &mut comp2), 0);
+        assert_eq!(translate_waves_sslcomp_bus(&classic_state, &mut comp2), 0); // bus needs Crest kind
+        assert_eq!(comp2.params, before);
+    }
+
+    // tests/Substitutes113Tests.inc: waves_vocal_states_translated_round113 (SSLChannel part)
+    #[test]
+    fn waves_ssl_channel_translator_round113() {
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component(
+            "SSLChannel",
+            "-1.3 1.8 1 0.35 * -30 0 0 0 0.2 * 0 0 0 -6 60 0 0.5 2.5 3 3.5 1.5 0 4.8 10.16 0 0 116 30 1 0 0 * * 1 * * 7 -18 0 0 * * * * * * -18 -18 -18 -18 -18 -18 -18 -18 0 0",
+            "SETUP_A",
+        ));
+        let entry = find_plugin_substitute(&id, false).expect("waves-ssl-channel entry");
+        assert_eq!(entry.key, "waves-ssl-channel");
+        assert_eq!(entry.effect, EffectKind::RidgeStrip);
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 32);
+        assert_eq!(slot.kind, EffectKind::RidgeStrip);
+        assert_eq!(slot.params[32], 1.0); // voicing: E
+        // ridge::hfHz logMap(1500, 16000); bandGainDb(v,false) = (2v-1)*15
+        let hf_hz = 1500.0 * (16000.0f64 / 1500.0).powf(slot.params[13] as f64);
+        assert!((hf_hz - 10160.0).abs() < 1.0, "hf={hf_hz}");
+        assert!(((2.0 * slot.params[12] as f64 - 1.0) * 15.0 - 4.8).abs() < 0.01);
+        assert_eq!(slot.params[27], 1.0); // order (value 12 = 0)
+        assert_eq!(slot.params[20], 1.0); // compFastAttack (value 2 = 1)
+        assert_eq!(slot.params[16], 1.0); // eqOn (value 25 = 0)
+        assert_eq!(slot.params[26], 1.0); // dynOn (value 11 = 0)
+        // derived: LF -6 dB at 60 Hz bell off; comp threshold -1.3 of -20..10, ratio 1.8
+        assert!(((2.0 * slot.params[3] as f64 - 1.0) * 15.0 + 6.0).abs() < 0.01);
+        let lf_hz = 30.0 * 15f64.powf(slot.params[4] as f64);
+        assert!((lf_hz - 60.0).abs() < 1.0, "lf={lf_hz}");
+        assert!((slot.params[18] as f64 * 30.0 - 20.0 + 1.3).abs() < 0.01);
+        assert!((slot.params[17] - (0.8 / 19.0f32).sqrt()).abs() < 1e-6); // sqrt((1.8-1)/19)
+        assert_eq!(slot.params[5], 0.0); // lfBell (value 13 = 0)
+        assert_eq!(slot.params[14], 0.0); // hfBell (value 22 = 0)
+        assert_eq!(slot.params[33], 1.0); // filterSplit (value 29 = 1)
+        assert_eq!(slot.params[31], 1.0); // compMix
+        // HPF 116 Hz of 16..350 log; LPF off at value 28 = 30 kHz (>= 25)
+        let hp_hz = 16.0 * (350.0f64 / 16.0).powf(slot.params[1] as f64);
+        assert!((hp_hz - 116.0).abs() < 1.0, "hp={hp_hz}");
+        assert_eq!(slot.params[2], 0.0);
+        // LMF Q: dialFromQ(2.5) = 4/20 = 0.2 -> param 1-0.2 = 0.8; HMF Q: dialFromQ(1.5)=0.5 -> 0.5
+        assert!((slot.params[8] - 0.8).abs() < 1e-6);
+        assert!((slot.params[11] - 0.5).abs() < 1e-6);
+
+        // short list (< 31 values): nothing; wrong kind: unchanged
+        let short = fl_vst3_state(&waves_component("SSLChannel", "1 2 3", "SETUP_A"));
+        let mut ridge = make_effect_slot(EffectKind::RidgeStrip);
+        let before = ridge.params;
+        assert_eq!(translate_waves_ssl_channel(&short, &mut ridge), 0);
+        assert_eq!(ridge.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_ssl_channel(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190mmTests.inc: parity190mm_req_q10_api_and_ssl_g_translate (SSL G part) +
+    // tests/Parity190mtTests.inc: parity190mt_ssl_g_translates_onto_the_g_law and the gch:: scale
+    // round trips of parity190mt_ssl_g_law_is_hidden_and_inert_while_off.
+    #[test]
+    fn waves_ssl_g_channel_translator_round190mm_190mt() {
+        fn list(n: usize, set: &[(usize, &str)]) -> String {
+            let mut v = vec!["0"; n];
+            for &(i, s) in set {
+                v[i] = s;
+            }
+            v.join(" ")
+        }
+        // gch:: scales: gain −20 … +20 dB, Q 0.1 … 3.5 linear
+        assert!((gch_gain_value(-17.0) - 0.075).abs() < 1e-6);
+        assert!((gch_q_value(2.5) - 2.4 / 3.4).abs() < 1e-6);
+        assert!((30.0 * 15f64.powf(log_norm(80.0, 30.0, 450.0) as f64) - 80.0).abs() < 1e-3);
+
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component(
+            "SSLGChannel",
+            &list(57, &[(1, "1"), (3, "0.4"), (5, "-30"), (9, "0.2"), (14, "5"), (15, "80"), (17, "0.9"), (18, "2.5"), (19, "3"), (20, "5"), (21, "1.5"), (23, "17"), (24, "10"), (28, "30"), (55, "1"), (56, "1")]),
+            "SETUP_A",
+        ));
+        let entry = find_plugin_substitute(&id, false).expect("waves-ssl-g-channel entry");
+        assert_eq!(entry.key, "waves-ssl-g-channel");
+        assert_eq!(entry.effect, EffectKind::RidgeStrip);
+        assert_eq!(entry.translator, "waves-ssl-g-channel");
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 34); // the E channel's 32 + 2
+        assert_eq!(slot.kind, EffectKind::RidgeStrip);
+        assert_eq!(slot.params[32], 1.0); // voicing: E
+        assert_eq!(slot.params[G_EQ_LAW], 1.0);
+        assert_eq!(slot.params[5], 0.0); // lfBell off
+        assert_eq!(slot.params[14], 0.0); // hfBell off
+        // LF +5 dB at 80 Hz; HF +17 dB at 10 kHz
+        assert!((slot.params[G_LF_GAIN] * 40.0 - 20.0 - 5.0).abs() < 1e-4);
+        assert!((30.0 * 15f64.powf(slot.params[G_LF_HZ] as f64) - 80.0).abs() < 1e-3);
+        assert!((slot.params[G_HF_GAIN] * 40.0 - 20.0 - 17.0).abs() < 1e-4);
+        assert!((1.5 * (16.0f64 / 1.5).powf(slot.params[G_HF_KHZ] as f64) - 10.0).abs() < 1e-4);
+        // HMF +3 dB at 5 kHz, Q 1.5; ×3 switch on, ÷3 off
+        assert!((slot.params[G_HMF_GAIN] * 40.0 - 20.0 - 3.0).abs() < 1e-4);
+        assert!((0.6 * (7.0f64 / 0.6).powf(slot.params[G_HMF_KHZ] as f64) - 5.0).abs() < 1e-4);
+        assert!((slot.params[G_HMF_Q] - 1.4 / 3.4).abs() < 1e-6);
+        assert_eq!(slot.params[G_HMF_X3], 1.0);
+        assert_eq!(slot.params[G_LMF_DIV3], 1.0);
+        // the E fields follow the ÷3 / ×3 switches too (Parity190mm: LMF 0.9 kHz ÷3)
+        let e_lmf = 200.0 * 12.5f64.powf(slot.params[7] as f64);
+        assert!((e_lmf - 300.0).abs() < 1e-3, "lmf={e_lmf}");
+        let e_hmf = 600.0 * (7000.0f64 / 600.0).powf(slot.params[10] as f64);
+        assert!((e_hmf - 7000.0).abs() < 1e-3, "hmf={e_hmf}"); // 15 kHz clamps to the band's top
+
+        // short list (< 31 values): nothing; wrong kind: unchanged
+        let short = fl_vst3_state(&waves_component("SSLGChannel", "1 2 3", "SETUP_A"));
+        let mut ridge = make_effect_slot(EffectKind::RidgeStrip);
+        let before = ridge.params;
+        assert_eq!(translate_waves_ssl_g(&short, &mut ridge), 0);
+        assert_eq!(ridge.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_ssl_g(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190mgC4Tests.inc: parity190mg_c4_is_translated_onto_prism_with_the_c4_law and the
+    // Prism value laws of parity190mg_c4_law_is_hidden_and_off_for_new_and_old_instances.
+    #[test]
+    fn waves_c4_translator_round190mg() {
+        fn list(n: usize, set: &[(usize, &str)]) -> String {
+            let mut v = vec!["0"; n];
+            for &(i, s) in set {
+                v[i] = s;
+            }
+            v.join(" ")
+        }
+        // the value laws round-trip (DynamicsSuite.cpp prism::)
+        assert!((-90.0 * (1.0 - (prism_threshold_value(-36.0) as f64).sqrt()) + 36.0).abs() < 1e-5);
+        assert!((30.0 * 600f64.powf(prism_crossover_value(250.0) as f64) - 250.0).abs() < 0.01);
+        assert_eq!(prism_band_count_value(4), 0.6);
+        assert!(prism_c4_attack_value(0.5) < 1e-6 && (prism_c4_release_value(5000.0) - 1.0).abs() < 1e-6);
+        assert_eq!(prism_c4_law_value(false), 0.125);
+        assert_eq!(prism_c4_law_value(true), 0.25);
+
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component(
+            "C4",
+            &list(70, &[(0, "250"), (1, "2500"), (2, "8000"), (3, "0.6"), (19, "-36"), (20, "-6"), (21, "0.5"), (22, "34.99"), (23, "40.27"), (33, "-28"), (34, "-4"), (35, "0.5"), (47, "-34"), (48, "-4"), (61, "-42"), (62, "-3"), (67, "1")]),
+            "SETUP_A",
+        ));
+        let entry = find_plugin_substitute(&id, false).expect("waves-c4 entry");
+        assert_eq!(entry.key, "waves-c4");
+        assert_eq!(entry.effect, EffectKind::PrismMultiband);
+        assert_eq!(entry.translator, "waves-c4");
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 40);
+        assert_eq!(slot.kind, EffectKind::PrismMultiband);
+        assert_eq!(slot.params[PRISM_C4_LAW], 0.25); // opto: a band's behaviour switch is on
+        assert!((slot.params[PRISM_C4_Q] - (0.5 / 0.65)).abs() < 1e-6); // crossover Q 0.6
+        assert_eq!(slot.params[PRISM_BAND_LAYOUT], 0.0);
+        assert_eq!(slot.params[PRISM_BAND_COUNT], 0.6);
+        assert_eq!(slot.params[PRISM_MIX], 1.0);
+        assert_eq!(slot.params[PRISM_INPUT], 0.5);
+        assert_eq!(slot.params[PRISM_OUTPUT], 0.5); // output 0 dB
+        // crossovers 250 / 2500 / 8000 Hz read back
+        for (k, hz) in [250.0, 2500.0, 8000.0].into_iter().enumerate() {
+            let back = 30.0 * 600f64.powf(slot.params[PRISM_XOVER0 + k] as f64);
+            assert!((back - hz).abs() < hz * 1e-5, "xover {k} = {back}");
+        }
+        // band 0: threshold −36 dB, attack 34.99 ms, release 40.27 ms
+        let thr = -90.0 * (1.0 - (slot.params[prism_param(0, PRISM_F_THRESHOLD)] as f64).sqrt());
+        assert!((thr + 36.0).abs() < 1e-4);
+        assert!((0.5 * 1000f64.powf(slot.params[prism_param(0, PRISM_F_ATTACK)] as f64) - 34.99).abs() < 1e-4);
+        assert!((5.0 * 1000f64.powf(slot.params[prism_param(0, PRISM_F_RELEASE)] as f64) - 40.27).abs() < 1e-4);
+        // band 1: knee 0.5 (stored ×64/48); band 3: range −3 dB
+        assert!((slot.params[prism_param(1, PRISM_F_KNEE)] as f64 * 48.0 / 64.0 - 0.5).abs() < 1e-6);
+        assert!((-30.0 + 60.0 * slot.params[prism_param(3, PRISM_F_RANGE)] as f64 + 3.0).abs() < 1e-6);
+        assert_eq!(slot.params[prism_param(0, PRISM_F_ENABLED)], 1.0);
+        assert_eq!(slot.params[prism_param(0, PRISM_F_SOLO)], 0.0);
+
+        // the two required values: without RealWorld 0 or 19 nothing happens
+        for missing in [0usize, 19] {
+            let mut tokens = vec!["0"; 70];
+            tokens[0] = "250";
+            tokens[19] = "-30";
+            tokens[missing] = "*";
+            let state = fl_vst3_state(&waves_component("C4", &tokens.join(" "), "SETUP_A"));
+            let mut prism = make_effect_slot(EffectKind::PrismMultiband);
+            let before = prism.params;
+            assert_eq!(translate_waves_c4(&state, &mut prism), 0);
+            assert_eq!(prism.params, before);
+        }
+        // short list / wrong kind: unchanged
+        let short = fl_vst3_state(&waves_component("C4", "1 2 3", "SETUP_A"));
+        let mut prism = make_effect_slot(EffectKind::PrismMultiband);
+        let before = prism.params;
+        assert_eq!(translate_waves_c4(&short, &mut prism), 0);
+        assert_eq!(prism.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_c4(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190mmTests.inc: parity190mm_req_q10_api_and_ssl_g_translate (Q10 part) + tests/Parity190mtTests.inc:
+    // parity190mt_q10_bell_tan_law_is_exact (the Q10 band codes and fields).
+    #[test]
+    fn waves_q10_translator_round190mm_190mt() {
+        fn list(n: usize, set: &[(usize, &str)]) -> String {
+            let mut v = vec!["0"; n];
+            for &(i, s) in set {
+                v[i] = s;
+            }
+            v.join(" ")
+        }
+        // facet:: value laws (FacetEq.cpp)
+        assert_eq!(facet_slope_value(6), 0.0);
+        assert_eq!(facet_slope_value(12), 0.125);
+        assert_eq!(facet_wave_code_value(FACET_WAVE_Q10_PQ_BELL_X), 15.0 / 64.0);
+
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component(
+            "Q10",
+            &list(122, &[(20, "1"), (21, "5"), (22, "5"), (23, "500"), (24, "1"), (48, "16000")]),
+            "SETUP_A",
+        ));
+        let entry = find_plugin_substitute(&id, false).expect("waves-q10 entry");
+        assert_eq!(entry.key, "waves-q10");
+        assert_eq!(entry.effect, EffectKind::FacetEq);
+        assert_eq!(entry.translator, "waves-q10");
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 8, "n={n}"); // 3 + 5 bands
+        assert_eq!(slot.kind, EffectKind::FacetEq);
+        assert_eq!(slot.params[FACET_WAVES_LAW], 1.0);
+        assert_eq!(slot.params[FACET_OUTPUT], 0.5);
+        // band 5 of the Q10 (PQ bell +5 dB at 500 Hz, Q 1) becomes Facet's first band
+        assert_eq!(slot.params[facet_param(0, 0)], facet_shape_value(FACET_SHAPE_BELL));
+        assert_eq!(slot.params[FACET_WAVES_BAND0], facet_wave_code_value(FACET_WAVE_Q10_PQ_BELL_X));
+        assert!((slot.params[facet_param(0, 2)] - facet_gain_value(5.0)).abs() < 1e-6);
+        assert!((slot.params[facet_param(0, 3)] - facet_q_value(0.25)).abs() < 1e-6); // Q / 4
+        assert!((slot.params[facet_param(0, 1)] - facet_hz_value(500.0)).abs() < 1e-6);
+        for k in 1..FACET_BANDS {
+            assert_eq!(slot.params[facet_param(k, 0)], facet_shape_value(FACET_SHAPE_OFF));
+            assert_eq!(slot.params[FACET_WAVES_BAND0 + k], 0.0);
+        }
+
+        // nine bands on: a cut first, then the largest |gain|; eight kept
+        let mut set: Vec<(usize, String)> = vec![(5, "1".into()), (6, "3".into()), (7, "0".into()), (8, "200".into()), (9, "1".into()), (10, "1".into()), (11, "0".into()), (12, "12".into()), (13, "2000".into()), (14, "1".into())];
+        for k in 3..10 {
+            set.push((5 * k, "1".into()));
+            set.push((5 * k + 2, "10".into()));
+        }
+        let set: Vec<(usize, &str)> = set.iter().map(|(i, s)| (*i, s.as_str())).collect();
+        let state = fl_vst3_state(&waves_component("Q10", &list(122, &set), "SETUP_A"));
+        let mut facet = make_effect_slot(EffectKind::FacetEq);
+        assert_eq!(translate_waves_q10(&state, &mut facet), 3 + 5 * 8);
+        // the low pass (gain 0) wins over every bell; the +12 dB bell is next
+        assert_eq!(facet.params[facet_param(0, 0)], facet_shape_value(FACET_SHAPE_HIGH_CUT));
+        assert_eq!(facet.params[FACET_WAVES_BAND0], facet_wave_code_value(FACET_WAVE_BUTTER_LOW_PASS));
+        assert!((facet.params[facet_param(1, 2)] - facet_gain_value(12.0)).abs() < 1e-6);
+
+        // the two required values: without RealWorld 3 or 48 nothing happens
+        for missing in [3usize, 48] {
+            let mut tokens = vec!["0"; 122];
+            tokens[3] = "1000";
+            tokens[48] = "16000";
+            tokens[missing] = "*";
+            let state = fl_vst3_state(&waves_component("Q10", &tokens.join(" "), "SETUP_A"));
+            let mut facet = make_effect_slot(EffectKind::FacetEq);
+            let before = facet.params;
+            assert_eq!(translate_waves_q10(&state, &mut facet), 0);
+            assert_eq!(facet.params, before);
+        }
+        // short list / wrong kind: unchanged
+        let short = fl_vst3_state(&waves_component("Q10", "1 2 3", "SETUP_A"));
+        let mut facet = make_effect_slot(EffectKind::FacetEq);
+        let before = facet.params;
+        assert_eq!(translate_waves_q10(&short, &mut facet), 0);
+        assert_eq!(facet.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_q10(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190mmTests.inc: parity190mm_req_q10_api_and_ssl_g_translate (REQ part).
+    #[test]
+    fn waves_req_translator_round190mm() {
+        fn list(n: usize, set: &[(usize, &str)]) -> String {
+            let mut v = vec!["0"; n];
+            for &(i, s) in set {
+                v[i] = s;
+            }
+            v.join(" ")
+        }
+        let mut id = PluginIdentity { format: ForeignPluginFormat::Vst3, name: "WaveShell1-VST3 16.0_x64".into(), ..Default::default() };
+        id.state = fl_vst3_state(&waves_component(
+            "REQ 6 Stereo",
+            &list(140, &[(0, "1"), (1, "2"), (3, "80"), (4, "0.92"), (10, "1"), (12, "-3"), (13, "300"), (14, "1"), (28, "8000"), (60, "-1")]),
+            "SETUP_A",
+        ));
+        let entry = find_plugin_substitute(&id, false).expect("waves-req entry");
+        assert_eq!(entry.key, "waves-req");
+        assert_eq!(entry.effect, EffectKind::FacetEq);
+        assert_eq!(entry.translator, "waves-req");
+        let (slot, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 12); // 2 + 5 bands
+        assert_eq!(slot.params[FACET_WAVES_LAW], 1.0);
+        // band 0: high pass 80 Hz, Q 0.92, 18 dB/oct
+        assert_eq!(slot.params[facet_param(0, 0)], facet_shape_value(FACET_SHAPE_LOW_CUT));
+        assert_eq!(slot.params[FACET_WAVES_BAND0], facet_wave_code_value(FACET_WAVE_REQ_HIGH_PASS));
+        assert!((slot.params[facet_param(0, 1)] - facet_hz_value(80.0)).abs() < 1e-6);
+        assert!((slot.params[facet_param(0, 3)] - facet_q_value(0.92)).abs() < 1e-6);
+        assert_eq!(slot.params[facet_param(0, 4)], facet_slope_value(18));
+        // band 2: bell −3 dB at 300 Hz, Q 1
+        assert_eq!(slot.params[facet_param(2, 0)], facet_shape_value(FACET_SHAPE_BELL));
+        assert_eq!(slot.params[FACET_WAVES_BAND0 + 2], facet_wave_code_value(FACET_WAVE_REQ_BELL));
+        assert!((slot.params[facet_param(2, 2)] - facet_gain_value(-3.0)).abs() < 1e-6);
+        assert!((slot.params[facet_param(2, 1)] - facet_hz_value(300.0)).abs() < 1e-6);
+        // the unused bands are off
+        for k in [1usize, 3, 4, 5, 6, 7] {
+            assert_eq!(slot.params[facet_param(k, 0)], facet_shape_value(FACET_SHAPE_OFF));
+            assert_eq!(slot.params[FACET_WAVES_BAND0 + k], 0.0);
+        }
+        assert!((slot.params[FACET_OUTPUT] - (-1.0 / 48.0 + 0.5)).abs() < 1e-6);
+
+        // type map: band 0 type 3 = resonant low shelf; band 5 type 2 = low pass
+        let state = fl_vst3_state(&waves_component(
+            "REQ 6 Stereo",
+            &list(140, &[(0, "1"), (1, "3"), (3, "100"), (4, "1"), (25, "1"), (26, "2"), (28, "8000"), (29, "2")]),
+            "SETUP_A",
+        ));
+        let mut facet = make_effect_slot(EffectKind::FacetEq);
+        assert_eq!(translate_waves_req(&state, &mut facet), 12);
+        assert_eq!(facet.params[FACET_WAVES_BAND0], facet_wave_code_value(FACET_WAVE_RBJ_LOW_SHELF));
+        assert_eq!(facet.params[FACET_WAVES_BAND0 + 5], facet_wave_code_value(FACET_WAVE_REQ_LOW_PASS));
+        assert_eq!(facet.params[facet_param(5, 0)], facet_shape_value(FACET_SHAPE_HIGH_CUT));
+        assert_eq!(facet.params[facet_param(5, 4)], facet_slope_value(18));
+
+        // the two required values: without RealWorld 3 or 28 nothing happens
+        for missing in [3usize, 28] {
+            let mut tokens = vec!["0"; 140];
+            tokens[3] = "1000";
+            tokens[28] = "8000";
+            tokens[missing] = "*";
+            let state = fl_vst3_state(&waves_component("REQ 6 Stereo", &tokens.join(" "), "SETUP_A"));
+            let mut facet = make_effect_slot(EffectKind::FacetEq);
+            let before = facet.params;
+            assert_eq!(translate_waves_req(&state, &mut facet), 0);
+            assert_eq!(facet.params, before);
+        }
+        // short list / wrong kind: unchanged
+        let short = fl_vst3_state(&waves_component("REQ 6 Stereo", "1 2 3", "SETUP_A"));
+        let mut facet = make_effect_slot(EffectKind::FacetEq);
+        let before = facet.params;
+        assert_eq!(translate_waves_req(&short, &mut facet), 0);
+        assert_eq!(facet.params, before);
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        let before = other.params;
+        assert_eq!(translate_waves_req(&id.state, &mut other), 0);
+        assert_eq!(other.params, before);
     }
 }

@@ -938,4 +938,29 @@ mod tests {
         assert_eq!(atoi("+7"), 7);
         assert_eq!(atoi("x"), 0);
     }
+
+    // Derived from FlPatcher.cpp: an empty project is an empty graph, a cable to a missing pin is
+    // ignored by the audio reduction, and only the two splitter names split.
+    #[test]
+    fn empty_and_incomplete_graphs() {
+        let g = parse_patcher(&state(&[chunk(9999, &[0u8; 8])])).unwrap(); // no nodes, one ignored chunk
+        assert!(g.nodes.is_empty() && g.serial_chain.is_empty() && g.branches.is_empty());
+        assert_eq!(g.main_generator, -1);
+
+        let s = state(&[
+            pin(1, 0, true, 0, "Audio input"),
+            pin(2, 0, false, 0, "Audio output"),
+            node("A", 10, false),
+            cable(999, 1, 1.0, 0), // no such destination port
+            cable(10 * 10 + 1, 1, 1.0, 0),
+            cable(2, 10 * 10 + 2, 1.0, 0),
+        ]);
+        let g = parse_patcher(&s).unwrap();
+        assert_eq!(g.cables.len(), 3);
+        assert_eq!(g.serial_chain, vec![0]);
+
+        assert!(is_splitter_name("Frequency Splitter"));
+        assert!(is_splitter_name("fruity stereo shaper")); // case-insensitive
+        assert!(!is_splitter_name("Fruity Delay 3"));
+    }
 }

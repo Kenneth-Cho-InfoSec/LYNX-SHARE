@@ -16,7 +16,8 @@ use lynx_core::song::mixer::{EffectKind, EffectSlot};
 use lynx_core_d::fl_effects;
 use lynx_dsp::effects::{Effect, EffectParams, MAX_EFFECT_PARAMS};
 use lynx_effect_registry::{format_effect_param, format_effect_param_with_context, peq};
-use lynx_pluginmodel::pluginlayout as plugui;
+use lynx_pluginmodel::effectstate::{state_params, state_read, state_with};
+use lynx_pluginmodel::pluginlayout::{self as plugui, state_text_in_state};
 use lynx_tools_e::effect_registry::{available_kinds, make_effect, make_effect_slot};
 
 const SIZES: [usize; 16] = [1, 2, 7, 32, 64, 100, 128, 255, 256, 441, 480, 511, 512, 513, 1024, 2048];
@@ -195,8 +196,6 @@ impl Fuzz {
                 let _ = plugui::is_shown(kind, item, page, &slot.params, Some(slot.state.as_slice()));
             }
         }
-        // the state-table writer is not ported (no stateparams table in this crate's dependency set)
-
         for sr in [44100.0, 48000.0, 96000.0, 192000.0, 22050.0] {
             if sr < 44100.0 && !self.low_rates {
                 continue;
@@ -278,6 +277,45 @@ impl Fuzz {
             fx.reset();
             let label = format!("sr {sr:.0}, after reset");
             self.run(&mut *fx, &slot.params, 2, 2048, &label, name);
+        }
+
+        // controls kept in the slot's state (EQUO bands, Delay Bank banks, Convolver knobs, Maximus bands...)
+        let table = state_params(kind);
+        if !table.is_empty() {
+            let plain = plugui::param_count(kind) - table.len() as i32;
+            let Ok(mut fx) = make_effect(slot) else { return };
+            fx.prepare(48000.0);
+            let mut state = slot.state.as_slice().to_vec();
+            for k in 0..self.rounds * 4 {
+                for (i, p) in table.iter().enumerate() {
+                    let param = plain + i as i32;
+                    let choice = (self.rng.next_u32() % 3) as i32;
+                    let raw = if choice == 0 {
+                        p.minimum
+                    } else if choice == 1 {
+                        p.maximum
+                    } else {
+                        p.minimum
+                            + (self.rng.next_u32() % (p.maximum - p.minimum + 1).max(1) as u32) as i32
+                    };
+                    if self.rng.next_u32() % 3 == 0 || k == 0 {
+                        if let Some(next) = state_with(kind, param, &state, raw) {
+                            state = next;
+                            let _ = state_read(kind, param, &state);
+                            let _ = state_text_in_state(kind, param, &state, raw);
+                        }
+                    }
+                }
+                let mut copy = slot.clone();
+                copy.state = lynx_core::cowvector::CowVector::from_vec(state.clone());
+                if !fx.accept_state(&state) {
+                    if let Ok(fresh) = make_effect(&copy) {
+                        fx = fresh;
+                        fx.prepare(48000.0);
+                    }
+                }
+                self.run(&mut *fx, &slot.params, 3, 2048, "state controls (48 kHz)", name);
+            }
         }
     }
 }
@@ -461,4 +499,72 @@ fn main() {
 
     println!("fxfuzz: {} slots, {} with non-finite output", fuzz.slots_tested, fuzz.non_finite);
     std::process::exit(if fuzz.non_finite == 0 { 0 } else { 1 });
+}
+
+// The state-table checks of tests/PanelsTests105.inc, on the tables the state-controls loop drives.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lynx_dsp::fruity_delay_bank as fldbank;
+
+    fn index(kind: EffectKind, name: &str) -> i32 {
+        state_params(kind).iter().position(|p| p.name == name).unwrap() as i32
+    }
+
+    #[test]
+    fn state_params_delay_bank_round_trip() {
+        let kind = EffectKind::FruityDelayBank;
+        let table = state_params(kind);
+        assert_eq!(table.len(), 8 * 27 + 2);
+        let state = fldbank::serialise(&fldbank::default_state());
+        let time = index(kind, "B1 Time");
+        assert_eq!(time, 8);
+        let plain = plugui::param_count(kind) - table.len() as i32;
+        assert_eq!(state_read(kind, plain + time, &state), Some(fldbank::default_state().p[12]));
+        let edited = state_with(kind, plain + time, &state, 960).unwrap();
+        assert_eq!(fldbank::parse(&edited).unwrap().p[12], 960);
+        let clamped = state_with(kind, plain + time, &state, 99999).unwrap();
+        assert_eq!(fldbank::parse(&clamped).unwrap().p[12], 7680); // clamped
+        assert_eq!(state_text_in_state(kind, plain + time, &edited, 1920), Some("4.00 steps".into())); // synced: one beat
+        let mode = index(kind, "B2 Mode");
+        assert_eq!(mode, 27 + 16 + 5);
+        let with_mode = state_with(kind, plain + mode, &state, 3).unwrap();
+        assert_eq!(fldbank::parse(&with_mode).unwrap().bank[1].mode, 3);
+        assert_eq!(state_text_in_state(kind, plain + mode, &state, 3), Some("Ping-pong".into()));
+        assert_eq!(state_text_in_state(kind, plain + index(kind, "Solo"), &state, -1), Some("None".into()));
+        assert_eq!(state_text_in_state(kind, plain + index(kind, "B1 Input pan"), &state, -64), Some("50% left".into()));
+        assert_eq!(state_text_in_state(kind, plain + index(kind, "B1 Filter 1 gain"), &state, 128), Some("+0.0 dB".into()));
+        // editor indices: the four globals first, then the state controls
+        assert_eq!(plugui::param_index(kind, "Feedback"), 3);
+        assert_eq!(plugui::param_index(kind, "B1 Time"), 4 + 8);
+        assert_eq!(plugui::state_index(kind, 3), -1);
+        assert_eq!(plugui::state_index(kind, 12), 8);
+        assert!((plugui::state_value01(kind, 12, &edited) - 960.0 / 7680.0).abs() < 1e-6);
+        assert_eq!(plugui::state_raw(kind, 12, 0.25), 1920);
+    }
+
+    #[test]
+    fn state_params_band_tables() {
+        // Multiband Delay: bank·48 + target·16 + band
+        let mbd = state_params(EffectKind::MultibandDelay);
+        assert_eq!(mbd.len(), 8 * 48 + 2);
+        assert_eq!(index(EffectKind::MultibandDelay, "Bank 3 volume 6"), 2 * 48 + 1 * 16 + 5);
+
+        // EQUO: (bank·31 + band)·3 + target, thousandths of FL's 0…2 cells
+        let equo = state_params(EffectKind::Equo);
+        assert_eq!(equo.len(), 9 * 31 * 3);
+        assert_eq!(index(EffectKind::Equo, "Master pan 1"), (8 * 31) * 3 + 1);
+        let equo_plain = plugui::param_count(EffectKind::Equo) - equo.len() as i32;
+        assert_eq!(state_read(EffectKind::Equo, equo_plain, &[1, 2, 3]), None); // not an EQUO state
+
+        // Convolver: the knobs of the FL state inside the slot blob
+        let conv = state_params(EffectKind::Convolver);
+        assert_eq!(conv.len(), 5);
+        let conv_plain = plugui::param_count(EffectKind::Convolver) - conv.len() as i32;
+        assert_eq!(state_text_in_state(EffectKind::Convolver, conv_plain + 2, &[], 1000), Some("2.00x".into()));
+        assert_eq!(state_text_in_state(EffectKind::Convolver, conv_plain, &[], 0), Some("0.0 ms".into()));
+
+        // Maximus keeps its 59 controls at their old indices
+        assert_eq!(plugui::param_index(EffectKind::Maximus, "Master release"), 7 + 13 * 3 + 9);
+    }
 }

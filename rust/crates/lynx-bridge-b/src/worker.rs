@@ -100,6 +100,15 @@ where
     }
 }
 
+/// `SharedBlock::maxChannels` (`engine/SandboxShared.h`): the widest block a slot processes.
+pub const MAX_SLOT_CHANNELS: i32 = 32;
+
+/// `SandboxSlot::open`'s channel count (`engine/SandboxWorker.cpp`):
+/// `jmin(maxChannels, jmax(2, ins, outs))` - at least stereo, at most the block's width.
+pub fn slot_channels(ins: i32, outs: i32) -> i32 {
+    ins.max(outs).max(2).min(MAX_SLOT_CHANNELS)
+}
+
 /// The pipe name of `--<worker id>:<pipe>` (JUCE's `ChildProcessWorker::initialiseFromCommandLine`);
 /// `None` for any other command line (a `--<id>` without ":<pipe>" is not a worker).
 pub fn worker_pipe_from_command_line(command_line: &str, worker_id: &str) -> Option<String> {
@@ -201,6 +210,48 @@ mod tests {
     fn a_failed_send_ends_the_loop() {
         let mut channel = FakeChannel { incoming: VecDeque::from(vec![b"a".to_vec()]), fail_send: true, ..Default::default() };
         assert_eq!(run_worker(&mut channel, &LineCodec, dispatch), WorkerExit::ConnectionLost);
+    }
+
+    #[test]
+    fn a_slot_processes_at_least_stereo_and_at_most_the_block_width() {
+        // SandboxSlot::open: channels = jmin(32, jmax(2, ins, outs))
+        assert_eq!(slot_channels(2, 2), 2);
+        assert_eq!(slot_channels(0, 0), 2);
+        assert_eq!(slot_channels(1, 0), 2);
+        assert_eq!(slot_channels(-3, -1), 2);
+        assert_eq!(slot_channels(16, 2), 16);
+        assert_eq!(slot_channels(2, 64), MAX_SLOT_CHANNELS);
+        assert_eq!(slot_channels(64, 64), MAX_SLOT_CHANNELS);
+    }
+
+    #[test]
+    fn several_replies_to_one_message_keep_their_order() {
+        fn two(message: String, outgoing: &mut Vec<String>) -> Control {
+            outgoing.push(format!("{message}-1"));
+            outgoing.push(format!("{message}-2"));
+            Control::Continue
+        }
+        let mut channel = FakeChannel { incoming: VecDeque::from(vec![b"a".to_vec(), b"b".to_vec()]), ..Default::default() };
+        assert_eq!(run_worker(&mut channel, &LineCodec, two), WorkerExit::ConnectionLost);
+        assert_eq!(channel.outgoing, [b"a-1".to_vec(), b"a-2".to_vec(), b"b-1".to_vec(), b"b-2".to_vec()]);
+    }
+
+    #[test]
+    fn the_worker_command_line_matches_the_exact_id_token() {
+        let id = "lynx-plugin-host";
+        // a longer id is not this worker, even as a prefix
+        assert_eq!(worker_pipe_from_command_line("LYNX --lynx-plugin-host-extra:x --lynx-plugin-host:y", id).as_deref(), Some("y"));
+        // the first matching token wins, and whitespace / tabs around the line do not matter
+        assert_eq!(worker_pipe_from_command_line("--lynx-plugin-host:first --lynx-plugin-host:second", id).as_deref(), Some("first"));
+        assert_eq!(worker_pipe_from_command_line("  LYNX\t--lynx-plugin-host:p\t", id).as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn a_slot_channel_count_saturates_at_both_ends() {
+        assert_eq!(slot_channels(i32::MIN, i32::MIN), 2);
+        assert_eq!(slot_channels(i32::MIN, 0), 2);
+        assert_eq!(slot_channels(0, i32::MAX), MAX_SLOT_CHANNELS);
+        assert_eq!(slot_channels(-100, i32::MAX), MAX_SLOT_CHANNELS);
     }
 
     #[test]

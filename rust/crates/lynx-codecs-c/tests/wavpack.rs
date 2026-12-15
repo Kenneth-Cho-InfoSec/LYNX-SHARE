@@ -1282,3 +1282,291 @@ fn audio_unchanged_when_trailing_metadata_payloads_corrupt() {
     assert_eq!(file.md5_sum(), Some(expected));
     assert_eq!(decode_rest(&mut file, ch), full);
 }
+
+// --- Information getters (`common_utils.c`) ---------------------------------
+// Expected values follow the C formulas in WavpackGetMode / GetRatio /
+// GetAverageBitrate / GetInstantBitrate / GetChannelIdentities / etc.,
+// evaluated on the checked-in fixtures (encoder-produced config blocks).
+
+#[test]
+fn info_getters_on_stereo16() {
+    let wv = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.version(), 5);
+    assert_eq!(file.file_format(), 0);
+    assert_eq!(file.file_extension(), "wav");
+    assert_eq!(file.qualify_mode(), 0);
+    assert_eq!(file.channel_mask(), 3);
+    assert_eq!(file.reduced_channels(), 2);
+    assert_eq!(file.num_channels(), 2);
+    assert_eq!(file.float_norm_exp(), 127); // OPEN_NORMALIZE: 127 + offset 0
+    assert_eq!(file.channel_identities(), vec![1, 2, 0]);
+    let mut reorder = [9u8; 4];
+    assert_eq!(file.channel_layout(&mut reorder), 0);
+    assert_eq!(reorder, [9u8; 4]); // nothing stored, buffer untouched
+    assert_eq!(file.file_size64(), wv.len() as i64);
+    assert_eq!(file.file_size(), wv.len() as u32);
+    assert_eq!(file.num_samples(), 1500);
+    assert_eq!(file.sample_index32(), 0);
+    assert!(file.error_message().is_empty());
+    assert!(!file.lossy_blocks());
+    // Ratio: input / (total * channels * bytes_per_sample), C formula.
+    let expected_ratio = wv.len() as f64 / (1500.0 * 2.0 * 2.0);
+    assert!((file.ratio() - expected_ratio).abs() < 1e-12);
+    // 1500 samples at 44.1 kHz is < 0.1 s, so average bitrate is 0.0 (C).
+    assert_eq!(file.average_bitrate(true), 0.0);
+    assert_eq!(file.average_bitrate(false), 0.0);
+    assert_eq!(lynx_codecs_c::library_version(), (5 << 16) | (7 << 8));
+    assert_eq!(lynx_codecs_c::library_version_string(), "5.7.0");
+}
+
+#[test]
+fn info_getters_mono_and_multichannel_masks() {
+    let wv = std::fs::read(fixture("mono16.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.channel_mask(), 4);
+    assert_eq!(file.reduced_channels(), 1);
+    assert_eq!(file.channel_identities(), vec![3, 0]);
+
+    let wv = std::fs::read(fixture("multi6.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.channel_mask(), 63);
+    assert_eq!(file.reduced_channels(), 2); // OPEN_2CH_MAX in open()
+    assert_eq!(file.num_channels(), 6);
+    assert_eq!(file.channel_identities(), vec![1, 2, 3, 4, 5, 6, 0]);
+    // Without OPEN_2CH_MAX the reduced count is the real count.
+    let file = WavpackFile::open_with_flags(&wv, 0x10).unwrap();
+    assert_eq!(file.reduced_channels(), 6);
+}
+
+#[test]
+fn mode_bits_fast_high_veryhigh() {
+    // MODE_LOSSLESS 0x2 | MODE_FAST 0x40.
+    let wv = std::fs::read(fixture("stereo16_fast.wv")).unwrap();
+    assert_eq!(WavpackFile::open(&wv).unwrap().mode(), 0x42);
+    // MODE_LOSSLESS | MODE_HIGH 0x20 (no VERY_HIGH for 0x410 streams).
+    let wv = std::fs::read(fixture("stereo16_high.wv")).unwrap();
+    assert_eq!(WavpackFile::open(&wv).unwrap().mode(), 0x22);
+    // LOSSLESS|HIGH|EXTRA|VERY_HIGH|(xmode 3 << 12) = 0x34a2.
+    let wv = std::fs::read(fixture("stereo16_veryhigh.wv")).unwrap();
+    assert_eq!(WavpackFile::open(&wv).unwrap().mode(), 0x34a2);
+    // MODE_FLOAT 0x8 | MODE_LOSSLESS.
+    let wv = std::fs::read(fixture("float32.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.mode(), 0xa);
+    assert!(file.is_float());
+    // Without OPEN_NORMALIZE, float_norm_exp is the stored ID_FLOAT_INFO
+    // byte (127 in this fixture).
+    let file = WavpackFile::open_with_flags(&wv, 0x8).unwrap();
+    assert_eq!(file.float_norm_exp(), 127);
+}
+
+#[test]
+fn mode_bits_hybrid_and_correction() {
+    let wv = std::fs::read(fixture("hybrid_lossless.wv")).unwrap();
+    let wvc = std::fs::read(fixture("hybrid_lossless.wvc")).unwrap();
+    // HYBRID 0x4 | DNS 0x8000 (dynamic shaping, stream 0x410 >= 0x407).
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.mode(), 0x8004);
+    // With correction: also MODE_LOSSLESS | MODE_WVC.
+    let file = WavpackFile::open_with_correction(&wv, &wvc).unwrap();
+    assert_eq!(file.mode(), 0x8007);
+    assert_eq!(file.file_size64(), (wv.len() + wvc.len()) as i64);
+    let expected_ratio = (wv.len() + wvc.len()) as f64 / (1500.0 * 2.0 * 2.0);
+    assert!((file.ratio() - expected_ratio).abs() < 1e-12);
+}
+
+#[test]
+fn info_getters_dsd_qualify_and_extension() {
+    let wv = std::fs::read(fixture("dsd.wv")).unwrap();
+    let file = WavpackFile::open_with_flags(&wv, 0x10 | 0x8 | 0x100).unwrap(); // OPEN_DSD_NATIVE
+    assert_eq!(file.file_extension(), "dsf");
+    assert_eq!(file.file_format(), 4);
+    assert_eq!(file.qualify_mode(), 0x50); // QMODE_DSD_LSB_FIRST | QMODE_DSD_IN_BLOCKS
+    assert_eq!(file.mode() & 0xff_0000, 0x50 << 16);
+    assert_eq!(file.native_sample_rate(), file.sample_rate() * 8);
+}
+
+#[test]
+fn instant_and_average_bitrate_on_long_blocks() {
+    let wv = std::fs::read(fixture("long16_blocks.wv")).unwrap();
+    let mut file = WavpackFile::open(&wv).unwrap();
+    // 9000 samples at 44.1 kHz > 0.1 s, so the average bitrate is real.
+    let expected = wv.len() as f64 * 8.0 / (9000.0 / 44100.0);
+    assert!((file.average_bitrate(true) - expected).abs() < 1e-6);
+    assert!((file.average_bitrate(false) - expected).abs() < 1e-6); // no .wvc
+    // Instant bitrate uses the first block: 128 samples at 44.1 kHz.
+    assert!(file.instant_bitrate() > 0.0);
+    let mut buf = vec![0i32; 256];
+    assert_eq!(file.unpack_samples(&mut buf, 128), 128);
+    assert!(file.instant_bitrate() > 0.0);
+    assert_eq!(file.sample_index32(), 128);
+}
+
+#[test]
+fn alt_extension_and_new_config_from_trailing_block() {
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+
+    // ID_ALT_EXTENSION (0x28): alphanumeric bytes only, "d-sf" -> "dsf".
+    let wv = append_meta_block(&plain, 0x28, b"d-sf");
+    let mut file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.file_extension(), "wav");
+    decode_rest(&mut file, 2);
+    assert_eq!(file.file_extension(), "dsf");
+
+    // ID_NEW_CONFIG_BLOCK (0x2a): format 3, qmode 0x21, layout 0x010002,
+    // reordering [1, 9] with 9 >= nchans clamped to 0.
+    let wv = append_meta_block(&plain, 0x2a, &[3, 0x21, 0x01, 2, 1, 9]);
+    let mut file = WavpackFile::open(&wv).unwrap();
+    decode_rest(&mut file, 2);
+    assert_eq!(file.file_format(), 3);
+    assert_eq!(file.qualify_mode(), 0x21);
+    assert_eq!(file.version(), 5);
+    let mut reorder = [0u8; 4];
+    assert_eq!(file.channel_layout(&mut reorder), 0x010002);
+    assert_eq!(&reorder[..2], &[1, 0]);
+}
+
+// --- Tag item getters (`WavpackGetTagItem*`, slice semantics) ----------------
+// `tag_utils.c` is absent from the vendored tree; classes come from the APE
+// item flags (`APE_TAG_TYPE_BINARY`) and ID3v1 fields from the struct order
+// in `wavpack_local.h`. Tags synthesized on a real fixture, as above.
+
+fn ape_item_bytes_flags(key: &[u8], flags: u32, value: &[u8]) -> Vec<u8> {
+    let mut v = key.to_vec();
+    v.push(0);
+    v.extend((value.len() as u32).to_le_bytes());
+    v.extend(flags.to_le_bytes());
+    v.extend(value);
+    v
+}
+
+#[test]
+fn tag_item_getters_on_ape_fixture() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_TAGS};
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let mut items = ape_item_bytes(b"Title", b"Hello");
+    items.extend(ape_item_bytes_flags(b"Cover", 1, &[0, 1, 0, 255])); // binary
+    items.extend(ape_item_bytes(b"Artist", b"Someone"));
+    let wv = with_ape_footer(&plain, &items, 3);
+    let flags = OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_TAGS;
+    let file = WavpackFile::open_with_flags(&wv, flags).unwrap();
+
+    assert_eq!(file.num_tag_items(false), 2);
+    assert_eq!(file.num_tag_items(true), 1);
+    assert_eq!(file.get_tag_item(b"title", false), Some(b"Hello".as_slice()));
+    assert_eq!(file.get_tag_item(b"Cover", false), None);
+    assert_eq!(
+        file.get_tag_item(b"cover", true),
+        Some([0u8, 1, 0, 255].as_slice())
+    );
+    let item = file.get_tag_item_indexed(1, false).unwrap();
+    assert_eq!(item.key, b"Artist");
+    assert_eq!(item.value, b"Someone");
+    assert_eq!(file.get_tag_item_indexed(2, false), None);
+    assert_eq!(file.get_tag_item_indexed(0, true).unwrap().key, b"Cover");
+
+    // Without OPEN_TAGS nothing is loaded, so every getter is empty.
+    let file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.num_tag_items(false), 0);
+    assert_eq!(file.num_tag_items(true), 0);
+    assert_eq!(file.get_tag_item(b"Title", false), None);
+    assert_eq!(file.get_tag_item_indexed(0, false), None);
+}
+
+#[test]
+fn tag_item_getters_on_id3_fixture() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_TAGS};
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let wv = with_id3(&plain, "Song"); // Title + Year 1999 set by the helper
+    let flags = OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_TAGS;
+    let file = WavpackFile::open_with_flags(&wv, flags).unwrap();
+
+    assert_eq!(file.num_tag_items(false), 2);
+    assert_eq!(file.num_tag_items(true), 0);
+    assert_eq!(file.get_tag_item(b"Title", false), Some(b"Song".as_slice()));
+    assert_eq!(file.get_tag_item(b"year", false), Some(b"1999".as_slice()));
+    assert_eq!(file.get_tag_item(b"Artist", false), None);
+    let item = file.get_tag_item_indexed(0, false).unwrap();
+    assert_eq!(item.key, b"Title");
+    assert_eq!(file.get_tag_item_indexed(2, false), None);
+}
+
+// --- Samples in frame + config snapshot -------------------------------------
+// `WavpackGetNumSamplesInFrame` has no in-repo call site; expected values
+// are the fixture block headers' `block_samples` (128-sample blocks in
+// long16_blocks.wv, single 1500-sample blocks elsewhere, 8192 for DSD).
+// Config expectations follow the decode-side fill in `open_utils.c`.
+
+#[test]
+fn num_samples_in_frame_tracks_current_block() {
+    let wv = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let mut file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.num_samples_in_frame(), 1500);
+    let mut buf = vec![0i32; 8192];
+    assert_eq!(file.unpack_samples(&mut buf, 1500), 1500);
+    assert_eq!(file.num_samples_in_frame(), 1500);
+
+    let wv = std::fs::read(fixture("long16_blocks.wv")).unwrap();
+    let mut file = WavpackFile::open(&wv).unwrap();
+    assert_eq!(file.num_samples_in_frame(), 128);
+    assert_eq!(file.unpack_samples(&mut buf, 128), 128);
+    assert_eq!(file.unpack_samples(&mut buf, 1), 1); // crosses into next block
+    assert_eq!(file.num_samples_in_frame(), 128);
+
+    let wv = std::fs::read(fixture("dsd.wv")).unwrap();
+    let file = WavpackFile::open_with_flags(&wv, 0x10 | 0x8 | 0x100).unwrap();
+    assert_eq!(file.num_samples_in_frame(), 8192);
+}
+
+#[test]
+fn config_snapshot_on_stereo16_and_veryhigh() {
+    use lynx_codecs_c::{CONFIG_EXTRA_MODE, CONFIG_HIGH_FLAG, CONFIG_VERY_HIGH_FLAG};
+    let wv = std::fs::read(fixture("stereo16.wv")).unwrap();
+    let file = WavpackFile::open(&wv).unwrap();
+    let config = file.config();
+    assert_eq!(config.num_channels, 2);
+    assert_eq!(config.channel_mask, 3);
+    assert_eq!(config.bits_per_sample, 16);
+    assert_eq!(config.bytes_per_sample, 2);
+    assert_eq!(config.sample_rate, 44100);
+    assert_eq!(config.xmode, 0);
+    assert_eq!(config.qmode, 0);
+    assert_eq!(config.md5_read, 0);
+    assert_eq!(config.bitrate, 0.0); // encode-only, zero on decode
+    assert_eq!(config.block_samples, 0);
+    assert_eq!(config.flags & 0xff, wv[24] as u32); // low header flag byte
+
+    let wv = std::fs::read(fixture("stereo16_veryhigh.wv")).unwrap();
+    let config = WavpackFile::open(&wv).unwrap().config();
+    assert_eq!(config.xmode, 3);
+    assert_ne!(config.flags & CONFIG_EXTRA_MODE, 0);
+    assert_ne!(config.flags & CONFIG_HIGH_FLAG, 0);
+    assert_ne!(config.flags & CONFIG_VERY_HIGH_FLAG, 0);
+}
+
+#[test]
+fn config_snapshot_dsd_float_and_hybrid() {
+    use lynx_codecs_c::{CONFIG_DYNAMIC_SHAPING, CONFIG_HYBRID_FLAG, QMODE_DSD_AUDIO};
+    // DSD: config rate is the header rate (88200); sample_rate() applies
+    // the x4 DSD multiplier. Bits/bytes follow OPEN_DSD_NATIVE.
+    let wv = std::fs::read(fixture("dsd.wv")).unwrap();
+    let file = WavpackFile::open_with_flags(&wv, 0x10 | 0x8 | 0x100).unwrap();
+    let config = file.config();
+    assert_eq!(config.bits_per_sample, 8);
+    assert_eq!(config.bytes_per_sample, 1);
+    assert_eq!(config.sample_rate, 88200);
+    assert_eq!(config.qmode & QMODE_DSD_AUDIO, QMODE_DSD_AUDIO & 0x10);
+    assert_eq!(file.sample_rate(), 352800);
+
+    let wv = std::fs::read(fixture("float32.wv")).unwrap();
+    let config = WavpackFile::open(&wv).unwrap().config();
+    assert_eq!(config.bits_per_sample, 32);
+    assert_eq!(config.bytes_per_sample, 4);
+    assert_eq!(config.float_norm_exp, 127);
+
+    let wv = std::fs::read(fixture("hybrid_lossless.wv")).unwrap();
+    let config = WavpackFile::open(&wv).unwrap().config();
+    assert_ne!(config.flags & CONFIG_HYBRID_FLAG, 0);
+    assert_ne!(config.flags & CONFIG_DYNAMIC_SHAPING, 0);
+}

@@ -108,28 +108,108 @@ while this crate was written), so they are skipped, not re-ported:
   (`from_header`, `vst3_folder`, `HEADER_BYTES`), preferring 64-bit modules in multi-arch VST3 bundles
   and caching `(stamp_ms, is_32bit)` in `plugin-bits.txt`.
 
+### Fifth batch
+
+- `bitness.rs` - the cache stamp is read the JUCE way (`String::getLargeIntValue` in
+  `BitsCache::loadLocked`: leading whitespace and sign skipped, digits taken until the first
+  non-digit, saturating at the i64 ends where JUCE overflows), and the refresh slot:
+  `try_begin_refresh` / `end_refresh` / `is_refreshing` (the C++'s one-at-a-time `refreshing`
+  exchange in `refreshPluginBitness`, which the synchronous `refresh_with` now takes) and
+  `wait_for_bitness` (`waitForPluginBitness`: poll every 5 ms, timeout clamped at 0).
+- `lifecycle.rs` - `SandboxMode::for_enabled` (`setPluginSandboxEnabled`: on is per-plugin, off
+  is in-process).
+- `supervise.rs` - a death's name/group copy (`SandboxSession::setPluginName`'s `copyToUTF8` into
+  `nameCopy[128]` / `groupCopy[64]`, then `recordDeath`): whole characters only, so a multi-byte
+  character the fixed buffer cannot hold whole is dropped, never split.
+- `wire.rs` - decoding merges a repeated property name the `NamedValueSet` way (the later value,
+  at the first name's place), so a decoded tree re-encodes without repeats.
+- `worker.rs` - `slot_channels` (`SandboxSlot::open`: `jmin(maxChannels, jmax(2, ins, outs))`).
+
+### Sixth batch
+
+- `wire.rs` - the rest of JUCE 8.0.4's `var` stream: an int64 keeps its own type (`Value::Int64`),
+  so a small int64 written by the C++ (marker 6) reads back and re-encodes as an int64 instead of
+  turning into an int; `From<i64>` picks the type by range as the C++ var does. Every marker also
+  leaves the stream at the declared payload end (`var::readFromStream`'s `setPosition (end)`), so a
+  bool or undefined var with extra payload bytes no longer shifts the properties after it.
+- `host.rs` tests - the `SandboxSlot` / `SandboxWindow` decisions: an invalid base64 state is
+  ignored on open; a second `showEditor` reuses the one window, moves its owner and re-applies the
+  scaling flags; `hideEditor` twice hides once; a failed open makes no window.
+- `bitness.rs` tests - `isPlugin32Bit` needs a VST/VST3 module and the bridge; `moduleStamp` is 0
+  for a relative or missing path and the file's mtime otherwise; `BitsCache` reads its file once;
+  a refresh reports a changed answer and the cache then answers without a probe.
+- `supervise.rs` tests - the child watch reports once; an empty or exactly fitting death name fills
+  its slot; a negative teardown wait clamps to none and two teardowns are both counted before they
+  finish.
+- `pipe.rs` tests - an empty message is framed but skipped on receipt; a half header waits, and a
+  bad frame after a good one is refused only once the good one is delivered; a NUL in a pipe name is
+  refused with the separators.
+- `shm.rs` tests - a POSIX doorbell counts two signals as two waits; a timed-out wait does not eat a
+  later signal; a child end's `unlink_name` is a no-op, so the parent's name still opens.
+- `wire.rs` tests - compressed ints at every width round trip; empty and nested vars; an array's
+  declared payload end skips padding; an unknown marker and a negative var length are refused.
+- `lifecycle.rs` tests - the mode text is exact after trimming; UNC, drive-relative and root paths;
+  a vendorless plugin at a drive root groups under `vendor:folder:/`.
+- `worker.rs` tests - several replies to one message keep their order; the command line matches the
+  exact id token (a longer id is not a prefix match, first match wins); the slot channel count
+  saturates at both `i32` ends.
+- `session.rs` tests - a session name formats every `i32` exactly (sign included); only pid 0 counts
+  as an unknown pid for the child watch (a negative pid does not).
+- `sandbox_log.rs` tests - an earlier log's text is kept (append, not truncate), the process tag is
+  one for every thread, and the environment is read on each `trace` call (a new path is a new file).
+- `tests/sandbox_roundtrip.rs` - one more whole-loop block: bad MIDI sizes are dropped, timed changes
+  outside the block are dropped (the in-range one reaches the proxy's parameter), and a channel past
+  the child slot's width keeps the parent's data, as the C++ copies back every sent channel.
+- `tests/sandbox_roundtrip.rs` - the state handoff: `setState` sends the base64 state with a 10 s
+  timeout, a timed-out or stateless `getState` reply keeps the last state, and a valid one replaces it.
+- `tests/sandbox_roundtrip.rs` - the editor show / hide round trip through the fake host: the message
+  carries owner / DPI / scale flags, the widget applies them, hide keeps the window, the close button
+  only hides, and the plugin going destroys it.
+
+All `src` modules with logic now have direct tests (`lib.rs` is only the module list and docs).
+
 ## Tests
 
-`cargo test -p lynx-bridge-b` -> 79 passing:
+`cargo test -p lynx-bridge-b` -> 122 passing:
 
-- unit tests (62) in `src`:
+- unit tests (102) in `src`:
   - shm: the POSIX layout against the C++ struct (offset 64, 555184 mapped on x86_64 Linux), create /
     drop unlinks, two views share the block and the doorbells, a wait times out, unlink is the parent's
-    and happens once, a crashed owner's leftover name is replaced;
-  - wire: a hand-written JUCE byte stream, property order, nested children, every var type, int vs int64,
-    malformed streams, the depth limit;
+    and happens once, a crashed owner's leftover name is replaced, a counting doorbell, a timeout that
+    keeps a later signal, and a child end that leaves the name;
+  - wire: a hand-written JUCE byte stream, property order, nested children, every var type, int vs int64
+    (the int64 type and its marker kept), a marker-only var with extra payload bytes still leaving
+    the next property readable, compressed ints at every width, empty / nested vars, an array's
+    declared end, an unknown marker, a negative var length, malformed streams, the depth limit, a
+    repeated property name;
+  - bitness: PE headers on disk, VST3 bundle preference, the `plugin-bits.txt` round trip, cache
+    hit / stale / refresh rules, the JUCE stamp parse, one refresh at a time and its bounded wait,
+    the module-format-and-bridge rule of `isPlugin32Bit`, the mtime stamp, the once-only file load
+    and a refresh's changed-answer flag;
   - supervise: a child exit callback, a missing process, stop without a callback, an invalid pid, the
-    death ring's last 16 in order and alerts off, a teardown off the calling thread with its wait;
+    death ring's last 16 in order and alerts off, a death name copied by whole characters, a teardown
+    off the calling thread with its wait, one callback per watch, an empty / exact-fit name, and a
+    clamped wait counting two teardowns;
   - lifecycle: mode text, group keys, bridge group, the bridge executable (`LYNX_BRIDGE32` or the
-    sibling), both path separators, the separate list, the process registry;
+    sibling), both path separators, the separate list, the process registry, exact mode text, UNC /
+    drive-relative / root paths, and a root-file vendor folder;
   - session: the `LYNX-sandbox-<pid>-<n>` name (counter from 1, unique under concurrency), the
-    `createSandboxedPlugin` error strings, the watch-child truth table, `death_alone`;
+    `createSandboxedPlugin` error strings, the watch-child truth table, `death_alone`, the whole-int
+    name format, and a negative pid not counting as unknown;
   - worker: dispatch and replies until the pipe closes, crash / quit, an undecodable message, a failed
-    send, the worker command line;
+    send, the slot channel count, the worker command line, several ordered replies, exact command-line
+    id matching, and the channel count at the `i32` ends;
+  - host: the message/tree conversion, the widget host's open / show / hide over a fake window, and the
+    second show (one window, new owner, new scaling) with an invalid state ignored, plus a failed open
+    making no window;
   - pipe: a message across the pipe, messages framed apart, the JUCE header bytes, a partial message
-    waiting for the rest, a closed peer, a bad header, an oversized length, a send to a closed peer;
+    waiting for the rest, a closed peer, a bad header, an oversized length, a send to a closed peer,
+    an empty message skipped, a half header then a bad frame, and a NUL in a pipe name;
   - sandbox_log: the process tag is stable and in range, one appended line per message in the tagged
-    file, the millisecond counter does not go back.
+    file, the millisecond counter does not go back and advances with time, an empty message still gets
+    its line, a log in a missing directory fails quietly, an earlier log's text is kept, the tag is the
+    same on every thread, the environment is read on each call, and `trace` is off until
+    `LYNX_SANDBOX_LOG` names a file;
 - `tests/message_thread.rs` (4): the worker loop on a real pipe in a thread - replies to C++-framed
   trees, several messages framed apart, the parent closing the pipe (`ConnectionLost`), a `quit`
   (`Shutdown`), a `crash` (`Crash`), and an undecodable message dropped while the loop keeps going.
@@ -138,10 +218,12 @@ while this crate was written), so they are skipped, not re-ported:
 - `tests/plugin_host_fakes.rs` (7): the format manager and scan XML, `prepare_plugin`'s
   stereo-and-no-side-input rules, state capture, the adapter's open / capture / set-state /
   show / hide editor, a failed open's error, and the editor widget owning or floating its window.
-- `tests/sandbox_roundtrip.rs` (4): the parent proxy and the child audio thread together - a block
+- `tests/sandbox_roundtrip.rs` (7): the parent proxy and the child audio thread together - a block
   marshalled both ways through `SharedBlock` (audio, MIDI, parameters, timed changes, transport,
-  mode / reset, latency, parameter output), a missed block clearing the buffers, the stand-in editor's
-  state machine, and the proxy's layout / parameter surface.
+  mode / reset, latency, parameter output), a missed block clearing the buffers, bad MIDI and
+  out-of-range timed changes filtered, the state handoff keeping the last state, the editor show /
+  hide round trip through the fake host, the stand-in editor's state machine, and the proxy's
+  layout / parameter surface.
 
 The channel tests use the real POSIX objects (two mappings of one `/dev/shm` object); the Windows and
 macOS branches are cfg-gated and compile only there. The pipe tests use real `pipe(2)` descriptors.

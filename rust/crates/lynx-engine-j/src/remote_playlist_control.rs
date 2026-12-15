@@ -402,4 +402,127 @@ mod tests {
         .unwrap();
         assert!(dispatch_remote_playlist(&mut host, "playlist.edit", &bad, &|| false).is_err());
     }
+
+    // RemotePlaylistControl.cpp: inspect paging and the edit parser's identity/action gates.
+    #[test]
+    fn inspect_pages_and_edit_rejects_bad_identities() {
+        let mut host = TestHost::new();
+        for uid in 1..=3 {
+            host.song.playlist.push(lynx_core::song::clip::Clip { length: 960, uid, ..Default::default() });
+        }
+        let page = dispatch_remote_playlist(
+            &mut host,
+            "playlist.inspect",
+            &Json::from_text(r#"{"offset":1,"limit":1}"#).unwrap(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(page.get("clips").and_then(Json::as_array).map(|a| a.len()), Some(1));
+        assert_eq!(page.get("totalClips").and_then(Json::as_f64), Some(3.0));
+        assert_eq!(page.get("offset").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(page.get("limit").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(page.get("hasMore").and_then(Json::as_bool), Some(true));
+        let last = dispatch_remote_playlist(
+            &mut host,
+            "playlist.inspect",
+            &Json::from_text(r#"{"offset":3,"limit":10}"#).unwrap(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(last.get("clips").and_then(Json::as_array).map(|a| a.len()), Some(0));
+        assert_eq!(last.get("hasMore").and_then(Json::as_bool), Some(false));
+        for bad in [r#"{"offset":-1}"#, r#"{"limit":0}"#, r#"{"limit":1001}"#, r#"{"offset":1.5}"#, r#"{"future":1}"#] {
+            assert!(dispatch_remote_playlist(&mut host, "playlist.inspect", &Json::from_text(bad).unwrap(), &|| false).is_err());
+        }
+
+        let edit = |text: &str| Json::from_text(text).unwrap();
+        for bad in [
+            r#"{"edits":[{"action":"update","clipId":"abc"}]}"#,
+            r#"{"edits":[{"action":"update","clipId":"0000000000000000"}]}"#,
+            r#"{"edits":[{"action":"bogus","clipId":"0000000000000001"}]}"#,
+            r#"{"edits":[{"action":"add","clipId":"0000000000000001","kind":"pattern","pattern":0,"track":0,"start":0,"length":960}]}"#,
+            r#"{"edits":[]}"#,
+        ] {
+            assert!(dispatch_remote_playlist(&mut host, "playlist.edit", &edit(bad), &|| false).is_err(), "{bad}");
+        }
+        host.playing = true;
+        let playing = edit(r#"{"edits":[{"action":"update","clipId":"0000000000000001","start":0}]}"#);
+        assert!(dispatch_remote_playlist(&mut host, "playlist.edit", &playing, &|| false).is_err());
+    }
+
+    // RemotePlaylistControl.cpp `inspect`: the clip row keeps every saved property and the
+    // track/source tables report their bounded counts.
+    #[test]
+    fn inspect_reports_clip_track_and_source_tables() {
+        let mut host = TestHost::new();
+        host.song.playlist_tracks.resize(3, Default::default());
+        host.song.playlist_tracks[1].name = "Audio".into();
+        host.song.playlist_tracks[1].mode = lynx_core::song::links::PlaylistTrackMode::Audio;
+        host.song.playlist_tracks[1].mixer_track = 2;
+        host.song.playlist_tracks[1].channel = 0;
+        host.song.playlist_tracks[1].locked_to_content = true;
+        host.song.automations.push(Default::default());
+        host.song.arrangements.clear();
+        host.song.arrangements.push(Default::default());
+        let clip = lynx_core::song::clip::Clip {
+            kind: lynx_core::song::clip::ClipKind::Audio,
+            channel: 0,
+            track: 2,
+            start: 100,
+            length: 960,
+            offset: 7,
+            offset_fraction: 0.25,
+            fade_in: 10,
+            fade_out: 20,
+            gain: 1.5,
+            pan: -0.5,
+            pitch: 3.0,
+            reversed: true,
+            muted: true,
+            stretch: 1.25,
+            crossfade_in: 4,
+            crossfade_out: 5,
+            uid: 42,
+            ..Default::default()
+        };
+        host.song.playlist.push(clip.clone());
+
+        let result = dispatch_remote_playlist(
+            &mut host,
+            "playlist.inspect",
+            &Json::from_text(r#"{"offset":0,"limit":10}"#).unwrap(),
+            &|| false,
+        )
+        .unwrap();
+        let row = &result.get("clips").and_then(Json::as_array).unwrap()[0];
+        assert_eq!(row.get("index").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(row.get("clipId").and_then(Json::as_str), Some("000000000000002a"));
+        assert_eq!(row.get("kind").and_then(Json::as_str), Some("audio"));
+        assert_eq!(row.get("channel").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(row.get("track").and_then(Json::as_f64), Some(2.0));
+        assert_eq!(row.get("start").and_then(Json::as_f64), Some(100.0));
+        assert_eq!(row.get("length").and_then(Json::as_f64), Some(960.0));
+        assert_eq!(row.get("offset").and_then(Json::as_f64), Some(7.0));
+        assert_eq!(row.get("offsetFraction").and_then(Json::as_f64), Some(0.25));
+        assert_eq!(row.get("fadeIn").and_then(Json::as_f64), Some(10.0));
+        assert_eq!(row.get("fadeOut").and_then(Json::as_f64), Some(20.0));
+        assert_eq!(row.get("gain").and_then(Json::as_f64), Some(1.5));
+        assert_eq!(row.get("pan").and_then(Json::as_f64), Some(-0.5));
+        assert_eq!(row.get("pitch").and_then(Json::as_f64), Some(3.0));
+        assert_eq!(row.get("muted").and_then(Json::as_bool), Some(true));
+        assert_eq!(row.get("reversed").and_then(Json::as_bool), Some(true));
+        assert_eq!(row.get("stretch").and_then(Json::as_f64), Some(1.25));
+        assert_eq!(row.get("crossfadeIn").and_then(Json::as_f64), Some(4.0));
+        assert_eq!(row.get("crossfadeOut").and_then(Json::as_f64), Some(5.0));
+        let tracks = result.get("tracks").and_then(Json::as_array).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[1].get("name").and_then(Json::as_str), Some("Audio"));
+        assert_eq!(tracks[1].get("mode").and_then(Json::as_str), Some("audio"));
+        assert_eq!(tracks[1].get("lockedToContent").and_then(Json::as_bool), Some(true));
+        assert_eq!(result.get("patternsTotal").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(result.get("audioChannelsTotal").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(result.get("automationsTotal").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(result.get("arrangementsTotal").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(result.get("sourceListsTruncated").and_then(Json::as_bool), Some(false));
+    }
 }

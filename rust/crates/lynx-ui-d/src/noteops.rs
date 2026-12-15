@@ -397,6 +397,106 @@ pub fn grow_set_length_to_notes(pattern: &mut Pattern, end_before: i64, bar_tick
     true
 }
 
+/// The note properties a click remembers and the next drawn note takes (core/NoteEdit.h NoteTemplate).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteTemplate {
+    pub velocity: f32,
+    pub pan: f32,
+    pub release: f32,
+    pub fine_pitch: f32,
+    pub mod_x: f32,
+    pub mod_y: f32,
+}
+
+impl Default for NoteTemplate {
+    fn default() -> Self {
+        let n = Note::default();
+        Self { velocity: n.velocity, pan: n.pan, release: n.release, fine_pitch: n.fine_pitch, mod_x: n.mod_x, mod_y: n.mod_y }
+    }
+}
+
+impl NoteTemplate {
+    pub fn take_from(&mut self, n: &Note) {
+        self.velocity = n.velocity;
+        self.pan = n.pan;
+        self.release = n.release;
+        self.fine_pitch = n.fine_pitch;
+        self.mod_x = n.mod_x;
+        self.mod_y = n.mod_y;
+    }
+
+    pub fn apply_to(&self, n: &mut Note) {
+        n.velocity = self.velocity;
+        n.pan = self.pan;
+        n.release = self.release;
+        n.fine_pitch = self.fine_pitch;
+        n.mod_x = self.mod_x;
+        n.mod_y = self.mod_y;
+    }
+}
+
+/// FL's Alt+wheel with nothing selected: the note of `candidates` nearest to the mouse at (tick, key),
+/// measured in pixels to the note's rectangle; −1 when there are none.
+pub fn nearest_note(
+    notes: &[Note],
+    candidates: &[i32],
+    tick: f64,
+    key: i32,
+    pixels_per_tick: f64,
+    row_height: f64,
+) -> i32 {
+    let mut best = -1;
+    let mut best_distance = 0.0;
+    for &i in candidates {
+        if i < 0 || i as usize >= notes.len() {
+            continue;
+        }
+        let n = &notes[i as usize];
+        let dx = (n.start as f64 - tick).max(tick - (n.start + n.length) as f64).max(0.0) * pixels_per_tick;
+        let dy = (n.key - key).abs() as f64 * row_height;
+        let d = dx * dx + dy * dy;
+        if best < 0 || d < best_distance {
+            best = i;
+            best_distance = d;
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// FL's editor arrow keys on a selection: Shift+Up/Down = a semitone, Ctrl+Up/Down = an octave,
+/// Shift+Left/Right = one grid step. Plain arrows act like Shift (a LYNX extra).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArrowMove {
+    pub handled: bool,
+    pub keys: i32,
+    pub grid_steps: i32,
+}
+
+pub fn arrow_move(arrow: Arrow, ctrl: bool, shift: bool, alt: bool) -> ArrowMove {
+    if alt {
+        return ArrowMove::default();
+    }
+    if matches!(arrow, Arrow::Up | Arrow::Down) {
+        if ctrl && shift {
+            return ArrowMove::default();
+        }
+        let sign = if arrow == Arrow::Up { 1 } else { -1 };
+        return ArrowMove { handled: true, keys: sign * if ctrl { 12 } else { 1 }, grid_steps: 0 };
+    }
+    if ctrl {
+        return ArrowMove::default();
+    }
+    ArrowMove { handled: true, keys: 0, grid_steps: if arrow == Arrow::Right { 1 } else { -1 } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,8 +711,10 @@ pub fn add_pattern_signature_change(pattern: &mut Pattern, from: i64, to: i64, n
     if to > from && !had_end {
         add(pattern, (to / PPQ) * PPQ, before.0, before.1);
     }
-    #[test]
-    fn markers_are_sorted_and_paired() {
+}
+
+#[test]
+fn markers_are_sorted_and_paired() {
         let mut p = Pattern::default();
         let mut m = Marker::default();
         m.tick = 200;
@@ -629,9 +731,10 @@ pub fn add_pattern_signature_change(pattern: &mut Pattern, from: i64, to: i64, n
         assert_eq!(delete_pattern_markers_in(&mut p, -1, -1), 3);
 
         let mut q = Pattern::default();
-        assert_eq!(add_pattern_markers_every(&mut q, 1, -1, -1, 768 * 4, Meter::default()), 4);
+        let four_bars = 4 * Meter::default().bar();
+        assert_eq!(add_pattern_markers_every(&mut q, 1, -1, -1, four_bars, Meter::default()), 4);
         assert_eq!(q.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["1", "2", "3", "4"]);
-        assert_eq!(add_pattern_markers_every(&mut q, 2, -1, -1, 768 * 4, Meter::default()), 0);
+        assert_eq!(add_pattern_markers_every(&mut q, 2, -1, -1, four_bars, Meter::default()), 0);
     }
 
     #[test]
@@ -645,4 +748,63 @@ pub fn add_pattern_signature_change(pattern: &mut Pattern, from: i64, to: i64, n
         assert_eq!(pattern_signature_at(&p, 1920, meter), (4, 4));
     }
 
-}
+    // tests/Round166eTests.inc: the NoteTemplate and nearestNote parts
+    #[test]
+    fn note_template_and_nearest_note() {
+        use lynx_core::song::meter::TICKS_PER_STEP;
+        let clicked = Note {
+            velocity: 0.3,
+            pan: -0.5,
+            release: 0.9,
+            fine_pitch: 20.0,
+            mod_x: 0.1,
+            mod_y: 0.8,
+            ..Default::default()
+        };
+        let mut t = NoteTemplate::default();
+        let mut fresh = Note::default();
+        t.apply_to(&mut fresh); // the defaults before any click
+        assert_eq!(fresh.velocity, Note::default().velocity);
+        assert_eq!(fresh.pan, 0.0);
+        t.take_from(&clicked);
+        t.apply_to(&mut fresh);
+        assert_eq!(
+            (fresh.velocity, fresh.pan, fresh.release, fresh.fine_pitch, fresh.mod_x, fresh.mod_y),
+            (0.3, -0.5, 0.9, 20.0, 0.1, 0.8)
+        );
+
+        let notes = [
+            Note { start: 0, length: 96, key: 60, ..Default::default() },
+            Note { start: 960, length: 96, key: 72, ..Default::default() },
+            Note { start: 480, length: 96, key: 40, ..Default::default() },
+        ];
+        let all = [0, 1, 2];
+        let ppt = 24.0 / TICKS_PER_STEP as f64;
+        assert_eq!(nearest_note(&notes, &all, 30.0, 60, ppt, 14.0), 0); // on it
+        assert_eq!(nearest_note(&notes, &all, 900.0, 70, ppt, 14.0), 1); // near the second
+        assert_eq!(nearest_note(&notes, &all, 520.0, 45, ppt, 14.0), 2);
+        assert!(nearest_note(&notes, &[0, 1], 520.0, 45, ppt, 14.0) >= 0); // only candidates count
+        assert_eq!(nearest_note(&notes, &[1], 0.0, 60, ppt, 14.0), 1);
+        assert_eq!(nearest_note(&notes, &[], 0.0, 60, ppt, 14.0), -1);
+        assert_eq!(nearest_note(&notes, &all, 500.0, 127, ppt, 0.0), 2); // the velocity lane: by time only
+    }
+
+    // tests/Rea167jTests.inc: rea167j_piano_roll_arrow_keys_are_fl_s
+    #[test]
+    fn piano_roll_arrow_keys_are_fls() {
+        assert!(arrow_move(Arrow::Up, false, true, false).handled);
+        assert_eq!(arrow_move(Arrow::Up, false, true, false).keys, 1);
+        assert_eq!(arrow_move(Arrow::Down, false, true, false).keys, -1);
+        assert_eq!(arrow_move(Arrow::Up, true, false, false).keys, 12);
+        assert_eq!(arrow_move(Arrow::Down, true, false, false).keys, -12);
+        assert_eq!(arrow_move(Arrow::Up, false, false, false).keys, 1); // plain arrows = Shift (LYNX extra)
+        // Shift+Left/Right = one grid step, not a bar
+        assert_eq!(arrow_move(Arrow::Right, false, true, false).grid_steps, 1);
+        assert_eq!(arrow_move(Arrow::Left, false, true, false).grid_steps, -1);
+        assert_eq!(arrow_move(Arrow::Left, false, true, false).keys, 0);
+        // Ctrl+Shift+Left/Right rotates, Ctrl+Left/Right and Alt+arrows are not moves
+        assert!(!arrow_move(Arrow::Right, true, true, false).handled);
+        assert!(!arrow_move(Arrow::Right, true, false, false).handled);
+        assert!(!arrow_move(Arrow::Up, false, false, true).handled);
+        assert!(!arrow_move(Arrow::Up, true, true, false).handled);
+    }

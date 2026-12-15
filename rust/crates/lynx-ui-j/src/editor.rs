@@ -186,6 +186,24 @@ pub fn zoom_anchored(scroll: f64, old_ppt: f64, new_ppt: f64, anchor_x: f64) -> 
     (scroll + anchor_x / old_ppt - anchor_x / new_ppt).max(0.0)
 }
 
+/// Ctrl+wheel or a pinch: the scale changes by `factor` within the editor's limits, anchored at `anchor_x`.
+/// Returns the new `(scroll, pixels per tick)`.
+pub fn zoom_at(scroll: f64, pixels_per_tick: f64, factor: f64, anchor_x: f64) -> (f64, f64) {
+    let (lo, hi) = zoom_limits();
+    let zoomed = (pixels_per_tick * factor).clamp(lo, hi);
+    (zoom_anchored(scroll, pixels_per_tick, zoomed, anchor_x), zoomed)
+}
+
+/// A plain wheel scrolls the view (delta Y and X both count); it never goes before the start.
+pub fn wheel_scroll(scroll: f64, delta_y: f64, delta_x: f64, pixels_per_tick: f64) -> f64 {
+    (scroll - (delta_y + delta_x) * 300.0 / pixels_per_tick).max(0.0)
+}
+
+/// A middle-drag pan: the view follows the mouse from where the drag started.
+pub fn pan_scroll(pan_start: f64, distance_x: f64, pixels_per_tick: f64) -> f64 {
+    (pan_start - distance_x / pixels_per_tick).max(0.0)
+}
+
 /// The LFO speed knob's text: "4 beats", "1/2.0 beat".
 pub fn lfo_speed_text(speed: i32) -> String {
     let mut beats = 1.0 / AutomationLfo::cycles_per_beat(speed);
@@ -289,6 +307,35 @@ mod tests {
         let moved = zoom_anchored(scroll, old, new, anchor);
         assert!((moved + anchor / new - tick).abs() < 1e-9);
         assert_eq!(zoom_anchored(0.0, 1.0, 2.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_and_pinch_zoom_at_the_pointer_within_the_limits() {
+        let (lo, hi) = zoom_limits();
+        // the anchor's tick stays under the pointer
+        let (scroll, ppt) = (120.0, 0.05);
+        let anchor = 300.0;
+        let tick = scroll + anchor / ppt;
+        let (s, p) = zoom_at(scroll, ppt, 1.2, anchor);
+        assert!((p - 0.06).abs() < 1e-12);
+        assert!((s + anchor / p - tick).abs() < 1e-9);
+        // the limits hold in both directions
+        assert_eq!(zoom_at(0.0, hi, 4.0, 100.0).1, hi);
+        assert_eq!(zoom_at(0.0, lo, 0.25, 100.0).1, lo);
+        // never before the start
+        assert_eq!(zoom_at(0.0, 0.1, 0.5, 100.0), (0.0, 0.05));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_and_the_middle_drag_pans() {
+        assert_eq!(wheel_scroll(100.0, 0.5, 0.0, 1.0), 0.0);
+        assert_eq!(wheel_scroll(1000.0, 0.0, 0.5, 1.0), 850.0);
+        assert_eq!(wheel_scroll(1000.0, -0.5, 0.0, 1.0), 1150.0);
+        assert_eq!(wheel_scroll(1000.0, 0.0, 0.0, 1.0), 1000.0);
+        // dragging right moves the view back, dragging left forward; it stops at the start
+        assert_eq!(pan_scroll(100.0, 50.0, 2.0), 75.0);
+        assert_eq!(pan_scroll(100.0, -50.0, 2.0), 125.0);
+        assert_eq!(pan_scroll(10.0, 50.0, 2.0), 0.0);
     }
 
     #[test]

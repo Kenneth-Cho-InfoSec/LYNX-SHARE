@@ -789,6 +789,66 @@ pub fn describe_loops<T>(
     out
 }
 
+/// The Loop Browser's places (`BrowserComponent::loopPlaces`): the root folders this Browser shows
+/// whose kind the SOUNDS tab lists, plus FL's Scores (`fl_midi`), in `all_roots` order.
+///
+/// `K` is the host's `RootKind`; `shows_root` is `browserplaces::tabShowsRoot (sounds, kind)`.
+pub fn loop_places<K: Copy + PartialEq>(
+    all_roots: &[String],
+    all_root_kinds: &[K],
+    is_present: impl Fn(&str) -> bool,
+    shows_root: impl Fn(K) -> bool,
+    fl_midi: K,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (root, &kind) in all_roots.iter().zip(all_root_kinds) {
+        if is_present(root) && (shows_root(kind) || kind == fl_midi) {
+            out.push(root.clone());
+        }
+    }
+    out
+}
+
+/// One results row whose detail `loopLengthsArrived` updates in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailRow {
+    /// The row's file (None: not a file row, such as LYNX's own content).
+    pub path: Option<String>,
+    pub detail: String,
+}
+
+/// The row update of `BrowserComponent::loopLengthsArrived` (the host checks that the Loop Browser
+/// is shown in the Simple layout): a file row whose loop has a tempo gets its detail again once its
+/// length is read. Rows still waiting for a length, unchanged rows and unknown files stay as they
+/// are. Returns how many rows changed.
+pub fn loop_lengths_arrived(
+    rows: &mut [DetailRow],
+    infos: &[LoopInfoView],
+    is_factory: impl Fn(&str) -> bool,
+    seconds_of: impl Fn(&str) -> Option<f64>,
+    lookup: impl Fn(&str) -> Option<KeywordView>,
+) -> usize {
+    // the loops with a tempo, by path (a duplicated path keeps its first)
+    let mut by_path: HashMap<&str, &LoopInfoView> = HashMap::new();
+    for info in infos {
+        if info.tempo > 0.0 {
+            by_path.entry(info.path.as_str()).or_insert(info);
+        }
+    }
+    let mut changed = 0;
+    for row in rows {
+        let Some(path) = row.path.as_deref() else { continue };
+        let Some(info) = by_path.get(path) else { continue };
+        let (detail, pending) = simple_loop_detail(info, seconds_of(path), is_factory(path), &lookup);
+        if pending || detail == row.detail {
+            continue;
+        }
+        row.detail = detail;
+        changed += 1;
+    }
+    changed
+}
+
 /// A loop row's detail outside the Simple layout: the tempo and the key ("", " ", or "98 · Am").
 pub fn loop_row_detail(tempo: &str, key: &str, has_file: bool) -> Option<String> {
     if tempo.is_empty() && key.is_empty() {
@@ -1492,6 +1552,75 @@ mod tests {
         assert!(described.is_empty());
         let described = describe_loops(&["/s/a.wav".to_string()], &none, |_| true, |_, below| below.to_string());
         assert_eq!(described, vec!["/s/a.wav".to_string()]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        Samples,
+        Presets,
+        Music,
+        FlMidi,
+        User,
+    }
+
+    #[test]
+    fn loop_places_are_the_present_sound_roots() {
+        let roots: Vec<String> = ["/packs", "/presets", "/music", "/scores", "/hidden"].iter().map(|s| s.to_string()).collect();
+        let kinds = [Kind::Samples, Kind::Presets, Kind::Music, Kind::FlMidi, Kind::User];
+        let shows = |k: Kind| matches!(k, Kind::Samples | Kind::Music);
+        let places = loop_places(&roots, &kinds, |p| p != "/hidden", shows, Kind::FlMidi);
+        assert_eq!(places, ["/packs", "/music", "/scores"]);
+        // a root this Browser does not show is skipped
+        assert_eq!(
+            loop_places(&roots, &kinds, |p| p != "/packs", shows, Kind::FlMidi),
+            ["/music", "/scores"]
+        );
+        // the kinds stop at the shorter array (the C++ loops over both)
+        assert_eq!(loop_places(&roots, &kinds[..2], |_| true, |_| true, Kind::FlMidi), ["/packs", "/presets"]);
+        assert!(loop_places(&[], &[], |_| true, |_| true, Kind::FlMidi).is_empty());
+    }
+
+    fn detail_lookup(id: &str) -> Option<KeywordView> {
+        let (label, category) = match id {
+            "piano" => ("Piano", KeywordCategory::Instrument),
+            _ => ("Moody", KeywordCategory::Descriptor),
+        };
+        Some(KeywordView { id: id.to_string(), label: label.to_string(), category })
+    }
+
+    #[test]
+    fn arriving_lengths_update_simple_rows_in_place() {
+        let infos = vec![
+            LoopInfoView { path: "/a".into(), tempo: 120.0, keywords: vec!["piano".into()], ..Default::default() },
+            LoopInfoView { path: "/b".into(), tempo: 120.0, ..Default::default() },
+            LoopInfoView { path: "/c".into(), ..Default::default() }, // no tempo: not looked up
+            LoopInfoView { path: "/a".into(), tempo: 90.0, ..Default::default() }, // a duplicate: the first wins
+            LoopInfoView { path: "/f".into(), tempo: 120.0, ..Default::default() },
+        ];
+        let mut rows = vec![
+            DetailRow { path: Some("/a".into()), detail: "Piano \u{b7} 120bpm".into() },
+            DetailRow { path: Some("/b".into()), detail: "waiting".into() },
+            DetailRow { path: Some("/c".into()), detail: "C".into() },
+            DetailRow { path: None, detail: "factory".into() },
+            DetailRow { path: Some("/missing".into()), detail: "M".into() },
+            DetailRow { path: Some("/f".into()), detail: "F".into() },
+        ];
+        let seconds = |p: &str| match p {
+            "/a" => Some(2.0),
+            "/b" => None,
+            _ => Some(8.0),
+        };
+        let changed = loop_lengths_arrived(&mut rows, &infos, |p| p == "/f", seconds, detail_lookup);
+        assert_eq!(changed, 2);
+        assert_eq!(rows[0].detail, "1 bar \u{b7} Piano \u{b7} 120bpm");
+        assert_eq!(rows[1].detail, "waiting"); // its length is still being read
+        assert_eq!(rows[2].detail, "C"); // no tempo known
+        assert_eq!(rows[3].detail, "factory"); // not a file row
+        assert_eq!(rows[4].detail, "M"); // no such loop
+        // a factory loop's length is not read: its detail is final
+        assert_eq!(rows[5].detail, "120bpm");
+        // nothing more to tell: no change a second time
+        assert_eq!(loop_lengths_arrived(&mut rows, &infos, |p| p == "/f", seconds, detail_lookup), 0);
     }
 
     #[test]

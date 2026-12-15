@@ -1191,6 +1191,157 @@ mod tests {
         assert!(read_instrument("/junk.nki", &m, &mut r).is_none());
     }
 
+    #[test]
+    fn detect_all_magic_variants() {
+        let at = |m: u32, len: usize| {
+            let mut d = vec![0u8; len];
+            if len >= 4 { d[0..4].copy_from_slice(&m.to_le_bytes()); }
+            d
+        };
+        // Kontakt 1 (and the multi magic, which maps to it too)
+        for m in [0xB36E_E55Eu32, 0x5EE5_6EB3, 0xA4D6_E55A, 0x5AE5_D6A4] {
+            assert_eq!(detect(&at(m, 20)), Kind::Kontakt1, "{m:#x}");
+        }
+        // Kontakt 1.5: the same magics with 0x24 at byte 4
+        for m in [0x7FA8_9012u32, 0xAB85_EF01] {
+            let mut d = at(m, 20);
+            d[4..8].copy_from_slice(&0x24u32.to_le_bytes());
+            assert_eq!(detect(&d), Kind::Kontakt1, "{m:#x}");
+        }
+        for m in [0x1290_A87Fu32, 0x01EF_85AB] {
+            let mut d = at(m, 20);
+            d[4..8].copy_from_slice(&0x24u32.to_be_bytes());
+            assert_eq!(detect(&d), Kind::Kontakt1, "{m:#x}");
+        }
+        // version 0x110: Kontakt 4.2, else Kontakt 2
+        let mut d = at(0x7FA8_9012, 20);
+        d[8] = 0x10; d[9] = 0x01;
+        assert_eq!(detect(&d), Kind::Kontakt42);
+        let mut d = at(0x1290_A87F, 20);
+        d[8] = 0x01; d[9] = 0x10;
+        assert_eq!(detect(&d), Kind::Kontakt42);
+        assert_eq!(detect(&at(0x7FA8_9012, 20)), Kind::Kontakt2);
+        // monolith, and the container check comes first
+        let mut mono = b"/\\ NI FC MTD  /\\".to_vec();
+        mono.extend_from_slice(&[0; 4]);
+        assert_eq!(detect(&mono), Kind::Monolith);
+        let mut both = mono.clone();
+        both[12..16].copy_from_slice(b"hsin");
+        assert_eq!(detect(&both), Kind::Container);
+        // under 16 bytes: only a container can still be seen
+        assert_eq!(detect(b"/\\ NI FC MTD  /"), Kind::Unknown);
+        assert_eq!(detect(&at(0x7FA8_9012, 15)), Kind::Unknown);
+    }
+
+    #[test]
+    fn fastlz_levels_lengths_and_limits() {
+        assert_eq!(fastlz_decode(&[], 10), Some(Vec::new()));
+        // only levels 1 and 2 (top 3 bits of the first byte)
+        assert!(fastlz_decode(&[0x40], 10).is_none());
+        assert!(fastlz_decode(&[0xFF], 10).is_none());
+        // a literal run that is truncated or over the output limit
+        assert!(fastlz_decode(&[4, b'h'], 10).is_none());
+        assert!(fastlz_decode(&[4, b'h', b'e', b'l', b'l', b'o'], 4).is_none());
+        assert_eq!(fastlz_decode(&[4, b'h', b'e', b'l', b'l', b'o'], 5).unwrap(), b"hello");
+        // a copy that reaches before the output start
+        assert!(fastlz_decode(&[0, b'a', 32, 5], 100).is_none());
+        // a copy over the output limit (1 literal + a 3-byte copy)
+        assert!(fastlz_decode(&[0, b'a', 32, 0], 3).is_none());
+        assert_eq!(fastlz_decode(&[0, b'a', 32, 0], 4).unwrap(), b"aaaa");
+        // level 1: one extended length byte
+        let l1 = [0x02, b'a', b'b', b'c', 0xE0, 1, 0];
+        let out = fastlz_decode(&l1, 13).unwrap();
+        assert_eq!(out.len(), 13);
+        assert_eq!(&out[..3], b"abc");
+        assert!(out[3..].iter().all(|&b| b == b'c'));
+        // level 2: the extended length runs over 255 bytes
+        let l2 = [0x22, b'a', b'b', b'c', 0xE0, 255, 1, 0];
+        assert!(fastlz_decode(&l2, 267).is_none());
+        let out = fastlz_decode(&l2, 268).unwrap();
+        assert_eq!(out.len(), 268);
+        assert!(out[3..].iter().all(|&b| b == b'c'));
+    }
+
+    #[test]
+    fn k2_path_verbs_and_escapes() {
+        let mut lib = Some(false);
+        assert_eq!(decode_k2_path("plain\\path.wav", &mut lib), "plain/path.wav");
+        assert_eq!(lib, Some(false));
+        // v: a leading slash only when the name has no ':'; d: no slash
+        assert_eq!(decode_k2_path("@v003foof123456x.wav", &mut lib), "/foo/x.wav");
+        assert_eq!(decode_k2_path("@v003a:bf123456x.wav", &mut lib), "a:b/x.wav");
+        assert_eq!(decode_k2_path("@d003Dirf123456x.wav", &mut lib), "Dir/x.wav");
+        assert_eq!(decode_k2_path("@v001Ad001Bf123456x.wav", &mut lib), "/A/B/x.wav");
+        assert_eq!(decode_k2_path("@bf123456x.wav", &mut lib), "../x.wav");
+        // the loop needs a final F / f / m: a complete v / d / b verb at the end returns nothing
+        assert_eq!(decode_k2_path("@v003foo", &mut lib), "");
+        assert_eq!(decode_k2_path("@d003Dir", &mut lib), "");
+        assert_eq!(decode_k2_path("@b", &mut lib), "");
+        // counted names: a short count field or a length past the end
+        assert_eq!(decode_k2_path("@v12", &mut lib), "");
+        assert_eq!(decode_k2_path("@v005ab", &mut lib), "");
+        // F / f skip 11 / 6 fixed bytes, then the rest is the name
+        assert_eq!(decode_k2_path("@f123456tail", &mut lib), "tail");
+        assert_eq!(decode_k2_path("@F0123456789Atail", &mut lib), "tail");
+        // %XXXX is a UTF-8 code point; a bad one stays literal
+        assert_eq!(decode_k2_path("a%0020b", &mut lib), "a b");
+        assert_eq!(decode_k2_path("%00E9", &mut lib), "é");
+        assert_eq!(decode_k2_path("%20AC", &mut lib), "€");
+        assert_eq!(decode_k2_path("%ZZZZ", &mut lib), "%ZZZZ");
+        assert_eq!(decode_k2_path("a%12", &mut lib), "a%12");
+        // m marks a library path and stops
+        assert_eq!(decode_k2_path("@m", &mut lib), "");
+        assert_eq!(lib, Some(true));
+    }
+
+    fn chunk(typ: u32, payload: &[u8]) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(&((20 + payload.len()) as u64).to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(&typ.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    }
+    fn container(inner: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&((40 + inner.len() + 8) as u64).to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(b"hsin");
+        v.resize(40, 0);
+        v.extend_from_slice(inner);
+        v.extend_from_slice(&[0u8; 8]); // child count at +4
+        v
+    }
+    // Every non-leaf chunk starts with a nested chunk; its own fields follow it.
+    fn typed(typ: u32, payload: &[u8]) -> Vec<u8> {
+        let mut b = chunk(1, &[]);
+        b.extend_from_slice(payload);
+        chunk(typ, &b)
+    }
+
+    #[test]
+    fn protected_container_flags_encryption_product_and_bad_data() {
+        // an encryption item
+        let c = container(&typed(116, &[]));
+        assert!(protected_container(&c));
+        // product ids without a preset
+        let ids = [0u32, 1, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        assert!(protected_container(&container(&typed(106, &ids))));
+        let none = [0u32, 1, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        assert!(!protected_container(&container(&typed(106, &none))));
+        // an app id other than Kontakt is not "protected" (the reader reports it separately)
+        let app = [0u32, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        assert!(!protected_container(&container(&typed(101, &app))));
+        // a compressed sub-tree that cannot be decoded
+        let mut bad = vec![0u8, 0, 0, 0, 1, 100, 0, 0, 0, 5, 0, 0, 0, 1, 2];
+        assert!(protected_container(&container(&typed(115, &bad))));
+        bad[4] = 0; // uncompressed: the rest is walked as an item (too short here)
+        assert!(!protected_container(&container(&typed(115, &bad))));
+        // a truncated container is not marked
+        assert!(!protected_container(&container(&typed(116, &[]))[..30]));
+    }
+
     const XML: &str = "<K2_Program name=\"TestInst\" version=\"0.5\">\
         <Parameters><V name=\"volume\" value=\"0.5\"/><V name=\"pan\" value=\"0.0\"/><V name=\"tune\" value=\"1.0\"/></Parameters>\
         <Scripts><Script>x</Script></Scripts>\

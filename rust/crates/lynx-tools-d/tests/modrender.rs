@@ -259,3 +259,27 @@ fn flag_parsing_edge_cases_match_the_cpp_tool() {
     assert!(r.stdout.is_empty());
     let _ = std::fs::remove_file(m);
 }
+
+#[test]
+fn wrapping_rate_matches_wrapped_rate() {
+    // C atoi is (int)strtol: --rate 4295011396 (= 2^32 + 44100) wraps to 44100,
+    // not the i32-saturated 2147483647, so both spellings write the same WAV.
+    let bin = env!("CARGO_BIN_EXE_modrender");
+    let m = mod_file();
+    let run = |out: &Path, rate: &str| -> i32 {
+        Command::new(bin)
+            .args([m.to_str().unwrap(), out.to_str().unwrap(), "--rate", rate, "--interp", "linear"])
+            .output()
+            .unwrap()
+            .status
+            .code()
+            .unwrap_or(-1)
+    };
+    let (a, b) = (tmp("wrap.wav"), tmp("rate.wav"));
+    assert_eq!(run(&a, "4295011396"), 0);
+    assert_eq!(run(&b, "44100"), 0);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    for p in [&m, &a, &b] {
+        let _ = std::fs::remove_file(p);
+    }
+}

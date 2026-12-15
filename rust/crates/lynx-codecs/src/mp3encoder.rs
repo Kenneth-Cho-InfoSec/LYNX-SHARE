@@ -1,6 +1,9 @@
 //! Port of the pure-logic parts of `src/core/Mp3Encoder.{h,cpp}`:
-//! `Mp3Scan`, `scan_mp3`, and `plain_ascii` (the `Mp3Encoder` class itself wraps
-//! `libmp3lame`).
+//! `Mp3Scan`, `scan_mp3`, `plain_ascii`, and the decisions `Mp3Encoder::open`
+//! makes before handing settings to LAME (channel normalisation and the ID3
+//! title/artist gating), plus `encode`/`finish` output-buffer sizing. The
+//! `Mp3Encoder` class itself wraps `libmp3lame` and is not ported in this
+//! pure-Rust crate.
 
 /// Summary of consecutive MPEG-1 Layer III frames found in an MP3 byte stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,6 +20,84 @@ pub struct Mp3Scan {
 /// matching `plainAscii` in `core/Mp3Encoder.cpp`.
 pub fn plain_ascii(s: &str) -> bool {
     s.bytes().all(|b| (32..127).contains(&b))
+}
+
+/// Error `Mp3Encoder::open` reports when `lame_init` fails.
+pub const ENCODER_START_ERROR: &str = "the MP3 encoder could not start";
+/// Error `Mp3Encoder::open` reports when `lame_init_params` rejects the settings.
+pub const ENCODER_SETTINGS_ERROR: &str = "the MP3 encoder does not accept these settings";
+
+/// Settings `Mp3Encoder::open` passes to LAME, with its own decisions applied:
+/// anything but exactly one channel becomes two (`numChannels == 1 ? 1 : 2`,
+/// so LAME runs joint-stereo rather than mono), quality 2, and no VBR tag
+/// (constant bitrate). Rates and kbps pass through unchanged; whether LAME
+/// accepts them is `lame_init_params`' call, which this crate does not make.
+/// `title`/`artist` hold the fields `open` puts in the ID3 tag: a field is
+/// kept only when it is non-empty and plain ASCII, each judged on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncoderConfig {
+    pub input_rate: i32,
+    pub output_rate: i32,
+    /// Normalised channel count: 1 or 2.
+    pub channels: i32,
+    pub kbps: i32,
+    /// LAME quality passed by `open` (near-best psychoacoustics).
+    pub quality: i32,
+    /// `open` always disables the VBR tag (CBR: no Xing header to patch).
+    pub write_vbr_tag: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+impl EncoderConfig {
+    /// `open` initialises an ID3v2 tag only when at least one of title/artist
+    /// is non-empty plain ASCII.
+    pub fn writes_id3(&self) -> bool {
+        self.title.is_some() || self.artist.is_some()
+    }
+}
+
+/// One ID3 field as `open` stores it: `Some` only for non-empty plain ASCII.
+fn id3_field(s: &str) -> Option<String> {
+    if !s.is_empty() && plain_ascii(s) {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+/// The settings `Mp3Encoder::open(input_rate, output_rate, num_channels, kbps,
+/// title, artist)` would hand to LAME.
+pub fn encoder_config(
+    input_rate: i32,
+    output_rate: i32,
+    num_channels: i32,
+    kbps: i32,
+    title: &str,
+    artist: &str,
+) -> EncoderConfig {
+    EncoderConfig {
+        input_rate,
+        output_rate,
+        channels: if num_channels == 1 { 1 } else { 2 },
+        kbps,
+        quality: 2,
+        write_vbr_tag: false,
+        title: id3_field(title),
+        artist: id3_field(artist),
+    }
+}
+
+/// Output room `encode` reserves for `n` input frames:
+/// `(std::size_t) (1.25 * n + 7200)` (double math, truncated). `encode`
+/// returns before sizing when `n <= 0`; callers pass a positive count.
+pub fn encode_capacity(n: i32) -> usize {
+    (1.25 * f64::from(n) + 7200.0) as usize
+}
+
+/// Output room `finish` reserves for the flush: 7200 bytes.
+pub fn finish_capacity() -> usize {
+    7200
 }
 
 /// Parses MPEG-1 Layer III frame headers in `bytes` (after an optional ID3v2
@@ -189,7 +270,7 @@ mod tests {
         assert_eq!(scan_mp3(b"not an mp3"), Mp3Scan::default());
         assert_eq!(scan_mp3(&make_id3v2(500)[..10]), Mp3Scan::default());
 
-        // Free-format bitrate index 0 or invalid 15
+        // Free-format bitrate index 0
         let mut bad_bit = make_frame(9, 0, 0, false);
         bad_bit[2] &= 0x0f; // bit_index = 0
         assert_eq!(scan_mp3(&bad_bit), Mp3Scan::default());
@@ -197,6 +278,205 @@ mod tests {
         let mut bad_rate = make_frame(9, 0, 0, false);
         bad_rate[2] |= 0x0c; // rate_index = 3
         assert_eq!(scan_mp3(&bad_rate), Mp3Scan::default());
+    }
+
+    #[test]
+    fn scan_stops_at_reserved_bitrate_layer_and_version_fields() {
+        // scanMp3 breaks (keeping frames counted so far) on bitrate index 15,
+        // any layer other than III, and any version other than MPEG-1.
+        let mut bad15 = make_frame(9, 0, 0, false);
+        bad15[2] = (15 << 4) | (bad15[2] & 0x0f);
+        assert_eq!(scan_mp3(&bad15), Mp3Scan::default());
+
+        // byte1 with the sync kept, so the break is the field check, not sync loss:
+        // layer I (11), layer II (10), reserved layer (00);
+        // MPEG-2.5 (00), reserved version (01), MPEG-2 (10).
+        for byte1 in [0xffu8, 0xfd, 0xf9, 0xe3, 0xeb, 0xf3] {
+            let mut bad = make_frame(9, 0, 0, false);
+            bad[1] = byte1;
+            assert_eq!(scan_mp3(&bad), Mp3Scan::default(), "byte1={byte1:#04x}");
+        }
+
+        // Mid-stream the valid frame before the bad header still counts.
+        let mut bytes = make_frame(9, 0, 0, false);
+        bytes.extend_from_slice(&bad15);
+        let scan = scan_mp3(&bytes);
+        assert_eq!(scan.frames, 1);
+        assert_eq!(scan.kbps, 128);
+
+        let mut bad_rate_mid = make_frame(9, 0, 0, false);
+        bad_rate_mid[2] |= 0x0c; // rate_index = 3
+        let mut bytes = make_frame(9, 0, 0, false);
+        bytes.extend_from_slice(&bad_rate_mid);
+        assert_eq!(scan_mp3(&bytes).frames, 1);
+    }
+
+    #[test]
+    fn scan_counts_only_frames_before_junk_or_truncation() {
+        // Non-sync junk where the next frame should be: stop, keep the first frame.
+        let mut bytes = make_frame(9, 0, 0, false);
+        bytes.extend_from_slice(&[0xff, 0x00, 0x90, 0x00]);
+        bytes.extend_from_slice(&make_frame(9, 0, 0, false));
+        assert_eq!(scan_mp3(&bytes).frames, 1);
+
+        // Two trailing bytes are not a header.
+        let mut bytes = make_frame(9, 0, 0, false);
+        bytes.extend_from_slice(&[0xff, 0xfb]);
+        assert_eq!(scan_mp3(&bytes).frames, 1);
+
+        // A header whose body is cut still counts (scanMp3 only reads headers).
+        let frame = make_frame(9, 0, 0, false);
+        let scan = scan_mp3(&frame[..100]);
+        assert_eq!(
+            scan,
+            Mp3Scan {
+                frames: 1,
+                kbps: 128,
+                sample_rate: 44100,
+                channels: 2,
+            }
+        );
+        assert_eq!(scan_mp3(&frame[..3]), Mp3Scan::default());
+    }
+
+    #[test]
+    fn scan_keeps_first_frames_rate_and_channels() {
+        // Only frames==0 sets rate/channels; later frames advance by their own
+        // rate/kbps frame length but never overwrite them.
+        let mut bytes = make_frame(9, 0, 0, false); // 128 kbps, 44100, stereo
+        bytes.extend_from_slice(&make_frame(9, 1, 0, true)); // 128 kbps, 48000, mono
+        bytes.extend_from_slice(&make_frame(9, 0, 0, false));
+        assert_eq!(
+            scan_mp3(&bytes),
+            Mp3Scan {
+                frames: 3,
+                kbps: 128,
+                sample_rate: 44100,
+                channels: 2,
+            }
+        );
+
+        // Returning to the first bitrate after a mixed one still reports VBR.
+        let mut bytes = make_frame(9, 0, 0, false);
+        bytes.extend_from_slice(&make_frame(11, 0, 0, false)); // 192 kbps
+        bytes.extend_from_slice(&make_frame(9, 0, 0, false));
+        let scan = scan_mp3(&bytes);
+        assert_eq!(scan.frames, 3);
+        assert_eq!(scan.kbps, 0);
+    }
+
+    #[test]
+    fn scan_channel_mode_only_mono_is_one_channel() {
+        // (byte3 >> 6) == 3 is mono; stereo/joint/dual all scan as 2 channels.
+        for mode in [0u8, 1, 2] {
+            let mut frame = make_frame(9, 0, 0, false);
+            frame[3] = mode << 6;
+            assert_eq!(scan_mp3(&frame).channels, 2, "mode={mode}");
+        }
+        let mut frame = make_frame(9, 0, 0, false);
+        frame[3] = 3 << 6;
+        assert_eq!(scan_mp3(&frame).channels, 1);
+
+        // Lowest table entries: 32 kbps at 32000 Hz.
+        let mut bytes = make_frame(1, 2, 0, false);
+        bytes.extend_from_slice(&make_frame(1, 2, 1, false));
+        assert_eq!(
+            scan_mp3(&bytes),
+            Mp3Scan {
+                frames: 2,
+                kbps: 32,
+                sample_rate: 32000,
+                channels: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn scan_id3v2_size_masked_synch_safe_and_footer_flag_ignored() {
+        // scanMp3 masks each size byte with 0x7f (unlike minimp3's skip, it
+        // does not add a footer when flag bit 0x10 is set).
+        let mut tag = make_id3v2(20);
+        for b in &mut tag[6..10] {
+            *b |= 0x80;
+        }
+        tag[5] |= 0x10; // footer flag, but no footer bytes follow the payload
+        let mut bytes = tag;
+        bytes.extend_from_slice(&make_frame(9, 0, 0, false));
+        bytes.extend_from_slice(&make_frame(9, 0, 0, false));
+        assert_eq!(scan_mp3(&bytes).frames, 2);
+    }
+
+    #[test]
+    fn encoder_config_matches_dialogs84_open_calls() {
+        // DialogsTests84.inc `export_mp3_encoder_frames`: the two tagged opens
+        // and the untagged resampled one (96 kHz in, 48 kHz out, no title/artist).
+        let stereo = encoder_config(44100, 44100, 2, 320, "Night Drive", "LYNX");
+        assert_eq!(
+            stereo,
+            EncoderConfig {
+                input_rate: 44100,
+                output_rate: 44100,
+                channels: 2,
+                kbps: 320,
+                quality: 2,
+                write_vbr_tag: false,
+                title: Some("Night Drive".into()),
+                artist: Some("LYNX".into()),
+            }
+        );
+        assert!(stereo.writes_id3());
+
+        let mono = encoder_config(48000, 48000, 1, 128, "Night Drive", "LYNX");
+        assert_eq!(mono.channels, 1);
+        assert_eq!(mono.kbps, 128);
+        assert!(mono.writes_id3());
+
+        let resampled = encoder_config(96000, 48000, 2, 256, "", "");
+        assert_eq!(resampled.input_rate, 96000);
+        assert_eq!(resampled.output_rate, 48000);
+        assert_eq!(resampled.title, None);
+        assert_eq!(resampled.artist, None);
+        assert!(!resampled.writes_id3());
+    }
+
+    #[test]
+    fn encoder_config_id3_gating_and_channel_normalisation() {
+        // Each field is judged on its own: a bad title does not drop a good artist.
+        let bad_title = encoder_config(44100, 44100, 2, 128, "Café", "LYNX");
+        assert_eq!(bad_title.title, None);
+        assert_eq!(bad_title.artist.as_deref(), Some("LYNX"));
+        assert!(bad_title.writes_id3());
+
+        let bad_artist = encoder_config(44100, 44100, 2, 128, "Night Drive", "LYNX\n");
+        assert_eq!(bad_artist.title.as_deref(), Some("Night Drive"));
+        assert_eq!(bad_artist.artist, None);
+        assert!(bad_artist.writes_id3());
+
+        for (title, artist) in [("Café", "LYNX\x7f"), ("", ""), ("\t", "")] {
+            let cfg = encoder_config(44100, 44100, 2, 128, title, artist);
+            assert!(!cfg.writes_id3(), "{title:?}/{artist:?}");
+        }
+        // Whitespace-only but printable ASCII is kept (only emptiness is excluded).
+        let spaces = encoder_config(44100, 44100, 2, 128, "  ", "");
+        assert_eq!(spaces.title.as_deref(), Some("  "));
+
+        // `numChannels == 1 ? 1 : 2`: everything else, including 0 and negatives, is stereo.
+        assert_eq!(encoder_config(44100, 44100, 1, 128, "", "").channels, 1);
+        for n in [0, 2, 3, -1] {
+            assert_eq!(encoder_config(44100, 44100, n, 128, "", "").channels, 2, "channels={n}");
+        }
+    }
+
+    #[test]
+    fn encoder_capacities_match_cpp_sizing() {
+        // encode: (size_t)(1.25 * n + 7200); finish: 7200.
+        assert_eq!(encode_capacity(4096), 12_320); // the 4096-frame blocks of DialogsTests84
+        assert_eq!(encode_capacity(1152), 8_640);
+        assert_eq!(encode_capacity(3), 7_203);
+        assert_eq!(encode_capacity(1), 7_201);
+        assert_eq!(finish_capacity(), 7_200);
+        assert_eq!(ENCODER_START_ERROR, "the MP3 encoder could not start");
+        assert_eq!(ENCODER_SETTINGS_ERROR, "the MP3 encoder does not accept these settings");
     }
 
     #[test]

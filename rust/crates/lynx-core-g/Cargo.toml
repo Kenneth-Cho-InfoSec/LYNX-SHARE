@@ -12,3 +12,5 @@ lynx-platform = { workspace = true }
 lynx-formats = { workspace = true }
 lynx-formats-d = { workspace = true }
 lynx-codecs-b = { workspace = true }
+lynx-core-i = { workspace = true }
+lynx-plugin-d = { workspace = true }

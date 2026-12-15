@@ -32,8 +32,9 @@ similarity FFT uses).
 | `core/WaveTraveller.{h,cpp}` | `wavetraveller.rs` | model/state side: `Patch`/`State`/`Point`, knob↔value mapping, spline table build, state parse/write, preset apply. Voice engine/rendering is not model logic. Has tests. |
 | `core/WavetableSynth.h` (param/layout) + `WavetableUser.cpp` (user-data model) | `wavetable.rs` | model side: param indices/layout/defaults, warp/LFO/math helpers, user-table/sample/spectral data model, user-data encode/decode, `apply_to_channel`. Engine voices/mipmap rendering/import DSL stay in the dsp/instrument layer. Has tests. |
 | `core/AutoSampler.{h,cpp}` | `autosampler.rs` | full pure part: `Options`/`clamped`, `plan`/`renderSeconds`, `makeRenderSong`, `cutTakes` (silence stop, hold+max, declick, mono modes, one-gain normalize), `zones`, `makeSamplerChannel`, `takeFileName`. `float32`/`masterEffects` stay caller/export options, as in the C++. Tests from `tests/Rack165Tests.inc` (`rack165_autosampler_*`) plus clamp/edge tests. |
+| `core/SoundLibrary.{h,cpp}` | `soundlib.rs` | full: `Category`/`categoryName`, `categoryFor`, `builtIn`, `fromFonts`, `pluginCategory`, `fromPlugins`, `filter`, `channelFor`, `withSound`, `sameSound`, `find`, `step`, `auditionKeys`. Synth presets and preset-cycle from `lynx-plugin-d`, bank registry from `lynx-platform`, SoundFont defaults from `lynx-core-i` (new deps of this crate); engine names are `natives::instrumentEngines()`'s, tabulated here as in the C++. `builtIn` rebuilds per call (the C++ builds once; the Rust bank registry is run-time) and does not skip a bank preset with no `apply` (the Rust registry always carries one). Tests from `tests/SimpleFx190buTests.inc` (`simplefx190bu_sound_library`, minus the audio-render audition) and `tests/SimpleGate190dgTests.inc` (`simple190dg_sound_library_plugins`). |
 
-`cargo test -p lynx-core-g`: 77 passed, 0 failed.
+`cargo test -p lynx-core-g`: 180 passed, 0 failed.
 
 Notes on fidelity:
 

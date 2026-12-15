@@ -623,6 +623,194 @@ pub fn notes_by_channel(patterns: &[lynx_core::song::pattern::Pattern]) -> Vec<V
     index
 }
 
+/// The song as the voice analysis reads it, once per build (`RackRenderer.cpp` round 190gn): Pattern Blocks
+/// expanded to their clips, and the fastest tempo. `ticks_per_second` is 0 when unknown (a pattern's own tempo
+/// lane outside song mode finishes the plan early, as in the C++).
+#[derive(Clone, Debug, Default)]
+pub struct VoicePlan {
+    pub expanded: Option<Song>,
+    pub ticks_per_second: f64,
+    pub played_notes: Vec<Vec<(i32, u32)>>,
+    pub song_notes: Vec<Vec<(i32, u32)>>,
+}
+
+pub fn voice_plan(song: &Song) -> VoicePlan {
+    use lynx_core::song::project::PlayMode;
+    let mut plan = VoicePlan::default();
+    if lynx_core::song::patternblocks::active(song) {
+        let mut expanded = song.clone();
+        lynx_core::song::patternblocks::expand_song(&mut expanded);
+        plan.expanded = Some(expanded);
+    }
+    let mut bpm = song.bpm.max(1.0);
+    if lynx_core::song::tempomap::active(song) {
+        if song.mode != PlayMode::Song {
+            return plan;
+        }
+        let length = (PPQ.max(song.song_length())) as f64;
+        let clips = lynx_core::song::tempomap::tempo_clips(song);
+        let mut t = 0.0;
+        while t <= length {
+            bpm = bpm.max(lynx_core::song::tempomap::tempo_at_in(song, &clips, t));
+            t += PPQ as f64 / 16.0;
+        }
+        bpm *= 1.01;
+    }
+    plan.ticks_per_second = bpm * PPQ as f64 / 60.0;
+    plan.song_notes = notes_by_channel(&song.patterns);
+    if let Some(expanded) = &plan.expanded {
+        plan.played_notes = notes_by_channel(&expanded.patterns);
+    }
+    plan
+}
+
+/// How many voices of channel `c` can sound at once: a bound for the pitch shifters it can use (at most 8).
+/// Every note the song can play for the channel (pattern clips with repeats, audio clips, each pattern looped
+/// on its own, Layer parents' notes, echo repeats; 8 when a VFX channel or an arpeggiator can move notes)
+/// lasts at most `voice_seconds`, counted with a quarter beat of slack each side (plus Time › Shift) at the
+/// fastest tempo. `voice_seconds` infinite (a loop) keeps all 8.
+pub fn voices_at_once(song: &Song, plan: &VoicePlan, c: usize, voice_seconds: f64) -> i32 {
+    const ALL: i32 = 8;
+    if c >= song.channels.len() || !voice_seconds.is_finite() || song.channels[c].arp.enabled() || plan.ticks_per_second <= 0.0 {
+        return ALL;
+    }
+    let channel = &song.channels[c];
+    let ticks_per_second = plan.ticks_per_second;
+    let slack = PPQ as f64 / 4.0 + (channel.misc.shift_beats as f64 * PPQ as f64).max(0.0);
+    let voice_ticks = voice_seconds * ticks_per_second;
+    if song.channels.iter().any(|other| other.instrument == InstrumentKind::Vfx) {
+        return ALL;
+    }
+    let mut plays = vec![false; song.channels.len()];
+    plays[c] = true;
+    loop {
+        let mut grew = false;
+        for l in 0..song.channels.len() {
+            if !plays[l] && song.channels[l].instrument == InstrumentKind::Layer {
+                for &child in &song.channels[l].layer.children {
+                    if child >= 0 && (child as usize) < plays.len() && plays[child as usize] {
+                        if song.channels[l].arp.enabled() {
+                            return ALL;
+                        }
+                        plays[l] = true;
+                        grew = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let of_channel = |n: &lynx_core::song::note::Note| n.channel >= 0 && (n.channel as usize) < plays.len() && plays[n.channel as usize] && !n.slide;
+    let echo_setting = &channel.misc.echo;
+    let echo = if echo_setting.enabled() { echo_setting.echoes.clamp(0, 64) * if echo_setting.fat { 2 } else { 1 } } else { 0 };
+    let echo_ticks = echo_setting.time_beats as f64 * PPQ as f64;
+    let fat = echo_setting.fat;
+
+    let mut edges: Vec<(f64, i32)> = Vec::new();
+    let mut best = 0i32;
+    // (closures borrowing edges/best mutably are spelled out below, as in the C++ lambdas)
+    macro_rules! add_voice {
+        ($start:expr, $ticks:expr) => {{
+            edges.push(($start - slack, 1));
+            edges.push(($start + $ticks + slack, -1));
+        }};
+    }
+    macro_rules! add_note {
+        ($start:expr) => {{
+            add_voice!($start, voice_ticks);
+            for k in 1..=echo {
+                let step = if fat { (k + 1) / 2 } else { k };
+                add_voice!($start + step as f64 * echo_ticks, voice_ticks);
+            }
+        }};
+    }
+    macro_rules! count {
+        () => {{
+            edges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+            let mut now = 0i32;
+            for &(_, delta) in &edges {
+                now += delta;
+                best = best.max(now);
+            }
+            edges.clear();
+        }};
+    }
+    let players: Vec<i32> = (0..plays.len()).filter(|&k| plays[k]).map(|k| k as i32).collect();
+    macro_rules! for_notes {
+        ($by_channel:expr, $pattern:expr, $body:expr) => {{
+            if let Some(by_channel) = $by_channel {
+                for &ch in &players {
+                    let from = by_channel.partition_point(|&(got, _)| got < ch);
+                    for &(got, note_index) in &by_channel[from..] {
+                        if got != ch {
+                            break;
+                        }
+                        if let Some(note) = $pattern.notes.get(note_index as usize) {
+                            $body(note);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+
+    let played: &Song = plan.expanded.as_ref().unwrap_or(song);
+    let played_notes: &[Vec<(i32, u32)>] = if plan.expanded.is_some() { &plan.played_notes } else { &plan.song_notes };
+    for clip in played.playlist.iter() {
+        if clip.kind == ClipKind::Audio && clip.channel >= 0 && (clip.channel as usize) < plays.len() && plays[clip.channel as usize] {
+            add_voice!(clip.start as f64, clip.length as f64 + 0.3 * ticks_per_second);
+        }
+        if clip.kind != ClipKind::Pattern || clip.pattern < 0 || clip.pattern as usize >= played.patterns.len() || clip.length <= 0 {
+            continue;
+        }
+        let pattern = &played.patterns[clip.pattern as usize];
+        let period = pattern.effective_length(played.meter()).max(1);
+        let last_pass = (clip.offset + clip.length - 1) / period;
+        for_notes!(played_notes.get(clip.pattern as usize), pattern, |n: &lynx_core::song::note::Note| {
+            if !of_channel(n) {
+                return;
+            }
+            for pass in 0..=last_pass {
+                let at = n.start + pass * period;
+                if pass > 0 && n.start >= period {
+                    break;
+                }
+                if at >= clip.offset && at < clip.offset + clip.length {
+                    add_note!((clip.start + at - clip.offset) as f64);
+                }
+            }
+        });
+    }
+    count!();
+
+    for p in 0..song.patterns.len() {
+        let pattern = &song.patterns[p];
+        let period = pattern.effective_length(song.meter()).max(1) as f64;
+        let loops = (((voice_ticks + 2.0 * slack) / period).ceil() + 1.0).max(2.0);
+        let mut any = false;
+        for_notes!(plan.song_notes.get(p), pattern, |n: &lynx_core::song::note::Note| {
+            if of_channel(n) {
+                any = true;
+                let mut k = 0.0;
+                while k < loops {
+                    add_note!(n.start as f64 + k * period);
+                    k += 1.0;
+                }
+            }
+        });
+        if any {
+            count!();
+        }
+        if best >= ALL {
+            break;
+        }
+    }
+    best.clamp(0, ALL)
+}
+
 /// Matches the new list to the old one by instance id, then keeps the old position for an item the old list did not
 /// have. Returns, for each new item, its old index (-1 = none).
 pub fn match_by_instance<T>(now: &[T], before: Option<&[T]>, usable: usize, id: impl Fn(&T) -> u64) -> Vec<i64> {
@@ -801,6 +989,1192 @@ pub fn fl_change_plan(
         }
     }
     plan
+}
+
+// --- MIDI routes (RackState::buildMidiRoutes) ---------------------------------------------------------------------
+
+/// `RackState::MidiRoute`: one channel-to-channel MIDI route, with the port and channel it goes out on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiRoute {
+    pub other: i32, // [source] -> the target channel; [target] -> the source channel
+    pub port: i32,
+    pub midi_channel: i32,
+    pub port_only: bool, // only what the source sends on that port (a Patcher's VFX output, round 165c)
+}
+
+/// `RackState::EffectMidiRoute`: a source channel's route into a mixer slot (a Patcher, Gross Beat, Pitcher).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectMidiRoute {
+    pub track: i32,
+    pub slot: i32,
+    pub port: i32,
+    pub midi_channel: i32,
+    pub port_only: bool,
+}
+
+/// `patcher::MidiPortRoute`: a port a Patcher sends on, and the MIDI channel (-1 = the sender's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiPortRoute {
+    pub port: i32,
+    pub midi_channel: i32,
+}
+
+/// What `vfx::readState` + `vfx::outputCount` report for a VFX channel, as the caller port supplies it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfxMidiState {
+    pub port: i32,
+    pub outputs: i32,
+}
+
+/// The Patcher/VFX internals `buildMidiRoutes` reads. Boundary: they live with the Patcher/VFX ports
+/// (`patcher::midiInputPorts` / `midiOutputsOf` / `vfxHostPorts`, `rack::rackOf`, `vfx::readState`,
+/// `effectMidiInPort`), which lynx-core does not have yet; the route decisions over Song are ported here.
+pub struct MidiRouteSources<'a> {
+    pub patcher_input_ports: &'a dyn Fn(&lynx_core::song::PatcherDoc) -> Vec<i32>,
+    pub patcher_outputs_of: &'a dyn Fn(&lynx_core::song::PatcherDoc, i32) -> Vec<MidiPortRoute>,
+    pub patcher_vfx_host_ports: &'a dyn Fn(&lynx_core::song::PatcherDoc) -> Vec<i32>,
+    /// `rack::rackOf(doc)` when it is a standalone MIDI Effect Rack: the value is whether it has children.
+    pub patcher_midi_effect_rack: &'a dyn Fn(&lynx_core::song::PatcherDoc) -> Option<bool>,
+    pub vfx_state: &'a dyn Fn(&ChannelDef) -> Option<VfxMidiState>,
+    /// `effectMidiInPort` (Gross Beat, Pitcher): the slot's MIDI input port, or -1.
+    pub effect_midi_in_port: &'a dyn Fn(&lynx_core::song::EffectSlot) -> i32,
+}
+
+/// What `RackState::buildMidiRoutes` works out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MidiRoutes {
+    pub midi_targets: Vec<Vec<i32>>,
+    pub midi_sources: Vec<Vec<i32>>,
+    pub midi_out_channel: Vec<i32>,
+    pub midi_out_targets: Vec<Vec<i32>>,
+    pub midi_routes_out: Vec<Vec<MidiRoute>>,
+    pub midi_routes_in: Vec<Vec<MidiRoute>>,
+    pub effect_midi_routes: Vec<Vec<EffectMidiRoute>>,
+    pub vfx_channels: Vec<i32>,
+    pub vfx_port: Vec<i32>,
+    pub port_event_channels: Vec<i32>,
+    pub dashboard_channels: Vec<i32>,
+    pub map_note_colour: Vec<u8>,
+    pub hardware_midi_port: Vec<i32>,
+    pub hardware_midi_channels: Vec<i32>,
+    pub has_midi_routes: bool,
+    pub has_midi_outputs: bool,
+    pub has_effect_midi_routes: bool,
+}
+
+/// The MIDI ports a project has (`Song.h` patchMidiPorts).
+pub const PATCH_MIDI_PORTS: i32 = 256;
+
+struct SlotPortList {
+    track: i32,
+    slot: i32,
+    ports: Vec<i32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn midi_send(
+    song: &Song,
+    src: &MidiRouteSources,
+    routes: &mut MidiRoutes,
+    channel_ports: &[Vec<i32>],
+    slot_ports: &[SlotPortList],
+    c: usize,
+    port: i32,
+    midi_channel: i32,
+    depth: i32,
+    port_only: bool,
+) {
+    // a Patcher that takes the port may pass it on to "To LYNX" MIDI ports: those are sent on too, a few levels deep
+    let pass_on = |routes: &mut MidiRoutes, doc: &lynx_core::song::PatcherDoc| {
+        if depth < 4 {
+            for r in (src.patcher_outputs_of)(doc, lynx_core::song::values::patch_midi_port_pin(port)) {
+                if r.port != port {
+                    midi_send(song, src, routes, channel_ports, slot_ports, c, r.port, if r.midi_channel >= 0 { r.midi_channel } else { midi_channel }, depth + 1, port_only);
+                }
+            }
+        }
+    };
+    if routes.midi_out_channel[c] < 0 {
+        routes.midi_out_channel[c] = midi_channel;
+    }
+    for t in 0..song.channels.size() {
+        if t == c {
+            continue;
+        }
+        let target = &song.channels[t];
+        let plugin = target.instrument == InstrumentKind::Plugin && target.plugin.midi_in_port == port;
+        let patch = channel_ports.get(t).is_some_and(|ports| ports.contains(&port));
+        if !plugin && !patch {
+            continue;
+        }
+        if routes.midi_routes_out[c].iter().any(|r| r.other == t as i32 && r.port == port && r.midi_channel == midi_channel) {
+            continue;
+        }
+        routes.midi_routes_out[c].push(MidiRoute { other: t as i32, port, midi_channel, port_only });
+        routes.midi_routes_in[t].push(MidiRoute { other: c as i32, port, midi_channel, port_only });
+        if !routes.midi_sources[t].contains(&(c as i32)) {
+            routes.midi_sources[t].push(c as i32);
+        }
+        if plugin && !port_only && !routes.midi_targets[c].contains(&(t as i32)) {
+            routes.midi_targets[c].push(t as i32); // (controls and program changes: the plugins)
+        }
+        routes.has_midi_routes = true;
+        if patch {
+            pass_on(routes, &target.patcher);
+        }
+    }
+    for s in slot_ports {
+        if s.ports.contains(&port)
+            && !routes.effect_midi_routes[c].iter().any(|r| r.track == s.track && r.slot == s.slot && r.port == port && r.midi_channel == midi_channel)
+        {
+            routes.effect_midi_routes[c].push(EffectMidiRoute { track: s.track, slot: s.slot, port, midi_channel, port_only });
+            routes.has_effect_midi_routes = true;
+            let fx = &song.mixer[s.track as usize].effects[s.slot as usize];
+            if fx.kind == EffectKind::Patcher {
+                pass_on(routes, &fx.patcher);
+            }
+        }
+    }
+}
+
+/// `RackState::buildMidiRoutes`: which channels each MIDI sender reaches (plugins on its port, Patchers taking
+/// the port, mixer-slot Patchers/Gross Beat/Pitcher), with the port and channel of each route.
+pub fn build_midi_routes(song: &Song, src: &MidiRouteSources) -> MidiRoutes {
+    let count = song.channels.size();
+    let mut routes = MidiRoutes {
+        midi_targets: vec![Vec::new(); count],
+        midi_sources: vec![Vec::new(); count],
+        midi_out_channel: vec![-1; count],
+        midi_out_targets: vec![Vec::new(); count],
+        midi_routes_out: vec![Vec::new(); count],
+        midi_routes_in: vec![Vec::new(); count],
+        effect_midi_routes: vec![Vec::new(); count],
+        vfx_port: vec![-1; count],
+        map_note_colour: vec![0; count],
+        hardware_midi_port: vec![-1; count],
+        ..Default::default()
+    };
+    for c in 0..count.min(MAX_RENDER_CHANNELS) {
+        let ch = &song.channels[c];
+        if ch.instrument == InstrumentKind::Plugin && ch.plugin.midi_out_port >= 0 {
+            routes.hardware_midi_port[c] = ch.plugin.midi_out_port.min(255);
+            routes.hardware_midi_channels.push(c as i32);
+        }
+    }
+    for c in 0..count {
+        let ch = &song.channels[c];
+        if ch.instrument == InstrumentKind::Plugin && ch.plugin.midi_out_port >= 0 {
+            for t in 0..count {
+                let tgt = &song.channels[t];
+                if t != c && tgt.instrument == InstrumentKind::Plugin && tgt.plugin.midi_in_port == ch.plugin.midi_out_port {
+                    routes.midi_out_targets[c].push(t as i32);
+                    routes.has_midi_outputs = true;
+                }
+            }
+        }
+    }
+    // the Patchers that take MIDI ports through their "From LYNX" pins (round 162)
+    let mut channel_ports: Vec<Vec<i32>> = vec![Vec::new(); count];
+    for (t, ch) in song.channels.iter().enumerate() {
+        if ch.instrument == InstrumentKind::Patcher {
+            channel_ports[t] = (src.patcher_input_ports)(&ch.patcher);
+        }
+    }
+    let mut slot_ports: Vec<SlotPortList> = Vec::new();
+    for t in 0..song.mixer.size() {
+        for (k, fx) in song.mixer[t].effects.iter().enumerate() {
+            if fx.kind == EffectKind::Patcher {
+                let ports = (src.patcher_input_ports)(&fx.patcher);
+                if !ports.is_empty() {
+                    slot_ports.push(SlotPortList { track: t as i32, slot: k as i32, ports });
+                }
+            } else if let port @ 0.. = (src.effect_midi_in_port)(fx) {
+                slot_ports.push(SlotPortList { track: t as i32, slot: k as i32, ports: vec![port] });
+            }
+        }
+    }
+    for c in 0..count {
+        let ch = &song.channels[c];
+        if ch.instrument == InstrumentKind::Patcher {
+            // a standalone MIDI Effect Rack (round 183c, decision R1): what its chains play goes to its children only
+            if let Some(has_children) = (src.patcher_midi_effect_rack)(&ch.patcher) {
+                if has_children && !(src.patcher_vfx_host_ports)(&ch.patcher).is_empty() {
+                    routes.port_event_channels.push(c as i32);
+                }
+                continue;
+            }
+            for r in (src.patcher_outputs_of)(&ch.patcher, 0) {
+                midi_send(song, src, &mut routes, &channel_ports, &slot_ports, c, r.port, r.midi_channel.max(0), 0, false);
+            }
+            // its VFX nodes' outputs cabled to "To LYNX" MIDI ports (round 165c): what they play goes out there
+            let ports = (src.patcher_vfx_host_ports)(&ch.patcher);
+            if !ports.is_empty() {
+                routes.port_event_channels.push(c as i32);
+                for port in ports {
+                    midi_send(song, src, &mut routes, &channel_ports, &slot_ports, c, port, 0, 0, true);
+                }
+            }
+            continue;
+        }
+        if ch.instrument == InstrumentKind::Vfx {
+            // a VFX channel: output k on port + k (round 164b)
+            if let Some(vs) = (src.vfx_state)(ch) {
+                routes.vfx_channels.push(c as i32);
+                routes.vfx_port[c] = vs.port;
+                for k in 0..vs.outputs {
+                    if vs.port + k < PATCH_MIDI_PORTS {
+                        midi_send(song, src, &mut routes, &channel_ports, &slot_ports, c, vs.port + k, 0, 0, false);
+                    }
+                }
+            }
+            continue;
+        }
+        if ch.instrument == InstrumentKind::Dashboard {
+            // its notes and controls' MIDI (round 165)
+            let settings = lynx_core::song::controlsurface::dashboard_midi(ch.plugin_state.as_slice());
+            routes.midi_out_channel[c] = settings.channel;
+            routes.dashboard_channels.push(c as i32);
+            midi_send(song, src, &mut routes, &channel_ports, &slot_ports, c, settings.port, settings.channel, 0, false);
+            continue;
+        }
+        if ch.instrument != InstrumentKind::MidiOut {
+            continue;
+        }
+        // its knobs' MIDI (round 167i) goes out like a Dashboard's
+        let settings = lynx_core::midiout::state_of(ch.plugin_state.as_slice());
+        routes.midi_out_channel[c] = settings.channel;
+        routes.map_note_colour[c] = settings.map_note_colour as u8;
+        routes.dashboard_channels.push(c as i32);
+        midi_send(song, src, &mut routes, &channel_ports, &slot_ports, c, settings.port, settings.channel, 0, false);
+        if c < MAX_RENDER_CHANNELS {
+            // the hardware outputs on its port (round 190jl)
+            routes.hardware_midi_port[c] = settings.port.clamp(0, 255);
+            routes.hardware_midi_channels.push(c as i32);
+        }
+    }
+    routes
+}
+
+// --- triggered automation clips (RackState::buildTriggerClips, round 190ow) ----------------------------------------
+
+/// FL's triggered automation (`triggerLength`): a step of no length plays the clip once, to its last point.
+pub fn trigger_length(automation: &lynx_core::song::Automation, note: &lynx_core::song::Note) -> i64 {
+    if note.length > 0 { note.length } else { automation.length() }
+}
+
+/// `RackState::buildTriggerClips`'s result: per automation the clips its steps/notes start, the triggered flags,
+/// and whether any pattern carries such steps at all.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TriggerClips {
+    pub clips: Vec<Vec<Clip>>,
+    pub triggered: Vec<u8>,
+    pub pattern_triggers: bool,
+}
+
+/// The clips the automation rows' steps/notes start in song time: each pattern clip plays its pattern's
+/// auto-notes where its notes play (offset and passes), a note the clip's end cuts plays on to its own end.
+pub fn build_trigger_clips(song: &Song, count: i32) -> TriggerClips {
+    let count = count.max(0) as usize;
+    let mut out = TriggerClips { pattern_triggers: song.patterns.iter().any(|p| !p.auto_notes.is_empty()), ..Default::default() };
+    if !out.pattern_triggers {
+        return out;
+    }
+    out.clips = vec![Vec::new(); count];
+    out.triggered = vec![0; count];
+    for p in &song.patterns {
+        for n in p.auto_notes.iter() {
+            if n.channel >= 0 && (n.channel as usize) < count && !n.muted {
+                out.triggered[n.channel as usize] = 1;
+            }
+        }
+    }
+    let meter = song.meter();
+    let zone_end = song.performance_zone_end();
+    for c in song.playlist.iter() {
+        if c.kind != ClipKind::Pattern
+            || c.pattern < 0
+            || c.pattern as usize >= song.patterns.len()
+            || c.length <= 0
+            || c.muted
+            || song.is_track_muted(c.track)
+            || c.start < zone_end
+        {
+            continue;
+        }
+        let pattern = &song.patterns[c.pattern as usize];
+        if pattern.auto_notes.is_empty() {
+            continue;
+        }
+        let passes = lynx_core::song::clip::clip_passes(c, pattern.effective_length(meter));
+        for k in passes.first..=passes.last {
+            for n in pattern.auto_notes.iter() {
+                if n.muted || n.channel < 0 || n.channel as usize >= count || (passes.loops && n.start >= passes.length) {
+                    continue;
+                }
+                let at = c.start - c.offset + if passes.loops { k * passes.length } else { 0 } + n.start;
+                if at < c.start || at >= c.end() {
+                    continue;
+                }
+                let Some(automation) = song.automations.get(n.channel as usize) else { continue };
+                out.clips[n.channel as usize].push(Clip {
+                    kind: ClipKind::Automation,
+                    automation: n.channel,
+                    start: at,
+                    // (not cut at the pattern clip's end: FL plays the note on)
+                    length: trigger_length(automation, n).max(1),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    for clips in &mut out.clips {
+        clips.sort_by_key(|c| c.start); // stable, as the C++ stable_sort
+    }
+    out
+}
+
+/// `RackState::positional`: the automation's value follows the song position (its clips or triggered ones play).
+pub fn automation_positional(automation: i32, automation_clips: &[Vec<usize>], trigger_clips: &[Vec<Clip>]) -> bool {
+    automation >= 0
+        && (automation as usize) < automation_clips.len()
+        && (!automation_clips[automation as usize].is_empty()
+            || trigger_clips.get(automation as usize).is_some_and(|c| !c.is_empty()))
+}
+
+/// `RackState::driven`: positional, or steps/notes of it exist in some pattern.
+pub fn automation_driven(automation: i32, automation_clips: &[Vec<usize>], trigger_clips: &[Vec<Clip>], triggered: &[u8]) -> bool {
+    automation_positional(automation, automation_clips, trigger_clips)
+        || (automation >= 0 && triggered.get(automation as usize).copied().unwrap_or(0) != 0)
+}
+
+// --- automation groups and target-link slots (buildAutomationTables' slot decisions, rounds 190ov/190gw) -----------
+
+/// The automations with clips on one target share a slot (issue #97): `groups[a]` holds the slot's automations
+/// (followers first, holder last) and `followers[a]` marks one that is kept by another's slot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutomationGroups {
+    pub groups: Vec<Vec<i32>>,
+    pub followers: Vec<u8>,
+}
+
+fn plays_clips(
+    song: &Song,
+    a: i32,
+    zone_automations: &[u8],
+    triggered: &[u8],
+    automation_clips: &[Vec<usize>],
+    trigger_clips: &[Vec<Clip>],
+) -> bool {
+    let automation = &song.automations[a as usize];
+    automation_driven(a, automation_clips, trigger_clips, triggered)
+        && !automation.is_live()
+        && zone_automations.get(a as usize).copied().unwrap_or(0) == 0
+        && automation.target.kind != lynx_core::song::AutomationTargetKind::None
+        && automation.links.is_empty()
+}
+
+/// Issue #97's grouping: from the last automation backwards, an automation that plays clips gathers every earlier
+/// one playing clips on the same target into its slot.
+pub fn automation_groups(
+    song: &Song,
+    count: i32,
+    zone_automations: &[u8],
+    triggered: &[u8],
+    automation_clips: &[Vec<usize>],
+    trigger_clips: &[Vec<Clip>],
+) -> AutomationGroups {
+    let count = count.max(0) as usize;
+    let mut out = AutomationGroups { groups: vec![Vec::new(); count], followers: vec![0; count] };
+    for a in (1..count).rev() {
+        if out.followers[a] != 0 || !plays_clips(song, a as i32, zone_automations, triggered, automation_clips, trigger_clips) {
+            continue;
+        }
+        let mut group = Vec::new();
+        for b in 0..a {
+            if plays_clips(song, b as i32, zone_automations, triggered, automation_clips, trigger_clips)
+                && song.automations[b].target == song.automations[a].target
+            {
+                group.push(b as i32);
+                out.followers[b] = 1;
+            }
+        }
+        if !group.is_empty() {
+            group.push(a as i32);
+            out.groups[a] = group;
+        }
+    }
+    out
+}
+
+/// `triggerSlot` (round 190ow): where a triggered automation's value goes — its own slot, or its group's holder's.
+pub fn trigger_slots(count: i32, followers: &[u8], groups: &[Vec<i32>], has_trigger_clips: bool, pattern_triggers: bool) -> Vec<i32> {
+    let count = count.max(0) as usize;
+    let mut slots = vec![-1; count];
+    if !has_trigger_clips && !pattern_triggers {
+        return slots;
+    }
+    for a in 0..count {
+        slots[a] = a as i32;
+        if followers.get(a).copied().unwrap_or(0) != 0 {
+            for holder in a + 1..count {
+                if groups.get(holder).is_some_and(|g| g.contains(&(a as i32))) {
+                    slots[a] = holder as i32;
+                    break;
+                }
+            }
+        }
+    }
+    slots
+}
+
+/// `linkScaled`: a value through a link's scale curve (clamped to 0..1; the value itself when there is none).
+pub fn link_scaled(scale: &[f32], v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if scale.len() < 2 {
+        return v;
+    }
+    let x = v * (scale.len() - 1) as f32;
+    let i = (x as usize).min(scale.len() - 2);
+    let f = x - i as f32;
+    (scale[i] + (scale[i + 1] - scale[i]) * f).clamp(0.0, 1.0)
+}
+
+/// One clip driving a shared link target (`RackState::LinkMember`): `link` -1 = the automation's own target.
+#[derive(Clone)]
+pub struct LinkMember {
+    pub automation: i32,
+    pub link: i32,
+    pub formula: lynx_core::linkformula::Formula,
+    pub scale: Vec<f32>,
+}
+
+impl LinkMember {
+    /// The member for automation `a`'s link `l` (compiled from the song; a default mapping for its own target).
+    pub fn from_automation(song: &Song, automation: i32, link: i32) -> Self {
+        let mut member = Self { automation, link, formula: lynx_core::linkformula::Formula::default(), scale: Vec::new() };
+        if link >= 0 {
+            if let Some(auto) = song.automations.get(automation as usize) {
+                if let Some(l) = auto.links.get(link as usize) {
+                    member.formula = lynx_core::linkformula::Formula::compile(&l.formula).0;
+                    member.scale = l.scale.clone();
+                }
+            }
+        }
+        member
+    }
+    fn through(&self, v: f32) -> f32 {
+        if self.link < 0 {
+            v
+        } else {
+            link_scaled(&self.scale, self.formula.map(v))
+        }
+    }
+}
+
+impl std::fmt::Debug for LinkMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkMember").field("automation", &self.automation).field("link", &self.link).field("scale", &self.scale).finish()
+    }
+}
+
+/// One target-link slot (`RackState::LinkSlot`): either one automation's one link, or every clip driving a target.
+#[derive(Clone)]
+pub struct LinkSlot {
+    pub automation: i32, // -1: the shared slot (see members)
+    pub slot: i32,
+    pub formula: lynx_core::linkformula::Formula,
+    pub scale: Vec<f32>,
+    pub members: Vec<LinkMember>,
+}
+
+impl std::fmt::Debug for LinkSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkSlot")
+            .field("automation", &self.automation)
+            .field("slot", &self.slot)
+            .field("scale", &self.scale)
+            .field("members", &self.members)
+            .finish()
+    }
+}
+
+/// The shared-target link slots (round 190ov/190gw): one slot per target the links drive, numbered from
+/// `first_slot`, sharing the slot with the automations of that one target (which become followers, their groups
+/// cleared). Returns the slots and the next free slot number. The bind() that follows in the C++ is the caller's.
+pub fn build_link_slots(
+    song: &Song,
+    count: i32,
+    zone_automations: &[u8],
+    triggered: &[u8],
+    automation_clips: &[Vec<usize>],
+    trigger_clips: &[Vec<Clip>],
+    groups: &mut AutomationGroups,
+    first_slot: i32,
+    max_automations: i32,
+) -> (Vec<LinkSlot>, i32) {
+    let count = count.max(0) as usize;
+    // (target, [(automation, link)]) in first-appearance order
+    let mut shared: Vec<(lynx_core::song::AutomationTarget, Vec<(i32, i32)>)> = Vec::new();
+    for a in 0..count {
+        let automation = &song.automations[a];
+        if automation.links.is_empty() || automation.is_live() {
+            continue;
+        }
+        for (l, link) in automation.links.iter().enumerate() {
+            let t = link.target;
+            match shared.iter_mut().find(|(target, _)| *target == t) {
+                Some((_, members)) => members.push((a as i32, l as i32)),
+                None => shared.push((t, vec![(a as i32, l as i32)])),
+            }
+        }
+    }
+    for (target, members) in &mut shared {
+        if target.kind == lynx_core::song::AutomationTargetKind::None {
+            continue;
+        }
+        for b in 0..count {
+            if plays_clips(song, b as i32, zone_automations, triggered, automation_clips, trigger_clips)
+                && song.automations[b].target == *target
+            {
+                members.push((b as i32, -1));
+                if b < groups.followers.len() {
+                    groups.followers[b] = 1;
+                }
+                if let Some(g) = groups.groups.get_mut(b) {
+                    g.clear();
+                }
+            }
+        }
+        members.sort();
+    }
+    let mut slots = Vec::new();
+    let mut slot = first_slot;
+    for (target, members) in &shared {
+        let _ = target;
+        if slot >= max_automations {
+            break;
+        }
+        let mut made = LinkSlot { automation: 0, slot, formula: lynx_core::linkformula::Formula::default(), scale: Vec::new(), members: Vec::new() };
+        if members.len() == 1 {
+            let (first, first_link) = members[0];
+            made.automation = first;
+            if let Some(auto) = song.automations.get(first as usize) {
+                if let Some(l) = auto.links.get(first_link as usize) {
+                    made.formula = lynx_core::linkformula::Formula::compile(&l.formula).0;
+                    made.scale = l.scale.clone();
+                }
+            }
+        } else {
+            made.automation = -1;
+            made.members = members.iter().map(|&(a, l)| LinkMember::from_automation(song, a, l)).collect();
+        }
+        slots.push(made);
+        slot += 1;
+    }
+    (slots, slot)
+}
+
+fn pick_clip<'c>(playing: &mut Option<(&'c Clip, i32)>, ended: &mut Option<(&'c Clip, i32)>, c: &'c Clip, a: i32, tick: f64) {
+    if tick < c.end() as f64 {
+        if playing.is_none_or(|(p, _)| c.start > p.start) {
+            *playing = Some((c, a));
+        }
+    } else if ended.is_none_or(|(e, _)| c.end() > e.end() || (c.end() == e.end() && c.start > e.start)) {
+        *ended = Some((c, a));
+    }
+}
+
+/// The value of a target several clips drive (`linkGroupValueAt`), then through the playing clip's link.
+pub fn link_group_value_at(song: &Song, automation_clips: &[Vec<usize>], link: &LinkSlot, tick: f64, eval_tick: f64) -> f32 {
+    let mut playing: Option<(&Clip, &LinkMember)> = None;
+    let mut ended: Option<(&Clip, &LinkMember)> = None;
+    for member in &link.members {
+        let Some(list) = automation_clips.get(member.automation as usize) else { continue };
+        for &i in list {
+            let Some(c) = song.playlist.get(i) else { continue };
+            if tick < c.start as f64 {
+                break;
+            }
+            if tick < c.end() as f64 {
+                if playing.is_none_or(|(p, _)| c.start > p.start) {
+                    playing = Some((c, member));
+                }
+            } else if ended.is_none_or(|(e, _)| c.end() > e.end() || (c.end() == e.end() && c.start > e.start)) {
+                ended = Some((c, member));
+            }
+        }
+    }
+    if let Some((clip, member)) = playing {
+        // (round 190tk: FL's timing reads the playing clip one tick on, at most at its end)
+        let at = if eval_tick >= 0.0 { eval_tick.min(clip.end() as f64) } else { tick };
+        let v = song.automations[member.automation as usize].play_at(at - clip.start as f64 + clip.offset as f64, at);
+        return member.through(v);
+    }
+    if let Some((clip, member)) = ended {
+        let v = song.automations[member.automation as usize].play_at((clip.length + clip.offset) as f64, clip.end() as f64);
+        return member.through(v);
+    }
+    f32::NAN
+}
+
+/// The value an automation slot drives at `tick` (`automationValueAt`): the playing clip of its group (lowest
+/// automation keeps a tie), else the last ended one, reading triggered clips by the same rule.
+pub fn automation_value_at(
+    song: &Song,
+    slot: i32,
+    tick: f64,
+    eval_tick: f64,
+    groups: &[Vec<i32>],
+    automation_clips: &[Vec<usize>],
+    trigger_clips: &[Vec<Clip>],
+) -> f32 {
+    let mut playing: Option<(&Clip, i32)> = None;
+    let mut ended: Option<(&Clip, i32)> = None;
+    let mut scan = |a: i32| {
+        if let Some(list) = automation_clips.get(a as usize) {
+            for &i in list {
+                let Some(c) = song.playlist.get(i) else { continue };
+                if tick < c.start as f64 {
+                    break;
+                }
+                pick_clip(&mut playing, &mut ended, c, a, tick);
+            }
+        }
+        // round 190ow (DE-123): the clips its steps / notes start play by the same rule (the one started last wins)
+        if let Some(list) = trigger_clips.get(a as usize) {
+            for c in list {
+                if tick < c.start as f64 {
+                    break;
+                }
+                pick_clip(&mut playing, &mut ended, c, a, tick);
+            }
+        }
+    };
+    match groups.get(slot as usize) {
+        Some(group) if !group.is_empty() => {
+            for &a in group {
+                scan(a);
+            }
+        }
+        _ => scan(slot),
+    }
+    if let Some((clip, a)) = playing {
+        let at = if eval_tick >= 0.0 { eval_tick.min(clip.end() as f64) } else { tick };
+        return song.automations[a as usize].play_at(at - clip.start as f64 + clip.offset as f64, at);
+    }
+    if let Some((clip, a)) = ended {
+        return song.automations[a as usize].play_at((clip.length + clip.offset) as f64, clip.end() as f64);
+    }
+    f32::NAN
+}
+
+// --- automation tables: clips, lanes, binds, event lanes (RackState::buildAutomationTables) -----------------------
+
+/// The automation clips per automation (`automationClips`, sorted by start) and the zone flags
+/// (`zoneAutomations`: the automation has clips in the performance zone, which play only when launched).
+pub fn build_automation_clips(song: &Song, count: i32) -> (Vec<Vec<usize>>, Vec<u8>) {
+    let count = count.max(0).min(song.automations.size() as i32).min(MAX_AUTOMATIONS as i32) as usize;
+    let mut clips = vec![Vec::new(); count];
+    let mut zone = vec![0u8; count];
+    let zone_end = song.performance_zone_end();
+    for (i, c) in song.playlist.iter().enumerate() {
+        if c.kind == ClipKind::Automation && c.automation >= 0 && (c.automation as usize) < count && c.length > 0 && !c.muted && !song.is_track_muted(c.track) {
+            if c.start < zone_end {
+                zone[c.automation as usize] = 1;
+            } else {
+                clips[c.automation as usize].push(i);
+            }
+        }
+    }
+    for list in &mut clips {
+        list.sort_by_key(|&i| song.playlist[i].start);
+    }
+    (clips, zone)
+}
+
+/// One played automation lane (`RackState::LanePlay`): its automation, the same-target automations with clips
+/// (where one of their clips plays, it wins over the lane), and those peers' group holder slots.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LanePlay {
+    pub automation: i32,
+    pub clip_peers: Vec<i32>,
+    pub clip_slots: Vec<(i32, i32)>,
+}
+
+/// The lanes of unmuted tracks (round 177b): a lane automation's own clips (and triggered ones) don't play as
+/// clips; its clip peers are the other automations of the same target that still have clips.
+pub fn lane_automations(
+    song: &Song,
+    count: i32,
+    automation_clips: &mut [Vec<usize>],
+    trigger_clips: &mut [Vec<Clip>],
+    triggered: &mut [u8],
+) -> Vec<LanePlay> {
+    let count = count.max(0).min(song.automations.size() as i32) as usize;
+    let mut lanes: Vec<LanePlay> = Vec::new();
+    for (t, track) in song.playlist_tracks.iter().enumerate() {
+        for lane in &track.lanes {
+            if lane.automation >= 0 && (lane.automation as usize) < count && !song.is_track_muted(t as i32) && !song.automations[lane.automation as usize].points.is_empty() {
+                automation_clips[lane.automation as usize].clear();
+                if let Some(list) = trigger_clips.get_mut(lane.automation as usize) {
+                    list.clear();
+                }
+                if let Some(flag) = triggered.get_mut(lane.automation as usize) {
+                    *flag = 0;
+                }
+                lanes.push(LanePlay { automation: lane.automation, ..Default::default() });
+            }
+        }
+    }
+    for lane in &mut lanes {
+        for a in 0..count {
+            if a as i32 != lane.automation
+                && !automation_clips.get(a).is_none_or(|c| c.is_empty())
+                && song.automations[a].target == song.automations[lane.automation as usize].target
+            {
+                lane.clip_peers.push(a as i32);
+            }
+        }
+    }
+    lanes
+}
+
+/// `lane.clipSlots`: a peer that is a follower takes its value from the slot that holds its group.
+pub fn lane_clip_slots(lanes: &mut [LanePlay], groups: &AutomationGroups) {
+    let count = groups.groups.len();
+    for lane in lanes.iter_mut() {
+        let peers = lane.clip_peers.clone();
+        for peer in peers {
+            if groups.followers.get(peer as usize).copied().unwrap_or(0) != 0 {
+                for a in 0..count {
+                    if groups.groups[a].contains(&peer) {
+                        lane.clip_slots.push((peer, a as i32));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The live automations' slots (`liveAutomations`).
+pub fn live_automations(song: &Song, count: i32) -> Vec<i32> {
+    let count = count.max(0).min(song.automations.size() as i32) as usize;
+    (0..count as i32).filter(|&a| song.automations[a as usize].is_live()).collect()
+}
+
+/// `buildAutomationTables`' clip half: the clips by automation (muted ones silenced), their triggered clips,
+/// and the played lanes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutomationTables {
+    pub clips: Vec<Vec<usize>>,
+    pub zone: Vec<u8>,
+    pub triggers: TriggerClips,
+    pub lanes: Vec<LanePlay>,
+    pub live: Vec<i32>,
+}
+
+pub fn build_automation_tables(song: &Song, count: i32) -> AutomationTables {
+    let count = count.max(0).min(song.automations.size() as i32).min(MAX_AUTOMATIONS as i32);
+    let (mut clips, zone) = build_automation_clips(song, count);
+    let mut triggers = build_trigger_clips(song, count);
+    // a muted automation's clip light silences its clips and triggered ones (round 190ow)
+    for a in 0..count.max(0) as usize {
+        if song.automations[a].muted {
+            clips[a].clear();
+            if let Some(list) = triggers.clips.get_mut(a) {
+                list.clear();
+            }
+            if let Some(flag) = triggers.triggered.get_mut(a) {
+                *flag = 0;
+            }
+        }
+    }
+    let lanes = lane_automations(song, count, &mut clips, &mut triggers.clips, &mut triggers.triggered);
+    let live = live_automations(song, count);
+    AutomationTables { clips, zone, triggers, lanes, live }
+}
+
+// --- bind(): which slot drives each target ---------------------------------------------------------------------------
+
+/// `channelPitchParam` (Song.h): a channelParam automation at this param is the channel's pitch knob.
+pub const CHANNEL_PITCH_PARAM: i32 = 0x10A0;
+/// FL's Envelope Controller global Mod X / Mod Y params (FlSynths.h).
+pub const ENVELOPE_CONTROLLER_MOD_X_PARAM: i32 = 88;
+pub const ENVELOPE_CONTROLLER_MOD_Y_PARAM: i32 = 89;
+
+fn sytrus_automatable(param: i32) -> bool {
+    // SytrusEngine.h: the main page (master level / LFO / pitch, Mod X / Y)
+    (0..=2).contains(&param) || param == 18 || param == 19
+}
+fn harmor_automatable(param: i32) -> bool {
+    // Harmor.cpp: both parts' filter 1 / 2 frequency (52, 64, 438, 450) and Mod X / Y / Z (772..774)
+    param == 52 || param == 64 || param == 438 || param == 450 || (772..=774).contains(&param)
+}
+fn flmdw_is_channel(ch: &ChannelDef) -> bool {
+    // FlmDwSampler.cpp: a Sampler channel carrying the module's values
+    ch.instrument == InstrumentKind::Sampler && ch.model_params.len() >= 3 + 34 && ch.model_params[0] == 1901.0
+}
+fn flmslicer_is_channel(ch: &ChannelDef) -> bool {
+    // FlmSlicer.cpp: a Sampler channel carrying the module's values
+    ch.instrument == InstrumentKind::Sampler && ch.model_params.len() >= 3 + 7 && ch.model_params[0] == 1902.0
+}
+fn threeosc_is_flm(ch: &ChannelDef) -> bool {
+    // ThreeOsc.cpp: an imported .flm 3x Osc (its second model param marks it)
+    ch.instrument == InstrumentKind::Threeosc && ch.model_params.len() > 1 && ch.model_params[1] >= 0.5
+}
+fn threeosc_fl_range(k: i32) -> (i32, i32) {
+    // ThreeOsc.cpp flRange: FL's raw range of a desktop 3x Osc target
+    if (0..=20).contains(&k) {
+        if k == 20 {
+            return (0, 64);
+        }
+        const OSC: [(i32, i32); 7] = [(-64, 64), (0, 6), (-24, 24), (-100, 100), (-64, 64), (-50, 50), (0, 128)];
+        return OSC[(k % 7) as usize];
+    }
+    if (24..=107).contains(&k) {
+        let e = (k - 23) / 17;
+        let i = (k - 23) % 17;
+        let amount = if e == 0 { (-64, 64) } else if e == 4 { (-2400, 2400) } else { (-128, 128) };
+        return match i {
+            0 => (0, 0),     // (unscaled in FL)
+            1 => (0, 1),
+            6 => (0, 128),
+            8 | 11 => amount,
+            12 => (200, 65536),
+            13 => (0, 2),
+            14 | 15 | 16 => (-128, 128),
+            _ => (100, 65536), // 2..5, 7, 9, 10: times
+        };
+    }
+    if k == 110 || k == 111 {
+        return (0, 256);
+    }
+    if k == 113 {
+        return (0, 7);
+    }
+    (0, 0)
+}
+fn threeosc_is_fl_target(k: i32) -> bool {
+    let (lo, hi) = threeosc_fl_range(k);
+    hi > lo
+}
+fn threeosc_is_flm_target(k: i32) -> bool {
+    // ThreeOsc.cpp isFlmTarget: k = 1..112 except 25 and 106, plus 114
+    (1..=112).contains(&k) && k != 25 && k != 106 || k == 114
+}
+
+/// Whether a channelParam automation at `param` is taken by channel `ch`'s engine (`bind`'s channelParam branch,
+/// round 190py and friends): the pitch knob itself is bound separately by the caller.
+fn channel_param_taken(ch: &ChannelDef, param: i32) -> bool {
+    use InstrumentKind::*;
+    matches!(ch.instrument, Plugin | Patcher | Slayer | Soundfont)
+        || (ch.instrument == MidiOut
+            && (lynx_core::midicontrols::is_midi_param(param) || (0..=lynx_core::midiout::CONTROL_COUNT as i32).contains(&param)))
+        || lynx_core::midicontrols::is_pitch_bend(param)
+        || (ch.instrument == Controller && (param == ENVELOPE_CONTROLLER_MOD_X_PARAM || param == ENVELOPE_CONTROLLER_MOD_Y_PARAM))
+        || (ch.instrument == Dashboard && (0..lynx_core::song::controlsurface::MAX_OUTPUTS).contains(&param))
+        || (ch.instrument == Voltage && (0..lynx_core::song::voltage::PARAM_COUNT).contains(&param))
+        || (ch.instrument == Sampler && (0..lynx_core::song::samplerparam::COUNT).contains(&param))
+        || lynx_core::song::modelparams::find_param(ch.instrument, param).is_some()
+        || (ch.instrument == Sytrus && sytrus_automatable(param))
+        || (ch.instrument == Harmor && ch.engine_rev >= 3 && harmor_automatable(param))
+        || (ch.instrument == Synth && lynx_core::song::synthparams::valid(param))
+        || (flmdw_is_channel(ch) && (0x2400..0x2400 + 34).contains(&param))
+        || (flmslicer_is_channel(ch) && (0x2400..0x2400 + 7).contains(&param))
+        || (threeosc_is_flm(ch) && param > 0x3000 && threeosc_is_flm_target(param - 0x3000))
+        || (ch.instrument == Threeosc && ch.engine_rev >= 4 && !threeosc_is_flm(ch) && threeosc_is_fl_target(param))
+        || (ch.instrument == Gms && ch.model_params.len() == 1 && ch.model_params[0] == 1.0 && (0..75).contains(&param))
+}
+
+/// A hosted plugin parameter bound to a slot (`RackState::PluginParamBinding`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginParamBinding {
+    pub automation: i32,
+    pub channel: i32, // channel instrument, or
+    pub track: i32,   // effect in the slot
+    pub slot: i32,
+    pub param: i32,
+}
+
+/// What `bind()` writes: the slot driving each target kind. `has_automation` collects every used bind (the C++
+/// then overwrites it with the song's automationChunks flag once all binds are in).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutomationBinds {
+    pub channel_volume: Vec<i32>,
+    pub channel_pitch: Vec<i32>,
+    pub channel_pan: Vec<i32>,
+    pub channel_adjust: Vec<[i32; 2]>, // [pan, volume] (leveladjust)
+    pub mixer_volume: Vec<i32>,
+    pub mixer_pan: Vec<i32>,
+    pub vca_level: Vec<i32>,
+    pub effect_param: Vec<Vec<[i32; lynx_core::song::mixer::MAX_EFFECT_PARAMS]>>,
+    pub effect_mix: Vec<Vec<i32>>,
+    pub plugin_params: Vec<PluginParamBinding>,
+    pub route_autos: Vec<RouteAuto>,
+    pub mod_feed_macro: Vec<i32>,
+    pub tempo_automation: i32,
+    pub crossfader_automation: i32,
+    pub has_automation: bool,
+}
+
+impl AutomationBinds {
+    pub fn new(song: &Song) -> Self {
+        let channels = song.channels.size();
+        let tracks = song.mixer.size();
+        Self {
+            channel_volume: vec![-1; channels],
+            channel_pitch: vec![-1; channels],
+            channel_pan: vec![-1; channels],
+            channel_adjust: vec![[-1, -1]; channels],
+            mixer_volume: vec![-1; tracks],
+            mixer_pan: vec![-1; tracks],
+            vca_level: vec![-1; song.vcas.len()],
+            effect_param: (0..tracks)
+                .map(|t| vec![[-1; lynx_core::song::mixer::MAX_EFFECT_PARAMS]; song.mixer[t].effects.size()])
+                .collect(),
+            effect_mix: (0..tracks).map(|t| vec![-1; song.mixer[t].effects.size()]).collect(),
+            mod_feed_macro: vec![-1; song.modulators.len()],
+            tempo_automation: -1,
+            crossfader_automation: -1,
+            ..Default::default()
+        }
+    }
+}
+
+/// One `bind(a, t)`: binds automation slot `a` to its target. True: the bind is used (drives something).
+pub fn bind_automation_target(song: &Song, binds: &mut AutomationBinds, a: i32, t: &lynx_core::song::AutomationTarget) -> bool {
+    use lynx_core::song::AutomationTargetKind::*;
+    let channel_ok = t.index >= 0 && (t.index as usize) < song.channels.size();
+    let track_ok = t.index >= 0 && (t.index as usize) < song.mixer.size();
+    let mut used = true;
+    match t.kind {
+        ChannelVolume => {
+            if channel_ok { binds.channel_volume[t.index as usize] = a; } else { used = false; }
+        }
+        ChannelPan => {
+            if channel_ok { binds.channel_pan[t.index as usize] = a; } else { used = false; }
+        }
+        ChannelAdjust => {
+            // (pan and volume move live; Mod X / Y offsets are not automatable yet)
+            if channel_ok && (t.param == 0 || t.param == 1) {
+                binds.channel_adjust[t.index as usize][t.param as usize] = a;
+            } else {
+                used = false;
+            }
+        }
+        MixerVolume => {
+            if track_ok { binds.mixer_volume[t.index as usize] = a; } else { used = false; }
+        }
+        MixerPan => {
+            if track_ok { binds.mixer_pan[t.index as usize] = a; } else { used = false; }
+        }
+        ChannelParam => {
+            if channel_ok && t.param == CHANNEL_PITCH_PARAM {
+                binds.channel_pitch[t.index as usize] = a;
+            } else if channel_ok && channel_param_taken(&song.channels[t.index as usize], t.param) {
+                binds.plugin_params.push(PluginParamBinding { automation: a, channel: t.index, track: 0, slot: 0, param: t.param });
+            } else {
+                used = false;
+            }
+        }
+        EffectParam => {
+            let slot_ok = track_ok && t.slot >= 0 && (t.slot as usize) < song.mixer[t.index as usize].effects.size();
+            if !slot_ok {
+                used = false;
+            } else if matches!(song.mixer[t.index as usize].effects[t.slot as usize].kind, EffectKind::Plugin | EffectKind::Patcher) {
+                binds.plugin_params.push(PluginParamBinding { automation: a, channel: -1, track: t.index, slot: t.slot, param: t.param });
+            } else if song.mixer[t.index as usize].effects[t.slot as usize].is_substitute() {
+                used = false; // the missing plugin's parameters: kept for when it is back, they don't drive the substitute
+            } else if t.param >= 0 && (t.param as usize) < lynx_core::song::mixer::MAX_EFFECT_PARAMS {
+                binds.effect_param[t.index as usize][t.slot as usize][t.param as usize] = a;
+            } else {
+                used = false;
+            }
+        }
+        EffectMix => {
+            if track_ok && t.slot >= 0 && (t.slot as usize) < song.mixer[t.index as usize].effects.size() {
+                binds.effect_mix[t.index as usize][t.slot as usize] = a;
+            } else {
+                used = false;
+            }
+        }
+        Tempo => binds.tempo_automation = a,
+        Crossfader => binds.crossfader_automation = a,
+        ModulatorMacro => {
+            if t.index >= 0
+                && (t.index as usize) < song.modulators.len()
+                && song.modulators[t.index as usize].kind == lynx_core::song::links::ModKind::Macro
+            {
+                binds.mod_feed_macro[t.index as usize] = a;
+            } else {
+                used = false;
+            }
+        }
+        VcaLevel => {
+            if t.index >= 0 && (t.index as usize) < song.vcas.len() {
+                binds.vca_level[t.index as usize] = a;
+            } else {
+                used = false;
+            }
+        }
+        MixerSend => {
+            if track_ok && song.routes(t.index, t.slot) {
+                // the last one of the same route wins (as the loop's order makes it for the other targets)
+                match binds.route_autos.iter_mut().find(|r| r.from == t.index && r.to == t.slot) {
+                    Some(r) => r.slot = a,
+                    Option::None => binds.route_autos.push(RouteAuto { from: t.index, to: t.slot, slot: a }),
+                }
+            } else {
+                used = false;
+            }
+        }
+        None => used = false,
+    }
+    binds.has_automation = binds.has_automation || used;
+    used
+}
+
+/// `boundSlot`: the slot bound to a target (the last bind of it wins), or -1.
+pub fn bound_slot(song: &Song, binds: &AutomationBinds, t: &lynx_core::song::AutomationTarget) -> i32 {
+    use lynx_core::song::AutomationTargetKind::*;
+    let channel_ok = t.index >= 0 && (t.index as usize) < song.channels.size();
+    let track_ok = t.index >= 0 && (t.index as usize) < song.mixer.size();
+    match t.kind {
+        ChannelVolume => if channel_ok { binds.channel_volume[t.index as usize] } else { -1 },
+        ChannelPan => if channel_ok { binds.channel_pan[t.index as usize] } else { -1 },
+        ChannelAdjust => {
+            if channel_ok && (t.param == 0 || t.param == 1) {
+                binds.channel_adjust[t.index as usize][t.param as usize]
+            } else {
+                -1
+            }
+        }
+        MixerVolume => if track_ok { binds.mixer_volume[t.index as usize] } else { -1 },
+        MixerPan => if track_ok { binds.mixer_pan[t.index as usize] } else { -1 },
+        EffectParam => {
+            if track_ok
+                && t.slot >= 0
+                && (t.slot as usize) < binds.effect_param.get(t.index as usize).map_or(0, |v| v.len())
+                && t.param >= 0
+                && (t.param as usize) < lynx_core::song::mixer::MAX_EFFECT_PARAMS
+            {
+                binds.effect_param[t.index as usize][t.slot as usize][t.param as usize]
+            } else {
+                -1
+            }
+        }
+        EffectMix => {
+            if track_ok && t.slot >= 0 && (t.slot as usize) < binds.effect_mix.get(t.index as usize).map_or(0, |v| v.len()) {
+                binds.effect_mix[t.index as usize][t.slot as usize]
+            } else {
+                -1
+            }
+        }
+        MixerSend => binds.route_autos.iter().find(|r| r.from == t.index && r.to == t.slot).map_or(-1, |r| r.slot),
+        ChannelParam => {
+            if t.param == CHANNEL_PITCH_PARAM {
+                if channel_ok { binds.channel_pitch[t.index as usize] } else { -1 }
+            } else {
+                let mut found = -1;
+                for p in &binds.plugin_params {
+                    if p.channel == t.index && p.param == t.param {
+                        found = p.automation;
+                    }
+                }
+                found
+            }
+        }
+        VcaLevel => {
+            if t.index >= 0 && (t.index as usize) < binds.vca_level.len() {
+                binds.vca_level[t.index as usize]
+            } else {
+                -1
+            }
+        }
+        Tempo | Crossfader | ModulatorMacro | None => -1,
+    }
+}
+
+/// `hostedSlot`: a hosted plugin parameter's slot (the last bind of it wins), or -1.
+pub fn hosted_slot(binds: &AutomationBinds, t: &lynx_core::song::AutomationTarget) -> i32 {
+    let mut found = -1;
+    for p in &binds.plugin_params {
+        if if t.kind == lynx_core::song::AutomationTargetKind::ChannelParam {
+            p.channel == t.index && p.param == t.param
+        } else {
+            p.channel < 0 && p.track == t.index && p.slot == t.slot && p.param == t.param
+        } {
+            found = p.automation;
+        }
+    }
+    found
+}
+
+// --- pattern event lanes (buildAutomationTables' eventLanes / sharedLanes) -------------------------------------------
+
+/// One pattern event lane's slot (`RackState::EventLane`): `shared` is the slot of the last lane of the same
+/// target (itself when unshared).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventLane {
+    pub pattern: i32,
+    pub lane: i32,
+    pub slot: i32,
+    pub shared: i32,
+}
+
+/// `patternClips`: per pattern its clips in the Playlist, by start.
+pub fn pattern_clips(song: &Song) -> Vec<Vec<usize>> {
+    let mut out = vec![Vec::new(); song.patterns.len()];
+    for (i, c) in song.playlist.iter().enumerate() {
+        if c.kind == ClipKind::Pattern && c.pattern >= 0 && (c.pattern as usize) < song.patterns.len() && c.length > 0 && !c.muted && !song.is_track_muted(c.track) {
+            out[c.pattern as usize].push(i);
+        }
+    }
+    for clips in &mut out {
+        clips.sort_by_key(|&i| song.playlist[i].start);
+    }
+    out
+}
+
+/// The event lanes' slots (after the automations; the tempo is not driven by pattern events) and the shared
+/// grouping (round 190om: lanes of several patterns on one target, the last one bound to it, grouped with the
+/// bound slot first). Returns the lanes, the shared groups (indices into the lanes), and the next free slot.
+pub fn event_lanes(song: &Song, first_slot: i32, max_automations: i32) -> (Vec<EventLane>, Vec<Vec<i32>>, i32) {
+    let mut lanes: Vec<EventLane> = Vec::new();
+    let mut slot = first_slot;
+    for (p, pattern) in song.patterns.iter().enumerate() {
+        for (l, lane) in pattern.events.iter().enumerate() {
+            if lane.events.is_empty() || lane.target.kind == lynx_core::song::AutomationTargetKind::Tempo || slot >= max_automations {
+                continue;
+            }
+            lanes.push(EventLane { pattern: p as i32, lane: l as i32, slot, shared: -1 });
+            slot += 1;
+        }
+    }
+    // lanes of several patterns on one target (the last one is bound to it): grouped, the bound slot first
+    let mut by_target: Vec<(lynx_core::song::AutomationTarget, Vec<i32>)> = Vec::new();
+    for i in (0..lanes.len() as i32).rev() {
+        let lane = &lanes[i as usize];
+        let t = song.patterns[lane.pattern as usize].events[lane.lane as usize].target;
+        match by_target.iter_mut().find(|(target, _)| *target == t) {
+            Some((_, group)) => group.push(i),
+            None => by_target.push((t, vec![i])),
+        }
+    }
+    by_target.sort_by_key(|(t, _)| (t.kind as i32, t.index, t.slot, t.param));
+    let mut shared_lanes: Vec<Vec<i32>> = Vec::new();
+    for (_, group) in by_target {
+        if group.len() < 2 {
+            continue;
+        }
+        let front_slot = lanes[group[0] as usize].slot;
+        for &k in &group {
+            lanes[k as usize].shared = front_slot;
+        }
+        shared_lanes.push(group);
+    }
+    (lanes, shared_lanes, slot)
 }
 
 // --- the mixer graph ------------------------------------------------------------------------------------------------
@@ -2014,6 +3388,801 @@ pub fn plan_pieces(
     (Some(pieces), count)
 }
 
+// --- the batched block's plans (RackRenderer.cpp buildUnitParams / buildLivePlan) ----------------------------------
+
+/// What `buildUnitParams` learns of one effect slot (the C++ reads it from the `Effect`; this crate has no effect
+/// DSP): whether it takes sample-accurate parameters and whether it follows the Channel rack's held notes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectUnit {
+    pub takes_timed_parameters: bool,
+    pub follows_held_notes: bool,
+    /// `Effect::followsHeldNotesWith (params)`: its current settings read the held notes.
+    pub follows_held_notes_with_params: bool,
+}
+
+/// The `RackState` fields `buildUnitParams` reads, as pure predicates (instruments/effects are described, not run).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnitParamsState<'a> {
+    pub channel_kinds: &'a [InstrumentKind],
+    pub instruments_present: &'a [bool],
+    pub instrument_takes_timed: &'a [bool],
+    pub midi_targets_nonempty: &'a [bool],
+    pub has_midi_routes: bool,
+    pub mixer_tracks: usize, // song.mixer.size()
+    pub effects: &'a [Vec<EffectUnit>],
+    pub effect_param_auto: &'a [Vec<[i32; lynx_core::song::mixer::MAX_EFFECT_PARAMS]>],
+    pub plugin_params: &'a [PluginParamBinding],
+}
+
+/// What `RackRenderer::buildUnitParams` works out: the per-unit CSR of plugin bindings, and the flags that
+/// `batchable` refuses on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitParams {
+    pub ok: bool,
+    pub bend: bool,   // a live pitch bend on a channel that reads it in place
+    pub timed: bool,  // a bound instrument/effect takes sample-accurate parameters
+    pub held: bool,   // an effect that follows the held notes has automated settings
+    pub start: Vec<usize>, // [unit + 1]: binding indices of each unit
+    pub params: Vec<usize>,
+}
+
+/// `buildUnitParams`'s `unitOf`: the unit a binding reaches, -1 = it sets nothing, -2 = another unit (or one not
+/// rendered as a task). Sets `bend` / `timed` as the C++ does.
+fn unit_of(state: &UnitParamsState, b: &PluginParamBinding, bend: &mut bool, timed: &mut bool) -> i32 {
+    let channels = state.instruments_present.len().min(state.channel_kinds.len()).min(MAX_RENDER_CHANNELS);
+    let tracks = state.mixer_tracks.max(1);
+    use lynx_core::midicontrols::{is_midi_param, is_pitch_bend};
+    if b.channel >= 0 {
+        let c = b.channel as usize;
+        if c < state.midi_targets_nonempty.len() && is_midi_param(b.param) && state.midi_targets_nonempty[c] {
+            return -2; // (a MIDI Out's controls reach the plugins on its port)
+        }
+        let kind = state.channel_kinds.get(c).copied().unwrap_or(InstrumentKind::Plugin);
+        if is_pitch_bend(b.param)
+            && kind != InstrumentKind::Plugin
+            && kind != InstrumentKind::MidiOut
+            && b.channel < state.instruments_present.len() as i32
+            && b.channel < MAX_RENDER_CHANNELS as i32
+        {
+            // (applyLiveControl: a Layer's children, a MIDI Out's port)
+            if kind == InstrumentKind::Layer
+                || (state.has_midi_routes && c < state.midi_targets_nonempty.len() && state.midi_targets_nonempty[c])
+            {
+                return -2;
+            }
+            *bend = true;
+            return if b.channel < channels as i32 { b.channel } else { -2 };
+        }
+        if b.channel >= state.instruments_present.len() as i32 {
+            return -1;
+        }
+        if state.instrument_takes_timed.get(c).copied().unwrap_or(false) {
+            *timed = true;
+        }
+        return if b.channel < channels as i32 { b.channel } else { -2 };
+    }
+    if b.track < 0 {
+        return -2;
+    }
+    let t = b.track as usize;
+    if t >= state.effects.len() || b.slot < 0 || b.slot as usize >= state.effects[t].len() {
+        return if b.slot < 0 { -2 } else { -1 };
+    }
+    if state.effects[t][b.slot as usize].takes_timed_parameters {
+        *timed = true;
+    }
+    if b.track < tracks as i32 && b.track < MAX_MIXER_TRACKS as i32 {
+        MAX_RENDER_CHANNELS as i32 + b.track
+    } else {
+        -2
+    }
+}
+
+/// `RackRenderer::buildUnitParams`: groups the plugin parameter bindings by unit, or refuses (ok = false) when one
+/// reaches another unit. The C++ buffer-capacity checks are vacuous here: the vectors are sized from the input.
+pub fn build_unit_params(state: &UnitParamsState) -> UnitParams {
+    let units = MAX_RENDER_CHANNELS + MAX_MIXER_TRACKS;
+    let tracks = state.mixer_tracks.max(1);
+    let mut out = UnitParams { start: vec![0; units + 1], ..Default::default() };
+    let mut unit_of_binding: Vec<i32> = Vec::with_capacity(state.plugin_params.len());
+    for b in state.plugin_params {
+        let u = unit_of(state, b, &mut out.bend, &mut out.timed);
+        if u == -2 {
+            return out;
+        }
+        unit_of_binding.push(u);
+    }
+    for &u in &unit_of_binding {
+        if u >= 0 {
+            out.start[u as usize + 1] += 1;
+        }
+    }
+    for u in 0..units {
+        out.start[u + 1] += out.start[u];
+    }
+    // (a second pass, in the bindings' order: each unit keeps applyPluginParams' order)
+    let count = unit_of_binding.iter().filter(|&&u| u >= 0).count();
+    out.params = vec![0; count];
+    for (k, &u) in unit_of_binding.iter().enumerate() {
+        if u >= 0 {
+            out.params[out.start[u as usize]] = k;
+            out.start[u as usize] += 1;
+        }
+    }
+    for u in (1..=units).rev() {
+        out.start[u] = out.start[u - 1];
+    }
+    out.start[0] = 0;
+    // the effects that follow the Channel rack's held notes read every channel's at their piece: not batched
+    for t in 0..state.effects.len().min(tracks) {
+        for (s, effect) in state.effects[t].iter().enumerate() {
+            if !effect.follows_held_notes {
+                continue;
+            }
+            let automated = state
+                .effect_param_auto
+                .get(t)
+                .and_then(|slots| slots.get(s))
+                .is_some_and(|params| params.iter().any(|&a| a >= 0))
+                || state.plugin_params.iter().any(|b| b.channel < 0 && b.track == t as i32 && b.slot == s as i32);
+            if automated || effect.follows_held_notes_with_params {
+                out.held = true;
+            }
+        }
+    }
+    out.ok = true;
+    out
+}
+
+/// One modulator routing as `buildLivePlan` reads it (`RackState::ModPlay`): the slot it drives and the slot that
+/// drove the target before it. The modulator's feed (what it reads) is only the runtime, not this predicate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModRoutePlay {
+    pub slot: i32,
+    pub source: i32,
+}
+
+/// The `RackState` fields `buildLivePlan` reads besides the song, as pure data.
+#[derive(Clone, Copy, Debug)]
+pub struct LivePlanState<'a> {
+    pub instruments_present: &'a [bool],
+    pub effects_present: &'a [Vec<bool>], // [track][slot]
+    pub live_automations: &'a [i32],
+    pub automation_clips: &'a [Vec<usize>],
+    pub trigger_clips: &'a [Vec<Clip>],
+    pub zone_automations: &'a [u8],
+    pub tempo_automation: i32,
+    pub crossfader_automation: i32,
+    pub vca_level_auto: &'a [i32],
+    pub lane_automations: &'a [LanePlay],
+    pub link_slots: &'a [LinkSlot],
+    pub mod_routes: &'a [ModRoutePlay],
+    pub event_lanes: &'a [EventLane],
+    pub graph_next_start: &'a [i32],
+    pub graph_next: &'a [i32],
+    pub graph_fused: &'a [i32],
+    pub graph_indegree: &'a [i32],
+    /// 0 = the renderer's graph capacity (`maxChannels + maxMixerTracks`)
+    pub graph_capacity: usize,
+    pub channel_volume_auto: &'a [i32],
+    pub channel_pan_auto: &'a [i32],
+    pub channel_pitch_auto: &'a [i32],
+    pub channel_adjust_auto: &'a [[i32; 2]],
+    pub mixer_volume_auto: &'a [i32],
+    pub mixer_pan_auto: &'a [i32],
+    pub effect_param_auto: &'a [Vec<[i32; lynx_core::song::mixer::MAX_EFFECT_PARAMS]>],
+    pub effect_mix_auto: &'a [Vec<i32>],
+    pub mixer_inputs: &'a [Vec<MixerInput>],
+    pub plugin_params: &'a [PluginParamBinding],
+}
+
+impl Default for LivePlanState<'_> {
+    fn default() -> Self {
+        Self {
+            instruments_present: &[],
+            effects_present: &[],
+            live_automations: &[],
+            automation_clips: &[],
+            trigger_clips: &[],
+            zone_automations: &[],
+            tempo_automation: -1,
+            crossfader_automation: -1,
+            vca_level_auto: &[],
+            lane_automations: &[],
+            link_slots: &[],
+            mod_routes: &[],
+            event_lanes: &[],
+            graph_next_start: &[],
+            graph_next: &[],
+            graph_fused: &[],
+            graph_indegree: &[],
+            graph_capacity: 0,
+            channel_volume_auto: &[],
+            channel_pan_auto: &[],
+            channel_pitch_auto: &[],
+            channel_adjust_auto: &[],
+            mixer_volume_auto: &[],
+            mixer_pan_auto: &[],
+            effect_param_auto: &[],
+            effect_mix_auto: &[],
+            mixer_inputs: &[],
+            plugin_params: &[],
+        }
+    }
+}
+
+/// What `buildLivePlan` works out: the two rounds' membership, each source's live automations, the roots and how
+/// many positions each round hands out. `ok = false` with `why` when the state plays piece by piece.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LivePlan {
+    pub ok: bool,
+    pub why: &'static str,
+    pub in_a: Vec<bool>,      // [task]
+    pub source_start: Vec<i32>, // [task + 1]: live automations per source
+    pub sources: Vec<i32>,
+    pub roots_a: Vec<i32>,
+    pub roots_b: Vec<i32>,
+    pub count_a: i32,
+    pub count_b: i32,
+}
+
+fn refuse_live(mut plan: LivePlan, why: &'static str) -> LivePlan {
+    plan.why = why;
+    plan.ok = false;
+    plan
+}
+
+/// `reaches(from, to)` on the task graph (a visit of `from`'s downstream closure).
+fn reaches(next_start: &[i32], next: &[i32], tasks: usize, from: i32, to: i32) -> bool {
+    let mut seen = vec![false; tasks];
+    let mut stack = vec![0i32; tasks];
+    let mut depth = 0usize;
+    stack[depth] = from;
+    depth += 1;
+    seen[from as usize] = true;
+    while depth > 0 {
+        depth -= 1;
+        let at = stack[depth];
+        if at == to {
+            return true;
+        }
+        for k in next_start[at as usize]..next_start[at as usize + 1] {
+            let j = next[k as usize];
+            if !seen[j as usize] {
+                seen[j as usize] = true;
+                stack[depth] = j;
+                depth += 1;
+            }
+        }
+    }
+    false
+}
+
+/// `RackRenderer::buildLivePlan` (round 190lv): whether a state's live controllers can run in two rounds. It is
+/// exact only when nothing else reads or writes a live slot in a later piece's serial part, and a round-A unit
+/// reads only its own source's or an upstream source's live values. Graph execution is out of scope; the plan is.
+pub fn build_live_plan(song: &Song, state: &LivePlanState) -> LivePlan {
+    let mut out = LivePlan::default();
+    let channels = state
+        .instruments_present
+        .len()
+        .min(song.channels.size())
+        .min(MAX_RENDER_CHANNELS);
+    let tracks = song.mixer.size().max(1);
+    let tasks = channels as i32 + tracks as i32 - 1;
+    let capacity = if state.graph_capacity != 0 { state.graph_capacity } else { MAX_RENDER_CHANNELS + MAX_MIXER_TRACKS };
+    if state.live_automations.is_empty()
+        || tasks <= 0
+        || tasks as usize > capacity
+        || state.graph_next_start.len() < tasks as usize + 1
+        || state.graph_fused.len() < tasks as usize
+        || state.graph_indegree.len() < tasks as usize
+    {
+        return refuse_live(out, "no graph");
+    }
+    let tasks = tasks as usize;
+    let mut live = [false; MAX_AUTOMATIONS];
+    for &a in state.live_automations {
+        if a < 0 || a as usize >= MAX_AUTOMATIONS || a as usize >= song.automations.size() {
+            return refuse_live(out, "automation index");
+        }
+        live[a as usize] = true;
+    }
+    let is_live = |slot: i32| slot >= 0 && (slot as usize) < MAX_AUTOMATIONS && live[slot as usize];
+
+    // a slot a later piece's serial part reads or writes besides the live loop: clips, Performance zone, lanes,
+    // links, modulators, pattern events; the tempo, VCAs, the crossfader (their readers are not one unit)
+    for &a in state.live_automations {
+        if automation_positional(a, state.automation_clips, state.trigger_clips)
+            || (a as usize) < state.zone_automations.len() && state.zone_automations[a as usize] != 0
+            || a == state.tempo_automation
+            || a == state.crossfader_automation
+        {
+            return refuse_live(out, "clips, zone, tempo or crossfader on a live automation");
+        }
+        if state.vca_level_auto.contains(&a) {
+            return refuse_live(out, "a live VCA level");
+        }
+    }
+    for lane in state.lane_automations {
+        if is_live(lane.automation) {
+            return refuse_live(out, "a live automation's lane");
+        }
+        for &peer in &lane.clip_peers {
+            if is_live(peer) {
+                return refuse_live(out, "a live lane peer");
+            }
+        }
+        for &(first, second) in &lane.clip_slots {
+            if is_live(first) || is_live(second) {
+                return refuse_live(out, "a live lane peer");
+            }
+        }
+    }
+    for link in state.link_slots {
+        if is_live(link.automation) || is_live(link.slot) {
+            return refuse_live(out, "a link on a live slot");
+        }
+    }
+    for route in state.mod_routes {
+        if is_live(route.source) || is_live(route.slot) {
+            return refuse_live(out, "a modulator on a live slot");
+        }
+    }
+    for lane in state.event_lanes {
+        if is_live(lane.slot) {
+            return refuse_live(out, "pattern events on a live slot");
+        }
+    }
+
+    let track_task = |t: i32| channels as i32 + t - 1;
+    // the sources: a channel's controller instrument or an insert's effect (not the Master: it runs after the rounds)
+    let mut in_a = vec![false; tasks];
+    let mut source_start = vec![0i32; tasks + 1];
+    let source_of = |a: i32| -> i32 {
+        let src = song.automations[a as usize].source;
+        if src.channel >= 0 {
+            if (src.channel as usize) < channels
+                && state.instruments_present.get(src.channel as usize).copied().unwrap_or(false)
+            {
+                src.channel
+            } else {
+                -1
+            }
+        } else {
+            let t = src.track;
+            if t <= 0
+                || t >= tracks as i32
+                || t >= MAX_MIXER_TRACKS as i32
+                || (t as usize) >= state.effects_present.len()
+                || src.slot < 0
+                || (src.slot as usize) >= state.effects_present[t as usize].len()
+                || !state.effects_present[t as usize][src.slot as usize]
+            {
+                -1
+            } else {
+                track_task(t)
+            }
+        }
+    };
+    for &a in state.live_automations {
+        let node = source_of(a);
+        if node < 0 {
+            return refuse_live(out, "a source that is not a task (the Master, an empty slot, a channel past the graph)");
+        }
+        in_a[node as usize] = true;
+        source_start[node as usize + 1] += 1;
+    }
+    for i in 0..tasks {
+        source_start[i + 1] += source_start[i];
+    }
+    let mut sources = vec![0i32; state.live_automations.len()];
+    for &a in state.live_automations {
+        let node = source_of(a) as usize;
+        sources[source_start[node] as usize] = a;
+        source_start[node] += 1;
+    }
+    for i in (1..=tasks).rev() {
+        source_start[i] = source_start[i - 1];
+    }
+    source_start[0] = 0;
+
+    // round A: every unit that reaches a source (the upstream closure: its units wait only for each other)
+    let next_start = state.graph_next_start;
+    let next = state.graph_next;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..tasks {
+            if in_a[i] {
+                continue;
+            }
+            for k in next_start[i]..next_start[i + 1] {
+                if in_a[next[k as usize] as usize] {
+                    in_a[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    let read_ok = |node: i32, a: i32| -> bool {
+        if !is_live(a) || !in_a[node as usize] {
+            return true;
+        }
+        let source = source_of(a);
+        source == node || reaches(next_start, next, tasks, source, node)
+    };
+    for c in 0..channels {
+        let at = c;
+        let bad = state.channel_volume_auto.get(at).is_some_and(|&a| !read_ok(c as i32, a))
+            || state.channel_pan_auto.get(at).is_some_and(|&a| !read_ok(c as i32, a))
+            || state.channel_pitch_auto.get(at).is_some_and(|&a| !read_ok(c as i32, a))
+            || state
+                .channel_adjust_auto
+                .get(at)
+                .is_some_and(|a| !read_ok(c as i32, a[0]) || !read_ok(c as i32, a[1]));
+        if bad {
+            return refuse_live(out, "a round-A channel reads a live value its source may not have written yet");
+        }
+    }
+    for t in 1..tracks {
+        let node = track_task(t as i32);
+        let mut ok = state.mixer_volume_auto.get(t).is_none_or(|&a| read_ok(node, a))
+            && state.mixer_pan_auto.get(t).is_none_or(|&a| read_ok(node, a));
+        if let Some(slots) = state.effect_param_auto.get(t) {
+            for slot in slots {
+                for &a in slot {
+                    ok = ok && read_ok(node, a);
+                }
+            }
+        }
+        if let Some(slots) = state.effect_mix_auto.get(t) {
+            for &a in slots {
+                ok = ok && read_ok(node, a);
+            }
+        }
+        if let Some(inputs) = state.mixer_inputs.get(t) {
+            for input in inputs {
+                ok = ok && read_ok(node, input.automation);
+            }
+        }
+        if !ok {
+            return refuse_live(out, "a round-A insert reads a live value its source may not have written yet");
+        }
+    }
+    for b in state.plugin_params {
+        if !is_live(b.automation) {
+            continue;
+        }
+        if b.channel >= 0 {
+            if lynx_core::midicontrols::is_pitch_bend(b.param) {
+                return refuse_live(out, "a live pitch bend");
+            }
+            if b.channel < channels as i32 && !read_ok(b.channel, b.automation) {
+                return refuse_live(out, "a round-A channel reads a live value its source may not have written yet");
+            }
+        } else if b.track > 0
+            && b.track < tracks as i32
+            && !read_ok(track_task(b.track), b.automation)
+        {
+            return refuse_live(out, "a round-A insert reads a live value its source may not have written yet");
+        }
+    }
+
+    // the rounds' roots, pending counts and positions (round B's units count only their round-B predecessors; a fused
+    // chain from round A into round B starts round B)
+    let mut pending_b: Vec<i32> = state.graph_indegree[..tasks].to_vec();
+    for i in 0..tasks {
+        if in_a[i] {
+            for k in next_start[i]..next_start[i + 1] {
+                let j = next[k as usize] as usize;
+                if !in_a[j] {
+                    pending_b[j] -= 1;
+                }
+            }
+        }
+    }
+    let mut roots_a = Vec::new();
+    let mut roots_b = Vec::new();
+    let mut count_a = 0;
+    let mut count_b = 0;
+    for i in 0..tasks {
+        let ina = in_a[i];
+        let fused = state.graph_fused[i];
+        let fused_same_round = fused >= 0 && in_a[fused as usize] == ina;
+        if ina {
+            if state.graph_indegree[i] == 0 {
+                roots_a.push(i as i32);
+            }
+            if !fused_same_round {
+                count_a += 1;
+            }
+        } else {
+            if pending_b[i] == 0 {
+                roots_b.push(i as i32);
+            }
+            if !fused_same_round {
+                count_b += 1;
+            }
+        }
+    }
+    out.in_a = in_a;
+    out.source_start = source_start;
+    out.sources = sources;
+    out.roots_a = roots_a;
+    out.roots_b = roots_b;
+    out.count_a = count_a;
+    out.count_b = count_b;
+    out.ok = count_a > 0;
+    out.why = if count_a > 0 { "" } else { "no round A" };
+    out
+}
+
+/// Why a block is not batched (`RackRenderer::BatchRefusal`), in the C++ order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatchRefusal {
+    #[default]
+    SwitchedOff, // LYNX_POOL rounds=chunk
+    NoGraph,     // no worker pool or no task graph (render-ahead's split, FL's CPU options, extra outputs...)
+    BigBlock,    // more samples than one mixer buffer holds
+    LiveControllers, // a controller's output drives the next piece's values
+    MidiBetweenUnits, // MIDI from one unit to another between pieces
+    Launchers,   // Performance mode or the clip grid
+    Bindings,    // a plugin parameter binding reaching another unit
+    HeldNotes,   // an effect that follows the Channel rack's held notes
+    TimedParams, // sample-accurate plugin parameters
+    ManyPieces,  // (planPieces) more than maxPieces pieces
+    Other,       // FL's "When recording or not playing" PDC switch
+}
+
+/// The renderer / environment switches `batchable` reads. The state-dependent parts are in `unit` and `live`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BatchableState<'a> {
+    pub unit: UnitParamsState<'a>,
+    pub live: LivePlanState<'a>,
+    pub block_rounds: bool, // WorkerPool::tuning().blockRounds != 0
+    pub has_workers: bool,
+    pub worker_count: usize,
+    pub split: bool,
+    pub own_timeline: bool,
+    pub has_buffers: bool,
+    pub task_graph_enabled: bool,
+    pub graph_ok: bool,
+    pub multithread_generators: bool,
+    pub multithread_mixer: bool,
+    pub chunk_capacity: i32,
+    pub buffer_frames: i32,
+    pub zero_block_len: i32,
+    pub live_rounds: bool, // WorkerPool::tuning().liveRounds != 0
+    pub has_midi_outputs: bool,
+    pub port_event_channels: usize,
+    pub dashboard_channels: usize,
+    pub vfx_channels: usize,
+    pub has_effect_midi_routes: bool,
+    pub hardware_midi_channels: usize,
+    pub own_any_on: bool,
+    pub own_wanted_any: bool,
+    pub any_bypass_when_idle: bool,
+    pub launchers: bool,
+    pub launchers_running: bool,
+    pub running_launcher: bool,
+    pub performance_zone: usize,
+    pub perf_running: bool,
+    pub perf_live_any_playing: bool,
+    pub graph_channels: i32,
+    pub aux_output_channels: &'a [usize], // per channel: Instrument::auxOutputCount()
+    pub override_params: bool,
+    pub override_track: i32,
+    pub override_slot: i32,
+    pub sample_accurate_automation: bool,
+    pub serial: u64, // RackState::serial, the plan cache's key
+}
+
+/// The C++ `unitParams*` / `livePlanOk` members: the plans of one state, kept until its serial changes. The C++
+/// also compares the state pointer; Rust keys on the serial alone (the caller owns the state).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatchPlanCache {
+    pub serial: u64,
+    pub built: bool,
+    pub unit_params: UnitParams,
+    pub live_plan: Option<LivePlan>,
+    pub unit_params_ok: bool,
+    pub live_plan_ok: bool,
+}
+
+impl BatchPlanCache {
+    /// Rebuilds only for a new serial. Returns true when it rebuilt (the C++ `if` branch).
+    pub fn ensure(&mut self, serial: u64, song: &Song, unit: &UnitParamsState, live: &LivePlanState) -> bool {
+        if self.built && self.serial == serial {
+            return false;
+        }
+        self.serial = serial;
+        self.built = true;
+        self.unit_params = build_unit_params(unit);
+        self.unit_params_ok = self.unit_params.ok;
+        self.live_plan = if self.unit_params_ok && !live.live_automations.is_empty() {
+            Some(build_live_plan(song, live))
+        } else {
+            None
+        };
+        self.live_plan_ok = self.live_plan.as_ref().is_some_and(|p| p.ok);
+        true
+    }
+}
+
+/// `batchable`'s answer: the first refusal (None = batched), and the plans it used.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Batchable {
+    pub accepted: bool,
+    pub refusal: Option<BatchRefusal>,
+    pub live_batch: bool,
+    pub unit_params_ok: bool,
+    pub live_plan_ok: bool,
+    pub live_plan_why: &'static str,
+}
+
+fn refuse_batch(mut out: Batchable, why: BatchRefusal) -> Batchable {
+    out.refusal = Some(why);
+    out.accepted = false;
+    out
+}
+
+/// `RackRenderer::batchable` (round 190kz / 190lv): whether this block may run as one task-graph round. The plan
+/// decisions are `buildUnitParams` / `buildLivePlan`; worker execution and the tuning atomics are inputs here.
+/// The C++'s plan cache (by state pointer and serial) is not needed: a pure call always plans the state it is given.
+pub fn batchable(song: &Song, num_samples: i32, state: &BatchableState) -> Batchable {
+    batchable_inner(song, num_samples, state, None)
+}
+
+/// `batchable` with the C++ plan cache: the unit-parameter and live plans are rebuilt only when the state's serial
+/// changes.
+pub fn batchable_cached(song: &Song, num_samples: i32, state: &BatchableState, cache: &mut BatchPlanCache) -> Batchable {
+    batchable_inner(song, num_samples, state, Some(cache))
+}
+
+fn batchable_inner(song: &Song, num_samples: i32, state: &BatchableState, mut cache: Option<&mut BatchPlanCache>) -> Batchable {
+    let mut out = Batchable::default();
+    if !state.block_rounds {
+        return refuse_batch(out, BatchRefusal::SwitchedOff);
+    }
+    if !state.has_workers
+        || state.worker_count == 0
+        || state.split
+        || state.own_timeline
+        || !state.has_buffers
+        || !state.task_graph_enabled
+        || !state.graph_ok
+    {
+        return refuse_batch(out, BatchRefusal::NoGraph);
+    }
+    if !state.multithread_generators || !state.multithread_mixer {
+        return refuse_batch(out, BatchRefusal::NoGraph);
+    }
+    if num_samples > state.chunk_capacity || num_samples > state.buffer_frames || num_samples > state.zero_block_len {
+        return refuse_batch(out, BatchRefusal::BigBlock);
+    }
+    if !state.live.live_automations.is_empty() && !state.live_rounds {
+        return refuse_batch(out, BatchRefusal::LiveControllers);
+    }
+    if state.has_midi_outputs
+        || state.port_event_channels > 0
+        || state.dashboard_channels > 0
+        || state.vfx_channels > 0
+        || state.has_effect_midi_routes
+        || state.hardware_midi_channels > 0
+    {
+        return refuse_batch(out, BatchRefusal::MidiBetweenUnits);
+    }
+    if state.own_any_on || state.own_wanted_any {
+        return refuse_batch(out, BatchRefusal::MidiBetweenUnits);
+    }
+    if state.any_bypass_when_idle {
+        return refuse_batch(out, BatchRefusal::Other);
+    }
+    if state.launchers
+        || state.launchers_running
+        || state.running_launcher
+        || state.performance_zone > 0
+        || state.perf_running
+        || state.perf_live_any_playing
+    {
+        return refuse_batch(out, BatchRefusal::Launchers);
+    }
+    let channels = state
+        .unit
+        .instruments_present
+        .len()
+        .min(song.channels.size())
+        .min(MAX_RENDER_CHANNELS);
+    let tracks = song.mixer.size().max(1);
+    let tasks = channels as i32 + tracks as i32 - 1;
+    let graph_capacity = if state.live.graph_capacity != 0 { state.live.graph_capacity } else { MAX_RENDER_CHANNELS + MAX_MIXER_TRACKS };
+    if state.graph_channels != channels as i32
+        || tasks <= 0
+        || tasks as usize > graph_capacity
+        || state.live.graph_indegree.len() != tasks as usize
+    {
+        return refuse_batch(out, BatchRefusal::NoGraph);
+    }
+    for c in 0..channels {
+        // (runTaskGraph's check: a generator's extra outputs go to inserts known only now)
+        if state.unit.instruments_present.get(c).copied().unwrap_or(false)
+            && state.aux_output_channels.get(c).copied().unwrap_or(0) > 0
+        {
+            return refuse_batch(out, BatchRefusal::NoGraph);
+        }
+    }
+    // the C++'s cached plans (rebuilt when the state's serial changes)
+    let mut unit_local = UnitParams::default();
+    let mut live_local: Option<LivePlan> = None;
+    let (unit_params, live_plan) = match cache.as_deref_mut() {
+        Some(cache) => {
+            cache.ensure(state.serial, song, &state.unit, &state.live);
+            (&cache.unit_params, cache.live_plan.as_ref())
+        }
+        None => {
+            unit_local = build_unit_params(&state.unit);
+            if unit_local.ok && !state.live.live_automations.is_empty() {
+                live_local = Some(build_live_plan(song, &state.live));
+            }
+            (&unit_local, live_local.as_ref())
+        }
+    };
+    out.unit_params_ok = unit_params.ok;
+    if let Some(plan) = live_plan {
+        out.live_plan_ok = plan.ok;
+        out.live_plan_why = plan.why;
+    }
+    if !unit_params.ok {
+        return refuse_batch(out, BatchRefusal::Bindings);
+    }
+    if unit_params.held {
+        return refuse_batch(out, BatchRefusal::HeldNotes);
+    }
+    // (an editor previewing a slot's settings: they are not the slot's own, which buildUnitParams judged)
+    if state.override_params
+        && state.override_track >= 0
+        && (state.override_track as usize) < state.unit.effects.len()
+        && state.override_slot >= 0
+        && (state.override_slot as usize) < state.unit.effects[state.override_track as usize].len()
+        && state.unit.effects[state.override_track as usize][state.override_slot as usize].follows_held_notes
+    {
+        return refuse_batch(out, BatchRefusal::HeldNotes);
+    }
+    if unit_params.timed && state.sample_accurate_automation {
+        return refuse_batch(out, BatchRefusal::TimedParams);
+    }
+    if !state.live.live_automations.is_empty() {
+        if !live_plan.as_ref().is_some_and(|p| p.ok) {
+            return refuse_batch(out, BatchRefusal::LiveControllers);
+        }
+        out.live_batch = true;
+    }
+    out.accepted = true;
+    out
+}
+
+/// `applyUnitParams`'s pure part: the plugin bindings a unit applies for a piece (`piece.params`), in the C++'s
+/// order. The caller runs them through `applyPluginParam` with the piece's `paramsFirst` / `paramsLive`.
+pub fn apply_unit_params(plan: &UnitParams, unit: i32, params: bool) -> &[usize] {
+    if !params || unit < 0 || (unit as usize) + 1 >= plan.start.len() {
+        return &[];
+    }
+    let (first, last) = (plan.start[unit as usize], plan.start[unit as usize + 1]);
+    plan.params.get(first..last).unwrap_or(&[])
+}
+
+/// `writeLiveValue`'s pure part: a controller's value for piece `slot`, unless the control's own value plays there
+/// (`value` is NaN: clearOverriddenValues left it). `sent` / `output` are the source view: the caller resolves the
+/// automation's source (a channel instrument or an insert effect) and passes `controlSent` / `controlOutput`.
+pub fn write_live_value(value: &mut f32, automation: &lynx_core::song::Automation, sent: bool, output: f32) {
+    if value.is_nan() {
+        return;
+    }
+    *value = if sent { automation.map_live(output) } else { f32::NAN };
+}
+
 // --- the serial process body (RackRenderer::process / processChunk / renderChannel / processTrack) -------------------
 
 /// FL's channel volume law (Song.cpp `channelGain`): 1.0 = 0 dB, clamped.
@@ -2573,6 +4742,97 @@ pub fn automation_value_for_check(automation_values: &[f32], slot: i32) -> f32 {
     } else {
         f32::NAN
     }
+}
+
+/// The automation clips a value reader walks: the groups, playlist clips and triggered clips of a `RackState`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AutomationClipsView<'a> {
+    pub groups: &'a [Vec<i32>],
+    pub automation_clips: &'a [Vec<usize>],
+    pub trigger_clips: &'a [Vec<Clip>],
+}
+
+/// The renderer's PDC / automation-value members `compensatedAutomation` and `automatedLevel` read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Compensation<'a> {
+    pub ticks_per_sample: f64,
+    pub tick: f64,
+    pub slot_input: &'a [Vec<i32>], // state.pdc.slotInput
+    pub level_lag: &'a [i32],       // state.pdc.levelLag
+    pub values: &'a [f32],          // automationValues
+}
+
+fn earlier_automation_value(song: &Song, c: &Compensation, view: &AutomationClipsView, automation: i32, lag: i32) -> f32 {
+    automation_value_at(
+        song,
+        automation,
+        (c.tick - lag as f64 * c.ticks_per_sample).max(0.0),
+        -1.0,
+        view.groups,
+        view.automation_clips,
+        view.trigger_clips,
+    )
+}
+
+/// `RackRenderer::compensatedAutomation`: the automated value at the tick the track's input was played, so a
+/// latency-compensated insert reads what lines up with its delayed audio. Everything else keeps `current`.
+pub fn compensated_automation(
+    song: &Song,
+    c: &Compensation,
+    view: &AutomationClipsView,
+    automation: i32,
+    track: usize,
+    slot: usize,
+    current: f32,
+) -> f32 {
+    if c.ticks_per_sample <= 0.0
+        || c.tick < 0.0
+        || automation < 0
+        || current.is_nan()
+        || track >= c.slot_input.len()
+        || slot >= c.slot_input[track].len()
+        || !automation_positional(automation, view.automation_clips, view.trigger_clips)
+        || automation as usize >= MAX_AUTOMATIONS
+        || c.values.get(automation as usize).copied().unwrap_or(f32::NAN).is_nan()
+    {
+        return current;
+    }
+    let lag = c.slot_input[track][slot];
+    if lag <= 0 {
+        return current;
+    }
+    let earlier = earlier_automation_value(song, c, view, automation, lag);
+    if earlier.is_nan() { current } else { earlier }
+}
+
+/// `RackRenderer::automatedLevel`: `automated` with the mixer level's latency compensation (when the song has
+/// "compensate mixer levels" on). Track out of range, no lag or an unevaluated earlier value keeps the current one.
+pub fn automated_level(
+    song: &Song,
+    c: &Compensation,
+    view: &AutomationClipsView,
+    automation: i32,
+    base: f32,
+    track: usize,
+) -> f32 {
+    let current = automated(c.values, automation, base);
+    if !song.compensate_mixer_levels
+        || c.ticks_per_sample <= 0.0
+        || c.tick < 0.0
+        || automation < 0
+        || automation as usize >= MAX_AUTOMATIONS
+        || !automation_positional(automation, view.automation_clips, view.trigger_clips)
+        || c.values.get(automation as usize).copied().unwrap_or(f32::NAN).is_nan()
+        || track >= c.level_lag.len()
+    {
+        return current;
+    }
+    let lag = c.level_lag[track];
+    if lag <= 0 {
+        return current;
+    }
+    let earlier = earlier_automation_value(song, c, view, automation, lag);
+    if earlier.is_nan() { current } else { earlier }
 }
 
 /// `RackRenderer::channelKnobCents`: the pitch knob in cents, from the pitch automation when it has a value.

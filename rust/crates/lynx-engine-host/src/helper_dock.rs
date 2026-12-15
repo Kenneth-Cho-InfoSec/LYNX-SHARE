@@ -142,6 +142,29 @@ mod tests {
         assert_eq!(policy_number(Policy::Prohibited), 2);
     }
 
+    // Port of tests/HelperDock190urTests.inc `helperdock190ur_helpers_are_not_regular_apps`
+    // (the sources-grep case is C++-only and not ported).
+    #[test]
+    fn helperdock190ur_helpers_are_not_regular_apps() {
+        let id = "lynx-plugin-host";
+        let a = |v: &[&str]| for_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), id);
+        assert_eq!(a(&["/A/LYNX.app/Contents/MacOS/LYNX", "--lynx-plugin-host:lynx_0a1b"]), Policy::Accessory);
+        assert_eq!(a(&["LYNX", "--scan-one", "AudioUnit", "AudioUnit:Effects/aufx,dely,appl", "/tmp/r.xml"]), Policy::Accessory);
+        assert_eq!(a(&["LYNX", "--pluginthumbs", "/tmp/t"]), Policy::Accessory);
+        assert_eq!(a(&["LYNX", "--apply-update", "s.exe", "C:/LYNX", "12", ""]), Policy::Accessory);
+        assert_eq!(a(&["LYNX", "--browser-indexer", "12", "/tmp/roots.txt"]), Policy::Prohibited);
+        assert_eq!(a(&["LYNX", "--faulttest", "plain", "/tmp/f"]), Policy::Prohibited);
+        assert_eq!(a(&["LYNX", "--recoverychild", "save", "/tmp/r"]), Policy::Prohibited);
+        // LYNX's own starts stay regular apps (a Dock icon, ⌘Tab)
+        assert_eq!(a(&["LYNX"]), Policy::Regular);
+        assert_eq!(a(&["LYNX", "/Users/a/song.flp"]), Policy::Regular);
+        assert_eq!(a(&["LYNX", "/Users/a/--scan-one.lynx"]), Policy::Regular);
+        assert_eq!(a(&["LYNX", "--lynx-plugin-host"]), Policy::Regular); // (JUCE's worker form has ":<pipe>")
+        assert_eq!(a(&["LYNX", "--selftest", "/tmp/s.txt", "/tmp/s.lynx"]), Policy::Regular);
+        assert_eq!(for_args(&tokenize("LYNX --lynx-plugin-host:x"), ""), Policy::Regular);
+        assert_eq!(name(Policy::Accessory), "accessory");
+    }
+
     struct FakeHost(Mutex<Vec<Policy>>);
     impl DockHost for FakeHost {
         fn set_activation_policy(&self, policy: Policy) {

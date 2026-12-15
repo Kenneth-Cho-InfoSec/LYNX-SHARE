@@ -3282,14 +3282,25 @@ mod tests {
     }
 
     fn fundamental(y: &[f32], from: usize, to: usize, fs: f64) -> f64 {
-        // positive-going zero crossings of the left channel
-        let mut crossings = 0usize;
+        // Positive-going zero crossings of the left channel, as a period: the median
+        // crossing gap. A plain count is fooled at the table's exact zero (index 768 of
+        // the synthetic sine, value ~-9e-17): the one-pole at g = 1 then emits 0.0 for
+        // one sample and the tiny negative value for the next ((s-y)*1+y in f32, the
+        // same in the C++) — a spurious extra crossing pair. The median gap ignores it.
+        let mut crossings = Vec::new();
         for i in from + 1..to {
             if y[2 * (i - 1)] < 0.0 && 0.0 <= y[2 * i] {
-                crossings += 1;
+                crossings.push(i);
             }
         }
-        crossings as f64 * fs / (to - from) as f64
+        if crossings.len() < 2 {
+            return 0.0;
+        }
+        let mut gaps: Vec<f64> = crossings.windows(2).map(|w| (w[1] - w[0]) as f64).collect();
+        gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mid = gaps.len() / 2;
+        let period = if gaps.len() % 2 == 1 { gaps[mid] } else { 0.5 * (gaps[mid - 1] + gaps[mid]) };
+        fs / period
     }
 
     fn ref_render(p: &Patch, notes: &[RefNote], len: i32, root: &str) -> Vec<f32> {

@@ -11,6 +11,15 @@ use lynx_core::song::meter::PPQ;
 
 pub const MAX_SIGNATURES: usize = 64;
 
+/// One Playlist time-signature segment for the metronome: the bar starts at `tick` and has
+/// `length` ticks clicked in beats of `beat` ticks (a 6/8 bar clicks six eighths).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Signature {
+    pub tick: i64,
+    pub length: i64,
+    pub beat: i64,
+}
+
 pub const RELAXED: Ordering = Ordering::Relaxed;
 
 /// One atomic double. `lynx-engine` has one too, but the callback also needs `swap` and `compare_exchange`.
@@ -302,6 +311,60 @@ impl Transport {
         true
     }
 
+    /// Publishes the metronome's time-signature table under the seqlock, as `AudioEngine`'s song
+    /// publication does: slot 0 is the song's own meter at tick 0, then each signature change
+    /// `(tick, numerator, denominator)` in order (a change at tick <= 0 replaces slot 0). A bar's
+    /// length is `max(1, PPQ·4·num / max(1, den))` ticks and its beat `max(1, length / max(1, num))`.
+    pub fn publish_signatures(&self, bar_ticks: i64, beat_ticks: i64, changes: &[(i64, i32, i32)]) {
+        self.signature_version.fetch_add(1, Ordering::AcqRel); // odd: writing
+        let mut count = 0usize;
+        self.signature_tick[0].store(0, RELAXED);
+        self.signature_length[0].store(bar_ticks, RELAXED);
+        self.signature_beat[0].store(beat_ticks, RELAXED);
+        count += 1;
+        for &(tick, numerator, denominator) in changes {
+            if count >= MAX_SIGNATURES {
+                break;
+            }
+            let length = (PPQ as i64 * 4 * numerator as i64 / denominator.max(1) as i64).max(1);
+            let beat = (length / numerator.max(1) as i64).max(1);
+            let slot = if tick <= 0 {
+                0
+            } else {
+                let s = count;
+                count += 1;
+                s
+            };
+            self.signature_tick[slot].store(tick.max(0), RELAXED);
+            self.signature_length[slot].store(length, RELAXED);
+            self.signature_beat[slot].store(beat, RELAXED);
+        }
+        self.signature_count.store(count as i32, RELAXED);
+        self.signature_version.fetch_add(1, Ordering::AcqRel); // even: ready
+    }
+
+    /// Audio thread: refreshes `out` (and returns the valid count) when a new table is complete;
+    /// `None` = kept as it was (writing, already seen, or changed again while reading).
+    pub fn read_signatures(&self, out: &mut [Signature; MAX_SIGNATURES], version: &mut u32) -> Option<usize> {
+        let before = self.signature_version.load(Ordering::Acquire);
+        if (before & 1) != 0 || before == *version {
+            return None;
+        }
+        let count = self.signature_count.load(RELAXED).clamp(0, MAX_SIGNATURES as i32) as usize;
+        for i in 0..count {
+            out[i] = Signature {
+                tick: self.signature_tick[i].load(RELAXED),
+                length: self.signature_length[i].load(RELAXED),
+                beat: self.signature_beat[i].load(RELAXED),
+            };
+        }
+        if self.signature_version.load(Ordering::Acquire) != before {
+            return None;
+        }
+        *version = before;
+        Some(count)
+    }
+
     /// The tempo that replaces the song's now: an external MIDI clock's, else the Link session's (0 = none).
     pub fn override_bpm(&self) -> f64 {
         let external = self.external_bpm.load(RELAXED);
@@ -421,5 +484,53 @@ mod tests {
         assert!(t.read_markers(&mut read, &mut version));
         assert_eq!(read.count, 1);
         assert_eq!(read.jumps[0].kind, JumpKind::Pause);
+    }
+
+    #[test]
+    fn transport_signatures_are_published_and_read_once() {
+        let t = Transport::default();
+        let mut out = [Signature::default(); MAX_SIGNATURES];
+        let mut version = 0;
+        // nothing published yet: version 0 is the reader's, so nothing new
+        assert_eq!(t.read_signatures(&mut out, &mut version), None);
+
+        // the song's own meter alone
+        t.publish_signatures(384, 96, &[]);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(1));
+        assert_eq!(out[0], Signature { tick: 0, length: 384, beat: 96 });
+        assert_eq!(t.read_signatures(&mut out, &mut version), None);
+
+        // 6/8 at tick 768: length PPQ(960)·4·6/8 = 2880, beat 2880/6 = 480; 3/4 at 1536: 2880 / 960
+        t.publish_signatures(384, 96, &[(768, 6, 8), (1536, 3, 4)]);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(3));
+        assert_eq!(out[1], Signature { tick: 768, length: 2880, beat: 480 });
+        assert_eq!(out[2], Signature { tick: 1536, length: 2880, beat: 960 });
+
+        // a change at tick 0 replaces the default slot instead of appending
+        t.publish_signatures(384, 96, &[(0, 6, 8)]);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(1));
+        assert_eq!(out[0], Signature { tick: 0, length: 2880, beat: 480 });
+
+        // a negative tick clamps to 0 (and also replaces slot 0)
+        t.publish_signatures(384, 96, &[(-50, 2, 4)]);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(1));
+        assert_eq!(out[0], Signature { tick: 0, length: 1920, beat: 960 });
+
+        // denominator 0 reads as 1, as the C++ jmax(1, ...)
+        t.publish_signatures(384, 96, &[(96, 2, 0)]);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(2));
+        assert_eq!(out[1], Signature { tick: 96, length: 7680, beat: 3840 });
+
+        // the table caps at MAX_SIGNATURES entries
+        let many: Vec<(i64, i32, i32)> = (1..=100).map(|k| (k * 96, 4, 4)).collect();
+        t.publish_signatures(384, 96, &many);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(MAX_SIGNATURES));
+        assert_eq!(out[MAX_SIGNATURES - 1].tick, 63 * 96);
+
+        // while the writer holds the version odd, readers keep their copy
+        t.signature_version.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(t.read_signatures(&mut out, &mut version), None);
+        t.signature_version.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(t.read_signatures(&mut out, &mut version), Some(MAX_SIGNATURES));
     }
 }

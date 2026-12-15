@@ -523,5 +523,70 @@ mod tests {
         assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 1);
         song.channels.edit()[0].misc.shift_beats = 1.0;
         assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 2);
+        // a negative shift is clamped: it never narrows the quarter beat of slack
+        song.channels.edit()[0].misc.shift_beats = -1.0;
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 1);
+    }
+
+    #[test]
+    fn notes_by_channel_sorts_by_channel_and_keeps_the_note_index() {
+        let mut pattern = Pattern::default();
+        pattern.notes = CowVector::from_vec(vec![note(0, 2), note(0, 0), note(0, 2)]);
+        assert_eq!(notes_by_channel(&[pattern]), vec![vec![(0, 1), (2, 0), (2, 2)]]);
+        assert!(notes_by_channel(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_nested_layer_plays_its_child_and_an_unrelated_arped_layer_is_ignored() {
+        let mut song = note_song(vec![note(0, 2), note(0, 2)], 60.0);
+        for _ in 0..4 {
+            song.channels.push(ChannelDef { instrument: InstrumentKind::Layer, ..ChannelDef::default() });
+        }
+        song.channels.edit()[1].layer.children = vec![0];
+        song.channels.edit()[2].layer.children = vec![1]; // a layer of a layer
+        song.channels.edit()[3].layer.children = vec![4]; // not on this channel's path
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 2);
+        // an arpeggiator on a layer that does not play this channel changes nothing
+        song.channels.edit()[3].arp.direction = 1;
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 2);
+        // on one that does: it can make notes of its own
+        song.channels.edit()[1].arp.direction = 1;
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 8);
+    }
+
+    #[test]
+    fn echo_repeats_count_only_when_the_echo_is_on() {
+        let mut song = note_song(vec![note(0, 0)], 60.0);
+        song.channels.edit()[0].misc.echo.feedback = 0.5;
+        song.channels.edit()[0].misc.echo.echoes = 4;
+        song.channels.edit()[0].misc.echo.time_beats = 0.25;
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 5);
+        // no repeats asked: the echo is off
+        song.channels.edit()[0].misc.echo.echoes = 0;
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 1);
+        // no feedback: off too
+        song.channels.edit()[0].misc.echo.echoes = 4;
+        song.channels.edit()[0].misc.echo.feedback = 0.0;
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 1);
+    }
+
+    #[test]
+    fn notes_of_channels_that_do_not_exist_are_ignored() {
+        let song = note_song(vec![note(0, -1), note(0, 9)], 60.0);
+        assert_eq!(voices_at_once(&song, &voice_plan(&song), 0, 1.0), 0);
+    }
+
+    #[test]
+    fn a_pattern_blocks_plan_keeps_its_expansion_when_the_tempo_map_is_unknown() {
+        // voice_plan expands the blocks first, then leaves the tick rate unknown for a Pattern-mode tempo map
+        let mut song = note_song(vec![note(0, 0)], 60.0);
+        song.pattern_blocks_on = true;
+        song.blocks.push(PatternBlock { pattern: 0, start: 0, muted: false });
+        song.mode = PlayMode::Pattern;
+        song.current_pattern = 0;
+        song.patterns[0].events.push(tempo_lane(vec![(0, 1.0)]));
+        let plan = voice_plan(&song);
+        assert!(plan.expanded.is_some());
+        assert_eq!(plan.ticks_per_second, 0.0);
     }
 }

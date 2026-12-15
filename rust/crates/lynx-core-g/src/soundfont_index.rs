@@ -527,6 +527,136 @@ mod tests {
     }
 
     #[test]
+    fn category_edges_and_word_order() {
+        // bank 128 and drum words win over everything
+        assert_eq!(category(128, 0, "Grand Piano"), "Drums");
+        for name in ["Drum", "KIT", "Hi-Hat", "perc", "909", "Snare"] {
+            assert_eq!(category(0, 0, name), "Drums", "{name}");
+        }
+        // the word list is checked in its own order, not the text's
+        assert_eq!(category(0, 0, "Bass Bell"), "Chromatic percussion");
+        assert_eq!(category(0, 0, "Bell Bass"), "Chromatic percussion");
+        assert_eq!(category(0, 0, "Guitar Bass"), "Guitar");
+        assert_eq!(category(0, 0, "EPiano"), "Piano");
+        assert_eq!(category(0, 0, "e.p"), "Piano");
+        // the GM family of the program, clamped
+        assert_eq!(category(0, 0, ""), "Piano");
+        assert_eq!(category(0, 40, ""), "Strings");
+        assert_eq!(category(0, 127, ""), "Sound effects");
+        assert_eq!(category(0, 200, ""), "Sound effects");
+        assert_eq!(category(0, -1, ""), "Piano");
+        assert!(CATEGORIES.contains(&category(0, 7, "")));
+    }
+
+    #[test]
+    fn cache_text_edges() {
+        assert_eq!(to_text(&[]), "LYNX-SF-INDEX\t1\n");
+        assert!(from_text("LYNX-SF-INDEX\t1\n").is_empty());
+        let text = "LYNX-SF-INDEX\t1\n\
+            P\t0\t1\torphan\n\
+            F\t10\t20\ta.sf2\tA\n\
+            P\t0\t1\tOne\n\
+            P\tx\t1\tbad\n\
+            P\t0\t2\tTwo\textra\n\
+            F\tbad\t20\tb\tB\n\
+            F\t1\tbad\tc\tC\n\
+            F\t1\t2\td\n\
+            P\t0\t3\tAfter d\n";
+        let back = from_text(text);
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].path.as_str(), back[0].name.as_str(), back[0].size, back[0].time), ("a.sf2", "A", 10, 20));
+        assert_eq!(
+            back[0].presets.iter().map(|p| (p.name.as_str(), p.bank, p.program)).collect::<Vec<_>>(),
+            vec![("One", 0, 1), ("Two", 0, 2), ("After d", 0, 3)]
+        );
+        // a newer version line is still accepted by the prefix check
+        assert!(from_text("LYNX-SF-INDEX\t2\nF\t1\t1\tx\ty\n").len() == 1);
+    }
+
+    #[test]
+    fn word_rank_and_search_order() {
+        // whole word 3, start of a word 2, inside a word 1, absent 0 (the caller lowercases)
+        assert_eq!(word_rank("kick drum", "kick"), 3);
+        assert_eq!(word_rank("kick-kick", "kick"), 3);
+        assert_eq!(word_rank("kickdrum", "kick"), 2);
+        assert_eq!(word_rank("mkick", "kick"), 1);
+        assert_eq!(word_rank("KICK", "kick"), 0);
+        assert_eq!(word_rank("x", ""), 0);
+        assert_eq!(word_rank("", "x"), 0);
+
+        let one = font("a.sf2", "A", &[("Contrabass", 0, 0), ("Bassline", 0, 1), ("Bass", 0, 2), ("Sub Bass", 0, 3)]);
+        let hits = search_fonts(&[one], "bass", 100);
+        assert_eq!(hits.iter().map(|h| h.preset_name.as_str()).collect::<Vec<_>>(), vec!["Bass", "Sub Bass", "Bassline", "Contrabass"]);
+        assert!(hits.iter().all(|h| h.category == "Bass"));
+        assert_eq!(search_fonts(&[], "", 100).len(), 0);
+        // a font-name match lifts every preset of that font
+        let fonts = vec![font("a.sf2", "Any", &[("General", 0, 0)]), font("g.sf2", "General", &[("General", 0, 0)])];
+        let hits = search_fonts(&fonts, "general", 100);
+        assert_eq!((hits.len(), hits[0].font_name.as_str(), hits[1].font_name.as_str()), (2, "General", "Any"));
+        // empty query: font name, then bank:program; max cuts
+        let fonts = vec![font("b.sf2", "B", &[("P2", 0, 2), ("P1", 0, 1)]), font("a.sf2", "A", &[("P", 0, 0)])];
+        let all = search_fonts(&fonts, "", 100);
+        assert_eq!(all.iter().map(|h| h.preset_name.as_str()).collect::<Vec<_>>(), vec!["P", "P1", "P2"]);
+        assert_eq!(search_fonts(&fonts, "", 2).len(), 2);
+    }
+
+    #[test]
+    fn search_ties_phrases_exclusions_and_max() {
+        // equal scores: font name, path, bank, program decide
+        let fonts = vec![
+            font("b.sf2", "Same", &[("P", 0, 1), ("P", 0, 0)]),
+            font("a.sf2", "Same", &[("P", 1, 0)]),
+        ];
+        let hits = search_fonts(&fonts, "", 100);
+        assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), vec!["a.sf2", "b.sf2", "b.sf2"]);
+        assert_eq!(hits.iter().map(|h| (h.bank, h.program)).collect::<Vec<_>>(), vec![(1, 0), (0, 0), (0, 1)]);
+        assert!(search_fonts(&fonts, "", 0).is_empty());
+        // a quoted phrase is matched as a phrase
+        let two = vec![font("x.sf2", "X", &[("Grand Piano", 0, 0), ("Grand Pad", 0, 1)])];
+        let h = search_fonts(&two, "\"grand piano\"", 100);
+        assert_eq!(h.iter().map(|h| h.preset_name.as_str()).collect::<Vec<_>>(), vec!["Grand Piano"]);
+        // an exclusion on its own
+        let h = search_fonts(&two, "-piano", 100);
+        assert_eq!(h.iter().map(|h| h.preset_name.as_str()).collect::<Vec<_>>(), vec!["Grand Pad"]);
+        // the PresetIndex wrappers and an empty index
+        let index = PresetIndex::new();
+        assert_eq!(index.preset_count(), 0);
+        assert!(index.fonts().is_empty());
+        assert!(index.search("x", 10).is_empty());
+        assert_eq!(PresetIndex::to_text(&[]), to_text(&[]));
+        assert_eq!(PresetIndex::from_text("LYNX-SF-INDEX\t1\n"), from_text("LYNX-SF-INDEX\t1\n"));
+    }
+
+    #[test]
+    fn find_font_files_depth_limit() {
+        let dir = temp_dir("depth");
+        let mut at = dir.clone();
+        for i in 0..14 {
+            at = at.join(format!("d{i}"));
+            std::fs::create_dir(&at).unwrap();
+            if i == 11 || i == 12 {
+                std::fs::write(at.join("x.sf2"), b"x").unwrap();
+            }
+        }
+        let found = find_font_files(dir.to_str().unwrap(), 100, None, 0);
+        assert_eq!(found.len(), 1); // depth 12 is read, 13 is not
+        assert!(found[0].ends_with("d11/x.sf2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_font_files_entry_budget() {
+        let dir = temp_dir("budget");
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("{i}.sf2")), b"x").unwrap();
+        }
+        assert_eq!(find_font_files(dir.to_str().unwrap(), 100, None, 0).len(), 5);
+        assert_eq!(find_font_files(dir.to_str().unwrap(), 100, None, 1).len(), 1);
+        assert_eq!(find_font_files("", 100, None, 0).len(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn search_ranks_whole_word_name_matches_first() {
         let fonts = vec![font("a.sf2", "A", &[("Pianola", 0, 0), ("Piano", 0, 1)])];
         let hits = search_fonts(&fonts, "piano", 100);
@@ -575,6 +705,44 @@ mod tests {
         assert_eq!(unseal_text("").0, Verdict::OldFormat);
     }
 
+
+    #[test]
+    fn font_name_reads_inam_only() {
+        fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut v = id.to_vec();
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(body);
+            if body.len() & 1 == 1 { v.push(0); }
+            v
+        }
+        let riff = |body: &[u8]| {
+            let mut v = b"RIFF".to_vec();
+            v.extend_from_slice(&(4 + body.len() as u32).to_le_bytes());
+            v.extend_from_slice(b"sfbk");
+            v.extend_from_slice(body);
+            v
+        };
+        assert_eq!(font_name(b""), "");
+        assert_eq!(font_name(b"RIFF\0\0\0\0sfbk"), "");
+        // an INFO list, after another list
+        let mut body = chunk(b"LIST", b"sdta");
+        let mut info = b"INFO".to_vec();
+        info.extend(chunk(b"INAM", b"My Font\0tail"));
+        body.extend(chunk(b"LIST", &info));
+        assert_eq!(font_name(&riff(&body)), "My Font");
+        // a name without NUL keeps every byte
+        let mut info = b"INFO".to_vec();
+        info.extend(chunk(b"INAM", b"abc"));
+        assert_eq!(font_name(&riff(&chunk(b"LIST", &info))), "abc");
+        // INAM outside INFO is ignored
+        assert_eq!(font_name(&riff(&chunk(b"INAM", b"nope\0"))), "");
+        // extensions
+        assert!(is_font_file(std::path::Path::new("a.sf2")));
+        assert!(is_font_file(std::path::Path::new("A.SF3")));
+        assert!(!is_font_file(std::path::Path::new("a.sf2.txt")));
+        assert!(!is_font_file(std::path::Path::new("a.wav")));
+        assert!(!is_font_file(std::path::Path::new("a")));
+    }
 
     #[test]
     fn find_font_files_is_recursive_sorted_and_limited() {

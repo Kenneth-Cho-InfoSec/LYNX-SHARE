@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use lynx_core::adr::{self, AdrCue, AdrSettings};
+use lynx_core::adr::{self, AdrCue, AdrSettings, AdrTake};
 use lynx_core::song::channel::{ChannelDef, InstrumentKind};
 use lynx_core::song::clip::{Clip, ClipKind};
 use lynx_core::song::meter::PPQ;
@@ -850,6 +850,292 @@ pub fn take_label(number: i32, circled: bool) -> String {
     }
 }
 
+/// Whether the strip shows its placeholder text (`CompStrip::paint`): no cue, no takes, or an
+/// empty cue span.
+pub fn comp_placeholder(cue: Option<&AdrCue>) -> bool {
+    match cue {
+        None => true,
+        Some(c) => c.takes.is_empty() || c.out <= c.r#in,
+    }
+}
+
+/// A finished comp drag (`CompStrip::mouseUp`'s `onRange`): the chosen range and the lane
+/// take's number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompRange {
+    pub from: f64,
+    pub to: f64,
+    pub take: i32,
+}
+
+/// The comp strip's drag state (`CompStrip::mouseDown` / `mouseDrag` / `mouseUp`): a press
+/// right of the label column on a cue with takes starts the drag on that lane; releasing
+/// reports the chosen range (wider than 0.01 s) for that lane's take. Repaints are the host's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CompDrag {
+    dragging: bool,
+    lane: usize,
+    from: f64,
+    to: f64,
+}
+
+impl CompDrag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
+    pub fn from(&self) -> f64 {
+        self.from
+    }
+
+    pub fn to(&self) -> f64 {
+        self.to
+    }
+
+    /// `mouseDown`: starts the drag (true) unless there is no cue, no takes, or the press is
+    /// in the label column. The lane is the press's row clamped into the takes.
+    pub fn mouse_down(&mut self, cue: Option<&AdrCue>, x: i32, y: i32, height: i32, width: i32) -> bool {
+        let Some(cue) = cue else {
+            return false;
+        };
+        if cue.takes.is_empty() || x < COMP_LABEL_WIDTH {
+            return false;
+        }
+        let lh = comp_lane_height(height, cue.takes.len());
+        self.lane = (y / lh).clamp(0, cue.takes.len() as i32 - 1) as usize;
+        self.from = comp_seconds_at(cue.r#in, cue.out, width, x);
+        self.to = self.from;
+        self.dragging = true;
+        true
+    }
+
+    /// `mouseDrag`: moves the drag's end (true when dragging on a cue).
+    pub fn mouse_drag(&mut self, cue: Option<&AdrCue>, x: i32, width: i32) -> bool {
+        let Some(cue) = cue else {
+            return false;
+        };
+        if !self.dragging {
+            return false;
+        }
+        self.to = comp_seconds_at(cue.r#in, cue.out, width, x);
+        true
+    }
+
+    /// `mouseUp`: ends the drag, reporting the chosen range when the drag was wider than
+    /// 0.01 s, the lane still names a take, and a range callback exists.
+    pub fn mouse_up(&mut self, cue: Option<&AdrCue>, has_on_range: bool) -> Option<CompRange> {
+        let range = match (self.dragging, cue) {
+            (true, Some(cue)) if has_on_range && self.lane < cue.takes.len() => {
+                comp_drag_range(self.from, self.to).map(|(from, to)| CompRange { from, to, take: cue.takes[self.lane].number })
+            }
+            _ => None,
+        };
+        self.dragging = false;
+        range
+    }
+
+    /// The drag selection's rectangle (`CompStrip::paint`): x, y, width, height while dragging
+    /// on that cue.
+    pub fn drag_rect(&self, cue: &AdrCue, height: i32, width: i32) -> Option<(i32, i32, i32, i32)> {
+        if !self.dragging || cue.takes.is_empty() {
+            return None;
+        }
+        let lh = comp_lane_height(height, cue.takes.len());
+        let (a, b) = (self.from.min(self.to), self.from.max(self.to));
+        let x0 = comp_x_of(cue.r#in, cue.out, width, a);
+        let w = (comp_x_of(cue.r#in, cue.out, width, b) - x0).max(1);
+        Some((x0, self.lane as i32 * lh, w, lh))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The panel's model edits and paint decisions (`AdrPanel::editCue` / `editTake` / `renameTake`,
+// the takes list's paint, the comp strip's lanes and the refresh getters).
+
+/// `editCue`'s suppression: the current cue with `change` applied, or `None` when there is no
+/// current cue or the change leaves it equal (the C++ then pushes no undo entry).
+pub fn edit_cue(cue: Option<&AdrCue>, change: impl FnOnce(&mut AdrCue)) -> Option<AdrCue> {
+    let original = cue?;
+    let mut copy = original.clone();
+    change(&mut copy);
+    if &copy == original {
+        None
+    } else {
+        Some(copy)
+    }
+}
+
+/// `editTake`: `change` applied to every take whose number is `selected`, suppressed like
+/// `editCue` (a selected number of 0 matches no take, as in the C++).
+pub fn edit_take(cue: Option<&AdrCue>, selected: i32, mut change: impl FnMut(&mut AdrTake)) -> Option<AdrCue> {
+    edit_cue(cue, |c| {
+        for t in &mut c.takes {
+            if t.number == selected {
+                change(t);
+            }
+        }
+    })
+}
+
+/// `renameTake`'s dialog request: the selected take to rename and its current name. `None`
+/// without a current cue or a positive selected take number.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeRename {
+    pub number: i32,
+    pub clip: u64,
+    pub initial: String,
+}
+
+pub fn take_rename(cue: Option<&AdrCue>, selected: i32) -> Option<TakeRename> {
+    if selected <= 0 {
+        return None;
+    }
+    let cue = cue?;
+    let t = cue.takes.iter().find(|t| t.number == selected)?;
+    Some(TakeRename { number: t.number, clip: t.clip, initial: t.name.clone() })
+}
+
+/// `renameTake`'s accept: the trimmed name (empty: no edit) written to the takes with `number`
+/// and to the channel of the take's clip.
+pub fn rename_take(song: &mut Song, number: i32, clip: u64, text: &str) {
+    let name = text.trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Some(cue_idx) = current_cue_index(song.adr.current, song.adr.cues.len()) {
+        for t in &mut song.adr.cues[cue_idx].takes {
+            if t.number == number {
+                t.name = name.to_string();
+            }
+        }
+    }
+    if let Some(i) = clip_index_of(song, clip) {
+        let channel = song.playlist[i].channel;
+        if channel >= 0 && (channel as usize) < song.channels.size() {
+            song.channels[channel as usize].name = name.to_string();
+        }
+    }
+}
+
+/// A takes-list row's background (`TakesModel::paintListBoxItem`'s colour choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeRowBackground {
+    Selected,
+    Even,
+    Odd,
+}
+
+/// A takes-list row's paint decisions: the row background, the play dot, the text and stars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeRowPaint {
+    pub background: TakeRowBackground,
+    /// The take plays the cue: the LED dot is on.
+    pub plays: bool,
+    /// The take's name, "(o) " prefixed when circled.
+    pub text: String,
+    /// The rating stars drawn.
+    pub stars: usize,
+}
+
+pub fn take_row_paint(cue: Option<&AdrCue>, row: i32, selected: bool) -> Option<TakeRowPaint> {
+    let cue = cue?;
+    if row < 0 || row as usize >= cue.takes.len() {
+        return None;
+    }
+    let t = &cue.takes[row as usize];
+    Some(TakeRowPaint {
+        background: if selected {
+            TakeRowBackground::Selected
+        } else if row % 2 == 0 {
+            TakeRowBackground::Even
+        } else {
+            TakeRowBackground::Odd
+        },
+        plays: t.number == cue.selected,
+        text: if t.circled { format!("(o) {}", t.name) } else { t.name.clone() },
+        stars: t.rating.max(0) as usize,
+    })
+}
+
+/// One take's lane in the comp strip's paint (`CompStrip::paint`): its row, stripe, label and
+/// the comp spans drawn on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompLane {
+    pub take: i32,
+    pub y: i32,
+    pub height: i32,
+    /// Even rows use the first background, odd rows the second.
+    pub even: bool,
+    pub label: String,
+    /// The take's comp spans as x ranges (from, to).
+    pub spans: Vec<(i32, i32)>,
+}
+
+pub fn comp_lanes(cue: &AdrCue, height: i32, width: i32) -> Vec<CompLane> {
+    let lh = comp_lane_height(height, cue.takes.len());
+    let spans = adr::comp_spans(cue);
+    cue.takes
+        .iter()
+        .enumerate()
+        .map(|(i, t)| CompLane {
+            take: t.number,
+            y: (i.min(i32::MAX as usize) as i32).saturating_mul(lh),
+            height: lh,
+            even: i % 2 == 0,
+            label: take_label(t.number, t.circled),
+            spans: spans
+                .iter()
+                .filter(|s| s.take == t.number)
+                .map(|s| (comp_x_of(cue.r#in, cue.out, width, s.from), comp_x_of(cue.r#in, cue.out, width, s.to)))
+                .collect(),
+        })
+        .collect()
+}
+
+/// The playhead's x in the comp strip when it is inside the strip (`CompStrip::paint`): right
+/// of the label column and left of the edge.
+pub fn comp_playhead(cue: &AdrCue, width: i32, now: f64) -> Option<i32> {
+    let x = comp_x_of(cue.r#in, cue.out, width, now);
+    (x >= COMP_LABEL_WIDTH && x < width).then_some(x)
+}
+
+/// What `refresh`'s getters forward from the settings to the widgets: the two seconds combos'
+/// selected ids and the four toggles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsForward {
+    pub pre_roll_id: i32,
+    pub post_roll_id: i32,
+    pub beeps: bool,
+    pub streamer: bool,
+    pub punch: bool,
+    pub cycle: bool,
+}
+
+/// A seconds combo's selected id for a setting: `round(s) + 1` (the C++ lists 0..10 s as ids
+/// 1..11). An extreme value saturates where the C++ `lround` would overflow.
+pub fn seconds_combo_id(seconds: f64) -> i32 {
+    (seconds.round() as i32).saturating_add(1)
+}
+
+pub fn settings_forward(s: &AdrSettings) -> SettingsForward {
+    SettingsForward {
+        pre_roll_id: seconds_combo_id(s.pre_roll),
+        post_roll_id: seconds_combo_id(s.post_roll),
+        beeps: s.beeps,
+        streamer: s.streamer,
+        punch: s.punch,
+        cycle: s.cycle,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The time texts and the take WAV (`AdrWindow.cpp`'s `tc`, `parseTc`, `clipIndexOf`, `writeWav`).
 
@@ -887,6 +1173,378 @@ pub fn wav24_from_mono(mono: &[f32], rate: f64) -> Vec<u8> {
         out.extend_from_slice(&b[..3]);
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The panel's refresh and CSV completions (`AdrPanel::refresh`, `importCsv`, `exportCsv`,
+// `timerCallback`'s shown cue): the combo contents, the selection and editor gates, and the
+// import / export decisions. The widgets and file IO stay with the host; the CSV parse and
+// format are `lynx_core::adr::{from_csv, to_csv}`.
+
+/// `currentCue`: the current index when it names a cue.
+pub fn current_cue_index(current: i32, cue_count: usize) -> Option<usize> {
+    if current >= 0 && (current as usize) < cue_count {
+        Some(current as usize)
+    } else {
+        None
+    }
+}
+
+/// `selectedTake`: the selected takes-row's take number, or 0 without a cue or row.
+pub fn selected_take_number(cues: &[AdrCue], current: i32, row: i32) -> i32 {
+    let Some(cue) = current_cue_index(current, cues.len()).map(|i| &cues[i]) else {
+        return 0;
+    };
+    if row >= 0 && (row as usize) < cue.takes.len() {
+        cue.takes[row as usize].number
+    } else {
+        0
+    }
+}
+
+/// `selectedRowsChanged`: a new row becomes the current cue (without an undo entry).
+pub fn selected_row_changed(row: i32, current: i32) -> Option<i32> {
+    if row >= 0 && row != current {
+        Some(row)
+    } else {
+        None
+    }
+}
+
+/// A combo box's entries and selected id (`fillInserts`, the phones box).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComboItems {
+    pub items: Vec<(String, i32)>,
+    pub selected_id: i32,
+}
+
+/// An insert combo (`fillInserts`): "(none)", then inserts 1.. with their mixer names; the
+/// selected id is `current + 2` for a current insert, else 1.
+pub fn insert_combo(mixer_names: &[String], current: i32) -> ComboItems {
+    let mut items = vec![("(none)".to_string(), 1)];
+    for i in 1..mixer_names.len() {
+        let name = &mixer_names[i];
+        let label = if name.is_empty() {
+            format!("Insert {i}")
+        } else {
+            format!("Insert {i} - {name}")
+        };
+        items.push((label, i as i32 + 2));
+    }
+    ComboItems { items, selected_id: if current >= 1 { current + 2 } else { 1 } }
+}
+
+/// The headphone-output combo: "(none)", then the output channels in pairs ("L + R").
+pub fn phones_combo(output_names: &[String], headphone_output: i32) -> ComboItems {
+    let mut items = vec![("(none)".to_string(), 1)];
+    let mut i = 0;
+    while i + 1 < output_names.len() {
+        items.push((format!("{} + {}", output_names[i], output_names[i + 1]), i as i32 + 2));
+        i += 2;
+    }
+    ComboItems { items, selected_id: if headphone_output >= 0 { headphone_output + 2 } else { 1 } }
+}
+
+/// What `refresh` decides before touching widgets: the three combos, the table selection when
+/// the current cue is not the selected row, and whether the cue controls are enabled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefreshPlan {
+    pub guide: ComboItems,
+    pub input: ComboItems,
+    pub phones: ComboItems,
+    pub select_row: Option<i32>,
+    pub controls_enabled: bool,
+}
+
+pub fn refresh_plan(
+    settings: &AdrSettings,
+    mixer_names: &[String],
+    output_names: &[String],
+    current: i32,
+    cue_count: usize,
+    selected_row: i32,
+) -> RefreshPlan {
+    let current_idx = current_cue_index(current, cue_count);
+    RefreshPlan {
+        guide: insert_combo(mixer_names, settings.guide_insert),
+        input: insert_combo(mixer_names, settings.record_insert),
+        phones: phones_combo(output_names, settings.headphone_output),
+        select_row: match current_idx {
+            Some(i) if selected_row != i as i32 => Some(i as i32),
+            _ => None,
+        },
+        controls_enabled: current_idx.is_some(),
+    }
+}
+
+/// One cue editor's text on refresh: left alone while it has the keyboard focus, else the cue's
+/// text (empty without a cue).
+pub fn editor_text(focused: bool, text: Option<&str>) -> Option<String> {
+    if focused {
+        None
+    } else {
+        Some(text.unwrap_or("").to_string())
+    }
+}
+
+/// `timerCallback`'s shown-cue state (`shownCueAtPlayhead`, starting at -2): whether the cue at
+/// the playhead changed (the table repaints then).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdrPanelTimer {
+    shown_cue: i32,
+}
+
+impl Default for AdrPanelTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdrPanelTimer {
+    pub fn new() -> Self {
+        Self { shown_cue: -2 }
+    }
+
+    pub fn shown_cue(&self) -> i32 {
+        self.shown_cue
+    }
+
+    pub fn tick(&mut self, cues: &[AdrCue], seconds: f64) -> bool {
+        let now = adr::cue_at(cues, seconds);
+        let changed = now != self.shown_cue;
+        if changed {
+            self.shown_cue = now;
+        }
+        changed
+    }
+}
+
+/// The CSV choosers' titles, filters and the export default name (`importCsv`, `exportCsv`).
+pub const IMPORT_CSV_TITLE: &str = "Import CSV...";
+pub const IMPORT_CSV_FILTER: &str = "*.csv;*.txt;*.tsv";
+pub const EXPORT_CSV_TITLE: &str = "Export CSV...";
+pub const EXPORT_CSV_FILTER: &str = "*.csv";
+pub const EXPORT_CSV_DEFAULT_NAME: &str = "ADR cues.csv";
+/// The import warning when the file has no "In" column.
+pub const IMPORT_CSV_WARNING: &str = "No \"In\" column was found in this file (Cue, In, Out, Character, Line, Notes, Status).";
+
+/// What importing a CSV does (`importCsv`'s callback).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CsvImportOutcome {
+    /// The panel is gone.
+    Gone,
+    /// Cancelled, or the result is no existing file.
+    NotAFile,
+    /// The file has no "In" column (the host warns with [`IMPORT_CSV_WARNING`]).
+    BadHeader,
+    /// The cues merged (id clashes renumbered, sorted by time); `status` is the panel's text.
+    Imported { added: i32, skipped: i32, status: String },
+}
+
+/// The import completion: parse the file text, merge its cues into `cues`, and report.
+pub fn import_csv_finished(
+    cues: &mut Vec<AdrCue>,
+    alive: bool,
+    exists_as_file: bool,
+    text: &str,
+    rate: &lynx_core::videotime::Rate,
+    start_timecode: f64,
+) -> CsvImportOutcome {
+    if !alive {
+        return CsvImportOutcome::Gone;
+    }
+    if !exists_as_file {
+        return CsvImportOutcome::NotAFile;
+    }
+    let result = adr::from_csv(text, rate, start_timecode);
+    if !result.error.is_empty() {
+        return CsvImportOutcome::BadHeader;
+    }
+    let imported = result.cues.len() as i32;
+    for mut c in result.cues {
+        if cues.iter().any(|o| o.id == c.id) {
+            c.id = adr::next_id(cues);
+        }
+        cues.push(c);
+    }
+    adr::sort_by_time(cues);
+    let mut status = format!("{imported} cues imported");
+    if result.skipped > 0 {
+        status.push_str(&format!(", {} rows skipped (no in point)", result.skipped));
+    }
+    CsvImportOutcome::Imported { added: imported, skipped: result.skipped, status }
+}
+
+/// What exporting the cues to CSV does (`exportCsv`'s callback).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CsvExportOutcome {
+    /// The panel is gone.
+    Gone,
+    /// Cancelled (no result file).
+    NoFile,
+    /// Save the cues' CSV text there (the host writes `adr::to_csv`); `status` is the panel's text.
+    Save { path: String, status: String },
+}
+
+/// The export completion: a chosen file gains the `.csv` extension when it has none.
+pub fn export_csv_finished(alive: bool, chosen: Option<&str>) -> CsvExportOutcome {
+    if !alive {
+        return CsvExportOutcome::Gone;
+    }
+    let Some(chosen) = chosen.filter(|p| !p.is_empty()) else {
+        return CsvExportOutcome::NoFile;
+    };
+    let name_start = chosen.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+    let path = match chosen[name_start..].rfind('.') {
+        Some(dot) if chosen[name_start + dot + 1..].eq_ignore_ascii_case("csv") => chosen.to_string(),
+        Some(dot) => format!("{}.csv", &chosen[..name_start + dot]),
+        None => format!("{chosen}.csv"),
+    };
+    let status = format!("Saved {}", path.rsplit(['/', '\\']).next().unwrap_or(&path));
+    CsvExportOutcome::Save { path, status }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The cue table's cell decisions (`AdrPanel::cellDoubleClicked` / `cellClicked`, the takes
+// list's double-click): column ids are the header's (1 Cue, 2 In, 3 Out, 4 Character, 5 Line,
+// 6 Status, 7 Takes). The dialogs and menus stay with the host; the edits apply to a cue here
+// and report whether they change it (the C++'s `editCue` suppresses an unchanged edit).
+
+/// What a double-click on a cue cell does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellDoubleClick {
+    /// An invalid row.
+    None,
+    /// Column 6: the status menu (see [`status_menu`]).
+    StatusMenu,
+    /// Columns 2 / 3: seek to the in / out point (song ticks).
+    SeekTicks(i64),
+    /// Columns 1 / 4 / anything else: edit the cue id / character / line in a dialog.
+    EditText { title: &'static str, current: String },
+}
+
+/// The text a double-click edit dialog starts from, and its title (`cellDoubleClicked`).
+pub fn cell_edit_title(column: i32) -> &'static str {
+    match column {
+        1 => "Cue",
+        4 => "Character",
+        _ => "Line",
+    }
+}
+
+/// `cellDoubleClicked`'s decision for a row and column id.
+pub fn cell_double_click(cues: &[AdrCue], row: i32, column: i32, song: &Song) -> CellDoubleClick {
+    let Some(cue) = current_cue_index(row, cues.len()).map(|i| &cues[i]) else {
+        return CellDoubleClick::None;
+    };
+    match column {
+        6 => CellDoubleClick::StatusMenu,
+        2 => CellDoubleClick::SeekTicks(videotrack::ticks_for_seconds(song, cue.r#in).round() as i64),
+        3 => CellDoubleClick::SeekTicks(videotrack::ticks_for_seconds(song, cue.out).round() as i64),
+        _ => {
+            let current = match column {
+                1 => cue.id.clone(),
+                4 => cue.character.clone(),
+                _ => cue.line.clone(),
+            };
+            CellDoubleClick::EditText { title: cell_edit_title(column), current }
+        }
+    }
+}
+
+/// One status-menu entry (`cellDoubleClicked` column 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusMenuEntry {
+    pub label: &'static str,
+    pub status: adr::Status,
+    pub ticked: bool,
+}
+
+/// The status menu's entries, in order, ticked at the cue's status.
+pub fn status_menu(cue: &AdrCue) -> Vec<StatusMenuEntry> {
+    [adr::Status::Todo, adr::Status::Recorded, adr::Status::Approved, adr::Status::Omit]
+        .iter()
+        .map(|&status| StatusMenuEntry { label: adr::status_name(status), status, ticked: cue.status == status })
+        .collect()
+}
+
+/// Applies a status-menu choice; true when the cue's status changes.
+pub fn apply_status(cue: &mut AdrCue, status: adr::Status) -> bool {
+    let changed = cue.status != status;
+    cue.status = status;
+    changed
+}
+
+/// Accepts a cell text edit (`cellDoubleClicked`'s dialog): column 1 is the id, 4 the
+/// character, anything else the line; true when the cue changes.
+pub fn cell_edit_accept(cue: &mut AdrCue, column: i32, value: &str) -> bool {
+    let field = match column {
+        1 => &mut cue.id,
+        4 => &mut cue.character,
+        _ => &mut cue.line,
+    };
+    let changed = field != value;
+    *field = value.to_string();
+    changed
+}
+
+/// The Alt-click time editor (`cellClicked`): its title, message and initial timecode text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AltTimeEditor {
+    pub is_in: bool,
+    pub title: &'static str,
+    pub message: &'static str,
+    pub initial: String,
+}
+
+/// The editor Alt-click opens on a time cell (columns 2 / 3 of a valid row), `None` otherwise.
+pub fn alt_time_editor(cues: &[AdrCue], row: i32, column: i32, alt_down: bool, song: &Song) -> Option<AltTimeEditor> {
+    if !alt_down || (column != 2 && column != 3) {
+        return None;
+    }
+    let cue = &cues[current_cue_index(row, cues.len())?];
+    let is_in = column == 2;
+    Some(AltTimeEditor {
+        is_in,
+        title: if is_in { "In" } else { "Out" },
+        message: "Timecode (hours:minutes:seconds:frames)",
+        initial: timecode_text(&song.video, if is_in { cue.r#in } else { cue.out }),
+    })
+}
+
+/// Accepts the Alt-click editor (`cellClicked`'s callback): the in point clamps at 0, and an
+/// out at or before the in becomes in + 2 s. True when the cue changes. The C++ applies this to
+/// the current cue (`editCue`), whatever row was clicked.
+pub fn alt_time_accept(cue: &mut AdrCue, is_in: bool, parsed: Option<f64>) -> bool {
+    let Some(t) = parsed else {
+        return false;
+    };
+    let before = cue.clone();
+    if is_in {
+        cue.r#in = t.max(0.0);
+    } else {
+        cue.out = t;
+    }
+    if cue.out <= cue.r#in {
+        cue.out = cue.r#in + 2.0;
+    }
+    *cue != before
+}
+
+/// The takes list's row count (`TakesModel::getNumRows`).
+pub fn takes_row_count(cues: &[AdrCue], current: i32) -> usize {
+    current_cue_index(current, cues.len()).map_or(0, |i| cues[i].takes.len())
+}
+
+/// The takes list's double-click (`listBoxItemDoubleClicked`): the row's take number to use,
+/// or `None` without a current cue or a valid row.
+pub fn take_double_click_use(cues: &[AdrCue], current: i32, row: i32) -> Option<i32> {
+    let cue = &cues[current_cue_index(current, cues.len())?];
+    if row >= 0 && (row as usize) < cue.takes.len() {
+        Some(cue.takes[row as usize].number)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1569,5 +2227,531 @@ mod tests {
             assert_eq!(h, (height / takes.max(1) as i32).max(12));
             assert!(h >= 12);
         }
+    }
+
+    #[test]
+    fn adr_panel_refresh_combos_selection_and_timer() {
+        // current cue / selected take / row selection
+        assert_eq!(current_cue_index(-1, 3), None);
+        assert_eq!(current_cue_index(0, 0), None);
+        assert_eq!(current_cue_index(2, 3), Some(2));
+        assert_eq!(current_cue_index(3, 3), None);
+        let cues = vec![AdrCue {
+            id: "1".into(),
+            takes: vec![
+                lynx_core::adr::AdrTake { number: 5, ..Default::default() },
+                lynx_core::adr::AdrTake { number: 7, ..Default::default() },
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(selected_take_number(&cues, 0, 1), 7);
+        assert_eq!(selected_take_number(&cues, 0, 2), 0);
+        assert_eq!(selected_take_number(&cues, 0, -1), 0);
+        assert_eq!(selected_take_number(&cues, 4, 0), 0);
+        assert_eq!(selected_row_changed(2, 1), Some(2));
+        assert_eq!(selected_row_changed(1, 1), None);
+        assert_eq!(selected_row_changed(-1, 0), None);
+
+        // insert combos: (none), inserts from 1 with names, id = index + 2
+        let mixer: Vec<String> = ["Master", "Bus A", "", "Vox"].iter().map(|s| s.to_string()).collect();
+        let combo = insert_combo(&mixer, 2);
+        assert_eq!(
+            combo.items,
+            [
+                ("(none)".to_string(), 1),
+                ("Insert 1 - Bus A".to_string(), 3),
+                ("Insert 2".to_string(), 4),
+                ("Insert 3 - Vox".to_string(), 5),
+            ]
+        );
+        assert_eq!(combo.selected_id, 4);
+        assert_eq!(insert_combo(&mixer, 0).selected_id, 1);
+        assert_eq!(insert_combo(&mixer, -1).selected_id, 1);
+        assert_eq!(insert_combo(&mixer, 9).selected_id, 11); // the computed id, present or not
+        assert_eq!(insert_combo(&[], -1).items, vec![("(none)".to_string(), 1)]);
+        // phones: channel pairs
+        let outs: Vec<String> = ["L", "R", "C"].iter().map(|s| s.to_string()).collect();
+        let combo = phones_combo(&outs, 0);
+        assert_eq!(combo.items, [("(none)".to_string(), 1), ("L + R".to_string(), 2)]);
+        assert_eq!(combo.selected_id, 2);
+        assert_eq!(phones_combo(&outs, -1).selected_id, 1);
+        assert_eq!(phones_combo(&outs, 3).selected_id, 5);
+        assert_eq!(phones_combo(&[], -1).items.len(), 1);
+
+        // the plan: combos from the settings, selection follows a valid current, controls need a cue
+        let settings = AdrSettings { guide_insert: 1, record_insert: 2, headphone_output: 0, ..Default::default() };
+        let plan = refresh_plan(&settings, &mixer, &outs, 1, 2, 0);
+        assert_eq!((plan.guide.selected_id, plan.input.selected_id, plan.phones.selected_id), (3, 4, 2));
+        assert_eq!(plan.select_row, Some(1));
+        assert!(plan.controls_enabled);
+        assert_eq!(refresh_plan(&settings, &mixer, &outs, 1, 2, 1).select_row, None);
+        let plan = refresh_plan(&settings, &mixer, &outs, 5, 2, 0);
+        assert_eq!((plan.select_row, plan.controls_enabled), (None, false));
+        // editor texts: focused editors keep their text; unfocused take the cue's (or empty)
+        assert_eq!(editor_text(true, Some("typed")), None);
+        assert_eq!(editor_text(false, Some("cue text")), Some("cue text".to_string()));
+        assert_eq!(editor_text(false, None), Some(String::new()));
+
+        // the shown-cue timer starts at -2 and repaints on cue changes only
+        let cues = vec![
+            AdrCue { r#in: 0.0, out: 10.0, ..Default::default() },
+            AdrCue { r#in: 10.0, out: 20.0, ..Default::default() },
+        ];
+        let mut timer = AdrPanelTimer::new();
+        assert_eq!(timer.shown_cue(), -2);
+        assert!(timer.tick(&cues, 5.0) && timer.shown_cue() == 0);
+        assert!(!timer.tick(&cues, 5.5));
+        assert!(timer.tick(&cues, 15.0) && timer.shown_cue() == 1);
+        assert!(timer.tick(&cues, 25.0) && timer.shown_cue() == -1);
+        assert!(!timer.tick(&cues, 26.0));
+    }
+
+    #[test]
+    fn adr_csv_import_export_completion() {
+        use crate::test_util::Rng;
+        let rate = lynx_core::videotime::Rate { num: 25, den: 1, drop: false };
+        assert_eq!((IMPORT_CSV_TITLE, IMPORT_CSV_FILTER), ("Import CSV...", "*.csv;*.txt;*.tsv"));
+        assert_eq!((EXPORT_CSV_TITLE, EXPORT_CSV_FILTER, EXPORT_CSV_DEFAULT_NAME), ("Export CSV...", "*.csv", "ADR cues.csv"));
+        assert_eq!(IMPORT_CSV_WARNING, "No \"In\" column was found in this file (Cue, In, Out, Character, Line, Notes, Status).");
+
+        let text = "Cue,In,Out,Character,Line,Notes,Status\nQ1,00:00:05:00,00:00:07:00,ANA,hello,,Todo\nQ2,,00:00:09:00,,,,\n";
+        let mut cues = vec![AdrCue { id: "Q1".into(), r#in: 1.0, out: 3.0, ..Default::default() }];
+        // gone / not a file / no In column: the cues are untouched
+        assert_eq!(import_csv_finished(&mut cues, false, true, text, &rate, 0.0), CsvImportOutcome::Gone);
+        assert_eq!(import_csv_finished(&mut cues, true, false, text, &rate, 0.0), CsvImportOutcome::NotAFile);
+        assert_eq!(import_csv_finished(&mut cues, true, true, "a,b\n1,2\n", &rate, 0.0), CsvImportOutcome::BadHeader);
+        assert_eq!(cues.len(), 1);
+        // a good import: the id clash renumbers (Q1 -> Q2), rows sort by in point, one row skipped
+        assert_eq!(
+            import_csv_finished(&mut cues, true, true, text, &rate, 0.0),
+            CsvImportOutcome::Imported { added: 1, skipped: 1, status: "1 cues imported, 1 rows skipped (no in point)".into() }
+        );
+        assert_eq!(cues.len(), 2);
+        assert_eq!((cues[0].id.as_str(), cues[0].r#in), ("Q1", 1.0));
+        assert_eq!((cues[1].id.as_str(), cues[1].r#in, cues[1].out), ("Q2", 5.0, 7.0));
+        assert_eq!((cues[1].character.as_str(), cues[1].line.as_str()), ("ANA", "hello"));
+        // no skipped rows: the plain status
+        let mut cues = Vec::new();
+        let one = "Cue,In,Out\nQ9,00:00:05:00,00:00:07:00\n";
+        assert_eq!(
+            import_csv_finished(&mut cues, true, true, one, &rate, 0.0),
+            CsvImportOutcome::Imported { added: 1, skipped: 0, status: "1 cues imported".into() }
+        );
+
+        // export: gone / cancelled, then the .csv extension lands when missing
+        assert_eq!(export_csv_finished(false, Some("/d/x")), CsvExportOutcome::Gone);
+        assert_eq!(export_csv_finished(true, None), CsvExportOutcome::NoFile);
+        assert_eq!(export_csv_finished(true, Some("")), CsvExportOutcome::NoFile);
+        assert_eq!(
+            export_csv_finished(true, Some("/docs/ADR cues")),
+            CsvExportOutcome::Save { path: "/docs/ADR cues.csv".into(), status: "Saved ADR cues.csv".into() }
+        );
+        assert_eq!(
+            export_csv_finished(true, Some("/d/x.txt")),
+            CsvExportOutcome::Save { path: "/d/x.csv".into(), status: "Saved x.csv".into() }
+        );
+        assert_eq!(
+            export_csv_finished(true, Some("/d/x.CSV")),
+            CsvExportOutcome::Save { path: "/d/x.CSV".into(), status: "Saved x.CSV".into() }
+        );
+        assert_eq!(
+            export_csv_finished(true, Some("/d/archive.tar.gz")),
+            CsvExportOutcome::Save { path: "/d/archive.tar.csv".into(), status: "Saved archive.tar.csv".into() }
+        );
+        // property: export paths keep a .csv ending, and the outcome follows the gates
+        let mut rng = Rng::new(0xc51a_1905);
+        for _ in 0..200 {
+            let alive = rng.below(2) == 0;
+            let name = format!("f{}.{}", rng.below(100), ["", "txt", "csv", "CSV", "tar.gz"][rng.usize_below(5)]);
+            let chosen = if rng.below(4) == 0 { None } else { Some(name.as_str()) };
+            match export_csv_finished(alive, chosen) {
+                CsvExportOutcome::Gone => assert!(!alive),
+                CsvExportOutcome::NoFile => assert!(alive && chosen.is_none()),
+                CsvExportOutcome::Save { path, status } => {
+                    assert!(alive && path.to_lowercase().ends_with(".csv"), "{path}");
+                    assert_eq!(status, format!("Saved {}", path.rsplit('/').next().unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adr_cell_double_click_decisions() {
+        use crate::test_util::Rng;
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        let mut cue = AdrCue {
+            id: "Q1".into(),
+            r#in: 2.0,
+            out: 5.0,
+            character: "ANA".into(),
+            line: "hello".into(),
+            status: adr::Status::Recorded,
+            takes: vec![
+                adr::AdrTake { number: 5, ..Default::default() },
+                adr::AdrTake { number: 7, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let cues = vec![cue.clone()];
+        // column 6 opens the status menu, ticked at the cue's status
+        assert_eq!(cell_double_click(&cues, 0, 6, &song), CellDoubleClick::StatusMenu);
+        let menu = status_menu(&cue);
+        assert_eq!(
+            menu.iter().map(|e| (e.label, e.ticked)).collect::<Vec<_>>(),
+            [("To do", false), ("Recorded", true), ("Approved", false), ("Omit", false)]
+        );
+        assert!(apply_status(&mut cue, adr::Status::Approved));
+        assert!(!apply_status(&mut cue, adr::Status::Approved)); // unchanged: no edit
+        assert_eq!(cue.status, adr::Status::Approved);
+        assert!(apply_status(&mut cue, adr::Status::Recorded));
+        // time columns seek to the edge (2 s at 120 bpm / 960 ppq = 3840 ticks)
+        assert_eq!(cell_double_click(&cues, 0, 2, &song), CellDoubleClick::SeekTicks(3840));
+        assert_eq!(cell_double_click(&cues, 0, 3, &song), CellDoubleClick::SeekTicks(9600));
+        // text columns edit: 1 id, 4 character, everything else the line
+        assert_eq!(cell_double_click(&cues, 0, 1, &song), CellDoubleClick::EditText { title: "Cue", current: "Q1".into() });
+        assert_eq!(cell_double_click(&cues, 0, 4, &song), CellDoubleClick::EditText { title: "Character", current: "ANA".into() });
+        assert_eq!(cell_double_click(&cues, 0, 5, &song), CellDoubleClick::EditText { title: "Line", current: "hello".into() });
+        assert_eq!(cell_double_click(&cues, 0, 7, &song), CellDoubleClick::EditText { title: "Line", current: "hello".into() });
+        assert_eq!(cell_double_click(&cues, 0, 0, &song), CellDoubleClick::EditText { title: "Line", current: "hello".into() });
+        // an invalid row never acts
+        for row in [-1, 1, 99] {
+            for column in [1, 2, 3, 4, 5, 6, 7] {
+                assert_eq!(cell_double_click(&cues, row, column, &song), CellDoubleClick::None, "row {row} col {column}");
+            }
+        }
+        // accepting a text edit changes only its field, and only when different
+        assert!(cell_edit_accept(&mut cue, 1, "Q2") && cue.id == "Q2");
+        assert!(!cell_edit_accept(&mut cue, 1, "Q2"));
+        assert!(cell_edit_accept(&mut cue, 4, "BEN") && cue.character == "BEN");
+        assert!(cell_edit_accept(&mut cue, 5, "bye") && cue.line == "bye");
+        assert!(cell_edit_accept(&mut cue, 7, "again") && cue.line == "again"); // else-branch: the line
+        assert_eq!(cell_edit_title(1), "Cue");
+        assert_eq!(cell_edit_title(4), "Character");
+        assert_eq!(cell_edit_title(5), "Line");
+
+        // property: the double-click mapping over random rows/columns, written out
+        let mut rng = Rng::new(0xce11_1905);
+        let cues2 = vec![cue.clone()];
+        for _ in 0..300 {
+            let row = rng.below(5) as i32 - 1;
+            let column = rng.below(10) as i32 - 1;
+            let got = cell_double_click(&cues2, row, column, &song);
+            let want = if row != 0 {
+                CellDoubleClick::None
+            } else {
+                match column {
+                    6 => CellDoubleClick::StatusMenu,
+                    2 => CellDoubleClick::SeekTicks(3840),
+                    3 => CellDoubleClick::SeekTicks(9600),
+                    _ => CellDoubleClick::EditText {
+                        title: cell_edit_title(column),
+                        current: match column {
+                            1 => "Q2".into(),
+                            4 => "BEN".into(),
+                            _ => "again".into(),
+                        },
+                    },
+                }
+            };
+            assert_eq!(got, want, "row {row} col {column}");
+        }
+    }
+
+    #[test]
+    fn adr_cell_alt_time_and_take_double_click() {
+        use crate::test_util::Rng;
+        let song = Song::default();
+        let cues = vec![AdrCue { r#in: 2.0, out: 5.0, ..Default::default() }];
+        // only Alt on a time column of a valid row opens the editor
+        assert_eq!(alt_time_editor(&cues, 0, 2, false, &song), None);
+        assert_eq!(alt_time_editor(&cues, 0, 4, true, &song), None);
+        assert_eq!(alt_time_editor(&cues, 1, 2, true, &song), None);
+        assert_eq!(alt_time_editor(&cues, -1, 3, true, &song), None);
+        let ed = alt_time_editor(&cues, 0, 2, true, &song).expect("in editor");
+        assert_eq!((ed.is_in, ed.title, ed.message), (true, "In", "Timecode (hours:minutes:seconds:frames)"));
+        assert_eq!(ed.initial, timecode_text(&song.video, 2.0));
+        let ed = alt_time_editor(&cues, 0, 3, true, &song).expect("out editor");
+        assert_eq!((ed.is_in, ed.title), (false, "Out"));
+        assert_eq!(ed.initial, timecode_text(&song.video, 5.0));
+
+        // accepting: in clamps at 0, out at/before in becomes in + 2 s, unchanged is no edit
+        let mut cue = cues[0].clone();
+        assert!(alt_time_accept(&mut cue, true, Some(4.0)));
+        assert_eq!((cue.r#in, cue.out), (4.0, 5.0));
+        assert!(alt_time_accept(&mut cue, true, Some(6.0)));
+        assert_eq!((cue.r#in, cue.out), (6.0, 8.0)); // pushed out to in + 2
+        assert!(!alt_time_accept(&mut cue, false, Some(3.0))); // 3 <= 6 -> out = 8, as it was
+        assert_eq!((cue.r#in, cue.out), (6.0, 8.0));
+        assert!(!alt_time_accept(&mut cue, false, None)); // unparseable: nothing
+        assert!(alt_time_accept(&mut cue, true, Some(-1.0)));
+        assert_eq!(cue.r#in, 0.0);
+        assert!(!alt_time_accept(&mut cue, true, Some(0.0)));
+
+        // property: accept against the rule written out
+        let mut rng = Rng::new(0xa17e_1905);
+        for _ in 0..300 {
+            let mut cue = AdrCue { r#in: rng.f64_in(0.0, 20.0), out: rng.f64_in(20.0, 40.0), ..Default::default() };
+            let is_in = rng.below(2) == 0;
+            let parsed = if rng.below(4) == 0 { None } else { Some(rng.f64_in(-5.0, 45.0)) };
+            let before = cue.clone();
+            let changed = alt_time_accept(&mut cue, is_in, parsed);
+            let mut want = before.clone();
+            if let Some(t) = parsed {
+                if is_in {
+                    want.r#in = t.max(0.0);
+                } else {
+                    want.out = t;
+                }
+                if want.out <= want.r#in {
+                    want.out = want.r#in + 2.0;
+                }
+            }
+            assert_eq!(cue, want);
+            assert_eq!(changed, want != before);
+        }
+
+        // the takes list: double-click uses the row's take
+        let cues = vec![AdrCue {
+            takes: vec![
+                adr::AdrTake { number: 5, ..Default::default() },
+                adr::AdrTake { number: 7, ..Default::default() },
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(takes_row_count(&cues, 0), 2);
+        assert_eq!(takes_row_count(&cues, 9), 0);
+        assert_eq!(take_double_click_use(&cues, 0, 1), Some(7));
+        assert_eq!(take_double_click_use(&cues, 0, 5), None);
+        assert_eq!(take_double_click_use(&cues, 0, -1), None);
+        assert_eq!(take_double_click_use(&cues, 9, 0), None);
+    }
+
+    #[test]
+    fn comp_drag_state_laws() {
+        use crate::test_util::Rng;
+        let cue = AdrCue {
+            r#in: 2.0,
+            out: 12.0,
+            takes: vec![
+                adr::AdrTake { number: 5, ..Default::default() },
+                adr::AdrTake { number: 7, ..Default::default() },
+                adr::AdrTake { number: 9, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        // the placeholder: no cue, no takes, empty span
+        assert!(comp_placeholder(None));
+        assert!(comp_placeholder(Some(&AdrCue::default())));
+        assert!(comp_placeholder(Some(&AdrCue { r#in: 5.0, out: 5.0, takes: cue.takes.clone(), ..Default::default() })));
+        assert!(!comp_placeholder(Some(&cue)));
+
+        let mut drag = CompDrag::new();
+        assert!(!drag.is_dragging());
+        // gates: no cue, no takes, press in the label column
+        assert!(!drag.mouse_down(None, 100, 0, 120, 354));
+        assert!(!drag.mouse_down(Some(&AdrCue::default()), 100, 0, 120, 354));
+        assert!(!drag.mouse_down(Some(&cue), 53, 0, 120, 354));
+        assert!(!drag.is_dragging());
+        assert!(!drag.mouse_drag(Some(&cue), 200, 354)); // not dragging
+        assert_eq!(drag.mouse_up(Some(&cue), true), None);
+        // lane from y (lh = 120/3 = 40), clamped; from = to = the press time (x=54 -> cue in)
+        assert!(drag.mouse_down(Some(&cue), 54, -5, 120, 354));
+        assert_eq!((drag.lane(), drag.from(), drag.to()), (0, 2.0, 2.0));
+        assert!(drag.mouse_down(Some(&cue), 204, 119, 120, 354));
+        assert_eq!((drag.lane(), drag.from()), (2, 7.0)); // halfway across the strip
+        assert!(drag.mouse_down(Some(&cue), 10000, 10000, 120, 354));
+        assert_eq!((drag.lane(), drag.from()), (2, 12.0)); // clamped to the cue's ends
+        // drag, then release backwards: the range comes back ordered, for the lane's take
+        assert!(drag.mouse_down(Some(&cue), 204, 45, 120, 354));
+        assert_eq!(drag.lane(), 1);
+        assert!(drag.mouse_drag(Some(&cue), 104, 354));
+        assert!((drag.to() - (2.0 + 50.0 / 300.0 * 10.0)).abs() < 1e-12);
+        assert_eq!(drag.drag_rect(&cue, 120, 354), Some((104, 40, 100, 40)));
+        assert_eq!(drag.mouse_up(Some(&cue), true), Some(CompRange { from: drag.to(), to: 7.0, take: 7 }));
+        assert!(!drag.is_dragging());
+        // a release within 0.01 s, a vanished cue, a shrunk take list, no callback: no range
+        assert!(drag.mouse_down(Some(&cue), 204, 0, 120, 354));
+        assert_eq!(drag.mouse_up(Some(&cue), true), None); // from == to
+        assert!(drag.mouse_down(Some(&cue), 204, 0, 120, 354));
+        assert!(drag.mouse_drag(Some(&cue), 300, 354));
+        assert_eq!(drag.mouse_up(None, true), None);
+        assert!(!drag.is_dragging());
+        assert!(drag.mouse_down(Some(&cue), 204, 80, 120, 354));
+        assert!(drag.mouse_drag(Some(&cue), 300, 354));
+        let shrunk = AdrCue { takes: cue.takes[..1].to_vec(), ..cue.clone() };
+        assert_eq!(drag.mouse_up(Some(&shrunk), true), None); // lane 2 no longer exists
+        assert!(drag.mouse_down(Some(&cue), 204, 0, 120, 354));
+        assert!(drag.mouse_drag(Some(&cue), 300, 354));
+        assert_eq!(drag.mouse_up(Some(&cue), false), None); // no callback installed
+        assert!(!drag.is_dragging());
+        assert_eq!(CompDrag::new().drag_rect(&cue, 120, 354), None);
+
+        // property: random press/drag/release sequences against the rules written out
+        let mut rng = Rng::new(0xc0d9_1905);
+        let mut drag = CompDrag::new();
+        let (mut want_dragging, mut want_lane, mut want_from, mut want_to) = (false, 0usize, 0.0, 0.0);
+        for _ in 0..400 {
+            let x = rng.below(500) as i32 - 20;
+            let y = rng.below(300) as i32 - 30;
+            let present = rng.below(5) != 0;
+            let cue_arg = if present { Some(&cue) } else { None };
+            match rng.below(3) {
+                0 => {
+                    let started = drag.mouse_down(cue_arg, x, y, 120, 354);
+                    let want = present && x >= COMP_LABEL_WIDTH;
+                    assert_eq!(started, want);
+                    if want {
+                        want_dragging = true;
+                        want_lane = (y / 40).clamp(0, 2) as usize;
+                        want_from = comp_seconds_at(2.0, 12.0, 354, x);
+                        want_to = want_from;
+                    }
+                }
+                1 => {
+                    let moved = drag.mouse_drag(cue_arg, x, 354);
+                    assert_eq!(moved, want_dragging && present);
+                    if moved {
+                        want_to = comp_seconds_at(2.0, 12.0, 354, x);
+                    }
+                }
+                _ => {
+                    let has_cb = rng.below(2) == 0;
+                    let got = drag.mouse_up(cue_arg, has_cb);
+                    let want = if want_dragging && present && has_cb {
+                        comp_drag_range(want_from, want_to).map(|(f, t)| CompRange { from: f, to: t, take: cue.takes[want_lane].number })
+                    } else {
+                        None
+                    };
+                    assert_eq!(got, want);
+                    want_dragging = false;
+                }
+            }
+            assert_eq!((drag.is_dragging(), drag.lane(), drag.from(), drag.to()), (want_dragging, want_lane, want_from, want_to));
+        }
+    }
+
+    #[test]
+    fn adr_edit_suppression_and_rename_take() {
+        // editCue: no cue, unchanged, changed
+        assert_eq!(edit_cue(None, |c| c.line = "x".into()), None);
+        let c = AdrCue { id: "C1".into(), line: "a".into(), ..Default::default() };
+        assert_eq!(edit_cue(Some(&c), |c| c.line = "a".into()), None);
+        assert_eq!(edit_cue(Some(&c), |c| c.line = "b".into()), Some(AdrCue { line: "b".into(), ..c.clone() }));
+
+        // editTake: every take of the selected number changes; no match or no change: suppressed
+        let c = AdrCue {
+            takes: vec![
+                adr::AdrTake { number: 5, rating: 1, ..Default::default() },
+                adr::AdrTake { number: 7, ..Default::default() },
+                adr::AdrTake { number: 5, rating: 2, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let changed = edit_take(Some(&c), 5, |t| t.circled = true).expect("a change");
+        assert_eq!(changed.takes.iter().map(|t| t.circled).collect::<Vec<_>>(), vec![true, false, true]);
+        assert_eq!(edit_take(Some(&c), 9, |t| t.circled = true), None);
+        assert_eq!(edit_take(Some(&c), 5, |t| t.rating = t.rating), None); // no change
+        assert_eq!(edit_take(Some(&c), 0, |t| t.circled = true), None);
+        assert_eq!(edit_take(None, 5, |t| t.circled = true), None);
+
+        // renameTake: the request is the selected take's number, clip and name
+        let mut s = Song::default();
+        s.adr.cues = vec![AdrCue {
+            takes: vec![adr::AdrTake { number: 3, clip: 42, name: "old".into(), ..Default::default() }],
+            ..Default::default()
+        }];
+        s.adr.current = 0;
+        let mut ch = ChannelDef::default();
+        ch.name = "old".into();
+        s.channels.push(ch);
+        let mut clip = Clip::default();
+        clip.uid = 42;
+        clip.channel = 0;
+        s.playlist.push(clip);
+
+        assert_eq!(take_rename(None, 3), None);
+        assert_eq!(take_rename(Some(&s.adr.cues[0]), 0), None);
+        assert_eq!(take_rename(Some(&s.adr.cues[0]), 4), None);
+        let req = take_rename(Some(&s.adr.cues[0]), 3).expect("the selected take");
+        assert_eq!((req.number, req.clip, req.initial.as_str()), (3, 42, "old"));
+
+        // an empty or blank name is no edit
+        rename_take(&mut s, 3, 42, "   ");
+        assert_eq!((s.adr.cues[0].takes[0].name.as_str(), s.channels[0].name.as_str()), ("old", "old"));
+        // the trimmed name goes to the take and to its clip's channel
+        rename_take(&mut s, 3, 42, "  New Name ");
+        assert_eq!((s.adr.cues[0].takes[0].name.as_str(), s.channels[0].name.as_str()), ("New Name", "New Name"));
+        // no current cue: the take is left, the clip's channel still renamed
+        s.adr.current = -1;
+        rename_take(&mut s, 3, 42, "Late");
+        assert_eq!((s.adr.cues[0].takes[0].name.as_str(), s.channels[0].name.as_str()), ("New Name", "Late"));
+    }
+
+    #[test]
+    fn adr_paint_decisions() {
+        // the takes list: background stripe / selection, play dot, circled text, stars
+        let cue = AdrCue {
+            selected: 7,
+            takes: vec![
+                adr::AdrTake { number: 5, name: "first".into(), rating: 2, circled: true, ..Default::default() },
+                adr::AdrTake { number: 7, name: "second".into(), ..Default::default() },
+                adr::AdrTake { number: 9, name: "third".into(), rating: 9, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(take_row_paint(None, 0, false), None);
+        assert_eq!(take_row_paint(Some(&cue), -1, false), None);
+        assert_eq!(take_row_paint(Some(&cue), 3, false), None);
+        let p = take_row_paint(Some(&cue), 0, true).expect("row 0");
+        assert_eq!((p.background, p.plays, p.text.as_str(), p.stars), (TakeRowBackground::Selected, false, "(o) first", 2));
+        let p = take_row_paint(Some(&cue), 1, false).expect("row 1");
+        assert_eq!((p.background, p.plays, p.text.as_str(), p.stars), (TakeRowBackground::Odd, true, "second", 0));
+        let p = take_row_paint(Some(&cue), 2, false).expect("row 2");
+        assert_eq!((p.background, p.plays, p.stars), (TakeRowBackground::Even, false, 9));
+
+        // the comp strip's lanes: y / stripe / label / the take's spans
+        let cue = AdrCue {
+            r#in: 2.0,
+            out: 4.0,
+            selected: 7,
+            takes: vec![
+                adr::AdrTake { number: 5, ..Default::default() },
+                adr::AdrTake { number: 7, ..Default::default() },
+                adr::AdrTake { number: 9, circled: true, ..Default::default() },
+            ],
+            comp: vec![
+                adr::AdrCompPart { from: 2.0, to: 2.5, take: 7 },
+                adr::AdrCompPart { from: 2.5, to: 3.0, take: 5 },
+            ],
+            ..Default::default()
+        };
+        let lanes = comp_lanes(&cue, 120, 254);
+        assert_eq!(lanes.len(), 3);
+        assert_eq!((lanes[0].take, lanes[0].y, lanes[0].height, lanes[0].even, lanes[0].label.as_str()), (5, 0, 40, true, "T5"));
+        assert_eq!(lanes[0].spans, vec![(104, 154)]);
+        assert_eq!((lanes[1].y, lanes[1].even), (40, false));
+        assert_eq!(lanes[1].spans, vec![(54, 104), (154, 254)]); // the selected take fills the gaps
+        assert_eq!((lanes[2].label.as_str(), lanes[2].spans.len()), ("T9 (o)", 0));
+        assert!(comp_lanes(&AdrCue::default(), 120, 254).is_empty());
+
+        // the playhead shows only inside the strip
+        assert_eq!(comp_playhead(&cue, 254, 2.0), Some(54));
+        assert_eq!(comp_playhead(&cue, 254, 3.0), Some(154));
+        assert_eq!(comp_playhead(&cue, 254, 1.9), None);
+        assert_eq!(comp_playhead(&cue, 254, 4.0), None); // the right edge is outside
+        assert_eq!(comp_playhead(&cue, 254, 4.1), None);
+
+        // refresh getters: seconds combos round to ids 1..11, toggles pass through
+        assert_eq!(seconds_combo_id(0.0), 1);
+        assert_eq!(seconds_combo_id(1.4), 2);
+        assert_eq!(seconds_combo_id(1.5), 3);
+        assert_eq!(seconds_combo_id(10.0), 11);
+        assert_eq!(seconds_combo_id(f64::MAX), i32::MAX);
+        let st = AdrSettings { pre_roll: 2.0, post_roll: 0.5, beeps: true, streamer: false, punch: true, cycle: false, ..Default::default() };
+        assert_eq!(
+            settings_forward(&st),
+            SettingsForward { pre_roll_id: 3, post_roll_id: 2, beeps: true, streamer: false, punch: true, cycle: false }
+        );
     }
 }

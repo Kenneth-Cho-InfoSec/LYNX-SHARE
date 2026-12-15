@@ -6,6 +6,15 @@ license.workspace = true
 
 [dependencies]
 lynx-core = { workspace = true }
+lynx-core-d = { workspace = true }
+lynx-core-g = { workspace = true }
 lynx-core-h = { workspace = true }
+lynx-core-i = { workspace = true }
+lynx-core-j = { workspace = true }
+lynx-dsp-b = { workspace = true }
+lynx-dsp-c = { workspace = true }
+lynx-dsp-f = { workspace = true }
+lynx-editors = { workspace = true }
 lynx-engine = { workspace = true }
+lynx-engine-i = { workspace = true }
 lynx-effect-registry = { workspace = true }

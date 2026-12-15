@@ -1220,6 +1220,86 @@ mod tests {
         assert!(p.notes.iter().all(|n| n.key != 51));
     }
 
+    // Edge clamps of the pure helpers (MidiGenerate.cpp / NoteTools.cpp formulas)
+    #[test]
+    fn generator_edge_clamps() {
+        assert_eq!(rhythm_count(0, 0), 1);
+        assert_eq!(rhythm_count(-5, 3), 1);
+        assert_eq!(rhythm_count(8, 99), 1);
+        assert_eq!(rhythm_count(8, -1), 1);
+        assert_eq!(rhythm_hits(0, 1, 0), vec![0]);
+        assert!(rhythm_hits(8, 99, 0).len() == 8);
+
+        let o = ShapeOptions::default(); // the Up preset: levels 0..1
+        assert_eq!(shape_at(&o, -0.5), 0.0);
+        assert_eq!(shape_at(&o, 1.5), 1.0);
+        let loud = ShapeOptions { levels: [2.0; SHAPE_LEVEL_COUNT], ..Default::default() };
+        assert_eq!(shape_at(&loud, 0.37), 1.0);
+        let quiet = ShapeOptions { levels: [-1.0; SHAPE_LEVEL_COUNT], ..Default::default() };
+        assert_eq!(shape_at(&quiet, 0.37), 0.0);
+
+        for s in 0..16 {
+            assert_eq!(euclidean_hit(16, 5, 17, s), euclidean_hit(16, 5, 1, s));
+            assert_eq!(euclidean_hit(16, 5, -15, s), euclidean_hit(16, 5, 1, s));
+        }
+        assert_eq!(euclidean_hit(16, 5, 0, -1), euclidean_hit(16, 5, -1, 0));
+        assert!((0..4).all(|s| euclidean_hit(4, 99, 0, s)));
+        assert!(!euclidean_hit(0, 5, 0, 0) && !euclidean_hit(16, 0, 0, 0) && !euclidean_hit(16, -3, 0, 0));
+    }
+
+    #[test]
+    fn read_chord_bank_errors_and_limits() {
+        let mut error = String::new();
+        assert!(read_chord_bank("{}", &mut error).is_none() && error == "no chord_rulesets");
+        assert!(read_chord_bank(r#"{"chord_rulesets": }"#, &mut error).is_none() && error == "chord_rulesets is not a list");
+        assert!(read_chord_bank(r#"{"chord_rulesets": [ {"scale_cardinality": 7, "rules": [[0]] }"#, &mut error).is_none() && error == "chord_rulesets is not closed");
+        for json in [
+            r#"{"chord_rulesets": [{"scale_cardinality": 25, "rules": [[0]]}]}"#,
+            r#"{"chord_rulesets": [{"scale_cardinality": 0, "rules": [[0]]}]}"#,
+            r#"{"chord_rulesets": [{"rules": [[0]]}]}"#,
+        ] {
+            assert!(read_chord_bank(json, &mut error).is_none() && error == "no rule set with rules", "{json}");
+        }
+
+        let rules: Vec<String> = (0..17).map(|i| format!("[{i}]")).collect();
+        let json = format!(r#"{{"chord_rulesets": [{{"scale_cardinality": 7, "rules": [{}]}}]}}"#, rules.join(","));
+        let bank = read_chord_bank(&json, &mut error).unwrap();
+        assert_eq!(bank.sets[0].rules.len(), 16); // capped at 16 rules
+
+        // a rule of more than 12 notes is dropped; values clamp to -48..48 like strtol+clamp
+        let json = r#"{"chord_rulesets": [{"scale_cardinality": 7, "rules": [[0,1,2,3,4,5,6,7,8,9,10,11,12], [999, -999, 999999999999999999999999]]}]}"#;
+        let bank = read_chord_bank(json, &mut error).unwrap();
+        assert_eq!(bank.sets[0].rules, vec![vec![48, -48, 48]]);
+
+        // brackets and an escaped quote inside a string do not end the object early
+        let json = r#"{"chord_rulesets": [{"name": "a]{[\"b", "scale_cardinality": 7, "rules": [[0, 2, 4]]}]}"#;
+        let bank = read_chord_bank(json, &mut error).unwrap();
+        assert_eq!(bank.sets[0].rules, vec![vec![0, 2, 4]]);
+    }
+
+    #[test]
+    fn stack_keys_inversion_cycles_and_root_clamps() {
+        let bank = lynx_chord_bank();
+        let chord = |inversion: i32| StackChord { inversion, ..Default::default() };
+        assert_eq!(stack_keys(&chord(3), &ScaleRef::default(), bank), vec![72, 76, 79]); // a full turn up
+        assert_eq!(stack_keys(&chord(5), &ScaleRef::default(), bank), vec![79, 84, 88]);
+        assert_eq!(stack_keys(&chord(-1), &ScaleRef::default(), bank), vec![55, 60, 64]);
+        assert_eq!(stack_keys(&chord(-4), &ScaleRef::default(), bank), vec![43, 48, 52]);
+
+        // the rule index wraps (negative counts from the end of the bank's rules)
+        let at = |rule: i32| stack_keys(&StackChord { rule, ..Default::default() }, &ScaleRef::default(), bank);
+        assert_eq!(at(16), at(0));
+        assert_eq!(at(-1), at(15));
+
+        // keys clamp into 0..127 and dedupe after clamping
+        let high = StackChord { root_pitch: 200, ..Default::default() };
+        assert_eq!(stack_root(&high, &ScaleRef::default()), 127);
+        assert_eq!(stack_keys(&high, &ScaleRef::default(), bank), vec![127]);
+        let low = StackChord { root_pitch: -10, ..Default::default() };
+        assert_eq!(stack_root(&low, &ScaleRef::default()), 0);
+        assert_eq!(stack_keys(&low, &ScaleRef::default(), bank), vec![0]);
+    }
+
     fn notes_line(name: &str, notes: &Notes) -> String {
         let mut s = format!("{} {}:", name, notes.len());
         for n in notes {
@@ -1251,5 +1331,157 @@ mod tests {
         ]
         .concat();
         assert_eq!(rust, CPP);
+    }
+
+    // MidiGenerate.cpp rhythm: Split at both ends, Repetitions 1..8, Shift wraps, accents count hits.
+    #[test]
+    fn rhythm_split_accent_and_shift_edges() {
+        let c = bar(1);
+        let base = RhythmOptions { pattern: 0, ..Default::default() }; // 8 steps, 4 hits, 1/8
+        let plain = rhythm(&RhythmOptions { split: 0.0, repetitions: 1, ..base.clone() }, &c);
+        assert_eq!(plain.len(), 4);
+        let all_split = rhythm(&RhythmOptions { split: 1.0, repetitions: 1, ..base.clone() }, &c);
+        assert_eq!(all_split.len(), 8); // every hit is two notes
+        assert_eq!(rhythm(&RhythmOptions { repetitions: 0, ..base.clone() }, &c), plain);
+        assert_eq!(rhythm(&RhythmOptions { repetitions: 99, ..base.clone() }, &c), rhythm(&RhythmOptions { repetitions: 8, ..base.clone() }, &c));
+        assert_eq!(rhythm(&RhythmOptions { shift: 9, ..base.clone() }, &c), rhythm(&RhythmOptions { shift: 1, ..base.clone() }, &c));
+        assert_eq!(rhythm_count(99, 2), rhythm_count(32, 2));
+        assert_eq!(rhythm_hits(99, 2, 5), rhythm_hits(32, 2, 5));
+        // the accent counter runs over the hits: offset -1 accents the 4th of a period of 4
+        let o = RhythmOptions { pattern: 0, period: 4, offset: -1, ..Default::default() };
+        let out = rhythm(&o, &c);
+        let loud: Vec<usize> = out.iter().enumerate().filter(|(_, n)| n.velocity == 1.0).map(|(i, _)| i).collect();
+        assert_eq!(loud, vec![3]);
+    }
+
+    // MidiGenerate.cpp seed: Voices clamps, an extreme Duration still makes length 1, an empty scale none.
+    #[test]
+    fn seed_clamps_voices_duration_and_scale() {
+        let c = bar(1);
+        assert_eq!(seed(&SeedOptions { voices: 0, ..Default::default() }, &c), seed(&SeedOptions { voices: 1, ..Default::default() }, &c));
+        assert_eq!(seed(&SeedOptions { voices: 99, ..Default::default() }, &c), seed(&SeedOptions { voices: 8, ..Default::default() }, &c));
+        let tiny = SeedOptions { density: 1.0, voices: 1, min_duration: -80.0, max_duration: -80.0, ..Default::default() };
+        let out = seed(&tiny, &c);
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|n| n.length == 1));
+        let mut none = c.clone();
+        none.scale = ScaleRef { root: 0, intervals: vec![1] };
+        let narrow = SeedOptions { min_pitch: 60, max_pitch: 60, ..Default::default() };
+        assert!(seed(&narrow, &none).is_empty());
+    }
+
+    // MidiGenerate.cpp shape: a tie never starts a note, it stops at the range's end, and
+    // nearestInScale breaks a tie downwards.
+    #[test]
+    fn shape_tie_needs_a_note_and_ends_at_the_range() {
+        let o = ShapeOptions { tie: 1.0, density: 0.0, ..Default::default() };
+        assert!(shape(&o, &bar(1)).is_empty());
+        let o = ShapeOptions { tie: 1.0, ..Default::default() };
+        let mut c = bar(1);
+        c.to = 2 * PPQ + 100; // not a whole step
+        let out = shape(&o, &c);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].length, 2 * PPQ + 100);
+        // level 3/127 on 0..127 is key 3: the scale {0, 6} is 3 away on both sides, so 0 wins
+        let mut o = ShapeOptions::default();
+        o.levels = [3.0 / 127.0; SHAPE_LEVEL_COUNT];
+        o.min_pitch = 0;
+        o.max_pitch = 127;
+        let mut c = bar(1);
+        c.scale = ScaleRef { root: 0, intervals: vec![0, 6] };
+        assert_eq!(shape(&o, &c)[0].key, 0);
+    }
+
+    // MidiGenerate.cpp degreeKey / stackRoot: degrees wrap whole octaves, the tonic is steps[0],
+    // and the octave clamps into 0..127.
+    #[test]
+    fn stack_degrees_wrap_and_the_octave_clamps() {
+        let am = a_minor();
+        let root = StackChord::default();
+        let d0 = stack_root(&root, &am);
+        assert_eq!(d0, 69);
+        assert_eq!(stack_root(&StackChord { root_degree: 7, ..root.clone() }, &am), d0 + 12);
+        assert_eq!(stack_root(&StackChord { root_degree: -7, ..root.clone() }, &am), d0 - 12);
+        let shifted = ScaleRef { root: 0, intervals: vec![2, 4, 5] };
+        assert_eq!(stack_root(&root, &shifted), 62); // 12 * 5 + 0 + 2
+        assert_eq!(stack_root(&StackChord { octave: 8, ..root.clone() }, &am), 127);
+        assert_eq!(stack_root(&StackChord { octave: -3, ..root.clone() }, &am), 0);
+    }
+
+    // MidiGenerate.cpp stackKeys: duplicate scale steps collapse before the rule set is chosen,
+    // and stackChordName names an unknown set by its note count.
+    #[test]
+    fn stack_keys_dedupes_the_scale_and_names_unknown_chords() {
+        let bank = lynx_chord_bank();
+        let root = StackChord::default();
+        let dup = ScaleRef { root: 0, intervals: vec![0, 0, 4, 7] };
+        assert_eq!(stack_keys(&root, &dup, &bank), vec![60, 67, 72]);
+        let custom = ChordBank { sets: vec![RuleSet { scale_size: 7, rules: vec![vec![0, 1]] }] };
+        assert_eq!(stack_chord_name(&root, &ScaleRef::default(), &custom), "C (2)");
+        let empty = ChordBank { sets: vec![RuleSet { scale_size: 7, rules: vec![vec![]] }] };
+        assert_eq!(stack_chord_name(&root, &ScaleRef::default(), &empty), "");
+    }
+
+    // MidiGenerate.cpp readChordBank: strtol's prefixes, adjacent numbers, a missing value and
+    // an unterminated string.
+    #[test]
+    fn read_chord_bank_prefixes_and_adjacent_numbers() {
+        let mut error = String::new();
+        let json = r#"{"chord_rulesets": [{"scale_cardinality": 7abc, "rules": [[1-2+3]]}]}"#;
+        let bank = read_chord_bank(json, &mut error).unwrap();
+        assert_eq!(bank.sets[0].scale_size, 7);
+        assert_eq!(bank.sets[0].rules, vec![vec![1, -2, 3]]);
+        // no colon after the key: the next colon is "rules"": the value is not a number, so 0
+        let json = r#"{"chord_rulesets": [{"scale_cardinality" 7, "rules": [[0]]}]}"#;
+        assert!(read_chord_bank(json, &mut error).is_none() && error == "no rule set with rules");
+        for size in [1, 24] {
+            let json = format!(r#"{{"chord_rulesets": [{{"scale_cardinality": {size}, "rules": [[0]]}}]}}"#);
+            assert_eq!(read_chord_bank(&json, &mut error).unwrap().sets[0].scale_size, size);
+        }
+        let json = r#"{"chord_rulesets": [ {"name": "oops }"#;
+        assert!(read_chord_bank(json, &mut error).is_none() && error == "chord_rulesets is not closed");
+    }
+
+    // MidiGenerate.cpp stacks: an empty sequence, an empty range, and the offset / duration clamps.
+    #[test]
+    fn stacks_empty_sequence_and_offset_clamp() {
+        let bank = lynx_chord_bank();
+        let o = StacksOptions { sequence: Vec::new(), ..Default::default() };
+        assert!(stacks(&o, &bar(1), &bank).is_empty());
+        let mut c = bar(1);
+        c.to = c.from;
+        assert!(stacks(&StacksOptions::default(), &c, &bank).is_empty());
+        let o = StacksOptions { sequence: vec![StackChord { offset: 1000.0, ..Default::default() }], ..Default::default() };
+        let out = stacks(&o, &bar(1), &bank);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|n| n.start == 4 * PPQ - 1 && n.length == 1));
+        let o = StacksOptions { sequence: vec![StackChord { duration: 1000.0, ..Default::default() }], ..Default::default() };
+        let out = stacks(&o, &bar(1), &bank);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|n| n.length == 4 * PPQ)); // clamped to 64 bars, then cut at the range
+    }
+
+    // MidiGenerate.cpp writeGenerated / notesInRange: [from, to), channel, and clamped duplicates
+    // each map to their own note.
+    #[test]
+    fn write_generated_clamps_and_maps_duplicates() {
+        let mut p = Pattern::default();
+        p.notes.push(Note { start: 0, length: 4, channel: 0, key: 60, ..Default::default() });
+        let c = Context { from: 0, to: PPQ, channel: 0, ..Default::default() };
+        let made = vec![
+            Note { start: -5, length: 0, key: 60, ..Default::default() },
+            Note { start: -5, length: 0, key: 60, ..Default::default() },
+        ];
+        let indices = write_generated(&mut p, &c, &made);
+        assert_eq!(indices.len(), 2);
+        assert_ne!(indices[0], indices[1]);
+        for i in indices {
+            let n = &p.notes[i as usize];
+            assert_eq!((n.start, n.length, n.channel), (0, 1, 0));
+        }
+        assert!(notes_in_range(&p, 0, 0, 0).is_empty());
+        assert!(notes_in_range(&p, 0, PPQ, PPQ + 1).is_empty());
+        assert!(notes_in_range(&p, 1, 0, PPQ).is_empty());
+        assert_eq!(notes_in_range(&p, 0, 0, PPQ), vec![0, 1]);
     }
 }

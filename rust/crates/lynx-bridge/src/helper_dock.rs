@@ -196,6 +196,40 @@ mod tests {
         assert!(tokens("   ").is_empty());
     }
 
+    #[test]
+    fn the_first_matching_helper_flag_wins() {
+        // forArgs returns from the loop at the first match: the order of the arguments decides.
+        let id = "lynx-plugin-host";
+        assert_eq!(for_args(&["--scan-one", "--faulttest"], id), Policy::Accessory);
+        assert_eq!(for_args(&["--faulttest", "--scan-one"], id), Policy::Prohibited);
+        assert_eq!(for_args(&["--lynx-plugin-host:x", "--browser-indexer"], id), Policy::Accessory);
+        assert_eq!(for_args(&["--recoverychild", "--lynx-plugin-host:x"], id), Policy::Prohibited);
+    }
+
+    #[test]
+    fn the_sandbox_prefix_is_exact_and_id_specific() {
+        // `a.compare (0, prefix.size(), "--" + sandboxId + ":") == 0`, and only when the id is not empty.
+        let id = "lynx-plugin-host";
+        assert_eq!(for_args(&[], id), Policy::Regular);
+        assert_eq!(for_args(&["LYNX", "--lynx-plugin-host:"], id), Policy::Accessory); // an empty pipe name is still the worker form
+        assert_eq!(for_args(&["LYNX", "--lynx-plugin-hostx"], id), Policy::Regular);
+        assert_eq!(for_args(&["LYNX", "--lynx-plugin-host:x"], "lynx"), Policy::Regular);
+        assert_eq!(for_args(&["LYNX", "--other-host:x"], "other-host"), Policy::Accessory);
+        // the other helper flags do not need the sandbox id
+        assert_eq!(for_args(&["--browser-indexer"], ""), Policy::Prohibited);
+        assert_eq!(for_args(&["--apply-update"], ""), Policy::Accessory);
+    }
+
+    #[test]
+    fn quotes_join_and_escapes_stay_inside_them() {
+        assert!(tokens("").is_empty());
+        assert_eq!(tokens("ab\"c d\"e"), vec!["abc de"]); // a quoted part joins its neighbours
+        assert_eq!(tokens("\"one two\""), vec!["one two"]);
+        assert_eq!(tokens(r"C:\dir\file --x"), vec![r"C:\dir\file", "--x"]); // outside quotes a backslash is literal
+        assert_eq!(tokens("\"a\\ b\" c"), vec!["a b", "c"]); // inside quotes it escapes the space
+        assert_eq!(tokens("a\tb\nc"), vec!["a", "b", "c"]);
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn elsewhere_the_policy_is_only_reported() {

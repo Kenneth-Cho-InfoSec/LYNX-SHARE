@@ -57,6 +57,7 @@ impl<H: SandboxHost> SandboxRunner for WorkerRunner<H> {
         if !is_worker_command_line(command_line) {
             return false;
         }
+        crate::shared::trace(&format!("child: {command_line}")); // `runPluginSandboxWorker`
         self.running = true;
         loop {
             match self.pump_one() {
@@ -216,6 +217,166 @@ mod tests {
         }
     }
 
+    /// A host with no editor and no plugin: enough for the worker's message loop.
+    struct NoHost;
+
+    impl SandboxHost for NoHost {
+        type Plugin = ();
+        fn open(&mut self, _request: crate::child::OpenRequest<'_>) -> Result<(Self::Plugin, crate::child::Opened), String> {
+            Err("unused".to_owned())
+        }
+        fn capture_state(&mut self, _plugin: &Self::Plugin) -> String {
+            String::new()
+        }
+        fn set_state(&mut self, _plugin: &mut Self::Plugin, _state: &str) {}
+        fn has_editor(&self, _plugin: &Self::Plugin) -> bool {
+            false
+        }
+        fn show_editor(&mut self, _plugin: &mut Self::Plugin, _owner: i64, _dpi_aware: bool, _scale_dims: bool) {}
+        fn hide_editor(&mut self, _plugin: &mut Self::Plugin) {}
+    }
+
+    struct RecordingLink(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl MessageLink for RecordingLink {
+        fn send(&self, data: Vec<u8>) -> bool {
+            self.0.lock().unwrap().push(data);
+            true
+        }
+    }
+
+    struct NullExit;
+
+    impl crate::parent::ExitWatch for NullExit {
+        fn pid(&self) -> u32 {
+            1
+        }
+        fn try_wait(&self) -> std::io::Result<Option<i32>> {
+            Ok(None)
+        }
+        fn wait(&self) -> std::io::Result<i32> {
+            Ok(0)
+        }
+        fn kill(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A launcher whose child has (or has not) an incoming message side, or cannot start.
+    struct IncomingLauncher {
+        incoming: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Message>>>,
+        fail: bool,
+    }
+
+    impl ProcessLauncher for IncomingLauncher {
+        fn launch(&self, _spec: &crate::parent::LaunchSpec) -> std::io::Result<crate::parent::Launched> {
+            if self.fail {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "no child"));
+            }
+            Ok(crate::parent::Launched {
+                link: Box::new(RecordingLink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))),
+                exit: std::sync::Arc::new(NullExit),
+                incoming: self.incoming.lock().unwrap().take(),
+            })
+        }
+    }
+
+    #[test]
+    fn start_worker_connects_only_when_the_launch_has_an_incoming_side() {
+        // startSandboxWorker: a launched child without an incoming side has no runner, and a failed
+        // launch is the caller's error.
+        let spec = crate::parent::LaunchSpec::worker("LYNX-bridge32.exe", crate::sandbox::PLUGIN_SANDBOX_ID);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let launcher = IncomingLauncher { incoming: std::sync::Mutex::new(Some(receiver)), fail: false };
+        let mut runner = start_worker(&launcher, &spec, NoHost).unwrap().unwrap();
+        sender.send(Message::new("crash")).unwrap();
+        assert_eq!(runner.pump_one(), Some(Control::Crash));
+        drop(sender);
+        assert_eq!(runner.pump_one(), None);
+
+        let launcher = IncomingLauncher { incoming: std::sync::Mutex::new(None), fail: false };
+        assert!(start_worker(&launcher, &spec, NoHost).unwrap().is_none());
+
+        let launcher = IncomingLauncher { incoming: std::sync::Mutex::new(None), fail: true };
+        assert!(start_worker(&launcher, &spec, NoHost).is_err());
+    }
+
+    #[test]
+    fn the_worker_runs_only_its_command_line_and_stops_on_crash_or_the_closed_pipe() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runner =
+            WorkerRunner::new(Worker::new(NoHost), Box::new(RecordingLink(std::sync::Arc::clone(&sent))), receiver);
+        // not a sandbox command line: nothing is pumped
+        assert!(!runner.run("LYNX-bridge32.exe --scan-one VST a b"));
+        assert!(!runner.running);
+        assert!(sent.lock().unwrap().is_empty());
+
+        sender.send(Message::new("getState").with("slot", 0).with("seq", 1)).unwrap();
+        sender.send(Message::new("crash")).unwrap();
+        assert!(runner.run("LYNX-bridge32.exe --lynx-plugin-host:pipe"));
+        assert!(!runner.running);
+        let replies: Vec<_> = sent.lock().unwrap().iter().map(|data| Message::decode(data).unwrap()).collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].kind, "state");
+
+        // the pipe closed: the loop ends too; shutdown clears a running flag
+        drop(sender);
+        assert!(runner.run("LYNX-bridge32.exe --lynx-plugin-host:pipe"));
+        runner.running = true;
+        runner.shutdown();
+        assert!(!runner.running);
+    }
+
+    #[test]
+    fn scan_services_run_the_worker_only_for_its_command_line_and_report_a_failed_write() {
+        #[derive(Clone, Default)]
+        struct SharedRuns(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl SandboxRunner for SharedRuns {
+            fn run(&mut self, command_line: &str) -> bool {
+                self.0.lock().unwrap().push(command_line.to_owned());
+                true
+            }
+            fn shutdown(&mut self) {}
+        }
+
+        let runs = SharedRuns::default();
+        let mut services = ScanServices { host: PluginHost::new(), runner: Box::new(runs.clone()) };
+        assert!(!services.run_sandbox("LYNX-bridge32.exe --scan-one VST a b"));
+        assert!(runs.0.lock().unwrap().is_empty()); // the runner never saw it
+        assert!(services.run_sandbox("LYNX-bridge32.exe --lynx-plugin-host:pipe"));
+        assert_eq!(runs.0.lock().unwrap().len(), 1);
+        // the scan's answer cannot be written: the C++ scanOneFile's output file fails
+        assert!(!services.scan("VST", "C:\\x.dll", "/nonexistent-lynx-dir/out.xml"));
+    }
+
+    #[test]
+    fn shutdown_without_initialise_still_ends_the_services() {
+        // Bridge32Application::shutdown runs shutdownPluginSandboxWorker whatever initialise did, and
+        // the machine's Terminate(0) gives the bridge's code.
+        #[derive(Default)]
+        struct CountingServices(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl BridgeServices for CountingServices {
+            fn scan(&mut self, _format: &str, _file: &str, _result: &str) -> bool {
+                false
+            }
+            fn run_sandbox(&mut self, _command_line: &str) -> bool {
+                false
+            }
+            fn shutdown(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = BridgeApplication::new("LYNX-bridge32.exe", Box::new(CountingServices(std::sync::Arc::clone(&count))));
+        assert_eq!(app.exit_code, None);
+        assert_eq!(app.system_requested_quit(), None);
+        assert_eq!(app.shutdown(), 0);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(more_than_one_instance_allowed()); // several bridges may run
+    }
+
     #[test]
     fn initialise_runs_once_and_shutdown_ends_the_worker() {
         let services = FakeServices { sandbox_ok: true, ..Default::default() };
@@ -274,32 +435,7 @@ mod tests {
 
     #[test]
     fn a_worker_runner_pumps_the_child_loop() {
-        // a fake host with no editor; the worker gets one `getState` for a slot that never opened
-        struct NoHost;
-        impl SandboxHost for NoHost {
-            type Plugin = ();
-            fn open(&mut self, _request: crate::child::OpenRequest<'_>) -> Result<(Self::Plugin, crate::child::Opened), String> {
-                Err("unused".to_owned())
-            }
-            fn capture_state(&mut self, _plugin: &Self::Plugin) -> String {
-                String::new()
-            }
-            fn set_state(&mut self, _plugin: &mut Self::Plugin, _state: &str) {}
-            fn has_editor(&self, _plugin: &Self::Plugin) -> bool {
-                false
-            }
-            fn show_editor(&mut self, _plugin: &mut Self::Plugin, _owner: i64, _dpi_aware: bool, _scale_dims: bool) {}
-            fn hide_editor(&mut self, _plugin: &mut Self::Plugin) {}
-        }
-
-        struct RecordingLink(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
-        impl MessageLink for RecordingLink {
-            fn send(&self, data: Vec<u8>) -> bool {
-                self.0.lock().unwrap().push(data);
-                true
-            }
-        }
-
+        // the worker gets one `getState` for a slot that never opened
         let (sender, receiver) = std::sync::mpsc::channel();
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut runner = WorkerRunner::new(Worker::new(NoHost), Box::new(RecordingLink(std::sync::Arc::clone(&sent))), receiver);

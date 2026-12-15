@@ -30,6 +30,7 @@ pub mod diagnostics;
 pub mod effect_kinds;
 pub mod project_file;
 pub mod project_safety;
+pub mod rack;
 pub mod remote_control;
 pub mod runtime;
 pub mod test_flags;

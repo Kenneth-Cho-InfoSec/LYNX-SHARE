@@ -28,7 +28,12 @@ impl CodecDecoder {
         if let Some(d) = lynx_engine_e::sample_library::decode_by_extension(path, bytes) {
             return Some(d);
         }
-        // signature dispatch: FLAC, MP3, Ogg Vorbis, WavPack (lynx-codecs)
+        // signature dispatch: WAV/AIFF (engine-e), then FLAC, MP3, Ogg Vorbis, WavPack (lynx-codecs)
+        if let Some(d) =
+            lynx_engine_e::sample_library::decode_wav(bytes).or_else(|| lynx_engine_e::sample_library::decode_aiff(bytes))
+        {
+            return Some(d);
+        }
         let d = lynx_codecs::audio::decode(bytes)?;
         let mut channels = d.channels.into_iter();
         let left = channels.next()?;
@@ -80,8 +85,8 @@ mod tests {
         out.extend_from_slice(b"data");
         out.extend_from_slice(&(frames as u32 * 4).to_le_bytes());
         for i in 0..frames {
-            out.extend_from_slice(&((i * 100) as i16).to_le_bytes());
-            out.extend_from_slice(&((-(i as i16) * 100)).to_le_bytes());
+            out.extend_from_slice(&(((i as i32) * 100) as i16).to_le_bytes());
+            out.extend_from_slice(&((-(i as i32) * 100) as i16).to_le_bytes());
         }
         out
     }

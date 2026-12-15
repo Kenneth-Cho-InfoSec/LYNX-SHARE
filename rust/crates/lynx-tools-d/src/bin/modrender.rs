@@ -7,27 +7,37 @@
 
 use lynx_xmp::{Context, XMP_INTERP_LINEAR, XMP_INTERP_NEAREST, XMP_INTERP_SPLINE, XMP_PLAYER_INTERP, XMP_PLAYER_MIX};
 
-/// C `atoi`: leading whitespace/sign/digits prefix, 0 when there is none.
-/// Saturates at the i32 bounds instead of overflowing (the C++ result there
-/// is the implementation's `strtol` clamp feeding an `int`).
+/// C `atoi`: leading whitespace/sign/digits prefix, 0 when there is none, wrapping (int)strtol semantics.
 fn atoi(s: &str) -> i32 {
     let b = s.trim_start().as_bytes();
-    let (sign, rest) = match b.first() {
-        Some(b'-') => (-1i64, &b[1..]),
-        Some(b'+') => (1, &b[1..]),
-        _ => (1, b),
+    let (neg, rest) = match b.first() {
+        Some(b'-') => (true, &b[1..]),
+        Some(b'+') => (false, &b[1..]),
+        _ => (false, b),
     };
-    let mut v: i64 = 0;
+    let mut mag: u64 = 0;
     let mut any = false;
+    let mut overflow = false;
     for &c in rest {
         if c.is_ascii_digit() {
-            v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
             any = true;
+            match mag.checked_mul(10).and_then(|m| m.checked_add((c - b'0') as u64)) {
+                Some(m) => mag = m,
+                None => overflow = true,
+            }
         } else {
             break;
         }
     }
-    if any { (sign * v).clamp(i32::MIN as i64, i32::MAX as i64) as i32 } else { 0 }
+    if !any {
+        return 0;
+    }
+    // C atoi is (int)strtol: strtol clamps to LONG_MIN/LONG_MAX, the cast wraps modulo 2^32.
+    let limit: u64 = if neg { 1 << 63 } else { i64::MAX as u64 };
+    if overflow || mag > limit {
+        return if neg { 0 } else { -1 };
+    }
+    if neg { (mag as i64).wrapping_neg() as i32 } else { mag as i32 }
 }
 
 fn main() {

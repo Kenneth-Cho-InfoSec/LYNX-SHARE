@@ -7,7 +7,7 @@
 //! Rust port uses the reference MDCT rather than stb's hand-unrolled one).
 
 use lynx_codecs_b::{
-    PushDecoder, PushInfo, comment, convert_short_interleaved, decode, decode_from,
+    PushDecoder, PushInfo, StbError, comment, convert_short_interleaved, decode, decode_from,
     decode_memory_short, find_seek_page, float_to_short, is_ogg_stream, is_ogg_wav,
 };
 
@@ -1150,4 +1150,476 @@ fn pull_is_first_link_only_unlike_chained_decode() {
     assert_eq!(p.stream_length_in_samples(), 11_025);
     assert_eq!(p.get_samples_float(2, usize::MAX), decode(OGG).expect("decodes").data);
     assert!(whole.data[0].len() > 11_025);
+}
+
+/// stb `stb_vorbis_get_info`: `max_frame_size = blocksize_1 >> 1`, read
+/// straight out of each fixture's id-header blocksize byte (packet byte
+/// 28: low nibble log2(blocksize0), high nibble log2(blocksize1)).
+fn fixture_max_frame_size(bytes: &[u8]) -> usize {
+    let at = bytes
+        .windows(7)
+        .position(|w| w == b"\x01vorbis")
+        .expect("id header");
+    let x = bytes[at + 28];
+    (1usize << (x >> 4)) >> 1
+}
+
+#[test]
+fn info_max_frame_size_matches_stb_get_info() {
+    use lynx_codecs_b::PullDecoder;
+    for bytes in [OGG, MONO, LONG, FLOOR0] {
+        let want = fixture_max_frame_size(bytes);
+        assert_eq!(want, 512);
+        let mut dec = PushDecoder::new();
+        dec.push(bytes);
+        dec.finish();
+        let _ = dec.drain_frames();
+        assert_eq!(dec.info().expect("info").max_frame_size, want);
+        let pull = PullDecoder::open_memory(bytes).expect("opens");
+        assert_eq!(pull.info().max_frame_size, want);
+    }
+    // Before any header parses, push mode has no info (and no offset).
+    let dec = PushDecoder::new();
+    assert!(dec.info().is_none());
+    assert_eq!(dec.sample_offset(), None);
+}
+
+#[test]
+fn push_sample_offset_tracks_delivered_samples() {
+    // stb_vorbis_get_sample_offset: invalid until the first audio frame,
+    // then the position of the next sample to be delivered.
+    let mut dec = PushDecoder::new();
+    dec.push(OGG);
+    dec.finish();
+    assert_eq!(dec.sample_offset(), None);
+    let mut delivered = 0u64;
+    let mut first = true;
+    loop {
+        let (_, frame) = dec.decode_frame();
+        let Some(f) = frame else { break };
+        if first {
+            first = false;
+            assert_eq!(f.samples(), 0, "first pushdata frame is empty");
+            assert_eq!(dec.sample_offset(), Some(0));
+        }
+        delivered += f.samples() as u64;
+        assert_eq!(dec.sample_offset(), Some(delivered as i64));
+    }
+    let whole = decode(OGG).expect("decodes");
+    assert_eq!(delivered, whole.data[0].len() as u64);
+    assert_eq!(dec.sample_offset(), Some(11_025));
+}
+
+#[test]
+fn push_sample_offset_is_invalid_after_flush_until_resync() {
+    // Split on a page boundary (id / comment+setup / first audio page)
+    // so the first push holds complete pages with real audio frames.
+    let ps = pages(LONG);
+    assert!(ps.len() > 3);
+    let head = assemble(&ps[..3]);
+    let tail = assemble(&ps[3..]);
+    let mut dec = PushDecoder::new();
+    dec.push(&head);
+    let mut delivered = 0u64;
+    for f in dec.drain_frames() {
+        delivered += f.samples() as u64;
+    }
+    assert!(delivered > 0);
+    assert_eq!(dec.sample_offset(), Some(delivered as i64));
+
+    dec.flush();
+    assert_eq!(dec.sample_offset(), None);
+    dec.push(&tail);
+    dec.finish();
+    let frames = dec.drain_frames();
+    assert!(!frames.is_empty());
+    assert_eq!(frames[0].samples(), 0, "first frame after flush");
+    let after: u64 = frames.iter().map(|f| f.samples() as u64).sum();
+    assert!(after > 0);
+    assert_eq!(dec.sample_offset(), Some(after as i64));
+}
+
+#[test]
+fn push_sample_offset_restarts_at_a_chained_link() {
+    let mut ps = pages(OGG);
+    ps.extend(pages(OGG));
+    let mut dec = PushDecoder::new();
+    dec.push(&assemble(&ps));
+    dec.finish();
+    let mut link_delivered = 0u64;
+    let mut total = 0u64;
+    loop {
+        let (_, frame) = dec.decode_frame();
+        let Some(f) = frame else { break };
+        // The second link's setup resets the decoder's count; its first
+        // (empty) frame is where the reset becomes observable.
+        if f.samples() == 0 && dec.sample_offset() == Some(0) && total > 0 {
+            link_delivered = 0;
+        }
+        link_delivered += f.samples() as u64;
+        total += f.samples() as u64;
+        assert_eq!(dec.sample_offset(), Some(link_delivered as i64));
+    }
+    assert_eq!(total, 22_050);
+    assert_eq!(dec.sample_offset(), Some(11_025));
+}
+
+#[test]
+fn stb_error_codes_match_c_enum() {
+    // enum STBVorbisError in third_party/stb_vorbis/stb_vorbis.c.
+    let cases: [(StbError, i32); 21] = [
+        (StbError::NoError, 0),
+        (StbError::NeedMoreData, 1),
+        (StbError::InvalidApiMixing, 2),
+        (StbError::OutOfMem, 3),
+        (StbError::FeatureNotSupported, 4),
+        (StbError::TooManyChannels, 5),
+        (StbError::FileOpenFailure, 6),
+        (StbError::SeekWithoutLength, 7),
+        (StbError::UnexpectedEof, 10),
+        (StbError::SeekInvalid, 11),
+        (StbError::InvalidSetup, 20),
+        (StbError::InvalidStream, 21),
+        (StbError::MissingCapturePattern, 30),
+        (StbError::InvalidStreamStructureVersion, 31),
+        (StbError::ContinuedPacketFlagInvalid, 32),
+        (StbError::IncorrectStreamSerialNumber, 33),
+        (StbError::InvalidFirstPage, 34),
+        (StbError::BadPacketType, 35),
+        (StbError::CantFindLastPage, 36),
+        (StbError::SeekFailed, 37),
+        (StbError::OggSkeletonNotSupported, 38),
+    ];
+    for (e, code) in cases {
+        assert_eq!(e.code(), code, "{e:?}");
+    }
+    assert_eq!(StbError::default(), StbError::NoError);
+}
+
+/// Copy of `OGG` with one byte of the id-header packet changed (CRC fixed).
+fn with_id_byte(packet_offset: usize, value: u8) -> Vec<u8> {
+    let (start, len) = page_ranges(OGG)[0];
+    let body = 27 + OGG[start + 26] as usize;
+    let mut data = OGG.to_vec();
+    data[start + body + packet_offset] = value;
+    let mut page = data[start..start + len].to_vec();
+    set_page_crc(&mut page);
+    data[start..start + len].copy_from_slice(&page);
+    data
+}
+
+#[test]
+fn pull_try_open_reports_stb_header_errors() {
+    use lynx_codecs_b::PullDecoder;
+    let err = |bytes: &[u8]| match PullDecoder::try_open_memory(bytes) {
+        Ok(_) => panic!("expected open failure"),
+        Err(e) => e,
+    };
+    assert_eq!(err(b""), StbError::UnexpectedEof);
+    assert_eq!(err(&OGG[..40]), StbError::UnexpectedEof);
+    assert_eq!(err(b"RIFF....WAVE"), StbError::UnexpectedEof);
+    // stb start_decoder id-packet failures.
+    assert_eq!(err(&with_id_byte(11, 0)), StbError::InvalidFirstPage); // channels = 0
+    assert_eq!(err(&with_id_byte(11, 17)), StbError::TooManyChannels); // > STB_VORBIS_MAX_CHANNELS
+    assert_eq!(err(&with_id_byte(28, 0)), StbError::InvalidSetup); // blocksize logs 0/0
+    assert_eq!(err(&with_id_byte(29, 0)), StbError::InvalidFirstPage); // framing bit clear
+    assert_eq!(err(&with_id_byte(0, 2)), StbError::InvalidFirstPage); // packet type != 1
+}
+
+#[test]
+fn pull_try_open_reports_comment_and_setup_errors() {
+    use lynx_codecs_b::PullDecoder;
+    let ranges = page_ranges(OGG);
+    let first = &OGG[ranges[0].0..ranges[0].0 + ranges[0].1];
+    let second = &OGG[ranges[1].0..ranges[1].0 + ranges[1].1];
+    let audio = &OGG[ranges[2].0..ranges[2].0 + ranges[2].1];
+    let packets = page_packets(second);
+    assert_eq!(packets.len(), 2, "comment + setup");
+
+    let rebuild = |comment: &[u8], setup: &[u8]| {
+        let mut out = first.to_vec();
+        out.extend_from_slice(&build_page(second, 1, 0, &lacing_for(comment.len()), comment));
+        out.extend_from_slice(&build_page(second, 2, 0, &lacing_for(setup.len()), setup));
+        let mut a = audio.to_vec();
+        a[18..22].copy_from_slice(&3u32.to_le_bytes());
+        set_page_crc(&mut a);
+        out.extend_from_slice(&a);
+        out
+    };
+
+    // Comment framing bit cleared -> VORBIS_invalid_setup in stb.
+    let mut bad_comment = packets[0].clone();
+    let last = bad_comment.len() - 1;
+    bad_comment[last] &= !1;
+    let err = match PullDecoder::try_open_memory(&rebuild(&bad_comment, &packets[1])) {
+        Ok(_) => panic!("expected open failure"),
+        Err(e) => e,
+    };
+    assert_eq!(err, StbError::InvalidSetup);
+
+    // Setup packet type byte wrong -> VORBIS_invalid_setup in stb.
+    let mut bad_setup = packets[1].clone();
+    bad_setup[0] = 4;
+    let err = match PullDecoder::try_open_memory(&rebuild(&packets[0], &bad_setup)) {
+        Ok(_) => panic!("expected open failure"),
+        Err(e) => e,
+    };
+    assert_eq!(err, StbError::InvalidSetup);
+}
+
+#[test]
+fn push_get_error_reports_and_clears() {
+    // Good stream: no error.
+    let mut dec = PushDecoder::new();
+    dec.push(OGG);
+    dec.finish();
+    let _ = dec.drain_frames();
+    assert_eq!(dec.get_error(), StbError::NoError);
+
+    // 17-channel id header: stb sets VORBIS_too_many_channels.
+    let mut dec = PushDecoder::new();
+    dec.push(&with_id_byte(11, 17));
+    dec.finish();
+    let _ = dec.drain_frames();
+    assert!(dec.is_done());
+    assert_eq!(dec.get_error(), StbError::TooManyChannels);
+    assert_eq!(dec.get_error(), StbError::NoError, "get_error clears");
+}
+
+#[test]
+fn pull_seek_past_end_sets_seek_invalid_and_clears() {
+    use lynx_codecs_b::PullDecoder;
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    assert_eq!(p.get_error(), StbError::NoError);
+    assert!(!p.seek(11_026));
+    assert_eq!(p.get_error(), StbError::SeekInvalid);
+    assert_eq!(p.get_error(), StbError::NoError, "get_error clears");
+    assert!(!p.seek_frame(11_025));
+    assert_eq!(p.get_error(), StbError::SeekInvalid);
+    assert!(p.seek(0));
+    assert_eq!(p.get_error(), StbError::NoError);
+}
+
+#[test]
+fn pack_comment_reproduces_fixture_packet_except_vendor() {
+    // _vorbis_pack_comment (libvorbis info.c): the packed packet is
+    // byte-identical to the encoder's packet except the vendor field,
+    // which encode always replaces with ENCODE_VENDOR_STRING.
+    use lynx_codecs_b::comment::{ENCODE_VENDOR_STRING, parse};
+    for bytes in [OGG, MONO, FLOOR0] {
+        let ranges = page_ranges(bytes);
+        let page = &bytes[ranges[1].0..ranges[1].0 + ranges[1].1];
+        let raw = &page_packets(page)[0]; // the comment packet
+        assert_eq!(raw[0], 3);
+        let raw_vlen = u32::from_le_bytes(raw[7..11].try_into().unwrap()) as usize;
+
+        let parsed = comment(bytes).expect("fixture comment");
+        let packed = parsed.pack();
+        assert_eq!(packed[0], 3);
+        assert_eq!(&packed[1..7], b"vorbis");
+        let packed_vlen = u32::from_le_bytes(packed[7..11].try_into().unwrap()) as usize;
+        assert_eq!(&packed[11..11 + packed_vlen], ENCODE_VENDOR_STRING);
+        // Everything after the vendor (count, comments, framing) matches
+        // the fixture packet byte for byte.
+        assert_eq!(&packed[11 + packed_vlen..], &raw[11 + raw_vlen..]);
+        // And the packed packet parses back to the same comments.
+        let back = parse(&packed).expect("packed packet parses");
+        assert_eq!(back.comments, parsed.comments);
+        assert_eq!(back.vendor, ENCODE_VENDOR_STRING);
+    }
+}
+
+/// Byte offset just past each packet's last segment, derived here from
+/// the page/segment layout alone (stb pull's stream pointer sits there
+/// after reading a packet).
+fn packet_end_offsets(bytes: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (start, _len) in page_ranges(bytes) {
+        let seg_count = bytes[start + 26] as usize;
+        let body_start = start + 27 + seg_count;
+        let mut pos = body_start;
+        for &l in &bytes[start + 27..body_start] {
+            pos += l as usize;
+            if l < 255 {
+                out.push(pos);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn pull_file_offset_tracks_stb_stream_position() {
+    use lynx_codecs_b::PullDecoder;
+    let ends = packet_end_offsets(OGG);
+    // ends[0..3] are the id/comment/setup packets; pull stores frames for
+    // audio packets 1.. (packet 0 is pumped empty at open, as stb does).
+    let audio = &ends[3..];
+    assert!(audio.len() > 10);
+    assert_eq!(*audio.last().unwrap(), OGG.len());
+
+    let mut p = PullDecoder::open_memory(OGG).expect("opens");
+    assert_eq!(p.file_offset(), audio[0], "first pumped audio packet");
+
+    // Frame-by-frame: offset sits just past that frame's packet.
+    let mut sizes = Vec::new();
+    let mut i = 0usize;
+    while let Some(f) = p.get_frame_float() {
+        sizes.push(f.samples() as u64);
+        assert_eq!(p.file_offset(), audio[i + 1], "frame {i}");
+        i += 1;
+    }
+    assert_eq!(i + 1, audio.len());
+    assert_eq!(p.file_offset(), OGG.len());
+
+    let starts: Vec<u64> = sizes
+        .iter()
+        .scan(0u64, |acc, &s| {
+            let at = *acc;
+            *acc += s;
+            Some(at)
+        })
+        .collect();
+    let total: u64 = sizes.iter().sum();
+    assert_eq!(total, 11_025);
+
+    // seek_frame leaves the offset past the pumped previous packet.
+    assert!(p.seek_frame(0));
+    assert_eq!(p.file_offset(), audio[0]);
+    assert!(p.seek_frame(starts[5]));
+    assert_eq!(p.file_offset(), audio[5]);
+    // seek reads the landed frame through.
+    assert!(p.seek(starts[5]));
+    assert_eq!(p.file_offset(), audio[6]);
+    assert!(p.seek(0));
+    assert_eq!(p.file_offset(), audio[1]);
+    // Partial samples read: offset past the frame being consumed.
+    let _ = p.get_samples_float(2, 10);
+    assert_eq!(p.file_offset(), audio[1]);
+    // Past the end: positioned at the last packet's end.
+    assert!(p.seek(total));
+    assert_eq!(p.file_offset(), OGG.len());
+    assert!(!p.seek(total + 1));
+    assert_eq!(p.file_offset(), OGG.len());
+}
+
+#[test]
+fn pull_file_offset_is_section_relative() {
+    use lynx_codecs_b::PullDecoder;
+    let audio = &packet_end_offsets(OGG)[3..];
+    let mut buf = vec![0xABu8; 100];
+    buf.extend_from_slice(OGG);
+    let mut p = PullDecoder::open_section(&buf, 100, OGG.len()).expect("opens");
+    assert_eq!(p.file_offset(), audio[0]);
+    while p.get_frame_float().is_some() {}
+    assert_eq!(p.file_offset(), OGG.len(), "section-relative, not +100");
+}
+
+#[test]
+fn info_temp_memory_required_matches_stb_formula_on_fixtures() {
+    use lynx_codecs_b::PullDecoder;
+    // Every fixture has blocksize_1 = 1024 (id byte 0xa9), so stb's
+    // imdct_mem = 1024 * sizeof(float) / 2 = 2048; the classify branch
+    // (channels * (ptr + max_part_read*ptr)) stays far below that for
+    // these setups, as the unit test in vorbis.rs pins the formula.
+    for bytes in [OGG, MONO, LONG, FLOOR0] {
+        let pull = PullDecoder::open_memory(bytes).expect("opens");
+        assert_eq!(pull.info().temp_memory_required, 2048);
+        let mut dec = PushDecoder::new();
+        dec.push(bytes);
+        dec.finish();
+        let _ = dec.drain_frames();
+        assert_eq!(dec.info().expect("info").temp_memory_required, 2048);
+    }
+}
+
+#[test]
+fn open_pushdata_consumes_through_setup_packet() {
+    // stb_vorbis_open_pushdata: *data_used = f->stream - data after
+    // start_decoder, i.e. just past the setup packet (packet index 2).
+    let setup_end = packet_end_offsets(OGG)[2];
+    let (mut dec, consumed) = PushDecoder::open_pushdata(OGG).expect("opens");
+    assert_eq!(consumed, setup_end);
+    assert!(dec.info().is_some());
+    // The rest of the block was buffered by the open: frames decode to
+    // the whole-buffer result, first frame empty as stb pushdata does.
+    dec.finish();
+    let frames = dec.drain_frames();
+    assert_eq!(frames[0].samples(), 0);
+    let mut data: Vec<Vec<f32>> = vec![Vec::new(), Vec::new()];
+    for f in &frames {
+        for (c, ch) in f.data.iter().enumerate() {
+            data[c].extend_from_slice(ch);
+        }
+    }
+    assert_eq!(data, decode(OGG).expect("decodes").data);
+}
+
+#[test]
+fn open_pushdata_truncated_block_needs_more_data() {
+    let err = |bytes: &[u8]| match PushDecoder::open_pushdata(bytes) {
+        Ok(_) => panic!("expected open failure"),
+        Err(e) => e,
+    };
+    let setup_end = packet_end_offsets(OGG)[2];
+    for cut in [0usize, 40, 58, 162, setup_end - 1] {
+        assert_eq!(err(&OGG[..cut]), StbError::NeedMoreData, "cut {cut}");
+    }
+    // No Ogg page at all: stb's push scan waits for more input too.
+    assert_eq!(err(b"hello, no ogg here"), StbError::NeedMoreData);
+    // Exactly through the setup packet's page: opens.
+    let (dec, consumed) = PushDecoder::open_pushdata(&OGG[..setup_end]).expect("opens");
+    assert_eq!(consumed, setup_end);
+    assert!(dec.info().is_some());
+}
+
+#[test]
+fn open_pushdata_invalid_headers_report_stb_errors() {
+    let err = |bytes: &[u8]| match PushDecoder::open_pushdata(bytes) {
+        Ok(_) => panic!("expected open failure"),
+        Err(e) => e,
+    };
+    assert_eq!(err(&with_id_byte(11, 0)), StbError::InvalidFirstPage);
+    assert_eq!(err(&with_id_byte(11, 17)), StbError::TooManyChannels);
+    assert_eq!(err(&with_id_byte(28, 0)), StbError::InvalidSetup);
+    assert_eq!(err(&with_id_byte(29, 0)), StbError::InvalidFirstPage);
+    assert_eq!(err(&with_id_byte(0, 2)), StbError::InvalidFirstPage);
+    // A channel-count mutant desyncs the 2-channel setup packet's
+    // per-channel mapping parse: InvalidSetup, as stb would report.
+    assert_eq!(err(&with_id_byte(11, 3)), StbError::InvalidSetup);
+}
+
+#[test]
+fn pack_id_header_reproduces_fixture_packets() {
+    // _vorbis_pack_info (libvorbis info.c): repacking each fixture's
+    // parsed id-header fields must reproduce its id packet byte for byte.
+    use lynx_codecs_b::IdHeader;
+    for bytes in [OGG, MONO, LONG, FLOOR0] {
+        let (start, len) = page_ranges(bytes)[0];
+        let page = &bytes[start..start + len];
+        let raw = &page_packets(page)[0];
+        assert_eq!(raw.len(), 30);
+        let u32at = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        let i32at = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        let h = IdHeader {
+            channels: raw[11],
+            sample_rate: u32at(12),
+            bitrate_upper: i32at(16),
+            bitrate_nominal: i32at(20),
+            bitrate_lower: i32at(24),
+            blocksize0: 1 << (raw[28] & 15),
+            blocksize1: 1 << (raw[28] >> 4),
+        };
+        assert_eq!(h.pack().unwrap(), raw.to_vec());
+    }
+}
+
+#[test]
+fn push_file_offset_is_zero_like_stb() {
+    let mut dec = PushDecoder::new();
+    assert_eq!(dec.file_offset(), 0);
+    dec.push(OGG);
+    dec.finish();
+    let _ = dec.drain_frames();
+    assert_eq!(dec.file_offset(), 0);
 }

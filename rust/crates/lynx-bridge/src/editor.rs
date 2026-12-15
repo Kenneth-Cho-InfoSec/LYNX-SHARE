@@ -121,6 +121,73 @@ impl EditorWidget {
     }
 }
 
+/// How often the macOS follow poll runs (`followLynx.startTimer (250)`: 4× a second).
+pub const MAC_FOLLOW_POLL_MS: i32 = 250;
+
+/// One on-screen window as the macOS follow poll reads it (`CGWindowListCopyWindowInfo` entries):
+/// owner pid, layer and window number; a key the entry lacks reads as -1, as the C++ `get` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacWindowInfo {
+    pub owner_pid: i64,
+    pub layer: i64,
+    pub number: i64,
+}
+
+/// `lynxFrontWindow()` (`engine/SandboxWorker.cpp`): the window number of LYNX's frontmost normal
+/// window (front to back: the parent's pid, layer 0); 0 when there is none. A matching window
+/// numbered 0 does not stop the search, as the C++ loop's `number == 0` condition does not.
+pub fn lynx_front_window(windows: &[MacWindowInfo], parent_pid: i64) -> i64 {
+    let mut number: i64 = 0;
+    for window in windows {
+        if number != 0 {
+            break;
+        }
+        if window.owner_pid == parent_pid && window.layer == 0 {
+            number = window.number;
+        }
+    }
+    number
+}
+
+/// What one macOS follow-poll tick decides (`SandboxWindow::followLynx`): float above everything
+/// while LYNX or this child is the active app, drop to a normal window behind the other app
+/// otherwise — just above LYNX's front window, so macOS does not leave it below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacFollowDecision {
+    /// Already in the right state: the poll does nothing.
+    Unchanged,
+    /// `setAlwaysOnTop (true)`.
+    Float,
+    /// `setAlwaysOnTop (false)`, with no window to order above.
+    Normal,
+    /// `setAlwaysOnTop (false)` then `orderWindow: NSWindowAbove` relative to this LYNX window.
+    NormalAbove(i64),
+}
+
+/// One follow-poll decision from the poll's inputs: the frontmost app's pid, LYNX's and this
+/// child's pids, the window's current always-on-top state, LYNX's front window (0: none) and
+/// whether this window has a native handle yet.
+pub fn mac_follow_decision(
+    frontmost_pid: i32,
+    parent_pid: i32,
+    own_pid: i32,
+    always_on_top: bool,
+    lynx_front_window: i64,
+    has_window_handle: bool,
+) -> MacFollowDecision {
+    let active = frontmost_pid == parent_pid || frontmost_pid == own_pid;
+    if active == always_on_top {
+        return MacFollowDecision::Unchanged;
+    }
+    if active {
+        MacFollowDecision::Float
+    } else if lynx_front_window != 0 && has_window_handle {
+        MacFollowDecision::NormalAbove(lynx_front_window)
+    } else {
+        MacFollowDecision::Normal
+    }
+}
+
 /// An in-memory [`EditorHost`] recording the calls, for tests.
 #[derive(Default)]
 pub struct FakeEditorHost {
@@ -285,6 +352,43 @@ mod tests {
         widget.show(&mut host, "Synth", (10, 10), 1, true, false);
         widget.close_button_pressed(&mut host);
         assert!(widget.created && !widget.visible);
+    }
+
+    #[test]
+    fn the_mac_follow_poll_floats_only_while_lynx_or_the_child_is_active() {
+        // SandboxWorker.cpp followLynx: active = frontmost is the parent or this child.
+        use MacFollowDecision as D;
+        assert_eq!(MAC_FOLLOW_POLL_MS, 250);
+        // LYNX (parent pid 10) frontmost, window normal: float.
+        assert_eq!(mac_follow_decision(10, 10, 20, false, 99, true), D::Float);
+        // This child (pid 20) frontmost: float too.
+        assert_eq!(mac_follow_decision(20, 10, 20, false, 99, true), D::Float);
+        // Already floating while active: nothing to do.
+        assert_eq!(mac_follow_decision(10, 10, 20, true, 99, true), D::Unchanged);
+        assert_eq!(mac_follow_decision(20, 10, 20, true, 99, true), D::Unchanged);
+        // Another app frontmost while floating: drop to normal, just above LYNX's front window.
+        assert_eq!(mac_follow_decision(30, 10, 20, true, 99, true), D::NormalAbove(99));
+        // …but with no LYNX window on screen, or no native handle yet, plain normal.
+        assert_eq!(mac_follow_decision(30, 10, 20, true, 0, true), D::Normal);
+        assert_eq!(mac_follow_decision(30, 10, 20, true, 99, false), D::Normal);
+        // Another app frontmost and already normal: nothing to do.
+        assert_eq!(mac_follow_decision(30, 10, 20, false, 99, true), D::Unchanged);
+        // No frontmost app (0) is another app for this poll.
+        assert_eq!(mac_follow_decision(0, 10, 20, true, 99, true), D::NormalAbove(99));
+    }
+
+    #[test]
+    fn lynx_front_window_is_the_parents_first_normal_window_front_to_back() {
+        // SandboxWorker.cpp lynxFrontWindow: owner == getppid() and layer == 0, first match wins;
+        // a missing key reads -1 and never matches a real parent pid or layer 0.
+        let w = |owner_pid, layer, number| MacWindowInfo { owner_pid, layer, number };
+        assert_eq!(lynx_front_window(&[], 10), 0);
+        assert_eq!(lynx_front_window(&[w(10, 0, 7), w(10, 0, 9)], 10), 7);
+        assert_eq!(lynx_front_window(&[w(20, 0, 7), w(10, 1, 8), w(10, 0, 9)], 10), 9);
+        assert_eq!(lynx_front_window(&[w(-1, -1, -1), w(10, 0, 3)], 10), 3);
+        // a match numbered 0 does not stop the search (the C++ loop condition)
+        assert_eq!(lynx_front_window(&[w(10, 0, 0), w(10, 0, 5)], 10), 5);
+        assert_eq!(lynx_front_window(&[w(20, 0, 7)], 10), 0);
     }
 
     #[test]

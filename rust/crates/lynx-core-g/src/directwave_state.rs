@@ -1662,4 +1662,165 @@ mod tests {
         let high = drag_zone(&base, ZoneHandle::HighCorner, -30, 50, false);
         assert_eq!((high.high_key, high.high_vel), (50, 127));
     }
+
+    #[test]
+    fn drag_zone_clamps_at_the_edges() {
+        let base = Zone { root: 60, low_key: 50, high_key: 70, low_vel: 20, high_vel: 100, ..Default::default() };
+        // the body stops at 0 / 127; Alt moves the root by what the keys could move
+        let moved = drag_zone(&base, ZoneHandle::Body, -100, -100, false);
+        assert_eq!((moved.low_key, moved.high_key, moved.low_vel, moved.high_vel, moved.root), (0, 20, 0, 80, 60));
+        let moved = drag_zone(&base, ZoneHandle::Body, -100, 0, true);
+        assert_eq!((moved.low_key, moved.high_key, moved.root), (0, 20, 10));
+        let moved = drag_zone(&base, ZoneHandle::Body, 100, 100, true);
+        assert_eq!((moved.low_key, moved.high_key, moved.low_vel, moved.high_vel, moved.root), (107, 127, 47, 127, 117));
+        // a corner never crosses the other edge
+        let low = drag_zone(&base, ZoneHandle::LowCorner, 100, 100, false);
+        assert_eq!((low.low_key, low.low_vel), (70, 100));
+        let high = drag_zone(&base, ZoneHandle::HighCorner, -100, -100, false);
+        assert_eq!((high.high_key, high.high_vel), (50, 20));
+    }
+
+    #[test]
+    fn wav_info_and_zone_names_edges() {
+        assert!(read_wav_info(b"").is_none());
+        assert!(read_wav_info(b"RIFF\0\0\0\0WAVX").is_none());
+        let mut riff = b"RIFF\0\0\0\0WAVE".to_vec();
+        // no smpl / inst chunk: the defaults
+        assert_eq!(read_wav_info(&riff), Some(WavInfo::default()));
+        // an inst chunk, after an odd-sized junk chunk
+        riff.extend_from_slice(b"junk");
+        riff.extend_from_slice(&3u32.to_le_bytes());
+        riff.extend_from_slice(&[1, 2, 3, 0]); // odd size: one pad byte
+        riff.extend_from_slice(b"inst");
+        riff.extend_from_slice(&7u32.to_le_bytes());
+        riff.extend_from_slice(&[60, 0xFB, 0, 10, 20, 30, 40]);
+        let info = read_wav_info(&riff).expect("info");
+        assert_eq!(
+            (info.root, info.fine, info.low_key, info.high_key, info.low_vel, info.high_vel, info.has_inst),
+            (60, -5, 10, 20, 30, 40, true)
+        );
+        // a smpl chunk without loops: the root only
+        let mut w = b"RIFF\0\0\0\0WAVE".to_vec();
+        let mut smpl = vec![0u8; 36];
+        smpl[12] = 64;
+        w.extend_from_slice(b"smpl");
+        w.extend_from_slice(&36u32.to_le_bytes());
+        w.extend_from_slice(&smpl);
+        let info = read_wav_info(&w).expect("info");
+        assert_eq!((info.root, info.loop_mode, info.loop_a, info.loop_b), (64, -1, 0, 0));
+
+        // names: extension and folder, a dot in the folder, and a 127-byte UTF-8 cut
+        assert_eq!(zone_name_of("C:\\a\\b.c\\kick"), "b");
+        assert_eq!(zone_name_of(".hidden"), "");
+        assert_eq!(zone_name_of("x.y.wav"), "x.y");
+        assert_eq!(zone_name_of(&"a".repeat(127)).len(), 127);
+        assert_eq!(zone_name_of(&"a".repeat(128)), "a".repeat(127));
+        let mut utf8 = "a".repeat(126);
+        utf8.push('é');
+        assert_eq!(zone_name_of(&utf8), "a".repeat(126)); // the cut stays on a char boundary
+    }
+
+    #[test]
+    fn short_zone_records_are_completed_once() {
+        let record = |id: u32, body: Vec<u8>| Node { id, body, kids: Vec::new(), container: false };
+        let zone = Node {
+            id: 3, body: Vec::new(), container: true,
+            kids: vec![
+                record(0x1F7, vec![0u8; 36]),
+                record(0x1F8, vec![1, 2]),
+                record(0x1F8, vec![0u8; 8]),
+                record(0x999, vec![1]),
+                record(0x1F4, vec![0u8; 40]),
+            ],
+        };
+        let mut doc = Doc { version: 38, top: vec![Node { id: 1, body: Vec::new(), kids: vec![zone], container: true }] };
+        assert_eq!(complete_short_zone_records(&mut doc), 2);
+        let recs = &doc.top[0].kids[0].kids;
+        assert_eq!(recs[0].body.len(), 40);
+        assert_eq!(recs[0].body[36..40], 32i32.to_le_bytes());
+        assert_eq!(recs[1].body, vec![1, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(complete_short_zone_records(&mut doc), 0);
+        // only program > zone > record is reached
+        let mut doc = Doc { version: 38, top: vec![Node { id: 1, body: Vec::new(), kids: vec![record(0x1F8, vec![1])], container: true }] };
+        assert_eq!(complete_short_zone_records(&mut doc), 0);
+    }
+
+    #[test]
+    fn fresh_slots_and_missing_programs() {
+        let mut doc = fresh_doc();
+        assert_eq!((doc.version, program_count(&doc)), (37, 128));
+        for k in 0..16 {
+            assert_eq!(slot_program(&doc, k), k);
+        }
+        assert_eq!(slot_program(&doc, 16), -1);
+        set_slot_program(&mut doc, 3, 200);
+        assert_eq!(slot_program(&doc, 3), 127);
+        set_slot_program(&mut doc, 3, -1);
+        assert_eq!(slot_program(&doc, 3), 0);
+        set_slot_program(&mut doc, 99, 5); // no such slot: nothing
+        assert_eq!(slot_program(&doc, 99), -1);
+        // no program at that index: the default, and an edit does nothing
+        assert_eq!(program(&doc, 999), Program::default());
+        let before = write_doc(&doc);
+        set_program(&mut doc, 999, &Program::default());
+        load_program(&mut doc, 999, Program::default());
+        assert_eq!(write_doc(&doc), before);
+        let empty = Doc::default();
+        assert_eq!((slot_program(&empty, 0), slot_program(&empty, 1)), (0, -1));
+    }
+
+    #[test]
+    fn new_zone_beats_from_the_rate() {
+        let z = new_zone("p", "n", 1000, 2, 1000.0, 16, 60, 10, 20);
+        assert_eq!((z.frames, z.channels, z.bits, z.root, z.low_key, z.high_key), (1000, 2, 16, 60, 10, 20));
+        assert_eq!((z.low_vel, z.high_vel, z.pan, z.gain, z.origin), (0, 127, 0.5, 1.0, -1));
+        assert_eq!(z.beats, 8); // two halves of a second -> 2 beats of 4
+        assert_eq!(new_zone("", "", 2000, 1, 1000.0, 16, 60, 0, 127).beats, 16);
+        assert_eq!(new_zone("", "", 3000, 1, 1000.0, 16, 60, 0, 127).beats, 32);
+        assert_eq!(new_zone("", "", 1, 1, 1000.0, 16, 60, 0, 127).beats, 4);
+        assert_eq!(new_zone("", "", 1000, 1, 0.0, 16, 60, 0, 127).beats, 16);
+        assert_eq!(new_zone("", "", 0, 1, 1000.0, 16, 60, 0, 127).beats, 16);
+    }
+
+    #[test]
+    fn empty_doc_files_and_missing_program() {
+        let doc = Doc { version: 38, top: Vec::new() };
+        let dwp = write_program_file(&doc, 0);
+        assert_eq!(&dwp[..4], b"DwPr");
+        assert_eq!(u32::from_le_bytes(dwp[4..8].try_into().unwrap()), 38);
+        assert!(read_program_file(&dwp).is_none()); // no program in it
+        let mut wrong = dwp.clone();
+        wrong[0] = b'X';
+        assert!(read_program_file(&wrong).is_none());
+        assert!(read_program_file(&dwp[..7]).is_none());
+        let dwb = write_bank_file(&doc);
+        assert_eq!(&dwb[..4], b"DwBk");
+        assert!(read_bank_file(&dwb).is_some());
+        assert!(read_program_file(&dwb).is_none());
+        assert!(read_bank_file(&dwp).is_none());
+        // truncated state: either a partial document or none, never a panic
+        let state = write_doc(&fresh_doc());
+        for n in [0usize, 1, 4, 12, state.len() / 2, state.len() - 1] {
+            let _ = read_doc(&state[..n]);
+        }
+    }
+
+    #[test]
+    fn copy_to_zones_targets_and_locks() {
+        let mut source = Zone::default();
+        source.fine = 9;
+        let mut target = Zone::default();
+        target.fine = 1;
+        let locked = Zone { output: 1, fine: 2, ..Default::default() };
+        let mut zones = vec![source, target, locked];
+        // out of range: nothing
+        copy_to_zones(&mut zones, 5, CopyField::FineTune, &[]);
+        assert_eq!(zones[1].fine, 1);
+        // a target list shorter than the zones: the rest are still copied, unless the zone is locked
+        copy_to_zones(&mut zones, 0, CopyField::FineTune, &[false]);
+        assert_eq!(zones[1].fine, 9);
+        assert_eq!(zones[2].fine, 2);
+        // an empty zone list is fine
+        automap(&mut [], &[]);
+    }
 }

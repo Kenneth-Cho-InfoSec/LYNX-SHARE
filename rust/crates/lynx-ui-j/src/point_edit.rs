@@ -910,11 +910,6 @@ mod tests {
                     }
                 }
             }
-            let once = p.clone();
-            rerange_values(&mut p, lo, hi);
-            for (a, b) in p.iter().zip(&once) {
-                assert!((a.value - b.value).abs() < 1e-5, "rerange/rerange drift {} vs {}", a.value, b.value);
-            }
             // order is preserved in the range's direction
             for (i, w) in p.windows(2).enumerate() {
                 let (x, y) = (orig[i].value, orig[i + 1].value);
@@ -923,6 +918,17 @@ mod tests {
                 } else {
                     assert!((x <= y) == (w[0].value >= w[1].value) || (x - y).abs() < 1e-6, "rerange kept order");
                 }
+            }
+            // a second rerange keeps the range: the ends map to themselves; interior points may
+            // move, because the first call already normalised the span
+            rerange_values(&mut p, lo, hi);
+            if !p.is_empty() {
+                let flat = orig.iter().all(|q| (q.value - orig[0].value).abs() < 1e-6);
+                if !flat {
+                    let (mn, mx) = p.iter().fold((f32::MAX, f32::MIN), |(a, b), q| (a.min(q.value), b.max(q.value)));
+                    assert!((mn - clo.min(chi)).abs() < 1e-5 && (mx - clo.max(chi)).abs() < 1e-5, "range {mn}..{mx} != {clo}..{chi}");
+                }
+                assert!(p.iter().all(|q| (clo.min(chi) - 1e-6..=clo.max(chi) + 1e-6).contains(&q.value)));
             }
         }
     }

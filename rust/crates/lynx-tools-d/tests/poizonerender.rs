@@ -169,3 +169,31 @@ fn missing_truncated_state_and_zero_length_exit_1() {
     assert_eq!(out.status.code(), Some(1));
     let _ = std::fs::remove_file(state);
 }
+
+#[test]
+fn hex_float_and_wrapping_int_args_match_decimal() {
+    // C strtod/strtol semantics: hex floats parse (0x1.8p-1 == 0.75,
+    // 0xac44 == 44100) and int overflow wraps modulo 2^32 (blk=4294967552
+    // is blk=256), exactly as the C++ tool's sscanf/atoi/atof behave.
+    let bin = Path::new(env!("CARGO_BIN_EXE_poizonerender"));
+    let state = state_file();
+    let tmp = |tag: &str| std::env::temp_dir().join(format!("poizone-{tag}-{}-{}.f32", std::process::id(), next()));
+    let run = |out: &Path, extra: &[&str]| -> i32 {
+        let mut args = vec![state.to_str().unwrap(), out.to_str().unwrap(), "2048"];
+        args.extend(extra);
+        Command::new(bin).args(&args).output().unwrap().status.code().unwrap_or(-1)
+    };
+    let (a, b, c, d, e) = (tmp("hex"), tmp("dec"), tmp("hexrate"), tmp("wrap"), tmp("blk"));
+    let note_dec = "note=0,60,0.75,1.0,0.0,0.0";
+    assert_eq!(run(&a, &["44100", "note=0,60,0x1.8p-1,1.0,0.0,0.0"]), 0);
+    assert_eq!(run(&b, &["44100", note_dec]), 0);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "hex float note");
+    assert_eq!(run(&c, &["0xac44", note_dec]), 0);
+    assert_eq!(std::fs::read(&c).unwrap(), std::fs::read(&b).unwrap(), "hex float rate");
+    assert_eq!(run(&d, &["44100", "blk=4294967552", note_dec]), 0);
+    assert_eq!(run(&e, &["44100", "blk=256", note_dec]), 0);
+    assert_eq!(std::fs::read(&d).unwrap(), std::fs::read(&e).unwrap(), "wrapping blk");
+    for p in [a, b, c, d, e, state] {
+        let _ = std::fs::remove_file(p);
+    }
+}

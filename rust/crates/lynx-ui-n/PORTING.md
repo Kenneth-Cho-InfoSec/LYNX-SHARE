@@ -4,7 +4,7 @@ Owned C++ sources: `src/ui/Time*`, `Tempo*`, `Transport*`, `Toolbar*`, `Status*`
 display files (`WideMeterPaint.h`, `DynamicsDisplays.*`, `DesignDisplays.inc`). There are no `Time*`,
 `Transport*` or `Status*` files in `src/ui`; the time display lives in `Toolbar.cpp`.
 
-`cargo test -p lynx-ui-n` is green (118 tests).
+`cargo test -p lynx-ui-n` is green (126 tests).
 
 ## Ported
 
@@ -93,7 +93,7 @@ next display / menu) and the snapshot side and scope setters. Checks from `Detai
 
 ### Toolbar gestures (`src/ui/Toolbar.cpp`)
 `toolbar_gestures`: the press / release state machines of the output monitor, the Link toggle, the key panel,
-the master knob, the pinned actions and the time display. `toolbar_edit`: the edit overlay's press (resize /
+the master knob, the pinned actions (including its chip hover and hint text) and the time display. `toolbar_edit`: the edit overlay's press (resize /
 menu / drag), moving a panel among the shown ones, the width drag, the drop on the toolbar or the tray, the
 grip positions, and the overflow menu's 15 Hz live-control refresh.
 
@@ -136,7 +136,7 @@ names.
 
 - `Toolbar.cpp`: the output monitor's overlay platform timing, the remaining menus, the master knob's `ValueSpec` wiring and gestures, the performance meter's realtime hint and
   paint signature (only its smoothing, history and mark x are ported), the key panel's paint, the anchored
-  pinned-bar interaction, the toolbar edit mode and the overflow menu's live controls. These are mostly JUCE
+  pinned-bar interaction (its chip hover and hint are ported), the toolbar edit mode and the overflow menu's live controls. These are mostly JUCE
   widget wiring; the pure decisions already ported are listed above.
 - `TempoDetectionDialog`: the JUCE window (the button outcomes and the range re-detection through the sample
   are ported).

@@ -422,7 +422,9 @@ fn sampler162_transposes_and_fine_tunes() {
         let (l, _) = render_block(&mut s, 44100);
         freq_est(&l, 44100.0)
     };
-    assert!((play(60, 0.0) - 440.0).abs() < 2.0, "{}", play(60, 0.0));
+    // freq_est resolves 2 Hz per counted crossing; an exact (unfiltered) sine
+    // can lose one crossing at the window edge, so allow one step
+    assert!((play(60, 0.0) - 440.0).abs() < 2.5, "{}", play(60, 0.0));
     assert!((play(72, 0.0) - 880.0).abs() < 4.0);
     assert!((play(60, -25.0) - 440.0 * 2f64.powf(-0.25 / 12.0)).abs() < 2.0);
 }
@@ -527,6 +529,349 @@ fn sampler_transport_reset_keeps_voices_but_panic_stops() {
 
     s.panic();
     assert!(s.idle());
+}
+
+fn noise_sample(sr: f64, frames: usize) -> Arc<SampleData> {
+    // the C++ test's seeded white noise (1664525/1013904223, seed 7)
+    let mut s = SampleData::new();
+    s.sample_rate = sr;
+    let mut seed: u32 = 7;
+    s.left = (0..frames)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / 16777216.0 - 0.5
+        })
+        .collect();
+    s.right = s.left.clone();
+    Arc::new(s)
+}
+
+#[test]
+fn sampler_channel_filter_darkens_and_bypasses_when_open() {
+    // ported from tests/tests.cpp `sampler_channel_filter_darkens_and_bypasses_when_open`
+    let data = noise_sample(48000.0, 48000);
+    let energy = |cutoff: f32, filter_type: i32| -> (f64, Vec<f32>) {
+        let mut inst = SamplerInstrument::new(Some(data.clone()), false);
+        inst.prepare(48000.0);
+        let mut c = ChannelDef::default();
+        c.sampler.cutoff = cutoff;
+        c.sampler.filter_type = filter_type;
+        inst.configure(&c, 120.0);
+        inst.note_on(60, 1.0);
+        let mut l = vec![0.0; 24000];
+        let mut r = vec![0.0; 24000];
+        inst.render(&mut l, &mut r, 24000, 1.0, 1.0);
+        (energy(&l), l)
+    };
+    let (open, _) = energy(20000.0, 0);
+    let (dark, _) = energy(300.0, 0);
+    assert!(open > 100.0, "{open}");
+    assert!(dark < open * 0.05, "{dark} vs {open}");
+
+    // high-pass at 10 kHz: also removes most of the noise energy, from the other side
+    let (e, hp) = energy(10000.0, 2);
+    let (mut lp, mut low_e) = (0.0f32, 0.0f64);
+    for v in &hp {
+        lp += 0.01 * (v - lp);
+        low_e += lp as f64 * lp as f64;
+    }
+    assert!(e > 10.0 && e < 0.7 * open, "{e} vs {open}");
+    assert!(low_e < e * 0.01, "{low_e} vs {e}");
+
+    // +12 st pitch envelope with sustain 1: the sample runs at double speed
+    // and ends in half the time (1 s of sample -> 0.5 s)
+    let mut inst = SamplerInstrument::new(Some(data.clone()), false);
+    inst.prepare(48000.0);
+    let mut c = ChannelDef::default();
+    c.sampler.pitch_env = ModEnvelope { amount: 12.0, attack: 0.0, hold: 0.0, decay: 0.1, sustain: 1.0, release: 0.1, shape: 0 };
+    inst.configure(&c, 120.0);
+    inst.note_on(60, 1.0);
+    let mut l = vec![0.0; 48000];
+    let mut r = vec![0.0; 48000];
+    inst.render(&mut l, &mut r, 48000, 1.0, 1.0);
+    let body = l[20000..23000].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let tail = l[25000..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(body > 0.1, "{body}");
+    assert_eq!(tail, 0.0);
+}
+
+#[test]
+fn sampler_filter_env_volume_pan_and_cutoff_lfos() {
+    let noise = noise_sample(44100.0, 44100);
+    let run = |mutate: &dyn Fn(&mut ChannelDef), blocks: &[usize]| {
+        let mut s = SamplerInstrument::new(Some(noise.clone()), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        mutate(&mut c);
+        s.configure(&c, 120.0);
+        s.note_on(60, 1.0);
+        let (mut l, mut r) = (Vec::new(), Vec::new());
+        for &n in blocks {
+            let (bl, br) = render_block(&mut s, n);
+            l.extend(bl);
+            r.extend(br);
+        }
+        (l, r)
+    };
+    // filter envelope: +5 octaves held opens a 200 Hz cutoff right up
+    let dark = run(&|c| c.sampler.cutoff = 200.0, &[8192]).0;
+    let bright = run(
+        &|c| {
+            c.sampler.cutoff = 200.0;
+            c.sampler.filter_env = ModEnvelope { amount: 5.0, attack: 0.0005, hold: 10.0, decay: 0.1, sustain: 1.0, release: 0.1, shape: 0 };
+        },
+        &[8192],
+    )
+    .0;
+    assert!(energy(&bright) > energy(&dark) * 1.5, "{} vs {}", energy(&bright), energy(&dark));
+
+    // cutoff LFO (square, 20 Hz) moves the filter: differs from static, finite,
+    // and the control-tick countdown makes it block-size invariant
+    let lfo = |c: &mut ChannelDef| {
+        c.sampler.cutoff = 1000.0;
+        c.sampler.lfo[2] = ChannelLfo { amount: 1.0, period: 0.05, sync: false, shape: 2, delay: 0.0, attack: 0.0, global: false, seconds_timing: false };
+    };
+    let (lfo_out, _) = run(&lfo, &[512]);
+    let (plain, _) = run(&|c: &mut ChannelDef| c.sampler.cutoff = 1000.0, &[512]);
+    assert!(lfo_out.iter().all(|x| x.is_finite()) && energy(&lfo_out) > 0.0);
+    let diff: f32 = lfo_out.iter().zip(&plain).map(|(a, b)| (a - b).abs()).sum();
+    assert!(diff > 0.01, "cutoff LFO should move the sound: {diff}");
+    assert_eq!(run(&lfo, &[512]).0, run(&lfo, &[1, 7, 16, 64, 424]).0);
+
+    // volume / pan LFOs ramp on the control tick (sine sample, open filter)
+    let sine_run = |lfo_index: usize| {
+        let mut s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 1.0)), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        c.sampler.lfo[lfo_index] = ChannelLfo { amount: if lfo_index == 0 { 1.0 } else { 0.9 }, period: 0.1, sync: false, shape: 2, delay: 0.0, attack: 0.0, global: false, seconds_timing: false };
+        s.configure(&c, 120.0);
+        s.note_on(60, 1.0);
+        render_block(&mut s, 8192)
+    };
+    let (on, _) = sine_run(1);
+    let mut plain_s = SamplerInstrument::new(Some(sine_sample(440.0, 44100.0, 1.0)), false);
+    plain_s.prepare(44100.0);
+    plain_s.configure(&ChannelDef::default(), 120.0);
+    plain_s.note_on(60, 1.0);
+    let (off, _) = render_block(&mut plain_s, 8192);
+    assert!(energy(&on) > energy(&off) * 1.5, "{} vs {}", energy(&on), energy(&off));
+    let win = |x: &[f32], w: usize| energy(&x[w * 1024..(w + 1) * 1024]);
+    let plain_win = energy(&off) / 8.0;
+    let (lo, hi) = (0..8).map(|w| win(&on, w)).fold((f64::INFINITY, 0.0f64), |(lo, hi), e| (lo.min(e), hi.max(e)));
+    assert!(hi > plain_win * 2.0, "{hi} vs plain window {plain_win}");
+    assert!(lo < plain_win * 0.1, "{lo} vs plain window {plain_win}");
+
+    // pan LFO: full right in the square's first half, full left in the second
+    let (pl, pr) = sine_run(0);
+    assert!(energy(&pr[0..2048]) > energy(&pl[0..2048]) * 20.0);
+    assert!(energy(&pl[2560..4096]) > energy(&pr[2560..4096]) * 20.0);
+}
+
+#[test]
+fn sampler_note_mod_xy_own_filter() {
+    // issue #63: the note's Mod X moves its own filter from the channel's
+    let run = |mod_x: f32| {
+        let mut s = SamplerInstrument::new(Some(noise_sample(44100.0, 44100)), false);
+        s.prepare(44100.0);
+        let mut c = ChannelDef::default();
+        c.sampler.cutoff = 300.0;
+        s.configure(&c, 120.0);
+        s.set_next_note_modulation(mod_x, 0.5);
+        s.note_on(60, 1.0);
+        render_block(&mut s, 8192).0
+    };
+    let centre = run(0.5);
+    let open = run(1.0);
+    assert!(energy(&open) > energy(&centre) * 10.0, "{} vs {}", energy(&open), energy(&centre));
+}
+
+fn dc_sample(value: f32, frames: usize) -> Arc<SampleData> {
+    let mut s = SampleData::new();
+    s.sample_rate = 44100.0;
+    s.left = vec![value; frames];
+    s.right = vec![value; frames];
+    Arc::new(s)
+}
+
+fn clip_inst(sample: Arc<SampleData>, mutate: impl Fn(&mut ChannelDef)) -> SamplerInstrument {
+    let mut s = SamplerInstrument::new(Some(sample), true);
+    s.prepare(44100.0);
+    let mut c = ChannelDef::default();
+    mutate(&mut c);
+    s.configure(&c, 120.0);
+    s
+}
+
+#[test]
+fn sampler_clip_fades_gain() {
+    // straight fade-in: gain = elapsed/fade-in, then 1 (DC sample, ratios cancel its scale)
+    let mut s = clip_inst(dc_sample(0.5, 44100), |_| {});
+    s.set_next_clip_fades(0.0, 44100.0, 4410.0, 0.0, 0, 0.0, 0.0);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 8820);
+    assert!(l[0].abs() < l[5000] * 0.01, "{} vs {}", l[0], l[5000]);
+    assert!((l[2205] / l[5000] - 0.5).abs() < 0.02, "{}", l[2205] / l[5000]);
+    assert!((l[4410] / l[5000] - 1.0).abs() < 0.02, "{}", l[4410] / l[5000]);
+
+    // S-curve fade-in follows clipops::crossfade_curve((elapsed+1)/(in+1))
+    let mut s = clip_inst(dc_sample(0.5, 44100), |_| {});
+    s.set_next_clip_fades(0.0, 44100.0, 4410.0, 0.0, 1, 0.0, 0.0);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 8820);
+    let want = lynx_core::song::clipops::crossfade_curve(1103.0 / 4411.0);
+    assert!((l[1102] / l[5000] - want).abs() < 0.02, "{} vs {want}", l[1102] / l[5000]);
+
+    // equal-power comp crossfade (shape bit 3): sin(pi/2 * elapsed/in)
+    let mut s = clip_inst(dc_sample(0.5, 44100), |_| {});
+    s.set_next_clip_fades(0.0, 44100.0, 4410.0, 0.0, 8, 0.0, 0.0);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 8820);
+    assert!((l[2205] / l[5000] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02, "{}", l[2205] / l[5000]);
+
+    // straight fade-out from the remaining count set by the rack
+    let mut s = clip_inst(dc_sample(0.5, 44100), |_| {});
+    s.set_next_clip_fades(0.0, 1000.0, 0.0, 1000.0, 0, 0.0, 0.0);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 4410);
+    assert!((l[500] / l[0] - 0.5).abs() < 0.02, "{}", l[500] / l[0]);
+}
+
+#[test]
+fn sampler_clip_attack_and_hard_end() {
+    // declick mode 3: 20 ms raised-cosine attack (shape 3), no fades
+    let mut s = clip_inst(dc_sample(0.5, 44100), |c| c.sampler.declick_mode = 3);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 4410);
+    assert!(l[0].abs() < l[2000] * 0.01, "{} vs {}", l[0], l[2000]);
+    assert!((l[441] / l[2000] - 0.5).abs() < 0.03, "{}", l[441] / l[2000]);
+    assert!((l[1000] / l[2000] - 1.0).abs() < 0.02, "{}", l[1000] / l[2000]);
+
+    // mode 1: 4 ms transient attack (shape 2: x - x0*T[k] on a DC sample)
+    let mut s = clip_inst(dc_sample(0.5, 44100), |c| c.sampler.declick_mode = 1);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 4410);
+    assert!(l[0].abs() < l[1000] * 0.05, "{} vs {}", l[0], l[1000]);
+    assert!((l[500] / l[1000] - 1.0).abs() < 0.02, "{}", l[500] / l[1000]);
+
+    // mode 0 ends a clip hard at note-off; mode 3 releases it over 20 ms
+    let mut s = clip_inst(dc_sample(0.5, 44100), |_| {});
+    s.note_on(128, 1.0);
+    let _ = render_block(&mut s, 441);
+    s.note_off(128);
+    let (l, _) = render_block(&mut s, 441);
+    assert!(l.iter().all(|&x| x == 0.0) && s.idle());
+
+    let mut s = clip_inst(dc_sample(0.5, 44100), |c| c.sampler.declick_mode = 3);
+    s.note_on(128, 1.0);
+    let _ = render_block(&mut s, 4410);
+    s.note_off(128);
+    assert!(!s.idle());
+    let (l, _) = render_block(&mut s, 4410);
+    assert!(energy(&l[..441]) > 0.0 && s.idle());
+}
+
+#[test]
+fn sampler_clip_region_pitch_and_legacy_law() {
+    // ramp sample: a clip plays the whole file from frame 0, a (legacy-off)
+    // sampler note of the channel starts at the region knob
+    let ramp = {
+        let mut s = SampleData::new();
+        s.sample_rate = 44100.0;
+        s.left = (0..44100).map(|i| i as f32 / 44100.0).collect();
+        Arc::new(s)
+    };
+    let run = |key: i32, legacy: bool| {
+        let mut s = clip_inst(ramp.clone(), |c| {
+            c.sampler.region_start = 0.5;
+            c.sampler.clip_note_legacy = legacy;
+        });
+        s.note_on(key, 1.0);
+        render_block(&mut s, 4410).0
+    };
+    let clip = run(128, false);
+    assert!(clip[100] / clip[4100] < 0.1, "{} vs {}", clip[100], clip[4100]);
+    let legacy = run(60, true);
+    assert!(legacy[100] / legacy[4100] < 0.1, "{} vs {}", legacy[100], legacy[4100]);
+    let note = run(60, false);
+    assert!(note[100] / note[4100] > 0.4, "{} vs {}", note[100], note[4100]);
+
+    // the channel pitch transposes a clip (it has no key of its own)
+    let mut s = clip_inst(sine_sample(220.0, 44100.0, 1.0), |c| c.sampler.pitch = 12.0);
+    s.note_on(128, 1.0);
+    let (l, _) = render_block(&mut s, 44100);
+    assert!((freq_est(&l, 44100.0) - 440.0).abs() < 4.0, "{}", freq_est(&l, 44100.0));
+}
+
+fn sine220_sample() -> Arc<SampleData> {
+    let mut s = SampleData::new();
+    s.sample_rate = 48000.0;
+    s.left = (0..96000).map(|i| (0.5 * (6.283185307 * 220.0 * i as f64 / 48000.0).sin()) as f32).collect();
+    Arc::new(s)
+}
+
+fn crossings(x: &[f32], from: usize, to: usize) -> i32 {
+    (from + 1..to).filter(|&i| (x[i - 1] < 0.0) != (x[i] < 0.0)).count() as i32
+}
+
+#[test]
+fn sampler_porta_glides_from_previous_note() {
+    // ported from tests/tests.cpp `sampler_porta_glides_from_previous_note`
+    let run = |porta_beats: f32, keep_pitch: bool| -> (i32, i32, bool) {
+        let mut inst = SamplerInstrument::new(Some(sine220_sample()), false);
+        inst.prepare(48000.0);
+        let mut c = ChannelDef::default();
+        c.sampler.cut = true;
+        c.sampler.porta = true;
+        c.sampler.porta_beats = porta_beats; // 1.0 beat = 0.5 s at 120 BPM
+        c.sampler.keep_pitch = keep_pitch;
+        inst.configure(&c, 120.0);
+        let (mut l, mut r) = (vec![0.0; 24000], vec![0.0; 24000]);
+        inst.note_on(60, 1.0);
+        inst.render(&mut l, &mut r, 2400, 1.0, 1.0);
+        inst.note_on(72, 1.0); // one octave up: starts at 220 Hz and rises
+        l.fill(0.0);
+        inst.render(&mut l, &mut r, 24000, 1.0, 1.0);
+        // 37.5 ms still near 220 Hz: ~17 crossings (440 Hz would give 33)
+        let start = crossings(&l, 600, 2400);
+        // 50 ms at the end of the glide: near 440 Hz (~44; 220 Hz would give 22)
+        let end = crossings(&l, 21600, 24000);
+        (start, end, inst.idle())
+    };
+    let (start, end, _) = run(1.0, false);
+    assert!(start < 22, "{start}");
+    assert!(end > 36, "{end}");
+
+    // with keep pitch the transposition glides instead of the speed: the
+    // pitch trajectory is the same and the voice is still sounding after
+    // 24000 samples (the sample's length is kept)
+    let (start, end, idle) = run(1.0, true);
+    assert!(start < 22, "{start}");
+    assert!(end > 36, "{end}");
+    assert!(!idle);
+
+    // a Slide time under one tick never glides: the note starts at its pitch
+    let (start, _, _) = run(0.0, false);
+    assert!(start > 28, "{start}");
+}
+
+#[test]
+fn sampler_slide_to_doubles_read_speed() {
+    // ported from tests/tests.cpp `slide_notes_glide_without_retrigger` (sampler part)
+    let mut ramp = SampleData::new();
+    ramp.sample_rate = 48000.0;
+    ramp.left = (0..96000).map(|i| i as f32 / 96000.0).collect();
+    let mut inst = SamplerInstrument::new(Some(Arc::new(ramp)), false);
+    inst.prepare(48000.0);
+    assert!(inst.follows_slides());
+    inst.note_on(60, 1.0);
+    let (mut l, mut r) = (vec![0.0; 2000], vec![0.0; 2000]);
+    inst.render(&mut l, &mut r, 1000, 1.0, 1.0);
+    let step_before = l[999] - l[998];
+    inst.slide_to(72, 0.0, 100.0);
+    l.fill(0.0);
+    inst.render(&mut l, &mut r, 1000, 1.0, 1.0);
+    let step_after = l[999] - l[998];
+    assert!((step_after / step_before - 2.0).abs() < 0.01, "{} vs {}", step_after / step_before, step_before);
 }
 
 #[test]
@@ -971,17 +1316,26 @@ fn wired_synth_filter_env_keytrack_and_ladder() {
     });
     assert!(energy(&bright) > energy(&dark) * 1.5, "{} vs {}", energy(&bright), energy(&dark));
 
-    // key tracking: at cutoff 400, key 96 (+4 octaves) is far brighter than key 48
-    let run_key = |key: i32| {
+    // key tracking (C++ `synth_cutoff_keytrack`): same key, tracked vs fixed —
+    // at key 96 (+4 octaves from the key-48 reference) the tracked cutoff opens
+    // the filter right up, and at the reference key tracking changes nothing.
+    // (Comparing different keys' energies cannot work: a saw's total power is
+    // pitch-independent, so key 48/cutoff 400 already holds most of its power
+    // in the fundamental and first harmonics, while key 96 loses harmonics
+    // above Nyquist to the band-limited saw.)
+    let run_key = |key: i32, tracked: bool| {
         let mut s = wired_synth(|c| {
             c.synth.osc[0].wave = Waveform::Saw;
             c.synth.cutoff = 400.0;
-            c.synth.key_track = 1.0;
+            if tracked {
+                c.synth.key_track = 1.0;
+            }
         });
         s.note_on(key, 1.0);
         energy(&render_block(&mut s, 8192).0)
     };
-    assert!(run_key(96) > run_key(48) * 1.5);
+    assert!(run_key(96, true) > run_key(96, false), "{} vs {}", run_key(96, true), run_key(96, false));
+    assert!((run_key(48, true) - run_key(48, false)).abs() < 0.05 * run_key(48, false));
 
     // ladder filter: finite, sounding, and different from the SVF at same cutoff
     let plain = saw(&|c| c.synth.cutoff = 1000.0);
@@ -1023,7 +1377,10 @@ fn wired_synth_lfo_cutoff_volume_and_block_invariance() {
     // block-size invariance (no vibrato/tremolo): countdown state persists
     assert_eq!(run(true, &[512]), run(true, &[1, 7, 16, 64, 424]));
 
-    // volume LFO: gain ramps between 1±0.9 every tick, energy drops vs plain
+    // volume LFO (C++ `channel_lfo_vibrato_and_tremolo`): the gain ramps
+    // between 1±0.9 on the control tick, so the amplitude envelope swings
+    // between ~0.1x and ~1.9x. Mean-square therefore rises (the loud half
+    // dominates: ((1.9)^2 + (0.1)^2)/2 = 1.81x), it never drops below plain.
     let vol_run = |on: bool| {
         let mut s = wired_synth(|c| {
             if on {
@@ -1033,7 +1390,15 @@ fn wired_synth_lfo_cutoff_volume_and_block_invariance() {
         s.note_on(69, 1.0);
         render_block(&mut s, 8192).0
     };
-    assert!(energy(&vol_run(true)) < energy(&vol_run(false)) * 0.95);
+    let (on, off) = (vol_run(true), vol_run(false));
+    assert!(energy(&on) > energy(&off) * 1.5, "{} vs {}", energy(&on), energy(&off));
+    // per-1024-sample windows: the loud half is well above plain, the quiet
+    // half (gain 0.1) well below it
+    let win = |x: &[f32], w: usize| energy(&x[w * 1024..(w + 1) * 1024]);
+    let plain_win = energy(&off) / 8.0;
+    let (lo, hi) = (0..8).map(|w| win(&on, w)).fold((f64::INFINITY, 0.0f64), |(lo, hi), e| (lo.min(e), hi.max(e)));
+    assert!(hi > plain_win * 2.0, "{hi} vs plain window {plain_win}");
+    assert!(lo < plain_win * 0.1, "{lo} vs plain window {plain_win}");
 }
 
 #[test]
@@ -1059,4 +1424,65 @@ fn wired_synth_sweep_vibrato_and_mono() {
     let (l, _) = render_block(&mut s, 8192);
     let f = freq_window(&l, 2000, 8000, 44100.0);
     assert!((f - 523.25).abs() < 8.0, "{f}");
+}
+
+fn synth_at(sr: f64, mutate: impl Fn(&mut ChannelDef)) -> SynthInstrument {
+    use lynx_core::song::Waveform;
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Synth;
+    c.synth.osc[0].wave = Waveform::Sine;
+    c.synth.osc[0].level = 1.0;
+    c.synth.osc[1].level = 0.0;
+    c.synth.osc[2].level = 0.0;
+    c.synth.cutoff = 20000.0;
+    mutate(&mut c);
+    let mut s = SynthInstrument::new();
+    s.prepare(sr);
+    s.configure(&c, 120.0);
+    s
+}
+
+#[test]
+fn synth_porta_glides_and_am_modulates() {
+    // ported from tests/tests.cpp `synth_porta_glides_and_am_modulates` (porta part)
+    let mut inst = synth_at(48000.0, |c| {
+        c.synth.mono = true;
+        c.synth.porta = true;
+        c.synth.porta_beats = 1.0;
+    });
+    let (mut l, mut r) = (vec![0.0f32; 96000], vec![0.0f32; 96000]);
+    inst.note_on(57, 1.0);
+    inst.render(&mut l, &mut r, 4800, 1.0, 1.0);
+    inst.note_on(69, 1.0);
+    inst.render(&mut l[4800..], &mut r[4800..], 91200, 1.0, 1.0);
+    // mono + 1-beat porta (0.5 s at 120 BPM): from A3 to A4, halfway ~E4 (329.6 Hz)
+    let middle = crossings(&l, 4800 + 12000 - 2400, 4800 + 12000 + 2400); // 0.1 s around 0.25 s
+    assert!((middle - 66).abs() < 6, "{middle}");
+    assert!((crossings(&l, 48000, 96000) - 880).abs() < 4); // reached A4 (1 s = 880 crossings)
+}
+
+#[test]
+fn synth_porta_steps_are_unquantized_beats() {
+    // C++ `SynthInstrument::glide` counts steps straight from the beat knob
+    // (Instruments.cpp:1131) — unlike the sampler/rack, whose FL ticks would
+    // stretch a 0.01-beat glide to 0.0208 beats (2 ticks), still rising at
+    // 220 samples. 220 samples = the unquantized glide's full length at
+    // 120 BPM/44.1 kHz, so by then this voice is already at its target pitch.
+    let mut inst = synth_at(44100.0, |c| {
+        c.synth.mono = true;
+        c.synth.porta = true;
+        c.synth.porta_beats = 0.01;
+        c.synth.attack = 0.0;
+        c.synth.decay = 0.0;
+    });
+    inst.note_on(84, 1.0);
+    let _ = render_block(&mut inst, 4410);
+    inst.note_on(96, 1.0);
+    let (l, _) = render_block(&mut inst, 4410);
+    // during the 220-sample glide from 1046 to 2093 Hz the average pitch is
+    // ~1500 Hz (no glide at all would give ~21 crossings here)
+    assert!(crossings(&l, 0, 220) <= 17, "{}", crossings(&l, 0, 220));
+    // after it, 1000 samples at 2093 Hz: ~95 crossings (a tick-quantized
+    // 460-sample glide would still be rising through this window, ~91)
+    assert!(crossings(&l, 220, 1220) >= 93, "{}", crossings(&l, 220, 1220));
 }

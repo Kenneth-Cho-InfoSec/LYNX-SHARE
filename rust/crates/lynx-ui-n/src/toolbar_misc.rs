@@ -414,6 +414,57 @@ pub fn pinned_can_run(states_enabled: &[bool], index: i32) -> bool {
     index < 0 || states_enabled.get(index as usize).copied().unwrap_or(true)
 }
 
+/// The chip hover index: the "more" chip is -2, a chip is its index, none is -1 (`PinnedBar::mouseMove`).
+pub fn pinned_hover(chip: i32, more: bool) -> i32 {
+    if more { -2 } else { chip }
+}
+
+/// One pinned chip's state as the hint reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedChipState {
+    pub enabled: bool,
+    pub lit: bool,
+    pub why: String,
+}
+
+/// The pinned bar's hint (`PinnedBar::hintAt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedHint {
+    pub text: String,
+    pub value: String,
+    pub has_menu: bool,
+}
+
+pub fn pinned_hint(more: bool, chip: i32, state: Option<&PinnedChipState>, name: &str) -> PinnedHint {
+    if more {
+        return PinnedHint {
+            text: "More pinned actions: the ones this row has no room for".to_string(),
+            value: String::new(),
+            has_menu: true,
+        };
+    }
+    if chip < 0 {
+        return PinnedHint {
+            text: "Pinned actions: right-click a row of the command palette › Pin to toolbar to add one  [RMB] pinned actions menu".to_string(),
+            value: String::new(),
+            has_menu: true,
+        };
+    }
+    let st = state.cloned().unwrap_or_default();
+    if !st.enabled {
+        let mut text = format!("{name}: can't run now");
+        if !st.why.is_empty() {
+            text.push_str(&format!(" ({})", st.why));
+        }
+        return PinnedHint { text, value: String::new(), has_menu: true };
+    }
+    PinnedHint {
+        text: format!("Pinned: {name}  [LMB] run  drag to move  [RMB] rename, unpin"),
+        value: if st.lit { "on".to_string() } else { String::new() },
+        has_menu: true,
+    }
+}
+
 // --- menus ----------------------------------------------------------------------------------------------
 
 /// A row of the Link toggle's drop-down.
@@ -1083,6 +1134,27 @@ mod tests {
         assert_eq!(peak_mark_x(100.0, 0.0), -1);
         assert_eq!(peak_mark_x(100.0, 0.5), 100);
         assert_eq!(peak_mark_x(100.0, 0.9), 181);
+    }
+
+    #[test]
+    fn pinned_hover_and_hint_follow_the_cpp_branches() {
+        assert_eq!(pinned_hover(3, false), 3);
+        assert_eq!(pinned_hover(3, true), -2);
+        let more = pinned_hint(true, -1, None, "");
+        assert!(more.text.starts_with("More pinned actions"));
+        assert!(more.has_menu && more.value.is_empty());
+        let none = pinned_hint(false, -1, None, "");
+        assert!(none.text.starts_with("Pinned actions: right-click"));
+        assert!(none.has_menu);
+        let off = PinnedChipState { enabled: false, lit: false, why: "no song".to_string() };
+        let hint = pinned_hint(false, 0, Some(&off), "Save");
+        assert_eq!(hint.text, "Save: can't run now (no song)");
+        assert!(hint.has_menu && hint.value.is_empty());
+        let on = PinnedChipState { enabled: true, lit: true, why: String::new() };
+        let hint = pinned_hint(false, 0, Some(&on), "Save");
+        assert_eq!(hint.text, "Pinned: Save  [LMB] run  drag to move  [RMB] rename, unpin");
+        assert_eq!(hint.value, "on");
+        assert!(hint.has_menu);
     }
 
     #[test]

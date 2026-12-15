@@ -11,7 +11,7 @@ pub mod period;
 pub mod player;
 
 use mixer::Interp;
-pub use module::{Format, Module};
+pub use module::{Format, Module, MAX_CHANNELS};
 use player::Player;
 
 pub const XMP_END: i32 = 1;
@@ -26,6 +26,8 @@ pub const XMP_PLAYER_AMP: i32 = 0;
 pub const XMP_PLAYER_MIX: i32 = 1;
 pub const XMP_PLAYER_INTERP: i32 = 2;
 pub const XMP_PLAYER_VOLUME: i32 = 7;
+/// Output format flag for `start_player` (xmp.h): mix to mono instead of stereo.
+pub const XMP_FORMAT_MONO: i32 = 1 << 2;
 
 pub const XMP_INTERP_NEAREST: i32 = 0;
 pub const XMP_INTERP_LINEAR: i32 = 1;
@@ -72,11 +74,12 @@ pub struct Context {
     rate: i32,
     interp: Interp,
     mix: i32,
+    master_vol: i32,
 }
 
 impl Context {
     pub fn create() -> Self {
-        Self { module: None, player: None, rate: 44100, interp: Interp::Linear, mix: 100 }
+        Self { module: None, player: None, rate: 44100, interp: Interp::Linear, mix: 100, master_vol: 100 }
     }
 
     pub fn load_module(&mut self, path: &str) -> Result<(), i32> {
@@ -91,13 +94,16 @@ impl Context {
         Ok(())
     }
 
-    pub fn start_player(&mut self, rate: i32, _flags: i32) -> Result<(), i32> {
+    pub fn start_player(&mut self, rate: i32, flags: i32) -> Result<(), i32> {
         if !(XMP_MIN_SRATE..=XMP_MAX_SRATE).contains(&rate) {
             return Err(XMP_ERROR_INVALID);
         }
         let m = self.module.clone().ok_or(XMP_ERROR_STATE)?;
         self.rate = rate;
-        self.player = Some(Player::new(m, rate, self.interp, self.mix));
+        let mut p = Player::new(m, rate, self.interp, self.mix);
+        p.mono = flags & XMP_FORMAT_MONO != 0;
+        p.master_vol = self.master_vol;
+        self.player = Some(p);
         Ok(())
     }
 
@@ -106,6 +112,24 @@ impl Context {
             Some(p) => p.play_frame(),
             None => XMP_ERROR_STATE,
         }
+    }
+
+    /// C `xmp_channel_vol` (control.c): per-channel volume 0..100, default
+    /// 100 at every start. Returns the previous value; an out-of-range `vol`
+    /// leaves it unchanged (so vol=-1 queries). Error codes follow this
+    /// crate's positive convention.
+    pub fn channel_vol(&mut self, chn: i32, vol: i32) -> i32 {
+        let Some(p) = &mut self.player else {
+            return XMP_ERROR_STATE;
+        };
+        if !(0..MAX_CHANNELS as i32).contains(&chn) {
+            return XMP_ERROR_INVALID;
+        }
+        let prev = p.channel_vol[chn as usize];
+        if (0..=100).contains(&vol) {
+            p.channel_vol[chn as usize] = vol;
+        }
+        prev
     }
 
     pub fn get_frame_info(&self) -> Option<player::FrameInfo> {
@@ -119,19 +143,47 @@ impl Context {
     }
 
     pub fn set_player(&mut self, param: i32, value: i32) -> i32 {
+        // C xmp_set_player (control.c): these parameters require the playing
+        // state; out-of-range values are rejected, never clamped.
+        if self.player.is_none() {
+            return XMP_ERROR_STATE;
+        }
         match param {
+            XMP_PLAYER_AMP => {
+                if !(0..=3).contains(&value) {
+                    return XMP_ERROR_INVALID;
+                }
+                if let Some(p) = &mut self.player {
+                    p.amp = value;
+                }
+                0
+            }
             XMP_PLAYER_MIX => {
-                self.mix = value.clamp(0, 100);
+                if !(-100..=100).contains(&value) {
+                    return XMP_ERROR_INVALID;
+                }
+                self.mix = value;
                 if let Some(p) = &mut self.player {
                     p.mix = self.mix;
+                }
+                0
+            }
+            XMP_PLAYER_VOLUME => {
+                if !(0..=200).contains(&value) {
+                    return XMP_ERROR_INVALID;
+                }
+                self.master_vol = value;
+                if let Some(p) = &mut self.player {
+                    p.master_vol = self.master_vol;
                 }
                 0
             }
             XMP_PLAYER_INTERP => {
                 self.interp = match value {
                     XMP_INTERP_NEAREST => Interp::Nearest,
+                    XMP_INTERP_LINEAR => Interp::Linear,
                     XMP_INTERP_SPLINE => Interp::Spline,
-                    _ => Interp::Linear,
+                    _ => return XMP_ERROR_INVALID,
                 };
                 if let Some(p) = &mut self.player {
                     p.interp = self.interp;

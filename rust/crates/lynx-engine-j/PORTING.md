@@ -44,7 +44,11 @@ and `remote_notes.rs`. They are not a second port of different behaviour.
   envelope index and hidden ghosts. Audio clip envelopes are saved as the renumbered
   `clipEnvelopes` list (`clipenv::usedOrder`), and `nextUid` / `arrangementUids` use the C++
   hex-uid form. The sampler's loop points keep their `-1` "none" and only load when both are
-  present and ordered.
+  present and ordered. A save writes `clipNotes190lq`; an older project without it puts its
+  audio clip channels on LYNX's earlier note law (`clipNoteLegacy`). Channel members use the
+  C++ names (`samplerSettings`, `synthSettings`). An automation keeps FL's clip LFO: its
+  knobs, range, amplitude points and the raw FL point record while it still matches. Its
+  saved uid and colour read back unchanged.
 - `remote_project_control.rs` — `src/engine/RemoteProjectControl.cpp`: the immutable, bounded
   snapshot ring (at most four / 64 MiB), base64 paging with `nextOffset`, the snapshot-ID +
   document-hash continuation, hash-fenced edits, cancellation before commit, clearing after a
@@ -80,17 +84,51 @@ and `remote_notes.rs`. They are not a second port of different behaviour.
 
 ## Tests
 
-`cargo test -p lynx-engine-j` → 38 passing. Cases taken from the matching C++ tests:
+`cargo test -p lynx-engine-j` → 67 passing. Cases taken from the matching C++ tests:
 `RemoteProjectControlTests.cpp` (`patchSemantics` through JSON Patch; snapshot paging and hash
-fencing with a toy native codec; `exactDocuments` and `transactionValidation` through
-`project_codec::NativeProjectDocument`), `RemoteInstrumentEditsTests.cpp` (`instrumentEdits`,
+fencing with a toy native codec; `exactDocuments`, `transactionValidation`, `audioClipNoteLaw190lq`,
+`noteCurvesDocuments` and `noteRepeatDocuments` through
+`project_codec::NativeProjectDocument`),
+`RemoteInstrumentEditsTests.cpp` (`instrumentEdits` and its automation/pattern-event remap,
 `jsonNesting`, `jsonUtf8`, `authentication`), `RemotePatternEditsTests.cpp`
 (`createAndClone`, `loopStarterReferences`, `metadataAndValidation`),
-`RemotePlaylistEditsTests.cpp` (the transaction checks) and `RemoteNotesTests.inc`
+`RemotePlaylistEditsTests.cpp` (the transaction checks, plus the combined
+add/update/duplicate/remove transaction and each action's refusals) and `RemoteNotesTests.inc`
 (`remoteNotesRoundtrip`). The handshake/request test is a fake client over a real loopback
-socket. Document-allowlist and hosted-state tests are direct policy tests, and
+socket. `remote_playlist_control`'s `inspect_reports_clip_track_and_source_tables` covers
+every clip row property and the bounded track/source tables.
+`remote_document`'s `metadata_edit_preserves_current_model_lists` stages a metadata
+edit over clip fades, an automation LFO, a modulator route, track lanes, a grid clip and video.
+`json`'s `escapes_order_and_malformed_input` covers every escape, member order and
+malformed strings/containers.
+`remote_json`'s `patch_root_array_and_bounds_edges` covers array inserts, object
+members, root replace/test and the patch bounds.
+`remote_pattern_control`'s `set_noop_clone_and_parser_rejects` covers the no-op set,
+clone staging and the name/length/index parser gates.
+`remote_control`'s `status_describe_changes_and_device_state` covers the status and
+api.describe capability set, changes page validation and device.state.
+`remote_project_control`'s `snapshot_ring_is_bounded_and_continuations_are_fenced`
+covers the four-snapshot ring, eviction, hash fencing and page bounds.
+`controller_io`'s `midi_claims_take_notes_ccs_and_linked_controllers` covers the
+MIDI-thread claim gate, hand-linked CCs and cleared claims.
+`remote_instrument_control`'s `replace_catalog_paging_and_fences` covers catalog
+paging and the replace path's parsing and commit fences.
+`remote_plugin_control`'s `effect_remove_and_parameter_fences` covers effect
+removal and the observed-value, playback and cancellation fences.
+`remote_playlist_control`'s `inspect_pages_and_edit_rejects_bad_identities`
+covers inspect paging and the edit parser's identity/action gates.
+`live_host`'s `history_undo_redo_is_bounded` covers the C++ history stack's
+undo/redo, redo drop and 128-step bound. Document-allowlist and hosted-state tests are direct policy tests
+(`hosted_state_clear_swap_and_reorder` covers the clear/swap/reorder cases of
+`hostedStateClearIsRejectedBeforeCommit`), and
 `project_codec`'s `exact_document_round_trip_keeps_notes_clips_and_sampler` checks the note /
-clip trailers and the sampler's loop points through the native codec.
+clip trailers and the sampler's loop points through the native codec; its
+`secondary_clip_lists_keep_their_envelopes`, `clip_list_reading_validates_kind_indices`,
+`clip_list_reading_clamps_its_trailer`, `current_model_secondary_lists_round_trip` and
+`clip_writer_used_ladder` cover the clip grid and track-version envelopes, the saved-index
+note rows, every clamped clip trailer field, the modulator, track-lane, grid and video lists,
+the writer's used-field ladder, the Playlist track root rows (versions, locks, own clips,
+notes), and the arrangement's sections and chords.
 
 There is no `lynx-app` dev-dependency: the exact-document tests use this crate's own
 `NativeProjectDocument`, so the package tests do not depend on another crate's codec being
@@ -105,7 +143,5 @@ complete.
 
 ## Remaining work
 
-- Clip-envelope mapping in the secondary clip lists (the clip grid's writer and the playlist
-  track versions), and the clip kind/index validation the C++ does while reading a clip list.
 - The concrete AudioEngine/PluginHost/GeneratorCatalog implementations behind the control
   traits, and the application's socket listener wiring.

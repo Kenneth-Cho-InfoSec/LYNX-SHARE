@@ -206,7 +206,10 @@ pub struct ThemePreset {
 pub struct ThemePageModel {
     pub spec: Spec,
     pub chosen: i32,
+    /// FL's A | B: the lit version (0 or 1)
     pub active_slot: i32,
+    /// the two versions, kept while the page is open
+    pub slots: [Spec; 2],
     /// a save is waiting (the page's timer)
     pub save_pending: bool,
     pub shown_presets: usize,
@@ -214,7 +217,27 @@ pub struct ThemePageModel {
 
 impl ThemePageModel {
     pub fn new(spec: Spec) -> Self {
-        ThemePageModel { spec, chosen: -1, active_slot: -1, save_pending: false, shown_presets: 0 }
+        ThemePageModel {
+            slots: [spec.clone(), spec.clone()],
+            spec,
+            chosen: -1,
+            active_slot: 0,
+            save_pending: false,
+            shown_presets: 0,
+        }
+    }
+
+    /// FL's A / B buttons: the lit version keeps its state, the other one is shown. False when it is
+    /// already lit (or there is no such slot).
+    pub fn switch_slot(&mut self, slot: usize) -> bool {
+        if slot >= self.slots.len() || slot as i32 == self.active_slot {
+            return false;
+        }
+        self.slots[self.active_slot as usize] = self.spec.clone();
+        self.active_slot = slot as i32;
+        let next = self.slots[slot].clone();
+        self.edit(|s| *s = next);
+        true
     }
 
     /// A control's change: applied live, saved a moment later.
@@ -848,6 +871,40 @@ pub fn dot_well_colour(spec: &Spec, palette: &lynx_platform::theme_palette::Pale
         6 => COLOUR_AUDIO_CLIP,
         7 => palette.text_primary,
         _ => lynx_platform::theme_palette::default_track_colour(spec),
+    }
+}
+
+/// The theme colours that are drawing colours, not palette tokens (`applyDrawingDots`): what
+/// `Option`, `Steps`, `Meters`, `Waves`, `Selection` and `Tracks` resolve to, and the meter
+/// thresholds. A dot of 0 keeps the built-in colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawingColours {
+    pub info: u32,
+    pub meter_low: u32,
+    pub audio_clip: u32,
+    pub step_on: u32,
+    pub selection: u32,
+    pub default_track: u32,
+    pub meter_zones_own: bool,
+    pub meter_yellow_db: f32,
+    pub meter_red_db: f32,
+}
+
+/// `applyDrawingDots`: the dots over the built-in colours, the track colour, and the meter
+/// thresholds (red at least 1 dB over yellow).
+pub fn drawing_colours(spec: &Spec, palette: &lynx_platform::theme_palette::Palette) -> DrawingColours {
+    use lynx_platform::theme_palette::Dot;
+    let dot = |d: Dot| dot_well_colour(spec, palette, d as usize);
+    DrawingColours {
+        info: dot(Dot::Option),
+        meter_low: dot(Dot::Meters),
+        audio_clip: dot(Dot::Waves),
+        step_on: dot(Dot::Steps),
+        selection: dot(Dot::Selection),
+        default_track: dot(Dot::Tracks),
+        meter_zones_own: spec.meter_zones,
+        meter_yellow_db: spec.meter_yellow_db,
+        meter_red_db: spec.meter_red_db.max(spec.meter_yellow_db + 1.0),
     }
 }
 
@@ -1527,6 +1584,30 @@ mod tests {
         assert!(page.save_pending);
     }
 
+    // ThemeSettings.cpp ThemePage::switchSlot
+    #[test]
+    fn the_ab_slots_keep_two_versions_of_the_theme() {
+        let mut page = ThemePageModel::new(Spec::default());
+        assert_eq!(page.active_slot, 0);
+        assert_eq!(page.slots, [Spec::default(), Spec::default()]);
+        assert!(!page.switch_slot(0)); // already lit
+        assert!(!page.switch_slot(2)); // no such slot
+        page.edit(|s| s.accent = 0xff112233);
+        // B is still the theme from when the page opened
+        assert!(page.switch_slot(1));
+        assert_eq!(page.active_slot, 1);
+        assert_eq!(page.slots[0].accent, 0xff112233);
+        assert_eq!(page.spec, Spec::default());
+        assert!(page.save_pending);
+        // an edit of B, then back to A: each version keeps its state
+        page.edit(|s| s.background = 0xff445566);
+        assert!(page.switch_slot(0));
+        assert_eq!(page.spec.accent, 0xff112233);
+        assert_eq!(page.spec.background, Spec::default().background);
+        assert!(page.switch_slot(1));
+        assert_eq!(page.spec.background, 0xff445566);
+    }
+
     #[test]
     fn the_ringed_preset_is_the_matching_one_else_the_default_look() {
         let a = Spec { accent: 0xff111111, ..Spec::default() };
@@ -1698,6 +1779,41 @@ mod tests {
         page3.select_dot(1);
         let chosen = dot_paint(&page3.dots[1], palette.accent_hover, dot_bounds, false);
         assert_eq!(chosen.ring, Some(DotRing { expand: 2.5, width: 2.0, accent: true }));
+    }
+
+    // ThemeSettings.cpp applyDrawingDots
+    #[test]
+    fn the_drawing_dots_resolve_to_theme_colours() {
+        use lynx_platform::theme_palette::Dot;
+        let palette = lynx_platform::theme_palette::default_palette();
+        let mut spec = Spec::default();
+        let builtin = drawing_colours(&spec, &palette);
+        assert_eq!(builtin.info, COLOUR_INFO);
+        assert_eq!(builtin.meter_low, COLOUR_METER_LOW);
+        assert_eq!(builtin.audio_clip, COLOUR_AUDIO_CLIP);
+        assert_eq!(builtin.step_on, palette.accent);
+        assert_eq!(builtin.selection, palette.accent);
+        assert_eq!(builtin.default_track, lynx_platform::theme_palette::default_track_colour(&spec));
+        assert!(!builtin.meter_zones_own);
+        assert_eq!((builtin.meter_yellow_db, builtin.meter_red_db), (-6.0, 0.0));
+
+        // a dot of the user's wins, its alpha forced; the others keep their built-in colour
+        spec.dots[Dot::Option as usize] = 0x00123456;
+        spec.dots[Dot::Steps as usize] = 0x00abcdef;
+        let own = drawing_colours(&spec, &palette);
+        assert_eq!(own.info, 0xff123456);
+        assert_eq!(own.step_on, 0xffabcdef);
+        assert_eq!(own.meter_low, COLOUR_METER_LOW);
+
+        // the meter thresholds: red is never under 1 dB over yellow
+        spec.meter_zones = true;
+        spec.meter_yellow_db = -6.0;
+        spec.meter_red_db = -9.0;
+        let meters = drawing_colours(&spec, &palette);
+        assert!(meters.meter_zones_own);
+        assert_eq!((meters.meter_yellow_db, meters.meter_red_db), (-6.0, -5.0));
+        spec.meter_red_db = -2.0;
+        assert_eq!(drawing_colours(&spec, &palette).meter_red_db, -2.0);
     }
 
     #[test]

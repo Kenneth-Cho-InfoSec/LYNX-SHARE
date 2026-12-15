@@ -34,13 +34,19 @@ its own `DrawsTrackIcon` trait for the one glyph-drawing call.
 
 ## Tests
 
-`cargo test -p lynx-ui-c` → **260 passing**, 0 failing. They are derived from the matching C++ checks where those
+`cargo test -p lynx-ui-c` → **264 passing**, 0 failing. They are derived from the matching C++ checks where those
 exist (`Mixer168hTests.inc` for the icon mapping, `Issues190ngTests.inc` for the icon search, `Issues190odTests.inc`
 for the auto-look rules, `EvPane190fzTests.inc` for the event pane, `Details190lxTests.inc` for the graph lanes,
 `Curves190bwTests.inc` for FL's level scaling, `Rea143aTests.inc` for the Euclidean and humanize tools,
 `Gaps190kfNativesTests.inc` for the sample properties, the audio check and notes tests,
-`LiveScr190drTests.inc` / `ClipLaunch190kcTests.inc` / `Rack190ncTests.inc` for the session mixer) and
+`LiveScr190drTests.inc` / `ClipLaunch190kcTests.inc` / `Rack190ncTests.inc` for the session mixer,
+`Toolbar170eTests.inc` for `step_edit`'s step writer and step length) and
 otherwise assert the ported laws directly (layout, clamping, drag values, state machines, round trips).
+
+`src/step_edit.rs` ports `core/StepEdit.h` (the Step edit note writer and `stepLength`); it is editor input
+logic used by the piano roll, kept here with it. `src/session_ring.rs` ports `core/SessionRing.h` (the
+controller pad matrix's ring: clamping, moving, paging, hit test and reveal). `src/insert_mark.rs` ports
+`core/InsertMark.h` (Live's insert marker pulse colour and its bars.beats.sixteenths / m:ss:ms texts).
 
 ## Notes
 

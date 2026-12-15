@@ -911,11 +911,70 @@ fn newtone_downgrade_to_v2(state: &[u8]) -> Option<(Vec<u8>, i32)> {
 
 // ---------------------------------------------------------------------------
 // Ogun / Autogun link-velocity probe (core/Ogun.cpp `ogunLinksVelocity`):
-// version word + zlib body; the flag is body byte 0xDE (plugin +0x20a).
-// Shortcut: the full articulator/curve parse is not repeated — version,
-// inflate and the comment length are validated; a state whose curves are
-// corrupt beyond that reports the line anyway (only the loss line differs).
+// `parseState` in full (validation only — the curve values are not kept);
+// the flag is body byte 0xDE (plugin +0x20a). A corrupt articulator or
+// curve makes the probe report false, as the C++ does.
 // ---------------------------------------------------------------------------
+
+/// FNV-1a 64 of the version 0..9 factory presets whose sound the engine
+/// does not match yet (`knownEngineMismatch`): `parseState` rejects them.
+const OGUN_KNOWN_MISMATCH_HASHES: [u64; 12] = [
+    0x47aee1c6d158445d, 0x957f9e1c98638b2f, 0xc100b171a6e50a05, 0xd63ab3cec092a7c2,
+    0xc203c820cb6976e2, 0x1b4b975f98e32700, 0x94da3f7cf2958b97, 0xb617b7abd06fc44a,
+    0x6194646160b40d72, 0xb366e38c1d576ebb, 0xed67613f4938554f, 0xdd68b07ababaa4f2,
+];
+
+fn ogun_known_engine_mismatch(blob: &[u8]) -> bool {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &x in blob {
+        h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+    }
+    OGUN_KNOWN_MISMATCH_HASHES.contains(&h)
+}
+
+/// `readCurve` as a skip: type, version, point count (0..=100000), the
+/// points (version 0: two f32; 1: two f32 plus a mode byte and 3 skipped
+/// bytes; 2+: two f64; all plus an f32 time), then the 5 trailer words.
+/// Returns the curve version.
+fn ogun_read_curve_skip(r: &mut ByteReader) -> Option<i32> {
+    r.i32v(); // type
+    let ver = r.i32v();
+    let n = r.i32v();
+    if !r.ok || n < 0 || n > 100000 {
+        return None;
+    }
+    let point = if ver >= 2 { 16 } else { 8 } + 4 + if ver >= 1 { 4 } else { 0 };
+    r.skip(point * n as usize);
+    r.skip(20);
+    r.ok.then_some(ver)
+}
+
+/// One stored articulator (its stored version word, the three amount
+/// floats, env / LFO / map curves and the knob words), or the articulators
+/// an old version did not store at all (reset to defaults by the loader,
+/// so nothing is read for them).
+fn ogun_read_art_skip(r: &mut ByteReader, version: u32, k: usize) -> bool {
+    if (version < 4 && (k == 4 || k == 5)) || (version < 10 && (k == 11 || k == 12)) {
+        return true;
+    }
+    r.i32v(); // articulator version
+    r.skip(12); // base, env amount, LFO amount (f32 each)
+    if ogun_read_curve_skip(r).is_none() {
+        return false;
+    }
+    r.skip(16); // ADSR words
+    let Some(lfo_ver) = ogun_read_curve_skip(r) else { return false };
+    r.skip(16); // LFO knob words
+    if lfo_ver >= 3 {
+        r.skip(4); // lfoExtra
+    }
+    for _ in 0..4 {
+        if ogun_read_curve_skip(r).is_none() {
+            return false;
+        }
+    }
+    r.ok
+}
 
 fn ogun_links_velocity(state: &[u8], autogun: bool) -> bool {
     if state.len() < 8 {
@@ -924,6 +983,9 @@ fn ogun_links_velocity(state: &[u8], autogun: bool) -> bool {
     let vw = u32::from_le_bytes(state[..4].try_into().unwrap());
     let version = if vw > 0xffff { vw >> 16 } else { vw };
     if version < if autogun { 10 } else { 0 } || vw == 0x7fff_ffff || vw >= 0x130004 {
+        return false;
+    }
+    if version < 10 && ogun_known_engine_mismatch(state) {
         return false;
     }
     let Some(mut body) = lynx_formats::inflate::inflate_zlib(&state[4..], false, 16 << 20) else {
@@ -954,15 +1016,16 @@ fn ogun_links_velocity(state: &[u8], autogun: bool) -> bool {
     if body.len() < 0x100 + 3 + 12 {
         return false;
     }
-    // Skip the comment (3 u8 + 3 i32 read first) to validate its length.
     let mut r = ByteReader { b: &body, i: 0x100, ok: true };
-    r.skip(3 + 12);
+    r.skip(3 + 12); // delay bytes + EQ band types
     if version < 18 {
         let n = r.i32v();
         if n < 0 || !r.need(n as usize) {
             return false;
         }
+        r.skip(n as usize); // the comment bytes
     } else {
+        // UTF-16 comment: a byte count, or 0xff + an i32 count.
         let mut v = r.u8v() as i64;
         if v == 0xff {
             let n = r.i32v();
@@ -974,6 +1037,29 @@ fn ogun_links_velocity(state: &[u8], autogun: bool) -> bool {
         if !r.need(2 * v as usize) {
             return false;
         }
+        r.skip(2 * v as usize);
+    }
+    if autogun && version >= 19 {
+        r.skip(4); // Autogun's random-pad seed
+    }
+    if !r.ok {
+        return false;
+    }
+    for k in 0..13 {
+        if !ogun_read_art_skip(&mut r, version, k) {
+            return false;
+        }
+    }
+    for j in 0..4 {
+        if version < 5 && j == 0 {
+            continue; // no Forced-harmonics map before version 5
+        }
+        if ogun_read_curve_skip(&mut r).is_none() {
+            return false;
+        }
+    }
+    if !r.ok {
+        return false;
     }
     body.get(0x20a - 0x12c).copied().unwrap_or(0) != 0
 }
@@ -5973,6 +6059,120 @@ mod tests {
             assert!(pair[0] > pair[1], "releases are not strictly decreasing: {pair:?}");
         }
         assert!(seen_releases.len() >= 6);
+    }
+
+    // Ogun state builders (core/Ogun.cpp `parseState` / `readCurve` layout;
+    // the link-velocity flag at plugin +0x20a of FlParity190piTests.inc):
+    // a version >= 14 body — 256 parameter bytes, delay/EQ words, comment,
+    // 13 articulators, 4 maps. Curve versions 0/1/2 exercise every point
+    // size; `corrupt_env` writes a point count past readCurve's 100000 cap.
+    fn ogun_curve(ver: i32, corrupt: bool) -> Vec<u8> {
+        fn put(v: &mut Vec<u8>, x: i32) {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        let mut v = Vec::new();
+        put(&mut v, 3);
+        put(&mut v, ver);
+        put(&mut v, if corrupt { 100001 } else { 1 });
+        if ver >= 2 {
+            v.extend_from_slice(&0.0f64.to_le_bytes());
+            v.extend_from_slice(&0.5f64.to_le_bytes());
+        } else {
+            v.extend_from_slice(&0.0f32.to_le_bytes());
+            v.extend_from_slice(&0.5f32.to_le_bytes());
+        }
+        v.extend_from_slice(&0.0f32.to_le_bytes()); // point time
+        if ver >= 1 {
+            v.push(0); // point mode, then 3 skipped bytes
+            v.resize(v.len() + 3, 0);
+        }
+        for _ in 0..5 {
+            put(&mut v, 0);
+        }
+        v
+    }
+
+    fn ogun_art(corrupt_env: bool) -> Vec<u8> {
+        fn put(v: &mut Vec<u8>, x: i32) {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        let mut v = Vec::new();
+        put(&mut v, 3); // articulator version word
+        v.resize(v.len() + 12, 0); // base / env amount / LFO amount
+        v.extend_from_slice(&ogun_curve(0, corrupt_env)); // env, curve version 0
+        v.resize(v.len() + 16, 0); // ADSR words
+        v.extend_from_slice(&ogun_curve(1, false)); // LFO, version 1 (no lfoExtra)
+        v.resize(v.len() + 16, 0); // LFO knob words
+        for _ in 0..4 {
+            v.extend_from_slice(&ogun_curve(2, false)); // key / vel / X / Y maps
+        }
+        v
+    }
+
+    fn ogun_state(
+        version: u32,
+        flag: u8,
+        long_comment: bool,
+        autogun_seed: bool,
+        corrupt_env: bool,
+        truncate: bool,
+    ) -> Vec<u8> {
+        let mut body = vec![0u8; 0x100];
+        body[0xde] = flag; // plugin +0x20a (link velocity)
+        body.resize(0x103, 0); // delay bytes
+        body.resize(body.len() + 12, 0); // EQ band types
+        if version < 18 {
+            body.extend_from_slice(&2i32.to_le_bytes());
+            body.extend_from_slice(b"hi");
+        } else if long_comment {
+            body.push(0xff);
+            body.extend_from_slice(&2i32.to_le_bytes());
+            body.extend_from_slice(&[b'h', 0, b'i', 0]);
+        } else {
+            body.push(2);
+            body.extend_from_slice(&[b'h', 0, b'i', 0]);
+        }
+        if autogun_seed {
+            body.resize(body.len() + 4, 0);
+        }
+        for k in 0..13 {
+            body.extend_from_slice(&ogun_art(corrupt_env && k == 0));
+        }
+        for _ in 0..4 {
+            body.extend_from_slice(&ogun_curve(2, false));
+        }
+        if truncate {
+            let n = body.len() - 10;
+            body.truncate(n);
+        }
+        let mut state = version.to_le_bytes().to_vec();
+        state.extend_from_slice(&lynx_formats::inflate::zlib_stored(&body));
+        state
+    }
+
+    #[test]
+    fn ogun_link_velocity_valid_state_flag() {
+        assert!(ogun_links_velocity(&ogun_state(14, 1, false, false, false, false), false));
+        assert!(!ogun_links_velocity(&ogun_state(14, 0, false, false, false, false), false));
+    }
+
+    #[test]
+    fn ogun_link_velocity_comment_forms_and_autogun_seed() {
+        // version >= 18, 0xff long-form UTF-16 comment.
+        assert!(ogun_links_velocity(&ogun_state(18, 1, true, false, false, false), false));
+        // Autogun version >= 19 stores a 4-byte random-pad seed after the
+        // comment; without it the articulator walk desynchronises.
+        assert!(ogun_links_velocity(&ogun_state(19, 1, false, true, false, false), true));
+        assert!(!ogun_links_velocity(&ogun_state(19, 1, false, false, false, false), true));
+    }
+
+    #[test]
+    fn ogun_link_velocity_corrupt_curve_rejected_despite_flag() {
+        // readCurve rejects a point count over 100000: parseState fails, so
+        // no link-velocity loss line (the pre-full-parse probe reported it).
+        assert!(!ogun_links_velocity(&ogun_state(14, 1, false, false, true, false), false));
+        // A body truncated inside the last map curve is likewise rejected.
+        assert!(!ogun_links_velocity(&ogun_state(14, 1, false, false, false, true), false));
     }
 
     // Harmor state builders (core/Harmor.cpp `readCurve` / `readArt` /

@@ -18,7 +18,8 @@ use lynx_parity::{
     Baseline, OutputFormat, Rules, attribute_crates, audit_source, build_crate_diff,
     build_gap_report, build_triage, compare_baseline, format_audit, format_diff, format_gap_report,
     format_parity, format_parity_explained, format_triage, map_tests, parse_index,
-    parse_rust_test_list, run_and_store, scan_cpp_source_areas, scan_crate_modules,
+    parse_rust_test_list, parse_runner_options, run_and_store_with_options,
+    scan_cpp_source_areas, scan_crate_modules,
 };
 
 const USAGE: &str = "\
@@ -58,10 +59,15 @@ commands:
            --min-shared <n>      default 2
   run      run the oracle and the Rust tests side by side
            --crate <name>        required
-           --filter <text>       default empty (everything)
            --out <dir>           default parity-logs
            --oracle <script>     default scripts/oracle.sh
            --rust-dir <dir>      default .
+           C++ runner options are passed through (--filter/--exclude are
+           repeatable, --shard i/n, --weights/--times <file>, --no-times,
+           --list, a positional FL Data folder; the LYNX_TEST environment
+           variable adds one filter group). A plain single --filter keeps
+           the one-argument oracle call; richer options are passed as full
+           runner argv, which the oracle script must forward with \"$@\".
   audit    scan the Rust sources
            --crates-dir <dir>    default crates
            --format <text|markdown|json>
@@ -377,33 +383,43 @@ fn gap(args: &[String]) -> Result<(), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut crate_name: Option<String> = None;
-    let mut filter = String::new();
     let mut out = "parity-logs".to_owned();
     let mut oracle = "scripts/oracle.sh".to_owned();
     let mut rust_dir = ".".to_owned();
+    // Everything else is C++ runner argv, parsed by `parse_runner_options`.
+    let mut runner_cli: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--crate" => crate_name = Some(value(args, &mut i, "--crate")?),
-            "--filter" => filter = value(args, &mut i, "--filter")?,
             "--out" => out = value(args, &mut i, "--out")?,
             "--oracle" => oracle = value(args, &mut i, "--oracle")?,
             "--rust-dir" => rust_dir = value(args, &mut i, "--rust-dir")?,
-            other => return Err(format!("unknown run option {other:?}")),
+            "--filter" | "--exclude" | "--shard" | "--weights" | "--times" => {
+                runner_cli.push(args[i].clone());
+                if let Some(next) = args.get(i + 1) {
+                    runner_cli.push(next.clone());
+                    i += 1;
+                }
+            }
+            other => runner_cli.push(other.to_owned()),
         }
         i += 1;
     }
+
+    let lynx_test = std::env::var("LYNX_TEST").ok();
+    let options = parse_runner_options(&runner_cli, lynx_test.as_deref())?;
 
     let Some(crate_name) = crate_name else {
         return Err("run needs --crate <name>".to_owned());
     };
 
-    let record = run_and_store(
+    let record = run_and_store_with_options(
         Path::new(&oracle),
         Path::new(&rust_dir),
         &crate_name,
-        &filter,
+        &options,
         Path::new(&out),
     )
     .map_err(|error| format!("run failed: {error}"))?;
@@ -432,4 +448,41 @@ fn audit(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("cannot scan {crates_dir}: {error}"))?;
     emit(&format_audit(&report, format));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn run_rejects_bad_shard_with_the_cpp_message() {
+        assert_eq!(
+            run(&args(&["--crate", "lynx-parity", "--shard", "0/3"])),
+            Err("lynx_tests: --shard wants i/n with 1 <= i <= n, not 0/3".to_owned())
+        );
+    }
+
+    #[test]
+    fn run_rejects_unknown_runner_option_and_missing_filter_value() {
+        assert_eq!(
+            run(&args(&["--crate", "lynx-parity", "--bogus"])),
+            Err("lynx_tests: unknown option --bogus".to_owned())
+        );
+        assert_eq!(
+            run(&args(&["--crate", "lynx-parity", "--filter"])),
+            Err("lynx_tests: --filter needs a value".to_owned())
+        );
+    }
+
+    #[test]
+    fn run_still_needs_a_crate_after_valid_runner_options() {
+        assert_eq!(
+            run(&args(&["--filter", "picker", "--shard", "1/2"])),
+            Err("run needs --crate <name>".to_owned())
+        );
+    }
 }

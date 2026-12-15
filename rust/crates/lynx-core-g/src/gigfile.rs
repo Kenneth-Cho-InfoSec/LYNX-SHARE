@@ -878,4 +878,80 @@ mod tests {
         assert!((release_decay_rate(0) - 0.01053 * 256.0).abs() < 1e-12);
         let _ = MZone::default();
     }
+
+    #[test]
+    fn mode_tables_match_the_cpp() {
+        // core/GigFile.cpp modeInfo: 16-bit has modes 0 / 1 only; 24-bit has 2..5.
+        assert_eq!(mode_info(0, 16), Some((0, 16, 4096)));
+        assert_eq!(mode_info(1, 16), Some((4, 8, 2048)));
+        assert_eq!(mode_info(2, 16), None);
+        assert_eq!(mode_info(0, 24), None);
+        assert_eq!(mode_info(2, 24), Some((0, 24, 768)));
+        assert_eq!(mode_info(3, 24), Some((12, 16, 512)));
+        assert_eq!(mode_info(4, 24), Some((12, 12, 384)));
+        assert_eq!(mode_info(5, 24), Some((12, 8, 256)));
+        assert_eq!(mode_info(6, 24), None);
+        assert_eq!(mode_info(1, 8), None);
+    }
+
+    #[test]
+    fn stored_values_match_the_cpp_readers() {
+        // 8-bit signed
+        assert_eq!(stored_value(&[0xFF], 8, 0, 0), -1);
+        assert_eq!(stored_value(&[1, 2, 3], 8, 2, 1), 3);
+        // 16-bit little-endian signed, packed and strided
+        assert_eq!(stored_value(&[0x34, 0x12], 16, 0, 0), 0x1234);
+        assert_eq!(stored_value(&[0x00, 0x80], 16, 0, 0), -32768);
+        assert_eq!(stored_value(&[0, 0, 1, 0], 16, 1, 2), 1);
+        // 24-bit signed
+        assert_eq!(stored_value(&[0xFF, 0xFF, 0xFF], 24, 0, 0), -1);
+        assert_eq!(stored_value(&[0x00, 0x00, 0x80], 24, 0, 0), -8388608);
+        // 12-bit packed pairs: low nibble first, sign-extended
+        let p = [0xAB, 0xCD, 0xEF];
+        assert_eq!(stored_value(&p, 12, 0, 0), 0xDAB - 0x1000);
+        assert_eq!(stored_value(&p, 12, 1, 0), 0xEFC - 0x1000);
+        // unknown width reads 0
+        assert_eq!(stored_value(&[1, 2, 3], 7, 0, 0), 0);
+        // a planar block pads an odd 12-bit count to a whole 3-byte pair
+        assert_eq!(block_bytes(12, 3), 6);
+        assert_eq!(block_bytes(12, 4), 6);
+        assert_eq!(block_bytes(16, 3), 6);
+        assert_eq!(block_bytes(24, 2), 6);
+        assert_eq!(block_bytes(8, 3), 3);
+    }
+
+    #[test]
+    fn decompress_rejects_damaged_streams_and_bounds_output() {
+        // only 1 / 2 channels and 16 / 24 bits, truncated bits 0..23
+        assert!(decompress(&[0, 0, 0], 0, 16, 0, 1024).0.is_empty());
+        assert!(decompress(&[0, 0, 0], 3, 16, 0, 1024).0.is_empty());
+        assert!(decompress(&[0], 1, 8, 0, 1024).0.is_empty());
+        assert!(decompress(&[0], 1, 16, -1, 1024).0.is_empty());
+        assert!(decompress(&[0], 1, 16, 24, 1024).0.is_empty());
+        // a 16-bit stream cannot use a 24-bit mode
+        assert!(decompress(&[2, 1, 2, 3], 1, 16, 0, 1024).0.is_empty());
+        // a coded mode with a cut header produces nothing
+        let (out, frames) = decompress(&[1, 0, 0], 1, 16, 0, 1024);
+        assert!(out.is_empty() && frames == 0);
+        // a short last frame: count = (remaining - headers) * 8 / width
+        let (out, frames) = decompress(&[0, 1, 0, 2, 0], 1, 16, 0, 1024);
+        assert_eq!(frames, 2);
+        assert_eq!(out.len(), 4);
+        // the max_bytes cap is exact: one byte less drops the whole stream
+        let (out, frames) = decompress(&[0, 1, 0, 2, 0], 1, 16, 0, 4);
+        assert_eq!((out.len(), frames), (4, 2));
+        assert!(decompress(&[0, 1, 0, 2, 0], 1, 16, 0, 3).0.is_empty());
+    }
+
+    #[test]
+    fn time_and_release_helpers_match_the_cpp() {
+        assert_eq!(time_of(0), 1.0);
+        assert_eq!(time_of(1), 1.000000008813822);
+        // releaseDecayRate halves with every decay step, clamped to 0..8
+        for d in 0..=8 {
+            assert!((release_decay_rate(d) - 0.01053 * (256 >> d) as f64).abs() < 1e-15, "{d}");
+        }
+        assert_eq!(release_decay_rate(-5), release_decay_rate(0));
+        assert_eq!(release_decay_rate(99), release_decay_rate(8));
+    }
 }

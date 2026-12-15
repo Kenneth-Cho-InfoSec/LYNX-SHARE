@@ -203,4 +203,47 @@ mod tests {
         assert_eq!(FILTER_SLOPES, [18, 6]);
         assert!(FILTER_BANDS[0][0] < FILTER_BANDS[1][0]);
     }
+
+    #[test]
+    fn corner_rows_match_the_cpp_tables() {
+        // First and last rows of `api550a`, `api550b` and `api560` in core/WavesApiEq.h.
+        assert_eq!(api_550a(0, 0, 0, 0), Band { shape: 2, hz: 158.8572, db: -13.51316, q: 0.3921513 });
+        assert_eq!(api_550a(2, 1, 4, 9), Band { shape: 1, hz: 16233.31, db: 10.95201, q: 0.8155553 });
+        assert_eq!(api_550b(0, 0, 0, 0), Band { shape: 1, hz: 20.08589, db: -12.15495, q: 0.2696257 });
+        assert_eq!(api_550b(3, 1, 6, 9), Band { shape: 1, hz: 20757.86, db: 9.760485, q: 0.9538479 });
+        assert_eq!(api_560(0, 0), Band { shape: 1, hz: 28.96075, db: -12.53467, q: 1.060176 });
+        assert_eq!(api_560(9, 9), Band { shape: 1, hz: 16031.72, db: 13.60641, q: 2.03617 });
+    }
+
+    #[test]
+    fn flat_and_filter_rows_match_the_cpp_tables() {
+        assert_eq!(flat_550a(), vec![
+            Band { shape: 4, hz: 14.31977, db: 1.449996, q: 1.0 },
+            Band { shape: 1, hz: 30000.0, db: -2.170970, q: 6.693902 },
+        ]);
+        assert_eq!(flat_550b(), vec![
+            Band { shape: 4, hz: 10.0, db: 3.006402, q: 1.0 },
+            Band { shape: 2, hz: 17.19971, db: -0.8357204, q: 0.567766 },
+            Band { shape: 1, hz: 16149.95, db: 0.1956780, q: 0.7874477 },
+        ]);
+        assert_eq!(FLAT_OUTPUT_550B, -0.04546773);
+        assert_eq!(FILTER_BANDS, [[20.6169, 0.3327589], [20560.03, 3.30936]]);
+    }
+
+    #[test]
+    fn gain_and_frequency_lists_match_the_cpp() {
+        assert_eq!(GAINS_550, [-12.0, -9.0, -6.0, -4.0, -2.0, 2.0, 4.0, 6.0, 9.0, 12.0]);
+        assert_eq!(GAINS_560, [-12.0, -9.0, -6.0, -3.0, -1.5, 1.5, 3.0, 6.0, 9.0, 12.0]);
+        assert_eq!(FREQS_550A, [
+            [50.0, 100.0, 200.0, 300.0, 400.0],
+            [400.0, 800.0, 1500.0, 3000.0, 5000.0],
+            [5000.0, 7000.0, 10000.0, 12500.0, 15000.0],
+        ]);
+        assert_eq!(FREQS_550B, [
+            [30.0, 40.0, 50.0, 100.0, 200.0, 300.0, 400.0],
+            [75.0, 150.0, 180.0, 240.0, 500.0, 700.0, 1000.0],
+            [800.0, 1500.0, 3000.0, 5000.0, 8000.0, 10000.0, 12500.0],
+            [2500.0, 5000.0, 7000.0, 10000.0, 12500.0, 15000.0, 20000.0],
+        ]);
+    }
 }

@@ -2,9 +2,9 @@
 //! the generic point `Curve`, the articulator time envelope (`EnvDef`), the
 //! parametric LFO (`LfoGen`) and the articulators (`Art` / `ArtState`).
 //!
-//! The derived `Part`/`Patch` and the sample `Engine` render are not ported yet;
-//! see `PORTING.md`. Types follow the C++ (`f64` where the model holds a Python
-//! float, rounded through `f32` at the same places).
+//! The derived `Part`/`Patch` live in `harmor_patch`; the sample `Engine`
+//! render is not ported yet, see `PORTING.md`. Types follow the C++ (`f64`
+//! where the model holds a Python float, rounded through `f32` at the same places).
 
 use crate::harmor::{ArtData, CurveData, Point};
 

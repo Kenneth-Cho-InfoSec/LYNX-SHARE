@@ -241,4 +241,115 @@ mod tests {
         assert_eq!(from_text("p99:1 x:2 junk p3:1", &mut 1.0, 8).len(), 1);
         assert_eq!(from_text("p1:1 p2:1 p3:1 p4:1 p5:1 p6:1", &mut 1.0, 8).len(), MAX_ADDED);
     }
+
+    // StackedLanes.h heights(): the gaps come off the total, an empty set has no lanes, one lane takes it all.
+    #[test]
+    fn heights_reserve_the_gaps_and_handle_empty_and_single() {
+        assert_eq!(heights(&[], 100, 5), Vec::<i32>::new());
+        assert_eq!(heights(&[1.0], 100, 5), vec![100]); // no gap beside a single lane
+        let h = heights(&[1.0, 1.0, 1.0], 200, 5);
+        assert_eq!(h.iter().sum::<i32>(), 200 - 5 * 2); // total minus the gaps
+        assert!(h.iter().all(|&x| x >= MIN_HEIGHT));
+        // a gap larger than the total leaves no room, never a negative height
+        assert_eq!(heights(&[1.0, 1.0], 1, 10), vec![0, 0]);
+    }
+
+    // heights(): each weight is clamped to [minWeight, maxWeight] before it is shared out.
+    #[test]
+    fn heights_clamp_weights() {
+        assert_eq!(heights(&[0.0, 100.0], 100, 0), heights(&[MIN_WEIGHT, MAX_WEIGHT], 100, 0));
+        let h = heights(&[0.0, 100.0], 100, 0);
+        assert_eq!(h.iter().sum::<i32>(), 100);
+        assert!(h[0] < h[1]);
+    }
+
+    // StackedLanes.h dragBoundary(): a bad index does nothing, the pair's sum stays, every weight stays in range.
+    #[test]
+    fn drag_boundary_edges() {
+        let mut w = vec![1.0f32, 2.0, 3.0];
+        let before = w.clone();
+        drag_boundary(&mut w, 300, -1, 20);
+        assert_eq!(w, before);
+        drag_boundary(&mut w, 300, 2, 20); // no lane 3
+        assert_eq!(w, before);
+
+        let mut w = vec![20.0f32, -3.0, 0.0]; // out of range: clamped first
+        drag_boundary(&mut w, 300, 0, 10);
+        // (the float subtraction can leave the partner a hair under minWeight, as in the C++)
+        assert!(w.iter().all(|&x| (MIN_WEIGHT - 1e-5..=MAX_WEIGHT).contains(&x)), "{w:?}");
+        assert!((w[0] + w[1] - (MAX_WEIGHT + MIN_WEIGHT)).abs() < 1e-5);
+
+        let mut w = vec![1.0f32, 1.0, 1.0];
+        drag_boundary(&mut w, 300, 1, 15); // the last draggable boundary
+        assert!((w[1] + w[2] - 2.0).abs() < 1e-5);
+        assert!((w[0] - 1.0).abs() < 1e-5); // the other lane keeps its height
+
+        // too little room for the spare pixels: the weights are clamped, then nothing moves
+        let mut w = vec![1.0f32, 1.0, 1.0];
+        drag_boundary(&mut w, 9, 0, 50);
+        assert_eq!(w, vec![1.0, 1.0, 1.0]);
+    }
+
+    // StackedLanes.h fromText(): weights clamp, "b" sets the bottom weight, bad heads are skipped.
+    #[test]
+    fn from_text_clamps_and_filters() {
+        let mut bottom = 1.0f32;
+        let lanes = from_text("p1:0.01 p2:9", &mut bottom, 8);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].weight, MIN_WEIGHT);
+        assert_eq!(lanes[1].weight, MAX_WEIGHT);
+
+        let mut bottom = 1.0f32;
+        let lanes = from_text("p1:1.234 b:2.5", &mut bottom, 8);
+        assert!((lanes[0].weight - 1.234).abs() < 1e-6);
+        assert!((bottom - 2.5).abs() < 1e-6); // "b" is not a lane
+        assert_eq!(lanes.len(), 1);
+
+        let mut bottom = 1.0f32;
+        from_text("b:0.5 b:9", &mut bottom, 8); // the last "b" wins, clamped
+        assert_eq!(bottom, MAX_WEIGHT);
+
+        // property bounds: p0 and p9 are dropped with lastProperty 8, p8 kept
+        let mut bottom = 1.0f32;
+        assert_eq!(from_text("p0:1 p9:1 p8:1", &mut bottom, 8).len(), 1);
+        assert_eq!(from_text("p0:1 p9:1", &mut bottom, 8).len(), 0);
+    }
+
+    // StackedLanes.h fromText(): an event head needs four dot parts and a positive kind.
+    #[test]
+    fn from_text_event_targets() {
+        let mut bottom = 1.0f32;
+        let lanes = from_text("e1.2.3.4:1 e3.2.0:1 e0.1.2.3:1", &mut bottom, 8);
+        assert_eq!(lanes.len(), 1); // the 3-part and the kind-0 heads are dropped
+        assert_eq!(lanes[0].target, Some(AutomationTarget { kind: 1, index: 2, slot: 3, param: 4 }));
+        // a trailing dot still yields the fourth part (atoi of "")
+        let lanes = from_text("e1.2.3.:1", &mut bottom, 8);
+        assert_eq!(lanes[0].target, Some(AutomationTarget { kind: 1, index: 2, slot: 3, param: 0 }));
+        // extra parts are ignored after the fourth
+        let lanes = from_text("e1.2.3.4.5:1", &mut bottom, 8);
+        assert_eq!(lanes[0].target, Some(AutomationTarget { kind: 1, index: 2, slot: 3, param: 4 }));
+    }
+
+    // StackedLanes.h fromText(): tokens without a colon, or with an unknown head, are skipped.
+    #[test]
+    fn from_text_skips_junk_tokens() {
+        let mut bottom = 1.0f32;
+        let lanes = from_text("junk :1 x:2 p1:1", &mut bottom, 8);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].property, 1);
+        // an empty weight is atof("") = 0, clamped to the minimum
+        let lanes = from_text("p1:", &mut bottom, 8);
+        assert_eq!(lanes[0].weight, MIN_WEIGHT);
+    }
+
+    // StackedLanes.h toText(): weights round to two decimals, targets keep their four fields.
+    #[test]
+    fn to_text_rounds_and_formats() {
+        assert_eq!(to_text(&[], 1.0), "b:1");
+        let lanes = vec![
+            Lane { property: 7, target: None, weight: 0.756 },
+            Lane { property: 1, target: Some(AutomationTarget { kind: 3, index: 1, slot: 2, param: 4 }), weight: 0.2 },
+        ];
+        assert_eq!(to_text(&lanes, 0.754), "p7:0.76 e3.1.2.4:0.2 b:0.75");
+    }
 }

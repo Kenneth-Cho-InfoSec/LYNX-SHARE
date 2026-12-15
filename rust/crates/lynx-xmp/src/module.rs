@@ -67,6 +67,9 @@ pub struct Instrument {
     /// IT initial filter cutoff/resonance, raw file bytes (0x80 set flag)
     pub ifc: i32,
     pub ifr: i32,
+    /// IT random volume/pan variation packed as C `sub->rvv`:
+    /// low byte rv (volume swing 0..100), high byte rp (pan swing 0..64).
+    pub rvv: i32,
     /// IT default pan 0..255 (dfp*4) or -1 = none
     pub dfp: i32,
     /// S3M OPL2 slot: header decoded, no PCM sample exists
@@ -94,6 +97,7 @@ impl Default for Instrument {
             dca: 0,
             ifc: 0x80,
             ifr: 0x80,
+            rvv: 0,
             dfp: -1,
             opl: false,
             opl_regs: [0; 12],
@@ -113,6 +117,8 @@ pub struct Sample {
     pub c5spd: u32,
     pub vol: i32,
     pub pan: i32,
+    /// IT sample global volume (header byte 17, clamped 0..64 in C subs).
+    pub gvl: i32,
 }
 
 pub const SMP_16BIT: u32 = 1;

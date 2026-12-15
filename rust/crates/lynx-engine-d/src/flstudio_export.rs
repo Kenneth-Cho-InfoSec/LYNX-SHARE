@@ -3,17 +3,23 @@
 //! `.zip` with the `.flp` and every sample stored by file name, made unique case-insensitively)
 //! and the export report as text. Every write is checked and atomic (`safe_write`).
 //!
-//! Boundary: `options_for` (the plugin host's FL wrapper records, FL's installation folders,
-//! sample lengths) and `export_project`'s render plan (`flpexport::planRenders`, freezing
-//! channels/inserts through `ExportJob`) need the plugin host, the audio engine and
-//! `core/FlpExport`'s plan/render song builders, which are not in this workspace's Rust core
-//! yet. [`write_package`] takes the finished `.flp` bytes and the samples to pack; the caller
+//! Boundary: `export_project`'s render plan (`flpexport::planRenders`, freezing
+//! channels/inserts through `ExportJob`) needs the audio engine and `core/FlpExport`'s
+//! plan/render song builders, which are not in this workspace's Rust core yet.
+//! [`write_package`] takes the finished `.flp` bytes and the samples to pack; the caller
 //! (the app's export pipeline) supplies them.
+//!
+//! `optionsFor`'s decisions are ported below ([`fl_factory_data`], [`folder_exists`],
+//! [`sample_seconds`], [`PluginRecordCache`]); its machinery stays the caller's: `findFlStudio`
+//! supplies the install dir candidate, the plugin host answers the record lookup, and an audio
+//! reader probes a sample's (length, sample rate) — exactly the closures the C++ lambda fields
+//! (`folderExists`, `sampleSeconds`, `pluginRecord`) are wired from.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lynx_core::song::Song;
+use lynx_core::song::channel::ForeignPlugin;
+use lynx_core::song::{EffectKind, InstrumentKind, PluginRef, Song};
 use lynx_formats::zip::{self, NewEntry};
 
 /// What an FL Studio export did (the C++ `flpexport::Report` lists).
@@ -159,6 +165,96 @@ pub fn song_sample_paths(song: &Song) -> Vec<PathBuf> {
     out
 }
 
+/// `flpexport::LynxOnly` (`core/FlpExport.h`): what to do with LYNX-only instruments and
+/// inserts — `optionsFor`'s `mode` argument, passed through unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LynxOnly {
+    /// Option A: render to audio first.
+    #[default]
+    RenderAudio,
+    /// Option B: substitute the nearest FL plugin where a clean mapping exists.
+    Substitute,
+}
+
+/// `optionsFor`'s `flFactoryData` decision: FL's install folder (%FLStudioFactoryData%) when
+/// `findFlStudio`'s candidate is a directory on this computer, else "" (no FL here).
+pub fn fl_factory_data(install_dir: Option<&Path>) -> String {
+    match install_dir {
+        Some(dir) if dir.is_dir() => dir.to_string_lossy().into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// `optionsFor`'s `folderExists`: whether a folder exists on this computer — an absolute path
+/// naming a directory (a Windows path is not absolute on Linux/macOS, so it reads as absent).
+pub fn folder_exists(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute() && path.is_dir()
+}
+
+/// `optionsFor`'s `sampleSeconds`: a sample's length in seconds (0 = unknown). `probe` is the
+/// format reader: `(lengthInSamples, sampleRate)` for a path it can read. A relative or missing
+/// path, no reader, or a non-positive sample rate all read as 0.
+pub fn sample_seconds(path: &str, probe: &dyn Fn(&Path) -> Option<(i64, f64)>) -> f64 {
+    let path = Path::new(path);
+    if !path.is_absolute() || !path.is_file() {
+        return 0.0;
+    }
+    match probe(path) {
+        Some((length_in_samples, sample_rate)) if sample_rate > 0.0 => length_in_samples as f64 / sample_rate,
+        _ => 0.0,
+    }
+}
+
+/// `optionsFor (host, mode, song)`: the plugin-record snapshot. The song's hosted plugins —
+/// instrument channels and mixer insert effects — are looked up once, keyed by
+/// `(id, state, instrument)`, and afterwards a record is answered only from that snapshot: a
+/// plugin the song does not name reads as not known (`None`), never a fresh lookup. With no
+/// host the C++ returns the base options (no record lookup at all); here that is simply not
+/// building a cache.
+#[derive(Clone, Debug, Default)]
+pub struct PluginRecordCache {
+    records: BTreeMap<(String, String, bool), Option<ForeignPlugin>>,
+}
+
+impl PluginRecordCache {
+    pub fn new(song: &Song, lookup: &dyn Fn(&PluginRef, bool) -> Option<ForeignPlugin>) -> Self {
+        let mut cache = Self::default();
+        for channel in song.channels.iter() {
+            if channel.instrument == InstrumentKind::Plugin {
+                cache.look(&channel.plugin, true, lookup);
+            }
+        }
+        for track in song.mixer.iter() {
+            for effect in track.effects.iter() {
+                if effect.kind == EffectKind::Plugin {
+                    cache.look(&effect.plugin, false, lookup);
+                }
+            }
+        }
+        cache
+    }
+
+    fn look(&mut self, plugin: &PluginRef, instrument: bool, lookup: &dyn Fn(&PluginRef, bool) -> Option<ForeignPlugin>) {
+        let key = (plugin.id.clone(), plugin.state.str().to_string(), instrument);
+        self.records.entry(key).or_insert_with(|| lookup(plugin, instrument));
+    }
+
+    /// The snapshot's record for a hosted plugin (the C++ `pluginRecord` of the song overload).
+    pub fn record(&self, plugin: &PluginRef, instrument: bool) -> Option<ForeignPlugin> {
+        let key = (plugin.id.clone(), plugin.state.str().to_string(), instrument);
+        self.records.get(&key).cloned().flatten()
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 /// The report as text (the headings in the UI's language when `translate` is given).
 pub fn report_text(written: &Written, translate: Option<&dyn Fn(&str) -> String>) -> String {
     let t = |english: &str| -> String { translate.map(|f| f(english)).unwrap_or_else(|| english.to_string()) };
@@ -287,5 +383,93 @@ mod tests {
         assert!(translated.starts_with("[Exported exactly] (1)"), "{translated}");
 
         assert_eq!(report_text(&Written::default(), None), "");
+    }
+
+    // optionsFor (FlStudioExport.cpp:22-42): factory data only for a real install dir,
+    // folderExists only for an absolute directory, sampleSeconds gated as the lambda gates
+    #[test]
+    fn options_for_factory_folder_and_sample_decisions() {
+        let dir = temp_dir("options");
+        let file = dir.join("sample.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+
+        assert_eq!(fl_factory_data(Some(&dir)), dir.to_string_lossy().into_owned());
+        assert_eq!(fl_factory_data(Some(&dir.join("missing"))), "");
+        assert_eq!(fl_factory_data(Some(&file)), "", "a file is not an install folder");
+        assert_eq!(fl_factory_data(None), "");
+        assert_eq!(LynxOnly::default(), LynxOnly::RenderAudio);
+        assert_ne!(LynxOnly::Substitute, LynxOnly::RenderAudio);
+
+        assert!(folder_exists(dir.to_str().unwrap()));
+        assert!(!folder_exists(file.to_str().unwrap()));
+        assert!(!folder_exists("relative/dir"));
+        assert!(!folder_exists(""));
+        assert!(!folder_exists("C:\\Users\\someone\\Projects"));
+
+        let probe = |path: &Path| {
+            if path.ends_with("sample.wav") {
+                Some((96_000, 48_000.0))
+            } else {
+                None
+            }
+        };
+        assert_eq!(sample_seconds(file.to_str().unwrap(), &probe), 2.0);
+        assert_eq!(sample_seconds("relative/sample.wav", &probe), 0.0);
+        assert_eq!(sample_seconds(dir.join("gone.wav").to_str().unwrap(), &probe), 0.0);
+        assert_eq!(sample_seconds(file.to_str().unwrap(), &|_| None), 0.0);
+        assert_eq!(sample_seconds(file.to_str().unwrap(), &|_| Some((100, 0.0))), 0.0);
+        assert_eq!(sample_seconds(file.to_str().unwrap(), &|_| Some((100, -44_100.0))), 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plugin_ref(id: &str, state: &str) -> PluginRef {
+        PluginRef { id: id.to_string(), state: state.into(), ..Default::default() }
+    }
+
+    // optionsFor (host, mode, song) (FlStudioExport.cpp:44-69): looked up once per
+    // (id, state, instrument) from the song's plugin channels and insert effects, then
+    // answered only from the snapshot
+    #[test]
+    fn plugin_record_cache_snapshots_the_song_once() {
+        use lynx_core::song::channel::ForeignPluginFormat;
+        use lynx_core::song::{ChannelDef, EffectSlot, MixerTrack};
+        use std::cell::RefCell;
+
+        let asked: RefCell<Vec<(String, String, bool)>> = RefCell::new(Vec::new());
+        let record_a = ForeignPlugin { format: ForeignPluginFormat::Vst3, name: "A".into(), ..Default::default() };
+        let lookup = |plugin: &PluginRef, instrument: bool| {
+            asked.borrow_mut().push((plugin.id.clone(), plugin.state.str().to_string(), instrument));
+            if plugin.id == "a" {
+                Some(record_a.clone())
+            } else {
+                None
+            }
+        };
+
+        let mut song = Song::default();
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Plugin, plugin: plugin_ref("a", "s1"), ..Default::default() });
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Plugin, plugin: plugin_ref("a", "s1"), ..Default::default() }); // duplicate key
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Synth, plugin: plugin_ref("z", "s9"), ..Default::default() });
+        let mut track = MixerTrack::default();
+        track.effects.push(EffectSlot { kind: EffectKind::Plugin, plugin: plugin_ref("b", "s2"), ..Default::default() });
+        track.effects.push(EffectSlot { kind: EffectKind::Eq, plugin: plugin_ref("y", "s8"), ..Default::default() });
+        song.mixer.push(track);
+
+        let cache = PluginRecordCache::new(&song, &lookup);
+        assert_eq!(
+            asked.borrow().clone(),
+            vec![
+                ("a".to_string(), "s1".to_string(), true),
+                ("b".to_string(), "s2".to_string(), false),
+            ],
+            "each plugin key looked up once, channels then inserts, non-plugins skipped"
+        );
+        assert_eq!(cache.len(), 2);
+
+        assert_eq!(cache.record(&plugin_ref("a", "s1"), true), Some(record_a.clone()));
+        assert_eq!(cache.record(&plugin_ref("b", "s2"), false), None, "the snapshot holds the host's None");
+        assert_eq!(cache.record(&plugin_ref("a", "s1"), false), None, "the other slot of the same plugin is not in the snapshot");
+        assert_eq!(cache.record(&plugin_ref("never", "asked"), true), None);
+        assert_eq!(asked.borrow().len(), 2, "record() never looks anything up");
     }
 }

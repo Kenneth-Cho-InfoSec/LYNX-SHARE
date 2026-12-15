@@ -294,6 +294,32 @@ pub fn display_value(index: usize, v: f32) -> String {
     }
 }
 
+/// FL Soundfont Player's velocity law (round 190qo): `(v / 0.78125)^0.75`, scaled so velocity
+/// 100 keeps the SF2 curve's level there. The instrument picks this over `velocity_gain01` only
+/// for the default curve on the current engine revision; that gate stays with the instrument.
+pub fn fl_velocity_gain(velocity01: f32) -> f32 {
+    let at100 = (99.0f32 / 127.0) * (99.0 / 127.0); // the SF2 curve's level at FL's velocity 100
+    at100 * (velocity01.clamp(0.0, 1.0) / 0.78125f32).powf(0.75)
+}
+
+/// The `pVelocityCurve` gain law: 1 linear, 2 soft, 3 hard, 4 fixed, anything else the SF2
+/// default (`v * v`, 960 cB concave). `curve` is the parameter value, truncated like the C++ cast.
+pub fn velocity_gain01(curve: f32, v01: f32) -> f32 {
+    let v = v01.clamp(0.0, 1.0);
+    match curve as i32 {
+        1 => v,
+        2 => v.sqrt(),
+        3 => v * v * v,
+        4 => 1.0,
+        _ => v * v,
+    }
+}
+
+/// `velocityGain(vel)`: the gain law at a MIDI velocity over 127.
+pub fn velocity_gain(curve: f32, vel: i32) -> f32 {
+    velocity_gain01(curve, vel as f32 / 127.0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresetInfo {
     pub name: String,
@@ -466,7 +492,8 @@ pub fn param_from_fl(fl_index: i32, raw: i32) -> Option<(usize, f32)> {
             let v = if raw <= -128 {
                 0.0f32
             } else {
-                let t = (1000.min((raw * 1000 / 127).abs()) as f64 / 1000.0).sqrt() as f32;
+                // i64: raw comes from a saved FL state and can be any i32; raw * 1000 overflowed i32
+                let t = ((raw as i64 * 1000 / 127).abs().min(1000) as f64 / 1000.0).sqrt() as f32;
                 0.5 + 0.5 * t
             };
             Some((P_LFO_AMOUNT, v))
@@ -547,4 +574,276 @@ pub fn params_from_fl(fl: &FlPlayerState, font_presets: &[PresetInfo]) -> [f32; 
     p[P_POLYPHONY] = 256.0; // (FL: 512 voices, the channel's own limit on top)
     p[P_BEND_RANGE] = 2.0;
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preset(name: &str, bank: i32, program: i32) -> PresetInfo {
+        PresetInfo { name: name.to_string(), bank, program }
+    }
+
+    /// The FL state builder of `soundfont158_fl_state_import` (version 6).
+    fn fl_state(p: [i32; 13], path: &str, preset_index: i32, resampling: i32, program_mode: i32, reverb_built_in: bool) -> Vec<u8> {
+        let mut s = Vec::new();
+        let i32s = |s: &mut Vec<u8>, v: i32| s.extend_from_slice(&v.to_le_bytes());
+        i32s(&mut s, 6);
+        for v in p {
+            i32s(&mut s, v);
+        }
+        s.push(path.len() as u8);
+        s.extend_from_slice(path.as_bytes());
+        i32s(&mut s, -1);
+        s.push(reverb_built_in as u8);
+        i32s(&mut s, 4);
+        s.push(0);
+        s.push(1);
+        s.push(1);
+        s.push(0);
+        i32s(&mut s, resampling);
+        i32s(&mut s, 1);
+        i32s(&mut s, preset_index);
+        s.push(0);
+        s.push(0);
+        s.push(1);
+        i32s(&mut s, program_mode);
+        s
+    }
+
+    // soundfont158_params_roundtrip
+    #[test]
+    fn params_roundtrip_like_the_cpp_test() {
+        let d = default_params();
+        assert_eq!(d.len(), PARAM_COUNT);
+        assert_eq!(read_params(&[]), d);
+        // out of range / NaN / truncated states read as valid values
+        let q = read_params(&[999.0, f32::NAN, -5.0]);
+        assert_eq!(q[P_BANK], 128.0);
+        assert_eq!(q[P_PROGRAM], 0.0);
+        assert_eq!(q[P_REVERB_AMOUNT], 0.0);
+        assert_eq!(q[P_POLYPHONY], 64.0);
+        for i in 0..PARAM_COUNT {
+            let info = param_info(i);
+            assert!((denormalise(i, normalise(i, info.def)) - info.def).abs() < 1.0e-4, "param {i}");
+            assert!(!display_value(i, info.def).is_empty(), "param {i}");
+        }
+    }
+
+    #[test]
+    fn automatable_excludes_bank_program_and_send_tracks() {
+        for i in 0..PARAM_COUNT {
+            let expected = i != P_BANK && i != P_PROGRAM && i != P_REVERB_TRACK && i != P_CHORUS_TRACK;
+            assert_eq!(automatable(i), expected, "param {i}");
+        }
+        assert!(!automatable(PARAM_COUNT));
+        assert!(!automatable(usize::MAX));
+    }
+
+    // soundfont158_fl_state_import, the pure part (no FLP import, no rendering)
+    #[test]
+    fn fl_state_import_like_the_cpp_test() {
+        let path = "x.sf2";
+        let p = [1, 0, 128, 256, 127, 100, 250, -1, 50, -1, 127, -1, 127];
+        let state = fl_state(p, path, 1, 6, 1, true);
+        let mut fl = FlPlayerState::default();
+        assert!(parse_fl_player_state(&state, &mut fl));
+        assert_eq!(fl.version, 6);
+        assert_eq!(fl.path, path);
+        assert_eq!(fl.preset_index, 1);
+        assert_eq!(fl.resampling, 6);
+        assert_eq!(fl.program_mode, 1);
+        assert!(fl.reverb_built_in && !fl.chorus_built_in && fl.chorus_target == 4);
+        assert!(!fl.velocity_filter && !fl.emu_envelope && !fl.reverb_level);
+        assert!(fl.chorus_level); // FL's loader puts both level bytes into the reverb box
+        // damaged / short / other versions are rejected, never read past the end
+        for n in 0..57 {
+            assert!(!parse_fl_player_state(&state[..n], &mut fl), "len {n}");
+        }
+        let mut wrong = state.clone();
+        wrong[0] = 9;
+        assert!(!parse_fl_player_state(&wrong, &mut fl));
+        for n in 57..state.len() {
+            let _ = parse_fl_player_state(&state[..n], &mut fl); // accepted or rejected, never a panic
+        }
+
+        assert!(parse_fl_player_state(&state, &mut fl)); // the truncation sweep above overwrote it
+        let presets = [preset("Low", 0, 5), preset("Kit", 128, 0), preset("High", 0, 2)];
+        let q = read_params(&params_from_fl(&fl, &presets));
+        assert_eq!(q[P_BANK], 0.0); // sorted index 1 of (0:2, 0:5, 128:0)
+        assert_eq!(q[P_PROGRAM], 5.0);
+        assert_eq!(display_value(P_ATTACK, q[P_ATTACK]), "100 ms");
+        assert_eq!(display_value(P_DECAY, q[P_DECAY]), "1.00 s");
+        assert_eq!(display_value(P_RELEASE, q[P_RELEASE]), "200 ms");
+        assert_eq!(q[P_SUSTAIN], 0.0);
+        assert_eq!(q[P_LFO_DELAY], 0.0);
+        assert_eq!(q[P_LFO_SPEED], 0.0);
+        assert_eq!(display_value(P_LFO_AMOUNT, q[P_LFO_AMOUNT]), "+1000 cents");
+        assert!((q[P_CUTOFF] - 1.0).abs() < 1.0e-6);
+        assert_eq!(display_value(P_REVERB_AMOUNT, q[P_REVERB_AMOUNT]), "100 %");
+        assert_eq!(display_value(P_CHORUS_AMOUNT, q[P_CHORUS_AMOUNT]), "2000 %");
+        assert_eq!(q[P_REVERB_OVERRIDE], 0.0);
+        assert_eq!(q[P_CHORUS_OVERRIDE], 1.0);
+        assert_eq!(q[P_REVERB_BUILT_IN], 1.0);
+        assert_eq!(q[P_CHORUS_BUILT_IN], 0.0);
+        assert_eq!(q[P_CHORUS_TRACK], 5.0);
+        assert_eq!(q[P_RESAMPLING], 2.0);
+        assert_eq!(q[P_PROGRAM_MODE], 1.0);
+        assert_eq!(q[P_VELOCITY_TO_CUTOFF], 0.0);
+        assert_eq!(q[P_MOD_WHEEL], 1.0);
+        assert_eq!(display_value(P_MOD_WHEEL, q[P_MOD_WHEEL]), "100 %");
+
+        // a version 2 state: P0/P1 pick the preset (129 = drum kit 0), v3+ fields stay default
+        let mut v2 = fl_state([129, 0, 128, 128, 0, -1, -1, -1, -1, -1, -128, -1, -1], path, 0, 4, 0, false);
+        v2[0] = 2;
+        v2.truncate(4 + 52 + 1 + path.len() + 11);
+        let mut fl2 = FlPlayerState::default();
+        assert!(parse_fl_player_state(&v2, &mut fl2));
+        assert_eq!(fl2.version, 2);
+        let r = read_params(&params_from_fl(&fl2, &presets));
+        assert_eq!(r[P_BANK], 128.0);
+        assert_eq!(r[P_PROGRAM], 0.0);
+        assert_eq!(r[P_ATTACK], 0.0);
+        assert_eq!(r[P_LFO_AMOUNT], 0.0);
+        assert_eq!(r[P_CUTOFF], 0.0);
+        assert_eq!(r[P_RESAMPLING], 1.0);
+    }
+
+    #[test]
+    fn fl_automation_half_way_on_attack_displays_297_s() {
+        let (param, value) = automation_from_fl(5, 0.5).expect("P5 is automatable");
+        assert_eq!(param, P_ATTACK); // FL's scale: half way on A (-1..5940) = 2969 ms
+        assert_eq!(display_value(param, denormalise(param, value)), "2.97 s");
+        assert_eq!(automation_from_fl(0, 0.5), None); // P0 (patch) is not automatable in FL
+        assert_eq!(automation_from_fl(1, 0.5), None);
+        assert_eq!(automation_from_fl(5, f32::NAN), None);
+        assert_eq!(automation_from_fl(99, 0.5), None);
+        assert_eq!(fl_param_range(5), (-1, 5940));
+        assert_eq!(fl_param_range(99), (0, 0));
+    }
+
+    // soundfont158_velocity_layers_and_presets: the FL law's ratio at velocities 0.6 and 1.0
+    #[test]
+    fn velocity_gains_match_the_cpp_laws() {
+        let expect = 0.6f32.powf(0.75);
+        assert!((fl_velocity_gain(0.6) / fl_velocity_gain(1.0) - expect).abs() < 1.0e-6);
+        assert_eq!(fl_velocity_gain(0.0), 0.0);
+        assert_eq!(fl_velocity_gain(1.5), fl_velocity_gain(1.0));
+        assert_eq!(fl_velocity_gain(-1.0), 0.0);
+        let at100 = (99.0f32 / 127.0) * (99.0 / 127.0);
+        assert!((fl_velocity_gain(0.78125) - at100).abs() < 1.0e-6);
+
+        assert_eq!(velocity_gain01(1.0, 0.5), 0.5); // linear
+        assert!((velocity_gain01(2.0, 0.25) - 0.5).abs() < 1.0e-7); // soft
+        assert_eq!(velocity_gain01(3.0, 0.5), 0.125); // hard
+        assert_eq!(velocity_gain01(4.0, 0.0), 1.0); // fixed
+        assert_eq!(velocity_gain01(0.0, 0.5), 0.25); // SF2 default
+        assert_eq!(velocity_gain01(99.0, 0.5), 0.25); // any other value: SF2 default
+        assert_eq!(velocity_gain01(0.0, 2.0), 1.0); // clamped
+        assert_eq!(velocity_gain(0.0, 127), 1.0);
+        assert_eq!(velocity_gain(4.0, 0), 1.0);
+        assert_eq!(velocity_gain(1.0, 0), 0.0);
+    }
+
+    // displayValue: every switch branch, with the C++ printf formats ("%.0f %%", "%+.0f st" minus
+    // the sign for bend range, "%g" in the default arm recovered by Rust's Display)
+    #[test]
+    fn display_value_covers_every_branch() {
+        assert_eq!(display_value(P_ATTACK, 0.0), "Preset");
+        assert_eq!(display_value(P_DECAY, -1.0), "Preset");
+        assert_eq!(display_value(P_RELEASE, 0.0), "Preset");
+        assert_eq!(display_value(P_LFO_DELAY, 0.0), "Preset");
+        assert_eq!(display_value(P_ATTACK, 1.0), "20.00 s");
+        assert_eq!(display_value(P_SUSTAIN, 0.0), "Preset");
+        assert_eq!(display_value(P_SUSTAIN, 0.5), "50 %");
+        assert_eq!(display_value(P_LFO_AMOUNT, 0.0), "Preset");
+        assert_eq!(display_value(P_LFO_AMOUNT, 0.25), "-250 cents");
+        assert_eq!(display_value(P_LFO_AMOUNT, 0.5), "+0 cents");
+        assert_eq!(display_value(P_LFO_SPEED, 1.0), "20.00 Hz");
+        assert_eq!(display_value(P_LFO_SPEED, 0.5), "1.41 Hz");
+        assert_eq!(display_value(P_CUTOFF, 0.0), "Preset");
+        assert_eq!(display_value(P_CUTOFF, 0.5), "622 Hz");
+        assert_eq!(display_value(P_CUTOFF, 1.0), "19913 Hz");
+        assert_eq!(display_value(P_CUTOFF_MOD, 0.25), "25 %");
+        assert_eq!(display_value(P_CUTOFF_MOD, 0.0), "Preset");
+        assert_eq!(display_value(P_RESONANCE, 0.25), "25 %");
+        assert_eq!(display_value(P_RESONANCE, 0.0), "Preset");
+        assert_eq!(display_value(P_REVERB_AMOUNT, 0.0), "0 %");
+        assert_eq!(display_value(P_MOD_WHEEL, 0.37), "37 %");
+        assert_eq!(display_value(P_BEND_RANGE, 2.0), "2 st");
+        assert_eq!(display_value(P_BEND_RANGE, 0.0), "0 st");
+        assert_eq!(display_value(P_BEND_RANGE, -3.0), "-3 st");
+        assert_eq!(display_value(P_TRANSPOSE, 5.0), "+5 st");
+        assert_eq!(display_value(P_TRANSPOSE, -12.0), "-12 st");
+        assert_eq!(display_value(P_RESAMPLING, 0.0), "Crunchy (linear)");
+        assert_eq!(display_value(P_RESAMPLING, 1.0), "Standard");
+        assert_eq!(display_value(P_RESAMPLING, 2.9), "HQ"); // (int) truncation, then clamp
+        assert_eq!(display_value(P_RESAMPLING, 99.0), "Extreme HQ");
+        assert_eq!(display_value(P_RESAMPLING, -1.0), "Crunchy (linear)");
+        assert_eq!(display_value(P_PROGRAM_MODE, 1.0), "Instrument");
+        assert_eq!(display_value(P_PROGRAM_MODE, 99.0), "Drums");
+        assert_eq!(display_value(P_VELOCITY_CURVE, 2.0), "Soft");
+        assert_eq!(display_value(P_VELOCITY_CURVE, -0.5), "SoundFont"); // (int) -0.5 == 0
+        assert_eq!(display_value(P_VELOCITY_CURVE, 99.0), "Fixed");
+        assert_eq!(display_value(P_POLYPHONY, 64.0), "64 voices");
+        assert_eq!(display_value(P_POLYPHONY, 1.0), "1 voices"); // %.0f, no singular form
+        assert_eq!(display_value(P_VOLUME, 0.0), "+0.0 dB");
+        assert_eq!(display_value(P_VOLUME, -6.5), "-6.5 dB");
+        assert_eq!(display_value(P_VOLUME, 12.3), "+12.3 dB");
+        assert_eq!(display_value(P_REVERB_TRACK, -0.5), "None");
+        assert_eq!(display_value(P_REVERB_TRACK, 0.5), "Master");
+        assert_eq!(display_value(P_REVERB_TRACK, 3.0), "Insert 3");
+        assert_eq!(display_value(P_CHORUS_TRACK, 0.0), "Master");
+        // default arm: integer params with max <= 1 are switches, the rest print the value
+        assert_eq!(display_value(P_VELOCITY_TO_CUTOFF, 1.0), "On");
+        assert_eq!(display_value(P_VELOCITY_TO_CUTOFF, 0.49), "Off");
+        assert_eq!(display_value(P_VELOCITY_TO_CUTOFF, 0.5), "On");
+        assert_eq!(display_value(P_EMU_ENVELOPE, 0.0), "Off");
+        assert_eq!(display_value(P_BANK, 5.0), "5");
+        assert_eq!(display_value(P_PROGRAM, 127.0), "127");
+        assert_eq!(display_value(usize::MAX, 0.25), "0.25"); // paramInfo clamps the index
+    }
+
+    #[test]
+    fn normalise_denormalise_and_read_params_edges() {
+        assert_eq!(normalise(P_BANK, 999.0), 1.0);
+        assert_eq!(normalise(P_BANK, -5.0), 0.0);
+        assert_eq!(normalise(P_VOLUME, 999.0), 1.0);
+        assert_eq!(denormalise(P_VOLUME, 2.0), 12.0);
+        assert_eq!(denormalise(P_VOLUME, -1.0), -48.0);
+        assert_eq!(denormalise(P_BANK, f32::NAN), 0.0);
+        assert_eq!(denormalise(P_POLYPHONY, 0.5), 129.0); // integer params round (half away)
+        assert_eq!(param_info(usize::MAX).id, "modWheel"); // clamped like the C++
+        // readParams rounds integer params after clamping, leaves the rest alone
+        let q = read_params(&[12.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 64.4]);
+        assert_eq!(q[P_BANK], 13.0);
+        assert_eq!(q[P_POLYPHONY], 64.0);
+        let q = read_params(&[128.4]);
+        assert_eq!(q[P_BANK], 128.0);
+        let mut v = default_params();
+        v[P_VOLUME] = -6.54;
+        assert_eq!(read_params(&v)[P_VOLUME], -6.54);
+    }
+
+    #[test]
+    fn extreme_fl_values_never_panic() {
+        // regression: raw * 1000 overflowed i32 in the LFO-amount mapping
+        assert_eq!(param_from_fl(10, i32::MAX).map(|(_, v)| v), Some(1.0));
+        assert_eq!(param_from_fl(10, i32::MIN).map(|(_, v)| v), Some(0.0));
+        for raw in [i32::MIN, -128, -1, 0, 127, i32::MAX] {
+            for k in -1..=13 {
+                let _ = param_from_fl(k, raw);
+                let _ = automation_from_fl(k, raw as f32);
+            }
+        }
+        let mut fl = FlPlayerState::default();
+        fl.p = [i32::MAX; 13];
+        let _ = params_from_fl(&fl, &[]);
+        fl.p = [i32::MIN; 13];
+        let _ = params_from_fl(&fl, &[]);
+        let q = read_params(&[f32::NAN; PARAM_COUNT]);
+        assert_eq!(q, default_params());
+        let q = read_params(&[f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        assert_eq!(q, default_params());
+    }
 }

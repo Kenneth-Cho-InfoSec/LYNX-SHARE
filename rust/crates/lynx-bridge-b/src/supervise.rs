@@ -356,11 +356,20 @@ fn death_ring() -> &'static DeathRing {
     })
 }
 
+/// `SandboxSession::setPluginName`'s `copyToUTF8` into the fixed slot: whole characters only, the
+/// last byte stays the NUL terminator (a character that does not fit whole is dropped, not split).
 fn copy_text(dest: &mut [u8], text: &str) {
     dest.fill(0);
-    let bytes = text.as_bytes();
-    let n = bytes.len().min(dest.len().saturating_sub(1));
-    dest[..n].copy_from_slice(&bytes[..n]);
+    let capacity = dest.len().saturating_sub(1);
+    let mut used = 0;
+    for ch in text.chars() {
+        let len = ch.len_utf8();
+        if used + len > capacity {
+            break;
+        }
+        ch.encode_utf8(&mut dest[used..used + len]);
+        used += len;
+    }
 }
 
 fn slot_text(bytes: &[u8]) -> String {
@@ -489,7 +498,12 @@ pub fn teardowns_running() -> usize {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::sync::Mutex;
     use std::time::Instant;
+
+    // the death ring and the teardown counter are process-wide: these tests run one at a time
+    static DEATH_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static TEARDOWN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_child_process_ending_runs_the_callback() {
@@ -537,6 +551,7 @@ mod tests {
 
     #[test]
     fn the_death_ring_keeps_the_last_sixteen_in_order() {
+        let _serial = DEATH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let start = death_count();
         set_alerts(true);
         for i in 0..20 {
@@ -561,7 +576,22 @@ mod tests {
     }
 
     #[test]
+    fn a_death_name_is_copied_by_whole_characters() {
+        // copyToUTF8 into nameCopy[128] / groupCopy[64]: a multi-byte character that would be
+        // split by the limit is dropped whole, and the buffer stays NUL-terminated
+        let mut dest = [0u8; 8]; // 7 bytes of text, then the NUL
+        copy_text(&mut dest, "abcdéé"); // é is 2 bytes: the second does not fit whole
+        assert_eq!(slot_text(&dest), "abcdé");
+        assert_eq!(dest[7], 0);
+        let mut dest = [0xffu8; 8];
+        copy_text(&mut dest, "1234567é"); // exactly full: the é is dropped, the rest zeroed
+        assert_eq!(slot_text(&dest), "1234567");
+        assert_eq!(dest[7], 0);
+    }
+
+    #[test]
     fn a_teardown_runs_off_the_calling_thread() {
+        let _serial = TEARDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::channel();
         let (release, wait) = mpsc::channel::<()>();
         retire(move || {
@@ -576,5 +606,49 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(teardowns_running(), 0);
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_child_watch_reports_once() {
+        let mut child = std::process::Command::new("sh").arg("-c").arg("exit 0").spawn().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watch = watch_child(child.id() as i32, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err()); // one callback, not a loop
+        child.wait().unwrap();
+        drop(watch);
+    }
+
+    #[test]
+    fn an_empty_or_exactly_fitting_name_fills_the_slot() {
+        // copyToUTF8 into the fixed buffer: an empty name clears it, an exact fit keeps every byte
+        let mut dest = [0xffu8; 6];
+        copy_text(&mut dest, "");
+        assert_eq!(dest, [0; 6]);
+        assert_eq!(slot_text(&dest), "");
+        let mut dest = [0u8; 4];
+        copy_text(&mut dest, "abc"); // capacity 3: exactly full
+        assert_eq!(slot_text(&dest), "abc");
+        assert_eq!(dest[3], 0);
+    }
+
+    #[test]
+    fn a_teardown_wait_clamps_and_counts_every_job() {
+        let _serial = TEARDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(3)); // two jobs and this test
+        for _ in 0..2 {
+            let gate = std::sync::Arc::clone(&gate);
+            retire(move || {
+                gate.wait();
+            });
+        }
+        assert_eq!(teardowns_running(), 2);
+        assert!(!finish_teardowns(-5)); // a negative timeout clamps to none
+        gate.wait();
+        assert!(finish_teardowns(5000));
+        assert_eq!(teardowns_running(), 0);
     }
 }

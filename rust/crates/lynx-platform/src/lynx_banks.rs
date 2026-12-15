@@ -214,4 +214,74 @@ mod tests {
         assert!(!has_bank(kind));
         assert!(!kinds_with_banks().contains(&kind));
     }
+
+    fn empty_bank() -> Vec<Preset> {
+        Vec::new()
+    }
+
+    // one preset whose apply tries to change the engine and the name: the caller puts them back
+    fn one_preset_bank() -> Vec<Preset> {
+        vec![Preset::new("Only", "", vec![], |c| {
+            c.instrument = InstrumentKind::Sampler;
+            c.volume = 0.3;
+        })]
+    }
+
+    // LynxBanks.cpp pathOf / indexOfPath / relativeOf, including the digit guard's exact limits.
+    #[test]
+    fn bank_paths_and_relative_names() {
+        assert_eq!(path_of(0), "lynxbank:0");
+        assert_eq!(path_of(-1), "lynxbank:-1");
+        assert_eq!(index_of_path("lynxbank:0"), 0);
+        assert_eq!(index_of_path("lynxbank:0003"), 3); // leading zeros are just digits
+        // the guard is checked before each digit, so one past a million still passes
+        assert_eq!(index_of_path("lynxbank:1000001"), 1_000_001);
+        assert_eq!(index_of_path("lynxbank:10000009"), 10_000_009); // the largest accepted
+        assert_eq!(index_of_path("lynxbank:100000000"), -1);
+        assert_eq!(index_of_path("lynxbank:10000x"), -1);
+        assert_eq!(index_of_path("lynxbank"), -1); // no prefix separator
+        assert_eq!(index_of_path("LYNXBANK:3"), -1); // the prefix is case-sensitive
+        assert_eq!(index_of_path("lynxbank: 3"), -1);
+        assert_eq!(index_of_path("lynxbank:+3"), -1);
+
+        let none = Preset::new("Name", "", vec![], |_| {});
+        assert_eq!(relative_of(&none), "LYNX/Name"); // an empty category adds no folder
+        let nested = Preset::new("Name", "Pad", vec![], |_| {});
+        assert_eq!(relative_of(&nested), "LYNX/Pad/Name");
+    }
+
+    // LynxBanks.cpp Registrar / bankOf: a new registration drops the built bank; an empty bank is no bank.
+    #[test]
+    fn registry_replaces_and_handles_empty_banks() {
+        let _hold = TEST_LOCK.lock().unwrap();
+        let kind = InstrumentKind::Synth;
+        register_bank(kind, Some(bank));
+        let first = bank_of(kind).unwrap();
+        register_bank(kind, Some(one_preset_bank)); // replaces the factory and forgets the built one
+        let second = bank_of(kind).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.len(), 1);
+
+        let mut current = ChannelDef::default();
+        current.instrument = kind;
+        let p = with_preset(&current, 0).unwrap();
+        assert_eq!(p.instrument, kind); // a preset cannot change the engine
+        assert_eq!(p.name, "Only"); // the channel is named after the preset
+        assert_eq!(p.volume, 0.3);
+
+        let d = default_channel(kind, "Engine").unwrap();
+        assert_eq!(d.instrument, kind);
+        assert_eq!(d.name, "Engine"); // a new channel is named after the engine
+        assert_eq!(d.volume, 0.3);
+
+        register_bank(kind, Some(empty_bank));
+        assert!(bank_of(kind).unwrap().is_empty());
+        assert!(!has_bank(kind)); // a bank with no preset is no bank
+        assert!(!kinds_with_banks().contains(&kind));
+        assert!(default_channel(kind, "Engine").is_none());
+        assert!(with_preset(&current, 0).is_none());
+
+        register_bank(kind, None);
+        assert!(bank_of(kind).is_none());
+    }
 }

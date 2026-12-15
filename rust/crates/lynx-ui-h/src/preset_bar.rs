@@ -190,6 +190,12 @@ pub fn arrows_armed(ms_since_front: Option<u64>) -> bool {
     }
 }
 
+/// The part a mouse release acts on (the C++ `ChannelPresetBar::mouseUp`): none when the mouse dragged,
+/// the window was just brought to front, or the release is not on the pressed part.
+pub fn released_part(pressed: Part, released: Part, dragged: bool, armed: bool) -> Part {
+    if dragged || !armed || pressed != released { Part::None } else { pressed }
+}
+
 /// Whether a channel shows the preset bar: its instrument has an FL preset folder or a LYNX bank.
 pub fn wanted(has_preset_folder: bool, has_bank: bool) -> bool {
     has_preset_folder || has_bank
@@ -471,6 +477,19 @@ mod tests {
         assert!(arrows_armed(None));
         assert!(!arrows_armed(Some(10)));
         assert!(arrows_armed(Some(400)));
+    }
+
+    #[test]
+    fn a_release_acts_only_on_the_pressed_part_of_an_armed_click() {
+        // the press and the release on the same arrow, the window already in front
+        assert_eq!(released_part(Part::Prev, Part::Prev, false, true), Part::Prev);
+        assert_eq!(released_part(Part::Next, Part::Next, false, true), Part::Next);
+        assert_eq!(released_part(Part::Name, Part::Name, false, true), Part::Name);
+        // moved off the pressed part, dragged, or the click only brought the window to front
+        assert_eq!(released_part(Part::Prev, Part::Next, false, true), Part::None);
+        assert_eq!(released_part(Part::Prev, Part::Prev, true, true), Part::None);
+        assert_eq!(released_part(Part::Prev, Part::Prev, false, false), Part::None);
+        assert_eq!(released_part(Part::None, Part::None, false, true), Part::None);
     }
 
     #[test]

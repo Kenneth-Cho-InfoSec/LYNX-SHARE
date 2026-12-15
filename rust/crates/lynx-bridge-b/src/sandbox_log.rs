@@ -46,6 +46,7 @@ pub fn trace(what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn temp_base(name: &str) -> String {
         std::env::temp_dir()
@@ -81,5 +82,108 @@ mod tests {
         let first = millisecond_counter();
         let second = millisecond_counter();
         assert!(second >= first);
+    }
+
+    #[test]
+    fn the_millisecond_counter_advances_with_time() {
+        // juce::Time::getMillisecondCounter counts real milliseconds
+        let first = millisecond_counter();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(millisecond_counter() >= first + 5);
+    }
+
+    #[test]
+    fn an_empty_message_still_gets_a_line() {
+        // trace writes "<millis> <what>\n" even when what is empty
+        let base = temp_base("empty");
+        let _ = std::fs::remove_file(format!("{base}.9"));
+        append_trace(&base, 9, 42, "").unwrap();
+        assert_eq!(std::fs::read_to_string(format!("{base}.9")).unwrap(), "42 \n");
+        let _ = std::fs::remove_file(format!("{base}.9"));
+    }
+
+    #[test]
+    fn a_log_in_a_missing_directory_fails_quietly() {
+        // JUCE's appendText fails and trace ignores the result: an error here, no panic there
+        let base = temp_base("no-such-dir/x");
+        assert!(append_trace(&base, 3, 1, "x").is_err());
+    }
+
+    #[test]
+    fn append_trace_keeps_old_text() {
+        // juce::File::appendText opens for append: an earlier run's lines stay
+        let base = temp_base("append-old");
+        let path = format!("{base}.5");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "old line\n").unwrap();
+        append_trace(&base, 5, 2, "new line").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old line\n2 new line\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_process_tag_is_shared_by_every_thread() {
+        // processTag's function-local static: one tag for the process, whichever thread asks
+        let tag = process_tag();
+        let tags: Vec<u32> = (0..4)
+            .map(|_| std::thread::spawn(process_tag).join().unwrap())
+            .collect();
+        assert!(tags.iter().all(|t| *t == tag));
+    }
+
+    // The only test that touches LYNX_SANDBOX_LOG (kept in one fn: the variable is process-wide).
+    #[test]
+    fn trace_is_off_until_the_variable_names_a_file() {
+        // SandboxShared.h trace(): unset or empty means off; set means one line per call in
+        // "<path>.<processTag>"
+        let base = temp_base("env");
+        let tagged = format!("{base}.{}", process_tag());
+        let _ = std::fs::remove_file(&tagged);
+        // SAFETY: this is the only test that touches LYNX_SANDBOX_LOG, and no other thread of the
+        // test process reads or writes the environment while it runs (Rust 2024 marks set_var unsafe
+        // because a concurrent reader could see a torn value; the C++ has no such rule).
+        unsafe {
+            std::env::remove_var("LYNX_SANDBOX_LOG");
+        }
+        trace("parent: open");
+        assert!(!std::path::Path::new(&tagged).exists());
+        unsafe {
+            std::env::set_var("LYNX_SANDBOX_LOG", "");
+        }
+        trace("parent: open");
+        assert!(!std::path::Path::new(&tagged).exists());
+
+        unsafe {
+            std::env::set_var("LYNX_SANDBOX_LOG", &base);
+        }
+        trace("parent: open");
+        let text = std::fs::read_to_string(&tagged).unwrap();
+        let (millis, what) = text.trim_end_matches('\n').split_once(' ').unwrap();
+        assert!(millis.parse::<u32>().is_ok(), "{text}");
+        assert_eq!(what, "parent: open");
+        assert!(text.ends_with("open\n"), "{text}");
+
+        // a log path whose directory is missing: trace stays silent, nothing is written
+        unsafe {
+            std::env::set_var("LYNX_SANDBOX_LOG", temp_base("no-such-dir/y"));
+        }
+        trace("parent: reply");
+        assert_eq!(std::fs::read_to_string(&tagged).unwrap(), text);
+
+        // the variable is read on every call, as the C++ does: another path is another file
+        let other = temp_base("env-two");
+        let other_tagged = format!("{other}.{}", process_tag());
+        let _ = std::fs::remove_file(&other_tagged);
+        unsafe {
+            std::env::set_var("LYNX_SANDBOX_LOG", &other);
+        }
+        trace("parent: second file");
+        assert!(std::fs::read_to_string(&other_tagged).unwrap().ends_with("parent: second file\n"));
+        let _ = std::fs::remove_file(&other_tagged);
+
+        unsafe {
+            std::env::remove_var("LYNX_SANDBOX_LOG");
+        }
+        let _ = std::fs::remove_file(&tagged);
     }
 }

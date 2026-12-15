@@ -606,13 +606,15 @@ pub fn inject_extras(project_xml: &str, extras: &DawProjectExtras) -> String {
     if !extras.scenes.is_empty() {
         xml = replace_or_append(&xml, "Scenes", &scenes_xml(&extras.scenes));
     }
-    if let Some(lynx) = lynx_extras_xml(extras) {
-        xml = replace_or_append(&xml, "LynxExtras", &lynx);
-    }
+    // before LynxExtras: its <Arrangement> elements are not the project's, so the tempo lookup
+    // must not find one of those closing tags first
     let automation = tempo_xml(extras);
     if !automation.is_empty() {
         let stripped = remove_element(&remove_element(&xml, "TempoAutomation"), "TimeSignatureAutomation");
         xml = insert_into_element(&stripped, "Arrangement", &automation);
+    }
+    if let Some(lynx) = lynx_extras_xml(extras) {
+        xml = replace_or_append(&xml, "LynxExtras", &lynx);
     }
     xml
 }

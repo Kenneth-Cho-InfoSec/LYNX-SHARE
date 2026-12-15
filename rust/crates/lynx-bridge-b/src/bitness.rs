@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use lynx_platform::pearch::{self, Arch, HEADER_BYTES};
 
@@ -85,6 +87,39 @@ pub fn module_stamp(path: &str) -> i64 {
     i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// `juce::String::getLargeIntValue` (`BitsCache::loadLocked`'s stamp): skip leading whitespace, an
+/// optional sign, then digits until the first non-digit; `0` when there is no digit. JUCE overflows
+/// (undefined) past the i64 range; this saturates instead, symmetric for both signs.
+pub fn parse_large_int(text: &str) -> i64 {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    let negative = matches!(bytes.get(at), Some(b'-'));
+    if matches!(bytes.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let limit = if negative { i64::MAX as u64 + 1 } else { i64::MAX as u64 };
+    let mut magnitude: u64 = 0;
+    while let Some(&digit) = bytes.get(at) {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        magnitude = magnitude.saturating_mul(10).saturating_add(u64::from(digit - b'0'));
+        if magnitude >= limit {
+            magnitude = limit;
+            break;
+        }
+        at += 1;
+    }
+    if negative {
+        if magnitude == i64::MAX as u64 + 1 { i64::MIN } else { -(magnitude as i64) }
+    } else {
+        magnitude as i64
+    }
+}
+
 /// Parses `plugin-bits.txt` (`"<0|1>\t<date ms>\t<path>"` lines).
 pub fn parse_bits_cache(text: &str) -> BTreeMap<String, (i64, bool)> {
     let mut entries = BTreeMap::new();
@@ -97,8 +132,7 @@ pub fn parse_bits_cache(text: &str) -> BTreeMap<String, (i64, bool)> {
             continue;
         };
         if (bits == "0" || bits == "1") && !path.is_empty() {
-            let stamp = stamp_str.trim().parse::<i64>().unwrap_or(0);
-            entries.insert(path.to_owned(), (stamp, bits == "1"));
+            entries.insert(path.to_owned(), (parse_large_int(stamp_str), bits == "1"));
         }
     }
     entries
@@ -125,6 +159,8 @@ pub struct BitsCache {
     loaded: bool,
     dirty: bool,
     file_path: Option<PathBuf>,
+    // the C++'s `std::atomic<bool> refreshing`: one background refresh at a time, waited on by tests
+    refreshing: Arc<AtomicBool>,
 }
 
 impl BitsCache {
@@ -191,6 +227,34 @@ impl BitsCache {
         self.dirty
     }
 
+    /// Whether a refresh is running (`BitsCache::refreshing`).
+    pub fn is_refreshing(&self) -> bool {
+        self.refreshing.load(Ordering::Acquire)
+    }
+
+    /// Takes the one refresh slot (`refreshing.exchange(true)` in `refreshPluginBitness`): false
+    /// when a refresh already runs, so the caller drops its refresh (the running one answers the
+    /// same plugins).
+    pub fn try_begin_refresh(&self) -> bool {
+        !self.refreshing.swap(true, Ordering::AcqRel)
+    }
+
+    /// Releases the refresh slot (the background thread's last store, also on a failed launch).
+    pub fn end_refresh(&self) {
+        self.refreshing.store(false, Ordering::Release);
+    }
+
+    /// `waitForPluginBitness`: poll every 5 ms until `ms` (clamped at 0) runs out; true when no
+    /// refresh is running. The C++ compares a wrapping millisecond counter; an `Instant` deadline
+    /// is the same wait without the wrap.
+    pub fn wait_for_bitness(&self, ms: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms.max(0) as u64);
+        while self.is_refreshing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !self.is_refreshing()
+    }
+
     /// Pure-logic core of `isModule32Bit`: checks `bridge32_supported`, consults the cache by
     /// `(path, stamp)`, and invokes `probe` only on a miss or stale timestamp.
     pub fn is_module_32bit_with<F>(
@@ -255,8 +319,8 @@ impl BitsCache {
         &mut self,
         plugins: &[(&str, &str)],
         bridge32_supported: bool,
-        mut stamp_fn: S,
-        mut arch_fn: A,
+        stamp_fn: S,
+        arch_fn: A,
     ) -> bool
     where
         S: FnMut(&str) -> i64,
@@ -265,6 +329,21 @@ impl BitsCache {
         if !bridge32_supported {
             return false;
         }
+        // one refresh at a time, as the C++'s exchange on `refreshing` (here the refresh is
+        // synchronous, so this only refuses a re-entrant call)
+        if !self.try_begin_refresh() {
+            return false;
+        }
+        let changed = self.refresh_inner(plugins, stamp_fn, arch_fn);
+        self.end_refresh();
+        changed
+    }
+
+    fn refresh_inner<S, A>(&mut self, plugins: &[(&str, &str)], mut stamp_fn: S, mut arch_fn: A) -> bool
+    where
+        S: FnMut(&str) -> i64,
+        A: FnMut(&str) -> Arch,
+    {
         self.load_from_file();
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
@@ -494,5 +573,111 @@ mod tests {
         assert_eq!(reloaded.known_plugin_32bit("VST3", "/p/new.vst3", true), Some(false));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_stamp_is_read_the_juce_way() {
+        // BitsCache::loadLocked: getLargeIntValue stops at the first non-digit, saturates, 0 if none
+        assert_eq!(parse_large_int("1700000000123"), 1700000000123);
+        assert_eq!(parse_large_int("  42x"), 42);
+        assert_eq!(parse_large_int("+42"), 42);
+        assert_eq!(parse_large_int("-7"), -7);
+        assert_eq!(parse_large_int("abc"), 0);
+        assert_eq!(parse_large_int(""), 0);
+        assert_eq!(parse_large_int("-"), 0);
+        assert_eq!(parse_large_int("99999999999999999999999"), i64::MAX);
+        assert_eq!(parse_large_int("-99999999999999999999999"), i64::MIN);
+        // a stamp the old whole-string parse missed still keys the cache by its leading digits
+        let parsed = parse_bits_cache("1\t1700x\tC:\\a.dll\n0\t+5\t/b.dll\n");
+        assert_eq!(parsed.get("C:\\a.dll"), Some(&(1700, true)));
+        assert_eq!(parsed.get("/b.dll"), Some(&(5, false)));
+    }
+
+    #[test]
+    fn one_refresh_at_a_time_and_the_wait_times_out() {
+        // waitForPluginBitness / refreshPluginBitness's exchange, PluginSandbox.cpp
+        let cache = std::sync::Arc::new(BitsCache::new());
+        assert!(cache.wait_for_bitness(0));
+        assert!(cache.try_begin_refresh());
+        assert!(cache.is_refreshing());
+        assert!(!cache.try_begin_refresh()); // a second refresh is dropped
+        assert!(!cache.wait_for_bitness(0));
+        assert!(!cache.wait_for_bitness(-5)); // a negative timeout clamps to none
+        assert!(!cache.wait_for_bitness(20));
+        // the running refresh ends: the wait now succeeds
+        let ending = std::sync::Arc::clone(&cache);
+        let waiter = std::sync::Arc::clone(&cache);
+        let handle = std::thread::spawn(move || waiter.wait_for_bitness(5000));
+        std::thread::sleep(Duration::from_millis(20));
+        ending.end_refresh();
+        assert!(handle.join().unwrap());
+        assert!(!cache.is_refreshing());
+
+        // a held slot also refuses the synchronous refresh, without probing
+        let mut cache = BitsCache::new();
+        assert!(cache.try_begin_refresh());
+        let mut probes = 0;
+        assert!(!cache.refresh_with(&[("VST", "/p/a.dll")], true, |_| 1, |_| {
+            probes += 1;
+            Arch::X86
+        }));
+        assert_eq!(probes, 0);
+        cache.end_refresh();
+        assert!(cache.refresh_with(&[("VST", "/p/a.dll")], true, |_| 1, |_| Arch::X86));
+        assert!(!cache.is_refreshing()); // the slot is released when the refresh ends
+    }
+
+    #[test]
+    fn is_plugin_32bit_needs_a_module_format_and_the_bridge() {
+        // isPlugin32Bit: (VST || VST3) && isModule32Bit; the cached answer avoids reading the file
+        let mut cache = BitsCache::new();
+        cache.load_from_str("1\t0\t/p/a.dll\n");
+        assert!(cache.is_plugin_32bit("VST", "/p/a.dll", true));
+        assert!(cache.is_plugin_32bit("VST3", "/p/a.dll", true));
+        assert!(!cache.is_plugin_32bit("AudioUnit", "/p/a.dll", true)); // no PE module
+        assert!(!cache.is_plugin_32bit("VST", "/p/a.dll", false)); // no 32-bit bridge here
+    }
+
+    #[test]
+    fn the_cache_loads_once_and_the_stamp_is_the_files_mtime() {
+        // moduleStamp: only an absolute path has a date; a missing file is 0
+        assert_eq!(module_stamp("relative.dll"), 0);
+        let dir = unique_temp_dir("stamp");
+        assert_eq!(module_stamp(dir.join("missing.dll").to_str().unwrap()), 0);
+        let module = dir.join("m.dll");
+        fs::write(&module, b"MZ").unwrap();
+        assert!(module_stamp(module.to_str().unwrap()) > 0);
+
+        // BitsCache::loadLocked has a `loaded` flag: the file is read once per cache
+        let file = dir.join("plugin-bits.txt");
+        fs::write(&file, "1\t5\t/p/one.dll\n").unwrap();
+        let mut first = BitsCache::with_file(&file);
+        first.load_from_file();
+        assert_eq!(first.known_plugin_32bit("VST", "/p/one.dll", true), Some(true));
+        fs::write(&file, "0\t5\t/p/two.dll\n").unwrap();
+        assert_eq!(first.known_plugin_32bit("VST", "/p/two.dll", true), None); // still the first read
+        let mut second = BitsCache::with_file(&file);
+        assert_eq!(second.known_plugin_32bit("VST", "/p/two.dll", true), Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refresh_reports_a_changed_answer_and_the_cache_then_answers() {
+        // refreshPluginBitness: `any` is set only for a new entry or a changed bitness
+        let mut cache = BitsCache::new();
+        cache.load_from_str("0\t42\t/p/a.vst3\n");
+        let mut probes = 0;
+        assert!(cache.refresh_with(&[("VST3", "/p/a.vst3")], true, |_| 43, |_| {
+            probes += 1;
+            Arch::X86
+        }));
+        assert_eq!(probes, 1);
+        assert_eq!(cache.known_plugin_32bit("VST3", "/p/a.vst3", true), Some(true));
+        // the same stamp is a cache hit: no probe, no change, even if the arch would differ
+        assert!(!cache.refresh_with(&[("VST3", "/p/a.vst3")], true, |_| 43, |_| {
+            probes += 1;
+            Arch::X64
+        }));
+        assert_eq!(probes, 1);
     }
 }

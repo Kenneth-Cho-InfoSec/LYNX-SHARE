@@ -10,6 +10,7 @@ pub mod drum_state;
 pub mod editor_tools;
 pub mod hardware_output;
 pub mod key_text;
+pub mod layer;
 pub mod record_loop;
 pub mod resize_storm;
 pub mod rolling_audio_log;

@@ -13,4 +13,5 @@ pub mod render_stream;
 pub mod session_pack;
 pub mod session_parts;
 pub mod stem_mixer;
+pub mod stem_split;
 pub mod wav_extras;

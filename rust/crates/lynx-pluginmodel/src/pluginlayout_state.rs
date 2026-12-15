@@ -237,23 +237,14 @@ fn vocodex_get(slot: &[u8], index: usize) -> Option<i32> {
     if parsed.params_at == 0 || parsed.params_at + 116 > state.len() {
         return None;
     }
+    let raw_i32 = |at: usize| i32::from_le_bytes(state[at..at + 4].try_into().unwrap());
     Some(match index {
-        0..=19 => parsed.params[index],
-        20 => parsed.hold_mode,
-        21 => parsed.order,
-        22 => parsed.unison,
-        23 => parsed.bands,
-        24 => i32::from(parsed.draft()),
-        25 => parsed.mod_in,
-        26 => parsed.car_in,
-        27 => i32::from(parsed.lr_encoding),
-        28 => i32::from(parsed.min_times),
-        29 => i32::from(parsed.to_mod),
-        30 => i32::from(parsed.threaded),
-        31 => i32::from(parsed.subtractive_gate),
-        32 => i32::from(parsed.to_noise),
-        33 => i32::from(parsed.from_car),
-        34 => i32::from(parsed.from_consonants),
+        0..=19 => raw_i32(parsed.params_at + index * 4),
+        20..=23 => raw_i32(parsed.params_at + 80 + (index - 20) * 4),
+        24 => i32::from(raw_i32(parsed.params_at + 96) == 0),
+        25 => raw_i32(parsed.params_at + 100),
+        26 => raw_i32(parsed.params_at + 104),
+        27..=34 => i32::from(state[parsed.params_at + 108 + (index - 27)] != 0),
         _ => return None,
     })
 }
@@ -276,15 +267,18 @@ fn vocodex_with(slot: &[u8], index: usize, raw: i32) -> Vec<u8> {
             let (lo, hi) = lynx_core_d::fl_exact::vocodex::control_range(index as i32);
             put_i32(&mut out, base + index * 4, raw.clamp(lo, hi));
         }
-        20 => put_i32(&mut out, base + 80, raw.clamp(0, 1)),
-        21 => put_i32(&mut out, base + 84, raw.clamp(1, 4)),
-        22 => put_i32(&mut out, base + 88, raw.clamp(0, 4)),
-        23 => put_i32(&mut out, base + 92, raw.clamp(5, 100)),
-        // the draft flag reads back as `draft_field == 0`
-        24 => put_i32(&mut out, base + 96, if raw != 0 { 0 } else { 1 }),
-        25 => put_i32(&mut out, base + 100, raw),
-        26 => put_i32(&mut out, base + 104, raw),
-        27..=34 => out[base + 108 + (index - 27)] = u8::from(raw != 0),
+        20..=23 => {
+            let (lo, hi) = [(0, 1), (1, 4), (0, 4), (5, 100)][index - 20];
+            put_i32(&mut out, base + 80 + (index - 20) * 4, raw.clamp(lo, hi));
+        }
+        // inverted: the stored field is 0 for "on"
+        24 => {
+            let v = raw.clamp(0, 1);
+            put_i32(&mut out, base + 96, if v != 0 { 0 } else { 1 });
+        }
+        25 => put_i32(&mut out, base + 100, raw.clamp(0, 8)),
+        26 => put_i32(&mut out, base + 104, raw.clamp(-1, 8)),
+        27..=34 => out[base + 108 + (index - 27)] = u8::from(raw.clamp(0, 1) != 0),
         _ => {}
     }
     out

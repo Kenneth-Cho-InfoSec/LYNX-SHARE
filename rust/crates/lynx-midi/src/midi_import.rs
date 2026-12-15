@@ -742,4 +742,257 @@ mod tests {
         assert_eq!(other.patterns.last().unwrap().markers.len(), 2);
         let _ = (State { kind: StateKind::Key, value: Key { root: 0, fl_scale: 0 } },);
     }
+
+    // core/MidiImport.cpp notesOf: the oldest open note of a (track, channel, key) closes first,
+    // an unclosed note keeps ticksPerStep, and a note off with nothing open is ignored.
+    #[test]
+    fn note_pairing_is_fifo_per_key_track_and_channel() {
+        let step = lynx_core::song::meter::TICKS_PER_STEP;
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0x90, 60, 100);
+        ev(&mut midi, 0, 100, 0x90, 60, 80);
+        ev(&mut midi, 0, 200, 0x80, 60, 0);
+        ev(&mut midi, 0, 300, 0x80, 60, 0);
+        // the same key on another channel has its own open list
+        ev(&mut midi, 0, 500, 0x90, 64, 90);
+        ev(&mut midi, 0, 600, 0x91, 64, 90);
+        ev(&mut midi, 0, 650, 0x81, 64, 0);
+        ev(&mut midi, 0, 700, 0x80, 64, 0);
+        ev(&mut midi, 0, 800, 0x80, 62, 0);
+        ev(&mut midi, 0, 900, 0x90, 62, 70);
+        let g = groups(&midi, &Options::default());
+        assert_eq!(g.len(), 1);
+        let n = &g[0].notes;
+        assert_eq!((n[0].start, n[0].length), (0, 200));
+        assert_eq!((n[1].start, n[1].length), (100, 200));
+        assert_eq!((n[2].start, n[2].length), (500, 200));
+        assert_eq!((n[3].start, n[3].length), (600, 50));
+        assert_eq!((n[4].start, n[4].length), (900, step));
+    }
+
+    // zeroVelocityNotes: a note on with velocity 0 ends every open note of its key, then opens one;
+    // without the option it only ends the oldest.
+    #[test]
+    fn zero_velocity_notes_open_and_close_like_the_cpp() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0x90, 60, 100);
+        ev(&mut midi, 0, 100, 0x90, 60, 0);
+        ev(&mut midi, 0, 150, 0x80, 60, 0);
+        let g = groups(&midi, &Options::default());
+        assert_eq!(g[0].notes.len(), 1);
+        assert_eq!(g[0].notes[0].length, 100);
+        let o = Options { zero_velocity_notes: true, ..Default::default() };
+        let g = groups(&midi, &o);
+        assert_eq!(g[0].notes.len(), 2);
+        assert_eq!(g[0].notes[0].length, 100);
+        assert_eq!(g[0].notes[1].length, 50);
+        assert_eq!(g[0].notes[1].velocity, 0.0);
+    }
+
+    // groups: a controller goes only into a group that has notes, and one event per tick wins.
+    #[test]
+    fn controller_lane_needs_a_note_group_and_keeps_one_event_per_tick() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0x90, 60, 100);
+        ev(&mut midi, 0, 10, 0x80, 60, 0);
+        ev(&mut midi, 0, 20, 0xB0, 7, 10);
+        ev(&mut midi, 0, 20, 0xB0, 7, 90);
+        ev(&mut midi, 1, 0, 0xB1, 7, 127);
+        assert_eq!(tracks_with_content(&midi), vec![0, 1]);
+        let o = Options { controller: 7, ..Default::default() };
+        let g = groups(&midi, &o);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].controller.len(), 1);
+        assert_eq!(g[0].controller[0].tick, 20);
+        assert!((g[0].controller[0].value - 90.0 / 127.0).abs() < 1e-6);
+        let o = Options { controller: 7, per_track: false, ..Default::default() };
+        let g = groups(&midi, &o);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].controller.len(), 1);
+    }
+
+    // controllerEvents: realign uses the first note, or the first event when there is no note.
+    #[test]
+    fn controller_events_realign_to_the_first_note_or_event() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 40, 0xB0, 1, 10);
+        ev(&mut midi, 0, 80, 0xB0, 1, 20);
+        ev(&mut midi, 0, 100, 0x90, 60, 100);
+        let mut o = Options { controller: 1, realign: true, ..Default::default() };
+        let ticks = |m: &ParsedMidi, o: &Options| controller_events(m, o).iter().map(|e| e.tick).collect::<Vec<_>>();
+        assert_eq!(ticks(&midi, &o), vec![0, 40]);
+        midi.events.pop();
+        assert_eq!(ticks(&midi, &o), vec![0, 40]);
+        // a zero velocity note on is no note without the option
+        ev(&mut midi, 0, 10, 0x90, 61, 0);
+        assert_eq!(ticks(&midi, &o), vec![0, 40]);
+        o.zero_velocity_notes = true;
+        assert_eq!(ticks(&midi, &o), vec![30, 70]);
+        o.realign = false;
+        assert_eq!(ticks(&midi, &o), vec![40, 80]);
+    }
+
+    // midiTempoBpm: a non-positive or NaN value is FL's 120, and the result is clamped to 10..522.
+    #[test]
+    fn tempo_conversion_clamps_bad_input() {
+        assert_eq!(midi_tempo_bpm(0.0), 120.0);
+        assert_eq!(midi_tempo_bpm(-1.0), 120.0);
+        assert_eq!(midi_tempo_bpm(f64::NAN), 120.0);
+        assert_eq!(midi_tempo_bpm(f64::INFINITY), 10.0);
+        assert_eq!(midi_tempo_bpm(1e-300), 522.0);
+        assert_eq!(midi_tempo_bpm(60.0 / 522.0), 522.0);
+    }
+
+    // importInto: the meter is taken only for a denominator FL can name, and the numerator clamps.
+    #[test]
+    fn import_meter_skips_units_fl_cannot_name() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0x90, 60, 100);
+        ev(&mut midi, 0, 10, 0x80, 60, 0);
+        let meter = |midi: &ParsedMidi, o: &Options| {
+            let mut song = Song::default();
+            import_into(&mut song, midi, o, "M").unwrap();
+            (song.beats_per_bar, song.beat_unit)
+        };
+        let o = Options { new_project: true, ..Default::default() };
+        let mut odd = midi.clone();
+        odd.numerator = 6;
+        odd.denominator = 5;
+        assert_eq!(meter(&odd, &o), (4, 4));
+        odd.denominator = 3;
+        assert_eq!(meter(&odd, &o), (4, 4));
+        odd.denominator = 4;
+        odd.numerator = 0;
+        assert_eq!(meter(&odd, &o), (4, 4));
+        odd.numerator = 20;
+        assert_eq!(meter(&odd, &o), (16, 4));
+        let off = Options { new_project: true, time_signatures: false, ..Default::default() };
+        assert_eq!(meter(&odd, &off), (4, 4));
+    }
+
+    // importInto: the realign shift comes from the notes only; a controller clamps at 0.
+    #[test]
+    fn import_realign_moves_by_the_first_note_only() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 480, 0xB0, 7, 64);
+        ev(&mut midi, 0, 960, 0x90, 60, 100);
+        ev(&mut midi, 0, 1200, 0xB0, 7, 127);
+        ev(&mut midi, 0, 1400, 0x80, 60, 0);
+        let o = Options { realign: true, controller: 7, ..Default::default() };
+        let mut song = Song::default();
+        import_into(&mut song, &midi, &o, "M").unwrap();
+        let p = song.patterns.last().unwrap();
+        assert_eq!(p.notes[0].start, 0);
+        let lane = p.events.iter().find(|l| l.target.kind == AutomationTargetKind::ChannelVolume).unwrap();
+        assert_eq!(lane.events.iter().map(|e| e.tick).collect::<Vec<_>>(), vec![0, 240]);
+        assert!((lane.events[0].value - 64.0 / 127.0).abs() < 1e-6);
+    }
+
+    // importIntoChannel: the controller lane is merged in tick order, a same tick replaces, and
+    // without blend only the target channel's notes are removed.
+    #[test]
+    fn channel_import_merges_the_controller_lane_in_tick_order() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0x90, 60, 100);
+        ev(&mut midi, 0, 10, 0x80, 60, 0);
+        ev(&mut midi, 0, 50, 0xB0, 7, 10);
+        ev(&mut midi, 0, 100, 0xB0, 7, 20);
+        let mut song = Song::default();
+        song.patterns.push(Pattern::default());
+        song.channels.push(ChannelDef::default());
+        song.patterns[0].notes = CowVector::from_vec(vec![
+            Note { start: 0, length: 5, channel: 0, key: 40, ..Default::default() },
+            Note { start: 0, length: 5, channel: 1, key: 41, ..Default::default() },
+        ]);
+        song.patterns[0].events.push(PatternEvents { target: controller_target(7, 0), events: vec![PatternEvent { tick: 100, value: 0.5 }] });
+        let o = Options { controller: 7, ..Default::default() };
+        let indices = import_into_channel(&mut song, 0, &midi, &o).unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(song.patterns[0].notes[indices[0]].key, 60);
+        assert_eq!(song.patterns[0].notes.size(), 2);
+        assert!((0..song.patterns[0].notes.size()).any(|i| song.patterns[0].notes[i].channel == 1 && song.patterns[0].notes[i].key == 41));
+        let lane = &song.patterns[0].events[0];
+        assert_eq!(lane.events.iter().map(|e| e.tick).collect::<Vec<_>>(), vec![50, 100]);
+        assert!((lane.events[0].value - 10.0 / 127.0).abs() < 1e-6);
+        assert!((lane.events[1].value - 20.0 / 127.0).abs() < 1e-6);
+    }
+
+    // groups: MIDI Out lanes keep one event per tick, and each target gets its own lane.
+    #[test]
+    fn midi_out_lanes_keep_one_event_per_tick_and_split_targets() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0xB0, 1, 10);
+        ev(&mut midi, 0, 0, 0xB0, 1, 20);
+        ev(&mut midi, 0, 5, 0xB0, 1, 30);
+        ev(&mut midi, 0, 0, 0xE0, 0, 64);
+        ev(&mut midi, 0, 0, 0xE1, 0, 32);
+        ev(&mut midi, 0, 10, 0x90, 60, 100);
+        ev(&mut midi, 0, 20, 0x80, 60, 0);
+        let o = Options { midi_out: true, ..Default::default() };
+        let g = groups(&midi, &o);
+        assert_eq!(g.len(), 1);
+        let lanes = &g[0].midi_out_lanes;
+        let modu = lanes.iter().find(|l| l.target.param == 1).unwrap();
+        assert_eq!(modu.events.len(), 2);
+        assert_eq!((modu.events[0].tick, (modu.events[0].value * 127.0).round() as i32), (0, 20));
+        assert_eq!((modu.events[1].tick, (modu.events[1].value * 127.0).round() as i32), (5, 30));
+        let base = lynx_core::midicontrols::PITCH_BEND_BASE;
+        let b0 = lanes.iter().find(|l| l.target.param == base).unwrap();
+        let b1 = lanes.iter().find(|l| l.target.param == base + 1).unwrap();
+        assert_eq!(b0.events.len(), 1);
+        assert_eq!(b1.events.len(), 1);
+        assert!((b0.events[0].value - 64.0 * 128.0 / 16383.0).abs() < 1e-6);
+        assert!((b1.events[0].value - 32.0 * 128.0 / 16383.0).abs() < 1e-6);
+    }
+
+    // setKeyMarkers: an invalid scale is skipped, the last key at the start wins, and a key equal
+    // to the project key adds no marker.
+    #[test]
+    fn key_markers_skip_invalid_scales_and_keep_the_project_key() {
+        // two keys at or before the start after the realign: the last one becomes the project key
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 10, 0x90, 60, 100);
+        ev(&mut midi, 0, 20, 0x80, 60, 0);
+        midi.keys.push(KeyChange { tick: 0, root: 5, fl_scale: 9999 });
+        midi.keys.push(KeyChange { tick: 0, root: 2, fl_scale: keyregions::major_scale() });
+        midi.keys.push(KeyChange { tick: 4, root: 7, fl_scale: keyregions::minor_scale() });
+        let mut song = Song::default();
+        let o = Options { new_project: true, realign: true, ..Default::default() };
+        import_into(&mut song, &midi, &o, "K").unwrap();
+        assert_eq!(keyregions::project_key_get(&song), Some(Key { root: 7, fl_scale: keyregions::minor_scale() }));
+        assert!(song.patterns.last().unwrap().markers.is_empty());
+
+        // a key equal to the project's adds no marker; a different one does, at tick 0
+        let mut one = ParsedMidi::default();
+        ev(&mut one, 0, 0, 0x90, 60, 100);
+        ev(&mut one, 0, 10, 0x80, 60, 0);
+        one.keys.push(KeyChange { tick: 0, root: 5, fl_scale: 9999 });
+        one.keys.push(KeyChange { tick: 0, root: 2, fl_scale: keyregions::major_scale() });
+        let mut other = Song::default();
+        keyregions::project_key_set(&mut other, Some(Key { root: 2, fl_scale: keyregions::major_scale() }));
+        import_into(&mut other, &one, &Options::default(), "K").unwrap();
+        assert!(other.patterns.last().unwrap().markers.is_empty());
+        keyregions::project_key_set(&mut other, Some(Key { root: 0, fl_scale: keyregions::minor_scale() }));
+        import_into(&mut other, &one, &Options::default(), "K").unwrap();
+        let markers = &other.patterns.last().unwrap().markers;
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].tick, 0);
+        assert_eq!(keyregions::state_at(other.patterns.last().unwrap(), 0).value, Key { root: 2, fl_scale: keyregions::major_scale() });
+    }
+
+    // importInto / importIntoChannel: the exact errors of the C++.
+    #[test]
+    fn import_reports_an_empty_selection_and_a_missing_channel() {
+        let mut midi = ParsedMidi::default();
+        ev(&mut midi, 0, 0, 0xB0, 7, 64);
+        let mut song = Song::default();
+        assert_eq!(import_into(&mut song, &midi, &Options::default(), "M"), Err("the selection has no notes".to_string()));
+        assert_eq!(import_into_channel(&mut song, 0, &midi, &Options::default()), Err("no channel".to_string()));
+        let mut notes = ParsedMidi::default();
+        ev(&mut notes, 0, 0, 0x90, 60, 100);
+        song.patterns.push(Pattern::default());
+        song.channels.push(ChannelDef::default());
+        assert_eq!(import_into_channel(&mut song, 1, &notes, &Options::default()), Err("no channel".to_string()));
+        assert!(import_into_channel(&mut song, 0, &notes, &Options::default()).unwrap().len() == 1);
+    }
 }

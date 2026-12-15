@@ -20,7 +20,7 @@ fn atoi(s: &str) -> i32 {
     if end == start {
         0
     } else {
-        t[..end].parse::<i64>().map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32).unwrap_or(0)
+        t[..end].parse::<i64>().map(|v| v as i32).unwrap_or(if t.starts_with('-') { 0 } else { -1 }) // (int)strtol cast wraps; LONG_MIN/LONG_MAX cast to 0/-1
     }
 }
 
@@ -87,8 +87,8 @@ fn main() {
             }
             let value: i32 = value[vstart..p]
                 .parse::<i64>()
-                .map(|v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
-                .unwrap_or(if value[vstart..].starts_with('-') { i32::MIN } else { i32::MAX });
+                .map(|v| v as i32)
+                .unwrap_or(if value[vstart..].starts_with('-') { 0 } else { -1 });
             match key {
                 "modk" => modk = value,
                 "cark" => cark = value,

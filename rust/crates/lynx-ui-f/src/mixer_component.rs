@@ -1,8 +1,10 @@
 //! Port of the pure logic of `src/ui/MixerComponent.h`: the strip geometry constants, the VCA / Current
-//! pseudo strips, the extras' heights, the EQ control codes, the insert-list choice and the title bar's widths.
-//! The `MixerStrips` / `MixerComponent` behaviour (hit testing, fader drag, layout) is `MixerComponent.cpp`,
-//! ported in `lynx-ui-b`; the JUCE widgets stay the host.
+//! pseudo strips, the extras' heights, the EQ control codes, the insert-list choice, the title bar's widths
+//! and the strips' dock layout (pinned blocks, the Current and VCA columns, the loudest strip under a point).
+//! The rest of `MixerStrips` / `MixerComponent` (hit testing of a strip's parts, fader drag) is
+//! `MixerComponent.cpp`, ported in `lynx-ui-b`; the JUCE widgets stay the host.
 
+use lynx_core::song::mixer::MixerDock;
 use lynx_platform::mixer_layout::{Layout, Spec};
 use lynx_platform::strip_inserts::{self, Geometry};
 

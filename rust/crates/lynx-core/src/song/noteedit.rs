@@ -689,6 +689,21 @@ pub fn group_members(song: &Song, header: i32) -> Vec<i32> {
     (header + 1..=end).collect()
 }
 
+// The deepest `move_folder` allows there: the rows above the drop place after the folder of
+// `track` is taken out.
+pub fn max_folder_depth_at(song: &Song, before: i32, track: i32) -> i32 {
+    let end = folder_end(song, track);
+    let mut t = before - 1;
+    while t >= 0 {
+        if t >= track && t <= end {
+            t -= 1;
+            continue;
+        }
+        return folder_depth(song, t) + 1;
+    }
+    0
+}
+
 pub fn is_folded_away(song: &Song, track: i32) -> bool {
     let mut p = folder_parent(song, track);
     while p >= 0 {
