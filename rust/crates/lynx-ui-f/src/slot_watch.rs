@@ -298,4 +298,67 @@ mod tests {
         assert_eq!(closed_count.get(), 2);
         assert!(!reg.is_window_open(10, 1, 0));
     }
+
+    #[test]
+    fn a_stopped_watcher_never_fires() {
+        let mut song = song_with_effect(1, EffectKind::Delay);
+        let mut watcher = SlotGoneWatcher::new(&song, 1, 0);
+        watcher.stop();
+        song.mixer[1].effects.clear();
+        assert!(!watcher.tick(&song));
+        assert!(!watcher.is_active());
+    }
+
+    #[test]
+    fn the_registry_ticks_only_its_engines_watchers() {
+        let mut song = song_with_effect(1, EffectKind::Delay);
+        let mut reg = SlotWatchRegistry::new();
+        let a = Rc::new(Cell::new(0));
+        let b = Rc::new(Cell::new(0));
+        let (ca, cb) = (a.clone(), b.clone());
+        reg.register(10, &song, 1, 0, move || ca.set(ca.get() + 1));
+        reg.register(11, &song, 1, 0, move || cb.set(cb.get() + 1));
+        song.mixer[1].effects[0].kind = EffectKind::Eq;
+        assert_eq!(reg.tick(10, &song), 1);
+        assert_eq!((a.get(), b.get()), (1, 0));
+        assert!(reg.is_window_open(11, 1, 0)); // the other engine's stays
+        assert_eq!(reg.tick(11, &song), 1);
+        assert_eq!((a.get(), b.get()), (1, 1));
+        assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn closing_picks_the_last_matching_window() {
+        let song = song_with_effect(1, EffectKind::Reverb);
+        let mut reg = SlotWatchRegistry::new();
+        let first = Rc::new(Cell::new(0));
+        let second = Rc::new(Cell::new(0));
+        let (c1, c2) = (first.clone(), second.clone());
+        reg.register(10, &song, 1, 0, move || c1.set(c1.get() + 1));
+        reg.register(10, &song, 1, 0, move || c2.set(c2.get() + 1));
+        // SlotGoneWatcher::closeWindow keeps the last matching watcher's callback
+        assert!(reg.close_window(10, 1, 0));
+        assert_eq!((first.get(), second.get()), (0, 1));
+        assert!(reg.is_window_open(10, 1, 0)); // the first window is still open
+        assert!(reg.close_window(10, 1, 0));
+        assert_eq!(first.get(), 1);
+        assert!(!reg.close_window(10, 1, 0));
+    }
+
+    #[test]
+    fn unregister_removes_without_closing_and_a_missing_slots_window_stays_open() {
+        let song = Song::make_default();
+        let mut reg = SlotWatchRegistry::new();
+        let closed = Rc::new(Cell::new(0));
+        let c = closed.clone();
+        // no such slot: the watcher is inactive, but its window is registered (the C++ all() list)
+        let id = reg.register(10, &song, 1, 0, move || c.set(c.get() + 1));
+        assert!(reg.is_window_open(10, 1, 0));
+        assert_eq!(reg.tick(10, &song), 0);
+        assert!(reg.is_window_open(10, 1, 0));
+        assert!(reg.unregister(id));
+        assert_eq!(closed.get(), 0); // the destructor closes nothing
+        assert!(!reg.is_window_open(10, 1, 0));
+        assert!(!reg.unregister(id));
+    }
 }

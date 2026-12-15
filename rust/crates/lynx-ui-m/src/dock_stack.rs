@@ -320,4 +320,80 @@ mod tests {
             }
         }
     }
+
+    /// The stacking helpers' edges: the innermost docked window wins, a target not in the list is never
+    /// raised, and an empty wanted list matches even when the main window is missing.
+    #[test]
+    fn stacking_helper_edges() {
+        let docked = set(&["editor", "frame"]);
+        let is_docked = |w: &String| docked.contains(w);
+        let ancestry = ["editor".to_string(), "frame".to_string(), "main".to_string()];
+        assert_eq!(clicked_window(&ancestry, is_docked), 0);
+        assert_eq!(clicked_window(&ancestry, |_: &String| false), -1);
+
+        let v = |s: &str| s.to_string();
+        let stack = vec![v("a"), v("b"), v("c")];
+        assert!(!needs_raise(&[], &v("a"), |_| false));
+        assert!(!needs_raise(&[v("a")], &v("a"), |_| false));
+        assert!(!needs_raise(&stack, &v("c"), |_| false)); // nothing above it
+        assert!(needs_raise(&stack, &v("a"), |_| false));
+        assert!(!needs_raise(&stack, &v("a"), |_| true)); // everything above stays in front
+        assert!(!needs_raise(&stack, &v("gone"), |_| false));
+        assert!(needs_raise(&stack, &v("a"), |w| w != "b")); // c stays, b does not
+
+        let list = vec![v("main"), v("a"), v("b")];
+        let index_of = |w: &String| list.iter().position(|x| x == w).map(|i| i as i32).unwrap_or(-1);
+        assert!(list_matches(&v("main"), &[], index_of));
+        assert!(list_matches(&v("gone"), &[], index_of)); // nothing wanted: nothing to reorder
+        assert!(list_matches(&v("main"), &[v("a"), v("b")], index_of));
+        assert!(!list_matches(&v("main"), &[v("b"), v("a")], index_of));
+        assert!(!list_matches(&v("main"), &[v("a"), v("a")], index_of));
+        assert!(!list_matches(&v("main"), &[v("a"), v("gone")], index_of));
+    }
+
+    /// Editors are listed nearest first, hidden anchors leave no entry, and holes clip with negative
+    /// coordinates too; an editor's rectangle rounds both edges.
+    #[test]
+    fn editor_geometry_edges() {
+        // bottom up: anchor of hidden 0, plain, anchor of shown 1, anchor of hidden 2, plain, anchor of shown 3
+        let windows = [0, -1, 1, 2, -1, 3];
+        let anchor_of = |w: &i32| *w;
+        let shown = |e: i32| e == 1 || e == 3;
+        let above = editors_above(&windows, anchor_of, shown);
+        assert!(above[0].is_empty());
+        assert_eq!(above[1], vec![1, 3]);
+        assert!(above[2].is_empty() && above[3].is_empty());
+        assert_eq!(above[4], vec![3]);
+        assert!(above[5].is_empty());
+        assert!(editors_above(&[], anchor_of, shown).is_empty());
+
+        let window = PhysicalRect { x: -100, y: -50, w: 100, h: 50 };
+        let editors = [
+            PhysicalRect { x: -120, y: -60, w: 40, h: 30 },
+            PhysicalRect { x: 0, y: -50, w: 10, h: 10 }, // touches the right edge only
+            PhysicalRect { x: -50, y: -50, w: 0, h: 10 }, // empty
+            PhysicalRect { x: -150, y: -100, w: 200, h: 200 }, // covers it all
+        ];
+        assert_eq!(
+            holes_in(&window, &editors),
+            [
+                PhysicalRect { x: 0, y: 0, w: 20, h: 20 },
+                PhysicalRect { x: 0, y: 0, w: 100, h: 50 },
+            ]
+        );
+        assert_eq!(editor_rect(-1.0, -2.0, 10.0, 20.0, 1.5), PhysicalRect { x: -2, y: -3, w: 16, h: 30 });
+        assert_eq!(editor_rect(5.0, 5.0, 10.0, 10.0, 0.0), PhysicalRect { x: 0, y: 0, w: 0, h: 0 });
+    }
+
+    /// Rounding is `lround`'s (halves away from zero), and a size exactly one pixel off is not kept.
+    #[test]
+    fn place_rounding_boundaries() {
+        assert_eq!(physical_place(-1, -1, 1, 1, 1.5), PhysicalRect { x: -2, y: -2, w: 2, h: 2 });
+        assert_eq!(physical_place(1, 1, 1, 1, 0.5), PhysicalRect { x: 1, y: 1, w: 1, h: 1 });
+        assert_eq!(physical_place(1, 1, 1, 1, 0.0), PhysicalRect { x: 0, y: 0, w: 0, h: 0 });
+        assert!(keeps_size(100, 100, 100, 100, 1.0));
+        assert!(!keeps_size(101, 100, 100, 100, 1.0)); // exactly 1.0 is not within a pixel
+        assert!(keeps_size(3, 3, 2, 2, 1.5));
+        assert!(!keeps_size(4, 3, 2, 2, 1.5));
+    }
 }

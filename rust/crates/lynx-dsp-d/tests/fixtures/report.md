@@ -86,6 +86,11 @@
 | dspb.poi_gate | cpp | 1e-6 | 0e0 | 512 |
 | dspb.poi_plugin | cpp | 1e-6 | 0e0 | 256 |
 | tables.crossfader | cpp | 0e0 | 0e0 | 63 |
+| dsp.ember | regression | 0e0 | 0e0 | 128 |
+| dsp.kilohearts | regression | 1e-6 | 0e0 | 128 |
+| dsp.mixsuite_ember | regression | 1e-6 | 0e0 | 128 |
+| dsp.mixsuite_fret | regression | 1e-6 | 0e0 | 128 |
+| dsp.mixsuite_kiln | regression | 1e-6 | 0e0 | 128 |
 | tables.ildsp | regression | 0e0 | 0e0 | 122 |
 | dspb.poi_zone | cpp | 1e-6 | 0e0 | 256 |
 | fx.fl_legacy_eq7 | regression | 0e0 | 0e0 | 128 |

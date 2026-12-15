@@ -105,7 +105,9 @@ g++ -std=c++20 -O2 -Isrc tools/wavetravellerrender.cpp build-cpp/liblynx_core.a 
 - Tests (`tests/dx10render.rs`): the usage (2) and unusable-state (1) exit codes, determinism
   with event / tick splitting, a golden of the C++ reference model's first samples, and a
   byte-for-byte parity test against the C++ binary when one is available
-  (`DX10RENDER_CPP` or `build-cpp/dx10render`).
+  (`DX10RENDER_CPP` or `build-cpp/dx10render`). Unit tests (`src/dx10.rs`): state versions, every
+  knob's normalisation, the snapshot block boundary, empty renders, block-size independence,
+  release decay in the tail, polyphony stealing and which voice the steal takes.
 
 To build the C++ oracle:
 
@@ -130,7 +132,8 @@ g++ -std=c++20 -O2 -Isrc tools/dx10render.cpp build-cpp/liblynx_core.a \
 - Uses `lynx-ui-e`'s `key_follow`, `preview_tempo` and `lynx-engine-g`'s `tempo_detect` for the
   legacy detectors, as the C++ tool does.
 - Unit tests (`src/loop_analysis.rs`): cache stamps and trimming, text round trip, and the
-  Service's request order, cache hit, missing file, decode failure and pause.
+  Service's request order, cache hit, missing file, decode failure, pause, queue cap,
+  request after stop, throttle, and re-analysis after a stamp change.
 - Tests (`tests/loop_accuracy.rs`): the C++ round-190kx accuracy checks (tempo beats the old
   detector in every class, key beats it and drums get no key, name / ACID first, long files
   left alone, a take that is not a whole number of beats, a one-shot), and an oracle parity

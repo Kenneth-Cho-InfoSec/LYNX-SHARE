@@ -1,6 +1,7 @@
 //! Port of the LYNX SHARE C++ export / project / render sources that are not in `lynx-engine`, `lynx-engine-d` or
 //! `lynx-app`. See PORTING.md in this crate.
 
+pub mod export_checks;
 pub mod export_done;
 pub mod export_naming;
 pub mod export_options;

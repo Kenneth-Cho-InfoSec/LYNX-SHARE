@@ -519,4 +519,148 @@ mod tests {
         let lat = fx.latency as usize;
         assert_eq!(&l[lat..lat + 100], &x[..100]);
     }
+
+    fn voice(hz: f64, secs: f64) -> Vec<f32> {
+        let n = (secs * 48000.0) as usize;
+        (0..n).map(|i| (2.0 * std::f64::consts::PI * hz * i as f64 / 48000.0).sin() as f32).collect()
+    }
+
+    fn run(p: &EffectParams, l: &mut [f32], r: &mut [f32]) {
+        let mut fx = Shifter::new();
+        fx.prepare(48000.0);
+        fx.reset();
+        for off in (0..l.len()).step_by(256) {
+            let m = 256.min(l.len() - off);
+            fx.process(&mut l[off..off + m], &mut r[off..off + m], m, p, 120.0);
+        }
+    }
+
+    // the strongest frequency (1 Hz grid) over [from, from + n)
+    fn peak_hz(v: &[f32], from: usize, n: usize, lo: f64, hi: f64) -> f64 {
+        let mut best = 0.0;
+        let mut best_hz = lo;
+        let mut hz = lo;
+        while hz <= hi {
+            let w = 2.0 * std::f64::consts::PI * hz / 48000.0;
+            let (mut re, mut im) = (0.0, 0.0);
+            for i in from..from + n {
+                let ph = w * i as f64;
+                re += v[i] as f64 * ph.cos();
+                im += v[i] as f64 * ph.sin();
+            }
+            if re * re + im * im > best {
+                best = re * re + im * im;
+                best_hz = hz;
+            }
+            hz += 1.0;
+        }
+        best_hz
+    }
+
+    /// `tests/Parity135sTests.inc` + `tests/Vqe190dpTests.inc`: the parameter list and its texts.
+    #[test]
+    fn param_texts_match_the_cpp() {
+        assert_eq!(info().params.len(), Param::Count as usize);
+        assert_eq!(info().params[Param::Law as usize].default_value, 1.0); // Measured
+        assert_eq!(param_text(0, semitone_value(2.5)), "+2.5 st");
+        assert_eq!(param_text(3, 0.5), "Quantize");
+        assert_eq!(param_text(4, 0.46), "4.6");
+        assert_eq!(param_text(7, 1.0), "Measured");
+        assert_eq!(param_text(7, 0.0), "Classic");
+        assert_eq!(param_text(6, 0.0), "Off");
+        assert_eq!(param_text(6, midi_channel_value(3)), "Channel 4");
+        assert!(latency_for(48000.0) > 0);
+    }
+
+    /// `tests/Trial187bTests.inc` (`voice_shift_level_laws_trial187b`) and the drive law of
+    /// `tests/Parity135sTests.inc`.
+    #[test]
+    fn level_laws_match_the_trial() {
+        assert!((tilt_db(5.0) - 2.6).abs() < 0.3 && (tilt_db(12.0) - 3.0).abs() < 0.3);
+        assert!((tilt_db(-12.0) + 5.16).abs() < 0.05 && tilt_db(0.0) == 0.0);
+        assert_eq!(drive_curve(0.25, 0.0), 0.25);
+        let g = 20.0 * ((drive_curve(0.01, 2.5) / 0.01) as f64).log10();
+        assert!(g > 3.0 && g < 6.0, "drive gain {g} dB");
+        let hot = 20.0 * (drive_curve(2.0, 10.0).abs() as f64).log10();
+        assert!(hot < 2.4 - 14.6 - 2.0, "hot ceiling {hot} dB");
+    }
+
+    /// `tests/Parity135sTests.inc` (`voice_shift_modes_round135s`): the three modes' output
+    /// pitches on a 200 / 210 Hz voice.
+    #[test]
+    fn modes_shift_to_the_trial_pitches() {
+        let (from, n) = (36000, 9600);
+        let mut p = params_with(true);
+        let mut l = voice(200.0, 1.0);
+        let mut r = l.clone();
+        p[Param::Pitch as usize] = semitone_value(2.5);
+        run(&p, &mut l, &mut r);
+        let hz = peak_hz(&l, from, n, 150.0, 300.0);
+        assert!((hz - 200.0 * (2.5f64 / 12.0).exp2()).abs() < 3.0, "transpose {hz} Hz");
+
+        let mut p = params_with(true);
+        p[Param::Mode as usize] = 0.5;
+        let mut l = voice(210.0, 1.0);
+        let mut r = l.clone();
+        run(&p, &mut l, &mut r);
+        let hz = peak_hz(&l, from, n, 150.0, 300.0);
+        assert!((hz - 207.65).abs() < 3.0, "quantize {hz} Hz");
+
+        let mut p = params_with(true);
+        p[Param::Mode as usize] = 1.0;
+        let mut l = voice(200.0, 1.0);
+        let mut r = l.clone();
+        run(&p, &mut l, &mut r);
+        let hz = peak_hz(&l, from, n, 150.0, 400.0);
+        assert!((hz - 261.6).abs() < 4.0, "robot {hz} Hz");
+        let mut l = voice(200.0, 1.0);
+        let mut r = l.clone();
+        p[Param::Pitch as usize] = semitone_value(3.0);
+        run(&p, &mut l, &mut r);
+        let hz = peak_hz(&l, from, n, 150.0, 400.0);
+        assert!((hz - 311.1).abs() < 4.0, "robot +3 st {hz} Hz");
+    }
+
+    /// `tests/Trial187bTests.inc` (`voice_shift_channels_are_independent_trial187b`): the
+    /// channels are independent, and a shifted stereo voice runs the right 1.25 ms behind.
+    #[test]
+    fn channels_are_independent_and_right_lags() {
+        let mut p = params_with(true);
+        p[Param::Pitch as usize] = semitone_value(5.0);
+        let x = voice(200.0, 1.5);
+        let mut l = x.clone();
+        let mut r = vec![0.0f32; x.len()];
+        run(&p, &mut l, &mut r);
+        assert!(rms(&r) < 1e-6);
+        let mut l2 = x.clone();
+        let mut r2 = voice(330.0, 1.5);
+        run(&p, &mut l2, &mut r2);
+        let mut diff = 0.0f32;
+        for i in 0..l.len() {
+            diff = diff.max((l[i] - l2[i]).abs());
+        }
+        assert!(diff < 1e-6);
+
+        let a = voice(200.0, 1.5);
+        let mut l = a.clone();
+        let mut r = a;
+        run(&p, &mut l, &mut r);
+        let mut best_lag = 0usize;
+        let mut best = f64::MIN;
+        for lag in 0..=120usize {
+            let mut c = 0.0;
+            for i in 36000..48000 {
+                c += l[i] as f64 * r[i + lag] as f64;
+            }
+            if c > best {
+                best = c;
+                best_lag = lag;
+            }
+        }
+        assert!((best_lag as i64 - 60).abs() <= 2, "lag {best_lag}");
+    }
+
+    fn rms(v: &[f32]) -> f64 {
+        (v.iter().map(|x| *x as f64 * *x as f64).sum::<f64>() / v.len() as f64).sqrt()
+    }
 }

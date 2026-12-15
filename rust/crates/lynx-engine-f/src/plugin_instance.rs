@@ -9,7 +9,7 @@
 //! output buffers.
 
 use crate::plugin_host::FixedBlock;
-use lynx_core::midicontrols;
+use lynx_core::{gensmart, midicontrols};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Host note pitch (core/HostNotePitch.h)
@@ -508,6 +508,12 @@ pub struct PluginInstrument<P: HostedInstance> {
     pub bend_positions: bool,
     /// The render graph, made by `set_render_state` once the plugin's outputs are known.
     pub render: Option<RenderState>,
+    /// FL's generator smart disable: the channel's switch and the wrapper's "Allow smart disable" (both on).
+    pub smart_on: bool,
+    /// The 4 s hold in samples at the plugin's rate.
+    pub smart_hold: i64,
+    /// The silence counter (the audio thread owns it).
+    pub smart: gensmart::State,
     recovery_midi: bool,
     midi_overflow: bool,
     next_fine: f32,
@@ -554,6 +560,9 @@ impl<P: HostedInstance> PluginInstrument<P> {
             reset_pending: false,
             bend_positions: false,
             render: None,
+            smart_on: false,
+            smart_hold: gensmart::hold_samples(44100.0),
+            smart: gensmart::State::default(),
             recovery_midi: false,
             midi_overflow: false,
             next_fine: 0.0,
@@ -975,6 +984,37 @@ impl<P: HostedInstance> PluginInstrument<P> {
         let output = midi.drain();
         self.collect_midi_output(&output);
         self.samples_seen += self.plugin.block_size() as i64;
+    }
+
+    /// `configure`'s smart-disable part: the channel's "Smart disable", the wrapper's "Allow smart disable", and
+    /// the hold at the plugin's rate.
+    pub fn configure_smart(&mut self, smart_disable: bool, allow_smart_disable: bool) {
+        self.smart_hold = gensmart::hold_samples(self.plugin.sample_rate());
+        self.smart_on = smart_disable && allow_smart_disable;
+    }
+
+    /// `idle`: the rack may skip this channel. Both switches on, 4 s of silent output with nothing sent to it,
+    /// and nothing queued (a note, a MIDI message, a reset). `global_smart_disable` is Settings › Audio › CPU.
+    pub fn idle(&self, global_smart_disable: bool) -> bool {
+        self.smart_on
+            && global_smart_disable
+            && self.smart.asleep(self.smart_hold)
+            && self.midi.is_empty()
+            && self.render.as_ref().map_or(true, |r| r.pending.is_empty())
+            && !self.reset_pending
+            && !self.crashed
+    }
+
+    /// `noteSmartBlock`: a rendered block, for the silence counter. With smart disable off it stays awake; with it
+    /// on, a block with no events whose output is silent counts towards the hold, and events or sound reset it.
+    pub fn note_smart_block(&mut self, n: i32, events: bool, channels: &[Vec<f32>]) {
+        if !self.smart_on {
+            self.smart.wake();
+            return;
+        }
+        let views: Vec<Option<&[f32]>> = channels.iter().map(|c| Some(c.as_slice())).collect();
+        let quiet = !events && gensmart::silent(&views, n.max(0) as usize);
+        self.smart.rendered(n, events, quiet);
     }
 }
 
@@ -1759,8 +1799,6 @@ pub trait RenderHost: HostedInstance {
     fn try_lock(&mut self) -> bool;
     /// Runs one block. False: the guarded call failed (the plugin crashed).
     fn render_block(&mut self, buffer: &mut [Vec<f32>], midi: &mut MidiBuffer) -> bool;
-    /// FL's generator smart disable sees the block.
-    fn note_smart_block(&mut self, _n: i32, _events: bool, _channels: &[Vec<f32>]) {}
     /// Applies the parameter changes queued for the audio thread; false on a crash.
     fn flush_parameters(&mut self) -> bool {
         true
@@ -1859,7 +1897,7 @@ impl<P: HostedInstance> PluginInstrument<P> {
                 self.crashed = true;
                 return;
             }
-            self.plugin.note_smart_block(count as i32, had_events, &view);
+            self.note_smart_block(count as i32, had_events, &view);
             let output = self.midi.drain();
             self.collect_midi_output(&output);
             self.recovery_midi = false;
@@ -1933,7 +1971,7 @@ impl<P: HostedInstance> PluginInstrument<P> {
         let mut pending = std::mem::take(&mut self.render_state().pending);
         let ok = self.plugin.render_block(&mut view, &mut pending);
         if ok {
-            self.plugin.note_smart_block(frames as i32, had_events, &view);
+            self.note_smart_block(frames as i32, had_events, &view);
             let output = pending.drain();
             self.collect_midi_output(&output);
         } else {
@@ -2024,7 +2062,6 @@ mod tests {
             }
             true
         }
-        fn note_smart_block(&mut self, _n: i32, _events: bool, _channels: &[Vec<f32>]) {}
         fn flush_parameters(&mut self) -> bool {
             true
         }
@@ -2377,6 +2414,109 @@ mod tests {
         assert!(!inst.midi_overflow);
         inst.end_block();
         assert!(inst.queue_midi(&big, 0));
+    }
+
+    #[test]
+    fn generator_smart_disable_sleeps_after_4_s_of_silence_and_wakes() {
+        // From PluginHost.cpp's generatorSmartDisableSelfTest: the rack's loop skips a channel while idle().
+        const BLOCK: usize = 256;
+        let silence = vec![vec![0.0f32; BLOCK]];
+        let sound = vec![vec![0.25f32; BLOCK]];
+        let mut inst = instrument(HostedOptions::default());
+        let mut render = |inst: &mut PluginInstrument<Fake>, channels: &[Vec<f32>]| {
+            let events = !inst.midi.is_empty();
+            inst.run_block();
+            inst.note_smart_block(BLOCK as i32, events, channels);
+        };
+
+        // off (FL's default, every old project): called all the time, the counter kept at zero
+        inst.configure_smart(false, true);
+        for _ in 0..(6.0 * 48000.0 / BLOCK as f64) as i32 {
+            render(&mut inst, &silence);
+        }
+        assert!(!inst.idle(true));
+        assert_eq!(inst.smart.silent_samples, 0);
+
+        // on: 3.9 s of silence is not asleep, 4 s is
+        inst.configure_smart(true, true);
+        for _ in 0..(3.9 * 48000.0 / BLOCK as f64) as i32 {
+            render(&mut inst, &silence);
+        }
+        assert!(!inst.idle(true));
+        for _ in 0..20 {
+            render(&mut inst, &silence);
+        }
+        assert!(inst.idle(true));
+        // the global switch (Settings › Audio › CPU) wakes it without touching the counter
+        assert!(!inst.idle(false));
+
+        // a note wakes it at once, and a held note (audible output) keeps it awake
+        inst.note_on(60, 0.8);
+        assert!(!inst.idle(true));
+        for _ in 0..(6.0 * 48000.0 / BLOCK as f64) as i32 {
+            render(&mut inst, &sound);
+        }
+        assert!(!inst.idle(true));
+        assert_eq!(inst.smart.silent_samples, 0);
+
+        // released: asleep again 4 s later
+        inst.note_off(60);
+        for _ in 0..(4.2 * 48000.0 / BLOCK as f64) as i32 {
+            render(&mut inst, &silence);
+        }
+        assert!(inst.idle(true));
+
+        // "Allow smart disable" off wakes it too
+        inst.configure_smart(true, false);
+        assert!(!inst.idle(true));
+    }
+
+    #[test]
+    fn idle_is_blocked_by_queued_work_a_reset_and_a_crash() {
+        let mut inst = instrument(HostedOptions::default());
+        inst.configure_smart(true, true);
+        inst.smart.silent_samples = inst.smart_hold;
+        assert!(inst.idle(true));
+
+        // a queued MIDI message
+        assert!(inst.queue_midi(&[0x90, 60, 100], 0));
+        assert!(!inst.idle(true));
+        inst.midi.clear();
+        assert!(inst.idle(true));
+
+        // the fixed block's pending MIDI
+        inst.set_render_state(RenderState::new(64, 2, vec![OutputInfo { channel: 0, channels: 2, active_by_default: true }], None));
+        inst.render.as_mut().unwrap().pending.add(&[0x90, 60, 100], 0);
+        assert!(!inst.idle(true));
+        inst.render.as_mut().unwrap().pending.clear();
+        assert!(inst.idle(true));
+
+        // a reset before the next block, and a crashed plugin
+        inst.reset_pending = true;
+        assert!(!inst.idle(true));
+        inst.reset_pending = false;
+        inst.crashed = true;
+        assert!(!inst.idle(true));
+    }
+
+    #[test]
+    fn the_smart_hold_follows_the_plugin_rate_and_a_silent_render_counts() {
+        let mut inst = instrument(HostedOptions { send_bend_range: false, ..HostedOptions::default() });
+        inst.configure_smart(true, true);
+        assert_eq!(inst.smart_hold, 192000); // 4 s at 48 kHz
+        inst.plugin.rate = 44100.0;
+        inst.configure_smart(true, true);
+        assert_eq!(inst.smart_hold, 176400);
+
+        // The render graph feeds the counter: a silent block counts, an audible one resets it.
+        inst.set_render_state(RenderState::new(64, 2, vec![OutputInfo { channel: 0, channels: 2, active_by_default: true }], None));
+        inst.sent_bend = 8192; // centre already sent: the block carries no bend event
+        let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+        inst.render(&mut l, &mut r, 64, 1.0, 1.0);
+        assert_eq!(inst.smart.silent_samples, 64);
+        inst.plugin.render_value = 0.25;
+        inst.render(&mut l, &mut r, 64, 1.0, 1.0);
+        assert_eq!(inst.smart.silent_samples, 0);
     }
 
     #[test]

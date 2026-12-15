@@ -94,6 +94,34 @@ pub fn on_own_stack(rsp: u64, stack_low: u64, stack_high: u64) -> bool {
     rsp >= stack_low && rsp.saturating_add(8) <= stack_high && rsp & 7 == 0
 }
 
+/// The most stack bytes one sample copies (`sampleByCopy`'s `maxCopy`).
+pub const MAX_STACK_COPY: usize = 256 * 1024;
+
+/// `sampleByCopy`: how much of the suspended thread's stack is copied, from `rsp` up to `stack_base`. None when
+/// there is nothing to copy (no stack pointer, or not below the stack base).
+pub fn stack_copy_length(rsp: usize, stack_base: usize) -> Option<usize> {
+    if rsp == 0 || rsp >= stack_base {
+        return None;
+    }
+    Some((stack_base - rsp).min(MAX_STACK_COPY))
+}
+
+/// `sampleByCopy`'s `rebase`: a register pointing into the copied range is moved onto the copy by `delta`; any
+/// other register is left alone.
+pub fn rebased_onto_copy(register: u64, low: u64, high: u64, delta: i64) -> u64 {
+    if register >= low && register < high {
+        (register as i64).wrapping_add(delta) as u64
+    } else {
+        register
+    }
+}
+
+/// Whether the copy holds the 8-byte word at `rsp` (`sampleByCopy`: `context.Rsp < copyLow || context.Rsp + 8 > copyHigh`
+/// stops the walk; the C++ addition wraps).
+pub fn stack_word_in_copy(rsp: u64, copy_low: u64, copy_high: u64) -> bool {
+    rsp >= copy_low && rsp.wrapping_add(8) <= copy_high
+}
+
 /// What `walksToThreadStart` asks of a thread's context: its registers, the stack it reads, the unwind tables
 /// and the modules. `RtlVirtualUnwind` / `RtlLookupFunctionEntry` / `RtlPcToFileHeader` are behind this trait so
 /// the decision itself is portable and testable.
@@ -408,6 +436,64 @@ pub fn pass_decision(previous: &PreviousAction, synchronous: bool, sa_siginfo_fl
         PassOn::DefaultAndReturn
     } else {
         PassOn::DefaultAndRaise
+    }
+}
+
+/// What a signal's handler is now (`sigaction`'s `sa_handler`): the default action, ignored, or LYNX's own handler.
+/// `resetHandlersInForkedChild` reads it in a forked child (issue #359).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandlerDisposition {
+    Default,
+    Ignore,
+    Caught,
+}
+
+/// Whether a forked child puts a signal's handler back to the default action (`resetHandlersInForkedChild`): a
+/// plugin's child that does not exec at once must not keep LYNX's crash, guard, end-signal or SIGPIPE handlers.
+/// The default action stays, and an inherited SIG_IGN stays too, except for SIGPIPE (an ignored SIGPIPE would
+/// stay ignored through the child's exec, so it is reset even when ignored).
+pub fn forked_child_resets(disposition: HandlerDisposition, is_sigpipe: bool) -> bool {
+    match disposition {
+        HandlerDisposition::Default => false,
+        HandlerDisposition::Ignore => is_sigpipe,
+        HandlerDisposition::Caught => true,
+    }
+}
+
+/// `hardenSignals`: whether a fault signal's existing action gets `SA_ONSTACK`. Only a handler that is already
+/// installed (LYNX's or a library's) runs on the alternate stack; `SIG_DFL` and `SIG_IGN` are left as they are.
+pub fn harden_on_stack(disposition: HandlerDisposition) -> bool {
+    matches!(disposition, HandlerDisposition::Caught)
+}
+
+/// `hardenSignals`: whether LYNX installs its SIGTERM / SIGHUP handler. An inherited `SIG_IGN` stays ignored
+/// (started with it ignored, e.g. `nohup`), any other action is replaced.
+pub fn end_signal_installed(disposition: HandlerDisposition) -> bool {
+    !matches!(disposition, HandlerDisposition::Ignore)
+}
+
+/// `quietBrokenPipes`: whether SIGPIPE's action is replaced by the quiet handler. The default action and an
+/// inherited ignore are both replaced (an ignored SIGPIPE would stay ignored through exec); another handler stays.
+pub fn replaces_broken_pipe(disposition: HandlerDisposition) -> bool {
+    matches!(disposition, HandlerDisposition::Default | HandlerDisposition::Ignore)
+}
+
+/// What `onEndSignal` does: a forked copy takes the default action (it ends as it would have without LYNX); LYNX
+/// itself writes the signal to its end-signal pipe, where a thread notes it (only `write()` in the handler).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndSignalAction {
+    DefaultAction,
+    WriteToPipe,
+    Nothing,
+}
+
+pub fn end_signal_action(in_forked_copy: bool, pipe_open: bool) -> EndSignalAction {
+    if in_forked_copy {
+        EndSignalAction::DefaultAction
+    } else if pipe_open {
+        EndSignalAction::WriteToPipe
+    } else {
+        EndSignalAction::Nothing
     }
 }
 
@@ -886,18 +972,73 @@ pub fn frame_text(module_file: Option<&str>, base: usize, symbol: Option<&str>, 
     }
 }
 
-/// Every frame as a `module+0xoffset` line (the C++ `formatFrames` on Unix).
+/// `narrow`: a NUL-terminated wide string (Windows `wchar_t`, UTF-16) to UTF-8. The NUL and everything after it are
+/// dropped, and a lone surrogate becomes U+FFFD, as `WideCharToMultiByte` does without `WC_ERR_INVALID_CHARS`.
+pub fn narrow(wide: &[u16]) -> String {
+    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..end])
+}
+
+/// The module's symbol kind (`IMAGEHLP_MODULEW64.SymType`), as far as `symbolOf` cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleSymbolType {
+    /// Only the module's exports are known.
+    Export,
+    /// No symbols at all.
+    NoSymbols,
+    /// A PDB symbol (public or private).
+    Other,
+}
+
+/// Whether a symbol found for a frame is kept (`symbolOf`): LYNX.exe's own frames without its PDB only have the
+/// nearest export (pocketpy's `py_*`), which is not the function, so the offset alone says more. Other modules keep
+/// their symbols.
+pub fn keep_symbol(is_own_module: bool, symbol_type: Option<ModuleSymbolType>) -> bool {
+    if !is_own_module {
+        return true;
+    }
+    matches!(symbol_type, Some(ModuleSymbolType::Other))
+}
+
+/// One symbol's text: `name + 0xoffset` (`symbolOf`).
+pub fn symbol_text(name: &str, displacement: u64) -> String {
+    format!("{name} + 0x{displacement:x}")
+}
+
+/// Which symbol lookup the platform has (`describeAddress`'s `#if` branches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressLookup {
+    /// Windows: dbghelp names the module; the symbol is added separately by `formatFrames`.
+    DbgHelp,
+    /// macOS / Linux: `dladdr` gives the module and the nearest symbol.
+    Dladdr,
+    /// No backtrace library: the C++ returns an empty string.
+    NoLookup,
+}
+
+/// `describeAddress`: `module+0xoffset` for a frame whose module is known, the bare hex address otherwise, and the
+/// nearest symbol in parentheses only where `dladdr` already provides it (not on Windows, where `symbolOf` adds it).
+pub fn describe_address(module: Option<(&str, usize)>, symbol: Option<&str>, address: usize, lookup: AddressLookup) -> String {
+    match lookup {
+        AddressLookup::NoLookup => String::new(),
+        AddressLookup::DbgHelp => match module {
+            Some((file, base)) => frame_text(Some(file), base, None, address),
+            None => frame_text(None, 0, None, address),
+        },
+        AddressLookup::Dladdr => match module {
+            Some((file, base)) => frame_text(Some(file), base, symbol, address),
+            None => frame_text(None, 0, None, address),
+        },
+    }
+}
+
+/// Every frame as a numbered `module+0xoffset` line (the C++ `formatFrames` on Unix).
 #[cfg(unix)]
 pub fn format_frames(frames: &[usize]) -> String {
-    let mut out = String::new();
-    for &address in frames {
-        match dladdr_info(address) {
-            Some(info) => out.push_str(&frame_text(Some(&info.file), info.base, info.symbol.as_deref(), address)),
-            None => out.push_str(&frame_text(None, 0, None, address)),
-        }
-        out.push('\n');
-    }
-    out
+    crate::crash_dispatch::format_frame_lines(frames, |address| match dladdr_info(address) {
+        Some(info) => frame_text(Some(&info.file), info.base, info.symbol.as_deref(), address),
+        None => frame_text(None, 0, None, address),
+    })
 }
 
 fn steady_now_ms() -> i64 {
@@ -1256,6 +1397,100 @@ mod tests {
         assert_eq!(pass_decision(&default, false, 0x4), PassOn::DefaultAndRaise);
     }
 
+    #[test]
+    fn forked_child_resets_lynx_handlers_but_keeps_defaults_and_ignores() {
+        // the default action stays the default action
+        assert!(!forked_child_resets(HandlerDisposition::Default, false));
+        assert!(!forked_child_resets(HandlerDisposition::Default, true));
+        // an inherited SIG_IGN stays, except SIGPIPE (it would stay ignored through the child's exec)
+        assert!(!forked_child_resets(HandlerDisposition::Ignore, false));
+        assert!(forked_child_resets(HandlerDisposition::Ignore, true));
+        // LYNX's own handlers always go back (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGSYS, SIGTERM, SIGHUP, SIGPIPE)
+        for is_sigpipe in [false, true] {
+            assert!(forked_child_resets(HandlerDisposition::Caught, is_sigpipe));
+        }
+    }
+
+    #[test]
+    fn installed_handlers_get_the_alternate_stack_and_inherited_ignores_stay() {
+        // SA_ONSTACK only where a handler already runs
+        assert!(harden_on_stack(HandlerDisposition::Caught));
+        assert!(!harden_on_stack(HandlerDisposition::Default));
+        assert!(!harden_on_stack(HandlerDisposition::Ignore));
+        // SIGTERM / SIGHUP: an inherited SIG_IGN is kept, everything else is replaced
+        assert!(end_signal_installed(HandlerDisposition::Default));
+        assert!(end_signal_installed(HandlerDisposition::Caught));
+        assert!(!end_signal_installed(HandlerDisposition::Ignore));
+        // SIGPIPE: default and ignored are replaced, another handler is not
+        assert!(replaces_broken_pipe(HandlerDisposition::Default));
+        assert!(replaces_broken_pipe(HandlerDisposition::Ignore));
+        assert!(!replaces_broken_pipe(HandlerDisposition::Caught));
+    }
+
+    #[test]
+    fn end_signal_writes_to_the_pipe_only_in_the_owner_process() {
+        assert_eq!(end_signal_action(false, true), EndSignalAction::WriteToPipe);
+        assert_eq!(end_signal_action(false, false), EndSignalAction::Nothing);
+        // a plugin's forked copy ends as it would have without LYNX, pipe or not
+        assert_eq!(end_signal_action(true, true), EndSignalAction::DefaultAction);
+        assert_eq!(end_signal_action(true, false), EndSignalAction::DefaultAction);
+    }
+
+    #[test]
+    fn narrow_converts_utf16_up_to_the_nul() {
+        // WideCharToMultiByte (-1) counts the NUL: nothing before it, nothing out
+        assert_eq!(narrow(&[]), "");
+        assert_eq!(narrow(&[0]), "");
+        assert_eq!(narrow(&[0x61, 0x62, 0x63, 0]), "abc");
+        // everything after the NUL is not part of the string
+        assert_eq!(narrow(&[0x61, 0, 0x62]), "a");
+        // 2-byte UTF-8 and a surrogate pair (4-byte)
+        assert_eq!(narrow(&[0xE9, 0]), "\u{e9}");
+        assert_eq!(narrow(&[0xD83D, 0xDE00, 0]), "\u{1F600}");
+        // a lone surrogate is replaced, as without WC_ERR_INVALID_CHARS
+        assert_eq!(narrow(&[0xD83D, 0x61, 0]), "\u{FFFD}a");
+        assert_eq!(narrow(&[0xDE00, 0]), "\u{FFFD}");
+    }
+
+    #[test]
+    fn own_module_exports_are_not_named_but_other_modules_symbols_are() {
+        // LYNX.exe without its PDB: the nearest export is not the function
+        assert!(!keep_symbol(true, Some(ModuleSymbolType::Export)));
+        assert!(!keep_symbol(true, Some(ModuleSymbolType::NoSymbols)));
+        // SymGetModuleInfoW64 failed: as unknown as no symbols
+        assert!(!keep_symbol(true, None));
+        // a PDB symbol of LYNX's own
+        assert!(keep_symbol(true, Some(ModuleSymbolType::Other)));
+        // every other module keeps whatever it found
+        for symbol_type in [None, Some(ModuleSymbolType::Export), Some(ModuleSymbolType::NoSymbols), Some(ModuleSymbolType::Other)] {
+            assert!(keep_symbol(false, symbol_type), "{symbol_type:?}");
+        }
+    }
+
+    #[test]
+    fn symbol_text_is_the_name_and_the_hex_offset() {
+        assert_eq!(symbol_text("main", 0), "main + 0x0");
+        assert_eq!(symbol_text("py_tpbase", 0x18a9), "py_tpbase + 0x18a9");
+        assert_eq!(symbol_text("run", 0xffff_ffff), "run + 0xffffffff");
+    }
+
+    #[test]
+    fn describe_address_names_the_module_and_only_unix_adds_the_symbol() {
+        // no backtrace library at all
+        assert_eq!(describe_address(Some(("foo", 0x1000)), Some("run"), 0x1010, AddressLookup::NoLookup), "");
+        // no module: the bare address
+        assert_eq!(describe_address(None, Some("run"), 0x1234, AddressLookup::DbgHelp), "0x1234");
+        assert_eq!(describe_address(None, None, 0x1234, AddressLookup::Dladdr), "0x1234");
+        // Windows: module + offset, the symbol is left to formatFrames
+        assert_eq!(describe_address(Some((r"C:\LYNX\lynx.exe", 0x1000)), Some("run"), 0x1010, AddressLookup::DbgHelp), "lynx.exe+0x10");
+        // Unix: the same, plus the symbol dladdr gave
+        assert_eq!(describe_address(Some(("/lib/libc.so.6", 0x7000)), None, 0x7105, AddressLookup::Dladdr), "libc.so.6+0x105");
+        assert_eq!(
+            describe_address(Some(("/lib/libc.so.6", 0x7000)), Some("memcpy"), 0x7105, AddressLookup::Dladdr),
+            "libc.so.6+0x105  (memcpy)"
+        );
+    }
+
     struct RecordingInstaller {
         installed: std::sync::Mutex<Vec<i32>>,
         by_signal: HashMap<i32, PreviousAction>,
@@ -1360,6 +1595,38 @@ mod tests {
         walk.modules.push((NTDLL, NTDLL + 0x1000, NTDLL));
         // 0x3000 (leaf) -> 0x4000 (leaf) -> 0 (last was ntdll)
         assert!(walks_to_thread_start(&mut walk, STACK_LOW, STACK_HIGH, NTDLL));
+    }
+
+    #[test]
+    fn a_stack_copy_takes_the_used_part_up_to_the_cap() {
+        assert_eq!(stack_copy_length(0, 0x1000), None); // no stack pointer
+        assert_eq!(stack_copy_length(0x1000, 0x1000), None); // nothing used
+        assert_eq!(stack_copy_length(0x1080, 0x1000), None); // above the base
+        assert_eq!(stack_copy_length(0xFF0, 0x1000), Some(0x10));
+        let base = MAX_STACK_COPY + 0x1000;
+        assert_eq!(stack_copy_length(0x1000, base), Some(MAX_STACK_COPY));
+        assert_eq!(stack_copy_length(0xFFF, base), Some(MAX_STACK_COPY));
+        assert_eq!(stack_copy_length(0x100, 0x100000), Some(MAX_STACK_COPY));
+    }
+
+    #[test]
+    fn registers_inside_the_copy_are_moved_onto_it() {
+        let (low, high, delta) = (0x1000u64, 0x2000u64, 0x5000i64);
+        assert_eq!(rebased_onto_copy(0x1800, low, high, delta), 0x6800);
+        assert_eq!(rebased_onto_copy(0x1000, low, high, delta), 0x6000); // low included
+        assert_eq!(rebased_onto_copy(0x2000, low, high, delta), 0x2000); // high excluded
+        assert_eq!(rebased_onto_copy(0x800, low, high, delta), 0x800);
+        assert_eq!(rebased_onto_copy(0x1800, low, high, -0x1000), 0x800);
+    }
+
+    #[test]
+    fn the_walk_reads_a_word_only_when_the_copy_holds_all_eight_bytes() {
+        let (low, high) = (0x1000u64, 0x2000u64);
+        assert!(stack_word_in_copy(0x1000, low, high));
+        assert!(stack_word_in_copy(0x1FF8, low, high));
+        assert!(!stack_word_in_copy(0x1FF9, low, high));
+        assert!(!stack_word_in_copy(0xFF8, low, high));
+        assert!(!stack_word_in_copy(0x2000, low, high));
     }
 
     #[test]

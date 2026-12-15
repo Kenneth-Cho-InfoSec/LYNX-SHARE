@@ -369,4 +369,132 @@ mod tests {
         assert!(drag.press(&song, 2));
         assert_eq!((drag.track, drag.start), (2, 960));
     }
+
+    // loopable's guards and runOf's back / forward pass rules (RegionLoop.cpp).
+    #[test]
+    fn run_of_edges() {
+        let mut song = Song::default();
+        song.playlist.clear();
+        let a = Clip { kind: ClipKind::Pattern, pattern: 0, track: 1, start: 100, length: 100, ..Default::default() };
+
+        // guards: out of range, grid clips, empty and non-loopable kinds
+        assert!(!loopable(&song, -1) && !loopable(&song, 0));
+        song.playlist.push(a.clone());
+        assert!(loopable(&song, 0));
+        song.playlist.push(Clip { grid_slot: 2, ..a.clone() });
+        assert!(!loopable(&song, 1));
+        song.playlist.push(Clip { length: 0, ..a.clone() });
+        assert!(!loopable(&song, 2));
+        song.playlist.push(Clip { kind: ClipKind::Automation, ..a.clone() });
+        assert!(!loopable(&song, 3));
+
+        // region, a shorter last repeat, then a clip that must not join it
+        song.playlist.clear();
+        song.playlist.push(a.clone());
+        song.playlist.push(Clip { start: 200, length: 80, ..a.clone() });
+        song.playlist.push(Clip { start: 280, ..a.clone() });
+        let run = run_of(&song, 0);
+        assert_eq!((run.clips.clone(), run.start, run.pass, run.end), (vec![0, 1], 100, 100, 280));
+        assert_eq!(run_of(&song, 1).clips, vec![0, 1]); // a repeat finds its region
+        assert_eq!(run_of(&song, 2).clips, vec![2]); // the shorter pass ends the run
+        assert_eq!(run.passes(), 2);
+
+        // different content (pattern) is not a repeat, backwards or forwards
+        song.playlist.push(Clip { start: 400, pattern: 1, ..a.clone() });
+        song.playlist.push(Clip { start: 500, ..a.clone() });
+        assert_eq!(run_of(&song, 3).clips, vec![3]);
+        assert_eq!(run_of(&song, 4).clips, vec![4]);
+    }
+
+    // nextStart's exclusions and loopTo / loopUntilNext / unloop clamping.
+    #[test]
+    fn loop_edits_edges() {
+        let mut song = Song::default();
+        song.playlist.clear();
+        let a = Clip { kind: ClipKind::Pattern, pattern: 0, track: 1, start: 0, length: 100, ..Default::default() };
+        song.playlist.push(a.clone());
+        song.playlist.push(Clip { start: -50, ..a.clone() }); // before the region: ignored
+        song.playlist.push(Clip { start: 120, track: 2, ..a.clone() }); // another track
+        song.playlist.push(Clip { start: 130, grid_slot: 1, ..a.clone() }); // a grid clip
+        song.playlist.push(Clip { start: 350, pattern: 1, ..a.clone() }); // the next real clip
+
+        assert_eq!(next_start(&song, &Run::default()), i64::MAX);
+        let run = run_of(&song, 0);
+        assert_eq!(next_start(&song, &run), 350);
+
+        // already one pass: a shorter ask changes nothing
+        assert_eq!(loop_to(&mut song, 0, 50), -1);
+        assert_eq!(run_of(&song, 0).passes(), 1);
+        // a partial last pass, then the cap at the next clip
+        assert_eq!(loop_to(&mut song, 0, 250), 250);
+        assert_eq!(run_of(&song, 0).passes(), 3);
+        assert_eq!(song.playlist[run_of(&song, 0).clips[2] as usize].length, 50);
+        assert_eq!(loop_to(&mut song, 0, 1000), 350);
+        assert_eq!(run_of(&song, 0).end, 350);
+        // back down to one pass, then nothing left to unloop
+        assert_eq!(loop_to(&mut song, 0, 0), 100);
+        assert_eq!(run_of(&song, 0).passes(), 1);
+        assert!(!unloop(&mut song, 0));
+        // Loop until next: the next clip, or the song end when there is none
+        assert_eq!(loop_until_next(&mut song, 0, 0), 350);
+        song.playlist.erase(4);
+        assert_eq!(loop_until_next(&mut song, 0, 50), -1); // song end not past the region
+        assert_eq!(loop_until_next(&mut song, 0, 500), 500);
+        assert!(unloop(&mut song, 0));
+    }
+
+    // continues, the handle's box bounds, the menu items and regionAt's match fields.
+    #[test]
+    fn continues_handle_and_region_edges() {
+        let mut song = Song::default();
+        song.playlist.clear();
+        let a = Clip { kind: ClipKind::Pattern, pattern: 0, track: 1, start: 100, length: 100, ..Default::default() };
+        song.playlist.push(a.clone());
+        assert!(!continues(&song, -1) && !continues(&song, 0)); // no clip after it yet
+        song.playlist.push(Clip { start: 200, length: 50, ..a.clone() });
+        assert!(continues(&song, 0));
+        // any of the compared fields breaking the chain
+        for broken in [
+            Clip { track: 2, ..song.playlist[1].clone() },
+            Clip { kind: ClipKind::Audio, ..song.playlist[1].clone() },
+            Clip { pattern: 2, ..song.playlist[1].clone() },
+            Clip { channel: 3, ..song.playlist[1].clone() },
+            Clip { offset: 4, ..song.playlist[1].clone() },
+            Clip { gain: 0.5, ..song.playlist[1].clone() },
+            Clip { pitch: 2.0, ..song.playlist[1].clone() },
+            Clip { muted: true, ..song.playlist[1].clone() },
+            Clip { length: 101, ..song.playlist[1].clone() },
+            Clip { grid_slot: 1, ..song.playlist[1].clone() },
+        ] {
+            song.playlist[1] = broken;
+            assert!(!continues(&song, 0));
+        }
+
+        // the handle: 11 px (or the header's height minus 2), 3 px from the right edge, centred
+        let b = Rect::new(100, 40, 34, 38);
+        assert_eq!(handle_rect(b, 9, true, false, false, true), Some(Rect::new(124, 41, 7, 7)));
+        assert_eq!(handle_rect(Rect::new(100, 40, 33, 38), 9, true, false, false, true), None);
+        assert_eq!(handle_rect(b, 8, true, false, false, true), None);
+        assert_eq!(handle_rect(b, 100, true, false, false, true), Some(Rect::new(120, 84, 11, 11)));
+        for (loopable_clip, continues_run, folded, simple) in [(false, false, false, true), (true, true, false, true), (true, false, true, true), (true, false, false, false)] {
+            assert_eq!(handle_rect(b, 38, loopable_clip, continues_run, folded, simple), None);
+        }
+
+        // regionAt ignores the offset but needs the track, start, source and a Playlist clip
+        let like = song.playlist[0].clone();
+        assert_eq!(region_at(&song, 1, 100, &like), 0);
+        assert_eq!(region_at(&song, 1, 100, &Clip { offset: 9, ..like.clone() }), 0);
+        assert_eq!(region_at(&song, 1, 100, &Clip { pattern: 7, ..like.clone() }), -1);
+        assert_eq!(region_at(&song, 2, 100, &like), -1);
+        song.playlist[0].grid_slot = 1;
+        assert_eq!(region_at(&song, 1, 100, &like), -1);
+        song.playlist[0].grid_slot = -1;
+
+        // the menu: only in Simple, only for a loopable clip; Unloop only with repeats
+        assert_eq!(menu_items(&song, 0, true), vec![("Loop until next", true), ("Unloop", false)]);
+        assert!(menu_items(&song, 0, false).is_empty());
+        assert!(menu_items(&song, -1, true).is_empty());
+        loop_to(&mut song, 0, 250);
+        assert_eq!(menu_items(&song, 0, true)[1], ("Unloop", true));
+    }
 }

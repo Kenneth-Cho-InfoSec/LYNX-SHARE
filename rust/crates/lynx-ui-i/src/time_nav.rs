@@ -3,6 +3,7 @@
 //! C++-derived tests: `markerAddTick` / `placeLoopMarker` / `selectTimeAroundSelection` /
 //! `moveTimeSelection` (round 190ti and the FL functions in their comments).
 
+use lynx_core::song::playlistops::splitat;
 use lynx_core::song::{Marker, Song};
 
 /// The bar line nearest `left`: the bar's start, or its end when `left` is past its middle.
@@ -152,6 +153,18 @@ pub fn marker_tag_at(
     -1
 }
 
+/// "Split at playhead" (`PlaylistComponent::splitAtPlayhead`): the clips crossing `tick` (the
+/// selected ones, else every clip), cut there. Returns the number of clips cut and the pieces
+/// (each target and the piece after it). The host sets the pieces as the selection and sorts.
+pub fn split_at_playhead(song: &mut Song, selection: &[i32], tick: i64) -> (i32, Vec<i32>) {
+    let targets = splitat::clips_at(song.playlist.as_slice(), selection, tick);
+    if targets.is_empty() {
+        return (0, Vec::new());
+    }
+    let pieces = splitat::split(song.playlist.edit(), &targets, tick);
+    (targets.len() as i32, pieces)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +281,30 @@ mod tests {
         // overlapping: the later tag wins
         let both = vec![Marker::default(), Marker::default()];
         assert_eq!(marker_tag_at(5, 40, 30, 24, 54, &both, tick_to_x, width), 1);
+    }
+
+    /// C++ `splitAtPlayhead`: the selected clips crossing the tick, else all crossing ones.
+    #[test]
+    fn split_at_playhead_cuts_crossing_clips() {
+        let mut s = song();
+        s.playlist = vec![
+            Clip { start: 0, length: 100, ..Default::default() },
+            Clip { start: 50, length: 100, ..Default::default() },
+        ]
+        .into();
+        // only the selected crossing clip
+        let (n, pieces) = split_at_playhead(&mut s, &[0], 50);
+        assert_eq!((n, pieces), (1, vec![0, 2]));
+        assert_eq!((s.playlist[0].length, s.playlist[2].start, s.playlist[2].length), (50, 50, 50));
+        // a selection that crosses nothing: every crossing clip
+        let (n, pieces) = split_at_playhead(&mut s, &[1], 25);
+        assert_eq!((n, pieces), (1, vec![0, 3]));
+        // no selection: both crossing clips
+        let (n, pieces) = split_at_playhead(&mut s, &[], 75);
+        assert_eq!(n, 2);
+        assert_eq!(pieces.len(), 4);
+        // at an edge (or past the end): nothing
+        assert_eq!(split_at_playhead(&mut s, &[], 0), (0, Vec::new()));
+        assert_eq!(split_at_playhead(&mut s, &[], 10_000), (0, Vec::new()));
     }
 }

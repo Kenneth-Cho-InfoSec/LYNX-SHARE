@@ -309,6 +309,118 @@ fn context_rand_skips_the_transistor_bass_program_row() {
 }
 
 #[test]
+fn context_matches_cpp() {
+    use std::sync::Arc;
+
+    use lynx_core::song::channel::ChannelDef;
+
+    let names = [
+        "Cutoff", "Resonance", "Master", "Volume", "Output", "Mute A", "Pan", "Drive",
+    ];
+    let lows = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0];
+    let highs = [1.0f32; 8];
+    let controls: Vec<Control> = (0..8)
+        .map(|i| Control {
+            index: i as i32,
+            name: names[i as usize].into(),
+            low: lows[i as usize],
+            high: highs[i as usize],
+            get: Some(Arc::new(move |d: &ChannelDef| {
+                d.model_params.get(i as usize).copied()
+            })),
+            set: Some(Arc::new(move |d: &mut ChannelDef, v| {
+                d.model_params[i as usize] = v;
+                true
+            })),
+            automatable: true,
+        })
+        .collect();
+    let hints = vec![
+        Hint {
+            note: "hint one".into(),
+            sets: vec![(1, 0.25), (3, 0.75), (9, 0.5)],
+            ..Default::default()
+        },
+        Hint {
+            note: "hint two".into(),
+            sets: vec![(0, 0.9)],
+            ..Default::default()
+        },
+    ];
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Synth;
+    c.model_params = vec![0.1; 8];
+
+    let run = |key: &str| {
+        let mut ctx = ChannelDef::default();
+        let mut p = Pattern::default();
+        let text = context(key, &c, &controls, &hints, 0, &mut ctx, &mut p);
+        (text, ctx.model_params, p)
+    };
+
+    let (t, params, p) = run("set:2:0.5");
+    assert_eq!(t.as_deref(), Some("Master = 0.5"));
+    close(params[2] as f64, 0.5, 0.0);
+    assert_eq!((p.keys, p.keys2), (vec![48, 60, 64, 67], vec![50, 62, 65, 69]));
+
+    let (t, params, _) = run("hint:0");
+    assert_eq!(t.as_deref(), Some("hint one"));
+    close(params[1] as f64, 0.25, 0.0);
+    close(params[3] as f64, 0.75, 0.0);
+    // index 9 is no control here
+    close(params[0] as f64, 0.1f32 as f64, 0.0);
+
+    // hint two sets control 0, the target: kept
+    let (t, params, _) = run("hint:1");
+    assert_eq!(t.as_deref(), Some("hint two"));
+    close(params[0] as f64, 0.1f32 as f64, 0.0);
+
+    let (t, params, _) = run("rand:0");
+    assert_eq!(t.as_deref(), Some("random setting 0"));
+    close(params[0] as f64, 0.1f32 as f64, 0.0); // target: skipped, still drew
+    close(params[1] as f64, 0.196080625, 1e-6);
+    close(params[6] as f64, -0.924416542, 1e-6);
+    close(params[7] as f64, 0.584659457, 1e-6);
+
+    let (_, params, _) = run("rand:1");
+    close(params[1] as f64, 0.479196966, 1e-6);
+    close(params[6] as f64, -0.159899235, 1e-6);
+    close(params[7] as f64, 0.599963844, 1e-6);
+
+    let (t, _, p) = run("pat:mono");
+    assert_eq!(t.as_deref(), Some("a legato second note"));
+    assert_eq!((p.keys, p.keys2), (vec![60], vec![64]));
+
+    // combined: the channel edits in order, then the pattern
+    let (t, params, p) = run("set:2:0.5+hint:0+rand:1+pat:mono");
+    assert_eq!(
+        t.as_deref(),
+        Some("Master = 0.5, hint one, random setting 1, a legato second note")
+    );
+    close(params[1] as f64, 0.479196966, 1e-6);
+    close(params[2] as f64, 0.5, 0.0);
+    close(params[3] as f64, 0.75, 0.0);
+    close(params[6] as f64, -0.159899235, 1e-6);
+    close(params[7] as f64, 0.599963844, 1e-6);
+    assert_eq!((p.keys, p.keys2), (vec![60], vec![64]));
+
+    // keys that do not apply leave nothing edited
+    for key in ["pat:nope", "set:0:0.5", "set:9:0.5", "set:2"] {
+        let (t, params, p) = run(key);
+        assert_eq!(t, None, "{key}");
+        assert!(params.iter().all(|&v| v == 0.1), "{key}");
+        assert_eq!(p.keys, vec![48, 60, 64, 67], "{key}");
+    }
+}
+
+fn close(got: f64, want: f64, tol: f64) {
+    assert!(
+        (got - want).abs() <= tol,
+        "got {got:.17}, want {want:.17} (tol {tol})"
+    );
+}
+
+#[test]
 fn hint_apply_matches_cpp() {
     use std::sync::Arc;
 

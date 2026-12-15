@@ -108,6 +108,59 @@ fn decimals(value: f64, digits: u32) -> String {
     format!("{:.1$}", (value * scale).round() / scale, digits as usize)
 }
 
+/// What one wrapper option row shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionRowState {
+    pub ticked: bool,
+    pub enabled: bool,
+}
+
+/// One option toggle's state (`WrapperSettingsPage::refresh`): the buffer sub-options need fixed
+/// buffers, "DPI aware" only works on Windows, and with Options › "Run plugins in a separate
+/// process" on, "Make bridged" is ticked and cannot be changed.
+pub fn wrapper_option_state(
+    value: bool,
+    needs_fixed: bool,
+    fixed_buffers: bool,
+    is_dpi_aware: bool,
+    windows: bool,
+    is_separate_process: bool,
+    sandbox_all: bool,
+) -> OptionRowState {
+    let mut state = OptionRowState { ticked: value, enabled: !needs_fixed || fixed_buffers };
+    if is_dpi_aware && !windows {
+        state.enabled = false;
+    }
+    if is_separate_process && sandbox_all {
+        state.ticked = true;
+        state.enabled = false;
+    }
+    state
+}
+
+/// How many option rows a settings section has. A 32-bit plugin hides "Make bridged" on the
+/// Processing page (`hide_separate`), as `WrapperSettingsPage::showTab` does.
+pub fn wrapper_section_rows<'a>(
+    options: impl IntoIterator<Item = (&'a str, bool)>,
+    section: &str,
+    hide_separate: bool,
+) -> usize {
+    options
+        .into_iter()
+        .filter(|(s, separate)| *s == section && !(hide_separate && *separate))
+        .count()
+}
+
+/// The pitch-bend range box is only usable while the range is sent.
+pub fn bend_range_enabled(send_bend_range: bool) -> bool {
+    send_bend_range
+}
+
+/// The fixed-velocity box is only usable in the fixed velocity mode.
+pub fn fixed_velocity_enabled(velocity_mode: i32, fixed_mode: i32) -> bool {
+    velocity_mode == fixed_mode
+}
+
 /// One entry of the wrapper's Processing menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessingNode {
@@ -454,5 +507,46 @@ mod tests {
         assert_eq!(items.len(), 33);
         assert!(matches!(&items[0], ProcessingNode::Item { text, ticked: false, .. } if text == "None"));
         assert!(matches!(&items[6], ProcessingNode::Item { text, ticked: true, .. } if text == "Port 5"));
+    }
+
+    /// Derived from `WrapperSettingsPage::refresh` and `showTab` in `PluginWindow.cpp`.
+    #[test]
+    fn wrapper_option_rows_follow_the_plugin() {
+        // an ordinary option is its value, always usable
+        assert_eq!(
+            wrapper_option_state(true, false, false, false, true, false, false),
+            OptionRowState { ticked: true, enabled: true }
+        );
+        // the buffer sub-options need fixed buffers
+        assert_eq!(
+            wrapper_option_state(true, true, false, false, true, false, false),
+            OptionRowState { ticked: true, enabled: false }
+        );
+        assert_eq!(
+            wrapper_option_state(false, true, true, false, true, false, false),
+            OptionRowState { ticked: false, enabled: true }
+        );
+        // DPI aware is Windows' only
+        assert!(!wrapper_option_state(false, false, false, true, false, false, false).enabled);
+        assert!(wrapper_option_state(false, false, false, true, true, false, false).enabled);
+        // every plugin in a separate process: Make bridged is on and locked
+        assert_eq!(
+            wrapper_option_state(false, false, false, false, true, true, true),
+            OptionRowState { ticked: true, enabled: false }
+        );
+        assert_eq!(
+            wrapper_option_state(false, false, false, false, true, true, false),
+            OptionRowState { ticked: false, enabled: true }
+        );
+
+        let options = [("Processing", true), ("Processing", false), ("MIDI", false), ("GUI", false), ("GUI", false)];
+        assert_eq!(wrapper_section_rows(options, "MIDI", false), 1);
+        assert_eq!(wrapper_section_rows(options, "GUI", false), 2);
+        assert_eq!(wrapper_section_rows(options, "Processing", false), 2);
+        assert_eq!(wrapper_section_rows(options, "Processing", true), 1); // 32-bit: Make bridged hidden
+        assert_eq!(wrapper_section_rows(options, "Nope", false), 0);
+
+        assert!(bend_range_enabled(true) && !bend_range_enabled(false));
+        assert!(fixed_velocity_enabled(2, 2) && !fixed_velocity_enabled(1, 2));
     }
 }

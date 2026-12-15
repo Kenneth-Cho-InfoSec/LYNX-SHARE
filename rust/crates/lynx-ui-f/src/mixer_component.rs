@@ -115,6 +115,257 @@ pub fn is_fold_tab(fold_tab: &[bool], track: i32) -> bool {
     track > 0 && (track as usize) < fold_tab.len() && fold_tab[track as usize]
 }
 
+// ---- the strips' dock layout (MixerStrips::layoutStrips / pinOffset / stripX / trackAt) ----
+
+/// One track as the dock layout sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DockTrack {
+    pub dock: MixerDock,
+    /// FL's group separator before this track (the tracks after it are a new group).
+    pub separator: bool,
+}
+
+/// What `MixerStrips::layoutStrips` reads: the tracks' docks, the hidden strips and folded tabs, each strip's
+/// width (`stripWidthOf`), the VCA count and whether the loudness panel shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DockLayoutInput {
+    pub tracks: Vec<DockTrack>,
+    /// One bool per track: an unused insert hidden by "Show only used inserts" or a folded group's member.
+    pub hidden: Vec<bool>,
+    /// One bool per track: a folded group's tab (`isFoldTab`).
+    pub fold_tab: Vec<bool>,
+    /// One width per track: `strip_width_of` (index 0 is the Master's).
+    pub strip_widths: Vec<i32>,
+    pub vca_count: i32,
+    pub show_loudness: bool,
+    /// A normal strip's width (the VCA strips' and the "+" button's).
+    pub spec_strip_width: i32,
+}
+
+/// A dock gap or a group's separator line: its x and the dock it belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockMark {
+    pub x: i32,
+    pub dock: MixerDock,
+}
+
+/// The strips' x positions and the dock blocks around them (`MixerStrips`' layout fields).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockLayout {
+    /// One x per track and the "+" button at the end (`tracks`).
+    pub strip_xs: Vec<i32>,
+    pub vca_xs: Vec<i32>,
+    pub current_x: i32,
+    pub loudness_x: i32,
+    pub block_start: [i32; 3],
+    pub block_end: [i32; 3],
+    pub dock_gaps: Vec<DockMark>,
+    pub separator_lines: Vec<DockMark>,
+    pub content_width: i32,
+    docks: Vec<MixerDock>,
+    strip_widths: Vec<i32>,
+    spec_strip_width: i32,
+}
+
+fn dock_index(dock: MixerDock) -> usize {
+    match dock {
+        MixerDock::Left => 0,
+        MixerDock::Middle => 1,
+        MixerDock::Right => 2,
+    }
+}
+
+impl DockLayout {
+    /// The track count (the "+" button is at `track_count`).
+    pub fn track_count(&self) -> i32 {
+        self.strip_xs.len() as i32 - 1
+    }
+
+    /// A track's dock (the Master and any track past the end are in the middle).
+    pub fn dock_of(&self, track: i32) -> MixerDock {
+        if track >= 0 && (track as usize) < self.docks.len() {
+            self.docks[track as usize]
+        } else {
+            MixerDock::Middle
+        }
+    }
+
+    /// A strip's width: the Master's and the Current track's is the Master's, the VCA strips' and the "+"
+    /// button's is a normal strip's, a folded group's tab is narrow (already in `strip_widths`).
+    pub fn strip_width(&self, track: i32) -> i32 {
+        if track == 0 || track == CURRENT_STRIP {
+            self.strip_widths.first().copied().unwrap_or(self.spec_strip_width)
+        } else if track <= -2 || track == self.track_count() {
+            self.spec_strip_width
+        } else if track > 0 {
+            self.strip_widths.get(track as usize).copied().unwrap_or(self.spec_strip_width)
+        } else {
+            self.spec_strip_width
+        }
+    }
+
+    /// `MixerStrips::pinOffset`: the pinned left / right block follows the scroll, the middle one never does.
+    /// `scroll` is the viewport's scroll (`max (0, -getX())` in the C++).
+    pub fn pin_offset(&self, dock: MixerDock, scroll: i32, visible: i32) -> i32 {
+        let scroll = scroll.max(0);
+        match dock {
+            MixerDock::Middle => 0,
+            MixerDock::Left => {
+                if self.block_end[0] > self.block_start[0] {
+                    scroll.min((self.content_width - self.block_end[0]).max(0))
+                } else {
+                    0
+                }
+            }
+            MixerDock::Right => {
+                if self.block_end[2] > self.block_start[2] {
+                    (scroll + visible - self.content_width).min(0)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// `MixerStrips::stripX`: a strip's drawn x, pinned with its dock (the Current and VCA strips with the
+    /// Master's).
+    pub fn strip_x(&self, track: i32, scroll: i32, visible: i32) -> i32 {
+        if track == CURRENT_STRIP {
+            return if self.current_x == HIDDEN_X {
+                HIDDEN_X
+            } else {
+                self.current_x + self.pin_offset(self.dock_of(0), scroll, visible)
+            };
+        }
+        if track <= -2 {
+            let i = (-2 - track) as usize;
+            return if i < self.vca_xs.len() {
+                self.vca_xs[i] + self.pin_offset(self.dock_of(0), scroll, visible)
+            } else {
+                HIDDEN_X
+            };
+        }
+        if track >= 0 && (track as usize) < self.strip_xs.len() {
+            return self.strip_xs[track as usize] + self.pin_offset(self.dock_of(track), scroll, visible);
+        }
+        if track == 0 {
+            4
+        } else {
+            4 + self.strip_width(0) + 8 + (track - 1) * self.spec_strip_width
+        }
+    }
+
+    /// `MixerStrips::trackAt`: the strip under `x`. The pinned blocks lie over the scrolled middle, so they are
+    /// hit first (left, right, then the middle); -1 under none.
+    pub fn track_at(&self, x: i32, scroll: i32, visible: i32) -> i32 {
+        for dock in [MixerDock::Left, MixerDock::Right, MixerDock::Middle] {
+            for t in 0..=self.track_count() {
+                if self.dock_of(t) != dock {
+                    continue;
+                }
+                let sx = self.strip_x(t, scroll, visible);
+                if x >= sx && x < sx + self.strip_width(t) {
+                    return t;
+                }
+            }
+        }
+        -1
+    }
+}
+
+/// `MixerStrips::layoutStrips`: the strips laid out left to right, the middle block ending with the "+" button.
+pub fn dock_layout(input: &DockLayoutInput) -> DockLayout {
+    let tracks = input.tracks.len() as i32;
+    let mut out = DockLayout {
+        strip_xs: vec![0; tracks as usize + 1],
+        vca_xs: Vec::new(),
+        current_x: HIDDEN_X,
+        loudness_x: HIDDEN_X,
+        block_start: [0; 3],
+        block_end: [0; 3],
+        dock_gaps: Vec::new(),
+        separator_lines: Vec::new(),
+        content_width: 0,
+        docks: input.tracks.iter().map(|t| t.dock).collect(),
+        strip_widths: input.strip_widths.clone(),
+        spec_strip_width: input.spec_strip_width,
+    };
+    let width = |t: i32| input.strip_widths.get(t as usize).copied().unwrap_or(input.spec_strip_width);
+
+    let mut x = 4;
+    let mut any = false;
+    let mut after_master = false;
+    for dock in [MixerDock::Left, MixerDock::Middle, MixerDock::Right] {
+        let d = dock_index(dock);
+        out.block_start[d] = x;
+        let mut first = true;
+        for t in 0..tracks {
+            let track = input.tracks[t as usize];
+            if track.dock != dock {
+                continue;
+            }
+            if input.hidden.get(t as usize).copied().unwrap_or(false) {
+                out.strip_xs[t as usize] = HIDDEN_X;
+                continue;
+            }
+            if any && first && dock == MixerDock::Right {
+                // the gap between two blocks belongs to the pinned block: the right block's is before its
+                // strips, the left block's after them
+                out.dock_gaps.push(DockMark { x: x + DOCK_GAP / 2 - 2, dock });
+                x += DOCK_GAP;
+            } else if !first && track.separator && t > 0 {
+                out.separator_lines.push(DockMark { x: x + SEPARATOR_GAP / 2 - 3, dock });
+                x += SEPARATOR_GAP;
+            } else if after_master {
+                x += 8;
+            }
+            if t == 0 {
+                // the Current track's strip, leftmost in the Master's dock
+                out.current_x = x;
+                x += width(0) + 4;
+            }
+            if t == 0 && input.vca_count > 0 {
+                // the VCA strips: their own block left of the Master
+                for _ in 0..input.vca_count {
+                    out.vca_xs.push(x);
+                    x += input.spec_strip_width;
+                }
+                x += 8;
+            }
+            out.strip_xs[t as usize] = x;
+            x += width(t);
+            if t == 0 && input.show_loudness {
+                // the loudness panel: right of the Master, in its dock
+                out.loudness_x = x;
+                x += LOUDNESS_WIDTH;
+            }
+            any = true;
+            first = false;
+            after_master = t == 0;
+        }
+        if dock == MixerDock::Middle {
+            // the "+" button ends the middle block
+            if after_master {
+                x += 8;
+            }
+            out.strip_xs[tracks as usize] = x;
+            x += input.spec_strip_width;
+            after_master = false;
+            any = true;
+        }
+        out.block_end[d] = x;
+        if dock == MixerDock::Left && !first {
+            // the left block carries its gap to the middle
+            out.dock_gaps.push(DockMark { x: x + DOCK_GAP / 2 - 2, dock });
+            x += DOCK_GAP;
+            out.block_end[d] = x;
+            after_master = false;
+        }
+    }
+    out.content_width = x + 8;
+    out
+}
+
 /// The title bar tools' width: FL's "+", the layout box and the S / M chips.
 pub fn title_tools_width() -> i32 {
     TITLE_ADD_WIDTH + MIXER_SWITCH_CHIPS_WIDTH + MIXER_LAYOUT_BOX_WIDTH
@@ -696,6 +947,122 @@ mod tests {
         let f = e.advance(100.0, true, false, &sums, &[], false, |_| false, |_| false, area, area);
         assert_eq!(f.dirty, None); // not on screen: the values still update
         assert_eq!(e.correlation_shown(), &[1, 1]);
+    }
+
+    #[test]
+    fn the_master_leads_the_middle_block() {
+        let input = DockLayoutInput {
+            tracks: vec![DockTrack::default(); 4],
+            strip_widths: vec![72, 44, 44, 44],
+            spec_strip_width: 44,
+            ..Default::default()
+        };
+        let layout = dock_layout(&input);
+        // the Current track's strip is leftmost, then the Master, then the strips, then the "+" button
+        assert_eq!(layout.current_x, 4);
+        assert_eq!(layout.strip_xs, vec![80, 160, 204, 248, 292]);
+        assert_eq!(layout.content_width, 344);
+        assert_eq!(layout.block_start[1], 4);
+        assert_eq!(layout.block_end[1], 336);
+        assert_eq!(layout.pin_offset(MixerDock::Middle, 100, 200), 0);
+        assert_eq!(layout.track_at(80, 0, 400), 0);
+        assert_eq!(layout.track_at(160, 0, 400), 1);
+        assert_eq!(layout.track_at(292, 0, 400), 4); // the "+" button
+        assert_eq!(layout.track_at(79, 0, 400), -1); // left of the Master
+    }
+
+    #[test]
+    fn the_pinned_blocks_lie_over_the_scrolled_middle() {
+        let input = DockLayoutInput {
+            tracks: vec![
+                DockTrack { dock: MixerDock::Left, separator: false },
+                DockTrack { dock: MixerDock::Middle, separator: false },
+                DockTrack { dock: MixerDock::Right, separator: false },
+            ],
+            strip_widths: vec![72, 44, 44],
+            spec_strip_width: 44,
+            ..Default::default()
+        };
+        let layout = dock_layout(&input);
+        assert_eq!(layout.strip_xs, vec![80, 166, 268, 210]);
+        assert_eq!(layout.content_width, 320);
+        assert_eq!(layout.dock_gaps, vec![
+            DockMark { x: 157, dock: MixerDock::Left },
+            DockMark { x: 259, dock: MixerDock::Right },
+        ]);
+        let (scroll, visible) = (100, 200);
+        assert_eq!(layout.pin_offset(MixerDock::Left, scroll, visible), 100);
+        assert_eq!(layout.pin_offset(MixerDock::Right, scroll, visible), -20);
+        assert_eq!(layout.strip_x(0, scroll, visible), 180);
+        assert_eq!(layout.strip_x(2, scroll, visible), 248);
+        // the pinned left block is hit before the middle strip under it
+        assert_eq!(layout.track_at(200, scroll, visible), 0);
+        assert_eq!(layout.track_at(260, scroll, visible), 2); // past the pinned left strip
+        assert_eq!(layout.track_at(100, scroll, visible), -1);
+        // no scroll: the left block stays, the right one still follows the viewport's end
+        assert_eq!(layout.pin_offset(MixerDock::Left, 0, visible), 0);
+        assert_eq!(layout.pin_offset(MixerDock::Right, 0, visible), -120);
+    }
+
+    #[test]
+    fn the_vca_and_loudness_columns_follow_the_master() {
+        let input = DockLayoutInput {
+            tracks: vec![DockTrack::default(); 2],
+            strip_widths: vec![72, 44],
+            vca_count: 2,
+            show_loudness: true,
+            spec_strip_width: 44,
+            ..Default::default()
+        };
+        let layout = dock_layout(&input);
+        assert_eq!(layout.current_x, 4);
+        assert_eq!(layout.vca_xs, vec![80, 124]);
+        assert_eq!(layout.strip_xs[0], 176);
+        assert_eq!(layout.loudness_x, 248);
+        assert_eq!(layout.strip_xs[1], 314);
+        assert_eq!(layout.strip_xs[2], 358); // "+"
+        assert_eq!(layout.content_width, 410);
+        assert_eq!(layout.strip_x(CURRENT_STRIP, 0, 500), 4);
+        assert_eq!(layout.strip_x(vca_strip(0), 0, 500), 80);
+        assert_eq!(layout.strip_x(vca_strip(1), 0, 500), 124);
+        assert_eq!(layout.strip_x(vca_strip(2), 0, 500), HIDDEN_X); // no third VCA
+        assert_eq!(layout.strip_width(CURRENT_STRIP), 72);
+        assert_eq!(layout.strip_width(vca_strip(0)), 44);
+        assert_eq!(layout.strip_width(2), 44); // the "+" button
+    }
+
+    #[test]
+    fn a_hidden_strip_takes_no_room_and_is_never_hit() {
+        let input = DockLayoutInput {
+            tracks: vec![DockTrack::default(); 3],
+            hidden: vec![false, true, false],
+            strip_widths: vec![44, 44, 44],
+            spec_strip_width: 44,
+            ..Default::default()
+        };
+        let layout = dock_layout(&input);
+        assert_eq!(layout.strip_xs, vec![52, HIDDEN_X, 104, 148]);
+        assert_eq!(layout.content_width, 200);
+        assert_eq!(layout.track_at(104, 0, 400), 2);
+        assert_eq!(layout.track_at(52, 0, 400), 0);
+    }
+
+    #[test]
+    fn a_separator_line_sits_before_its_group() {
+        let input = DockLayoutInput {
+            tracks: vec![
+                DockTrack::default(),
+                DockTrack::default(),
+                DockTrack { dock: MixerDock::Middle, separator: true },
+            ],
+            strip_widths: vec![44, 44, 44],
+            spec_strip_width: 44,
+            ..Default::default()
+        };
+        let layout = dock_layout(&input);
+        assert_eq!(layout.separator_lines, vec![DockMark { x: 149, dock: MixerDock::Middle }]);
+        assert_eq!(layout.strip_xs, vec![52, 104, 156, 200]);
+        assert_eq!(layout.content_width, 252);
     }
 
     #[test]

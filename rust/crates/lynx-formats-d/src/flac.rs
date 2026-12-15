@@ -639,6 +639,44 @@ mod tests {
     }
 
     #[test]
+    fn coded_numbers_and_streaminfo_shape_edges() {
+        // the UTF-8-like frame/sample number (dr_flac's coded number)
+        let num = |bytes: &[u8]| coded_number(&mut Bits::new(bytes));
+        assert_eq!(num(&[0x00]), Some(0));
+        assert_eq!(num(&[0x7F]), Some(127)); // high bit clear: one byte
+        assert_eq!(num(&[0xC2, 0x80]), Some(128));
+        assert_eq!(num(&[0xE0, 0xA0, 0x80]), Some(0x800));
+        assert_eq!(num(&[0x80]), None); // one leading one: no length
+        assert_eq!(num(&[0xFF]), None); // eight leading ones: no length
+        assert_eq!(num(&[0xC2, 0x00]), None); // a continuation without the 10 prefix
+        assert_eq!(num(&[0xC2]), None); // cut short
+        assert_eq!(num(&[]), None);
+        // zero-width reads are zero, not errors (Bits::read_u64/read_signed's n == 0)
+        let mut empty = Bits::new(&[]);
+        assert_eq!(empty.read_u64(0), Some(0));
+        assert_eq!(empty.read_signed(0), Some(0));
+
+        // STREAMINFO's shape checks; the 64 bits after the frame sizes are
+        // rate(20) channels−1(3) bits−1(5) total(36)
+        let body = |min_block: u16, max_block: u16, rate: u32, bits_field: u64| {
+            let mut b = [0u8; 34];
+            b[0..2].copy_from_slice(&min_block.to_be_bytes());
+            b[2..4].copy_from_slice(&max_block.to_be_bytes());
+            let shape = ((rate as u64) << 44) | (bits_field << 36);
+            b[10..18].copy_from_slice(&shape.to_be_bytes());
+            b
+        };
+        let info = parse_stream_info(&body(16, 16, 44100, 15)).expect("valid");
+        assert_eq!((info.sample_rate, info.channels, info.bits, info.total_samples), (44100, 1, 16, 0));
+        assert!(parse_stream_info(&body(16, 16, 44100, 31)).is_some()); // 32-bit
+        assert!(parse_stream_info(&body(16, 16, 44100, 15)[..33]).is_none()); // short body
+        assert!(parse_stream_info(&body(15, 16, 44100, 15)).is_none()); // min block < 16
+        assert!(parse_stream_info(&body(16, 15, 44100, 15)).is_none()); // max block < min block
+        assert!(parse_stream_info(&body(16, 16, 0, 15)).is_none()); // no rate
+        assert!(parse_stream_info(&body(16, 16, 44100, 2)).is_none()); // 3-bit samples
+    }
+
+    #[test]
     fn decodes_16_bit_stereo() {
         round_trip(
             include_bytes!("../tests/fixtures/tone.flac"),

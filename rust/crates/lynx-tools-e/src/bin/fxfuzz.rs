@@ -380,6 +380,65 @@ fn fuzz_dir(fuzz: &mut Fuzz, dir: &std::path::Path) {
 
 // --- main -----------------------------------------------------------------------------------------------------------
 
+/// The C++ `--replay` parser: repeated `std::sscanf (s, " [%d]=%f%n", &index, &value, &used)`.
+/// A literal space in the format matches any amount of whitespace (including none), and the
+/// next conversion starts right after the previous one, so `[0]=1[1]=2` reads both.
+fn parse_replay_params(s: &str) -> Vec<(i32, f32)> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'[' {
+            break;
+        }
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let digits = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits {
+            break;
+        }
+        let index: i32 = s[start..i].parse().unwrap_or(0);
+        if i >= b.len() || b[i] != b']' {
+            break;
+        }
+        i += 1;
+        if i >= b.len() || b[i] != b'=' {
+            break;
+        }
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        // %f: the longest prefix strtof accepts (sign, digits, exponent, inf / nan)
+        let rest = &s[i..];
+        let mut end = rest.len();
+        let mut value = None;
+        while end > 0 {
+            if let Ok(v) = rest[..end].parse::<f32>() {
+                value = Some(v);
+                break;
+            }
+            end = rest[..end].char_indices().next_back().map(|(k, _)| k).unwrap_or(0);
+        }
+        let Some(value) = value else { break };
+        i += end;
+        out.push((index, value));
+    }
+    out
+}
+
 fn effect_name(kind: EffectKind) -> String {
     match kind {
         EffectKind::StereoShaper => "Fruity Stereo Shaper".into(),
@@ -458,12 +517,9 @@ fn main() {
             std::process::exit(0);
         };
         let mut slot = make_effect_slot(kind);
-        for token in args[i + 3].split_whitespace() {
-            if let Some((idx, v)) = token.split_once("=") {
-                let idx = idx.trim_matches(['[', ']']).parse::<usize>().unwrap_or(0);
-                if idx < slot.params.len() {
-                    slot.params[idx] = lynx_tools_e::bench::atof(v) as f32;
-                }
+        for (index, value) in parse_replay_params(&args[i + 3]) {
+            if index >= 0 && (index as usize) < slot.params.len() {
+                slot.params[index as usize] = value;
             }
         }
         for _ in 0..20 {
@@ -516,7 +572,9 @@ mod tests {
         let kind = EffectKind::FruityDelayBank;
         let table = state_params(kind);
         assert_eq!(table.len(), 8 * 27 + 2);
-        let state = fldbank::serialise(&fldbank::default_state());
+        let mut st = fldbank::default_state();
+        st.bank[0].sync = true; // the C++ test's default bank is synced ("synced: one beat")
+        let state = fldbank::serialise(&st);
         let time = index(kind, "B1 Time");
         assert_eq!(time, 8);
         let plain = plugui::param_count(kind) - table.len() as i32;
@@ -566,5 +624,168 @@ mod tests {
 
         // Maximus keeps its 59 controls at their old indices
         assert_eq!(plugui::param_index(EffectKind::Maximus, "Master release"), 7 + 13 * 3 + 9);
+    }
+
+    // --- CrashFuzzTests111.inc ---
+
+    fn finite(x: &[f32]) -> bool {
+        x.iter().all(|v| v.is_finite())
+    }
+
+    /// `fuzz111::drive`: `blocks` blocks of noise through the effect; false = non-finite output.
+    fn drive(fx: &mut dyn Effect, params: &EffectParams, rng: &mut Rng, blocks: i32) -> bool {
+        const SIZES: [usize; 7] = [1, 7, 64, 255, 512, 513, 2048];
+        let mut l = vec![0.0f32; 2048];
+        let mut r = vec![0.0f32; 2048];
+        for _ in 0..blocks {
+            let n = SIZES[(rng.next_u32() as usize) % 7];
+            for i in 0..n {
+                l[i] = rng.uni() * 2.0 - 1.0;
+                r[i] = -0.5 * l[i];
+            }
+            fx.process(&mut l[..n], &mut r[..n], n, params, 128.0);
+            if !finite(&l[..n]) || !finite(&r[..n]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn fuzz_every_effect_survives_extreme_parameters() {
+        let mut rng = Rng::new(111);
+        let mut checked = 0;
+        for kind in available_kinds() {
+            let slot = make_effect_slot(kind);
+            let count = lynx_effect_registry::param_count(kind);
+            for rate in [44100.0, 48000.0, 96000.0] {
+                let Ok(mut fx) = make_effect(&slot) else { continue };
+                fx.prepare(rate);
+                let mut ok = drive(&mut *fx, &slot.params, &mut rng, 2);
+                for p in 0..count {
+                    if !ok {
+                        break;
+                    }
+                    for v in [0.0f32, 1.0] {
+                        let mut params = slot.params;
+                        params[p as usize] = v;
+                        ok = drive(&mut *fx, &params, &mut rng, 1);
+                        let _ = format_effect_param(kind, p as usize, v, 120.0);
+                    }
+                }
+                for round in 0..3 {
+                    if !ok {
+                        break;
+                    }
+                    let mut params = slot.params;
+                    for p in 0..count {
+                        params[p as usize] = if round == 0 {
+                            0.0
+                        } else if round == 1 {
+                            1.0
+                        } else {
+                            rng.uni()
+                        };
+                    }
+                    ok = drive(&mut *fx, &params, &mut rng, 2);
+                }
+                assert!(ok, "non-finite: {kind:?} at {rate:.0} Hz");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn fuzz_parametric_eq_steep_shelf_stays_finite() {
+        // a shelf band with a high gain and the Q knob near its top made the cookbook's square root
+        // negative: NaN coefficients, a silent / broken insert and a NaN curve in the editor
+        let slot = make_effect_slot(EffectKind::ParametricEq);
+        for ty in [peq::BandType::LowShelf, peq::BandType::HighShelf] {
+            for db in [-18.0, 18.0] {
+                for q_knob in [0.6f32, 0.8, 1.0] {
+                    let mut p = slot.params;
+                    p[peq::param(0, 0)] = peq::type_value(ty);
+                    p[peq::param(0, 2)] = peq::gain_value(db);
+                    p[peq::param(0, 3)] = q_knob;
+                    for hz in [20.0, 1000.0, 20000.0] {
+                        let v = peq::response_db(&p, 48000.0, hz)
+                            .unwrap_or_else(|| peq::response_db_lynx(&p, 48000.0, hz));
+                        assert!(v.is_finite(), "{ty:?} {db} dB Q {q_knob} at {hz} Hz: {v}");
+                    }
+                    if let Ok(mut fx) = make_effect(&slot) {
+                        fx.prepare(48000.0);
+                        let mut rng = Rng::new(7);
+                        assert!(drive(&mut *fx, &p, &mut rng, 4));
+                    } // (the EQ engine is not in this crate's registry: the response and Biquad checks still run)
+                }
+            }
+        }
+        let mut b = lynx_dsp::biquad::Biquad::default();
+        b.shelf(48000.0, 1000.0, 18.0, false, 4.0);
+        assert!(b.b0.is_finite() && b.a1.is_finite() && b.a2.is_finite() && b.a2.abs() < 1.0);
+        b.shelf(48000.0, 1000.0, 6.0, true, 1.0); // the usual range: S = 1 at 6 dB is the cookbook value
+        let a = 10.0f64.powf(6.0 / 40.0);
+        let w = 2.0 * std::f64::consts::PI * 1000.0 / 48000.0;
+        let alpha = w.sin() / 2.0 * 2.0f64.sqrt();
+        let a0 = (a + 1.0) - (a - 1.0) * w.cos() + 2.0 * a.sqrt() * alpha;
+        assert!((b.a2 - ((a + 1.0) - (a - 1.0) * w.cos() - 2.0 * a.sqrt() * alpha) / a0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fuzz_effects_at_unusual_rates_do_not_crash() {
+        // Multiband Delay wrote past its crossover mask below 44.1 kHz; Fruity Vocoder's band top
+        // overflowed an int above 107 kHz. Run every available kind at the same odd rates.
+        let mut rng = Rng::new(3);
+        for kind in available_kinds() {
+            for rate in [22050.0, 32000.0, 176400.0, 192000.0] {
+                let slot = make_effect_slot(kind);
+                let Ok(mut fx) = make_effect(&slot) else { continue };
+                fx.prepare(rate);
+                assert!(drive(&mut *fx, &slot.params, &mut rng, 3), "{kind:?} at {rate:.0} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn replay_params_follow_the_sscanf_format() {
+        assert_eq!(parse_replay_params("[0]=1[1]=2"), vec![(0, 1.0), (1, 2.0)]);
+        assert_eq!(parse_replay_params(" [0]=1.5\t[3]=-2e1"), vec![(0, 1.5), (3, -20.0)]);
+        assert_eq!(parse_replay_params("junk [0]=1"), vec![]); // '[' must be next
+        assert_eq!(parse_replay_params("[x]=1"), vec![]); // %d fails
+        assert_eq!(parse_replay_params("[0]=abc"), vec![]); // %f fails
+        assert_eq!(parse_replay_params("[0]=1.5x [1]=2"), vec![(0, 1.5)]); // stops at the 'x'
+        let special = parse_replay_params("[0]=inf [1]=nan");
+        assert_eq!(special.len(), 2);
+        assert_eq!(special[0], (0, f32::INFINITY));
+        assert_eq!(special[1].0, 1);
+        assert!(special[1].1.is_nan());
+        assert_eq!(parse_replay_params(""), vec![]);
+    }
+
+    #[test]
+    fn replay_params_sscanf_edges() {
+        // %d takes a sign and %f skips leading whitespace; '[' and ']' may be spaced out
+        assert_eq!(parse_replay_params("[+1]=2"), vec![(1, 2.0)]);
+        assert_eq!(parse_replay_params("[ 2]= .5"), vec![(2, 0.5)]);
+        assert_eq!(parse_replay_params("[2 ]=1"), vec![]); // ']' is literal: no space allowed before it
+        assert_eq!(parse_replay_params("[0]=1\t[1]=2"), vec![(0, 1.0), (1, 2.0)]);
+        assert_eq!(parse_replay_params("[0]=+inf"), vec![(0, f32::INFINITY)]);
+        let nan = parse_replay_params("[0]=nan");
+        assert_eq!(nan.len(), 1);
+        assert_eq!(nan[0].0, 0);
+        assert!(nan[0].1.is_nan());
+
+        // a trailing exponent letter or dot belongs to the next token: strtof stops before it
+        assert_eq!(parse_replay_params("[0]=1e"), vec![(0, 1.0)]);
+        assert_eq!(parse_replay_params("[0]=1.2.3"), vec![(0, 1.2)]);
+        // the '=' is literal in the format: no space may sit between ']' and '='
+        assert_eq!(parse_replay_params("[0] = 1"), vec![]);
+        // a later malformed token keeps the earlier conversions
+        assert_eq!(parse_replay_params("[0]=1 [1]"), vec![(0, 1.0)]);
+        assert_eq!(parse_replay_params("[0]=1[1]="), vec![(0, 1.0)]);
+        assert_eq!(parse_replay_params("[0]=1,[1]=2"), vec![(0, 1.0)]);
+        assert_eq!(parse_replay_params("[0]=--1"), vec![]);
+        assert_eq!(parse_replay_params("[2147483647]=1"), vec![(i32::MAX, 1.0)]);
     }
 }

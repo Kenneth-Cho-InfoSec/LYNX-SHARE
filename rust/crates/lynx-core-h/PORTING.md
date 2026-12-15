@@ -82,7 +82,7 @@ Ported from the matching `tests/*Tests.inc`:
 |---|---|
 | `tests/controller_session.rs` | `tests/Controller190awTests.inc` (all 8 tests) |
 | `tests/held_notes.rs` | `tests/UiFixTests.inc` (the `HeldNotes.h` tests: 7) |
-| `tests/own_notes.rs` | `tests/Own190ksTests.inc` (`own190ks_echo_guard_...`) |
+| `tests/own_notes.rs` | `tests/Own190ksTests.inc` (`own190ks_echo_guard_...`), plus edge tests read from `core/OwnNotes.h`: the strict `> window` boundary, an out before its in, one verdict per note on, the key range |
 | `tests/midi_tools_190o.rs` | `tests/MidiTools190oTests.inc` (Ornament, replaceNotes, LiveScales/project-key mapping) |
 | `tests/midi_tools_190s.rs` | `tests/MidiTools190sTests.inc` (both) |
 | `tests/midi_tools_190aa.rs` | `tests/MidiTools190aaTests.inc` (all 5 tests, incl. the random-range checks) |
@@ -93,7 +93,7 @@ Ported from the matching `tests/*Tests.inc`:
 | `tests/live_keys.rs` | `tests/Details190ihTests.inc`, `tests/Details190ldTests.inc`, `tests/Ui034_190vmTests.inc`, `tests/QuickWins190vtTests.inc` (the `LiveKeys.h` checks; the `findAction` halves are covered by `tests/keymap.rs` and `tests/keymap_class.rs`). Hardening: exact `menu_key` for every command in all layouts, lowercase folding in every modifier group, and nearby/superset chords (Ctrl+Shift+Alt+…) staying `None` |
 | `tests/session_keys.rs` | `tests/Rollup027Tests.inc` (`rollup027_ableton_style_keys_...`), `tests/Details190imTests.inc` (0 / Ctrl+E), `tests/Q5fix190rsTests.inc` (track keys) — the `SessionKeys.h` parts; the key-map halves of those tests stay with the key map. Every command's menu key and the Mac MIDI-Map branch (round 190uk) come from the header's switch |
 | `tests/support_note.rs` | `tests/Donate190fqTests.inc` (the `SupportNote.h` rules: 7 tests; the app / file / menu / Ko-fi checks stay in C++) |
-| `tests/live_record_view.rs` | `tests/Rec177dTests.inc` (the `liverec::audioSpan` and `liverec::LivePeaks` checks; the `takes::place` comparison needs the C++ takes module, not in this crate) |
+| `tests/live_record_view.rs` | `tests/Rec177dTests.inc` (the `liverec::audioSpan` and `liverec::LivePeaks` checks; the `takes::place` comparison needs the C++ takes module, not in this crate). Edge tests from `core/LiveRecordView.h`: `maxPeak` counts the pending frames, null channels / empty input, the half-open read window and its clamps, the pending column, the latency / wrap / pre-song-span edges |
 | `tests/live_fader.rs` | the measurements in `core/LiveFader.h` (used by `tests/Als190kaTests.inc`; no direct C++ test): the numbers come from the C++ header |
 | `tests/item_notes.rs` | `tests/Notes358_190tjTests.inc` (the pure `ItemNotes.h` checks: 4 tests; the window, the .lynx round trip and the 0.1.32 copy stay in C++) |
 | `tests/typing_piano.rs` | `tests/Typing168tTests.inc` (notes/layouts; the `KeyMap` `part`/`playsNote` checks are in `tests/keymap_class.rs`), `tests/TypingPlace190bmTests.inc` (all 3), `tests/Issues190qoTests.inc` (the two typing tests) |
@@ -111,9 +111,9 @@ Not ported from those files:
   `MidiTools190oTests.inc`: the same tools with Live's exact notes are ported from
   `MidiTools190aaTests.inc`.
 
-`cargo test -p lynx-core-h`: all green (134 tests: 9 unit, 8 controller, 7 HeldNotes, 7 LiveKeys, 9 SessionKeys,
-7 KeyMap defaults, 20 KeyMap class/sheet/platform, 8 TypingPiano, 3 LiveScales/.als snippet, 2 LiveRecordView,
-3 MidiDrop, 5 + 4 + 4 + 2 MIDI-tool, 1 OwnNotes, 3 LiveNote, 12 RemotePlugins, 7 SupportNote, 8 LiveFader,
+`cargo test -p lynx-core-h`: all green (141 tests: 9 unit, 8 controller, 7 HeldNotes, 7 LiveKeys, 9 SessionKeys,
+7 KeyMap defaults, 20 KeyMap class/sheet/platform, 8 TypingPiano, 3 LiveScales/.als snippet, 7 LiveRecordView,
+3 MidiDrop, 5 + 4 + 4 + 2 MIDI-tool, 3 OwnNotes, 3 LiveNote, 12 RemotePlugins, 7 SupportNote, 8 LiveFader,
 4 ItemNotes). The LiveFader tests include the law's properties: monotone position → dB/gain, the
 `position_of_gain(gain_at(p))` round trip, and the table endpoints; the RemotePlugins ones include the exact
 C++ bound, limiter and outbox cases; the KeyMap class tests include the conflicts / shadowedBy / actionsWith

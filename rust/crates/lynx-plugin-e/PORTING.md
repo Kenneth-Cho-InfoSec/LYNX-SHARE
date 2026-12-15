@@ -122,29 +122,44 @@ host should stay in one crate.
 
 ## Tests
 
-`cargo test -p lynx-plugin-e` -> 124 passing:
+`cargo test -p lynx-plugin-e` -> 156 passing:
 
-- ARA model / archives (9): base64 round trip and failures, archive restore with the archive-id fallback,
-  pending-archive merge / replace / output, stretched region properties, region add / update / remove, channel
-  keep / create / reset / remove, channel grouping by plugin, the playhead's tempo-map rewrite, and the ARA
-  instrument's idle / render guards.
-- ARA SDK in memory (10): model objects and region sequence per channel, regions and bindings, audio readers at the
+- ARA model / archives (17): base64 round trip and failures (padding ending a block, junk refused, empty text),
+  archive restore with the archive-id fallback (and an empty saved archive), pending-archive merge / replace /
+  output (the last of one plugin in a project wins, stored archives come first), stretched region properties,
+  region add / update / remove, channel keep / create / reset / remove (the seen mark resets each pass), channel
+  grouping by plugin (several channels per plugin, only failed plugins skipped), the playhead's tempo-map rewrite
+  (ppq 0, zero sample rate, `llround` rounding), and the ARA instrument's idle / render guards.
+- ARA SDK in memory (24): model objects and region sequence per channel, regions and bindings, audio readers at the
   asked precision (silence past the sample, only the sample's channels written), a mono reader, content readers over
-  the timeline, model updates (only a modification change counts as an edit), archive write / read, a bound plugin
-  instance, the playback controller, and a whole session over `MemorySdk`.
-- CLAP (13): audio ports, note ports, parameter metadata / text, latency, state save / load, activation, the
+  the timeline, model updates (only a modification change counts as an edit, an unknown source is logged), archive
+  write / read (bounded reads, a zero-filled gap, an overflowing write refused), a renderer's one-of-each ordering,
+  a bound plugin instance, the playback controller, a whole session over `MemorySdk`, and the C++ edge paths: fewer
+  buffers than the sample's channels, a 64-bit reader refusing a 32-bit buffer, re-making a channel resetting its
+  regions / binding / model objects, region edits on a missing channel, re-binding from the current model, the
+  binding's editor / tempo-map / selection state, the sample-seconds guards, and the document's settings / failed
+  restore / absent store / destroy. Later edges: precision checked only on the buffers a reader writes (a mono reader
+  ignores a second buffer of the wrong type), an empty archive write at any position placing nothing, re-making or
+  removing one channel leaving the others' objects / regions / binding alone, analysis state tracked per channel and
+  content type, and a binding's unknown clip being ignored by both renderer updates.
+- CLAP (17): audio ports, note ports, parameter metadata / text, latency, state save / load, activation, the
   processor listener; GUI state; timer registration; burst limit; drift / catch-up; deferred re-entrancy; an
-  unstarted timer and a backwards clock; per-callback burst during catch-up; restart from now.
+  unstarted timer and a backwards clock; per-callback burst during catch-up; restart from now. Later edges: an
+  out-of-range id rejected before it indexes, a state crossing the 4096-byte chunk and an empty state still applied,
+  a stream that writes nothing failing the save, a text cut to the host buffer and at a UTF-8 boundary, latency
+  wrapping through `u32`, and the parameter-change boundary (index == count, `i32::MAX`) with the dirty flag only on
+  the main thread.
 - Latency transport (5, from `tests/Latency356teTests.inc`): the layout picking the switch, a slot's lag with and
   without automatic PDC, the two extras' defaults, each slot's lag through the chain (summed, bypassed, probe first),
   and a synced effect's position never below the song's start.
 - Low latency (6, from `tests/AudioX190aqTests.inc`): the live path, a send cycle leading back to its start, a live
   input needing an input and arm or monitor "On", and the slot-mask bounds.
-- Rack reuse (15): instance-tag matching (and the build's fresh-instance override), the processing options,
-  running-instance / saved-state rules, the channel / slot verdicts, the fake-rack build sequence, a Patcher
-  hosting a plugin (nested included) at a new sample rate, a forced rebuild reaching a Patcher's plugins,
-  forgetting only a hosted plugin, the forget-once-then-keep-again shape sequence, reloading a mixer slot while
-  its neighbours and channels stay, undo after a reload keeping the new instance, a reload starting from the
-  song's saved state while editing only the shape, a container's branch / child / link structure deciding its
-  reuse, and a container child keeping its sound fields but not its labels.
+- Rack reuse (21): instance-tag matching (and the build's fresh-instance override, duplicate tags, a zero usable
+  count), the processing options (creation options only), running-instance / saved-state rules, the channel / slot
+  verdicts, the fake-rack build sequence, a Patcher hosting a plugin (nested effect Patcher included) at a new sample
+  rate, a forced rebuild reaching a Patcher's plugins, forgetting only a hosted plugin (twice is harmless and keeps
+  the saved state), the forget-once-then-keep-again shape sequence, reloading a mixer slot while its neighbours and
+  channels stay, undo after a reload keeping the new instance, a reload starting from the song's saved state while
+  editing only the shape, a container's branch / child / link structure deciding its reuse (an extra child is not the
+  same), and a container child keeping its sound fields but not its labels.
 

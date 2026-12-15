@@ -14,7 +14,7 @@ and every existing `lynx-*` crate was checked first.
 | `src/track_header.rs` | `src/core/TrackHeaderLayout.h` (all of it) | `tests/Custom190ssTests.inc`, `custom190ss_track_header_elements_and_room` |
 | `src/editor_feel.rs` | `src/core/EditorFeel.h` (all of it: edge scroll, view stack, glide, zoom anchor, selection history, keep labels) | `tests/Feel190qeTests.inc` (all cases) |
 | `src/live_look.rs` | the non-drawing geometry and colours of `src/ui/LiveLook.h` (knob / mixer knob arcs, down marker rows, power / well colours) | derived from the measured numbers in the source; `LiveLook190jnTests.inc` only covers the `?` key, already ported with the key map |
-| `src/clip_grid.rs` | pure layout constants, look metrics, blink/pulse math, launch/follow name tables, and geometry of `src/ui/ClipGridComponent.cpp` (scene field boxes, live-triangle, miniature step ticks, grid constants) | source-derived geometry/constant/table checks |
+| `src/clip_grid.rs` | pure layout constants, look metrics, blink/pulse math, launch/follow name tables, and geometry of `src/ui/ClipGridComponent.cpp` (scene field boxes, live-triangle, miniature step ticks and the miniature's clip blocks / playhead line, grid constants) | source-derived geometry/constant/table checks |
 | `src/clip_grid_drag.rs` | the drag-description helpers of `src/ui/ClipGridComponent.cpp` (`clipGridDrag`, `playlistClipDragDescription`, `playlistClipDrag`, `playlistClipDragHolds`) | derived from the JUCE string semantics |
 | `src/last_tweaked.rs` | `src/core/LastTweaked.h` (`valueText` for the portable units, `levelVolumeText`, the effect-parameter text, the synth/sampler instrument-parameter text; `ChangeFilter`) | `tests/Look162Tests.inc`, `tests/U190heLinkTests.inc`, `tests/Issue12Tests.inc` (synth/sampler units), `look162_lasttweak_value_text` (portable cases and the effect-parameter branch), `look162_plugin_change_filter` |
 | `src/master_looks.rs` | `src/core/MasterLooks.cpp` (the look table, the Light/Heavy interpolation, `chain`, `apply` / `remove`, `present` / `custom` / `bypassed` / `setBypassed`, Auto level) | `tests/MasterLooks189kTests.inc`, `simple189k_looks_apply_remove_bypass` (without the FL export) |
@@ -22,6 +22,8 @@ and every existing `lynx-*` crate was checked first.
 | `src/piano_roll.rs` | the pure helpers of `src/ui/PianoRollComponent.cpp` (key names, black keys, the chord picker's interval table, `chordName`, file-extension checks) | source-derived checks |
 | `src/chord_readout.rs` | `src/core/ChordReadout.h` (all of it: `nameKeys`, the chord families and tension spelling, `noveltyNames`, the `Readout` timing) | texts measured from a run of the C++ `ChordReadout.cpp`; header-derived timing checks |
 | `src/toolbar_looks.rs` | pure decisions of `src/ui/ToolbarLooks.inc` (FL tile box, count-in toggle, metronome volume text, cycle action, Live control-bar spacing/centring, Simple name strip, view/undo toggles, backdrop stamp) | source-derived pure-decision, strip, and stamp tests |
+| `src/tracker_looks.rs` | pure logic of `src/ui/TrackerComponent.cpp` (toolbar / grid constants, channel colour, digit counts and field widths, field names, column / track geometry and placeholder texts, row geometry, `hitAt`, chunk hash `mix` / `bits`) | source-derived constant, width, geometry and hit-test checks |
+| `src/chord_strip_view.rs` | pure geometry of `src/ui/ChordStripView.h` (panel heights, top bar / ruler / tab / blocks / bottom areas, a block's rectangle from its ticks, the note-line box and key mapping, the key range, hover hit testing, block sub-areas) | source-derived area, tick, key and hover checks |
 
 API notes:
 - C++ default arguments are split into names: `body` (cap `FADER_MAX`) / `body_capped`,
@@ -57,8 +59,8 @@ API notes:
 - `src/ui/ClipGridComponent.cpp` / `PianoRollComponent.cpp` / `TrackerComponent.cpp`: the rest is
   entangled with the JUCE components and `AudioEngine` (widgets, menus, painting, drag state). The
   pure helpers ported above (`clip_grid_drag`, `clip_grid` scene-field/miniature/triangle geometry
-  and constants, `piano_roll`, `live_grid`) are the pieces that stand alone; extracting more needs
-  the engine and UI host interfaces first.
+  and constants, `piano_roll`, `live_grid`, `tracker_looks`) are the pieces that stand alone;
+  extracting more needs the engine and UI host interfaces first.
 - `src/ui/LiveLook.h`: the `juce::Graphics` draw calls (`drawKnobDirect`, `drawMixerKnob`, ...) stay
   host glue; their geometry is in `live_look.rs`.
 - `src/ui/ToolbarLooks.inc`: toolbar wiring and painting (buttons, menus, `MainComponent` members); pure layout/decision helpers are in `toolbar_looks.rs`.
@@ -72,4 +74,4 @@ API notes:
 
 ## Test
 
-`cargo test -p lynx-platform-e` -> 52 passed, 0 failed (lib).
+`cargo test -p lynx-platform-e` -> 65 passed, 0 failed (lib).

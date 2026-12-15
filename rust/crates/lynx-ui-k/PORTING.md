@@ -25,6 +25,12 @@ model is `lynx_engine::audio_edit` (already ported), reused here by adding `lynx
   limit / round / pitch, Accept, 16-bit and channels). The WAV chunks those properties travel in are already in
   `lynx-engine`'s `audio_edit`.
 
+### Sampler range keyboard (`src/ui/SampleProperties.cpp`) — `range_keyboard.rs`
+- the 128 keys as 75 white ones of `1001 / 75` px, FL's black-key mask and rectangles, the key under a point (black
+  first, then the white column, held to 0…127), the scroll that centres a key, and the press / drag / release laws
+  (`RangeKeyboard`: a click sets the middle note, a drag the low…high range). Painting and the JUCE component stay
+  with the host. No matching `tests/*Tests.inc` case, so the tests follow the C++ branches.
+
 ### Edison's view laws (`src/core/EdisonView.cpp`) — `edison_view.rs`
 - the dual view's layer strengths, the time grid (seconds / beats bases, the drawn step, the line classes), snap to
   grid and to pitch period, grid-slicing on a document, the Scrub speed and its text, the region note names and
@@ -71,6 +77,66 @@ model is `lynx_engine::audio_edit` (already ported), reused here by adding `lynx
   physical pixels (`visible_grid`), and the one-pixel waveform buffer (`waveform_pixels`: peak hull, RMS body,
   anti-aliased edge, level shading and spectral / classic colours).
 
+### Audio editor spectrogram painting (`src/ui/AudioEditor.cpp`) — `audio_editor_spectrum.rs`
+- the pure parts of `drawSpectrum` / `paintSpectrum`: the image size, the file range in view (through the beat axis too), the image and warped-image cache keys, the row → frequency-bin mapping (linear / logarithmic, with the bins between rows summarised), a row's value, and the column redistribution along the beats. Making and drawing the image stays with the host. No matching `tests/*Tests.inc` case, so the tests follow the C++ branches.
+
+### Audio editor mouse hint (`src/ui/AudioEditor.cpp`) — `audio_editor_hints.rs`
+- `waveHintAt` / `waveHintForSnapshot`: the time under the pointer (`mm:ss:mmm`, minutes only when there are some) and the level in the channel's lane (dB and 0…1), or no hint for empty audio, a point outside the wave area, a spectrum-only view or a bad rate. The JUCE tooltip stays with the host. No matching `tests/*Tests.inc` case, so the tests follow the C++ branches.
+
+### Audio editor warp lane painting (`src/ui/AudioEditor.cpp`) — `audio_editor_warp_lane.rs`
+- `paintWarpLane`'s decisions: the attack ticks inside the lane, the pseudo marker at the hovered attack while not dragging, and each flag's shown file time, x, selected / first fill and bar.beat label in file time, while stretching / sliding, and in the beat-time view (with the 40 px left / 2 px right margin). The JUCE drawing stays with the host. No matching `tests/*Tests.inc` case for the lane layout, so the tests follow the C++ branches.
+
+### Audio editor envelopes, overlays and info (`src/ui/AudioEditor.cpp`) — `audio_editor_overlays.rs`
+- the envelope modes and their menu (`EnvMode`, `env_mode_name`, `env_mode_menu`, `current_envelope`), the envelope
+  ↔ wave-area mapping (`env_y`, `env_value`, `env_x`, `env_position`), the point / tension-handle hit tests, the
+  bend and point-drag laws with their readouts (`bend_tension`, `drag_point`, `env_readout`), the painted lanes,
+  sampled curve and handles (`envelope_lanes`, `envelope_curve`, `envelope_handles`), the overlay line order
+  (`overlay_lines`: markers, loop, selection or cursor, playing / launched head), the record badge, the info line's
+  parts and join (`info_parts`, `info_text`), and the strip's bit depth and tempo (`strip_bits`, `strip_tempo`,
+  `strip_tempo_text`). The JUCE drawing stays with the host. No matching `tests/*Tests.inc` case for these layout
+  decisions, so the tests follow the C++ branches.
+
+### Audio editor painting geometry (`src/ui/AudioEditor.cpp`) — `audio_editor_paint.rs`
+- the pure layout the painter draws: `lane_bounds`, FL's time-grid lines (`fl_grid_lines`, capped at 4096), the
+  beat-time grid (`beat_grid_lines` with its bar flag), the beat ruler's step / tick / ticks / labels (`beat_ruler`),
+  the time ruler's ticks and label hook (`time_ruler`, `time_ruler_text`), the overview's view window and wave
+  (`overview_window`, `overview_columns`, `overview_line`) and the level-strip labels with their heights
+  (`level_labels`). The JUCE drawing calls stay with the host. No matching `tests/*Tests.inc` case for this layout,
+  so the tests follow the C++ branches.
+
+### Audio editor clip lane (`src/ui/AudioEditor.cpp`) — `audio_editor_brace.rs`
+- the content tick ↔ file frame / view x mapping through the warp axis, the warped length or the song tempo
+  (`BraceScale`: `frame_of_tick`, `tick_to_x`, `x_to_tick`, `grid_ticks`), and the painting geometry: the loop
+  brace box, its chevrons, the Start / End marker triangles and the played-span / marker lines (`brace_box`,
+  `brace_chevrons`, `brace_markers`, `brace_lines`). The brace's marks and hit test are in `clip_brace`; JUCE
+  drawing stays with the host. No matching `tests/*Tests.inc` case, so the tests follow the C++ branches.
+
+### Audio editor markers and regions (`src/ui/AudioEditor.cpp`) — `audio_editor_markers.rs`
+- the marker menu's item set, adding a marker at the cursor / selection, the numbered region name, the loop from
+  the selection, "Turn into marker", Delete, `clone_region` (the span, the cleared trigger note, a marker cloned as
+  a region; its name comes from the caller's FL `copyname`), FL's trigger-note caption, `set_trigger_note`, the
+  "Assign all regions" walk (`next_region`, `next_assign_index`) and the "Rename all" prompts
+  (`rename_all_prompt`, `rename_all_record`). The dialogs and menus stay with the host. No matching
+  `tests/*Tests.inc` case for these walk / menu decisions, so the tests follow the C++ branches.
+
+### Audio editor warp lane (`src/ui/AudioEditor.cpp`) — `audio_editor_warp.rs`
+- the command decisions around the engine's warp modules: `warp_segment` (the tempo box's segment),
+  `insert_points` (attacks in the selection, else its edges), `quantize_span`, `warp_bars` (`loopBars`), the
+  marker drags in file time and in the beat-time view (`stretch_drag_beat`, `slide_drag_seconds`,
+  `stretch_drag_beat_in_beats`, `slide_drag_seconds_in_beats`: sixteenth / attack snapping within 6 px, Alt free,
+  held between neighbours), the Auto-warp and "Warp from here" analysis options (`auto_warp`, `warp_from_here`,
+  `sample_from`, `warp_song_tempo_from_here`) and the 1.1.1 clip offset (`set_one_one_one`,
+  `one_one_one_clip_offset`). Tests follow `Warp190cgTests.inc` / `Warp190dbTests.inc` where they cover these laws
+  (the loop bars, the drag snap and clamp, the segment choice) and the C++ branches otherwise.
+
+### Audio editor view and selection (`src/ui/AudioEditor.cpp`) — `audio_editor_view.rs`
+- the view laws (`View`: `max_fpp`, `clamped` / `clampView`, `fit` / `zoomToFit`, `around` / `zoomAround`,
+  `of_range` / `zoomTo`, `centred_on_overview` / `centreViewOnOverview`), the per-column peak (`frames_range`:
+  exact from the samples, or the summary for wide stretches), and the Select / Zoom commands (`select_beside`,
+  `select_zoomed_part`, `select_region_step` with its wrap, zoom or centre choice, `zoom_on_selection_edge`).
+  The `frames_range` test follows `tests/Warp190dbTests.inc`'s peak helper; the other helpers have no matching
+  `tests/*Tests.inc` case, so their tests follow the C++ branches.
+
 ### Audio editor view and time (`src/ui/AudioEditor.cpp`) — `audio_editor_time.rs`
 - the time texts (`format_seconds`, `format_time` for samples / seconds / bars / automatic, FL's `bar_beat_tick`),
   the ruler step (`time_ruler_step`, about 90 px between labels, beats doubling in the bar format), the snap
@@ -116,7 +182,8 @@ model is `lynx_engine::audio_edit` (already ported), reused here by adding `lynx
 
 ## Reused from lynx-platform / lynx-engine
 `lynx_engine::audio_edit` (the Document, markers, edits, WAV encode/decode, resampling, mono/stereo, `SampleProps`),
-`lynx_engine::time_stretch::SampleData`, and `lynx_platform::paths` (settings folder, settings file).
+`lynx_engine::time_stretch::SampleData`, `lynx_engine_g::{warp_edit, warp_tools, warp_view, auto_warp}` (the warp
+markers, their commands and the beat-time axis) and `lynx_platform::paths` (settings folder, settings file).
 
 ## Remaining (with the host)
 - Every JUCE widget: the sample properties form, the audio check panel and window, the waveform display's painting

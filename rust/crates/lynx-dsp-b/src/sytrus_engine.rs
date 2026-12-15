@@ -4237,10 +4237,188 @@ pub fn declick_params(p4f0: i32, fsv: f64, vel: f32, op825: bool) -> Declick {
     }
     let dkn = rnd(b0 as f64) as i32;
     if dkn < 1 {
-        Declick::default()
+        Declick { dkn: -1, ..Declick::default() }
     } else {
         Declick { dkn, dkc: 0.0, dki: f(1.0 / dkn as f64) as f32, dky: 0.0 }
     }
+}
+
+/// The operators' output / FX gains, pan cells and activity, then the FM and
+/// ring matrix (C++ `setupVoice`, operator loops).
+pub fn setup_op_matrix(s: &StateRaw) -> [OpV; 6] {
+    let mut ops: [OpV; 6] = std::array::from_fn(|_| OpV::default());
+    for k in 0..6 {
+        let pb = std::mem::take(&mut ops[k].pbuf);
+        ops[k] = OpV::default();
+        ops[k].pbuf = pb;
+        ops[k].out_gain = g_curve(s.cell(0, k as i32, 8), 256);
+        ops[k].fx_gain = g_curve(s.cell(0, k as i32, 7), 256);
+        ops[k].pan_cell = f(s.cell(0, k as i32, 6) as f64 / 512.0) as f32;
+        ops[k].active = ops[k].out_gain != 0.0 || ops[k].fx_gain != 0.0;
+    }
+    for j in 0..6usize {
+        for i in 0..6usize {
+            let c = s.cell(0, i as i32, j as i32);
+            if c != 0 {
+                let g = g_curve(c, 256);
+                let amt = if i == j { (g * 35.0) / 128.0 } else { g * 4.0 };
+                let at = ops[j].nfm as usize;
+                ops[j].fm_t[at] = i as i32;
+                ops[j].fm_amt[at] = amt;
+                ops[j].nfm += 1;
+                ops[j].active = true;
+                ops[j].persample = true;
+                ops[i].persample = true;
+            }
+            let c = s.cell(1, i as i32, j as i32);
+            if c != 0 {
+                let a = g_curve(c, 256);
+                let at = ops[j].nrm as usize;
+                ops[j].rm_t[at] = i as i32;
+                ops[j].rm_a[at] = a;
+                ops[j].rm_b[at] = f(1.0 - (a as f64).abs()) as f32;
+                ops[j].nrm += 1;
+                ops[j].active = true;
+                ops[j].persample = true;
+                ops[i].persample = true;
+            }
+        }
+    }
+    ops
+}
+
+/// The operators' knobs and flag-byte state (C++ `setupVoice`): volume, pitch
+/// range, noise, frequency ratio / offset, start phase, band limit, pluck, DC
+/// blocker, GLOBAL phase.
+pub fn setup_op_flags(s: &StateRaw, fsv: f64, base: f32, ops: &mut [OpV; 6]) {
+    for k in 0..6 {
+        let u = &s.units[k];
+        ops[k].vol = u.p[1] as f32 * f(1.0 / 256.0) as f32;
+        ops[k].prange = f((u.p[2] * 2) as f64 * LN2_1200) as f32;
+        let noise_v = crate::sytrus::op_int(u, 8);
+        let at = |i: usize| u.op.get(0x820 + i).copied().unwrap_or(0);
+        let fl6 = at(6) != 0;
+        if noise_v != 0 && !fl6 {
+            let x = noise_v as f32 * f(1.0 / 128.0) as f32;
+            let ln11 = 11.0f64.ln() as f32;
+            let mut nz = if x == 1.0 {
+                1.0
+            } else {
+                f((((x * ln11) as f64).exp() - 1.0) * f(0.1)) as f32
+            };
+            ops[k].n10c = 1.0 - nz;
+            nz = f(nz as f64 * (fsv / 44100.0).sqrt()) as f32;
+            ops[k].n110 = nz;
+            ops[k].n108 = f(nz as f64 * 4.656612873077393e-10) as f32;
+            ops[k].noise_on = true;
+            ops[k].persample = true;
+        }
+        let ratio = crate::sytrus::op_int(u, 0);
+        let off = crate::sytrus::op_int(u, 4);
+        ops[k].k8d8 = ((ratio as f32 * base) / 20000.0f32) as f64;
+        ops[k].k8d0 = if off != 0 { off as f32 / f(fsv * 100.0) as f32 } else { 0.0 };
+        ops[k].startph = u.p[0] as f32 * f(1.0 / 256.0) as f32;
+        ops[k].bandlimit = !fl6 && at(7) != 0;
+        ops[k].pluck = fl6;
+        ops[k].noise_amt = noise_v;
+        ops[k].dc = at(4) != 0;
+        ops[k].global_phase = at(3) != 0;
+        ops[k].dck1 = f((44100.0 / fsv) * 2.2835e-05);
+        ops[k].dck2 = f(0.96);
+        if ops[k].pluck {
+            ops[k].persample = true;
+        }
+    }
+}
+
+/// The filter units' inputs, chained inputs, gains and pan cells (C++
+/// `setupFilters`); `art_out(u, k)` is the articulator's note-on output.
+pub fn setup_filters(s: &StateRaw, ops: &mut [OpV; 6], filts: &mut [FiltV; 3], art_out: &dyn Fn(usize, usize) -> f32) {
+    for k in 0..3usize {
+        let u = 6 + k;
+        let prev_active = k > 0 && filts[k - 1].active;
+        let prev_send = if k > 0 { s.units[u - 1].p[9] } else { 0 };
+        let flt = &mut filts[k];
+        *flt = FiltV::default();
+        for j in 0..6 {
+            let c = s.cell(0, u as i32, j);
+            if c != 0 {
+                let n = flt.nin as usize;
+                flt.in_src[n] = j;
+                flt.in_g[n] = g_curve(c, 256);
+                flt.nin += 1;
+            }
+        }
+        if k > 0 && prev_send != 0 && prev_active {
+            let n = flt.nin as usize;
+            flt.in_src[n] = (u - 1) as i32;
+            flt.in_g[n] = g_curve(prev_send, 256);
+            flt.nin += 1;
+        }
+        flt.active = flt.nin > 0;
+        for i in 0..flt.nin as usize {
+            if flt.in_src[i] < 6 {
+                ops[flt.in_src[i] as usize].active = true;
+            }
+        }
+        flt.out_gain = g_curve(s.cell(0, u as i32, 8), 256);
+        flt.fx_gain = g_curve(s.cell(0, u as i32, 7), 256);
+        flt.pan_cell = f(s.cell(0, u as i32, 6) as f64 / 512.0) as f32;
+        flt.vprev = art_out(u, 1);
+        flt.ws_prev_set = false;
+        flt.st.reset();
+    }
+}
+
+/// The noise LCG `s ← s·0x08088405 + 1` advanced n steps at once (affine map
+/// squared; C++ `lcgJump`).
+pub fn lcg_jump(s: u32, mut n: u64) -> u32 {
+    let mut a: u32 = 0x08088405;
+    let mut c: u32 = 1;
+    let mut aa: u32 = 1;
+    let mut cc: u32 = 0;
+    while n > 0 {
+        if n & 1 != 0 {
+            aa = aa.wrapping_mul(a);
+            cc = cc.wrapping_mul(a).wrapping_add(c);
+        }
+        c = c.wrapping_mul(a).wrapping_add(c);
+        a = a.wrapping_mul(a);
+        n >>= 1;
+    }
+    aa.wrapping_mul(s).wrapping_add(cc)
+}
+
+/// One active voice's noise draw count (`noiseOps` plus its slaves').
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VoiceNoise {
+    pub state: i32,
+    pub noise_ops: u32,
+    pub slave_noise: u32,
+}
+
+/// The block's noise sequence positions (C++ `renderBlock`): voices in reverse
+/// active order get consecutive starts; a finished voice (state ≥ 10) gets
+/// none and advances nothing. Returns each voice's start and the next sequence.
+pub fn assign_noise_sequences(act: &[VoiceNoise], nv: u64, noise: u32) -> (Vec<u32>, u32) {
+    let mut seq = noise;
+    let mut got = vec![0u32; act.len()];
+    for i in (0..act.len()).rev() {
+        let v = &act[i];
+        if v.state >= 10 {
+            continue;
+        }
+        got[i] = seq;
+        let draws = v.noise_ops + v.slave_noise;
+        seq = lcg_jump(seq, nv * draws as u64);
+    }
+    (got, seq)
+}
+
+/// True when nothing sounds and the output was silent for over 2 s: the block
+/// only advances the running time (C++ `renderBlock`).
+pub fn idle_fast_path(active_empty: bool, silent_out: i64, fs: f64) -> bool {
+    active_empty && silent_out > (2.0 * fs) as i64
 }
 
 #[cfg(test)]
@@ -4621,6 +4799,131 @@ mod tests {
         for (got, want) in dc.st.iter().zip([0.000157006728, 3.53831994e-05, 2.40979015e-05, -5.53280125e-06]) {
             near_t(*got, want);
         }
+    }
+
+    #[test]
+    fn block_assembly_noise_and_idle_match_the_cpp() {
+        // lcgJump: the affine map advanced n steps at once
+        for (s, n, want) in [
+            (0u32, 0u64, 0u32),
+            (0, 1, 1),
+            (0, 2, 134775814),
+            (0, 7, 1368768587),
+            (1, 2, 3698175007),
+            (12345, 0, 12345),
+            (12345, 1, 1655067934),
+            (12345, 2, 1242767767),
+            (12345, 7, 1889648464),
+            (12345, 1000, 917411121),
+            (12345, 0x123456789, 3318966102),
+            (0xffffffff, 1, 4160191484),
+            (0xffffffff, 1000, 1655862071),
+        ] {
+            assert_eq!(lcg_jump(s, n), want, "{s} {n}");
+        }
+        // it equals stepping the LCG n times
+        let mut x = 987654321u32;
+        for _ in 0..37 {
+            x = x.wrapping_mul(0x8088405).wrapping_add(1);
+        }
+        assert_eq!(lcg_jump(987654321, 37), x);
+        // the block's sequence: reverse order, finished voices skipped
+        let act = [
+            VoiceNoise { state: 9, noise_ops: 1, slave_noise: 0 },
+            VoiceNoise { state: 3, noise_ops: 2, slave_noise: 1 },
+            VoiceNoise { state: 10, noise_ops: 5, slave_noise: 0 },
+        ];
+        let (got, noise) = assign_noise_sequences(&act, 4, 12345);
+        assert_eq!(got, [1376306845, 12345, 0]);
+        assert_eq!(noise, 1833291241);
+        // idle: an empty active list and more than 2 s of silence
+        assert!(idle_fast_path(true, 88201, 44100.0));
+        assert!(!idle_fast_path(true, 88200, 44100.0));
+        assert!(!idle_fast_path(false, 1000000, 44100.0));
+    }
+
+    #[test]
+    fn op_matrix_flags_and_filters_match_the_cpp() {
+        let mut st = StateRaw::default();
+        st.main = vec![0u8; 962];
+        st.b4f7 = vec![0, 0, 1, 0, 0, 1, 0, 1, 0];
+        let set = |s: &mut StateRaw, idx: usize, v: i32| s.main[4 * idx..4 * idx + 4].copy_from_slice(&v.to_le_bytes());
+        // op 1: OUT 256, FX 128, PAN 64; FM op 1 → op 2; RM op 1 → op 2
+        set(&mut st, 3 + 8, 256);
+        set(&mut st, 3 + 7, 128);
+        set(&mut st, 3 + 6, 64);
+        set(&mut st, 3 + 1, 128);
+        set(&mut st, 3 + 81 + 1, 200);
+        for k in 0..6 {
+            st.units[k].p = [32, 200, 128, 0, 0, 0, 0, 0, 0, 0];
+            st.units[k].op = vec![0u8; 0x828];
+        }
+        st.units[0].op[0..4].copy_from_slice(&20000i32.to_le_bytes());
+        st.units[0].op[4..8].copy_from_slice(&100i32.to_le_bytes());
+        st.units[0].op[8..12].copy_from_slice(&64i32.to_le_bytes());
+        st.units[0].op[0x823] = 1;
+        st.units[0].op[0x824] = 1;
+        st.units[0].op[0x826] = 1;
+        // filter 1 input op 1, OUT 128, FX 64, PAN −32; filter 2 chained from 1
+        set(&mut st, 3 + 6 * 9, 256);
+        set(&mut st, 3 + 6 * 9 + 8, 128);
+        set(&mut st, 3 + 6 * 9 + 7, 64);
+        set(&mut st, 3 + 6 * 9 + 6, -32);
+        st.units[6].p[9] = 300;
+        set(&mut st, 3 + 7 * 9, 100);
+
+        let mut ops = setup_op_matrix(&st);
+        setup_op_flags(&st, 44100.0, 0.0118651045, &mut ops);
+        // the matrix: op 1 (index 0) gets no FM/RM, op 2 gets FM and RM from op 1
+        assert_eq!((ops[0].active, ops[0].persample, ops[0].nfm, ops[0].nrm), (true, true, 0, 0));
+        near(ops[0].out_gain as f64, 1.0);
+        near(ops[0].fx_gain as f64, 0.231662497);
+        near(ops[0].pan_cell as f64, 0.125);
+        assert_eq!((ops[1].nfm, ops[1].nrm), (1, 1));
+        assert_eq!((ops[1].fm_t[0], ops[1].rm_t[0]), (0, 0));
+        near(ops[1].fm_amt[0] as f64, 0.926649988);
+        near(ops[1].rm_a[0] as f64, 0.551010609);
+        near(ops[1].rm_b[0] as f64, 0.448989391);
+        for u in 2..6 {
+            assert_eq!((ops[u].active, ops[u].out_gain, ops[u].fx_gain, ops[u].pan_cell), (false, 0.0, 0.0, 0.0));
+        }
+        // the flags and knobs
+        for o in &ops {
+            near(o.vol as f64, 0.78125);
+            near(o.prange as f64, 0.147871405);
+        }
+        let o = &ops[0];
+        assert_eq!((o.noise_on, o.bandlimit, o.pluck, o.dc, o.global_phase), (false, false, true, true, true));
+        near(o.k8d8, 0.0118651045);
+        near(o.k8d0 as f64, 2.26757365e-05);
+        near(o.startph as f64, 0.125);
+        near(o.dck1, 2.2835e-05);
+        near(o.dck2, 0.959999979);
+
+        let mut filts: [FiltV; 3] = std::array::from_fn(|_| FiltV::default());
+        let art_out = |u: usize, k: usize| -> f32 {
+            match u {
+                6 => 0.1 * k as f32,
+                7 => -0.05 * k as f32,
+                _ => 0.02 * k as f32,
+            }
+        };
+        setup_filters(&st, &mut ops, &mut filts, &art_out);
+        assert_eq!((filts[0].active, filts[0].nin), (true, 1));
+        near(filts[0].out_gain as f64, 0.231662497);
+        near(filts[0].fx_gain as f64, 0.0821160302);
+        near(filts[0].pan_cell as f64, -0.0625);
+        near(filts[0].vprev as f64, 0.1);
+        assert_eq!((filts[0].in_src[0], filts[0].in_g[0]), (0, 1.0));
+        assert_eq!((filts[1].active, filts[1].nin), (true, 2));
+        near(filts[1].in_g[0] as f64, 0.155149102);
+        assert_eq!(filts[1].in_src[1], 6);
+        near(filts[1].in_g[1] as f64, 1.56104755);
+        near(filts[1].vprev as f64, -0.05);
+        assert_eq!((filts[2].active, filts[2].nin), (false, 0));
+        near(filts[2].vprev as f64, 0.02);
+        assert!(filts.iter().all(|f| !f.ws_prev_set));
+        assert_eq!((ops[0].active, ops[1].active), (true, true));
     }
 
     #[test]

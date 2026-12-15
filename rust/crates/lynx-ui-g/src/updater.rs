@@ -267,6 +267,23 @@ pub fn apply(
 }
 
 /// The Update button of the bar (or Help › Check for updates...): what happens next.
+/// The version "Go back" offers: the recorded previous one when it is older than the running
+/// version, else the newest release the rollback rule picks. Empty when there is none.
+pub fn previous_version(offered: bool, running: &Version, settings: &Settings, releases: &[Release]) -> String {
+    if !offered {
+        return String::new();
+    }
+    let previous = update_check::parse_version(&settings.previous);
+    if previous.valid && update_check::compare(&previous, running) < 0 {
+        return previous.text();
+    }
+    let index = update_check::rollback_index(releases, running, &settings.previous);
+    if index >= 0 {
+        return releases[index as usize].version.text();
+    }
+    String::new()
+}
+
 pub fn start_update(c: &mut ControllerState, method: Method, offline: bool, appimage_tool: bool, running: &Version, settings: &mut Settings) -> Vec<UpdateCommand> {
     if offline {
         return vec![UpdateCommand::ShowMessage {
@@ -1350,6 +1367,30 @@ mod tests {
         let out = start_update(&mut c, Method::RunInstaller, true, false, &running, &mut settings);
         assert!(matches!(&out[0], UpdateCommand::ShowMessage { kind: MessageKind::Info, .. }));
         assert!(start_update(&mut c, Method::None, false, false, &running, &mut settings).is_empty());
+    }
+
+    #[test]
+    fn going_back_offers_the_previous_version() {
+        let running = update_check::parse_version("0.1.29");
+        let mut settings = Settings::new();
+        assert_eq!(previous_version(true, &running, &settings, &[]), "");
+        assert_eq!(previous_version(false, &running, &settings, &[]), "");
+        // the recorded previous one, when it is older than the running version
+        settings.previous = "0.1.28".into();
+        assert_eq!(previous_version(true, &running, &settings, &[]), "0.1.28");
+        // equal or newer: the release list's rollback rule decides
+        let releases = vec![
+            release("v0.1.27-alpha"),
+            release("v0.1.28-alpha"),
+            release("v0.1.28.1-alpha"),
+            release("v0.1.29-alpha"),
+        ];
+        settings.previous = "0.1.29".into();
+        assert_eq!(previous_version(true, &running, &settings, &releases), "0.1.28.1-alpha");
+        settings.previous = String::new();
+        assert_eq!(previous_version(true, &running, &settings, &releases), "0.1.28.1-alpha");
+        // nothing older than the running version
+        assert_eq!(previous_version(true, &update_check::parse_version("0.1.27"), &Settings::new(), &releases), "");
     }
 
     #[test]

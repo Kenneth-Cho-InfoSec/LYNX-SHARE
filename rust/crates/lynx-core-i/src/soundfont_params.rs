@@ -557,8 +557,9 @@ pub fn params_from_fl(fl: &FlPlayerState, font_presets: &[PresetInfo]) -> [f32; 
     p[P_CHORUS_OVERRIDE] = if fl.chorus_level { 1.0 } else { 0.0 };
     p[P_REVERB_BUILT_IN] = if fl.reverb_built_in { 1.0 } else { 0.0 };
     p[P_CHORUS_BUILT_IN] = if fl.chorus_built_in { 1.0 } else { 0.0 };
-    p[P_REVERB_TRACK] = (if fl.reverb_target >= 0 { fl.reverb_target + 1 } else { -1 }).clamp(-1, 125) as f32;
-    p[P_CHORUS_TRACK] = (if fl.chorus_target >= 0 { fl.chorus_target + 1 } else { -1 }).clamp(-1, 125) as f32;
+    // saturating_add: a parsed FL state holds any i32, and +1 would overflow at i32::MAX; the C++ clamps the result to 125
+    p[P_REVERB_TRACK] = (if fl.reverb_target >= 0 { fl.reverb_target.saturating_add(1) } else { -1 }).clamp(-1, 125) as f32;
+    p[P_CHORUS_TRACK] = (if fl.chorus_target >= 0 { fl.chorus_target.saturating_add(1) } else { -1 }).clamp(-1, 125) as f32;
     // envelope / LFO / cut-off overrides
     for k in 4..=12 {
         if let Some((param, value)) = param_from_fl(k, v[k as usize]) {
@@ -845,5 +846,331 @@ mod tests {
         assert_eq!(q, default_params());
         let q = read_params(&[f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
         assert_eq!(q, default_params());
+    }
+
+    // SoundFont.cpp parseFlPlayerState: version gate 2..=6, one-byte path length (0xFF then an i32),
+    // and trailing bytes < 0x20 popped off the path.
+    fn fl_header(version: i32, p: [i32; 13]) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.extend_from_slice(&version.to_le_bytes());
+        for v in p {
+            s.extend_from_slice(&v.to_le_bytes());
+        }
+        s
+    }
+
+    /// version + P0..P12 + a short path + the 11 fixed bytes after it (targets, built-ins, flag).
+    fn fl_base(version: i32, p: [i32; 13], path: &[u8]) -> Vec<u8> {
+        assert!(path.len() < 0xFF);
+        let mut s = fl_header(version, p);
+        s.push(path.len() as u8);
+        s.extend_from_slice(path);
+        s.extend_from_slice(&[0u8; 11]);
+        s
+    }
+
+    fn parsed(state: &[u8]) -> Option<FlPlayerState> {
+        let mut fl = FlPlayerState::default();
+        parse_fl_player_state(state, &mut fl).then_some(fl)
+    }
+
+    #[test]
+    fn fl_state_versions_path_length_and_trailing_controls_match_the_cpp() {
+        for version in 2..=6 {
+            let fl = parsed(&fl_base(version, [0; 13], b"")).expect("versions 2..=6 are read");
+            assert_eq!(fl.version, version);
+        }
+        for version in [i32::MIN, -1, 0, 1, 7, 9, i32::MAX] {
+            assert!(parsed(&fl_base(version, [0; 13], b"")).is_none(), "version {version}");
+        }
+        // 0xFF escapes to a 32-bit length (FL writes long paths this way)
+        let path = "a".repeat(300);
+        let mut long = fl_header(6, [0; 13]);
+        long.push(0xFF);
+        long.extend_from_slice(&(path.len() as i32).to_le_bytes());
+        long.extend_from_slice(path.as_bytes());
+        long.extend_from_slice(&[0u8; 11]);
+        assert_eq!(parsed(&long).unwrap().path, path);
+        // a 0xFF length that is negative (read as u32) or longer than the data is rejected, never read past the end
+        for len in [-1i32, 100] {
+            let mut s = fl_header(6, [0; 13]);
+            s.push(0xFF);
+            s.extend_from_slice(&len.to_le_bytes());
+            s.extend_from_slice(&[0u8; 11]);
+            assert!(parsed(&s).is_none(), "extended length {len}");
+        }
+        // the path's trailing bytes below 0x20 are popped; 0x20 and inner controls stay
+        assert_eq!(parsed(&fl_base(6, [0; 13], b"x.sf2\x01\x1f")).unwrap().path, "x.sf2");
+        assert_eq!(parsed(&fl_base(6, [0; 13], b"x.sf2 ")).unwrap().path, "x.sf2 ");
+        assert_eq!(parsed(&fl_base(6, [0; 13], b"a\x01b")).unwrap().path, "a\x01b");
+        assert_eq!(parsed(&fl_base(6, [0; 13], b"\x01\x02")).unwrap().path, "");
+        assert_eq!(parsed(&fl_base(6, [0; 13], "café\x01".as_bytes())).unwrap().path, "café");
+    }
+
+    // SoundFont.cpp: the version 3..6 fields are read only when their bytes are there; the rest keeps
+    // FlPlayerState's defaults (ignoreLinks/velocityFilter/emuEnvelope/reverbLevel/chorusLevel true,
+    // resampling/presetIndex -1, programMode 0), and programMode is clamped to 0..2.
+    #[test]
+    fn version_gated_fl_fields_stay_default_and_clamp_like_the_cpp() {
+        let base = parsed(&fl_base(3, [0; 13], b"")).unwrap();
+        assert!(base.ignore_links && base.velocity_filter && base.emu_envelope);
+        assert!(base.reverb_level && base.chorus_level);
+        assert_eq!((base.resampling, base.preset_index, base.program_mode), (-1, -1, 0));
+
+        // the C++ guard asks for 18 bytes but reads only 14: with 14 appended the fields stay default
+        let mut short = fl_base(3, [0; 13], b"");
+        short.extend_from_slice(&[0, 0]);
+        short.extend_from_slice(&8i32.to_le_bytes());
+        short.extend_from_slice(&1i32.to_le_bytes());
+        short.extend_from_slice(&4i32.to_le_bytes());
+        let short = parsed(&short).unwrap();
+        assert_eq!((short.ignore_links, short.velocity_filter, short.resampling, short.preset_index), (true, true, -1, -1));
+
+        let mut v3 = fl_base(3, [0; 13], b"");
+        v3.extend_from_slice(&[0, 0]);
+        v3.extend_from_slice(&8i32.to_le_bytes());
+        v3.extend_from_slice(&1i32.to_le_bytes()); // (engine argument, unused)
+        v3.extend_from_slice(&4i32.to_le_bytes());
+        v3.extend_from_slice(&[0; 4]); // the guard's 18th byte and beyond are never read
+        let v3 = parsed(&v3).unwrap();
+        assert_eq!((v3.ignore_links, v3.velocity_filter, v3.resampling, v3.preset_index), (false, false, 8, 4));
+
+        let mut v4 = fl_base(4, [0; 13], b"");
+        v4.push(0);
+        assert!(!parsed(&v4).unwrap().emu_envelope);
+
+        // version 5 also runs the earlier gates: two appended bytes are taken by version 4's flag first
+        let mut short5 = fl_base(5, [0; 13], b"");
+        short5.extend_from_slice(&[0, 1]);
+        let short5 = parsed(&short5).unwrap();
+        assert!(!short5.emu_envelope);
+        assert!(short5.reverb_level && short5.chorus_level);
+
+        let mut v5 = fl_base(5, [0; 13], b"");
+        v5.extend_from_slice(&[0; 14]); // the version 3 fields (the guard needs 18, only 14 are read)
+        v5.push(1); // the version 4 flag
+        v5.extend_from_slice(&[0, 1]); // the version 5 levels
+        v5.push(0); // padding: still part of the version 3 guard's 18
+        let v5 = parsed(&v5).unwrap();
+        assert!(v5.emu_envelope);
+        assert!(!v5.reverb_level);
+        assert!(v5.chorus_level); // (FL's loader puts both bytes into the reverb box)
+
+        for (raw, want) in [(3i32, 0), (-1, 0), (2, 2), (1, 1), (0, 0)] {
+            // the full version 6 tail: the earlier versions' fields come first
+            let state = fl_state([0; 13], "", 0, 4, raw, false);
+            assert_eq!(parsed(&state).unwrap().program_mode, want, "raw {raw}");
+        }
+        // a partial version 6 field is not read at all
+        let mut partial = fl_base(6, [0; 13], b"");
+        partial.extend_from_slice(&[1, 0, 0]);
+        assert_eq!(parsed(&partial).unwrap().program_mode, 0);
+    }
+
+    // SoundFont.cpp flParamRange / automationFromFl: the P0..P12 control ranges and the ends of
+    // FL's 0..1 automation (lo + (int) (v * (hi - lo) + 1e-3), FL truncates).
+    #[test]
+    fn fl_param_table_ranges_and_automation_endpoints_match_the_cpp() {
+        let ranges = [
+            (1, 256), (0, 127), (0, 256), (0, 256), (0, 127), (-1, 5940), (-1, 5940),
+            (-1, 127), (-1, 5940), (-1, 5900), (-128, 127), (-1, 127), (-1, 127),
+        ];
+        for (i, &range) in ranges.iter().enumerate() {
+            assert_eq!(fl_param_range(i as i32), range, "P{i}");
+        }
+        for i in [-1, 13, i32::MIN, i32::MAX] {
+            assert_eq!(fl_param_range(i), (0, 0), "P{i}");
+        }
+        assert_eq!(automation_from_fl(2, 0.0), Some((P_REVERB_AMOUNT, 0.0)));
+        assert_eq!(automation_from_fl(2, 1.0), Some((P_REVERB_AMOUNT, 1.0)));
+        assert_eq!(automation_from_fl(2, -1.0), automation_from_fl(2, 0.0)); // clamped like the C++
+        assert_eq!(automation_from_fl(2, 2.0), automation_from_fl(2, 1.0));
+        assert_eq!(automation_from_fl(10, 0.0), Some((P_LFO_AMOUNT, 0.0)));
+        assert_eq!(automation_from_fl(10, 1.0), Some((P_LFO_AMOUNT, 1.0)));
+        assert_eq!(automation_from_fl(12, 0.0), Some((P_CUTOFF, 0.0)));
+        assert_eq!(automation_from_fl(12, 1.0), Some((P_CUTOFF, 1.0)));
+        // P0 / P1 are not automatable in FL, unknown indices have no range, non-finite values nothing
+        assert_eq!(automation_from_fl(0, 0.5), None);
+        assert_eq!(automation_from_fl(1, 0.5), None);
+        assert_eq!(automation_from_fl(13, 0.5), None);
+        assert_eq!(automation_from_fl(-1, 0.5), None);
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(automation_from_fl(2, v), None);
+        }
+    }
+
+    // SoundFont.cpp paramFromFl / displayValue: the raw-value ends of each mapping and the printf
+    // formats (%.0f %%, %+.0f st, the 0.9995 s switch, (int) truncation before the name clamp).
+    #[test]
+    fn param_from_fl_boundaries_and_display_edges_match_the_cpp() {
+        assert_eq!(param_from_fl(2, -1), Some((P_REVERB_AMOUNT, 0.0)));
+        assert_eq!(param_from_fl(2, 256), Some((P_REVERB_AMOUNT, 1.0)));
+        assert_eq!(param_from_fl(2, 999), param_from_fl(2, 256));
+        assert_eq!(param_from_fl(5, -1), Some((P_ATTACK, 0.0)));
+        assert_eq!(param_from_fl(5, 0), Some((P_ATTACK, 1.0e-4))); // 0.001 s is the tiny floor
+        assert_eq!(param_from_fl(5, 1), Some((P_ATTACK, 1.0e-4)));
+        assert_eq!(param_from_fl(7, 0), Some((P_SUSTAIN, 1.0e-4))); // max(tiny, 10^(-1000 / 200))
+        assert_eq!(param_from_fl(7, 127), Some((P_SUSTAIN, 1.0)));
+        assert_eq!(param_from_fl(7, 500), Some((P_SUSTAIN, 1.0))); // min(raw, 127)
+        assert_eq!(param_from_fl(10, -128), Some((P_LFO_AMOUNT, 0.0)));
+        assert_eq!(param_from_fl(10, -129), Some((P_LFO_AMOUNT, 0.0)));
+        assert_eq!(param_from_fl(10, -127), Some((P_LFO_AMOUNT, 1.0))); // |raw| reaches the 1000 cap
+        assert_eq!(param_from_fl(10, 127), Some((P_LFO_AMOUNT, 1.0)));
+        assert_eq!(param_from_fl(11, -1), Some((P_LFO_SPEED, 0.0)));
+        assert_eq!(param_from_fl(12, 0), Some((P_CUTOFF, 1.0e-4)));
+        assert_eq!(param_from_fl(12, 127), Some((P_CUTOFF, 1.0)));
+        assert_eq!(param_from_fl(12, 999), param_from_fl(12, 127));
+        for i in [-1, 0, 1, 13] {
+            assert_eq!(param_from_fl(i, 0), None, "P{i}");
+        }
+
+        assert_eq!(display_value(P_SUSTAIN, 0.999), "100 %");
+        assert_eq!(display_value(P_MOD_WHEEL, 0.999), "100 %");
+        assert_eq!(display_value(P_REVERB_AMOUNT, 0.5), "100 %"); // (19^1 - 1) / 18
+        assert_eq!(display_value(P_BEND_RANGE, 0.4), "0 st"); // the + sign is stripped for bend range
+        assert_eq!(display_value(P_TRANSPOSE, 0.4), "+0 st");
+        assert_eq!(display_value(P_REVERB_TRACK, 0.999), "Master");
+        assert_eq!(display_value(P_REVERB_TRACK, 1.0), "Insert 1");
+        assert_eq!(display_value(P_RESAMPLING, 3.9), "Extreme HQ"); // (int) truncates, then clamps
+        assert_eq!(display_value(P_VELOCITY_CURVE, 4.9), "Fixed");
+        assert_eq!(display_value(P_ATTACK, 1.0e-9), "1 ms");
+    }
+
+    // SoundFont.cpp displayValue: the 0.9995 s switch between the ms and s formats and the printf
+    // edges of the remaining formats (%.1f dB keeps the sign of a rounded zero, %.0f rounds the
+    // insert track, the bend-range sign is stripped only when v >= 0).
+    #[test]
+    fn display_value_seconds_switch_and_printf_edges_match_the_cpp() {
+        assert_eq!(display_value(P_ATTACK, 0.1), "3 ms"); // 2.69 s * 1000 -> "%.0f"
+        assert_eq!(display_value(P_ATTACK, 0.69), "928 ms"); // just below the 0.9995 s switch
+        assert_eq!(display_value(P_ATTACK, 0.7), "1.02 s"); // just above it
+        assert_eq!(display_value(P_ATTACK, 0.9), "7.43 s");
+        assert_eq!(display_value(P_VOLUME, -0.04), "-0.0 dB"); // a rounded zero keeps its sign
+        assert_eq!(display_value(P_VOLUME, 0.04), "+0.0 dB");
+        assert_eq!(display_value(P_POLYPHONY, 255.6), "256 voices");
+        assert_eq!(display_value(P_REVERB_TRACK, 125.4), "Insert 125");
+        assert_eq!(display_value(P_BEND_RANGE, -0.4), "-0 st");
+        assert_eq!(display_value(P_TRANSPOSE, -0.4), "-0 st");
+    }
+
+    // SoundFont.cpp parseFlPlayerState / paramsFromFl: a failed parse leaves the output untouched
+    // (the C++ assigns only at the end), and the preset sort is stable (std::stable_sort): equal
+    // (bank, program) presets keep their list order. Presets outside the param ranges are clamped.
+    #[test]
+    fn fl_state_failures_and_preset_sort_stability_match_the_cpp() {
+        let good = fl_base(2, [7; 13], b"x.sf2");
+        let mut fl = parsed(&good).expect("version 2 with the 11 fixed bytes is read");
+        let before = fl.clone();
+        assert!(!parse_fl_player_state(&good[..10], &mut fl));
+        assert_eq!(fl, before);
+        assert!(!parse_fl_player_state(&[], &mut fl));
+        assert_eq!(fl, before);
+        let mut late = good.clone();
+        late.truncate(late.len() - 1); // parses the header and the path, then misses a fixed byte
+        assert!(!parse_fl_player_state(&late, &mut fl));
+        assert_eq!(fl, before);
+
+        let presets = [preset("first", 3, 4), preset("second", 3, 4), preset("third", 0, 9)];
+        let mut fl = FlPlayerState::default();
+        fl.version = 3;
+        for (index, want) in [(0, (0.0, 9.0)), (1, (3.0, 4.0)), (2, (3.0, 4.0))] {
+            fl.preset_index = index;
+            let q = params_from_fl(&fl, &presets);
+            assert_eq!((q[P_BANK], q[P_PROGRAM]), want, "index {index}");
+        }
+        fl.preset_index = 0;
+        let q = params_from_fl(&fl, &[preset("odd", 200, 200)]);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (128.0, 127.0));
+
+        // readParams rounds half away from zero (std::round), after the clamp
+        let mut v = default_params();
+        v[P_BANK] = 12.5;
+        v[P_POLYPHONY] = 64.5;
+        let q = read_params(&v);
+        assert_eq!((q[P_BANK], q[P_POLYPHONY]), (13.0, 65.0));
+    }
+
+    // SoundFont.cpp paramFromFl: secondsKnob's 1.0 cap (>= 20 s), the LFO-amount centre and the
+    // LFO-speed lower guard, then monotonicity over FL's whole raw range.
+    #[test]
+    fn param_from_fl_clamps_and_midpoints_match_the_cpp() {
+        assert_eq!(param_from_fl(6, 5940), Some((P_DECAY, 1.0))); // 23.76 s
+        assert_eq!(param_from_fl(8, 5940), Some((P_RELEASE, 1.0)));
+        assert_eq!(param_from_fl(9, 5940), Some((P_LFO_DELAY, 1.0)));
+        let s = 5940f64 * 0.001; // the C++ passes raw * 0.001 as a double
+        let want = ((s / 0.001).ln() / 20000.0f64.ln()) as f32; // 5.94 s stays under the cap
+        assert_eq!(param_from_fl(5, 5940), Some((P_ATTACK, want)));
+        assert_eq!(param_from_fl(10, 0), Some((P_LFO_AMOUNT, 0.5)));
+        // raw 0 hits the 1e-9 guard, then the -16000 cents clamp
+        let hz = 8.176f64 * 2.0f64.powf(-16000.0 / 1200.0);
+        let want = ((hz / 0.1).ln() / 200.0f64.ln()).clamp(1.0e-4, 1.0) as f32;
+        assert_eq!(param_from_fl(11, 0), Some((P_LFO_SPEED, want)));
+        let mut last = -1.0;
+        for raw in 0..=127 {
+            let v = param_from_fl(11, raw).unwrap().1;
+            assert!(v >= last, "raw {raw}");
+            last = v;
+        }
+    }
+
+    // SoundFont.cpp paramsFromFl: the P0/P1 preset choice (program 1..256, > 128 = drum bank), the
+    // preset index into the stably sorted list, and the send-track clamps.
+    #[test]
+    fn params_from_fl_preset_and_send_track_edges_match_the_cpp() {
+        let mut fl = FlPlayerState::default();
+        fl.version = 2;
+        fl.p[0] = 256;
+        fl.p[1] = 127;
+        let q = params_from_fl(&fl, &[]);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (128.0, 127.0));
+        fl.p[0] = 129; // program 128 -> drum kit 0
+        let q = params_from_fl(&fl, &[]);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (128.0, 0.0));
+        fl.p[0] = 130;
+        let q = params_from_fl(&fl, &[]);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (128.0, 1.0));
+        fl.p[0] = 1;
+        fl.p[1] = 7;
+        let q = params_from_fl(&fl, &[]);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (7.0, 0.0));
+        fl.p[1] = 999;
+        assert_eq!(params_from_fl(&fl, &[])[P_BANK], 127.0);
+        fl.p[1] = 7;
+
+        let presets = [preset("p0", 0, 5), preset("p1", 0, 2), preset("kit", 128, 0)];
+        fl.version = 3;
+        fl.preset_index = 1; // sorted: (0, 2), (0, 5), (128, 0)
+        let q = params_from_fl(&fl, &presets);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (0.0, 5.0));
+        fl.preset_index = 2;
+        let q = params_from_fl(&fl, &presets);
+        assert_eq!((q[P_BANK], q[P_PROGRAM]), (128.0, 0.0));
+        for out_of_range in [3, -1] {
+            fl.preset_index = out_of_range; // falls back to P0 / P1 (7, 0)
+            let q = params_from_fl(&fl, &presets);
+            assert_eq!((q[P_BANK], q[P_PROGRAM]), (7.0, 0.0), "index {out_of_range}");
+        }
+
+        fl.reverb_target = -5;
+        fl.chorus_target = -1;
+        let q = params_from_fl(&fl, &[]);
+        assert_eq!((q[P_REVERB_TRACK], q[P_CHORUS_TRACK]), (-1.0, -1.0));
+        for (target, want) in [(0, 1.0), (124, 125.0), (125, 125.0), (1000, 125.0), (i32::MAX, 125.0)] {
+            fl.reverb_target = target;
+            assert_eq!(params_from_fl(&fl, &[])[P_REVERB_TRACK], want, "target {target}");
+        }
+        fl.chorus_target = i32::MIN;
+        assert_eq!(params_from_fl(&fl, &[])[P_CHORUS_TRACK], -1.0);
+        // the same extremes end to end: a parsed state with i32::MAX targets never panics
+        let mut state = fl_header(2, [0; 13]);
+        state.push(0);
+        state.extend_from_slice(&i32::MAX.to_le_bytes());
+        state.push(0);
+        state.extend_from_slice(&i32::MAX.to_le_bytes());
+        state.push(0);
+        state.push(0);
+        let fl = parsed(&state).unwrap();
+        let q = params_from_fl(&fl, &[]);
+        assert_eq!((q[P_REVERB_TRACK], q[P_CHORUS_TRACK]), (125.0, 125.0));
     }
 }

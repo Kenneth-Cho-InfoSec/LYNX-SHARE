@@ -1047,4 +1047,295 @@ mod tests {
         assert!((t[0] - expected).abs() < 1e-5);
         assert!(t[440] < 1e-3);
     }
+
+    /// `tests/FlmEngines190uTests.inc` (`flm190ab_three_osc_envelope_steps_as_flm`): the
+    /// articulator's own stepping. FLM's build holds one tick longer and does not clamp the
+    /// attack position; the predelay is one tick longer too.
+    #[test]
+    fn flm_envelope_steps_as_flm() {
+        const R: [i32; 17] = [4, 1, 0, 16384, 6554, 26214, 64, 22938, 0, 100, 20000, 0, 32950, 0, 51, -51, 26];
+        let run = |mobile: bool| {
+            let mut rec = Rec::default();
+            rec.build(&R, 96, 120.0);
+            rec.mobile = mobile;
+            assert_eq!(rec.hold, 12);
+            assert!((1.0 / rec.att - 58.0).abs() < 1e-3);
+            assert!((-1.0 / rec.dec - 184.0).abs() < 1e-2);
+            let mut art = Art::default();
+            art.init(&rec);
+            let (mut top, mut peak, mut below) = (0, 0, 0);
+            let (mut top_value, mut peak_value) = (0.0f32, 0.0f32);
+            for step in 1..=200 {
+                art.step(&rec);
+                if top == 0 && art.val >= 1.0 {
+                    top = step;
+                    top_value = art.val;
+                }
+                if art.val > peak_value {
+                    peak = step;
+                    peak_value = art.val;
+                }
+                if top != 0 && below == 0 && art.val < 1.0 {
+                    below = step;
+                }
+            }
+            assert_eq!(art.state, 4);
+            assert_eq!(art.val, 0.5);
+            (top, top_value, peak, peak_value, below)
+        };
+        let (top, top_value, peak, peak_value, below) = run(true);
+        assert_eq!(top, 59);
+        assert!((top_value - 1.0076666).abs() < 2e-5);
+        assert_eq!(peak, 73);
+        assert!((peak_value - 1.0223727).abs() < 2e-5);
+        assert_eq!(below, 76);
+        let (top, top_value, _peak, peak_value, below) = run(false); // the desktop: clamped, hold one tick shorter
+        assert_eq!(top, 59);
+        assert_eq!(top_value, 1.0);
+        assert_eq!(peak_value, 1.0);
+        assert_eq!(below, 72);
+
+        // the predelay: one tick more
+        let mut d = R;
+        d[2] = 6554;
+        for mobile in [false, true] {
+            let mut rec = Rec::default();
+            rec.build(&d, 96, 120.0);
+            rec.mobile = mobile;
+            let mut art = Art::default();
+            art.init(&rec);
+            let mut first = 0;
+            for step in 1..=40 {
+                art.step(&rec);
+                if art.val > 0.0 {
+                    first = step;
+                    break;
+                }
+            }
+            assert_eq!(rec.delay, 12);
+            assert_eq!(first, if mobile { 14 } else { 13 });
+        }
+    }
+
+    /// The global LFO phases are kept by a retime and advanced by a tick; the rate sets the
+    /// library's ratio.
+    #[test]
+    fn retime_keeps_global_lfo_phases_and_rate_ratio() {
+        let mut s = default_snapshot();
+        s[0] = 0x24; // record 0: flags |= 0x20 (a global LFO)
+        let mut st = Settings::default();
+        st.build(&s, 96, 120.0);
+        assert!(st.has_global);
+        let inc = st.recs[0].lfo_inc;
+        st.recs[0].global_phase = 12345;
+        st.advance_global();
+        assert_eq!(st.recs[0].global_phase, 12345u32.wrapping_add(inc));
+        st.recs[0].global_phase = 777;
+        st.retime(&s, 96, 140.0);
+        assert_eq!(st.recs[0].global_phase, 777);
+        st.set_rate(48000.0);
+        assert!((st.rate_ratio - 44100.0 / 48000.0).abs() < 1e-6);
+        assert!((st.ramp_limit - (44100.0 / 48000.0 * 0.001) as f32).abs() < 1e-12);
+    }
+
+    // ------------------------------------------------------------------ filter design (C++ formulas)
+
+    fn cpp_ln51f() -> f32 {
+        51.0f64.ln() as f32
+    }
+    fn cpp_ln51r() -> f32 {
+        (51.0f64.ln() * 80.0 / 128.0) as f32
+    }
+
+    /// `coefBiquad` of `src/core/FlVoiceProcessor.h`, transcribed.
+    fn cpp_coef_biquad(kind: i32, x: f32, y: f32, r: f32) -> (f32, f32, [f32; 5]) {
+        let fc = ((((x * cpp_ln51f()) as f64).exp() - 1.0) * 0.0596f32 as f64 + 0.02) * r as f64;
+        let mut fc = fc as f32;
+        let lo = r * 0.02;
+        if lo > fc {
+            fc = lo;
+        } else if fc > 3.0 {
+            fc = 3.0;
+        }
+        let fq = if 0.0 < y {
+            let y = y.min(1.0);
+            ((((y * cpp_ln51r()) as f64).exp() - 1.0) * 0.4f32 as f64 + 0.1) as f32
+        } else {
+            0.1
+        };
+        let s = (fc as f64).sin() as f32;
+        let co = (fc as f64).cos() as f32;
+        let alpha = (s / (fq * 2.0)) as f64;
+        let cs = co as f64;
+        let d = 1.0 / (alpha + 1.0);
+        let a1 = (d * cs * -2.0) as f32;
+        let a2 = (d * (1.0 - alpha)) as f32;
+        let (b0, b1, b2);
+        if kind == 1 {
+            b1 = (d * (1.0 - cs)) as f32;
+            b0 = b1 * 0.5;
+            b2 = b0;
+        } else if kind == 2 {
+            b1 = 0.0;
+            b0 = (d * alpha) as f32;
+            b2 = (d * -alpha) as f32;
+        } else if kind == 3 {
+            b1 = (d * -(cs + 1.0)) as f32;
+            b0 = -b1 * 0.5;
+            b2 = b0;
+        } else {
+            b1 = a1;
+            b0 = d as f32;
+            b2 = d as f32;
+        }
+        (fc, fq, [b0, b1, b2, a1, a2])
+    }
+
+    #[test]
+    fn coef_biquad_matches_the_cpp() {
+        for kind in 1..=4 {
+            for x in [-1.0f32, 0.0, 0.25, 0.5, 1.0, 2.0] {
+                for y in [-1.0f32, 0.0, 0.3, 0.7, 1.0, 3.0] {
+                    for r in [1.0f32, 44100.0 / 48000.0, 0.5] {
+                        let (efc, efq, eb) = cpp_coef_biquad(kind, x, y, r);
+                        let (mut fc, mut fq) = (0.0f32, 0.0f32);
+                        let mut b = [0.0f32; 5];
+                        coef_biquad(kind, x, y, &mut fc, &mut fq, &mut b, r);
+                        assert_eq!((fc, fq, b), (efc, efq, eb), "kind {kind} x {x} y {y} r {r}");
+                        assert!((r * 0.02..=3.0).contains(&fc));
+                        assert!((0.1..=4.4).contains(&fq));
+                    }
+                }
+            }
+        }
+        // the four kinds' DC / Nyquist gains, from the difference equation
+        let gain = |b: &[f32; 5], z: f64| {
+            let (b0, b1, b2, a1, a2) = (b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64, b[4] as f64);
+            ((b0 + b1 * z + b2 * z * z) / (1.0 + a1 * z + a2 * z * z)).abs()
+        };
+        let mut fc = 0.0;
+        let mut fq = 0.0;
+        let mut lp = [0.0f32; 5];
+        coef_biquad(1, 0.5, 0.3, &mut fc, &mut fq, &mut lp, 1.0);
+        let mut hp = [0.0f32; 5];
+        coef_biquad(3, 0.5, 0.3, &mut fc, &mut fq, &mut hp, 1.0);
+        assert!((gain(&lp, 1.0) - 1.0).abs() < 0.05 && gain(&lp, -1.0) < 0.05);
+        assert!(gain(&hp, 1.0) < 0.05 && (gain(&hp, -1.0) - 1.0).abs() < 0.05);
+    }
+
+    /// `coefSvf` of `src/core/FlVoiceProcessor.h`, transcribed.
+    fn cpp_coef_svf(x: f32, y: f32, r: f32) -> (f32, f32) {
+        let c = if !(0.0 < x) {
+            0.0
+        } else {
+            let c = (((x as f64) * 26.0f64.ln()).exp() - 1.0) as f32 * 0.04 * r;
+            if !(1.0 > c) {
+                1.0
+            } else {
+                c
+            }
+        };
+        let q = if !(0.0 < y) {
+            1.0
+        } else if !(y < 1.0) {
+            0.2
+        } else {
+            1.0 - y * 0.8
+        };
+        (c, q)
+    }
+
+    #[test]
+    fn coef_svf_matches_the_cpp() {
+        for x in [-1.0f32, 0.0, 0.1, 0.5, 0.9, 1.0, 2.0] {
+            for y in [-1.0f32, 0.0, 0.25, 0.5, 0.99, 1.0, 2.0] {
+                for r in [1.0f32, 44100.0 / 48000.0] {
+                    let (ec, eq) = cpp_coef_svf(x, y, r);
+                    let (mut c, mut q) = (0.0f32, 0.0f32);
+                    coef_svf(x, y, &mut c, &mut q, r);
+                    assert_eq!((c, q), (ec, eq), "x {x} y {y} r {r}");
+                    assert!((0.0..=1.0).contains(&c));
+                    assert!((0.2..=1.0).contains(&q));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_biquad_is_direct_form_i() {
+        let n = 64;
+        let (mut fc, mut fq) = (0.0f32, 0.0f32);
+        let mut b = [0.0f32; 5];
+        coef_biquad(1, 0.5, 0.3, &mut fc, &mut fq, &mut b, 1.0);
+        let mut x = vec![0.0f32; 2 * n];
+        x[0] = 1.0; // left impulse
+        x[1] = 0.0; // right silent
+        for i in 1..n {
+            x[2 * i + 1] = 0.5;
+        }
+        let mut y = vec![0.0f32; 2 * n];
+        let mut st = [0.0f32; 16];
+        render_biquad(&mut st, &b, &x, &mut y, n);
+        // the same difference equation, read straight from the C++
+        let mut st2 = [0.0f32; 16];
+        for i in 0..n {
+            for ch in 0..2 {
+                let x2 = st2[2 + ch] as f64;
+                let x1 = st2[ch] as f64;
+                st2[2 + ch] = st2[ch];
+                let mut acc = x1 * b[1] as f64 + x2 * b[2] as f64;
+                let y2 = st2[6 + ch] as f64;
+                let y1 = st2[4 + ch] as f64;
+                st2[6 + ch] = st2[4 + ch];
+                acc -= y1 * b[3] as f64;
+                acc -= y2 * b[4] as f64;
+                let inp = x[2 * i + ch];
+                st2[ch] = inp;
+                let out = (acc + inp as f64 * b[0] as f64) as f32;
+                st2[4 + ch] = out;
+                assert_eq!(y[2 * i + ch], out, "sample {i} channel {ch}");
+            }
+        }
+        // the analytic impulse response: b0, b1 − a1·b0, b2 − a1·y1 − a2·y0
+        let (b0, b1, b2, a1, a2) = (b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64, b[4] as f64);
+        let y0 = b0;
+        let y1 = b1 - a1 * y0;
+        let y2 = b2 - a1 * y1 - a2 * y0;
+        assert!((y[0] as f64 - y0).abs() < 1e-7);
+        assert!((y[2] as f64 - y1).abs() < 1e-7);
+        assert!((y[4] as f64 - y2).abs() < 1e-7);
+    }
+
+    #[test]
+    fn render_svf_matches_its_recurrence() {
+        let n = 256;
+        let (fc, fq) = (0.2f32, 0.5f32);
+        let x: Vec<f32> = (0..2 * n)
+            .map(|i| 0.4 * ((i / 2) as f32 * 0.05).sin() + if i % 2 == 0 { 0.1 } else { 0.0 })
+            .collect();
+        let mut y = vec![0.0f32; 2 * n];
+        let mut st = [0.0f32; 16];
+        render_svf(&mut st, fc, fq, &x, &mut y, n);
+        // the C++ recurrence
+        let (f, q) = (fc as f64, fq as f64);
+        let (mut low_l, mut low_r) = (0.0f64, 0.0f64);
+        let (mut bl, mut br) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            low_l += bl * f;
+            bl += (-(bl * q + low_l) + x[2 * i] as f64) * f;
+            low_r += br * f;
+            br += (-(br * q + low_r) + x[2 * i + 1] as f64) * f;
+            assert_eq!(y[2 * i], low_l as f32, "sample {i} left");
+            assert_eq!(y[2 * i + 1], low_r as f32, "sample {i} right");
+        }
+        // a constant input settles at the input (the low-pass's unit DC gain)
+        let mut flat = vec![0.0f32; 2 * 8000];
+        for v in &mut flat {
+            *v = 1.0;
+        }
+        let mut out = vec![0.0f32; 2 * 8000];
+        let mut st = [0.0f32; 16];
+        render_svf(&mut st, 0.1, 0.7, &flat, &mut out, 8000);
+        assert!((out[2 * 7999] - 1.0).abs() < 1e-3, "settled at {}", out[2 * 7999]);
+    }
 }

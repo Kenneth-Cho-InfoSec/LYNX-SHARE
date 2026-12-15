@@ -517,4 +517,65 @@ mod tests {
         assert!(delay[3].checked); // No delay is "checked" when there is one
         assert_eq!(pm[6].label, "Locate ffmpeg...");
     }
+
+    #[test]
+    fn the_thumbnail_geometry_clamps_and_times() {
+        let base = Info { duration: 100.0, fps: 25.0, width: 1920, height: 1080, has_video: true, has_audio: false };
+        // a very narrow picture: the 24 px floor (even); a very wide one: the 128 px ceiling
+        assert_eq!(thumb_layout(&Info { width: 100, height: 1000, ..base }).unwrap().w, 24);
+        assert_eq!(thumb_layout(&Info { width: 10000, height: 100, ..base }).unwrap().w, 128);
+        // a short video: at least 0.5 s between thumbnails, one thumbnail
+        let short = thumb_layout(&Info { duration: 0.1, ..base }).unwrap();
+        assert_eq!((short.interval, short.count), (0.5, 1));
+        // a long one: 300 thumbnails
+        let long = thumb_layout(&Info { duration: 30000.0, ..base }).unwrap();
+        assert_eq!((long.interval, long.count), (100.0, 300));
+        // nothing to make
+        assert!(thumb_layout(&Info { duration: 0.0, ..base }).is_none());
+        assert!(thumb_layout(&Info { width: 0, ..base }).is_none());
+        // the index is clamped to the strip, and a boundary goes to the later thumbnail
+        assert_eq!(thumb_index(300, 1.0, -1.0), Some(0));
+        assert_eq!(thumb_index(300, 1.0, 1.0), Some(1));
+        assert_eq!(thumb_index(300, 1.0, 299.9), Some(299));
+        // nothing decoded yet
+        assert_eq!(nearest_ready(&[false, false], 0), None);
+    }
+
+    #[test]
+    fn the_overlay_edges() {
+        // a narrow picture: the streamer is at least 6 px
+        let narrow = Rect { x: 0, y: 0, w: 100, h: 100 };
+        assert_eq!(overlay_geometry(narrow, Some(0.0), false, false, false, "", "", false).streamer, Some(Rect { x: 0, y: 0, w: 6, h: 100 }));
+        assert_eq!(overlay_geometry(narrow, Some(1.0), false, false, false, "", "", false).streamer, Some(Rect { x: 94, y: 0, w: 6, h: 100 }));
+        // the font is clamped between 12 and 30
+        let tall = Rect { x: 0, y: 0, w: 200, h: 1000 };
+        let card = overlay_geometry(tall, None, false, true, false, "Hi", "", false).cue_card.unwrap();
+        assert_eq!(card.font_size, 30.0);
+        assert_eq!(card.band, Rect { x: 8, y: 750 + 8, w: 200 - 16, h: 250 - 16 });
+        // primed is dim, and the dot needs both recording and the in line
+        assert!(!overlay_geometry(narrow, None, false, false, true, "Hi", "", false).cue_card.unwrap().bright);
+        assert!(overlay_geometry(narrow, None, false, false, true, "Hi", "", true).record_dot.is_none());
+        assert!(overlay_geometry(narrow, None, false, true, false, "Hi", "", true).record_dot.is_some());
+        // the character is uppercased and prefixed only when there is one
+        assert_eq!(overlay_geometry(narrow, None, false, true, false, "Hi", "", false).cue_card.unwrap().text, "Hi");
+        assert_eq!(overlay_geometry(narrow, None, false, true, false, "Hi", "ana", false).cue_card.unwrap().text, "ANA: Hi");
+    }
+
+    #[test]
+    fn the_picture_fit_and_decoder_size_edges() {
+        // an odd leftover is split by integer division
+        let odd = Rect { x: 5, y: 7, w: 401, h: 301 };
+        assert_eq!(fit_picture(2, 2, odd, true), Rect { x: 55, y: 7, w: 301, h: 301 });
+        // no image: the whole bounds; not keeping the aspect: the whole bounds
+        assert_eq!(fit_picture(0, 100, odd, true), odd);
+        assert_eq!(fit_picture(100, 0, odd, true), odd);
+        // DPI below 1 is 1; a huge DPI still stops at 1:1
+        let bounds = Rect { x: 0, y: 0, w: 400, h: 300 };
+        assert_eq!(decoder_size(100, 100, bounds, 0.5), Some((100, 100)));
+        assert_eq!(decoder_size(100, 100, bounds, 100.0), Some((100, 100)));
+        assert_eq!(decoder_size(100, 100, Rect { w: 0, ..bounds }, 1.0), None);
+        // a delay with no video is still shown
+        let no_video = Info::default();
+        assert!(status_line(&no_video, "", 2.0, 0).starts_with("  |  Delay playback by"));
+    }
 }

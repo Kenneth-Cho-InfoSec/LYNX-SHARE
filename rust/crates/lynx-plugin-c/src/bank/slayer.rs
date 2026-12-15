@@ -20,18 +20,26 @@ const PARAM_MAX: [i32; 29] = [
     65535, 3, 15, 65535, 65535, 65535, 5, 65535, 1, 1, 127,
 ];
 
-/// The parameter table of a saved Slayer state (version + the 29 integers).
+/// The parameter table of a saved Slayer state: version 0 carries 28 integers, version 1 carries 29
+/// (`parseState` in `src/core/Slayer.cpp`).
 pub fn table_of_state(state: &[u8]) -> Option<ParamTable> {
-    if state.len() < 4 + 4 * COUNT {
+    if state.len() < 4 {
         return None;
     }
     let version = i32::from_le_bytes(state[0..4].try_into().ok()?);
-    if version != 1 {
+    let count = match version {
+        0 => 28,
+        1 => COUNT,
+        _ => return None,
+    };
+    if state.len() < 4 + 4 * count {
         return None;
     }
-    Some(ParamTable::from_pairs((0..COUNT).map(|i| {
-        (i as i32, i32::from_le_bytes(state[4 + 4 * i..4 + 4 * i + 4].try_into().unwrap()) as f32)
-    })))
+    let mut p = [0i32; COUNT];
+    for (i, slot) in p.iter_mut().enumerate().take(count) {
+        *slot = i32::from_le_bytes(state[4 + 4 * i..4 + 4 * i + 4].try_into().unwrap());
+    }
+    Some(ParamTable::from_pairs(p.iter().copied().enumerate().map(|(i, v)| (i as i32, v as f32))))
 }
 
 fn make(name: &str, category: &str, values: &[(Param, i32)], tags: &[&str]) -> BankPreset {
@@ -136,5 +144,60 @@ mod tests {
         assert!(lynx_platform::lynx_banks::has_bank(InstrumentKind::Slayer));
         let default = lynx_platform::lynx_banks::default_channel(InstrumentKind::Slayer, "FL Slayer").unwrap();
         assert_eq!(default.instrument, InstrumentKind::Slayer);
+    }
+
+    fn state_of(version: i32, values: &[i32]) -> Vec<u8> {
+        let mut state = version.to_le_bytes().to_vec();
+        for v in values {
+            state.extend_from_slice(&v.to_le_bytes());
+        }
+        state
+    }
+
+    #[test]
+    fn state_reader_follows_the_cpp_parse_state() {
+        let v1: Vec<i32> = (0..29).collect();
+        let read = table_of_state(&state_of(1, &v1)).unwrap();
+        assert_eq!(read.len(), 29);
+        assert_eq!(read.get(28), Some(28.0));
+
+        // version 0 is 28 integers; the 29th parameter is the C++ reader's zero fill
+        let read = table_of_state(&state_of(0, &v1[..28])).unwrap();
+        assert_eq!(read.len(), 29);
+        assert_eq!(read.get(27), Some(27.0));
+        assert_eq!(read.get(28), Some(0.0));
+
+        assert!(table_of_state(&[]).is_none());
+        assert!(table_of_state(&state_of(2, &v1)).is_none());
+        assert!(table_of_state(&state_of(-1, &v1)).is_none());
+        assert!(table_of_state(&state_of(0, &v1[..27])).is_none());
+        assert!(table_of_state(&state_of(1, &v1[..28])).is_none());
+    }
+
+    #[test]
+    fn preset_values_clamp_to_the_front_end_maxima() {
+        // the C++ make clamps every value to slayerParamMax: strings 6, damp 65535, wheel 127
+        let preset = make("Clamped", "Clean", &[(Param::Strings, 99), (Param::Damp, 70000), (Param::Wheel, 200)], &[]);
+        assert_eq!(preset.params.get(Param::Strings as i32), Some(6.0));
+        assert_eq!(preset.params.get(Param::Damp as i32), Some(65535.0));
+        assert_eq!(preset.params.get(Param::Wheel as i32), Some(127.0));
+
+        let mut channel = ChannelDef { instrument: InstrumentKind::Slayer, ..ChannelDef::default() };
+        preset.apply(&mut channel);
+        assert_eq!(table_of_state(channel.plugin_state.vec()).unwrap(), preset.params);
+
+        // negative values clamp to 0
+        let preset = make("Floor", "Clean", &[(Param::Drive, -1)], &[]);
+        assert_eq!(preset.params.get(Param::Drive as i32), Some(0.0));
+    }
+
+    #[test]
+    fn every_preset_stays_inside_the_maxima() {
+        for preset in bank() {
+            for i in 0..COUNT {
+                let v = preset.params.get(i as i32).unwrap();
+                assert!((0.0..=PARAM_MAX[i] as f32).contains(&v), "{} parameter {i}", preset.name);
+            }
+        }
     }
 }

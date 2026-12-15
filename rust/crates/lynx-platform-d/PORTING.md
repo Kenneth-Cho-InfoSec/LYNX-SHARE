@@ -81,7 +81,7 @@ the `enabled` switch — `core/OsPaste.h`, already ported there), `paths::test_m
 
 ## Tests
 
-`cargo test -p lynx-platform-d` — 17 tests: green.
+`cargo test -p lynx-platform-d` — 20 tests: green.
 
 - `os_clipboard_files`: HDROP self-test + decode edges (short/header-only/out-of-range `pFiles`, wide
   beyond ASCII, unterminated last name, odd `pFiles` offset, lone surrogate, one-byte wide list); `existing_only`; the text fallback incl. all-or-nothing, the

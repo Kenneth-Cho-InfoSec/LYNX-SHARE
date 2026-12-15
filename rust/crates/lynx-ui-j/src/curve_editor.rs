@@ -770,6 +770,141 @@ mod tests {
     }
 
     #[test]
+    fn the_played_modes_and_shape_edges() {
+        let a = Area::new(1.0, 2.0, 3.0, 4.0);
+        assert_eq!(a.bottom(), 6.0);
+        // only FL's single curve and single curve 2 are played
+        for mode in 0..=12 {
+            assert_eq!(curve_type_supported(mode), mode == 0 || mode == 7, "{mode}");
+        }
+        // the mode block: none for the first point, else the played modes in FL's order, the point's ticked
+        let mut p = CurvePoint::new(0.5, 0.5);
+        p.mode = 7;
+        assert!(point_menu_modes(&p, -1).is_empty() && point_menu_modes(&p, 0).is_empty());
+        assert_eq!(point_menu_modes(&p, 1), vec![("Single curve", 0, false), ("Single curve 2", 7, true)]);
+        assert_eq!(point_menu_modes(&CurvePoint::new(0.5, 0.5), 2), vec![("Single curve", 0, true), ("Single curve 2", 7, false)]);
+        // the sampled shape: n + 1 points, empty for no points or n < 1
+        let pts = points();
+        assert!(curve_shape(&pts, 0).is_empty());
+        assert!(curve_shape(&pts, -1).is_empty());
+        assert_eq!(curve_shape(&pts, 1).len(), 2);
+        assert!(curve_shape(&[], 8).is_empty());
+        // the first point ends no segment, so its mode does not matter; a later unplayed mode empties the shape
+        let mut first_unplayed = pts.clone();
+        first_unplayed[0].mode = flcurve::HOLD;
+        assert!(!curve_shape(&first_unplayed, 8).is_empty());
+        let mut later_unplayed = pts.clone();
+        later_unplayed[2].mode = flcurve::HOLD;
+        assert!(curve_shape(&later_unplayed, 8).is_empty());
+    }
+
+    #[test]
+    fn hit_test_boundaries_are_inclusive() {
+        let a = Area::new(0.0, 0.0, 100.0, 100.0);
+        let pts = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(1.0, 1.0)];
+        let at = position(a, 0.5, 0.5);
+        let p1 = position(a, 1.0, 1.0);
+        // the C++ uses <= for both the point radius and the handle distance
+        assert_eq!(point_at(a, &pts, (p1.0 + 7.0, p1.1), 7.0), 1);
+        assert_eq!(point_at(a, &pts, (p1.0 + 7.1, p1.1), 7.0), -1);
+        // equal distances: the later point wins
+        let dup = vec![CurvePoint::new(0.5, 0.5), CurvePoint::new(0.5, 0.5)];
+        assert_eq!(point_at(a, &dup, at, 7.0), 1);
+        let h = handle_position(a, &pts, 1).unwrap();
+        assert_eq!(handle_at(a, &pts, (h.0 + 6.0, h.1)), 1);
+        assert_eq!(handle_at(a, &pts, (h.0 + 6.1, h.1)), -1);
+        // a segment narrower than 14 px has no handle
+        let narrow = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.139, 1.0)];
+        assert!(handle_position(a, &narrow, 1).is_none());
+        let wide = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(0.15, 1.0)];
+        assert!(handle_position(a, &wide, 1).is_some());
+    }
+
+    #[test]
+    fn points_stay_sorted_and_clamped_when_added() {
+        let mut p = points();
+        assert_eq!(add_point(&mut p, -1.0, 2.0, -3.0, 5), 1);
+        assert_eq!(p[1], CurvePoint { x: 0.0, y: 1.0, tension: -1.0, mode: 5 });
+        // an equal x goes after the existing ones, before the next larger x
+        let mut p = points();
+        assert_eq!(add_point(&mut p, 0.5, 0.2, 0.0, 0), 2);
+        assert_eq!(p.iter().map(|q| q.x).collect::<Vec<_>>(), vec![0.0, 0.5, 0.5, 1.0]);
+        // past the end clamps to the last endpoint and inserts before it
+        assert_eq!(add_point(&mut p, 2.0, 0.5, 0.0, 0), 3);
+        assert_eq!((p[3].x, p[4].x), (1.0, 1.0));
+    }
+
+    #[test]
+    fn hover_and_copied_value_edges() {
+        let a = Area::new(0.0, 0.0, 400.0, 200.0);
+        let pts = points();
+        let mut g = Gesture::default();
+        assert!(!g.clear_hover()); // nothing lit
+        assert_eq!(g.mouse_move(a, &pts, position(a, 0.5, 0.5)), (true, HoverCursor::DraggingHand));
+        assert_eq!(g.hover_point, 1);
+        assert!(g.clear_hover());
+        assert!(!g.clear_hover());
+        // the sentinel -1 refuses; 0 is a real copied value
+        let mut moved = pts.clone();
+        assert!(!g.paste_value(&mut moved, 1));
+        g.copy_value(&pts, 1);
+        assert_eq!(g.copied_value, 0.5);
+        assert!(g.paste_value(&mut moved, 1) && moved[1].y == 0.5);
+        let mut zero = pts.clone();
+        zero[1].y = 0.0;
+        g.copy_value(&zero, 1);
+        assert_eq!(g.copied_value, 0.0);
+        assert!(g.paste_value(&mut moved, 1) && moved[1].y == 0.0);
+        // an out-of-range point copies nothing
+        g.copy_value(&pts, 9);
+        assert_eq!(g.copied_value, 0.0);
+        assert!(!g.paste_value(&mut moved, 9));
+    }
+
+    #[test]
+    fn add_point_sticks_only_under_8_px() {
+        let a = Area::new(0.0, 0.0, 100.0, 100.0);
+        let fresh = || vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(1.0, 1.0)];
+        // x = 0.5, the curve is at y = 0.5 (y px 50)
+        let mut pts = fresh();
+        add_point_at(a, &mut pts, (50.0, 58.0), false, 0.0).unwrap();
+        assert!((pts[1].y - 0.42).abs() < 1e-6, "exactly 8 px does not stick");
+        let mut pts = fresh();
+        add_point_at(a, &mut pts, (50.0, 57.9), false, 0.0).unwrap();
+        assert!((pts[1].y - 0.5).abs() < 1e-6, "just under 8 px sticks");
+        // Shift sticks at any distance
+        let mut pts = fresh();
+        add_point_at(a, &mut pts, (50.0, 58.0), true, 0.0).unwrap();
+        assert!((pts[1].y - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn guards_and_the_handle_menu_at_the_edges() {
+        let a = Area::new(0.0, 0.0, 400.0, 200.0);
+        let pts = points();
+        assert!(writable(&pts[..2]));
+        assert!(!writable(&[]));
+        assert_eq!((band_for_page(i32::MIN), band_for_page(i32::MAX)), (0, 3));
+        assert!(is_maximus_curve(Some("maxcurve")));
+        assert!(!is_maximus_curve(Some("MaxCurve")));
+        // Paste is gated on the sentinel -1; 0 is a real copied value
+        assert!(point_menu(&pts, 1, 0.0).unwrap().can_paste);
+        assert!(!point_menu(&pts, 1, -1.0).unwrap().can_paste);
+        assert!(point_menu(&pts, 0, 0.0).unwrap().modes.is_empty());
+
+        // right-click on a tension handle: FL's default tension also clears the remembered one
+        let mut pts = points();
+        pts[1].tension = 0.5;
+        let mut g = Gesture { last_tension: 0.5, ..Default::default() };
+        let h = handle_position(a, &pts, 1).unwrap();
+        assert_eq!(g.mouse_down(a, &mut pts, h, Mods { popup: true, ..Default::default() }), DownAction::DefaultTension(1));
+        assert_eq!((pts[1].tension, g.last_tension), (0.0, 0.0));
+        // a drag after the press ended does nothing
+        g.mouse_up();
+        assert_eq!(g.mouse_drag(a, h, -10.0, false), None);
+    }
+
+    #[test]
     fn prop_gesture_sequences_keep_the_curve_sorted_and_in_range() {
         // seeded xorshift (no proptest dependency), same discipline as point_edit's property tests
         struct Rng(u64);

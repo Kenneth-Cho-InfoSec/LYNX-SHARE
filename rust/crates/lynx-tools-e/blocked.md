@@ -50,15 +50,20 @@ drumsynth render; plucked / drumpad / sakura reported unavailable). Ported elsew
 
 ## Re-checked this round
 
+- No tool became newly available: the recent engine-state ports are readers and parameter tables,
+  not render engines (`bankaudit`'s plucked / drumpad / sakura included).
 - `bassdrumrender`: unblocked by `lynx-dsp-f::bass_drum` and ported.
 - `morphinerender`, `physmodrender`: already ported.
 - `flkeysrender`: `lynx-core-d::flkeys` is only the model side; the DSP half is still missing.
 - `modrender`, `gmsrender`, `toxicrender`: ported in `lynx-tools-d`.
 - `bankaudit`: ported. Pure logic in `src/bankaudit.rs`; the binary renders fruitkick, drumaxx and
   drumsynth through their `lynx-dsp-f` `Instrument`s (lines pinned to the C++ oracle). Plucked /
-  drumpad / sakura still have no `Instrument` port and are reported unavailable.
+  drumpad / sakura still have no `Instrument` port and are reported unavailable. Re-checked: the
+  engine state that landed is model-side only (`lynx-core-d::flgenerators::sakura_params`,
+  `lynx-core-d::flsynths::drumpad_params`, `lynx-dsp-f::drum_param_ranges`); no render engine exists
+  in this crate's dependencies.
 - `drumaxxrender`, `fruitkickrender`: the render engines are in `lynx-dsp-f` and the tools are ported in `lynx-tools`.
 - `wavetravellerrender`: the engine is in `lynx-ui-k::wave_traveller`; ported here.
-- `fxfuzz`: `StateParams` is now in `lynx-pluginmodel` and the EQ helpers are in `lynx-effect-registry`; the effect factory and the state-table writer are still missing.
+- `fxfuzz`: `StateParams` is now in `lynx-pluginmodel` and the EQ helpers are in `lynx-effect-registry`; the state-controls loop (write / read / text / `acceptState`) is ported, the effect factory is still missing.
 - `jsfx_ref`: the JSFX host model is ported, but not the script interpreter the reference tool drives.
 - `loop_accuracy`: `LoopAnalysis` and `TempoDetect` exist in other crates, `KeyFollow` does not.

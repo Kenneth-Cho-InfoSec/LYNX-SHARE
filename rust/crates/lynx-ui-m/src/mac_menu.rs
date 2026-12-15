@@ -56,8 +56,9 @@ pub fn split(text: &str) -> Split {
     match text.find('\t') {
         None => Split { title: text.to_owned(), shortcut: String::new() },
         Some(tab) => Split {
-            title: text[..tab].trim_end().to_owned(),
-            shortcut: text[tab + 1..].trim_start().to_owned(),
+            // the C++ pops / erases only ' ', not every kind of whitespace
+            title: text[..tab].trim_end_matches(' ').to_owned(),
+            shortcut: text[tab + 1..].trim_start_matches(' ').to_owned(),
         },
     }
 }
@@ -88,5 +89,55 @@ mod tests {
         assert_eq!((b.title.as_str(), b.shortcut.as_str()), ("Undo", "Ctrl+Z"));
         let c = split("Pattern");
         assert_eq!((c.title.as_str(), c.shortcut.as_str()), ("Pattern", ""));
+    }
+
+    /// `clamp` maps every saved value to one of the three modes, and a mode is already clamped.
+    #[test]
+    fn issue322_every_saved_value_has_one_mode() {
+        for v in (-5..=5).chain([i32::MIN, i32::MAX]) {
+            let m = clamp(v);
+            let want = match v {
+                1 => Mode::Both,
+                2 => Mode::Window,
+                _ => Mode::SystemBar,
+            };
+            assert_eq!(m, want, "{v}");
+            assert_eq!(clamp(m.value()), m);
+        }
+        assert_eq!(Mode::default(), Mode::SystemBar);
+        assert_eq!((Mode::SystemBar.value(), Mode::Both.value(), Mode::Window.value()), (0, 1, 2));
+    }
+
+    /// The two questions are the C++'s: the bar is macOS only, the row hides only on macOS with the bar alone.
+    #[test]
+    fn issue322_bar_and_row_laws() {
+        for m in [Mode::SystemBar, Mode::Both, Mode::Window] {
+            for os in [Os::Mac, Os::Windows, Os::Linux] {
+                let (bar, row) = (system_bar(m, os), window_row(m, os));
+                assert!(bar || row, "both gone: {m:?} {os:?}");
+                assert_eq!(bar, matches!(os, Os::Mac) && m != Mode::Window);
+                assert_eq!(row, !(matches!(os, Os::Mac) && m == Mode::SystemBar));
+                assert_eq!(bar && row, matches!(os, Os::Mac) && m == Mode::Both);
+            }
+        }
+    }
+
+    /// `split`: the first tab only, and exactly the spaces around it go (the C++ pops / erases `' '`).
+    #[test]
+    fn issue322_split_edges() {
+        for (text, title, shortcut) in [
+            ("", "", ""),
+            ("Pattern", "Pattern", ""),
+            ("  Pattern  ", "  Pattern  ", ""), // no tab: untouched
+            ("\tCmd", "", "Cmd"),
+            ("Cmd\t", "Cmd", ""),
+            ("A\tB\tC", "A", "B\tC"), // only the first tab splits
+            ("A  B\t  C  D", "A  B", "C  D"),
+            ("A\t\tB", "A", "\tB"), // a tab is not a space
+            ("A\n\tX", "A\n", "X"), // nor is a newline
+        ] {
+            let s = split(text);
+            assert_eq!((s.title.as_str(), s.shortcut.as_str()), (title, shortcut), "{text:?}");
+        }
     }
 }

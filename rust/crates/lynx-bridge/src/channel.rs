@@ -93,6 +93,10 @@ impl<T: Doorbells + ?Sized> Doorbells for std::sync::Arc<T> {
     fn wait_response(&self, timeout_ms: i32) -> bool {
         (**self).wait_response(timeout_ms)
     }
+
+    fn child_attached(&self) {
+        (**self).child_attached();
+    }
 }
 
 #[cfg(test)]
@@ -128,5 +132,57 @@ mod tests {
         let start = Instant::now();
         assert!(!doorbells.wait_response(10));
         assert!(start.elapsed() >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn signals_accumulate_and_the_two_sides_are_independent() {
+        // an auto-reset event / a semaphore keeps every signal until a wait takes it
+        let doorbells = FakeDoorbells::default();
+        doorbells.signal_request();
+        doorbells.signal_request();
+        doorbells.signal_response();
+        assert!(doorbells.wait_response(1)); // the response is not the request
+        assert!(!doorbells.wait_response(1));
+        assert!(doorbells.wait_request(1));
+        assert!(doorbells.wait_request(1));
+        assert!(!doorbells.wait_request(1));
+    }
+
+    #[test]
+    fn a_negative_timeout_returns_at_once() {
+        let doorbells = FakeDoorbells::default();
+        let start = Instant::now();
+        assert!(!doorbells.wait_request(-5));
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[derive(Default)]
+    struct CountingAttach(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Doorbells for CountingAttach {
+        fn signal_request(&self) {}
+        fn signal_response(&self) {}
+        fn wait_request(&self, _timeout_ms: i32) -> bool {
+            false
+        }
+        fn wait_response(&self, _timeout_ms: i32) -> bool {
+            false
+        }
+        fn child_attached(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn the_arc_handle_forwards_every_call_including_child_attached() {
+        let inner = Arc::new(CountingAttach::default());
+        let handle = Arc::clone(&inner);
+        let doorbells: &dyn Doorbells = &handle;
+        doorbells.signal_request();
+        doorbells.signal_response();
+        assert!(!doorbells.wait_request(0));
+        assert!(!doorbells.wait_response(0));
+        doorbells.child_attached(); // the default would drop this
+        assert_eq!(inner.0.load(std::sync::atomic::Ordering::Acquire), 1);
     }
 }

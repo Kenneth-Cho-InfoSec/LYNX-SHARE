@@ -1340,6 +1340,136 @@ impl Default for AuditOptions {
     }
 }
 
+/// A slot the audit can edit (the C++ `setValue`).
+pub trait EditSlot: AuditSlot {
+    /// Write a control as the editor does; false when nothing changed.
+    fn set_value(&mut self, param: i32, value: f32) -> bool;
+}
+
+/// Bring a condition to `inside` (`true`: the control is shown, `false`: its idle switch is
+/// off). Tries the owner's own options first, then eighths of the range. The C++ `satisfy`.
+pub fn satisfy(slot: &mut impl EditSlot, controls: &[Control], k: &Condition, inside: bool) {
+    if k.holds(slot.value_of(k.param)) == inside {
+        return;
+    }
+    let mut cands: Vec<f32> = controls
+        .iter()
+        .find(|o| o.param == k.param)
+        .map(|o| o.values.clone())
+        .unwrap_or_default();
+    let mut v = 0.0f32;
+    while v <= 1.0001 {
+        cands.push(v.min(1.0));
+        v += 0.125;
+    }
+    for v in cands {
+        if k.holds(v) == inside {
+            slot.set_value(k.param, v);
+            return;
+        }
+    }
+}
+
+/// The audit's render context: the slot type and how one render of it runs. The effect engine
+/// implements this (the C++ `run` and `makeEffect`).
+pub trait FxRender {
+    type Slot: EditSlot + Clone;
+    /// Render `built`'s effect instance with `played`'s settings. `after` takes over at
+    /// `o.switch_block` (a mode switched while playing).
+    fn render(
+        &mut self,
+        built: &Self::Slot,
+        played: &Self::Slot,
+        prog: &Programme,
+        o: &RunOptions,
+        after: Option<&Self::Slot>,
+    ) -> Output;
+    /// This edit makes the mixer build a new instance instead of reusing the running one
+    /// (Facet EQ's resolution).
+    fn wants_new_instance(&self, _c: &Control) -> bool {
+        false
+    }
+}
+
+/// A render with control `c` at `played`'s value (a push button: pressed while the pad plays).
+/// The C++ `variant`.
+pub fn variant<R: FxRender>(
+    r: &mut R,
+    ctx: &R::Slot,
+    played: &R::Slot,
+    c: &Control,
+    prog: &Programme,
+    o: &RunOptions,
+) -> Output {
+    if r.wants_new_instance(c) && !c.state {
+        return r.render(played, played, prog, o, None);
+    }
+    if !c.momentary {
+        return r.render(ctx, played, prog, o, None);
+    }
+    let mut o = o.clone();
+    o.switch_block = prog.pad_middle() / BLOCK_SIZE as i32;
+    r.render(ctx, ctx, prog, &o, Some(played))
+}
+
+/// The best change of control `c` over its values, from context `ctx`. The C++ `bestMove`.
+pub fn best_move<R: FxRender>(
+    r: &mut R,
+    ctx: &R::Slot,
+    c: &Control,
+    prog: &Programme,
+    o: &RunOptions,
+    thr: f64,
+    quick: bool,
+    mut record: Option<&mut Vec<Change>>,
+) -> f64 {
+    let base = r.render(ctx, ctx, prog, o, None);
+    let mut best = -300.0f64;
+    let current = ctx.value_of(c.param);
+    for v in values_to_test(c, current, quick) {
+        let mut played = ctx.clone();
+        if !played.set_value(c.param, v) {
+            continue; // (a state control that can't be edited)
+        }
+        let out = variant(r, ctx, &played, c, prog, o);
+        let ch = measure(&out, &base, v, ctx.text_of(c.param, v));
+        best = best.max(move_of(&ch));
+        match &mut record {
+            Some(rec) => rec.push(ch),
+            None if best > thr => break,
+            None => {}
+        }
+    }
+    best
+}
+
+/// The "click" finding of switching a choice while the pad plays. `sw` is the switched render,
+/// `cbase` / `out` the two modes' own renders, `at` the switch's frame. The C++ audit's check.
+pub fn click_finding(
+    c: &Control,
+    text: &str,
+    cbase: &Output,
+    out: &Output,
+    sw: &Output,
+    at: i32,
+) -> Option<Finding> {
+    if c.r#type == Type::Continuous || c.stepped || c.momentary || c.state || !out.finite {
+        return None;
+    }
+    let jump = max_step(sw, at - 64, at + 512);
+    let own = max_step(cbase, at - 2048, at + 2048).max(max_step(out, at - 2048, at + 2048));
+    if jump > 0.05 && jump > 3.0 * own {
+        return Some(Finding {
+            control: c.name.clone(),
+            text: text.to_string(),
+            what: "click",
+            value: 20.0 * (jump / own.max(1e-9)).log10(),
+        });
+    }
+    None
+}
+
+
 fn check_output(
     rep: &mut KindReport,
     o: &Output,

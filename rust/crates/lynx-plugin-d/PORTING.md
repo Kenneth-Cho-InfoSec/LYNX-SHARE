@@ -35,6 +35,7 @@ factory parameter tables, and the plugin scan / Plugin-database logic. Depends o
 | `bank_slayer.rs` | `core/SlayerBank.cpp` | All 18 presets, the 29-parameter table with its per-parameter maxima (`slayerParamMax` in `core/Slayer.cpp`) and the version-1 state writer (int version + 29 clamped ints, `modelParams = {0}`, own sample path when empty). |
 | `ara_host.rs` | `engine/AraHost.{h,cpp}` host logic | `AraHost` over an `AraBackend` trait (the ARA SDK / JUCE objects): one document per ARA plugin, one bound instance per ARA channel, `sync` (create / keep / reset on a new sample / restore the song's archive once / place regions / bind / remove what went), `ara_plugins` (filter + natural sort), `is_ara`, `is_ara_channel` / `any_ara_channel`, archives, counts and editor selection. Tests use a fake backend. |
 | `plugin_presets.rs` | `core/PluginPresets.{h,cpp}` | Hosted plugins' presets: the `.lynxpreset` text (`to_text` / `from_text`, base64 state), the safe folder name, VST2 `.fxp` / `.fxb` (`parse_fx` / `write_fx`, parameter and chunk programs / banks), `four_cc`, and the preset-load audition constants + `audition_plays`. Tests are `tests/PluginPresets162Tests.inc` and `tests/Audition190aoTests.inc`. |
+| `effect_presets.rs` | `core/EffectPresets.cpp` (the pure part) | The text table parser (`[engine]`, `folder`, `keep`, comments, values, `{control} = raw`), the editor text → normalised value matching (`#0.25`, an option's exact text, the nearest shown number within the C++ tolerance), parameter lookup by folded name, and `apply` over a caller parameter block with the kept parameters. The factory data and effect state application stay outside. |
 | `hot_swap.rs` | `core/HotSwap.h` | The running-instance target of an effect or channel, `exists`, `plays_sample`, the candidate by file extension, the layout rule for the default key, the Browser `Session` (begin / retarget / loaded / end / still-valid after Undo), and the swaps (`swapEffect`, `swapEffectPreset`, `presetLoadedInto`, `swapInstrument`, `swapSample`) over the caller-passed song. Tests are the matching parts of `tests/LiveBrowser190ceTests.inc`. |
 | `generator_smart_disable.rs` | `core/GeneratorSmartDisable.h` | The generator smart-disable counter: the 4 s hold from the sample rate, the -96 dB silence test (a NaN counts as sound), `asleep`, `rendered` (an event or an audible block resets it) and `wake`. Test is `tests/Perf190okTests.inc`. |
 | `pedal_hold.rs` | `core/PedalHold.h` | FL's foot pedal: sustain / sostenuto per channel (`mode_for`, `set_mode`, `note_on` / `note_off` with their held-back flags, `mode`, `clear`). Tests are `tests/Pedal187aTests.inc`. |
@@ -53,19 +54,20 @@ factory parameter tables, and the plugin scan / Plugin-database logic. Depends o
 - `RemotePlugins`: ported in `lynx-core-h::remote_plugins` and `lynx-engine-d::remote_plugins`; the other preset /
   plugin helpers (`PluginMonitor`, `PluginWarmup`, `PresetCycle`, `PresetMix`, `BankStates`, `BankTrims`,
   `SynthPresets`, `ChainPresets`) are in this crate.
-- `EffectPresets`: its factory table also builds Gross Beat's bank (`grossbeat::factoryContainer`) and the
-  Convolver rooms / state-backed FL banks (`nativeslots`, `StateParams`), which are not ported in the workspace.
-  The parameter text helpers it needs are (`lynx-effect-registry`), but the state side is not.
+- `EffectPresets`: the pure parser / value matching / `apply` are in `effect_presets.rs`; its factory
+  table also builds Gross Beat's bank (`grossbeat::factoryContainer`) and the Convolver rooms /
+  state-backed FL banks (`nativeslots`, `StateParams`), whose state side is not in this crate.
 - The ARA SDK model objects themselves (audio sources, modifications, region sequences, playback regions, the plugin
   transport): `AraBackend` is the boundary; a JUCE host implements it. The archive encode/decode is the plugin's.
 - The full `NativeData` data generators: the engine crates generate their own data.
 
 ## Testing
 
-`cargo test -p lynx-plugin-d` → 93 tests, all green: parameter help (every listed control described, prefix folding, the mode summary), hosted plugin presets (`.lynxpreset` text round trip, folder names, VST2 `.fxp` / `.fxb` programs and banks, damaged files, the audition note) and the foot pedal (CC 64 / 66, sustain, sostenuto, the setting), scan policy (limits, child watch, formats, LV2 stamp), Flatpak
+`cargo test -p lynx-plugin-d` → 98 tests, all green: parameter help (every listed control described, prefix folding, the mode summary), hosted plugin presets (`.lynxpreset` text round trip, folder names, VST2 `.fxp` / `.fxb` programs and banks, damaged files, the audition note) and the foot pedal (CC 64 / 66, sustain, sostenuto, the setting), scan policy (limits, child watch, formats, LV2 stamp), Flatpak
 folders, auto-scan rules, plugin folders (clean / round trip / menu tree / root items / FL import), the Plugin database
 folder (safe names, entry round trip, first-run migration, re-reading the tree, entry / group lookup), generator smart
 disable (the 4 s hold, silence, events and wake), hot-swap links and swaps (targets, candidates, the
-Browser session following Undo, device / preset / instrument / sample replacement), the native-data
+Browser session following Undo, device / preset / instrument / sample replacement), the effect preset
+table (parsing, editor text matching, applying with kept parameters, user preset text), the native-data
 paths, the bank factories' state writers (MiniSynth, BassDrum, Slayer), and the ARA host sync (documents / instances, a second sync, a changed
 sample, archive restore once, a missing plugin, a channel without a sample, editor selection and reset).

@@ -848,4 +848,122 @@ mod tests {
         assert_eq!(build.channel_verdicts, vec![PluginReuse::Create]);
         assert_eq!(build.slot_verdicts, vec![vec![PluginReuse::Create]]);
     }
+
+    #[test]
+    fn instance_matching_handles_duplicate_tags_and_a_zero_usable_count() {
+        // two old items with one tag: only the first new one is that item, the second is new
+        let before = [Item(10), Item(10)];
+        let now = [Item(10), Item(10)];
+        assert_eq!(match_by_instance(&now, Some(&before), 2), vec![0, -1]);
+        // nothing usable: every item is new, even with a previous build
+        assert_eq!(match_by_instance(&now, Some(&before), 0), vec![-1, -1]);
+        // a shorter new list still finds its old items by tag
+        let before = [Item(10), Item(11)];
+        assert_eq!(match_by_instance(&[Item(11)], Some(&before), 2), vec![1]);
+        // an old tag that is gone lets its position be reused; one still present does not
+        assert_eq!(match_by_instance(&[Item(20)], Some(&[Item(10)]), 1), vec![0]);
+        assert_eq!(match_by_instance(&[Item(20), Item(10)], Some(&[Item(10)]), 1), vec![-1, 0]);
+    }
+
+    #[test]
+    fn processing_options_are_the_creation_options_only() {
+        // the plugin id, saved state and name are compared by the caller (sameHostedPlugin / the id check)
+        let a = plugin();
+        let mut b = a.clone();
+        b.id = "VST-Other".to_owned();
+        b.state = "saved".into();
+        b.name = "renamed".to_owned();
+        b.threaded = false;
+        b.latency_override_ms = 5.0;
+        assert!(same_plugin_processing(&a, &b));
+        // each creation option is compared both ways
+        let mut c = a.clone();
+        c.fixed_buffers = true;
+        assert!(!same_plugin_processing(&a, &c));
+        assert!(!same_plugin_processing(&c, &a));
+    }
+
+    #[test]
+    fn a_slot_decides_keep_or_create_like_a_channel() {
+        let previous = EffectSlot::default();
+        let mut now = previous.clone();
+        now.instance.renew();
+        // another instance with the same saved state: kept
+        assert_eq!(slot_plugin_reuse(&previous, &now, 48000.0, 48000.0, |_| false), PluginReuse::Keep);
+        // another plugin id, a processing change or a forced rebuild: created
+        let mut other = now.clone();
+        other.plugin.id = "VST-Other".to_owned();
+        assert_eq!(slot_plugin_reuse(&previous, &other, 48000.0, 48000.0, |_| false), PluginReuse::Create);
+        let mut processing = now.clone();
+        processing.plugin.fixed_buffers = true;
+        assert_eq!(slot_plugin_reuse(&previous, &processing, 48000.0, 48000.0, |_| false), PluginReuse::Create);
+        assert_eq!(slot_plugin_reuse(&previous, &now, 48000.0, 48000.0, |_| true), PluginReuse::Create);
+        // another instance with other saved settings: created
+        let mut changed = now.clone();
+        changed.plugin.state = "other".into();
+        assert_eq!(slot_plugin_reuse(&previous, &changed, 48000.0, 48000.0, |_| false), PluginReuse::Create);
+
+        // a channel: a same-tag item with another plugin id is still created (the id is checked first)
+        let mut channel = ChannelDef::default();
+        let mut now = channel.clone();
+        now.plugin.id = "VST-Other".to_owned();
+        assert_eq!(channel_plugin_reuse(&channel, &now, 48000.0, 48000.0, |_| false), PluginReuse::Create);
+        now.plugin.id = channel.plugin.id.clone();
+        now.plugin.mpe = true;
+        assert_eq!(channel_plugin_reuse(&channel, &now, 48000.0, 48000.0, |_| false), PluginReuse::Create);
+        // another instance with the same settings: kept
+        let mut now = channel.clone();
+        now.instance.renew();
+        assert_eq!(channel_plugin_reuse(&channel, &now, 48000.0, 48000.0, |_| false), PluginReuse::Keep);
+    }
+
+    #[test]
+    fn forgetting_a_hosted_plugin_twice_keeps_the_placeholder() {
+        let mut channel = ChannelDef { instrument: InstrumentKind::Plugin, ..ChannelDef::default() };
+        assert!(forget_hosted_plugin_channel(&mut channel));
+        assert_eq!(channel.plugin.id, FORGOTTEN_PLUGIN_ID);
+        assert!(forget_hosted_plugin_channel(&mut channel));
+        assert_eq!(channel.plugin.id, FORGOTTEN_PLUGIN_ID);
+        // the saved state and name are untouched: the reload starts from the song's state
+        channel.plugin.state = "saved".into();
+        assert!(forget_hosted_plugin_channel(&mut channel));
+        assert_eq!(channel.plugin.state, "saved");
+
+        let mut slot = EffectSlot { kind: EffectKind::Plugin, ..EffectSlot::default() };
+        assert!(forget_hosted_plugin_slot(&mut slot));
+        assert!(forget_hosted_plugin_slot(&mut slot));
+        assert_eq!(slot.plugin.id, FORGOTTEN_PLUGIN_ID);
+    }
+
+    #[test]
+    fn a_nested_effect_patcher_is_searched_like_a_generator_one() {
+        // a plugin in a Patcher inside an effect Patcher: hosted, and reached by a forced rebuild
+        let mut synth = generator(InstrumentKind::Plugin);
+        synth.channel.plugin.id = "nested".to_owned();
+        let inner = patcher_with(vec![synth]);
+        let mut effect = PatchNode::default();
+        effect.effect.kind = EffectKind::Patcher;
+        effect.effect.patcher = inner;
+        let outer = patcher_with(vec![effect]);
+        assert!(patcher_hosts_plugins(&outer));
+        assert!(patcher_rebuilds_inside(&outer, &|p| p.id == "nested"));
+        assert!(!patcher_rebuilds_inside(&outer, &|p| p.id == "other"));
+
+        // a Patcher of LYNX's own units hosts none, nested effect Patchers included
+        let mut own = PatchNode::default();
+        own.effect.kind = EffectKind::Patcher;
+        own.effect.patcher = patcher_with(vec![generator(InstrumentKind::Sampler)]);
+        assert!(!patcher_hosts_plugins(&patcher_with(vec![own])));
+    }
+
+    #[test]
+    fn a_container_branch_with_an_extra_child_is_not_the_same() {
+        let a = container(vec![EffectSlot::default()], 1.0, Vec::new());
+        let mut b = a.clone();
+        b.branches[0].chain.push(EffectSlot::default());
+        assert!(!same_container(&a, &b));
+        let mut b = a.clone();
+        b.branches[0].chain[0].title = "renamed".to_owned();
+        assert!(same_container(&a, &b));
+    }
 }

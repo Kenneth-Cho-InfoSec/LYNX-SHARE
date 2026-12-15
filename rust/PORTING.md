@@ -16,6 +16,16 @@ used as the reference oracle.
   the audio engines are bit-exact by design.
 - Track progress in `PORTING_STATUS.md` at the workspace root: `ported`, `tested`, `remaining`.
 
+## Tools (`lynx-tools-e`)
+
+- `fxfuzz` ports `tools/fxfuzz.cpp`: the registry-backed fuzzer and the `--replay` `sscanf`
+  parser (` [%d]=%f%n`). Tests cover the parser's `%d` / `%f` edges, every available effect at
+  extreme parameters and unusual sample rates, and the CLI's invalid-source, unknown-kind and
+  missing-argument paths.
+- `bankaudit` renders the ported `Instrument`s (fruitkick, drumaxx, drumsynth). Plucked, drumpad
+  and sakura stay unavailable: only their state readers and parameter tables are ported, not a
+  render engine. The per-tool backlog is `crates/lynx-tools-e/blocked.md`.
+
 ## Cryptography (`lynx-engine-d::live_crypto`)
 
 The C++ uses Monocypher. The Rust port uses the RustCrypto crates `argon2`, `blake2`,

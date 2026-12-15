@@ -111,7 +111,25 @@ against `tanh`, and the DLL audio goldens of both engines on odd host blocks
 (700/333), sample-exact. Edge tests derived from the C++ add block-size
 independence, the PSOLA/granular latency rule, and the mix-zero dry paths.
 
-`cargo test -p lynx-dsp-e`: green (109 tests). `FlVoiceBlock` adds C++-derived tests from
+`VocalPitch` adds C++-derived tests: `tests/LynxTuneTests95.inc`'s detector accuracy
+(within 1 cent on synthetic vowels at 44.1 / 48 / 96 kHz, 82 … 700 Hz; silence and noise
+unvoiced) and scale / note choice (`scales_and_note_choice_match_the_cpp`), `tests/Tune190liTests.inc`'s
+scratch-buffer determinism (fresh vs used-then-reset vs prepared at another rate), and
+`tests/TuneBreath190bbTests.inc`'s `BreathNoise` band tilt, band clamp, 8 kHz bank, input
+guards and denormal-range finiteness. `VoiceTools` adds `tests/VoiceToolsTests119.inc`'s
+Quell loud / quiet / flat-tuning laws and the Gemini impulse laws (delay, equal-power pan,
+gain, feedback decay, detune and octave ratios, direct pan rotation and Align). `VoiceShift`
+adds `tests/Parity135sTests.inc` + `tests/Vqe190dpTests.inc`'s parameter list / texts and the
+three modes' output pitches, and `tests/Trial187bTests.inc`'s level laws (tilt, drive ceiling),
+channel independence and the right channel's 1.25 ms lag. `FruityVocoder` adds
+`tests/tests.cpp`'s DLL goldens for three states (sample-exact over 4096 frames, including the
+Hold hand-over) plus the state layout and knob law, and `FlVoiceProcessor` adds
+`tests/FlmEngines190uTests.inc`'s articulator stepping (FLM vs desktop attack / hold / predelay),
+the global-LFO retime law, and direct tests of the filter-design helpers (`coef_biquad` /
+`coef_svf` against the C++ formulas, `render_biquad` / `render_svf` against their difference
+equations and gains).
+
+`cargo test -p lynx-dsp-e`: green (126 tests). `FlVoiceBlock` adds C++-derived tests from
 `tests/Issue311ChannelControlsTests.inc` (the 3x Osc default: `has`, read-back byte-identical,
 the `pluck` volume envelope + Mod X = 160; DX10/Granulizer/BeepMap gain their block and keep
 `bytes()` identical; FLM 3x Osc and unusable states have no tab).

@@ -648,6 +648,93 @@ mod tests {
     }
 
     #[test]
+    fn every_knob_normalises_between_its_ends() {
+        let mut raw = [0i32; PARAM_COUNT];
+        for i in 0..PARAM_COUNT {
+            let (lo, hi) = if i == 21 { (-3, 3) } else { (0, 65536) };
+            raw[i] = hi;
+            assert_eq!(Params { raw }.p(i), 1.0, "param {i} high");
+            raw[i] = lo;
+            assert_eq!(Params { raw }.p(i), 0.0, "param {i} low");
+        }
+    }
+
+    #[test]
+    fn snapshot_needs_the_whole_block() {
+        let defaults = default_snapshot();
+        let exact = vec![7u8; STATE_WITH_SNAPSHOT];
+        assert_eq!(snapshot_of(&exact, &defaults)[0], 7);
+        let short = vec![7u8; STATE_WITH_SNAPSHOT - 1];
+        assert_eq!(snapshot_of(&short, &defaults), &defaults[..]);
+    }
+
+    fn render_state() -> Vec<u8> {
+        state(1, &[
+            30000, 20000, 15000, 25000, 35000, 40000, 12000, 22000, 32000, 42000, 10000, 26000, 36000, 46000, 18000,
+            28000, 38000, 48000, 8000, 20000, 30000, 1,
+        ])
+    }
+
+    fn note(release: i32) -> RefNote {
+        RefNote { start: 0, key: 60, init_vol: 0.8, final_vol: 0.7, final_pan: 0.0, pitch_offset: 0.0, release }
+    }
+
+    #[test]
+    fn unusable_state_and_non_positive_length_render_nothing() {
+        let opt = RefOptions::default();
+        assert!(render_reference(&state(3, &[0; PARAM_COUNT]), &[], 44100.0, 64, &opt).is_empty());
+        assert!(render_reference(&render_state(), &[], 44100.0, 0, &opt).is_empty());
+        assert!(render_reference(&render_state(), &[], 44100.0, -5, &opt).is_empty());
+    }
+
+    #[test]
+    fn block_size_does_not_change_the_render() {
+        let st = render_state();
+        let base = RefOptions { block: 512, tick: 0, max_poly: 4, ..RefOptions::default() };
+        let want = render_reference(&st, &[note(-1)], 44100.0, 1000, &base);
+        for block in [1, 7, 64, 333] {
+            let opt = RefOptions { block, ..base.clone() };
+            assert_eq!(render_reference(&st, &[note(-1)], 44100.0, 1000, &opt), want, "block {block}");
+        }
+    }
+
+    #[test]
+    fn release_decays_the_tail() {
+        let st = render_state();
+        let opt = RefOptions { block: 64, tick: 0, ..RefOptions::default() };
+        let held = render_reference(&st, &[note(-1)], 44100.0, 1000, &opt);
+        let released = render_reference(&st, &[note(500)], 44100.0, 1000, &opt);
+        let tail = |o: &[f32]| o[1400..].iter().map(|x| x.abs()).sum::<f32>();
+        assert!(tail(&released) < tail(&held) * 0.75, "released {} vs held {}", tail(&released), tail(&held));
+    }
+
+    #[test]
+    fn polyphony_limit_steals_voices_and_stays_finite() {        let st = render_state();
+        let notes: Vec<RefNote> = (0..3)
+            .map(|i| RefNote { start: i * 100, key: 60 + i as i32, release: -1, ..RefNote::default() })
+            .collect();
+        let limited = RefOptions { block: 64, max_poly: 1, tick: 0, ..RefOptions::default() };
+        let unlimited = RefOptions { max_poly: 0, ..limited.clone() };
+        let a = render_reference(&st, &notes, 44100.0, 1000, &limited);
+        let b = render_reference(&st, &notes, 44100.0, 1000, &unlimited);
+        assert!(a.iter().all(|x| x.is_finite()));
+        assert!(a.iter().any(|x| *x != 0.0));
+        assert_ne!(a, b, "the steal changed the render");
+    }
+
+    #[test]
+    fn steal_takes_the_quietest_unfinished_voice() {
+        let st = state(1, &[0; PARAM_COUNT]);
+        let opt = RefOptions { block: 64, max_poly: 2, tick: 0, ..RefOptions::default() };
+        let at = |start: i32, key: i32, vol: f64| RefNote { start, key, init_vol: vol, release: -1, ..RefNote::default() };
+        let (loud, quiet, third) = (at(0, 60, 1.0), at(0, 64, 0.1), at(200, 67, 1.0));
+        let with_quiet = render_reference(&st, &[loud.clone(), quiet, third.clone()], 44100.0, 1000, &opt);
+        let without_quiet = render_reference(&st, &[loud, third], 44100.0, 1000, &opt);
+        // after the third note steals, the quiet voice is gone: the tail matches the two-voice render
+        assert_eq!(with_quiet[800..], without_quiet[800..]);
+    }
+
+    #[test]
     fn snapshot_comes_from_the_state_only_when_it_follows_the_parameters() {
         let defaults = default_snapshot();
         let short = vec![0u8; 4 + 4 * PARAM_COUNT];

@@ -680,4 +680,75 @@ mod tests {
         }));
         assert_eq!(probes, 1);
     }
+
+    #[test]
+    fn the_bits_text_is_sorted_and_saved_only_when_dirty() {
+        // BitsCache::saveLocked returns before writing when `dirty` is false, and the C++'s
+        // std::map writes its entries in path order
+        let dir = unique_temp_dir("bits-save");
+        let file = dir.join("nested/plugin-bits.txt");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "old").unwrap();
+        let mut cache = BitsCache::with_file(&file);
+        cache.save_to_file().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old"); // not dirty: untouched
+
+        assert!(cache.is_module_32bit_with("/p/z.dll", 1, true, |_| Arch::X86));
+        assert!(!cache.is_module_32bit_with("/p/a.dll", 2, true, |_| Arch::X64));
+        assert!(cache.is_dirty());
+        cache.save_to_file().unwrap();
+        assert!(!cache.is_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "0\t2\t/p/a.dll\n1\t1\t/p/z.dll\n");
+
+        // an in-memory cache has nowhere to write: the save still clears the flag
+        let mut memory = BitsCache::new();
+        assert!(memory.is_module_32bit_with("/p/a.dll", 1, true, |_| Arch::X86));
+        assert!(memory.is_dirty());
+        memory.save_to_file().unwrap();
+        assert!(!memory.is_dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_repeated_path_keeps_the_last_line_and_the_path_keeps_later_tabs() {
+        // BitsCache::loadLocked assigns into a std::map: a later line for the same path wins
+        let parsed = parse_bits_cache("1\t10\t/p/a.dll\n0\t20\t/p/a.dll\n");
+        assert_eq!(parsed.get("/p/a.dll"), Some(&(20, false)));
+        // the path is everything after the second tab, tabs included
+        let parsed = parse_bits_cache("1\t5\t/p/\tweird\n");
+        assert_eq!(parsed.get("/p/\tweird"), Some(&(5, true)));
+        // a line with no path is skipped (the C++'s `path.isNotEmpty()`), and no entries is no text
+        assert!(parse_bits_cache("1\t10\n").is_empty());
+        assert_eq!(format_bits_cache(&BTreeMap::new()), "");
+    }
+
+    #[test]
+    fn a_refresh_probes_each_path_once_whatever_the_format() {
+        // refreshPluginBitness collects paths with addIfNotAlreadyThere over every VST / VST3 type
+        let mut cache = BitsCache::new();
+        let mut probes = 0;
+        assert!(cache.refresh_with(
+            &[("VST", "/p/a.dll"), ("VST3", "/p/a.dll"), ("AudioUnit", "/p/a.au")],
+            true,
+            |_| 7,
+            |_| {
+                probes += 1;
+                Arch::X86
+            },
+        ));
+        assert_eq!(probes, 1);
+        assert_eq!(cache.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_short_module_header_is_read_as_far_as_it_goes() {
+        // fileArch reads what it can and passes the short header on, as the C++ passes `got`
+        let dir = unique_temp_dir("short-header");
+        let short = dir.join("short.dll");
+        fs::write(&short, b"MZ").unwrap();
+        assert_eq!(file_arch(&short), Arch::Unknown);
+        // moduleStamp is a juce::File's date: a directory has one too
+        assert!(module_stamp(dir.to_str().unwrap()) > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

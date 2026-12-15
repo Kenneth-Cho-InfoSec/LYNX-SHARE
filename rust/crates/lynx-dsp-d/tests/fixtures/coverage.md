@@ -43,6 +43,11 @@
 | dspb.poi_plugin | oracle |  |
 | tables.crossfader | oracle |  |
 | tables.ildsp | regression | constant table probe; key values pinned by ildsp_tables_match_cpp |
+| dsp.ember | regression | constant table probe; the character and Saturn style tables are data with no render entry |
+| dsp.kilohearts | regression | no C++ sample-vector tool for this module in this build |
+| dsp.mixsuite_ember | regression | no C++ sample-vector tool for this module in this build |
+| dsp.mixsuite_fret | regression | no C++ sample-vector tool for this module in this build |
+| dsp.mixsuite_kiln | regression | no C++ sample-vector tool for this module in this build |
 | dspb.poi_zone | oracle |  |
 | fx.fl_legacy_eq7 | regression | no C++ sample-vector tool for this engine in this build |
 | fx.fl_legacy_delay1 | regression | no C++ sample-vector tool for this engine in this build |

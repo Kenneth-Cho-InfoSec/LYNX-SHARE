@@ -642,4 +642,114 @@ mod tests {
         assert!((m.seconds((2 * BAR) as f64) - (2.0 + 4.0 * 60.0 / 60.0 * 2.0f64.ln())).abs() < 1.0e-6);
         assert!((m.tick_at(m.seconds(12345.0)) - 12345.0).abs() < 0.01);
     }
+
+    // SmartTempo.h edges: the map's hold / equal-tempo glide / beyond-the-last-marker
+    // segments and its inverse, the smoothing's triangular weights at the borders,
+    // the offset's scheduler rule and the analysis' refusals.
+    #[test]
+    fn map_smoothing_offset_and_analysis_edges() {
+        // no markers: the start tempo rules the whole map, and tick_at is its inverse
+        let empty = Map::default();
+        assert_eq!(empty.start_bpm, 120.0);
+        assert!((empty.seconds(BAR as f64) - 2.0).abs() < 1.0e-12);
+        assert_eq!(empty.seconds(0.0), 0.0);
+        assert!(empty.tick_at(0.0).abs() < 1.0e-6);
+        assert!((empty.tick_at(2.0) - BAR as f64).abs() < 1.0e-6);
+
+        // a hold marker, a glide whose two tempos are equal (a hold), then past the last one
+        let m = Map {
+            start_bpm: 120.0,
+            marks: vec![
+                Mark { tick: BAR, bpm: 60.0, glide: false },
+                Mark { tick: 2 * BAR, bpm: 120.0, glide: true },
+            ],
+        };
+        assert!((m.seconds(0.5 * BAR as f64) - 1.0).abs() < 1.0e-12); // 120 BPM: half a bar = 2 s / 2
+        assert!((m.seconds(BAR as f64) - 2.0).abs() < 1.0e-12); // the hold starts at the marker
+        assert!((m.seconds((3 * BAR) as f64) - (4.0 + 4.0 * 2.0f64.ln())).abs() < 1.0e-12); // the ramp, then 120
+        let flat = Map {
+            start_bpm: 90.0,
+            marks: vec![Mark { tick: BAR, bpm: 90.0, glide: true }],
+        };
+        assert!((flat.seconds((2 * BAR) as f64) - 16.0 / 3.0).abs() < 1.0e-12); // b1 == b0: held
+        for tick in [1i64, 480, BAR, 1500, 3 * BAR] {
+            assert!((m.tick_at(m.seconds(tick as f64)) - tick as f64).abs() < 0.01, "{tick}");
+        }
+
+        // smoothing: triangular weights, clamped at the ends
+        assert_eq!(smoothed(&[10.0, 20.0, 30.0], 0), vec![10.0, 20.0, 30.0]);
+        assert_eq!(smoothed(&[10.0, 20.0, 30.0], -1), vec![10.0, 20.0, 30.0]);
+        let s = smoothed(&[10.0, 20.0, 30.0], 1);
+        assert!((s[0] - 40.0 / 3.0).abs() < 1.0e-12 && (s[1] - 20.0).abs() < 1.0e-12 && (s[2] - 80.0 / 3.0).abs() < 1.0e-12);
+
+        // the offset skips offset ticks at the project tempo (1 BPM floors at 1)
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        let mut clip = Clip::default();
+        clip.offset = PPQ;
+        clip.offset_fraction = 0.5;
+        assert!((offset_seconds(&song, &clip) - (PPQ as f64 + 0.5) * 0.5 / PPQ as f64).abs() < 1.0e-12);
+        song.bpm = 0.0;
+        assert!((offset_seconds(&song, &clip) - (PPQ as f64 + 0.5) * 60.0 / PPQ as f64).abs() < 1.0e-12);
+
+        // the analysis refuses empty / too short / no-rate audio and needs two bars to be ok
+        let o = Options::default();
+        assert!(!analyse(&[], 0, 44100.0, &o).ok());
+        assert!(!analyse(&[0.0; 8], 8, 44100.0, &o).ok());
+        assert!(!analyse(&[0.0; 64], 64, 0.0, &o).ok());
+        let mut a = Analysis { beats: vec![0.0], bars: vec![0.0], bpm: 120.0 };
+        assert!(!a.ok());
+        a.bars.push(1.0);
+        assert!(a.ok());
+    }
+
+    // SmartTempo.h plan / apply guards: a bad clip, fewer than two downbeats, a non-audio
+    // clip or a missing channel plans nothing; apply writes only an ok plan onto an audio
+    // clip, takes the clip's place and unwraps a stretched one.
+    #[test]
+    fn plan_and_apply_refuse_what_they_cannot_write() {
+        let bars = [0.0, 1.0, 2.0];
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        assert!(!plan(&song, 0, &bars, 4.0, 0.0).ok); // no clip 0
+        assert!(!plan(&song, -1, &bars, 4.0, 0.0).ok);
+
+        song.channels.push(ChannelDef::default());
+        let mut clip = Clip::default();
+        clip.kind = ClipKind::Audio;
+        clip.channel = 0;
+        clip.length = 2 * BAR;
+        song.playlist.push(clip);
+        assert!(!plan(&song, 0, &[1.0], 4.0, 0.0).ok); // fewer than two downbeats
+        let mut late = song.clone();
+        late.playlist[0].offset = 10 * BAR; // the downbeats all precede the clip's offset
+        assert!(!plan(&late, 0, &bars, 4.0, 0.0).ok);
+        assert!(!plan(&song, 1, &bars, 4.0, 0.0).ok); // no clip 1
+
+        let mut bad_channel = song.clone();
+        bad_channel.playlist[0].channel = 9;
+        assert!(!plan(&bad_channel, 0, &bars, 4.0, 0.0).ok);
+
+        let mut not_audio = song.clone();
+        not_audio.playlist[0].kind = ClipKind::Automation;
+        assert!(!plan(&not_audio, 0, &bars, 4.0, 0.0).ok);
+
+        // a stretched clip plans as unwarped and apply resets its stretch and warp
+        let mut stretched = song.clone();
+        stretched.playlist[0].stretch = 1.5;
+        stretched.channels[0].sampler.stretch_beats = 4.0;
+        let p = plan(&stretched, 0, &bars, 4.0, 0.0);
+        assert!(p.ok && p.unwarp);
+        assert!(apply(&mut stretched, 0, &p));
+        assert_eq!(stretched.playlist[0].stretch, 1.0);
+        assert_eq!(stretched.channels[0].sampler.stretch_beats, 0.0);
+
+        // apply refuses a bad plan and a bad clip
+        assert!(!apply(&mut song, 0, &Plan::default()));
+        assert!(!apply(&mut song, -1, &p));
+        assert!(!apply(&mut song, 1, &p));
+        let mut not_audio = song.clone();
+        not_audio.playlist[0].kind = ClipKind::Automation;
+        assert!(!apply(&mut not_audio, 0, &p));
+    }
 }

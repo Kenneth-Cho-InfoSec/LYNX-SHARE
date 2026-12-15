@@ -98,6 +98,17 @@ pub fn fade_tension_value(start: f32, start_y: i32, y: i32) -> f32 {
     clipops::fade_tension_from_handle(v as f64)
 }
 
+/// FL's tension hint: the stored tension with its sign flipped ("Tension: 40%").
+pub fn tension_text(tension: f32) -> String {
+    format!("Tension: {}%", (-tension * 100.0).round() as i32)
+}
+
+/// FL's fade length hint: minutes'seconds.milliseconds'' ("Fade in: 0'15.750''"), from ticks at `bpm`.
+pub fn fade_length_text(ticks: i64, bpm: f64) -> String {
+    let ms = (ticks.max(0) as f64 * 60000.0 / (bpm.max(1.0) * PPQ as f64)).round() as i64;
+    format!("{}'{:02}.{:03}''", ms / 60000, (ms / 1000) % 60, ms % 1000)
+}
+
 /// A warp marker's new beat while it is dragged to `tick` (snapped to the grid when `snap_on`), between its neighbours.
 pub fn warp_drag_beats(
     clip: &Clip,
@@ -619,6 +630,19 @@ mod tests {
         assert!((clipops::fade_tension_handle(raw) - 50.0 / 174.0).abs() < 1e-6);
         let held = fade_tension_value(0.5, 100, 0);
         assert!((clipops::fade_tension_handle(held) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fade_texts_follow_fl() {
+        // 15.75 s at 120 BPM (960 PPQ): 30240 ticks
+        assert_eq!(fade_length_text(30240, 120.0), "0'15.750''");
+        // 61.001 s
+        assert_eq!(fade_length_text(117122, 120.0), "1'01.001''");
+        assert_eq!(fade_length_text(-5, 120.0), "0'00.000''");
+        // FL's sign: a positive stored tension shows as a minus
+        assert_eq!(tension_text(0.4), "Tension: -40%");
+        assert_eq!(tension_text(-0.4), "Tension: 40%");
+        assert_eq!(tension_text(0.0), "Tension: 0%");
     }
 
     #[test]

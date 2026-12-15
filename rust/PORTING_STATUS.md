@@ -107,7 +107,7 @@ TOTAL           1056/1630   587905/1067297      55%
   are ported). For `BandImport` the built-in synth is a named
   preset (`InstrumentInfo::preset`) rather than engine parameter data, and the instrument/effect plugins are
   reported as not converted, as the C++ report does.
-- **tested**: `cargo test -p lynx-formats` → 85 passing unit tests:
+- **tested**: `cargo test -p lynx-formats` → 187 passing unit tests:
   - gzip CRC/round trip and a corrupted-byte rejection; XML DOM (entities, CDATA, BOM, UTF-8 values, errors);
     ZIP write→read round trip, the deflated foreign-writer fixture, CRC detection and truncation.
   - FLP: write→parse round trip, trial-save scrambling byte-for-byte against an independent implementation,
@@ -148,7 +148,9 @@ TOTAL           1056/1630   587905/1067297      55%
   - BLX: the JSON reader, a revision's tracks / samples / effects / automation, and a full import (audio region,
     looped MIDI region from a real MIDI file, effect, automation).
   - LMMS: a full project (instrument with its device parameters, pattern notes, step note, sample clip, automation
-    lane, FX mixer with an effect and a send, loop brace, notes text), the .mmpz zlib path, and the error path.
+    lane, FX mixer with an effect and a send, loop brace, notes text), tempo automation, chord stacking and the
+    arpeggiator, the Fast Lookahead Limiter as a Utility (input gain) + Limiter with its cutoff envelope, sample
+    tracks, the .mmpz zlib path, and the error path.
   - DawProject: a full project (metadata, tempo/meter, tracks, devices, MIDI notes with every note field,
     audio file from the ZIP, automation points, marker), and an export→parse→import round trip of the notes,
     pattern name / length and every clip field.
@@ -517,7 +519,7 @@ other porting agents, so the total moves).
 ## lynx-platform
 
 Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic helpers they use.
-`cargo test -p lynx-platform` is green with 455 tests.
+`cargo test -p lynx-platform` is green with 586 tests.
 
 - **ported**:
   - UI/i18n/menus: `i18n` (`ui/I18n.cpp`; tables embedded from `resources/i18n`), `i18n_locale`, `keytext`,
@@ -629,15 +631,26 @@ Area: `src/ui`, `src/platform`, `src/plugin`, `src/bridge` and the pure-logic he
     properties window: locating the clip after a sort, its height, the form as `clipprops::Props` and the
     group edits), `window_audio` (the cross-window audio-device link: holder, bar text, received verbs and
     reopen rules) and `lyrics_panel` (`core/Lyrics.h` in full plus `ui/LyricsPanel.cpp`'s editor helpers:
-    positions / headings, jumps, the playing line, stamped edits, search, export and word count).
+    positions / headings, jumps, the playing line, stamped edits, search, export and word count), and
+    `workspace` (`core/Workspace.h` in full: the panel ids and enum, default layout, docked-Browser free
+    area, stacking / focus / toggle, maximised areas, panel placement and clamping, resize scaling,
+    Playlist re-docking, off-screen bring-back, the versioned text form with its repair rules, and edge
+    snapping), and `tools_guide` (`core/ToolsGuide.h` in full: the hand-written rows, layout bits,
+    tour stops, saved state, target parsing and the row search, over `tools_guide_catalog`'s
+    `core/ToolsGuideCatalog.h` data), and `note_curves` (`core/NoteCurves.h` in full: the pitch /
+    timbre / pressure lanes, value lookup, normalise, slice / scale / RDP thinning and the editing
+    helpers, with the value-semantic `NoteCurvesRef` handle), and `rack_filter` (`core/RackFilter.h`
+    in full: FL's built-in All / Audio clips / Unsorted views, the group shown test, keeping a
+    selection inside a filter, the shown group names and filter clamping), and `undo_names` (`core/UndoNames.h` in full: every undo action, FL 2026's and Live 12's English names and LYNX's own, and the per-layout menu / History row forms).
 - **deduplicated**: `preferences` is not implemented here. `lynx-core` ports `core/Preferences.cpp`, and this
   crate depends on `lynx-core` and re-exports it as `lynx_platform::preferences`. `notenames`
   (`core/NoteNames.h`) and `timecode` (`core/Timecode.h`) also live in `lynx-core`; `midi_sync` keeps its MTC
   quarter-frame / full-frame helpers because they are part of `MidiSync.cpp`, not `Timecode.h`.
-- **tested**: 455 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
+- **tested**: 586 unit tests from Sel168t, KeyText190uv, Issues190nq, Research190on, MidiSync165, Menus190tr,
   Bridge176a, Round190us, Theme162, Typeahead170b, Feat132, Rea153, G1menus190je, Polish190jp, Issues190qj,
   Modal190mc, ChordKey190ty, Store165, Issues274_190qr, UxTracks190tp, LoopAnalysis190kx, ShotScale190bi,
-  Dance190ba, Gamepad184a, AnalyseSample190vj, PlaylistView190so, Mixer168h, Rackmix190io and the locale checks of tests.cpp, plus
+  Dance190ba, Gamepad184a, AnalyseSample190vj, PlaylistView190so, Mixer168h, Rackmix190io, FirstRun167v,
+  Issues171a, Issues190jz, Bugs190nq, ToolsGuide190vg, Mpe190hy, Q1c190rz, Issues190oq, Details2_190td, Presets190tn, Tempo190tv, SlotCopy190ua and the locale checks of tests.cpp, plus
   edge cases (chord parser, search query language, mnemonic marks, text sizes, type-ahead, theme maths, JSON
   escapes, path case matching, desktop-entry quoting, key-press mapping, clip looks, voicing, favourites).
 - **remaining**:

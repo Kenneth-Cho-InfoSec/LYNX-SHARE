@@ -307,6 +307,75 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_state_boundaries() {
+        let mut d = default_keyboard_controller();
+        d[0..4].copy_from_slice(&2u32.to_le_bytes()); // version 2 is the same layout
+        d[552] = 0;
+        let k = parse_keyboard_controller(&d).unwrap();
+        assert!(!k.auto_release);
+        assert_eq!(d.len(), 553);
+        assert!(parse_keyboard_controller(&d[..552]).is_none());
+        // the note-off value is clamped like the keys
+        d[548..552].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(parse_keyboard_controller(&d).unwrap().note_off_value, 0.0);
+        d[548..552].copy_from_slice(&(-1.0f32).to_le_bytes());
+        assert_eq!(parse_keyboard_controller(&d).unwrap().note_off_value, 0.0);
+        d[548..552].copy_from_slice(&2.0f32.to_le_bytes());
+        assert_eq!(parse_keyboard_controller(&d).unwrap().note_off_value, 1.0);
+    }
+
+    #[test]
+    fn dashboard_surface_and_insert_outputs() {
+        use lynx_core::song::values::{SurfaceControl, SurfaceControlKind};
+        let mut s = Song::default();
+        let mut dash = ChannelDef { instrument: InstrumentKind::Dashboard, name: "Dash".into(), ..Default::default() };
+        dash.patcher.surface = controlsurface::starter_controls();
+        s.channels.push(dash);
+        s.mixer.resize(2, MixerTrack::default());
+        s.mixer[0].effects.push(lynx_core::song::mixer::EffectSlot { kind: EffectKind::ControlSurface, ..Default::default() });
+        s.mixer[0].effects[0].patcher.surface = vec![SurfaceControl { name: "XY".into(), kind: SurfaceControlKind::Xy, ..Default::default() }];
+        s.mixer[1].effects.push(lynx_core::song::mixer::EffectSlot { kind: EffectKind::FormulaController, ..Default::default() });
+        // a live controller clip is not an "Automation clips" entry
+        s.automations.push(Automation {
+            name: "Live".into(),
+            source: lynx_core::song::automation::AutomationLiveSource { track: 1, ..Default::default() },
+            ..Default::default()
+        });
+        let labels: Vec<String> = controller_outputs(&s, &Names).into_iter().map(|o| o.label).collect();
+        // the Dashboard's first output is its knob 1, the second knob 2
+        assert!(labels.contains(&"Dash - Knob 1".to_string()));
+        assert!(labels.contains(&"Dash - Knob 2".to_string()));
+        // insert 0 is the Master; an unnamed insert falls back to "Insert n"
+        assert!(labels.contains(&"Control Surface Master (1) - XY X".to_string()));
+        assert!(labels.contains(&"Control Surface Master (1) - XY Y".to_string()));
+        assert!(labels.contains(&"Formula Controller Insert 1 (1)".to_string()));
+        assert!(!labels.contains(&"Live".to_string()));
+    }
+
+    #[test]
+    fn a_clip_that_cannot_link_is_left_alone() {
+        let mut s = Song::default();
+        s.automations.push(Automation { target: target(AutomationTargetKind::MixerVolume, 1), ..Default::default() });
+        // no such clip: nothing changes
+        link_to_controller(&mut s, target(AutomationTargetKind::MixerPan, 1), &ControllerOutput { automation: 9, ..Default::default() }, true);
+        assert_eq!(s.automations[0].target, target(AutomationTargetKind::MixerVolume, 1));
+        assert!(s.automations[0].links.is_empty());
+        // a live controller link is replaced, however many point at the target
+        for _ in 0..2 {
+            s.automations.push(Automation {
+                target: target(AutomationTargetKind::MixerVolume, 1),
+                source: lynx_core::song::automation::AutomationLiveSource { track: 2, ..Default::default() },
+                ..Default::default()
+            });
+        }
+        let source = ControllerOutput { track: 3, slot: 0, output: 1, label: "Formula Controller - X".into(), ..Default::default() };
+        link_to_controller(&mut s, target(AutomationTargetKind::MixerVolume, 1), &source, true);
+        assert_eq!(s.automations.size(), 2); // the plain clip, then the one new live link
+        assert_eq!(s.automations[1].source.track, 3);
+        assert_eq!(s.automations[1].source.output, 1);
+    }
+
+    #[test]
     fn linking_a_live_controller_replaces_the_old_link() {
         let mut s = Song::default();
         s.automations.push(Automation {

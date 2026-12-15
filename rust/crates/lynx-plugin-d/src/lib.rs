@@ -13,6 +13,7 @@ pub mod bank_slayer;
 pub mod bank_states;
 pub mod bank_trims;
 pub mod chain_presets;
+pub mod effect_presets;
 pub mod flatpak;
 pub mod generator_presets;
 pub mod generator_smart_disable;

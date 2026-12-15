@@ -1527,6 +1527,7 @@ mod tests {
     use super::*;
 
     const CBR128: &[u8] = include_bytes!("../../tests/fixtures/cbr128_header.mp3");
+    const CBR128_NOHEADER: &[u8] = include_bytes!("../../tests/fixtures/cbr128_noheader.mp3");
     const MONO96: &[u8] = include_bytes!("../../tests/fixtures/mono96_header.mp3");
     const FREE400: &[u8] = include_bytes!("../../tests/fixtures/free400.mp3");
 
@@ -1547,6 +1548,89 @@ mod tests {
         // synch-safe byte with high bit set: not a valid ID3v2 header, no frame
         assert_eq!(mp3dec_detect_buf(b"ID3\x03\x00\x00\x80\x00\x00\x00"), MP3D_E_USER);
         assert_eq!(mp3dec_detect_buf(&[0u8; 64]), MP3D_E_USER);
+    }
+
+    #[test]
+    fn id3_skipping_edges_match_the_c() {
+        // ID3v1: only a trailing 128-byte "TAG"; then the 227-byte "TAG+" before it
+        let mut audio = vec![7u8; 300];
+        let mut v1 = vec![0u8; 128];
+        v1[..3].copy_from_slice(b"TAG");
+        audio.extend_from_slice(&v1);
+        let mut n = audio.len();
+        skip_id3v1(&audio, &mut n);
+        assert_eq!(n, 300);
+        // a "TAG+" extension is removed too when the 128-byte tag follows it
+        let mut plus = vec![0u8; 227];
+        plus[..4].copy_from_slice(b"TAG+");
+        audio.splice(audio.len() - 128..audio.len() - 128, plus);
+        let mut n = audio.len();
+        skip_id3v1(&audio, &mut n);
+        assert_eq!(n, 300);
+        // "TAG+" without the trailing "TAG" is not a tag; APEv2 is left alone
+        let mut only_plus = vec![0u8; 227];
+        only_plus[..4].copy_from_slice(b"TAG+");
+        let mut n = only_plus.len();
+        skip_id3v1(&only_plus, &mut n);
+        assert_eq!(n, 227);
+        let mut ape = vec![0u8; 64];
+        ape[32..40].copy_from_slice(b"APETAGEX");
+        let mut n = ape.len();
+        skip_id3v1(&ape, &mut n);
+        assert_eq!(n, 64);
+        // shorter than a tag: untouched
+        let mut n = 127;
+        skip_id3v1(&[0u8; 127], &mut n);
+        assert_eq!(n, 127);
+
+        // ID3v2: synch-safe size + 10, plus 10 for the footer flag; bad bytes refuse
+        assert_eq!(skip_id3v2(b"ID3\x03\x00\x00\x00\x00\x00\x05", 10), 15);
+        assert_eq!(skip_id3v2(b"ID3\x04\x00\x10\x00\x00\x00\x05", 10), 25);
+        assert_eq!(skip_id3v2(b"ID3\x03\x00\x00\x80\x00\x00\x00", 10), 0);
+        assert_eq!(skip_id3v2(b"ID3\x03\x00\x00\x00\x00\x00", 9), 0);
+        assert_eq!(skip_id3v2(b"ID3", 3), 0);
+        assert_eq!(skip_id3v2(b"not a tag!", 10), 0);
+
+        // the pair: the tag at the start, the ID3v1 at the end
+        let mut file = b"ID3\x03\x00\x00\x00\x00\x00\x02".to_vec();
+        file.extend_from_slice(&[1, 2]);
+        file.extend_from_slice(&[9u8; 40]);
+        file.extend_from_slice(&v1);
+        let (rest, size) = skip_id3(&file);
+        assert_eq!(&rest[..size], &[9u8; 40][..]);
+        assert_eq!(size, 40);
+        // a tag longer than the file leaves nothing
+        let (rest, size) = skip_id3(b"ID3\x03\x00\x00\x00\x00\x00\x7f");
+        assert!(rest.is_empty() && size == 0);
+    }
+
+    #[test]
+    fn vbrtag_edges_match_the_c() {
+        let mut free = 0;
+        let mut frame_bytes = 0;
+        let at = mp3d_find_frame(CBR128, &mut free, &mut frame_bytes);
+        assert!(frame_bytes > 0);
+
+        // the real Xing/Info frame: frames and the LAME delay/padding
+        let (mut frames, mut delay, mut padding) = (0u32, 0i32, 0i32);
+        assert_eq!(check_vbrtag(&CBR128[at..], frame_bytes, &mut frames, &mut delay, &mut padding), 1);
+        assert!(frames > 0);
+        assert_eq!(delay, 576 + 529);
+        assert!(padding >= 0);
+
+        // the frames flag cleared: -1 (a tag without a frame count)
+        let mut no_frames = CBR128[at..at + frame_bytes as usize].to_vec();
+        let tag = no_frames.windows(4).position(|w| w == b"Xing" || w == b"Info").expect("tag") + 7;
+        no_frames[tag] &= !1;
+        let (mut frames, mut delay, mut padding) = (0u32, 0i32, 0i32);
+        assert_eq!(check_vbrtag(&no_frames, frame_bytes, &mut frames, &mut delay, &mut padding), -1);
+
+        // no tag in a plain frame, and a frame too short for one
+        let at = mp3d_find_frame(CBR128_NOHEADER, &mut free, &mut frame_bytes);
+        assert!(frame_bytes > 0);
+        let (mut frames, mut delay, mut padding) = (0u32, 0i32, 0i32);
+        assert_eq!(check_vbrtag(&CBR128_NOHEADER[at..], frame_bytes, &mut frames, &mut delay, &mut padding), 0);
+        assert_eq!(check_vbrtag(&CBR128[at..], 11, &mut frames, &mut delay, &mut padding), 0);
     }
 
     #[test]

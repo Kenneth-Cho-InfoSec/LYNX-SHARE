@@ -399,6 +399,17 @@ struct TestSlot {
     sets: Vec<(i32, f32)>,
 }
 
+impl Clone for TestSlot {
+    fn clone(&self) -> Self {
+        Self {
+            params: self.params.clone(),
+            names: self.names.clone(),
+            texts: self.texts.clone(),
+            sets: self.sets.clone(),
+        }
+    }
+}
+
 impl TestSlot {
     fn new() -> Self {
         Self {
@@ -792,6 +803,264 @@ impl AuditSlot for TestSlot {
     fn text_of(&self, param: i32, value: f32) -> String {
         <Self as SlotView>::text_of(self, param, value)
     }
+}
+
+impl EditSlot for TestSlot {
+    fn set_value(&mut self, param: i32, value: f32) -> bool {
+        <Self as SlotView>::set_value(self, param, value)
+    }
+}
+
+#[test]
+fn satisfy_matches_cpp() {
+    let mut slot = TestSlot::new();
+    let controls = vec![Control {
+        param: 0,
+        values: vec![0.0, 0.5, 1.0],
+        ..Default::default()
+    }];
+    // the owner's options are tried first: 0.5 fails (hi is exclusive), 1.0 fails, then the eighths
+    satisfy(
+        &mut slot,
+        &controls,
+        &Condition {
+            param: 0,
+            lo: 0.2,
+            hi: 0.5,
+        },
+        true,
+    );
+    assert_eq!(slot.sets, vec![(0, 0.25)]);
+    assert_eq!(slot.params[0], 0.25);
+
+    // already satisfied: nothing is written
+    let mut slot = TestSlot::new();
+    let mut all = Vec::new();
+    satisfy(
+        &mut slot,
+        &controls,
+        &Condition {
+            param: 0,
+            lo: 0.2,
+            hi: 0.5,
+        },
+        false,
+    );
+    all.extend(slot.sets.clone());
+    assert!(all.is_empty());
+
+    // hi = 1 includes the top: 0.5 is the first option that holds
+    let mut slot = TestSlot::new();
+    satisfy(
+        &mut slot,
+        &controls,
+        &Condition {
+            param: 0,
+            lo: 0.2,
+            hi: 1.0,
+        },
+        true,
+    );
+    assert_eq!(slot.sets, vec![(0, 0.5)]);
+
+    // no owner control: the eighths alone
+    let mut slot = TestSlot::new();
+    satisfy(
+        &mut slot,
+        &[],
+        &Condition {
+            param: 1,
+            lo: 0.6,
+            hi: 1.0,
+        },
+        true,
+    );
+    assert_eq!(slot.sets, vec![(1, 0.625)]);
+
+    // no value holds: nothing is written
+    let mut slot = TestSlot::new();
+    satisfy(
+        &mut slot,
+        &controls,
+        &Condition {
+            param: 0,
+            lo: 2.0,
+            hi: 3.0,
+        },
+        true,
+    );
+    assert!(slot.sets.is_empty());
+}
+
+struct MockFx {
+    log: Vec<(f32, f32, Option<f32>, i32)>,
+    new_instance: bool,
+}
+
+impl FxRender for MockFx {
+    type Slot = TestSlot;
+    fn render(
+        &mut self,
+        built: &TestSlot,
+        played: &TestSlot,
+        prog: &Programme,
+        o: &RunOptions,
+        after: Option<&TestSlot>,
+    ) -> Output {
+        self.log.push((
+            built.params[0],
+            played.params[0],
+            after.map(|a| a.params[0]),
+            o.switch_block,
+        ));
+        let g = played.params[0] * played.params[0];
+        Output {
+            l: prog.l.iter().map(|x| x * g).collect(),
+            r: prog.r.iter().map(|x| x * g).collect(),
+            ..Default::default()
+        }
+    }
+    fn wants_new_instance(&self, _: &Control) -> bool {
+        self.new_instance
+    }
+}
+
+#[test]
+fn variant_matches_cpp() {
+    let prog = programme(0.02, 0.01);
+    let mut ctx = TestSlot::new();
+    ctx.params = vec![0.5];
+    let mut played = ctx.clone();
+    played.params = vec![0.25];
+
+    // a plain control: the context is built, the played settings applied
+    let mut fx = MockFx {
+        log: Vec::new(),
+        new_instance: false,
+    };
+    let c = Control::default();
+    variant(&mut fx, &ctx, &played, &c, &prog, &RunOptions::default());
+    assert_eq!(fx.log, vec![(0.5, 0.25, None, -1)]);
+
+    // a push button: the played settings take over at the pad's middle
+    let mut fx = MockFx {
+        log: Vec::new(),
+        new_instance: false,
+    };
+    let c = Control {
+        momentary: true,
+        ..Default::default()
+    };
+    variant(&mut fx, &ctx, &played, &c, &prog, &RunOptions::default());
+    assert_eq!(
+        fx.log,
+        vec![(0.5, 0.5, Some(0.25), prog.pad_middle() / BLOCK_SIZE as i32)]
+    );
+
+    // an edit the mixer builds a new instance for: played is both context and settings
+    let mut fx = MockFx {
+        log: Vec::new(),
+        new_instance: true,
+    };
+    variant(&mut fx, &ctx, &played, &Control::default(), &prog, &RunOptions::default());
+    assert_eq!(fx.log, vec![(0.25, 0.25, None, -1)]);
+}
+
+#[test]
+fn best_move_matches_cpp() {
+    let prog = programme(0.02, 0.01);
+    let mut ctx = TestSlot::new();
+    ctx.params = vec![0.5];
+    let c = Control {
+        param: 0,
+        name: "Cutoff".into(),
+        values: vec![0.0, 0.5, 1.0],
+        ..Default::default()
+    };
+
+    // without a record it stops at the first value past the threshold
+    let mut fx = MockFx {
+        log: Vec::new(),
+        new_instance: false,
+    };
+    let best = best_move(&mut fx, &ctx, &c, &prog, &RunOptions::default(), -60.0, false, None);
+    close(best, 0.0, 1e-12);
+    assert_eq!(fx.log.len(), 2); // base + the first value (0)
+
+    // with a record every value is measured: v = 1 is 9.54 dB from the 0.5 base
+    let mut fx = MockFx {
+        log: Vec::new(),
+        new_instance: false,
+    };
+    let mut rec = Vec::new();
+    let best = best_move(
+        &mut fx,
+        &ctx,
+        &c,
+        &prog,
+        &RunOptions::default(),
+        -60.0,
+        false,
+        Some(&mut rec),
+    );
+    close(best, 10.0 * 9.0f64.log10(), 1e-9);
+    assert_eq!(rec.iter().map(|x| x.value).collect::<Vec<_>>(), vec![0.0, 1.0]);
+    assert_eq!(rec.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), vec!["0", "1"]);
+    assert_eq!(fx.log.len(), 3);
+}
+
+#[test]
+fn click_finding_matches_cpp() {
+    let mut cbase = Output::default();
+    cbase.l = vec![0.0; 3000];
+    cbase.r = vec![0.0; 3000];
+    let mut out = Output::default();
+    out.l = (0..3000).map(|i| 0.01 * (i % 2) as f32).collect();
+    out.r = out.l.clone();
+    let mut sw = Output::default();
+    sw.l = vec![0.0; 3000];
+    sw.r = vec![0.0; 3000];
+    sw.l[1000] = 0.5;
+    let c = Control {
+        name: "Mode".into(),
+        r#type: Type::Choice,
+        ..Default::default()
+    };
+    let f = click_finding(&c, "b", &cbase, &out, &sw, 1000).unwrap();
+    assert_eq!((f.control.as_str(), f.text.as_str(), f.what), ("Mode", "b", "click"));
+    close(f.value, 20.0 * 50.0f64.log10(), 1e-6);
+
+    // a small step: no click
+    sw.l[1000] = 0.02;
+    assert!(click_finding(&c, "b", &cbase, &out, &sw, 1000).is_none());
+
+    // knobs, stepped choices, push buttons and state controls are not checked
+    for edit in [
+        Control {
+            r#type: Type::Continuous,
+            ..c.clone()
+        },
+        Control {
+            stepped: true,
+            ..c.clone()
+        },
+        Control {
+            momentary: true,
+            ..c.clone()
+        },
+        Control {
+            state: true,
+            ..c.clone()
+        },
+    ] {
+        sw.l[1000] = 0.5;
+        assert!(click_finding(&edit, "b", &cbase, &out, &sw, 1000).is_none());
+    }
+
+    // a non-finite output: no click check
+    sw.l[1000] = 0.5;
+    out.finite = false;
+    assert!(click_finding(&c, "b", &cbase, &out, &sw, 1000).is_none());
 }
 
 #[test]

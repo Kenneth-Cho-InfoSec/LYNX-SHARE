@@ -122,3 +122,8 @@ pub mod editor_tools;
 pub mod demo_mode;
 pub mod slot_watch;
 pub mod tools_guide_catalog;
+pub mod tools_guide;
+pub mod workspace;
+pub mod note_curves;
+pub mod rack_filter;
+pub mod undo_names;

@@ -138,4 +138,73 @@ mod tests {
         st.set(true, [0x00_112233; COUNT]);
         assert_eq!(st.pick(), 0xff11_2233);
     }
+
+    // std::minstd_rand seeded 190: the index sequence is fixed, and the alpha is forced.
+    #[test]
+    fn pick_is_seeded_and_forces_alpha() {
+        let mut palette = [0u32; COUNT];
+        for (i, c) in palette.iter_mut().enumerate() {
+            *c = i as u32;
+        }
+        let mut st = State::new();
+        assert!(!st.on);
+        assert_eq!(st.colours, [0; COUNT]);
+        st.set(true, palette);
+        // 190 -> 9171490 -> 335362508 -> 551892582 -> 872184687 -> 1957610389, mod 16
+        assert_eq!(
+            [st.pick(), st.pick(), st.pick(), st.pick(), st.pick()],
+            [0xff00_0002, 0xff00_000c, 0xff00_0006, 0xff00_000f, 0xff00_0005]
+        );
+        // a fresh State restarts at the C++ seed
+        let mut fresh = State::new();
+        fresh.set(true, palette);
+        assert_eq!(fresh.pick(), 0xff00_0002);
+        // the alpha is overwritten, whether the palette entry has 0 or an alpha already
+        let mut alpha = State::new();
+        alpha.set(true, [0x00_112233; COUNT]);
+        assert_eq!(alpha.pick(), 0xff11_2233);
+        let mut opaque = State::new();
+        opaque.set(true, [0x7f_445566; COUNT]);
+        assert_eq!(opaque.pick(), 0xff44_5566);
+    }
+
+    #[test]
+    fn colour_new_boundaries() {
+        let mut st = State::new();
+        st.set(true, [0xff01_0203; COUNT]);
+        let mut song = Song::make_default();
+        let (c0, a0) = (song.channels.size(), song.automations.size());
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, ..Default::default() });
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, colour: 0xff12_3456, ..Default::default() });
+        song.channels.push(ChannelDef { instrument: InstrumentKind::Synth, ..Default::default() });
+        song.automations.push(Automation::default());
+        song.automations.push(Automation { colour: 0xff65_4321, ..Default::default() });
+
+        // only what is at or past the marks: everything new here already has a colour or is no clip
+        assert_eq!(st.colour_new(&mut song, c0 + 1, a0 + 1), 0);
+        assert_eq!(song.channels[c0].colour, 0);
+        assert_eq!(song.channels[c0 + 1].colour, 0xff12_3456);
+        assert_eq!(song.channels[c0 + 2].colour, 0);
+        assert_eq!(song.automations[a0].colour, 0);
+        assert_eq!(song.automations[a0 + 1].colour, 0xff65_4321);
+
+        // from before them: the colourless audio clip and automation take one
+        assert_eq!(st.colour_new(&mut song, c0, a0), 2);
+        assert_eq!(song.channels[c0].colour, 0xff01_0203);
+        assert_eq!(song.channels[c0 + 1].colour, 0xff12_3456);
+        assert_eq!(song.automations[a0].colour, 0xff01_0203);
+        let (channels_end, automations_end) = (song.channels.size(), song.automations.size());
+        assert_eq!(st.colour_new(&mut song, channels_end, automations_end), 0);
+        assert_eq!(st.colour_new(&mut song, usize::MAX, usize::MAX), 0);
+
+        // off: nothing changes and the random source does not advance
+        let mut off = State::new();
+        off.set(false, [0xff01_0203; COUNT]);
+        let mut check = off.clone();
+        let before = song.channels.size();
+        song.channels.push(ChannelDef { instrument: InstrumentKind::AudioClip, ..Default::default() });
+        assert_eq!(off.colour_new(&mut song, before, 0), 0);
+        assert_eq!(song.channels[before].colour, 0);
+        assert_eq!(off.pick(), check.pick());
+    }
 }

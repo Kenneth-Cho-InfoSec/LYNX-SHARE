@@ -1592,7 +1592,7 @@ pub fn unpack_samples(
         s.mute_error = true;
         i = sample_count;
         if s.wvxbits.is_open() {
-            s.wvxbits.close();
+            s.wvxbits.close_read();
         }
     }
 
@@ -1687,6 +1687,21 @@ mod tests {
         let block = [0u8; 8];
         let mut p = 7;
         assert!(read_metadata_buff(&block, 100, &mut p).is_none());
+    }
+
+    #[test]
+    fn metadata_reader_rejects_odd_size_with_zero_length() {
+        // ID_ODD_SIZE with byte_length 0 is malformed: C rejects it.
+        let block = [ID_ODD_SIZE, 0u8];
+        let mut p = 0;
+        assert!(read_metadata_buff(&block, 0, &mut p).is_none());
+
+        // Without ID_ODD_SIZE the same zero length is a valid empty entry.
+        let block = [ID_DUMMY, 0u8];
+        let mut p = 0;
+        let md = read_metadata_buff(&block, 0, &mut p).unwrap();
+        assert_eq!(md.id, ID_DUMMY);
+        assert!(md.data.is_empty());
     }
 
     #[test]

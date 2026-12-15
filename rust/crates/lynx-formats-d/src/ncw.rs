@@ -487,6 +487,49 @@ mod tests {
         }
     }
 
+    // Ncw.cpp's guards: mid / side in a mono file, a block table that does not move
+    // forward, a wrong sub-block signature, and the 8-bit WAV output (unsigned bytes).
+    #[test]
+    fn ncw_refuses_bad_shapes_and_writes_8_bit_wav() {
+        let tone: Vec<i32> = (0..700).map(|i| ((i as f64 * 0.02).sin() * 100.0) as i32).collect();
+        let other: Vec<i32> = (0..700).map(|i| ((i as f64 * 0.03).cos() * 100.0) as i32).collect();
+
+        // mid / side flagged in a file whose header says one channel
+        let mut mono_ms = ncw_file(&[tone.clone(), other.clone()], 16, false, true);
+        mono_ms[8..10].copy_from_slice(&1u16.to_le_bytes());
+        let d = decode(&mono_ms);
+        assert!(d.error.contains("mid / side in a mono file"), "{}", d.error);
+
+        // a block whose end is not after its start
+        let mut flat = ncw_file(&[tone.clone()], 16, false, false);
+        let first = [flat[120], flat[121], flat[122], flat[123]];
+        flat[124..128].copy_from_slice(&first);
+        assert!(decode(&flat).error.contains("damaged block table"));
+
+        // the first sub-block's signature
+        let mut bad_sig = ncw_file(&[tone.clone()], 16, false, false);
+        let data_at = u32::from_le_bytes([bad_sig[0x18], bad_sig[0x19], bad_sig[0x1A], bad_sig[0x1B]]) as usize;
+        bad_sig[data_at..data_at + 4].fill(0);
+        assert!(decode(&bad_sig).error.contains("damaged block"));
+
+        // 8-bit: the samples scale by 1/128 and the WAV bytes are unsigned (v + 0x80)
+        let eight = ncw_file(&[vec![0, 1, -1, 127, -128]], 8, false, false);
+        let d = decode(&eight);
+        assert!(d.error.is_empty(), "{}", d.error);
+        assert_eq!(d.channels[0], vec![0.0, 1.0 / 128.0, -1.0 / 128.0, 127.0 / 128.0, -1.0]);
+        let mut error = String::new();
+        let w = to_wav(&eight, &mut error);
+        assert!(error.is_empty());
+        assert_eq!(w.len(), 44 + 5 + 1); // the odd data chunk's pad byte
+        assert_eq!(&w[44..49], &[0x80, 0x81, 0x7F, 0xFF, 0x00]);
+        assert_eq!(w[49], 0);
+
+        // the WAV writer reports the decode error instead of writing a file
+        let mut error = String::new();
+        assert!(to_wav(&bad_sig, &mut error).is_empty());
+        assert!(!error.is_empty());
+    }
+
     #[test]
     fn ncw_survives_mutations() {
         let tone: Vec<i32> = (0..3000).map(|i| ((i as f64 * 0.05).sin() * 20000.0) as i32).collect();

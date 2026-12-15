@@ -462,6 +462,113 @@ mod tests {
     }
 
     #[test]
+    fn headers_and_envelope_spans_reject_bad_states() {
+        // pack keeps only Soundgoodizer's build 1; anything else is 0
+        let bytes = pack(&Blob { build: 7, mix: 0, state: vec![] });
+        assert_eq!(bytes[5], 0);
+        assert_eq!(unpack(&bytes).unwrap().build, 0);
+        // a short, wrong-magic, wrong-version or future-build header is refused
+        assert!(unpack(&[]).is_none());
+        assert!(unpack(b"LXM").is_none());
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert!(unpack(&bad).is_none());
+        let mut bad = bytes.clone();
+        bad[4] = 2;
+        assert!(unpack(&bad).is_none());
+        let mut bad = bytes.clone();
+        bad[5] = 2;
+        assert!(unpack(&bad).is_none());
+
+        let d = state(3);
+        assert!(envelope_span(&d, 0).is_some());
+        let (start, end) = envelope_span(&d, 0).unwrap();
+        assert_eq!(end - start, 12 + 24 * 3 + 20);
+        assert_eq!(envelope_span(&d, 7).unwrap().0, end + 6 * (12 + 24 * 3 + 20));
+        assert!(envelope_span(&d, -1).is_none() && envelope_span(&d, 8).is_none());
+        // an old state (version < 3), no points, too many points, or a truncated map
+        let mut old = d.clone();
+        old[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(envelope_span(&old, 0).is_none());
+        assert!(envelope_span(&state(0), 0).is_none());
+        let mut many = d.clone();
+        many[4 + 0x1ee + 8..4 + 0x1ee + 12].copy_from_slice(&4097i32.to_le_bytes());
+        assert!(envelope_span(&many, 0).is_none());
+        assert!(envelope_span(&d[..100], 0).is_none());
+    }
+
+    #[test]
+    fn curve_reads_and_writes_sanitise_and_refuse_bad_input() {
+        let mut d = state(3);
+        assert!(maximus_curve(&d, -1).is_empty() && maximus_curve(&d, 8).is_empty());
+        // a stored point with a negative Δx, a NaN level and an infinite tension reads back clean
+        let (start, _) = envelope_span(&d, 0).unwrap();
+        let rec = start + 12;
+        d[rec..rec + 8].copy_from_slice(&(-1.5f64).to_le_bytes());
+        d[rec + 8..rec + 16].copy_from_slice(&f64::NAN.to_le_bytes());
+        d[rec + 16..rec + 20].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert_eq!(maximus_curve(&d, 0)[0], MaximusCurvePoint { dx: 0.0, y: 0.0, tension: 0.0, mode: 0 });
+        // nothing to write: the state is returned as it was
+        assert_eq!(with_maximus_curve(&d, 0, &[]), d);
+        assert_eq!(with_maximus_curve(&d, -1, &[MaximusCurvePoint { dx: 0.0, y: 0.5, tension: 0.0, mode: 0 }]), d);
+        let too_many = vec![MaximusCurvePoint { dx: 0.0, y: 0.0, tension: 0.0, mode: 0 }; 4097];
+        assert_eq!(with_maximus_curve(&d, 0, &too_many), d);
+    }
+
+    #[test]
+    fn parameter_table_limits_mix_and_texts() {
+        assert_eq!(state_param_index("Low band frequency"), 0);
+        assert_eq!(state_param_index("Master mode"), 46);
+        assert_eq!(state_param_index("nope"), -1);
+        // out-of-range indexes and short states have no value
+        let slot = packed(3);
+        assert_eq!(state_param(&slot, -1), None);
+        assert_eq!(state_param(&slot, STATE_PARAM_COUNT), None);
+        assert_eq!(state_param(&slot[..HEADER_SIZE + 8], 2), None);
+        // parameter 5 is the header's mix when it carries one
+        assert_eq!(state_param(&slot, 5), Some(900));
+        let mut no_mix = unpack(&slot).unwrap();
+        no_mix.mix = -1;
+        no_mix.state[4 + 4 * 5..4 + 4 * 6].copy_from_slice(&1234i32.to_le_bytes());
+        let no_mix = pack(&no_mix);
+        assert_eq!(state_param(&no_mix, 5), Some(1234));
+        // writes clamp to the table's range, and parameter 5 writes the mix too
+        let clamped = with_state_param(&slot, 0, 999_999);
+        assert_eq!(state_param(&clamped, 0), Some(65536));
+        // parameter 5 is capped by the LMH mix range, and writes the mix too
+        let mixed = with_state_param(&slot, 5, 1234);
+        assert_eq!(unpack(&mixed).unwrap().mix, 1000);
+        assert_eq!(state_param(&mixed, 5), Some(1000));
+        assert_eq!(with_state_param(&slot, -1, 0), slot);
+        // the value texts
+        assert_eq!(state_param_text(-1, 0), "");
+        assert_eq!(state_param_text(STATE_PARAM_COUNT, 0), "");
+        assert_eq!(state_param_text(0, 0), "30 Hz");
+        assert_eq!(state_param_text(1, 0), "12 dB/oct");
+        assert_eq!(state_param_text(1, 1), "24 dB/oct");
+        assert_eq!(state_param_text(4, 1115), "2.00 ms");
+        assert_eq!(state_param_text(5, 1000), "100.0%");
+        assert_eq!(state_param_text(6, -1), "Off");
+        assert_eq!(state_param_text(6, 0), "5.0 Hz");
+        assert_eq!(state_param_text(7, 0), "On");
+        assert_eq!(state_param_text(8, 0), "-inf dB");
+        assert_eq!(state_param_text(10, 0), "+0%");
+        assert_eq!(state_param_text(11, 0), "No saturation");
+        assert_eq!(state_param_text(11, 100), "Mode B 10%");
+        assert_eq!(state_param_text(11, -100), "Mode A 10%");
+        assert_eq!(state_param_text(13, 0), "Default"); // attack, a non-master band
+        assert_eq!(state_param_text(13 + 39, 0), "0.00 ms"); // the master band's attack has no default text
+        assert_eq!(state_param_text(14, 0), "Default");
+        assert_eq!(state_param_text(14, 1115), "4.00 ms");
+        assert_eq!(state_param_text(15, 2), "2");
+        assert_eq!(state_param_text(16, 0), "0.00 ms");
+        assert_eq!(state_param_text(17, 3), "3");
+        assert_eq!(state_param_text(18, 0), "0.00 ms");
+        assert_eq!(state_param_text(19, 0), "Peak");
+        assert_eq!(state_param_text(19, 1), "RMS");
+    }
+
+    #[test]
     fn the_header_round_trips() {
         let blob = Blob { build: 1, mix: -3, state: vec![1, 2, 3] };
         let bytes = pack(&blob);
@@ -588,6 +695,51 @@ mod tests {
     }
 
     #[test]
+    fn curve_points_and_with_curve_edges() {
+        use crate::curve_editor::CurvePoint;
+        let slot = packed(3);
+        assert!(curve_points(b"nope", 0).is_empty());
+        assert!(curve_points(&slot, -1).is_empty());
+        assert!(curve_points(&slot, 4).is_empty());
+        // the drawn curve clamps cumulative x to 1 and y to 0..1
+        let mut blob = unpack(&slot).unwrap();
+        let (start, _) = envelope_span(&blob.state, 0).unwrap();
+        let rec = start + 12 + 24;
+        blob.state[rec..rec + 8].copy_from_slice(&2.0f64.to_le_bytes());
+        blob.state[rec + 8..rec + 16].copy_from_slice(&2.0f64.to_le_bytes());
+        let wide = pack(&blob);
+        assert_eq!(curve_points(&wide, 0), vec![(0.0, 0.0), (1.0, 1.0), (1.0, 1.0)]);
+
+        // nothing to write, or no such slot / band: the state comes back as it was
+        assert_eq!(with_curve(&slot, 0, &[]), slot);
+        assert_eq!(with_curve(b"nope", 0, &[CurvePoint::new(0.0, 0.0)]), b"nope");
+        assert_eq!(with_curve(&slot, 4, &[CurvePoint::new(0.0, 0.0)]), slot);
+        // a backwards x never makes a negative Δx; y and tension are clamped, the mode is kept
+        let pts = vec![
+            CurvePoint { x: 0.0, y: 0.2, tension: 0.0, mode: 0 },
+            CurvePoint { x: 0.5, y: 2.0, tension: -2.0, mode: 7 },
+            CurvePoint { x: 0.4, y: -1.0, tension: 2.0, mode: 0 },
+        ];
+        let written = with_curve(&slot, 0, &pts);
+        let back = curve_for_editing(&written, 0);
+        assert_eq!(back.iter().map(|p| p.x).collect::<Vec<_>>(), vec![0.0, 0.5, 0.5]);
+        assert_eq!((back[1].y, back[1].tension, back[1].mode), (1.0, -1.0, 7));
+        assert_eq!((back[2].y, back[2].tension), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_parameter_table_ranges_are_ordered_and_named_once() {
+        let table = state_params();
+        let mut names = std::collections::HashSet::new();
+        for (i, p) in table.iter().enumerate() {
+            assert!(names.insert(p.name), "{} is listed twice", p.name);
+            assert!(p.minimum <= p.default && p.default <= p.maximum, "{}", p.name);
+            assert!(!state_param_text(i as i32, p.default).is_empty(), "{} has no text at its default", p.name);
+        }
+        assert_eq!(names.len(), STATE_PARAM_COUNT as usize);
+    }
+
+    #[test]
     fn the_selected_band_is_clamped() {
         let mut slot = packed(3);
         assert_eq!(selected_band(&slot), 0); // a zero-filled UI block stores band 0
@@ -596,6 +748,9 @@ mod tests {
         assert_eq!(selected_band(&slot), 1);
         slot[at..at + 4].copy_from_slice(&9i32.to_le_bytes());
         assert_eq!(selected_band(&slot), 3);
+        slot[at..at + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(selected_band(&slot), 3);
+        assert_eq!(selected_band(&slot[..HEADER_SIZE + 0x1e0]), 3); // no UI block
         assert_eq!(selected_band(b"nope"), 3);
     }
 }

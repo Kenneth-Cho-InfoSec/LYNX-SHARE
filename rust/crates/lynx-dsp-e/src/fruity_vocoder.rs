@@ -657,4 +657,108 @@ mod tests {
         e.process_stereo(&mut l, &mut r, n);
         assert_eq!(l, r);
     }
+
+    /// `tests/tests.cpp` (`fruity_vocoder_engine`): the DLL's goldens for three states,
+    /// sample-exact over 4096 frames, plus the state layout and the knob law.
+    #[test]
+    fn engine_goldens_match_the_dll() {
+        let in_l: Vec<f32> = (0..4096)
+            .map(|i| if i < 3000 { (((i * 37) % 200) as f32 - 100.0) / 128.0 } else { 0.0 })
+            .collect();
+        let in_r: Vec<f32> = (0..4096).map(|i| if (i * 13) % 64 < 32 { 0.5 } else { -0.5 }).collect();
+        let make = |bands: i32, order: i32, listen: i32, swap: bool, levels: &[f32], c: [i32; CONTROLS]| {
+            let mut s = State::default();
+            s.bands = bands;
+            s.order = order;
+            s.listen = listen;
+            s.swap = swap;
+            for (k, v) in levels.iter().enumerate() {
+                s.levels[k] = *v;
+            }
+            s.c = c;
+            s
+        };
+        let run = |s: &State, rate: f64, block: usize, hold_at: i32| {
+            let mut l = in_l.clone();
+            let mut r = in_r.clone();
+            let mut e = Engine::new();
+            e.set_state(s);
+            e.prepare(rate);
+            let mut i = 0;
+            while i < 4096 {
+                let mut len = block.min(4096 - i);
+                if hold_at > i as i32 && hold_at < (i + len) as i32 {
+                    len = hold_at as usize - i;
+                }
+                if i as i32 == hold_at {
+                    let mut t = e.state().clone();
+                    t.c[Control::Hold as usize] = 1;
+                    e.set_state(&t);
+                }
+                e.process_stereo(&mut l[i..i + len], &mut r[i..i + len], len);
+                i += len;
+            }
+            (l, r)
+        };
+        let check = |out: &(Vec<f32>, Vec<f32>), golden: &[(usize, f32)]| {
+            for &(i, g) in golden {
+                assert_eq!(out.0[i], g, "left[{i}]");
+                assert_eq!(out.1[i], g, "right[{i}]");
+            }
+        };
+
+        // 16 bands, order 2, edited band levels, modulator and carrier levels in the mix
+        let a = make(
+            16, 2, 2, false,
+            &[1.0, 0.5, 1.5, 1.0, 0.25, 2.0, 1.0, 1.0, 0.75, 1.25, 1.0, 0.0, 1.0, 1.0, 1.75, 1.0],
+            [0, 65536, 64, 0, 0, 50, 20, 100, 0, 20, 10, 128],
+        );
+        check(&run(&a, 44100.0, 512, -1), &[
+            (100, -0.23145467042922974),
+            (1000, 0.2901436686515808),
+            (2047, 0.03407000005245209),
+            (2500, 0.8314149379730225),
+            (3000, 0.606562614440918),
+            (3500, 0.2637328505516052),
+            (4095, -0.001206810586154461),
+        ]);
+
+        // 64 bands, order 3, inverted synthesis bank shifted by −300 cents, 48 kHz in blocks of 300, Hold from frame 2048
+        let b = make(64, 3, 2, false, &[], [2000, 60000, 90, 1, -300, 120, 15, 300, 0, 0, 5, 150]);
+        check(&run(&b, 48000.0, 300, 2048), &[
+            (100, 0.005184958688914776),
+            (1000, -0.0008608861826360226),
+            (2047, -0.026466617360711098),
+            (2500, -0.009371745400130749),
+            (3000, -0.018949978053569794),
+            (3500, -0.02667868137359619),
+            (4095, -0.021947938948869705),
+        ]);
+
+        // 4 bands, order 1, swapped inputs, narrow 30000…50000 range with the linear scale, 22.05 kHz in blocks of 77
+        let c = make(4, 1, 2, true, &[1.0, 0.8, 1.2, 1.0], [30000, 50000, 0, 0, 700, 180, 300, 40, 0, 64, 0, 160]);
+        check(&run(&c, 22050.0, 77, -1), &[
+            (100, 0.31434211134910583),
+            (1000, -1.953513264656067),
+            (2047, 1.4135023355484009),
+            (2500, 1.539392352104187),
+            (3000, -0.27189597487449646),
+            (3500, -0.11583124846220016),
+            (4095, -0.11583124846220016),
+        ]);
+
+        // FL's state layout, its fields and an invalid band count
+        let bytes = serialise(&a);
+        assert_eq!(bytes.len(), 17 + 16 * 4 + 12 * 4);
+        let parsed = parse(&bytes).unwrap();
+        assert_eq!(parsed.bands, 16);
+        assert_eq!(parsed.levels[5], 2.0);
+        assert_eq!(parsed.c[Control::Release as usize], 100);
+        assert!(parse(&[2, 0, 0, 0, 12, 0, 0, 0]).is_none());
+        // a raw control outside the knob range survives while the knob shows it, clamped
+        assert_eq!(raw_from_knob(0.0, Control::Attack as i32, 5), 5);
+        assert_eq!(raw_from_knob(0.5, Control::Attack as i32, 5), 505);
+        assert_eq!(raw_from_knob(1.0, Control::WetLevel as i32, 250), 250);
+        assert_eq!(raw_from_knob(0.5, Control::FreqScale as i32, 64), 64);
+    }
 }

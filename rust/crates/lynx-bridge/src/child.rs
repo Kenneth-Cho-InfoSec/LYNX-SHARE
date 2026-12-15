@@ -19,6 +19,12 @@ pub const PLUGIN_SANDBOX_ID: &str = "lynx-plugin-host";
 pub const MIN_BLOCK_SIZE: i32 = 16;
 pub const MAX_BLOCK_SIZE: i32 = crate::shared::MAX_FRAMES as i32;
 
+/// `SandboxSlot::open`'s channel count: `jmin (maxChannels, jmax (2, ins, outs))` (at least stereo,
+/// at most the shared block's 32).
+pub fn slot_channels(ins: i32, outs: i32) -> usize {
+    (ins.max(outs).max(2) as usize).min(crate::shared::MAX_CHANNELS)
+}
+
 /// One parameter as the parent's proxy describes it (`RemoteParameter`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParamInfo {
@@ -90,6 +96,8 @@ pub struct Slot<P> {
     /// `hang`: sleep on the next audio block (the timeout test).
     pub hang: bool,
     pub editor_shown: bool,
+    /// The audio buffer's channel count, from the opened plugin's in / out counts.
+    pub channels: usize,
 }
 
 /// The child's message loop.
@@ -175,6 +183,7 @@ impl<H: SandboxHost> Worker<H> {
         };
         match self.host.open(request) {
             Ok((plugin, opened)) => {
+                let channels = slot_channels(opened.ins, opened.outs);
                 let mut answer = Message::new("opened");
                 answer.set("ins", opened.ins);
                 answer.set("outs", opened.outs);
@@ -200,7 +209,7 @@ impl<H: SandboxHost> Worker<H> {
                 }
                 answer.append_child(params);
                 answer.set("ok", true);
-                self.slots.insert(slot, Slot { plugin, hang: false, editor_shown: false });
+                self.slots.insert(slot, Slot { plugin, hang: false, editor_shown: false, channels });
                 answer
             }
             Err(error) => Message::new("opened").with("error", error),
@@ -366,6 +375,18 @@ mod tests {
         // the block size was clamped and the saved state handed to the host
         assert_eq!(worker.host().opened, 1);
         assert_eq!(worker.slot(0).unwrap().plugin.state, "saved");
+        assert_eq!(worker.slot(0).unwrap().channels, 2); // jmin (32, jmax (2, ins, outs))
+    }
+
+    #[test]
+    fn the_slot_channels_are_at_least_stereo_and_at_most_the_block() {
+        // SandboxSlot::open: jmin (SharedBlock::maxChannels, jmax (2, ins, outs))
+        assert_eq!(slot_channels(0, 0), 2);
+        assert_eq!(slot_channels(1, 1), 2);
+        assert_eq!(slot_channels(16, 2), 16);
+        assert_eq!(slot_channels(1, 32), 32);
+        assert_eq!(slot_channels(64, 64), 32); // clamped to the shared block
+        assert_eq!(slot_channels(-4, 0), 2);
     }
 
     #[test]

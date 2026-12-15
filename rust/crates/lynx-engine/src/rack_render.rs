@@ -1,6 +1,6 @@
 //! Port of `src/core/RackRenderer.h` / `RackRenderer.cpp`, in slices: the mixer-matrix laws, the level helpers, the
 //! buffer allocation, the mixer/task graphs, the FL automation timing, and now the split (render-ahead boundary),
-//! the piece planning, and the serial `process` / chunk / track bodies with freeze / bounce.
+//! the piece planning, and the serial `process` / chunk / track bodies with freeze / bounce, and the Master's level.
 //!
 //! Boundary: the C++ pan kernel runs in x87 extended precision (`FlVoiceProcessor.h`'s `panLaw`); this port evaluates the
 //! same circular law in `f64`, so the last bits of a panned gain can differ. Instrument and effect DSP themselves are
@@ -2175,6 +2175,72 @@ pub fn event_lanes(song: &Song, first_slot: i32, max_automations: i32) -> (Vec<E
         shared_lanes.push(group);
     }
     (lanes, shared_lanes, slot)
+}
+
+/// `updateAutomation`'s event-lane read in Song mode: the value a lane's pattern events give at song `tick`
+/// from the pattern clips playing it (sorted by start), and the start of the clip that gave it (-inf before
+/// the first). Inside a clip the events play at the clip's own position, after one the value it ended with.
+pub fn event_lane_value(song: &Song, pattern_clips: &[Vec<usize>], lane: &EventLane, tick: f64, pattern_length: &[i64]) -> (f32, f64) {
+    let mut value = f32::NAN;
+    let mut from = f64::NEG_INFINITY;
+    if lane.pattern < 0 || lane.lane < 0 {
+        return (value, from);
+    }
+    let p = lane.pattern as usize;
+    let Some(pattern) = song.patterns.get(p) else { return (value, from) };
+    let Some(events) = pattern.events.get(lane.lane as usize) else { return (value, from) };
+    let Some(clips) = pattern_clips.get(p) else { return (value, from) };
+    let period = pattern_length.get(p).copied().unwrap_or(0);
+    for &i in clips {
+        let Some(c) = song.playlist.get(i) else { continue };
+        if tick < c.start as f64 {
+            break;
+        }
+        let at = if tick < c.end() as f64 { tick } else { c.end() as f64 - 1.0 };
+        value = events.value_at(lynx_core::song::pattern_tick_in_clip(c, at, period));
+        from = c.start as f64;
+    }
+    (value, from)
+}
+
+/// `updateAutomation`'s event-lane values: each unshared lane writes its own slot; a target several patterns'
+/// lanes drive takes the value of the pattern whose clip started last (a tie: the group's first, bound lane).
+pub fn event_lane_values(
+    song: &Song,
+    pattern_clips: &[Vec<usize>],
+    lanes: &[EventLane],
+    shared_lanes: &[Vec<i32>],
+    tick: f64,
+    pattern_length: &[i64],
+    values: &mut [f32],
+) {
+    for lane in lanes.iter().filter(|lane| lane.shared < 0) {
+        let (v, _) = event_lane_value(song, pattern_clips, lane, tick, pattern_length);
+        if lane.slot >= 0 {
+            if let Some(slot) = values.get_mut(lane.slot as usize) {
+                *slot = v;
+            }
+        }
+    }
+    for group in shared_lanes {
+        let mut best = f64::NEG_INFINITY;
+        let mut value = f32::NAN;
+        for &k in group {
+            let Some(lane) = lanes.get(k as usize) else { continue };
+            let (v, from) = event_lane_value(song, pattern_clips, lane, tick, pattern_length);
+            if from > best {
+                best = from;
+                value = v;
+            }
+        }
+        if let Some(first) = group.first().and_then(|&k| lanes.get(k as usize)) {
+            if first.shared >= 0 {
+                if let Some(slot) = values.get_mut(first.shared as usize) {
+                    *slot = value;
+                }
+            }
+        }
+    }
 }
 
 // --- the mixer graph ------------------------------------------------------------------------------------------------
@@ -4519,7 +4585,7 @@ impl RackCore {
                 }
             }
         }
-        self.process_track(song, graph, 0, n, offset, live);
+        self.process_master(song, graph, n, offset, live);
         // 4) inserts with a hardware output target: their post-fader output into the device buses
         // (RackRenderer::chunkMaster's tail; only while a device plays live)
         if let Some(state) = state {
@@ -4572,6 +4638,34 @@ impl RackCore {
         }
         let track = &song.mixer[t as usize];
         let silent = track.muted || !graph.mixer_audible.get(t as usize).copied().unwrap_or(true);
+        self.gather_inputs(song, graph, t, n, offset, live, silent);
+        // the fader matrix (VCA gain included), gliding from the last block; a muted insert targets zero
+        let mut level = mixer_matrix_stereo(track, track.volume, track.pan, song.pan_triangular, track.stereo);
+        let vg = vca_gain(song, t);
+        if vg != 1.0 {
+            level.ll *= vg;
+            level.rl *= vg;
+            level.lr *= vg;
+            level.rr *= vg;
+        }
+        let target = if silent { MixerMatrix { ll: 0.0, rl: 0.0, lr: 0.0, rr: 0.0 } } else { level };
+        let from = if self.last_track_gain[t as usize].ll.is_nan() { target } else { self.last_track_gain[t as usize] };
+        let lin: Vec<f32> = self.buffers.mix[at..at + n].to_vec();
+        let rin: Vec<f32> = self.buffers.mix[at + frames..at + frames + n].to_vec();
+        let mut lo = vec![0.0f32; n];
+        let mut ro = vec![0.0f32; n];
+        let reached = apply_matrix(&lin, &rin, &mut lo, &mut ro, n, from, &target);
+        self.buffers.mix[at..at + n].copy_from_slice(&lo);
+        self.buffers.mix[at + frames..at + frames + n].copy_from_slice(&ro);
+        self.last_track_gain[t as usize] = reached;
+        self.track_active[t as usize] = if silent { 2 } else { 1 };
+    }
+
+    /// The input half of one track's block (`processTrack` before its fader): sum its channels, pull its sends /
+    /// taps, mix its live input, and copy its pre-fader tap (its mute ramps at the fader's step).
+    fn gather_inputs(&mut self, song: &Song, graph: &MixerGraph, t: i32, n: usize, offset: usize, live: Option<&LiveCtx>, silent: bool) {
+        let frames = self.buffers.frames as usize;
+        let at = t as usize * 2 * frames;
         // sumChannelsInto: this insert's channels
         let channels = song.channels.size().min(MAX_RENDER_CHANNELS);
         self.sum_channels_into(song, t, channels, n);
@@ -4602,26 +4696,45 @@ impl RackCore {
             self.last_pre_gain[t as usize] = g;
             self.tap_active[pre_tap as usize] = 1;
         }
-        // the fader matrix (VCA gain included), gliding from the last block; a muted insert targets zero
-        let mut level = mixer_matrix_stereo(track, track.volume, track.pan, song.pan_triangular, track.stereo);
-        let vg = vca_gain(song, t);
-        if vg != 1.0 {
-            level.ll *= vg;
-            level.rl *= vg;
-            level.lr *= vg;
-            level.rr *= vg;
+    }
+
+    /// `RackRenderer::chunkMaster`'s Master path: a foreign Master is another renderer's (nothing here, as in the
+    /// C++), otherwise the same input gathering as an insert, then the Master's level from `master_levels`. The
+    /// Master is not a `processTrack` insert: no VCA gain, and its mute / live levels / automation come from
+    /// `master_levels`. A muted Master's meter level needs a `MeterBank`, which this slice does not have.
+    fn process_master(&mut self, song: &Song, graph: &MixerGraph, n: usize, offset: usize, live: Option<&LiveCtx>) {
+        if self.foreign_track(0) {
+            return;
         }
-        let target = if silent { MixerMatrix { ll: 0.0, rl: 0.0, lr: 0.0, rr: 0.0 } } else { level };
-        let from = if self.last_track_gain[t as usize].ll.is_nan() { target } else { self.last_track_gain[t as usize] };
-        let lin: Vec<f32> = self.buffers.mix[at..at + n].to_vec();
-        let rin: Vec<f32> = self.buffers.mix[at + frames..at + frames + n].to_vec();
+        let frames = self.buffers.frames as usize;
+        self.buffers.mix[..2 * frames].fill(0.0);
+        let master = &song.mixer[0];
+        self.gather_inputs(song, graph, 0, n, offset, live, master.muted);
+        let comp = Compensation::default();
+        let view = AutomationClipsView::default();
+        let target = master_levels(
+            song,
+            &MasterLevelInput {
+                comp: &comp,
+                view: &view,
+                live: None,
+                has_automation: false,
+                mixer_volume_auto: -1,
+                mixer_pan_auto: -1,
+                meters: false,
+            },
+        )
+        .target;
+        let from = if self.last_track_gain[0].ll.is_nan() { target } else { self.last_track_gain[0] };
+        let lin: Vec<f32> = self.buffers.mix[..n].to_vec();
+        let rin: Vec<f32> = self.buffers.mix[frames..frames + n].to_vec();
         let mut lo = vec![0.0f32; n];
         let mut ro = vec![0.0f32; n];
         let reached = apply_matrix(&lin, &rin, &mut lo, &mut ro, n, from, &target);
-        self.buffers.mix[at..at + n].copy_from_slice(&lo);
-        self.buffers.mix[at + frames..at + frames + n].copy_from_slice(&ro);
-        self.last_track_gain[t as usize] = reached;
-        self.track_active[t as usize] = if silent { 2 } else { 1 };
+        self.buffers.mix[..n].copy_from_slice(&lo);
+        self.buffers.mix[frames..frames + n].copy_from_slice(&ro);
+        self.last_track_gain[0] = reached;
+        self.track_active[0] = if master.muted { 2 } else { 1 };
     }
 
     /// Bounce / freeze render: renders `total_samples` through `process` in blocks of at most `block` samples,
@@ -4854,6 +4967,83 @@ pub fn channel_knob_cents(
         }
     }
     c.sampler.pitch * 100.0
+}
+
+// --- the Master's level (RackRenderer::chunkMaster's pure part) -------------------------------------------------------
+
+/// `liveLevel`: a level as the UI last set it (the snapshot's live atomics), or the snapshot's own value when
+/// there is no live snapshot or the index is out of range.
+pub fn live_level(values: Option<&[AtomicF32]>, index: i32, fallback: f32) -> f32 {
+    if index < 0 {
+        return fallback;
+    }
+    match values {
+        Some(v) if (index as usize) < v.len() => v[index as usize].load(),
+        _ => fallback,
+    }
+}
+
+/// What `chunkMaster` works out for the Master: the matrix its fader applies, and the level its meter shows
+/// while it is muted (FL meters a muted insert's own level).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MasterLevels {
+    pub target: MixerMatrix,
+    pub muted_level: Option<MixerMatrix>,
+}
+
+/// The renderer's Master-level reads: the automation values and the UI's live levels.
+pub struct MasterLevelInput<'a> {
+    pub comp: &'a Compensation<'a>,
+    pub view: &'a AutomationClipsView<'a>,
+    pub live: Option<&'a LiveLevels>,
+    pub has_automation: bool,
+    pub mixer_volume_auto: i32,
+    pub mixer_pan_auto: i32,
+    pub meters: bool,
+}
+
+/// `chunkMaster`'s Master level: the fader / pan / separation matrix with FL's live levels and automation, the
+/// mute (a zero target), and - for a muted Master whose meter runs, unless muted inserts skip - the level it shows.
+/// Without a mixer the Master stays at unity.
+pub fn master_levels(song: &Song, inp: &MasterLevelInput) -> MasterLevels {
+    let mut target = MixerMatrix::default();
+    let mut muted_level = None;
+    if !song.mixer.is_empty() {
+        let master = &song.mixer[0];
+        let fader = live_level(inp.live.map(|l| l.mixer_volume.as_slice()), 0, master.volume);
+        let knob = live_level(inp.live.map(|l| l.mixer_pan.as_slice()), 0, master.pan);
+        let volume = if inp.has_automation {
+            automated_level(song, inp.comp, inp.view, inp.mixer_volume_auto, fader, 0)
+        } else {
+            fader
+        };
+        let pan = if inp.has_automation {
+            automated_level(song, inp.comp, inp.view, inp.mixer_pan_auto, (knob + 1.0) * 0.5, 0) * 2.0 - 1.0
+        } else {
+            knob
+        };
+        let stereo = live_level(inp.live.map(|l| l.mixer_stereo.as_slice()), 0, master.stereo);
+        let level = mixer_matrix_stereo(master, volume, pan, song.pan_triangular, stereo);
+        target = if master.muted { MixerMatrix { ll: 0.0, rl: 0.0, lr: 0.0, rr: 0.0 } } else { level };
+        if master.muted && inp.meters && !song.muted_inserts_skip {
+            muted_level = Some(level);
+        }
+    }
+    MasterLevels { target, muted_level }
+}
+
+/// The peaks a muted Master's meter accumulates from its level: `(left, right)` of the matrixed block, without
+/// the mute.
+pub fn muted_peak(m: &MixerMatrix, l: &[f32], r: &[f32]) -> (f32, f32) {
+    let n = l.len().min(r.len());
+    let (mut pl, mut pr) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        let a = m.ll * l[i] + m.rl * r[i];
+        let b = m.rr * r[i] + m.lr * l[i];
+        pl = pl.max(a.abs());
+        pr = pr.max(b.abs());
+    }
+    (pl, pr)
 }
 
 // --- render taps (RackRenderer.h `RenderTaps`, RackRenderer.cpp `copyToRenderTap`) ------------------------------------

@@ -4,7 +4,8 @@
 //! the clicked clip; on a clip with markers a double-click on its flag strip adds one, and Alt + drag near a marker
 //! moves it. Each is one undoable edit; a clip whose channel other clips also play gets its own channel first.
 //!
-//! `ClipSample`'s warp switch is kept here as the two helpers it needs (the module is not ported yet).
+//! `ClipSample`'s warp switch (`isWarped`, `warpedBeats`, `setWarp`) lives here; the rest of the module is
+//! `clip_sample.rs`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

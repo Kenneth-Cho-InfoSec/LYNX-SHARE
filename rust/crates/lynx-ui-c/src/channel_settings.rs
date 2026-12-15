@@ -1,7 +1,7 @@
 //! Slice of `src/ui/ChannelSettings.cpp`: which instrument kinds have a settings window, the channel
 //! frame's header geometry, and its tab model. The windows themselves stay host glue.
 
-use lynx_core::song::channel::InstrumentKind;
+use lynx_core::song::channel::{ChannelDef, InstrumentKind};
 
 /// Whether a channel button of this kind opens a settings window (a hosted plugin, the Patcher,
 /// DirectWave and the video player have their own windows instead).
@@ -73,6 +73,66 @@ pub fn channel_tabs_one_size(kind: InstrumentKind) -> bool {
     kind == InstrumentKind::Sampler
 }
 
+/// Whether the channel has LYNX's "Envelope / instrument" page: the synth and the sampler.
+pub fn has_envelope_tab(kind: InstrumentKind) -> bool {
+    matches!(kind, InstrumentKind::Synth | InstrumentKind::Sampler)
+}
+
+/// Whether the instrument page is the model page (a knob list) rather than the sampler settings.
+/// The C++ also asks `lynxdrums::isDrum`; that is the four LYNX drums, listed here.
+pub fn is_model_kind(kind: InstrumentKind) -> bool {
+    use InstrumentKind::*;
+    matches!(
+        kind,
+        Sakura
+            | Drumpad
+            | Boobass
+            | Drumsynth
+            | Harmless
+            | Harmor
+            | Gms
+            | Morphine
+            | Ogun
+            | Minisynth
+            | Dx10
+            | Kepler
+            | KeplerExo
+            | Poizone
+            | Fruitkick
+            | Bassdrum
+            | Toxic
+            | Threeosc
+            | Autogun
+            | Transistorbass
+            | Simsynth
+            | Wasp
+            | Plucked
+            | Beepmap
+            | Sawer
+            | Flkeys
+            | Granulizer
+            | Drumaxx
+            | Slayer
+            | Fruitydance
+            | Sytrus
+            | PocketSuperSaw
+            | Braid
+            | Kick
+            | Snare
+            | Clap
+            | Hat
+    )
+}
+
+/// Whether a Patcher node has a built-in generator editor: the instrument page of a channel, plus
+/// the envelope tab for the synth and the sampler.
+pub fn has_node_editor(channel: &ChannelDef) -> bool {
+    let kind = channel.instrument;
+    matches!(kind, InstrumentKind::Synth | InstrumentKind::Sampler)
+        || is_model_kind(kind)
+        || matches!(kind, InstrumentKind::Tetra | InstrumentKind::Helix | InstrumentKind::LynxModel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +170,122 @@ mod tests {
         assert_eq!(instrument_tab_title(InstrumentKind::Harmless), "Plugin");
         assert!(channel_tabs_one_size(InstrumentKind::Sampler));
         assert!(!channel_tabs_one_size(InstrumentKind::Synth));
+    }
+
+    #[test]
+    fn envelope_tab_only_for_synth_and_sampler() {
+        // ChannelSettings.cpp `hasEnvelopeTab`
+        assert!(has_envelope_tab(InstrumentKind::Synth));
+        assert!(has_envelope_tab(InstrumentKind::Sampler));
+        for k in [
+            InstrumentKind::Plugin,
+            InstrumentKind::AudioClip,
+            InstrumentKind::Fruityslicer,
+            InstrumentKind::Sytrus,
+            InstrumentKind::Kick,
+        ] {
+            assert!(!has_envelope_tab(k), "{k:?}");
+        }
+        // having a settings window does not imply an envelope tab
+        assert!(has_channel_settings(InstrumentKind::Fruityslicer));
+        assert!(!has_envelope_tab(InstrumentKind::Fruityslicer));
+    }
+
+    #[test]
+    fn model_kinds_match_the_cpp_list() {
+        // ChannelSettings.cpp `isModelKind`: every listed kind, the drums via lynxdrums::isDrum
+        for k in [
+            InstrumentKind::Sakura,
+            InstrumentKind::Drumpad,
+            InstrumentKind::Boobass,
+            InstrumentKind::Drumsynth,
+            InstrumentKind::Harmless,
+            InstrumentKind::Harmor,
+            InstrumentKind::Gms,
+            InstrumentKind::Morphine,
+            InstrumentKind::Ogun,
+            InstrumentKind::Minisynth,
+            InstrumentKind::Dx10,
+            InstrumentKind::Kepler,
+            InstrumentKind::KeplerExo,
+            InstrumentKind::Poizone,
+            InstrumentKind::Fruitkick,
+            InstrumentKind::Bassdrum,
+            InstrumentKind::Toxic,
+            InstrumentKind::Threeosc,
+            InstrumentKind::Autogun,
+            InstrumentKind::Transistorbass,
+            InstrumentKind::Simsynth,
+            InstrumentKind::Wasp,
+            InstrumentKind::Plucked,
+            InstrumentKind::Beepmap,
+            InstrumentKind::Sawer,
+            InstrumentKind::Flkeys,
+            InstrumentKind::Granulizer,
+            InstrumentKind::Drumaxx,
+            InstrumentKind::Slayer,
+            InstrumentKind::Fruitydance,
+            InstrumentKind::Sytrus,
+            InstrumentKind::PocketSuperSaw,
+            InstrumentKind::Braid,
+            InstrumentKind::Kick,
+            InstrumentKind::Snare,
+            InstrumentKind::Clap,
+            InstrumentKind::Hat,
+        ] {
+            assert!(is_model_kind(k), "{k:?}");
+        }
+        for k in [
+            InstrumentKind::Synth,
+            InstrumentKind::Sampler,
+            InstrumentKind::AudioClip,
+            InstrumentKind::Plugin,
+            InstrumentKind::Patcher,
+            InstrumentKind::Directwave,
+            InstrumentKind::Videoplayer,
+            InstrumentKind::Soundfont,
+            InstrumentKind::Layer,
+            InstrumentKind::Dashboard,
+            InstrumentKind::Voltage,
+            InstrumentKind::Vfx,
+            InstrumentKind::Wavetraveller,
+            InstrumentKind::Fruityslicer,
+            InstrumentKind::Slicex,
+            InstrumentKind::Fpc,
+            InstrumentKind::Tetra,
+            InstrumentKind::Helix,
+            InstrumentKind::LynxModel,
+            InstrumentKind::Controller,
+            InstrumentKind::MidiOut,
+        ] {
+            assert!(!is_model_kind(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn patcher_node_editors() {
+        // ChannelSettings.cpp `hasNodeEditor`: synth / sampler, the model kinds, Tetra, Helix and LynxModel
+        let node = |kind| ChannelDef { instrument: kind, ..ChannelDef::default() };
+        for k in [
+            InstrumentKind::Synth,
+            InstrumentKind::Sampler,
+            InstrumentKind::Sytrus,
+            InstrumentKind::Kick,
+            InstrumentKind::Tetra,
+            InstrumentKind::Helix,
+            InstrumentKind::LynxModel,
+        ] {
+            assert!(has_node_editor(&node(k)), "{k:?}");
+        }
+        for k in [
+            InstrumentKind::Plugin,
+            InstrumentKind::Patcher,
+            InstrumentKind::AudioClip,
+            InstrumentKind::Fpc,
+            InstrumentKind::Soundfont,
+            InstrumentKind::MidiOut,
+        ] {
+            assert!(!has_node_editor(&node(k)), "{k:?}");
+        }
     }
 }

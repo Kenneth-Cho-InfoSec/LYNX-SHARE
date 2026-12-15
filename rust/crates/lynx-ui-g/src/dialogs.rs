@@ -120,6 +120,45 @@ pub enum MenuRow {
 // --- the dialog window's model ------------------------------------------------------------------
 
 /// The frame's sizes (DialogFrame.h).
+/// FL's message text width and the row under it: as wide as the text and its sign.
+pub const FL_MESSAGE_TEXT_WIDTH: i32 = 380;
+
+pub fn fl_message_row_width(has_icon: bool) -> i32 {
+    FL_MESSAGE_TEXT_WIDTH + if has_icon { 46 } else { 0 }
+}
+
+/// How FL's message window places its buttons: two or fewer in a row (Return on the first, Escape on
+/// the last), three or more stacked one under the other (Escape gives 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlMessageButtons {
+    Row { return_index: Option<usize>, escape_index: Option<usize> },
+    Stacked,
+}
+
+pub fn fl_message_buttons(count: usize) -> FlMessageButtons {
+    if count > 2 {
+        return FlMessageButtons::Stacked;
+    }
+    FlMessageButtons::Row {
+        return_index: (count > 0).then_some(0),
+        escape_index: count.checked_sub(1).filter(|_| count > 1),
+    }
+}
+
+/// The exclusive choice FL's message opens with: clamped into the options (None when there are none).
+pub fn fl_message_option(option: i32, count: usize) -> Option<usize> {
+    if count == 0 {
+        None
+    } else {
+        Some(option.clamp(0, count as i32 - 1) as usize)
+    }
+}
+
+/// The choice a message answers with: the ticked one, else the first (0).
+pub fn fl_message_chosen_option(selected: &[bool]) -> usize {
+    selected.iter().position(|on| *on).unwrap_or(0)
+}
+
 pub const DIALOG_TITLE_ROW_HEIGHT: i32 = 44;
 pub const DIALOG_ACCENT_STRIP: i32 = 3;
 pub const DIALOG_PADDING: i32 = 24;
@@ -974,6 +1013,30 @@ mod tests {
         assert!(!r.blocks_input());
         r.shown();
         assert_eq!(r.state, ModalState::Modal);
+    }
+
+    // Dialogs.cpp FlMessageWindow
+    #[test]
+    fn fl_messages_size_their_rows_and_place_their_buttons() {
+        assert_eq!(fl_message_row_width(false), 380);
+        assert_eq!(fl_message_row_width(true), 426);
+        assert_eq!(fl_message_buttons(0), FlMessageButtons::Row { return_index: None, escape_index: None });
+        assert_eq!(fl_message_buttons(1), FlMessageButtons::Row { return_index: Some(0), escape_index: None });
+        assert_eq!(fl_message_buttons(2), FlMessageButtons::Row { return_index: Some(0), escape_index: Some(1) });
+        assert_eq!(fl_message_buttons(3), FlMessageButtons::Stacked);
+        assert_eq!(fl_message_buttons(5), FlMessageButtons::Stacked);
+    }
+
+    // Dialogs.cpp FlMessageWindow (the exclusive choices)
+    #[test]
+    fn fl_message_options_start_clamped_and_answer_the_first_tick() {
+        assert_eq!(fl_message_option(-1, 3), Some(0));
+        assert_eq!(fl_message_option(1, 3), Some(1));
+        assert_eq!(fl_message_option(9, 3), Some(2));
+        assert_eq!(fl_message_option(0, 0), None);
+        assert_eq!(fl_message_chosen_option(&[false, true, false]), 1);
+        assert_eq!(fl_message_chosen_option(&[false, false]), 0);
+        assert_eq!(fl_message_chosen_option(&[]), 0);
     }
 
     #[test]

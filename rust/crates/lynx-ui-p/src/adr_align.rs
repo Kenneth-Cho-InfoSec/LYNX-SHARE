@@ -53,6 +53,9 @@ pub fn read_wav_24bit_mono(bytes: &[u8]) -> Option<Vec<f32>> {
         return None;
     }
     let n = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize / 3;
+    if 44 + n * 3 > bytes.len() {
+        return None; // the data length claims more than the file holds
+    }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let p = 44 + i * 3;
@@ -541,5 +544,99 @@ mod tests {
             channel: 0,
         };
         assert_eq!(AlignWorker::spawn_with(job, |_, _| Err(AlignError::Failed("no map".into()))).join(), AlignProgress::Failed("no map".into()));
+    }
+
+    #[test]
+    fn the_wav_edges_and_the_reader_refusals() {
+        // nothing to write: a bare 44-byte header
+        let empty = wav_24bit_mono(&[], 48000.0);
+        assert_eq!(empty.len(), 44);
+        assert_eq!(u32::from_le_bytes(empty[40..44].try_into().unwrap()), 0);
+        assert_eq!(read_wav_24bit_mono(&empty), Some(vec![]));
+        // the rate is rounded and at least 1
+        assert_eq!(u32::from_le_bytes(wav_24bit_mono(&[0.0], 48000.6)[24..28].try_into().unwrap()), 48001);
+        assert_eq!(u32::from_le_bytes(wav_24bit_mono(&[0.0], 0.0)[24..28].try_into().unwrap()), 1);
+        // samples clamp both ways
+        let back = read_wav_24bit_mono(&wav_24bit_mono(&[-2.0, 2.0], 48000.0)).unwrap();
+        assert!((back[0] + 1.0).abs() < 1e-6 && (back[1] - 1.0).abs() < 1e-6);
+        // short, and every wrong header field
+        let w = wav_24bit_mono(&[0.0], 48000.0);
+        assert!(read_wav_24bit_mono(&w[..43]).is_none());
+        for at in [0usize, 8, 36] {
+            let mut bad = w.clone();
+            bad[at] = b'X';
+            assert!(read_wav_24bit_mono(&bad).is_none(), "header byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_wav_is_refused_not_a_panic() {
+        let w = wav_24bit_mono(&[0.0, 0.5], 48000.0);
+        // one byte short: the header still claims the whole data
+        assert_eq!(read_wav_24bit_mono(&w[..w.len() - 1]), None);
+        // the data length field inflated by one sample
+        let mut claims = w.clone();
+        let n = u32::from_le_bytes(claims[40..44].try_into().unwrap()) + 3;
+        claims[40..44].copy_from_slice(&n.to_le_bytes());
+        assert_eq!(read_wav_24bit_mono(&claims), None);
+        // the whole file still reads
+        assert_eq!(read_wav_24bit_mono(&w).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn guide_clip_boundaries_and_prepare_edges() {
+        use lynx_core::song::channel::ChannelDef;
+        use lynx_core::song::clip::{Clip, ClipKind};
+
+        let mut song = Song::make_default();
+        song.channels.push(ChannelDef { name: "guide".into(), mixer_track: 1, ..Default::default() });
+        let guide = song.channels.size() as i32 - 1;
+        let clip = |song: &Song, start: f64, length: f64, uid: u64| Clip {
+            channel: guide,
+            kind: ClipKind::Audio,
+            start: videotrack::ticks_for_seconds(song, start).round() as i64,
+            length: videotrack::ticks_for_seconds(song, length).round() as i64,
+            uid,
+            ..Default::default()
+        };
+        let cue = AdrCue { id: "A".into(), r#in: 2.0, out: 4.0, ..Default::default() };
+        // a clip over the cue, then ones that only touch its edges: they do not match
+        song.playlist.push(clip(&song, 2.0, 2.0, 1));
+        song.playlist.push(clip(&song, 1.0, 1.0, 2)); // ends exactly at the in point
+        song.playlist.push(clip(&song, 4.0, 1.0, 3)); // starts exactly at the out point
+        assert_eq!(guide_clip_index(&song, &cue, 1), Some(0));
+
+        // a take with no audio is no job, like a guide with none
+        let sr = 16000.0;
+        assert!(prepare_align(&cue, vec![1.0], sr, vec![], sr, 0.0, 1.0, "x".into(), 0, 0).is_none());
+        assert!(prepare_align(&cue, vec![], sr, vec![1.0], sr, 0.0, 1.0, "x".into(), 0, 0).is_none());
+        // a negative insert is no guide insert
+        assert_eq!(align_source(&song, &cue, 1, -1), Err(AlignSourceError::NoGuideInsert));
+    }
+
+    #[test]
+    fn a_cancelled_worker_drops_a_finished_result() {
+        let job = AlignJob {
+            from: 0.0,
+            to: 1.0,
+            name: String::new(),
+            path: String::new(),
+            guide: vec![],
+            guide_rate: 16000.0,
+            take: vec![],
+            take_rate: 16000.0,
+            track: 0,
+            channel: 0,
+        };
+        // the work returns a WAV, but the cancel flag is set: the result is dropped
+        let w = AlignWorker::spawn_with(job, |_, cancel| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(vec![9])
+        });
+        assert_eq!(w.last(), &AlignProgress::Started); // cancel() alone changes no progress
+        w.cancel();
+        assert_eq!(w.join(), AlignProgress::Cancelled);
     }
 }

@@ -65,7 +65,7 @@ Inline Rust tests mirror the matching C++ suites:
 - `Markers165Tests.inc` `markers165_export_plays_straight_through_like_fl` (`makeRenderSong` keeps markers, drops their actions) and the export-spans part of `Community190riTests.inc` `community190ri_marker_skips_chain` (chained skips/pause/loop spans; the playback beats are `MarkerPlan.h` in `lynx-core`) → `export_render::tests`
 - `Rea167lTests.inc` `rea167l_export_wav_extras_match_fl` (FL's exact extra bytes, `wavExtras` from a song, defaults) and `rea167l_export_wav_extras_song_markers` (markers at their time, selection offset, `appendWavExtras` / `wavDataFrames`) → `export_render::tests`
 
-`cargo test -p lynx-core-f`: 96 passed, 0 failed. Hardware-output property tests (layout oracle + cap monotonicity/order invariance, routing per-mode/centred/superposition/short-buffer, target list + name-suffix/monotone availability, hardware-outputs file estimate/channel-count/naming) are in `hardware_output::tests`.
+`cargo test -p lynx-core-f`: 104 passed, 0 failed. Hardware-output property tests (layout oracle + cap monotonicity/order invariance, routing per-mode/centred/superposition/short-buffer, target list + name-suffix/monotone availability, hardware-outputs file estimate/channel-count/naming) are in `hardware_output::tests`.
 
 ## Remaining work
 

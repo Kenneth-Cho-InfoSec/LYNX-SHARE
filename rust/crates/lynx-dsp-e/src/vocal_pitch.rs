@@ -1279,6 +1279,193 @@ mod tests {
         assert!((note_to_hz(69.0, 440.0) - 440.0).abs() < 1e-9);
     }
 
+    /// The scale / note-choice checks of `tests/LynxTuneTests95.inc`
+    /// (`vocal_scales_and_note_choice_round95`).
+    #[test]
+    fn scales_and_note_choice_match_the_cpp() {
+        assert_eq!(scale_mask(Scale::Major, 0, 0xfff), 0b101010110101); // C D E F G A B
+        assert_eq!(scale_mask(Scale::Minor, 9, 0xfff), 0b101010110101); // A minor = C major's notes
+        assert_eq!(scale_mask(Scale::Chromatic, 5, 0xfff), 0xfff);
+        assert_eq!(scale_mask(Scale::Custom, 3, 0x81), 0x81);
+        assert_eq!(
+            scale_mask(Scale::MajorPentatonic, 7, 0xfff),
+            (1 << 7) | (1 << 9) | (1 << 11) | (1 << 2) | (1 << 4)
+        );
+        // a negative key wraps like the C++ (key = ((key % 12) + 12) % 12)
+        assert_eq!(scale_mask(Scale::Major, -12, 0xfff), scale_mask(Scale::Major, 0, 0xfff));
+
+        let c_major = scale_mask(Scale::Major, 0, 0xfff);
+        assert_eq!(nearest_note(61.4, c_major, -1, 0.0), 62); // C#+40 → D
+        assert_eq!(nearest_note(61.4, 0xfff, -1, 0.0), 61); // chromatic → C#
+        assert_eq!(nearest_note(60.45, 0xfff, -1, 0.0), 60);
+        // hysteresis: a note wobbling just past the midpoint stays on its current target
+        assert_eq!(nearest_note(60.55, 0xfff, 60, 0.1), 60);
+        assert_eq!(nearest_note(60.65, 0xfff, 60, 0.1), 61);
+        // an empty mask behaves like the chromatic one; `current` is only kept while it is allowed
+        assert_eq!(nearest_note(61.4, 0, -1, 0.0), 61);
+        assert_eq!(nearest_note(61.4, c_major, 61, 0.0), 62);
+        assert!((hz_to_note(440.0, 440.0) - 69.0).abs() < 1e-12);
+        assert!((note_to_hz(60.0, 432.0) - 432.0 * (-9.0f64 / 12.0).exp2()).abs() < 1e-9);
+
+        assert_eq!(detect_key(&[0.0; 12]), (-1, Scale::Major)); // an empty histogram
+        let all = [
+            Scale::Chromatic, Scale::Major, Scale::Minor, Scale::HarmonicMinor, Scale::MelodicMinor,
+            Scale::MajorPentatonic, Scale::MinorPentatonic, Scale::Blues, Scale::Dorian, Scale::Mixolydian,
+            Scale::Phrygian, Scale::Lydian, Scale::Locrian, Scale::Custom, Scale::WholeTone, Scale::Diminished,
+        ];
+        assert_eq!(all.len(), SCALE_COUNT_ALL);
+        for s in all {
+            assert!(!scale_name(s).is_empty());
+        }
+    }
+
+    /// A synthetic vowel: harmonics of `f0` through one resonance, at `fs`.
+    fn vowel(fs: f64, n: usize, f0: impl Fn(f64) -> f64) -> Vec<f32> {
+        let mut ph = 0.0;
+        (0..n)
+            .map(|i| {
+                let f = f0(i as f64 / fs);
+                ph += 2.0 * PI * f / fs;
+                let mut v = 0.0;
+                let mut k = 1;
+                while (k as f64) * f < 8000.0 {
+                    let fk = k as f64 * f;
+                    let res = 1.0 / (1.0 + ((fk - 700.0) / 120.0).powi(2)).sqrt() + 0.1;
+                    v += 0.2 * res / (1.0 + fk / 400.0) * (k as f64 * ph).sin();
+                    k += 1;
+                }
+                v as f32
+            })
+            .collect()
+    }
+
+    fn cents(hz: f64, reference: f64) -> f64 {
+        1200.0 * (hz / reference).log2()
+    }
+
+    /// `tests/LynxTuneTests95.inc` (`vocal_pitch_detector_accuracy_round95`): within 1 cent on
+    /// steady synthetic vowels at three rates, 82 Hz … 700 Hz; silence and noise are not voiced.
+    #[test]
+    fn detector_accuracy_across_rates() {
+        let mut worst = 0.0f64;
+        let mut voiced_share = 0;
+        let mut frames = 0;
+        for &fs in &[44100.0, 48000.0, 96000.0] {
+            for &hz in &[82.0, 110.0, 196.0, 261.63, 440.0, 700.0] {
+                let x = vowel(fs, (fs * 0.6) as usize, |_| hz);
+                let mut det = PitchDetector::new();
+                det.prepare(fs, 60.0, 1000.0, (fs * 0.003) as i32);
+                let mut last = 0.0;
+                for &v in &x {
+                    if det.push(v) {
+                        frames += 1;
+                        if det.estimate().voiced {
+                            voiced_share += 1;
+                            last = det.estimate().hz;
+                        }
+                    }
+                }
+                worst = worst.max(cents(last, hz).abs());
+            }
+        }
+        assert!(worst < 1.0, "worst {} cents", worst);
+        assert_eq!(voiced_share, frames);
+
+        let mut det = PitchDetector::new();
+        det.prepare(44100.0, 60.0, 1000.0, 128);
+        let mut seed = 7u32;
+        let mut voiced_noise = 0;
+        for i in 0..44100 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = if i < 22050 { 0.0 } else { 0.3 * ((seed >> 8) as f32 / 16777216.0 - 0.5) };
+            if det.push(v) && det.estimate().voiced {
+                voiced_noise += 1;
+            }
+        }
+        assert_eq!(voiced_noise, 0);
+    }
+
+    fn track(det: &mut PitchDetector, x: &[f32]) -> Vec<(f64, f64, f32, f32, bool)> {
+        let mut v = Vec::new();
+        for &s in x {
+            if det.push(s) {
+                let e = *det.estimate();
+                v.push((e.period, e.hz, e.clarity, e.level, e.voiced));
+            }
+        }
+        v
+    }
+
+    /// `tests/Tune190liTests.inc` (`vocal_pitch_scratch_buffers_keep_no_state_round190li`):
+    /// a fresh detector, one that ran other material and was reset, and one prepared at another
+    /// rate first all give the same estimates.
+    #[test]
+    fn detector_scratch_buffers_keep_no_state() {
+        let fs = 48000.0;
+        let x = vowel(fs, (0.9 * fs) as usize, |t| {
+            190.0 * (2.0f64).powf((t * 500.0 + 30.0 * (2.0 * PI * 5.5 * t).sin()) / 1200.0)
+        });
+        let other = vowel(fs, (0.5 * fs) as usize, |_| 523.0);
+        let mut a = PitchDetector::new();
+        a.prepare(fs, 80.0, 1000.0, 139);
+        let mut b = PitchDetector::new();
+        b.prepare(fs, 80.0, 1000.0, 139);
+        let mut c = PitchDetector::new();
+        c.prepare(96000.0, 55.0, 700.0, 278);
+        track(&mut b, &other);
+        track(&mut c, &other);
+        b.reset();
+        c.prepare(fs, 80.0, 1000.0, 139);
+        let ea = track(&mut a, &x);
+        let eb = track(&mut b, &x);
+        let ec = track(&mut c, &x);
+        assert!(!ea.is_empty());
+        assert_eq!(ea, eb);
+        assert_eq!(ea, ec);
+    }
+
+    /// `tests/TuneBreath190bbTests.inc`: the band tilt law, the band clamp, the 8 kHz bank, and
+    /// the input guards (gain 0, silence, non-finite) of the breath noise.
+    #[test]
+    fn breath_weights_and_guards() {
+        let mut b = BreathNoise::new();
+        b.prepare(44100.0);
+        assert_eq!(b.bands(), BREATH_MAX_BANDS);
+        assert!((b.band_hz(0) - 250.0).abs() < 1e-9);
+        assert!((b.band_hz(9) - 2000.0).abs() < 1e-6);
+        assert!((b.band_weight(9) - 1.0).abs() < 1e-9);
+        assert!((20.0 * b.band_weight(12).log10() - 6.0).abs() < 1e-6);
+        assert!((20.0 * b.band_weight(0).log10() + 18.0).abs() < 1e-6);
+        assert!((20.0 * b.band_weight(18).log10() - 12.0).abs() < 1e-6);
+        // out-of-range band indices clamp like the C++
+        assert_eq!(b.band_hz(-3), b.band_hz(0));
+        assert_eq!(b.band_weight(99), b.band_weight(18));
+        b.prepare(8000.0);
+        assert_eq!(b.bands(), 12);
+
+        b.prepare(44100.0);
+        assert_eq!(b.process(0.5, 0.0), 0.0); // gain 0: exactly nothing
+        b.reset();
+        assert_eq!(b.process(0.0, 1.0), 0.0); // a silent voice: exactly nothing
+        b.reset();
+        assert_eq!(b.process(f32::NAN, 1.0), 0.0);
+        assert_eq!(b.process(f32::INFINITY, 1.0), 0.0);
+        assert_eq!(b.process(0.3, f32::NAN), 0.0);
+        assert!(b.process(0.3, 1.0).is_finite());
+
+        // a voice far into the denormal range: finite and as quiet
+        b.reset();
+        let mut finite = true;
+        let mut peak = 0.0f32;
+        for i in 0..20000 {
+            let y = b.process((1.0e-20 * (2.0 * PI * 1000.0 * i as f64 / 44100.0).sin()) as f32, 2.0);
+            finite = finite && y.is_finite();
+            peak = peak.max(y.abs());
+        }
+        assert!(finite);
+        assert!(peak < 1.0e-15, "peak {}", peak);
+    }
+
     #[test]
     fn detector_finds_a_sine() {
         let n = 48000;

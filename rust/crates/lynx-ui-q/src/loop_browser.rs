@@ -881,15 +881,114 @@ pub fn apply_analysis(infos: &mut [LoopInfoView], known: impl Fn(&str) -> Option
     }
 }
 
+/// What the analysis request decision reads of a loop.
+pub trait AnalysisCandidate {
+    fn path(&self) -> &str;
+    fn tempo(&self) -> f64;
+    fn key_root(&self) -> i32;
+}
+
+impl AnalysisCandidate for LoopInfoView {
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn tempo(&self) -> f64 {
+        self.tempo
+    }
+    fn key_root(&self) -> i32 {
+        self.key_root
+    }
+}
+
+impl AnalysisCandidate for LoopKeywordInfo {
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn tempo(&self) -> f64 {
+        self.tempo
+    }
+    fn key_root(&self) -> i32 {
+        self.key_root
+    }
+}
+
 /// The paths whose tempo or key is unknown and that need analysing (factory loops not, at most `limit`).
-pub fn unknown_loops(infos: &[LoopInfoView], is_factory: impl Fn(&str) -> bool, limit: usize) -> Vec<String> {
+pub fn unknown_loops<T: AnalysisCandidate>(
+    infos: &[T],
+    is_factory: impl Fn(&str) -> bool,
+    limit: usize,
+) -> Vec<String> {
     let mut out = Vec::new();
     for info in infos {
-        if (!(info.tempo > 0.0) || info.key_root < 0) && !is_factory(&info.path) && out.len() < limit {
-            out.push(info.path.clone());
+        if (!(info.tempo() > 0.0) || info.key_root() < 0) && !is_factory(info.path()) && out.len() < limit {
+            out.push(info.path().to_string());
         }
     }
     out
+}
+
+/// Appends LYNX's own beats and sounds to the answer when the view lists them (`factoryLoopsShown`):
+/// the factory source is only asked then.
+pub fn merge_factory_loops(
+    infos: &mut Vec<LoopKeywordInfo>,
+    factory_shown: bool,
+    factory_loops: impl FnOnce() -> Vec<LoopKeywordInfo>,
+) {
+    if factory_shown {
+        infos.extend(factory_loops());
+    }
+}
+
+/// The user's tags that name a keyword give it (and what it implies) to the loop.
+///
+/// `tags_of` is the tag store's keys of a path, `tag_name` its name of a tag key.
+pub fn apply_tag_keywords(
+    infos: &mut [LoopKeywordInfo],
+    tags_of: impl Fn(&str) -> Vec<String>,
+    tag_name: impl Fn(&str) -> Option<String>,
+) {
+    for info in infos {
+        for key in tags_of(&info.path) {
+            let Some(name) = tag_name(&key) else { continue };
+            let Some(k) = lynx_ui_e::loop_keywords::find(&name) else { continue };
+            info.keywords.insert(k.id.to_string());
+            for also in k.also {
+                info.keywords.insert((*also).to_string());
+            }
+        }
+    }
+}
+
+/// What `loopsAnswered` leaves for the view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopsAnswered {
+    /// The loops with LYNX's own content and the tag keywords added.
+    pub infos: Vec<LoopKeywordInfo>,
+    /// The paths to analyse (at most the limit, factory loops not).
+    pub analysis: Vec<String>,
+}
+
+/// The pure sequence of `BrowserComponent::loopsAnswered` after its id / shown guard: merge the
+/// factory loops, add the tag keywords, sort by name, then decide what to analyse.
+///
+/// The sort is the caller's (`sort_by_name`): JUCE's `compareNatural` is the boundary, not ported
+/// here (four Rust implementations already exist in other crates).
+#[allow(clippy::too_many_arguments)]
+pub fn loops_answered(
+    mut infos: Vec<LoopKeywordInfo>,
+    factory_shown: bool,
+    factory_loops: impl FnOnce() -> Vec<LoopKeywordInfo>,
+    tags_of: impl Fn(&str) -> Vec<String>,
+    tag_name: impl Fn(&str) -> Option<String>,
+    sort_by_name: impl FnOnce(&mut Vec<LoopKeywordInfo>),
+    is_factory: impl Fn(&str) -> bool,
+    analysis_limit: usize,
+) -> LoopsAnswered {
+    merge_factory_loops(&mut infos, factory_shown, factory_loops);
+    apply_tag_keywords(&mut infos, tags_of, tag_name);
+    sort_by_name(&mut infos);
+    let analysis = unknown_loops(&infos, is_factory, analysis_limit);
+    LoopsAnswered { infos, analysis }
 }
 
 /// The line under the results list: "4 items", plus "indexing..." or the truncation note.
@@ -1273,6 +1372,57 @@ mod tests {
     }
 
     #[test]
+    fn every_mouse_target_and_release_edge() {
+        let kw_layout = layout_with([&["a", "b"], &["c", "d"], &[]]);
+        let mut cells = grid_cells(0b111, &kw_layout, lookup);
+        let mut layout_state = PanelState::default();
+        let rects = layout(Rect::new(0, 0, 200, 400), &mut cells, &mut layout_state);
+        let mut state = PanelState::default();
+        let down = |p: Point, shift: bool, popup: bool, categories: u32, state: &mut PanelState| {
+            mouse_down(&rects, &cells, p, shift, popup, categories, state)
+        };
+        assert_eq!(down(rects.fav_box.centre(), false, false, 0, &mut state), MouseDownAction::ToggleFavourites);
+        assert_eq!(
+            down(rects.cat_boxes[0].centre(), false, false, 1, &mut state),
+            MouseDownAction::SetCategories(category_mask(1, 0, false))
+        );
+        assert_eq!(
+            down(rects.cat_boxes[1].centre(), true, false, 0b011, &mut state),
+            MouseDownAction::SetCategories(category_mask(0b011, 1, true))
+        );
+        assert_eq!(down(rects.scale_box.centre(), false, false, 0, &mut state), MouseDownAction::ShowScale);
+        assert_eq!(down(rects.tempo_box.centre(), false, false, 0, &mut state), MouseDownAction::ShowTempo);
+        assert_eq!(down(rects.types_box.centre(), false, false, 0, &mut state), MouseDownAction::ShowTypes);
+        assert_eq!(down(Point { x: -1, y: -1 }, false, false, 0, &mut state), MouseDownAction::None);
+        assert_eq!(state.drag_from, -1); // every press clears the drag
+
+        let counts: HashMap<String, i32> = [("a".to_string(), 0)].into();
+        let up = |p: Point, distance: i32, state: &mut PanelState, keywords: &[String], ready: bool| {
+            mouse_up(&cells, p, distance, state, keywords, &counts, ready)
+        };
+        // no press, or a stale index
+        assert_eq!(up(cells[0].area.centre(), 0, &mut PanelState::default(), &[], true), MouseUpAction::None);
+        let mut state = PanelState { drag_from: 99, ..Default::default() };
+        assert_eq!(up(cells[0].area.centre(), 0, &mut state, &[], true), MouseUpAction::None);
+        // a long drag onto another category is not a swap
+        let mut state = PanelState { drag_from: 0, ..Default::default() };
+        assert_eq!(up(cells[2].area.centre(), 10, &mut state, &[], true), MouseUpAction::None);
+        // a short move is neither a swap nor a click on the start
+        let mut state = PanelState { drag_from: 0, ..Default::default() };
+        assert_eq!(up(cells[2].area.centre(), 3, &mut state, &[], true), MouseUpAction::None);
+        // a dimmed keyword is not picked while the results are ready, but is unpicked, and is picked before they are
+        let mut state = PanelState { drag_from: 0, ..Default::default() };
+        assert_eq!(up(cells[0].area.centre(), 0, &mut state, &[], true), MouseUpAction::None);
+        let mut state = PanelState { drag_from: 0, ..Default::default() };
+        assert_eq!(up(cells[0].area.centre(), 0, &mut state, &["a".to_string()], true), MouseUpAction::SetKeywords(Vec::new()));
+        let mut state = PanelState { drag_from: 0, ..Default::default() };
+        assert_eq!(up(cells[0].area.centre(), 0, &mut state, &[], false), MouseUpAction::SetKeywords(vec!["a".to_string()]));
+        // released off the grid: nothing
+        let mut state = PanelState { drag_from: 0, ..Default::default() };
+        assert_eq!(up(Point { x: -5, y: -5 }, 0, &mut state, &[], true), MouseUpAction::None);
+    }
+
+    #[test]
     fn wheel_scrolls_only_the_grid() {
         let area = Rect::new(0, 0, 100, 50);
         let mut state = PanelState { shown_rows: 2, scroll: 0, drag_from: -1 };
@@ -1624,6 +1774,58 @@ mod tests {
     }
 
     #[test]
+    fn arriving_lengths_edges() {
+        let infos = vec![
+            LoopInfoView { path: "/a".into(), tempo: 120.0, ..Default::default() },
+            // a duplicate path with another tempo: the first one is used
+            LoopInfoView { path: "/a".into(), tempo: 90.0, keywords: vec!["piano".into()], ..Default::default() },
+            LoopInfoView { path: "/f".into(), tempo: 120.0, ..Default::default() },
+        ];
+        let mut rows = vec![
+            DetailRow { path: Some("/a".into()), detail: "old".into() },
+            DetailRow { path: Some("/f".into()), detail: "F".into() },
+            DetailRow { path: None, detail: "X".into() },
+        ];
+        let seconds = |p: &str| (p == "/a").then_some(2.0);
+        let changed = loop_lengths_arrived(&mut rows, &infos, |p| p == "/f", seconds, |_| None);
+        assert_eq!(changed, 2);
+        // the first /a: 2 s at 120 BPM is one bar (not the second's 90 BPM)
+        assert_eq!(rows[0].detail, "1 bar \u{b7} 120bpm");
+        // a factory loop's length is not read: no wait, its detail is final
+        assert_eq!(rows[1].detail, "120bpm");
+        assert_eq!(rows[2].detail, "X");
+        // the details are now up to date
+        assert_eq!(loop_lengths_arrived(&mut rows, &infos, |p| p == "/f", seconds, |_| None), 0);
+    }
+
+    #[test]
+    fn loops_answered_edges() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let mut slow = loop_info("/s/b.wav");
+        slow.tempo = 90.0; // a tempo, no key
+        let out = loops_answered(
+            vec![slow, loop_info("/s/a.wav")],
+            false, // LYNX's own content is not listed here
+            || {
+                calls.set(calls.get() + 1);
+                Vec::new()
+            },
+            |_| vec!["t1".to_string()],
+            |_| Some("kick".to_string()),
+            |v| v.sort_by(|a, b| a.name.cmp(&b.name)),
+            |p| p.starts_with("/lynx/"),
+            1,
+        );
+        assert_eq!(calls.get(), 0); // the factory source is not asked
+        assert_eq!(out.infos.len(), 2);
+        // a tag that names a keyword gives it and what it implies
+        assert!(out.infos.iter().all(|i| i.keywords.contains("kick") && i.keywords.contains("all drums")));
+        // the request is capped, in the sorted order (both have an unknown tempo or key)
+        assert_eq!(out.analysis, ["/s/a.wav"]);
+    }
+
+    #[test]
     fn row_detail_tempo_and_key() {
         assert_eq!(loop_row_detail("98", "Am", false), Some("98  \u{b7}  Am".into()));
         assert_eq!(loop_row_detail("98", "", false), Some("98".into()));
@@ -1702,12 +1904,92 @@ mod tests {
 
     #[test]
     fn unknown_loops_empty_cases() {
-        assert!(unknown_loops(&[], |_| false, 10).is_empty());
+        let none: &[LoopInfoView] = &[];
+        assert!(unknown_loops(none, |_| false, 10).is_empty());
         let infos = vec![LoopInfoView { path: "/a".into(), ..Default::default() }];
         assert!(unknown_loops(&infos, |_| false, 0).is_empty());
         assert!(unknown_loops(&infos, |_| true, 10).is_empty());
         let known = vec![LoopInfoView { path: "/a".into(), tempo: 120.0, key_root: 2, ..Default::default() }];
         assert!(unknown_loops(&known, |_| false, 10).is_empty());
+    }
+
+    #[test]
+    fn factory_loops_merge_only_when_shown() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let mut infos = vec![loop_info("/s/a.wav")];
+        merge_factory_loops(&mut infos, false, || {
+            calls.set(calls.get() + 1);
+            vec![loop_info("/lynx/Starter Beat.wav")]
+        });
+        assert_eq!(calls.get(), 0);
+        assert_eq!(infos.len(), 1);
+        merge_factory_loops(&mut infos, true, || {
+            calls.set(calls.get() + 1);
+            vec![loop_info("/lynx/Starter Beat.wav")]
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[1].path, "/lynx/Starter Beat.wav");
+        // nothing of LYNX's own: the answer stays as it was
+        merge_factory_loops(&mut infos, true, || Vec::new());
+        assert_eq!(infos.len(), 2);
+    }
+
+    #[test]
+    fn tags_that_name_a_keyword_give_it() {
+        let mut infos = vec![loop_info("/s/a.wav"), loop_info("/s/b.wav")];
+        let tags = |path: &str| match path {
+            "/s/a.wav" => vec!["t1".to_string(), "t2".to_string(), "t3".to_string()],
+            "/s/b.wav" => vec!["t4".to_string()],
+            _ => Vec::new(),
+        };
+        let name = |key: &str| match key {
+            "t1" => Some("piano".to_string()),
+            "t2" => Some("kick".to_string()),
+            "t3" => Some("nonsense".to_string()), // not a keyword
+            "t4" => Some("Dark".to_string()),      // any case
+            _ => None,                            // a tag with no name
+        };
+        apply_tag_keywords(&mut infos, tags, name);
+        assert!(infos[0].keywords.contains("piano"));
+        assert!(infos[0].keywords.contains("kick"));
+        assert!(infos[0].keywords.contains("all drums")); // what kick implies
+        assert!(!infos[0].keywords.contains("nonsense"));
+        assert!(infos[1].keywords.contains("dark"));
+    }
+
+    #[test]
+    fn loops_answered_merges_tags_sorts_and_requests_analysis() {
+        let mut slow = loop_info("/s/B.wav");
+        slow.tempo = 90.0; // a tempo, no key
+        let infos = vec![slow, loop_info("/s/A.wav")];
+        let out = loops_answered(
+            infos,
+            true,
+            || vec![loop_info("/lynx/Starter Beat.wav")],
+            |path| if path == "/s/A.wav" { vec!["t1".to_string()] } else { Vec::new() },
+            |key| (key == "t1").then(|| "piano".to_string()),
+            |v| v.sort_by(|a, b| a.name.cmp(&b.name)),
+            |path| path.starts_with("/lynx/"),
+            2000,
+        );
+        let names: Vec<&str> = out.infos.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "Starter Beat"]);
+        assert!(out.infos[0].keywords.contains("piano"));
+        // the factory loop is not analysed; the limit keeps the first
+        assert_eq!(out.analysis, ["/s/A.wav", "/s/B.wav"]);
+        let out = loops_answered(
+            vec![loop_info("/s/A.wav")],
+            false,
+            || Vec::new(),
+            |_| Vec::new(),
+            |_| None,
+            |_| {},
+            |_| false,
+            0,
+        );
+        assert!(out.analysis.is_empty());
     }
 
     #[test]

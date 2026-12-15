@@ -155,8 +155,29 @@ impl RectI {
         self.x + self.w
     }
 
+    pub const fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+
     pub const fn centre_x(self) -> i32 {
         self.x + self.w / 2
+    }
+
+    pub const fn with_width(self, w: i32) -> Self {
+        Self { w, ..self }
+    }
+
+    /// JUCE's `reduced (dx, dy)`: both sides in, so the size loses twice the amount.
+    pub const fn reduced(self, dx: i32, dy: i32) -> Self {
+        Self { x: self.x + dx, y: self.y + dy, w: self.w - 2 * dx, h: self.h - 2 * dy }
+    }
+
+    pub const fn with_trimmed_top(self, n: i32) -> Self {
+        Self { y: self.y + n, h: self.h - n, ..self }
+    }
+
+    pub const fn with_trimmed_bottom(self, n: i32) -> Self {
+        Self { h: self.h - n, ..self }
     }
 
     pub const fn contains(self, px: i32, py: i32) -> bool {
@@ -235,6 +256,62 @@ pub fn one_shot_seconds_left(one_shot: bool, length_ticks: i64, ppq: i64, bpm: f
     let bpm = bpm.max(1.0);
     let ppq = ppq.max(1) as f64;
     (1.0 - (progress.clamp(0.0, 1.0) as f64)) * (length_ticks as f64) / ppq * 60.0 / bpm
+}
+
+/// One Arrangement clip's block in the track-status miniature: the x of its start and of its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MiniatureBlock {
+    pub x0: i32,
+    pub x1: i32,
+}
+
+impl MiniatureBlock {
+    /// The drawn width: at least one pixel.
+    pub const fn width(self) -> i32 {
+        let w = self.x1 - self.x0;
+        if w < 1 { 1 } else { w }
+    }
+}
+
+/// The Arrangement miniature of a playing track: its clips' blocks and the song position's line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MiniatureView {
+    pub blocks: Vec<MiniatureBlock>,
+    pub line_x: i32,
+}
+
+/// The miniature's step in ticks (`miniatureStepTicks`): whole steps of 20 beats over 80.
+pub fn miniature_position_step(ppq: i64) -> i64 {
+    1.max(MINIATURE_BEATS as i64 * ppq / MINIATURE_STEPS as i64)
+}
+
+/// `ClipGridComponent::paintMiniature`'s geometry, without the paint: `clips` are one track's
+/// unmuted clips as `(start, length)` ticks, already filtered by track (the C++ skips a clip of
+/// another track, a muted one, or one with no length here too). `None` when the area is too small
+/// to draw (the C++ returns before painting).
+pub fn miniature_view(area: RectI, ppq: i64, position_ticks: i64, clips: &[(i64, i64)]) -> Option<MiniatureView> {
+    if area.w < 4 || area.h < 4 {
+        return None;
+    }
+    let span = MINIATURE_BEATS as f64 * ppq as f64;
+    let px_per_tick = area.w as f64 / span;
+    let step = miniature_position_step(ppq) as f64;
+    // the position on its step, and the half view the line leaves behind it (the line stops at the middle)
+    let pos = (0.0f64.max(position_ticks as f64) / step).floor() * step;
+    let half = (area.w as f64 * 0.5).floor() / px_per_tick;
+    let from = 0.0f64.max(pos - half);
+    let to = from + span;
+    let mut blocks = Vec::new();
+    for &(start, length) in clips {
+        if length <= 0 || (start + length) as f64 <= from || start as f64 >= to {
+            continue;
+        }
+        let x0 = (area.x as f32 + ((0.0f64.max(start as f64 - from) * px_per_tick) as f32)).round() as i32;
+        let x1 = (area.x as f32 + ((span.min((start + length) as f64 - from) * px_per_tick) as f32)).round() as i32;
+        blocks.push(MiniatureBlock { x0, x1 });
+    }
+    let line_x = area.x + ((pos - from) * px_per_tick).round() as i32;
+    Some(MiniatureView { blocks, line_x })
 }
 
 #[cfg(test)]
@@ -345,6 +422,49 @@ mod tests {
         assert!((live_pulse(None, true, 0) - 0.0).abs() < 1e-6);
         assert!((live_pulse(None, true, 200) - 1.0).abs() < 1e-6);
         assert!((live_pulse(None, true, 100) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn miniature_blocks_and_playhead() {
+        let area = RectI::new(10, 20, 55, 13);
+        let ppq = 96;
+        assert_eq!(miniature_position_step(ppq), 24);
+        assert_eq!(miniature_position_step(0), 1);
+
+        // at the start: the clips run from the area's left edge, the line sits on it
+        let v = miniature_view(area, ppq, 0, &[(0, 1920), (960, 960), (1920, 100), (0, 0), (-50, 40), (-50, 100)]).unwrap();
+        assert_eq!(
+            v.blocks,
+            vec![
+                MiniatureBlock { x0: 10, x1: 65 },
+                MiniatureBlock { x0: 38, x1: 65 }, // 960 ticks = 27.5 px: rounds away from zero
+                MiniatureBlock { x0: 10, x1: 11 },
+            ]
+        ); // the clip at 1920 is past the span, the empty one has no length, the one ending at 0 is behind
+        assert_eq!(v.line_x, 10);
+        assert_eq!(v.blocks[0].width(), 55);
+
+        // a step later: the same span, the line 27 px in (the half view is 942.5 ticks)
+        let v = miniature_view(area, ppq, 960, &[(0, 1920)]).unwrap();
+        assert_eq!(v.blocks, vec![MiniatureBlock { x0: 10, x1: 65 }]);
+        assert_eq!(v.line_x, 37);
+
+        // past the middle: the line stays at the middle, the clips scroll left
+        let v = miniature_view(area, ppq, 2000, &[(0, 1920), (1000, 100)]).unwrap();
+        assert_eq!(v.blocks[0], MiniatureBlock { x0: 10, x1: 35 });
+        assert_eq!(v.blocks[1], MiniatureBlock { x0: 10, x1: 11 });
+        assert_eq!(v.blocks[1].width(), 1);
+        assert_eq!(v.line_x, 37);
+
+        // a clip that starts exactly at the span's end is out; one that ends exactly at its start is out
+        assert!(miniature_view(area, ppq, 0, &[(1920, 10)]).unwrap().blocks.is_empty());
+        assert!(miniature_view(area, ppq, 0, &[(-10, 10)]).unwrap().blocks.is_empty());
+        // the position never goes below zero
+        assert_eq!(miniature_view(area, ppq, -5, &[]).unwrap().line_x, 10);
+
+        // too small to draw (the C++ returns before painting)
+        assert_eq!(miniature_view(RectI::new(0, 0, 3, 13), ppq, 0, &[(0, 1)]), None);
+        assert_eq!(miniature_view(RectI::new(0, 0, 55, 3), ppq, 0, &[(0, 1)]), None);
     }
 
     #[test]

@@ -25,7 +25,7 @@ No C++ files or other crates were touched. The port is safe Rust with no
 | --- | --- |
 | `src/lib.rs` | `src/core/WavPack.cpp` (`decodeWavPack`) |
 | `src/header.rs` | `include/wavpack.h`, `read_next_header`, `WavpackVerifySingleBlock` |
-| `src/bitstream.rs` | bitstream macros in `wavpack_local.h`, `bs_open_read` |
+| `src/bitstream.rs` | bitstream macros in `wavpack_local.h`, `bs_open_read`, `bs_close_read` |
 | `src/tables.rs` | `entropy_utils.c`, `common_utils.c` tables |
 | `src/entropy.rs` | `read_words.c`, `read_entropy_vars`, `read_hybrid_profile`, `update_error_limit`, `wp_log2`, `wp_exp2s` |
 | `src/decorr.rs` | `decorr_utils.c` weight math, `decorr_mono_pass`, `decorr_stereo_pass` |
@@ -115,9 +115,10 @@ No C++ files or other crates were touched. The port is safe Rust with no
   `free_wrapper`): `ID_RIFF_HEADER`/`ID_RIFF_TRAILER` payloads concatenated
   in file order, `ID_ALT_HEADER`/`ID_ALT_TRAILER` only with
   `OPEN_ALT_TYPES`, collected only with `OPEN_WRAPPER`, with C's
-  `MAX_WRAPPER_BYTES` (16 MiB) pre-append cap. C captures the trailer only
-  after decoding to EOF or `WavpackSeekTrailingWrapper`; here both parts
-  are available at open from the in-memory scan.
+  `MAX_WRAPPER_BYTES` (16 MiB) pre-append cap, and the matching
+  `WavpackUnpackSamples` stop once the wrapper buffer is full. C captures
+  the trailer only after decoding to EOF or `WavpackSeekTrailingWrapper`;
+  here both parts are available at open from the in-memory scan.
 
 ## Not ported (returns a clear error, never wrong audio)
 
@@ -133,7 +134,7 @@ No C++ files or other crates were touched. The port is safe Rust with no
 
 ## Tests
 
-`cargo test -p lynx-codecs-c` -> **41 unit + 75 fixture tests, all passing**
+`cargo test -p lynx-codecs-c` -> **45 unit + 77 fixture tests, all passing**
 (16 of the fixture tests cover `seek_sample64`: fixed targets, random seek
 sequences (deterministic LCG) checked against sequential decoding and the
 reference `.raw` dumps, and position/progress invariants).
@@ -170,7 +171,8 @@ Also tested:
   headers, partial magic, zero-item bodies, ID3v1-only 128-byte files, and
   APE spans overlapping the ID3v1 region;
 - wrapper retrieval: `OPEN_WRAPPER` gating, byte-exact RIFF header from a
-  fixture, synthesized trailer + ALT gating, truncated trailing block;
+  fixture, synthesized trailer + ALT gating, truncated trailing block,
+  and the full-buffer stop in the sample loop (16 MiB cap, strict `>=`);
   MD5 multi-entry (last wins) and bad-length entries ignored.
 - information getters: mode bits for fast/high/very-high/float/hybrid/DNS/DSD
   fixtures, channel masks and identities (mono/stereo/6-channel), ratio and

@@ -168,7 +168,12 @@ pub use lynx_bridge::plugin::PluginDescription as HostDescription;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lynx_bridge::audio::{AudioBuffer, TimedParam};
+    use lynx_bridge::child::ParamInfo;
     use lynx_bridge::editor::FakeEditorHost;
+    use lynx_bridge::plugin_host::{AudioPluginInstance, BusLayout, PluginEditor, PluginFormat};
+    use lynx_bridge::remote::ChannelSet;
+    use lynx_bridge::shared::{Midi, PositionInfo};
 
     fn message() -> Message {
         let mut opened = Message::new("opened").with("ok", true).with("ins", 2).with("seq", 7);
@@ -571,65 +576,61 @@ mod tests {
         assert_eq!(widget_host.open(request).err().as_deref(), Some("the plugin failed to open"));
     }
 
+    /// A fake format for the whole-plugin pipe tests: one stereo instance with an editor.
+    struct PipeFmt;
+    impl PluginFormat for PipeFmt {
+        fn name(&self) -> &str { "Fake" }
+        fn find_all_types_for_file(&self, _: &str, _: &mut Vec<Description>) {}
+        fn create_plugin_instance(&self, _: &Description, _: f64, _: i32) -> Result<Box<dyn AudioPluginInstance>, String> {
+            Ok(Box::new(PipeInst { state: Vec::new() }))
+        }
+    }
+    struct PipeInst { state: Vec<u8> }
+    impl AudioPluginInstance for PipeInst {
+        fn prepare_to_play(&mut self, _: f64, _: i32) {}
+        fn release_resources(&mut self) {}
+        fn process_block(&mut self, _: &mut AudioBuffer<'_>, _: &mut Vec<Midi>, _: &[TimedParam]) {}
+        fn get_state_information(&self) -> Vec<u8> { self.state.clone() }
+        fn set_state_information(&mut self, d: &[u8]) { self.state = d.to_vec(); }
+        fn get_latency_samples(&self) -> i32 { 0 }
+        fn set_latency_samples(&mut self, _: i32) {}
+        fn get_tail_length_seconds(&self) -> f64 { 0.0 }
+        fn accepts_midi(&self) -> bool { false }
+        fn produces_midi(&self) -> bool { false }
+        fn total_num_input_channels(&self) -> i32 { 2 }
+        fn total_num_output_channels(&self) -> i32 { 2 }
+        fn parameter_count(&self) -> usize { 0 }
+        fn parameter_info(&self, _: usize) -> Option<ParamInfo> { None }
+        fn set_parameter(&mut self, _: usize, _: f32) {}
+        fn has_editor(&self) -> bool { true }
+        fn create_editor(&mut self) -> Option<Box<dyn PluginEditor>> { Some(Box::new(PipeEd::default())) }
+        fn buses_layout(&self) -> BusLayout { BusLayout { inputs: vec![ChannelSet::canonical(2)], outputs: vec![ChannelSet::canonical(2)] } }
+        fn set_buses_layout(&mut self, _: &BusLayout) -> bool { true }
+        fn is_buses_layout_supported(&self, _: &BusLayout) -> bool { true }
+        fn enable_all_buses(&mut self) {}
+        fn set_non_realtime(&mut self, _: bool) {}
+        fn reset(&mut self) {}
+        fn set_play_head(&mut self, _: Option<&PositionInfo>) {}
+    }
+    #[derive(Default)]
+    struct PipeEd { visible: bool }
+    impl PluginEditor for PipeEd {
+        fn size(&self) -> (i32, i32) { (100, 50) }
+        fn set_size(&mut self, _: i32, _: i32) {}
+        fn set_visible(&mut self, v: bool) { self.visible = v; }
+        fn is_visible(&self) -> bool { self.visible }
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn run_plugin_worker_drives_the_child_loop_over_a_real_pipe() {
         use crate::pipe::PipeChannel;
         use crate::wire;
         use lynx_bridge::base64;
-        use lynx_bridge::plugin_host::{AudioPluginInstance, BusLayout, PluginEditor, PluginFormat};
-        use lynx_bridge::remote::ChannelSet;
-        use lynx_bridge::audio::{AudioBuffer, TimedParam};
-        use lynx_bridge::child::ParamInfo;
-        use lynx_bridge::shared::{Midi, PositionInfo};
-
-        #[derive(Default)]
-        struct Ed { visible: bool }
-        impl PluginEditor for Ed {
-            fn size(&self) -> (i32, i32) { (100, 50) }
-            fn set_size(&mut self, _: i32, _: i32) {}
-            fn set_visible(&mut self, v: bool) { self.visible = v; }
-            fn is_visible(&self) -> bool { self.visible }
-        }
-        struct Inst { state: Vec<u8> }
-        impl AudioPluginInstance for Inst {
-            fn prepare_to_play(&mut self, _: f64, _: i32) {}
-            fn release_resources(&mut self) {}
-            fn process_block(&mut self, _: &mut AudioBuffer<'_>, _: &mut Vec<Midi>, _: &[TimedParam]) {}
-            fn get_state_information(&self) -> Vec<u8> { self.state.clone() }
-            fn set_state_information(&mut self, d: &[u8]) { self.state = d.to_vec(); }
-            fn get_latency_samples(&self) -> i32 { 0 }
-            fn set_latency_samples(&mut self, _: i32) {}
-            fn get_tail_length_seconds(&self) -> f64 { 0.0 }
-            fn accepts_midi(&self) -> bool { false }
-            fn produces_midi(&self) -> bool { false }
-            fn total_num_input_channels(&self) -> i32 { 2 }
-            fn total_num_output_channels(&self) -> i32 { 2 }
-            fn parameter_count(&self) -> usize { 0 }
-            fn parameter_info(&self, _: usize) -> Option<ParamInfo> { None }
-            fn set_parameter(&mut self, _: usize, _: f32) {}
-            fn has_editor(&self) -> bool { true }
-            fn create_editor(&mut self) -> Option<Box<dyn PluginEditor>> { Some(Box::new(Ed::default())) }
-            fn buses_layout(&self) -> BusLayout { BusLayout { inputs: vec![ChannelSet::canonical(2)], outputs: vec![ChannelSet::canonical(2)] } }
-            fn set_buses_layout(&mut self, _: &BusLayout) -> bool { true }
-            fn is_buses_layout_supported(&self, _: &BusLayout) -> bool { true }
-            fn enable_all_buses(&mut self) {}
-            fn set_non_realtime(&mut self, _: bool) {}
-            fn reset(&mut self) {}
-            fn set_play_head(&mut self, _: Option<&PositionInfo>) {}
-        }
-        struct Fmt;
-        impl PluginFormat for Fmt {
-            fn name(&self) -> &str { "Fake" }
-            fn find_all_types_for_file(&self, _: &str, _: &mut Vec<Description>) {}
-            fn create_plugin_instance(&self, _: &Description, _: f64, _: i32) -> Result<Box<dyn AudioPluginInstance>, String> {
-                Ok(Box::new(Inst { state: vec![] }))
-            }
-        }
 
         let (mut parent, mut child) = PipeChannel::pair().unwrap();
         let mut host = lynx_bridge::plugin_host::PluginHost::new();
-        host.add_format(Box::new(Fmt));
+        host.add_format(Box::new(PipeFmt));
         let widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), || Box::new(FakeEditorHost::working()));
         let thread = std::thread::spawn(move || run_plugin_worker(&mut child, widget_host));
 
@@ -656,5 +657,77 @@ mod tests {
         // the parent going away ends the child (handleConnectionLost)
         drop(parent);
         assert_eq!(thread.join().unwrap(), crate::worker::WorkerExit::ConnectionLost);
+    }
+
+    #[test]
+    fn the_tree_conversion_refuses_every_var_the_protocol_never_sends() {
+        let accepted = wire::Tree::new("m")
+            .with("i", 3i32)
+            .with("big", wire::Value::Int64(3))
+            .with("d", 0.5f64)
+            .with("b", true)
+            .with("s", "text");
+        let message = tree_to_message(&accepted).unwrap();
+        assert_eq!(message.kind, "m");
+        assert_eq!(message.get_int("i"), Some(3));
+        assert_eq!(message.get_str("s"), Some("text"));
+        // the message goes back out as the same tree
+        let tree = message_to_tree(&message).unwrap();
+        assert_eq!(tree.get_int("big"), Some(3));
+        assert_eq!(tree.get_f64("d"), Some(0.5));
+        assert_eq!(tree.get_bool("b"), Some(true));
+
+        for value in [
+            wire::Value::Binary(vec![1, 2]),
+            wire::Value::Array(vec![wire::Value::Int(1)]),
+            wire::Value::Undefined,
+            wire::Value::Void,
+        ] {
+            let tree = wire::Tree::new("m").with("v", value.clone());
+            assert_eq!(tree_to_message(&tree), None, "{value:?}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn state_close_crash_and_junk_messages_over_the_pipe() {
+        use crate::pipe::PipeChannel;
+        use lynx_bridge::base64;
+
+        let (mut parent, mut child) = PipeChannel::pair().unwrap();
+        let mut host = lynx_bridge::plugin_host::PluginHost::new();
+        host.add_format(Box::new(PipeFmt));
+        let widget_host = EditorWidgetHost::new(PluginHostAdapter::new(host), || Box::new(FakeEditorHost::working()));
+        let thread = std::thread::spawn(move || run_plugin_worker(&mut child, widget_host));
+
+        let desc = Description { name: "Synth".into(), plugin_format_name: "Fake".into(), file_or_identifier: "/x.dll".into(), ..Default::default() };
+        let open = wire::Tree::new("open")
+            .with("slot", 0i32).with("seq", 1i32).with("shm", "").with("sampleRate", 48000.0).with("block", 512i32)
+            .with("description", desc.to_xml_string()).with("state", base64::encode(b"hi"));
+        parent.send_message(&open.encode());
+        assert_eq!(wire::Tree::decode(&parent.receive_timeout(2000).unwrap()).unwrap().kind, "opened");
+
+        parent.send_message(&wire::Tree::new("setState").with("slot", 0i32).with("seq", 2i32).with("state", base64::encode(b"new")).encode());
+        let ok = wire::Tree::decode(&parent.receive_timeout(2000).unwrap()).unwrap();
+        assert_eq!(ok.kind, "ok");
+        assert_eq!(ok.get_int("seq"), Some(2));
+
+        // junk that does not decode is dropped and the loop keeps going
+        parent.send_message(&[0, 1, 2, 3]);
+        parent.send_message(&wire::Tree::new("getState").with("slot", 0i32).with("seq", 3i32).encode());
+        let state = wire::Tree::decode(&parent.receive_timeout(2000).unwrap()).unwrap();
+        assert_eq!(state.get_str("state"), Some(base64::encode(b"new").as_str()));
+
+        // close releases the slot: getState still answers, with no state
+        parent.send_message(&wire::Tree::new("close").with("slot", 0i32).encode());
+        parent.send_message(&wire::Tree::new("getState").with("slot", 0i32).with("seq", 4i32).encode());
+        let state = wire::Tree::decode(&parent.receive_timeout(2000).unwrap()).unwrap();
+        assert_eq!(state.kind, "state");
+        assert_eq!(state.get_int("seq"), Some(4));
+        assert_eq!(state.get_str("state"), None);
+
+        // a crash ends the worker (the C++ aborts)
+        parent.send_message(&wire::Tree::new("crash").encode());
+        assert_eq!(thread.join().unwrap(), crate::worker::WorkerExit::Crash);
     }
 }

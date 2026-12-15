@@ -579,6 +579,53 @@ pub fn scan_files_worth_loading(
     files
 }
 
+/// One foreign plugin the project uses, as `filesToScanFor` sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct ScanUse<'a> {
+    pub plugin: &'a ForeignPlugin,
+    pub instrument: bool,
+}
+
+/// `PluginHost::filesToScanFor`: the files worth describing for the project's foreign plugins, in order, once
+/// each, without blacklisted ones, at most 32. `already_listed` is `findForeign` (a listed plugin needs no
+/// scan); `database_path` is FL's plugin database match for it; `folder_files` is
+/// `listPluginFiles(formats, pluginFolders())`; `matches` is `pluginFileMatches`.
+#[allow(clippy::too_many_arguments)]
+pub fn files_to_scan_for(
+    uses: &[ScanUse<'_>],
+    mut already_listed: impl FnMut(&ForeignPlugin, bool) -> bool,
+    mut database_path: impl FnMut(&ForeignPlugin, bool) -> Option<String>,
+    folder_files: &[String],
+    matches: impl Fn(&str, &ForeignPlugin, Option<&str>) -> bool,
+    exists: impl Fn(&str) -> bool,
+    blacklisted: &[String],
+) -> Vec<String> {
+    let mut needed: Vec<(&ForeignPlugin, Option<String>)> = Vec::new();
+    for use_ in uses {
+        if already_listed(use_.plugin, use_.instrument) {
+            continue;
+        }
+        needed.push((use_.plugin, database_path(use_.plugin, use_.instrument)));
+    }
+    if needed.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for (plugin, entry) in &needed {
+        candidates.push(plugin.path.clone());
+        if let Some(entry) = entry {
+            candidates.push(entry.clone());
+        }
+    }
+    // Same-named plugin files in the scan folders (listing only: nothing is loaded here).
+    for file in folder_files {
+        if needed.iter().any(|(plugin, entry)| matches(file, plugin, entry.as_deref())) {
+            candidates.push(file.clone());
+        }
+    }
+    scan_files_worth_loading(&candidates, cfg!(windows), exists, blacklisted)
+}
+
 /// The file of a scan-empty.txt line ("<date>|<file>", "|bridge32" after it for a 32-bit module the bridge
 /// described).
 pub fn empty_scan_file(line: &str) -> &str {
@@ -763,6 +810,310 @@ pub fn other_build<'a>(plugins: &'a [KnownPlugin], description: &KnownPlugin, is
     let key = description.key();
     let want = !is32(description);
     plugins.iter().find(|t| t.file_or_identifier != description.file_or_identifier && t.key() == key && is32(t) == want)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Background scan scheduling and the scan's save cadence (PluginHost.cpp BackgroundScan, startBackgroundScan,
+// startBackgroundScanOfFiles, cancelBackgroundScan, scanFiles)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The published state of the background scan (`PluginHost::ScanState`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScanState {
+    pub running: bool,
+    pub progress: f32,
+    /// The file being examined (its name only).
+    pub file: String,
+    /// New plugins of the last (or current) background scan.
+    pub found: i32,
+    /// Background scans finished since start (changes when one ends).
+    pub finished: i32,
+}
+
+/// The background scan's scheduling decisions. The thread itself is the caller's; this is what it publishes and
+/// what a start or cancel changes.
+#[derive(Clone, Debug, Default)]
+pub struct BackgroundScan {
+    state: ScanState,
+    /// `background != nullptr`: a thread object exists. It stays after the scan ends, until the next start.
+    job: bool,
+    /// `stopScan` / `threadShouldExit`: a cancel asked the scan to stop.
+    stop: bool,
+}
+
+impl BackgroundScan {
+    /// `backgroundScan()`: the published state.
+    pub fn state(&self) -> ScanState {
+        self.state.clone()
+    }
+
+    /// `startBackgroundScan(paths)`: false when a scan is already running. A new scan publishes a fresh state.
+    /// The scan thread resets `stopScan` when it begins, so a start clears the cancel.
+    pub fn start(&mut self) -> bool {
+        if self.state.running {
+            return false;
+        }
+        self.job = true;
+        self.stop = false;
+        self.state.running = true;
+        self.state.progress = 0.0;
+        self.state.found = 0;
+        self.state.file.clear();
+        true
+    }
+
+    /// `startBackgroundScanOfFiles(files)`: a targeted scan, nothing to scan starts nothing.
+    pub fn start_of_files(&mut self, files: &[String]) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        self.start()
+    }
+
+    /// The scan thread's progress callback: publishes `done` and the file's name, and says whether to keep going
+    /// (`! threadShouldExit()`).
+    pub fn progress(&mut self, done: f32, file: &str) -> bool {
+        self.state.progress = done;
+        self.state.file = path_file_name(file).to_string();
+        !self.stop
+    }
+
+    /// The scan thread ends: publishes what it found and counts the scan.
+    pub fn finish(&mut self, found: i32) {
+        self.state.running = false;
+        self.state.found = found;
+        self.state.progress = 1.0;
+        self.state.file.clear();
+        self.state.finished += 1;
+    }
+
+    /// `cancelBackgroundScan`: asks the scan to stop when a background scan object exists. It stays running until
+    /// its thread ends. True when a cancel was signalled.
+    pub fn cancel(&mut self) -> bool {
+        if !self.job {
+            return false;
+        }
+        self.stop = true;
+        true
+    }
+
+    /// `stopScan` as the scan loop reads it.
+    pub fn stopped(&self) -> bool {
+        self.stop
+    }
+}
+
+/// `scanFiles`' saving: the plugin list is written at most every 5 s while it changes, and once more at the end
+/// when it changed (or the caller asked to save an unchanged list).
+#[derive(Clone, Copy, Debug)]
+pub struct ScanSave {
+    last_ms: i64,
+    unsaved: bool,
+}
+
+impl ScanSave {
+    pub fn new(now_ms: i64) -> Self {
+        Self { last_ms: now_ms, unsaved: false }
+    }
+
+    /// A file was scanned: the list may have changed.
+    pub fn scanned(&mut self) {
+        self.unsaved = true;
+    }
+
+    /// Whether to save now: a change is pending and more than 5 s passed since the last save. The clock restarts
+    /// and nothing is pending after it.
+    pub fn due(&mut self, now_ms: i64) -> bool {
+        if self.unsaved && now_ms - self.last_ms > 5000 {
+            self.last_ms = now_ms;
+            self.unsaved = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The end of the scan: save when something is pending, or always when `save_unchanged`.
+    pub fn finish(&mut self, save_unchanged: bool) -> bool {
+        let save = self.unsaved || save_unchanged;
+        self.unsaved = false;
+        save
+    }
+
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Scan process orchestration (PluginHost.cpp scan / scanFiles / scanJsfx / forgetFile / forgetAll)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The plugin list the scan edits (`juce::KnownPluginList`'s portable part).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanList {
+    pub types: Vec<ListedPlugin>,
+    pub blacklisted: Vec<String>,
+}
+
+impl ScanList {
+    pub fn count(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_blacklisted(&self, file: &str) -> bool {
+        self.blacklisted.iter().any(|f| f == file)
+    }
+}
+
+/// The host side of the scan: the format boundary, the child scans, the list's file data and the cancel flag.
+/// The app implements it over JUCE; tests with a fake.
+pub trait ScanHost {
+    /// The plugin list, edited in place.
+    fn known(&mut self) -> &mut ScanList;
+    /// The first format that can scan the file and may contain it, or None.
+    fn format_for(&mut self, file: &str) -> Option<String>;
+    /// `known.isListingUpToDate(file, format)`.
+    fn listing_up_to_date(&mut self, format: &str, file: &str) -> bool;
+    /// Whether the path is a folder (VST3 / CLAP bundles).
+    fn is_directory(&mut self, file: &str) -> bool;
+    /// One file in a scan child (`scanOne`): true when it was described.
+    fn scan_one(&mut self, format: &str, file: &str) -> bool;
+    /// One JSFX file in this process; the number of plugins added.
+    fn scan_jsfx(&mut self, file: &str) -> usize;
+    /// `emptyScanIsCurrent(file)`.
+    fn empty_scan_current(&mut self, file: &str) -> bool;
+    /// `rememberEmptyScan(file)`.
+    fn remember_empty_scan(&mut self, file: &str);
+    /// Writes the plugin list (`save`).
+    fn save(&mut self);
+    /// The clock of the save cadence.
+    fn now_ms(&mut self) -> i64;
+    /// `describeLv2`: true when the LV2 folders were described (or were current).
+    fn describe_lv2(&mut self, progress: &mut dyn FnMut(f32, &str) -> bool) -> bool;
+    /// `listPluginFiles`: the candidate files; LV2 ones only when `with_lv2`.
+    fn list_plugin_files(&mut self, with_lv2: bool) -> Vec<String>;
+    /// The JSFX scripts of the roots; None when there is no JSFX format.
+    fn jsfx_files(&mut self) -> Option<Vec<String>>;
+    /// `forgetMisses`.
+    fn forget_misses(&mut self);
+    /// `stopScan`.
+    fn stop(&self) -> bool;
+    fn set_stop(&mut self, stop: bool);
+}
+
+/// `PluginHost::scanFiles`: scans the files that need it, saving at most every 5 s and once at the end. Returns
+/// the plugins added. The directory walk is the caller's.
+pub fn scan_files(
+    host: &mut dyn ScanHost,
+    files: &[String],
+    save_unchanged: bool,
+    progress: &mut dyn FnMut(f32, &str) -> bool,
+) -> usize {
+    host.set_stop(false);
+    let before = host.known().count();
+    let mut save = ScanSave::new(host.now_ms());
+    let total = files.len().max(1);
+    for (i, file) in files.iter().enumerate() {
+        if host.stop() {
+            break;
+        }
+        if !progress(i as f32 / total as f32, file) {
+            break;
+        }
+        if host.known().is_blacklisted(file) {
+            continue;
+        }
+        let Some(format) = host.format_for(file) else { continue };
+        if host.listing_up_to_date(&format, file) {
+            continue;
+        }
+        let is_directory = host.is_directory(file);
+        if listed_inside(&format, file, is_directory, &host.known().types) || host.empty_scan_current(file) {
+            continue;
+        }
+        // JSFX: only a text header is read, nothing is loaded or run, so it is done in this process.
+        if format == crate::jsfx::FORMAT_NAME {
+            if host.scan_jsfx(file) == 0 {
+                host.remember_empty_scan(file);
+            }
+        } else {
+            host.scan_one(&format, file);
+        }
+        save.scanned();
+        if save.due(host.now_ms()) {
+            host.save();
+        }
+    }
+    if save.finish(save_unchanged) {
+        host.save();
+    }
+    host.known().count() - before
+}
+
+/// `PluginHost::scan`: the LV2 batch first, then the files (LV2 skipped when the batch described them), then
+/// the miss memory is forgotten when the scan was not stopped. Returns the plugins added.
+pub fn scan(host: &mut dyn ScanHost, progress: &mut dyn FnMut(f32, &str) -> bool) -> usize {
+    let before = host.known().count();
+    host.set_stop(false);
+    let lv2_done = host.describe_lv2(progress);
+    if !host.stop() {
+        let files = host.list_plugin_files(!lv2_done);
+        scan_files(host, &files, true, progress);
+    }
+    if !host.stop() {
+        host.forget_misses();
+    }
+    host.known().count() - before
+}
+
+/// `PluginHost::scanJsfx`: lists the JSFX scripts, drops the listed ones that are gone, scans the rest. Saves
+/// when something was removed and nothing new was found. Returns the scripts added.
+pub fn scan_jsfx(host: &mut dyn ScanHost) -> usize {
+    let Some(files) = host.jsfx_files() else { return 0 };
+    let before = host.known().types.len();
+    host.known().types.retain(|t| t.format_name != crate::jsfx::FORMAT_NAME || files.iter().any(|f| f == &t.file_or_identifier));
+    let removed = host.known().types.len() != before;
+    let mut none = |_: f32, _: &str| true;
+    let found = scan_files(host, &files, false, &mut none);
+    if removed && found == 0 {
+        host.save();
+    }
+    found
+}
+
+/// `PluginHost::forgetFile`: the list and settings files after one plugin file is forgotten (its plugins, its
+/// failed-scan mark, its empty-scan lines; an LV2 URI's stamp too). The caller writes them and saves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForgotFile {
+    pub types: Vec<ListedPlugin>,
+    pub blacklisted: Vec<String>,
+    pub empty_scan_lines: Vec<String>,
+    /// The file is not an absolute path (an LV2 URI): the next scan describes the LV2 folders again.
+    pub delete_lv2_stamp: bool,
+}
+
+pub fn forget_file(file: &str, file_is_directory: bool, types: &[ListedPlugin], blacklisted: &[String], empty_scan_lines: &[String]) -> ForgotFile {
+    ForgotFile {
+        types: types.iter().filter(|t| !same_module_file(&t.file_or_identifier, file, file_is_directory)).cloned().collect(),
+        blacklisted: blacklisted.iter().filter(|f| f.as_str() != file).cloned().collect(),
+        empty_scan_lines: empty_scan_lines.iter().filter(|l| empty_scan_file(l) != file).cloned().collect(),
+        delete_lv2_stamp: !is_absolute_path(file),
+    }
+}
+
+/// `PluginHost::forgetAll`: clears the list and the blacklist, and says which settings files to delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForgotAll {
+    pub delete_empty_scan: bool,
+    pub delete_lv2_stamp: bool,
+    pub forget_misses: bool,
+}
+
+pub fn forget_all(list: &mut ScanList) -> ForgotAll {
+    list.types.clear();
+    list.blacklisted.clear();
+    ForgotAll { delete_empty_scan: true, delete_lv2_stamp: true, forget_misses: true }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1013,6 +1364,8 @@ pub fn scan_child_xml(formats: &[&dyn lynx_bridge::plugin_host::PluginFormat], f
 // ---------------------------------------------------------------------------------------------------------------
 
 use lynx_core::song::channel::PluginRef;
+use lynx_core_e::plugin_substitutes::plugin_identity;
+use lynx_core_h::remote_plugins;
 
 /// Maximum parameters listed per shared plugin (`remoteplug::maxParams`).
 pub const MAX_SHARED_PARAMS: usize = 1024;
@@ -1150,9 +1503,240 @@ pub fn find_by_identity<'a>(
     None
 }
 
+/// `PluginHost::identityOf`: an imported FL plugin's identity comes from its wrapper record; otherwise the JUCE
+/// identifier gives the format (and the VST2 id) and the saved state the raw state (VST3: the `IComponent` part
+/// of JUCE's XML state).
+pub fn identity_of(ref_: &PluginRef) -> PluginIdentity {
+    if ref_.foreign.format != ForeignPluginFormat::None {
+        return plugin_identity(&ref_.foreign);
+    }
+    let mut id = PluginIdentity { name: ref_.name.clone(), ..PluginIdentity::default() };
+    // JUCE's identifier: "<format>-<name>-<file hash>-<unique id>" (hex)
+    let text = ref_.id.as_str();
+    let format = text.split_once('-').map_or(text, |(format, _)| format);
+    id.format = match format {
+        "VST3" => ForeignPluginFormat::Vst3,
+        f if f == crate::vst2_format::FORMAT_NAME => ForeignPluginFormat::Vst2,
+        f if f == crate::clap_format::FORMAT_NAME => ForeignPluginFormat::Clap,
+        _ => ForeignPluginFormat::Other,
+    };
+    if id.format == ForeignPluginFormat::Vst2 {
+        id.vst2_id = u32::from_str_radix(text.rsplit('-').next().unwrap_or(""), 16).unwrap_or(0);
+    }
+
+    let state_text = ref_.state.str();
+    if state_text.is_empty() {
+        return id;
+    }
+    let Some(state) = lynx_bridge::base64::decode(state_text) else { return id };
+    if id.format == ForeignPluginFormat::Vst3 {
+        // JUCE's VST3 state: XML "VST3PluginState" whose IComponent element holds the component state in base64
+        if let Ok(xml) = std::str::from_utf8(&state) {
+            if let Some(component) = xml_element_text(xml, "IComponent") {
+                if let Some(raw) = lynx_bridge::base64::decode(component) {
+                    id.state = raw;
+                }
+            }
+        }
+    } else {
+        id.state = state; // VST2: FL's layout (LYNX's VST2 host); CLAP: the plugin's own
+    }
+    id
+}
+
+/// The trimmed text of the first `<tag ...>` element in `xml`; None when it is absent or empty. The bridge's XML
+/// reader drops text content, and JUCE's VST3 state keeps the component state there.
+fn xml_element_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = xml.find(&open)?;
+    let after = &xml[start + open.len()..];
+    let gt = after.find('>')?;
+    if after[..gt].trim_end().ends_with('/') {
+        return None;
+    }
+    let body = &after[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = body.find(&close)?;
+    let text = body[..end].trim();
+    (!text.is_empty()).then_some(text)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Preloading and the file-existence cache (PluginHost.cpp preloadKey / preload / preloadChecked /
+// discardPreloaded / clearPreloaded / preloadedCount / fileStillThere)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One ready instance (`PluginHost::Preloaded`): why it failed, empty when it is ready. The instance itself is
+/// the host's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preloaded {
+    pub error: String,
+}
+
+/// The ready instances per key (`PluginHost::preloaded`), with the preload decisions around them.
+#[derive(Clone, Debug, Default)]
+pub struct PreloadCache {
+    ready: std::collections::BTreeMap<String, Vec<Preloaded>>,
+}
+
+impl PreloadCache {
+    /// Whether `preload` makes one more: a real plugin, not switched off, and fewer ready ones than wanted.
+    pub fn needed(&self, id: &str, held: bool, key: &str, wanted: usize) -> bool {
+        !id.is_empty() && !held && self.count_of(key) < wanted
+    }
+
+    /// Adds a made instance, ready or failed (a failure is kept too, so it is tried once). Returns the key's count.
+    pub fn push(&mut self, key: &str, error: impl Into<String>) -> usize {
+        let list = self.ready.entry(key.to_string()).or_default();
+        list.push(Preloaded { error: error.into() });
+        list.len()
+    }
+
+    /// `discardPreloaded`: takes the key's instances out (their teardown is the caller's).
+    pub fn take(&mut self, key: &str) -> Vec<Preloaded> {
+        self.ready.remove(key).unwrap_or_default()
+    }
+
+    /// `clearPreloaded`: every ready instance goes (and the existence cache with it, in the host).
+    pub fn clear(&mut self) {
+        self.ready.clear();
+    }
+
+    /// `preloadedCount`.
+    pub fn count(&self) -> usize {
+        self.ready.values().map(Vec::len).sum()
+    }
+
+    pub fn count_of(&self, key: &str) -> usize {
+        self.ready.get(key).map_or(0, Vec::len)
+    }
+}
+
+/// `preloadKey`: the plugin id, a hash of its state, the state's size and the rate, plus the process mode and the
+/// bit size when they are set. `state_hash` is the caller's hash of the state (the C++ uses `std::hash`).
+pub fn preload_key(id: &str, state_hash: u64, state_len: usize, sample_rate: f64, separate_process: bool, bit_size: i32) -> String {
+    let mut key = format!("{id}|{state_hash}|{state_len}|{}", sample_rate.round() as i64);
+    if separate_process {
+        key.push_str("|own process");
+    }
+    if bit_size != 0 {
+        key.push_str(&format!("|bits{bit_size}"));
+    }
+    key
+}
+
+/// `preloadChecked`'s first check: a real identity and a usable rate. Its error text is [`PRELOAD_INVALID`].
+pub fn preload_checked_allowed(id: &str, sample_rate: f64) -> bool {
+    !id.is_empty() && sample_rate.is_finite() && sample_rate > 0.0
+}
+
+pub const PRELOAD_INVALID: &str = "Invalid plugin identity or sample rate";
+
+/// `PluginHost::fileStillThere`'s per-open cache: a relative path (an identifier, not a file) is always there;
+/// an absolute one is checked once and remembered until [`Self::clear`] (one check per file per open).
+#[derive(Clone, Debug, Default)]
+pub struct ExistsCache {
+    cache: std::collections::BTreeMap<String, bool>,
+}
+
+impl ExistsCache {
+    pub fn still_there(&mut self, file: &str, exists: impl FnOnce(&str) -> bool) -> bool {
+        if !is_absolute_path(file) {
+            return true;
+        }
+        if let Some(&there) = self.cache.get(file) {
+            return there;
+        }
+        let there = exists(file);
+        self.cache.insert(file.to_string(), there);
+        there
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+}
+
 /// Whether a parameter is shared with remote session guests (`sharedParameter` in `PluginHost.cpp`).
 pub fn shared_parameter(is_automatable: bool, name: &str) -> bool {
     is_automatable && !name.starts_with("MIDI CC ")
+}
+
+/// One parameter of a hosted plugin, as `describeForSharing` reads it from `AudioProcessorParameter`.
+pub struct SharingParam<'a> {
+    pub index: i32,
+    pub name: &'a str,
+    pub unit: &'a str,
+    /// What a fresh instance has.
+    pub value: f32,
+    pub automatable: bool,
+    pub discrete: bool,
+    /// `getNumSteps` (1 for continuous).
+    pub num_steps: i32,
+    /// `getText(value, maxLength)`: the plugin's text for a normalised value.
+    pub text: &'a dyn Fn(f32) -> String,
+}
+
+fn cut_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// `PluginHost::describeForSharing`'s parameter list: the shared parameters of a fresh instance, in index order,
+/// up to `remoteplug::maxParams`. The instance and its creation are the host's.
+pub fn describe_for_sharing(
+    id: &str,
+    name: &str,
+    vendor: &str,
+    format: &str,
+    instrument: bool,
+    params: &[SharingParam<'_>],
+) -> remote_plugins::Shared {
+    let mut shared = remote_plugins::Shared {
+        id: id.to_string(),
+        name: name.to_string(),
+        vendor: vendor.to_string(),
+        format: format.to_string(),
+        instrument,
+        params: Vec::new(),
+    };
+    for p in params {
+        if shared.params.len() >= remote_plugins::MAX_PARAMS {
+            break;
+        }
+        if !shared_parameter(p.automatable, p.name) {
+            continue;
+        }
+        let text = p.text;
+        let mut out = remote_plugins::Param {
+            index: p.index,
+            name: cut_chars(p.name, 48),
+            unit: cut_chars(p.unit, 12),
+            // (what a fresh instance has, which is not always the default the plugin declares)
+            def: p.value.clamp(0.0, 1.0),
+            low: cut_chars(&text(0.0), 24),
+            high: cut_chars(&text(1.0), 24),
+            ..remote_plugins::Param::default()
+        };
+        if p.discrete && (2..=(1 << 16)).contains(&p.num_steps) {
+            out.steps = p.num_steps;
+            if p.num_steps <= remote_plugins::MAX_STEPS {
+                for k in 0..p.num_steps {
+                    out.step_names.push(cut_chars(&text(k as f32 / (p.num_steps - 1) as f32), 24));
+                }
+            }
+        }
+        shared.params.push(out);
+    }
+    remote_plugins::clean_shared(&mut shared);
+    shared
 }
 
 /// Parameter view for [`apply_values`] and [`read_values`].
@@ -1506,6 +2090,47 @@ mod tests {
     }
 
     #[test]
+    fn scan_files_for_the_projects_plugins_follow_the_database_and_folders() {
+        let mut wanted = ForeignPlugin::default();
+        wanted.name = "Serum".into();
+        wanted.path = "/vst3/Serum.vst3".into();
+        let mut listed = ForeignPlugin::default();
+        listed.name = "Vital".into();
+        listed.path = "/clap/Vital.clap".into();
+        let uses = [ScanUse { plugin: &wanted, instrument: true }, ScanUse { plugin: &listed, instrument: true }];
+        let folders = vec!["/vst3/Serum.vst3".to_string(), "/vst3/Other.vst3".to_string(), "/vst3/serum-old.vst3".to_string()];
+        let exists = |p: &str| p != "/vst3/serum-old.vst3";
+
+        let files = files_to_scan_for(
+            &uses,
+            |p, _| p.name == "Vital", // already in the plugin list
+            |p, _| (p.name == "Serum").then(|| "/db/Serum.vst3".to_string()),
+            &folders,
+            |file, _, entry| file.to_ascii_lowercase().contains("serum") || entry == Some(file),
+            exists,
+            &[],
+        );
+        // the project's file, the database's, then the folder listings (once each, the missing one dropped)
+        assert_eq!(files, vec!["/vst3/Serum.vst3", "/db/Serum.vst3"]);
+
+        // a blacklisted candidate is dropped
+        let files = files_to_scan_for(&uses, |p, _| p.name == "Vital", |_, _| None, &folders, |_, _, _| false, exists, &["/vst3/Serum.vst3".to_string()]);
+        assert!(files.is_empty());
+
+        // every use is already listed: nothing is looked at
+        let files = files_to_scan_for(
+            &uses,
+            |_, _| true,
+            |_, _| panic!("no database lookup for a listed plugin"),
+            &folders,
+            |_, _, _| panic!("no folder listing for a listed plugin"),
+            |_| panic!("no file check"),
+            &[],
+        );
+        assert!(files.is_empty());
+    }
+
+    #[test]
     fn empty_scans_are_keyed_by_date_and_bitness() {
         let mut lines = Vec::new();
         remember_empty_scan(&mut lines, "/p/a.dll", 100, false);
@@ -1546,6 +2171,316 @@ mod tests {
         assert!(lv2_scan_is_current("bundles2", "bundles", 2));
         assert!(!lv2_scan_is_current("bundles2", "bundles", 3));
         assert!(!lv2_scan_is_current("bundles1", "bundles", 2));
+    }
+
+    #[test]
+    fn the_background_scan_publishes_start_progress_and_finish() {
+        let mut scan = BackgroundScan::default();
+        assert_eq!(scan.state(), ScanState::default());
+        assert!(!scan.stopped());
+        assert!(!scan.cancel()); // no background scan object yet
+
+        assert!(scan.start());
+        assert_eq!(scan.state(), ScanState { running: true, progress: 0.0, file: String::new(), found: 0, finished: 0 });
+        // a second start is ignored while it runs
+        assert!(!scan.start());
+        assert!(!scan.start_of_files(&["/p/a.dll".to_string()]));
+
+        // progress publishes the fraction and only the file's name (either separator)
+        assert!(scan.progress(0.25, "/p/one.vst3"));
+        assert_eq!(scan.state().progress, 0.25);
+        assert_eq!(scan.state().file, "one.vst3");
+        assert!(scan.progress(0.5, "C:\\p\\two.dll"));
+        assert_eq!(scan.state().file, "two.dll");
+
+        // the end publishes the count and keeps the finished counter
+        scan.finish(7);
+        assert_eq!(scan.state(), ScanState { running: false, progress: 1.0, file: String::new(), found: 7, finished: 1 });
+        // a new scan resets the current state but not the counter
+        assert!(scan.start());
+        assert_eq!(scan.state(), ScanState { running: true, progress: 0.0, file: String::new(), found: 0, finished: 1 });
+        scan.finish(0);
+        assert_eq!(scan.state().finished, 2);
+        assert_eq!(scan.state().found, 0);
+    }
+
+    #[test]
+    fn a_targeted_scan_needs_files_and_a_cancel_stops_only_a_running_job() {
+        let mut scan = BackgroundScan::default();
+        assert!(!scan.start_of_files(&[]));
+        assert!(!scan.state().running);
+        assert!(scan.start_of_files(&["/p/a.dll".to_string()]));
+        assert!(scan.state().running);
+
+        assert!(scan.progress(0.1, "/p/a.dll"));
+        assert!(scan.cancel());
+        assert!(scan.stopped());
+        // the progress callback sees the cancel and the loop stops
+        assert!(!scan.progress(0.2, "/p/a.dll"));
+        // the thread still ends normally, and the job stays until the next start
+        scan.finish(2);
+        assert!(!scan.state().running);
+        assert_eq!(scan.state().found, 2);
+        assert!(scan.cancel()); // the thread object is still there
+        // a new start clears the cancel
+        assert!(scan.start());
+        assert!(!scan.stopped());
+        assert!(scan.progress(0.0, "/p/b.dll"));
+    }
+
+    #[test]
+    fn the_scan_saves_at_most_every_five_seconds_and_once_more_at_the_end() {
+        let mut save = ScanSave::new(1000);
+        assert!(!save.unsaved());
+        assert!(!save.due(100_000)); // nothing changed
+        assert!(!save.finish(false));
+        assert!(save.finish(true)); // the caller asked to save an unchanged list
+
+        save.scanned();
+        assert!(save.unsaved());
+        assert!(!save.due(6000)); // exactly 5 s: not yet (strictly more)
+        assert!(save.due(6001));
+        assert!(!save.unsaved());
+        assert!(!save.due(7000)); // the clock restarted
+
+        // several files in one window: one save
+        save.scanned();
+        save.scanned();
+        assert!(save.due(11_002));
+        assert!(!save.due(20_000));
+        // the end saves what is left
+        save.scanned();
+        assert!(save.finish(false));
+        assert!(!save.finish(false));
+    }
+
+    #[derive(Default)]
+    struct FakeHost {
+        list: ScanList,
+        formats: std::collections::BTreeMap<String, String>,
+        up_to_date: std::collections::BTreeSet<String>,
+        directories: std::collections::BTreeSet<String>,
+        empty_current: std::collections::BTreeSet<String>,
+        remembered_empty: Vec<String>,
+        scanned: Vec<String>,
+        jsfx_scanned: Vec<String>,
+        saves: i32,
+        now: i64,
+        step_ms: i64,
+        stop: bool,
+        stop_after_lv2: bool,
+        lv2: bool,
+        lv2_calls: i32,
+        listed_calls: Vec<bool>,
+        listed_files: Vec<String>,
+        jsfx: Option<Vec<String>>,
+        misses_forgotten: i32,
+        log: Vec<String>,
+    }
+
+    impl ScanHost for FakeHost {
+        fn known(&mut self) -> &mut ScanList {
+            &mut self.list
+        }
+        fn format_for(&mut self, file: &str) -> Option<String> {
+            self.formats.get(file).cloned()
+        }
+        fn listing_up_to_date(&mut self, _format: &str, file: &str) -> bool {
+            self.up_to_date.contains(file)
+        }
+        fn is_directory(&mut self, file: &str) -> bool {
+            self.directories.contains(file)
+        }
+        fn scan_one(&mut self, format: &str, file: &str) -> bool {
+            self.log.push(format!("one:{file}"));
+            self.scanned.push(file.to_string());
+            self.list.types.push(ListedPlugin { format_name: format.into(), file_or_identifier: file.into(), needs_rescanning: false });
+            self.now += self.step_ms;
+            true
+        }
+        fn scan_jsfx(&mut self, file: &str) -> usize {
+            self.log.push(format!("jsfx:{file}"));
+            self.jsfx_scanned.push(file.to_string());
+            self.list.types.push(ListedPlugin { format_name: crate::jsfx::FORMAT_NAME.into(), file_or_identifier: file.into(), needs_rescanning: false });
+            self.now += self.step_ms;
+            1
+        }
+        fn empty_scan_current(&mut self, file: &str) -> bool {
+            self.empty_current.contains(file)
+        }
+        fn remember_empty_scan(&mut self, file: &str) {
+            self.remembered_empty.push(file.to_string());
+        }
+        fn save(&mut self) {
+            self.saves += 1;
+            self.log.push("save".into());
+        }
+        fn now_ms(&mut self) -> i64 {
+            self.now
+        }
+        fn describe_lv2(&mut self, _progress: &mut dyn FnMut(f32, &str) -> bool) -> bool {
+            self.lv2_calls += 1;
+            self.log.push("lv2".into());
+            if self.stop_after_lv2 {
+                self.stop = true;
+            }
+            self.lv2
+        }
+        fn list_plugin_files(&mut self, with_lv2: bool) -> Vec<String> {
+            self.listed_calls.push(with_lv2);
+            self.log.push("files".into());
+            self.listed_files.clone()
+        }
+        fn jsfx_files(&mut self) -> Option<Vec<String>> {
+            self.jsfx.clone()
+        }
+        fn forget_misses(&mut self) {
+            self.misses_forgotten += 1;
+            self.log.push("misses".into());
+        }
+        fn stop(&self) -> bool {
+            self.stop
+        }
+        fn set_stop(&mut self, stop: bool) {
+            self.stop = stop;
+        }
+    }
+
+    fn paths(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn scan_files_skips_blacklisted_up_to_date_listed_inside_and_empty() {
+        let mut host = FakeHost::default();
+        for file in ["/p/bad.dll", "/p/up.vst3", "/p/bundle.vst3", "/p/empty.clap", "/p/new.vst3"] {
+            host.formats.insert(file.into(), "VST3".into());
+        }
+        host.list.blacklisted.push("/p/bad.dll".into());
+        host.up_to_date.insert("/p/up.vst3".into());
+        host.directories.insert("/p/bundle.vst3".into());
+        host.list.types.push(ListedPlugin {
+            format_name: "VST3".into(),
+            file_or_identifier: "/p/bundle.vst3/Contents/x.vst3".into(),
+            needs_rescanning: false,
+        });
+        host.empty_current.insert("/p/empty.clap".into());
+
+        let files = paths(&["/p/bad.dll", "/p/up.vst3", "/p/bundle.vst3", "/p/empty.clap", "/p/new.vst3"]);
+        let added = scan_files(&mut host, &files, false, &mut |_, _| true);
+        assert_eq!(host.scanned, vec!["/p/new.vst3"]);
+        assert_eq!(added, 1);
+        assert_eq!(host.list.count(), 2);
+        assert_eq!(host.saves, 1); // the new plugin, at the end of the scan
+
+        // a listed plugin inside the bundle that needs rescanning makes the bundle scan again
+        host.list.types[0].needs_rescanning = true;
+        host.scanned.clear();
+        scan_files(&mut host, &paths(&["/p/bundle.vst3"]), false, &mut |_, _| true);
+        assert_eq!(host.scanned, vec!["/p/bundle.vst3"]);
+    }
+
+    #[test]
+    fn scan_files_saves_every_five_seconds_and_at_the_end() {
+        let mut host = FakeHost::default();
+        host.now = 1000;
+        host.step_ms = 3000;
+        for i in 0..3 {
+            host.formats.insert(format!("/p/{i}.dll"), "VST".into());
+        }
+        let files = paths(&["/p/0.dll", "/p/1.dll", "/p/2.dll"]);
+        scan_files(&mut host, &files, false, &mut |_, _| true);
+        // after the second file 6 s passed (a save); the third is saved at the end
+        assert_eq!(host.saves, 2);
+        // an unchanged list is saved only when asked to
+        host.saves = 0;
+        scan_files(&mut host, &[], true, &mut |_, _| true);
+        assert_eq!(host.saves, 1);
+    }
+
+    #[test]
+    fn scan_runs_lv2_then_files_then_forgets_misses() {
+        let mut host = FakeHost::default();
+        host.lv2 = true;
+        host.listed_files = paths(&["/p/a.dll"]);
+        host.formats.insert("/p/a.dll".into(), "VST".into());
+        scan(&mut host, &mut |_, _| true);
+        assert_eq!(host.log, vec!["lv2", "files", "one:/p/a.dll", "save", "misses"]);
+        assert_eq!(host.listed_calls, vec![false]); // LV2 already described
+
+        // a scan stopped after the LV2 batch lists nothing and keeps the miss memory
+        host.log.clear();
+        host.stop_after_lv2 = true;
+        scan(&mut host, &mut |_, _| true);
+        assert_eq!(host.log, vec!["lv2"]);
+
+        // no LV2 batch: the file listing includes LV2
+        host.log.clear();
+        host.stop_after_lv2 = false;
+        host.lv2 = false;
+        host.listed_files.clear();
+        scan(&mut host, &mut |_, _| true);
+        assert_eq!(host.listed_calls.last(), Some(&true));
+        assert_eq!(host.misses_forgotten, 2);
+    }
+
+    #[test]
+    fn scan_jsfx_drops_gone_scripts_and_saves_when_nothing_new() {
+        let mut host = FakeHost::default();
+        host.list.types = vec![
+            ListedPlugin { format_name: "JSFX".into(), file_or_identifier: "/p/a.jsfx".into(), needs_rescanning: false },
+            ListedPlugin { format_name: "JSFX".into(), file_or_identifier: "/p/gone.jsfx".into(), needs_rescanning: false },
+            ListedPlugin { format_name: "VST3".into(), file_or_identifier: "/p/b.vst3".into(), needs_rescanning: false },
+        ];
+        host.jsfx = Some(paths(&["/p/a.jsfx"]));
+        host.up_to_date.insert("/p/a.jsfx".into());
+        assert_eq!(scan_jsfx(&mut host), 0);
+        assert!(host.list.types.iter().all(|t| t.file_or_identifier != "/p/gone.jsfx"));
+        assert_eq!(host.list.types.len(), 2);
+        assert_eq!(host.saves, 1); // something removed, nothing new
+
+        // a new script is scanned; its own save comes from the file scan
+        host.saves = 0;
+        host.jsfx = Some(paths(&["/p/a.jsfx", "/p/new.jsfx"]));
+        host.formats.insert("/p/new.jsfx".into(), crate::jsfx::FORMAT_NAME.into());
+        assert_eq!(scan_jsfx(&mut host), 1);
+        assert_eq!(host.jsfx_scanned, vec!["/p/new.jsfx"]);
+        assert_eq!(host.saves, 1);
+
+        // no JSFX format: nothing happens
+        host.jsfx = None;
+        host.saves = 0;
+        assert_eq!(scan_jsfx(&mut host), 0);
+        assert_eq!(host.saves, 0);
+    }
+
+    #[test]
+    fn forgetting_a_file_drops_its_plugins_marks_and_empty_scan() {
+        let types = vec![
+            ListedPlugin { format_name: "VST3".into(), file_or_identifier: "/p/bundle.vst3".into(), needs_rescanning: false },
+            ListedPlugin { format_name: "VST3".into(), file_or_identifier: "/p/bundle.vst3/Contents/x.vst3".into(), needs_rescanning: false },
+            ListedPlugin { format_name: "VST".into(), file_or_identifier: "/p/other.dll".into(), needs_rescanning: false },
+        ];
+        let blacklisted = paths(&["/p/bundle.vst3", "/p/other.dll"]);
+        let empty = paths(&["100|/p/bundle.vst3", "200|/p/bundle.vst3|bridge32", "300|/p/other.dll"]);
+        let plan = forget_file("/p/bundle.vst3", true, &types, &blacklisted, &empty);
+        assert_eq!(plan.types.len(), 1);
+        assert_eq!(plan.types[0].file_or_identifier, "/p/other.dll");
+        assert_eq!(plan.blacklisted, vec!["/p/other.dll"]);
+        assert_eq!(plan.empty_scan_lines, vec!["300|/p/other.dll"]);
+        assert!(!plan.delete_lv2_stamp);
+        // an LV2 URI is not an absolute path: the stamp goes
+        assert!(forget_file("http://lv2/x", false, &[], &[], &[]).delete_lv2_stamp);
+    }
+
+    #[test]
+    fn forgetting_all_clears_the_list_and_names_the_files() {
+        let mut list = ScanList { types: vec![ListedPlugin::default()], blacklisted: paths(&["/p/x"]) };
+        let plan = forget_all(&mut list);
+        assert_eq!(list, ScanList::default());
+        assert!(plan.delete_empty_scan);
+        assert!(plan.delete_lv2_stamp);
+        assert!(plan.forget_misses);
     }
 
     #[test]
@@ -2080,6 +3015,166 @@ mod tests {
 
         let diff = read_values(&params, &[(0, 0.25)]);
         assert_eq!(diff, vec![(0, 1.0)]);
+    }
+
+    #[test]
+    fn preload_keys_follow_state_rate_process_and_bits() {
+        assert_eq!(preload_key("VST3-Serum", 42, 7, 44100.0, false, 0), "VST3-Serum|42|7|44100");
+        // the rate is rounded (llround: half away from zero)
+        assert_eq!(preload_key("x", 1, 0, 44100.6, false, 0), "x|1|0|44101");
+        assert_eq!(preload_key("x", 1, 0, 44100.5, false, 0), "x|1|0|44101");
+        assert_eq!(preload_key("x", 1, 0, 48000.0, true, 32), "x|1|0|48000|own process|bits32");
+        assert_eq!(preload_key("x", 1, 0, 48000.0, false, 64), "x|1|0|48000|bits64");
+    }
+
+    #[test]
+    fn preload_bookkeeping_creates_only_what_is_wanted() {
+        let mut cache = PreloadCache::default();
+        let key = preload_key("p", 9, 3, 44100.0, false, 0);
+        assert!(!cache.needed("", false, &key, 1));
+        assert!(!cache.needed("p", true, &key, 1)); // switched off
+        assert!(cache.needed("p", false, &key, 1));
+        assert_eq!(cache.push(&key, ""), 1);
+        assert!(!cache.needed("p", false, &key, 1)); // one is ready
+        assert!(cache.needed("p", false, &key, 2));
+        // a failure is kept too...
+        assert_eq!(cache.push(&key, "load failed"), 2);
+        assert_eq!(cache.count(), 2);
+        assert_eq!(cache.count_of(&key), 2);
+        // ...until the key is discarded or everything is cleared
+        assert_eq!(cache.take(&key).len(), 2);
+        assert!(cache.take(&key).is_empty());
+        assert_eq!(cache.count(), 0);
+        cache.push(&key, "");
+        cache.clear();
+        assert_eq!(cache.count(), 0);
+    }
+
+    #[test]
+    fn preload_checked_needs_a_real_identity_and_rate() {
+        assert!(preload_checked_allowed("p", 44100.0));
+        assert!(!preload_checked_allowed("", 44100.0));
+        assert!(!preload_checked_allowed("p", 0.0));
+        assert!(!preload_checked_allowed("p", -1.0));
+        assert!(!preload_checked_allowed("p", f64::NAN));
+        assert_eq!(PRELOAD_INVALID, "Invalid plugin identity or sample rate");
+    }
+
+    #[test]
+    fn file_existence_is_checked_once_per_open() {
+        let mut cache = ExistsCache::default();
+        // a relative path is an identifier: no check
+        assert!(cache.still_there("com.vendor.synth", |_| panic!("no check for a relative path")));
+        assert!(cache.is_empty());
+        let mut checks = 0;
+        assert!(cache.still_there("/p/a.vst3", |_| {
+            checks += 1;
+            true
+        }));
+        // the second answer is the cached one
+        assert!(cache.still_there("/p/a.vst3", |_| {
+            checks += 1;
+            false
+        }));
+        assert_eq!(checks, 1);
+        assert!(!cache.still_there("/p/b.vst3", |_| {
+            checks += 1;
+            false
+        }));
+        assert_eq!(checks, 2);
+        assert_eq!(cache.len(), 2);
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.still_there("/p/a.vst3", |_| {
+            checks += 1;
+            true
+        }) && checks == 3);
+    }
+
+    #[test]
+    fn the_plugin_identity_comes_from_the_wrapper_record_or_the_juce_identifier() {
+        // an imported FL plugin: its wrapper record's identity
+        let mut foreign = ForeignPlugin::default();
+        foreign.format = ForeignPluginFormat::Vst3;
+        foreign.name = "Serum".into();
+        foreign.path = "/vst3/Serum.vst3".into();
+        foreign.class_id = [1; 16];
+        foreign.has_class_id = true;
+        let ref_ = PluginRef { foreign, ..PluginRef::default() };
+        assert_eq!(identity_of(&ref_), plugin_identity(&ref_.foreign));
+
+        // a hosted VST3: the format from the identifier, the state from the XML's IComponent text
+        let xml = "<VST3PluginState><IComponent>AAEC</IComponent><Other>x</Other></VST3PluginState>";
+        let ref_ = PluginRef {
+            id: "VST3-Serum-ABCDEF-12345678".into(),
+            name: "Serum".into(),
+            state: lynx_bridge::base64::encode(xml.as_bytes()).into(),
+            ..PluginRef::default()
+        };
+        let id = identity_of(&ref_);
+        assert_eq!(id.format, ForeignPluginFormat::Vst3);
+        assert_eq!(id.name, "Serum");
+        assert_eq!(id.state, vec![0, 1, 2]);
+        assert_eq!(id.vst2_id, 0);
+
+        // VST2: the id is the identifier's last hex part, and the state is kept as it is
+        let raw = lynx_bridge::base64::encode(&[0x35, 0x00, 0xff]);
+        let ref_ = PluginRef { id: "VST-Verb-0011-0a0b0c0d".into(), state: raw.into(), ..PluginRef::default() };
+        let id = identity_of(&ref_);
+        assert_eq!(id.format, ForeignPluginFormat::Vst2);
+        assert_eq!(id.vst2_id, 0x0a0b_0c0d);
+        assert_eq!(id.state, vec![0x35, 0x00, 0xff]);
+
+        // CLAP keeps the raw state; an unknown format is Other; bad base64 leaves no state
+        let ref_ = PluginRef { id: "CLAP-X-1-2".into(), state: lynx_bridge::base64::encode(&[7, 8]).into(), ..PluginRef::default() };
+        let id = identity_of(&ref_);
+        assert_eq!(id.format, ForeignPluginFormat::Clap);
+        assert_eq!(id.state, vec![7, 8]);
+        assert_eq!(identity_of(&PluginRef { id: "AU-X-1-2".into(), ..PluginRef::default() }).format, ForeignPluginFormat::Other);
+        assert!(identity_of(&PluginRef { id: "VST-X-1-2".into(), state: "not base64!".into(), ..PluginRef::default() }).state.is_empty());
+
+        // the XML text reader: trimmed text, attributes, empty and missing elements
+        assert_eq!(xml_element_text("<A><IComponent> x </IComponent></A>", "IComponent"), Some("x"));
+        assert_eq!(xml_element_text("<IComponent a=\"1\"> y </IComponent>", "IComponent"), Some("y"));
+        assert_eq!(xml_element_text("<IComponent/>", "IComponent"), None);
+        assert_eq!(xml_element_text("<Other/>", "IComponent"), None);
+    }
+
+    #[test]
+    fn sharing_lists_only_automatable_parameters_with_their_steps() {
+        let long_name = "N".repeat(60);
+        let long_unit = "u".repeat(20);
+        let text = |v: f32| format!("{v:.2} {}", "x".repeat(40));
+        let params = vec![
+            SharingParam { index: 0, name: &long_name, unit: &long_unit, value: 2.0, automatable: true, discrete: true, num_steps: 3, text: &text },
+            SharingParam { index: 1, name: "MIDI CC 1", unit: "", value: 0.5, automatable: true, discrete: false, num_steps: 1, text: &text },
+            SharingParam { index: 2, name: "Hidden", unit: "", value: 0.5, automatable: false, discrete: false, num_steps: 1, text: &text },
+            SharingParam { index: 3, name: "One", unit: "", value: 0.5, automatable: true, discrete: true, num_steps: 1, text: &text },
+            SharingParam { index: 4, name: "Too many", unit: "", value: -1.0, automatable: true, discrete: true, num_steps: 70_000, text: &text },
+        ];
+        let shared = describe_for_sharing("id", "Synth", "Vendor", "VST3", true, &params);
+        assert_eq!(shared.id, "id");
+        assert_eq!(shared.name, "Synth");
+        assert!(shared.instrument);
+        assert_eq!(shared.params.len(), 3); // the MIDI CC and the non-automatable one are not shared
+        let p = &shared.params[0];
+        assert_eq!(p.index, 0);
+        assert_eq!(p.name.chars().count(), 48);
+        assert_eq!(p.unit.chars().count(), 12);
+        assert_eq!(p.def, 1.0); // clamped
+        assert_eq!(p.steps, 3);
+        assert_eq!(p.step_names.len(), 3);
+        assert!(p.step_names.iter().all(|n| n.chars().count() == 24));
+        assert!(p.low.starts_with("0.00") && p.low.chars().count() == 24);
+        assert_eq!(shared.params[1].steps, 0); // one step is not stepped
+        assert_eq!(shared.params[2].steps, 0); // too many steps: no step info
+        assert_eq!(shared.params[2].def, 0.0); // clamped from -1
+
+        // at most maxParams are listed
+        let many: Vec<SharingParam> = (0..=lynx_core_h::remote_plugins::MAX_PARAMS as i32)
+            .map(|index| SharingParam { index, name: "P", unit: "", value: 0.5, automatable: true, discrete: false, num_steps: 1, text: &text })
+            .collect();
+        assert_eq!(describe_for_sharing("id", "S", "V", "VST3", false, &many).params.len(), lynx_core_h::remote_plugins::MAX_PARAMS);
     }
 
     #[test]

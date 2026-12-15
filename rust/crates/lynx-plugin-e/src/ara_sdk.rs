@@ -764,6 +764,11 @@ impl ArchiveWriter for MemoryArchiveWriter {
         let Some(end) = position.checked_add(data.len()) else {
             return false;
         };
+        // An empty write places nothing (the C++ memory stream only moves its position): do not grow the
+        // archive to a far position for it.
+        if data.is_empty() {
+            return true;
+        }
         if self.data.len() < end {
             self.data.resize(end, 0);
         }
@@ -1333,6 +1338,9 @@ mod tests {
         assert_eq!(doc.edits(), 2);
         doc.notify_model_updates();
         assert_eq!(sdk.notified(), 1);
+        // an analysis update for an unknown source is logged, not a panic (and marks nothing)
+        doc.audio_source_analysis_progress(999, AnalysisProgress::Started);
+        assert!(sdk.has("analysis:999:Started"));
     }
 
     #[test]
@@ -1454,5 +1462,325 @@ mod tests {
         doc.remove_channel(7);
         assert_eq!(sdk.regions(), 0);
         assert!(sdk.has("remove-channel:7"));
+    }
+
+    #[test]
+    fn an_audio_reader_writes_only_the_buffers_it_was_given() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        let source = sdk.inner.borrow().sources.keys().copied().next().unwrap();
+        let mut reader = doc.create_audio_reader(source, false).unwrap();
+
+        // fewer buffers than the sample's channels: the missing channel is skipped, not panicked on
+        let mut l = [0.0f32; 2];
+        assert!(reader.read(0, &mut [AudioBuffer::F32(&mut l)]));
+        assert_eq!(l, [0.25, 0.5]);
+
+        // no buffers at all: nothing to write, and the read succeeds
+        let mut none: [AudioBuffer<'_>; 0] = [];
+        assert!(reader.read(0, &mut none));
+        assert!(!reader.read(-1, &mut none));
+
+        // a 64-bit reader refuses a 32-bit buffer before writing it
+        let mut reader = doc.create_audio_reader(source, true).unwrap();
+        let mut f = [7.0f32; 2];
+        assert!(!reader.read(0, &mut [AudioBuffer::F32(&mut f)]));
+        assert_eq!(f, [7.0, 7.0]);
+
+        // a mono sample writes the first buffer only, a second one is left alone
+        sdk.add_sample("mono.wav", SampleData { left: vec![0.5, -0.5], right: Vec::new(), sample_rate: 4.0 });
+        let mut mono = channel(9);
+        mono.sample_path = "mono.wav".to_owned();
+        doc.make_channel(&mono, 0).unwrap();
+        let mono_source = sdk.inner.borrow().sources.values().find(|s| s.sample_path == "mono.wav").unwrap().id;
+        let mut reader = doc.create_audio_reader(mono_source, true).unwrap();
+        let mut d = [0.0f64; 2];
+        let mut second = [9.0f32; 2];
+        assert!(reader.read(0, &mut [AudioBuffer::F64(&mut d), AudioBuffer::F32(&mut second)]));
+        assert_eq!(d, [0.5, -0.5]);
+        assert_eq!(second, [9.0, 9.0]);
+    }
+
+    #[test]
+    fn an_archive_read_and_write_are_bounded() {
+        let sdk = sdk_with_sample();
+        let doc = sdk.document();
+        let mut reader = MemoryArchiveReader { data: b"abc".to_vec(), archive_id: String::new() };
+        assert_eq!(doc.read_bytes(&mut reader, 0, 0), Some(Vec::new()));
+        assert_eq!(doc.read_bytes(&mut reader, 3, 0), Some(Vec::new()));
+        assert_eq!(doc.read_bytes(&mut reader, 3, 1), None);
+        // a position near usize::MAX is past the archive, not an overflow
+        assert_eq!(doc.read_bytes(&mut reader, usize::MAX, 1), None);
+
+        let mut writer = MemoryArchiveWriter::default();
+        // a write past the end fills the gap with zeros (the C++ memory stream grows)
+        assert!(doc.write_bytes(&mut writer, 2, b"ab"));
+        assert_eq!(writer.data, [0, 0, b'a', b'b']);
+        // an overwrite in the middle keeps the rest
+        assert!(doc.write_bytes(&mut writer, 1, b"XY"));
+        assert_eq!(writer.data, [0, b'X', b'Y', b'b']);
+        // an overflowing write is refused and changes nothing
+        assert!(!doc.write_bytes(&mut writer, usize::MAX, b"x"));
+        assert_eq!(writer.data, [0, b'X', b'Y', b'b']);
+    }
+
+    #[test]
+    fn a_renderer_keeps_one_of_each_region_in_order() {
+        let mut renderer = MemoryRenderer::default();
+        renderer.add(3);
+        renderer.add(1);
+        renderer.add(3);
+        assert_eq!(renderer.regions(), vec![1, 3]);
+        renderer.remove(2);
+        assert_eq!(renderer.regions(), vec![1, 3]);
+        renderer.remove(1);
+        assert_eq!(renderer.regions(), vec![3]);
+    }
+
+    #[test]
+    fn making_a_channel_again_resets_its_regions_and_binding() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        doc.add_region(7, 1, &props());
+        doc.add_region(7, 2, &props());
+        doc.bind(7, ALL_ROLES).unwrap();
+        assert_eq!((sdk.regions(), sdk.bindings()), (2, 1));
+
+        // `makeChannel` resets the Chan first: its old source / modification / sequence, regions and binding go
+        doc.make_channel(&channel(7), 5).unwrap();
+        assert_eq!((sdk.sources(), sdk.modifications(), sdk.sequences()), (1, 1, 1));
+        assert_eq!((sdk.regions(), sdk.bindings()), (0, 0));
+        assert_eq!(sdk.inner.borrow().sequences.values().next().unwrap().order, 5);
+        assert_eq!(sdk.inner.borrow().channels[&7].order, 5);
+    }
+
+    #[test]
+    fn region_edits_on_a_channel_that_is_not_there_do_nothing() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        // an add is dropped before it is logged: there is no channel to attach it to
+        doc.add_region(99, 1, &props());
+        assert_eq!(sdk.regions(), 0);
+        assert!(!sdk.has("add-region:99:1"));
+        // an update / remove is a no-op with a log line
+        doc.update_region(99, 1, &props());
+        assert!(sdk.has("update-region:99:1"));
+        doc.remove_region(99, 1);
+        assert!(sdk.has("remove-region:99:1"));
+        assert_eq!(sdk.regions(), 0);
+        // a channel that was never made can still be bound (empty renderers), and removed without a panic
+        doc.bind(99, ALL_ROLES).unwrap();
+        assert_eq!(sdk.bindings(), 1);
+        assert!(sdk.renderer_regions(99).0.is_empty());
+        doc.remove_channel(99);
+        assert_eq!(sdk.bindings(), 0);
+        doc.remove_channel(99); // twice is harmless
+        assert!(sdk.has("remove-channel:99"));
+    }
+
+    #[test]
+    fn binding_again_rebuilds_the_renderers_from_the_model() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        doc.add_region(7, 1, &props());
+        doc.bind(7, ALL_ROLES).unwrap();
+        assert_eq!(sdk.renderer_regions(7).0, sdk.renderer_regions(7).1);
+        assert_eq!(sdk.renderer_regions(7).0.len(), 1);
+        // a region gone from the model is gone from a new binding; one binding per channel, not two
+        doc.remove_region(7, 1);
+        doc.bind(7, ALL_ROLES).unwrap();
+        assert_eq!(sdk.bindings(), 1);
+        assert!(sdk.renderer_regions(7).0.is_empty());
+        assert!(sdk.renderer_regions(7).1.is_empty());
+        // roles 0 means all roles; the request is logged as asked
+        doc.bind(7, 0).unwrap();
+        assert!(sdk.has("bind:7:0"));
+    }
+
+    #[test]
+    fn a_binding_tracks_its_editor_state() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        let mut binding = doc.bind(7, ALL_ROLES).unwrap();
+        assert!(!binding.is_ready());
+        binding.prepare();
+        assert!(binding.is_ready());
+        assert!(sdk.has("binding-prepare:7"));
+        binding.release();
+        assert!(!binding.is_ready());
+        assert!(sdk.has("binding-release:7"));
+        assert_eq!(binding.latency_samples(), 32);
+
+        binding.set_editor_open(true);
+        assert!(binding.editor_open());
+        binding.set_editor_open(false);
+        assert!(!binding.editor_open());
+        binding.set_time_map(&TimeMap { ticks: vec![0.0, 960.0], seconds: vec![0.0, 2.0] });
+        assert!(sdk.has("timeline-map"));
+        assert!(binding.notify_selection(&ViewSelection {
+            playback_regions: vec![1, 2],
+            region_sequences: vec!["lynx-seq-7".to_owned()],
+        }));
+        assert!(sdk.has("selection:2:1"));
+    }
+
+    #[test]
+    fn sample_seconds_needs_a_loaded_sample_with_a_rate() {
+        let mut sdk = sdk_with_sample();
+        assert_eq!(sdk.sample_seconds("vocal.wav"), 1.0);
+        assert_eq!(sdk.sample_seconds("missing.wav"), 0.0);
+        sdk.add_sample("zero.wav", SampleData { left: vec![0.0; 4], right: Vec::new(), sample_rate: 0.0 });
+        assert_eq!(sdk.sample_seconds("zero.wav"), 0.0);
+        sdk.add_sample("negative.wav", SampleData { left: vec![0.0; 4], right: Vec::new(), sample_rate: -4.0 });
+        assert_eq!(sdk.sample_seconds("negative.wav"), 0.0);
+        sdk.add_sample("empty.wav", SampleData { left: Vec::new(), right: Vec::new(), sample_rate: 4.0 });
+        assert_eq!(sdk.sample_seconds("empty.wav"), 0.0);
+    }
+
+    #[test]
+    fn a_document_reports_the_plugin_settings_and_its_failures() {
+        let mut sdk = sdk_with_sample();
+        sdk.set_fail(Some("no ARA".to_owned()));
+        assert_eq!(sdk.create_document("plugin", "Memory").err(), Some("no ARA".to_owned()));
+        assert!(sdk.has("create:plugin:Memory"));
+        sdk.set_fail(None);
+        let mut doc = sdk.create_document("plugin", "Memory").unwrap();
+
+        assert_eq!(doc.archive_id(), "memory-archive");
+        sdk.set_archive_id("plugin-archive");
+        assert_eq!(doc.archive_id(), "plugin-archive");
+        assert_eq!(doc.supported_transformations(), TRANSFORMATION_TIMESTRETCH);
+        sdk.set_transformations(0);
+        assert_eq!(doc.supported_transformations(), 0);
+        assert_eq!(doc.analyzeable_content_types(), vec![CONTENT_TEMPO_ENTRIES]);
+        sdk.set_analyzeable(vec![CONTENT_BAR_SIGNATURES]);
+        assert_eq!(doc.analyzeable_content_types(), vec![CONTENT_BAR_SIGNATURES]);
+        doc.create_musical_context("Voice");
+        assert!(sdk.has("context:Voice"));
+
+        // a failed restore is still recorded, and an absent store is None
+        sdk.set_restore_ok(false);
+        assert!(!doc.restore_archive(b"edits", "id"));
+        assert_eq!(sdk.restored(), vec![(b"edits".to_vec(), "id".to_owned())]);
+        assert_eq!(doc.store_archive(), None);
+        sdk.set_store(Some(vec![1, 2]));
+        assert_eq!(doc.store_archive(), Some(vec![1, 2]));
+
+        doc.destroy();
+        assert!(sdk.destroyed());
+        assert!(sdk.has("destroy"));
+    }
+
+    #[test]
+    fn a_reader_checks_precision_only_on_the_buffers_it_writes() {
+        // `readAudioSamples` loops over the sample's channels: buffers past them are never touched, whatever
+        // their type.
+        let sdk = sdk_with_sample();
+        sdk.add_sample("mono.wav", SampleData { left: vec![0.5, -0.5], right: Vec::new(), sample_rate: 4.0 });
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        let mut mono = channel(9);
+        mono.sample_path = "mono.wav".to_owned();
+        doc.make_channel(&mono, 0).unwrap();
+
+        let mono_source = sdk.inner.borrow().sources.values().find(|s| s.sample_path == "mono.wav").unwrap().id;
+        let mut reader = doc.create_audio_reader(mono_source, false).unwrap();
+        let mut l = [0.0f32; 2];
+        let mut extra = [9.0f64; 2];
+        assert!(reader.read(0, &mut [AudioBuffer::F32(&mut l), AudioBuffer::F64(&mut extra)]));
+        assert_eq!(l, [0.5, -0.5]);
+        assert_eq!(extra, [9.0, 9.0]);
+
+        let stereo_source = sdk.inner.borrow().sources.values().find(|s| s.sample_path == "vocal.wav").unwrap().id;
+        let mut reader = doc.create_audio_reader(stereo_source, false).unwrap();
+        let mut l = [0.0f32; 2];
+        let mut r = [0.0f32; 2];
+        let mut third = [9.0f64; 2];
+        assert!(reader.read(0, &mut [AudioBuffer::F32(&mut l), AudioBuffer::F32(&mut r), AudioBuffer::F64(&mut third)]));
+        assert_eq!(l, [0.25, 0.5]);
+        assert_eq!(r, [-0.25, -0.5]);
+        assert_eq!(third, [9.0, 9.0]);
+    }
+
+    #[test]
+    fn an_empty_archive_write_places_nothing() {
+        let sdk = sdk_with_sample();
+        let doc = sdk.document();
+        let mut writer = MemoryArchiveWriter::default();
+        assert!(doc.write_bytes(&mut writer, 4, b""));
+        assert!(doc.write_bytes(&mut writer, usize::MAX, b""));
+        assert!(writer.data.is_empty());
+
+        let mut reader = MemoryArchiveReader { data: b"abc".to_vec(), archive_id: String::new() };
+        assert_eq!(doc.read_bytes(&mut reader, 3, 0), Some(Vec::new()));
+        // a zero-length read at the far end is still past the archive (`position + length > size`)
+        assert_eq!(doc.read_bytes(&mut reader, usize::MAX, 0), None);
+    }
+
+    #[test]
+    fn re_making_or_removing_one_channel_leaves_the_others() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        doc.make_channel(&channel(8), 1).unwrap();
+        doc.add_region(7, 1, &props());
+        doc.add_region(8, 2, &props());
+        doc.bind(7, ALL_ROLES).unwrap();
+        doc.bind(8, ALL_ROLES).unwrap();
+        assert_eq!((sdk.sources(), sdk.regions(), sdk.bindings()), (2, 2, 2));
+
+        // re-making channel 7 resets only its own objects, regions and binding
+        doc.make_channel(&channel(7), 2).unwrap();
+        assert_eq!((sdk.sources(), sdk.modifications(), sdk.sequences()), (2, 2, 2));
+        assert_eq!((sdk.regions(), sdk.bindings()), (1, 1));
+        assert!(sdk.renderer_regions(7).0.is_empty());
+        assert_eq!(sdk.renderer_regions(8).0.len(), 1);
+
+        // removing channel 8 leaves channel 7's model objects and regions
+        doc.add_region(7, 3, &props());
+        doc.remove_channel(8);
+        assert_eq!((sdk.sources(), sdk.regions(), sdk.bindings()), (1, 1, 0));
+        assert!(sdk.inner.borrow().regions.values().all(|r| r.channel == 7));
+    }
+
+    #[test]
+    fn analysis_state_is_per_channel_and_content() {
+        let sdk = sdk_with_sample();
+        let doc = sdk.document();
+        sdk.set_analysis(7, CONTENT_TEMPO_ENTRIES, true);
+        sdk.set_analysis(7, CONTENT_BAR_SIGNATURES, true);
+        sdk.set_analysis(8, CONTENT_TEMPO_ENTRIES, true);
+        assert!(doc.is_analysis_incomplete(7, CONTENT_TEMPO_ENTRIES));
+        assert!(doc.is_analysis_incomplete(7, CONTENT_BAR_SIGNATURES));
+        assert!(doc.is_analysis_incomplete(8, CONTENT_TEMPO_ENTRIES));
+        assert!(!doc.is_analysis_incomplete(8, CONTENT_BAR_SIGNATURES));
+        sdk.set_analysis(7, CONTENT_TEMPO_ENTRIES, false);
+        assert!(!doc.is_analysis_incomplete(7, CONTENT_TEMPO_ENTRIES));
+        assert!(doc.is_analysis_incomplete(7, CONTENT_BAR_SIGNATURES));
+    }
+
+    #[test]
+    fn a_binding_keeps_its_roles_and_ignores_unknown_clips() {
+        let sdk = sdk_with_sample();
+        let mut doc = sdk.document();
+        doc.make_channel(&channel(7), 0).unwrap();
+        doc.add_region(7, 1, &props());
+
+        // roles 0 means all; an explicit set is passed on as asked
+        let mut all = doc.bind(7, 0).unwrap();
+        assert!(sdk.has("bind:7:0"));
+        doc.make_channel(&channel(8), 0).unwrap();
+        let _ = doc.bind(8, ROLE_PLAYBACK_RENDERER).unwrap();
+        assert!(sdk.has(&format!("bind:8:{ROLE_PLAYBACK_RENDERER}")));
+
+        // a clip that is not in the model is not added, and removing one never added changes nothing
+        all.add_to_renderers(99);
+        assert_eq!(sdk.renderer_regions(7).0.len(), 1);
+        all.remove_from_renderers(99);
+        assert_eq!(sdk.renderer_regions(7).0.len(), 1);
     }
 }

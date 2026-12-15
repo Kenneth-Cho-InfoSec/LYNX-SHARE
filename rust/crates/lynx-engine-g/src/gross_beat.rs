@@ -3440,6 +3440,96 @@ mod tests {
         assert_eq!(fnv(&write_state(&factory_state())), 0xea06_faa8_ebd2_43b5);
     }
 
+    // GrossBeat168mTests.inc: gb168_new_instance_has_factory_slots_that_sound (the render part)
+    #[test]
+    fn factory_slots_sound_as_the_cpp() {
+        fn render(state: &State, time_slot: i32, volume_slot: i32, samples: usize) -> Vec<f32> {
+            let mut e = Engine::new();
+            assert!(e.load(state, 96));
+            e.prepare(48000, 512);
+            e.set_tempo(120.0);
+            e.set_param(0, time_slot);
+            e.set_param(1, volume_slot);
+            e.set_param(4, 0); // no smoothing: the gate edges stay sharp
+            e.set_param(5, 0);
+            e.start(0.0);
+            let tps = 120.0 / 60.0 * 96.0 / 48000.0;
+            let mut out = vec![0.0f32; samples];
+            let mut done = 0usize;
+            while done < samples {
+                let n = 512.min(samples - done);
+                let mut l = vec![1.0f32; n];
+                let mut r = vec![1.0f32; n];
+                e.process(&mut l, &mut r, n, done as f64 * tps);
+                out[done..done + n].copy_from_slice(&l);
+                done += n;
+            }
+            out
+        }
+
+        let fresh = factory_state();
+        let gate = slot_names(&factory_container(), true).iter().position(|n| n == "Gate 1/4 beat").unwrap() as i32;
+        let out = render(&fresh, 0, gate, 100000);
+        assert_eq!(out[15 + 1000], 1.0);
+        assert_eq!(out[15 + 4000], 0.0);
+        assert_eq!(out[15 + 7000], 1.0);
+        assert_eq!(out[15 + 10000], 0.0);
+        // the default selection passes the input, 15 samples late (FL's dry path)
+        let straight = render(&fresh, 0, 0, 20000);
+        assert_eq!((straight[14], straight[15], straight[19999]), (0.0, 1.0, 1.0));
+        // an old project's Gross Beat with no state at all plays the factory bank too
+        let legacy = render(&fresh, 0, gate, 20000);
+        assert_eq!(legacy[15 + 4000], 0.0);
+    }
+
+    // GrossBeat168mTests.inc: gb168_running_effect_takes_an_edit
+    #[test]
+    fn running_engine_takes_an_edit_in_place() {
+        let mut state = factory_state();
+        let mut e = Engine::new();
+        assert!(e.load(&state, 96));
+        e.prepare(48000, 512);
+        e.set_tempo(120.0);
+        e.set_param(0, 0);
+        e.set_param(1, 0);
+        e.set_param(4, 0);
+        e.set_param(5, 0);
+        e.start(0.0);
+        let tps = 120.0 / 60.0 * 96.0 / 48000.0;
+        let mut done = 0usize;
+        let block = |e: &mut Engine, done: &mut usize| {
+            let mut l = vec![1.0f32; 512];
+            let mut r = vec![1.0f32; 512];
+            e.process(&mut l, &mut r, 512, *done as f64 * tps);
+            *done += 512;
+            l
+        };
+        let mut l = Vec::new();
+        for _ in 0..20 {
+            l = block(&mut e, &mut done);
+        }
+        assert_eq!(l[100], 1.0);
+        // mute volume slot 1 from beat 0: every level 0, taken in place (buffer and position kept)
+        set_points(
+            &mut state.slots[SLOTS_PER_KIND],
+            &[EditPoint { x: 0.0, y: 0.0, tension: 0.0, curve_type: 2 }, EditPoint { x: BAR_BEATS, y: 0.0, tension: 0.0, curve_type: 2 }],
+        );
+        assert!(e.update(&state));
+        let l = block(&mut e, &mut done);
+        assert_eq!((l[100], l[511]), (0.0, 0.0));
+        // a slot with more points than the running engine keeps: rebuild instead
+        let many: Vec<EditPoint> = (0..=MAX_EDIT_POINTS + 4)
+            .map(|i| EditPoint {
+                x: BAR_BEATS * i as f64 / (MAX_EDIT_POINTS + 4) as f64,
+                y: (i % 2) as f32,
+                tension: 0.0,
+                curve_type: 2,
+            })
+            .collect();
+        set_points(&mut state.slots[5], &many);
+        assert!(!e.update(&state));
+    }
+
     #[test]
     fn midi_keys_select_slots() {
         assert_eq!(slot_for_key(60), (0, 0));

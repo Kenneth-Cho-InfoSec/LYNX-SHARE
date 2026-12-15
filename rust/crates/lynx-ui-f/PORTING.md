@@ -23,6 +23,8 @@ The `Mixer*` files of `src/ui` except `MixerComponent.cpp` (owned by `lynx-ui-b`
   - FL's effect slot list: `effect_row_count`, 10 rows in view of up to 25, the first row in view, the slot /
     mix / LED / arrow bounds, the list, its scroll bar and the "+" tab, scrolling, reveal, hit testing, the drag
     target and the wheel law (through `lynx-platform`'s `slot_wheel_steps`);
+  - the input row above the slots: the arm switch and input source box bounds (the Master's box lines up with the
+    slots) and what a point is over (`arm_bounds` / `input_box_bounds` / `input_at`);
   - the selected effect's editor: the knob grid (3 or 4 columns, rows fitted to the height), the effect's
     bottom edge, the volume gate's 32 step bars and the step / level under a point, the vocoder's band count,
     band bars and snapped levels, LYNX Tune's note keyboard (key rectangles, the black keys on top, the
@@ -63,12 +65,19 @@ The `Mixer*` files of `src/ui` except `MixerComponent.cpp` (owned by `lynx-ui-b`
   layout and height (insert list, name column, knobs, switches, fader, icon rows, read-out, extras), the strip's
   areas (header, name, icon, arm, effect-slots / latency icons, input, pan / stereo, polarity / swap, mute /
   solo, fader, meter, gain reduction, rail, route / send / arrow, insert list), what is under a point
-  (`Part` / `part_at`, the VCA strips' parts), the fader rail press state machine (steps towards the mouse,
-  then one every ~64 ms while held), the fold chevron and a folded tab's level, the Current track's strip and
-  meter, the wheel's scroll point search, and the pure predicates `is_sending`, `is_silenced`,
+  (`Part` / `part_at`, the VCA strips' parts, their meter, shown level, note and fader contract: `vca_meter` /
+  `vca_shown_level` / `vca_note` / `vca_spec`), the fader rail press state machine (steps towards the mouse,
+  then one every ~64 ms while held), the fold chevron and a folded tab's level, the Current track's strip,
+  meter, plug and arm icons, the audio-linked track icon (`linked_to_audio_track`), the wheel's scroll point
+  search, and the pure predicates `is_sending`, `is_silenced`,
   `gain_reduction` and `pointing_hand`. Also the hint tip's area per part (`tip_area`), the thin level bars
   beside a Wide name (`name_bars`) and the insert list's first row / item under a point (`inserts_first` /
   `inserts_item_at`) over `lynx-platform`'s row metrics.
+- `src/ui/MixerComponent.h` / `.cpp`'s `MixerStrips` dock layout → `src/mixer_component.rs`: `dock_layout`
+  places the strips left to right (the Current track's strip and the VCA block left of the Master, the loudness panel
+  right of it, the "+" button ending the middle block, FL's gaps between dock blocks and before a separator group),
+  and `DockLayout` gives `pin_offset` (the pinned left / right blocks follow the scroll), `strip_x` (the Current and
+  VCA strips follow the Master's dock) and `track_at` (the pinned blocks are hit before the scrolled middle).
 - `src/ui/MixerBasicsCheck.h` → `src/mixer_basics_check.rs`: its laws as a `run()` check.
 - `src/ui/SlotWatch.h` → `src/slot_watch.rs`: `SlotGoneWatcher` (watches a mixer slot's `EffectKind` and fires once
   when the slot or track is removed or replaced by a different effect kind) and `SlotWatchRegistry`
@@ -77,6 +86,8 @@ The `Mixer*` files of `src/ui` except `MixerComponent.cpp` (owned by `lynx-ui-b`
 - `MixerComponent.cpp`'s free helpers → `src/mixer_helpers.rs`: `allEffects` in menu order (`addable_effects`, 153
   kinds) with `is_fl_effect` (FL's from the Formula Controller on, the outboard insert excepted) and the
   `addableEffectName` / `addableEffectAvailable` suffixes over a host-supplied `NativeEffectInfo`; `faderToDb`;
+  the send knob's contract (`sendSpec`) and a meter level's colour zone (`meterZoneColour`, the theme's thresholds
+  and colours as plain values);
   the stereo-separation text and its parse (`stereoSpec`'s lambdas); the hardware-output target names and
   `mixeroutput`'s label / custom flag (`output_target_name`, `output_label`, over `outputAvailable`); FL's track
   latency texts and unit conversions (`manualLatencyText`, the DelayMenu's auto figure, "Set from"); and
@@ -108,7 +119,7 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
 
 ## Tested
 
-`cargo test -p lynx-ui-f` → 144 passing:
+`cargo test -p lynx-ui-f` → 160 passing:
 
 - the VCA pseudo strips, the extras' heights, the EQ codes, the strip widths and fold tabs, the insert-list
   choice, the title widths and shown levels;
@@ -123,8 +134,12 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
   submenus' rows;
 - the strip rows (every layout, the extras, FL's Extra large icon split), the areas, hit testing, the polarity
   / swap room, the rail press law (immediate step, held steps by time, release), the folded tab's level, a VCA
-  strip's parts, the Current strip and meter, the wheel scroll point, and `is_silenced` / `gain_reduction` /
-  `pointing_hand` / `is_sending`;
+  strip's parts, its meter, shown level, note and fader spec (nested and muted VCAs, a short rail), the Current
+  strip, meter, plug and arm icons, the audio-linked track icon, the wheel scroll point, and `is_silenced` /
+  `gain_reduction` / `pointing_hand` / `is_sending`;
+- the dock layout: the Master first in the middle block, the Current and VCA columns and the loudness panel around it,
+  the pinned left / right blocks over the scrolled middle (their offsets and hit order), hidden strips taking no room,
+  and a separator group's line;
 - slot copy (from `tests/SlotCopy190uaTests.inc`): the first free row, FL's preset copy, the exact copy, filling
   / replacing a slot, onto itself, the same insert, the Master, a full insert, the side input dropped on its own
   insert, a hosted plugin's state;
@@ -140,6 +155,7 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
 - the panel's presses (name / mix / arrow / LED with Shift, Ctrl, Alt, the menu, Alt+click delete, an empty row,
   a middle click), the slot drag's release, the scroll thumb, the A/B spares, the source sample, the EQ title
   bar, the graph drag and the level drag;
+- the input row's arm switch / box bounds and hit test (an insert, the Master without an arm, a narrow box);
 - the editor area beyond the knob grid: the gate's eight patterns writing their 32 steps, the vocoder band
   menu's reset / brighter / darker tilts, `Editor::press_at` (plugin / parametric EQ / facet EQ / native-editor
   buttons, the band and gate strips' drag-vs-menu, the tune keys), and the parametric EQ window's pure view
@@ -155,8 +171,12 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
   (the 15 Hz turn, correlation smoothing and its dead zone, one-sided input, tenth-of-a-dB peaks, pending values,
   repaint boxes), the loudness panel's areas, the hint tip areas, the Wide name bars and the insert-list row glue;
 - the basics check passes, and each law on its own;
+- slot watch: a stopped watcher never fires, the registry ticks only its engine's watchers, closing picks the last
+  matching window, unregister closes nothing, and a missing slot's window stays open until closed;
 - the free helpers (`mixer_helpers`): the addable list's order / length / uniqueness and the FL boundary, the
-  name suffixes, `faderToDb` (∞ below 0.0001, 0.0 at 0.8, +5.6 at the top), the stereo text round trip
+  name suffixes, `faderToDb` (∞ below 0.0001, 0.0 at 0.8, +5.6 at the top), the send knob (120 px, FL's wheel law,
+  the 0 dB stop), a meter level's colour at and around the yellow / red thresholds (red first, silence, a crossed
+  pair), the stereo text round trip
   (wider / narrower / Mono / parse rejections), the output targets (Master default pair, mono badges, missing
   channels), the latency texts and unit conversions (clamp, the auto snap, "Set from" refusing negative), the
   recording notice texts and dialog buttons, the arm hint, and the double-monitoring pick.
@@ -178,3 +198,5 @@ the window system. It stays in `lynx-ui-b`'s `MixerComponent.cpp` port (`mix/mix
   `Extras` and `MeterWaves` take those values as plain inputs.
 - The `Mixer*.inc` C++ tests mostly target `core/MixerOps.h` and the engine's delay compensation (other
   crates); the UI-side ones are selftests and the slot copy tests (`SlotCopy190uaTests.inc` here).
+- `strip.rs`'s VCA chain laws (`vcas_of`, `vca_reach`, `vca_gain`) are a local copy of `MixerOps`' (in
+  `lynx-core-e`, which this crate does not depend on); fold them into `lynx-core`'s when it exports them.

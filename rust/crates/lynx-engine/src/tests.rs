@@ -3868,6 +3868,196 @@ mod rack_level_tests {
 }
 
 
+// ---------------------------------------------------------------- RackRenderer.cpp Master level (chunkMaster)
+
+mod rack_master_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{MixerTrack, Song};
+
+    #[test]
+    fn master_level_follows_fader_mute_and_meter() {
+        let mut song = Song::default();
+        let comp = rr::Compensation::default();
+        let view = rr::AutomationClipsView::default();
+        let mut inp = rr::MasterLevelInput {
+            comp: &comp,
+            view: &view,
+            live: None,
+            has_automation: false,
+            mixer_volume_auto: -1,
+            mixer_pan_auto: -1,
+            meters: true,
+        };
+        // no mixer: unity, nothing muted
+        let m = rr::master_levels(&song, &inp);
+        assert_eq!(m.target, rr::MixerMatrix::default());
+        assert!(m.muted_level.is_none());
+
+        let mut master = MixerTrack::default();
+        master.volume = 0.8;
+        master.pan = -0.3;
+        master.stereo = 0.2;
+        song.mixer.assign(vec![master.clone(), MixerTrack::default()]);
+        let level = rr::mixer_matrix_stereo(&master, 0.8, -0.3, song.pan_triangular, 0.2);
+        let m = rr::master_levels(&song, &inp);
+        assert_eq!(m.target, level);
+        assert!(m.muted_level.is_none());
+
+        // muted: the fader targets zero, the meter still shows the level
+        song.mixer[0].muted = true;
+        let m = rr::master_levels(&song, &inp);
+        assert_eq!(m.target, rr::MixerMatrix { ll: 0.0, rl: 0.0, lr: 0.0, rr: 0.0 });
+        assert_eq!(m.muted_level, Some(level));
+        // no meter: nothing to show
+        inp.meters = false;
+        assert!(rr::master_levels(&song, &inp).muted_level.is_none());
+        inp.meters = true;
+        // muted inserts skip: the meter shows nothing either
+        song.muted_inserts_skip = true;
+        assert!(rr::master_levels(&song, &inp).muted_level.is_none());
+    }
+
+    #[test]
+    fn live_levels_and_automation_move_the_master() {
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(); 2]);
+        song.mixer[0].volume = 0.8;
+        song.mixer[0].pan = 0.0;
+        song.mixer[0].stereo = 0.0;
+        let live = rr::LiveLevels::new(&song);
+        // no live snapshot, a bad index: the snapshot's value
+        assert_eq!(rr::live_level(None, 0, 0.8), 0.8);
+        assert_eq!(rr::live_level(Some(&live.mixer_volume), -1, 0.8), 0.8);
+        assert_eq!(rr::live_level(Some(&live.mixer_volume), 99, 0.8), 0.8);
+        // the UI's drag wins
+        live.mixer_volume[0].store(0.2);
+        live.mixer_pan[0].store(0.5);
+        assert_eq!(rr::live_level(Some(&live.mixer_volume), 0, 0.8), 0.2);
+
+        // automation: the evaluated slot value replaces the fader / knob
+        let values = [0.4f32, 0.6];
+        let comp = rr::Compensation { values: &values, ..Default::default() };
+        let view = rr::AutomationClipsView::default();
+        let inp = rr::MasterLevelInput {
+            comp: &comp,
+            view: &view,
+            live: Some(&live),
+            has_automation: true,
+            mixer_volume_auto: 0,
+            mixer_pan_auto: 1,
+            meters: true,
+        };
+        // pan: the knob 0.5 reads as 0.75 (0..1), automated to 0.6, back to -1..1
+        let pan = 0.6f32 * 2.0 - 1.0;
+        let expected = rr::mixer_matrix_stereo(&song.mixer[0], 0.4, pan, song.pan_triangular, 0.0);
+        assert_eq!(rr::master_levels(&song, &inp).target, expected);
+        // without automation the live knob values are used
+        let inp = rr::MasterLevelInput { has_automation: false, ..inp };
+        let expected = rr::mixer_matrix_stereo(&song.mixer[0], 0.2, 0.5, song.pan_triangular, 0.0);
+        assert_eq!(rr::master_levels(&song, &inp).target, expected);
+    }
+
+    #[test]
+    fn the_master_path_ignores_vca_gain_and_mutes_to_silence() {
+        fn render_master(song: &Song) -> (Vec<f32>, Vec<f32>) {
+            let graph = rr::build_mixer_graph(song, &[]);
+            let mut core = rr::RackCore::default();
+            let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+            core.process(song, &graph, 64, &mut l, &mut r, &mut |_, _, _, lb, rb| {
+                lb.fill(1.0);
+                rb.fill(1.0);
+                true
+            });
+            (l, r)
+        }
+
+        let mut song = Song::default();
+        song.mixer.assign(vec![MixerTrack::default(), MixerTrack::default()]);
+        song.mixer[0].volume = 0.8;
+        song.channels.assign(vec![lynx_core::song::ChannelDef { mixer_track: 0, ..Default::default() }]);
+        let plain = render_master(&song);
+        assert!(plain.0[0].abs() > 0.1, "master L = {}", plain.0[0]);
+        // the Master is not a processTrack insert: a VCA on it does not scale it (chunkMaster)
+        song.vcas.push(lynx_core::song::Vca { members: vec![0], level: 0.5, ..Default::default() });
+        assert_eq!(render_master(&song), plain, "the Master took the VCA gain");
+        // a muted Master outputs silence (its meter level is the meter's business)
+        song.mixer[0].muted = true;
+        let muted = render_master(&song);
+        assert!(muted.0.iter().all(|v| *v == 0.0) && muted.1.iter().all(|v| *v == 0.0), "muted Master = {muted:?}");
+    }
+
+    #[test]
+    fn muted_meter_peaks_are_the_levels_output() {
+        let m = rr::MixerMatrix { ll: 0.5, rl: 0.25, lr: -0.5, rr: 2.0 };
+        let l = [1.0f32, -0.5];
+        let r = [0.5f32, 0.25];
+        // left max(|0.5·1 + 0.25·0.5|, |0.5·−0.5 + 0.25·0.25|) = 0.625
+        // right max(|2·0.5 − 0.5·1|, |2·0.25 + 0.5·0.5|) = 0.75
+        assert_eq!(rr::muted_peak(&m, &l, &r), (0.625, 0.75));
+        // the shorter block
+        assert_eq!(rr::muted_peak(&m, &l[..1], &r), (0.625, 0.5));
+        // nothing
+        assert_eq!(rr::muted_peak(&m, &[], &[]), (0.0, 0.0));
+    }
+}
+
+
+// ---------------------------------------------------------------- RackRenderer.cpp event lanes in Song mode (updateAutomation)
+
+mod rack_event_lane_tests {
+    use crate::rack_render as rr;
+    use lynx_core::song::{AutomationTarget, Clip, ClipKind, PatternEvent, PatternEvents, Song};
+
+    fn lane_song() -> Song {
+        let mut song = Song::default();
+        song.patterns.push(Default::default());
+        song.patterns.push(Default::default());
+        // pattern 0: lane 0 is 0.25, then 0.75 at tick 50
+        song.patterns[0].events.push(PatternEvents {
+            target: AutomationTarget::default(),
+            events: vec![PatternEvent { tick: 0, value: 0.25 }, PatternEvent { tick: 50, value: 0.75 }],
+        });
+        // pattern 1: lane 0 stays 0.5
+        song.patterns[1].events.push(PatternEvents {
+            target: AutomationTarget::default(),
+            events: vec![PatternEvent { tick: 0, value: 0.5 }],
+        });
+        // pattern 0 plays 200..300, pattern 1 plays 250..350
+        song.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 0, start: 200, length: 100, ..Default::default() });
+        song.playlist.push(Clip { kind: ClipKind::Pattern, pattern: 1, start: 250, length: 100, ..Default::default() });
+        song
+    }
+
+    #[test]
+    fn event_lane_values_follow_the_playing_clip() {
+        let song = lane_song();
+        let clips = rr::pattern_clips(&song);
+        let lane = rr::EventLane { pattern: 0, lane: 0, slot: 0, shared: -1 };
+        // before the first clip: no value (the target keeps its own)
+        let (v, from) = rr::event_lane_value(&song, &clips, &lane, 100.0, &[]);
+        assert!(v.is_nan() && from == f64::NEG_INFINITY);
+        // inside: the events at the clip's own position (song 210 -> pattern tick 10 -> 0.25)
+        assert_eq!(rr::event_lane_value(&song, &clips, &lane, 210.0, &[]), (0.25, 200.0));
+        assert_eq!(rr::event_lane_value(&song, &clips, &lane, 260.0, &[]), (0.75, 200.0));
+        // after it: the value it ended with (read at its last sample)
+        assert_eq!(rr::event_lane_value(&song, &clips, &lane, 400.0, &[]), (0.75, 200.0));
+        // a bad lane reads nothing
+        let bad = rr::EventLane { pattern: 9, lane: 0, slot: 0, shared: -1 };
+        assert!(rr::event_lane_value(&song, &clips, &bad, 260.0, &[]).0.is_nan());
+
+        // shared target: the pattern whose clip started last wins (350: only pattern 1 plays)
+        let (lanes, shared, _) = rr::event_lanes(&song, 0, 64);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(shared.len(), 1);
+        let mut values = vec![f32::NAN; 4];
+        rr::event_lane_values(&song, &clips, &lanes, &shared, 260.0, &[], &mut values);
+        assert_eq!(values[lanes[shared[0][0] as usize].shared as usize], 0.5);
+        rr::event_lane_values(&song, &clips, &lanes, &shared, 240.0, &[], &mut values);
+        assert_eq!(values[lanes[shared[0][0] as usize].shared as usize], 0.25);
+    }
+}
+
+
 // ---------------------------------------------------------------- RackRenderer.cpp buffers
 
 mod rack_buffers_tests {

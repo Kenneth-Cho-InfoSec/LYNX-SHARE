@@ -103,19 +103,22 @@ portable.
 
 ## Tests
 
-`cargo test -p lynx-bridge` → 204 passing. They cover:
+`cargo test -p lynx-bridge` → 215 passing. They cover:
 
 - message: every value type, nested children, the exact JUCE bytes (bool / int / int64 / negative
   compressed int), C++ getter conversions, malformed input, depth limit;
 - shared: C++ layout and size, transport round trip and flags, parameter queue order / bounds, the
   `LYNX_SANDBOX_LOG` trace file (tag, path, timestamped appends);
-- channel / os_channel: kept signals, a waiting side woken, timeout, a real `/dev/shm` channel shared by
-  parent and child handles (block contents and both doorbells), a missing channel;
+- channel / os_channel: kept signals (accumulated per side, the two sides independent), a waiting side
+  woken, timeout and a negative timeout, the `Arc` handle forwarding every call (`childAttached`
+  included), a real `/dev/shm` channel shared by parent and child handles (block contents and both
+  doorbells), a missing channel;
 - child: open reply and parameters, failed open, get / set state, unopened slot answers, close, hang,
   editor show / hide, crash / lost connection, command-line check (the C++ substring match), the
   block-size clamp at both ends and its default, a reopen replacing its slot (a failed one keeping
   it), a missing `slot` property as slot 0, unknown messages never answered, editor defaults and the
-  per-slot flags, each reply's own sequence, and a modeled random message stream;
+  per-slot flags, each reply's own sequence, and a modeled random message stream, and the slot's audio
+  channel count from the opened plugin's in / out counts (at least stereo, at most 32);
 - audio: one block's parameters / MIDI / timed changes / audio / output / latency, mode and reset, frame
   clamping, the audio loop;
 - parent (fake pipe): sequence matching (a stale reply is ignored), timeout marks the process dead,
@@ -133,10 +136,15 @@ portable.
   a missed block, bus layouts, the stand-in editor, and a session-owning proxy's queries; the
   processBlock edges: an empty block, the frame / channel clamp, MIDI and parameter indices out of
   range, a timed change's offset and index, the one-block mode / reset / parameter queue, an empty
-  state, and the parameter / channel-set edges;
+  state, a dead session refusing the block, the extra buffer channels cleared only over the block's
+  frames, and the parameter / channel-set edges (including JUCE's default step count and its
+  `readDoubleValue` text parser: nan / inf, leading zeros, a second point, exponent edges);
 - base64: RFC 4648 vectors and every byte;
-- xml / plugin: element round trip, declaration / comments / CDATA, entities, hex / bool attributes,
-  malformed XML, the JUCE attribute names, empty strings, the scan result;
+- xml / plugin: element round trip, declaration / comments / CDATA, entities, hex / bool attributes
+  with JUCE's exact value readers (`HexParser` skips non-hex characters, `getIntValue` is `atoi`, a
+  bool is its first non-whitespace character), malformed XML, the JUCE attribute names, empty
+  strings, the scan result, and the identifier string / duplicate rules (JUCE's `hashCode` suffix,
+  unique or deprecated id, case-insensitive matching);
 - entry: scan, plugin host success / failure, an incomplete `--scan-one`, the float-mode call; and the
   application lifecycle (`Bridge32Application`): `initialise` once, `shutdown` without it, the worker
   runner only for its command line (stopping on crash or a closed pipe), `start_worker`'s incoming-side
@@ -144,13 +152,17 @@ portable.
 - editor / death prompt: the macOS follow poll (float/normal/above-LYNX, front-window pick), fresh
   death counts, group companions, log tails, prompt-result choices, `canAlwaysRunSeparately`;
 - bridge: the re-exported state machine.
+- bridge32test (`Bridge32Test.cpp` over `TestBridge`): the fixed play head (137 BPM, playing, beat 8,
+  3/4) the harness gives the first bridged instance, and the report's scan / open / render / automation
+  / state / editor / crash steps, through the fake bridge and plugin.
 
 ## Remaining (adapters and other OS branches)
 
 - The JUCE plugin host adapter (`AudioPluginInstance` over `SandboxPlugin`, `PluginHost`'s format
   manager, `Vst2Format` / `VST3PluginFormat`) and the real editor window / `RemoteEditor` widget.
 - The bridge's `JUCEApplication` entry and the plugin scan behind `BridgeServices::scan`; the
-  `--bridge32test` harness (`Bridge32Test.cpp`).
+  `--bridge32test` harness's real VST2 / JUCE side (`Bridge32Test.cpp`: its decidable steps and report
+  are in `bridge32_test.rs`).
 - The Windows and macOS branches of `os_channel`, `entry` and the process launch are `cfg`-gated and
   are not built on this Linux host; their OS calls are documented where they are.
 - Applying the x87 control word around every plugin call on 32-bit x86 hardware, and the pidfd /

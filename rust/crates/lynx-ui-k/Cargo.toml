@@ -9,4 +9,5 @@ lynx-core = { workspace = true }
 lynx-platform = { workspace = true }
 lynx-engine = { workspace = true }
 lynx-engine-e = { workspace = true }
+lynx-engine-g = { workspace = true }
 lynx-codecs = { workspace = true }

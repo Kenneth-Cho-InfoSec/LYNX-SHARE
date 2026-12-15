@@ -150,4 +150,73 @@ mod tests {
         assert!(!gate.message(0x27, true, true, yes, rep));
         assert_eq!((asked.get(), again.get()), (2, 2));
     }
+
+    /// The C++ gate's whole state machine for one key: `wanted` only on a first key-down, `again` only on a
+    /// repeat the host took, key-up clears and reports what was held.
+    #[test]
+    fn the_gate_follows_the_cpp_state_machine() {
+        let mut gate = HostKeyGate::new();
+        let key = 255; // the last key it knows
+        let mut taken = false;
+        for (down, repeat, want) in [
+            (true, false, true),
+            (true, true, false),
+            (true, true, false),
+            (true, false, false), // a new press while held: the wanted result replaces the hold
+            (true, true, true),
+            (false, false, false),
+            (true, true, true), // a repeat after the release: no press
+            (false, false, true),
+            (false, false, true), // a second key-up is not the host's
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let (mut wanted, mut again) = (0, 0);
+            let got = gate.message(
+                key,
+                down,
+                repeat,
+                || {
+                    wanted += 1;
+                    want
+                },
+                || again += 1,
+            );
+            let (want_got, want_wanted, want_again) = if !down {
+                let mine = taken;
+                taken = false;
+                (mine, 0, 0)
+            } else if !repeat {
+                taken = want;
+                (taken, 1, 0)
+            } else {
+                (taken, 0, usize::from(taken))
+            };
+            assert_eq!((got, wanted, again), (want_got, want_wanted, want_again), "{down} {repeat} {want}");
+            assert_eq!(gate.holds(key), taken);
+        }
+    }
+
+    /// Out-of-range keys never touch the bits or run either action.
+    #[test]
+    fn out_of_range_keys_do_nothing() {
+        let mut gate = HostKeyGate::new();
+        for key in [256, 300, usize::MAX] {
+            let calls = Cell::new(0);
+            let wanted = || {
+                calls.set(calls.get() + 1);
+                true
+            };
+            let again = || calls.set(calls.get() + 1);
+            assert!(!gate.message(key, true, false, wanted, again));
+            assert!(!gate.message(key, true, true, wanted, again));
+            assert!(!gate.message(key, false, false, wanted, again));
+            assert!(!gate.holds(key));
+            assert_eq!(calls.get(), 0);
+        }
+        // the boundary just inside still works
+        assert!(gate.message(255, true, false, || true, || {}));
+        assert!(gate.holds(255));
+    }
 }

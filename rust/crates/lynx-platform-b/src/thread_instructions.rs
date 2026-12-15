@@ -152,4 +152,14 @@ mod tests {
         assert_eq!(counter_value(3, 0, 42), -1);
         assert_eq!(counter_value(3, 4, 42), -1);
     }
+
+    #[test]
+    fn a_whole_read_keeps_the_value_verbatim() {
+        // the C++ checks only fd >= 0 and the exact byte count: the value is neither clamped nor interpreted
+        assert_eq!(counter_value(0, 8, 0), 0); // fd 0 passes the descriptor check
+        assert_eq!(counter_value(3, 8, -5), -5); // a full read of a negative counter is returned as is
+        assert_eq!(counter_value(3, 8, i64::MAX), i64::MAX);
+        assert_eq!(counter_value(3, 16, 42), -1); // a longer read is not one counter
+        assert_eq!(counter_value(i32::MIN, 8, 42), -1);
+    }
 }

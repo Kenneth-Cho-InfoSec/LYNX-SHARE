@@ -1,6 +1,6 @@
 # lynx-ui-r porting notes
 
-`cargo test -p lynx-ui-r` passes for this crate's own tests; workspace builds may fail on unrelated broken crates.
+`cargo test -p lynx-ui-r` has 120 passing tests when its dependencies compile; workspace builds may fail on unrelated broken crates.
 
 ## Already ported elsewhere (skipped)
 
@@ -126,6 +126,46 @@ zero-level children), `set_children` (sorted, deduped, non-children dropped), `s
 pitch compensates the root move within ±24), `split_children` / `reset_children` (one key per child, or the
 whole keyboard back) with their `*_of` forms for scattered children, and `parents_of`. Tests from
 `tests/Layer164Tests.inc` (the pure parts; playback through the renderer stays with `lynx-engine`).
+`channelGain` is not in `lynx-core` (it has the fader curve), so `layer.rs` keeps a local copy of the same
+formula, documented at the function.
+
+### `src/core/PickerDrop.h` -> `picker_drop.rs`
+Picker panel entries dragged onto the Playlist (issue #177, round 190hm): `dragged_entries` (the
+picker's selection in pick order, else the pressed one), `mode_of` / `next_empty_track` (the first
+unassigned track with no clip), `asks_about_instrument_track` (the one question before a non-pattern
+clip would land on an instrument track), `place` (one track per entry, Shift chains them, audio tracks
+take only audio clips, Yes moves to the next empty tracks, No stops there) and `current_pattern_after`
+(the last dropped pattern, unchanged with Shift). Tests from `tests/PickerDrop190hmTests.inc`.
+
+### `src/core/SerialJobs.h` -> `serial_jobs.rs`
+One background thread running small jobs in posted order (issue #13, round 165r): `post` (queued, or
+run at once on the caller after `stop`), `wait_idle`, `stop`, `is_idle`, and the drop that runs what is
+still queued. A panicking job is caught and does not end the thread. Tests from `tests/Crash13Tests.inc`.
+
+### `src/core/SpectrumHeat.h` -> `spectrum_heat.rs`
+Parametric EQ 2's spectrum heatmap (round 166f, issue #16): `heat01` (dB over the
+-96..0 range), `tilt` (music's 4.5 dB per octave around 1 kHz), `relative01`
+(over 48 dB below the loudest column), `colour` (LYNX's cold to hot ramp),
+`Average` (a roughly one-second power average in dB) and `strength` (Full, Top
+or Bottom position). Tests from `tests/Eq166fTests.inc`.
+
+### `src/core/OneClickRec.h` -> `one_click_rec.rs`
+FL's Tools > One-click audio recording (round 190dx): `target_insert` (the selected mixer insert, else the first insert with an input, else a free one) and `plan` for the Edison and Playlist picks (armed inserts kept, otherwise arm the target, ask for an input when it has none, Song mode + Record for the Playlist, Edison-on-play for Edison). Test from `tests/FlPl190dxTests.inc`.
+
+### `src/core/TakeCleanup.h` -> `take_cleanup.rs`
+Recording takes and recorded envelopes the picker and the Browser's Current project list delete (issue #191, round 190iu): `delete_audio_clip`, `delete_automation`, `automation_uses` (clips of every list, lanes and track versions), `unused_automations` (live links never unused) and `delete_unused_automations` (last index first). Test from `tests/Workflow190iuTests.inc`, plus the `unusedAutomations` case in `tests/Tracks190peTests.inc`.
+
+### `src/core/Details190mr.h` processing chains -> `rack_auto_select.rs`
+Live's rack chain list "Auto Select" (DL-92, round 190mr): `processing_chains` (audible and soloed correctly, the selector in the chain-select zone, a sounding key in the key zone, a Drum Rack pad by Receive or any key for "All Notes", an Audio Effect Rack by the selector alone). Test from `tests/Details190mrTests.inc`. `rack::inZone` is not in `lynx-core`; the module keeps the same one-line formula, documented.
+
+### `src/core/DynamicsHistory.h` -> `dynamics_history.rs`
+FL's scrolling dynamics displays (round 190jd, live check 190iw Q7) for Fruity Limiter's analysis display and
+Maximus' Monitor graph: `axis` (FL's dynamics level axis, the inverse of the plugins' law3 control law),
+`COLUMN_MS` / `FL_PIXELS_PER_SECOND` (the measured ~87 px a second at 100 %), and `History` (a ring of `Column`s
+fed with the slot's input / output peaks, one column per `COLUMN_MS` of playback, the gain line running on through
+gaps, elapsed time clamped to one second per call, `at` / `size` / `pushed` / `capacity` / `clear`). Tests from
+`tests/Livefix190jdCTests.inc` (`livefix190jd_dynamics_history`) plus edge cases (clamped gain, ring wrap,
+capacity floor, `clear` keeping the pushed total). Drawing stays host glue.
 
 ### Test corrections
 Three stale assertions now follow the C++ source: Drumaxx's control count (`38 + 4 × 16 + 13`, not

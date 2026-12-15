@@ -128,6 +128,66 @@ mod tests {
         riff
     }
 
+    // A RIFF/WAVE file from (chunk id, payload) pairs, each chunk padded to an even size.
+    fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"WAVE".to_vec();
+        for (id, payload) in chunks {
+            body.extend_from_slice(*id);
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn is_ogg_wav_walks_chunks_like_the_cpp() {
+        let fmt = |tag: u16| {
+            let mut v = tag.to_le_bytes().to_vec();
+            v.resize(16, 0); // a PCM-sized fmt chunk; only the tag is read
+            v
+        };
+
+        // too short, or not RIFF/WAVE: false before any chunk
+        assert!(!is_ogg_wav(b""));
+        assert!(!is_ogg_wav(b"RIFF\0\0\0\0WAVE"));
+        assert!(!is_ogg_wav(b"RIFX\0\0\0\0WAVE"));
+        assert!(!is_ogg_wav(b"RIFF\0\0\0\0WAVX"));
+
+        // the fmt chunk is found wherever it is, after odd-sized chunks (their pad byte is skipped)
+        assert!(is_ogg_wav(&riff(&[(b"fmt ", &fmt(0x674F))])));
+        assert!(is_ogg_wav(&riff(&[(b"junk", &[1, 2, 3]), (b"fmt ", &fmt(0x6751))])));
+        assert!(!is_ogg_wav(&riff(&[(b"fmt ", &fmt(1))])));
+        assert!(!is_ogg_wav(&riff(&[(b"junk", &[1, 2, 3])]))); // no fmt chunk
+
+        // a fmt chunk too short to hold its tag: false (pos + 10 > size)
+        let mut short = b"RIFF\0\0\0\0WAVE".to_vec();
+        short.extend_from_slice(b"fmt ");
+        short.extend_from_slice(&1u32.to_le_bytes());
+        short.push(0);
+        assert!(!is_ogg_wav(&short));
+
+        // the declared chunk size is not trusted for fmt: the tag bytes are read when present
+        let mut lying = b"RIFF\0\0\0\0WAVE".to_vec();
+        lying.extend_from_slice(b"fmt ");
+        lying.extend_from_slice(&100u32.to_le_bytes());
+        lying.extend_from_slice(&0x674Fu16.to_le_bytes());
+        assert!(is_ogg_wav(&lying));
+
+        // a bogus huge chunk size ends the walk instead of looping
+        let mut huge = b"RIFF\0\0\0\0WAVE".to_vec();
+        huge.extend_from_slice(b"junk");
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(b"fmt ");
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        assert!(!is_ogg_wav(&huge));
+    }
+
     #[test]
     fn ogg_in_wav_extraction() {
         let wav = ogg_in_wav(0x674F);

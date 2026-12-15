@@ -553,4 +553,48 @@ mod tests {
         assert_eq!(sidecar_matches(&side, &bytes[..bytes.len() - 4]), Verdict::Truncated);
         assert_eq!(sidecar_matches("", &bytes), Verdict::OldFormat);
     }
+
+    #[test]
+    fn header_shape_fields_and_the_unhashed_pcm_path() {
+        let left = wave(64, 0.03);
+        let file = str_file(&left, None, 1);
+        let mut info = str::Info::default();
+        assert_eq!(str::verify(&file, &mut info), Verdict::Ok);
+        // each malformed shape field is a mismatch, as readHeader's checks say (the C++ comment: the
+        // hash would say so too, but the size must be sane first)
+        let shape_cases: [(usize, [u8; 8]); 5] = [
+            (16, 0i64.to_le_bytes()),               // no frames
+            (16, ((1i64 << 40) + 1).to_le_bytes()), // past the frame limit
+            (8, 0f64.to_le_bytes()),                // no rate
+            (24, [3, 0, 0, 0, 0, 0, 0, 0]),         // not 1, 2 or -2 channels
+            (28, [1, 0, 0, 0, 0, 0, 0, 0]),         // the reserved field
+        ];
+        for (at, bytes) in shape_cases {
+            let mut bad = file.clone();
+            bad[at..at + 8].copy_from_slice(&bytes);
+            assert_eq!(str::verify(&bad, &mut info), Verdict::Mismatch, "at {at}");
+        }
+        let mut tail = file.clone();
+        tail[40] = 1; // padding past the header's fields
+        assert_eq!(str::verify(&tail, &mut info), Verdict::Mismatch);
+
+        // pcm: content=false trusts a file this process has just written (the hash is not read)
+        let samples = wave(32, 0.07);
+        let mut pcm = pcm_file(&samples, 44100.0);
+        pcm[pcm::HASH_OFFSET..pcm::HASH_OFFSET + 8].fill(0);
+        assert_eq!(pcm::verify(&pcm, 44100.0, 32, false), Verdict::Ok);
+        assert_eq!(pcm::verify(&pcm, 44100.0, 32, true), Verdict::Mismatch);
+        // a negative frame count is refused before the size multiply
+        let mut negative = pcm.clone();
+        negative[16..24].copy_from_slice(&(-1i64).to_le_bytes());
+        assert_eq!(pcm::verify(&negative, 44100.0, -1, true), Verdict::Truncated);
+        // too short; magic but short; and not a cache file
+        assert_eq!(pcm::verify(&[], 44100.0, 0, true), Verdict::Truncated);
+        assert_eq!(pcm::verify(&pcm[..8], 44100.0, 0, true), Verdict::Truncated);
+        assert_eq!(pcm::verify(&[b'x'; pcm::HEADER_BYTES], 44100.0, 0, true), Verdict::Unreadable);
+
+        // a sidecar with the prefix but no size field cannot be called cut short: a mismatch
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(sidecar_matches("lynx-cache-check xxh3 deadbeef", &bytes), Verdict::Mismatch);
+    }
 }

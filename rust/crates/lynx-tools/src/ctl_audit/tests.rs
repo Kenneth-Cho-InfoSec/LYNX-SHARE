@@ -40,6 +40,107 @@ fn flipped_matches_cpp() {
 }
 
 #[test]
+fn model_controls_matches_cpp() {
+    let channel = |kind| {
+        let mut c = ChannelDef::default();
+        c.instrument = kind;
+        c
+    };
+    let counts = [
+        (InstrumentKind::Toxic, 339),
+        (InstrumentKind::Poizone, 82),
+        (InstrumentKind::Harmless, 107),
+        (InstrumentKind::Dx10, 22),
+        (InstrumentKind::Simsynth, 58),
+        (InstrumentKind::Ogun, 54),
+        (InstrumentKind::Autogun, 55),
+        (InstrumentKind::Minisynth, 43),
+        (InstrumentKind::Gms, 136),
+        (InstrumentKind::Morphine, 40),
+        (InstrumentKind::Synth, 0), // no listed parameters
+    ];
+    for (kind, want) in counts {
+        assert_eq!(model_controls(&channel(kind), None).len(), want, "{kind:?}");
+    }
+
+    // the first controls, in table order
+    let toxic = model_controls(&channel(InstrumentKind::Toxic), None);
+    assert_eq!((toxic[0].index, toxic[0].name.as_str()), (0, "Gain"));
+    assert_eq!((toxic[0].low, toxic[0].high), (0.0, 1.0));
+    assert_eq!((toxic[1].index, toxic[1].name.as_str()), (1, "Distortion"));
+    assert_eq!(
+        (toxic.last().unwrap().index, toxic.last().unwrap().name.as_str()),
+        (339, "Mod 8 amount")
+    );
+    let morphine = model_controls(&channel(InstrumentKind::Morphine), None);
+    assert_eq!(
+        (morphine[0].index, morphine[0].name.as_str(), morphine[0].low, morphine[0].high),
+        (0, "Master level", 0.0, 1.0)
+    );
+    assert_eq!(morphine[2].name, "Glide mode");
+    assert_eq!(morphine[2].high, 3.0);
+    let ogun = model_controls(&channel(InstrumentKind::Ogun), None);
+    assert_eq!(
+        (ogun[0].name.as_str(), ogun[0].high, ogun[1].low, ogun[1].high),
+        ("Master volume", 256.0, -24.0, 24.0) // then Coarse pitch
+    );
+    let dx10 = model_controls(&channel(InstrumentKind::Dx10), None);
+    assert_eq!((dx10[0].name.as_str(), dx10[0].high), ("Attack", 65536.0));
+
+    // a default channel has no saved state: Toxic's get reads nothing
+    let c = channel(InstrumentKind::Toxic);
+    assert_eq!(toxic[0].get(&c), None);
+
+    // Harmless reads its defaults, and a set reads back (the C++ probe: -500 for a quarter of
+    // the first control's range)
+    let c = channel(InstrumentKind::Harmless);
+    let hs = model_controls(&c, None);
+    assert_eq!((hs[0].name.as_str(), hs[0].low, hs[0].high), ("Phase randomness", -1000.0, 1000.0));
+    assert_eq!(hs[0].get(&c), Some(0.0));
+    let mut d = c.clone();
+    assert!(hs[0].set(&mut d, -500.0));
+    assert_eq!(hs[0].get(&d), Some(-500.0));
+
+    let c = channel(InstrumentKind::Simsynth);
+    let ss = model_controls(&c, None);
+    assert_eq!((ss[0].name.as_str(), ss[0].high), ("Osc 1 level", 65535.0));
+    let mut d = c.clone();
+    assert!(ss[0].set(&mut d, 16383.75));
+    assert_eq!(ss[0].get(&d), Some(16384.0));
+}
+
+#[test]
+fn model_controls_follows_only_a_successful_set() {
+    use std::sync::Mutex;
+
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Harmless;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let follow: FollowControl = Arc::new(move |_d: &mut ChannelDef, index: i32| {
+        log.lock().unwrap().push(index);
+    });
+    let ks = model_controls(&c, Some(&follow));
+    let mut d = c.clone();
+    assert!(ks[0].set(&mut d, 100.0));
+    assert!(ks[2].set(&mut d, 100.0));
+    assert_eq!(*seen.lock().unwrap(), vec![0, 2]);
+
+    // a set that fails runs no follow (a default Toxic channel has no state to write)
+    let mut c = ChannelDef::default();
+    c.instrument = InstrumentKind::Toxic;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let follow: FollowControl = Arc::new(move |_d: &mut ChannelDef, index: i32| {
+        log.lock().unwrap().push(index);
+    });
+    let ks = model_controls(&c, Some(&follow));
+    let mut d = c.clone();
+    assert!(!ks[0].set(&mut d, 0.5));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
 fn moved_matches_cpp() {
     let cases = [
         (-99.0, -300.0, true),

@@ -170,9 +170,9 @@ All `src` modules with logic now have direct tests (`lib.rs` is only the module 
 
 ## Tests
 
-`cargo test -p lynx-bridge-b` -> 122 passing:
+`cargo test -p lynx-bridge-b` -> 135 passing:
 
-- unit tests (102) in `src`:
+- unit tests (115) in `src`:
   - shm: the POSIX layout against the C++ struct (offset 64, 555184 mapped on x86_64 Linux), create /
     drop unlinks, two views share the block and the doorbells, a wait times out, unlink is the parent's
     and happens once, a crashed owner's leftover name is replaced, a counting doorbell, a timeout that
@@ -185,11 +185,14 @@ All `src` modules with logic now have direct tests (`lib.rs` is only the module 
   - bitness: PE headers on disk, VST3 bundle preference, the `plugin-bits.txt` round trip, cache
     hit / stale / refresh rules, the JUCE stamp parse, one refresh at a time and its bounded wait,
     the module-format-and-bridge rule of `isPlugin32Bit`, the mtime stamp, the once-only file load
-    and a refresh's changed-answer flag;
+    and a refresh's changed-answer flag, the save's dirty rule and path order, a repeated path's
+    last line (later tabs kept in it), a refresh probing each path once across formats, and a
+    short module header read as far as it goes;
   - supervise: a child exit callback, a missing process, stop without a callback, an invalid pid, the
     death ring's last 16 in order and alerts off, a death name copied by whole characters, a teardown
-    off the calling thread with its wait, one callback per watch, an empty / exact-fit name, and a
-    clamped wait counting two teardowns;
+    off the calling thread with its wait, one callback per watch, an empty / exact-fit name, a
+    clamped wait counting two teardowns, a second stop and the drop after it, a watch stopped after
+    its child ended, and an idle teardown wait returning at once;
   - lifecycle: mode text, group keys, bridge group, the bridge executable (`LYNX_BRIDGE32` or the
     sibling), both path separators, the separate list, the process registry, exact mode text, UNC /
     drive-relative / root paths, and a root-file vendor folder;
@@ -201,10 +204,15 @@ All `src` modules with logic now have direct tests (`lib.rs` is only the module 
     id matching, and the channel count at the `i32` ends;
   - host: the message/tree conversion, the widget host's open / show / hide over a fake window, and the
     second show (one window, new owner, new scaling) with an invalid state ignored, plus a failed open
-    making no window;
+    making no window, the conversion refusing every var the protocol never sends, and the whole plugin
+    worker over a real pipe: `setState` then `getState`, a closed slot answering without a state, junk
+    dropped while the loop goes on, and a `crash` ending it as a crash;
   - pipe: a message across the pipe, messages framed apart, the JUCE header bytes, a partial message
     waiting for the rest, a closed peer, a bad header, an oversized length, a send to a closed peer,
-    an empty message skipped, a half header then a bad frame, and a NUL in a pipe name;
+    an empty message skipped, a half header then a bad frame, a NUL in a pipe name, an empty frame
+    alone consumed while the decoder waits, a payload delivered verbatim (magic / NUL bytes inside it
+    are not scanned), the `MAX_MESSAGE` boundary with the magic checked before the size, and a
+    blocking receive waiting for a late message;
   - sandbox_log: the process tag is stable and in range, one appended line per message in the tagged
     file, the millisecond counter does not go back and advances with time, an empty message still gets
     its line, a log in a missing directory fails quietly, an earlier log's text is kept, the tag is the

@@ -77,7 +77,7 @@ already ported in `lynx-engine-host/src/media_pack.rs`, so it is re-exported her
 
 ## Tests
 
-`cargo test -p lynx-engine-i` -> 3 passing (the canonical suites live in `lynx-core-j`,
+`cargo test -p lynx-engine-i` -> 36 passing (the canonical video suites live in `lynx-core-j`,
 43 tests, covering the same `VideoPlayer165Tests.inc` / `Video174dTests.inc` cases):
 
 - `video_player_state_round_trips_through_the_reexport` (state round-trip, `td` aliases,
@@ -99,12 +99,18 @@ All 7 were verified in an isolated harness against `lynx-core` (7 passed) becaus
 workspace build was red at the time: `lynx-engine-host` and `lynx-fx` are compile
 blockers owned by other crates. Re-run `cargo test -p lynx-engine-i` once those are green.
 
-`smart_tempo` adds 2 more, both ported from the Smart Tempo tests in
-`tests/ChordLane190pfTests.inc`: `accelerando_bars_and_plan` (bar times within 10 ms of the
+`smart_tempo` adds 4 more: the two Smart Tempo tests in
+`tests/ChordLane190pfTests.inc` and two edge tests from the header's own logic:
+`accelerando_bars_and_plan` (bar times within 10 ms of the
 truth, the plan's bar tempos within 0.5 BPM, the applied map within 10 ms, the clip unwarped
-and playing to its end, smoothing drifts, a foreign tempo automation blocks it) and
+and playing to its end, smoothing drifts, a foreign tempo automation blocks it),
 `half_double_shift_and_map` (downbeat shift, half/double, hold and glide map segments and
-`tick_at`). Both passed in the isolated harness (9 tests with `tempo_markers`) against
+`tick_at`), `map_smoothing_offset_and_analysis_edges` (the map's hold / equal-tempo glide /
+past-the-last segments and its inverse, the smoothing's triangular weights at the borders,
+the offset's scheduler rule and the analysis' refusals) and
+`plan_and_apply_refuse_what_they_cannot_write` (bad clip indices, fewer than two downbeats,
+an offset past every downbeat, a missing channel, a non-audio clip, and apply's unwarp and
+refusals). Both passed in the isolated harness (9 tests with `tempo_markers`) against
 `lynx-core`, `lynx-engine` and `lynx-engine-g`. The workspace build is still red in
 `lynx-pluginmodel` (`vocodex_with`), owned by another crate.
 
@@ -117,7 +123,7 @@ and the format constants), `register_and_table` (20 000 register states without 
 decoded from its own start locks onto its place) and `decoder_follows_the_record` (every format at
 speeds 1 / 0.5 / 1.5 / −1: pitch within 0.005, direction, forward lock onto the place, the backward
 lag, Serato CD's backwards non-lock, a scratch turn, and an unsupported type decoding nothing).
-`cargo test -p lynx-engine-i` -> 34 passed (23 before the Scratcher port, plus its 9 tests and 2 tempo-marker edge tests).
+`cargo test -p lynx-engine-i` -> 36 passed (23 before the Scratcher port, plus its 9 tests, 2 tempo-marker edge tests and 2 Smart Tempo edge tests).
 
 `scratcher` adds 9 tests, from `tests/FlScratch165Tests.inc` and `tests/Dvs167Tests.inc`:
 `controls_and_state` (ranges, steps and text, the state's parse and round-trip, the refused

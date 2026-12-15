@@ -359,6 +359,7 @@ impl Default for Placement {
 
 fn insert_track_at(song: &mut Song, track: i32) {
     // C++ `noteedit::insertTrack` first grows the headers to `track`; lynx-core's insertTrack clamps instead.
+    // shortcut: local resize works around lynx-core's insertTrack clamp, remove it when that is fixed (forwarded to the owner).
     let track = track.max(0) as usize;
     if song.playlist_tracks.len() < track {
         song.playlist_tracks.resize(track, Default::default());

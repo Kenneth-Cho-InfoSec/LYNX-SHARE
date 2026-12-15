@@ -56,7 +56,7 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
 
 ## Tests
 
-`cargo test -p lynx-midi` runs 119 unit tests and 30 integration tests, all green:
+`cargo test -p lynx-midi` runs 129 unit tests and 30 integration tests, all green:
 
 - MIDI import: `midi_import_selection` (Rea146b), `midi_tempos_become_tempo_events`,
   `event_lane_takes_the_chosen_controller` (Issues178a), `midi_out_channels_fill_fls_lanes`
@@ -88,7 +88,7 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
 - MIDI export: `midi_export_notes_follow_the_playlist` (Rea139), `midi_export_writes_what_plays`
   (Iss158), `save_errors_are_translated_and_name_the_file`
 - Key / scale: `a_key_region_replaces_inside_and_restores_at_its_end`,
-  `spans_take_the_last_marker_at_a_tick`, `fl_masks_round_trip_a_key`,
+  `spans_take_the_last_marker_at_a_tick`, `keys190nu_markers_and_spans`, `fl_masks_round_trip_a_key`,
   `degree_chords_follow_the_scale`, `numerals_names_and_flats`, `clip_keys_and_loop_shift`,
   `setting_the_project_key_retunes_following_clips`,
   `fl_reference_scales_map_onto_lynxs_list`, `key_markers_on_a_plain_list`,
@@ -96,8 +96,10 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   `flp_project_lookup_and_project_key`, `flp_key_markers_round_trip_through_the_reader_and_writer`,
   `key_menu_state`, `degree_ghost_state`, `select_root_and_scale`, `snap_toggle_and_apply`,
   `scale_snap_and_steps`, `snapping_notes_uses_valid_sorted_indices`, `key_rows_fold_and_step`,
-  `scale_and_snap_cover_every_key`, `key_rows_step_edges`, `move_keys_on_scale_originals_and_bounds`,
+  `scale_and_snap_cover_every_key`, `key_rows_step_edges`,
+  `key_rows_tables_cover_every_scale_and_an_empty_list`, `move_keys_on_scale_originals_and_bounds`,
   `select_helpers_ties_and_boundaries`, `group_and_chance_edges`, `euclidean_hits_wrap_and_clamp`,
+  `key_rows_step_saturates_at_the_extremes`,
   `song_key_markers_follow_the_clips` (KeyRegions190nu),
   `keyguess_major_minor_modes`, `keyguess_edges`, `keyguess_short_names` (KeyGuess184a: C major /
   A minor / D Dorian / G Mixolydian / E harmonic minor tops, drums-only and wrong-note edges,
@@ -118,7 +120,10 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   `stack_keys_dedupes_the_scale_and_names_unknown_chords`,
   `read_chord_bank_prefixes_and_adjacent_numbers`,
   `stacks_empty_sequence_and_offset_clamp`,
-  `write_generated_clamps_and_maps_duplicates`
+  `write_generated_clamps_and_maps_duplicates`, `stacks_stop_after_4096_chords`,
+  `euclid_clamps_steps_density_and_rotation`, `stack_inversions_dedupe_after_the_clamp`,
+  `shape_rate_boundaries_and_a_scale_outside_the_range`, `stacks_use_the_meter_bar_and_a_minimum_length`,
+  `read_chord_bank_skips_an_empty_rule`, `seed_velocity_range_clamps`
 - SafeWrite: `reasons_are_translated`, `a_good_write_replaces_the_target`,
   `a_failed_write_leaves_the_target_untouched`, `an_unwritable_folder_is_reported`,
   `text_line_endings_follow_juce`, `a_handed_writer_may_seek_back_to_its_header`,
@@ -141,7 +146,8 @@ framework). The MIDI Out state layout and CC → parameter mapping stay in
   themselves) belongs to the editors; this crate keeps their state and actions.
 - The `.flp` writer side of key markers is in `lynx-formats`' FLP export.
 - `moveKeysOnScale` and the marker/key helpers use safe index checks where the C++ assumes
-  valid indices.
+  valid indices. `KeyRows::step` saturates an extreme row count, where the C++ `int`
+  arithmetic would overflow.
 - `loadSong` takes a path; there is no UI file chooser here.
 - `midigen::write_generated` has a local `replace_notes`: `miditools::replaceNotes` is in
   `lynx-core-h`, which depends on this crate, so the dependency cannot point back.

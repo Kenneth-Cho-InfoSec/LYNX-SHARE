@@ -1,9 +1,10 @@
 //! Port of the pure-logic parts of `src/core/Mp3Encoder.{h,cpp}`:
 //! `Mp3Scan`, `scan_mp3`, `plain_ascii`, and the decisions `Mp3Encoder::open`
 //! makes before handing settings to LAME (channel normalisation and the ID3
-//! title/artist gating), plus `encode`/`finish` output-buffer sizing. The
-//! `Mp3Encoder` class itself wraps `libmp3lame` and is not ported in this
-//! pure-Rust crate.
+//! title/artist gating), plus `encode`/`finish` output-buffer sizing and
+//! bookkeeping (`encode_output`/`finish_output`, the LAME call supplied by the
+//! caller). The `Mp3Encoder` class itself wraps `libmp3lame` and is not ported
+//! in this pure-Rust crate.
 
 /// Summary of consecutive MPEG-1 Layer III frames found in an MP3 byte stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +99,47 @@ pub fn encode_capacity(n: i32) -> usize {
 /// Output room `finish` reserves for the flush: 7200 bytes.
 pub fn finish_capacity() -> usize {
     7200
+}
+
+/// `Mp3Encoder::encode`'s output bookkeeping without LAME: `write` is the
+/// `lame_encode_buffer_ieee_float` call. Returns the C++ result: `handle_open`
+/// when `n <= 0` (nothing is written), else whether LAME succeeded. The bytes
+/// LAME wrote are kept; a negative count (an error) keeps none.
+pub fn encode_output(
+    out: &mut Vec<u8>,
+    n: i32,
+    handle_open: bool,
+    write: impl FnOnce(&mut [u8]) -> i32,
+) -> bool {
+    if !handle_open {
+        return false;
+    }
+    if n <= 0 {
+        return true;
+    }
+    let start = out.len();
+    out.resize(start + encode_capacity(n), 0);
+    let written = write(&mut out[start..]);
+    out.resize(start + written.max(0) as usize, 0);
+    written >= 0
+}
+
+/// `Mp3Encoder::finish`'s output bookkeeping without LAME: `write` is the
+/// `lame_encode_flush` call. Returns whether LAME succeeded; the bytes it wrote
+/// are kept, a negative count (an error) keeps none.
+pub fn finish_output(
+    out: &mut Vec<u8>,
+    handle_open: bool,
+    write: impl FnOnce(&mut [u8]) -> i32,
+) -> bool {
+    if !handle_open {
+        return false;
+    }
+    let start = out.len();
+    out.resize(start + finish_capacity(), 0);
+    let written = write(&mut out[start..]);
+    out.resize(start + written.max(0) as usize, 0);
+    written >= 0
 }
 
 /// Parses MPEG-1 Layer III frame headers in `bytes` (after an optional ID3v2
@@ -477,6 +519,53 @@ mod tests {
         assert_eq!(finish_capacity(), 7_200);
         assert_eq!(ENCODER_START_ERROR, "the MP3 encoder could not start");
         assert_eq!(ENCODER_SETTINGS_ERROR, "the MP3 encoder does not accept these settings");
+    }
+
+    #[test]
+    fn encode_output_matches_cpp_bookkeeping() {
+        // no handle: false, nothing written; n <= 0 with a handle: true, nothing written
+        let mut out = vec![9u8];
+        assert!(!encode_output(&mut out, 10, false, |_| panic!("no handle writes nothing")));
+        assert_eq!(out, [9]);
+        assert!(encode_output(&mut out, 0, true, |_| panic!("no frames write nothing")));
+        assert!(encode_output(&mut out, -3, true, |_| panic!("no frames write nothing")));
+        assert_eq!(out, [9]);
+
+        // 4096-frame blocks (DialogsTests84): the C++ room, the written bytes kept
+        let mut out = vec![9u8];
+        let ok = encode_output(&mut out, 4096, true, |room| {
+            assert_eq!(room.len(), encode_capacity(4096));
+            assert!(room.iter().all(|&b| b == 0)); // resize() zeroes the room
+            room[..3].copy_from_slice(&[1, 2, 3]);
+            3
+        });
+        assert!(ok);
+        assert_eq!(out, [9, 1, 2, 3]);
+
+        // a LAME error keeps none of the room and reports false
+        let mut out = vec![9u8];
+        assert!(!encode_output(&mut out, 1152, true, |_| -1));
+        assert_eq!(out, [9]);
+    }
+
+    #[test]
+    fn finish_output_matches_cpp_bookkeeping() {
+        let mut out = vec![9u8];
+        assert!(!finish_output(&mut out, false, |_| panic!("no handle writes nothing")));
+        assert_eq!(out, [9]);
+
+        let mut out = vec![9u8];
+        let ok = finish_output(&mut out, true, |room| {
+            assert_eq!(room.len(), finish_capacity());
+            room[0] = 7;
+            1
+        });
+        assert!(ok);
+        assert_eq!(out, [9, 7]);
+
+        let mut out = vec![9u8];
+        assert!(!finish_output(&mut out, true, |_| -2));
+        assert_eq!(out, [9]);
     }
 
     #[test]

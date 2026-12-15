@@ -66,6 +66,11 @@ The panel's non-drawing logic and the pure `core/LoopKeywords` helpers it calls:
   `Filter`, `matches` and `keywordCounts`.
 - `loop_places`: the places the view lists (the SOUNDS tab's roots plus FL's Scores, in root order).
 - `loop_lengths_arrived`: the Simple rows updated in place when a loop length arrives.
+- `loops_answered` (after its id / shown guard): `merge_factory_loops` (LYNX's own content, only where it is
+  listed), `apply_tag_keywords` (a tag that names a keyword gives it and what it implies) and the analysis
+  request decision (`unknown_loops`, now over any `AnalysisCandidate`: `LoopInfoView` or `LoopInfo`).
+  The stable sort by name is the caller's `sort_by_name`: JUCE's `compareNatural` is the boundary, not
+  ported here (other crates already have four Rust implementations).
 - `cell_centre`, `keyword_centre`, `num_loops_shown`.
 
 Not ported: painting (icons, colours, fonts), popup menus, prefs, the Browser's search service, the
@@ -121,8 +126,8 @@ broadcaster and the audio format reader.
 
 ```
 $ cargo test -p lynx-ui-q
-running 80 tests
-test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+running 106 tests
+test result: ok. 106 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 ## Remaining work

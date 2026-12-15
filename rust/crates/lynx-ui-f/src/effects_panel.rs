@@ -25,6 +25,28 @@ pub const SLOT_HEIGHT: i32 = 24;
 pub fn fx_switch_bounds(width: i32) -> Rect {
     Rect::new(width - 58, 6, 48, PANEL_HEADER - 12)
 }
+
+/// The input row's arm switch (an insert only): the C++ `EffectsPanel::armBounds`.
+pub fn arm_bounds() -> Rect {
+    Rect::new(8, PANEL_HEADER + 2, 24, INPUT_ROW_HEIGHT - 8)
+}
+
+/// The input source box of the input row: the Master has no arm button, so its box starts where the slots do.
+pub fn input_box_bounds(track: i32, width: i32) -> Rect {
+    let left = if track > 0 { 38 } else { 8 };
+    Rect::new(left, PANEL_HEADER + 2, width - 8 - left, INPUT_ROW_HEIGHT - 8)
+}
+
+/// What a point of the input row is over: 1 the arm switch, 2 the input box, 0 neither (the C++ `hoverInput`).
+pub fn input_at(track: i32, width: i32, p: (i32, i32)) -> i32 {
+    if track > 0 && contains(arm_bounds(), p.0, p.1) {
+        1
+    } else if track >= 0 && contains(input_box_bounds(track, width), p.0, p.1) {
+        2
+    } else {
+        0
+    }
+}
 /// FL's slots in view (its rows before 2026.2, `Song.h`'s `flEffectSlots`).
 pub const FL_EFFECT_SLOTS: i32 = 10;
 pub const MAX_SLOTS: i32 = MAX_EFFECT_SLOTS as i32;
@@ -2717,6 +2739,28 @@ mod tests {
         assert_eq!(settings.position_name(), "Bottom");
         settings.set_position(9);
         assert_eq!(settings.position, 2);
+    }
+
+    #[test]
+    fn the_input_rows_arm_switch_and_box() {
+        assert_eq!(arm_bounds(), Rect::new(8, 32, 24, 22));
+        // Master: no arm button, the box starts at 8; an insert: the arm at 8..32, the box at 38
+        assert_eq!(input_box_bounds(0, 300), Rect::new(8, 32, 284, 22));
+        assert_eq!(input_box_bounds(3, 300), Rect::new(38, 32, 254, 22));
+        // the hit test: the arm first, then the box, only for real tracks
+        assert_eq!(input_at(3, 300, (10, 40)), 1);
+        assert_eq!(input_at(3, 300, (40, 40)), 2);
+        assert_eq!(input_at(3, 300, (7, 40)), 0);
+        assert_eq!(input_at(0, 300, (10, 40)), 2); // the Master's box begins at 8
+        assert_eq!(input_at(0, 300, (5, 40)), 0);
+        assert_eq!(input_at(-1, 300, (10, 40)), 0); // no track: nothing
+        // JUCE's edges: the right / bottom edges are outside
+        assert_eq!(input_at(3, 300, (32, 40)), 0);
+        assert_eq!(input_at(3, 300, (10, 54)), 0);
+        // too narrow for an insert's box: it is empty and never hit
+        assert!(input_box_bounds(3, 20).is_empty());
+        assert_eq!(input_at(3, 20, (10, 40)), 1); // the arm still is there
+        assert_eq!(input_at(3, 20, (39, 40)), 0);
     }
 
 }

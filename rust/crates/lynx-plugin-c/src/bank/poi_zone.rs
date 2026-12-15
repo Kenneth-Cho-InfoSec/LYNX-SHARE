@@ -485,6 +485,87 @@ mod tests {
         assert!((table.get(18).unwrap() - 0.25).abs() < 1e-6); // cutoff
     }
 
+    fn value(t: &Poi, index: i32) -> f32 {
+        let at = poi_zone::param_offset(&t.s, index) as usize;
+        f32::from_le_bytes(t.s[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn p_ignores_parameter_indices_outside_the_state() {
+        let mut t = Poi::new();
+        let before = t.s.clone();
+        t.p(-1, 1.0);
+        t.p(poi_zone::PARAM_COUNT as i32, 2.0);
+        assert_eq!(t.s, before);
+        t.p(0, 0.5);
+        assert_eq!(value(&t, 0), 0.5);
+    }
+
+    #[test]
+    fn the_value_laws_clamp_and_normalise() {
+        // ms: clamp(x, lo, hi) then the fourth root
+        assert_eq!(Poi::ms(5.0, 5.0, 50000.0), 0.0);
+        assert_eq!(Poi::ms(50000.0, 5.0, 50000.0), 1.0);
+        assert_eq!(Poi::ms(0.0, 5.0, 50000.0), 0.0);
+        assert_eq!(Poi::ms(60000.0, 5.0, 50000.0), 1.0);
+        let mid = ((1000.0f32 - 5.0) / (50000.0 - 5.0)).powf(0.25);
+        assert!((Poi::ms(1000.0, 5.0, 50000.0) - mid).abs() < 1e-6);
+        // sel: the ends of the range are 0 and 1
+        assert_eq!(Poi::sel(0, 3), 0.0);
+        assert_eq!(Poi::sel(2, 3), 1.0);
+        assert_eq!(Poi::sel(1, 6), 0.2);
+        // semis: -24 - trunc(x * -48) = n
+        for n in [-24, -12, 0, 7, 24] {
+            let x = Poi::semis(n);
+            assert_eq!(-24 - (x * -48.0).trunc() as i32, n, "semis({n})");
+        }
+    }
+
+    #[test]
+    fn init_is_the_default_state() {
+        let default = poi_zone::default_state();
+        let expected: ParamTable = (0..poi_zone::PARAM_COUNT as i32)
+            .filter_map(|i| {
+                let at = poi_zone::param_offset(&default, i);
+                (at >= 0).then(|| {
+                    let at = at as usize;
+                    (i, f32::from_le_bytes(default[at..at + 4].try_into().unwrap()))
+                })
+            })
+            .collect();
+        let init = bank().into_iter().find(|p| p.name == "Init").unwrap();
+        assert_eq!(init.params, expected);
+        let mut channel = ChannelDef { instrument: InstrumentKind::Poizone, ..ChannelDef::default() };
+        init.apply(&mut channel);
+        assert_eq!(channel.plugin_state.vec(), default.as_slice());
+    }
+
+    #[test]
+    fn the_gate_helper_writes_sixteen_steps() {
+        let steps = "x.xx.x.xx.xx.x.x";
+        let mut t = Poi::new();
+        t.gate(steps, 3, 0.8, 0.2);
+        for (i, step) in steps.as_bytes().iter().enumerate() {
+            assert_eq!(value(&t, 49 + i as i32), if *step == b'x' { 1.0 } else { 0.0 }, "step {i}");
+        }
+        assert_eq!(value(&t, 79), 3.0);
+        assert_eq!(value(&t, 47), 0.8);
+        assert_eq!(value(&t, 48), 0.2);
+    }
+
+    #[test]
+    fn mono_clamps_glide_and_keeps_the_held_flag() {
+        let mut t = Poi::new();
+        t.mono(10.0, true);
+        assert_eq!(value(&t, 44), 1.0);
+        assert_eq!(value(&t, 46), 1.0); // glide / 2 clamped to 1, cube root
+        assert_eq!(value(&t, 72), 1.0);
+        let mut t = Poi::new();
+        t.mono(0.0, false);
+        assert_eq!(value(&t, 46), 0.0);
+        assert_eq!(value(&t, 72), 0.0);
+    }
+
     #[test]
     fn the_registry_takes_the_bank() {
         register();

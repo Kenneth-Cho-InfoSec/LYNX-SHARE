@@ -119,6 +119,35 @@ mod tests {
     }
 
     #[test]
+    fn the_notice_is_every_32_files_while_the_queue_continues() {
+        let mut lengths = LoopLengths::new();
+        let paths: Vec<String> = (0..33).map(|i| format!("f{i}")).collect();
+        assert!(lengths.request(paths.clone()));
+        for (i, path) in paths.iter().take(32).enumerate() {
+            lengths.take_job();
+            // one file left in the queue, so the 32nd is a batch notice, not the end
+            assert_eq!(lengths.finish(path, 1.0), i == 31, "file {i}");
+        }
+        // the last one tells the rows again
+        assert_eq!(lengths.take_job().as_deref(), Some("f32"));
+        assert!(lengths.finish("f32", 1.0));
+    }
+
+    #[test]
+    fn a_path_in_flight_is_not_queued_twice() {
+        let mut lengths = LoopLengths::new();
+        assert!(!lengths.request(std::iter::empty::<String>()));
+        assert!(lengths.request(["a"]));
+        assert_eq!(lengths.take_job().as_deref(), Some("a"));
+        assert_eq!(lengths.waiting(), 0); // taken
+        assert!(!lengths.request(["a"])); // read now: still queued
+        assert_eq!(lengths.waiting(), 0);
+        assert!(lengths.finish("a", 3.0)); // the queue is empty: the end
+        assert_eq!(lengths.seconds("a"), 3.0);
+        assert!(!lengths.request(["a"])); // known
+    }
+
+    #[test]
     fn known_paths_are_skipped_and_cancel_forgets_the_queue() {
         let mut lengths = LoopLengths::new();
         lengths.request(["a"]);

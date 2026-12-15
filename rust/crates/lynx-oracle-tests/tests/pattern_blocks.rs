@@ -13,6 +13,7 @@ use lynx_core::song::patternblocks::{
     grab_offset, length_of, move_block, paint_range, place, played_end, BLOCK_TRACK,
 };
 use lynx_core::song::project::PlayMode;
+use lynx_core::song::scheduler::{schedule_song, ticks_per_sample, EventBuffer, EventType};
 use lynx_core::song::{Clip, Song};
 
 const BAR: i64 = 4 * PPQ as i64;
@@ -91,6 +92,23 @@ fn pb170f_blocks_play_in_song_mode_and_set_the_song_length() {
     assert!(place(&mut s, 1, 2 * BAR)); // P2 on bars 3-4
     // the song ends at the last block's end (FL: Song mode loops at the end of the last item)
     assert_eq!(s.song_length(), 4 * BAR);
+
+    // what the audio engine plays: the rack's song copy holds them as plain clips
+    let mut playing = s.clone();
+    expand_song(&mut playing);
+    assert!(playing.blocks.is_empty() && !playing.pattern_blocks_on);
+    assert_eq!(playing.playlist.size(), 2);
+    let tps = ticks_per_sample(120.0, 48000.0); // 1 beat = 24000 samples
+    let mut ev = EventBuffer::new();
+    schedule_song(&playing, 0.0, 16 * 24000, tps, &mut ev, false, None, false, false, false);
+    let ons: Vec<i32> = (0..ev.size())
+        .filter(|&i| matches!(ev.get(i).r#type, EventType::On))
+        .map(|i| ev.get(i).sample_offset)
+        .collect();
+    // P1's 4 beats in bar 2 (beats 4-7), P2's single note at bar 3 (beat 8)
+    assert_eq!(ons.len(), 5);
+    assert_eq!((ons[0], ons[3], ons[4]), (4 * 24000, 7 * 24000, 8 * 24000));
+
     // the option off: the blocks stay in the project but don't play (and don't lengthen the song)
     s.pattern_blocks_on = false;
     assert!(!active(&s));
@@ -108,6 +126,11 @@ fn pb170f_blocks_and_clips_play_together() {
     assert!(copy.blocks.is_empty());
     expand_song(&mut copy); // twice is harmless
     assert_eq!(copy.playlist.size(), 2);
+    let tps = ticks_per_sample(120.0, 48000.0);
+    let mut ev = EventBuffer::new();
+    schedule_song(&copy, 0.0, 8 * 24000, tps, &mut ev, false, None, false, false, false);
+    let ons = (0..ev.size()).filter(|&i| matches!(ev.get(i).r#type, EventType::On)).count();
+    assert_eq!(ons, 8);
 }
 
 #[test]

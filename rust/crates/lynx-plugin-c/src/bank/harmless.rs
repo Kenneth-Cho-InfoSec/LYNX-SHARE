@@ -539,6 +539,58 @@ mod tests {
     }
 
     #[test]
+    fn init_saw_is_the_default_patch_but_for_release() {
+        let defaults = harmless_default_model_params();
+        let preset = bank().into_iter().find(|p| p.name == "Init Saw").unwrap();
+        assert_eq!(preset.params.len(), defaults.len());
+        for (i, &default) in defaults.iter().enumerate() {
+            let expected = if i == REL as usize { 250.0 } else { default };
+            assert_eq!(preset.params.get(i as i32), Some(expected), "parameter {i}");
+        }
+    }
+
+    #[test]
+    fn a_preset_replaces_the_whole_patch_of_a_dirty_channel() {
+        // The C++ lambda assigns a fresh defaultParams() before setting its values.
+        let defaults = harmless_default_model_params();
+        let preset = bank().into_iter().find(|p| p.name == "Init Saw").unwrap();
+        let mut channel = ChannelDef { model_params: vec![-5.0; defaults.len()], ..ChannelDef::default() };
+        preset.apply(&mut channel);
+        assert_eq!(channel.model_params.len(), defaults.len());
+        assert_eq!(channel.model_params[REL as usize], 250.0);
+        assert_eq!(channel.model_params[0], defaults[0]);
+    }
+
+    #[test]
+    fn mask_writes_the_twelve_slots_from_mask1() {
+        let bank = bank();
+        let cases: [(&str, [f32; 12]); 2] = [
+            ("Shimmer Mask", [1000.0, 300.0, 900.0, 200.0, 800.0, 150.0, 700.0, 150.0, 600.0, 100.0, 500.0, 100.0]),
+            ("Drawbar Organ", [1000.0, 250.0, 1000.0, 200.0, 800.0, 150.0, 700.0, 100.0, 500.0, 80.0, 400.0, 60.0]),
+        ];
+        for (name, levels) in cases {
+            let preset = bank.iter().find(|p| p.name == name).unwrap();
+            for (i, level) in levels.iter().enumerate() {
+                assert_eq!(preset.params.get(MASK1 + i as i32), Some(*level), "{name} mask {i}");
+            }
+            // mask stops after the last level; the next slot is the preset's own mask mix
+            assert_eq!(preset.params.get(MASK1 + levels.len() as i32), Some(if name == "Shimmer Mask" { 900.0 } else { 1000.0 }));
+        }
+    }
+
+    #[test]
+    fn make_ignores_out_of_range_parameter_indices() {
+        // The C++ guards index >= 0 && index < size.
+        let len = harmless_default_model_params().len() as i32;
+        let preset = make("Clamp", "Test", &[], &[(-1, 1.0), (0, 123.0), (len, 2.0), (len - 1, 456.0)]);
+        assert_eq!(preset.params.len(), len as usize);
+        assert_eq!(preset.params.get(-1), None);
+        assert_eq!(preset.params.get(len), None);
+        assert_eq!(preset.params.get(0), Some(123.0));
+        assert_eq!(preset.params.get(len - 1), Some(456.0));
+    }
+
+    #[test]
     fn the_registry_takes_the_bank() {
         register();
         assert!(lynx_platform::lynx_banks::has_bank(InstrumentKind::Harmless));

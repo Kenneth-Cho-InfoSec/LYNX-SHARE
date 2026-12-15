@@ -142,4 +142,77 @@ mod tests {
         assert_eq!((plain.top[1], plain.top[2]), (34, 64));
         assert_eq!(bar_bottom(0xff9c332c), 0xff7c130c);
     }
+
+    // layout: empty, odd row height, hidden rows inside and between strips, a short `shown`.
+    #[test]
+    fn layout_edges() {
+        let empty = layout(&[], &[], 30, 4);
+        assert_eq!((empty.top.clone(), empty.height.clone(), empty.slot.clone(), empty.first.clone()), (vec![4], vec![30], vec![-1], vec![0]));
+        assert_eq!(empty.total, 30);
+
+        // half a row rounds down, and the strip advances by that
+        let odd = layout(&[true, true, false], &[true; 3], 31, 4);
+        assert_eq!((odd.top[0], odd.height[0]), (4, 15));
+        assert_eq!((odd.top[1], odd.height[1], odd.slot[1]), (4, 15, 1));
+        assert_eq!((odd.top[2], odd.height[2]), (19, 31));
+        assert_eq!(odd.total, 50 + 31 - 4);
+
+        // a hidden zipped row neither starts nor breaks the strip: the next zipped row joins it
+        let hidden = layout(&[true, true, true], &[true, false, true], 30, 4);
+        assert_eq!((hidden.top[0], hidden.slot[0]), (4, 0));
+        assert_eq!((hidden.top[1], hidden.height[1]), (19, 0));
+        assert_eq!((hidden.top[2], hidden.slot[2], hidden.first[2]), (4, 1, 0));
+        assert_eq!(hidden.top[3], 19);
+        assert_eq!(hidden.total, 19 + 30 - 4);
+
+        // a hidden ordinary row does not advance either, and a row past `shown` counts as visible
+        let short = layout(&[false, false, true], &[true, false], 30, 0);
+        assert_eq!((short.top[1], short.height[1]), (30, 0));
+        assert_eq!((short.top[2], short.slot[2]), (30, 0));
+        assert_eq!(short.total, 45 + 30);
+    }
+
+    // rowAt's boundaries and fallback, barAt's guards and gaps.
+    #[test]
+    fn row_and_bar_hit_edges() {
+        let l = layout(&[false, true, true], &[true; 3], 30, 4);
+        // rows: 0 at 4..34, strip 1/2 at 34..49, add row at 49..79
+        assert_eq!(row_at(&l, 3, 30), -1);
+        assert_eq!(row_at(&l, 4, 30), 0);
+        assert_eq!(row_at(&l, 33, 30), 0);
+        assert_eq!(row_at(&l, 34, 30), 1); // a strip answers with its first row
+        assert_eq!(row_at(&l, 48, 30), 1);
+        assert_eq!(row_at(&l, 49, 30), 3); // the "add channel" row is count
+        assert_eq!(row_at(&l, 78, 30), 3);
+        assert_eq!(row_at(&l, 79, 30), 4); // past it: count + n
+        assert_eq!(row_at(&l, 139, 30), 6);
+        assert_eq!(row_at(&l, 100, 0), 3); // no row height: the add row, never a division
+        let empty = layout(&[], &[], 30, 4);
+        assert_eq!(row_at(&empty, 4, 30), 0);
+        assert_eq!(row_at(&empty, 100, 30), 3);
+
+        // bars: 50 wide, 14 apart, from x 100
+        assert_eq!(bar_at(&l, 1, 100, 100, 50), 1);
+        assert_eq!(bar_at(&l, 1, 149, 100, 50), 1);
+        assert_eq!(bar_at(&l, 1, 150, 100, 50), -1); // the gap
+        assert_eq!(bar_at(&l, 1, 163, 100, 50), -1);
+        assert_eq!(bar_at(&l, 1, 164, 100, 50), 2);
+        assert_eq!(bar_at(&l, 1, 228, 100, 50), -1); // past the last bar
+        assert_eq!(bar_at(&l, 0, 100, 100, 50), -1); // not a strip's first row
+        assert_eq!(bar_at(&l, 2, 100, 100, 50), -1); // a later row of the strip
+        assert_eq!(bar_at(&l, -1, 100, 100, 50), -1);
+        assert_eq!(bar_at(&l, 1, 99, 100, 50), -1);
+        assert_eq!(bar_at(&l, 1, 100, 100, 0), -1);
+        assert_eq!(bar_at(&l, 99, 100, 100, 50), -1);
+    }
+
+    #[test]
+    fn bar_bottom_edges() {
+        // the alpha is kept, each colour is 32 darker and clamps at 0
+        assert_eq!(bar_bottom(0x80ff_ffff), 0x80df_dfdf);
+        assert_eq!(bar_bottom(0xff00_0000), 0xff00_0000);
+        assert_eq!(bar_bottom(0xff1f_1f1f), 0xff00_0000);
+        assert_eq!(bar_bottom(0x0010_2030), 0x0000_0010);
+        assert_eq!(bar_bottom(0), 0);
+    }
 }

@@ -198,7 +198,7 @@ impl KeyRows {
                 row = row.max(0);
             }
         }
-        self.key_of_row[(row - rows).clamp(0, self.count as i32 - 1) as usize]
+        self.key_of_row[(row.saturating_sub(rows)).clamp(0, self.count as i32 - 1) as usize]
     }
 }
 
@@ -883,6 +883,53 @@ mod tests {
         assert_eq!(p.notes[0].group, 0);
         assert!(group_of(&p, -1).is_empty());
         assert_eq!(group_of(&p, 2), vec![2, 3]);
+    }
+
+    // NoteTools.cpp keyRows / keyRowsOf / KeyRows::step: the row tables over every scale, a
+    // folded key above the top row, and an empty list.
+    #[test]
+    fn key_rows_tables_cover_every_scale_and_an_empty_list() {
+        let n = scales().len() as i32;
+        for scale in 1..n {
+            for root in [-1, 0, 5, 11] {
+                let rows = key_rows(root, scale, true);
+                let expected = (0..128).filter(|&k| in_scale(k, root, scale)).count();
+                assert_eq!(rows.count, expected, "root {root} scale {scale}");
+                let mut row = 0;
+                for key in (0..128).rev() {
+                    if in_scale(key, root, scale) {
+                        assert_eq!(rows.row_of_key[key as usize], row);
+                        assert_eq!(rows.key_of_row[row as usize], key);
+                        row += 1;
+                    } else {
+                        assert_eq!(rows.row_of_key[key as usize], -1);
+                    }
+                }
+                assert_eq!(row as usize, rows.count);
+            }
+        }
+        // a folded key above the top row: zero rows stays on the top row (C++ max(row, 0))
+        let top = key_rows_of(&[36, 38, 40]);
+        assert_eq!(top.step(41, 0), 40);
+        assert_eq!(top.step(41, 1), 40);
+        // no valid key: an empty table, and step keeps the clamped key
+        let none = key_rows_of(&[200, -1]);
+        assert_eq!(none.count, 0);
+        assert_eq!(none.step(60, 3), 60);
+        assert_eq!(none.step(-5, -3), 0);
+        assert!(!none.shown(60));
+    }
+
+    // NoteTools.cpp KeyRows::step: `row - rows` is clamped to the table, so an extreme row
+    // count must not overflow: far below is the last row, far above the first.
+    #[test]
+    fn key_rows_step_saturates_at_the_extremes() {
+        let all = key_rows(0, 0, false);
+        assert_eq!(all.step(60, i32::MIN), 0);
+        assert_eq!(all.step(60, i32::MAX), 127);
+        let folded = key_rows(0, scale_named("Major"), true);
+        assert_eq!(folded.step(61, i32::MIN), 0); // a folded key too
+        assert_eq!(folded.step(61, i32::MAX), 127);
     }
 
     // NoteTools.cpp euclideanHit: a full cycle has min(pulses, steps) hits, rotation is a phase.

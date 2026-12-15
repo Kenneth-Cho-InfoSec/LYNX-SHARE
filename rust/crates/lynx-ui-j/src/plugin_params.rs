@@ -685,6 +685,57 @@ mod tests {
     }
 
     #[test]
+    fn normalised_and_gesture_edges() {
+        let mut p = PluginParameter::percent("Volume", 0.5);
+        assert_eq!(p.value_of_normalised(-1.0), 0.0);
+        assert_eq!(p.value_of_normalised(2.0), 1.0);
+        assert!(p.set_normalised(0.25));
+        assert!(!p.set_normalised(0.25));
+        // a second begin keeps the first gesture's start
+        assert_eq!(p.begin_gesture(), 0.25);
+        assert!(p.change_gesture(0.5));
+        assert_eq!(p.begin_gesture(), 0.25);
+        assert_eq!(p.end_gesture(), Some((0.25, 0.5)));
+        assert_eq!(p.gesture, Gesture::Ended);
+        assert_eq!(p.end_gesture(), None);
+        assert_eq!(p.gesture, Gesture::Idle);
+        assert_eq!(p.begin_gesture(), 0.5); // a new gesture starts at the current value
+        p.reset_gesture();
+        assert_eq!(p.gesture, Gesture::Idle);
+        assert!(!p.change_gesture(0.1)); // no open gesture: no move
+        assert_eq!(p.value, 0.5);
+    }
+
+    #[test]
+    fn instance_state_edges() {
+        let kind = EffectKind::FruityLimiter;
+        let mut inst = PluginInstance::for_effect(kind);
+        // a short state reads as the registry's empty state
+        inst.set_state(&[]);
+        assert!(inst.state.is_empty());
+        assert_eq!(inst.parameters[0].value, pluginlayout::state_value01(kind, 0, &[]));
+        assert_eq!(inst.parameter_state(-1), None);
+        assert_eq!(inst.parameter_state(9999), None);
+        // no effect: the state is kept but no parameter reads it
+        let mut plain = PluginInstance::new(vec![PluginParameter::percent("Volume", 0.25)]);
+        plain.set_state(&[1, 2, 3]);
+        assert_eq!(plain.state, vec![1, 2, 3]);
+        assert_eq!(plain.parameter_state(0), None);
+        assert_eq!(plain.parameters[0].value, 0.25);
+    }
+
+    #[test]
+    fn no_control_text_is_empty() {
+        let host = NoControlText;
+        let t = target(0);
+        assert_eq!(host.text(&t, 0.5), None);
+        assert_eq!(host.label(&t), "");
+        assert_eq!(host.current_text(&t), None);
+        assert_eq!(host.current_value(&t), None);
+        assert_eq!(host.control_text(&Song::default(), &t, 0.5), None);
+    }
+
+    #[test]
     fn instances_clone() {
         let inst = PluginInstance::for_effect(EffectKind::PeakController);
         let copy = inst.clone();

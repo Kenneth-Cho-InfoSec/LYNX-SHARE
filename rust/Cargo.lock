@@ -445,6 +445,7 @@ dependencies = [
  "lynx-core",
  "lynx-core-g",
  "lynx-engine",
+ "lynx-engine-d",
  "lynx-formats-d",
  "lynx-platform",
 ]
@@ -456,6 +457,8 @@ dependencies = [
  "lynx-bridge",
  "lynx-bridge-b",
  "lynx-core",
+ "lynx-core-e",
+ "lynx-core-h",
  "lynx-plugin-d",
 ]
 
@@ -509,6 +512,7 @@ version = "0.1.34"
 dependencies = [
  "lynx-core",
  "lynx-core-d",
+ "lynx-core-e",
  "lynx-core-g",
  "lynx-core-h",
  "lynx-core-i",
@@ -821,6 +825,7 @@ dependencies = [
  "lynx-core",
  "lynx-engine",
  "lynx-engine-e",
+ "lynx-engine-g",
  "lynx-platform",
 ]
 

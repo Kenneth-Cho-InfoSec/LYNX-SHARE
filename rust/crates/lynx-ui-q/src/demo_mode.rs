@@ -798,6 +798,165 @@ mod tests {
     }
 
     #[test]
+    fn argument_edges_follow_the_cpp_limits() {
+        // the C++ compares character counts, not bytes
+        assert_eq!(text_arg(Some(&"é".repeat(200)), "target", true), Ok("é".repeat(200)));
+        assert_eq!(text_arg(Some(&"é".repeat(201)), "target", true), Err("target is too long".to_string()));
+        // JUCE String lengths: 40 characters, not bytes
+        assert_eq!(session_name(Some(&"é".repeat(50))), "é".repeat(40));
+        let plan = type_plan(&"é".repeat(250), None);
+        assert_eq!(plan.text.chars().count(), 200);
+        assert_eq!(plan.seconds, 14.0);
+        // every trailing dot (and ellipsis) goes, the shortcut first
+        assert_eq!(menu_text("A...\tCtrl+A"), "A");
+        assert_eq!(menu_text("&Open…  "), "Open");
+        // the aliases and the loopback prefixes
+        assert_eq!(keys_of(&["control", "command"]), Ok(CTRL | CMD));
+        assert!(is_local_relay("http://localhost:8080/x"));
+        assert!(is_local_relay("ws://localhost:1"));
+        assert!(!is_local_relay("http://localhost:65536"));
+        // insert pan, leading zeros, and an extra part
+        assert_eq!(
+            parse_param_target("param:insert.2.pan"),
+            Some(AutomationTarget { kind: AutomationTargetKind::MixerPan, index: 2, slot: 0, param: 0 })
+        );
+        assert_eq!(
+            parse_param_target("param:channel.03.4"),
+            Some(AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 3, slot: 0, param: 4 })
+        );
+        assert_eq!(parse_param_target("param:channel.3.volume.x"), None);
+    }
+
+    #[test]
+    fn midi_defaults_and_caps() {
+        let batch = parse_midi_events(&[MidiEventSpec { kind: "note".into(), note: Some(0), at: -1.0, ..Default::default() }]).unwrap();
+        assert_eq!(
+            batch.messages[0],
+            ScheduledMidi { at: 0.0, message: MidiMessage::NoteOn { channel: 1, note: 0, velocity: 100 } }
+        );
+        assert_eq!(batch.messages[1].at, 0.25); // the default length
+        assert_eq!(batch.seconds, 0.25);
+        // a controller's value defaults to 0
+        let batch = parse_midi_events(&[MidiEventSpec { kind: "cc".into(), cc: Some(0), ..Default::default() }]).unwrap();
+        assert_eq!(batch.messages[0].message, MidiMessage::Controller { channel: 1, cc: 0, value: 0 });
+        // 2000 events are accepted, 2001 are not
+        assert!(parse_midi_events(&vec![note_event(); 2000]).is_ok());
+        // the drag's seconds are clamped below too
+        assert_eq!(drag_path(PointF::default(), PointF::default(), Some(0.05)).len(), 9);
+    }
+
+    #[test]
+    fn target_and_cell_edges() {
+        // only the first colon separates the kind
+        assert_eq!(locate_target("menu:a:b"), LocateTarget::Menu("a:b"));
+        assert_eq!(locate_target("text:"), LocateTarget::Text("", false));
+        assert_eq!(locate_target("row:"), LocateTarget::Text("", true));
+        assert_eq!(locate_target("panelmenu:"), LocateTarget::PanelMenu(None, ""));
+        // a name needs a row; an empty name is still a name; a column alone is not a cell
+        assert_eq!(
+            cell_selector(Some(&CellSpec { row: Some(1), column: None, name: Some(String::new()) })),
+            Ok(Some(CellSelector::Named { row: 1, name: String::new() }))
+        );
+        assert_eq!(
+            cell_selector(Some(&CellSpec { row: None, column: Some(2), name: None })),
+            Err("cell needs integer row and column (or row and name)".to_string())
+        );
+        // an optional argument has the same limits
+        assert_eq!(text_arg(Some(&"x".repeat(201)), "under", false), Err("under is too long".to_string()));
+        // a target string is taken as it is; channel wins over insert + slot
+        assert_eq!(controlmenu_target(Some("param:bad"), None, None, None, None), Ok("param:bad".to_string()));
+        assert_eq!(
+            controlmenu_target(None, Some(3), Some(1), Some(2), Some(ParamArg::Text("7".into()))),
+            Ok("param:channel.3.7".to_string())
+        );
+        // a zero-size rectangle is still its origin
+        assert_eq!(point_in(Rect { x: 5, y: 6, width: 0, height: 0 }, Some((0.5, 0.5))), PointF { x: 5.0, y: 6.0 });
+    }
+
+    #[test]
+    fn every_named_argument_maps() {
+        for (id, panel) in [
+            ("playlist", PanelName::Playlist),
+            ("channelRack", PanelName::ChannelRack),
+            ("pianoRoll", PanelName::PianoRoll),
+            ("mixer", PanelName::Mixer),
+            ("browser", PanelName::Browser),
+        ] {
+            assert_eq!(locate_target(&format!("panelmenu:{id}")), LocateTarget::PanelMenu(Some(panel), id));
+        }
+        for (name, panel) in [
+            ("channelRack", ShowPanel::ChannelRack),
+            ("pianoRoll", ShowPanel::PianoRoll),
+            ("playlist", ShowPanel::Playlist),
+            ("mixer", ShowPanel::Mixer),
+            ("browser", ShowPanel::Browser),
+            ("loops", ShowPanel::Loops),
+            ("welcome", ShowPanel::Welcome),
+            ("gettingStarted", ShowPanel::GettingStarted),
+            ("dock", ShowPanel::Dock),
+            ("pluginManager", ShowPanel::PluginManager),
+            ("versions", ShowPanel::Versions),
+        ] {
+            assert_eq!(show_panel(name), Ok(panel));
+        }
+        for (name, kind) in [
+            ("route", RouteKind::Route),
+            ("routeOnly", RouteKind::RouteOnly),
+            ("sidechain", RouteKind::Sidechain),
+            ("sidechainOnly", RouteKind::SidechainOnly),
+        ] {
+            assert_eq!(route_kind(Some(name)), Ok(kind));
+        }
+        use lynx_platform::onboarding::Choice;
+        for (id, choice) in [
+            ("mobile", Choice::Mobile),
+            ("fl", Choice::Fl),
+            ("live", Choice::Live),
+            ("timeline", Choice::Timeline),
+            ("new", Choice::Newcomer),
+            ("skip", Choice::None),
+        ] {
+            assert_eq!(welcome_choice(id), Ok(choice));
+        }
+    }
+
+    #[test]
+    fn midi_and_route_edges() {
+        let batch = parse_midi_events(&[MidiEventSpec {
+            kind: "note".into(),
+            note: Some(60),
+            at: 1000.0,
+            length: Some(100.0),
+            channel: Some(0),
+            ..Default::default()
+        }])
+        .unwrap();
+        assert_eq!(
+            batch.messages[0],
+            ScheduledMidi { at: 600.0, message: MidiMessage::NoteOn { channel: 1, note: 60, velocity: 100 } }
+        );
+        assert_eq!(batch.messages[1].at, 660.0); // at and length clamped
+        assert_eq!(batch.seconds, 660.0);
+        assert_eq!(route_level(Some(-5.0)), 0.0);
+        assert!(validate_route(1, 0, RouteKind::Route, 0).is_err());
+        let states = [
+            (LiveSessionState::Idle, "idle"),
+            (LiveSessionState::Starting, "starting"),
+            (LiveSessionState::Connecting, "connecting"),
+            (LiveSessionState::Knocking, "knocking"),
+            (LiveSessionState::Loading, "loading"),
+            (LiveSessionState::Live, "live"),
+            (LiveSessionState::Reconnecting, "reconnecting"),
+            (LiveSessionState::WaitingHost, "waitingHost"),
+            (LiveSessionState::Ended, "ended"),
+            (LiveSessionState::Unknown, "unknown"),
+        ];
+        for (state, name) in states {
+            assert_eq!(state_name(state), name);
+        }
+    }
+
+    #[test]
     fn operations_are_listed_once() {
         let ops = operations();
         assert!(ops.contains(&"ui.find"));

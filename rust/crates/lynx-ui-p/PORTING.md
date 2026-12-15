@@ -9,6 +9,7 @@ The non-drawing logic of the `src/ui` files this crate owns: `Adr*`, `VideoTrack
 | --- | --- | --- |
 | `ui/AdrWindow.cpp` (panel actions) | `adr_panel.rs` | add cue, set in/out, delete cue, CSV import merge, use / delete / add / collect takes, comp strip time ↔ x |
 | `ui/AdrWindow.cpp` (take rows) | `adr_takes.rs` | the selected row's take, edit one take, Circle (toggle), Rate (0-5 then none), Rename (trimmed name on the take and its clip's channel) |
+| `ui/AdrWindow.cpp` (cue cells, combos) | `adr_table.rs` | double-click column actions, status menu, id / character / line edits, time-click seek ticks, typed timecode in / out (ordered, in never below 0), mixer insert and headphone output items with the selected id |
 | `ui/AdrWindow.cpp` (comp strip mouse) | `adr_comp_strip.rs` | drag on a take's lane (lane from y, range from x, clamped), the chosen range on mouse-up (ordered, over 0.01 s, handler), the playhead line's x and the empty state |
 | `ui/AdrWindow.cpp` (record cycle) | `adr_cycle.rs` | Rehearse / Record / Play decisions, stop/finish timer, guide + beeps plan, fresh take clips, take alignment (resample → `lynx-engine-i`'s `DialogueAlign::align` → `warp`) |
 | `ui/AdrWindow.cpp` (engine side) | `adr_engine.rs` | `EngineCycle` applies the cycle behind `AudioEngine`; `SongEngine` is the concrete implementation over `lynx-core`'s `Song` + `AdrSession` (transport, record options, insert arming, loop/mode, guide routing, beeps channel and clips, restore); `collect_plan` groups fresh recorded clips into takes |
@@ -46,7 +47,7 @@ transport, sample library, threads and JUCE objects stay in the host.
 
 ## Tests
 
-`cargo test -p lynx-ui-p` (95 tests). From `tests/Video174dTests.inc`:
+`cargo test -p lynx-ui-p` (128 tests). From `tests/Video174dTests.inc`:
 `video174d_dialogue_alignment` (ADR align path, fake take-audio host) and
 `video174d_player_clock_follows_the_tempo` (`lynx-core-j` instrument, fake host song).
 `video174d_tempo_map`, and the `tests/VideoPlayer165Tests.inc` cases, are covered by

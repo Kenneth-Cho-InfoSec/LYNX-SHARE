@@ -781,5 +781,72 @@ mod tests {
         assert_eq!(BUTTON_HINTS.len(), 7);
         assert!(BUTTON_HINTS[5].starts_with("Convert"));
         assert_eq!(PANEL_HEIGHT, 90);
+        // JUCE's Rectangle::contains: the left / top edge is inside, the right / bottom edge is not
+        assert_eq!(button_at(76, 0), Some(0));
+        assert_eq!(button_at(76 + 21, 19), Some(0));
+        assert_eq!(button_at(76 + 22, 0), Some(1));
+        assert_eq!(button_at(76, 20), None);
+        assert_eq!(button_at(75, 0), None);
+        assert_eq!(button_at(76, -1), None);
+        assert_eq!(button_at(76 + 7 * 22, 0), None);
+    }
+
+    #[test]
+    fn modulation_menu_follows_the_target_and_the_routes() {
+        use lynx_core::song::automation::AutomationTargetKind;
+        use lynx_core::song::links::{ModRoute, Modulator};
+        // nothing that cannot be modulated gets the block
+        for kind in [AutomationTargetKind::None, AutomationTargetKind::Tempo, AutomationTargetKind::ModulatorMacro] {
+            assert!(modulation_menu(&Song::default(), &AutomationTarget { kind, ..Default::default() }).is_empty(), "{kind:?}");
+        }
+        let mut song = Song::default();
+        song.channels.push(Default::default());
+        let target = AutomationTarget { kind: AutomationTargetKind::ChannelVolume, index: 0, ..Default::default() };
+        // no modulators: the separator, then the 8 new-kind rows and the window row
+        let rows = modulation_menu(&song, &target);
+        assert_eq!(rows[0], MenuRow::Separator);
+        let sub = submenu(&rows, "Modulate with");
+        assert_eq!(labels(sub).last().unwrap(), "Modulators...");
+        assert_eq!(items(sub).iter().filter(|i| i.label.starts_with("New ")).count(), crate::modulation::KIND_NAMES.len());
+        assert!(items(sub).iter().all(|i| !i.ticked));
+        // a routed modulator is ticked with its signed depth; an unrouted one is not
+        let mut routed: Modulator = Default::default();
+        routed.name = "LFO 1".into();
+        routed.routes.push(ModRoute { target, depth: -0.5, base: -1.0 });
+        let mut free: Modulator = Default::default();
+        free.name = "LFO 2".into();
+        song.modulators.push(routed);
+        song.modulators.push(free);
+        let rows = modulation_menu(&song, &target);
+        let mods = items(submenu(&rows, "Modulate with"));
+        assert_eq!(mods[0].label, "LFO 1  (-50%)");
+        assert!(mods[0].ticked);
+        assert_eq!(mods[0].action, MenuAction::ToggleModulatorRoute(0));
+        assert_eq!(mods[1].label, "LFO 2");
+        assert!(!mods[1].ticked);
+        assert_eq!(mods[1].action, MenuAction::ToggleModulatorRoute(1));
+        assert!(matches!(mods[2].action, MenuAction::NewModulator(0)));
+    }
+
+    #[test]
+    fn plugin_paging_starts_after_a_full_page() {
+        use crate::host::VariantEffectNames;
+        use lynx_core::song::automation::AutomationTargetKind;
+        let song = Song::default();
+        let base = AutomationTarget { kind: AutomationTargetKind::EffectParam, ..Default::default() };
+        let host = ParameterMenuHost::default();
+        // exactly one page: the parameters are listed directly
+        let full: Vec<String> = (0..PLUGIN_PARAMETERS_PER_PAGE).map(|i| format!("P{i}")).collect();
+        let rows = plugin_parameter_menu(&song, &VariantEffectNames, &base, host, &full);
+        let direct = submenu(&rows, "Automate plugin parameter");
+        assert_eq!(direct.len(), PLUGIN_PARAMETERS_PER_PAGE);
+        assert!(direct.iter().all(|r| matches!(r, MenuRow::Submenu { .. })));
+        // one more: two pages, the second holding only the last parameter
+        let mut over = full;
+        over.push("P64".into());
+        let rows = plugin_parameter_menu(&song, &VariantEffectNames, &base, host, &over);
+        let pages = submenu(&rows, "Automate plugin parameter");
+        assert_eq!(labels(&pages), vec!["Parameters 1-64", "Parameters 65-65"]);
+        assert_eq!(submenu(&pages, "Parameters 65-65").len(), 1);
     }
 }

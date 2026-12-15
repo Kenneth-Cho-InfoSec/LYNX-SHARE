@@ -8,13 +8,15 @@
 //! voice's channel filter (TPT SVF, bypassed when open), its cutoff/pitch
 //! modulation envelopes and channel LFOs on the 16-sample control tick, a
 //! note's own Mod X/Y filter offsets (`notemod`, issue #63), channel porta
-//! (gliding speed, or transposition for a keep-pitch voice) and `slideTo`
-//! are ported here; FL's native/FL-volume voices (`flVoice`/`flEnvelope`),
-//! the clip lanes and the host's stepped slides are not.
+//! (gliding speed, or transposition for a keep-pitch voice), `slideTo` and the
+//! stretch-to-beats read rate (`baseRate`) are ported here; FL's native/FL-volume
+//! voices (`flVoice`/`flEnvelope`), the clip lanes and the host's stepped slides
+//! are not.
 
 use std::sync::Arc;
 
 use lynx_core::song::samplerparam;
+use lynx_core::song::links::ClipEnvelope;
 use lynx_core::song::SamplerSettings;
 
 use crate::instrument::{Instrument, NoteIdentity};
@@ -45,6 +47,17 @@ pub fn fl_init_volume(velocity: f32) -> f32 {
         1.0
     } else {
         ((x * ln11).exp() - 1.0) * 0.1
+    }
+}
+
+/// `baseRate()`: sample frames read per output sample before note tuning.
+/// With stretch the whole sample lasts `stretch_beats` at the current tempo
+/// (resampling, like FL's Resample mode: the pitch follows).
+fn base_rate(data: &SampleData, stretch_beats: f32, bpm: f64, sample_rate: f64) -> f64 {
+    if stretch_beats > 0.0 {
+        data.frames() as f64 / (stretch_beats as f64 * 60.0 / bpm.max(1.0) * sample_rate)
+    } else {
+        data.sample_rate / sample_rate
     }
 }
 
@@ -198,6 +211,17 @@ struct Voice {
     atk_x0_l: f32,
     atk_x0_r: f32,
     clip_end_hard: bool,
+    /// Audio-clip envelope: index (-1: none), clip tick and the 16-sample ramp.
+    env_index: i32,
+    env_tick: f64,
+    env_gain: f32,
+    env_gain_step: f32,
+    env_l: f32,
+    env_r: f32,
+    env_l_step: f32,
+    env_r_step: f32,
+    env_left: i32,
+    env_started: bool,
 }
 
 impl Default for Voice {
@@ -265,6 +289,16 @@ impl Default for Voice {
             atk_x0_l: 0.0,
             atk_x0_r: 0.0,
             clip_end_hard: false,
+            env_index: -1,
+            env_tick: 0.0,
+            env_gain: 1.0,
+            env_gain_step: 0.0,
+            env_l: 1.0,
+            env_r: 1.0,
+            env_l_step: 0.0,
+            env_r_step: 0.0,
+            env_left: 0,
+            env_started: false,
         }
     }
 }
@@ -302,6 +336,11 @@ pub struct SamplerInstrument {
     next_clip_shape: u16,
     next_clip_tension: [f32; 2],
     next_clip_pitch: f32,
+    next_clip_stretch: f32,
+    next_clip_envelope: i32,
+    next_clip_env_tick: f64,
+    clip_envelopes: Vec<ClipEnvelope>,
+    clip_env_tps: f64,
 }
 
 impl SamplerInstrument {
@@ -338,6 +377,11 @@ impl SamplerInstrument {
             next_clip_shape: 0,
             next_clip_tension: [0.0; 2],
             next_clip_pitch: 0.0,
+            next_clip_stretch: 1.0,
+            next_clip_envelope: -1,
+            next_clip_env_tick: 0.0,
+            clip_envelopes: Vec::new(),
+            clip_env_tps: 0.0,
         }
     }
 
@@ -431,6 +475,8 @@ impl SamplerInstrument {
         self.settings.use_loop_points = s.use_loop_points;
         self.settings.fl_velocity_law = s.fl_velocity_law;
         self.settings.keep_pitch = s.keep_pitch;
+        // C stores 0 when "keep pitch" is on: the shifter transposes instead.
+        self.settings.stretch_beats = if s.keep_pitch { 0.0 } else { s.stretch_beats.max(0.0) };
         self.settings.declick_mode = s.declick_mode.clamp(0, 5);
         self.settings.precompute = s.precompute.clone();
         self.settings.region_start = s.region_start;
@@ -536,6 +582,53 @@ impl SamplerInstrument {
         *r *= g as f32;
     }
 
+    /// One sample of a voice's clip envelope: every 16 samples the gain and the
+    /// pan gains are read at the step's end and ramped there (C++
+    /// `clipEnvelopeSample`).
+    fn clip_envelope_sample(
+        v: &mut Voice,
+        envelopes: &[ClipEnvelope],
+        tps: f64,
+        l: &mut f32,
+        r: &mut f32,
+        gain: &mut f32,
+    ) {
+        const STEP: i32 = 16;
+        if v.env_left <= 0 {
+            let e = if v.env_index >= 0 { envelopes.get(v.env_index as usize) } else { None };
+            let read = |tick: f64, g: &mut f32, ll: &mut f32, rr: &mut f32| {
+                *g = e.map_or(1.0, |e| lynx_core::song::clipenv::gain_at(e, tick));
+                *ll = 1.0;
+                *rr = 1.0;
+                if let Some(e) = e {
+                    if !e.pan.is_empty() {
+                        let (pl, pr) = voice_pan(lynx_core::song::clipenv::pan_at(e, tick));
+                        *ll = pl;
+                        *rr = pr;
+                    }
+                }
+            };
+            if !v.env_started {
+                read(v.env_tick, &mut v.env_gain, &mut v.env_l, &mut v.env_r);
+                v.env_started = true;
+            }
+            let (mut g, mut ll, mut rr) = (1.0, 1.0, 1.0);
+            read(v.env_tick + STEP as f64 * tps, &mut g, &mut ll, &mut rr);
+            v.env_gain_step = (g - v.env_gain) / STEP as f32;
+            v.env_l_step = (ll - v.env_l) / STEP as f32;
+            v.env_r_step = (rr - v.env_r) / STEP as f32;
+            v.env_left = STEP;
+        }
+        *gain *= v.env_gain.max(0.0);
+        *l *= v.env_l;
+        *r *= v.env_r;
+        v.env_gain += v.env_gain_step;
+        v.env_l += v.env_l_step;
+        v.env_r += v.env_r_step;
+        v.env_tick += tps;
+        v.env_left -= 1;
+    }
+
     fn cut_follow(v: &mut Voice, l: &mut f32, r: &mut f32) {
         if !v.cutting || v.cut_shape != 1 || v.cut_frames <= 0 {
             return;
@@ -547,6 +640,17 @@ impl SamplerInstrument {
     }
 
     fn step_fade(v: &mut Voice, rate: f64) {
+        // shape 0: no declick cut was running when the voice was stolen, so C++
+        // subtracts its linear fade step (allNotesOff)
+        if v.cut_shape == 0 {
+            v.cut_k += 1;
+            v.cut_fade -= v.cut_c;
+            if v.cut_fade <= 0.0 {
+                v.cut_fade = 0.0;
+                v.active = false;
+            }
+            return;
+        }
         let n = v.cut_frames;
         if n <= 0 {
             v.active = false;
@@ -673,6 +777,8 @@ impl Instrument for SamplerInstrument {
         let steps = (samples as i32).max(1);
         let target_factor = (semitones / 12.0).exp2();
         let out_rate = self.rate;
+        let stretch = self.settings.stretch_beats;
+        let bpm = self.bpm;
         for v in &mut self.voices {
             if !v.active || v.cutting || v.rate == 0.0 || v.data.is_none() {
                 continue;
@@ -681,7 +787,7 @@ impl Instrument for SamplerInstrument {
                 v.glide_ratio = (target_factor / v.shift_factor).powf(1.0 / steps as f64);
                 v.glide_left = steps;
             } else {
-                let base = v.data.as_ref().unwrap().sample_rate / out_rate;
+                let base = base_rate(v.data.as_ref().unwrap(), stretch, bpm, out_rate);
                 let target = base * target_factor;
                 v.glide_ratio = (target / v.rate).powf(1.0 / steps as f64);
                 v.glide_left = steps;
@@ -704,6 +810,21 @@ impl Instrument for SamplerInstrument {
         self.next_clip_pitch = if semitones.is_finite() { semitones } else { 0.0 };
     }
 
+    fn set_next_clip_stretch(&mut self, stretch: f32) {
+        self.next_clip_stretch = if stretch.is_finite() && stretch > 0.0 { stretch } else { 1.0 };
+    }
+
+    fn set_next_clip_envelope(&mut self, index: i32, tick: f64) {
+        self.next_clip_envelope = index;
+        self.next_clip_env_tick = tick;
+    }
+
+    fn set_clip_envelopes(&mut self, table: &[ClipEnvelope], ticks_per_sample: f64) {
+        self.clip_envelopes.clear();
+        self.clip_envelopes.extend_from_slice(table);
+        self.clip_env_tps = if ticks_per_sample.is_finite() { ticks_per_sample.max(0.0) } else { 0.0 };
+    }
+
     fn note_on(&mut self, key: i32, velocity: f32) {
         self.note_on_at(key, velocity, 0.0);
     }
@@ -716,6 +837,14 @@ impl Instrument for SamplerInstrument {
         let clip_fades = std::mem::replace(&mut self.next_clip, [0.0; 4]);
         let clip_shape = std::mem::replace(&mut self.next_clip_shape, 0);
         let clip_pitch = std::mem::replace(&mut self.next_clip_pitch, 0.0).clamp(-48.0, 48.0);
+        // FL 2026's clip stretch: the clip reads its file `stretch` times slower (only a clip takes it)
+        let clip_stretch = if self.clip_mode {
+            std::mem::replace(&mut self.next_clip_stretch, 1.0).clamp(0.01, 100.0) as f64
+        } else {
+            1.0
+        };
+        let clip_envelope = std::mem::replace(&mut self.next_clip_envelope, -1);
+        let clip_env_tick = std::mem::replace(&mut self.next_clip_env_tick, 0.0);
         // an audio clip's own voice: a Playlist key (≥128), or any key of a
         // legacy clip channel; other notes of a clip channel are Sampler notes
         let as_clip = self.clip_mode && (key >= 128 || self.settings.clip_note_legacy);
@@ -793,12 +922,16 @@ impl Instrument for SamplerInstrument {
         } else {
             (key - root) as f32 + tune + self.settings.pitch + self.next_cents / 100.0
         };
-        // the clip's own Transpose rides the shifter only (its stretch lanes
-        // are not ported); a resampled clip ignores it, as in C++
-        let shift_semitones = semitones + if as_clip { clip_pitch } else { 0.0 };
+        // the clip's own Transpose rides the shifter only; stretch compensates its slower read
+        let shift_semitones = semitones
+            + if as_clip {
+                clip_pitch + if clip_stretch != 1.0 { 12.0 * clip_stretch.log2() as f32 } else { 0.0 }
+            } else {
+                0.0
+            };
         // With "keep pitch" the source plays at its own speed and a per-voice pitch shifter transposes it, so the
         // note keeps its length (`Instruments.cpp`: keyShift + the voice's shifter, round 162 / 163).
-        let base_rate = data.sample_rate / self.rate;
+        let base_rate = base_rate(&data, self.settings.stretch_beats, self.bpm, self.rate) / clip_stretch;
         let transposed = 2.0f64.powf(semitones as f64 / 12.0);
         let shift_target = 2.0f64.powf(shift_semitones as f64 / 12.0);
         let shifted = self.settings.keep_pitch && shift_semitones.abs() > 1.0e-6;
@@ -878,6 +1011,8 @@ impl Instrument for SamplerInstrument {
             fade_shape: (clip_shape & (3 | 8 | 16)) as u8,
             fade_in_tension: std::mem::replace(&mut self.next_clip_tension[0], 0.0),
             fade_out_tension: std::mem::replace(&mut self.next_clip_tension[1], 0.0),
+            env_index: if as_clip { clip_envelope } else { -1 },
+            env_tick: clip_env_tick,
             data: Some(data.clone()),
             shifter,
             ..Voice::default()
@@ -971,15 +1106,21 @@ impl Instrument for SamplerInstrument {
     }
 
     fn all_notes_off(&mut self) {
-        let rate = self.rate;
-        let release = self.settings.release;
+        // C++ (`Instruments.cpp`, allNotesOff): every active voice is stolen.
+        // A voice without a declick cut fades linearly over 3 ms
+        // (fadeStep = 1/(0.003·rate)); a cut already running keeps its release.
+        // The ADSR is not released, so a one-shot stops too.
         for v in &mut self.voices {
-            if v.active && !v.released {
-                v.released = true;
-                if release > 0.0 {
-                    v.env.release(release, rate);
-                }
+            if !v.active || v.cutting {
+                continue;
             }
+            v.cutting = true;
+            v.cut_shape = 0;
+            v.cut_k = 0;
+            v.cut_frames = 0;
+            v.cut_c = (1.0 / (0.003 * self.rate)) as f32;
+            v.fol_l = 0.0;
+            v.fol_r = 0.0;
         }
     }
 
@@ -1014,6 +1155,7 @@ impl Instrument for SamplerInstrument {
             shared.set(fc as f64, res, rate, ftype, false);
         }
         let (mod_env, lfos) = (self.mod_env, self.lfos);
+        let (clip_envelopes, clip_env_tps) = (&self.clip_envelopes, self.clip_env_tps);
         for vi in 0..VOICES {
             if !self.voices[vi].active {
                 continue;
@@ -1108,6 +1250,9 @@ impl Instrument for SamplerInstrument {
                     s *= clip_fade_gain(v.clip_elapsed, v.clip_remaining, v.fade_in, v.fade_out, v.fade_shape, v.fade_in_tension, v.fade_out_tension);
                     v.clip_elapsed += 1.0;
                     v.clip_remaining -= 1.0;
+                }
+                if v.env_index >= 0 {
+                    Self::clip_envelope_sample(v, clip_envelopes, clip_env_tps, &mut l, &mut r, &mut s);
                 }
                 if v.cutting {
                     s *= v.cut_fade;

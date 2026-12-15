@@ -82,6 +82,48 @@ pub fn file_for(folder: &str, key: &str) -> String {
     format!("{folder}/{}", file_name_for(key))
 }
 
+/// A short sung-like phrase for the Newtone / Newtime / Edison demo pictures: a voice's
+/// harmonics, vibrato and a glide into each note, with gaps between them. `rate` is the sample
+/// rate; the C++ writes it to `demo-voice.wav`, which is host glue here.
+pub fn demo_voice(rate: f64) -> Vec<f32> {
+    use std::f64::consts::TAU;
+    if rate <= 0.0 {
+        return Vec::new();
+    }
+    const STEPS: [i32; 10] = [0, 4, 7, 9, 7, 4, 2, 5, 4, 0];
+    const NOTE_LENGTH: f64 = 0.34;
+    const GAP_LENGTH: f64 = 0.06;
+    let total = (rate * (NOTE_LENGTH + GAP_LENGTH) * STEPS.len() as f64) as i32 + rate as i32 / 4;
+    if total <= 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0.0f32; total as usize];
+    let mut phase = 0.0f64;
+    let mut freq = 220.0f64;
+    let n = (rate * NOTE_LENGTH) as i32;
+    for (k, step) in STEPS.iter().enumerate() {
+        let start = (rate * (NOTE_LENGTH + GAP_LENGTH) * k as f64) as i32;
+        let target = 220.0 * 2f64.powf((*step as f64 + 3.0) / 12.0);
+        for i in 0..n {
+            let at = start + i;
+            if at >= total {
+                break;
+            }
+            let t = i as f64 / rate;
+            freq += (target - freq) * 0.0015; // the glide
+            let f = freq * (1.0 + 0.012 * (TAU * 5.5 * t).sin() * (1.0f64).min(t * 4.0));
+            phase += TAU * f / rate;
+            let mut v = 0.0;
+            for h in 1..=10 {
+                v += (phase * h as f64).sin() / (h as f64 * if h < 4 { 1.0 } else { 1.6 });
+            }
+            let env = (1.0f64).min(t / 0.03) * (1.0f64).min((NOTE_LENGTH - t) / 0.05);
+            out[at as usize] = (0.28 * v * env * (0.8 + 0.2 * (k as f64 * 1.7).sin())) as f32;
+        }
+    }
+    out
+}
+
 /// A rectangle `(x, y, w, h)`; empty when `w` or `h` is not positive.
 pub type Area = (i32, i32, i32, i32);
 
@@ -270,5 +312,26 @@ mod tests {
         assert_eq!(edge.pixel(0, 0), [10, 10, 10, 255]);
         assert_eq!(edge.pixel(19, 19), [0, 0, 0, 0]);
         assert_eq!(trim_to_content(&img).width, 60);
+    }
+
+    /// Derived from `demoVoice` in `src/ui/PluginThumbs.cpp`: ten 0.34 s notes with 0.06 s gaps
+    /// and a quarter second more.
+    #[test]
+    fn the_demo_voice_is_a_gapped_phrase() {
+        let rate = 44100.0;
+        let voice = demo_voice(rate);
+        assert_eq!(voice.len(), 187_425);
+        assert!(voice.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+        // the envelope starts and ends each note at silence
+        assert_eq!(voice[0], 0.0);
+        // the gap after the first note stays empty
+        assert!(voice[14_994..17_640].iter().all(|&v| v == 0.0));
+        // inside a note there is sound
+        assert!(voice[1_000..14_000].iter().any(|v| v.abs() > 0.01));
+        // deterministic
+        assert_eq!(voice, demo_voice(rate));
+        // nothing to make without a rate
+        assert!(demo_voice(0.0).is_empty());
+        assert!(demo_voice(-1.0).is_empty());
     }
 }

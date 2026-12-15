@@ -138,6 +138,72 @@ impl GlowKnob {
     pub fn tip(&self, cell: &KnobCell) -> (f32, f32) {
         arc_point(cell.centre, self.arc_radius, cell.to)
     }
+
+    /// The cap's circle.
+    pub fn cap(&self, cell: &KnobCell) -> RectF {
+        RectF {
+            x: cell.centre.0 - self.cap_radius,
+            y: cell.centre.1 - self.cap_radius,
+            w: self.cap_radius * 2.0,
+            h: self.cap_radius * 2.0,
+        }
+    }
+
+    /// The contact shadow under a big cap.
+    pub fn cap_shadow(&self, cell: &KnobCell) -> Option<RectF> {
+        if cell.small {
+            return None;
+        }
+        Some(self.cap(cell).expanded(self.cap_radius * 0.3).translated(0.0, self.cap_radius * 0.16))
+    }
+
+    /// The fine concentric machining rings' radii on a big cap.
+    pub fn machining_radii(&self, cell: &KnobCell, reduced: bool) -> Vec<f32> {
+        if cell.small || reduced || self.cap_radius <= 14.0 {
+            return Vec::new();
+        }
+        let step = 1.6f32.max(self.cap_radius * 0.07);
+        let mut radii = Vec::new();
+        let mut rr = self.cap_radius * 0.25;
+        while rr < self.cap_radius * 0.85 {
+            radii.push(rr);
+            rr += step;
+        }
+        radii
+    }
+
+    /// The halo a dragged knob casts around itself.
+    pub fn halo(&self, cell: &KnobCell, active: bool, reduced: bool) -> Option<RectF> {
+        if !active || cell.small || reduced {
+            return None;
+        }
+        let size = cell.size;
+        let area = RectF {
+            x: cell.centre.0 - size * 0.5,
+            y: cell.centre.1 - size * 0.5,
+            w: size,
+            h: size,
+        };
+        Some(area.expanded(size * 0.16))
+    }
+
+    /// The pointer line: from the cap's inner end to its outer end, along the value arc.
+    pub fn pointer(&self, cell: &KnobCell) -> ((f32, f32), (f32, f32)) {
+        let dir = (cell.to.sin(), -cell.to.cos());
+        (
+            (cell.centre.0 + dir.0 * self.pointer_inner, cell.centre.1 + dir.1 * self.pointer_inner),
+            (cell.centre.0 + dir.0 * self.pointer_outer, cell.centre.1 + dir.1 * self.pointer_outer),
+        )
+    }
+
+    /// The white-hot dot at the pointer's end: (diameter, centre), when the knob is lit and
+    /// enabled and the arc is long enough.
+    pub fn hot_tip(&self, cell: &KnobCell, enabled: bool, reduced: bool) -> Option<(f32, (f32, f32))> {
+        if !enabled || cell.small || reduced || (cell.to - cell.from).abs() <= 0.02 {
+            return None;
+        }
+        Some((self.thickness * 3.8, self.tip(cell)))
+    }
 }
 
 // --- Neon (PluginStyles.inc) --------------------------------------------------------------------
@@ -353,6 +419,44 @@ mod tests {
         assert!((small.pointer_outer - 4.96).abs() < 1e-5);
         assert!((small.pointer_width - 1.5).abs() < 1e-6);
         assert!(small.face.is_none());
+    }
+
+    #[test]
+    fn glow_knob_paint_geometry() {
+        let c = cell(100.0, 0.5, false);
+        let k = GlowKnob::new(&c);
+        let cap = k.cap(&c);
+        assert!((cap.x - 25.7).abs() < 1e-4 && (cap.y - 35.7).abs() < 1e-4);
+        assert!((cap.w - 70.6).abs() < 1e-4);
+        let shadow = k.cap_shadow(&c).unwrap();
+        assert!((shadow.x - 15.11).abs() < 1e-3);
+        assert!((shadow.y - 30.758).abs() < 1e-3);
+        assert!((shadow.w - 91.78).abs() < 1e-3);
+        // fine machining rings on a big cap
+        let radii = k.machining_radii(&c, false);
+        assert_eq!(radii.len(), 9);
+        assert!((radii[0] - 8.825).abs() < 1e-4);
+        assert!(radii.windows(2).all(|w| w[1] - w[0] > 2.4));
+        assert!(k.machining_radii(&c, true).is_empty());
+        // a dragged knob's halo
+        assert_eq!(k.halo(&c, true, false), Some(RectF { x: -5.0, y: 5.0, w: 132.0, h: 132.0 }));
+        assert_eq!(k.halo(&c, false, false), None);
+        assert_eq!(k.halo(&c, true, true), None);
+        // the pointer at 12 o'clock points up
+        let (p1, p2) = k.pointer(&c);
+        assert!((p1.0 - 61.0).abs() < 1e-6 && (p2.0 - 61.0).abs() < 1e-6);
+        assert!(p1.1 > p2.1);
+        // the white-hot tip
+        let (d, at) = k.hot_tip(&c, true, false).unwrap();
+        assert!((d - 26.6).abs() < 1e-5);
+        assert!((at.1 - 26.95).abs() < 1e-4);
+        assert_eq!(k.hot_tip(&cell(100.0, 0.0, false), true, false), None);
+        assert_eq!(k.hot_tip(&c, false, false), None);
+        assert_eq!(k.hot_tip(&c, true, true), None);
+        // a small knob has no shadow or machining
+        let small = GlowKnob::new(&cell(20.0, 0.5, false));
+        assert_eq!(small.cap_shadow(&cell(20.0, 0.5, false)), None);
+        assert!(small.machining_radii(&cell(20.0, 0.5, false), false).is_empty());
     }
 
     #[test]

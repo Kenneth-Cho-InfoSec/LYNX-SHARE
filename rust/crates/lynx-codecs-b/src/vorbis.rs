@@ -7,8 +7,8 @@
 //! floor curve and transformed with the inverse MDCT; `finish_frame` overlaps
 //! consecutive windows.
 //!
-//! stb_vorbis does not implement floor 0 (pre-2004 files), so neither does
-//! this port; setup fails cleanly for such streams. See `PORTING.md`.
+//! stb_vorbis does not implement floor 0 (pre-2004 files); this port fills
+//! that gap from the specification and libvorbis. See `PORTING.md`.
 
 use crate::mdct::{bit_reverse, compute_window, ilog, Mdct};
 
@@ -194,8 +194,8 @@ impl BitWriter {
 
 /// Writes one codebook exactly as libvorbis `vorbis_staticbook_pack`
 /// (`third_party/vorbis/src/codebook.c`) does: magic, dimensions,
-/// entries, ordered/unordered length coding (chosen by the lengths,
-/// not preserved from the source), map type, and for mapped books the
+/// entries, ordered/unordered length coding as flagged in the stream,
+/// map type, and for mapped books the
 /// packed float32 min/delta, quant bits, sequence flag, and quantized
 /// values. Returns `None` where the C function returns -1 (no
 /// quantlist, unknown map type) or the retained raw fields are absent.
@@ -208,14 +208,9 @@ fn pack_codebook_into(c: &Codebook, w: &mut BitWriter) -> Option<()> {
     w.write(c.dimensions as u32, 16);
     w.write(c.entries as u32, 24);
 
-    let mut ordered = true;
-    for i in 1..c.entries {
-        if lengths[i - 1] == 0 || lengths[i] < lengths[i - 1] {
-            ordered = false;
-            break;
-        }
-    }
-    if ordered {
+    // The stream's own ordered flag is kept: equal lengths can be coded
+    // either way, and the fixture packet pins which one libvorbis wrote.
+    if c.raw_ordered {
         if lengths[0] == 0 {
             return None;
         }
@@ -319,6 +314,7 @@ struct Codebook {
     // above destructively expands lookup type 1, dequantizes the value
     // list, and collapses sparse lengths, none of which is invertible.
     raw_lengths: Vec<u8>, // per entry, 0 = unused
+    raw_ordered: bool,   // length coding was ordered in the stream
     raw_lookup_type: u8,
     q_min_bits: u32,
     q_delta_bits: u32,
@@ -707,6 +703,7 @@ fn codebook_decode_deinterleave_repeat(
 
 struct Floor0 {
     order: usize,
+    rate: u32,
     bark_map_size: usize,
     amplitude_bits: u8,
     amplitude_offset: u8,
@@ -733,6 +730,21 @@ struct Floor1 {
 enum Floor {
     Floor0(Floor0),
     Floor1(Floor1),
+}
+
+/// Writes one floor-0 configuration as libvorbis `floor0_unpack`
+/// (`third_party/vorbis/src/floor0.c`) reads it: order, rate, Bark map
+/// size, amplitude bits and offset, book count and book list.
+fn pack_floor0_into(g: &Floor0, w: &mut BitWriter) {
+    w.write(g.order as u32, 8);
+    w.write(g.rate, 16);
+    w.write(g.bark_map_size as u32, 16);
+    w.write(g.amplitude_bits as u32, 6);
+    w.write(g.amplitude_offset as u32, 8);
+    w.write(g.book_list.len() as u32 - 1, 4);
+    for &b in &g.book_list {
+        w.write(b as u32, 8);
+    }
 }
 
 /// Writes one floor-1 configuration exactly as libvorbis `floor1_pack`
@@ -1759,6 +1771,7 @@ impl Vorbis {
         let y = br.get_bits(8);
         c.entries = ((br.get_bits(8) << 16) + (y << 8) + x) as usize;
         let ordered = br.get_bits(1) == 1;
+        c.raw_ordered = ordered;
         c.sparse = if ordered {
             false
         } else {
@@ -1964,6 +1977,7 @@ impl Vorbis {
         }
         Ok(Floor0 {
             order,
+            rate,
             bark_map_size,
             amplitude_bits,
             amplitude_offset,
@@ -2589,6 +2603,7 @@ mod tests {
     fn floor0() -> Floor0 {
         Floor0 {
             order: 2,
+            rate: 22050,
             bark_map_size: 8,
             amplitude_bits: 4,
             amplitude_offset: 20,
@@ -3126,10 +3141,11 @@ mod tests {
     fn pack_setup_reproduces_fixture_packet() {
         // Oracle: the fixtures' setup packets (encoded by libvorbis).
         // Reassembling the whole setup payload from the parsed state must
-        // reproduce the packet byte for byte (floor 1 fixtures only).
+        // reproduce the packet byte for byte (floor 0 and floor 1).
         for fixture in [
             include_bytes!("../tests/data/tone.ogg").as_slice(),
             include_bytes!("../tests/data/mono.ogg").as_slice(),
+            include_bytes!("../tests/data/floor0.ogg").as_slice(),
         ] {
             let mut reader = crate::ogg::PageReader::new(fixture);
             let first = reader.next_page().unwrap();
@@ -3166,11 +3182,14 @@ mod tests {
             w.write(v.floor_config.len() as u32 - 1, 6);
             for f in &v.floor_config {
                 match f {
+                    Floor::Floor0(g) => {
+                        w.write(0, 16);
+                        pack_floor0_into(g, &mut w);
+                    }
                     Floor::Floor1(g) => {
                         w.write(1, 16);
                         pack_floor1_into(g, &mut w);
                     }
-                    Floor::Floor0(_) => panic!("fixture has floor 0"),
                 }
             }
             w.write(v.residue_config.len() as u32 - 1, 6);
@@ -3218,6 +3237,30 @@ mod tests {
         assert_eq!(IdHeader { blocksize0: 32, ..base }.pack(), None);
         assert_eq!(IdHeader { blocksize1: 32, ..base }.pack(), None);
         assert_eq!(IdHeader { blocksize0: 0, blocksize1: 0, ..base }.pack(), None);
+    }
+
+    #[test]
+    fn pack_floor0_round_trips_through_parse() {
+        let mut v = Vorbis::new();
+        v.blocksize = [64, 128];
+        v.codebooks = vec![simple_codebook()];
+        let g = floor0();
+
+        let mut w = BitWriter::default();
+        pack_floor0_into(&g, &mut w);
+        let (bytes, bits) = w.finish();
+        let mut br = Bits::new(&bytes);
+        let back = v.parse_floor0(&mut br).unwrap();
+
+        assert_eq!(back.order, g.order);
+        assert_eq!(back.rate, g.rate);
+        assert_eq!(back.bark_map_size, g.bark_map_size);
+        assert_eq!(back.amplitude_bits, g.amplitude_bits);
+        assert_eq!(back.amplitude_offset, g.amplitude_offset);
+        assert_eq!(back.book_list, g.book_list);
+        // The packed fields are exactly the consumed bits.
+        assert_eq!(br.get_bits(1), 0);
+        assert_eq!(bits, 8 + 16 + 16 + 6 + 8 + 4 + 8);
     }
 
     #[test]

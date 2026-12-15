@@ -129,7 +129,7 @@ stretching) `lynx-engine`. The build script compiles the vendored xxHash for [`c
 
 ## Tests
 
-`cargo test -p lynx-formats-d` → 85 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
+`cargo test -p lynx-formats-d` → 92 unit + 3 robustness passing. The OS AAC and Windows mmap modules additionally
 type-check with `--features os-typecheck`.
 
 - `ncw`: the `Formats190iiTests.inc` NCW writer as a test helper; delta / raw / mid-side / float /

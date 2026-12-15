@@ -807,6 +807,32 @@ fn append_md5_block(wv: &[u8], sum: &[u8; 16]) -> Vec<u8> {
     append_meta_block(wv, 0x26, sum) // ID_MD5_CHECKSUM
 }
 
+/// Insert `count` dummy blocks (block_samples=0) after the first block of
+/// `wv`, each holding one metadata entry of `chunk` bytes (odd length, so the
+/// block's `ckSize` stays even as `read_next_header` requires) written in the
+/// `ID_LARGE` form (id | 0x80, 4-byte word count) plus `ID_ODD_SIZE` (0x40).
+/// Each block stays under the 1 MiB limit `read_next_header` enforces.
+fn insert_wrapper_blocks(wv: &[u8], chunk: usize, count: usize) -> Vec<u8> {
+    assert_eq!(chunk % 2, 1);
+    let words = (chunk / 2 + 1) as u32;
+    let first = u32::from_le_bytes([wv[4], wv[5], wv[6], wv[7]]) as usize + 8;
+
+    let mut out = wv[..first].to_vec();
+    for _ in 0..count {
+        let total = 32 + 5 + chunk;
+        let mut blk = vec![0u8; 32];
+        blk[0..4].copy_from_slice(b"wvpk");
+        blk[4..8].copy_from_slice(&((total - 8) as u32).to_le_bytes());
+        blk[8..10].copy_from_slice(&0x410u16.to_le_bytes());
+        blk.push(0x21 | 0x80 | 0x40); // ID_RIFF_HEADER | ID_LARGE | ID_ODD_SIZE
+        blk.extend_from_slice(&words.to_le_bytes());
+        blk.resize(total, 0xa5);
+        out.extend_from_slice(&blk);
+    }
+    out.extend_from_slice(&wv[first..]);
+    out
+}
+
 #[test]
 fn md5_sum_defaults_to_none() {
     let wv = std::fs::read(fixture("stereo16.wv")).unwrap();
@@ -1065,6 +1091,55 @@ fn wrapper_scan_survives_truncated_trailing_block() {
     // block contributes nothing and nothing panics.
     assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
     assert_eq!(file.md5_sum(), None);
+}
+
+#[test]
+fn empty_wrapper_payload_is_skipped() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_WRAPPER};
+    let plain = std::fs::read(fixture("stereo16.wv")).unwrap();
+    // C's read_wrapper_data appends only when byte_length is non-zero.
+    let wv = append_meta_block(&plain, 0x21, b"");
+    let file =
+        WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
+    assert_eq!(file.wrapper_data(), &STEREO16_RIFF_HEADER);
+    assert_eq!(file.wrapper_bytes(), 44);
+}
+
+// C's WavpackUnpackSamples stops reading blocks once the wrapper buffer is
+// full (`wrapper_bytes >= MAX_WRAPPER_BYTES`, 16 MiB): the samples after the
+// loaded block are never decoded. The limit is a strict >=, so one byte less
+// still decodes the whole file.
+#[test]
+fn full_wrapper_stops_block_reading() {
+    use lynx_codecs_c::{OPEN_2CH_MAX, OPEN_NORMALIZE, OPEN_WRAPPER};
+    const MAX_WRAPPER_BYTES: usize = 16 * 1024 * 1024;
+
+    let plain = std::fs::read(fixture("long16_blocks.wv")).unwrap();
+
+    let mut file = WavpackFile::open(&plain).unwrap();
+    let total = file.total_samples() as u32;
+    let channels = file.num_channels() as usize;
+    let mut buf = vec![0i32; total as usize * channels];
+    assert_eq!(file.unpack_samples(&mut buf, total), total);
+
+    // Wrapper blocks inserted after the first audio block: 33 chunks of
+    // 524289 bytes is over the 16 MiB cap, 31 chunks is under it.
+    const CHUNK: usize = 524289;
+    let wv = insert_wrapper_blocks(&plain, CHUNK, 33);
+    let mut file =
+        WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
+    assert!(file.wrapper_bytes() as usize >= MAX_WRAPPER_BYTES);
+    let mut buf = vec![0i32; total as usize * channels];
+    let got = file.unpack_samples(&mut buf, total);
+    assert!(got > 0 && got < total, "got {got} of {total}");
+
+    // Under the cap: no truncation.
+    let wv = insert_wrapper_blocks(&plain, CHUNK, 31);
+    let mut file =
+        WavpackFile::open_with_flags(&wv, OPEN_NORMALIZE | OPEN_2CH_MAX | OPEN_WRAPPER).unwrap();
+    assert!((file.wrapper_bytes() as usize) < MAX_WRAPPER_BYTES);
+    let mut buf = vec![0i32; total as usize * channels];
+    assert_eq!(file.unpack_samples(&mut buf, total), total);
 }
 
 // --- MD5 hardening ----------------------------------------------------------

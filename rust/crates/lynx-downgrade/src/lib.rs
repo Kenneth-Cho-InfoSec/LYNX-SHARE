@@ -17,7 +17,7 @@
 //! everything it drops; tests alongside it (see `PORTING.md` for the key-path
 //! alignment with `lynx-app`'s document shape).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lynx_platform::theme_settings::{parse as json_parse, write as json_write, Json};
 
@@ -456,7 +456,7 @@ fn flatten_nested(v: &mut Json, count: &mut i32, kinds: &[&str]) {
                     handled = true;
                 }
                 if !handled {
-                    if (name == "chain" || name == "effects") {
+                    if name == "chain" || name == "effects" {
                         if let Json::Array(items) = value {
                             for item in items.iter_mut() {
                                 if flatten_unknown_effect(item, kinds) {
@@ -3853,17 +3853,17 @@ fn to_release_0128_from_rollup_030(root: &mut Json, lost: &mut Losses) {
                 let mut i = items.len();
                 while i > 0 {
                     i -= 1;
-                    if let Json::Array(b) = &items[i] {
-                        if b.len() > 2 {
-                            if jint(&b[2]) != 0 {
-                                items.remove(i);
-                                *muted += 1;
-                            }
-                        }
+                    let muted_block = match &items[i] {
+                        Json::Array(b) => b.len() > 2 && jint(&b[2]) != 0,
+                        _ => false,
+                    };
+                    if muted_block {
+                        items.remove(i);
+                        *muted += 1;
+                        continue;
                     }
-                    let at = i.min(items.len().saturating_sub(1));
-                    if let Json::Array(b) = &mut items[at] {
-                        if b.len() > 2 && jint(&b[2]) == 0 {
+                    if let Json::Array(b) = &mut items[i] {
+                        if b.len() > 2 {
                             b.truncate(2);
                         }
                     }
@@ -5405,6 +5405,218 @@ mod tests {
     }
 
     #[test]
+    fn to_0127_channels_drop_fields() {
+        let mut root = obj(vec![
+            ("beatsLaw190gx", b(true)),
+            ("sfModBase190he", b(true)),
+            ("channels", arr(vec![
+                obj(vec![
+                    ("name", s("A")),
+                    ("cutOthersOnly", b(true)),
+                    ("cutAtNoteEnd", b(false)),
+                    ("editorScale", n(2.0)),
+                    ("simplePad", obj(vec![("mode", n(1.0))])),
+                    ("trackFreeze", b(true)),
+                    ("samplerSettings", obj(vec![
+                        ("warpModes", arr(vec![n(1.0)])),
+                        ("stretchMethod", n(3.0)),
+                    ])),
+                ]),
+                obj(vec![
+                    ("name", s("SF")),
+                    ("instrument", s("soundfont")),
+                    ("samplerSettings", obj(vec![("stretchMethod", n(3.0))])),
+                ]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0127(&mut root, &mut lost);
+        let channels = as_arr(root.get("channels").unwrap());
+        for gone in ["cutOthersOnly", "cutAtNoteEnd", "editorScale", "simplePad", "trackFreeze"] {
+            assert!(channels[0].get(gone).is_none(), "{gone} kept");
+        }
+        let sampler = channels[0].get("samplerSettings").unwrap();
+        assert!(sampler.get("warpModes").is_none());
+        assert!(root.get("beatsLaw190gx").is_none());
+        assert!(root.get("sfModBase190he").is_none());
+        let detail = |needle: &str| -> String {
+            lost.iter().find(|l| l.text.contains(needle)).unwrap().detail.clone()
+        };
+        assert_eq!(detail("Cut group modes"), "\"A\"");
+        assert_eq!(detail("Simple workflow pad"), "\"A\"");
+        assert_eq!(detail("Warp mode settings"), "\"A\"");
+        assert_eq!(detail("Freeze Track"), "\"A\"");
+        assert_eq!(detail("Beats warping"), "\"A\", \"SF\"");
+        assert_eq!(detail("Soundfont modulation"), "\"SF\"");
+        let scale = lost.iter().find(|l| l.text.contains("Plugin window sizes")).unwrap();
+        assert_eq!(scale.detail, "");
+        assert!(!scale.sound);
+    }
+
+    #[test]
+    fn to_0127_clips_drop_groove_and_envelopes() {
+        let clip = |len: usize, groove: f64, envelope: f64| {
+            let mut f = vec![n(0.0); len];
+            if len > 24 {
+                f[24] = n(groove);
+            }
+            if len > 25 {
+                f[25] = n(envelope);
+            }
+            Json::Array(f)
+        };
+        let mut root = obj(vec![
+            ("clipEnvelopes", b(true)),
+            ("playlist", arr(vec![clip(27, 2.0, 0.0), clip(26, 0.0, -1.0), clip(20, 0.0, 0.0)])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0127(&mut root, &mut lost);
+        assert!(root.get("clipEnvelopes").is_none());
+        let playlist = as_arr(root.get("playlist").unwrap());
+        assert_eq!(as_arr(&playlist[0]).len(), 24);
+        assert_eq!(as_arr(&playlist[1]).len(), 24);
+        assert_eq!(as_arr(&playlist[2]).len(), 20);
+        let grooves = lost.iter().find(|l| l.text.contains("clip groove")).unwrap();
+        assert_eq!(grooves.detail, "1");
+        assert!(grooves.sound);
+        let envelopes = lost.iter().find(|l| l.text.contains("audio clip envelope")).unwrap();
+        assert_eq!(envelopes.detail, "1");
+        assert!(envelopes.sound);
+
+        // without the "clipEnvelopes" key the envelope count alone says nothing
+        let mut root = obj(vec![("playlist", arr(vec![clip(26, 0.0, 0.0)]))]);
+        let mut lost = Vec::new();
+        to_release_0127(&mut root, &mut lost);
+        assert!(!lost.iter().any(|l| l.text.contains("audio clip envelope")));
+    }
+
+    #[test]
+    fn to_0127_automation_links() {
+        let link = |formula: &str| arr(vec![
+            s("mixerVolume"), n(0.0), n(0.0), n(0.0),
+            s(formula),
+        ]);
+        let mut root = obj(vec![
+            ("automations", arr(vec![
+                obj(vec![("name", s("Multi")), ("links", arr(vec![link(""), link("")]))]),
+                obj(vec![("name", s("Formula")), ("links", arr(vec![link("x*2")]))]),
+                obj(vec![("name", s("Single")), ("links", arr(vec![link("")]))]),
+                obj(vec![("name", s("NoLinks"))]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0127(&mut root, &mut lost);
+        let autos = as_arr(root.get("automations").unwrap());
+        assert!(autos[0].get("links").is_none());
+        assert!(autos[1].get("links").is_none());
+        assert!(autos[2].get("links").is_none());
+        let line = lost.iter().find(|l| l.text.contains("several targets or a formula")).unwrap();
+        assert_eq!(line.detail, "\"Multi\", \"Formula\"");
+        assert!(line.sound);
+    }
+
+    #[test]
+    fn to_0128_directwave_short_zone_records() {
+        let mut short = vec![1u8, 2, 3];
+        short.resize(36, 0); // 0x1F7 short of its 40 bytes, depth not yet written
+        let top = vec![DwNode {
+            id: 1,
+            body: Vec::new(),
+            container: true,
+            kids: vec![DwNode {
+                id: 3,
+                body: Vec::new(),
+                container: true,
+                kids: vec![
+                    DwNode { id: 0x1F4, body: vec![9, 9, 9], kids: Vec::new(), container: false },
+                    DwNode { id: 0x1F7, body: short, kids: Vec::new(), container: false },
+                ],
+            }],
+        }];
+        let state = dw_write(37, &top);
+        let mut root = obj(vec![
+            ("channels", arr(vec![obj(vec![
+                ("name", s("DW")),
+                ("instrument", s("directwave")),
+                ("pluginState", s(&base64_encode(&state))),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let text = str_of(as_arr(root.get("channels").unwrap())[0].get("pluginState"));
+        let (version, out) = dw_read(&base64_decode(text).unwrap()).unwrap();
+        assert_eq!(version, 37);
+        let records = &out[0].kids[0].kids;
+        assert_eq!(records[0].body.len(), 25);
+        assert_eq!(records[1].body.len(), 40);
+        assert_eq!(&records[1].body[36..40], &32i32.to_le_bytes());
+    }
+
+    #[test]
+    fn to_0128_newtone_state_rewritten_to_v2() {
+        let mut state: Vec<u8> = b"LXNT".to_vec();
+        state.extend_from_slice(&3u32.to_le_bytes());
+        let frames = 96i64;
+        state.extend_from_slice(&frames.to_le_bytes());
+        for v in [1.5f64, 2.5, 3.5, 4.5] {
+            state.extend_from_slice(&v.to_le_bytes());
+        }
+        state.extend_from_slice(&7i32.to_le_bytes()); // key
+        state.extend_from_slice(&1u32.to_le_bytes()); // notes
+        let times = [1i64, 2, 3, 4];
+        for t in times {
+            state.extend_from_slice(&t.to_le_bytes());
+        }
+        let vals: Vec<f64> = (0..16).map(|i| i as f64).collect();
+        for v in &vals {
+            state.extend_from_slice(&v.to_le_bytes());
+        }
+        state.push(9); // enabled
+        let ramps = [0.1f64, 0.2, 0.3, 0.4];
+        for v in ramps {
+            state.extend_from_slice(&v.to_le_bytes());
+        }
+        state.extend_from_slice(&100i64.to_le_bytes()); // validEnd
+        state.extend_from_slice(&0.9f64.to_le_bytes()); // velocity
+
+        let mut expected: Vec<u8> = b"LXNT".to_vec();
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(&frames.to_le_bytes());
+        for v in [1.5f64, 2.5, 3.5, 4.5] {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        for t in times {
+            expected.extend_from_slice(&t.to_le_bytes());
+        }
+        for v in &vals {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        expected.push(9);
+        for v in ramps {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut root = obj(vec![
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![obj(vec![
+                    ("kind", s("newtone")),
+                    ("params", arr(vec![])),
+                    ("state", s(&base64_encode(&state))),
+                ])])),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let fx = as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap());
+        let written = base64_decode(str_of(fx[0].get("state"))).unwrap();
+        assert_eq!(written, expected);
+        assert!(lost.iter().any(|l| l.text.contains("detected key and note velocities")));
+        assert!(!lost.iter().any(|l| l.text.contains("natural pitch engine")));
+    }
+
+    #[test]
     fn item_notes_for_0132_drops_notes_and_counts() {
         let mut root = obj(vec![
             ("playlistTrackNotes", arr(vec![obj(vec![("track", n(0.0)), ("text", s("hi"))])])),
@@ -6394,5 +6606,527 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slots_for_0131_keeps_ten_and_names_the_rest() {
+        let fx: Vec<Json> = (0..12)
+            .map(|i| obj(vec![("kind", s("plugin")), ("row", n(i as f64))]))
+            .collect();
+        let mut root = obj(vec![
+            ("mixer", arr(vec![
+                obj(vec![("name", s("Main")), ("slotRows", n(12.0)), ("effects", arr(fx))]),
+            ])),
+            ("automation", arr(vec![
+                obj(vec![
+                    ("target", arr(vec![s("effectParam"), n(0.0), n(11.0), n(5.0)])),
+                    ("links", arr(vec![arr(vec![s("effectMix"), n(0.0), n(3.0), n(1.0)])])),
+                ]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        slots_for_0131(&mut root, &mut lost);
+        let track = &as_arr(root.get("mixer").unwrap())[0];
+        assert_eq!(as_arr(track.get("effects").unwrap()).len(), 10);
+        assert!(track.get("slotRows").is_none());
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "#0 \"Main\" \u{203a} 11, #0 \"Main\" \u{203a} 12");
+        assert!(lost[0].sound);
+        let automation = &as_arr(root.get("automation").unwrap())[0];
+        let target = as_arr(automation.get("target").unwrap());
+        assert_eq!(str_of(Some(&target[0])), "none");
+        let link = as_arr(&as_arr(automation.get("links").unwrap())[0]);
+        assert_eq!(str_of(Some(&link[0])), "effectMix");
+    }
+
+    #[test]
+    fn slots_for_0131_squeezes_rows_into_ten() {
+        // rows 0, 30, 31: the backward pass caps them at 24..22, so slot 2 is
+        // dropped and slot 3 keeps its place.
+        let mut root = obj(vec![
+            ("mixer", arr(vec![
+                obj(vec![
+                    ("effects", arr(vec![
+                        obj(vec![("kind", s("a")), ("row", n(0.0))]),
+                        obj(vec![("kind", s("b")), ("row", n(30.0))]),
+                        obj(vec![("kind", s("c")), ("row", n(31.0))]),
+                    ])),
+                ]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        slots_for_0131(&mut root, &mut lost);
+        let fx = as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap());
+        assert_eq!(fx.len(), 1);
+        assert_eq!(lost[0].detail, "#0 \u{203a} 24, #0 \u{203a} 25");
+    }
+
+    fn note(
+        start: i64,
+        length: i64,
+        velocity: f64,
+        repeat: i64,
+        ratchets: i64,
+        bend: f64,
+        condition: i64,
+        cycle: i64,
+    ) -> Json {
+        let mut f = vec![n(0.0); 21];
+        f[0] = n(start as f64);
+        f[1] = n(length as f64);
+        f[4] = n(velocity);
+        f[20] = n(repeat as f64);
+        f.push(n(ratchets as f64));
+        f.push(n(bend));
+        f.push(n(condition as f64));
+        f.push(n(cycle as f64));
+        Json::Array(f)
+    }
+
+    fn patterns_with_notes(notes: Vec<Json>) -> Json {
+        obj(vec![("patterns", arr(vec![obj(vec![("notes", arr(notes))])]))])
+    }
+
+    fn notes_of(root: &Json) -> &Vec<Json> {
+        let pattern = &as_arr(root.get("patterns").unwrap())[0];
+        as_arr(pattern.get("notes").unwrap())
+    }
+
+    #[test]
+    fn note_repeats_ratchets_become_strikes() {
+        let mut root = patterns_with_notes(vec![note(8, 16, 100.0, 0, 4, 0.0, 0, 0)]);
+        let mut lost = Vec::new();
+        note_repeats_for_0131(&mut root, &mut lost);
+        let notes = notes_of(&root);
+        assert_eq!(notes.len(), 4);
+        for (k, strike) in notes.iter().enumerate() {
+            let fields = as_arr(strike);
+            assert_eq!(fields.len(), 21);
+            assert_eq!(jint(&fields[0]), 8 + 4 * k as i64);
+            assert_eq!(jint(&fields[1]), 4);
+            assert_eq!(jnum(&fields[4]), 100.0);
+        }
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "1");
+        assert!(!lost[0].sound);
+    }
+
+    #[test]
+    fn note_repeats_ratchet_velocity_bend() {
+        let mut root = patterns_with_notes(vec![note(0, 8, 0.5, 0, 4, 0.5, 0, 0)]);
+        let mut lost = Vec::new();
+        note_repeats_for_0131(&mut root, &mut lost);
+        let velocities: Vec<f64> = notes_of(&root).iter().map(|n| jnum(&as_arr(n)[4])).collect();
+        assert_eq!(velocities[0], 0.5);
+        let want = [0.5, 0.583, 0.667, 0.75];
+        for (got, want) in velocities.iter().zip(want) {
+            assert!((got - want).abs() < 0.01, "got {got}, want {want}");
+        }
+    }
+
+    #[test]
+    fn note_repeats_ratchets_clamped_to_eight() {
+        let mut root = patterns_with_notes(vec![note(0, 8, 100.0, 0, 20, 0.0, 0, 0)]);
+        let mut lost = Vec::new();
+        note_repeats_for_0131(&mut root, &mut lost);
+        assert_eq!(notes_of(&root).len(), 8);
+    }
+
+    #[test]
+    fn note_repeats_no_split_cases_still_truncate() {
+        let cases = [
+            note(0, 8, 100.0, 1, 4, 0.0, 0, 0), // FL repeat set: no ratchet split
+            note(0, 3, 100.0, 0, 4, 0.0, 0, 0), // shorter than the ratchets
+            note(0, 8, 100.0, 0, 1, 0.0, 0, 0), // one ratchet
+        ];
+        for case in cases {
+            let mut root = patterns_with_notes(vec![case]);
+            let mut lost = Vec::new();
+            note_repeats_for_0131(&mut root, &mut lost);
+            let notes = notes_of(&root);
+            assert_eq!(notes.len(), 1);
+            assert_eq!(as_arr(&notes[0]).len(), 21);
+            assert!(lost.is_empty());
+        }
+    }
+
+    #[test]
+    fn note_repeats_conditions_play_every_pass() {
+        let mut root = patterns_with_notes(vec![
+            note(0, 8, 100.0, 0, 1, 0.0, 2, 0), // condition
+            note(8, 8, 100.0, 0, 1, 0.0, 0, 2), // cycle > 1
+            note(16, 8, 100.0, 0, 1, 0.0, 0, 1), // cycle 1: fine
+        ]);
+        let mut lost = Vec::new();
+        note_repeats_for_0131(&mut root, &mut lost);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "2");
+        assert!(lost[0].sound);
+    }
+
+    #[test]
+    fn note_repeats_strikes_sorted_by_start() {
+        let mut root = patterns_with_notes(vec![
+            note(100, 8, 100.0, 0, 1, 0.0, 0, 0),
+            note(8, 8, 100.0, 0, 2, 0.0, 0, 0),
+        ]);
+        let mut lost = Vec::new();
+        note_repeats_for_0131(&mut root, &mut lost);
+        let starts: Vec<i64> = notes_of(&root).iter().map(|n| jint(&as_arr(n)[0])).collect();
+        assert_eq!(starts, vec![8, 12, 100]);
+    }
+
+    #[test]
+    fn key_markers_for_0130_counts_and_drops() {
+        let mut root = obj(vec![
+            ("patterns", arr(vec![
+                obj(vec![("markerKeys", arr(vec![obj(vec![("k", n(1.0))]), obj(vec![("k", n(2.0))])]))]),
+                obj(vec![("name", s("no keys"))]),
+                obj(vec![("markerKeys", arr(vec![]))]),
+                obj(vec![("markerKeys", arr(vec![obj(vec![("k", n(3.0))])]))]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        key_markers_for_0130(&mut root, &mut lost);
+        for p in as_arr(root.get("patterns").unwrap()) {
+            assert!(p.get("markerKeys").is_none());
+        }
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "3");
+        assert!(!lost[0].sound);
+    }
+
+    #[test]
+    fn jsfx_for_0130_insert_becomes_utility() {
+        let mut root = obj(vec![
+            ("mixer", arr(vec![
+                obj(vec![
+                    ("name", s("Main")),
+                    ("effects", arr(vec![
+                        obj(vec![("kind", s("utility")), ("on", b(true)), ("params", arr(vec![]))]),
+                        obj(vec![
+                            ("kind", s("plugin")),
+                            ("plugin", obj(vec![("id", s("JSFX-loop.jsfx"))])),
+                            ("params", arr(vec![n(1.0)])),
+                            ("mix", n(0.5)),
+                            ("engineRev", n(1.0)),
+                            ("displayView", n(2.0)),
+                            ("abOther", n(1.0)),
+                            ("abB", b(true)),
+                            ("ara", n(3.0)),
+                        ]),
+                    ])),
+                ]),
+            ])),
+            ("automation", arr(vec![
+                obj(vec![("target", arr(vec![s("effectParam"), n(0.0), n(1.0), n(5.0)]))]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        jsfx_for_0130(&mut root, &mut lost);
+        let fx = as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap());
+        assert_eq!(str_of(fx[0].get("kind")), "utility");
+        assert_eq!(str_of(fx[1].get("kind")), "utility");
+        assert_eq!(jbool(fx[1].get("on").unwrap()), false);
+        assert_eq!(as_arr(fx[1].get("params").unwrap()).len(), 0);
+        for gone in ["plugin", "mix", "engineRev", "displayView", "abOther", "abB", "ara"] {
+            assert!(fx[1].get(gone).is_none(), "{gone} kept");
+        }
+        let target = as_arr(as_arr(root.get("automation").unwrap())[0].get("target").unwrap());
+        assert_eq!(str_of(Some(&target[0])), "none");
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "#0 \"Main\" \u{203a} 2");
+        assert!(lost[0].sound);
+    }
+
+    #[test]
+    fn jsfx_for_0130_channel_and_patcher() {
+        let mut root = obj(vec![
+            ("mixer", arr(vec![
+                obj(vec![
+                    ("name", s("Drums")),
+                    ("effects", arr(vec![obj(vec![
+                        ("kind", s("patcher")),
+                        ("params", arr(vec![])),
+                        ("chain", arr(vec![obj(vec![
+                            ("kind", s("plugin")),
+                            ("plugin", obj(vec![("id", s("JSFX-osc.jsfx"))])),
+                            ("params", arr(vec![])),
+                        ])])),
+                    ])])),
+                ]),
+            ])),
+            ("channels", arr(vec![
+                obj(vec![
+                    ("name", s("Bass")),
+                    ("instrument", s("plugin")),
+                    ("plugin", obj(vec![("id", s("JSFX-bass.jsfx"))])),
+                    ("pluginState", s("state")),
+                    ("samplePath", s("a.wav")),
+                    ("sample", s("b.wav")),
+                ]),
+                obj(vec![
+                    ("name", s("Keys")),
+                    ("instrument", s("plugin")),
+                    ("plugin", obj(vec![("id", s("VST-keys"))])),
+                ]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        jsfx_for_0130(&mut root, &mut lost);
+        let chain = as_arr(as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap())[0].get("chain").unwrap());
+        assert_eq!(str_of(chain[0].get("kind")), "utility");
+        let channels = as_arr(root.get("channels").unwrap());
+        assert_eq!(str_of(channels[0].get("instrument")), "sampler");
+        for gone in ["plugin", "pluginState", "samplePath", "sample"] {
+            assert!(channels[0].get(gone).is_none(), "{gone} kept");
+        }
+        assert_eq!(str_of(channels[1].get("instrument")), "plugin");
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail, "Patcher, \"Bass\"");
+    }
+
+    #[test]
+    fn to_0128_notes_drop_mpe_and_repeat() {
+        let with_curves = Json::Array(vec![n(0.0); 19].into_iter().chain([obj(vec![("bend", n(1.0))]), n(2.0)]).collect());
+        let bare = Json::Array(vec![n(0.0); 19].into_iter().chain([Json::Null, n(0.0)]).collect());
+        let short = Json::Array(vec![n(0.0); 19]);
+        let mut root = obj(vec![
+            ("patterns", arr(vec![obj(vec![("notes", arr(vec![with_curves, bare, short]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let pattern = &as_arr(root.get("patterns").unwrap())[0];
+        let notes = as_arr(pattern.get("notes").unwrap());
+        assert_eq!(as_arr(&notes[0]).len(), 19);
+        assert_eq!(as_arr(&notes[1]).len(), 19);
+        assert_eq!(as_arr(&notes[2]).len(), 19);
+        let curved = lost.iter().find(|l| l.text.contains("MPE curves")).unwrap();
+        assert_eq!(curved.detail, "1");
+        assert!(curved.sound);
+        let repeated = lost.iter().find(|l| l.text.contains("note Repeat")).unwrap();
+        assert_eq!(repeated.detail, "1");
+        assert!(repeated.sound);
+    }
+
+    #[test]
+    fn to_0128_blocks_drop_muted() {
+        let mut root = obj(vec![
+            ("blocks", arr(vec![
+                arr(vec![n(0.0), n(1.0), n(0.0)]),
+                arr(vec![n(2.0), n(3.0), n(1.0)]),
+                arr(vec![n(4.0), n(5.0)]),
+            ])),
+            ("arrangements", arr(vec![obj(vec![("blocks", arr(vec![arr(vec![n(6.0), n(7.0), n(2.0)])]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let blocks = as_arr(root.get("blocks").unwrap());
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(as_arr(&blocks[0]).len(), 2);
+        assert_eq!(as_arr(&blocks[1]).len(), 2);
+        assert_eq!(jint(&as_arr(&blocks[0])[0]), 0);
+        assert_eq!(jint(&as_arr(&blocks[1])[0]), 4);
+        assert_eq!(as_arr(root.get("arrangements").unwrap()).len(), 1);
+        assert_eq!(as_arr(as_arr(root.get("arrangements").unwrap())[0].get("blocks").unwrap()).len(), 0);
+        let line = lost.iter().find(|l| l.text.contains("muted Pattern Block")).unwrap();
+        assert_eq!(line.detail, "2");
+        assert!(!line.sound);
+    }
+
+    #[test]
+    fn to_0128_clip_pitch_clamped() {
+        let clip = |pitch: f64| Json::Array(vec![n(0.0), n(96.0), n(0.0), n(0.0), n(0.0), n(2.0), n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(0.0), n(pitch)]);
+        let mut root = obj(vec![
+            ("playlist", arr(vec![clip(20.0), clip(-15.0), clip(5.0), clip(12.0)])),
+            ("arrangements", arr(vec![obj(vec![("clips", arr(vec![clip(-13.0)]))])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let playlist = as_arr(root.get("playlist").unwrap());
+        assert_eq!(jnum(&as_arr(&playlist[0])[13]), 12.0);
+        assert_eq!(jnum(&as_arr(&playlist[1])[13]), -12.0);
+        assert_eq!(jnum(&as_arr(&playlist[2])[13]), 5.0);
+        assert_eq!(jnum(&as_arr(&playlist[3])[13]), 12.0);
+        let arrangement = &as_arr(as_arr(root.get("arrangements").unwrap())[0].get("clips").unwrap())[0];
+        assert_eq!(jnum(&as_arr(arrangement)[13]), -12.0);
+        let line = lost.iter().find(|l| l.text.contains("transposed by more than 12")).unwrap();
+        assert_eq!(line.detail, "3");
+        assert!(line.sound);
+    }
+
+    #[test]
+    fn to_0128_clip_slots_drop_marker_and_scale() {
+        let mut root = obj(vec![
+            ("clipGrid", obj(vec![
+                ("clips", arr(vec![
+                    obj(vec![("startMarker", n(4.0)), ("clipScale", s("minor")), ("name", s("a"))]),
+                    obj(vec![("startMarker", n(8.0))]),
+                    obj(vec![("name", s("b"))]),
+                ])),
+                ("slots", arr(vec![obj(vec![("clipScale", s("major"))])])),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128_from_rollup_030(&mut root, &mut lost);
+        let clips = as_arr(root.get("clipGrid").unwrap().get("clips").unwrap());
+        assert!(clips[0].get("startMarker").is_none() && clips[0].get("clipScale").is_none());
+        assert!(clips[1].get("startMarker").is_none());
+        assert!(clips[2].get("name").is_some());
+        let slots = as_arr(root.get("clipGrid").unwrap().get("slots").unwrap());
+        assert!(slots[0].get("clipScale").is_none());
+        let markers = lost.iter().find(|l| l.text.contains("Start marker")).unwrap();
+        assert_eq!(markers.detail, "2");
+        assert!(markers.sound);
+        let scales = lost.iter().find(|l| l.text.contains("Clip scales")).unwrap();
+        assert_eq!(scales.detail, "2");
+        assert!(!scales.sound);
+    }
+
+    #[test]
+    fn to_0128_pdc_line_needs_level_automation() {
+        let root_with = |target: Json| obj(vec![
+            ("mixerLevelPdc190hq", b(true)),
+            ("automations", arr(vec![obj(vec![("target", target)])])),
+        ]);
+        let mut root = root_with(arr(vec![s("mixerVolume"), n(0.0), n(0.0), n(0.0)]));
+        let mut lost = Vec::new();
+        to_release_0128(&mut root, &mut lost);
+        assert!(root.get("mixerLevelPdc190hq").is_none());
+        assert!(lost.iter().any(|l| l.text.contains("Compensate fader") && l.sound));
+
+        let mut root = root_with(arr(vec![s("effectParam"), n(0.0), n(0.0), n(0.0)]));
+        let mut lost = Vec::new();
+        to_release_0128(&mut root, &mut lost);
+        assert!(root.get("mixerLevelPdc190hq").is_none());
+        assert!(!lost.iter().any(|l| l.text.contains("Compensate fader")));
+    }
+
+    #[test]
+    fn to_0128_tempo_markers_counted() {
+        let mut root = obj(vec![
+            ("automations", arr(vec![
+                obj(vec![("tempoMarkers", b(true)), ("points", arr(vec![n(0.0), n(1.0), n(2.0), n(3.0)]))]),
+                obj(vec![("tempoMarkers", b(true))]),
+                obj(vec![("name", s("plain"))]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0128(&mut root, &mut lost);
+        let autos = as_arr(root.get("automations").unwrap());
+        assert!(autos[0].get("tempoMarkers").is_none());
+        assert!(autos[1].get("tempoMarkers").is_none());
+        let line = lost.iter().find(|l| l.text.contains("tempo marker")).unwrap();
+        assert_eq!(line.detail, "3");
+        assert!(!line.sound);
+    }
+
+    #[test]
+    fn to_0128_sidechain_line() {
+        let root_with = |sidechain: f64, sidechain2: f64| obj(vec![
+            ("mixer", arr(vec![obj(vec![("effects", arr(vec![obj(vec![
+                ("kind", s("compressor")),
+                ("sidechain", n(sidechain)),
+                ("sidechain2", n(sidechain2)),
+            ])]))])])),
+        ]);
+        for (a, b, want) in [(1.0, -1.0, true), (-1.0, 2.0, true), (0.0, -1.0, false)] {
+            let mut root = root_with(a, b);
+            let mut lost = Vec::new();
+            to_release_0128(&mut root, &mut lost);
+            assert_eq!(lost.iter().any(|l| l.text.contains("Side-chains")), want, "sidechain {a}/{b}");
+        }
+    }
+
+    #[test]
+    fn to_0131_pitch_and_3xosc_automation_lines() {
+        let mut root = obj(vec![
+            ("channels", arr(vec![
+                obj(vec![("name", s("Osc")), ("instrument", s("threeosc")), ("engineRev", n(4.0))]),
+            ])),
+            ("automations", arr(vec![
+                obj(vec![("name", s("Pitch clip")), ("target", arr(vec![s("channelParam"), n(0.0), n(0.0), n(4256.0)]))]),
+                obj(vec![("name", s("Osc clip")), ("target", arr(vec![s("channelParam"), n(0.0), n(0.0), n(0.0)]))]),
+            ])),
+            ("patterns", arr(vec![obj(vec![
+                ("name", s("P1")),
+                ("events", arr(vec![obj(vec![("target", arr(vec![s("channelParam"), n(0.0), n(0.0), n(4256.0)]))])])),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0131(&mut root, &mut lost);
+        let pitch = lost.iter().find(|l| l.text.contains("Pitch knob")).unwrap();
+        assert_eq!(pitch.detail, "Pitch clip, P1");
+        assert!(pitch.sound);
+        let osc = lost.iter().find(|l| l.text.contains("3x Osc")).unwrap();
+        assert_eq!(osc.detail, "Osc clip");
+        assert!(osc.sound);
+    }
+
+    #[test]
+    fn to_0131_engine_rev_clamped_and_controller_links() {
+        let mut root = obj(vec![
+            ("channels", arr(vec![
+                obj(vec![("name", s("Env")), ("instrument", s("controller")), ("engineRev", n(6.0))]),
+                obj(vec![("name", s("Old")), ("instrument", s("controller")), ("engineRev", n(5.0))]),
+            ])),
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![
+                    obj(vec![("kind", s("peakController")), ("engineRev", n(3.0)), ("params", arr(vec![]))]),
+                    obj(vec![("kind", s("delay")), ("engineRev", n(5.0)), ("params", arr(vec![]))]),
+                ])),
+            ])])),
+            ("automations", arr(vec![
+                obj(vec![("source", arr(vec![n(-1.0), n(-1.0), n(0.0), n(0.0)]))]),
+                obj(vec![("source", arr(vec![n(0.0), n(0.0), n(0.0), n(-1.0)]))]),
+            ])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0131(&mut root, &mut lost);
+        let line = lost.iter().find(|l| l.text.contains("set their targets from the start")).unwrap();
+        assert_eq!(line.detail, "\"Env\", #0 \"Main\"");
+        assert!(line.sound);
+        let fx = as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap());
+        assert_eq!(jint(fx[0].get("engineRev").unwrap()), 2);
+        assert_eq!(jint(fx[1].get("engineRev").unwrap()), 2);
+        let channels = as_arr(root.get("channels").unwrap());
+        assert_eq!(jint(channels[0].get("engineRev").unwrap()), 3);
+        assert_eq!(jint(channels[1].get("engineRev").unwrap()), 3);
+    }
+
+    #[test]
+    fn to_0131_effector_laws() {
+        let mut params = vec![n(0.0); 14];
+        params[KHS_LAW_PARAM] = n(khs_law_value(KhsLaw::Flanger));
+        let flanger = obj(vec![("kind", s("effector")), ("params", Json::Array(params))]);
+        let mut params = vec![n(0.0); 14];
+        params[KHS_LAW_PARAM] = n(khs_law_value(KhsLaw::Ensemble2));
+        let ensemble = obj(vec![("kind", s("effector")), ("params", Json::Array(params))]);
+        let mut params = vec![n(0.0); 14];
+        params[KHS_LAW_PARAM] = n(khs_law_value(KhsLaw::RingMod2));
+        params[KHS_VALUE_PARAM] = n(0.5);
+        let ring = obj(vec![("kind", s("effector")), ("params", Json::Array(params))]);
+        let mut params = vec![n(0.0); 14];
+        params[KHS_LAW_PARAM] = n(khs_law_value(KhsLaw::Formant));
+        let formant = obj(vec![("kind", s("effector")), ("params", Json::Array(params))]);
+        let mut root = obj(vec![
+            ("mixer", arr(vec![obj(vec![
+                ("name", s("Main")),
+                ("effects", arr(vec![flanger, ensemble, ring, formant])),
+            ])])),
+        ]);
+        let mut lost = Vec::new();
+        to_release_0131(&mut root, &mut lost);
+        let fx = as_arr(as_arr(root.get("mixer").unwrap())[0].get("effects").unwrap());
+        assert_eq!(as_arr(fx[0].get("params").unwrap()).len(), KHS_LAW_PARAM);
+        let ensemble_line = lost.iter().find(|l| l.text.contains("Ensemble stand-ins")).unwrap();
+        assert_eq!(ensemble_line.detail, "#0 \"Main\"");
+        let flanger_line = lost.iter().find(|l| l.text.contains("kHs Flanger and kHs Dual Delay")).unwrap();
+        assert_eq!(flanger_line.detail, "#0 \"Main\"");
+        let ring_params = as_arr(fx[2].get("params").unwrap());
+        assert_eq!(jnum(&ring_params[KHS_LAW_PARAM]), khs_law_value(KhsLaw::RingMod));
+        assert_eq!(jnum(&ring_params[KHS_VALUE_PARAM]), khs_ring_hz_value(0.5 * 32768.0));
+        assert_eq!(as_arr(fx[3].get("params").unwrap()).len(), KHS_LAW_PARAM);
     }
 }

@@ -264,4 +264,72 @@ mod tests {
             }
         }
     }
+
+    /// `placeSubmenu` keeps its size and stays on the screen whenever it fits; the item's column is chosen
+    /// only past the exact half-item threshold, and room on the right always wins.
+    #[test]
+    fn submenu_edges_and_laws() {
+        let screen = Box::new(0, 0, 1920, 1040);
+        let (right, bottom) = (screen.x + screen.w, screen.y + screen.h);
+        for parent_x in [0, 300, 600, 800] {
+            for dx in [0, 100, 520, 700] {
+                for w in [100, 560, 1500, 2000] {
+                    for h in [100, 260, 1200] {
+                        for item_y in [-200, 0, 500, 1000] {
+                            let parent = Box::new(parent_x, -200, 1048, 900);
+                            let item = Box::new(parent_x + dx, item_y, 315, 21);
+                            let s = place_submenu(parent, item, w, h, 4, screen);
+                            assert_eq!((s.w, s.h), (w, h));
+                            assert!(s.y >= screen.y);
+                            if h <= screen.h {
+                                assert!(s.y + s.h <= bottom);
+                            } else {
+                                assert_eq!(s.y, screen.y);
+                            }
+                            if w <= screen.w {
+                                assert!(s.x >= screen.x && s.x + s.w <= right, "{parent_x} {dx} {w}");
+                            } else {
+                                assert_eq!(s.x, screen.x);
+                            }
+                            if parent.x + parent.w + w <= right {
+                                assert_eq!(s.x, parent.x + parent.w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // exactly the half-item threshold belongs to the parent's edge; one pixel past it to the item's column
+        let parent = Box::new(1000, 0, 400, 600);
+        let half = 4 + 315 / 2;
+        assert_eq!(place_submenu(parent, Box::new(1000 + half, 100, 315, 21), 600, 260, 4, screen).x, 400);
+        assert_eq!(place_submenu(parent, Box::new(1000 + half + 1, 100, 315, 21), 600, 260, 4, screen).x, 562);
+        // room on the right: the outer edge, whichever column the item is in
+        let roomy = Box::new(1000, 0, 200, 600);
+        assert_eq!(place_submenu(roomy, Box::new(1190, 100, 315, 21), 600, 260, 4, screen).x, 1200);
+    }
+
+    /// `displayFor`'s ranking: a display holding the centre first, then most overlap, then nearest; empty
+    /// rectangles skipped, ties to the first.
+    #[test]
+    fn display_ranking_edges() {
+        let root = Box::new(0, 0, 200, 200); // centre (100, 100)
+        // a tiny display holding the centre beats a much larger overlap that misses it
+        let small = Box::new(90, 90, 20, 20);
+        let big = Box::new(0, 0, 200, 100);
+        assert_eq!(display_for(&[big, small], root), 1);
+        // two holding it: the larger overlap
+        assert_eq!(display_for(&[Box::new(90, 90, 200, 200), Box::new(0, 0, 200, 200)], root), 1);
+        // none holding it: the larger overlap
+        let far = Box::new(500, 500, 200, 200);
+        assert_eq!(display_for(&[Box::new(450, 450, 30, 30), Box::new(400, 400, 150, 150)], far), 1);
+        // no overlap at all: the nearest; a tie is the first
+        assert_eq!(display_for(&[Box::new(-1000, 0, 100, 100), Box::new(300, 0, 100, 100)], root), 1);
+        assert_eq!(display_for(&[Box::new(300, 0, 100, 100), Box::new(300, 0, 100, 100)], root), 0);
+        // an empty rectangle is skipped even when it sits on the centre
+        assert_eq!(display_for(&[Box::new(0, 0, 0, 0), Box::new(300, 0, 100, 100)], root), 1);
+        // no displays, or only empty ones: none
+        assert_eq!(display_for(&[], root), -1);
+        assert_eq!(display_for(&[Box::new(0, 0, 0, 100), Box::new(0, 0, 100, -1)], root), -1);
+    }
 }

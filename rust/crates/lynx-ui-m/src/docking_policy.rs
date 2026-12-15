@@ -46,9 +46,21 @@ mod tests {
         assert!(!docking_on("0", false));
     }
 
+    /// The C++ is one expression: on Windows every value but exactly `"0"` is on; elsewhere only exactly
+    /// `"1"` is. Near-misses and longer strings do not count.
+    #[test]
+    fn the_value_is_compared_exactly() {
+        for v in ["", "0", "1", "00", "01", "10", "false", " 0", "0 ", "yes", "ON", "\u{ff11}"] {
+            assert_eq!(docking_on(v, true), v != "0", "{v:?} on Windows");
+            assert_eq!(docking_on(v, false), v == "1", "{v:?} elsewhere");
+        }
+    }
+
     // The C++ checked these at compile time too.
     const _: () = {
         assert!(docking_on("", true));
         assert!(!docking_on("", false));
+        assert!(docking_on("00", true));
+        assert!(!docking_on("00", false));
     };
 }

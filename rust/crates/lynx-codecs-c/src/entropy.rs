@@ -75,6 +75,55 @@ pub fn wp_log2(avalue: u32) -> i32 {
     }
 }
 
+/// `log2buffer()`: total `wp_log2()` of a sample buffer, the bit estimate the
+/// encoder uses for compression. A non-zero `limit` returns `u32::MAX` as soon
+/// as one sample reaches it; as in C, the check only runs for scaled values
+/// above 255, so small samples never trigger it.
+// The vendored tree has no caller (the encoder is not vendored); ported for
+// completeness of entropy_utils.c.
+#[allow(dead_code)]
+pub fn log2buffer(samples: &[i32], limit: i32) -> u32 {
+    let mut result = 0u32;
+
+    for &sample in samples {
+        let mut avalue = sample.wrapping_abs() as u32;
+        avalue = avalue.wrapping_add(avalue >> 9);
+
+        if avalue < (1 << 8) {
+            let dbits = NBITS_TABLE[avalue as usize] as u32;
+            result = result.wrapping_add(
+                (dbits << 8) + LOG2_TABLE[((avalue << (9 - dbits)) & 0xff) as usize] as u32,
+            );
+        } else {
+            let dbits = if avalue < (1 << 16) {
+                NBITS_TABLE[(avalue >> 8) as usize] as u32 + 8
+            } else if avalue < (1 << 24) {
+                NBITS_TABLE[(avalue >> 16) as usize] as u32 + 16
+            } else {
+                NBITS_TABLE[(avalue >> 24) as usize] as u32 + 24
+            };
+            let dbits =
+                (dbits << 8) + LOG2_TABLE[((avalue >> (dbits - 9)) & 0xff) as usize] as u32;
+            result = result.wrapping_add(dbits);
+
+            if limit != 0 && dbits as i32 >= limit {
+                return u32::MAX;
+            }
+        }
+    }
+
+    result
+}
+
+/// `wp_log2s()`: the signed form of [`wp_log2`], the log of the magnitude with
+/// the sign kept.
+// No decoder caller in the vendored tree (see `log2buffer`).
+#[allow(dead_code)]
+pub fn wp_log2s(value: i32) -> i32 {
+    let log = wp_log2(value.unsigned_abs());
+    if value < 0 { -log } else { log }
+}
+
 fn wp_exp2s_unsigned(log: u32) -> u32 {
     let mut l = log;
     let value = EXP2_TABLE[(l & 0xff) as usize] as u32 | 0x100;
@@ -537,6 +586,52 @@ mod tests {
     #[test]
     fn exp2_negative_is_symmetric() {
         assert_eq!(wp_exp2s(-wp_log2(1000)), -wp_exp2s(wp_log2(1000)));
+    }
+
+    #[test]
+    fn log2s_matches_the_c_implementation() {
+        // Values from the vendored entropy_utils.c (gcc, -O2) for each input.
+        let cases = [
+            (0i32, 0i32),
+            (1, 256),
+            (-1, -256),
+            (3, 662),
+            (-7, -975),
+            (255, 2303),
+            (256, 2304),
+            (1000, 2807),
+            (-1000, -2807),
+            (65536, 4352),
+            (1 << 20, 5376),
+            (i32::MAX, 8192),
+            (i32::MIN, -8192), // abs() wraps, as the C build's abs does
+        ];
+        for (v, expected) in cases {
+            assert_eq!(wp_log2s(v), expected, "wp_log2s({v})");
+        }
+    }
+
+    #[test]
+    fn log2buffer_matches_the_c_implementation() {
+        let buf = [
+            0i32, 1, -1, 2, -2, 100, -100, 1000, -1000, 32767, -32768, 1 << 20, -(1 << 20),
+        ];
+        // Totals and limits from the vendored entropy_utils.c.
+        assert_eq!(log2buffer(&buf, 0), 30008);
+        assert_eq!(log2buffer(&buf, 6000), 30008);
+        assert_eq!(log2buffer(&buf, 5377), 30008);
+        assert_eq!(log2buffer(&buf, 5376), u32::MAX);
+        assert_eq!(log2buffer(&buf, 2000), u32::MAX);
+        assert_eq!(log2buffer(&buf, 100), u32::MAX);
+        assert_eq!(log2buffer(&buf, 1), u32::MAX);
+        assert_eq!(log2buffer(&[0; 4], 0), 0);
+        assert_eq!(log2buffer(&[], 0), 0);
+        assert_eq!(log2buffer(&[i32::MIN], 0), 8192);
+
+        // The limit is only checked above 255: small samples ignore it.
+        let small = [1i32, 2, 3, 255];
+        assert_eq!(log2buffer(&small, 1), 3733);
+        assert_eq!(log2buffer(&small, 256), 3733);
     }
 
     #[test]

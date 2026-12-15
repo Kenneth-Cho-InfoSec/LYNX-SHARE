@@ -204,6 +204,114 @@ pub fn resolve_resize_from_left(choice: Option<bool>, is_pattern_layout: bool) -
     choice.unwrap_or_else(|| resize_from_left_default(is_pattern_layout))
 }
 
+// --- the lane override scope (round 190on, P10) -------------------------------------------------
+
+/// The C++ `noPaintLane` sentinel: the lane box's choice is read once for a paint pass.
+pub const NO_PAINT_LANE: i32 = -2147483647 - 1;
+
+/// The lane fields a gesture or a paint pass overrides (`laneOverride`, `paintingLane`,
+/// `laneAreaOverride`). The C++ keeps them on the component; here they are their own state so the
+/// scope can be tested without the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneState {
+    pub lane_override: i32,
+    pub painting_lane: i32,
+    pub lane_area_override: Option<Rect>,
+}
+
+impl Default for LaneState {
+    fn default() -> Self {
+        Self { lane_override: 0, painting_lane: -1, lane_area_override: None }
+    }
+}
+
+impl LaneState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `enterLane(index)`: the lane's id and area, or no override when `index` is not a stacked lane.
+    pub fn enter_lane(&mut self, index: i32, stacked_ids: &[i32], areas: &[Rect]) {
+        if index < 0 || index as usize >= stacked_ids.len() {
+            self.lane_override = 0;
+            self.lane_area_override = None;
+            return;
+        }
+        self.lane_override = stacked_ids[index as usize];
+        self.lane_area_override = areas.get(index as usize).copied();
+    }
+
+    /// `LaneScope`: sets `paintingLane` and the entered lane, and restores all three fields on drop.
+    pub fn scope<'a>(&'a mut self, index: i32, stacked_ids: &[i32], areas: &[Rect]) -> LaneScope<'a> {
+        let saved = *self;
+        self.painting_lane = index;
+        self.enter_lane(index, stacked_ids, areas);
+        LaneScope { state: self, saved }
+    }
+
+    /// `laneId()`: the override, else the paint pass's box, else the bottom lane box.
+    pub fn lane_id(&self, paint_lane_box_id: i32, bottom_box_id: i32) -> i32 {
+        if self.lane_override != 0 {
+            self.lane_override
+        } else if paint_lane_box_id != NO_PAINT_LANE {
+            paint_lane_box_id
+        } else {
+            bottom_box_id
+        }
+    }
+}
+
+/// Restores the lane fields when it drops (the C++ `LaneScope` destructor).
+pub struct LaneScope<'a> {
+    state: &'a mut LaneState,
+    saved: LaneState,
+}
+
+impl LaneScope<'_> {
+    pub fn state(&self) -> &LaneState {
+        self.state
+    }
+}
+
+impl Drop for LaneScope<'_> {
+    fn drop(&mut self) {
+        *self.state = self.saved;
+    }
+}
+
+/// The lane areas with the id each edits: stacked lanes top to bottom, then the bottom lane
+/// (`laneAreasForTests()`).
+pub fn lane_areas_for_tests(pr: &PianoRoll, weights: &[f32], stacked_ids: &[i32], bottom_id: i32) -> Vec<(Rect, i32)> {
+    lane_areas(pr, weights)
+        .into_iter()
+        .enumerate()
+        .map(|(i, area)| (area, if i < stacked_ids.len() { stacked_ids[i] } else { bottom_id }))
+        .collect()
+}
+
+/// What a press in the lane area grabs (`mouseDown`): a lane boundary first, else a stacked lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanePress {
+    None,
+    Boundary(i32),
+    Lane(i32),
+}
+
+pub fn lane_press_target(pr: &PianoRoll, weights: &[f32], x: i32, y: i32) -> LanePress {
+    let boundary = lane_boundary_at(pr, weights, x, y);
+    if boundary >= 0 {
+        return LanePress::Boundary(boundary);
+    }
+    let lane = stacked_lane_at(pr, weights, x, y);
+    if lane >= 0 { LanePress::Lane(lane) } else { LanePress::None }
+}
+
+/// `stackedlanes::dragBoundary` from the piano roll: the line between lanes `k` and `k + 1` moved
+/// by `dy` pixels in the event pane.
+pub fn drag_lane_boundary(weights: &mut [f32], pane_height: i32, k: i32, dy: i32) {
+    stacked_lanes::drag_boundary(weights, pane_height, k, dy);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +499,108 @@ mod tests {
         assert_eq!(resolve_resize_from_left(None, false), true);
         assert_eq!(resolve_resize_from_left(Some(true), true), true); // override wins
         assert_eq!(resolve_resize_from_left(Some(false), false), false);
+    }
+
+    fn lane_fixture() -> (PianoRoll, Vec<Rect>) {
+        let mut pr = PianoRoll::new();
+        pr.set_size(900, 600);
+        pr.velocity_height = 120;
+        pr.event_pane_bar = 0;
+        pr.live_footer = 0;
+        let areas = lane_areas(&pr, &[1.0, 1.0, 1.0]); // two stacked lanes and the bottom one
+        (pr, areas)
+    }
+
+    // src/ui/PianoRollComponent.cpp enterLane(): a stacked lane's id and area, else no override.
+    #[test]
+    fn enter_lane_sets_the_override_and_its_area() {
+        let (_pr, areas) = lane_fixture();
+        let ids = [10, 20];
+        let mut st = LaneState::new();
+        assert_eq!((st.lane_override, st.painting_lane, st.lane_area_override), (0, -1, None));
+        st.enter_lane(0, &ids, &areas);
+        assert_eq!((st.lane_override, st.lane_area_override), (10, Some(areas[0])));
+        st.enter_lane(1, &ids, &areas);
+        assert_eq!((st.lane_override, st.lane_area_override), (20, Some(areas[1])));
+        // the bottom lane is not a stacked one; so is nothing negative or past the list
+        for i in [2, -1, 99] {
+            st.enter_lane(i, &ids, &areas);
+            assert_eq!((st.lane_override, st.lane_area_override), (0, None), "index {i}");
+        }
+    }
+
+    // src/ui/PianoRollComponent.cpp LaneScope: paint index and override set inside, all restored on drop.
+    #[test]
+    fn lane_scope_restores_the_previous_state() {
+        let (_pr, areas) = lane_fixture();
+        let ids = [10, 20];
+        let mut st = LaneState::new();
+        st.enter_lane(0, &ids, &areas);
+        st.painting_lane = 5;
+        let before = st;
+        {
+            let scope = st.scope(1, &ids, &areas);
+            assert_eq!(scope.state().lane_override, 20);
+            assert_eq!(scope.state().painting_lane, 1);
+            assert_eq!(scope.state().lane_area_override, Some(areas[1]));
+        }
+        assert_eq!(st, before);
+        // a scope over no stacked lane clears the override inside and restores it after
+        {
+            let scope = st.scope(-1, &ids, &areas);
+            assert_eq!(
+                (scope.state().lane_override, scope.state().painting_lane, scope.state().lane_area_override),
+                (0, -1, None)
+            );
+        }
+        assert_eq!(st, before);
+    }
+
+    // src/ui/PianoRollComponent.cpp laneId(): the override, else the paint pass's box, else the bottom box.
+    #[test]
+    fn lane_id_prefers_the_override_then_the_paint_box_then_the_bottom_box() {
+        assert_eq!(NO_PAINT_LANE, i32::MIN);
+        let mut st = LaneState::new();
+        assert_eq!(st.lane_id(NO_PAINT_LANE, 4), 4);
+        assert_eq!(st.lane_id(6, 4), 6);
+        st.lane_override = 20;
+        assert_eq!(st.lane_id(6, 4), 20);
+        assert_eq!(st.lane_id(NO_PAINT_LANE, 4), 20);
+    }
+
+    // src/ui/PianoRollComponent.cpp mouseDown(): a boundary wins over a lane; the bottom lane is no stacked lane.
+    #[test]
+    fn lane_press_target_picks_a_boundary_before_a_lane() {
+        let (pr, areas) = lane_fixture();
+        let weights = [1.0, 1.0, 1.0];
+        let areas2 = lane_areas(&pr, &weights);
+        assert_eq!(areas, areas2);
+        let line = areas[0].y + areas[0].h;
+        assert_eq!(lane_press_target(&pr, &weights, KEYBOARD_WIDTH + 1, line), LanePress::Boundary(0));
+        assert_eq!(lane_press_target(&pr, &weights, KEYBOARD_WIDTH + 1, areas[1].y + 5), LanePress::Lane(1));
+        // the last area is the bottom lane
+        assert_eq!(lane_press_target(&pr, &weights, KEYBOARD_WIDTH + 1, areas[2].y + 5), LanePress::None);
+        // over the keyboard there is no boundary, but a stacked lane is still grabbed (its area starts at 0);
+        // the boundary line's y is already the next lane's top
+        assert_eq!(lane_press_target(&pr, &weights, KEYBOARD_WIDTH - 1, line), LanePress::Lane(1));
+        assert_eq!(lane_press_target(&pr, &weights, KEYBOARD_WIDTH - 1, areas[0].y + 1), LanePress::Lane(0));
+    }
+
+    // src/ui/PianoRollComponent.cpp mouseDrag(): the boundary line moves by the pointer's dy.
+    #[test]
+    fn drag_lane_boundary_moves_the_shared_line() {
+        let mut w = vec![1.0f32, 1.0, 1.0];
+        let before = stacked_lanes::heights(&w, 300, 0);
+        drag_lane_boundary(&mut w, 300, 0, 20);
+        let after = stacked_lanes::heights(&w, 300, 0);
+        assert!((after[0] - (before[0] + 20)).abs() <= 1);
+        assert!((after[1] - (before[1] - 20)).abs() <= 1);
+        assert_eq!(after[2], before[2]);
+        // an out-of-range line changes nothing
+        let saved = w.clone();
+        for k in [-1, 2, 99] {
+            drag_lane_boundary(&mut w, 300, k, 50);
+            assert_eq!(w, saved, "line {k}");
+        }
     }
 }

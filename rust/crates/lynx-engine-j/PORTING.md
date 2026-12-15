@@ -45,7 +45,10 @@ and `remote_notes.rs`. They are not a second port of different behaviour.
   `clipEnvelopes` list (`clipenv::usedOrder`), and `nextUid` / `arrangementUids` use the C++
   hex-uid form. The sampler's loop points keep their `-1` "none" and only load when both are
   present and ordered. A save writes `clipNotes190lq`; an older project without it puts its
-  audio clip channels on LYNX's earlier note law (`clipNoteLegacy`). Channel members use the
+  audio clip channels on LYNX's earlier note law (`clipNoteLegacy`). The root's `exportMarkers`
+  and tracker view settings and the mixer track's `cue` flag are written like the C++.
+  Channel MIDI key labels and the synth's C++ member shape (`adsr`, `filter`,
+  `stereoTremolo`, `vibratoCents`, `portaTime`, `fm` triple) round-trip. Channel members use the
   C++ names (`samplerSettings`, `synthSettings`). An automation keeps FL's clip LFO: its
   knobs, range, amplitude points and the raw FL point record while it still matches. Its
   saved uid and colour read back unchanged.
@@ -84,10 +87,12 @@ and `remote_notes.rs`. They are not a second port of different behaviour.
 
 ## Tests
 
-`cargo test -p lynx-engine-j` → 67 passing. Cases taken from the matching C++ tests:
+`cargo test -p lynx-engine-j` → 71 passing. Cases taken from the matching C++ tests:
 `RemoteProjectControlTests.cpp` (`patchSemantics` through JSON Patch; snapshot paging and hash
 fencing with a toy native codec; `exactDocuments`, `transactionValidation`, `audioClipNoteLaw190lq`,
-`noteCurvesDocuments` and `noteRepeatDocuments` through
+`documentFieldsOfNewProjects` (the 0.1.31 fields survive an edit and tracker rows stay read-only),
+`documentFieldAllowlist` (editable metadata/musical fields, read-only info fields, unreviewed
+members and MIDI key-label validation), `noteCurvesDocuments` and `noteRepeatDocuments` through
 `project_codec::NativeProjectDocument`),
 `RemoteInstrumentEditsTests.cpp` (`instrumentEdits` and its automation/pattern-event remap,
 `jsonNesting`, `jsonUtf8`, `authentication`), `RemotePatternEditsTests.cpp`
@@ -128,7 +133,15 @@ clip trailers and the sampler's loop points through the native codec; its
 `clip_writer_used_ladder` cover the clip grid and track-version envelopes, the saved-index
 note rows, every clamped clip trailer field, the modulator, track-lane, grid and video lists,
 the writer's used-field ladder, the Playlist track root rows (versions, locks, own clips,
-notes), and the arrangement's sections and chords.
+notes), and the arrangement's sections and chords. `groove_pool_reading_clamps_like_the_cpp`
+covers `groovePoolFromVar`: the 130 % amount ceiling, dropped zero/repeated ids, the base
+enum clamp, the four amount ranges, the length floor and the clamped, stable-sorted points.
+`document_io_policy_refuses_new_locations` covers `documentIoPolicy`: new recording output
+paths, data folders, asset paths (also from a nested Patcher channel), plugin loader IDs and
+foreign plugin locations are refused, while a fresh entity may reuse an existing asset. It
+drove the codec's `plugin.foreign` text (`foreignToText`/`foreignFromText` from
+`lynx-core-e`), `dataFolder`, mixer `recordTo` and the C++ Patcher node shape
+(`channel`-or-`effect`, no `generator` flag).
 
 There is no `lynx-app` dev-dependency: the exact-document tests use this crate's own
 `NativeProjectDocument`, so the package tests do not depend on another crate's codec being

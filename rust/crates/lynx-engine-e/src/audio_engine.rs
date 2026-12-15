@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 
 use lynx_core::song::markerplan::{JumpKind, MarkerPlan, make_marker_plan, marker_step};
 use lynx_core::song::pdc::DelayLine;
@@ -28,14 +28,16 @@ use lynx_core::song::{ChannelDef, EffectSlot, RecordSource, Song};
 use lynx_engine::audio_capture::{AudioCapture, INPUT};
 use lynx_engine::rack_render::{MixerGraph, apply_matrix, build_mixer_graph, mixer_matrix_stereo, pan_gains};
 use lynx_engine::recorder::{
-    AutomationWrite, NoteRecorder, RecordMode, RecordedEvent, RecordedValue, TakeQuantize, commit_automation_points,
+    AutomationWrite, LiveClock, NoteRecorder, RecordMode, RecordedEvent, RecordedValue, TakeQuantize, commit_automation_points,
     commit_event_points, commit_lane_points, commit_note_batch, punch_ranges as marker_punch_ranges,
     recorded_automation_destination, AutomationDestination, LayoutStyle,
+    live_tick_at,
 };
 use lynx_engine::take_recording::{
     self, Journal, LatencyPing, SampleFormat, TakeStream, WavTakeWriter, journal_text, place,
     repair_wav,
 };
+use lynx_engine_d::preview_player::{BROWSER_PREVIEW_SECONDS, browser_range};
 
 use crate::audio_device::{DeviceBackend, DeviceManager, RecordingLatency};
 use crate::input_drift::InputDrift;
@@ -276,6 +278,97 @@ struct AutomationTake {
     pending: Vec<RecordedValue>,
 }
 
+/// The keys held on inputs / the typing piano, per MIDI channel (`heldKeyCount` / `heldKeyBits`),
+/// plus the last key hit (`lastHitKey`, Edison's "Last hit"). Presses and releases are balanced
+/// counts that saturate at 255, and each channel keeps a 128-bit mask of the keys whose count is
+/// above zero. All fields are atomic: the audio and message threads share them.
+pub struct HeldKeys {
+    counts: [[AtomicU8; 128]; 16],
+    bits: [[AtomicU64; 2]; 16],
+    last_hit: AtomicI32,
+}
+
+impl Default for HeldKeys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeldKeys {
+    pub fn new() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU8::new(0))),
+            bits: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            last_hit: AtomicI32::new(60),
+        }
+    }
+
+    /// `markHeldKey`: a key or channel outside 0..=127 / 0..=15 is ignored. A press also becomes
+    /// the last hit. The count moves by one (a press stops at 255, a release stops at 0) and the
+    /// channel's mask bit follows whether the count is above zero.
+    pub fn mark(&self, midi_channel: i32, key: i32, on: bool) {
+        if !(0..=127).contains(&key) || !(0..=15).contains(&midi_channel) {
+            return;
+        }
+        let channel = midi_channel as usize;
+        let key = key as usize;
+        if on {
+            self.last_hit.store(key as i32, Ordering::Relaxed);
+        }
+        let count = &self.counts[channel][key];
+        let mut before = count.load(Ordering::Relaxed);
+        let after = loop {
+            let after = if on { before.saturating_add(1) } else { before.saturating_sub(1) };
+            match count.compare_exchange_weak(before, after, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break after,
+                Err(actual) => before = actual,
+            }
+        };
+        let bit = 1u64 << (key & 63);
+        if after > 0 {
+            self.bits[channel][key >> 6].fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.bits[channel][key >> 6].fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    /// `lastPlayedKey`.
+    pub fn last_hit_key(&self) -> i32 {
+        self.last_hit.load(Ordering::Relaxed)
+    }
+
+    /// `heldInputKeys`: every channel's mask merged, keys ascending.
+    pub fn held_keys(&self) -> Vec<i32> {
+        let mut all = [0u64; 2];
+        for channel in &self.bits {
+            for word in 0..2 {
+                all[word] |= channel[word].load(Ordering::Relaxed);
+            }
+        }
+        let mut keys = Vec::new();
+        for word in 0..2 {
+            for bit in 0..64 {
+                if (all[word] >> bit) & 1 != 0 {
+                    keys.push((word * 64 + bit) as i32);
+                }
+            }
+        }
+        keys
+    }
+
+    /// `heldInputKeyBits`: one channel's two mask words, zeros for an invalid channel.
+    pub fn bits(&self, midi_channel: i32) -> [u64; 2] {
+        if !(0..=15).contains(&midi_channel) {
+            return [0; 2];
+        }
+        let channel = midi_channel as usize;
+        [
+            self.bits[channel][0].load(Ordering::Relaxed),
+            self.bits[channel][1].load(Ordering::Relaxed),
+        ]
+    }
+}
+
 /// `AudioEngine`: see the module docs. Construct with [`AudioEngine::new`], open a device, publish
 /// a song (a default empty one is published), then drive [`AudioEngine::audio_callback`] from the
 /// device (the fake device in tests, a real driver in the app) and the recording/project methods
@@ -313,6 +406,7 @@ pub struct AudioEngine {
     drift_on: bool,
     marker_plan: MarkerPlan,
     marker_version: u32,
+    held_keys: HeldKeys,
     events: EventBuffer,
     project_path: String,
     block_frames: usize,
@@ -359,6 +453,7 @@ impl AudioEngine {
             drift_on: false,
             marker_plan: MarkerPlan::default(),
             marker_version: 0,
+            held_keys: HeldKeys::new(),
             events: EventBuffer::new(),
             project_path: String::new(),
             block_frames: 512,
@@ -1364,6 +1459,26 @@ impl AudioEngine {
             self.peaks.get(track as usize).copied().unwrap_or(0.0)
         }
     }
+
+    /// `markHeldKey`: see [`HeldKeys::mark`].
+    pub fn mark_held_key(&self, midi_channel: i32, key: i32, on: bool) {
+        self.held_keys.mark(midi_channel, key, on);
+    }
+
+    /// `lastPlayedKey`.
+    pub fn last_played_key(&self) -> i32 {
+        self.held_keys.last_hit_key()
+    }
+
+    /// `heldInputKeys`: every channel's held keys, ascending.
+    pub fn held_input_keys(&self) -> Vec<i32> {
+        self.held_keys.held_keys()
+    }
+
+    /// `heldInputKeyBits`: one channel's held-key mask.
+    pub fn held_input_key_bits(&self, midi_channel: i32) -> [u64; 2] {
+        self.held_keys.bits(midi_channel)
+    }
 }
 
 /// The result of a stopped take: its frames, placement and the parts put on the Playlist.
@@ -1414,6 +1529,79 @@ impl AudioEngine {
             return 0.0;
         }
         since_ms.clamp(0.0, block_duration_ms.max(0.0)) * ticks_per_ms
+    }
+
+    /// `recordTickFor`: where an event heard at `event_ms` belongs on the timeline. With a
+    /// stopped clock (or no callback since Play / the count-in started) it is the transport's own
+    /// position, minus the count-in left while not playing. Otherwise the live clock, moved back
+    /// by the Master's delay compensation when `compensate_played` is on (a note is recorded where
+    /// the song was heard). `heard_latency_ms` is the caller's `heardLatencyMs()`.
+    pub fn record_tick_for(
+        clock: &LiveClock,
+        event_ms: f64,
+        position_ticks: f64,
+        playing: bool,
+        count_in: f64,
+        compensate_played: bool,
+        heard_latency_ms: f64,
+    ) -> f64 {
+        if !clock.running {
+            return position_ticks - if playing { 0.0 } else { count_in };
+        }
+        live_tick_at(clock, event_ms, if compensate_played { heard_latency_ms } else { 0.0 })
+    }
+
+    /// `getPreviewInTimeProgress`: an in-time preview's progress 0..1 (0 while it
+    /// is prepared or waits for its beat), -1 when none plays. `position` is the
+    /// preview player's play position (-1 = nothing playing yet), `frames` the
+    /// played sample's length.
+    pub fn preview_in_time_progress(
+        pending: bool,
+        in_time: bool,
+        has_preview: bool,
+        position: f64,
+        handed_at_ms: f64,
+        now_ms: f64,
+        frames: usize,
+    ) -> f64 {
+        if pending {
+            return 0.0;
+        }
+        if !in_time || !has_preview {
+            return -1.0;
+        }
+        if position < 0.0 {
+            // (the audio thread takes the sample at its next block)
+            return if now_ms - handed_at_ms < 200.0 { 0.0 } else { -1.0 };
+        }
+        if frames > 1 {
+            (position / (frames - 1) as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// `setPreviewRange`: what the preview player is told for a Browser preview.
+    /// `None` = no preview player, do nothing. `Some((start, end, fade_out))`
+    /// is `setBrowserRange` (`end` 0 = to the file's end). A missing sample, or
+    /// a full preview from the file's start, clears the range.
+    pub fn preview_range_action(
+        has_preview: bool,
+        sample: Option<(i64, f64)>,
+        start_fraction: f64,
+        full: bool,
+    ) -> Option<(i64, i64, bool)> {
+        if !has_preview {
+            return None;
+        }
+        let Some((frames, sample_rate)) = sample else {
+            return Some((0, 0, false));
+        };
+        if full && start_fraction <= 0.0 {
+            return Some((0, 0, false));
+        }
+        let r = browser_range(frames, sample_rate, start_fraction, full, BROWSER_PREVIEW_SECONDS);
+        Some((r.start, if r.capped { r.end } else { 0 }, r.capped))
     }
 
     /// `shownTempo`: the Link session's tempo when Link is on and the session has one, else the song's.
@@ -1620,7 +1808,7 @@ fn leading_int(text: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioEngine, Song};
+    use super::{AudioEngine, HeldKeys, LiveClock, Song};
 
     fn approx(a: f32, b: f32) {
         assert!((a - b).abs() < 1.0e-6, "{a} != {b}");
@@ -1653,6 +1841,102 @@ mod tests {
             let g = AudioEngine::tapper_mute_gain(i as f64 / 20.0, 1.0);
             assert!((0.01..=1.0 + 1.0e-6).contains(&g), "{g}");
         }
+    }
+
+    #[test]
+    fn held_keys_press_and_release_balance_per_channel() {
+        let keys = HeldKeys::new();
+        assert_eq!(keys.last_hit_key(), 60); // the C++ default
+        keys.mark(0, 60, true);
+        assert_eq!(keys.bits(0), [1u64 << 60, 0]);
+        assert_eq!(keys.held_keys(), vec![60]);
+        assert_eq!(keys.last_hit_key(), 60);
+        // a second press keeps the key held, one release does not clear it
+        keys.mark(0, 60, true);
+        keys.mark(0, 60, false);
+        assert_eq!(keys.bits(0), [1u64 << 60, 0]);
+        // the balanced release clears the bit
+        keys.mark(0, 60, false);
+        assert_eq!(keys.bits(0), [0, 0]);
+        assert!(keys.held_keys().is_empty());
+        // a release with no press stays at zero
+        keys.mark(0, 60, false);
+        assert_eq!(keys.bits(0), [0, 0]);
+    }
+
+    #[test]
+    fn held_keys_span_both_mask_words() {
+        let keys = HeldKeys::new();
+        keys.mark(2, 63, true);
+        keys.mark(2, 64, true);
+        keys.mark(2, 127, true);
+        assert_eq!(keys.bits(2), [(1u64 << 63), 1 | (1u64 << 63)]);
+        assert_eq!(keys.held_keys(), vec![63, 64, 127]);
+        keys.mark(2, 64, false);
+        assert_eq!(keys.bits(2), [(1u64 << 63), 1u64 << 63]);
+    }
+
+    #[test]
+    fn held_keys_ignore_out_of_range_keys_and_channels() {
+        let keys = HeldKeys::new();
+        keys.mark(0, 72, true);
+        for channel in [-1, 16] {
+            keys.mark(channel, 61, true);
+            assert_eq!(keys.bits(channel), [0, 0]);
+        }
+        for key in [-1, 128] {
+            keys.mark(0, key, true);
+        }
+        assert_eq!(keys.bits(0), [0, 1u64 << 8]); // 72 is bit 8 of the second word
+        assert_eq!(keys.held_keys(), vec![72]);
+        assert_eq!(keys.last_hit_key(), 72); // an ignored press does not become the last hit
+    }
+
+    #[test]
+    fn held_key_count_saturates_at_255() {
+        let keys = HeldKeys::new();
+        for _ in 0..256 {
+            keys.mark(0, 40, true);
+        }
+        keys.mark(0, 40, false); // 255 presses were kept, so one release leaves it held
+        assert_eq!(keys.bits(0), [1u64 << 40, 0]);
+        for _ in 0..255 {
+            keys.mark(0, 40, false);
+        }
+        assert_eq!(keys.bits(0), [0, 0]);
+    }
+
+    #[test]
+    fn held_input_keys_merge_channels_in_key_order() {
+        let keys = HeldKeys::new();
+        keys.mark(1, 2, true);
+        keys.mark(0, 70, true);
+        keys.mark(1, 70, true);
+        assert_eq!(keys.held_keys(), vec![2, 70]); // merged, no duplicate, ascending
+        assert_eq!(keys.bits(0), [0, 1u64 << 6]); // 70 is bit 6 of the second word
+        assert_eq!(keys.bits(1), [1u64 << 2, 1u64 << 6]); // key 2 and key 70
+    }
+
+    #[test]
+    fn last_hit_is_the_newest_press_only() {
+        let keys = HeldKeys::new();
+        keys.mark(0, 72, true);
+        assert_eq!(keys.last_hit_key(), 72);
+        keys.mark(0, 72, false);
+        assert_eq!(keys.last_hit_key(), 72); // a release does not move it
+        keys.mark(5, 100, true);
+        assert_eq!(keys.last_hit_key(), 100);
+    }
+
+    #[test]
+    fn engine_exposes_the_held_keys() {
+        let engine = AudioEngine::default();
+        engine.mark_held_key(3, 61, true);
+        assert_eq!(engine.held_input_key_bits(3), [1u64 << 61, 0]);
+        assert!(engine.held_input_keys().contains(&61));
+        assert_eq!(engine.last_played_key(), 61);
+        engine.mark_held_key(3, 61, false);
+        assert_eq!(engine.held_input_key_bits(3), [0, 0]);
     }
 
     #[test]
@@ -1741,6 +2025,68 @@ mod tests {
         assert_eq!(AudioEngine::playhead_advance_ticks(true, true, 50.0, 10.0, 2.0), 20.0);
         assert_eq!(AudioEngine::playhead_advance_ticks(true, true, -5.0, 10.0, 2.0), 0.0);
         assert_eq!(AudioEngine::playhead_advance_ticks(true, true, 5.0, -10.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn record_tick_uses_the_transport_while_the_clock_is_stopped() {
+        let stopped = LiveClock { tick: 960.0, time_ms: 10_000.0, ticks_per_ms: 1.92, running: false };
+        // Playing: the transport's position, count-in ignored.
+        assert_eq!(AudioEngine::record_tick_for(&stopped, 10_005.0, 4800.0, true, 960.0, true, 16.0), 4800.0);
+        // Counting in (not playing): the position minus the count-in left.
+        assert_eq!(AudioEngine::record_tick_for(&stopped, 10_005.0, 4800.0, false, 960.0, true, 16.0), 3840.0);
+        // No count-in left: the position itself.
+        assert_eq!(AudioEngine::record_tick_for(&stopped, 10_005.0, 4800.0, false, 0.0, true, 16.0), 4800.0);
+    }
+
+    #[test]
+    fn record_tick_moves_a_running_event_back_by_the_heard_latency() {
+        let running = LiveClock { tick: 960.0, time_ms: 10_000.0, ticks_per_ms: 1.92, running: true };
+        // 5 ms after the stamp, no compensation: 960 + 5 * 1.92.
+        assert!((AudioEngine::record_tick_for(&running, 10_005.0, 0.0, true, 0.0, false, 16.0) - (960.0 + 9.6)).abs() < 1e-9);
+        // With the Master's compensation the event lands 16 ms earlier.
+        assert!((AudioEngine::record_tick_for(&running, 10_005.0, 0.0, true, 0.0, true, 16.0) - (960.0 - 11.0 * 1.92)).abs() < 1e-9);
+        // A stamp from another clock is clamped to a quarter second, as liveTickAt does.
+        assert!((AudioEngine::record_tick_for(&running, 20_000.0, 0.0, true, 0.0, false, 0.0) - (960.0 + 250.0 * 1.92)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn preview_in_time_progress_follows_the_timing_state() {
+        // being prepared: 0, whatever else
+        assert_eq!(AudioEngine::preview_in_time_progress(true, false, false, -1.0, 0.0, 0.0, 0), 0.0);
+        // no tempo or no player: -1
+        assert_eq!(AudioEngine::preview_in_time_progress(false, false, true, 10.0, 0.0, 0.0, 100), -1.0);
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, false, 10.0, 0.0, 0.0, 100), -1.0);
+        // handed over but not started: 0 for 200 ms (strict), then -1
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, -1.0, 1000.0, 1199.0, 100), 0.0);
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, -1.0, 1000.0, 1200.0, 100), -1.0);
+        // playing: the position over frames-1, clamped
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, 0.0, 0.0, 0.0, 100), 0.0);
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, 49.5, 0.0, 0.0, 100), 0.5);
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, 99.0, 0.0, 0.0, 100), 1.0);
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, 500.0, 0.0, 0.0, 100), 1.0);
+        // a one-frame sample has no progress
+        assert_eq!(AudioEngine::preview_in_time_progress(false, true, true, 0.5, 0.0, 0.0, 1), 0.0);
+    }
+
+    #[test]
+    fn preview_range_action_clears_or_sets_the_browser_range() {
+        // no preview player: nothing is called
+        assert_eq!(AudioEngine::preview_range_action(false, Some((1000, 44100.0)), 0.5, false), None);
+        // no sample: clear
+        assert_eq!(AudioEngine::preview_range_action(true, None, 0.5, false), Some((0, 0, false)));
+        // a full preview from the start: clear
+        assert_eq!(AudioEngine::preview_range_action(true, Some((1000, 44100.0)), 0.0, true), Some((0, 0, false)));
+        // a full preview from the middle: from there to the end (end 0, no fade)
+        assert_eq!(AudioEngine::preview_range_action(true, Some((1000, 44100.0)), 0.5, true), Some((500, 0, false)));
+        // a long file without full preview: 5 s from the start, with the fade
+        assert_eq!(AudioEngine::preview_range_action(true, Some((441000, 44100.0)), 0.0, false), Some((0, 220500, true)));
+        // a short file: the whole thing, no fade
+        assert_eq!(AudioEngine::preview_range_action(true, Some((1000, 44100.0)), 0.0, false), Some((0, 0, false)));
+        // the start fraction clamps to 0..1 and stays on a real frame
+        assert_eq!(AudioEngine::preview_range_action(true, Some((1000, 44100.0)), -1.0, true), Some((0, 0, false)));
+        assert_eq!(AudioEngine::preview_range_action(true, Some((1000, 44100.0)), 2.0, true), Some((999, 0, false)));
+        // no frames: the default range
+        assert_eq!(AudioEngine::preview_range_action(true, Some((0, 44100.0)), 0.5, false), Some((0, 0, false)));
     }
 
     #[test]

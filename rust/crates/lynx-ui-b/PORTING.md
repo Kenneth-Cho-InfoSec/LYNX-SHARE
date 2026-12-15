@@ -4,7 +4,7 @@ The C++ UI components this crate owns are about 64,000 lines together (with thei
 painting, window management and engine wiring. This crate ports their non-drawing decisions; the JUCE component and
 the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
 
-`cargo test -p lynx-ui-b` is green (198 tests).
+`cargo test -p lynx-ui-b` is green (219 tests).
 
 ## Ported
 
@@ -103,6 +103,9 @@ the final `juce::Graphics` calls stay the host behind `render::RenderHost`.
   file type rows) over `browser::view`'s parsers.
 - `browser::double_click` from `core/BrowserDoubleClick.h`: whether a double click on an audio file adds it (FL
   previews, Live/Clip-launch adds, the `browser.doubleClickAdds` extra). Test from `tests/Issues190seTests.inc`.
+- `browser::send` from `core/BrowserSend.h`: the "Send to selected channel or focused plugin" decision and FL's
+  5-second preview range, cap and 10 ms fade. Tests from `tests/Browser190izTests.inc` plus edge cases of the
+  C++ arithmetic (one-frame files, the exact 5 s boundary, zero rate / length, the fade's minimum).
 - `browser::component`: the navigation history (`note_location` / `walk_history`, 64 entries) and the row keys.
 - `playlist::RulerDrag`: the ruler's time-selection press / drag / release, following `lynx-platform`'s
   `ruler_gestures` (select, adjust an edge, move the selection).

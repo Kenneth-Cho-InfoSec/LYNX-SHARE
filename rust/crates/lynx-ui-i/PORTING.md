@@ -5,7 +5,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 `src/ui/PlaylistPoints190lw.inc`, `src/ui/PlaylistRange190pa.inc` and
 `src/ui/PlaylistStretch190st.inc`. The JUCE component and the final `juce::Graphics` calls stay with the host.
 
-`cargo test -p lynx-ui-i` is green (118 tests).
+`cargo test -p lynx-ui-i` is green (128 tests).
 
 ## Checked first, not duplicated
 
@@ -73,7 +73,8 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
   right now, so the warp laws (`beat_at`, `seconds_at`, `clip_tick_of_beat`, the minimum gaps, the grip
   lengths) are kept here with the same maths and should move back to it once it builds.
 - `drag`: the `Drag` kinds, the fade handle / fade tension, the warp marker drag (snapped, clamped by its
-  neighbours), the audio-slide seconds, the knife line, and the move / resize / trim / slip deltas.
+  neighbours), the audio-slide seconds, the knife line, the move / resize / trim / slip deltas, and the
+  fade hints (`tension_text`, `fade_length_text`).
 
 ### Range / point host-glue decisions (`PlaylistRange190pa.inc`, `PlaylistPoints190lw.inc`) - `src/range_state.rs`, `src/point_state.rs`
 - `range_state`: the pure mouse-down action (ignore / Ctrl+Alt draw / hit-range menu or move / Clip-launch plain
@@ -89,6 +90,14 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
   rectangle and what a closed loop does (select or zoom to the selection). Tests from
   `tests/Playlist189gTests.inc`.
 
+### Track header gestures (`src/core/TrackHeaderGestures.h`) - `src/track_header.rs`
+- The press's selection mode and clip pick, the range across the headers, the resize band and its
+  heights, grouping past the top, the two side strips, the band's targets (`band_targets`
+  copies a change to the other selected tracks, the current track when none is selected) and the
+  header clip box (`clips_on_tracks`: the tracks between the press and the mouse, folded tracks and
+  pattern blocks skipped).
+  Tests from `tests/Issues190ftTests.inc`.
+
 ### Linked track header layout (`src/core/TrackHeaderLayout.h`) - `src/track_header_layout.rs`
 - `Element` (Mute, Solo, record arm / input, Volume, Pan, I/O), its id and name, `Layout` (shown flags, the volume
   knob, the default, "hide=…;volume=knob" text and its parser, the current setting), `Body` / `body` (the fader, capped
@@ -97,6 +106,16 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 
 ### Playlist component decisions (`src/ui/PlaylistComponent.cpp`) - `src/playlist_component.rs`
 - `menu_tracks`: the track menu's track and the other selected tracks when it is one of them.
+- `ClipHitGeometry`, `ClipHit`, `clip_at`: the clip under the mouse (the last drawn one on the row's track) and its
+  left / right edge, the left edge only from 24 px of clip width and with "Allow resizing from left".
+- `clips_of_patterns`: the pattern clips of the chosen patterns, in Playlist order (Select by pattern).
+- `picker_drag_description` / `parse_picker_drag`: the Picker drag's text (`lynx-picker|kind|entries`) and its
+  reading (prefix, three parts, a known kind, one non-empty entry, JUCE's leading-integer parse).
+- `track_clip_use_count`: how many clips play a track clip, once per song, and only when the song has track clips.
+- `pattern_inserts` / `activity_step`: each pattern's mixer inserts (sorted, unique) and the activity strip's
+  brightness step (-9 / -18 / -30 dB, no audio full). The meter's decay stays host.
+- `describe_link_plan`: the link-tracks confirmation's text (each change kind, repeating tracks, 24 lines then
+  "...and N more", the undo note).
 - `ClipKey`, `clip_key`, `clip_keys_in_order`, `clip_keys`: the selection's content keys for `selkeep::remap`.
 - `CacheView`, `cache_view`, `CacheShift`, `CacheGeometry`, `cache_shift`: the cached picture's key (the pinned band's
   scroll and rows folded into y) and when it can be shifted (same zoom, track heights, track count, overlays and size;
@@ -144,6 +163,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
   when it is in view (Add one... / Add key marker), and the time selection's start first (FL FUN_01229d20 / FUN_0122bb80).
 - `time_around_selection`: the time selection spans the selected clips, or the view, and toggles off.
 - `move_time_selection`: the selection moves by its own length, not before the song's start (FL FUN_00e43ea0).
+- `split_at_playhead`: the clips crossing the tick (the selected ones, else all), cut there; the pieces are returned.
 - `marker_label` / `marker_tag_at`: the ruler tag's text (the signature fraction, the action's symbol or name, the key
   marker's note, `*`) and the tag hit test (the band, the later tag on top, the text's width). C++-derived tests; the
   transport / view application and drawing stay host.

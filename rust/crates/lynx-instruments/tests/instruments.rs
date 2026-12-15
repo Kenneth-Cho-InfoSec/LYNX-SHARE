@@ -802,6 +802,114 @@ fn sampler_clip_region_pitch_and_legacy_law() {
     assert!((freq_est(&l, 44100.0) - 440.0).abs() < 4.0, "{}", freq_est(&l, 44100.0));
 }
 
+#[test]
+fn sampler_clip_envelope_ramps_gain_and_pan() {
+    // C++ tests/ClipEnv190giTests.inc (clipenv190gi_render_follows_the_volume_envelope):
+    // rendered with / without the envelope = the envelope's gain at each sample
+    // (16-sample ramps between reads); a clip's pan lane moves the voice's pan.
+    let point = |tick: i64, value: f32| lynx_core::song::automation::AutomationPoint { tick, value, ..Default::default() };
+    let tps = 0.5;
+    let plain = {
+        let mut s = clip_inst(dc_sample(0.5, 48000), |_| {});
+        s.note_on(128, 1.0);
+        render_block(&mut s, 48000).0
+    };
+
+    let mut volume = ClipEnvelope::default();
+    volume.volume = vec![point(0, 1.0), point(24000, 0.4)];
+    let mut s = clip_inst(dc_sample(0.5, 48000), |_| {});
+    s.set_clip_envelopes(std::slice::from_ref(&volume), tps);
+    s.set_next_clip_envelope(0, 0.0);
+    s.note_on(128, 1.0);
+    let (l, r) = render_block(&mut s, 48000);
+    let (mut worst_gain, mut checked) = (0.0f32, 0);
+    for i in (1000..47000).step_by(997) {
+        if plain[i].abs() < 1.0e-3 {
+            continue;
+        }
+        let g = lynx_core::song::clipenv::gain_at(&volume, i as f64 * tps);
+        worst_gain = worst_gain.max((l[i] / plain[i] - g).abs()).max((r[i] / plain[i] - g).abs());
+        checked += 1;
+    }
+    assert!(checked > 40);
+    assert!(worst_gain < 0.002, "gain {worst_gain}");
+    // a quarter way (sample 12000 = tick 6000): v = 1 − 0.6 / 4 = 0.85 → (11^0.85 − 1) / 10
+    let i = 12000;
+    assert!((l[i] / plain[i] - (11.0f32.powf(0.85) - 1.0) / 10.0).abs() < 0.003);
+
+    let mut pan = ClipEnvelope::default();
+    pan.pan = vec![point(0, 0.5), point(24000, 1.0)];
+    let mut s = clip_inst(dc_sample(0.5, 48000), |_| {});
+    s.set_clip_envelopes(std::slice::from_ref(&pan), tps);
+    s.set_next_clip_envelope(0, 0.0);
+    s.note_on(128, 1.0);
+    let (l, r) = render_block(&mut s, 48000);
+    let mut worst_ratio = 0.0f32;
+    for i in (1000..47000).step_by(997) {
+        if l[i].abs() < 1.0e-4 || r[i].abs() < 1.0e-4 {
+            continue;
+        }
+        let (el, er) = lynx_instruments::voice::voice_pan(lynx_core::song::clipenv::pan_at(&pan, i as f64 * tps));
+        worst_ratio = worst_ratio.max((r[i] / l[i] - er / el).abs());
+    }
+    assert!(worst_ratio < 0.01, "pan {worst_ratio}");
+    assert!(r[24000] > l[24000] * 2.0, "{} vs {}", l[24000], r[24000]);
+
+    // a Sampler note (not a clip) ignores the next clip's envelope
+    let plain_note = {
+        let mut s = clip_inst(dc_sample(0.5, 48000), |_| {});
+        s.note_on(60, 1.0);
+        render_block(&mut s, 4800).0
+    };
+    let mut s = clip_inst(dc_sample(0.5, 48000), |_| {});
+    s.set_clip_envelopes(std::slice::from_ref(&volume), tps);
+    s.set_next_clip_envelope(0, 0.0);
+    s.note_on(60, 1.0);
+    assert_eq!(render_block(&mut s, 4800).0, plain_note);
+}
+
+#[test]
+fn sampler_clip_stretch_lane() {
+    // C++ Instruments.cpp noteOnAt (round 167l): a clip reads its file
+    // `stretch` times slower. FL's render of a 2 s clip: ×2 lasts 4 s at
+    // 220 Hz in Resample, 4 s at 440 Hz in a stretch mode (keep pitch).
+    let ramp = {
+        let mut s = SampleData::new();
+        s.sample_rate = 44100.0;
+        s.left = (0..44100).map(|i| i as f32 / 44100.0).collect();
+        Arc::new(s)
+    };
+    let run = |stretch: f32, keep: bool| -> Vec<f32> {
+        let mut s = clip_inst(ramp.clone(), |c| c.sampler.keep_pitch = keep);
+        s.set_next_clip_stretch(stretch);
+        s.note_on(128, 1.0);
+        render_block(&mut s, 44100).0
+    };
+    // Resample: ×2 reads half as fast (half the ramp after 1 s); ×0.5 twice
+    // as fast (twice the ramp after 0.5 s).
+    let plain = run(1.0, false);
+    let half = run(2.0, false);
+    let double = run(0.5, false);
+    assert!((half[44099] / plain[44099] - 0.5).abs() < 0.01, "{}", half[44099] / plain[44099]);
+    assert!((double[22049] / plain[22049] - 2.0).abs() < 0.02, "{}", double[22049] / plain[22049]);
+    // an invalid stretch is 1 (C++ setNextClipStretch)
+    assert_eq!(run(0.0, false), plain);
+
+    // stretch mode (keep pitch): ×2 still sounds 440 Hz, not 220
+    let sine = sine_sample(440.0, 44100.0, 1.0);
+    let pitch = |stretch: f32, keep: bool| -> f64 {
+        let mut s = clip_inst(sine.clone(), |c| c.sampler.keep_pitch = keep);
+        s.set_next_clip_stretch(stretch);
+        s.note_on(128, 1.0);
+        let (l, _) = render_block(&mut s, 30000);
+        freq_est(&l, 44100.0)
+    };
+    let resampled = pitch(2.0, false);
+    let shifted = pitch(2.0, true);
+    assert!((resampled - 220.0).abs() < 5.0, "{resampled}");
+    assert!((shifted / resampled - 2.0).abs() < 0.1, "{shifted} vs {resampled}");
+}
+
 fn sine220_sample() -> Arc<SampleData> {
     let mut s = SampleData::new();
     s.sample_rate = 48000.0;
@@ -852,6 +960,38 @@ fn sampler_porta_glides_from_previous_note() {
     // a Slide time under one tick never glides: the note starts at its pitch
     let (start, _, _) = run(0.0, false);
     assert!(start > 28, "{start}");
+}
+
+#[test]
+fn sampler_stretch_beats_sets_read_speed() {
+    // ported from tests/tests.cpp `cut_groups_stretch_and_envelope_import`
+    // (the resampling-stretch part): 1 s of sample stretched to 4 beats at
+    // 120 BPM lasts 2 s, so after 1 s half the ramp has been read.
+    let mut ramp = SampleData::new();
+    ramp.sample_rate = 48000.0;
+    ramp.left = (0..48000).map(|i| i as f32 / 48000.0).collect();
+    let mut inst = SamplerInstrument::new(Some(Arc::new(ramp)), false);
+    inst.prepare(48000.0);
+    let mut c = ChannelDef::default();
+    c.sampler.stretch_beats = 4.0;
+    inst.configure(&c, 120.0);
+    inst.note_on(60, 1.0);
+    let (mut l, mut r) = (vec![0.0; 48000], vec![0.0; 48000]);
+    inst.render(&mut l, &mut r, 48000, 1.0, 1.0);
+    assert!((l[47999] - 0.5).abs() < 0.01, "{}", l[47999]);
+
+    // FL's Resample: the key still transposes, like tape: an octave up
+    // reads twice as fast, so 24000 samples read the same half.
+    let mut ramp = SampleData::new();
+    ramp.sample_rate = 48000.0;
+    ramp.left = (0..48000).map(|i| i as f32 / 48000.0).collect();
+    let mut inst = SamplerInstrument::new(Some(Arc::new(ramp)), false);
+    inst.prepare(48000.0);
+    inst.configure(&c, 120.0);
+    inst.note_on(72, 1.0);
+    let (mut l, mut r) = (vec![0.0; 24000], vec![0.0; 24000]);
+    inst.render(&mut l, &mut r, 24000, 1.0, 1.0);
+    assert!((l[23999] - 0.5).abs() < 0.01, "{}", l[23999]);
 }
 
 #[test]
@@ -1073,6 +1213,40 @@ fn sampler190dh_declicking_modes() {
 }
 
 #[test]
+fn sampler_all_notes_off_fades_over_three_ms_whatever_the_release() {
+    // C++ (Instruments.cpp, allNotesOff): the voices are stolen, and a voice
+    // without a declick cut fades linearly with fadeStep = 1/(0.003·rate).
+    // The volume envelope is NOT released: a one-shot stops too, and a long
+    // release does not stretch the fade.
+    let data = Arc::new(SampleData {
+        sample_rate: 44100.0,
+        left: vec![0.5; 44100],
+        ..SampleData::new()
+    });
+    for (release, mode) in [(0.0f32, 0), (0.5, 0), (0.0, 5)] {
+        let mut sampler = SamplerInstrument::new(Some(data.clone()), false);
+        sampler.prepare(44100.0);
+        let mut def = ChannelDef::default();
+        def.instrument = InstrumentKind::Sampler;
+        def.sampler.release = release;
+        def.sampler.declick_mode = mode;
+        sampler.configure(&def, 120.0);
+        sampler.note_on(60, 1.0);
+        let mut l = vec![0.0f32; 500];
+        let mut r = vec![0.0f32; 500];
+        sampler.render(&mut l, &mut r, 500, 1.0, 1.0);
+        sampler.all_notes_off();
+        l.fill(0.0);
+        r.fill(0.0);
+        sampler.render(&mut l, &mut r, 2000, 1.0, 1.0);
+        let frames = l.iter().enumerate().filter(|(_, s)| s.abs() > 1.0e-6).map(|(i, _)| i as i32 + 1).max().unwrap_or(0);
+        // ceil(0.003 · 44100) = 133 audible frames
+        assert!((frames - 133).abs() <= 1, "release {release}, mode {mode}: {frames} frames");
+        assert!(sampler.idle(), "release {release}, mode {mode}: still playing");
+    }
+}
+
+#[test]
 fn issue309_sampler_plays_the_whole_sample_until_its_envelope_shapes_the_note() {
     let rate = 44100.0;
     let tone = {
@@ -1133,6 +1307,41 @@ fn issue309_sampler_plays_the_whole_sample_until_its_envelope_shapes_the_note() 
     c.sampler.release = 0.05;
     assert!(peak_after_short_note(&c, 0.08, 0.1) < 0.2);
     assert!(peak_after_short_note(&c, 0.17, 1.5) < 1.0e-4);
+}
+
+#[test]
+fn adsr_edge_cases() {
+    use lynx_instruments::voice::{Adsr, EnvStage};
+    // an attack with no decay still attacks (it used to jump to the sustain)
+    let mut e = Adsr::default();
+    e.start(0.01, 0.0, 0.5, 1000.0);
+    assert_eq!(e.stage, EnvStage::Attack);
+    let first = e.next();
+    assert!(first > 0.0 && first < 0.2, "{first}");
+    for _ in 0..20 {
+        e.next();
+    }
+    assert_eq!((e.stage, e.level), (EnvStage::Sustain, 0.5));
+    // no attack, no decay: the sustain at once
+    e.start(0.0, 0.0, 0.25, 1000.0);
+    assert_eq!((e.stage, e.level), (EnvStage::Sustain, 0.25));
+    // release from the current level, to Done
+    e.release(0.01, 1000.0);
+    for _ in 0..10 {
+        e.next();
+    }
+    assert_eq!((e.stage, e.level), (EnvStage::Done, 0.0));
+    assert!(!e.active());
+    // a zero release is ignored
+    e.start(0.0, 0.0, 1.0, 1000.0);
+    e.release(0.0, 1000.0);
+    assert_eq!(e.stage, EnvStage::Sustain);
+    // a zero attack with decay reaches the sustain
+    e.start(0.0, 0.01, 0.2, 1000.0);
+    for _ in 0..100 {
+        e.next();
+    }
+    assert_eq!((e.stage, e.level), (EnvStage::Sustain, 0.2));
 }
 
 #[test]

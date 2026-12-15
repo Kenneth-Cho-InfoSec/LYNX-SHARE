@@ -179,6 +179,93 @@ pub fn windows_park_decision(frames: &[usize], modules: &dyn ModuleTable, watche
     })
 }
 
+/// `formatFrames`: each described frame on its own numbered line, `?` when the description is empty.
+pub fn format_frame_lines(frames: &[usize], mut describe: impl FnMut(usize) -> String) -> String {
+    let mut text = String::new();
+    for (index, &address) in frames.iter().enumerate() {
+        let line = describe(address);
+        text.push_str(&format!("{index}: {}\n", if line.is_empty() { "?" } else { line.as_str() }));
+    }
+    text
+}
+
+/// What `firstChance` decided for one fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnwalkableAction {
+    /// Continue the search: not a fault to report.
+    Ignore,
+    /// Report this fault and terminate with its code.
+    ReportCurrent,
+    /// Windows' dispatch of an earlier fault faulted: report the remembered fault and terminate.
+    ReportPending,
+    /// Remember this fault (a plugin may handle it); report it if the dispatch faults later.
+    Remember,
+}
+
+/// The state `firstChance` keeps between faults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnwalkableFaults {
+    reported: bool,
+    busy_thread: Option<u32>,
+    pending_thread: Option<u32>,
+}
+
+impl UnwalkableFaults {
+    pub fn reported(&self) -> bool {
+        self.reported
+    }
+
+    pub fn pending_thread(&self) -> Option<u32> {
+        self.pending_thread
+    }
+
+    /// The first-chance decision for a processor fault on `thread`: a fault on a stack that does not walk is
+    /// either the app's crash or remembered; a fault inside Windows' own dispatch reports the earlier fault.
+    /// The Win32 filter's SEH frame, the handler call and `TerminateProcess` are the caller's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn first_chance(
+        &mut self,
+        thread: u32,
+        handler_installed: bool,
+        processor_fault: bool,
+        inside_dispatch: bool,
+        on_own_stack: bool,
+        walks_to_thread_start: bool,
+        fault_is_apps: bool,
+    ) -> UnwalkableAction {
+        if !handler_installed || !processor_fault || self.reported {
+            return UnwalkableAction::Ignore;
+        }
+        if self.busy_thread.is_some() {
+            // the hook's own fault, or another thread's fault while one is looked at
+            return UnwalkableAction::Ignore;
+        }
+        self.busy_thread = Some(thread);
+        let action = if inside_dispatch {
+            // no handler will ever run: the dispatch of this fault walks the same stack and faults again
+            self.reported = true;
+            if self.pending_thread == Some(thread) {
+                UnwalkableAction::ReportPending
+            } else {
+                UnwalkableAction::ReportCurrent
+            }
+        } else if on_own_stack && !walks_to_thread_start {
+            if fault_is_apps {
+                self.reported = true;
+                UnwalkableAction::ReportCurrent
+            } else {
+                // somebody else's (a plugin's module, generated code): remembered only
+                self.pending_thread = Some(thread);
+                UnwalkableAction::Remember
+            }
+        } else {
+            UnwalkableAction::Ignore
+        };
+        self.busy_thread = None;
+        action
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +360,53 @@ mod tests {
         // five system candidates and no app: not the app's
         let system_words = [SYSTEM, SYSTEM + 0x10, SYSTEM + 0x20, SYSTEM + 0x30, SYSTEM + 0x40];
         assert!(!fault_is_the_apps(SYSTEM, 0x100, high, &system_words, &m));
+    }
+
+    #[test]
+    fn frames_are_numbered_and_an_empty_description_is_a_question_mark() {
+        let text = format_frame_lines(&[0x100, 0x200, 0x300], |address| match address {
+            0x100 => "LYNX.exe+0x10".to_owned(),
+            0x300 => String::new(),
+            _ => "?".to_owned(),
+        });
+        assert_eq!(text, "0: LYNX.exe+0x10\n1: ?\n2: ?\n");
+        assert_eq!(format_frame_lines(&[], |_| String::new()), "");
+    }
+
+    #[test]
+    fn an_unwalkable_fault_is_reported_or_remembered_once() {
+        let mut s = UnwalkableFaults::default();
+        // not a processor fault, no handler, or not the app's stack: nothing
+        assert_eq!(s.first_chance(1, false, true, false, true, false, true), UnwalkableAction::Ignore);
+        assert_eq!(s.first_chance(1, true, false, false, true, false, true), UnwalkableAction::Ignore);
+        assert_eq!(s.first_chance(1, true, true, false, false, false, true), UnwalkableAction::Ignore);
+        assert_eq!(s.first_chance(1, true, true, false, true, true, true), UnwalkableAction::Ignore);
+        // a plugin's unwalkable fault is remembered, then reported when the dispatch faults
+        assert_eq!(s.first_chance(7, true, true, false, true, false, false), UnwalkableAction::Remember);
+        assert_eq!(s.pending_thread(), Some(7));
+        assert!(!s.reported());
+        assert_eq!(s.first_chance(7, true, true, true, false, false, false), UnwalkableAction::ReportPending);
+        assert!(s.reported());
+        // once reported, every later fault is ignored
+        assert_eq!(s.first_chance(8, true, true, false, true, false, true), UnwalkableAction::Ignore);
+    }
+
+    #[test]
+    fn the_apps_unwalkable_fault_is_reported_and_a_busy_hook_ignores_the_fault() {
+        let mut s = UnwalkableFaults::default();
+        assert_eq!(s.first_chance(1, true, true, false, true, false, true), UnwalkableAction::ReportCurrent);
+        assert!(s.reported());
+        // the dispatch of another thread's earlier fault reports it, not the current one
+        let mut s = UnwalkableFaults::default();
+        assert_eq!(s.first_chance(1, true, true, false, true, false, false), UnwalkableAction::Remember);
+        assert_eq!(s.first_chance(2, true, true, true, false, false, false), UnwalkableAction::ReportCurrent);
+        // a hook's own fault (its thread is busy) is not looked at, and the busy mark stays
+        let mut s = UnwalkableFaults::default();
+        s.busy_thread = Some(3);
+        assert_eq!(s.first_chance(3, true, true, false, true, false, true), UnwalkableAction::Ignore);
+        assert_eq!(s.busy_thread, Some(3));
+        assert_eq!(s.first_chance(4, true, true, false, true, false, true), UnwalkableAction::Ignore);
+        assert_eq!(s.busy_thread, Some(3));
     }
 
     #[test]

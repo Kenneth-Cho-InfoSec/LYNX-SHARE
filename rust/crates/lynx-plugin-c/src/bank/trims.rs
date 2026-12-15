@@ -45,4 +45,30 @@ mod tests {
         assert_eq!(trim_db("Morphine", "no such preset"), 0.0);
         assert_eq!(trim_db("NoSuchEngine", "Sine to Saw"), 0.0);
     }
+
+    #[test]
+    fn every_parsed_row_is_found_with_its_value() {
+        // The C++ scans the included table in order and returns the first match.
+        for (engine, preset, db) in rows() {
+            let expected = rows().iter().find(|(e, p, _)| e == engine && p == preset).unwrap().2;
+            assert_eq!(trim_db(engine, preset), expected, "{engine} / {preset}");
+            assert!(expected.is_finite());
+        }
+    }
+
+    #[test]
+    fn lookup_is_exact_and_case_sensitive() {
+        // strcmp: no case folding, no prefix match, no trimming of the query.
+        assert_eq!(trim_db("morphine", "Sine to Saw"), 0.0);
+        assert_eq!(trim_db("Morphine", "sine to saw"), 0.0);
+        assert_eq!(trim_db("Morphine ", "Sine to Saw"), 0.0);
+        assert_eq!(trim_db("Morphine", "Sine"), 0.0);
+    }
+
+    #[test]
+    fn the_cpp_sentinel_lookup_is_zero() {
+        // The table ends with { "", "", 0.0 }; a table row would win over it.
+        assert_eq!(trim_db("", ""), 0.0);
+        assert_eq!(trim_db("", "Sine to Saw"), 0.0);
+    }
 }

@@ -568,6 +568,72 @@ mod tests {
     }
 
     #[test]
+    fn mode_order_is_fls_and_unique() {
+        let mut modes = MODE_ORDER.to_vec();
+        modes.sort_unstable();
+        modes.dedup();
+        assert_eq!(modes.len(), 13);
+        for m in MODE_ORDER {
+            let items = mode_items(m, true);
+            assert_eq!(items.len(), 13);
+            assert_eq!(items.iter().filter(|i| i.ticked).count(), 1);
+            assert_eq!(items.iter().find(|i| i.ticked).unwrap().mode, m);
+        }
+        assert!(mode_items(i32::MAX, true).iter().all(|i| !i.ticked));
+        assert!(mode_items(flcurve::HOLD, false).iter().all(|i| !i.enabled));
+    }
+
+    #[test]
+    fn lane_placement_edges_and_bad_tracks() {
+        let mut s = Song::default();
+        let t = target(AutomationTargetKind::MixerVolume, 1);
+        // a negative track asks the target's channel / insert (here the first free track)
+        let lane = add_automation_lane(&mut s, t, -1, "Insert 1 - Volume", 0.5);
+        assert!(lane >= 0);
+        assert_eq!(s.playlist_tracks[0].lanes[0].automation, lane);
+        // a track outside the playlist's limit adds nothing
+        assert_eq!(add_automation_lane(&mut s, t, 9999, "x", 0.5), -1);
+        assert_eq!(s.automations.size(), 1);
+
+        // at the playback position the clip sits where the core places it
+        let mut s = Song::default();
+        let place = lynx_core::song::playlistops::autoclipplace::for_new_clip(&s, true, 480);
+        let i = add_automation_clip(&mut s, target(AutomationTargetKind::ChannelVolume, 0), "n", 0.6, true, 480);
+        assert_eq!(s.playlist[0].start, place.start);
+        assert_eq!(s.playlist[0].length, place.length);
+        assert_eq!(s.playlist[0].track, place.track);
+        assert_eq!(s.automations[i as usize].points[1].tick, place.length);
+    }
+
+    #[test]
+    fn value_texts_clamp_at_both_ends() {
+        let mut s = Song::default();
+        s.channels.resize(1, Default::default());
+        let p = Params;
+        let pitch = AutomationTarget { kind: AutomationTargetKind::ChannelParam, param: CHANNEL_PITCH_PARAM, ..Default::default() };
+        assert_eq!(target_value_text_at(&s, &p, &pitch, 2.0), target_value_text_at(&s, &p, &pitch, 1.0));
+        assert_eq!(target_value_text_at(&s, &p, &pitch, -1.0), target_value_text_at(&s, &p, &pitch, 0.0));
+    }
+
+    #[test]
+    fn target_descriptions_cover_the_adjust_offsets() {
+        use lynx_core::song::automation::leveladjust;
+        let mut s = Song::default();
+        s.channels.resize(1, Default::default());
+        s.channels[0].name = "Kick".into();
+        for (param, label) in [
+            (leveladjust::PAN, "Panning offset"),
+            (leveladjust::VOLUME, "Volume multiplier"),
+            (leveladjust::MOD_X, "Modulation X offset"),
+            (leveladjust::MOD_Y, "Modulation Y offset"),
+            (9999, "Modulation Y offset"), // the C++'s else branch
+        ] {
+            let t = AutomationTarget { kind: AutomationTargetKind::ChannelAdjust, index: 0, param, ..Default::default() };
+            assert_eq!(describe_target(&s, &t), format!("Kick - {label}"));
+        }
+    }
+
+    #[test]
     fn target_descriptions() {
         let mut s = Song::default();
         s.channels.resize(2, Default::default());

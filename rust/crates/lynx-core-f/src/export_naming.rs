@@ -423,6 +423,90 @@ mod tests {
         assert!(hz.is_some() && khz == hz.map(|i| i + 1));
     }
 
+    // ExportNaming.h `twoDigits` / `monthName` / `bpmText` / `khzText`: the branches the render
+    // tests do not reach (negative and wide numbers, out-of-range months, rounding and
+    // trailing-zero trimming, rates below 1 kHz and with three-digit fractions).
+    #[test]
+    fn number_and_text_helpers_match_cpp_edge_cases() {
+        assert_eq!((two_digits(-5).as_str(), two_digits(0).as_str(), two_digits(5).as_str()), ("00", "00", "05"));
+        assert_eq!((two_digits(10).as_str(), two_digits(123).as_str()), ("10", "123"));
+        assert_eq!((month_name(0).as_str(), month_name(13).as_str()), ("", ""));
+        assert_eq!((month_name(1).as_str(), month_name(12).as_str()), ("January", "December"));
+
+        assert_eq!(bpm_text(128.0), "128");
+        assert_eq!(bpm_text(0.5), "0.5"); // 50 hundredths, the trailing 0 trimmed
+        assert_eq!(bpm_text(128.1), "128.1"); // "128.10" -> "128.1"
+        assert_eq!(bpm_text(140.25), "140.25");
+        assert_eq!(bpm_text(99.999), "100"); // rounds up to the next whole BPM
+        assert_eq!(bpm_text(0.0), "0");
+
+        assert_eq!(khz_text(0), "0");
+        assert_eq!(khz_text(1), "0.001");
+        assert_eq!(khz_text(999), "0.999");
+        assert_eq!(khz_text(1000), "1");
+        assert_eq!(khz_text(1100), "1.1");
+        assert_eq!(khz_text(1005), "1.005");
+        assert_eq!(khz_text(44101), "44.101");
+    }
+
+    // ExportNaming.h `substitute`: the longest token after "$" wins, "$$" is "$", a lone "$"
+    // stays, an unknown token keeps its "$", and `keep` matches case-insensitively.
+    #[test]
+    fn substitute_longest_token_and_escapes_match_cpp() {
+        let c = context();
+        assert_eq!(substitute("$year2$year", &c, 1, &[]), "262026");
+        assert_eq!(substitute("$PROJECT", &c, 1, &[]), "MySong");
+        assert_eq!(substitute("$$$project", &c, 1, &[]), "$MySong");
+        assert_eq!(substitute("cost$", &c, 1, &[]), "cost$");
+        assert_eq!(substitute("$unknown$year", &c, 1, &[]), "$unknown2026");
+        assert_eq!(substitute("$5", &c, 1, &[]), "$5");
+        // keep: the token is left exactly as typed, case included; a different token is filled.
+        assert_eq!(substitute("$TRACK", &c, 1, &["$track"]), "$TRACK");
+        assert_eq!(substitute("$insert", &c, 1, &["$insert"]), "$insert");
+        assert_eq!(substitute("$track", &c, 1, &["$insert"]), "Master");
+    }
+
+    // ExportNaming.h `sanitise`: control characters are replaced, a reserved device name is
+    // checked on the part before the first dot, and a multibyte character is never cut.
+    #[test]
+    fn sanitise_controls_reserved_and_utf8_boundary_match_cpp() {
+        assert_eq!(sanitise("\t\n\r\u{1f}\u{7f}"), "_____");
+        assert_eq!(sanitise("COM1.wav"), "_COM1.wav");
+        assert_eq!(sanitise("lpt9"), "_lpt9");
+        assert_eq!(sanitise("nul."), "_nul"); // the trailing dot goes first
+        assert_eq!(sanitise(" . "), "Untitled");
+        // 178 'x' + 'é' is exactly 180 bytes: kept whole.
+        let exact = format!("{}\u{e9}", "x".repeat(178));
+        assert_eq!(exact.len(), 180);
+        assert_eq!(sanitise(&exact), exact);
+    }
+
+    // ExportNaming.h `hasStemWildcard`: a token that starts with "track" / "insert" counts, a
+    // "$" escaped by another "$" does not, and scanning resumes after a token.
+    #[test]
+    fn stem_wildcard_detection_matches_cpp() {
+        for text in ["$track", "$TRACK", "$trackX", "a$insert", "$project$track"] {
+            assert!(has_stem_wildcard(text), "{text}");
+        }
+        for text in ["$project", "$$track", "$$$track", "$trac", "$"] {
+            assert!(!has_stem_wildcard(text), "{text}");
+        }
+    }
+
+    // ExportNaming.h `resolve`: a blank template is the default, dots-only folders are dropped,
+    // "$take" is found case-insensitively in a folder too, and the search stops at 9999.
+    #[test]
+    fn resolve_blank_dots_take_case_and_cap_match_cpp() {
+        let mut c = context();
+        assert_eq!(resolve("   ", &c, false), "MySong");
+        assert_eq!(resolve("  /$project", &c, false), "MySong");
+        assert_eq!(resolve(".../$project", &c, false), "MySong");
+        assert_eq!(resolve("Take$TAKE/$project", &c, false), "Take1/MySong");
+        c.exists = Some(Box::new(|_: &str| true));
+        assert_eq!(resolve("$project_Take$take", &c, false), "MySong_Take9999");
+        assert_eq!(resolve("Take$take/$project", &c, false), "Take9999/MySong");
+    }
+
     // Port of tests/Issues190qbTests.inc (issue 215: folders in the export name).
     #[test]
     fn issues190qb_215_folders_in_the_export_name() {

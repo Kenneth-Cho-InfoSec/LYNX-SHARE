@@ -59,9 +59,13 @@ impl Adsr {
         if decay > 0.0 {
             self.decay_step = ((1.0 - self.sustain) as f64 / (decay as f64 * sample_rate)) as f32;
         } else {
-            self.level = self.sustain;
-            self.stage = EnvStage::Sustain;
             self.decay_step = 0.0;
+            // no decay time: an attack in progress still runs (next() jumps to
+            // the sustain when it ends); otherwise start at the sustain
+            if self.stage != EnvStage::Attack {
+                self.level = self.sustain;
+                self.stage = EnvStage::Sustain;
+            }
         }
     }
 
@@ -79,14 +83,24 @@ impl Adsr {
                 self.level += self.attack_step;
                 if self.level >= 1.0 {
                     self.level = 1.0;
-                    self.stage = EnvStage::Decay;
+                    if self.decay_step <= 0.0 {
+                        self.level = self.sustain;
+                        self.stage = EnvStage::Sustain;
+                    } else {
+                        self.stage = EnvStage::Decay;
+                    }
                 }
             }
             EnvStage::Decay => {
-                self.level -= self.decay_step;
-                if self.level <= self.sustain {
+                if self.decay_step <= 0.0 {
                     self.level = self.sustain;
                     self.stage = EnvStage::Sustain;
+                } else {
+                    self.level -= self.decay_step;
+                    if self.level <= self.sustain {
+                        self.level = self.sustain;
+                        self.stage = EnvStage::Sustain;
+                    }
                 }
             }
             EnvStage::Sustain => {}

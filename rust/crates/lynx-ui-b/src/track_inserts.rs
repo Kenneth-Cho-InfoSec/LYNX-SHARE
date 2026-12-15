@@ -100,4 +100,73 @@ mod tests {
         fx[1].row = MAX_EFFECT_SLOTS as i32 - 1;
         assert!(next_free_row(&fx) == 1);
     }
+
+    // itemCount / rowsThatFit / clampFirst at their bounds.
+    #[test]
+    fn row_metrics_edges() {
+        let max = MAX_EFFECT_SLOTS as i32;
+        assert_eq!(item_count(24), max);
+        assert_eq!(item_count(max), max); // no "add" row when full
+        assert_eq!(item_count(-1), 0); // the C++ arithmetic has no guard
+        assert_eq!(rows_that_fit(-13), 0);
+        assert_eq!(rows_that_fit(0), 0);
+        assert_eq!(rows_that_fit(12), 0);
+        assert_eq!(rows_that_fit(13), 1);
+        assert_eq!(rows_that_fit(26), 2);
+        assert_eq!(rows_that_fit(27), 2);
+        // never below 0, never past the last rows filling the column
+        assert_eq!(clamp_first(-5, 0, 0), 0);
+        assert_eq!(clamp_first(100, 3, 3), 1);
+        assert_eq!(clamp_first(100, 3, 10), 0); // more rows than items
+        assert_eq!(clamp_first(max, max, 1), max - 1);
+        assert_eq!(clamp_first(1, 1, 3), 0);
+    }
+
+    // itemAt's row window / add row, dropPosition's rounding and clamping.
+    #[test]
+    fn item_at_and_drop_edges() {
+        let max = MAX_EFFECT_SLOTS as i32;
+        assert_eq!(item_at(3, 0, 3, -1), -1);
+        assert_eq!(item_at(3, 0, 0, 0), -1);
+        assert_eq!(item_at(3, 0, 3, 13), 1); // the exact row boundary
+        assert_eq!(item_at(3, 0, 3, 26), 2);
+        assert_eq!(item_at(3, 0, 3, 38), 2);
+        assert_eq!(item_at(3, 0, 3, 39), -1); // past the rows
+        assert_eq!(item_at(3, 99, 3, 0), 1); // `first` is clamped first
+        assert_eq!(item_at(0, 0, 2, 0), ADD_ROW);
+        assert_eq!(item_at(0, 0, 2, 13), -1); // only one item, so no "add" at row 1
+        assert_eq!(item_at(max, 0, max, (max - 1) * ROW_HEIGHT), max - 1);
+        assert_eq!(item_at(max, 0, max, max * ROW_HEIGHT), -1); // full: no add row
+
+        assert_eq!(drop_position(3, 0, 4, -5), 0);
+        assert_eq!(drop_position(3, 0, 4, 6), 0); // the upper half stays on the row
+        assert_eq!(drop_position(3, 0, 4, 7), 1);
+        assert_eq!(drop_position(3, 0, 4, 19), 1);
+        assert_eq!(drop_position(3, 0, 4, 20), 2);
+        assert_eq!(drop_position(3, 0, 4, 200), 3);
+        assert_eq!(drop_position(0, 0, 4, 200), 0);
+        assert_eq!(drop_position(3, 1, 3, 2), 1);
+        assert_eq!(drop_position(3, 1, 3, 20), 3);
+    }
+
+    // nextFreeRow: empty, dense rows, a last slot at the end, a full insert.
+    #[test]
+    fn next_free_row_edges() {
+        let max = MAX_EFFECT_SLOTS as usize;
+        let empty: CowVector<EffectSlot> = CowVector::from_vec(Vec::new());
+        assert_eq!(next_free_row(&empty), 0);
+
+        // explicit rows out of order / overlapping are normalised by effectRows: 0 then 1
+        let mut fx = CowVector::from_vec(vec![EffectSlot::default(), EffectSlot::default()]);
+        fx[0].row = 0;
+        fx[1].row = 0;
+        assert_eq!(next_free_row(&fx), 2);
+
+        fx[1].row = MAX_EFFECT_SLOTS as i32 - 1;
+        assert_eq!(next_free_row(&fx), 1); // nothing after the last: the first free slot
+        let all = CowVector::from_vec(
+            (0..max).map(|r| EffectSlot { row: r as i32, ..Default::default() }).collect(),
+        );
+        assert_eq!(next_free_row(&all), 0); // full: the C++ fallback
+    }
 }

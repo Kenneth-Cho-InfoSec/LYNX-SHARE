@@ -340,6 +340,92 @@ fn apply_pat_token(f: &[String], p: &mut Pattern) -> Option<String> {
     Some(text)
 }
 
+/// The context of `key`: the edited channel and pattern, plus the C++ note describing it. Returns
+/// `None` when the key does not apply. The C++ `context`: `pat:` parts edit the pattern,
+/// `set:` / `hint:` / `rand:` parts edit the channel through the controls.
+pub fn context(
+    key: &str,
+    c: &ChannelDef,
+    controls: &[Control],
+    hints: &[Hint],
+    target: i32,
+    ctx: &mut ChannelDef,
+    p: &mut Pattern,
+) -> Option<String> {
+    *ctx = c.clone();
+    *p = crate::ctl_audit::pattern_for(c.instrument);
+    let mut text = String::new();
+    for part in split(key, '+') {
+        let f = split(&part, ':');
+        if f.is_empty() {
+            return None;
+        }
+        match f[0].as_str() {
+            "pat" => {
+                text += &apply_pat_token(&f, p)?;
+            }
+            "set" if f.len() >= 3 => {
+                let i = atoi(&f[1]);
+                if i < 0 || i >= controls.len() as i32 || i == target {
+                    return None;
+                }
+                let v = atof(&f[2]) as f32;
+                let k = &controls[i as usize];
+                if !k.set(ctx, v) {
+                    return None;
+                }
+                text += &format!("{} = {}", k.name, format_g6(v));
+            }
+            "hint" if f.len() >= 2 => {
+                let i = find_hint(hints, &f[1]);
+                if i < 0 {
+                    return None;
+                }
+                let h = &hints[i as usize];
+                for &(index, v) in &h.sets {
+                    for (j, k) in controls.iter().enumerate() {
+                        if k.index == index && j as i32 != target {
+                            k.set(ctx, v);
+                        }
+                    }
+                }
+                h.apply(ctx);
+                text += &h.note;
+            }
+            "rand" if f.len() >= 2 => {
+                let mut seed = rand_seed(atoi(&f[1]));
+                for (j, k) in controls.iter().enumerate() {
+                    // Transistor Bass's program row picks which program the others edit: keep it, draw no number.
+                    if c.instrument == InstrumentKind::Transistorbass
+                        && k.index >= TB_PROGRAM
+                        && k.index <= TB_PATCH
+                    {
+                        continue;
+                    }
+                    let lower = k.name.to_ascii_lowercase();
+                    let r = rand_next(&mut seed);
+                    if j as i32 == target
+                        || lower.contains("master")
+                        || lower == "volume"
+                        || lower == "output"
+                        || lower.contains("mute")
+                    {
+                        continue;
+                    }
+                    k.set(ctx, k.low + r * (k.high - k.low));
+                }
+                text += &format!("random setting {}", f[1]);
+            }
+            _ => return None,
+        }
+        text += ", ";
+    }
+    if text.len() >= 2 {
+        text.truncate(text.len() - 2);
+    }
+    Some(text)
+}
+
 /// The values a control is tried at from its current one: the far end, and the near end when the
 /// current value is inside.
 pub fn values_from(k: &Control, v: f32) -> Vec<f32> {

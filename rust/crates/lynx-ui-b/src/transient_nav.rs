@@ -197,4 +197,95 @@ mod tests {
         assert_eq!(frame_stops(vec![30, 10, 30], vec![0, 100]), vec![10, 30]);
         assert_eq!(frame_stops(vec![], vec![100, 0, 50]), vec![0, 50, 100]);
     }
+
+    // GrooveAudio.h contentBeat: the warp path only with keepPitch and two markers, and bpm clamped to 1.
+    #[test]
+    fn content_beat_edges() {
+        use lynx_core::song::values::WarpPoint;
+        let mut s = SamplerSettings::default();
+        assert_eq!(content_beat(&s, 2.0, 120.0), 4.0);
+        assert_eq!(content_beat(&s, 2.0, -5.0), 2.0 / 60.0); // bpm < 1 counts as 1
+        s.keep_pitch = true;
+        s.warp = vec![
+            WarpPoint { seconds: 0.0, beats: 0.0 },
+            WarpPoint { seconds: 1.0, beats: 2.0 },
+        ];
+        assert_eq!(content_beat(&s, 0.5, 120.0), 1.0); // warped: half a second is one beat
+        s.warp.truncate(1);
+        assert_eq!(content_beat(&s, 1.0, 60.0), 1.0); // one marker: the file at bpm
+    }
+
+    // clipStops' guards and its tick window (tick < 0 and tick >= length dropped), plus stretch.
+    #[test]
+    fn clip_stops_edges() {
+        let mut song = Song::default();
+        song.bpm = 120.0;
+        let mut ch = ChannelDef::default();
+        ch.instrument = InstrumentKind::AudioClip;
+        song.channels.push(ch);
+        let mut c = Clip::default();
+        c.kind = ClipKind::Audio;
+        c.channel = 0;
+        c.start = 100;
+        c.length = 10;
+        song.playlist.push(c.clone());
+        // ticks are seconds * 2 * PPQ at 120 bpm
+        let at = |tick: f64| tick / (2.0 * PPQ as f64);
+
+        assert_eq!(clip_stops(&song, &song.playlist[0], &[at(3.0), at(10.0), at(9.4)]), vec![103, 109]);
+        assert_eq!(clip_stops(&song, &song.playlist[0], &[at(-1.0)]), Vec::<i64>::new());
+        // an offset moves the window: the first attacks fall before the clip
+        song.playlist[0].offset = 5;
+        assert_eq!(clip_stops(&song, &song.playlist[0], &[at(3.0), at(9.0)]), vec![104]);
+        // stretch scales the tick, clamped to 0.01..100
+        song.playlist[0].offset = 0;
+        song.playlist[0].length = 10_000;
+        song.playlist[0].stretch = 2.0;
+        assert_eq!(clip_stops(&song, &song.playlist[0], &[at(3.0)]), vec![106]);
+        song.playlist[0].stretch = 0.0; // clamped to 0.01
+        assert_eq!(clip_stops(&song, &song.playlist[0], &[at(3.0)]), vec![100]);
+
+        // non-audio, missing channel, empty length, a reversed clip and a reversed sampler have none
+        let mut bad = song.playlist[0].clone();
+        bad.kind = ClipKind::Pattern;
+        assert!(clip_stops(&song, &bad, &[0.0]).is_empty());
+        bad = song.playlist[0].clone();
+        bad.channel = 9;
+        assert!(clip_stops(&song, &bad, &[0.0]).is_empty());
+        bad = song.playlist[0].clone();
+        bad.length = 0;
+        assert!(clip_stops(&song, &bad, &[0.0]).is_empty());
+        bad = song.playlist[0].clone();
+        bad.reversed = true;
+        assert!(clip_stops(&song, &bad, &[0.0]).is_empty());
+        song.channels[0].sampler.reverse = true;
+        assert!(clip_stops(&song, &song.playlist[0], &[0.0]).is_empty());
+    }
+
+    // step's duplicate / direction-0 rules, extend's no-stop cases and Range::empty.
+    #[test]
+    fn step_and_extend_edges() {
+        let s = [10, 20, 20, 30];
+        assert_eq!(step(&[], 0, 1), None);
+        assert_eq!(step(&s, 9, 1), Some(10));
+        assert_eq!(step(&s, 10, 1), Some(20));
+        assert_eq!(step(&s, 20, 1), Some(30)); // after every equal value
+        assert_eq!(step(&s, 30, 1), None);
+        assert_eq!(step(&s, 10, -1), None);
+        assert_eq!(step(&s, 11, -1), Some(10));
+        assert_eq!(step(&s, 20, -1), Some(10)); // before every equal value
+        assert_eq!(step(&s, 20, 0), Some(10)); // direction 0 goes back
+        assert_eq!(step(&s, 0, 0), None);
+
+        let none = Range::default();
+        assert_eq!(extend(none, 0, &[], 1), none);
+        assert_eq!(extend(Range { from: 5, to: 5 }, 30, &s, 1), Range { from: 5, to: 5 });
+        assert_eq!(extend(Range { from: 10, to: 20 }, 0, &s, 1), Range { from: 10, to: 30 });
+        assert_eq!(extend(Range { from: 10, to: 20 }, 0, &s, -1), Range { from: 10, to: 20 });
+        assert_eq!(extend(Range { from: 10, to: 20 }, 0, &s, 0), Range { from: 10, to: 20 });
+
+        assert!(Range { from: 5, to: 5 }.empty());
+        assert!(Range { from: 6, to: 5 }.empty());
+        assert!(!Range { from: 4, to: 5 }.empty());
+    }
 }

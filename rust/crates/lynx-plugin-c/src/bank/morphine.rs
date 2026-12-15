@@ -752,6 +752,86 @@ mod tests {
     }
 
     #[test]
+    fn partials_writes_only_the_nonzero_harmonics() {
+        // C++ array(): one mask byte per 8 harmonics, then a float for each set bit.
+        let frame = Frame { duration: 1, amp: list(vec![1.0, 0.0, 0.3, -1.0]), detune: Some(list(vec![0.0, 0.5])) };
+        let b = partials(&frame, 1.0);
+        assert_eq!(&b[0..4], b"0PBM"); // tag "MBP0", pushed reversed
+        assert_eq!(b.len(), 4 + (16 + 2 * 4) + 16 + (16 + 4));
+        // amplitudes: h1 and h3 set, the negative h4 is clamped to 0
+        assert_eq!(b[4], 0b0000_0101);
+        assert_eq!(f32::from_le_bytes(b[5..9].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(b[9..13].try_into().unwrap()), (0.3f64).cbrt() as f32);
+        assert_eq!(b[13], 0); // no h9..h16
+        // pan: all zero, so 16 mask bytes and no floats
+        assert!(b[28..44].iter().all(|&x| x == 0));
+        // detune: 0 at h1, 0.5 at h2, 0 after
+        assert_eq!(b[44], 0b0000_0010);
+        assert_eq!(f32::from_le_bytes(b[45..49].try_into().unwrap()), 0.5);
+    }
+
+    #[test]
+    fn state_params_ignores_trailing_bytes() {
+        // The C++ reader never requires the cursor to reach the end.
+        let state = Morphine::default().state("Trailing");
+        let a = state_params(&state).unwrap();
+        let mut extended = state.clone();
+        extended.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(state_params(&extended), Some(a));
+    }
+
+    #[test]
+    fn state_params_rejects_a_broken_tree() {
+        let state = Morphine::default().state("Broken");
+        assert!(state_params(&state).is_some());
+
+        let mut bad = state.clone();
+        bad[4..8].copy_from_slice(&(-1i32).to_le_bytes()); // negative tree size
+        assert!(state_params(&bad).is_none());
+
+        let mut bad = state.clone();
+        bad[8..12].copy_from_slice(b"xxxx"); // not Mor0
+        assert!(state_params(&bad).is_none());
+
+        let mut bad = state.clone();
+        bad[12..16].copy_from_slice(b"xxxx"); // not MPR0
+        assert!(state_params(&bad).is_none());
+
+        let mut bad = state.clone();
+        bad.truncate(state.len() - 1500); // tree size now points past the end
+        assert!(state_params(&bad).is_none());
+
+        // walk the sized chunks to the A marker and corrupt it
+        let mut at = 8;
+        at += 8; // Mor0, MPR0
+        for _ in 0..6 {
+            let n = i32::from_le_bytes(state[at..at + 4].try_into().unwrap());
+            at += 4 + n as usize;
+        }
+        assert_eq!(i32::from_le_bytes(state[at..at + 4].try_into().unwrap()), 0x5c4);
+        let mut bad = state.clone();
+        bad[at..at + 4].copy_from_slice(&0i32.to_le_bytes());
+        assert!(state_params(&bad).is_none());
+    }
+
+    #[test]
+    fn the_state_is_framed_and_the_text_fields_keep_a_terminator() {
+        let state = Morphine::default().state("Framed");
+        assert_eq!(&state[0..4], b"SSLF");
+        let tree = i32::from_le_bytes(state[4..8].try_into().unwrap());
+        assert_eq!(tree as usize, state.len() - 8);
+        assert_eq!(&state[8..12], b"0roM");
+        assert_eq!(&state[12..16], b"0RPM");
+
+        // C++ text(): write at most size - 1 bytes, then NUL padding.
+        let mut dst = Vec::new();
+        write_text(&mut dst, "abcdef", 4);
+        assert_eq!(dst, b"abc\0");
+        write_text(&mut dst, "xy", 8);
+        assert_eq!(&dst[4..], b"xy\0\0\0\0\0\0");
+    }
+
+    #[test]
     fn the_registry_takes_the_bank() {
         register();
         assert!(lynx_platform::lynx_banks::has_bank(InstrumentKind::Morphine));

@@ -1,7 +1,8 @@
 //! FLAC decoding for MediaPack: a spec-compliant decoder for native FLAC
 //! streams (frame headers, constant/verbatim/fixed/LPC subframes, Rice
 //! residuals, stereo decorrelation, wasted bits, CRC-8/CRC-16 and the
-//! STREAMINFO MD5).
+//! STREAMINFO MD5), plus Ogg-encapsulated FLAC (RFC 5334: the mapping header
+//! is unwrapped to the native stream first).
 //!
 //! `dr_flac.h` is vendored under `third_party/ysfx/thirdparty/dr_libs` but no
 //! Rust FLAC crate is available in the workspace; this module is written from
@@ -27,8 +28,92 @@ pub struct Decoded {
     pub data: Vec<Vec<f32>>,
 }
 
+/// The packets of the first logical stream of an Ogg file, up to `max`
+/// (0: all), stopping at its end-of-stream page. Other serials are ignored.
+fn ogg_packets(data: &[u8], max: usize) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    let mut serial: Option<u32> = None;
+    let mut eos = false;
+    while !eos && (max == 0 || out.len() < max) {
+        if pos + 27 > data.len() || &data[pos..pos + 4] != b"OggS" || data[pos + 4] != 0 {
+            break;
+        }
+        let header_type = data[pos + 5];
+        let page_serial = u32::from_le_bytes([data[pos + 14], data[pos + 15], data[pos + 16], data[pos + 17]]);
+        let segments = data[pos + 26] as usize;
+        if pos + 27 + segments > data.len() {
+            break;
+        }
+        let laces = &data[pos + 27..pos + 27 + segments];
+        let payload_start = pos + 27 + segments;
+        let payload_len: usize = laces.iter().map(|&l| l as usize).sum();
+        if payload_start + payload_len > data.len() {
+            break;
+        }
+        let payload = &data[payload_start..payload_start + payload_len];
+        pos = payload_start + payload_len;
+        if serial.is_none() {
+            serial = Some(page_serial);
+        }
+        if serial != Some(page_serial) {
+            continue; // a multiplexed stream: not this one
+        }
+        let mut off = 0usize;
+        for &lace in laces {
+            pending.extend_from_slice(&payload[off..off + lace as usize]);
+            off += lace as usize;
+            if lace < 255 {
+                out.push(std::mem::take(&mut pending));
+                if max != 0 && out.len() >= max {
+                    break;
+                }
+            }
+        }
+        if header_type & 4 != 0 {
+            eos = true;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// The FLAC mapping header's first packet: 0x7F "FLAC", version 1.0, the
+/// number of header packets, then the native stream.
+fn is_ogg_flac_first_packet(p: &[u8]) -> bool {
+    p.len() >= 9 && &p[..5] == b"\x7fFLAC" && p[5] == 1
+}
+
+/// Unwraps an Ogg-encapsulated FLAC stream (RFC 5334) into a native FLAC
+/// stream: the mapping header's "fLaC" + STREAMINFO, the other header packets,
+/// then the audio packets.
+fn ogg_flac_to_native(data: &[u8]) -> Option<Vec<u8>> {
+    let packets = ogg_packets(data, 0)?;
+    let first = &packets[0];
+    if !is_ogg_flac_first_packet(first) || &first[9..13.min(first.len())] != b"fLaC" {
+        return None;
+    }
+    let headers = u16::from_be_bytes([first[7], first[8]]) as usize;
+    if packets.len() < 1 + headers {
+        return None;
+    }
+    let mut out = first[9..].to_vec();
+    for p in &packets[1..1 + headers] {
+        out.extend_from_slice(p);
+    }
+    for p in &packets[1 + headers..] {
+        out.extend_from_slice(p);
+    }
+    Some(out)
+}
+
 pub fn looks_like_flac(data: &[u8]) -> bool {
-    data.len() >= 4 && &data[..4] == b"fLaC"
+    if data.len() >= 4 && &data[..4] == b"fLaC" {
+        return true;
+    }
+    data.len() >= 4
+        && &data[..4] == b"OggS"
+        && ogg_packets(data, 1).is_some_and(|p| is_ogg_flac_first_packet(&p[0]))
 }
 
 struct StreamInfo {
@@ -574,8 +659,7 @@ fn decode_frame(
         4 => 16,
         5 => 20,
         6 => 24,
-        7 => 32,
-        _ => return None,
+        _ => return None, // 3 and 7 are reserved
     };
     if !(4..=32).contains(&bits) {
         return None;
@@ -650,6 +734,14 @@ fn decode_frame(
 /// Decodes a complete native FLAC stream, checking frame CRCs and the
 /// STREAMINFO MD5.
 pub fn decode(data: &[u8]) -> Option<Audio> {
+    // Ogg-encapsulated FLAC: unwrap to the native stream first.
+    let ogg;
+    let data = if data.len() >= 4 && &data[..4] == b"OggS" {
+        ogg = ogg_flac_to_native(data)?;
+        ogg.as_slice()
+    } else {
+        data
+    };
     let (info, mut pos) = read_metadata(data)?;
     let frame_capacity = (info.max_block_size as usize).max(info.min_block_size as usize).max(1);
     let mut frame_buf: Vec<Vec<i64>> = (0..info.channels)
@@ -806,6 +898,582 @@ mod tests {
                 assert_eq!(hash_i32(&a.samples[ch]), *expected, "{} channel {}", c.name, ch);
             }
         }
+    }
+
+    // MSB-first bit writer for hand-built subframes.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            BitWriter { bytes: Vec::new(), bit: 0 }
+        }
+        fn put(&mut self, value: u64, n: usize) {
+            for i in (0..n).rev() {
+                if self.bit == 0 {
+                    self.bytes.push(0);
+                }
+                if (value >> i) & 1 != 0 {
+                    let last = self.bytes.len() - 1;
+                    self.bytes[last] |= 0x80 >> self.bit;
+                }
+                self.bit = (self.bit + 1) % 8;
+            }
+        }
+        fn unary(&mut self, q: u32) {
+            self.put(0, q as usize);
+            self.put(1, 1);
+        }
+        fn signed(&mut self, v: i64, n: usize) {
+            let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            self.put(v as u64 & mask, n);
+        }
+        fn into_bytes(self) -> Vec<u8> {
+            self.bytes
+        }
+    }
+
+    // One FLAC frame of constant subframes: header (with CRC-8), subframes, pad, CRC-16.
+    // `stored` is per channel; the side channel of assignments 8/9/10 is one bit wider.
+    fn constant_frame(
+        assignment: u8,
+        block_code: u8,
+        rate_code: u8,
+        block: usize,
+        stored: &[i64],
+        bits: u32,
+        size_code: u8,
+    ) -> Vec<u8> {
+        let mut h = BitWriter::new();
+        h.put(0x3FFE, 14); // sync
+        h.put(0, 1); // reserved
+        h.put(0, 1); // fixed block size (frame number)
+        h.put(block_code as u64, 4);
+        h.put(rate_code as u64, 4);
+        h.put(assignment as u64, 4);
+        h.put(size_code as u64, 3);
+        h.put(0, 1); // reserved
+        h.put(7, 8); // frame number 7
+        if block_code == 6 {
+            h.put(block as u64 - 1, 8);
+        } else if block_code == 7 {
+            h.put(block as u64 - 1, 16);
+        }
+        if rate_code == 12 {
+            h.put(44, 8);
+        } else if rate_code == 13 {
+            h.put(44100, 16);
+        } else if rate_code == 14 {
+            h.put(4410, 16);
+        }
+        let header = h.into_bytes();
+        let c8 = crc8(&header);
+
+        let mut w = BitWriter::new();
+        for b in header {
+            w.put(b as u64, 8);
+        }
+        w.put(c8 as u64, 8);
+        for (ch, &v) in stored.iter().enumerate() {
+            w.put(0, 1); // zero padding
+            w.put(0, 6); // constant subframe
+            w.put(0, 1); // no wasted bits
+            let side = assignment >= 8
+                && ((assignment == 8 && ch == 1)
+                    || (assignment == 9 && ch == 0)
+                    || (assignment == 10 && ch == 1));
+            w.signed(v, if side { bits as usize + 1 } else { bits as usize });
+        }
+        while w.bit != 0 {
+            w.put(0, 1);
+        }
+        let mut out = w.into_bytes();
+        let c16 = crc16(&out);
+        out.extend_from_slice(&c16.to_be_bytes());
+        out
+    }
+
+    fn size_code(bits: u32) -> u8 {
+        match bits {
+            8 => 1,
+            12 => 2,
+            16 => 4,
+            20 => 5,
+            24 => 6,
+            32 => 0, // 32-bit frames carry no size code: it comes from STREAMINFO
+            _ => panic!("no size code"),
+        }
+    }
+
+    // A complete native FLAC stream: STREAMINFO (last, no MD5) + one constant frame.
+    fn flac_stream(channels: usize, bits: u32, block: usize) -> Vec<u8> {
+        let frame = constant_frame(
+            (channels - 1) as u8,
+            1, // block code 1: 192 samples
+            0, // rate from STREAMINFO
+            block,
+            &[-3i64; 8][..channels],
+            bits,
+            size_code(bits),
+        );
+        let mut si = [0u8; 34];
+        si[0..2].copy_from_slice(&(block as u16).to_be_bytes());
+        si[2..4].copy_from_slice(&(block as u16).to_be_bytes());
+        let rate = 44100u32;
+        si[10] = (rate >> 12) as u8;
+        si[11] = (rate >> 4) as u8;
+        si[12] = ((rate & 0xF) as u8) << 4
+            | ((channels as u8 - 1) << 1)
+            | (((bits - 1) >> 4) as u8);
+        si[13] = (((bits - 1) & 0xF) as u8) << 4 | ((block as u64 >> 32) as u8 & 0xF);
+        si[14..18].copy_from_slice(&(block as u32).to_be_bytes());
+        let mut out = b"fLaC".to_vec();
+        out.extend_from_slice(&[0x80, 0, 0, 34]);
+        out.extend_from_slice(&si);
+        out.extend_from_slice(&frame);
+        out
+    }
+
+    fn info(channels: usize) -> StreamInfo {
+        StreamInfo {
+            min_block_size: 16,
+            max_block_size: 4096,
+            sample_rate: 44100,
+            channels,
+            bits_per_sample: 16,
+            total_samples: 0,
+            md5: [0u8; 16],
+        }
+    }
+
+    fn subframe(bits: &[u8], block: usize, bps: u32) -> Option<Vec<i64>> {
+        let mut br = BitReader::new(bits);
+        let mut out = vec![0i64; block];
+        decode_subframe(&mut br, block, bps, &mut out).map(|()| out)
+    }
+
+    #[test]
+    fn subframe_types_and_wasted_bits_match_dr_flac() {
+        // constant, no wasted bits: value −3 at 8 bits
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(0, 6);
+        w.put(0, 1);
+        w.signed(-3, 8);
+        assert_eq!(subframe(&w.bytes, 4, 8), Some(vec![-3; 4]));
+
+        // constant with 2 wasted bits: value −3 at 6 bits, restored as −12
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(0, 6);
+        w.put(1, 1);
+        w.unary(1); // wasted = unary + 1 = 2
+        w.signed(-3, 6);
+        assert_eq!(subframe(&w.bytes, 3, 8), Some(vec![-12; 3]));
+
+        // verbatim
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(1, 6);
+        w.put(0, 1);
+        for v in [1i64, -2, 3, -4] {
+            w.signed(v, 8);
+        }
+        assert_eq!(subframe(&w.bytes, 4, 8), Some(vec![1, -2, 3, -4]));
+
+        // fixed order 0: the residual is the signal (Rice parameter 0)
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(8, 6);
+        w.put(0, 1);
+        w.put(0, 2); // residual method 0
+        w.put(0, 4); // partition order 0
+        w.put(0, 4); // Rice parameter 0
+        for q in [0u32, 2, 1, 4] {
+            w.unary(q);
+        }
+        assert_eq!(subframe(&w.bytes, 4, 8), Some(vec![0, 1, -1, 2]));
+
+        // fixed order 1: one warm-up sample, then the first-order difference
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(9, 6);
+        w.put(0, 1);
+        w.signed(10, 8);
+        w.put(0, 2);
+        w.put(0, 4);
+        w.put(0, 4);
+        for q in [0u32, 2, 1] {
+            w.unary(q);
+        }
+        assert_eq!(subframe(&w.bytes, 4, 8), Some(vec![10, 10, 11, 10]));
+
+        // LPC order 1: precision 4, shift 1, coefficient 2
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(32, 6);
+        w.put(0, 1);
+        w.signed(5, 8);
+        w.put(3, 4); // precision − 1
+        w.signed(1, 5); // shift
+        w.signed(2, 4); // coefficient
+        w.put(0, 2);
+        w.put(0, 4);
+        w.put(0, 4);
+        for q in [0u32, 2, 1] {
+            w.unary(q);
+        }
+        assert_eq!(subframe(&w.bytes, 4, 8), Some(vec![5, 5, 6, 5]));
+
+        // refusals: padding bit, wasted >= bps, reserved kind, method 2,
+        // LPC precision 15 and a negative shift
+        let mut w = BitWriter::new();
+        w.put(1, 1);
+        assert_eq!(subframe(&w.bytes, 1, 8), None);
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(0, 6);
+        w.put(1, 1);
+        w.unary(3); // wasted 4 == bps
+        assert_eq!(subframe(&w.bytes, 1, 4), None);
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(2, 6);
+        w.put(0, 1);
+        assert_eq!(subframe(&w.bytes, 1, 8), None);
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(8, 6);
+        w.put(0, 1);
+        w.put(2, 2); // method 2
+        assert_eq!(subframe(&w.bytes, 1, 8), None);
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(32, 6);
+        w.put(0, 1);
+        w.signed(5, 8);
+        w.put(15, 4); // precision 16: the reserved value
+        assert_eq!(subframe(&w.bytes, 2, 8), None);
+        let mut w = BitWriter::new();
+        w.put(0, 1);
+        w.put(32, 6);
+        w.put(0, 1);
+        w.signed(5, 8);
+        w.put(0, 4);
+        w.signed(-1, 5); // negative shift
+        assert_eq!(subframe(&w.bytes, 2, 8), None);
+    }
+
+    #[test]
+    fn frame_header_codes_and_channel_assignments_match_dr_flac() {
+        // (assignment, block code, rate code, block, stored channels, decoded left/right)
+        let cases: &[(u8, u8, u8, usize, &[i64], &[i64], &[i64])] = &[
+            (0, 1, 0, 192, &[123], &[123], &[]),
+            (1, 2, 9, 576, &[100, 70], &[100], &[70]),
+            (8, 6, 13, 16, &[100, 30], &[100], &[70]),  // left + side
+            (9, 7, 14, 300, &[30, 70], &[100], &[70]),  // side + right
+            (10, 8, 12, 256, &[85, 30], &[100], &[70]), // mid + side
+        ];
+        for &(assignment, block_code, rate_code, block, stored, left, right) in cases {
+            let frame = constant_frame(assignment, block_code, rate_code, block, stored, 16, 4);
+            let info = info(if assignment < 8 { assignment as usize + 1 } else { 2 });
+            let mut channels: Vec<Vec<i64>> = (0..info.channels).map(|_| vec![0i64; block]).collect();
+            let (used, decoded_block) =
+                decode_frame(&frame, 0, &info, &mut channels).unwrap_or_else(|| panic!("assignment {assignment}"));
+            assert_eq!((used, decoded_block), (frame.len(), block), "assignment {assignment}");
+            assert_eq!(channels[0].len(), block);
+            assert!(channels[0].iter().all(|&v| v == left[0]), "assignment {assignment} left");
+            if info.channels > 1 {
+                assert!(channels[1].iter().all(|&v| v == right[0]), "assignment {assignment} right");
+            }
+        }
+
+        // sample size codes 3 and 7 are reserved (dr_flac refuses them)
+        for size_code in [3u8, 7] {
+            let frame = constant_frame(1, 1, 0, 192, &[100, 70], 32, size_code);
+            let mut channels = vec![vec![0i64; 192], vec![0i64; 192]];
+            assert!(decode_frame(&frame, 0, &info(2), &mut channels).is_none(), "size code {size_code}");
+        }
+    }
+
+    #[test]
+    fn bit_depths_and_eight_channels_match_dr_flac() {
+        // dr_flac decodes every FLAC bit depth and up to 8 channels: 8/12/16/20/24/32 bits, 1/2/8 channels
+        for bits in [8u32, 12, 16, 20, 24, 32] {
+            for channels in [1usize, 2, 8] {
+                let stream = flac_stream(channels, bits, 192);
+                let d = decode(&stream).unwrap_or_else(|| panic!("bits {bits} channels {channels}"));
+                assert_eq!(d.bits_per_sample, bits);
+                assert_eq!(d.channels, channels);
+                assert_eq!(d.sample_rate, 44100);
+                assert!(d.samples.iter().all(|ch| ch.iter().all(|&v| v == -3)), "bits {bits} channels {channels}");
+            }
+        }
+        // a frame whose channel count disagrees with STREAMINFO is refused
+        // (CRCs recomputed so only the mismatch can refuse it)
+        let mut bad = flac_stream(2, 16, 192);
+        {
+            let frame = &mut bad[42..];
+            frame[3] = 7 << 4 | 4 << 1; // 8 independent channels
+            frame[5] = crc8(&frame[..5]);
+            let n = frame.len();
+            let c = crc16(&frame[..n - 2]);
+            frame[n - 2..].copy_from_slice(&c.to_be_bytes());
+        }
+        assert!(decode(&bad).is_none());
+    }
+
+    #[test]
+    fn rice_parameters_and_partitions_match_dr_flac() {
+        // method 0, parameter 2: q = v >> 2, r = v & 3 decodes v = 0..7 to this zig-zag
+        let mut w = BitWriter::new();
+        w.put(0, 2); // method 0
+        w.put(0, 4); // partition order 0
+        w.put(2, 4); // parameter 2
+        for v in 0u32..8 {
+            w.unary(v >> 2);
+            w.put((v & 3) as u64, 2);
+        }
+        let mut out = [0i64; 8];
+        decode_residual(&mut BitReader::new(&w.bytes), 8, 0, &mut out).expect("rice 2");
+        assert_eq!(out, [0, -1, 1, -2, 2, -3, 3, -4]);
+
+        // method 1 (5-bit parameters), escape parameter 31: raw 5-bit values
+        let mut w = BitWriter::new();
+        w.put(1, 2);
+        w.put(0, 4);
+        w.put(31, 5);
+        w.put(3, 5); // raw width
+        for v in [-1i64, 2] {
+            w.signed(v, 3);
+        }
+        let mut out = [0i64; 2];
+        decode_residual(&mut BitReader::new(&w.bytes), 2, 0, &mut out).expect("escape");
+        assert_eq!(out, [-1, 2]);
+
+        // two partitions (order 1, block 8): the first has block/2 − order samples
+        let mut w = BitWriter::new();
+        w.put(0, 2);
+        w.put(1, 4);
+        for _ in 0..2 {
+            w.put(0, 4);
+            for _ in 0..4 {
+                w.unary(0);
+            }
+        }
+        let mut out = [0i64; 8];
+        decode_residual(&mut BitReader::new(&w.bytes), 8, 0, &mut out).expect("partitions");
+        assert_eq!(out, [0; 8]);
+
+        // refusals: method 2, a partition count that does not divide the block,
+        // and an order larger than the first partition
+        let mut w = BitWriter::new();
+        w.put(2, 2);
+        assert!(decode_residual(&mut BitReader::new(&w.bytes), 8, 0, &mut [0; 8]).is_none());
+        let mut w = BitWriter::new();
+        w.put(0, 2);
+        w.put(3, 4); // 8 partitions of a 10-sample block
+        assert!(decode_residual(&mut BitReader::new(&w.bytes), 10, 0, &mut [0; 10]).is_none());
+        let mut w = BitWriter::new();
+        w.put(0, 2);
+        w.put(1, 4); // 2 partitions; order 3 > the first partition's 2 samples
+        assert!(decode_residual(&mut BitReader::new(&w.bytes), 4, 3, &mut [0; 4]).is_none());
+    }
+
+    #[test]
+    fn utf8_frame_numbers_match_dr_flac() {
+        fn read(bytes: &[u8]) -> Option<u64> {
+            read_utf8(&mut BitReader::new(bytes))
+        }
+        assert_eq!(read(&[0x00]), Some(0));
+        assert_eq!(read(&[0x7F]), Some(127));
+        assert_eq!(read(&[0xC2, 0x80]), Some(0x80));
+        assert_eq!(read(&[0xE0, 0xA0, 0x80]), Some(0x800));
+        assert_eq!(read(&[0xF0, 0x90, 0x80, 0x80]), Some(0x10000));
+        // 7 bytes: the first contributes no bits
+        assert_eq!(read(&[0xFE, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]), Some(0));
+        // malformed: bare continuation, 8-byte lead, bad continuation, truncated
+        assert_eq!(read(&[0x80]), None);
+        assert_eq!(read(&[0xFF, 0x80]), None);
+        assert_eq!(read(&[0xC2, 0x00]), None);
+        assert_eq!(read(&[0xF0, 0x90]), None);
+    }
+
+    #[test]
+    fn other_metadata_blocks_are_skipped_like_dr_flac() {
+        const FLAC: &[u8] = include_bytes!("../tests/fixtures/flac_s16_l5.flac");
+        let base = decode(FLAC).expect("base decodes");
+        let mut v = FLAC.to_vec();
+        // SEEKTABLE (2 points, one a placeholder), APPLICATION, CUE SHEET and
+        // an unknown type: all skipped, the frames unchanged
+        let mut blocks = vec![0x03u8, 0, 0, 36];
+        blocks.extend_from_slice(&1u64.to_be_bytes());
+        blocks.extend_from_slice(&2u64.to_be_bytes());
+        blocks.extend_from_slice(&3u16.to_be_bytes());
+        blocks.extend_from_slice(&[0xFFu8; 18]);
+        blocks.extend_from_slice(&[0x02, 0, 0, 4, b'a', b'b', b'c', b'd']);
+        blocks.extend_from_slice(&[0x05, 0, 0, 2, 0, 0]);
+        blocks.extend_from_slice(&[0x09, 0, 0, 1, 0]);
+        v.splice(42..42, blocks);
+        assert_eq!(decode(&v).expect("extra metadata decodes").samples, base.samples);
+    }
+
+    fn ogg_crc(data: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for &b in data {
+            crc ^= (b as u32) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn ogg_page(packet: &[u8], header_type: u8, serial: u32, seq: u32) -> Vec<u8> {
+        let mut laces = Vec::new();
+        let mut left = packet.len();
+        while left >= 255 {
+            laces.push(255u8);
+            left -= 255;
+        }
+        laces.push(left as u8);
+        assert!(laces.len() <= 255);
+        let mut page = b"OggS".to_vec();
+        page.push(0); // version
+        page.push(header_type);
+        page.extend_from_slice(&0u64.to_le_bytes()); // granule
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes()); // checksum, filled below
+        page.push(laces.len() as u8);
+        page.extend_from_slice(&laces);
+        page.extend_from_slice(packet);
+        let crc = ogg_crc(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    // Ogg-encapsulated FLAC (RFC 5334): mapping header + STREAMINFO, the other
+    // metadata packets, then one audio packet.
+    fn ogg_flac(flac: &[u8]) -> Vec<u8> {
+        let mut blocks = Vec::new();
+        let mut off = 4;
+        loop {
+            let last = flac[off] & 0x80 != 0;
+            let len = ((flac[off + 1] as usize) << 16) | ((flac[off + 2] as usize) << 8) | flac[off + 3] as usize;
+            blocks.push(flac[off..off + 4 + len].to_vec());
+            off += 4 + len;
+            if last {
+                break;
+            }
+        }
+        let mut first = vec![0x7F, b'F', b'L', b'A', b'C', 1, 0];
+        first.extend_from_slice(&((blocks.len() - 1) as u16).to_be_bytes());
+        first.extend_from_slice(b"fLaC");
+        first.extend_from_slice(&blocks[0]);
+        let mut packets = vec![first];
+        packets.extend(blocks[1..].iter().cloned());
+        packets.push(flac[off..].to_vec());
+        let mut out = Vec::new();
+        for (i, p) in packets.iter().enumerate() {
+            let htype = if i == 0 { 2 } else if i == packets.len() - 1 { 4 } else { 0 };
+            out.extend(ogg_page(p, htype, 0x1234, i as u32));
+        }
+        out
+    }
+
+    #[test]
+    fn ogg_encapsulated_flac_decodes_like_native() {
+        const FLAC: &[u8] = include_bytes!("../tests/fixtures/flac_s16_l5.flac");
+        let base = decode(FLAC).expect("native decodes");
+        let ogg = ogg_flac(FLAC);
+        assert!(looks_like_flac(&ogg));
+        assert_eq!(ogg_flac_to_native(&ogg).expect("unwraps"), FLAC.to_vec());
+        let d = decode(&ogg).expect("ogg flac decodes");
+        assert_eq!(d.samples, base.samples);
+        assert_eq!(d.md5_verified, base.md5_verified);
+        assert_eq!(decode_f32(&ogg).expect("f32").data, decode_f32(FLAC).expect("f32 native").data);
+
+        // not FLAC: Ogg Vorbis, a corrupted mapping header, a cut file
+        const OGG_VORBIS: &[u8] = include_bytes!("../tests/fixtures/tone.ogg");
+        assert!(!looks_like_flac(OGG_VORBIS));
+        assert!(decode(OGG_VORBIS).is_none());
+        let mut bad = ogg.clone();
+        let payload = 27 + bad[26] as usize;
+        bad[payload + 1] = b'X';
+        assert!(!looks_like_flac(&bad));
+        assert!(decode(&bad).is_none());
+        for cut in (0..ogg.len()).step_by(97) {
+            let _ = looks_like_flac(&ogg[..cut]);
+            let _ = decode(&ogg[..cut]);
+        }
+    }
+
+    #[test]
+    fn metadata_and_count_edges_match_dr_flac() {
+        // The dr_flac oracle gives the same PCM and accepts these variants; the
+        // fixture's STREAMINFO is not the last metadata block (a comment follows).
+        const FLAC: &[u8] = include_bytes!("../tests/fixtures/flac_s16_l5.flac");
+        assert_eq!(FLAC[4] & 0x80, 0);
+        let base = decode(FLAC).expect("base decodes");
+
+        // a padding block before the frames is skipped
+        let mut pad = vec![0x01u8, 0, 0, 16];
+        pad.extend_from_slice(&[0u8; 16]);
+        let mut v = FLAC.to_vec();
+        v.splice(42..42, pad);
+        let d = decode(&v).expect("padding decodes");
+        assert_eq!(d.samples, base.samples);
+
+        // total samples 0 means unknown: decode to the end (the MD5 still checks)
+        let mut v = FLAC.to_vec();
+        v[8 + 13] &= 0xF0;
+        v[8 + 14..8 + 18].fill(0);
+        let d = decode(&v).expect("unknown total decodes");
+        assert_eq!(d.samples, base.samples);
+        assert!(d.md5_verified);
+
+        // a zero MD5 is unknown, not a mismatch
+        let mut v = FLAC.to_vec();
+        v[8 + 18..8 + 34].fill(0);
+        let d = decode(&v).expect("zero md5 decodes");
+        assert_eq!(d.samples, base.samples);
+        assert!(d.md5_verified);
+
+        // both at once
+        let mut v = FLAC.to_vec();
+        v[8 + 13] &= 0xF0;
+        v[8 + 14..8 + 18].fill(0);
+        v[8 + 18..8 + 34].fill(0);
+        assert_eq!(decode(&v).expect("both decode").samples, base.samples);
+
+        // trailing tags after the last frame are ignored once the count matches
+        let mut v = FLAC.to_vec();
+        v.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x00");
+        v.extend_from_slice(&[0u8; 20]);
+        assert_eq!(decode(&v).expect("trailing decodes").samples, base.samples);
+
+        // a sample rate of 0 and an invalid metadata type are refused
+        let mut v = FLAC.to_vec();
+        v[8 + 10] = 0;
+        v[8 + 11] = 0;
+        v[8 + 12] &= 0x0F;
+        assert!(decode(&v).is_none());
+        let mut v = FLAC.to_vec();
+        v.splice(42..42, [127u8, 0, 0, 0]);
+        assert!(decode(&v).is_none());
+
+        // signature
+        assert!(looks_like_flac(b"fLaC"));
+        assert!(looks_like_flac(b"fLaCgarbage"));
+        assert!(!looks_like_flac(b"fLa"));
+        assert!(!looks_like_flac(b"OggS"));
     }
 
     #[test]

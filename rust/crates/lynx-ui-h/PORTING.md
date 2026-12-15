@@ -4,7 +4,7 @@ This crate owns the non-drawing logic of `src/ui/ChannelSettings.cpp` (8,586 lin
 `SamplerPage.h` laws that page applies. The JUCE widgets, the painting, the file dialogs and the sample
 playback stay with the host; the final draw calls are behind `render::RenderHost`.
 
-`cargo test -p lynx-ui-h` is green (196 tests).
+`cargo test -p lynx-ui-h` is green (213 tests).
 
 ## Duplicates skipped
 
@@ -31,9 +31,11 @@ Copy numbers, the next free copy name, "Pattern n" default numbers.
 
 ### `src/ui/ChannelSettings.cpp`
 - `ChannelRef` -> `channel_ref` (a Rack channel by index; a Patcher node's generator is the host's, index −1).
-- `ModEnvelopeEditor`, `LfoEditor`, `ModulationPanel` -> `modulation`: row heights, LFO titles / amount
-  ranges / suffixes / shapes, shape clamping, the beats-or-seconds unit, reading and writing rows (fields the
-  editor does not show are kept), applying to the synth or the sampler, the window title.
+- `ModEnvelopeEditor`, `LfoEditor`, `ModulationPanel` -> `modulation`: row heights, the panel's size and
+  the two pages' places, the envelope titles and knob ranges (amount ±10 oct / ±48 st, 0…10 s, sustain
+  0…1), LFO titles / amount ranges / suffixes / shapes, its period / delay / fade-in ranges, shape clamping
+  (a combo id, including the 0 of no selection), the beats-or-seconds unit, reading and writing rows
+  (fields the editor does not show are kept), applying to the synth or the sampler, the window title.
 - `PrecomputePanel` -> `precompute`: the toggle list with its labels and hints, the four quick-fade knobs and
   FL's nine legacy-effect knobs (ranges and defaults), the Declicking modes, `load()` / `apply()` including
   the "nothing changed" test, and the fade / trim texts.
@@ -172,7 +174,7 @@ The next pure-logic gaps of the three big ChannelSettings.cpp members:
 
 ## Tests
 
-- `cargo test -p lynx-ui-h`: 209 passed.
+- `cargo test -p lynx-ui-h`: 213 passed.
 - The tests are unit tests next to each module, written from the C++ behaviour (FL's laws and the notes in the
   source).
 - Matching `tests/*Tests.inc`: `PatternBlocks170fTests.inc` is already ported with `lynx-platform`'s

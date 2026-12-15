@@ -24,6 +24,20 @@ document downgrade steps, "Save a copy for an older LYNX").
   smoothing inserted, version-11 smoothing-time conversion, articulator 33's
   defaults inserted, global block + empty preset text) before the same walk.
 
+Tests: 49 (`cargo test -p lynx-downgrade`), including the 0.1.31 step's
+`slotsFor0131` (10-slot cut, row squeeze, automation detach) and
+`noteRepeatsFor0131` (ratchet strikes, velocity bend, clamp, Condition/cycle,
+strike order), the 0.1.30 step's `keyMarkersFor0130` and `jsfxFor0130`
+(insert Utility + detach, channel Sampler, nested Patcher, untouched non-JSFX),
+the 0.1.28 rollup's note MPE/Repeat cut, Pattern Block mute removal, clip
+pitch clamp, clip-slot marker/scale drops, DirectWave short zone records and
+Newtone v3 -> v2 state rewrite, `toRelease0128`'s PDC line, tempo markers and
+side-chain line, `toRelease0131`'s Pitch/3x Osc automation lines, engineRev
+caps, controller links and Effector law rewrites, and `toRelease0127`'s
+channel fields, clip groove/envelopes and automation links.
+The Pattern Block test found and fixed an out-of-bounds on an emptied block
+list.
+
 ## Notes
 
 - JSON uses `lynx_platform::theme_settings::{parse, write}` (same JSON shape as

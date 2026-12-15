@@ -808,7 +808,7 @@ pub fn write_generated(pattern: &mut Pattern, c: &Context, generated: &Notes) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lynx_core::midigen::{shape_preset, shape_preset_name, ShapePreset};
+    use lynx_core::midigen::{shape_preset, shape_preset_name, ShapePreset, NOTE_VALUE_COUNT};
     use std::collections::BTreeSet;
 
     fn bar(bars: i64) -> Context {
@@ -1459,6 +1459,107 @@ mod tests {
         let out = stacks(&o, &bar(1), &bank);
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|n| n.length == 4 * PPQ)); // clamped to 64 bars, then cut at the range
+    }
+
+    // MidiGenerate.cpp stacks: the loop stops at 4096 chords, whatever the range.
+    #[test]
+    fn stacks_stop_after_4096_chords() {
+        let bank = lynx_chord_bank();
+        let o = StacksOptions { sequence: vec![StackChord { duration: 0.0625, ..Default::default() }], ..Default::default() };
+        let out = stacks(&o, &bar(300), &bank); // 300 bars of the shortest chord: more than 4096 fit
+        assert_eq!(out.len(), 4096 * 3);
+        assert_eq!(out.last().unwrap().start, 4095 * TICKS_PER_STEP);
+    }
+
+    // MidiGenerate.cpp euclid: steps, density and rotation are clamped by the hit test.
+    #[test]
+    fn euclid_clamps_steps_density_and_rotation() {
+        let c = bar(1);
+        let one_step = euclid(&EuclidOptions { steps: 0, ..Default::default() }, &c); // one step: every 1/16 hits
+        assert_eq!(one_step.len(), 16);
+        assert!(one_step.iter().all(|n| n.key == 36 && n.length == PPQ / 4));
+        assert!(euclid(&EuclidOptions { density: -5, ..Default::default() }, &c).is_empty());
+        assert_eq!(euclid(&EuclidOptions { density: 99, ..Default::default() }, &c).len(), 16); // more than the steps
+        let a = EuclidOptions { density: 5, rotation: 1, ..Default::default() };
+        let b = EuclidOptions { rotation: -15, ..a.clone() }; // the same step of 16
+        assert_eq!(euclid(&a, &c), euclid(&b, &c));
+        let tiny = euclid(&EuclidOptions { division: -3, ..Default::default() }, &c); // clamps to 1/64T
+        assert_eq!(tiny[0].length, 40);
+    }
+
+    // MidiGenerate.cpp stackKeys: the inversion runs before the key clamp, so clamped
+    // duplicates merge, and a one-note chord keeps its note whatever the inversion.
+    #[test]
+    fn stack_inversions_dedupe_after_the_clamp() {
+        let bank = lynx_chord_bank();
+        let high = StackChord { root_pitch: 120, inversion: 1, ..Default::default() };
+        assert_eq!(stack_keys(&high, &ScaleRef::default(), bank), vec![124, 127]);
+        let single = ChordBank { sets: vec![RuleSet { scale_size: 7, rules: vec![vec![0]] }] };
+        for inversion in [5, -5] {
+            let chord = StackChord { inversion, ..Default::default() };
+            assert_eq!(stack_keys(&chord, &ScaleRef::default(), &single), vec![60]);
+        }
+    }
+
+    // MidiGenerate.cpp shape: Rate's note values clamp, and a scale with no key inside
+    // the pitch range keeps the key.
+    #[test]
+    fn shape_rate_boundaries_and_a_scale_outside_the_range() {
+        let mut o = ShapeOptions::default();
+        o.rate = NOTE_VALUE_COUNT as i32; // the last note value: a whole note
+        let out = shape(&o, &bar(1));
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].start, out[0].length, out[0].key), (0, 4 * PPQ, 60));
+        o.rate = 99; // clamps to the same
+        assert_eq!(shape(&o, &bar(1)).len(), 1);
+
+        let mut o = ShapeOptions::default();
+        o.levels = [0.5; SHAPE_LEVEL_COUNT];
+        o.min_pitch = 1;
+        o.max_pitch = 11;
+        let mut c = bar(1);
+        c.scale = ScaleRef { root: 0, intervals: vec![0] };
+        assert_eq!(shape(&o, &c)[0].key, 6); // no C in 1..=11: the key stays
+    }
+
+    // MidiGenerate.cpp stacks: the bar comes from the context's meter, and a chord is
+    // at least one step long.
+    #[test]
+    fn stacks_use_the_meter_bar_and_a_minimum_length() {
+        let bank = lynx_chord_bank();
+        let mut c = bar(2);
+        c.beats_per_bar = 3;
+        c.beat_unit = 8; // a 3/8 bar: 1440 ticks
+        let out = stacks(&StacksOptions::default(), &c, bank);
+        assert_eq!(out.len(), 18); // two bars of 3/8 = 6 chords
+        assert_eq!(out[0].length, 1440);
+        assert_eq!(out[3].start, 1440);
+        let o = StacksOptions { sequence: vec![StackChord { duration: 0.0, ..Default::default() }], ..Default::default() };
+        assert_eq!(stacks(&o, &bar(1), bank)[0].length, TICKS_PER_STEP);
+    }
+
+    // MidiGenerate.cpp readChordBank: an empty inner rule is skipped, and a rules array
+    // with no rule drops the set.
+    #[test]
+    fn read_chord_bank_skips_an_empty_rule() {
+        let mut error = String::new();
+        let json = r#"{"chord_rulesets": [{"scale_cardinality": 7, "rules": [[], [3], []]}]}"#;
+        let bank = read_chord_bank(json, &mut error).unwrap();
+        assert_eq!(bank.sets[0].rules, vec![vec![3]]);
+        assert!(read_chord_bank(r#"{"chord_rulesets": [{"scale_cardinality": 7, "rules": [[]]}]}"#, &mut error).is_none());
+        assert_eq!(error, "no rule set with rules");
+    }
+
+    // MidiGenerate.cpp seed: velocities clamp to 1..127, and a swapped range still works.
+    #[test]
+    fn seed_velocity_range_clamps() {
+        let o = SeedOptions { density: 1.0, min_velocity: -5, max_velocity: 999, ..Default::default() };
+        let out = seed(&o, &bar(1));
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|n| n.velocity >= 1.0 / 127.0 - 1e-6 && n.velocity <= 1.0));
+        let swapped = SeedOptions { min_velocity: 100, max_velocity: 30, ..Default::default() };
+        let out = seed(&swapped, &bar(1));
+        assert!(out.iter().all(|n| n.velocity >= 30.0 / 127.0 - 1e-6 && n.velocity <= 100.0 / 127.0 + 1e-6));
     }
 
     // MidiGenerate.cpp writeGenerated / notesInRange: [from, to), channel, and clamped duplicates

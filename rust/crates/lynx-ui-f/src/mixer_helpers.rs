@@ -3,9 +3,11 @@
 //! Engine lookups (`natives::effectEngine`, the device's open channels, the PDC plan) arrive as plain values,
 //! as everywhere in this crate; the menus and dialogs built from them stay with the host.
 
+use lynx_core::song::meter::UNITY_FADER;
 use lynx_core::song::mixer::{EffectKind, InputMonitor, MixerTrack, RecordSource, MAX_TRACK_LATENCY_MS};
 use lynx_core::song::pdc::manual_latency_samples;
 use lynx_core::song::project::{OutputMode, OUTPUT_DEFAULT};
+use lynx_platform::value_control::{fader_spec, ValueSpec};
 
 use crate::mixer_component::gain_to_db;
 
@@ -211,6 +213,34 @@ pub fn fader_to_db(volume: f32) -> String {
     }
     let db = gain_to_db(lynx_core::song::song::fader_gain(volume), -100.0);
     format!("{}{:.1}", if db > 0.0 { "+" } else { "" }, db)
+}
+
+/// A send knob's contract (`sendSpec`): FL's fader curve (0 dB at 80 %, +5.6 dB at the top), 120 px sweeping it.
+pub fn send_spec(name: &str) -> ValueSpec {
+    let mut spec = fader_spec(name, UNITY_FADER as f64);
+    spec.pixels_for_range = 120.0;
+    spec
+}
+
+/// The theme's meter colours, as plain values: low, mid (yellow) and clip (red).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeterColours {
+    pub low: u32,
+    pub mid: u32,
+    pub clip: u32,
+}
+
+/// A level's colour by the theme's meter thresholds (`meterZoneColour`): red from `red_db`, yellow from
+/// `yellow_db`, else low; silence reads as -100 dB.
+pub fn meter_zone_colour(gain: f32, yellow_db: f32, red_db: f32, colours: MeterColours) -> u32 {
+    let db = gain_to_db(gain, -100.0);
+    if db >= red_db {
+        colours.clip
+    } else if db >= yellow_db {
+        colours.mid
+    } else {
+        colours.low
+    }
 }
 
 /// Stereo separation: -1 = widest, 0 = normal, +1 = mono (`MixerTrack::stereo`).
@@ -832,5 +862,33 @@ mod tests {
         master_off[0].monitor = InputMonitor::Off;
         assert_eq!(double_monitoring_insert(&master_off, 0), None);
         assert!(double_monitoring_message("Keys").contains("without Keys's effects"));
+    }
+
+    #[test]
+    fn a_send_knob_is_a_fader_with_a_120_px_sweep() {
+        let spec = send_spec("Send 1");
+        assert_eq!(spec.name, "Send 1");
+        assert_eq!((spec.minimum, spec.maximum), (0.0, 1.0));
+        assert_eq!(spec.default_value, UNITY_FADER as f64);
+        assert_eq!(spec.pixels_for_range, 120.0);
+        // FL's fader wheel law comes along: 1 % a notch in Pattern, Ctrl fine, the 0 dB stop
+        assert_eq!(spec.fl_wheel_step, 1.0 / 125.0);
+        assert_eq!(spec.fl_wheel_stop, Some(UNITY_FADER as f64));
+        assert_eq!(spec.text(UNITY_FADER as f64), "0.0 dB");
+    }
+
+    #[test]
+    fn a_meter_levels_colour_follows_the_themes_thresholds() {
+        let colours = MeterColours { low: 1, mid: 2, clip: 3 };
+        let db = |g: f32| 10f32.powf(g / 20.0);
+        // at the thresholds: red first, then yellow (both inclusive)
+        assert_eq!(meter_zone_colour(db(0.0), -6.0, 0.0, colours), 3);
+        assert_eq!(meter_zone_colour(db(-6.0), -6.0, 0.0, colours), 2);
+        assert_eq!(meter_zone_colour(db(-6.1), -6.0, 0.0, colours), 1);
+        assert_eq!(meter_zone_colour(0.0, -6.0, 0.0, colours), 1); // silence: -100 dB
+        // red is checked first even when the thresholds cross
+        assert_eq!(meter_zone_colour(db(-6.0), 0.0, -10.0, colours), 3);
+        // a gain above 1 clips too
+        assert_eq!(meter_zone_colour(2.0, -6.0, 0.0, colours), 3);
     }
 }

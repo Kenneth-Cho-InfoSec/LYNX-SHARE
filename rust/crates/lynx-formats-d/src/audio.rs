@@ -67,4 +67,32 @@ mod tests {
         assert_eq!(audio.frames(), 3);
         assert_eq!(audio.num_channels(), 2);
     }
+
+    #[test]
+    fn reads_silence_with_no_channels_before_the_start_and_short_destinations() {
+        let empty = DecodedAudio::default();
+        assert_eq!(empty.frames(), 0);
+        assert_eq!(empty.num_channels(), 0);
+        let mut a = [1.0f32; 2];
+        {
+            let mut dest: [&mut [f32]; 1] = [&mut a];
+            empty.read(&mut dest, 0, 2);
+        }
+        assert_eq!(a, [0.0, 0.0]); // no source channel: zeros
+
+        let audio = DecodedAudio { channels: vec![vec![1.0, 2.0]], ..Default::default() };
+        let mut b = [9.0f32; 3];
+        {
+            let mut dest: [&mut [f32]; 1] = [&mut b];
+            audio.read(&mut dest, -2, 3);
+        }
+        assert_eq!(b, [0.0, 0.0, 1.0]); // frames -2 and -1 are before the start: zeros
+
+        let mut c = [9.0f32; 1];
+        {
+            let mut dest: [&mut [f32]; 1] = [&mut c];
+            audio.read(&mut dest, 0, 5);
+        }
+        assert_eq!(c, [1.0]); // a short destination gets only its own length
+    }
 }

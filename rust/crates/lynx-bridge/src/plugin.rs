@@ -78,11 +78,7 @@ impl PluginDescription {
         self.has_shared_container = xml.get_bool_attribute("isShell", false);
         self.has_ara_extension = xml.get_bool_attribute("hasARAExtension", false);
         self.deprecated_uid = xml.get_hex_attribute("uid");
-        self.unique_id = {
-            let text = xml.get_string_attribute_or("uniqueId", "0");
-            let digits: String = text.trim().chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-            u32::from_str_radix(&digits, 16).unwrap_or(0)
-        };
+        self.unique_id = xml.get_hex_attribute_or("uniqueId", "0");
         true
     }
 
@@ -95,6 +91,47 @@ impl PluginDescription {
         let mut description = Self::default();
         description.load_from_xml(&xml).then_some(description)
     }
+
+    /// `isDuplicateOf`: the same module file and the same ids (JUCE's tie of file, deprecated uid,
+    /// unique id).
+    pub fn is_duplicate_of(&self, other: &Self) -> bool {
+        self.file_or_identifier == other.file_or_identifier
+            && self.deprecated_uid == other.deprecated_uid
+            && self.unique_id == other.unique_id
+    }
+
+    /// `createIdentifierString`'s suffix: `-<hex hash of the file>-<hex uid>`.
+    fn identifier_suffix(&self, uid: u32) -> String {
+        format!("-{:x}-{:x}", juce_hash_code(&self.file_or_identifier) as u32, uid)
+    }
+
+    /// `createIdentifierString`: `"<format>-<name>-<hash of the file>-<id>"`, with the unique id, or
+    /// the deprecated one when there is none.
+    pub fn create_identifier_string(&self) -> String {
+        let uid = if self.unique_id != 0 { self.unique_id } else { self.deprecated_uid };
+        format!("{}-{}{}", self.plugin_format_name, self.name, self.identifier_suffix(uid))
+    }
+
+    /// `matchesIdentifierString`: the string ends with the suffix made from the unique id or from the
+    /// deprecated one, ignoring case.
+    pub fn matches_identifier_string(&self, identifier_string: &str) -> bool {
+        let ends_with_ignore_case = |suffix: String| {
+            identifier_string
+                .get(identifier_string.len().saturating_sub(suffix.len())..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix))
+        };
+        ends_with_ignore_case(self.identifier_suffix(self.unique_id))
+            || ends_with_ignore_case(self.identifier_suffix(self.deprecated_uid))
+    }
+}
+
+/// `String::hashCode`: JUCE's 32-bit hash over the string's code points (31 × value + code point).
+fn juce_hash_code(text: &str) -> i32 {
+    let mut result: u32 = 0;
+    for c in text.chars() {
+        result = 31u32.wrapping_mul(result).wrapping_add(c as u32);
+    }
+    result as i32
 }
 
 /// The scan's result file: `<PLUGINS>` with one `<PLUGIN .../>` per found type.
@@ -206,6 +243,61 @@ mod tests {
         let parsed = parse_scan_result(&text).unwrap();
         assert_eq!(parsed, list);
         assert_eq!(parse_scan_result("<PLUGINS/>").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn juce_value_readers_fill_the_description() {
+        // String::getHexValue32 skips non-hex characters; getIntValue reads the leading number
+        let d = PluginDescription::from_xml_string(
+            "<PLUGIN uniqueId=\"zz4c585632\" uid=\"0x10\" numInputs=\"2 channels\" isInstrument=\"true\"/>",
+        )
+        .unwrap();
+        assert_eq!(d.unique_id, 0x4c58_5632);
+        assert_eq!(d.deprecated_uid, 0x10);
+        assert_eq!(d.num_input_channels, 2);
+        assert!(d.is_instrument);
+        // "on" is not a JUCE true word
+        let d = PluginDescription::from_xml_string("<PLUGIN hasARAExtension=\"on\"/>").unwrap();
+        assert!(!d.has_ara_extension);
+    }
+
+    #[test]
+    fn the_identifier_string_follows_juce() {
+        let d = synth();
+        // "<format>-<name>-<hex hash of the file>-<hex unique id>" (hash of "C:\\Plugins\\synth.dll")
+        assert_eq!(d.create_identifier_string(), "VST-LYNX Test Synth-36948591-4c585632");
+        assert!(d.matches_identifier_string(&d.create_identifier_string()));
+        // only the suffix is compared, ignoring case
+        assert!(d.matches_identifier_string("anything-36948591-4C585632"));
+        assert!(!d.matches_identifier_string("anything-36948591"));
+        assert!(!d.matches_identifier_string("anything-12345678-4c585632"));
+        // the deprecated id matches too, and is the id when there is no unique one
+        assert!(d.matches_identifier_string("anything-36948591-1111"));
+        let mut old = d.clone();
+        old.unique_id = 0;
+        assert_eq!(old.create_identifier_string(), "VST-LYNX Test Synth-36948591-1111");
+        // an empty file and id: hash 0, id 0
+        let bare = PluginDescription { name: "N".into(), plugin_format_name: "VST".into(), ..Default::default() };
+        assert_eq!(bare.create_identifier_string(), "VST-N-0-0");
+        // non-ASCII text hashes by code point, and a non-matching tail never panics
+        assert!(!bare.matches_identifier_string("é-0"));
+    }
+
+    #[test]
+    fn duplicates_are_the_same_file_and_ids() {
+        let a = synth();
+        assert!(a.is_duplicate_of(&a.clone()));
+        let mut other = a.clone();
+        other.name = "another name".into(); // not part of JUCE's identity
+        assert!(a.is_duplicate_of(&other));
+        other.file_or_identifier = "C:\\Plugins\\other.dll".into();
+        assert!(!a.is_duplicate_of(&other));
+        let mut other = a.clone();
+        other.deprecated_uid += 1;
+        assert!(!a.is_duplicate_of(&other));
+        let mut other = a.clone();
+        other.unique_id += 1;
+        assert!(!a.is_duplicate_of(&other));
     }
 
     #[test]

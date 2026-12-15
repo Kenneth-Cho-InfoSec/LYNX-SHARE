@@ -419,6 +419,72 @@ pub fn pinned_hover(chip: i32, more: bool) -> i32 {
     if more { -2 } else { chip }
 }
 
+/// What a press on the pinned bar asks for (`PinnedBar::mouseDown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedPress {
+    /// The "»" chip: open the menu of the chips from this index on.
+    More(i32),
+    /// A chip's right-click menu.
+    Menu(i32),
+    /// The bar's right-click menu.
+    BarMenu,
+    /// Hold this chip: it may run on release or start a drag.
+    Hold(i32),
+}
+
+pub fn pinned_press(more_hit: bool, first_cut: i32, chip: i32, popup: bool) -> PinnedPress {
+    if more_hit {
+        return PinnedPress::More(first_cut);
+    }
+    if popup {
+        return if chip >= 0 { PinnedPress::Menu(chip) } else { PinnedPress::BarMenu };
+    }
+    PinnedPress::Hold(chip)
+}
+
+/// The drag state after a mouse-drag event: `dragging` and the insert index, and whether the bar repaints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinnedDrag {
+    pub dragging: bool,
+    pub drag_to: i32,
+    pub changed: bool,
+}
+
+/// One drag event (`PinnedBar::mouseDrag`): a held chip starts dragging after 5 px, then the insert index
+/// follows the first chip centre right of `x`.
+pub fn pinned_drag(pressed: i32, dragging: bool, distance: i32, x: i32, centres: &[i32], drag_to: i32) -> PinnedDrag {
+    if pressed < 0 || (!dragging && distance < 5) {
+        return PinnedDrag { dragging, drag_to, changed: false };
+    }
+    let to = pinned_drag_target(centres, x);
+    PinnedDrag { dragging: true, drag_to: to, changed: to != drag_to }
+}
+
+/// What a release on the pinned bar does (`PinnedBar::mouseUp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedRelease {
+    Nothing,
+    /// Move the chip `from` to `to`.
+    Move(i32, i32),
+    /// Run the chip.
+    Run(i32),
+}
+
+/// One release (`PinnedBar::mouseUp`): a drag moves, else a press on the same chip runs it when it can.
+pub fn pinned_release(pressed: i32, dragging: bool, drag_to: i32, chip_under: i32, popup: bool, can_run: bool) -> PinnedRelease {
+    if dragging {
+        return match pinned_drop(pressed, drag_to) {
+            Some((from, to)) => PinnedRelease::Move(from, to),
+            None => PinnedRelease::Nothing,
+        };
+    }
+    if pressed >= 0 && pressed == chip_under && !popup && can_run {
+        PinnedRelease::Run(pressed)
+    } else {
+        PinnedRelease::Nothing
+    }
+}
+
 /// One pinned chip's state as the hint reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinnedChipState {
@@ -1134,6 +1200,42 @@ mod tests {
         assert_eq!(peak_mark_x(100.0, 0.0), -1);
         assert_eq!(peak_mark_x(100.0, 0.5), 100);
         assert_eq!(peak_mark_x(100.0, 0.9), 181);
+    }
+
+    #[test]
+    fn pinned_press_routes_to_more_menu_or_hold() {
+        // the » chip wins even over a right-click
+        assert_eq!(pinned_press(true, 2, 0, true), PinnedPress::More(2));
+        assert_eq!(pinned_press(true, -1, -1, false), PinnedPress::More(-1));
+        assert_eq!(pinned_press(false, -1, 3, true), PinnedPress::Menu(3));
+        assert_eq!(pinned_press(false, -1, -1, true), PinnedPress::BarMenu);
+        assert_eq!(pinned_press(false, -1, 3, false), PinnedPress::Hold(3));
+        assert_eq!(pinned_press(false, -1, -1, false), PinnedPress::Hold(-1));
+    }
+
+    #[test]
+    fn pinned_drag_threshold_and_release_decisions() {
+        let centres = [10, 30, 50];
+        // nothing held: no drag
+        assert_eq!(pinned_drag(-1, false, 99, 40, &centres, -1), PinnedDrag { dragging: false, drag_to: -1, changed: false });
+        // under 5 px: still a press
+        assert_eq!(pinned_drag(1, false, 4, 40, &centres, -1).dragging, false);
+        // 5 px starts the drag; the index is the first centre right of x
+        let d = pinned_drag(1, false, 5, 40, &centres, -1);
+        assert_eq!(d, PinnedDrag { dragging: true, drag_to: 2, changed: true });
+        // the same index again: no repaint; past every centre: the end
+        assert!(!pinned_drag(1, true, 0, 40, &centres, 2).changed);
+        assert_eq!(pinned_drag(1, true, 0, 99, &centres, 2).drag_to, 3);
+        // release after a drag moves (or not, for the chip's own slot)
+        assert_eq!(pinned_release(1, true, 3, 1, false, true), PinnedRelease::Move(1, 2));
+        assert_eq!(pinned_release(1, true, 2, 1, false, true), PinnedRelease::Nothing);
+        assert_eq!(pinned_release(1, true, -1, 1, false, true), PinnedRelease::Nothing);
+        // release without a drag runs the same chip, unless disabled, right-clicked or elsewhere
+        assert_eq!(pinned_release(1, false, -1, 1, false, true), PinnedRelease::Run(1));
+        assert_eq!(pinned_release(1, false, -1, 1, false, false), PinnedRelease::Nothing);
+        assert_eq!(pinned_release(1, false, -1, 1, true, true), PinnedRelease::Nothing);
+        assert_eq!(pinned_release(1, false, -1, 2, false, true), PinnedRelease::Nothing);
+        assert_eq!(pinned_release(-1, false, -1, -1, false, true), PinnedRelease::Nothing);
     }
 
     #[test]

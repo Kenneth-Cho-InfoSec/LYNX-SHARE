@@ -1295,16 +1295,20 @@ impl Service {
             .unwrap();
         inner.queue.is_empty() && !inner.working
     }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
+    /// Stops the worker and clears the queue. `request` queues nothing afterwards.
+    fn stop(&self) {
         {
             let mut inner = self.shared.lock.lock().unwrap();
             inner.stopping = true;
             inner.queue.clear();
         }
         self.shared.wake.notify_all();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -1327,7 +1331,8 @@ fn run_worker(shared: Arc<WorkerShared>) {
         }
         while shared.callbacks.should_pause() {
             let inner = shared.lock.lock().unwrap();
-            let (inner, _) = shared.wake.wait_timeout_while(inner, Duration::from_millis(250), |i| i.stopping).unwrap();
+            // sleep up to 250 ms between checks, but wake at once when the service stops
+            let (inner, _) = shared.wake.wait_timeout_while(inner, Duration::from_millis(250), |i| !i.stopping).unwrap();
             if inner.stopping {
                 return;
             }
@@ -1364,7 +1369,8 @@ fn run_worker(shared: Arc<WorkerShared>) {
         if shared.throttle {
             let worked = started.elapsed().as_secs_f64().clamp(0.002, 0.25);
             let inner = shared.lock.lock().unwrap();
-            let _ = shared.wake.wait_timeout_while(inner, Duration::from_secs_f64(worked), |i| i.stopping);
+            // wait out the worked time, but stop waiting as soon as the service stops
+            let _ = shared.wake.wait_timeout_while(inner, Duration::from_secs_f64(worked), |i| !i.stopping);
         }
     }
 }
@@ -1478,5 +1484,59 @@ mod tests {
         mock.pause.store(false, Ordering::Relaxed);
         assert!(svc.wait_idle(5000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mock(pause: bool) -> Arc<Mock> {
+        Arc::new(Mock { files: Mutex::new(HashMap::new()), analysed: Mutex::new(Vec::new()), pause: AtomicBool::new(pause) })
+    }
+
+    #[test]
+    fn request_after_stop_queues_nothing() {
+        let svc = Service::new(mock(false), false);
+        svc.stop();
+        assert_eq!(svc.request(&["/x.wav".into()]), 0);
+        assert_eq!(svc.queued(), 0);
+        assert!(svc.wait_idle(1000));
+    }
+
+    #[test]
+    fn queue_is_capped_at_max_queue() {
+        let svc = Service::new(mock(true), false);
+        let paths: Vec<String> = (0..Service::MAX_QUEUE + 8).map(|i| format!("/q/{i}.wav")).collect();
+        assert_eq!(svc.request(&paths), paths.len());
+        assert!(svc.queued() <= Service::MAX_QUEUE, "queued {}", svc.queued());
+        assert!(!svc.wait_idle(50));
+        svc.stop();
+        assert_eq!(svc.queued(), 0);
+    }
+
+    #[test]
+    fn changed_stamp_is_analysed_again() {
+        let mock = mock(false);
+        let path = format!("/stamp/{}-{}.wav", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos());
+        mock.files.lock().unwrap().insert(path.clone(), (10, 20));
+        let svc = Service::new(mock.clone(), false);
+        assert_eq!(svc.request(std::slice::from_ref(&path)), 1);
+        assert!(svc.wait_idle(5000));
+        assert_eq!(svc.done(), 1);
+        // same path, new stamp: not a cache hit
+        mock.files.lock().unwrap().insert(path.clone(), (11, 21));
+        assert_eq!(svc.request(std::slice::from_ref(&path)), 1);
+        assert!(svc.wait_idle(5000));
+        assert_eq!(svc.done(), 2);
+        assert_eq!(mock.analysed.lock().unwrap().iter().filter(|p| *p == &path).count(), 2);
+    }
+
+    #[test]
+    fn throttle_still_finishes_every_file() {
+        let mock = mock(false);
+        mock.files.lock().unwrap().insert("/t/a.wav".into(), (10, 20));
+        let svc = Service::new(mock.clone(), true);
+        let started = Instant::now();
+        assert_eq!(svc.request(&["/t/a.wav".into()]), 1);
+        assert!(svc.wait_idle(5000));
+        assert_eq!(svc.done(), 1);
+        assert!(started.elapsed() >= Duration::from_millis(2));
+        assert_eq!(mock.analysed.lock().unwrap().as_slice(), &["/t/a.wav".to_string()]);
     }
 }

@@ -19,7 +19,7 @@ use lynx_core::song::playlist::{PlaylistTrack, TrackVersion};
 use lynx_core::song::project::{
     Arrangement, ClipFollow, ClipGrid, ClipGridScene, ClipGridSlot, FollowKind, Groove, GrooveBase, GroovePoint,
     GroovePool, LaunchMode, LaunchQuant, OutputMode, PlayMode, SessionCue, SessionInfo, SessionMixerView,
-    SessionParticipant, SongChord, SongSection,
+    SessionParticipant, SongChord, SongSection, TrackerGroup, TrackerSettings,
 };
 use lynx_core::song::song::{InitialValue, Song};
 use lynx_core::song::values::{
@@ -28,6 +28,7 @@ use lynx_core::song::values::{
 };
 use lynx_core::song::video::{VideoClip, VideoSettings, VideoTrack};
 use lynx_core::videotime::{rate_from_id, rate_id};
+use lynx_core_e::plugin_substitutes::{foreign_from_text, foreign_to_text};
 use crate::json::Json;
 
 use crate::effect_kinds;
@@ -302,6 +303,12 @@ pub fn instrument_from_id(id: &str) -> InstrumentKind {
 
 fn plugin_to_json(p: &PluginRef) -> Json {
     let mut o = vec![("id", text(&p.id)), ("name", text(&p.name)), ("state", text(&p.state.str()))];
+    if p.foreign.format != lynx_core::song::channel::ForeignPluginFormat::None {
+        o.push(("foreign", text(&foreign_to_text(&p.foreign))));
+    }
+    if p.fixed_buffers {
+        o.push(("fixedBuffers", flag(true)));
+    }
     if !p.threaded {
         o.push(("threaded", flag(false)));
     }
@@ -317,6 +324,34 @@ fn plugin_to_json(p: &PluginRef) -> Json {
     if p.mpe {
         o.push(("mpe", flag(true)));
     }
+    for (key, source) in [("outputs", &p.outputs), ("inputs", &p.inputs)] {
+        let mut routes = source.clone();
+        while routes.last() == Some(&lynx_core::song::values::PluginOutputRoute::default()) {
+            routes.pop();
+        }
+        if routes.is_empty() {
+            continue;
+        }
+        o.push((
+            key,
+            arr(routes
+                .iter()
+                .map(|r| arr(vec![integer(r.offset as i64), integer(r.active as i64)]))
+                .collect()),
+        ));
+    }
+    if !p.values.is_empty() {
+        let mut values = Vec::new();
+        for (index, value) in &p.values {
+            values.push(integer(*index as i64));
+            values.push(number(*value as f64));
+        }
+        o.push(("values", arr(values)));
+    }
+    if p.velocity_mode != 0 {
+        o.push(("velocityMode", integer(p.velocity_mode as i64)));
+        o.push(("fixedVelocity", integer(p.fixed_velocity as i64)));
+    }
     obj(o)
 }
 
@@ -325,11 +360,39 @@ fn plugin_from_json(v: &Json) -> PluginRef {
     p.id = as_str(get(v, "id"));
     p.name = as_str(get(v, "name"));
     p.state = lynx_core::cowvector::CowString::from(as_str(get(v, "state")));
+    if let Some(foreign) = get(v, "foreign") {
+        p.foreign = foreign_from_text(&as_str(Some(foreign))).unwrap_or_default();
+    }
+    p.fixed_buffers = as_bool(get(v, "fixedBuffers"), false);
     p.threaded = as_bool(get(v, "threaded"), true);
-    p.midi_in_port = as_i64(get(v, "midiInPort"), -1) as i32;
-    p.midi_out_port = as_i64(get(v, "midiOutPort"), -1) as i32;
-    p.bend_range = as_i64(get(v, "bendRange"), 12) as i32;
+    p.midi_in_port = as_i64(get(v, "midiInPort"), -1).clamp(-1, 255) as i32;
+    p.midi_out_port = as_i64(get(v, "midiOutPort"), -1).clamp(-1, 255) as i32;
+    p.bend_range = as_i64(get(v, "bendRange"), 12).clamp(1, 48) as i32;
     p.mpe = as_bool(get(v, "mpe"), false);
+    for (key, target) in [("outputs", &mut p.outputs), ("inputs", &mut p.inputs)] {
+        for r in list(get(v, key)) {
+            if target.len() >= 256 {
+                break;
+            }
+            let Json::Array(a) = r else { continue };
+            target.push(lynx_core::song::values::PluginOutputRoute {
+                offset: a.first().map(|x| x.loose_f64() as i32).unwrap_or(0).clamp(-999, 999),
+                active: a.get(1).map(|x| x.loose_f64() as i8).unwrap_or(-1).clamp(-1, 1),
+            });
+        }
+    }
+    if let Some(Json::Array(values)) = get(v, "values") {
+        for pair in values.chunks(2) {
+            if pair.len() == 2 && p.values.len() < 65536 {
+                p.values.push((pair[0].loose_f64() as i32, pair[1].loose_f64() as f32));
+            }
+        }
+    }
+    p.velocity_mode =
+        lynx_core::preferences::clamp_plugin_velocity_mode(as_i64(get(v, "velocityMode"), 0) as i32);
+    p.fixed_velocity = lynx_core::preferences::clamp_fixed_velocity(
+        as_i64(get(v, "fixedVelocity"), lynx_core::preferences::DEFAULT_FIXED_VELOCITY as i64) as i32,
+    );
     p
 }
 
@@ -426,19 +489,15 @@ fn sampler_to_json(s: &SamplerSettings) -> Json {
         ("cut", flag(s.cut)),
         ("stretchBeats", number(s.stretch_beats as f64)),
         ("keepPitch", flag(s.keep_pitch)),
-        ("cutoff", number(s.cutoff as f64)),
-        ("resonance", number(s.resonance as f64)),
-        ("filterType", integer(s.filter_type as i64)),
-        ("gain", number(s.gain_db as f64)),
+        ("filter", arr(vec![number(s.cutoff as f64), number(s.resonance as f64), integer(s.filter_type as i64)])),
+        ("gainDb", number(s.gain_db as f64)),
         ("porta", flag(s.porta)),
-        ("portaBeats", number(s.porta_beats as f64)),
+        ("portaTime", number(s.porta_beats as f64)),
         ("loopStart", integer(s.loop_start)),
         ("loopEnd", integer(s.loop_end)),
-        ("regionStart", number(s.region_start as f64)),
-        ("regionEnd", number(s.region_end as f64)),
+        ("region", arr(vec![number(s.region_start as f64), number(s.region_end as f64)])),
         ("startOffset", number(s.start_offset as f64)),
-        ("slicesToEnd", flag(s.slices_to_end)),
-        ("slicesCutAtEnd", flag(s.slices_cut_at_end)),
+        ("slices", floats_to_json(&s.slices)),
         ("useLoopPoints", flag(s.use_loop_points)),
         ("filterEnv", envelope_to_json(&s.filter_env)),
         ("pitchEnv", envelope_to_json(&s.pitch_env)),
@@ -455,6 +514,15 @@ fn sampler_to_json(s: &SamplerSettings) -> Json {
         }
         o.push(("warp", arr(points)));
     }
+    if !s.fl_channel.is_empty() {
+        o.push(("flChannel", ints_to_json(&s.fl_channel)));
+    }
+    if !s.fl_volume_envelope.is_empty() {
+        o.push(("flVolumeEnvelope", ints_to_json(&s.fl_volume_envelope)));
+    }
+    if !s.flm_pad.is_empty() {
+        o.push(("flmPad", floats_to_json(&s.flm_pad)));
+    }
     obj(o)
 }
 
@@ -468,12 +536,16 @@ fn sampler_from_json(v: &Json, s: &mut SamplerSettings) {
     s.cut = as_bool(get(v, "cut"), s.cut);
     s.stretch_beats = clamp(as_f64(get(v, "stretchBeats"), s.stretch_beats as f64), 0.0, 64.0) as f32;
     s.keep_pitch = as_bool(get(v, "keepPitch"), s.keep_pitch);
-    s.cutoff = clamp(as_f64(get(v, "cutoff"), s.cutoff as f64), 20.0, 20000.0) as f32;
-    s.resonance = clamp(as_f64(get(v, "resonance"), s.resonance as f64), 0.0, 1.0) as f32;
-    s.filter_type = as_i64(get(v, "filterType"), s.filter_type as i64) as i32;
-    s.gain_db = clamp(as_f64(get(v, "gain"), s.gain_db as f64), -24.0, 24.0) as f32;
+    if let Some(Json::Array(f)) = get(v, "filter") {
+        if f.len() >= 2 {
+            s.cutoff = clamp(f[0].loose_f64(), 20.0, 20000.0) as f32;
+            s.resonance = clamp(f[1].loose_f64(), 0.0, 1.0) as f32;
+            s.filter_type = f.get(2).map(|x| x.loose_f64() as i32).unwrap_or(0);
+        }
+    }
+    s.gain_db = clamp(as_f64(get(v, "gainDb"), s.gain_db as f64), -24.0, 24.0) as f32;
     s.porta = as_bool(get(v, "porta"), s.porta);
-    s.porta_beats = clamp(as_f64(get(v, "portaBeats"), s.porta_beats as f64), 0.0, 4.0) as f32;
+    s.porta_beats = clamp(as_f64(get(v, "portaTime"), s.porta_beats as f64), 0.0, 4.0) as f32;
     if get(v, "loopStart").is_some() && get(v, "loopEnd").is_some() {
         let a = as_i64(get(v, "loopStart"), -1);
         let b = as_i64(get(v, "loopEnd"), -1);
@@ -482,16 +554,24 @@ fn sampler_from_json(v: &Json, s: &mut SamplerSettings) {
             s.loop_end = b;
         }
     }
-    s.region_start = clamp(as_f64(get(v, "regionStart"), s.region_start as f64), 0.0, 1.0) as f32;
-    s.region_end = clamp(as_f64(get(v, "regionEnd"), s.region_end as f64), 0.0, 1.0) as f32;
+    if let Some(Json::Array(region)) = get(v, "region") {
+        if region.len() >= 2 {
+            s.region_start = clamp(region[0].loose_f64(), 0.0, 1.0) as f32;
+            s.region_end = clamp(region[1].loose_f64(), 0.0, 1.0) as f32;
+        }
+    }
     s.start_offset = clamp(as_f64(get(v, "startOffset"), s.start_offset as f64), 0.0, 1.0) as f32;
-    s.slices_to_end = as_bool(get(v, "slicesToEnd"), s.slices_to_end);
-    s.slices_cut_at_end = as_bool(get(v, "slicesCutAtEnd"), s.slices_cut_at_end);
+    if let Some(Json::Array(slices)) = get(v, "slices") {
+        s.slices = slices.iter().map(|x| clamp(x.loose_f64(), 0.0, 1.0) as f32).collect();
+    }
     s.use_loop_points = as_bool(get(v, "useLoopPoints"), s.use_loop_points);
     s.clip_note_legacy = as_bool(get(v, "clipNoteLegacy"), s.clip_note_legacy);
     s.filter_env = envelope_from_json(get(v, "filterEnv"), 10.0);
     s.pitch_env = envelope_from_json(get(v, "pitchEnv"), 48.0);
     lfos_from_json(get(v, "lfo"), &mut s.lfo);
+    read_ints(get(v, "flChannel"), &mut s.fl_channel);
+    read_ints(get(v, "flVolumeEnvelope"), &mut s.fl_volume_envelope);
+    s.flm_pad = read_float_vec(get(v, "flmPad"));
     if let Some(Json::Array(points)) = get(v, "warp") {
         s.warp.clear();
         for pair in points.chunks(2) {
@@ -541,29 +621,30 @@ fn synth_to_json(s: &SynthSettings) -> Json {
         .collect();
     obj(vec![
         ("osc", arr(osc)),
-        ("attack", number(s.attack as f64)),
-        ("decay", number(s.decay as f64)),
-        ("sustain", number(s.sustain as f64)),
-        ("release", number(s.release as f64)),
-        ("cutoff", number(s.cutoff as f64)),
-        ("resonance", number(s.resonance as f64)),
-        ("filterType", integer(s.filter_type as i64)),
+        (
+            "adsr",
+            arr(vec![
+                number(s.attack as f64),
+                number(s.decay as f64),
+                number(s.sustain as f64),
+                number(s.release as f64),
+            ]),
+        ),
+        ("filter", arr(vec![number(s.cutoff as f64), number(s.resonance as f64), integer(s.filter_type as i64)])),
         ("ladder", flag(s.ladder)),
         ("chorus", integer(s.chorus as i64)),
-        ("tremolo", number(s.stereo_tremolo as f64)),
-        ("vibrato", number(s.vibrato_cents as f64)),
+        ("stereoTremolo", number(s.stereo_tremolo as f64)),
+        ("vibratoCents", number(s.vibrato_cents as f64)),
         ("keyTrack", number(s.key_track as f64)),
         ("filterEnv", envelope_to_json(&s.filter_env)),
         ("pitchEnv", envelope_to_json(&s.pitch_env)),
         ("lfo", lfos_to_json(&s.lfo)),
         ("mono", flag(s.mono)),
         ("porta", flag(s.porta)),
-        ("portaBeats", number(s.porta_beats as f64)),
+        ("portaTime", number(s.porta_beats as f64)),
         ("am", flag(s.am)),
         ("ring", flag(s.ring)),
-        ("fm", number(s.fm as f64)),
-        ("fmDecay", number(s.fm_decay as f64)),
-        ("fmSustain", number(s.fm_sustain as f64)),
+        ("fm", arr(vec![number(s.fm as f64), number(s.fm_decay as f64), number(s.fm_sustain as f64)])),
         ("spectrum", floats_to_json(&s.spectrum)),
         ("spectrumPhase", floats_to_json(&s.spectrum_phase)),
         ("spectrumDecay", floats_to_json(&s.spectrum_decay)),
@@ -588,29 +669,41 @@ fn synth_from_json(v: &Json, s: &mut SynthSettings) {
             };
         }
     }
-    s.attack = clamp(as_f64(get(v, "attack"), s.attack as f64), 0.0, 20.0) as f32;
-    s.decay = clamp(as_f64(get(v, "decay"), s.decay as f64), 0.0, 20.0) as f32;
-    s.sustain = clamp(as_f64(get(v, "sustain"), s.sustain as f64), 0.0, 1.0) as f32;
-    s.release = clamp(as_f64(get(v, "release"), s.release as f64), 0.0, 20.0) as f32;
-    s.cutoff = clamp(as_f64(get(v, "cutoff"), s.cutoff as f64), 20.0, 20000.0) as f32;
-    s.resonance = clamp(as_f64(get(v, "resonance"), s.resonance as f64), 0.0, 1.0) as f32;
-    s.filter_type = as_i64(get(v, "filterType"), s.filter_type as i64) as i32;
+    if let Some(Json::Array(a)) = get(v, "adsr") {
+        if a.len() >= 4 {
+            s.attack = clamp(a[0].loose_f64(), 0.0, 20.0) as f32;
+            s.decay = clamp(a[1].loose_f64(), 0.0, 20.0) as f32;
+            s.sustain = clamp(a[2].loose_f64(), 0.0, 1.0) as f32;
+            s.release = clamp(a[3].loose_f64(), 0.0, 20.0) as f32;
+        }
+    }
+    if let Some(Json::Array(f)) = get(v, "filter") {
+        if f.len() >= 2 {
+            s.cutoff = clamp(f[0].loose_f64(), 20.0, 20000.0) as f32;
+            s.resonance = clamp(f[1].loose_f64(), 0.0, 1.0) as f32;
+            s.filter_type = f.get(2).map(|x| x.loose_f64() as i32).unwrap_or(0);
+        }
+    }
     s.ladder = as_bool(get(v, "ladder"), s.ladder);
     s.chorus = as_i64(get(v, "chorus"), s.chorus as i64) as i32;
-    s.stereo_tremolo = as_f64(get(v, "tremolo"), s.stereo_tremolo as f64) as f32;
-    s.vibrato_cents = as_f64(get(v, "vibrato"), s.vibrato_cents as f64) as f32;
+    s.stereo_tremolo = as_f64(get(v, "stereoTremolo"), s.stereo_tremolo as f64) as f32;
+    s.vibrato_cents = as_f64(get(v, "vibratoCents"), s.vibrato_cents as f64) as f32;
     s.key_track = as_f64(get(v, "keyTrack"), s.key_track as f64) as f32;
     s.filter_env = envelope_from_json(get(v, "filterEnv"), 10.0);
     s.pitch_env = envelope_from_json(get(v, "pitchEnv"), 48.0);
     lfos_from_json(get(v, "lfo"), &mut s.lfo);
     s.mono = as_bool(get(v, "mono"), s.mono);
     s.porta = as_bool(get(v, "porta"), s.porta);
-    s.porta_beats = as_f64(get(v, "portaBeats"), s.porta_beats as f64) as f32;
+    s.porta_beats = as_f64(get(v, "portaTime"), s.porta_beats as f64) as f32;
     s.am = as_bool(get(v, "am"), s.am);
     s.ring = as_bool(get(v, "ring"), s.ring);
-    s.fm = as_f64(get(v, "fm"), s.fm as f64) as f32;
-    s.fm_decay = as_f64(get(v, "fmDecay"), s.fm_decay as f64) as f32;
-    s.fm_sustain = as_f64(get(v, "fmSustain"), s.fm_sustain as f64) as f32;
+    if let Some(Json::Array(fm)) = get(v, "fm") {
+        if fm.len() >= 3 {
+            s.fm = fm[0].loose_f64() as f32;
+            s.fm_decay = fm[1].loose_f64() as f32;
+            s.fm_sustain = fm[2].loose_f64() as f32;
+        }
+    }
     read_floats(get(v, "spectrum"), &mut s.spectrum);
     read_floats(get(v, "spectrumPhase"), &mut s.spectrum_phase);
     read_floats(get(v, "spectrumDecay"), &mut s.spectrum_decay);
@@ -1086,28 +1179,29 @@ fn groove_pool_to_json(pool: &GroovePool) -> Json {
 fn groove_pool_from_json(v: Option<&Json>) -> GroovePool {
     let mut pool = GroovePool::default();
     let Some(v) = v else { return pool };
-    pool.amount = clamp(as_f64(get(v, "amount"), 1.0), 0.0, 1.0) as f32;
+    pool.amount = clamp(as_f64(get(v, "amount"), 1.0), 0.0, lynx_core::song::groove::MAX_AMOUNT as f64) as f32;
     for g in list(get(v, "grooves")) {
         let id = as_i64(get(g, "id"), 0) as u32;
         if id == 0 || pool.grooves.iter().any(|x| x.id == id) {
             continue;
         }
+        let base = match as_i64(get(g, "base"), 3).clamp(0, 5) {
+            0 => GrooveBase::Quarter,
+            1 => GrooveBase::Eighth,
+            2 => GrooveBase::EighthTriplet,
+            4 => GrooveBase::SixteenthTriplet,
+            5 => GrooveBase::ThirtySecond,
+            _ => GrooveBase::Sixteenth,
+        };
         let mut groove = Groove {
             id,
             name: as_str(get(g, "name")),
-            base: match as_i64(get(g, "base"), 3) {
-                0 => GrooveBase::Quarter,
-                1 => GrooveBase::Eighth,
-                2 => GrooveBase::EighthTriplet,
-                4 => GrooveBase::SixteenthTriplet,
-                5 => GrooveBase::ThirtySecond,
-                _ => GrooveBase::Sixteenth,
-            },
-            quantize: as_f64(get(g, "quantize"), 0.0) as f32,
-            timing: as_f64(get(g, "timing"), 1.0) as f32,
-            random: as_f64(get(g, "random"), 0.0) as f32,
-            velocity: as_f64(get(g, "velocity"), 0.0) as f32,
-            length: as_i64(get(g, "length"), 4 * 960).max(1),
+            base,
+            quantize: clamp(as_f64(get(g, "quantize"), 0.0), 0.0, 1.0) as f32,
+            timing: clamp(as_f64(get(g, "timing"), 1.0), 0.0, 1.0) as f32,
+            random: clamp(as_f64(get(g, "random"), 0.0), 0.0, 1.0) as f32,
+            velocity: clamp(as_f64(get(g, "velocity"), 0.0), -1.0, 1.0) as f32,
+            length: as_i64(get(g, "length"), 4 * 960).max(lynx_core::song::groove::base_ticks(base)),
             points: Vec::new(),
         };
         if let Some(Json::Array(points)) = get(g, "points") {
@@ -1853,11 +1947,16 @@ fn clip_grid_to_json(g: &ClipGrid, envelopes: Option<&[i32]>) -> Json {
             ])
         })
         .collect();
-    let slots: Vec<Json> = g
-        .slots
+    let clips: Vec<Json> = g
+        .clips
         .iter()
-        .map(|s| {
-            obj(vec![
+        .filter_map(|c| {
+            let index = c.grid_slot;
+            if index < 0 || index as usize >= g.slots.len() {
+                return None;
+            }
+            let s = &g.slots[index as usize];
+            Some(obj(vec![
                 ("scene", integer(s.scene as i64)),
                 ("name", text(&s.name)),
                 ("colour", integer(s.colour as i64)),
@@ -1872,13 +1971,9 @@ fn clip_grid_to_json(g: &ClipGrid, envelopes: Option<&[i32]>) -> Json {
                 ("clipScale", arr(vec![flag(s.own_scale), flag(s.scale_on), integer(s.scale_root as i64), integer(s.scale_index as i64)])),
                 ("inactive", flag(!s.active)),
                 ("follow", follow_to_json(&s.follow)),
-            ])
+                ("clip", arr(vec![clip_to_json_with(c, envelopes)])),
+            ]))
         })
-        .collect();
-    let clips: Vec<Json> = g
-        .clips
-        .iter()
-        .map(|c| obj(vec![("slot", integer(c.grid_slot as i64)), ("clip", clip_to_json_with(c, envelopes))]))
         .collect();
     obj(vec![
         ("quant", integer(launch_quant_value(g.global_quant))),
@@ -1886,7 +1981,6 @@ fn clip_grid_to_json(g: &ClipGrid, envelopes: Option<&[i32]>) -> Json {
         ("followActions", flag(g.follow_actions)),
         ("scenes", arr(scenes)),
         ("clips", arr(clips)),
-        ("slots", arr(slots)),
         ("mixerView", mixer_view_to_json(&g.mixer_view)),
         (
             "cue",
@@ -2786,16 +2880,18 @@ fn patcher_to_json(d: &PatcherDoc) -> Json {
         .nodes
         .iter()
         .map(|n| {
-            let mut o = vec![
-                ("generator", flag(n.generator)),
+            let mut o = if n.generator {
+                vec![("channel", channel_to_json(&n.channel))]
+            } else {
+                vec![("effect", effect_to_json(&n.effect))]
+            };
+            o.extend([
                 ("label", text(&n.label)),
                 ("x", number(n.x as f64)),
                 ("y", number(n.y as f64)),
-                ("effect", effect_to_json(&n.effect)),
-                ("channel", channel_to_json(&n.channel)),
                 ("paramIns", ints_to_json(&n.param_ins)),
                 ("paramOuts", ints_to_json(&n.param_outs)),
-            ];
+            ]);
             if !n.bus_heads.is_empty() {
                 o.push((
                     "busHeads",
@@ -2819,7 +2915,7 @@ fn patcher_to_json(d: &PatcherDoc) -> Json {
         .wires
         .iter()
         .map(|w| {
-            arr(vec![
+            let mut values = vec![
                 integer(w.kind as i64),
                 integer(w.from as i64),
                 integer(w.from_port as i64),
@@ -2827,92 +2923,111 @@ fn patcher_to_json(d: &PatcherDoc) -> Json {
                 integer(w.to_port as i64),
                 number(w.gain as f64),
                 flag(w.enabled),
-                floats_to_json(&w.curve),
-                integer(w.zone as i64),
-                number(w.pan as f64),
-                integer(w.gain_source as i64),
-            ])
+            ];
+            values.extend(w.curve.iter().map(|v| number(*v as f64)));
+            arr(values)
         })
         .collect();
     let published: Vec<Json> = d
         .published
         .iter()
-        .map(|p| arr(vec![integer(p.node as i64), integer(p.param as i64), floats_to_json(&p.curve), text(&p.name)]))
+        .map(|p| {
+            let mut values = vec![integer(p.node as i64), integer(p.param as i64), text(&p.name)];
+            values.extend(p.curve.iter().map(|v| number(*v as f64)));
+            arr(values)
+        })
         .collect();
     let surface: Vec<Json> = d
         .surface
         .iter()
         .map(|s| {
-            arr(vec![
+            let mut values = vec![
                 integer(s.kind as i64),
                 text(&s.name),
                 number(s.value as f64),
                 number(s.value_y as f64),
                 number(s.x as f64),
                 number(s.y as f64),
-                number(s.size as f64),
-                integer(s.midi_number as i64),
-                integer(s.midi_low as i64),
-                integer(s.midi_high as i64),
-            ])
-        })
-        .collect();
-    let zones: Vec<Json> = d
-        .zones
-        .iter()
-        .map(|z| {
-            obj(vec![
-                ("key", patch_zone_to_json(&z.key)),
-                ("velocity", patch_zone_to_json(&z.velocity)),
-                ("select", patch_zone_to_json(&z.select)),
-                ("selector", integer(z.selector as i64)),
-                ("selectorMin", number(z.selector_min as f64)),
-                ("selectorMax", number(z.selector_max as f64)),
-                ("scalesVelocity", flag(z.selector_scales_velocity)),
-                ("filtersCtrl", flag(z.selector_filters_ctrl)),
-                ("playKey", integer(z.play_key as i64)),
-                ("choke", integer(z.choke as i64)),
-                ("chokeNode", integer(z.choke_node as i64)),
-            ])
+            ];
+            if s.size != 1.0 || s.midi != lynx_core::song::values::SurfaceMidi::None {
+                values.push(number(s.size as f64));
+            }
+            if s.midi != lynx_core::song::values::SurfaceMidi::None {
+                values.push(integer(s.midi as i64));
+                values.push(integer(s.midi_number as i64));
+                values.push(integer(s.midi_low as i64));
+                values.push(integer(s.midi_high as i64));
+            }
+            arr(values)
         })
         .collect();
     let mut o = vec![
         ("nodes", arr(nodes)),
         ("wires", arr(wires)),
-        ("published", arr(published)),
-        ("input", arr(vec![number(d.input_x as f64), number(d.input_y as f64)])),
-        ("output", arr(vec![number(d.output_x as f64), number(d.output_y as f64)])),
-        ("outputTracks", ints_to_json(&d.output_tracks)),
-        ("fromMidiPorts", ints_to_json(&d.from_midi_ports)),
-        ("toMidiPorts", ints_to_json(&d.to_midi_ports)),
-        ("fromNotesHidden", flag(d.from_notes_hidden)),
-        ("surface", arr(surface)),
-        ("surfaceAt", arr(vec![number(d.surface_x as f64), number(d.surface_y as f64)])),
-        ("zones", arr(zones)),
+        ("io", arr(vec![
+            number(d.input_x as f64),
+            number(d.input_y as f64),
+            number(d.output_x as f64),
+            number(d.output_y as f64),
+        ])),
     ];
+    if !published.is_empty() {
+        o.push(("published", arr(published)));
+    }
+    if !d.output_tracks.is_empty() {
+        o.push(("outputTracks", ints_to_json(&d.output_tracks)));
+    }
+    if !d.from_midi_ports.is_empty() {
+        o.push(("fromMidiPorts", ints_to_json(&d.from_midi_ports)));
+    }
+    if !d.to_midi_ports.is_empty() {
+        o.push(("toMidiPorts", ints_to_json(&d.to_midi_ports)));
+    }
+    if d.from_notes_hidden {
+        o.push(("fromNotesHidden", flag(true)));
+    }
+    if !surface.is_empty() {
+        o.push(("surface", arr(surface)));
+        o.push(("surfaceAt", arr(vec![number(d.surface_x as f64), number(d.surface_y as f64)])));
+    }
     if d.is_rack() {
         o.push(("rack", rack_to_json(&d.rack[0])));
     }
     obj(o)
 }
 
+fn surface_midi_from(value: i64) -> lynx_core::song::values::SurfaceMidi {
+    use lynx_core::song::values::SurfaceMidi;
+    match value {
+        0 => SurfaceMidi::Cc,
+        1 => SurfaceMidi::Rpn,
+        2 => SurfaceMidi::Nrpn,
+        3 => SurfaceMidi::Pressure,
+        5 => SurfaceMidi::Note,
+        _ => SurfaceMidi::None,
+    }
+}
+
 fn patcher_from_json(v: &Json) -> PatcherDoc {
     let mut d = PatcherDoc::default();
     for n in list(get(v, "nodes")) {
         let mut node = PatchNode {
-            generator: as_bool(get(n, "generator"), false),
             label: as_str(get(n, "label")),
             x: as_f64(get(n, "x"), 0.0) as f32,
             y: as_f64(get(n, "y"), 0.0) as f32,
             ..PatchNode::default()
         };
-        if let Some(e) = get(n, "effect") {
-            if let Some(effect) = effect_from_json(e) {
-                node.effect = effect;
-            }
-        }
         if let Some(c) = get(n, "channel") {
+            node.generator = true;
             node.channel = channel_from_json(c);
+        } else if let Some(effect) = get(n, "effect").and_then(effect_from_json) {
+            node.effect = effect;
+        } else {
+            // an effect from a future version: a pass-through
+            node.effect = lynx_core::song::mixer::EffectSlot {
+                kind: lynx_core::song::mixer::EffectKind::Utility,
+                ..Default::default()
+            };
         }
         for p in list(get(n, "paramIns")) {
             node.param_ins.push(p.loose_f64() as i32);
@@ -2951,25 +3066,43 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
             to_port: as_i64(a.get(4), 0) as i32,
             gain: as_f64(a.get(5), 1.0) as f32,
             enabled: as_bool(a.get(6), true),
-            zone: as_i64(a.get(8), -1) as i32,
-            pan: as_f64(a.get(9), 0.0) as f32,
-            gain_source: as_i64(a.get(10), -1) as i32,
             ..PatchWire::default()
         };
-        if let Some(Json::Array(curve)) = a.get(7) {
-            wire.curve = curve.iter().map(|x| x.loose_f64() as f32).collect();
+        match a.get(7) {
+            // a curve saved as one nested array by an earlier build
+            Some(Json::Array(curve)) => {
+                wire.curve = curve.iter().map(|x| x.loose_f64() as f32).collect();
+                wire.zone = as_i64(a.get(8), -1) as i32;
+                wire.pan = as_f64(a.get(9), 0.0) as f32;
+                wire.gain_source = as_i64(a.get(10), -1) as i32;
+            }
+            // the C++ form: [kind, from, fromPort, to, toPort, gain, on, curve...]
+            _ => wire.curve = a.iter().skip(7).map(|x| x.loose_f64() as f32).collect(),
         }
         d.wires.push(wire);
     }
     for p in list(get(v, "published")) {
         let Json::Array(a) = p else { continue };
-        if a.len() >= 2 {
+        if a.len() >= 3 {
             let mut param = PatchParam { node: as_i64(a.first(), -1) as i32, param: as_i64(a.get(1), 0) as i32, ..PatchParam::default() };
-            if let Some(Json::Array(curve)) = a.get(2) {
+            if let Json::Array(curve) = &a[2] {
+                // an earlier build: [node, param, curve, name]
                 param.curve = curve.iter().map(|x| x.loose_f64() as f32).collect();
+                param.name = a.get(3).map(|x| x.loose_str().to_owned()).unwrap_or_default();
+            } else {
+                // the C++ form: [node, param, name, curve...]
+                param.name = a[2].loose_str().to_owned();
+                param.curve = a[3..].iter().map(|x| x.loose_f64() as f32).collect();
             }
-            param.name = a.get(3).map(|x| x.loose_str().to_owned()).unwrap_or_default();
             d.published.push(param);
+        }
+    }
+    if let Some(Json::Array(io)) = get(v, "io") {
+        if io.len() == 4 {
+            d.input_x = io[0].loose_f64() as f32;
+            d.input_y = io[1].loose_f64() as f32;
+            d.output_x = io[2].loose_f64() as f32;
+            d.output_y = io[3].loose_f64() as f32;
         }
     }
     if let Some(Json::Array(io)) = get(v, "input") {
@@ -2996,7 +3129,7 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
     d.from_notes_hidden = as_bool(get(v, "fromNotesHidden"), false);
     for s in list(get(v, "surface")) {
         let Json::Array(a) = s else { continue };
-        if a.len() < 10 {
+        if a.len() < 6 {
             continue;
         }
         let kind = match as_i64(a.first(), 0) {
@@ -3006,19 +3139,31 @@ fn patcher_from_json(v: &Json) -> PatcherDoc {
             4 => SurfaceControlKind::Xy,
             _ => SurfaceControlKind::Knob,
         };
-        d.surface.push(SurfaceControl {
+        let mut control = SurfaceControl {
             kind,
             name: a[1].loose_str().to_owned(),
             value: a[2].loose_f64() as f32,
             value_y: a[3].loose_f64() as f32,
             x: a[4].loose_f64() as f32,
             y: a[5].loose_f64() as f32,
-            size: a[6].loose_f64() as f32,
-            midi_number: a[7].loose_f64() as i32,
-            midi_low: a[8].loose_f64() as i32,
-            midi_high: a[9].loose_f64() as i32,
             ..SurfaceControl::default()
-        });
+        };
+        if a.len() >= 7 {
+            control.size = a[6].loose_f64() as f32;
+        }
+        if a.len() >= 11 {
+            // the C++ form: [.., size, midi type, number, low, high]
+            control.midi = surface_midi_from(as_i64(a.get(7), -1));
+            control.midi_number = a[8].loose_f64() as i32;
+            control.midi_low = a[9].loose_f64() as i32;
+            control.midi_high = a[10].loose_f64() as i32;
+        } else if a.len() == 10 {
+            // an earlier build: [.., size, midi number, low, high]
+            control.midi_number = a[7].loose_f64() as i32;
+            control.midi_low = a[8].loose_f64() as i32;
+            control.midi_high = a[9].loose_f64() as i32;
+        }
+        d.surface.push(control);
     }
     if let Some(Json::Array(at)) = get(v, "surfaceAt") {
         if at.len() == 2 {
@@ -3281,6 +3426,9 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     }
     root.push(("masterPitch", number(song.master_pitch as f64)));
     root.push(("mainVolume", number(song.main_volume as f64)));
+    if !song.data_folder.is_empty() {
+        root.push(("dataFolder", text(&song.data_folder)));
+    }
     root.push(("currentPattern", integer(song.current_pattern as i64)));
 
     if !song.info.empty() {
@@ -3386,6 +3534,28 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     if !song.modulators.is_empty() {
         root.push(("modulators", modulators_to_json(&song.modulators)));
     }
+    if !song.vcas.is_empty() {
+        let vcas: Vec<Json> = song
+            .vcas
+            .iter()
+            .map(|v| {
+                let mut o = vec![("name", text(&v.name))];
+                if v.colour != 0 {
+                    o.push(("colour", text(&format!("{:06x}", v.colour & 0xFFFFFF))));
+                }
+                o.push(("level", number(v.level as f64)));
+                if v.muted {
+                    o.push(("muted", flag(true)));
+                }
+                o.push(("members", arr(v.members.iter().map(|m| integer(*m as i64)).collect())));
+                if v.parent >= 0 {
+                    o.push(("parent", integer(v.parent as i64)));
+                }
+                obj(o)
+            })
+            .collect();
+        root.push(("vcas", arr(vcas)));
+    }
     if !song.initial_values.is_empty() {
         root.push(("initialValues", initial_values_to_json(&song.initial_values)));
     }
@@ -3396,6 +3566,12 @@ pub fn to_json(song: &Song, stamp_version: bool) -> String {
     }
     if song.loop_off {
         root.push(("loopOff", flag(true)));
+    }
+    if song.export_markers {
+        root.push(("exportMarkers", flag(true)));
+    }
+    if !song.tracker.is_default() {
+        root.push(("tracker", tracker_to_json(&song.tracker)));
     }
     if !song.project_id.is_empty() {
         root.push(("projectId", text(&song.project_id)));
@@ -3447,12 +3623,37 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     if c.group >= 0 {
         o.push(("group", integer(c.group as i64)));
     }
+    if !c.key_labels.is_empty() {
+        let labels: Vec<(String, Json)> =
+            c.key_labels.iter().map(|(key, label)| (key.to_string(), text(label))).collect();
+        o.push(("keyLabels", obj(labels)));
+    }
     o.push(("samplerSettings", sampler_to_json(&c.sampler)));
     o.push(("synthSettings", synth_to_json(&c.synth)));
     if !c.zones.is_empty() {
         o.push(("zones", zones_to_json(&c.zones)));
     }
-    o.push(("arp", arp_to_json(&c.arp)));
+    if c.arp.enabled() {
+        o.push((
+            "arp",
+            arr(vec![
+                integer(c.arp.direction as i64),
+                integer(c.arp.range as i64),
+                number(c.arp.step_beats as f64),
+                number(c.arp.gate as f64),
+                integer(c.arp.repeat as i64),
+            ]),
+        ));
+        o.push((
+            "arpFl",
+            obj(vec![
+                ("chord", arr(c.arp.chord.iter().map(|x| integer(*x as i64)).collect())),
+                ("chordSustain", flag(c.arp.chord_sustain)),
+                ("slide", flag(c.arp.slide)),
+                ("octaveRepeat", integer(c.arp.octave_repeat as i64)),
+            ]),
+        ));
+    }
     o.push(("misc", misc_to_json(&c.misc)));
     if !c.layer.children.is_empty() || c.layer.random || c.layer.crossfade || c.layer.sequential || c.layer.fade != 0.0 {
         o.push((
@@ -3484,15 +3685,6 @@ fn channel_to_json(c: &ChannelDef) -> Json {
     }
     if !c.poly_edit.is_empty() {
         o.push(("polyEdit", text(&base64_encode(&c.poly_edit))));
-    }
-    if !c.sampler.fl_channel.is_empty() {
-        o.push(("flChannel", ints_to_json(&c.sampler.fl_channel)));
-    }
-    if !c.sampler.fl_volume_envelope.is_empty() {
-        o.push(("flVolumeEnvelope", ints_to_json(&c.sampler.fl_volume_envelope)));
-    }
-    if !c.sampler.flm_pad.is_empty() {
-        o.push(("flmPad", floats_to_json(&c.sampler.flm_pad)));
     }
     o.push(("plugin", plugin_to_json(&c.plugin)));
     obj(o)
@@ -3527,6 +3719,15 @@ fn channel_from_json(v: &Json) -> ChannelDef {
     c.engine_rev = as_i64(get(v, "engineRev"), 0) as i32;
     c.swing_mix = clamp(as_f64(get(v, "swingMix"), 1.0), 0.0, 1.0) as f32;
     c.group = as_i64(get(v, "group"), -1) as i32;
+    if let Some(Json::Object(labels)) = get(v, "keyLabels") {
+        for (key, value) in labels {
+            let number = key.parse::<i32>().unwrap_or(0);
+            let label = value.loose_str().trim();
+            if (0..128).contains(&number) && !label.is_empty() {
+                c.key_labels.insert(number, label.to_owned());
+            }
+        }
+    }
     if let Some(s) = get(v, "samplerSettings") {
         sampler_from_json(s, &mut c.sampler);
     }
@@ -3534,8 +3735,25 @@ fn channel_from_json(v: &Json) -> ChannelDef {
         synth_from_json(s, &mut c.synth);
     }
     c.zones = zones_from_json(get(v, "zones"));
-    if let Some(a) = get(v, "arp") {
-        arp_from_json(a, &mut c.arp);
+    match get(v, "arp") {
+        Some(Json::Array(a)) if a.len() >= 5 => {
+            c.arp.direction = clamp(a[0].loose_f64(), 0.0, 5.0) as i32;
+            c.arp.range = clamp(a[1].loose_f64(), 1.0, 4.0) as i32;
+            c.arp.step_beats = clamp(a[2].loose_f64(), 1.0 / 192.0, 4.0) as f32;
+            c.arp.gate = clamp(a[3].loose_f64(), 0.05, 128.0 / 48.0) as f32;
+            c.arp.repeat = clamp(a[4].loose_f64(), 1.0, 16.0) as i32;
+        }
+        // an earlier build wrote the whole object here
+        Some(arp) => arp_from_json(arp, &mut c.arp),
+        None => {}
+    }
+    if let Some(fl) = get(v, "arpFl") {
+        if let Some(Json::Array(chord)) = get(fl, "chord") {
+            c.arp.chord = chord.iter().map(|x| clamp(x.loose_f64(), -48.0, 48.0) as i32).collect();
+        }
+        c.arp.chord_sustain = as_bool(get(fl, "chordSustain"), c.arp.chord_sustain);
+        c.arp.slide = as_bool(get(fl, "slide"), c.arp.slide);
+        c.arp.octave_repeat = clamp(as_i64(get(fl, "octaveRepeat"), c.arp.octave_repeat as i64) as f64, 0.0, 16.0) as i32;
     }
     if let Some(m) = get(v, "misc") {
         misc_from_json(m, &mut c.misc);
@@ -3569,9 +3787,6 @@ fn channel_from_json(v: &Json) -> ChannelDef {
         }
     }
     c.poly_edit = base64_decode(&as_str(get(v, "polyEdit"))).unwrap_or_default();
-    read_ints(get(v, "flChannel"), &mut c.sampler.fl_channel);
-    read_ints(get(v, "flVolumeEnvelope"), &mut c.sampler.fl_volume_envelope);
-    c.sampler.flm_pad = read_float_vec(get(v, "flmPad"));
     if let Some(p) = get(v, "plugin") {
         c.plugin = plugin_from_json(p);
     }
@@ -4141,8 +4356,14 @@ fn mixer_to_json(t: &MixerTrack) -> Json {
         ("muted", flag(t.muted)),
         ("solo", flag(t.solo)),
     ];
+    if t.cue {
+        o.push(("cue", flag(true)));
+    }
     if t.colour != 0 {
         o.push(("colour", text(&format!("{:06x}", t.colour & 0xFFFFFF))));
+    }
+    if !t.record_to.is_empty() {
+        o.push(("recordTo", text(&t.record_to)));
     }
     if !t.effects.is_empty() {
         o.push(("effects", arr(t.effects.iter().map(effect_to_json).collect())));
@@ -4165,9 +4386,11 @@ fn mixer_from_json(v: &Json) -> MixerTrack {
     t.pan = clamp(as_f64(get(v, "pan"), 0.0), -1.0, 1.0) as f32;
     t.muted = as_bool(get(v, "muted"), false);
     t.solo = as_bool(get(v, "solo"), false);
+    t.cue = as_bool(get(v, "cue"), false);
     if let Some(colour) = get(v, "colour") {
         t.colour = 0xFF00_0000 | u32::from_str_radix(colour.loose_str(), 16).unwrap_or(0);
     }
+    t.record_to = as_str(get(v, "recordTo"));
     for e in list(get(v, "effects")) {
         if let Some(effect) = effect_from_json(e) {
             t.effects.push(effect);
@@ -4181,6 +4404,52 @@ fn mixer_from_json(v: &Json) -> MixerTrack {
                 level: a[1].loose_f64() as f32,
                 ..Default::default()
             });
+        }
+    }
+    t
+}
+
+// The tracker editor's view settings (round 190nw): written only when changed.
+fn tracker_to_json(t: &TrackerSettings) -> Json {
+    let mut o = vec![
+        ("rowsPerBeat", integer(t.rows_per_beat as i64)),
+        ("pan", flag(t.show_pan)),
+        ("delay", flag(t.show_delay)),
+        ("fx", flag(t.show_fx)),
+    ];
+    if !t.groups.is_empty() {
+        let groups: Vec<Json> = t
+            .groups
+            .iter()
+            .map(|g| {
+                let channels: Vec<Json> =
+                    g.channels.iter().map(|uid| text(&lynx_core::song::session_ids::to_hex(*uid))).collect();
+                obj(vec![("name", text(&g.name)), ("channels", arr(channels))])
+            })
+            .collect();
+        o.push(("groups", arr(groups)));
+    }
+    obj(o)
+}
+
+fn tracker_from_json(v: &Json) -> TrackerSettings {
+    let mut t = TrackerSettings::default();
+    t.rows_per_beat = as_i64(get(v, "rowsPerBeat"), 0)
+        .clamp(TrackerSettings::MIN_ROWS_PER_BEAT as i64, TrackerSettings::MAX_ROWS_PER_BEAT as i64)
+        as i32;
+    t.show_pan = as_bool(get(v, "pan"), false);
+    t.show_delay = get(v, "delay").map_or(true, |d| as_bool(Some(d), true));
+    t.show_fx = get(v, "fx").map_or(true, |f| as_bool(Some(f), true));
+    for g in list(get(v, "groups")) {
+        let mut group = TrackerGroup { name: as_str(get(g, "name")), channels: Vec::new() };
+        for c in list(get(g, "channels")) {
+            let uid = uid_from_json(Some(c));
+            if uid != 0 {
+                group.channels.push(uid);
+            }
+        }
+        if group.channels.len() >= 2 {
+            t.groups.push(group);
         }
     }
     t
@@ -4212,6 +4481,7 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     song.channel_groups = list(get(&root, "channelGroups")).iter().map(|v| as_str(Some(v))).collect();
     song.master_pitch = clamp(as_f64(get(&root, "masterPitch"), 0.0), -1200.0, 1200.0) as f32;
     song.main_volume = clamp(as_f64(get(&root, "mainVolume"), Song::default().main_volume as f64), 0.0, 1.0) as f32;
+    song.data_folder = as_str(get(&root, "dataFolder"));
 
     if let Some(info) = get(&root, "info") {
         song.info.title = as_str(get(info, "title"));
@@ -4280,6 +4550,24 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
     playlist_versions_from_root(&root, &mut song.playlist_tracks, &mut song.clip_notes, counts, song.clip_envelopes.len());
     modulators_from_json(get(&root, "modulators"), &mut song.modulators);
     modulators_from_json(get(&root, "modulators190ox"), &mut song.modulators);
+    for v in list(get(&root, "vcas")) {
+        let mut vca = lynx_core::song::mixer::Vca { name: as_str(get(v, "name")), ..Default::default() };
+        if let Some(colour) = get(v, "colour") {
+            vca.colour = 0xFF00_0000 | u32::from_str_radix(colour.loose_str(), 16).unwrap_or(0);
+        }
+        vca.level = clamp(as_f64(get(v, "level"), vca.level as f64), 0.0, 1.0) as f32;
+        vca.muted = as_bool(get(v, "muted"), false);
+        for m in list(get(v, "members")) {
+            let member = m.loose_f64() as i32;
+            if member > 0 && member < lynx_core::song::meter::MAX_MIXER_TRACKS {
+                vca.members.push(member);
+            }
+        }
+        vca.members.sort_unstable();
+        vca.members.dedup();
+        vca.parent = as_i64(get(v, "parent"), -1) as i32;
+        song.vcas.push(vca);
+    }
     song.initial_values = initial_values_from_json(get(&root, "initialValues"));
 
     song.mode = if as_str(get(&root, "mode")) == "song" { PlayMode::Song } else { PlayMode::Pattern };
@@ -4290,6 +4578,10 @@ pub fn from_json_with_version(json: &str) -> Result<(Song, String), String> {
         }
     }
     song.loop_off = as_bool(get(&root, "loopOff"), false);
+    song.export_markers = as_bool(get(&root, "exportMarkers"), false);
+    if let Some(t) = get(&root, "tracker") {
+        song.tracker = tracker_from_json(t);
+    }
     song.project_id = as_str(get(&root, "projectId"));
     song.next_uid = uid_from_json(get(&root, "nextUid"));
     if let Some(Json::Array(ids)) = get(&root, "arrangementUids") {
@@ -4849,5 +5141,64 @@ mod codec_tests {
         // the grid entry's only clip is invalid, so the entry is dropped whole
         assert!(loaded.clip_grid.as_ref().unwrap().clips.is_empty());
         assert!(loaded.clip_grid.as_ref().unwrap().slots.is_empty());
+    }
+
+    // `groovePoolFromVar`: amount clamps to `groove::maxAmount` (130 %), an id of 0 or a
+    // repeated id is dropped, base clamps to the enum, the four amounts to their ranges,
+    // length is at least the base's ticks, and each point pair clamps then sorts stably.
+    #[test]
+    fn groove_pool_reading_clamps_like_the_cpp() {
+        let doc = concat!(
+            "{\"format\":\"lynx-project\",\"version\":1,\"patterns\":[{}],",
+            "\"grooves\":{\"amount\":5,\"grooves\":[",
+            "{\"id\":0,\"name\":\"zero\"},",
+            "{\"id\":7,\"name\":\"kept\",\"base\":99,\"quantize\":-2,\"timing\":2,\"random\":-0.5,",
+            "\"velocity\":-9,\"length\":0,\"points\":[480,0.5,120,2,120,0.25,9999,-1]},",
+            "{\"id\":7,\"name\":\"duplicate\"},",
+            "{\"id\":8,\"name\":\"second\",\"base\":-1,\"length\":64,\"points\":[63,1,7]}",
+            "]}}"
+        );
+        let loaded = from_json(doc).unwrap();
+        let pool = &loaded.grooves;
+        assert_eq!(pool.grooves.len(), 2);
+        assert_eq!(pool.amount, 1.3);
+
+        let kept = &pool.grooves[0];
+        assert_eq!(kept.id, 7);
+        assert_eq!(kept.name, "kept");
+        assert_eq!(kept.base, GrooveBase::ThirtySecond);
+        assert_eq!(kept.quantize, 0.0);
+        assert_eq!(kept.timing, 1.0);
+        assert_eq!(kept.random, 0.0);
+        assert_eq!(kept.velocity, -1.0);
+        // length 0 -> the base's ticks (1/32 = 120), and points clamp to 0..length - 1
+        assert_eq!(kept.length, lynx_core::song::groove::base_ticks(GrooveBase::ThirtySecond));
+        assert_eq!(
+            kept.points,
+            vec![
+                GroovePoint { tick: 119, velocity: 0.5 },
+                GroovePoint { tick: 119, velocity: 1.0 },
+                GroovePoint { tick: 119, velocity: 0.25 },
+                GroovePoint { tick: 119, velocity: 0.0 },
+            ]
+        );
+
+        let second = &pool.grooves[1];
+        assert_eq!(second.base, GrooveBase::Quarter);
+        assert_eq!(second.length, lynx_core::song::groove::base_ticks(GrooveBase::Quarter));
+        // the odd trailing point value is ignored
+        assert_eq!(second.points, vec![GroovePoint { tick: 63, velocity: 1.0 }]);
+
+        // a negative amount takes the floor, and a pool that is not an object is the default
+        let low = from_json(
+            "{\"format\":\"lynx-project\",\"version\":1,\"patterns\":[{}],\"grooves\":{\"amount\":-3}}",
+        )
+        .unwrap();
+        assert_eq!(low.grooves.amount, 0.0);
+        let other = from_json(
+            "{\"format\":\"lynx-project\",\"version\":1,\"patterns\":[{}],\"grooves\":[1,2]}",
+        )
+        .unwrap();
+        assert_eq!(other.grooves, GroovePool::default());
     }
 }

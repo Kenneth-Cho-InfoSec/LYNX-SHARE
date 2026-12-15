@@ -174,6 +174,38 @@ pub fn without_lynx_mark(caption: &str) -> String {
     }
 }
 
+/// Where the Extras page's switches stand: the line beside the FL-exact / Recommended buttons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageState {
+    pub on: i32,
+    pub at_default: i32,
+    pub fl_exact: i32,
+    pub text: String,
+}
+
+/// `ExtrasPage::refresh`: counts the switches that are on, at their default and at FL-exact, and
+/// says which of the three the page is.
+pub fn page_state(items: &[Item], is_on: impl Fn(&str) -> bool) -> PageState {
+    let mut on = 0;
+    let mut at_default = 0;
+    let mut fl_exact = 0;
+    for item in items {
+        let lit = is_on(item.id);
+        on += lit as i32;
+        at_default += (lit == default_on(item.id)) as i32;
+        fl_exact += (lit == fl_exact_on(item.id)) as i32;
+    }
+    let n = items.len() as i32;
+    let text = if at_default == n {
+        format!("Now: Recommended ({on} of {n} on)")
+    } else if fl_exact == n {
+        "Now: FL-exact".to_string()
+    } else {
+        format!("Now: your own choice ({on} of {n} on)")
+    };
+    PageState { on, at_default, fl_exact, text }
+}
+
 // --- the defaults -------------------------------------------------------------------------------
 
 /// On by default since 0.1.32 (visual only, no gesture, file or sound change).
@@ -590,6 +622,30 @@ mod tests {
     fn uxtracks190tp_and_audioedit190st_visual_extras() {
         assert!(!is_visual("playlist.dragMovesTracks") && !is_visual("editing.pasteOsFiles"));
         assert!(is_visual("playlist.sliceHoverLine") && !is_visual("playlist.sliceEscape"));
+    }
+
+    // SettingsPages.cpp ExtrasPage::refresh
+    #[test]
+    fn the_extras_page_says_where_its_switches_stand() {
+        let items: Vec<Item> = ["general.escCloses", "simple.loopDetect"]
+            .iter()
+            .filter_map(|id| ITEMS.iter().find(|i| i.id == *id).copied())
+            .collect();
+        assert_eq!(items.len(), 2);
+        // every switch at its default
+        let recommended = page_state(&items, default_on);
+        assert_eq!((recommended.on, recommended.at_default, recommended.fl_exact), (2, 2, 1));
+        assert_eq!(recommended.text, "Now: Recommended (2 of 2 on)");
+        // every switch as FL has it
+        let fl = page_state(&items, fl_exact_on);
+        assert_eq!((fl.on, fl.at_default, fl.fl_exact), (1, 1, 2));
+        assert_eq!(fl.text, "Now: FL-exact");
+        // neither
+        let own = page_state(&items, |id| id == "simple.loopDetect");
+        assert_eq!((own.on, own.at_default, own.fl_exact), (1, 1, 0));
+        assert_eq!(own.text, "Now: your own choice (1 of 2 on)");
+        // an empty page is "Recommended"
+        assert_eq!(page_state(&[], |_| false).text, "Now: Recommended (0 of 0 on)");
     }
 
     // SettingsPages.cpp ExtrasPage::withoutLynxMark

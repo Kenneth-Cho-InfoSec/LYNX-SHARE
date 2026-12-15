@@ -2,6 +2,7 @@
 
 pub mod als_warp_modes;
 pub mod auto_warp;
+pub mod clip_sample;
 pub mod clip_warp;
 pub mod gross_beat;
 pub mod gross_beat_locator;

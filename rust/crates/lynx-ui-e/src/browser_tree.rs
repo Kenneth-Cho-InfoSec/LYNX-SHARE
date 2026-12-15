@@ -3,6 +3,7 @@
 //! rows and the row menus as data. The JUCE tree, the engine and the callbacks stay the host.
 
 use lynx_core_g::samplerimport;
+use lynx_platform::search_query;
 
 use crate::browser_rows::{extension, has_extension, is_audio, Category};
 
@@ -192,6 +193,25 @@ pub fn sections_to_open(rows: &[CategoryRow], wanted: &[Category]) -> Vec<usize>
     rows.iter()
         .enumerate()
         .filter(|(_, r)| wanted.contains(&r.category) && !r.expanded)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A Current-project row `projectMatches` searches: its section and the label it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectRow<'a> {
+    pub category: Category,
+    pub label: &'a str,
+}
+
+/// The Current-project rows matching a query (`projectMatches`): History is skipped, then
+/// `search::matches` on the label (case-insensitive words, AND / OR / NOT, wildcards), in listing
+/// order. Returns the row indexes.
+pub fn project_matches(query: &str, rows: &[ProjectRow<'_>]) -> Vec<usize> {
+    let parsed = search_query::parse(query);
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| r.category != Category::History && search_query::matches_query(&parsed, r.label))
         .map(|(i, _)| i)
         .collect()
 }
@@ -572,5 +592,40 @@ mod tests {
         let no_index = item_menu(ProjectItemKind::Automation, "Filter", "", ItemMenuState { index: -1, ..Default::default() });
         let ItemMenuPlan::Lines(lines) = no_index else { panic!("automation lines") };
         assert!(!lines.iter().any(|l| matches!(l, MenuLine::Item { action: MenuAction::DeleteAutomation, .. })));
+    }
+
+    // BrowserComponent.cpp: FileTree::projectMatches (PROJECT tab search)
+    #[test]
+    fn project_search_matches_the_labels_with_the_search_query() {
+        let rows = [
+            ProjectRow { category: Category::Patterns, label: "Kick pattern" },
+            ProjectRow { category: Category::Generators, label: "Bass synth" },
+            ProjectRow { category: Category::Samples, label: "kick 01.wav" },
+            ProjectRow { category: Category::Effects, label: "Reverb" },
+        ];
+        // no query: every row (search::matches with no term is true)
+        assert_eq!(project_matches("", &rows), vec![0, 1, 2, 3]);
+        // case-insensitive substring
+        assert_eq!(project_matches("KICK", &rows), vec![0, 2]);
+        // words are AND-ed, OR splits groups, NOT / - exclude, wildcards
+        assert_eq!(project_matches("kick pattern", &rows), vec![0]);
+        assert_eq!(project_matches("reverb OR bass", &rows), vec![1, 3]);
+        assert_eq!(project_matches("kick NOT pattern", &rows), vec![2]);
+        assert_eq!(project_matches("kick -pattern", &rows), vec![2]);
+        assert_eq!(project_matches("kick*.wav", &rows), vec![2]);
+        assert_eq!(project_matches("nope", &rows), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn project_search_skips_history_and_keeps_the_listing_order() {
+        let rows = [
+            ProjectRow { category: Category::History, label: "Kick undo" },
+            ProjectRow { category: Category::Samples, label: "Kick" },
+            ProjectRow { category: Category::Patterns, label: "Kick" },
+            ProjectRow { category: Category::History, label: "Kick again" },
+        ];
+        // History's rows are never listed, and duplicate labels in other sections both stay
+        assert_eq!(project_matches("kick", &rows), vec![1, 2]);
+        assert_eq!(project_matches("", &rows), vec![1, 2]);
     }
 }

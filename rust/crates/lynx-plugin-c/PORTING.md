@@ -67,7 +67,7 @@ engines are in this workspace, and the shared `AudioProcessorHost` the entries a
 - `bank/sawer.rs` — `src/core/SawerBank.cpp` in full: the 24 Sawer presets on the documented "SSLF" + "1rwS"
   96-parameter state layout.
 - `bank/slayer.rs` — `src/core/SlayerBank.cpp` in full: the 18 FL Slayer presets on the version-1 29-integer state
-  layout clamped to `PARAM_MAX`.
+  layout clamped to `PARAM_MAX`, and the state reader's version-0 (28 integers) and version-1 forms.
 - `bank/transistor_bass.rs` — `src/core/TransistorBassBank.cpp` in full: the 23 Transistor Bass presets (42 patch
   floats, engine variant, and the two sequence presets' 16 steps).
 - `bank/beep_map.rs` — `src/core/BeepMapBank.cpp` in full: the 21 BeepMap presets, each drawing its picture
@@ -139,7 +139,7 @@ Every file has a Rust home:
 
 ## Tests
 
-`cargo test -p lynx-plugin-c` → 151 passing. The Ogun bank adds 7 tests (every preset applies and reads back its
+`cargo test -p lynx-plugin-c` → 176 passing. The Ogun bank adds 7 tests (every preset applies and reads back its
 parameter table, Iron Bell's design and trim, the neutral patch from `tests/Sytrus288_190suTests.inc`'s `ogunP`,
 the Impulse map, Autogun's +12 dB and sample-path rule, the delay and envelope switches, and both registrations);
 the Harmor bank adds 7 (every preset applies and reads back its table, both parts of Two Layers, the part layout,
@@ -151,6 +151,8 @@ Init Pulse's values, coarse pitch and the registry); the Sytrus bank adds 7 (eve
 routing, Nine Saws' unison, a filter preset's cutoff and routing, the delay / reverb switches, an additive
 operator table and the registry); the Granulizer bank adds 8 (the version-7 default state, the short-state reader,
 knob / mode clamping, snapshot keeping, every preset's table, Init Grains, the special presets and the registry);
+the Slayer bank adds 3 (the version-0 / version-1 state reader and its rejections, values clamped to the
+front-end maxima, and every preset inside them);
 one completeness test registers every factory in `LynxBankList.inc` and checks the platform registry has each of the 32 kinds (LYNX Model excepted, ported in `lynx-physmod`):
 
 - ARA regions (`tests/Ara190kxTests.inc`): regions follow the clips (muted clips, clip-grid clips, other channels
@@ -168,3 +170,16 @@ one completeness test registers every factory in `LynxBankList.inc` and checks t
 - DX10, BassDrum, DrumSynth, Morphine, PoiZone, BeepMap, Fruit Kick, FL Keys, Harmless and Toxic banks: every preset
   applies and reads back its parameter table, names are unique, a known preset's values are checked, and the
   platform registry takes each bank.
+- BankTrims: the table parses to its C++ row count, every parsed row is found with its value, lookup is exact and
+  case-sensitive (`strcmp`), and the C++ sentinel row (`""`, `""`) returns 0 dB.
+- Harmless: Init Saw is the default patch but for its release, a preset replaces a dirty channel's whole patch, the
+  mask helper fills the twelve slots from `mask1`, and `make` ignores out-of-range parameter indices.
+- Morphine: the partial arrays write only nonzero harmonics (and clamp negatives), the state reader accepts trailing
+  bytes, rejects a broken tree (negative size, wrong tags, truncated, wrong A marker), and the state framing and
+  text-field terminator rules match the C++ writer.
+- PoiZone: out-of-range parameter indices are ignored, the millisecond / selector / semitone laws clamp and
+  normalise, Init is the untouched default state, the gate helper writes its 16 steps and settings, and mono clamps
+  the glide while keeping the held flag.
+- Kepler: the Kepler-1 / Kepler-2 wrappers and the nine-byte name field, the state readers' exact length boundary,
+  Plain Saw as the default panel with the clamped volume trim, Exo's `makeExo` defaults, and the existing sample path
+  being kept.

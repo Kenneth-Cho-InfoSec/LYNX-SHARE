@@ -293,9 +293,20 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   `free_voice_obj`, `count_free`, `steal_oldest`, the polyphony limit's oldest
   group, age tick) with `init_vol` (FL velocity → Init.Vol), and the note
   start's routing (`NoteEvent`, `NoteRouting`, `route_note`: OSC grouping,
-  pitch, portamento; `mono_key_kills`; `unison_layout`: master/slave weights).
-- Not ported: the rest of `Engine::Impl` (`setupVoice`, block assembly, effect
-  routing) and the `Voice` filter-block calls; the state reader is `sytrus.rs`.
+  pitch, portamento; `mono_key_kills`; `unison_layout`: master/slave weights),
+  the main-page override read (`mval`), the note-start scalars
+  (`voice_scalars`: pitch, master gain, rate-dependent base / ramp / pan, FX pan,
+  GLOBAL pitch flag), the operator DC-guard ramp (`declick_params`), the
+  operator matrix and flags (`setup_op_matrix`: output / FX gain, pan cell,
+  activity, FM and ring lists; `setup_op_flags`: volume, pitch range, noise,
+  ratio / offset, start phase, band limit, pluck, DC, GLOBAL phase) and the
+  filter units' setup (`setup_filters`: inputs, chained input, gains, pan,
+  note-on volume, reset), the noise-sequence jump (`lcg_jump`) and the block's
+  assembly laws (`assign_noise_sequences`: reverse voice order, skipped finished
+  voices; `idle_fast_path`: empty active list and over 2 s of silence).
+- Not ported: the rest of `Engine::Impl` (voice batch rendering, effect routing,
+  the post chain's assembly) and the `Voice` filter-block calls; the state
+  reader is `sytrus.rs`.
 - Tests: the version-5–16 state upgrade sweep from `Sytrus288_190suTests.inc`
   and `tests.cpp sytrus_main_settings` (in `sytrus.rs`); curve points, weights,
   shapes, map and level values, LFO fields and phases, shape/base-shape and
@@ -314,7 +325,9 @@ building the matching C++ source from `build-cpp/liblynx_core.a` and dumping the
   accumulation, the ramp / pan / pluck-coefficient laws, and the tick glue over
   two operators and a filter, and the voice pool (free slot, limit group choice
   with ties, stealing, age cap, velocity law), and the note routing / MONO KEY /
-  unison layout, against values computed by the C++ code itself.
+  unison layout, the note scalars / declick ramp, and the operator matrix / flags
+  and filter setup, and the noise sequence / idle laws, against values computed by
+  the C++ code itself.
 
 ### `harmless_bank` (HarmlessBank.cpp, preset data)
 

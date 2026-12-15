@@ -6,7 +6,7 @@ use lynx_core::song::{Clip, ClipKind};
 use lynx_platform::playlist_view::{fl_row_height_for_zoom, fl_zoom_for_row_height, FL_MAX_ZOOM_LEVEL, MIN_TRACK_HEIGHT};
 use lynx_platform::value_control::Hint;
 use lynx_platform::window_places::Rect;
-use crate::gesture::wheel_zoom_factor;
+use crate::gesture::{wheel_zoom_factor, zone_at, EdgeRules, Zone};
 
 // --- the track menu's tracks ------------------------------------------------------------------------------------------
 
@@ -21,6 +21,221 @@ pub fn menu_tracks(track: i32, track_selected: bool, selected_tracks: &[i32]) ->
     }
     out.sort_unstable();
     out
+}
+
+// --- the clip under the mouse ----------------------------------------------------------------------------------------
+
+/// What `clip_at` reads from the Playlist: its rows, its clips and the view.
+pub trait ClipHitGeometry {
+    fn clip_count(&self) -> i32;
+    fn clip_track(&self, index: i32) -> i32;
+    fn clip_start(&self, index: i32) -> i64;
+    fn clip_end(&self, index: i32) -> i64;
+    fn track_at_y(&self, y: i32) -> i32;
+    fn tick_to_x(&self, tick: f64) -> f64;
+    /// FL's Edit › "Allow resizing from left".
+    fn left_resizing(&self) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipHit {
+    pub index: i32,
+    pub right_edge: bool,
+    pub left_edge: bool,
+}
+
+/// The clip under `(x, y)`: the last drawn one (the C++ loops from the end), on the row's track, with
+/// its edge zones. The left edge only on clips wide enough to still be grabbed in the middle (24 px),
+/// and only when left resizing is on.
+pub fn clip_at(g: &dyn ClipHitGeometry, x: i32, y: i32) -> Option<ClipHit> {
+    let track = g.track_at_y(y);
+    for i in (0..g.clip_count()).rev() {
+        if g.clip_track(i) != track {
+            continue;
+        }
+        let rules = EdgeRules { minimum_for_left: 24.0, allow_left: g.left_resizing(), ..Default::default() };
+        let zone = zone_at(x as f64, g.tick_to_x(g.clip_start(i) as f64), g.tick_to_x(g.clip_end(i) as f64), rules);
+        if zone != Zone::Outside {
+            return Some(ClipHit { index: i, right_edge: zone == Zone::RightEdge, left_edge: zone == Zone::LeftEdge });
+        }
+    }
+    None
+}
+
+/// The pattern clips whose pattern is in `patterns` (FL's "Select by pattern"): their indices, in
+/// Playlist order. Audio and automation clips never match.
+pub fn clips_of_patterns(clips: &[Clip], patterns: &[i32]) -> Vec<i32> {
+    let mut found = Vec::new();
+    for (i, c) in clips.iter().enumerate() {
+        if c.kind == ClipKind::Pattern && patterns.contains(&c.pattern) {
+            found.push(i as i32);
+        }
+    }
+    found
+}
+
+/// How many clips play a track clip (`PlaylistComponent::trackClipUseCount`), counted once per
+/// song: the published uses, and only when the song has track clips at all. Out of range: 0.
+pub fn track_clip_use_count(song: &lynx_core::song::Song, pattern: i32) -> i32 {
+    let uses = if lynx_core::song::trackclips::count(song) > 0 {
+        lynx_core::song::trackclips::uses(song)
+    } else {
+        Vec::new()
+    };
+    if pattern >= 0 && (pattern as usize) < uses.len() {
+        uses[pattern as usize]
+    } else {
+        0
+    }
+}
+
+/// The link-tracks plan's text (`PlaylistComponent::describeLinkPlan`): the changes, the repeating
+/// tracks, at most 24 lines, and the undo note.
+pub fn describe_link_plan(report: &lynx_core::song::playlistops::autolink::Report) -> String {
+    use lynx_core::song::playlistops::autolink::ChangeKind;
+    let insert = |m: i32| if m <= 0 { "Master".to_string() } else { format!("Insert {m}") };
+    let named = |name: &str| if name.is_empty() { String::new() } else { format!(" ({name})") };
+    let bullet = "\u{2022}  ";
+    let mut lines = Vec::new();
+    for c in &report.changes {
+        let line = match c.kind {
+            ChangeKind::LinkTrack => {
+                let mut line = format!("Track {} is linked to insert {}", c.to, c.to);
+                if !c.name.is_empty() {
+                    line += &format!(" ({})", c.name);
+                }
+                line
+            }
+            ChangeKind::MoveInsert => {
+                format!("{}{} moves to insert {}, with its effects and routing", insert(c.from), named(&c.name), c.to)
+            }
+            ChangeKind::RouteInsert => {
+                format!("{}{} sends into insert {} instead of the Master", insert(c.from), named(&c.name), c.to)
+            }
+            ChangeKind::RouteChannel => {
+                let mut line = format!("{}: {} \u{2192} insert {}", c.name, insert(c.from), c.to);
+                if c.changes_sound {
+                    line += "  (its sound changes: the effects or settings of the insert it leaves or joins apply)";
+                }
+                line
+            }
+        };
+        lines.push(format!("{bullet}{line}"));
+    }
+    for (track, home) in &report.repeats {
+        lines.push(format!(
+            "{bullet}Track {} only repeats Track {}'s instruments: it stays unlinked and plays through insert {}",
+            track + 1,
+            home + 1,
+            home + 1
+        ));
+    }
+    const SHOWN: usize = 24;
+    if lines.len() > SHOWN {
+        let more = lines.len() - SHOWN;
+        lines.truncate(SHOWN);
+        lines.push(format!("...and {more} more"));
+    }
+    format!(
+        "Playlist track N becomes mixer insert N: what a track's own instruments and samples play goes through its insert, and its header's M, S, volume and pan are the insert's. This changes:\n\n{}\n\nIt is one step: Edit \u{203a} Undo takes it all back.",
+        lines.join("\n")
+    )
+}
+
+// --- the activity strips -----------------------------------------------------------------------------------------------
+
+/// Each pattern's mixer inserts: its notes' channels' mixer tracks, sorted and without duplicates
+/// (`PlaylistComponent::activityLevelOf`'s per-song table).
+pub fn pattern_inserts(song: &lynx_core::song::Song) -> Vec<Vec<i32>> {
+    let mut out = Vec::with_capacity(song.patterns.len());
+    for p in &song.patterns {
+        let mut list = Vec::new();
+        for n in p.notes.iter() {
+            if n.channel >= 0 && (n.channel as usize) < song.channels.len() {
+                list.push(song.channels[n.channel as usize].mixer_track);
+            }
+        }
+        list.sort_unstable();
+        list.dedup();
+        out.push(list);
+    }
+    out
+}
+
+/// The activity strip's brightness step 1..4 for a level (-1: no audio, full). FL's -9 / -18 / -30 dB.
+pub fn activity_step(level: f32) -> i8 {
+    if level < 0.0 {
+        return 4;
+    }
+    let db = if level > 0.0 { (20.0 * level.log10()).max(-100.0) } else { -100.0 };
+    if db > -9.0 {
+        4
+    } else if db > -18.0 {
+        3
+    } else if db > -30.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// A picker drag's text (`PlaylistComponent::pickerDragDescription`): `lynx-picker|<kind>|<entries>`.
+pub fn picker_drag_description(kind: ClipKind, entries: &[i32]) -> String {
+    let list: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+    format!("lynx-picker|{}|{}", kind_code(kind), list.join(","))
+}
+
+fn kind_code(kind: ClipKind) -> i32 {
+    match kind {
+        ClipKind::Pattern => 0,
+        ClipKind::Audio => 1,
+        ClipKind::Automation => 2,
+    }
+}
+
+fn kind_of(code: i32) -> Option<ClipKind> {
+    match code {
+        0 => Some(ClipKind::Pattern),
+        1 => Some(ClipKind::Audio),
+        2 => Some(ClipKind::Automation),
+        _ => None,
+    }
+}
+
+/// JUCE's `String::getIntValue`: the leading integer, 0 when there is none.
+fn int_value(s: &str) -> i32 {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    s[..i].parse().unwrap_or(0)
+}
+
+/// The picker drag's kind and entries (`PlaylistComponent::pickerDrag`): the prefix, three parts, a
+/// known kind, and at least one non-empty entry.
+pub fn parse_picker_drag(text: &str) -> Option<(ClipKind, Vec<i32>)> {
+    if !text.starts_with("lynx-picker|") {
+        return None;
+    }
+    let parts: Vec<&str> = text.split('|').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let kind = kind_of(int_value(parts[1]))?;
+    let entries: Vec<i32> = parts[2].split(',').filter(|e| !e.is_empty()).map(int_value).collect();
+    if entries.is_empty() {
+        return None;
+    }
+    Some((kind, entries))
 }
 
 // --- clip keys (a selection kept by content over undo / redo) ---------------------------------------------------------
@@ -496,6 +711,168 @@ mod tests {
         assert_eq!(menu_tracks(3, true, &[3, 1]), vec![1, 3]);
         assert_eq!(menu_tracks(3, true, &[5, 1]), vec![1, 3, 5]); // (the menu's track is added)
         assert_eq!(menu_tracks(3, true, &[5, 1]), menu_tracks(3, true, &[1, 5]));
+    }
+
+    #[test]
+    fn clip_hit_edges_follow_fl() {
+        struct G {
+            clips: Vec<(i32, i64, i64)>,
+            allow_left: bool,
+        }
+        impl ClipHitGeometry for G {
+            fn clip_count(&self) -> i32 {
+                self.clips.len() as i32
+            }
+            fn clip_track(&self, index: i32) -> i32 {
+                self.clips[index as usize].0
+            }
+            fn clip_start(&self, index: i32) -> i64 {
+                self.clips[index as usize].1
+            }
+            fn clip_end(&self, index: i32) -> i64 {
+                self.clips[index as usize].2
+            }
+            fn track_at_y(&self, y: i32) -> i32 {
+                y / 100
+            }
+            fn tick_to_x(&self, tick: f64) -> f64 {
+                tick
+            }
+            fn left_resizing(&self) -> bool {
+                self.allow_left
+            }
+        }
+        let mut g = G { clips: vec![(0, 0, 100), (0, 50, 80), (1, 200, 240)], allow_left: true };
+        // the last drawn clip on the track wins (50..80 over 0..100)
+        assert_eq!(clip_at(&g, 60, 0), Some(ClipHit { index: 1, right_edge: false, left_edge: false }));
+        // the right edge of the wide clip; the left edge needs 24 px of clip
+        assert_eq!(clip_at(&g, 99, 0), Some(ClipHit { index: 0, right_edge: true, left_edge: false }));
+        assert_eq!(clip_at(&g, 1, 0), Some(ClipHit { index: 0, right_edge: false, left_edge: true }));
+        assert_eq!(clip_at(&g, 150, 0), None);
+        // another track
+        assert_eq!(clip_at(&g, 205, 100), Some(ClipHit { index: 2, right_edge: false, left_edge: true }));
+        // a narrow clip has no left edge (20 px < 24), and left resizing off makes it the body
+        let narrow = G { clips: vec![(0, 0, 20)], allow_left: true };
+        assert_eq!(clip_at(&narrow, 0, 0), Some(ClipHit { index: 0, right_edge: false, left_edge: false }));
+        g.allow_left = false;
+        assert_eq!(clip_at(&g, 1, 0), Some(ClipHit { index: 0, right_edge: false, left_edge: false }));
+    }
+
+    #[test]
+    fn link_plan_text_lists_changes_and_repeats() {
+        use lynx_core::song::playlistops::autolink::{Change, ChangeKind, Report};
+        let mut report = Report::default();
+        report.changes = vec![
+            Change { kind: ChangeKind::LinkTrack, to: 3, name: "Bass".into(), ..Default::default() },
+            Change { kind: ChangeKind::MoveInsert, from: 2, to: 4, name: "Pad".into(), ..Default::default() },
+            Change { kind: ChangeKind::RouteInsert, from: 0, to: 5, ..Default::default() },
+            Change { kind: ChangeKind::RouteChannel, from: 1, to: 2, name: "Lead".into(), changes_sound: true, ..Default::default() },
+        ];
+        report.repeats = vec![(6, 2)];
+        let text = describe_link_plan(&report);
+        assert!(text.contains("\u{2022}  Track 3 is linked to insert 3 (Bass)"));
+        assert!(text.contains("\u{2022}  Insert 2 (Pad) moves to insert 4, with its effects and routing"));
+        assert!(text.contains("\u{2022}  Master sends into insert 5 instead of the Master"));
+        assert!(text.contains("\u{2022}  Lead: Insert 1 \u{2192} insert 2  (its sound changes:"));
+        assert!(text.contains("\u{2022}  Track 7 only repeats Track 3's instruments: it stays unlinked and plays through insert 3"));
+        assert!(text.ends_with("It is one step: Edit \u{203a} Undo takes it all back."));
+        // at most 24 lines, then how many were left out
+        let many = Report {
+            changes: (0..25).map(|i| Change { kind: ChangeKind::LinkTrack, to: i, name: format!("c{i}"), ..Default::default() }).collect(),
+            repeats: Vec::new(),
+        };
+        let text = describe_link_plan(&many);
+        assert!(text.contains("(c23)") && !text.contains("(c24)"));
+        assert!(text.contains("...and 1 more"));
+    }
+
+    #[test]
+    fn activity_strips_read_the_patterns_and_levels() {
+        use lynx_core::song::pattern::Pattern;
+        use lynx_core::song::{ChannelDef, Note, Song};
+        let mut s = Song::default();
+        s.channels = vec![
+            ChannelDef { mixer_track: 5, ..Default::default() },
+            ChannelDef { mixer_track: 2, ..Default::default() },
+            ChannelDef { mixer_track: 5, ..Default::default() },
+        ]
+        .into();
+        s.patterns.push(Pattern::default());
+        s.patterns[0].notes = vec![
+            Note { channel: 0, ..Default::default() },
+            Note { channel: 2, ..Default::default() },
+            Note { channel: 1, ..Default::default() },
+            Note { channel: -1, ..Default::default() },
+            Note { channel: 9, ..Default::default() },
+        ]
+        .into();
+        assert_eq!(pattern_inserts(&s), vec![vec![2, 5]]);
+        // the brightness steps: -9 / -18 / -30 dB, and no audio is full
+        let gain = |db: f32| 10f32.powf(db / 20.0);
+        assert_eq!(activity_step(-1.0), 4);
+        assert_eq!(activity_step(1.0), 4);
+        assert_eq!(activity_step(gain(-8.0)), 4);
+        assert_eq!(activity_step(gain(-9.0)), 3);
+        assert_eq!(activity_step(gain(-17.9)), 3);
+        assert_eq!(activity_step(gain(-18.0)), 2);
+        assert_eq!(activity_step(gain(-29.0)), 2);
+        assert_eq!(activity_step(gain(-30.0)), 1);
+        assert_eq!(activity_step(0.0), 1);
+    }
+
+    #[test]
+    fn track_clip_use_counts_each_clip_once_per_song() {
+        let mut s = lynx_core::song::Song::default();
+        s.patterns.push(lynx_core::song::pattern::Pattern::default());
+        s.patterns.push(lynx_core::song::pattern::Pattern::default());
+        s.patterns[0].track_clip = true;
+        s.playlist = vec![
+            clip(0, ClipKind::Pattern, 0, 0, 100),
+            clip(1, ClipKind::Pattern, 0, 100, 100),
+            clip(0, ClipKind::Pattern, 1, 200, 100),
+            clip(0, ClipKind::Audio, 1, 300, 100),
+        ]
+        .into();
+        assert_eq!(track_clip_use_count(&s, 0), 2);
+        assert_eq!(track_clip_use_count(&s, 1), 1);
+        assert_eq!(track_clip_use_count(&s, 2), 0);
+        assert_eq!(track_clip_use_count(&s, -1), 0);
+        // no track clip in the song: nothing is counted
+        s.patterns[0].track_clip = false;
+        assert_eq!(track_clip_use_count(&s, 0), 0);
+    }
+
+    #[test]
+    fn picker_drags_round_trip() {
+        assert_eq!(picker_drag_description(ClipKind::Audio, &[3, 4]), "lynx-picker|1|3,4");
+        assert_eq!(parse_picker_drag("lynx-picker|1|3,4"), Some((ClipKind::Audio, vec![3, 4])));
+        assert_eq!(parse_picker_drag("lynx-picker|2|7"), Some((ClipKind::Automation, vec![7])));
+        // empty tokens are skipped, but one entry is needed
+        assert_eq!(parse_picker_drag("lynx-picker|0|,5,"), Some((ClipKind::Pattern, vec![5])));
+        assert_eq!(parse_picker_drag("lynx-picker|0|"), None);
+        // wrong prefix, part count or kind
+        assert_eq!(parse_picker_drag("other|0|5"), None);
+        assert_eq!(parse_picker_drag("lynx-picker|0"), None);
+        assert_eq!(parse_picker_drag("lynx-picker|0|1|2"), None);
+        assert_eq!(parse_picker_drag("lynx-picker|3|5"), None);
+        // JUCE's leading integer: "2x" is 2, "x" is 0
+        assert_eq!(parse_picker_drag("lynx-picker|1x|5"), Some((ClipKind::Audio, vec![5])));
+        assert_eq!(parse_picker_drag("lynx-picker|x|5"), Some((ClipKind::Pattern, vec![5])));
+    }
+
+    #[test]
+    fn pattern_clips_are_selected_by_pattern() {
+        let clips = vec![
+            clip(0, ClipKind::Pattern, 2, 0, 100),
+            clip(0, ClipKind::Audio, 2, 100, 100),
+            clip(1, ClipKind::Pattern, 5, 0, 100),
+            clip(2, ClipKind::Pattern, 2, 200, 100),
+            clip(2, ClipKind::Automation, 2, 0, 100),
+        ];
+        assert_eq!(clips_of_patterns(&clips, &[2]), vec![0, 3]);
+        assert_eq!(clips_of_patterns(&clips, &[5, 2]), vec![0, 2, 3]);
+        assert_eq!(clips_of_patterns(&clips, &[7]), Vec::<i32>::new());
+        assert_eq!(clips_of_patterns(&[], &[2]), Vec::<i32>::new());
     }
 
     #[test]

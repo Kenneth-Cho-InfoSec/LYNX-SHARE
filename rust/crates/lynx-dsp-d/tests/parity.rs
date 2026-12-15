@@ -1222,6 +1222,317 @@ fn cases() -> Vec<Case> {
         out
     }));
 
+    // Ember's measured character table (`EmberCharacters.inc`) and the Saturn
+    // style laws (`EmberSaturnStyles.inc`), exposed as `ember_tables`.
+    v.push(case("dsp.ember", 0.0, || {
+        use lynx_dsp::ember_tables as t;
+        let mut out = Vec::new();
+        out.push(t::CHARACTERS as f32);
+        for c in &t::CHARACTER_TABLE {
+            push_text(&mut out, c.name);
+            out.push(c.family as f32);
+            out.push(c.p);
+            out.push(c.bias);
+            out.extend(c.drive_db);
+            out.extend(c.gain_db);
+            out.push(c.high_passes as f32);
+            out.push(c.low_passes as f32);
+            out.push(c.hp_hz);
+            out.push(c.hp_q);
+            out.push(c.lp_hz);
+            out.push(c.lp_q);
+            out.extend(c.bell_hz);
+            out.extend(c.bell_db);
+            out.extend(c.bell_q);
+            out.push(c.eq_db);
+        }
+        for s in &t::SATURN_STYLES {
+            out.push(s.curve as f32);
+            out.push(s.power);
+            out.push(s.neg_scale);
+            out.push(s.drive_lo_db);
+            out.push(s.drive_hi_db);
+            out.push(s.ref_db);
+            out.push(s.trim_db);
+            out.push(s.dynamic_knee as f32);
+            out.push(s.amp as f32);
+            out.push(s.pres as f32);
+            out.push(s.posts as f32);
+            for f in s.pre.iter().chain(s.post.iter()) {
+                out.push(f.type_ as f32);
+                out.push(f.hz);
+                out.push(f.db);
+                out.push(f.q);
+                out.push(f.slope as f32);
+            }
+        }
+        out
+    }));
+
+    // Kilohearts Effector laws (`src/core/KiloheartsDsp.h`): the law code map
+    // and a probe render of five laws with the same parameters as the
+    // in-module goldens.
+    v.push(case("dsp.kilohearts", 1e-6, || {
+        use lynx_dsp::kilohearts_dsp as kh;
+        let mut out = Vec::new();
+        out.push(kh::LAW_PARAM as f32);
+        out.push(kh::VALUE_PARAM as f32);
+        out.push(kh::LAST_PARAM as f32);
+        out.push(kh::MAX_SHAPER_POINTS as f32);
+        out.push(kh::MAX_GATE_STEPS as f32);
+        let laws = [
+            kh::Law::None, kh::Law::RingMod, kh::Law::Reverser, kh::Law::Resonator,
+            kh::Law::PhaseDistortion, kh::Law::Shaper, kh::Law::Comb, kh::Law::Chorus,
+            kh::Law::TranceGate, kh::Law::Distortion, kh::Law::Bitcrush, kh::Law::FreqShift,
+            kh::Law::Phaser, kh::Law::Ensemble, kh::Law::NonlinearFilter, kh::Law::Flanger,
+            kh::Law::DualDelay, kh::Law::Ensemble2, kh::Law::RingMod2, kh::Law::Formant,
+            kh::Law::Delay, kh::Law::Clipper,
+        ];
+        for law in laws {
+            out.push(kh::law_code(law) as f32);
+            out.push(kh::law_value(law));
+            out.push(kh::law_latency(law) as f32);
+            out.push(kh::law_of(kh::law_value(law)) as i32 as f32);
+        }
+        for v in [0.0f32, 0.1249, 0.125, 0.625, 0.640625, 0.875, 0.890625, 0.9, 1.0] {
+            out.push(kh::law_of(v) as i32 as f32);
+        }
+        let render = |law: kh::Law, set: &[(usize, f32)]| {
+            let mut e = kh::Engine::new();
+            e.prepare(RATE, true, law);
+            let mut p = [0.0f32; kh::LAST_PARAM];
+            for &(i, v) in set {
+                p[i] = v;
+            }
+            let (mut l, mut r) = (probe(512), probe_r(512));
+            e.process(law, &mut l, &mut r, 512, &p, 1.0, 120.0);
+            interleave(&l, &r)
+        };
+        out.extend(render(kh::Law::RingMod, &[(13, 0.5), (14, 0.3), (15, 0.2), (16, 0.7)]));
+        out.extend(render(kh::Law::Shaper, &[
+            (13, 0.5), (14, 1.0), (15, 0.5), (17, 3.0 / 16.0), (18, 0.0), (19, 0.0),
+            (20, 0.5), (21, 0.75), (22, 1.0), (23, 1.0),
+        ]));
+        out.extend(render(kh::Law::Distortion, &[(13, 0.5), (14, 0.3), (15, 0.4), (16, 0.4), (17, 0.5), (18, 1.0)]));
+        out.extend(render(kh::Law::Clipper, &[(13, 0.6), (14, 0.4), (15, 0.5), (16, 0.5)]));
+        let mut gate: Vec<(usize, f32)> = vec![(13, 0.2), (14, 0.3), (15, 0.5), (16, 0.3), (17, 0.5), (18, 0.5), (19, 0.5)];
+        for j in 0..kh::MAX_GATE_STEPS {
+            gate.push((kh::GATE_STEP_PARAM + j, if j % 8 < 4 { 1.0 } else { 0.0 }));
+        }
+        out.extend(render(kh::Law::TranceGate, &gate));
+        out
+    }));
+
+    // MixSuite Ember strip (`lynx-dsp::mixsuite_ember`, `MixSuite.cpp`'s
+    // Saturator classic path): the Classic control mapping, an effect render
+    // and the pure character / Saturn laws.
+    v.push(case("dsp.mixsuite_ember", 1e-6, || {
+        use lynx_dsp::mixsuite_ember as me;
+        let mut out = Vec::new();
+        out.push(me::VOICING as f32);
+        out.push(me::CLASSIC_LAW as f32);
+        out.push(me::CHARACTER_COUNT as f32);
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[me::CLASSIC_STYLE] = 0.4;
+        p[me::CLASSIC_DRIVE] = 0.6;
+        p[me::CLASSIC_PUNISH] = 1.0;
+        p[me::CLASSIC_LOW_CUT] = 0.3;
+        p[me::CLASSIC_THUMP] = 1.0;
+        p[me::CLASSIC_TONE] = 0.7;
+        p[me::CLASSIC_HIGH_CUT] = 0.6;
+        p[me::CLASSIC_STEEP] = 1.0;
+        p[me::CLASSIC_MIX] = 0.5;
+        p[me::CLASSIC_OUTPUT] = 0.4;
+        p[me::CLASSIC_LAW] = 1.0;
+        let s = me::classic_settings(&p);
+        out.push(s.style as f32);
+        out.push(s.drive as f32);
+        out.push(if s.punish { 1.0 } else { 0.0 });
+        out.push(if s.thump { 1.0 } else { 0.0 });
+        out.push(if s.steep { 1.0 } else { 0.0 });
+        out.push(s.low_cut_hz as f32);
+        out.push(s.tone_db as f32);
+        out.push(s.high_cut_hz as f32);
+        out.push(s.mix as f32);
+        out.push(s.output_db as f32);
+        out.push(if s.measured_punish { 1.0 } else { 0.0 });
+        out.push(if s.hot_coupling { 1.0 } else { 0.0 });
+        let mut e = me::make_ember_classic();
+        e.prepare(RATE);
+        out.push(e.latency_samples() as f32);
+        let (mut l, mut r) = (probe(256), probe_r(256));
+        e.process(&mut l, &mut r, 256, &p);
+        out.extend(interleave(&l, &r));
+        for k in [-1, 0, 1, 5, 10, 11, 14, 28, 29] {
+            push_text(&mut out, me::character_name(k));
+            out.push(if me::law_character(k) { 1.0 } else { 0.0 });
+            out.push(me::character_data(k).map(|c| c.family).unwrap_or(-1) as f32);
+        }
+        for k in [0, 1, 4, 7, 11, 14, 20, 28] {
+            for x in [-0.8f32, -0.25, 0.0, 0.25, 0.8] {
+                out.push(me::character_shape(k, 0.5, x));
+            }
+            out.push(me::saturn_pre_db(k, 0.5) as f32);
+            out.push(me::saturn_post_gain(k, 0.5) as f32);
+        }
+        for st in [0, 1, 4, 11, 13, 17, 20, 21, 22, 27] {
+            out.push(if me::saturn_clip_style(st) { 1.0 } else { 0.0 });
+            for x in [-1.5f32, -0.5, 0.0, 0.5, 1.5] {
+                out.push(me::saturn_curve(st, x));
+                out.push(me::saturn_clip(x));
+            }
+            let style = me::saturn_style(st as usize);
+            out.push(style.curve as f32);
+            out.push(style.power);
+            out.push(style.neg_scale);
+        }
+        out
+    }));
+
+    // MixSuite Fret strip (`lynx-dsp::mixsuite_fret`, `StripSuite.inc`): the
+    // parameter laws, Ridge's derived settings and a guitar / bass render tail.
+    v.push(case("dsp.mixsuite_fret", 1e-6, || {
+        use lynx_dsp::mixsuite_fret as fr;
+        let mut out = Vec::new();
+        out.push(fr::F_PARAMS as f32);
+        out.push(fr::base_delay_samples(RATE) as f32);
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(fr::gain_db(v) as f32);
+            out.push(fr::delay_ms(v) as f32);
+            out.push(fr::all_pass_hz(v) as f32);
+            out.push(fr::all_pass_q_of(v) as f32);
+            out.push(fr::hpf_hz(v) as f32);
+            out.push(fr::lpf_khz(v) as f32);
+            out.push(fr::shelf_db(v) as f32);
+            out.push(fr::mid_khz(v) as f32);
+            out.push(fr::threshold_db(v) as f32);
+            out.push(fr::pre_amp_db(v) as f32);
+            out.push(fr::amp_drive(v) as f32);
+            out.push(fr::voice_pct(v) as f32);
+            out.push(fr::voice_steps(v) as f32);
+            out.push(fr::align_of(v) as f32);
+            out.push(fr::mode_of(v) as f32);
+            out.push(fr::mode_value(fr::mode_of(v)));
+            push_text(&mut out, fr::mode_name(fr::mode_of(v)));
+            push_text(&mut out, fr::align_name(fr::align_of(v)));
+            out.push(fr::mid_value(fr::mid_khz(v)));
+            out.push(fr::hpf_value(fr::hpf_hz(v)));
+            out.push(fr::lpf_value(fr::lpf_khz(v)));
+        }
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[fr::F_INPUT] = 0.6;
+        p[fr::F_OUTPUT] = 0.4;
+        p[fr::F_OUTPUT_MIX] = 0.8;
+        p[fr::F_PHASE_CORRECTION] = 1.0;
+        p[fr::F_DELAY_IN] = 1.0;
+        p[fr::F_DELAY] = 0.6;
+        p[fr::F_ALL_PASS_IN] = 1.0;
+        p[fr::F_ALL_PASS_FREQ] = 0.5;
+        p[fr::F_ALL_PASS_Q] = 0.5;
+        p[fr::F_ALL_PASS_ORDER] = 1.0;
+        p[fr::F_HPF] = 0.3;
+        p[fr::F_EQ_IN] = 1.0;
+        p[fr::F_LPF] = 1.0;
+        p[fr::F_LOW_GAIN] = 0.7;
+        p[fr::F_MID_FREQ] = 0.3;
+        p[fr::F_MID_GAIN] = 0.6;
+        p[fr::F_HIGH_GAIN] = 0.4;
+        p[fr::F_COMP_IN] = 1.0;
+        p[fr::F_COMP_THRESHOLD] = 0.5;
+        p[fr::F_COMP_MIX] = 0.7;
+        p[fr::F_COMP_MODE] = 0.5;
+        p[fr::F_COMP_AUTO_GAIN] = 1.0;
+        p[fr::F_DRIVE_IN] = 1.0;
+        p[fr::F_GUITAR_DRIVE] = 0.5;
+        p[fr::F_GUITAR_BOOST] = 0.3;
+        p[fr::F_GUITAR_PUNCH] = 0.3;
+        p[fr::F_GUITAR_EDGE] = 0.4;
+        p[fr::F_BASS_DRIVE] = 0.5;
+        p[fr::F_BASS_PUNCH] = 0.3;
+        p[fr::F_BASS_SHAPE] = 0.5;
+        p[fr::F_DRIVE_MIX] = 1.0;
+        out.push(fr::auto_gain_db(&p) as f32);
+        let ridge = fr::ridge_params(&p);
+        for x in ridge.iter().step_by(8) {
+            out.push(*x);
+        }
+        let render = |bass: bool| {
+            let mut q = p;
+            q[fr::F_DRIVE_MODEL] = if bass { 1.0 } else { 0.0 };
+            let mut e = fr::make_fret();
+            e.prepare(RATE);
+            let (mut l, mut r) = (probe(2048), probe_r(2048));
+            for s in (0..2048).step_by(512) {
+                e.process(&mut l[s..s + 512], &mut r[s..s + 512], 512, &q);
+            }
+            let mut v = interleave(&l, &r);
+            v.drain(..1024);
+            v
+        };
+        out.extend(render(false));
+        out.extend(render(true));
+        out
+    }));
+
+    // MixSuite Kiln channel (`lynx-dsp::mixsuite_kiln`, `MixSuite.cpp`): the
+    // console laws, linked edits, drive model laws and a console render.
+    v.push(case("dsp.mixsuite_kiln", 1e-6, || {
+        use lynx_dsp::mixsuite_kiln as ki;
+        let mut out = Vec::new();
+        out.push(ki::KILN_PARAMS as f32);
+        for v in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            out.push(ki::trim_db(v) as f32);
+            out.push(ki::main_db(v) as f32);
+            out.push(ki::drive_db(v) as f32);
+            out.push(ki::console_step(v) as f32);
+            out.push(ki::console_value(ki::console_step(v)));
+            out.push(ki::group_of(v) as f32);
+            out.push(ki::drive_model_index(v) as f32);
+            out.push(ki::drive_model_value(ki::drive_model_index(v)));
+            push_text(&mut out, ki::drive_model_name(ki::drive_model_index(v)));
+            out.push(ki::drive_amount_units(ki::drive_model_index(v), v) as f32);
+            out.push(ki::drive_amount_value(ki::drive_model_index(v), ki::drive_amount_units(ki::drive_model_index(v), v)));
+        }
+        for s in -1..=6 {
+            push_text(&mut out, ki::console_name(s));
+        }
+        for m in -1..=9 {
+            push_text(&mut out, ki::drive_model_name(m));
+        }
+        for v in [0.0f32, 0.4, 1.0] {
+            out.push(ki::drive_input_db(v) as f32);
+            out.push(ki::drive_trim_db(v) as f32);
+        }
+        let mut p = [0.0f32; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        p[ki::KILN_INPUT] = 0.6;
+        p[ki::KILN_OUTPUT] = 0.4;
+        p[ki::KILN_CONSOLE] = 0.5;
+        p[ki::KILN_DRIVE] = 0.5;
+        p[ki::KILN_MAIN_IN] = 0.5;
+        p[ki::KILN_MAIN_OUT] = 0.5;
+        for link in [0.0f32, 1.0] {
+            p[ki::KILN_IO_LINK] = link;
+            let edits = ki::linked_edit(&p, ki::KILN_INPUT as i32, 0.5);
+            out.push(edits.len() as f32);
+            for (i, x) in edits {
+                out.push(i as f32);
+                out.push(x);
+            }
+        }
+        let mut e = ki::make_kiln();
+        e.prepare(RATE);
+        out.push(e.latency_samples() as f32);
+        for k in 0..ki::KILN_PARAMS {
+            out.push(e.control_output(k));
+        }
+        let (mut l, mut r) = (probe(2048), probe_r(2048));
+        for s in (0..2048).step_by(512) {
+            e.process(&mut l[s..s + 512], &mut r[s..s + 512], 512, &p);
+        }
+        out.extend(interleave(&l, &r));
+        out
+    }));
+
     v.push(case("tables.ildsp", 0.0, || {
         use lynx_dsp::ildsp_tables as t;
         let mut out = Vec::new();

@@ -148,4 +148,72 @@ mod tests {
         limit.opened(7, || {});
         assert_eq!(limit.len(), 1);
     }
+
+    /// `oldestBeyond`: the oldest stamps first, ties in input order, and exactly `len - limit` go.
+    #[test]
+    fn oldest_beyond_order_ties_and_every_limit() {
+        let open = [('d', 4u64), ('a', 1), ('c', 3), ('b', 2)];
+        assert_eq!(oldest_beyond(&open, 4), Vec::<char>::new());
+        assert_eq!(oldest_beyond(&open, 40), Vec::<char>::new());
+        assert_eq!(oldest_beyond(&open, 0), vec!['a', 'b', 'c', 'd']);
+        assert_eq!(oldest_beyond(&open, 2), vec!['a', 'b']);
+        // equal stamps: the earlier entry is the older one
+        let ties = [(10, 5u64), (11, 5), (12, 4), (13, 5)];
+        assert_eq!(oldest_beyond(&ties, 2), vec![12, 10]);
+        assert_eq!(oldest_beyond(&ties, 1), vec![12, 10, 11]);
+        for limit in 0..=open.len() {
+            let victims = oldest_beyond(&open, limit);
+            assert_eq!(victims.len(), open.len() - limit);
+            let mut sorted = open.to_vec();
+            sorted.sort_by_key(|e| e.1);
+            let mut kept: Vec<char> = sorted[open.len() - limit..].iter().map(|e| e.0).collect();
+            let mut left: Vec<char> = open.iter().map(|e| e.0).filter(|k| !victims.contains(k)).collect();
+            kept.sort();
+            left.sort();
+            assert_eq!(left, kept);
+        }
+    }
+
+    /// The registry's edges: `touch` restamps only an open key, reopening resets the stamp, `enforce` follows the
+    /// stamps, and the switch off stops it.
+    #[test]
+    fn registry_touch_reopen_and_enforce_edges() {
+        let mut limit = EditorLimit::new();
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        for i in 0..4 {
+            let closed = closed.clone();
+            limit.opened(i, move || closed.borrow_mut().push(i));
+        }
+        limit.enforce(2);
+        assert_eq!(*closed.borrow(), vec![0, 1]);
+        assert_eq!(limit.len(), 2);
+        let stamps: Vec<u64> = limit.entries().map(|e| e.1).collect();
+        assert_eq!(stamps.len(), 2);
+        assert!(stamps[0] < stamps[1]);
+
+        limit.touch(2); // now the newest: 3 is the oldest
+        limit.touch(99); // not open: nothing
+        limit.enforce(1);
+        assert_eq!(*closed.borrow(), vec![0, 1, 3]);
+        assert_eq!(limit.entries().map(|e| e.0).collect::<Vec<_>>(), vec![2]);
+
+        let mut one = EditorLimit::new();
+        one.opened(7, || {});
+        let s1 = one.entries().next().unwrap().1;
+        one.touch(7);
+        let s2 = one.entries().next().unwrap().1;
+        assert!(s2 > s1);
+        one.opened(7, || {});
+        let s3 = one.entries().next().unwrap().1;
+        assert!(s3 > s2 && one.len() == 1);
+
+        limit.enabled = false;
+        for i in 10..30 {
+            limit.opened(i, || {});
+        }
+        assert_eq!(limit.len(), 21); // nothing closed
+        limit.enabled = true;
+        limit.enforce(0);
+        assert!(limit.is_empty());
+    }
 }

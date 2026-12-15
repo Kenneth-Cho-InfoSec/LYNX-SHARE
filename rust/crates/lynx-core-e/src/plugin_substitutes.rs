@@ -628,6 +628,8 @@ pub fn raw_translator_named(name: &str) -> Option<RawTranslator> {
         "waves-c4" => translate_waves_c4,
         "waves-q10" => translate_waves_q10,
         "waves-req" => translate_waves_req,
+        "waves-puigtec" => translate_waves_puigtec,
+        "waves-api-560" => translate_waves_api560,
         _ => return None,
     })
 }
@@ -1180,8 +1182,11 @@ pub fn translate_waves_c4(state: &[u8], slot: &mut EffectSlot) -> i32 {
 const FACET_BANDS: usize = 8;
 const FACET_FIELDS_PER_BAND: usize = 5;
 const FACET_OUTPUT: usize = 40;
+const FACET_PUIG_LAW: usize = 129;
 const FACET_WAVES_LAW: usize = 130;
 const FACET_WAVES_BAND0: usize = 131;
+const FACET_API560_LAW: usize = 139;
+const FACET_API560_GAIN0: usize = 140;
 // facet::Shape
 const FACET_SHAPE_OFF: i32 = 0;
 const FACET_SHAPE_BELL: i32 = 1;
@@ -1231,6 +1236,14 @@ fn facet_slope_value(db_per_oct: i32) -> f32 {
 fn facet_wave_code_value(code: i32) -> f32 {
     code.clamp(0, 15) as f32 / 64.0
 }
+// facet::puigLawValue: 0 off, 1 the output stage, 2 + 60 Hz mains, 3 + 50 Hz mains
+fn facet_puig_law_value(k: i32) -> f32 {
+    k.clamp(0, 3) as f32 / 16.0
+}
+// facet::api560GainValue: the API-560 law's slider gains, -12 … +12 dB -> 0 … 1
+fn facet_api560_gain_value(db: f64) -> f32 {
+    ((db + 12.0) / 24.0).clamp(0.0, 1.0) as f32
+}
 fn facet_set_band(p: &mut [f32], b: usize, shape: i32, code: i32, hz: f64, db: f64, q: f64, slope: i32) {
     p[facet_param(b, 0)] = facet_shape_value(shape);
     p[facet_param(b, 1)] = facet_hz_value(hz);
@@ -1242,6 +1255,411 @@ fn facet_set_band(p: &mut [f32], b: usize, shape: i32, code: i32, hz: f64, db: f
 fn facet_off_band(p: &mut [f32], b: usize) {
     p[facet_param(b, 0)] = facet_shape_value(FACET_SHAPE_OFF);
     p[FACET_WAVES_BAND0 + b] = 0.0;
+}
+
+// Waves PuigTec EQP1A: the fitted passive-EQ response tables (C++ puigtec, written by lab/gen_pt.py from the fit
+// JSONs). Flat indices: 0 output dB, 1 / 2 / 3 high shelf ln Hz / dB / ln Q, 4 / 5 / 6 low shelf ln Hz / dB / ln Q.
+// The Low Frequency switch's lift is [4][6]; the low shelves' value polynomials are [4][60] (10 coefficients per
+// value, k * 10 + j); the high boost bell is [7 frequencies][9 boost steps][5 bandwidths][3] and the high atten
+// shelf [3 selects][9 atten steps][3].
+const PUIG_FLAT: [f64; 7] = [
+    1.10397, 9.30656, -0.51596, -0.31540, 3.13946, -0.23818,
+    -0.27100,
+];
+const PUIG_LIFT: [f64; 24] = [
+    7.85053, 0.73400, -0.76778, 3.52671, 0.10431, 0.50302,
+    8.28169, 0.61603, -0.44810, 10.20499, 0.02723, -13.32627,
+    9.26000, 0.40095, -0.77403, 5.56076, 0.00027, -5.54782,
+    8.51719, 0.00000, -0.35667, 3.21888, 0.00000, -0.35667,
+];
+// C++ puigtec::low [4, 60]
+const PUIG_LOW: [f64; 240] = [
+    8.00014, -6.79766, -1.68429, 3.22669, -1.17728, 1.93506,
+    3.69993, -1.93228, -1.94843, 1.11373, 0.07587, -0.31187,
+    0.04808, 0.90069, 3.40043, 0.84825, -2.61003, -0.00335,
+    -0.80528, -0.46962, -2.25990, 9.25760, -1.86685, -0.89039,
+    -15.97424, 5.08672, 8.20249, -3.52966, 0.46862, 0.89031,
+    6.63507, -1.02770, 0.02860, 5.86445, -1.16706, -6.43491,
+    1.12766, 3.72973, -3.15208, -0.13788, -0.11490, 1.01439,
+    0.10458, -0.77594, -1.54098, 2.30340, 0.67453, -1.54184,
+    0.91955, -0.48763, -2.15807, -1.58051, 6.53026, 2.58602,
+    3.71307, -8.80646, -3.46532, 3.23086, 0.80332, -0.81963,
+    7.50045, -3.74792, -2.52959, 6.55883, -2.60723, -0.46308,
+    3.35033, 0.86082, -2.37890, -1.84215, -0.15601, 1.39068,
+    -2.63432, 8.12599, 0.10679, -0.02426, -0.82502, 0.45279,
+    -4.15615, -1.38468, -1.50776, 5.39858, -1.19706, -4.43841,
+    -9.93930, 8.65393, 5.30401, -6.51492, 1.51081, 2.93285,
+    7.65344, -6.65834, -0.36750, 6.88772, 1.74867, -8.20625,
+    0.54550, 5.47329, -1.84909, -1.97455, -0.03043, -2.41729,
+    -0.48343, -0.62187, 7.71715, 3.47287, -3.25981, -2.25741,
+    -1.00963, 0.00690, -2.04788, -0.08078, 6.73657, 3.30623,
+    -23.41788, -9.59765, 16.70714, 3.81673, -1.44752, 0.49166,
+    9.17641, -6.73890, -1.75223, 5.16060, -0.42820, 0.56235,
+    3.07458, -0.94781, -3.39643, 0.96371, -0.07720, 0.77401,
+    -0.28254, 0.88993, 1.39332, 2.02069, -1.53365, -0.62357,
+    -0.77718, -0.72097, -1.78194, 6.63896, -1.78358, 0.62736,
+    -11.73817, 4.00053, 6.06802, -2.60672, -0.80517, 0.68247,
+    7.69696, -0.56693, 0.72012, 4.30197, -1.07532, -6.80105,
+    1.25639, 3.74140, -2.96514, 0.55951, -0.17023, 0.89294,
+    0.31490, -0.44700, -1.19819, 2.12810, 0.49175, -1.54871,
+    0.36789, -0.32257, -2.98668, 0.03450, 8.31758, -0.19396,
+    1.72816, -9.72527, -1.50371, 3.11790, -0.41651, 1.64128,
+    9.01700, -3.99792, -1.28852, 6.96979, -4.22994, -1.39493,
+    4.75079, 0.37028, -4.08262, 0.01854, -0.09072, 0.81618,
+    0.90335, -0.03691, 1.38312, 0.78798, -1.53800, -0.25202,
+    -0.46223, -0.44441, -2.27627, 8.55301, -1.45041, -0.88424,
+    -14.42499, 4.81284, 7.31602, -3.20624, -0.30844, 1.13190,
+    7.52895, -2.86206, 4.61618, 7.64424, 0.66247, -12.60871,
+    0.39597, 6.44227, -3.13439, -1.22996, -0.19227, 2.10877,
+    0.43704, -1.73351, -2.14155, 1.92361, 0.87348, -1.45608,
+    0.48420, 0.16835, -2.74427, 0.88416, 5.12566, -1.33730,
+    0.36350, -3.32851, -0.40060, -0.30538, -0.83364, 2.51813,
+];
+// C++ puigtec::bell [7, 9, 5, 3]
+const PUIG_BELL: [f64; 945] = [
+    8.06284, 0.00000, 1.76712, 8.06375, 0.00000, 1.10582,
+    8.06601, 0.00000, 0.66404, 8.06869, 0.00000, 0.37752,
+    8.07195, 0.00000, 0.15848, 8.06284, 0.51018, 1.76712,
+    8.06375, 0.26378, 1.10582, 8.06601, 0.17016, 0.66404,
+    8.06869, 0.12819, 0.37752, 8.07195, 0.10329, 0.15848,
+    8.06548, 1.74992, 0.69456, 8.06795, 1.32418, 0.41174,
+    8.07148, 1.03683, 0.16285, 8.07524, 0.86384, -0.02418,
+    8.07966, 0.74272, -0.17970, 8.06922, 3.14198, 0.26468,
+    8.07255, 2.59377, 0.06753, 8.07695, 2.16457, -0.11907,
+    8.08161, 1.87833, -0.26595, 8.08621, 1.66383, -0.39187,
+    8.07231, 4.60344, 0.04230, 8.07612, 3.93200, -0.12236,
+    8.08095, 3.37427, -0.28228, 8.08569, 2.98506, -0.41054,
+    8.09061, 2.68389, -0.52208, 8.07463, 6.56358, -0.10022,
+    8.07870, 5.70733, -0.24976, 8.08350, 4.97577, -0.39564,
+    8.08835, 4.45380, -0.51346, 8.09322, 4.04155, -0.61659,
+    8.07524, 9.19309, -0.15665, 8.07930, 8.03254, -0.30621,
+    8.08421, 7.04022, -0.45062, 8.08895, 6.32932, -0.56630,
+    8.09369, 5.76605, -0.66705, 8.07378, 12.94488, -0.10916,
+    8.07770, 11.19422, -0.28064, 8.08255, 9.75011, -0.43925,
+    8.08714, 8.73883, -0.56262, 8.09177, 7.94751, -0.66853,
+    8.07024, 19.45147, 0.12762, 8.07408, 16.05663, -0.13013,
+    8.07871, 13.60615, -0.33810, 8.08322, 12.01448, -0.48788,
+    8.08768, 10.82218, -0.61057, 8.35793, 0.00000, 1.47755,
+    8.36068, 0.00000, 0.81310, 8.36704, 0.00000, 0.36699,
+    8.37471, 0.00000, 0.07548, 8.38343, 0.00000, -0.14806,
+    8.35793, 0.50937, 1.47755, 8.36068, 0.26355, 0.81310,
+    8.36704, 0.16987, 0.36699, 8.37471, 0.12795, 0.07548,
+    8.38343, 0.10307, -0.14806, 8.36573, 1.74723, 0.39791,
+    8.37266, 1.32137, 0.11038, 8.38196, 1.03451, -0.14310,
+    8.39138, 0.86249, -0.33296, 8.40056, 0.74212, -0.49016,
+    8.37605, 3.13511, -0.03822, 8.38443, 2.58850, -0.23875,
+    8.39427, 2.16187, -0.42764, 8.40326, 1.87769, -0.57573,
+    8.41144, 1.66474, -0.70208, 8.38321, 4.59509, -0.26285,
+    8.39164, 3.92701, -0.42954, 8.40113, 3.37301, -0.59045,
+    8.40935, 2.98711, -0.71887, 8.41664, 2.68826, -0.82997,
+    8.38735, 6.55499, -0.40524, 8.39544, 5.70423, -0.55572,
+    8.40431, 4.97799, -0.70217, 8.41190, 4.45956, -0.81978,
+    8.41846, 4.05045, -0.92203, 8.38726, 9.18283, -0.46020,
+    8.39506, 8.03051, -0.61029, 8.40352, 7.04481, -0.75498,
+    8.41073, 6.33929, -0.87020, 8.41714, 5.77972, -0.97040,
+    8.38276, 12.92891, -0.41057, 8.39047, 11.18951, -0.58262,
+    8.39892, 9.75569, -0.74122, 8.40612, 8.75089, -0.86453,
+    8.41270, 7.96448, -0.96995, 8.37396, 19.41900, -0.17147,
+    8.38184, 16.04043, -0.42990, 8.39061, 13.60547, -0.63801,
+    8.39818, 12.02421, -0.78776, 8.40515, 10.83911, -0.91030,
+    8.56937, 0.00000, 1.87985, 8.57102, 0.00000, 1.22058,
+    8.57541, 0.00000, 0.77765, 8.58074, 0.00000, 0.48917,
+    8.58718, 0.00000, 0.26828, 8.56937, 0.50443, 1.87985,
+    8.57102, 0.26143, 1.22058, 8.57541, 0.16890, 0.77765,
+    8.58074, 0.12742, 0.48917, 8.58718, 0.10274, 0.26828,
+    8.57452, 1.73728, 0.80835, 8.57937, 1.31592, 0.52445,
+    8.58605, 1.03117, 0.27346, 8.59322, 0.85962, 0.08485,
+    8.60063, 0.73984, -0.07083, 8.58177, 3.12369, 0.37653,
+    8.58792, 2.58021, 0.17794, 8.59583, 2.15500, -0.00965,
+    8.60328, 1.87189, -0.15663, 8.61067, 1.65954, -0.28240,
+    8.58722, 4.58063, 0.15342, 8.59390, 3.91498, -0.01203,
+    8.60193, 3.36256, -0.17232, 8.60935, 2.97778, -0.29993,
+    8.61615, 2.67970, -0.41070, 8.59075, 6.53462, 0.01101,
+    8.59738, 5.68675, -0.13858, 8.60518, 4.96271, -0.28424,
+    8.61230, 4.44575, -0.40128, 8.61883, 4.03747, -0.50339,
+    8.59096, 9.15404, -0.04462, 8.59750, 8.00632, -0.19387,
+    8.60501, 7.02393, -0.33757, 8.61182, 6.32031, -0.45235,
+    8.61808, 5.76266, -0.55197, 8.58778, 12.88730, 0.00374,
+    8.59411, 11.15473, -0.16727, 8.60143, 9.72647, -0.32504,
+    8.60804, 8.72519, -0.44761, 8.61431, 7.94175, -0.55236,
+    8.58103, 19.34654, 0.24061, 8.58741, 15.98725, -0.01641,
+    8.59461, 13.56290, -0.22335, 8.60124, 11.98827, -0.37224,
+    8.60760, 10.80834, -0.49387, 9.01792, 0.00000, 1.63586,
+    9.02441, 0.00000, 0.99390, 9.03829, 0.00000, 0.55144,
+    9.05328, 0.00000, 0.26400, 9.06771, 0.00000, 0.04566,
+    9.01792, 0.48873, 1.63586, 9.02441, 0.25885, 0.99390,
+    9.03829, 0.16786, 0.55144, 9.05328, 0.12690, 0.26400,
+    9.06771, 0.10251, 0.04566, 9.03515, 1.72718, 0.58348,
+    9.04911, 1.31062, 0.29929, 9.06508, 1.02944, 0.05154,
+    9.07858, 0.85952, -0.13285, 9.08990, 0.74026, -0.28522,
+    9.05398, 3.11664, 0.15515, 9.06734, 2.57951, -0.03997,
+    9.08096, 2.15760, -0.22369, 9.09174, 1.87476, -0.36770,
+    9.10038, 1.66147, -0.49205, 9.06396, 4.58121, -0.06230,
+    9.07587, 3.92132, -0.22420, 9.08771, 3.37016, -0.38124,
+    9.09695, 2.98364, -0.50773, 9.10453, 2.68256, -0.61844,
+    9.06795, 6.54615, -0.19922, 9.07885, 5.70224, -0.34596,
+    9.08966, 4.97669, -0.48985, 9.09818, 4.45573, -0.60673,
+    9.10532, 4.04233, -0.70985, 9.06547, 9.17556, -0.25119,
+    9.07613, 8.03176, -0.39812, 9.08691, 7.04702, -0.54084,
+    9.09548, 6.33741, -0.65594, 9.10273, 5.77232, -0.75701,
+    9.05692, 12.90965, -0.20107, 9.06803, 11.18963, -0.36962,
+    9.07942, 9.76117, -0.52619, 9.08873, 8.75414, -0.64904,
+    9.09667, 7.96222, -0.75496, 9.04189, 19.33350, 0.03459,
+    9.05393, 16.01324, -0.21872, 9.06662, 13.60681, -0.42326,
+    9.07712, 12.03187, -0.57150, 9.08629, 10.84543, -0.69371,
+    9.24312, 0.00000, 1.44305, 9.26039, 0.00000, 0.77578,
+    9.28640, 0.00000, 0.33865, 9.30789, 0.00000, 0.05833,
+    9.32526, 0.00000, -0.15883, 9.24312, 0.49871, 1.44305,
+    9.26039, 0.25908, 0.77578, 9.28640, 0.16803, 0.33865,
+    9.30789, 0.12695, 0.05833, 9.32526, 0.10227, -0.15883,
+    9.28032, 1.72913, 0.37069, 9.30118, 1.31276, 0.09408,
+    9.32084, 1.02862, -0.15151, 9.33506, 0.85619, -0.33897,
+    9.34612, 0.73512, -0.49850, 9.30559, 3.12377, -0.04639,
+    9.32140, 2.57909, -0.24159, 9.33613, 2.14925, -0.43048,
+    9.34698, 1.86219, -0.58263, 9.35592, 1.64723, -0.71574,
+    9.31572, 4.58790, -0.26161, 9.32926, 3.91437, -0.42803,
+    9.34202, 3.35288, -0.59328, 9.35198, 2.96159, -0.72873,
+    9.36011, 2.65962, -0.84820, 9.31842, 6.55304, -0.39857,
+    9.33112, 5.69081, -0.55140, 9.34354, 4.95121, -0.70462,
+    9.35318, 4.42427, -0.83067, 9.36147, 4.01014, -0.94252,
+    9.31393, 9.19417, -0.44871, 9.32694, 8.02529, -0.60173,
+    9.33981, 7.02009, -0.75359, 9.35025, 6.29996, -0.87816,
+    9.35903, 5.73124, -0.98840, 9.30164, 12.96033, -0.39466,
+    9.31603, 11.20800, -0.56785, 9.33035, 9.74836, -0.73254,
+    9.34187, 8.72106, -0.86427, 9.35189, 7.91817, -0.97969,
+    9.27956, 19.42857, -0.15606, 9.29679, 16.08149, -0.41096,
+    9.31361, 13.63552, -0.62050, 9.32719, 12.02694, -0.77608,
+    9.33900, 10.81497, -0.90712, 9.43517, 0.00000, 1.65153,
+    9.45255, 0.00000, 0.98831, 9.47886, 0.00000, 0.56195,
+    9.50147, 0.00000, 0.28821, 9.52022, 0.00000, 0.07443,
+    9.43517, 0.49716, 1.65153, 9.45255, 0.25669, 0.98831,
+    9.47886, 0.16677, 0.56195, 9.50147, 0.12579, 0.28821,
+    9.52022, 0.10127, 0.07443, 9.47268, 1.71765, 0.59243,
+    9.49400, 1.30393, 0.32444, 9.51499, 1.01981, 0.08311,
+    9.53161, 0.84727, -0.10399, 9.54608, 0.72643, -0.26583,
+    9.49811, 3.10721, 0.18781, 9.51559, 2.56046, -0.00533,
+    9.53295, 2.12936, -0.19445, 9.54746, 1.84207, -0.34975,
+    9.56032, 1.62784, -0.48803, 9.50882, 4.56456, -0.02339,
+    9.52452, 3.88735, -0.18949, 9.54089, 3.32296, -0.35764,
+    9.55480, 2.93144, -0.49794, 9.56704, 2.63078, -0.62373,
+    9.51153, 6.52614, -0.15764, 9.52670, 5.65671, -0.31150,
+    9.54293, 4.91236, -0.46848, 9.55677, 4.38428, -0.60015,
+    9.56922, 3.97141, -0.71859, 9.50587, 9.17161, -0.20534,
+    9.52118, 7.99142, -0.35922, 9.53764, 6.97669, -0.51456,
+    9.55208, 6.25252, -0.64434, 9.56532, 5.68350, -0.76129,
+    9.49211, 12.95565, -0.14997, 9.50776, 11.18692, -0.32235,
+    9.52488, 9.71030, -0.48896, 9.54009, 8.67281, -0.62487,
+    9.55436, 7.86452, -0.74614, 9.46954, 19.44994, 0.08682,
+    9.48672, 16.09205, -0.16445, 9.50454, 13.62240, -0.37305,
+    9.52036, 11.99456, -0.53013, 9.53546, 10.76801, -0.66485,
+    9.69549, 0.00000, 2.13702, 9.70038, 0.00000, 1.65360,
+    9.71217, 0.00000, 1.30341, 9.72591, 0.00000, 1.07466,
+    9.73788, 0.00000, 0.89795, 9.69549, 0.35172, 2.13702,
+    9.70038, 0.22663, 1.65360, 9.71217, 0.15674, 1.30341,
+    9.72591, 0.12138, 1.07466, 9.73788, 0.09909, 0.89795,
+    9.70883, 1.60929, 1.32712, 9.72086, 1.25449, 1.10269,
+    9.73463, 0.99713, 0.90174, 9.74673, 0.83485, 0.74575,
+    9.75803, 0.71708, 0.61065, 9.72376, 3.02082, 0.98590,
+    9.73492, 2.51824, 0.82596, 9.74750, 2.10601, 0.66726,
+    9.75910, 1.82358, 0.53701, 9.77111, 1.60854, 0.42025,
+    9.73043, 4.49511, 0.80680, 9.74081, 3.85125, 0.66785,
+    9.75292, 3.29979, 0.52709, 9.76453, 2.90773, 0.40894,
+    9.77679, 2.60081, 0.30158, 9.73164, 6.46450, 0.68991,
+    9.74138, 5.62940, 0.56163, 9.75315, 4.89294, 0.42983,
+    9.76473, 4.35993, 0.31885, 9.77682, 3.93538, 0.21730,
+    9.72748, 9.10039, 0.64507, 9.73666, 7.96686, 0.51604,
+    9.74766, 6.96707, 0.38558, 9.75864, 6.23816, 0.27650,
+    9.77038, 5.65404, 0.17712, 9.71915, 12.78996, 0.68537,
+    9.72769, 11.13760, 0.54175, 9.73761, 9.70857, 0.40183,
+    9.74759, 8.67775, 0.28734, 9.75830, 7.85813, 0.18500,
+    9.70657, 18.73596, 0.87020, 9.71566, 15.84539, 0.66755,
+    9.72509, 13.56982, 0.49439, 9.73376, 12.00094, 0.36170,
+    9.74282, 10.78840, 0.24809,
+];
+// C++ puigtec::atten [3, 9, 3]
+const PUIG_ATTEN: [f64; 81] = [
+    8.16761, 0.00000, -0.73632, 8.16761, -0.40523, -0.73632,
+    7.61471, -1.62499, -0.73330, 7.44466, -2.45418, -0.73647,
+    7.26957, -4.13150, -0.74720, 7.19536, -6.23020, -0.76751,
+    7.21352, -9.38653, -0.81143, 7.37035, -14.28376, -0.91119,
+    7.70641, -21.45157, -1.12154, 8.86751, 0.00000, -0.76864,
+    8.86751, -0.40198, -0.76864, 8.32292, -1.61790, -0.74155,
+    8.15485, -2.44532, -0.74118, 7.98134, -4.11776, -0.74923,
+    7.90758, -6.20713, -0.76838, 7.92500, -9.33972, -0.81175,
+    8.07773, -14.15854, -0.91044, 8.39396, -20.97743, -1.11005,
+    9.55020, 0.00000, -0.98818, 9.55020, -0.40983, -0.98818,
+    8.99679, -1.59913, -0.77849, 8.83158, -2.41794, -0.76403,
+    8.66112, -4.07439, -0.76218, 8.58775, -6.13658, -0.77697,
+    8.60251, -9.20324, -0.81714, 8.74249, -13.80509, -0.90838,
+    8.99632, -19.62936, -1.06475,
+];
+
+fn puig_knob_axis(v: f64, i: &mut usize) -> f64 {
+    let x = v.clamp(0.0, 11.0) / 1.375;
+    *i = (x as usize).min(7);
+    x - *i as f64
+}
+
+// Waves PuigTec EQP1A (RealWorld 0 output gain dB, 6 high boost, 7 bandwidth, 8 high frequency (1 … 7 = 3, 4, 5, 8,
+// 10, 12, 16 kHz), 9 low atten, 10 atten select (1 … 3 = 5, 10, 20 kHz), 11 low frequency (1 … 4 = 20, 30, 60, 100 Hz),
+// 12 low boost, 14 high atten, 15 in (1) / out, 16 mains) -> Facet EQ's eight bands: the reference's flat response and
+// the Low Frequency lift on bands 4 … 7, the low boost / atten shelves on 0 / 1 (cubic value polynomials of both
+// knobs), the high boost bell on 2 and the high atten shelf on 3, interpolated over the fit grids. (C++ translateWavesPuigTec)
+pub fn translate_waves_puigtec(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    if slot.kind != EffectKind::FacetEq || rw.len() < 16 || waves_value(&rw, 12).is_none() || waves_value(&rw, 6).is_none() {
+        return 0;
+    }
+    let v = |i: usize, fallback: f64| waves_value(&rw, i).unwrap_or(fallback);
+    let set_band = |p: &mut [f32], b: usize, shape: i32, hz: f64, db: f64, q: f64, slope: i32| {
+        p[facet_param(b, 0)] = facet_shape_value(shape);
+        p[facet_param(b, 1)] = facet_hz_value(hz);
+        p[facet_param(b, 2)] = facet_gain_value(db);
+        p[facet_param(b, 3)] = facet_q_value(q);
+        p[facet_param(b, 4)] = facet_slope_value(slope);
+    };
+    let lf = (v(11, 4.0).round() as i64).clamp(1, 4) as usize - 1;
+    slot.params[FACET_OUTPUT] = ((PUIG_FLAT[0] + v(0, 0.0).clamp(-18.0, 18.0)) / 48.0 + 0.5).clamp(0.0, 1.0) as f32;
+    set_band(&mut slot.params, 4, FACET_SHAPE_HIGH_SHELF, PUIG_FLAT[1].exp(), PUIG_FLAT[2], PUIG_FLAT[3].exp(), 12);
+    set_band(&mut slot.params, 5, FACET_SHAPE_LOW_SHELF, PUIG_FLAT[4].exp(), PUIG_FLAT[5], PUIG_FLAT[6].exp(), 12);
+    set_band(&mut slot.params, 6, FACET_SHAPE_HIGH_SHELF, PUIG_LIFT[lf * 6].exp(), PUIG_LIFT[lf * 6 + 1], PUIG_LIFT[lf * 6 + 2].exp(), 12);
+    set_band(&mut slot.params, 7, FACET_SHAPE_LOW_SHELF, PUIG_LIFT[lf * 6 + 3].exp(), PUIG_LIFT[lf * 6 + 4], PUIG_LIFT[lf * 6 + 5].exp(), 12);
+    let mains = (v(16, 0.0).round() as i64).clamp(0, 2);
+    slot.params[FACET_PUIG_LAW] = facet_puig_law_value(if mains == 1 { 2 } else if mains == 2 { 3 } else { 1 });
+    if v(15, 1.0) < 0.5 {
+        return 8; // the In switch off: the curves out, the reference's flat response stays
+    }
+
+    // low section: two shelves, each value a cubic polynomial of u = boost / 11, w = atten / 11
+    let boost = v(12, 0.0).clamp(0.0, 11.0);
+    let atten = v(9, 0.0).clamp(0.0, 11.0);
+    let u = boost / 11.0;
+    let w = atten / 11.0;
+    let t = [1.0, u, w, u * w, u * u, w * w, u * u * u, w * w * w, u * u * w, u * w * w];
+    let poly = |k: usize| {
+        let mut s = 0.0;
+        for j in 0..10 {
+            s += PUIG_LOW[lf * 60 + k * 10 + j] * t[j];
+        }
+        s
+    };
+    if boost > 0.0 {
+        set_band(&mut slot.params, 0, FACET_SHAPE_LOW_SHELF, poly(0).exp(), 30.0 * u * poly(1), poly(2).exp(), 12);
+    }
+    if atten > 0.0 {
+        set_band(&mut slot.params, 1, FACET_SHAPE_LOW_SHELF, poly(3).exp(), -30.0 * w * poly(4), poly(5).exp(), 12);
+    }
+
+    // high boost: a bell over the boost x bandwidth grid of its frequency (bilinear)
+    let hb = v(6, 0.0).clamp(0.0, 11.0);
+    if hb > 0.0 {
+        let hf = (v(8, 1.0).round() as i64).clamp(1, 7) as usize - 1;
+        let mut i = 0;
+        let fi = puig_knob_axis(hb, &mut i);
+        let bwx = v(7, 0.0).clamp(0.0, 11.0) / 2.75;
+        let j = (bwx as usize).min(3);
+        let fj = bwx - j as f64;
+        let bi = |ii: usize, jj: usize, k: usize| PUIG_BELL[((hf * 9 + ii) * 5 + jj) * 3 + k];
+        let mut z = [0.0; 3];
+        for k in 0..3 {
+            z[k] = (bi(i, j, k) * (1.0 - fj) + bi(i, j + 1, k) * fj) * (1.0 - fi)
+                + (bi(i + 1, j, k) * (1.0 - fj) + bi(i + 1, j + 1, k) * fj) * fi;
+        }
+        set_band(&mut slot.params, 2, FACET_SHAPE_BELL, z[0].exp(), z[1], z[2].exp(), 12);
+    }
+
+    // high atten: a 12 dB/oct high shelf over the atten grid of its selected frequency
+    let ha = v(14, 0.0).clamp(0.0, 11.0);
+    if ha > 0.0 {
+        let asel = (v(10, 3.0).round() as i64).clamp(1, 3) as usize - 1;
+        let mut i = 0;
+        let fi = puig_knob_axis(ha, &mut i);
+        let mut z = [0.0; 3];
+        for k in 0..3 {
+            z[k] = PUIG_ATTEN[(asel * 9 + i) * 3 + k] * (1.0 - fi) + PUIG_ATTEN[(asel * 9 + i + 1) * 3 + k] * fi;
+        }
+        set_band(&mut slot.params, 3, FACET_SHAPE_HIGH_SHELF, z[0].exp(), z[1], z[2].exp(), 12);
+    }
+    8
+}
+
+// API-560: the ten graphic sliders' fitted Facet bells (C++ wavesApiEq::api560, from core/WavesApiEq.h).
+// Gain positions: -12 -9 -6 -3 -1.5 +1.5 +3 +6 +9 +12 dB; [band 31 Hz … 16 kHz][gain position] =
+// shape (0 none, 1 bell, 2 low shelf, 3 high shelf, 4 low shelf 6, 5 high shelf 6), Hz, dB, Q.
+const GAINS_560: [f32; 10] = [-12.0, -9.0, -6.0, -3.0, -1.5, 1.5, 3.0, 6.0, 9.0, 12.0];
+const API_560_RAW: [[[f32; 4]; 10]; 10] = [
+  [ [ 1.0, 28.96075, -12.53467, 1.060176 ], [ 1.0, 25.35051, -4.551669, 0.4564107 ], [ 1.0, 10.0, -2.356883, 0.1402903 ], [ 1.0, 10.0, -1.002416, 0.1235724 ], [ 1.0, 10.0, -0.4830792, 0.1199844 ], [ 1.0, 10.0, 0.4830771, 0.1199864 ], [ 1.0, 10.0, 1.002434, 0.1235857 ], [ 1.0, 10.0, 2.356877, 0.1402903 ], [ 1.0, 25.35088, 4.551662, 0.45642 ], [ 1.0, 28.96073, 12.53467, 1.060179 ] ],
+  [ [ 1.0, 55.61325, -12.27759, 1.017054 ], [ 1.0, 48.29304, -4.59121, 0.4760312 ], [ 1.0, 42.48866, -2.276946, 0.3256549 ], [ 1.0, 35.97331, -0.9913871, 0.2441257 ], [ 1.0, 33.6905, -0.4806357, 0.2223019 ], [ 1.0, 33.69829, 0.4805918, 0.2224022 ], [ 1.0, 35.97539, 0.9913488, 0.2441677 ], [ 1.0, 42.48868, 2.276928, 0.3256664 ], [ 1.0, 48.29273, 4.591193, 0.4760394 ], [ 1.0, 55.6129, 12.27758, 1.017066 ] ],
+  [ [ 1.0, 128.9521, -12.13193, 0.8634641 ], [ 1.0, 119.7032, -4.186509, 0.3742776 ], [ 1.0, 115.6423, -2.039482, 0.2706759 ], [ 1.0, 113.2416, -0.8784447, 0.2306319 ], [ 1.0, 112.6391, -0.4245173, 0.2221615 ], [ 1.0, 112.632, 0.4244759, 0.222205 ], [ 1.0, 113.2365, 0.8784038, 0.2306599 ], [ 1.0, 115.636, 2.039442, 0.2706991 ], [ 1.0, 119.696, 4.186466, 0.3743067 ], [ 1.0, 128.946, 12.13189, 0.8635133 ] ],
+  [ [ 1.0, 240.2518, -12.16512, 1.071113 ], [ 1.0, 221.789, -4.1915, 0.4599916 ], [ 1.0, 212.8875, -2.045782, 0.3347889 ], [ 1.0, 208.6082, -0.8827468, 0.2883351 ], [ 1.0, 207.768, -0.4268, 0.2788438 ], [ 1.0, 207.7578, 0.4267609, 0.2789068 ], [ 1.0, 208.5935, 0.882705, 0.2883793 ], [ 1.0, 212.8639, 2.045742, 0.3348398 ], [ 1.0, 221.7601, 4.191462, 0.4600622 ], [ 1.0, 240.2261, 12.16508, 1.071239 ] ],
+  [ [ 1.0, 494.5971, -11.95809, 1.011683 ], [ 1.0, 488.0927, -4.076524, 0.4377888 ], [ 1.0, 484.6942, -1.974816, 0.3171129 ], [ 1.0, 483.075, -0.8485786, 0.2719348 ], [ 1.0, 482.6077, -0.4098839, 0.2624777 ], [ 1.0, 482.525, 0.409845, 0.262587 ], [ 1.0, 482.9104, 0.8485395, 0.2720569 ], [ 1.0, 484.4086, 1.974778, 0.3173151 ], [ 1.0, 487.766, 4.076484, 0.4380918 ], [ 1.0, 494.3525, 11.95806, 1.012193 ] ],
+  [ [ 1.0, 964.8073, -12.48017, 0.9179904 ], [ 1.0, 939.6093, -4.212293, 0.3972641 ], [ 1.0, 927.0069, -2.031893, 0.2870024 ], [ 1.0, 920.1621, -0.8713261, 0.2454733 ], [ 1.0, 918.3705, -0.4206779, 0.2368394 ], [ 1.0, 917.7186, 0.4206342, 0.2370587 ], [ 1.0, 918.865, 0.8712692, 0.2458349 ], [ 1.0, 924.6714, 2.031787, 0.287717 ], [ 1.0, 936.7998, 4.212151, 0.3984347 ], [ 1.0, 962.4797, 12.48019, 0.9201904 ] ],
+  [ [ 1.0, 2088.806, -12.41601, 0.9487497 ], [ 1.0, 2200.08, -4.236111, 0.4102241 ], [ 1.0, 2251.197, -2.058285, 0.2986859 ], [ 1.0, 2273.31, -0.8859492, 0.2571459 ], [ 1.0, 2276.921, -0.4280907, 0.2486007 ], [ 1.0, 2271.453, 0.4279811, 0.2491431 ], [ 1.0, 2262.357, 0.88563, 0.2581962 ], [ 1.0, 2229.98, 2.057147, 0.3010847 ], [ 1.0, 2172.749, 4.234101, 0.4147486 ], [ 1.0, 2068.045, 12.4174, 0.9578458 ] ],
+  [ [ 1.0, 4213.247, -12.26459, 1.02942 ], [ 1.0, 4380.496, -4.210642, 0.4491436 ], [ 1.0, 4447.066, -2.049642, 0.3303605 ], [ 1.0, 4471.4, -0.8826066, 0.2860473 ], [ 1.0, 4473.492, -0.4265129, 0.2769392 ], [ 1.0, 4458.897, 0.4264595, 0.2777408 ], [ 1.0, 4441.113, 0.8824953, 0.2876613 ], [ 1.0, 4379.093, 2.048876, 0.3343765 ], [ 1.0, 4265.819, 4.207802, 0.4583815 ], [ 1.0, 4089.943, 12.29247, 1.05737 ] ],
+  [ [ 1.0, 9603.731, -12.28373, 0.9815098 ], [ 1.0, 10569.3, -4.598735, 0.4691592 ], [ 1.0, 11658.64, -2.268105, 0.3242722 ], [ 1.0, 12982.99, -0.9839903, 0.2548806 ], [ 1.0, 13501.0, -0.4766497, 0.2377778 ], [ 1.0, 13441.25, 0.4767335, 0.2395855 ], [ 1.0, 12867.85, 0.9847845, 0.25882 ], [ 1.0, 11417.41, 2.279395, 0.3360043 ], [ 1.0, 10115.89, 4.673318, 0.4962644 ], [ 1.0, 8742.149, 12.92425, 1.086031 ] ],
+  [ [ 1.0, 21111.28, -11.77906, 0.8340869 ], [ 1.0, 23217.25, -4.944459, 0.3609424 ], [ 1.0, 27072.48, -2.532193, 0.2448156 ], [ 1.0, 30000.0, -1.109065, 0.2063752 ], [ 1.0, 30000.0, -0.5337026, 0.2006705 ], [ 1.0, 30000.0, 0.5330812, 0.1987937 ], [ 1.0, 30000.0, 1.106196, 0.2021341 ], [ 1.0, 27339.3, 2.531425, 0.2350742 ], [ 1.0, 23017.1, 4.93407, 0.3858223 ], [ 1.0, 16031.72, 13.60641, 2.03617 ] ] ];
+// API-560 (23 RealWorld values: 1 … 10 the ten bands' gains dB, in the order 31, 63, 125, 250, 500 Hz, 1, 2, 4, 8, 16 kHz
+// interleaved by the C++ order table): each band's fitted bell is interpolated between the probed gains (frequency and Q
+// in log), scaled below ±1.5 dB. Facet has eight bands: the eight largest gains are kept. Its hidden API-560 law
+// (facet::api560LawParam) plays the ten sliders; the bands stay for the editor's curve. (C++ translateWavesApi560, round 190mm / 190mt)
+pub fn translate_waves_api560(state: &[u8], slot: &mut EffectSlot) -> i32 {
+    let rw = foreign_state::waves_real_world_params(state);
+    if slot.kind != EffectKind::FacetEq || rw.len() < 11 || waves_value(&rw, 1).is_none() || waves_value(&rw, 10).is_none() {
+        return 0;
+    }
+    // RealWorld 1 … 10 -> the band index (C++ order)
+    const ORDER: [usize; 10] = [1, 3, 5, 7, 9, 0, 2, 4, 6, 8];
+    let mut on: Vec<(f64, usize)> = Vec::new();
+    let mut gain = [0.0f64; 10];
+    for i in 0..10 {
+        let g = waves_value(&rw, 1 + i).unwrap_or(0.0).clamp(-12.0, 12.0);
+        gain[ORDER[i]] = g;
+        if g.abs() > 0.05 {
+            on.push((g.abs(), ORDER[i]));
+        }
+    }
+    // stable, largest first (C++ std::stable_sort)
+    on.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    on.truncate(FACET_BANDS);
+    for b in 0..FACET_BANDS {
+        slot.params[facet_param(b, 0)] = facet_shape_value(FACET_SHAPE_OFF);
+    }
+    for (b, &(_, k)) in on.iter().enumerate() {
+        let g = gain[k];
+        let (shape, hz, db, q);
+        if g.abs() <= 1.5 {
+            let row = API_560_RAW[k][if g < 0.0 { 4 } else { 5 }];
+            shape = row[0] as i32;
+            hz = row[1] as f64;
+            db = row[2] as f64 * g.abs() / 1.5;
+            q = row[3] as f64;
+        } else {
+            let mut i = 0;
+            while i < 8 && (GAINS_560[i + 1] as f64) < g {
+                i += 1;
+            }
+            let lo = API_560_RAW[k][i];
+            let hi = API_560_RAW[k][i + 1];
+            let t = ((g - GAINS_560[i] as f64) / (GAINS_560[i + 1] as f64 - GAINS_560[i] as f64)).clamp(0.0, 1.0);
+            shape = 1;
+            hz = ((lo[1] as f64).ln() * (1.0 - t) + (hi[1] as f64).ln() * t).exp();
+            db = lo[2] as f64 * (1.0 - t) + hi[2] as f64 * t;
+            q = ((lo[3] as f64).ln() * (1.0 - t) + (hi[3] as f64).ln() * t).exp();
+        }
+        // wavesApi::put: the C++ shapes { off, bell, lowShelf, highShelf, lowShelf, highShelf }
+        const SHAPES: [i32; 6] = [0, 1, 2, 3, 2, 3];
+        let kk = shape.clamp(0, 5) as usize;
+        slot.params[facet_param(b, 0)] = facet_shape_value(SHAPES[kk]);
+        slot.params[facet_param(b, 1)] = facet_hz_value(hz);
+        slot.params[facet_param(b, 2)] = facet_gain_value(db);
+        slot.params[facet_param(b, 3)] = facet_q_value(q);
+        slot.params[facet_param(b, 4)] = facet_slope_value(if kk >= 4 { 6 } else { 12 });
+    }
+    slot.params[FACET_API560_LAW] = 1.0;
+    for k in 0..10 {
+        slot.params[FACET_API560_GAIN0 + k] = facet_api560_gain_value(gain[k]);
+    }
+    1 + on.len() as i32
 }
 
 // Waves Q10 (122 RealWorld values: band k at 5 k: in, type (0 bell, 1 low shelf, 2 high shelf, 3 low pass,
@@ -5257,6 +5675,234 @@ mod tests {
         let before = other.params;
         assert_eq!(translate_waves_q10(&id.state, &mut other), 0);
         assert_eq!(other.params, before);
+    }
+
+    // tests/Parity190lfTests.inc: parity190lf_waves_l2_and_puigtec_are_translated (PuigTec part) +
+    // tests/Parity190mgDynTests.inc: parity190mg_dyn_puigtec_and_l2_translate_their_new_laws. The C++ checks the
+    // rendered response; here the translated parameters are checked (expected values from the C++ tables and laws).
+    #[test]
+    fn waves_puigtec_translator_round190lf_190mg() {
+        fn close(a: f32, b: f32) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+        const BASE: [(usize, &str); 7] = [(1, "20"), (5, "1"), (8, "1"), (10, "3"), (11, "4"), (13, "1"), (15, "1")];
+        let identity = |set: &[(usize, &str)]| {
+            let mut v = vec!["0".to_string(); 20];
+            for &(i, s) in BASE.iter().chain(set.iter()) {
+                v[i] = s.to_string();
+            }
+            PluginIdentity {
+                format: ForeignPluginFormat::Vst3,
+                name: "WaveShell1-VST3 16.0_x64".into(),
+                state: fl_vst3_state(&waves_component("PuigTec EQP1A", &v.join(" "), "SETUP_A")),
+                ..Default::default()
+            }
+        };
+        let translate = |set: &[(usize, &str)]| {
+            let id = identity(set);
+            let mut slot = make_effect_slot(EffectKind::FacetEq);
+            let n = translate_waves_puigtec(&id.state, &mut slot);
+            (slot, n)
+        };
+
+        // the substitute entry and the flat state (Mains off): the reference's flat response on bands 4 … 7
+        let id = identity(&[]);
+        let entry = find_plugin_substitute(&id, false).expect("waves-puigtec entry");
+        assert_eq!(entry.key, "waves-puigtec");
+        assert_eq!(entry.effect, EffectKind::FacetEq);
+        assert_eq!(entry.translator, "waves-puigtec");
+        let (flat, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 8);
+        assert_eq!(flat.kind, EffectKind::FacetEq);
+        close(flat.params[FACET_OUTPUT], 0.522999375); // (1.10397 + 0) / 48 + 0.5
+        close(flat.params[FACET_PUIG_LAW], 1.0 / 16.0); // Mains off: the output stage
+        // band 4: high shelf ln Hz 9.30656, -0.51596 dB, ln Q -0.31540
+        close(flat.params[facet_param(4, 0)], 0.375);
+        close(flat.params[facet_param(4, 1)], 0.8748005693999782);
+        close(flat.params[facet_param(4, 2)], 0.49140066666666665);
+        close(flat.params[facet_param(4, 3)], 0.45724989066147753);
+        close(flat.params[facet_param(4, 4)], 0.125);
+        // band 5: low shelf ln Hz 3.13946, -0.23818 dB, ln Q -0.27100
+        close(flat.params[facet_param(5, 0)], 0.25);
+        close(flat.params[facet_param(5, 1)], 0.10452616619643475);
+        close(flat.params[facet_param(5, 2)], 0.49603033333333335);
+        close(flat.params[facet_param(5, 3)], 0.46326797834261385);
+        // bands 6 / 7: the 100 Hz position's lift
+        close(flat.params[facet_param(6, 1)], 0.7762077939209392);
+        close(flat.params[facet_param(6, 3)], 0.4516560510533582);
+        close(flat.params[facet_param(7, 1)], 0.11444577072732044);
+
+        // low boost 5.5 at 100 Hz: band 0 is a low shelf from the cubic polynomials (boost and atten interact)
+        let (lb, n) = translate(&[(12, "5.5")]);
+        assert_eq!(n, 8);
+        close(lb.params[facet_param(0, 0)], 0.25);
+        close(lb.params[facet_param(0, 1)], 0.5310546413314123);
+        close(lb.params[facet_param(0, 2)], 0.617725);
+        close(lb.params[facet_param(0, 3)], 0.4062709952166085);
+        let fresh = make_effect_slot(EffectKind::FacetEq);
+        assert_eq!(lb.params[facet_param(1, 0)], fresh.params[facet_param(1, 0)]); // atten 0: band 1 untouched
+
+        // boost and atten both at 11: two shelves, the Pultec trick's dip (the polynomial cross terms)
+        let (both, _) = translate(&[(12, "11"), (9, "11")]);
+        close(both.params[facet_param(0, 1)], 0.47835486875229355);
+        close(both.params[facet_param(0, 2)], 1.0);
+        close(both.params[facet_param(1, 1)], 0.6435346445776661);
+        close(both.params[facet_param(1, 2)], 0.26398000000000016);
+
+        // high boost 11 at 10 kHz, bandwidth 5.5: a bell (bilinear over the fit grid)
+        let (hb, _) = translate(&[(6, "11"), (7, "5.5"), (8, "5")]);
+        close(hb.params[facet_param(2, 0)], 0.125);
+        close(hb.params[facet_param(2, 1)], 0.8756811185304586);
+        close(hb.params[facet_param(2, 2)], 0.7272586666666667);
+        close(hb.params[facet_param(2, 3)], 0.4158958692309664);
+
+        // high atten 11 with the 5 kHz select: a 12 dB/oct high shelf
+        let (ha, _) = translate(&[(14, "11"), (10, "1")]);
+        close(ha.params[facet_param(3, 1)], 0.6749408968981297);
+        close(ha.params[facet_param(3, 2)], 0.14247383333333336);
+        close(ha.params[facet_param(3, 3)], 0.3479836473445576);
+
+        // the Low Frequency switch selects the lift (1 = 20 Hz here)
+        let (lf1, _) = translate(&[(11, "1"), (12, "5.5")]);
+        close(lf1.params[facet_param(6, 1)], 0.6929415693356927);
+        close(lf1.params[facet_param(7, 1)], 0.15289391807990868);
+
+        // the In switch off: the curves out (bands 0 … 3 untouched), the flat response and the law stay
+        let (off, n) = translate(&[(12, "11"), (9, "11"), (6, "11"), (14, "11"), (15, "0")]);
+        assert_eq!(n, 8);
+        for b in 0..4 {
+            for f in 0..5 {
+                assert_eq!(off.params[facet_param(b, f)], fresh.params[facet_param(b, f)]);
+            }
+        }
+        assert_eq!(off.params[facet_param(4, 0)], 0.375);
+
+        // Mains: 1 = 60 Hz, 2 = 50 Hz, clamped
+        assert_eq!(translate(&[(16, "1")]).0.params[FACET_PUIG_LAW], 2.0 / 16.0);
+        assert_eq!(translate(&[(16, "2")]).0.params[FACET_PUIG_LAW], 3.0 / 16.0);
+        assert_eq!(translate(&[(16, "7")]).0.params[FACET_PUIG_LAW], 3.0 / 16.0);
+        assert_eq!(translate(&[(16, "*")]).0.params[FACET_PUIG_LAW], 1.0 / 16.0);
+
+        // the two required values (12 low boost, 6 high boost): without them nothing happens
+        for missing in [6usize, 12] {
+            let id = identity(&[(missing, "*")]);
+            let mut slot = make_effect_slot(EffectKind::FacetEq);
+            let before = slot.params;
+            assert_eq!(translate_waves_puigtec(&id.state, &mut slot), 0);
+            assert_eq!(slot.params, before);
+        }
+        // wrong slot kind: unchanged
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        assert_eq!(translate_waves_puigtec(&identity(&[]).state, &mut other), 0);
+    }
+
+    // tests/Parity190mmTests.inc: parity190mm_req_q10_api_and_ssl_g_translate (API-560 part) +
+    // tests/Parity190mtTests.inc: parity190mt_api560_law_latency_and_network (the translator half).
+    #[test]
+    fn waves_api560_translator_round190mm_190mt() {
+        fn close(a: f32, b: f32) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+        fn list(n: usize, set: &[(usize, &str)]) -> String {
+            let mut v = vec!["0".to_string(); n];
+            for &(i, s) in set {
+                v[i] = s.to_string();
+            }
+            v.join(" ")
+        }
+        let identity = |set: &[(usize, &str)]| PluginIdentity {
+            format: ForeignPluginFormat::Vst3,
+            name: "WaveShell1-VST3 16.0_x64".into(),
+            state: fl_vst3_state(&waves_component("API-560", &list(23, set), "SETUP_A")),
+            ..Default::default()
+        };
+        let translate = |set: &[(usize, &str)]| {
+            let id = identity(set);
+            let mut slot = make_effect_slot(EffectKind::FacetEq);
+            let n = translate_waves_api560(&id.state, &mut slot);
+            (slot, n)
+        };
+
+        // the entry and the C++ case: 1 kHz (band 5) +12 dB -> one band + the ten slider gains
+        let id = identity(&[(3, "12"), (13, "1")]);
+        let entry = find_plugin_substitute(&id, false).expect("waves-api-560 entry");
+        assert_eq!(entry.key, "waves-api-560");
+        assert_eq!(entry.effect, EffectKind::FacetEq);
+        assert_eq!(entry.translator, "waves-api-560");
+        let (b, n) = make_substitute_slot(&entry, Some(&id));
+        assert_eq!(n, 2);
+        assert_eq!(b.kind, EffectKind::FacetEq);
+        assert_eq!(b.params[FACET_API560_LAW], 1.0);
+        // API_560_RAW[5][9]: bell 962.4797 Hz, +12.48019 dB, Q 0.9201904 (the fitted 12 dB row)
+        close(b.params[facet_param(0, 0)], 0.125);
+        close(b.params[facet_param(0, 1)], 0.5704119681550811);
+        close(b.params[facet_param(0, 2)], 0.7080031666666666);
+        close(b.params[facet_param(0, 3)], 0.4887262954964413);
+        close(b.params[facet_param(0, 4)], 0.125);
+        for k in 0..10 {
+            close(b.params[FACET_API560_GAIN0 + k], if k == 5 { 1.0 } else { 0.5 });
+        }
+        for k in 1..FACET_BANDS {
+            assert_eq!(b.params[facet_param(k, 0)], facet_shape_value(FACET_SHAPE_OFF));
+        }
+
+        // interpolation between the probed gains: +4.5 dB is halfway from +3 to +6 (log Hz / Q, linear dB)
+        let (mid, _) = translate(&[(3, "4.5")]);
+        close(mid.params[facet_param(0, 1)], 0.565013246112088);
+        close(mid.params[facet_param(0, 2)], 0.524192135);
+        close(mid.params[facet_param(0, 3)], 0.320482543522647);
+        close(mid.params[FACET_API560_GAIN0 + 5], 0.6875);
+
+        // a cut: -6 dB is exactly the -6 dB row
+        let (cut, _) = translate(&[(3, "-6")]);
+        close(cut.params[facet_param(0, 1)], 0.565721705584785);
+        close(cut.params[facet_param(0, 2)], 0.4661351166666667);
+        close(cut.params[facet_param(0, 3)], 0.33080706263035453);
+        close(cut.params[FACET_API560_GAIN0 + 5], 0.25);
+
+        // below ±1.5 dB the 1.5 dB row is scaled by |gain| / 1.5
+        let (small, _) = translate(&[(3, "1")]);
+        close(small.params[facet_param(0, 2)], 0.5046737133333333);
+        close(small.params[facet_param(0, 3)], 0.30489366661409045);
+        close(small.params[FACET_API560_GAIN0 + 5], 0.5416666666666666);
+
+        // the gain is clamped to ±12 dB
+        let (clamped, _) = translate(&[(3, "100")]);
+        close(clamped.params[facet_param(0, 2)], 0.7080031666666666);
+        close(clamped.params[FACET_API560_GAIN0 + 5], 1.0);
+
+        // the C++ order table: RealWorld 1 is slider 1 (not 0)
+        let (one, _) = translate(&[(1, "12")]);
+        close(one.params[FACET_API560_GAIN0 + 1], 1.0);
+        close(one.params[FACET_API560_GAIN0], 0.5);
+        close(one.params[facet_param(0, 1)], 0.21430818423483597);
+
+        // nine bands on: the eight largest |gain| are kept (the 6 dB band 0 is dropped; the eight 12 dB bands fill
+        // bands 0 … 7 in their stable order), but all ten sliders still take their gains
+        const ORDER: [usize; 10] = [1, 3, 5, 7, 9, 0, 2, 4, 6, 8];
+        let mut set: Vec<(usize, String)> = Vec::new();
+        for k in 0..9 {
+            let rw = 1 + ORDER.iter().position(|&x| x == k).unwrap();
+            set.push((rw, if k == 0 { "6".into() } else { "12".into() }));
+        }
+        let set: Vec<(usize, &str)> = set.iter().map(|(i, s)| (*i, s.as_str())).collect();
+        let (nine, n) = translate(&set);
+        assert_eq!(n, 9);
+        close(nine.params[facet_param(0, 1)], 0.21430818423483594);
+        close(nine.params[FACET_API560_GAIN0], 0.75);
+        close(nine.params[FACET_API560_GAIN0 + 9], 0.5);
+
+        // the two required values: without RealWorld 1 or 10 nothing happens
+        for missing in [1usize, 10] {
+            let id = identity(&[(missing, "*")]);
+            let mut slot = make_effect_slot(EffectKind::FacetEq);
+            let before = slot.params;
+            assert_eq!(translate_waves_api560(&id.state, &mut slot), 0);
+            assert_eq!(slot.params, before);
+        }
+        // wrong slot kind: unchanged
+        let mut other = make_effect_slot(EffectKind::Compressor);
+        assert_eq!(translate_waves_api560(&identity(&[]).state, &mut other), 0);
     }
 
     // tests/Parity190mmTests.inc: parity190mm_req_q10_api_and_ssl_g_translate (REQ part).

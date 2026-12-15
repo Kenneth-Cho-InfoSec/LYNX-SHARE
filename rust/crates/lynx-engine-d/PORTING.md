@@ -70,15 +70,31 @@ stubs.
   the platform candidate folders (Program Files, macOS app bundles, Wine drives), `probeFlStudio`'s
   precedence (`LYNX_FL_INSTALL` > setting > registry > newest detected folder; `LYNX_NO_FL`),
   FL's user/shared data fallbacks, its VST folders, `detectFlFolders`, `flFolderVariable`,
-  `flQuestion` and `same`. `FlEnv` carries the environment/registry/setting answers and
-  `FlFiles` the file system, as in the C++ tests. Boundary: the worker thread and answer cache of
-  `findFlStudio`, the registry itself, the settings file and the mounted-drive scan are the
+  `flQuestion` and `same`; `findFlStudio`'s cache decisions (`Finder`: one look at a time, the
+  newest turn wins, a late answer after a wait gave up is a change, a 5 s refresh, no second wait
+  on a timed-out question); `readFlPluginDatabase`'s decisions (`read_plugin_database`,
+  `FileStamp`, `DbFile`, `ReadStats`, `role_under`: VerifiedIDs.nfo and files over 8 MiB skipped,
+  a stamp's cached entries reused, a changed file parsed and kept, the cache rewritten when a
+  file changed, the old cache was damaged or its file count changed); the in-crate `.nfo` /
+  `.fst` parsers (`parse_fl_plugin_nfo`, `parse_fl_plugin_fst`, `parse_fl_wrapper`,
+  `FlPluginParser`, `FlPluginEntry`); and `setFlFolderSetting`'s path decisions
+  (`setting_action`, `setting_text`, `setting_saved`). `FlEnv` carries the
+  environment/registry/setting answers and `FlFiles` the file system, as in the C++ tests.
+  Boundary: the worker thread and its mutex, the registry itself, the settings file, the
+  mounted-drive scan, the cache's seal/text format and JUCE's UTF-16 text detection are the
   caller's.
 - `flstudio_export.rs` — `FlStudioExport.{h,cpp}`: `optionsFor`'s decisions (`LynxOnly`,
   `fl_factory_data`, `folder_exists`, `sample_seconds` over a caller probe, `PluginRecordCache`
-  for the song overload's `(id, state, instrument)` snapshot), the package writing
-  (`write_package`, `read_samples`, `song_sample_paths`, `legal_file_name`,
-  `unique_sample_name`) and `report_text`. Boundary: `exportProject`'s render plan and the
+  for the song overload's `(id, state, instrument)` snapshot), `exportProject`'s orchestration
+  (`export_project`: thaw, the plan's channels then inserts, labels and legal unique file names,
+  the 32-bit float settings and the song + 4 s tail length, per-job and whole-export progress,
+  cancel and "cancelled", applying the renders, the full-mixer note, then the write with the
+  renders' lines leading the report), `write`'s sample-path mapping (`write_project`,
+  `SamplePathMap`: a zip's unique file names, repeated paths, the missing list, and Windows'
+  backslash paths for a plain export), the package writing (`write_package`, `read_samples`,
+  `song_sample_paths`, `legal_file_name`, `unique_sample_name`) and `report_text`.
+  `RenderHost` / `ProjectWriter` / `SampleFiles` / `ExportFlp` / `PackageWriter` are the
+  caller's audio engine, `flpexport` song builders and package writer. Boundary: the
   host/FL-install/format machinery behind the C++ lambdas (see Remaining).
 
 ### Live sessions
@@ -115,7 +131,7 @@ stubs.
 
 ## Tests
 
-`cargo test -p lynx-engine-d` → 140 passing. Cases come from the matching C++ tests where one
+`cargo test -p lynx-engine-d` → 170 passing. Cases come from the matching C++ tests where one
 exists: `tests/RemoteProjectControlTests.cpp` (`patchSemantics`, `discoveryCleanup`),
 `tests/RemoteInstrumentEditsTests.cpp` (`jsonNesting`, `jsonUtf8`, `authentication`),
 `tests/RemoteNotesTests.inc` (`remoteNotesRoundtrip`), `tests/Remote190aiTests.inc`
@@ -148,14 +164,18 @@ modules have direct tests. The Windows branch is checked with
   machinery and the session transport.
 - The `LiveLink` HTTP request helper (the system libcurl / WinHTTP transport) and
   `LiveRemotePlugins`' running-instance half (`runningAt`, the hosted editor window).
-- `FlStudioExport`'s `exportProject` render plan: it needs the plugin host and the
-  instrument/effect graph. `optionsFor`'s decisions are ported in `flstudio_export.rs`
-  (`fl_factory_data`, `folder_exists`, `sample_seconds`, `LynxOnly`, `PluginRecordCache`); the
-  host lookup, the JUCE format probe and the install-dir search stay caller-supplied
-  closures/parameters. `Exporter`/`ExportJob` proper also needs `AudioEngine`.
-- `FlStudio`'s `findFlStudio` worker and answer cache, `readFlPluginDatabase` (it needs
-  `lynx-core-d`'s `FlPluginDb` and `lynx-formats-d`'s cache seal) and `setFlFolderSetting`
-  (writing the settings file): the decisions they wrap are in `flstudio.rs`.
+- `FlStudioExport`'s concrete render side: `flpexport::planRenders`, `makeFreezeSong` /
+  `makeInsertRenderSong`, `applyChannelRender` / `applyInsertRender`, the audio renders,
+  `exportFlp` and the final file writes. `export_project` and `write`'s decisions are ported in
+  `flstudio_export.rs` over `RenderHost` / `ProjectWriter` / `SampleFiles` / `ExportFlp` /
+  `PackageWriter`; `optionsFor`'s decisions are there too (`fl_factory_data`, `folder_exists`,
+  `sample_seconds`, `LynxOnly`, `PluginRecordCache`). The host lookup, the JUCE format probe and
+  the install-dir search stay caller-supplied closures/parameters. `Exporter`/`ExportJob`
+  proper also needs `AudioEngine`.
+- `FlStudio`'s worker thread and file access, the plugin-cache seal/text format
+  (`lynx-formats-d`), JUCE's UTF-16 text detection, and the settings file's read/write: the
+  decisions they wrap are in `flstudio.rs` (`Finder`, `read_plugin_database`,
+  `parse_fl_plugin_nfo` / `parse_fl_plugin_fst`, `setting_action` / `setting_saved`).
 - `GeneratorCatalog`: the core instrument constructors (`natives::instrumentEngines`,
   `vfx::allKinds`, `rack::makeRack`, …) are still not in the Rust core.
 - `PreviewPlayer`: the FL resampler kernel (`core/FlResampler`) is not ported, and it needs the

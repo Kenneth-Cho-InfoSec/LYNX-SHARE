@@ -8,7 +8,8 @@ implements [`pianoroll::Render`] for the drawing.
 
 | Rust | C++ source | What |
 |---|---|---|
-| `src/pianoroll.rs` | `ui/PianoRollComponent.{h,cpp}` | Layout (grid, velocity lane, ruler, keyboard), view transform (ticks ↔ x, key ↔ y with folded rows), hit testing (notes, edges, ghosts, velocity stems), selection, the mouse state machine (move, resize right/left, box select, erase, mute, knife, paint/brush, velocity draw/line/set, ruler select/seek, pan, key select, keyboard preview), copy/paste (FL's Pattern-layout paste placement), duplicate, quantize, nudge, mute, porta, discard lengths, colour, channel stepping, the keyboard commands, and the `Render` walk. |
+| `src/pianoroll.rs` | `ui/PianoRollComponent.{h,cpp}` | Layout (grid, velocity lane, ruler, keyboard), view transform (ticks ↔ x, key ↔ y with folded rows), hit testing (notes, edges, ghosts, velocity stems), selection, the mouse state machine (move, resize right/left, box select, erase, mute, knife, paint/brush, velocity draw/line/set, ruler select/seek, pan, key select, keyboard preview), copy/paste (FL's Pattern-layout paste placement), duplicate, quantize, nudge, mute, porta, discard lengths, colour, channel stepping, the keyboard commands, the event lanes (target list and ids, draw / erase, insert controller value), and the `Render` walk. |
+| `src/backgroundwave.rs` | `ui/PianoRollComponent.cpp` `paintBackgroundWave` (the pure layout) | The background waveform: ticks a peak spans at the song tempo, and one bar per pixel column (clipped to the grid and the audio, centred, 90 % of the half height, peaks clamped to -1..1). Reading the audio file and drawing stay with the host. |
 | `src/noteops.rs` | `core/NoteEdit.{h,cpp}` note half, `core/NoteTools.cpp` `groupOf` / `regroup` | Sort tracking, remove, copy, paste, span, duplicate (bars), quantize / quantize full, clamped move, split (with MPE curve slicing), chop, join (with curve merge), legato, shrink, rotate, monophonic paint, note groups, notes end and the set-length growth on edits. |
 | `src/keys.rs` | `core/NoteTools.{h,cpp}` scale helpers | The editor's scale list, `inScale`, `snapToScale`, `stepOnScale`, `moveKeysOnScale`, `KeyRows` (fold to scale, rows of pads) and its `step`. |
 | `src/scalesnap.rs` | `core/ScaleSnap.h` | Snap to scale: draw key, scale steps between keys, step key, drag steps and moving a group by steps while keeping its shape. |
@@ -24,11 +25,13 @@ and `notecurves`; `lynx-platform`'s `piano_roll_tools`, `stacked_lanes`, `event_
 
 ## Tests
 
-`cargo test -p lynx-ui-d`: 110 passed, 0 failed. They cover the scale / key-row rules (the C++
+`cargo test -p lynx-ui-d`: 151 passed, 0 failed. They cover the scale / key-row rules (the C++
 `Issue14bugsTests` / `ScaleSnap190anTests` behaviour), the note operations (`WorkflowP2Tests`' note
 edits), note groups, set-length growth, and the Piano roll's geometry, hit testing, selection,
 drag move / resize, Shift selection, brush run, velocity lane, keyboard chop / delete, paste
-placement, knife split, right-click erase, the mute tool, ghost hit testing and the render walk.
+placement, knife split, right-click erase, the mute tool, ghost hit testing, the event lanes
+(target list order, lane ids and kind checks, one event per grid step with the y value, erase and
+empty-lane removal, insert controller value at the time selection or the pattern start) and the render walk.
 The Draw Mode tests are the C++ `LiveWf190efDrawTests` cases (grid cells, steps along a move, a
 flat step with the curve outside unchanged, adjacent and redrawn steps, a bent segment cut, freehand,
 an empty / one-point lane, the switch and listeners), and the chord tests are
@@ -49,8 +52,8 @@ Absent (host glue unless noted):
   the menus, the note inspector, the chord helper and MIDI Tools windows, the script window, the
   overview bar and scroll bars, tooltips and the hint bar.
 - **MPE tab** (per-note pitch / slide / pressure curves and their lane gestures), **stacked
-  controller lanes**, the **event-editor divider** and event lanes, the **Live / Simple layouts**
-  (Live grid, footer, velocity controls, MPE lanes), the **background waveform**, the **clip-launch
+  controller lanes**, the **event-editor divider**, the **Live / Simple layouts**
+  (Live grid, footer, velocity controls, MPE lanes), the **clip-launch
   dock's** `fitKeysToNotes` layout and Drum Rack pad rows (the pad rows themselves are modelled).
 - **File I/O**: score / MIDI clipboard / MIDI import / file drop. **Audio preview**: the host sounds
   `Preview` events; there is no audio here.

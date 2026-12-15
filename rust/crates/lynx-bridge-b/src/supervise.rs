@@ -651,4 +651,45 @@ mod tests {
         assert!(finish_teardowns(5000));
         assert_eq!(teardowns_running(), 0);
     }
+
+    #[test]
+    fn stopping_a_watch_twice_then_dropping_it_is_safe() {
+        // stopWatching: the thread is joined once; the second stop and the drop have nothing left
+        let mut child = std::process::Command::new("sh").arg("-c").arg("sleep 5").spawn().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watch = watch_child(child.id() as i32, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        watch.stop();
+        watch.stop();
+        drop(watch);
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_watch_whose_child_ended_can_still_be_stopped() {
+        let mut child = std::process::Command::new("sh").arg("-c").arg("exit 0").spawn().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut watch = watch_child(child.id() as i32, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        child.wait().unwrap();
+        watch.stop(); // the watcher already returned: the join is immediate
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn finishing_with_no_teardowns_returns_at_once() {
+        let _serial = TEARDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // finishSandboxTeardowns's predicate is `running == 0`: an idle registry returns true
+        assert_eq!(teardowns_running(), 0);
+        let start = Instant::now();
+        assert!(finish_teardowns(5000));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 }

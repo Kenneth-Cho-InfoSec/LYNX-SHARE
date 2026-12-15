@@ -67,6 +67,43 @@ impl Control {
     }
 }
 
+/// The hook the editor's knob runs after a successful set (the C++ `flAccess` global and
+/// `natives::followControl`). The caller supplies it: loading FL's preset files is the engine half.
+pub type FollowControl = Arc<dyn Fn(&mut ChannelDef, i32) + Send + Sync>;
+
+/// The listed parameters (`core/ModelParams.h`) of the channel's engine, as the designed editor
+/// builds its knobs. The C++ `modelControls`.
+pub fn model_controls(c: &ChannelDef, follow: Option<&FollowControl>) -> Vec<Control> {
+    use lynx_core::song::modelparams::{raw_value, set_raw_value, table_of};
+
+    let mut out = Vec::new();
+    let Some(table) = table_of(c.instrument) else {
+        return out;
+    };
+    for p in &table.params {
+        let index = p.index;
+        let follow = follow.cloned();
+        out.push(Control {
+            index,
+            name: p.name.clone(),
+            low: p.low,
+            high: p.high,
+            get: Some(Arc::new(move |d: &ChannelDef| raw_value(d, index))),
+            set: Some(Arc::new(move |d: &mut ChannelDef, raw: f32| {
+                let ok = set_raw_value(d, index, raw);
+                if ok {
+                    if let Some(f) = &follow {
+                        f(d, index); // (as the editor's knob does)
+                    }
+                }
+                ok
+            })),
+            automatable: true,
+        });
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
     State,

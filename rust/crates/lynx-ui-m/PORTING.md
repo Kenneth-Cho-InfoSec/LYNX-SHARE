@@ -5,7 +5,7 @@ The C++ sources this crate owns are the `Window*`, `Menu*`, `Popup*`, `Hint*`, `
 window management, painting and engine wiring; this crate ports the non-drawing decisions. The JUCE components and the
 final `juce::Graphics` calls stay as host glue.
 
-`cargo test -p lynx-ui-m` is green (186 tests).
+`cargo test -p lynx-ui-m` is green (208 tests).
 
 ## Ported
 

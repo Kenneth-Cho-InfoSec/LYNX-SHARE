@@ -383,6 +383,26 @@ mod tests {
         let sg = lynx_core_d::fl_effects::soundgoodizer_approx_slot(2, 600);
         assert_eq!(sg.kind, EffectKind::Parallel);
         assert_eq!(effect_slot_name(&sg), "Soundgoodizer");
+        // Substitute precedence: name, else the foreign name, else the id.
+        let mut sub = EffectSlot::default();
+        sub.substitute_for.id = "VST3:Old".into();
+        sub.substitute_for.name = "Old EQ".into();
+        sub.substitute_for.foreign.name = "Foreign EQ".into();
+        assert_eq!(effect_slot_name(&sub), "Old EQ");
+        sub.substitute_for.name.clear();
+        assert_eq!(effect_slot_name(&sub), "Foreign EQ");
+        sub.substitute_for.foreign.name.clear();
+        assert_eq!(effect_slot_name(&sub), "VST3:Old");
+        // A Plugin kind returns its plugin name even when it also carries a substitute id.
+        let mut plug = EffectSlot { kind: EffectKind::Plugin, ..Default::default() };
+        plug.plugin.name = "Serum".into();
+        plug.substitute_for.id = "VST3:Old".into();
+        assert_eq!(effect_slot_name(&plug), "Serum");
+        // A Patcher that holds a rack is the "Audio Effect Rack"; an empty one stays "Patcher".
+        let mut rack = EffectSlot { kind: EffectKind::Patcher, ..Default::default() };
+        assert_eq!(effect_slot_name(&rack), "Patcher");
+        rack.patcher.rack.push(lynx_core::song::mixer::RackDoc::default());
+        assert_eq!(effect_slot_name(&rack), "Audio Effect Rack");
         // Item defaults: index/slot are -1 in the C++.
         let item = Item::default();
         assert_eq!((item.index, item.slot), (-1, -1));
@@ -427,6 +447,117 @@ mod tests {
         for kind in [InstrumentKind::Sampler, InstrumentKind::Slicex, InstrumentKind::AudioClip, InstrumentKind::Harmor] {
             assert!(!plugin_window_takes_sample(kind), "{kind:?}");
         }
+    }
+
+    // ProjectContents.cpp `samples`: first colour wins once set, a 0 colour is filled later, the
+    // same path is one item, and the display name strips the last dot only when it is not at 0.
+    #[test]
+    fn samples_dedupe_colour_and_file_names_match_cpp() {
+        let mut song = Song::default();
+        let channel = |instrument, path: &str, colour| ChannelDef {
+            instrument,
+            sample_path: path.into(),
+            colour,
+            ..Default::default()
+        };
+        song.channels.push(channel(InstrumentKind::Sampler, "kick.wav", 0));
+        song.channels.push(channel(InstrumentKind::Sampler, "kick.wav", 0xFF00FF00));
+        song.channels.push(channel(InstrumentKind::Sampler, "kick.wav", 0xFF0000FF));
+        song.channels.push(channel(InstrumentKind::Sampler, ".hidden", 1));
+        song.channels.push(channel(InstrumentKind::Sampler, "noext", 2));
+        song.channels.push(channel(InstrumentKind::AudioClip, "dir.with.dots/file", 3));
+        song.channels.push(channel(InstrumentKind::Sampler, "C:\\a\\b.tar.gz", 4));
+        song.channels.push(channel(InstrumentKind::Slayer, "ignored.wav", 5));
+        let mut mixer = vec![MixerTrack::default(); 1];
+        mixer[0].colour = 0xFF123456;
+        mixer[0].effects.push(EffectSlot { sample_path: "kick.wav".into(), ..Default::default() });
+        song.mixer = CowVector::from_vec(mixer);
+
+        let list = samples(&song);
+        assert_eq!(list.len(), 5);
+        // 3 channels + 1 effect slot; the first colour is 0, so the second one fills it.
+        assert_eq!((list[0].name.as_str(), list[0].uses, list[0].colour, list[0].index), ("kick", 4, 0xFF00FF00, 0));
+        assert_eq!(list[0].detail, "4x");
+        assert_eq!(list[1].name, ".hidden"); // dot at 0: kept
+        assert_eq!(list[2].name, "noext");
+        assert_eq!(list[3].name, "file");
+        assert_eq!(list[4].name, "b.tar"); // only the last extension goes
+    }
+
+    // ProjectContents.cpp `generators`: a mixer track is named only when 0 < track < mixer size.
+    #[test]
+    fn generators_detail_bounds_and_plugin_paths_match_cpp() {
+        let mut song = Song::default();
+        let mut mixer = vec![MixerTrack::default(); 2];
+        mixer[1].name = "VOCALS".into();
+        song.mixer = CowVector::from_vec(mixer);
+        song.channels.push(ChannelDef {
+            name: "A".into(),
+            mixer_track: 0,
+            instrument: InstrumentKind::Sampler,
+            sample_path: "a.wav".into(),
+            ..Default::default()
+        });
+        song.channels.push(ChannelDef { mixer_track: 2, instrument: InstrumentKind::Plugin, ..Default::default() });
+        song.channels.push(ChannelDef { name: "C".into(), mixer_track: 1, instrument: InstrumentKind::Slayer, ..Default::default() });
+        song.channels.push(ChannelDef {
+            mixer_track: -1,
+            instrument: InstrumentKind::Sampler,
+            sample_path: "d.wav".into(),
+            ..Default::default()
+        });
+
+        let gens = generators(&song);
+        assert_eq!(gens.len(), 4);
+        assert_eq!((gens[0].detail.as_str(), gens[0].path.as_str(), gens[0].plugin), ("", "a.wav", false));
+        // track 0 is Master: no detail; track == size is out of range.
+        assert_eq!((gens[1].name.as_str(), gens[1].detail.as_str(), gens[1].plugin, gens[1].path.as_str()), ("Channel 2", "", true, ""));
+        assert_eq!(gens[2].detail, "VOCALS");
+        assert_eq!((gens[3].detail.as_str(), gens[3].path.as_str()), ("", "d.wav"));
+    }
+
+    // ProjectContents.cpp `automations`: colour comes from the moved channel or insert only for a
+    // valid, non-negative index; live automations say "live"; the name is filled in.
+    #[test]
+    fn automations_colour_targets_bounds_and_live_match_cpp() {
+        let mut song = Song::default();
+        song.channels.push(ChannelDef { colour: 0x11, ..Default::default() });
+        song.channels.push(ChannelDef { colour: 0x22, ..Default::default() });
+        let mut mixer = vec![MixerTrack::default(); 2];
+        mixer[0].colour = 0x33;
+        mixer[1].colour = 0x44;
+        song.mixer = CowVector::from_vec(mixer);
+
+        let mut automation = |kind, index| {
+            let mut a = Automation::default();
+            a.target.kind = kind;
+            a.target.index = index;
+            a
+        };
+        song.automations.push(automation(AutomationTargetKind::ChannelVolume, 0));
+        song.automations.push(automation(AutomationTargetKind::ChannelAdjust, 2));
+        song.automations.push(automation(AutomationTargetKind::MixerVolume, 1));
+        song.automations.push(automation(AutomationTargetKind::MixerSend, -1));
+        song.automations.push(automation(AutomationTargetKind::Tempo, 0));
+        song.automations.push(automation(AutomationTargetKind::ChannelParam, -1));
+        song.automations.push(automation(AutomationTargetKind::EffectMix, 0));
+        song.automations[6].name = "X".into();
+        song.automations[6].source.track = 0;
+
+        let mut c = Clip::default();
+        c.kind = ClipKind::Automation;
+        c.automation = 0;
+        song.playlist.push(c.clone());
+        song.playlist.push(c);
+        let autos = automations(&song);
+        assert_eq!(autos.len(), 7);
+        assert_eq!((autos[0].name.as_str(), autos[0].colour, autos[0].uses), ("Automation 1", 0x11, 2));
+        assert_eq!(autos[1].colour, 0); // index == channels size
+        assert_eq!(autos[2].colour, 0x44);
+        assert_eq!(autos[3].colour, 0); // negative
+        assert_eq!(autos[4].colour, 0); // neither a channel nor a mixer target
+        assert_eq!(autos[5].colour, 0);
+        assert_eq!((autos[6].name.as_str(), autos[6].colour, autos[6].detail.as_str()), ("X", 0x33, "live"));
     }
 
     #[test]

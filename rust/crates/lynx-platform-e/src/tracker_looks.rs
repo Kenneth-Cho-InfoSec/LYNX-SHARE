@@ -74,7 +74,7 @@ pub fn ins_chars(hex: bool, channel_count: usize) -> i32 {
     if !hex {
         return 3;
     }
-    ((channel_count as f64 + 1.0).ln() / 16.0f64.ln()).ceil() as i32
+    2.max(((channel_count as f64 + 1.0).ln() / 16.0f64.ln()).ceil() as i32)
 }
 
 /// The volume and pan fields' characters.
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(cg.fields[1].offset, 1);
         assert_eq!(cg.fields[1].x, 7);
         assert_eq!(cg.empty_text, "....");
-        assert_eq!(cg.width, 28);
+        assert_eq!(cg.width, 35); // 7 * (1 + 3 + 1)
         assert_eq!(cg.fields[1].fx_slot, 1);
     }
 

@@ -38,19 +38,25 @@ impl XmlElement {
     }
 
     pub fn get_int_attribute(&self, name: &str) -> i32 {
-        self.get_string_attribute(name).trim().parse().unwrap_or(0)
+        juce_int_value(&self.get_string_attribute(name))
     }
 
     pub fn get_bool_attribute(&self, name: &str, fallback: bool) -> bool {
-        match self.attributes.get(name).map(|s| s.trim().to_ascii_lowercase()) {
+        match self.attributes.get(name) {
             None => fallback,
-            Some(text) => matches!(text.as_str(), "1" | "true" | "yes" | "on"),
+            // XmlElement::getBoolAttribute: the first non-whitespace character
+            Some(text) => matches!(text.trim_start().chars().next(), Some('1' | 't' | 'y' | 'T' | 'Y')),
         }
     }
 
-    /// `String::getHexValue32`: the digits of a hex string, 0 when there are none.
+    /// `String::getHexValue32`: every hex digit, other characters skipped.
     pub fn get_hex_attribute(&self, name: &str) -> u32 {
         hex_to_u64(&self.get_string_attribute(name)) as u32
+    }
+
+    /// `getStringAttribute (name, fallback).getHexValue32()`.
+    pub fn get_hex_attribute_or(&self, name: &str, fallback: &str) -> u32 {
+        hex_to_u64(&self.get_string_attribute_or(name, fallback)) as u32
     }
 
     pub fn get_hex64_attribute(&self, name: &str) -> i64 {
@@ -111,9 +117,46 @@ impl XmlElement {
     }
 }
 
+/// `String::getIntValue` (C `atoi`): skip leading whitespace, an optional sign, then digits until
+/// the first other character; 0 when no digit follows.
+///
+/// shortcut: an overflowing number saturates at the `i32` end; `atoi`'s overflow is undefined, and
+/// no LYNX attribute is that large.
+fn juce_int_value(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let whitespace = |b: u8| b.is_ascii_whitespace() || b == 0x0b;
+    let mut i = 0;
+    while i < bytes.len() && whitespace(bytes[i]) {
+        i += 1;
+    }
+    let negative = bytes.get(i) == Some(&b'-');
+    if negative || bytes.get(i) == Some(&b'+') {
+        i += 1;
+    }
+    let mut value: i64 = 0;
+    let mut any = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        any = true;
+        value = value.saturating_mul(10).saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if !any {
+        return 0;
+    }
+    let signed = if negative { -value } else { value };
+    signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// `CharacterFunctions::HexParser`: every hex digit of the string, shifted in; all other characters
+/// are skipped, and the `u64` wraps as the C++ unsigned shifts do.
 fn hex_to_u64(text: &str) -> u64 {
-    let digits: String = text.trim().chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-    u64::from_str_radix(&digits, 16).unwrap_or(0)
+    let mut result = 0u64;
+    for c in text.chars() {
+        if let Some(digit) = c.to_digit(16) {
+            result = (result << 4) | u64::from(digit);
+        }
+    }
+    result
 }
 
 fn escape_into(out: &mut String, text: &str) {
@@ -356,15 +399,42 @@ mod tests {
         assert_eq!(a.get_hex64_attribute("time"), 0xff);
         assert_eq!(a.get_hex_attribute("none"), 0);
         assert_eq!(a.get_hex_attribute("missing"), 0);
+        // HexParser: every hex digit counts, other characters are skipped (not a stop)
+        let b = parse("<A v=\"12zz34\" p=\"0x10\" s=\"ff ff\" w=\"1ffffffffffffffff\"/>").unwrap();
+        assert_eq!(b.get_hex_attribute("v"), 0x1234);
+        assert_eq!(b.get_hex_attribute("p"), 0x10);
+        assert_eq!(b.get_hex_attribute("s"), 0xffff);
+        // the u64 wraps as the C++ unsigned shifts do, then getHexValue32 keeps the low 32 bits
+        assert_eq!(b.get_hex64_attribute("w"), 0xffff_ffff_ffff_ffffu64 as i64);
+        assert_eq!(b.get_hex_attribute("w"), 0xffff_ffff);
+        assert_eq!(b.get_hex_attribute_or("missing", "1a"), 0x1a);
+    }
+
+    #[test]
+    fn int_values_follow_atoi() {
+        // String::getIntValue is C atoi: whitespace, sign, digits, then stop
+        let a = parse("<A i=\"12x\" j=\" -3 \" k=\"x12\" l=\"+7\" m=\"-\" n=\"\"/>").unwrap();
+        assert_eq!(a.get_int_attribute("i"), 12);
+        assert_eq!(a.get_int_attribute("j"), -3);
+        assert_eq!(a.get_int_attribute("k"), 0);
+        assert_eq!(a.get_int_attribute("l"), 7);
+        assert_eq!(a.get_int_attribute("m"), 0);
+        assert_eq!(a.get_int_attribute("n"), 0);
+        assert_eq!(a.get_int_attribute("missing"), 0);
     }
 
     #[test]
     fn bool_attributes_follow_juce() {
-        let a = parse("<A one=\"1\" yes=\"true\" no=\"0\" off=\"false\"/>").unwrap();
+        // XmlElement::getBoolAttribute: the first non-whitespace character is 1 / t / y (any case)
+        let a = parse("<A one=\"1\" yes=\"true\" no=\"0\" off=\"false\" on=\"on\" upper=\"TRUE\" space=\" y\" empty=\"\"/>").unwrap();
         assert!(a.get_bool_attribute("one", false));
         assert!(a.get_bool_attribute("yes", false));
         assert!(!a.get_bool_attribute("no", true));
         assert!(!a.get_bool_attribute("off", true));
+        assert!(!a.get_bool_attribute("on", true)); // "on" is not one of JUCE's true words
+        assert!(a.get_bool_attribute("upper", false));
+        assert!(a.get_bool_attribute("space", false));
+        assert!(!a.get_bool_attribute("empty", true));
         assert!(a.get_bool_attribute("missing", true));
     }
 
@@ -448,7 +518,7 @@ mod tests {
     #[test]
     fn attribute_readers_fall_back_on_bad_values() {
         let a = parse("<A i=\"12x\" j=\" -3 \" b=\"\" h=\"\"/>").unwrap();
-        assert_eq!(a.get_int_attribute("i"), 0);
+        assert_eq!(a.get_int_attribute("i"), 12); // atoi reads the leading number
         assert_eq!(a.get_int_attribute("j"), -3);
         assert_eq!(a.get_int_attribute("missing"), 0);
         assert!(!a.get_bool_attribute("b", true)); // present but not a true word

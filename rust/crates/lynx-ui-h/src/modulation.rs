@@ -5,9 +5,78 @@
 
 use lynx_core::song::channel::ChannelDef;
 use lynx_core::song::values::{ChannelLfo, ModEnvelope, LFO_TARGETS};
+use lynx_platform::window_places::Rect;
 
 pub const MOD_ENVELOPE_PREFERRED_HEIGHT: i32 = 16 + 2 * 62;
 pub const LFO_PREFERRED_HEIGHT: i32 = 18 + LFO_TARGETS as i32 * 60;
+
+/// The modulation window's size: a 20 px top, the two pages, a 16 px gap between them.
+pub const MODULATION_PANEL_WIDTH: i32 = 660;
+pub const MODULATION_PANEL_HEIGHT: i32 = 20 + MOD_ENVELOPE_PREFERRED_HEIGHT + 16 + LFO_PREFERRED_HEIGHT;
+pub const MODULATION_MARGIN: i32 = 10;
+pub const MODULATION_GAP: i32 = 16;
+
+pub const ENVELOPE_TITLES: [&str; 2] = ["Cutoff env.", "Pitch env."];
+
+/// A knob's range, step and suffix (the C++ `knob()` calls).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnobRange {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub suffix: &'static str,
+}
+
+/// The envelope amount: ±10 octaves for the filter, ±48 semitones for the pitch.
+pub fn envelope_amount(row: usize) -> KnobRange {
+    if row == 0 {
+        KnobRange { min: -10.0, max: 10.0, step: 0.01, suffix: " oct" }
+    } else {
+        KnobRange { min: -48.0, max: 48.0, step: 0.01, suffix: " st" }
+    }
+}
+
+pub const ENVELOPE_TIME: KnobRange = KnobRange { min: 0.0, max: 10.0, step: 0.001, suffix: " s" };
+pub const ENVELOPE_SUSTAIN: KnobRange = KnobRange { min: 0.0, max: 1.0, step: 0.01, suffix: "" };
+
+/// An envelope row's six knobs, in the header's order.
+pub fn envelope_knobs(row: usize) -> [KnobRange; 6] {
+    let amount = envelope_amount(row);
+    [amount, ENVELOPE_TIME, ENVELOPE_TIME, ENVELOPE_TIME, ENVELOPE_SUSTAIN, ENVELOPE_TIME]
+}
+
+pub const LFO_PERIOD: KnobRange = KnobRange { min: 0.01, max: 16.0, step: 0.001, suffix: "" };
+pub const LFO_DELAY: KnobRange = KnobRange { min: 0.0, max: 8.0, step: 0.001, suffix: "" };
+pub const LFO_ATTACK: KnobRange = KnobRange { min: 0.0, max: 8.0, step: 0.001, suffix: "" };
+
+/// A target's amount knob: symmetric, in the target's own unit.
+pub fn lfo_amount(target: usize) -> KnobRange {
+    let range = LFO_AMOUNT_RANGES[target];
+    KnobRange { min: -range, max: range, step: 0.01, suffix: LFO_AMOUNT_SUFFIX[target] }
+}
+
+/// The panel's two page places: the envelopes under the top margin, then the LFOs after the gap.
+/// Each page keeps its preferred height only while the bounds still have the room (JUCE's
+/// `removeFromTop`).
+pub fn panel_layout(bounds: Rect) -> (Rect, Rect) {
+    let area = Rect::new(
+        bounds.x + MODULATION_MARGIN,
+        bounds.y + MODULATION_MARGIN,
+        (bounds.w - 2 * MODULATION_MARGIN).max(0),
+        (bounds.h - 2 * MODULATION_MARGIN).max(0),
+    );
+    let mut y = area.y;
+    let mut left = area.h;
+    let envelope_h = MOD_ENVELOPE_PREFERRED_HEIGHT.min(left);
+    let envelopes = Rect::new(area.x, y, area.w, envelope_h);
+    y += envelope_h;
+    left -= envelope_h;
+    let gap = MODULATION_GAP.min(left);
+    y += gap;
+    left -= gap;
+    let lfo_h = LFO_PREFERRED_HEIGHT.min(left);
+    (envelopes, Rect::new(area.x, y, area.w, lfo_h))
+}
 
 /// LFO target indices (pan, volume, cutoff, pitch).
 pub const LFO_PAN: usize = 0;
@@ -54,7 +123,7 @@ impl LfoRow {
 
 /// A combo box's selected id (1-based) as a shape index.
 pub fn clamp_shape(selected_id: i32) -> i32 {
-    (selected_id - 1).clamp(0, 2)
+    selected_id.saturating_sub(1).clamp(0, 2)
 }
 
 /// The unit the period / delay / fade-in boxes show.
@@ -194,5 +263,67 @@ mod tests {
         d.sampler.filter_env.amount = 2.0;
         assert_eq!(envelopes(&d, true).0.amount, 1.0);
         assert_eq!(envelopes(&d, false).0.amount, 2.0);
+    }
+
+    #[test]
+    fn envelope_knobs_are_the_forms() {
+        assert_eq!(ENVELOPE_TITLES, ["Cutoff env.", "Pitch env."]);
+        assert_eq!(envelope_amount(0), KnobRange { min: -10.0, max: 10.0, step: 0.01, suffix: " oct" });
+        assert_eq!(envelope_amount(1), KnobRange { min: -48.0, max: 48.0, step: 0.01, suffix: " st" });
+        assert_eq!(ENVELOPE_TIME, KnobRange { min: 0.0, max: 10.0, step: 0.001, suffix: " s" });
+        assert_eq!(ENVELOPE_SUSTAIN, KnobRange { min: 0.0, max: 1.0, step: 0.01, suffix: "" });
+        for row in 0..2 {
+            let k = envelope_knobs(row);
+            assert_eq!(k.len(), ENVELOPE_HEADERS.len());
+            assert_eq!(k[0], envelope_amount(row));
+            assert_eq!([k[1], k[2], k[3], k[5]], [ENVELOPE_TIME; 4]);
+            assert_eq!(k[4], ENVELOPE_SUSTAIN);
+        }
+    }
+
+    #[test]
+    fn lfo_knobs_are_the_forms() {
+        assert_eq!(LFO_TITLES.len(), LFO_TARGETS);
+        assert_eq!(LFO_AMOUNT_RANGES, [1.0, 1.0, 8.0, 24.0]);
+        assert_eq!(LFO_AMOUNT_SUFFIX, ["", "", " oct", " st"]);
+        assert_eq!(LFO_PERIOD, KnobRange { min: 0.01, max: 16.0, step: 0.001, suffix: "" });
+        assert_eq!(LFO_DELAY, KnobRange { min: 0.0, max: 8.0, step: 0.001, suffix: "" });
+        assert_eq!(LFO_ATTACK, LFO_DELAY);
+        for target in 0..LFO_TARGETS {
+            let k = lfo_amount(target);
+            assert_eq!(k.min, -k.max); // symmetric around 0 = off
+            assert_eq!(k.max, LFO_AMOUNT_RANGES[target]);
+            assert_eq!(k.suffix, LFO_AMOUNT_SUFFIX[target]);
+        }
+        assert_eq!(lfo_amount(LFO_CUTOFF), KnobRange { min: -8.0, max: 8.0, step: 0.01, suffix: " oct" });
+    }
+
+    #[test]
+    fn panel_places_both_pages() {
+        assert_eq!((MODULATION_PANEL_WIDTH, MODULATION_PANEL_HEIGHT), (660, 434));
+        let (envelopes, lfos) = panel_layout(Rect::new(0, 0, MODULATION_PANEL_WIDTH, MODULATION_PANEL_HEIGHT));
+        assert_eq!(envelopes, Rect::new(10, 10, 640, MOD_ENVELOPE_PREFERRED_HEIGHT));
+        assert_eq!(lfos, Rect::new(10, 166, 640, LFO_PREFERRED_HEIGHT));
+        // less room than a page wants: the page gets what is left, never more
+        let (envelopes, lfos) = panel_layout(Rect::new(0, 0, 100, 216));
+        assert_eq!(envelopes, Rect::new(10, 10, 80, MOD_ENVELOPE_PREFERRED_HEIGHT));
+        assert_eq!(lfos, Rect::new(10, 166, 80, 40));
+        // no room at all: empty places at the margin (JUCE's removeFromTop clamps)
+        assert_eq!(panel_layout(Rect::new(5, 5, 20, 20)), (Rect::new(15, 15, 0, 0), Rect::new(15, 15, 0, 0)));
+        assert_eq!(panel_layout(Rect::new(0, 0, 0, 0)), (Rect::new(10, 10, 0, 0), Rect::new(10, 10, 0, 0)));
+    }
+
+    #[test]
+    fn shape_ids_clamp_at_both_ends() {
+        assert_eq!(clamp_shape(i32::MIN), 0);
+        assert_eq!(clamp_shape(-5), 0);
+        assert_eq!(clamp_shape(4), 2);
+        assert_eq!(clamp_shape(i32::MAX), 2);
+        let l = ChannelLfo { shape: -3, ..Default::default() };
+        assert_eq!(LfoRow::read(&l).shape, 0);
+        let row = LfoRow { shape: -2, ..LfoRow::read(&l) };
+        let mut back = l.clone();
+        row.write_into(&mut back);
+        assert_eq!(back.shape, 0);
     }
 }

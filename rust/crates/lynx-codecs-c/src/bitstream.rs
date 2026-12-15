@@ -40,13 +40,25 @@ impl Bitstream {
         self.open
     }
 
-    pub fn close(&mut self) {
+    /// `bs_close_read()`: close the stream and return C's byte count (whole
+    /// bytes touched as bits, rounded up to an odd count). The only C caller
+    /// ignores the value.
+    pub fn close_read(&mut self) -> u32 {
+        if self.bc < 16 {
+            self.ptr += 1;
+        }
+        let mut bytes_read = self.ptr as u32 * 2;
+        if bytes_read & 1 == 0 {
+            bytes_read += 1;
+        }
+
         self.open = false;
         self.buf.clear();
         self.end = 0;
         self.ptr = -1;
         self.sr = 0;
         self.bc = 0;
+        bytes_read
     }
 
     fn unit(&self, idx: isize) -> u16 {
@@ -172,5 +184,40 @@ mod tests {
     fn read_code_handles_max_u32() {
         let mut bs = Bitstream::open_read(&[0xff, 0xff, 0xff, 0xff]);
         let _ = bs.read_code(u32::MAX);
+    }
+
+    #[test]
+    fn close_read_matches_the_c_implementation() {
+        // Byte counts from the vendored open_utils.c `bs_close_read()`
+        // (gcc, -O2) after consuming the given number of bits.
+        let data = [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let cases = [
+            (0u32, 1u32),
+            (1, 3),
+            (6, 3),
+            (11, 3),
+            (16, 3),
+            (21, 5),
+            (26, 5),
+            (31, 5),
+            (36, 7),
+            (41, 7),
+            (46, 7),
+            (63, 9),
+            (64, 9),
+            (65, 3), // past the end: the C bitstream wraps back to unit 0
+            (80, 3),
+        ];
+        for (consumed, expected) in cases {
+            let mut bs = Bitstream::open_read(&data);
+            let mut left = consumed;
+            while left > 0 {
+                let take = left.min(16);
+                bs.getbits(take);
+                left -= take;
+            }
+            assert_eq!(bs.close_read(), expected, "after {consumed} bits");
+            assert!(!bs.is_open());
+        }
     }
 }

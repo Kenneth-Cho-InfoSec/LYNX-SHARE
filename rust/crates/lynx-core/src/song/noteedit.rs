@@ -802,6 +802,23 @@ mod tests {
     }
 
     #[test]
+    fn insert_track_grows_to_a_sparse_index() {
+        // C++ headers(song, track) grows the header list to `track` first, then inserts there
+        let mut s = Song::default();
+        s.playlist.push(Clip { track: 5, ..Default::default() });
+        insert_track(&mut s, 5);
+        assert_eq!(s.playlist_tracks.len(), 6);
+        assert_eq!(s.playlist[0].track, 6);
+        // an ordinary insert still shifts the tracks at and below it
+        let mut t = Song::default();
+        t.playlist_tracks.resize(2, PlaylistTrack::default());
+        t.playlist.push(Clip { track: 1, ..Default::default() });
+        insert_track(&mut t, 1);
+        assert_eq!(t.playlist_tracks.len(), 3);
+        assert_eq!(t.playlist[0].track, 2);
+    }
+
+    #[test]
     fn nested_folders() {
         let mut s = Song::default();
         s.playlist_tracks.resize(5, PlaylistTrack::default());
@@ -836,16 +853,19 @@ mod tests {
 /// Inserts an empty track at `track` (the clips there and below move down); every arrangement follows.
 /// Port of `noteedit::insertTrack` (`core/NoteEdit.{h,cpp}`).
 pub fn insert_track(song: &mut Song, track: i32) {
-    let track = track.max(0);
+    let track = track.max(0) as usize;
     song.for_each_clip_list(|clips| {
         for c in clips.iter_mut() {
-            if c.track >= track {
+            if c.track >= track as i32 {
                 c.track += 1;
             }
         }
     });
-    let at = (track as usize).min(song.playlist_tracks.len());
-    song.playlist_tracks.insert(at, PlaylistTrack::default());
+    // C++ headers(song, track): grow to `track` first, then insert there.
+    if song.playlist_tracks.len() < track {
+        song.playlist_tracks.resize(track, PlaylistTrack::default());
+    }
+    song.playlist_tracks.insert(track, PlaylistTrack::default());
 }
 
 /// Removes track `track` and its clips (the tracks below move up), in every arrangement.

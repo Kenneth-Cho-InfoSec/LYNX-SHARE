@@ -10,6 +10,8 @@
 //! gestures.
 
 use lynx_core::pianokeys;
+use lynx_core::song::automation::{AutomationTarget, AutomationTargetKind};
+use lynx_core::song::eventedit;
 use lynx_core::song::nolength;
 use lynx_core::song::noterepeat;
 use lynx_core::song::pattern::Pattern;
@@ -236,6 +238,77 @@ impl LaneProperty {
     pub fn is_bipolar(self) -> bool {
         matches!(self, LaneProperty::Pan | LaneProperty::FinePitch | LaneProperty::VelocityRange | LaneProperty::RatchetVelocity)
     }
+}
+
+// The lane box's ids (the C++ PianoRollComponent::lane* constants), including the pattern event lanes.
+pub const LANE_VELOCITY: i32 = 1;
+pub const LANE_PAN: i32 = 2;
+pub const LANE_FINE_PITCH: i32 = 3;
+pub const LANE_RELEASE: i32 = 4;
+pub const LANE_MOD_X: i32 = 5;
+pub const LANE_MOD_Y: i32 = 6;
+pub const LANE_CHANCE: i32 = 7;
+pub const LANE_VELOCITY_RANGE: i32 = 8;
+pub const LANE_MPE_PITCH: i32 = 9;
+pub const LANE_RATCHET_VELOCITY: i32 = 13;
+pub const LANE_LAST: i32 = 14;
+/// The first id of a pattern event lane: `event_lane_id_base + k` (k into the target list).
+pub const EVENT_LANE_ID_BASE: i32 = 100;
+
+/// The lane box's event targets, in the C++ `rebuildLaneBox` order: every event lane of the pattern
+/// with events, then the shown target (it may have no events yet), then the stacked lanes' targets.
+/// Each target appears once.
+pub fn event_lane_targets(pattern: &Pattern, shown: Option<AutomationTarget>, stacked: &[AutomationTarget]) -> Vec<AutomationTarget> {
+    let mut targets: Vec<AutomationTarget> = Vec::new();
+    for lane in &pattern.events {
+        if lane.target.kind != AutomationTargetKind::None && !lane.events.is_empty() && !targets.contains(&lane.target) {
+            targets.push(lane.target);
+        }
+    }
+    for extra in shown.into_iter().chain(stacked.iter().copied()) {
+        if !targets.contains(&extra) {
+            targets.push(extra);
+        }
+    }
+    targets
+}
+
+/// `eventLaneTarget()`: the target of lane id `EVENT_LANE_ID_BASE + k`, when it is in the list.
+pub fn event_lane_target(lane_id: i32, targets: &[AutomationTarget]) -> Option<AutomationTarget> {
+    let k = lane_id.checked_sub(EVENT_LANE_ID_BASE)?;
+    if k >= 0 && (k as usize) < targets.len() {
+        Some(targets[k as usize])
+    } else {
+        None
+    }
+}
+
+/// `stackedLaneId()`: a stacked lane's spec as a lane box id. An event target maps to its list index
+/// (or Velocity when it is not listed); a note property is clamped to the properties a stacked lane can
+/// hold (Velocity..Velocity range).
+pub fn stacked_lane_id(property: i32, target: Option<AutomationTarget>, targets: &[AutomationTarget]) -> i32 {
+    if let Some(t) = target {
+        return match targets.iter().position(|x| *x == t) {
+            Some(i) => EVENT_LANE_ID_BASE + i as i32,
+            None => LANE_VELOCITY,
+        };
+    }
+    property.clamp(LANE_VELOCITY, LANE_VELOCITY_RANGE)
+}
+
+/// `laneIsBipolar()`: the lanes drawn around a centre line (event lanes are 0..1 absolute).
+pub fn lane_is_bipolar(lane_id: i32) -> bool {
+    lane_id == LANE_PAN
+        || lane_id == LANE_FINE_PITCH
+        || lane_id == LANE_VELOCITY_RANGE
+        || lane_id == LANE_RATCHET_VELOCITY
+        || lane_id == LANE_MPE_PITCH
+        || lane_id >= EVENT_LANE_ID_BASE
+}
+
+/// `laneIsChance()`.
+pub fn lane_is_chance(lane_id: i32) -> bool {
+    lane_id == LANE_CHANCE
 }
 
 /// The hit under a point of the grid.
@@ -2336,6 +2409,42 @@ impl PianoRoll {
         });
     }
 
+    /// `drawEvents()`: in an event lane, one event per grid step over the dragged x range, at the
+    /// y value (0 at the lane's bottom, 1 at its top); `erase` removes that range instead and drops
+    /// lanes left empty.
+    pub fn draw_events(&mut self, song: &mut Song, target: &AutomationTarget, from_x: i32, to_x: i32, y: i32, erase: bool) {
+        let lane = self.velocity_area();
+        let value = (((lane.y + lane.h - 2 - y) as f32) / ((lane.h - 8).max(1) as f32)).clamp(0.0, 1.0);
+        let step = self.grid_ticks(song).max(1);
+        let t0 = ((self.x_to_tick(from_x.min(to_x)) / step as f64).floor() as i64 * step).max(0);
+        let t1 = (t0 + step).max((self.x_to_tick(from_x.max(to_x)) / step as f64).floor() as i64 * step + step);
+        let index = song.current_pattern;
+        if index < 0 || index as usize >= song.patterns.len() {
+            return;
+        }
+        let pattern = &mut song.patterns[index as usize];
+        if erase {
+            if let Some(l) = eventedit::find_lane_mut(pattern, target) {
+                eventedit::erase(l, t0, t1);
+            }
+            eventedit::remove_empty_lanes(pattern);
+        } else {
+            eventedit::fill(eventedit::lane_for(pattern, target), t0, t1, value, step);
+        }
+    }
+
+    /// `insertControllerValue()` (Ctrl+I): the target's current value at the start of the time
+    /// selection, or at the pattern's start.
+    pub fn insert_controller_value(&mut self, song: &mut Song, target: &AutomationTarget) {
+        let value = song.target_value(target);
+        let at = if self.time_from >= 0 { self.time_from } else { 0 };
+        let index = song.current_pattern;
+        if index < 0 || index as usize >= song.patterns.len() {
+            return;
+        }
+        eventedit::set_event(eventedit::lane_for(&mut song.patterns[index as usize], target), at, value);
+    }
+
     pub fn lane_value(&self, n: &Note) -> f32 {
         match self.lane {
             LaneProperty::Velocity => n.velocity,
@@ -3373,6 +3482,7 @@ fn spread_group_chance(p: &mut Pattern, edited: &[usize]) {
 mod tests {
     use super::*;
     use lynx_core::cowvector::CowVector;
+    use lynx_core::song::automation::{PatternEvent, PatternEvents};
     use lynx_core::song::ChannelDef;
 
     fn note(start: i64, key: i32, length: i64) -> Note {
@@ -3768,5 +3878,126 @@ mod tests {
         r.pixels_per_tick = 0.123;
         r.fit_pattern_horizontal(&s);
         assert_eq!(r.pixels_per_tick, 0.123);
+    }
+
+    // src/ui/PianoRollComponent.cpp rebuildLaneBox(): the pattern's event lanes with events, the
+    // shown one, the stacked lanes' targets, each once, in that order.
+    #[test]
+    fn event_lane_targets_follow_the_cpp_rebuild_order() {
+        let a = AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() };
+        let b = AutomationTarget { kind: AutomationTargetKind::Crossfader, ..Default::default() };
+        let c = AutomationTarget { kind: AutomationTargetKind::MixerVolume, index: 2, ..Default::default() };
+        let shown = AutomationTarget { kind: AutomationTargetKind::ModulatorMacro, index: 1, ..Default::default() };
+        let stacked = AutomationTarget { kind: AutomationTargetKind::VcaLevel, index: 3, ..Default::default() };
+        let event = vec![PatternEvent { tick: 0, value: 0.5 }];
+        let mut p = Pattern::default();
+        p.events.push(PatternEvents { target: a, events: event.clone() });
+        p.events.push(PatternEvents { target: b, events: Vec::new() }); // no events: not listed
+        p.events.push(PatternEvents { target: AutomationTarget::default(), events: event.clone() }); // kind none
+        p.events.push(PatternEvents { target: c, events: event });
+        assert_eq!(event_lane_targets(&p, None, &[]), vec![a, c]);
+        assert_eq!(event_lane_targets(&p, Some(a), &[]), vec![a, c]);
+        assert_eq!(event_lane_targets(&p, Some(shown), &[]), vec![a, c, shown]);
+        assert_eq!(event_lane_targets(&p, Some(shown), &[stacked, shown, a]), vec![a, c, shown, stacked]);
+    }
+
+    // src/ui/PianoRollComponent.cpp eventLaneTarget() / stackedLaneId().
+    #[test]
+    fn event_lane_ids_map_like_the_cpp() {
+        let a = AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() };
+        let b = AutomationTarget { kind: AutomationTargetKind::Crossfader, ..Default::default() };
+        let targets = [a, b];
+        assert_eq!(event_lane_target(EVENT_LANE_ID_BASE, &targets), Some(a));
+        assert_eq!(event_lane_target(EVENT_LANE_ID_BASE + 1, &targets), Some(b));
+        for id in [EVENT_LANE_ID_BASE - 1, EVENT_LANE_ID_BASE + 2, i32::MIN, i32::MAX] {
+            assert_eq!(event_lane_target(id, &targets), None, "id {id}");
+        }
+        // a stacked lane: an event target maps to its index, an unlisted one to Velocity
+        assert_eq!(stacked_lane_id(LANE_VELOCITY, Some(b), &targets), EVENT_LANE_ID_BASE + 1);
+        assert_eq!(stacked_lane_id(LANE_VELOCITY, Some(a), &[]), LANE_VELOCITY);
+        // a note property is clamped to the ones a stacked lane can hold
+        assert_eq!(stacked_lane_id(LANE_MOD_Y, None, &[]), LANE_MOD_Y);
+        assert_eq!(stacked_lane_id(0, None, &[]), LANE_VELOCITY);
+        assert_eq!(stacked_lane_id(99, None, &[]), LANE_VELOCITY_RANGE);
+    }
+
+    // src/ui/PianoRollComponent.cpp laneIsBipolar() / laneIsChance().
+    #[test]
+    fn lane_kind_checks_match_the_cpp() {
+        for id in [LANE_PAN, LANE_FINE_PITCH, LANE_VELOCITY_RANGE, LANE_RATCHET_VELOCITY, LANE_MPE_PITCH, EVENT_LANE_ID_BASE] {
+            assert!(lane_is_bipolar(id), "lane {id}");
+        }
+        for id in [LANE_VELOCITY, LANE_RELEASE, LANE_MOD_X, LANE_MOD_Y, LANE_CHANCE, LANE_LAST, EVENT_LANE_ID_BASE - 1] {
+            assert!(!lane_is_bipolar(id), "lane {id}");
+        }
+        assert!(lane_is_chance(LANE_CHANCE));
+        assert!(!lane_is_chance(LANE_VELOCITY) && !lane_is_chance(EVENT_LANE_ID_BASE));
+    }
+
+    // src/ui/PianoRollComponent.cpp drawEvents(): one event per grid step, the y value, erase removes
+    // the range and the lane left empty.
+    #[test]
+    fn event_lane_draw_fills_and_erases_one_event_per_grid_step() {
+        let mut r = PianoRoll::new();
+        r.set_size(900, 600);
+        r.velocity_height = 100;
+        r.event_pane_bar = 0;
+        r.live_footer = 0;
+        let mut s = Song::default();
+        s.patterns.clear();
+        s.patterns.push(Pattern::default());
+        s.current_pattern = 0;
+        let target = AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() };
+        let lane = r.velocity_area();
+        let y = lane.y + lane.h / 2;
+        let value = (((lane.y + lane.h - 2 - y) as f32) / ((lane.h - 8).max(1) as f32)).clamp(0.0, 1.0);
+        let step = r.grid_ticks(&s).max(1);
+        let x0 = r.tick_to_x((4 * step) as f64) as i32;
+        let x1 = r.tick_to_x((6 * step) as f64) as i32;
+        let t0 = ((r.x_to_tick(x0) / step as f64).floor() as i64 * step).max(0);
+        let t1 = (t0 + step).max((r.x_to_tick(x1) / step as f64).floor() as i64 * step + step);
+
+        r.draw_events(&mut s, &target, x0, x1, y, false);
+        let l = eventedit::find_lane(&s.patterns[0], &target).expect("the lane is created");
+        let want: Vec<i64> = (t0..t1).step_by(step as usize).collect();
+        assert_eq!(l.events.iter().map(|e| e.tick).collect::<Vec<_>>(), want);
+        assert!(l.events.iter().all(|e| (e.value - value).abs() < 1e-6));
+
+        // an event outside the erased range stays
+        eventedit::set_event(eventedit::lane_for(&mut s.patterns[0], &target), t0 - step, 0.25);
+        r.draw_events(&mut s, &target, x0, x1, y, true);
+        let l = eventedit::find_lane(&s.patterns[0], &target).expect("one event is left");
+        assert_eq!(l.events, vec![PatternEvent { tick: t0 - step, value: 0.25 }]);
+
+        // erasing the rest drops the empty lane
+        r.draw_events(&mut s, &target, x0, x1, y, true);
+        assert!(eventedit::find_lane(&s.patterns[0], &target).is_some());
+        r.draw_events(&mut s, &target, r.tick_to_x((t0 - step) as f64) as i32, x1, y, true);
+        assert!(eventedit::find_lane(&s.patterns[0], &target).is_none());
+    }
+
+    // src/ui/PianoRollComponent.cpp insertControllerValue(): the target's value at the time
+    // selection's start, or at the pattern's start.
+    #[test]
+    fn insert_controller_value_uses_the_time_selection_or_the_pattern_start() {
+        let mut r = PianoRoll::new();
+        let mut s = Song::default();
+        s.patterns.clear();
+        s.patterns.push(Pattern::default());
+        s.current_pattern = 0;
+        let target = AutomationTarget { kind: AutomationTargetKind::Tempo, ..Default::default() };
+        assert!(s.set_target_value(&target, 0.5));
+        let value = s.target_value(&target);
+
+        r.set_time_selection(-1, -1);
+        r.insert_controller_value(&mut s, &target);
+        assert_eq!(eventedit::find_lane(&s.patterns[0], &target).unwrap().events, vec![PatternEvent { tick: 0, value }]);
+
+        r.set_time_selection(10, 20);
+        r.insert_controller_value(&mut s, &target);
+        assert_eq!(
+            eventedit::find_lane(&s.patterns[0], &target).unwrap().events,
+            vec![PatternEvent { tick: 0, value }, PatternEvent { tick: 10, value }]
+        );
     }
 }

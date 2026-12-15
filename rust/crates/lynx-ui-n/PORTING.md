@@ -4,7 +4,7 @@ Owned C++ sources: `src/ui/Time*`, `Tempo*`, `Transport*`, `Toolbar*`, `Status*`
 display files (`WideMeterPaint.h`, `DynamicsDisplays.*`, `DesignDisplays.inc`). There are no `Time*`,
 `Transport*` or `Status*` files in `src/ui`; the time display lives in `Toolbar.cpp`.
 
-`cargo test -p lynx-ui-n` is green (126 tests).
+`cargo test -p lynx-ui-n` is green (133 tests).
 
 ## Ported
 
@@ -70,7 +70,7 @@ loop); and the Stop / Space / Shift+Space / play-button targets, plus the W-to-s
 
 ### Small toolbar widgets (`src/ui/Toolbar.cpp`)
 `toolbar_misc`: the pinned-action chip width / ideal width / layout / hit test / drag target / drop / run
-state, the working-time text, the Link text and its drop-down, the master pitch texts (cents / Hz and the
+state and its press / drag / release state machine, the working-time text, the Link text and its drop-down, the master pitch texts (cents / Hz and the
 cents <-> Hz tuning), the master slider rail, its value, dB text and meter falloff, the launch-quantisation
 names, the "Last saved" status text, the MIDI activity light's update and beat blink, the chord panel's empty
 test, the CPU panel's smoothing, history, refresh ticks, peak-mark x and right-click menu. The key panel's
@@ -96,6 +96,14 @@ next display / menu) and the snapshot side and scope setters. Checks from `Detai
 the master knob, the pinned actions (including its chip hover and hint text) and the time display. `toolbar_edit`: the edit overlay's press (resize /
 menu / drag), moving a panel among the shown ones, the width drag, the drop on the toolbar or the tray, the
 grip positions, and the overflow menu's 15 Hz live-control refresh.
+
+### Toolbar overflow (`src/ui/ToolbarOverflow.inc`)
+`toolbar_overflow`: the overflow list's consecutive sections, the "»" button's hint names (a whole panel when
+all its items overflowed, else each switch, no name twice, plus the second time readout) and its tooltip, the
+menu rows (a header per section, the entries, the second readout's Transport section, the separator and
+"Customize toolbar..."), and each item's row kind: Pattern/Song pair, live widget (tempo, time, song position,
+master, Link), submenu (recording options, snap, patterns, pattern options, pinned actions), plain icon row
+or the item's own toggle. The live widgets and menu actions are host glue.
 
 ### Live display history (`src/core/LiveHistory.h`)
 `livehistory::History`: the fixed-clock columns of a scrolling live display, with straight-line fills for late
@@ -134,10 +142,11 @@ names.
 
 ## Remaining work
 
-- `Toolbar.cpp`: the output monitor's overlay platform timing, the remaining menus, the master knob's `ValueSpec` wiring and gestures, the performance meter's realtime hint and
-  paint signature (only its smoothing, history and mark x are ported), the key panel's paint, the anchored
-  pinned-bar interaction (its chip hover and hint are ported), the toolbar edit mode and the overflow menu's live controls. These are mostly JUCE
-  widget wiring; the pure decisions already ported are listed above.
+- `Toolbar.cpp`: the output monitor's overlay platform timing, the menus' live actions (the overflow menu's
+  rows and grouping are ported), the master knob's `ValueSpec` wiring and gestures, the performance meter's
+  realtime hint and paint signature, the key panel's paint, the anchored pinned-bar interaction, the toolbar
+  edit mode and the overflow menu's live controls. These are mostly JUCE widget wiring; the pure decisions
+  already ported are listed above.
 - `TempoDetectionDialog`: the JUCE window (the button outcomes and the range re-detection through the sample
   are ported).
 - `TempoTapper`: the tool window's JUCE wiring (the engine edits are behind `TapperHost`).

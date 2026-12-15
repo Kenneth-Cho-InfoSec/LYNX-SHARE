@@ -1051,6 +1051,12 @@ impl<'a> WavpackFile<'a> {
             };
 
             if need_new {
+                // C stops reading blocks once the wrapper buffer is full
+                // (`wrapper_bytes >= MAX_WRAPPER_BYTES`).
+                if self.ctx.wrapper_data.len() >= MAX_WRAPPER_BYTES {
+                    break;
+                }
+
                 self.free_streams();
 
                 let start = self.pos;

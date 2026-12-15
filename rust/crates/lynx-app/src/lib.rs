@@ -26,6 +26,8 @@ use lynx_formats::model::MemoryProject;
 use lynx_formats::{als_import, dawproject, module_import};
 use lynx_platform::paths::{profile_dir_from, test_mode_from};
 
+pub mod clip_grid_component;
+pub mod colour_picker;
 pub mod diagnostics;
 pub mod effect_kinds;
 pub mod project_file;

@@ -1721,4 +1721,378 @@ mod tests {
         song.remove_pattern(p);
         assert!(!channels_of(&song, p2 - 1).is_empty());
     }
+
+    #[test]
+    fn config_json_edges() {
+        // a BOM, JSONC comments and a default genre that is not there (the first genre)
+        let text = "\u{feff}{ // line\n \"default_genre\": \"missing\",\n /* block */ \"genres\": {\"x\": \
+                    {\"weight\": 2, \"size\": [3], \"tempo_range\": [100]}}}";
+        let c = parse_config(text).expect("a configuration");
+        assert!(c.from_fl);
+        assert_eq!(c.default_genre, "x");
+        let g = c.find("x").expect("the genre");
+        assert_eq!(g.weight, 2.0);
+        assert_eq!((g.size_min, g.size_max), (3, 0)); // a one-item size: only the first
+        assert_eq!((g.tempo_min, g.tempo_max), (0.0, 0.0)); // a one-item range is ignored
+        assert_eq!(g.default_tempo, 120.0);
+        assert_eq!((g.label.as_str(), g.has_content), ("x", false));
+        assert!(c.listed().is_empty());
+        // a non-object genre is skipped; the block count reads its number
+        let c = parse_config(r#"{"genres": {"x": 1, "y": {}}, "same_sample_block_count": {"oneshot": 5}}"#).unwrap();
+        assert_eq!(c.genres.len(), 1);
+        assert_eq!((c.default_genre.as_str(), c.same_sample_block_count), ("y", 5));
+        // string escapes: a Latin-1 escape and a surrogate pair
+        let c = parse_config(r#"{"genres": {"x": {}}, "tag_map": {"x": {"label": "A\u00e9\n\uD834\uDD1E"}}}"#).unwrap();
+        assert_eq!(c.find("x").unwrap().label, "A\u{e9}\n\u{1d11e}");
+        // malformed JSON is not a configuration
+        for bad in [
+            "{\"genres\": {\"x\": {}}} trailing",
+            "{\"genres\": {\"x\": {}},}",
+            "{\"genres\": {\"x\": {\"weight\": 01}}}",
+            "{\"genres\": {\"x\": {}} /* open",
+            "{\"genres\": {\"x\": {\"label\": \"\\q\"}}}",
+            "{\"genres\": {\"x\": {\"label\": \"open}}}",
+            "{}",
+            "{\"genres\": []}",
+            "{\"genres\": {}}",
+        ] {
+            assert!(parse_config(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn preset_and_lane_edges() {
+        assert!(parse_presets("").is_empty());
+        assert!(parse_presets("[1, 2]").is_empty());
+        let presets = parse_presets(
+            r#"{"A": 1,
+                "B": {"kit": ["kick"], "rhythm_strs": [""]},
+                "C": {"kit": ["kick", 5], "rhythm_strs": [">"], "shift_strs": ["m"], "repeat_strs": ["3"],
+                      "refs": {"kick": {"rhythm": ["", ">"], "oct": ["q", "s"]}}}}"#,
+        );
+        assert_eq!(presets.len(), 2); // A has no object; B and C have lanes
+        assert_eq!((presets[0].name.as_str(), presets[0].weight), ("B", 1.0));
+        assert!(lane_notes(&presets[0].lanes[0], 4, 0, 60).is_empty()); // an empty rhythm has no steps
+        let lanes = &presets[1].lanes;
+        assert_eq!(lanes.len(), 1); // the non-string kit entry is ""
+        assert_eq!(lanes[0].bars.len(), 2);
+        assert_eq!(lanes[0].bars[0], lanes[0].main); // an empty bar rhythm: the main one
+        let notes = lane_notes(&lanes[0], 2, 3, 60);
+        assert_eq!((notes[0].start, notes[0].channel), (TICKS_PER_STEP / 2, 3));
+        assert!(notes.iter().any(|n| n.key == 72), "{notes:?}"); // the second bar's octave
+
+        // no bars: one; a bar string of the wrong length falls back to the main bar
+        let lane = Lane {
+            main: LaneBar { shift: "m".into(), note: "7".into(), oct: "s".into(), vel: "d".into(), ..Default::default() },
+            bars: vec![LaneBar { rhythm: ">".into(), shift: "ab".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let notes = lane_notes(&lane, 0, 0, 60);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].start, TICKS_PER_STEP / 2);
+        assert_eq!(notes[0].key, 60 + 12 + 7);
+        assert!((notes[0].velocity - 124.0 / 128.0).abs() < 1e-6);
+        assert_eq!(notes[0].length, TICKS_PER_STEP / 2); // no repeat: up to the bar's end
+        // the key stays in 0..127
+        let high = Lane { main: LaneBar { rhythm: ">".into(), oct: "s".into(), note: "b".into(), ..Default::default() }, ..Default::default() };
+        assert_eq!(lane_notes(&high, 1, 0, 127)[0].key, 127);
+    }
+
+    #[test]
+    fn library_pick_and_tempo_edges() {
+        assert_eq!(classify_sample(""), "");
+        assert_eq!(classify_sample("a.WAV"), ""); // audio, but no drum word
+        assert_eq!(classify_sample("Packs\\Drums\\Kicks\\Big KICK.WAV"), "kick");
+        assert_eq!(classify_sample("Packs\\Drums\\Hats\\Hat.wav"), "closed hat");
+        assert_eq!(classify_sample("Packs\\Loops\\Kick.wav"), ""); // a loops folder has no one-shots
+        let mut library = Library::default();
+        assert!(library.is_empty());
+        library.add("a/Kick 1.wav");
+        library.add("a/Kick 1.wav");
+        assert_eq!(library.size(), 2); // every file is kept
+        let mut rng = FlRand::new(1);
+        assert!(pick_sample(&Library::default(), "kick", &mut rng, &[]).is_none());
+        assert_eq!(pick_sample(&library, "kick", &mut rng, &[]).unwrap().category, "kick");
+        // a category with no sample falls back on a related one
+        let mut snares = Library::default();
+        snares.add("a/Snare.wav");
+        assert_eq!(pick_sample(&snares, "clap", &mut rng, &[]).unwrap().category, "snare");
+        // every sample recent: the whole list is used again
+        assert!(pick_sample(&snares, "snare", &mut rng, &["a/Snare.wav".to_string()]).is_some());
+        // a tempo range with no width keeps the default
+        let g = Genre { default_tempo: 123.0, tempo_min: 120.0, tempo_max: 120.0, ..Default::default() };
+        assert_eq!(pick_tempo(&g, &mut rng), 123.0);
+        assert_eq!(suggested_tempo(&g), 123);
+    }
+
+    #[test]
+    fn generate_falls_back_and_clamps() {
+        // an unknown genre uses the built-in default, and its swing is clamped
+        let config = Config {
+            default_genre: "x".into(),
+            genres: vec![Genre {
+                id: "x".into(),
+                tempo_min: 100.0,
+                tempo_max: 100.0,
+                default_tempo: 123.0,
+                default_swing: 2.0,
+                kit_slots: vec![KitSlot { label: "Kit 1".into(), options: Vec::new() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sources = Sources { config: Some(config), ..Default::default() };
+        let plan = generate(&sources, "unknown", 1);
+        assert_eq!(plan.genre, "edm"); // not the config's default genre
+        assert_eq!(plan.swing, 0.0); // the built-in genre's swing
+        assert!(plan.bpm >= 122.0 && plan.bpm < 128.0);
+        assert_eq!(suggested_tempo_of(&sources, "unknown"), 126);
+        // a known genre with a zero-width tempo range keeps its default, and its swing is clamped
+        let plan = generate(&sources, "x", 1);
+        assert_eq!(plan.genre, "x");
+        assert_eq!(plan.bpm, 123.0);
+        assert_eq!(plan.swing, 1.0);
+        assert_eq!(plan.channels.len(), 1);
+        assert_eq!(plan.channels[0].category, "kick"); // no options: the first mode
+
+        // a preset with no lane for the category uses its fallback category
+        let presets = BTreeMap::from([(
+            "trap".to_string(),
+            vec![Preset {
+                name: "P".into(),
+                weight: 1.0,
+                lanes: vec![Lane {
+                    kit: vec!["snare".into()],
+                    main: LaneBar { rhythm: ">".into(), ..Default::default() },
+                    bars: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+        )]);
+        let sources = Sources { presets, ..Default::default() };
+        let steps = generate_steps(&sources, "trap", "clap", &mut FlRand::new(1)); // clap falls back on snare
+        assert_eq!(steps.preset, "P");
+        assert!(!steps.notes.is_empty());
+    }
+
+    #[test]
+    fn kit_rows_and_length_edges() {
+        let plan = Plan {
+            bars: 2,
+            channels: vec![
+                ChannelPlan {
+                    category: "kick".into(),
+                    sample_path: "/s/k.wav".into(),
+                    notes: vec![Note { start: 10, key: 36, ..Default::default() }],
+                    ..Default::default()
+                },
+                ChannelPlan {
+                    category: "clap".into(),
+                    notes: vec![Note { start: 5, key: 39, ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let defs = kit_channels(&plan);
+        assert_eq!(defs[0].name, "Kick");
+        assert_eq!(defs[0].instrument, InstrumentKind::Sampler);
+        assert_eq!(defs[1].instrument, InstrumentKind::Clap);
+        let pattern = kit_pattern(&plan);
+        assert_eq!(pattern.length_ticks, 2 * 16 * TICKS_PER_STEP);
+        assert_eq!(pattern.notes.len(), 2);
+        assert_eq!((pattern.notes[0].channel, pattern.notes[1].channel), (1, 0)); // sorted by start
+
+        // the pattern grows for longer steps, never shrinks
+        let mut song = Song::default();
+        song.patterns.push(Pattern { length_ticks: 1, ..Default::default() });
+        set_channel_notes(&mut song, 0, 0, &[], 2);
+        assert_eq!(song.patterns[0].length_ticks, 2 * 16 * TICKS_PER_STEP);
+        set_channel_notes(&mut song, 0, 0, &[], 1);
+        assert_eq!(song.patterns[0].length_ticks, 2 * 16 * TICKS_PER_STEP);
+    }
+
+    #[test]
+    fn apply_names_and_playlist_edges() {
+        let mut song = Song::default();
+        song.mixer = vec![MixerTrack::default(); 3].into();
+        song.patterns.push(Pattern { name: "Loop Starter #1".into(), ..Default::default() });
+        song.patterns.push(Pattern { name: "Loop Starter #3".into(), ..Default::default() });
+        assert_eq!(next_pattern_name(&song), "Loop Starter #2");
+        assert!(channels_of(&song, -1).is_empty());
+        assert!(channels_of(&song, 2).is_empty());
+        set_channel_notes(&mut song, -1, 0, &[], 4); // no such pattern: nothing
+        set_channel_notes(&mut song, 2, 0, &[], 4);
+        assert_eq!(send_to_playlist(&mut song, 2, 0), -1);
+
+        let plan = Plan {
+            genre: "trap".into(),
+            bpm: 140.0,
+            swing: 0.25,
+            bars: 2,
+            channels: vec![
+                ChannelPlan {
+                    slot: "Kit 1".into(),
+                    category: "kick".into(),
+                    sample_path: "/s/k.wav".into(),
+                    notes: vec![Note { start: 0, length: 10, key: 36, ..Default::default() }],
+                    bars: 1,
+                    ..Default::default()
+                },
+                ChannelPlan {
+                    slot: "Kit 2".into(),
+                    category: "clap".into(),
+                    notes: vec![Note { start: 0, length: 10, key: 39, ..Default::default() }],
+                    bars: 2,
+                    ..Default::default()
+                },
+            ],
+        };
+        let p = apply(&mut song, &plan);
+        assert_eq!(p, 2);
+        assert_eq!(song.patterns[p as usize].length_ticks, 2 * 16 * TICKS_PER_STEP);
+        assert_eq!((song.bpm, song.swing), (140.0, 0.25));
+        let chans = channels_of(&song, p);
+        assert_eq!(chans.len(), 2);
+        assert_eq!(song.channels[chans[0] as usize].instrument, InstrumentKind::Sampler);
+        assert_eq!(song.channels[chans[0] as usize].sample_path, "/s/k.wav");
+        assert_eq!(song.channels[chans[1] as usize].instrument, InstrumentKind::Clap);
+        // a negative position is the start; the channels leave Loop Starter
+        assert_eq!(send_to_playlist(&mut song, p, -5), 0);
+        assert_eq!(song.playlist[song.playlist.size() - 1].start, 0);
+        assert!(channels_of(&song, p).is_empty());
+        assert!(song.patterns[p as usize].loop_starter_genre.is_empty());
+    }
+
+    #[test]
+    fn json_accessors_and_shuffle_edges() {
+        let j = super::json::parse(r#"{"a": [1, "x"], "b": {"c": 2}, "d": true}"#).unwrap();
+        assert!(j.is_object());
+        assert_eq!(j.members().len(), 3);
+        let a = j.get("a").unwrap();
+        assert!(a.is_array());
+        assert_eq!(a.items().len(), 2);
+        assert_eq!(a.items()[0].as_f64(), Some(1.0));
+        assert_eq!(a.items()[1].as_str(), Some("x"));
+        assert_eq!(a.items()[1].as_f64(), None);
+        assert_eq!(a.get("missing"), None);
+        assert_eq!(a.as_str(), None);
+        assert!(!a.is_object());
+        assert!(a.members().is_empty()); // members of an array
+        let b = j.get("b").unwrap();
+        assert!(b.is_object());
+        assert!(b.items().is_empty()); // items of an object
+        assert_eq!(b.get("c").and_then(|v| v.as_f64()), Some(2.0));
+
+        // shuffle: a permutation, stable for a seed, a no-op on empty / one element
+        let mut one = [7];
+        FlRand::new(3).shuffle(&mut one);
+        assert_eq!(one, [7]);
+        let mut empty: [u8; 0] = [];
+        FlRand::new(3).shuffle(&mut empty);
+        let mut v: Vec<u8> = (0..16).collect();
+        let mut w = v.clone();
+        FlRand::new(9).shuffle(&mut v);
+        FlRand::new(9).shuffle(&mut w);
+        assert_eq!(v, w);
+        assert_ne!(v, (0..16).collect::<Vec<u8>>());
+        let mut sorted = v.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..16).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn config_kit_and_template_edges() {
+        let text = r#"{"genres": {"x": {
+            "kit": {"kick": 2, "snare": "loud"},
+            "size": [3, 6],
+            "content": "loops",
+            "templates": [
+                {"host": "Other", "channels": [{"tool": "Drum", "label": "A"}]},
+                {"host": "FLS", "channels": [
+                    {"tool": "Audio", "label": "Audio"},
+                    {"tool": "Drum", "label": "NoOpts"},
+                    {"tool": "Drum", "label": "Kit 1"},
+                    {"tool": "Drum"}]}],
+            "oneshot_channels": {"Kit 1": {"options": ["kick", 5, "clap"]}}}}}"#;
+        let c = parse_config(text).unwrap();
+        let g = c.find("x").unwrap();
+        assert_eq!(g.kit_weight("kick"), 2.0);
+        assert_eq!(g.kit_weight("snare"), 1.0); // a non-number weight
+        assert_eq!(g.kit_weight("ride"), -1.0);
+        // only the FLS template's Drum channels with options become slots
+        assert_eq!(g.kit_slots.len(), 1);
+        assert_eq!(g.kit_slots[0].label, "Kit 1");
+        assert_eq!(g.kit_slots[0].options, ["kick", "clap"]); // the number is skipped
+        assert!(!g.has_content); // "content" must be an array
+        assert_eq!(c.same_sample_block_count, 3); // the FL default
+    }
+
+    #[test]
+    fn repeat_caps_at_a_beat_and_lane_priority() {
+        let rhythm = ">..............."; // one hit in a 16-step bar
+        let lane = Lane {
+            main: LaneBar { rhythm: rhythm.into(), repeat: "7".repeat(16), ..Default::default() },
+            ..Default::default()
+        };
+        let notes = lane_notes(&lane, 1, 0, 60);
+        let every = TICKS_PER_STEP / 6; // '7' repeats every 1/6 of a step
+        assert_eq!(notes.len(), (4 * TICKS_PER_STEP / every) as usize);
+        assert_eq!((notes[0].start, notes[1].start), (0, every));
+        assert!(notes.last().unwrap().start < 4 * TICKS_PER_STEP); // never past a beat
+        // a later hit ends the repeats: the hit itself starts a new run
+        let lane2 = Lane {
+            main: LaneBar { rhythm: ">..>............".into(), repeat: "7".repeat(16), ..Default::default() },
+            ..Default::default()
+        };
+        let notes2 = lane_notes(&lane2, 1, 0, 60);
+        assert_eq!(notes2[3 * TICKS_PER_STEP as usize / every as usize].start, 3 * TICKS_PER_STEP);
+        assert_eq!(notes2.len(), (3 * TICKS_PER_STEP / every + 4 * TICKS_PER_STEP / every) as usize);
+
+        // lane_for: a lane naming the category first wins over one that only plays it later
+        let preset = Preset {
+            lanes: vec![
+                Lane { kit: vec!["clap".into(), "snare".into()], ..Default::default() },
+                Lane { kit: vec!["snare".into()], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(preset.lane_for("snare").unwrap().kit[0], "snare");
+        assert_eq!(preset.lane_for("clap").unwrap().kit[0], "clap");
+        assert!(preset.lane_for("ride").is_none());
+    }
+
+    #[test]
+    fn builtin_drums_and_folder_categories() {
+        assert_eq!(builtin_drum_for("kick"), InstrumentKind::Kick);
+        assert_eq!(builtin_drum_for("sub kick"), InstrumentKind::Kick);
+        assert_eq!(builtin_drum_for("snare"), InstrumentKind::Snare);
+        assert_eq!(builtin_drum_for("ghost snare"), InstrumentKind::Snare);
+        assert_eq!(builtin_drum_for("rim"), InstrumentKind::Snare);
+        assert_eq!(builtin_drum_for("clap"), InstrumentKind::Clap);
+        for c in ["closed hat", "open hat", "ride", "crash", "percussion", "shaker", ""] {
+            assert_eq!(builtin_drum_for(c), InstrumentKind::Hat, "{c}");
+        }
+        // the name says nothing: the last folder that does
+        assert_eq!(classify_sample("Packs/Drums/Kicks/take 3.wav"), "kick");
+        assert_eq!(classify_sample("Packs/Drums/Hats/one.wav"), "closed hat");
+        assert_eq!(classify_sample("Packs/Vocals/Kick.wav"), ""); // a vocals folder is not a one-shot
+        assert_eq!(classify_sample("Packs/Kit/Kick rr2.wav"), ""); // a kit's round robin
+    }
+
+    #[test]
+    fn builtin_preset_styles() {
+        let count = |g: &str| builtin_presets(g).len();
+        assert_eq!(count("trap"), 2);
+        assert_eq!(count("dubstep"), 3); // half also takes the trap rows
+        assert_eq!(count("boom bap"), 2);
+        assert_eq!(count("unknown genre"), 3); // four
+        for (i, p) in builtin_presets("trap").iter().enumerate() {
+            assert_eq!(p.name, format!("LYNX trap {}", i + 1));
+            assert_eq!(p.genre, "trap");
+            assert_eq!(p.lanes.len(), 6);
+            assert!(p.lanes.iter().all(|l| !l.kit.is_empty()));
+            assert!(!p.lanes[3].main.vel.is_empty()); // the hat's velocity row
+        }
+    }
 }

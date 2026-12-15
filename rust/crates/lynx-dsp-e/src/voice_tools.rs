@@ -2151,6 +2151,75 @@ pub fn param_text(kind: EffectKind, param: usize, v: f32) -> String {
 mod tests {
     use super::*;
 
+    fn params_of(info: EffectInfo) -> EffectParams {
+        let mut p = [0.0; lynx_dsp::effects::MAX_EFFECT_PARAMS];
+        for (k, q) in info.params.iter().enumerate() {
+            p[k] = q.default_value;
+        }
+        p
+    }
+
+    fn run_fx(fx: &mut dyn Effect, p: &EffectParams, l: &mut [f32], r: &mut [f32]) {
+        fx.prepare(48000.0);
+        fx.reset();
+        for off in (0..l.len()).step_by(256) {
+            let m = 256.min(l.len() - off);
+            fx.process(&mut l[off..off + m], &mut r[off..off + m], m, p, 120.0);
+        }
+    }
+
+    fn rms_db(v: &[f32], from: usize, to: usize) -> f64 {
+        let mut e = 0.0;
+        for &x in &v[from..to.min(v.len())] {
+            e += x as f64 * x as f64;
+        }
+        10.0 * (e / (to - from).max(1) as f64 + 1e-30).log10()
+    }
+
+    fn peak_at(v: &[f32], from: usize) -> usize {
+        let mut best = from;
+        for i in from..v.len() {
+            if v[i].abs() > v[best].abs() {
+                best = i;
+            }
+        }
+        best
+    }
+
+    fn tone(hz: f64, db: f64, secs: f64) -> Vec<f32> {
+        let n = (secs * 48000.0) as usize;
+        let a = 10f64.powf(db / 20.0);
+        (0..n).map(|i| (a * (2.0 * PI * hz * i as f64 / 48000.0).sin()) as f32).collect()
+    }
+
+    // the strongest frequency (1 Hz grid and finer) over [from, to): a DFT scan
+    fn dominant_hz(v: &[f32], from: usize, to: usize) -> f64 {
+        let scan = |lo: f64, hi: f64, step: f64| {
+            let mut best = 0.0;
+            let mut best_hz = lo;
+            let mut hz = lo;
+            while hz <= hi {
+                let w = 2.0 * PI * hz / 48000.0;
+                let (mut re, mut im) = (0.0, 0.0);
+                let mut i = from;
+                while i < to {
+                    let ph = w * i as f64;
+                    re += v[i] as f64 * ph.cos();
+                    im += v[i] as f64 * ph.sin();
+                    i += 2;
+                }
+                if re * re + im * im > best {
+                    best = re * re + im * im;
+                    best_hz = hz;
+                }
+                hz += step;
+            }
+            best_hz
+        };
+        let coarse = scan(200.0, 1600.0, 4.0);
+        scan((coarse - 4.0).max(1.0), coarse + 4.0, 0.25)
+    }
+
     #[test]
     fn quell_reduction_matches_the_model() {
         let t = quell::default_tuning();
@@ -2235,5 +2304,167 @@ mod tests {
         assert_eq!(a, c);
         assert_eq!(b, d);
         assert!(a.iter().all(|v| v.is_finite()));
+    }
+
+    /// `tests/VoiceToolsTests119.inc` (`quell_denoiser_cuts_quiet_noise_and_keeps_the_voice`):
+    /// a loud tone passes within 1 dB, the same tone 60 dB lower is pulled down by more than 12 dB,
+    /// and with nothing to reduce (the static law at 0 dB) the band split sums back to the input.
+    #[test]
+    fn quell_cuts_quiet_noise_and_flat_tuning_is_all_pass() {
+        let mut p = params_of(quell_info());
+        p[quell::Param::Amount as usize] = 0.23;
+        for hz in [250.0, 1000.0, 4000.0] {
+            let x = tone(hz, -12.0, 1.0);
+            let mut l = x.clone();
+            let mut r = x.clone();
+            run_fx(&mut *quell::make(&quell::default_tuning()), &p, &mut l, &mut r);
+            assert!(
+                (rms_db(&l, 24000, 48000) - rms_db(&x, 24000, 48000)).abs() < 1.0,
+                "loud {hz} Hz moved by {} dB",
+                rms_db(&l, 24000, 48000) - rms_db(&x, 24000, 48000)
+            );
+            let q = tone(hz, -78.0, 1.0);
+            let mut l = q.clone();
+            let mut r = q.clone();
+            run_fx(&mut *quell::make(&quell::default_tuning()), &p, &mut l, &mut r);
+            assert!(
+                rms_db(&l, 24000, 48000) - rms_db(&q, 24000, 48000) < -12.0,
+                "quiet {hz} Hz only moved by {} dB",
+                rms_db(&l, 24000, 48000) - rms_db(&q, 24000, 48000)
+            );
+        }
+
+        let mut flat = quell::default_tuning();
+        for b in 0..quell::BANDS {
+            flat.range0[b] = 0.0;
+            flat.range1[b] = 0.0;
+            flat.floor_cut0[b] = 0.0;
+            flat.floor_cut1[b] = 0.0;
+        }
+        let x = tone(3000.0, -20.0, 0.5);
+        let mut l = x.clone();
+        let mut r = x.clone();
+        run_fx(&mut *quell::make(&flat), &p, &mut l, &mut r);
+        assert!(
+            (rms_db(&l, 12000, 24000) - rms_db(&x, 12000, 24000)).abs() < 0.05,
+            "flat tuning moved the tone by {} dB",
+            rms_db(&l, 12000, 24000) - rms_db(&x, 12000, 24000)
+        );
+
+        // the reduction law: none far above the threshold, the full depth far below it, more
+        // Amount = more reduction; the band index and the Amount clamp
+        let t = quell::default_tuning();
+        assert_eq!(
+            quell::reduction_db(&t, 3, 0.0, 0.23),
+            t.floor_cut0[3] + (t.floor_cut1[3] - t.floor_cut0[3]) * 0.23
+        );
+        assert!(quell::reduction_db(&t, 3, -120.0, 0.23) > 15.0);
+        assert!(quell::reduction_db(&t, 3, -60.0, 0.7) >= quell::reduction_db(&t, 3, -60.0, 0.23));
+        assert_eq!(quell::reduction_db(&t, -1, -60.0, 0.5), quell::reduction_db(&t, 0, -60.0, 0.5));
+        assert_eq!(quell::reduction_db(&t, 99, -60.0, 0.5), quell::reduction_db(&t, 5, -60.0, 0.5));
+        assert_eq!(quell::reduction_db(&t, 3, -60.0, -1.0), quell::reduction_db(&t, 3, -60.0, 0.0));
+        assert_eq!(quell::reduction_db(&t, 3, -60.0, 2.0), quell::reduction_db(&t, 3, -60.0, 1.0));
+    }
+
+    /// `tests/VoiceToolsTests119.inc` (`gemini_doubler_voices_follow_the_measured_laws`): the
+    /// impulse laws of one voice (delay, equal-power pan, gain), the feedback decay, the detune and
+    /// octave ratios, and the direct signal's pan rotation and Align delay.
+    #[test]
+    fn gemini_voices_follow_the_measured_laws() {
+        use gemini::{voice_param, Param, VoiceParam};
+        let base = params_of(gemini_info());
+        let vp = |k: usize, q: VoiceParam| voice_param(k, q);
+
+        let mut p = base;
+        p[Param::LowOn as usize] = 0.0;
+        p[Param::HighOn as usize] = 0.0;
+        p[Param::DirectOn as usize] = 0.0;
+        p[Param::Align as usize] = 0.0;
+        p[vp(1, VoiceParam::VOn)] = 0.0;
+        p[vp(0, VoiceParam::VOn)] = 1.0;
+        p[vp(0, VoiceParam::VGain)] = 1.0;
+        p[vp(0, VoiceParam::VPan)] = 0.5;
+        p[vp(0, VoiceParam::VDelay)] = 0.1;
+        p[vp(0, VoiceParam::VDetune)] = 0.5;
+        p[vp(0, VoiceParam::VSource)] = 0.5;
+
+        let mut l = vec![0.0f32; 9600];
+        let mut r = vec![0.0f32; 9600];
+        l[100] = 0.5;
+        r[100] = 0.5;
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        let at = peak_at(&l, 101);
+        assert!(((at as f64) - (100.0 + 0.010 * 48000.0)).abs() <= 2.0, "peak at {at}");
+        assert!(
+            (20.0 * (l[at].abs() as f64 / 0.5).log10() + 3.01).abs() < 0.3,
+            "level {} dB",
+            20.0 * (l[at].abs() as f64 / 0.5).log10()
+        );
+        assert!((l[at] - r[at]).abs() < 1e-5);
+
+        // hard left (−45°): nothing on the right
+        p[vp(0, VoiceParam::VPan)] = 0.0;
+        let mut l = vec![0.0f32; 9600];
+        let mut r = vec![0.0f32; 9600];
+        l[100] = 0.5;
+        r[100] = 0.5;
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        assert!(rms_db(&r, 0, r.len()) < -150.0);
+
+        // feedback 39 %: each repeat 8.18 dB down, 50 ms apart
+        p[vp(0, VoiceParam::VPan)] = 0.5;
+        p[vp(0, VoiceParam::VFeedback)] = 0.39;
+        p[vp(0, VoiceParam::VDelay)] = 0.5;
+        let mut l = vec![0.0f32; 9600];
+        let mut r = vec![0.0f32; 9600];
+        l[100] = 0.5;
+        r[100] = 0.5;
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        let e1 = peak_at(&l, 101);
+        let e2 = peak_at(&l, e1 + 1000);
+        assert!(((e2 - e1) as f64 - 0.050 * 48000.0).abs() <= 2.0, "repeats {} apart", e2 - e1);
+        assert!(
+            (20.0 * (l[e2] as f64 / l[e1] as f64).log10() + 8.18).abs() < 0.3,
+            "repeat {} dB",
+            20.0 * (l[e2] as f64 / l[e1] as f64).log10()
+        );
+
+        // detune: +50 cents on a 1 kHz tone
+        p[vp(0, VoiceParam::VFeedback)] = 0.0;
+        p[vp(0, VoiceParam::VDetune)] = 0.75;
+        let mut l = tone(1000.0, -20.0, 0.5);
+        let mut r = l.clone();
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        let cents = 1200.0 * (dominant_hz(&l, 9600, 24000) / 1000.0).log2();
+        assert!((cents - 50.0).abs() < 3.5, "detune {cents} cents");
+
+        // the octave switch: one octave down
+        p[vp(0, VoiceParam::VDetune)] = 0.5;
+        p[vp(0, VoiceParam::VOctave)] = 1.0;
+        let mut l = tone(1000.0, -20.0, 0.5);
+        let mut r = l.clone();
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        let hz = dominant_hz(&l, 9600, 24000);
+        assert!((hz - 500.0).abs() <= 30.0, "octave down to {hz} Hz");
+
+        // the direct signal: pan rotates the field and Align delays it by 320 samples
+        p = base;
+        p[vp(0, VoiceParam::VOn)] = 0.0;
+        p[vp(1, VoiceParam::VOn)] = 0.0;
+        p[Param::Align as usize] = 0.0;
+        p[Param::DirectPan as usize] = 0.0;
+        let mut l = vec![0.0f32; 2000];
+        let mut r = vec![0.0f32; 2000];
+        l[10] = 1.0;
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        assert!((l[10] - 0.70710678).abs() < 1e-4 && (r[10] + 0.70710678).abs() < 1e-4);
+        p[Param::DirectPan as usize] = 0.5;
+        p[Param::Align as usize] = 1.0;
+        let mut l = vec![0.0f32; 2000];
+        let mut r = vec![0.0f32; 2000];
+        l[10] = 1.0;
+        run_fx(&mut gemini::Gemini::new(), &p, &mut l, &mut r);
+        assert_eq!(peak_at(&l, 0), 10 + 320);
+        assert!((l[330] - 1.0).abs() < 1e-4);
     }
 }

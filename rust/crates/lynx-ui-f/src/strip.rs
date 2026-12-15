@@ -5,13 +5,19 @@
 //! `MixerStrips`' selection and layout are `lynx-ui-b`'s (`mix/mixer.rs`); the layout widths are `lynx-platform`'s
 //! `mixer_layout`.
 
-use lynx_core::song::meter::{fader_rail_step_towards, fader_rail_steps_for_hold};
+use lynx_core::song::automation::{AutomationTarget, AutomationTargetKind};
+use lynx_core::song::links::PlaylistTrackMode;
+use lynx_core::song::meter::{fader_rail_step_towards, fader_rail_steps_for_hold, UNITY_FADER};
+use lynx_core::song::song::{fader_gain, fader_position};
+use lynx_core::song::Song;
 use lynx_platform::mixer_layout::{Layout, Spec};
 use lynx_platform::strip_inserts;
+use lynx_platform::value_control::{fader_spec, ValueSpec};
 use lynx_platform::window_places::Rect;
 
 use crate::geom::{bottom, contains, expanded, intersection, right, trimmed_left, with_width, with_y};
 use crate::mixer_component::{fl_insert_list, ARROW_ROW_HEIGHT, HIDDEN_X, ICON_PITCH, ICON_ROWS};
+use crate::mixer_helpers::fader_to_db;
 
 /// The routing lane under the strips: the send switch, the send knob and the wires.
 pub const SWITCH_HEIGHT: i32 = 16;
@@ -535,6 +541,24 @@ impl Strip {
         let low = (top + 40).max(bottom(master_fader_area));
         Rect::new(self.x + (w - box_width) / 2, top, box_width, low - top)
     }
+
+    /// The Current track's effects plug icon (the C++ `currentPlugIcon`), on the icon row of the Master's strip.
+    pub fn current_plug_icon(&self, current_x: i32) -> Rect {
+        if current_x == HIDDEN_X {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let w = self.width - self.spec.gap;
+        Rect::new(self.x + (w - 14) / 2, self.effect_slots_icon().y, 14, 14)
+    }
+
+    /// The Current track's arm icon (the C++ `currentArmArea`): none in FL's Extra large layout, which has the plug only.
+    pub fn current_arm_area(&self, current_x: i32, fl_insert_list: bool) -> Rect {
+        if current_x == HIDDEN_X || fl_insert_list {
+            return Rect::new(0, 0, 0, 0);
+        }
+        let w = self.width - self.spec.gap;
+        Rect::new(self.x + (w - 13) / 2, self.arm_area().y, 13, 13)
+    }
 }
 
 /// What `part_at` needs of the mixer around the strip.
@@ -584,6 +608,124 @@ pub fn tab_level(tab_of: &[i32], levels: &[f32], t: i32) -> f32 {
         }
     }
     level
+}
+
+// --- the VCA strip (MixerStrips::vcaMeter / vcaShownLevel / vcaNote) -----------------------------------
+// `vcas_of` / `vca_reach` / `vca_gain` are `core/MixerOps.h`'s laws. Their full port is `lynx-core-e`'s
+// `mixerops`, which this crate cannot depend on; the VCA strip's hint needs them here.
+// shortcut: duplicate MixerOps' VCA chain until lynx-core exports it to this crate.
+
+/// The VCAs that act on `track`: those it is a member of and their parents, each once (a cycle stops).
+fn vcas_of(song: &Song, track: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let n = song.vcas.len() as i32;
+    for v in 0..n {
+        if song.vcas[v as usize].members.binary_search(&track).is_ok() {
+            let mut p = v;
+            let mut guard = 0;
+            while p >= 0 && p < n && guard <= n {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+                p = song.vcas[p as usize].parent;
+                guard += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The inserts VCA `vca` reaches (directly or through a child VCA).
+fn vca_reach(song: &Song, vca: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    for t in 1..song.mixer.size() as i32 {
+        if vcas_of(song, t).contains(&vca) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The VCAs' linear gain on `track` (1 when it is in none), from their fader positions.
+fn vca_gain(song: &Song, track: i32) -> f32 {
+    if song.vcas.is_empty() {
+        return 1.0;
+    }
+    let mut g = 1.0;
+    for v in vcas_of(song, track) {
+        g *= fader_gain(song.vcas[v as usize].level);
+    }
+    g
+}
+
+/// A VCA strip's meter: the loudest member's level for `channel` (0 left, 1 right), 0 for an unknown VCA.
+pub fn vca_meter(song: &Song, i: i32, channel: i32, levels: &[f32]) -> f32 {
+    let mut level = 0.0f32;
+    if i < 0 || i >= song.vcas.len() as i32 {
+        return level;
+    }
+    for m in vca_reach(song, i) {
+        if m < 0 || channel < 0 {
+            continue;
+        }
+        if let Some(&v) = levels.get(m as usize * 2 + channel as usize) {
+            level = level.max(v);
+        }
+    }
+    level
+}
+
+/// A VCA strip's fader value: what its automation shows while it plays, else its own level (`unityFader` for an
+/// unknown VCA).
+pub fn vca_shown_level(song: &Song, i: i32, shown: Option<f32>) -> f32 {
+    if i < 0 || i >= song.vcas.len() as i32 {
+        return UNITY_FADER;
+    }
+    shown.unwrap_or(song.vcas[i as usize].level)
+}
+
+/// A member insert's fader hint: each VCA on it with its level (and Muted), then the level that plays.
+/// Empty when the insert has no VCA. `muted_text` is the translated "Muted".
+pub fn vca_note(song: &Song, track: i32, muted_text: &str) -> String {
+    if song.vcas.is_empty() || track <= 0 || track >= song.mixer.size() as i32 {
+        return String::new();
+    }
+    let chain = vcas_of(song, track);
+    if chain.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = chain
+        .iter()
+        .map(|&v| {
+            let vca = &song.vcas[v as usize];
+            format!(
+                "VCA '{}' {} dB{}",
+                vca.name,
+                fader_to_db(vca.level),
+                if vca.muted { format!(" ({muted_text})") } else { String::new() }
+            )
+        })
+        .collect();
+    let playing = fader_position(fader_gain(song.mixer[track as usize].volume) * vca_gain(song, track));
+    format!("({} \u{2192} {} dB)", parts.join(", "), fader_to_db(playing))
+}
+
+/// A VCA strip's fader contract and automation target (`MixerStrips::vcaSpec`): its name and "VCA level", the
+/// fader's range defaulting at unity, the drag sweep at least 60 px (the rail's height), and the VCA's level target.
+pub fn vca_spec(song: &Song, i: i32, rail_height: i32) -> (ValueSpec, AutomationTarget) {
+    let name = if i >= 0 && i < song.vcas.len() as i32 { song.vcas[i as usize].name.clone() } else { String::new() };
+    let mut spec = fader_spec(&format!("{name} - VCA level"), UNITY_FADER as f64);
+    spec.pixels_for_range = 60f64.max(rail_height as f64);
+    (spec, AutomationTarget { kind: AutomationTargetKind::VcaLevel, index: i, slot: 0, param: 0 })
+}
+
+/// Whether insert `t` is the mixer track of an audio Playlist track (the strip then shows FL's audio icon): the
+/// Master (0) never is, nor an out-of-range insert (`MixerStrips::linkedToAudioTrack` without its song-stamp cache).
+pub fn linked_to_audio_track(song: &Song, t: i32) -> bool {
+    if t <= 0 || t >= song.mixer.size() as i32 {
+        return false;
+    }
+    song.playlist_tracks.iter().any(|track| track.mode == PlaylistTrackMode::Audio && track.mixer_track == t)
 }
 
 /// The fader position under `mouse_y` (clamped to the rail), what a rail press aims at.
@@ -962,6 +1104,117 @@ mod tests {
         assert_eq!(meter.y, current.rows.header + 10);
         assert!(meter.w <= 2 * current.spec.meter_width + 14);
         assert!(current.current_meter(HIDDEN_X, Rect::new(0, 0, 10, 10)).is_empty());
+    }
+
+    #[test]
+    fn the_current_columns_plug_and_arm_icons() {
+        let current = strip(crate::mixer_component::CURRENT_STRIP, 72, 700);
+        let gap = current.spec.gap;
+        let w = 72 - gap;
+        let plug = current.current_plug_icon(0);
+        assert_eq!(plug, Rect::new((w - 14) / 2, current.effect_slots_icon().y, 14, 14));
+        let arm = current.current_arm_area(0, false);
+        assert_eq!(arm, Rect::new((w - 13) / 2, current.arm_area().y, 13, 13));
+        // FL's Extra large has the plug only
+        assert!(!current.current_plug_icon(0).is_empty());
+        assert!(current.current_arm_area(0, true).is_empty());
+        // a hidden Current column has neither
+        assert!(current.current_plug_icon(HIDDEN_X).is_empty());
+        assert!(current.current_arm_area(HIDDEN_X, false).is_empty());
+    }
+
+    #[test]
+    fn the_vca_strips_meter_shown_level_and_note() {
+        use lynx_core::song::mixer::Vca;
+        let mut song = Song::make_default();
+        song.mixer = Song::default_mixer(8).into();
+        let position = |db: f32| fader_position(10f32.powf(db / 20.0));
+        let mut drums = Vca::default();
+        drums.name = "Drums".into();
+        drums.members = vec![2, 3];
+        drums.level = position(-6.0);
+        song.vcas.push(drums);
+        let mut master = Vca::default();
+        master.name = "Master VCA".into();
+        master.level = position(-2.0);
+        song.vcas.push(master);
+        song.vcas[0].parent = 1;
+        assert_eq!(song.vcas[0].members, vec![2, 3]);
+
+        // the meter: the loudest member of the VCA's reach, per channel
+        let mut levels = [0.0f32; 16];
+        levels[4] = 0.5; // insert 2 left
+        levels[5] = 0.25; // insert 2 right
+        levels[6] = 0.75; // insert 3 left
+        levels[7] = 0.1; // insert 3 right
+        assert_eq!(vca_meter(&song, 0, 0, &levels), 0.75);
+        assert_eq!(vca_meter(&song, 0, 1, &levels), 0.25);
+        assert_eq!(vca_meter(&song, 1, 0, &levels), 0.75); // the parent reaches them too
+        assert_eq!(vca_meter(&song, 9, 0, &levels), 0.0); // no such VCA
+        assert_eq!(vca_meter(&song, 0, 0, &[]), 0.0); // no levels yet
+
+        // the shown level: the automation's while it plays, else the VCA's own
+        song.vcas[0].level = 0.4;
+        assert_eq!(vca_shown_level(&song, 0, None), 0.4);
+        assert_eq!(vca_shown_level(&song, 0, Some(0.9)), 0.9);
+        assert_eq!(vca_shown_level(&song, -1, Some(0.9)), UNITY_FADER);
+        assert_eq!(vca_shown_level(&song, 99, None), UNITY_FADER);
+
+        // the note: each VCA of the chain, its level and mute, then what plays
+        song.vcas[0].level = position(-6.0);
+        let note = vca_note(&song, 2, "Muted");
+        assert_eq!(note, "(VCA 'Drums' -6.0 dB, VCA 'Master VCA' -2.0 dB \u{2192} -8.0 dB)");
+        song.vcas[1].muted = true;
+        assert_eq!(vca_note(&song, 2, "Muted"), "(VCA 'Drums' -6.0 dB, VCA 'Master VCA' -2.0 dB (Muted) \u{2192} -8.0 dB)");
+        // no VCA on it, or none at all, or the Master itself: no note
+        assert_eq!(vca_note(&song, 1, "Muted"), "");
+        assert_eq!(vca_note(&song, 0, "Muted"), "");
+        assert_eq!(vca_note(&song, 99, "Muted"), "");
+        song.vcas.clear();
+        assert_eq!(vca_note(&song, 2, "Muted"), "");
+    }
+
+    #[test]
+    fn the_vca_spec_is_a_fader_for_the_vca_level() {
+        use lynx_core::song::mixer::Vca;
+        let mut song = Song::make_default();
+        song.mixer = Song::default_mixer(4).into();
+        let mut drums = Vca::default();
+        drums.name = "Drums".into();
+        song.vcas.push(drums);
+        let (spec, target) = vca_spec(&song, 0, 120);
+        assert_eq!(spec.name, "Drums - VCA level");
+        assert_eq!(spec.minimum, 0.0);
+        assert_eq!(spec.maximum, 1.0);
+        assert_eq!(spec.default_value, UNITY_FADER as f64);
+        assert_eq!(spec.pixels_for_range, 120.0);
+        assert_eq!(target, AutomationTarget { kind: AutomationTargetKind::VcaLevel, index: 0, slot: 0, param: 0 });
+        // a short rail still sweeps 60 px; an unknown VCA has an empty name but its target
+        assert_eq!(vca_spec(&song, 0, 20).0.pixels_for_range, 60.0);
+        let (spec, target) = vca_spec(&song, 9, 100);
+        assert_eq!(spec.name, " - VCA level");
+        assert_eq!(target.index, 9);
+    }
+
+    #[test]
+    fn a_track_linked_to_an_audio_playlist_track() {
+        use lynx_core::song::playlist::PlaylistTrack;
+        let mut song = Song::make_default();
+        song.mixer = Song::default_mixer(8).into();
+        song.playlist_tracks = vec![
+            PlaylistTrack { mode: PlaylistTrackMode::Audio, mixer_track: 2, ..Default::default() },
+            PlaylistTrack { mode: PlaylistTrackMode::Instrument, mixer_track: 3, ..Default::default() },
+            PlaylistTrack { mode: PlaylistTrackMode::Audio, mixer_track: 0, ..Default::default() }, // the Master: never
+            PlaylistTrack { mode: PlaylistTrackMode::Audio, mixer_track: 99, ..Default::default() }, // past the mixer
+            PlaylistTrack { mode: PlaylistTrackMode::Audio, mixer_track: -1, ..Default::default() },
+            PlaylistTrack { mode: PlaylistTrackMode::Audio, mixer_track: 2, ..Default::default() },
+        ];
+        assert!(linked_to_audio_track(&song, 2));
+        for t in [-1, 0, 1, 3, 7, 8, 99] {
+            assert!(!linked_to_audio_track(&song, t), "insert {t}");
+        }
+        song.playlist_tracks.clear();
+        assert!(!linked_to_audio_track(&song, 2));
     }
 
     #[test]

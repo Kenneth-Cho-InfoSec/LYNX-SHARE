@@ -1826,6 +1826,223 @@ mod tests {
     }
 
     #[test]
+    fn header_fields_match_minimp3() {
+        // MPEG-1 layer III 128 kbps 44.1 kHz stereo
+        let h = [0xFF, 0xFB, 0x90, 0x00];
+        assert!(hdr_valid(&h));
+        assert_eq!(hdr_sample_rate_hz(&h), 44100);
+        assert_eq!(hdr_bitrate_kbps(&h), 128);
+        assert_eq!(hdr_frame_samples(&h), 1152);
+        assert_eq!(hdr_frame_bytes(&h, 0), 417);
+        assert_eq!(hdr_padding(&h), 0);
+        assert!(!hdr_is_mono(&h));
+        assert!(!hdr_is_crc(&h));
+        // the padding bit adds a slot (4 bytes in layer I, else 1)
+        assert_eq!(hdr_padding(&[0xFF, 0xFB, 0x92, 0x00]), 1);
+        assert_eq!(hdr_padding(&[0xFF, 0xFF, 0x92, 0x00]), 4);
+        // mono is channel mode 3
+        assert!(hdr_is_mono(&[0xFF, 0xFB, 0x90, 0xC0]));
+        // CRC when the protection bit is 0
+        assert!(hdr_is_crc(&[0xFF, 0xFA, 0x90, 0x00]));
+
+        // MPEG-2 and MPEG-2.5: half and quarter rate, 576 samples
+        let h2 = [0xFF, 0xF3, 0x80, 0x00];
+        assert_eq!(hdr_sample_rate_hz(&h2), 22050);
+        assert_eq!(hdr_frame_samples(&h2), 576);
+        let h25 = [0xFF, 0xE3, 0x80, 0x00];
+        assert_eq!(hdr_sample_rate_hz(&h25), 11025);
+        assert_eq!(hdr_frame_samples(&h25), 576);
+        // layer I: 384 samples, 4-byte padding slots
+        let h1 = [0xFF, 0xFF, 0x90, 0x00];
+        assert_eq!(hdr_frame_samples(&h1), 384);
+
+        // free format: the given size, else 0
+        let free = [0xFF, 0xFB, 0x00, 0x00];
+        assert!(hdr_is_free_format(&free));
+        assert_eq!(hdr_frame_bytes(&free, 123), 123);
+        assert_eq!(hdr_frame_bytes(&free, 0), 0);
+
+        // reserved fields refuse a header
+        assert!(!hdr_valid(&[0xFE, 0xFB, 0x90, 0x00]));
+        assert!(!hdr_valid(&[0xFF, 0xFB, 0xF0, 0x00])); // bitrate 15
+        assert!(!hdr_valid(&[0xFF, 0xFB, 0x9C, 0x00])); // rate 3
+        assert!(!hdr_valid(&[0xFF, 0xF9, 0x90, 0x00])); // layer 0
+        assert!(!hdr_valid(&[0xFF, 0xFB, 0x90]));
+    }
+
+    #[test]
+    fn reservoir_save_restore_matches_c() {
+        let mut h = Mp3Dec::default();
+        let maindata = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        l3_save_reservoir(&mut h, 0, 8, &maindata);
+        assert_eq!(h.reserv, 8);
+        assert_eq!(&h.reserv_buf[..8], &maindata);
+
+        // the next frame asks for 4 bytes: the newest 4 from the reservoir, then the frame's own
+        let bs = Bs { buf: &[9, 10], pos: 0, limit: 16 };
+        let mut out = [0u8; 16];
+        let (mut len, mut pos) = (0usize, 99usize);
+        assert!(l3_restore_reservoir(&h, &bs, &mut out, &mut len, &mut pos, 4));
+        assert_eq!(&out[..6], &[5, 6, 7, 8, 9, 10]);
+        assert_eq!((len, pos), (6, 0));
+
+        // asking for more than the reservoir has: all of it, and false
+        assert!(!l3_restore_reservoir(&h, &bs, &mut out, &mut len, &mut pos, 10));
+        assert_eq!(&out[..10], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        // more than the reservoir holds: only its newest MAX_BITRESERVOIR_BYTES are kept
+        let big = vec![7u8; MAX_BITRESERVOIR_BYTES + 100];
+        l3_save_reservoir(&mut h, 0, big.len(), &big);
+        assert_eq!(h.reserv, MAX_BITRESERVOIR_BYTES as i32);
+        assert!(h.reserv_buf[..MAX_BITRESERVOIR_BYTES].iter().all(|&b| b == 7));
+
+        // nothing left over: an empty reservoir
+        l3_save_reservoir(&mut h, 8, 1, &big);
+        assert_eq!(h.reserv, 0);
+    }
+
+    fn mix(h: &mut u64, v: u64) {
+        for b in 0..8 {
+            *h ^= (v >> (8 * b)) & 255;
+            *h = h.wrapping_mul(1099511628211);
+        }
+    }
+
+    #[test]
+    fn huffman_matches_c() {
+        // the C build's L3_huffman on this table/bitstream (oracle: third_party/minimp3)
+        const SFB: [u8; 23] = [4; 23];
+        let mut gr = GrInfo::default();
+        gr.sfbtab = &SFB;
+        gr.big_values = 8;
+        gr.table_select[0] = 1;
+        gr.region_count[0] = 30;
+        let data: [u8; 32] = [
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+            0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78,
+        ];
+        let mut bs = Bs::new(&data);
+        let mut scf = [0.0f32; 40];
+        for (i, s) in scf.iter_mut().enumerate() {
+            *s = 1.0 + i as f32 * 0.01;
+        }
+        let mut dst = [0.0f32; 576];
+        let limit = bs.limit;
+        let overread = l3_huffman(&mut dst, &mut bs, &gr, &scf, limit);
+        assert!(!overread);
+        assert_eq!(hashf(&dst), 0xda2f6cc661e7e01d);
+        assert_eq!((bs.pos, bs.limit), (256, 256));
+    }
+
+    #[test]
+    fn imdct_band_bounds_match_c() {
+        // C L3_imdct_gr at the n_long_bands bounds (0, 16, 32) for every block type
+        let expected: [[(u64, u64); 3]; 4] = [
+            [
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+            ],
+            [
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+            ],
+            [
+                (0xb4936fb7f691894b, 0xa19713d13ffc7664),
+                (0xc3d0141c5e1c57fa, 0x1a671969ccaddf1a),
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+            ],
+            [
+                (0xf9e139aa65e16b3d, 0xb76e0f50a4769705),
+                (0x425143f4df094dcc, 0xb76e0f50a4769705),
+                (0x2a1407b5c517d8e5, 0xb76e0f50a4769705),
+            ],
+        ];
+        for (bt, per_bt) in expected.iter().enumerate() {
+            for (n, &(eg, eo)) in per_bt.iter().enumerate() {
+                let nb = (n * 16) as u32;
+                let mut g = [0.0f32; 576];
+                let mut o = [0.0f32; 9 * 32];
+                for (i, v) in g.iter_mut().enumerate() {
+                    *v = (((i * 31) % 67) as f32 - 33.0) * 0.011;
+                }
+                for (i, v) in o.iter_mut().enumerate() {
+                    *v = (((i * 17) % 41) as f32 - 20.0) * 0.007;
+                }
+                l3_imdct_gr(&mut g, &mut o, bt as u32, nb);
+                assert_eq!((hashf(&g), hashf(&o)), (eg, eo), "bt{} nb{}", bt, nb);
+            }
+        }
+    }
+
+    fn side_info_digest(data: &[u8]) -> (usize, u64) {
+        let mut h: u64 = 1469598103934665603;
+        let mut pos = 0usize;
+        let mut frames = 0usize;
+        while pos < data.len() {
+            let (mut free, mut frame_bytes) = (0i32, 0i32);
+            let at = mp3d_find_frame(&data[pos..], &mut free, &mut frame_bytes);
+            if frame_bytes == 0 || at + frame_bytes as usize > data.len() - pos {
+                break;
+            }
+            let hdr = &data[pos + at..];
+            if ((hdr[1] >> 1) & 3) == 1 {
+                let mut bs = Bs::new(&hdr[HDR_SIZE..frame_bytes as usize]);
+                if hdr_is_crc(hdr) {
+                    get_bits(&mut bs, 16);
+                }
+                let mut gr = [GrInfo::default(); 4];
+                let mdb = l3_read_side_info(&mut bs, &mut gr, hdr);
+                mix(&mut h, mdb as i64 as u64);
+                for g in &gr {
+                    for v in [
+                        g.part_23_length as u64,
+                        g.big_values as u64,
+                        g.scalefac_compress as u64,
+                        g.global_gain as u64,
+                        g.block_type as u64,
+                        g.mixed_block_flag as u64,
+                        g.n_long_sfb as u64,
+                        g.n_short_sfb as u64,
+                    ] {
+                        mix(&mut h, v);
+                    }
+                    for k in 0..3 {
+                        mix(&mut h, g.table_select[k] as u64);
+                    }
+                    for k in 0..3 {
+                        mix(&mut h, g.region_count[k] as u64);
+                    }
+                    for k in 0..3 {
+                        mix(&mut h, g.subblock_gain[k] as u64);
+                    }
+                    for v in [
+                        g.preflag as u64,
+                        g.scalefac_scale as u64,
+                        g.count1_table as u64,
+                        g.scfsi as u64,
+                    ] {
+                        mix(&mut h, v);
+                    }
+                }
+                frames += 1;
+            }
+            pos += at + frame_bytes as usize;
+        }
+        (frames, h)
+    }
+
+    #[test]
+    fn side_info_matches_c() {
+        // C L3_read_side_info over every layer III frame of the fixtures
+        let cbr: &[u8] = include_bytes!("../../tests/fixtures/cbr128_noheader.mp3");
+        assert_eq!(side_info_digest(cbr), (11, 0x0267f14f9b6bcf6a));
+        let mpeg2: &[u8] = include_bytes!("../../tests/fixtures/mpeg2_22k.mp3");
+        assert_eq!(side_info_digest(mpeg2), (13, 0x4c0b14869bda51b8));
+    }
+
+    #[test]
     fn imdct_matches_c() {
         let mut grbuf = [0.0f32; 2 * 576];
         let mut overlap = [0.0f32; 2 * 9 * 32];

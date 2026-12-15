@@ -78,7 +78,7 @@ pub fn plugin_monitor_layout(bounds: Rect, dropout_visible: bool, scrollbar: i32
     let table = Rect::new(
         area.x,
         area.y,
-        area.w - if table_ideal_height > area.h { scrollbar } else { 0 },
+        (area.w - if table_ideal_height > area.h { scrollbar } else { 0 }).max(0),
         area.h.max(table_ideal_height),
     );
     PluginMonitorLayout {
@@ -334,7 +334,11 @@ pub fn bar_menu_id(bar_index: i32, window_menu_shown: bool, main_menus: &[String
             index -= 1;
         }
     }
-    main_menus.get(index.max(0) as usize).cloned().unwrap_or_else(|| "Help".into())
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| main_menus.get(i))
+        .cloned()
+        .unwrap_or_else(|| "Help".into())
 }
 
 #[cfg(test)]
@@ -410,5 +414,96 @@ mod tests {
         assert_eq!(bar_menu_id(7, true, &menus), "Window");
         assert_eq!(bar_menu_id(8, true, &menus), "Help");
         assert_eq!(bar_menu_id(99, false, &menus), "Help");
+    }
+
+    /// `usableKey`'s boundaries and the id counter: scalars up to 0x10FFFF, surrogates and 0 out, the text
+    /// character wins over the code, and each new command gets the next id.
+    #[test]
+    fn mac_menu_key_boundaries_and_ids() {
+        let (bs, del) = (8, 127);
+        assert!(!usable_key(false, 65, 65, bs, del));
+        for code in [0, -1, -100] {
+            assert!(!usable_key(true, code, 0, bs, del));
+        }
+        assert!(!usable_key(true, bs, 65, bs, del));
+        assert!(!usable_key(true, del, 65, bs, del));
+        assert!(usable_key(true, 65, 65, bs, del));
+        for (c, want) in [
+            (0, true), // no text character: the key code (65) is used
+            (1, true),
+            (0xD7FF, true),
+            (0xD800, false),
+            (0xDFFF, false),
+            (0xE000, true),
+            (0x10FFFF, true),
+            (0x110000, false),
+        ] {
+            assert_eq!(usable_key(true, 65, c, bs, del), want, "{c:x}");
+        }
+        // with no text character the key code is the character
+        assert!(usable_key(true, 1, 0, bs, del));
+        assert!(!usable_key(true, 0xD800, 0, bs, del));
+        assert!(!usable_key(true, 0x110000, 0, bs, del));
+        for n in 0..200 {
+            assert_eq!(mac_command_id(n + 1), mac_command_id(n) + 1);
+        }
+        assert_eq!(mac_command_id(0), 0x4c59_0001);
+    }
+
+    /// `barMenuId`: a negative index is Help (JUCE's isPositiveAndBelow), Window needs no list, and the
+    /// Window entry shifts everything after it by one.
+    #[test]
+    fn bar_menu_id_edges() {
+        let menus: Vec<String> = ["File", "Edit", "Add", "Patterns", "View", "Options", "Tools", "Help"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(bar_menu_id(-1, false, &menus), "Help");
+        assert_eq!(bar_menu_id(-1, true, &menus), "Help");
+        assert_eq!(bar_menu_id(0, true, &menus), "File");
+        assert_eq!(bar_menu_id(6, true, &menus), "Tools");
+        assert_eq!(bar_menu_id(7, true, &menus), "Window");
+        assert_eq!(bar_menu_id(8, true, &menus), "Help");
+        assert_eq!(bar_menu_id(7, false, &menus), "Help");
+        assert_eq!(bar_menu_id(8, false, &menus), "Help");
+        assert_eq!(bar_menu_id(7, true, &[]), "Window");
+        assert_eq!(bar_menu_id(8, true, &[]), "Help");
+        assert_eq!(bar_menu_id(0, false, &["Only".to_string()]), "Only");
+        assert_eq!(bar_menu_id(1, false, &["Only".to_string()]), "Help");
+    }
+
+    /// Bounds smaller than the controls give empty rectangles, never negative ones.
+    #[test]
+    fn tiny_bounds_give_no_negative_rectangles() {
+        for (w, h, ideal) in [(10, 10, 500), (1, 1, 0), (100, 50, 20), (840, 380, 500)] {
+            let l = plugin_monitor_layout(Rect::new(0, 0, w, h), true, 12, ideal);
+            for r in [
+                l.find_label, l.find, l.plugins_only, l.reset, l.reset_on_play, l.freeze, l.total, l.note,
+                l.dropout_line.unwrap(), l.viewport, l.table,
+            ] {
+                assert!(r.w >= 0 && r.h >= 0, "{r:?}");
+            }
+            assert_eq!(l.table.h, l.viewport.h.max(ideal));
+        }
+        let l = loop_starter_layout(Rect::new(0, 0, 10, 10), 3);
+        assert_eq!(l.rows.len(), 3);
+        for r in [l.genre, l.new_loop, l.dice, l.steps, l.send, l.info] {
+            assert!(r.w >= 0 && r.h >= 0, "{r:?}");
+        }
+        for row in l.rows {
+            for r in [row.name, row.category, row.dice, row.steps, row.locked] {
+                assert!(r.w >= 0 && r.h >= 0, "{r:?}");
+            }
+        }
+        let l = adr_layout(Rect::new(0, 0, 10, 10));
+        for r in [
+            l.rehearse, l.record, l.play, l.stop, l.pre_label, l.pre_box, l.post_label, l.post_box, l.beeps,
+            l.streamer, l.punch, l.cycle, l.guide_label, l.guide_box, l.phones_label, l.phones_box, l.input_label,
+            l.input_box, l.status, l.add, l.in_button, l.out_button, l.delete, l.import, l.export, l.table,
+            l.character_editor, l.notes_editor, l.line_editor, l.use_take, l.circle_take, l.rate_take,
+            l.rename_take, l.delete_take, l.align, l.comp_button, l.comp, l.takes,
+        ] {
+            assert!(r.w >= 0 && r.h >= 0, "{r:?}");
+        }
     }
 }

@@ -632,4 +632,121 @@ mod tests {
         assert_eq!(s.fl_channel[88], 1088);
         assert_eq!(s.fl_channel[89], 1089);
     }
+
+    /// FL's Random(n) is `(r * n) >> 32`: never n, 0 for n = 0 or 1, and the whole scale at both ends.
+    #[test]
+    fn random_and_humanize_boundaries() {
+        assert_eq!(mlmenu::random_below(0, 0), 0);
+        assert_eq!(mlmenu::random_below(u32::MAX, 0), 0);
+        assert_eq!(mlmenu::random_below(u32::MAX, 1), 0);
+        assert_eq!(mlmenu::random_below(u32::MAX, u32::MAX), u32::MAX as i64 - 1);
+        for n in [1, 2, 3, 0x4000_0001, u32::MAX] {
+            for r in [0, 1, u32::MAX / 2, u32::MAX] {
+                let v = mlmenu::random_below(r, n);
+                assert!(v >= 0 && v < n as i64, "{r} {n} {v}");
+            }
+        }
+        assert_eq!(mlmenu::randomize(0), 0.0);
+        assert_eq!(mlmenu::randomize(u32::MAX), 1.0);
+        for r in [0, 1, u32::MAX / 2, u32::MAX] {
+            let v = mlmenu::randomize(r);
+            assert!((0.0..=1.0).contains(&v));
+            // the input is clamped to the scale before the move
+            assert_eq!(mlmenu::humanize(-1.0, r), mlmenu::humanize(0.0, r));
+            assert_eq!(mlmenu::humanize(2.0, r), mlmenu::humanize(1.0, r));
+            assert!((0.0..=1.0).contains(&mlmenu::humanize(0.5, r)));
+        }
+    }
+
+    /// `initPattern`: the event at tick 0 is updated in place, a later first event gets one in front, other lanes
+    /// and events stay, and the value is clamped.
+    #[test]
+    fn init_pattern_lane_edges() {
+        let mut song = Song::default();
+        song.patterns.push(Default::default());
+        let target = AutomationTarget { kind: lynx_core::song::automation::AutomationTargetKind::ChannelVolume, index: 0, slot: 0, param: 0 };
+        let other = AutomationTarget { kind: lynx_core::song::automation::AutomationTargetKind::ChannelPan, ..target };
+        song.patterns[0].events.push(PatternEvents {
+            target,
+            events: vec![PatternEvent { tick: 100, value: 0.2 }],
+        });
+        assert!(mlmenu::init_pattern(&mut song, 0, target, -1.0)); // clamped to 0
+        let lane = &song.patterns[0].events[0];
+        assert_eq!(lane.events.len(), 2);
+        assert_eq!(lane.events[0], PatternEvent { tick: 0, value: 0.0 });
+        assert_eq!(lane.events[1], PatternEvent { tick: 100, value: 0.2 });
+        assert!(!mlmenu::init_pattern(&mut song, 0, target, 0.0)); // the same value
+        assert!(mlmenu::init_pattern(&mut song, 0, target, 2.0)); // clamped to 1
+        assert_eq!(song.patterns[0].events[0].events[0], PatternEvent { tick: 0, value: 1.0 });
+        assert_eq!(song.patterns[0].events[0].events[1].tick, 100);
+        // another target is another lane
+        assert!(mlmenu::init_pattern(&mut song, 0, other, 0.3));
+        assert_eq!(song.patterns[0].events.len(), 2);
+        assert_eq!(song.patterns[0].events[1].target, other);
+        assert!(!mlmenu::init_pattern(&mut song, -1, target, 0.5));
+    }
+
+    /// The file / page boundaries: 68-byte records with extra bytes ignored, the 89 or 90-value voice page,
+    /// truthy switches kept, spare states per plugin, and the sample history's ends.
+    #[test]
+    fn chenv_voice_spare_and_history_edges() {
+        assert!(chenv::read(&[0u8; 67]).is_none());
+        let zero = chenv::read(&[0u8; 68]).unwrap();
+        assert_eq!(chenv::write(&zero), vec![0u8; 68]);
+        let mut longer = vec![0u8; 68];
+        longer.extend([1, 2, 3]);
+        assert_eq!(chenv::read(&longer), Some(zero));
+
+        let mut s = SamplerSettings::default();
+        assert!(!flsamplervoice::has(&s));
+        let before = s.fl_channel.clone();
+        flsamplervoice::write(&mut s, &flvoice::Settings::default());
+        assert_eq!(s.fl_channel, before); // nothing to write into
+        for len in [89, 90] {
+            s.fl_channel = vec![0; len];
+            assert!(flsamplervoice::has(&s));
+        }
+        for len in [0, 88, 91] {
+            s.fl_channel = vec![0; len];
+            assert!(!flsamplervoice::has(&s));
+        }
+        s.fl_channel = vec![0; 90];
+        s.fl_channel[88] = 7;
+        s.fl_channel[89] = 8;
+        let mut v = flsamplervoice::read(&s);
+        s.fl_channel[17 + 1] = -5; // FL's own truthy switch
+        v.articulators[flvoice::VOLUME].envelope = true;
+        flsamplervoice::write(&mut s, &v);
+        assert_eq!(s.fl_channel[17 + 1], -5); // already on: kept as it is
+        v.articulators[flvoice::VOLUME].envelope = false;
+        flsamplervoice::write(&mut s, &v);
+        assert_eq!(s.fl_channel[17 + 1], 0);
+        s.fl_channel[17 + 1] = 0;
+        v.articulators[flvoice::VOLUME].envelope = true;
+        flsamplervoice::write(&mut s, &v);
+        assert_eq!(s.fl_channel[17 + 1], -1);
+        assert_eq!((s.fl_channel[88], s.fl_channel[89]), (7, 8)); // PPQ and pan law untouched
+
+        let mut store = SpareStateStore::<u32>::new();
+        store.store(1, vec![]);
+        assert!(store.has(1));
+        assert_eq!(store.flip(1, vec![2]), Some(vec![]));
+        store.store(2, vec![9]);
+        assert_eq!(store.find(1), Some(&vec![2]));
+        assert_eq!(store.find(2), Some(&vec![9]));
+
+        let mut h = SampleHistory::default();
+        h.add("a");
+        h.add("b");
+        h.add("c");
+        assert_eq!(h.step("b", -1).as_deref(), Some("a"));
+        assert_eq!(h.step("b", 1).as_deref(), Some("c"));
+        assert_eq!(h.step("c", 1), None);
+        assert_eq!(h.step("a", -1), None);
+        assert_eq!(h.step("b", 0), None);
+        assert_eq!(h.step("missing", -1), None);
+        let mut one = SampleHistory::default();
+        one.add("x");
+        assert_eq!(one.step("x", -1), None);
+    }
 }

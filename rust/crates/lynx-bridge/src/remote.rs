@@ -101,51 +101,152 @@ impl RemoteParameter {
     }
 }
 
-/// JUCE's `String::getFloatValue`: skip leading whitespace, read an optional sign, digits, an
-/// optional fraction and exponent, and stop at the first other character; `0` when no number starts
-/// there ("0.5 dB" is 0.5, "dB" is 0).
+/// JUCE's `String::getFloatValue`: `(float) CharacterFunctions::readDoubleValue`.
 fn juce_float_value(text: &str) -> f32 {
-    let t = text.trim_start();
-    let b = t.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
+    juce_double_value(text) as f32
+}
+
+/// `CharacterFunctions::readDoubleValue` (juce_CharacterFunctions.h): leading whitespace, a sign,
+/// `nan` / `inf`, then digits with at most 18 significant ones (the rest move the exponent), a
+/// decimal point and an exponent; the kept text is parsed as C's `strtod` would (Rust's parser is
+/// also correctly rounded). The text pointer the C++ advances is not needed by the callers here.
+fn juce_double_value(text: &str) -> f64 {
+    let chars: Vec<char> = text.chars().collect();
+    let at = |i: usize| chars.get(i).copied().unwrap_or('\0');
+    let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+
+    let mut start = 0;
+    while start < chars.len() && is_space(chars[start]) {
+        start += 1;
     }
-    let digits_start = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let mut saw_digit = i > digits_start;
-    if i < b.len() && b[i] == b'.' {
-        let fraction_start = i + 1;
-        let mut j = fraction_start;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
+    let mut i = start;
+
+    let mut is_negative = false;
+    let mut buffer = String::new();
+    let mut c = at(i);
+    match c {
+        '-' => {
+            is_negative = true;
+            buffer.push('-');
+            i += 1;
+            c = at(i);
         }
-        if j > fraction_start {
-            saw_digit = true;
-            i = j;
-        } else if saw_digit {
-            i = j; // "5." keeps the dot with its digits
+        '+' => {
+            i += 1;
+            c = at(i);
+        }
+        _ => {}
+    }
+
+    match c {
+        'n' | 'N' => {
+            if matches!(at(i + 1), 'a' | 'A') && matches!(at(i + 2), 'n' | 'N') {
+                return f64::NAN;
+            }
+            return 0.0;
+        }
+        'i' | 'I' => {
+            if matches!(at(i + 1), 'n' | 'N') && matches!(at(i + 2), 'f' | 'F') {
+                return if is_negative { f64::NEG_INFINITY } else { f64::INFINITY };
+            }
+            return 0.0;
+        }
+        _ => {}
+    }
+
+    const MAX_SIGNIFICANT_DIGITS: usize = 17 + 1; // an additional digit for rounding
+    let mut num_sig_figs = 0usize;
+    let mut extra_exponent = 0i32;
+    let mut decimal_point_found = false;
+    let mut leading_zeros = false;
+
+    loop {
+        if at(i).is_ascii_digit() {
+            let digit = at(i) as i32 - '0' as i32;
+            i += 1;
+            if decimal_point_found {
+                if num_sig_figs >= MAX_SIGNIFICANT_DIGITS {
+                    continue;
+                }
+            } else {
+                if num_sig_figs >= MAX_SIGNIFICANT_DIGITS {
+                    extra_exponent += 1;
+                    continue;
+                }
+                if num_sig_figs == 0 && digit == 0 {
+                    leading_zeros = true;
+                    continue;
+                }
+            }
+            buffer.push((b'0' + digit as u8) as char);
+            num_sig_figs += 1;
+        } else if !decimal_point_found && at(i) == '.' {
+            i += 1;
+            buffer.push('.');
+            decimal_point_found = true;
+        } else {
+            break;
         }
     }
-    if !saw_digit {
+
+    if !leading_zeros && num_sig_figs == 0 {
         return 0.0;
     }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
+
+    let write_exponent_digits = |exponent: i32, out: &mut String| {
+        let mut exponent = exponent;
+        let mut divisor = 100;
+        while divisor > 1 {
+            let digit = exponent / divisor;
+            out.push((b'0' + digit as u8) as char);
+            exponent -= digit * divisor;
+            divisor /= 10;
         }
-        let exponent_start = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
+        out.push((b'0' + exponent as u8) as char);
+    };
+
+    c = at(i);
+    if c == 'e' || c == 'E' {
+        buffer.push('e');
+        i += 1;
+        let mut parsed_exponent_is_positive = true;
+        match at(i) {
+            '-' => {
+                parsed_exponent_is_positive = false;
+                i += 1;
+            }
+            '+' => i += 1,
+            _ => {}
         }
-        if j > exponent_start {
-            i = j;
+        let mut exponent = 0i32;
+        let start_of_exponent_digits = i;
+        while at(i).is_ascii_digit() {
+            let digit = at(i) as i32 - '0' as i32;
+            i += 1;
+            if digit != 0 || exponent != 0 {
+                exponent = exponent * 10 + digit;
+            }
         }
+        // the C++ moves its text pointer back when there were no exponent digits; the
+        // buffer keeps its 'e' and gets the exponent 0, as here
+        let _no_digits = i == start_of_exponent_digits;
+        exponent = extra_exponent + if parsed_exponent_is_positive { exponent } else { -exponent };
+        if exponent < 0 {
+            if exponent < f64::MIN_10_EXP - 1 {
+                return if is_negative { -0.0 } else { 0.0 };
+            }
+            buffer.push('-');
+            exponent = -exponent;
+        } else if exponent > f64::MAX_10_EXP + 1 {
+            return if is_negative { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
+        write_exponent_digits(exponent, &mut buffer);
+    } else if extra_exponent > 0 {
+        buffer.push('e');
+        write_exponent_digits(extra_exponent, &mut buffer);
     }
-    t[..i].parse().unwrap_or(0.0)
+
+    buffer.parse::<f64>().unwrap_or(0.0)
 }
 
 /// One bus of the proxy's layout.
@@ -1014,6 +1115,30 @@ mod tests {
         assert_eq!(plugin.get_state(|_, _| None), Vec::<u8>::new());
         // an answer that is not base64 decodes to no bytes
         assert_eq!(plugin.get_state(|_, _| Some(Message::new("state").with("state", "!!!!"))), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn text_values_follow_juce_read_double_value() {
+        // CharacterFunctions::readDoubleValue: nan / inf, leading zeros, a second point, exponents
+        assert_eq!(juce_float_value("0.5 dB"), 0.5);
+        assert_eq!(juce_float_value("  -12x"), -12.0);
+        assert_eq!(juce_float_value("00012"), 12.0);
+        assert_eq!(juce_float_value(".5"), 0.5);
+        assert_eq!(juce_float_value("5."), 5.0);
+        assert_eq!(juce_float_value("12.34.56"), 12.34);
+        assert_eq!(juce_float_value("1e+5"), 100000.0);
+        assert_eq!(juce_float_value("1e"), 1.0); // the C++ keeps 'e' + 000 in its buffer
+        assert_eq!(juce_float_value("1e+"), 1.0);
+        assert_eq!(juce_float_value("0x10"), 0.0);
+        assert_eq!(juce_float_value("x12"), 0.0);
+        assert!(juce_float_value("nan").is_nan());
+        assert!(juce_float_value("-NaN").is_nan());
+        assert_eq!(juce_float_value("inf"), f32::INFINITY);
+        assert_eq!(juce_float_value("-inf"), f32::NEG_INFINITY);
+        assert_eq!(juce_float_value("+Infinity"), f32::INFINITY);
+        assert_eq!(juce_float_value("1e999"), f32::INFINITY);
+        assert_eq!(juce_float_value("1e-999"), 0.0);
+        assert!(juce_float_value("-1e-999").is_sign_negative()); // -0.0
     }
 
     #[test]

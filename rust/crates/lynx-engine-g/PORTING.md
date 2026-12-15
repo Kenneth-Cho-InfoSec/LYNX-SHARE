@@ -14,6 +14,7 @@ extension.
 | `src/core/WarpTools.h` | `src/warp_tools.rs` |
 | `src/core/WarpView.h` | `src/warp_view.rs` |
 | `src/core/ClipWarp.h` | `src/clip_warp.rs` |
+| `src/core/ClipSample.h` | `src/clip_sample.rs` (the warp switch stays in `clip_warp.rs`) |
 | `src/core/AutoWarp.h/.cpp` | `src/auto_warp.rs` |
 | `src/core/TempoDetect.h/.cpp` (onset curve and tempo detect) | `src/tempo_detect.rs` |
 | `src/core/WaveAnalysis.h/.cpp` | `src/wave_analysis.rs` |
@@ -23,8 +24,8 @@ extension.
 | `src/core/GrossBeatLocator.h` (FL-colours locator, trail, style flag) | `src/gross_beat_locator.rs` |
 
 `WarpModes.h`'s `copyname::next` (from `core/CopyName.h`, not ported anywhere) is implemented locally in
-`warp_modes.rs`. `ClipWarp.h`'s `ClipSample` warp switch is kept as the two helpers it needs
-(`is_warped`, `set_warp`) in `clip_warp.rs`. `TempoDetect`'s `fitBeatsOf` is ported in `tempo_detect.rs` over
+`warp_modes.rs`. `ClipSample.h`'s warp switch is kept as the helpers it needs (`is_warped`, `warped_beats`,
+`set_warp`) in `clip_warp.rs`, re-exported by `clip_sample.rs` with the rest of the module. `TempoDetect`'s `fitBeatsOf` is ported in `tempo_detect.rs` over
 `lynx-engine`'s `SampleData` view (the same one `clip_warp.rs` uses), with the `clipops::fitBeats` law and
 `timePresetBeats` beside it until ClipOps carries them; a copy also lives in `lynx-ui-n`.
 
@@ -54,7 +55,7 @@ belongs in `lynx-formats` once that crate carries the fields (only `lynx-engine-
 `AlsImport175aTests.inc`, `Warp190ikTests.inc`, `WarpLive190gxTests.inc`, `LiveScr190drTests.inc`,
 `ClipEnv190giTests.inc` and `Als190ugTests.inc`.
 
-`cargo test -p lynx-engine-g`: 65 passed, 0 failed. (`Livefix190jdTests.inc`'s locator case is in
+`cargo test -p lynx-engine-g`: 79 passed, 0 failed. (`Livefix190jdTests.inc`'s locator case is in
 `src/gross_beat_locator.rs`; `Issue32Tests.inc`'s fit-to-tempo case is in `src/tempo_detect.rs`.)
 
 The Texture pitch readouts use a phasor recurrence instead of a trigonometric DFT per sample, so the grain test runs
@@ -73,5 +74,6 @@ about a minute in a debug build; it is one test, so the rest of the suite runs a
   preparation and player, point editing, envelope files, the point clipboard, parameter mapping, slot names and
   MIDI slot selection), as are the DSP `Engine`, the `Effect` wrapper (`make`, `slot_from_fl`) and the MIDI-pick
   bridge (`MidiPicks`, `params_for_picks`) in the same file, and `GrossBeatLocator` (`src/gross_beat_locator.rs`).
-  The `gb168` cases that need audio render were not ported; the state / editing / naming ones are in
-  `src/gross_beat.rs`'s tests.
+  The `gb168` audio cases `new_instance_has_factory_slots_that_sound` and
+  `running_effect_takes_an_edit` are in `src/gross_beat.rs`'s tests (`factory_slots_sound_as_the_cpp`,
+  `running_engine_takes_an_edit_in_place`); the state / editing / naming ones are there too.

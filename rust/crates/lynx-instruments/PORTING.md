@@ -93,9 +93,14 @@ moves the sound, Level 0 silences, longer decay rings longer, live
 automation), `EnvController162Tests.inc` (velocity input, LFO rate/wave,
 maps and modes, ADSR knobs, LYEC v1/v2 round-trip), `Sampler162Tests.inc`
 (transpose/fine-tune by measured frequency, zones, gain, channel filter /
-filter+pitch envelopes / LFOs / note Mod X-Y), plus synth
-pitch/bend, the spectral oscillator (configured harmonic, Nyquist band
-limiting, evolving-spectrum decay) and the generator dispatch.
+filter+pitch envelopes / LFOs / note Mod X-Y), the resampling-stretch read
+rate from `tests.cpp`'s `cut_groups_stretch_and_envelope_import`, the clip
+volume/pan envelope lane from `ClipEnv190giTests.inc`
+(`sampler_clip_envelope_ramps_gain_and_pan`), the clip stretch lane
+(`sampler_clip_stretch_lane`, `Instruments.cpp` round 167l), the shared
+ADSR's edges (`adsr_edge_cases`), plus synth pitch/bend, the spectral
+oscillator (configured harmonic, Nyquist band limiting, evolving-spectrum
+decay) and the generator dispatch.
 
 ## Remaining work
 
@@ -117,6 +122,10 @@ its transposition, not its speed) and `slideTo` are ported too, against
 `slide_notes_glide_without_retrigger`. The synth's own porta is deliberately
 *unquantized* (steps straight from the beat knob, `SynthInstrument::glide`),
 pinned against `tests.cpp`'s `synth_porta_glides_and_am_modulates`.
-Remaining: the sampler's FL native / FL-volume voices, clip lanes and the
-host's stepped slides, the synth's SIMD lanes (documented same samples),
-and the exotic engines above.
+Remaining: the sampler's FL native / FL-volume voices (they need the `flvp`
+articulators of `lynx-dsp-e`, so they stay a boundary) and the host's stepped
+slides, the synth's SIMD lanes (documented same samples), and the exotic
+engines above. The audio-clip volume/pan envelope lane (`setNextClipEnvelope` /
+`setClipEnvelopes`, 16-sample ramps) and the clip stretch lane
+(`setNextClipStretch`, the file read `stretch` times slower, compensated in
+keep-pitch mode) are ported in `src/sampler.rs`.

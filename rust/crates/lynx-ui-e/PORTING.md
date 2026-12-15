@@ -11,6 +11,7 @@ the tree widgets and the engine calls stay in the host.
 | `src/browser_tags.rs` | `src/core/BrowserTags.h` | `cleanTag`, `tagParent` / `tagLeaf`, `splitTags`, the `Store` (names + item → tag keys, `set` / `add` / `rename` / `remove` / `moved`, Any / All filtering with parent tags, text round trip), the `TagNode` tree, `completeQuery` (Tab completion), `#tag` query parsing and `nameHasWords`. Used by `BrowserTagsLive.inc` and `BrowserQol190qiParts.inc`. |
 | `src/browser_places.rs` | `src/core/BrowserPlaces.h` | FL 2026's six tabs (ids, order, names, root and filter rules) and Live's sidebar (`Group` / `Category` / `Entry`, the Library order, places, and the category → root / filter / plugin rules). `RootKind` and `ContentFilter` are reused from `lynx-ui-b::browser::view`. Used by `BrowserTagsLive.inc`. |
 | `src/browser_send.rs` | `src/core/BrowserSend.h` | "Send to selected channel or focused plugin" (`Item` / `Channel` / `Action`, `decide`) and FL's preview length (`Range`, `range`, `fadeSamples`, `fadeGain`). Used by `BrowserComponent.h`. |
+| `src/browser_preview.rs` | `src/ui/BrowserComponent.cpp` (`PreviewStrip::position` / `isPlaying`) | The preview strip's progress: the MIDI player's progress, "Preview in time" (clamped, negative = finished), FL's 5 seconds from a Shift+Click start or the whole file, and the `limit`. The engine's timing and the drawing stay in the host. |
 | `src/browser_double_click.rs` | `src/core/BrowserDoubleClick.h` | Whether a double click on an audio file adds a new channel: the `browser.doubleClickAdds` extra (off by default), always on in the Clip-launch layout. Pure `adds_on_double_click` plus the global switch. |
 | `src/midi_preview.rs` | `src/core/MidiPreview.h` | The MIDI preview schedule (notes → timed on / off events, cap, off-before-on order) and the `Player` (`advance` / `stop` / `done`). Used by `BrowserQol190qi.inc`. |
 | `src/browser_collections.rs` | `src/core/BrowserCollections.h` | The seven colour collections, their labels, item bit masks, number-key `toggle` / `label` / `clear`, the collection search, the settings text, the old starred file and moved paths; plus `BrowserComponent::collectionMatches` (the search results after the file test, tab filter, chosen types and hidden folders). Used by `BrowserComponent.h`. |
@@ -20,7 +21,7 @@ the tree widgets and the engine calls stay in the host.
 | `src/browser_tags_live.rs` | `src/ui/BrowserTagsLive.inc` (as data) | Tab-icon geometry per tab, the row star, `TagsButton` width/text/hint/states/actions, `TagsPanel` chip layout (wrap, tree order, Simple picked-first, empty note), mouse decisions and hints, `LiveSidebar` row tops / entry-at / selected / labels / icon names / mouse decisions / hints. |
 | `src/browser_qol.rs` | `src/ui/BrowserQol190qi.inc` + `BrowserQol190qiParts.inc` (as data) | `MidiPreviewPlayer` constants, BPM floor, progress and stop decisions, `is_midi_file`, `SearchGhost` text/placement, Tab acceptance, the completion suggestion (`suggestion_tags` / `search_suggestion` / `accept_suggestion`), `FileTypesPanel` toggle logic + layout + window title/id, and `userHides` (the type filter + hidden-folder names, with the root lookup). |
 | `src/browser_rows.rs` | `src/ui/BrowserComponent.cpp` (the anonymous namespace's row helpers) | The parts `lynx-ui-b::browser::component` does not port: `isAudio` / `isListed`, `lists` (the tab filter + chosen types, folders always), `iconFor`, the Current-project `Category` order / name / hint / icon, `rootColour`, and `readable` (the HSB change as ARGB). The JUCE `Icon` and `Colour` types stay in the host. |
-| `src/browser_tree.rs` | `src/ui/BrowserComponent.cpp` (`rowHint`, `nothingFoundText`, `generatorRowHint`, `rowName`, `select`'s picture rows, `openSelected`, `categoryRow` / `categoryOpen` / `openProjectSections`, `showMenu`'s item branch) | Row hints (the layout / setting switches come in as data), the empty-result text, the picture-line navigation, left / right on a folder, the Current-project section rows, and the item row menus as data. The tree, the engine and the menu callbacks stay in the host. |
+| `src/browser_tree.rs` | `src/ui/BrowserComponent.cpp` (`rowHint`, `nothingFoundText`, `generatorRowHint`, `rowName`, `projectMatches`, `select`'s picture rows, `openSelected`, `categoryRow` / `categoryOpen` / `openProjectSections`, `showMenu`'s item branch) | Row hints (the layout / setting switches come in as data), the empty-result text, the picture-line navigation, left / right on a folder, the PROJECT tab search (History skipped, `search::matches` on the label, listing order), the Current-project section rows, and the item row menus as data. The tree, the engine and the menu callbacks stay in the host. |
 | `src/browser_keys.rs` | `src/ui/BrowserComponent.cpp` (`step`, `findMatch`, `typeToJump`, `noteLocation` / `walkHistory`, `selectionKey` / `restoreSelection`, `FocusWatcher::mouseDown`, `runSearch`'s branch) | Up / Down (Shift skips folders), F3's wrapped search match, type-to-jump (on `lynx-platform::type_ahead`), the 64-place history, the selection kept across a rebuild, the click that leaves the search box, and the search route (similar, loops, tags, empty, project, collections, worker). |
 | `src/browser_drop.rs` | `src/ui/BrowserComponent.cpp` (the drag descriptions, `isBrowserDrag` / `draggedFile` / `draggedPattern` / `isGeneratorDrag` / `isEffectDrag` / `draggedGenerator` / `draggedEffect`, `isInterestedInFileDrag`, `rowAt` / `dropFolderRow`) | Drag payload parsing, the plugin drag state as data, the files the Browser takes, and the folder an outside file drop lands in. |
 | `src/key_follow.rs` | `src/core/KeyFollow.{h,cpp}` | `key_name`, `detect_key` (8192-point Hanning FFT, spectral peak chroma, Krumhansl–Kessler major/minor profile correlation), `loop_key_of`, `set_loop_key`, `set_follow`, `shift_of`, `asks_to_set_key`, `project_key_for`; re-exports `key_in_name` / `LoopKey` from `loop_keywords`. |
@@ -29,7 +30,7 @@ the tree widgets and the engine calls stay in the host.
 
 ## Tests
 
-`cargo test -p lynx-ui-e` runs 100 tests, all green:
+`cargo test -p lynx-ui-e` runs 105 tests, all green:
 
 - `browser190iz_*` and `picker190qi_search_tab_completion` / `picker190qi_tag_tree_and_batch`
   (`tests/Browser190izTests.inc`, `tests/Picker190qiTests.inc`)
@@ -45,10 +46,13 @@ the tree widgets and the engine calls stay in the host.
 - the row helpers: audio / listed files, `lists` (filter + chosen types, folders), row icons, the
   Current-project categories, the root colours and the readable-colour HSB change
   (`BrowserComponent.cpp`'s anonymous namespace)
+- the preview strip's progress: the MIDI player, "Preview in time", FL's 5 seconds from a
+  Shift+Click start, the whole file (`PreviewStrip::position` / `isPlaying`)
 - `browser190iz_*` for `collectionMatches`: a collection's search results still pass the file
   test, the tab filter, the chosen types and the hidden folders
 - the row hints, empty-result text, row names, picture-line / left-right navigation, project section
-  rows and item menus (`browser_tree`)
+  rows and item menus (`browser_tree`), and the PROJECT tab search (History skipped, query
+  matching, listing order)
 - `simple190ds_*` for `key_follow` (`tests/SimpleNext190dsTests.inc`)
 - `audiox190aq_*` for `preview_tempo` (`tests/AudioX190aqTests.inc`)
 

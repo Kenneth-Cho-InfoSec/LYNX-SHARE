@@ -22,3 +22,4 @@ pub mod pocket_reverb;
 pub mod pocket_super_saw;
 pub mod mixsuite;
 pub mod phaserfx;
+pub mod flm_fx;

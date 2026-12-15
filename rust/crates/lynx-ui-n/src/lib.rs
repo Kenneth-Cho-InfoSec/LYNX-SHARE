@@ -19,4 +19,5 @@ pub mod toolbar_edit;
 pub mod toolbar_gestures;
 pub mod toolbar_layout;
 pub mod toolbar_misc;
+pub mod toolbar_overflow;
 pub mod transport_edit;

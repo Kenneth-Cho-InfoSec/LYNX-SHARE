@@ -294,6 +294,141 @@ pub fn video_origin(selection_range: bool, has_loop: bool, loop_start_seconds: f
     if selection_range && has_loop { loop_start_seconds } else { 0.0 }
 }
 
+// --- the window's layout ------------------------------------------------------------------------------------------
+
+/// "Also save" and its format ticks in a column: the caption beside the ticks or on its own line, the ticks in one row
+/// or two (each tick needs its box and its name).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlsoLayout {
+    pub own_line: bool,
+    pub rows: i32,
+    /// The width the ticks take in a row beside the caption.
+    pub ticks: i32,
+}
+
+/// `ExportPanel::alsoLayout`: up to four formats keep the ticks' old 54 px each and put the caption beside them unless
+/// it is squeezed; more formats measure each tick from its name (the box and its gap) and wrap to two rows.
+/// `label_column` is `theme::label_column_width` for the caption, `format_name_widths` the offered formats' name widths.
+pub fn also_layout(width: i32, count: i32, label_column: i32, format_name_widths: &[i32]) -> AlsoLayout {
+    let mut l = AlsoLayout { rows: 1, ..Default::default() };
+    if count <= 4 {
+        l.ticks = count * 54;
+        l.own_line = label_column > (width - l.ticks) * 11 / 10; // a slight squeeze is fine
+        return l;
+    }
+    l.own_line = true;
+    let widest = format_name_widths.iter().take(count.max(0) as usize).copied().max().unwrap_or(0);
+    let each = widest + 24; // the tick box and its gap (the 54 px a tick always had for "FLAC")
+    l.rows = if each * count <= width { 1 } else { 2 };
+    l.ticks = width;
+    l
+}
+
+/// `ExportPanel::presetRowHeight`.
+pub const PRESET_ROW_HEIGHT: i32 = 26 + 14;
+/// `ExportPanel::namingHeight` (the file name row).
+pub const NAMING_HEIGHT: i32 = 6 + 26 + 2 + 18 + 4;
+/// The width the two columns are laid out in (`columnsHeight`'s `alsoLayout` call).
+pub const COLUMNS_WIDTH: i32 = (620 - 32 - 24) / 2;
+
+/// The mix column's height: its rows, plus the realtime row when it is shown (`ExportPanel::mixHeight`).
+pub fn mix_height(realtime_visible: bool) -> i32 {
+    26 + 4 + 4 * 24 + 3 * 2 + if realtime_visible { 26 } else { 0 }
+}
+
+/// The taller of the two columns, as `resized()` lays them out (`ExportPanel::columnsHeight`).
+pub fn columns_height(sections_visible: bool, song_sections_visible: bool, has_only_tracks: bool, also: &AlsoLayout) -> i32 {
+    const ROW_HEIGHT: i32 = 26;
+    const GAP: i32 = 7;
+    let left = 26 + 8 + 5 * (ROW_HEIGHT + GAP) + 22
+        + if sections_visible { 24 } else { 0 }
+        + if song_sections_visible { 24 } else { 0 }
+        + if has_only_tracks { 0 } else { GAP + ROW_HEIGHT + GAP };
+    let right = 26 + 8 + 28 + 4
+        + if also.own_line { 18 } else { 0 }
+        + also.rows * 22
+        + (also.rows - 1) * 2
+        + GAP
+        + 5 * (ROW_HEIGHT + GAP);
+    left.max(right)
+}
+
+/// The window's wanted height (`ExportPanel::wantedHeight`).
+pub fn wanted_height(
+    additions: bool,
+    naming: bool,
+    realtime_visible: bool,
+    sections_visible: bool,
+    song_sections_visible: bool,
+    has_only_tracks: bool,
+    also: &AlsoLayout,
+) -> i32 {
+    12 + if additions { PRESET_ROW_HEIGHT } else { 0 }
+        + columns_height(sections_visible, song_sections_visible, has_only_tracks, also)
+        + 6
+        + if naming { NAMING_HEIGHT } else { 0 }
+        + mix_height(realtime_visible)
+        + 8
+        + 32
+        + 12
+}
+
+// --- the progress and done texts ----------------------------------------------------------------------------------
+
+/// `ExportThread`'s window title: a realtime render says so.
+pub fn export_thread_title(realtime: bool) -> &'static str {
+    if realtime { "Exporting in real time..." } else { "Exporting audio..." }
+}
+
+/// `StemsThread`'s window title: sections when the song exports sections and no stems are asked.
+pub fn stems_window_title(sectioned: bool, stems_none: bool) -> &'static str {
+    if sectioned && stems_none { "Exporting sections..." } else { "Exporting stems..." }
+}
+
+/// `StemsThread::threadComplete`'s title.
+pub fn stems_done_title(sectioned: bool) -> &'static str {
+    if sectioned { "Sections exported" } else { "Stems exported" }
+}
+
+/// "<n> file(s) in <folder>", as the stems' done box, hint and alert say it.
+pub fn files_done_text(files: i32, folder: &str, tr: impl Fn(&str, &[&str]) -> String) -> String {
+    let files = files.to_string();
+    tr("{0} file(s) in {1}", &[&files, folder])
+}
+
+fn peak_line(decibels: f32, tr: &dyn Fn(&str, &[&str]) -> String) -> String {
+    tr("Peak: {0} dBFS", &[&format!("{decibels:.1}")])
+}
+
+/// The peak line of a done export, one decimal.
+pub fn peak_text(decibels: f32, tr: impl Fn(&str, &[&str]) -> String) -> String {
+    peak_line(decibels, &tr)
+}
+
+/// The done box's text: the file's path, the peak, the info line and the notice after a blank line.
+pub fn done_box_text(path: &str, decibels: f32, info: &str, notice: &str, tr: impl Fn(&str, &[&str]) -> String) -> String {
+    let mut text = format!("{path}\n\n{}", peak_line(decibels, &tr));
+    if !info.is_empty() {
+        text.push('\n');
+        text.push_str(info);
+    }
+    if !notice.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(notice);
+    }
+    text
+}
+
+/// The hint bar's line: "Export complete: <path>", then the info after two spaces.
+pub fn done_hint_text(path: &str, info: &str, tr: impl Fn(&str, &[&str]) -> String) -> String {
+    let mut text = format!("{}: {path}", tr("Export complete", &[]));
+    if !info.is_empty() {
+        text.push_str("  ");
+        text.push_str(info);
+    }
+    text
+}
+
 // --- the window's controls ----------------------------------------------------------------------------------------
 
 /// The panel's state, as data: what the refresh reads to show or enable its controls.
@@ -538,6 +673,14 @@ impl PresetState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tr(template: &str, args: &[&str]) -> String {
+        let mut out = template.to_string();
+        for (i, a) in args.iter().enumerate() {
+            out = out.replace(&format!("{{{i}}}"), a);
+        }
+        out
+    }
 
     #[test]
     fn formats_offered() {
@@ -800,5 +943,74 @@ mod tests {
             Some(PathBuf::from("/exports/My Song.wav"))
         );
         assert_eq!(same_as_last_target(&last, "My Song", |_| false), None);
+    }
+
+    // ExportDialog.cpp `alsoLayout` (the "Also save" ticks)
+    #[test]
+    fn also_save_ticks_wrap_by_width() {
+        // four formats: 54 px each, the caption beside them unless it would be squeezed
+        let l = also_layout(282, 4, 100, &[30, 30, 30, 30]);
+        assert_eq!(l, AlsoLayout { own_line: true, rows: 1, ticks: 216 }); // (282 - 216) * 11/10 = 72 < 100
+        assert!(!also_layout(400, 4, 100, &[30, 30, 30, 30]).own_line); // (400 - 216) * 11/10 = 202 > 100
+        // more formats: the caption on its own line; each tick is its name + 24
+        let widths = [24, 30, 32, 34, 32, 36]; // WAV, MP3, OGG, FLAC, AIFF, M4A
+        let l = also_layout(400, 6, 100, &widths);
+        assert!(l.own_line);
+        assert_eq!((l.rows, l.ticks), (1, 400)); // (36 + 24) * 6 = 360 <= 400
+        let l = also_layout(300, 6, 100, &widths);
+        assert_eq!((l.rows, l.ticks), (2, 300)); // 360 > 300
+        // nothing offered: no ticks, the caption fits
+        assert_eq!(also_layout(200, 0, 100, &[]), AlsoLayout { own_line: false, rows: 1, ticks: 0 });
+    }
+
+    // ExportDialog.cpp `mixHeight`, `columnsHeight` and `wantedHeight`
+    #[test]
+    fn the_window_height_adds_its_rows() {
+        assert_eq!(mix_height(false), 132);
+        assert_eq!(mix_height(true), 158); // the realtime row
+
+        let beside = also_layout(COLUMNS_WIDTH, 4, 50, &[]); // the caption beside the ticks
+        let own = also_layout(COLUMNS_WIDTH, 4, 100, &[]); // on its own line
+        assert!(!beside.own_line && own.own_line);
+
+        // the right column is the taller one here
+        assert_eq!(columns_height(false, false, false, &own), 278);
+        // the left column grows with the sections rows and the tracks row
+        assert_eq!(columns_height(true, true, false, &own), 309);
+        assert_eq!(columns_height(false, false, false, &beside), 261);
+        assert_eq!(columns_height(true, true, true, &beside), 269);
+
+        assert_eq!(wanted_height(false, false, false, false, false, false, &own), 480);
+        // every optional row: presets (+40), the file name (+56), realtime (+26)
+        assert_eq!(wanted_height(true, true, true, false, false, false, &own), 602);
+        assert_eq!(PRESET_ROW_HEIGHT, 40);
+        assert_eq!(NAMING_HEIGHT, 56);
+    }
+
+    // ExportDialog.cpp `ExportThread` and `StemsThread`: their titles and done texts
+    #[test]
+    fn the_progress_and_done_texts() {
+        assert_eq!(export_thread_title(false), "Exporting audio...");
+        assert_eq!(export_thread_title(true), "Exporting in real time...");
+
+        assert_eq!(stems_window_title(true, true), "Exporting sections...");
+        assert_eq!(stems_window_title(true, false), "Exporting stems..."); // stems were asked
+        assert_eq!(stems_window_title(false, true), "Exporting stems...");
+        assert_eq!(stems_done_title(true), "Sections exported");
+        assert_eq!(stems_done_title(false), "Stems exported");
+
+        assert_eq!(files_done_text(3, "/x", tr), "3 file(s) in /x");
+        assert_eq!(files_done_text(0, "/x", tr), "0 file(s) in /x");
+
+        assert_eq!(peak_text(-6.02, tr), "Peak: -6.0 dBFS");
+        assert_eq!(peak_text(0.0, tr), "Peak: 0.0 dBFS");
+
+        assert_eq!(done_box_text("a.wav", 0.0, "", "", tr), "a.wav\n\nPeak: 0.0 dBFS");
+        assert_eq!(done_box_text("a.wav", 0.0, "info", "", tr), "a.wav\n\nPeak: 0.0 dBFS\ninfo");
+        assert_eq!(done_box_text("a.wav", 0.0, "info", "notice", tr), "a.wav\n\nPeak: 0.0 dBFS\ninfo\n\nnotice");
+        assert_eq!(done_box_text("a.wav", 0.0, "", "notice", tr), "a.wav\n\nPeak: 0.0 dBFS\n\nnotice");
+
+        assert_eq!(done_hint_text("a.wav", "", tr), "Export complete: a.wav");
+        assert_eq!(done_hint_text("a.wav", "info", tr), "Export complete: a.wav  info");
     }
 }

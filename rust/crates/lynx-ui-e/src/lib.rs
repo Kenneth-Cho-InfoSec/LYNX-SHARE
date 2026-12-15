@@ -8,6 +8,7 @@ pub mod browser_double_click;
 pub mod browser_drop;
 pub mod browser_keys;
 pub mod browser_places;
+pub mod browser_preview;
 pub mod browser_qol;
 pub mod browser_rows;
 pub mod browser_scope;

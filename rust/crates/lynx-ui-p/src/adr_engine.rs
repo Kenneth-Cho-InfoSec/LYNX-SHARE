@@ -225,6 +225,9 @@ pub struct CollectPlan {
 // plays, each clip gets a take number and name, and the cue turns Recorded. `next_uid` numbers
 // clips whose uid is still 0.
 pub fn collect_plan(song: &Song, cue: &AdrCue, fresh: &[usize], mut next_uid: u64) -> CollectPlan {
+    if fresh.is_empty() {
+        return CollectPlan::default(); // (the C++ returns before touching the cue)
+    }
     let muted_takes = cue.takes.iter().map(|t| t.clip).collect();
     let mut planned = cue.clone();
     let mut takes = Vec::new();
@@ -513,6 +516,8 @@ mod tests {
         beep_clips: Vec<(i32, i32, i64, i64)>,
         channels: BTreeMap<i32, String>,
         next_uid: u64,
+        claim_insert: i32,
+        no_beep_file: bool,
     }
 
     impl FakeEngine {
@@ -521,6 +526,7 @@ mod tests {
                 cue: Some(AdrCue { id: "A".into(), r#in: 1.0, out: 3.0, ..Default::default() }),
                 settings: AdrSettings::default(),
                 inserts: [(1, "guide".to_string()), (2, "mic".to_string()), (3, "free".to_string())].into(),
+                claim_insert: 3,
                 ..Default::default()
             }
         }
@@ -610,9 +616,12 @@ mod tests {
             self.calls.push(format!("route {insert} {output}"));
         }
         fn claim_free_insert(&mut self) -> i32 {
-            3
+            self.claim_insert
         }
         fn beep_file(&mut self, frequency: f64) -> Option<String> {
+            if self.no_beep_file {
+                return None;
+            }
             Some(format!("/cache/beep-{frequency}.wav"))
         }
         fn add_beep_channel(&mut self, path: &str, mixer: i32, headphone: i32) -> i32 {
@@ -851,5 +860,126 @@ mod tests {
         let plan = collect_plan(&song, &recorded, &[99], 0);
         assert!(!plan.recorded);
         assert!(plan.takes.is_empty());
+
+        // no fresh clips: nothing is touched (the C++ returns before the edit)
+        let plan = collect_plan(&song, &cue, &[], 0);
+        assert!(plan.muted_takes.is_empty());
+        assert!(plan.takes.is_empty());
+        assert!(!plan.recorded);
+    }
+
+    #[test]
+    fn a_record_cycle_restores_the_loop_and_disarms_its_insert() {
+        let mut host = FakeEngine::with_cue();
+        host.settings.record_insert = 2;
+        host.settings.guide_insert = 1;
+        host.settings.headphone_output = 0;
+        let mut cycle = EngineCycle::new();
+        let _ = cycle.begin(Mode::Record, &mut host);
+        assert!(host.armed.contains(&2));
+        let plan = cycle.finish(&mut host);
+        assert!(plan.stop_recording);
+        assert_eq!(plan.disarm_insert, 2);
+        assert!(!host.armed.contains(&2));
+        // the saved loop and mode are put back, and both inserts (guide, beeps) are restored
+        assert!(host.calls.iter().any(|c| c.starts_with("loop (0, 0)")));
+        assert!(host.calls.contains(&"restore 1 10".to_string()));
+        assert!(host.calls.contains(&"restore 3 30".to_string()));
+    }
+
+    #[test]
+    fn no_beep_wav_means_no_beep_channel_or_clips() {
+        let mut host = FakeEngine::with_cue();
+        host.no_beep_file = true;
+        host.settings.guide_insert = 1;
+        host.settings.record_insert = 2;
+        host.settings.headphone_output = 0;
+        let mut cycle = EngineCycle::new();
+        let _ = cycle.begin(Mode::Rehearse, &mut host);
+        assert!(host.beep_clips.is_empty());
+        assert!(!host.calls.iter().any(|c| c.starts_with("beep channel")));
+        // the guide is still routed
+        assert!(host.calls.contains(&"route 1 0".to_string()));
+    }
+
+    #[test]
+    fn a_free_insert_that_does_not_exist_is_not_routed() {
+        let mut host = FakeEngine::with_cue();
+        host.claim_insert = 9;
+        host.settings.guide_insert = 1;
+        host.settings.record_insert = 2;
+        host.settings.headphone_output = 0;
+        let mut cycle = EngineCycle::new();
+        let _ = cycle.begin(Mode::Rehearse, &mut host);
+        // the beeps are still made, on the channel, but there is no insert to save or route
+        assert_eq!(host.beep_clips.len(), 1);
+        assert!(!host.calls.iter().any(|c| c.starts_with("save 9") || c.starts_with("route 9")));
+    }
+
+    #[test]
+    fn record_arms_the_chosen_insert_even_when_another_is_armed() {
+        let mut host = FakeEngine::with_cue();
+        host.settings.record_insert = 2;
+        host.armed = vec![1];
+        let mut cycle = EngineCycle::new();
+        match cycle.begin(Mode::Record, &mut host) {
+            StartOutcome::Record { arm_insert, .. } => assert_eq!(arm_insert, 2),
+            other => panic!("{other:?}"),
+        }
+        assert!(host.armed.contains(&2));
+        assert!(host.calls.contains(&"arm 2 true".to_string()));
+    }
+
+    #[test]
+    fn the_beep_wav_is_written_once_per_frequency() {
+        use lynx_core::adr::AdrSession;
+        use lynx_core::song::Song;
+        let dir = std::env::temp_dir().join(format!("lynx-ui-p-beepfile-{}", std::process::id()));
+        let mut host = SongEngine::new(Song::make_default(), AdrSession::default(), dir.clone());
+        // the file name has the rounded frequency
+        let p1 = host.beep_file(1000.4).unwrap();
+        assert!(p1.ends_with("beep-1000.wav"));
+        // the same frequency again: one file, listed once
+        assert_eq!(host.beep_file(1000.0).unwrap(), p1);
+        assert_eq!(host.beep_files().len(), 1);
+        let wav = std::fs::read(&p1).unwrap();
+        assert_eq!(crate::adr_align::read_wav_24bit_mono(&wav).unwrap().len(), 1920);
+        // an existing file is kept as it is
+        std::fs::write(&p1, b"keep").unwrap();
+        assert_eq!(host.beep_file(1000.0).unwrap(), p1);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"keep");
+        // another frequency: another file
+        let p2 = host.beep_file(500.0).unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(host.beep_files().len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_play_seek_takes_off_the_pre_roll_and_no_cue_is_zero() {
+        use lynx_core::adr::AdrSession;
+        use lynx_core::song::video::videotrack;
+        use lynx_core::song::Song;
+        let mut song = Song::make_default();
+        song.bpm = 120.0;
+        let mut adr = AdrSession::default();
+        adr.cues = vec![AdrCue { id: "A".into(), r#in: 5.0, out: 7.0, ..Default::default() }];
+        adr.current = 0;
+        adr.settings.pre_roll = 2.0;
+        let host = SongEngine::new(song.clone(), adr, std::env::temp_dir());
+        assert_eq!(host.in_ticks(), videotrack::ticks_for_seconds(&song, 5.0).round() as i64);
+        assert_eq!(host.out_ticks(), videotrack::ticks_for_seconds(&song, 7.0).round() as i64);
+        assert_eq!(host.play_seek_ticks(), videotrack::ticks_for_seconds(&song, 3.0).round() as i64);
+        // the pre-roll never seeks before the song
+        let mut early = AdrSession::default();
+        early.cues = vec![AdrCue { id: "A".into(), r#in: 0.5, out: 2.0, ..Default::default() }];
+        early.current = 0;
+        early.settings.pre_roll = 2.0;
+        assert_eq!(SongEngine::new(song, early, std::env::temp_dir()).play_seek_ticks(), 0);
+        // no current cue: all zero
+        let mut none = AdrSession::default();
+        none.current = 3;
+        let host = SongEngine::new(Song::make_default(), none, std::env::temp_dir());
+        assert_eq!((host.in_ticks(), host.out_ticks(), host.play_seek_ticks()), (0, 0, 0));
     }
 }

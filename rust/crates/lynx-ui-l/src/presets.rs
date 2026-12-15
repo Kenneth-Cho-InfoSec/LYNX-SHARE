@@ -197,6 +197,86 @@ pub fn position_text(index: i32, count: i32) -> String {
     format!("{} / {}", index + 1, count)
 }
 
+/// An item of the preset bar's menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetMenuItem {
+    Header(String),
+    /// A factory program; `ticked` when it is current.
+    Program { name: String, ticked: bool },
+    /// Over 32 programs: the programs go into a submenu with this count.
+    ProgramsSubmenu { count: i32 },
+    /// A user preset file; `ticked` when it is current.
+    User { name: String, ticked: bool },
+    Separator,
+    Save,
+    Load,
+    Export,
+    /// The current file is inside the presets folder: delete it (its name).
+    Delete(String),
+    ShowFolder,
+    /// An instrument only: play a note when a preset loads.
+    Audition { ticked: bool },
+    Randomize,
+    Hybridize { ticked: bool },
+}
+
+/// The preset bar's menu (`PresetBar::presetsMenu`): the plugin's programs (a submenu over 32),
+/// the user presets, the file actions, the audition (instruments) and Randomize / Hybridize.
+pub fn preset_menu(
+    entries: &[Entry],
+    current_program: i32,
+    current_file: Option<&str>,
+    current_file_in_root: bool,
+    is_instrument: bool,
+    audition_on_load: bool,
+    hybridize: bool,
+) -> Vec<PresetMenuItem> {
+    let mut menu = Vec::new();
+    let factory = entries.iter().filter(|e| e.program >= 0).count() as i32;
+    if factory > 0 {
+        if factory <= 32 {
+            menu.push(PresetMenuItem::Header("Plugin presets".to_owned()));
+            for e in entries.iter().filter(|e| e.program >= 0) {
+                menu.push(PresetMenuItem::Program {
+                    name: e.name.clone(),
+                    ticked: current_file.is_none() && e.program == current_program,
+                });
+            }
+        } else {
+            menu.push(PresetMenuItem::ProgramsSubmenu { count: factory });
+        }
+    }
+    let mut users = false;
+    for e in entries.iter().filter(|e| e.program < 0) {
+        if !users {
+            menu.push(PresetMenuItem::Header("Your presets".to_owned()));
+            users = true;
+        }
+        menu.push(PresetMenuItem::User {
+            name: e.name.clone(),
+            ticked: e.file.as_deref() == current_file,
+        });
+    }
+    menu.push(PresetMenuItem::Separator);
+    menu.push(PresetMenuItem::Save);
+    menu.push(PresetMenuItem::Load);
+    menu.push(PresetMenuItem::Export);
+    if let Some(file) = current_file {
+        if current_file_in_root {
+            menu.push(PresetMenuItem::Delete(stem(file).to_owned()));
+        }
+    }
+    menu.push(PresetMenuItem::ShowFolder);
+    if is_instrument {
+        menu.push(PresetMenuItem::Separator);
+        menu.push(PresetMenuItem::Audition { ticked: audition_on_load });
+    }
+    menu.push(PresetMenuItem::Separator);
+    menu.push(PresetMenuItem::Randomize);
+    menu.push(PresetMenuItem::Hybridize { ticked: hybridize });
+    menu
+}
+
 /// Natural, case-insensitive comparison (FL's order): see [`crate::preset_cycle::compare_natural`].
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     crate::preset_cycle::compare_natural(a, b).cmp(&0)
@@ -320,5 +400,45 @@ mod tests {
         assert_eq!(step_index(0, 1, 0), -1);
         assert_eq!(step_index(9, 1, 4), 0);
         assert_eq!(position_text(0, 4), "1 / 4");
+    }
+
+    /// Derived from `PresetBar::presetsMenu` in `src/ui/PluginPresetMenu.cpp`.
+    #[test]
+    fn preset_menu_lists_programs_users_and_file_actions() {
+        let list = entries(
+            &["Init".to_owned(), "Pad".to_owned()],
+            &["/root/User.lynxpreset".to_owned(), "/root/Bass.fxp".to_owned()],
+        );
+        let menu = preset_menu(&list, 0, None, false, true, true, false);
+        assert_eq!(menu[0], PresetMenuItem::Header("Plugin presets".to_owned()));
+        assert_eq!(menu[1], PresetMenuItem::Program { name: "Init".to_owned(), ticked: true });
+        assert_eq!(menu[2], PresetMenuItem::Program { name: "Pad".to_owned(), ticked: false });
+        assert_eq!(menu[3], PresetMenuItem::Header("Your presets".to_owned())); // once
+        assert_eq!(menu[4], PresetMenuItem::User { name: "User".to_owned(), ticked: false });
+        assert_eq!(menu[5], PresetMenuItem::User { name: "Bass".to_owned(), ticked: false });
+        assert!(menu.contains(&PresetMenuItem::Audition { ticked: true }));
+        assert!(menu.contains(&PresetMenuItem::Hybridize { ticked: false }));
+        assert!(!menu.iter().any(|i| matches!(i, PresetMenuItem::Delete(_))));
+
+        // a current file inside the presets folder can be deleted; an effect has no audition
+        let menu = preset_menu(&list, 0, Some("/root/User.lynxpreset"), true, false, true, true);
+        assert!(menu.contains(&PresetMenuItem::Delete("User".to_owned())));
+        assert!(!menu.iter().any(|i| matches!(i, PresetMenuItem::Audition { .. })));
+        assert!(menu.contains(&PresetMenuItem::Hybridize { ticked: true }));
+        // a file loaded from elsewhere is never deleted
+        let menu = preset_menu(&list, 0, Some("/elsewhere/User.lynxpreset"), false, false, false, false);
+        assert!(!menu.iter().any(|i| matches!(i, PresetMenuItem::Delete(_))));
+
+        // over 32 programs: only the submenu
+        let many: Vec<Entry> = (0..33)
+            .map(|i| Entry { program: i, file: None, name: format!("P{i}") })
+            .collect();
+        let menu = preset_menu(&many, 0, None, false, false, false, false);
+        assert_eq!(menu[0], PresetMenuItem::ProgramsSubmenu { count: 33 });
+        assert!(!menu.iter().any(|i| matches!(i, PresetMenuItem::Program { .. })));
+        // no programs and no users: the file actions still make a menu
+        let menu = preset_menu(&[], -1, None, false, false, false, false);
+        assert_eq!(menu[0], PresetMenuItem::Separator);
+        assert!(menu.contains(&PresetMenuItem::Save));
     }
 }

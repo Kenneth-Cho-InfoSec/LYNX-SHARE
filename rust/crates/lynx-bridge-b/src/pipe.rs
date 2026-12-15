@@ -873,6 +873,72 @@ mod tests {
         assert_eq!(decoder.next_message(), Err(FrameError::BadMagic(0x1234_5678)));
     }
 
+    #[test]
+    fn an_empty_frame_alone_is_consumed_and_the_decoder_waits() {
+        // JUCE's readNextMessage loops until it has a non-empty message: an empty frame is eaten
+        // and the decoder waits for more, instead of reporting it or stalling on it.
+        let mut decoder = FrameDecoder::default();
+        decoder.push(&encode_frame(b"").unwrap());
+        assert_eq!(decoder.next_message(), Ok(None));
+        assert_eq!(decoder.buffered(), 0);
+        decoder.push(&encode_frame(b"").unwrap());
+        decoder.push(&encode_frame(b"x").unwrap());
+        assert_eq!(decoder.next_message(), Ok(Some(b"x".to_vec())));
+    }
+
+    #[test]
+    fn a_payload_is_delivered_verbatim_without_marker_scanning() {
+        // the payload may contain the magic, a NUL, or bytes that look like a header: the size in
+        // the header alone delimits it, as JUCE never scans the payload.
+        let payload: Vec<u8> = [
+            MESSAGE_MAGIC.to_le_bytes().to_vec(),
+            vec![0, 0, 0],
+            2u32.to_le_bytes().to_vec(),
+            b"tail".to_vec(),
+        ]
+        .concat();
+        let mut decoder = FrameDecoder::default();
+        decoder.push(&encode_frame(&payload).unwrap());
+        decoder.push(&encode_frame(b"next").unwrap());
+        assert_eq!(decoder.next_message(), Ok(Some(payload)));
+        assert_eq!(decoder.next_message(), Ok(Some(b"next".to_vec())));
+    }
+
+    #[test]
+    fn the_size_boundary_and_the_error_order() {
+        // exactly MAX_MESSAGE is a legal frame: the decoder waits for its payload, not refuses
+        let mut decoder = FrameDecoder::default();
+        decoder.push(&MESSAGE_MAGIC.to_le_bytes());
+        decoder.push(&(MAX_MESSAGE as u32).to_le_bytes());
+        assert_eq!(decoder.next_message(), Ok(None));
+        assert_eq!(decoder.buffered(), HEADER_BYTES);
+        // the magic is checked before the size (JUCE reads the magic first)
+        let mut bad = FrameDecoder::default();
+        bad.push(&0xdead_beefu32.to_le_bytes());
+        bad.push(&u32::MAX.to_le_bytes());
+        assert_eq!(bad.next_message(), Err(FrameError::BadMagic(0xdead_beef)));
+        // seven bytes are not a header
+        let mut short = FrameDecoder::default();
+        short.push(&[0u8; 7]);
+        assert_eq!(short.next_message(), Ok(None));
+        // and the top u32 is oversized
+        let mut huge = FrameDecoder::default();
+        huge.push(&MESSAGE_MAGIC.to_le_bytes());
+        huge.push(&u32::MAX.to_le_bytes());
+        assert_eq!(huge.next_message(), Err(FrameError::Oversized(u32::MAX)));
+    }
+
+    #[test]
+    fn a_blocking_receive_waits_for_a_late_message() {
+        let (mut a, mut b) = PipeChannel::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(a.send_message(b"late"));
+        });
+        assert_eq!(b.receive(), Some(b"late".to_vec()));
+        writer.join().unwrap();
+    }
+
     fn unique_pipe_name() -> String {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);

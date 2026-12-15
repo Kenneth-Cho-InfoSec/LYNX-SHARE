@@ -8,11 +8,16 @@ use std::collections::BTreeMap;
 
 use lynx_core::song::automation::AutomationTargetKind;
 use lynx_core::song::channel::{ChannelDef, InstrumentKind};
+use lynx_core::song::clip::{Clip, ClipKind};
+use lynx_core::song::meter::{Meter, PPQ};
 use lynx_core::song::mixer::{
     EffectKind, EffectSlot, PatchNode, PatcherDoc, RackChain, RackDoc, RackKind, RackMapping, RackSend,
     RackTarget, RackVariation, MAX_EFFECT_PARAMS, MAX_EFFECT_SLOTS, RACK_MACRO_COUNT,
 };
 use lynx_core::song::mixerops;
+use lynx_core::song::note::Note;
+use lynx_core::song::noteedit::insert_track;
+use lynx_core::song::pattern::Pattern;
 use lynx_core::song::song::Song;
 use lynx_core::song::values::{
     PatchParam, PatchWire, PatchWireKind, PatchZone, RackZone, SurfaceControl, SurfaceControlKind,
@@ -2103,6 +2108,144 @@ pub fn slice_to_drum_rack(
     channel
 }
 
+/// The starts that fall in the played part `[from, to)`: sorted, duplicates dropped, `from` first.
+pub fn slices_in_region(starts: &[f32], from: f32, to: f32) -> Vec<f32> {
+    let from = from.clamp(0.0, 1.0);
+    let to = to.clamp(from, 1.0);
+    let mut sorted: Vec<f32> = starts.iter().copied().filter(|&x| x > from && x < to).collect();
+    sorted.sort_by(f32::total_cmp);
+    let mut out = vec![from];
+    for x in sorted {
+        if x - out[out.len() - 1] > 1.0e-6 {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// A start every `seconds_per_slice` from `from` to `to` of a `file_seconds` file; one slice when either is unknown.
+pub fn grid_slices(file_seconds: f64, from: f32, to: f32, seconds_per_slice: f64) -> Vec<f32> {
+    let from = from.clamp(0.0, 1.0);
+    let to = to.clamp(from, 1.0);
+    let mut out = vec![from];
+    if !(file_seconds > 0.0) || !(seconds_per_slice > 0.0) {
+        return out;
+    }
+    let step = seconds_per_slice / file_seconds;
+    let count = ((to as f64 - from as f64) / step - 1.0e-6).ceil() as i32;
+    for i in 1..count {
+        if out.len() >= DRUM_PAD_COUNT as usize {
+            break;
+        }
+        out.push((from as f64 + step * i as f64) as f32);
+    }
+    out
+}
+
+/// The notes that replay the slices where they were: slice i on C1 + i, from its start to the next one's.
+pub fn slice_notes(starts: &[f32], end: f32, tick_of: impl Fn(f32) -> f64, channel: i32) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let count = starts.len().min(MAX_SLICE_PADS as usize);
+    for i in 0..count {
+        let a = tick_of(starts[i]);
+        let b = tick_of(if i + 1 < starts.len() { starts[i + 1] } else { end });
+        if b <= 0.0 || b <= a {
+            continue;
+        }
+        let mut n = Note::default();
+        n.start = a.max(0.0).round() as i64;
+        n.length = (b.round() as i64 - n.start).max(1);
+        n.key = DRUM_FIRST_PAD + i as i32;
+        n.channel = channel;
+        notes.push(n);
+    }
+    notes
+}
+
+/// Slice to New MIDI Track as LYNX lays it out: a new channel, pattern and clip under the audio clip.
+pub fn add_slice_track(
+    song: &mut Song,
+    clip_index: i32,
+    mut drum_rack: ChannelDef,
+    notes: Vec<Note>,
+    pattern_name: &str,
+) -> i32 {
+    if clip_index < 0 || clip_index as usize >= song.playlist.size() || notes.is_empty() {
+        return -1;
+    }
+    let source = song.playlist[clip_index as usize].clone();
+    if source.kind != ClipKind::Audio {
+        return -1;
+    }
+    let channel = song.channels.size() as i32;
+    drum_rack.mixer_track = song.claim_free_insert();
+    song.channels.push(drum_rack);
+    let mut pattern = Pattern { name: pattern_name.to_owned(), ..Pattern::default() };
+    let mut notes = notes;
+    for n in &mut notes {
+        n.channel = channel;
+    }
+    pattern.notes = notes.into();
+    pattern.sort_notes();
+    song.patterns.push(pattern);
+    let track = source.track + 1;
+    insert_track(song, track);
+    if track < song.playlist_tracks.len() as i32 {
+        song.playlist_tracks[track as usize].name = pattern_name.to_owned();
+    }
+    let mut clip = Clip::default();
+    clip.kind = ClipKind::Pattern;
+    clip.pattern = song.patterns.len() as i32 - 1;
+    clip.track = track;
+    clip.start = source.start;
+    clip.length = source.length;
+    song.playlist.push(clip);
+    channel
+}
+
+/// Live's "Create one slice per" choices, in the dialog's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlicePer {
+    WarpMarker,
+    Transient,
+    Bar,
+    Half,
+    Quarter,
+    Eighth,
+    Sixteenth,
+    ThirtySecond,
+}
+
+/// How many choices `SlicePer` has (`rack::slicePerCount`).
+pub const SLICE_PER_COUNT: i32 = 8;
+
+/// The English name of a choice (the UI translates it).
+pub fn slice_per_name(per: SlicePer) -> &'static str {
+    match per {
+        SlicePer::WarpMarker => "Warp Marker",
+        SlicePer::Transient => "Transient",
+        SlicePer::Bar => "Bar",
+        SlicePer::Half => "1/2 Note",
+        SlicePer::Quarter => "1/4 Note",
+        SlicePer::Eighth => "1/8 Note",
+        SlicePer::Sixteenth => "1/16 Note",
+        SlicePer::ThirtySecond => "1/32 Note",
+    }
+}
+
+/// The quarter notes one slice spans for a bar / note division; 0 for warp markers and transients.
+pub fn slice_per_beats(per: SlicePer, meter: Meter) -> f64 {
+    match per {
+        SlicePer::Bar => meter.bar() as f64 / PPQ as f64,
+        SlicePer::Half => 2.0,
+        SlicePer::Quarter => 1.0,
+        SlicePer::Eighth => 0.5,
+        SlicePer::Sixteenth => 0.25,
+        SlicePer::ThirtySecond => 0.125,
+        SlicePer::WarpMarker | SlicePer::Transient => 0.0,
+    }
+}
+
 /// Trades two pads' Receive notes (also onto an empty pad). Recompiles when one moved.
 pub fn swap_pads(doc: &mut PatcherDoc, from_key: i32, to_key: i32) -> bool {
     if doc.rack.is_empty()
@@ -2237,7 +2380,7 @@ pub fn remove_return(doc: &mut PatcherDoc, k: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lynx_core::song::mixer::{EffectKind, PatchNode, RackVariation};
+    use lynx_core::song::mixer::{EffectKind, MixerTrack, PatchNode, RackVariation};
     use lynx_core::song::values::{PatchZone, RackZone};
 
     fn approx(a: f32, b: f32, tol: f32) -> bool {
@@ -3066,5 +3209,104 @@ mod tests {
         assert_eq!(r.chains.len() as i32, MAX_SLICE_PADS);
         assert_eq!(MAX_SLICE_PADS, 92);
         assert_eq!(r.chains.last().unwrap().receive, 127);
+    }
+
+    // tests/DrumRackSlice190ecTests.inc: drumrack190ec_slice_helpers_region_grid_and_notes
+    #[test]
+    fn drumrack190ec_slice_helpers_region_grid_and_notes() {
+        // the starts inside the played part, sorted, the part's own start first, duplicates dropped
+        let inside = slices_in_region(&[0.9, 0.3, 0.1, 0.5, 0.5, 0.2], 0.2, 0.8);
+        assert_eq!(inside.len(), 3);
+        assert!(approx(inside[0], 0.2, 1e-5));
+        assert!(approx(inside[1], 0.3, 1e-5));
+        assert!(approx(inside[2], 0.5, 1e-5));
+        // a slice every second of a 4 s file, and every half second of its second half; unknown division: one slice
+        let grid = grid_slices(4.0, 0.0, 1.0, 1.0);
+        assert_eq!(grid.len(), 4);
+        assert!(approx(grid[1], 0.25, 1e-5) && approx(grid[3], 0.75, 1e-5));
+        let half = grid_slices(4.0, 0.5, 1.0, 0.5);
+        assert_eq!(half.len(), 4);
+        assert!(approx(half[0], 0.5, 1e-5));
+        assert!(approx(half[1], 0.625, 1e-5));
+        assert!(approx(half[3], 0.875, 1e-5));
+        assert_eq!(grid_slices(4.0, 0.25, 1.0, 0.0).len(), 1);
+        assert_eq!(grid_slices(0.0, 0.0, 1.0, 1.0).len(), 1);
+        // the notes: slice i on C1 + i from its start to the next one's (a file of 1000 ticks, the clip
+        // starting 100 ticks in: what plays before the clip is cut at 0)
+        let tick_of = |f: f32| f as f64 * 1000.0 - 100.0;
+        let notes = slice_notes(&[0.0, 0.25, 0.5], 0.75, tick_of, 7);
+        assert_eq!(notes.len(), 3);
+        assert_eq!((notes[0].start, notes[0].length, notes[0].key, notes[0].channel), (0, 150, 36, 7));
+        assert_eq!((notes[1].start, notes[1].length, notes[1].key), (150, 250, 37));
+        assert_eq!((notes[2].start, notes[2].length, notes[2].key), (400, 250, 38));
+        // a slice that ends before the clip starts plays nothing
+        assert_eq!(slice_notes(&[0.0, 0.05, 0.5], 1.0, tick_of, 0).len(), 2);
+        // the dialog's choices: 8, Live's names, a bar of 4/4 = 4 quarter notes
+        assert_eq!(SLICE_PER_COUNT, 8);
+        assert_eq!(slice_per_name(SlicePer::WarpMarker), "Warp Marker");
+        assert_eq!(slice_per_name(SlicePer::Transient), "Transient");
+        assert_eq!(slice_per_name(SlicePer::ThirtySecond), "1/32 Note");
+        assert_eq!(slice_per_beats(SlicePer::Bar, Meter::new(4, 4)), 4.0);
+        assert_eq!(slice_per_beats(SlicePer::Bar, Meter::new(3, 4)), 3.0);
+        assert_eq!(slice_per_beats(SlicePer::Half, Meter::default()), 2.0);
+        assert_eq!(slice_per_beats(SlicePer::Quarter, Meter::default()), 1.0);
+        assert_eq!(slice_per_beats(SlicePer::Eighth, Meter::default()), 0.5);
+        assert_eq!(slice_per_beats(SlicePer::Sixteenth, Meter::default()), 0.25);
+        assert_eq!(slice_per_beats(SlicePer::ThirtySecond, Meter::default()), 0.125);
+        assert_eq!(slice_per_beats(SlicePer::Transient, Meter::default()), 0.0);
+    }
+
+    // tests/DrumRackSlice190ecTests.inc: drumrack190ec_slice_to_new_midi_track_lands_under_the_clip
+    #[test]
+    fn drumrack190ec_slice_to_new_midi_track_lands_under_the_clip() {
+        let mut song = Song::default();
+        song.mixer.resize(8, MixerTrack::default());
+        let mut audio = ChannelDef::default();
+        audio.name = "loop".to_owned();
+        audio.instrument = InstrumentKind::AudioClip;
+        audio.sample_path = "/x/loop.wav".to_owned();
+        song.channels.push(audio);
+        let mut clip = Clip::default();
+        clip.kind = ClipKind::Audio;
+        clip.channel = 0;
+        clip.track = 2;
+        clip.start = 4 * PPQ;
+        clip.length = 8 * PPQ;
+        song.playlist.push(clip.clone());
+        let mut other = Clip::default();
+        other.track = 3;
+        song.playlist.push(other);
+
+        let drum = slice_to_drum_rack("/x/loop.wav", &[0.0, 0.5], "loop", SliceTemplate::Gated, 1.0, "");
+        let notes = slice_notes(&[0.0, 0.5], 1.0, |f| f as f64 * 8.0 * PPQ as f64, 0);
+        // not an audio clip, or no notes: nothing changes
+        let mut copy = song.clone();
+        assert_eq!(add_slice_track(&mut copy, 1, drum.clone(), notes.clone(), "loop"), -1);
+        assert_eq!(copy.channels.size(), 1);
+        assert_eq!(copy.playlist.size(), 2);
+        assert_eq!(add_slice_track(&mut copy, 0, drum.clone(), Vec::new(), "loop"), -1);
+        assert_eq!(copy.patterns.len(), song.patterns.len());
+
+        let patterns = song.patterns.len();
+        let channel = add_slice_track(&mut song, 0, drum, notes, "loop");
+        assert_eq!(channel, 1);
+        assert_eq!(song.channels.size(), 2);
+        assert!(is_drum_rack_channel(&song.channels[1]));
+        assert!(song.channels[1].mixer_track > 0); // (its own insert)
+        assert_eq!(song.patterns.len(), patterns + 1);
+        let p = song.patterns.last().unwrap();
+        assert_eq!(p.name, "loop");
+        assert_eq!(p.notes.size(), 2);
+        assert_eq!(p.notes[0].channel, 1);
+        assert_eq!(p.notes[1].key, 37);
+        assert_eq!(p.notes[1].start, 4 * PPQ);
+        // the pattern clip: under the audio clip, as long; the track that was below moves down
+        assert_eq!(song.playlist[1].track, 4);
+        let added = song.playlist[song.playlist.size() - 1].clone();
+        assert_eq!(added.kind, ClipKind::Pattern);
+        assert_eq!(added.pattern, song.patterns.len() as i32 - 1);
+        assert_eq!(added.track, 3);
+        assert_eq!(added.start, clip.start);
+        assert_eq!(added.length, clip.length);
     }
 }

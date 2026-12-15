@@ -333,14 +333,20 @@ impl FrameDecoderState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     struct FakeHost {
         files: Vec<String>,
         native: bool,
         ffmpeg: bool,
         probe: Probe,
+        native_info: Option<Info>,
         native_audio: Option<AudioTrack>,
+        native_samples: Option<(Vec<f32>, usize, f64)>,
+        wav_write: bool,
+        wav_size: u64,
+        ffmpeg_sound: bool,
+        force_stereo: Cell<Option<bool>>,
         written: RefCell<Option<(String, Vec<f32>, usize, f64)>>,
     }
 
@@ -351,7 +357,13 @@ mod tests {
                 native: false,
                 ffmpeg: true,
                 probe: Probe { report: "stereo".into(), info: Info { has_video: true, has_audio: true, duration: 5.0, ..Default::default() }, backend: "ffmpeg".into() },
+                native_info: None,
                 native_audio: None,
+                native_samples: None,
+                wav_write: true,
+                wav_size: 100,
+                ffmpeg_sound: true,
+                force_stereo: Cell::new(None),
                 written: RefCell::new(None),
             }
         }
@@ -365,7 +377,7 @@ mod tests {
             if self.native { "Fake" } else { "" }
         }
         fn open_native_info(&self, _: &str) -> Option<Info> {
-            None
+            self.native_info.clone()
         }
         fn probe_ffmpeg(&self, _: &str) -> Probe {
             self.probe.clone()
@@ -380,23 +392,27 @@ mod tests {
             self.native_audio.clone()
         }
         fn decode_native_samples(&self, _: &str) -> Option<(Vec<f32>, usize, f64)> {
-            None
+            self.native_samples.clone()
         }
         fn write_wav_i16(&self, _: &str, _: &AudioTrack) -> bool {
             true
         }
         fn write_wav_f32(&self, wav: &str, samples: &[f32], channels: usize, rate: f64) -> bool {
+            if !self.wav_write {
+                return false;
+            }
             *self.written.borrow_mut() = Some((wav.to_string(), samples.to_vec(), channels, rate));
             true
         }
         fn wav_size(&self, _: &str) -> u64 {
-            100
+            self.wav_size
         }
-        fn ffmpeg_extract_video_audio(&self, _: &str, _: &str, _: bool) -> bool {
+        fn ffmpeg_extract_video_audio(&self, _: &str, _: &str, force_stereo: bool) -> bool {
+            self.force_stereo.set(Some(force_stereo));
             true
         }
         fn ffmpeg_extract_sound_file(&self, _: &str, _: &str) -> bool {
-            true
+            self.ffmpeg_sound
         }
     }
 
@@ -532,5 +548,190 @@ mod tests {
         assert!(publish_needed(5.0, 4.0, 5.0, true) && !publish_needed(5.0, 5.0, 5.0, true));
         assert_eq!(wait_ms(5.0, 5.0, 0.04, true), 20);
         assert_eq!(wait_ms(5.0, 5.0, 0.04, false), 100);
+        // clamped to 1..20 ms
+        assert_eq!(wait_ms(5.0, 5.0399, 0.04, true), 1);
+        assert_eq!(wait_ms(5.0, 4.0, 0.04, true), 20);
+        // at the end any held frame covers the wanted time
+        assert!(held_covers(5.0, 0.04, 6.0, true));
+        // a still publishes a frame even ahead of the wanted time (only once)
+        assert!(publish_needed(5.0, 4.0, 4.0, false));
+        assert!(!publish_needed(5.0, 5.0, 4.0, false));
+    }
+
+    #[test]
+    fn a_system_reading_keeps_its_sound_unless_ffmpeg_has_picture() {
+        let mut host = FakeHost { native: true, ..Default::default() };
+        let ff = Probe {
+            report: String::new(),
+            info: Info { has_audio: true, duration: 5.0, ..Default::default() },
+            backend: "ffmpeg".into(),
+        };
+        host.probe = ff.clone();
+        // the system has the sound (no picture): ffmpeg's sound-only reading does not replace it
+        host.native_info = Some(Info { has_audio: true, duration: 9.0, ..Default::default() });
+        assert_eq!(MediaCache::default().probe(&host, "/v/clip.mp4").info.duration, 9.0);
+        // the system read nothing: ffmpeg's reading is used
+        host.native_info = Some(Info { duration: 9.0, ..Default::default() });
+        assert_eq!(MediaCache::default().probe(&host, "/v/clip.mp4").info.duration, 5.0);
+        // the system has the picture: ffmpeg is not consulted
+        host.native_info = Some(Info { has_video: true, duration: 9.0, ..Default::default() });
+        let mut faster = ff;
+        faster.info.duration = 1.0;
+        host.probe = faster;
+        assert_eq!(MediaCache::default().probe(&host, "/v/clip.mp4").info.duration, 9.0);
+    }
+
+    #[test]
+    fn sound_file_extraction_falls_back_and_reports() {
+        // a missing file: nothing, and no "needs ffmpeg" message
+        let host = FakeHost::default();
+        assert_eq!(extract_sound_file_to_wav(&host, "/v/none", "/w"), SoundFileResult { ok: false, no_decoder: false });
+
+        // the system's samples are unusable: ffmpeg is tried instead (nothing written by the system)
+        let mut host = FakeHost::default();
+        for bad in [(vec![1.0], 0, 48000.0), (vec![1.0], 2, 0.0), (vec![], 2, 48000.0)] {
+            host.native_samples = Some(bad);
+            assert!(extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").ok);
+            assert!(host.written.borrow().is_none());
+        }
+
+        // the system's samples: written as float at their rate and channels
+        host.native_samples = Some((vec![0.5, -0.5], 2, 44100.0));
+        assert!(extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").ok);
+        assert_eq!(*host.written.borrow(), Some(("/w".to_string(), vec![0.5, -0.5], 2, 44100.0)));
+        // a failed write, or a WAV with no samples, is not ok
+        host.wav_write = false;
+        assert!(!extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").ok);
+        host.wav_write = true;
+        host.wav_size = 44;
+        assert!(!extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").ok);
+
+        // no ffmpeg: "needs ffmpeg" only when the system has no decoder either
+        let mut host = FakeHost { ffmpeg: false, native: true, ..Default::default() };
+        assert!(!extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").no_decoder);
+        host.native = false;
+        assert!(extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").no_decoder);
+
+        // ffmpeg's extraction fails, then succeeds with a real WAV
+        let mut host = FakeHost { ffmpeg_sound: false, ..Default::default() };
+        assert!(!extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").ok);
+        host.ffmpeg_sound = true;
+        host.wav_size = 45;
+        assert!(extract_sound_file_to_wav(&host, "/v/clip.mp4", "/w").ok);
+    }
+
+    #[test]
+    fn frame_decoder_size_clamps_and_source_changes() {
+        let mut s = FrameDecoderState::default();
+        s.set_size(1, 5000);
+        assert_eq!((s.width, s.height), (16, 2160));
+        s.set_size(3839, 1);
+        assert_eq!((s.width, s.height), (3838, 16));
+        s.set_size(4001, 2161);
+        assert_eq!((s.width, s.height), (3840, 2160));
+        // the same even size again: no new restart
+        let _ = s.take_want();
+        s.set_size(4000, 2160);
+        assert!(!s.restart);
+
+        // a request within 1e-6 of the wanted time is ignored; exactly 1e-6 is not
+        s.request(1.0, false);
+        s.request(1.0 + 5e-7, false);
+        assert_eq!(s.want_time, 1.0);
+        s.request(1.0 + 1e-6, true);
+        assert_eq!(s.want_time, 1.0 + 1e-6);
+        assert!(s.want_moving);
+
+        // a new source replaces the info; the same path keeps it
+        s.set_source("/a.mp4", Info { fps: 25.0, ..Default::default() });
+        s.set_source("/b.mp4", Info { fps: 30.0, ..Default::default() });
+        assert_eq!(s.info.fps, 30.0);
+        s.set_source("/b.mp4", Info { fps: 60.0, ..Default::default() });
+        assert_eq!(s.info.fps, 30.0);
+    }
+
+    #[test]
+    fn the_audio_extraction_paths() {
+        let track = AudioTrack { rate: 48000.0, samples: vec![0; 8] };
+        let mut host = FakeHost { native: true, native_audio: Some(track), ..Default::default() };
+        host.probe.backend = "Fake".into();
+        let mut cache = MediaCache::default();
+        // a missing file, or one with no sound: nothing
+        assert!(!cache.extract_audio_to_wav(&host, "/v/none", "/a.wav"));
+        host.probe.info.has_audio = false;
+        assert!(!cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        host.probe.info.has_audio = true;
+
+        // the system's decoder: its track written (but a WAV with no samples is refused)
+        cache.clear();
+        assert!(cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        host.wav_size = 44;
+        assert!(!cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        host.wav_size = 100;
+
+        // no system track: ffmpeg, with stereo forced for a stereo report
+        host.native_audio = None;
+        cache.clear();
+        assert!(cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        assert_eq!(host.force_stereo.get(), Some(true));
+        // a mono report is not forced to stereo, in either wording
+        host.probe.report = " mono,".into();
+        cache.clear();
+        assert!(cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        assert_eq!(host.force_stereo.get(), Some(false));
+        host.probe.report = "audio, mono".into();
+        cache.clear();
+        assert!(cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        assert_eq!(host.force_stereo.get(), Some(false));
+
+        // ffmpeg's backend skips the system's track even when there is one
+        host.probe.report = "stereo".into();
+        host.probe.backend = "ffmpeg".into();
+        host.native_audio = Some(AudioTrack { rate: 48000.0, samples: vec![0; 8] });
+        cache.clear();
+        assert!(cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+        assert_eq!(host.force_stereo.get(), Some(true));
+
+        // no ffmpeg at all
+        host.ffmpeg = false;
+        cache.clear();
+        assert!(!cache.extract_audio_to_wav(&host, "/v/clip.mp4", "/a.wav"));
+    }
+
+    #[test]
+    fn the_track_cache_keeps_a_missing_track_and_clear_empties_it() {
+        let host = FakeHost { native_audio: Some(AudioTrack { rate: 48000.0, samples: vec![1, 2] }), ..Default::default() };
+        let mut cache = MediaCache::default();
+        assert_eq!(cache.provide_track(&host, "/v/a.mp4", false), TrackRequest::Pending);
+        // the background decode found nothing: done, no track
+        cache.finish_track("/v/a.mp4", None);
+        assert_eq!(cache.provide_track(&host, "/v/a.mp4", false), TrackRequest::Ready);
+        assert_eq!(cache.provide_track(&host, "/v/a.mp4", true), TrackRequest::Ready); // done: no decode
+        assert!(cache.track("/v/a.mp4").is_none());
+        // a waiting decode on another path
+        assert_eq!(cache.provide_track(&host, "/v/b.mp4", true), TrackRequest::Ready);
+        assert_eq!(cache.track("/v/b.mp4").unwrap().samples, vec![1, 2]);
+        cache.clear();
+        assert!(cache.track("/v/a.mp4").is_none() && cache.track("/v/b.mp4").is_none());
+    }
+
+    #[test]
+    fn the_messages_name_the_file_or_the_decoder() {
+        // no ffmpeg: the install help, or the file type with a system decoder
+        let none = FakeHost { ffmpeg: false, native: false, ..Default::default() };
+        assert_eq!(cannot_read_message(&none, "/v/a.mp4"), ffmpeg_install_help(false));
+        let native = FakeHost { ffmpeg: false, native: true, ..Default::default() };
+        let m = cannot_read_message(&native, "/v/a.MP4");
+        assert!(m.starts_with("This system cannot read this video file (MP4).\n"));
+        // ffmpeg there: neither could read it
+        assert_eq!(cannot_read_message(&FakeHost::default(), "/v/a.mp4"), "Neither this system nor ffmpeg could read a video in this file");
+        // the help's two forms
+        assert!(ffmpeg_install_help(false).starts_with("To read this video"));
+        assert!(ffmpeg_install_help(true).starts_with("To export with video"));
+        assert!(ffmpeg_install_help(false).ends_with("\"Locate ffmpeg...\"."));
+        // the sound file's messages
+        assert_eq!(sound_file_message("/m/a.m4a", false), "a.m4a could not be read: the audio in this file could not be decoded");
+        assert!(sound_file_message("/m/a.m4a", true).starts_with("LYNX SHARE reads M4A files"));
+        assert!(sound_file_message("C:\\m\\a.wav", false).starts_with("a.wav"));
     }
 }

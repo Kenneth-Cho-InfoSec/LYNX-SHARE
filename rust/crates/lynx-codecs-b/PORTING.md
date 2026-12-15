@@ -174,9 +174,12 @@ the specification. Both implement the Vorbis specification, but:
   finite output, and a timing comparison with a documented bound
   (`n=1024`: reference ~63 ms, optimised ~11 ms for 200 blocks in debug).
 - `src/vorbis.rs`: floor 0 Bark map, LSP/amplitude decoding, unused floor,
-  curve application, codebook bit order, `temp_memory_required` formula
-  (both branches, clamping, no residues), `IdHeader::pack` layout,
-  round trip, and `OV_EFAULT` preconditions.
+  floor 0 pack/parse round trip, curve application, codebook bit order,
+  `temp_memory_required` formula (both branches, clamping, no residues),
+  `IdHeader::pack` layout, round trip, and `OV_EFAULT` preconditions.
+- `src/vorbis.rs`: the whole setup packet reassembled from parsed state is
+  byte-identical to the encoder's packet for `tone.ogg`, `mono.ogg` and
+  `floor0.ogg` (floor 0 and floor 1).
 - `tests/decode.rs`: repacked id headers byte-identical to the fixtures'
   raw id packets.
 - `src/comment.rs`: packet parsing (framing bit, length/count bounds as in

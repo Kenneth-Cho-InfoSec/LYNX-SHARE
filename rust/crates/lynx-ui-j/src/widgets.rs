@@ -205,6 +205,43 @@ mod tests {
     }
 
     #[test]
+    fn tiny_bounds_never_go_negative() {
+        for bounds in [Rect::new(0, 0, 50, 30), Rect::new(3, 4, 1, 1), Rect::new(0, 0, 0, 0)] {
+            for lfo in [false, true] {
+                let l = editor_layout(bounds, lfo);
+                let rects = [l.tab_row, l.lfo_button, l.lfo_bar, l.lfo_options, l.mul_button]
+                    .into_iter()
+                    .chain(l.lfo_knobs);
+                assert!(rects.clone().all(|r| r.w >= 0 && r.h >= 0), "{bounds:?} {lfo}");
+            }
+            let p = target_links_layout(bounds);
+            assert!(p.caption.w >= 0 && p.list.w >= 0 && p.list.h >= 0);
+            assert!(p.buttons.iter().all(|b| b.w == 22 && b.h == CAPTION_HEIGHT));
+            assert_eq!(target_row_bounds(p.list, 0).w, (p.list.w - 2).max(0));
+            assert_eq!(target_row_at(p.list, p.list.x, p.list.y, 3), if p.list.w > 0 && p.list.h > 0 { Some(0) } else { None });
+        }
+    }
+
+    #[test]
+    fn row_hit_tests_keep_the_cpp_integer_division() {
+        let list = Rect::new(0, 0, 100, 55);
+        // (y - list.y - 1) / rowHeight truncates toward zero: y == list.y is row 0, as in the C++
+        assert_eq!(target_row_at(list, 0, 0, 3), Some(0));
+        assert_eq!(target_row_at(list, 0, 1, 3), Some(0));
+        assert_eq!(target_row_at(list, 0, 18, 3), Some(0));
+        assert_eq!(target_row_at(list, 0, 19, 3), Some(1));
+        assert_eq!(target_row_at(list, 0, 36, 3), Some(1));
+        assert_eq!(target_row_at(list, 0, 37, 3), Some(2));
+        assert_eq!(target_row_at(list, 0, 54, 3), Some(2));
+        // outside the list, or a row past the count
+        assert_eq!(target_row_at(list, 0, 55, 3), None);
+        assert_eq!(target_row_at(list, 0, 54, 2), None);
+        assert_eq!(target_row_at(list, 100, 1, 3), None);
+        assert_eq!(target_row_at(list, -1, 1, 3), None);
+        assert_eq!(target_row_at(list, 0, 1, 0), None);
+    }
+
+    #[test]
     fn paint_decisions() {
         let p = point_paint(false);
         assert_eq!(p, PointPaint { radius: 4.5, halo: 6.0 });

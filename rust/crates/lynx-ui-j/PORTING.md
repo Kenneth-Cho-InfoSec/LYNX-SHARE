@@ -4,7 +4,7 @@ The C++ this crate owns is `src/ui/AutomationUi.cpp` (2,993 lines), `src/ui/Auto
 `src/ui/EventEditor.cpp/.h` and `src/ui/MaximusCurveEditor.inc` (393 lines). Most of it is JUCE components, menus,
 windows, knobs and painting; this crate ports the decisions they make. The JUCE pieces stay host glue.
 
-`cargo test -p lynx-ui-j` is green (140 tests).
+`cargo test -p lynx-ui-j` is green (170 tests).
 
 ## Ported
 

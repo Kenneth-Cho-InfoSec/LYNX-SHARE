@@ -58,6 +58,25 @@ pub fn describe(code: u32) -> &'static str {
     }
 }
 
+/// The Windows vectored exception filter's answer (`filter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExceptionFilter {
+    /// `EXCEPTION_CONTINUE_SEARCH`: not ours.
+    ContinueSearch,
+    /// `EXCEPTION_EXECUTE_HANDLER`: the plugin-call guard handles it.
+    ExecuteHandler,
+}
+
+/// `filter`: a breakpoint or a single step belongs to the debugger; every other exception is the plugin's crash.
+pub fn exception_filter(code: u32) -> ExceptionFilter {
+    match code {
+        0x8000_0003 // EXCEPTION_BREAKPOINT
+        | 0x8000_0004 // EXCEPTION_SINGLE_STEP
+        => ExceptionFilter::ContinueSearch,
+        _ => ExceptionFilter::ExecuteHandler,
+    }
+}
+
 /// Whether a fault with this code may be caught in a plugin editor's window (the C++ `windowFaultCatchable`, the
 /// rule from `core/CrashReport.cpp`): not a debugger event, a heap corruption, a stack overflow, a fail-fast or a
 /// console control event; errors and C++ / software exceptions are.
@@ -359,6 +378,35 @@ pub fn quiet_broken_pipes() {
     }
 }
 
+/// `storeFolder`'s fixed buffer: the folder is kept only when it and its NUL fit in `capacity` bytes, else the
+/// buffer holds the empty string. Byte length, not characters. (The Windows branch stores UTF-16 the same way.)
+pub fn store_folder(folder: &str, capacity: usize) -> Option<&str> {
+    if folder.len() < capacity {
+        Some(folder)
+    } else {
+        None
+    }
+}
+
+/// `putNumber`: unsigned decimal into `out` without allocation; returns the digit count (the C++ returns the end
+/// pointer). 24 bytes are enough for every `u64` (20 digits), as in the C++ buffer.
+pub fn put_number(out: &mut [u8; 24], mut v: u64) -> usize {
+    let mut digits = [0u8; 24];
+    let mut n = 0;
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        out[i] = digits[n - 1 - i];
+    }
+    n
+}
+
 /// Arms the crash watchdog: SIGALRM back at its default action, unblocked, after `seconds` (the C++
 /// `armCrashWatchdog`, Linux / macOS).
 #[cfg(unix)]
@@ -455,13 +503,47 @@ pub const MAX_PLUGIN_THREAD_FAULTS: usize = 16;
 /// The most watched modules.
 pub const MAX_WATCHED_MODULES: usize = 128;
 
+/// The most bytes of a watched path (the C++ `WatchedModule::path` / `WinWatched::utf8`).
+pub const WATCHED_PATH_MAX: usize = 1024;
+
+/// The path `watchPluginModule` stores, or None when the module is not watched: Unix needs an absolute path
+/// starting with `/`, Windows a drive letter or a UNC path (`\\`); trailing separators are trimmed (never past
+/// the root), and the path must be shorter than [`WATCHED_PATH_MAX`].
+pub fn watchable_path(file: &str, windows: bool) -> Option<String> {
+    let mut path = file.to_owned();
+    if windows {
+        let bytes = path.as_bytes();
+        if path.len() < 3 || path.len() >= WATCHED_PATH_MAX || !(bytes[1] == b':' || (bytes[0] == b'\\' && bytes[1] == b'\\')) {
+            return None;
+        }
+        while path.len() > 3 && (path.ends_with('/') || path.ends_with('\\')) {
+            path.pop();
+        }
+    } else {
+        if !path.starts_with('/') || path.len() >= WATCHED_PATH_MAX {
+            return None;
+        }
+        while path.len() > 1 && path.ends_with('/') {
+            path.pop();
+        }
+    }
+    Some(path)
+}
+
 impl PluginThreadWatch {
-    /// Watches an absolute module path; false when it already is or the list is full.
+    /// Watches an absolute module path for this OS; false when it already is, is not a watchable path, or the
+    /// list is full.
     pub fn watch(&mut self, file: &str) -> bool {
-        if self.watched.len() >= MAX_WATCHED_MODULES || self.watched.iter().any(|w| w == file) {
+        self.watch_at(file, cfg!(windows))
+    }
+
+    /// [`watch`](Self::watch) with the path rules of `windows` or Unix chosen explicitly.
+    pub fn watch_at(&mut self, file: &str, windows: bool) -> bool {
+        let Some(path) = watchable_path(file, windows) else { return false };
+        if self.watched.len() >= MAX_WATCHED_MODULES || self.watched.iter().any(|w| w == &path) {
             return false;
         }
-        self.watched.push(file.to_owned());
+        self.watched.push(path);
         true
     }
 
@@ -785,6 +867,15 @@ mod tests {
     }
 
     #[test]
+    fn the_vectored_filter_leaves_debugger_events_alone() {
+        assert_eq!(exception_filter(0x8000_0003), ExceptionFilter::ContinueSearch); // breakpoint
+        assert_eq!(exception_filter(0x8000_0004), ExceptionFilter::ContinueSearch); // single step
+        assert_eq!(exception_filter(0xC000_0005), ExceptionFilter::ExecuteHandler); // access violation
+        assert_eq!(exception_filter(CPP_EXCEPTION_CODE), ExceptionFilter::ExecuteHandler);
+        assert_eq!(exception_filter(0), ExceptionFilter::ExecuteHandler);
+    }
+
+    #[test]
     fn heap_corruption_is_recognised_by_the_allocator() {
         assert!(allocator_message("free(): invalid pointer"));
         assert!(allocator_message("malloc(): corrupted top size"));
@@ -821,6 +912,42 @@ mod tests {
         assert_eq!(end_signal_step(15), "ended by SIGTERM (the system or another program asked LYNX to close)");
         assert_eq!(end_signal_step(1), "ended by SIGHUP (the terminal or session that started LYNX closed)");
         assert_eq!(end_signal_step(9), "ended by signal 9");
+    }
+
+    #[test]
+    fn the_folder_is_kept_only_when_it_and_its_nul_fit() {
+        // the C++ copies size + 1 bytes when size < capacity
+        assert_eq!(store_folder("", 1), Some(""));
+        assert_eq!(store_folder("abc", 4), Some("abc"));
+        assert_eq!(store_folder("abc", 3), None);
+        // no room for even the NUL
+        assert_eq!(store_folder("", 0), None);
+        assert_eq!(store_folder("/home/u/.cache/lynx/crashes", 2048), Some("/home/u/.cache/lynx/crashes"));
+        // bytes, not characters: "é" is 2 bytes
+        assert_eq!(store_folder("é", 3), Some("é"));
+        assert_eq!(store_folder("é", 2), None);
+        let longest = "x".repeat(2047);
+        assert_eq!(store_folder(&longest, 2048), Some(longest.as_str()));
+        let too_long = "x".repeat(2048);
+        assert_eq!(store_folder(&too_long, 2048), None);
+    }
+
+    #[test]
+    fn numbers_are_written_as_plain_decimal() {
+        fn text(v: u64) -> String {
+            let mut out = [b'#'; 24];
+            let n = put_number(&mut out, v);
+            // only the digits are written, the rest of the buffer is untouched
+            assert!(out[n..].iter().all(|&b| b == b'#'), "{v}");
+            String::from_utf8(out[..n].to_vec()).unwrap()
+        }
+        assert_eq!(text(0), "0");
+        assert_eq!(text(1), "1");
+        assert_eq!(text(9), "9");
+        assert_eq!(text(10), "10");
+        assert_eq!(text(123), "123");
+        assert_eq!(text(1_000_000_000), "1000000000");
+        assert_eq!(text(u64::MAX), "18446744073709551615"); // 20 digits
     }
 
     #[test]
@@ -970,15 +1097,34 @@ mod tests {
         assert_eq!(watch.watched_module_of("/plugins/foo.vst3.bak/x"), None);
         assert_eq!(watch.watched_module_of("/plugins/foo.vst"), None);
         assert_eq!(watch.watched_module_of("/plugins/other"), None);
-        // a watched path that ends in a slash covers everything below it
+        // a watched path that ended in a slash is stored without it, and covers everything below it
         assert!(watch.watch("/opt/bridge/"));
         assert_eq!(watch.watched_module_of("/opt/bridge/whatever"), Some(1));
-        assert_eq!(watch.watched_module_of("/opt/bridge"), None);
-        // empty entries follow the C++ comparison: "" covers "" and a path starting at a slash
-        assert!(watch.watch(""));
-        assert_eq!(watch.watched_module_of(""), Some(2));
-        assert_eq!(watch.watched_module_of("/x"), Some(2));
-        assert_eq!(watch.watched_module_of("x"), None);
+        assert_eq!(watch.watched_module_of("/opt/bridge"), Some(1));
+        // watchPluginModule rejects what is not an absolute path
+        assert!(!watch.watch(""));
+        assert!(!watch.watch("relative/path"));
+    }
+
+    #[test]
+    fn watched_paths_are_absolute_trimmed_and_bounded() {
+        // Unix: '/', trailing slashes trimmed to the root, under 1024 bytes
+        assert_eq!(watchable_path("/a/b//", false).as_deref(), Some("/a/b"));
+        assert_eq!(watchable_path("/", false).as_deref(), Some("/"));
+        assert_eq!(watchable_path("//", false).as_deref(), Some("/"));
+        assert_eq!(watchable_path("", false), None);
+        assert_eq!(watchable_path("a/b", false), None);
+        assert_eq!(watchable_path(&format!("/{}", "x".repeat(WATCHED_PATH_MAX - 2)), false).map(|p| p.len()), Some(WATCHED_PATH_MAX - 1));
+        assert_eq!(watchable_path(&format!("/{}", "x".repeat(WATCHED_PATH_MAX - 1)), false), None);
+        // Windows: a drive letter or UNC, trailing separators trimmed, the slashes kept as given
+        assert_eq!(watchable_path("C:\\a\\\\", true).as_deref(), Some("C:\\a"));
+        assert_eq!(watchable_path("C:\\", true).as_deref(), Some("C:\\"));
+        assert_eq!(watchable_path("D:/x/", true).as_deref(), Some("D:/x"));
+        assert_eq!(watchable_path("\\\\server\\share\\", true).as_deref(), Some("\\\\server\\share"));
+        assert_eq!(watchable_path("C:", true), None);
+        assert_eq!(watchable_path("\\single", true), None);
+        assert_eq!(watchable_path(&format!("C:{}", "x".repeat(WATCHED_PATH_MAX - 3)), true).map(|p| p.len()), Some(WATCHED_PATH_MAX - 1));
+        assert_eq!(watchable_path(&format!("C:{}", "x".repeat(WATCHED_PATH_MAX - 2)), true), None);
     }
 
     #[test]

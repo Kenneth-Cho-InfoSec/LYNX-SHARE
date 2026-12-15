@@ -20,3 +20,4 @@ pub mod package_migration;
 pub mod power_throttling;
 pub mod prefault_memory;
 pub mod thread_instructions;
+pub mod window_guard;

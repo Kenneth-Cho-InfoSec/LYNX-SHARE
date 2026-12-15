@@ -145,6 +145,48 @@ impl ResetBarModel {
     }
 }
 
+/// The reset bar's placed parts (`ResetBar::resized`): the buttons of the state shown and its line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResetBarRects {
+    pub reset: Option<crate::dialogs::Rect>,
+    pub confirm: Option<crate::dialogs::Rect>,
+    pub cancel: Option<crate::dialogs::Rect>,
+    pub undo: Option<crate::dialogs::Rect>,
+    pub line: Option<crate::dialogs::Rect>,
+}
+
+/// Places the reset bar in `width` x `height`: idle has the reset button at the right, confirm
+/// Cancel / Reset and the line, done Undo and the line. `text_widths` are the four buttons' text
+/// widths (Reset this page, Reset, Cancel, Undo); each button is 22 px wider.
+pub fn reset_bar_layout(width: i32, height: i32, state: ResetState, text_widths: [i32; 4]) -> ResetBarRects {
+    use crate::dialogs::Rect;
+    let mut r = Rect { x: 0, y: 6, w: width, h: height - 11 };
+    let button = |i: usize| text_widths[i] + 22;
+    let take_right = |r: &mut Rect, w: i32| {
+        let w = w.min(r.w).max(0);
+        let out = Rect { x: r.x + r.w - w, y: r.y, w, h: r.h };
+        r.w -= w;
+        out
+    };
+    let mut out = ResetBarRects::default();
+    match state {
+        ResetState::Idle => out.reset = Some(take_right(&mut r, button(0))),
+        ResetState::Confirm => {
+            out.cancel = Some(take_right(&mut r, button(2)));
+            r.w -= 6;
+            out.confirm = Some(take_right(&mut r, button(1)));
+            r.w -= 8;
+            out.line = Some(r);
+        }
+        ResetState::Done => {
+            out.undo = Some(take_right(&mut r, button(3)));
+            r.w -= 8;
+            out.line = Some(r);
+        }
+    }
+    out
+}
+
 /// What the Settings panel's reset asks the app to put back, and undoes later.
 pub trait SettingsHost {
     fn reset_general(&mut self) -> bool;
@@ -212,6 +254,8 @@ pub struct ThemePageModel {
     pub slots: [Spec; 2],
     /// a save is waiting (the page's timer)
     pub save_pending: bool,
+    /// a knob's change is waiting for its short timer (then the save timer starts)
+    pub soon_pending: bool,
     pub shown_presets: usize,
 }
 
@@ -223,6 +267,7 @@ impl ThemePageModel {
             chosen: -1,
             active_slot: 0,
             save_pending: false,
+            soon_pending: false,
             shown_presets: 0,
         }
     }
@@ -244,6 +289,23 @@ impl ThemePageModel {
     pub fn edit(&mut self, change: impl FnOnce(&mut Spec)) {
         change(&mut self.spec);
         self.save_pending = true;
+    }
+
+    /// A knob's change: applied live a moment after the last move, then saved. Its short timer is
+    /// [`soon_fired`](Self::soon_fired), not the save timer.
+    pub fn edit_soon(&mut self, change: impl FnOnce(&mut Spec)) {
+        change(&mut self.spec);
+        self.soon_pending = true;
+    }
+
+    /// The knob's short timer: the last move is applied and the save timer starts.
+    pub fn soon_fired(&mut self) -> bool {
+        if !self.soon_pending {
+            return false;
+        }
+        self.soon_pending = false;
+        self.save_pending = true;
+        true
     }
 
     /// The timer: save now.
@@ -291,15 +353,25 @@ impl ThemePageModel {
         }
     }
 
-    /// Which preset is ringed: the one equal to the theme, else the first built-in matching the accent and
-    /// background when nothing was adjusted or dotted.
+    /// Which preset is ringed (`ThemePage::refresh`): the first built-in matching the accent and
+    /// background when nothing was adjusted or dotted; a user's preset equal to the theme wins.
     pub fn matching_preset(&self, presets: &[ThemePreset]) -> i32 {
+        let mut chosen = -1;
         for (i, p) in presets.iter().enumerate() {
-            if p.file.is_none() && p.spec == self.spec {
-                return i as i32;
+            if p.file.is_none() {
+                if chosen < 0
+                    && p.spec.accent == self.spec.accent
+                    && p.spec.background == self.spec.background
+                    && !self.spec.has_adjustments()
+                    && !self.spec.has_dots()
+                {
+                    chosen = i as i32;
+                }
+            } else if p.spec == self.spec {
+                chosen = i as i32;
             }
         }
-        -1
+        chosen
     }
 
     pub fn choose_default_look(&self, presets: &[ThemePreset]) -> i32 {
@@ -496,6 +568,250 @@ impl Default for PageContext {
 }
 
 /// Every page's fields in page order, with what is shown and what is enabled.
+/// A row or note height at the General page's text size (`Rows::h`): above 100 % it grows with the
+/// text, and it never shrinks below its own height.
+pub fn scaled_row_height(height: i32, text_size: i32) -> i32 {
+    ((height as f32) * (text_size as f32 / 100.0).max(1.0)).round() as i32
+}
+
+/// A row placed by [`Rows`]: its caption (on its own line when it is wider than the label column)
+/// and the control beside or under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowPlacement {
+    pub label: crate::dialogs::Rect,
+    pub label_on_own_line: bool,
+    pub control: crate::dialogs::Rect,
+}
+
+/// The Settings pages' layout cursor (`Rows` in `SettingsPages.cpp`): a column of sections, rows
+/// and notes, with the 190 px label column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rows {
+    pub area: crate::dialogs::Rect,
+    pub y: i32,
+}
+
+impl Rows {
+    pub const LABEL_WIDTH: i32 = 190;
+    pub const ROW_HEIGHT: i32 = 26;
+    pub const ROW_GAP: i32 = 5;
+    pub const SECTION_HEIGHT: i32 = 24;
+
+    pub fn new(width: i32) -> Self {
+        Rows { area: crate::dialogs::Rect { x: 20, y: 14, w: width - 40, h: 100000 }, y: 14 }
+    }
+
+    /// A section title, 10 px below the last one unless it is the page's first.
+    pub fn section(&mut self, first: bool, text_size: i32) -> crate::dialogs::Rect {
+        if !first {
+            self.y += 10;
+        }
+        let r = crate::dialogs::Rect {
+            x: self.area.x,
+            y: self.y,
+            w: self.area.w,
+            h: scaled_row_height(Self::SECTION_HEIGHT, text_size),
+        };
+        self.y += r.h + Self::ROW_GAP;
+        r
+    }
+
+    /// A full-width row.
+    pub fn full(&mut self, height: i32, text_size: i32) -> crate::dialogs::Rect {
+        let height = scaled_row_height(height, text_size);
+        let r = crate::dialogs::Rect { x: self.area.x, y: self.y, w: self.area.w, h: height };
+        self.y += height + Self::ROW_GAP;
+        r
+    }
+
+    /// A row past the label column.
+    pub fn indented(&mut self, height: i32, text_size: i32) -> crate::dialogs::Rect {
+        let height = scaled_row_height(height, text_size);
+        let r = crate::dialogs::Rect {
+            x: self.area.x + Self::LABEL_WIDTH,
+            y: self.y,
+            w: self.area.w - Self::LABEL_WIDTH,
+            h: height,
+        };
+        self.y += height + Self::ROW_GAP;
+        r
+    }
+
+    /// A caption and its control (`control_width` 0: to the right edge). A caption wider than the
+    /// label column takes a line of its own above the control.
+    pub fn row(&mut self, caption_wider_than_label: bool, control_width: i32, height: i32, text_size: i32) -> RowPlacement {
+        let height = scaled_row_height(height, text_size);
+        let (label, label_on_own_line) = if caption_wider_than_label {
+            let r = crate::dialogs::Rect {
+                x: self.area.x,
+                y: self.y,
+                w: self.area.w,
+                h: scaled_row_height(18, text_size),
+            };
+            self.y += r.h;
+            (r, true)
+        } else {
+            (crate::dialogs::Rect { x: self.area.x, y: self.y, w: Self::LABEL_WIDTH, h: height }, false)
+        };
+        let control = crate::dialogs::Rect {
+            x: self.area.x + Self::LABEL_WIDTH,
+            y: self.y,
+            w: if control_width > 0 { control_width } else { self.area.w - Self::LABEL_WIDTH },
+            h: height,
+        };
+        self.y += height + Self::ROW_GAP;
+        RowPlacement { label, label_on_own_line, control }
+    }
+
+    /// A note under a control (`indentedNote`): as tall as its text needs at the width it gets,
+    /// at least `min_height`. At the standard text size a note that still fits keeps the plain row.
+    /// `text_height_at` measures the wrapped text's height at a width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indented_note(
+        &mut self,
+        min_height: i32,
+        indent: bool,
+        border_left_right: i32,
+        border_top_bottom: i32,
+        text_size: i32,
+        text_height_at: impl FnOnce(i32) -> f64,
+    ) -> crate::dialogs::Rect {
+        let left = if indent { Self::LABEL_WIDTH } else { 0 };
+        let width = self.area.w - left;
+        let needed = text_height_at((width - border_left_right).max(40)).ceil() as i32 + border_top_bottom + 2;
+        if text_size <= 100 && needed <= scaled_row_height(min_height, text_size) + 6 {
+            return if indent { self.indented(min_height, text_size) } else { self.full(min_height, text_size) };
+        }
+        let r = crate::dialogs::Rect {
+            x: self.area.x + left,
+            y: self.y,
+            w: width,
+            h: scaled_row_height(min_height, text_size).max(needed),
+        };
+        self.y += r.h + Self::ROW_GAP;
+        r
+    }
+
+    /// A note as tall as its word-wrapped text needs (`note`), never less than `min_height`, moved
+    /// up by `lift`. `layout_height_at` measures the laid-out text's height at a width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note(
+        &mut self,
+        min_height: i32,
+        lift: i32,
+        indent: bool,
+        border_left_right: i32,
+        border_top_bottom: i32,
+        text_size: i32,
+        layout_height_at: impl FnOnce(i32) -> f64,
+    ) -> crate::dialogs::Rect {
+        let left = if indent { Self::LABEL_WIDTH } else { 0 };
+        let height = scaled_row_height(min_height, text_size)
+            .max(layout_height_at((self.area.w - left - border_left_right).max(1)).ceil() as i32 + border_top_bottom + 1);
+        let r = crate::dialogs::Rect { x: self.area.x + left, y: self.y, w: self.area.w - left, h: height };
+        self.y += height + Self::ROW_GAP;
+        crate::dialogs::Rect { y: r.y - lift, ..r }
+    }
+
+    /// The page's height: the last row's end and the 14 px bottom margin.
+    pub fn bottom(&self) -> i32 {
+        self.y + 14
+    }
+}
+
+/// The width a note gets when its lines are counted (`ExtrasPage::linesOf`): the label's width
+/// minus its borders and 2, at least 8 taken off, and at least 40 left.
+pub fn extras_note_width(width: i32, label_border_left_right: i32) -> i32 {
+    (width - (label_border_left_right + 2).max(8)).max(40)
+}
+
+/// The line count of an Extras note: the host lays the text out at [`extras_note_width`], at least 1.
+pub fn extras_note_lines(width: i32, label_border_left_right: i32, lines_at: impl FnOnce(i32) -> i32) -> i32 {
+    lines_at(extras_note_width(width, label_border_left_right)).max(1)
+}
+
+/// An Extras button's width (`ExtrasPage::widthOf`): its text plus 28, at least 90 and at most the
+/// 420 row height at the text size.
+pub fn extras_button_width(measured_text: i32, text_size: i32) -> i32 {
+    (measured_text + 28).clamp(90, scaled_row_height(420, text_size))
+}
+
+/// The Audio page's name for a driver type (`AudioPage::driverDisplayName`): the friendly name,
+/// or the type's own name when it is not a known one.
+pub fn driver_display_name(type_name: &str) -> String {
+    use lynx_core::preferences::{driver_kind, DriverKind};
+    match driver_kind(type_name) {
+        DriverKind::WasapiShared => "Windows Audio (shared)".into(),
+        DriverKind::WasapiLowLatency => "Windows Audio (shared, low-latency period)".into(),
+        DriverKind::WasapiExclusive => "Windows Audio (exclusive, lowest latency)".into(),
+        DriverKind::DirectSound => "DirectSound (legacy)".into(),
+        DriverKind::Asio => "ASIO".into(),
+        DriverKind::LynxAsio => "LYNX ASIO (built in)".into(),
+        DriverKind::CoreAudio => "Core Audio".into(),
+        DriverKind::Alsa => "ALSA".into(),
+        DriverKind::Jack => "JACK / PipeWire".into(),
+        DriverKind::Pipewire => "PipeWire (native)".into(),
+        DriverKind::Other => type_name.to_string(),
+    }
+}
+
+/// What the Audio page knows about the selected device when it explains a driver.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DriverDevice {
+    pub has_device: bool,
+    pub sample_rate: f64,
+    pub default_buffer_size: i32,
+    pub available_buffer_sizes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DriverFacts {
+    pub device: DriverDevice,
+    /// the Store build (its package folder moves with every update)
+    pub packaged: bool,
+}
+
+/// What the selected driver type does (`AudioPage::driverExplanation`), and for shared mode the
+/// period this device mixes at. Empty for a type LYNX does not know.
+pub fn driver_explanation(type_name: &str, facts: &DriverFacts) -> String {
+    use lynx_core::preferences::{buffer_latency_ms, driver_kind, DriverKind};
+    let device = facts.device;
+    let rate = if device.has_device && device.sample_rate > 0.0 { device.sample_rate } else { 48000.0 };
+    let period = if device.has_device { device.default_buffer_size } else { 0 };
+    let ms = |samples: i32| format!("{:.1}", buffer_latency_ms(samples, rate));
+    match driver_kind(type_name) {
+        DriverKind::WasapiShared => format!(
+            "Other programs keep their sound. Windows mixes every program in steps of {} ms on this device, so the buffer cannot go below that. For lower latency choose the exclusive mode or an ASIO driver.",
+            ms(if period > 0 { period } else { 480 })
+        ),
+        DriverKind::WasapiLowLatency => {
+            if period > 0 && device.has_device && device.available_buffer_sizes <= 1 {
+                format!(
+                    "This device does not support a shorter period in shared mode (it stays at {} ms). Use the exclusive mode or an ASIO driver for lower latency.",
+                    ms(period)
+                )
+            } else {
+                "Shared like the normal mode, but asks Windows for a shorter mixing period. Only some drivers support it.".into()
+            }
+        }
+        DriverKind::WasapiExclusive => "LYNX SHARE uses the device alone: the lowest latency without ASIO, but other programs go silent while LYNX SHARE plays.".into(),
+        DriverKind::DirectSound => "Old Windows audio path with high latency. Use it only when the others fail.".into(),
+        DriverKind::Asio => "Low-latency drivers. LYNX ASIO, FL Studio ASIO and ASIO4ALL work with any device; a manufacturer's ASIO driver works with its own device.".into(),
+        DriverKind::LynxAsio => {
+            if facts.packaged {
+                "LYNX SHARE's own ASIO driver, with any device: playback and recording (microphone) at low latency. \"Driver settings...\" chooses shared or exclusive mode, the output and input devices and shows the latency. To use it in other programs, install LYNX SHARE from lynx-share.com (the installer registers it).".into()
+            } else {
+                "LYNX SHARE's own ASIO driver, with any device: playback and recording (microphone) at low latency. \"Driver settings...\" chooses shared or exclusive mode, the output and input devices and shows the latency. For other programs, run \"Register LYNX ASIO\" in LYNX SHARE's folder once.".into()
+            }
+        }
+        DriverKind::CoreAudio => "macOS's own audio system: low latency with any device, shared with other programs.".into(),
+        DriverKind::Alsa => "Talks to the sound card directly. Choose \"default\" or \"pipewire\" to share the device with other programs; a \"hw:\" device gives the lowest latency but takes the card for LYNX SHARE alone.".into(),
+        DriverKind::Jack => "Low latency, shared with other programs and routable. On current distributions PipeWire answers as JACK (package pipewire-jack); otherwise start a JACK server first.".into(),
+        DriverKind::Pipewire => "LYNX SHARE talks to PipeWire directly: low latency, shared with other programs. \"System default\" follows the output chosen in the system's sound settings (also when a device is plugged in or removed); LYNX SHARE appears as \"LYNX\" in pw-link, qpwgraph or Helvum.".into(),
+        DriverKind::Other => String::new(),
+    }
+}
+
 pub fn page_fields(page: super::settings::SettingsPage, ctx: &PageContext) -> Vec<Field> {
     use super::settings::SettingsPage as P;
     use FieldKind::*;
@@ -1241,6 +1557,31 @@ pub fn chooser_spec(kind: ChooserKind, user_themes_folder: &str, backgrounds_fol
     }
 }
 
+/// The theme's workspace image as a file (`imageFile`): empty is no image, an absolute path stays,
+/// a relative one lives in the Backgrounds folder.
+pub fn image_file(backgrounds_folder: &str, image: &str) -> Option<String> {
+    if image.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(image);
+    if path.is_absolute() {
+        Some(image.to_string())
+    } else {
+        Some(std::path::Path::new(backgrounds_folder).join(path).to_string_lossy().into_owned())
+    }
+}
+
+/// How a theme stores an image (`imagePathFor`): relative to the Backgrounds folder (with '/') when
+/// it is inside it, else its full path.
+pub fn image_path_for(backgrounds_folder: &str, file: &str) -> String {
+    let folder = std::path::Path::new(backgrounds_folder);
+    let path = std::path::Path::new(file);
+    match path.strip_prefix(folder) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative.to_string_lossy().replace('\\', "/"),
+        _ => file.to_string(),
+    }
+}
+
 /// What the theme page's files need from the host.
 pub trait ThemeFileHost {
     fn is_file(&mut self, path: &str) -> bool;
@@ -1343,6 +1684,56 @@ pub const TAB_GROUP_GAP: i32 = 12;
 /// Best tab width for `SettingsTab::getBestTabLength`.
 pub fn tab_length(text_width: f32, gap_before: bool) -> i32 {
     text_width.round() as i32 + 26 + if gap_before { TAB_GROUP_GAP } else { 0 }
+}
+
+/// The background a tab paints: the front tab's raised one, or the hover/press one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBg {
+    Front,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabTextRole {
+    Primary,
+    PrimaryFaded,
+    Secondary,
+}
+
+/// `SettingsTab::paintButton` as data: the area after the group gap, its background and accent
+/// underline (front tab), and the text's role, alpha (dimmed by a search with no match) and bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabPaint {
+    pub area: crate::dialogs::Rect,
+    pub bg: Option<(crate::dialogs::Rect, TabBg)>,
+    pub underline: Option<crate::dialogs::Rect>,
+    pub text_role: TabTextRole,
+    pub text_alpha: f32,
+    pub text_bounds: crate::dialogs::Rect,
+}
+
+pub fn tab_paint(active: crate::dialogs::Rect, gap: i32, front: bool, over: bool, down: bool, matches: i32) -> TabPaint {
+    use crate::dialogs::Rect;
+    let area = Rect { x: active.x + gap, y: active.y, w: active.w - gap, h: active.h };
+    let bg = (front || over || down).then(|| {
+        (Rect { x: area.x + 2, y: area.y + 3, w: area.w - 4, h: area.h - 6 }, if front { TabBg::Front } else { TabBg::Other })
+    });
+    let underline = front.then(|| Rect { x: area.x + 10, y: area.y + area.h - 2, w: area.w - 20, h: 2 });
+    let (text_role, base_alpha) = if front {
+        (TabTextRole::Primary, 1.0)
+    } else if over {
+        (TabTextRole::PrimaryFaded, 0.85)
+    } else {
+        (TabTextRole::Secondary, 1.0)
+    };
+    TabPaint {
+        area,
+        bg,
+        underline,
+        text_role,
+        text_alpha: base_alpha * if matches == 0 { 0.35 } else { 1.0 },
+        text_bounds: Rect { x: area.x + 4, y: area.y, w: area.w - 8, h: area.h },
+    }
 }
 
 /// Whether `x` hits the tab itself rather than its leading group gap (`SettingsTab::hitTest`).
@@ -1478,6 +1869,25 @@ mod tests {
         assert_eq!(bar.width(600), 340);
     }
 
+    // SettingsDialog.cpp ResetBar::resized
+    #[test]
+    fn the_reset_bar_places_its_buttons_for_each_state() {
+        use crate::dialogs::Rect;
+        let widths = [80, 50, 60, 45]; // the text: each button is 22 wider
+        let idle = reset_bar_layout(400, 30, ResetState::Idle, widths);
+        assert_eq!(idle.reset, Some(Rect { x: 298, y: 6, w: 102, h: 19 }));
+        assert_eq!((idle.confirm, idle.cancel, idle.undo, idle.line), (None, None, None, None));
+        let ask = reset_bar_layout(400, 30, ResetState::Confirm, widths);
+        assert_eq!(ask.cancel, Some(Rect { x: 318, y: 6, w: 82, h: 19 }));
+        assert_eq!(ask.confirm, Some(Rect { x: 240, y: 6, w: 72, h: 19 }));
+        assert_eq!(ask.line, Some(Rect { x: 0, y: 6, w: 232, h: 19 }));
+        let done = reset_bar_layout(400, 30, ResetState::Done, widths);
+        assert_eq!(done.undo, Some(Rect { x: 333, y: 6, w: 67, h: 19 }));
+        assert_eq!(done.line, Some(Rect { x: 0, y: 6, w: 325, h: 19 }));
+        // never wider than the bar
+        assert_eq!(reset_bar_layout(50, 30, ResetState::Idle, widths).reset, Some(Rect { x: 0, y: 6, w: 50, h: 19 }));
+    }
+
     #[derive(Default)]
     struct Host {
         reset: Vec<SettingsPage>,
@@ -1608,6 +2018,21 @@ mod tests {
         assert_eq!(page.spec.background, 0xff445566);
     }
 
+    // ThemeSettings.cpp ThemePage::editSoon (and Soon::timerCallback)
+    #[test]
+    fn a_knobs_change_waits_for_its_short_timer_before_the_save() {
+        let mut page = ThemePageModel::new(Spec::default());
+        assert!(!page.soon_fired());
+        page.edit_soon(|s| s.hue = 12.0);
+        assert_eq!(page.spec.hue, 12.0);
+        assert!(page.soon_pending);
+        assert!(!page.save_pending); // the save timer has not started yet
+        assert!(page.soon_fired());
+        assert!(!page.soon_pending && page.save_pending);
+        assert!(!page.soon_fired());
+        assert!(page.flush());
+    }
+
     #[test]
     fn the_ringed_preset_is_the_matching_one_else_the_default_look() {
         let a = Spec { accent: 0xff111111, ..Spec::default() };
@@ -1628,6 +2053,23 @@ mod tests {
         // a chosen preset stays chosen
         page.chosen = 1;
         assert_eq!(page.choose_default_look(&presets), 1);
+    }
+
+    // ThemeSettings.cpp ThemePage::refresh (the ringed preset)
+    #[test]
+    fn a_users_exact_preset_rings_over_a_built_in_look_alike() {
+        let look = Spec { accent: 0xff112233, background: 0xff445566, ..Spec::default() };
+        let builtin = ThemePreset { spec: look.clone(), file: None };
+        let user = ThemePreset { spec: look.clone(), file: Some("/t/mine.lynxtheme".into()) };
+        let page = ThemePageModel::new(look.clone());
+        assert_eq!(page.matching_preset(&[builtin.clone()]), 0);
+        assert_eq!(page.matching_preset(&[builtin.clone(), user]), 1);
+        // a change of the adjustments drops the built-in match; an exact user preset still rings
+        let mut adjusted = page;
+        adjusted.spec.hue = 12.0;
+        assert_eq!(adjusted.matching_preset(&[builtin]), -1);
+        let exact = ThemePreset { spec: adjusted.spec.clone(), file: Some("/t/exact.lynxtheme".into()) };
+        assert_eq!(adjusted.matching_preset(&[exact]), 0);
     }
 
     #[test]
@@ -1853,6 +2295,22 @@ mod tests {
         assert_eq!(thumbnail_cache_key(&user, 5), "/t/mine.lynxtheme:5");
     }
 
+    // ThemeSettings.cpp imageFile / imagePathFor
+    #[test]
+    fn a_workspace_image_is_stored_relative_to_its_folder() {
+        assert_eq!(image_file("/bg", ""), None);
+        assert_eq!(image_file("/bg", "/pics/wall.png"), Some("/pics/wall.png".into()));
+        assert_eq!(image_file("/bg", "wall.png"), Some("/bg/wall.png".into()));
+        assert_eq!(image_file("/bg/", "sub/wall.png"), Some("/bg/sub/wall.png".into()));
+        // inside the folder: relative, with '/'
+        assert_eq!(image_path_for("/bg", "/bg/wall.png"), "wall.png");
+        assert_eq!(image_path_for("/bg", "/bg/sub/wall.png"), "sub/wall.png");
+        // outside, a sibling with the same prefix, or the folder itself: the full path
+        assert_eq!(image_path_for("/bg", "/pics/wall.png"), "/pics/wall.png");
+        assert_eq!(image_path_for("/bg", "/bg2/wall.png"), "/bg2/wall.png");
+        assert_eq!(image_path_for("/bg", "/bg"), "/bg");
+    }
+
     #[test]
     fn the_theme_file_choosers_decide_as_the_cpp() {
         struct Fake {
@@ -1952,6 +2410,150 @@ mod tests {
         assert!(d.update(0, -3));
     }
 
+    // SettingsPages.cpp Rows::h
+    #[test]
+    fn rows_grow_with_the_text_size_but_never_shrink() {
+        assert_eq!(scaled_row_height(26, 100), 26);
+        assert_eq!(scaled_row_height(26, 150), 39);
+        assert_eq!(scaled_row_height(24, 125), 30);
+        assert_eq!(scaled_row_height(18, 133), 24);
+        // under 100 % the rows keep their height
+        assert_eq!(scaled_row_height(26, 80), 26);
+        assert_eq!(scaled_row_height(26, 0), 26);
+    }
+
+    // SettingsPages.cpp Rows (the cursor)
+    #[test]
+    fn rows_place_sections_controls_and_full_rows() {
+        use crate::dialogs::Rect;
+        let mut r = Rows::new(400);
+        assert_eq!(r.area, Rect { x: 20, y: 14, w: 360, h: 100000 });
+        assert_eq!((r.y, r.bottom()), (14, 28));
+        // the first section has no 10 px above it; the next one does
+        assert_eq!(r.section(true, 100), Rect { x: 20, y: 14, w: 360, h: 24 });
+        assert_eq!(r.y, 43);
+        assert_eq!(r.section(false, 150), Rect { x: 20, y: 53, w: 360, h: 36 });
+        assert_eq!(r.y, 94);
+        // a full row and an indented one
+        let mut f = Rows::new(400);
+        assert_eq!(f.full(26, 100), Rect { x: 20, y: 14, w: 360, h: 26 });
+        assert_eq!(f.y, 45);
+        assert_eq!(f.indented(26, 100), Rect { x: 210, y: 45, w: 170, h: 26 });
+        // a caption beside its control; a control width of 0 fills the rest
+        let mut c = Rows::new(400);
+        assert_eq!(
+            c.row(false, 260, 26, 100),
+            RowPlacement {
+                label: Rect { x: 20, y: 14, w: 190, h: 26 },
+                label_on_own_line: false,
+                control: Rect { x: 210, y: 14, w: 260, h: 26 },
+            }
+        );
+        assert_eq!(c.y, 45);
+        assert_eq!(c.row(false, 0, 26, 100).control.w, 170);
+        // a long caption goes above the control
+        let mut w = Rows::new(400);
+        let wide = w.row(true, 260, 26, 100);
+        assert_eq!(wide.label, Rect { x: 20, y: 14, w: 360, h: 18 });
+        assert!(wide.label_on_own_line);
+        assert_eq!(wide.control, Rect { x: 210, y: 32, w: 260, h: 26 });
+        assert_eq!(w.y, 63);
+    }
+
+    // SettingsPages.cpp Rows::indentedNote / note
+    #[test]
+    fn notes_take_the_height_their_text_needs() {
+        use crate::dialogs::Rect;
+        // at 100 % a note that fits keeps the ordinary row
+        let mut r = Rows::new(400);
+        assert_eq!(r.indented_note(26, true, 0, 0, 100, |w| { assert_eq!(w, 170); 10.0 }), Rect { x: 210, y: 14, w: 170, h: 26 });
+        assert_eq!(r.y, 45);
+        // one that needs more gets it
+        let mut r = Rows::new(400);
+        assert_eq!(r.indented_note(26, false, 4, 2, 100, |w| { assert_eq!(w, 356); 40.2 }), Rect { x: 20, y: 14, w: 360, h: 45 });
+        assert_eq!(r.y, 64);
+        // a larger text size always measures
+        let mut r = Rows::new(400);
+        assert_eq!(r.indented_note(26, true, 0, 0, 150, |_| 1.0), Rect { x: 210, y: 14, w: 170, h: 39 });
+        // a note: min height, or the layout's + border + 1, lifted
+        let mut r = Rows::new(400);
+        assert_eq!(r.note(26, 3, true, 4, 2, 100, |w| { assert_eq!(w, 166); 10.0 }), Rect { x: 210, y: 11, w: 170, h: 26 });
+        assert_eq!(r.y, 45);
+        let mut r = Rows::new(400);
+        assert_eq!(r.note(26, 3, false, 4, 2, 100, |_| 40.2), Rect { x: 20, y: 11, w: 360, h: 44 });
+        assert_eq!(r.y, 63);
+    }
+
+    // SettingsPages.cpp ExtrasPage::linesOf / widthOf
+    #[test]
+    fn the_extras_page_sizes_its_buttons_and_wraps_its_notes() {
+        assert_eq!(extras_note_width(200, 4), 192);
+        assert_eq!(extras_note_width(20, 4), 40); // the 40 px floor
+        assert_eq!(extras_note_width(200, 20), 178); // borders + 2, at least 8
+        assert_eq!(extras_note_width(20, 20), 40);
+        assert_eq!(extras_note_lines(200, 4, |w| { assert_eq!(w, 192); 3 }), 3);
+        assert_eq!(extras_note_lines(200, 4, |_| 0), 1); // always a line
+        assert_eq!(extras_button_width(0, 100), 90);
+        assert_eq!(extras_button_width(100, 100), 128);
+        assert_eq!(extras_button_width(500, 100), 420);
+        assert_eq!(extras_button_width(500, 150), 528);
+        assert_eq!(extras_button_width(1000, 150), 630);
+    }
+
+    // SettingsPages.cpp AudioPage::driverDisplayName
+    #[test]
+    fn a_driver_type_gets_its_friendly_name() {
+        assert_eq!(driver_display_name("Windows Audio"), "Windows Audio (shared)");
+        assert_eq!(driver_display_name("Windows Audio (Low Latency Mode)"), "Windows Audio (shared, low-latency period)");
+        assert_eq!(driver_display_name("Windows Audio (Exclusive Mode)"), "Windows Audio (exclusive, lowest latency)");
+        assert_eq!(driver_display_name("DirectSound"), "DirectSound (legacy)");
+        assert_eq!(driver_display_name("ASIO"), "ASIO");
+        assert_eq!(driver_display_name("LYNX ASIO"), "LYNX ASIO (built in)");
+        assert_eq!(driver_display_name("CoreAudio"), "Core Audio");
+        assert_eq!(driver_display_name("ALSA"), "ALSA");
+        assert_eq!(driver_display_name("JACK"), "JACK / PipeWire");
+        assert_eq!(driver_display_name("PipeWire"), "PipeWire (native)");
+        // an unknown type keeps its own name
+        assert_eq!(driver_display_name("Some Driver"), "Some Driver");
+    }
+
+    // SettingsPages.cpp AudioPage::driverExplanation
+    #[test]
+    fn a_driver_explains_what_it_does_and_its_period() {
+        let none = DriverFacts::default();
+        assert_eq!(driver_explanation("Some Driver", &none), "");
+        // shared: the device's period, else the 480-sample default, at 48 kHz
+        let shared = driver_explanation("Windows Audio", &none);
+        assert!(shared.starts_with("Other programs keep their sound."));
+        assert!(shared.contains("steps of 10.0 ms"));
+        let device = DriverFacts {
+            device: DriverDevice { has_device: true, sample_rate: 44100.0, default_buffer_size: 441, available_buffer_sizes: 3 },
+            packaged: false,
+        };
+        assert!(driver_explanation("Windows Audio", &device).contains("steps of 10.0 ms"));
+        let device960 = DriverFacts { device: DriverDevice { default_buffer_size: 960, ..device.device }, ..device };
+        assert!(driver_explanation("Windows Audio", &device960).contains("steps of 21.8 ms"));
+        // low latency: with one available period it says the device stays there
+        let stays = DriverFacts { device: DriverDevice { available_buffer_sizes: 1, ..device.device }, ..device };
+        assert!(driver_explanation("Windows Audio (Low Latency Mode)", &stays).contains("it stays at 10.0 ms"));
+        assert_eq!(
+            driver_explanation("Windows Audio (Low Latency Mode)", &device),
+            "Shared like the normal mode, but asks Windows for a shorter mixing period. Only some drivers support it."
+        );
+        // the fixed texts
+        assert!(driver_explanation("DirectSound", &none).starts_with("Old Windows audio path"));
+        assert!(driver_explanation("ASIO", &none).contains("LYNX ASIO, FL Studio ASIO and ASIO4ALL"));
+        assert!(driver_explanation("CoreAudio", &none).starts_with("macOS's own audio system"));
+        assert!(driver_explanation("ALSA", &none).contains("\"hw:\" device"));
+        assert!(driver_explanation("JACK", &none).contains("package pipewire-jack"));
+        assert!(driver_explanation("PipeWire", &none).contains("qpwgraph"));
+        assert!(driver_explanation("Windows Audio (Exclusive Mode)", &none).contains("uses the device alone"));
+        // LYNX ASIO: the Store build points at the installer, the other at the registration
+        let packaged = DriverFacts { packaged: true, ..none };
+        assert!(driver_explanation("LYNX ASIO", &packaged).contains("install LYNX SHARE from lynx-share.com"));
+        assert!(driver_explanation("LYNX ASIO", &none).contains("Register LYNX ASIO"));
+    }
+
     #[test]
     fn every_page_has_its_fields_and_the_rules_show_and_enable() {
         let ctx = PageContext::default();
@@ -2019,6 +2621,33 @@ mod tests {
         assert_eq!(tab_text_alpha_multiplier(-1), 1.0);
         assert_eq!(tab_text_alpha_multiplier(0), 0.35);
         assert_eq!(tab_text_alpha_multiplier(3), 1.0);
+    }
+
+    // SettingsDialog.cpp SettingsTab::paintButton
+    #[test]
+    fn the_settings_tab_paints_its_area_and_dims_without_a_match() {
+        use crate::dialogs::Rect;
+        let active = Rect { x: 100, y: 0, w: 80, h: 30 };
+        let front = tab_paint(active, TAB_GROUP_GAP, true, false, false, -1);
+        assert_eq!(front.area, Rect { x: 112, y: 0, w: 68, h: 30 });
+        assert_eq!(front.bg, Some((Rect { x: 114, y: 3, w: 64, h: 24 }, TabBg::Front)));
+        assert_eq!(front.underline, Some(Rect { x: 122, y: 28, w: 48, h: 2 }));
+        assert_eq!(front.text_role, TabTextRole::Primary);
+        assert_eq!(front.text_alpha, 1.0);
+        assert_eq!(front.text_bounds, Rect { x: 116, y: 0, w: 60, h: 30 });
+        // not front: the hover/press background, no underline; hover fades the primary text
+        let over = tab_paint(active, TAB_GROUP_GAP, false, true, false, 2);
+        assert_eq!(over.bg, Some((Rect { x: 114, y: 3, w: 64, h: 24 }, TabBg::Other)));
+        assert_eq!(over.underline, None);
+        assert_eq!(over.text_role, TabTextRole::PrimaryFaded);
+        assert_eq!(over.text_alpha, 0.85);
+        // nothing over it: no background, secondary text
+        let plain = tab_paint(active, TAB_GROUP_GAP, false, false, false, 1);
+        assert_eq!(plain.bg, None);
+        assert_eq!(plain.text_role, TabTextRole::Secondary);
+        // a search with no match dims the text (on top of the hover fade)
+        assert_eq!(tab_paint(active, TAB_GROUP_GAP, true, false, false, 0).text_alpha, 0.35);
+        assert!((tab_paint(active, TAB_GROUP_GAP, false, true, false, 0).text_alpha - 0.2975).abs() < 1e-6);
     }
 
     #[test]

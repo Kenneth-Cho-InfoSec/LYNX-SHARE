@@ -289,6 +289,103 @@ mod tests {
     }
 
     #[test]
+    fn the_wrappers_frame_their_stream() {
+        let mut s = Bytes(Vec::new());
+        s.i(0x1122_3344);
+        s.i(0x5566_7788);
+        let w = wrapped(&s.0);
+        assert_eq!(&w[0..12], &[0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&w[12..], &s.0);
+
+        let e = exo_wrapped(&s.0);
+        assert_eq!(&e[0..16], &[1, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&e[16..24], &s.0);
+        assert_eq!(e.len(), 16 + 8 + 68);
+        assert!(e[24..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn the_name_field_is_nine_bytes_including_the_terminator() {
+        let mut b = Bytes(Vec::new());
+        b.name("Kepler-1");
+        assert_eq!(&b.0[0..4], &9u32.to_le_bytes());
+        assert_eq!(&b.0[4..], b"Kepler-1\0");
+
+        // the C++ reads exactly nine bytes from the literal, so a longer name is cut
+        let mut b = Bytes(Vec::new());
+        b.name("Kepler-2 is long");
+        assert_eq!(&b.0[4..], b"Kepler-2 ");
+    }
+
+    #[test]
+    fn the_state_readers_need_the_whole_parameter_block() {
+        for (at, count, read) in [
+            (PANEL_AT, PANEL_COUNT, table_of_state as fn(&[u8]) -> Option<ParamTable>),
+            (EXO_AT, EXO_COUNT, exo_table_of_state as fn(&[u8]) -> Option<ParamTable>),
+        ] {
+            assert!(read(&vec![0; at + 4 * count - 1]).is_none());
+            let mut state = vec![0; at + 4 * count];
+            state[at..at + 4].copy_from_slice(&1.5f32.to_le_bytes());
+            let table = read(&state).unwrap();
+            assert_eq!(table.len(), count);
+            assert_eq!(table.get(0), Some(1.5));
+            assert_eq!(table.get(count as i32 - 1), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn plain_saw_is_the_default_panel_and_the_volume_trim_clamps() {
+        let bank = bank();
+        let plain = bank.iter().find(|p| p.name == "Plain Saw").unwrap();
+        use Panel::*;
+        assert_eq!(plain.params.get(ArpRate as i32), Some(0.5));
+        assert_eq!(plain.params.get(PwAmount as i32), Some(0.4));
+        assert_eq!(plain.params.get(SawOn as i32), Some(1.0));
+        assert_eq!(plain.params.get(Cutoff as i32), Some(0.6));
+        assert_eq!(plain.params.get(Attack as i32), Some(0.05));
+        assert_eq!(plain.params.get(Octave as i32), Some(0.5));
+        // trimDb("Kepler", "Plain Saw") = -1.5 dB
+        let expected = 0.55 * 10f32.powf(-1.5 / 20.0);
+        assert!((plain.params.get(Volume as i32).unwrap() - expected).abs() < 1e-5);
+
+        // +7.2 dB would pass 1.0, so the clamp holds it there
+        let chorus = bank.iter().find(|p| p.name == "Chorus Pluck").unwrap();
+        assert_eq!(chorus.params.get(Volume as i32), Some(1.0));
+    }
+
+    #[test]
+    fn exo_presets_start_from_the_make_exo_defaults() {
+        let bank = exo_bank();
+        let two = bank.iter().find(|p| p.name == "Two Saws").unwrap();
+        assert_eq!(two.params.len(), EXO_COUNT);
+        assert_eq!(two.params.get(0x6e), Some(0.0)); // delay off
+        assert_eq!(two.params.get(0x25), Some(0.6)); // cutoff
+        assert_eq!(two.params.get(0x26), Some(0.15)); // resonance
+        assert_eq!(two.params.get(0x2c), Some(0.3)); // env amount
+        assert_eq!(two.params.get(0x3d), Some(0.05)); // attack
+        assert_eq!(two.params.get(0x48), Some(0.5)); // volume
+        assert_eq!(two.params.get(0x0c), Some(1.0)); // its own values
+        assert_eq!(two.params.get(0x0e), Some(0.45));
+        let echo = bank.iter().find(|p| p.name == "Echo Pluck").unwrap();
+        assert_eq!(echo.params.get(0x6e), Some(1.0)); // this one asks for the delay
+    }
+
+    #[test]
+    fn an_existing_sample_path_is_kept() {
+        for (preset, kind, path) in [
+            (bank().remove(0), InstrumentKind::Kepler, "lynxdata:kepler/1"),
+            (exo_bank().remove(0), InstrumentKind::KeplerExo, "lynxdata:keplerexo/1"),
+        ] {
+            let mut channel = ChannelDef { instrument: kind, sample_path: "custom.wav".to_owned(), ..ChannelDef::default() };
+            preset.apply(&mut channel);
+            assert_eq!(channel.sample_path, "custom.wav");
+            let mut channel = ChannelDef { instrument: kind, ..ChannelDef::default() };
+            preset.apply(&mut channel);
+            assert_eq!(channel.sample_path, path);
+        }
+    }
+
+    #[test]
     fn the_registry_takes_the_banks() {
         register();
         register_exo();

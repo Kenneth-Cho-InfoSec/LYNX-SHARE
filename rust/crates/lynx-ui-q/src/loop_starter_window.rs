@@ -517,6 +517,60 @@ mod tests {
     }
 
     #[test]
+    fn lookup_bounds() {
+        let mut song = song_with_channels(2, &[channel(2, "kick"), channel(0, "hat")]);
+        song.bpm = 120.4;
+        // a current pattern outside the song
+        song.current_pattern = -1;
+        assert_eq!(current_loop_pattern(&song), -1);
+        song.current_pattern = 2;
+        assert_eq!(current_loop_pattern(&song), -1);
+        // a pattern index outside the song has no channels
+        assert!(channels_here(&song, 2).is_empty());
+        assert_eq!(channels_here(&song, 0), vec![1]);
+        // a channel whose pattern is outside the song has no genre
+        assert_eq!(genre_of(&song, 0), "");
+        // the change key of an out-of-range pattern: no rows, "-" and the tempo
+        let key = shown_key(&song, 2);
+        assert_eq!(key[key.len() - 2], "-");
+        assert_eq!(key[key.len() - 1], "120");
+        assert_eq!(info_text(&song, 2), tr("The current pattern is not a Loop Starter pattern."));
+        // rows below two take two rows' height; a value twice in a combo box is at its first index
+        assert_eq!(ideal_height(1), ideal_height(2));
+        assert_eq!(item_index(&["a".to_string(), "b".to_string(), "a".to_string()], "a"), Some(0));
+    }
+
+    #[test]
+    fn sample_and_menu_edges() {
+        // no category: no name, the built-in drum's default
+        let mut c = channel(0, "");
+        apply_sample(&mut c, "");
+        assert_eq!((c.instrument, c.name.as_str()), (InstrumentKind::Hat, ""));
+        // a channel whose pattern is outside the song still gets the menu, with the usual categories
+        let mut song = song_with_channels(2, &[channel(2, "unknown")]);
+        let menu = channel_menu(&song, 0, &Config::default()).unwrap();
+        let items: Vec<&ChannelMenuItem> = menu
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                ChannelMenuEntry::Item(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 3 + 11);
+        // no one-shot category is ticked when the channel's category is not listed
+        assert!(items
+            .iter()
+            .filter(|i| matches!(i.action, ChannelMenuAction::SetCategory(_)))
+            .all(|i| !i.ticked));
+        // an unlocked channel's item locks it
+        assert_eq!(items[2].action, ChannelMenuAction::SetLocked(true));
+        song.channels.edit()[0].loop_starter_locked = true;
+        let items = channel_menu(&song, 0, &Config::default()).unwrap().entries;
+        assert!(items.iter().any(|e| matches!(e, ChannelMenuEntry::Item(i) if i.action == ChannelMenuAction::SetLocked(false))));
+    }
+
+    #[test]
     fn the_channel_menu() {
         let config = Config {
             default_genre: "trap".into(),

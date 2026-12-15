@@ -46,12 +46,25 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
   ellipsis decision (measuring and drawing the glyphs are the host's).
 - `knob_geometry.rs` ← `PluginSkin.cpp` (Glow) + `PluginStyles.inc` (Neon/Hardware/Vivid):
   the 270° value arc, grown knob cell, and each style's ring/track, cap, pointer, ticks,
-  segment ring, lamp ring, skirt/top and knurling teeth (stroking/colour/glow are host glue).
+  segment ring, lamp ring, skirt/top and knurling teeth, plus the Glow knob's cap shadow,
+  machining rings, drag halo, pointer line and hot tip (stroking/colour/glow are host glue).
+- `skin_meter.rs` ← `PluginSkin.cpp` (Glow): the LED ladder's gaps, a meter's lit part, glow,
+  peak tick and glass, the one-colour meter and the value plate's shadow height (colours and
+  stroking are host glue).
+- `skin_shapes.rs` ← `PluginSkin.cpp` (Glow): the header's wash spans, glass and accent edge,
+  a well's inner shadows and lip, a button's lit spill / sheen or drop shadow, the switch pill's
+  knob, the selector's highlight, a section's shadows / sheen / tint spans, a section title's dot,
+  text and hairlines, a floating panel's glow and rims, the bottom bar's lines, the brand mark's
+  disc and picture, a slider's track / fill / thumb / LED, the power LED and the value plate
+  (colours and stroking are host glue).
+- `skin_surface.rs` ← `PluginSkin.cpp` (Glow): the canvas's aurora blobs, grain flag, second
+  blob's hue shift and vignette, and the bloom sprite's quantised alpha and gradient.
 - `thumbs.rs` ← `PluginThumbs.h/.cpp`: picture budget, `fileNameFor` (slug + FNV-1a), shrink
-  size / halvings, version folder, `fileFor`, and the editor picture's content area / trimming.
+  size / halvings, version folder, `fileFor`, the editor picture's content area / trimming, and
+  the demo voice's sample buffer (writing the WAV is host glue).
 - `presets.rs` ← `PluginPresetMenu.{h,cpp}`: preset extensions, `.lynxpreset` size/header checks,
   formats, save wildcard, ownership, `PresetStore`, sorted user presets, bar entries, current
-  index, stepping and position text.
+  index, stepping, position text and the preset bar's menu structure.
 - `picker.rs` ← `PluginPicker.cpp` + `core/PluginCatalog.{h,cpp}` (categories, `select`,
   `vendors`, `countIn`) + `core/PluginPicks.h` (`pushRecent`, `parseRecent`, `formatRecent`,
   `formatRank`, `groupKey`, `groupByFormat`): the picker's entry building (32/64-bit combining,
@@ -78,9 +91,9 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
 - `preset_io.rs`: the preset bar's file I/O through `PresetStore` and `HostedPlugin` (read, header
   and size checks, state save/load, write) over `preset_container`.
 - `window.rs` ← `PluginWindow.cpp`: `crashPrompt`, `alwaysSeparateHint`,
-  `canAlwaysRunSeparately`, `allPluginParameterTargets`, the wrapper settings pages, the Processing
-  menu (buffer options, separate-process choices, MIDI input port), `moduleOfPlugin`, `bitsText`,
-  the latency line and the MIDI port combo ids.
+  `canAlwaysRunSeparately`, `allPluginParameterTargets`, the wrapper settings pages (tabs, option
+  row state, section rows), the Processing menu (buffer options, separate-process choices, MIDI
+  input port), `moduleOfPlugin`, `bitsText`, the latency line and the MIDI port combo ids.
 - `monitor.rs` ← `PluginMonitorWindow.cpp`: the dropout sentence (over `dropouts::DropoutInfo`),
   millisecond read-outs and load bands.
 - `off_panel.rs` ← `PluginsOffPanel.cpp`: row state tag, failure reason, row line, button rules,
@@ -115,13 +128,15 @@ Once `lynx-core` has these, the modules move there and the UI imports them.
 
 ## Tests
 
-`cargo test -p lynx-ui-l`: 137 tests (static count). They cover the ported core models (art ids,
+`cargo test -p lynx-ui-l`: 155 tests (static count). They cover the ported core models (art ids,
 preset mix, natural order and merged preset listing, the detail chain, plugin drop), the preset
 bar and file I/O, the `.lynxpreset` container and VST2 `.fxp/.fxb` format, the perfmon model, the
 PNG decoder and picker scaling, the off-panel controller, the monitor filter, FL's tile packing,
 tab font size and list columns, PNG headers and the picture-loading decisions, the manager's table
 interactions, the wrapper pages and Processing menu, the dropout sentences, the scripted key-test
-run, the header title's fitting and two-line layout, and the Glow/Neon/Hardware/Vivid knob geometry.
+run, the header title's fitting and two-line layout, and the Glow/Neon/Hardware/Vivid knob,
+meter, header, button, switch, selector, well, slider, power LED, value plate, canvas and bloom
+geometry.
 
 No matching `tests/*Tests.inc` covers these helpers directly. The core tests that do exist
 (`PluginDrop190hfTests.inc`, `PluginPresets162Tests.inc`, …) target the C++ core and are the

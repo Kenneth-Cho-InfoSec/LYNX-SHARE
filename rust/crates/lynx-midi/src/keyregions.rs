@@ -1320,6 +1320,59 @@ mod region_tests {
         assert_eq!(key_from_fl(0, c_major.fl_scale, 0), Some(c_major));
         assert_eq!(key_from_fl(0, -1, 0), None);
         assert_eq!(key_from_fl(-12, c_major.fl_scale, mask), Some(c_major));
+
+        // KeyRegions190nuTests.inc: keys190nu_fl_fields (the masks FL 2026 wrote)
+        assert_eq!(mask, 1322);
+        assert_eq!(fl_out_of_scale_mask(key(9, "Minor Natural (Aeolian)")), 1322);
+        assert_eq!(fl_out_of_scale_mask(key(0, "Minor Harmonic")), 1190);
+        assert_eq!(fl_out_of_scale_mask(key(0, "Major Pentatonic")), 1387);
+        // FL's own A minor marker carried scale index 0 with the A minor mask: the mask decides
+        let a = key_from_fl(9, 0, 1322).unwrap();
+        assert_eq!((a.root, a.fl_scale), (9, minor_scale()));
+        assert_eq!(key_from_fl(0, 7, 1190).unwrap().fl_scale, 7);
+        assert_eq!(key_from_fl(0, 4, 0).unwrap().fl_scale, 4); // no mask: the index
+        assert_eq!(key_from_fl(0, -1, 0), None);
+    }
+
+    #[test]
+    fn keys190nu_markers_and_spans() {
+        use lynx_core::song::marker::Marker;
+        let bar = 4 * PPQ;
+        let mut p = Pattern::default();
+        assert!(!has_key_markers(&p));
+        let s = spans(&p, 3840);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].state.kind, StateKind::Editor);
+        add_key_marker(&mut p, 0, State { kind: StateKind::Key, value: key(0, "Major (Ionian)") });
+        add_key_marker(&mut p, 2 * bar, State { kind: StateKind::Key, value: key(0, "Minor Natural (Aeolian)") });
+        assert_eq!(p.markers.len(), 2);
+        assert_eq!(p.markers[0].name, "C Major (Ionian)");
+        assert_eq!(p.markers[1].name, "C Minor Natural (Aeolian)");
+        assert_eq!(p.markers[1].action, Marker::KEY_SCALE);
+        assert_eq!(p.markers[1].numerator, 0);
+        assert_eq!(state_at(&p, bar).value, key(0, "Major (Ionian)"));
+        assert_eq!(state_at(&p, 2 * bar).value, key(0, "Minor Natural (Aeolian)"));
+        let s = spans(&p, 4 * bar);
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].from, s[0].to, s[1].to), (0, 2 * bar, 4 * bar));
+        assert!(degrees_of(s[1].state.value).contains(63) && !degrees_of(s[1].state.value).contains(64));
+        // a key marker at the same tick takes the new key; FL renames it after the key
+        add_key_marker(&mut p, 2 * bar, State { kind: StateKind::Key, value: key(9, "Minor Natural (Aeolian)") });
+        assert_eq!(p.markers.len(), 2);
+        assert_eq!(p.markers[1].name, "A Minor Natural (Aeolian)");
+        // a typed name stays
+        p.markers[1].name = "Chorus".to_string();
+        set_state(&mut p.markers[1], State { kind: StateKind::Key, value: key(9, "Minor Harmonic") });
+        assert_eq!(p.markers[1].name, "Chorus");
+        assert_eq!(key_of(&p.markers[1]).unwrap().fl_scale, fl_scale_named("Minor Harmonic"));
+        // Default / Black notes
+        set_state(&mut p.markers[0], State { kind: StateKind::None, value: Key { root: 0, fl_scale: 0 } });
+        assert_eq!(state_at(&p, 0).kind, StateKind::None);
+        assert_eq!(p.markers[0].name, "Black notes");
+        assert_eq!(key_of(&p.markers[0]), None);
+        set_state(&mut p.markers[0], State { kind: StateKind::Editor, value: Key { root: 0, fl_scale: 0 } });
+        assert_eq!(state_at(&p, 0).kind, StateKind::Editor);
+        assert_eq!(p.markers[0].key_fl_scale, DEFAULT_SCALE);
     }
 
     #[test]

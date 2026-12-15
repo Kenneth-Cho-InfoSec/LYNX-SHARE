@@ -408,6 +408,18 @@ pub fn reset_bar_scroll_area(content_top: i32, content_bottom: i32, limit: i32) 
     dialog_rules::scroll_area(content_top, content_bottom, limit)
 }
 
+/// The combo entry closest to `value` (`GeneralPage::selectNearest`): the first one wins a tie, and
+/// an empty list gives 0 (JUCE's `getItemId` out of range).
+pub fn nearest_option(ids: &[i32], value: i32) -> i32 {
+    let mut best = ids.first().copied().unwrap_or(0);
+    for &id in ids {
+        if (id - value).abs() < (best - value).abs() {
+            best = id;
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +558,18 @@ mod tests {
         assert_eq!(scroll_to_show(0, 100, 20, 300), 0); // in view: no move
         assert_eq!(scroll_to_show(0, 500, 20, 300), 400); // below: a third from the top
         assert_eq!(scroll_to_show(400, 100, 20, 300), 0); // above: at the top
+    }
+
+    // SettingsPages.cpp GeneralPage::selectNearest
+    #[test]
+    fn a_combo_shows_the_entry_nearest_its_value() {
+        let ids = [1, 2, 5, 10];
+        assert_eq!(nearest_option(&ids, 4), 5);
+        assert_eq!(nearest_option(&ids, 8), 10);
+        assert_eq!(nearest_option(&ids, -5), 1);
+        assert_eq!(nearest_option(&ids, 100), 10);
+        // a tie keeps the first entry
+        assert_eq!(nearest_option(&[1, 5], 3), 1);
+        assert_eq!(nearest_option(&[], 3), 0);
     }
 }

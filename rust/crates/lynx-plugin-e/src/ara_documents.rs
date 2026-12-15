@@ -506,6 +506,131 @@ mod tests {
     }
 
     #[test]
+    fn base64_padding_ends_a_block_and_junk_fails() {
+        // the trailing bits of the last group before '=' are padding and are dropped
+        assert_eq!(base64_decode("Zh==").unwrap(), b"f");
+        assert_eq!(base64_decode("Zm8=").unwrap(), b"fo");
+        // a block after the padding starts over (the C++ keeps decoding)
+        assert_eq!(base64_decode("Zg==Zg==").unwrap(), b"ff");
+        // whitespace anywhere is skipped, even alone
+        assert_eq!(base64_decode(" Z m 9 v \n").unwrap(), b"foo");
+        assert_eq!(base64_decode(" \t\r\n").unwrap(), Vec::<u8>::new());
+        // an unknown character fails the whole decode, before or after valid data
+        assert_eq!(base64_decode("!Zm9v"), None);
+        assert_eq!(base64_decode("Zm9v!"), None);
+        // empty text is an empty archive, not a failure
+        assert_eq!(base64_decode("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn an_empty_saved_archive_restores_as_empty_edits() {
+        let empty = AraDocumentArchive { plugin_id: "p".to_owned(), archive: String::new(), archive_id: String::new() };
+        let restore = archive_restore(&empty, "own-id").unwrap();
+        assert_eq!(restore.data, Vec::<u8>::new());
+        assert_eq!(restore.archive_id, "own-id");
+    }
+
+    #[test]
+    fn pending_archives_take_the_last_of_one_plugin_and_leave_unmentioned_ones() {
+        let doc = |id: &str, archive: &str| AraDocumentArchive {
+            plugin_id: id.to_owned(),
+            archive: archive.to_owned(),
+            archive_id: String::new(),
+        };
+        let mut pending = vec![doc("a", "old"), doc("keep", "k")];
+        // the same plugin twice in one project: each replaces the earlier, so the last wins
+        merge_pending_archives(&mut pending, &[doc("a", "new1"), doc("a", "new2")], |_| false);
+        assert_eq!(pending, vec![doc("a", "new2"), doc("keep", "k")]);
+        // a made document's archive never touches pending; one not mentioned stays
+        merge_pending_archives(&mut pending, &[doc("a", "ignored")], |id| id == "a");
+        assert_eq!(pending, vec![doc("a", "new2"), doc("keep", "k")]);
+    }
+
+    #[test]
+    fn saved_archives_come_first_and_cover_their_pending_ones() {
+        let doc = |id: &str, archive: &str| AraDocumentArchive {
+            plugin_id: id.to_owned(),
+            archive: archive.to_owned(),
+            archive_id: String::new(),
+        };
+        let stored = vec![doc("b", "stored-b"), doc("a", "stored-a")];
+        let pending = vec![doc("a", "pending-a"), doc("c", "pending-c"), doc("b", "pending-b")];
+        // the document's own archive wins over the project's pending one, order kept
+        assert_eq!(
+            archives_with_pending(stored, &pending),
+            vec![doc("b", "stored-b"), doc("a", "stored-a"), doc("c", "pending-c")]
+        );
+        // nothing stored: the pending archives are the output
+        assert_eq!(archives_with_pending(Vec::new(), &pending), pending);
+    }
+
+    #[test]
+    fn a_channel_is_seen_again_on_every_pass() {
+        let mut existing = BTreeMap::new();
+        existing.insert(5, ChannelEntry { uid: 5, path: "a.wav".to_owned(), seen: true });
+        let plan = plan_channels(&mut existing, &[(5, "a.wav".to_owned()), (6, "a.wav".to_owned())]);
+        assert_eq!(plan.kept, vec![5]);
+        assert_eq!(plan.created, vec![6]);
+        // a channel seen on the last pass but not wanted now is removed: the mark resets each pass
+        let plan = plan_channels(&mut existing, &[(6, "a.wav".to_owned())]);
+        assert_eq!(plan.removed, vec![5]);
+        assert_eq!(plan.kept, vec![6]);
+        assert!(existing[&6].seen);
+        // an empty wanted list empties the map
+        let plan = plan_channels(&mut existing, &[]);
+        assert_eq!(plan.removed, vec![6]);
+        assert!(existing.is_empty());
+    }
+
+    #[test]
+    fn ara_channels_group_in_order_and_skip_only_failed_plugins() {
+        let mut song = song_with_clips(); // channel 0: Melodyne, channel 1: no ARA
+        let mut second = song.channels.vec()[0].clone();
+        second.uid = 79;
+        song.channels.push(second); // channel 2: Melodyne again
+        let mut other = song.channels.vec()[0].clone();
+        other.uid = 80;
+        other.ara.plugin_id = "VST3-Other".to_owned();
+        song.channels.push(other); // channel 3: another plugin
+
+        let by = ara_channels_by_plugin(&song, |_| false);
+        assert_eq!(by.get("VST3-Melodyne-1234").unwrap(), &vec![0, 2]);
+        assert_eq!(by.get("VST3-Other").unwrap(), &vec![3]);
+
+        // only the failed plugin is left out, the others are still grouped
+        let by = ara_channels_by_plugin(&song, |id| id == "VST3-Other");
+        assert_eq!(by.len(), 1);
+        assert_eq!(by.get("VST3-Melodyne-1234").unwrap(), &vec![0, 2]);
+    }
+
+    #[test]
+    fn the_playhead_rounds_like_llround_and_handles_zero() {
+        let moving = TimeMap { ticks: vec![0.0, 1920.0, 3840.0], seconds: vec![0.0, 1.0, 4.0] };
+        // ppq 0 is the map's first point, not None
+        let t = playhead_time(Some(0.0), Some(&moving), 44_100.0).unwrap();
+        assert_eq!(t, PlayheadTime { seconds: 0.0, samples: 0 });
+        // half a sample rounds away from zero: 1.0 s at 0.5 Hz is 0.5 -> 1
+        assert_eq!(playhead_time(Some(2.0), Some(&moving), 0.5).unwrap().samples, 1);
+        // a zero sample rate has no samples, but the seconds are still the map's
+        let t = playhead_time(Some(2.0), Some(&moving), 0.0).unwrap();
+        assert_eq!(t, PlayheadTime { seconds: 1.0, samples: 0 });
+        // a fractional ppq is a fractional position in the map
+        let t = playhead_time(Some(0.5), Some(&moving), 44_100.0).unwrap();
+        assert_eq!(t.seconds, 0.25);
+    }
+
+    #[test]
+    fn render_guards_all_hold_at_once() {
+        assert!(render_block_allowed(1, false, false, true));
+        assert!(!render_block_allowed(0, false, false, false));
+        // every guard is needed: clear one at a time and the block is refused
+        for bad in [(0, false, false, true), (256, true, false, true), (256, false, true, true), (256, false, false, false)] {
+            assert!(!render_block_allowed(bad.0, bad.1, bad.2, bad.3));
+        }
+        assert!(!render_block_allowed(256, true, true, false));
+    }
+
+    #[test]
     fn random_base64_round_trips() {
         let mut rng = crate::test_rng::Rng::new(0x5eed_1);
         for _ in 0..200 {

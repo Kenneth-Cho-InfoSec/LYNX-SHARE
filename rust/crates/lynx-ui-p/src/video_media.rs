@@ -108,5 +108,71 @@ mod tests {
         let mut dst = [7u8; 4];
         scale_bgra(&src, 0, 1, 4, &mut dst, 1, 1, 4);
         assert_eq!(dst, [7; 4]);
+        // a negative size is the same as none
+        scale_bgra(&src, -2, 1, 4, &mut dst, 1, 1, 4);
+        assert_eq!(dst, [7; 4]);
+        scale_bgra(&src, 1, 1, 4, &mut dst, 1, -1, 4);
+        assert_eq!(dst, [7; 4]);
+    }
+
+    #[test]
+    fn same_size_copies_only_the_row_and_leaves_the_padding() {
+        // src / dst strides are 12 for 2 pixels of 8 useful bytes: the padding stays as it was
+        let src = [1u8, 2, 3, 9, 4, 5, 6, 9, 9, 9, 9, 9, 7, 8, 9, 9, 10, 11, 12, 9, 9, 9, 9, 9];
+        let mut dst = [0x77u8; 24];
+        scale_bgra(&src, 2, 2, 12, &mut dst, 2, 2, 12);
+        assert_eq!(&dst[0..8], [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(&dst[8..12], [0x77; 4]);
+        assert_eq!(&dst[12..20], [7, 8, 9, 255, 10, 11, 12, 255]);
+        assert_eq!(&dst[20..24], [0x77; 4]);
+    }
+
+    #[test]
+    fn shrinking_uses_the_floor_buckets_and_the_last_one_is_bigger() {
+        // 4 -> 3: x0 is 0,1,2,4; the last target pixel covers two source pixels
+        let src = [10u8, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0];
+        let mut dst = [0u8; 12];
+        scale_bgra(&src, 4, 1, 16, &mut dst, 3, 1, 12);
+        assert_eq!(dst, [10, 0, 0, 255, 20, 0, 0, 255, 35, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_wide_shrink_samples_every_other_pixel() {
+        // 6 -> 1: stepX = max(1, 6/2) = 3, so the source is read at 0 and 3, not 0..5
+        let src = [10u8, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40, 0, 0, 0, 50, 0, 0, 0, 60, 0, 0, 0];
+        let mut dst = [0u8; 4];
+        scale_bgra(&src, 6, 1, 24, &mut dst, 1, 1, 4);
+        assert_eq!(dst, [25, 0, 0, 255]); // (10 + 40) / 2
+    }
+
+    #[test]
+    fn a_tall_shrink_samples_every_other_row() {
+        // 6 rows -> 1: stepY = 3, so rows 0 and 3
+        let mut src = [0u8; 24];
+        for (i, v) in [10u8, 20, 30, 40, 50, 60].into_iter().enumerate() {
+            src[i * 4] = v;
+        }
+        let mut dst = [0u8; 4];
+        scale_bgra(&src, 1, 6, 4, &mut dst, 1, 1, 4);
+        assert_eq!(dst, [25, 0, 0, 255]); // (10 + 40) / 2
+    }
+
+    #[test]
+    fn growing_repeats_the_nearest_pixel() {
+        // 2 -> 3: x0 is 0,0,1,2; the empty first bucket takes the nearest one
+        let src = [10u8, 0, 0, 0, 20, 0, 0, 0];
+        let mut dst = [0u8; 12];
+        scale_bgra(&src, 2, 1, 8, &mut dst, 3, 1, 12);
+        assert_eq!(dst, [10, 0, 0, 255, 10, 0, 0, 255, 20, 0, 0, 255]);
+    }
+
+    #[test]
+    fn averages_truncate_and_row_padding_stays() {
+        // 2 -> 1: (0 + 1) / 2 = 0 (integer division, not rounded); the dst padding is untouched
+        let src = [0u8, 0, 0, 0, 1, 3, 0, 0];
+        let mut dst = [9u8; 8];
+        scale_bgra(&src, 2, 1, 8, &mut dst, 1, 1, 8);
+        assert_eq!(&dst[0..4], [0, 1, 0, 255]); // (0 + 3) / 2 = 1 for green
+        assert_eq!(&dst[4..8], [9; 4]);
     }
 }

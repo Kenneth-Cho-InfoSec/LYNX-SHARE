@@ -15,7 +15,7 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
 | `fixed_block.rs` | `FixedBlockTests118.inc` | whole-block calls and instrument mode / positions |
 | `clip_env.rs` | `ClipEnv190giTests.inc` | gain law, trim/split/own mapping, show/reset/save order, baking to automation |
 | `markers.rs` | `Markers165Tests.inc`, `Markers190svTests.inc` | the transport helper (skip/pause/loop/start/quantized jump), plan rules, marker commands, command markers |
-| `pattern_blocks.rs` | `PatternBlocks170fTests.inc` | place/paint/erase, played spans, signature bars, move/grab, expand into clips, undo labels |
+| `pattern_blocks.rs` | `PatternBlocks170fTests.inc` | place/paint/erase, played spans, signature bars, move/grab, expand into clips, undo labels, and the `scheduleSong` note ons of the song-mode and blocks+clips cases |
 | `comping.rs` | `Comp177Tests.inc` | groups and loop takes, swipe crossfades and back |
 | `audio_edit_tools.rs` | `AudioEditToolsTests.inc` | envelope point tools, smooth/filter/sequence, event-edit points |
 | `session_ids.rs` | `Session168aTests.inc` | `session168a_uids_normalize` |
@@ -29,6 +29,7 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
 | `cpp_oracle.rs` | `Groove190fmTests.inc` + `parity/test-index.tsv` | the Classic swing expected values read from the C++ source, and the index/corpus check (every indexed name is a `TEST (...)` and the reverse) |
 | `link_sync_oracle.rs` | `Link190glTests.inc` | quantum/phase/phase-error/next-beat and toggle text read from the C++ source; `follow`, the four tempo-arbiter rules, network-tempo identity (`60e6/545455`) and the MidiPrefs link round trip, mirroring the C++ CHECKs |
 | `render_ahead_plan.rs` | `RenderAhead190gqTests.inc` | sub-block plan (loop wrap, song end, pattern mode, marker/pending jumps), expected numbers read from the C++ CHECK lines |
+| `tracker_grid.rs` | `Tracker190nwTests.inc` | the editor-model cases: lossless layout, chord / legato / short-note columns, key entry and OFF values, value entry and row insert/delete, selection copy / paste / transpose / interpolate / erase, the text clipboard round trip |
 
 ## Not translated (needs something the Rust side does not expose)
 
@@ -49,9 +50,10 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
   Shift+drag stretch (`PlaylistTrackOps` is not ported here).
 - `Markers165Tests.inc`: the `.flp` demo import (needs a file outside the repo) and the export case
   (`exportopts::makeRenderSong` is not ported).
-- `PatternBlocks170fTests.inc`: the cases that render or schedule (`RackState`, `scheduleSong`), the export
+- `PatternBlocks170fTests.inc`: the cases that render (`RackState`'s built song), the export
   options, the key map, and the pattern-list edits whose Song operations (`insertPattern`, `movePattern`,
-  `clonePattern`) are not part of this API.
+  `clonePattern`) are not part of this API. (The `scheduleSong` note ons are translated through
+  `expand_song`.)
 - `AutoModes190paTests.inc` (RangeEdit): the render-plan half (`quickrender` is not ported).
 - `FlpExport171eTests.inc`: the other cases drive the whole `Song -> .flp` conversion and `flpexport`
   helpers that are not public in the Rust module.
@@ -83,7 +85,7 @@ Integration tests translated from the C++ oracle suite (`tests/*Tests.inc`, mapp
   `piano_roll_tools.rs`'s unit tests.
 - `FlmImport190bs`: the C++ fixtures are raw FLM bytes built with test-only helpers; the Rust importer takes
   a parsed `FlmProject`, so each case would need a hand-built project rather than a translation.
-- `Tracker190nw` / `Tracker190ob` / `Tracker190om`: no tracker-grid module is ported.
+- `Tracker190nw` / `Tracker190ob` / `Tracker190om`: the editor model is translated in `tracker_grid.rs`; the module-import cases (`.mod`, `.xm`, `.s3m`, `.it`) and the FLP export round trip need the importers / exporter, and the later rounds' summary and automation cases need the module import report.
 - `FlmGmsynth190ab` (Gms): the FLM GMSynth engine and its data files are not ported.
 - `PianoRollScript190`: `PianoRollScript` is not ported (only the UI crate's porting note mentions it).
 - `Link190glTests.inc`: `link190gl_toolbar_group_hidden_in_fl_layout_first_in_order` needs `lynx-ui-n`'s

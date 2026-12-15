@@ -23,9 +23,10 @@ oracle) by deterministic golden vectors committed in the module's tests.
 | `PocketFxD.cpp` | `pocket_fx_d` | Pocket Comb Filter, Multiband Compressor and Tape Stop. |
 | `PocketFxE.cpp` | `pocket_fx_e` | Pocket EQ, Graphic EQ and Filter. |
 | `MixSuite.cpp` text laws | `mixsuite` | Ridge Strip, Glow Leveler and Hush De-esser parameter texts (`param_text` with `StripKind`). |
-| `FruityPhaser.cpp` text | `phaserfx` | Fruity Phaser's parameter text and sweep law. |
+| `FruityPhaser.cpp` | `phaserfx` | Fruity Phaser: parameter text, sweep law, saved-state parse/serialize, parameter conversion and names, and the audio `Engine`/`Effect` wrapper (4096-entry LFO table, all-pass cascade, feedback). |
 | `PocketReverb.cpp` (texts + routing laws) | `pocket_reverb` | Pocket Reverb Classic / Reverb 2 / Reverb: control tables and parameter texts, plus the pure routing laws (module parameter → plate setter-id maps, DECAY cubing, Reverb 2's tempo-synced `synced_delay`, `id_control`/`scaled`). The plate/gate audio engines are not ported here. |
 | `PocketMultiFx.cpp` (texts + routing laws) | `pocket_multi_fx` | Pocket MultiFX: kind/axis names and parameter texts, plus the pure laws (kind → engine-type routing, `setParams` reading, the LFO step/fade, delay loop/tap laws, reverb plate settings, LP/HP biquad law, flanger/phaser/panner coefficients, Vox formant blend). The eight audio engines are not ported here. |
+| `FlmEffects.cpp` (pure control laws) | `flm_fx` | FLM's frequency, Q and integer-control laws (`equalizer_hz`, `filter_hz`, `filter_q`, `raw_control`, `tuned_eq_note/hz/octaves`, `retune_value`). The module mapping and slot engines are not ported here. |
 | `EffectResponse.h` | `effect_response` | The editors' measured pictures: `response_db` (impulse after settling, latency-aligned, DFT magnitude in dB) and `transfer_cycle` (one cycle of a full-scale 93.75 Hz sine). The caller passes the fresh effect instance the C++ builds from the slot. |
 | `PocketSuperSaw.{h,cpp}` | `pocket_super_saw` | FLM parameter numbers/defaults, knob laws, wave tables, parameter texts, the automatable table, FLM→channel conversion, the sounding `Engine` (voices, ladder filter, arpeggiator, distortion/delay, host slide/mod-wheel/pitch-bend), `renderReference`, and the instrument wrapper (on plain values, not `ChannelDef` atomics). `HostSlide` reproduced locally in `pocket_super_saw::host_slide`. |
 
@@ -37,7 +38,8 @@ Reused from `lynx-dsp`: `effects::{Effect, EffectParams, EffectInfo}`,
 These need types that live with the engine crate's song model (`Song`,
 `EffectSlot`, `ChannelMisc`, `NoteEvent`), not just DSP:
 
-- `FlmEffects`, `FlmNoteFx`, `FlExtraFx` (the clock / tuner UI parts),
+- `FlmEffects`' module mapping and slot engines (its pure control laws are in
+  `flm_fx`), `FlmNoteFx`, `FlExtraFx` (the clock / tuner UI parts),
   `MaximusFx` (wraps `HarmlessFx`), `HarmlessFx`, `Vfx*`, `VisualFx`,
   `EdisonFx`, `NewtoneFx`, `ToxicFx`, `HardcoreFx`, `DistructorFx`,
   `StereoFx`, `EmphasisFx` (needs `EmphasisEngine`), `FruityBasicFx`.

@@ -144,4 +144,88 @@ mod tests {
         assert!(fl.markers_ref().len() == 1 && fl.markers_ref()[0].numerator == 12 && fl.beats_per_bar == 4);
         assert!(clamp_denominator(3) == 4 && clamp_denominator(32) == 16 && text((7, 8)) == "7 / 8");
     }
+
+    #[test]
+    fn denominator_and_text_edges() {
+        // every step of the C++ ternary chain, including below 1
+        for (d, want) in [(-5, 1), (0, 1), (1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (8, 8), (9, 16), (16, 16), (32, 16)] {
+            assert_eq!(clamp_denominator(d), want, "denominator {d}");
+        }
+        assert_eq!(DENOMINATORS, [2, 4, 8, 16]);
+        assert_eq!(BANDLAB_DENOMINATORS, [1, 2, 4, 8]);
+        assert_eq!(text((1, 1)), "1 / 1");
+        assert_eq!(text((16, 16)), "16 / 16");
+    }
+
+    #[test]
+    fn before_change_at_and_at_start_edges() {
+        let mut song = Song::default();
+        assert_eq!((song.beats_per_bar, song.beat_unit), (4, 4));
+        // a change at tick 0 is not "before" tick 0, but is before anything later
+        song.add_marker(Marker { tick: 0, name: "6/8".into(), numerator: 6, denominator: 8, ..Default::default() });
+        song.add_marker(Marker { tick: 100, name: "3/4".into(), numerator: 3, denominator: 4, ..Default::default() });
+        song.add_marker(Marker { tick: 100, name: "5/8".into(), numerator: 5, denominator: 8, ..Default::default() });
+        song.add_marker(Marker { tick: 200, name: "plain".into(), ..Default::default() }); // not a signature
+        assert_eq!(before(&song, 0), (4, 4));
+        assert_eq!(before(&song, 1), (6, 8));
+        assert_eq!(before(&song, 100), (6, 8));
+        assert_eq!(before(&song, 101), (5, 8)); // the last change at a tick wins
+        assert_eq!(before(&song, 200), (5, 8));
+        assert_eq!(change_at(&song, 0), 0);
+        assert_eq!(change_at(&song, 100), 2);
+        assert_eq!(change_at(&song, 200), -1); // a plain marker is not a change
+        assert_eq!(at_start(&song), (6, 8)); // the change at 0 wins over the song's meter
+        // no change at 0: the song's meter, with a bad meter still read as at least 1 over unit 4
+        song.markers().remove(0);
+        song.beats_per_bar = 0;
+        song.beat_unit = 0;
+        assert_eq!(at_start(&song), (1, 4));
+        assert_eq!(before(&song, 0), (1, 4));
+    }
+
+    #[test]
+    fn set_and_remove_edges() {
+        let bar = Song::default().bar_ticks();
+        let mut song = Song::default();
+        // barLine clamps a negative or mid-bar tick to its bar
+        assert_eq!(bar_line(&song, -10), 0);
+        assert_eq!(bar_line(&song, bar - 1), 0);
+        assert_eq!(bar_line(&song, bar), bar);
+
+        // the start writes the song's meter and clamps the numbers (numerator 1..32, denominator 2..16 here)
+        assert_eq!(set(&mut song, 0, 0, 3), 0);
+        assert_eq!((song.beats_per_bar, song.beat_unit), (1, 4));
+        assert_eq!(set(&mut song, 0, 40, 99), 0);
+        assert_eq!((song.beats_per_bar, song.beat_unit), (32, 16));
+        assert!(song.markers_ref().is_empty());
+
+        // a change at a bar, then the same change again: removed and re-added, still one
+        song.beats_per_bar = 4;
+        song.beat_unit = 4;
+        assert_eq!(set(&mut song, 2 * bar, 7, 8), 2 * bar);
+        assert_eq!(song.markers_ref().len(), 1);
+        assert_eq!(set(&mut song, 2 * bar, 7, 8), 2 * bar);
+        assert_eq!(song.markers_ref().len(), 1);
+        // setting the signature already in force drops the change there and adds none
+        assert_eq!(set(&mut song, 2 * bar, 4, 4), 2 * bar);
+        assert!(song.markers_ref().is_empty());
+
+        // remove takes every signature change at the tick, but not a plain marker there
+        song.add_marker(Marker { tick: 100, name: "6/8".into(), numerator: 6, denominator: 8, ..Default::default() });
+        song.add_marker(Marker { tick: 100, name: "3/4".into(), numerator: 3, denominator: 4, ..Default::default() });
+        song.add_marker(Marker { tick: 100, name: "plain".into(), ..Default::default() });
+        assert!(remove(&mut song, 100));
+        assert_eq!(song.markers_ref().len(), 1);
+        assert_eq!(song.markers_ref()[0].name, "plain");
+        assert!(!remove(&mut song, 100));
+
+        // two changes at tick 0: the start box edits the last one
+        song.add_marker(Marker { tick: 0, name: "6/8".into(), numerator: 6, denominator: 8, ..Default::default() });
+        song.add_marker(Marker { tick: 0, name: "3/4".into(), numerator: 3, denominator: 4, ..Default::default() });
+        set(&mut song, 0, 5, 8);
+        assert_eq!(song.markers_ref().len(), 3);
+        assert_eq!((song.markers_ref()[0].numerator, song.markers_ref()[0].name.as_str()), (6, "6/8"));
+        assert_eq!((song.markers_ref()[1].numerator, song.markers_ref()[1].name.as_str()), (5, "5/8"));
+        assert_eq!(at_start(&song), (5, 8));
+    }
 }

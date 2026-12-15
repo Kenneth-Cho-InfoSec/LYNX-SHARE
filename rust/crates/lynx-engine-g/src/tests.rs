@@ -10,7 +10,7 @@ use lynx_core::song::project::{ClipGrid, ClipGridSlot};
 use lynx_core::song::{ChannelDef, ClipKind, InstrumentKind, SamplerSettings, Song, StretchMethod, WarpModeSettings, WarpPoint};
 use lynx_engine::time_stretch::{self as ts, SampleData, StretchOptions, warp_stretch_map};
 
-use crate::{auto_warp, clip_warp, fake_rack, stretch_grip, warp_edit, warp_modes, warp_tools, warp_view, wave_analysis};
+use crate::{auto_warp, clip_sample, clip_warp, fake_rack, stretch_grip, warp_edit, warp_modes, warp_tools, warp_view, wave_analysis};
 
 fn wp(seconds: f64, beats: f64) -> WarpPoint {
     WarpPoint { seconds, beats }
@@ -90,6 +90,30 @@ fn warpedit_markers_edit_and_share_a_channel() {
     pattern.kind = ClipKind::Pattern;
     song.playlist.push(pattern);
     assert_eq!(warp_edit::channel_for_clip_edit(&mut song, 2), -1);
+}
+
+// AlsImport175aTests.inc: als175a_warp_markers_as_played
+#[test]
+fn als175a_warp_markers_as_played() {
+    let mut s = SamplerSettings::default();
+    s.keep_pitch = true;
+    s.stretch_beats = 8.0;
+    s.warp = vec![wp(0.0, 0.0), wp(1.0, 2.0), wp(2.0, 8.0)];
+    let p = warp_edit::played_markers(&s, 2.0);
+    assert_eq!(p.len(), 3);
+    assert!(near(p[1].beats, 2.0));
+    assert!(near(warp_edit::seconds_at(&p, 5.0), 1.5));
+    // a straight line, or no keep-pitch stretch: nothing to show
+    s.warp[1].beats = 4.0;
+    assert!(warp_edit::played_markers(&s, 2.0).is_empty());
+    s.warp[1].beats = 2.0;
+    s.keep_pitch = false;
+    assert!(warp_edit::played_markers(&s, 2.0).is_empty());
+    // beat 2 of a clip that starts at bar 2 (tick 3840) with its content from beat 1 (offset 960)
+    let mut c = Clip::default();
+    c.start = 3840;
+    c.offset = 960;
+    assert!(near(warp_edit::clip_tick_of_beat(&c, 2.0), 4800.0));
 }
 
 // ---- WarpTools (Warp190cgTests) -----------------------------------------------------------------------------------
@@ -1216,6 +1240,125 @@ fn live190dr_warp_switch_follows_the_tempo_and_keeps_the_region() {
     assert!(set_warp(&mut s, 0, false, 4.0) && s.channels[0].sampler.warp.len() == 3 && s.channels[0].sampler.stretch_beats == 0.0);
     assert!(set_warp(&mut s, 0, true, 4.0) && s.channels[0].sampler.stretch_beats == 10.0);
     assert!(!set_warp(&mut s, 5, true, 4.0) && !set_warp(&mut s, 0, false, 0.0));
+}
+
+#[test]
+fn live190dr_set_start_and_end_at_the_play_position() {
+    use clip_sample::*;
+    let mut c = Clip::default();
+    c.offset = PPQ;
+    c.length = 8 * PPQ;
+    c.fade_in = 6 * PPQ;
+    assert_eq!(play_position(&c, 0.0), PPQ);
+    assert_eq!(play_position(&c, 0.5), 5 * PPQ);
+    assert_eq!(play_position(&c, 2.0), 9 * PPQ);
+    let mut start = c.clone();
+    assert!(set_start_at(&mut start, 5 * PPQ));
+    assert_eq!(start.offset, 5 * PPQ);
+    assert_eq!(start.offset + start.length, 9 * PPQ);
+    assert_eq!(start.fade_in, 4 * PPQ);
+    assert!(!set_start_at(&mut start, 9 * PPQ));
+    assert!(!set_start_at(&mut start, -1));
+    let mut end = c.clone();
+    assert!(set_end_at(&mut end, 3 * PPQ));
+    assert_eq!((end.offset, end.length, end.fade_in), (PPQ, 2 * PPQ, 2 * PPQ));
+    assert!(!set_end_at(&mut end, PPQ));
+}
+
+#[test]
+fn live190dr_sample_title_reads_like_the_reference() {
+    use clip_sample::*;
+    assert_eq!(info_text("loop16.wav", 48000.0, 16, 2), "loop16.wav  48.0 kHz · 16-Bit · 2 Ch");
+    assert_eq!(info_text("take.flac", 44100.0, 24, 1), "take.flac  44.1 kHz · 24-Bit · 1 Ch");
+    assert_eq!(info_text("x.mp3", 44100.0, 0, 2), "x.mp3  44.1 kHz · 2 Ch");
+    assert_eq!(info_text("missing.wav", 0.0, 0, 0), "missing.wav");
+}
+
+#[test]
+fn live190dr2_fields_read_bars_beats_sixteenths_like_the_reference() {
+    use clip_sample::*;
+    use lynx_core::song::meter::Meter;
+    let meter = Meter::new(4, 4);
+    let bar = 4 * PPQ;
+    assert_eq!(position_text(0, meter, false), "1. 1. 1");
+    assert_eq!(position_text(8 * bar, meter, false), "9. 1. 1");
+    assert_eq!(position_text(8 * bar, meter, true), "8. 0. 0");
+    assert_eq!(position_text(bar + 2 * PPQ + PPQ / 4 * 3, meter, false), "2. 3. 4");
+    assert_eq!(position_text(7 * PPQ, Meter::new(3, 4), false), "3. 2. 1"); // 3/4: a bar is three beats
+    assert_eq!(parse_position("9. 1. 1", meter, false), 8 * bar);
+    assert_eq!(parse_position("9.1.1", meter, false), 8 * bar);
+    assert_eq!(parse_position("9", meter, false), 8 * bar);
+    assert_eq!(parse_position("2. 3. 4", meter, false), bar + 2 * PPQ + PPQ / 4 * 3);
+    assert_eq!(parse_position("8. 0. 0", meter, true), 8 * bar);
+    assert_eq!(parse_position("0. 2", meter, true), 2 * PPQ);
+    assert_eq!(parse_position("0. 1. 1", meter, false), -1);
+    assert_eq!(parse_position("abc", meter, false), -1);
+    assert_eq!(parse_position("", meter, false), -1);
+    assert_eq!(parse_position("-1", meter, true), -1);
+    // unwarped audio: seconds at the song tempo (120 BPM: one beat = 0.5 s)
+    assert_eq!(seconds_text(0, 120.0), "0:00:000");
+    assert_eq!(seconds_text(3 * PPQ, 120.0), "0:01:500");
+    assert_eq!(seconds_text(250 * PPQ, 120.0), "2:05:000");
+    assert_eq!(parse_seconds("0:01:500", 120.0), 3 * PPQ);
+    assert_eq!(parse_seconds("1.5", 120.0), 3 * PPQ);
+    assert_eq!(parse_seconds("01:500", 120.0), 3 * PPQ);
+    assert_eq!(parse_seconds("x", 120.0), -1);
+}
+
+#[test]
+fn live190dr2_position_moves_the_loop_keeping_its_length() {
+    use clip_sample::*;
+    let mut c = Clip::default();
+    c.offset = PPQ;
+    c.length = 8 * PPQ;
+    assert!(set_position_at(&mut c, 4 * PPQ));
+    assert_eq!((c.offset, c.length), (4 * PPQ, 8 * PPQ));
+    assert!(!set_position_at(&mut c, -1));
+}
+
+#[test]
+fn live190dr2_bpm_box_and_halve_double_scale_the_clip() {
+    use clip_sample::*;
+    use lynx_core::song::cliplauncher::{clip_at, set_clip};
+    let mut s = Song::default();
+    s.bpm = 120.0;
+    let mut ch = ChannelDef::default();
+    ch.instrument = InstrumentKind::AudioClip;
+    s.channels.push(ch);
+    s.channels[0].sampler.stretch_beats = 8.0; // a 4 s file read at 120 BPM
+    let clip = Clip { kind: ClipKind::Audio, channel: 0, length: 8 * PPQ, ..Default::default() };
+    set_clip(&mut s, 0, 0, clip);
+    assert!((file_bpm(&s.channels[0].sampler, 4.0) - 120.0).abs() < 1.0e-9);
+    // ÷2 (120 -> 60 BPM, the 2-bar clip becomes one bar)
+    assert!(scale_warped_tempo(&mut s, 0, 0, 0, 4.0, 0.5));
+    assert!((file_bpm(&s.channels[0].sampler, 4.0) - 60.0).abs() < 1.0e-9);
+    assert_eq!(clip_at(s.clip_grid.as_ref().unwrap(), 0, 0).unwrap().length, 4 * PPQ);
+    assert!(set_file_bpm(&mut s, 0, 0, 0, 4.0, 120.0)); // the box typed back to 120
+    assert_eq!(s.channels[0].sampler.stretch_beats, 8.0);
+    assert_eq!(clip_at(s.clip_grid.as_ref().unwrap(), 0, 0).unwrap().length, 8 * PPQ);
+    // with warp markers: they scale, the length follows them
+    s.channels[0].sampler.warp = vec![wp(0.0, 0.0), wp(2.0, 3.0), wp(4.0, 8.0)];
+    assert!(scale_warped_tempo(&mut s, 0, 0, 0, 4.0, 2.0));
+    assert_eq!(s.channels[0].sampler.warp[1].beats, 6.0);
+    assert_eq!(s.channels[0].sampler.stretch_beats, 16.0);
+    s.channels[0].sampler.stretch_beats = 0.0; // unwarped: no BPM, no ÷2
+    assert_eq!(file_bpm(&s.channels[0].sampler, 4.0), 0.0);
+    assert!(!scale_warped_tempo(&mut s, 0, 0, 0, 4.0, 0.5));
+}
+
+#[test]
+fn live190dr2_fade_switch_sets_short_edge_fades() {
+    use clip_sample::*;
+    let mut c = Clip::default();
+    c.length = 8 * PPQ;
+    assert!(!has_edge_fades(&c));
+    set_edge_fades(&mut c, true, 120.0);
+    let expect = (EDGE_FADE_MS / 1000.0 * 2.0 * PPQ as f64).round() as i64;
+    assert!(has_edge_fades(&c));
+    assert_eq!(c.fade_in, expect.max(1));
+    assert_eq!(c.fade_out, c.fade_in);
+    set_edge_fades(&mut c, false, 120.0);
+    assert!(!has_edge_fades(&c));
 }
 
 #[test]

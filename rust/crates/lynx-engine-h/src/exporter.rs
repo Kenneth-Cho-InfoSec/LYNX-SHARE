@@ -14,8 +14,9 @@ use lynx_core::song::mixer::EffectKind;
 use lynx_core::song::song::Song;
 
 use crate::export_options::{
-    DitherMode, Format as FileFormat, Options, Range, Stems, TailMode, apply_tail, clamped, extension as options_extension,
-    formats_of, normalize_gain, section_base_name, section_options, stem_file_name, to_channels,
+    Channels, DitherMode, Format as FileFormat, Options, Range, Stems, TailMode, apply_tail, clamped,
+    extension as options_extension, formats_of, normalize_gain, section_base_name, section_options, stem_file_name,
+    to_channels,
 };
 use crate::export_song::{
     current_stem_song, current_track, export_sections, exports_sections, includes_current_stem, make_channel_stem_song,
@@ -879,6 +880,287 @@ impl StemPass {
     }
 }
 
+// --- runStemExport: the pure orchestration ----------------------------------------------------
+
+/// One job a stem run asks the host for: a file's own render, or the mix probe (the set's mix to a temporary file,
+/// `probe` = true, `file` = "").
+pub struct StemJobRequest<'a> {
+    pub song: &'a Song,
+    pub options: &'a Options,
+    pub file: &'a str,
+    pub extra_data: bool,
+    pub exact_frames: i64,
+    pub probe: bool,
+}
+
+/// What a stem run needs from the caller: making and running passes and single jobs (the engine and the file writer).
+/// The orchestration decides which files are made together, what is measured, and when it stops.
+pub trait StemRunHost {
+    type Pass;
+    type Job;
+    /// A pass over `targets` of `set` (`same_length`, `known_length` as [`StemPass::new`]). None = cancelled.
+    fn create_pass(
+        &mut self,
+        set: &StemSet,
+        targets: &[StemTarget],
+        same_length: bool,
+        known_length: i64,
+        extra_data: bool,
+    ) -> Option<Self::Pass>;
+    /// Runs it; `progress` returns false to cancel. False = cancelled or failed.
+    fn run_pass(&mut self, pass: &mut Self::Pass, progress: &mut dyn FnMut(f64) -> bool) -> bool;
+    /// The mix's length after the trim once known (−1 = not known).
+    fn pass_mix_length(&self, pass: &Self::Pass) -> i64;
+    fn pass_result(&self, pass: &Self::Pass, target: usize) -> StemResult;
+    fn pass_why_separate(&self, pass: &Self::Pass, target: usize) -> String;
+    fn pass_peak(&self, pass: &Self::Pass, target: usize) -> f32;
+
+    /// A single job (None = cancelled).
+    fn create_job(&mut self, request: &StemJobRequest<'_>) -> Option<Self::Job>;
+    fn run_job(&mut self, job: &mut Self::Job, progress: &mut dyn FnMut(f64) -> bool) -> bool;
+    fn job_written_frames(&self, job: &Self::Job) -> i64;
+    fn job_peak(&self, job: &Self::Job) -> f32;
+
+    /// Milliseconds for the timing stats (tests pass a fake clock).
+    fn now_ms(&mut self) -> f64 {
+        0.0
+    }
+}
+
+/// Files that need their whole render in memory are made together only as far as about 2 GB goes; streamed files
+/// have no such limit. Port of the batch size in `runStemExport`.
+pub fn stem_per_pass(set: &StemSet, members: usize) -> usize {
+    let o = clamped(set.options.clone());
+    let streamed = o.format != FileFormat::Mp3
+        && o.format != FileFormat::Aac
+        && o.channels == Channels::Stereo
+        && !o.normalize
+        && !o.master
+        && o.tail == TailMode::Leave
+        && formats_of(&o).len() == 1;
+    if streamed {
+        return members;
+    }
+    let seconds = export_music_seconds(&set.song, &o) + tail_seconds_for(&o);
+    let bytes_each = (seconds * o.sample_rate * 2.0 * std::mem::size_of::<f32>() as f64).max(1.0);
+    ((2.0e9 / bytes_each) as usize).max(1)
+}
+
+fn probe_length<H: StemRunHost>(
+    host: &mut H,
+    set: &StemSet,
+    s: usize,
+    lengths: &mut [i64],
+    stats: &mut StemRunStats,
+    stop: &mut dyn FnMut() -> bool,
+    status: &mut dyn FnMut(&str),
+) -> i64 {
+    if lengths[s] >= 0 {
+        return lengths[s];
+    }
+    status("Measuring the length of the mix...");
+    let mut o = set.options.clone();
+    o.format = FileFormat::Wav;
+    o.more_formats = 0;
+    o.wav_bits = 16;
+    let request = StemJobRequest { song: &set.song, options: &o, file: "", extra_data: false, exact_frames: 0, probe: true };
+    let Some(mut job) = host.create_job(&request) else { return 0 };
+    let ok = host.run_job(&mut job, &mut |_| !stop());
+    let frames = if ok { host.job_written_frames(&job) } else { 0 };
+    stats.alone += 1;
+    lengths[s] = frames;
+    frames
+}
+
+fn run_stem_export_inner<H: StemRunHost>(
+    plan: &StemPlan,
+    host: &mut H,
+    stop: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(f64),
+    status: &mut dyn FnMut(&str),
+    done: &mut dyn FnMut(usize, bool, f32),
+    separate: bool,
+    extra_data: bool,
+    stats: &mut StemRunStats,
+) -> i32 {
+    let count = plan.items.len();
+    let mut handled = vec![false; count];
+    let mut finished = 0usize;
+    let mut written = 0i32;
+    // round 190gh (B7): each set's mix length (frames after the trim; −1 = not known yet): every other file of a set
+    // whose tail rings out gets it, as FL's split render
+    let mut lengths = vec![-1i64; plan.sets.len()];
+
+    // each set's inserts (and its own mix) from one render of it
+    for s in 0..plan.sets.len() {
+        if separate {
+            break;
+        }
+        let members: Vec<usize> = (0..count)
+            .filter(|i| plan.items[*i].set == s && plan.items[*i].track >= 0)
+            .collect();
+        if !members.iter().any(|i| plan.items[*i].track > 0) {
+            continue; // (no stem: nothing to share)
+        }
+
+        let set = &plan.sets[s];
+        let per_pass = stem_per_pass(set, members.len()).max(1);
+        let mut first = 0usize;
+        while first < members.len() {
+            if stop() {
+                return written;
+            }
+            let last = (first + per_pass).min(members.len());
+            let targets: Vec<StemTarget> = members[first..last]
+                .iter()
+                .map(|k| StemTarget { track: plan.items[*k].track, file: plan.items[*k].file.clone() })
+                .collect();
+            let label = if last - first > 1 {
+                format!("{} + {}", plan.items[members[first]].name, last - first - 1)
+            } else {
+                plan.items[members[first]].name.clone()
+            };
+            status(&label);
+
+            // (a song with solos: this render is not its mix, which is measured on its own first)
+            let solo = set.song.mixer.iter().any(|m| m.solo);
+            let known = if set.same_length && solo { probe_length(host, set, s, &mut lengths, stats, stop, status) } else { lengths[s] };
+            if stop() {
+                return written;
+            }
+            let made = host.now_ms();
+            let pass = host.create_pass(set, &targets, set.same_length, known, extra_data);
+            let rendering = host.now_ms();
+            stats.make_ms += rendering - made;
+            let Some(mut pass) = pass else { return written }; // (cancelled)
+
+            let base = finished as f64 / count.max(1) as f64;
+            let share = (last - first) as f64 / count.max(1) as f64;
+            let ok = host.run_pass(&mut pass, &mut |p| {
+                progress((base + p * share).clamp(0.0, 1.0));
+                !stop()
+            });
+            stats.passes += 1;
+            stats.render_ms += host.now_ms() - rendering;
+            if !ok {
+                return written; // (cancelled)
+            }
+            if set.same_length {
+                let mix = host.pass_mix_length(&pass);
+                if mix >= 0 {
+                    lengths[s] = mix;
+                }
+            }
+            for k in first..last {
+                let i = members[k];
+                let r = host.pass_result(&pass, k - first);
+                if r == StemResult::Separate {
+                    stats.why.push(format!("{}: {}", plan.items[i].name, host.pass_why_separate(&pass, k - first)));
+                    continue;
+                }
+                handled[i] = true;
+                finished += 1;
+                if r == StemResult::Written {
+                    written += 1;
+                    stats.in_pass += 1;
+                }
+                done(i, r == StemResult::Written, host.pass_peak(&pass, k - first));
+            }
+            first = last;
+        }
+    }
+
+    // the rest: one render per file, as before
+    for i in 0..count {
+        if handled[i] {
+            continue;
+        }
+        if stop() {
+            break;
+        }
+        let item = &plan.items[i];
+        let set_index = if plan.sets.is_empty() {
+            None
+        } else {
+            Some(item.set.min(plan.sets.len() - 1))
+        };
+        let mix_item = item.track == 0;
+        // round 190gh: the set's length, from its mix (exported first when asked, else rendered once to find it)
+        let exact = match set_index {
+            Some(set) if plan.sets[set].same_length && !mix_item => {
+                probe_length(host, &plan.sets[set], set, &mut lengths, stats, stop, status).max(0)
+            }
+            _ => 0,
+        };
+        status(&item.name);
+
+        let made = host.now_ms();
+        let job = host.create_job(&StemJobRequest {
+            song: &item.song,
+            options: &item.options,
+            file: &item.file,
+            extra_data,
+            exact_frames: exact,
+            probe: false,
+        });
+        let rendering = host.now_ms();
+        stats.make_ms += rendering - made;
+        let Some(mut job) = job else { break }; // (cancelled)
+
+        let base = finished as f64 / count.max(1) as f64;
+        let ok = host.run_job(&mut job, &mut |p| {
+            progress((base + p / count.max(1) as f64).clamp(0.0, 1.0));
+            !stop()
+        });
+        finished += 1;
+        if ok {
+            written += 1;
+        }
+        if let Some(set) = set_index {
+            if ok && mix_item && plan.sets[set].same_length && lengths[set] < 0 {
+                lengths[set] = host.job_written_frames(&job);
+            }
+        }
+        stats.alone += 1;
+        stats.render_ms += host.now_ms() - rendering;
+        done(i, ok, host.job_peak(&job));
+    }
+    written
+}
+
+/// Renders a [`StemPlan`]: every set's inserts (and its song, when asked) in one pass each, the rest one render per
+/// file. `separate` = every file by its own render (the old way, for comparisons). `stop` asks the work to end.
+/// `progress` (0..1), `status` (what is being done) and `done` (item, ok, peak) report. Returns the files written.
+/// The engine and the files are the [`StemRunHost`]'s. Port of `runStemExport`.
+pub fn run_stem_export<H: StemRunHost>(
+    plan: &StemPlan,
+    host: &mut H,
+    mut stop: impl FnMut() -> bool,
+    mut progress: impl FnMut(f64),
+    mut status: impl FnMut(&str),
+    mut done: impl FnMut(usize, bool, f32),
+    separate: bool,
+    extra_data: bool,
+    stats: Option<&mut StemRunStats>,
+) -> i32 {
+    let mut local = StemRunStats::default();
+    let written = run_stem_export_inner(
+        plan,
+        host,
+        &mut stop,
+        &mut progress,
+        &mut status,
+        &mut done,
+        separate,
+        extra_data,
+        &mut local,
+    );
+    if let Some(s) = stats {
+        *s = local;
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,5 +1473,366 @@ mod tests {
         assert!(includes_current_stem(&song, &o));
         let plan = plan_stem_export(&song, &o, "/out/Song.wav", &[]);
         assert!(plan.items.iter().any(|i| i.name == "Current"), "{:?}", plan.items.iter().map(|i| &i.name).collect::<Vec<_>>());
+    }
+
+    // --- runStemExport -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct PassBehaviour {
+        results: Vec<StemResult>,
+        whys: Vec<String>,
+        peaks: Vec<f32>,
+        mix_length: i64,
+        run_ok: bool,
+        progress: Vec<f64>,
+    }
+    impl Default for PassBehaviour {
+        fn default() -> Self {
+            Self { results: Vec::new(), whys: Vec::new(), peaks: Vec::new(), mix_length: -1, run_ok: true, progress: vec![0.5] }
+        }
+    }
+
+    #[derive(Clone)]
+    struct JobBehaviour {
+        run_ok: bool,
+        written_frames: i64,
+        peak: f32,
+        progress: Vec<f64>,
+    }
+    impl Default for JobBehaviour {
+        fn default() -> Self {
+            Self { run_ok: true, written_frames: 100, peak: 0.25, progress: vec![0.5] }
+        }
+    }
+
+    struct RecordedPass {
+        set: usize,
+        targets: Vec<StemTarget>,
+        same_length: bool,
+        known_length: i64,
+        extra_data: bool,
+        results: Vec<StemResult>,
+        whys: Vec<String>,
+        peaks: Vec<f32>,
+        mix_length: i64,
+        run_ok: bool,
+        progress: Vec<f64>,
+        kept: Vec<bool>,
+    }
+
+    struct RecordedJob {
+        song: usize,
+        options: Options,
+        file: String,
+        extra_data: bool,
+        exact_frames: i64,
+        probe: bool,
+        run_ok: bool,
+        written_frames: i64,
+        peak: f32,
+        progress: Vec<f64>,
+        kept: Vec<bool>,
+    }
+
+    #[derive(Default)]
+    struct FakeHost {
+        pass_script: std::collections::VecDeque<PassBehaviour>,
+        job_script: std::collections::VecDeque<JobBehaviour>,
+        passes: Vec<RecordedPass>,
+        jobs: Vec<RecordedJob>,
+        now: f64,
+    }
+
+    impl StemRunHost for FakeHost {
+        type Pass = usize;
+        type Job = usize;
+
+        fn create_pass(
+            &mut self,
+            set: &StemSet,
+            targets: &[StemTarget],
+            same_length: bool,
+            known_length: i64,
+            extra_data: bool,
+        ) -> Option<Self::Pass> {
+            let mut b = self.pass_script.pop_front().unwrap_or_default();
+            if b.results.is_empty() {
+                b.results = vec![StemResult::Written; targets.len()];
+            }
+            if b.peaks.is_empty() {
+                b.peaks = vec![0.25; targets.len()];
+            }
+            self.passes.push(RecordedPass {
+                set: set as *const StemSet as usize,
+                targets: targets.to_vec(),
+                same_length,
+                known_length,
+                extra_data,
+                results: b.results,
+                whys: b.whys,
+                peaks: b.peaks,
+                mix_length: b.mix_length,
+                run_ok: b.run_ok,
+                progress: b.progress,
+                kept: Vec::new(),
+            });
+            Some(self.passes.len() - 1)
+        }
+
+        fn run_pass(&mut self, pass: &mut Self::Pass, progress: &mut dyn FnMut(f64) -> bool) -> bool {
+            let values = self.passes[*pass].progress.clone();
+            let run_ok = self.passes[*pass].run_ok;
+            for p in values {
+                let kept = progress(p);
+                self.passes[*pass].kept.push(kept);
+                if !kept {
+                    return false;
+                }
+            }
+            run_ok
+        }
+
+        fn pass_mix_length(&self, pass: &Self::Pass) -> i64 {
+            self.passes[*pass].mix_length
+        }
+        fn pass_result(&self, pass: &Self::Pass, target: usize) -> StemResult {
+            self.passes[*pass].results[target]
+        }
+        fn pass_why_separate(&self, pass: &Self::Pass, target: usize) -> String {
+            self.passes[*pass].whys.get(target).cloned().unwrap_or_default()
+        }
+        fn pass_peak(&self, pass: &Self::Pass, target: usize) -> f32 {
+            self.passes[*pass].peaks[target]
+        }
+
+        fn create_job(&mut self, request: &StemJobRequest<'_>) -> Option<Self::Job> {
+            let b = self.job_script.pop_front().unwrap_or_default();
+            self.jobs.push(RecordedJob {
+                song: request.song as *const Song as usize,
+                options: request.options.clone(),
+                file: request.file.to_owned(),
+                extra_data: request.extra_data,
+                exact_frames: request.exact_frames,
+                probe: request.probe,
+                run_ok: b.run_ok,
+                written_frames: b.written_frames,
+                peak: b.peak,
+                progress: b.progress,
+                kept: Vec::new(),
+            });
+            Some(self.jobs.len() - 1)
+        }
+
+        fn run_job(&mut self, job: &mut Self::Job, progress: &mut dyn FnMut(f64) -> bool) -> bool {
+            let values = self.jobs[*job].progress.clone();
+            let run_ok = self.jobs[*job].run_ok;
+            for p in values {
+                let kept = progress(p);
+                self.jobs[*job].kept.push(kept);
+                if !kept {
+                    return false;
+                }
+            }
+            run_ok
+        }
+
+        fn job_written_frames(&self, job: &Self::Job) -> i64 {
+            self.jobs[*job].written_frames
+        }
+        fn job_peak(&self, job: &Self::Job) -> f32 {
+            self.jobs[*job].peak
+        }
+
+        fn now_ms(&mut self) -> f64 {
+            let t = self.now;
+            self.now += 1.0;
+            t
+        }
+    }
+
+    fn stem_set(song: Song, options: Options, same_length: bool) -> StemSet {
+        StemSet { song, options, same_length }
+    }
+
+    fn stem_item(name: &str, file: &str, set: usize, track: i32, song: &Song, options: &Options) -> StemItem {
+        StemItem {
+            name: name.to_owned(),
+            file: file.to_owned(),
+            set,
+            track,
+            song: song.clone(),
+            options: options.clone(),
+        }
+    }
+
+    fn simple_plan(tracks: &[i32]) -> StemPlan {
+        let song = Song::make_default();
+        let o = Options::default();
+        let mut plan = StemPlan::default();
+        plan.sets.push(stem_set(song.clone(), o.clone(), false));
+        for t in tracks {
+            plan.items.push(stem_item(&format!("Item {t}"), &format!("/out/{t}.wav"), 0, *t, &song, &o));
+        }
+        plan
+    }
+
+    #[test]
+    fn run_makes_a_set_s_inserts_in_one_pass() {
+        let plan = simple_plan(&[0, 1, 2]);
+        let mut host = FakeHost::default();
+        let (mut progress, mut statuses, mut dones) = (Vec::new(), Vec::new(), Vec::new());
+        let mut stats = StemRunStats::default();
+        let written = run_stem_export(
+            &plan,
+            &mut host,
+            || false,
+            |p| progress.push(p),
+            |s| statuses.push(s.to_owned()),
+            |i, ok, peak| dones.push((i, ok, peak)),
+            false,
+            true,
+            Some(&mut stats),
+        );
+        assert_eq!(written, 3);
+        assert_eq!(host.passes.len(), 1);
+        assert_eq!(host.passes[0].targets.iter().map(|t| t.track).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(host.passes[0].targets[1].file, "/out/1.wav");
+        assert_eq!(host.passes[0].set, &plan.sets[0] as *const StemSet as usize);
+        assert!(host.passes[0].extra_data && host.jobs.is_empty());
+        assert_eq!(statuses, ["Item 0 + 2"]);
+        assert_eq!(dones.len(), 3);
+        assert_eq!(progress, [0.5]); // 0.5 of a 3-target pass
+        assert_eq!((stats.passes, stats.in_pass, stats.alone), (1, 3, 0));
+        assert_eq!((stats.make_ms, stats.render_ms), (1.0, 1.0)); // the fake clock
+    }
+
+    #[test]
+    fn run_renders_a_separate_target_alone() {
+        let plan = simple_plan(&[0, 1, 2]);
+        let mut host = FakeHost::default();
+        host.pass_script.push_back(PassBehaviour {
+            results: vec![StemResult::Written, StemResult::Separate, StemResult::Written],
+            whys: vec![String::new(), "a solo in the shared render".into(), String::new()],
+            ..Default::default()
+        });
+        let mut dones = Vec::new();
+        let mut stats = StemRunStats::default();
+        let written = run_stem_export(&plan, &mut host, || false, |_| {}, |_| {}, |i, ok, _| dones.push((i, ok)), false, true, Some(&mut stats));
+        assert_eq!(written, 3); // the mix and item 2 in the pass, item 1 alone
+        assert_eq!(stats.why, ["Item 1: a solo in the shared render"]);
+        assert_eq!((stats.passes, stats.in_pass, stats.alone), (1, 2, 1));
+        assert_eq!(host.jobs.len(), 1);
+        assert_eq!(host.jobs[0].file, "/out/1.wav");
+        assert!(!host.jobs[0].probe && host.jobs[0].exact_frames == 0);
+        assert_eq!(dones, [(0, true), (2, true), (1, true)]);
+    }
+
+    #[test]
+    fn run_probes_the_mix_for_a_soloed_set_that_needs_one_length() {
+        let mut song = Song::make_default();
+        song.mixer.edit()[1].solo = true;
+        let o = Options::default();
+        let mut plan = StemPlan::default();
+        plan.sets.push(stem_set(song.clone(), o.clone(), true));
+        plan.items.push(stem_item("Item 1", "/out/1.wav", 0, 1, &song, &o));
+        let mut host = FakeHost::default();
+        host.job_script.push_back(JobBehaviour { written_frames: 1234, ..Default::default() });
+        host.pass_script.push_back(PassBehaviour { mix_length: 999, ..Default::default() });
+        let written = run_stem_export(&plan, &mut host, || false, |_| {}, |_| {}, |_, _, _| {}, false, true, None);
+        assert_eq!(written, 1);
+        assert_eq!(host.jobs.len(), 1);
+        assert!(host.jobs[0].probe && host.jobs[0].file.is_empty());
+        assert_eq!(host.jobs[0].options.format, FileFormat::Wav);
+        assert_eq!(host.jobs[0].options.wav_bits, 16);
+        assert_eq!(host.jobs[0].options.more_formats, 0);
+        assert_eq!(host.jobs[0].song, &plan.sets[0].song as *const Song as usize);
+        assert!(host.passes[0].same_length);
+        assert_eq!(host.passes[0].known_length, 1234);
+    }
+
+    #[test]
+    fn run_probes_for_a_standalone_stem_and_learns_the_length_from_the_mix() {
+        let mut song = Song::make_default();
+        let o = Options::default();
+        let mut plan = StemPlan::default();
+        plan.sets.push(stem_set(song.clone(), o.clone(), true));
+        plan.items.push(stem_item("Channel", "/out/ch.wav", 0, -1, &song, &o));
+        plan.items.push(stem_item("Mix", "/out/mix.wav", 0, 0, &song, &o));
+        let mut host = FakeHost::default();
+        host.job_script.push_back(JobBehaviour { written_frames: 4321, ..Default::default() }); // the probe
+        host.job_script.push_back(JobBehaviour { ..Default::default() }); // the channel
+        host.job_script.push_back(JobBehaviour { written_frames: 777, ..Default::default() }); // the mix
+        let written = run_stem_export(&plan, &mut host, || false, |_| {}, |_| {}, |_, _, _| {}, false, true, None);
+        assert_eq!(written, 2); // the probe is not a written file
+        assert_eq!(host.jobs.len(), 3);
+        assert!(host.jobs[0].probe);
+        assert!(!host.jobs[1].probe && host.jobs[1].exact_frames == 4321); // probed for the channel stem
+        assert!(!host.jobs[2].probe && host.jobs[2].exact_frames == 0); // the mix itself
+    }
+
+    #[test]
+    fn run_stops_when_asked() {
+        // before any work
+        let plan = simple_plan(&[0, 1]);
+        let mut host = FakeHost::default();
+        assert_eq!(run_stem_export(&plan, &mut host, || true, |_| {}, |_| {}, |_, _, _| {}, false, true, None), 0);
+        assert!(host.passes.is_empty() && host.jobs.is_empty());
+
+        // inside the pass's progress
+        let mut host = FakeHost::default();
+        host.pass_script.push_back(PassBehaviour { progress: vec![0.2, 0.4], ..Default::default() });
+        let mut calls = 0;
+        let written = run_stem_export(
+            &plan,
+            &mut host,
+            || {
+                calls += 1;
+                calls >= 4
+            },
+            |_| {},
+            |_| {},
+            |_, _, _| {},
+            false,
+            true,
+            None,
+        );
+        assert_eq!(written, 0);
+        assert_eq!(host.passes[0].kept, [true, false]); // 0.2 kept, 0.4 cancelled
+        assert!(host.jobs.is_empty());
+    }
+
+    #[test]
+    fn run_separate_renders_every_file_alone() {
+        let plan = simple_plan(&[0, 1]);
+        let mut host = FakeHost::default();
+        let written = run_stem_export(&plan, &mut host, || false, |_| {}, |_| {}, |_, _, _| {}, true, false, None);
+        assert_eq!(written, 2);
+        assert!(host.passes.is_empty());
+        assert_eq!(host.jobs.len(), 2);
+        assert!(host.jobs.iter().all(|j| !j.extra_data));
+    }
+
+    #[test]
+    fn run_batches_a_set_by_its_memory_budget() {
+        // a very long render makes its in-memory size pass the 2 GB budget: one file per pass
+        let mut song = Song::make_default();
+        song.mode = lynx_core::song::project::PlayMode::Song;
+        song.playlist.push(lynx_core::song::clip::Clip { pattern: 0, length: 100_000_000, ..Default::default() });
+        let o = Options { master: true, ..Options::default() };
+        let set = stem_set(song.clone(), o.clone(), false);
+        assert_eq!(stem_per_pass(&set, 5), 1);
+        let streamed = stem_set(song.clone(), Options { master: false, ..Options::default() }, false);
+        assert_eq!(stem_per_pass(&streamed, 5), 5); // streamed: no limit
+
+        let mut plan = StemPlan::default();
+        plan.sets.push(set);
+        for t in [1, 2, 3] {
+            plan.items.push(stem_item(&format!("Item {t}"), &format!("/out/{t}.wav"), 0, t, &song, &o));
+        }
+        let mut host = FakeHost::default();
+        let written = run_stem_export(&plan, &mut host, || false, |_| {}, |_| {}, |_, _, _| {}, false, true, None);
+        assert_eq!(written, 3);
+        assert_eq!(host.passes.len(), 3);
+        assert_eq!(host.passes.iter().map(|p| p.targets.len()).collect::<Vec<_>>(), vec![1, 1, 1]);
     }
 }

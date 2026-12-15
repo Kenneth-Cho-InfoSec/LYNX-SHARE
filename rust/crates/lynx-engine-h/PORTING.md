@@ -76,8 +76,11 @@ one copy of each header is the goal, not two.
   `tail_seconds_for`, `tail_ticks_for` (the render's music / loop ticks and the tail's ticks at the tempo there),
   `export_music_seconds`, `Options::realtime` (the options a real-time bounce changes), `formats_writable` (M4A needs
   the system AAC encoder, passed in), `can_replace` / `in_use_message` (round 162, issue #9), `ogg_quality_index`,
-  `song_hosts_plugins` and `StemRunStats`; `ExportJob::new` clamps its options as the C++ constructor does. The render
-  job, the live-plugin hold and the stem passes are not here.
+  `song_hosts_plugins` and `StemRunStats`; `ExportJob::new` clamps its options as the C++ constructor does. Also the
+  pure orchestration of `runStemExport`: `run_stem_export` over a `StemRunHost` trait (caller-passed pass / job making
+  and running), `StemJobRequest` and `stem_per_pass` (the 2 GB batching, streamed files unlimited): which targets share
+  a pass, the mix probe and its length, the separate fallback, cancellation points, progress / status / done. The
+  concrete host (the engine and the file writer) is the app's; the live-plugin hold is not here.
 - `project_downgrade.rs` — `src/engine/ProjectDowngrade.cpp`: a `Json` document value (parse, serialize,
   object order kept), `RELEASES`, `Loss` / `Copy` and `copy_name`, `to_release_0133` (Diptych flattening and target
   detachment), `to_release_0132` (`own_data_sets`, `draftLength`, `playlistTracksPinned`, clip index 26, slot `title`,
@@ -94,6 +97,11 @@ one copy of each header is the goal, not two.
   the rest of the 0.1.30 step), the 0.1.30 → 0.1.28 rollup step, `to_release_0128`, and `for_release` (steps newest
   first, then the `savedBy` / `copiedFrom` stamp). `lynx-app` is a dev-dependency (no cycle), so `item_notes_for_0132`
   is tested on a real `.lynx` written by `lynx_app::project_file::to_json` and the result is loaded back by `from_json`.
+- `export_checks.rs` — the pure decisions of `src/engine/Export397Test.cpp`, `ExportParityTest.cpp` and
+  `RenderAgainTest.cpp`: the `Audio` measures (RMS, audible, max difference, first sound), the dB text and "where two
+  renders part", the kept playback file name and the keep / render-ahead switches, the 397 measured window, file tag,
+  regression cases, −90 dB depth rule and result line, the render-again songs (exact notes, Song mode) and its
+  "again must be audible and equal" condition. Engines, devices, files and logs stay the app's.
 - `export_done.rs` — `src/core/ExportDone.h`: the two LYNX extras and the chime hook.
 - `export_silence.rs` — `src/core/ExportSilence.h`: why an export came out silent.
 - `project_key.rs` — `src/core/ProjectKey.h` plus FL's reference scale table and LYNX's scale list from
@@ -118,7 +126,9 @@ file), `tests/StemSplitTests.inc` (overlap-add rebuilds the signal, cancel stops
 aligned new tracks, the thread count leaves cores for audio) and `tests/Stems190jrTests.inc` (passes and downloads,
 the options text, six outputs and the placement options). `export_done`, `export_silence`, `render_stream`, `session_pack` and the `exporter` / `ProjectDowngrade` slices (there
 is no matching .inc for those) have small direct tests (the exporter's: format writability, target replacement and
-its message, OGG quality index, plugin hosting, option clamping); the downgrade tests run on generated project documents and the
+its message, OGG quality index, plugin hosting, option clamping, and the stem run's batching, one-pass targets, mix
+probe, separate fallback, cancellation and standalone jobs against a fake host), and `export_checks`'s measures,
+file names, switches, 397 window / cases / depth rule / result, render-again songs and condition; the downgrade tests run on generated project documents and the
 package tests pack and unpack a real ZIP. The ZIP layout test checks the entry names and order against the C++
   writer: media stored first, then project.lynx and manifest.json; `lynx-formats`' writer stores every entry, while the
   C++ writer deflates the two JSON entries (compression level 9) - the only difference. A fixture ZIP with JUCE's

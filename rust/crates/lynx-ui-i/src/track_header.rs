@@ -3,6 +3,7 @@
 //! grouping past the top, the two side strips). Plain functions on track indices. Tests from
 //! `tests/Issues190ftTests.inc`.
 
+use lynx_core::song::{noteedit, Clip, PlaylistTrack, Song};
 use lynx_platform::playlist_view::{even_track_height, MIN_TRACK_HEIGHT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +12,56 @@ pub enum SelMode {
     Only,
     Toggle,
     Remove,
+}
+
+/// The selected tracks, or the current track when none is selected (a Ctrl+Shift+click can leave
+/// the clicked track out of the selection), sorted and without duplicates.
+pub fn sorted_track_selection(selected: &[i32], current: i32) -> Vec<i32> {
+    let mut sel = selected.to_vec();
+    if sel.is_empty() && current >= 0 {
+        sel.push(current);
+    }
+    sel.sort_unstable();
+    sel.dedup();
+    sel
+}
+
+pub fn is_track_selected(track: i32, selected: &[i32], current: i32) -> bool {
+    if !selected.is_empty() {
+        selected.contains(&track)
+    } else {
+        track == current
+    }
+}
+
+/// FL FUN_012eafa0: a change made on a selected track is copied to the other selected tracks.
+/// `selected` is the raw selection; `track` comes first in the result.
+pub fn band_targets(selected: &[i32], current: i32, track: i32) -> Vec<i32> {
+    let mut sel = sorted_track_selection(selected, current);
+    if sel.len() > 1 && sel.contains(&track) {
+        sel.retain(|&t| t != track);
+        sel.insert(0, track);
+        return sel;
+    }
+    vec![track]
+}
+
+/// FL's clip box started from a header (FUN_00e684e0 with the "from the header" flag): the whole
+/// song, the tracks from the press to the mouse. `base` is the selection before when `add`.
+/// Skips pattern-block slots and folded-away tracks, and never repeats an index.
+pub fn clips_on_tracks(song: &Song, from_track: i32, to_track: i32, add: bool, base: &[i32]) -> Vec<i32> {
+    let lo = from_track.min(to_track);
+    let hi = from_track.max(to_track);
+    let mut chosen = if add { base.to_vec() } else { Vec::new() };
+    for (i, c) in song.playlist.iter().enumerate() {
+        if c.grid_slot >= 0 || c.track < lo || c.track > hi || noteedit::is_folded_away(song, c.track) {
+            continue;
+        }
+        if !chosen.contains(&(i as i32)) {
+            chosen.push(i as i32);
+        }
+    }
+    chosen
 }
 
 /// `selected` is kept sorted and without duplicates.
@@ -240,6 +291,47 @@ pub fn toggle_track_clips(clip_selection: &mut Vec<i32>, clip_tracks: &[i32], tr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_clip_box_takes_the_tracks_between_the_press_and_the_mouse() {
+        let mut s = Song::default();
+        s.playlist_tracks.resize(5, PlaylistTrack::default());
+        s.playlist_tracks[1].grouped = true; // a member of header 0
+        s.playlist_tracks[0].collapsed = true; // folded away: its clips are skipped
+        s.playlist = vec![
+            Clip { track: 0, ..Default::default() },
+            Clip { track: 1, ..Default::default() },
+            Clip { track: 2, ..Default::default() },
+            Clip { track: 2, grid_slot: 3, ..Default::default() }, // a pattern block
+            Clip { track: 3, ..Default::default() },
+        ]
+        .into();
+        // tracks 1..2: track 1 is folded away, the block is skipped
+        assert_eq!(clips_on_tracks(&s, 1, 2, false, &[]), vec![2]);
+        // the range works both ways
+        assert_eq!(clips_on_tracks(&s, 2, 1, false, &[]), vec![2]);
+        // add keeps the base, in front, and does not repeat
+        assert_eq!(clips_on_tracks(&s, 0, 3, true, &[9, 4]), vec![9, 4, 0, 2]);
+        // no add: the base goes
+        assert_eq!(clips_on_tracks(&s, 3, 3, false, &[9]), vec![4]);
+    }
+
+    #[test]
+    fn band_targets_copy_a_change_to_the_selected_tracks() {
+        // no selected tracks: the current one counts
+        assert_eq!(sorted_track_selection(&[], 4), vec![4]);
+        assert_eq!(sorted_track_selection(&[], -1), Vec::<i32>::new());
+        // sorted and unique
+        assert_eq!(sorted_track_selection(&[5, 1, 5, 3], 9), vec![1, 3, 5]);
+        // a non-empty selection wins over the current track
+        assert!(is_track_selected(3, &[1, 3], 7) && !is_track_selected(7, &[1, 3], 7));
+        assert!(is_track_selected(7, &[], 7) && !is_track_selected(3, &[], 7));
+        // the changed track goes first, the other selected tracks follow
+        assert_eq!(band_targets(&[1, 3, 5], 0, 3), vec![3, 1, 5]);
+        assert_eq!(band_targets(&[1, 3, 5], 0, 2), vec![2]); // not selected: alone
+        assert_eq!(band_targets(&[3], 0, 3), vec![3]); // one selected: alone
+        assert_eq!(band_targets(&[], 4, 4), vec![4]); // the current one
+    }
 
     #[test]
     fn header_selection_follows_fl() {

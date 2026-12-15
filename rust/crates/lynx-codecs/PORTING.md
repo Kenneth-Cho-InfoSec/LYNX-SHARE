@@ -21,8 +21,9 @@ wrapper built with the vendored minimp3 on x86-64. The C SIMD synthesis path
 associates `t[3][i] + t[3][i+1]` before adding `t[2][i]` in the DCT output stage,
 while the scalar path adds left to right; the Rust port follows the SIMD
 association because that is what the production x86-64 build does. Hash
-comparisons of the DCT, IMDCT and synthesis stages against the C build are in
-the unit tests.
+comparisons of the DCT, IMDCT (every block type at the `n_long_bands` bounds
+0/16/32), synthesis, Huffman decode and side-info parse against the C build are
+in the unit tests.
 
 MPEG audio layers I and II (minimp3's `L12_*` path) are ported too:
 subband-allocation tables, bit allocation, layer I/II scalefactors, the
@@ -36,13 +37,18 @@ Tests (`cargo test -p lynx-codecs`): fixture cases (CBR, VBR, mono, MPEG-2,
 MPEG-2.5, free format, with and without Xing/LAME header) assert the C
 decoder's PCM hashes for FL timing and gapless, the gapless/`decodeReference`
 bit-exact match, the header/delay/padding bookkeeping, ID3v2 + junk + APEv2 +
-ID3v1 wrapping, cut files, and garbage/other-format rejection. Fixtures live in
-`tests/fixtures/`.
+ID3v1 wrapping, cut files, and garbage/other-format rejection. The ex helpers
+also have direct C-derived edge tests: ID3v1 + "TAG+" + APEv2-left-alone
+skipping, ID3v2 synch-safe size / footer flag / bad-byte refusal, and the
+Xing/Info check's frames flag, LAME delay/padding and too-short frame.
+Fixtures live in `tests/fixtures/`.
 
 ## FLAC (`dr_flac.h` is vendored under ysfx; no Rust FLAC crate) — ported
 
 `src/flac.rs` is a spec-compliant native FLAC decoder written from the format
-specification (no crate was available in the offline workspace):
+specification (no crate was available in the offline workspace). It also
+unwraps Ogg-encapsulated FLAC (RFC 5334: Ogg pages and lacing to packets, the
+`0x7F "FLAC"` mapping header with its header count, then the native stream):
 
 - metadata blocks and `STREAMINFO` (rate, channels, bits, total samples, MD5);
 - frame headers (blocking strategy, UTF-8 frame/sample number, block size /
@@ -60,7 +66,23 @@ from `decode`, and `decode_f32` normalized to −1..1.
 
 Tests: exact integer PCM hashes against the vendored C dr_flac decoder for
 16-bit stereo at compression levels 0/5/12, 16-bit mono and 24-bit mono; float
-normalization; MD5 mismatch rejection; truncation/corruption never panics.
+normalization; MD5 mismatch rejection; truncation/corruption never panics; and
+metadata/count edges checked with dr_flac as the oracle (a padding block is
+skipped, total samples 0 decodes to the end, a zero MD5 is unknown not a
+mismatch, trailing tags are ignored, a zero sample rate and metadata type 127
+are refused). Further direct tests: every subframe type with and without
+wasted bits (constant, verbatim, fixed orders 0/1, LPC order 1) and their
+refusals, UTF-8 frame numbers (1–7 bytes, malformed), and SEEKTABLE /
+APPLICATION / CUE SHEET / unknown metadata blocks skipped like dr_flac.
+Frame header code 1/2/6/7/8 and sample-rate codes 0/9/12/13/14 are exercised
+with mono, independent stereo and the three stereo decorrelation assignments
+(8/9/10); Rice parameters 0–2, the escape code, partition orders and their
+refusals are tested directly. Every bit depth dr_flac takes (8/12/16/20/24/32)
+decodes for 1, 2 and 8 channels; sample size codes 3 and 7 are refused as
+reserved, and so is a frame whose channel count disagrees with STREAMINFO.
+Ogg-encapsulated FLAC is built from the native fixture and decodes like it
+(dr_flac gives the same PCM); Ogg Vorbis, a corrupted mapping header and cut
+files are refused without panicking.
 
 ## Rolling audio log (`core/RollingAudioLog.{h,cpp}`) — ported
 
@@ -116,7 +138,9 @@ pure Rust Vorbis decoder, path dependency). It keeps the C++ API and semantics:
 Tests: metadata/length, PCM within the documented 1e-3 absolute tolerance of
 the C stb_vorbis reference (the Rust decoder uses the reference MDCT), Ogg-in-WAV
 extraction for all three FL tags with identical PCM to the plain stream,
-non-Ogg WAV tags, and malformed/truncated input never panics.
+non-Ogg WAV tags, malformed/truncated input never panics, and the `isOggWav`
+chunk walk's edges (fmt after odd-sized chunks, a fmt too short for its tag, a
+lying fmt size, a bogus huge chunk size, no fmt, non-RIFF/WAVE).
 
 ## Workspace
 
@@ -133,8 +157,15 @@ calling LAME — `encoder_config`/`EncoderConfig` (channels normalised to
 `1` only for exactly one input channel, else `2`; quality 2; VBR tag off;
 each ID3 title/artist field kept only when non-empty plain ASCII, judged
 individually, with `writes_id3` when either survives), the two `open` error
-strings, and the `encode`/`finish` output-room sizing (`encode_capacity`,
-`finish_capacity`). The `Mp3Encoder` class itself wraps `libmp3lame`
+strings, and the `encode`/`finish` output-room sizing and bookkeeping
+(`encode_capacity`, `finish_capacity`, `encode_output`, `finish_output`: the
+LAME call is the caller's closure; a negative count keeps none of the room).
+The `Mp3Encoder` class itself wraps `libmp3lame`
 (`third_party/lame`) and is not ported in this pure-Rust crate; whether LAME
 accepts a rate/kbps pair (`lame_init_params`) is therefore not decided here
 either.
+
+## Test count
+
+`cargo test -p lynx-codecs`: **84 unit tests, all passing** (0 failed, 0
+ignored); doc-tests: 0.

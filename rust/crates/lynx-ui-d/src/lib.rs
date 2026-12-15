@@ -1,5 +1,6 @@
 //! Port of the LYNX SHARE C++ UI sources this crate owns. See `PORTING.md`.
 
+pub mod backgroundwave;
 pub mod chordread;
 pub mod chordstrip;
 pub mod cliploop;

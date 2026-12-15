@@ -219,6 +219,111 @@ fn resolved_sample(options: &LmmsImportOptions, saved: &str) -> Option<String> {
     options.files.keys().find(|k| file_name(k) == name).cloned()
 }
 
+/// The title LMMS shows for an effect: its key's plugin and file for a LADSPA / LV2 effect.
+fn effect_title(effect: &Element) -> String {
+    let n = effect.attr("name");
+    if n == "ladspaeffect" || n == "lv2effect" {
+        let mut file = String::new();
+        let mut plugin = String::new();
+        let mut uri = String::new();
+        if let Some(key) = effect.child("key") {
+            for a in key.children("attribute") {
+                match a.attr("name").as_str() {
+                    "file" => file = a.attr("value"),
+                    "plugin" => plugin = a.attr("value"),
+                    "uri" => uri = a.attr("value"),
+                    _ => {}
+                }
+            }
+        }
+        for ext in [".so", ".dll"] {
+            if let Some(stem) = file.strip_suffix(ext) {
+                file = stem.to_string();
+            }
+        }
+        if n == "lv2effect" {
+            return format!("LV2 {}", if uri.is_empty() { "effect".to_string() } else { uri });
+        }
+        let mut title = format!("LADSPA {}", if plugin.is_empty() { "effect".to_string() } else { plugin });
+        if !file.is_empty() {
+            title.push_str(&format!(" ({file})"));
+        }
+        return title;
+    }
+    tag_of(effect)
+}
+
+/// The LMMS element tag of an effect (its device element).
+fn tag_of(effect: &Element) -> String {
+    effect
+        .children("")
+        .iter()
+        .find(|e| !matches!(e.name(), "on" | "enabled"))
+        .map(|e| e.name().to_string())
+        .unwrap_or_else(|| "effect".into())
+}
+
+/// One LADSPA control port: the attribute of that name, or the child's `data`.
+fn ladspa_port(controls: Option<&Element>, tag: &str, fallback: f64) -> f64 {
+    let Some(c) = controls else { return fallback };
+    if c.has_attr(tag) {
+        return number(&c.attr(tag), fallback);
+    }
+    c.child(tag).map(|p| number(&p.attr("data"), fallback)).unwrap_or(fallback)
+}
+
+/// The effects of an LMMS `fxchain` as named effects, with their parameter ids as automation targets.
+fn chain_effects(chain: &Element, insert: usize, report: &mut FlpImportReport) -> (Vec<EffectInfo>, BTreeMap<String, AutomationTarget>) {
+    let mut effects = Vec::new();
+    let mut targets = BTreeMap::new();
+    for effect in chain.children("effect") {
+        let tag = tag_of(&effect);
+        let mut p = Params::new();
+        let mut t = BTreeMap::new();
+        let mut counter = 0;
+        collect_params(&effect, "", &mut p, &mut t, AutomationTarget::EffectParam { insert, slot: effects.len(), param: 0 }, &mut counter);
+        targets.extend(t);
+        let enabled = model(&effect, "on", 1.0) > 0.5;
+        let title = effect_title(&effect);
+        // Steve Harris's Fast Lookahead Limiter (LADSPA 1913, in LMMS's own bundle): port 0 input gain
+        // (dB, ±20), port 1 limit (dB, −20…0), port 2 release (LMMS saves it in ms) → LYNX's Limiter
+        // (gain 0…+24 dB, ceiling −12…0 dB, release 10…1000 ms); a cut of the input gain goes on a
+        // Utility in front of it.
+        if effect.attr("name") == "ladspaeffect" && title.contains("fastLookaheadLimiter") {
+            let controls = effect.child("ladspacontrols");
+            let gain = ladspa_port(controls.as_ref(), "port00", 0.0);
+            let limit = ladspa_port(controls.as_ref(), "port01", 0.0);
+            let release_ms = ladspa_port(controls.as_ref(), "port02", 507.0);
+            if gain < -1.0e-6 {
+                let mut pre = Params::new();
+                pre.insert("gain".into(), ParamValue::Float(((gain.max(-24.0) + 24.0) / 48.0).clamp(1.0e-4, 1.0)));
+                pre.insert("balance".into(), ParamValue::Float(0.5));
+                pre.insert("matrix_ll".into(), ParamValue::Float(0.75));
+                pre.insert("matrix_rl".into(), ParamValue::Float(0.5));
+                pre.insert("matrix_lr".into(), ParamValue::Float(0.5));
+                pre.insert("matrix_rr".into(), ParamValue::Float(0.75));
+                effects.push(EffectInfo { name: "Input gain".into(), kind: "utility".into(), enabled, parameters: pre, state: Vec::new() });
+            }
+            let mut limiter = Params::new();
+            limiter.insert("ceiling".into(), ParamValue::Float(((limit + 12.0) / 12.0).clamp(0.0, 1.0)));
+            limiter.insert("gain".into(), ParamValue::Float((gain / 24.0).clamp(0.0, 1.0)));
+            limiter.insert(
+                "release".into(),
+                ParamValue::Float((((release_ms.clamp(10.0, 1000.0)) / 10.0).ln() / 100f64.ln()).clamp(0.0, 1.0)),
+            );
+            effects.push(EffectInfo { name: "Limiter".into(), kind: "limiter".into(), enabled, parameters: limiter, state: Vec::new() });
+            if limit < -12.0 || gain > 24.0 || gain < -24.0 {
+                report.partial_effect("LADSPA fastLookaheadLimiter (a limit under -12 dB or a gain past 24 dB, cut to LYNX's Limiter range)", 1);
+            } else {
+                report.converted("LADSPA fastLookaheadLimiter (as LYNX's Limiter)", 1);
+            }
+            continue;
+        }
+        effects.push(EffectInfo { name: tag.clone(), kind: kind_name(&tag), enabled, parameters: p, state: Vec::new() });
+    }
+    (effects, targets)
+}
+
 /// Imports an LMMS project into `sink`.
 pub fn import_lmms_into<S: ProjectSink>(
     bytes: &[u8],
@@ -300,24 +405,12 @@ pub fn import_lmms_into<S: ProjectSink>(
                 for (id, t) in targets_here {
                     targets.entry(id).or_insert(t);
                 }
-                let mut effects = Vec::new();
-                if let Some(chain) = c.child("fxchain") {
-                    for effect in chain.children("effect") {
-                        let tag = effect
-                            .children("")
-                            .iter()
-                            .find(|e| !matches!(e.name(), "on" | "enabled"))
-                            .map(|e| e.name().to_string())
-                            .unwrap_or_else(|| "effect".into());
-                        let mut p = Params::new();
-                        let mut t = BTreeMap::new();
-                        let mut counter = 0;
-                        collect_params(&effect, "", &mut p, &mut t, AutomationTarget::EffectParam { insert: num as usize, slot: effects.len(), param: 0 }, &mut counter);
-                        for (id, target) in t {
-                            targets.insert(id, target);
-                        }
-                        effects.push(EffectInfo { name: tag.clone(), kind: kind_name(&tag), enabled: model(&effect, "on", 1.0) > 0.5, parameters: p, state: Vec::new() });
-                    }
+                let (effects, effect_targets) = c
+                    .child("fxchain")
+                    .map(|chain| chain_effects(&chain, num as usize, &mut report))
+                    .unwrap_or_default();
+                for (id, target) in effect_targets {
+                    targets.entry(id).or_insert(target);
                 }
                 let sends: Vec<(usize, f32)> = c
                     .children("send")
@@ -332,6 +425,8 @@ pub fn import_lmms_into<S: ProjectSink>(
         sink.set_mixer_insert(MixerInsertInfo { index: num as usize, name, volume, pan, muted, routes: sends, effects, ..Default::default() });
     }
     summary.inserts = highest as i32;
+    // A sample track's own effect chain gets an insert after the mixer's.
+    let mut next_insert = highest as usize + 1;
 
     // Song-Editor tracks.
     let container = song_el.child("trackcontainer");
@@ -361,14 +456,15 @@ pub fn import_lmms_into<S: ProjectSink>(
                 continue;
             }
             let Some(it) = inner.child("instrumenttrack") else { continue };
-            channel = add_instrument_track(sink, &mut report, &inner, &it, &mut targets, highest as usize, options, bpm).0;
+            let track_notes = add_instrument_track(sink, &mut report, &inner, &it, &mut targets, highest as usize, options, bpm);
+            channel = track_notes.channel;
             let mut clips = inner.children("pattern");
             if clips.is_empty() {
                 clips = inner.children("midiclip");
             }
             if let Some(clip) = clips.first() {
                 length = length.max(ticks(num_attr(clip, "len", 0.0)));
-                notes.extend(notes_of(clip, channel, length, 57));
+                notes.extend(notes_of(clip, channel, length, 57, track_notes.stack_octaves, track_notes.key_shift));
             }
         }
         bb_patterns.push(if notes.is_empty() {
@@ -394,7 +490,8 @@ pub fn import_lmms_into<S: ProjectSink>(
             0 => {
                 if let Some(it) = t.child("instrumenttrack") {
                     summary.instrument_tracks += 1;
-                    let (channel, _insert) = add_instrument_track(sink, &mut report, t, &it, &mut targets, highest as usize, options, bpm);
+                    let track_notes = add_instrument_track(sink, &mut report, t, &it, &mut targets, highest as usize, options, bpm);
+                    let channel = track_notes.channel;
                     for clip in t.children("pattern").iter().chain(t.children("midiclip").iter()) {
                         let pos = num_attr(clip, "pos", 0.0);
                         if pos < 0.0 {
@@ -405,7 +502,7 @@ pub fn import_lmms_into<S: ProjectSink>(
                             len = (48 * 4 * numerator) as f64;
                         }
                         let length = ticks(len);
-                        let notes = notes_of(clip, channel, length, 57);
+                        let notes = notes_of(clip, channel, length, 57, track_notes.stack_octaves, track_notes.key_shift);
                         if notes.is_empty() && clip.children("note").is_empty() && model(clip, "muted", 0.0) < 0.5 {
                             continue;
                         }
@@ -458,21 +555,58 @@ pub fn import_lmms_into<S: ProjectSink>(
             }
             2 => {
                 summary.sample_tracks += 1;
-                if let Some(st) = t.child("sampletrack") {
-                    for clip in t.children("sampletco").iter().chain(t.children("sampleclip").iter()) {
-                        let pos = num_attr(clip, "pos", 0.0);
-                        let len = ticks(num_attr(clip, "len", 0.0).max(0.0));
-                        let src = clip.attr("src");
-                        if pos < 0.0 || len <= 0 || src.is_empty() {
-                            continue;
+                let st = t.child("sampletrack");
+                let mix_attr = if st.as_ref().is_some_and(|s| s.has_attr("mixch") || s.child("mixch").is_some()) { "mixch" } else { "fxch" };
+                let mut mix = st.as_ref().map(|s| model(s, mix_attr, 0.0) as i32).unwrap_or(0);
+                if mix < 0 || mix > highest {
+                    mix = 0;
+                }
+                // The track's level and pan go on its audio clip channels (one per file). The C++ keeps the
+                // channel at the audio clip unity and the track's gain on the Levels adjustment; the boundary
+                // has no levels field, so the gain is the channel's volume, as for its instruments.
+                let gain = st.as_ref().map(|s| model(s, "vol", 100.0).max(0.0) / 100.0).unwrap_or(1.0) as f32;
+                let pan = st.as_ref().map(|s| (model(s, "pan", 0.0) / 100.0).clamp(-1.0, 1.0) as f32).unwrap_or(0.0);
+                // Effects on the track get an insert of their own, in front of its mixer channel.
+                let mut insert = mix.max(0) as usize;
+                if let Some(chain) = st.as_ref().and_then(|s| s.child("fxchain")) {
+                    if model(&chain, "enabled", 1.0) > 0.5 && !chain.children("effect").is_empty() && next_insert < 501 {
+                        insert = next_insert;
+                        next_insert += 1;
+                        let (effects, _) = chain_effects(&chain, insert, &mut report);
+                        let mut routes = Vec::new();
+                        if mix > 0 {
+                            routes.push((mix as usize, 1.0));
                         }
-                        let Some(path) = resolved_sample(options, &src) else {
-                            report.missing_samples += 1;
-                            continue;
-                        };
+                        // shortcut: the C++ takes the insert off the Master when it sends to `mix`; the
+                        // boundary's output field is not documented, so only the send route is kept.
+                        sink.set_mixer_insert(MixerInsertInfo { index: insert, name: name.clone(), routes, effects, ..Default::default() });
+                        summary.inserts = summary.inserts.max(insert as i32);
+                    }
+                }
+                let mut audio_channels: BTreeMap<String, usize> = BTreeMap::new();
+                for clip in t.children("sampletco").iter().chain(t.children("sampleclip").iter()) {
+                    let pos = num_attr(clip, "pos", 0.0);
+                    let len = ticks(num_attr(clip, "len", 0.0).max(0.0));
+                    if pos < 0.0 || len <= 0 {
+                        continue;
+                    }
+                    let src = clip.attr("src");
+                    if src.is_empty() {
+                        report.not_reproduced("Sample clip with its audio stored in the project (left out)", 1);
+                        continue;
+                    }
+                    let resolved = resolved_sample(options, &src);
+                    if resolved.is_none() {
+                        report.missing_samples += 1;
+                    }
+                    let rel = resolved.unwrap_or_else(|| src.clone());
+                    let path = format!("{}/{}", options.folder.trim_end_matches('/'), rel);
+                    let key = format!("{src}|{insert}|{row}");
+                    let channel = *audio_channels.entry(key).or_insert_with(|| {
                         let sample = sink.add_sample(SampleInfo {
                             name: file_name(&src).to_string(),
-                            path: Some(format!("{}/{}", options.folder.trim_end_matches('/'), path)),
+                            path: Some(path.clone()),
+                            data: options.files.get(&rel).cloned(),
                             ..Default::default()
                         });
                         let instrument = sink.add_instrument(InstrumentInfo {
@@ -481,23 +615,45 @@ pub fn import_lmms_into<S: ProjectSink>(
                             zones: vec![ZoneInfo { sample, ..Default::default() }],
                             ..Default::default()
                         });
-                        let channel = sink.add_channel(ChannelInfo {
-                            name: file_name(&src).to_string(),
+                        let stem = file_name(&src).rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| file_name(&src).to_string());
+                        sink.add_channel(ChannelInfo {
+                            name: stem,
                             instrument: Some(instrument),
-                            mixer_track: model(&st, if st.has_attr("mixch") { "mixch" } else { "fxch" }, 0.0) as i32,
+                            sample_path: path.clone(),
+                            mixer_track: insert as i32,
+                            muted,
+                            volume: gain,
+                            pan,
                             kind: "audio_clip".into(),
                             ..Default::default()
-                        });
-                        sink.add_clip(ClipInfo {
-                            kind: ClipKind::Audio,
-                            track: row,
-                            channel: Some(channel),
-                            start: ticks(pos),
-                            length: len,
-                            ..Default::default()
-                        });
-                        summary.clips += 1;
+                        })
+                    });
+                    let mut start = ticks(pos);
+                    let mut length = len;
+                    let mut offset = 0i64;
+                    // 1.3's "off": the clip's start in the sample (ticks, ≤ 0 = the sample began before the clip).
+                    let off = num_attr(clip, "off", 0.0);
+                    if off < 0.0 {
+                        offset = ticks(-off);
+                    } else if off > 0.0 {
+                        start += ticks(off);
+                        length = (length - ticks(off)).max(0);
                     }
+                    if length <= 0 {
+                        continue;
+                    }
+                    sink.add_clip(ClipInfo {
+                        kind: ClipKind::Audio,
+                        track: row,
+                        channel: Some(channel),
+                        start,
+                        length,
+                        offset,
+                        muted: model(clip, "muted", 0.0) > 0.5,
+                        reversed: model(clip, "reversed", 0.0) > 0.5,
+                        ..Default::default()
+                    });
+                    summary.clips += 1;
                 }
             }
             5 | 6 => {
@@ -675,6 +831,13 @@ fn most_used_key(track: &Element) -> Option<i32> {
     counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k)
 }
 
+/// What `add_instrument_track` hands the note reader: the channel and the track's note rules.
+struct InstrumentTrackNotes {
+    channel: usize,
+    stack_octaves: i32,
+    key_shift: i32,
+}
+
 fn add_instrument_track<S: ProjectSink>(
     sink: &mut S,
     report: &mut FlpImportReport,
@@ -684,7 +847,7 @@ fn add_instrument_track<S: ProjectSink>(
     _highest_insert: usize,
     options: &LmmsImportOptions,
     bpm: f64,
-) -> (usize, i32) {
+) -> InstrumentTrackNotes {
     let name = if track.attr("name").is_empty() { "Instrument".to_string() } else { track.attr("name") };
     let mix = model(it, if it.has_attr("mixch") || it.child("mixch").is_some() { "mixch" } else { "fxch" }, 0.0) as i32;
     let mut params: Params = Params::new();
@@ -812,7 +975,38 @@ fn add_instrument_track<S: ProjectSink>(
     } else {
         device_kind = "synth".into();
     }
+    // 3x Osc sounds key k an octave above MIDI's k (its C5 = MIDI 60 plays 523 Hz): shift the notes down.
+    let key_shift = if device_kind == "3x_osc" { -12 } else { 0 };
     let _ = &mut volume_envelope;
+    // The arpeggiator: direction (up, down, up and down, down and up, random), range in octaves, step time
+    // (ms at the song's tempo) and gate. The boundary's ChannelInfo has no arp field (the C++
+    // ChannelDef::arp), so the settings are named instrument parameters for the engine's channel adapter.
+    if let Some(arp) = it.child("arpeggiator") {
+        if model(&arp, "arp-enabled", 0.0) > 0.5 {
+            const DIRECTIONS: [i32; 5] = [1, 2, 3, 3, 4];
+            let dir = (model(&arp, "arpdir", 0.0) as i32).clamp(0, 4);
+            let range = model(&arp, "arprange", 1.0) as i32;
+            params.insert("arp_direction".into(), ParamValue::Float(DIRECTIONS[dir as usize] as f64));
+            params.insert("arp_range".into(), ParamValue::Float(range.clamp(1, 4) as f64));
+            params.insert("arp_step_beats".into(), ParamValue::Float((model(&arp, "arptime", 200.0) / 1000.0 * bpm / 60.0).clamp(1.0 / 192.0, 4.0)));
+            params.insert("arp_gate".into(), ParamValue::Float((model(&arp, "arpgate", 100.0) / 100.0).clamp(0.05, 128.0 / 48.0)));
+            report.converted("LMMS arpeggiator (the channel's arpeggiator)", 1);
+            if dir == 3 || range > 4 || model(&arp, "arp", 0.0) as i32 != 0 || model(&arp, "arpmode", 0.0) as i32 != 0 || model(&arp, "syncmode", 0.0) > 0.5 {
+                report.approximated("LMMS arpeggiator: down-and-up, a range past 4 octaves, a chord, free / sync mode or tempo-synced time", 1);
+            }
+        }
+    }
+    // Chord stacking: LMMS's "octave" chord repeats each note on the octaves above.
+    let mut stack_octaves = 1;
+    if let Some(chord) = it.child("chordcreator") {
+        if model(&chord, "chord-enabled", 0.0) > 0.5 {
+            if model(&chord, "chord", 0.0) as i32 == 0 {
+                stack_octaves = (model(&chord, "chordrange", 1.0) as i32).clamp(1, 9);
+            } else {
+                report.not_reproduced("LMMS chord stacking with a chord (only its octave stacking is converted)", 1);
+            }
+        }
+    }
     let volume = model(it, "vol", 100.0).max(0.0) / 100.0;
     let pan = (model(it, "pan", 0.0) / 100.0).clamp(-1.0, 1.0) as f32;
     let instrument = sink.add_instrument(InstrumentInfo {
@@ -849,10 +1043,10 @@ fn add_instrument_track<S: ProjectSink>(
     // The channel's own mixer insert carries its level.
     sink.set_mixer(crate::model::MixerValue { channel: mix.max(0) as usize, volume: volume as f32, pan });
     report.converted(&device_kind, 1);
-    (channel, mix)
+    InstrumentTrackNotes { channel, stack_octaves, key_shift }
 }
 
-fn notes_of(clip: &Element, channel: usize, clip_len: i64, base_note: i32) -> Vec<NoteInfo> {
+fn notes_of(clip: &Element, channel: usize, clip_len: i64, base_note: i32, stack_octaves: i32, key_shift: i32) -> Vec<NoteInfo> {
     let mut out = Vec::new();
     for n in clip.children("note") {
         let start = ticks(num_attr(&n, "pos", 0.0).max(0.0));
@@ -862,11 +1056,11 @@ fn notes_of(clip: &Element, channel: usize, clip_len: i64, base_note: i32) -> Ve
         let len = num_attr(&n, "len", 48.0);
         let step = len <= 0.0 || n.attr("type") == "1";
         let length = if step { 240 } else { ticks(len).max(1) };
-        let key = num_attr(&n, "key", 57.0) as i32 - base_note + 69;
-        out.push(NoteInfo {
+        let key = (num_attr(&n, "key", 57.0) as i32 - base_note + 69 + key_shift).clamp(0, 127);
+        let note = NoteInfo {
             start,
             length,
-            key: key.clamp(0, 127),
+            key,
             // FL's velocity law: (11^(1.28·v) − 1)/10 = the LMMS percentage gain
             velocity: {
                 let g = num_attr(&n, "vol", 100.0).max(0.0) / 100.0;
@@ -875,7 +1069,17 @@ fn notes_of(clip: &Element, channel: usize, clip_len: i64, base_note: i32) -> Ve
             pan: (num_attr(&n, "pan", 0.0) as f32 / 100.0).clamp(-1.0, 1.0),
             channel,
             ..Default::default()
-        });
+        };
+        out.push(note.clone());
+        // LMMS's octave chord stacking: the same note on the octaves above, up to its range.
+        for o in 1..stack_octaves.max(1) {
+            if note.key + 12 * o > 127 {
+                break;
+            }
+            let mut up = note.clone();
+            up.key += 12 * o;
+            out.push(up);
+        }
     }
     out
 }
@@ -953,8 +1157,9 @@ mod tests {
 
         assert_eq!(song.patterns.len(), 1);
         assert_eq!(song.patterns[0].notes.len(), 2);
-        assert_eq!(song.patterns[0].notes[0].key, 69); // 57 - 57 + 69
-        assert_eq!(song.patterns[0].notes[1].key, 72);
+        // 57 - 57 + 69, then 3x Osc's octave (it sounds a key an octave above MIDI's)
+        assert_eq!(song.patterns[0].notes[0].key, 57);
+        assert_eq!(song.patterns[0].notes[1].key, 60);
         assert_eq!(song.patterns[0].notes[1].length, 240); // a step note
 
         assert_eq!(song.samples.len(), 1);
@@ -1089,6 +1294,139 @@ mod tests {
         let v = notes[1].velocity as f64;
         assert!(((11f64.powf(1.28 * v) - 1.0) / 10.0 - 2.0).abs() < 1e-4);
         assert!((notes[1].pan + 0.5).abs() < 1e-6);
+    }
+
+    // Translated from Lmms190txTests.inc (lmms190tx_sample_tracks): one audio channel per file, the track's
+    // level / pan / mute, the clip's offset / reverse / mute, and a clip whose audio is stored in the project.
+    #[test]
+    fn sample_tracks_share_a_channel_per_file_and_keep_clip_extras() {
+        let xml = r#"<?xml version="1.0"?>
+<lmms-project version="1.0" type="song" creatorversion="LMMS 1.2.2">
+ <head bpm="120" mastervol="100"/>
+ <song><trackcontainer>
+  <track type="2" name="Vocals" muted="0">
+   <sampletrack vol="200" pan="50"><fxchain enabled="0" numofeffects="0"/></sampletrack>
+   <sampletco pos="192" len="384" muted="0" src="vox.wav"/>
+   <sampletco pos="768" len="192" muted="1" src="vox.wav"/>
+   <sampletco pos="0" len="96" src="" data="AAAA"/>
+  </track>
+  <track type="2" name="FX" muted="1">
+   <sampletrack vol="100" pan="0" mixch="1"/>
+   <sampleclip pos="0" len="192" off="-48" src="hit.wav" reversed="1"/>
+  </track>
+ </trackcontainer>
+ <mixer><fxchannel num="0" name="Master" volume="1"/><fxchannel num="1" name="FX" volume="1"><send channel="0" amount="1"/></fxchannel></mixer></song>
+</lmms-project>"#;
+        let mut o = LmmsImportOptions { folder: "/proj".into(), ..Default::default() };
+        o.files.insert("vox.wav".into(), vec![1]);
+        o.files.insert("hit.wav".into(), vec![2]);
+        let (song, report, _) = import_lmms(xml.as_bytes(), &o).unwrap();
+        assert_eq!(song.channels.len(), 2); // one per file, not per clip
+        assert_eq!(song.channels[0].kind, "audio_clip");
+        assert!(song.channels[0].sample_path.ends_with("vox.wav"));
+        assert_eq!(song.channels[0].volume, 2.0);
+        assert_eq!(song.channels[0].pan, 0.5);
+        assert!(!song.channels[0].muted);
+        assert_eq!(song.channels[1].mixer_track, 1);
+        assert!(song.channels[1].muted); // its track's mute
+        assert!(song.tracks[1].muted);
+        assert_eq!(song.tracks[0].kind, TrackKind::Audio);
+        let audio: Vec<&ClipInfo> = song.clips.iter().filter(|c| c.kind == ClipKind::Audio).collect();
+        assert_eq!(audio.len(), 3); // the embedded-audio clip is left out
+        let hit = audio.iter().find(|c| c.start == 0).expect("the offset clip");
+        assert_eq!(hit.offset, 48 * 20);
+        assert!(hit.reversed);
+        assert_eq!(hit.channel, Some(1));
+        let vox = audio.iter().find(|c| c.start == 192 * 20).expect("the first vox clip");
+        assert_eq!(vox.length, 384 * 20);
+        assert!(!vox.muted);
+        assert_eq!(vox.channel, Some(0));
+        let muted_vox = audio.iter().find(|c| c.start == 768 * 20).expect("the muted vox clip");
+        assert!(muted_vox.muted);
+        assert_eq!(muted_vox.channel, Some(0)); // the same file shares the channel
+        assert!(report.not_reproduced.keys().any(|k| k.contains("stored in the project")), "{:?}", report.not_reproduced);
+    }
+
+    // Translated from Lmms190txTests.inc (lmms190tx_chord_stacking_and_arpeggiator): the octave chord stacks each
+    // note on the octaves above, another chord is reported, and the arpeggiator's settings are read.
+    #[test]
+    fn chord_stacking_and_arpeggiator() {
+        let xml = r#"<?xml version="1.0"?>
+<lmms-project version="1.0" type="song" creatorversion="LMMS 1.2.2">
+ <head bpm="120" mastervol="100"/>
+ <song><trackcontainer>
+  <track type="0" name="Stack" muted="0">
+   <instrumenttrack vol="100" pan="0" fxch="0" basenote="57">
+    <instrument name="tripleoscillator"><tripleoscillator/></instrument>
+    <chordcreator chord="0" chordrange="3" chord-enabled="1"/>
+    <arpeggiator arp-enabled="1" arp="0" arprange="2" arptime="250" arpgate="50" arpdir="1" arpmode="0" syncmode="0"/>
+   </instrumenttrack>
+   <pattern pos="0" len="192"><note pos="0" len="48" key="57" vol="100" pan="0"/></pattern>
+  </track>
+  <track type="0" name="Minor" muted="0">
+   <instrumenttrack vol="100" pan="0" fxch="0" basenote="57">
+    <instrument name="tripleoscillator"><tripleoscillator/></instrument>
+    <chordcreator chord="5" chordrange="1" chord-enabled="1"/>
+   </instrumenttrack>
+   <pattern pos="0" len="192"><note pos="0" len="48" key="57" vol="100" pan="0"/></pattern>
+  </track>
+ </trackcontainer>
+ <mixer><fxchannel num="0" name="Master" volume="1"/></mixer></song>
+</lmms-project>"#;
+        let (song, report, _) = import_lmms(xml.as_bytes(), &LmmsImportOptions::default()).unwrap();
+        let keys = |pattern: usize| {
+            let mut k: Vec<i32> = song.patterns[pattern].notes.iter().map(|n| n.key).collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(0), vec![57, 69, 81]); // the octave chord over 3 octaves
+        assert_eq!(keys(1), vec![57]); // another chord: not converted
+        let p = &song.instruments[0].parameters;
+        // down, 2 octaves, 250 ms at 120 BPM = half a beat, gate 50 % (the C++ ChannelDef::arp as named parameters)
+        assert_eq!(p["arp_direction"], ParamValue::Float(2.0));
+        assert_eq!(p["arp_range"], ParamValue::Float(2.0));
+        assert!((p["arp_step_beats"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+        assert!((p["arp_gate"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+        assert!(!song.instruments[1].parameters.contains_key("arp_direction"));
+        assert!(report.not_reproduced.keys().any(|k| k.contains("chord stacking with a chord")), "{:?}", report.not_reproduced);
+        assert!(report.converted.keys().any(|k| k.contains("arpeggiator")), "{:?}", report.converted);
+    }
+
+    // Translated from Lmms190txTests.inc (lmms190tx_lookahead_limiter_and_cutoff_envelope): the master's Fast
+    // Lookahead Limiter (LADSPA 1913) becomes a Limiter, with the input-gain cut on a Utility in front, and a
+    // cutoff envelope of amount 0.5 on a 1 kHz low-pass reaches 1000 + 0.25 · 6000 = 2500 Hz.
+    #[test]
+    fn fast_lookahead_limiter_and_cutoff_envelope() {
+        let xml = r#"<?xml version="1.0"?>
+<lmms-project version="1.0" type="song" creatorversion="LMMS 1.2.2">
+ <head bpm="120" mastervol="100"/>
+ <song><trackcontainer>
+  <track type="0" name="Osc" muted="0">
+   <instrumenttrack vol="100" pan="0" fxch="0" basenote="57">
+    <instrument name="tripleoscillator"><tripleoscillator/></instrument>
+    <eldata fres="0.5" ftype="0" fcut="1000" fwet="1"><elvol amt="0"/><elcut amt="0.5" att="0" hold="0" dec="0.2" sustain="0" rel="0.1"/><elres amt="0"/></eldata>
+   </instrumenttrack>
+  </track>
+ </trackcontainer>
+ <mixer><fxchannel num="0" name="Master" volume="1"><fxchain enabled="1" numofeffects="1">
+  <effect name="ladspaeffect" on="1" wet="1"><ladspacontrols ports="3"><port00 data="-12.8"/><port01 data="-3"/><port02 data="100"/></ladspacontrols>
+  <key><attribute name="file" value="fast_lookahead_limiter_1913"/><attribute name="plugin" value="fastLookaheadLimiter"/></key></effect></fxchain></fxchannel></mixer></song>
+</lmms-project>"#;
+        let (song, report, _) = import_lmms(xml.as_bytes(), &LmmsImportOptions::default()).unwrap();
+        let fx = &song.mixer_inserts[0].effects;
+        assert_eq!(fx.len(), 2, "{fx:?}");
+        assert_eq!(fx[0].kind, "utility");
+        assert_eq!(fx[1].kind, "limiter");
+        let pre = fx[0].parameters["gain"].as_f64().unwrap();
+        assert!((pre * 48.0 - 24.0 + 12.8).abs() < 1e-3, "{pre}");
+        let ceiling = fx[1].parameters["ceiling"].as_f64().unwrap();
+        assert!((ceiling * 12.0 - 12.0 + 3.0).abs() < 1e-4, "{ceiling}");
+        assert_eq!(fx[1].parameters["gain"], ParamValue::Float(0.0));
+        assert!((fx[1].parameters["release"].as_f64().unwrap() - 0.5).abs() < 1e-4);
+        assert!(report.converted.keys().any(|k| k.contains("fastLookaheadLimiter")), "{:?}", report.converted);
+        let p = &song.instruments[0].parameters;
+        assert_eq!(p["filter_frequency"], ParamValue::Float(1000.0));
+        assert!((p["filter_envelope_amount"].as_f64().unwrap() - 2.5f64.log2()).abs() < 1e-5);
     }
 
     #[test]

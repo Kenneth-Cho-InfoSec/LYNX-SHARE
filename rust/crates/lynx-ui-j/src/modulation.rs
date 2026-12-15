@@ -812,6 +812,68 @@ mod tests {
         assert_eq!(depth_text(-50.0), "-50%");
     }
 
+    #[test]
+    fn hosted_targets_routes_and_seeds() {
+        use lynx_core::song::channel::ChannelDef;
+        use lynx_core::song::mixer::EffectSlot;
+        let mut s = Song::default();
+        s.channels.push(ChannelDef { instrument: InstrumentKind::Plugin, ..Default::default() });
+        s.mixer.resize(1, Default::default());
+        s.mixer[0].effects.push(EffectSlot { kind: EffectKind::Plugin, ..Default::default() });
+        let ch = AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 0, param: 0, ..Default::default() };
+        let fx = AutomationTarget { kind: AutomationTargetKind::EffectParam, index: 0, slot: 0, param: 0 };
+        assert!(is_hosted_target(&s, &ch) && is_hosted_target(&s, &fx));
+        assert!(can_modulate(&s, &ch) && can_modulate(&s, &fx));
+        // a hosted MIDI control cannot be modulated, and a missing slot / channel is not hosted
+        let midi = AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 0, param: midictl::CC_BASE, ..Default::default() };
+        assert!(is_hosted_target(&s, &midi) && !can_modulate(&s, &midi));
+        assert!(!is_hosted_target(&s, &AutomationTarget { kind: AutomationTargetKind::EffectParam, index: 0, slot: 9, param: 0 }));
+        assert!(!is_hosted_target(&s, &AutomationTarget { kind: AutomationTargetKind::ChannelParam, index: 9, param: 0, ..Default::default() }));
+        // a hosted route takes the control's value as its base, every other route -1
+        assert_eq!(new_route(&s, ch, 0.7).base, 0.7);
+        assert_eq!(new_route(&s, ch, -1.0).base, 0.0);
+        assert_eq!(new_route(&s, AutomationTarget { kind: AutomationTargetKind::ChannelVolume, index: 0, ..Default::default() }, 0.7).base, -1.0);
+        // the seed is the position in the list + 1
+        let i = add_modulator(&mut s, ModKind::Lfo, None, 0.0);
+        let j = add_modulator(&mut s, ModKind::Random, None, 0.0);
+        assert_eq!((i, j), (0, 1));
+        assert_eq!((s.modulators[0].seed, s.modulators[1].seed), (1, 2));
+    }
+
+    #[test]
+    fn every_shape_is_bounded_and_periodic() {
+        let shapes = [
+            ModShape::Sine,
+            ModShape::Triangle,
+            ModShape::SawUp,
+            ModShape::SawDown,
+            ModShape::Square,
+            ModShape::Random,
+            ModShape::SmoothRandom,
+        ];
+        for shape in shapes {
+            for unipolar in [false, true] {
+                let m = Modulator { shape, seed: 7, unipolar, ..Default::default() };
+                for c in [-2.0, -0.25, 0.0, 0.25, 0.5, 0.75, 1.25, 2.0] {
+                    let y = modulator_output(&m, c);
+                    assert!((-1.0..=1.0).contains(&y), "{shape:?} {unipolar} at {c}: {y}");
+                    // the periodic waves repeat after one cycle; the random ones step to new noise
+                    if !matches!(shape, ModShape::Random | ModShape::SmoothRandom) {
+                        assert!((y - modulator_output(&m, c + 1.0)).abs() < 1e-5, "{shape:?} repeats at {c}");
+                    }
+                }
+            }
+        }
+        // the random modulator's smoothing stays on the segment between its two steps
+        let smooth = Modulator { kind: ModKind::Random, smooth: 0.5, seed: 3, ..Default::default() };
+        for k in -2..3 {
+            let a = mod_noise(3, k);
+            let b = mod_noise(3, k + 1);
+            let y = step_output(&smooth, k as f64 + 0.9);
+            assert!(y >= a.min(b) - 1e-6 && y <= a.max(b) + 1e-6);
+        }
+    }
+
     // C++-derived tests from tests/Mod177bTests.inc & tests/Mod190oxTests.inc
     #[test]
     fn mod177b_shapes_and_mod190ox_reference() {

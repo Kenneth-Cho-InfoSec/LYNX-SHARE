@@ -1103,6 +1103,23 @@ pub fn sources_of(song: &Song, track: i32) -> Vec<i32> {
     out
 }
 
+/// One step `k` of `n` of a colour gradient from `from` to `to` (FL's integer blend).
+pub fn gradient_colour_step(from: u32, to: u32, k: i32, n: i32) -> u32 {
+    if n < 2 {
+        return from;
+    }
+    let amount = (k << 8) / (n - 1); // FL: shl 8, idiv
+    let mut out: u32 = 0xff00_0000;
+    for shift in [0u32, 8, 16] {
+        let a = ((from >> shift) & 0xff) as i32;
+        let b = ((to >> shift) & 0xff) as i32;
+        // FL blends with pmulhw on (b - a) * 16 and amount * 16: the high word, an arithmetic shift (floor)
+        let c = a + (((b - a) * 16 * (amount * 16)) >> 16);
+        out |= (c.clamp(0, 255) as u32) << shift;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

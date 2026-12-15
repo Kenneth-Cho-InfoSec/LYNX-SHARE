@@ -8,6 +8,11 @@ This crate owns the project, file, export and save windows of `src/ui`:
 | `ProjectPickerView.cpp` / `.h` | 1034 | `project_picker` |
 | `FileChoosers.h` | 230 | `file_chooser` |
 | `ExportDialog.cpp` / `.h` | 3333 | `export_naming`, `export_dialog` |
+| `FlmExportDialog.cpp` / `.h` | 178 | `flm_export` (the loss text) |
+| `AlsExportDialog.cpp` / `.h` | 502 | `als_export` (the FLAC depth choice) |
+| `FlStudioExportDialog.cpp` / `.h` | 308 | `fl_studio_export` (the plan line) |
+| `DawProjectExport.cpp` / `.h` | 304 | `daw_project_export` (the record key, the report text) |
+| `OtherAppsExport.cpp` / `.h` | 798 | `other_apps_export` (the bundle report text) |
 | `SaveProjectDialog.cpp` / `.h` | 474 | `save_project`, `project_names` |
 | `NewProjectDialog.cpp` / `.h` | 772 | `new_project` |
 | `MissingFiles.cpp` / `.h` | 475 | `missing_files` |
@@ -18,8 +23,7 @@ This crate owns the project, file, export and save windows of `src/ui`:
 threads, the plugin host and the engine calls stay with the host; the final `juce::Graphics` calls go through
 `render::RenderHost`.
 
-`cargo test -p lynx-ui-o` was green (36 tests) before `module_warmup`: the workspace dependency `lynx-engine-host`
-currently does not compile, so the four `module_warmup` tests were run standalone with `rustc --test` (4 passed).
+`cargo test -p lynx-ui-o` is green (89 tests).
 
 ## Ported
 
@@ -63,7 +67,29 @@ currently does not compile, so the four `module_warmup` tests were run standalon
   origin, the window's control rules (`PanelState` → `PanelControls`: depth / bitrate boxes, stems, sections, loops,
   range, dither, normalize, "also export" toggles, WAV-only marker options), preset state management (`PresetState`,
   `PresetControls`: apply, modified detection, save, update, rename preserving current choices, delete), `fitted_options`,
-  `clip_render_options`, `export_audio_now_options`, and `same_as_last_target`.
+  `clip_render_options`, `export_audio_now_options`, `same_as_last_target`, the "Also save" ticks' layout
+  (`also_layout`: the caption beside them or on its own line, one row or two), the window's height (`mix_height`,
+  `columns_height`, `wanted_height`) and the progress / done texts (`export_thread_title`, `stems_window_title`,
+  `stems_done_title`, `files_done_text`, `peak_text`, `done_box_text`, `done_hint_text`).
+
+### Other export windows
+- `flm_export` from `FlmExportDialog.cpp`: `flm_export_loss_text`, the list after an FL Studio Mobile copy (the sound
+  group, the left-out group, each line trimmed, the nothing-lost line).
+- `als_export` from `AlsExportDialog.cpp`: `flac_bits`, the smallest exact 16 / 24-bit FLAC grid for a sample another app
+  cannot read (full scale +1 is refused; -1 is kept).
+- `fl_studio_export` from `FlStudioExportDialog.cpp`: `plan_text`, the line under the options (what is rendered or
+  substituted, then what the report lists), and `export_extension` (.flp / .zip).
+- `daw_project_export` from `DawProjectExport.cpp`: `record_key` (an instrument's plugin record and an effect's never
+  collide) and `report_text` (the file saved, everything over or at most 30 notes and the count of the rest).
+- `other_apps_export` from `OtherAppsExport.cpp`: `bundle_report_text` (the files not written first, then the written
+  ones), `bundle_steps` (the progress bar's steps) and `bundle_contents_text` (what the bundle holds).
+- The pure helpers left in these windows: `file_names` (JUCE's `createLegalFileName`, `hasFileExtension`,
+  `withFileExtension`, `getFileNameWithoutExtension`, `getFileExtension`), the MIDI events' values (`midi_velocity`,
+  `midi_channel`, `midi_note_off`, `midi_tempo_microseconds`, `midi_track_name`), a track export's name and file name,
+  the contents card's height, DAWproject's embed limit, embedded sample name, sample format check and target
+  extension, the FL Studio and Live report bodies, the render folder, the Live set's project folder, samples folder,
+  `.als`, WAV target and plain copy target, its FLAC integer samples, and FL Studio Mobile's file name, extension and
+  missing-samples line.
 
 ### A new project (`NewProjectDialog.cpp`)
 - `new_project`: the window's remembered settings (`new-project.txt`: show, folder as a settings path, author, folder
@@ -144,6 +170,10 @@ ported elsewhere: `engine/ProjectFile.*` in `lynx-app`, `engine/ProjectPackage.*
 - `tests/Q1c190rzTests.inc`: `listsFailure` lists a plugin once.
 - `tests/Q1a190rwTests.inc`: the missing-file half (the walk finds the Video Player's video and the video clip, and
   relinks all three without touching the player's other state).
+- `src/Q6Check190sa.inc`: the FLAC depth choice (`flac_bits`: 16-bit audio at 16, 24-bit at 24, a decoder's floats and an
+  over refused). `flm_export`'s loss text, `fl_studio_export`'s plan line, `daw_project_export`'s key / report and
+  `other_apps_export`'s report, steps and contents text come from their C++ functions' cases (no matching
+  `*Tests.inc` test).
 - `MissingFilesDialog.cpp`'s own cases (issue #165's `missingFilesSelfTest` rows past the end, issue #159's
   streaming search status): `missing_files_dialog` tests.
 

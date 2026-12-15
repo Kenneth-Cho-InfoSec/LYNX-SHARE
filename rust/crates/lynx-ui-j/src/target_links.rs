@@ -97,10 +97,10 @@ impl TargetLinks {
             return;
         }
         self.add_mode = on;
-        self.ignored = if on { last_tweaked } else { None };
-        if !on {
-            self.wiggle.running = false;
+        if on {
+            self.ignored = last_tweaked;
         }
+        // (turning Add mode off leaves a running Animate wiggle running, as the C++ does)
     }
 
     /// The control last moved while + is down joins the clip's targets; one link per tweak.
@@ -391,6 +391,62 @@ mod tests {
 
         p.set_add_mode(false, None);
         assert_eq!(p.desired_timer_hz(), None);
+    }
+
+    #[test]
+    fn empty_and_clamped_panel_states() {
+        // no such automation: no rows, nothing selected, only the always-on buttons
+        let mut p = TargetLinks::new(9);
+        p.refresh(&song());
+        assert!(p.shown.is_empty() && p.names.is_empty());
+        assert_eq!(p.selected, -1);
+        assert!(!p.button_enabled(Button::Remove));
+        assert!(p.button_enabled(Button::Add) && p.button_enabled(Button::Select));
+        p.select_row(3);
+        assert_eq!(p.selected, -1);
+        // a shrinking list clamps the selection, an empty one clears it
+        let mut s = song();
+        let mut p = TargetLinks::new(0);
+        p.refresh(&s);
+        p.select_row(0);
+        assert!(p.button_enabled(Button::Animate));
+        p.set_add_mode(true, None);
+        assert!(!p.button_enabled(Button::Animate)); // FL greys Animate while adding
+        s.automations[0].target = AutomationTarget::default();
+        p.refresh(&s);
+        assert!(p.shown.is_empty());
+        assert_eq!(p.selected, -1);
+    }
+
+    #[test]
+    fn add_mode_leaves_a_running_wiggle_alone() {
+        let mut p = TargetLinks::new(0);
+        p.set_add_mode(true, None);
+        p.wiggle = Wiggle { running: true, target: target(AutomationTargetKind::MixerVolume, 1), from: 0.5, started: 0.0 };
+        p.set_add_mode(false, None);
+        assert!(p.wiggle.running); // the C++ only stops the timer when no wiggle runs
+        assert_eq!(p.desired_timer_hz(), Some(60));
+        // re-enabling Add mode does not restart the wiggle or replace the ignored target
+        let pan = target(AutomationTargetKind::ChannelPan, 0);
+        p.set_add_mode(true, Some(pan));
+        p.set_add_mode(true, Some(target(AutomationTargetKind::Tempo, 0)));
+        assert_eq!(p.ignored, Some(pan)); // the same mode: nothing changes
+    }
+
+    #[test]
+    fn buttons_without_a_target_do_nothing() {
+        let mut s = song();
+        let mut p = TargetLinks::new(0); // never refreshed: no target
+        let mut h = Host::default();
+        let values = Host { value: Some(0.5), ..Default::default() };
+        for b in [Button::Remove, Button::Edit, Button::Locate, Button::Animate, Button::Convert] {
+            assert!(!p.press(b, &mut s, &mut h, &values, 0.0), "{b:?}");
+        }
+        assert!(h.settings.is_empty() && h.located.is_empty() && h.selected.is_empty() && h.editors.is_empty());
+        assert!(p.press(Button::Add, &mut s, &mut h, &values, 0.0));
+        assert!(p.add_mode);
+        assert!(p.press(Button::Select, &mut s, &mut h, &values, 0.0));
+        assert_eq!(h.selected, vec![0]);
     }
 
     #[test]

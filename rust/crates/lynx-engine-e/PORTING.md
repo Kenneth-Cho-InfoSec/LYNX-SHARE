@@ -56,7 +56,14 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   count-in transitions (`takePositionRequests`, `countInSamples`, the count-in compare-exchange that a Stop
   wins). `AtomicF64` is local (it needs `swap` / `compare_exchange`).
 - `audio_engine.rs` — pure helper `AudioEngine::tapper_mute_gain` from `AudioEngine::tapperMuteGain`
-  (count-in / tapper mute curve, round 190my). Rest of `AudioEngine` remains partial.
+  (count-in / tapper mute curve, round 190my), and `AudioEngine::record_tick_for` from `recordTickFor`
+  (a stopped clock uses the transport position minus the count-in left while not playing; otherwise the
+  live clock moved back by the Master's heard latency when compensation is on), `preview_in_time_progress`
+  (0 while prepared, -1 when no in-time preview plays, else the clamped position) and `preview_range_action`
+  (clear or set the Browser range; reuses `lynx-engine-d`'s `browser_range`). The held-key state is
+  `HeldKeys`: per-channel press/release counts (saturating at 255), the 128-bit held mask, the merged
+  `held_input_keys`, one channel's `held_input_key_bits` and the last hit key. Rest of `AudioEngine`
+  remains partial.
 - `device_loss.rs` — `src/core/DeviceLoss.h`: `Device`, `Watch` (`update` / `reopened`, the user-choice and
   came-back-by-itself cases) and the reopen retry policy of `AudioEngine::watchAudioDevice` (one try every
   2 s, given up after 10). Tests for the lost / reopen / user-choice sequences and the retry.
@@ -96,8 +103,8 @@ live in `lynx-core` / `lynx-engine`. They are not ported again. Ordinary MIDI se
   machine (started / done / taken / quick init / report / bounded wait that marks a driver hung). The DLL,
   COM and ASIO driver are behind `AsioFactory` / `AsioType` / `AsioDevice`.
 
-Tests: `cargo test -p lynx-engine-e` → 65 in the library + 9 integration
-(`tests/audio_device_end_to_end.rs`, `tests/audio_engine_end_to_end.rs`, `tests/midi_end_to_end.rs`) = 74 passing.
+Tests: `cargo test -p lynx-engine-e` → 105 in the library + 9 integration
+(`tests/audio_device_end_to_end.rs`, `tests/audio_engine_end_to_end.rs`, `tests/midi_end_to_end.rs`) = 114 passing.
 
 ## Remaining
 

@@ -666,4 +666,86 @@ mod tests {
         assert!(!listener.latency_changed(true, false, true));
         assert!(!listener.latency_changed(true, true, false));
     }
+
+    #[test]
+    fn out_of_range_ids_are_rejected_before_they_index() {
+        // the C++ casts the clap id to int; a huge id must not become a negative index.
+        let host = Params(vec![("Gain", 0.5)]);
+        assert!(param_info(&host, u32::MAX).is_none());
+        assert_eq!(param_value(&host, u32::MAX), None);
+        assert!(param_text(&host, u32::MAX, 0.5, 16).is_none());
+        assert_eq!(param_value_for_text(&host, u32::MAX, "0.5"), None);
+        assert!(audio_port_info(u32::MAX, true, false).is_none());
+        assert!(note_port_info(u32::MAX, true, true).is_none());
+    }
+
+    #[test]
+    fn state_chunks_cross_the_buffer_and_an_empty_state_is_applied() {
+        // a state longer than one read chunk is read whole
+        let state: Vec<u8> = (0..STATE_CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        let mut reader = Reader { data: state.clone(), fail: false };
+        let mut applied = Vec::new();
+        let loaded = load_state(&mut reader, false, |data| {
+            applied.extend_from_slice(data);
+            true
+        });
+        assert_eq!(applied, state);
+        assert_eq!(loaded, LoadedState { loaded: true, rescan_values: false });
+
+        // an empty state still reaches the processor, and a host with params rescans
+        let mut reader = Reader { data: Vec::new(), fail: false };
+        let mut called = false;
+        assert_eq!(
+            load_state(&mut reader, true, |data| {
+                called = true;
+                data.is_empty()
+            }),
+            LoadedState { loaded: true, rescan_values: true }
+        );
+        assert!(called);
+
+        // a stream that writes nothing fails the save
+        let mut writer = Writer { chunks: vec![0], fail_after: None, written: Vec::new() };
+        assert!(!save_state(&[1, 2], &mut writer));
+        // one byte at a time still saves it all (the last chunk size is reused)
+        let mut writer = Writer { chunks: vec![1], fail_after: None, written: Vec::new() };
+        assert!(save_state(&[1, 2, 3], &mut writer));
+        assert_eq!(writer.written, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_parameter_text_fits_the_host_buffer() {
+        let host = Params(vec![("Gain", 0.5)]);
+        // size 1 leaves no room for characters (the C++ asks for size - 1)
+        assert_eq!(param_text(&host, 0, 0.5, 1), Some(String::new()));
+        assert_eq!(param_text(&host, 0, 0.5, 2).unwrap(), "0");
+
+        // a name is cut at a UTF-8 boundary, never inside a character
+        let long = "a".repeat(300);
+        assert_eq!(truncate_utf8(&long, NAME_SIZE - 1).len(), NAME_SIZE - 1);
+        assert_eq!(truncate_utf8("é", 2), "é");
+        assert_eq!(truncate_utf8("é", 1), "");
+        assert_eq!(truncate_utf8("éé", 2), "é");
+        assert_eq!(truncate_utf8("abc", 99), "abc");
+
+        // latency wraps through u32, as the C++ cast does
+        assert_eq!(latency_samples(i32::MIN), 0x8000_0000);
+        assert_eq!(latency_samples(i32::MAX), i32::MAX as u32);
+        assert_eq!(activation(false, 0).side_frames, 0);
+    }
+
+    #[test]
+    fn a_parameter_change_is_marked_only_in_range_and_only_main_thread_is_dirty() {
+        let mut listener = ProcessorListener::new();
+        assert!(!listener.parameter_changed(2, 2, false, false, true).marked); // index == count
+        assert!(!listener.parameter_changed(i32::MAX, 2, false, false, true).marked);
+        assert!(!listener.parameter_changed(-1, 2, false, false, true).marked);
+        // off the main thread a change never marks the project dirty
+        let change = listener.parameter_changed(0, 2, false, true, false);
+        assert!(!change.mark_dirty);
+        assert!(!listener.take_dirty());
+        // on the main thread, with the state extension, it does
+        assert!(listener.parameter_changed(0, 2, false, true, true).mark_dirty);
+        assert!(listener.take_dirty());
+    }
 }

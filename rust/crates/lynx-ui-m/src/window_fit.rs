@@ -242,4 +242,115 @@ mod tests {
             Box::new(0, 0, 950, 618)
         );
     }
+
+    /// `place` keeps the size and always keeps the right end on the screen; a window no wider (taller) than
+    /// the screen also stays inside it.
+    #[test]
+    fn place_edges_keep_the_size_and_reach() {
+        let area = Box::new(-100, -50, 800, 600);
+        let (right, bottom) = (area.x + area.w, area.y + area.h);
+        for (x, y, w, h) in [
+            (area.x, area.y, area.w, area.h),
+            (area.x - 50, area.y - 20, area.w, area.h),
+            (area.x, area.y, area.w + 1, area.h + 1),
+            (right, bottom, 10, 10),
+            (area.x + 1, area.y + 1, 1, 1),
+            (-5000, 5000, 300, 200),
+        ] {
+            let out = place(Box::new(x, y, w, h), area);
+            assert_eq!((out.w, out.h), (w, h));
+            assert!(out.x + out.w <= right, "{x} {w}");
+            assert!(out.y >= area.y);
+            if w <= area.w {
+                assert!(out.x >= area.x && out.x + out.w <= right);
+            }
+            if h <= area.h {
+                assert!(out.y + out.h <= bottom);
+            }
+        }
+        // exactly the screen's size: pulled fully inside
+        assert_eq!(place(Box::new(area.x - 50, area.y - 20, area.w, area.h), area), Box::new(area.x, area.y, area.w, area.h));
+        // one wider: the right end stays, the title bar is still at the top
+        assert_eq!(place(Box::new(area.x, area.y, area.w + 1, area.h + 1), area), Box::new(area.x - 1, area.y, area.w + 1, area.h + 1));
+    }
+
+    /// `scrollFit`'s edges and laws: a 100 px floor, exact limits do not scroll, and a bar found late does
+    /// not resize what was already measured.
+    #[test]
+    fn scroll_fit_edges_and_laws() {
+        // the screen smaller than the frame: the 100 px floor
+        let f = scroll_fit(50, 50, 10, 10, 40, 40, 12);
+        assert_eq!((f.w, f.h, f.scrolls_v, f.scrolls_h), (50, 50, false, false));
+        // exactly at the limits: no scroll; one past: both
+        assert_eq!(scroll_fit(200, 100, 200, 100, 0, 0, 12), ScrollFit { w: 200, h: 100, scrolls_v: false, scrolls_h: false });
+        assert_eq!(scroll_fit(201, 101, 200, 100, 0, 0, 12), ScrollFit { w: 200, h: 100, scrolls_v: true, scrolls_h: true });
+        // the horizontal bar pushes the height over: the vertical one is found after w / h were measured
+        let late = scroll_fit(250, 95, 200, 100, 0, 0, 10);
+        assert_eq!((late.w, late.h, late.scrolls_v, late.scrolls_h), (200, 100, true, true));
+        // a zero bar never does that
+        let zero = scroll_fit(250, 95, 200, 100, 0, 0, 0);
+        assert_eq!((zero.w, zero.h, zero.scrolls_v, zero.scrolls_h), (200, 95, false, true));
+
+        for content_w in [0, 50, 120, 200, 250] {
+            for content_h in [0, 50, 95, 100, 150] {
+                for (area_w, area_h, bar) in [(200, 100, 10), (80, 80, 12), (300, 200, 0)] {
+                    let max_w = (area_w - 16).max(100);
+                    let max_h = (area_h - 40).max(100);
+                    let f = scroll_fit(content_w, content_h, area_w, area_h, 16, 40, bar);
+                    assert!(f.w <= max_w && f.h <= max_h);
+                    assert_eq!(f.scrolls(), f.scrolls_v || f.scrolls_h);
+                    assert!(!f.scrolls_h || f.w == max_w);
+                    assert!(!f.scrolls_v || f.h == max_h);
+                    if !f.scrolls() {
+                        assert_eq!((f.w, f.h), (content_w, content_h));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `aspectContent`'s anchors: the dragged edge moves, the opposite stays; every result keeps the
+    /// content's ratio within a pixel, inside the scale limits.
+    #[test]
+    fn aspect_content_anchors_and_laws() {
+        let frame = Frame { left: 8, top: 31, right: 8, bottom: 8 };
+        // a zero or negative base counts as 1: the content is one pixel at the 200 % limit
+        for base in [0, -5] {
+            let out = aspect_content(Box::new(10, 20, 100, 100), Frame::default(), base, base, 0.5, 2.0, Drag::default());
+            assert_eq!(out, Box::new(10, 20, 2, 2));
+        }
+        // content smaller than nothing (a frame wider than the box): the 70 % floor
+        let tiny = aspect_content(Box::new(0, 0, 5, 5), frame, 950, 618, 0.7, 2.0, Drag::default());
+        assert_eq!((tiny.w - 16, tiny.h - 39), (665, 433));
+
+        for w in [100, 966, 1300, 3000] {
+            for h in [100, 657, 900] {
+                for top in [false, true] {
+                    for left in [false, true] {
+                        for bottom in [false, true] {
+                            for right in [false, true] {
+                                let proposed = Box::new(100, 100, w, h);
+                                let drag = Drag { top, left, bottom, right };
+                                let out = aspect_content(proposed, frame, 950, 618, 0.7, 2.0, drag);
+                                let (cw, ch) = (out.w - frame.left - frame.right, out.h - frame.top - frame.bottom);
+                                let scale = cw as f64 / 950.0;
+                                assert!(scale >= 0.7 - 0.01 && scale <= 2.0 + 0.01, "{scale}");
+                                assert!((ch as f64 - 618.0 * scale).abs() <= 1.0, "{cw} {ch}");
+                                if left {
+                                    assert_eq!(out.x + out.w, proposed.x + proposed.w);
+                                } else {
+                                    assert_eq!(out.x, proposed.x);
+                                }
+                                if top {
+                                    assert_eq!(out.y + out.h, proposed.y + proposed.h);
+                                } else {
+                                    assert_eq!(out.y, proposed.y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
