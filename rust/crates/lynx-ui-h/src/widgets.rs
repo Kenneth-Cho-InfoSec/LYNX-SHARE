@@ -4,7 +4,7 @@
 //! arrangements are here. Port of the layout decisions of `PrecomputePanel::resized` and of the
 //! visibility rules of `SettingsPanel` in `src/ui/ChannelSettings.cpp`.
 
-use crate::geom::{centred, contains, cut_left, cut_right, cut_top, reduced, shrunk};
+use crate::geom::{centred, contains, cut_left, cut_right, cut_top, reduced, shrunk, RectF};
 use lynx_platform::window_places::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,6 +486,83 @@ pub fn settings_page(width: i32, height: i32, clip_channel: bool, file_extra: i3
     }
 }
 
+/// The caption font size of a group tab (`SettingsPanel::paint`): FL's 12.5 units scaled,
+/// clamped to 10…18 (the host sets it bold, as `theme::font (…, true)` does).
+pub fn settings_paint_caption_font_size(scale: f32) -> f32 {
+    (12.5 * scale).clamp(10.0, 18.0)
+}
+
+/// One FL box as `SettingsPanel::paint` draws it: the rounded-rectangle area and its border
+/// (the area reduced a fixed 0.5 px a side, radius 3, stroke 1 — none of these scale), plus
+/// the caption tab when the box has a caption. Colours are the host's theme roles:
+/// the box fills `bg3`, its border is `border`, its tab `bg4`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsGroupPaint {
+    pub area: RectF,
+    pub border_area: RectF,
+    pub corner_radius: f32,
+    pub stroke_width: f32,
+    pub caption_tab: Option<SettingsCaptionTab>,
+}
+
+/// A group box's caption tab (`SettingsPanel::paint`): a quadrilateral across the box's top
+/// edge, slanted back by `0.45 × height` at its bottom-right, and the text rectangle inside it
+/// (the caption, left-centred, `textPrimary`, starting 6 scaled units in).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsCaptionTab {
+    pub caption: &'static str,
+    /// The tab outline in order: top-left, top-right, bottom-right (slanted), bottom-left.
+    pub points: [(f32, f32); 4],
+    pub text_area: RectF,
+    pub font_size: f32,
+}
+
+/// `SettingsPanel::paint` as data: every group box in `resized` order (the host first fills the
+/// page `bg2`), and the loop glyph between the START and END captions (`textSecondary`; absent
+/// on an audio clip's page, whose layout has none). The host makes the draw calls.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsPaint {
+    pub groups: Vec<SettingsGroupPaint>,
+    pub loop_glyph: Option<RectF>,
+}
+
+/// One group box's paint geometry at the page `scale`. `text_width` is the width of the caption
+/// in the tab font, measured by the host (`GlyphArrangement::getStringWidth` in the C++); it is
+/// unused for a box with no caption (the File row), which gets no tab.
+pub fn settings_group_paint(group: &SettingsGroup, scale: f32, text_width: f32) -> SettingsGroupPaint {
+    let area = RectF::new(group.area.x as f32, group.area.y as f32, group.area.w as f32, group.area.h as f32);
+    let caption_tab = if group.caption.is_empty() {
+        None
+    } else {
+        let h = 19.0 * scale;
+        let w = text_width + 16.0 * scale;
+        let x0 = area.x + group.caption_left as f32 * scale;
+        Some(SettingsCaptionTab {
+            caption: group.caption,
+            points: [(x0, area.y), (x0 + w, area.y), (x0 + w - h * 0.45, area.y + h), (x0, area.y + h)],
+            text_area: RectF::new(x0 + 6.0 * scale, area.y, w, h),
+            font_size: settings_paint_caption_font_size(scale),
+        })
+    };
+    SettingsGroupPaint {
+        area,
+        border_area: RectF::new(area.x + 0.5, area.y + 0.5, area.w - 1.0, area.h - 1.0),
+        corner_radius: 3.0,
+        stroke_width: 1.0,
+        caption_tab,
+    }
+}
+
+/// The whole page's paint geometry (`SettingsPanel::paint`), measuring each caption's text width
+/// with `measure` (the host's font metrics at [`settings_paint_caption_font_size`]). A captionless
+/// box is never measured, as in the C++.
+pub fn settings_paint(layout: &SettingsLayout, mut measure: impl FnMut(&str) -> f32) -> SettingsPaint {
+    SettingsPaint {
+        groups: layout.groups.iter().map(|g| settings_group_paint(g, layout.scale, if g.caption.is_empty() { 0.0 } else { measure(g.caption) })).collect(),
+        loop_glyph: layout.loop_glyph.map(|r| RectF::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)),
+    }
+}
+
 /// The Misc page's layout (the C++ `MiscPanel::resized`, 800 × 360).
 pub fn misc_page(width: i32, height: i32, two_lines: bool, reset_width: i32) -> WidgetTree {
     let mut t = WidgetTree::new();
@@ -906,6 +983,71 @@ mod tests {
         assert_eq!(wide.scale, 1.0);
         assert_eq!(wide.offset_x, 71);
         assert_eq!(wide.tree.get("wave").unwrap().rect.x, 71 + 7);
+    }
+
+    #[test]
+    fn settings_paint_draws_the_fl_boxes_and_caption_tabs() {
+        // at the design size the scale is 1; the host's measure is 10 px per character
+        let l = settings_page(558, 524, false, 0, 0);
+        let mut measured: Vec<String> = Vec::new();
+        let p = settings_paint(&l, |s| {
+            measured.push(s.to_owned());
+            s.len() as f32 * 10.0
+        });
+        assert_eq!(p.groups.len(), 6);
+        // the File row has no caption: it is never measured and gets no tab (the C++ `continue`)
+        let measured: Vec<&str> = measured.iter().map(String::as_str).collect();
+        assert_eq!(measured, ["Content", "Playback", "Time stretching", "Precomputed effects", "LYNX extras"]);
+        let file = &p.groups[0];
+        assert_eq!(file.area, RectF::new(7.0, 7.0, 268.0, 35.0));
+        // the border is the area reduced a fixed 0.5 px a side, radius 3, stroke 1 (unscaled)
+        assert_eq!(file.border_area, RectF::new(7.5, 7.5, 267.0, 34.0));
+        assert_eq!((file.corner_radius, file.stroke_width), (3.0, 1.0));
+        assert_eq!(file.caption_tab, None);
+        // Content at scale 1: tab height 19, width = text 70 + 16, text starting 6 units in
+        let tab = p.groups[1].caption_tab.as_ref().unwrap();
+        assert_eq!(tab.caption, "Content");
+        assert_eq!(tab.font_size, 12.5);
+        assert_eq!(tab.text_area, RectF::new(13.0, 50.0, 86.0, 19.0));
+        assert_eq!(tab.points[0], (7.0, 50.0));
+        assert_eq!(tab.points[1], (93.0, 50.0));
+        assert_eq!(tab.points[3], (7.0, 69.0));
+        // the bottom-right corner slants back by 0.45 * height
+        assert_eq!(tab.points[2].1, 69.0);
+        assert!((tab.points[1].0 - tab.points[2].0 - 19.0 * 0.45).abs() < 1e-4);
+        // Precomputed effects: the tab starts at the box's caption offset of 49 units
+        let fx = p.groups[4].caption_tab.as_ref().unwrap();
+        assert_eq!(fx.caption, "Precomputed effects");
+        assert_eq!(fx.points[0], (283.0 + 49.0, 91.0));
+        assert_eq!(fx.text_area, RectF::new(338.0, 91.0, 206.0, 19.0));
+        assert_eq!(p.loop_glyph, Some(RectF::new(105.0, 229.0, 10.0, 10.0)));
+    }
+
+    #[test]
+    fn settings_paint_scales_tabs_and_gates_the_loop_glyph() {
+        // the tab font: 12.5 units scaled, clamped to 10...18
+        assert_eq!(settings_paint_caption_font_size(0.55), 10.0);
+        assert_eq!(settings_paint_caption_font_size(1.25), 15.625);
+        assert_eq!(settings_paint_caption_font_size(2.0), 18.0);
+        // at scale 2 the tab height / padding / slant double, the font clamps, the border inset does not
+        let l = settings_page(1116, 1048, false, 0, 0);
+        let p = settings_paint(&l, |s| s.len() as f32 * 10.0);
+        let content = &p.groups[1];
+        assert_eq!(content.area, RectF::new(14.0, 100.0, 536.0, 220.0));
+        assert_eq!(content.border_area, RectF::new(14.5, 100.5, 535.0, 219.0));
+        let tab = content.caption_tab.as_ref().unwrap();
+        assert_eq!(tab.font_size, 18.0);
+        assert_eq!(tab.text_area, RectF::new(26.0, 100.0, 102.0, 38.0));
+        assert_eq!(tab.points[0], (14.0, 100.0));
+        assert_eq!(tab.points[1], (116.0, 100.0));
+        assert_eq!(tab.points[3], (14.0, 138.0));
+        assert!((tab.points[1].0 - tab.points[2].0 - 38.0 * 0.45).abs() < 1e-3);
+        assert_eq!(p.loop_glyph, Some(RectF::new(210.0, 458.0, 20.0, 20.0)));
+        // an audio clip's page paints its four boxes and no loop glyph
+        let c = settings_page(558, 390, true, 0, 0);
+        let p = settings_paint(&c, |_| 0.0);
+        assert_eq!(p.groups.len(), 4);
+        assert_eq!(p.loop_glyph, None);
     }
 
     #[test]

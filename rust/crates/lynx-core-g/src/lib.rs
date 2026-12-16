@@ -19,6 +19,7 @@ pub mod similarity;
 pub mod soundlib;
 pub mod soundfont_index;
 pub mod soundfont_program;
+pub mod soundfont_scan;
 pub mod waveanalysis;
 pub mod wavesapieq;
 pub mod wavetable;

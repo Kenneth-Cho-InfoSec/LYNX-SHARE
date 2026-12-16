@@ -10,6 +10,8 @@ pub mod comping;
 pub mod file_sort;
 pub mod performance;
 pub mod recorder;
+pub mod remote_authentication;
+pub mod remote_json_limits;
 pub mod rack_render;
 pub mod render_ahead;
 pub mod rt_stats;

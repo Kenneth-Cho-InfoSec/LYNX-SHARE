@@ -1300,7 +1300,9 @@ mod tests {
         branchy.branches.push(EffectBranch { chain: vec![slot(plugin("VST3-ins", "InsDelay"))], gain: 1.0 });
         song.mixer.edit()[1].effects.push(branchy);
 
-        let names = |refs: &[&PluginRef]| refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>();
+        fn names<'a>(refs: &[&'a PluginRef]) -> Vec<&'a str> {
+            refs.iter().map(|r| r.name.as_str()).collect()
+        }
         assert_eq!(names(&channel_plugin_refs(&song.channels[0])), vec!["PadSynth"]);
         assert_eq!(names(&channel_plugin_refs(&song.channels[1])), vec!["GenSynth", "RackVerb"]);
         assert_eq!(names(&insert_plugin_refs(&song.mixer[1])), vec!["PadSynth", "InsDelay"]);

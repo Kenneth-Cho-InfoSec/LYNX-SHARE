@@ -295,8 +295,8 @@ mod tests {
         assert!(sample_needs_wav("wav", ogg_wav_51));
         // a truncated fmt chunk (fewer than 10 bytes from its start) is not Ogg-in-WAV
         assert!(!sample_needs_wav("wav", b"RIFF\x1e\x00\x00\x00WAVEfmt \x02"));
-        // a short head that only just starts RIFF/WAVE
-        assert!(sample_needs_wav("ogg", b"RIFF"));
+        // a short head that only just starts RIFF: not yet RIFF/WAVE (alsSampleNeedsWav needs WAVE at 8)
+        assert!(!sample_needs_wav("ogg", b"RIFF"));
         assert!(!sample_needs_wav("flac", b"fLa"));
     }
 

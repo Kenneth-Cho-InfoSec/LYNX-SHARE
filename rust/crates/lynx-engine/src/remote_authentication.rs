@@ -111,7 +111,7 @@ mod tests {
         assert!(!constant_time_equal(b"short", client_proof.as_bytes()), "length mismatch accepted");
         assert!(is_lower_hex(client, 32) && !is_lower_hex(&[b'A'; 32], 32) && !is_lower_hex(b"0123456789abcdef0123456789abcdef0", 32),
             "nonce format validation failed");
-        assert_eq!(digest_bytes(b"0001020d0e0f101112131415161718191a1b1c1d1e1f"), {
+        assert_eq!(digest_bytes(b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), {
             let mut want = [0u8; 32];
             for (i, w) in want.iter_mut().enumerate() {
                 *w = i as u8;

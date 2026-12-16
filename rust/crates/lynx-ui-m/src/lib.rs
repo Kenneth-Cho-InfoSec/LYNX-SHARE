@@ -14,6 +14,7 @@ pub mod file_access;
 pub mod fl_clip_menu;
 pub mod fl_track_menu;
 pub mod generator_preset_menu;
+pub mod hint_bar;
 pub mod host_key_gate;
 pub mod layout;
 pub mod loop_starter_window;

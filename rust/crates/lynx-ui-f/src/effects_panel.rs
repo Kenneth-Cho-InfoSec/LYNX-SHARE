@@ -2661,7 +2661,8 @@ mod tests {
         let (list, _) = editor_of(EffectKind::Delay, 3);
         let e = Editor::new(&list, 0, 300, 566, 3);
         let right = e.editor_button_bounds().x - 6;
-        assert_eq!(e.sidechain_button_bounds(1, true, true), Rect::new(right - 130, e.title_row_y(), 130, 20));
+        // width = min(130, right - 90): here right - 90 = 108, so the button is 108 px, not 130
+        assert_eq!(e.sidechain_button_bounds(1, true, true), Rect::new(right - 108, e.title_row_y(), 108, 20));
         // without an Editor button it ends at the panel edge
         assert_eq!(e.sidechain_button_bounds(1, true, false), Rect::new(290 - 130, e.title_row_y(), 130, 20));
         // no sidechain, no insert, nothing selected: none

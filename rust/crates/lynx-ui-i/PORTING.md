@@ -5,7 +5,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 `src/ui/PlaylistPoints190lw.inc`, `src/ui/PlaylistRange190pa.inc` and
 `src/ui/PlaylistStretch190st.inc`. The JUCE component and the final `juce::Graphics` calls stay with the host.
 
-`cargo test -p lynx-ui-i` is green (139 tests).
+`cargo test -p lynx-ui-i` is green (145 tests).
 
 ## Checked first, not duplicated
 
@@ -99,6 +99,15 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
 - `ClipGainDrag` (`src/drag.rs`): the gain handle's group drag — the candidates are the selection when the
   pressed clip is in it (else just that clip), audio clips only, each from its press gain by one dB delta, plus
   `clip_gain_text` (-INF at the floor) and the drag hint.
+- Take-lane swipe (`Drag::swipe`, round 177c; `src/drag.rs`): `SwipeStyle` / `SWIPE_STYLE` (`Both`) with
+  `drag_swipes` / `selection_swipes`, `CompGroup` / `comp_group_of` / `is_comp` / `is_comp_lane` /
+  `has_time_selection` (the no-group value is the C++ `{-1,-1,-1}`), `SwipePress` / `swipe_press_starts`
+  (hit, neither edge, no Ctrl, tool swipes, audio on a comp lane, below the title), `swipe_tick` (half-grid
+  step when snapping), the `SwipeEdit` drag (move clamped at 0, Alt unsnapped, normalized painted range,
+  release hands `(lane, from, to)` to the host's `comp::swipe` and clears the lane), its hint, and
+  `swipe_selection_target` for "Send the time selection to the comp". Tests from `tests/Comp177Tests.inc`
+  (`comp177_three_ways_to_swipe`, `comp177_groups_and_loop_takes`) against the `PlaylistComponent.cpp`
+  press/move/up/paint code; the comp edit itself (`comp::swipe` / `swipeSelection`) stays with the host.
 
 ### Magic lasso (`src/core/MagicLasso.h`) - `src/magic_lasso.rs`
 - The mouse trail (loop closing, pauses, capture, the 250-point tail), the polygon tests, the clip's inset test
@@ -196,7 +205,7 @@ The C++ sources this crate owns are the Playlist files other than `PlaylistCompo
   ported behind `SampleAnalysis`). Once `lynx-engine-g` builds, move the duplicated warp laws (`beat_at`,
   `seconds_at`, `clip_tick_of_beat`, gaps, grip lengths) back to it.
 - The rest of `PlaylistComponent.h` / `.cpp`: the other drag kinds (seek/listen, pan and the zooms, lane draw /
-  point / tension, swipe, perf-launch, markers), the track header menu flows and the painting stay with the host
+  point / tension, perf-launch, markers), the track header menu flows and the painting stay with the host
   (paint, erase, mute sweep, knife application, time selection / range move and clip gain are in `src/drag.rs` /
   `range_state`). Some of it is in `lynx-ui-b`'s `PlaylistState` and `lynx-platform`'s `playlist_view` /
   `playlist_range`.

@@ -317,11 +317,18 @@ pub fn selection_swipes(style: SwipeStyle) -> bool {
 }
 
 /// A comp group: the comp track and its lanes `[first, last]` (`comp::Group`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompGroup {
     pub comp: i32,
     pub first: i32,
     pub last: i32,
+}
+
+impl Default for CompGroup {
+    /// The C++ `Group{}`: no comp track. (Derived `0, 0, 0` would differ from the spec.)
+    fn default() -> Self {
+        Self { comp: -1, first: -1, last: -1 }
+    }
 }
 
 impl CompGroup {
@@ -330,6 +337,10 @@ impl CompGroup {
     }
     pub fn is_lane(self, track: i32) -> bool {
         self.valid() && track >= self.first && track <= self.last
+    }
+    /// How many lanes the group has (the C++ `Group::lanes`).
+    pub fn lanes(self) -> i32 {
+        if self.valid() { self.last - self.first + 1 } else { 0 }
     }
 }
 
@@ -418,12 +429,19 @@ pub struct SwipeOutcome {
 /// The swipe drag's state (`swipeLane` / `swipeAnchor` / `swipeEnd`): the press clears the clip
 /// selection (the host's), a move updates the end (held at 0, Alt unsnapped), and releasing swipes the
 /// normalized range when it moved. The comp edit itself stays with the host's `comp::swipe`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwipeEdit {
     pub lane: i32,
     pub anchor: i64,
     pub end: i64,
     pub active: bool,
+}
+
+impl Default for SwipeEdit {
+    /// No lane (`swipeLane = -1` in the component), nothing anchored.
+    fn default() -> Self {
+        Self { lane: -1, anchor: 0, end: 0, active: false }
+    }
 }
 
 impl SwipeEdit {
@@ -1211,5 +1229,180 @@ mod tests {
         assert_eq!(slip_delta(100.0, 250.0, 96, false), 150);
         assert_eq!(move_delta(&originals, 0, -50, 900), (-100, 496));
         assert_eq!(move_delta(&originals, 1, 900, -5), (300, 0));
+    }
+
+    // ---- take-lane swipe (round 177c): C++ spec in PlaylistComponent.cpp mouseDown/mouseMove/
+    // mouseUp/paint + Comping.h; behaviour from tests/Comp177Tests.inc (comp177_three_ways_to_swipe,
+    // comp177_groups_and_loop_takes) and comp::swipeSelection's guards in Comping.cpp. ----
+
+    /// The Comp177 fixture's row shape: comp track 0, lanes 1..=3, then an ungrouped track 4.
+    fn comp_tracks() -> Vec<PlaylistTrack> {
+        let mut t = PlaylistTrack { comp_track: true, ..Default::default() };
+        let _ = &mut t;
+        vec![
+            PlaylistTrack { comp_track: true, ..Default::default() },
+            PlaylistTrack { grouped: true, ..Default::default() },
+            PlaylistTrack { grouped: true, ..Default::default() },
+            PlaylistTrack { grouped: true, ..Default::default() },
+            PlaylistTrack::default(),
+        ]
+    }
+
+    #[test]
+    fn swipe_styles_follow_comp177_three_ways() {
+        // CHECK (comp::swipeStyle == comp::SwipeStyle::both)
+        assert_eq!(SWIPE_STYLE, SwipeStyle::Both);
+        // a plain drag (pencil) and a Draw-mode drag (brush) both swipe under `both`
+        assert!(drag_swipes(SwipeStyle::Both, false) && drag_swipes(SwipeStyle::Both, true));
+        // Live's own way would leave the pencil alone, but the brush (Draw mode) swipes
+        assert!(!drag_swipes(SwipeStyle::LiveSelectEnter, false) && drag_swipes(SwipeStyle::LiveSelectEnter, true));
+        // quickSwipe drags always swipe; only the time-selection route is off
+        assert!(drag_swipes(SwipeStyle::QuickSwipe, false) && drag_swipes(SwipeStyle::QuickSwipe, true));
+        // CHECK (comp::selectionSwipes (comp::swipeStyle) && ! comp::selectionSwipes (comp::SwipeStyle::quickSwipe))
+        assert!(selection_swipes(SwipeStyle::Both) && !selection_swipes(SwipeStyle::QuickSwipe));
+        assert!(selection_swipes(SwipeStyle::LiveSelectEnter));
+        // the drag hint, verbatim from postDragHint (two spaces before [Alt])
+        assert_eq!(SwipeEdit::default().hint(), "Swiping this range to the comp  [Alt] no snap");
+    }
+
+    #[test]
+    fn comp_groups_follow_comp177_groups() {
+        let tracks = comp_tracks();
+        // CHECK (g.valid() && g.comp == 0 && g.first == 1 && g.last == 3 && g.lanes() == 3) for a lane
+        let g = comp_group_of(&tracks, 2);
+        assert_eq!(g, CompGroup { comp: 0, first: 1, last: 3 });
+        assert!(g.valid() && g.lanes() == 3);
+        // CHECK (groupOf (song, 0).comp == 0 && groupOf (song, 0).isLane (3) && ! groupOf (song, 0).isLane (0))
+        let g0 = comp_group_of(&tracks, 0);
+        assert_eq!(g0.comp, 0);
+        assert!(g0.is_lane(3) && !g0.is_lane(0));
+        // CHECK (! comp::groupOf (song, 4).valid() && ! comp::groupOf (song, -1).valid())
+        assert!(!comp_group_of(&tracks, 4).valid() && !comp_group_of(&tracks, -1).valid());
+        assert!(!comp_group_of(&tracks, 99).valid());
+        // the C++ no-group value is Group{} = {-1, -1, -1}, not {0, 0, 0}
+        assert_eq!(comp_group_of(&tracks, 4), CompGroup::default());
+        assert_eq!(CompGroup::default(), CompGroup { comp: -1, first: -1, last: -1 });
+        assert_eq!(CompGroup::default().lanes(), 0);
+        // a header that is itself grouped: the walk reports no group (Comping.cpp groupOf)
+        let mut grouped_header = comp_tracks();
+        grouped_header[0].grouped = true;
+        assert_eq!(comp_group_of(&grouped_header, 1), CompGroup::default());
+        assert_eq!(comp_group_of(&grouped_header, 0), CompGroup::default());
+        // CHECK (comp::isComp (song, 0)); a lane is not a comp
+        assert!(is_comp(&tracks, 0));
+        assert!(!is_comp(&tracks, 1) && !is_comp(&tracks, 4));
+        // the same rows as an ordinary group: no comp mark, no comp lane (Comp177 `plain`)
+        let mut plain = comp_tracks();
+        plain[0].comp_track = false;
+        assert!(!is_comp(&plain, 0) && !is_comp_lane(&plain, 1));
+        assert!(is_comp_lane(&tracks, 1) && is_comp_lane(&tracks, 3));
+        assert!(!is_comp_lane(&tracks, 0) && !is_comp_lane(&tracks, 4));
+    }
+
+    #[test]
+    fn swipe_press_requires_every_177c_condition() {
+        // mouseDown: hit, neither edge, no Ctrl, this tool swipes, audio clip on a comp lane,
+        // below the title (the title moves, the edges resize)
+        let base = SwipePress { hit: true, draw_tool: false, audio: true, comp_lane: true, below_title: true, ..Default::default() };
+        assert!(swipe_press_starts(&base, SWIPE_STYLE));
+        for flip in [
+            SwipePress { hit: false, ..base },
+            SwipePress { right_edge: true, ..base },
+            SwipePress { left_edge: true, ..base },
+            SwipePress { ctrl: true, ..base },
+            SwipePress { audio: false, ..base },
+            SwipePress { comp_lane: false, ..base },
+            SwipePress { below_title: false, ..base },
+        ] {
+            assert!(!swipe_press_starts(&flip, SWIPE_STYLE), "{flip:?}");
+        }
+        // style x tool: LiveSelectEnter leaves the pencil to a move; the brush still swipes
+        assert!(!swipe_press_starts(&base, SwipeStyle::LiveSelectEnter));
+        assert!(swipe_press_starts(&SwipePress { draw_tool: true, ..base }, SwipeStyle::LiveSelectEnter));
+        assert!(swipe_press_starts(&base, SwipeStyle::QuickSwipe));
+    }
+
+    #[test]
+    fn swipe_tick_adds_a_half_grid_only_when_snapping() {
+        let snap = |t: f64, on: bool| snap_down(t, 96, on);
+        // snap(xToTick + grid/2, snapOn): halfway into a cell lands in the next one
+        assert_eq!(swipe_tick(47.0, true, 96, snap), 0);
+        assert_eq!(swipe_tick(48.0, true, 96, snap), 96);
+        assert_eq!(swipe_tick(140.0, true, 96, snap), 96); // 140 + 48 = 188 -> 96
+        assert_eq!(swipe_tick(150.0, true, 96, snap), 192); // 150 + 48 = 198 -> 192
+        // snap off (Alt): no half step, the tick itself (truncated by snap, as in the component)
+        assert_eq!(swipe_tick(150.9, false, 96, snap), 150);
+        assert_eq!(swipe_tick(47.0, false, 96, snap), 47);
+    }
+
+    #[test]
+    fn swipe_drag_normalizes_paints_and_releases_like_177c() {
+        let snap = |t: f64, on: bool| snap_down(t, 96, on);
+        let mut e = SwipeEdit::start(1, 1200);
+        // no move yet: nothing painted, nothing to release (swipeEnd == swipeAnchor)
+        assert_eq!(e.range(), None);
+        assert_eq!(e.painted(|t| t as f32 * 0.1), None);
+        // forward drag: normalize (min, max), paint from tickToX(min) to tickToX(max)
+        e.update(1500.9, false, 96, snap);
+        assert_eq!(e.end, 1500);
+        assert_eq!(e.range(), Some((1200, 1500)));
+        assert_eq!(e.painted(|t| t as f32 * 0.1), Some((120.0, 150.0)));
+        // release: comp::swipe(song, lane, from, to); the lane is always cleared (swipeLane = -1)
+        assert_eq!(e.up(), Some(SwipeOutcome { lane: 1, from: 1200, to: 1500 }));
+        assert_eq!(e, SwipeEdit::default());
+        assert_eq!(e.lane, -1);
+        assert_eq!(e.up(), None);
+        // a backwards drag normalizes the same way
+        let mut e = SwipeEdit::start(2, 1500);
+        e.update(1200.0, false, 96, snap);
+        assert_eq!(e.up(), Some(SwipeOutcome { lane: 2, from: 1200, to: 1500 }));
+        // moving back onto the anchor: to == from, nothing swipes, lane still cleared
+        let mut e = SwipeEdit::start(1, 1200);
+        e.update(1400.0, false, 96, snap);
+        e.update(1200.0, false, 96, snap);
+        assert_eq!(e.up(), None);
+        assert_eq!(e.lane, -1);
+        // snapped move: the half-grid step applies; Alt (snap off) is unsnapped
+        let mut e = SwipeEdit::start(1, 0);
+        e.update(150.0, true, 96, snap);
+        assert_eq!(e.end, 192);
+        e.update(140.9, false, 96, snap);
+        assert_eq!(e.end, 140);
+        // the end is held at 0 (jmax (0, snap(...)) in mouseMove)
+        let mut e = SwipeEdit::start(1, 100);
+        e.update(-50.0, false, 96, snap);
+        assert_eq!(e.end, 0);
+        assert_eq!(e.range(), Some((0, 100)));
+        // an inactive edit ignores moves and releases nothing
+        let mut e = SwipeEdit::default();
+        e.update(500.0, false, 96, snap);
+        assert_eq!(e.range(), None);
+        assert_eq!(e.up(), None);
+    }
+
+    #[test]
+    fn swipe_selection_target_matches_comp177_guards() {
+        let tracks = comp_tracks();
+        // the same edit as a swipe of the range (Comp177 bySelection vs bySwipe: loop 1200..1500, g.first)
+        assert_eq!(
+            swipe_selection_target(&tracks, 1, 1200, 1500, SwipeStyle::Both),
+            Some(SwipeOutcome { lane: 1, from: 1200, to: 1500 })
+        );
+        // CHECK (! comp::swipeSelection (none, g.first)): no time selection
+        assert_eq!(swipe_selection_target(&tracks, 1, 0, 0, SwipeStyle::Both), None);
+        assert_eq!(swipe_selection_target(&tracks, 1, 1500, 1500, SwipeStyle::Both), None);
+        assert_eq!(swipe_selection_target(&tracks, 1, 1500, 1200, SwipeStyle::Both), None);
+        // hasSelection: loopEnd > loopStart && loopStart >= 0
+        assert!(!has_time_selection(-5, 10) && has_time_selection(0, 1));
+        // CHECK (! comp::swipeSelection (onComp, c)): the comp track itself is not a lane
+        assert_eq!(swipe_selection_target(&tracks, 0, 1200, 1500, SwipeStyle::Both), None);
+        // an ordinary group (no comp mark): nothing happens (Comp177 `plain`)
+        let mut plain = comp_tracks();
+        plain[0].comp_track = false;
+        assert_eq!(swipe_selection_target(&plain, 1, 1200, 1500, SwipeStyle::Both), None);
+        // no such lane, and quickSwipe never takes the selection route
+        assert_eq!(swipe_selection_target(&tracks, 7, 1200, 1500, SwipeStyle::Both), None);
+        assert_eq!(swipe_selection_target(&tracks, 1, 1200, 1500, SwipeStyle::QuickSwipe), None);
+        assert!(swipe_selection_target(&tracks, 1, 1200, 1500, SwipeStyle::LiveSelectEnter).is_some());
     }
 }

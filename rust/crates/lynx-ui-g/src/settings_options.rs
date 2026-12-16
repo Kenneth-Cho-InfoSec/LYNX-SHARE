@@ -439,7 +439,9 @@ pub fn switch_settings_page(panel: Option<&mut SettingsPanelModel>, page: Settin
 
 /// `SettingsPanel::reveal`: show `page`, then the find bar's match on that page whose text is
 /// `caption` (else its first match there) is shown and outlined. `pages` are the find bar's pages in
-/// the panel's tab order. False — the page shown unchanged — when the panel has no such page.
+/// the panel's tab order. False — the page shown and the find bar unchanged — when the panel has
+/// no such page (the C++ `showPage`/`reveal` loops search the panel's own `pages`, so the tab is
+/// that page's position there, not its place in [`crate::settings_panel::TAB_ORDER`]).
 pub fn reveal_option(
     panel: &mut SettingsPanelModel,
     find: &mut FindModel,
@@ -447,10 +449,8 @@ pub fn reveal_option(
     page: SettingsPage,
     caption: &str,
 ) -> bool {
-    if !panel.show_page(page) {
-        return false;
-    }
     let Some(tab) = panel.pages.iter().position(|p| *p == page) else { return false };
+    panel.current_tab = tab as i32; // showPage(page)
     if tab >= pages.len() {
         return false;
     }
@@ -704,5 +704,225 @@ mod tests {
             assert!(!find.matches.is_empty(), "option {i} ({}) not found by the Settings search", option.text);
             assert!(find.matches.iter().any(|m| m.page == page_index && m.text == option.text));
         }
+    }
+
+    // --- the command palette's Settings rows (MainComponent::commandPaletteItems §4/§4b) --------
+
+    #[test]
+    fn section_4_page_rows_follow_the_cpp_pages_array() {
+        // §4's pages[] in MainComponent.cpp, in order, with their English names
+        let expected = [
+            (SettingsPage::Midi, "MIDI"),
+            (SettingsPage::Audio, "Audio"),
+            (SettingsPage::General, "General"),
+            (SettingsPage::Files, "Files"),
+            (SettingsPage::Theme, "Theme"),
+            (SettingsPage::Project, "Project"),
+            (SettingsPage::Info, "Info"),
+            (SettingsPage::Link, "Ableton Link"),
+            (SettingsPage::Extras, "LYNX extras"),
+        ];
+        assert_eq!(crate::settings_panel::TAB_ORDER, expected.map(|(p, _)| p));
+        for (page, name) in expected {
+            let item = settings_page_item(page, "Einstellungen", "Seite");
+            assert_eq!(item.entry.kind, Kind::Setting);
+            assert_eq!(item.entry.id, format!("settings:{name}"));
+            assert_eq!(item.entry.english, format!("Settings: {name}"));
+            assert_eq!(item.entry.text, "Einstellungen: Seite"); // tr("Settings") + ": " + tr(name)
+            assert_eq!(item.entry.where_, "");
+            assert_eq!(item.entry.state, "");
+            assert!(item.entry.enabled);
+            assert_eq!(item.action, SettingsPaletteAction::OpenPage(page));
+        }
+        // the shown page word is the caller's translation of that page's name
+        assert_eq!(settings_page_item(SettingsPage::Audio, "Settings", "Audio").entry.text, "Settings: Audio");
+    }
+
+    #[test]
+    fn section_4b_option_rows_carry_the_place_and_the_reveal_action() {
+        let with_section = opt(SettingsPage::Audio, "Buffer size", "Device", "Buffer size (samples)");
+        let item = settings_option_item(&with_section, "Settings", "Audio");
+        assert_eq!(item.entry.kind, Kind::Setting);
+        assert_eq!(item.entry.id, "setting:4:Buffer size"); // setting:<page enum index>:<text>
+        assert_eq!(item.entry.text, "Buffer size");
+        assert_eq!(item.entry.english, "Buffer size (samples)");
+        assert_eq!(item.entry.where_, "Settings > Audio > Device");
+        assert!(item.entry.enabled);
+        assert_eq!(
+            item.action,
+            SettingsPaletteAction::RevealOption { page: SettingsPage::Audio, caption: "Buffer size".to_string() }
+        );
+
+        // no section: the place ends at the page, no trailing " > "
+        let bare = opt(SettingsPage::Midi, "Input devices", "", "");
+        let item = settings_option_item(&bare, "Configurações", "MIDI");
+        assert_eq!(item.entry.id, "setting:5:Input devices");
+        assert_eq!(item.entry.where_, "Configurações > MIDI");
+        assert_eq!(item.entry.english, "");
+        assert_eq!(
+            item.action,
+            SettingsPaletteAction::RevealOption { page: SettingsPage::Midi, caption: "Input devices".to_string() }
+        );
+    }
+
+    #[test]
+    fn palette_items_are_the_pages_then_the_options_in_index_order() {
+        let options = vec![
+            opt(SettingsPage::Audio, "Buffer size", "Device", ""),
+            opt(SettingsPage::Midi, "Input devices", "", ""),
+            opt(SettingsPage::Audio, "Sample rate", "", ""),
+        ];
+        let items = settings_palette_items(&options, "Settings", |page| page.name().to_string());
+        assert_eq!(items.len(), 9 + options.len());
+        let page_ids: Vec<&str> = items[..9].iter().map(|i| i.entry.id.as_str()).collect();
+        assert_eq!(page_ids[0], "settings:MIDI");
+        assert_eq!(page_ids[8], "settings:LYNX extras");
+        assert!(items[..9].iter().all(|i| matches!(i.action, SettingsPaletteAction::OpenPage(_))));
+        let option_ids: Vec<&str> = items[9..].iter().map(|i| i.entry.id.as_str()).collect();
+        assert_eq!(option_ids, ["setting:4:Buffer size", "setting:5:Input devices", "setting:4:Sample rate"]);
+        assert_eq!(items[9].entry.where_, "Settings > Audio > Device");
+        // an empty index still lists the nine pages
+        assert_eq!(settings_palette_items(&[], "Settings", |p| p.name().to_string()).len(), 9);
+    }
+
+    #[derive(Default)]
+    struct RecordingHost {
+        present: bool,
+        reveal_answer: bool,
+        calls: Vec<String>,
+    }
+
+    impl SettingsPaletteHost for RecordingHost {
+        fn present(&self) -> bool {
+            self.present
+        }
+        fn open_settings(&mut self, page: SettingsPage) {
+            self.calls.push(format!("open:{}", page.name()));
+        }
+        fn reveal_in_settings(&mut self, page: SettingsPage, caption: &str) -> bool {
+            self.calls.push(format!("reveal:{}:{caption}", page.name()));
+            self.reveal_answer
+        }
+    }
+
+    #[test]
+    fn running_a_row_without_the_window_does_nothing() {
+        // the C++ lambdas guard on the SafePointer<MainComponent>: gone means false, no calls
+        let mut host = RecordingHost::default();
+        let page_item = settings_page_item(SettingsPage::Audio, "Settings", "Audio");
+        assert!(!run_settings_palette_item(&page_item, &mut host));
+        let option_item = settings_option_item(&opt(SettingsPage::Audio, "Buffer size", "Device", ""), "Settings", "Audio");
+        assert!(!run_settings_palette_item(&option_item, &mut host));
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn running_a_page_row_opens_it_and_running_an_option_row_opens_then_reveals() {
+        let mut host = RecordingHost { present: true, ..Default::default() };
+        let page_item = settings_page_item(SettingsPage::Theme, "Settings", "Theme");
+        assert!(run_settings_palette_item(&page_item, &mut host));
+        assert_eq!(host.calls, ["open:Theme"]);
+
+        // §4b ignores revealInSettings' answer: the row still reports ran
+        let mut host = RecordingHost { present: true, reveal_answer: false, ..Default::default() };
+        let option_item = settings_option_item(&opt(SettingsPage::Audio, "Buffer size", "Device", ""), "Settings", "Audio");
+        assert!(run_settings_palette_item(&option_item, &mut host));
+        assert_eq!(host.calls, ["open:Audio", "reveal:Audio:Buffer size"]);
+    }
+
+    #[test]
+    fn open_settings_clamps_the_raw_page_into_the_enum_range() {
+        // jlimit(0, (int) SettingsPage::link, page): link is enum index 8
+        assert_eq!(SettingsPage::Link.index(), 8);
+        assert_eq!(clamp_settings_page(i32::MIN), SettingsPage::Project);
+        assert_eq!(clamp_settings_page(-1), SettingsPage::Project);
+        assert_eq!(clamp_settings_page(0), SettingsPage::Project);
+        assert_eq!(clamp_settings_page(3), SettingsPage::General);
+        assert_eq!(clamp_settings_page(8), SettingsPage::Link);
+        assert_eq!(clamp_settings_page(9), SettingsPage::Link);
+        assert_eq!(clamp_settings_page(i32::MAX), SettingsPage::Link);
+    }
+
+    #[test]
+    fn shown_and_switch_settings_page_follow_whether_a_window_is_open() {
+        assert_eq!(shown_settings_page(None), -1);
+        assert!(!switch_settings_page(None, SettingsPage::Audio));
+
+        let mut panel = SettingsPanelModel::default();
+        assert_eq!(shown_settings_page(Some(&panel)), SettingsPage::Midi.index());
+        assert!(switch_settings_page(Some(&mut panel), SettingsPage::Theme));
+        assert_eq!(panel.current_page(), SettingsPage::Theme);
+        assert_eq!(shown_settings_page(Some(&panel)), SettingsPage::Theme.index());
+    }
+
+    fn find_pages() -> Vec<FindNode> {
+        // one find page per tab, in TAB_ORDER; only MIDI (tab 0) and Audio (tab 1) hold controls
+        let page = |leaves: &[(&str, i32)]| {
+            FindNode::with_children(0, "", "", leaves.iter().map(|(t, y)| FindNode::leaf(*y, t, t)).collect())
+        };
+        let mut pages: Vec<FindNode> = (0..9).map(|_| page(&[])).collect();
+        pages[0] = page(&[("Input devices", 10), ("Velocity curve", 20)]);
+        pages[1] = page(&[("Buffer size", 10), ("Sample rate", 20), ("Output device", 30)]);
+        pages
+    }
+
+    #[test]
+    fn reveal_in_settings_shows_the_page_and_outlines_the_exact_caption() {
+        let mut panel = SettingsPanelModel::default();
+        let mut find = FindModel::default();
+        assert!(reveal_in_settings(Some(&mut panel), &mut find, &find_pages(), SettingsPage::Audio, "Sample rate"));
+        assert_eq!(panel.current_page(), SettingsPage::Audio);
+        assert_eq!(find.current_match().map(|m| (m.page, m.text.as_str())), Some((1, "Sample rate")));
+    }
+
+    #[test]
+    fn reveal_falls_back_to_the_first_match_on_the_page_and_misses_cleanly() {
+        let pages = find_pages();
+        let mut panel = SettingsPanelModel::default();
+        let mut find = FindModel::default();
+        // "Buffer" matches "Buffer size" by search but is not its text: first match on the page
+        assert!(reveal_in_settings(Some(&mut panel), &mut find, &pages, SettingsPage::Audio, "Buffer"));
+        assert_eq!(panel.current_page(), SettingsPage::Audio);
+        assert_eq!(find.current_match().map(|m| m.text.as_str()), Some("Buffer size"));
+
+        // no match anywhere for the caption: false, but the page was shown first (C++ showPage)
+        let mut panel = SettingsPanelModel::default();
+        let mut find = FindModel::default();
+        assert!(!reveal_in_settings(Some(&mut panel), &mut find, &pages, SettingsPage::Midi, "No such caption"));
+        assert_eq!(panel.current_page(), SettingsPage::Midi);
+        assert!(find.matches.is_empty());
+        assert_eq!(find.current, -1);
+    }
+
+    #[test]
+    fn reveal_without_a_window_or_its_page_leaves_everything_untouched() {
+        let pages = find_pages();
+        // no Settings window open: false, and the find bar keeps its previous search
+        let mut find = FindModel::default();
+        find.search(&pages, "Buffer", 0, false);
+        let kept = (find.matches.clone(), find.current);
+        assert!(!reveal_in_settings(None, &mut find, &pages, SettingsPage::Audio, "Buffer size"));
+        assert_eq!((find.matches, find.current), kept);
+
+        // a panel that has no Audio page: false, tab and find bar unchanged
+        let mut panel = SettingsPanelModel { pages: vec![SettingsPage::Midi], current_tab: 0, find_right_inset: 0 };
+        let mut find = FindModel::default();
+        find.search(&pages, "Buffer", 0, false);
+        let kept = (find.matches.clone(), find.current);
+        assert!(!reveal_in_settings(Some(&mut panel), &mut find, &pages, SettingsPage::Audio, "Buffer size"));
+        assert_eq!(panel.current_tab, 0);
+        assert_eq!((find.matches, find.current), kept);
+    }
+
+    #[test]
+    fn reveal_past_the_find_pages_reports_false_after_showing_the_page() {
+        // inconsistent inputs cannot happen in the C++ (its find pages are the tabs), but the
+        // guard must not search beyond them; showPage has already happened, as in the C++
+        let mut panel = SettingsPanelModel::default();
+        let mut find = FindModel::default();
+        let only_midi = find_pages()[..1].to_vec();
+        assert!(!reveal_in_settings(Some(&mut panel), &mut find, &only_midi, SettingsPage::Audio, "Buffer size"));
+        assert_eq!(panel.current_page(), SettingsPage::Audio);
+        assert!(find.matches.is_empty());
     }
 }

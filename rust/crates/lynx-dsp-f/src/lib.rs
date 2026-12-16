@@ -12,6 +12,7 @@ pub mod flangus_fast_dist;
 pub mod fruit_kick;
 pub mod host_shaper;
 pub mod lynx_drums;
+pub mod native_cabinets;
 pub mod native_data;
 
 #[cfg(test)]

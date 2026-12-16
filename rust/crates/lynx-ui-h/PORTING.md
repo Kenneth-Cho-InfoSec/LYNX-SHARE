@@ -4,7 +4,7 @@ This crate owns the non-drawing logic of `src/ui/ChannelSettings.cpp` (8,586 lin
 `SamplerPage.h` laws that page applies. The JUCE widgets, the painting, the file dialogs and the sample
 playback stay with the host; the final draw calls are behind `render::RenderHost`.
 
-`cargo test -p lynx-ui-h` is green (219 tests).
+`cargo test -p lynx-ui-h` is green (221 tests).
 
 ## Duplicates skipped
 
@@ -185,9 +185,23 @@ The next pure-logic gaps of the three big ChannelSettings.cpp members:
   `showLegacy()` (cell 0: effects shown, legacy hidden; any target other than 1 is the effects side).
   Audio-clip controls are still placed; `hide_for_audio_clip` hides them, as in the C++ constructor.
 
+## Eighth batch
+
+- `widgets::settings_paint`: `SettingsPanel::paint()` as data, built from the round-3
+  `SettingsLayout` — each FL box's rounded-rectangle area (`bg3`) and border (`border`): the area
+  reduced a fixed 0.5 px a side, radius 3, stroke 1 (none of these scale); each caption tab's
+  quadrilateral (height 19 scaled, the bottom-right slanted back by 0.45 × height, starting at the
+  box's `caption_left`), its text rectangle (starting 6 scaled units in, left-centred,
+  `textPrimary`) and its bold font (12.5 scaled, clamped to 10…18, via
+  `settings_paint_caption_font_size`); and the loop glyph (`textSecondary`), gated on the layout
+  having one (absent on an audio clip's page). Caption text widths come from the host's
+  `measure` callback (`GlyphArrangement::getStringWidth` in the C++); a captionless box (the File
+  row) is never measured and gets no tab. The host first fills the page `bg2` and makes the draw
+  calls (`SettingsPaint` / `SettingsGroupPaint` / `SettingsCaptionTab`, in `resized` order).
+
 ## Tests
 
-- `cargo test -p lynx-ui-h`: 219 passed.
+- `cargo test -p lynx-ui-h`: 221 passed.
 - The tests are unit tests next to each module, written from the C++ behaviour (FL's laws and the notes in the
   source).
 - Matching `tests/*Tests.inc`: `PatternBlocks170fTests.inc` is already ported with `lynx-platform`'s
@@ -202,7 +216,7 @@ The host still owns everything visual or platform-bound:
 
 - The JUCE widget trees and their layout (`ModelPanel`'s knob grid and designed plugin pages, `SettingsPanel`'s
   waveform / file row, `SynthPanel`'s widget layout and preset file I/O, the frame's
-  header, the window's title bar). The layout decisions the frame and page make are ported, `synth_panel` ports the SynthPanel control model, `misc` ports `RootKeyboard` geometry/hit-testing/interaction state, `widgets::misc_page` ports `MiscPanel::resized()`, and `widgets::settings_page` ports `SettingsPanel::resized()` (the group-box/tab painting itself stays with the host).
+  header, the window's title bar). The layout decisions the frame and page make are ported, `synth_panel` ports the SynthPanel control model, `misc` ports `RootKeyboard` geometry/hit-testing/interaction state, `widgets::misc_page` ports `MiscPanel::resized()`, and `widgets::settings_page` ports `SettingsPanel::resized()` while `widgets::settings_paint` ports `SettingsPanel::paint()` as host-drawable data (the group-box/tab/glyph draw calls themselves stay with the host).
 - Painting and the final widget calls, the platform menus and dialogs, and the real window objects: the
   state behind them is in `window_host`, the calls are the host's.
 - The generator saved-state offset decoders (`harmorParamOffset`, `gmsParamOffset`, the Sytrus / Ogun / DX10 /

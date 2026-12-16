@@ -841,6 +841,7 @@ pub fn demo_clip_index(
     clip: Option<i32>,
     clip_id: Option<&str>,
 ) -> Result<Option<i32>, String> {
+    let given = clip.is_some() || clip_id.is_some();
     let clip = match (clip, clip_id) {
         (Some(clip), _) => Some(clip),
         (None, Some(id)) => index_of_uid(song.playlist.iter().map(|c| c.uid), lynx_core::song::session_ids::from_hex(id.trim())),
@@ -850,6 +851,8 @@ pub fn demo_clip_index(
         Some(clip) if clip < 0 || (clip as usize) >= song.playlist.len() => {
             Err("No Playlist clip with that clip index or clipId".to_string())
         }
+        // given (by index or by clipId) but naming no clip is an error, not Ok(None)
+        None if given => Err("No Playlist clip with that clip index or clipId".to_string()),
         other => Ok(other),
     }
 }
@@ -888,7 +891,7 @@ pub fn polyeditor_channel(
 /// An argument naming a file the demo writes: a required string, and an absolute path.
 pub fn absolute_file_arg(value: Option<&str>, field: &str) -> Result<String, String> {
     let path = text_arg(value, field, true)?;
-    if !std::path::Path::new(&path).is_absolute() {
+    if !is_absolute_path(&path) {
         return Err(format!("{field} must be an absolute path"));
     }
     Ok(path)
@@ -898,10 +901,15 @@ pub fn absolute_file_arg(value: Option<&str>, field: &str) -> Result<String, Str
 /// host's check).
 pub fn open_file_arg(value: Option<&str>, exists: bool) -> Result<String, String> {
     let path = text_arg(value, "file", true)?;
-    if !std::path::Path::new(&path).is_absolute() || !exists {
-        return Err("file must be an absolute path of an existing file".to_string());
+    if !is_absolute_path(&path) || !exists {
+        return Err("file must be the absolute path of an existing file".to_string());
     }
     Ok(path)
+}
+
+/// Alias for `open_file_arg` under the plan naming used by the other `*_plan` helpers.
+pub fn open_file_plan(value: Option<&str>, exists: bool) -> Result<String, String> {
+    open_file_arg(value, exists)
 }
 
 /// The forms a `param:` target takes (the error `findParam` gives for any other).
@@ -949,66 +957,6 @@ pub fn is_absolute_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     !bytes.is_empty()
         && (bytes[0] == b'/' || bytes[0] == b'\\' || (bytes[0].is_ascii_alphabetic() && bytes.get(1) == Some(&b':')))
-}
-
-/// `absoluteFile`'s reading of a path argument: a required string argument (at most 200
-/// characters, as `text` reads it) that is an absolute path.
-pub fn absolute_file_arg(value: Option<&str>, field: &str) -> Result<String, String> {
-    let path = text_arg(value, field, true)?;
-    if !is_absolute_path(&path) {
-        return Err(format!("{field} must be an absolute path"));
-    }
-    Ok(path)
-}
-
-/// `ui.open`'s file: a required string argument naming the absolute path of an existing file
-/// (`exists` is the host's `existsAsFile`).
-pub fn open_file_plan(value: Option<&str>, exists: bool) -> Result<String, String> {
-    let path = text_arg(value, "file", true)?;
-    if !is_absolute_path(&path) || !exists {
-        return Err("file must be the absolute path of an existing file".to_string());
-    }
-    Ok(path)
-}
-
-/// What `ui.editor` opens: an insert effect's editor (`insert` + `slot`), or a channel's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorTarget {
-    Insert { track: i32, slot: i32 },
-    Channel(i32),
-}
-
-/// `ui.editor`'s validation, in its order: either of `insert` / `slot` given means both must
-/// be integers and name a slot of `mixer_tracks` (with `slot_counts[t]` effects); otherwise
-/// `channel` must be an integer inside the project's channels.
-pub fn editor_target(
-    insert: Option<i32>,
-    slot: Option<i32>,
-    channel: Option<i32>,
-    mixer_tracks: usize,
-    slot_counts: &[usize],
-    channels: usize,
-) -> Result<EditorTarget, String> {
-    if insert.is_some() || slot.is_some() {
-        let (Some(track), Some(slot)) = (insert, slot) else {
-            return Err("insert and slot must be integers".to_string());
-        };
-        let in_range = track >= 0
-            && (track as usize) < mixer_tracks
-            && slot >= 0
-            && slot_counts.get(track as usize).is_some_and(|&n| (slot as usize) < n);
-        if !in_range {
-            return Err("No effect in that insert's slot".to_string());
-        }
-        return Ok(EditorTarget::Insert { track, slot });
-    }
-    let Some(channel) = channel else {
-        return Err("channel must be an integer".to_string());
-    };
-    if channel < 0 || channel as usize >= channels {
-        return Err("channel is outside the project's channels".to_string());
-    }
-    Ok(EditorTarget::Channel(channel))
 }
 
 /// `ui.place`'s position: "x" and "y" must be integers (screen pixels).
@@ -1743,8 +1691,9 @@ mod tests {
         let steps = press_and_release_steps(at, 3, true);
         assert_eq!(steps.len(), 6);
         assert!(steps.iter().all(|s| s.right));
-        assert_eq!(steps[2].down, false);
-        assert!(steps[3].double_click);
+        assert_eq!(steps[1].down, false); // first release
+        assert_eq!(steps[2].down, true); // second press
+        assert!(steps[3].double_click); // second release carries the double click (C++ i == 2)
         assert!(steps.iter().enumerate().all(|(i, s)| s.double_click == (i == 3)));
         assert_eq!(press_and_release_steps(at, 0, false), vec![]);
     }
